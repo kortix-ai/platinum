@@ -1102,6 +1102,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   const [portsFor, setPortsFor] = useState(null);
   const [snapsFor, setSnapsFor] = useState(null);
   const [filesFor, setFilesFor] = useState(null);
+  const [errorFor, setErrorFor] = useState(null);       // failed sandbox whose reason we're viewing
 
   const failedCount = data.rows.filter(s => s.state === 'failed-start').length;
   const sweepFailed = async () => {
@@ -1208,7 +1209,10 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                 const portCount = (s.exposedPorts || s.exposed_ports || []).length;
                 return h('tr', { key: s.id },
                   h('td', { className: 'text-zinc-300 text-[13px] font-mono' }, s.id),
-                  h('td', null, h('span', { className: 'badge ' + stateColour(s.state) }, s.state || '?')),
+                  h('td', null, stateColour(s.state) === 'b-err'
+                    ? h('span', { className: 'badge ' + stateColour(s.state) + ' cursor-pointer hover:bg-red-500/10 transition-colors',
+                        title: 'click to see why it failed', onClick: () => setErrorFor(s) }, s.state || '?')
+                    : h('span', { className: 'badge ' + stateColour(s.state) }, s.state || '?')),
                   h('td', null,
                     s.type === 'ephemeral'
                       ? h('span', {
@@ -1259,6 +1263,27 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     portsFor && h(PortsModal, { api, sandbox: portsFor, onClose: () => setPortsFor(null), onChange: refresh }),
     snapsFor && h(SnapshotsModal, { api, sandbox: snapsFor, onClose: () => setSnapsFor(null) }),
     filesFor && h(ShareFilesModal, { api, sandbox: filesFor, onClose: () => setFilesFor(null) }),
+    errorFor && h(SandboxErrorModal, { sandbox: errorFor, onClose: () => setErrorFor(null) }),
+  );
+}
+
+// ── sandbox failure-reason modal ───────────────────────────────────
+// A failed-start sandbox carries its reason in errorMessage, which is
+// already present on the list row (the sandboxes list returns the full
+// row), so no extra fetch — just surface it instead of a dead red badge.
+function SandboxErrorModal({ sandbox, onClose }) {
+  const s = sandbox;
+  // Strip ANSI escapes for the same reason as the template build log.
+  const reason = (s.errorMessage ?? s.error_message ?? '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').trim();
+  return h(Modal, {
+    title: `Failed to start · ${s.id}`,
+    subtitle: [s.templateName || s.template_name || s.template, s.region].filter(Boolean).join(' · ') || s.state,
+    onClose,
+    footer: h('button', { type: 'button', onClick: onClose, className: 'btn-secondary' }, 'close'),
+  },
+    reason
+      ? h('pre', { className: 'text-[12px] text-zinc-300 font-mono whitespace-pre-wrap break-words max-h-[60vh] overflow-y-auto frame bg-black px-3 py-2' }, reason)
+      : h('div', { className: 'text-zinc-500 text-[13px] py-6 text-center' }, 'No failure detail was recorded for this compute unit.'),
   );
 }
 
