@@ -53,6 +53,21 @@ WORK=$(mktemp -d)
 trap "rm -rf $WORK" EXIT
 log() { printf "\n\033[36m▶\033[0m %s\n" "$*"; }
 
+# usr-merge-safe drop-in for `install -D`. GNU `install -D` CLOBBERS a
+# /lib|/sbin -> /usr/* merge symlink (Debian/Ubuntu/Fedora/RHEL) into a real
+# directory — orphaning libc + the dynamic linker, so every dynamically-linked
+# binary (incl. /bin/sh) fails to exec → PID 1 dies with ENOENT → kernel panic
+# at first boot ("Requested init /sbin/dnah-init failed (error -2)"). `mkdir -p`
+# FOLLOWS an existing symlink instead of replacing it; we then `install` WITHOUT
+# -D so the file lands through the merge symlink. Identical effect to `install
+# -D` on non-merged paths (e.g. /usr/local/bin), so it is safe everywhere.
+uinstall() {
+  local _dst="${@: -1}"
+  mkdir -p "$(dirname "$_dst")"
+  local _a=(); local _x; for _x in "$@"; do [ "$_x" = "-D" ] || _a+=("$_x"); done
+  install "${_a[@]}"
+}
+
 if [ "$SKIP_PULL" -eq 0 ]; then
   log "Pulling image $IMAGE via podman"
   podman pull "$IMAGE"
@@ -121,9 +136,9 @@ esac
 # fallback when the chroot apt-install still doesn't yield a working `ip`
 # (e.g. webtop's libbpf-linked iproute2 is missing libbpf.so.1 in the image).
 if [ -x /sbin/ip ]; then
-  install -D -m 0755 /sbin/ip "$WORK/rfs/sbin/dnah-ip" 2>/dev/null || true
+  uinstall -m 0755 /sbin/ip "$WORK/rfs/sbin/dnah-ip" 2>/dev/null || true
 elif [ -x /usr/sbin/ip ]; then
-  install -D -m 0755 /usr/sbin/ip "$WORK/rfs/sbin/dnah-ip" 2>/dev/null || true
+  uinstall -m 0755 /usr/sbin/ip "$WORK/rfs/sbin/dnah-ip" 2>/dev/null || true
 fi
 # And a 60-line Python fallback that uses raw ioctl(SIOCSIFADDR/...) to
 # configure lo + eth0 when neither `ip` nor `dnah-ip` runs (libc / libbpf
@@ -289,7 +304,7 @@ copy_mod() {
   # $1 = module name (e.g. "vsock") — pattern matches "vsock.ko", "vsock.ko.zst", etc.
   for f in $(find "$HOST_MOD_DIR" -name "$1.ko*" 2>/dev/null); do
     rel="${f#$HOST_MOD_DIR/}"
-    install -D -m 0644 "$f" "$GUEST_MOD_DIR/$rel"
+    uinstall -m 0644 "$f" "$GUEST_MOD_DIR/$rel"
   done
 }
 copy_mod 'vsock'
@@ -306,7 +321,7 @@ copy_mod 'fuse'
 copy_mod 'virtiofs'
 for f in modules.dep modules.dep.bin modules.alias modules.alias.bin \
          modules.symbols modules.symbols.bin modules.builtin modules.devname; do
-  install -D -m 0644 "$GUEST_MODROOT/$f" "$WORK/rfs/lib/modules/$GUEST_KVER/$f" 2>/dev/null || true
+  uinstall -m 0644 "$GUEST_MODROOT/$f" "$WORK/rfs/lib/modules/$GUEST_KVER/$f" 2>/dev/null || true
 done
 
 # invm-agent's init_module(2) loader expects plain .ko, not .ko.zst. Pre-decompress
@@ -618,7 +633,7 @@ if file "$INVM_AGENT" 2>/dev/null | grep -q "dynamically linked"; then
   echo "[!]   (cd hosts/invm-agent && CGO_ENABLED=0 go build -ldflags='-s -w' -o $INVM_AGENT ./cmd/invm-agent)"
   exit 2
 fi
-install -D -m 0755 "$INVM_AGENT" "$WORK/rfs/usr/local/bin/invm-agent"
+uinstall -m 0755 "$INVM_AGENT" "$WORK/rfs/usr/local/bin/invm-agent"
 
 # Resolve the image's intended ENTRYPOINT + CMD (Docker-style), then bake a
 # /sbin/dnah-app script that re-runs it. dnah-init launches this as a supervised
