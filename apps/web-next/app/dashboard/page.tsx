@@ -596,8 +596,9 @@ function apiErrorSummary(body) {
 function useApi(onAuthFail) {
   return useMemo(() => {
     const call = async (path, opts = {}) => {
-      const headers = { ...(opts.headers || {}) };
-      const r = await fetch(API + path, { ...opts, headers, credentials: 'include' });
+      const { quiet, ...fetchOpts } = opts;
+      const headers = { ...(fetchOpts.headers || {}) };
+      const r = await fetch(API + path, { ...fetchOpts, headers, credentials: 'include' });
       if (r.status === 401 || r.status === 403) { onAuthFail?.(); throw new Error('auth'); }
       const txt = await r.text();
       let body;
@@ -610,11 +611,13 @@ function useApi(onAuthFail) {
         //   - 409 conflicts during polling (sandbox in transition state) — every
         //     poll cycle would spam toasts otherwise; the calling component
         //     gets the throw and renders normally.
+        //   - calls made with { quiet: true } — the caller renders the error
+        //     inline (or handles it as an expected case) and a toast would dup.
         const isMeProbe = path === '/v1/auth/me' || path === '/v1/me';
         const isTransientConflict = r.status === 409;
         // Prefer the per-field zod detail so the toast reads
         // "name: lowercase + . _ - only" instead of "invalid request body".
-        if (!isMeProbe && !isTransientConflict) toast.error(apiErrorSummary(body) || msg);
+        if (!isMeProbe && !isTransientConflict && !quiet) toast.error(apiErrorSummary(body) || msg);
         // Carry the full body so callers can render field-level errors inline.
         const err = new Error(msg);
         err.status = r.status;
@@ -624,7 +627,7 @@ function useApi(onAuthFail) {
       return body;
     };
     return {
-      get:   (p)       => call(p),
+      get:   (p, o)    => call(p, o),
       post:  (p, b)    => call(p, { method: 'POST',   headers: { 'content-type': 'application/json' }, body: JSON.stringify(b || {}) }),
       patch: (p, b)    => call(p, { method: 'PATCH',  headers: { 'content-type': 'application/json' }, body: JSON.stringify(b || {}) }),
       put:   (p, raw)  => call(p, { method: 'PUT',    body: raw }),
@@ -1377,14 +1380,19 @@ function ShareFilesModal({ api, sandbox, onClose }) {
 
   const refresh = useCallback(async () => {
     try {
-      const r = await api.get(u.listUrl());
+      // quiet: this modal renders errors inline, and the expected
+      // /workspace-missing 404 below shouldn't flash a toast at all.
+      const r = await api.get(u.listUrl(), { quiet: true });
       const sorted = (r.entries || []).slice().sort((a, b) =>
         (Number(b.is_dir) - Number(a.is_dir)) || a.name.localeCompare(b.name));
       setRows(sorted); setErr('');
     } catch (e) {
       // /files/list 404s if cwd doesn't exist (e.g. /workspace on a base
-      // template). Fall back gracefully to /.
-      if (mode === 'guest' && cwd !== '/' && String(e?.message || '').includes('404')) {
+      // template, which the agent surfaces as ENOENT). Fall back gracefully
+      // to /. Match on the status code — the thrown message is the server's
+      // error string ("open /workspace: no such file or directory"), which
+      // never contains "404".
+      if (mode === 'guest' && cwd !== '/' && e?.status === 404) {
         setCwd('/'); return;
       }
       setErr(String(e?.message || e)); setRows([]);
