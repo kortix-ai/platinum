@@ -458,7 +458,15 @@ func loadAndResume(sandboxID string) (string, error) {
 	// the reaper now only counts 'guest-dead' toward the 3-miss reap
 	// threshold. With that fix, healthy UFFD-restored VMs survive
 	// indefinitely.
+	// -v: CH's default log level is WARN, but the snapshot-safety gate's
+	// prefault confirmation ("UFFD handler: prefault done in …") is an
+	// info!() line — without -v it NEVER reaches ch.log on ANY build, the
+	// gate can't confirm, and every gated stop on a patched CH would wait
+	// the full 240 s and then degrade to disk-only despite the prefault
+	// having actually finished long before. Resume sessions only; ch.log
+	// rotates per session so the extra verbosity stays contained.
 	args := []string{
+		"-v",
 		"--api-socket", apiSock,
 		"--restore", "source_url=file://" + snapDir + ",resume=true,memory_restore_mode=ondemand",
 		"--seccomp", "true",
