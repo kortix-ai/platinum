@@ -121,8 +121,16 @@ Three faces of one upstream defect family, all reproduced in vivo:
    the RX interrupt; mitigated by an in-guest raw-ICMP keepalive (`dnah-ka`,
    baked into every template; python3 fallback for older templates).
 2. **Re-snapshot of a UFFD-ondemand-restored VM** — the written memory image
-   aliases live pages instead of being point-in-time. This is why warm-fork
-   sandboxes stop disk-only and snapshots exclude memory.
+   aliases live pages instead of being point-in-time, and without the
+   background-prefault commit (upstream `6ef9b586158e`, vendored as
+   `infra/ch/patches/0002-…`) it also captures only the RESIDENT pages — a
+   79 ms "snapshot" of mostly-unmaterialized RAM whose resume is a braindead
+   guest. This is why warm-fork sandboxes stop disk-only and snapshots
+   exclude memory; additionally the host-agent's snapshot-safety gate
+   (pauseAndSave) detects ANY ondemand-restored VM whose prefault completion
+   can't be confirmed and degrades that stop to disk-only — data intact,
+   next start is a cold boot. On hosts with the patched CH, confirmed-
+   prefault stop→start keeps full memory semantics.
 3. **virtio-blk flush wedge after a live `ch-remote snapshot`** — the
    snapshotted-and-resumed guest's `sync` hangs forever. Second reason
    snapshots exclude memory.

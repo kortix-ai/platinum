@@ -60,6 +60,35 @@ func getSnapUploadLock(sandboxID string) *sync.Mutex {
 	return mu.(*sync.Mutex)
 }
 
+// ondemandMarkerPath is the on-disk restore-provenance marker. loadAndResume
+// touches it when it starts a CH session via --restore
+// memory_restore_mode=ondemand; it is removed on every teardown path that
+// resets memory provenance (disk-only resume = cold boot, and both stop
+// flavors — once the VM is down there is no session to be provenant about).
+// Mirrors the warm-fork clones' `snap/` dir marker pattern, and exists for
+// the same reason: pauseAndSave must know, ACROSS host-agent restarts,
+// whether this VM's RAM may be only partially resident.
+func ondemandMarkerPath(jailDir string) string {
+	return filepath.Join(jailDir, "resumed-ondemand")
+}
+
+// chHasPrefaultLog reports whether the installed cloud-hypervisor binary
+// carries the background-prefault commit (upstream 6ef9b586158e): its
+// "UFFD handler: prefault done in …" format string lives in .rodata, so a
+// byte-scan of the binary is a reliable capability probe. launchCH execs
+// chBinary directly (cgroup.go), so this is the exact binary that runs.
+//
+// Why probe at all: on an UNPATCHED CH the prefault-done marker can NEVER
+// appear, so waiting for it would stall every gated stop for the full
+// timeout (240 s) before degrading. Probing once per process turns that
+// into an instant disk-only degrade — stop latency stays ~1 s.
+var chHasPrefaultLog = sync.OnceValue(func() bool {
+	data, err := os.ReadFile(chBinary)
+	has := err == nil && strings.Contains(string(data), "prefault done")
+	log.Printf("[host-agent] CH capability probe: background-prefault=%v (%s)", has, chBinary)
+	return has
+})
+
 type stopSnapMeta struct {
 	IP     string `json:"ip"`
 	Mac    string `json:"mac"`
@@ -100,6 +129,40 @@ func chRemoteCtx(apiSock string, timeout time.Duration, args ...string) ([]byte,
 	return out, err
 }
 
+// stopDiskOnly is the shared degraded-stop path: flush the guest fs, keep
+// the rootfs, take NO memory snapshot, and write a DiskOnly stop-meta so
+// /start cold-boots the kept disk. Used by warm-fork clones (always) and
+// by the pauseAndSave snapshot-safety gate (ondemand-restored VM whose
+// prefault completion can't be confirmed). Caller must hold the sandbox's
+// snapUploadLock; we return before any S3 upload so the caller's deferred
+// unlock applies.
+func stopDiskOnly(sandboxID string, v *vmEntry, reason string) error {
+	_, _ = guestExec(sandboxID, []string{"sh", "-c", "sync"}, 10*time.Second)
+	snapDir := filepath.Join(v.jailDir, "stop-snap")
+	if err := os.RemoveAll(snapDir); err != nil { return err }
+	if err := os.MkdirAll(snapDir, 0755); err != nil { return err }
+	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: v.cpu, RamMb: v.ramMb, DiskOnly: true}
+	mb, _ := json.Marshal(meta)
+	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil { return err }
+	stopVMKeepDisk(sandboxID)
+	_ = os.Remove(ondemandMarkerPath(v.jailDir)) // VM is down; provenance resets
+	// A PRIOR full stop may have uploaded snap refs to S3 and persisted the
+	// pointers in the CP DB. This stop produced NO memory image, so those
+	// pointers now reference STALE RAM — a cross-host /resume that trusted
+	// them would restore pre-stop memory (the same corruption class this
+	// gate exists to prevent). Tell the CP to null the POINTERS. This is a
+	// DB-column clear ONLY: the S3 objects (manifests, CAS chunks) are never
+	// deleted — chunks are content-addressed and shared across sandboxes/
+	// templates/orgs, so deleting any is never safe from a per-sandbox path.
+	// Best-effort: migration.ts also distrusts refs older than stopped_at
+	// (defense in depth for the case this POST never lands).
+	if err := postSnapRefsCleared(sandboxID); err != nil {
+		log.Printf("[host-agent] sandbox %s: snap-refs clear POST failed (CP freshness guard still protects cross-host resume): %v", sandboxID, err)
+	}
+	log.Printf("[host-agent] sandbox %s stopped DISK-ONLY (%s)", sandboxID, reason)
+	return nil
+}
+
 func pauseAndSave(sandboxID string) error {
 	vmsMu.Lock(); v, ok := vms[sandboxID]; vmsMu.Unlock()
 	if !ok {
@@ -128,32 +191,40 @@ func pauseAndSave(sandboxID string) error {
 	// fs, keep the rootfs, skip the memory snapshot entirely; /start cold-
 	// boots the kept disk.
 	if _, ferr := os.Stat(filepath.Join(v.jailDir, "snap")); ferr == nil {
-		_, _ = guestExec(sandboxID, []string{"sh", "-c", "sync"}, 10*time.Second)
-		snapDir := filepath.Join(v.jailDir, "stop-snap")
-		if err := os.RemoveAll(snapDir); err != nil { return err }
-		if err := os.MkdirAll(snapDir, 0755); err != nil { return err }
-		meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: v.cpu, RamMb: v.ramMb, DiskOnly: true}
-		mb, _ := json.Marshal(meta)
-		if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil { return err }
-		stopVMKeepDisk(sandboxID)
-		log.Printf("[host-agent] sandbox %s stopped DISK-ONLY (warm-fork origin; memory snap skipped, resume = cold boot of kept rootfs)", sandboxID)
-		return nil
+		return stopDiskOnly(sandboxID, v, "warm-fork origin; memory snap skipped, resume = cold boot of kept rootfs")
 	}
 
-	// Wait for UFFD prefault to drain before invoking ch-remote pause.
-	// Calling pause on a CH whose handler thread is still actively
-	// faulting pages crashes the VMM (observed: CH process dies in
-	// ~1 s, the resulting sandbox is unresumable). The patched CH
-	// (v52.0 + upstream 6ef9b586158e) logs "UFFD handler: prefault
-	// done in …" once the bg loop has fully materialized memory and
-	// the handler can be torn down safely.
+	// SNAPSHOT-SAFETY GATE for stop-snap resumes. A VM that was itself
+	// restored with memory_restore_mode=ondemand has lazily-faulted RAM:
+	// snapshotting it before the UFFD background prefault has finished
+	// captures only the RESIDENT pages (measured: 773 ms first save vs
+	// 79 ms re-save — the re-save was photographing mostly-empty memory),
+	// and resuming THAT produces a braindead guest (vsock binds, agent
+	// never answers — or worse, answers one lucky readiness ping, gets
+	// reported running, then wedges; observed both, 2026-06-10/13).
 	//
-	// 8 GiB takes ~60-120 s of prefault at typical S3 disk-read
-	// rates; pt-base 768 MiB is ~3-8 s. 240 s is a generous ceiling
-	// (covers up to 16 GiB) — if we hit it, the underlying CH is
-	// likely stuck for other reasons and we proceed anyway, knowing
-	// the snapshot may end up broken (which is no worse than today).
-	waitForUFFDPrefault(v.jailDir, 240*time.Second)
+	// Predecessor code called waitForUFFDPrefault unconditionally and
+	// FAILED OPEN — on timeout or on an unpatched CH it proceeded to
+	// take the broken snapshot anyway. Now: if this session is ondemand-
+	// restored (in-memory flag OR the on-disk marker, so it survives
+	// agent restarts) and prefault completion cannot be CONFIRMED, we
+	// degrade to the same disk-only stop the warm forks use. Worst case
+	// becomes a cold boot with data intact — never a braindead guest.
+	//
+	// Prefault timing for the confirmed path: 8 GiB takes ~60-120 s at
+	// typical disk-read rates; pt-base 768 MiB is ~3-8 s. 240 s is a
+	// generous ceiling (covers up to 16 GiB); past it we assume CH is
+	// stuck and degrade rather than gamble on the snapshot.
+	_, merr := os.Stat(ondemandMarkerPath(v.jailDir))
+	if v.resumedOndemand || merr == nil {
+		confirmed := false
+		if chHasPrefaultLog() {
+			confirmed = waitForUFFDPrefault(v.jailDir, 240*time.Second)
+		}
+		if !confirmed {
+			return stopDiskOnly(sandboxID, v, "ondemand restore, prefault unconfirmed; memory snap would be incomplete")
+		}
+	}
 
 	snapDir := filepath.Join(v.jailDir, "stop-snap")
 	if err := os.RemoveAll(snapDir); err != nil { return err }
@@ -213,6 +284,10 @@ func pauseAndSave(sandboxID string) error {
 	// Tear down the CH process and TAP. The rootfs file stays where it is so
 	// loadAndResume can find it. The IP slot is freed; we'll re-reserve it on start.
 	stopVMKeepDisk(sandboxID)
+	// Full snapshot taken (either a cold-booted VM, or an ondemand restore
+	// whose prefault CONFIRMED full residency) — the new stop-snap is
+	// complete and canonical, so memory provenance resets here too.
+	_ = os.Remove(ondemandMarkerPath(v.jailDir))
 	log.Printf("[host-agent] sandbox %s paused+saved in %dms (snap=%s)", sandboxID, time.Since(t).Milliseconds(), snapDir)
 
 	// Best-effort: ship rootfs + stop-snap to S3 via CAS so any host can
@@ -263,6 +338,16 @@ func loadAndResume(sandboxID string) (string, error) {
 	var meta stopSnapMeta
 	if err := json.Unmarshal(mb, &meta); err != nil { return "", err }
 
+	// Rotate ch.log one-deep before this session spawns its CH. The log is
+	// opened O_APPEND across CH sessions in the same jailDir, so a stale
+	// "UFFD handler: prefault done" line from session N would falsely
+	// confirm session N+1's prefault to pauseAndSave's snapshot-safety
+	// gate (grep can't tell sessions apart). Rotation makes every ch.log
+	// read session-scoped by construction; .prev keeps the prior session
+	// for debugging. Verified: waitForUFFDPrefault is the only reader of
+	// historical ch.log content — everything else only appends.
+	_ = os.Rename(filepath.Join(jailDir, "ch.log"), filepath.Join(jailDir, "ch.log.prev"))
+
 	// Disk-only stop (warm-fork origin — see stopSnapMeta.DiskOnly): there is
 	// no memory image; cold-boot the kept rootfs. startVM reflink-clones its
 	// rootfsPath into jailDir/rootfs.ext4, so move the kept disk aside first
@@ -287,6 +372,9 @@ func loadAndResume(sandboxID string) (string, error) {
 			return "", fmt.Errorf("guest not ready post-resume (disk-only boot)")
 		}
 		_ = os.Remove(src)
+		// Cold boot = fully-resident memory; clear any stale ondemand
+		// provenance so the NEXT stop takes a normal full snapshot.
+		_ = os.Remove(ondemandMarkerPath(jailDir))
 		log.Printf("[host-agent] sandbox %s resumed DISK-ONLY (cold boot of kept rootfs, ip=%s)", sandboxID, ip)
 		return ip, nil
 	}
@@ -372,10 +460,19 @@ func loadAndResume(sandboxID string) (string, error) {
 		return "", fmt.Errorf("ch start: %w", err)
 	}
 	step("ch-spawned")
+	// Persist restore provenance BEFORE the VM is confirmed healthy: this
+	// session's RAM is demand-paged, and pauseAndSave's snapshot-safety gate
+	// must see that even if the host-agent restarts in between. Writing
+	// early is the conservative direction — a marker on a dead VM is
+	// harmless, a missing marker on a live ondemand VM is the bug. The
+	// in-memory resumedOndemand field below covers the no-restart case.
+	if werr := os.WriteFile(ondemandMarkerPath(jailDir), nil, 0644); werr != nil {
+		log.Printf("[host-agent] resume %s: could not persist resumed-ondemand marker (gate still covered in-memory until agent restart): %v", sandboxID, werr)
+	}
 	// Track immediately so sweepOrphanCH doesn't reap us during the
 	// api.sock-wait + resume window.
 	vmsMu.Lock()
-	vms[sandboxID] = &vmEntry{cmd: cmd, virtiofsdCmd: vfsdCmd, jailDir: jailDir, apiSock: apiSock, tapName: meta.Tap, ip: meta.IP, mac: meta.Mac, cpu: meta.Cpu, ramMb: meta.RamMb}
+	vms[sandboxID] = &vmEntry{cmd: cmd, virtiofsdCmd: vfsdCmd, jailDir: jailDir, apiSock: apiSock, tapName: meta.Tap, ip: meta.IP, mac: meta.Mac, cpu: meta.Cpu, ramMb: meta.RamMb, resumedOndemand: true}
 	vmsMu.Unlock()
 	go watchCHExit(sandboxID, cmd)
 	// CH v52 binds api.sock several hundred ms before the HTTP server is
@@ -423,17 +520,25 @@ func loadAndResume(sandboxID string) (string, error) {
 
 // waitForUFFDPrefault polls jailDir/ch.log until the patched CH's
 // "UFFD handler: prefault done in" line shows up — meaning the
-// background page-fault drain finished and the handler thread has
-// exited. Safe to call on any /resume path; cold-booted VMs never
-// wrote that marker so we just hit the timeout (and proceed).
+// background page-fault drain finished, guest RAM is fully resident,
+// and a snapshot taken now will be COMPLETE. Returns true only on
+// that confirmation; false on timeout.
+//
+// Callers (pauseAndSave's snapshot-safety gate) only invoke this when
+// restore provenance says the session is an ondemand restore AND the
+// binary capability probe says the marker can exist — so a false
+// return means "CH is stuck or prefault genuinely didn't finish",
+// and the caller degrades to a disk-only stop instead of snapshotting
+// partially-resident memory. (The predecessor of this function
+// returned nothing and let callers proceed on timeout — that fail-open
+// is how braindead second-resume guests shipped.) ch.log is rotated
+// per-session by loadAndResume, so the grep cannot match a previous
+// session's marker.
 //
 // Cheap: one os.ReadFile of a small log per 200 ms, capped at the
 // caller's deadline. The log only grows on CH events so reads are
-// usually <2 KiB. Returns silently — caller proceeds either way;
-// missing prefault-done after timeout is treated as "either not a
-// UFFD restore" OR "CH is stuck" and we let downstream surface the
-// failure.
-func waitForUFFDPrefault(jailDir string, timeout time.Duration) {
+// usually <2 KiB.
+func waitForUFFDPrefault(jailDir string, timeout time.Duration) bool {
 	chLog := filepath.Join(jailDir, "ch.log")
 	deadline := time.Now().Add(timeout)
 	tStart := time.Now()
@@ -441,18 +546,12 @@ func waitForUFFDPrefault(jailDir string, timeout time.Duration) {
 		if data, err := os.ReadFile(chLog); err == nil {
 			if strings.Contains(string(data), "UFFD handler: prefault done") {
 				log.Printf("[host-agent] UFFD prefault drained in %dms (jail=%s)", time.Since(tStart).Milliseconds(), jailDir)
-				return
-			}
-			// Also exit early if there's no UFFD handler line at all
-			// AND the file is large enough that one should have been
-			// logged by now (>2 s in). Cold-boot CH never logs UFFD.
-			if !strings.Contains(string(data), "UFFD handler") && time.Since(tStart) > 2*time.Second {
-				return
+				return true
 			}
 		}
 		if time.Now().After(deadline) {
-			log.Printf("[host-agent] UFFD prefault wait timeout after %s (jail=%s) — proceeding anyway", timeout, jailDir)
-			return
+			log.Printf("[host-agent] UFFD prefault NOT confirmed after %s (jail=%s) — caller degrades to disk-only stop", timeout, jailDir)
+			return false
 		}
 		time.Sleep(200 * time.Millisecond)
 	}

@@ -124,7 +124,17 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // We always prefer fast path when refs exist AND the target host is
   // S3-capable. If fast path fails (S3 outage, target lacks S3 config),
   // we fall back to rsync rather than fail migration.
-  const haveS3Refs = !!(sbx.snapRefsRootfsKey && sbx.snapRefsMemKey);
+  // Freshness guard (defense in depth behind the host's snap-refs clear):
+  // refs are only trustworthy if their upload belongs to the stop that put
+  // the sandbox in its CURRENT stopped state. A disk-only stop (warm fork,
+  // or the snapshot-safety gate's degrade) produces no upload, so refs from
+  // a PRIOR full stop would point at stale RAM — restoring them cross-host
+  // resurrects pre-stop memory. uploaded_at >= stopped_at iff the upload
+  // happened for (or after) this stop; the async uploader always lands
+  // after the stop transition, so legitimately-fresh refs pass. When in
+  // doubt we fall back to rsync — slower, never wrong.
+  const refsFresh = !!(sbx.snapRefsUploadedAt && (!sbx.stoppedAt || sbx.snapRefsUploadedAt >= sbx.stoppedAt));
+  const haveS3Refs = !!(sbx.snapRefsRootfsKey && sbx.snapRefsMemKey) && refsFresh;
   const tgtS3Capable = !!(tgt.metadata as any)?.s3Configured;
   if (haveS3Refs && tgtS3Capable) {
     const fetchCmd = await enqueueHostCommand({

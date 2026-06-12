@@ -132,6 +132,16 @@ type vmEntry struct {
 	// by older code paths that didn't carry the spec through.
 	cpu   int
 	ramMb int
+	// resumedOndemand: this CH session was started via --restore
+	// memory_restore_mode=ondemand (loadAndResume), so its guest RAM may be
+	// only PARTIALLY resident — snapshotting it before UFFD prefault has
+	// finished writes an incomplete memory image whose resume is a braindead
+	// guest (vsock binds, agent never answers; observed live 2026-06-10/13
+	// on every second stop→start cycle). pauseAndSave's snapshot-safety gate
+	// degrades such stops to disk-only unless the prefault-done marker
+	// confirms full residency. Persisted as <jailDir>/resumed-ondemand so it
+	// survives host-agent restarts; entryFromDisk repopulates it.
+	resumedOndemand bool
 }
 
 var (
@@ -2630,9 +2640,15 @@ func entryFromDisk(sandboxID string) (*vmEntry, error) {
 	if n, _ := fmt.Sscanf(mac[len(mac)-2:], "%x", &lo); n == 0 {
 		return nil, fmt.Errorf("mac parse lo")
 	}
+	// Restore-provenance survives agent restarts via the on-disk marker
+	// (written by loadAndResume) — without this, a restarted agent would
+	// forget the VM is ondemand-restored and the next stop would take an
+	// incomplete memory snapshot (the exact bug the marker exists to stop).
+	_, oerr := os.Stat(filepath.Join(jailDir, "resumed-ondemand"))
 	return &vmEntry{
 		jailDir: jailDir, apiSock: apiSock, tapName: tap, mac: mac,
-		ip: fmt.Sprintf("10.42.%d.%d", hi, lo),
+		ip:              fmt.Sprintf("10.42.%d.%d", hi, lo),
+		resumedOndemand: oerr == nil,
 	}, nil
 }
 

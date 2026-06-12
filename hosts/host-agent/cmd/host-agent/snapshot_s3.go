@@ -359,6 +359,18 @@ func postSnapRefs(sandboxID string, refs SnapRefs) error {
 	return postJSON(path, refs, nil)
 }
 
+// postSnapRefsCleared nulls the CP's snap-ref POINTERS for this sandbox.
+// Called by stopDiskOnly: a disk-only stop produced no memory image, so
+// pointers from a PRIOR full stop now reference stale RAM — a cross-host
+// /resume that trusted them would restore pre-stop memory. Strictly a DB
+// column clear on the CP; no S3 object (manifest or CAS chunk) is ever
+// deleted — chunks are content-addressed and shared across sandboxes/
+// templates/orgs, so deletion is never safe from a per-sandbox path.
+func postSnapRefsCleared(sandboxID string) error {
+	path := fmt.Sprintf("/internal/hosts/%s/sandboxes/%s/snap-refs", hostID, sandboxID)
+	return postJSON(path, map[string]any{"cleared": true}, nil)
+}
+
 // postReplicaArrived notifies the CP that this host now holds a warm-cache
 // copy of the named sandbox's snap at the given snap_version. The CP
 // UPSERTs into sandbox_replicas so the /resume scheduler can prefer this

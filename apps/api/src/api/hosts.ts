@@ -1292,6 +1292,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       sidecarS3Key?: string;
       sidecarSizeBytes?: number;
       s3Bucket?: string;
+      // cleared: the host took a DISK-ONLY stop (no memory image), so any
+      // pointers from a prior full stop now reference STALE RAM. Null the
+      // pointer columns so migration's S3 fast path can't restore pre-stop
+      // memory. This clears DB columns ONLY — the S3 objects (manifests,
+      // CAS chunks) are never deleted; chunks are content-addressed and
+      // shared across sandboxes/templates/orgs.
+      cleared?: boolean;
     };
     if (!body) return c.json({ error: 'invalid json' }, 400);
     // Verify host ownership. Cross-host write would corrupt the pointer:
@@ -1304,6 +1311,26 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx) return c.json({ error: 'sandbox not found' }, 404);
     if (sbx.hostId !== hostId) {
       return c.json({ error: 'sandbox not on this host', hostId: sbx.hostId, state: sbx.state }, 409);
+    }
+    if (body.cleared) {
+      // Pointer invalidation, not an upload: bump snap_version so any
+      // sandbox_replicas rows registered against the stale version fall
+      // out of the /resume scheduler's join, skip the H2H warm dispatch
+      // (there is nothing to warm), and leave snap_refs_uploaded_at NULL
+      // so the migration freshness guard also rejects the refs.
+      await db.execute(sql`
+        UPDATE ${sandboxes}
+           SET snap_refs_bucket      = NULL,
+               snap_refs_rootfs_key  = NULL,
+               snap_refs_rootfs_size = NULL,
+               snap_refs_mem_key     = NULL,
+               snap_refs_mem_size    = NULL,
+               snap_refs_sidecar_key = NULL,
+               snap_refs_uploaded_at = NULL,
+               snap_version          = snap_version + 1
+         WHERE id = ${sbxId}
+      `);
+      return c.json({ ok: true, cleared: true });
     }
     // Snap upload completed → bump snap_version atomically. Any prior
     // sandbox_replicas rows for THIS sandbox at the prior snap_version
