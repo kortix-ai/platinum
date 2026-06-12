@@ -139,9 +139,22 @@ func chRemoteCtx(apiSock string, timeout time.Duration, args ...string) ([]byte,
 func stopDiskOnly(sandboxID string, v *vmEntry, reason string) error {
 	_, _ = guestExec(sandboxID, []string{"sh", "-c", "sync"}, 10*time.Second)
 	snapDir := filepath.Join(v.jailDir, "stop-snap")
+	// Defensive spec fallback: a vmEntry rebuilt by recovery can carry
+	// cpu/ramMb 0 (older entryFromDisk didn't parse them from CH info).
+	// Writing zeros here makes the disk-only resume cold-boot a 0-vCPU VM
+	// → failed-start. Prefer the live entry, fall back to the PRIOR
+	// stop-meta (read before we wipe the dir).
+	cpu, ramMb := v.cpu, v.ramMb
+	if cpu == 0 || ramMb == 0 {
+		var prev stopSnapMeta
+		if pb, perr := os.ReadFile(filepath.Join(snapDir, "stop-meta.json")); perr == nil && json.Unmarshal(pb, &prev) == nil {
+			if cpu == 0 { cpu = prev.Cpu }
+			if ramMb == 0 { ramMb = prev.RamMb }
+		}
+	}
 	if err := os.RemoveAll(snapDir); err != nil { return err }
 	if err := os.MkdirAll(snapDir, 0755); err != nil { return err }
-	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: v.cpu, RamMb: v.ramMb, DiskOnly: true}
+	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: cpu, RamMb: ramMb, DiskOnly: true}
 	mb, _ := json.Marshal(meta)
 	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil { return err }
 	stopVMKeepDisk(sandboxID)

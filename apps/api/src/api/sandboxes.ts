@@ -1696,7 +1696,16 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // reserved on the new host (fresh.hostId != sbx.hostId means that happened).
     if (fresh!.hostId === sbx.hostId) {
       const ok = await reserveCapacity(fresh!.hostId!, { cpu: fresh!.cpu, ramMb: fresh!.ramMb, diskGb: fresh!.diskGb, gpus: fresh!.gpus ?? 0 });
-      if (!ok) return c.json({ error: 'host saturated — cannot start sandbox right now', code: 'capacity', state: fresh!.state }, 503);
+      if (!ok) {
+        // Roll the state claim back before 503ing. Returning with the row
+        // left in 'starting' stranded the sandbox: no host command was ever
+        // enqueued, and every retry hit the claim's 409 in_progress. Rolled
+        // back to 'stopped' (not sbx.state) deliberately: a retryable
+        // failed-start has intact disk and is startable, and an archived
+        // sandbox that got here already unarchived successfully.
+        await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
+        return c.json({ error: 'host saturated — cannot start sandbox right now', code: 'capacity', state: 'stopped' }, 503);
+      }
     }
     await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, id));
     await enqueueHostCommand({

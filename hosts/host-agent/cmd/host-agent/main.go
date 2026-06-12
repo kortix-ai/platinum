@@ -2622,7 +2622,13 @@ func entryFromDisk(sandboxID string) (*vmEntry, error) {
 	}
 	var info struct {
 		Config struct {
-			Net []struct{ Tap, Mac string } `json:"net"`
+			Net  []struct{ Tap, Mac string } `json:"net"`
+			Cpus struct {
+				BootVcpus int `json:"boot_vcpus"`
+			} `json:"cpus"`
+			Memory struct {
+				Size int64 `json:"size"`
+			} `json:"memory"`
 		} `json:"config"`
 	}
 	if err := json.Unmarshal(out, &info); err != nil {
@@ -2645,10 +2651,17 @@ func entryFromDisk(sandboxID string) (*vmEntry, error) {
 	// forget the VM is ondemand-restored and the next stop would take an
 	// incomplete memory snapshot (the exact bug the marker exists to stop).
 	_, oerr := os.Stat(filepath.Join(jailDir, "resumed-ondemand"))
+	// cpu/ramMb come from CH's own config — without them a recovered VM's
+	// next stop writes Cpu:0/RamMb:0 into stop-meta and the disk-only
+	// resume then cold-boots a 0-vCPU VM (failed-start; caught live
+	// 2026-06-13 by the gate's restart-survival test, but the hazard
+	// predates the gate: recovered warm-fork clones had it too).
 	return &vmEntry{
 		jailDir: jailDir, apiSock: apiSock, tapName: tap, mac: mac,
 		ip:              fmt.Sprintf("10.42.%d.%d", hi, lo),
 		resumedOndemand: oerr == nil,
+		cpu:             info.Config.Cpus.BootVcpus,
+		ramMb:           int(info.Config.Memory.Size / (1024 * 1024)),
 	}, nil
 }
 
