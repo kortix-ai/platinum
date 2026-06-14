@@ -1805,9 +1805,17 @@ function TerminalModal({ sandbox, onClose }) {
         term.open(containerRef.current);
         fit.fit();
 
-        // Cookie-only auth: the browser auto-attaches pt session_token on the WS
-        // upgrade since same-origin. No query token needed.
-        const wsUrl = `${location.origin.replace(/^http/, 'ws')}/v1/sandboxes/${sandbox.id}/terminal`;
+        // The dashboard is served by the Vercel frontend (platinum.dev /
+        // www.platinum.dev); its /v1 rewrite proxies HTTP only and CANNOT carry
+        // a WebSocket upgrade. So in prod the terminal WS must hit the API origin
+        // directly (api.platinum.dev -> Cloudflare -> Caddy -> CP, which carries
+        // WS). The pt session cookie is scoped to .platinum.dev, so it is
+        // same-site with api.platinum.dev and still auto-attached on the upgrade
+        // for cookie auth. Localhost / previews stay same-origin.
+        const wsBase = (location.hostname === 'platinum.dev' || location.hostname.endsWith('.platinum.dev'))
+          ? 'wss://api.platinum.dev'
+          : location.origin.replace(/^http/, 'ws');
+        const wsUrl = `${wsBase}/v1/sandboxes/${sandbox.id}/terminal`;
         ws = new WebSocket(wsUrl);
         ws.binaryType = 'arraybuffer';
         ws.onopen    = () => { setStatus('connected'); term.write('\x1b[36m✓ connected — ' + sandbox.id + '\x1b[0m\r\n'); term.focus(); };
