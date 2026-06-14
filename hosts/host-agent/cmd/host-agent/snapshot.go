@@ -306,20 +306,31 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 				return "", fmt.Errorf("ip collision: %s already in use on this host (bridge would conflict)", ip)
 			}
 		}
+		// Release the TAP + IP reserved just above on any error return below. The
+		// clone branch inlines this same teardown after every error; the non-clone
+		// branch used to leak both (TAP eventually swept after 60s, but the IP slot
+		// stayed in usedIPs until a host-agent restart). Guarded: tapName is empty
+		// when the snapshot had no net device, so cleanup is a no-op there.
+		cleanupNet := func() {
+			if tapName != "" {
+				teardownTAP(tapName)
+				releaseIP(ipOct)
+			}
+		}
 		// Build a patched per-sandbox snap dir mirroring the clone-path layout.
 		patchSnapDir := filepath.Join(jailDir, "snap")
-		if err := os.MkdirAll(patchSnapDir, 0755); err != nil { return "", err }
+		if err := os.MkdirAll(patchSnapDir, 0755); err != nil { cleanupNet(); return "", err }
 		var diskDst string
 		if len(cfg.Disks) > 0 { diskDst = cfg.Disks[0].Path }
 		patched, err := patchSnapshotConfig(cfgBytes, mac, mac, tapName, diskDst, filepath.Join(jailDir, "vsock.sock"), filepath.Join(jailDir, "virtiofs.sock"))
-		if err != nil { return "", fmt.Errorf("patch restore config: %w", err) }
+		if err != nil { cleanupNet(); return "", fmt.Errorf("patch restore config: %w", err) }
 		if err := os.WriteFile(filepath.Join(patchSnapDir, "config.json"), patched, 0644); err != nil {
-			return "", err
+			cleanupNet(); return "", err
 		}
 		for _, f := range []string{"state.json", "memory-ranges"} {
 			_ = os.Remove(filepath.Join(patchSnapDir, f))
 			if err := os.Symlink(filepath.Join(snapDir, f), filepath.Join(patchSnapDir, f)); err != nil {
-				return "", fmt.Errorf("symlink %s: %w", f, err)
+				cleanupNet(); return "", fmt.Errorf("symlink %s: %w", f, err)
 			}
 		}
 		snapDir = patchSnapDir
