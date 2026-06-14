@@ -948,11 +948,16 @@ async function cycle(): Promise<void> {
   // CRITICAL: only count HOST-HEALTH errors, never WORKLOAD failures. A bad
   // template, a broken warm-pool refill, or a failing image must NOT drain the
   // whole host for every tenant — that turns a pool/software bug into a
-  // cluster-wide scheduling outage. `failed_start` and `cmd_failed` are
-  // per-sandbox workload outcomes (e.g. the warm pool retrying a template whose
-  // reconfigure/verify fails), so they're excluded here; genuine host death
-  // still surfaces via heartbeat loss, self-test failures, and the CP→host
-  // reachability gate, which remain drain-worthy.
+  // cluster-wide scheduling outage. This is a POSITIVE allow-list of genuine
+  // host-health kinds, NOT a deny-list: a deny-list silently re-introduces the
+  // outage every time a new per-sandbox error kind is added (ch_died and
+  // invm_unreachable — both error-severity, both per-sandbox, neither deduped —
+  // slipped past the old `NOT IN (failed_start, cmd_failed)` filter and could
+  // drain a whole host when one bad image panicked ~10 guests). Per-sandbox
+  // workload outcomes (failed_start, cmd_failed, ch_died, invm_unreachable,
+  // warm_pool_fail, restore_*, vm_disk_*, volume_stranded, …) never count;
+  // genuine host death still surfaces via heartbeat loss, self-test failures,
+  // and the CP→host reachability gate, all of which ARE in the allow-list.
   const autoDrainThr = parseInt(process.env.PT_HOST_HEALTH_AUTO_DRAIN_ERRORS ?? '10');
   if (autoDrainThr > 0) {
     const drained = await db.execute(sql`
@@ -960,7 +965,7 @@ async function cycle(): Promise<void> {
         SELECT host_id, count(*) AS n
           FROM host_events
          WHERE severity = 'error'
-           AND kind NOT IN ('failed_start', 'cmd_failed')
+           AND kind IN ('self_test_fail', 'host_lost', 'proxy_unreachable')
            AND ts > NOW() - INTERVAL '5 minutes'
          GROUP BY host_id
         HAVING count(*) >= ${autoDrainThr}
