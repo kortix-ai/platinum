@@ -46,10 +46,17 @@ const TERMINAL_STATUS_SQL = sql`('done','failed','timeout','cancelled')`;
 // stranded in 'resuming' forever and pinned the reserved capacity — the same
 // 7-day leak class already fixed for 'starting'. The reaper's new-sandbox logic
 // (failed → failed-start + release + delete) is correct for clone/fork.
-// NOT included: 'sandbox.restore' (in-place on an existing sandbox — a failed
-// restore must revert to stopped, not delete) and 'migrating' (rare CP-death
-// mid-migration; adding it risks racing a live migration).
-const LIFECYCLE_OPS_SQL = sql`('sandbox.stop','sandbox.start','sandbox.resume','sandbox.resize_boot','sandbox.clone')`;
+// 'sandbox.restore' (in-place snapshot restore) IS included, but with revert-to-
+// STOPPED semantics, never failed-start+delete: a failed/lost restore left the
+// row stuck 'resuming' — invisible to this reaper when restore wasn't a tracked
+// op (no driving lifecycle cmd in the JOIN), OR, if an older 'done' lifecycle cmd
+// existed, mis-reaped down the guest-dead path to failed-start AND enqueued
+// sandbox.delete — destroying intact rootfs+snapshot. The reaper now branches on
+// cmd_op: a stuck restore reverts to 'stopped' (disk/snapshot intact, user can
+// retry), capacity reconciled from row state by reconcileHostCapacity.
+// NOT included: 'migrating' (rare CP-death mid-migration; adding it risks racing
+// a live migration).
+const LIFECYCLE_OPS_SQL = sql`('sandbox.stop','sandbox.start','sandbox.resume','sandbox.resize_boot','sandbox.clone','sandbox.restore')`;
 
 // Per-sandbox consecutive-failure counter so a single transient ping miss
 // doesn't trip a reconcile.
@@ -1130,12 +1137,12 @@ async function reconcileProvisioningRows(): Promise<void> {
 async function reconcileStuckTransitions(): Promise<void> {
   const rows = await db.execute(sql`
     WITH latest AS (
-      SELECT DISTINCT ON (sandbox_id) sandbox_id, status, finished_at
+      SELECT DISTINCT ON (sandbox_id) sandbox_id, op, status, finished_at
         FROM ${hostCommands}
        WHERE sandbox_id IS NOT NULL AND op IN ${LIFECYCLE_OPS_SQL}
        ORDER BY sandbox_id, created_at DESC
     )
-    SELECT s.id, s.host_id, s.state, s.cpu, s.ram_mb, s.disk_gb, s.gpus, l.status AS cmd_status,
+    SELECT s.id, s.host_id, s.state, s.cpu, s.ram_mb, s.disk_gb, s.gpus, l.status AS cmd_status, l.op AS cmd_op,
            (h.last_heartbeat IS NOT NULL AND h.last_heartbeat > NOW() - INTERVAL '90 seconds') AS host_fresh,
            (l.finished_at IS NOT NULL AND l.finished_at < NOW() - INTERVAL '3 minutes')        AS cmd_settled
       FROM ${sandboxes} s
@@ -1158,6 +1165,16 @@ async function reconcileStuckTransitions(): Promise<void> {
     // ping. (Same authoritative model as reconcileProvisioningRows.)
     if ((row.state === 'starting' || row.state === 'resuming') && row.cmd_status !== 'done') {
       const msg = `reconcile: ${row.state} but driving cmd ${row.cmd_status}`;
+      // In-place restore is non-destructive on failure: the rootfs + snapshot are
+      // intact, so revert to 'stopped' (user can retry /start or /restore) — NEVER
+      // failed-start+delete, which would enqueue sandbox.delete and destroy data.
+      // No releaseCapacity: /restore never incrementally reserved, and stopped
+      // rows are dropped from host allocation by reconcileHostCapacity within 10s.
+      if (row.cmd_op === 'sandbox.restore') {
+        await db.execute(sql`UPDATE ${sandboxes} SET state='stopped', error_message=COALESCE(error_message, ${msg}), stopped_at=NOW() WHERE id=${id} AND state='resuming'`);
+        console.log(`[reconciler] resuming w/ failed restore cmd (${row.cmd_status}) → stopped (data intact, no delete): ${id}`);
+        continue;
+      }
       await db.execute(sql`UPDATE ${sandboxes} SET state='failed-start', error_message=COALESCE(error_message, ${msg}), stopped_at=NOW() WHERE id=${id} AND state IN ('starting','resuming')`);
       if (row.host_id) {
         await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
@@ -1206,6 +1223,13 @@ async function reconcileStuckTransitions(): Promise<void> {
       if (ping === 'alive') {
         await db.execute(sql`UPDATE ${sandboxes} SET state='running' WHERE id=${id} AND state IN ('starting','resuming')`);
         console.log(`[reconciler] stuck ${row.state} (guest alive) → running: ${id}`);
+      } else if (row.cmd_op === 'sandbox.restore') {
+        // A stuck in-place restore whose guest never came up reverts to 'stopped'
+        // (rootfs + snapshot intact), NOT failed-start+delete — same non-destructive
+        // rule as the failed-cmd branch above. Capacity self-heals via row state.
+        const msg = `reconcile: stuck restore, guest dead`;
+        await db.execute(sql`UPDATE ${sandboxes} SET state='stopped', error_message=COALESCE(error_message, ${msg}), stopped_at=NOW() WHERE id=${id} AND state='resuming'`);
+        console.log(`[reconciler] stuck restore (guest dead) → stopped (data intact, no delete): ${id}`);
       } else {
         const msg = `reconcile: stuck ${row.state}, guest dead`;
         await db.execute(sql`UPDATE ${sandboxes} SET state='failed-start', error_message=COALESCE(error_message, ${msg}), stopped_at=NOW() WHERE id=${id} AND state IN ('starting','resuming')`);

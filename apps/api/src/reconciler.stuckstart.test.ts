@@ -20,7 +20,7 @@ test('a failed start/resume cmd reaps to failed-start WITHOUT relying on ping', 
   // The authoritative branch must exist BEFORE the ping call in reconcileStuckTransitions.
   const i = SRC.indexOf('async function reconcileStuckTransitions');
   expect(i).toBeGreaterThan(-1);
-  const seg = SRC.slice(i, i + 3000);
+  const seg = SRC.slice(i, i + 4500);
   const failedBranch = seg.indexOf("cmd_status !== 'done'");
   const pingCall = seg.indexOf('pingInvm(');
   expect(failedBranch, 'must branch on a non-done (failed) driving cmd').toBeGreaterThan(-1);
