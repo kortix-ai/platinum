@@ -1097,8 +1097,22 @@ func reapStaleVM(sandboxID string) {
 			}
 		}
 	}
+	// Full TAP teardown, not a bare `ip link del`: teardownTAP also drops the
+	// per-TAP egress jump+chain (in the right order — nft won't delete a
+	// referenced chain). A bare link-del leaked the chain, so a recycled IP
+	// inherited the dead sandbox's egress policy (connectivity loss / security).
 	if v.tapName != "" {
-		_ = exec.Command("sudo", "ip", "link", "del", v.tapName).Run()
+		teardownTAP(v.tapName)
+	}
+	// Release the IP slot back to the pool. Without this the reaped VM's IP
+	// leaked in usedIPs until a host-agent restart (no periodic pool rebuild),
+	// slowly draining the /16 — and this is the routine heartbeat-driven stale
+	// reap path, so it leaked on every reap. Mirror teardownVM.
+	if v.ip != "" {
+		var hi, lo int
+		if n, _ := fmt.Sscanf(v.ip, "10.42.%d.%d", &hi, &lo); n == 2 {
+			releaseIP((hi << 8) | lo)
+		}
 	}
 	// Release any GPUs the reaped VM was holding back to the pool. Without this,
 	// VFIO group stayed busy in /dev/vfio/<n> (open fd on the dead CH process)
