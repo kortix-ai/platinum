@@ -106,6 +106,32 @@ install -m 0644 /opt/platinum/infra/systemd/platinum-control-plane@.service \
   /etc/systemd/system/platinum-control-plane@.service
 systemctl daemon-reload
 grep -q '^PT_DB_POOL_MAX=' /etc/platinum.env || echo 'PT_DB_POOL_MAX=40' >> /etc/platinum.env
+
+# ── DB migrations (expand-only) — run BEFORE the blue-green swap ──────────────
+# The CP deploys code-first (push-to-main → this script), so a migration a new
+# build depends on MUST be applied before that build takes traffic. Our
+# migrations are expand-only (ADD COLUMN / CREATE INDEX … IF NOT EXISTS), so the
+# still-live OLD color tolerates the additive change during the window, and the
+# NEW color finds the columns it needs the instant cp-swap promotes it. This is
+# the versioned migrator (apps/api/src/db/migrate.ts): it applies only committed
+# drizzle/migrations/*.sql not yet in __drizzle_migrations and is a no-op when
+# nothing is pending. Under \`set -e\` a failure here ABORTS the deploy before
+# the swap — so schema-broken code never reaches the swap's health gate (which
+# only probes /health and would otherwise pass a broken build, exactly how a
+# missing 'sandboxes.name' migration once shipped a 500 to prod).
+echo "▶ applying DB migrations (expand-only) before swap"
+# Resolve the DB url from the LIVE CP process first — that's the value systemd
+# actually loaded (already unquoted/expanded), so it can't drift from what the
+# app uses. Fall back to the env file only for a cold first-deploy when no CP is
+# running yet (strip any surrounding quotes systemd would otherwise have eaten).
+PT_PID=\$(pgrep -f 'src/server.ts' | head -1)
+PT_DBURL=\$(tr '\0' '\n' < /proc/\$PT_PID/environ 2>/dev/null | grep -m1 '^DATABASE_URL=' | cut -d= -f2-)
+if [ -z "\$PT_DBURL" ]; then
+  PT_DBURL=\$(grep -m1 '^DATABASE_URL=' /etc/platinum.env | cut -d= -f2- | tr -d '"')
+fi
+if [ -z "\$PT_DBURL" ]; then echo "FATAL: cannot resolve DATABASE_URL for migrate" >&2; exit 1; fi
+( cd /opt/platinum/apps/api && DATABASE_URL="\$PT_DBURL" /root/.bun/bin/bun src/db/migrate.ts )
+
 bash /opt/platinum/infra/cp-swap.sh
 EOF
 ok "deployed $VERSION to $CP_HOST"

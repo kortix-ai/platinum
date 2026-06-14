@@ -1,0 +1,38 @@
+// Guard: the CP deploy must apply DB migrations BEFORE the blue-green swap.
+//
+// The control plane deploys code-first (push-to-main → infra/deploy-bundle.sh).
+// The swap's health gate only probes /health, so a build that reads a column
+// the DB doesn't have yet passes the gate and then 500s every real request
+// (this is exactly how a missing `sandboxes.name` migration once took prod
+// down). Migrations are expand-only, so running them before the swap is safe —
+// the still-live old color tolerates additive columns. These guards lock that
+// ordering + fail-closed behaviour into the deploy script as source invariants.
+import { test, expect } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const DEPLOY = readFileSync(join(import.meta.dir, '../../../infra/deploy-bundle.sh'), 'utf8');
+
+test('deploy runs the versioned migrator before cp-swap (expand-only ordering)', () => {
+  // Match the actual command invocations, not the comment mentions of either.
+  const migrateAt = DEPLOY.indexOf('bun src/db/migrate.ts');
+  const swapAt    = DEPLOY.indexOf('bash /opt/platinum/infra/cp-swap.sh');
+  expect(migrateAt, 'deploy-bundle.sh must run apps/api/src/db/migrate.ts').toBeGreaterThan(-1);
+  expect(swapAt,    'deploy-bundle.sh must invoke cp-swap.sh').toBeGreaterThan(-1);
+  expect(migrateAt < swapAt, 'migrate MUST run before the blue-green swap').toBe(true);
+});
+
+test('the migrate step does not swallow failures (set -e aborts the deploy)', () => {
+  const line = DEPLOY.split('\n').find((l) => l.includes('bun src/db/migrate.ts')) ?? '';
+  expect(line.length, 'migrate invocation line must exist').toBeGreaterThan(0);
+  // No `|| true` / `|| echo` escape hatch — a failed migration has to abort the
+  // deploy so schema-broken code never reaches the swap.
+  expect(/\|\|\s*(true|echo|:)/.test(line)).toBe(false);
+});
+
+test('migrate resolves DATABASE_URL from the systemd env file (with a live-process fallback)', () => {
+  expect(DEPLOY.includes('/etc/platinum.env')).toBe(true);
+  expect(DEPLOY.includes('DATABASE_URL=')).toBe(true);
+  // Fail loud if it can't find a DB url rather than silently skipping migrations.
+  expect(/cannot resolve DATABASE_URL/i.test(DEPLOY)).toBe(true);
+});
