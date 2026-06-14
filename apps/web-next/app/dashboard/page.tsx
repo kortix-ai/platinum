@@ -781,8 +781,11 @@ function Login({ onAuthed }) {
       mode !== 'forgot' && h('button', {
         disabled: !canCreds || busy,
         onClick: () => submitCreds(mode === 'signup' ? 'sign-up/email' : 'sign-in/email'),
-        className: 'w-full bg-brand-600 hover:bg-brand-500 disabled:opacity-40 text-zinc-50 text-sm py-2 transition',
-      }, busy ? 'working…' : (mode === 'signup' ? 'create account' : 'sign in')),
+        className: 'btn-platinum mt-1',
+      }, h('span', { className: 'btn-cta-label' },
+          busy ? 'working…' : (mode === 'signup' ? 'create account' : 'sign in'),
+          !busy && h('span', { className: 'btn-cta-arrow', 'aria-hidden': true }, '→'),
+        )),
 
       // OAuth providers — rendered only when the backend has the
       // GOOGLE_CLIENT_ID / GITHUB_CLIENT_ID env vars set. Better Auth's
