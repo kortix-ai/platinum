@@ -63,10 +63,15 @@ function Modal({ title, subtitle, onClose, children, footer, wide }: any) {
   },
     h('div', {
       onClick: (e: any) => e.stopPropagation(),
-      className: 'w-full bg-[#0a0a0a] border border-zinc-800',
+      // Cap the panel to the viewport and lay it out as a column so the header
+      // + footer stay pinned while a tall form scrolls inside its own body —
+      // otherwise a form taller than the screen overflows past `items-center`
+      // and clips both the title and the action buttons with no way to reach
+      // them. 90vh leaves room for the p-6 backdrop padding on short screens.
+      className: 'w-full bg-[#0a0a0a] border border-zinc-800 flex flex-col max-h-[90vh] overflow-hidden',
       style: { maxWidth: wide ? '900px' : '640px' },
     },
-      h('div', { className: 'flex items-center justify-between gap-3 px-4 py-3 border-b border-zinc-800' },
+      h('div', { className: 'shrink-0 flex items-center justify-between gap-3 px-4 py-3 border-b border-zinc-800' },
         h('div', null,
           h('div', { className: 'text-zinc-100 text-[15px]' }, title),
           subtitle && h('div', { className: 'text-zinc-500 text-[12px] mt-0.5' }, subtitle),
@@ -77,8 +82,8 @@ function Modal({ title, subtitle, onClose, children, footer, wide }: any) {
           'aria-label': 'close',
         }, '×'),
       ),
-      h('div', { className: 'p-4' }, children),
-      footer && h('div', { className: 'px-4 py-3 border-t border-zinc-800 flex items-center justify-end gap-2' }, footer),
+      h('div', { className: 'p-4 flex-1 min-h-0 overflow-y-auto' }, children),
+      footer && h('div', { className: 'shrink-0 px-4 py-3 border-t border-zinc-800 flex items-center justify-end gap-2' }, footer),
     ),
   );
 }
