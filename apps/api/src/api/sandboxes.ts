@@ -79,9 +79,34 @@ export function deriveAgentReady(sbx: any): boolean | null {
 const withPublicRegion = <T extends { region?: string | null }>(s: T): T & { datacenter: string | null; agent_ready: boolean | null } =>
   ({ ...s, region: publicRegionForDatacenter(s.region ?? null) as any, datacenter: (s.region ?? null) as string | null, agent_ready: deriveAgentReady(s as any) });
 
+// Optional human-friendly sandbox label (Daytona-style "Name"). Letters,
+// numbers, spaces, dots, underscores and hyphens; must start alphanumeric.
+// Unique per-org among non-deleted sandboxes (enforced by the partial unique
+// index sandboxes_org_name_uniq + a pre-check that returns a clean 409).
+const SBX_NAME_MAX = 63;
+const SBX_NAME_RE  = /^[A-Za-z0-9][A-Za-z0-9 ._-]*$/;
+const SBX_NAME_MSG = 'name may contain letters, numbers, spaces, dots, underscores and hyphens, and must start with a letter or number';
+// A blank/whitespace-only string means "no name" — coerce to undefined/null so
+// callers (and the dashboard, which always sends the field) don't 400 on "".
+const sbxNameSchema = z.string().trim().min(1).max(SBX_NAME_MAX).regex(SBX_NAME_RE, SBX_NAME_MSG);
+
+// PATCH /v1/sandboxes/:id body. name is nullable: a blank/whitespace string or
+// explicit null clears the label (the id is displayed again).
+const RenameBody = z.object({
+  name: z.preprocess(
+    (v) => (v == null || (typeof v === 'string' && v.trim() === '') ? null : v),
+    sbxNameSchema.nullable(),
+  ),
+});
+
 const CreateBody = z.object({
   template: z.string().optional(),
   templateID: z.string().optional(),
+  // Optional display name. Absent/blank → the sandbox id is shown instead.
+  name: z.preprocess(
+    (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
+    sbxNameSchema.optional(),
+  ),
   image: ImageSpecZ.optional(),
   // All three (cpu / ram_mb / disk_gb) accept both snake & camel case AND
   // are optional — if the caller doesn't send them, the route handler falls
@@ -699,10 +724,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       | { kind: 'volume_bad';        volId: string; state: string }
       | { kind: 'volume_multihost' }
       | { kind: 'no_capacity'; pinnedHostId: string | null }
+      | { kind: 'name_taken';        name: string }
       | { kind: 'cold';   sbxId: string; placement: { hostId: string; vsockCid: number }; useRestore: boolean; vols: { id: string; backingPath: string; mountPath: string }[] };
 
     let outcome!: SpawnOutcome;
 
+    try {
     await withRetry(() => db.transaction(async (tx) => {
       // Per-org spawn serialization. Released automatically on COMMIT/ROLLBACK.
       // hashtext('sbx-spawn:' || org_id) collides only across unrelated orgs;
@@ -794,8 +821,22 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const sbxRegion = hostRow?.region ?? null;
       const sbxId = `sbx_${ulid()}`;
 
+      // Name uniqueness pre-check. The per-org advisory lock above (non-admins)
+      // serializes same-org spawns, so this read-then-insert can't race within
+      // an org. The partial unique index is the hard backstop (and covers the
+      // admin path, which skips the lock) — a 23505 there is caught post-tx.
+      if (body.name) {
+        const [dupe] = await tx.select({ id: sandboxes.id }).from(sandboxes).where(and(
+          eq(sandboxes.orgId, auth.orgId),
+          eq(sandboxes.name, body.name),
+          sqlExpr`deleted_at IS NULL`,
+        )).limit(1);
+        if (dupe) { outcome = { kind: 'name_taken', name: body.name }; return; }
+      }
+
       await tx.insert(sandboxes).values({
         id: sbxId,
+        name: body.name ?? null,
         orgId: auth.orgId,
         templateId: tpl.id,
         hostId: placement.hostId,
@@ -936,8 +977,21 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
       outcome = { kind: 'cold', sbxId, placement, useRestore, vols };
     }));
+    } catch (e: any) {
+      // Backstop for the name uniqueness race the pre-check can't cover: the
+      // admin path skips the per-org advisory lock, so two concurrent admin
+      // spawns with the same name can both pass the pre-check and collide on
+      // the partial unique index. Surface that as a clean 409, not a 500.
+      if (e?.code === '23505' && String(e?.constraint_name ?? e?.constraint ?? '').includes('org_name')) {
+        return c.json({ error: `name '${raw.name}' is already in use by another active sandbox in this org`, code: 'name_taken', name: raw.name }, 409);
+      }
+      throw e;
+    }
 
     // ── post-tx: surface errors as HTTP, run side effects on success ──
+    if (outcome.kind === 'name_taken') {
+      return c.json({ error: `name '${outcome.name}' is already in use by another active sandbox in this org`, code: 'name_taken', name: outcome.name }, 409);
+    }
     if (outcome.kind === 'cap_exceeded') {
       return c.json({ error: `org sandbox cap reached (${outcome.count}/${outcome.cap}) — delete some, or ask the operator to raise PT_ORG_MAX_SANDBOXES`, count: outcome.count, cap: outcome.cap }, 429);
     }
@@ -1012,7 +1066,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         .from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
       exposed = await exposePorts(sbxId, latest?.metadata, latest?.exposedPorts ?? null, body.expose);
     }
-    return c.json({ id: sbxId, state: finalState, host_id: placement.hostId, via: useRestore ? 'restore' : 'cold-boot', ...(exposed ? { exposed } : {}) }, 201);
+    return c.json({ id: sbxId, name: body.name ?? null, state: finalState, host_id: placement.hostId, via: useRestore ? 'restore' : 'cold-boot', ...(exposed ? { exposed } : {}) }, 201);
   })
 
   // GET /v1/sandboxes — list, scoped by org (admins see all if ?org_id= passed; otherwise own).
@@ -1082,6 +1136,45 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (t) (sbx as any).templateName = t.name;
     }
     return c.json(withPublicRegion(sbx as any));
+  })
+
+  // PATCH /v1/sandboxes/:id — update mutable sandbox fields. Today only `name`
+  // (the display label). Pass name:null or "" to clear it (the id is shown
+  // again). 409 if the name is already used by another active sandbox in the org.
+  .patch('/:id', async (c) => {
+    const { sbx, auth, id } = await loadSbx(c);
+    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    let parsed: { name: string | null };
+    try {
+      parsed = RenameBody.parse(await c.req.json());
+    } catch (e: any) {
+      return c.json({ error: 'invalid body', code: 'invalid_name', detail: e?.errors?.[0]?.message ?? SBX_NAME_MSG }, 400);
+    }
+    const newName = parsed.name; // already trimmed; '' coerced to null by the schema
+    // No-op rename — return the current row unchanged (idempotent PATCH).
+    if (newName === (sbx.name ?? null)) return c.json(withPublicRegion(sbx as any));
+    if (newName) {
+      const [dupe] = await db.select({ id: sandboxes.id }).from(sandboxes).where(and(
+        eq(sandboxes.orgId, sbx.orgId),
+        eq(sandboxes.name, newName),
+        sqlExpr`deleted_at IS NULL`,
+        sqlExpr`id <> ${id}`,
+      )).limit(1);
+      if (dupe) return c.json({ error: `name '${newName}' is already in use by another active sandbox in this org`, code: 'name_taken', name: newName }, 409);
+    }
+    try {
+      await db.update(sandboxes).set({ name: newName }).where(eq(sandboxes.id, id));
+    } catch (e: any) {
+      // Backstop for the rename-vs-rename / rename-vs-create race (no advisory
+      // lock on this path): the partial unique index turns a collision into a
+      // 23505, which we surface as a clean 409 instead of a 500.
+      if (e?.code === '23505' && String(e?.constraint_name ?? e?.constraint ?? '').includes('org_name')) {
+        return c.json({ error: `name '${newName}' is already in use by another active sandbox in this org`, code: 'name_taken', name: newName }, 409);
+      }
+      throw e;
+    }
+    fireForget('audit', audit(auth, 'sandbox.rename', id, c));
+    return c.json(withPublicRegion({ ...sbx, name: newName } as any));
   })
 
   // ── browser terminal: WebSocket bridge between client and in-VM agent's PTY ──

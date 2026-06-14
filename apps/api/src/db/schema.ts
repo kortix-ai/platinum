@@ -293,6 +293,11 @@ export const tokenRevocations = pgTable('token_revocations', {
 
 export const sandboxes = pgTable('sandboxes', {
   id: text('id').primaryKey(),
+  // Optional human-friendly label (Daytona-style "Name"). Null when the caller
+  // didn't supply one — the dashboard then falls back to showing the id. Unique
+  // per-org among non-deleted rows (see nameUniq below): a name is reusable once
+  // the sandbox holding it is destroyed. Renameable via PATCH /v1/sandboxes/:id.
+  name: text('name'),
   orgId: text('org_id').notNull().references(() => bauthOrganization.id),
   templateId: text('template_id').notNull().references(() => templates.id),
   // ON DELETE SET NULL: soft-deleted sandbox rows live on for audit/billing
@@ -415,6 +420,10 @@ export const sandboxes = pgTable('sandboxes', {
   typeIdx:        index('sandboxes_type_idx').on(t.type).where(sql`${t.deletedAt} is null`),
   // One live VM per (host, vsock_cid): the cid-collision guard.
   hostVsockCidUniq: uniqueIndex('sandboxes_host_vsock_cid_uniq').on(t.hostId, t.vsockCid).where(sql`${t.deletedAt} is null and ${t.vsockCid} is not null`),
+  // One live name per org. Partial (deleted_at is null) so a name frees up when
+  // its sandbox is destroyed — matches Daytona's "reusable once destroyed".
+  // NULL names are unconstrained (many sandboxes can be nameless).
+  orgNameUniq: uniqueIndex('sandboxes_org_name_uniq').on(t.orgId, t.name).where(sql`${t.deletedAt} is null and ${t.name} is not null`),
 }));
 
 // Per-sandbox warm-cache replicas. After a sandbox's stop-snap finishes

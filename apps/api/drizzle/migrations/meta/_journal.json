@@ -29,6 +29,13 @@
       "when": 1780431025253,
       "tag": "0003_sandbox_runtime",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1781463857956,
+      "tag": "0004_sandbox_name",
+      "breakpoints": true
     }
   ]
 }

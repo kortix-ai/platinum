@@ -105,6 +105,7 @@ export function SpawnSandboxModal({
     ready[0]
   )?.name ?? '';
 
+  const [name, setName] = useState('');
   const [tpl,  setTpl]  = useState<string>(initialTpl);
   const [cpu,  setCpu]  = useState<number | string>(1);
   const [ram,  setRam]  = useState<number | string>(256);
@@ -151,7 +152,7 @@ export function SpawnSandboxModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ready.length]);
 
-  useEffect(() => { if (open) setErr(''); }, [open]);
+  useEffect(() => { if (open) { setErr(''); setName(''); } }, [open]);
 
   if (!open) return null;
 
@@ -173,6 +174,9 @@ export function SpawnSandboxModal({
     try {
       const body = {
         template: tpl,
+        // Optional display name — omit when blank so the API leaves it unset
+        // (the id is shown instead). Trimmed; the API re-validates + dedupes.
+        ...(name.trim() ? { name: name.trim() } : {}),
         cpu:    Number(cpu),
         ram_mb: Number(ram),
         disk_gb: Number(disk),
@@ -217,6 +221,23 @@ export function SpawnSandboxModal({
     ),
   },
     h('div', { className: 'flex flex-col gap-4' },
+
+      // ── 0. Name (optional) ───────────────────────────────────────────────
+      h('label', { className: 'flex flex-col gap-1' },
+        h('span', { className: labelCls }, 'Name'),
+        h('input', {
+          type: 'text',
+          value: name,
+          onChange: (e: any) => setName(e.target.value),
+          placeholder: 'my-sandbox',
+          maxLength: 63,
+          autoComplete: 'off', spellCheck: false,
+          className: inputCls,
+          onKeyDown: (e: any) => { if (e.key === 'Enter' && tpl && !busy) submit(); },
+        }),
+        h('span', { className: hintCls },
+          'Optional. If blank, the sandbox id is used. Must be unique among your active sandboxes — reusable once one is destroyed.'),
+      ),
 
       // ── 1. Template ──────────────────────────────────────────────────────
       h('label', { className: 'flex flex-col gap-1' },

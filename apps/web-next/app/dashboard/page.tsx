@@ -247,13 +247,20 @@ function ConfirmHost() {
   const [actionErr, setActionErr] = useState('');   // opts.action failure, shown in-modal
   useEffect(() => {
     const sub = (e) => {
-      if (e.type === 'open') { setTyped(''); setBusy(false); setActionErr(''); setActive(e); }
+      // For a free-text prompt (opts.input), seed the field with its default so
+      // the user edits in place; otherwise start empty (confirmWord path).
+      if (e.type === 'open') { setTyped(e.opts?.input?.defaultValue ?? ''); setBusy(false); setActionErr(''); setActive(e); }
     };
     _confirmSubs.add(sub);
     return () => { _confirmSubs.delete(sub); };
   }, []);
   if (!active) return null;
   const { opts, resolve } = active;
+  // Free-text prompt mode: opts.input = { label, placeholder, defaultValue,
+  // validate(value)=>errorString|null }. The confirm button is gated on the
+  // validator passing, and the trimmed value is passed to opts.action / resolve.
+  const inputErr = opts.input?.validate ? opts.input.validate(typed) : null;
+  const inputOk  = !opts.input || !inputErr;
   // Case-insensitive: the label is styled `uppercase`, so users naturally type
   // the word as DISPLAYED — a lowercase resource name then never matched and
   // the confirm button sat silently disabled (no request ever fired).
@@ -264,9 +271,12 @@ function ConfirmHost() {
   // while the modal is up; failure keeps the modal open with the error inline
   // so the user can actually read it (and retry or cancel).
   const onConfirm = async () => {
-    if (!opts.action) return close(true);
+    // Pass the trimmed input value (if any) to the action / resolution so a
+    // prompt can return what the user typed.
+    const val = opts.input ? typed.trim() : undefined;
+    if (!opts.action) return close(opts.input ? val : true);
     setBusy(true); setActionErr('');
-    try { await opts.action(); close(true); }
+    try { await opts.action(val); close(opts.input ? val : true); }
     catch (e) { setActionErr(String(e?.message || e)); setBusy(false); }
   };
   return h(Modal, {
@@ -277,12 +287,26 @@ function ConfirmHost() {
       h('button', { className: 'btn-ghost', disabled: busy, onClick: () => close(false) }, opts.cancelLabel || 'Cancel'),
       h('button', {
         className: danger ? 'btn-danger' : 'btn-primary',
-        disabled: !wordOk || busy,
+        disabled: !wordOk || !inputOk || busy,
         onClick: onConfirm,
       }, busy ? '…' : (opts.confirmLabel || (danger ? 'Delete' : 'Confirm'))),
     ),
   },
     opts.body && h('div', { className: 'text-[13px] text-zinc-300 whitespace-pre-line' }, opts.body),
+    opts.input && h('div', { className: 'mt-4 flex flex-col gap-1' },
+      opts.input.label && h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, opts.input.label),
+      h('input', {
+        autoFocus: true,
+        value: typed,
+        placeholder: opts.input.placeholder,
+        maxLength: opts.input.maxLength,
+        onChange: e => setTyped(e.target.value),
+        onKeyDown: e => { if (e.key === 'Enter' && inputOk && !busy) onConfirm(); },
+        className: 'input',
+      }),
+      inputErr && h('span', { className: 'text-[11px] text-red-400' }, inputErr),
+      opts.input.hint && !inputErr && h('span', { className: 'text-[11px] text-zinc-600' }, opts.input.hint),
+    ),
     opts.confirmWord && h('div', { className: 'mt-4 flex flex-col gap-1' },
       h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' },
         // normal-case: show the word VERBATIM — the parent span is `uppercase`,
@@ -1069,6 +1093,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       const q = (debouncedQuery || '').trim().toLowerCase();
       const visible = q ? r.rows.filter(s =>
         (s.id || '').toLowerCase().includes(q) ||
+        (s.name || '').toLowerCase().includes(q) ||
         (s.templateName || s.template_name || s.template || '').toLowerCase().includes(q) ||
         (s.internalIp || '').toLowerCase().includes(q) ||
         JSON.stringify(s.metadata || {}).toLowerCase().includes(q)) : r.rows;
@@ -1089,7 +1114,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   // Wired into the shared modal. The modal owns the form's submitting state +
   // error rendering; our job is to refresh the list + toast on success.
   const onSpawnCreated = (r) => {
-    toast.success(`spawning ${r.id}${r.warm ? ' · warm' : ''}`);
+    toast.success(`spawning ${r.name || r.id}${r.warm ? ' · warm' : ''}`);
     // Volume list may have flipped 'available' → 'attached'.
     api.get('/v1/volumes').then(rows => setVols((rows || []).filter(v => v.state === 'available'))).catch(() => {});
     setOffset(0); refresh();
@@ -1126,6 +1151,43 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       setData(d => ({ ...d, rows: d.rows.filter(s => s.id !== id), total: Math.max(0, d.total - 1) }));
       await refresh();
     } catch { /* toasted */ }
+  };
+  // Optional display label. Mirrors the API's validation (apps/api CreateBody /
+  // RenameBody) so the user gets instant feedback before the round-trip. Blank
+  // is valid → clears the name (the id is shown again).
+  const validateSbxName = (v) => {
+    const t = (v || '').trim();
+    if (!t) return null;
+    if (t.length > 63) return 'too long — 63 characters max';
+    if (!/^[A-Za-z0-9][A-Za-z0-9 ._-]*$/.test(t))
+      return 'letters, numbers, spaces, dots, underscores, hyphens · must start with a letter or number';
+    return null;
+  };
+  const rename = async (s) => {
+    await confirm({
+      title: 'Rename compute unit',
+      subtitle: s.id,
+      body: 'Optional display name. Leave blank to clear it — the id is shown instead.',
+      input: {
+        label: 'Name',
+        placeholder: 'my-sandbox',
+        defaultValue: s.name || '',
+        maxLength: 63,
+        hint: 'Unique among your active units · reusable once one is destroyed',
+        validate: validateSbxName,
+      },
+      confirmLabel: 'Save',
+      // Runs inside the confirm modal; a 409 (name taken) surfaces inline so the
+      // user can pick another without losing what they typed.
+      action: async (val) => {
+        const newName = (val || '').trim() || null;
+        if (newName === (s.name ?? null)) return; // no-op, just close
+        await api.patch(`/v1/sandboxes/${s.id}`, { name: newName });
+        toast.success(newName ? `renamed to ${newName}` : 'name cleared');
+        setData(d => ({ ...d, rows: d.rows.map(x => x.id === s.id ? { ...x, name: newName } : x) }));
+        await refresh();
+      },
+    });
   };
 
   // State filter dropdown — common states; "all" first.
@@ -1233,6 +1295,8 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       h('table', { className: 'w-full data-table' },
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
           h('tr', null,
+            // Nameless units sort last (￿) so named ones group together.
+            h(SortTh, { sort, onSort, k: (s) => (s.name ? s.name.toLowerCase() : '￿'), label: 'name' }),
             h(SortTh, { sort, onSort, k: 'id',          label: 'id' }),
             h(SortTh, { sort, onSort, k: 'state',       label: 'state' }),
             h(SortTh, { sort, onSort, k: 'type',        label: 'type' }),
@@ -1248,9 +1312,9 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
         ),
         h('tbody', { className: 'divide-y divide-zinc-900' },
           loading && sorted.length === 0
-            ? h('tr', null, h('td', { colSpan: 11, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
+            ? h('tr', null, h('td', { colSpan: 12, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
             : sorted.length === 0
-              ? h('tr', null, h('td', { colSpan: 11, className: 'py-16 text-center' },
+              ? h('tr', null, h('td', { colSpan: 12, className: 'py-16 text-center' },
                   data.total === 0
                     ? h('div', { className: 'flex flex-col items-center gap-3 text-zinc-500' },
                         h('div', { className: 'text-[14px] text-zinc-400' }, 'No compute units yet.'),
@@ -1266,6 +1330,17 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
               : sorted.map(s => {
                 const portCount = (s.exposedPorts || s.exposed_ports || []).length;
                 return h('tr', { key: s.id },
+                  // Name — the optional label; click to rename. Falls back to a
+                  // muted dash when unset (the id column still identifies it).
+                  h('td', { className: 'text-[13px] max-w-[200px]' },
+                    h('button', {
+                      onClick: () => rename(s),
+                      title: s.name ? 'rename — click to edit' : 'add a name',
+                      className: 'text-left truncate w-full ' + (s.name
+                        ? 'text-zinc-200 hover:text-white'
+                        : 'text-zinc-600 hover:text-zinc-400 italic'),
+                    }, s.name || '—'),
+                  ),
                   h('td', { className: 'text-zinc-300 text-[13px] font-mono' }, s.id),
                   h('td', null,
                     h('span', { className: 'badge ' + stateColour(s.state) }, s.state || '?'),
@@ -1310,6 +1385,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                     s.state === 'running' && h(IconBtn, { icon: 'pause',  label: 'pause compute unit',     onClick: () => act(s.id, 'pause') }),
                     s.state === 'stopped' && h(IconBtn, { icon: 'resume', label: 'resume compute unit',    onClick: () => act(s.id, 'resume') }),
                     s.state === 'running' && h(IconBtn, { icon: 'fork',   label: 'fork (snapshot+clone)',  onClick: () => act(s.id, 'fork') }),
+                    h(IconBtn, { icon: 'edit',  label: 'rename compute unit', onClick: () => rename(s) }),
                     h(IconBtn, { icon: 'trash', label: 'delete compute unit', onClick: () => del(s.id), danger: true }),
                   ),
                 );

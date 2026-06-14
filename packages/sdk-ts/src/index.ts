@@ -58,6 +58,10 @@ export interface SandboxImageSpec {
 }
 
 export interface SandboxSpec {
+  /** Optional human-friendly label. If omitted, the sandbox id is used as the
+   *  display name. Must be unique among your org's active sandboxes (reusable
+   *  once a sandbox is destroyed); a clash returns 409. */
+  name?:              string;
   /** Pre-built template — name or `tpl_<ULID>`. Mutually exclusive with `image`. */
   template?:          string;
   /** Inline image — either a `Template` builder instance OR a raw `SandboxImageSpec`.
@@ -97,6 +101,8 @@ export interface SandboxSpec {
 
 export interface SandboxState {
   id: string;
+  /** Display label, or null when none was set (fall back to `id`). */
+  name: string | null;
   orgId: string;
   templateId: string;
   hostId: string | null;
@@ -264,13 +270,13 @@ export class Platinum {
       // controls via waitTimeoutMs.
       const rpcMs = wait ? (opts?.waitTimeoutMs ?? 60_000) + 30_000 : this.timeoutMs;
       const created = await this.request<{
-        id: string; state: string; host_id: string; warm?: boolean;
+        id: string; name?: string | null; state: string; host_id: string; warm?: boolean;
         exposed?: Array<{ port: number; url: string; token?: string; public: boolean }>;
       }>(
         'POST', '/v1/sandboxes', body, { query, timeoutMs: rpcMs },
       );
       return new Sandbox(this, created.id, {
-        state: created.state, hostId: created.host_id, warm: created.warm,
+        state: created.state, name: created.name ?? null, hostId: created.host_id, warm: created.warm,
         exposed: created.exposed,
       });
     },
@@ -281,6 +287,10 @@ export class Platinum {
       });
     },
     delete: async (id: string): Promise<void> => { await this.request('DELETE', `/v1/sandboxes/${id}`); },
+    /** Set or clear a sandbox's display label by id. Pass null/'' to clear it.
+     *  Throws PlatinumError(409) if another active sandbox already uses the name. */
+    rename: async (id: string, name: string | null): Promise<SandboxState> =>
+      this.request('PATCH', `/v1/sandboxes/${id}`, { name }),
   };
 
   readonly templates = {
@@ -307,6 +317,7 @@ export class Platinum {
 
 export interface SandboxInit {
   state?: string;
+  name?:  string | null;
   hostId?: string | null;
   warm?:  boolean;
   /** Ports the create() call already exposed via the inline `expose:` field
@@ -317,6 +328,8 @@ export interface SandboxInit {
 export class Sandbox {
   /** True if the create() returned a warm-pool VM (claim, not spawn). */
   readonly warm: boolean;
+  /** Display label set at create (or via .rename()), or null if none. */
+  name: string | null;
   /** Host that runs this sandbox — may change on cross-host resume. */
   hostId: string | null;
   /** Ports that came pre-exposed in the create response (inline `expose:`).
@@ -325,6 +338,7 @@ export class Sandbox {
 
   constructor(public readonly client: Platinum, public readonly id: string, init: SandboxInit = {}) {
     this.warm = !!init.warm;
+    this.name = init.name ?? null;
     this.hostId = init.hostId ?? null;
     this.exposed = init.exposed ?? [];
   }
@@ -339,6 +353,7 @@ export class Sandbox {
   async refresh(): Promise<SandboxState> {
     const s = await this.client.sandboxes.get(this.id);
     this.hostId = s.hostId;
+    this.name = s.name ?? null;
     return s;
   }
 
@@ -368,6 +383,14 @@ export class Sandbox {
     return this.client.request('POST', `/v1/sandboxes/${this.id}/snapshot`, opts ?? {});
   }
   async archive():  Promise<void> { await this.client.request('POST', `/v1/sandboxes/${this.id}/archive`, {}); }
+  /** Set or clear this sandbox's display label. Pass null/'' to clear it (the
+   *  id is shown again). Throws PlatinumError(409) if another active sandbox in
+   *  the org already uses the name. Returns the updated sandbox state. */
+  async rename(name: string | null): Promise<SandboxState> {
+    const s = await this.client.request<SandboxState>('PATCH', `/v1/sandboxes/${this.id}`, { name });
+    this.name = s.name ?? null;
+    return s;
+  }
   async backup():   Promise<{ id: string; backup_state: string }> {
     return this.client.request('POST', `/v1/sandboxes/${this.id}/backup`, {});
   }
