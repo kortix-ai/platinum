@@ -1134,7 +1134,8 @@ async function reconcileProvisioningRows(): Promise<void> {
 // `host_fresh` (host heartbeat < 90s) + `cmd_settled` (driving cmd terminal
 //   for > 3 min) gate that backstop so we never race an in-flight stateUpdate
 //   or a transient CP↔host blip.
-async function reconcileStuckTransitions(): Promise<void> {
+// Exported for the live restore-reaper repro harness (verify/restore-reaper-repro.ts).
+export async function reconcileStuckTransitions(): Promise<void> {
   const rows = await db.execute(sql`
     WITH latest AS (
       SELECT DISTINCT ON (sandbox_id) sandbox_id, op, status, finished_at
