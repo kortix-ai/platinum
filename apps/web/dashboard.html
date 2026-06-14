@@ -2156,7 +2156,7 @@ function NewTemplateModal({ api, onClose, onCreated }) {
       h('div', { className: 'grid grid-cols-2 gap-3' },
         h('div', null, h('div', { className: 'label' }, 'name'),
           h('input', { value: name, onChange: e => setName(e.target.value), placeholder: 'my-python', required: true,
-            pattern: '[a-z0-9][a-z0-9._-]*', className: 'input' })),
+            pattern: '[a-z0-9][a-z0-9._\\-]*', className: 'input' })),
         h('div', null, h('div', { className: 'label' }, 'version'),
           h('input', { value: version, onChange: e => setVersion(e.target.value), placeholder: '1.0.0', required: true,
             className: 'input' })),
