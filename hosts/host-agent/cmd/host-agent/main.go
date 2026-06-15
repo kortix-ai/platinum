@@ -30,6 +30,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/bootwatch"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/family"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/s3"
@@ -3005,11 +3006,10 @@ func guestReadyTimeout() time.Duration {
 // --cmdline comment in startVM). Override with PT_GUEST_PANIC (e.g. =0 to
 // restore the historical loop-forever behaviour, or a positive N for
 // reboot-after-N-seconds).
-func guestPanicArg() string {
-	if v := os.Getenv("PT_GUEST_PANIC"); v != "" {
-		return "panic=" + v
-	}
-	return "panic=-1"
+func guestPanicArg() string { return bootwatch.PanicArg(os.Getenv("PT_GUEST_PANIC")) }
+
+func bootGrace() time.Duration {
+	return bootwatch.Grace(os.Getenv("PT_BOOT_GRACE_S"), guestReadyTimeout())
 }
 
 // --- Boot-readiness watchdog (crashed-sandbox detection) --------------------
@@ -3028,82 +3028,45 @@ func guestPanicArg() string {
 // fires only when the guest NEVER did. Even so, PT_BOOT_WATCHDOG defaults to
 // "mark" (detect + log, do not kill) so the first rollout cannot kill anything;
 // flip to "kill" once the logs confirm it only fires on genuinely dead boots.
-
-func bootWatchdogMode() string {
-	switch os.Getenv("PT_BOOT_WATCHDOG") {
-	case "off":
-		return "off"
-	case "kill":
-		return "kill"
-	default:
-		return "mark" // conservative default: detect + log, never kill
-	}
-}
-
-func bootGrace() time.Duration {
-	if v := os.Getenv("PT_BOOT_GRACE_S"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 && n < 3600 {
-			return time.Duration(n) * time.Second
-		}
-	}
-	// Generous backstop: well past the synchronous create gate
-	// (guestReadyTimeout, default 15s) and any realistic cold boot (1-3s).
-	// Scales up automatically if an operator raises the ready timeout for heavy
-	// custom templates, so a legitimately slow boot is never reaped.
-	if g := 6 * guestReadyTimeout(); g > 90*time.Second {
-		return g
-	}
-	return 90 * time.Second
-}
-
-func bootProbeInterval() time.Duration {
-	if v := os.Getenv("PT_BOOT_PROBE_S"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 && n < 120 {
-			return time.Duration(n) * time.Second
-		}
-	}
-	return 3 * time.Second
-}
-
-// bootWatchdog watches a freshly-started VM until its in-VM agent answers once
-// (handoff) or bootGrace elapses with no answer (dead boot → reap). Spawned per
-// startVM alongside watchCHExit. Cheap: one goroutine that sleeps between vsock
-// pings for at most bootGrace.
+//
+// The decision logic (Tick/Grace/Interval/ParseMode) lives in internal/bootwatch
+// so it is unit-tested independently of this Linux-only package; this function
+// is the thin I/O shell (probe vsock, sleep, kill).
 func bootWatchdog(sandboxID string) {
-	mode := bootWatchdogMode()
-	if mode == "off" {
+	mode := bootwatch.ParseMode(os.Getenv("PT_BOOT_WATCHDOG"))
+	if mode == bootwatch.ModeOff {
 		return
 	}
-	deadline := time.Now().Add(bootGrace())
-	interval := bootProbeInterval()
+	grace := bootGrace()
+	interval := bootwatch.Interval(os.Getenv("PT_BOOT_PROBE_S"))
+	deadline := time.Now().Add(grace)
 	for {
 		time.Sleep(interval)
 
-		// Gone from the tracking map → intentionally stopped/deleted, or already
-		// reaped by watchCHExit (clean CH exit). Nothing for us to do. This is
-		// also how we observe CH death without racing cmd.Wait().
+		// Is the VM still tracked? Gone → intentionally stopped/deleted, or
+		// already reaped by watchCHExit (clean CH exit) — also how we observe CH
+		// death without racing cmd.Wait(). Only probe vsock when still tracked.
 		vmsMu.Lock()
 		_, tracked := vms[sandboxID]
 		vmsMu.Unlock()
-		if !tracked {
-			return
+		alive := false
+		if tracked {
+			alive, _ = guestProbe(sandboxID)
 		}
 
-		// Booted OK → hand off to the heartbeat liveness probe. We never act on
-		// a guest that has answered even once.
-		if alive, _ := guestProbe(sandboxID); alive {
+		switch bootwatch.Tick(mode, tracked, alive, time.Now().After(deadline)) {
+		case bootwatch.ActWait:
+			continue
+		case bootwatch.ActStop, bootwatch.ActHandoff:
+			return // gone, or booted OK and handed off to the heartbeat probe
+		case bootwatch.ActReapMark:
+			log.Printf("[boot-watchdog] %s WOULD be reaped (PT_BOOT_WATCHDOG=mark): in-VM agent never responded within %s of boot", sandboxID, grace)
 			return
-		}
-
-		if time.Now().After(deadline) {
-			msg := fmt.Sprintf("boot-watchdog: in-VM agent never responded within %s of boot — the guest most likely kernel-panicked at init (corrupt rootfs: e.g. /bin, /sbin/dnah-init, or the dynamic loader was deleted)", bootGrace())
-			if mode == "kill" {
-				log.Printf("[boot-watchdog] %s: %s — killing VM", sandboxID, msg)
-				stopVM(sandboxID) // kills the (possibly CPU-pinning) CH + frees TAP/IP/GPU
-				publishSandboxFailed(sandboxID, msg)
-			} else {
-				log.Printf("[boot-watchdog] %s WOULD be reaped (PT_BOOT_WATCHDOG=mark): %s", sandboxID, msg)
-			}
+		case bootwatch.ActReapKill:
+			msg := fmt.Sprintf("boot-watchdog: in-VM agent never responded within %s of boot — the guest most likely kernel-panicked at init (corrupt rootfs: e.g. /bin, /sbin/dnah-init, or the dynamic loader was deleted)", grace)
+			log.Printf("[boot-watchdog] %s: %s — killing VM", sandboxID, msg)
+			stopVM(sandboxID) // kills the (possibly CPU-pinning) CH + frees TAP/IP/GPU
+			publishSandboxFailed(sandboxID, msg)
 			return
 		}
 	}
