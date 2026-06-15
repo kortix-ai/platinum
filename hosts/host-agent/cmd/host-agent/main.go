@@ -2424,7 +2424,16 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		// migration. Pairs with the CH set_tsc_khz-EINVAL-nonfatal patch
 		// (infra/ch/patches/0002): the patch lets the resume happen, this keeps it
 		// correct. Cost is negligible (kvm-clock is a vDSO read like TSC).
-		"--cmdline", "console=ttyS0 root=/dev/vda rw clocksource=kvm-clock init=/sbin/dnah-init "+netCmdline+volCmdline,
+		// panic=-1 (guestPanicArg): a guest whose rootfs is corrupt (user deleted
+		// /bin, /sbin/dnah-init, or the dynamic loader) kernel-panics the moment
+		// the kernel execs init. The kernel default panic=0 then busy-WAITS the
+		// panicked vCPU without ever issuing HLT, so KVM never yields the physical
+		// core — CH stays alive and pins one host CPU at 100% forever (observed
+		// live). panic=-1 reboots instead; a corrupt rootfs reboot-loops (bounded
+		// by the boot-watchdog below) and a rare recoverable panic self-heals.
+		// Behaviour-only — does NOT change MMIO/PCI layout, so the snapshot-restore
+		// determinism guaranteed by max_phys_bits/clocksource is untouched.
+		"--cmdline", "console=ttyS0 root=/dev/vda rw " + guestPanicArg() + " clocksource=kvm-clock init=/sbin/dnah-init " + netCmdline + volCmdline,
 		// max_phys_bits=39: pin the guest physical-address width to a fleet-wide
 		// floor so the PCI/MMIO layout is IDENTICAL on every host and a snapshot
 		// restores anywhere. Hosts differ (E5-2620v3=46, EPYC 7232P=43,
@@ -2539,6 +2548,15 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	// Watch for CH death (kill -9, panic, OOM) and publish failed-start so the
 	// control plane releases capacity + the user sees the truth on /sandboxes/:id.
 	go watchCHExit(sandboxID, cmd)
+
+	// Boot-readiness watchdog: a corrupt-rootfs guest kernel-panics at init and
+	// pins a vCPU forever WITHOUT CH ever exiting — so watchCHExit (which blocks
+	// on cmd.Wait) never fires and the sandbox sits at state=running, unreaped,
+	// burning a core. The create handler already kills a dead-on-arrival guest
+	// synchronously (waitForGuestReady → stopVM); this watchdog is the
+	// belt-and-braces for the resize/start/resume paths that bypass that gate,
+	// and it attaches here at startVM where every boot path converges.
+	go bootWatchdog(sandboxID)
 
 	log.Printf("[host-agent] sandbox %s started (pid=%d cid=%d ip=%s tap=%s)",
 		sandboxID, cmd.Process.Pid, vsockCid, ip, tapName)
@@ -2980,6 +2998,133 @@ func guestReadyTimeout() time.Duration {
 		}
 	}
 	return 15 * time.Second
+}
+
+// guestPanicArg returns the kernel `panic=` cmdline token. Default panic=-1 so
+// a panicked guest reboots instead of busy-spinning a vCPU forever (see the
+// --cmdline comment in startVM). Override with PT_GUEST_PANIC (e.g. =0 to
+// restore the historical loop-forever behaviour, or a positive N for
+// reboot-after-N-seconds).
+func guestPanicArg() string {
+	if v := os.Getenv("PT_GUEST_PANIC"); v != "" {
+		return "panic=" + v
+	}
+	return "panic=-1"
+}
+
+// --- Boot-readiness watchdog (crashed-sandbox detection) --------------------
+//
+// Mirrors a Kubernetes startupProbe handing off to a livenessProbe: probe the
+// in-VM agent until it answers once (the guest booted → hand off to the 30s
+// heartbeat liveness probe and stop watching) or until bootGrace elapses with
+// no answer EVER (the guest never booted → kill it + publish failed-start).
+//
+// Why "never answered once" is a safe kill signal (and mid-life ping-failure is
+// NOT — see the heartbeat probe's "NEVER used to flip state" note): a healthy
+// cold boot answers in 1-3s, and any boot slower than guestReadyTimeout (15s)
+// is already rejected by the create gate, so a box silent at 90s is
+// unambiguously dead. This is immune to the false-positive class that makes
+// killing-on-missed-ping dangerous — a busy-but-alive guest still answers; this
+// fires only when the guest NEVER did. Even so, PT_BOOT_WATCHDOG defaults to
+// "mark" (detect + log, do not kill) so the first rollout cannot kill anything;
+// flip to "kill" once the logs confirm it only fires on genuinely dead boots.
+
+func bootWatchdogMode() string {
+	switch os.Getenv("PT_BOOT_WATCHDOG") {
+	case "off":
+		return "off"
+	case "kill":
+		return "kill"
+	default:
+		return "mark" // conservative default: detect + log, never kill
+	}
+}
+
+func bootGrace() time.Duration {
+	if v := os.Getenv("PT_BOOT_GRACE_S"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n < 3600 {
+			return time.Duration(n) * time.Second
+		}
+	}
+	// Generous backstop: well past the synchronous create gate
+	// (guestReadyTimeout, default 15s) and any realistic cold boot (1-3s).
+	// Scales up automatically if an operator raises the ready timeout for heavy
+	// custom templates, so a legitimately slow boot is never reaped.
+	if g := 6 * guestReadyTimeout(); g > 90*time.Second {
+		return g
+	}
+	return 90 * time.Second
+}
+
+func bootProbeInterval() time.Duration {
+	if v := os.Getenv("PT_BOOT_PROBE_S"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n < 120 {
+			return time.Duration(n) * time.Second
+		}
+	}
+	return 3 * time.Second
+}
+
+// bootWatchdog watches a freshly-started VM until its in-VM agent answers once
+// (handoff) or bootGrace elapses with no answer (dead boot → reap). Spawned per
+// startVM alongside watchCHExit. Cheap: one goroutine that sleeps between vsock
+// pings for at most bootGrace.
+func bootWatchdog(sandboxID string) {
+	mode := bootWatchdogMode()
+	if mode == "off" {
+		return
+	}
+	deadline := time.Now().Add(bootGrace())
+	interval := bootProbeInterval()
+	for {
+		time.Sleep(interval)
+
+		// Gone from the tracking map → intentionally stopped/deleted, or already
+		// reaped by watchCHExit (clean CH exit). Nothing for us to do. This is
+		// also how we observe CH death without racing cmd.Wait().
+		vmsMu.Lock()
+		_, tracked := vms[sandboxID]
+		vmsMu.Unlock()
+		if !tracked {
+			return
+		}
+
+		// Booted OK → hand off to the heartbeat liveness probe. We never act on
+		// a guest that has answered even once.
+		if alive, _ := guestProbe(sandboxID); alive {
+			return
+		}
+
+		if time.Now().After(deadline) {
+			msg := fmt.Sprintf("boot-watchdog: in-VM agent never responded within %s of boot — the guest most likely kernel-panicked at init (corrupt rootfs: e.g. /bin, /sbin/dnah-init, or the dynamic loader was deleted)", bootGrace())
+			if mode == "kill" {
+				log.Printf("[boot-watchdog] %s: %s — killing VM", sandboxID, msg)
+				stopVM(sandboxID) // kills the (possibly CPU-pinning) CH + frees TAP/IP/GPU
+				publishSandboxFailed(sandboxID, msg)
+			} else {
+				log.Printf("[boot-watchdog] %s WOULD be reaped (PT_BOOT_WATCHDOG=mark): %s", sandboxID, msg)
+			}
+			return
+		}
+	}
+}
+
+// publishSandboxFailed reports a failed-start (with a custom diagnostic) to the
+// control plane via the commands/complete side-channel, so the CP releases
+// capacity and the user sees the reason on /sandboxes/:id. Mirrors the
+// synthetic-death post in releaseDeadVM.
+func publishSandboxFailed(sandboxID, errMsg string) {
+	body := map[string]any{
+		"commandId":    fmt.Sprintf("boot-watchdog-%s", sandboxID),
+		"status":       "failed",
+		"errorMessage": errMsg,
+		"sandboxStateUpdate": map[string]any{
+			"sandboxId":    sandboxID,
+			"state":        "failed-start",
+			"errorMessage": errMsg,
+		},
+	}
+	_ = postJSON(fmt.Sprintf("/internal/hosts/%s/commands/complete", hostID), body, nil)
 }
 
 // readCPUUsedPct returns the host's (user+nice+system+iowait+irq+softirq)
