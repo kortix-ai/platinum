@@ -22,29 +22,35 @@ func TestParseMode(t *testing.T) {
 
 func TestTick(t *testing.T) {
 	cases := []struct {
-		name                    string
-		mode                    Mode
-		tracked, alive, expired bool
-		want                    Action
+		name                               string
+		mode                               Mode
+		tracked, everReady, alive, expired bool
+		want                               Action
 	}{
-		// untracked beats everything — never act on a VM that's gone, even past grace
-		{"untracked stops", ModeKill, false, false, true, ActStop},
-		{"untracked beats alive", ModeKill, false, true, false, ActStop},
-		// a guest that answered (even once) always hands off — never reaped
-		{"alive hands off", ModeKill, true, true, false, ActHandoff},
-		{"alive hands off even past grace", ModeKill, true, true, true, ActHandoff},
-		// still booting, within grace → keep waiting
-		{"booting waits", ModeKill, true, false, false, ActWait},
-		{"booting waits (mark)", ModeMark, true, false, false, ActWait},
-		// never answered, past grace → reap per mode
-		{"dead boot, kill mode reaps", ModeKill, true, false, true, ActReapKill},
-		{"dead boot, mark mode logs only", ModeMark, true, false, true, ActReapMark},
+		// untracked beats everything — never act on a VM that's gone (stop→start /
+		// resize reused the slot → epoch mismatch → tracked=false), even past grace
+		{"untracked stops", ModeKill, false, false, false, true, ActStop},
+		{"untracked beats alive", ModeKill, false, false, true, false, ActStop},
+		{"untracked beats everReady", ModeKill, false, true, false, true, ActStop},
+		// a guest answering now always hands off — never reaped
+		{"alive hands off", ModeKill, true, false, true, false, ActHandoff},
+		{"alive hands off even past grace", ModeKill, true, false, true, true, ActHandoff},
+		// a guest that answered once (everReady) is sacred: even silent + past grace
+		// (e.g. later paused / snapshotted) it must NEVER be reaped
+		{"everReady never reaped (silent, past grace, kill)", ModeKill, true, true, false, true, ActHandoff},
+		{"everReady never reaped (mark)", ModeMark, true, true, false, true, ActHandoff},
+		// still booting, never-ready, within grace → keep waiting
+		{"booting waits", ModeKill, true, false, false, false, ActWait},
+		{"booting waits (mark)", ModeMark, true, false, false, false, ActWait},
+		// never answered AT ALL, past grace → reap per mode
+		{"dead boot, kill mode reaps", ModeKill, true, false, false, true, ActReapKill},
+		{"dead boot, mark mode logs only", ModeMark, true, false, false, true, ActReapMark},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := Tick(c.mode, c.tracked, c.alive, c.expired); got != c.want {
-				t.Errorf("Tick(%v,tracked=%v,alive=%v,expired=%v) = %v, want %v",
-					c.mode, c.tracked, c.alive, c.expired, got, c.want)
+			if got := Tick(c.mode, c.tracked, c.everReady, c.alive, c.expired); got != c.want {
+				t.Errorf("Tick(%v,tracked=%v,everReady=%v,alive=%v,expired=%v) = %v, want %v",
+					c.mode, c.tracked, c.everReady, c.alive, c.expired, got, c.want)
 			}
 		})
 	}
@@ -58,12 +64,14 @@ func TestTick_HealthyBootNeverReaped(t *testing.T) {
 	seq := []struct{ alive, expired bool }{
 		{false, false}, {false, false}, {false, false}, {true, false},
 	}
+	everReady := false
 	for i, s := range seq {
-		act := Tick(ModeKill, true, s.alive, s.expired)
+		act := Tick(ModeKill, true, everReady, s.alive, s.expired)
 		if act == ActReapKill || act == ActReapMark {
 			t.Fatalf("tick %d: healthy boot was reaped (%v)", i, act)
 		}
 		if s.alive {
+			everReady = true // caller records it on the vmEntry
 			if act != ActHandoff {
 				t.Fatalf("tick %d: alive guest did not hand off (%v)", i, act)
 			}
@@ -74,6 +82,16 @@ func TestTick_HealthyBootNeverReaped(t *testing.T) {
 		}
 	}
 	t.Fatal("never handed off")
+}
+
+// Once a box has answered (everReady), a subsequent silent window past grace —
+// e.g. a deliberate /pause or snapshot that freezes the guest while it's still
+// in the vms map — must hand off, never reap. Regression guard for the
+// adversarial "pause within boot window" finding.
+func TestTick_PausedAfterReadyNeverReaped(t *testing.T) {
+	if got := Tick(ModeKill, true, true /*everReady*/, false /*frozen*/, true /*past grace*/); got != ActHandoff {
+		t.Fatalf("a once-ready, now-paused box was not handed off: %v", got)
+	}
 }
 
 func TestGrace(t *testing.T) {

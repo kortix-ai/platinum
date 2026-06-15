@@ -50,19 +50,26 @@ const (
 
 // Tick decides the action for one probe iteration. Pure: no I/O, no clock.
 //
-//	tracked — is the VM still in the host's vms map? (false ⇒ intentionally
-//	          stopped/deleted, or already reaped by watchCHExit on a clean exit)
-//	alive   — did the in-VM agent answer the vsock ping this tick?
-//	expired — has the boot-grace deadline passed?
+//	tracked   — is THIS boot still the current occupant of the vms slot? (the
+//	            caller checks both presence AND a per-boot epoch, so a stop→start
+//	            or resize that reused the sandboxID reports tracked=false here —
+//	            this is what stops a stale watchdog from reaping a healthy
+//	            replacement VM)
+//	everReady — has the in-VM agent answered at least once during THIS boot
+//	            (recorded on the vmEntry by the create gate / heartbeat / this
+//	            watchdog)? A box that ever came up — including one later paused
+//	            or snapshotted, which then stops answering — must never be reaped.
+//	alive     — did the agent answer the vsock ping on this very tick?
+//	expired   — has the boot-grace deadline passed?
 //
-// Precedence is deliberate: untracked beats everything (don't act on a VM that's
-// gone); a guest that has answered EVEN ONCE always hands off (never reap a box
-// that came up); only a still-tracked, never-answered, past-grace box is reaped.
-func Tick(mode Mode, tracked, alive, expired bool) Action {
+// Precedence is deliberate: untracked beats everything; a guest that answered
+// even once (everReady) or is answering now always hands off; only a
+// still-tracked, NEVER-ready, past-grace box is reaped.
+func Tick(mode Mode, tracked, everReady, alive, expired bool) Action {
 	if !tracked {
 		return ActStop
 	}
-	if alive {
+	if everReady || alive {
 		return ActHandoff
 	}
 	if expired {
