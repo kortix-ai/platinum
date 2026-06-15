@@ -98,24 +98,14 @@ const DYNAMIC_REAP_HOURS = 48;     // abandoned gens (0 live, unused this long) 
 const DYNAMIC_MAX_WARM = 5;        // bound concurrent warm gens per prefix (multi-env headroom)
 type DynamicSnapshot = Omit<SnapshotConfig, "template" | "snapshotName"> & { prefix: string };
 const DYNAMIC_SNAPSHOTS: DynamicSnapshot[] = [
-  // Kortix-provider default runtime: its pt-agent daemon boots on KORTIX_WARM_POOL=1
-  // into runPoolMode, which SCAFFOLD-WARMS the seed — materializes the baked
-  // scaffold at /workspace, drives opencode's per-directory project init to
-  // completion, and pre-creates+pins a root session — BEFORE idling. cpu/ram/disk
-  // MUST equal the template defaults (2/4096/20) or restore_clone placement never matches.
-  // NOTE: 0 running spares — this bakes a snapshot that is restore_clone-forked on
-  // demand (NOT a warm pool of live VMs); the only VM is the ephemeral builder.
-  // CAPTURE GATE: wait for the pinned-session file, NOT a bare HTTP 200. The old
-  // readyHttp{4096,"/"} fired the instant opencode's socket BOUND — long before
-  // any /workspace init — so the snapshot froze opencode COLD and every fork paid
-  // the ~3.2s project-init + first-session-create on its hot path. The pin file
-  // existing proves the snapshot froze a genuinely-warm opencode + listed root,
-  // so forks resume runtime-ready instantly and ensure resolves 'healed'. Lenient
-  // for this (non-stateful) entry: if it never appears it snapshots anyway (== old cold behaviour).
-  { prefix: "kortix-default-", cpu: 2, ramMb: 4096, diskGb: 20,
-    envVars:   { KORTIX_WARM_POOL: "1" },
-    readyCmd: "test -f /var/run/kortix/opencode-session-id",
-    readyCmdTimeoutSec: 300 },
+  // (2026-06-15) kortix-default- dynamic warm-pool RETIRED. Kortix now ships ONE
+  // capture='stateful' template (comp builds it WARM — KORTIX_WARM_POOL=1
+  // scaffold-warms opencode + pins a root session, capture gated on the pin file
+  // — and prunes the predecessor, so exactly one). That single stateful-<id>
+  // snapshot is the only warm artifact, restore_clone-forked on demand: NO warm
+  // pool, NO per-gen warm-<name> multi-snapshots. Keeping this entry made
+  // dynamicResolved (warm-<name>) shadow the warm stateful-<id> in the spawn
+  // path, so every fork cold-booted opencode (~6s wall). Stateful owns kortix warm.
 ];
 const dynamicResolved = new Map<string, SnapshotConfig>(); // template name → resolved cfg
 
