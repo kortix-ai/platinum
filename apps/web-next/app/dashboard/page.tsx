@@ -2439,7 +2439,7 @@ function usageBucketLabel(iso, bucket) {
 }
 
 function UsageHistoryChart({ api, authedAt }) {
-  const [rangeIdx, setRangeIdx] = useState(2); // default 30d
+  const [rangeIdx, setRangeIdx] = useState(1); // default 7d
   const [metric, setMetric] = useState('cost');
   const [series, setSeries] = useState(null);
   const [err, setErr] = useState('');
@@ -2602,7 +2602,7 @@ function BillingBySandboxTable({ rows }) {
     cost_usd: r.cost_usd || 0,
   })), [rows]);
   const { sorted, sort, onSort } = useSorted(list, 'cost_usd', 'desc');
-  const pg = usePaged(sorted, 25, `${sort.key}:${sort.dir}`);
+  const pg = usePaged(sorted, 10, `${sort.key}:${sort.dir}`);
   if (rows == null) return h('div', { className: 'text-zinc-600 text-[12px] mb-2' }, 'loading…');
   if (!list.length) return h('div', { className: 'frame text-zinc-600 text-[12px] px-3 py-2 mb-2' }, 'no per-sandbox usage in this window yet');
   return h(React.Fragment, null,
@@ -2643,7 +2643,7 @@ function BillingByEventTable({ byEvent }) {
     [byEvent],
   );
   const { sorted, sort, onSort } = useSorted(rows, 'micros', 'desc');
-  const pg = usePaged(sorted, 25, `${sort.key}:${sort.dir}`);
+  const pg = usePaged(sorted, 10, `${sort.key}:${sort.dir}`);
   return h(React.Fragment, null,
     h('div', { className: 'frame overflow-x-auto' },
       h('table', { className: 'w-full data-table' },
