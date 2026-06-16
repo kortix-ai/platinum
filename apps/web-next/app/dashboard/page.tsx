@@ -146,19 +146,22 @@ function usePaged(rows, defaultSize = 25, resetKey = null) {
 function TablePager({ page, pages, total, size, setSize, setPage, noun = 'item', nounPlural = null }) {
   if (total <= 10) return null; // no chrome when everything fits on the smallest page
   const label = total === 1 ? noun : (nounPlural || noun + 's');
-  const nav = (label, to, disabled) => h('button', {
-    onClick: () => !disabled && setPage(to), disabled, title: label,
-    className: 'icon-btn ' + (disabled ? 'opacity-30 pointer-events-none' : ''),
-  }, label);
-  return h('div', { className: 'flex items-center gap-3 mt-2 text-[12px] text-zinc-500' },
-    h('select', { value: size, onChange: e => setSize(Number(e.target.value)),
-      className: 'input !h-7 !py-0 !px-2 text-[12px] w-auto' },
-      [10, 25, 50, 100].map(n => h('option', { key: n, value: n }, `${n} / page`)),
+  const nav = (glyph, to, disabled) => h('button', {
+    onClick: () => !disabled && setPage(to), disabled, title: `page ${to}`,
+    className: 'icon-btn !w-7 !h-7 ' + (disabled ? 'opacity-30 pointer-events-none' : ''),
+  }, glyph);
+  return h('div', { className: 'flex flex-wrap items-center gap-x-4 gap-y-2 mt-3 text-[12px] text-zinc-500' },
+    h('div', { className: 'flex items-center gap-3' },
+      h('select', {
+        value: size, onChange: e => setSize(Number(e.target.value)),
+        className: 'input text-[12px]',
+        style: { width: 'auto', height: '28px', lineHeight: '26px', paddingTop: 0, paddingBottom: 0 },
+      }, [10, 25, 50, 100].map(n => h('option', { key: n, value: n }, `${n} / page`))),
+      h('span', { className: 'tabular-nums whitespace-nowrap' }, `${total.toLocaleString()} ${label}`),
     ),
-    h('span', { className: 'tabular-nums' }, `${total.toLocaleString()} ${label}`),
-    h('div', { className: 'ml-auto flex items-center gap-2' },
-      h('span', { className: 'tabular-nums' }, `Page ${page} of ${pages}`),
-      h('div', { className: 'flex gap-1' },
+    h('div', { className: 'flex items-center gap-2 ml-auto' },
+      h('span', { className: 'tabular-nums whitespace-nowrap' }, `Page ${page} of ${pages}`),
+      h('div', { className: 'flex items-center gap-0.5' },
         nav('«', 1, page <= 1),
         nav('‹', page - 1, page <= 1),
         nav('›', page + 1, page >= pages),
@@ -2458,7 +2461,7 @@ function UsageHistoryChart({ api, authedAt }) {
   const tickEvery = Math.max(0, Math.floor(data.length / 8));
 
   return h('div', { className: 'frame bg-zinc-950/40 p-5 mb-6' },
-    h('div', { className: 'flex items-center gap-3 mb-4' },
+    h('div', { className: 'flex flex-wrap items-center gap-x-3 gap-y-2 mb-4' },
       h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'usage history'),
       h('div', { className: 'ml-auto flex gap-1' },
         USAGE_METRICS.map(x => h('button', {
@@ -2486,16 +2489,26 @@ function UsageHistoryChart({ api, authedAt }) {
           ),
         ),
     ),
-    h('div', { className: 'mt-4 px-1' },
+    h('div', { className: 'mt-5' },
+      h('div', { className: 'flex items-center gap-2 mb-2 text-[10px] uppercase tracking-wider text-zinc-600' },
+        h('svg', { width: 12, height: 12, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round' },
+          h('polyline', { points: '15 18 9 12 15 6' }), h('polyline', { points: '9 18 3 12 9 6' })),
+        h('span', null, 'drag to change range'),
+      ),
       h('input', {
         type: 'range', min: 0, max: USAGE_RANGES.length - 1, step: 1, value: rangeIdx,
         onChange: e => setRangeIdx(Number(e.target.value)),
-        className: 'w-full accent-brand-500 cursor-pointer',
+        className: 'usage-slider', 'aria-label': 'time range',
+        style: (() => {
+          const pct = (rangeIdx / (USAGE_RANGES.length - 1)) * 100;
+          return { background: `linear-gradient(to right, #d4d4d8 0%, #d4d4d8 ${pct}%, #3f3f46 ${pct}%, #3f3f46 100%)` };
+        })(),
       }),
-      h('div', { className: 'flex justify-between text-[11px] mt-1' },
+      h('div', { className: 'flex justify-between mt-2' },
         USAGE_RANGES.map((r, i) => h('button', {
           key: r.key, onClick: () => setRangeIdx(i),
-          className: (i === rangeIdx ? 'text-brand-400' : 'text-zinc-500 hover:text-zinc-300'),
+          className: 'text-[11px] px-1.5 py-0.5 -mx-1 transition-colors ' +
+            (i === rangeIdx ? 'text-zinc-100 font-medium' : 'text-zinc-500 hover:text-zinc-300'),
         }, r.key)),
       ),
     ),
