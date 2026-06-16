@@ -196,6 +196,37 @@ details > summary::-webkit-details-marker { display: none; }
 }
 .btn-danger:hover:not(:disabled) { color: #fca5a5; border-color: #b91c1c; }
 
+/* ── filled emerald — the affirmative primary action in modals/dialogs.
+ *    Same filled weight as .btn-primary but on the brand green (.b-run #34d399),
+ *    with near-black text for AA contrast. Used for "Confirm / Apply / Drain". */
+.btn-success {
+  display: inline-flex; align-items: center; justify-content: center; gap: .4rem;
+  background: #34d399; color: #052e1b; padding: 0 1rem; height: var(--ctl-h);
+  font-size: 13px; font-weight: 500; border: 0; cursor: pointer;
+  box-sizing: border-box; transition: background .12s;
+}
+.btn-success:hover:not(:disabled) { background: #6ee7b7; }
+.btn-success:disabled { opacity: .35; cursor: not-allowed; }
+
+/* Filled-red sibling for irreversible confirms (delete/quarantine) where the
+ * outline .btn-danger reads too quiet for a primary modal action. */
+.btn-danger-solid {
+  display: inline-flex; align-items: center; justify-content: center; gap: .4rem;
+  background: #dc2626; color: #fef2f2; padding: 0 1rem; height: var(--ctl-h);
+  font-size: 13px; font-weight: 500; border: 0; cursor: pointer;
+  box-sizing: border-box; transition: background .12s;
+}
+.btn-danger-solid:hover:not(:disabled) { background: #ef4444; }
+.btn-danger-solid:disabled { opacity: .35; cursor: not-allowed; }
+
+/* Dialog entrance — backdrop fades, panel pops. Kept tiny + GPU-cheap so the
+ * modal feels instant, not animated-for-its-own-sake. */
+@keyframes dlgFade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes dlgPop  { from { opacity: 0; transform: translateY(6px) scale(.98); } to { opacity: 1; transform: none; } }
+.dlg-fade { animation: dlgFade .12s ease-out; }
+.dlg-pop  { animation: dlgPop .14s cubic-bezier(.16,1,.3,1); }
+@media (prefers-reduced-motion: reduce) { .dlg-fade, .dlg-pop { animation: none; } }
+
 .btn-ghost {
   color: #a1a1aa; padding: .35rem .55rem; font-size: 12px;
   cursor: pointer; background: transparent; border: 0; transition: color .12s;
