@@ -235,7 +235,7 @@ func handle(c net.Conn) {
 // Caller writes keystrokes; we write PTY output.
 func handlePTY(c net.Conn, r req) {
 	cmd := ptyShellCmd()
-	if len(r.Cmd) > 0 { cmd = exec.Command(r.Cmd[0], r.Cmd[1:]...) }
+	if len(r.Cmd) > 0 { cmd = exec.Command(r.Cmd[0], r.Cmd[1:]...) } // caller-specified command overrides the default shell
 	cmd.Env = append(os.Environ(), "TERM=xterm-256color")
 	ptmx, err := pty.Start(cmd)
 	if err != nil { writeJSON(c, resp{OK: false, Error: err.Error()}); return }

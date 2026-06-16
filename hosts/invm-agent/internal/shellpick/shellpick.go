@@ -20,10 +20,14 @@ var (
 )
 
 // Resolve returns the path to a usable login shell. It first resolves each name
-// via $PATH (so /usr/bin/bash is found even when the /bin symlink is gone), then
-// falls back to the explicit absolute paths in order. If nothing resolves it
-// returns the last absPath as a last-resort (the caller's exec will surface the
-// ENOENT, matching the historical behaviour). Panics only if both slices empty.
+// via $PATH (LookPath verifies the executable bit), so /usr/bin/bash is found
+// even when the /bin symlink is gone. It then falls back to the explicit
+// absolute paths in order, requiring each to be a non-directory with the exec
+// bit set — matching LookPath's check, so the fallback can't hand the caller a
+// non-executable file (e.g. a chmod-000 /usr/bin/bash) that would fail at
+// pty.Start. If nothing resolves it returns the last absPath as a last resort
+// (the caller's exec surfaces the ENOENT, matching historical behaviour), or
+// /bin/sh when absPaths is empty.
 func Resolve(names, absPaths []string) string {
 	for _, name := range names {
 		if p, err := exec.LookPath(name); err == nil {
@@ -31,7 +35,7 @@ func Resolve(names, absPaths []string) string {
 		}
 	}
 	for _, p := range absPaths {
-		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
 			return p
 		}
 	}

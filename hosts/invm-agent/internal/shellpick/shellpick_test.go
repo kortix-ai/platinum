@@ -82,6 +82,24 @@ func TestResolve_SkipsDirectories(t *testing.T) {
 	}
 }
 
+// A non-executable file at an abs path must be skipped (a chmod-000 /usr/bin/bash
+// would otherwise be returned and fail at pty.Start — the exact disconnect symptom).
+func TestResolve_SkipsNonExecutable(t *testing.T) {
+	root := t.TempDir()
+	setPATH(t, "")
+	noexec := filepath.Join(root, "usr/bin/bash")
+	if err := os.MkdirAll(filepath.Dir(noexec), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(noexec, []byte("x"), 0o644); err != nil { // no exec bit
+		t.Fatal(err)
+	}
+	realSh := writeExe(t, root, "sh")
+	if got := Resolve(nil, []string{noexec, realSh}); got != realSh {
+		t.Errorf("got %q, want %q (must skip non-executable bash)", got, realSh)
+	}
+}
+
 func TestDefaults_UsrBeforeBin(t *testing.T) {
 	// Regression: /usr/bin must be tried before /bin so a deleted /bin symlink
 	// doesn't shadow the surviving real shell.
