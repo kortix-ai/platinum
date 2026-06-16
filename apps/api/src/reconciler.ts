@@ -1169,13 +1169,20 @@ async function reconcileDrainingHosts(): Promise<void> {
          AND snap_refs_rootfs_key IS NOT NULL AND snap_refs_mem_key IS NOT NULL
        LIMIT ${DRAIN_MIGRATIONS_PER_CYCLE}
     `);
-    for (const s of (stopped as any[])) {
+    const stoppedRows = stopped as any[];
+    for (let i = 0; i < stoppedRows.length; i++) {
+      const s = stoppedRows[i];
+      // Fan out across compatible targets (round-robin) instead of piling every
+      // evacuation onto targets[0] — that saturates one peer's inbound S3-GET
+      // pipe. `targets` is sorted lowest-CPU-first, so i % len still prefers the
+      // lighter hosts across the spread.
+      const tgt = targets[i % targets.length];
       try {
-        await migrateSandbox(s.id as string, { targetHostId: targets[0].id, keepStopped: true });
+        await migrateSandbox(s.id as string, { targetHostId: tgt.id, keepStopped: true });
         // moved off the draining host → the maintenance notice is fulfilled.
         await db.update(sandboxes).set({ metadata: sql`${sandboxes.metadata} - 'maintenance'` })
           .where(eq(sandboxes.id, s.id as string)).catch(() => {});
-        console.log(`[reconciler] drain ${dh.id}: cold-migrated stopped ${s.id} → ${targets[0].id}`);
+        console.log(`[reconciler] drain ${dh.id}: cold-migrated stopped ${s.id} → ${tgt.id}`);
       } catch (e: any) {
         console.warn(`[reconciler] drain ${dh.id}: ${s.id} cold-migrate failed (will retry): ${e.message}`);
       }

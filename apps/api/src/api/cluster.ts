@@ -168,16 +168,30 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await db.update(hosts).set({ state: 'draining' }).where(eq(hosts.id, id));
 
     const forced: string[] = [];
+    const ridingOutReboot: string[] = [];
     const notified: string[] = [];
     let restartAfter: number | undefined;
     if (mode === 'now') {
-      // stop running sandboxes now → reconciler cold-migrates them off.
-      for (const s of running) {
-        try {
-          await db.update(sandboxes).set({ state: 'stopping' }).where(eq(sandboxes.id, s.id));
-          await enqueueHostCommand({ hostId: id, sandboxId: s.id, op: 'sandbox.stop', payload: { sandboxId: s.id } });
-          forced.push(s.id);
-        } catch { /* best-effort */ }
+      // Force-stop running sandboxes now → reconciler cold-migrates them off.
+      // This endpoint must not do LESS than the background drain pass, so mirror
+      // its two invariants (reconciler.ts:1132-1133 / 1165-1169):
+      //   (G7b) with NO compatible target, force-stopping only kills sessions
+      //         without evacuating — so skip it. The host still went 'draining'
+      //         above (stops new placement); the response carries the warning.
+      //   (G7c) only force-stop sandboxes that ACTUALLY have a cross-host S3
+      //         snapshot (rootfs + mem refs). Disk-only / warm-fork VMs can't be
+      //         migrated, so stopping them strands them on the draining host.
+      //         Leave them running — they ride out the reboot on local disk and
+      //         resume same-host.
+      if (targets.length) {
+        for (const s of running) {
+          if (!(s.snapRefsRootfsKey && s.snapRefsMemKey)) { ridingOutReboot.push(s.id); continue; }
+          try {
+            await db.update(sandboxes).set({ state: 'stopping' }).where(eq(sandboxes.id, s.id));
+            await enqueueHostCommand({ hostId: id, sandboxId: s.id, op: 'sandbox.stop', payload: { sandboxId: s.id } });
+            forced.push(s.id);
+          } catch { /* best-effort */ }
+        }
       }
     } else if (mode === 'scheduled') {
       // postpone-with-notice: stamp a maintenance notice the user dashboard
@@ -204,10 +218,11 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       stopped_evacuating: stopped.length,
       running_remaining: running.map((s) => s.id),
       force_stopped: forced,
+      riding_out_reboot: ridingOutReboot,
       notified, restart_after: restartAfter,
       note: !targets.length
-        ? 'WARNING: no compatible ready target host — sandboxes cannot evacuate until one exists'
-        : mode === 'now' ? 'draining: stopped + running (force-stopped) all evacuating now'
+        ? 'WARNING: no compatible ready target host — sandboxes cannot evacuate until one exists (running sandboxes left untouched)'
+        : mode === 'now' ? `draining: stopped + ${forced.length} running force-stopped, all evacuating now${ridingOutReboot.length ? `; ${ridingOutReboot.length} disk-only VM(s) left running (ride out reboot on local disk, resume same-host)` : ''}`
         : mode === 'scheduled' ? `draining: stopped evacuate now; ${notified.length} running notified, auto-restart at ${restartAfter ? new Date(restartAfter * 1000).toISOString() : '?'}`
         : 'draining: stopped evacuate now; running drain as they idle (pass mode=now or mode=scheduled to handle them)',
     });
