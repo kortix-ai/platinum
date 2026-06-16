@@ -234,32 +234,6 @@ select.input {
   text-transform: uppercase; letter-spacing: .06em; margin-bottom: .3rem;
 }
 
-/* Range scrubber for the usage-history chart. Native <input type=range> reads
- * as "just a line" with the platinum (near-white) accent, so we paint a chunky
- * track + a prominent ringed thumb that clearly invites dragging. Filled
- * portion is driven by an inline linear-gradient (the JS sets --fill%). */
-.usage-slider {
-  -webkit-appearance: none; appearance: none;
-  width: 100%; height: 6px; border-radius: 9999px; cursor: pointer; outline: none;
-  background: #27272a; /* overridden inline with the fill gradient */
-}
-.usage-slider::-webkit-slider-runnable-track { height: 6px; border-radius: 9999px; background: transparent; }
-.usage-slider::-moz-range-track { height: 6px; border-radius: 9999px; background: transparent; }
-.usage-slider::-webkit-slider-thumb {
-  -webkit-appearance: none; appearance: none;
-  width: 18px; height: 18px; margin-top: -6px; border-radius: 9999px;
-  background: #fafafa; border: 2px solid #52525b; cursor: grab;
-  box-shadow: 0 0 0 4px rgba(255, 255, 255, 0.08); transition: box-shadow .12s;
-}
-.usage-slider::-moz-range-thumb {
-  width: 18px; height: 18px; border-radius: 9999px;
-  background: #fafafa; border: 2px solid #52525b; cursor: grab;
-  box-shadow: 0 0 0 4px rgba(255, 255, 255, 0.08);
-}
-.usage-slider:hover::-webkit-slider-thumb { box-shadow: 0 0 0 5px rgba(255, 255, 255, 0.14); }
-.usage-slider:active::-webkit-slider-thumb { cursor: grabbing; }
-.usage-slider:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 5px rgba(255, 255, 255, 0.2); }
-
 .icon-btn {
   display: inline-flex; align-items: center; justify-content: center;
   width: 28px; height: 28px; color: #a1a1aa; background: transparent;

@@ -2438,6 +2438,20 @@ function usageBucketLabel(iso, bucket) {
   return bucket === 'hour' ? d.toISOString().slice(11, 16) + 'Z' : d.toISOString().slice(5, 10);
 }
 
+// Segmented control — the right pattern for a few discrete options (time range,
+// metric). One bordered group with hairline dividers and a crisp white active
+// segment. Sharp-edged to match the dashboard chrome.
+function Segmented({ options, value, onChange, ariaLabel }) {
+  return h('div', { className: 'inline-flex frame bg-black/40 overflow-hidden', role: 'tablist', 'aria-label': ariaLabel },
+    options.map((o, i) => h('button', {
+      key: o.key, onClick: () => onChange(o.key), role: 'tab', 'aria-selected': value === o.key,
+      className: 'px-3 py-1 text-[12px] leading-5 whitespace-nowrap transition-colors ' +
+        (i > 0 ? 'border-l border-zinc-800 ' : '') +
+        (value === o.key ? 'bg-zinc-100 text-zinc-900 font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04]'),
+    }, o.label)),
+  );
+}
+
 function UsageHistoryChart({ api, authedAt }) {
   const [rangeIdx, setRangeIdx] = useState(1); // default 7d
   const [metric, setMetric] = useState('cost');
@@ -2461,15 +2475,18 @@ function UsageHistoryChart({ api, authedAt }) {
   const tickEvery = Math.max(0, Math.floor(data.length / 8));
 
   return h('div', { className: 'frame bg-zinc-950/40 p-5 mb-6' },
-    h('div', { className: 'flex flex-wrap items-center gap-x-3 gap-y-2 mb-4' },
-      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'usage history'),
-      h('div', { className: 'ml-auto flex gap-1' },
-        USAGE_METRICS.map(x => h('button', {
-          key: x.key, onClick: () => setMetric(x.key),
-          className: 'px-2.5 py-1 text-[12px] frame ' +
-            (metric === x.key ? 'bg-brand-500/10 text-brand-400 border-brand-500/40' : 'text-zinc-400 hover:text-zinc-100'),
-        }, x.label)),
-      ),
+    h('div', { className: 'flex flex-wrap items-center gap-x-3 gap-y-2 mb-5' },
+      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mr-auto' }, 'usage history'),
+      h(Segmented, {
+        ariaLabel: 'time range', value: range.key,
+        options: USAGE_RANGES.map(r => ({ key: r.key, label: r.key })),
+        onChange: k => setRangeIdx(USAGE_RANGES.findIndex(r => r.key === k)),
+      }),
+      h(Segmented, {
+        ariaLabel: 'metric', value: metric,
+        options: USAGE_METRICS.map(x => ({ key: x.key, label: x.label })),
+        onChange: setMetric,
+      }),
     ),
     h('div', { style: { width: '100%', height: 240 } },
       err ? h('div', { className: 'text-red-400 text-[12px] h-full flex items-center justify-center' }, err)
@@ -2488,29 +2505,6 @@ function UsageHistoryChart({ api, authedAt }) {
             h(Bar, { dataKey: 'value', fill: m.color, maxBarSize: 44 }),
           ),
         ),
-    ),
-    h('div', { className: 'mt-5' },
-      h('div', { className: 'flex items-center gap-2 mb-2 text-[10px] uppercase tracking-wider text-zinc-600' },
-        h('svg', { width: 12, height: 12, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round' },
-          h('polyline', { points: '15 18 9 12 15 6' }), h('polyline', { points: '9 18 3 12 9 6' })),
-        h('span', null, 'drag to change range'),
-      ),
-      h('input', {
-        type: 'range', min: 0, max: USAGE_RANGES.length - 1, step: 1, value: rangeIdx,
-        onChange: e => setRangeIdx(Number(e.target.value)),
-        className: 'usage-slider', 'aria-label': 'time range',
-        style: (() => {
-          const pct = (rangeIdx / (USAGE_RANGES.length - 1)) * 100;
-          return { background: `linear-gradient(to right, #d4d4d8 0%, #d4d4d8 ${pct}%, #3f3f46 ${pct}%, #3f3f46 100%)` };
-        })(),
-      }),
-      h('div', { className: 'flex justify-between mt-2' },
-        USAGE_RANGES.map((r, i) => h('button', {
-          key: r.key, onClick: () => setRangeIdx(i),
-          className: 'text-[11px] px-1.5 py-0.5 -mx-1 transition-colors ' +
-            (i === rangeIdx ? 'text-zinc-100 font-medium' : 'text-zinc-500 hover:text-zinc-300'),
-        }, r.key)),
-      ),
     ),
   );
 }
