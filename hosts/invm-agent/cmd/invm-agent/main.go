@@ -27,6 +27,8 @@ import (
 
 	"github.com/creack/pty"
 	"github.com/mdlayher/vsock"
+
+	"github.com/kortix-ai/platinum/hosts/invm-agent/internal/shellpick"
 )
 
 // Reserved vsock port for the in-VM agent control channel.
@@ -232,10 +234,7 @@ func handle(c net.Conn) {
 // byte stream between the user (caller's WS / TTY) and a bash PTY.
 // Caller writes keystrokes; we write PTY output.
 func handlePTY(c net.Conn, r req) {
-	// Prefer bash if present, fall back to sh.
-	shell := "/bin/sh"
-	if _, err := os.Stat("/bin/bash"); err == nil { shell = "/bin/bash" }
-	cmd := exec.Command(shell, "-l")
+	cmd := ptyShellCmd()
 	if len(r.Cmd) > 0 { cmd = exec.Command(r.Cmd[0], r.Cmd[1:]...) }
 	cmd.Env = append(os.Environ(), "TERM=xterm-256color")
 	ptmx, err := pty.Start(cmd)
@@ -250,6 +249,17 @@ func handlePTY(c net.Conn, r req) {
 	go func() { _, _ = io.Copy(ptmx, c); done <- struct{}{} }() // user → pty
 	go func() { _, _ = io.Copy(c, ptmx); done <- struct{}{} }() // pty → user
 	<-done
+}
+
+// ptyShellCmd picks an interactive login shell for a terminal session, resilient
+// to a user who deleted /bin in their own sandbox. On merged-usr images /bin is
+// just a symlink to /usr/bin, so `rm -rf /bin` removes the symlink while the
+// real shell survives at /usr/bin — but the old code hard-coded /bin/bash →
+// /bin/sh, so the terminal would connect then instantly disconnect (pty.Start
+// ENOENT). The selection logic lives in internal/shellpick so it is unit-tested
+// independently of this Linux-only package.
+func ptyShellCmd() *exec.Cmd {
+	return exec.Command(shellpick.Resolve(shellpick.DefaultNames, shellpick.DefaultAbsPaths), "-l")
 }
 
 // doExec runs a command and returns its captured output. It is strictly
