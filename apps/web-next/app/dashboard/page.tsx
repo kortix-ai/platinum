@@ -2473,6 +2473,8 @@ function UsageHistoryChart({ api, authedAt }) {
     .map(p => ({ label: usageBucketLabel(p.bucket, range.bucket), value: p[m.field] || 0 })),
     [series, metric, rangeIdx]);
   const tickEvery = Math.max(0, Math.floor(data.length / 8));
+  const hasData = data.some(d => d.value > 0);
+  const widerHint = rangeIdx < USAGE_RANGES.length - 1; // suggest a wider window unless already at max
 
   return h('div', { className: 'frame bg-zinc-950/40 p-5 mb-6' },
     h('div', { className: 'flex flex-wrap items-center gap-x-3 gap-y-2 mb-5' },
@@ -2491,6 +2493,11 @@ function UsageHistoryChart({ api, authedAt }) {
     h('div', { style: { width: '100%', height: 240 } },
       err ? h('div', { className: 'text-red-400 text-[12px] h-full flex items-center justify-center' }, err)
       : !series ? h('div', { className: 'text-zinc-600 text-[12px] h-full flex items-center justify-center' }, 'loading…')
+      : !hasData ? h('div', { className: 'h-full flex flex-col items-center justify-center gap-1 text-center' },
+          h('div', { className: 'text-zinc-400 text-[13px]' }, `No ${m.label.toLowerCase()} usage in the last ${range.key}`),
+          h('div', { className: 'text-zinc-600 text-[12px]' },
+            widerHint ? 'No sandboxes ran in this window — try a wider range.' : 'No usage recorded in this window yet.'),
+        )
       : h(ResponsiveContainer, { width: '100%', height: '100%' },
           h(BarChart, { data, margin: { top: 8, right: 8, left: 0, bottom: 0 } },
             h(CartesianGrid, { strokeDasharray: '3 3', stroke: '#27272a', vertical: false }),
