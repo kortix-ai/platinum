@@ -255,19 +255,26 @@ export async function getSandboxUsage(orgId: string, sandboxId: string, sinceMs?
 export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limit = 200): Promise<any> {
   const since = sinceMs ? new Date(sinceMs) : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
   const lim = Math.min(Math.max(1, limit), 1000);
+  // LEFT JOIN sandboxes for the human display name. LEFT (not INNER) because
+  // billing rows outlive their sandbox — the reconciler hard-deletes sandbox
+  // rows ~30d after soft-delete while these usage rows stay for audit, so
+  // s.name is NULL for long-gone sandboxes (the client falls back to the id).
+  // org_id exists on BOTH tables, so it must be qualified (be.org_id).
   const rows = await db.execute(sql`
-    SELECT sandbox_id,
-           COALESCE(SUM(CASE WHEN size_class = 'cpu' THEN quantity END), 0) AS cpu_seconds,
-           COALESCE(SUM(CASE WHEN size_class = 'ram_mb'  THEN quantity * 10
-                             WHEN size_class = 'ram_gib' THEN quantity * 1024 END), 0) AS ram_mb_seconds,
-           COALESCE(SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
-                             ELSE quantity * unit_price_micros END), 0)              AS micros
-      FROM ${billingEvents}
-     WHERE org_id = ${orgId}
-       AND sandbox_id IS NOT NULL
-       AND event_type = 'sandbox.uptime'
-       AND ts >= ${since.toISOString()}::timestamptz
-     GROUP BY sandbox_id
+    SELECT be.sandbox_id,
+           s.name AS sandbox_name,
+           COALESCE(SUM(CASE WHEN be.size_class = 'cpu' THEN be.quantity END), 0) AS cpu_seconds,
+           COALESCE(SUM(CASE WHEN be.size_class = 'ram_mb'  THEN be.quantity * 10
+                             WHEN be.size_class = 'ram_gib' THEN be.quantity * 1024 END), 0) AS ram_mb_seconds,
+           COALESCE(SUM(CASE WHEN be.size_class = 'storage' THEN be.quantity * be.unit_price_micros / 3600.0
+                             ELSE be.quantity * be.unit_price_micros END), 0)              AS micros
+      FROM ${billingEvents} be
+      LEFT JOIN ${sandboxes} s ON be.sandbox_id = s.id
+     WHERE be.org_id = ${orgId}
+       AND be.sandbox_id IS NOT NULL
+       AND be.event_type = 'sandbox.uptime'
+       AND be.ts >= ${since.toISOString()}::timestamptz
+     GROUP BY be.sandbox_id, s.name
      ORDER BY micros DESC
      LIMIT ${lim}
   `);
@@ -275,10 +282,52 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
     since: since.toISOString(),
     by_sandbox: (rows as any[]).map((r) => ({
       sandbox_id: r.sandbox_id,
+      sandbox_name: r.sandbox_name ?? null,
       cpu_seconds: Number(r.cpu_seconds),
       cpu_hours: +(Number(r.cpu_seconds) / 3600).toFixed(4),
       ram_gb_hours: +(Number(r.ram_mb_seconds) / 1024 / 3600).toFixed(4),
       cost_usd: +(Number(r.micros) / 1_000_000).toFixed(6),
+    })),
+  };
+}
+
+// Time-bucketed usage series for charting "usage over time". Same billing_events
+// rows the sampler already writes, grouped by a date_trunc bucket. `bucket` is
+// whitelisted to 'hour' | 'day' — NEVER interpolate raw user input into
+// date_trunc. Returns one point per non-empty bucket (ascending); the client
+// zero-fills gaps so idle hours/days still render on the chart.
+export async function getOrgUsageSeries(orgId: string, sinceMs: number | undefined, bucket: 'hour' | 'day'): Promise<any> {
+  const b: 'hour' | 'day' = bucket === 'hour' ? 'hour' : 'day';
+  const defaultWindowMs = b === 'hour' ? 24 * 60 * 60 * 1000 : 30 * 24 * 60 * 60 * 1000;
+  const since = sinceMs ? new Date(sinceMs) : new Date(Date.now() - defaultWindowMs);
+  // Bucket in UTC explicitly. date_trunc(.., ts) would honour the DB session
+  // timezone (prod runs Asia/Kolkata) and emit non-UTC day boundaries the
+  // UTC-aligned client gap-fill can't match — so truncate `ts AT TIME ZONE
+  // 'UTC'` and hand back a clean ...T..:00:00Z string, bucket-tz-agnostic.
+  const rows = await db.execute(sql`
+    SELECT to_char(date_trunc(${b}, ts AT TIME ZONE 'UTC'), 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS bucket,
+           COALESCE(SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'cpu' THEN quantity END), 0) AS cpu_seconds,
+           -- ram_gib rows store GiB-seconds directly; legacy ram_mb rows store
+           -- MB-seconds ÷10, so ×10÷1024 recovers GiB-seconds. Keep both.
+           COALESCE(SUM(CASE WHEN size_class = 'ram_gib' THEN quantity
+                             WHEN size_class = 'ram_mb'  THEN quantity * 10 / 1024.0 END), 0) AS ram_gib_seconds,
+           -- cost: storage rows are GiB-seconds × per-GiB-HOUR price → /3600 → µ$.
+           COALESCE(SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
+                             ELSE quantity * unit_price_micros END), 0) AS micros
+      FROM ${billingEvents}
+     WHERE org_id = ${orgId}
+       AND ts >= ${since.toISOString()}::timestamptz
+     GROUP BY 1
+     ORDER BY 1
+  `);
+  return {
+    since: since.toISOString(),
+    bucket: b,
+    points: (rows as any[]).map((r) => ({
+      bucket: new Date(r.bucket).toISOString(),
+      cpu_seconds: Number(r.cpu_seconds ?? 0),
+      ram_gib_seconds: +Number(r.ram_gib_seconds ?? 0).toFixed(2),
+      cost_usd: +(Number(r.micros ?? 0) / 1_000_000).toFixed(6),
     })),
   };
 }

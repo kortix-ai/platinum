@@ -16,7 +16,7 @@ import { webhooksRoute } from './api/webhooks';
 import { clusterRoute } from './api/cluster';
 import { startSeedBaker } from './seedBaker';
 import { startReconciler } from './reconciler';
-import { startBillingSampler, getOrgUsage, getOrgUsageBySandbox } from './billing';
+import { startBillingSampler, getOrgUsage, getOrgUsageBySandbox, getOrgUsageSeries } from './billing';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { runAsLeader } from './leader';
 import { loadConfig, startConfigRefresh } from './config';
@@ -797,6 +797,12 @@ app.get('/v1/billing/usage', async (c) => {
   const auth = c.get('auth');
   const since = c.req.query('since_ms') ? parseInt(c.req.query('since_ms')!) : undefined;
   const orgId = auth.role === 'admin' && c.req.query('org_id') ? c.req.query('org_id')! : auth.orgId;
+  // ?series=hour|day → time-bucketed series for the usage-over-time chart.
+  // Whitelisted server-side; anything else falls through to the roll-up.
+  const series = c.req.query('series');
+  if (series === 'hour' || series === 'day') {
+    return c.json(await getOrgUsageSeries(orgId, since, series));
+  }
   // ?group=sandbox → per-sandbox breakdown ("which of my sandboxes cost what")
   // instead of the org-total roll-up. Optional ?limit (capped at 1000).
   if (c.req.query('group') === 'sandbox') {
