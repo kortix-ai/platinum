@@ -201,9 +201,10 @@ const DialogShell = ({ onClose, icon: Icon, tone = 'neutral', title, subtitle, c
 const PromptDialog = ({ title, subtitle, label, body, defaultValue, placeholder, confirmLabel, onClose }) => {
   const [v, setV] = useState(defaultValue ?? '');
   const submit = () => onClose(v);
-  const footer = html`
+  const footer = html`<${React.Fragment}>
     <button class="btn-secondary" onClick=${() => onClose(null)}>Cancel</button>
-    <button class="btn-success" onClick=${submit}>${confirmLabel || 'OK'}</button>`;
+    <button class="btn-success" onClick=${submit}>${confirmLabel || 'OK'}</button>
+  <//>`;
   return html`
     <${DialogShell} onClose=${() => onClose(null)} icon=${SlidersHorizontal} tone="neutral"
       title=${title} subtitle=${subtitle} footer=${footer}>
@@ -232,12 +233,14 @@ const DrainDialog = ({ label, onClose }) => {
     if (mode === 'scheduled') onClose({ mode: 'scheduled', deadline_minutes: parseInt(mins, 10) || 1440, reason: reason.trim() || 'scheduled host maintenance' });
     else onClose({ mode });
   };
-  const footer = html`
+  const footer = html`<${React.Fragment}>
     <button class="btn-secondary" onClick=${() => onClose(null)}>Cancel</button>
-    <button class="btn-success" onClick=${submit}>Drain host</button>`;
+    <button class="btn-success" onClick=${submit}>Drain host</button>
+  <//>`;
   return html`
     <${DialogShell} onClose=${() => onClose(null)} icon=${Truck} tone="success" wide=${true}
       title="Drain host for maintenance" subtitle=${label} footer=${footer}>
+      <${React.Fragment}>
       <div class="text-[12px] text-zinc-400 mb-3">Choose how compute units evacuate this host:</div>
       <div class="space-y-2">
         ${DRAIN_MODES.map((m) => {
@@ -271,12 +274,51 @@ const DrainDialog = ({ label, onClose }) => {
               class="w-full bg-black border border-zinc-800 focus:border-zinc-300 px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-zinc-200/30" />
           </div>
         </div>`}
+      <//>
+    <//>`;
+};
+
+// Shared confirm/alert layout (icon + message + buttons). `requireType` adds a
+// type-to-confirm gate for destructive actions: the primary button stays
+// disabled until the operator types the exact phrase (e.g. "delete"), so a
+// stray click or held Enter can't fire an irreversible action by accident.
+const ConfirmDialog = ({ kind, props: p, onClose }) => {
+  const isAlert = kind === 'alert';
+  const needType = !isAlert && !!p.requireType;
+  const [typed, setTyped] = useState('');
+  const matched = !needType || typed.trim().toLowerCase() === String(p.requireType).toLowerCase();
+  const tone = p.tone || (isAlert ? 'warn' : 'success');
+  const Icon = p.icon || (tone === 'danger' ? AlertTriangle : isAlert ? AlertCircle : CheckCircle2);
+  const fire = () => { if (matched) onClose(true); };
+  const footer = isAlert
+    ? html`<${React.Fragment}>
+        <button class="btn-success" autoFocus onClick=${() => onClose(undefined)}>OK</button>
+      <//>`
+    : html`<${React.Fragment}>
+        <button class="btn-secondary" onClick=${() => onClose(false)}>${p.cancelLabel || 'Cancel'}</button>
+        <button class=${tone === 'danger' ? 'btn-danger-solid' : 'btn-success'} disabled=${!matched}
+          autoFocus=${!needType} onClick=${fire}>${p.confirmLabel || 'Confirm'}</button>
+      <//>`;
+  return html`
+    <${DialogShell} onClose=${() => onClose(isAlert ? undefined : false)} icon=${Icon} tone=${tone}
+      title=${p.title} subtitle=${p.subtitle} footer=${footer}>
+      <${React.Fragment}>
+        ${p.body && html`<div class="whitespace-pre-line">${p.body}</div>`}
+        ${needType && html`
+          <div class="mt-3.5">
+            <div class="text-[11px] text-zinc-500 mb-1.5">Type <span class="font-mono text-zinc-200 select-none">${p.requireType}</span> to confirm</div>
+            <input autoFocus value=${typed} placeholder=${p.requireType} spellcheck=${false} autoComplete="off"
+              onInput=${(e) => setTyped(e.target.value)}
+              onKeyDown=${(e) => { if (e.key === 'Enter') fire(); }}
+              class="w-full bg-black border border-zinc-800 hover:border-zinc-700 focus:border-zinc-300 px-2.5 py-1.5 text-xs font-mono outline-none focus:ring-1 focus:ring-zinc-200/30" />
+          </div>`}
+      <//>
     <//>`;
 };
 
 // Single mount point — subscribes to the dialog store and renders whatever is
-// open. confirm/alert share one layout (icon + message + buttons); prompt and
-// drain have their own components above.
+// open. prompt + drain have their own components above; everything else is a
+// confirm/alert handled by ConfirmDialog.
 const DialogHost = () => {
   const [d, setD] = useState(_dlgCurrent);
   useEffect(() => {
@@ -289,20 +331,7 @@ const DialogHost = () => {
   const close = (v) => _dlgResolve(d.id, v);
   if (d.kind === 'drain')  return html`<${DrainDialog}  key=${d.id} ...${d.props} onClose=${close} />`;
   if (d.kind === 'prompt') return html`<${PromptDialog} key=${d.id} ...${d.props} onClose=${close} />`;
-  const p = d.props;
-  const isAlert = d.kind === 'alert';
-  const tone = p.tone || (isAlert ? 'warn' : 'success');
-  const Icon = p.icon || (tone === 'danger' ? AlertTriangle : isAlert ? AlertCircle : CheckCircle2);
-  const footer = isAlert
-    ? html`<button class="btn-success" autoFocus onClick=${() => close(undefined)}>OK</button>`
-    : html`
-        <button class="btn-secondary" onClick=${() => close(false)}>${p.cancelLabel || 'Cancel'}</button>
-        <button class=${tone === 'danger' ? 'btn-danger-solid' : 'btn-success'} autoFocus onClick=${() => close(true)}>${p.confirmLabel || 'Confirm'}</button>`;
-  return html`
-    <${DialogShell} key=${d.id} onClose=${() => close(isAlert ? undefined : false)} icon=${Icon} tone=${tone}
-      title=${p.title} subtitle=${p.subtitle} footer=${footer}>
-      ${p.body && html`<div class="whitespace-pre-line">${p.body}</div>`}
-    <//>`;
+  return html`<${ConfirmDialog} key=${d.id} kind=${d.kind} props=${d.props} onClose=${close} />`;
 };
 
 // Maps the rich admin state vocabulary onto the 5 shared badge colours
@@ -530,6 +559,7 @@ const HostActions = ({ host, onAction }) => {
       body: opts.warning || '',
       confirmLabel: state === 'quarantined' ? 'Quarantine' : state.charAt(0).toUpperCase() + state.slice(1),
       tone: state === 'quarantined' ? 'warn' : 'success',
+      requireType: state === 'quarantined' ? 'quarantine' : undefined,
     }))) return;
     setBusy(state);
     try {
@@ -583,6 +613,7 @@ const HostActions = ({ host, onAction }) => {
       body: "Irreversible. The host's row + apiKey are removed from the DB. Any compute units still on it must be drained first or the delete will be refused.",
       confirmLabel: 'Delete host',
       tone: 'danger',
+      requireType: 'delete',
     }))) return;
     setBusy('delete');
     try {
