@@ -3129,11 +3129,17 @@ func markBootReady(sandboxID string) {
 
 // publishSandboxFailed reports a failed-start (with a custom diagnostic) to the
 // control plane via the commands/complete side-channel, so the CP releases
-// capacity and the user sees the reason on /sandboxes/:id. Mirrors the
-// synthetic-death post in releaseDeadVM.
+// capacity and the user sees the reason on /sandboxes/:id.
+//
+// The commandId MUST keep the "synthetic-death-" prefix: that is what routes it
+// through the CP's idempotent fast-path (apps/api hosts.ts), which applies the
+// failed-start transition immediately (even from a 'running' row) and releases
+// capacity. Any other prefix has no host_commands row to finalize, so the CP's
+// generic 0-rows-finalized guard SILENTLY DROPS the state update and the row
+// only converges later via the slow reconciler — the ~30-60s lag we observed.
 func publishSandboxFailed(sandboxID, errMsg string) {
 	body := map[string]any{
-		"commandId":    fmt.Sprintf("boot-watchdog-%s", sandboxID),
+		"commandId":    fmt.Sprintf("synthetic-death-%s", sandboxID),
 		"status":       "failed",
 		"errorMessage": errMsg,
 		"sandboxStateUpdate": map[string]any{
