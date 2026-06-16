@@ -536,6 +536,11 @@ function isLocalInterfaceAddr(ip: string | null | undefined): boolean {
   return localAddrCache.addrs.has(ip.split('%')[0]);
 }
 
+/** Last probe failure reason per host public IP — surfaced in the
+ *  proxy_unreachable host event so a silent scheduling-exclusion explains
+ *  itself (FAA). Cleared on the next successful probe. */
+export const lastHostProbeError = new Map<string, string>();
+
 export async function probeHostProxy(publicIp: string, timeoutMs = 4000, internalIp?: string | null): Promise<boolean> {
   // With PT_VSOCK_PROXY_URL set (legacy forced-proxy mode) every RPC travels
   // the network even same-box, so the network path is always the one to probe.
@@ -559,9 +564,18 @@ export async function probeHostProxy(publicIp: string, timeoutMs = 4000, interna
       tls: tlsOpts,
     });
     await r.arrayBuffer().catch(() => {});     // drain so the socket is released
+    lastHostProbeError.delete(publicIp);
     return true;                               // proxy answered → path is reachable
-  } catch {
-    return false;                              // timeout / ECONNREFUSED / network — unreachable
+  } catch (e: any) {
+    // FAA: record WHY (cert verify / TLS handshake / refused / timeout) so a
+    // silent scheduling-exclusion is diagnosable in seconds, not hours. waw-3
+    // sat excluded for ~3 weeks because its :18048 served a CA:FALSE cert
+    // (rejected by the CP's pinned CA as x509 'self-signed certificate') and
+    // this catch logged nothing — looked identical to a network partition.
+    const reason = (e?.message ?? String(e)).slice(0, 200);
+    lastHostProbeError.set(publicIp, reason);
+    console.warn(`[host-health] CP->${publicIp}:${PROXY_PORT} probe failed: ${reason}`);
+    return false;                              // timeout / ECONNREFUSED / TLS / network — unreachable
   } finally {
     clearTimeout(timer);
   }

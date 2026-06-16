@@ -117,6 +117,223 @@ const Spinner = () => html`<svg class="animate-spin h-3.5 w-3.5 text-zinc-400 in
   <circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3" class="opacity-25"/>
   <path d="M4 12a8 8 0 018-8" stroke="currentColor" stroke-width="3" class="opacity-75"/></svg>`;
 
+// ── design-system dialogs ──────────────────────────────────────────────────
+// On-brand replacements for native window.confirm / prompt / alert — the bare
+// browser popups looked off-brand and couldn't carry the design system. A
+// single <DialogHost/> (mounted at the App root) renders the active dialog;
+// call sites use these promise-based helpers so they read almost 1:1 with the
+// natives they replace:
+//   if (!(await uiConfirm({ title, body }))) return;   // was: confirm(...)
+//   await uiAlert({ title, body, tone: 'danger' });    // was: alert(...)
+//   const v = await uiPrompt({ title, label });        // was: prompt(...)
+//   const body = await uiDrain({ label });             // the rich drain flow
+// Only one dialog is shown at a time (last open wins) — admin flows are strictly
+// sequential (click → confirm → fire), so a queue would be over-engineering.
+let _dlgSeq = 0;
+const _dlgListeners = new Set();
+let _dlgCurrent = null;
+function _dlgSet(s) { _dlgCurrent = s; _dlgListeners.forEach((l) => l(s)); }
+function _dlgOpen(kind, props) {
+  return new Promise((resolve) => _dlgSet({ id: ++_dlgSeq, kind, props: props || {}, resolve }));
+}
+function _dlgResolve(id, value) {
+  if (_dlgCurrent && _dlgCurrent.id === id) { const r = _dlgCurrent.resolve; _dlgSet(null); r(value); }
+}
+const uiConfirm = (props) => _dlgOpen('confirm', props); // → Promise<boolean>
+const uiAlert   = (props) => _dlgOpen('alert', props);   // → Promise<void>
+const uiPrompt  = (props) => _dlgOpen('prompt', props);  // → Promise<string|null>
+const uiDrain   = (props) => _dlgOpen('drain', props);   // → Promise<object|null>
+
+// "1440" → "1d", "90" → "1h 30m" — humanises the drain restart deadline.
+const fmtMins = (m) => {
+  const n = parseInt(m, 10) || 0;
+  if (n < 60) return `${n}m`;
+  const h = Math.floor(n / 60), mm = n % 60;
+  if (h < 24) return mm ? `${h}h ${mm}m` : `${h}h`;
+  const d = Math.floor(h / 24), hh = h % 24;
+  return hh ? `${d}d ${hh}h` : `${d}d`;
+};
+
+// Tone → icon-chip + accent classes, shared across every dialog kind.
+const DLG_TONE = {
+  neutral: 'text-zinc-300 border-zinc-700 bg-zinc-800/40',
+  success: 'text-emerald-400 border-emerald-500/30 bg-emerald-500/10',
+  danger:  'text-red-400 border-red-500/30 bg-red-500/10',
+  warn:    'text-amber-400 border-amber-500/30 bg-amber-500/10',
+};
+
+// Dialog shell — dimmed/blurred backdrop + centered panel with a tone-coloured
+// icon chip, title/subtitle, scrollable body and pinned footer. (Distinct from
+// the older `Modal` chrome above, which the terminal/spawn flows use.) Esc or
+// click-outside dismisses.
+const DialogShell = ({ onClose, icon: Icon, tone = 'neutral', title, subtitle, children, footer, wide }) => {
+  useEffect(() => {
+    const onKey = (e) => { if (e.key === 'Escape') onClose?.(); };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, []);
+  return html`
+    <div class="fixed inset-0 z-[120] bg-black/70 backdrop-blur-sm flex items-center justify-center p-6 dlg-fade"
+         onClick=${onClose}>
+      <div onClick=${(e) => e.stopPropagation()}
+           class="w-full frame bg-[#0b0b0d] shadow-[0_24px_80px_-12px_rgba(0,0,0,0.9)] flex flex-col max-h-[88vh] overflow-hidden dlg-pop"
+           style=${{ maxWidth: wide ? '560px' : '440px' }}>
+        <div class="shrink-0 flex items-start gap-3 px-4 pt-4 pb-3 border-b border-zinc-900">
+          ${Icon && html`<div class=${`shrink-0 w-8 h-8 inline-flex items-center justify-center border ${DLG_TONE[tone] || DLG_TONE.neutral}`}>
+            <${Icon} className="w-4 h-4" strokeWidth=${1.5} />
+          </div>`}
+          <div class="min-w-0 flex-1">
+            <div class="text-[13px] text-zinc-100 font-medium leading-snug">${title}</div>
+            ${subtitle && html`<div class="text-[10px] text-zinc-600 mt-0.5 font-mono truncate" title=${subtitle}>${subtitle}</div>`}
+          </div>
+          <button onClick=${onClose} aria-label="close"
+            class="shrink-0 -mt-1 -mr-1 w-7 h-7 inline-flex items-center justify-center text-zinc-600 hover:text-zinc-200">
+            <${X} className="w-4 h-4" strokeWidth=${1.5} />
+          </button>
+        </div>
+        <div class="px-4 py-3.5 flex-1 min-h-0 overflow-y-auto text-[12px] text-zinc-400 leading-relaxed">${children}</div>
+        ${footer && html`<div class="shrink-0 px-4 py-3 border-t border-zinc-900 flex items-center justify-end gap-2">${footer}</div>`}
+      </div>
+    </div>`;
+};
+
+// Free-text prompt replacement (Promise<string|null>).
+const PromptDialog = ({ title, subtitle, label, body, defaultValue, placeholder, confirmLabel, onClose }) => {
+  const [v, setV] = useState(defaultValue ?? '');
+  const submit = () => onClose(v);
+  const footer = html`<${React.Fragment}>
+    <button class="btn-secondary" onClick=${() => onClose(null)}>Cancel</button>
+    <button class="btn-success" onClick=${submit}>${confirmLabel || 'OK'}</button>
+  <//>`;
+  return html`
+    <${DialogShell} onClose=${() => onClose(null)} icon=${SlidersHorizontal} tone="neutral"
+      title=${title} subtitle=${subtitle} footer=${footer}>
+      ${body && html`<div class="whitespace-pre-line mb-3">${body}</div>`}
+      ${label && html`<div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">${label}</div>`}
+      <input autoFocus value=${v} placeholder=${placeholder || ''}
+        onInput=${(e) => setV(e.target.value)}
+        onKeyDown=${(e) => { if (e.key === 'Enter') submit(); }}
+        class="w-full bg-black border border-zinc-800 hover:border-zinc-700 focus:border-zinc-300 px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-zinc-200/30" />
+    <//>`;
+};
+
+// The host-drain flow — was a stacked native prompt() chain ("type lazy/now/
+// sched"). Now selectable mode cards + inline deadline/reason inputs for the
+// scheduled case. Returns the /drain request body, or null on cancel.
+const DRAIN_MODES = [
+  { id: 'lazy',      title: 'Lazy drain',           blurb: 'Stopped units evacuate; running units drain as they idle. Seamless, slow.',                          icon: Pause },
+  { id: 'now',       title: 'Drain now',            blurb: 'Also stop running units now so they evacuate immediately (brief cold-cycle each).',                   icon: Truck },
+  { id: 'scheduled', title: 'Postpone with notice', blurb: 'Users see a restart notice; running units auto-restart (and resume elsewhere) at a deadline you set.', icon: AlertTriangle },
+];
+const DrainDialog = ({ label, onClose }) => {
+  const [mode, setMode] = useState('lazy');
+  const [mins, setMins] = useState('1440');
+  const [reason, setReason] = useState('scheduled host maintenance');
+  const submit = () => {
+    if (mode === 'scheduled') onClose({ mode: 'scheduled', deadline_minutes: parseInt(mins, 10) || 1440, reason: reason.trim() || 'scheduled host maintenance' });
+    else onClose({ mode });
+  };
+  const footer = html`<${React.Fragment}>
+    <button class="btn-secondary" onClick=${() => onClose(null)}>Cancel</button>
+    <button class="btn-success" onClick=${submit}>Drain host</button>
+  <//>`;
+  return html`
+    <${DialogShell} onClose=${() => onClose(null)} icon=${Truck} tone="success" wide=${true}
+      title="Drain host for maintenance" subtitle=${label} footer=${footer}>
+      <${React.Fragment}>
+      <div class="text-[12px] text-zinc-400 mb-3">Choose how compute units evacuate this host:</div>
+      <div class="space-y-2">
+        ${DRAIN_MODES.map((m) => {
+          const active = mode === m.id;
+          return html`
+            <button key=${m.id} type="button" onClick=${() => setMode(m.id)}
+              class=${`w-full text-left flex items-start gap-3 px-3 py-2.5 border transition-colors ${active ? 'border-emerald-500/50 bg-emerald-500/[0.07]' : 'border-zinc-800 hover:border-zinc-700 bg-black/30'}`}>
+              <div class=${`shrink-0 mt-0.5 w-5 h-5 inline-flex items-center justify-center border ${active ? 'border-emerald-400 text-emerald-400' : 'border-zinc-700 text-zinc-600'}`}>
+                <${m.icon} className="w-3 h-3" strokeWidth=${1.5} />
+              </div>
+              <div class="min-w-0">
+                <div class=${`text-[12px] ${active ? 'text-emerald-300' : 'text-zinc-200'}`}>${m.title}</div>
+                <div class="text-[11px] text-zinc-500 leading-snug mt-0.5">${m.blurb}</div>
+              </div>
+            </button>`;
+        })}
+      </div>
+      ${mode === 'scheduled' && html`
+        <div class="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-3 border-t border-zinc-900 pt-3">
+          <div>
+            <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">Restart deadline (min)</div>
+            <input value=${mins} inputMode="numeric"
+              onInput=${(e) => setMins(e.target.value.replace(/[^0-9]/g, ''))}
+              class="w-full bg-black border border-zinc-800 focus:border-zinc-300 px-2.5 py-1.5 text-xs font-mono text-right outline-none focus:ring-1 focus:ring-zinc-200/30" />
+            <div class="text-[10px] text-zinc-600 mt-1">Notice shows for ${fmtMins(mins)}.</div>
+          </div>
+          <div>
+            <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">Reason shown to users</div>
+            <input value=${reason} placeholder="kernel security update"
+              onInput=${(e) => setReason(e.target.value)}
+              class="w-full bg-black border border-zinc-800 focus:border-zinc-300 px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-zinc-200/30" />
+          </div>
+        </div>`}
+      <//>
+    <//>`;
+};
+
+// Shared confirm/alert layout (icon + message + buttons). `requireType` adds a
+// type-to-confirm gate for destructive actions: the primary button stays
+// disabled until the operator types the exact phrase (e.g. "delete"), so a
+// stray click or held Enter can't fire an irreversible action by accident.
+const ConfirmDialog = ({ kind, props: p, onClose }) => {
+  const isAlert = kind === 'alert';
+  const needType = !isAlert && !!p.requireType;
+  const [typed, setTyped] = useState('');
+  const matched = !needType || typed.trim().toLowerCase() === String(p.requireType).toLowerCase();
+  const tone = p.tone || (isAlert ? 'warn' : 'success');
+  const Icon = p.icon || (tone === 'danger' ? AlertTriangle : isAlert ? AlertCircle : CheckCircle2);
+  const fire = () => { if (matched) onClose(true); };
+  const footer = isAlert
+    ? html`<${React.Fragment}>
+        <button class="btn-success" autoFocus onClick=${() => onClose(undefined)}>OK</button>
+      <//>`
+    : html`<${React.Fragment}>
+        <button class="btn-secondary" onClick=${() => onClose(false)}>${p.cancelLabel || 'Cancel'}</button>
+        <button class=${tone === 'danger' ? 'btn-danger-solid' : 'btn-success'} disabled=${!matched}
+          autoFocus=${!needType} onClick=${fire}>${p.confirmLabel || 'Confirm'}</button>
+      <//>`;
+  return html`
+    <${DialogShell} onClose=${() => onClose(isAlert ? undefined : false)} icon=${Icon} tone=${tone}
+      title=${p.title} subtitle=${p.subtitle} footer=${footer}>
+      <${React.Fragment}>
+        ${p.body && html`<div class="whitespace-pre-line">${p.body}</div>`}
+        ${needType && html`
+          <div class="mt-3.5">
+            <div class="text-[11px] text-zinc-500 mb-1.5">Type <span class="font-mono text-zinc-200 select-none">${p.requireType}</span> to confirm</div>
+            <input autoFocus value=${typed} placeholder=${p.requireType} spellcheck=${false} autoComplete="off"
+              onInput=${(e) => setTyped(e.target.value)}
+              onKeyDown=${(e) => { if (e.key === 'Enter') fire(); }}
+              class="w-full bg-black border border-zinc-800 hover:border-zinc-700 focus:border-zinc-300 px-2.5 py-1.5 text-xs font-mono outline-none focus:ring-1 focus:ring-zinc-200/30" />
+          </div>`}
+      <//>
+    <//>`;
+};
+
+// Single mount point — subscribes to the dialog store and renders whatever is
+// open. prompt + drain have their own components above; everything else is a
+// confirm/alert handled by ConfirmDialog.
+const DialogHost = () => {
+  const [d, setD] = useState(_dlgCurrent);
+  useEffect(() => {
+    const l = (s) => setD(s);
+    _dlgListeners.add(l);
+    setD(_dlgCurrent);
+    return () => { _dlgListeners.delete(l); };
+  }, []);
+  if (!d) return null;
+  const close = (v) => _dlgResolve(d.id, v);
+  if (d.kind === 'drain')  return html`<${DrainDialog}  key=${d.id} ...${d.props} onClose=${close} />`;
+  if (d.kind === 'prompt') return html`<${PromptDialog} key=${d.id} ...${d.props} onClose=${close} />`;
+  return html`<${ConfirmDialog} key=${d.id} kind=${d.kind} props=${d.props} onClose=${close} />`;
+};
+
 // Maps the rich admin state vocabulary onto the 5 shared badge colours
 // (globals.css .b-*): green=healthy, amber=in-flight, red=fault, blue=archived/
 // installing, grey=idle. Same palette the dashboard uses → one visual language.
@@ -336,7 +553,14 @@ const HostActions = ({ host, onAction }) => {
   const [busy, setBusy] = useState(null);
   const setState = async (state, opts = {}) => {
     const label = host.id.slice(0, 24);
-    if (opts.confirm && !confirm(`${state.toUpperCase()} ${label}?\n\n${opts.warning || ''}`)) return;
+    if (opts.confirm && !(await uiConfirm({
+      title: state === 'quarantined' ? 'Quarantine this host?' : `Force host ${state}?`,
+      subtitle: host.id,
+      body: opts.warning || '',
+      confirmLabel: state === 'quarantined' ? 'Quarantine' : state.charAt(0).toUpperCase() + state.slice(1),
+      tone: state === 'quarantined' ? 'warn' : 'success',
+      requireType: state === 'quarantined' ? 'quarantine' : undefined,
+    }))) return;
     setBusy(state);
     try {
       const r = await fetch(`/v1/admin/hosts/${host.id}/state`, {
@@ -346,7 +570,7 @@ const HostActions = ({ host, onAction }) => {
       });
       if (!r.ok) {
         const txt = await r.text();
-        alert(`set state=${state} failed: ${r.status} ${txt}`);
+        await uiAlert({ title: 'Set state failed', subtitle: host.id, body: `state=${state}: ${r.status} ${txt}`, tone: 'danger' });
       } else {
         onAction?.(`${label} → ${state}`);
       }
@@ -361,24 +585,8 @@ const HostActions = ({ host, onAction }) => {
   // migration → no user-visible blip.
   const evacuate = async () => {
     const label = host.id.slice(0, 24);
-    const pick = prompt(
-      `DRAIN ${label} for maintenance — choose mode:\n\n` +
-      `  lazy  — stopped units evacuate; running drain as they idle (seamless, slow)\n` +
-      `  now   — also stop running units NOW so they evacuate (brief cold-cycle each)\n` +
-      `  sched — POSTPONE WITH NOTICE: users see a restart notice; running units\n` +
-      `          auto-restart (and resume elsewhere) at a deadline you set\n\n` +
-      `Type: lazy / now / sched`, 'lazy');
-    if (pick === null) return;
-    const m = pick.trim().toLowerCase();
-    const body = {};
-    if (m === 'now') body.mode = 'now';
-    else if (m === 'sched' || m === 'scheduled') {
-      const mins = prompt('Restart deadline — minutes from now (users see the notice until then):', '1440');
-      if (mins === null) return;
-      const reason = prompt('Reason shown to users (e.g. "kernel security update"):', 'scheduled host maintenance');
-      if (reason === null) return;
-      body.mode = 'scheduled'; body.deadline_minutes = parseInt(mins, 10) || 1440; body.reason = reason;
-    } else body.mode = 'lazy';
+    const body = await uiDrain({ label: host.id });
+    if (!body) return;
     setBusy('evacuate');
     try {
       const r = await fetch(`/v1/admin/hosts/${host.id}/drain`, {
@@ -393,18 +601,25 @@ const HostActions = ({ host, onAction }) => {
           : j.mode === 'now' ? ', running force-stopped' : ', running drain as idle';
         onAction?.(`${label} draining [${j.mode}]: ${j.stopped_evacuating || 0} stopped evacuating, ${run} running${tail}${j.compatible_targets?.length ? '' : ' — NO compatible target!'}`);
       } else {
-        alert(`drain failed: ${r.status} ${j.error || ''}`);
+        await uiAlert({ title: 'Drain failed', subtitle: host.id, body: `${r.status} ${j.error || ''}`, tone: 'danger' });
       }
     } finally { setBusy(null); }
   };
   const remove = async () => {
     const label = host.id.slice(0, 24);
-    if (!confirm(`DELETE ${label}?\n\nIrreversible. The host's row + apiKey are removed from the DB. Any compute units still on it must be drained first or the delete will be refused.`)) return;
+    if (!(await uiConfirm({
+      title: 'Delete this host?',
+      subtitle: host.id,
+      body: "Irreversible. The host's row + apiKey are removed from the DB. Any compute units still on it must be drained first or the delete will be refused.",
+      confirmLabel: 'Delete host',
+      tone: 'danger',
+      requireType: 'delete',
+    }))) return;
     setBusy('delete');
     try {
       const r = await fetch(`/v1/admin/hosts/${host.id}`, { method: 'DELETE', credentials: 'include' });
       const j = await r.json().catch(() => ({}));
-      if (!r.ok) alert(`delete failed: ${r.status} ${j.error || ''}${j.sandbox_count ? ` (${j.sandbox_count} compute unit(s) — drain first)` : ''}`);
+      if (!r.ok) await uiAlert({ title: 'Delete failed', subtitle: host.id, body: `${r.status} ${j.error || ''}${j.sandbox_count ? ` (${j.sandbox_count} compute unit(s) — drain first)` : ''}`, tone: 'danger' });
       else onAction?.(`${label} deleted`);
     } finally { setBusy(null); }
   };
@@ -595,14 +810,20 @@ const HostCard = ({ h, onAction, newest }) => {
   // restart). Falls back to the manual `gh` command if the CP has no GH token.
   const rollHost = async () => {
     const label = h.id.slice(0, 18);
-    if (!confirm(`UPDATE ${label} → roll the host-agent to the latest build?\n\nHealth-gated + 0-downtime (the VMs survive the restart). Runs the deploy-hosts GitHub Action.`)) return;
+    if (!(await uiConfirm({
+      title: 'Roll host-agent to latest build?',
+      subtitle: h.id,
+      body: 'Health-gated + 0-downtime (the VMs survive the restart). Runs the deploy-hosts GitHub Action.',
+      confirmLabel: 'Update host',
+      tone: 'success',
+    }))) return;
     setRolling(true);
     try {
       const r = await fetch(`/v1/admin/hosts/${h.id}/roll`, { method: 'POST', credentials: 'include' });
       const j = await r.json().catch(() => ({}));
       if (r.ok) onAction?.(`${label} → rolling (deploy-hosts dispatched) · watch: ${j.runs_url || 'GitHub Actions'}`);
-      else if (r.status === 503 && j.manual) { onAction?.(`${label}: one-click not configured — run: ${j.manual}`); alert(`One-click roll needs a GH token on the control plane.\n\nRun this instead:\n\n${j.manual}`); }
-      else alert(`roll failed: ${r.status} ${j.error || ''}${j.detail ? `\n${j.detail}` : ''}`);
+      else if (r.status === 503 && j.manual) { onAction?.(`${label}: one-click not configured — run: ${j.manual}`); await uiAlert({ title: 'One-click roll not configured', subtitle: h.id, body: `Needs a GH token on the control plane. Run this instead:\n\n${j.manual}`, tone: 'warn' }); }
+      else await uiAlert({ title: 'Roll failed', subtitle: h.id, body: `${r.status} ${j.error || ''}${j.detail ? `\n${j.detail}` : ''}`, tone: 'danger' });
     } finally { setRolling(false); }
   };
   return html`
@@ -710,7 +931,12 @@ const HostsTable = ({ hosts, onAction }) => {
 const SandboxRow = ({ s, token, onAction, onShell }) => {
   const [busy, setBusy] = useState(null);
   const do_ = async (op, opts = {}) => {
-    if (opts.confirm && !confirm(`${op} on ${s.id.slice(0, 24)}?`)) return;
+    if (opts.confirm && !(await uiConfirm({
+      title: `${op.charAt(0).toUpperCase() + op.slice(1)} this compute unit?`,
+      subtitle: s.id,
+      confirmLabel: op.charAt(0).toUpperCase() + op.slice(1),
+      tone: op === 'delete' ? 'danger' : 'success',
+    }))) return;
     setBusy(op);
     let path = `/v1/sandboxes/${s.id}`, method = 'POST';
     if (op === 'delete') method = 'DELETE';
@@ -718,7 +944,7 @@ const SandboxRow = ({ s, token, onAction, onShell }) => {
     else path += '/snapshot';
     try {
       const r = await apiFetch(path, token, { method });
-      if (!r.ok) alert(`${op} failed: ${r.status} ${await r.text()}`);
+      if (!r.ok) await uiAlert({ title: `${op} failed`, subtitle: s.id, body: `${r.status} ${await r.text()}`, tone: 'danger' });
     } finally { setBusy(null); onAction?.(); }
   };
   const canShell = s.state === 'running' && s.internalIp;
@@ -1538,7 +1764,7 @@ const OrgsView = ({ token }) => {
       if (!r.ok) throw new Error('HTTP ' + r.status);
       reload?.();
     } catch (e) {
-      alert('toggle failed: ' + e.message);
+      await uiAlert({ title: 'Toggle failed', subtitle: org.id, body: e.message, tone: 'danger' });
     } finally {
       setBusyOrgId(null);
     }
@@ -1660,6 +1886,15 @@ const ToneCls = {
   purple:  { bar: 'bg-zinc-100/70',  text: 'text-zinc-200',  dot: 'bg-zinc-100' },
 };
 
+// Shared column track for the templates table header AND every row. Each row is
+// its own independent CSS grid (not one shared grid), so any content-sized track
+// (`auto`/`min-content`) resolves to a DIFFERENT width per row — the header had
+// empty action/kind cells while data rows have buttons, so the flexible `fr`
+// columns absorbed different leftover space and nothing lined up. Every non-`fr`
+// track is therefore a fixed width: leftover is now identical across all rows,
+// so the two `fr` columns resolve the same and the header sits over its data.
+const TPL_GRID_COLS = '6px minmax(0,1.4fr) 80px minmax(80px,1fr) 56px 56px 56px 132px 124px';
+
 // Per-template row. The whole information density of the previous matrix
 // view collapses to one line each.
 const TemplateRow = ({ tpl, hosts, token, onAction }) => {
@@ -1672,7 +1907,7 @@ const TemplateRow = ({ tpl, hosts, token, onAction }) => {
   const lastUsed = tpl.lastUsedAt ? ageStr2(tpl.lastUsedAt) : '—';
 
   const onChunkify = async () => {
-    if (!confirm(`Chunkify template "${tpl.name}" v${tpl.version}? Uploads its rootfs to S3 so any host can spawn it.`)) return;
+    if (!(await uiConfirm({ title: 'Chunkify template?', subtitle: `${tpl.name} v${tpl.version}`, body: 'Uploads its rootfs to S3 so any host can spawn it.', confirmLabel: 'Chunkify', tone: 'success' }))) return;
     try {
       const r = await apiJSON(`/internal/admin/templates/${tpl.id}/chunkify`, token, { method: 'POST' });
       onAction(`Chunkify queued for ${tpl.name} on ${r.host_id?.slice(0,18) ?? '?'}.`);
@@ -1681,7 +1916,7 @@ const TemplateRow = ({ tpl, hosts, token, onAction }) => {
     }
   };
   const onDelete = async () => {
-    if (!confirm(`Deprecate template "${tpl.name}" v${tpl.version}? Soft-delete only — historical compute units keep working.`)) return;
+    if (!(await uiConfirm({ title: 'Deprecate template?', subtitle: `${tpl.name} v${tpl.version}`, body: 'Soft-delete only — historical compute units keep working.', confirmLabel: 'Deprecate', tone: 'danger' }))) return;
     try {
       const r = await fetch(`/v1/templates/${tpl.id}`, { method: 'DELETE', credentials: 'include' });
       const j = await r.json();
@@ -1693,7 +1928,7 @@ const TemplateRow = ({ tpl, hosts, token, onAction }) => {
   };
 
   return html`
-    <div class="grid items-center gap-2 px-3 py-1.5 text-[10px] hover:bg-zinc-950 border-l-2 border-l-transparent" style=${{ gridTemplateColumns: '6px minmax(0,1.4fr) minmax(60px,80px) minmax(80px,1fr) 64px 64px 56px minmax(0,140px) auto' }}>
+    <div class="grid items-center gap-2 px-3 py-1.5 text-[10px] hover:bg-zinc-950 border-l-2 border-l-transparent" style=${{ gridTemplateColumns: TPL_GRID_COLS }}>
       <span class=${`h-3 w-1 ${tone.dot}`} title=${cls.label}></span>
       <div class="min-w-0 flex items-center gap-2">
         <span class="text-zinc-200 truncate" title=${tpl.id}>${tpl.name}</span>
@@ -1813,7 +2048,7 @@ const TopologyView = ({ token, onCreate, navigate }) => {
           </div>
         </div>
         <!-- Column header -->
-        <div class="grid items-center gap-2 px-3 py-1.5 text-[8px] text-zinc-600 uppercase tracking-wider border-b border-zinc-900" style=${{ gridTemplateColumns: '6px minmax(0,1.4fr) minmax(60px,80px) minmax(80px,1fr) 64px 64px 56px minmax(0,140px) auto' }}>
+        <div class="grid items-center gap-2 px-3 py-1.5 text-[8px] text-zinc-600 uppercase tracking-wider border-b border-zinc-900" style=${{ gridTemplateColumns: TPL_GRID_COLS }}>
           <span></span>
           <span>name · version</span>
           <span>kind</span>
@@ -1874,7 +2109,7 @@ const ConfigView = ({ token }) => {
   // helper. There is no base-URL const in this panel, so a raw fetch that
   // prefixes one would throw at click time. Enforced by admin-ui-guards.test.ts.
   const put = async (item, value) => {
-    if (item.category === 'pricing' && !confirm('Set ' + item.key + ' = ' + JSON.stringify(value) + ' ?\nApplies to FUTURE usage only (already-billed rows keep their price).')) return;
+    if (item.category === 'pricing' && !(await uiConfirm({ title: 'Change pricing config?', subtitle: item.key, body: `Set ${item.key} = ${JSON.stringify(value)}\n\nApplies to FUTURE usage only (already-billed rows keep their price).`, confirmLabel: 'Apply', tone: 'warn' }))) return;
     setBusy(item.key); setMsg(null);
     try {
       const r = await apiFetch('/internal/admin/config/' + encodeURIComponent(item.key), token, {
@@ -1889,7 +2124,7 @@ const ConfigView = ({ token }) => {
     finally { setBusy(null); }
   };
   const reset = async (item) => {
-    if (!confirm('Revert ' + item.key + ' to default ' + JSON.stringify(item.default) + ' ?')) return;
+    if (!(await uiConfirm({ title: 'Revert to default?', subtitle: item.key, body: `Revert ${item.key} to default ${JSON.stringify(item.default)}?`, confirmLabel: 'Revert', tone: 'warn' }))) return;
     setBusy(item.key); setMsg(null);
     try {
       const r = await apiFetch('/internal/admin/config/' + encodeURIComponent(item.key), token, { method: 'DELETE' });
@@ -2152,9 +2387,14 @@ const App = () => {
     try { await fetch(API_BASE + '/api/auth/sign-out', { method: 'POST', credentials: 'include' }); } catch {}
     setAuthed(false);
   };
-  if (validating) return html`<div class="min-h-screen flex items-center justify-center text-zinc-500"><${Spinner} /></div>`;
-  if (!authed) return html`<${Login} hint=${hint} />`;
-  return html`<${Shell} token=${COOKIE_SENTINEL} onLogout=${logout} />`;
+  const body = validating
+    ? html`<div class="min-h-screen flex items-center justify-center text-zinc-500"><${Spinner} /></div>`
+    : !authed
+      ? html`<${Login} hint=${hint} />`
+      : html`<${Shell} token=${COOKIE_SENTINEL} onLogout=${logout} />`;
+  // DialogHost is always mounted so uiConfirm/uiAlert/uiPrompt/uiDrain resolve
+  // anywhere in the tree (it renders nothing until a dialog is opened).
+  return html`<${React.Fragment}>${body}<${DialogHost} /><//>`;
 };
 
 

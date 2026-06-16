@@ -1,0 +1,121 @@
+# Prod rollout — Scaleway
+
+How we take the control plane from one box (`pt-cp`) to an HA prod cell, with a
+`prod` branch. No new services, no rewrite — same Bun-on-systemd CP, same
+blue-green swap, just rolled across 2 nodes behind a load balancer.
+
+## Branch / environment model
+
+| Branch | Deploys to | How |
+|---|---|---|
+| `main` | **staging** CP | auto on push (`deploy-cp.yml`) |
+| `prod` | **production** CP (LB-fronted nodes) | auto on push; you only push to `prod` via a reviewed PR |
+
+Promotion = open a PR `main → prod`, merge it. Branch-protect `prod` (require PR +
+green checks). Rollback = revert the prod commit (re-deploys prior code) or re-run
+the workflow from a known-good sha. Mirrors how comp does `dev → prod`.
+
+## What changed in the repo (the whole change)
+
+1. `deploy-bundle.sh` now takes **N nodes**: `deploy-bundle.sh cp1 cp2` rolls each
+   sequentially. One arg = today's behaviour, untouched. Safe because each node's
+   swap is already zero-downtime (SO_REUSEPORT) and migrations are idempotent, so
+   a half-rolled fleet keeps serving (expand-only schema tolerated both sides).
+2. `deploy-cp.yml` is now environment-aware: `main → STAGING_CP_HOSTS`,
+   `prod → PROD_CP_HOSTS` (each a space list of `alias=ip` pairs). With no staging
+   vars set it falls back to today's single `pt-cp`, so nothing breaks before
+   Scaleway exists.
+
+That's it. No new daemon, no orchestrator, no LB-drain dance — the per-node
+zero-downtime swap means we don't even pull a node out of the LB to deploy it.
+
+## Prod topology (one VPC, region fr-par)
+
+```
+user → Scaleway LB (L4/TCP passthrough :443, HA)
+     → CP node A / CP node B   (Caddy → Bun CP, leader-elected reconciler)
+     → Elastic Metal hosts (cloud-hypervisor microVMs)
+DB:  Scaleway Managed PostgreSQL (HA standby), private-network only
+S3:  Scaleway Object Storage (CAS)
+```
+
+- **CP = 2 Scaleway Instances**, not bare metal, not co-located with a host
+  (control/data-plane isolation). PRO2-S/M class; size up after a load test.
+- **LB = L4 passthrough** so Caddy still terminates TLS + does wildcard/L7/WS
+  (see `infra/caddy/`). Do not let the LB terminate TLS or wildcard ACME breaks.
+- **PG = Managed PostgreSQL, HA mode**, attached to the private network. Stop
+  self-hosting on the CP box.
+- **Hosts = Elastic Metal** (KVM/VT-x), provisioned via the existing
+  `/install.sh` bootstrap (or the Scaleway provision endpoint in
+  `docs/SCALEWAY-INTEGRATION.md`).
+- **Everything on one VPC private network** — Scaleway attaches Instances + EM +
+  Managed DB + LB to the same PN (this is the reason Scaleway beats Hetzner here:
+  no Cloud/Robot split).
+
+## Provision (scw CLI — concrete)
+
+```sh
+scw vpc private-network create name=pt-prod region=fr-par
+# 2 CP instances
+scw instance server create name=cp1 type=PRO2-S image=ubuntu_jammy zone=fr-par-1
+scw instance server create name=cp2 type=PRO2-S image=ubuntu_jammy zone=fr-par-2
+# attach each to the PN (scw instance private-nic create ...)
+# Managed PG, HA, private-network only
+scw rdb instance create name=pt-prod engine=PostgreSQL-15 is-ha-cluster=true \
+  node-type=DB-DEV-S region=fr-par
+# Load balancer (L4 passthrough), backend = cp1+cp2:443, TCP health check
+scw lb lb create name=pt-prod type=LB-S zone=fr-par-1
+# Object storage bucket for CAS
+scw object bucket create name=pt-prod-cas region=fr-par
+```
+
+Adjust SKUs after sizing. Bootstrap each CP node the same way `pt-cp` was
+(install bun, `/etc/platinum.env`, systemd unit) — or snapshot `pt-cp` to an
+image and clone it twice, then re-point `DATABASE_URL` at Managed PG.
+
+## CI → private nodes (the one real gotcha)
+
+GitHub Actions runs outside the VPC, so it can't reach private CP IPs. Pick one:
+- **Public IP on each CP node, firewalled** to GitHub's Actions IP ranges + the
+  deploy key (what `pt-cp` does today — simplest, fine for 2 nodes).
+- **Bastion**: set the `alias=ip` to a jump-host-forwarded address.
+
+Set `PROD_CP_HOSTS="cp1=<reachable-ip> cp2=<reachable-ip>"` + `PROD_CP_KNOWN_HOSTS`
+(pinned host keys) + reuse `CP_DEPLOY_SSH_KEY`.
+
+## Cutover (current pt-cp → Scaleway prod, minimal downtime)
+
+1. Stand up the 2 CP nodes + LB + Managed PG in the VPC (above).
+2. Migrate the DB: dump `pt-cp`'s PG → restore into Managed PG (or use it as the
+   new primary; one short maintenance window for the final dump+switch).
+3. Set `PROD_CP_HOSTS` / `PROD_CP_KNOWN_HOSTS`; point both nodes'
+   `DATABASE_URL` at Managed PG.
+4. Create the `prod` branch from `main`, protect it.
+5. Merge `main → prod` → workflow rolls both nodes (each zero-downtime, verified).
+6. Flip DNS / the LB to the new nodes; keep `pt-cp` warm as rollback for a day.
+7. Re-point host `CONTROL_PLANE_URL` at the LB; hosts re-register (rolling, via
+   `deploy-hosts`).
+
+## Host updates in prod (unchanged + one gap)
+
+Hosts already roll zero-downtime: `KillMode=process` keeps microVMs alive across a
+host-agent restart (proven 6997/6997, max gap 26ms; `infra/zdt-probe`). Reboots
+use drain (`POST /v1/admin/hosts/:id/drain`) → reconciler cold-migrates stopped
+sandboxes off, ephemeral auto-stop empties the rest. **Gap to close later:**
+cloud-hypervisor updates aren't in the pipeline — they need a manual rebuild +
+drain-reboot. Fold a CH-version check into `deploy-hosts` when it matters.
+
+## Verify / rollback
+
+- After a prod deploy the workflow checks every node reports the new
+  `git:<sha>` on its active health port (fails the run otherwise).
+- Health gate + auto-rollback per node means a broken build never takes traffic;
+  the LB only ever sees healthy nodes.
+- Full rollback: revert the prod commit (re-deploys prior code) or `pt-cp` stays
+  warm during the cutover window.
+
+## To verify before go-live (not yet confirmed)
+
+PG HA failover behaviour/time · LB L4 passthrough preserves client source IP
+(PROXY protocol)? · Private-network MTU + whether it spans fr-par AZs · CP
+instance size under real WS/proxy load · Caddy memory at 10k+ WS.

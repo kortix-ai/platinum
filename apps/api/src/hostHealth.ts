@@ -11,7 +11,7 @@
 import { db } from './db/client';
 import { hosts } from './db/schema';
 import { sql } from 'drizzle-orm';
-import { probeHostProxy } from './invmAgent';
+import { probeHostProxy, lastHostProbeError } from './invmAgent';
 import { recordHostEvent } from './hostEvents';
 import { isKnownDatacenter } from './regions';
 
@@ -64,7 +64,10 @@ async function probeAllHosts(): Promise<void> {
         severity: reachable ? 'info' : 'error',
         message: reachable
           ? 'CP->host:18048 reachable again — host returns to scheduling'
-          : 'CP cannot reach host vsock-rpc proxy (:18048) — excluded from scheduling (exec/files would fail)',
+          // FAA: include the probe failure reason so a silent exclusion explains
+          // itself (e.g. "self-signed certificate" = the host's :18048 cert isn't
+          // CA:TRUE / not in the CP's trust bundle) instead of a generic message.
+          : `CP cannot reach host vsock-rpc proxy (:18048) — excluded from scheduling (exec/files would fail)${lastHostProbeError.get(h.public_ip) ? ` — ${lastHostProbeError.get(h.public_ip)}` : ''}`,
       });
     }
   }));

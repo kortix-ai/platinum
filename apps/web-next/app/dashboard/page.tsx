@@ -585,6 +585,18 @@ const Ico = {
     h('polyline', { points: '7 10 12 15 17 10' }),
     h('line', { x1: 12, x2: 12, y1: 15, y2: 3 }),
   ]),
+  // eye (Lucide "Eye") — reveal password
+  eye: () => _icoSvg([
+    h('path',   { d: 'M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0' }),
+    h('circle', { cx: 12, cy: 12, r: 3 }),
+  ]),
+  // eye-off (Lucide "EyeOff") — hide password
+  eyeOff: () => _icoSvg([
+    h('path', { d: 'M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49' }),
+    h('path', { d: 'M14.084 14.158a3 3 0 0 1-4.242-4.242' }),
+    h('path', { d: 'M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143' }),
+    h('path', { d: 'm2 2 20 20' }),
+  ]),
 };
 function IconBtn({ icon, label, onClick, danger = false, disabled = false }) {
   return h('button', {
@@ -713,6 +725,7 @@ function Login({ onAuthed }) {
   const [mode, setMode] = useState(initialMode);   // 'login' | 'signup' | 'forgot'
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPw, setShowPw] = useState(false);
   const [name, setName] = useState('');
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
@@ -796,13 +809,26 @@ function Login({ onAuthed }) {
 
   const fld = (label, type, val, setter, opts = {}) => h('div', { className: 'mb-3' },
     h('label', { className: 'block text-[12px] uppercase tracking-wider text-zinc-500 mb-1' }, label),
-    h('input', {
-      type, value: val, onChange: e => setter(e.target.value),
-      onKeyDown: e => { if (e.key === 'Enter' && opts.onSubmit) opts.onSubmit(); },
-      placeholder: opts.placeholder, autoFocus: !!opts.autoFocus,
-      autoComplete: opts.autoComplete,
-      className: 'w-full frame bg-black px-3 py-2 text-[14px]',
-    }),
+    h('div', { className: 'relative' },
+      h('input', {
+        // `reveal` flips a password field to plain text via opts.revealed.
+        type: opts.reveal ? (opts.revealed ? 'text' : 'password') : type,
+        value: val, onChange: e => setter(e.target.value),
+        onKeyDown: e => { if (e.key === 'Enter' && opts.onSubmit) opts.onSubmit(); },
+        placeholder: opts.placeholder, autoFocus: !!opts.autoFocus,
+        autoComplete: opts.autoComplete,
+        className: 'w-full frame bg-black px-3 py-2 text-[14px]' + (opts.reveal ? ' pr-10' : ''),
+      }),
+      opts.reveal && h('button', {
+        type: 'button',
+        onClick: () => opts.onToggleReveal(),
+        tabIndex: -1,
+        className: 'absolute right-0 top-0 h-full px-3 flex items-center text-zinc-500 hover:text-zinc-200 transition',
+        title: opts.revealed ? 'Hide password' : 'Show password',
+        'aria-label': opts.revealed ? 'Hide password' : 'Show password',
+        'aria-pressed': opts.revealed,
+      }, Ico[opts.revealed ? 'eyeOff' : 'eye']()),
+    ),
   );
 
   const canCreds = email && password && (mode !== 'signup' || password.length >= 8);
@@ -836,6 +862,7 @@ function Login({ onAuthed }) {
         placeholder: mode === 'signup' ? '≥ 8 characters' : '',
         onSubmit: () => canCreds && submitCreds(mode === 'signup' ? 'sign-up/email' : 'sign-in/email'),
         autoComplete: mode === 'signup' ? 'new-password' : 'current-password',
+        reveal: true, revealed: showPw, onToggleReveal: () => setShowPw(v => !v),
       }),
 
       mode === 'login' && passwordResetEnabled && h('div', { className: 'text-right -mt-1 mb-3' },

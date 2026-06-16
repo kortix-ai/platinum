@@ -1,29 +1,41 @@
 name: Deploy Control Plane
 
-# Auto-deploy the platinum control plane (dnah-cp) on every push to main that
-# touches CP code/infra. Reuses the proven, idempotent infra/deploy-bundle.sh:
-# rsync the tree → /opt/platinum → bun install (only if package.json changed) →
-# blue-green swap (infra/cp-swap.sh: brings up the inactive color on a private
-# health port, gates on status:ok + the new PT_SOURCE_VERSION, drains the old —
-# never unbinds :3000, AUTO-ROLLS-BACK if the new color fails its gate).
+# Auto-deploy the platinum control plane on push:
+#   push to main → STAGING control plane
+#   push to prod → PRODUCTION control plane (the LB-fronted CP nodes)
 #
-# Why this is safe to auto-run: the swap's health gate + auto-rollback mean a
-# build that won't start or won't report healthy never takes traffic; the old
-# color keeps serving. (A semantically-broken-but-healthy build still ships —
-# that's the accepted trade for push-to-deploy; rollback = revert the commit,
-# which re-deploys the prior code, or re-run deploy-bundle.sh from a good sha.)
+# Reuses the proven infra/deploy-bundle.sh, which now rolls EACH node in the
+# target list sequentially. Every node's swap is itself zero-downtime
+# (infra/cp-swap.sh: SO_REUSEPORT blue-green — brings up the inactive color on a
+# private health port, gates on status:ok + the new PT_SOURCE_VERSION, drains the
+# old, never unbinds :3000, AUTO-ROLLS-BACK if the new color fails its gate). So
+# rolling node-by-node behind the Scaleway LB keeps the fleet serving throughout;
+# the expand-only, idempotent DB migration runs harmlessly on each node.
+#
+# Promotion model: main is the integration line (auto → staging). To ship prod,
+# open a PR main → prod and merge it (review-gated by branch protection); the
+# merge push to prod fires this workflow against the prod nodes. Rollback = revert
+# the prod commit (re-deploys prior code) or re-run from a known-good sha.
 #
 # Hosts are NOT touched here — they run live VMs and roll via the separate,
 # manual deploy-hosts workflow.
 #
-# Required repo config (already set):
-#   secret CP_DEPLOY_SSH_KEY  — private deploy key; matching pubkey in dnah-cp:~ubuntu/.ssh/authorized_keys
-#   var    CP_SSH_HOST         — control-plane IP (151.115.144.133)
-#   var    CP_SSH_KNOWN_HOSTS  — pinned host key line (no blind trust-on-first-use)
+# Required repo config:
+#   secret CP_DEPLOY_SSH_KEY        — deploy key; matching pubkey in each CP node's authorized_keys
+#   STAGING (push to main):
+#     var  STAGING_CP_HOSTS         — "alias=ip" pairs, space-separated (default: pt-cp=<CP_SSH_HOST>)
+#     var  STAGING_CP_KNOWN_HOSTS   — pinned host key lines for the staging node(s)
+#     var  CP_SSH_HOST / CP_SSH_KNOWN_HOSTS — legacy single-host fallback (today's pt-cp)
+#   PRODUCTION (push to prod):
+#     var  PROD_CP_HOSTS            — "alias=ip" pairs for the prod CP nodes, e.g. "cp1=10.0.0.11 cp2=10.0.0.12"
+#     var  PROD_CP_KNOWN_HOSTS      — pinned host key lines for the prod nodes
+#   NOTE on reachability: CI must reach each node's SSH. Either give the prod
+#   nodes a public IP firewalled to GitHub's Actions ranges + this key, or set the
+#   "ip" to a bastion-forwarded address. See docs/prod-rollout-scaleway.md §CI.
 
 on:
   push:
-    branches: [main]
+    branches: [main, prod]
     paths:
       - 'apps/api/**'
       - 'packages/**'
@@ -34,53 +46,71 @@ on:
   workflow_dispatch: {}
 
 concurrency:
-  group: deploy-cp
+  group: deploy-cp-${{ github.ref_name }} # staging and prod never block each other
   cancel-in-progress: false # never interrupt an in-flight blue-green swap
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0 # deploy-bundle.sh stamps PT_SOURCE_VERSION from `git rev-parse`
 
-      - name: Configure SSH to the control plane
+      - name: Select target environment
+        id: target
+        run: |
+          if [ "${{ github.ref }}" = "refs/heads/prod" ]; then
+            echo "env=production" >> "$GITHUB_OUTPUT"
+            echo "hosts=${{ vars.PROD_CP_HOSTS }}" >> "$GITHUB_OUTPUT"
+            { echo 'known<<KH'; printf '%s\n' "${{ vars.PROD_CP_KNOWN_HOSTS }}"; echo KH; } >> "$GITHUB_OUTPUT"
+          else
+            echo "env=staging" >> "$GITHUB_OUTPUT"
+            hosts="${{ vars.STAGING_CP_HOSTS }}"
+            [ -n "$hosts" ] || hosts="pt-cp=${{ vars.CP_SSH_HOST }}"
+            echo "hosts=$hosts" >> "$GITHUB_OUTPUT"
+            kh="${{ vars.STAGING_CP_KNOWN_HOSTS }}"
+            [ -n "$kh" ] || kh="${{ vars.CP_SSH_KNOWN_HOSTS }}"
+            { echo 'known<<KH'; printf '%s\n' "$kh"; echo KH; } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Configure SSH to the control plane node(s)
         run: |
           mkdir -p ~/.ssh && chmod 700 ~/.ssh
           printf '%s\n' "${{ secrets.CP_DEPLOY_SSH_KEY }}" > ~/.ssh/cp_deploy
           chmod 600 ~/.ssh/cp_deploy
-          printf '%s\n' "${{ vars.CP_SSH_KNOWN_HOSTS }}" >> ~/.ssh/known_hosts
-          cat > ~/.ssh/config <<EOF
-          Host dnah-cp
-            HostName ${{ vars.CP_SSH_HOST }}
-            User ubuntu
-            IdentityFile ~/.ssh/cp_deploy
-            IdentitiesOnly yes
-            StrictHostKeyChecking yes
-          EOF
+          printf '%s\n' "${{ steps.target.outputs.known }}" >> ~/.ssh/known_hosts
+          : > ~/.ssh/config
+          for pair in ${{ steps.target.outputs.hosts }}; do
+            alias="${pair%%=*}"; ip="${pair#*=}"
+            printf 'Host %s\n  HostName %s\n  User ubuntu\n  IdentityFile ~/.ssh/cp_deploy\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n' "$alias" "$ip" >> ~/.ssh/config
+          done
           chmod 600 ~/.ssh/config
 
-      - name: Deploy (blue-green, health-gated, auto-rollback)
+      - name: Deploy (per-node blue-green, health-gated, auto-rollback)
         # PT_NO_BUILD=1: the Go host binaries aren't needed for a CP deploy and
-        # aren't in the CI checkout; deploy-bundle.sh now skips installing them
-        # and the CP keeps its existing copies (rsync --filter protect dist).
-        run: PT_NO_BUILD=1 infra/deploy-bundle.sh dnah-cp
+        # aren't in the CI checkout; the CP keeps its existing copies.
+        run: |
+          aliases=""
+          for pair in ${{ steps.target.outputs.hosts }}; do aliases="$aliases ${pair%%=*}"; done
+          echo "deploying to:$aliases (env=${{ steps.target.outputs.env }})"
+          PT_NO_BUILD=1 infra/deploy-bundle.sh $aliases
 
-      - name: Verify the new version is live
-        # Reliable check: read the ACTIVE color's private health port on the CP
-        # (the only place the version is authoritatively reported; the public
-        # CDN strips x-platinum-version on auth-failed bundle requests). cp-swap
-        # already gated the swap on this exact version, so this is a belt-and-
-        # suspenders confirmation that the new color is the one serving.
+      - name: Verify the new version is live on every node
+        # Reliable check: read each node's ACTIVE color private health port — the
+        # only place the version is authoritatively reported. cp-swap already gated
+        # the swap on this version; this is belt-and-suspenders, per node.
         run: |
           want="git:$(git rev-parse --short=12 HEAD)"
-          for i in $(seq 1 10); do
-            seen=$(ssh dnah-cp 'c=$(cat /etc/platinum/cp-active 2>/dev/null); [ "$c" = blue ] && hp=3001 || hp=3002; curl -s -m3 "http://127.0.0.1:$hp/"' 2>/dev/null | grep -oE "git:[0-9a-f]+" | head -1)
-            echo "attempt $i: active-color live=$seen want=$want"
-            [ "$seen" = "$want" ] && { echo "✓ control plane active color is serving $want"; exit 0; }
-            sleep 3
+          rc=0
+          for pair in ${{ steps.target.outputs.hosts }}; do
+            alias="${pair%%=*}"; seen=""
+            for i in $(seq 1 10); do
+              seen=$(ssh "$alias" 'c=$(cat /etc/platinum/cp-active 2>/dev/null); [ "$c" = blue ] && hp=3001 || hp=3002; curl -s -m3 "http://127.0.0.1:$hp/"' 2>/dev/null | grep -oE "git:[0-9a-f]+" | head -1)
+              [ "$seen" = "$want" ] && break
+              sleep 3
+            done
+            if [ "$seen" = "$want" ]; then echo "✓ $alias serving $want"; else echo "::error::$alias did not report $want (last=$seen)"; rc=1; fi
           done
-          echo "::error::control plane active color did not report $want (last=$seen)"
-          exit 1
+          exit $rc

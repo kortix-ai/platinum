@@ -24,6 +24,7 @@ import (
 	"crypto/x509"
 	"encoding/binary"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"log"
@@ -76,6 +77,25 @@ func startVsockRPCProxy(addr string) {
 	keyFile  := os.Getenv("PT_VSOCK_RPC_TLS_KEY")
 	if certFile == "" || keyFile == "" {
 		log.Fatalf("[vsock-rpc] PT_VSOCK_RPC_TLS_CERT and _KEY must be set — refusing to serve cleartext")
+	}
+
+	// FAA: a self-signed host cert must be a CA (basicConstraints CA:TRUE) to act
+	// as its own trust anchor — the CP pins host certs in a CA bundle and verifies
+	// the served cert against it. A self-signed CA:FALSE cert fails that check
+	// (x509 code 18 "self-signed certificate"), so the CP's reachability probe
+	// rejects it and SILENTLY excludes this host from scheduling. waw-3 shipped a
+	// CA:FALSE cert and went undetected for ~3 weeks. Catch it loudly at boot so
+	// the misconfig can never recur silently — regenerate with `-addext
+	// basicConstraints=critical,CA:TRUE` (same key) and refresh the CP's CA bundle.
+	if pemBytes, err := os.ReadFile(certFile); err == nil {
+		if blk, _ := pem.Decode(pemBytes); blk != nil {
+			if leaf, perr := x509.ParseCertificate(blk.Bytes); perr == nil {
+				selfSigned := leaf.CheckSignatureFrom(leaf) == nil
+				if selfSigned && !leaf.IsCA {
+					log.Printf("[vsock-rpc] *** MISCONFIG: TLS cert %s is self-signed but basicConstraints CA:FALSE — the CP pins host certs as trust anchors, so it will be REJECTED (x509 self-signed-certificate) and THIS HOST EXCLUDED FROM SCHEDULING. Regenerate with CA:TRUE. ***", certFile)
+				}
+			}
+		}
 	}
 
 	// mTLS: when PT_VSOCK_RPC_CLIENT_CA is set we require the caller to

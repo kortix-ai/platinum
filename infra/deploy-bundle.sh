@@ -3,8 +3,8 @@
 #
 # Run from the repo root, on the operator's laptop:
 #
-#   infra/deploy-bundle.sh dnah-cp                # default: rebuild + push
-#   PT_NO_BUILD=1 infra/deploy-bundle.sh dnah-cp  # reuse existing dist/
+#   infra/deploy-bundle.sh pt-cp                # default: rebuild + push
+#   PT_NO_BUILD=1 infra/deploy-bundle.sh pt-cp  # reuse existing dist/
 #
 # What it does:
 #   1. Builds host-agent + invm-agent for linux/amd64 via docker (reproducible)
@@ -17,7 +17,8 @@
 
 set -euo pipefail
 
-CP_HOST="${1:?usage: $0 <cp-ssh-host>}"
+if [ "$#" -lt 1 ]; then echo "usage: $0 <cp-ssh-host> [<cp-ssh-host> ...]" >&2; exit 2; fi
+CP_HOSTS=("$@")
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
@@ -30,7 +31,7 @@ SHA=$(git rev-parse --short=12 HEAD 2>/dev/null || echo "unknown")
 DIRTY=""
 if [ -n "$(git status --porcelain 2>/dev/null | head -1)" ]; then DIRTY="-dirty"; fi
 VERSION="git:${SHA}${DIRTY}"
-log "deploying $VERSION → $CP_HOST"
+log "deploying $VERSION → ${CP_HOSTS[*]}"
 
 # 1. Build binaries (skip with PT_NO_BUILD=1 if dist/ is already current).
 # Shared with the deploy-hosts GitHub Action via infra/build-host-binaries.sh
@@ -38,6 +39,16 @@ log "deploying $VERSION → $CP_HOST"
 if [ "${PT_NO_BUILD:-0}" != "1" ]; then
   VERSION="$VERSION" infra/build-host-binaries.sh
 fi
+
+# 2+3. Stage + swap each CP node SEQUENTIALLY. Rolling node-by-node behind a
+# load balancer is safe because (a) each node's own swap is zero-downtime
+# (cp-swap.sh: SO_REUSEPORT blue-green, never unbinds :3000) so the node stays
+# healthy in the LB throughout, and (b) the migrations below are expand-only +
+# idempotent, so an already-swapped node and a not-yet-swapped node both tolerate
+# the schema during the roll (the 2nd+ node's migrate is a no-op). One node = the
+# original single-box behaviour, unchanged.
+for CP_HOST in "${CP_HOSTS[@]}"; do
+log "── $CP_HOST ──"
 
 # 2. Stage source + binaries on the CP
 log "staging tree → $CP_HOST:/tmp/platinum-deploy/"
@@ -135,6 +146,7 @@ if [ -z "\$PT_DBURL" ]; then echo "FATAL: cannot resolve DATABASE_URL for migrat
 bash /opt/platinum/infra/cp-swap.sh
 EOF
 ok "deployed $VERSION to $CP_HOST"
+done
 
 # 4. Verify the bundle endpoint reports the new version. Best-effort ONLY — the
 # swap already succeeded above; a flaky probe here must NOT fail the deploy.
