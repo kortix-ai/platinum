@@ -1891,7 +1891,7 @@ const OrgTiersView = ({ token }) => {
       ${msg && html`<div class=${"text-xs px-3 py-1.5 rounded " + (msg.ok ? "bg-emerald-900/30 text-emerald-300" : "bg-red-900/30 text-red-300")}>${msg.text}</div>`}
 
       <div>
-        <div class="flex items-center gap-2 mb-2">
+        <div class="flex items-center gap-2 mb-2 pl-4">
           <div class="text-[11px] uppercase tracking-wider text-zinc-400">tier definitions</div>
           <span class="text-[10px] text-zinc-600">caps each tier grants · blank = fall back to default</span>
           <button class="btn-secondary ml-auto" style=${{ height: '26px', padding: '0 .6rem', fontSize: '11px' }} onClick=${addTierRow}>+ tier</button>
@@ -1919,7 +1919,7 @@ const OrgTiersView = ({ token }) => {
       </div>
 
       <div>
-        <div class="flex items-center gap-2 mb-2">
+        <div class="flex items-center gap-2 mb-2 pl-4">
           <div class="text-[11px] uppercase tracking-wider text-zinc-400">org assignments</div>
           <span class="text-[10px] text-zinc-600">orgs not listed use the default tier</span>
           <button class="btn-secondary ml-auto" style=${{ height: '26px', padding: '0 .6rem', fontSize: '11px' }} disabled=${busy === 'limits.org_overrides'} onClick=${() => putKey('limits.org_overrides', ovr, 'assignments')}>save assignments</button>
