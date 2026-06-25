@@ -15,9 +15,16 @@ import { db } from '../db/client';
 import { webhooks } from '../db/schema';
 import { eq, and, sql as sqlExpr } from 'drizzle-orm';
 import { orgScope } from './_helpers';
-import { assertDeliverableUrl } from '../webhookEmitter';
+import { assertDeliverableUrl, deliverToHook, WEBHOOK_EVENTS } from '../webhookEmitter';
 import { encrypt } from '../secrets';
 import type { AuthCtx } from '../auth';
+
+// Subscription events: the canonical lifecycle names plus '*' (all). Validated
+// at create/update so a typo'd event is a 400 instead of a subscription that
+// silently never fires.
+const eventsSchema = z.array(z.enum([...WEBHOOK_EVENTS, '*'] as [string, ...string[]]))
+  .min(1, 'subscribe to at least one event (or ["*"])')
+  .default(['*']);
 
 export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/', async (c) => {
@@ -25,7 +32,7 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({
       url:    z.string().url(),
       secret: z.string().min(16, 'use a strong secret (>=16 chars)').default(() => crypto.randomUUID()),
-      events: z.array(z.string()).default(['*']),
+      events: eventsSchema,
     }).parse(await c.req.json());
     // SSRF guard at create for fast feedback (delivery re-checks every attempt).
     try { await assertDeliverableUrl(body.url); }
@@ -49,7 +56,12 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const limit  = Math.min(Math.max(parseInt(c.req.query('limit')  ?? '50'), 1), 200);
     const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
     const paginated = c.req.query('paginated') === 'true';
-    const where = (auth.role === 'admin' && c.req.query('org_id') === '*') ? sqlExpr`true` : eq(webhooks.orgId, auth.orgId);
+    // orgScope: cross-org only for the bare ADMIN_TOKEN (SDK super-admin, no
+    // session). A session-scoped dashboard admin stays pinned to their active
+    // org — matches every other resource and the /deliveries + /retry handlers
+    // below (previously this used a looser `org_id=* ` check that let a logged-in
+    // super-admin read every org's hooks).
+    const where = orgScope(auth, webhooks);
     const rows = (await db.select().from(webhooks).where(where).limit(limit).offset(offset))
       .map(({ secret: _, secretEnc: __, ...r }) => r);   // never echo the HMAC secret (plaintext or encrypted)
     if (!paginated) return c.json(rows);
@@ -61,11 +73,59 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .delete('/:id', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
-    await db.delete(webhooks).where(and(
+    const deleted = await db.delete(webhooks).where(and(
       eq(webhooks.id, id),
-      (auth.role === 'admin' && c.req.query('org_id') === '*') ? sqlExpr`true` : eq(webhooks.orgId, auth.orgId),
-    ));
+      orgScope(auth, webhooks),
+    )).returning({ id: webhooks.id });
+    if (!deleted.length) return c.json({ error: 'webhook not found' }, 404);
     return c.json({ ok: true });
+  })
+
+  // Update a webhook: toggle enabled (pause/resume) or change url / events.
+  // The `enabled` column gates fireWebhook's fan-out and the retry loop, but
+  // nothing could SET it until this endpoint existed — pausing was unreachable.
+  .patch('/:id', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const body = z.object({
+      enabled: z.boolean().optional(),
+      url:     z.string().url().optional(),
+      events:  eventsSchema.optional(),
+    }).parse(await c.req.json());
+    if (body.url) {
+      try { await assertDeliverableUrl(body.url); }
+      catch (e: any) { return c.json({ error: String(e?.message ?? e) }, 400); }
+    }
+    const patch: Record<string, unknown> = {};
+    if (body.enabled !== undefined) patch.enabled = body.enabled;
+    if (body.url !== undefined)     patch.url = body.url;
+    if (body.events !== undefined)  patch.events = body.events;
+    if (!Object.keys(patch).length) return c.json({ error: 'nothing to update' }, 400);
+    const [updated] = await db.update(webhooks).set(patch).where(and(
+      eq(webhooks.id, id),
+      orgScope(auth, webhooks),
+    )).returning({ id: webhooks.id, url: webhooks.url, events: webhooks.events, enabled: webhooks.enabled });
+    if (!updated) return c.json({ error: 'webhook not found' }, 404);
+    return c.json(updated);
+  })
+
+  // Send a synthetic `ping` event through the real delivery path so a user can
+  // verify their endpoint end-to-end (HMAC, reachability) without waiting for a
+  // real lifecycle event. Returns the delivery id; poll GET /:id/deliveries to
+  // see the result. Mirrors GitHub/Stripe's "send test" button.
+  .post('/:id/test', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const [w] = await db.select().from(webhooks).where(and(
+      eq(webhooks.id, id),
+      orgScope(auth, webhooks),
+    )).limit(1);
+    if (!w) return c.json({ error: 'webhook not found' }, 404);
+    const dlvId = await deliverToHook(w, w.orgId, 'ping', {
+      test: true, webhook_id: id, message: 'Platinum webhook test event',
+    });
+    if (!dlvId) return c.json({ error: 'could not enqueue test delivery' }, 500);
+    return c.json({ delivery_id: dlvId, status: 'sent — poll deliveries for the result' }, 202);
   })
 
   // Last N delivery attempts for one webhook so the user can see whether their
@@ -112,9 +172,14 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       orgScope(auth, webhooks),
     )).limit(1);
     if (!w) return c.json({ error: 'webhook not found' }, 404);
+    // Reset attempt to 0 so a fixed endpoint gets the full retry budget again,
+    // not a single shot. Without this, retrying a dead_letter row (attempt=5)
+    // computes nextAttempt=6 >= MAX and re-dead-letters after one POST, while
+    // the attempt counter grows unbounded across repeated manual retries.
     const r = await db.execute(sqlExpr`
       UPDATE webhook_deliveries
-         SET status = 'failed', next_retry_at = now(), error_message = COALESCE(error_message, '') || ' [manual retry]'
+         SET status = 'failed', attempt = 0, next_retry_at = now(),
+             error_message = COALESCE(error_message, '') || ' [manual retry]'
        WHERE id = ${dlvId} AND webhook_id = ${id}
          AND status IN ('failed', 'dead_letter')
        RETURNING id, status, next_retry_at

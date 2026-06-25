@@ -2946,7 +2946,9 @@ function Webhooks({ api, authedAt }) {
   const [createdSecret, setCreatedSecret] = useState(null);
   const [deliveriesFor, setDeliveriesFor] = useState(null);
   const refresh = () => api.get('/v1/webhooks').then(setRows).catch(e => setErr(String(e?.message || e)));
-  useEffect(() => { setRows(null); refresh(); }, [api, authedAt]);
+  // Clear the one-time-secret panel on org switch / re-login so a stale secret
+  // can't linger across contexts.
+  useEffect(() => { setRows(null); setCreatedSecret(null); refresh(); }, [api, authedAt]);
   const validateUrl = (raw) => {
     const v = raw.trim();
     if (!v) return 'URL is required';
@@ -2982,6 +2984,22 @@ function Webhooks({ api, authedAt }) {
     if (!await confirm({ title: 'Delete webhook?', body: 'Any in-flight events stop firing. Retry queue is dropped.', confirmLabel: 'Delete', danger: true })) return;
     try { await api.del(`/v1/webhooks/${id}`); refresh(); } catch (e) { setErr(String(e?.message || e)); }
   };
+  // Fire a synthetic `ping` through the real delivery path, then open the
+  // deliveries panel so the user can watch it land (or fail). The single way to
+  // verify an endpoint end-to-end without waiting for a real lifecycle event.
+  const sendTest = async (w) => {
+    setErr('');
+    try { await api.post(`/v1/webhooks/${w.id}/test`, {}); toast.success('test event sent'); setDeliveriesFor(w); }
+    catch (e) { setErr(String(e?.message || e)); }
+  };
+  // Pause / resume: flips the `enabled` flag. A paused hook receives no events
+  // and its in-flight retries dead-letter.
+  const toggle = async (w) => {
+    setErr('');
+    const enabled = w.enabled === false;   // currently paused → resume; else pause
+    try { await api.patch(`/v1/webhooks/${w.id}`, { enabled }); refresh(); }
+    catch (e) { setErr(String(e?.message || e)); }
+  };
   const { sorted, sort, onSort } = useSorted(rows || []);
   return h(React.Fragment, null,
     h('div', { className: 'frame bg-zinc-950/40 p-4 mb-5 flex flex-wrap items-end gap-3' },
@@ -3014,27 +3032,34 @@ function Webhooks({ api, authedAt }) {
           h('tr', null,
             h(SortTh, { sort, onSort, k: 'url',                                  label: 'url' }),
             h(SortTh, { sort, onSort, k: (w) => (w.events || ['*']).join(', '), label: 'events' }),
+            h(SortTh, { sort, onSort, k: (w) => w.enabled === false ? 1 : 0,    label: 'status' }),
             h(SortTh, { sort, onSort, k: (w) => w.createdAt || w.created_at,    label: 'created' }),
             h('th',   { className: 'text-right' }, ''),
           ),
         ),
         h('tbody', { className: 'divide-y divide-zinc-900' },
           rows == null
-            ? h('tr', null, h('td', { colSpan: 4, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
+            ? h('tr', null, h('td', { colSpan: 5, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
             : sorted.length === 0
-              ? h('tr', null, h('td', { colSpan: 4, className: 'py-12 text-center text-zinc-500' },
+              ? h('tr', null, h('td', { colSpan: 5, className: 'py-12 text-center text-zinc-500' },
                   h('div', { className: 'mb-1 text-zinc-400' }, 'No webhooks yet.'),
                   h('div', { className: 'text-[12px] text-zinc-600 max-w-md mx-auto' },
-                    'Add a URL above and Platinum will POST compute unit lifecycle events ',
-                    '(create / pause / resume / delete / fork / archive) so your service can react.'),
+                    'Add a URL above and Platinum will POST lifecycle events ',
+                    '(sandbox.created / sandbox.state_updated / sandbox.deleted / snapshot.created / ',
+                    'snapshot.removed / template.state_updated) so your service can react.'),
                 ))
               : sorted.map(w =>
-                h('tr', { key: w.id },
+                h('tr', { key: w.id, className: w.enabled === false ? 'opacity-60' : '' },
                   h('td', { className: 'text-zinc-200 text-[13px] font-mono' }, w.url),
                   h('td', { className: 'text-zinc-400 text-[13px]' }, (w.events || ['*']).join(', ')),
+                  h('td', null, h('span', {
+                    className: 'badge ' + (w.enabled === false ? 'border-zinc-700 text-zinc-500' : 'border-emerald-700 text-emerald-400'),
+                  }, w.enabled === false ? 'paused' : 'active')),
                   h('td', { className: 'text-zinc-500 text-[13px] whitespace-nowrap' }, fmtDate(w.created_at || w.createdAt)),
                   h('td', { className: 'text-right whitespace-nowrap' },
+                    h('button', { onClick: () => sendTest(w), className: 'btn-ghost text-[12px] mr-1' }, 'send test'),
                     h('button', { onClick: () => setDeliveriesFor(w), className: 'btn-ghost text-[12px] mr-1' }, 'deliveries'),
+                    h('button', { onClick: () => toggle(w), className: 'btn-ghost text-[12px] mr-1' }, w.enabled === false ? 'resume' : 'pause'),
                     h('button', { onClick: () => del(w.id), className: 'btn-ghost danger' }, 'delete'),
                   ),
                 ),

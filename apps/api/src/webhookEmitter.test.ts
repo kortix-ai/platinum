@@ -26,6 +26,14 @@ const BLOCKED: [string, string][] = [
   ['fd12:3456::1', 'IPv6 ULA fd'],
   ['::ffff:127.0.0.1', 'IPv4-mapped loopback (bypass attempt)'],
   ['::ffff:169.254.169.254', 'IPv4-mapped metadata (bypass attempt)'],
+  ['64:ff9b::a9fe:a9fe', 'NAT64 embedding 169.254.169.254 (metadata bypass)'],
+  ['64:ff9b::7f00:1', 'NAT64 embedding 127.0.0.1 (loopback bypass)'],
+  ['2002:a9fe:a9fe::', '6to4 embedding 169.254.169.254 (metadata bypass)'],
+  ['::7f00:1', 'IPv4-compatible loopback (deprecated, still routable)'],
+  ['fe80::1%eth0', 'link-local with zone id'],
+  ['febf::1', 'fe80::/10 upper edge'],
+  ['256.1.1.1', 'malformed octet → fail closed'],
+  ['not-an-ip', 'unparseable → fail closed'],
 ];
 for (const [ip, why] of BLOCKED) {
   test(`isBlockedIp blocks ${ip} (${why})`, () => expect(isBlockedIp(ip)).toBe(true));
@@ -42,6 +50,8 @@ const ALLOWED: [string, string][] = [
   ['100.128.0.1', 'just above CGNAT'],
   ['11.0.0.1', 'adjacent to 10/8 but public'],
   ['2606:4700::1111', 'public IPv6 (Cloudflare)'],
+  ['2002:0808:0808::', '6to4 wrapping public 8.8.8.8 (must stay allowed)'],
+  ['64:ff9b::0808:0808', 'NAT64 wrapping public 8.8.8.8 (must stay allowed)'],
 ];
 for (const [ip, why] of ALLOWED) {
   test(`isBlockedIp allows ${ip} (${why})`, () => expect(isBlockedIp(ip)).toBe(false));
@@ -61,6 +71,6 @@ test('assertDeliverableUrl rejects a literal internal target', async () => {
   await expect(assertDeliverableUrl('http://127.0.0.1:3000/internal')).rejects.toThrow(/blocked/);
   await expect(assertDeliverableUrl('http://[::1]/x')).rejects.toThrow(/blocked/);
 });
-test('assertDeliverableUrl accepts a literal public target', async () => {
-  await expect(assertDeliverableUrl('https://8.8.8.8/hook')).resolves.toBeUndefined();
+test('assertDeliverableUrl accepts a literal public target and returns the vetted addr', async () => {
+  await expect(assertDeliverableUrl('https://8.8.8.8/hook')).resolves.toEqual(['8.8.8.8']);
 });
