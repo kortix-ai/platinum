@@ -64,7 +64,7 @@ nft list chain inet platinum_filter vsock_rpc >/dev/null 2>&1 \
   && nft flush chain inet platinum_filter vsock_rpc \
   || nft add chain inet platinum_filter vsock_rpc
 if ! nft list chain inet platinum_filter input | grep -q 'jump vsock_rpc'; then
-  drop_h=$(nft -a list chain inet platinum_filter input | grep -E 'ct state new.*drop|policy drop' | grep -oE 'handle [0-9]+' | awk '{print $2}' | head -1)
+  drop_h=$(nft -a list chain inet platinum_filter input | grep -E 'ct state new.*drop|policy drop' | grep -oE 'handle [0-9]+' | awk '{print $2}' | head -1 || true)
   if [ -n "$drop_h" ]; then
     nft insert rule inet platinum_filter input handle "$drop_h" tcp dport 18048 jump vsock_rpc
   else
