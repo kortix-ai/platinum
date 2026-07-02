@@ -177,7 +177,7 @@ const DialogShell = ({ onClose, icon: Icon, tone = 'neutral', title, subtitle, c
     <div class="fixed inset-0 z-[120] bg-black/70 backdrop-blur-sm flex items-center justify-center p-6 dlg-fade"
          onClick=${onClose}>
       <div onClick=${(e) => e.stopPropagation()}
-           class="w-full frame bg-[#0b0b0d] shadow-[0_24px_80px_-12px_rgba(0,0,0,0.9)] flex flex-col max-h-[88vh] overflow-hidden dlg-pop"
+           class="w-full frame bg-white shadow-[0_24px_60px_-20px_rgba(0,0,0,0.25)] flex flex-col max-h-[88vh] overflow-hidden dlg-pop"
            style=${{ maxWidth: wide ? '560px' : '440px' }}>
         <div class="shrink-0 flex items-start gap-3 px-4 pt-4 pb-3 border-b border-zinc-900">
           ${Icon && html`<div class=${`shrink-0 w-8 h-8 inline-flex items-center justify-center border ${DLG_TONE[tone] || DLG_TONE.neutral}`}>
@@ -248,7 +248,7 @@ const DrainDialog = ({ label, onClose }) => {
           const active = mode === m.id;
           return html`
             <button key=${m.id} type="button" onClick=${() => setMode(m.id)}
-              class=${`w-full text-left flex items-start gap-3 px-3 py-2.5 border transition-colors ${active ? 'border-emerald-500/50 bg-emerald-500/[0.07]' : 'border-zinc-800 hover:border-zinc-700 bg-black/30'}`}>
+              class=${`w-full text-left flex items-start gap-3 px-3 py-2.5 border transition-colors ${active ? 'border-emerald-500/50 bg-emerald-500/[0.07]' : 'border-zinc-800 hover:border-zinc-700 bg-black/[0.02]'}`}>
               <div class=${`shrink-0 mt-0.5 w-5 h-5 inline-flex items-center justify-center border ${active ? 'border-emerald-400 text-emerald-400' : 'border-zinc-700 text-zinc-600'}`}>
                 <${m.icon} className="w-3 h-3" strokeWidth=${1.5} />
               </div>
@@ -513,7 +513,7 @@ const Login = ({ hint }) => {
   };
   return html`
     <div class="min-h-screen grid-bg flex items-center justify-center px-4">
-      <div class="w-full max-w-sm border border-zinc-800 bg-[#0a0a0a]">
+      <div class="w-full max-w-sm border border-zinc-800 bg-white">
         <div class="px-4 py-3 border-b border-zinc-800 flex items-center gap-2">
           <span class="bg-brand-500 block" style=${{ width: 13, height: 13 }}></span>
           <span class="text-sm font-medium">platinum</span>
@@ -772,9 +772,9 @@ const HostStoragePanel = ({ host }) => {
               <span class="flex items-center gap-1.5 min-w-0">
                 <span class=${`inline-block h-2 w-2 ${s.cls} shrink-0`}/>
                 <span class=${`${expanded === s.name ? s.txt : 'text-zinc-400'} truncate`}>${s.name}</span>
-                ${s.count ? html`<span class="text-zinc-700 tabular-nums">${s.count.toLocaleString()}</span>` : null}
+                ${s.count ? html`<span class="text-zinc-600 tabular-nums">${s.count.toLocaleString()}</span>` : null}
                 <span class=${`shrink-0 ${ChevronRight ? '' : ''} ${expanded === s.name ? 'rotate-90' : ''} transition-transform`}>
-                  <${ChevronRight} className="w-3 h-3 text-zinc-700" strokeWidth=${1.5} />
+                  <${ChevronRight} className="w-3 h-3 text-zinc-600" strokeWidth=${1.5} />
                 </span>
               </span>
               <span class="text-zinc-500 tabular-nums shrink-0">${fmtBytes(s.bytes)}</span>
@@ -828,7 +828,7 @@ const HostCard = ({ h, onAction, newest }) => {
     } finally { setRolling(false); }
   };
   return html`
-    <div key=${h.id} class="frame bg-black/40 p-3">
+    <div key=${h.id} class="frame bg-black/[0.02] p-3">
       <div class="flex items-start justify-between gap-2">
         <div class="min-w-0">
           <div class="text-xs text-zinc-200 truncate" title=${h.id}>${h.id.slice(0, 24)}</div>
@@ -1535,7 +1535,7 @@ const TerminalModal = ({ sandbox, token, onClose }) => {
   return html`
     <div class="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4"
       onClick=${(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div class="w-full max-w-4xl bg-[#0a0a0a] border border-zinc-800 flex flex-col overflow-hidden">
+      <div class="w-full max-w-4xl bg-white border border-zinc-800 flex flex-col overflow-hidden">
         <div class="flex items-center justify-between px-3 py-2 border-b border-zinc-800">
           <div class="flex items-center gap-2 min-w-0">
             <${TerminalIcon} className="w-3.5 h-3.5 text-zinc-200 flex-shrink-0" strokeWidth=${1.5} />
@@ -1636,7 +1636,7 @@ const HostBars = ({ hosts }) => {
         const realColor = realPct == null ? 'bg-zinc-700'
                         : realPct > 85 ? 'bg-red-500' : realPct > 70 ? 'bg-amber-500' : 'bg-emerald-500';
         return html`
-          <div key=${h.id} class="border border-zinc-900 p-2.5 bg-black/40">
+          <div key=${h.id} class="border border-zinc-900 p-2.5 bg-black/[0.02]">
             <div class="flex items-center justify-between mb-2 gap-3">
               <div class="min-w-0 flex items-center gap-2">
                 <${Server} className="w-3 h-3 text-zinc-500" strokeWidth=${1.5}/>
@@ -2052,7 +2052,7 @@ const classifyTemplate = (t, hosts) => {
 const PRESENCE_STYLE = {
   rootfs: { sym: STATUS_PRESENT, cls: 'text-emerald-400 bg-emerald-950/30', tip: 'rootfs present — sub-second spawn' },
   warm:   { sym: STATUS_WARM,    cls: 'text-cyan-300 bg-cyan-950/30',       tip: 'chunks pre-warmed — ~800 ms materialize on next spawn' },
-  absent: { sym: STATUS_ABSENT,  cls: 'text-zinc-700 bg-zinc-950/30',       tip: 'nothing local — full S3 fetch on next spawn' },
+  absent: { sym: STATUS_ABSENT,  cls: 'text-zinc-600 bg-zinc-950/30',       tip: 'nothing local — full S3 fetch on next spawn' },
 };
 
 const ToneCls = {
@@ -2110,7 +2110,7 @@ const TemplateRow = ({ tpl, hosts, token, onAction }) => {
       <div class="min-w-0 flex items-center gap-2">
         <span class="text-zinc-200 truncate" title=${tpl.id}>${tpl.name}</span>
         <span class="text-zinc-600 text-[9px] tabular-nums shrink-0">v${tpl.version}</span>
-        ${tpl.orgId ? html`<span class="text-zinc-700 text-[8px] tabular-nums shrink-0">${tpl.orgId.slice(0,14)}</span>` : html`<span class="text-zinc-200 text-[8px] uppercase tracking-wider shrink-0">global</span>`}
+        ${tpl.orgId ? html`<span class="text-zinc-600 text-[8px] tabular-nums shrink-0">${tpl.orgId.slice(0,14)}</span>` : html`<span class="text-zinc-200 text-[8px] uppercase tracking-wider shrink-0">global</span>`}
       </div>
       <span class=${`text-[8px] uppercase tracking-wider tabular-nums ${tone.text}`}>${tpl.manifestS3Key ? 'cas' : 'legacy'}</span>
       <div class="min-w-0 flex items-center gap-1 text-[9px]">
@@ -2249,7 +2249,7 @@ const TopologyView = ({ token, onCreate, navigate }) => {
         <span class="ml-auto text-[10px] text-brand-400">view commands →</span>
       </button>
 
-      <div class="text-[9px] text-zinc-700 px-3 space-y-0.5">
+      <div class="text-[9px] text-zinc-600 px-3 space-y-0.5">
         <div>
           template health: <span class=${ToneCls.emerald.text}>■</span> chunked OK ·
           <span class=${ToneCls.amber.text}>■</span> legacy needs chunkify ·
@@ -2259,7 +2259,7 @@ const TopologyView = ({ token, onCreate, navigate }) => {
         <div>
           per-host presence: <span class="text-emerald-400">${STATUS_PRESENT}</span> rootfs (sub-second spawn) ·
           <span class="text-cyan-300">${STATUS_WARM}</span> chunks pre-warmed (~800 ms cold) ·
-          <span class="text-zinc-700">${STATUS_ABSENT}</span> not local (full S3 fetch)
+          <span class="text-zinc-600">${STATUS_ABSENT}</span> not local (full S3 fetch)
         </div>
         <div>polls every 3 s · presence + warmer heartbeat every 30 s.</div>
       </div>
@@ -2421,7 +2421,7 @@ const ProfitabilityView = ({ token }) => {
   // segmented control — dashboard chrome (crisp white active segment).
   const seg = (opts, val, on) => html`
     <div class="inline-flex frame bg-black/40 overflow-hidden">
-      ${opts.map(([k, l], i) => html`<button key=${k} onClick=${() => on(k)} class=${'px-3 py-1 text-[12px] leading-5 transition-colors ' + (i > 0 ? 'border-l border-zinc-800 ' : '') + (val === k ? 'bg-zinc-100 text-zinc-900 font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04]')}>${l}</button>`)}
+      ${opts.map(([k, l], i) => html`<button key=${k} onClick=${() => on(k)} class=${'px-3 py-1 text-[12px] leading-5 transition-colors ' + (i > 0 ? 'border-l border-zinc-800 ' : '') + (val === k ? 'bg-violet-600 text-white font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]')}>${l}</button>`)}
     </div>`;
   const chart = (data.series && data.series.points || []).map((pt) => ({
     label: data.series.bucket === 'hour' ? new Date(pt.bucket).toISOString().slice(11, 16) + 'Z' : new Date(pt.bucket).toISOString().slice(5, 10),
@@ -2501,12 +2501,12 @@ const ProfitabilityView = ({ token }) => {
           ${chart.length ? html`
             <${ResponsiveContainer} width="100%" height="100%">
               <${BarChart} data=${chart} margin=${{ top: 8, right: 8, left: 0, bottom: 0 }}>
-                <${CartesianGrid} strokeDasharray="3 3" stroke="#27272a" vertical=${false} />
-                <${XAxis} dataKey="label" tick=${{ fontSize: 11, fill: '#71717a' }} axisLine=${{ stroke: '#27272a' }} tickLine=${false} />
-                <${YAxis} tick=${{ fontSize: 11, fill: '#71717a' }} axisLine=${false} tickLine=${false} width=${56} tickFormatter=${(v) => '$' + (Number(v) < 1 ? Number(v).toFixed(2) : Number(v).toFixed(0))} />
-                <${Tooltip} cursor=${{ fill: '#ffffff08' }} contentStyle=${{ background: '#09090b', border: '1px solid #27272a', borderRadius: 0, fontSize: 12 }} labelStyle=${{ color: '#a1a1aa' }} formatter=${(v) => ['$' + Number(v).toFixed(2), 'revenue']} />
-                <${ReferenceLine} y=${costLine} stroke="#f87171" strokeDasharray="4 4" strokeOpacity=${0.7} />
-                <${Bar} dataKey="revenue" fill="#a78bfa" maxBarSize=${44} />
+                <${CartesianGrid} strokeDasharray="3 3" stroke="#e4e4e7" vertical=${false} />
+                <${XAxis} dataKey="label" tick=${{ fontSize: 11, fill: '#52525b' }} axisLine=${{ stroke: '#e4e4e7' }} tickLine=${false} />
+                <${YAxis} tick=${{ fontSize: 11, fill: '#52525b' }} axisLine=${false} tickLine=${false} width=${56} tickFormatter=${(v) => '$' + (Number(v) < 1 ? Number(v).toFixed(2) : Number(v).toFixed(0))} />
+                <${Tooltip} cursor=${{ fill: '#00000008' }} contentStyle=${{ background: '#ffffff', border: '1px solid #e4e4e7', borderRadius: 0, fontSize: 12 }} labelStyle=${{ color: '#52525b' }} formatter=${(v) => ['$' + Number(v).toFixed(2), 'revenue']} />
+                <${ReferenceLine} y=${costLine} stroke="#dc2626" strokeDasharray="4 4" strokeOpacity=${0.7} />
+                <${Bar} dataKey="revenue" fill="#7c3aed" maxBarSize=${44} />
               <//>
             <//>
           ` : html`<div class="h-full flex items-center justify-center text-zinc-600 text-[12px]">no billed usage in this window</div>`}
@@ -2528,7 +2528,7 @@ const ProfitabilityView = ({ token }) => {
           <div class="flex items-center gap-2 text-[12px]">
             <span class="text-zinc-600">target × daytona</span>
             <input class="w-16 bg-zinc-950 border border-zinc-700 px-2 py-1 text-[12px] tabular-nums text-center" placeholder=${p.factor.toFixed(3)} value=${factor} onInput=${(e) => setFactor(e.target.value)} />
-            <button class="px-2.5 py-1 border border-zinc-700 text-zinc-300 hover:bg-zinc-800 disabled:opacity-40" disabled=${saving || !factor} onClick=${saveFactor}>set</button>
+            <button class="px-2.5 py-1 bg-violet-600 text-white hover:bg-violet-700 disabled:opacity-40" disabled=${saving || !factor} onClick=${saveFactor}>set</button>
           </div>
         </div>
         ${ladder('vCPU', 'hr', p.usd_per_hour.daytona.cpu, p.usd_per_hour.current.cpu, p.usd_per_hour.target.cpu, p.pct_of_daytona.cpu)}
@@ -2562,7 +2562,7 @@ const ProfitabilityView = ({ token }) => {
                 <span class="text-zinc-600 text-[12px]">$</span>
                 <input class="w-20 bg-zinc-950 border border-zinc-700 px-2 py-1 text-[12px] tabular-nums text-right" placeholder=${h.price_per_hour_usd > 0 ? h.price_per_hour_usd.toFixed(2) : '0.00'} value=${hostPrice[h.id] ?? ''} onInput=${(e) => setHostPrice((s) => ({ ...s, [h.id]: e.target.value }))} />
                 <span class="text-zinc-600 text-[11px]">/hr</span>
-                <button class="px-2.5 py-1 border border-zinc-700 text-zinc-300 hover:bg-zinc-800 disabled:opacity-40" disabled=${savingHost === h.id || (hostPrice[h.id] ?? '') === ''} onClick=${() => saveHost(h.id)}>${savingHost === h.id ? '…' : 'set'}</button>
+                <button class="px-2.5 py-1 bg-violet-600 text-white hover:bg-violet-700 disabled:opacity-40" disabled=${savingHost === h.id || (hostPrice[h.id] ?? '') === ''} onClick=${() => saveHost(h.id)}>${savingHost === h.id ? '…' : 'set'}</button>
               </div>
             </div>`)}
           ${(data.hosts || []).length === 0 ? html`<div class="py-3 text-zinc-600 text-[12px]">no live hosts</div>` : ''}
@@ -2679,11 +2679,11 @@ const Shell = ({ token, onLogout }) => {
   return html`
     <div class="h-screen flex overflow-hidden">
       <!-- sidebar — sticks at full viewport height with its own scroll if it overflows -->
-      <aside class="w-52 border-r border-zinc-800 bg-[#070707] flex flex-col flex-shrink-0 h-screen overflow-y-auto">
+      <aside class="w-52 border-r border-zinc-800 bg-zinc-950 flex flex-col flex-shrink-0 h-screen overflow-y-auto">
         <div class="px-4 h-11 flex items-center border-b border-zinc-800 gap-2 flex-shrink-0">
           <span class="bg-brand-500 block" style=${{ width: 13, height: 13 }}></span>
           <span class="text-sm font-medium">platinum</span>
-          <span class="text-zinc-700">·</span>
+          <span class="text-zinc-600">·</span>
           <span class="text-[10px] text-zinc-600 uppercase tracking-wider">admin · par2</span>
         </div>
         <nav class="flex-1 py-2 overflow-y-auto">
@@ -2704,13 +2704,13 @@ const Shell = ({ token, onLogout }) => {
           <button onClick=${onLogout} class="w-full text-[10px] text-zinc-500 hover:text-zinc-200 flex items-center gap-1.5 px-1">
             <${LogOut} className="w-3 h-3" strokeWidth=${1.5} /> sign out
           </button>
-          <div class="text-[9px] text-zinc-700 tracking-wider mt-2">${BUILD}</div>
+          <div class="text-[9px] text-zinc-600 tracking-wider mt-2">${BUILD}</div>
         </div>
       </aside>
 
       <!-- main — the only thing that scrolls -->
       <main class="flex-1 min-w-0 grid-bg h-screen overflow-y-auto">
-        <div class="px-4 h-11 flex items-center border-b border-zinc-800 gap-2 sticky top-0 z-10 bg-[#0a0a0a]/95 backdrop-blur-sm">
+        <div class="px-4 h-11 flex items-center border-b border-zinc-800 gap-2 sticky top-0 z-10 bg-white/95 backdrop-blur-sm">
           <span class="text-zinc-500">$</span>
           <span class="text-sm text-zinc-200">pt ${tab}${activeSub ? ` ${activeSub}` : ''}</span>
           <span class="text-[10px] text-zinc-600 caret"></span>
