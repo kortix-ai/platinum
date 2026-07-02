@@ -4026,6 +4026,21 @@ function DangerZone({ api, me, onLogout }) {
 }
 
 // ── root app — cookie-only auth, no token state. ─────────────────
+// Dark/light toggle. The light theme is scoped to the authed app (default
+// light); the sign-in screen stays dark. No lucide in this file, so the
+// sun/moon are inline SVGs. Uses the shared .icon-btn class from globals.css.
+const ThemeToggle = ({ theme, onToggle }) => h('button', {
+  onClick: onToggle,
+  title: theme === 'light' ? 'Switch to dark' : 'Switch to light',
+  'aria-label': 'Toggle color theme',
+  className: 'icon-btn',
+}, theme === 'light'
+  ? h('svg', { width: 15, height: 15, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round' },
+      h('path', { d: 'M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z' }))
+  : h('svg', { width: 15, height: 15, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round' },
+      h('circle', { cx: 12, cy: 12, r: 4 }),
+      h('path', { d: 'M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41' })));
+
 function App() {
   const [sessionAuthed, setSessionAuthed] = useState(null);     // null=probing, true=authed, false=needs login
   const [tab, setTab] = useState(() => {
@@ -4040,6 +4055,15 @@ function App() {
   const [authedAt, setAuthedAt] = useState(0);
   const [terminalFor, setTerminalFor] = useState(null);
   const [inviteHandled, setInviteHandled] = useState(false);
+  const [theme, setTheme] = useState(() => {
+    if (typeof window === 'undefined') return 'light';
+    try { return localStorage.getItem('pt-theme') || 'light'; } catch { return 'light'; }
+  });
+  const toggleTheme = () => setTheme((t) => {
+    const next = t === 'light' ? 'dark' : 'light';
+    try { localStorage.setItem('pt-theme', next); } catch {}
+    return next;
+  });
 
   // Probe cookie auth on mount + every authedAt bump (post-login / post-org-switch).
   useEffect(() => {
@@ -4158,7 +4182,7 @@ function App() {
   else if (tab === 'account')   body = h(Account,   { api, me, onLogout: logout, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe });
   else body = h('div', { className: 'text-zinc-500' }, 'unknown tab');
 
-  return h('div', { className: 'flex h-screen overflow-hidden' },
+  return h('div', { className: (theme === 'light' ? 'pt-light ' : '') + 'flex h-screen overflow-hidden' },
     h(Sidebar, { tab, onTab: setTab, onLogout: logout, me, onSwitchOrg: switchOrg }),
     h('main', { className: 'flex-1 min-w-0 h-screen overflow-y-auto' },
       h('div', {
@@ -4166,9 +4190,12 @@ function App() {
       },
         h('h1', { className: 'text-[15px] font-medium text-zinc-100 capitalize' },
           tab === 'apikeys' ? 'API Keys' : tab),
-        h('div', { className: 'text-[11px] text-zinc-600' },
-          'logged into ', h('a', { href: '/', className: 'hover:text-zinc-300' }, 'Platinum'),
-          me?.orgRole && [' · ', h('span', { key: 'r', className: 'text-zinc-400' }, me.orgRole)],
+        h('div', { className: 'flex items-center gap-4' },
+          h('div', { className: 'text-[11px] text-zinc-600' },
+            'logged into ', h('a', { href: '/', className: 'hover:text-zinc-300' }, 'Platinum'),
+            me?.orgRole && [' · ', h('span', { key: 'r', className: 'text-zinc-400' }, me.orgRole)],
+          ),
+          h(ThemeToggle, { theme, onToggle: toggleTheme }),
         ),
       ),
       h('div', { className: 'px-8 lg:px-10 py-6' },

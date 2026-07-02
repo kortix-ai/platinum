@@ -20,7 +20,7 @@ import {
   Server, Box, FileBox, Activity, ClipboardList, LogOut, RefreshCw, TrendingUp,
   ChevronRight, Cpu, MemoryStick, HardDrive,
   Gauge, AlertTriangle, AlertCircle, CheckCircle2, Users,
-  ShieldOff, SlidersHorizontal, Truck, Search,
+  ShieldOff, SlidersHorizontal, Truck, Search, Sun, Moon,
 } from 'lucide-react';
 import { Terminal } from 'xterm';
 import { FitAddon } from 'xterm-addon-fit';
@@ -513,7 +513,7 @@ const Login = ({ hint }) => {
   };
   return html`
     <div class="min-h-screen grid-bg flex items-center justify-center px-4">
-      <div class="w-full max-w-sm border border-zinc-800 bg-white">
+      <div class="w-full max-w-sm border border-zinc-800 bg-[#0a0a0a]">
         <div class="px-4 py-3 border-b border-zinc-800 flex items-center gap-2">
           <span class="bg-brand-500 block" style=${{ width: 13, height: 13 }}></span>
           <span class="text-sm font-medium">platinum</span>
@@ -2593,7 +2593,7 @@ const NAV = [
   { id: 'settings',      label: 'settings',      icon: SlidersHorizontal, bottom: true },
 ];
 
-const Shell = ({ token, onLogout }) => {
+const Shell = ({ token, onLogout, theme, onToggleTheme }) => {
   const [tab, setTab] = useState('overview');     // active top-level section
   const [sub, setSub] = useState(null);           // active sub-tab within the section
   const [shellTarget, setShellTarget] = useState(null);
@@ -2715,6 +2715,9 @@ const Shell = ({ token, onLogout }) => {
           <span class="text-sm text-zinc-200">pt ${tab}${activeSub ? ` ${activeSub}` : ''}</span>
           <span class="text-[10px] text-zinc-600 caret"></span>
           <div class="ml-auto flex items-center gap-2">
+            <button onClick=${onToggleTheme} title=${theme === 'light' ? 'Switch to dark' : 'Switch to light'} aria-label="Toggle color theme" class="icon-btn">
+              ${theme === 'light' ? html`<${Moon} className="w-3.5 h-3.5" strokeWidth=${1.5} />` : html`<${Sun} className="w-3.5 h-3.5" strokeWidth=${1.5} />`}
+            </button>
             ${identity?.email && html`
               <span class="text-[11px] text-zinc-500">signed in as</span>
               <span class="text-[11px] text-zinc-200 tabular-nums">${identity.email}</span>
@@ -2744,6 +2747,15 @@ const App = () => {
   const [authed, setAuthed] = useState(false);
   const [validating, setValidating] = useState(true);
   const [hint, setHint] = useState('');
+  const [theme, setTheme] = useState(() => {
+    if (typeof window === 'undefined') return 'light';
+    try { return localStorage.getItem('pt-theme') || 'light'; } catch { return 'light'; }
+  });
+  const toggleTheme = () => setTheme((t) => {
+    const next = t === 'light' ? 'dark' : 'light';
+    try { localStorage.setItem('pt-theme', next); } catch {}
+    return next;
+  });
   useEffect(() => {
     (async () => {
       const r = await apiFetch('/internal/admin/overview.json', '').catch(() => null);
@@ -2756,14 +2768,15 @@ const App = () => {
     try { await fetch(API_BASE + '/api/auth/sign-out', { method: 'POST', credentials: 'include' }); } catch {}
     setAuthed(false);
   };
-  const body = validating
-    ? html`<div class="min-h-screen flex items-center justify-center text-zinc-500"><${Spinner} /></div>`
-    : !authed
-      ? html`<${Login} hint=${hint} />`
-      : html`<${Shell} token=${COOKIE_SENTINEL} onLogout=${logout} />`;
-  // DialogHost is always mounted so uiConfirm/uiAlert/uiPrompt/uiDrain resolve
-  // anywhere in the tree (it renders nothing until a dialog is opened).
-  return html`<${React.Fragment}>${body}<${DialogHost} /><//>`;
+  if (validating) return html`<div class="min-h-screen flex items-center justify-center text-zinc-500"><${Spinner} /></div>`;
+  if (!authed) return html`<${Login} hint=${hint} />`;
+  // Light theme is scoped to the authed app (toggle lives in the header); the
+  // sign-in + loading screens stay dark. DialogHost sits inside the scope so its
+  // uiConfirm/uiAlert dialogs match the current theme.
+  return html`<div class=${theme === 'light' ? 'pt-light' : ''}>
+    <${Shell} token=${COOKIE_SENTINEL} onLogout=${logout} theme=${theme} onToggleTheme=${toggleTheme} />
+    <${DialogHost} />
+  </div>`;
 };
 
 
