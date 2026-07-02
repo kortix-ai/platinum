@@ -81,7 +81,7 @@ function PlaceholderHead({ size }: { size: number }) {
       aria-hidden="true"
       style={{ display: 'block' }}
     >
-      <rect width="32" height="32" fill="#27272a" />
+      <rect width="32" height="32" fill="#e4e4e7" />
       <circle cx="16" cy="12.5" r="6" fill="#52525b" />
       <path d="M4.5 30c0-6.4 5.15-10.5 11.5-10.5S27.5 23.6 27.5 30Z" fill="#52525b" />
     </svg>

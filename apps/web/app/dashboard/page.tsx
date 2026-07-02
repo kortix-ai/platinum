@@ -1455,7 +1455,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                       onClick: () => rename(s),
                       title: s.name ? 'rename — click to edit' : 'add a name',
                       className: 'text-left truncate w-full ' + (s.name
-                        ? 'text-zinc-200 hover:text-white'
+                        ? 'text-zinc-200 hover:text-zinc-50'
                         : 'text-zinc-600 hover:text-zinc-400 italic'),
                     }, s.name || '—'),
                   ),
@@ -1705,7 +1705,7 @@ function ShareFilesModal({ api, sandbox, onClose }) {
               ? 'text-zinc-200 cursor-default'
               : 'text-zinc-400 hover:text-brand-300 hover:underline cursor-pointer'),
           }, label);
-          const sep = (key) => h('span', { key: 'sep-' + key, className: 'text-zinc-700' }, '/');
+          const sep = (key) => h('span', { key: 'sep-' + key, className: 'text-zinc-600' }, '/');
           const out = [crumb(rootLabel, rootCwd, parts.length === 0)];
           let acc = mode === 'guest' ? '' : '';
           parts.forEach((p, i) => {
@@ -2473,13 +2473,13 @@ const USAGE_RANGES = [
   { key: '30d', bucket: 'day',  windowMs: 30 * 24 * 60 * 60 * 1000 },
 ];
 const USAGE_METRICS = [
-  { key: 'cost', label: 'Cost', field: 'cost_usd',        color: '#a78bfa',
+  { key: 'cost', label: 'Cost', field: 'cost_usd',        color: '#7c3aed',
     axis: v => '$' + (Number(v) < 1 ? Number(v).toFixed(3) : Number(v).toFixed(2)),
     tip:  v => '$' + Number(v).toFixed(4) },
-  { key: 'cpu',  label: 'CPU',  field: 'cpu_seconds',     color: '#60a5fa',
+  { key: 'cpu',  label: 'CPU',  field: 'cpu_seconds',     color: '#2563eb',
     axis: v => usageShortNum(v),
     tip:  v => Number(v).toLocaleString() + ' core·s' },
-  { key: 'ram',  label: 'RAM',  field: 'ram_gib_seconds', color: '#34d399',
+  { key: 'ram',  label: 'RAM',  field: 'ram_gib_seconds', color: '#059669',
     axis: v => usageShortNum(v),
     tip:  v => Number(v).toLocaleString(undefined, { maximumFractionDigits: 0 }) + ' GiB·s' },
 ];
@@ -2517,12 +2517,12 @@ function usageBucketLabel(iso, bucket) {
 // metric). One bordered group with hairline dividers and a crisp white active
 // segment. Sharp-edged to match the dashboard chrome.
 function Segmented({ options, value, onChange, ariaLabel }) {
-  return h('div', { className: 'inline-flex frame bg-black/40 overflow-hidden', role: 'tablist', 'aria-label': ariaLabel },
+  return h('div', { className: 'inline-flex frame bg-black/[0.03] overflow-hidden', role: 'tablist', 'aria-label': ariaLabel },
     options.map((o, i) => h('button', {
       key: o.key, onClick: () => onChange(o.key), role: 'tab', 'aria-selected': value === o.key,
       className: 'px-3 py-1 text-[12px] leading-5 whitespace-nowrap transition-colors ' +
         (i > 0 ? 'border-l border-zinc-800 ' : '') +
-        (value === o.key ? 'bg-zinc-100 text-zinc-900 font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04]'),
+        (value === o.key ? 'bg-violet-600 text-white font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]'),
     }, o.label)),
   );
 }
@@ -2575,13 +2575,13 @@ function UsageHistoryChart({ api, authedAt }) {
         )
       : h(ResponsiveContainer, { width: '100%', height: '100%' },
           h(BarChart, { data, margin: { top: 8, right: 8, left: 0, bottom: 0 } },
-            h(CartesianGrid, { strokeDasharray: '3 3', stroke: '#27272a', vertical: false }),
-            h(XAxis, { dataKey: 'label', tick: { fontSize: 11, fill: '#71717a' }, axisLine: { stroke: '#27272a' }, tickLine: false, interval: tickEvery }),
-            h(YAxis, { tick: { fontSize: 11, fill: '#71717a' }, axisLine: false, tickLine: false, width: 56, tickFormatter: m.axis }),
+            h(CartesianGrid, { strokeDasharray: '3 3', stroke: '#e4e4e7', vertical: false }),
+            h(XAxis, { dataKey: 'label', tick: { fontSize: 11, fill: '#52525b' }, axisLine: { stroke: '#e4e4e7' }, tickLine: false, interval: tickEvery }),
+            h(YAxis, { tick: { fontSize: 11, fill: '#52525b' }, axisLine: false, tickLine: false, width: 56, tickFormatter: m.axis }),
             h(Tooltip, {
-              cursor: { fill: '#ffffff08' },
-              contentStyle: { background: '#09090b', border: '1px solid #27272a', borderRadius: 0, fontSize: 12 },
-              labelStyle: { color: '#a1a1aa' },
+              cursor: { fill: '#00000008' },
+              contentStyle: { background: '#ffffff', border: '1px solid #e4e4e7', borderRadius: 0, fontSize: 12 },
+              labelStyle: { color: '#52525b' },
               formatter: v => [m.tip(v), m.label],
             }),
             h(Bar, { dataKey: 'value', fill: m.color, maxBarSize: 44 }),
@@ -4162,7 +4162,7 @@ function App() {
     h(Sidebar, { tab, onTab: setTab, onLogout: logout, me, onSwitchOrg: switchOrg }),
     h('main', { className: 'flex-1 min-w-0 h-screen overflow-y-auto' },
       h('div', {
-        className: 'px-8 lg:px-10 h-14 flex items-center justify-between gap-4 border-b border-zinc-900 sticky top-0 z-10 bg-[#0a0a0a]/95 backdrop-blur-sm',
+        className: 'px-8 lg:px-10 h-14 flex items-center justify-between gap-4 border-b border-zinc-900 sticky top-0 z-10 bg-white/95 backdrop-blur-sm',
       },
         h('h1', { className: 'text-[15px] font-medium text-zinc-100 capitalize' },
           tab === 'apikeys' ? 'API Keys' : tab),

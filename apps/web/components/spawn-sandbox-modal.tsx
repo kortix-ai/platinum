@@ -68,7 +68,7 @@ function Modal({ title, subtitle, onClose, children, footer, wide }: any) {
       // otherwise a form taller than the screen overflows past `items-center`
       // and clips both the title and the action buttons with no way to reach
       // them. 90vh leaves room for the p-6 backdrop padding on short screens.
-      className: 'w-full bg-[#0a0a0a] border border-zinc-800 flex flex-col max-h-[90vh] overflow-hidden',
+      className: 'w-full bg-white border border-zinc-800 flex flex-col max-h-[90vh] overflow-hidden',
       style: { maxWidth: wide ? '900px' : '640px' },
     },
       h('div', { className: 'shrink-0 flex items-center justify-between gap-3 px-4 py-3 border-b border-zinc-800' },
@@ -224,7 +224,7 @@ export function SpawnSandboxModal({
         type: 'button',
         onClick: submit,
         disabled: busy || !tpl,
-        className: 'px-3 py-1.5 text-[12px] bg-zinc-100 text-zinc-950 font-medium hover:bg-zinc-50 disabled:opacity-50 disabled:cursor-not-allowed',
+        className: 'px-3 py-1.5 text-[12px] bg-violet-600 text-white font-medium hover:bg-violet-500 disabled:opacity-50 disabled:cursor-not-allowed',
       }, busy ? 'spawning…' : 'Spawn compute unit'),
     ),
   },
@@ -327,7 +327,7 @@ export function SpawnSandboxModal({
             autoDeleteDay > 0 ? `${autoDeleteDay}d → ` : 'manual delete → ',
             'deleted',
           ),
-          h('div', { className: 'text-[10px] text-zinc-700 leading-snug' },
+          h('div', { className: 'text-[10px] text-zinc-600 leading-snug' },
             'activity that resets auto-stop: preview HTTP/WS, exec, terminal, fs ops · not background processes',
           ),
         ),

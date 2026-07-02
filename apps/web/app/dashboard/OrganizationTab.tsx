@@ -162,7 +162,7 @@ function QuotaCell({ label, field }: { label: string; field?: OrgQuotaField }) {
             <span className="text-[12px] text-zinc-600 tabular-nums">/ {cap}</span>
           </>
         ) : (
-          <span className="text-[20px] text-zinc-700 tabular-nums">—</span>
+          <span className="text-[20px] text-zinc-600 tabular-nums">—</span>
         )}
       </div>
       <div className="mt-2">
