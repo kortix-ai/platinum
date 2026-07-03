@@ -20,7 +20,7 @@ import {
   Server, Box, FileBox, Activity, ClipboardList, LogOut, RefreshCw, TrendingUp,
   ChevronRight, Cpu, MemoryStick, HardDrive,
   Gauge, AlertTriangle, AlertCircle, CheckCircle2, Users,
-  ShieldOff, SlidersHorizontal, Truck, Search, Sun, Moon,
+  ShieldOff, SlidersHorizontal, Truck, Search, Sun, Moon, Monitor,
 } from 'lucide-react';
 import { Terminal } from 'xterm';
 import { FitAddon } from 'xterm-addon-fit';
@@ -843,14 +843,14 @@ const HostCard = ({ h, onAction, newest }) => {
         ${behind
           ? html`<button onClick=${rollHost} disabled=${rolling} class="badge b-stop hover:bg-amber-950/40 disabled:opacity-50" title="fleet version drift — roll this host to update (0-downtime)">${rolling ? '… rolling' : '↑ update'}</button>`
           : (h.agentVersion
-            ? html`<button onClick=${rollHost} disabled=${rolling} class="text-[10px] text-emerald-600 hover:text-emerald-400 disabled:opacity-50" title="re-roll this host to the latest build (0-downtime)">${rolling ? '… rolling' : '✓ current'}</button>`
+            ? html`<button onClick=${rollHost} disabled=${rolling} class="text-[10px] text-emerald-600 hover:text-emerald-300 disabled:opacity-50" title="re-roll this host to the latest build (0-downtime)">${rolling ? '… rolling' : '✓ current'}</button>`
             : null)}
       </div>
 
       <div class="mt-2 space-y-1.5 text-[11px]">
         <div>
           <div class="flex justify-between text-zinc-500"><span><${Cpu} className="w-3 h-3 inline mr-1" strokeWidth=${1.5}/>cpu sold</span><span class="tabular-nums">${h.cpuAllocated}/${h.cpuTotal}</span></div>
-          <div class="h-1 mt-1 bg-zinc-900"><div class="h-full bg-zinc-100" style=${{width:`${cpuPct}%`}}/></div>
+          <div class="h-1 mt-1 bg-zinc-900"><div class="h-full bg-zinc-400" style=${{width:`${cpuPct}%`}}/></div>
         </div>
         ${realPct != null && html`
         <div>
@@ -1632,7 +1632,7 @@ const HostBars = ({ hosts }) => {
         const realPct = typeof h.cpuUsedPct === 'number' ? h.cpuUsedPct : null;
         const beat = h.lastHeartbeat && (Date.now() - new Date(h.lastHeartbeat).getTime() < 60_000);
         const ramColor  = ramPct  > 85 ? 'bg-red-500' : ramPct  > 70 ? 'bg-amber-500' : 'bg-emerald-500';
-        const cpuColor  = cpuPct  > 85 ? 'bg-red-500' : cpuPct  > 70 ? 'bg-amber-500' : 'bg-zinc-100';
+        const cpuColor  = cpuPct  > 85 ? 'bg-red-500' : cpuPct  > 70 ? 'bg-amber-500' : 'bg-zinc-400';
         const realColor = realPct == null ? 'bg-zinc-700'
                         : realPct > 85 ? 'bg-red-500' : realPct > 70 ? 'bg-amber-500' : 'bg-emerald-500';
         return html`
@@ -2504,7 +2504,7 @@ const ProfitabilityView = ({ token }) => {
                 <${CartesianGrid} strokeDasharray="3 3" stroke="#e4e4e7" vertical=${false} />
                 <${XAxis} dataKey="label" tick=${{ fontSize: 11, fill: '#52525b' }} axisLine=${{ stroke: '#e4e4e7' }} tickLine=${false} />
                 <${YAxis} tick=${{ fontSize: 11, fill: '#52525b' }} axisLine=${false} tickLine=${false} width=${56} tickFormatter=${(v) => '$' + (Number(v) < 1 ? Number(v).toFixed(2) : Number(v).toFixed(0))} />
-                <${Tooltip} cursor=${{ fill: '#00000008' }} contentStyle=${{ background: '#ffffff', border: '1px solid #e4e4e7', borderRadius: 0, fontSize: 12 }} labelStyle=${{ color: '#52525b' }} formatter=${(v) => ['$' + Number(v).toFixed(2), 'revenue']} />
+                <${Tooltip} cursor=${{ fill: '#00000008' }} contentStyle=${{ background: '#ffffff', border: '1px solid #e4e4e7', borderRadius: 0, fontSize: 12, boxShadow: '0 4px 12px rgba(0,0,0,0.08)' }} labelStyle=${{ color: '#52525b' }} formatter=${(v) => ['$' + Number(v).toFixed(2), 'revenue']} />
                 <${ReferenceLine} y=${costLine} stroke="#dc2626" strokeDasharray="4 4" strokeOpacity=${0.7} />
                 <${Bar} dataKey="revenue" fill="#7c3aed" maxBarSize=${44} />
               <//>
@@ -2593,7 +2593,7 @@ const NAV = [
   { id: 'settings',      label: 'settings',      icon: SlidersHorizontal, bottom: true },
 ];
 
-const Shell = ({ token, onLogout, theme, onToggleTheme }) => {
+const Shell = ({ token, onLogout, theme, onSetTheme }) => {
   const [tab, setTab] = useState('overview');     // active top-level section
   const [sub, setSub] = useState(null);           // active sub-tab within the section
   const [shellTarget, setShellTarget] = useState(null);
@@ -2715,9 +2715,13 @@ const Shell = ({ token, onLogout, theme, onToggleTheme }) => {
           <span class="text-sm text-zinc-200">pt ${tab}${activeSub ? ` ${activeSub}` : ''}</span>
           <span class="text-[10px] text-zinc-600 caret"></span>
           <div class="ml-auto flex items-center gap-2">
-            <button onClick=${onToggleTheme} title=${theme === 'light' ? 'Switch to dark' : 'Switch to light'} aria-label="Toggle color theme" class="icon-btn">
-              ${theme === 'light' ? html`<${Moon} className="w-3.5 h-3.5" strokeWidth=${1.5} />` : html`<${Sun} className="w-3.5 h-3.5" strokeWidth=${1.5} />`}
-            </button>
+            <div class="inline-flex frame overflow-hidden" role="group" aria-label="Color theme">
+              ${[['light', Sun], ['system', Monitor], ['dark', Moon]].map(([m, Icon]) => html`
+                <button key=${m} onClick=${() => onSetTheme(m)} title=${'Theme: ' + m} aria-label=${'Theme: ' + m} aria-pressed=${theme === m}
+                  class=${'px-1.5 py-1 transition-colors ' + (theme === m ? 'bg-violet-600 text-white' : 'text-zinc-500 hover:text-zinc-200')}>
+                  <${Icon} className="w-3.5 h-3.5" strokeWidth=${1.5} />
+                </button>`)}
+            </div>
             ${identity?.email && html`
               <span class="text-[11px] text-zinc-500">signed in as</span>
               <span class="text-[11px] text-zinc-200 tabular-nums">${identity.email}</span>
@@ -2747,15 +2751,36 @@ const App = () => {
   const [authed, setAuthed] = useState(false);
   const [validating, setValidating] = useState(true);
   const [hint, setHint] = useState('');
-  const [theme, setTheme] = useState(() => {
-    if (typeof window === 'undefined') return 'light';
-    try { return localStorage.getItem('pt-theme') || 'light'; } catch { return 'light'; }
-  });
-  const toggleTheme = () => setTheme((t) => {
-    const next = t === 'light' ? 'dark' : 'light';
-    try { localStorage.setItem('pt-theme', next); } catch {}
-    return next;
-  });
+  // Theme: 'light' | 'system' | 'dark'. First-time default = 'system' (new-user
+  // order system → dark → light: follow the OS; if the OS preference can't be
+  // read, fall back to dark, never light). A stored pt-theme always wins.
+  //
+  // State starts at the SSR-stable defaults ('system' + assume-dark) so the
+  // server pass and the first client (hydration) render agree. Reading
+  // localStorage/matchMedia in the useState initializer would diverge from the
+  // server's render and corrupt hydration (it froze the toggle's DOM state).
+  // A mount effect then reads the stored preference + live OS setting; the authed
+  // shell is gated behind the async admin-probe, so the theme resolves before it
+  // paints (no real-world flash).
+  const [theme, setThemeState] = useState('system');
+  const [systemDark, setSystemDark] = useState(true);
+  useEffect(() => {
+    try {
+      const stored = localStorage.getItem('pt-theme');
+      if (stored === 'light' || stored === 'dark' || stored === 'system') setThemeState(stored);
+    } catch {}
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    setSystemDark(mq.matches);
+    const onChange = (e) => setSystemDark(e.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+  const setTheme = (mode) => {
+    setThemeState(mode);
+    try { localStorage.setItem('pt-theme', mode); } catch {}
+  };
+  const resolvedTheme = theme === 'light' ? 'light' : theme === 'dark' ? 'dark' : (systemDark ? 'dark' : 'light');
   useEffect(() => {
     (async () => {
       const r = await apiFetch('/internal/admin/overview.json', '').catch(() => null);
@@ -2773,8 +2798,8 @@ const App = () => {
   // Light theme is scoped to the authed app (toggle lives in the header); the
   // sign-in + loading screens stay dark. DialogHost sits inside the scope so its
   // uiConfirm/uiAlert dialogs match the current theme.
-  return html`<div class=${theme === 'light' ? 'pt-light' : ''}>
-    <${Shell} token=${COOKIE_SENTINEL} onLogout=${logout} theme=${theme} onToggleTheme=${toggleTheme} />
+  return html`<div class=${resolvedTheme === 'light' ? 'pt-light' : ''}>
+    <${Shell} token=${COOKIE_SENTINEL} onLogout=${logout} theme=${theme} onSetTheme=${setTheme} />
     <${DialogHost} />
   </div>`;
 };
