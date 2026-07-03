@@ -747,28 +747,33 @@ func runSelfTestAndMarkReady() error {
 			return fmt.Errorf("neither zstd nor unzstd is on PATH — guest kernel modules would ship compressed and vsock wouldn't load (`apt-get install -y zstd`)")
 		}
 	}
-	// 10. Host kernel modules present for the in-guest stack: vsock + virtio
-	// chain + virtiofs. template-from-docker.sh copies these by glob from
-	// /lib/modules/$(uname -r)/kernel/ into the guest rootfs. A host whose
-	// linux-modules-extra-* package was removed (rare but possible on rescue
-	// images / DIY kernels) would silently produce rootfses missing vsock,
-	// and we'd be back at the "didn't respond within 15s" symptom.
-	hostKver, _ := exec.Command("uname", "-r").Output()
-	kver := strings.TrimSpace(string(hostKver))
-	if kver != "" {
-		modBase := "/lib/modules/" + kver + "/kernel"
-		// Look for either .ko or .ko.zst — zstd will decompress at build time.
-		mustHave := []struct{ subdir, base string }{
-			{"net/vmw_vsock", "vsock"},
-			{"net/vmw_vsock", "vmw_vsock_virtio_transport"},
-			{"fs/fuse", "virtiofs"},
+	// 10. GUEST kernel modules present + complete in the CANONICAL dir
+	// (_kernel/modules/<guest-kver>). This is the load-bearing check for the
+	// kernel-drift brick class: template-from-docker.sh copies vsock + virtio +
+	// virtiofs for the kernel the GUEST boots (derived from the pinned vmlinux),
+	// NOT the host's running kernel. Keying the old check off /lib/modules/
+	// $(uname -r) validated the WRONG kernel — a host that drifted (running
+	// 6.8.0-124, guest 6.8.0-88) passed this check while /lib/modules/6.8.0-88
+	// was an autoremove-stripped stub with no vsock.ko, and every build bricked.
+	//
+	// SELF-HEAL: instead of merely erroring, repair the canonical dir on boot
+	// (stage from an on-host tree, else apt-get linux-modules-<guest-kver>).
+	// Drift is corrected before the scheduler ever hands this host a build. Only
+	// if repair is genuinely impossible do we refuse to go ready — a loud
+	// register-time failure the operator sees in the dashboard, never a host
+	// that silently fails every build days later. See guestkmod.go.
+	vmlinux := filepath.Join(dataRoot, "templates", "_kernel", "vmlinux")
+	if guestKver, gerr := guestKverFromVmlinux(vmlinux); gerr == nil {
+		modulesBase := filepath.Join(dataRoot, "templates", "_kernel", "modules")
+		if healed, herr := ensureGuestModules(guestKver, modulesBase); herr != nil {
+			return fmt.Errorf("guest kernel modules for %s unavailable and self-heal failed: %w", guestKver, herr)
+		} else if healed {
+			log.Printf("[host-agent] self-test: self-healed guest-kmod canonical dir for guest kver %s (host runs %s)", guestKver, strings.TrimSpace(func() string { o, _ := exec.Command("uname", "-r").Output(); return string(o) }()))
 		}
-		for _, m := range mustHave {
-			hits, _ := filepath.Glob(filepath.Join(modBase, m.subdir, m.base+".ko*"))
-			if len(hits) == 0 {
-				return fmt.Errorf("guest kernel module %s/%s.ko* missing under %s — install linux-modules-extra-%s", m.subdir, m.base, modBase, kver)
-			}
-		}
+	} else {
+		// vmlinux unreadable is already fatal at check #6 above; if we somehow
+		// reach here, don't wedge readiness on kver introspection.
+		log.Printf("[host-agent] self-test: skipping guest-kmod check — could not read guest kver: %v", gerr)
 	}
 
 	// All checks passed — flip state → ready. The state endpoint requires
