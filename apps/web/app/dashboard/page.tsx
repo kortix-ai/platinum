@@ -17,6 +17,15 @@ import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGri
 
 const h = React.createElement as any;
 
+// Chart palette flips with the resolved theme. recharts takes color *props*,
+// not utility classes, so the .pt-light CSS ramp can't reach it — App provides
+// the resolved theme via context and each chart reads it, so a theme toggle
+// recolors the charts reactively.
+const ChartThemeCtx = React.createContext('dark');
+const chartTheme = (t) => t === 'light'
+  ? { grid: '#e4e4e7', axis: '#52525b', ttBg: '#ffffff', ttBorder: '#e4e4e7', ttLabel: '#52525b', cursor: 'rgba(0,0,0,0.04)' }
+  : { grid: '#27272a', axis: '#a1a1aa', ttBg: '#18181b', ttBorder: '#27272a', ttLabel: '#a1a1aa', cursor: 'rgba(255,255,255,0.05)' };
+
 
 // Cookie-only auth. The legacy localStorage paste-token flow is gone — real
 // users sign in with email + password (cookie); SDK / CLI use API keys
@@ -2528,6 +2537,7 @@ function Segmented({ options, value, onChange, ariaLabel }) {
 }
 
 function UsageHistoryChart({ api, authedAt }) {
+  const ct = chartTheme(React.useContext(ChartThemeCtx));
   const [rangeIdx, setRangeIdx] = useState(1); // default 7d
   const [metric, setMetric] = useState('cost');
   const [series, setSeries] = useState(null);
@@ -2575,13 +2585,13 @@ function UsageHistoryChart({ api, authedAt }) {
         )
       : h(ResponsiveContainer, { width: '100%', height: '100%' },
           h(BarChart, { data, margin: { top: 8, right: 8, left: 0, bottom: 0 } },
-            h(CartesianGrid, { strokeDasharray: '3 3', stroke: '#e4e4e7', vertical: false }),
-            h(XAxis, { dataKey: 'label', tick: { fontSize: 11, fill: '#52525b' }, axisLine: { stroke: '#e4e4e7' }, tickLine: false, interval: tickEvery }),
-            h(YAxis, { tick: { fontSize: 11, fill: '#52525b' }, axisLine: false, tickLine: false, width: 56, tickFormatter: m.axis }),
+            h(CartesianGrid, { strokeDasharray: '3 3', stroke: ct.grid, vertical: false }),
+            h(XAxis, { dataKey: 'label', tick: { fontSize: 11, fill: ct.axis }, axisLine: { stroke: ct.grid }, tickLine: false, interval: tickEvery }),
+            h(YAxis, { tick: { fontSize: 11, fill: ct.axis }, axisLine: false, tickLine: false, width: 56, tickFormatter: m.axis }),
             h(Tooltip, {
-              cursor: { fill: '#00000008' },
-              contentStyle: { background: '#ffffff', border: '1px solid #e4e4e7', borderRadius: 0, fontSize: 12, boxShadow: '0 4px 12px rgba(0,0,0,0.08)' },
-              labelStyle: { color: '#52525b' },
+              cursor: { fill: ct.cursor },
+              contentStyle: { background: ct.ttBg, border: '1px solid ' + ct.ttBorder, borderRadius: 0, fontSize: 12, boxShadow: '0 4px 12px rgba(0,0,0,0.08)' },
+              labelStyle: { color: ct.ttLabel },
               formatter: v => [m.tip(v), m.label],
             }),
             h(Bar, { dataKey: 'value', fill: m.color, maxBarSize: 44 }),
@@ -4214,7 +4224,8 @@ function App() {
   else if (tab === 'account')   body = h(Account,   { api, me, onLogout: logout, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe });
   else body = h('div', { className: 'text-zinc-500' }, 'unknown tab');
 
-  return h('div', { className: (resolvedTheme === 'light' ? 'pt-light ' : '') + 'flex h-screen overflow-hidden' },
+  return h(ChartThemeCtx.Provider, { value: resolvedTheme },
+    h('div', { className: (resolvedTheme === 'light' ? 'pt-light ' : '') + 'flex h-screen overflow-hidden' },
     h(Sidebar, { tab, onTab: setTab, onLogout: logout, me, onSwitchOrg: switchOrg }),
     h('main', { className: 'flex-1 min-w-0 h-screen overflow-y-auto' },
       h('div', {
@@ -4238,7 +4249,7 @@ function App() {
     terminalFor && h(TerminalModal, { sandbox: terminalFor, onClose: () => setTerminalFor(null) }),
     h(ToastHost, null),
     h(ConfirmHost, null),
-  );
+  ));
 }
 
 

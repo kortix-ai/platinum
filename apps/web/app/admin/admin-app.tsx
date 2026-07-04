@@ -36,6 +36,15 @@ if (typeof window !== 'undefined') {
 
 const html = htm.bind(React.createElement as any) as any;
 
+// Chart palette flips with the resolved theme. recharts takes color *props*,
+// not utility classes, so the .pt-light CSS ramp can't reach it — App provides
+// the resolved theme via context and each chart reads it, so a theme toggle
+// recolors the charts reactively.
+const ChartThemeCtx = React.createContext('dark');
+const chartTheme = (t) => t === 'light'
+  ? { grid: '#e4e4e7', axis: '#52525b', ttBg: '#ffffff', ttBorder: '#e4e4e7', ttLabel: '#52525b', cursor: 'rgba(0,0,0,0.04)', spark: '#52525b' }
+  : { grid: '#27272a', axis: '#a1a1aa', ttBg: '#18181b', ttBorder: '#27272a', ttLabel: '#a1a1aa', cursor: 'rgba(255,255,255,0.05)', spark: 'rgba(232,232,236,0.65)' };
+
 
 const BUILD = 'v8 · 2026-06-19 · org tiers + per-org limits editor';
 
@@ -85,7 +94,10 @@ async function apiFetch(path, _token, opts = {}) {
 }
 async function apiJSON(path, token, opts = {}) {
   const r = await apiFetch(path, token, opts);
-  if (r.status === 401) { tokenStore.clear(); throw new Error('401'); }
+  // 401 → surface to the caller (the auth probe shows the sign-in screen).
+  // Admin auth is cookie-based (COOKIE_SENTINEL); there is no client-side
+  // token store to clear here.
+  if (r.status === 401) throw new Error('401');
   if (!r.ok) throw new Error(`${r.status} ${await r.text().catch(() => '')}`);
   return r.json();
 }
@@ -1591,6 +1603,7 @@ const RecBanner = ({ rec }) => {
 };
 
 const Sparkline = ({ points }) => {
+  const ct = chartTheme(React.useContext(ChartThemeCtx));
   if (!points?.length) return html`<div class="text-[11px] text-zinc-600">no data yet</div>`;
   // 24 buckets — pad missing hours with zero so the line covers a full day.
   const now = new Date();
@@ -1608,7 +1621,7 @@ const Sparkline = ({ points }) => {
     <svg viewBox="0 0 100 30" preserveAspectRatio="none" class="w-full h-16">
       ${hours.map((h, i) => {
         const bh = max ? (h.n / max) * 28 : 0;
-        return html`<rect key=${i} x=${i * w} y=${30 - bh} width=${w - 0.5} height=${bh} fill="rgba(232,232,236,0.65)" />`;
+        return html`<rect key=${i} x=${i * w} y=${30 - bh} width=${w - 0.5} height=${bh} fill=${ct.spark} />`;
       })}
     </svg>
     <div class="flex justify-between text-[9px] text-zinc-600 mt-1 px-0.5">
@@ -2389,6 +2402,7 @@ const StuckBadge = ({ token }) => {
 // MODEL only; live billing rates are untouched (change those in settings if you
 // ever decide to actually apply ⅓-Daytona pricing).
 const ProfitabilityView = ({ token }) => {
+  const ct = chartTheme(React.useContext(ChartThemeCtx));
   const [hours, setHours] = useState(720);
   const { data, err, loading, reload } = useFetch('/internal/admin/profitability.json?hours=' + hours, token, 0);
   const [factor, setFactor] = useState('');
@@ -2501,10 +2515,10 @@ const ProfitabilityView = ({ token }) => {
           ${chart.length ? html`
             <${ResponsiveContainer} width="100%" height="100%">
               <${BarChart} data=${chart} margin=${{ top: 8, right: 8, left: 0, bottom: 0 }}>
-                <${CartesianGrid} strokeDasharray="3 3" stroke="#e4e4e7" vertical=${false} />
-                <${XAxis} dataKey="label" tick=${{ fontSize: 11, fill: '#52525b' }} axisLine=${{ stroke: '#e4e4e7' }} tickLine=${false} />
-                <${YAxis} tick=${{ fontSize: 11, fill: '#52525b' }} axisLine=${false} tickLine=${false} width=${56} tickFormatter=${(v) => '$' + (Number(v) < 1 ? Number(v).toFixed(2) : Number(v).toFixed(0))} />
-                <${Tooltip} cursor=${{ fill: '#00000008' }} contentStyle=${{ background: '#ffffff', border: '1px solid #e4e4e7', borderRadius: 0, fontSize: 12, boxShadow: '0 4px 12px rgba(0,0,0,0.08)' }} labelStyle=${{ color: '#52525b' }} formatter=${(v) => ['$' + Number(v).toFixed(2), 'revenue']} />
+                <${CartesianGrid} strokeDasharray="3 3" stroke=${ct.grid} vertical=${false} />
+                <${XAxis} dataKey="label" tick=${{ fontSize: 11, fill: ct.axis }} axisLine=${{ stroke: ct.grid }} tickLine=${false} />
+                <${YAxis} tick=${{ fontSize: 11, fill: ct.axis }} axisLine=${false} tickLine=${false} width=${56} tickFormatter=${(v) => '$' + (Number(v) < 1 ? Number(v).toFixed(2) : Number(v).toFixed(0))} />
+                <${Tooltip} cursor=${{ fill: ct.cursor }} contentStyle=${{ background: ct.ttBg, border: '1px solid ' + ct.ttBorder, borderRadius: 0, fontSize: 12, boxShadow: '0 4px 12px rgba(0,0,0,0.08)' }} labelStyle=${{ color: ct.ttLabel }} formatter=${(v) => ['$' + Number(v).toFixed(2), 'revenue']} />
                 <${ReferenceLine} y=${costLine} stroke="#dc2626" strokeDasharray="4 4" strokeOpacity=${0.7} />
                 <${Bar} dataKey="revenue" fill="#7c3aed" maxBarSize=${44} />
               <//>
@@ -2798,10 +2812,10 @@ const App = () => {
   // Light theme is scoped to the authed app (toggle lives in the header); the
   // sign-in + loading screens stay dark. DialogHost sits inside the scope so its
   // uiConfirm/uiAlert dialogs match the current theme.
-  return html`<div class=${resolvedTheme === 'light' ? 'pt-light' : ''}>
+  return React.createElement(ChartThemeCtx.Provider, { value: resolvedTheme }, html`<div class=${resolvedTheme === 'light' ? 'pt-light' : ''}>
     <${Shell} token=${COOKIE_SENTINEL} onLogout=${logout} theme=${theme} onSetTheme=${setTheme} />
     <${DialogHost} />
-  </div>`;
+  </div>`);
 };
 
 
