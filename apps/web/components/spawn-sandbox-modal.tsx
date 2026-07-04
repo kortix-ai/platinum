@@ -68,7 +68,7 @@ function Modal({ title, subtitle, onClose, children, footer, wide }: any) {
       // otherwise a form taller than the screen overflows past `items-center`
       // and clips both the title and the action buttons with no way to reach
       // them. 90vh leaves room for the p-6 backdrop padding on short screens.
-      className: 'w-full bg-white border border-zinc-800 flex flex-col max-h-[90vh] overflow-hidden',
+      className: 'w-full bg-zinc-950 border border-zinc-800 flex flex-col max-h-[90vh] overflow-hidden',
       style: { maxWidth: wide ? '900px' : '640px' },
     },
       h('div', { className: 'shrink-0 flex items-center justify-between gap-3 px-4 py-3 border-b border-zinc-800' },

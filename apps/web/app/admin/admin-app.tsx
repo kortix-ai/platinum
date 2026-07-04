@@ -177,7 +177,7 @@ const DialogShell = ({ onClose, icon: Icon, tone = 'neutral', title, subtitle, c
     <div class="fixed inset-0 z-[120] bg-black/70 backdrop-blur-sm flex items-center justify-center p-6 dlg-fade"
          onClick=${onClose}>
       <div onClick=${(e) => e.stopPropagation()}
-           class="w-full frame bg-white shadow-[0_24px_60px_-20px_rgba(0,0,0,0.25)] flex flex-col max-h-[88vh] overflow-hidden dlg-pop"
+           class="w-full frame bg-zinc-950 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.25)] flex flex-col max-h-[88vh] overflow-hidden dlg-pop"
            style=${{ maxWidth: wide ? '560px' : '440px' }}>
         <div class="shrink-0 flex items-start gap-3 px-4 pt-4 pb-3 border-b border-zinc-900">
           ${Icon && html`<div class=${`shrink-0 w-8 h-8 inline-flex items-center justify-center border ${DLG_TONE[tone] || DLG_TONE.neutral}`}>
@@ -1535,7 +1535,7 @@ const TerminalModal = ({ sandbox, token, onClose }) => {
   return html`
     <div class="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4"
       onClick=${(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div class="w-full max-w-4xl bg-white border border-zinc-800 flex flex-col overflow-hidden">
+      <div class="w-full max-w-4xl bg-zinc-950 border border-zinc-800 flex flex-col overflow-hidden">
         <div class="flex items-center justify-between px-3 py-2 border-b border-zinc-800">
           <div class="flex items-center gap-2 min-w-0">
             <${TerminalIcon} className="w-3.5 h-3.5 text-zinc-200 flex-shrink-0" strokeWidth=${1.5} />
@@ -2710,7 +2710,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
 
       <!-- main — the only thing that scrolls -->
       <main class="flex-1 min-w-0 grid-bg h-screen overflow-y-auto">
-        <div class="px-4 h-11 flex items-center border-b border-zinc-800 gap-2 sticky top-0 z-10 bg-white/95 backdrop-blur-sm">
+        <div class="px-4 h-11 flex items-center border-b border-zinc-800 gap-2 sticky top-0 z-10 bg-zinc-950/95 backdrop-blur-sm">
           <span class="text-zinc-500">$</span>
           <span class="text-sm text-zinc-200">pt ${tab}${activeSub ? ` ${activeSub}` : ''}</span>
           <span class="text-[10px] text-zinc-600 caret"></span>

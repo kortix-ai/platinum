@@ -4218,7 +4218,7 @@ function App() {
     h(Sidebar, { tab, onTab: setTab, onLogout: logout, me, onSwitchOrg: switchOrg }),
     h('main', { className: 'flex-1 min-w-0 h-screen overflow-y-auto' },
       h('div', {
-        className: 'px-8 lg:px-10 h-14 flex items-center justify-between gap-4 border-b border-zinc-900 sticky top-0 z-10 bg-white/95 backdrop-blur-sm',
+        className: 'px-8 lg:px-10 h-14 flex items-center justify-between gap-4 border-b border-zinc-900 sticky top-0 z-10 bg-zinc-950/95 backdrop-blur-sm',
       },
         h('h1', { className: 'text-[15px] font-medium text-zinc-100 capitalize' },
           tab === 'apikeys' ? 'API Keys' : tab),
