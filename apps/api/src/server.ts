@@ -22,6 +22,7 @@ import { startReconciler } from './reconciler';
 import { startBillingSampler } from './billing';
 import { isOverLimit } from './spendLimits';
 import { isUserOverLimit } from './userSpendLimits';
+import { MAX_REQUEST_BODY_BYTES } from './limits';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { runAsLeader, releaseLeadership } from './leader';
 import { loadConfig, startConfigRefresh } from './config';
@@ -1153,6 +1154,11 @@ const server = Bun.serve({
   // they waited on a Postgres connection during reconciler churn. 60 s gives the
   // pool room to recover under a hot panel.
   idleTimeout: 60,
+  // Hard cap on request body size. Bun's built-in default is 128 MiB; we set it
+  // explicitly so it is documented and tunable (PT_MAX_REQUEST_BODY_BYTES). This
+  // is the transport backstop — streamed routes reject oversize earlier on the
+  // Content-Length header to return a clean 413 (see limits.ts / shareDispatch).
+  maxRequestBodySize: MAX_REQUEST_BODY_BYTES,
   async fetch(req, srv) {
     const url = new URL(req.url);
     // Stamp the *real* TCP peer IP on the request and strip any client-supplied

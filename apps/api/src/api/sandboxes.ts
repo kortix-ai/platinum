@@ -15,6 +15,7 @@ const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, emitDelete, getSandboxUsage } from '../billing';
 import { migrateSandbox } from '../migration';
 import { rateAllow } from '../rateLimit';
+import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES } from '../limits';
 import { schedule, scheduleOnHost, reserveCapacity, releaseCapacity, writeWithVsockCid, isVsockCidCollision, hostCpuRefusePct } from '../scheduler';
 import { cfgBool, orgLimits, K } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
@@ -508,6 +509,19 @@ async function shareDispatch(
 ): Promise<Response> {
   const { sbx } = await loadSbx(c);
   if (!sbx) return c.json({ error: 'sandbox not found', code: 'sandbox_not_found' }, 404);
+  // Reject an oversized upload UP FRONT on the declared Content-Length, before a
+  // single byte is read or forwarded. Letting it stream to the Bun transport cap
+  // (limits.ts) instead aborts mid-stream and surfaces as a confusing 500 — the
+  // exact symptom this guard removes. Only `put` carries a body.
+  if (op === 'put') {
+    const declaredLen = Number(c.req.header('content-length') ?? '');
+    if (Number.isFinite(declaredLen) && declaredLen > SHARE_MAX_PUT_BYTES) {
+      return c.json(
+        { error: 'file too large for the share upload', code: 'payload_too_large', max_bytes: SHARE_MAX_PUT_BYTES },
+        413,
+      );
+    }
+  }
   if (opts.writes) bumpActivity(sbx.id);
   const r = await shareRequest({
     sandboxId: sbx.id, op, method,
@@ -1322,6 +1336,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // validation by encoding %00 mid-path. Reject at the API edge.
     if (path.includes('\0')) return c.json({ error: 'path contains NUL byte' }, 400);
     if (path.split('/').includes('..')) return c.json({ error: 'path contains .. segment' }, 400);
+    // Reject oversize up front on Content-Length: this handler buffers the WHOLE
+    // body via arrayBuffer(), so without this an oversized upload either pins RAM
+    // or trips the Bun transport cap mid-read and 500s. The cap is the global body
+    // limit (same backstop the share put uses).
+    const declaredLen = Number(c.req.header('content-length') ?? '');
+    if (Number.isFinite(declaredLen) && declaredLen > MAX_REQUEST_BODY_BYTES) {
+      return c.json({ error: 'file too large', code: 'payload_too_large', max_bytes: MAX_REQUEST_BODY_BYTES }, 413);
+    }
     const mode = parseInt(c.req.query('mode') ?? '0644', 8);
     try {
       // Buffer the full body — simplest correct path for files up to a few hundred MB.
@@ -1523,7 +1545,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/:id/share/info', async (c) => {
     const { sbx } = await loadSbx(c);
     if (!sbx) return c.json({ error: 'sandbox not found', code: 'sandbox_not_found' }, 404);
-    return c.json({ guest_mount: '/mnt/pt-share', sandbox_id: sbx.id, fs_type: 'virtio-fs' });
+    // max_put_bytes lets clients reject an oversized upload BEFORE sending it.
+    // Going over it server-side aborts the stream and (through the dashboard's
+    // proxy) surfaces as a 500, so the UI should pre-check file.size against this.
+    return c.json({ guest_mount: '/mnt/pt-share', sandbox_id: sbx.id, fs_type: 'virtio-fs', max_put_bytes: SHARE_MAX_PUT_BYTES });
   })
   .get('/:id/share/list',     (c) => shareDispatch(c, 'list',   'GET'))
   .get('/:id/share/stat',     (c) => shareDispatch(c, 'stat',   'GET'))

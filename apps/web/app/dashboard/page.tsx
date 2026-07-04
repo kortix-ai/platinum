@@ -1615,7 +1615,21 @@ function ShareFilesModal({ api, sandbox, onClose }) {
   const [rows, setRows] = useState(null);
   const [err, setErr]   = useState('');
   const [busy, setBusy] = useState(false);
+  // Max bytes the share `put` accepts in one upload. The server rejects oversize
+  // on Content-Length, but that abort surfaces through the dashboard proxy as a
+  // confusing 500 — so we pre-check file.size here and never send it. Seeded
+  // from /share/info (max_put_bytes); the 128 MiB fallback matches the server
+  // default if the fetch fails or info is stale.
+  const [maxPut, setMaxPut] = useState(128 * 1024 * 1024);
   const fileInputRef    = React.useRef(null);
+
+  useEffect(() => {
+    let live = true;
+    api.get(`/v1/sandboxes/${sandbox.id}/share/info`, { quiet: true })
+      .then((info) => { if (live && info?.max_put_bytes > 0) setMaxPut(info.max_put_bytes); })
+      .catch(() => {});
+    return () => { live = false; };
+  }, [api, sandbox.id]);
 
   // Switch mode → reset cwd to that mode's natural root.
   const switchMode = (m) => { setMode(m); setRows(null); setErr(''); setCwd(m === 'guest' ? '/workspace' : ''); };
@@ -1699,14 +1713,25 @@ function ShareFilesModal({ api, sandbox, onClose }) {
   };
   const upload = async (files) => {
     if (!files || files.length === 0) return;
+    // Pre-check size: an over-limit upload is rejected by the server on
+    // Content-Length, but that surfaces through the proxy as a 500. Reject it
+    // here with a clear message and never send it.
+    const all = Array.from(files);
+    const tooBig = all.filter((f) => f.size > maxPut);
+    if (tooBig.length) {
+      const names = tooBig.map((f) => `${f.name} (${fmtBytes(f.size)})`).join(', ');
+      toast.error(`too large — max ${fmtBytes(maxPut)} per file: ${names}`);
+    }
+    const ok = all.filter((f) => f.size <= maxPut);
+    if (ok.length === 0) return;
     setBusy(true);
     try {
-      for (const f of files) {
+      for (const f of ok) {
         const dest = u.childPath(f.name);
         const r = await u.putReq(dest, f);
         if (!r.ok) throw new Error(`upload ${f.name}: ${r.status} ${r.statusText}`);
       }
-      toast.success(`uploaded ${files.length} file${files.length === 1 ? '' : 's'}`);
+      toast.success(`uploaded ${ok.length} file${ok.length === 1 ? '' : 's'}`);
       await refresh();
     } catch (e) { toast.error(String(e?.message || e)); } finally { setBusy(false); }
   };

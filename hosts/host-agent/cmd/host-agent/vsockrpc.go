@@ -306,7 +306,27 @@ func startVsockRPCProxy(addr string) {
 	//
 	// path is always relative to the share root. Empty/"" = share root.
 	// We reject any path that, after Clean, escapes the share root (`..`).
-	mux.HandleFunc("/v1/share/", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/v1/share/", shareHandler(expectedHeader))
+
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		TLSConfig:         tlsCfg,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       90 * time.Second,
+	}
+	log.Printf("[vsock-rpc] proxy listening on %s (TLS, bearer-auth, cert=%s)", addr, certFile)
+	if err := srv.ListenAndServeTLS(certFile, keyFile); err != nil && err != http.ErrServerClosed {
+		log.Fatalf("[vsock-rpc] ListenAndServeTLS: %v", err)
+	}
+}
+
+// shareHandler serves the per-sandbox virtio-fs share file ops
+// (/v1/share/<sbx>/<op>?path=). Extracted verbatim from startVsockRPCProxy so the
+// path-containment + per-op logic can be exercised directly via httptest without
+// standing up the full TLS vsock-rpc proxy. Behaviour is unchanged.
+func shareHandler(expectedHeader []byte) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		// Parse /v1/share/<sbx>/<op>
 		tail := strings.TrimPrefix(r.URL.Path, "/v1/share/")
 		parts := strings.SplitN(tail, "/", 2)
@@ -444,17 +464,5 @@ func startVsockRPCProxy(addr string) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{}`))
 		}
-	})
-
-	srv := &http.Server{
-		Addr:              addr,
-		Handler:           mux,
-		TLSConfig:         tlsCfg,
-		ReadHeaderTimeout: 5 * time.Second,
-		IdleTimeout:       90 * time.Second,
-	}
-	log.Printf("[vsock-rpc] proxy listening on %s (TLS, bearer-auth, cert=%s)", addr, certFile)
-	if err := srv.ListenAndServeTLS(certFile, keyFile); err != nil && err != http.ErrServerClosed {
-		log.Fatalf("[vsock-rpc] ListenAndServeTLS: %v", err)
 	}
 }
