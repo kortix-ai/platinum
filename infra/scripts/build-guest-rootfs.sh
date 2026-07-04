@@ -148,10 +148,47 @@ log "in-VM agent installed: $(stat -c%s $INVM_AGENT) bytes"
 
 # Embed kernel modules needed by guest (vsock + virtio-vsock).
 # Ubuntu kernel ships these as modules; we modprobe them in pt-init.
+#
+# CRITICAL: the modules MUST match the kernel the GUEST boots (the platinum
+# vmlinux), NOT whatever kernel THIS build host happens to run. Keying off
+# `uname -r` silently baked mismatched modules whenever the build host drifted
+# (unattended apt → 6.8.0-124 while the guest vmlinux is pinned at 6.8.0-88):
+# vsock then fails to insmod in the guest, invm-agent never binds AF_VSOCK, and
+# every VM from the image hangs at pt-init. Derive the required kver from the
+# guest vmlinux ITSELF (`file` prints "version <kver>"), prefer the canonical
+# _kernel/modules/<kver> dir that get-vmlinux.sh stages (drift-proof), and
+# hard-fail if there's no vsock.ko for that kver — never ship a brick.
+# Mirrors template-from-docker.sh (the primary builder).
 log "Embedding kernel modules for vsock + virtio + ext4"
+GUEST_KERNEL_IMG=/var/platinum/data/templates/_kernel/vmlinux
+WANT_KVER=$(file -b "$GUEST_KERNEL_IMG" 2>/dev/null | grep -oE 'version [^ ]+' | awk '{print $2}' || true)
 HOST_KVER=$(uname -r)
-HOST_MOD_DIR=/lib/modules/$HOST_KVER/kernel
-GUEST_MOD_DIR="$WORK/lib/modules/$HOST_KVER/kernel"
+GUEST_KVER="$WANT_KVER"; MODROOT=""
+if [ -n "$WANT_KVER" ]; then
+  for cand in "/var/platinum/data/templates/_kernel/modules/$WANT_KVER" \
+              "/usr/lib/modules/$WANT_KVER" "/lib/modules/$WANT_KVER"; do
+    [ -d "$cand/kernel" ] && { MODROOT="$cand"; break; }
+  done
+  if [ -z "$MODROOT" ]; then
+    echo "[!] FATAL: guest kernel is $WANT_KVER (from $GUEST_KERNEL_IMG) but no matching modules on this host." \
+         "Stage them: bash infra/scripts/get-vmlinux.sh $GUEST_KERNEL_IMG (this host runs $HOST_KVER)."
+    exit 5
+  fi
+else
+  # vmlinux missing (non-standard install) — legacy: canonical dir if shipped,
+  # else this host's own kernel (single-kernel fleets).
+  MODROOT=$(ls -d /var/platinum/data/templates/_kernel/modules/*/ 2>/dev/null | head -1 | sed 's:/*$::')
+  [ -n "$MODROOT" ] && GUEST_KVER=$(basename "$MODROOT") || { GUEST_KVER="$HOST_KVER"; MODROOT="/lib/modules/$HOST_KVER"; }
+fi
+HOST_MOD_DIR="$MODROOT/kernel"
+GUEST_MOD_DIR="$WORK/lib/modules/$GUEST_KVER/kernel"
+log "  guest kernel=$GUEST_KVER  modroot=$MODROOT  (build host runs $HOST_KVER)"
+# Hard guard: no vsock.ko for the guest kernel → the template is DOA. Fail loud.
+if ! find "$HOST_MOD_DIR" -name 'vsock.ko*' 2>/dev/null | grep -q .; then
+  echo "[!] FATAL: no vsock module for guest kernel $GUEST_KVER under $HOST_MOD_DIR (this host runs $HOST_KVER)." \
+       "Stage the guest kernel's modules: bash infra/scripts/get-vmlinux.sh $GUEST_KERNEL_IMG."
+  exit 5
+fi
 
 # Glob for the specific .ko (.zst|.xz) files we need
 copy_mod() {
@@ -199,11 +236,12 @@ else
   exit 4
 fi
 
-# Copy modules.* metadata files so depmod/modprobe work
+# Copy modules.* metadata files so depmod/modprobe work (from the GUEST kver's
+# modroot — matches GUEST_MOD_DIR above, not the build host's kernel).
 for f in modules.dep modules.dep.bin modules.alias modules.alias.bin \
          modules.symbols modules.symbols.bin modules.builtin \
          modules.builtin.alias.bin modules.devname modules.builtin.modinfo; do
-  install -D -m 0644 "/lib/modules/$HOST_KVER/$f" "$WORK/lib/modules/$HOST_KVER/$f" 2>/dev/null || true
+  install -D -m 0644 "$MODROOT/$f" "$WORK/lib/modules/$GUEST_KVER/$f" 2>/dev/null || true
 done
 
 # Add useful packages — kmod, python3 for http.server, curl, bash for terminal

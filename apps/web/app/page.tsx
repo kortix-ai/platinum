@@ -105,7 +105,7 @@ export default function Home() {
           <div className="pt-label mb-8">Features</div>
 
           <div
-            className="pt-frame grid"
+            className="pt-frame grid pt-feature-grid"
             style={{
               gridTemplateColumns: 'repeat(3, 1fr)',
               borderColor: 'var(--pt-800)',

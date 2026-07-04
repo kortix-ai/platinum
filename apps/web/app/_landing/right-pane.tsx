@@ -26,6 +26,7 @@ const CTA = { label: 'Get Started', href: '/dashboard#login' };
 export default function RightPane({ children }: { children: React.ReactNode }) {
   const scrollRef = useRef<HTMLElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
+  const runwayRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const wrapper = scrollRef.current;
@@ -33,15 +34,48 @@ export default function RightPane({ children }: { children: React.ReactNode }) {
     if (!wrapper || !content) return;
 
     const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const isMobile = () => window.matchMedia('(max-width: 1023px)').matches;
+
+    // Master-progress mapping. On desktop the journey plays across the whole
+    // right-pane scroll (scroll / limit). On mobile the right pane is still
+    // the scroller, but the journey is a pinned backdrop that should finish
+    // over the transparent runway — before the content scrolls up to cover
+    // it — so we map progress across the runway's own length instead.
+    const progressFor = (scroll: number, limit: number) => {
+      if (isMobile() && runwayRef.current) {
+        const denom = Math.max(1, runwayRef.current.offsetHeight - wrapper.clientHeight);
+        return scroll / denom; // setProgress clamps to [0,1]
+      }
+      return limit > 0 ? scroll / limit : 0;
+    };
+
+    // On mobile the journey is a pinned backdrop; once the opaque content has
+    // fully scrolled over it (past the runway) we hide it, so later sections
+    // sit on pure black instead of showing the purple journey bleeding
+    // through any seam. Desktop always keeps the journey visible.
+    const aside = document.querySelector<HTMLElement>('.pt-left');
+    const syncBackdrop = (scroll: number) => {
+      if (!aside) return;
+      const runway = runwayRef.current;
+      const covered = isMobile() && !!runway && scroll >= runway.offsetHeight;
+      aside.classList.toggle('pt-journey-covered', covered);
+    };
+
+    const publish = (scroll: number, limit: number) => {
+      setProgress(progressFor(scroll, limit));
+      syncBackdrop(scroll);
+    };
 
     if (reduced) {
       const onScroll = () => {
-        const limit = wrapper.scrollHeight - wrapper.clientHeight;
-        setProgress(limit > 0 ? wrapper.scrollTop / limit : 0);
+        publish(wrapper.scrollTop, wrapper.scrollHeight - wrapper.clientHeight);
       };
       wrapper.addEventListener('scroll', onScroll, { passive: true });
       onScroll();
-      return () => wrapper.removeEventListener('scroll', onScroll);
+      return () => {
+        wrapper.removeEventListener('scroll', onScroll);
+        aside?.classList.remove('pt-journey-covered');
+      };
     }
 
     const lenis = new Lenis({
@@ -52,7 +86,7 @@ export default function RightPane({ children }: { children: React.ReactNode }) {
     });
     setLenis(lenis as unknown as Parameters<typeof setLenis>[0]);
     lenis.on('scroll', ({ scroll, limit }: { scroll: number; limit: number }) => {
-      setProgress(limit > 0 ? scroll / limit : 0);
+      publish(scroll, limit);
     });
 
     let raf = 0;
@@ -66,6 +100,7 @@ export default function RightPane({ children }: { children: React.ReactNode }) {
       cancelAnimationFrame(raf);
       setLenis(null);
       lenis.destroy();
+      aside?.classList.remove('pt-journey-covered');
     };
   }, []);
 
@@ -82,8 +117,14 @@ export default function RightPane({ children }: { children: React.ReactNode }) {
       }}
     >
       <div ref={contentRef}>
-        <ScrollSpyTabs tabs={TABS} cta={CTA} scrollRoot={scrollRef} />
-        {children}
+        {/* mobile-only: transparent scroll runway the pinned journey plays
+            across (see landing.css). display:none on desktop. */}
+        <div ref={runwayRef} className="pt-mobile-runway" aria-hidden />
+        {/* display:contents on desktop, opaque backdrop on mobile */}
+        <div className="pt-mobile-content">
+          <ScrollSpyTabs tabs={TABS} cta={CTA} scrollRoot={scrollRef} />
+          {children}
+        </div>
       </div>
     </main>
   );

@@ -142,6 +142,13 @@ func sizeFlags(sizeMb, maxSizeMb int) []string {
 }
 
 func buildTemplateFromImage(templateID, templateName, image, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+	// Runtime brick-guard: heal the canonical guest-kernel modules dir before
+	// the build shells out. If it can't, refuse loudly here rather than let
+	// template-from-docker.sh ship (or the script's own guard hard-fail with a
+	// less actionable message). See guestkmod.go.
+	if err := ensureGuestModulesForBuild(); err != nil {
+		return err.Error(), err
+	}
 	scriptCandidates := []string{
 		os.Getenv("PT_TEMPLATE_BUILDER"),
 		"/home/ubuntu/platinum/infra/scripts/template-from-docker.sh",
@@ -198,6 +205,9 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 // Step ops: env / workdir / user / run / pip / npm / apt / copy.
 // Anything unknown is silently skipped — callers should send valid ops.
 func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[string]any, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+	if err := ensureGuestModulesForBuild(); err != nil {
+		return err.Error(), err
+	}
 	work, err := os.MkdirTemp("", "aec-build-*")
 	if err != nil {
 		return "", err
@@ -336,6 +346,9 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Key, dockerfile, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	if s3Client == nil {
 		return "", fmt.Errorf("S3 not configured on this host")
+	}
+	if err := ensureGuestModulesForBuild(); err != nil {
+		return err.Error(), err
 	}
 	work, err := os.MkdirTemp("", "aec-ctx-*")
 	if err != nil {

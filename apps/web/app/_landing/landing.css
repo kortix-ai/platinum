@@ -270,9 +270,78 @@
 }
 .landing-root .pt-caption-score span { color: var(--pt-accent); font-size: 15px; margin-left: 8px; letter-spacing: 0; }
 
-/* ── responsive: collapse the split layout on tablet/phone ───────────── */
+/* ── mobile scroll-runway wrappers (inert on desktop) ─────────────────── */
+/* These live in the right pane's DOM (right-pane.tsx). On desktop they must
+ * not perturb the split layout, so the runway is hidden and the content
+ * wrapper is display:contents (transparent to layout). The mobile media
+ * query below activates them. */
+.landing-root .pt-mobile-runway  { display: none; }
+.landing-root .pt-mobile-content { display: contents; }
+
+/* ── responsive: stack the split layout on tablet/phone ───────────────────
+ * The desktop split (fixed left journey + scrolling right column) doesn't
+ * fit a phone. Instead we PIN the journey as a full-screen backdrop and let
+ * the right pane — still the scroll container, so it keeps driving the
+ * journey's progress via Lenis — scroll a transparent "runway" over it. The
+ * animation plays across that runway; once it's done, the opaque content
+ * slides up and covers the journey. Result: scroll → watch the journey →
+ * keep scrolling → read the content. */
 @media (max-width: 1023px) {
-  .landing-root .pt-left  { position: relative !important; width: 100% !important; height: 64vh !important; min-height: 380px !important; }
-  .landing-root .pt-right { width: 100% !important; height: auto !important; overflow: visible !important; }
-  .landing-root .pt-hex-stage { height: 280px !important; }
+  /* keep the viewport locked; the right pane owns the scroll (dvh tracks the
+   * mobile URL-bar show/hide so nothing gets clipped under the chrome) */
+  .landing-root { height: 100dvh; }
+
+  /* journey → fixed full-screen backdrop, behind the scroller */
+  .landing-root .pt-left {
+    position: fixed !important;
+    inset: 0 !important;
+    width: 100% !important;
+    height: 100dvh !important;
+    border-right: none !important;   /* the pt-frame-r divider is desktop-only */
+    z-index: 0 !important;
+  }
+
+  /* the scroller sits above the backdrop, transparent so the runway reveals
+   * the journey through it and touch events land here (not on the backdrop) */
+  .landing-root .pt-right {
+    position: relative !important;
+    z-index: 1 !important;
+    width: 100% !important;
+    height: 100dvh !important;
+    overflow-y: auto !important;
+    overflow-x: hidden !important;
+    background: transparent !important;
+  }
+
+  /* the runway: a transparent stretch of scroll during which the journey
+   * plays. Plain vh (not dvh) so its length is stable while the URL bar
+   * animates — otherwise progress would jump on the first scroll. */
+  .landing-root .pt-mobile-runway {
+    display: block;
+    height: 320vh;
+  }
+
+  /* the real content scrolls up over the journey on an opaque backdrop */
+  .landing-root .pt-mobile-content {
+    display: block;
+    position: relative;
+    background: var(--pt-950);
+    border-top: var(--pt-hair);
+  }
+
+  /* once the content has fully covered the journey, hide the backdrop so the
+   * later sections read as pure black (no purple journey bleeding through) */
+  .landing-root .pt-left.pt-journey-covered { visibility: hidden; }
+
+  /* the 3-column feature grid doesn't fit a phone — stack it (overrides the
+   * inline grid-template-columns, hence !important) */
+  .landing-root .pt-feature-grid { grid-template-columns: 1fr !important; }
+
+  /* the section nav is wider than a phone — let it scroll sideways instead of
+   * clipping the last tabs. Keep each tab at its natural width and drop the
+   * spacer that would otherwise push the CTA off-screen. */
+  .landing-root .pt-tabbar { overflow-x: auto; overflow-y: hidden; }
+  .landing-root .pt-tabbar::-webkit-scrollbar { height: 0; }
+  .landing-root .pt-tabbar > * { flex: 0 0 auto !important; }
+  .landing-root .pt-tabbar-spacer { display: none !important; }
 }

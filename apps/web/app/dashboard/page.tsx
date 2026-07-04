@@ -608,6 +608,63 @@ const Ico = {
     h('path', { d: 'M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143' }),
     h('path', { d: 'm2 2 20 20' }),
   ]),
+  // ── sidebar nav icons (Lucide, same vendored style) ──────────────────
+  // box (Lucide "Box") — Compute units
+  box: () => _icoSvg([
+    h('path', { d: 'M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z' }),
+    h('path', { d: 'm3.3 7 8.7 5 8.7-5' }),
+    h('path', { d: 'M12 22V12' }),
+  ]),
+  // layers (Lucide "Layers") — Templates
+  layers: () => _icoSvg([
+    h('path', { d: 'M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z' }),
+    h('path', { d: 'M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12' }),
+    h('path', { d: 'M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17' }),
+  ]),
+  // key-round (Lucide "KeyRound") — API Keys
+  key: () => _icoSvg([
+    h('path',   { d: 'M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z' }),
+    h('circle', { cx: 16.5, cy: 7.5, r: 0.5, fill: 'currentColor' }),
+  ]),
+  // webhook (Lucide "Webhook") — Webhooks
+  webhook: () => _icoSvg([
+    h('path', { d: 'M18 16.98h-5.99c-1.1 0-1.95.94-2.48 1.9A4 4 0 0 1 2 17c.01-.7.2-1.4.57-2' }),
+    h('path', { d: 'm6 17 3.13-5.78c.53-.97.1-2.18-.5-3.1a4 4 0 1 1 6.89-4.06' }),
+    h('path', { d: 'm12 6 3.13 5.73C15.66 12.7 16.9 13 18 13a4 4 0 0 1 0 8' }),
+  ]),
+  // building-2 (Lucide "Building2") — Organization
+  building: () => _icoSvg([
+    h('path', { d: 'M6 22V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v18Z' }),
+    h('path', { d: 'M6 12H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2' }),
+    h('path', { d: 'M18 9h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2' }),
+    h('path', { d: 'M10 6h4' }),
+    h('path', { d: 'M10 10h4' }),
+    h('path', { d: 'M10 14h4' }),
+    h('path', { d: 'M10 18h4' }),
+  ]),
+  // users (Lucide "Users") — Members
+  users: () => _icoSvg([
+    h('path',   { d: 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2' }),
+    h('circle', { cx: 9, cy: 7, r: 4 }),
+    h('path',   { d: 'M22 21v-2a4 4 0 0 0-3-3.87' }),
+    h('path',   { d: 'M16 3.13a4 4 0 0 1 0 7.75' }),
+  ]),
+  // credit-card (Lucide "CreditCard") — Billing
+  card: () => _icoSvg([
+    h('rect', { width: 20, height: 14, x: 2, y: 5, rx: 2 }),
+    h('line', { x1: 2, x2: 22, y1: 10, y2: 10 }),
+  ]),
+  // gauge (Lucide "Gauge") — Limits
+  gauge: () => _icoSvg([
+    h('path', { d: 'm12 14 4-4' }),
+    h('path', { d: 'M3.34 19a10 10 0 1 1 17.32 0' }),
+  ]),
+  // circle-user (Lucide "CircleUser") — Account
+  user: () => _icoSvg([
+    h('circle', { cx: 12, cy: 12, r: 10 }),
+    h('circle', { cx: 12, cy: 10, r: 3 }),
+    h('path',   { d: 'M7 20.662V19a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v1.662' }),
+  ]),
 };
 function IconBtn({ icon, label, onClick, danger = false, disabled = false }) {
   return h('button', {
@@ -1051,26 +1108,27 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
   // Cluster/fleet management lives on /_admin/ for operators — not here. End
   // users (even admin ones) don't need to think about which host their sandbox
   // lands on; that's the scheduler's job.
+  // Each item is [hashKey, label, iconKey] — iconKey resolves against `Ico`.
   const groups = [
     ['Compute', [
-      ['sandboxes', 'Compute units'],
-      ['templates', 'Templates'],
-      ['volumes',   'Volumes'],
+      ['sandboxes', 'Compute units', 'box'],
+      ['templates', 'Templates',     'layers'],
+      ['volumes',   'Volumes',       'disk'],
     ]],
     ['Developers', [
-      ['apikeys',  'API Keys'],
-      ['webhooks', 'Webhooks'],
+      ['apikeys',  'API Keys',  'key'],
+      ['webhooks', 'Webhooks',  'webhook'],
     ]],
     ['Team', [
-      ['organization', 'Organization'],
-      ['members',      'Members'],
+      ['organization', 'Organization', 'building'],
+      ['members',      'Members',      'users'],
     ]],
     ['Billing', [
-      ['billing', 'Billing'],
-      ['limits',  'Limits'],
+      ['billing', 'Billing', 'card'],
+      ['limits',  'Limits',  'gauge'],
     ]],
     ['Account', [
-      ['account', 'Account'],
+      ['account', 'Account', 'user'],
     ]],
   ];
   const orgs = me?.orgs ?? [];
@@ -1151,14 +1209,21 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
       groups.map(([header, items]) =>
         h('div', { key: header, className: 'mb-2' },
           h('div', { className: 'px-4 pt-2 pb-1 text-[11px] uppercase tracking-wider text-zinc-600' }, header),
-          items.map(([k, label]) =>
+          items.map(([k, label, icon]) =>
             h('button', {
               key: k,
               onClick: () => onTab(k),
               className:
-                'w-full text-left px-4 py-1.5 text-[14px] ' +
-                (tab === k ? 'bg-brand-500/10 text-brand-400 border-l-2 border-brand-500' : 'text-zinc-400 hover:text-zinc-100'),
-            }, label),
+                'w-full text-left py-1.5 text-[14px] flex items-center gap-2.5 ' +
+                // active state adds a 2px left border, so trim 2px of left pad
+                // there to keep the icon column aligned across active/inactive.
+                (tab === k
+                  ? 'bg-brand-500/10 text-brand-400 border-l-2 border-brand-500 pl-[14px] pr-4'
+                  : 'text-zinc-400 hover:text-zinc-100 px-4'),
+            },
+              h('span', { className: 'shrink-0 text-current opacity-90', 'aria-hidden': 'true' }, Ico[icon]?.()),
+              h('span', { className: 'truncate' }, label),
+            ),
           ),
         ),
       ),

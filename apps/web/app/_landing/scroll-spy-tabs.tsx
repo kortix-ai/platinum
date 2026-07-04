@@ -64,7 +64,7 @@ export default function ScrollSpyTabs({ tabs, cta, scrollRoot }: Props) {
 
   return (
     <div
-      className="pt-frame-b flex sticky top-0 z-20"
+      className="pt-frame-b flex sticky top-0 z-20 pt-tabbar"
       style={{ background: 'rgba(10,10,12,0.92)', backdropFilter: 'blur(8px)' }}
     >
       {tabs.map(t => (
@@ -78,8 +78,9 @@ export default function ScrollSpyTabs({ tabs, cta, scrollRoot }: Props) {
           {t.label}
         </button>
       ))}
-      {/* spacer pushes the primary CTA to the right edge of the bar */}
-      <div style={{ flex: '1 1 auto' }} />
+      {/* spacer pushes the primary CTA to the right edge of the bar (desktop);
+          hidden on mobile where the bar scrolls horizontally instead */}
+      <div className="pt-tabbar-spacer" style={{ flex: '1 1 auto' }} />
       {cta && (
         <a
           href={cta.href}
