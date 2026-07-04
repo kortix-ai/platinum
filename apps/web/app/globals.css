@@ -398,7 +398,15 @@ body:has(.pt-light) { background: #ffffff; }
 .pt-light .input.input-error { border-color: #dc2626; }
 .pt-light .input.input-error:focus { outline-color: #dc2626; }
 .pt-light select.input {
+  /* `.pt-light .input { background:#fff }` is the `background` SHORTHAND, which
+   * resets background-repeat→repeat and background-position→0 0 at specificity
+   * (0,2,0) — higher than the base `select.input` caret rule (0,1,1). That made
+   * the caret TILE across the field in light mode. Re-assert the whole caret
+   * background here (0,2,1) so it wins over the shorthand. */
   background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2352525b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><polyline points='6 9 12 15 18 9'/></svg>");
+  background-repeat: no-repeat;
+  background-position: right .65rem center;
+  background-size: 12px;
 }
 .pt-light .label { color: #52525b; }
 
