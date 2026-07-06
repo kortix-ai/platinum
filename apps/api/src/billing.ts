@@ -181,7 +181,7 @@ export async function emitStorageRow(orgId: string, sandboxId: string, userId: s
 async function sampleUptime(): Promise<void> {
   // cpu+ram are billed for RUNNING sandboxes only. Storage (disk_gb) is billed
   // only when flags.bill_storage is on, and then for STOPPED sandboxes too —
-  // their rootfs.ext4 still occupies host NVMe (Daytona "standby" storage).
+  // their rootfs.ext4 still occupies host NVMe (standby storage).
   // Flag OFF == prior behavior exactly: running sandboxes, cpu+ram only.
   const billStorage = cfgBool(K.BILL_STORAGE);
   const rows = await db.execute(sql`

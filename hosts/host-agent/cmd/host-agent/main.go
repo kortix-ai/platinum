@@ -1475,7 +1475,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// Tar+zstd the sandbox's vms/<id>/ dir → archive/<id>.tar.zst, then
 		// upload to S3 (if configured) so cross-host restore works, then
 		// remove the local hot dir AND the local archive copy. Sandbox must
-		// already be stopped (no live CH). Daytona-style: archive is the
+		// already be stopped (no live CH). Archive is the
 		// "source of truth in object storage" tier.
 		var p struct {
 			SandboxID string `json:"sandboxId"`
@@ -1930,7 +1930,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// cpu/ram/disk. Unlike sandbox.start (which --restores the stop-snap and
 		// is therefore frozen at the old vCPU/RAM topology), this boots a fresh CH
 		// from the per-sandbox overlay — the user's DISK is preserved, in-memory
-		// state is not (Daytona semantics: resize = restart). startVM skips the
+		// state is not (resize = restart). startVM skips the
 		// reflink clone because rootfsPath == the overlay. The stale stop-snap
 		// (old topology) is discarded so a later /stop re-snaps cleanly.
 		var p struct {
@@ -2106,7 +2106,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// Build a template from an UPLOADED build context (a .tar.gz in S3,
 		// staged by the CP's /v1/templates/from-build). Download it, then build
 		// exactly like from-spec (podman build + template-from-docker.sh). This
-		// is the "do what Daytona does" path: the caller ships a Dockerfile +
+		// is the build-from-Dockerfile path: the caller ships a Dockerfile +
 		// files (incl. large baked binaries) we can't express as inline steps.
 		var p struct {
 			TemplateID   string `json:"templateId"`
@@ -2445,7 +2445,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 			return "", fmt.Errorf("clone rootfs: %w: %s", err, out)
 		}
 	}
-	// Grow the cloned rootfs to the requested disk_gb (Daytona-style: your root
+	// Grow the cloned rootfs to the requested disk_gb (your root
 	// IS the disk you asked for — fixes the 240 MB-root surprise). Offline,
 	// host-side, before boot: truncate the backing file up, then resize2fs to
 	// fill it; the guest boots seeing a disk_gb root. Never shrinks (skip if

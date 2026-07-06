@@ -770,7 +770,7 @@ async function cycle(): Promise<void> {
     }
   }
 
-  // 3.5) Auto-lifecycle enforcement (Daytona parity).
+  // 3.5) Auto-lifecycle enforcement.
   //   auto_stop_minutes:   running, no activity for N min  →  queue sandbox.stop
   //   auto_archive_days:   stopped for N days              →  queue sandbox.archive
   //   auto_delete_days:    archived for N days             →  set deleted_at
@@ -1016,7 +1016,7 @@ async function cycle(): Promise<void> {
     }
   }
 
-  // 3.6) Continuous backup of running sandboxes (Daytona-equivalent).
+  // 3.6) Continuous backup of running sandboxes.
   //
   // Scan running sandboxes whose backup_interval_min > 0 and whose
   // last_backup_at is older than the interval. Mark backup_state=pending

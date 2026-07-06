@@ -331,7 +331,7 @@ async function fileSha256(path: string): Promise<string | null> {
 // Build internals — `buildLogs` (redacted build output) and `buildSpec` (the
 // recipe) — are sensitive. Return them ONLY to the owning org or a super-admin,
 // so a global (vendor-owned) template can't leak its build details to other
-// tenants. Mirrors Daytona's strictly per-org build-log scoping.
+// tenants. Strictly per-org build-log scoping.
 const ownsTemplate = (auth: AuthCtx, tpl: { orgId: string | null }) =>
   auth.role === 'admin' || (tpl.orgId != null && tpl.orgId === auth.orgId);
 
@@ -602,7 +602,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }, 202);
   })
 
-  // POST /v1/templates/from-spec — declarative build, Daytona / E2B parity.
+  // POST /v1/templates/from-spec — declarative build, E2B parity.
   //
   // Body:
   //   {
@@ -692,7 +692,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // 100s of MB — too big to push through the API gateway (CDN body caps).
   // So the caller uploads the tar DIRECTLY to object storage via a presigned
   // PUT (no gateway in the path, no size cap), then calls /from-build with the
-  // returned key. Same pattern large-artifact builders (incl. Daytona) use.
+  // returned key. Same pattern large-artifact builders use.
   .post('/from-build/presign', async (c) => {
     const bucket = process.env.PT_S3_BUCKET, endpoint = process.env.PT_S3_ENDPOINT;
     const access = process.env.PT_S3_ACCESS_KEY, secret = process.env.PT_S3_SECRET_KEY;
@@ -712,8 +712,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // POST /v1/templates/from-build — phase 2. The context tar is already in S3
   // (uploaded via the presigned URL above); we just register the template +
   // enqueue the host build (download from S3 → podman build → bake microVM via
-  // template-from-docker.sh, same path as from-spec). Exactly Daytona's
-  // Image.fromDockerfile() server-side build, for layered images we can't
+  // template-from-docker.sh, same path as from-spec). A server-side
+  // Dockerfile build, for layered images we can't
   // express as inline from-spec steps (large baked binaries).
   .post('/from-build', async (c) => {
     const auth = c.get('auth');
@@ -976,7 +976,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // collision check (pickBuildHost) matches every row, deprecated included —
     // so without this a deleted template's name stayed reserved forever and you
     // could never rebuild it under the same name (which content-addressed
-    // rebuilds, CI, and cache-misses all do). Daytona lets you recreate a
+    // rebuilds, CI, and cache-misses all do). Recreating a
     // deleted snapshot; so must we. Mangle the stored name to keep the row
     // (and its templateId) intact for audit while releasing the original name.
     const freedName = `${tpl.name}__deleted_${id.slice(4, 12)}`;

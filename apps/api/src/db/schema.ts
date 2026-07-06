@@ -236,7 +236,7 @@ export const templates = pgTable('templates', {
 // /v1/sandboxes/:id/sessions endpoint set; no consumer in dashboard, SDK,
 // or CLI. See research/decomposition/02-essential-vs-accidental.md.)
 
-// Outbound webhooks per org — same shape Daytona / E2B publish. Events fire on
+// Outbound webhooks per org — same shape E2B publishes. Events fire on
 // every sandbox state transition + template/volume lifecycle. HMAC-SHA256 over
 // the JSON body with `secret`, header `x-pt-signature: sha256=<hex>`.
 export const webhooks = pgTable('webhooks', {
@@ -293,7 +293,7 @@ export const tokenRevocations = pgTable('token_revocations', {
 
 export const sandboxes = pgTable('sandboxes', {
   id: text('id').primaryKey(),
-  // Optional human-friendly label (Daytona-style "Name"). Null when the caller
+  // Optional human-friendly label. Null when the caller
   // didn't supply one — the dashboard then falls back to showing the id. Unique
   // per-org among non-deleted rows (see nameUniq below): a name is reusable once
   // the sandbox holding it is destroyed. Renameable via PATCH /v1/sandboxes/:id.
@@ -313,10 +313,10 @@ export const sandboxes = pgTable('sandboxes', {
   // moves require an explicit /restore-from-backup (which re-schedules).
   // Lets the dashboard + scheduler reason about region without joining hosts.
   region: text('region'),
-  // Lifecycle type — Daytona-style shorthand.
+  // Lifecycle type — shorthand.
   //   'persistent' (default): user explicitly wants this kept around,
   //                            all auto* = 0 unless they override.
-  //   'ephemeral': Daytona Cloud defaults — autoStopMinutes=15,
+  //   'ephemeral': ephemeral defaults — autoStopMinutes=15,
   //                autoArchiveDays=7, autoDeleteDays=30, unless overridden.
   // The actual lifecycle is enforced by the auto* columns + the reconciler;
   // this column is the semantic intent so the dashboard can render a clear
@@ -337,7 +337,7 @@ export const sandboxes = pgTable('sandboxes', {
   exposedPorts: jsonb('exposed_ports').$type<number[]>().default([]),
   metadata: jsonb('metadata').$type<Record<string, unknown>>().default({}),
   errorMessage: text('error_message'),
-  // Auto-lifecycle (Daytona-style cost model). 0 = disabled, -1 = "never".
+  // Auto-lifecycle (cost model). 0 = disabled, -1 = "never".
   autoStopMinutes:   integer('auto_stop_minutes').default(0),   // idle → stopped
   autoArchiveDays:   integer('auto_archive_days').default(0),   // stopped → archived
   autoDeleteDays:    integer('auto_delete_days').default(0),    // archived → deleted
@@ -357,7 +357,7 @@ export const sandboxes = pgTable('sandboxes', {
   archiveS3Key:      text('archive_s3_key'),
   archiveS3Etag:     text('archive_s3_etag'),
   archivedSizeBytes: bigint('archived_size_bytes', { mode: 'number' }),
-  // Continuous backup of *running* sandboxes (Daytona-equivalent). The cron
+  // Continuous backup of *running* sandboxes. The cron
   // every 60s queues sandbox.backup for STARTED rows whose lastBackupAt is
   // older than the configured interval. backupState is orthogonal to the
   // lifecycle state so we can show "running, backup in progress" without
@@ -426,7 +426,7 @@ export const sandboxes = pgTable('sandboxes', {
   // One live VM per (host, vsock_cid): the cid-collision guard.
   hostVsockCidUniq: uniqueIndex('sandboxes_host_vsock_cid_uniq').on(t.hostId, t.vsockCid).where(sql`${t.deletedAt} is null and ${t.vsockCid} is not null`),
   // One live name per org. Partial (deleted_at is null) so a name frees up when
-  // its sandbox is destroyed — matches Daytona's "reusable once destroyed".
+  // its sandbox is destroyed — reusable once destroyed.
   // NULL names are unconstrained (many sandboxes can be nameless).
   orgNameUniq: uniqueIndex('sandboxes_org_name_uniq').on(t.orgId, t.name).where(sql`${t.deletedAt} is null and ${t.name} is not null`),
 }));

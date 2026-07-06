@@ -1,4 +1,4 @@
-// Declarative template builder — E2B Template() / Daytona Image() parity.
+// Declarative template builder — E2B Template() parity.
 //
 //   import { Template, Platinum } from "@platinum/sdk";
 //

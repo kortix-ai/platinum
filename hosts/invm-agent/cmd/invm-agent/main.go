@@ -367,7 +367,7 @@ func doExec(args []string, timeoutMs int) resp {
 func doPrepSnapshot(r req) resp {
 	// 0. Optional secret/state scrub before the memory image is taken. Caller
 	//    decides what to wipe — keeping this opt-in keeps the default behaviour
-	//    fork-faithful (E2B / Daytona semantic) while making it trivial for a
+	//    fork-faithful (E2B semantic) while making it trivial for a
 	//    caller that knows it's about to publish a template to nuke secrets.
 	if r.ClearTmp {
 		// Strip /tmp and /var/tmp contents but keep the dirs. ENOENT is fine

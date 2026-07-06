@@ -369,7 +369,7 @@ export async function proxySandboxRequest(req: Request): Promise<Response> {
   // also handles auto-resume on inbound HTTP. We just route.
 
   // Touch last_activity_at so the reconciler's auto-stop timer resets on
-  // preview-URL HTTP traffic. Matches Daytona's contract that proxied
+  // preview-URL HTTP traffic. By design, proxied
   // requests count as activity (Modal doesn't, and Modal users complain).
   // Debounced (see touchActivity) so a busy preview doesn't hammer the hot
   // sandboxes table — fire-and-forget, never blocks the proxy hot path.

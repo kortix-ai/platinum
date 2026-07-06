@@ -31,7 +31,7 @@ const PROTOCOL_VERSION = '2025-03-26';   // current MCP spec
 // `content` (array of text blocks). We translate every call to our /v1 REST API.
 const TOOLS: Record<string, { description: string; inputSchema: any; handler: (args: any) => Promise<any> }> = {
   sandbox_create: {
-    description: "Create a new sandbox. Daytona/E2B-style. Returns its id; the sandbox is usually 'running' within ~30 ms via the warm pool.",
+    description: "Create a new sandbox. E2B-style. Returns its id; the sandbox is usually 'running' within ~30 ms via the warm pool.",
     inputSchema: {
       type: 'object',
       properties: {

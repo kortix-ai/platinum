@@ -409,7 +409,7 @@ export class Sandbox {
   async sh(script: string, opts?: { timeoutMs?: number }): Promise<ExecResult> {
     return this.exec(['sh', '-c', script], opts);
   }
-  /** POST /v1/sandboxes/:id/run-code — Daytona-style code runner. */
+  /** POST /v1/sandboxes/:id/run-code — run a snippet in a given language. */
   async runCode(code: string, opts?: { lang?: ExecLang; timeoutMs?: number }): Promise<{ stdout: string; stderr: string; exit_code: number }> {
     return this.client.request('POST', `/v1/sandboxes/${this.id}/run-code`,
       { code, lang: opts?.lang ?? 'python', timeout_ms: opts?.timeoutMs ?? 30_000 });
@@ -482,6 +482,6 @@ export class Sandbox {
 function sleep(ms: number) { return new Promise((r) => setTimeout(r, ms)); }
 function safeParse(s: string) { try { return JSON.parse(s); } catch { return undefined; } }
 
-// Declarative image / template builder (E2B Template / Daytona Image parity).
+// Declarative image / template builder (E2B Template parity).
 export { Template } from './template';
 export type { BuildStep, BuildOpts, BuildResult } from './template';

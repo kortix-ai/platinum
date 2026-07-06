@@ -1071,7 +1071,7 @@ func setGuestMAC(sandboxID, mac string) {
 // exponential backoff and ZERO ACKs from the guest; rx_bytes is frozen for the
 // whole window. Cold-boot VMs never stall (the device inits clean); every
 // warm-pool spare is a restore and stalls ~20-30% of clones — which is exactly
-// the 70-96s "spawn error" users hit, and why container providers (Daytona),
+// the 70-96s "spawn error" users hit, and why container providers,
 // having no virtio-net, never do. A guest-side link/PCI reset only helps briefly
 // because the broken state lives in the device model (host side).
 //

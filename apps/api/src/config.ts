@@ -61,7 +61,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // host, so spawns restore-clone on-demand from it in ~0.1-1s — "snapshot AS
   // template"). Default 0 because idle spares run opencode with no valid endpoint,
   // which hot-loops the CPU and saturates hosts; on-demand restore makes spawns
-  // behave like Daytona (opencode boots with a real endpoint → calm). Raise above
+  // start clean (opencode boots with a real endpoint → calm). Raise above
   // 0 only if you want pre-warmed spares back (and have fixed the idle-CPU cost).
   'warmpool.spare_multiplier': { type: 'number', default: 0, min: 0, max: 8, category: 'overcommit', description: 'Warm-pool idle-spare target multiplier. 0 = no running spares (on-demand restore from the snapshot template). >0 = floor(cfg.size × this) pre-warmed spares.' },
   // On-demand restore_clone is FAST (~1.7s) but DISABLED by default: CH v52's
@@ -85,10 +85,10 @@ export const REGISTRY: Record<string, CfgDef> = {
   // Storage metering. OFF by default: turning it on starts billing every
   // sandbox's disk (disk_gb) per GiB-hour at pricing.storage_gb_hour_micros —
   // for RUNNING sandboxes (on top of cpu+ram) AND STOPPED ones (disk-only, no
-  // compute), matching Daytona's running+standby storage model. Until it's
+  // compute), matching a running+standby storage model. Until it's
   // flipped on, billing is cpu+ram only (the prior behavior), so this ships
   // with zero invoice impact and you enable it deliberately.
-  'flags.bill_storage': { type: 'boolean', default: false, category: 'flags', description: 'Meter sandbox disk (disk_gb) per GiB-hour for running AND stopped sandboxes. OFF = cpu+ram only (legacy). Flip on to charge for persisted disk like Daytona standby storage.' },
+  'flags.bill_storage': { type: 'boolean', default: false, category: 'flags', description: 'Meter sandbox disk (disk_gb) per GiB-hour for running AND stopped sandboxes. OFF = cpu+ram only (legacy). Flip on to charge for persisted disk, standby storage included.' },
   // ── per-org capacity limits (tiers). Defaults equal the legacy env caps, so
   // an empty override map == current behavior. `org_overrides` is the tiers
   // mechanism: a JSON map {"<orgId>":{"sandboxes":N,"inflight":M}} — an org

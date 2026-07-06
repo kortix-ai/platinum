@@ -1207,7 +1207,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // still running) — its result lives on a separate orthogonal column set
     // (backupState / lastBackupAt / backupS3*) so the lifecycle isn't
     // disturbed. Reconciler / cron uses backupState to decide what to do
-    // next. Mirrors Daytona's `BackupState` enum.
+    // next.
     // sandbox.snapshot completion: INSERT the snapshots row here, in the
     // complete handler, so the API timeout path can't lose the result.
     // The /snapshot POST handler waits up to 60-180 s for done, but kortix

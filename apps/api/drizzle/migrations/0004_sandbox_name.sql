@@ -1,4 +1,4 @@
--- Optional per-sandbox display name (Daytona-style "Name"). Nullable; the
+-- Optional per-sandbox display name. Nullable; the
 -- dashboard falls back to the id when absent.
 ALTER TABLE "sandboxes" ADD COLUMN IF NOT EXISTS "name" text;--> statement-breakpoint
 -- One live name per org. Partial (deleted_at IS NULL) so a name frees up once

@@ -1064,7 +1064,7 @@ app.get('/', (c) => c.json({
 // route table. Written to apps/api/openapi.json at DEPLOY (the boot writer below)
 // and served as that static file — NOT computed per request. Falls back to a live
 // gen only if the file isn't present yet (first request before the boot write). Users can
-// generate clients with openapi-generator, Postman, etc. (Same URL as Daytona.)
+// generate clients with openapi-generator, Postman, etc.
 const OPENAPI_PATH = import.meta.dir + '/../openapi.json';
 app.get('/openapi.json', async (c) => {
   const f = Bun.file(OPENAPI_PATH);

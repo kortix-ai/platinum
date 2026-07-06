@@ -8,7 +8,7 @@ package main
 // e2fsck'd, and the result is chunk-uploaded as the new template. CAS
 // HEAD-before-PUT means only the changed chunks ship. The source is never mutated.
 //
-// Scope: Platinum-specific (it owns the host filesystem + CAS); Daytona has no
+// Scope: Platinum-specific (it owns the host filesystem + CAS); container providers have no
 // rootfs handle and keeps doing a full rebuild. COLD templates are fully covered.
 // STATEFUL templates ALSO need their warm snapshot dropped + re-captured (the
 // frozen memory dump still runs the OLD files); the CP drives that via

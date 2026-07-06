@@ -1,5 +1,5 @@
 // Fence for in-place resize (2026-06-03). Resize cold-boots a stopped sandbox
-// at a new cpu/ram/disk from its PRESERVED overlay (Daytona: resize=restart).
+// at a new cpu/ram/disk from its PRESERVED overlay (resize = restart).
 // These are source guards on the invariants that, if broken, cause real harm:
 //  - capacity MUST be reserved for the new size (else resize overcommits the host)
 //  - resize MUST require a stopped sandbox (resume snapshot is frozen at old topology)

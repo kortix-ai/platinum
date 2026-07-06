@@ -80,7 +80,7 @@ export function deriveAgentReady(sbx: any): boolean | null {
 const withPublicRegion = <T extends { region?: string | null }>(s: T): T & { datacenter: string | null; agent_ready: boolean | null } =>
   ({ ...s, region: publicRegionForDatacenter(s.region ?? null) as any, datacenter: (s.region ?? null) as string | null, agent_ready: deriveAgentReady(s as any) });
 
-// Optional human-friendly sandbox label (Daytona-style "Name"). Letters,
+// Optional human-friendly sandbox label. Letters,
 // numbers, spaces, dots, underscores and hyphens; must start alphanumeric.
 // Unique per-org among non-deleted sandboxes (enforced by the partial unique
 // index sandboxes_org_name_uniq + a pre-check that returns a clean 409).
@@ -133,7 +133,7 @@ const CreateBody = z.object({
   volume_ids: z.array(z.string()).default([]),
   ssh_keys: z.array(z.string()).default([]), // OpenSSH public keys, one per line
   // Auto-lifecycle. 0 = disabled. If the caller doesn't set these AND picks
-  // type='ephemeral', the transform below fills in Daytona Cloud defaults
+  // type='ephemeral', the transform below fills in the ephemeral defaults
   // (15 / 7 / 30). Explicit caller values always win.
   auto_stop_minutes:  z.number().int().min(0).max(43200).optional(),
   auto_archive_days:  z.number().int().min(0).max(365).optional(),
@@ -145,7 +145,7 @@ const CreateBody = z.object({
   // the datacenters in that region and places on any with capacity (fallback),
   // so callers never pin a single datacenter. Legacy raw DC codes still accepted.
   region:             z.string().min(1).max(64).optional(),
-  // Lifecycle type (Daytona-style shorthand). Default 'persistent' so omitting
+  // Lifecycle type (shorthand). Default 'persistent' so omitting
   // the field preserves the back-compat "stays running forever" behaviour
   // existing SDK callers depend on.
   //   persistent → auto* default to 0 (never auto-stop)
@@ -209,7 +209,7 @@ const CreateBody = z.object({
 });
 
 // `cmd` accepts either a string ("echo hi && ls") — which we wrap in
-// sh -c — or an array (["echo","hi"]) for direct execve. Daytona/E2B both
+// sh -c — or an array (["echo","hi"]) for direct execve. Common SDKs both
 // accept either; rejecting one form was a DX paper cut.
 const ExecBody = z.object({
   cmd: z.union([z.string().min(1), z.array(z.string()).min(1)]).transform(
@@ -1387,7 +1387,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ ok: true });
   })
   // GET /:id/files/find?path=&pattern=&max=  — find filenames matching a glob.
-  // Equivalent to Daytona's toolbox /files/search. Shell-wraps `find`; the
+  // Search files under a path. Shell-wraps `find`; the
   // pattern is whatever `find -name` accepts.
   .get('/:id/files/find', async (c) => {
     const sbx = await loadRunning(c);
@@ -1403,7 +1403,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   // GET /:id/files/grep?path=&pattern=&max=  — recursive grep across files.
-  // Daytona's /files/find (their grep variant). Returns one line per match
+  // A grep-over-files variant. Returns one line per match
   // with file:line:content.
   .get('/:id/files/grep', async (c) => {
     const sbx = await loadRunning(c);
@@ -1420,7 +1420,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   // POST /:id/files/replace  { path, find, replace, glob? }  — sed -i across files.
-  // Matches Daytona's /files/replace. `find`/`replace` are passed verbatim as
+  // In-place find/replace across files. `find`/`replace` are passed verbatim as
   // ERE patterns to `sed -E`. `glob` (default "*") restricts which files.
   .post('/:id/files/replace', async (c) => {
     const sbx = await loadRunning(c);
@@ -1664,7 +1664,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
   // Note: unarchive is implicit on POST /:id/start when state=archived (below).
 
-  // ── continuous backup of *running* sandboxes (Daytona-equivalent) ──
+  // ── continuous backup of *running* sandboxes ──
   // Unlike archive (which freezes a stopped sandbox to cold storage), backup
   // runs while the sandbox keeps serving requests. CH pause window is tens
   // of ms; the heavy work — tar + S3 upload — happens after the resume.
@@ -1918,8 +1918,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // cold-boot it at the new size. This is deliberately a SEPARATE path from
   // /start (which --restores the stop-snap and is frozen at the old topology):
   // resize discards that snapshot and boots a fresh CH from the preserved
-  // overlay, so the DISK survives but in-memory state does not (Daytona
-  // semantics: resize = restart). Capacity for the new size is reserved here
+  // overlay, so the DISK survives but in-memory state does not (resize
+  // = restart). Capacity for the new size is reserved here
   // fail-closed; the old reservation was released by /stop. disk_gb can only
   // grow (offline resize2fs never shrinks). Sandbox must be stopped — we 409
   // a running one rather than silently rebooting it under the user.
@@ -2022,7 +2022,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Optional secret scrub flags. Default: preserve everything (fork-faithful).
     // Pass {scrub_env: [...], clear_tmp: true, clear_ssh_keys: true} to wipe
     // before the memory image is taken — useful when publishing a snapshot as
-    // a shared template. Same semantics as Daytona/E2B's prepare-snapshot
+    // a shared template. Same semantics as E2B's prepare-snapshot
     // hook; see SECURITY.md §"Fork & snapshot secret behaviour".
     const body = await c.req.json().catch(() => ({})) as {
       scrub_env?: string[]; clear_tmp?: boolean; clear_ssh_keys?: boolean;
@@ -2340,7 +2340,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({
       code: z.string().min(1).max(1024 * 1024), // up to 1 MiB inline
       // `lang` is optional — if omitted, we use whatever the sandbox was
-      // created with (Daytona parity). Default fallback is python.
+      // created with. Default fallback is python.
       // `language` is accepted as an alias: it's the name most callers guess
       // first, and an unknown key silently fell through to python — a bash
       // payload then "ran" through python3 -c with a confusing SyntaxError.
@@ -2390,7 +2390,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }, 502);
     }
     const duration_ms = Date.now() - t0;
-    // Bump last_activity_at — feeds the autostop reaper. Daytona's autostop
+    // Bump last_activity_at — feeds the autostop reaper. Our autostop
     // ignores background traffic; we count any user-driven exec / run-code.
     db.execute(sqlExpr`UPDATE ${sandboxes} SET last_activity_at = NOW() WHERE id = ${id}`).catch(() => {});
     fireForget('audit', audit(auth, 'sandbox.run_code', id, c));

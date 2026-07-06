@@ -126,7 +126,7 @@ func maybeChunkUpload(ctx context.Context, templateID, rootfsPath string) map[st
 // sizeFlags builds the --size-mb (+ optional --max-size-mb) args for
 // template-from-docker.sh. sizeMb<=0 → "auto": the script sizes the rootfs
 // from the actual built image instead of a number the caller had to guess
-// (Daytona-style). maxSizeMb>0 passes the per-org cap, which the script
+// (auto-sized). maxSizeMb>0 passes the per-org cap, which the script
 // enforces against the size it ACTUALLY needs (so an auto-sized build still
 // can't blow the cap, and the error names image-size vs cap).
 func sizeFlags(sizeMb, maxSizeMb int) []string {
@@ -340,7 +340,7 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 // buildTemplateFromContext downloads an UPLOADED build context (.tar.gz) from S3,
 // extracts it, runs `podman build -f <dockerfile> <ctx>`, then hands the local
 // image to template-from-docker.sh (--skip-pull) — same bake path as from-spec.
-// This is the "do what Daytona does" path: the caller (e.g. Kortix) ships a
+// This is the build-from-Dockerfile path: the caller (e.g. Kortix) ships a
 // Dockerfile + files (incl. large baked binaries) we can't express as inline
 // steps. Build output is redacted + tail-trimmed like the other build fns.
 func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Key, dockerfile, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {

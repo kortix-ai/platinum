@@ -1,4 +1,4 @@
-// Webhook subscriptions per org. Matches the Daytona / E2B shape:
+// Webhook subscriptions per org. Matches the E2B shape:
 //   POST /v1/webhooks            { url, secret, events }
 //   GET  /v1/webhooks            (org-scoped)
 //   DELETE /v1/webhooks/:id
