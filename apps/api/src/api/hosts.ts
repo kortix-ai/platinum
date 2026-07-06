@@ -1164,13 +1164,19 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     if (body.sandboxStateUpdate?.state === 'failed-start') {
       const { recordHostEvent } = await import('../hostEvents');
+      // Stash the template id so the health-drain can tell a HOST defect
+      // (cold-boots failing across MANY distinct templates → drain) from a
+      // single bad image (failures all on one template → don't drain).
+      const [fs] = origCmd?.sandboxId
+        ? await db.select({ templateId: sandboxes.templateId }).from(sandboxes).where(eq(sandboxes.id, origCmd.sandboxId)).limit(1)
+        : [undefined as any];
       recordHostEvent({
         hostId,
         sandboxId: body.sandboxStateUpdate.sandboxId,
         kind: 'failed_start',
         severity: 'error',
         message: body.sandboxStateUpdate.errorMessage ?? 'sandbox failed to start (no detail)',
-        context: { op: origCmd?.op, commandId: origCmd?.id },
+        context: { op: origCmd?.op, commandId: origCmd?.id, templateId: fs?.templateId ?? null, errorMessage: body.sandboxStateUpdate.errorMessage },
       });
     }
 

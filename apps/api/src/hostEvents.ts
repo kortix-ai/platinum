@@ -37,7 +37,10 @@ export type HostEventKind =
   | 'vm_disk_freed'           // self-heal RPC ran inside the guest and freed N bytes
   | 'volume_stranded'         // attached sandbox moved hosts; v1 volume is host-local → detached
   | 'proxy_unreachable'       // CP cannot reach host's vsock-rpc proxy (:18048) → host excluded from scheduling
-  | 'proxy_reachable';        // CP->host:18048 reachable again → host returns to scheduling
+  | 'proxy_reachable'         // CP->host:18048 reachable again → host returns to scheduling
+  | 'boot_retry'              // cold-boot failed-start (in-VM agent never came up) → retrying on a different host
+  | 'boot_failed_terminal'    // exhausted PT_BOOT_MAX_ATTEMPTS cold-boot retries → terminal failed-start
+  | 'boot_health_drain';      // host auto-drained: cold-boot failures spanned N distinct templates (host defect, not one bad image)
 
 export type HostEventSeverity = 'info' | 'warn' | 'error';
 

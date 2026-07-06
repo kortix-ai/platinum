@@ -29,7 +29,7 @@
 
 import { db } from './db/client';
 import { sandboxes, hostCommands, volumes, hosts, auditEvents } from './db/schema';
-import { sql, eq } from 'drizzle-orm';
+import { sql, eq, and } from 'drizzle-orm';
 import { pingInvm, hasInFlightExec, type PingResult } from './invmAgent';
 import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
 import { releaseCapacity } from './scheduler';
@@ -190,6 +190,14 @@ async function cycle(): Promise<void> {
   // mark terminal failed-start. Otherwise the sandbox would sit at
   // 'restoring' forever after one host-side failure (e.g. kernel missing).
   await reconcileRestoringFailures();
+  // (c.2) NEVER-502 GUARD: cold-boot sandboxes that failed-start because the
+  // in-VM agent never came up (vsock never bound / guest boot flaked) get
+  // RE-DRIVEN onto a DIFFERENT host up to PT_BOOT_MAX_ATTEMPTS. So an
+  // intermittent boot failure (or a whole bad host) is masked by a retry that
+  // succeeds elsewhere; only after exhausting hosts does the row go terminal —
+  // never an infinite 'provisioning'/502. Cause-independent: it doesn't matter
+  // WHY the boot flaked, the session recovers or fails fast + clearly.
+  await reconcileFailedColdBoots();
   // (d) Sandboxes stranded in a transitional state (stopping/starting/
   // resuming) because a lifecycle command was lost — host-agent crash/restart
   // or a duplicate unit stealing it from the queue. The command reconciler
@@ -1047,6 +1055,53 @@ async function cycle(): Promise<void> {
     }
   }
 
+  // 3.8b) BOOT-HEALTH auto-drain (host-defect detector). The allow-list above
+  // deliberately ignores failed_start because ONE bad image/template must not
+  // drain a whole host. But a HOST defect — a bad host kernel, a vsock/KVM
+  // regression, dead virtiofsd — makes cold-boots fail across EVERY template.
+  // The tell-apart signal is DIVERSITY: count failed_start events whose
+  // context.templateId is DISTINCT. When cold-boots fail across
+  // >= PT_HOST_BOOT_DRAIN_TEMPLATES (default 3) different templates in 10 min,
+  // that's the host, not a workload — drain it so the never-502 retry re-homes
+  // sessions onto a healthy host instead of the fleet grinding on the bad one.
+  // This is exactly the node-2/6.8.0-134 kernel-drift class: 45 failed_start
+  // across many kortix-default/ppwarm gens while node-1 was healthy.
+  const bootDrainTpls = parseInt(process.env.PT_HOST_BOOT_DRAIN_TEMPLATES ?? '3');
+  if (bootDrainTpls > 0) {
+    const bootDrained = await db.execute(sql`
+      WITH bad AS (
+        SELECT host_id,
+               count(DISTINCT (context->>'templateId')) AS tpls,
+               count(*) AS n
+          FROM host_events
+         WHERE kind = 'failed_start'
+           AND severity = 'error'
+           AND context->>'templateId' IS NOT NULL
+           AND ts > NOW() - INTERVAL '10 minutes'
+         GROUP BY host_id
+        HAVING count(DISTINCT (context->>'templateId')) >= ${bootDrainTpls}
+      )
+      UPDATE hosts h SET state = 'draining'
+        FROM bad
+       WHERE h.id = bad.host_id
+         AND h.state = 'ready'
+      RETURNING h.id, bad.tpls, bad.n
+    `);
+    if ((bootDrained as any[]).length) {
+      const { recordHostEvent } = await import('./hostEvents');
+      for (const r of (bootDrained as any[])) {
+        console.warn(`[reconciler] BOOT-HEALTH drain: host ${r.id} — ${r.n} cold-boot failures across ${r.tpls} distinct templates in 10 min → draining (host defect, not one bad image)`);
+        recordHostEvent({
+          hostId: r.id,
+          kind: 'boot_health_drain',
+          severity: 'error',
+          message: `auto-drained: ${r.n} cold-boot failures across ${r.tpls} distinct templates in 10 min (threshold=${bootDrainTpls} templates)`,
+          context: { autoDrain: true, distinctTemplates: Number(r.tpls), failedStarts: Number(r.n), threshold: bootDrainTpls },
+        });
+      }
+    }
+  }
+
   // 3.6) Continuous backup of running sandboxes.
   //
   // Scan running sandboxes whose backup_interval_min > 0 and whose
@@ -1542,6 +1597,144 @@ async function reconcileRestoringFailures(): Promise<void> {
       severity: 'warn',
       message: `restore failed on ${prevHostId} (attempt ${failedHosts.length}/${maxAttempts}); retrying on ${sched.hostId}`,
       context: { prevHostId, failedHosts, attempt: failedHosts.length, maxAttempts, lastError },
+    });
+  }
+}
+
+// NEVER-502 GUARD — auto-retry cold-boot create failures on a DIFFERENT host.
+//
+// A sandbox goes failed-start when the in-VM agent never answers over vsock
+// within the boot timeout ("in-VM agent didn't respond within 30s"). That
+// failure is almost always the HOST (a bad kernel, a vsock/KVM regression, a
+// transient boot race) — NOT the sandbox: the identical template cold-boots
+// fine on a healthy host. Left alone the row sits terminal-failed and comp
+// polls it forever / the proxy 502s. This pass re-drives such a row onto a
+// host that hasn't already failed it, up to PT_BOOT_MAX_ATTEMPTS (default 3).
+// Each failed host is recorded in metadata.bootFailedHosts and excluded from
+// the reschedule. After the budget is spent the row is left terminal (deleted_at
+// set) with a clear error — fail-FAST, never an infinite provisioning.
+//
+// SAFETY — only retries genuine boot-liveness failures, never workload/data
+// failures:
+//   • ONLY cold-boot (op = sandbox.create). Restore/clone/fork have their own
+//     failover; resize/start revert to 'stopped' with intact disk.
+//   • ONLY when the error is the in-VM-agent boot timeout — a "template
+//     materialize failed" / "rootfs missing" / "vsock CID in use" error is not
+//     host-transient and retrying elsewhere just wastes a boot, so it stays
+//     terminal.
+//   • Never touches user-initiated deletes (deleted_at already set → excluded).
+// Idempotent: re-drives to 'provisioning' + enqueues one fresh create per cycle;
+// the per-sandbox latest-cmd JOIN means an in-flight retry is not re-picked.
+const BOOT_RETRYABLE_RE = /in-VM agent didn'?t respond|vsock.*(unreachable|no such file)|ch api\.sock never/i;
+async function reconcileFailedColdBoots(): Promise<void> {
+  const maxAttempts = parseInt(process.env.PT_BOOT_MAX_ATTEMPTS ?? '3');
+  if (maxAttempts <= 0) return;
+  // Only rows whose LATEST creating cmd was a plain cold-boot create (not
+  // restore/clone/fork) and is terminal, that are still failed-start and NOT
+  // yet user-deleted-for-good (we set deleted_at ourselves only on exhaustion,
+  // and we scan a bounded recent window so we never resurrect an old row).
+  const rows = await db.execute(sql`
+    WITH latest AS (
+      SELECT DISTINCT ON (sandbox_id) sandbox_id, op, status, error_message
+        FROM ${hostCommands}
+       WHERE sandbox_id IS NOT NULL
+         AND op IN ('sandbox.create','sandbox.restore_clone')
+       ORDER BY sandbox_id, created_at DESC
+    )
+    SELECT s.id, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.vsock_cid,
+           s.template_id, s.env_vars, s.metadata, s.error_message,
+           l.op AS cmd_op, l.error_message AS cmd_error
+      FROM ${sandboxes} s
+      JOIN latest l ON l.sandbox_id = s.id
+     WHERE s.state = 'failed-start'
+       AND s.deleted_at IS NULL
+       AND l.op = 'sandbox.create'
+       AND l.status IN ${TERMINAL_STATUS_SQL}
+       AND s.stopped_at > NOW() - INTERVAL '10 minutes'
+     LIMIT 50
+  `);
+  if (!(rows as any[]).length) return;
+
+  const { recordHostEvent } = await import('./hostEvents');
+  const { schedule } = await import('./scheduler');
+  const { templates: tpl } = await import('./db/schema');
+
+  for (const row of (rows as any[])) {
+    const lastError = row.error_message ?? row.cmd_error ?? '';
+    // Gate: only host-transient boot-liveness failures are retried elsewhere.
+    if (!BOOT_RETRYABLE_RE.test(String(lastError))) continue;
+
+    const md = (row.metadata ?? {}) as any;
+    const failedHosts: string[] = Array.isArray(md.bootFailedHosts) ? md.bootFailedHosts : [];
+    if (row.host_id && !failedHosts.includes(row.host_id)) failedHosts.push(row.host_id);
+    const mdPatch = JSON.stringify({ bootFailedHosts: failedHosts });
+
+    if (failedHosts.length >= maxAttempts) {
+      // Budget spent — leave terminal, but stamp deleted_at so it stops being
+      // rescanned and surfaces as a clean terminal failure (capacity was
+      // already released when the host set failed-start; releasing again is a
+      // no-op guarded by the row already being terminal).
+      await db.update(sandboxes).set({
+        errorMessage: `cold-boot exhausted ${failedHosts.length} host(s); last error: ${String(lastError).slice(0, 300)}`,
+        deletedAt: new Date(),
+        metadata: sql`COALESCE(metadata, '{}'::jsonb) || ${mdPatch}::jsonb`,
+      }).where(and(eq(sandboxes.id, row.id), eq(sandboxes.state, 'failed-start'))).catch(() => {});
+      recordHostEvent({
+        hostId: row.host_id ?? 'unknown', sandboxId: row.id,
+        kind: 'boot_failed_terminal', severity: 'error',
+        message: `cold-boot exhausted ${failedHosts.length} host(s)`,
+        context: { failedHosts, lastError: String(lastError).slice(0, 300) },
+      });
+      continue;
+    }
+
+    // Pick a host that hasn't already failed this boot.
+    const sched = await schedule({
+      cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      excludeHostIds: failedHosts,
+    });
+    if (!sched) continue; // no other host free this cycle — try again next cycle
+    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
+    if (!tplRow) continue;
+    const prevHostId = row.host_id;
+    try {
+      await db.transaction(async (tx) => {
+        // Flip state so a stale duplicate completion from the OLD host can't
+        // win against the retry (the state WHERE guards the update).
+        const moved = await tx.update(sandboxes).set({
+          state: 'provisioning',
+          hostId: sched.hostId,
+          vsockCid: sched.vsockCid,
+          internalIp: null,
+          errorMessage: null,
+          stoppedAt: null,
+          metadata: sql`COALESCE(metadata, '{}'::jsonb) || ${mdPatch}::jsonb`,
+        }).where(and(eq(sandboxes.id, row.id), eq(sandboxes.state, 'failed-start'))).returning({ id: sandboxes.id });
+        if (!moved.length) return; // someone else moved it — skip enqueue
+        await enqueueHostCommand({
+          hostId: sched.hostId,
+          sandboxId: row.id,
+          op: 'sandbox.create',
+          payload: {
+            sandboxId: row.id, cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+            vsockCid: sched.vsockCid,
+            kernelPath: (tplRow as any).kernelPath, rootfsPath: (tplRow as any).rootfsPath,
+            envVars: row.env_vars ?? {},
+            templateId: (tplRow as any).id,
+            manifestS3Key: (tplRow as any).manifestS3Key ?? undefined,
+            totalSizeBytes: (tplRow as any).totalSizeBytes ?? undefined,
+          },
+        }, tx);
+      });
+    } catch (e: any) {
+      console.warn(`[reconciler] boot-retry for ${row.id} failed: ${e?.message ?? e}`);
+      continue;
+    }
+    recordHostEvent({
+      hostId: sched.hostId, sandboxId: row.id,
+      kind: 'boot_retry', severity: 'warn',
+      message: `cold-boot failed on ${prevHostId} (attempt ${failedHosts.length}/${maxAttempts}); retrying on ${sched.hostId}`,
+      context: { prevHostId, failedHosts, attempt: failedHosts.length, maxAttempts, lastError: String(lastError).slice(0, 200) },
     });
   }
 }

@@ -230,6 +230,18 @@ systemctl mask snapd.service snapd.socket snapd.seeded.service 2>/dev/null || tr
 systemctl enable --now chrony >/dev/null 2>&1 || true
 ok "snapd masked; chrony enabled"
 
+# Pin the host kernel + stop unattended-upgrades from drifting it. A kernel
+# bump can regress the KVM/virtio-vsock path CH relies on → guest boots fail
+# "in-VM agent didn't respond" (observed 2026-07-06, host 6.8.0-134). Pin to
+# the kver the guest vmlinux is built from so host+guest KVM path stay matched.
+PIN_SCRIPT="$(dirname "$0")/pin-host-kernel.sh"
+if [ -x "$PIN_SCRIPT" ]; then
+  PIN_KVER="${PIN_KVER:-6.8.0-88-generic}" bash "$PIN_SCRIPT" 2>&1 | sed 's/^/  /' || warn "kernel pin script reported an issue (non-fatal — pin manually)"
+  ok "host kernel pinned (see above; reboot in a drain window if not already on the pinned kver)"
+else
+  warn "pin-host-kernel.sh not found alongside bootstrap — host kernel NOT pinned (unattended-upgrades may drift it)"
+fi
+
 log "9/10 nftables base (placeholder — CubeVS BPF takes over later)"
 cat > /etc/nftables.conf << 'EOF'
 #!/usr/sbin/nft -f
