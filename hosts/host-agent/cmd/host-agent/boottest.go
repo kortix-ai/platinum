@@ -1,0 +1,162 @@
+package main
+
+// Build-time boot-test gate.
+//
+// STRUCTURAL GUARANTEE that a template which builds but does NOT boot can never
+// be served to a user.
+//
+// THE HOLE THIS CLOSES: before this gate, a template was marked `ready` the
+// instant buildTemplateFrom{Image,Spec,Context} finished writing rootfs.ext4 to
+// disk. "built" ≠ "boots": the build path only stat()'d the rootfs file, it
+// never launched a VM from it. So a rootfs that mkfs'd fine but whose guest
+// can't bring up vsock (missing/mismatched kernel modules, a broken pt-init, a
+// truncated invm-agent, a corrupt fs that e2fsck-passes but kernel-panics at
+// init) would still be marked ready — and every spawn from it flips to
+// failed-start with "guest not ready after 30s". The user sees a template that
+// "works" in the dashboard but never starts. This gate makes ready mean bootable.
+//
+// HOW: after a build succeeds, spin a THROWAWAY VM from the just-built rootfs
+// using the EXACT boot path a real session uses (startVM → waitForGuestReady),
+// then tear it down (stopVM). PASS → the build result is returned normally and
+// the CP marks the template ready. FAIL → we return an error, so the CP marks
+// the template failed-build (NOT ready) and it is never handed to a spawn.
+//
+// TRANSIENT-CONTENTION SAFETY: a healthy template can miss the readiness
+// deadline once if the host is momentarily slammed (a build storm, a backup
+// zstd, a spawn burst) — that is the very contention class the ionice fix in
+// buildio.go targets, but we must not let a residual spike FALSE-FAIL a good
+// build and quarantine a template that is actually fine. So the boot test
+// RETRIES: up to bootTestAttempts full boot cycles, and only declares the
+// template broken if EVERY attempt fails to reach guest-ready. A genuinely
+// dead guest fails all attempts (its rootfs is broken regardless of load); an
+// alive-but-momentarily-starved guest passes on a later attempt. This mirrors
+// the retry rationale already baked into waitForGuestReady itself.
+//
+// COST: one reflink-clone (O(1) on reflink XFS) + one ~2-4s boot + teardown per
+// build, done once at build time, off the user's spawn path entirely. Reuses
+// the existing launch + readiness + teardown code — no parallel boot path to
+// drift from production.
+
+import (
+	"fmt"
+	"log"
+	"math/rand"
+	"path/filepath"
+	"time"
+)
+
+// bootTestAttempts is how many independent boot cycles a freshly-built template
+// gets to reach guest-ready before we declare it un-bootable. 3 (not 1) so a
+// single transient-contention starvation (the class buildio.go's ionice targets
+// but can't fully eliminate under an extreme storm) can't false-fail a healthy
+// build; a truly broken rootfs fails all 3 regardless of host load.
+const bootTestAttempts = 3
+
+// bootTestCPU / bootTestRamMb are the modest spec the canary boots with. The
+// boot test only exercises kernel + rootfs + pt-init + invm-agent vsock
+// bring-up — none of which scale with the spec — so a small VM is sufficient
+// and cheap. 2 vCPU / 2 GiB comfortably boots every template image we ship
+// (kortix, suna, base debian/ubuntu/alpine). diskGb=0 so startVM does NOT grow
+// the rootfs (no truncate+resize2fs) — we test the template's natural size.
+const (
+	bootTestCPU   = 2
+	bootTestRamMb = 2048
+)
+
+// canonicalKernelPath is where get-vmlinux.sh stages the guest kernel and where
+// every real spawn's kernelPath resolves to. The build command payload doesn't
+// carry a kernelPath, so the boot test uses this canonical location — the same
+// one main.go's self-test (line ~714) hard-codes.
+func canonicalKernelPath() string {
+	return filepath.Join(dataRoot, "templates", "_kernel", "vmlinux")
+}
+
+// bootTestTemplate boots a throwaway VM from a freshly-built template rootfs to
+// prove the guest actually comes up, then tears it down. Returns nil if the
+// guest reached vsock-ready within the deadline on any attempt; a descriptive
+// error (safe to surface to the user as the build failure reason) otherwise.
+//
+// It is deliberately built on the SAME startVM/waitForGuestReady/stopVM triad a
+// real sandbox.create uses, so "passes the boot test" is byte-for-byte the same
+// condition as "a user's spawn would come up".
+func bootTestTemplate(templateID, rootfsPath string) error {
+	kernelPath := canonicalKernelPath()
+
+	var lastErr error
+	for attempt := 1; attempt <= bootTestAttempts; attempt++ {
+		// Synthetic sandbox ID: namespaced + per-attempt unique so it can never
+		// collide with a real sandbox in the vms map, and no CP reconciler will
+		// ever touch it (it isn't a row in the sandboxes table). Kept <= the
+		// TAP-name budget indirectly via the CID (TAP is derived from CID, not
+		// this string), so the length here is unconstrained.
+		sbxID := fmt.Sprintf("boottest-%s-%d-%d", templateID, time.Now().UnixNano(), attempt)
+
+		// The canary has no share to test — skip virtiofsd so we don't spawn a
+		// virtiofsd process for a VM we throw away in seconds. vsock bring-up
+		// (the thing we're testing) is independent of the share.
+		skipVirtiofsMu.Lock()
+		skipVirtiofsForSandbox[sbxID] = true
+		skipVirtiofsMu.Unlock()
+
+		cid := allocBootTestCid()
+		t0 := time.Now()
+		_, err := startVM(sbxID, bootTestCPU, bootTestRamMb, 0 /*gpus*/, 0 /*diskGb*/, kernelPath, rootfsPath, cid, nil)
+		if err != nil {
+			// startVM failing outright (clone/tap/CH-start error) is usually
+			// environmental, not the rootfs — but still a failure to boot. Clean
+			// up any partial state and retry.
+			stopVM(sbxID)
+			// consumeSkipVirtiofs may not have run if startVM died before it; drain
+			// the flag so a leaked entry can't affect a later same-name VM (there is
+			// none, but keep the map clean).
+			consumeSkipVirtiofs(sbxID)
+			lastErr = fmt.Errorf("boot-test attempt %d/%d: startVM: %w", attempt, bootTestAttempts, err)
+			log.Printf("[boot-test] template=%s attempt %d/%d startVM failed: %v", templateID, attempt, bootTestAttempts, err)
+			continue
+		}
+
+		ready := waitForGuestReady(sbxID, guestReadyTimeout())
+		bootMs := time.Since(t0).Milliseconds()
+		stopVM(sbxID) // ALWAYS tear the canary down — pass or fail.
+
+		if ready {
+			log.Printf("[boot-test] template=%s PASS (attempt %d/%d, boot=%dms)", templateID, attempt, bootTestAttempts, bootMs)
+			return nil
+		}
+		lastErr = fmt.Errorf("guest did not reach vsock-ready within %s (attempt %d/%d)", guestReadyTimeout(), attempt, bootTestAttempts)
+		log.Printf("[boot-test] template=%s attempt %d/%d FAILED to reach guest-ready in %dms — will %s",
+			templateID, attempt, bootTestAttempts, bootMs,
+			map[bool]string{true: "retry", false: "give up"}[attempt < bootTestAttempts])
+	}
+
+	return fmt.Errorf("template failed boot test after %d attempts: %v", bootTestAttempts, lastErr)
+}
+
+// gateBuildOnBootTest is the wiring the three template.build_from_* handlers
+// call after a build succeeds. It boot-tests the rootfs and returns:
+//
+//	proceed == true   → template booted; caller uploads to CAS + returns ready.
+//	proceed == false  → template did NOT boot; caller must set errMsg=failReason
+//	                    (so the CP marks it failed-build, NOT ready) and MUST NOT
+//	                    chunk-upload it (a broken template must not enter CAS where
+//	                    another host could spawn it).
+//
+// buildLogs is the existing build output, appended with the boot-test verdict so
+// the failure reason is visible in GET /v1/templates.
+func gateBuildOnBootTest(templateID, rootfsPath, buildLogs string) (proceed bool, failReason, logs string) {
+	if err := bootTestTemplate(templateID, rootfsPath); err != nil {
+		reason := "template built but failed boot test: " + err.Error()
+		log.Printf("[boot-test] template=%s QUARANTINED (not ready): %v", templateID, err)
+		return false, reason, buildLogs + "\n\n[boot-test] FAILED: " + err.Error() + "\n"
+	}
+	return true, "", buildLogs + "\n\n[boot-test] PASSED — template boots and the in-VM agent came up.\n"
+}
+
+// allocBootTestCid picks a vsock CID for a boot-test canary. startVM already
+// rejects a CID already in use by a tracked VM, so we just pick a high random
+// CID (well away from the CP's own random range collisions are astronomically
+// unlikely, and startVM is the authority) and let startVM be the guard. Range
+// starts at 0x40000000 to stay clear of the low CIDs the CP hands out.
+func allocBootTestCid() uint32 {
+	return 0x40000000 + uint32(rand.Int31n(0x3fffffff))
+}

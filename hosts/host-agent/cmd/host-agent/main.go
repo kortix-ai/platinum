@@ -2099,8 +2099,13 @@ func handle(ctx context.Context, c hostCommand) {
 		if err != nil {
 			errMsg = err.Error()
 			result = map[string]any{"templateId": p.TemplateID, "buildLogs": res}
+		} else if proceed, failReason, logs := gateBuildOnBootTest(p.TemplateID, p.RootfsPath, res); !proceed {
+			// Built but doesn't boot → fail the build so the CP never marks it ready
+			// and never serves it to a spawn. Do NOT chunk-upload a broken rootfs.
+			errMsg = failReason
+			result = map[string]any{"templateId": p.TemplateID, "buildLogs": logs}
 		} else {
-			result = map[string]any{"templateId": p.TemplateID, "rootfsPath": p.RootfsPath, "buildLogs": res}
+			result = map[string]any{"templateId": p.TemplateID, "rootfsPath": p.RootfsPath, "buildLogs": logs}
 			if extra := maybeChunkUpload(ctx, p.TemplateID, p.RootfsPath); extra != nil {
 				for k, v := range extra {
 					result.(map[string]any)[k] = v
@@ -2134,8 +2139,13 @@ func handle(ctx context.Context, c hostCommand) {
 		if err != nil {
 			errMsg = err.Error()
 			result = map[string]any{"templateId": p.TemplateID, "buildLogs": res}
+		} else if proceed, failReason, logs := gateBuildOnBootTest(p.TemplateID, p.RootfsPath, res); !proceed {
+			// Built but doesn't boot → fail the build so the CP never marks it ready
+			// and never serves it to a spawn. Do NOT chunk-upload a broken rootfs.
+			errMsg = failReason
+			result = map[string]any{"templateId": p.TemplateID, "buildLogs": logs}
 		} else {
-			result = map[string]any{"templateId": p.TemplateID, "rootfsPath": p.RootfsPath, "buildLogs": res}
+			result = map[string]any{"templateId": p.TemplateID, "rootfsPath": p.RootfsPath, "buildLogs": logs}
 			if extra := maybeChunkUpload(ctx, p.TemplateID, p.RootfsPath); extra != nil {
 				for k, v := range extra {
 					result.(map[string]any)[k] = v
@@ -2158,8 +2168,13 @@ func handle(ctx context.Context, c hostCommand) {
 		if err != nil {
 			errMsg = err.Error()
 			result = map[string]any{"templateId": p.TemplateID, "buildLogs": res}
+		} else if proceed, failReason, logs := gateBuildOnBootTest(p.TemplateID, p.RootfsPath, res); !proceed {
+			// Built but doesn't boot → fail the build so the CP never marks it ready
+			// and never serves it to a spawn. Do NOT chunk-upload a broken rootfs.
+			errMsg = failReason
+			result = map[string]any{"templateId": p.TemplateID, "buildLogs": logs}
 		} else {
-			result = map[string]any{"templateId": p.TemplateID, "rootfsPath": p.RootfsPath, "buildLogs": res}
+			result = map[string]any{"templateId": p.TemplateID, "rootfsPath": p.RootfsPath, "buildLogs": logs}
 			// Optionally upload to S3 as chunked CAS so other hosts can spawn
 			// from this template without it being pinned here. Best-effort —
 			// if it fails the template still works on THIS host (legacy path).
@@ -2247,6 +2262,29 @@ func handle(ctx context.Context, c hostCommand) {
 			for k, v := range extra {
 				result.(map[string]any)[k] = v
 			}
+		}
+
+	case "template.boot_test":
+		// On-demand re-run of the build-time boot-test gate against an existing
+		// rootfs on this host. Same bootTestTemplate the build handlers gate on
+		// (spins a throwaway VM, confirms the guest vsock/in-VM agent comes up,
+		// tears it down). Lets ops re-verify a template's bootability without a
+		// rebuild, and is how the gate is adversarially verified in prod (boot a
+		// deliberately-broken rootfs → expect fail; a good one → expect pass).
+		var p struct {
+			TemplateID string `json:"templateId"`
+			RootfsPath string `json:"rootfsPath"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		if p.RootfsPath == "" {
+			errMsg = "boot_test: rootfsPath required"
+		} else if _, statErr := os.Stat(p.RootfsPath); statErr != nil {
+			errMsg = fmt.Sprintf("boot_test: rootfs %s not on this host: %v", p.RootfsPath, statErr)
+		} else if btErr := bootTestTemplate(p.TemplateID, p.RootfsPath); btErr != nil {
+			errMsg = btErr.Error()
+			result = map[string]any{"templateId": p.TemplateID, "bootTest": "failed", "reason": btErr.Error()}
+		} else {
+			result = map[string]any{"templateId": p.TemplateID, "bootTest": "passed"}
 		}
 
 	case "sandbox.restore_clone":
