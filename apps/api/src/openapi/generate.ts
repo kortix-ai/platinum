@@ -1,10 +1,12 @@
 // Auto-generate the OpenAPI 3.1 spec from Hono's live route table (app.routes).
-// Paths, methods, params and auth are 100% live-derived and can never drift.
-// The ONLY hand-authored layer is SUMMARIES — cosmetic display names keyed by
-// "METHOD path". A key that stops matching a live route is simply unused (the
-// operation falls back to its generic "METHOD /path" summary), so drift there
-// degrades gracefully instead of lying. Written once at boot (server.ts) to
-// apps/api/openapi.json and served at GET /openapi.json. NOT computed per request.
+// Paths, methods, params and auth are 100% live-derived and can never drift —
+// the old hand-authored overlay.json is gone. The ONLY remaining layer is
+// SUMMARIES — cosmetic display names keyed by "METHOD path". A key that stops
+// matching a live route is simply unused (the operation falls back to its
+// generic "METHOD /path" summary), so drift there degrades gracefully instead
+// of lying. Written once at DEPLOY (the boot writer in server.ts) to
+// apps/api/openapi.json and served as that static file at GET /openapi.json —
+// NOT computed per request.
 //
 // Scope: documents every route (path, method, path params, auth) but NOT request/
 // response body schemas — those aren't wired to the routes today (routes validate

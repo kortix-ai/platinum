@@ -1,6 +1,7 @@
 // Unit tests for the OpenAPI auto-generator. Paths/methods/params/auth are
-// 100% live-derived; the SUMMARIES display-name overlay is cosmetic with a
-// generic fallback. Uses a SYNTHETIC Hono app so it exercises the generator logic
+// 100% live-derived (the old hand-authored overlay.json is gone); the SUMMARIES
+// display-name overlay is cosmetic with a generic fallback. Uses a SYNTHETIC
+// Hono app so it exercises the generator logic
 // deterministically without importing server.ts (whose boot fires background
 // workers). Runs in CI with no DB. Coverage against the real app is guaranteed by
 // construction (generation walks the live app.routes).
