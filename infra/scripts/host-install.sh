@@ -106,6 +106,33 @@ nft add table inet platinum_nat
 nft add chain inet platinum_nat postrouting '{ type nat hook postrouting priority 100 ; }'
 nft add rule inet platinum_nat postrouting ip saddr "$SUBNET" oifname "$EXT_IF" masquerade
 
+log "3b/7 I/O scheduler = mq-deadline on NVMe (makes build ionice load-bearing)"
+# STRUCTURAL half of the "heavy build I/O starves a guest boot past the 30s
+# waitGuestReady deadline" guarantee. The host-agent ionices every template build
+# subprocess (podman/tar/mkfs.ext4) + CAS chunk I/O to the IDLE I/O class so a
+# booting guest's disk reads always preempt build I/O — BUT the kernel's default
+# `none` scheduler for fast multiqueue NVMe IGNORES I/O priority entirely, making
+# ionice a no-op. Measured on prod NVMe RAID0 under a saturating write storm: a
+# cache-cold 2 GB read stayed ~2.0 s whether the storm was ioniced or not on
+# `none`; switching to mq-deadline dropped the IONICED case to ~0.9 s (~2.2×) while
+# leaving NORMAL-prio at ~2.0 s. mq-deadline honors io.prio at negligible
+# throughput cost (unlike bfq, which isolates best but adds per-I/O CPU overhead
+# that would tax 20 GB builds + snapshot restores on a busy host). So: pin
+# mq-deadline via udev (boot-persistent + applies on any hotplug/rebuild of md
+# members) and apply it now to devices already present.
+cat > /etc/udev/rules.d/60-platinum-ioscheduler.rules <<'UDEV'
+# Platinum: guest-boot I/O must be able to preempt build I/O. mq-deadline honors
+# ionice/io.prio.class; the NVMe default `none` does not. See host-install.sh.
+ACTION=="add|change", KERNEL=="nvme[0-9]*n[0-9]*", ATTR{queue/scheduler}=="*mq-deadline*", ATTR{queue/scheduler}="mq-deadline"
+UDEV
+udevadm control --reload-rules 2>/dev/null || true
+# Apply immediately to present NVMe (udev only re-triggers on hotplug otherwise).
+for _q in /sys/block/nvme*/queue/scheduler; do
+  [ -e "$_q" ] || continue
+  if grep -q 'mq-deadline' "$_q"; then echo mq-deadline > "$_q" 2>/dev/null || true; fi
+done
+log "   scheduler now: $(cat /sys/block/nvme0n1/queue/scheduler 2>/dev/null || echo 'no nvme0n1')"
+
 log "4/7 build invm-agent + host-agent"
 mkdir -p /var/platinum/data/builds /etc/platinum /var/lib/platinum
 export HOME=/root GOPATH=/root/go GOMODCACHE=/root/go/pkg/mod GOCACHE=/root/.cache/go-build

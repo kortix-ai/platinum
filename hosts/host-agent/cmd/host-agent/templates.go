@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -95,7 +94,12 @@ func maybeChunkUpload(ctx context.Context, templateID, rootfsPath string) map[st
 	defer cancel()
 
 	tStart := time.Now()
-	manifest, err := cas.ChunkAndUpload(uctx, s3Client, rootfsPath, templateID, cas.UploadOptions{})
+	// Idle-class the chunk read (whole 6-20 GB rootfs) + local-cache writes so a
+	// build's CAS upload can't starve a co-resident guest boot's disk I/O — the
+	// in-process counterpart to the build subprocess ionice (see buildio.go).
+	manifest, err := cas.ChunkAndUpload(uctx, s3Client, rootfsPath, templateID, cas.UploadOptions{
+		LowerIOPriority: ioprioSetIdleSelf,
+	})
 	if err != nil {
 		log.Printf("[host-agent] chunk-upload failed for template=%s (%v) — template stays host-pinned", templateID, err)
 		return nil
@@ -172,17 +176,21 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 	if script == "" {
 		return "", fmt.Errorf("template-from-docker.sh not found (set PT_TEMPLATE_BUILDER)")
 	}
+	// Serialize against the host build-concurrency cap so a burst of builds can't
+	// form an I/O storm that starves co-resident guest boots (see buildio.go).
+	acquireBuildSlot()
+	defer releaseBuildSlot()
 	// Invoke via `bash <script>` so we don't depend on a +x bit. Also wrap with
 	// sudo if we aren't root — Cloud Hypervisor + podman + chroot all need privs.
+	// nice/ionice the whole build tree to the idle I/O class so its disk I/O can
+	// NEVER starve a booting guest's vsock bring-up (see lowPrioBuildCommand).
 	args := append([]string{"bash", script, image, templateName}, sizeFlags(sizeMb, maxSizeMb)...)
 	if entrypoint != "" {
 		args = append(args, "--entrypoint", entrypoint)
 	}
-	if os.Geteuid() != 0 {
-		args = append([]string{"sudo"}, args...)
-	}
+	args = maybeSudo(args)
 	log.Printf("[host-agent] template-build: %s template=%s image=%s", script, templateName, image)
-	cmd := exec.Command(args[0], args[1:]...)
+	cmd := lowPrioBuildCommand(args...)
 	// INVM_AGENT path is normally root-only (/var/platinum/data/builds/...). Forward
 	// the env var so the script picks up a custom location if set.
 	cmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
@@ -213,6 +221,9 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	if err := ensureGuestModulesForBuild(); err != nil {
 		return err.Error(), err
 	}
+	// Bound concurrent builds so a storm can't saturate the disk (buildio.go).
+	acquireBuildSlot()
+	defer releaseBuildSlot()
 	// Prune the just-built aec-build/* image (+ any other unused images) once the
 	// build finishes — the store must not accumulate (2026-07-07 root-disk-full).
 	defer prunePodmanImages()
@@ -287,11 +298,10 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	// per-build bridge setup, which under netavark 1.4.0 intermittently races on
 	// its iptables/nft chains ("Chain already exists") and fails the whole build —
 	// a transient host glitch that then sticks as a cached build_failed template.
-	args := []string{"podman", "build", "--network=host", "-t", localTag, "--no-cache=false", work}
-	if os.Geteuid() != 0 {
-		args = append([]string{"sudo"}, args...)
-	}
-	bcmd := exec.Command(args[0], args[1:]...)
+	// Idle-class I/O (see lowPrioBuildCommand): podman's layer extraction + overlay
+	// writes must not starve a co-resident guest boot's disk I/O.
+	args := maybeSudo([]string{"podman", "build", "--network=host", "-t", localTag, "--no-cache=false", work})
+	bcmd := lowPrioBuildCommand(args...)
 	bout, berr := bcmd.CombinedOutput()
 	logs := redactSecrets(dockerfile + "\n\n---- podman build ----\n" + string(bout))
 	if berr != nil {
@@ -325,10 +335,8 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	if entrypoint != "" {
 		sargs = append(sargs, "--entrypoint", entrypoint)
 	}
-	if os.Geteuid() != 0 {
-		sargs = append([]string{"sudo"}, sargs...)
-	}
-	scmd := exec.Command(sargs[0], sargs[1:]...)
+	sargs = maybeSudo(sargs)
+	scmd := lowPrioBuildCommand(sargs...) // idle I/O class → never starves a guest boot
 	scmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
 	sout, serr := scmd.CombinedOutput()
 	logs += "\n---- template-from-docker.sh ----\n" + redactSecrets(string(sout))
@@ -352,6 +360,9 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 // Dockerfile + files (incl. large baked binaries) we can't express as inline
 // steps. Build output is redacted + tail-trimmed like the other build fns.
 func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Key, dockerfile, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+	// Bound concurrent builds so a storm can't saturate the disk (buildio.go).
+	acquireBuildSlot()
+	defer releaseBuildSlot()
 	// Prune the just-built aec-build/* image (+ any other unused images) once the
 	// build finishes — the store must not accumulate (2026-07-07 root-disk-full).
 	// This is the kortix-default base build path.
@@ -381,7 +392,9 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	if err := os.MkdirAll(ctxDir, 0755); err != nil {
 		return "", err
 	}
-	if out, err := exec.Command("tar", "-xzf", tarPath, "-C", ctxDir).CombinedOutput(); err != nil {
+	// Idle-class I/O: extracting a large build context (baked binaries) is heavy
+	// disk write that must not starve a co-resident guest boot (lowPrioBuildCommand).
+	if out, err := lowPrioBuildCommand("tar", "-xzf", tarPath, "-C", ctxDir).CombinedOutput(); err != nil {
 		return string(out), fmt.Errorf("extract build context: %w: %s", err, out)
 	}
 
@@ -393,11 +406,10 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	// 3. podman build.
 	localTag := "aec-build/" + name + ":" + ulidShort()
 	log.Printf("[host-agent] context-build: podman build -t %s -f %s (ctx %s)", localTag, df, ctxDir)
-	bargs := []string{"podman", "build", "--network=host", "-t", localTag, "-f", filepath.Join(ctxDir, df), ctxDir} // host net — see spec-build (avoids netavark chain race)
-	if os.Geteuid() != 0 {
-		bargs = append([]string{"sudo"}, bargs...)
-	}
-	bcmd := exec.Command(bargs[0], bargs[1:]...)
+	// host net — see spec-build (avoids netavark chain race). idle I/O class via
+	// lowPrioBuildCommand → the build's disk I/O never starves a guest boot.
+	bargs := maybeSudo([]string{"podman", "build", "--network=host", "-t", localTag, "-f", filepath.Join(ctxDir, df), ctxDir})
+	bcmd := lowPrioBuildCommand(bargs...)
 	bout, berr := bcmd.CombinedOutput()
 	logs := redactSecrets("---- podman build ----\n" + string(bout))
 	if berr != nil {
@@ -431,10 +443,8 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	if entrypoint != "" {
 		sargs = append(sargs, "--entrypoint", entrypoint)
 	}
-	if os.Geteuid() != 0 {
-		sargs = append([]string{"sudo"}, sargs...)
-	}
-	scmd := exec.Command(sargs[0], sargs[1:]...)
+	sargs = maybeSudo(sargs)
+	scmd := lowPrioBuildCommand(sargs...) // idle I/O class → never starves a guest boot
 	scmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
 	sout, serr := scmd.CombinedOutput()
 	logs += "\n---- template-from-docker.sh ----\n" + redactSecrets(string(sout))

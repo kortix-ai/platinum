@@ -75,6 +75,16 @@ type UploadOptions struct {
 	// any template's rootfs.ext4, so they share one S3 object and one
 	// local-cache file.
 	ManifestKey string
+	// LowerIOPriority, if set, is invoked at the top of the producer loop AND
+	// each upload worker goroutine to drop that goroutine's OS thread to the
+	// idle I/O class (ionice -c 3 equivalent). It returns an unlock func the
+	// goroutine defers. Set by the host-agent for TEMPLATE-BUILD chunk uploads
+	// so the rootfs read (ReadAt over the whole 6-20 GB file) + local-cache
+	// writes can NEVER starve a co-resident guest boot's disk I/O — the same
+	// starvation the build ionice guards against, but for the in-process CAS
+	// path there's no subprocess to wrap. nil (the default, e.g. cross-host
+	// resume) leaves priority at best-effort where fetch latency matters.
+	LowerIOPriority func() (ok bool, unlock func())
 }
 
 // ChunkAndUpload reads localPath, splits it into 1 MiB chunks, uploads
@@ -123,9 +133,17 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 	}
 
 	tStart := time.Now()
-	var uploaded atomic.Int64    // count of chunks we actually PUT (not dedup-skipped)
+	var uploaded atomic.Int64 // count of chunks we actually PUT (not dedup-skipped)
 	var bytesUploaded atomic.Int64
-	var firstErr atomic.Value    // first error encountered, returned to caller
+	var firstErr atomic.Value // first error encountered, returned to caller
+
+	// Lower THIS goroutine's (the producer's — it does every f.ReadAt over the
+	// whole rootfs) I/O priority to idle when the caller asked. See the option doc.
+	if opts.LowerIOPriority != nil {
+		if _, unlock := opts.LowerIOPriority(); unlock != nil {
+			defer unlock()
+		}
+	}
 
 	sem := make(chan struct{}, opts.Parallelism)
 	var wg sync.WaitGroup
@@ -158,6 +176,14 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 		go func(idx int, sha string, data []byte) {
 			defer wg.Done()
 			defer func() { <-sem }()
+
+			// Idle-class this worker's OS thread too: primeLocalCache writes each
+			// chunk to the local cache disk, which must not starve a guest boot.
+			if opts.LowerIOPriority != nil {
+				if _, unlock := opts.LowerIOPriority(); unlock != nil {
+					defer unlock()
+				}
+			}
 
 			key := ChunkKey(s3.KeyPrefix(), sha)
 			mc := s3.Mc()
