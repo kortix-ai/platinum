@@ -1911,7 +1911,7 @@ function SnapshotsModal({ api, sandbox, onClose }) {
 }
 
 // ── ports / network expose modal ──────────────────────────────────
-// Mirrors Daytona's "Preview URLs" UX. Lists currently-exposed ports
+// "Preview URLs" UX. Lists currently-exposed ports
 // with their public URL + copy button. Form to add a new port (number,
 // public toggle, optional TTL when private). Reads sandbox metadata
 // for current state, posts/deletes through /v1/sandboxes/:id/expose.
@@ -2356,7 +2356,7 @@ function Templates({ api, me, authedAt }) {
   );
 }
 
-// Pull the most telling line out of a build log for a Daytona-style headline:
+// Pull the most telling line out of a build log for a one-line headline:
 // the last line that reads like an error, else the last non-empty line.
 function salientErrorLine(log) {
   const lines = (log || '').split('\n').map(l => l.trim()).filter(Boolean);
@@ -2399,7 +2399,7 @@ function BuildErrorModal({ api, template, onClose }) {
         ? h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, err)
         : logs
           ? h(React.Fragment, null,
-              // Daytona-style headline: the salient error first, full log below.
+              // Headline: the salient error first, full log below.
               h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-3 break-words' }, salientErrorLine(logs)),
               h('div', { className: 'label mb-1' }, 'full build log'),
               h('pre', { className: 'text-[12px] text-zinc-300 font-mono whitespace-pre-wrap break-words max-h-[50vh] overflow-y-auto frame bg-black px-3 py-2' }, logs))

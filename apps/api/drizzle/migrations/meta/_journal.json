@@ -85,6 +85,13 @@
       "when": 1783362050368,
       "tag": "0011_audit_actor_status_source",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1783900000000,
+      "tag": "0012_rename_competitor_reference",
+      "breakpoints": true
     }
   ]
 }

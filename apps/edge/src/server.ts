@@ -605,11 +605,10 @@ const server = Bun.serve<WSData>({
     // HMAC token check (default-private). Public exposures skip this.
     const portCfg = route.exposures[String(parsed.port)] ?? { public: false, has_token: true };
     if (!portCfg.public) {
-      // Token arrives as `?t=`, `x-pt-token`, `x-pt-preview-token` (platinum's own
-      // preview header), or `x-daytona-preview-token` (daytona-compat alias — kept
-      // so no existing preview breaks). Precedence + the accepted-header contract
-      // live in ./previewToken (extractPreviewToken), unit-tested there. Same secret
-      // + verify path regardless of how the token arrived.
+      // Token arrives as `?t=`, `x-pt-token`, or `x-pt-preview-token` (platinum's
+      // preview header). Precedence + the accepted-header contract live in
+      // ./previewToken (extractPreviewToken), unit-tested there. Same secret +
+      // verify path regardless of how the token arrived.
       const token = extractPreviewToken(req.headers, url);
       if (!token) return notFound('token-required');
       const portGen = (route.exposures[String(parsed.port)] as any)?.generation ?? 0;

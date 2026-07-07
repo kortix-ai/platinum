@@ -24,7 +24,7 @@ const dn = new Platinum({
 });
 
 // 1. Create a sandbox. Warm pool is ~14 ms p50; cold is ~98 ms p50.
-//    type: 'ephemeral' applies Daytona defaults (auto-stop 15 min idle,
+//    type: 'ephemeral' applies the ephemeral defaults (auto-stop 15 min idle,
 //    auto-archive 7 d stopped, auto-delete 30 d archived). Omit or use
 //    'persistent' (default) to keep it around until you delete it.
 const sbx = await dn.sandboxes.create({

@@ -2396,11 +2396,11 @@ const StuckBadge = ({ token }) => {
 // Grouped, low-clutter nav: 6 sections (was 14 flat tabs). A section with `subs`
 // reveals an inline sub-tab list when it's active; `bottom` pins it under a
 // divider at the foot of the sidebar (Settings).
-// ── FINANCE · pricing vs Daytona + profitability ──────────────────────────
+// ── FINANCE · pricing vs competitor + profitability ───────────────────────
 // Read-only model: revenue (billing_events) vs infra cost (hosts burn), plus a
-// "target" column modeling price at ⅓ of Daytona. The factor input edits the
-// MODEL only; live billing rates are untouched (change those in settings if you
-// ever decide to actually apply ⅓-Daytona pricing).
+// "target" column modeling price at ⅓ of the competitor reference. The factor
+// input edits the MODEL only; live billing rates are untouched (change those in
+// settings if you ever decide to actually apply ⅓-of-competitor pricing).
 const ProfitabilityView = ({ token }) => {
   const ct = chartTheme(React.useContext(ChartThemeCtx));
   const [hours, setHours] = useState(720);
@@ -2448,16 +2448,16 @@ const ProfitabilityView = ({ token }) => {
       <div class="flex-1 h-4 bg-zinc-900 overflow-hidden"><div class=${'h-full ' + color} style=${{ width: pct + '%' }}></div></div>
       <div class="w-20 shrink-0 text-right text-[12px] tabular-nums text-zinc-300">${value}</div>
     </div>`;
-  const ladder = (resource, unit, dayV, curV, tgtV, pct) => {
-    const w = (v) => Math.max(1.5, (dayV ? v / dayV : 0) * 100);
+  const ladder = (resource, unit, compV, curV, tgtV, pct) => {
+    const w = (v) => Math.max(1.5, (compV ? v / compV : 0) * 100);
     return html`
       <div class="py-3.5 border-t border-zinc-800/60 first:border-t-0 first:pt-0">
         <div class="flex items-baseline justify-between mb-2.5">
           <span class="text-[13px] text-zinc-200">${resource}<span class="text-zinc-600 text-[11px]"> /${unit}</span></span>
-          <span class="text-[11px] text-zinc-500">platinum <span class="text-zinc-300">${num(pct)}%</span> of daytona</span>
+          <span class="text-[11px] text-zinc-500">platinum <span class="text-zinc-300">${num(pct)}%</span> of competitor</span>
         </div>
         <div class="space-y-2">
-          ${bar('daytona', usd(dayV, 4), w(dayV), 'bg-zinc-600')}
+          ${bar('competitor', usd(compV, 4), w(compV), 'bg-zinc-600')}
           ${bar('current', usd(curV, 4), w(curV), 'bg-zinc-400')}
           ${bar('target ⅓', usd(tgtV, 4), w(tgtV), 'bg-brand-500')}
         </div>
@@ -2466,7 +2466,7 @@ const ProfitabilityView = ({ token }) => {
   const gridCards = [
     ['revenue · ' + winLabel, usd(cur.revenue_usd), 'billed at current rates'],
     ['infra cost · ' + winLabel, usd(cur.infra_cost_usd), usd(cost.burn_usd_per_month) + '/mo burn'],
-    ['daytona-equivalent', usd(pnl.daytona_equivalent_revenue_usd), 'same usage on daytona'],
+    ['competitor-equivalent', usd(pnl.competitor_equivalent_revenue_usd), 'same usage on a competitor'],
     ['cost / vCPU·hr', usd(cost.cost_per_vcpu_hour_usd, 4), num(cost.capacity.vcpu) + ' vCPU capacity'],
   ];
   const pnlCard = (title, d, isTarget) => html`
@@ -2538,21 +2538,21 @@ const ProfitabilityView = ({ token }) => {
 
       <div class="frame p-5">
         <div class="flex items-center justify-between mb-4">
-          <div class="text-[11px] uppercase tracking-wider text-zinc-500">pricing · daytona vs platinum <span class="text-zinc-600">($/hr)</span></div>
+          <div class="text-[11px] uppercase tracking-wider text-zinc-500">pricing · competitor vs platinum <span class="text-zinc-600">($/hr)</span></div>
           <div class="flex items-center gap-2 text-[12px]">
-            <span class="text-zinc-600">target × daytona</span>
+            <span class="text-zinc-600">target × competitor</span>
             <input class="w-16 bg-zinc-950 border border-zinc-700 px-2 py-1 text-[12px] tabular-nums text-center" placeholder=${p.factor.toFixed(3)} value=${factor} onInput=${(e) => setFactor(e.target.value)} />
             <button class="px-2.5 py-1 bg-violet-600 text-white hover:bg-violet-700 disabled:opacity-40" disabled=${saving || !factor} onClick=${saveFactor}>set</button>
           </div>
         </div>
-        ${ladder('vCPU', 'hr', p.usd_per_hour.daytona.cpu, p.usd_per_hour.current.cpu, p.usd_per_hour.target.cpu, p.pct_of_daytona.cpu)}
-        ${ladder('RAM', 'GiB·hr', p.usd_per_hour.daytona.ram, p.usd_per_hour.current.ram, p.usd_per_hour.target.ram, p.pct_of_daytona.ram)}
-        ${ladder('storage', 'GB·hr', p.usd_per_hour.daytona.storage, p.usd_per_hour.current.storage, p.usd_per_hour.target.storage, p.pct_of_daytona.storage)}
+        ${ladder('vCPU', 'hr', p.usd_per_hour.competitor.cpu, p.usd_per_hour.current.cpu, p.usd_per_hour.target.cpu, p.pct_of_competitor.cpu)}
+        ${ladder('RAM', 'GiB·hr', p.usd_per_hour.competitor.ram, p.usd_per_hour.current.ram, p.usd_per_hour.target.ram, p.pct_of_competitor.ram)}
+        ${ladder('storage', 'GB·hr', p.usd_per_hour.competitor.storage, p.usd_per_hour.current.storage, p.usd_per_hour.target.storage, p.pct_of_competitor.storage)}
       </div>
 
       <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
         ${pnlCard('at current pricing', cur, false)}
-        ${pnlCard('at ⅓-daytona pricing', tgt, true)}
+        ${pnlCard('at ⅓-of-competitor pricing', tgt, true)}
       </div>
 
       <div class="frame p-5">
@@ -2660,7 +2660,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
         if (activeSub === 'events') return html`<${Card} title="host events · failures, recoveries, restores"><${EventsView} token=${token} /><//>`;
         if (activeSub === 'audit')  return html`<${Card} title="audit log"><${AuditView} token=${token} /><//>`;
         return html`<${Card} title="host commands · all hosts"><${CommandsTab} token=${token} /><//>`;
-      case 'finance':   return html`<${Card} title="finance · pricing vs daytona + profitability"><${ProfitabilityView} token=${token} /><//>`;
+      case 'finance':   return html`<${Card} title="finance · pricing vs competitor + profitability"><${ProfitabilityView} token=${token} /><//>`;
       case 'settings':  return html`<${Card} title="runtime config · pricing · overcommit · feature flags"><${ConfigView} token=${token} /><//>`;
       default:          return html`<div class="p-6 text-zinc-500 text-xs">unknown section: ${tab}</div>`;
     }

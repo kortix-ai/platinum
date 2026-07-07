@@ -32,7 +32,7 @@ interface CfgDef {
 export const REGISTRY: Record<string, CfgDef> = {
   // ── pricing (per-unit, micro-dollars) — read by billing.ts at emit time.
   // Changing these is NOT retroactive: rows already billed keep their price.
-  // Defaults set to undercut the AI-sandbox market (E2B/Daytona ≈ $0.05/vCPU-hr,
+  // Defaults set to undercut the AI-sandbox market (competitors ≈ $0.05/vCPU-hr,
   // $0.0162/GiB-hr, $0.000108/GiB-hr) by ~15–30%, cheaper but sustainable.
   //   cpu 10 µ$/vCPU-s   = $0.036/vCPU-hr  (~28% under)
   //   ram 4 µ$/GiB-s     = $0.0144/GiB-hr  (~11% under)
@@ -41,11 +41,12 @@ export const REGISTRY: Record<string, CfgDef> = {
   'pricing.ram_gib_second_micros':   { type: 'number', default: 4,  min: 0, max: 1e6, category: 'pricing', description: 'µ$ per GiB-second' },
   'pricing.storage_gb_hour_micros':  { type: 'number', default: 90, min: 0, max: 1e7, category: 'pricing', description: 'µ$ per GB-hour' },
   // ── competitor benchmark + profitability model (admin Finance panel). These do
-  // NOT change live billing — they drive the read-only pricing/margin view. Daytona
-  // public rates (2026): $0.0504/vCPU-hr=14µ$/s, $0.0162/GiB-hr=4.5µ$/s,
-  // $0.000108/GiB-hr=108µ$/GB-h. Modeled Platinum "target" price = daytona × factor.
-  'pricing.daytona_reference':            { type: 'json',   default: { cpu_second_micros: 14, ram_gib_second_micros: 4.5, storage_gb_hour_micros: 108 }, category: 'pricing', description: 'Competitor (Daytona) reference rates in the same µ$ units — the benchmark the Finance panel prices against. Display/model only, never billed.' },
-  'pricing.platinum_target_factor':       { type: 'number', default: 0.3333, min: 0, max: 2, category: 'pricing', description: 'Modeled Platinum price as a fraction of Daytona (0.3333 = ⅓). Drives the target column + margin in the Finance panel. Does NOT change live pricing.* rates.' },
+  // NOT change live billing — they drive the read-only pricing/margin view.
+  // Reference rates seeded from a representative market competitor (2026):
+  // $0.0504/vCPU-hr=14µ$/s, $0.0162/GiB-hr=4.5µ$/s, $0.000108/GiB-hr=108µ$/GB-h.
+  // Modeled Platinum "target" price = competitor reference × factor.
+  'pricing.competitor_reference':         { type: 'json',   default: { cpu_second_micros: 14, ram_gib_second_micros: 4.5, storage_gb_hour_micros: 108 }, category: 'pricing', description: 'Competitor reference rates in the same µ$ units — the benchmark the Finance panel prices against. Display/model only, never billed.' },
+  'pricing.platinum_target_factor':       { type: 'number', default: 0.3333, min: 0, max: 2, category: 'pricing', description: 'Modeled Platinum price as a fraction of the competitor reference (0.3333 = ⅓). Drives the target column + margin in the Finance panel. Does NOT change live pricing.* rates.' },
   'pricing.infra_cost_per_host_hour_usd': { type: 'number', default: 1.0, min: 0, max: 1000, category: 'pricing', description: 'Fallback infra cost per host-hour (USD) for the profitability P&L when a host has no price_per_hour_cents set. Set real per-host cost via admin host pricing to override.' },
   // ── overcommit — read by scheduler.ts / status.ts. Default honors the
   // legacy PT_HOST_CPU_REFUSE_PCT env so existing deployments are unchanged.
@@ -129,7 +130,7 @@ export const K = {
   CPU_PRICE:        'pricing.cpu_second_micros',
   RAM_PRICE:        'pricing.ram_gib_second_micros',
   STORAGE_PRICE:    'pricing.storage_gb_hour_micros',
-  DAYTONA_REF:      'pricing.daytona_reference',
+  COMPETITOR_REF:   'pricing.competitor_reference',
   PLATINUM_FACTOR:  'pricing.platinum_target_factor',
   INFRA_COST_HOST_HR: 'pricing.infra_cost_per_host_hour_usd',
   CPU_REFUSE_PCT:   'overcommit.host_cpu_refuse_pct',

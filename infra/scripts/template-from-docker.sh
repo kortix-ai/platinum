@@ -887,8 +887,8 @@ esac
 # Build ext4.
 #
 # Size the rootfs to the ACTUAL staged content, not a number the caller had to
-# guess. Clients shouldn't have to predeclare an ext4 size (Daytona doesn't),
-# and an under-declared size makes `mkfs.ext4 -d` fail cryptically. So:
+# guess. Clients shouldn't have to predeclare an ext4 size, and an under-declared
+# size makes `mkfs.ext4 -d` fail cryptically. So:
 #   - measure what we're about to write (image + pt-init + agent + modules),
 #   - add ~40% + 256 MB headroom for fs metadata and the sandbox's first writes
 #     (the disk_gb grow at boot extends this further),

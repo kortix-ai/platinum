@@ -1,9 +1,9 @@
-// Proves the edge accepts BOTH platinum's own preview header
-// (`x-pt-preview-token`) and the daytona-compat alias
-// (`x-daytona-preview-token`) — plus `x-pt-token` and `?t=` — and that all four
-// carry a token that passes the real HMAC verify. This is the non-breaking
-// guarantee: the daytona alias must keep authenticating so no live preview
-// breaks when kortix is still sending it.
+// Proves the edge accepts platinum's preview header (`x-pt-preview-token`) plus
+// `x-pt-token` and `?t=`, that each carries a token which passes the real HMAC
+// verify, and that the retired `x-daytona-preview-token` header is NO LONGER
+// accepted (nothing sends it to platinum — comp exposes platinum previews with
+// `public:true` + a serviceKey bearer, never a preview token — so dropping it
+// breaks nothing).
 //
 // The token extraction under test is the real production one
 // (extractPreviewToken from ./previewToken, imported by src/server.ts). Mint +
@@ -65,11 +65,12 @@ test('x-pt-preview-token (platinum-branded, new) authenticates', async () => {
   expect(await verify(extracted!, SBX, PORT)).toBe(true);
 });
 
-test('x-daytona-preview-token (daytona-compat, old) STILL authenticates', async () => {
+test('retired x-daytona-preview-token is NOT accepted (returns null)', async () => {
   const token = await mint(SBX, PORT);
+  // The header carries a perfectly valid token, but the extractor no longer
+  // reads it — so the edge sees no token and returns `token-required`.
   const extracted = extractPreviewToken(new Headers({ 'x-daytona-preview-token': token }), url());
-  expect(extracted).toBe(token);
-  expect(await verify(extracted!, SBX, PORT)).toBe(true);
+  expect(extracted).toBeNull();
 });
 
 test('x-pt-token header authenticates', async () => {
@@ -87,16 +88,15 @@ test('?t= query authenticates', async () => {
   expect(await verify(extracted!, SBX, PORT)).toBe(true);
 });
 
-// Precedence: `?t=` wins over headers; among headers x-pt-token > x-pt-preview-token
-// > x-daytona-preview-token. All are the SAME secret in practice, so precedence
-// only matters when a caller sends more than one — assert it deterministically.
-test('query beats headers; x-pt-token beats preview headers; x-pt beats daytona', async () => {
-  const q = await mint(SBX, PORT), pt = await mint(SBX, PORT), ptp = await mint(SBX, PORT), dt = await mint(SBX, PORT);
+// Precedence: `?t=` wins over headers; among headers x-pt-token > x-pt-preview-token.
+// All are the SAME secret in practice, so precedence only matters when a caller
+// sends more than one — assert it deterministically.
+test('query beats headers; x-pt-token beats x-pt-preview-token', async () => {
+  const q = await mint(SBX, PORT), pt = await mint(SBX, PORT), ptp = await mint(SBX, PORT);
   const u = url(); u.searchParams.set('t', q);
-  expect(extractPreviewToken(new Headers({ 'x-pt-token': pt, 'x-pt-preview-token': ptp, 'x-daytona-preview-token': dt }), u)).toBe(q);
-  expect(extractPreviewToken(new Headers({ 'x-pt-token': pt, 'x-pt-preview-token': ptp, 'x-daytona-preview-token': dt }), url())).toBe(pt);
-  expect(extractPreviewToken(new Headers({ 'x-pt-preview-token': ptp, 'x-daytona-preview-token': dt }), url())).toBe(ptp);
-  expect(extractPreviewToken(new Headers({ 'x-daytona-preview-token': dt }), url())).toBe(dt);
+  expect(extractPreviewToken(new Headers({ 'x-pt-token': pt, 'x-pt-preview-token': ptp }), u)).toBe(q);
+  expect(extractPreviewToken(new Headers({ 'x-pt-token': pt, 'x-pt-preview-token': ptp }), url())).toBe(pt);
+  expect(extractPreviewToken(new Headers({ 'x-pt-preview-token': ptp }), url())).toBe(ptp);
 });
 
 test('no token → null (edge returns token-required)', () => {
@@ -111,7 +111,7 @@ test('bad/garbage token in the new platinum header fails verify (no auth bypass)
 
 test('wrong-sandbox token fails verify regardless of carrier header', async () => {
   const token = await mint('sbx_other', PORT);
-  for (const h of ['x-pt-preview-token', 'x-daytona-preview-token', 'x-pt-token']) {
+  for (const h of ['x-pt-preview-token', 'x-pt-token']) {
     const extracted = extractPreviewToken(new Headers({ [h]: token }), url());
     expect(await verify(extracted!, SBX, PORT)).toBe(false);
   }

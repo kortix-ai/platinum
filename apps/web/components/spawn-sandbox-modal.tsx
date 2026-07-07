@@ -126,7 +126,7 @@ export function SpawnSandboxModal({
   //   running  → compute + disk        (auto_stop_minutes after idle)
   //   stopped  → disk only             (auto_archive_days after stop)
   //   archived → S3 storage bytes only (auto_delete_days after archive)
-  // 0 = manual transition. Ephemeral checkbox = Daytona defaults preset.
+  // 0 = manual transition. Ephemeral checkbox = the ephemeral defaults preset.
   const [autoStopMin,    setAutoStopMin]    = useState(0);
   const [autoArchiveDay, setAutoArchiveDay] = useState(0);
   const [autoDeleteDay,  setAutoDeleteDay]  = useState(0);
