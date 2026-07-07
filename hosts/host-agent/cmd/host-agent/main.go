@@ -308,17 +308,33 @@ func isBootRetrying(sandboxID string) bool {
 	return bootRetrying[sandboxID]
 }
 
-// consumePendingEnv drains and returns the per-sandbox env map. Caller is
-// responsible for writing it into the overlay rootfs before CH boots.
-func consumePendingEnv(sandboxID string) map[string]string {
+// peekPendingEnv returns the per-sandbox env map WITHOUT draining it. Caller
+// writes it into the overlay rootfs before CH boots.
+//
+// NON-DRAINING is load-bearing: the cold-boot RETRY (see sandbox.create)
+// re-clones a FRESH overlay from the template on every attempt (cp --reflink in
+// startVM), which wipes the /etc/pt-env that a prior attempt wrote. So each
+// attempt MUST re-inject the env — if this drained on the first read, the
+// retried guest would boot with NO env (no KORTIX_TOKEN → the in-VM daemon 503s
+// forever, "running" but never session-ready). The env is cleared exactly once,
+// via clearPendingEnv, after the boot loop terminates (running or failed-start).
+func peekPendingEnv(sandboxID string) map[string]string {
 	envVarsMu.Lock()
 	defer envVarsMu.Unlock()
 	m, ok := pendingEnvVars[sandboxID]
 	if !ok || len(m) == 0 {
 		return nil
 	}
-	delete(pendingEnvVars, sandboxID)
 	return m
+}
+
+// clearPendingEnv drops the stashed env for a sandbox. Called once the boot loop
+// has finished (every attempt re-reads via peekPendingEnv, so we only clear at
+// the very end) so the map doesn't grow unbounded.
+func clearPendingEnv(sandboxID string) {
+	envVarsMu.Lock()
+	delete(pendingEnvVars, sandboxID)
+	envVarsMu.Unlock()
 }
 
 // Valid POSIX env key: starts with [A-Za-z_], rest is [A-Za-z0-9_]. Same check
@@ -1431,6 +1447,10 @@ func handle(ctx context.Context, c hostCommand) {
 			}
 		}
 		setBootRetrying(p.SandboxID, false)
+		// Boot loop is done — every attempt re-read the env via peekPendingEnv onto
+		// its fresh overlay, so drop the stash now (not on first read, else a
+		// retried attempt would boot env-less → daemon 503s forever, never ready).
+		clearPendingEnv(p.SandboxID)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
@@ -2580,7 +2600,9 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	}
 	// Inject user env into the freshly-cloned overlay BEFORE CH boots — see
 	// writeEnvIntoOverlay docs for the why. ~10ms on a fresh ext4 via debugfs.
-	if env := consumePendingEnv(sandboxID); env != nil {
+	// PEEK (non-draining): the boot retry re-clones a fresh overlay each attempt,
+	// so every attempt must re-write /etc/pt-env. Cleared once after the boot loop.
+	if env := peekPendingEnv(sandboxID); env != nil {
 		if err := writeEnvIntoOverlay(overlayPath, env, jailDir); err != nil {
 			log.Printf("[env] %s failed to inject env into overlay (continuing with empty env): %v", sandboxID, err)
 		}
@@ -2702,14 +2724,15 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	// never be cleanly restored. Restored clones with stale virtio-fs state
 	// hang during resume.
 	var vfsdCmd *exec.Cmd
+	var vfsdSock string // "" when no share (skipVirtiofs or start failed) — supervisor is skipped
 	if !consumeSkipVirtiofs(sandboxID) {
-		var vfsdSock string
 		var vfsdErr error
 		vfsdCmd, vfsdSock, vfsdErr = startVirtiofsd(sandboxID, jailDir, cpu, ramMb)
 		if vfsdErr != nil {
 			// Don't fail the whole spawn — virtio-fs is a feature, not the boot
 			// path. Log loudly so it shows up in ch.log review, but continue.
 			log.Printf("[host-agent] %s virtiofsd FAILED — sandbox will boot without share: %v", sandboxID, vfsdErr)
+			vfsdSock = ""
 		} else {
 			args = append(args, "--fs", fmt.Sprintf("tag=pt-share,socket=%s,num_queues=1,queue_size=1024", vfsdSock))
 		}
@@ -2781,6 +2804,16 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	// Watch for CH death (kill -9, panic, OOM) and publish failed-start so the
 	// control plane releases capacity + the user sees the truth on /sandboxes/:id.
 	go watchCHExit(sandboxID, cmd)
+
+	// DURABLE FIX for the virtiofsd early-exit (see superviseVirtiofsd): stock
+	// virtiofsd 1.x exits the instant CH drops its vhost-user connection, and CH
+	// v52 expects a reconnectable backend. This supervisor respawns virtiofsd at
+	// the SAME socket path so CH's built-in 60 s reconnect re-attaches it with no
+	// VM disruption — turning the boot retry from the fix into a mere backstop.
+	// Only when a share is actually attached (vfsdSock != "").
+	if vfsdCmd != nil && vfsdSock != "" {
+		go superviseVirtiofsd(sandboxID, jailDir, filepath.Join(jailDir, "share"), vfsdSock, cpu, ramMb, epoch, vfsdCmd)
+	}
 
 	// Boot-readiness watchdog: a corrupt-rootfs guest kernel-panics at init and
 	// pins a vCPU forever WITHOUT CH ever exiting — so watchCHExit (which blocks
