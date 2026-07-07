@@ -6,6 +6,7 @@
 // WebSocket upgrade: open client WS to upstream, forward messages bidirectionally.
 
 import postgres from 'postgres';
+import { extractPreviewToken } from './previewToken';
 
 const PORT = parseInt(process.env.EDGE_PORT ?? '8080');
 // Bounded pool + pooler-safe config. prepare:false is REQUIRED behind a
@@ -604,18 +605,12 @@ const server = Bun.serve<WSData>({
     // HMAC token check (default-private). Public exposures skip this.
     const portCfg = route.exposures[String(parsed.port)] ?? { public: false, has_token: true };
     if (!portCfg.public) {
-      // Three accepted forms, same secret on all sides:
-      //   ?t=<token>                       query — what platinum mints into expose URLs
-      //   x-pt-token: <token>              header — platinum SDK / dashboard
-      //   x-daytona-preview-token: <token> header — kortix calls (we sit
-      //                                    behind the daytona-shaped preview
-      //                                    gateway in front of platinum sandboxes)
-      // Accepting all three lets us serve both audiences without minting
-      // distinct tokens per consumer. The signature payload + verify path
-      // is identical regardless of how it arrived.
-      const token = url.searchParams.get('t')
-        ?? req.headers.get('x-pt-token')
-        ?? req.headers.get('x-daytona-preview-token');
+      // Token arrives as `?t=`, `x-pt-token`, `x-pt-preview-token` (platinum's own
+      // preview header), or `x-daytona-preview-token` (daytona-compat alias — kept
+      // so no existing preview breaks). Precedence + the accepted-header contract
+      // live in ./previewToken (extractPreviewToken), unit-tested there. Same secret
+      // + verify path regardless of how the token arrived.
+      const token = extractPreviewToken(req.headers, url);
       if (!token) return notFound('token-required');
       const portGen = (route.exposures[String(parsed.port)] as any)?.generation ?? 0;
       if (!(await verifyHmac(token, route.fullId, parsed.port, portGen))) {
