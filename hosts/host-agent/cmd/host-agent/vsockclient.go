@@ -194,6 +194,21 @@ func waitForGuestReady(sandboxID string, timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
 	var lastErr error
 	for {
+		// Fast-fail when CH is already gone. watchCHExit → releaseDeadVM deletes
+		// the vms[] entry the instant CH exits (e.g. its vhost-user --fs backend
+		// died and took CH with it). Without this we'd keep dialing a socket that
+		// can never appear for the FULL timeout — 30 wasted seconds before the
+		// caller's boot-retry even gets a turn. Bailing here lets the retry
+		// relaunch in ~2s instead of ~32s. (A stalled-but-alive CH — the other
+		// failure sub-case — stays tracked, so this doesn't short-circuit it; that
+		// one legitimately probes to the deadline then retries.)
+		vmsMu.Lock()
+		_, tracked := vms[sandboxID]
+		vmsMu.Unlock()
+		if !tracked {
+			log.Printf("[host-agent] guest %s not ready — CH exited during boot (no longer tracked)", sandboxID)
+			return false
+		}
 		conn, err := dialGuestForSandbox(sandboxID, guestPort, 2*time.Second)
 		if err == nil {
 			if werr := writeJSON(conn, guestReq{Op: "ping"}); werr == nil {

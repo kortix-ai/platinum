@@ -280,6 +280,34 @@ func consumeSkipVirtiofs(sandboxID string) bool {
 	return v
 }
 
+// bootRetrying marks sandboxes whose cold-boot is mid RETRY (the create handler
+// relaunches a stalled guest once — see sandbox.create). While set, an attempt's
+// CH death must NOT publish failed-start to the CP via releaseDeadVM: the retry
+// may still succeed and the handler will publish the authoritative final state.
+// Without this, attempt-1's natural CH death races the handler's `running` update
+// and can flip a healthy sandbox to failed-start on the CP. Resource cleanup in
+// releaseDeadVM (TAP/IP/GPU) still runs — only the CP state publish is suppressed.
+var (
+	bootRetryingMu sync.Mutex
+	bootRetrying   = map[string]bool{}
+)
+
+func setBootRetrying(sandboxID string, on bool) {
+	bootRetryingMu.Lock()
+	if on {
+		bootRetrying[sandboxID] = true
+	} else {
+		delete(bootRetrying, sandboxID)
+	}
+	bootRetryingMu.Unlock()
+}
+
+func isBootRetrying(sandboxID string) bool {
+	bootRetryingMu.Lock()
+	defer bootRetryingMu.Unlock()
+	return bootRetrying[sandboxID]
+}
+
 // consumePendingEnv drains and returns the per-sandbox env map. Caller is
 // responsible for writing it into the overlay rootfs before CH boots.
 func consumePendingEnv(sandboxID string) map[string]string {
@@ -1355,27 +1383,65 @@ func handle(ctx context.Context, c hostCommand) {
 			skipVirtiofsForSandbox[p.SandboxID] = true
 			skipVirtiofsMu.Unlock()
 		}
-		ip, err := startVM(p.SandboxID, p.CPU, p.RamMb, p.Gpus, p.DiskGb, p.KernelPath, p.RootfsPath, p.VsockCid, vols)
-		log.Printf("[perf] %s startVM=%dms", p.SandboxID, time.Since(t0).Milliseconds())
+		// Cold-boot the guest, retrying the WHOLE VM bring-up once if it doesn't
+		// reach vsock-ready in time. Root cause (proven 2026-07-07, session
+		// c6fef0b5): a guest can boot cleanly (startVM OK) yet its virtiofsd
+		// exits ~1s after CH connects — CH then blocks on the dead vhost-user
+		// --fs backend BEFORE it binds the --vsock socket, so vsock.sock never
+		// appears and waitForGuestReady burns the full 30s → failed-start. Same
+		// user-visible symptom ("in-VM agent didn't respond within 30s") also
+		// covers a transient contention stall or a virtio-net RX stall. ALL of
+		// these are TRANSIENT: a fresh CH+virtiofsd relaunch comes up in ~1.5s.
+		//
+		// Before this, a single stall hard-failed to failed-start and the ONLY
+		// recovery was the CP re-driving onto another host — but the contention
+		// window that caused it usually persisted for both attempts, so the user
+		// ate ~36s AND got a dead box. An in-host relaunch closes the loop where
+		// the failure happens, in ~1.5s, on the SAME already-materialized rootfs
+		// (no re-clone, no re-schedule). 2 attempts (not more): a genuinely
+		// broken guest — corrupt rootfs, kernel panic — fails BOTH and we surface
+		// failed-start honestly without looping; a transient fault clears on retry.
+		const guestBootAttempts = 2
+		var ip string
+		var err error
+		var ready bool
+		// Suppress an attempt's CH-death → CP failed-start publish while we still
+		// have a retry left; the handler publishes the authoritative final state.
+		setBootRetrying(p.SandboxID, true)
+		for attempt := 1; attempt <= guestBootAttempts; attempt++ {
+			ip, err = startVM(p.SandboxID, p.CPU, p.RamMb, p.Gpus, p.DiskGb, p.KernelPath, p.RootfsPath, p.VsockCid, vols)
+			log.Printf("[perf] %s startVM=%dms (attempt %d/%d)", p.SandboxID, time.Since(t0).Milliseconds(), attempt, guestBootAttempts)
+			if err != nil {
+				// startVM itself failed (bad rootfs/kernel/TAP) — not a vsock stall.
+				// These aren't helped by a relaunch on the same inputs; fail now.
+				break
+			}
+			tReady := time.Now()
+			ready = waitForGuestReady(p.SandboxID, guestReadyTimeout())
+			log.Printf("[perf] %s waitGuestReady=%dms total=%dms (attempt %d/%d)", p.SandboxID, time.Since(tReady).Milliseconds(), time.Since(t0).Milliseconds(), attempt, guestBootAttempts)
+			if ready {
+				break
+			}
+			// Not ready: tear the whole VM down (frees CH+virtiofsd+TAP+IP) so the
+			// next attempt starts from a clean slate. On the last attempt this is
+			// the same teardown the failed-start path always did.
+			stopVM(p.SandboxID)
+			if attempt < guestBootAttempts {
+				log.Printf("[host-agent] %s guest not ready — relaunching (attempt %d/%d failed)", p.SandboxID, attempt, guestBootAttempts)
+			}
+		}
+		setBootRetrying(p.SandboxID, false)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+		} else if ready {
+			markBootReady(p.SandboxID) // exempt from the boot-watchdog: it came up
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		} else {
-			tReady := time.Now()
-			ready := waitForGuestReady(p.SandboxID, guestReadyTimeout())
-			log.Printf("[perf] %s waitGuestReady=%dms total=%dms", p.SandboxID, time.Since(tReady).Milliseconds(), time.Since(t0).Milliseconds())
-			if ready {
-				markBootReady(p.SandboxID) // exempt from the boot-watchdog: it came up
-				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
-			} else {
-				errMsg = fmt.Sprintf("in-VM agent didn't respond within %s", guestReadyTimeout())
-				// Kill the dead-on-arrival VM NOW. Leaving it running leaked the
-				// CH + virtiofsd + TAP + IP forever: the CP's stale-reap treats a
-				// failed-start row as live, so nothing downstream ever cleaned it
-				// (proven: a kernel-panicked guest sat 2h on a prod host).
-				stopVM(p.SandboxID)
-				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg, "internalIp": ip}
-			}
+			errMsg = fmt.Sprintf("in-VM agent didn't respond within %s (after %d boot attempts)", guestReadyTimeout(), guestBootAttempts)
+			// VM already torn down by the loop above. failed-start row cannot be
+			// treated as live by the CP's stale-reap.
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg, "internalIp": ip}
 		}
 
 	case "sandbox.exec":
@@ -2837,6 +2903,17 @@ func releaseDeadVM(sandboxID, who string) {
 			delete(vmGpuAssignments, sandboxID)
 		}
 		vmGpuAssignmentsMu.Unlock()
+	}
+
+	// If a cold-boot retry is mid-flight for this sandbox, DON'T publish
+	// failed-start — the create handler still has a relaunch attempt and will
+	// publish the authoritative final state (running on success, failed-start if
+	// every attempt stalls). Publishing here would race that update and could
+	// flip a sandbox the retry just recovered to failed-start on the CP. Resource
+	// cleanup above already ran; only the state publish is suppressed.
+	if isBootRetrying(sandboxID) {
+		log.Printf("[host-agent] %s CH death during boot-retry — suppressing failed-start publish (handler will finalize)", sandboxID)
+		return
 	}
 
 	// Best-effort capacity release via commands/complete. No commandId to
