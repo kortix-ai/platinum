@@ -49,7 +49,20 @@ TEMPLATE_DIR="/var/platinum/data/templates/${NAME}"
 ROOTFS="${TEMPLATE_DIR}/rootfs.ext4"
 
 mkdir -p "$TEMPLATE_DIR"
-WORK=$(mktemp -d)
+# Stage the build scratch (rootfs tar + extracted tree) on the DATA disk, not the
+# root filesystem. The default `mktemp -d` lands in /tmp on the OS root disk, which
+# is small (~98G) and shared with podman's graphroot; a grown base rootfs (~6G) plus
+# the tar extraction overran it → 142× "No space left on device" during extraction,
+# failing every kortix-default build (2026-07-07). The data disk (/var/platinum/data)
+# holds the template output anyway and has terabytes free. `sudo` env_reset drops any
+# inherited TMPDIR, so we can't rely on the environment — pin the base here explicitly,
+# falling back to the system default only if the data dir is somehow unavailable.
+PT_BUILD_TMP="${PT_BUILD_TMP:-/var/platinum/data/build-tmp}"
+if mkdir -p "$PT_BUILD_TMP" 2>/dev/null; then
+  WORK=$(mktemp -d -p "$PT_BUILD_TMP")
+else
+  WORK=$(mktemp -d)
+fi
 
 # --- optional per-step profiling (PT_PROFILE=1) ---------------------------
 # Emits timing markers to STDERR only; never alters stdout or build behaviour.
@@ -133,6 +146,38 @@ CTID=$(podman create "$IMAGE")
 podman export "$CTID" > "$WORK/rootfs.tar"
 podman rm "$CTID" >/dev/null
 
+# --- PRE-BUILD CAPACITY GUARD ------------------------------------------------
+# Fail FAST and CLEAN if the build disk can't hold the whole build, instead of
+# extracting until tar hits ENOSPC mid-stream. A mid-extraction ENOSPC produced
+# 142× "No space left on device" then "tar: Exiting with failure status", failing
+# every kortix-default base build once the rootfs (texlive+libreoffice+playwright
+# +opencv/scipy/pandas ≈ 5.8 GB) plus the ext4 output overran the disk (2026-07-07).
+# The tar is already the UNCOMPRESSED rootfs (podman export is a plain tar), so its
+# byte size is a tight estimate of the extracted tree. We need room, on the WORK
+# filesystem, for concurrently: the tar itself (kept until extraction ends) + the
+# extracted tree (~tar size) + the final ext4 (FIT ≈ tar×1.4 + 256 MB, capped by
+# MAX_SIZE_MB) + a safety margin. If the ext4 output dir ($TEMPLATE_DIR) is on a
+# DIFFERENT filesystem than WORK (the normal case — both are on the data disk, but
+# a caller could split them), we don't double-count the ext4 against WORK.
+# The EXIT trap removes $WORK, so a guard trip leaves NO half-written debris.
+TAR_MB=$(( $(stat -c%s "$WORK/rootfs.tar" 2>/dev/null || echo 0) / 1048576 ))
+EXT4_EST_MB=$(( TAR_MB * 14 / 10 + 256 ))
+[ "$MAX_SIZE_MB" -gt 0 ] && [ "$EXT4_EST_MB" -gt "$MAX_SIZE_MB" ] && EXT4_EST_MB="$MAX_SIZE_MB"
+GUARD_MARGIN_MB=2048          # fs metadata, chroot apt writes, pt-init/agent/modules
+WORK_FS=$(df -P "$WORK"          | awk 'NR==2{print $6}')
+TPL_FS=$(df -P "$TEMPLATE_DIR"   | awk 'NR==2{print $6}')
+# NEED on the WORK fs: tar (already written) + extracted tree + margin, and the
+# ext4 too IFF the output lives on the same fs as WORK.
+NEED_WORK_MB=$(( TAR_MB + TAR_MB + GUARD_MARGIN_MB ))
+[ "$WORK_FS" = "$TPL_FS" ] && NEED_WORK_MB=$(( NEED_WORK_MB + EXT4_EST_MB ))
+AVAIL_WORK_MB=$(( $(df -Pm "$WORK" | awk 'NR==2{print $4}') ))
+log "capacity guard: rootfs tar ${TAR_MB} MB, est ext4 ${EXT4_EST_MB} MB → need ~${NEED_WORK_MB} MB on $(df -P "$WORK" | awk 'NR==2{print $6}'), have ${AVAIL_WORK_MB} MB"
+if [ "$AVAIL_WORK_MB" -lt "$NEED_WORK_MB" ]; then
+  echo "ERROR: insufficient build-disk space. Need ~${NEED_WORK_MB} MB on the build filesystem (rootfs tar ${TAR_MB} MB + extraction + ext4 ${EXT4_EST_MB} MB + ${GUARD_MARGIN_MB} MB margin) but only ${AVAIL_WORK_MB} MB is free at ${WORK}. Free space (reap deprecated/failed templates + prune podman images + clear build scratch) or point PT_BUILD_TMP at a larger filesystem, then retry. Aborting BEFORE extraction so nothing is half-written." >&2
+  exit 1
+fi
+# -----------------------------------------------------------------------------
+
 log "Extracting tar → working dir"
 mkdir "$WORK/rfs"
 tar -xf "$WORK/rootfs.tar" -C "$WORK/rfs"
@@ -172,18 +217,52 @@ EOF
 
 # Install minimal runtime tools required by pt-init (ip, mount, insmod).
 # Slim base images often strip these — we bring them in.
+#
+# The chroot package manager reaches out over the network. A transient mirror
+# flake there is fatal in the worst way: `apt-get update` prints
+# "W: Some index files failed to download" but exits 0, so the following
+# `apt-get install` runs against a half-populated index and reports
+# "E: Unable to locate package kmod" — the rootfs then ships without insmod and
+# the presence-gate below correctly refuses it, failing the whole build over a
+# blip. (Reproduced 2026-07-07: one kortix-default build hit exactly this while
+# every neighbouring build succeeded; the chroot apt worked again minutes later.)
+# So: run the metadata refresh in its own retriable step and treat a failed
+# refresh as retriable rather than blindly installing against a stale index.
+_pkg_retry() { # <label> <cmd...> — up to 3 attempts w/ backoff, tolerant of blips
+  local label="$1"; shift
+  local i
+  for i in 1 2 3; do
+    if chroot "$WORK/rfs" /bin/sh -c "$*" 2>&1 | tail -6; then return 0; fi
+    log "  ↻ $label failed (attempt $i/3) — retrying after ${i}s"
+    sleep "$i"
+  done
+  return 1
+}
 log "Ensuring runtime deps (iproute2, kmod, mount) are present"
 mount_chroot_kfs "$WORK/rfs"
 case "$FAMILY" in
   alpine)
-    chroot "$WORK/rfs" /sbin/apk add --no-cache iproute2 kmod util-linux 2>&1 | tail -3 || true
+    _pkg_retry "apk add" "apk add --no-cache iproute2 kmod util-linux" || true
     ;;
   debian)
-    chroot "$WORK/rfs" /bin/sh -c "DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends iproute2 kmod mount procps" 2>&1 | tail -5 || true
+    # Refresh + install, each retry re-doing the refresh. The failure we're
+    # guarding against (2026-07-07) is subtle: `apt-get update` returns 0 even
+    # when it only fetched SOME indexes ("W: Some index files failed to
+    # download … old ones used instead"), so a plain retry-on-exit-code never
+    # fires — and the very next `apt-get install` then dies with "E: Unable to
+    # locate package kmod" against the half-populated index. So (a) make the
+    # refresh itself hard-fail on ANY missing index (`--error-on=any`) so a
+    # partial blip actually triggers our retry, and (b) fold the refresh into
+    # the install retry so each install attempt runs against a freshly
+    # re-fetched index. `Acquire::Retries=3` handles same-attempt TCP blips.
+    _pkg_retry "apt-get update" \
+      "DEBIAN_FRONTEND=noninteractive apt-get update -o Acquire::Retries=3 --error-on=any" || true
+    _pkg_retry "apt-get install" \
+      "DEBIAN_FRONTEND=noninteractive apt-get update -o Acquire::Retries=3 >/dev/null 2>&1; DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends iproute2 kmod mount procps" || true
     chroot "$WORK/rfs" /bin/sh -c "rm -rf /var/lib/apt/lists/* /var/cache/apt/* 2>/dev/null" || true
     ;;
   rhel)
-    chroot "$WORK/rfs" /bin/sh -c "(microdnf install -y iproute kmod util-linux 2>&1 || dnf install -y iproute kmod util-linux 2>&1) | tail -5" || true
+    _pkg_retry "dnf install" "(microdnf install -y iproute kmod util-linux || dnf install -y iproute kmod util-linux)" || true
     ;;
 esac
 umount_chroot_kfs

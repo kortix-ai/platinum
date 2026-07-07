@@ -149,6 +149,11 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 	if err := ensureGuestModulesForBuild(); err != nil {
 		return err.Error(), err
 	}
+	// The pulled/built image is only needed for the duration of this build (the
+	// script materializes the ext4 from it). Prune it — and any other unused build
+	// images — as soon as we're done so the image store can't accumulate and fill
+	// the disk (the 2026-07-07 root-disk-full outage). Best-effort, non-fatal.
+	defer prunePodmanImages()
 	scriptCandidates := []string{
 		os.Getenv("PT_TEMPLATE_BUILDER"),
 		"/home/ubuntu/platinum/infra/scripts/template-from-docker.sh",
@@ -208,6 +213,9 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	if err := ensureGuestModulesForBuild(); err != nil {
 		return err.Error(), err
 	}
+	// Prune the just-built aec-build/* image (+ any other unused images) once the
+	// build finishes — the store must not accumulate (2026-07-07 root-disk-full).
+	defer prunePodmanImages()
 	work, err := os.MkdirTemp("", "aec-build-*")
 	if err != nil {
 		return "", err
@@ -344,6 +352,10 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 // Dockerfile + files (incl. large baked binaries) we can't express as inline
 // steps. Build output is redacted + tail-trimmed like the other build fns.
 func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Key, dockerfile, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+	// Prune the just-built aec-build/* image (+ any other unused images) once the
+	// build finishes — the store must not accumulate (2026-07-07 root-disk-full).
+	// This is the kortix-default base build path.
+	defer prunePodmanImages()
 	if s3Client == nil {
 		return "", fmt.Errorf("S3 not configured on this host")
 	}

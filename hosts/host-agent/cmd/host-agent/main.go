@@ -567,6 +567,12 @@ func main() {
 		var lastCasGC time.Time
 		for range t.C {
 			sweepUnusedTemplateRootfs()
+			// Build-store GC: reap leaked build scratch + prune unused podman images
+			// (both accumulated unbounded and filled the OS root disk to 95%, ENOSPCing
+			// every base build on 2026-07-07). Host-local, no CP coordination needed.
+			// Also warns LOUD if the build disk is running low — before a build fails.
+			gcBuildStore()
+			checkBuildDiskHeadroom()
 			// Daily CAS chunk GC: reclaim local cas-chunks that no LIVE manifest
 			// references (old template versions, deleted templates) — without it
 			// the store grows unbounded (observed: 148-204 GB / host before the
