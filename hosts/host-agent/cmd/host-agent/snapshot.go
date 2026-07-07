@@ -342,7 +342,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 	// both clone (line ~184) and non-clone (line ~245) branches above.
 	// Best-effort: snapshots without --fs have an empty fs[] and the
 	// rewrite is a no-op.
-	vfsdCmd, sockPath, vfsdErr := startVirtiofsd(sandboxID, jailDir)
+	vfsdCmd, sockPath, vfsdErr := startVirtiofsd(sandboxID, jailDir, snapCpu, snapRamMb)
 	if vfsdErr != nil {
 		log.Printf("[host-agent] %s snapshot-restore virtiofsd start failed (proceeding without fs): %v", sandboxID, vfsdErr)
 	} else {

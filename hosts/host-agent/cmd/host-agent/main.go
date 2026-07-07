@@ -2639,7 +2639,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	if !consumeSkipVirtiofs(sandboxID) {
 		var vfsdSock string
 		var vfsdErr error
-		vfsdCmd, vfsdSock, vfsdErr = startVirtiofsd(sandboxID, jailDir)
+		vfsdCmd, vfsdSock, vfsdErr = startVirtiofsd(sandboxID, jailDir, cpu, ramMb)
 		if vfsdErr != nil {
 			// Don't fail the whole spawn — virtio-fs is a feature, not the boot
 			// path. Log loudly so it shows up in ch.log review, but continue.

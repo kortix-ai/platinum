@@ -429,7 +429,7 @@ func loadAndResume(sandboxID string) (string, error) {
 	// why we don't reuse the old path). Then rewrite stop-snap/config.json's
 	// fs[*].socket to point CH at the new path — otherwise --restore would
 	// connect to the prior path and hit SocketConnect(NotFound).
-	vfsdCmd, vfsdSock, vfsdErr := startVirtiofsd(sandboxID, jailDir)
+	vfsdCmd, vfsdSock, vfsdErr := startVirtiofsd(sandboxID, jailDir, meta.Cpu, meta.RamMb)
 	if vfsdErr != nil {
 		log.Printf("[host-agent] resume %s: virtiofsd restart failed (proceeding): %v", sandboxID, vfsdErr)
 	} else {

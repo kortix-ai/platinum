@@ -36,6 +36,17 @@ package main
 // build, done once at build time, off the user's spawn path entirely. Reuses
 // the existing launch + readiness + teardown code — no parallel boot path to
 // drift from production.
+//
+// FAITHFULNESS (2026-07-07): the canary now boots WITH virtiofsd + --fs attached
+// and a real disk grow, EXACTLY like a production spawn — it no longer sets
+// skipVirtiofsForSandbox or diskGb=0. The stripped-down variant gave FALSE
+// CONFIDENCE: it passed templates whose real (fs-attached) spawns failed, because
+// it never exercised the virtio-fs vhost-user handshake that gates CH's --vsock
+// bind — the very path the virtiofsd-starvation failure lives on. Making the
+// canary faithful is only SAFE once virtiofsd is CPU-protected (launchVirtiofsd →
+// pt-vms.slice) and builds are CPU-capped (pt-builds.slice); without those two
+// fixes a build storm would false-fail this now-fs-attached canary. The three
+// ship together for exactly this reason.
 
 import (
 	"fmt"
@@ -56,11 +67,17 @@ const bootTestAttempts = 3
 // boot test only exercises kernel + rootfs + pt-init + invm-agent vsock
 // bring-up — none of which scale with the spec — so a small VM is sufficient
 // and cheap. 2 vCPU / 2 GiB comfortably boots every template image we ship
-// (kortix, suna, base debian/ubuntu/alpine). diskGb=0 so startVM does NOT grow
-// the rootfs (no truncate+resize2fs) — we test the template's natural size.
+// (kortix, suna, base debian/ubuntu/alpine).
+//
+// bootTestDiskGb is a small NON-ZERO disk so the canary also walks startVM's
+// truncate+e2fsck+resize2fs grow path (a real create always grows to disk_gb),
+// making the gate faithful to the production boot sequence rather than a
+// stripped-down subset. Small (8 GiB) so the O(fs-metadata) resize stays cheap
+// while still being a real grow.
 const (
-	bootTestCPU   = 2
-	bootTestRamMb = 2048
+	bootTestCPU    = 2
+	bootTestRamMb  = 2048
+	bootTestDiskGb = 8
 )
 
 // canonicalKernelPath is where get-vmlinux.sh stages the guest kernel and where
@@ -84,32 +101,35 @@ func bootTestTemplate(templateID, rootfsPath string) error {
 
 	var lastErr error
 	for attempt := 1; attempt <= bootTestAttempts; attempt++ {
-		// Synthetic sandbox ID: namespaced + per-attempt unique so it can never
-		// collide with a real sandbox in the vms map, and no CP reconciler will
-		// ever touch it (it isn't a row in the sandboxes table). Kept <= the
-		// TAP-name budget indirectly via the CID (TAP is derived from CID, not
-		// this string), so the length here is unconstrained.
-		sbxID := fmt.Sprintf("boottest-%s-%d-%d", templateID, time.Now().UnixNano(), attempt)
+		// Synthetic sandbox ID: namespaced ("boottest-") so it can never collide
+		// with a real sandbox in the vms map (real IDs are "sbx_…"), and no CP
+		// reconciler will ever touch it (it isn't a row in the sandboxes table).
+		//
+		// MUST BE SHORT. Now that the canary boots WITH virtiofsd (faithful path),
+		// the virtiofsd unix socket lives at
+		//   <dataRoot>/vms/<sbxID>/virtiofs-<19-digit-nanos>.sock
+		// and unix sun_path is capped at 108 bytes. The old ID embedded the full
+		// templateID + a nanosecond stamp → a 118-char socket path that silently
+		// failed to bind (EADDRINUSE/ENAMETOOLONG), so virtiofsd never came up and
+		// the canary quietly fell back to no-share — defeating the whole point of
+		// the faithful gate. A compact random suffix keeps uniqueness (per-attempt,
+		// collision-safe against concurrent builds) while leaving ample sun_path
+		// budget. templateID is still in every boot-test LOG line for forensics.
+		sbxID := fmt.Sprintf("boottest-%08x%d", rand.Uint32(), attempt)
 
-		// The canary has no share to test — skip virtiofsd so we don't spawn a
-		// virtiofsd process for a VM we throw away in seconds. vsock bring-up
-		// (the thing we're testing) is independent of the share.
-		skipVirtiofsMu.Lock()
-		skipVirtiofsForSandbox[sbxID] = true
-		skipVirtiofsMu.Unlock()
-
+		// FAITHFUL PATH: boot WITH virtiofsd + --fs attached (do NOT set
+		// skipVirtiofsForSandbox) so the canary exercises the virtio-fs vhost-user
+		// handshake that gates CH's --vsock bind — the exact path a real spawn takes
+		// and the one the virtiofsd-starvation failure lives on. A canary that
+		// skipped the share passed templates whose fs-attached spawns failed.
 		cid := allocBootTestCid()
 		t0 := time.Now()
-		_, err := startVM(sbxID, bootTestCPU, bootTestRamMb, 0 /*gpus*/, 0 /*diskGb*/, kernelPath, rootfsPath, cid, nil)
+		_, err := startVM(sbxID, bootTestCPU, bootTestRamMb, 0 /*gpus*/, bootTestDiskGb, kernelPath, rootfsPath, cid, nil)
 		if err != nil {
 			// startVM failing outright (clone/tap/CH-start error) is usually
 			// environmental, not the rootfs — but still a failure to boot. Clean
 			// up any partial state and retry.
 			stopVM(sbxID)
-			// consumeSkipVirtiofs may not have run if startVM died before it; drain
-			// the flag so a leaked entry can't affect a later same-name VM (there is
-			// none, but keep the map clean).
-			consumeSkipVirtiofs(sbxID)
 			lastErr = fmt.Errorf("boot-test attempt %d/%d: startVM: %w", attempt, bootTestAttempts, err)
 			log.Printf("[boot-test] template=%s attempt %d/%d startVM failed: %v", templateID, attempt, bootTestAttempts, err)
 			continue

@@ -41,8 +41,10 @@ package main
 // nowhere to land. See the report; do not rely on ionice alone while single-homed.
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
+	"time"
 )
 
 // buildGate bounds how many template builds run concurrently on this host. Builds
@@ -67,29 +69,54 @@ func acquireBuildSlot() { buildGate <- struct{}{} }
 func releaseBuildSlot() { <-buildGate }
 
 // lowPrioBuildCommand builds an *exec.Cmd for a build subprocess wrapped so its
-// (and its whole child process tree's) disk I/O and CPU can NEVER starve a
-// co-resident guest boot:
+// (and its whole child process tree's) disk I/O AND CPU can NEVER starve a
+// co-resident guest boot — specifically the virtio-fs vhost-user handshake that
+// gates CH's --vsock bind (root cause, 2026-07-07):
 //
-//	nice -n 10 ionice -c 3 [sudo] <argv...>
+//	systemd-run --scope --slice=pt-builds.slice -- nice -n 10 ionice -c 3 [sudo] <argv...>
 //
+//   - --slice=pt-builds.slice = CPU CGROUP CAP. This is the fix for the failure
+//     #71 could NOT prevent: nice -n 10 is only a weak scheduler *yield*, so under
+//     a build storm the podman/mkfs tree still grabbed enough CPU to starve
+//     virtiofsd's answer to CH's vhost-user handshake → CH stalled before binding
+//     --vsock → the guest never went vsock-ready → 31s timeout → failed-start.
+//     pt-builds.slice pins the ENTIRE build workload to CPUWeight=50 + CPUQuota=50%
+//     (vs pt-vms.slice's CPUWeight=10000 that now also shelters virtiofsd), so a
+//     build can never win CPU against a booting VM. The scope is transient +
+//     --collect (auto-GC'd on exit); a unique per-launch unit name avoids the
+//     systemd deactivation-window name collision (same reason launchCH suffixes).
 //   - ionice -c 3 = IDLE I/O class: the kernel dispatches this process's block I/O
 //     only when no best-effort/RT process wants the disk. A booting guest's reads
 //     run at the default best-effort class → they always preempt the build.
-//   - nice -n 10 = lower CPU priority so build CPU (podman/tar/mkfs) also yields.
+//   - nice -n 10 = lower CPU priority so build CPU (podman/tar/mkfs) also yields
+//     WITHIN the build slice (kept as belt-and-braces alongside the cgroup cap).
 //   - sudo (when we aren't root) is placed AFTER nice/ionice so the wrappers apply
 //     to sudo and are inherited by its child. sudo preserves niceness and I/O class
 //     across the exec, and podman/tar/mkfs inherit them in turn.
 //
-// Mirrors the existing backup/archive path in main.go which already runs
+// FALLBACK (dev box / slice not loaded): if pt-builds.slice isn't loaded we drop
+// the slice wrapper and keep just nice/ionice — identical to the pre-fix behaviour,
+// so local builds and un-provisioned hosts still work (without the CPU shield, which
+// only matters on a live multi-tenant host anyway). Gated on useBuildSlice (probed
+// in initLaunchMode) so we never wrap in a slice systemd would synthesise EMPTY —
+// which would look protected but carry none of the CPU cap properties.
 //
-//	nice -n 19 ionice -c 3 tar -I 'zstd -T2' ...
-//
-// for exactly this reason (RC-4). We use nice -n 10 rather than 19 because a build
-// is latency-sensitive to the USER waiting on it (a template must eventually
-// finish) whereas an hourly backup is pure background; idle I/O class is the part
-// that guarantees boots win, and it is identical to the backup path.
+// The caller's cmd.Env / cmd.Dir / CombinedOutput() all work unchanged: `systemd-run
+// --scope` runs the command as a child of THIS process (not a detached unit), so it
+// inherits our environment, working dir, and wires stdout/stderr straight through.
 func lowPrioBuildCommand(argv ...string) *exec.Cmd {
-	full := append([]string{"nice", "-n", "10", "ionice", "-c", "3"}, argv...)
+	nicedArgv := append([]string{"nice", "-n", "10", "ionice", "-c", "3"}, argv...)
+	if !useBuildSlice {
+		return exec.Command(nicedArgv[0], nicedArgv[1:]...)
+	}
+	unitName := fmt.Sprintf("pt-build-%d", time.Now().UnixNano())
+	full := append([]string{
+		"systemd-run",
+		"--scope", "--quiet", "--collect",
+		"--unit=" + unitName,
+		"--slice=pt-builds.slice",
+		"--",
+	}, nicedArgv...)
 	return exec.Command(full[0], full[1:]...)
 }
 

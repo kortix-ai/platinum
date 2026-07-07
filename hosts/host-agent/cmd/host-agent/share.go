@@ -46,7 +46,7 @@ func rewriteSnapFsSocket(cfgPath, newSock string) error {
 	return os.Rename(tmp, cfgPath)
 }
 
-func startVirtiofsd(sandboxID, jailDir string) (*exec.Cmd, string, error) {
+func startVirtiofsd(sandboxID, jailDir string, cpu, ramMb int) (*exec.Cmd, string, error) {
 	shareDir := filepath.Join(jailDir, "share")
 	if err := os.MkdirAll(shareDir, 0o775); err != nil { return nil, "", err }
 	// Per-restart unique socket path. Avoids a vhost-user Listener::Drop race
@@ -62,14 +62,23 @@ func startVirtiofsd(sandboxID, jailDir string) (*exec.Cmd, string, error) {
 	// either --fs (cold-boot) or the snapshot config's fs[*].socket field
 	// (restore) — otherwise CH won't know where to connect.
 	sockPath := filepath.Join(jailDir, fmt.Sprintf("virtiofs-%d.sock", time.Now().UnixNano()))
-	cmd := exec.Command("/usr/local/bin/virtiofsd",
-		"--socket-path", sockPath,
-		"--shared-dir", shareDir,
-		"--sandbox", "none",
-		"--cache", "auto",
-		"--xattr",
-		"--posix-acl",
-	)
+	// CGROUP PROTECTION (root cause of the 2026-07-07 virtiofsd-starvation boot
+	// failure). Until this, virtiofsd ran as a bare exec.Command → it inherited
+	// the host-agent's OWN cgroup (/system.slice/platinum-host-agent.service):
+	// nice 0, CPUWeight=100, NO CPU protection. CH is scoped into pt-vms.slice
+	// (launchCH) which has CPUWeight=10000, but virtiofsd sat OUTSIDE that shield.
+	// A podman template-build CPU-storm then starved virtiofsd of CPU → CH v52
+	// stalled on the virtio-fs vhost-user handshake BEFORE binding the --vsock
+	// socket → the guest never became vsock-ready → 31s timeout → failed-start.
+	// (SIGSTOP causation test confirmed: pausing virtiofsd reproduces the exact
+	// hang; #71's ionice is disk-only and never touched CPU.)
+	//
+	// Fix: launch virtiofsd in the SAME pt-vms.slice as its CH process, mirroring
+	// launchCH — so the build slice (pt-builds.slice, weight 100) can never win
+	// CPU against the VM workload's virtiofsd. When systemd-run is unavailable
+	// (dev box / slice not loaded) we fall back to a bare exec.Command exactly as
+	// launchCH does, so nothing regresses locally.
+	cmd := launchVirtiofsd(sandboxID, cpu, ramMb, sockPath, shareDir)
 	lg := openLogShared(jailDir, "virtiofsd.log")
 	cmd.Stdout, cmd.Stderr = lg, lg
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

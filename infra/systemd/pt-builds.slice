@@ -1,0 +1,51 @@
+[Unit]
+Description=AegentCloud template builds — CPU-capped cgroup parent for build subprocess trees
+Documentation=https://github.com/kortix-ai/platinum/blob/main/research/noisy-neighbors-and-overcommit.md
+DefaultDependencies=no
+Before=slices.target
+
+# Why this slice exists:
+#   Template builds (podman pull/export/build + mkfs.ext4 -d writing a 6-20 GB
+#   rootfs + tar) are the CPU- and disk-heaviest thing the host does. #71's
+#   nice/ionice made their DISK I/O idle-class, but nice -n 10 is only a weak
+#   CPU *yield* — under a build storm the podman/mkfs process tree still won
+#   enough CPU to starve virtiofsd's answer to CH's virtio-fs vhost-user
+#   handshake, so CH stalled BEFORE binding the guest's --vsock socket and the
+#   spawn timed out to failed-start (root cause, 2026-07-07).
+#
+#   Putting every build subprocess tree (host-agent wraps its build commands
+#   with `systemd-run --slice=pt-builds.slice`) under this slice gives builds a
+#   HARD, bounded share of host CPU that can never win against the VM workload
+#   (pt-vms.slice, CPUWeight=10000, which now also shelters virtiofsd).
+
+[Slice]
+# CPUWeight=50 (vs pt-vms.slice's 10000, vs system.slice's default 100): under
+# contention the entire build workload gets a tiny proportional share — a VM's
+# CH + virtiofsd always out-compete it. Proportional (not a hard quota) so builds
+# still run at FULL speed when the host is otherwise idle (the common case) and
+# only yield when a VM actually needs the CPU.
+CPUWeight=50
+
+# Hard ceiling as a second layer. CPUWeight above is the LOAD-BEARING guarantee
+# (proportional: under contention builds get ~0.5% share vs pt-vms.slice's 10000,
+# so a booting VM's virtiofsd always wins). This absolute cap is belt-and-braces
+# for the NON-contended edge: CPUWeight only redistributes when something else
+# wants the CPU, but a VM that is mid-boot needs its virtiofsd/CH handshake CPU
+# *immediately* — so we also stop a build storm from ever grabbing the WHOLE host.
+#
+# systemd CPUQuota=N% is N% of a SINGLE core (NOT scaled by nproc). This host has
+# 48 logical CPUs; 2400% = 24 cores = half the machine. Builds may burst to 24
+# cores when the host is otherwise idle (podman/mkfs finish fast), but 24 cores
+# are ALWAYS reserved for the VM workload + its virtiofsd handshakes — a storm can
+# never monopolise the box. Generous enough that builds are never the bottleneck
+# on a healthy host, bounded enough that they can't starve a co-resident boot.
+CPUQuota=2400%
+
+# I/O: idle-class ordering is already applied per-subprocess by #71's ionice -c 3;
+# a low slice IOWeight reinforces it at the cgroup level so builds lose the disk
+# to VMs under contention too.
+IOWeight=10
+
+# Task ceiling — podman + buildah + mkfs fan out a few hundred tasks per build;
+# bound generously.
+TasksMax=8192
