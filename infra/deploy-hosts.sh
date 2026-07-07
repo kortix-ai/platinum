@@ -145,6 +145,16 @@ for H in "${HOSTS[@]}"; do
     fi
     sudo rm -rf /tmp/pt-staging
 
+    # cgroup CPU-protection slices (pt-vms.slice shelters CH+virtiofsd, pt-builds.slice
+    # caps build CPU). The host-agent's initLaunchMode() probes these at startup and
+    # falls back to NO protection (the #73 virtiofsd-starvation boot bug) if they're
+    # not loaded. They were hand-installed on node-1 and never wired into bring-up, so
+    # a fresh host or a rebooted one silently lost the shield. Install + daemon-reload
+    # BEFORE the restart so the agent's next probe finds them loaded. Idempotent
+    # (install overwrites; slices are inert until a systemd-run --slice references them).
+    sudo install -m 0644 /opt/platinum/infra/systemd/pt-vms.slice /opt/platinum/infra/systemd/pt-builds.slice /etc/systemd/system/
+    sudo systemctl daemon-reload
+
     # ── health-gated restart ──────────────────────────────────────────────
     pre_ch=\$(pgrep -cf cloud-hypervisor || echo 0)
     restart_epoch=\$(date +%s)

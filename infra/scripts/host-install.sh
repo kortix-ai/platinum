@@ -230,6 +230,16 @@ fi
 chmod 0600 /etc/platinum/host.env
 
 log "6/7 systemd unit + start"
+# cgroup slices FIRST, before the host-agent unit — the agent's initLaunchMode()
+# probes `systemctl show pt-vms.slice/pt-builds.slice LoadState=loaded` at startup
+# and falls back to NO CPU protection (virtiofsd/build starvation, the #73 bug) if
+# they aren't loaded. Historically these were hand-installed on node-1 and NOTHING
+# in bring-up shipped them, so a fresh host — or any host after a reboot — silently
+# lost the shield. Install both + daemon-reload here so they're loaded before the
+# host-agent's first probe. Idempotent (install overwrites; slices are inert until a
+# systemd-run --slice references them).
+install -m 0644 infra/systemd/pt-vms.slice infra/systemd/pt-builds.slice /etc/systemd/system/
+systemctl daemon-reload
 install -m 0644 infra/systemd/platinum-host-agent.service /etc/systemd/system/
 mkdir -p /etc/systemd/system/platinum-host-agent.service.d
 cat > /etc/systemd/system/platinum-host-agent.service.d/override.conf <<'OVR'

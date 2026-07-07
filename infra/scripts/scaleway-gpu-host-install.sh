@@ -64,6 +64,12 @@ ZONE=fr-par-2
 HOSTENV
 chmod 0600 /etc/platinum/host.env
 
+# cgroup CPU-protection slices BEFORE the host-agent unit — its initLaunchMode()
+# probes pt-vms.slice/pt-builds.slice at startup and falls back to NO protection
+# (the #73 virtiofsd-starvation boot bug) if they aren't loaded. Install +
+# daemon-reload so they're loaded before the agent's first probe. Idempotent.
+install -m 0644 infra/systemd/pt-vms.slice infra/systemd/pt-builds.slice /etc/systemd/system/
+systemctl daemon-reload
 install -m 0644 infra/systemd/platinum-host-agent.service /etc/systemd/system/
 mkdir -p /etc/systemd/system/platinum-host-agent.service.d
 cat > /etc/systemd/system/platinum-host-agent.service.d/override.conf <<'OVR'
