@@ -69,6 +69,110 @@ func startVirtiofsd(sandboxID, jailDir string, cpu, ramMb int) (*exec.Cmd, strin
 	return cmd, sockPath, nil
 }
 
+// attachShareHotplug attaches the per-sandbox virtio-fs share to an ALREADY-RUNNING,
+// already-ready guest — the durable fix for the cold-boot vhost-user disconnect-loop.
+//
+// WHY POST-READY HOT-PLUG (root cause, reproduced 2026-07-08 on node-1): CH v52
+// aborts the whole VMM thread if the vhost-user socket breaks DURING virtio device
+// activation (the guest kernel probing the fs device at boot). Any virtiofsd hiccup
+// in that boot window kills CH with ActivateVirtioDevices(...BrokenPipe) — and the
+// slower/more-loaded the cold boot, the wider that window, the likelier the kill.
+// A HOT-PLUG (`ch-remote add-fs` after the guest is up) is on a completely different
+// CH code path: a broken/missing backend returns a graceful API error and CH STAYS
+// ALIVE (proven on node-1: add-fs to a dead socket → InternalServerError, VM healthy).
+// So the share can never take the boot down again; worst case it just doesn't attach.
+//
+// Sequence (all best-effort, never fails the sandbox):
+//  1. start virtiofsd at a fresh per-jail socket path
+//  2. `ch-remote add-fs tag=pt-share,socket=...` to plug the device into the live VM
+//  3. tell the guest to `mount -t virtiofs pt-share /mnt/pt-share` via invm-agent exec
+//  4. publish the daemon handle to vms[id].virtiofsdCmd (so stopVM reaps it) and start
+//     superviseVirtiofsd so a later daemon exit is respawned (still non-fatal now).
+//
+// Runs in its own goroutine off the ready path; the guest is already usable without
+// the share, so none of this blocks or can fail the spawn. epoch guards against a
+// stop→start that reused the sandbox id landing this attach onto the wrong VM.
+func attachShareHotplug(sandboxID, jailDir string, cpu, ramMb int, epoch uint64) {
+	// Re-check the VM is still the live one we were asked to attach to.
+	vmsMu.Lock()
+	v, ok := vms[sandboxID]
+	if !ok || v == nil || v.epoch != epoch {
+		vmsMu.Unlock()
+		return
+	}
+	apiSock := v.apiSock
+	vmsMu.Unlock()
+
+	shareDir := filepath.Join(jailDir, "share")
+	cmd, sockPath, err := startVirtiofsd(sandboxID, jailDir, cpu, ramMb)
+	if err != nil {
+		log.Printf("[host-agent] %s share hot-plug: virtiofsd start failed (no share): %v", sandboxID, err)
+		return
+	}
+
+	// Plug the device into the running VM. Non-fatal: on error CH stays alive.
+	if out, herr := chRemoteCtx(apiSock, 15*time.Second, "add-fs",
+		fmt.Sprintf("tag=pt-share,socket=%s,num_queues=1,queue_size=1024", sockPath)); herr != nil {
+		log.Printf("[host-agent] %s share hot-plug: add-fs failed (no share, VM healthy): %v: %s", sandboxID, herr, string(out))
+		killVirtiofsd(cmd)
+		return
+	}
+
+	// Publish the daemon handle before the guest mount so stopVM/releaseDeadVM reap
+	// it, and re-check liveness under the lock (a teardown may have landed during
+	// add-fs). If we lost the race, kill the daemon we just made and bail.
+	vmsMu.Lock()
+	v, ok = vms[sandboxID]
+	if !ok || v == nil || v.epoch != epoch {
+		vmsMu.Unlock()
+		killVirtiofsd(cmd)
+		return
+	}
+	v.virtiofsdCmd = cmd
+	vmsMu.Unlock()
+
+	// Ask the guest to mount the freshly-plugged device. Wait (bounded) for the
+	// guest to be ready first — the create path only calls us post-ready, but
+	// resize_boot calls right after startVM, so self-sequence to be caller-agnostic.
+	if !waitForGuestReady(sandboxID, 20*time.Second) {
+		log.Printf("[host-agent] %s share hot-plug: guest not ready for mount within 20s (device plugged, unmounted)", sandboxID)
+		return
+	}
+	// The guest kernel probes the freshly hot-plugged virtio-fs PCI device a beat
+	// after add-fs returns; a mount issued before that probe finishes fails ("unknown
+	// filesystem"/no device) and leaves /mnt/pt-share a plain dir. Retry until the
+	// device is mountable (bounded). pt-init already `mkdir /mnt/pt-share`; the mount
+	// is idempotent. Best-effort — the device is attached regardless.
+	mounted := false
+	for i := 0; i < 25; i++ {
+		out, mErr := guestExec(sandboxID, []string{"sh", "-c",
+			"mountpoint -q /mnt/pt-share || mount -t virtiofs pt-share /mnt/pt-share"}, 10*time.Second)
+		if mErr == nil {
+			// guestExec returns map[string]any{"exit_code": int, ...} (see vsockclient.go).
+			if r, ok := out.(map[string]any); ok {
+				if ec, ok := r["exit_code"].(int); ok && ec == 0 {
+					mounted = true
+					break
+				}
+			} else {
+				mounted = true // unexpected envelope — treat as mounted
+				break
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if mounted {
+		log.Printf("[host-agent] %s share hot-plugged + mounted at /mnt/pt-share (post-ready, boot never carried virtio-fs)", sandboxID)
+	} else {
+		log.Printf("[host-agent] %s share hot-plugged (device attached) but guest mount didn't settle — /mnt/pt-share usable after a manual mount", sandboxID)
+	}
+
+	// Supervise the hot-plugged daemon so a later exit is respawned. Now strictly
+	// non-fatal: the VM is long past device activation, so a daemon exit degrades
+	// only the share (never kills CH) — the supervisor keeps it healed where it can.
+	go superviseVirtiofsd(sandboxID, jailDir, shareDir, sockPath, cpu, ramMb, epoch, cmd)
+}
+
 // spawnVirtiofsdAt launches ONE virtiofsd process bound to the exact sockPath
 // given and waits (≤2 s) for the socket to appear. Factored out of
 // startVirtiofsd so the supervisor (superviseVirtiofsd) can RE-launch at the

@@ -133,10 +133,15 @@ func saveHostKey(token string) {
 type vmEntry struct {
 	cmd *exec.Cmd
 	// virtiofsdCmd is the per-sandbox virtio-fs daemon. It exports
-	// <jailDir>/share to the guest (mounted at /mnt/pt-share by pt-init).
-	// nil when the host-agent was built/run against an older spawn path; we
-	// always start one on new spawns.
+	// <jailDir>/share to the guest (mounted at /mnt/pt-share). On the cold-boot
+	// path it is nil until attachShareHotplug hot-plugs the share AFTER the guest
+	// is ready (the boot must carry no fs device — see startVM's wantShare block).
+	// The snapshot/restore paths still populate it at launch. Guarded by vmsMu.
 	virtiofsdCmd *exec.Cmd
+	// wantShare records that this cold-boot sandbox should get the virtio-fs share
+	// hot-plugged once it's ready (false for warm-pool skipVirtiofs spawns). Read
+	// by the create/resize caller to decide whether to call attachShareHotplug.
+	wantShare bool
 	jailDir      string
 	apiSock      string
 	vsockCid     uint32
@@ -1400,14 +1405,15 @@ func handle(ctx context.Context, c hostCommand) {
 			skipVirtiofsMu.Unlock()
 		}
 		// Cold-boot the guest, retrying the WHOLE VM bring-up once if it doesn't
-		// reach vsock-ready in time. Root cause (proven 2026-07-07, session
-		// c6fef0b5): a guest can boot cleanly (startVM OK) yet its virtiofsd
-		// exits ~1s after CH connects — CH then blocks on the dead vhost-user
-		// --fs backend BEFORE it binds the --vsock socket, so vsock.sock never
-		// appears and waitForGuestReady burns the full 30s → failed-start. Same
-		// user-visible symptom ("in-VM agent didn't respond within 30s") also
-		// covers a transient contention stall or a virtio-net RX stall. ALL of
-		// these are TRANSIENT: a fresh CH+virtiofsd relaunch comes up in ~1.5s.
+		// reach vsock-ready in time. The virtio-fs-at-boot failure this once papered
+		// over is now ROOT-FIXED (2026-07-08): virtio-fs is no longer attached at
+		// boot — a virtiofsd hiccup during device activation used to fatally
+		// BrokenPipe-kill CH (ActivateVirtioDevices), especially on slow/loaded cold
+		// boots; the share is now hot-plugged post-ready (see startVM's wantShare
+		// block + attachShareHotplug), which CH treats non-fatally. The retry stays
+		// as a backstop for the OTHER transient causes of "in-VM agent didn't respond
+		// within 30s": a contention stall or a virtio-net RX stall. Both are
+		// TRANSIENT — a fresh CH relaunch comes up in ~1.5s.
 		//
 		// Before this, a single stall hard-failed to failed-start and the ONLY
 		// recovery was the CP re-driving onto another host — but the contention
@@ -1456,6 +1462,15 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else if ready {
 			markBootReady(p.SandboxID) // exempt from the boot-watchdog: it came up
+			// Attach the virtio-fs share now that the guest is READY (never at boot —
+			// see startVM's wantShare block for the disconnect-loop root cause). Async +
+			// best-effort: the sandbox is already usable, so this can't block or fail it.
+			vmsMu.Lock()
+			v, vok := vms[p.SandboxID]
+			vmsMu.Unlock()
+			if vok && v != nil && v.wantShare {
+				go attachShareHotplug(p.SandboxID, v.jailDir, v.cpu, v.ramMb, v.epoch)
+			}
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		} else {
 			errMsg = fmt.Sprintf("in-VM agent didn't respond within %s (after %d boot attempts)", guestReadyTimeout(), guestBootAttempts)
@@ -1836,6 +1851,13 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else if waitForGuestReady(p.SandboxID, 30*time.Second) {
 			_ = os.RemoveAll(stageDir)
+			// Hot-plug the virtio-fs share post-ready (never at boot — see startVM).
+			vmsMu.Lock()
+			bv, bok := vms[p.SandboxID]
+			vmsMu.Unlock()
+			if bok && bv != nil && bv.wantShare {
+				go attachShareHotplug(p.SandboxID, bv.jailDir, bv.cpu, bv.ramMb, bv.epoch)
+			}
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 			result = map[string]any{"ok": true, "ip": ip, "took_ms": time.Since(t0).Milliseconds()}
 		} else {
@@ -2063,6 +2085,15 @@ func handle(ctx context.Context, c hostCommand) {
 			// cpu/ram) so a later host-loss→stopped→start can't --restore an
 			// incompatible snapshot. The next /stop writes a fresh one.
 			_ = os.RemoveAll(filepath.Join(jailDir, "stop-snap"))
+			// Hot-plug the virtio-fs share post-boot (never at boot — see startVM's
+			// wantShare block). attachShareHotplug self-waits for guest readiness, so
+			// it's safe to fire here even though resize_boot doesn't gate on ready.
+			vmsMu.Lock()
+			rv, rok := vms[p.SandboxID]
+			vmsMu.Unlock()
+			if rok && rv != nil && rv.wantShare {
+				go attachShareHotplug(p.SandboxID, rv.jailDir, rv.cpu, rv.ramMb, rv.epoch)
+			}
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ipR}
 		}
 
@@ -2715,28 +2746,34 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	vsockSock := filepath.Join(jailDir, "vsock.sock")
 	args = append(args, "--vsock", fmt.Sprintf("cid=%d,socket=%s", vsockCid, vsockSock))
 
-	// virtio-fs share. Spawned before CH so the socket exists when CH binds.
-	// num_queues=1 keeps the daemon small; queue_size=1024 is the CH default
-	// and matches what virtiofsd expects. Tag must match the guest mount.
+	// virtio-fs share: DELIBERATELY NOT attached at boot.
 	//
-	// Warm-pool snapshot builders skip this — CH cannot snapshot/restore the
-	// vhost-user handshake state, so a snapshot taken with --fs attached can
-	// never be cleanly restored. Restored clones with stale virtio-fs state
-	// hang during resume.
-	var vfsdCmd *exec.Cmd
-	var vfsdSock string // "" when no share (skipVirtiofs or start failed) — supervisor is skipped
-	if !consumeSkipVirtiofs(sandboxID) {
-		var vfsdErr error
-		vfsdCmd, vfsdSock, vfsdErr = startVirtiofsd(sandboxID, jailDir, cpu, ramMb)
-		if vfsdErr != nil {
-			// Don't fail the whole spawn — virtio-fs is a feature, not the boot
-			// path. Log loudly so it shows up in ch.log review, but continue.
-			log.Printf("[host-agent] %s virtiofsd FAILED — sandbox will boot without share: %v", sandboxID, vfsdErr)
-			vfsdSock = ""
-		} else {
-			args = append(args, "--fs", fmt.Sprintf("tag=pt-share,socket=%s,num_queues=1,queue_size=1024", vfsdSock))
-		}
-	}
+	// ROOT CAUSE of the cold-boot disconnect-loop (deterministically reproduced
+	// 2026-07-08 on node-1, both sides): CH v52 treats a vhost-user socket that
+	// breaks DURING virtio device ACTIVATION as a FATAL VMM error. When the guest
+	// kernel probes the virtio-fs device at boot (pt-init's `mount -t virtiofs`,
+	// ~1.1-1.5s in), CH runs VhostUserSetFeatures on the backend; if virtiofsd's
+	// connection drops in that exact window the VMM thread aborts with:
+	//   ActivateVirtioDevices(...VhostUserSetFeatures(...SocketBroken(BrokenPipe)))
+	// → CH exits → guest gone → "vsock unreachable" → failed-start. On a SLOW/
+	// LOADED cold boot the activation window is wide, so a transient virtiofsd
+	// hiccup lands inside it far more often. superviseVirtiofsd cannot heal this:
+	// by the time it respawns the daemon, CH is ALREADY DEAD (proven: killing
+	// virtiofsd at boot+1.1s dies with the exact BrokenPipe chain, respawn or not).
+	//
+	// THE FIX: never put virtio-fs on the boot critical path. Boot the guest with
+	// ZERO fs device (nothing to BrokenPipe-kill CH), then HOT-PLUG the share via
+	// `ch-remote add-fs` AFTER the guest is ready (attachShareHotplug, called by
+	// the create/resize caller). A hot-plug against a broken/missing virtiofsd
+	// returns a graceful API error and CH STAYS ALIVE (proven on node-1) — the
+	// exact opposite of the fatal boot-time activation. The share still mounts and
+	// works end-to-end (proven: cat /mnt/pt-share/HOSTFILE after hot-plug). We keep
+	// --memory shared=on unconditionally (above) so the hot-plug's vhost-user
+	// backend has the shared-memory region it needs.
+	//
+	// skipVirtiofs (warm-pool snapshot builders) still means "no share at all":
+	// consume the flag here so those spawns never hot-plug either.
+	wantShare := !consumeSkipVirtiofs(sandboxID)
 	// VFIO GPU passthrough: pass `gpus` PCI devices from the host's vfio-pci
 	// bound pool (detectGPUs() at register time). CH gets `--device path=/sys/bus/...`.
 	if gpus > 0 {
@@ -2762,8 +2799,8 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	if err := cmd.Start(); err != nil {
 		// The vmEntry isn't tracked until below, so watchCHExit() won't run to
 		// reap these — release everything startVM acquired above, or a failed CH
-		// start leaks the virtiofsd process and (worse) the GPU BDF forever.
-		killVirtiofsd(vfsdCmd)
+		// start leaks the GPU BDF forever. (No virtiofsd is started at boot now —
+		// the share is hot-plugged post-ready — so there's nothing to kill here.)
 		vmGpuAssignmentsMu.Lock()
 		if bdfs, ok := vmGpuAssignments[sandboxID]; ok {
 			releaseGPUs(bdfs)
@@ -2794,10 +2831,11 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	epoch := bootEpochCounter.Add(1)
 	vmsMu.Lock()
 	vms[sandboxID] = &vmEntry{
-		cmd: cmd, virtiofsdCmd: vfsdCmd,
+		cmd: cmd, // virtiofsdCmd is nil until attachShareHotplug wires it
 		jailDir: jailDir, apiSock: apiSock,
 		vsockCid: vsockCid, tapName: tapName, ip: ip, mac: mac,
 		cpu: cpu, ramMb: ramMb, epoch: epoch,
+		wantShare: wantShare,
 	}
 	vmsMu.Unlock()
 
@@ -2805,15 +2843,11 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	// control plane releases capacity + the user sees the truth on /sandboxes/:id.
 	go watchCHExit(sandboxID, cmd)
 
-	// DURABLE FIX for the virtiofsd early-exit (see superviseVirtiofsd): stock
-	// virtiofsd 1.x exits the instant CH drops its vhost-user connection, and CH
-	// v52 expects a reconnectable backend. This supervisor respawns virtiofsd at
-	// the SAME socket path so CH's built-in 60 s reconnect re-attaches it with no
-	// VM disruption — turning the boot retry from the fix into a mere backstop.
-	// Only when a share is actually attached (vfsdSock != "").
-	if vfsdCmd != nil && vfsdSock != "" {
-		go superviseVirtiofsd(sandboxID, jailDir, filepath.Join(jailDir, "share"), vfsdSock, cpu, ramMb, epoch, vfsdCmd)
-	}
+	// The virtio-fs share is attached AFTER the guest reaches ready, via
+	// attachShareHotplug (called by the create/resize caller once waitForGuestReady
+	// returns). It is NOT started here — see the wantShare comment above for why the
+	// boot path must carry no fs device. The supervisor is started by
+	// attachShareHotplug for the hot-plugged daemon.
 
 	// Boot-readiness watchdog: a corrupt-rootfs guest kernel-panics at init and
 	// pins a vCPU forever WITHOUT CH ever exiting — so watchCHExit (which blocks
