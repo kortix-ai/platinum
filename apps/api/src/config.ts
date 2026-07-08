@@ -103,6 +103,15 @@ export const REGISTRY: Record<string, CfgDef> = {
   // an org can also carry explicit per-field numbers that override its tier.
   'limits.tiers':             { type: 'json',   default: { free: { sandboxes: 25, inflight: 10, templates: 10 }, pro: { sandboxes: 100, inflight: 25, templates: 50 }, enterprise: { sandboxes: 500, inflight: 50, templates: 500 } }, category: 'limits', description: 'Named limit tiers: {"<tier>":{"sandboxes":N,"inflight":M,"templates":T}}. Assign an org to a tier via limits.org_overrides[orgId].tier.' },
   'limits.org_overrides':     { type: 'json',   default: {},  category: 'limits', description: 'Per-org limit assignments: {"<orgId>":{"tier":"pro"}} to put an org on a named tier, or explicit {"sandboxes":N,"inflight":M,"templates":T} (explicit numbers override the tier). Absent orgs use the defaults above.' },
+  // Retention: how many days a STOPPED sandbox may sit on local host disk
+  // before the reconciler auto-archives it (stopped → tar+zstd to S3 → local
+  // dir freed → state='archived'; a start re-fetches and resumes it — offload,
+  // never delete). This is the DEFAULT/MAX an org's boxes get. An org can LOWER
+  // it via limits.org_overrides[orgId].maxRetentionDays (or its tier), but the
+  // resolver hard-clamps to RETENTION_CEILING_DAYS (30) — no org can raise it
+  // above the platform ceiling. Persistent create defaults auto_archive_days to
+  // this; the create handler then min()'s it with the ceiling.
+  'limits.max_retention_days': { type: 'number', default: 7, min: 1, max: 30, category: 'limits', description: 'Default days a STOPPED sandbox stays on local disk before auto-archiving to S3 (offload, resumable, never deleted). Per-org lower via limits.org_overrides[orgId].maxRetentionDays or its tier. Hard platform ceiling is 30 days regardless.' },
   // ── prepaid credits / Stripe billing ───────────────────────────────────
   // OFF by default: when on, the 60s usage sampler DEBITS each org's credit
   // balance (billing.ts) AND POST /v1/sandboxes is refused with 402 once an
@@ -145,6 +154,7 @@ export const K = {
   ORG_MAX_TEMPLATES:'limits.org_max_templates',
   ORG_OVERRIDES:    'limits.org_overrides',
   TIERS:            'limits.tiers',
+  MAX_RETENTION_DAYS: 'limits.max_retention_days',
   BILLING_ENFORCED: 'flags.billing_enforced',
   CREDIT_PACKS:     'billing.credit_packs',
   CUSTOM_AMOUNT:    'billing.custom_amount',
@@ -204,20 +214,38 @@ export const cfgJson   = <T = any>(key: string): T => effective(key) as T;
 // {tier:"pro",templates:9999} adopts pro but bumps templates, and a bare
 // {sandboxes:N,...} (legacy, no tier) keeps working unchanged. Never throws: any
 // malformed map/tier yields defaults.
-export function orgLimits(orgId: string): { sandboxes: number; inflight: number; templates: number } {
-  const def = { sandboxes: cfgNumber(K.ORG_MAX_SANDBOXES), inflight: cfgNumber(K.ORG_MAX_INFLIGHT), templates: cfgNumber(K.ORG_MAX_TEMPLATES) };
+// Hard platform ceiling on auto-archive retention. No org — via override, tier,
+// or the config default — can keep a stopped box on local disk longer than this
+// before it's offloaded to S3. Hardcoded (not an env knob) on purpose.
+export const RETENTION_CEILING_DAYS = 30;
+
+export function orgLimits(orgId: string): { sandboxes: number; inflight: number; templates: number; maxRetentionDays: number } {
+  const clampRet = (n: number) => Math.min(Math.max(1, n), RETENTION_CEILING_DAYS);
+  const def = {
+    sandboxes: cfgNumber(K.ORG_MAX_SANDBOXES),
+    inflight: cfgNumber(K.ORG_MAX_INFLIGHT),
+    templates: cfgNumber(K.ORG_MAX_TEMPLATES),
+    maxRetentionDays: clampRet(cfgNumber(K.MAX_RETENTION_DAYS)),
+  };
   try {
-    const map = cfgJson<Record<string, { tier?: string; sandboxes?: number; inflight?: number; templates?: number }>>(K.ORG_OVERRIDES) || {};
+    const map = cfgJson<Record<string, { tier?: string; sandboxes?: number; inflight?: number; templates?: number; maxRetentionDays?: number }>>(K.ORG_OVERRIDES) || {};
     const o = map?.[orgId];
     if (!o) return def;
-    const tiers = cfgJson<Record<string, { sandboxes?: number; inflight?: number; templates?: number }>>(K.TIERS) || {};
+    const tiers = cfgJson<Record<string, { sandboxes?: number; inflight?: number; templates?: number; maxRetentionDays?: number }>>(K.TIERS) || {};
     const base = (o.tier && tiers[o.tier]) ? tiers[o.tier] : {};
-    const pick = (k: 'sandboxes' | 'inflight' | 'templates'): number => {
+    const pick = (k: 'sandboxes' | 'inflight' | 'templates' | 'maxRetentionDays'): number => {
       const explicit = Number(o[k]);   if (Number.isFinite(explicit) && explicit > 0) return explicit;
       const fromTier = Number(base[k]); if (Number.isFinite(fromTier) && fromTier > 0) return fromTier;
       return def[k];
     };
-    return { sandboxes: pick('sandboxes'), inflight: pick('inflight'), templates: pick('templates') };
+    // maxRetentionDays is hard-clamped to the ceiling: an org can LOWER it, never
+    // raise it above 30 (a bogus 9999 override falls back to the ceiling).
+    return {
+      sandboxes: pick('sandboxes'),
+      inflight: pick('inflight'),
+      templates: pick('templates'),
+      maxRetentionDays: clampRet(pick('maxRetentionDays')),
+    };
   } catch { return def; }
 }
 
