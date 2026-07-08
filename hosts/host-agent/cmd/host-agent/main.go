@@ -313,6 +313,44 @@ func isBootRetrying(sandboxID string) bool {
 	return bootRetrying[sandboxID]
 }
 
+// bootActive counts guests currently in their cold-boot window (from the moment
+// the spawn goroutine starts materialize/clone until the guest reaches vsock-
+// ready or fails all attempts). It is the I/O-contention guard for cold boots.
+//
+// WHY: a co-resident `podman build` (per-project ppwarm bake) or the cas-warmer's
+// per-chunk stat sweep saturates the disk queue enough that a booting guest's
+// virtio-blk reads stall past the ready deadline — the guest never reaches
+// vsock-ready and the whole create fails 4/4 attempts (~60s + failed-start,
+// isolated on prod 2026-07-08: EVERY new-project first session failed because
+// comp kicks a ppwarm build on the same host as the boot). ionice/nice + the
+// pt-builds.slice CPU cap were NOT enough — the failure is disk-latency, not CPU.
+//
+// A cold boot only needs ~2-10s of unstarved I/O to bring the guest up. So while
+// ANY guest is booting we (1) pause the cas-warmer and (2) hold new build heavy-
+// phases off. Both are background/async — deferring them a few seconds costs
+// nothing user-facing but keeps the boot's rootfs reads off a saturated queue.
+var (
+	bootActiveMu sync.Mutex
+	bootActive   int
+)
+
+func addBootActive(delta int) {
+	bootActiveMu.Lock()
+	bootActive += delta
+	if bootActive < 0 {
+		bootActive = 0
+	}
+	bootActiveMu.Unlock()
+}
+
+// guestBooting reports whether any guest is in its cold-boot window right now.
+// Read by the cas-warmer throttle and the build slot acquire to yield the disk.
+func guestBooting() bool {
+	bootActiveMu.Lock()
+	defer bootActiveMu.Unlock()
+	return bootActive > 0
+}
+
 // peekPendingEnv returns the per-sandbox env map WITHOUT draining it. Caller
 // writes it into the overlay rootfs before CH boots.
 //
@@ -508,7 +546,12 @@ func main() {
 			}
 			log.Printf("[host-agent] warmer cpu-throttle threshold: >%.0f%%", warmerCpuLimit)
 			casWarm = cas.NewWarmer(c.Mc(), c.Bucket(), func() bool {
-				return latestCPUUsedPct() > warmerCpuLimit
+				// Pause on EITHER a CPU ceiling OR an in-flight cold boot. The
+				// warmer's per-chunk stat sweep (20480 stats per 20 GB template)
+				// is disk-metadata-heavy; letting it run while a guest boots
+				// stretches the guest's virtio-blk reads past the ready deadline
+				// (root cause of the 2026-07-08 new-project first-boot failures).
+				return guestBooting() || latestCPUUsedPct() > warmerCpuLimit
 			})
 			log.Printf("[host-agent] s3: enabled bucket=%s endpoint=%s region=%s prefix=%q (chunked-template materializer + warmer ready)",
 				cfg.Bucket, cfg.Endpoint, cfg.Region, cfg.Prefix)
@@ -693,6 +736,11 @@ func main() {
 
 	// 4. Heartbeat loop
 	go heartbeatLoop(ctx)
+
+	// Freeze in-flight template builds while any guest is in its cold-boot window
+	// so uncapped buildah I/O can't starve the boot's virtio-blk reads (the
+	// new-project first-session failure, 2026-07-08). See buildio.go.
+	go runBuildPauseWatcher()
 
 	// 5. Command poll loop
 	pollLoop(ctx)
@@ -1373,6 +1421,12 @@ func handle(ctx context.Context, c hostCommand) {
 			} `json:"volumes"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		// Mark a cold boot in progress for the WHOLE spawn (materialize → clone →
+		// boot-ready loop). While set, the cas-warmer pauses and new build heavy-
+		// phases hold off so the booting guest's virtio-blk reads aren't starved off
+		// a saturated disk queue (the ppwarm-build-during-boot failure, 2026-07-08).
+		addBootActive(1)
+		defer addBootActive(-1)
 		// Chunked-template fetch (no-op if file already present locally or
 		// if no manifest was supplied). Runs BEFORE startVM so the existing
 		// pre-flight stat check + reflink-clone path see a normal file.
@@ -1404,26 +1458,35 @@ func handle(ctx context.Context, c hostCommand) {
 			skipVirtiofsForSandbox[p.SandboxID] = true
 			skipVirtiofsMu.Unlock()
 		}
-		// Cold-boot the guest, retrying the WHOLE VM bring-up once if it doesn't
-		// reach vsock-ready in time. The virtio-fs-at-boot failure this once papered
+		// Cold-boot the guest, retrying the WHOLE VM bring-up if it doesn't reach
+		// vsock-ready in time. The virtio-fs-at-boot failure this once papered
 		// over is now ROOT-FIXED (2026-07-08): virtio-fs is no longer attached at
 		// boot — a virtiofsd hiccup during device activation used to fatally
 		// BrokenPipe-kill CH (ActivateVirtioDevices), especially on slow/loaded cold
 		// boots; the share is now hot-plugged post-ready (see startVM's wantShare
 		// block + attachShareHotplug), which CH treats non-fatally. The retry stays
-		// as a backstop for the OTHER transient causes of "in-VM agent didn't respond
-		// within 30s": a contention stall or a virtio-net RX stall. Both are
-		// TRANSIENT — a fresh CH relaunch comes up in ~1.5s.
+		// as a backstop for the OTHER transient cause of "in-VM agent didn't respond":
+		// an intermittent CH-v52 virtio/vsock device-activation MISS where the guest
+		// kernel finishes early boot (reaches pt-init, registers PF_VSOCK) but the
+		// vsock device never becomes usable, so invm-agent's :18047 listener is
+		// unreachable and the box hangs for the whole ready timeout. Isolated on
+		// prod 2026-07-08: same template/host/config boots in ~1.6s most times but a
+		// fraction of cold boots hang; a FRESH CH relaunch (new virtio/vsock init)
+		// clears it deterministically — 3 forced relaunches in a row all came up.
 		//
-		// Before this, a single stall hard-failed to failed-start and the ONLY
-		// recovery was the CP re-driving onto another host — but the contention
-		// window that caused it usually persisted for both attempts, so the user
-		// ate ~36s AND got a dead box. An in-host relaunch closes the loop where
-		// the failure happens, in ~1.5s, on the SAME already-materialized rootfs
-		// (no re-clone, no re-schedule). 2 attempts (not more): a genuinely
-		// broken guest — corrupt rootfs, kernel panic — fails BOTH and we surface
-		// failed-start honestly without looping; a transient fault clears on retry.
-		const guestBootAttempts = 2
+		// STAGED, FAST relaunch. A healthy guest answers vsock in ~1.6s; a hung one
+		// never will. So the old "2 attempts × the full 30s ready timeout" burned
+		// 60s AND still handed comp a dead box when BOTH attempts happened to hit the
+		// activation miss (comp's create waits 60s → gives up). Instead give each
+		// attempt a SHORT first-boot deadline and take MORE attempts: a transient
+		// hang is escaped in seconds, not 30s, so several fresh CH relaunches fit
+		// inside the same budget and the odds all of them hit the miss are tiny.
+		// Later attempts get a longer deadline so a genuinely slow-but-healthy boot
+		// (heavy host load) is never falsely failed. A truly broken guest (corrupt
+		// rootfs / kernel panic) fails every attempt and we surface failed-start
+		// honestly. Deadlines cap at ~48s total — comfortably under comp's 60s wait.
+		attemptDeadlines := []time.Duration{8 * time.Second, 8 * time.Second, 12 * time.Second, guestReadyTimeout()}
+		guestBootAttempts := len(attemptDeadlines)
 		var ip string
 		var err error
 		var ready bool
@@ -1439,7 +1502,7 @@ func handle(ctx context.Context, c hostCommand) {
 				break
 			}
 			tReady := time.Now()
-			ready = waitForGuestReady(p.SandboxID, guestReadyTimeout())
+			ready = waitForGuestReady(p.SandboxID, attemptDeadlines[attempt-1])
 			log.Printf("[perf] %s waitGuestReady=%dms total=%dms (attempt %d/%d)", p.SandboxID, time.Since(tReady).Milliseconds(), time.Since(t0).Milliseconds(), attempt, guestBootAttempts)
 			if ready {
 				break
@@ -1473,7 +1536,7 @@ func handle(ctx context.Context, c hostCommand) {
 			}
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		} else {
-			errMsg = fmt.Sprintf("in-VM agent didn't respond within %s (after %d boot attempts)", guestReadyTimeout(), guestBootAttempts)
+			errMsg = fmt.Sprintf("in-VM agent didn't respond across %d boot attempts", guestBootAttempts)
 			// VM already torn down by the loop above. failed-start row cannot be
 			// treated as live by the CP's stale-reap.
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg, "internalIp": ip}

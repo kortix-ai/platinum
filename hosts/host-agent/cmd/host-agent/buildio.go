@@ -44,8 +44,80 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"sync"
+	"syscall"
 	"time"
 )
+
+// ── Build pause-during-boot ──────────────────────────────────────────────────
+// The LOAD-BEARING guard against build-vs-boot disk starvation. cgroup/ionice
+// isolation leaks — podman delegates layer extraction to buildah scopes that
+// escape pt-builds.slice into system.slice UNCAPPED (confirmed live 2026-07-08:
+// Slice=system.slice, io.weight=100, cpu.max=max), and that uncapped I/O hangs a
+// co-resident guest boot's virtio-blk reads → the guest never reaches vsock-ready
+// → every new-project first session failed (~60s + failed-start) while its own
+// per-project ppwarm build ran on the same host.
+//
+// Fix: run each build in its OWN process group (Setpgid) and, whenever a guest is
+// in its cold-boot window (guestBooting), SIGSTOP the ENTIRE build process group —
+// which reaches buildah/tar/mkfs regardless of which cgroup they escaped to,
+// because signals follow process ancestry, not cgroups. SIGCONT the moment the
+// last boot finishes. A cold boot needs only a few seconds of unstarved I/O; the
+// build resumes right after and finishes a few seconds later (it's async/background
+// — nothing user-facing waits on it). The watcher goroutine polls guestBooting at
+// 100ms so the freeze tracks the boot window tightly.
+var (
+	buildPGMu sync.Mutex
+	buildPGs  = map[int]bool{} // pgid → currently SIGSTOPped
+)
+
+// registerBuildPG records a build's process-group id so the pause watcher can
+// freeze/thaw it. Called right after the build subprocess starts.
+func registerBuildPG(pgid int) {
+	if pgid <= 1 {
+		return
+	}
+	buildPGMu.Lock()
+	buildPGs[pgid] = false
+	buildPGMu.Unlock()
+}
+
+// unregisterBuildPG drops a finished build's pgid (and thaws it first so a
+// half-frozen tree never lingers if it exits mid-freeze).
+func unregisterBuildPG(pgid int) {
+	if pgid <= 1 {
+		return
+	}
+	buildPGMu.Lock()
+	if buildPGs[pgid] {
+		_ = syscall.Kill(-pgid, syscall.SIGCONT)
+	}
+	delete(buildPGs, pgid)
+	buildPGMu.Unlock()
+}
+
+// runBuildPauseWatcher freezes every registered build process group while any
+// guest is booting and thaws them otherwise. One instance, started at boot.
+func runBuildPauseWatcher() {
+	for {
+		time.Sleep(100 * time.Millisecond)
+		booting := guestBooting()
+		buildPGMu.Lock()
+		for pgid, stopped := range buildPGs {
+			switch {
+			case booting && !stopped:
+				if syscall.Kill(-pgid, syscall.SIGSTOP) == nil {
+					buildPGs[pgid] = true
+				}
+			case !booting && stopped:
+				if syscall.Kill(-pgid, syscall.SIGCONT) == nil {
+					buildPGs[pgid] = false
+				}
+			}
+		}
+		buildPGMu.Unlock()
+	}
+}
 
 // buildGate bounds how many template builds run concurrently on this host. Builds
 // are the disk-I/O-heaviest thing the host does (mkfs.ext4 -d writes the entire
@@ -65,8 +137,47 @@ import (
 // Buffered channel as a counting semaphore: acquire = send, release = receive.
 var buildGate = make(chan struct{}, 2)
 
-func acquireBuildSlot() { buildGate <- struct{}{} }
+// acquireBuildSlot takes a build concurrency slot AND yields the disk to any
+// in-flight cold boot before returning. A booting guest needs only a few seconds
+// of unstarved virtio-blk I/O to reach vsock-ready; a podman build's tar-extract +
+// layer writes saturate the disk queue enough to push those reads past the ready
+// deadline and fail the boot 4/4 (the 2026-07-08 new-project first-session failure:
+// comp kicks a per-project ppwarm build on the SAME host as the first boot). ionice
+// idle-class ordering was NOT sufficient — the failure is aggregate disk latency,
+// not scheduling priority. So we hold the build's HEAVY phase off while a guest is
+// booting, bounded so a build can never starve indefinitely (a boot window is a few
+// seconds; the cap keeps a pathological boot-storm from blocking builds forever).
+func acquireBuildSlot() {
+	buildGate <- struct{}{}
+	deadline := time.Now().Add(20 * time.Second)
+	for guestBooting() && time.Now().Before(deadline) {
+		time.Sleep(200 * time.Millisecond)
+	}
+}
 func releaseBuildSlot() { <-buildGate }
+
+// podmanCgroupParentArgs places podman's build cgroups (INCLUDING the transient
+// buildah layer-build stages) under pt-builds.slice via the cgroupfs manager so
+// they inherit its low IOWeight (10) + CPUQuota cap.
+//
+// CRITICAL (isolated on prod 2026-07-08): wrapping the `podman build` PROCESS in
+// pt-builds.slice via systemd-run does NOT cap the actual work. With the default
+// systemd cgroup manager, podman delegates layer extraction to buildah stages that
+// systemd registers as SEPARATE `crun-buildah-*.scope` units under system.slice
+// with DEFAULT io.weight (100) and NO cpu cap — they ESCAPE the parent scope's
+// slice entirely (confirmed live: a running buildah scope showed Slice=system.slice,
+// io.weight=100, cpu.max=max). --cgroup-manager=cgroupfs makes podman write its
+// cgroups directly under --cgroup-parent (no per-stage systemd scope), landing
+// every build cgroup in pt-builds.slice. This is a defence-in-depth layer; the
+// LOAD-BEARING guard against build-vs-boot starvation is pauseBuildsForBoot (below),
+// which SIGSTOPs the whole build process group while a guest is booting.
+// Gated on useBuildSlice (probed at startup — no-op on dev boxes without the slice).
+func podmanCgroupParentArgs() []string {
+	if !useBuildSlice {
+		return nil
+	}
+	return []string{"--cgroup-manager=cgroupfs", "--cgroup-parent=pt-builds.slice"}
+}
 
 // lowPrioBuildCommand builds an *exec.Cmd for a build subprocess wrapped so its
 // (and its whole child process tree's) disk I/O AND CPU can NEVER starve a
@@ -106,18 +217,65 @@ func releaseBuildSlot() { <-buildGate }
 // inherits our environment, working dir, and wires stdout/stderr straight through.
 func lowPrioBuildCommand(argv ...string) *exec.Cmd {
 	nicedArgv := append([]string{"nice", "-n", "10", "ionice", "-c", "3"}, argv...)
+	var cmd *exec.Cmd
 	if !useBuildSlice {
-		return exec.Command(nicedArgv[0], nicedArgv[1:]...)
+		cmd = exec.Command(nicedArgv[0], nicedArgv[1:]...)
+	} else {
+		unitName := fmt.Sprintf("pt-build-%d", time.Now().UnixNano())
+		full := append([]string{
+			"systemd-run",
+			"--scope", "--quiet", "--collect",
+			"--unit=" + unitName,
+			"--slice=pt-builds.slice",
+			"--",
+		}, nicedArgv...)
+		cmd = exec.Command(full[0], full[1:]...)
 	}
-	unitName := fmt.Sprintf("pt-build-%d", time.Now().UnixNano())
-	full := append([]string{
-		"systemd-run",
-		"--scope", "--quiet", "--collect",
-		"--unit=" + unitName,
-		"--slice=pt-builds.slice",
-		"--",
-	}, nicedArgv...)
-	return exec.Command(full[0], full[1:]...)
+	// Own process group so pauseBuildsForBoot can SIGSTOP the WHOLE build tree
+	// (podman → buildah → tar/mkfs) with one signal to -pgid, reaching even the
+	// buildah scopes that escape pt-builds.slice into system.slice.
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.Setpgid = true
+	return cmd
+}
+
+// runLowPrioBuild runs a build command to completion, registering its process
+// group with the pause watcher for the duration so it's frozen while any guest
+// is booting. Returns combined stdout+stderr, like cmd.CombinedOutput().
+func runLowPrioBuild(cmd *exec.Cmd) ([]byte, error) {
+	var buf syncBuffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	if err := cmd.Start(); err != nil {
+		return buf.Bytes(), err
+	}
+	// The child leads its own process group (Setpgid), so pgid == child pid.
+	pgid := cmd.Process.Pid
+	registerBuildPG(pgid)
+	defer unregisterBuildPG(pgid)
+	err := cmd.Wait()
+	return buf.Bytes(), err
+}
+
+// syncBuffer is a tiny mutex-guarded bytes.Buffer so the shared Stdout/Stderr
+// writer is safe when the exec package writes from its copy goroutines.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	b.buf = append(b.buf, p...)
+	b.mu.Unlock()
+	return len(p), nil
+}
+func (b *syncBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf
 }
 
 // maybeSudo prepends sudo to argv when the host-agent isn't already root. Build

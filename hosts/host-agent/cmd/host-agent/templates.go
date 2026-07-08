@@ -194,7 +194,7 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 	// INVM_AGENT path is normally root-only (/var/platinum/data/builds/...). Forward
 	// the env var so the script picks up a custom location if set.
 	cmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
-	out, err := cmd.CombinedOutput()
+	out, err := runLowPrioBuild(cmd)
 	logs := redactSecrets(string(out))
 	// Trim to last ~32 KiB so the row insertion in Postgres doesn't fight a giant JSON payload.
 	if len(logs) > 32*1024 {
@@ -300,9 +300,9 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	// a transient host glitch that then sticks as a cached build_failed template.
 	// Idle-class I/O (see lowPrioBuildCommand): podman's layer extraction + overlay
 	// writes must not starve a co-resident guest boot's disk I/O.
-	args := maybeSudo([]string{"podman", "build", "--network=host", "-t", localTag, "--no-cache=false", work})
+	args := maybeSudo(append([]string{"podman", "build", "--network=host"}, append(podmanCgroupParentArgs(), "-t", localTag, "--no-cache=false", work)...))
 	bcmd := lowPrioBuildCommand(args...)
-	bout, berr := bcmd.CombinedOutput()
+	bout, berr := runLowPrioBuild(bcmd)
 	logs := redactSecrets(dockerfile + "\n\n---- podman build ----\n" + string(bout))
 	if berr != nil {
 		if len(logs) > 32*1024 {
@@ -338,7 +338,7 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	sargs = maybeSudo(sargs)
 	scmd := lowPrioBuildCommand(sargs...) // idle I/O class → never starves a guest boot
 	scmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
-	sout, serr := scmd.CombinedOutput()
+	sout, serr := runLowPrioBuild(scmd)
 	logs += "\n---- template-from-docker.sh ----\n" + redactSecrets(string(sout))
 	if len(logs) > 32*1024 {
 		logs = "…(truncated)…\n" + logs[len(logs)-32*1024:]
@@ -394,7 +394,7 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	}
 	// Idle-class I/O: extracting a large build context (baked binaries) is heavy
 	// disk write that must not starve a co-resident guest boot (lowPrioBuildCommand).
-	if out, err := lowPrioBuildCommand("tar", "-xzf", tarPath, "-C", ctxDir).CombinedOutput(); err != nil {
+	if out, err := runLowPrioBuild(lowPrioBuildCommand("tar", "-xzf", tarPath, "-C", ctxDir)); err != nil {
 		return string(out), fmt.Errorf("extract build context: %w: %s", err, out)
 	}
 
@@ -408,9 +408,9 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	log.Printf("[host-agent] context-build: podman build -t %s -f %s (ctx %s)", localTag, df, ctxDir)
 	// host net — see spec-build (avoids netavark chain race). idle I/O class via
 	// lowPrioBuildCommand → the build's disk I/O never starves a guest boot.
-	bargs := maybeSudo([]string{"podman", "build", "--network=host", "-t", localTag, "-f", filepath.Join(ctxDir, df), ctxDir})
+	bargs := maybeSudo(append([]string{"podman", "build", "--network=host"}, append(podmanCgroupParentArgs(), "-t", localTag, "-f", filepath.Join(ctxDir, df), ctxDir)...))
 	bcmd := lowPrioBuildCommand(bargs...)
-	bout, berr := bcmd.CombinedOutput()
+	bout, berr := runLowPrioBuild(bcmd)
 	logs := redactSecrets("---- podman build ----\n" + string(bout))
 	if berr != nil {
 		if len(logs) > 32*1024 {
@@ -446,7 +446,7 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	sargs = maybeSudo(sargs)
 	scmd := lowPrioBuildCommand(sargs...) // idle I/O class → never starves a guest boot
 	scmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
-	sout, serr := scmd.CombinedOutput()
+	sout, serr := runLowPrioBuild(scmd)
 	logs += "\n---- template-from-docker.sh ----\n" + redactSecrets(string(sout))
 	if len(logs) > 32*1024 {
 		logs = "…(truncated)…\n" + logs[len(logs)-32*1024:]

@@ -736,11 +736,35 @@ fi
 # login shells, and long-running services (s6, systemd, raw daemons)
 # launched by the image entrypoint see an empty env. The image then
 # can't read INTERNAL_SERVICE_KEY / KORTIX_TOKEN / etc. and fails auth.
+#
+# CRITICAL — do NOT `. /etc/environment` (shell-source it). The values are
+# UNTRUSTED sandbox env (e.g. KORTIX_COMPILED_AGENT_CONFIG is an 8 KB JSON blob
+# full of spaces, backticks, $(...), ; and ()). Sourcing runs them as shell:
+# the space after the first word ends the assignment and the rest is EXECUTED,
+# backticks/$() do command substitution, and an unbalanced quote/brace anywhere
+# in the blob is a syntax error that ABORTS pt-init. pt-init is PID 1, so its
+# death is "Attempted to kill init" → kernel panic → panic=-1 reboot loop → the
+# guest never brings up invm-agent → every such session failed-start after 2×30s
+# (isolated on prod 2026-07-08: KORTIX_COMPILED_AGENT_CONFIG alone reproduced it).
+#
+# Instead parse KEY=VALUE line-by-line with NO shell evaluation: split on the
+# FIRST '=' and export the value verbatim. read -r keeps backslashes literal; the
+# value is only ever assigned, never expanded, so no metacharacter can execute.
 if [ -f /etc/environment ]; then
-  set -a
-  # shellcheck disable=SC1091
-  . /etc/environment
-  set +a
+  while IFS= read -r _line || [ -n "$_line" ]; do
+    case "$_line" in
+      ''|'#'*) continue ;;   # skip blanks / comments
+      *=*)
+        _k=${_line%%=*}
+        _v=${_line#*=}
+        # Only accept well-formed shell identifiers as keys; ignore junk lines.
+        case "$_k" in
+          *[!A-Za-z0-9_]*|[0-9]*|'') continue ;;
+        esac
+        export "$_k=$_v"
+        ;;
+    esac
+  done < /etc/environment
 fi
 
 # Background invm-agent. It loads vsock modules itself via init_module(2) and
