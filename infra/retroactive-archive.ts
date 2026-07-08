@@ -87,23 +87,25 @@ async function main() {
   for (let i = 0; i < work.length; i += BATCH) {
     const batch = work.slice(i, i + BATCH);
     const ids = batch.map((b) => b.id);
-    // Flip retention → 1 day so the NEXT reconciler cycle (≤10s) enqueues
-    // sandbox.archive for exactly these (they're already stopped > MIN_DAYS,
-    // and 1 < MIN_DAYS so the threshold is met immediately). We use 1, not 7,
-    // so it fires now regardless of MIN_DAYS. Persistent boxes keep this after
-    // a resume — matching the new create default, which is what we want.
-    await sql`UPDATE sandboxes SET auto_archive_days = 1 WHERE id = ANY(${ids})`;
+    // Set retention → 7 (the new persistent create default) so the NEXT
+    // reconciler cycle (≤10s) enqueues sandbox.archive for exactly these —
+    // they're all already stopped > MIN_DAYS (≥7), so 7 fires immediately, and
+    // the value persists across a resume matching what a fresh box would get.
+    // NOTE: Bun SQL binds a JS array as a comma-string for `= ANY(x)` (Postgres
+    // rejects it: "malformed array literal") — use `IN ${sql(ids)}`, the only
+    // array form Bun's helper allows (INSERT/UPDATE/IN).
+    await sql`UPDATE sandboxes SET auto_archive_days = 7 WHERE id IN ${sql(ids)}`;
     console.log(`[retro-archive] batch ${i / BATCH + 1}/${Math.ceil(work.length / BATCH)}: flipped ${ids.length} — ${ids.join(",")}`);
 
     // Wait for this batch to reach a terminal state before the next (throttle).
     const deadline = Date.now() + DWELL_S * 1000;
     while (Date.now() < deadline) {
       await sleep(5);
-      const st = await sql`SELECT id, state FROM sandboxes WHERE id = ANY(${ids})`;
+      const st = await sql`SELECT id, state FROM sandboxes WHERE id IN ${sql(ids)}`;
       const pending = st.filter((r: any) => r.state !== "archived" && r.state !== "deleted");
       if (pending.length === 0) break;
     }
-    const st = await sql`SELECT id, state FROM sandboxes WHERE id = ANY(${ids})`;
+    const st = await sql`SELECT id, state FROM sandboxes WHERE id IN ${sql(ids)}`;
     for (const r of st) {
       if (r.state === "archived") { done++; }
       else {

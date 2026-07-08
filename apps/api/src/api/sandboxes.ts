@@ -18,7 +18,7 @@ import { migrateSandbox } from '../migration';
 import { rateAllow } from '../rateLimit';
 import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES } from '../limits';
 import { schedule, scheduleOnHost, reserveCapacity, releaseCapacity, writeWithVsockCid, isVsockCidCollision, hostCpuRefusePct } from '../scheduler';
-import { cfgBool, orgLimits, RETENTION_CEILING_DAYS, K } from '../config';
+import { cfgBool, orgLimits, K } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { REGIONS, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter } from '../regions';
 
@@ -674,15 +674,18 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       ram_mb:  raw.ram_mb  ?? pool?.ramMb ?? tpl.defaultRamMb   ?? 512,
       disk_gb: raw.disk_gb ?? pool?.diskGb ?? tpl.defaultDiskGb ?? 2,
     };
-    // Retention clamp (offload, not delete). auto_archive_days resolved above
-    // (persistent default 7, ephemeral 7, or an explicit caller value) is capped
-    // to the org's retention max AND the hard 30d platform ceiling. An org can
-    // LOWER its max via limits.org_overrides[orgId].maxRetentionDays; it can
-    // never raise a box past 30d. 0 ("never") is left as-is — a caller can still
-    // opt a box out of auto-archive; we only cap the upper bound. Mirrors the
-    // PT_MAX_AUTO_STOP_MINUTES clamp for auto_stop_minutes.
+    // Retention clamp (offload, not delete). auto_archive_days resolved in the
+    // CreateBody.transform above (persistent default 7, ephemeral 7, or an
+    // explicit caller value) is capped here to the org's retention max — which
+    // orgLimits() has already hard-clamped to the 30d platform ceiling, so no
+    // second Math.min is needed. An org can LOWER its max via
+    // limits.org_overrides[orgId].maxRetentionDays; it can never raise a box
+    // past 30d. 0 ("never") is left as-is — a caller can still opt a box out of
+    // auto-archive; we only cap the upper bound. This lives in the handler (not
+    // the transform, where auto_stop_minutes is clamped) because it needs
+    // auth.orgId, which the pure schema transform can't see.
     if (body.auto_archive_days > 0) {
-      const orgRetentionMax = Math.min(orgLimits(auth.orgId).maxRetentionDays, RETENTION_CEILING_DAYS);
+      const orgRetentionMax = orgLimits(auth.orgId).maxRetentionDays;
       if (body.auto_archive_days > orgRetentionMax) body.auto_archive_days = orgRetentionMax;
     }
     // Refuse if the requested specs are below the template's minimums — we'd
