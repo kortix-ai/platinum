@@ -20,13 +20,57 @@ import (
 	"time"
 )
 
-// rewriteSnapFsSocket patches a CH snapshot config.json for restore:
-//   - fs[*].socket → newSock (dodges the virtiofsd Listener::Drop unlink
-//     race documented in startVirtiofsd; CH v52 + virtiofsd 1.x)
+// rewriteSnapConfigForRestore patches a CH snapshot config.json for restore:
 //   - memory.mergeable → false (CH v52 rejects mergeable+shared with
 //     InvalidSharedMemoryWithMergeable; legacy stop-snaps from v51 host-
 //     agents had mergeable=true baked in, which would fail every restore
 //     until rewritten)
+//   - fs device: DROPPED entirely (fs → null).
+//
+// WHY DROP THE FS DEVICE (root cause of the fleet-wide resume break, proven
+// on node-1 2026-07-08 by an A/B restore of the SAME stop-snap): since #81 the
+// virtio-fs share is HOT-PLUGGED post-boot, so the stop-snapshot captures a VM
+// that HAS an fs device — and CH v52's `--restore` BLOCKS its api-socket HTTP
+// thread while it restores that vhost-user-fs device (VhostUserSetFeatures /
+// backend handshake against a fresh virtiofsd never completes during restore),
+// so api.sock never becomes pingable → the resume ch-remote call never lands →
+// the guest never reaches ready → the CP reaps at ~16 s → failed-start. The A/B
+// proof: same snapshot restored WITH the fs device = api never pingable in 10 s,
+// guest vsock never reachable in 25 s; restored with the fs device STRIPPED =
+// api-pingable in 27 ms, guest vsock :18047 OK in 58 ms, "event = resumed".
+//
+// Dropping the device makes the restore topology IDENTICAL to the working
+// cold-boot + warm-pool-template-restore paths (both restore fs-free — the
+// pool builders set skipVirtiofs, and cold boot carries no --fs). The share is
+// re-attached the same way every other path does it: hot-plugged post-ready via
+// attachShareHotplug (loadAndResume calls it after waitForGuestReady). A
+// snapshot that never had an fs device (skipVirtiofs pool builds) is a no-op.
+//
+// Atomic via tmp + rename. Idempotent.
+func rewriteSnapConfigForRestore(cfgPath string) error {
+	b, err := os.ReadFile(cfgPath)
+	if err != nil { return fmt.Errorf("read: %w", err) }
+	var c map[string]any
+	if err := json.Unmarshal(b, &c); err != nil { return fmt.Errorf("parse: %w", err) }
+	if mem, ok := c["memory"].(map[string]any); ok { mem["mergeable"] = false }
+	// Drop the virtio-fs device so CH's restore never touches vhost-user-fs.
+	// CH tolerates fs=null on restore (it's just a device the guest had a driver
+	// for; the guest's virtio-fs PCI probe finds the device gone and the mount
+	// is re-established by the post-ready hot-plug).
+	delete(c, "fs")
+	out, err := json.Marshal(c)
+	if err != nil { return fmt.Errorf("encode: %w", err) }
+	tmp := cfgPath + ".new"
+	if err := os.WriteFile(tmp, out, 0o600); err != nil { return fmt.Errorf("write tmp: %w", err) }
+	return os.Rename(tmp, cfgPath)
+}
+
+// rewriteSnapFsSocket patches a snapshot config's fs[*].socket → newSock and
+// memory.mergeable → false, WITHOUT dropping the fs device. Used by the warm-
+// pool template-restore path (snapshot.go): those templates are built with
+// skipVirtiofs so their fs[] is empty and this is a no-op on the device, but it
+// still fixes mergeable for legacy v51 snaps. (The resume path uses
+// rewriteSnapConfigForRestore, which DROPS fs — see that function for why.)
 // Atomic via tmp + rename. Idempotent. No-op fields are skipped silently.
 func rewriteSnapFsSocket(cfgPath, newSock string) error {
 	b, err := os.ReadFile(cfgPath)
@@ -143,6 +187,18 @@ func attachShareHotplug(sandboxID, jailDir string, cpu, ramMb int, epoch uint64)
 	// filesystem"/no device) and leaves /mnt/pt-share a plain dir. Retry until the
 	// device is mountable (bounded). pt-init already `mkdir /mnt/pt-share`; the mount
 	// is idempotent. Best-effort — the device is attached regardless.
+	//
+	// RESUME CAVEAT: a resumed VM (loadAndResume) was snapshotted with
+	// /mnt/pt-share mounted against the PRE-stop fs device, which the resume drops
+	// and re-hot-plugs. The guest's virtio-fs FUSE session is tied to the old
+	// device and does NOT cleanly rebind to the fresh one (upstream CH #6931 — the
+	// new daemon has none of the pre-death inode/session state), so the share may
+	// stay degraded on the resumed VM until it reboots. This is a PRE-EXISTING
+	// virtio-fs-over-restore limitation (the same one restoreClone hits), NOT a
+	// regression from the resume fix, and the VM itself is fully healthy
+	// (vsock/exec/network all fine). We DON'T force-umount here: a `mount` (or
+	// `umount`) against the wedged session can hang the exec. `mountpoint -q ||`
+	// keeps this a cheap no-op when the stale mount lingers.
 	mounted := false
 	for i := 0; i < 25; i++ {
 		out, mErr := guestExec(sandboxID, []string{"sh", "-c",

@@ -425,19 +425,26 @@ func loadAndResume(sandboxID string) (string, error) {
 	_ = os.Remove(apiSock)
 	_ = os.Remove(filepath.Join(jailDir, "vsock.sock"))
 
-	// Restart virtiofsd at a fresh per-restart socket path (see share.go for
-	// why we don't reuse the old path). Then rewrite stop-snap/config.json's
-	// fs[*].socket to point CH at the new path — otherwise --restore would
-	// connect to the prior path and hit SocketConnect(NotFound).
-	vfsdCmd, vfsdSock, vfsdErr := startVirtiofsd(sandboxID, jailDir, meta.Cpu, meta.RamMb)
-	if vfsdErr != nil {
-		log.Printf("[host-agent] resume %s: virtiofsd restart failed (proceeding): %v", sandboxID, vfsdErr)
-	} else {
-		if err := rewriteSnapFsSocket(filepath.Join(snapDir, "config.json"), vfsdSock); err != nil {
-			log.Printf("[host-agent] resume %s: rewrite snap fs socket: %v", sandboxID, err)
-		}
+	// DROP the virtio-fs device from the restore config. Since #81 the share is
+	// hot-plugged post-boot, so this stop-snapshot captured a VM that HAS an fs
+	// device — and CH v52's --restore BLOCKS its api-socket HTTP thread while it
+	// restores that vhost-user-fs device (the backend handshake against a fresh
+	// virtiofsd never completes during restore). api.sock then never becomes
+	// pingable, the resume ch-remote call below never lands, the guest never
+	// reaches ready, and the CP reaps at ~16 s → failed-start. This broke resume
+	// fleet-wide (proven on node-1 2026-07-08 by an A/B restore of the SAME
+	// stop-snap: WITH fs = api never pingable in 10 s / guest never up in 25 s;
+	// fs STRIPPED = api-pingable in 27 ms / guest vsock OK in 58 ms). So we do
+	// NOT start virtiofsd here and we do NOT keep the fs device — the restore
+	// topology becomes identical to the working cold-boot / pool-template-restore
+	// paths (both fs-free). The share is re-attached exactly like every other
+	// path: hot-plugged post-ready via attachShareHotplug (below, after
+	// waitForGuestReady). rewriteSnapConfigForRestore also clears mergeable so
+	// legacy v51 stop-snaps restore.
+	if err := rewriteSnapConfigForRestore(filepath.Join(snapDir, "config.json")); err != nil {
+		log.Printf("[host-agent] resume %s: rewrite snap config: %v", sandboxID, err)
 	}
-	step("vfsd-ready")
+	step("config-ready")
 
 	// Restore mode = UFFD ONDEMAND on patched CH (v52.0 + upstream
 	// cherry-pick 6ef9b586158e). Userfaultfd lazy-loads guest memory:
@@ -475,7 +482,6 @@ func loadAndResume(sandboxID string) (string, error) {
 	chLog := openLogShared(jailDir, "ch.log"); cmd.Stdout, cmd.Stderr = chLog, chLog
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
-		killVirtiofsd(vfsdCmd)
 		teardownTAP(meta.Tap)
 		if ipIdx >= 0 { releaseIP(ipIdx) }
 		return "", fmt.Errorf("ch start: %w", err)
@@ -491,9 +497,13 @@ func loadAndResume(sandboxID string) (string, error) {
 		log.Printf("[host-agent] resume %s: could not persist resumed-ondemand marker (gate still covered in-memory until agent restart): %v", sandboxID, werr)
 	}
 	// Track immediately so sweepOrphanCH doesn't reap us during the
-	// api.sock-wait + resume window.
+	// api.sock-wait + resume window. virtiofsdCmd is nil — the share is
+	// hot-plugged post-ready (see the fs-drop rationale above). wantShare=true
+	// so the hot-plug fires below; epoch guards the async attach against a
+	// stop→start that reuses this id landing onto the wrong VM.
+	epoch := bootEpochCounter.Add(1)
 	vmsMu.Lock()
-	vms[sandboxID] = &vmEntry{cmd: cmd, virtiofsdCmd: vfsdCmd, jailDir: jailDir, apiSock: apiSock, tapName: meta.Tap, ip: meta.IP, mac: meta.Mac, cpu: meta.Cpu, ramMb: meta.RamMb, resumedOndemand: true}
+	vms[sandboxID] = &vmEntry{cmd: cmd, jailDir: jailDir, apiSock: apiSock, tapName: meta.Tap, ip: meta.IP, mac: meta.Mac, cpu: meta.Cpu, ramMb: meta.RamMb, resumedOndemand: true, wantShare: true, epoch: epoch}
 	vmsMu.Unlock()
 	go watchCHExit(sandboxID, cmd)
 	// CH v52 binds api.sock several hundred ms before the HTTP server is
@@ -534,6 +544,24 @@ func loadAndResume(sandboxID string) (string, error) {
 		// on a 12-core box). Keep the stop-snap on disk so /start can retry.
 		stopVMKeepDisk(sandboxID)
 		return "", fmt.Errorf("guest not ready post-resume")
+	}
+	// Re-arm the CH-v52 post-restore virtio-net RX-stall keepalive on THIS
+	// session. The resume path previously relied solely on the 30 s
+	// ensureNetKeepalives sweep, which can't help a guest that never reaches
+	// ready inside the CP's window — start it inline now that the guest is up,
+	// same as restoreClone/restoreVM do. guestSyncClock corrects the frozen
+	// wall clock the restore leaves behind. Both best-effort.
+	guestSyncClock(sandboxID)
+	startGuestNetKeepalive(sandboxID)
+	// Re-attach the virtio-fs share we dropped from the restore config. Async +
+	// best-effort (attachShareHotplug self-waits for guest readiness); the
+	// sandbox is already fully usable — a hot-plug against a broken backend
+	// leaves CH alive, never fails the resume.
+	vmsMu.Lock()
+	rv, rok := vms[sandboxID]
+	vmsMu.Unlock()
+	if rok && rv != nil && rv.wantShare {
+		go attachShareHotplug(sandboxID, jailDir, meta.Cpu, meta.RamMb, epoch)
 	}
 	log.Printf("[host-agent] sandbox %s resumed from stop-snap in %dms (ip=%s)", sandboxID, time.Since(t).Milliseconds(), meta.IP)
 	return meta.IP, nil
