@@ -206,6 +206,9 @@ func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs Sn
 	if !refs.HasRootfs() && !refs.HasMemory() {
 		return fmt.Errorf("refs empty: no rootfs and no memory pointer")
 	}
+	// The rootfs + memory materializes below each run the pre-consume disk gate
+	// internally (casMat.EnsureSpace = ensureDiskHeadroom) with the authoritative
+	// manifest size, serialized across concurrent pulls — evict-to-fit or refuse.
 	if err := os.MkdirAll(jailDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir jail: %w", err)
 	}

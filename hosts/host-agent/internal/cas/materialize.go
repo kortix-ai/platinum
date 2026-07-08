@@ -103,6 +103,19 @@ type Materializer struct {
 	prefix   string
 	parallel int
 
+	// EnsureSpace, if set, is called with the AUTHORITATIVE manifest.TotalSize
+	// just before we allocate the target file. It must guarantee that many bytes
+	// are free (e.g. by evicting stale local data) or return an error to refuse
+	// the materialize cleanly. It returns a release func the materializer calls
+	// (via defer) when the pull completes, so the gate can hold a reservation for
+	// these bytes for the duration of the write — otherwise N concurrent gates
+	// would all pass on the same freed space and then collectively ENOSPC. When
+	// nil we fall back to the local checkDiskSpace pre-flight. The host-agent
+	// wires this to its disk-pressure evictor so the evict-to-fit decision uses
+	// the real size (the CP-sent size can be 0/stale) and is reservation-safe
+	// across concurrent materializes.
+	EnsureSpace func(needBytes int64) (release func(), err error)
+
 	// Singleflight: per-templateID in-flight materialize. The second
 	// caller blocks on the first's WaitGroup and reads the shared error.
 	mu      sync.Mutex
@@ -242,10 +255,23 @@ func (m *Materializer) doMaterialize(ctx context.Context, templateID, manifestS3
 		return fmt.Errorf("cas.materialize manifest decode (%s): %w", manifestS3Key, err)
 	}
 
-	// 2. Pre-flight disk space — refuse to start materialization if we
-	// can't fit it. Better to fail-start the sandbox now than leak a
-	// partial .tmp file.
-	if err := checkDiskSpace(rootfsPath, manifest.TotalSize); err != nil {
+	// 2. Pre-flight disk space — refuse to start materialization if we can't
+	// fit it. Better to fail-start the sandbox now than leak a partial .tmp
+	// file. With the authoritative manifest.TotalSize now in hand, hand the
+	// evict-to-fit decision to EnsureSpace (the host's disk-pressure evictor)
+	// when wired — it frees stale local data to make room, or refuses. This is
+	// the single serialization point for concurrent materializes, and it uses
+	// the real size even when the CP-sent size was 0. Falls back to a plain
+	// local check when no hook is set.
+	if m.EnsureSpace != nil {
+		release, err := m.EnsureSpace(manifest.TotalSize)
+		if err != nil {
+			return fmt.Errorf("cas.materialize disk gate: %w", err)
+		}
+		if release != nil {
+			defer release()
+		}
+	} else if err := checkDiskSpace(rootfsPath, manifest.TotalSize); err != nil {
 		return fmt.Errorf("cas.materialize disk check: %w", err)
 	}
 

@@ -337,7 +337,14 @@ func pauseAndSave(sandboxID string) error {
 			}
 			if perr := postSnapRefs(sandboxID, refs); perr != nil {
 				log.Printf("[host-agent] sandbox %s snap→S3 uploaded OK but CP POST failed: %v", sandboxID, perr)
+				return
 			}
+			// Durability marker: written ONLY after the full rootfs+memory upload
+			// AND the CP persisted the refs. Its presence means this jail dir is
+			// re-fetchable from S3, so the disk-pressure evictor may reclaim it.
+			// Without this, stop-meta.json alone (written pre-upload, line ~291)
+			// would falsely look re-materializable and eviction would be data loss.
+			_ = os.WriteFile(filepath.Join(jailDirSnap, "stop-snap", snapUploadedMarker), []byte(time.Now().UTC().Format(time.RFC3339)), 0o644)
 		}()
 	}
 	return nil

@@ -521,6 +521,9 @@ func main() {
 		} else {
 			s3Client = c
 			casMat = cas.NewMaterializer(c.Mc(), c.Bucket(), c.KeyPrefix())
+			// Evict-to-fit-or-refuse gate, using the AUTHORITATIVE manifest size
+			// and serialized across concurrent materializes (see ensureDiskHeadroom).
+			casMat.EnsureSpace = ensureDiskHeadroom
 			// Throttle the warmer when the host is genuinely busy serving
 			// real spawns. The heartbeat already polls readCPUUsedPct(); use
 			// the most recent sample. Above 70% real-CPU we pause warming
@@ -659,6 +662,13 @@ func main() {
 		var lastCasGC time.Time
 		for range t.C {
 			sweepUnusedTemplateRootfs()
+			// Disk-pressure headroom maintenance: when the data disk crosses the
+			// HIGH watermark, evict stale LRU S3-durable local data (stopped-
+			// sandbox jail dirs + re-materializable template rootfs) down to the
+			// LOW watermark. Keeps room ahead of demand so the per-spawn capacity
+			// gate almost never has to work on the hot path. need=0 ⇒ headroom
+			// mode: frees what it can, never errors, reserves nothing.
+			_, _ = ensureDiskHeadroom(0)
 			// Build-store GC: reap leaked build scratch + prune unused podman images
 			// (both accumulated unbounded and filled the OS root disk to 95%, ENOSPCing
 			// every base build on 2026-07-07). Host-local, no CP coordination needed.
@@ -1432,6 +1442,11 @@ func handle(ctx context.Context, c hostCommand) {
 		// pre-flight stat check + reflink-clone path see a normal file.
 		if p.ManifestS3Key != "" && casMat != nil {
 			tMat := time.Now()
+			// casMat.Materialize runs the pre-consume disk gate internally
+			// (casMat.EnsureSpace = ensureDiskHeadroom) with the authoritative
+			// manifest size: it evicts stale LRU S3-durable local data to fit, or
+			// returns an error to refuse cleanly → failed-start (scheduler
+			// re-places elsewhere) rather than ENOSPC mid-materialize.
 			if err := casMat.Materialize(ctx, p.TemplateID, p.ManifestS3Key, p.RootfsPath, p.TotalSizeBytes); err != nil {
 				errMsg = fmt.Sprintf("template materialize failed: %v", err)
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
