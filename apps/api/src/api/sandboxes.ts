@@ -1145,9 +1145,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     //    The snapshot's daemon resumes with the VM, so it's up by 'running'.
     if (useRestore && finalState === 'running' && Object.keys(body.envVars).length) {
       const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+      // Multiline values (e.g. the Slack initial prompt, ~2.8 KB across ~44 lines)
+      // must NOT be dropped — the daemon then boots with an empty prompt, never
+      // runs the first turn, and the message loads forever. Base64-encode any
+      // value with a newline/NUL behind an `!b64!` marker so it stays on ONE
+      // /etc/pt-env line; pt-apply-env (below) decodes the marker. Values without
+      // newlines pass through verbatim.
+      const encEnvValue = (v: string) =>
+        /[\n\x00]/.test(v) ? `!b64!${Buffer.from(v, 'utf8').toString('base64')}` : v;
       const lines = Object.entries(body.envVars)
-        .filter(([k, v]) => ENV_KEY_RE.test(k) && !/[\n\r\x00]/.test(v as string))
-        .map(([k, v]) => `${k}=${v}`).join('\n') + '\n';
+        .filter(([k]) => ENV_KEY_RE.test(k))
+        .map(([k, v]) => `${k}=${encEnvValue(v as string)}`).join('\n') + '\n';
       await writeFile(sbxId, '/etc/pt-env', new TextEncoder().encode(lines), 0o644)
         .catch((e) => console.warn('[restore /etc/pt-env write]', sbxId, e?.message ?? e));
       fireForget('pt-apply-env-restore',

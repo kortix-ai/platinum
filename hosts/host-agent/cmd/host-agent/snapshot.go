@@ -964,19 +964,15 @@ func writeGuestEnv(sandboxID string, env map[string]string) error {
 	if len(env) == 0 {
 		return nil
 	}
-	var b strings.Builder
-	for k, v := range env {
-		if !envKeyRE.MatchString(k) || strings.ContainsAny(v, "\n\x00") {
-			continue
-		}
-		b.WriteString(k)
-		b.WriteByte('=')
-		b.WriteString(v)
-		b.WriteByte('\n')
-	}
-	if b.Len() == 0 {
+	// Multiline values (e.g. the Slack initial prompt) are base64-encoded into a
+	// single /etc/pt-env line via buildPtEnvFile so they survive intact instead of
+	// being silently dropped — pt-init / pt-apply-env decode the !b64! marker.
+	body := buildPtEnvFile(env)
+	if len(body) == 0 {
 		return nil
 	}
+	var b strings.Builder
+	b.WriteString(body)
 	conn, err := dialGuestForSandbox(sandboxID, guestPort, 3*time.Second)
 	if err != nil {
 		return fmt.Errorf("dial guest: %w", err)

@@ -761,6 +761,14 @@ if [ -f /etc/environment ]; then
         case "$_k" in
           *[!A-Za-z0-9_]*|[0-9]*|'') continue ;;
         esac
+        # Multiline values (e.g. the Slack initial prompt) arrive base64-encoded
+        # behind an `!b64!` marker so they survive the line-based /etc/pt-env
+        # format — decode them back to their real (newline-containing) value.
+        # base64 -d handles this WITHOUT shell-evaluating the payload, so the
+        # no-shell-eval safety property (see the block header) is preserved.
+        case "$_v" in
+          '!b64!'*) _v=$(printf '%s' "${_v#!b64!}" | base64 -d 2>/dev/null) ;;
+        esac
         export "$_k=$_v"
         ;;
     esac
@@ -828,6 +836,10 @@ if [ -d "$ENVDIR" ]; then
   while IFS='=' read -r k v; do
     case "$k" in ''|\#*) continue ;; esac
     case "$k" in *[!A-Za-z0-9_]*) continue ;; esac
+    # Decode base64-marked multiline values (see /etc/pt-env note in pt-init).
+    case "$v" in
+      '!b64!'*) v=$(printf '%s' "${v#!b64!}" | base64 -d 2>/dev/null) ;;
+    esac
     printf '%s' "$v" > "$ENVDIR/$k"
   done < "$ENVFILE"
 fi

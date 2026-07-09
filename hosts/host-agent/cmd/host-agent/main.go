@@ -12,6 +12,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -412,6 +413,51 @@ func clearPendingEnv(sandboxID string) {
 // confuse the parser before it ever reaches the guest.
 var envKeyRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
+// ptEnvB64Marker prefixes a VALUE in /etc/pt-env whose real content contains a
+// newline (or NUL) and was therefore base64-encoded to survive the line-based
+// file format. pt-init / pt-apply-env strip this marker and base64-decode.
+//
+// WHY THIS EXISTS: /etc/pt-env is parsed one KEY=VALUE per physical line (the
+// guest splits on the FIRST '=' and takes the rest of the LINE). A raw newline
+// in a value breaks that — a multi-line value spills onto phantom lines. The
+// old code just DROPPED any newline-containing value (`continue`), which
+// silently ate KORTIX_INITIAL_PROMPT for every Slack/trigger/cron session (the
+// Slack instruction prompt is ~2.8 KB across ~44 lines). The daemon then booted
+// with an empty prompt, created an opencode session but never ran a turn, and
+// the user's first message loaded forever. Base64 keeps the value on ONE line
+// so it round-trips intact; the marker tells the guest to decode. The marker
+// bytes ('!','b','6','4','!') and base64's alphabet never overlap, and base64
+// output contains no newline, so it's unambiguous and line-safe.
+const ptEnvB64Marker = "!b64!"
+
+// encodeEnvValue returns a value safe to write as a single `KEY=<value>` line in
+// /etc/pt-env. Values with no newline/NUL pass through verbatim (the common
+// case); a value containing either is base64-encoded and marked so the guest
+// decodes it. Never drops the var.
+func encodeEnvValue(v string) string {
+	if !strings.ContainsAny(v, "\n\x00") {
+		return v
+	}
+	return ptEnvB64Marker + base64.StdEncoding.EncodeToString([]byte(v))
+}
+
+// buildPtEnvFile formats an env map into the /etc/pt-env line format, encoding
+// multiline values so none are silently dropped. Shared by the cold-boot
+// overlay writer and the warm-restore guest writer so both round-trip identically.
+func buildPtEnvFile(env map[string]string) string {
+	var b strings.Builder
+	for k, v := range env {
+		if !envKeyRE.MatchString(k) {
+			continue
+		}
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(encodeEnvValue(v))
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
 // writeEnvIntoOverlay drops a KEY=VALUE file into the cloned overlay's
 // /etc/pt-env via debugfs (no mount needed — debugfs ships with e2fsprogs
 // and operates on the raw ext4 image). pt-init reads this BEFORE exec'ing
@@ -433,22 +479,14 @@ func writeEnvIntoOverlay(overlayPath string, env map[string]string, jailDir stri
 	if len(env) == 0 {
 		return nil
 	}
-	var b strings.Builder
-	for k, v := range env {
-		if !envKeyRE.MatchString(k) {
-			continue
-		}
-		if strings.ContainsAny(v, "\n\x00") {
-			continue
-		}
-		b.WriteString(k)
-		b.WriteByte('=')
-		b.WriteString(v)
-		b.WriteByte('\n')
-	}
-	if b.Len() == 0 {
+	// Multiline values (e.g. the Slack initial prompt) are base64-encoded so they
+	// survive the line-based /etc/pt-env format instead of being silently dropped.
+	body := buildPtEnvFile(env)
+	if len(body) == 0 {
 		return nil
 	}
+	var b strings.Builder
+	b.WriteString(body)
 	// Stage the env contents on the host filesystem — debugfs `write` copies
 	// from a host path into the ext4 image. Live in jailDir so cleanup tracks
 	// the sandbox lifecycle.
