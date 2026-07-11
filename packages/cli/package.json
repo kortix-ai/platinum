@@ -1,25 +1,53 @@
 {
   "name": "@platinum-dev/cli",
-  "publishConfig": { "access": "public" },
-  "version": "0.1.0",
-  "description": "pt — command-line client for the Platinum sandbox platform.",
+  "publishConfig": {
+    "access": "public"
+  },
+  "version": "0.2.0",
+  "description": "pt \u2014 the command-line client for the Platinum sandbox platform.",
   "license": "MIT",
   "type": "module",
-  "bin": { "pt": "./dist/pt.js" },
-  "files": ["dist/pt.js", "README.md", "LICENSE"],
+  "bin": {
+    "pt": "./dist/pt.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/kortix-ai/platinum.git",
     "directory": "packages/cli"
   },
+  "keywords": [
+    "platinum",
+    "sandbox",
+    "microvm",
+    "cli",
+    "e2b",
+    "daytona"
+  ],
   "scripts": {
-    "dev": "bun src/index.ts",
-    "build": "bun build src/index.ts --outfile=dist/pt.js --target=node --format=esm",
-    "build:bin": "bun build --compile --target=bun-linux-x64 src/index.ts --outfile=dist/pt-linux-x64 && bun build --compile --target=bun-darwin-arm64 src/index.ts --outfile=dist/pt-darwin-arm64",
-    "start": "bun src/index.ts"
+    "dev": "bun src/main.ts",
+    "build": "tsup",
+    "build:bin": "bun build --compile --target=bun-linux-x64 src/main.ts --outfile=dist/pt-linux-x64 && bun build --compile --target=bun-darwin-arm64 src/main.ts --outfile=dist/pt-darwin-arm64",
+    "typecheck": "tsc --noEmit"
   },
-  "dependencies": {},
+  "dependencies": {
+    "citty": "^0.1.6",
+    "picocolors": "^1.1.1",
+    "smol-toml": "^1.3.1"
+  },
+  "optionalDependencies": {
+    "@napi-rs/keyring": "^1.1.7"
+  },
   "devDependencies": {
-    "@types/bun": "latest"
+    "@types/node": "^22.0.0",
+    "tsup": "^8.3.0",
+    "typescript": "^5.6.0"
   }
 }
