@@ -36,8 +36,15 @@ body {
  * both dark and .pt-light themes. */
 .logo-mark {
   display: block;
-  background: linear-gradient(135deg, #f4f4f5 0%, #d4d4d8 30%, #71717a 52%, #e4e4e7 74%, #9f9fa8 100%);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.28);
+  /* Polished-chrome diagonal: bright highlight → dark crease → light → shadow.
+   * The strong mid-tone contrast is what reads as METAL at 13px — the old ramp
+   * was all light greys, so it flattened to a white square. */
+  background: linear-gradient(135deg, #ffffff 0%, #c8c8ce 26%, #4a4a52 50%, #d4d4d8 66%, #71717a 86%, #3f3f46 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, .65),
+    inset 0 0 0 .5px rgba(255, 255, 255, .3),
+    inset 0 -1px 1px rgba(0, 0, 0, .35),
+    0 1px 2px rgba(0, 0, 0, .5);
 }
 
 .grid-bg {

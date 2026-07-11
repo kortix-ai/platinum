@@ -19,10 +19,10 @@ export type ScopeAction = 'read' | 'write';
 // Keep in lockstep with server.ts route mounts. `label`/`blurb` feed the UI so
 // the create-key drawer never hardcodes copy that can drift from the backend.
 export const SCOPE_RESOURCES = [
-  { key: 'sandboxes', label: 'Sandboxes', blurb: 'Create, run, and manage sandboxes (exec, files, snapshots).' },
-  { key: 'templates', label: 'Templates', blurb: 'Build and manage reusable VM templates.' },
-  { key: 'volumes',   label: 'Volumes',   blurb: 'Create and mount persistent volumes.' },
-  { key: 'apps',      label: 'Apps',      blurb: 'Deploy and manage on-demand apps.' },
+  { key: 'sandboxes', label: 'Sandboxes', blurb: 'Spin up and drive microVMs.' },
+  { key: 'templates', label: 'Templates', blurb: 'Build and version images.' },
+  { key: 'volumes',   label: 'Volumes',   blurb: 'Persistent disks to mount.' },
+  { key: 'apps',      label: 'Apps',      blurb: 'Long-running deployments.' },
 ] as const;
 
 export type ResourceKey = (typeof SCOPE_RESOURCES)[number]['key'];
@@ -31,9 +31,10 @@ const RESOURCE_KEYS = new Set<string>(SCOPE_RESOURCES.map((r) => r.key));
 // Permission PRESETS the UI offers. `Full Access` and per-resource presets emit
 // a single-token scope set; `Restricted` is UI-only (the user assembles tokens).
 export const SCOPE_PRESETS = [
-  { key: 'full', label: 'Full Access', scopes: ['*'], blurb: 'Read and write access to every resource.' },
+  { key: 'full', label: 'Full access', scopes: ['*'], blurb: 'Read and write on everything.' },
+  { key: 'read', label: 'Read-only', scopes: SCOPE_RESOURCES.map((r) => `${r.key}:read`), blurb: 'Read every resource, change nothing.' },
   ...SCOPE_RESOURCES.map((r) => ({
-    key: r.key, label: r.label, scopes: [`${r.key}:*`], blurb: `Read and write access to the ${r.label} resource.`,
+    key: r.key, label: r.label, scopes: [`${r.key}:*`], blurb: `Read and write ${r.label.toLowerCase()} only.`,
   })),
 ] as const;
 

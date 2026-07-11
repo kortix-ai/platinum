@@ -2847,11 +2847,13 @@ function usageBucketLabel(iso, bucket) {
 // Segmented control — the right pattern for a few discrete options (time range,
 // metric). One bordered group with hairline dividers and a crisp white active
 // segment. Sharp-edged to match the dashboard chrome.
-function Segmented({ options, value, onChange, ariaLabel }) {
-  return h('div', { className: 'inline-flex frame bg-black/[0.03] overflow-hidden', role: 'tablist', 'aria-label': ariaLabel },
+// `full` stretches the control to 100% width with equal-width segments — use it
+// inside narrow containers (drawers) so options never clip off the edge.
+function Segmented({ options, value, onChange, ariaLabel, full }) {
+  return h('div', { className: (full ? 'flex w-full' : 'inline-flex') + ' frame bg-black/[0.03] overflow-hidden', role: 'tablist', 'aria-label': ariaLabel },
     options.map((o, i) => h('button', {
       key: o.key, onClick: () => onChange(o.key), role: 'tab', 'aria-selected': value === o.key,
-      className: 'px-3 py-1 text-[12px] leading-5 whitespace-nowrap transition-colors ' +
+      className: (full ? 'flex-1 text-center ' : '') + 'px-3 py-1 text-[12px] leading-5 whitespace-nowrap transition-colors ' +
         (i > 0 ? 'border-l border-zinc-800 ' : '') +
         (value === o.key ? 'bg-violet-600 text-white font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]'),
     }, o.label)),
@@ -4183,10 +4185,10 @@ function AuditLog({ api, me, authedAt }) {
 // Fallback scope resources (mirrors backend SCOPE_RESOURCES). The live list is
 // fetched from GET /v1/auth/scopes so the UI never drifts from what's enforced.
 const DEFAULT_SCOPE_RESOURCES = [
-  { key: 'sandboxes', label: 'Sandboxes', blurb: 'Create, run, and manage sandboxes.' },
-  { key: 'templates', label: 'Templates', blurb: 'Build and manage VM templates.' },
-  { key: 'volumes',   label: 'Volumes',   blurb: 'Create and mount persistent volumes.' },
-  { key: 'apps',      label: 'Apps',      blurb: 'Deploy and manage on-demand apps.' },
+  { key: 'sandboxes', label: 'Sandboxes', blurb: 'Spin up and drive microVMs.' },
+  { key: 'templates', label: 'Templates', blurb: 'Build and version images.' },
+  { key: 'volumes',   label: 'Volumes',   blurb: 'Persistent disks to mount.' },
+  { key: 'apps',      label: 'Apps',      blurb: 'Long-running deployments.' },
 ];
 // Human label for a scope token: '*' → Full Access, 'sandboxes:*' → sandboxes,
 // 'sandboxes:read' → sandboxes: read.
@@ -4210,7 +4212,7 @@ function fmtRel(x) {
 function CreateKeyDrawer({ api, resources, onClose, onCreated }) {
   const [name, setName] = useState('');
   const [expires, setExpires] = useState('');
-  const [mode, setMode] = useState('full');    // 'full' | 'sandboxes' | 'restricted'
+  const [mode, setMode] = useState('full');    // 'full' | 'read' | 'custom'
   const [matrix, setMatrix] = useState({});      // { [resKey]: 'none' | 'read' | 'write' }
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
@@ -4218,7 +4220,7 @@ function CreateKeyDrawer({ api, resources, onClose, onCreated }) {
 
   const scopes = useMemo(() => {
     if (mode === 'full') return ['*'];
-    if (mode === 'sandboxes') return ['sandboxes:*'];
+    if (mode === 'read') return resources.map(r => `${r.key}:read`);
     const out = [];
     for (const r of resources) {
       const lvl = matrix[r.key] || 'none';
@@ -4227,7 +4229,7 @@ function CreateKeyDrawer({ api, resources, onClose, onCreated }) {
     }
     return out;
   }, [mode, matrix, resources]);
-  const valid = name.trim() && (mode !== 'restricted' || scopes.length > 0);
+  const valid = name.trim() && (mode !== 'custom' || scopes.length > 0);
 
   const submit = async () => {
     if (!valid || busy) return;
@@ -4244,57 +4246,56 @@ function CreateKeyDrawer({ api, resources, onClose, onCreated }) {
   const tomorrow = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
 
   if (created) return h(Drawer, {
-    title: 'API Key Created', onClose,
+    title: 'Key created', onClose,
     footer: h('button', { className: 'btn-primary', onClick: onClose }, 'Done'),
   },
-    h(Callout, { tone: 'warn', title: 'Copy your key now' },
-      'This is the only time the full key is shown. Store it somewhere safe — it can’t be retrieved later.'),
-    h(Field, { label: 'Secret key', className: 'mt-5' },
+    h(Callout, { tone: 'warn', title: 'Shown once' },
+      'Copy this token now — it isn’t stored in plaintext and can’t be shown again. Losing it means minting a new key.'),
+    h(Field, { label: 'Secret', className: 'mt-5' },
       h('div', { className: 'flex items-stretch gap-2' },
         h('code', { className: 'flex-1 frame bg-black text-emerald-300 px-3 py-2 text-[12px] break-all' }, created.token),
         h(CopyButton, { value: created.token, label: 'copy' }),
       ),
     ),
-    h(Field, { label: 'Permissions', className: 'mb-0' },
+    h(Field, { label: 'Grants', className: 'mb-0' },
       h('div', { className: 'flex flex-wrap gap-1.5' },
         (created.scopes || []).map(s => h(Badge, { key: s, tone: s === '*' ? 'green' : 'blue' }, scopeLabel(s)))),
     ),
   );
 
+  const LEVELS = [{ key: 'none', label: 'None' }, { key: 'read', label: 'Read' }, { key: 'write', label: 'Read + Write' }];
   return h(Drawer, {
     title: 'Create API Key', onClose,
     footer: h(React.Fragment, null,
-      h('button', { className: 'btn-secondary', onClick: onClose, disabled: busy }, 'Close'),
-      h('button', { className: 'btn-primary', onClick: submit, disabled: !valid || busy }, busy ? 'Creating…' : 'Create'),
+      h('button', { className: 'btn-secondary', onClick: onClose, disabled: busy }, 'Cancel'),
+      h('button', { className: 'btn-primary', onClick: submit, disabled: !valid || busy }, busy ? 'Creating…' : 'Create key'),
     ),
   },
-    h(Field, { label: 'Key Name' },
+    h(Field, { label: 'Name' },
       h('input', {
-        className: 'input w-full', value: name, autoFocus: true, placeholder: 'Name',
+        className: 'input w-full', value: name, autoFocus: true, placeholder: 'e.g. ci-deploy',
         onChange: e => setName(e.target.value), onKeyDown: e => { if (e.key === 'Enter') submit(); },
       })),
-    h(Field, { label: 'Expires', hint: 'Optional expiration date for the API key.' },
+    h(Field, { label: 'Expires', hint: 'Leave empty for a key that never expires.' },
       h('input', { type: 'date', className: 'input w-full', value: expires, min: tomorrow, onChange: e => setExpires(e.target.value) })),
-    h(Field, { label: 'Permissions', className: 'mb-0' },
+    h(Field, { label: 'Access', className: 'mb-0' },
       h(Segmented, {
-        value: mode, onChange: setMode, ariaLabel: 'Permissions',
-        options: [{ key: 'full', label: 'Full Access' }, { key: 'sandboxes', label: 'Sandboxes' }, { key: 'restricted', label: 'Restricted' }],
+        full: true, value: mode, onChange: setMode, ariaLabel: 'Access level',
+        options: [{ key: 'full', label: 'Full access' }, { key: 'read', label: 'Read-only' }, { key: 'custom', label: 'Custom' }],
       }),
-      h('div', { className: 'mt-3' },
-        mode === 'full' && h(Callout, { tone: 'info', title: 'Full Access' }, 'This key grants read and write access to every resource.'),
-        mode === 'sandboxes' && h(Callout, { tone: 'info', title: 'Sandboxes Access' }, 'This key grants read and write access to the Sandboxes resource.'),
-        mode === 'restricted' && h('div', { className: 'space-y-2' },
-          resources.map(r => h('div', { key: r.key, className: 'flex items-center justify-between gap-3 frame p-2.5 bg-zinc-950/40' },
-            h('div', { className: 'min-w-0' },
-              h('div', { className: 'text-[13px] text-zinc-200' }, r.label),
-              h('div', { className: 'text-[11px] text-zinc-500 truncate' }, r.blurb),
-            ),
-            h(Segmented, {
-              value: matrix[r.key] || 'none', ariaLabel: r.label + ' access',
-              onChange: v => setMatrix(m => ({ ...m, [r.key]: v })),
-              options: [{ key: 'none', label: 'None' }, { key: 'read', label: 'Read' }, { key: 'write', label: 'Read+Write' }],
-            }),
-          ))),
+      mode === 'full' && h('div', { className: 'text-[12px] text-zinc-500 mt-2.5' }, 'Everything — read and write on all resources, the same reach as your own session.'),
+      mode === 'read' && h('div', { className: 'text-[12px] text-zinc-500 mt-2.5' }, 'Read every resource, change nothing. Good for dashboards, monitors, and CI checks.'),
+      mode === 'custom' && h('div', { className: 'mt-3 space-y-2' },
+        resources.map(r => h('div', { key: r.key, className: 'frame p-3 bg-zinc-950/40' },
+          h('div', { className: 'flex items-baseline justify-between gap-2 mb-2' },
+            h('span', { className: 'text-[13px] text-zinc-200' }, r.label),
+            h('span', { className: 'text-[11px] text-zinc-600 truncate' }, r.blurb),
+          ),
+          h(Segmented, {
+            full: true, value: matrix[r.key] || 'none', ariaLabel: r.label + ' access', options: LEVELS,
+            onChange: v => setMatrix(m => ({ ...m, [r.key]: v })),
+          }),
+        )),
       ),
     ),
     err && h('div', { className: 'text-[12px] text-red-400 mt-4' }, err),
@@ -4330,6 +4331,7 @@ function ApiKeys({ api, me, authedAt }) {
   const [orgs, setOrgs] = useState([]);
   const [resources, setResources] = useState(DEFAULT_SCOPE_RESOURCES);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [tab, setTab] = useState('active');   // 'active' | 'revoked'
 
   const refreshKeys = useCallback(() => {
     api.get('/v1/auth/api-keys').then(setKeys).catch(e => setKeysErr(String(e?.message || e)));
@@ -4349,22 +4351,11 @@ function ApiKeys({ api, me, authedAt }) {
   };
 
   const activeOrg = orgs.find(o => o.id === me?.activeOrgId);
+  const active = keys.filter(k => !k.revokedAt);
+  const revoked = keys.filter(k => k.revokedAt);
+  const shown = tab === 'active' ? active : revoked;
 
   return h(React.Fragment, null,
-    // Connection info — where to point the SDK before minting a key.
-    h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
-      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'connection'),
-      h('div', { className: 'flex items-center gap-2 text-[12px] mb-1' },
-        h('span', { className: 'text-zinc-500 w-32' }, 'PT_API_URL'),
-        h('code', { className: 'flex-1 frame bg-black text-zinc-200 px-2 py-1' }, publicApiUrl()),
-        h(CopyButton, { value: publicApiUrl(), label: 'copy' }),
-      ),
-      h('div', { className: 'flex items-center gap-2 text-[12px]' },
-        h('span', { className: 'text-zinc-500 w-32' }, 'Preview URL pattern'),
-        h('code', { className: 'flex-1 frame bg-black text-zinc-400 px-2 py-1' }, 'https://<port>-<sbxid>.sbx.' + (publicApiUrl().replace(/^https?:\/\/api\./, '').replace(/^https?:\/\//, ''))),
-      ),
-    ),
-
     h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
       h('div', { className: 'flex items-center justify-between mb-3' },
         h('div', null,
@@ -4373,9 +4364,23 @@ function ApiKeys({ api, me, authedAt }) {
         ),
         h('button', { className: 'btn-primary', onClick: () => setDrawerOpen(true) }, 'Create API Key'),
       ),
-      keys.length === 0
-        ? h('div', { className: 'py-6' }, h(EmptyState, { art: EaArt.key(), delay: -1.2, title: 'No API keys yet.', hint: 'create a key to call the API' }))
-        : h('div', { className: 'space-y-2' }, keys.map(k => h(KeyRow, { key: k.id, k, onRevoke: revokeKey }))),
+      h('div', { className: 'flex items-center justify-between mb-3' },
+        h(Segmented, {
+          value: tab, onChange: setTab, ariaLabel: 'Key status',
+          options: [
+            { key: 'active',  label: 'Active' + (active.length ? ' · ' + active.length : '') },
+            { key: 'revoked', label: 'Revoked' + (revoked.length ? ' · ' + revoked.length : '') },
+          ],
+        }),
+        h('a', { href: '/docs', target: '_blank', rel: 'noopener', className: 'text-[11px] text-zinc-500 hover:text-zinc-300 transition-colors' }, 'API docs ↗'),
+      ),
+      shown.length === 0
+        ? h('div', { className: 'py-6' }, h(EmptyState, {
+            art: EaArt.key(), delay: -1.2,
+            title: tab === 'active' ? 'No active API keys.' : 'No revoked keys.',
+            hint: tab === 'active' ? 'create a key to call the API' : '',
+          }))
+        : h('div', { className: 'space-y-2' }, shown.map(k => h(KeyRow, { key: k.id, k, onRevoke: revokeKey }))),
       keysErr && h('div', { className: 'text-[12px] text-red-400 mt-2' }, keysErr),
     ),
 
