@@ -1335,7 +1335,7 @@ function ForgotPassword({ email: initialEmail, onBack }) {
 }
 
 // ── sidebar ────────────────────────────────────────────────────────
-function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
+function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, theme, onSetTheme }) {
   // Nav is grouped so the (now longer) list doesn't read as one crowded column.
   // Each group is [HEADER, [[hashKey, label], …]]. Compute / Developers / Team /
   // Billing / Account mirror how the sections relate conceptually.
@@ -1431,17 +1431,8 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
               ? h('span', { className: 'text-brand-500 ml-2' }, '●')
               : h('span', { className: 'text-zinc-600 text-[10px] uppercase ml-2' }, o.role),
           )),
-          // Account settings + sign out live here (the account "avatar menu"),
-          // so the Account section stays purely personal and logout has one home.
-          h('div', { className: 'border-t border-zinc-900 my-1' }),
-          h('button', {
-            onClick: () => { setOrgMenuOpen(false); onTab('account'); },
-            className: 'w-full text-left px-3 py-1.5 text-zinc-300 hover:bg-zinc-900',
-          }, 'Account settings'),
-          h('button', {
-            onClick: () => { setOrgMenuOpen(false); onLogout(); },
-            className: 'w-full text-left px-3 py-1.5 text-red-400 hover:bg-zinc-900',
-          }, 'Sign out'),
+          // Pure org switcher — account/sign-out live in the sidebar footer + the
+          // Account nav item, not in here.
         ),
       ),
     ),
@@ -1468,12 +1459,18 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
         ),
       ),
     ),
-    h('div', { className: 'p-3 border-t border-zinc-900 text-[13px] flex-shrink-0' },
-      // Sign out moved into the account dropdown above (single home for logout).
-      h('div', { className: 'text-[11px] text-zinc-600' },
-        h('a', { href: '/', className: 'hover:text-zinc-300' }, '← landing'), ' · ',
-        h('a', { href: '/openapi.json', className: 'hover:text-zinc-300' }, 'API'),
+    // Account footer — sign out + the light/dark toggle. This is logout's single
+    // home now (removed from the org dropdown); Account settings live in the
+    // Account nav item above.
+    h('div', { className: 'p-3 border-t border-zinc-900 flex items-center justify-between gap-2 flex-shrink-0' },
+      h('button', {
+        onClick: onLogout,
+        className: 'flex items-center gap-2 text-[13px] text-zinc-400 hover:text-red-400 transition-colors',
+      },
+        h('span', { className: 'shrink-0', 'aria-hidden': 'true' }, Ico.logout?.()),
+        'Sign out',
       ),
+      h(ThemeToggle, { theme, onSet: onSetTheme }),
     ),
   );
 }
@@ -4578,10 +4575,10 @@ function DangerZone({ api, me, onLogout }) {
 }
 
 // ── root app — cookie-only auth, no token state. ─────────────────
-// Theme control — 3-state segmented: light (sun) · system (monitor) · dark
-// (moon), active mode highlighted violet. The light theme is scoped to the
-// authed app; the sign-in screen stays dark regardless. No lucide in this file,
-// so the icons are inline SVGs; the container uses the shared .frame class.
+// Theme control — 2-state toggle: light (sun) · dark (moon), active mode
+// highlighted violet. No "system" — the app is dark-first and the choice is
+// explicit. The light theme is scoped to the authed app; the sign-in screen
+// stays dark regardless. No lucide here, so the icons are inline SVGs.
 const ThemeIcon = ({ mode }) => {
   const p = { width: 15, height: 15, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round' };
   if (mode === 'light') return h('svg', p,
@@ -4595,7 +4592,7 @@ const ThemeIcon = ({ mode }) => {
 };
 const ThemeToggle = ({ theme, onSet }) => h('div',
   { className: 'inline-flex frame overflow-hidden', role: 'group', 'aria-label': 'Color theme' },
-  ['light', 'system', 'dark'].map((m) => h('button', {
+  ['light', 'dark'].map((m) => h('button', {
     key: m,
     onClick: () => onSet(m),
     title: 'Theme: ' + m,
@@ -4640,36 +4637,23 @@ function App() {
   const [authedAt, setAuthedAt] = useState(0);
   const [terminalFor, setTerminalFor] = useState(null);
   const [inviteHandled, setInviteHandled] = useState(false);
-  // Theme: 'light' | 'system' | 'dark'. First-time default = 'system' (new-user
-  // order system → dark → light: follow the OS; if the OS preference can't be
-  // read, fall back to dark, never light). A stored pt-theme always wins.
-  //
-  // State starts at the SSR-stable defaults ('system' + assume-dark) so the
-  // server pass and the first client (hydration) render agree. Reading
-  // localStorage/matchMedia in the useState initializer would diverge from the
-  // server's render and corrupt hydration (it froze the toggle's DOM state).
-  // A mount effect then reads the stored preference + live OS setting; the authed
-  // shell is gated behind the async auth probe, so the theme resolves before it
-  // paints (no real-world flash).
-  const [theme, setThemeState] = useState('system');
-  const [systemDark, setSystemDark] = useState(true);
+  // Theme: 'light' | 'dark'. Dark-first — SSR-stable default 'dark' so the
+  // server pass and first client render agree (reading localStorage in the
+  // useState initializer would diverge and corrupt hydration). A mount effect
+  // then applies the stored preference; the authed shell is gated behind the
+  // async auth probe, so the theme resolves before it paints (no flash).
+  const [theme, setThemeState] = useState('dark');
   useEffect(() => {
     try {
       const stored = localStorage.getItem('pt-theme');
-      if (stored === 'light' || stored === 'dark' || stored === 'system') setThemeState(stored);
+      if (stored === 'light' || stored === 'dark') setThemeState(stored);
     } catch {}
-    if (typeof window === 'undefined' || !window.matchMedia) return;
-    const mq = window.matchMedia('(prefers-color-scheme: dark)');
-    setSystemDark(mq.matches);
-    const onChange = (e) => setSystemDark(e.matches);
-    mq.addEventListener('change', onChange);
-    return () => mq.removeEventListener('change', onChange);
   }, []);
   const setTheme = (mode) => {
     setThemeState(mode);
     try { localStorage.setItem('pt-theme', mode); } catch {}
   };
-  const resolvedTheme = theme === 'light' ? 'light' : theme === 'dark' ? 'dark' : (systemDark ? 'dark' : 'light');
+  const resolvedTheme = theme === 'light' ? 'light' : 'dark';
 
   // Probe cookie auth on mount + every authedAt bump (post-login / post-org-switch).
   useEffect(() => {
@@ -4802,14 +4786,13 @@ function App() {
 
   return h(ChartThemeCtx.Provider, { value: resolvedTheme },
     h('div', { className: (resolvedTheme === 'light' ? 'pt-light ' : '') + 'flex h-screen overflow-hidden' },
-    h(Sidebar, { tab, onTab: setTab, onLogout: logout, me, onSwitchOrg: switchOrg }),
+    h(Sidebar, { tab, onTab: setTab, onLogout: logout, me, onSwitchOrg: switchOrg, theme, onSetTheme: setTheme }),
     h('main', { className: 'flex-1 min-w-0 h-screen overflow-y-auto' },
       h('div', {
-        className: 'px-8 lg:px-10 h-14 flex items-center justify-between gap-4 border-b border-zinc-900 sticky top-0 z-10 bg-zinc-950/95 backdrop-blur-sm',
+        className: 'px-8 lg:px-10 h-14 flex items-center gap-4 border-b border-zinc-900 sticky top-0 z-10 bg-zinc-950/95 backdrop-blur-sm',
       },
         h('h1', { className: 'text-[15px] font-medium text-zinc-100' },
           TAB_META[tab]?.[0] ?? tab),
-        h(ThemeToggle, { theme, onSet: setTheme }),
       ),
       h('div', { className: 'px-8 lg:px-10 py-6' },
         !INLINE_DESC_TABS.has(tab) && TAB_META[tab]?.[1] &&
