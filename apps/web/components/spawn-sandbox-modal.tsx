@@ -51,39 +51,42 @@ export interface SpawnSandboxModalProps {
   gpuEnabled?: boolean;
 }
 
+// Right-side drawer (standardised with the dashboard's <Drawer>) — the create
+// surface across the app is a slide-in panel, not a centered modal. Uses the
+// global .drawer-* classes; slides in on mount, out on close (Esc/backdrop/×).
 function Modal({ title, subtitle, onClose, children, footer, wide }: any) {
+  const [shown, setShown] = useState(false);
+  const closing = React.useRef(false);
+  useEffect(() => { const id = requestAnimationFrame(() => setShown(true)); return () => cancelAnimationFrame(id); }, []);
+  const close = () => {
+    if (closing.current) return;
+    closing.current = true;
+    setShown(false);
+    setTimeout(() => onClose?.(), 480);   // matches the .drawer-* transition
+  };
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose?.(); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') close(); };
     document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [onClose]);
-  return h('div', {
-    className: 'fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-6',
-    onClick: onClose,
-  },
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => { document.removeEventListener('keydown', onKey); document.body.style.overflow = prev; };
+  }, []);
+  return h(React.Fragment, null,
+    h('div', { className: `drawer-backdrop ${shown ? 'drawer-in' : ''}`, onClick: close }),
     h('div', {
-      onClick: (e: any) => e.stopPropagation(),
-      // Cap the panel to the viewport and lay it out as a column so the header
-      // + footer stay pinned while a tall form scrolls inside its own body —
-      // otherwise a form taller than the screen overflows past `items-center`
-      // and clips both the title and the action buttons with no way to reach
-      // them. 90vh leaves room for the p-6 backdrop padding on short screens.
-      className: 'w-full bg-zinc-950 border border-zinc-800 flex flex-col max-h-[90vh] overflow-hidden',
-      style: { maxWidth: wide ? '900px' : '640px' },
+      className: `drawer-panel ${shown ? 'drawer-in' : ''}`,
+      style: { maxWidth: wide ? '560px' : '440px' },
+      role: 'dialog', 'aria-modal': 'true',
     },
-      h('div', { className: 'shrink-0 flex items-center justify-between gap-3 px-4 py-3 border-b border-zinc-800' },
+      h('div', { className: 'drawer-head' },
         h('div', null,
-          h('div', { className: 'text-zinc-100 text-[15px]' }, title),
+          h('div', { className: 'text-zinc-100 text-[16px] font-medium' }, title),
           subtitle && h('div', { className: 'text-zinc-500 text-[12px] mt-0.5' }, subtitle),
         ),
-        h('button', {
-          onClick: onClose,
-          className: 'w-7 h-7 inline-flex items-center justify-center text-zinc-500 hover:text-zinc-100 text-[18px]',
-          'aria-label': 'close',
-        }, '×'),
+        h('button', { onClick: close, className: 'btn-ghost text-[18px]', 'aria-label': 'close' }, '×'),
       ),
-      h('div', { className: 'p-4 flex-1 min-h-0 overflow-y-auto' }, children),
-      footer && h('div', { className: 'shrink-0 px-4 py-3 border-t border-zinc-800 flex items-center justify-end gap-2' }, footer),
+      h('div', { className: 'drawer-body' }, children),
+      footer && h('div', { className: 'drawer-foot' }, footer),
     ),
   );
 }

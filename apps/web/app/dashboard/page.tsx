@@ -2514,7 +2514,7 @@ function Templates({ api, me, authedAt }) {
     h('div', { className: 'flex items-center gap-2 mb-4' },
       h('div', { className: 'text-[13px] text-zinc-500 flex-1 min-w-0 truncate' }, TAB_META.templates[1]),
       h('div', { style: { width: 280 } }, h(SearchInput, { value: query, onChange: setQuery, placeholder: 'search templates…' })),
-      h('button', { onClick: () => setShowNew(true), className: 'btn-primary whitespace-nowrap' }, '+ new template'),
+      h('button', { onClick: () => setShowNew(true), className: 'btn-primary whitespace-nowrap' }, '+ New template'),
     ),
 
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
@@ -2749,10 +2749,10 @@ function NewTemplateModal({ api, onClose, onCreated }) {
     } finally { setBusy(false); }
   };
 
-  return h(Modal, {
+  return h(Drawer, {
     title: 'New template',
     subtitle: 'Built from any Docker image. Builds usually take a few minutes.',
-    onClose,
+    onClose, width: '520px',
     footer: h(React.Fragment, null,
       h('button', { type: 'button', onClick: onClose, disabled: busy, className: 'btn-secondary' }, 'cancel'),
       h('button', { type: 'submit', form: 'new-tpl-form', disabled: busy || !name || !image, className: 'btn-primary' }, busy ? 'queueing…' : 'build template'),
@@ -3574,7 +3574,7 @@ function Volumes({ api, me, authedAt }) {
       h('button', {
         onClick: () => { loadSbxs(); setCreateOpen(true); },
         className: 'btn-primary text-[12px]',
-      }, '+ new volume'),
+      }, '+ New volume'),
     ),
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
     h('div', { className: 'frame overflow-x-auto' },
@@ -3640,7 +3640,7 @@ function VolumeCreateModal({ api, sbxs, onClose, onDone }) {
       onDone();
     } catch { /* toasted */ } finally { setBusy(false); }
   };
-  return h(Modal, {
+  return h(Drawer, {
     title: 'New volume',
     subtitle: 'Pick a sandbox to create, attach, and mount the volume in one step.',
     onClose: () => !busy && onClose(),
@@ -4359,14 +4359,15 @@ function ApiKeys({ api, me, authedAt }) {
   const shown = tab === 'active' ? active : revoked;
 
   return h(React.Fragment, null,
+    // Standard toolbar row — description left, primary create button right,
+    // OUTSIDE the content card (same shape as every other list screen).
+    h('div', { className: 'flex items-center justify-between gap-4 mb-4' },
+      activeOrg
+        ? h('div', { className: 'text-[12px] text-zinc-500' }, 'Keys scoped to ', h('span', { className: 'text-zinc-300' }, activeOrg.name))
+        : h('div', null),
+      h('button', { className: 'btn-primary shrink-0', onClick: () => setDrawerOpen(true) }, '+ New API key'),
+    ),
     h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
-      h('div', { className: 'flex items-center justify-between mb-3' },
-        h('div', null,
-          h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'API keys'),
-          activeOrg && h('div', { className: 'text-[11px] text-zinc-600 mt-0.5' }, 'scoped to ', h('span', { className: 'text-zinc-400' }, activeOrg.name)),
-        ),
-        h('button', { className: 'btn-primary', onClick: () => setDrawerOpen(true) }, 'Create API Key'),
-      ),
       h('div', { className: 'flex items-center justify-between mb-3' },
         h(Segmented, {
           value: tab, onChange: setTab, ariaLabel: 'Key status',
