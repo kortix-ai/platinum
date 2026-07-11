@@ -36,15 +36,14 @@ body {
  * both dark and .pt-light themes. */
 .logo-mark {
   display: block;
-  /* Polished-chrome diagonal: bright highlight → dark crease → light → shadow.
-   * The strong mid-tone contrast is what reads as METAL at 13px — the old ramp
-   * was all light greys, so it flattened to a white square. */
-  background: linear-gradient(135deg, #ffffff 0%, #c8c8ce 26%, #4a4a52 50%, #d4d4d8 66%, #71717a 86%, #3f3f46 100%);
+  /* Brushed-steel chip — PURE grayscale (R=G=B, no cool/zinc tint) with
+   * alternating bright/dark bands so it reads as metal at 13px instead of
+   * flattening to a light square. Mid-toned on purpose (starts grey, not white). */
+  background: linear-gradient(135deg, #8f8f8f 0%, #f2f2f2 15%, #4a4a4a 40%, #dcdcdc 58%, #383838 78%, #6b6b6b 100%);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, .65),
-    inset 0 0 0 .5px rgba(255, 255, 255, .3),
-    inset 0 -1px 1px rgba(0, 0, 0, .35),
-    0 1px 2px rgba(0, 0, 0, .5);
+    inset 0 0 0 .5px rgba(255, 255, 255, .22),
+    inset 0 -1px 1px rgba(0, 0, 0, .45),
+    0 1px 2px rgba(0, 0, 0, .55);
 }
 
 .grid-bg {
@@ -356,6 +355,12 @@ select.input {
 .pt-light .drawer-panel { background: #ffffff; border-left-color: #e4e4e7; }
 .pt-light .drawer-head, .pt-light .drawer-foot { border-color: #f4f4f5; }
 
+/* Active segment / toggle — neutral platinum (dark) / near-black (light), NOT
+ * purple. Shared by <Segmented> + the theme toggle so the accent stays rare. */
+.seg-on { background: #e8e8ec; color: #0a0a0c; }
+.seg-on:hover { background: #e8e8ec; }
+.pt-light .seg-on { background: #18181b; color: #ffffff; }
+
 .search-wrap { position: relative; }
 .search-wrap svg {
   position: absolute; left: .65rem; top: 50%; transform: translateY(-50%);
@@ -404,12 +409,13 @@ html.dense-ui { zoom: 1.15; font-size: 14px; }
   --color-zinc-900: #efeff1;
   --color-zinc-950: #f7f7f8;
 
-  /* Accent. brand-* drives the nav-active pill, logo square, target bar, the
-   * "modeled" badge and dashboard brand chrome → VIOLET. */
-  --color-brand-400: #7c3aed;
-  --color-brand-500: #7c3aed;
-  --color-brand-600: #6d28d9;
-  --color-brand-700: #ede9fe;
+  /* brand-* is the primary/chrome ramp (nav-active pill, target bar, badges,
+   * primary buttons) → NEUTRAL, not purple. Purple is a rare accent only, kept
+   * on --color-violet-* below. In light mode brand renders near-black. */
+  --color-brand-400: #18181b;
+  --color-brand-500: #18181b;
+  --color-brand-600: #000000;
+  --color-brand-700: #f4f4f5;
 
   /* Status ramps — FULL 11-step flip (partial remaps left un-remapped steps at
    * their dark defaults → invisible/sub-AA on white). Per family, the RENDERED
@@ -484,23 +490,23 @@ body:has(.pt-light) { background: #ffffff; }
 .pt-light .modal-foot { border-color: #ececef; }
 .pt-light .search-wrap svg { color: #64646b; }
 
-/* ── buttons — filled VIOLET primary (per request) ──────────────────────── */
-.pt-light .btn-primary { background: #7c3aed; color: #ffffff; }
-.pt-light .btn-primary:hover:not(:disabled) { background: #6d28d9; }
+/* ── buttons — NEUTRAL black primary (purple is a rare accent, not chrome) ─── */
+.pt-light .btn-primary { background: #18181b; color: #ffffff; }
+.pt-light .btn-primary:hover:not(:disabled) { background: #000000; }
 
-/* hero CTA (sign-in / create-account) — violet metallic, sheen sweep kept */
+/* hero CTA (sign-in / create-account) — neutral graphite metallic, sheen kept */
 .pt-light .btn-platinum {
-  background: linear-gradient(180deg, #8b5cf6 0%, #7c3aed 46%, #6d28d9 100%);
+  background: linear-gradient(180deg, #3f3f46 0%, #27272a 46%, #18181b 100%);
   color: #ffffff;
 }
 .pt-light .btn-platinum:disabled {
-  color: #6d5ba6;
-  background: linear-gradient(180deg, #ede9fe 0%, #ddd6fe 100%);
+  color: #a1a1aa;
+  background: linear-gradient(180deg, #f4f4f5 0%, #e4e4e7 100%);
   box-shadow: inset 0 0 0 1px #e4e4e7;
 }
-.pt-light .btn-platinum:focus-visible { outline-color: #7c3aed; }
+.pt-light .btn-platinum:focus-visible { outline-color: #18181b; }
 
-/* secondary / ghost / danger — neutral light; violet reserved for primary */
+/* secondary / ghost / danger — neutral light */
 .pt-light .btn-secondary { color: #52525b; border-color: #d4d4d8; }
 .pt-light .btn-secondary:hover:not(:disabled) { color: #18181b; border-color: #a1a1aa; }
 .pt-light .btn-ghost { color: #52525b; }
@@ -564,24 +570,23 @@ body:has(.pt-light) { background: #ffffff; }
   .ea-float, .ea-shadow { animation: none; }
 }
 .ea {
-  /* flat faces + lines */
-  --ea-top: #232b2f;  --ea-mid: #1d2528;  --ea-left: #181f22;
-  --ea-line: #3a444a; --ea-line-dim: #2a3338;
-  /* purple accents */
-  --ea-accent: #a78bfa; --ea-p-face: #57468f; --ea-p-line: #8b7cf0;
-  /* ground shadow */
-  --ea-shadow: #000000; --ea-shadow-hi: 0.45; --ea-shadow-lo: 0.22;
-  /* voxel key (two-pass render: edge silhouette under shaded faces) */
-  --ea-vox-edge: #4a555c;  --ea-vox-edge-p: #8b7cf0;
-  --ea-vox-l: #151b1e;     --ea-vox-r: #1c2327;     --ea-vox-t: #262e33;
-  --ea-vox-l-p: #3a2f63;   --ea-vox-r-p: #473a78;   --ea-vox-t-p: #57468f;
+  /* PURE grayscale (R=G=B — no teal/zinc tint). The "p" faces are just a lighter
+   * grey for tonal depth; the ONLY colour in the art is the tiny accent dot. */
+  --ea-top: #2c2c2c;  --ea-mid: #242424;  --ea-left: #1c1c1c;
+  --ea-line: #454545; --ea-line-dim: #303030;
+  --ea-accent: #a78bfa; --ea-p-face: #3a3a3a; --ea-p-line: #585858;
+  /* ground shadow — soft + subtle so it grounds the art without a hard smudge */
+  --ea-shadow: #000000; --ea-shadow-hi: 0.40; --ea-shadow-lo: 0.16;
+  --ea-vox-edge: #565656;  --ea-vox-edge-p: #6c6c6c;
+  --ea-vox-l: #1b1b1b;     --ea-vox-r: #242424;     --ea-vox-t: #2f2f2f;
+  --ea-vox-l-p: #2c2c2c;   --ea-vox-r-p: #383838;   --ea-vox-t-p: #444444;
 }
 .pt-light .ea {
   --ea-top: #f4f4f5;  --ea-mid: #eaeaec;  --ea-left: #e4e4e7;
   --ea-line: #c8c8cd; --ea-line-dim: #dcdce0;
-  --ea-accent: #7c3aed; --ea-p-face: #ede9fe; --ea-p-line: #c4b5fd;
-  --ea-shadow: #d4d4d8; --ea-shadow-hi: 1; --ea-shadow-lo: 0.55;
-  --ea-vox-edge: #a1a1aa;  --ea-vox-edge-p: #a78bfa;
+  --ea-accent: #7c3aed; --ea-p-face: #e8e8ea; --ea-p-line: #c8c8cd;
+  --ea-shadow: #c8c8cd; --ea-shadow-hi: 0.9; --ea-shadow-lo: 0.5;
+  --ea-vox-edge: #a1a1aa;  --ea-vox-edge-p: #b4b4b8;
   --ea-vox-l: #e4e4e7;     --ea-vox-r: #d4d4d8;     --ea-vox-t: #f4f4f5;
-  --ea-vox-l-p: #ddd6fe;   --ea-vox-r-p: #c4b5fd;   --ea-vox-t-p: #ede9fe;
+  --ea-vox-l-p: #dcdce0;   --ea-vox-r-p: #cccccf;   --ea-vox-t-p: #ececee;
 }

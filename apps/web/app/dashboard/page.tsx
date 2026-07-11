@@ -1444,13 +1444,15 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, theme, onSetTheme }) {
             h('button', {
               key: k,
               onClick: () => onTab(k),
+              // Active accent is an INSET box-shadow, not a border — box-shadow is
+              // painted, not laid out, so the row + icon column never shift a
+              // pixel between states. px-4 is identical for active/inactive.
+              style: tab === k ? { boxShadow: 'inset 2px 0 0 var(--color-brand-500)' } : undefined,
               className:
-                'w-full text-left py-1.5 text-[14px] flex items-center gap-2.5 ' +
-                // active state adds a 2px left border, so trim 2px of left pad
-                // there to keep the icon column aligned across active/inactive.
+                'w-full text-left py-1.5 px-4 text-[14px] flex items-center gap-2.5 ' +
                 (tab === k
-                  ? 'bg-brand-500/10 text-brand-400 border-l-2 border-brand-500 pl-[14px] pr-4'
-                  : 'text-zinc-400 hover:text-zinc-100 px-4'),
+                  ? 'bg-brand-500/10 text-brand-400'
+                  : 'text-zinc-400 hover:text-zinc-100'),
             },
               h('span', { className: 'shrink-0 text-current opacity-90', 'aria-hidden': 'true' }, Ico[icon]?.()),
               h('span', { className: 'truncate' }, label),
@@ -2852,7 +2854,7 @@ function Segmented({ options, value, onChange, ariaLabel, full }) {
       key: o.key, onClick: () => onChange(o.key), role: 'tab', 'aria-selected': value === o.key,
       className: (full ? 'flex-1 text-center ' : '') + 'px-3 py-1 text-[12px] leading-5 whitespace-nowrap transition-colors ' +
         (i > 0 ? 'border-l border-zinc-800 ' : '') +
-        (value === o.key ? 'bg-violet-600 text-white font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]'),
+        (value === o.key ? 'seg-on font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]'),
     }, o.label)),
   );
 }
@@ -3327,50 +3329,71 @@ function BillingByEventTable({ byEvent }) {
 }
 
 // ── webhooks tab ───────────────────────────────────────────────────
-function Webhooks({ api, authedAt }) {
-  const [rows, setRows] = useState(null);
-  const [err, setErr] = useState('');
+// Add-webhook flow — a right Drawer with the endpoint URL, then a one-time
+// signing-secret reveal. Standardised on the same Drawer pattern as the API-key
+// create (button → side panel, never an inline input + add-button).
+function WebhookDrawer({ api, onClose, onCreated }) {
   const [url, setUrl] = useState('');
-  // The HMAC secret is returned ONCE by POST /v1/webhooks. Stash it locally
-  // so the user can copy it before navigating away — server never sends it
-  // again, and we don't want them to have to delete + recreate to recover.
-  const [createdSecret, setCreatedSecret] = useState(null);
-  const [deliveriesFor, setDeliveriesFor] = useState(null);
-  const refresh = () => api.get('/v1/webhooks').then(setRows).catch(e => setErr(String(e?.message || e)));
-  // Clear the one-time-secret panel on org switch / re-login so a stale secret
-  // can't linger across contexts.
-  useEffect(() => { setRows(null); setCreatedSecret(null); refresh(); }, [api, authedAt]);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const [created, setCreated] = useState(null);
   const validateUrl = (raw) => {
     const v = raw.trim();
     if (!v) return 'URL is required';
     let parsed; try { parsed = new URL(v); } catch { return 'Not a valid URL'; }
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return 'Use http:// or https://';
-    // The CP server must be able to reach this URL — localhost and RFC1918
-    // ranges from the browser hint that the receiver lives on the user's
-    // laptop, not somewhere the server can dial. http:// against a remote
-    // address is also a red flag (signature is bytes; HMAC-on-cleartext is
-    // still cryptographic but the body is sniffable).
     const host = parsed.hostname;
     const isLocal = host === 'localhost' || host === '127.0.0.1' || host === '::1' ||
                     host.startsWith('192.168.') || host.startsWith('10.') ||
                     /^172\.(1[6-9]|2[0-9]|3[0-1])\./.test(host);
-    if (isLocal) return 'The control plane can\'t reach localhost / RFC1918 addresses — use a publicly-routable URL.';
-    if (parsed.protocol === 'http:' && location.protocol === 'https:') {
-      return 'Refusing http:// from a https://dashboard origin. Use https://.';
-    }
+    if (isLocal) return 'The control plane can’t reach localhost / RFC1918 addresses — use a publicly-routable URL.';
+    if (parsed.protocol === 'http:' && location.protocol === 'https:') return 'Refusing http:// from a https:// dashboard. Use https://.';
     return null;
   };
-  const create = async () => {
-    const issue = validateUrl(url);
-    if (issue) { setErr(issue); return; }
-    setErr('');
+  const submit = async () => {
+    const issue = validateUrl(url); if (issue) { setErr(issue); return; }
+    setBusy(true); setErr('');
     try {
       const r = await api.post('/v1/webhooks', { url: url.trim(), events: ['*'] });
       const secret = r?.secret_returned_once ?? r?.secret ?? null;
-      if (secret) setCreatedSecret({ url: r.url ?? url.trim(), secret });
-      setUrl(''); refresh();
-    } catch (e) { setErr(String(e?.message || e)); }
+      setCreated({ url: r.url ?? url.trim(), secret });
+      onCreated?.();
+    } catch (e) { setErr(String(e?.message || e)); } finally { setBusy(false); }
   };
+  if (created) return h(Drawer, {
+    title: 'Webhook added', onClose,
+    footer: h('button', { className: 'btn-primary', onClick: onClose }, 'Done'),
+  },
+    created.secret
+      ? h(React.Fragment, null,
+          h(Callout, { tone: 'warn', title: 'Signing secret — shown once' },
+            'Use this as the HMAC key to verify the x-pt-signature header on deliveries. It can’t be shown again.'),
+          h(Field, { label: 'Secret', className: 'mt-5 mb-0' },
+            h('div', { className: 'flex items-stretch gap-2' },
+              h('code', { className: 'flex-1 frame bg-black text-emerald-300 px-3 py-2 text-[12px] break-all' }, created.secret),
+              h(CopyButton, { value: created.secret, label: 'copy' }))))
+      : h('div', { className: 'text-[13px] text-zinc-400' }, 'Endpoint ', h('code', { className: 'text-zinc-200' }, created.url), ' added.'),
+  );
+  return h(Drawer, {
+    title: 'New webhook', onClose,
+    footer: h(React.Fragment, null,
+      h('button', { className: 'btn-secondary', onClick: onClose, disabled: busy }, 'Cancel'),
+      h('button', { className: 'btn-primary', onClick: submit, disabled: !url.trim() || busy }, busy ? 'Adding…' : 'Add webhook')),
+  },
+    h(Field, { label: 'Endpoint URL', hint: 'We POST signed events here. Must be publicly reachable over https.' },
+      h('input', { className: 'input w-full', value: url, autoFocus: true, placeholder: 'https://your.app/webhooks/platinum',
+        onChange: e => setUrl(e.target.value), onKeyDown: e => { if (e.key === 'Enter') submit(); } })),
+    err && h('div', { className: 'text-[12px] text-red-400 mt-3' }, err),
+  );
+}
+
+function Webhooks({ api, authedAt }) {
+  const [rows, setRows] = useState(null);
+  const [err, setErr] = useState('');
+  const [deliveriesFor, setDeliveriesFor] = useState(null);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const refresh = () => api.get('/v1/webhooks').then(setRows).catch(e => setErr(String(e?.message || e)));
+  useEffect(() => { setRows(null); refresh(); }, [api, authedAt]);
   const del = async (id) => {
     if (!await confirm({ title: 'Delete webhook?', body: 'Any in-flight events stop firing. Retry queue is dropped.', confirmLabel: 'Delete', danger: true })) return;
     try { await api.del(`/v1/webhooks/${id}`); refresh(); } catch (e) { setErr(String(e?.message || e)); }
@@ -3393,28 +3416,10 @@ function Webhooks({ api, authedAt }) {
   };
   const { sorted, sort, onSort } = useSorted(rows || []);
   return h(React.Fragment, null,
-    h('div', { className: 'frame bg-zinc-950/40 p-4 mb-5 flex flex-wrap items-end gap-3' },
-      h('div', { className: 'flex-1 min-w-[260px]' },
-        h('div', { className: 'label' }, 'webhook URL'),
-        h('input', { value: url, onChange: e => setUrl(e.target.value),
-          onKeyDown: e => { if (e.key === 'Enter' && url.trim()) create(); },
-          placeholder: 'https://your.app/webhooks/platinum', className: 'input' }),
-      ),
-      h('button', { onClick: create, className: 'btn-primary' }, '+ add webhook'),
-    ),
-    h('div', { className: 'text-[12px] text-zinc-500 mb-4' }, 'Deliveries are signed with an ',
-      h('code', { className: 'text-zinc-300' }, 'x-pt-signature'), ' header so you can verify they came from Platinum.'),
-    createdSecret && h('div', { className: 'frame p-3 mb-4 border-brand-500/40 bg-brand-500/5' },
-      h('div', { className: 'text-[11px] uppercase tracking-wider text-brand-500 mb-1' },
-        'shown once — copy this secret now'),
-      h('div', { className: 'text-[12px] text-zinc-500 mb-2' },
-        'Use it as the HMAC key when validating ',
-        h('code', { className: 'text-zinc-300' }, 'x-pt-signature'), ' on ', createdSecret.url),
-      h('div', { className: 'flex items-center gap-2' },
-        h('code', { className: 'flex-1 frame bg-black text-[12px] text-zinc-100 px-2 py-1.5 break-all' }, createdSecret.secret),
-        h(CopyButton, { value: createdSecret.secret, label: 'copy' }),
-        h('button', { onClick: () => setCreatedSecret(null), className: 'btn-ghost text-[12px]' }, 'dismiss'),
-      ),
+    h('div', { className: 'flex items-center justify-between gap-4 mb-4' },
+      h('div', { className: 'text-[12px] text-zinc-500' }, 'Deliveries are signed with an ',
+        h('code', { className: 'text-zinc-300' }, 'x-pt-signature'), ' header so you can verify they came from Platinum.'),
+      h('button', { className: 'btn-primary shrink-0', onClick: () => setDrawerOpen(true) }, '+ New webhook'),
     ),
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
     h('div', { className: 'frame overflow-x-auto' },
@@ -3459,6 +3464,7 @@ function Webhooks({ api, authedAt }) {
       ),
     ),
     deliveriesFor && h(DeliveriesModal, { api, webhook: deliveriesFor, onClose: () => setDeliveriesFor(null) }),
+    drawerOpen && h(WebhookDrawer, { api, onClose: () => setDrawerOpen(false), onCreated: refresh }),
   );
 }
 
@@ -4598,7 +4604,7 @@ const ThemeToggle = ({ theme, onSet }) => h('div',
     title: 'Theme: ' + m,
     'aria-label': 'Theme: ' + m,
     'aria-pressed': theme === m,
-    className: 'px-1.5 py-1 transition-colors ' + (theme === m ? 'bg-violet-600 text-white' : 'text-zinc-500 hover:text-zinc-200'),
+    className: 'px-1.5 py-1 transition-colors ' + (theme === m ? 'seg-on' : 'text-zinc-500 hover:text-zinc-200'),
   }, h(ThemeIcon, { mode: m }))));
 
 // Per-tab title + one-line description. The title renders in the sticky top
