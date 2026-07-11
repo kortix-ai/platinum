@@ -1508,8 +1508,10 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   useEffect(() => {
     api.get('/v1/templates').then(rows => setTpls((rows || []).filter(t => t.state === 'ready'))).catch(() => {});
     api.get('/v1/regions').then(rows => setRegions(rows || [])).catch(() => {});
-    api.get('/v1/volumes').then(rows => setVols((rows || []).filter(v => v.state === 'available'))).catch(() => {});
-  }, [api, authedAt]);
+    // Only when volumes is enabled — otherwise /v1/volumes 404s and the api
+    // wrapper pops a "no such route" toast even on the sandboxes page.
+    if (me?.features?.volumesEnabled) api.get('/v1/volumes').then(rows => setVols((rows || []).filter(v => v.state === 'available'))).catch(() => {});
+  }, [api, authedAt, me?.features?.volumesEnabled]);
 
   // Reset to page 1 when filters change.
   useEffect(() => { setOffset(0); }, [debouncedQuery, stateFilter, limit]);
@@ -1547,8 +1549,8 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   // error rendering; our job is to refresh the list + toast on success.
   const onSpawnCreated = (r) => {
     toast.success(`spawning ${r.name || r.id}${r.warm ? ' · warm' : ''}`);
-    // Volume list may have flipped 'available' → 'attached'.
-    api.get('/v1/volumes').then(rows => setVols((rows || []).filter(v => v.state === 'available'))).catch(() => {});
+    // Volume list may have flipped 'available' → 'attached' (only if enabled).
+    if (me?.features?.volumesEnabled) api.get('/v1/volumes').then(rows => setVols((rows || []).filter(v => v.state === 'available'))).catch(() => {});
     setOffset(0); refresh();
   };
   const act = async (id, op) => {
