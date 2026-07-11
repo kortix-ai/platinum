@@ -2001,12 +2001,12 @@ function ShareFilesModal({ api, sandbox, onClose }) {
     className: 'px-3 py-1 text-[12px] frame ' + (mode === id ? 'border-brand-500 bg-brand-500/10 text-brand-300' : 'frame-hover text-zinc-400'),
   }, label);
 
-  return h(Modal, {
+  return h(Drawer, {
     title: `Files · ${sandbox.id}`,
     subtitle: mode === 'guest'
       ? 'Browse and manage files inside the sandbox.'
       : 'Shared folder at /mnt/pt-share — drop files to upload.',
-    onClose, wide: true,
+    onClose, width: '720px',
     footer: h(React.Fragment, null,
       h('input', { type: 'file', multiple: true, ref: fileInputRef, style: { display: 'none' },
         onChange: e => { upload(e.target.files); e.target.value = ''; } }),
@@ -2115,7 +2115,7 @@ function SnapshotsModal({ api, sandbox, onClose }) {
     try { await api.post(`/v1/sandboxes/${sandbox.id}/restore`, { snapshot_id: sid }); toast.success('restoring'); onClose(); }
     catch { /* toasted */ }
   };
-  return h(Modal, { title: `Snapshots · ${sandbox.id}`, onClose, wide: true },
+  return h(Drawer, { title: `Snapshots · ${sandbox.id}`, onClose, width: '680px' },
     err && h('div', { className: 'text-red-400 text-[12px] mb-2' }, err),
     h('div', { className: 'flex justify-between items-center mb-3' },
       h('div', { className: 'text-[12px] text-zinc-500' }, 'A snapshot captures the full state of the sandbox — restore it at any time.'),
@@ -2220,11 +2220,11 @@ function PortsModal({ api, sandbox, onClose, onChange }) {
     finally { setBusy(false); }
   };
 
-  return h(Modal, {
+  return h(Drawer, {
     title: 'Exposed ports',
     subtitle: h('span', null, sandbox.id, ' · ', h('code', { className: 'text-zinc-300' }, sbx.internalIp || '?')),
     onClose,
-    wide: true,
+    width: '560px',
     footer: h('button', { onClick: onClose, className: 'btn-secondary' }, 'close'),
   },
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-4' }, err),
@@ -2624,10 +2624,10 @@ function BuildErrorModal({ api, template, onClose }) {
   }, [api, t.id]);
 
   const img = t.image || t.base_image || t.baseImage;
-  return h(Modal, {
+  return h(Drawer, {
     title: `Build failed · ${t.name}`,
     subtitle: [img, t.version].filter(Boolean).join(' · '),
-    onClose, wide: true,
+    onClose, width: '720px',
     footer: h('button', { type: 'button', onClick: onClose, className: 'btn-secondary' }, 'close'),
   },
     loading
@@ -2671,8 +2671,8 @@ function EditTemplateModal({ api, template, onClose, onSaved }) {
     finally { setBusy(false); }
   };
 
-  return h(Modal, {
-    title: `Edit ${t.name}`,
+  return h(Drawer, {
+    title: `Edit ${t.name}`, width: '480px',
     subtitle: 'The base image is fixed — rebuild the template to change it.',
     onClose,
     footer: h(React.Fragment, null,
@@ -3493,7 +3493,7 @@ function DeliveriesModal({ api, webhook, onClose }) {
   : s === 'failed'      ? 'border-amber-700  text-amber-400'
   : s === 'dead_letter' ? 'border-red-700    text-red-400'
   :                       'border-zinc-700   text-zinc-400';
-  return h(Modal, { title: `Deliveries · ${webhook.url}`, onClose, wide: true },
+  return h(Drawer, { title: `Deliveries · ${webhook.url}`, onClose, width: '720px' },
     err && h('div', { className: 'text-red-400 text-[12px] mb-2' }, err),
     h('div', { className: 'flex items-center gap-2 mb-3 text-[12px]' },
       h('span', { className: 'text-zinc-500' }, 'filter:'),
@@ -3708,7 +3708,7 @@ function VolumeAttachModal({ api, volume, onClose, onDone }) {
     } catch { /* toasted */ } finally { setBusy(false); }
   };
   const sameHostCount = (sandboxes ?? []).filter(s => (s.hostId ?? s.host_id) === volHost).length;
-  return h(Modal, { title: `Attach ${volume.id}`, onClose },
+  return h(Drawer, { title: `Attach ${volume.id}`, onClose, width: '480px' },
     h('div', { className: 'text-[12px] text-zinc-500 mb-3 leading-relaxed' },
       'Attaches and mounts in under a second. Volumes live on one host, so the sandbox must be on the same host.',
     ),
@@ -4007,7 +4007,7 @@ function AddHostModal({ api, onClose, onMinted }) {
     } catch { /* toasted */ } finally { setBusy(false); }
   };
   const copy = (s) => navigator.clipboard?.writeText(s).then(() => toast.success('copied'));
-  return h(Modal, { title: minted ? 'Bootstrap token minted' : 'Add host', onClose: () => { if (minted) onMinted(); else onClose(); }, wide: true },
+  return h(Drawer, { title: minted ? 'Bootstrap token minted' : 'Add host', onClose: () => { if (minted) onMinted(); else onClose(); }, width: '640px' },
     !minted ? h(React.Fragment, null,
       h('div', { className: 'text-[12px] text-zinc-500 mb-3' },
         'Mint a one-time token. Run the install command shown next on a fresh Ubuntu 24.04 bare-metal box with /dev/kvm. The host joins the cluster within seconds.'),
@@ -4771,7 +4771,7 @@ function App() {
       if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
       body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Apps are not enabled for this organization.');
     } else {
-      body = h(AppsTab, { api, me, ui: { Modal, Ico, confirm, toast, fmtDate } });
+      body = h(AppsTab, { api, me, ui: { Modal, Drawer, Ico, confirm, toast, fmtDate } });
     }
   }
   else if (tab === 'volumes')   body = h(Volumes,   { api, me, authedAt });

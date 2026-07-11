@@ -251,7 +251,7 @@ const POPULAR_IMAGES = [
 ];
 
 function NewAppModal({ api, ui, onClose, onCreated }) {
-  const { Modal, Ico } = ui;
+  const { Drawer, Ico } = ui;
   const [step, setStep]       = useState(1);          // 1 source · 2 configure
   const [kind, setKind]       = useState('git');
   const [repo, setRepo]       = useState('');
@@ -383,8 +383,8 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
       (step === n ? 'bg-brand-500 text-white border-brand-500' : step > n ? 'text-brand-400' : 'text-zinc-600') }, n),
     h('span', { className: (step === n ? 'text-zinc-200' : 'text-zinc-500') + ' text-[12px]' }, label));
 
-  return h(Modal, {
-    title: 'New app', wide: true,
+  return h(Drawer, {
+    title: 'New app', width: '560px',
     onClose,
     // DISTINCT keys on the footer buttons are load-bearing: without them React
     // reconciles the step-1 "continue" and step-2 "deploy" buttons as the SAME
@@ -538,7 +538,7 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
 
 // ── app detail modal — releases, env, deploy/rollback/stop/start, logs ──────
 function AppDetailModal({ api, ui, appId, onClose, onChanged, initialView }) {
-  const { Modal, confirm, toast, fmtDate } = ui;
+  const { Drawer, confirm, toast, fmtDate } = ui;
   const [app, setApp]   = useState(null);
   const [err, setErr]   = useState('');
   const [tick, setTick] = useState(0);
@@ -609,10 +609,10 @@ function AppDetailModal({ api, ui, appId, onClose, onChanged, initialView }) {
     if (view === 'build' && !buildLog && deployments.length) showBuildLog(deployments[0]);
   }, [view, deployments.length]);   // eslint-disable-line
 
-  return h(Modal, {
+  return h(Drawer, {
     title: app ? `App · ${app.slug}` : 'App',
     subtitle: app?.url ? app.url.replace(/^https?:\/\//, '').replace(/\/$/, '') : '',
-    onClose, wide: true,
+    onClose, width: '720px',
     footer: h('button', { type: 'button', onClick: onClose, className: 'btn-secondary' }, 'close'),
   },
     !app
