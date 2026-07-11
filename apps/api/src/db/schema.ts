@@ -22,6 +22,8 @@ export const apiKeys = pgTable('api_keys', {
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
   revokedAt: timestamp('revoked_at', { withTimezone: true }),
+  // Optional expiry — NULL means never expires. Enforced in authenticate().
+  expiresAt: timestamp('expires_at', { withTimezone: true }),
 });
 
 // One-time bootstrap tokens minted by a super-admin to authorise a new

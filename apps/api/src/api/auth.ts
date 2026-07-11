@@ -15,6 +15,7 @@ import { eq, and, desc, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { sha256Hex, b32 } from '../crypto';
 import type { AuthCtx } from '../auth';
+import { normalizeScopes, SCOPE_RESOURCES, SCOPE_PRESETS } from '../scopes';
 import { sendEmail, emailEnabled, appBaseUrl } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
 import { orgLimits, cfgJson, K, appsEnabled } from '../config';
@@ -531,9 +532,16 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       id: apiKeys.id, prefix: apiKeys.prefix, name: apiKeys.name,
       scopes: apiKeys.scopes, createdAt: apiKeys.createdAt,
       lastUsedAt: apiKeys.lastUsedAt, revokedAt: apiKeys.revokedAt,
+      expiresAt: apiKeys.expiresAt,
     }).from(apiKeys).where(eq(apiKeys.orgId, auth.orgId))
       .orderBy(desc(apiKeys.createdAt));
     return c.json(rows);
+  })
+
+  // The scope model (resources + presets) so the create-key UI + docs render
+  // exactly what the backend enforces — no hardcoded, driftable copy client-side.
+  .get('/scopes', async (c) => {
+    return c.json({ resources: SCOPE_RESOURCES, presets: SCOPE_PRESETS });
   })
 
   .post('/api-keys', async (c) => {
@@ -541,7 +549,16 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({
       name:   z.string().min(1).max(120),
       scopes: z.array(z.string()).default(['*']),
+      // Optional expiry — ISO 8601 date/datetime, or null for "never". Must be
+      // in the future (a past date would mint a dead key).
+      expires_at: z.string().datetime({ offset: true }).nullable().optional(),
     }).parse(await c.req.json());
+    let expiresAt: Date | null = null;
+    if (body.expires_at) {
+      expiresAt = new Date(body.expires_at);
+      if (isNaN(expiresAt.getTime())) return c.json({ error: 'expires_at is not a valid date', code: 'bad_request' }, 400);
+      if (expiresAt.getTime() <= Date.now()) return c.json({ error: 'expires_at must be in the future', code: 'bad_request' }, 400);
+    }
     // Privileged scopes ('host', 'host:*') are promoted to role='admin' in
     // authenticate() — they grant cross-tenant reach (orgScope→true) AND pass
     // the /internal/* role gate. Legit host keys are minted ONLY by the host
@@ -555,6 +572,12 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (wantsPrivileged && !isBareSuperAdmin) {
       return c.json({ error: 'privileged scopes (host:*) cannot be minted via this endpoint', code: 'scope_forbidden' }, 403);
     }
+    // Validate + canonicalize the resource scopes (unknown resource / bad action
+    // → typed 400 the UI can surface). Host scopes (already gated above) pass
+    // through untouched.
+    let scopes: string[];
+    try { scopes = normalizeScopes(body.scopes); }
+    catch (e: any) { return c.json({ error: String(e?.message ?? e), code: 'bad_scope' }, 400); }
     // Token shape: pt_live_<8-char-prefix>_<32-char-secret>
     const id = `key_${ulid()}`;
     const pub = b32(8).toLowerCase();
@@ -564,17 +587,17 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const hash = await sha256Hex(token);
     await db.insert(apiKeys).values({
       id, orgId: auth.orgId, userId: auth.userId ?? null,
-      prefix, hash, scopes: body.scopes, name: body.name,
+      prefix, hash, scopes, name: body.name, expiresAt,
     });
     // Audit credential MINT — who created which key with which scopes. The most
     // sensitive self-service action (a key is a bearer credential); committed
     // before the response (sync) so issuance can never outrun its trail.
     await audit(c, 'apikey.created', {
       resourceType: 'apikey', resourceId: id, sync: true,
-      metadata: { name: body.name, scopes: body.scopes },
+      metadata: { name: body.name, scopes, expiresAt: expiresAt?.toISOString() ?? null },
     });
     // Returned exactly once — caller must save it.
-    return c.json({ id, name: body.name, prefix, token, scopes: body.scopes });
+    return c.json({ id, name: body.name, prefix, token, scopes, expiresAt: expiresAt?.toISOString() ?? null });
   })
 
   .delete('/api-keys/:id', async (c) => {

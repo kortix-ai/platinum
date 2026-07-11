@@ -4,6 +4,7 @@ import { Hono } from 'hono';
 import { db, sql, preflightDB } from './db/client';
 import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx } from './auth';
+import { requiredScope, scopeAllows } from './scopes';
 import { auth as betterAuth, reconcileAdminEmails } from './auth/index';
 import { authRoute } from './api/auth';
 import { sandboxesRoute } from './api/sandboxes';
@@ -766,6 +767,30 @@ app.use('/v1/*', async (c: any, next: any) => {
     }, 402);
   }
   return next();
+});
+
+// API-key scope gate. Only user-minted pt_live_ keys carry a scope set (see
+// scopes.ts); this enforces it on the resource route groups (sandboxes /
+// templates / volumes / apps). Sessions, ADMIN_TOKEN and host keys are unscoped
+// (auth.scopes undefined) and bypass; a '*' scope bypasses too — so every legacy
+// key (default ['*']) is unaffected and there is NO regression. A scoped key may
+// still read its own identity (GET /v1/auth/me), but account-level routes
+// (billing/org/admin/audit/key-management) require full access.
+app.use('/v1/*', async (c: any, next: any) => {
+  const auth = c.get('auth') as AuthCtx | undefined;
+  if (!auth || auth.role === 'admin' || !Array.isArray(auth.scopes) || auth.scopes.includes('*')) return next();
+  const method = c.req.method;
+  const path = new URL(c.req.url).pathname;
+  if (method === 'GET' && (path === '/v1/auth/me' || path === '/v1/auth/whoami')) return next();
+  const { resource, action } = requiredScope(method, path);
+  if (resource && scopeAllows(auth.scopes, resource, action)) return next();
+  return c.json({
+    error: resource
+      ? `this API key is not authorized for ${resource}:${action} — its scopes are [${auth.scopes.join(', ')}]`
+      : `this API key is scoped to specific resources and cannot access ${path}`,
+    code: 'insufficient_scope',
+    required: resource ? `${resource}:${action}` : '*',
+  }, 403);
 });
 
 app.use('/internal/*', authMiddleware);

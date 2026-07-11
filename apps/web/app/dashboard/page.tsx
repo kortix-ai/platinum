@@ -227,6 +227,93 @@ function Modal({ title, subtitle, onClose, children, footer, wide = false }) {
     ),
   );
 }
+// Right-side sliding drawer — the standard surface for create/edit flows.
+// Slides in on the iOS/Vaul sheet curve (see .drawer-* in globals.css). Handles
+// its own enter (next-frame) + exit (slide out, THEN unmount) so the parent just
+// mounts/unmounts <Drawer> on an `open` flag; `onClose` fires after the slide-out
+// finishes. Esc + backdrop-click close; body scroll is locked while open.
+function Drawer({ title, subtitle, onClose, children, footer, width }) {
+  const [shown, setShown] = useState(false);
+  const closing = useRef(false);
+  useEffect(() => {
+    const id = requestAnimationFrame(() => setShown(true));
+    return () => cancelAnimationFrame(id);
+  }, []);
+  const close = useCallback(() => {
+    if (closing.current) return;
+    closing.current = true;
+    setShown(false);
+    setTimeout(() => onClose?.(), 480);   // matches the .drawer-* transition
+  }, [onClose]);
+  useEffect(() => {
+    const onKey = (e) => { if (e.key === 'Escape') close(); };
+    document.addEventListener('keydown', onKey);
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => { document.removeEventListener('keydown', onKey); document.body.style.overflow = prev; };
+  }, [close]);
+  return h(React.Fragment, null,
+    h('div', { className: `drawer-backdrop ${shown ? 'drawer-in' : ''}`, onClick: close }),
+    h('div', {
+      className: `drawer-panel ${shown ? 'drawer-in' : ''}`,
+      style: width ? { maxWidth: width } : {},
+      role: 'dialog', 'aria-modal': 'true', 'aria-label': typeof title === 'string' ? title : undefined,
+    },
+      h('div', { className: 'drawer-head' },
+        h('div', null,
+          h('div', { className: 'text-zinc-100 text-[16px] font-medium' }, title),
+          subtitle && h('div', { className: 'text-zinc-500 text-[12px] mt-0.5' }, subtitle),
+        ),
+        h('button', { onClick: close, className: 'btn-ghost text-[18px]', 'aria-label': 'close' }, '×'),
+      ),
+      h('div', { className: 'drawer-body' }, children),
+      footer && h('div', { className: 'drawer-foot' }, footer),
+    ),
+  );
+}
+// ── Reusable design-system primitives ────────────────────────────────────
+// Compose these — don't hand-roll one-off controls. Used across drawers/modals.
+// (Segmented already exists above — reuse it: options [{ key, label }].)
+
+// Labeled form field with optional hint. Wraps any control (input, Segmented…).
+function Field({ label, hint, children, className = '' }) {
+  return h('div', { className: `mb-5 ${className}` },
+    label && h('label', { className: 'block text-[13px] text-zinc-300 mb-2' }, label),
+    children,
+    hint && h('div', { className: 'text-[12px] text-zinc-500 mt-1.5' }, hint),
+  );
+}
+
+// Inline callout. tone: 'info' | 'warn' | 'success'.
+function Callout({ tone = 'info', title, children }) {
+  const T = {
+    info:    { fg: '#93c5fd', bd: 'rgba(59,130,246,.35)', bg: 'rgba(37,99,235,.08)', icon: 'ⓘ' },
+    warn:    { fg: '#fcd34d', bd: 'rgba(245,158,11,.35)', bg: 'rgba(217,119,6,.08)', icon: '⚠' },
+    success: { fg: '#6ee7b7', bd: 'rgba(16,185,129,.35)', bg: 'rgba(5,150,105,.08)', icon: '✓' },
+  }[tone] || {};
+  return h('div', { className: 'frame p-3', style: { background: T.bg, borderColor: T.bd } },
+    h('div', { className: 'flex items-start gap-2.5' },
+      h('span', { style: { color: T.fg }, className: 'text-[13px] leading-5 shrink-0' }, T.icon),
+      h('div', { className: 'min-w-0' },
+        title && h('div', { className: 'text-[13px] mb-0.5', style: { color: T.fg } }, title),
+        h('div', { className: 'text-[12px] text-zinc-400 leading-relaxed' }, children),
+      ),
+    ),
+  );
+}
+
+// Small status/label pill. tone: 'neutral' | 'red' | 'amber' | 'green' | 'blue'.
+function Badge({ tone = 'neutral', children, title }) {
+  const T = {
+    neutral: 'text-zinc-400 border-zinc-700',
+    red:     'text-red-300 border-red-900',
+    amber:   'text-amber-300 border-amber-900',
+    green:   'text-emerald-300 border-emerald-900',
+    blue:    'text-blue-300 border-blue-900',
+  }[tone] || '';
+  return h('span', { title, className: `inline-flex items-center px-1.5 py-0.5 text-[10px] tracking-wide border ${T}` }, children);
+}
+
 async function copyToClipboard(text) {
   try { await navigator.clipboard.writeText(text); return true; } catch { return false; }
 }
@@ -4093,34 +4180,164 @@ function AuditLog({ api, me, authedAt }) {
   );
 }
 
+// Fallback scope resources (mirrors backend SCOPE_RESOURCES). The live list is
+// fetched from GET /v1/auth/scopes so the UI never drifts from what's enforced.
+const DEFAULT_SCOPE_RESOURCES = [
+  { key: 'sandboxes', label: 'Sandboxes', blurb: 'Create, run, and manage sandboxes.' },
+  { key: 'templates', label: 'Templates', blurb: 'Build and manage VM templates.' },
+  { key: 'volumes',   label: 'Volumes',   blurb: 'Create and mount persistent volumes.' },
+  { key: 'apps',      label: 'Apps',      blurb: 'Deploy and manage on-demand apps.' },
+];
+// Human label for a scope token: '*' → Full Access, 'sandboxes:*' → sandboxes,
+// 'sandboxes:read' → sandboxes: read.
+function scopeLabel(s) {
+  if (s === '*') return 'Full Access';
+  const [res, act] = String(s).split(':');
+  return (!act || act === '*') ? res : `${res}: ${act}`;
+}
+function fmtDay(x) { try { return new Date(x).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }); } catch { return ''; } }
+function fmtRel(x) {
+  const d = (Date.now() - new Date(x).getTime()) / 1000;
+  if (d < 60) return 'just now';
+  if (d < 3600) return Math.floor(d / 60) + 'm ago';
+  if (d < 86400) return Math.floor(d / 3600) + 'h ago';
+  if (d < 2592000) return Math.floor(d / 86400) + 'd ago';
+  return fmtDay(x);
+}
+
+// Create-API-Key flow — a right Drawer with Name / Expires / Permissions, then a
+// one-time token reveal. Composes Drawer + Field + Segmented + Callout + Badge.
+function CreateKeyDrawer({ api, resources, onClose, onCreated }) {
+  const [name, setName] = useState('');
+  const [expires, setExpires] = useState('');
+  const [mode, setMode] = useState('full');    // 'full' | 'sandboxes' | 'restricted'
+  const [matrix, setMatrix] = useState({});      // { [resKey]: 'none' | 'read' | 'write' }
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const [created, setCreated] = useState(null);
+
+  const scopes = useMemo(() => {
+    if (mode === 'full') return ['*'];
+    if (mode === 'sandboxes') return ['sandboxes:*'];
+    const out = [];
+    for (const r of resources) {
+      const lvl = matrix[r.key] || 'none';
+      if (lvl === 'read') out.push(`${r.key}:read`);
+      else if (lvl === 'write') out.push(`${r.key}:*`);
+    }
+    return out;
+  }, [mode, matrix, resources]);
+  const valid = name.trim() && (mode !== 'restricted' || scopes.length > 0);
+
+  const submit = async () => {
+    if (!valid || busy) return;
+    setBusy(true); setErr('');
+    try {
+      const body = { name: name.trim(), scopes };
+      if (expires) body.expires_at = new Date(expires + 'T23:59:59Z').toISOString();
+      const r = await api.post('/v1/auth/api-keys', body);
+      setCreated(r);
+      onCreated?.();
+    } catch (e) { setErr(String(e?.message || e)); }
+    finally { setBusy(false); }
+  };
+  const tomorrow = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+
+  if (created) return h(Drawer, {
+    title: 'API Key Created', onClose,
+    footer: h('button', { className: 'btn-primary', onClick: onClose }, 'Done'),
+  },
+    h(Callout, { tone: 'warn', title: 'Copy your key now' },
+      'This is the only time the full key is shown. Store it somewhere safe — it can’t be retrieved later.'),
+    h(Field, { label: 'Secret key', className: 'mt-5' },
+      h('div', { className: 'flex items-stretch gap-2' },
+        h('code', { className: 'flex-1 frame bg-black text-emerald-300 px-3 py-2 text-[12px] break-all' }, created.token),
+        h(CopyButton, { value: created.token, label: 'copy' }),
+      ),
+    ),
+    h(Field, { label: 'Permissions', className: 'mb-0' },
+      h('div', { className: 'flex flex-wrap gap-1.5' },
+        (created.scopes || []).map(s => h(Badge, { key: s, tone: s === '*' ? 'green' : 'blue' }, scopeLabel(s)))),
+    ),
+  );
+
+  return h(Drawer, {
+    title: 'Create API Key', onClose,
+    footer: h(React.Fragment, null,
+      h('button', { className: 'btn-secondary', onClick: onClose, disabled: busy }, 'Close'),
+      h('button', { className: 'btn-primary', onClick: submit, disabled: !valid || busy }, busy ? 'Creating…' : 'Create'),
+    ),
+  },
+    h(Field, { label: 'Key Name' },
+      h('input', {
+        className: 'input w-full', value: name, autoFocus: true, placeholder: 'Name',
+        onChange: e => setName(e.target.value), onKeyDown: e => { if (e.key === 'Enter') submit(); },
+      })),
+    h(Field, { label: 'Expires', hint: 'Optional expiration date for the API key.' },
+      h('input', { type: 'date', className: 'input w-full', value: expires, min: tomorrow, onChange: e => setExpires(e.target.value) })),
+    h(Field, { label: 'Permissions', className: 'mb-0' },
+      h(Segmented, {
+        value: mode, onChange: setMode, ariaLabel: 'Permissions',
+        options: [{ key: 'full', label: 'Full Access' }, { key: 'sandboxes', label: 'Sandboxes' }, { key: 'restricted', label: 'Restricted' }],
+      }),
+      h('div', { className: 'mt-3' },
+        mode === 'full' && h(Callout, { tone: 'info', title: 'Full Access' }, 'This key grants read and write access to every resource.'),
+        mode === 'sandboxes' && h(Callout, { tone: 'info', title: 'Sandboxes Access' }, 'This key grants read and write access to the Sandboxes resource.'),
+        mode === 'restricted' && h('div', { className: 'space-y-2' },
+          resources.map(r => h('div', { key: r.key, className: 'flex items-center justify-between gap-3 frame p-2.5 bg-zinc-950/40' },
+            h('div', { className: 'min-w-0' },
+              h('div', { className: 'text-[13px] text-zinc-200' }, r.label),
+              h('div', { className: 'text-[11px] text-zinc-500 truncate' }, r.blurb),
+            ),
+            h(Segmented, {
+              value: matrix[r.key] || 'none', ariaLabel: r.label + ' access',
+              onChange: v => setMatrix(m => ({ ...m, [r.key]: v })),
+              options: [{ key: 'none', label: 'None' }, { key: 'read', label: 'Read' }, { key: 'write', label: 'Read+Write' }],
+            }),
+          ))),
+      ),
+    ),
+    err && h('div', { className: 'text-[12px] text-red-400 mt-4' }, err),
+  );
+}
+
+// One key in the list — name/prefix, status, scope chips, timeline, revoke.
+function KeyRow({ k, onRevoke }) {
+  const expired = k.expiresAt && new Date(k.expiresAt).getTime() <= Date.now();
+  const status = k.revokedAt ? 'revoked' : (expired ? 'expired' : null);
+  return h('div', { className: 'flex items-start justify-between gap-3 frame p-3 bg-zinc-950/40' },
+    h('div', { className: 'min-w-0' },
+      h('div', { className: 'flex items-center gap-2 flex-wrap' },
+        h('span', { className: 'text-zinc-100 text-[13px]' }, k.name || '(unnamed)'),
+        h('code', { className: 'text-[11px] text-zinc-500' }, k.prefix + '…'),
+        status && h(Badge, { tone: status === 'revoked' ? 'red' : 'amber' }, status),
+      ),
+      h('div', { className: 'flex items-center gap-1.5 mt-1.5 flex-wrap' },
+        (k.scopes && k.scopes.length ? k.scopes : ['*']).map(s => h(Badge, { key: s, tone: s === '*' ? 'green' : 'neutral' }, scopeLabel(s)))),
+      h('div', { className: 'text-[11px] text-zinc-600 mt-1.5' },
+        'created ' + fmtDay(k.createdAt),
+        ' · ' + (k.lastUsedAt ? 'last used ' + fmtRel(k.lastUsedAt) : 'never used'),
+        k.expiresAt ? ' · ' + (expired ? 'expired ' : 'expires ') + fmtDay(k.expiresAt) : '',
+      ),
+    ),
+    !k.revokedAt && h('button', { onClick: () => onRevoke(k.id), className: 'text-[12px] text-red-400 hover:text-red-300 px-2 py-1 frame frame-hover shrink-0' }, 'revoke'),
+  );
+}
+
 function ApiKeys({ api, me, authedAt }) {
   const [keys, setKeys] = useState([]);
   const [keysErr, setKeysErr] = useState('');
-  const [newKeyName, setNewKeyName] = useState('');
-  const [createdKey, setCreatedKey] = useState(null);
-  const [busy, setBusy] = useState(false);
-  // `orgs` is kept only to label which org the keys are scoped to.
   const [orgs, setOrgs] = useState([]);
+  const [resources, setResources] = useState(DEFAULT_SCOPE_RESOURCES);
+  const [drawerOpen, setDrawerOpen] = useState(false);
 
   const refreshKeys = useCallback(() => {
     api.get('/v1/auth/api-keys').then(setKeys).catch(e => setKeysErr(String(e?.message || e)));
   }, [api]);
-  const refreshOrgs = useCallback(() => {
-    api.get('/v1/auth/orgs').then(setOrgs).catch(() => {});
-  }, [api]);
+  const refreshOrgs = useCallback(() => { api.get('/v1/auth/orgs').then(setOrgs).catch(() => {}); }, [api]);
   useEffect(() => { refreshKeys(); refreshOrgs(); }, [refreshKeys, refreshOrgs, authedAt]);
+  useEffect(() => { api.get('/v1/auth/scopes').then(r => { if (r?.resources?.length) setResources(r.resources); }).catch(() => {}); }, [api]);
 
-  const createKey = async () => {
-    if (!newKeyName.trim()) return;
-    setBusy(true);
-    try {
-      const r = await api.post('/v1/auth/api-keys', { name: newKeyName.trim() });
-      setCreatedKey(r);
-      setNewKeyName('');
-      refreshKeys();
-    } catch (e) { setKeysErr(String(e?.message || e)); }
-    finally { setBusy(false); }
-  };
   const revokeKey = async (id) => {
     if (!await confirm({
       title: 'Revoke API key?',
@@ -4134,9 +4351,7 @@ function ApiKeys({ api, me, authedAt }) {
   const activeOrg = orgs.find(o => o.id === me?.activeOrgId);
 
   return h(React.Fragment, null,
-    // Connection info — helps users discover where to point the SDK
-    // BEFORE they mint a key. They can copy PT_API_URL once and never
-    // think about it again.
+    // Connection info — where to point the SDK before minting a key.
     h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
       h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'connection'),
       h('div', { className: 'flex items-center gap-2 text-[12px] mb-1' },
@@ -4151,37 +4366,20 @@ function ApiKeys({ api, me, authedAt }) {
     ),
 
     h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
-      h('div', { className: 'flex items-center justify-between mb-2' },
-        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'API keys'),
-        activeOrg && h('div', { className: 'text-[11px] text-zinc-600' }, 'scoped to ', h('span', { className: 'text-zinc-400' }, activeOrg.name)),
+      h('div', { className: 'flex items-center justify-between mb-3' },
+        h('div', null,
+          h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'API keys'),
+          activeOrg && h('div', { className: 'text-[11px] text-zinc-600 mt-0.5' }, 'scoped to ', h('span', { className: 'text-zinc-400' }, activeOrg.name)),
+        ),
+        h('button', { className: 'btn-primary', onClick: () => setDrawerOpen(true) }, 'Create API Key'),
       ),
-      h('div', { className: 'space-y-1 mb-3' },
-        keys.length === 0
-          ? h('div', { className: 'py-6' },
-              h(EmptyState, {
-                art: EaArt.key(), delay: -1.2,
-                title: 'No API keys yet.',
-                hint: 'generate a key to call the API',
-              }))
-          : keys.map(k => h('div', { key: k.id, className: 'flex items-center justify-between text-[13px] py-1' },
-              h('div', null,
-                h('span', { className: 'text-zinc-100 mr-2' }, k.name || '(unnamed)'),
-                h('code', { className: 'text-[11px] text-zinc-500' }, k.prefix + '…'),
-                k.revokedAt && h('span', { className: 'ml-2 text-[10px] text-red-400 uppercase' }, 'revoked'),
-              ),
-              !k.revokedAt && h('button', { onClick: () => revokeKey(k.id), className: 'text-[12px] text-red-400 hover:text-red-300 px-2 py-0.5 frame frame-hover' }, 'revoke'),
-            ))),
-      h('div', { className: 'flex gap-2' },
-        h('input', {
-          value: newKeyName, onChange: e => setNewKeyName(e.target.value),
-          placeholder: 'Key name (e.g. "ci")',
-          className: 'flex-1 frame bg-black px-3 py-1 text-[13px]',
-        }),
-        h('button', { onClick: createKey, disabled: !newKeyName.trim() || busy, className: 'btn-primary' }, 'create'),
-      ),
-      createdKey && h(NewKeyResult, { token: createdKey.token, onDismiss: () => setCreatedKey(null) }),
+      keys.length === 0
+        ? h('div', { className: 'py-6' }, h(EmptyState, { art: EaArt.key(), delay: -1.2, title: 'No API keys yet.', hint: 'create a key to call the API' }))
+        : h('div', { className: 'space-y-2' }, keys.map(k => h(KeyRow, { key: k.id, k, onRevoke: revokeKey }))),
       keysErr && h('div', { className: 'text-[12px] text-red-400 mt-2' }, keysErr),
     ),
+
+    drawerOpen && h(CreateKeyDrawer, { api, resources, onClose: () => setDrawerOpen(false), onCreated: refreshKeys }),
   );
 }
 

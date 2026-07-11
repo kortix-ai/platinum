@@ -94,6 +94,11 @@ export type AuthCtx = {
   sessionId?: string;
   role: 'admin' | 'org';
   orgRole?: 'owner' | 'admin' | 'member';
+  // API-key permission scopes (see scopes.ts). Set ONLY for user-minted
+  // pt_live_ keys; undefined for sessions / ADMIN_TOKEN / host keys, which are
+  // unscoped (full access). '*' also means full access. The scope gate in
+  // server.ts enforces these on the resource route groups.
+  scopes?: string[];
   // For host-bound keys (name `host:<id>`): the host this credential belongs to.
   // The /internal/hosts/:id/* handlers assert this matches the URL :id so one
   // host's key can't act as another host. Undefined for ADMIN_TOKEN / non-host
@@ -131,6 +136,9 @@ export async function authenticate(token: string | undefined): Promise<AuthCtx |
     if (!key) return null;
     const hash = await sha256Hex(token);
     if (!ctEq(hash, key.hash)) return null;
+    // Expiry: an expired key authenticates as nobody (401), same as revoked.
+    // NULL expires_at = never expires (every legacy key).
+    if (key.expiresAt && key.expiresAt.getTime() <= Date.now()) return null;
     if (shouldTouch('key:' + key.id)) {
       db.update(apiKeys).set({ lastUsedAt: new Date() }).where(eq(apiKeys.id, key.id))
         .execute().catch(() => {});  // UX hint, not load-bearing
@@ -162,6 +170,9 @@ export async function authenticate(token: string | undefined): Promise<AuthCtx |
       role: isHostKey ? 'admin' : 'org',
       orgRole,
       hostId,
+      // Only non-host org keys carry an enforceable scope set. Host keys are
+      // admin (bypass the gate); default missing scopes to '*' for safety.
+      scopes: isHostKey ? undefined : (scopes.length ? scopes : ['*']),
     };
   }
   return null;
