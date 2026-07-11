@@ -842,6 +842,11 @@ app.all('/v1/api-keys', (c: any) => c.redirect('/v1/auth/api-keys', 308));
 app.all('/v1/api-keys/*', (c: any) => c.redirect(c.req.path.replace('/v1/api-keys', '/v1/auth/api-keys'), 308));
 app.route('/v1/sandboxes', sandboxesRoute);
 app.route('/v1/templates', templatesRoute);
+// Persistent volumes (flags.volumes_enabled). When the master flag is OFF the
+// whole namespace 404s — invisible, not fingerprintable, no volumes code runs.
+// The gate MUST precede the route registration so it wins.
+app.use('/v1/volumes', (c: any, next: any) => cfgBool(K.VOLUMES_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.use('/v1/volumes/*', (c: any, next: any) => cfgBool(K.VOLUMES_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.route('/v1/volumes', volumesRoute);
 // EXPERIMENTAL on-demand apps (flags.apps_enabled). When the master flag is OFF
 // the whole namespace 404s BEFORE any apps handler/service/DB query runs —
@@ -1136,10 +1141,16 @@ app.get('/', (c) => c.json({
 // gen only if the file isn't present yet (first request before the boot write). Users can
 // generate clients with openapi-generator, Postman, etc.
 const OPENAPI_PATH = import.meta.dir + '/../openapi.json';
+// Feature-flagged namespaces are OMITTED from the spec (+ generated SDKs) when
+// their flag is off — a disabled feature is invisible, not merely 404.
+const hiddenApiPrefixes = (): string[] => [
+  ...(cfgBool(K.VOLUMES_ENABLED) ? [] : ['/v1/volumes']),
+  ...(cfgBool(K.APPS_ENABLED) ? [] : ['/v1/apps']),
+];
 app.get('/openapi.json', async (c) => {
   const f = Bun.file(OPENAPI_PATH);
   if (await f.exists()) return new Response(f, { headers: { 'cache-control': 'public, max-age=300', 'content-type': 'application/json' } });
-  return c.json(generateOpenApi(app), 200, { 'cache-control': 'public, max-age=60' });
+  return c.json(generateOpenApi(app, hiddenApiPrefixes()), 200, { 'cache-control': 'public, max-age=60' });
 });
 
 // Cover image referenced from landing OG / twitter cards. Lives at the repo
@@ -1459,7 +1470,7 @@ const server = Bun.serve({
 if (import.meta.main) {
   try {
     const { writeFileSync } = await import('node:fs');
-    writeFileSync(OPENAPI_PATH, JSON.stringify(generateOpenApi(app), null, 2));
+    writeFileSync(OPENAPI_PATH, JSON.stringify(generateOpenApi(app, hiddenApiPrefixes()), null, 2));
     console.log('[openapi] generated', OPENAPI_PATH);
   } catch (e: any) { console.warn('[openapi] write failed:', e?.message ?? e); }
 }

@@ -83,8 +83,13 @@ function operationId(method: string, path: string): string {
   return method.toLowerCase() + base.charAt(0).toUpperCase() + base.slice(1);
 }
 
-/** Deduped list of real HTTP operations the app serves (skips ALL/HEAD/OPTIONS + non-API static routes). */
-export function liveOps(app: Hono<any>): LiveOp[] {
+/** Deduped list of real HTTP operations the app serves (skips ALL/HEAD/OPTIONS +
+ * non-API static routes). `hidden` is a list of path prefixes to OMIT entirely —
+ * used to keep flag-disabled feature namespaces (e.g. /v1/volumes when
+ * flags.volumes_enabled is off) out of the spec + generated SDKs, so a disabled
+ * feature is invisible, not just 404. Prefixes come from the caller (server.ts),
+ * which owns the flags, so this module stays DB-free. */
+export function liveOps(app: Hono<any>, hidden: string[] = []): LiveOp[] {
   const seen = new Set<string>();
   const out: LiveOp[] = [];
   for (const r of (app as any).routes as Array<{ method: string; path: string }>) {
@@ -92,6 +97,7 @@ export function liveOps(app: Hono<any>): LiveOp[] {
     if (!HTTP_METHODS.has(method)) continue;
     const { path, params } = toOpenApiPath(r.path);
     if (!isApiRoute(path)) continue;
+    if (hidden.some((p) => path === p || path.startsWith(p + '/'))) continue;
     const key = `${method} ${path}`;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -100,9 +106,9 @@ export function liveOps(app: Hono<any>): LiveOp[] {
   return out;
 }
 
-export function generateOpenApi(app: Hono<any>): Record<string, unknown> {
+export function generateOpenApi(app: Hono<any>, hidden: string[] = []): Record<string, unknown> {
   const paths: Record<string, Record<string, unknown>> = {};
-  for (const { method, path, params } of liveOps(app)) {
+  for (const { method, path, params } of liveOps(app, hidden)) {
     const m = method.toLowerCase();
     const key = `${method} ${path}`;
     const secured = path.startsWith('/v1') || path.startsWith('/internal');

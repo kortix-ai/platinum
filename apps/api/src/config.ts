@@ -87,6 +87,10 @@ export const REGISTRY: Record<string, CfgDef> = {
   // namespace 404s and no apps code, service, or DB query runs (feature invisible).
   // Per-org dark-launch via limits.org_overrides[orgId].apps. See appsEnabled().
   'flags.apps_enabled': { type: 'boolean', default: false, category: 'flags', description: 'EXPERIMENTAL on-demand app deployments (/v1/apps). OFF = the namespace 404s and no apps code runs. Per-org dark-launch via limits.org_overrides[orgId].apps.' },
+  // Persistent volumes (/v1/volumes). OFF by default → the namespace 404s, is
+  // ABSENT from the OpenAPI spec + generated SDKs, and the dashboard tab hides.
+  // Per-org override via limits.org_overrides[orgId].volumes. See volumesEnabled().
+  'flags.volumes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Persistent volumes (/v1/volumes). OFF = the namespace 404s, is hidden from the OpenAPI spec/SDK, and the dashboard tab is hidden. Per-org override via limits.org_overrides[orgId].volumes.' },
   // Storage metering. OFF by default: turning it on starts billing every
   // sandbox's disk (disk_gb) per GiB-hour at pricing.storage_gb_hour_micros —
   // for RUNNING sandboxes (on top of cpu+ram) AND STOPPED ones (disk-only, no
@@ -170,6 +174,7 @@ export const K = {
   GITHUB_APP_CLIENT_SECRET: 'github.app_client_secret',
   GITHUB_WEBHOOK_SECRET:  'github.webhook_secret',
   APPS_ENABLED:     'flags.apps_enabled',
+  VOLUMES_ENABLED:  'flags.volumes_enabled',
   BILL_STORAGE:     'flags.bill_storage',
   ORG_MAX_SANDBOXES:'limits.org_max_sandboxes',
   ORG_MAX_INFLIGHT: 'limits.org_max_inflight',
@@ -283,6 +288,18 @@ export function appsEnabled(orgId: string, isAdmin: boolean): boolean {
   try {
     const map = cfgJson<Record<string, { apps?: boolean }>>(K.ORG_OVERRIDES) || {};
     return map?.[orgId]?.apps !== false;
+  } catch { return true; }
+}
+
+// Volumes gate — same shape as appsEnabled(). Master flag off → nobody; admin
+// bypasses when on; otherwise honour a per-org override (default on for orgs
+// once the master flag is enabled).
+export function volumesEnabled(orgId: string, isAdmin: boolean): boolean {
+  if (!cfgBool(K.VOLUMES_ENABLED)) return false;
+  if (isAdmin) return true;
+  try {
+    const map = cfgJson<Record<string, { volumes?: boolean }>>(K.ORG_OVERRIDES) || {};
+    return map?.[orgId]?.volumes !== false;
   } catch { return true; }
 }
 

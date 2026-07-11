@@ -1347,7 +1347,8 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, theme, onSetTheme }) {
     ['Compute', [
       ['sandboxes', 'Sandboxes', 'box'],
       ['templates', 'Templates',     'layers'],
-      ['volumes',   'Volumes',       'disk'],
+      // Volumes only when flags.volumes_enabled is on (me.features.volumesEnabled).
+      ...(me?.features?.volumesEnabled ? [['volumes', 'Volumes', 'disk']] : []),
     ]],
     // EXPERIMENTAL apps — its OWN section directly below Compute so it reads as a
     // distinct thing from sandboxes. (At the arch level an app IS just a persistent
@@ -4774,7 +4775,16 @@ function App() {
       body = h(AppsTab, { api, me, ui: { Modal, Drawer, Ico, confirm, toast, fmtDate } });
     }
   }
-  else if (tab === 'volumes')   body = h(Volumes,   { api, me, authedAt });
+  else if (tab === 'volumes')   {
+    // Flag-gated (flags.volumes_enabled). A deep-link #volumes while disabled
+    // bounces to sandboxes, mirroring the apps guard.
+    if (!me?.features?.volumesEnabled) {
+      if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
+      body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Volumes are not enabled for this organization.');
+    } else {
+      body = h(Volumes, { api, me, authedAt });
+    }
+  }
   else if (tab === 'cluster')   {
     // Anyone deep-linking #cluster gets bounced — the tab is gone, and host
     // fleet management has moved to the operator panel at /_admin/.

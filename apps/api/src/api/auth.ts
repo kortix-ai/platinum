@@ -18,7 +18,7 @@ import type { AuthCtx } from '../auth';
 import { normalizeScopes, SCOPE_RESOURCES, SCOPE_PRESETS } from '../scopes';
 import { sendEmail, emailEnabled, appBaseUrl } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
-import { orgLimits, cfgJson, K, appsEnabled } from '../config';
+import { orgLimits, cfgJson, K, appsEnabled, volumesEnabled } from '../config';
 
 export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
@@ -79,6 +79,8 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // EXPERIMENTAL on-demand app deployments. Gates the dashboard Apps tab
       // (flags.apps_enabled). Removable with the feature — delete this line.
       appsEnabled: appsEnabled(auth.orgId, auth.role === 'admin'),
+      // Persistent volumes (flags.volumes_enabled) — gates the dashboard Volumes tab.
+      volumesEnabled: volumesEnabled(auth.orgId, auth.role === 'admin'),
     };
     return c.json({
       userId:       auth.userId ?? null,
