@@ -900,6 +900,18 @@ case "$ENTRYPOINT_MODE" in
     # runtime (quotes coming from a variable expansion would NOT be honoured).
     EP=$(echo "$INSPECT_JSON" | python3 -c 'import json,sys,shlex; d=json.load(sys.stdin)[0]; c=d.get("Config",{}) or {}; ep=c.get("Entrypoint") or []; cmd=c.get("Cmd") or []; a=ep+cmd; print(" ".join(shlex.quote(x) for x in a) if a else "")')
     WORKDIR=$(echo "$INSPECT_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin)[0]; print((d.get("Config",{}) or {}).get("WorkingDir","") or "/")')
+    # Persist the image's baked ENV (Config.Env) so pt-app can apply it at boot
+    # as the BASE environment — PATH above all, so the entrypoint finds binaries
+    # the image installed off the default PATH (node in /usr/local/bin, a venv,
+    # …). Without this the app dies with "env: <bin>: No such file or directory".
+    # Single-line KEY=VALUE, verbatim values — the same no-shell-eval format
+    # /etc/pt-env uses; pt-app layers /etc/pt-env ON TOP so a user override wins.
+    echo "$INSPECT_JSON" | python3 -c 'import json,sys
+d=json.load(sys.stdin)[0]
+for e in (d.get("Config",{}) or {}).get("Env") or []:
+    k=e.split("=",1)[0] if "=" in e else ""
+    if k and (k[0].isalpha() or k[0]=="_") and all(c.isalnum() or c=="_" for c in k):
+        sys.stdout.write(e+"\n")' > "$WORK/rfs/etc/pt-image-env" 2>/dev/null || true
     if [ -n "$EP" ]; then
       log "Entrypoint: $EP   (workdir: $WORKDIR)"
       cat > "$WORK/rfs/sbin/pt-app" << EOF
@@ -908,6 +920,25 @@ case "$ENTRYPOINT_MODE" in
 # supervised child (not PID 1). exec here so signals reach the real app and so
 # a long-running daemon keeps this script's PID; if the app is short-lived it
 # simply exits and pt-init (PID 1) keeps the VM + agent alive.
+#
+# Environment: apply the image's baked ENV (/etc/pt-image-env — PATH etc.) as the
+# BASE, then the user's runtime env (/etc/pt-env) as OVERRIDE. Mirrors Docker's
+# Config.Env + -e precedence, and is what lets an image whose CMD lives off the
+# default PATH (node in /usr/local/bin, a venv, …) find its interpreter. Applied
+# HERE (not in pt-init) so PID 1 keeps its own safe default PATH. Same
+# no-shell-eval line parser pt-init uses (split on first =, base64 !b64! values).
+_pt_apply() {
+  [ -f "\$1" ] || return 0
+  while IFS= read -r _l || [ -n "\$_l" ]; do
+    case "\$_l" in ''|'#'*) continue ;; *=*) : ;; *) continue ;; esac
+    _k=\${_l%%=*}; _v=\${_l#*=}
+    case "\$_k" in *[!A-Za-z0-9_]*|[0-9]*|'') continue ;; esac
+    case "\$_v" in '!b64!'*) _v=\$(printf '%s' "\${_v#!b64!}" | base64 -d 2>/dev/null) ;; esac
+    export "\$_k=\$_v"
+  done < "\$1"
+}
+_pt_apply /etc/pt-image-env
+_pt_apply /etc/pt-env
 cd "$WORKDIR" 2>/dev/null || true
 # PT_APP_CMD (from /etc/pt-env) overrides the baked default; eval re-parses its
 # quoting. The default below is the image's argv, each element already quoted.

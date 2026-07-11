@@ -44,6 +44,10 @@ const SourceZ = z.discriminatedUnion('kind', [
     ref: z.string().min(1).max(200).optional(),
     subdir: z.string().max(200).regex(/^[^\0]*$/).optional(),
     dockerfile: z.string().min(1).max(256).optional(),
+    // Inline build recipe (Dockerfile CONTENT). When set, builds this at the repo
+    // root instead of the repo's own Dockerfile — deploys a monorepo whose in-repo
+    // Dockerfile is runtime-only (copies a CI-built artifact) straight from source.
+    dockerfile_inline: z.string().min(1).max(65536).optional(),
     // Private-repo access token (write-only). Encrypted at rest immediately;
     // the plaintext never touches the DB or any response.
     token: z.string().min(1).max(512).optional(),

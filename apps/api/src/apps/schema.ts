@@ -25,7 +25,11 @@ export type AppSource =
   // at build time, injected as x-access-token into the clone URL, never logged.
   // connection_id: a reusable git_connections row (PAT or GitHub App install) —
   // resolved to a fresh token at build time. Preferred over inline token_enc.
-  | { kind: 'git'; repo: string; ref?: string; subdir?: string; dockerfile?: string; token_enc?: { n: string; c: string }; connection_id?: string };
+  // dockerfile_inline: an inline build recipe (Dockerfile CONTENT). When set,
+  // the build ignores the repo's own Dockerfile and builds this at the repo root
+  // (repo-root context) — lets a monorepo whose in-repo Dockerfile is
+  // runtime-only be built from source. Distinct from dockerfile (a path).
+  | { kind: 'git'; repo: string; ref?: string; subdir?: string; dockerfile?: string; dockerfile_inline?: string; token_enc?: { n: string; c: string }; connection_id?: string };
 
 // runtime_env value: a secret value is encrypted at rest (EncryptedSecret shape
 // {n,c}); a plain value is a string. GET masks secrets (write-only).

@@ -817,6 +817,12 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       ref:             z.string().min(1).max(200).optional(),
       subdir:          z.string().max(200).optional(),
       dockerfile:      z.string().min(1).max(256).optional(),
+      // Inline build recipe. When set, the host writes this Dockerfile at the
+      // repo ROOT and builds with the repo root as context (ignores dockerfile/
+      // subdir path resolution). Unblocks repos whose own Dockerfile is
+      // runtime-only (copies a CI-built artifact) — the caller supplies a real
+      // from-source build. General primitive; not app-specific.
+      dockerfile_inline: z.string().min(1).max(65536).optional(),
       // Private-repo access token — travels the authenticated internal build
       // channel to the host, injected as x-access-token into the clone. Not
       // persisted on the template row; redacted from build logs on the host.
@@ -857,6 +863,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       payload: {
         templateId: tplId, templateName: tplDirName,
         repo: body.repo, ref: body.ref ?? '', subdir: body.subdir ?? '', dockerfile: body.dockerfile ?? '',
+        dockerfileInline: body.dockerfile_inline ?? '',
         token: body.token ?? '',
         sizeMb: body.size_mb ?? 0,
         maxSizeMb: auth.role === 'admin' ? 0 : ORG_MAX_SIZE_MB,

@@ -468,7 +468,7 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 // nixpacks (framework auto-detect → generated Dockerfile). Everything from the
 // podman build onward is identical to from-context. No S3 needed to BUILD (the
 // CAS chunk-upload afterwards still needs S3, same as every other build path).
-func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subdir, dockerfile, token string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subdir, dockerfile, dockerfileInline, token string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	acquireBuildSlot()
 	defer releaseBuildSlot()
 	defer prunePodmanImages()
@@ -532,35 +532,50 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 		}
 	}
 
-	// 2. Choose a Dockerfile: the given path or repo Dockerfile if present, else
-	//    nixpacks framework auto-detect writes one to <appDir>/.nixpacks/Dockerfile.
-	df := dockerfile
-	if df == "" {
-		df = "Dockerfile"
-	}
-	dfPath := filepath.Join(appDir, df)
-	// A repo-provided Dockerfile in a monorepo SUBDIR almost always references
-	// paths from the REPO ROOT (e.g. `COPY apps/web/.next/standalone ./`, `COPY
-	// LICENSE /`), the way `docker build -f apps/web/Dockerfile .` works. So a
-	// repo Dockerfile builds with the repo ROOT as context; only nixpacks (which
-	// scopes to the app dir + emits .nixpacks/ there) builds from the subdir.
-	buildCtx := repoDir
-	if _, serr := os.Stat(dfPath); serr != nil {
-		nixpacks, nerr := exec.LookPath("nixpacks")
-		if nerr != nil {
-			return logs, fmt.Errorf("no %s found in the repo and nixpacks is not installed on this host", df)
+	// 2. Choose a Dockerfile. Three cases, in priority order:
+	//   a) INLINE (dockerfileInline): the caller ships the build recipe itself.
+	//      This unblocks repos whose OWN Dockerfile is runtime-only (copies a
+	//      pre-built artifact CI produced) — e.g. a monorepo Next app. Written at
+	//      the repo ROOT and built with the repo root as context, so the recipe
+	//      can `COPY` / build anything across the whole monorepo from source.
+	//   b) a repo Dockerfile (given path or default): a monorepo Dockerfile in a
+	//      SUBDIR almost always references paths from the REPO ROOT (e.g. `COPY
+	//      apps/web/.next/standalone ./`), the way `docker build -f
+	//      apps/web/Dockerfile .` works — so it builds with the repo root as ctx.
+	//   c) nixpacks framework auto-detect → <appDir>/.nixpacks/Dockerfile, which
+	//      scopes to the app dir, so it builds from the subdir.
+	var dfPath, buildCtx string
+	if strings.TrimSpace(dockerfileInline) != "" {
+		dfPath = filepath.Join(repoDir, ".pt-inline.Dockerfile")
+		if werr := os.WriteFile(dfPath, []byte(dockerfileInline), 0644); werr != nil {
+			return logs, fmt.Errorf("write inline Dockerfile: %w", werr)
 		}
-		// --out writes .nixpacks/Dockerfile + assets without building (podman does
-		// the actual build below, so no docker/podman conflict).
-		nout, nxerr := runLowPrioBuild(lowPrioBuildCommand(nixpacks, "build", appDir, "--out", appDir))
-		logs += "\n---- nixpacks (framework detect) ----\n" + redactSecrets(string(nout))
-		if nxerr != nil {
-			return logs, fmt.Errorf("nixpacks generate: %w", nxerr)
+		buildCtx = repoDir
+		logs += "\n---- inline Dockerfile (caller-supplied build recipe, repo-root context) ----\n"
+	} else {
+		df := dockerfile
+		if df == "" {
+			df = "Dockerfile"
 		}
-		dfPath = filepath.Join(appDir, ".nixpacks", "Dockerfile")
-		buildCtx = appDir
-		if _, e := os.Stat(dfPath); e != nil {
-			return logs, fmt.Errorf("nixpacks produced no Dockerfile")
+		dfPath = filepath.Join(appDir, df)
+		buildCtx = repoDir
+		if _, serr := os.Stat(dfPath); serr != nil {
+			nixpacks, nerr := exec.LookPath("nixpacks")
+			if nerr != nil {
+				return logs, fmt.Errorf("no %s found in the repo and nixpacks is not installed on this host", df)
+			}
+			// --out writes .nixpacks/Dockerfile + assets without building (podman does
+			// the actual build below, so no docker/podman conflict).
+			nout, nxerr := runLowPrioBuild(lowPrioBuildCommand(nixpacks, "build", appDir, "--out", appDir))
+			logs += "\n---- nixpacks (framework detect) ----\n" + redactSecrets(string(nout))
+			if nxerr != nil {
+				return logs, fmt.Errorf("nixpacks generate: %w", nxerr)
+			}
+			dfPath = filepath.Join(appDir, ".nixpacks", "Dockerfile")
+			buildCtx = appDir
+			if _, e := os.Stat(dfPath); e != nil {
+				return logs, fmt.Errorf("nixpacks produced no Dockerfile")
+			}
 		}
 	}
 

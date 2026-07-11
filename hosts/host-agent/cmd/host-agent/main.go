@@ -2428,19 +2428,20 @@ func handle(ctx context.Context, c hostCommand) {
 		// then hand the local image to template-from-docker.sh. Same shape as
 		// build_from_context, but the source is a clone (no S3 needed to build).
 		var p struct {
-			TemplateID   string `json:"templateId"`
-			TemplateName string `json:"templateName"`
-			Repo         string `json:"repo"`
-			Ref          string `json:"ref"`
-			Subdir       string `json:"subdir"`
-			Dockerfile   string `json:"dockerfile"`
-			Token        string `json:"token"`
-			SizeMb       int    `json:"sizeMb"`
-			MaxSizeMb    int    `json:"maxSizeMb"`
-			RootfsPath   string `json:"rootfsPath"`
+			TemplateID       string `json:"templateId"`
+			TemplateName     string `json:"templateName"`
+			Repo             string `json:"repo"`
+			Ref              string `json:"ref"`
+			Subdir           string `json:"subdir"`
+			Dockerfile       string `json:"dockerfile"`
+			DockerfileInline string `json:"dockerfileInline"`
+			Token            string `json:"token"`
+			SizeMb           int    `json:"sizeMb"`
+			MaxSizeMb        int    `json:"maxSizeMb"`
+			RootfsPath       string `json:"rootfsPath"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		res, err := buildTemplateFromGit(ctx, p.TemplateID, p.TemplateName, p.Repo, p.Ref, p.Subdir, p.Dockerfile, p.Token, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+		res, err := buildTemplateFromGit(ctx, p.TemplateID, p.TemplateName, p.Repo, p.Ref, p.Subdir, p.Dockerfile, p.DockerfileInline, p.Token, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
 		if err != nil {
 			errMsg = err.Error()
 			result = map[string]any{"templateId": p.TemplateID, "buildLogs": res}

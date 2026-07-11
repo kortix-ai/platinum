@@ -81,7 +81,8 @@ async function buildTemplate(
       token = await connectionToken(conn);
     }
     res = await loopback(templatesRoute, auth, 'POST', '/from-git', {
-      name, repo: source.repo, ref: source.ref, subdir: source.subdir, dockerfile: source.dockerfile, token,
+      name, repo: source.repo, ref: source.ref, subdir: source.subdir, dockerfile: source.dockerfile,
+      dockerfile_inline: source.dockerfile_inline, token,
     });
   } else {
     throw new Error(`unsupported source kind: ${(source as any).kind}`);
@@ -94,8 +95,13 @@ async function buildTemplate(
   // build's logs are viewable via GET /deployments/:d → templates.build_logs
   // (otherwise a build failure leaves templateId null and the log view is empty).
   if (dplId) await db.update(appDeployments).set({ templateId: tplId }).where(eq(appDeployments.id, dplId)).catch(() => {});
-  // Poll to ready — builds take tens of seconds to minutes (big CAS images).
-  const ok = await waitTemplateReady(tplId, 15 * 60_000);
+  // Poll to ready. A big from-source monorepo build is genuinely long: the
+  // podman build (install + framework build) can run 10-15 min, THEN the rootfs
+  // materialize + a multi-GB CAS upload (which gates the ready signal) adds
+  // several more. suna cold measured ~16 min end-to-end, so a 15-min budget cut
+  // it off ~50s before ready. 30 min gives real monorepo builds headroom; a
+  // build still stuck past that is genuinely wedged.
+  const ok = await waitTemplateReady(tplId, 30 * 60_000);
   if (!ok) {
     // Surface the real reason (clone/nixpacks/podman/rootfs output) in the
     // deployment error — otherwise the user just sees "did not reach ready".
@@ -146,9 +152,21 @@ async function bootVm(
   if (res.status >= 400) return { error: `boot failed (${res.status}): ${j?.error ?? 'unknown'}` };
   const sbxId = j.id as string;
   if (!sbxId) return { error: 'boot returned no sandbox id' };
-  // Confirm running (wait_for_state may have returned early on timeout).
-  const [row] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
-  if (row?.state !== 'running') { await retireVm(auth, sbxId); return { error: `sandbox ${sbxId} not running (state=${row?.state})` }; }
+  // Confirm running. The create's own wait is capped at 60s server-side, but a
+  // large app rootfs (suna ~11.5 GB) can take ~70s+ just to MATERIALIZE from CAS
+  // chunks before the guest is even up (measured materialize=68s → startVM=71s).
+  // So keep polling for `running` past that cap; only retire if it's genuinely
+  // not up after a generous deadline. Small apps still promote the instant they
+  // report running — this only adds patience for big images.
+  let state: string | undefined;
+  const runDeadline = Date.now() + 240_000;
+  while (Date.now() < runDeadline) {
+    const [row] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
+    state = row?.state;
+    if (state === 'running' || state === 'failed' || state === 'error' || state === 'stopped') break;
+    await new Promise((r) => setTimeout(r, 3000));
+  }
+  if (state !== 'running') { await retireVm(auth, sbxId); return { error: `sandbox ${sbxId} not running (state=${state})` }; }
   // Health gate: poll the app's health path through the in-guest exec until 2xx.
   // 120s: heavy first-boot apps (grafana runs DB migrations, gitea generates
   // its config, nextcloud unpacks) need well over a minute to first-serve.
@@ -175,6 +193,11 @@ async function waitHealthy(sbxId: string, port: number, path: string, timeoutMs:
   const p = path.startsWith('/') ? path : '/' + path;
   const url = `http://127.0.0.1:${port}${p}`;
   const probe =
+    // The exec env has only a minimal PATH, so a binary the image installed under
+    // /usr/local/bin (node!) isn't found by `command -v`. Prepend the image's own
+    // PATH (baked to /etc/pt-image-env by template-from-docker.sh) so curl/wget/
+    // node resolve exactly as they do for the app itself.
+    `_ip=$(sed -n 's/^PATH=//p' /etc/pt-image-env 2>/dev/null); [ -n "$_ip" ] && export PATH="$_ip:$PATH"; ` +
     `if command -v curl >/dev/null 2>&1; then ` +
     // -L: follow redirects so an app that 302s to /login or /setup still reports
     // the final 2xx (common: grafana, wordpress, nextcloud, gitea).
@@ -182,6 +205,11 @@ async function waitHealthy(sbxId: string, port: number, path: string, timeoutMs:
     `elif command -v wget >/dev/null 2>&1; then ` +
     // busybox wget: -S writes the status line to stderr; grab the code.
     `wget -T 5 -S -q -O /dev/null ${url} 2>&1 | awk '/HTTP\\//{c=$2} END{print c}'; ` +
+    `elif command -v node >/dev/null 2>&1; then ` +
+    // node images (next/express/etc.) ship no curl/wget but always have node —
+    // and dash has no /dev/tcp, so this is the real fallback for them. fetch
+    // follows redirects by default → the final 2xx.
+    `node -e "fetch('${url}').then(r=>console.log(r.status)).catch(()=>console.log(0))" 2>/dev/null; ` +
     `else ` +
     // last resort: raw HTTP/1.0 GET over bash /dev/tcp, echo the status code.
     `exec 3<>/dev/tcp/127.0.0.1/${port} 2>/dev/null && ` +
