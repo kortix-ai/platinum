@@ -36,14 +36,12 @@ body {
  * both dark and .pt-light themes. */
 .logo-mark {
   display: block;
-  /* DARK graphite chip with a single bright diagonal sheen line. Deliberately
-   * dark-DOMINANT (pure grayscale, R=G=B) so it can never read as a white/light
-   * square at 13px — the dark base is the mass, the light streak is the metal. */
-  background: linear-gradient(135deg, #4a4a4a 0%, #2b2b2b 32%, #efefef 50%, #2b2b2b 68%, #4a4a4a 100%);
-  box-shadow:
-    inset 0 0 0 .5px rgba(255, 255, 255, .30),
-    0 1px 2px rgba(0, 0, 0, .6);
+  /* Plain flat white square. No gradient, no sheen — exactly that. */
+  background: #ffffff;
 }
+/* On the light theme a white square would vanish on the white bg → flip to a
+ * flat near-black square so it's still a clean solid mark. */
+.pt-light .logo-mark { background: #18181b; }
 
 .grid-bg {
   background-image: radial-gradient(circle at 1px 1px, rgba(255, 255, 255, 0.045) 1px, transparent 0);
