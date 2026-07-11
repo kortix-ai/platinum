@@ -715,20 +715,31 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
           ? <button onClick={() => setInviteOpen(true)} className="btn-primary text-[12px]">+ Add member</button>
           : <span className="text-[11px] text-zinc-600">read-only</span>}
       >
-        <div className="space-y-1">
-          {members.length === 0
-            ? <div className="text-[12px] text-zinc-600 italic">No members loaded yet.</div>
-            : members.map((m) => {
+        <div className="frame overflow-x-auto">
+          <table className="w-full data-table">
+            <thead className="bg-zinc-950 text-zinc-500">
+              <tr>
+                <th className="text-left">member</th>
+                <th className="text-right">manage</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-zinc-900">
+              {members.length === 0
+                ? <tr><td colSpan={2} className="py-8 text-center text-zinc-500">No members yet.</td></tr>
+                : members.map((m) => {
                 const self = m.userId === myUserId;
                 const canManage = isOwnerOrAdmin || self;
                 return (
-                  <div key={m.userId} className="flex items-center justify-between text-[13px] py-1">
-                    <div className="min-w-0 flex items-center gap-2">
-                      <Avatar user={m.user} size={24} className="frame" />
-                      <span className="text-zinc-100 truncate">{m.user?.name || m.user?.email || m.userId.slice(0, 12) + '…'}</span>
-                      {m.user?.name && <span className="text-[11px] text-zinc-600 truncate">{m.user.email}</span>}
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0">
+                  <tr key={m.userId}>
+                    <td>
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Avatar user={m.user} size={24} className="frame" />
+                        <span className="text-zinc-100 truncate">{m.user?.name || m.user?.email || m.userId.slice(0, 12) + '…'}</span>
+                        {m.user?.name && <span className="text-[11px] text-zinc-600 truncate">{m.user.email}</span>}
+                      </div>
+                    </td>
+                    <td className="text-right">
+                      <div className="flex items-center justify-end gap-2">
                       {isOwner && !self
                         ? (
                           <select
@@ -799,10 +810,13 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
                           {self ? 'leave' : 'remove'}
                         </button>
                       )}
-                    </div>
-                  </div>
+                      </div>
+                    </td>
+                  </tr>
                 );
-              })}
+                })}
+            </tbody>
+          </table>
         </div>
         {isOwnerOrAdmin && (
           <div className="text-[11px] text-zinc-600 mt-2">

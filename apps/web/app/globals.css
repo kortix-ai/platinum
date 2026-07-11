@@ -366,6 +366,11 @@ select.input {
 .search-wrap input { padding-left: 2rem; }
 
 .data-table th, .data-table td { padding: .55rem .85rem; }
+/* ONE row font size for every table, everywhere — this is unlayered so it wins
+ * over per-cell text-[12px]/[13px]/inherited-15px utilities, which is why the
+ * tables looked mismatched from screen to screen. Headers keep the small
+ * uppercase `th` size. */
+.data-table td { font-size: 13px; line-height: 1.35; }
 .data-table tbody tr td:first-child, .data-table thead tr th:first-child { padding-left: 1rem; }
 .data-table tbody tr td:last-child,  .data-table thead tr th:last-child  { padding-right: 1rem; }
 
