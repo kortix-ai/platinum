@@ -30,6 +30,10 @@ on:
       hosts:
         description: 'Hosts to roll — space-separated public IPs (the control-plane "roll" button passes host.public_ip automatically). Roll one as a canary first.'
         required: true
+      edge_only:
+        description: 'Emergency repair: restart and health-gate only platinum-edge-proxy; do not sync source or restart host-agent.'
+        required: false
+        default: 'false'
 
 concurrency:
   group: deploy-hosts
@@ -73,9 +77,17 @@ jobs:
           chmod 600 ~/.ssh/known_hosts
 
       - name: Build host binaries (linux/amd64, version-stamped)
+        if: ${{ github.event.inputs.edge_only != 'true' }}
         run: infra/build-host-binaries.sh
 
       - name: Roll selected hosts (health-gated, abort-on-failure)
+        if: ${{ github.event.inputs.edge_only != 'true' }}
         env:
           HOSTS_INPUT: ${{ github.event.inputs.hosts }}
         run: infra/deploy-hosts.sh $HOSTS_INPUT
+
+      - name: Restart edge proxy only (health-gated)
+        if: ${{ github.event.inputs.edge_only == 'true' }}
+        env:
+          HOSTS_INPUT: ${{ github.event.inputs.hosts }}
+        run: infra/restart-edge-proxy.sh $HOSTS_INPUT
