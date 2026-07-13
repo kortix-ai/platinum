@@ -18,6 +18,12 @@ for host in "$@"; do
         | sed -E "s#(postgres(ql)?://)[^ @]+@#\\1REDACTED@#g; s#(Bearer )[A-Za-z0-9._-]+#\\1REDACTED#g" \
         || true
     }
+    # deploy-hosts.sh syncs the edge source but historically did not refresh
+    # its dependencies. Install the checked-in lockfile before restarting so a
+    # newly-added import cannot turn a routine service restart into a crash loop.
+    sudo install -d -o platinum -g platinum /opt/platinum/apps/edge/node_modules
+    sudo -u platinum /usr/local/bin/bun install \
+      --cwd /opt/platinum/apps/edge --frozen-lockfile
     sudo systemctl reset-failed platinum-edge-proxy || true
     sudo systemctl restart platinum-edge-proxy
     for i in $(seq 1 20); do
