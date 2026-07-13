@@ -10,6 +10,14 @@ for host in "$@"; do
   echo "repairing edge proxy on $host"
   ssh "$host" '
     set -euo pipefail
+    diagnose() {
+      sudo systemctl show platinum-edge-proxy \
+        -p ActiveState -p SubState -p Result -p ExecMainCode -p ExecMainStatus \
+        --no-pager || true
+      sudo journalctl -u platinum-edge-proxy -n 60 --no-pager 2>&1 \
+        | sed -E "s#(postgres(ql)?://)[^ @]+@#\\1REDACTED@#g; s#(Bearer )[A-Za-z0-9._-]+#\\1REDACTED#g" \
+        || true
+    }
     sudo systemctl reset-failed platinum-edge-proxy || true
     sudo systemctl restart platinum-edge-proxy
     for i in $(seq 1 20); do
@@ -19,8 +27,16 @@ for host in "$@"; do
       fi
       sleep 1
     done
-    sudo systemctl is-active --quiet platinum-edge-proxy
-    sudo ss -ltn | grep -qE ":80[[:space:]]"
+    if ! sudo systemctl is-active --quiet platinum-edge-proxy; then
+      echo "edge proxy unit is not active"
+      diagnose
+      exit 11
+    fi
+    if ! sudo ss -ltn | grep -qE ":80[[:space:]]"; then
+      echo "edge proxy is active but not listening on :80"
+      diagnose
+      exit 12
+    fi
     code=$(curl -sS -o /dev/null -w "%{http_code}" --connect-timeout 2 http://127.0.0.1/)
     case "$code" in
       2*|3*|4*) ;;
