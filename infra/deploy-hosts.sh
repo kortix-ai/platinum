@@ -155,6 +155,34 @@ for H in "${HOSTS[@]}"; do
     sudo install -m 0644 /opt/platinum/infra/systemd/pt-vms.slice /opt/platinum/infra/systemd/pt-builds.slice /etc/systemd/system/
     sudo systemctl daemon-reload
 
+    # The same rsync above updates apps/edge source. Keep its lockfile-pinned
+    # dependencies in sync before restarting the service; otherwise a newly
+    # added import can leave :80 crash-looping while :18048 host health remains
+    # green. This caused node-2 to accept new VMs whose exposed URLs all 502'd.
+    sudo install -d -o platinum -g platinum /opt/platinum/apps/edge/node_modules
+    sudo -u platinum /usr/local/bin/bun install \
+      --cwd /opt/platinum/apps/edge --frozen-lockfile
+    sudo systemctl reset-failed platinum-edge-proxy || true
+    sudo systemctl restart platinum-edge-proxy
+    for i in \$(seq 1 20); do
+      if sudo systemctl is-active --quiet platinum-edge-proxy \
+        && sudo ss -ltn | grep -qE ':80[[:space:]]'; then
+        break
+      fi
+      sleep 1
+    done
+    if ! sudo systemctl is-active --quiet platinum-edge-proxy \
+      || ! sudo ss -ltn | grep -qE ':80[[:space:]]'; then
+      sudo systemctl status platinum-edge-proxy --no-pager --full || true
+      echo "    GATE FAIL: edge proxy is not active and listening on :80"; exit 15
+    fi
+    edge_code=\$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 2 http://127.0.0.1/)
+    case "\$edge_code" in
+      2*|3*|4*) ;;
+      *) echo "    GATE FAIL: edge loopback returned HTTP \$edge_code"; exit 16;;
+    esac
+    echo "    edge gate: active, listening on :80, loopback HTTP \$edge_code"
+
     # ── health-gated restart ──────────────────────────────────────────────
     pre_ch=\$(pgrep -cf cloud-hypervisor || echo 0)
     restart_epoch=\$(date +%s)
