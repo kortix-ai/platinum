@@ -1,10 +1,18 @@
 #!/usr/bin/env node
-// pt — the Platinum CLI. citty gives fast startup + auto --help/--version;
-// each command resolves its run-context (profile/auth/output) via handler() and
+// pt — the Platinum CLI. citty gives fast startup + auto-generated usage; each
+// command resolves its run-context (profile/auth/output) via handler() and
 // funnels errors through fail() for consistent, actionable messages.
-import { runMain, defineCommand } from 'citty';
+//
+// We drive citty's runCommand ourselves instead of runMain: runMain treats a
+// bare `pt` (or bare namespace like `pt sandbox`) as a red "No command
+// specified." error, and it can't suggest fixes for typos. Here: bare/--help
+// → usage + examples, exit 0; unknown command → did-you-mean, exit 1.
+import { runCommand, showUsage, defineCommand, type CommandDef } from 'citty';
 import { VERSION } from './version';
 import { updateCheck } from './update';
+import { fail } from './util';
+import { CliError } from './context';
+import { paint } from './output';
 import { initCommand } from './commands/init';
 import { loginCommand, logoutCommand } from './commands/login';
 import { configureCommand } from './commands/configure';
@@ -57,7 +65,139 @@ function hoistGlobalFlags(argv: string[]): string[] {
   if (!lead.length || i >= argv.length) return argv;   // nothing leading, or root-level `--help`/`--version`
   return [...argv.slice(i), ...lead];
 }
-process.argv = [process.argv[0], process.argv[1], ...hoistGlobalFlags(process.argv.slice(2))];
 
+// Shown after the auto-generated usage, keyed by command path.
+const EXAMPLES: Record<string, [string, string][]> = {
+  'pt': [
+    ['pt init', 'authenticate + print next steps'],
+    ['pt sandbox create -t pt-base', "create a sandbox, wait until it's running"],
+    ["pt sandbox exec <id> 'echo hi'", 'run a command inside it'],
+    ['pt sandbox list -o json', 'machine-readable output for scripting'],
+    ['pt api /v1/sandboxes', 'authenticated call to any API endpoint'],
+  ],
+  'pt sandbox': [
+    ['pt sandbox create -t pt-base', 'create + wait until running (--no-wait to return at once)'],
+    ["pt sandbox exec <id> 'uname -a'", 'run a shell command inside'],
+    ['pt sandbox expose <id> 8080', "expose a port, print its public URL"],
+    ['pt sandbox cp ./app.py <id>:/workspace/', 'copy files in (or out: <id>:/path ./local)'],
+    ['pt sandbox fork <id>', 'fork a running sandbox (snapshot + restore)'],
+  ],
+  'pt template': [
+    ['pt template build my-tpl --image ubuntu:24.04 --wait', 'build from a container image'],
+    ['pt template build my-tpl --repo https://github.com/me/app --wait', 'build from a git repo (Dockerfile)'],
+    ['pt template list', 'see what you can `pt sandbox create -t`'],
+  ],
+  'pt volume': [
+    ['pt volume create --name data --size 10', 'create a persistent volume'],
+    ['pt volume list', 'list volumes'],
+  ],
+  'pt app': [
+    ['pt app create my-app --image ghcr.io/me/app:latest --port 8080', 'create an on-demand app'],
+    ['pt app logs my-app', 'tail recent logs'],
+    ['pt app rollback my-app', 'roll back to the previous release'],
+  ],
+  'pt key': [
+    ['pt key create --name ci --scope sandboxes:read --expires-in 30', 'mint a scoped key (shown once)'],
+    ['pt key scopes', 'list available scopes + presets'],
+  ],
+  'pt webhook': [
+    ['pt webhook create --url https://example.com/hook', 'add an endpoint (secret shown once)'],
+    ['pt webhook test <id>', 'send a test event'],
+  ],
+  'pt config': [
+    ['pt config get', 'show the resolved settings for the current profile'],
+    ['pt config set region eu-west --profile prod', 'set a per-profile default'],
+  ],
+  'pt api': [
+    ['pt api /v1/sandboxes', 'GET is the default method'],
+    ['pt api POST /v1/sandboxes -d \'{"template":"pt-base","cpu":2}\'', 'any endpoint, no waiting on the CLI'],
+    ['pt api /v1/sandboxes/<id>/metrics -o yaml', 'pick your output format'],
+  ],
+};
+
+// Resolve the subcommand chain ourselves (citty's resolver is private). Skips
+// global value-flags so `pt sandbox --profile prod` doesn't read "prod" as a
+// subcommand. Returns where we landed + the first unknown token, if any.
+type Walked = { cmd: CommandDef<any>; parent?: CommandDef<any>; path: string[]; badToken?: string };
+function nextWord(tokens: string[]): number {
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t === '--') return -1;
+    if (t.startsWith('-')) {
+      if (VALUE_FLAGS.has(t) && i + 1 < tokens.length && !tokens[i + 1].startsWith('-')) i++;
+      continue;
+    }
+    return i;
+  }
+  return -1;
+}
+function walk(rawArgs: string[]): Walked {
+  let cmd: any = main, parent: any;
+  const path = ['pt'];
+  let rest = rawArgs;
+  for (;;) {
+    const subs = cmd.subCommands as Record<string, any> | undefined;
+    if (!subs) return { cmd, parent, path };
+    const i = nextWord(rest);
+    if (i === -1) return { cmd, parent, path };
+    const name = rest[i];
+    if (!subs[name]) return { cmd, parent, path, badToken: name };
+    parent = cmd; cmd = subs[name]; path.push(name); rest = rest.slice(i + 1);
+  }
+}
+
+function levenshtein(a: string, b: string): number {
+  const m = a.length, n = b.length;
+  const d = Array.from({ length: m + 1 }, (_, i) => [i, ...Array(n).fill(0)]);
+  for (let j = 1; j <= n; j++) d[0][j] = j;
+  for (let i = 1; i <= m; i++) for (let j = 1; j <= n; j++) {
+    d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+  }
+  return d[m][n];
+}
+
+function unknownCommand(w: Walked): never {
+  const here = w.path.join(' ');
+  const subs = Object.keys((w.cmd as any).subCommands ?? {});
+  const near = subs
+    .map((s) => [s, levenshtein(w.badToken!, s)] as const)
+    .filter(([, d]) => d <= 2)
+    .sort((a, b) => a[1] - b[1])
+    .map(([s]) => s);
+  process.stderr.write(paint.red('✗ ') + `unknown command "${w.badToken}" for "${here}"\n`);
+  if (near.length) process.stderr.write('  ' + paint.dim('→ did you mean ') + near.map((s) => paint.cyan(`${here} ${s}`)).join(paint.dim(' or ')) + paint.dim('?') + '\n');
+  process.stderr.write('  ' + paint.dim(`→ run \`${here} --help\` for the full command list`) + '\n');
+  process.exit(1);
+}
+
+async function showHelp(w: Walked): Promise<never> {
+  await showUsage(w.cmd, w.parent);
+  const ex = EXAMPLES[w.path.join(' ')];
+  if (ex) {
+    const pad = Math.max(...ex.map(([c]) => c.length)) + 3;
+    process.stdout.write('EXAMPLES\n\n' + ex.map(([c, d]) => `  ${paint.cyan(c.padEnd(pad))}${paint.dim(d)}`).join('\n') + '\n\n');
+  }
+  if (w.path.length === 1) {
+    process.stdout.write(paint.dim('New here? Run ') + paint.cyan('pt init') + paint.dim(' · Docs: ') + paint.cyan('https://platinum.dev/docs') + paint.dim(' · Dashboard: ') + paint.cyan('pt open') + '\n\n');
+  }
+  process.exit(0);
+}
+
+const rawArgs = hoistGlobalFlags(process.argv.slice(2));
 updateCheck();   // non-blocking; notifies if a newer pt is out
-runMain(main);
+
+(async () => {
+  if (rawArgs[0] === '--version' || rawArgs[0] === '-V') { process.stdout.write(VERSION + '\n'); return; }
+  const wantsHelp = rawArgs.includes('--help') || rawArgs.includes('-h');
+  const w = walk(rawArgs.filter((a) => a !== '--help' && a !== '-h'));
+  if (w.badToken) unknownCommand(w);
+  if (wantsHelp || (w.cmd as any).subCommands) await showHelp(w);   // explicit help, or a bare namespace
+  try {
+    await runCommand(main, { rawArgs });
+  } catch (e) {
+    // handler() already fails command errors; what escapes here is citty's
+    // arg parsing (e.g. a missing required positional) — point at --help.
+    const msg = (e as Error)?.message ?? String(e);
+    fail(e instanceof CliError ? e : new CliError(msg, `run \`${w.path.join(' ')} --help\` for usage`));
+  }
+})();

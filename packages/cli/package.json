@@ -3,7 +3,7 @@
   "publishConfig": {
     "access": "public"
   },
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "pt \u2014 the command-line client for the Platinum sandbox platform.",
   "license": "MIT",
   "type": "module",
