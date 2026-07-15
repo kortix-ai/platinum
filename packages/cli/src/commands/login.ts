@@ -59,6 +59,37 @@ function loopbackLogin(ctx: Ctx, dash: string): Promise<string> {
   });
 }
 
+// The full auth flow (browser loopback / paste / --token), shared by `pt login`
+// and `pt init`. Stores the key and returns the verified /v1/auth/me payload.
+export async function performLogin(ctx: Ctx, args: any) {
+  const profile = ctx.profile;
+  const s = resolveSettings({ profile, apiUrl: args['api-url'], output: args.output });
+  const dash = s.webUrl;   // dashboard origin (defaults from api url; over/ride with `pt config web`)
+
+  let token = (args.token as string | undefined)?.trim();
+  if (!token) {
+    const canBrowser = !ctx.noInput && !args['no-browser'] && !process.env.SSH_CONNECTION;
+    if (canBrowser) {
+      token = await loopbackLogin(ctx, dash);
+    } else {
+      if (ctx.noInput) throw new CliError('no token provided', 'pass --token pt_live_…, or run in a TTY');
+      const keysUrl = `${dash}/dashboard#apikeys`;
+      note(ctx, `Create an API key at ${paint.cyan(keysUrl)}, then paste it below.`);
+      openBrowser(keysUrl);
+      token = (await ask('Paste your pt_live_ key: ')).trim();
+    }
+  }
+  if (!token) throw new CliError('an API key is required');
+
+  const me = await makeClient({ apiUrl: s.apiUrl, token }).get('/v1/auth/me')
+    .catch(() => { throw new CliError('that key was rejected', 'copy it whole; check it is not revoked or expired'); });
+  const where = setToken(profile, token);
+  setProfileSettings(profile, { api_url: args['api-url'] as string | undefined });
+  note(ctx, paint.green('✓') + ` logged in as ${me?.user?.email ?? me?.userId} @ ${me?.activeOrg?.name ?? me?.orgId}`
+    + paint.dim(`  (key in ${where === 'keychain' ? 'OS keychain' : 'credentials file'})`));
+  return me;
+}
+
 export const loginCommand = defineCommand({
   meta: { name: 'login', description: 'Authenticate the CLI (opens the browser; no copy-paste needed).' },
   args: {
@@ -66,33 +97,7 @@ export const loginCommand = defineCommand({
     token: { type: 'string', description: 'Use an existing pt_live_ key instead of the browser flow' },
     'no-browser': { type: 'boolean', description: 'Skip the browser; paste a key created in the dashboard' },
   },
-  run: handler(async (ctx, args) => {
-    const profile = ctx.profile;
-    const s = resolveSettings({ profile, apiUrl: args['api-url'], output: args.output });
-    const dash = s.webUrl;   // dashboard origin (defaults from api url; over/ride with `pt config web`)
-
-    let token = (args.token as string | undefined)?.trim();
-    if (!token) {
-      const canBrowser = !ctx.noInput && !args['no-browser'] && !process.env.SSH_CONNECTION;
-      if (canBrowser) {
-        token = await loopbackLogin(ctx, dash);
-      } else {
-        if (ctx.noInput) throw new CliError('no token provided', 'pass --token pt_live_…, or run in a TTY');
-        const keysUrl = `${dash}/dashboard#apikeys`;
-        note(ctx, `Create an API key at ${paint.cyan(keysUrl)}, then paste it below.`);
-        openBrowser(keysUrl);
-        token = (await ask('Paste your pt_live_ key: ')).trim();
-      }
-    }
-    if (!token) throw new CliError('an API key is required');
-
-    const me = await makeClient({ apiUrl: s.apiUrl, token }).get('/v1/auth/me')
-      .catch(() => { throw new CliError('that key was rejected', 'copy it whole; check it is not revoked or expired'); });
-    const where = setToken(profile, token);
-    setProfileSettings(profile, { api_url: args['api-url'] as string | undefined });
-    note(ctx, paint.green('✓') + ` logged in as ${me?.user?.email ?? me?.userId} @ ${me?.activeOrg?.name ?? me?.orgId}`
-      + paint.dim(`  (key in ${where === 'keychain' ? 'OS keychain' : 'credentials file'})`));
-  }, { auth: false }),
+  run: handler(performLogin, { auth: false }),
 });
 
 export const logoutCommand = defineCommand({

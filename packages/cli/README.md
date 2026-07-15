@@ -4,7 +4,7 @@ Create and drive Platinum sandboxes, templates, volumes, apps and webhooks from 
 
 ```sh
 npm i -g @platinum-dev/cli    # provides the `pt` command
-pt login                      # authenticate (opens the dashboard to create a key)
+pt init                       # authenticate + print next steps (`npx @platinum-dev/cli init` also works)
 pt sandbox create -t pt-base  # create a sandbox, wait until it's running
 ```
 
@@ -16,6 +16,7 @@ pt sandbox create -t pt-base  # create a sandbox, wait until it's running
 export PLATINUM_API_KEY=pt_live_...
 ```
 
+- `pt init` — first-run setup: logs you in if needed, then prints what to run next (idempotent).
 - `pt configure --token pt_live_...` — set a key non-interactively (also manages named profiles + defaults).
 - `pt whoami` — show the identity/org for the current credentials.
 - `pt logout` — remove stored credentials.

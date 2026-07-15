@@ -5,6 +5,7 @@
 import { runMain, defineCommand } from 'citty';
 import { VERSION } from './version';
 import { updateCheck } from './update';
+import { initCommand } from './commands/init';
 import { loginCommand, logoutCommand } from './commands/login';
 import { configureCommand } from './commands/configure';
 import { configCommand } from './commands/config';
@@ -22,6 +23,7 @@ import { completionCommand } from './commands/completion';
 const main = defineCommand({
   meta: { name: 'pt', version: VERSION, description: 'Platinum — sandboxes, templates & apps from your terminal.' },
   subCommands: {
+    init: initCommand,
     login: loginCommand,
     logout: logoutCommand,
     configure: configureCommand,
