@@ -187,11 +187,12 @@ describe('create / list / connect', () => {
 
   test('connect hydrates name/hostId and 404s on missing sandbox', async () => {
     const { dn } = client((c) => c.url.pathname.endsWith('sbx_ok')
-      ? json(200, { id: 'sbx_ok', state: 'running', name: 'web', hostId: 'h9' })
+      ? json(200, { id: 'sbx_ok', state: 'running', name: 'web', hostId: 'h9', warm: true })
       : json(404, { error: 'gone', code: 'sandbox_not_found' }));
     const sbx = await dn.sandboxes.connect('sbx_ok');
     expect(sbx.name).toBe('web');
     expect(sbx.hostId).toBe('h9');
+    expect(sbx.warm).toBe(true);
     expect(dn.sandboxes.connect('sbx_missing')).rejects.toBeInstanceOf(NotFoundError);
   });
 

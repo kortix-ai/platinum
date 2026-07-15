@@ -343,7 +343,7 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
   // Slug is DERIVED from the source (repo/image name) — never a required field.
   // The user can override it via the little "edit" affordance on step 2.
   const deriveSlug = () => {
-    let base = kind === 'git' ? (repo || '').replace(/\.git$/, '').replace(/\/+$/, '').split('/').pop() || ''
+    const base = kind === 'git' ? (repo || '').replace(/\.git$/, '').replace(/\/+$/, '').split('/').pop() || ''
              : kind === 'image' ? (image || '').split('/').pop().split(':')[0].split('@')[0]
              : 'app';
     return (base.toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/^-+|-+$/g, '').slice(0, 40)) || 'app';

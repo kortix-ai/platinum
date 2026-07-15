@@ -4,7 +4,7 @@
 // Two guest facts this example depends on (both true for the default pt-base image):
 //   1. Processes left running when an exec call returns are reaped — daemonize
 //      with `setsid` (and detach stdio) if a server must outlive the exec.
-//   2. pt-base is busybox-based with no `httpd` applet — `nc` serves fine.
+//   2. `nc` is a portable fallback when a template lacks an HTTP server.
 //
 //   PT_API_URL=… PT_TOKEN=… bun examples/03-expose-service.ts
 

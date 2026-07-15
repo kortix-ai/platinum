@@ -22,7 +22,7 @@
 
 ---
 
-Drop-in for [E2B](https://e2b.dev/), [Daytona](https://daytona.io/) and [Modal](https://modal.com/), run on your own metal. Each sandbox is a [Cloud Hypervisor](https://www.cloudhypervisor.org/) microVM on stock KVM — the boundary is the hypervisor, not a container runtime.
+Migration-friendly for [E2B](https://e2b.dev/) and [Daytona](https://daytona.io/) users, with explicit TypeScript, Python, CLI, and REST clients. Each sandbox is a [Cloud Hypervisor](https://www.cloudhypervisor.org/) microVM on stock KVM — the boundary is the hypervisor, not a container runtime.
 
 | Piece | Lines | Form |
 |---|---:|---|
@@ -129,7 +129,10 @@ await sbx.fork();                                            // ~2.5 s (snapshot
 await sbx.delete();
 ```
 
-**E2B drop-in:** `E2B_API_URL=$PT_API_URL E2B_API_KEY=$PT_TOKEN` — upstream `@e2b/code-interpreter` works unchanged.
+**Migrating from E2B or Daytona:** keep the same workflow, but use the Platinum
+client surface (`new Platinum()`, `client.sandboxes.create()`, `sandbox.exec()`).
+The SDK accepts common field aliases such as `templateID` and `envVars`; it does
+not pretend third-party SDK classes are API-compatible.
 
 ## Architecture
 

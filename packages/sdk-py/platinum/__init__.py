@@ -335,7 +335,7 @@ class _Sandboxes:
         (name/host_id populated; verifies existence — 404 → NotFoundError)."""
         s = self.get(sandbox_id)
         return Sandbox(self._c, s["id"], state=s.get("state"), name=s.get("name"),
-                       host_id=s.get("hostId"))
+                       host_id=s.get("hostId"), warm=s.get("warm"))
 
     def list(self, *, limit: int = 50, offset: int = 0,
              state: Optional[str] = None) -> dict:
@@ -513,6 +513,8 @@ class Sandbox:
         s = self._c.sandboxes.get(self.id)
         self.host_id = s.get("hostId", self.host_id)
         self.name = s.get("name")
+        if "warm" in s:
+            self.warm = bool(s["warm"])
         return s
 
     def wait_running(self, timeout: float = 30.0, interval: float = 0.25) -> dict:

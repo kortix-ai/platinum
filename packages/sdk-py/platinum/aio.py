@@ -177,7 +177,7 @@ class _AsyncSandboxes:
         """Fetch an existing sandbox by id and return a hydrated handle."""
         s = await self.get(sandbox_id)
         return AsyncSandbox(self._c, s["id"], state=s.get("state"), name=s.get("name"),
-                            host_id=s.get("hostId"))
+                            host_id=s.get("hostId"), warm=s.get("warm"))
 
     async def list(self, *, limit: int = 50, offset: int = 0,
                    state: Optional[str] = None) -> dict:
@@ -367,6 +367,8 @@ class AsyncSandbox:
         s = await self._c.sandboxes.get(self.id)
         self.host_id = s.get("hostId", self.host_id)
         self.name = s.get("name")
+        if "warm" in s:
+            self.warm = bool(s["warm"])
         return s
 
     async def wait_running(self, timeout: float = 30.0, interval: float = 0.25) -> dict:

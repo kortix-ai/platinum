@@ -118,9 +118,8 @@ API-key management, audit-log queries, billing.
 - **`exec`/`runCode` are buffered**, not streaming: output arrives after the command
   exits. Default timeout 30 s — pass `timeoutMs` for longer runs. `runCode` source is
   capped at 1 MiB.
-- **Template names and minimums are per-deployment.** `pt-base` (busybox — no git, pip,
-  node or `httpd` inside; `nc`/`wget` available) exists on default installs; hosted
-  deployments may only offer other templates with higher cpu/ram minimums. Call
+- **Template names and minimums are per-deployment.** `pt-base` includes Python 3
+  and `sh`; build an explicit image for Node or extra system packages. Call
   `templates.list()` first; a below-minimum create fails with a clear 400.
 - **Background processes are reaped when their `exec` call returns.** To leave a server
   running (e.g. before hitting an exposed port), daemonize it:

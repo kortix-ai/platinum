@@ -51,7 +51,9 @@ Each tool's JSON schema appears in the MCP `tools/list` response. Only the four 
 
 `session_create` and `session_exec` keep a working directory across calls; `git_clone` wraps `exec` with `git`. Two caveats: sessions live in the MCP server's memory and do not survive a server restart, and background processes do not persist between calls.
 
-> **Warning: `run_code` needs a runtime.** `sandbox_create` defaults to the `pt-base` template, and the stock `pt-base` image ships busybox only — no Python or Node. Create the sandbox from a runtime-capable template first (e.g. `template_from_image` with `python:3.13-slim`), or `run_code` fails out of the box.
+> **Runtime selection:** `sandbox_create` defaults to `pt-base`, which includes
+> Python 3 and `sh`. Build a runtime-specific template first when you need Node,
+> a different Python version, or additional system packages.
 
 ### Verify it works
 
@@ -80,7 +82,7 @@ cp <repo>/skills/platinum/SKILL.md .claude/skills/platinum/
 GET https://www.platinum.dev/llms.txt
 ```
 
-A curated plaintext summary of the core endpoints — body shapes, one-line descriptions, parameter notes. It is not the full surface; the [OpenAPI spec](#openapi-31-spec) is authoritative.
+A curated plaintext summary of the core endpoints — body shapes, one-line descriptions, parameter notes. It is the fastest supported reference for common workflows.
 
 ## OpenAPI 3.1 spec
 
@@ -88,7 +90,11 @@ A curated plaintext summary of the core endpoints — body shapes, one-line desc
 GET https://api.platinum.dev/openapi.json
 ```
 
-Full schema — every path, request/response bodies, auth scheme. Feed it to any OpenAPI client generator to mint a client in your language.
+The OpenAPI 3.1 document is generated from the live route table, so paths,
+methods, parameters, and authentication stay current. Core sandbox operations
+also have typed request and response schemas. Other operations currently use
+the REST guide as their body contract; use the supported SDKs when you need a
+fully typed client.
 
 Agents written against the SDKs don't need generated clients: the TypeScript SDK is `@platinum-dev/sdk`, and Python agents get full parity — including an `AsyncPlatinum` async client — from `pip install platinum-sdk` (`from platinum import Platinum, AsyncPlatinum`). See [SDKs & CLI](sdks.md).
 

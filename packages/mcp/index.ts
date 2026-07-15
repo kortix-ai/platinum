@@ -70,12 +70,12 @@ const server = new McpServer({ name: 'platinum-mcp', version: VERSION });
 
 // ── Sandbox lifecycle ─────────────────────────────────────────────────────
 tool('sandbox_create',
-  "Create a new sandbox microVM. Returns its id; the sandbox is usually 'running' within ~30 ms via the warm pool.",
+  'Create a new sandbox microVM. Returns its id and current provisioning state.',
   {
     template: z.string().default('pt-base').describe('Template name, e.g. "pt-base".'),
-    cpu: z.number().int().min(1).max(16).default(1),
-    ram_mb: z.number().int().min(128).max(32768).default(256),
-    disk_gb: z.number().int().min(1).max(100).default(1),
+    cpu: z.number().int().min(1).max(16).optional(),
+    ram_mb: z.number().int().min(128).max(32768).optional(),
+    disk_gb: z.number().int().min(1).max(100).optional(),
     env: z.record(z.string()).optional().describe('Env vars exported in the guest at boot.'),
     language: z.enum(['python', 'bash', 'node', 'sh']).optional().describe('Default language for run_code.'),
     auto_stop_minutes: z.number().int().optional().describe('Auto-stop after N min idle. 0 = off.'),

@@ -14,7 +14,9 @@ Five ways to build one:
 - **from a git repository** — `POST /v1/templates/from-git`
 - **inline** on `POST /v1/sandboxes` — build + boot in one call
 
-The always-available `pt-base` template ships busybox only — no Python, no package manager. For anything beyond busybox, build from an image like `python:3.13-slim`.
+The always-available `pt-base` template includes Python 3 and `sh`. Build from
+an explicit image such as `node:22-slim` or `python:3.13-slim` when your runtime
+or system-package requirements differ from that stable default.
 
 Every build endpoint returns `202` with a `tpl_<ULID>` and builds asynchronously: `building → ready | failed`. Rebuilding a name your org already owns is idempotent: the API adopts the existing row and returns `200` (ready) or `202` (building) with `{ "id", "name", "state", "existing": true }`. The collision check also matches global templates, so you cannot claim a name like `pt-base`. `failed` and `deprecated` rows never block a rebuild.
 

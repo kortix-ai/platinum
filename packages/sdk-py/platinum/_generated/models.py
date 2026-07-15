@@ -50,6 +50,11 @@ class Type(Enum):
     ephemeral = 'ephemeral'
 
 
+class Via(Enum):
+    restore = 'restore'
+    cold_boot = 'cold-boot'
+
+
 class SandboxState(BaseModel):
     id: str
     name: str | None
@@ -61,6 +66,8 @@ class SandboxState(BaseModel):
     region: str | None = None
     datacenter: str | None = None
     agent_ready: bool | None = None
+    via: Via | None = None
+    warm: bool | None = None
     cpu: int
     ramMb: int
     diskGb: int
@@ -100,6 +107,19 @@ class TemplateInfo(BaseModel):
     name: str
     version: str | None = None
     state: str
+
+
+class TemplateBuildQueued(BaseModel):
+    id: str
+    name: str
+    state: str
+    message: str | None = None
+
+
+class TemplateFromSnapshot(BaseModel):
+    id: str
+    name: str
+    fromSnapshot: str
 
 
 class Role(Enum):

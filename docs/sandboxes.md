@@ -273,10 +273,10 @@ sbx.delete()
 curl -X DELETE "$PT_API_URL/v1/sandboxes/$SBX" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-Asynchronous: the call returns immediately and the host reaps the VM and rootfs within a few hundred ms. The DB row is soft-deleted, so audit history is preserved. Operators can bulk-delete `failed-start` sandboxes:
+Asynchronous: the call returns immediately and the host reaps the VM and rootfs within a few hundred ms. The DB row is soft-deleted, so audit history is preserved. Owners and admins can bulk-delete `failed-start` sandboxes in their active organization; the bare operator token may sweep across organizations:
 
 ```bash
-curl -X POST "$PT_API_URL/v1/sandboxes/sweep-failed" -H "Authorization: Bearer $ADMIN_TOKEN"
+curl -X POST "$PT_API_URL/v1/sandboxes/sweep-failed" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
 ## Migrate

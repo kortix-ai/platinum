@@ -20,6 +20,8 @@ import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES } from '../limits';
 import { schedule, scheduleOnHost, reserveCapacity, releaseCapacity, writeWithVsockCid, isVsockCidCollision, hostCpuRefusePct } from '../scheduler';
 import { cfgBool, orgLimits, K } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
+import { runCodeCommand } from '../runCodeCommand';
+import { canSweepFailed, guestMountObservation, guestMountStatus, publicSandboxMetadata, spawnProvenance } from '../sandboxContracts';
 import { REGIONS, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter } from '../regions';
 
 // The re-place lifecycle paths (start / clone / fork) all use the same atomic
@@ -35,8 +37,8 @@ import { eq, and, sql as sqlExpr } from 'drizzle-orm';
 import { orgScope, waitForCommand } from './_helpers';
 import type { AuthCtx } from '../auth';
 
-// CreateBody accepts BOTH Platinum-native fields AND the E2B SDK shape so the e2b-code-interpreter
-// JS/Py clients work against our endpoint by swapping E2B_API_URL alone. E2B sends:
+// CreateBody accepts Platinum-native fields plus a few common migration aliases.
+// This reduces payload rewrites; it does not make third-party SDK classes API-compatible.
 //   { templateID, metadata, envVars, autoPause, timeout }
 // We map templateID → template, leave the rest passthrough.
 // Declarative image spec — inline alternative to `template`. When set, the
@@ -78,8 +80,19 @@ export function deriveAgentReady(sbx: any): boolean | null {
   return (Number(a.misses) || 0) >= 2 ? false : true;
 }
 
-const withPublicRegion = <T extends { region?: string | null }>(s: T): T & { datacenter: string | null; agent_ready: boolean | null } =>
-  ({ ...s, region: publicRegionForDatacenter(s.region ?? null) as any, datacenter: (s.region ?? null) as string | null, agent_ready: deriveAgentReady(s as any) });
+const withPublicRegion = <T extends { region?: string | null; metadata?: unknown }>(s: T): T & {
+  datacenter: string | null; agent_ready: boolean | null; via?: 'restore' | 'cold-boot'; warm?: boolean;
+} => {
+  const provenance = spawnProvenance(s.metadata);
+  return {
+    ...s,
+    metadata: publicSandboxMetadata(s.metadata),
+    region: publicRegionForDatacenter(s.region ?? null) as any,
+    datacenter: (s.region ?? null) as string | null,
+    agent_ready: deriveAgentReady(s as any),
+    ...(provenance ?? {}),
+  };
+};
 
 // Optional human-friendly sandbox label. Letters,
 // numbers, spaces, dots, underscores and hyphens; must start alphanumeric.
@@ -1014,6 +1027,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // carries the snapshot, no volumes) + cold-boot fallback are identical.
       const restoreFlag = cfg?.stateful ? cfgBool(K.STATEFUL_TEMPLATES) : cfgBool(K.ONDEMAND_RESTORE);
       const useRestore = restoreFlag && !!cfg && hostHasSnapshot && body.volume_ids.length === 0 && !body.skipWarmPool;
+      // Preserve spawn provenance for GET/list hydration. SDK instances are
+      // often reconstructed after create, so create-only `via` is not enough.
+      // Write inside the spawn transaction and overwrite the internal key so
+      // caller metadata cannot forge it.
+      await tx.update(sandboxes).set({
+        metadata: {
+          ...body.metadata,
+          ...(body.ssh_keys.length ? { ssh_keys: body.ssh_keys } : {}),
+          __platinum_spawn_via: useRestore ? 'restore' : 'cold-boot',
+        },
+      }).where(eq(sandboxes.id, sbxId));
       // Divergence canary: a poolable gen (kortix-default-*) that spawns COLD
       // because it has no resolved warm config is the exact silent failure that
       // gave 25s spawns (comp's gen ≠ the baker's warm gen, 2026-06-13). The
@@ -1187,7 +1211,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         .from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
       exposed = await exposePorts(sbxId, latest?.metadata, latest?.exposedPorts ?? null, body.expose);
     }
-    return c.json({ id: sbxId, name: body.name ?? null, state: finalState, host_id: placement.hostId, via: useRestore ? 'restore' : 'cold-boot', ...(exposed ? { exposed } : {}) }, 201);
+    return c.json({
+      id: sbxId, name: body.name ?? null, state: finalState, host_id: placement.hostId,
+      via: useRestore ? 'restore' : 'cold-boot', warm: useRestore,
+      ...(exposed ? { exposed } : {}),
+    }, 201);
   })
 
   // GET /v1/sandboxes — list, scoped by org (admins see all if ?org_id= passed; otherwise own).
@@ -1617,7 +1645,23 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // max_put_bytes lets clients reject an oversized upload BEFORE sending it.
     // Going over it server-side aborts the stream and (through the dashboard's
     // proxy) surfaces as a 500, so the UI should pre-check file.size against this.
-    return c.json({ guest_mount: '/mnt/pt-share', sandbox_id: sbx.id, fs_type: 'virtio-fs', max_put_bytes: SHARE_MAX_PUT_BYTES });
+    // Host-side storage can be healthy while the virtio-fs attachment inside
+    // the VM is degraded. Report the guest boundary explicitly instead of
+    // implying that a successful host API call proves guest visibility.
+    let probe: Awaited<ReturnType<typeof execInvmRetry>> | null = null;
+    if (sbx.state === 'running') {
+      probe = await execInvmRetry(sbx.id, [
+        'sh', '-c',
+        `awk '$2 == "/mnt/pt-share" && $3 == "virtiofs" { found=1 } END { exit(found ? 0 : 1) }' /proc/mounts`,
+      ], 2_000);
+    }
+    const guestMounted = guestMountObservation(sbx.state, probe);
+    return c.json({
+      guest_mount: '/mnt/pt-share', sandbox_id: sbx.id, fs_type: 'virtio-fs',
+      max_put_bytes: SHARE_MAX_PUT_BYTES,
+      guest_mounted: guestMounted,
+      guest_mount_status: guestMountStatus(guestMounted),
+    });
   })
   .get('/:id/share/list',     (c) => shareDispatch(c, 'list',   'GET'))
   .get('/:id/share/stat',     (c) => shareDispatch(c, 'stat',   'GET'))
@@ -2455,9 +2499,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         envArgs.push(`${k}=${v}`);
       }
     }
-    const cmd = lang === 'python' ? [...envArgs, 'python3', '-c', body.code]
-              : lang === 'node'   ? [...envArgs, 'node', '-e', body.code]
-              :                     [...envArgs, 'bash', '-c', body.code];
+    const cmd = runCodeCommand(lang, body.code, envArgs);
     const t0 = Date.now();
     const result = await execInvmRetry(sbx.id, cmd, body.timeout_ms);
     if (!result) {
@@ -2819,6 +2861,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // clicking through 50 individual delete confirmations.
   .post('/sweep-failed', async (c) => {
     const auth = c.get('auth');
+    if (!canSweepFailed(auth)) {
+      return c.json({ error: 'failed-sandbox cleanup is owner/admin only', code: 'forbidden' }, 403);
+    }
     const where = auth.role === 'admin'
       ? sqlExpr`state = 'failed-start' AND deleted_at IS NULL`
       : sqlExpr`state = 'failed-start' AND deleted_at IS NULL AND org_id = ${auth.orgId}`;

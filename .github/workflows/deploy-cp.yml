@@ -120,3 +120,31 @@ jobs:
             if [ "$seen" = "$want" ]; then echo "✓ $alias serving $want"; else echo "::error::$alias did not report $want (last=$seen)"; rc=1; fi
           done
           exit $rc
+
+      - name: Ensure the hosted default template exists
+        run: |
+          rc=0
+          for pair in ${{ steps.target.outputs.hosts }}; do
+            alias="${pair%%=*}"
+            if ssh "$alias" 'set -euo pipefail; token=$(sudo grep -m1 -oP "^ADMIN_TOKEN=\K.*" /etc/platinum.env | tr -d "\""); sudo PT_TOKEN="$token" PT_API_URL=http://127.0.0.1:3000 bash /opt/platinum/infra/ensure-pt-base.sh'; then
+              echo "✓ $alias pt-base ready"
+            else
+              echo "::error::$alias could not ensure pt-base"
+              rc=1
+            fi
+          done
+          exit $rc
+
+      - name: Verify the customer quickstart verbatim
+        run: |
+          rc=0
+          for pair in ${{ steps.target.outputs.hosts }}; do
+            alias="${pair%%=*}"
+            if ssh "$alias" 'set -euo pipefail; token=$(sudo grep -m1 -oP "^ADMIN_TOKEN=\K.*" /etc/platinum.env | tr -d "\""); sudo PT_TOKEN="$token" PT_API_URL=http://127.0.0.1:3000 bash /opt/platinum/infra/quickstart-smoke.sh'; then
+              echo "✓ $alias customer quickstart passed"
+            else
+              echo "::error::$alias customer quickstart failed"
+              rc=1
+            fi
+          done
+          exit $rc

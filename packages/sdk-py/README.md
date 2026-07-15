@@ -130,9 +130,8 @@ API-key management, audit-log queries, billing.
   hundreds of MiB) and for bulk trees.
 - **`exec`/`run_code` are buffered**, not streaming — output arrives after the command
   exits (default timeout 30 s via `timeout_ms`). `run_code` source is capped at 1 MiB.
-- **Template names and minimums are per-deployment.** `pt-base` (busybox — no
-  git/pip/node/`httpd` inside; `nc`/`wget` available) exists on default installs; hosted
-  deployments may only offer other templates with higher cpu/ram minimums. Call
+- **Template names and minimums are per-deployment.** `pt-base` includes Python 3
+  and `sh`; build an explicit image for Node or extra system packages. Call
   `templates.list()` first; a below-minimum create fails with a clear 400.
 - **Background processes are reaped when their `exec` call returns.** To leave a server
   running, daemonize it: `setsid sh -c '<server loop>' >/dev/null 2>&1 < /dev/null &`

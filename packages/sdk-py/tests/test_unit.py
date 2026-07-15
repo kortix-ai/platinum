@@ -195,11 +195,11 @@ def test_create_serializes_template_without_nulls():
 def test_connect_hydrates_and_404s():
     def handler(req):
         if req.url.path.endswith("sbx_ok"):
-            return httpx.Response(200, json={"id": "sbx_ok", "state": "running", "name": "web", "hostId": "h9"})
+            return httpx.Response(200, json={"id": "sbx_ok", "state": "running", "name": "web", "hostId": "h9", "warm": True})
         return httpx.Response(404, json={"error": "gone", "code": "sandbox_not_found"})
     dn = make_client(handler)
     sbx = dn.sandboxes.connect("sbx_ok")
-    assert sbx.name == "web" and sbx.host_id == "h9"
+    assert sbx.name == "web" and sbx.host_id == "h9" and sbx.warm is True
     with pytest.raises(NotFoundError):
         dn.sandboxes.connect("sbx_missing")
 
@@ -321,6 +321,8 @@ def test_async_basic_flow():
                 return httpx.Response(200, json={"result": {"exit_code": 0}})
             if p == "/v1/sandboxes/sbx_404":
                 return httpx.Response(404, json={"error": "gone", "code": "sandbox_not_found"})
+            if p == "/v1/sandboxes/sbx_warm":
+                return httpx.Response(200, json={"id": "sbx_warm", "state": "running", "warm": True})
             return httpx.Response(200, json={"ok": True})
         async with make_async_client(handler) as dn:
             sbx = await dn.sandboxes.create(template="t", wait_for_running=True)
@@ -328,6 +330,7 @@ def test_async_basic_flow():
             assert isinstance(r, ExecResult) and r.stdout == ""
             with pytest.raises(NotFoundError):
                 await dn.sandboxes.get("sbx_404")
+            assert (await dn.sandboxes.connect("sbx_warm")).warm is True
     run(main())
 
 

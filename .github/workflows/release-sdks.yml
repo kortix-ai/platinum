@@ -124,6 +124,11 @@ jobs:
           bun install
           bun run build
 
+      - name: MCP JSON-RPC smoke
+        if: needs.resolve.outputs.npm_name == '@platinum-dev/mcp'
+        working-directory: ${{ needs.resolve.outputs.dir }}
+        run: bun run smoke
+
       - name: Guard — manifest version matches the tag
         working-directory: ${{ needs.resolve.outputs.dir }}
         run: |

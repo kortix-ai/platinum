@@ -41,8 +41,7 @@ def test_lifecycle_e2e():
         assert "aec-py-marker" in r.stdout
 
         port = int(os.environ.get("PT_PORT", "8023"))
-        # python3 on real distros; an nc loop on busybox pt-base (its busybox
-        # has NO httpd applet).
+        # python3 when available; an nc loop on minimal templates without it.
         marker = "HTTP/1.1 200 OK\\r\\nContent-Length: 11\\r\\n\\r\\nvia-python\\n"
         sbx.sh(
             f"if command -v python3 >/dev/null; then mkdir -p /srv/sdkt && echo via-python > /srv/sdkt/index.html "

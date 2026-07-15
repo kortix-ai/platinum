@@ -45,7 +45,7 @@ describe.skipIf(!enabled)('Platinum SDK e2e', () => {
       expect(r2.stdout).toContain('aec-sdk-marker');
 
       // Serve a marker with whatever the image has: python3 on real distros,
-      // an nc loop on busybox pt-base (its busybox has NO httpd applet).
+      // an nc loop on minimal templates without Python/httpd.
       await sbx.sh(`if command -v python3 >/dev/null; then mkdir -p /srv/sdkt && echo via-sdk > /srv/sdkt/index.html && cd /srv/sdkt && (setsid python3 -m http.server ${port} >/tmp/srv.log 2>&1 &); else (setsid sh -c 'while true; do printf "HTTP/1.1 200 OK\\r\\nContent-Length: 8\\r\\n\\r\\nvia-sdk\\n" | nc -l -p ${port}; done' >/tmp/srv.log 2>&1 &); fi; sleep 1.5`);
       const exp = await sbx.expose(port);
       expect(exp.url).toContain('-' + sbx.id.replace(/^sbx_/, '').toLowerCase() + '.');

@@ -108,10 +108,9 @@ curl -X POST "$API/v1/sandboxes" -H "Authorization: Bearer $KEY" \
 ```
 
 `"via": "restore"` = warm CoW-fork; `"via": "cold-boot"` = cold boot. The
-fallback is silent by design — check `via` (the `sandbox.created` webhook
-carries it too). Neither SDK surfaces `via`: both read a `warm` key the API
-never returns, so `Sandbox.warm` is always false/None. Read `via` from the
-raw create response (`dn.request`) or `GET /v1/sandboxes/:id` instead.
+fallback is silent by design — check `via` or `warm` on create or a later GET
+(the `sandbox.created` webhook carries `via` too). Both SDKs hydrate
+`Sandbox.warm` from the same response field.
 
 A spawn is warm only when **all** of these hold:
 

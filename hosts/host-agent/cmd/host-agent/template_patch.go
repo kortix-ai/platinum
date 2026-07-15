@@ -31,9 +31,6 @@ import (
 	"strings"
 )
 
-// defaultPatchMode is applied when a patchFile omits Mode (regular file, 0644).
-const defaultPatchMode uint32 = 0o100644
-
 // patchFile is one file to replace inside the source rootfs. S3Key points at the
 // gzip'd content in object storage; GuestPath is its absolute path in the rootfs.
 type patchFile struct {
@@ -98,9 +95,9 @@ func patchTemplateFiles(ctx context.Context, newTemplateID, sourceTemplateID, so
 		if err != nil {
 			return nil, fmt.Errorf("template.patch: files[%d] %s: %w", i, f.GuestPath, err)
 		}
-		mode := f.Mode
-		if mode == 0 {
-			mode = defaultPatchMode
+		mode, err := normalizePatchMode(f.Mode)
+		if err != nil {
+			return nil, fmt.Errorf("template.patch: files[%d] %s: %w", i, f.GuestPath, err)
 		}
 		if err := replaceFileInExt4(rootfs, f.GuestPath, local, mode); err != nil {
 			return nil, fmt.Errorf("template.patch: %w", err)

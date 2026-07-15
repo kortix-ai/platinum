@@ -28,7 +28,9 @@ pip install platinum-sdk         # Python — imports as `platinum`
 
 Create from a template, wait for `running`, then exec a command.
 
-> **What's in the default guest?** `pt-base` is a minimal Alpine/busybox image — no `python3`, `node`, or `bash`. `sh` and coreutils work; python/node examples need a template that ships them (see [templates.md](templates.md)).
+> **What's in the default guest?** `pt-base` is the stable Python base used by
+> these examples. It includes `python3`, `sh`, and core utilities. Node is not
+> included; build a runtime-specific template when you need it (see [templates.md](templates.md)).
 
 ```ts
 import { Platinum } from "@platinum-dev/sdk";
@@ -85,7 +87,9 @@ curl -sS -X POST $PT_API_URL/v1/sandboxes/$SBX/run-code \
   -d '{"code":"import math; print(math.pi)","lang":"python"}'
 ```
 
-Supported `lang`: `python` (default), `node`, `bash`, `sh`. Both `bash` and `sh` execute via `bash -c`, so even `lang: "sh"` needs bash in the guest. On `pt-base`, a missing interpreter makes `run-code` exit `127` with **empty stdout and stderr** — no error message.
+Supported `lang`: `python` (default), `node`, `bash`, `sh`. Each value invokes
+its matching interpreter (`python3 -c`, `node -e`, `bash -c`, or `sh -c`). A
+template must include the selected runtime; a missing interpreter exits `127`.
 
 ## 5. Expose a port
 

@@ -18,7 +18,7 @@ const HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
 const INFO = {
   title: 'Platinum API',
   version: '0.1.0',
-  description: 'Sandbox cloud for AI agents — Cloud Hypervisor microVMs on bare metal. E2B-SDK drop-in compatible.',
+  description: 'Sandbox cloud for AI agents — Cloud Hypervisor microVMs on bare metal.',
 };
 const SERVERS = [
   { url: process.env.PT_API_URL || 'https://api.platinum.dev', description: 'Production' },
@@ -26,6 +26,30 @@ const SERVERS = [
 ];
 
 type LiveOp = { method: string; path: string; params: string[] };
+const GenericJsonObject = { type: 'object', additionalProperties: true };
+const BinaryBody = { type: 'string', format: 'binary' };
+
+function requestContent(method: string, path: string, registered?: Record<string, unknown>) {
+  if (registered) return { 'application/json': { schema: registered } };
+  if (!['POST', 'PUT', 'PATCH'].includes(method)) return undefined;
+  if ((/\/files$/.test(path) && method === 'PUT') || /\/share\/put$/.test(path)) {
+    return { 'application/octet-stream': { schema: BinaryBody } };
+  }
+  // A permissive object keeps every mutation callable from generated clients.
+  // Exact shapes for core routes override this via registry.ts; guides remain
+  // authoritative for fields on routes not yet promoted to the typed registry.
+  return { 'application/json': { schema: GenericJsonObject } };
+}
+
+function defaultResponseContent(path: string) {
+  if (/\/(files|share\/get)$/.test(path)) {
+    return { 'application/octet-stream': { schema: BinaryBody } };
+  }
+  if (/\/files\/watch$/.test(path)) {
+    return { 'text/event-stream': { schema: { type: 'string' } } };
+  }
+  return { 'application/json': { schema: GenericJsonObject } };
+}
 
 // Hono ':id' -> '{id}' (incl. a regex constraint `:name{re}` -> {name}); '*' -> '{path}'.
 function toOpenApiPath(honoPath: string): { path: string; params: string[] } {
@@ -114,7 +138,7 @@ export function generateOpenApi(app: Hono<any>, hidden: string[] = []): Record<s
     const secured = path.startsWith('/v1') || path.startsWith('/internal');
     const pathParams = params.map((name) => ({ name, in: 'path', required: true, schema: { type: 'string' } }));
     const parameters = [...pathParams, ...(QUERY_PARAMS[key] ?? [])];
-    const reqBody = REQUEST_BODIES[key];
+    const reqContent = requestContent(method, path, REQUEST_BODIES[key]);
     // Responses: typed from the registry when present, else the generic 200.
     const registered = RESPONSES[key];
     const responses: Record<string, unknown> = {};
@@ -123,7 +147,7 @@ export function generateOpenApi(app: Hono<any>, hidden: string[] = []): Record<s
         responses[status] = { description: 'OK', content: { 'application/json': { schema } } };
       }
     } else {
-      responses['200'] = { description: 'OK' };
+      responses['200'] = { description: 'OK', content: defaultResponseContent(path) };
     }
     if (secured) responses['401'] = { description: 'Unauthorized' };
     (paths[path] ??= {})[m] = {
@@ -131,7 +155,7 @@ export function generateOpenApi(app: Hono<any>, hidden: string[] = []): Record<s
       summary: SUMMARIES[key] ?? key,
       operationId: operationId(method, path),
       ...(parameters.length ? { parameters } : {}),
-      ...(reqBody ? { requestBody: { content: { 'application/json': { schema: reqBody } } } } : {}),
+      ...(reqContent ? { requestBody: { content: reqContent } } : {}),
       ...(secured ? { security: [{ bearerAuth: [] }] } : {}),
       responses,
     };

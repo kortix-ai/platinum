@@ -118,9 +118,33 @@ test('registry overlay: request bodies, typed responses, query params, component
   expect(s.paths['/health'].get.responses['401']).toBeUndefined();
 });
 
-test('registry overlay degrades gracefully: unregistered op keeps generic 200 + no body', () => {
+test('unregistered mutations stay callable with honest generic object schemas', () => {
   const s = generateOpenApi(makeApp()) as any;
   const fsx = s.paths['/v1/sandboxes/{id}/filesystem'].post; // no registry entry
-  expect(fsx.requestBody).toBeUndefined();
-  expect(fsx.responses['200']).toEqual({ description: 'OK' });
+  expect(fsx.requestBody.content['application/json'].schema).toEqual({ type: 'object', additionalProperties: true });
+  expect(fsx.responses['200'].content['application/json'].schema).toEqual({ type: 'object', additionalProperties: true });
+});
+
+test('every mutation and response is generator-callable even before exact schema promotion', () => {
+  const s = generateOpenApi(makeApp()) as any;
+  for (const methods of Object.values(s.paths) as any[]) {
+    for (const [method, op] of Object.entries(methods) as any[]) {
+      if (['post', 'put', 'patch'].includes(method)) expect(op.requestBody).toBeTruthy();
+      for (const response of Object.values(op.responses) as any[]) {
+        if (response.description === 'OK') expect(response.content).toBeTruthy();
+      }
+    }
+  }
+});
+
+test('all documented template build families have exact request schemas', async () => {
+  const { REQUEST_BODIES } = await import('./registry');
+  for (const suffix of ['from-image', 'from-spec', 'from-build', 'from-git', 'from-patch', 'from-snapshot']) {
+    const schema = REQUEST_BODIES[`POST /v1/templates/${suffix}`] as any;
+    expect(schema?.type).toBe('object');
+    expect(schema?.properties?.name).toBeTruthy();
+    expect(schema?.required).toContain('name');
+  }
+  expect((REQUEST_BODIES['POST /v1/templates/from-patch'] as any).properties.files.items.properties.mode.maximum)
+    .toBe(65535);
 });

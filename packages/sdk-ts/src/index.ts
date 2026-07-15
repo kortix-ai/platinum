@@ -129,6 +129,9 @@ export interface SandboxState {
   deletedAt: string | null;
   /** Public region + datacenter labels the API derives per row. */
   datacenter?: string | null;
+  /** Spawn path persisted by the API so reconnected handles retain provenance. */
+  via?: 'restore' | 'cold-boot';
+  warm?: boolean;
   /** True once the in-VM agent has answered on vsock (exec/files are usable). */
   agent_ready?: boolean;
   templateName?: string | null;
@@ -233,6 +236,9 @@ export interface ShareInfo {
   fs_type: 'virtio-fs';
   /** Server-side upload cap — pre-check payload sizes against this before put(). */
   max_put_bytes?: number;
+  /** true = mounted in the guest, false = host share works but guest attach is degraded, null = not currently observable. */
+  guest_mounted: boolean | null;
+  guest_mount_status: 'mounted' | 'degraded' | 'unknown';
 }
 
 /** One event from files.watch(). 'ready' fires once the server has armed the
@@ -405,7 +411,9 @@ export class Platinum {
      *  hostId populated; verifies the sandbox exists — 404 → NotFoundError). */
     connect: async (id: string): Promise<Sandbox> => {
       const s = await this.sandboxes.get(id);
-      return new Sandbox(this, s.id, { state: s.state, name: s.name ?? null, hostId: s.hostId ?? null });
+      return new Sandbox(this, s.id, {
+        state: s.state, name: s.name ?? null, hostId: s.hostId ?? null, warm: s.warm,
+      });
     },
     list:   async (opts?: { limit?: number; offset?: number; state?: string }): Promise<{ rows: SandboxState[]; total: number; has_more: boolean }> => {
       return this.request('GET', '/v1/sandboxes', undefined, {
@@ -526,7 +534,7 @@ export interface SandboxInit {
 
 export class Sandbox {
   /** True if the create() returned a warm-pool VM (claim, not spawn). */
-  readonly warm: boolean;
+  warm: boolean;
   /** Display label set at create (or via .rename()), or null if none. */
   name: string | null;
   /** Host that runs this sandbox — may change on cross-host resume. */
@@ -553,6 +561,7 @@ export class Sandbox {
     const s = await this.client.sandboxes.get(this.id);
     this.hostId = s.hostId;
     this.name = s.name ?? null;
+    if (typeof s.warm === 'boolean') this.warm = s.warm;
     return s;
   }
 

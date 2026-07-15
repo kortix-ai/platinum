@@ -2479,7 +2479,7 @@ func handle(ctx context.Context, c hostCommand) {
 		res, err := buildTemplateFromGit(ctx, p.TemplateID, p.TemplateName, p.Repo, p.Ref, p.Subdir, p.Dockerfile, p.Token, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
 		if err != nil {
 			errMsg = err.Error()
-			result = map[string]any{"templateId": p.TemplateID, "buildLogs": res}
+			result = map[string]any{"templateId": p.TemplateID, "buildLogs": buildFailureLogs("from-git", res, err)}
 		} else if proceed, failReason, logs := gateBuildOnBootTest(p.TemplateID, p.RootfsPath, res); !proceed {
 			errMsg = failReason
 			result = map[string]any{"templateId": p.TemplateID, "buildLogs": logs}

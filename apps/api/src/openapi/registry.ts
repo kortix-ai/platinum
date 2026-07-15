@@ -34,6 +34,18 @@ const ImageSpec: JSON = {
   required: ['base_image'],
 };
 
+const TemplateSizing: Record<string, JSON> = {
+  size_mb: { type: 'integer', minimum: 128, maximum: 512000 },
+  default_cpu: { type: 'integer', minimum: 1, maximum: 16 },
+  default_ram_mb: { type: 'integer', minimum: 128, maximum: 32768 },
+  default_disk_gb: { type: 'integer', minimum: 1, maximum: 100 },
+  region: { type: 'string', minLength: 1, maxLength: 64 },
+};
+
+const TemplateName: JSON = {
+  type: 'string', minLength: 1, maxLength: 64, pattern: '^[a-z0-9][a-z0-9._-]*$',
+};
+
 // ── shared component schemas (referenced by $ref) ──
 export const COMPONENTS: Record<string, JSON> = {
   ExposedPort: {
@@ -78,6 +90,8 @@ export const COMPONENTS: Record<string, JSON> = {
       region: { type: ['string', 'null'] },
       datacenter: { type: ['string', 'null'] },
       agent_ready: { type: ['boolean', 'null'] },
+      via: { type: 'string', enum: ['restore', 'cold-boot'] },
+      warm: { type: 'boolean' },
       cpu: { type: 'integer' },
       ramMb: { type: 'integer' },
       diskGb: { type: 'integer' },
@@ -123,6 +137,21 @@ export const COMPONENTS: Record<string, JSON> = {
       version: { type: 'string' }, state: { type: 'string' },
     },
     required: ['id', 'name', 'state'],
+  },
+  TemplateBuildQueued: {
+    type: 'object',
+    properties: {
+      id: { type: 'string' }, name: { type: 'string' }, state: { type: 'string' },
+      message: { type: 'string' },
+    },
+    required: ['id', 'name', 'state'],
+  },
+  TemplateFromSnapshot: {
+    type: 'object',
+    properties: {
+      id: { type: 'string' }, name: { type: 'string' }, fromSnapshot: { type: 'string' },
+    },
+    required: ['id', 'name', 'fromSnapshot'],
   },
   Identity: {
     type: 'object',
@@ -210,6 +239,74 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     properties: { port: { type: 'integer', minimum: 1, maximum: 65535 } },
     required: ['port'],
   },
+  'POST /v1/templates/from-image': {
+    type: 'object',
+    properties: {
+      name: TemplateName, image: { type: 'string', minLength: 1, maxLength: 256 },
+      entrypoint: { type: 'string' }, version: { type: 'string' }, ...TemplateSizing,
+      capture: { type: 'string', enum: ['none', 'stateful'] },
+      captureCondition: { type: 'object', additionalProperties: true },
+      capture_env: { type: 'object', additionalProperties: { type: 'string' } },
+    },
+    required: ['name', 'image'],
+  },
+  'POST /v1/templates/from-spec': {
+    type: 'object',
+    properties: {
+      name: TemplateName, version: { type: 'string' },
+      base_image: { type: 'string', minLength: 1, maxLength: 256 },
+      steps: { type: 'array', items: { type: 'object', additionalProperties: true } },
+      entrypoint: { type: 'string' }, ready_cmd: { type: 'string' }, ...TemplateSizing,
+    },
+    required: ['name', 'base_image'],
+  },
+  'POST /v1/templates/from-build': {
+    type: 'object',
+    properties: {
+      name: TemplateName,
+      context_s3_key: { type: 'string', pattern: '^build-contexts/' },
+      dockerfile: { type: 'string' }, entrypoint: { type: 'string' }, ...TemplateSizing,
+      capture: { type: 'string', enum: ['none', 'stateful'] },
+      capture_condition: { type: 'object', additionalProperties: true },
+      capture_env: { type: 'object', additionalProperties: { type: 'string' } },
+    },
+    required: ['name', 'context_s3_key'],
+  },
+  'POST /v1/templates/from-git': {
+    type: 'object',
+    properties: {
+      name: TemplateName, repo: { type: 'string', format: 'uri', pattern: '^https?://' },
+      ref: { type: 'string' }, subdir: { type: 'string' }, dockerfile: { type: 'string' },
+      token: { type: 'string', writeOnly: true }, ...TemplateSizing,
+    },
+    required: ['name', 'repo'],
+  },
+  'POST /v1/templates/from-patch': {
+    type: 'object',
+    properties: {
+      name: TemplateName, source_template_name: { type: 'string', minLength: 1, maxLength: 64 },
+      files: {
+        type: 'array', minItems: 1, maxItems: 32,
+        items: {
+          type: 'object',
+          properties: {
+            s3_key: { type: 'string', pattern: '^build-contexts/' },
+            guest_path: { type: 'string', pattern: '^/[A-Za-z0-9._/-]+$' },
+            mode: { type: 'integer', minimum: 0, maximum: 65535 },
+          },
+          required: ['s3_key', 'guest_path'],
+        },
+      },
+    },
+    required: ['name', 'source_template_name', 'files'],
+  },
+  'POST /v1/templates/from-snapshot': {
+    type: 'object',
+    properties: {
+      snapshot_id: { type: 'string' }, name: TemplateName, version: { type: 'string' },
+    },
+    required: ['snapshot_id', 'name'],
+  },
 };
 
 // ── responses: "METHOD path" -> { status -> schema } ──
@@ -244,6 +341,12 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     },
   },
   'GET /v1/templates': { '200': { type: 'array', items: ref('TemplateInfo') } },
+  'POST /v1/templates/from-image': { '202': ref('TemplateBuildQueued') },
+  'POST /v1/templates/from-spec': { '202': ref('TemplateBuildQueued') },
+  'POST /v1/templates/from-build': { '202': ref('TemplateBuildQueued') },
+  'POST /v1/templates/from-git': { '202': ref('TemplateBuildQueued') },
+  'POST /v1/templates/from-patch': { '202': ref('TemplateBuildQueued') },
+  'POST /v1/templates/from-snapshot': { '201': ref('TemplateFromSnapshot') },
   'GET /v1/regions': { '200': { type: 'array', items: ref('Region') } },
   'GET /v1/me': { '200': ref('Identity') },
   'GET /health': { '200': ref('Health') },

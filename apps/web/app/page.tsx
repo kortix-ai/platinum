@@ -96,7 +96,7 @@ export default function Home() {
           </p>
 
           <p className="text-[13.5px] leading-relaxed mb-9" style={{ color: 'var(--pt-500)', maxWidth: 660 }}>
-            Stronger isolation than containers. A third of E2B and Daytona's price. Drop-in for their SDKs.
+            Stronger isolation than containers. A small, explicit API with SDKs that match it.
           </p>
 
           <div className="pt-frame" style={{ maxWidth: 760 }}>
@@ -122,7 +122,7 @@ export default function Home() {
               { n: '02', t: 'No lateral movement.',      b: 'No shared network. Nothing to port-scan, no path between tenants.' },
               { n: '03', t: 'Stock kernel.',             b: 'No custom modules, no out-of-tree drivers. Secure Boot stays on.' },
               { n: '04', t: 'Pause here, resume anywhere.', b: 'Stop in one region, resume in another. Memory and disk intact. 4 ms pause.' },
-              { n: '05', t: 'Drop-in for E2B & Daytona.', b: 'Same calls, same templateID, /pause, /resume, /files/watch. Repoint the base URL.' },
+              { n: '05', t: 'Straightforward migration.', b: 'Keep the workflow. Move to the Platinum client and its explicit sandbox API.' },
               { n: '06', t: 'Agent-native.',             b: 'MCP server, llms.txt, OpenAPI 3.1, agent skill. One line into Claude Code, Cursor, Windsurf.' },
               { n: '07', t: 'Move data, not JSON.',      b: 'A shared mount in every sandbox. Gigabytes at disk speed, not base64 over HTTP.' },
               { n: '08', t: 'Fork live VMs.',            b: 'Warm once, fork running copies in seconds. Built for RL rollouts and agent fleets.' },
@@ -141,10 +141,10 @@ export default function Home() {
         <section id="pricing" className="px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
           <div className="pt-label mb-3">Economics</div>
           <h2 className="text-[22px] sm:text-[27px] leading-tight mb-2.5" style={{ color: 'var(--pt-200)', letterSpacing: '-0.01em' }}>
-            <span className="pt-metal">One-third</span> the cost. Same SDK.
+            <span className="pt-metal">One-third</span> the cost. One clear API.
           </h2>
           <p className="text-[13px] leading-relaxed mb-9" style={{ color: 'var(--pt-500)', maxWidth: 540 }}>
-            One microVM per sandbox, billed by the second. A drop-in for the E2B and Daytona SDKs at a third of their price. Move the sliders.
+            One microVM per sandbox, billed by the second. Compare the same CPU and memory shape. Move the sliders.
           </p>
           <Economics />
         </section>
@@ -156,12 +156,12 @@ export default function Home() {
             Start building.
           </h2>
           <p className="text-[13.5px] leading-relaxed mb-10" style={{ color: 'var(--pt-500)', maxWidth: 540 }}>
-            A drop-in for the E2B and Daytona SDKs. Same calls, no rewrite. Spin one up from the CLI, the SDK, or MCP.
+            One consistent sandbox model across REST, TypeScript, Python, CLI, and MCP.
           </p>
           <div className="grid sm:grid-cols-3" style={{ maxWidth: 940, borderTop: '1px solid var(--pt-800)', borderLeft: '1px solid var(--pt-800)' }}>
             {[
               { k: 'Cloud', t: 'Open the dashboard', b: 'Create a sandbox from the dashboard, CLI, or SDK.', href: '/dashboard#login', cta: 'Dashboard' },
-              { k: 'Migrate', t: 'Switch in an afternoon', b: 'Point @platinum-dev/sdk at your E2B or Daytona code. Nothing to rewrite.', href: '/docs', cta: 'Read the docs' },
+              { k: 'Migrate', t: 'A small explicit change', b: 'Replace the client boundary, then keep your create, exec, files, and lifecycle workflow.', href: '/docs', cta: 'Read the docs' },
               { k: 'Enterprise', t: 'Talk to us', b: 'Volume pricing, dedicated hosts, GPUs, SLAs.', href: 'mailto:hello@platinum.dev', cta: 'Get in touch' },
             ].map((c) => (
               <a key={c.k} href={c.href} className="group block p-6 pt-frame-r pt-frame-b" style={{ background: 'var(--pt-950)' }}>
