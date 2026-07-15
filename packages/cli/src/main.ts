@@ -170,7 +170,7 @@ function unknownCommand(w: Walked): never {
   process.exit(1);
 }
 
-async function showHelp(w: Walked): Promise<never> {
+async function printUsage(w: Walked): Promise<void> {
   await showUsage(w.cmd, w.parent);
   const ex = EXAMPLES[w.path.join(' ')];
   if (ex) {
@@ -180,7 +180,6 @@ async function showHelp(w: Walked): Promise<never> {
   if (w.path.length === 1) {
     process.stdout.write(paint.dim('New here? Run ') + paint.cyan('pt init') + paint.dim(' · Docs: ') + paint.cyan('https://platinum.dev/docs') + paint.dim(' · Dashboard: ') + paint.cyan('pt open') + '\n\n');
   }
-  process.exit(0);
 }
 
 const rawArgs = hoistGlobalFlags(process.argv.slice(2));
@@ -191,13 +190,16 @@ updateCheck();   // non-blocking; notifies if a newer pt is out
   const wantsHelp = rawArgs.includes('--help') || rawArgs.includes('-h');
   const w = walk(rawArgs.filter((a) => a !== '--help' && a !== '-h'));
   if (w.badToken) unknownCommand(w);
-  if (wantsHelp || (w.cmd as any).subCommands) await showHelp(w);   // explicit help, or a bare namespace
+  if (wantsHelp || (w.cmd as any).subCommands) { await printUsage(w); process.exit(0); }   // explicit help, or a bare namespace
   try {
     await runCommand(main, { rawArgs });
   } catch (e) {
     // handler() already fails command errors; what escapes here is citty's
-    // arg parsing (e.g. a missing required positional) — point at --help.
-    const msg = (e as Error)?.message ?? String(e);
-    fail(e instanceof CliError ? e : new CliError(msg, `run \`${w.path.join(' ')} --help\` for usage`));
+    // arg parsing (missing/invalid arguments) — show the command's full
+    // usage (every argument, examples) so nobody has to re-run with --help.
+    if (e instanceof CliError) fail(e);
+    await printUsage(w);
+    process.stderr.write(paint.red('✗ ') + ((e as Error)?.message ?? String(e)) + '\n');
+    process.exit(1);
   }
 })();
