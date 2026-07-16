@@ -2882,6 +2882,22 @@ function Templates({ api, me, authedAt }) {
     return { label: orgNameById.get(oid) ?? 'other org', tone: 'border-zinc-800 text-zinc-500' };
   };
 
+  // Multi-select — reuses the shared Checkbox/SelectionBar/runPool primitives.
+  // Page-scoped (cleared on page change); bulk delete asks once, only removes the
+  // rows the caller may mutate (non-deprecated, owned/admin).
+  const tid = (t) => t.id || t.name;
+  const sel = useRowSelection();
+  useEffect(() => { sel.clear(); }, [offset]);
+  const bulkDelete = async () => {
+    const targets = sorted.filter(t => sel.isSel(tid(t)) && canMutate(t) && t.state !== 'deprecated');
+    if (!targets.length) { sel.clear(); return; }
+    if (!await confirm({ title: `Delete ${targets.length} template${targets.length === 1 ? '' : 's'}?`, body: 'Sandboxes already running on them keep working; new ones can no longer use them.', confirmWord: 'delete', confirmLabel: `Delete ${targets.length}`, danger: true })) return;
+    let ok = 0, fail = 0;
+    await runPool(targets, 6, async (t) => { try { await api.del(`/v1/templates/${t.id}`); ok++; } catch { fail++; } });
+    toast.success(`deleted ${ok} template${ok === 1 ? '' : 's'}${fail ? ` · ${fail} failed` : ''}`);
+    sel.clear(); setTick(x => x + 1);
+  };
+
   return h(React.Fragment, null,
     h('div', { className: 'flex items-center gap-2 mb-4' },
       h('div', { className: 'flex-1 min-w-0' }),   // spacer (description strip removed)
@@ -2894,6 +2910,13 @@ function Templates({ api, me, authedAt }) {
       h('table', { className: 'w-full data-table' },
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
           h('tr', null,
+            h('th', { className: 'w-9 pl-3', onClick: (e) => e.stopPropagation() },
+              h(Checkbox, {
+                checked: sorted.length > 0 && sorted.every(t => sel.isSel(tid(t))),
+                indeterminate: sorted.some(t => sel.isSel(tid(t))) && !sorted.every(t => sel.isSel(tid(t))),
+                onChange: () => { const all = sorted.length > 0 && sorted.every(t => sel.isSel(tid(t))); sel.setAll(sorted.map(tid), !all); },
+                label: 'select all',
+              })),
             h(SortTh, { sort, onSort, k: 'name',                                            label: 'name' }),
             h(SortTh, { sort, onSort, k: (t) => (t.orgId ?? t.org_id) || 'global',          label: 'scope' }),
             h(SortTh, { sort, onSort, k: (t) => t.image || t.base_image || t.baseImage,     label: 'base image' }),
@@ -2906,9 +2929,9 @@ function Templates({ api, me, authedAt }) {
         ),
         h('tbody', { className: 'divide-y divide-zinc-900' },
           loading && sorted.length === 0
-            ? h('tr', null, h('td', { colSpan: 8, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
+            ? h('tr', null, h('td', { colSpan: 9, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
             : sorted.length === 0
-              ? h('tr', null, h('td', { colSpan: 8, className: 'py-10 text-center text-zinc-500' },
+              ? h('tr', null, h('td', { colSpan: 9, className: 'py-10 text-center text-zinc-500' },
                   data.total === 0
                     ? h(EmptyState, {
                         art: EaArt.layers(), delay: -2.4,
@@ -2923,8 +2946,10 @@ function Templates({ api, me, authedAt }) {
                 return h('tr', {
                   key: t.id || t.name,
                   onClick: () => setDetailFor(t),
-                  className: 'cursor-pointer hover:bg-zinc-900/40',
+                  className: 'cursor-pointer ' + (sel.isSel(tid(t)) ? 'bg-zinc-900/70' : 'hover:bg-zinc-900/40'),
                 },
+                  h('td', { className: 'w-9 pl-3', onClick: (e) => e.stopPropagation() },
+                    h(Checkbox, { checked: sel.isSel(tid(t)), onChange: () => sel.toggle(tid(t)), label: 'select ' + (t.name || t.id) })),
                   h('td', { className: 'text-zinc-200' }, t.name),
                   h('td', null, h('span', { className: 'badge ' + sc.tone }, sc.label)),
                   h('td', { className: 'text-zinc-400 text-[13px] font-mono' }, t.image || t.base_image || t.baseImage || '—'),
@@ -2949,6 +2974,11 @@ function Templates({ api, me, authedAt }) {
       ),
     ),
     data.total > 0 && h(Pager, { total: data.total, offset, limit, has_more: data.has_more, onOffset: setOffset, onLimit: setLimit }),
+
+    // Floating bulk-action bar — counts rows selected on this page.
+    h(SelectionBar, { count: sorted.filter(t => sel.isSel(tid(t))).length, onClear: sel.clear },
+      h('button', { className: 'btn-ghost text-[12px] text-red-400', onClick: bulkDelete }, 'Delete'),
+    ),
 
     showNew && h(NewTemplateModal, {
       api,
