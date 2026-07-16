@@ -111,6 +111,13 @@ const hintCls    = 'text-[10px] text-zinc-600 leading-snug';
 // "after N idle/stopped/archived" semantics live in the flow line below.
 const subLabelCls = 'text-[10px] uppercase tracking-wider text-zinc-600 whitespace-nowrap';
 
+// Human duration options for the lifecycle dropdowns (value → label). The presets
+// (0/7/0 persistent, 15/7/30 ephemeral) are all present; an off-list value is
+// prepended at render so a customized threshold still shows.
+const STOP_OPTS: [number, string][]    = [[0, 'Never'], [15, '15 min'], [30, '30 min'], [60, '1 hour'], [120, '2 hours'], [360, '6 hours']];
+const ARCHIVE_OPTS: [number, string][] = [[0, 'Never'], [1, '1 day'], [3, '3 days'], [7, '7 days'], [14, '14 days'], [30, '30 days']];
+const DELETE_OPTS: [number, string][]  = [[0, 'Never'], [7, '7 days'], [30, '30 days'], [90, '90 days'], [180, '180 days']];
+
 export function SpawnSandboxModal({
   open,
   onClose,
@@ -135,7 +142,6 @@ export function SpawnSandboxModal({
   const [ram,  setRam]  = useState<number | string>(256);
   const [disk, setDisk] = useState<number | string>(2);
   const [gpus, setGpus] = useState<number | string>(0);
-  const [region, setRegion] = useState('');
   const [volIds, setVolIds] = useState<string[]>([]);
   const [envRaw,      setEnvRaw]      = useState('');
   const [metadataRaw, setMetadataRaw] = useState('');
@@ -159,6 +165,7 @@ export function SpawnSandboxModal({
   const [autoStopMin,    setAutoStopMin]    = useState(0);
   const [autoArchiveDay, setAutoArchiveDay] = useState(7);
   const [autoDeleteDay,  setAutoDeleteDay]  = useState(0);
+  const [showAdvanced,   setShowAdvanced]   = useState(false);
   const ephemeral = autoDeleteDay > 0;
   const mode = ephemeral ? 'ephemeral' : 'persistent';
   const applyMode = (m: string) => {
@@ -257,7 +264,6 @@ export function SpawnSandboxModal({
         auto_stop_minutes: Number(autoStopMin)    || 0,
         auto_archive_days: Number(autoArchiveDay) || 0,
         auto_delete_days:  Number(autoDeleteDay)  || 0,
-        ...(region.trim() ? { region: region.trim() } : {}),
         ...(volIds.length ? { volume_ids: volIds }    : {}),
         ...(gpuEnabled && Number(gpus) > 0 ? { gpus: Number(gpus) } : {}),
         ...(env      ? { env } : {}),
@@ -271,6 +277,20 @@ export function SpawnSandboxModal({
     } finally {
       setBusy(false);
     }
+  };
+
+  // One labelled duration dropdown (label left, human <select> right). An
+  // off-list current value is prepended so a customized threshold still shows.
+  const durationRow = (label: string, value: number, setValue: (n: number) => void, opts: [number, string][], unit: string) => {
+    const list = opts.some(([v]) => v === value) ? opts : [[value, `${value} ${unit}`] as [number, string], ...opts];
+    return h('label', { className: 'flex items-center justify-between gap-3' },
+      h('span', { className: 'text-[12px] text-zinc-400' }, label),
+      h('select', {
+        value: String(value),
+        onChange: (e: any) => setValue(parseInt(e.target.value) || 0),
+        className: fieldCls + ' w-36',
+      }, list.map(([v, l]) => h('option', { key: v, value: v }, l))),
+    );
   };
 
   return h(Modal, {
@@ -341,12 +361,12 @@ export function SpawnSandboxModal({
           'None available here — build one in the Templates tab, or switch organization.'),
       ),
 
-      // ── 2. Lifecycle — a Persistent/Ephemeral toggle that mirrors the three
-      //     always-visible thresholds below it. Editing delete > 0 flips the
-      //     toggle to Ephemeral; clicking a segment fills in that preset.
+      // ── 2. Lifecycle — preset-first. A Persistent/Ephemeral choice with a
+      //     plain-English summary is the whole default view; exact timing (human
+      //     duration dropdowns, not raw minutes/days) lives behind "Customize".
       h('div', { className: 'flex flex-col gap-2' },
         h('span', { className: labelCls }, 'Lifecycle'),
-        // Mode toggle — reflects the live inputs (ephemeral === auto-deletes), so
+        // Mode toggle — reflects the live values (ephemeral === auto-deletes), so
         // it never lies about state; clicking a segment applies its preset.
         h('div', { className: 'flex' },
           [['persistent', 'Persistent'], ['ephemeral', 'Ephemeral']].map(([m, lbl]: any, i: number) => h('button', {
@@ -357,41 +377,32 @@ export function SpawnSandboxModal({
               (mode === m ? 'bg-zinc-100 text-zinc-950 font-medium' : 'bg-black text-zinc-500 hover:text-zinc-300'),
           }, lbl)),
         ),
-        // The three thresholds, always visible.
-        h('div', { className: 'grid grid-cols-3 gap-2' },
-          h('label', { className: 'flex flex-col gap-1' },
-            h('span', { className: subLabelCls }, 'stop · min'),
-            h('input', {
-              type: 'number', min: 0, max: 43200, value: autoStopMin,
-              onChange: (e: any) => setAutoStopMin(parseInt(e.target.value) || 0),
-              className: numericCls,
-            }),
+        // Plain-English summary derived from the live values (always accurate,
+        // even after Customize). Hidden while Customize is open — the flow line
+        // there is then the source of truth.
+        !showAdvanced && h('span', { className: hintCls },
+          ephemeral
+            ? (autoStopMin > 0 ? `Auto-stops after ${autoStopMin}m idle, then ` : 'Runs until stopped, then ')
+              + `auto-deletes ${autoDeleteDay}d after archiving. Best for one-off tasks and CI.`
+            : 'Runs until you stop it.'
+              + (autoArchiveDay > 0 ? ` Archives ${autoArchiveDay}d after stopping — resumable, frees disk.` : '')
+              + ' Never auto-deleted.'),
+        h('button', {
+          type: 'button', onClick: () => setShowAdvanced(v => !v),
+          className: 'self-start text-[10px] uppercase tracking-wider text-zinc-600 hover:text-zinc-300',
+        }, (showAdvanced ? '– ' : '+ ') + 'Customize timing'),
+        showAdvanced && h('div', { className: 'flex flex-col gap-2.5 border border-zinc-800 px-3 py-3' },
+          durationRow('Auto-stop',    autoStopMin,    setAutoStopMin,    STOP_OPTS,    'min'),
+          durationRow('Auto-archive', autoArchiveDay, setAutoArchiveDay, ARCHIVE_OPTS, 'days'),
+          durationRow('Auto-delete',  autoDeleteDay,  setAutoDeleteDay,  DELETE_OPTS,  'days'),
+          h('div', { className: hintCls + ' pt-2.5 border-t border-zinc-900' },
+            'running → ', autoStopMin > 0 ? `idle ${autoStopMin}m → ` : 'manual stop → ',
+            'stopped → ',
+            autoArchiveDay > 0 ? `${autoArchiveDay}d → ` : 'manual archive → ',
+            'archived → ',
+            autoDeleteDay > 0 ? `${autoDeleteDay}d → ` : 'manual delete → ',
+            'deleted',
           ),
-          h('label', { className: 'flex flex-col gap-1' },
-            h('span', { className: subLabelCls }, 'archive · days'),
-            h('input', {
-              type: 'number', min: 0, max: 30, value: autoArchiveDay,
-              onChange: (e: any) => setAutoArchiveDay(parseInt(e.target.value) || 0),
-              className: numericCls,
-            }),
-          ),
-          h('label', { className: 'flex flex-col gap-1' },
-            h('span', { className: subLabelCls }, 'delete · days'),
-            h('input', {
-              type: 'number', min: 0, max: 365, value: autoDeleteDay,
-              onChange: (e: any) => setAutoDeleteDay(parseInt(e.target.value) || 0),
-              className: numericCls,
-            }),
-          ),
-        ),
-        // Live flow line — the plain-English read of the current thresholds.
-        h('div', { className: hintCls },
-          'running → ', autoStopMin > 0 ? `idle ${autoStopMin}m → ` : 'manual stop → ',
-          'stopped → ',
-          autoArchiveDay > 0 ? `${autoArchiveDay}d → ` : 'manual archive → ',
-          'archived → ',
-          autoDeleteDay > 0 ? `${autoDeleteDay}d → ` : 'manual delete → ',
-          'deleted',
         ),
       ),
 
@@ -431,18 +442,11 @@ export function SpawnSandboxModal({
         ),
       ),
 
-      // ── 4. Region ────────────────────────────────────────────────────────
-      h('label', { className: 'flex flex-col gap-1' },
-        h('span', { className: labelCls }, 'Region'),
-        h('select', { value: region, onChange: (e: any) => setRegion(e.target.value), className: fieldCls },
-          h('option', { value: '' }, 'automatic'),
-          regions.map(r => h('option', { key: r.region, value: r.region },
-            r.label || r.region,
-          )),
-        ),
-      ),
+      // Region is intentionally omitted — the template is already bound to a
+      // region, and the scheduler places the sandbox there; a second picker just
+      // duplicated it. (Volume host-pinning still constrains placement below.)
 
-      // ── 5. Volumes (only when caller has any available) ─────────────────
+      // ── 4. Volumes (only when caller has any available) ─────────────────
       volumes.length > 0 && h('div', { className: 'flex flex-col gap-1' },
         h('div', { className: 'flex items-center justify-between' },
           h('span', { className: labelCls },
