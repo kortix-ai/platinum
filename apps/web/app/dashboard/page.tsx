@@ -2489,7 +2489,7 @@ function SnapshotsModal({ api, sandbox, onClose, embedded }) {
 // for current state, posts/deletes through /v1/sandboxes/:id/expose.
 function PortsModal({ api, sandbox, onClose, onChange, embedded }) {
   const [sbx, setSbx]     = useState(sandbox);
-  const [port, setPort]   = useState('');
+  const [port, setPort]   = useState('8000');   // sensible default so Expose is ready
   const [pub,  setPub]    = useState(true);
   const [ttl,  setTtl]    = useState(86400);            // 1 day default for private
   const [busy, setBusy]   = useState(false);
@@ -2592,25 +2592,19 @@ function PortsModal({ api, sandbox, onClose, onChange, embedded }) {
     // ─ add new port ─
     h('form', { onSubmit: expose, className: 'frame bg-zinc-950/30 p-4' },
       h('div', { className: 'label mb-3' }, 'expose new port'),
-      h('div', { className: 'flex flex-wrap items-end gap-3' },
-        h('div', { style: { width: 120 } },
-          h('div', { className: 'label mb-1' }, 'port'),
-          h('input', { type: 'number', min: 1, max: 65535, value: port, onChange: e => setPort(e.target.value), placeholder: '8000', className: 'input w-full' }),
-        ),
-        h('div', null,
-          h('div', { className: 'label mb-1' }, 'visibility'),
-          h(Segmented, {
-            options: [{ key: 'public', label: 'Public' }, { key: 'private', label: 'Private' }],
-            value: pub ? 'public' : 'private',
-            onChange: (k) => setPub(k === 'public'),
-            ariaLabel: 'visibility',
-          }),
-        ),
-        !pub && h('div', { style: { width: 130 } },
-          h('div', { className: 'label mb-1' }, 'token TTL (s)'),
-          h('input', { type: 'number', min: 60, max: 31536000, value: ttl, onChange: e => setTtl(e.target.value), className: 'input w-full' }),
-        ),
-        h('button', { type: 'submit', disabled: busy || !port, className: 'btn-primary' }, busy ? 'exposing…' : '+ Expose'),
+      // One clean control row — the port field, a Public/Private toggle, an
+      // optional TTL, and the button, all on a single centered baseline. The
+      // controls are self-explanatory, so no stacked labels cluttering it.
+      h('div', { className: 'flex flex-wrap items-center gap-2.5' },
+        h('input', { type: 'number', min: 1, max: 65535, value: port, onChange: e => setPort(e.target.value), placeholder: 'port', 'aria-label': 'port', className: 'input', style: { width: 96 } }),
+        h(Segmented, {
+          options: [{ key: 'public', label: 'Public' }, { key: 'private', label: 'Private' }],
+          value: pub ? 'public' : 'private',
+          onChange: (k) => setPub(k === 'public'),
+          ariaLabel: 'visibility',
+        }),
+        !pub && h('input', { type: 'number', min: 60, max: 31536000, value: ttl, onChange: e => setTtl(e.target.value), title: 'token TTL (seconds)', placeholder: 'TTL (s)', 'aria-label': 'token TTL seconds', className: 'input', style: { width: 104 } }),
+        h('button', { type: 'submit', disabled: busy || !port, className: 'btn-primary ml-auto' }, busy ? 'exposing…' : '+ Expose'),
       ),
       // Common-port suggestions — framed chips, click to fill the port field.
       h('div', { className: 'flex items-center flex-wrap gap-1.5 mt-3 text-[11px]' },
