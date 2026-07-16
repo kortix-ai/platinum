@@ -4608,6 +4608,37 @@ async function fileToAvatarDataUrl(file, box = 256) {
 // record the lean table can't show: complete actor / key / resource ids, exact
 // timestamp, and the raw metadata JSON. Every id has a copy button. Read-only
 // (no footer): the audit log is a ledger, nothing here is editable.
+// A kv-style row for a credential-adjacent identifier (the API-key id): masked
+// by default (prefix + last 4) so it doesn't sit in plaintext on a shared/demoed
+// screen, with a click-to-reveal eye and the usual copy button (copy always
+// yields the full value). Not a secret — key ids can't authenticate, the token
+// is hashed — but masking keeps the audit safe to screen-share.
+function MaskedKv({ label, value }) {
+  const [shown, setShown] = useState(false);
+  if (!value) return null;
+  const s = String(value);
+  const masked = s.length <= 10 ? s : s.slice(0, 4) + '••••••••' + s.slice(-4);
+  const eye = shown
+    ? h('svg', { width: 13, height: 13, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' },
+        h('path', { d: 'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z' }), h('circle', { cx: 12, cy: 12, r: 3 }))
+    : h('svg', { width: 13, height: 13, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' },
+        h('path', { d: 'M9.9 4.24A9.12 9.12 0 0 1 12 4c6.5 0 10 7 10 7a13.2 13.2 0 0 1-1.67 2.68' }),
+        h('path', { d: 'M6.6 6.6A13.5 13.5 0 0 0 2 12s3.5 7 10 7a9.7 9.7 0 0 0 5.4-1.6' }),
+        h('path', { d: 'M2 2l20 20' }));
+  return h('div', { className: 'flex items-center justify-between gap-4 py-2 text-[12.5px] border-b border-zinc-900/70' },
+    h('span', { className: 'text-zinc-500 shrink-0' }, label),
+    h('span', { className: 'flex items-center min-w-0 justify-end font-mono text-zinc-300 text-[12px]' },
+      h('span', { className: 'truncate' }, shown ? s : masked),
+      h('button', {
+        onClick: (e) => { e.stopPropagation(); setShown(v => !v); },
+        title: shown ? 'hide' : 'reveal', 'aria-label': shown ? 'hide' : 'reveal',
+        className: 'shrink-0 ml-2 text-zinc-600 hover:text-zinc-200',
+      }, eye),
+      h(CopyBtn, { value: s }),
+    ),
+  );
+}
+
 function AuditDetail({ r, onClose }) {
   if (!r) return null;
   const status = r.status || 'ok';
@@ -4655,7 +4686,7 @@ function AuditDetail({ r, onClose }) {
     kv('User', actorLabel, { copy: r.actorEmail }),
     kv('Type', r.actorType || 'user', { always: true }),
     kv('User ID', r.actorUserId, { mono: true, copy: r.actorUserId }),
-    kv('API key', r.apiKeyId, { mono: true, copy: r.apiKeyId }),
+    h(MaskedKv, { label: 'API key', value: r.apiKeyId }),
     kv('IP', r.ip, { mono: true, copy: r.ip }),
 
     (r.resourceId || r.resourceType) ? h(React.Fragment, null,
