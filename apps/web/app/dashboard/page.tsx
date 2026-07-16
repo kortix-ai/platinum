@@ -4604,10 +4604,81 @@ async function fileToAvatarDataUrl(file, box = 256) {
 // minting/listing/revoking. Pulled out of Account so personal settings and
 // developer credentials don't share one crowded scroll. All logic/JSX is the
 // original Account code, moved verbatim.
+// Row-click detail drawer for a single audit event — the full, untruncated
+// record the lean table can't show: complete actor / key / resource ids, exact
+// timestamp, and the raw metadata JSON. Every id has a copy button. Read-only
+// (no footer): the audit log is a ledger, nothing here is editable.
+function AuditDetail({ r, onClose }) {
+  if (!r) return null;
+  const status = r.status || 'ok';
+  const tone = status === 'ok' ? 'b-run' : status === 'denied' ? 'b-arch' : 'b-err';
+  const actorLabel = r.actorEmail || r.actorName
+    || ({ api_key: 'API key', admin_token: 'Platform admin', system: 'System' })[r.actorType]
+    || '—';
+  const impersonated = r.metadata && r.metadata.impersonated_by;
+  const meta = r.metadata && Object.keys(r.metadata).length ? r.metadata : null;
+  const metaText = meta ? JSON.stringify(meta, null, 2) : '';
+  const when = (() => { try { return new Date(r.createdAt).toLocaleString(); } catch { return r.createdAt; } })();
+
+  const copyBtn = (val) => val ? h(CopyBtn, { value: val }) : null;
+  // Skip empty rows (keeps the panel tight) unless `always` — some fields read
+  // better shown as an explicit '—' than silently dropped.
+  const kv = (label, val, opts) =>
+    (val == null || val === '') && !(opts && opts.always) ? null
+      : h('div', { key: label, className: 'flex items-center justify-between gap-4 py-2 text-[12.5px] border-b border-zinc-900/70' },
+          h('span', { className: 'text-zinc-500 shrink-0' }, label),
+          h('span', { className: 'flex items-center min-w-0 justify-end ' + ((opts && opts.mono) ? 'font-mono text-zinc-300 text-[12px]' : 'text-zinc-200') },
+            h('span', { className: 'truncate' }, val), (opts && opts.copy) ? copyBtn(opts.copy) : null),
+        );
+  const heading = (t) => h('div', { className: 'text-[10px] uppercase tracking-wider text-zinc-600 mb-1 mt-5 first:mt-0' }, t);
+
+  return h(Drawer, {
+    title: r.action,
+    subtitle: fmtDate(r.createdAt) + ' · ' + when,
+    onClose,
+    width: 'min(560px, 94vw)',
+  },
+    h('div', { className: 'flex items-center gap-2 mb-5' },
+      h('span', { className: 'badge ' + tone }, status),
+      r.source ? h('span', { className: 'text-[12px] text-zinc-500' }, 'via ' + r.source) : null,
+      impersonated ? h('span', { className: 'badge b-arch', title: 'performed by a platform admin impersonating this user' }, 'impersonated') : null,
+    ),
+
+    heading('Event'),
+    kv('Action', r.action, { mono: true, copy: r.action }),
+    kv('Status', status, { always: true }),
+    kv('Source', r.source || '—', { always: true }),
+    kv('Time', when, { copy: r.createdAt }),
+    kv('Event ID', r.id, { mono: true, copy: r.id }),
+
+    heading('Actor'),
+    kv('User', actorLabel, { copy: r.actorEmail }),
+    kv('Type', r.actorType || 'user', { always: true }),
+    kv('User ID', r.actorUserId, { mono: true, copy: r.actorUserId }),
+    kv('API key', r.apiKeyId, { mono: true, copy: r.apiKeyId }),
+    kv('IP', r.ip, { mono: true, copy: r.ip }),
+
+    (r.resourceId || r.resourceType) ? h(React.Fragment, null,
+      heading('Resource'),
+      kv('Type', r.resourceType, { mono: true }),
+      kv('ID', r.resourceId, { mono: true, copy: r.resourceId }),
+    ) : null,
+
+    meta ? h('div', null,
+      h('div', { className: 'flex items-center justify-between mt-5 mb-1.5' },
+        h('span', { className: 'text-[10px] uppercase tracking-wider text-zinc-600' }, 'Metadata'),
+        h(CopyBtn, { value: metaText }),
+      ),
+      h('pre', { className: 'frame bg-black text-zinc-300 text-[11.5px] font-mono p-3 overflow-x-auto whitespace-pre leading-relaxed' }, metaText),
+    ) : null,
+  );
+}
+
 // Audit log — org-facing view over GET /v1/audit. Owner/admin only (the
 // endpoint 403s members; we gate client-side too so a member sees a plain
 // notice, not an error toast + empty table). Server-side pagination via the
 // shared Pager; search + status filter map to the endpoint's q/status params.
+// Row-click opens <AuditDetail> with the full record.
 function AuditLog({ api, me, authedAt }) {
   const canView = me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin';
   const [data, setData] = useState({ rows: [], total: 0, has_more: false });
@@ -4618,6 +4689,7 @@ function AuditLog({ api, me, authedAt }) {
   const [queryRaw, setQuery] = useState('');
   const query = useDebounced(queryRaw.trim().toLowerCase(), 300);
   const [status, setStatus] = useState('all');
+  const [detail, setDetail] = useState(null);   // row-click detail drawer
   // Reset paging when filters change OR the org switches (authedAt bumps) —
   // otherwise switching to a smaller org leaves a stranded empty page.
   useEffect(() => { setOffset(0); }, [query, status, authedAt]);
@@ -4688,7 +4760,11 @@ function AuditLog({ api, me, authedAt }) {
             : data.rows.length === 0
               ? h('tr', null, h('td', { colSpan: 7, className: 'py-12 text-center text-zinc-500' },
                   data.total === 0 && !query && status === 'all' ? 'No audit events yet.' : 'no matches'))
-              : data.rows.map(r => h('tr', { key: r.id },
+              : data.rows.map(r => h('tr', {
+                  key: r.id,
+                  onClick: () => setDetail(r),
+                  className: 'cursor-pointer hover:bg-zinc-900/40',
+                },
                   h('td', { className: 'text-zinc-500 text-[13px] whitespace-nowrap', title: r.createdAt }, fmtDate(r.createdAt)),
                   h('td', { className: 'text-zinc-200 font-mono text-[13px]' }, r.action),
                   h('td', { className: 'text-zinc-400 text-[13px]' }, actorCell(r)),
@@ -4702,6 +4778,8 @@ function AuditLog({ api, me, authedAt }) {
       ),
     ),
     data.total > 0 && h(Pager, { total: data.total, offset, limit, has_more: data.has_more, onOffset: setOffset, onLimit: setLimit }),
+
+    detail && h(AuditDetail, { r: detail, onClose: () => setDetail(null) }),
   );
 }
 
