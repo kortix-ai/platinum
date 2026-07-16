@@ -95,8 +95,15 @@ function Modal({ title, subtitle, onClose, children, footer, wide, panel }: any)
   );
 }
 
-const inputCls   = 'w-full bg-black border border-zinc-800 hover:border-zinc-700 focus:border-zinc-300 px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-zinc-200/30';
-const numericCls = inputCls + ' text-right font-mono';
+// One standard control across the whole panel so every field lines up: same
+// height (h-9 = 36px) and text size for name, template, resources, region,
+// lifecycle and env inputs. `inputCls` is the height-less base so multi-line
+// textareas can reuse it with their own rows; `fieldCls` is the single-line
+// input/select; `numericCls` right-aligns numbers; `areaCls` is for textareas.
+const inputCls   = 'w-full bg-black border border-zinc-800 hover:border-zinc-700 focus:border-zinc-300 px-3 text-[13px] outline-none focus:ring-1 focus:ring-zinc-200/30';
+const fieldCls   = inputCls + ' h-9';
+const numericCls = fieldCls + ' text-right font-mono';
+const areaCls    = inputCls + ' py-2 font-mono';
 const labelCls   = 'text-[11px] uppercase tracking-wider text-zinc-500';
 const hintCls    = 'text-[10px] text-zinc-600 leading-snug';
 // Lifecycle sub-labels: terse + single-line (whitespace-nowrap) so all three
@@ -139,22 +146,20 @@ export function SpawnSandboxModal({
   const [envPairs, setEnvPairs] = useState<{ key: string; value: string }[]>([{ key: '', value: '' }]);
   const [envMode,  setEnvMode]  = useState<'table' | 'raw'>('table');
 
-  // Lifecycle — surfaced as one Persistent/Ephemeral choice; the three raw
-  // thresholds live behind "Customize" so the default view is a toggle + one
-  // sentence, not a wall of knobs. The stages (unchanged underneath) mirror the
-  // cost tiers:
+  // Lifecycle — a Persistent/Ephemeral toggle sitting above the three always-
+  // visible thresholds. The toggle is a TWO-WAY mirror of the inputs: clicking a
+  // segment applies that preset, AND editing the inputs flips the segment. The
+  // defining property is auto-delete — a box that deletes itself (delete > 0) is
+  // Ephemeral; otherwise Persistent. Stages mirror the cost tiers:
   //   running  → compute + disk        (auto_stop_minutes after idle)
   //   stopped  → disk only             (auto_archive_days after stop)
   //   archived → S3 storage bytes only (auto_delete_days after archive)
-  // 0 = manual transition. Persistent = 0/7/0 (archive after 7d stopped to free
-  // host disk, non-destructive/resumable; never auto-stop or auto-delete).
-  // Ephemeral = 15/7/30. 30d is the platform ceiling; the API clamps higher.
+  // 0 = manual transition. Presets: Persistent 0/7/0, Ephemeral 15/7/30. 30d is
+  // the platform ceiling; the API clamps higher.
   const [autoStopMin,    setAutoStopMin]    = useState(0);
   const [autoArchiveDay, setAutoArchiveDay] = useState(7);
   const [autoDeleteDay,  setAutoDeleteDay]  = useState(0);
-  const [showAdvanced,   setShowAdvanced]   = useState(false);
-  const ephemeral =
-    autoStopMin === 15 && autoArchiveDay === 7 && autoDeleteDay === 30;
+  const ephemeral = autoDeleteDay > 0;
   const mode = ephemeral ? 'ephemeral' : 'persistent';
   const applyMode = (m: string) => {
     if (m === 'ephemeral') { setAutoStopMin(15); setAutoArchiveDay(7); setAutoDeleteDay(30); }
@@ -278,13 +283,15 @@ export function SpawnSandboxModal({
         type: 'button',
         onClick: onClose,
         disabled: busy,
-        className: 'px-3 py-1.5 text-[12px] text-zinc-400 hover:text-zinc-200 disabled:opacity-50',
+        className: 'h-9 px-3 text-[12px] text-zinc-400 hover:text-zinc-200 disabled:opacity-50',
       }, 'Cancel'),
+      // Primary = white-on-dark (the house primary), not purple. Purple stays a
+      // rare accent, never the main action.
       h('button', {
         type: 'button',
         onClick: submit,
         disabled: busy || !tpl,
-        className: 'px-3 py-1.5 text-[12px] bg-violet-600 text-white font-medium hover:bg-violet-500 disabled:opacity-50 disabled:cursor-not-allowed',
+        className: 'h-9 px-4 text-[12px] bg-zinc-100 text-zinc-950 font-medium hover:bg-white disabled:opacity-50 disabled:cursor-not-allowed',
       }, busy ? 'creating…' : 'Create sandbox'),
     ),
   },
@@ -308,7 +315,7 @@ export function SpawnSandboxModal({
           placeholder: 'my-sandbox',
           maxLength: 63,
           autoComplete: 'off', spellCheck: false,
-          className: inputCls,
+          className: fieldCls,
           onKeyDown: (e: any) => { if (e.key === 'Enter' && tpl && !busy) submit(); },
         }),
         h('span', { className: hintCls },
@@ -322,7 +329,7 @@ export function SpawnSandboxModal({
           value: tpl,
           onChange: (e: any) => setTpl(e.target.value),
           disabled: ready.length === 0,
-          className: inputCls,
+          className: fieldCls,
         },
           ready.length === 0
             ? h('option', { value: '' }, templatesLoaded ? 'no templates in this organization' : 'loading templates…')
@@ -334,65 +341,57 @@ export function SpawnSandboxModal({
           'None available here — build one in the Templates tab, or switch organization.'),
       ),
 
-      // ── 2. Lifecycle — Persistent/Ephemeral toggle up front; raw thresholds
-      //     behind Customize. Keeps the default view calm (toggle + 1 sentence).
+      // ── 2. Lifecycle — a Persistent/Ephemeral toggle that mirrors the three
+      //     always-visible thresholds below it. Editing delete > 0 flips the
+      //     toggle to Ephemeral; clicking a segment fills in that preset.
       h('div', { className: 'flex flex-col gap-2' },
         h('span', { className: labelCls }, 'Lifecycle'),
-        // Mode toggle — two segments sharing one hairline border.
+        // Mode toggle — reflects the live inputs (ephemeral === auto-deletes), so
+        // it never lies about state; clicking a segment applies its preset.
         h('div', { className: 'flex' },
           [['persistent', 'Persistent'], ['ephemeral', 'Ephemeral']].map(([m, lbl]: any, i: number) => h('button', {
             key: m, type: 'button', onClick: () => applyMode(m),
             'aria-pressed': mode === m,
-            className: 'flex-1 h-[34px] text-[11px] uppercase tracking-wider transition-colors border border-zinc-800 ' +
+            className: 'flex-1 h-9 text-[11px] uppercase tracking-wider transition-colors border border-zinc-800 ' +
               (i ? 'border-l-0 ' : '') +
               (mode === m ? 'bg-zinc-100 text-zinc-950 font-medium' : 'bg-black text-zinc-500 hover:text-zinc-300'),
           }, lbl)),
         ),
-        // One-sentence description of the selected mode (hidden when Customize is
-        // open — the flow line below is then the source of truth).
-        !showAdvanced && h('span', { className: hintCls },
-          ephemeral
-            ? 'Auto-stops after 15m idle, then auto-deletes 30 days later. Good for one-off and CI runs.'
-            : 'Runs until you stop it. Archived after 7 days stopped — resumable, frees host disk — and never auto-deleted.'),
-        h('button', {
-          type: 'button', onClick: () => setShowAdvanced(v => !v),
-          className: 'self-start text-[10px] uppercase tracking-wider text-zinc-600 hover:text-zinc-300',
-        }, (showAdvanced ? '– ' : '+ ') + 'Customize'),
-        showAdvanced && h('div', { className: 'border border-zinc-800 px-3 py-2.5 flex flex-col gap-2.5' },
-          h('div', { className: 'grid grid-cols-3 gap-2' },
-            h('label', { className: 'flex flex-col gap-0.5' },
-              h('span', { className: subLabelCls }, 'stop · min'),
-              h('input', {
-                type: 'number', min: 0, max: 43200, value: autoStopMin,
-                onChange: (e: any) => setAutoStopMin(parseInt(e.target.value) || 0),
-                className: numericCls,
-              }),
-            ),
-            h('label', { className: 'flex flex-col gap-0.5' },
-              h('span', { className: subLabelCls }, 'archive · days'),
-              h('input', {
-                type: 'number', min: 0, max: 30, value: autoArchiveDay,
-                onChange: (e: any) => setAutoArchiveDay(parseInt(e.target.value) || 0),
-                className: numericCls,
-              }),
-            ),
-            h('label', { className: 'flex flex-col gap-0.5' },
-              h('span', { className: subLabelCls }, 'delete · days'),
-              h('input', {
-                type: 'number', min: 0, max: 365, value: autoDeleteDay,
-                onChange: (e: any) => setAutoDeleteDay(parseInt(e.target.value) || 0),
-                className: numericCls,
-              }),
-            ),
+        // The three thresholds, always visible.
+        h('div', { className: 'grid grid-cols-3 gap-2' },
+          h('label', { className: 'flex flex-col gap-1' },
+            h('span', { className: subLabelCls }, 'stop · min'),
+            h('input', {
+              type: 'number', min: 0, max: 43200, value: autoStopMin,
+              onChange: (e: any) => setAutoStopMin(parseInt(e.target.value) || 0),
+              className: numericCls,
+            }),
           ),
-          h('div', { className: hintCls },
-            'running → ', autoStopMin > 0 ? `idle ${autoStopMin}m → ` : 'manual stop → ',
-            'stopped → ',
-            autoArchiveDay > 0 ? `${autoArchiveDay}d → ` : 'manual archive → ',
-            'archived → ',
-            autoDeleteDay > 0 ? `${autoDeleteDay}d → ` : 'manual delete → ',
-            'deleted',
+          h('label', { className: 'flex flex-col gap-1' },
+            h('span', { className: subLabelCls }, 'archive · days'),
+            h('input', {
+              type: 'number', min: 0, max: 30, value: autoArchiveDay,
+              onChange: (e: any) => setAutoArchiveDay(parseInt(e.target.value) || 0),
+              className: numericCls,
+            }),
           ),
+          h('label', { className: 'flex flex-col gap-1' },
+            h('span', { className: subLabelCls }, 'delete · days'),
+            h('input', {
+              type: 'number', min: 0, max: 365, value: autoDeleteDay,
+              onChange: (e: any) => setAutoDeleteDay(parseInt(e.target.value) || 0),
+              className: numericCls,
+            }),
+          ),
+        ),
+        // Live flow line — the plain-English read of the current thresholds.
+        h('div', { className: hintCls },
+          'running → ', autoStopMin > 0 ? `idle ${autoStopMin}m → ` : 'manual stop → ',
+          'stopped → ',
+          autoArchiveDay > 0 ? `${autoArchiveDay}d → ` : 'manual archive → ',
+          'archived → ',
+          autoDeleteDay > 0 ? `${autoDeleteDay}d → ` : 'manual delete → ',
+          'deleted',
         ),
       ),
 
@@ -435,7 +434,7 @@ export function SpawnSandboxModal({
       // ── 4. Region ────────────────────────────────────────────────────────
       h('label', { className: 'flex flex-col gap-1' },
         h('span', { className: labelCls }, 'Region'),
-        h('select', { value: region, onChange: (e: any) => setRegion(e.target.value), className: inputCls },
+        h('select', { value: region, onChange: (e: any) => setRegion(e.target.value), className: fieldCls },
           h('option', { value: '' }, 'automatic'),
           regions.map(r => h('option', { key: r.region, value: r.region },
             r.label || r.region,
@@ -503,12 +502,12 @@ export function SpawnSandboxModal({
                       h('input', {
                         value: p.key, onChange: (e: any) => updatePair(i, 'key', e.target.value),
                         placeholder: 'KEY', spellCheck: false, autoComplete: 'off', autoCapitalize: 'off',
-                        className: inputCls + ' font-mono flex-1',
+                        className: fieldCls + ' font-mono flex-1',
                       }),
                       h('input', {
                         value: p.value, onChange: (e: any) => updatePair(i, 'value', e.target.value),
                         placeholder: 'value', spellCheck: false, autoComplete: 'off',
-                        className: inputCls + ' font-mono flex-1',
+                        className: fieldCls + ' font-mono flex-1',
                       }),
                       h('button', {
                         type: 'button', onClick: () => removePair(i),
@@ -525,7 +524,7 @@ export function SpawnSandboxModal({
                 : h('textarea', {
                     value: envRaw, onChange: (e: any) => setEnvRaw(e.target.value),
                     placeholder: '{"OPENAI_API_KEY": "sk-…"}',
-                    rows: 14, className: inputCls + ' font-mono',
+                    rows: 14, className: areaCls,
                   }),
             )
           : h('div', { className: 'flex flex-col gap-1.5' },
@@ -533,7 +532,7 @@ export function SpawnSandboxModal({
               h('textarea', {
                 value: metadataRaw, onChange: (e: any) => setMetadataRaw(e.target.value),
                 placeholder: '{"runId": "…"}',
-                rows: 14, className: inputCls + ' font-mono',
+                rows: 14, className: areaCls,
               }),
               h('span', { className: hintCls }, 'Arbitrary JSON stored on the sandbox — returned by the API and shown in its detail panel.'),
             ),
