@@ -2853,6 +2853,7 @@ function Templates({ api, me, authedAt }) {
 
   const [editFor, setEditFor] = useState(null);
   const [errorFor, setErrorFor] = useState(null);       // failed template whose build log we're viewing
+  const [detailFor, setDetailFor] = useState(null);     // row-click → full template detail panel
 
   const del = async (id, name) => {
     // action: the DELETE runs inside the modal — a failure (409 build_in_progress,
@@ -2918,13 +2919,17 @@ function Templates({ api, me, authedAt }) {
                 const editable = canMutate(t) && t.state !== 'deprecated' && t.state !== 'building';
                 const deletable = canMutate(t) && t.state !== 'deprecated';
                 const sc = scopeOf(t);
-                return h('tr', { key: t.id || t.name },
+                return h('tr', {
+                  key: t.id || t.name,
+                  onClick: () => setDetailFor(t),
+                  className: 'cursor-pointer hover:bg-zinc-900/40',
+                },
                   h('td', { className: 'text-zinc-200' }, t.name),
                   h('td', null, h('span', { className: 'badge ' + sc.tone }, sc.label)),
                   h('td', { className: 'text-zinc-400 text-[13px] font-mono' }, t.image || t.base_image || t.baseImage || '—'),
                   h('td', { className: 'text-zinc-400 text-[13px] font-mono' }, t.version || '—'),
                   h('td', { className: 'text-zinc-500 text-[13px] tabular-nums' }, `${t.defaultCpu ?? t.default_cpu ?? '—'}c · ${t.defaultRamMb ?? t.default_ram_mb ?? '—'}m`),
-                  h('td', null, t.state === 'failed'
+                  h('td', { onClick: (e) => e.stopPropagation() }, t.state === 'failed'
                     // Build logs are owner/admin-only (server enforces this too); a
                     // non-owner viewing a failed global template gets a static badge.
                     ? (canMutate(t)
@@ -2933,7 +2938,7 @@ function Templates({ api, me, authedAt }) {
                         : h('span', { className: 'badge b-err', title: 'build failed — details are restricted to the template owner' }, 'failed'))
                     : h('span', { className: 'badge ' + stateColour(t.state) }, t.state || 'ready')),
                   h('td', { className: 'text-zinc-500 text-[13px] whitespace-nowrap' }, fmtDate(t.created_at || t.createdAt)),
-                  h('td', { className: 'text-right whitespace-nowrap' },
+                  h('td', { className: 'text-right whitespace-nowrap', onClick: (e) => e.stopPropagation() },
                     editable  && h(IconBtn, { icon: 'edit',  label: 'edit defaults / version', onClick: () => setEditFor(t) }),
                     deletable && h(IconBtn, { icon: 'trash', label: 'delete template',         onClick: () => del(t.id, t.name), danger: true }),
                   ),
@@ -2960,7 +2965,101 @@ function Templates({ api, me, authedAt }) {
       template: errorFor,
       onClose: () => setErrorFor(null),
     }),
+    detailFor && h(TemplateDetail, {
+      api,
+      template: (data.rows || []).find(x => (x.id || x.name) === (detailFor.id || detailFor.name)) || detailFor,
+      onClose: () => setDetailFor(null),
+      onEdit:   (tpl) => { setDetailFor(null); setEditFor(tpl); },
+      onDelete: (tpl) => { setDetailFor(null); del(tpl.id, tpl.name); },
+      canMutate, scopeOf,
+    }),
   );
+}
+
+// Row-click detail panel for a template — wide two-pane drawer (info left, build
+// log right), mirroring the sandbox detail panel. Build logs are stripped from
+// the list payload, so fetch the full row for the right pane.
+function TemplateDetail({ api, template: t, onClose, onEdit, onDelete, canMutate, scopeOf }) {
+  const [logs, setLogs] = useState(undefined);   // undefined = loading, '' = none, string = log
+  useEffect(() => {
+    let cancelled = false;
+    setLogs(undefined);
+    api.get(`/v1/templates/${t.id}`)
+      .then(r => { if (!cancelled) setLogs((r?.buildLogs ?? r?.build_logs ?? '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').trim()); })
+      .catch(() => { if (!cancelled) setLogs((t.buildLogs ?? t.build_logs ?? '')); });
+    return () => { cancelled = true; };
+  }, [api, t.id]);
+
+  const copyBtn = (val) => val ? h(CopyBtn, { value: val }) : null;
+  const kv = (label, val, opts) => h('div', { key: label, className: 'flex items-center justify-between gap-4 py-1.5 text-[12.5px]' },
+    h('span', { className: 'text-zinc-500 shrink-0' }, label),
+    h('span', { className: 'flex items-center min-w-0 justify-end ' + ((opts && opts.mono) ? 'font-mono text-zinc-300 text-[12px]' : 'text-zinc-200') },
+      h('span', { className: 'truncate' }, val), (opts && opts.copy) ? copyBtn(opts.copy) : null));
+  const section = (title, body) => h('div', { className: 'border-t border-zinc-900 pt-3 mt-3' },
+    title ? h('div', { className: 'text-[10px] uppercase tracking-wider text-zinc-600 mb-1.5' }, title) : null, body);
+  const chip = (text) => h('span', { className: 'inline-flex items-center border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-[12px] text-zinc-300 tabular-nums' }, text);
+
+  const img = t.image || t.base_image || t.baseImage;
+  const cpu = t.defaultCpu ?? t.default_cpu;
+  const ram = t.defaultRamMb ?? t.default_ram_mb;
+  const disk = t.defaultDiskGb ?? t.default_disk_gb;
+  const readyCmd = t.readyCmd ?? t.ready_cmd;
+  const sc = scopeOf(t);
+  const mutable = canMutate(t);
+  const editable = mutable && t.state !== 'deprecated' && t.state !== 'building';
+  const deletable = mutable && t.state !== 'deprecated';
+
+  const details = h('div', { className: 'w-full md:w-[400px] md:shrink-0 overflow-y-auto md:border-r border-zinc-900 p-5' },
+    // Identity
+    h('div', { className: 'min-w-0' },
+      h('div', { className: 'text-zinc-100 text-[15px] font-medium break-all' }, t.name),
+      h('div', { className: 'flex items-center text-zinc-600 text-[11px] font-mono mt-0.5' },
+        h('span', { className: 'truncate' }, t.id), copyBtn(t.id)),
+    ),
+    // Status + actions. Delete de-emphasized (dim → red on hover) so it never
+    // sits flush against Edit.
+    h('div', { className: 'flex items-center justify-between gap-2 mt-3' },
+      h('span', { className: 'badge ' + stateColour(t.state) }, t.state || 'ready'),
+      h('div', { className: 'flex items-center gap-3' },
+        editable && h('button', { className: 'btn-secondary text-[12px]', onClick: () => onEdit(t) }, 'Edit'),
+        deletable && h('button', { className: 'btn-ghost text-[11px] text-zinc-600 hover:text-red-400', onClick: () => onDelete(t) }, 'Delete'),
+      ),
+    ),
+    // Placement
+    section(null, h('div', null,
+      kv('Scope', sc.label),
+      kv('Base image', img || '—', { mono: true, copy: img }),
+      kv('Version', t.version || '—'),
+      readyCmd ? kv('Ready cmd', readyCmd, { mono: true, copy: readyCmd }) : null,
+    )),
+    // Default resources
+    section('Default resources', h('div', { className: 'flex flex-wrap gap-2' },
+      chip((cpu ?? '—') + ' vCPU'),
+      chip((ram != null ? (ram / 1024).toFixed(ram % 1024 === 0 ? 0 : 1) : '—') + ' GiB RAM'),
+      chip((disk ?? '—') + ' GiB disk'),
+    )),
+    // Activity
+    section('Activity', h('div', null,
+      kv('Created', fmtDate(t.createdAt || t.created_at)),
+    )),
+  );
+
+  const buildPane = h('div', { className: 'hidden md:flex flex-1 min-w-0 flex-col bg-zinc-950' },
+    h('div', { className: 'h-9 border-b border-zinc-900 px-3 flex items-center text-[10.5px] uppercase tracking-[0.16em] text-zinc-500 shrink-0' }, 'Build log'),
+    logs === undefined
+      ? h('div', { className: 'flex-1 flex items-center justify-center text-zinc-600 text-[13px]' }, 'loading build log…')
+      : logs
+        ? h('pre', { className: 'flex-1 overflow-auto p-3 text-[12px] font-mono whitespace-pre-wrap break-words text-zinc-300' }, logs)
+        : h('div', { className: 'flex-1 flex flex-col items-center justify-center text-center gap-1.5 px-6' },
+            h('div', { className: 'text-zinc-400 text-[13px]' }, t.state === 'failed' ? 'No build log was captured for this failure.' : 'No build log for this template.'),
+            t.state === 'failed'
+              ? h('div', { className: 'text-zinc-600 text-[12px]' }, 'The build failed before producing output.')
+              : h('div', { className: 'text-zinc-600 text-[12px]' }, 'It built successfully with no captured output.'),
+          ),
+  );
+
+  return h(Drawer, { title: 'Template details', onClose, width: 'min(1080px, 94vw)', flush: true },
+    details, buildPane);
 }
 
 // Pull the most telling line out of a build log for a one-line headline:
@@ -3042,7 +3141,7 @@ function EditTemplateModal({ api, template, onClose, onSaved }) {
   };
 
   return h(Drawer, {
-    title: `Edit ${t.name}`, width: '480px',
+    title: `Edit ${t.name}`, width: 'min(680px, 92vw)',
     subtitle: 'The base image is fixed — rebuild the template to change it.',
     onClose,
     footer: h(React.Fragment, null,
@@ -3119,8 +3218,9 @@ function NewTemplateModal({ api, onClose, onCreated }) {
 
   return h(Drawer, {
     title: 'New template',
+    subtitle: 'Build a reusable base image with default resources.',
     subtitle: 'Built from any Docker image. Builds usually take a few minutes.',
-    onClose, width: '520px',
+    onClose, width: 'min(760px, 92vw)',
     footer: h(React.Fragment, null,
       h('button', { type: 'button', onClick: onClose, disabled: busy, className: 'btn-secondary' }, 'cancel'),
       h('button', { type: 'submit', form: 'new-tpl-form', disabled: busy || !name || !image, className: 'btn-primary' }, busy ? 'queueing…' : 'build template'),
