@@ -511,15 +511,6 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
     } finally { setJoinBusyId(''); }
   }, [api, confirm, toast]);
 
-  // Per-member spend caps (owner/admin only). userLimits maps userId → spend/cap;
-  // capInputs holds the editable $ value per row; orgCap/allocated drive the
-  // "$X of $Y allocated" hint and mirror the server's over-allocation validation.
-  const [userLimits, setUserLimits] = useState<Record<string, { limit_usd: number | null; period_spend_usd: number }>>({});
-  const [capInputs, setCapInputs] = useState<Record<string, string>>({});
-  const [capBusy, setCapBusy] = useState<string>('');
-  const [orgCapUsd, setOrgCapUsd] = useState<number | null>(null);
-  const [allocatedUsd, setAllocatedUsd] = useState(0);
-
   // Whether invites are actually emailed (Resend configured) vs. shown as a
   // copy link. Public config endpoint; failure → assume link-only.
   useEffect(() => {
@@ -570,45 +561,6 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
     try { await api.del('/v1/auth/orgs/invites/' + id); refreshInvites(); }
     catch (e: any) { toast.error(String(e?.message || e)); }
   }, [api, confirm, refreshInvites, toast]);
-
-  // Per-member spend caps — owner/admin only (the endpoint 403s otherwise).
-  const refreshUserLimits = useCallback(() => {
-    if (!isOwnerOrAdmin) return;
-    api.get('/v1/billing/user-limits', { quiet: true }).then((r: any) => {
-      const map: Record<string, { limit_usd: number | null; period_spend_usd: number }> = {};
-      const inputs: Record<string, string> = {};
-      for (const m of (r.members || [])) {
-        map[m.user_id] = { limit_usd: m.limit_usd, period_spend_usd: m.period_spend_usd };
-        inputs[m.user_id] = m.limit_usd == null ? '' : String(m.limit_usd);
-      }
-      setUserLimits(map); setCapInputs(inputs);
-      setOrgCapUsd(r.org_limit_usd ?? null);
-      setAllocatedUsd(r.total_allocated_usd ?? 0);
-    }).catch(() => {});
-  }, [api, isOwnerOrAdmin]);
-  useEffect(() => { refreshUserLimits(); }, [refreshUserLimits, authedAt]);
-
-  const saveCap = useCallback(async (userId: string) => {
-    const raw = (capInputs[userId] ?? '').trim();
-    if (raw !== '' && !(Number(raw) >= 0)) { toast.error('enter a non-negative dollar amount'); return; }
-    const limit_usd = raw === '' ? null : Number(raw);
-    setCapBusy(userId);
-    try {
-      await api.put('/v1/billing/user-limits/' + userId, JSON.stringify({ limit_usd }));
-      toast.success(limit_usd == null ? 'Cap cleared' : 'Cap set');
-      refreshUserLimits();
-    } catch { /* api.put already surfaced the server error as a toast */ }
-    finally { setCapBusy(''); }
-  }, [api, capInputs, refreshUserLimits, toast]);
-
-  // Custom stepper (the native number spinners are hidden via `.no-spinner`).
-  // Steps by $1, never below 0.
-  const stepCap = useCallback((userId: string, delta: number) => {
-    setCapInputs((prev) => {
-      const next = Math.max(0, (Number(prev[userId] ?? '') || 0) + delta);
-      return { ...prev, [userId]: String(next) };
-    });
-  }, []);
 
   // POSTs the invite; returns the created row (id + acceptUrl + emailed) so the
   // modal can either confirm "emailed" or fall back to a copy link. Throws on
@@ -729,55 +681,6 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
                           </select>
                         )
                         : <Chip accent={self}>{m.role}</Chip>}
-                      {/* Per-member monthly spend cap (owner/admin view). Owners
-                          aren't capped (they manage billing) → show $—. */}
-                      {isOwnerOrAdmin && (
-                        m.role === 'owner'
-                          ? <span className="text-[11px] text-zinc-600 tabular-nums" title="owners aren't capped">$—</span>
-                          : (
-                            <span className="flex items-stretch gap-1.5 h-[26px]">
-                              {/* spent this period / cap */}
-                              {userLimits[m.userId] && (
-                                <span className="self-center whitespace-nowrap text-[10px] text-zinc-600 tabular-nums" title="spent this period">
-                                  ${userLimits[m.userId].period_spend_usd.toFixed(2)}&nbsp;/
-                                </span>
-                              )}
-                              {/* $ input + custom stepper, hairline-grouped as one control */}
-                              <span className="flex items-stretch border border-zinc-800 bg-black focus-within:border-zinc-500 transition-colors">
-                                <span className="relative flex items-center">
-                                  <span className="absolute left-2 text-zinc-500 text-[11px] pointer-events-none">$</span>
-                                  <input
-                                    type="number" min="0" step="1"
-                                    value={capInputs[m.userId] ?? ''}
-                                    placeholder="no cap"
-                                    onChange={(e) => setCapInputs((prev) => ({ ...prev, [m.userId]: e.target.value }))}
-                                    onKeyDown={(e) => { if (e.key === 'Enter') saveCap(m.userId); }}
-                                    className="no-spinner bg-transparent text-zinc-100 text-[11px] w-[58px] pl-4 pr-1 outline-none border-0"
-                                  />
-                                </span>
-                                <span className="flex flex-col border-l border-zinc-800 divide-y divide-zinc-800">
-                                  <button
-                                    type="button" tabIndex={-1} aria-label="increase cap"
-                                    onClick={() => stepCap(m.userId, 1)}
-                                    className="flex-1 px-1 flex items-center justify-center text-[7px] leading-none text-zinc-500 hover:text-zinc-100 hover:bg-zinc-900 transition-colors"
-                                  >▲</button>
-                                  <button
-                                    type="button" tabIndex={-1} aria-label="decrease cap"
-                                    onClick={() => stepCap(m.userId, -1)}
-                                    className="flex-1 px-1 flex items-center justify-center text-[7px] leading-none text-zinc-500 hover:text-zinc-100 hover:bg-zinc-900 transition-colors"
-                                  >▼</button>
-                                </span>
-                              </span>
-                              <button
-                                onClick={() => saveCap(m.userId)}
-                                disabled={capBusy === m.userId}
-                                className="btn-ghost text-[11px] text-zinc-400 hover:text-zinc-200 self-center"
-                              >
-                                {capBusy === m.userId ? '…' : 'Set'}
-                              </button>
-                            </span>
-                          )
-                      )}
                       {canManage && (
                         <button
                           onClick={() => removeMember(m.userId, m.user?.email)}
@@ -794,14 +697,6 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
             </tbody>
           </table>
         </div>
-        {isOwnerOrAdmin && (
-          <div className="text-[11px] text-zinc-600 mt-2">
-            Per-member monthly spend cap.{' '}
-            {orgCapUsd != null
-              ? <>${allocatedUsd.toFixed(2)} of the org's ${orgCapUsd.toFixed(2)} limit allocated across members.</>
-              : <>Set an org usage limit under Billing to bound the total.</>}
-          </div>
-        )}
       </Card>
       )}
 
