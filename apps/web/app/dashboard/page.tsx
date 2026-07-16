@@ -2602,6 +2602,7 @@ function PortsModal({ api, sandbox, onClose, onChange, embedded }) {
           value: pub ? 'public' : 'private',
           onChange: (k) => setPub(k === 'public'),
           ariaLabel: 'visibility',
+          tall: true,
         }),
         !pub && h('input', { type: 'number', min: 60, max: 31536000, value: ttl, onChange: e => setTtl(e.target.value), title: 'token TTL (seconds)', placeholder: 'TTL (s)', 'aria-label': 'token TTL seconds', className: 'input', style: { width: 104 } }),
         h('button', { type: 'submit', disabled: busy || !port, className: 'btn-primary ml-auto' }, busy ? 'exposing…' : '+ Expose'),
@@ -3311,11 +3312,14 @@ function usageBucketLabel(iso, bucket) {
 // segment. Sharp-edged to match the dashboard chrome.
 // `full` stretches the control to 100% width with equal-width segments — use it
 // inside narrow containers (drawers) so options never clip off the edge.
-function Segmented({ options, value, onChange, ariaLabel, full }) {
+function Segmented({ options, value, onChange, ariaLabel, full, tall }) {
+  // `tall` = match the standard control height (--ctl-h) so the toggle lines up
+  // with inputs/buttons on the same row; default stays the compact height.
   return h('div', { className: (full ? 'flex w-full' : 'inline-flex') + ' frame bg-black/[0.03] overflow-hidden', role: 'tablist', 'aria-label': ariaLabel },
     options.map((o, i) => h('button', {
       key: o.key, onClick: () => onChange(o.key), role: 'tab', 'aria-selected': value === o.key,
-      className: (full ? 'flex-1 text-center ' : '') + 'px-3 py-1 text-[12px] leading-5 whitespace-nowrap transition-colors ' +
+      className: (full ? 'flex-1 text-center ' : '') + 'px-3 text-[12px] whitespace-nowrap transition-colors flex items-center justify-center ' +
+        (tall ? 'h-[var(--ctl-h)] ' : 'py-1 leading-5 ') +
         (i > 0 ? 'border-l border-zinc-800 ' : '') +
         (value === o.key ? 'seg-on font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]'),
     }, o.label)),
