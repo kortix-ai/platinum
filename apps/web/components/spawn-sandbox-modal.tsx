@@ -99,6 +99,10 @@ const inputCls   = 'w-full bg-black border border-zinc-800 hover:border-zinc-700
 const numericCls = inputCls + ' text-right font-mono';
 const labelCls   = 'text-[11px] uppercase tracking-wider text-zinc-500';
 const hintCls    = 'text-[10px] text-zinc-600 leading-snug';
+// Lifecycle sub-labels: terse + single-line (whitespace-nowrap) so all three
+// columns keep a one-line header and their inputs share a baseline. The full
+// "after N idle/stopped/archived" semantics live in the flow line below.
+const subLabelCls = 'text-[10px] uppercase tracking-wider text-zinc-600 whitespace-nowrap';
 
 export function SpawnSandboxModal({
   open,
@@ -332,7 +336,7 @@ export function SpawnSandboxModal({
         h('div', { className: 'border border-zinc-800 px-3 py-2.5 flex flex-col gap-2.5' },
           h('div', { className: 'grid grid-cols-3 gap-2' },
             h('label', { className: 'flex flex-col gap-0.5' },
-              h('span', { className: 'text-[10px] uppercase tracking-wider text-zinc-600' }, 'stop · idle min'),
+              h('span', { className: subLabelCls }, 'stop · min'),
               h('input', {
                 type: 'number', min: 0, max: 43200, value: autoStopMin,
                 onChange: (e: any) => setAutoStopMin(parseInt(e.target.value) || 0),
@@ -340,7 +344,7 @@ export function SpawnSandboxModal({
               }),
             ),
             h('label', { className: 'flex flex-col gap-0.5' },
-              h('span', { className: 'text-[10px] uppercase tracking-wider text-zinc-600' }, 'archive · stopped d'),
+              h('span', { className: subLabelCls }, 'archive · days'),
               h('input', {
                 type: 'number', min: 0, max: 30, value: autoArchiveDay,
                 onChange: (e: any) => setAutoArchiveDay(parseInt(e.target.value) || 0),
@@ -348,7 +352,7 @@ export function SpawnSandboxModal({
               }),
             ),
             h('label', { className: 'flex flex-col gap-0.5' },
-              h('span', { className: 'text-[10px] uppercase tracking-wider text-zinc-600' }, 'delete · archived d'),
+              h('span', { className: subLabelCls }, 'delete · days'),
               h('input', {
                 type: 'number', min: 0, max: 365, value: autoDeleteDay,
                 onChange: (e: any) => setAutoDeleteDay(parseInt(e.target.value) || 0),
