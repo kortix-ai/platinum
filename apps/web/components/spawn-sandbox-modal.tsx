@@ -139,21 +139,27 @@ export function SpawnSandboxModal({
   const [envPairs, setEnvPairs] = useState<{ key: string; value: string }[]>([{ key: '', value: '' }]);
   const [envMode,  setEnvMode]  = useState<'table' | 'raw'>('table');
 
-  // Lifecycle — three independent stages mirroring the cost tiers:
+  // Lifecycle — surfaced as one Persistent/Ephemeral choice; the three raw
+  // thresholds live behind "Customize" so the default view is a toggle + one
+  // sentence, not a wall of knobs. The stages (unchanged underneath) mirror the
+  // cost tiers:
   //   running  → compute + disk        (auto_stop_minutes after idle)
   //   stopped  → disk only             (auto_archive_days after stop)
   //   archived → S3 storage bytes only (auto_delete_days after archive)
-  // 0 = manual transition. Ephemeral checkbox = the ephemeral defaults preset.
-  // Archive defaults to 7d (matching the API's persistent default): a stopped
-  // box offloads to S3 — non-destructive, resumed on next access — instead of
-  // pinning host disk indefinitely. Stop/delete default to 0 (persistent boxes
-  // don't auto-stop and are never auto-deleted). 30d is the platform ceiling
-  // for archive; the API clamps anything higher.
+  // 0 = manual transition. Persistent = 0/7/0 (archive after 7d stopped to free
+  // host disk, non-destructive/resumable; never auto-stop or auto-delete).
+  // Ephemeral = 15/7/30. 30d is the platform ceiling; the API clamps higher.
   const [autoStopMin,    setAutoStopMin]    = useState(0);
   const [autoArchiveDay, setAutoArchiveDay] = useState(7);
   const [autoDeleteDay,  setAutoDeleteDay]  = useState(0);
+  const [showAdvanced,   setShowAdvanced]   = useState(false);
   const ephemeral =
     autoStopMin === 15 && autoArchiveDay === 7 && autoDeleteDay === 30;
+  const mode = ephemeral ? 'ephemeral' : 'persistent';
+  const applyMode = (m: string) => {
+    if (m === 'ephemeral') { setAutoStopMin(15); setAutoArchiveDay(7); setAutoDeleteDay(30); }
+    else                   { setAutoStopMin(0);  setAutoArchiveDay(7); setAutoDeleteDay(0);  }
+  };
 
   const [busy, setBusy] = useState(false);
   const [err,  setErr]  = useState('');
@@ -320,18 +326,39 @@ export function SpawnSandboxModal({
         },
           ready.length === 0
             ? h('option', { value: '' }, templatesLoaded ? 'no templates in this organization' : 'loading templates…')
-            : ready.map(t => h('option', { key: t.id, value: t.name },
-                t.name + (t.region ? ' · ' + t.region : ''),
-              )),
+            // Name only — the region lives in its own field below, so repeating
+            // it here just pushed these long ppwarm-<uuid> names past the edge.
+            : ready.map(t => h('option', { key: t.id, value: t.name }, t.name)),
         ),
         (templatesLoaded && ready.length === 0) && h('span', { className: hintCls + ' text-amber-500/80' },
           'None available here — build one in the Templates tab, or switch organization.'),
       ),
 
-      // ── 2. Lifecycle ─────────────────────────────────────────────────────
-      h('div', { className: 'flex flex-col gap-1' },
+      // ── 2. Lifecycle — Persistent/Ephemeral toggle up front; raw thresholds
+      //     behind Customize. Keeps the default view calm (toggle + 1 sentence).
+      h('div', { className: 'flex flex-col gap-2' },
         h('span', { className: labelCls }, 'Lifecycle'),
-        h('div', { className: 'border border-zinc-800 px-3 py-2.5 flex flex-col gap-2.5' },
+        // Mode toggle — two segments sharing one hairline border.
+        h('div', { className: 'flex' },
+          [['persistent', 'Persistent'], ['ephemeral', 'Ephemeral']].map(([m, lbl]: any, i: number) => h('button', {
+            key: m, type: 'button', onClick: () => applyMode(m),
+            'aria-pressed': mode === m,
+            className: 'flex-1 h-[34px] text-[11px] uppercase tracking-wider transition-colors border border-zinc-800 ' +
+              (i ? 'border-l-0 ' : '') +
+              (mode === m ? 'bg-zinc-100 text-zinc-950 font-medium' : 'bg-black text-zinc-500 hover:text-zinc-300'),
+          }, lbl)),
+        ),
+        // One-sentence description of the selected mode (hidden when Customize is
+        // open — the flow line below is then the source of truth).
+        !showAdvanced && h('span', { className: hintCls },
+          ephemeral
+            ? 'Auto-stops after 15m idle, then auto-deletes 30 days later. Good for one-off and CI runs.'
+            : 'Runs until you stop it. Archived after 7 days stopped — resumable, frees host disk — and never auto-deleted.'),
+        h('button', {
+          type: 'button', onClick: () => setShowAdvanced(v => !v),
+          className: 'self-start text-[10px] uppercase tracking-wider text-zinc-600 hover:text-zinc-300',
+        }, (showAdvanced ? '– ' : '+ ') + 'Customize'),
+        showAdvanced && h('div', { className: 'border border-zinc-800 px-3 py-2.5 flex flex-col gap-2.5' },
           h('div', { className: 'grid grid-cols-3 gap-2' },
             h('label', { className: 'flex flex-col gap-0.5' },
               h('span', { className: subLabelCls }, 'stop · min'),
@@ -365,25 +392,6 @@ export function SpawnSandboxModal({
             'archived → ',
             autoDeleteDay > 0 ? `${autoDeleteDay}d → ` : 'manual delete → ',
             'deleted',
-          ),
-          // Ephemeral is a one-click preset, not the subject of the card — keep it a
-          // clearly-secondary shortcut at the bottom, separated by a hairline.
-          h('label', {
-            className: 'flex items-center gap-2 text-[12px] cursor-pointer border-t border-zinc-900 -mx-3 px-3 pt-2 mt-0.5 hover:bg-zinc-950/60',
-          },
-            h('input', {
-              type: 'checkbox',
-              checked: ephemeral,
-              onChange: (e: any) => {
-                if (e.target.checked) { setAutoStopMin(15); setAutoArchiveDay(7); setAutoDeleteDay(30); }
-                else                  { setAutoStopMin(0);  setAutoArchiveDay(7); setAutoDeleteDay(0); }
-              },
-              className: 'accent-amber-500',
-            }),
-            h('span', { className: 'flex-1' },
-              h('span', { className: 'text-zinc-300' }, 'ephemeral preset'),
-              h('span', { className: 'text-zinc-600' }, ' — auto-stop 15m, auto-delete 30d'),
-            ),
           ),
         ),
       ),
