@@ -56,7 +56,7 @@ export interface SpawnSandboxModalProps {
 // Right-side drawer (standardised with the dashboard's <Drawer>) — the create
 // surface across the app is a slide-in panel, not a centered modal. Uses the
 // global .drawer-* classes; slides in on mount, out on close (Esc/backdrop/×).
-function Modal({ title, subtitle, onClose, children, footer, wide }: any) {
+function Modal({ title, subtitle, onClose, children, footer, wide, panel }: any) {
   const [shown, setShown] = useState(false);
   const closing = React.useRef(false);
   useEffect(() => { const id = requestAnimationFrame(() => setShown(true)); return () => cancelAnimationFrame(id); }, []);
@@ -77,7 +77,7 @@ function Modal({ title, subtitle, onClose, children, footer, wide }: any) {
     h('div', { className: `drawer-backdrop ${shown ? 'drawer-in' : ''}`, onClick: close }),
     h('div', {
       className: `drawer-panel ${shown ? 'drawer-in' : ''}`,
-      style: { maxWidth: wide ? '560px' : '440px' },
+      style: { maxWidth: panel ? 'min(1000px, 94vw)' : wide ? '560px' : '440px' },
       role: 'dialog', 'aria-modal': 'true',
     },
       h('div', { className: 'drawer-head' },
@@ -87,7 +87,9 @@ function Modal({ title, subtitle, onClose, children, footer, wide }: any) {
         ),
         h('button', { onClick: close, className: 'btn-ghost text-[18px]', 'aria-label': 'close' }, '×'),
       ),
-      h('div', { className: 'drawer-body' }, children),
+      // `panel` = flush two-pane body (no padding) so the config column + the
+      // env/metadata pane fill the width; otherwise the normal padded body.
+      h('div', { className: panel ? 'drawer-body-flush' : 'drawer-body' }, children),
       footer && h('div', { className: 'drawer-foot' }, footer),
     ),
   );
@@ -126,7 +128,7 @@ export function SpawnSandboxModal({
   const [volIds, setVolIds] = useState<string[]>([]);
   const [envRaw,      setEnvRaw]      = useState('');
   const [metadataRaw, setMetadataRaw] = useState('');
-  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [rightTab, setRightTab] = useState<'env' | 'metadata'>('env');   // right-pane tab
   // Env vars edit as a key/value table by default (raw JSON stays one click away
   // for paste-in). envPairs is the source of truth in table mode; envRaw in raw
   // mode. We sync one into the other only on toggle so neither view loses input.
@@ -260,7 +262,7 @@ export function SpawnSandboxModal({
     title: 'New sandbox',
     subtitle: 'Typically ready in about a second.',
     onClose: () => !busy && onClose?.(),
-    wide: true,
+    panel: true,
     footer: h(React.Fragment, null,
       h('button', {
         type: 'button',
@@ -276,7 +278,9 @@ export function SpawnSandboxModal({
       }, busy ? 'creating…' : 'Create sandbox'),
     ),
   },
-    h('div', { className: 'flex flex-col gap-4' },
+    // LEFT pane — the core config (Name · Template · Lifecycle · Resources ·
+    // Region · Volumes). Scrolls independently; on mobile it's the whole panel.
+    h('div', { className: 'w-full md:w-[400px] md:shrink-0 md:border-r border-zinc-900 overflow-y-auto p-5 flex flex-col gap-4' },
 
       // Error banner — pinned at the top so a spawn failure (e.g. the usage-limit
       // 402) is visible immediately, not hidden below the fold past the form.
@@ -460,62 +464,69 @@ export function SpawnSandboxModal({
         ),
       ),
 
-      // ── 6. Advanced ──────────────────────────────────────────────────────
-      h('div', { className: 'flex flex-col gap-1' },
-        h('button', {
-          type: 'button',
-          onClick: () => setAdvancedOpen(o => !o),
-          className: 'text-[11px] uppercase tracking-wider text-zinc-500 hover:text-zinc-300 self-start flex items-center gap-1',
-        }, advancedOpen ? '▾' : '▸', ' Advanced (env vars · metadata)'),
-        advancedOpen && h('div', { className: 'flex flex-col gap-3 mt-1' },
-          h('div', { className: 'flex flex-col gap-1.5' },
-            h('div', { className: 'flex items-center justify-between' },
-              h('span', { className: 'text-[10px] text-zinc-500' }, 'Env vars'),
-              h('button', {
-                type: 'button', onClick: switchEnvMode,
-                className: 'text-[10px] text-zinc-600 hover:text-zinc-300',
-              }, envMode === 'table' ? 'edit as JSON' : 'edit as table'),
-            ),
-            envMode === 'table'
-              ? h('div', { className: 'flex flex-col gap-1.5' },
-                  envPairs.map((p, i) => h('div', { key: i, className: 'flex items-center gap-1.5' },
-                    h('input', {
-                      value: p.key, onChange: (e: any) => updatePair(i, 'key', e.target.value),
-                      placeholder: 'KEY', spellCheck: false, autoComplete: 'off', autoCapitalize: 'off',
-                      className: inputCls + ' font-mono flex-1',
-                    }),
-                    h('input', {
-                      value: p.value, onChange: (e: any) => updatePair(i, 'value', e.target.value),
-                      placeholder: 'value', spellCheck: false, autoComplete: 'off',
-                      className: inputCls + ' font-mono flex-1',
-                    }),
+    ),
+
+    // RIGHT pane — Env variables / Metadata as tabs (desktop). The core config
+    // on the left is enough on mobile, so this pane is hidden below md.
+    h('div', { className: 'hidden md:flex flex-1 min-w-0 flex-col' },
+      h('div', { className: 'h-9 flex items-stretch border-b border-zinc-900 shrink-0 px-1' },
+        [['env', 'Env variables'], ['metadata', 'Metadata']].map(([id, label]: any) => h('button', {
+          key: id, type: 'button', onClick: () => setRightTab(id),
+          className: 'px-3 flex items-center text-[10.5px] uppercase tracking-[0.16em] transition-colors ' +
+            (rightTab === id ? 'text-zinc-100' : 'text-zinc-500 hover:text-zinc-300'),
+          style: rightTab === id ? { boxShadow: 'inset 0 -1px 0 currentColor' } : undefined,
+        }, label)),
+      ),
+      h('div', { className: 'flex-1 overflow-y-auto p-5' },
+        rightTab === 'env'
+          ? h('div', { className: 'flex flex-col gap-2' },
+              h('div', { className: 'flex items-center justify-between' },
+                h('span', { className: labelCls }, 'Env variables'),
+                h('button', {
+                  type: 'button', onClick: switchEnvMode,
+                  className: 'text-[10px] text-zinc-600 hover:text-zinc-300',
+                }, envMode === 'table' ? 'edit as JSON' : 'edit as table'),
+              ),
+              envMode === 'table'
+                ? h('div', { className: 'flex flex-col gap-1.5' },
+                    envPairs.map((p, i) => h('div', { key: i, className: 'flex items-center gap-1.5' },
+                      h('input', {
+                        value: p.key, onChange: (e: any) => updatePair(i, 'key', e.target.value),
+                        placeholder: 'KEY', spellCheck: false, autoComplete: 'off', autoCapitalize: 'off',
+                        className: inputCls + ' font-mono flex-1',
+                      }),
+                      h('input', {
+                        value: p.value, onChange: (e: any) => updatePair(i, 'value', e.target.value),
+                        placeholder: 'value', spellCheck: false, autoComplete: 'off',
+                        className: inputCls + ' font-mono flex-1',
+                      }),
+                      h('button', {
+                        type: 'button', onClick: () => removePair(i),
+                        className: 'btn-ghost text-zinc-600 hover:text-zinc-300 px-1.5 text-[15px] leading-none shrink-0',
+                        'aria-label': 'remove variable', title: 'remove',
+                      }, '×'),
+                    )),
                     h('button', {
-                      type: 'button', onClick: () => removePair(i),
-                      className: 'btn-ghost text-zinc-600 hover:text-zinc-300 px-1.5 text-[15px] leading-none shrink-0',
-                      'aria-label': 'remove variable', title: 'remove',
-                    }, '×'),
-                  )),
-                  h('button', {
-                    type: 'button', onClick: addPair,
-                    className: 'text-[11px] text-zinc-500 hover:text-zinc-300 self-start',
-                  }, '+ add variable'),
-                )
-              : h('textarea', {
-                  value: envRaw, onChange: (e: any) => setEnvRaw(e.target.value),
-                  placeholder: '{"OPENAI_API_KEY": "sk-…"}',
-                  rows: 3, className: inputCls + ' font-mono',
-                }),
-          ),
-          h('label', { className: 'flex flex-col gap-1' },
-            h('span', { className: 'text-[10px] text-zinc-500' }, 'Metadata · JSON'),
-            h('textarea', {
-              value: metadataRaw, onChange: (e: any) => setMetadataRaw(e.target.value),
-              placeholder: '{"runId": "…"}',
-              rows: 2,
-              className: inputCls + ' font-mono',
-            }),
-          ),
-        ),
+                      type: 'button', onClick: addPair,
+                      className: 'text-[11px] text-zinc-500 hover:text-zinc-300 self-start',
+                    }, '+ add variable'),
+                    h('span', { className: hintCls }, 'Injected into the sandbox environment at boot.'),
+                  )
+                : h('textarea', {
+                    value: envRaw, onChange: (e: any) => setEnvRaw(e.target.value),
+                    placeholder: '{"OPENAI_API_KEY": "sk-…"}',
+                    rows: 14, className: inputCls + ' font-mono',
+                  }),
+            )
+          : h('div', { className: 'flex flex-col gap-1.5' },
+              h('span', { className: labelCls }, 'Metadata · JSON'),
+              h('textarea', {
+                value: metadataRaw, onChange: (e: any) => setMetadataRaw(e.target.value),
+                placeholder: '{"runId": "…"}',
+                rows: 14, className: inputCls + ' font-mono',
+              }),
+              h('span', { className: hintCls }, 'Arbitrary JSON stored on the sandbox — returned by the API and shown in its detail panel.'),
+            ),
       ),
     ),
   );
