@@ -321,9 +321,7 @@ export function SpawnSandboxModal({
           ready.length === 0
             ? h('option', { value: '' }, templatesLoaded ? 'no templates in this organization' : 'loading templates…')
             : ready.map(t => h('option', { key: t.id, value: t.name },
-                t.name +
-                (t.orgId ? ' (org)' : ' (global)') +
-                (t.region ? ' · ' + t.region : ''),
+                t.name + (t.region ? ' · ' + t.region : ''),
               )),
         ),
         (templatesLoaded && ready.length === 0) && h('span', { className: hintCls + ' text-amber-500/80' },
