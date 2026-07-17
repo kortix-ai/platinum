@@ -4,13 +4,17 @@ title: TypeScript SDK
 description: Install, client reference, and typed errors for @platinum-dev/sdk.
 ---
 
+`@platinum-dev/sdk` is the TypeScript client for the Platinum API. Start with the [quickstart](../quickstart.md) — this page is the reference.
+
+## Install
+
 ```bash
 npm install @platinum-dev/sdk
 ```
 
-ESM-first; CJS `require()` works via a bundled `dist/index.cjs`. Node ≥ 18 or Bun. Server-side only — never ship an API key to a browser. New here? Start with the [quickstart](../quickstart.md); this page is the reference.
+Node ≥ 18 or Bun. Server-side only — never ship an API key to a browser. ESM-first, with CJS `require()` via the bundled `dist/index.cjs`.
 
-## Client
+## Create a client
 
 ```ts
 import { Platinum } from "@platinum-dev/sdk";
@@ -28,13 +32,13 @@ const client = new Platinum({
 | `timeoutMs` | — | `60000` | Per-request timeout; long calls (create-wait, `files.watch`) override per call |
 | `fetch` | — | global fetch | Transport override (tests) |
 
-The SDK **never auto-retries** — a 429 or a failed create surfaces immediately, never silently retried.
+The SDK **never auto-retries** — a 429 or a failed create surfaces immediately.
 
-> **Warning:** with no `url` and no `PT_API_URL`, the client silently targets `http://127.0.0.1:3000`. Set the URL explicitly outside local dev.
+With no `url` and no `PT_API_URL`, the client silently targets `http://127.0.0.1:3000`. Set the URL explicitly outside local dev.
 
-## Examples
+## Create a sandbox and run a command
 
-Create → exec — `waitForRunning: true` makes the server hold the POST until `state=running`, so no client polling:
+`waitForRunning: true` holds the POST server-side until `state=running` — no client polling:
 
 ```ts
 const sbx = await client.sandboxes.create(
@@ -50,7 +54,9 @@ await sbx.runCode("print(2+2)", { lang: "python" });
 await sbx.delete();
 ```
 
-Files — read/write anywhere in the guest, watch for changes:
+## Work with files
+
+Read and write anywhere in the guest, watch for changes:
 
 ```ts
 await sbx.files.write("/app/config.json", JSON.stringify({ debug: true }));
@@ -62,7 +68,9 @@ for await (const ev of sbx.files.watch("/app", { maxSeconds: 60 })) {
 }
 ```
 
-Expose a port — inline at create (URL in the same round-trip) or later:
+## Expose a port
+
+Inline at create (URL in the same round-trip) or later:
 
 ```ts
 const sbx = await client.sandboxes.create(
@@ -81,7 +89,7 @@ await sbx.unexpose(3000);
 
 | Method | Description |
 |---|---|
-| `create(spec, { waitForRunning?, waitTimeoutMs? })` | Create → `Sandbox` handle. `spec.template` (name/id) or `spec.image` (inline [builder](../declarative-builder.md)); inline `expose` (max 8); default wait 60 s — raise `waitTimeoutMs` for first-time inline builds |
+| `create(spec, { waitForRunning?, waitTimeoutMs? })` | Create → `Sandbox` handle; spec fields and wait rules below |
 | `get(id)` | Full `SandboxState` row |
 | `connect(id)` | Hydrated `Sandbox` handle for an existing sandbox (404 → `NotFoundError`) |
 | `list({ limit?, offset?, state? })` | Paginated `{ rows, total, has_more }` (server caps `limit` at 200) |
@@ -91,7 +99,7 @@ await sbx.unexpose(3000);
 
 #### sandboxes.create
 
-`sandboxes.create(spec, opts?)`. `spec.template` (a name or `tpl_…`) **or** `spec.image` (an inline [builder](../declarative-builder.md)) — mutually exclusive. `opts` is `{ waitForRunning?, waitTimeoutMs? }`: hold the POST until `state=running` (default wait 60 s; raise `waitTimeoutMs` for first-time inline builds, which the server holds up to 300 s).
+Pass `spec.template` (a name or `tpl_…`) or `spec.image` (an inline [builder](../declarative-builder.md)) — never both. `waitForRunning: true` holds the POST until `state=running`, up to `waitTimeoutMs` (default 60 s). First-time inline builds take longer — raise the wait; the server holds up to 300 s.
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
@@ -194,7 +202,7 @@ See [snapshots](../snapshots.md).
 
 ### Execution
 
-See [exec](../exec.md). Results are `ExecResult` — `stdout` / `stderr` (always strings), `exit_code`, `.check()` throws on non-zero exit. Output is buffered, not streamed.
+See [exec](../exec.md). Results are `ExecResult` — `stdout` / `stderr` (always strings), `exit_code`; `.check()` throws on non-zero exit. Output is buffered, not streamed.
 
 | Method | Description |
 |---|---|
@@ -217,7 +225,7 @@ See [filesystem](../filesystem.md).
 | `files.replace(path, find, replace, { glob? })` | In-place regex find/replace across files |
 | `files.watch(path, { intervalMs?, maxSeconds? })` | Async iterator of `ready` / `change` / `heartbeat` events; ends after `maxSeconds` (default 300) |
 
-> **Warning:** keep `files.write` bodies under 16 MiB — larger writes fail through the vsock path. For bulk data, attach a [volume](../volumes.md) or fetch inside the guest with `exec`.
+Keep `files.write` bodies under 16 MiB — larger writes fail through the vsock path. For bulk data, attach a [volume](../volumes.md) or fetch inside the guest with `exec`.
 
 ### Networking
 
@@ -239,7 +247,7 @@ See [networking](../networking.md).
 | `metrics()` | Allocated resources + live cpu/mem/disk (live values `null` until the first heartbeat sample) |
 | `usage({ sinceMs? })` | Cumulative billed usage + live utilisation |
 
-## Errors
+## Handle errors
 
 Everything the SDK throws extends `PlatinumError` (`.status`, `.body`, `.code` — the API's machine-readable code, also folded into the message).
 
@@ -266,7 +274,7 @@ catch (e) {
 }
 ```
 
-## Generated API types
+## Use the generated types
 
 Exact request/response shapes off the OpenAPI spec, for anything `client.request()` touches:
 

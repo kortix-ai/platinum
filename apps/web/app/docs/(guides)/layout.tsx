@@ -4,7 +4,6 @@
 // and a showroom finish (see docs.css).
 import { DocsLayout } from 'fumadocs-ui/layouts/docs';
 import { RootProvider } from 'fumadocs-ui/provider/next';
-import { Banner } from 'fumadocs-ui/components/banner';
 import { ThemeSwitch } from 'fumadocs-ui/layouts/shared/slots/theme-switch';
 import { IBM_Plex_Sans } from 'next/font/google';
 import { source } from '@/lib/source';
@@ -22,10 +21,6 @@ export default function Layout({ children }: { children: ReactNode }) {
   return (
     <div className={`${plex.variable} pt-docs-root`}>
       <RootProvider>
-        <Banner id="pt-beta" variant="normal" className="pt-banner">
-          These docs are verified against the running system.{' '}
-          <a href="/docs/api">Try any endpoint live →</a>
-        </Banner>
         <DocsLayout
           tree={source.pageTree}
           nav={{

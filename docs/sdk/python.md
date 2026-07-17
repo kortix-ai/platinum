@@ -4,18 +4,17 @@ title: Python SDK
 description: Install, sync and async clients, the full snake_case method reference, and typed errors for platinum-sdk.
 ---
 
+`platinum-sdk` is the typed Python client for Platinum, sync and async.
+
 ## Install
 
 ```bash
 pip install platinum-sdk
 ```
 
-> **Warning:** `pip install platinum` (without `-sdk`) installs an unrelated
-> third-party PyPI package. The distribution is `platinum-sdk`.
-
 Python ≥ 3.9, fully typed (PEP 561), one dependency (`httpx`). Server-side use only — never ship an API key into client-side code.
 
-## Client
+## Create a client
 
 ```python
 from platinum import Platinum
@@ -33,14 +32,13 @@ with Platinum() as client:
 | `timeout` | — | `60.0` | Per-request seconds; waits and file I/O override per call |
 | `transport` | — | — | `httpx` transport injection (e.g. `httpx.MockTransport` in tests) |
 
-The SDK never auto-retries — a 429 or a failed create is surfaced to the caller. Back off yourself using `RateLimitError.retry_after_seconds`.
+The SDK never auto-retries — 429s and failed creates surface to the caller. Back off with `RateLimitError.retry_after_seconds`.
 
-> **Warning:** with no `api_url` and no `PT_API_URL`, the client silently
-> targets `http://127.0.0.1:3000`. Set the URL explicitly outside dev.
+Without `api_url` or `PT_API_URL`, the client silently targets `http://127.0.0.1:3000`. Set the URL explicitly outside dev.
 
-### Async client
+### Go async
 
-`AsyncPlatinum` mirrors the sync surface 1:1 over `httpx.AsyncClient` — same method names and kwargs, awaited:
+`AsyncPlatinum` mirrors the sync surface 1:1 over `httpx.AsyncClient` — same methods and kwargs, awaited:
 
 ```python
 from platinum import AsyncPlatinum
@@ -55,7 +53,7 @@ async with AsyncPlatinum() as client:
         print(row["id"])
 ```
 
-One naming difference: `Template.build(client, …)` takes the sync client; async callers use `await client.templates.build(tpl, name, …)` instead. Close a standalone instance with `await client.aclose()`.
+One naming difference: `Template.build(client, …)` takes the sync client — async callers use `await client.templates.build(tpl, name, …)`. Close a standalone instance with `await client.aclose()`.
 
 ## Create → exec → expose → delete
 
@@ -103,11 +101,13 @@ sbx.delete()
 
 #### sandboxes.create
 
-Full create kwargs: `template` **or** `image` (a `Template` builder — mutually exclusive), `type`, `region`, `name`, `cpu`, `ram_mb`, `disk_gb`, `gpus`, `env`, `env_vars`, `volume_ids`, `ssh_keys`, `language`, `auto_stop_minutes`, `auto_archive_days`, `auto_delete_days`, `metadata`, `expose`, plus `wait_for_running` / `wait_timeout_ms` (passing `wait_timeout_ms` alone implies the wait). Types, defaults, and validation ranges match the [TypeScript reference](typescript.md#sandboxescreate) field-for-field. Raising `wait_timeout_ms` only widens the client HTTP timeout — the server caps the running-wait at 60 s and holds inline-image builds up to 300 s; builds beyond that fail with 502.
+Kwargs: `template` **or** `image` (a `Template` builder — mutually exclusive), `type`, `region`, `name`, `cpu`, `ram_mb`, `disk_gb`, `gpus`, `env`, `env_vars`, `volume_ids`, `ssh_keys`, `language`, `auto_stop_minutes`, `auto_archive_days`, `auto_delete_days`, `metadata`, `expose`, `wait_for_running`, `wait_timeout_ms`. Passing `wait_timeout_ms` alone implies the wait. Types, defaults, and validation ranges match the [TypeScript reference](typescript.md#sandboxescreate) field-for-field.
+
+Raising `wait_timeout_ms` only widens the client HTTP timeout. The server caps the running-wait at 60 s and holds inline-image builds up to 300 s — longer builds fail with 502.
 
 ### Sandbox handle (`sbx`)
 
-Attributes: `id`, `name`, `host_id`, `warm` (reserved — the current API never sets it, so it is always `False`; warm-pool claims surface as `via: "restore"` in the raw create response), `exposed` (ports exposed at create time).
+Attributes: `id`, `name`, `host_id`, `exposed` (ports exposed at create time), `warm`. `warm` is reserved and always `False` — the current API never sets it. Warm-pool claims surface as `via: "restore"` in the raw create response.
 
 **Lifecycle** — see [sandboxes](../sandboxes.md), [snapshots](../snapshots.md):
 
@@ -135,7 +135,7 @@ Attributes: `id`, `name`, `host_id`, `warm` (reserved — the current API never 
 |---|---|
 | `exec(cmd, timeout_ms=30_000)` | argv list (direct execve) or plain string (wrapped in `sh -c`) → `ExecResult` |
 | `sh(script, timeout_ms=30_000)` | Sugar for `exec(["sh", "-c", script])` |
-| `run_code(code, lang=None, timeout_ms=30_000)` | `lang`: `python` \| `bash` \| `node` \| `sh`; defaults to the create-time `language` (server default: python); source ≤ 1 MiB |
+| `run_code(code, lang=None, timeout_ms=30_000)` | `lang`: `python` \| `bash` \| `node` \| `sh` — defaults to the create-time `language` (server default: python). Source ≤ 1 MiB |
 
 **Files** (`sbx.files`) — see [filesystem](../filesystem.md):
 
@@ -159,7 +159,7 @@ for ev in sbx.files.watch("/workspace", max_seconds=60):
 
 | Method | Notes |
 |---|---|
-| `expose(port, public=None, ttl_seconds=None)` | Returns `{url, …}`; default is a private HMAC-token URL, `public=True` skips the token |
+| `expose(port, public=None, ttl_seconds=None)` | Returns `{url, …}`. Default is a private HMAC-token URL — `public=True` skips the token |
 | `unexpose(port)` | Tear the port down |
 | `exposed_url(port)` | URL of a create-time exposed port, else `None` |
 | `revoke_expose_token(token, reason=None)` | Kill one leaked preview token; the port stays up |
@@ -175,7 +175,7 @@ for ev in sbx.files.watch("/workspace", max_seconds=60):
 
 ### Templates and `Template` builder
 
-`client.templates.list()` · `get(id)` · `delete(id)` manage built templates ([templates](../templates.md)). `Template` builds custom images ([declarative builder](../declarative-builder.md)):
+`client.templates.list()` · `get(id)` · `delete(id)` manage built templates ([templates](../templates.md)); `Template` builds custom images ([declarative builder](../declarative-builder.md)):
 
 ```python
 from platinum import Platinum, Template
@@ -190,7 +190,9 @@ sbx = client.sandboxes.create(image=image, wait_for_running=True, wait_timeout_m
 result = image.build(client, name="my-agent")
 ```
 
-Base factories: `from_image(ref)`, `from_python_image`, `from_node_image`, `from_bun_image`, `from_ubuntu_image`, `from_debian_image`, `from_alpine_image`. Chain ops: `env(key, value)` · `workdir(path)` · `user(user)` · `run_cmd(cmd)` · `pip_install(pkgs)` · `npm_install(pkgs)` · `apt_install(pkgs)` · `copy(src, dst, mode=None)` (inline, ≤ 256 KiB) · `entrypoint(cmd)` · `ready_cmd(cmd)`. `build(client, name, version="1.0.0", wait_ms=300_000)` polls until the build leaves `building` (`wait_ms=0` fires and forgets; an expired wait raises `PlatinumTimeoutError` while the build continues server-side).
+Base factories: `from_image(ref)`, `from_python_image`, `from_node_image`, `from_bun_image`, `from_ubuntu_image`, `from_debian_image`, `from_alpine_image`. Chain ops: `env(key, value)` · `workdir(path)` · `user(user)` · `run_cmd(cmd)` · `pip_install(pkgs)` · `npm_install(pkgs)` · `apt_install(pkgs)` · `copy(src, dst, mode=None)` (inline, ≤ 256 KiB) · `entrypoint(cmd)` · `ready_cmd(cmd)`.
+
+`build(client, name, version="1.0.0", wait_ms=300_000)` polls until the build leaves `building`. `wait_ms=0` fires and forgets. An expired wait raises `PlatinumTimeoutError` while the build continues server-side.
 
 ### Webhooks and volumes
 
@@ -211,9 +213,9 @@ Dataclass returned by `exec` / `sh` / `run_code`:
 | `duration_ms`, `lang` | `run_code` only |
 | `.check()` | Raises `PlatinumError` (`code="exec_nonzero_exit"`) when `exit_code != 0` |
 
-## Errors
+## Handle errors
 
-Everything raised extends `PlatinumError` — `.status`, `.body`, and `.code` (the API's machine-readable error code, also folded into `str(err)`):
+Everything raised extends `PlatinumError` — `.status`, `.body`, and `.code` (the API's machine-readable code, also folded into `str(err)`):
 
 | Class | Status | Trigger |
 |---|---|---|
@@ -244,9 +246,9 @@ except RateLimitError as e:
 
 ## Limits
 
-- `files.write` bodies must stay ≤ 16 MiB — larger writes fail through the vsock path.
+- Keep `files.write` bodies ≤ 16 MiB — larger writes fail through the vsock path.
 - `exec` / `run_code` are buffered, not streaming — output arrives after the command exits.
 - Background processes are reaped when their `exec` call returns. To leave a server running, daemonize it: `setsid sh -c '<server>' >/dev/null 2>&1 < /dev/null &`.
-- Not wrapped by the SDK: [API-key management](../api-keys.md), audit queries, and billing — call them via `client.request()` against the [API reference](/docs/api). The interactive [terminal](../terminal.md) is a WebSocket — connect to it directly.
+- Not wrapped by the SDK: [API-key management](../api-keys.md), audit queries, and billing — call them via `client.request()` against the [API reference](/docs/api). The interactive [terminal](../terminal.md) is a WebSocket — connect directly.
 
 Same surface in TypeScript: [TypeScript SDK](typescript.md).

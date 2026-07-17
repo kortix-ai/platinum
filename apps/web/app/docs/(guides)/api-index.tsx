@@ -46,12 +46,10 @@ export function ApiIndex() {
     <main className="pt-index">
       <header className="pt-index-hero">
         <div className="pt-index-eyebrow">API Reference</div>
-        <h1 className="pt-index-title">
-          Every endpoint. <span className="pt-metal-text">Live.</span>
-        </h1>
+        <h1 className="pt-index-title">API reference</h1>
         <p className="pt-index-lede">
-          Generated from the running control plane&apos;s spec — if it&apos;s listed here, it
-          exists. Open any operation and send a real request from the playground.
+          Every endpoint of the Platinum REST API, generated from the OpenAPI spec. Open any
+          operation and send a real request from the playground.
         </p>
       </header>
 

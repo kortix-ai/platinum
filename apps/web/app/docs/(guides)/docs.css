@@ -409,14 +409,6 @@
 }
 .pt-action-pop a:hover { background: color-mix(in oklab, var(--pt-accent) 8%, var(--color-fd-popover)); }
 
-/* ── banner ── */
-.pt-banner {
-  background: color-mix(in oklab, var(--pt-accent) 10%, var(--color-fd-background));
-  border-bottom: 1px solid var(--color-fd-border);
-  font-size: 0.8rem;
-}
-.pt-banner a { color: var(--pt-accent); text-decoration: none; font-weight: 600; }
-
 /* ── Ask-AI ── */
 .pt-ai-fab {
   position: fixed;

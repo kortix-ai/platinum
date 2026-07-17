@@ -1,50 +1,29 @@
 # Platinum docs
 
-Hardware-isolated sandboxes for AI agents — one microVM per sandbox. **14 ms warm-start, 4 ms exec roundtrip.**
+Hardware-isolated sandboxes for AI agents — one microVM per sandbox.
 
-## Start here
+This directory is the source of truth for the public docs site (`apps/web` syncs it into
+`content/docs/` at build; `apps/web/docs-site-exclude.txt` lists the internal files that
+never publish — this README included). Sidebar order lives in `meta.json`.
 
-- **[Quickstart](quickstart.md)** — first sandbox in 60 seconds (curl, TS SDK, Python SDK)
-- **[Authentication](auth.md)** — API keys, orgs, fail-closed rules
+## Published pages
 
-## Sandboxes
+- **[Quickstart](quickstart.md)** — product intro + first sandbox
+- **Sandboxes** — [sandboxes](sandboxes.md) · [templates](templates.md) · [declarative-builder](declarative-builder.md) · [snapshots](snapshots.md) · [regions](regions.md) · [networking](networking.md)
+- **Work inside** — [exec](exec.md) · [filesystem](filesystem.md) · [terminal](terminal.md)
+- **Platform** — [volumes](volumes.md) · [webhooks](webhooks.md) · [billing](billing.md) · [audit](audit.md) · [api-keys](api-keys.md)
+- **Clients** — [sdk/typescript](sdk/typescript.md) · [sdk/python](sdk/python.md) · [cli](cli.md) · [agents](agents.md)
+- **API reference** — generated at `/docs/api` from the live [OpenAPI spec](https://api.platinum.dev/openapi.json)
 
-- **[Lifecycle](sandboxes.md)** — `create` · `list` · `get` · `delete` · `type` (persistent/ephemeral) · `auto_stop_minutes` · `auto_archive_days`
-- **[Exec & files](exec-files.md)** — `exec` · `run-code` · `sessions` · `files` (read · write · watch · find · grep · replace)
-- **[Networking](networking.md)** — exposed ports · HMAC preview URLs · per-sandbox egress firewall
-- **[Persistence](persistence.md)** — `pause`/`resume` · `fork` · `snapshot`/`clone` · `archive` (S3) · `restore-from-backup`
-- **[Git ops](git.md)** — `clone` · `add` · `commit` · `push` · `pull` · `checkout` · status · log
+## Internal (excluded from the site)
 
-## Templates & images
-
-- **[Templates](templates.md)** — build from Docker image · declarative `Template().pipInstall().build()` SDK · `ready_cmd`
-
-## Integrations
-
-- **[Agents](agents.md)** — MCP server (Claude / Cursor / Windsurf) · `llms.txt` · agent skill
-- **[Webhooks](webhooks.md)** — HMAC-SHA-256 signed lifecycle events
-- **[SDKs](sdks.md)** — TypeScript · Python · `pt` CLI
+`FEATURES.md`, `LIMITATIONS.md`, `POSITIONING.md`, `PERFORMANCE-PLAN.md`, `git.md`,
+`host-disk-layout.md`, `observability-rollout.md`, `prod-*.md`, `rename-to-pt.md`,
+`SCALEWAY-INTEGRATION.md`, `stateful-fork-snapshots.md`, this README.
 
 ## Self-host & operate
 
 - **[Deploy](https://github.com/kortix-ai/platinum/blob/main/DEPLOY.md)** — bare-metal setup, split-box topology, mTLS, Caddy
 - **[Security model](https://github.com/kortix-ai/platinum/blob/main/SECURITY.md)** — threat model + defence-in-depth posture
-- **[Limitations](LIMITATIONS.md)** — known constraints (pool exhaustion, cross-CPU snapshots, …)
-
-## API reference
-
-The canonical reference is the generated **[OpenAPI 3.1 spec](https://api.platinum.dev/openapi.json)** — 51 endpoints. Useful subset:
-
-| Surface | Path |
-|---|---|
-| Lifecycle | `POST /v1/sandboxes` · `GET /v1/sandboxes` · `GET\|DELETE /v1/sandboxes/:id` |
-| Run code | `POST /v1/sandboxes/:id/exec` · `POST /v1/sandboxes/:id/run-code` |
-| Files | `GET\|PUT\|DELETE /v1/sandboxes/:id/files?path=` · `GET /v1/sandboxes/:id/files/watch` |
-| Sessions | `POST /v1/sandboxes/:id/sessions` · `POST /:id/sessions/:sid/exec` |
-| Network | `POST /v1/sandboxes/:id/expose` · `POST /v1/sandboxes/:id/egress-policy` |
-| Persistence | `POST /:id/{pause,resume,fork,archive,backup,restore-from-backup,migrate}` |
-| Templates | `POST /v1/templates/from-image` · `POST /v1/templates/from-spec` |
-| Webhooks | `GET\|POST\|DELETE /v1/webhooks` |
-| Billing | `GET /v1/billing/usage` |
 
 For LLM/agent context: **[GET /llms.txt](https://api.platinum.dev/llms.txt)** — single-file API summary tuned for LLM ingestion.
