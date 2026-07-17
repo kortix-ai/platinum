@@ -99,7 +99,7 @@ Publishing a template from a sandbox that had keys injected? Snapshot with `clea
 | `1000` | shell exited |
 | `1008` | sandbox belongs to another org |
 | `1011` | unknown sandbox, not running, or upstream error — the reason string says which |
-| `1012` | control plane restarting (deploy) — reconnect immediately |
+| `1012` | the API is restarting — reconnect immediately |
 
 ## See also
 

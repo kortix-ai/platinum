@@ -1,7 +1,7 @@
 ---
 icon: Map
 title: Regions
-description: Where your sandbox's host runs — list available regions and pick one at create.
+description: Where your sandbox runs — list available regions and pick one at create.
 ---
 
 A region decides where your sandbox runs. Each region (e.g. `eu-west`) pools one or more datacenters.

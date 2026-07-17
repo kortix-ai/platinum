@@ -160,7 +160,7 @@ The [sandbox detail view](https://platinum.dev/dashboard#sandboxes) has a **Port
 | `ttl_seconds` | `1..31536000`, default `86400` (1 day); `0` is rejected `400` |
 | Request to an unexposed port | `404` |
 | Revoke `reason` | Optional, max 200 chars |
-| Auto-resume wait | Up to 30 s (`AUTO_RESUME_MS`) |
+| Auto-resume wait | Up to 30 s |
 | Revocation takes effect | Usually instant, worst case ~30 s |
 | Egress apply | Synchronous, up to 5 s; else `504 apply timed out` / `500 apply failed` |
 

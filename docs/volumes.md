@@ -34,10 +34,9 @@ curl -sS -X POST "$PT_API_URL/v1/volumes" -H "Authorization: Bearer $PT_TOKEN" \
 |---|---|---|---|
 | `size_gb` | int 1–500 | `1` | Fixed after create |
 | `mount_path` | string | `/mnt/data` | Where the guest mounts it |
-| `sandbox_id` | string | — | Pin to that sandbox's host, and auto-attach if it's running |
-| `host_id` | string | — | Pin to a host directly |
+| `sandbox_id` | string | — | Place the volume with that sandbox, and auto-attach if it's running |
 
-Omit both pins and the scheduler picks a ready host.
+Omit `sandbox_id` and placement is chosen automatically.
 
 A new volume comes back `available`. Pass a `sandbox_id` for a running sandbox and it comes back `attached` — created and mounted in one call. If create fails, the volume is removed, so there is nothing to poll or clean up.
 
@@ -124,5 +123,5 @@ The [Volumes tab](https://platinum.dev/dashboard#volumes) lists volumes with liv
 | `404` | Volume or sandbox not in your org — or volumes disabled for the deployment |
 | `409` | Volume not `available`, sandbox not `running`, the two are on different hosts, or the volume is already attached |
 | `207` | Create succeeded but auto-attach failed — the volume is `available`, and `auto_attach` says why. Call `/attach` when ready |
-| `503` | No ready host to place the volume on |
+| `503` | No capacity to place the volume |
 | `504` | The volume operation didn't finish in time |

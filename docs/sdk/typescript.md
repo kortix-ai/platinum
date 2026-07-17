@@ -28,7 +28,7 @@ const client = new Platinum({
 | Option | Env fallback | Default | Meaning |
 |---|---|---|---|
 | `token` | `PT_TOKEN` | — (required) | API key (`pt_live_…`). Missing → `PlatinumError` code `missing_token` |
-| `url` / `apiUrl` | `PT_API_URL` | `http://127.0.0.1:3000` | Control-plane URL |
+| `url` / `apiUrl` | `PT_API_URL` | `http://127.0.0.1:3000` | API base URL |
 | `timeoutMs` | — | `60000` | Per-request timeout; long calls (create-wait, `files.watch`) override per call |
 | `fetch` | — | global fetch | Transport override (tests) |
 
@@ -157,7 +157,7 @@ Feature-gated server-side — routes 404 when the deployment has volumes disable
 
 | Method | Description |
 |---|---|
-| `create({ size_gb?, mount_path?, sandbox_id?, host_id? })` | Allocate; pass `sandbox_id` to pin to its host and auto-attach |
+| `create({ size_gb?, mount_path?, sandbox_id? })` | Allocate; pass `sandbox_id` to place the volume with that sandbox and auto-attach |
 | `list({ includeDeleted? })` / `get(id)` / `delete(id)` | Manage volumes |
 | `attach(id, sandboxId, { mountPath? })` | Hot-attach to a running sandbox on the same host |
 | `detach(id)` | Detach |
@@ -178,7 +178,7 @@ Lifecycle events POSTed to your endpoint, HMAC-signed (`x-pt-signature`). See [w
 
 | Method | Description |
 |---|---|
-| `client.regions.list()` | Regions with at least one ready host — see [regions](../regions.md) |
+| `client.regions.list()` | Regions that can place a sandbox right now — see [regions](../regions.md) |
 | `client.me()` | Identity + role of the current bearer |
 | `client.health.check()` | `{ status, ts }` |
 | `client.request(method, path, body?, opts?)` | Low-level escape hatch for any [API endpoint](/docs/api) — typed errors and timeouts apply |
@@ -189,7 +189,7 @@ Lifecycle events POSTed to your endpoint, HMAC-signed (`x-pt-signature`). See [w
 
 | Method | Description |
 |---|---|
-| `refresh()` | Re-fetch `SandboxState`; updates `hostId`/`name` on the handle |
+| `refresh()` | Re-fetch `SandboxState`; refreshes the handle's cached fields |
 | `waitRunning({ timeoutMs?, intervalMs? })` | Poll until `running` (default 30 s / 250 ms) |
 | `waitState(target, opts?)` | Poll until `target`; terminal state (`failed-*`, `deleted`) throws |
 | `stop({ waitForStopped?, waitTimeoutMs? })` | Stop the sandbox, keep its identity and disk; optional server-side wait |
@@ -246,7 +246,7 @@ See [networking](../networking.md).
 
 | Method | Description |
 |---|---|
-| `expose(port, { public?, ttlSeconds? })` | Publish through the edge proxy; private HMAC-token URL by default, `public: true` skips the token |
+| `expose(port, { public?, ttlSeconds? })` | Publish to a preview URL; private HMAC-token URL by default, `public: true` skips the token |
 | `unexpose(port)` | Tear down the exposure |
 | `exposedUrl(port)` | URL from the create-time inline `expose`, or `null` |
 | `revokeExposeToken(token, reason?)` | Kill one leaked preview token; the port stays up |
@@ -272,7 +272,7 @@ Everything the SDK throws extends `PlatinumError` (`.status`, `.body`, `.code` �
 | `NotFoundError` | 404 | Resource does not exist or was deleted |
 | `ConflictError` | 409 | Valid request, wrong state — branch on `.code` (e.g. `sandbox_not_running`, name taken) |
 | `RateLimitError` | 429 | Rate limited; `.retryAfterSeconds` when the server sent it — back off yourself, the SDK never retries |
-| `ServerError` | 5xx | API/data-plane failure; the request may or may not have taken effect |
+| `ServerError` | 5xx | Server-side failure; the request may or may not have taken effect |
 | `PlatinumTimeoutError` | 0 | Client-side timer or a wait helper (`waitRunning`, `Template.build`) hit its deadline |
 | `PlatinumConnectionError` | 0 | DNS/refused/TLS/socket failure; `.cause` carries the runtime error |
 

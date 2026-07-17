@@ -82,8 +82,8 @@ sbx.delete()
 | Method | HTTP | Returns |
 |---|---|---|
 | `me()` | `GET /v1/me` | Identity + role of the bearer token |
-| `health.check()` | `GET /health` | Control-plane health |
-| `regions.list()` | `GET /v1/regions` | Regions with ≥ 1 ready host ([regions](../regions.md)) |
+| `health.check()` | `GET /health` | API health |
+| `regions.list()` | `GET /v1/regions` | Regions that can place a sandbox right now ([regions](../regions.md)) |
 | `request(method, path, *, json=, query=, content=, raw=, timeout=)` | any | Escape hatch for unwrapped endpoints — parsed JSON, or `bytes` with `raw=True` |
 | `close()` | — | Close the HTTP client (also a context manager) |
 
@@ -107,7 +107,7 @@ Kwargs: `template` **or** `image` (a `Template` builder — mutually exclusive),
 
 ### Sandbox handle (`sbx`)
 
-Attributes: `id`, `name`, `host_id`, `exposed` (ports exposed at create time).
+Attributes: `id`, `name`, `exposed` (ports exposed at create time).
 
 **Lifecycle** — see [sandboxes](../sandboxes.md), [snapshots](../snapshots.md):
 
@@ -170,7 +170,7 @@ for ev in sbx.files.watch("/workspace", max_seconds=60):
 
 | Method | Notes |
 |---|---|
-| `metrics()` | Allocated resources + live cpu/mem/disk (live values `None` until the first heartbeat) |
+| `metrics()` | Allocated resources + live cpu/mem/disk (live values `None` until the first sample) |
 | `usage(since_ms=None)` | Cumulative billed usage + live utilisation |
 
 ### Templates and `Template` builder
@@ -199,7 +199,7 @@ Base factories: `from_image(ref)`, `from_python_image`, `from_node_image`, `from
 | Namespace | Methods |
 |---|---|
 | `client.webhooks` ([webhooks](../webhooks.md)) | `create(url, secret=None, events=None)` · `list` · `update(id, enabled=, url=, events=)` · `delete` · `test(id)` · `deliveries(id, status=, limit=, offset=)` · `retry_delivery(id, delivery_id)` |
-| `client.volumes` ([volumes](../volumes.md)) | `create(size_gb=, mount_path=, sandbox_id=, host_id=)` · `list(include_deleted=False)` · `get` · `delete` · `attach(id, sandbox_id, mount_path=)` · `detach(id)` |
+| `client.volumes` ([volumes](../volumes.md)) | `create(size_gb=, mount_path=, sandbox_id=)` · `list(include_deleted=False)` · `get` · `delete` · `attach(id, sandbox_id, mount_path=)` · `detach(id)` |
 
 ## `ExecResult`
 
@@ -225,7 +225,7 @@ Everything raised extends `PlatinumError` — `.status`, `.body`, and `.code` (t
 | `NotFoundError` | 404 | Resource does not exist (or was deleted) |
 | `ConflictError` | 409 | Wrong state — branch on `.code` (e.g. `sandbox_not_running`) |
 | `RateLimitError` | 429 | Rate limited; `.retry_after_seconds` when the server sent it |
-| `ServerError` | 5xx | API or data-plane failure |
+| `ServerError` | 5xx | Server-side failure |
 | `PlatinumTimeoutError` | 0 | Client-side deadline or an expired wait helper |
 | `PlatinumConnectionError` | 0 | Transport failure; `__cause__` carries the httpx error |
 

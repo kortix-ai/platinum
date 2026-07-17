@@ -83,7 +83,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/backup" -H "Authorization: Bearer $P
 curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/restore-from-backup" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-- Requires off-host backup storage to be configured. The sandbox stays `running` throughout.
+- Available only on deployments with backup storage enabled. The sandbox stays `running` throughout.
 - Backups also run automatically every 60 min per sandbox. Call `backup` yourself for a tighter cadence.
 - `restore-from-backup` **cold-boots** the latest backup: files as of the backup survive, process state does not.
 
@@ -95,7 +95,7 @@ If a host goes down, its running sandboxes restore from their latest backup auto
 |---|---|---|---|
 | [`stop` / `start`](sandboxes.md) | disk; memory too for cold-boot-origin sandboxes | same sandbox back — memory resume (~1.2 s, processes intact) or cold boot (~2–3 s, processes restart) | pausing work, saving compute |
 | [`archive`](sandboxes.md#archive) | the stopped VM's whole directory (disk + stop snapshot) to cold storage | same sandbox, auto-unarchived on `start`/`resume`/inbound HTTP | stopped for days, keep it cheap |
-| `backup` → `restore-from-backup` | disk of a **running** sandbox, copied off-host (S3) | same sandbox cold-booted on a fresh host | host loss, disaster recovery |
+| `backup` → `restore-from-backup` | disk of a **running** sandbox, copied off-host | same sandbox cold-booted on a fresh host | host loss, disaster recovery |
 | `snapshot` → `restore` | disk at a point in time (no memory) | same sandbox rolled back | checkpoints, undo |
 | `clone` | an existing snapshot | **new** sandbox from that snapshot | duplicate a prepared box |
 | `fork` | snapshot + clone in one call | **new** sandbox beside the still-running parent | branch a live workspace |
@@ -110,7 +110,7 @@ For sandboxes that come up warm — processes already running, memory included �
 
 | Operation | Limits & errors |
 |---|---|
-| `snapshot` | small rootfs ~0.2 s, 8 GiB 80–90 s. Past 180 s: `202 { state: "in_progress" }` — poll the list. Non-admin keys: burst of 5 per sandbox, then 1/s, then `429` |
+| `snapshot` | small rootfs ~0.2 s, 8 GiB 80–90 s. Past 180 s: `202 { state: "in_progress" }` — poll the list. Rate limit: burst of 5 per sandbox, then 1/s, then `429` |
 | `clone` / `fork` | fork reaches a running child in ~3.5 s. Full host: `503` with `code: "capacity"`. A fork that `503`s has taken its snapshot — `clone` from the `snapshot_id` in the error body once capacity frees |
 | `backup` | concurrent call: `409` |
 | `restore-from-backup` | never backed up: `409`. No host with capacity: `503` |

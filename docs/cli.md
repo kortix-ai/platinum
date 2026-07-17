@@ -145,7 +145,7 @@ Deploy a container image behind a public URL — on-demand, with releases and ro
 | `pt app start\|stop\|restart <id>` | Lifecycle. |
 | `pt app list` / `get <id>` / `rm <id>` | List / show / delete. |
 
-`pt volume` and `pt app` are gated per organization — if the API reports the feature isn't enabled, ask your administrator to enable it.
+`pt volume` and `pt app` are gated per organization — if the API reports the feature isn't enabled, it isn't available for your org yet.
 
 ## Manage keys and webhooks
 

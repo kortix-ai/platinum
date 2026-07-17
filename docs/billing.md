@@ -19,7 +19,7 @@ Usage is sampled every 60 s and priced per **vCPU-second**, **GiB-second of RAM*
 | `archived` | — | — | — |
 | deleted | — | — | — |
 
-¹ Disk metering is a platform flag; while it's off, only CPU and RAM accrue.
+¹ Only where disk metering is enabled for your deployment; otherwise just CPU and RAM accrue.
 
 - Compute stops accruing the moment a sandbox stops. A long-stopped sandbox that you delete bills nothing for the idle time.
 - `auto_stop_minutes` ([Sandboxes](sandboxes.md)) is your main cost lever — a stopped box costs at most its disk.
