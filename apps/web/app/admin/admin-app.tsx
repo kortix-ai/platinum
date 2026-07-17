@@ -1172,7 +1172,7 @@ const NewHostModal = ({ token, onClose, onMinted }) => {
           <${Input} value=${label} onInput=${(e) => setLabel(e.target.value)} placeholder="us-east-1 expansion" />
         <//>
         <${Field} label="region hint (optional)" hint="just a label here; the new host registers with its own region from infra/01-bootstrap.sh">
-          <${Input} value=${region} onInput=${(e) => setRegion(e.target.value)} placeholder="fr-par" />
+          <${Input} value=${region} onInput=${(e) => setRegion(e.target.value)} placeholder="eu-west" />
         <//>
         <${Field} label="token lifetime (seconds, 60–86400)">
           <${Input} type="number" min="60" max="86400" value=${ttl} onChange=${(e) => setTtl(+e.target.value)} />

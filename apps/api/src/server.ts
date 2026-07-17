@@ -28,7 +28,7 @@ import { isOverLimit } from './spendLimits';
 import { isUserOverLimit } from './userSpendLimits';
 import { MAX_REQUEST_BODY_BYTES } from './limits';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
-import { runAsLeader, releaseLeadership } from './leader';
+import { globalLeader, regionLeader, releaseLeadership } from './leader';
 import { loadConfig, startConfigRefresh, cfgBool, K } from './config';
 import { guardBillingEnforcement } from './billingGuard';
 import { ensureErrorCode } from './apiError';
@@ -349,11 +349,12 @@ set -euo pipefail
 TOKEN="\${1:?bootstrap token required — mint one from /v1/admin/hosts/bootstrap-tokens}"
 API_URL="\${2:-${apiUrl}}"
 # Region/zone via positional args — sudo strips env vars by default, so
-# \`PT_REGION=foo sudo bash ...\` silently lands the host as fr-par. Passing
+# \`PT_REGION=foo sudo bash ...\` silently lands the host as eu-west. Passing
 # them after API_URL is sudo-safe. Env vars still work if set INSIDE the
-# remote shell (e.g. sudo with env_keep configured).
-PT_REGION="\${3:-\${PT_REGION:-fr-par}}"
-PT_ZONE="\${4:-\${PT_ZONE:-fr-par-2}}"
+# remote shell (e.g. sudo with env_keep configured). Default is the eu-west
+# PRESET (see DEFAULT_REGIONS); pass \`… <API_URL> us-east us-east-1\` for a US box.
+PT_REGION="\${3:-\${PT_REGION:-eu-west}}"
+PT_ZONE="\${4:-\${PT_ZONE:-\${PT_REGION}-1}}"
 INSTALL_DIR="\${PT_INSTALL_DIR:-/opt/platinum}"
 
 echo "[install] Platinum host installer"
@@ -422,8 +423,8 @@ announce() {
   "id":"\$HOST_ID",
   "phase":"installing",
   "installStage":"\$stage",
-  "region":"\${PT_REGION:-fr-par}",
-  "zone":"\${PT_ZONE:-fr-par-2}",
+  "region":"\${PT_REGION:-eu-west}",
+  "zone":"\${PT_ZONE:-eu-west-1}",
   "publicIp":"\$(detect_public_ip)",
   "cpuTotal":\$(detect_cpu_total),
   "ramTotalMb":\$(detect_ram_total_mb),
@@ -1197,10 +1198,33 @@ const serveCover = async (c: any) => {
 app.get('/pt-cover.png',  serveCover);
 app.get('/aec-cover.png', serveCover);  // legacy alias — kept for cached OG cards
 
-// /docs/<slug>.md → raw markdown from the repo's docs/ dir (the docs SPA on
-// platinum.dev fetches these). Single source of truth.
+// /docs/<slug>.md → raw markdown from the repo's docs/ dir. ONLY the guides
+// published in docs/meta.json are served — internal planning/ops notes
+// (FEATURES.md, POSITIONING.md, prod-*-runbook.md, …) live in the same dir but
+// must never be reachable raw, so we allowlist from meta.json (the same set the
+// docs site publishes) rather than serving whatever exists on disk.
+let _publicDocs: Set<string> | null = null;
+async function publicDocSlugs(): Promise<Set<string>> {
+  if (_publicDocs) return _publicDocs;
+  for (const base of ['../../docs/', './docs/']) {
+    const f = Bun.file(`${base}meta.json`);
+    if (await f.exists()) {
+      try {
+        const meta = await f.json();
+        const pages: string[] = (meta.pages ?? []).filter(
+          (p: unknown): p is string => typeof p === 'string' && !p.startsWith('---') && p !== 'api',
+        );
+        _publicDocs = new Set(pages.map((p) => `${p}.md`));
+        return _publicDocs;
+      } catch { /* fall through to empty (deny-all) on malformed meta */ }
+    }
+  }
+  return new Set();
+}
 app.get('/docs/:slug{[a-zA-Z0-9_-]+\\.md}', async (c) => {
   const slug = c.req.param('slug');
+  const allowed = await publicDocSlugs();
+  if (!allowed.has(slug)) return c.notFound();   // internal docs are never served raw
   for (const base of ['../../docs/', './docs/']) {
     const file = Bun.file(`${base}${slug}`);
     if (await file.exists()) {
@@ -1242,15 +1266,21 @@ startConfigRefresh();
 if (import.meta.main) guardBillingEnforcement();
 // Singleton background workers — run on the elected leader only, so a second CP
 // (HA pair, or a deploy overlap) can't double-reap / double-bill / double-spawn.
-// Fail-open: if leadership can't be determined, they start anyway (see leader.ts).
-runAsLeader(() => {
-  startSeedBaker();
-  startReconciler();
+// Split across two lease scopes (see leader.ts):
+//   GLOBAL — exactly-once fleet-wide (double-run = double-delete chunks / double-bill).
+//   REGION — per-region; reach hosts over the region-LOCAL network.
+// In a single-region deploy regionLeader === globalLeader, so all seven run on the
+// one elected CP exactly as before.
+globalLeader.runAsLeader(() => {
   startBillingSampler();
   startStatusSampler();
   startWebhookRetryLoop();
-  startHostReachabilityProbe();
   startCasChunkGc();
+});
+regionLeader.runAsLeader(() => {
+  startSeedBaker();
+  startReconciler();
+  startHostReachabilityProbe();
 });
 
 const server = Bun.serve({

@@ -1487,27 +1487,23 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
       ),
     ),
     h('nav', { className: 'flex-1 min-h-0 overflow-y-auto py-2' },
-      groups.map(([header, items]) =>
-        h('div', { key: header, className: 'mb-2' },
-          h('div', { className: 'px-4 pt-2 pb-1 text-[11px] uppercase tracking-wider text-zinc-600' }, header),
-          items.map(([k, label, icon]) =>
-            h('button', {
-              key: k,
-              onClick: () => onTab(k),
-              // Active accent is an INSET box-shadow, not a border — box-shadow is
-              // painted, not laid out, so the row + icon column never shift a
-              // pixel between states. px-4 is identical for active/inactive.
-              style: tab === k ? { boxShadow: 'inset 2px 0 0 var(--color-brand-500)' } : undefined,
-              className:
-                'w-full text-left py-1.5 px-4 text-[14px] flex items-center gap-2.5 ' +
-                (tab === k
-                  ? 'bg-brand-500/10 text-brand-400'
-                  : 'text-zinc-400 hover:text-zinc-100'),
-            },
-              h('span', { className: 'shrink-0 text-current opacity-90', 'aria-hidden': 'true' }, Ico[icon]?.()),
-              h('span', { className: 'truncate' }, label),
-            ),
-          ),
+      // Flat item list — no section headers. groups still carries the
+      // feature-flag conditionals (volumes/apps); we just render every item.
+      groups.flatMap(([, items]) => items).map(([k, label, icon]) =>
+        h('button', {
+          key: k,
+          onClick: () => onTab(k),
+          // Active accent is an INSET box-shadow, not a border — painted, not
+          // laid out, so the row never shifts a pixel between states.
+          style: tab === k ? { boxShadow: 'inset 2px 0 0 var(--color-brand-500)' } : undefined,
+          className:
+            'w-full text-left py-1.5 px-4 text-[14px] flex items-center gap-2.5 ' +
+            (tab === k
+              ? 'bg-brand-500/10 text-brand-400'
+              : 'text-zinc-400 hover:text-zinc-100'),
+        },
+          h('span', { className: 'shrink-0 text-current opacity-90', 'aria-hidden': 'true' }, Ico[icon]?.()),
+          h('span', { className: 'truncate' }, label),
         ),
       ),
     ),
@@ -4534,7 +4530,7 @@ function AddHostModal({ api, onClose, onMinted }) {
       h('div', { className: 'label' }, 'label (optional, for the dashboard)'),
       h('input', { value: label, onChange: e => setLabel(e.target.value), placeholder: 'e.g. us-east-1 expansion', className: 'input mb-3' }),
       h('div', { className: 'label' }, 'region hint (optional)'),
-      h('input', { value: region, onChange: e => setRegion(e.target.value), placeholder: 'e.g. fr-par', className: 'input mb-3' }),
+      h('input', { value: region, onChange: e => setRegion(e.target.value), placeholder: 'e.g. eu-west', className: 'input mb-3' }),
       h('div', { className: 'label' }, 'token lifetime (seconds, max 24 h)'),
       h('input', { type: 'number', min: 60, max: 86400, value: ttl, onChange: e => setTtl(e.target.value), className: 'input mb-4' }),
       h('div', { className: 'flex justify-end gap-2' },
