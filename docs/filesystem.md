@@ -4,25 +4,7 @@ title: Filesystem
 description: Read, write, search, and watch files inside a sandbox.
 ---
 
-Read, write, search, and watch files inside a sandbox — no SSH, no network setup. Paths are absolute guest paths.
-
-## Pick an operation
-
-| Operation | REST | TS SDK | Python SDK |
-|---|---|---|---|
-| Download / read | `GET /v1/sandboxes/:id/files?path=` | `sbx.files.read(path)` | `sbx.files.read(path)` |
-| Upload / write | `PUT /v1/sandboxes/:id/files?path=` | `sbx.files.write(path, body)` | `sbx.files.write(path, body)` |
-| List directory | `GET …/files/list?path=` | `sbx.files.list(path)` | `sbx.files.list(path)` |
-| Stat | `GET …/files/stat?path=` | `sbx.files.stat(path)` | `sbx.files.stat(path)` |
-| Exists | stat, `404` → false | `sbx.files.exists(path)` | `sbx.files.exists(path)` |
-| Create directory | `POST …/files/mkdir?path=` | `sbx.files.mkdir(path)` | `sbx.files.mkdir(path)` |
-| Delete | `DELETE …/files?path=&recurse=` | `sbx.files.delete(path, { recurse })` | `sbx.files.delete(path, recurse=)` |
-| Find by name | `GET …/files/find?path=&pattern=` | `sbx.files.find(path, pattern)` | `sbx.files.find(path, pattern)` |
-| Grep contents | `GET …/files/grep?path=&pattern=` | `sbx.files.grep(path, pattern)` | `sbx.files.grep(path, pattern)` |
-| Find & replace | `POST …/files/replace` | `sbx.files.replace(path, find, replace)` | `sbx.files.replace(path, find, replace)` |
-| Watch changes (SSE) | `GET …/files/watch?path=` | `sbx.files.watch(path)` | `sbx.files.watch(path)` |
-
-The async Python client (`AsyncPlatinum`) mirrors `sbx.files`. The CLI covers the basics: `pt sandbox cp` and `pt sandbox fs ls|read|write|rm|mkdir|stat`.
+Read, write, search, and watch files inside a sandbox — no SSH, no network setup. All paths are absolute, inside the sandbox.
 
 ## Upload and download
 
@@ -45,19 +27,7 @@ curl "$PT_API_URL/v1/sandboxes/$ID/files?path=/workspace/app.py" \
   -H "Authorization: Bearer $PT_TOKEN" -o app.py
 ```
 
-Parent directories are created automatically.
-
-No batch upload — one file per call:
-
-```ts
-for (const f of ["a.py", "b.py", "c.py"])
-  await sbx.files.write(`/workspace/${f}`, fs.readFileSync(f));
-```
-
-```python
-for f in ["a.py", "b.py", "c.py"]:
-    sbx.files.write(f"/workspace/{f}", Path(f).read_bytes())
-```
+Parent directories are created automatically. There's no batch upload — send one file per call, looping if you have many.
 
 ## List, stat, mkdir
 
@@ -120,7 +90,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/files/replace" -H "Authorization: Bea
   -H "Content-Type: application/json" -d '{"path": "/workspace", "find": "TODO", "replace": "DONE", "glob": "*.py"}'
 ```
 
-`find` matches filename globs — anything `find -name` accepts. `grep` returns one `file:line:content` line per match. In `replace`, `find` is an ERE regex handed to `sed -E`, so escape metacharacters for literal matches. For large trees, run ripgrep via [exec](exec.md) if the template ships it.
+`find` matches filename globs — anything `find -name` accepts. `grep` returns one `file:line:content` line per match. In `replace`, `find` is a regular expression — escape metacharacters to match them literally. For large trees, run ripgrep via [exec](exec.md) if your template ships it.
 
 ## Watch for changes
 
@@ -143,42 +113,53 @@ curl -N "$PT_API_URL/v1/sandboxes/$ID/files/watch?path=/workspace&interval_ms=10
   -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-`ready` fires once when the baseline is set — only later changes are reported. A `heartbeat` follows every poll tick. The stream ends after `max_seconds` — reconnect to keep watching.
+`ready` fires once when watching starts — only later changes are reported. A `heartbeat` follows each poll. The stream ends after `max_seconds`; reconnect to keep watching.
 
-Watch polls `find -newer` inside the guest. Deletions are not detected. mtime granularity is one second, so a change in the same second as a poll tick can be missed — treat the stream as best-effort. Consume it server-side: browser `EventSource` can't send `Authorization`, and `/files/watch` takes no `?token=`.
+Deletions aren't detected, and a change can be missed if it lands in the same second as a poll — treat the stream as best-effort. Consume it server-side: a browser `EventSource` can't send the auth header, and `/files/watch` takes no token.
 
 ## Limits
 
 | Limit | Value |
 |---|---|
 | Upload (`PUT /files`) | 16 MiB practical per request |
-| Download (`GET /files`) | 256 MiB per request (buffered end-to-end) |
+| Download (`GET /files`) | 256 MiB per request |
 | RPC replies (stat, list, find, grep) | 16 MiB per call |
 
-The API accepts writes up to 128 MiB (`413 payload_too_large` above). The transport caps uploads at 16 MiB — a 16–128 MiB write passes validation, then breaks mid-transfer. Every PUT truncates the target — there is no append, so chunked uploads to one path don't work. For bigger files, fetch inside the sandbox via [exec](exec.md) (`wget`/`curl`) or stage them on a [volume](volumes.md).
+Uploads over 16 MiB fail partway through, even though the request is accepted. Writes over 128 MiB are rejected up front (`413 payload_too_large`). Every write replaces the whole file — there's no append, so you can't upload one path in chunks. For bigger files, download them inside the sandbox with `wget`/`curl` via [exec](exec.md), or stage them on a [volume](volumes.md).
 
 Every file call resets the auto-stop idle timer — steady file traffic keeps an ephemeral sandbox alive.
 
-## Details
+## Reference
+
+The async Python client (`AsyncPlatinum`) mirrors `sbx.files`. The CLI covers the basics: `pt sandbox cp` and `pt sandbox fs ls|read|write|rm|mkdir|stat`.
+
+| Operation | REST | TS SDK | Python SDK |
+|---|---|---|---|
+| Download / read | `GET /v1/sandboxes/:id/files?path=` | `sbx.files.read(path)` | `sbx.files.read(path)` |
+| Upload / write | `PUT /v1/sandboxes/:id/files?path=` | `sbx.files.write(path, body)` | `sbx.files.write(path, body)` |
+| List directory | `GET …/files/list?path=` | `sbx.files.list(path)` | `sbx.files.list(path)` |
+| Stat | `GET …/files/stat?path=` | `sbx.files.stat(path)` | `sbx.files.stat(path)` |
+| Exists | stat, `404` → false | `sbx.files.exists(path)` | `sbx.files.exists(path)` |
+| Create directory | `POST …/files/mkdir?path=` | `sbx.files.mkdir(path)` | `sbx.files.mkdir(path)` |
+| Delete | `DELETE …/files?path=&recurse=` | `sbx.files.delete(path, { recurse })` | `sbx.files.delete(path, recurse=)` |
+| Find by name | `GET …/files/find?path=&pattern=` | `sbx.files.find(path, pattern)` | `sbx.files.find(path, pattern)` |
+| Grep contents | `GET …/files/grep?path=&pattern=` | `sbx.files.grep(path, pattern)` | `sbx.files.grep(path, pattern)` |
+| Find & replace | `POST …/files/replace` | `sbx.files.replace(path, find, replace)` | `sbx.files.replace(path, find, replace)` |
+| Watch changes (SSE) | `GET …/files/watch?path=` | `sbx.files.watch(path)` | `sbx.files.watch(path)` |
 
 | Detail | Behavior |
 |---|---|
-| Transport | All ops use the in-VM agent over a host-private channel |
-| Paths | `..` segments and NUL bytes → `400` |
 | Sandbox state | Must be `running`, else `409 sandbox_not_running` |
+| Paths | `..` segments and NUL bytes → `400` |
+| Non-empty delete without `recurse` | `500 "directory not empty"` |
 | Write response | `{ ok, size, mode }` |
 | Read response | Bytes; octal mode in `x-pt-mode` header |
-| `mode` on PUT | Octal, HTTP-only, default `0644`; SDKs never set it |
+| `mode` on PUT / mkdir | Octal, HTTP-only, default `0644`; SDKs never set it |
 | `stat` response | `{ ok, size, mode, mtime }` — decimal permission bits (493 = `0755`), `mtime` unix ms, `is_dir` only when true |
-| `list` entries | No mtime |
-| `mkdir` inputs | Query params `path` + optional octal `mode` (HTTP-only), not a JSON body |
-| Non-empty delete without `recurse` | `500 "directory not empty"` |
-| `max` on find/grep | Result cap — default 500, max 5000 |
+| `max` on find / grep | Result cap — default 500, max 5000 |
+| Search timeouts | find 15 s, grep 30 s, replace 60 s |
 | `replace` response | `{ ok, stdout, stderr }`, no per-file change count |
-| Search execution | In-guest busybox; find/grep/replace time out at 15/30/60 s |
-| `watch` path | Default `/workspace` |
-| `interval_ms` | 500–10000, default 1000 |
-| `max_seconds` | 5–3600, default 300 |
+| `watch` tunables | `path` default `/workspace`; `interval_ms` 500–10000 (default 1000); `max_seconds` 5–3600 (default 300) |
 | `change` payload | `{ ts, type, path }` — `ts` unix seconds; `type`: `file`, `dir`, `link`, `other` |
 
 ## Browse from the dashboard

@@ -103,11 +103,11 @@ sbx.delete()
 
 Kwargs: `template` **or** `image` (a `Template` builder — mutually exclusive), `type`, `region`, `name`, `cpu`, `ram_mb`, `disk_gb`, `gpus`, `env`, `env_vars`, `volume_ids`, `ssh_keys`, `language`, `auto_stop_minutes`, `auto_archive_days`, `auto_delete_days`, `metadata`, `expose`, `wait_for_running`, `wait_timeout_ms`. Passing `wait_timeout_ms` alone implies the wait. Types, defaults, and validation ranges match the [TypeScript reference](typescript.md#sandboxescreate) field-for-field.
 
-Raising `wait_timeout_ms` only widens the client HTTP timeout. The server caps the running-wait at 60 s and holds inline-image builds up to 300 s — longer builds fail with 502.
+`wait_timeout_ms` widens the wait (default 60 s). First-time inline builds take longer — raise it; the server holds up to 300 s.
 
 ### Sandbox handle (`sbx`)
 
-Attributes: `id`, `name`, `host_id`, `exposed` (ports exposed at create time), `warm`. `warm` is reserved and always `False` — the current API never sets it. Warm-pool claims surface as `via: "restore"` in the raw create response.
+Attributes: `id`, `name`, `host_id`, `exposed` (ports exposed at create time).
 
 **Lifecycle** — see [sandboxes](../sandboxes.md), [snapshots](../snapshots.md):
 
@@ -129,7 +129,7 @@ Attributes: `id`, `name`, `host_id`, `exposed` (ports exposed at create time), `
 | `rename(name)` | `None` clears |
 | `delete()` / `kill()` | `kill` is an alias of `delete` |
 
-**Run** — see [exec](../exec.md):
+**Run** — see [exec](../exec.md). Output is buffered, not streamed — it arrives after the command exits.
 
 | Method | Notes |
 |---|---|
@@ -244,11 +244,4 @@ except RateLimitError as e:
     time.sleep(e.retry_after_seconds or 1)
 ```
 
-## Limits
-
-- Keep `files.write` bodies ≤ 16 MiB — larger writes fail through the vsock path.
-- `exec` / `run_code` are buffered, not streaming — output arrives after the command exits.
-- Background processes are reaped when their `exec` call returns. To leave a server running, daemonize it: `setsid sh -c '<server>' >/dev/null 2>&1 < /dev/null &`.
-- Not wrapped by the SDK: [API-key management](../api-keys.md), audit queries, and billing — call them via `client.request()` against the [API reference](/docs/api). The interactive [terminal](../terminal.md) is a WebSocket — connect directly.
-
-Same surface in TypeScript: [TypeScript SDK](typescript.md).
+Not wrapped by the SDK: [API-key management](../api-keys.md), [audit](../audit.md) queries, and [billing](../billing.md) — call them via `client.request()` against the [API reference](/docs/api). The interactive [terminal](../terminal.md) is a WebSocket — connect directly. Same surface in TypeScript: [TypeScript SDK](typescript.md).

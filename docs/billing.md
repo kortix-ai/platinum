@@ -4,13 +4,13 @@ title: Billing
 description: Prepaid credits, per-second metering, and org/member spend limits.
 ---
 
-Platinum is prepaid: buy credits, metered usage drains them. Manage everything in the [dashboard](https://platinum.dev/dashboard#billing) or under `/v1/billing/*` ([API reference](/docs/api)).
+Platinum is prepaid: buy credits, and metered usage draws them down. Manage everything in the [dashboard](https://platinum.dev/dashboard#billing) or under `/v1/billing/*` ([API reference](/docs/api)).
 
-The SDKs have no billing porcelain yet — examples use raw `request` and `pt api`.
+The SDKs don't have billing helpers yet, so these examples use raw `request` and `pt api` calls.
 
 ## See what's billed
 
-Usage is sampled every 60 s and priced per **vCPU-second**, **GiB-second of RAM**, and **GiB-hour of disk**. Nothing else is metered — volumes, snapshots, and GPU attachments are currently free.
+Usage is sampled every 60 s and priced per **vCPU-second**, **GiB-second of RAM**, and **GiB-hour of disk**. Volumes, snapshots, and GPU attachments are free.
 
 | Sandbox state | CPU | RAM | Disk |
 |---|---|---|---|
@@ -19,27 +19,27 @@ Usage is sampled every 60 s and priced per **vCPU-second**, **GiB-second of RAM*
 | `archived` | — | — | — |
 | deleted | — | — | — |
 
-¹ Disk metering is a platform flag; while it is off, only CPU + RAM accrue.
+¹ Disk metering is a platform flag; while it's off, only CPU and RAM accrue.
 
-- Compute stops accruing the moment a sandbox stops. Deleting a long-stopped sandbox bills nothing for the idle window.
-- `auto_stop_minutes` ([Sandboxes](sandboxes.md)) is the main cost lever: a stopped box costs at most its disk.
+- Compute stops accruing the moment a sandbox stops. A long-stopped sandbox that you delete bills nothing for the idle time.
+- `auto_stop_minutes` ([Sandboxes](sandboxes.md)) is your main cost lever — a stopped box costs at most its disk.
 
 ## Run out of credits
 
-Usage debits the org's balance.
+Usage debits the org's balance. When it hits zero:
 
-| At **balance ≤ 0** | Behavior |
+| At **balance ≤ 0** | What happens |
 |---|---|
-| New compute — create, start, resume, restore, restore-from-backup, clone, fork | `402` `insufficient_credits` |
-| Running sandboxes | 60-minute grace; still negative after it → auto-**stopped**, never deleted |
-| Reaper-stopped sandboxes | disk kept; `/start` / `/resume` work once the balance is positive — top-ups do not restart them |
-| Preview-URL auto-resume | gated — inbound traffic on an exposed port cannot restart them |
+| New compute — create, start, resume, restore, restore-from-backup, clone, fork | `402 insufficient_credits` |
+| Running sandboxes | 60-minute grace; if still negative, auto-**stopped** (never deleted) |
+| Stopped sandboxes | disk is kept; `/start` or `/resume` work once the balance is positive — adding credits alone won't restart them |
+| Preview URLs | traffic to an exposed port won't restart a stopped sandbox |
 
 ## Add credits
 
 New signups get a one-time **$10 trial credit** on the personal org created at signup; later orgs start at $0.
 
-To add credits: [dashboard → Billing](https://platinum.dev/dashboard#billing) → pick a credit pack or enter a custom amount → Stripe-hosted checkout. The balance is credited when the payment webhook lands, normally seconds after the redirect back.
+To add credits: [dashboard → Billing](https://platinum.dev/dashboard#billing) → pick a credit pack or enter a custom amount → Stripe-hosted checkout. The balance is credited once the payment clears, usually seconds after you return from checkout.
 
 From the API:
 
@@ -65,18 +65,15 @@ pt api /v1/billing/credit-packs
 pt api POST /v1/billing/checkout -d '{"pack_id":"starter"}'
 ```
 
-- Purchases are **org owner/admin only**; any member can read balance, ledger, limits, and usage.
-- Packs may carry a bonus — `credit_usd` in the packs response is what you receive. Custom amounts are credited 1:1, within `custom.min_usd`/`max_usd` from the same response.
-- After a programmatic checkout, poll `GET /v1/billing/checkout-session/:id` until `state: "granted"`. Other states: `processing` (paid, credit landing), `pending_async`, `open` (unfinished — includes a `resume_url` for owners/admins), `expired`, `unknown`.
-- Auto-topup settings: `POST /v1/billing/auto-topup` with `{ enabled, threshold_usd, amount_usd }` (owner/admin; `null` clears a value), surfaced as `auto_topup` in `GET /account`.
-
-The automatic off-session recharge is not live yet — settings are kept for when it ships.
+- Buying credits is **owner/admin only**. Any member can read the balance, ledger, limits, and usage.
+- Packs may carry a bonus — `credit_usd` in the packs response is what you receive. Custom amounts credit 1:1, within `custom.min_usd`/`custom.max_usd` from the same response.
+- After a programmatic checkout, poll `GET /v1/billing/checkout-session/:id` until `state: "granted"`.
 
 ## Set spend limits
 
 Owners and admins set these. They reset on the 1st of each calendar month (UTC) and are independent of the wallet — a limit blocks spend even with credits to spare.
 
-An **alert** only warns. A **limit** blocks: once hit, spend-increasing calls (`POST`/`PUT`/`PATCH`) return `402`. Reads and deletes stay open so you can watch usage and shed cost, and `/v1/billing/*` stays open so you can raise the limit or buy credits.
+An **alert** only warns. A **limit** blocks: once you hit it, spend-increasing calls (`POST`/`PUT`/`PATCH`) return `402`. Reads and deletes stay open so you can watch usage and shed cost. `/v1/billing/*` stays open too, so you can raise the limit or buy credits.
 
 | Setting | Applies to | Notifies at | Blocks at |
 |---|---|---|---|

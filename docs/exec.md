@@ -31,13 +31,13 @@ pt sandbox exec $ID 'python3 -c "print(2+2)"'
 { "result": { "ok": true, "stdout": "4\n", "exit_code": 0 } }
 ```
 
-Env vars from sandbox create ([`envVars`](sandboxes.md)) are injected into every exec and run-code call. There is no per-call `cwd` or `env` — for a working directory, use a shell string: `"cd /workspace && make"`.
+Env vars set at sandbox create ([`envVars`](sandboxes.md)) apply to every call. There is no per-call `cwd` or `env`, and no state carries between calls — for a working directory, use a shell string: `"cd /workspace && make"`.
 
-Each exec is a fresh process — no sticky cwd, env, or shell history. The process group is killed when the foreground command exits, so jobs backgrounded with `&` die too. To keep a daemon running, detach it into a new session and redirect away from the exec pipes: `sbx.sh("setsid myserver >/tmp/server.log 2>&1 </dev/null")`. For stateful workflows, keep state in the filesystem or hold a live shell over the [terminal](terminal.md).
+Background jobs (`&`) stop when the command returns. To keep a server running afterward, start it with `setsid`: `setsid myserver >/tmp/server.log 2>&1 </dev/null &`. For stateful work, keep state in the filesystem or hold a live shell over the [terminal](terminal.md).
 
 ## Run code
 
-`POST /v1/sandboxes/:id/run-code` is a one-call interpreter — it pipes the snippet to the language binary via exec.
+`POST /v1/sandboxes/:id/run-code` runs a code snippet in one call.
 
 ```ts
 const r = await sbx.runCode("print(2+2)", { lang: "python" });
@@ -54,7 +54,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/run-code" -H "Authorization: Bearer $
 
 The response is flat: `{ stdout, stderr, exit_code, duration_ms, lang }`.
 
-| `lang` | Runs as | Needs in guest |
+| `lang` | Runs as | Needs installed |
 |---|---|---|
 | `python` (default) | `python3 -c` | `python3` |
 | `node` | `node -e` | `node` |
@@ -80,10 +80,10 @@ Output is text only (`stdout`/`stderr`). For plots, images, or other files, writ
 | Command fails (exec) | Error in `result.error` and at the top level |
 | Timeout (exec) | `result.timed_out: true`, `exit_code: -1` |
 | Missing binary or interpreter | `exit_code: 127`, empty output — not an HTTP error |
-| Host agent not responding (exec) | `504` |
-| Guest transport failure (run-code) | `502` with `exit_code: -1` and `error: "exec failed"` |
+| Sandbox unreachable (exec) | `504` |
+| Sandbox unreachable (run-code) | `502` with `exit_code: -1` and `error: "exec failed"` |
 
-Empty `stdout`/`stderr` are omitted on the wire — the SDKs normalize them to `""`.
+Empty `stdout`/`stderr` are omitted in the response; the SDKs normalize them to `""`.
 
 ## Limits
 
@@ -92,11 +92,11 @@ Empty `stdout`/`stderr` are omitted on the wire — the SDKs normalize them to `
 | Reply size (stdout + stderr combined) | 16 MiB per call — bigger fails; redirect to a file and [download it](filesystem.md) |
 | Rate | 50 requests/s per sandbox, burst 100 — then 429 |
 
-Both endpoints talk to an in-VM agent over a host-private channel — the agent is not on the network bridge, so a compromised neighbour can't reach it.
-
 ## See also
 
 - **[Filesystem](filesystem.md)** — read, write, and search files; watch for changes
 - **[Terminal](terminal.md)** — interactive PTY over WebSocket
 - **[Python SDK](sdk/python.md)** — async client `AsyncPlatinum` mirrors these methods 1:1
 - **[API reference](/docs/api)** — full request/response schemas
+</content>
+</invoke>

@@ -89,7 +89,7 @@ Supported `lang`: `python` (default), `node`, `bash`, `sh` — caveats [below](#
 
 ## 5. Expose a port
 
-Start a server, then publish its port through the edge proxy (needs a template with `python3`).
+Start a server, then publish its port to a public URL (this example needs a template with `python3`).
 
 ```ts
 await sbx.exec(["sh", "-c",
@@ -131,17 +131,15 @@ curl -sS -X DELETE $PT_API_URL/v1/sandboxes/$SBX \
 
 | Topic | Behavior |
 |---|---|
-| Boot: restore | Placement host carries a matching pre-baked snapshot (template, cpu/ram/disk shape) → `via: "restore"`, ~50–150 ms. |
-| Boot: cold | Otherwise a fresh micro-VM → `via: "cold-boot"`, P50 ~98 ms, P95 ~313 ms (reference host). |
-| Disk | Persists across stop/start; longer-lived state → [snapshots and archive](snapshots.md). |
-| Create wait | Raw API holds the POST 30 s by default (`wait_timeout_ms`, capped 60 s); SDK `waitForRunning`/`wait_for_running` send 60 s. |
-| Create errors | **404** template not found · **409** template not ready (still building) or `name_taken` · **503** no capacity — retry with backoff. |
-| `bash` / `sh` | Both run via `bash -c` — even `lang: "sh"` needs bash in the guest. |
+| Disk | Files persist across stop and start. For longer-lived state, see [snapshots](snapshots.md). |
+| Create wait | The API holds the create request up to 30 s (`wait_timeout_ms`, max 60 s). The SDK `waitForRunning` / `wait_for_running` waits 60 s. |
+| Create errors | **404** template not found · **409** template not ready or `name_taken` · **503** no capacity — retry with backoff. |
+| `bash` / `sh` | Both run through `bash` — even `lang: "sh"` needs bash in the template. |
 | Missing interpreter | On `pt-base`, `run-code` exits `127` with empty stdout and stderr — no error message. |
-| Preview URL | `https://8000-<id>.sbx.platinum.dev/` — `<id>` = sandbox id, `sbx_` stripped, lowercased. |
-| URL token | Non-public URLs carry an HMAC token as `?t=…` (also returned as `token`); public exposures have none. |
+| Preview URL | Format: `https://<port>-<id>.sbx.platinum.dev/`. |
+| URL token | Private URLs carry a token as `?t=…` (also returned as `token`). Public exposures don't. |
 | Expose at create | `expose: [{ port: 8000, public: true }]`, max 8; read via `sbx.exposedUrl(8000)` / `sbx.exposed_url(8000)`. |
-| Port readiness | `waitForRunning` waits for `state=running`, not a port listener. |
+| Port readiness | `waitForRunning` waits for `state=running`, not for a port to start listening. |
 
 ## Next
 

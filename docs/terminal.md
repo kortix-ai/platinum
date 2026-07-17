@@ -1,35 +1,25 @@
 ---
 icon: Terminal
 title: Terminal & SSH
-description: Interactive shell access — the dashboard terminal, the raw PTY WebSocket, and SSH key injection.
+description: Interactive shell access — the dashboard terminal, the raw WebSocket, and SSH key injection.
 ---
 
-Open an interactive, human-driven shell inside a sandbox — from the dashboard or any WebSocket client. For programmatic command execution, use [exec](exec.md).
+Open an interactive shell inside a sandbox — from the dashboard or any WebSocket client. For programmatic commands, use [exec](exec.md).
 
-## Use the web terminal
+## Open the web terminal
 
-Dashboard → [sandbox](https://platinum.dev/dashboard#sandboxes) → **Terminal** tab: an in-browser shell on any `running` sandbox, no setup. It runs over the same WebSocket documented below.
+Dashboard → [sandbox](https://platinum.dev/dashboard#sandboxes) → **Terminal** tab. An in-browser shell on any `running` sandbox, no setup. It runs over the WebSocket below.
 
-## Connect to the terminal WebSocket
+## Connect over WebSocket
 
-A raw byte pipe to a PTY in the guest:
+A raw byte pipe to a shell in the sandbox:
 
 ```
 GET wss://api.platinum.dev/v1/sandboxes/:id/terminal
 Upgrade: websocket
 ```
 
-No SDK wrapper — connect any WebSocket client directly. The sandbox must be `running`. Authenticate the upgrade with any one of:
-
-| Credential | For |
-|---|---|
-| `Authorization: Bearer $PT_TOKEN` header | programmatic clients — preferred |
-| `?token=$PT_TOKEN` query param | clients that can't set headers on a WS upgrade (browsers) |
-| Session cookie | the dashboard |
-
-`?token=` works only on this endpoint — the rest of `/v1/*` rejects it. Query strings can leak into proxy logs, so prefer the header.
-
-### Write a minimal client
+Connect any WebSocket client directly — there is no SDK wrapper. The sandbox must be `running`. Authenticate with `Authorization: Bearer $PT_TOKEN`. Browsers that can't set headers on a WebSocket upgrade can pass `?token=$PT_TOKEN` instead — it works only on this endpoint. The dashboard uses your session cookie.
 
 ```ts
 import WebSocket from "ws";
@@ -67,6 +57,8 @@ wscat -c "wss://api.platinum.dev/v1/sandboxes/$ID/terminal" \
   -H "Authorization: Bearer $PT_TOKEN"
 ```
 
+Output is the raw shell stream — feed it straight to an xterm. The terminal opens at 80×24 and can't be resized. Closing the socket kills the shell; the shell exiting closes the socket. Keystrokes and output both count as [auto-stop](sandboxes.md) activity, but an idle terminal does not keep the sandbox alive on its own.
+
 ## Inject SSH keys
 
 Pass OpenSSH public keys at create, or replace the set later:
@@ -94,44 +86,19 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/ssh-keys" \
   -d '{"keys": ["ssh-ed25519 AAAA… you@laptop"]}'
 ```
 
-Keys land in `/root/.ssh/authorized_keys` (mode `0600`). Create-time keys are injected once the sandbox reaches `running` — the injector waits up to 30 s. On a slower boot, re-send them with the ssh-keys endpoint.
+Keys land in `/root/.ssh/authorized_keys`. Each call **replaces** the whole set, so send the complete list every time — to rotate a key out, call again without it. The sandbox must be `running`.
 
-`POST /:id/ssh-keys` replaces `authorized_keys` wholesale — send the complete key set on every call. To rotate a key out, call again without it. Requires a `running` sandbox.
+The default template doesn't run an SSH server. To use these keys, your [template](templates.md) must install and start `openssh-server`. There's no public SSH gateway and [preview URLs](networking.md) carry HTTP only, so connect the terminal WebSocket above rather than a plain `ssh` client.
 
 Publishing a template from a sandbox that had keys injected? Snapshot with `clear_ssh_keys: true` to wipe them first — see [snapshots](snapshots.md).
 
-## Reach sshd
-
-An sshd is not baked into guest builds — the default base template doesn't run one. Your [template](templates.md) image must install and start `openssh-server`; its configuration is whatever the image ships.
-
-Sandboxes sit behind a NAT-only bridge, and there is no public SSH gateway. [Preview URLs](networking.md) carry HTTP and WebSocket traffic only, so a plain `ssh` client cannot connect through them. Where SSH works today:
-
-| From | How |
-|---|---|
-| The sandbox host itself (self-hosted / operator) | `ssh root@<internalIp>` (the `internalIp` field on the sandbox object) |
-| Another sandbox on the same host | same-host traffic stays on the bridge — see [networking](networking.md) |
-
-From anywhere else, use the terminal WebSocket above.
-
-## Wire protocol
-
-| | |
-|---|---|
-| Client → server | Raw keystrokes. Binary frames pass through; text frames are UTF-8-encoded. |
-| Server → client | Raw PTY output — no JSON envelope. Feed it straight to an xterm. |
-| Shell | First of `bash`, `sh` on `$PATH`, falling back to `/usr/bin/bash` → `/bin/bash` → `/usr/bin/sh` → `/bin/sh`. Started as a login shell with `TERM=xterm-256color`. |
-| Size | 80×24 at open. There is no in-band resize message. |
-| Buffering | Keystrokes sent before the guest link is up are buffered and flushed — nothing drops mid-handshake. |
-| Activity | Keystrokes and streaming output both count as [auto-stop](sandboxes.md) activity. An open, idle terminal does not keep the sandbox alive on its own. |
-| Lifetime | Closing the socket kills the shell; the shell exiting closes the socket. |
-
-Close codes:
+## Close codes
 
 | Code | Meaning |
 |---|---|
 | `1000` | shell exited |
 | `1008` | sandbox belongs to another org |
-| `1011` | unknown sandbox, no live host / not running, or upstream error — the reason string says which |
+| `1011` | unknown sandbox, not running, or upstream error — the reason string says which |
 | `1012` | control plane restarting (deploy) — reconnect immediately |
 
 ## See also

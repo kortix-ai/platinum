@@ -71,7 +71,7 @@ export function DocsIndex() {
         <div className="pt-index-eyebrow">Documentation</div>
         <h1 className="pt-index-title">Hardware-isolated sandboxes for AI agents</h1>
         <p className="pt-index-lede">
-          Run untrusted and AI-generated code in Cloud Hypervisor microVMs. Exec commands,
+          Run untrusted and AI-generated code in isolated microVM sandboxes. Exec commands,
           run code, expose ports, and persist state — over the SDK, REST API, or CLI.
         </p>
       </header>

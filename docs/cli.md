@@ -14,12 +14,12 @@ pt sandbox create -t pt-base
 
 ## Authenticate
 
-`pt login` mints a key in your browser and hands it straight to the CLI — no copy-paste. Keys land in your **OS keychain**, or in `~/.config/platinum/credentials` (mode 0600) where no keychain is available.
+`pt login` mints a key in your browser and hands it to the CLI — no copy-paste. Keys are stored in your OS keychain, or in a local credentials file (`~/.config/platinum/credentials`) where no keychain is available.
 
 | Command | What it does |
 |---|---|
 | `pt init` | First-run setup: logs in if needed, prints next steps. Idempotent. |
-| `pt login` | Browser flow: approve in the dashboard and the key returns to a localhost callback the CLI runs (`state`-nonce guarded, 2-minute timeout). `--no-browser` to paste a key instead; `--token pt_live_…` to skip the browser entirely. |
+| `pt login` | Browser flow: approve in the dashboard and the key returns to the CLI. `--no-browser` to paste a key instead; `--token pt_live_…` to skip the browser entirely. |
 | `pt logout` | Remove stored credentials for the current profile. |
 | `pt configure --token pt_live_… [--region r]` | Set a key + defaults non-interactively (verifies the key before saving). |
 | `pt whoami` | Show user, org, role, key source, and enabled features for the current credentials. |
@@ -52,7 +52,7 @@ Every command accepts these, before or after the subcommand.
 | `PLATINUM_API_URL` | API base URL (`PT_API_URL` also honored). |
 | `PLATINUM_OUTPUT` | Default output format. |
 | `PLATINUM_REGION` | Default region. |
-| `PLATINUM_WEB_URL` | Dashboard origin `pt login` / `pt open` use. |
+| `PLATINUM_WEB_URL` | Dashboard origin `pt login` and `pt open` use. |
 
 Precedence everywhere: **flag > env > profile > default**. Tables honor `NO_COLOR`.
 
@@ -76,25 +76,37 @@ pt config use staging
 
 See [Sandboxes](sandboxes.md), [Exec](exec.md), [Filesystem](filesystem.md), [Snapshots](snapshots.md), [Networking](networking.md).
 
+### Create, inspect, and control
+
 | Command | What it does |
 |---|---|
 | `pt sandbox create [-t tpl] [--name n] [--cpu N] [--ram MB] [--disk GB] [--region r] [--env K=V,K2=V2] [--no-wait] [--timeout s]` | Create and wait until `running` (default timeout 120 s). No `-t` → auto-picks a ready template in your org (prefers `pt-base`). |
 | `pt sandbox list [--state s] [--limit n]` | List sandboxes (default 50). `ls` works too. |
 | `pt sandbox get <id>` | Show one sandbox. |
-| `pt sandbox exec <id> '<cmd>'` | Run a command via `sh -c` and wait (default timeout 30 s); prints stdout/stderr and **exits with the command's exit code**. Kills the command's whole process group on return — daemonize with `setsid`. |
-| `pt sandbox wait <id> [--state s] [--timeout sec]` | Block until a state (default `running`, 120 s). Bails early on failure states. |
-| `pt sandbox expose <id> <port>` | Expose a port; prints its preview URL (token-signed unless exposed public). |
-| `pt sandbox open <id> [port]` | Open a port URL in the browser (exposes it first when a port is given). |
-| `pt sandbox cp ./local <id>:/path` | Copy a file in — or out with `pt sandbox cp <id>:/path ./local`. |
-| `pt sandbox fs ls\|read\|write\|rm\|mkdir\|stat <id> <path>` | Filesystem ops. `write` reads stdin (or `--from <file>`); `rm -r` recurses. |
-| `pt sandbox snapshot <id>` | Point-in-time disk snapshot of a running sandbox. |
-| `pt sandbox snapshots <id>` | List its snapshots. |
-| `pt sandbox fork <id>` | Fork a running sandbox into a new one (snapshot + clone). |
-| `pt sandbox clone <id> [--snapshot id]` | New sandbox from the latest (or a given) snapshot. |
-| `pt sandbox resize <id> [--cpu N] [--ram MB] [--disk GB]` | Resize a stopped sandbox. |
+| `pt sandbox wait <id> [--state s] [--timeout sec]` | Block until a state (default `running`, 120 s). Stops early on failure states. |
 | `pt sandbox metrics <id>` | Live CPU / memory / disk. |
+| `pt sandbox resize <id> [--cpu N] [--ram MB] [--disk GB]` | Resize a stopped sandbox. |
 | `pt sandbox stop\|start\|pause\|resume <id>` | Lifecycle transitions. |
 | `pt sandbox rm <id>` | Delete (`delete` works too). |
+
+### Run commands and move files
+
+| Command | What it does |
+|---|---|
+| `pt sandbox exec <id> '<cmd>'` | Run a command and wait (default timeout 30 s); prints output and exits with the command's exit code. To keep a process running after exec returns, start it with `setsid`. |
+| `pt sandbox cp ./local <id>:/path` | Copy a file in — or out with `pt sandbox cp <id>:/path ./local`. |
+| `pt sandbox fs ls\|read\|write\|rm\|mkdir\|stat <id> <path>` | Filesystem ops. `write` reads stdin (or `--from <file>`); `rm -r` recurses. |
+| `pt sandbox expose <id> <port>` | Expose a port; prints its preview URL (signed unless exposed publicly). |
+| `pt sandbox open <id> [port]` | Open a port URL in the browser (exposes it first when a port is given). |
+
+### Snapshot and clone
+
+| Command | What it does |
+|---|---|
+| `pt sandbox snapshot <id>` | Point-in-time disk snapshot of a running sandbox. |
+| `pt sandbox snapshots <id>` | List its snapshots. |
+| `pt sandbox fork <id>` | Fork a running sandbox into a new one. |
+| `pt sandbox clone <id> [--snapshot id]` | New sandbox from the latest (or a given) snapshot. |
 
 ## Build templates
 
@@ -104,9 +116,10 @@ See [Templates](templates.md).
 |---|---|
 | `pt template build <name> --image <ref> [--entrypoint cmd]` | Build from a container image. |
 | `pt template build <name> --repo <url> [--ref r] [--subdir d] [--dockerfile f] [--token t]` | Build from a git repo (Dockerfile). |
-| …build extras | `--cpu/--ram/--disk` set the template's sandbox defaults; `--size-mb` caps the rootfs; `--region` pins the build; `--wait` blocks until ready (`--timeout`, default 1800 s). |
 | `pt template list` / `get <id>` | List / show templates. |
 | `pt template rm <id>` | Delete. |
+
+Build flags: `--cpu/--ram/--disk` set the template's sandbox defaults, `--size-mb` caps the rootfs, `--region` pins the build, and `--wait` blocks until ready (`--timeout`, default 1800 s).
 
 ## Manage volumes
 

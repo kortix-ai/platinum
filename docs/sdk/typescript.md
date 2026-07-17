@@ -12,7 +12,7 @@ description: Install, client reference, and typed errors for @platinum-dev/sdk.
 npm install @platinum-dev/sdk
 ```
 
-Node ≥ 18 or Bun. Server-side only — never ship an API key to a browser. ESM-first, with CJS `require()` via the bundled `dist/index.cjs`.
+Node ≥ 18 or Bun. Server-side only — never ship an API key to a browser. ESM-first, with CommonJS `require()` supported.
 
 ## Create a client
 
@@ -32,9 +32,7 @@ const client = new Platinum({
 | `timeoutMs` | — | `60000` | Per-request timeout; long calls (create-wait, `files.watch`) override per call |
 | `fetch` | — | global fetch | Transport override (tests) |
 
-The SDK **never auto-retries** — a 429 or a failed create surfaces immediately.
-
-With no `url` and no `PT_API_URL`, the client silently targets `http://127.0.0.1:3000`. Set the URL explicitly outside local dev.
+The SDK never auto-retries — a 429 or a failed create surfaces immediately. With no `url` and no `PT_API_URL`, the client targets `http://127.0.0.1:3000`, so set the URL explicitly outside local dev.
 
 ## Create a sandbox and run a command
 
@@ -56,7 +54,7 @@ await sbx.delete();
 
 ## Work with files
 
-Read and write anywhere in the guest, watch for changes:
+Read and write anywhere in the sandbox, and watch for changes:
 
 ```ts
 await sbx.files.write("/app/config.json", JSON.stringify({ debug: true }));
@@ -101,28 +99,43 @@ await sbx.unexpose(3000);
 
 Pass `spec.template` (a name or `tpl_…`) or `spec.image` (an inline [builder](../declarative-builder.md)) — never both. `waitForRunning: true` holds the POST until `state=running`, up to `waitTimeoutMs` (default 60 s). First-time inline builds take longer — raise the wait; the server holds up to 300 s.
 
+Source and identity:
+
 | Field | Type | Default | Notes |
 |---|---|---|---|
 | `template` | string | `pt-base` | Template name or `tpl_…`; mutually exclusive with `image` (both → `400`) |
 | `image` | `Template` \| image spec | — | Inline build instead of `template` — [declarative builder](../declarative-builder.md) |
 | `name` | string | — | ≤ 63 chars, `^[A-Za-z0-9][A-Za-z0-9 ._-]*$`, unique per org among active sandboxes |
 | `type` | `persistent` \| `ephemeral` | `persistent` | Picks the auto-lifecycle defaults |
+
+Resources:
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
 | `cpu` | int 1–16 | template default, else 1 | Template minimum enforced (`400`) |
 | `ram_mb` | int 128–32768 | template default, else 512 | camelCase `ramMb` also accepted |
 | `disk_gb` | int 1–100 | template default, else 2 | Grow-only after create; `diskGb` alias |
 | `gpus` | int 0–8 | 0 | Needs the org GPU flag (`403 gpu_not_enabled`) |
 | `region` | string | template's, else any | Unknown → `400` with `valid_regions` — [regions](../regions.md) |
-| `env` | `Record<string, string>` | `{}` | Exported into the guest at boot; `envVars` is an alias (both merge, `envVars` wins) |
+
+Boot environment and lifecycle:
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `env` | `Record<string, string>` | `{}` | Set in the sandbox at boot; `envVars` is an alias (both merge, `envVars` wins) |
 | `language` | `python` \| `bash` \| `node` \| `sh` | `python` | Default for `runCode` — [exec](../exec.md) |
 | `auto_stop_minutes` | int 0–43200 | by `type` | 0 = never |
 | `auto_archive_days` | int 0–365 | 7 | Clamped to the org retention max (≤ 30) |
 | `auto_delete_days` | int 0–365 | by `type` | 0 = never |
+
+Access and storage:
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
 | `ssh_keys` | string[] | `[]` | OpenSSH public keys → `/root/.ssh/authorized_keys` |
 | `volume_ids` | string[] | `[]` | Must be `available` and on one host — [volumes](../volumes.md) |
 | `metadata` | object | `{}` | ≤ 16 KiB serialized; reserved keys `pool`, `maintenance`, `vmDisk` stripped |
 | `expose` | `[{ port, public?, ttl_seconds? }]` | — | Max 8; applied on a waited create that reaches `running` — [networking](../networking.md) |
-
-Raw-HTTP-only body fields (`runtime`, `skipWarmPool`, `templateID`, `wait`) are documented in the [API reference](/docs/api).
 
 ### `client.templates` and the `Template` builder
 
@@ -179,15 +192,15 @@ Lifecycle events POSTed to your endpoint, HMAC-signed (`x-pt-signature`). See [w
 | `refresh()` | Re-fetch `SandboxState`; updates `hostId`/`name` on the handle |
 | `waitRunning({ timeoutMs?, intervalMs? })` | Poll until `running` (default 30 s / 250 ms) |
 | `waitState(target, opts?)` | Poll until `target`; terminal state (`failed-*`, `deleted`) throws |
-| `stop({ waitForStopped?, waitTimeoutMs? })` | Stop the VM, keep identity + disk; optional server-side wait |
+| `stop({ waitForStopped?, waitTimeoutMs? })` | Stop the sandbox, keep its identity and disk; optional server-side wait |
 | `start({ waitForRunning?, waitTimeoutMs? })` | Start a stopped/archived sandbox; same wait semantics |
-| `pause()` / `resume()` | Pause/resume the VM |
+| `pause()` / `resume()` | Pause and resume the sandbox |
 | `resize({ cpu?, ram_mb?, disk_gb? })` | Resize a **stopped** sandbox, cold-boot at the new size; `disk_gb` only grows |
 | `rename(name)` | Set/clear label (`null` clears); clash → 409 |
-| `archive()` | Archive to reclaim host resources |
+| `archive()` | Archive to free resources |
 | `delete()` / `kill()` | Destroy (`kill` is an alias) |
 
-### Snapshots & persistence
+### Snapshots and persistence
 
 See [snapshots](../snapshots.md).
 
@@ -198,7 +211,7 @@ See [snapshots](../snapshots.md).
 | `restore({ snapshotId? })` | Roll **this** sandbox back (latest when omitted) |
 | `clone({ snapshotId? })` | Boot a **new** sandbox from a snapshot; source keeps running |
 | `fork()` | Snapshot + boot a running twin in one call |
-| `backup()` / `restoreFromBackup()` | Off-host backup; restore 409s when no backup exists |
+| `backup()` / `restoreFromBackup()` | Durable backup; restore 409s when no backup exists |
 
 ### Execution
 
@@ -225,7 +238,7 @@ See [filesystem](../filesystem.md).
 | `files.replace(path, find, replace, { glob? })` | In-place regex find/replace across files |
 | `files.watch(path, { intervalMs?, maxSeconds? })` | Async iterator of `ready` / `change` / `heartbeat` events; ends after `maxSeconds` (default 300) |
 
-Keep `files.write` bodies under 16 MiB — larger writes fail through the vsock path. For bulk data, attach a [volume](../volumes.md) or fetch inside the guest with `exec`.
+Keep `files.write` bodies under 16 MiB — larger writes fail. For bulk data, attach a [volume](../volumes.md) or fetch inside the guest with `exec`.
 
 ### Networking
 
@@ -237,14 +250,14 @@ See [networking](../networking.md).
 | `unexpose(port)` | Tear down the exposure |
 | `exposedUrl(port)` | URL from the create-time inline `expose`, or `null` |
 | `revokeExposeToken(token, reason?)` | Kill one leaked preview token; the port stays up |
-| `setEgressPolicy({ mode, cidrs })` | Outbound policy — `mode` names the list's role: `'allow'` = listed CIDRs blocked (deny-list), `'deny'` = listed CIDRs allowed (allow-list) |
+| `setEgressPolicy({ mode, cidrs })` | Outbound policy: `'allow'` blocks the listed CIDRs (deny-list), `'deny'` allows only the listed CIDRs (allow-list) |
 | `addSshKeys(keys)` | Replace `/root/.ssh/authorized_keys` |
 
 ### Observability
 
 | Method | Description |
 |---|---|
-| `metrics()` | Allocated resources + live cpu/mem/disk (live values `null` until the first heartbeat sample) |
+| `metrics()` | Allocated resources + live cpu/mem/disk (live values `null` until the first sample) |
 | `usage({ sinceMs? })` | Cumulative billed usage + live utilisation |
 
 ## Handle errors

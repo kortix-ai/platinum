@@ -40,7 +40,7 @@ The example uses the fields you reach for most:
 | `template` | `pt-base` | Template to boot from — or `image` for an inline [build](declarative-builder.md); the two are mutually exclusive |
 | `type` | `persistent` | `persistent` never auto-stops; `ephemeral` applies the auto-lifecycle defaults (see [Lifecycle](#lifecycle)) |
 | `cpu` · `ram_mb` · `disk_gb` | template's defaults | Resource shape; template minimums are enforced |
-| `env` | `{}` | Environment variables exported into the guest at boot |
+| `env` | `{}` | Environment variables set in the sandbox at boot |
 | `expose` | — | Ports to publish in the same round-trip as create — [networking](networking.md) |
 | `region` | template's, else any | Where to place the sandbox — [regions](regions.md) |
 | `metadata` | `{}` | Arbitrary JSON (≤ 16 KiB) echoed back on reads |
@@ -64,38 +64,32 @@ The create errors worth handling in code — the [API reference](/docs/api) has 
 
 | State | Meaning |
 |---|---|
-| `provisioning` | cold spawn in progress |
-| `starting` · `resuming` · `unarchiving` | transient — coming up |
+| `provisioning` | first boot in progress |
+| `starting` · `resuming` · `unarchiving` · `restoring` | coming up |
 | `running` | reachable, exec works |
 | `stopping` · `stopped` | frozen to disk |
-| `archiving` · `archived` | tar+zstd in object storage, local disk freed |
-| `restoring` | re-spawn from backup in progress |
-| `migrating` | mid cross-host move — operator-initiated, or automatic when `start`/`resume` can't run on the original host |
-| `failed-start` | VM failed to come up; `start` retries it if it has previously run |
-| `deleted` | tombstoned — 404 on GET, hidden from every list |
+| `archiving` · `archived` | in cold storage, local disk freed |
+| `failed-start` | didn't come up; `start` retries if it ran before |
+| `deleted` | gone — 404 on GET, hidden from every list |
 
-Only `running` bills compute (cpu + ram, sampled every 60 s). `stopped` bills local storage only when the operator enables storage billing. `archived` bills nothing. See [billing](billing.md).
+Only `running` bills compute. `stopped` bills local storage; `archived` bills nothing. See [billing](billing.md).
 
 ### Auto-lifecycle
 
-`type` picks the defaults. Explicit `auto_*` values in the create body always win, including explicit `0`:
+`type` picks the defaults. Explicit `auto_*` values in the create body always win, including `0`:
 
 | `type` | `auto_stop_minutes` | `auto_archive_days` | `auto_delete_days` |
 |---|---|---|---|
 | `persistent` (default) | 0 (never) | 7 | 0 (never) |
 | `ephemeral` | 15 | 7 | 30 |
 
-The reconciler checks every 10 s:
+- `auto_stop_minutes` — stop a `running` sandbox after it sits idle this long.
+- `auto_archive_days` — archive it after this many days `stopped`.
+- `auto_delete_days` — delete it this many days after it was stopped.
 
-| Field | Trigger | Action |
-|---|---|---|
-| `auto_stop_minutes` | `running`, idle for N min | freeze to disk, same as `stop` |
-| `auto_archive_days` | `stopped` for ≥ N days | archive to object storage |
-| `auto_delete_days` | `archived`, stopped ≥ N days ago | soft-delete |
+The delete clock runs from the stop, not the archive: with `auto_archive_days: 7, auto_delete_days: 30`, deletion happens 30 days after the stop. Every start resets the idle window.
 
-The delete clock runs from the stop, not the archive: with `auto_archive_days: 7, auto_delete_days: 30`, deletion happens 30 days after the stop. Every start resets the idle window. An operator-set `PT_MAX_AUTO_STOP_MINUTES` caps the idle window even over an explicit `0`.
-
-Activity is any request that reaches the guest: exec, run-code, every file operation, `GET /:id/metrics`, the terminal, and HTTP through an exposed port. A dashboard polling metrics keeps a sandbox alive indefinitely. Plain `GET /:id` does not count.
+Activity is any request that reaches the sandbox: exec, run-code, every file operation, `GET /:id/metrics`, the terminal, and HTTP through an exposed port. A dashboard polling metrics keeps a sandbox alive indefinitely. Plain `GET /:id` does not count.
 
 ## List
 
@@ -132,7 +126,7 @@ sbx = client.sandboxes.connect("sbx_01K…")
 curl "$PT_API_URL/v1/sandboxes/$SBX" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-The row carries the spec and state, plus `region`, `internalIp`, `exposedPorts`, `metadata`, `backupState` / `lastBackupAt`, `errorMessage`, and timestamps. `agent_ready` reports guest liveness: `true`, `false`, or `null` (unknown). Live gauges and billing counters live at `GET /:id/metrics` and `GET /:id/usage` (`sbx.metrics()`, `sbx.usage()`; `pt sandbox metrics $SBX`).
+The row carries the spec and state, plus `region`, `internalIp`, `exposedPorts`, `metadata`, `backupState` / `lastBackupAt`, `errorMessage`, and timestamps. `agent_ready` reports whether the sandbox is reachable: `true`, `false`, or `null` (unknown). Live gauges and billing counters live at `GET /:id/metrics` and `GET /:id/usage` (`sbx.metrics()`, `sbx.usage()`; `pt sandbox metrics $SBX`).
 
 ## Rename
 
@@ -170,7 +164,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/stop?wait_for_state=stopped" -H "Aut
 curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/start?wait_for_state=running" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-`stop` writes a memory snapshot where possible; `start` resumes it with processes intact. Warm-pool-origin sandboxes stop disk-only — `start` cold-boots the kept disk. `start` on an `archived` sandbox auto-unarchives first. It retries a `failed-start` sandbox that has previously run, and returns `402 insufficient_credits` on an empty org balance. `/pause` and `/resume` are near-aliases of stop/start. Point retry logic at `/start` — `/resume` rejects `failed-start` with `409`.
+`stop` writes a memory snapshot where possible, and `start` resumes it with processes intact. `start` on an `archived` sandbox unarchives it first. It retries a `failed-start` sandbox that has run before, and returns `402 insufficient_credits` on an empty org balance. `/pause` and `/resume` are near-aliases of stop/start — but point retry logic at `/start`, since `/resume` rejects `failed-start` with `409`.
 
 ## Resize
 
@@ -203,7 +197,7 @@ sbx.delete()
 curl -X DELETE "$PT_API_URL/v1/sandboxes/$SBX" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-Delete is asynchronous: the call returns immediately and the host reaps the VM and its disk. The row is soft-deleted, so [audit](audit.md) history is preserved. `POST /v1/sandboxes/sweep-failed` bulk-deletes all `failed-start` sandboxes in your org.
+Delete is asynchronous: the call returns immediately, and the sandbox and its disk are torn down in the background. The row is soft-deleted, so [audit](audit.md) history is preserved. `POST /v1/sandboxes/sweep-failed` bulk-deletes all `failed-start` sandboxes in your org.
 
 ## Archive
 
@@ -224,12 +218,10 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/archive" -H "Authorization: Bearer $
 curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/start?wait_for_state=running" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-Archiving frees the local disk; any state other than `stopped` returns `409`. `auto_archive_days` runs the same path automatically. While `archived`, nothing bills — no compute, no storage sampling ([billing](billing.md)).
+Archiving frees the local disk. Any state other than `stopped` returns `409`. `auto_archive_days` runs the same path automatically. While `archived`, nothing bills — no compute, no storage ([billing](billing.md)).
 
-There is no separate unarchive endpoint — `start` (or `resume`) is the restore. Duration depends on archive size. Restores prefer the original host. When the archive is in object storage and that host is gone, the scheduler re-places the sandbox on a host with a compatible CPU family (the archived memory snapshot is CPU-bound).
-
-On deployments without object storage the archive stays on the original host's disk — the restore must run there. The `archiveS3Key` field on the row tells you which case you're in.
+There is no separate unarchive endpoint: `start` (or `resume`) is the restore. How long it takes depends on the archive size.
 
 ## Snapshot and fork
 
-Beyond stop/start, a running sandbox can be snapshotted (disk + memory, point-in-time), restored, cloned into a new sandbox, or forked live. Running sandboxes also take continuous filesystem backups, restorable onto a fresh host. See [snapshots](snapshots.md).
+Beyond stop/start, a running sandbox can be snapshotted (disk + memory, point-in-time), restored, cloned into a new sandbox, or forked live. Running sandboxes also take continuous filesystem backups you can restore later. See [snapshots](snapshots.md).

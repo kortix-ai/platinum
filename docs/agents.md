@@ -4,11 +4,11 @@ title: AI agents
 description: MCP server, agent skill, llms.txt, OpenAPI — wire Platinum into any agent.
 ---
 
-Platinum plugs into any agent: MCP server, agent skill, llms.txt, OpenAPI. Each sandbox is its own microVM — agent-generated code runs behind a hypervisor boundary. Start with the [Quickstart](quickstart.md), then the [TypeScript](sdk/typescript.md) or [Python](sdk/python.md) SDK.
+Platinum plugs into any agent through an MCP server, an agent skill, llms.txt, and an OpenAPI spec. Each sandbox is an isolated microVM — a safe place to run agent-generated code. Start with the [Quickstart](quickstart.md), then the [TypeScript](sdk/typescript.md) or [Python](sdk/python.md) SDK.
 
 ## Run the MCP server
 
-The server exposes 20 sandbox tools to any MCP-capable client over stdio JSON-RPC. Run it from a repo checkout after `bun install` in `packages/mcp`.
+The MCP server exposes 20 sandbox tools to any MCP client. Run it from a repo checkout after `bun install` in `packages/mcp`.
 
 One config works for Claude Code (`.mcp.json` at the project root, or `claude mcp add --scope user`), Cursor (`.cursor/mcp.json`), and Windsurf (`~/.codeium/windsurf/mcp_config.json`):
 
@@ -27,7 +27,7 @@ One config works for Claude Code (`.mcp.json` at the project root, or `claude mc
 }
 ```
 
-Mint `PT_TOKEN` under [API keys](api-keys.md) — the server won't start without it (exit code 2). On startup it prints its success signal to stderr:
+Mint `PT_TOKEN` under [API keys](api-keys.md); the server won't start without it. On startup it prints a ready line:
 
 ```
 [platinum-mcp] ready · API=https://api.platinum.dev · v0.1.0
@@ -44,28 +44,15 @@ Mint `PT_TOKEN` under [API keys](api-keys.md) — the server won't start without
 | Git | `git_clone` |
 | Templates / metrics | `template_list` `template_from_image` `metrics` |
 
-Tool JSON schemas come back from `tools/list`. `git_clone` wraps `exec`. Exec and file semantics: [Exec](exec.md), [Filesystem](filesystem.md).
+`git_clone` wraps `exec`. For exec and file behavior, see [Exec](exec.md) and [Filesystem](filesystem.md).
 
-Sessions keep a working directory across `session_exec` calls. They live in the MCP server's memory and don't survive a restart. Env vars and background processes don't persist between calls.
+Sessions keep a working directory across `session_exec` calls. They don't survive a server restart, and env vars and background processes don't persist between calls.
 
-`sandbox_create` defaults to the `pt-base` template — busybox only, no Python, Node, git. Build a runtime-capable template (`template_from_image`, e.g. `python:3.13-slim`), or `run_code` and `git_clone` fail.
-
-### Smoke-test it
-
-```bash
-PT_API_URL=https://api.platinum.dev PT_TOKEN=pt_live_… bun <repo>/packages/mcp/index.ts <<EOF
-{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}
-{"jsonrpc":"2.0","method":"notifications/initialized"}
-{"jsonrpc":"2.0","id":2,"method":"tools/list"}
-{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sandbox_list","arguments":{"limit":1}}}
-EOF
-```
-
-Expect the ready banner on stderr and all 20 tools from `tools/list`.
+`sandbox_create` defaults to the `pt-base` template, which is busybox only — no Python, Node, or git. For `run_code` and `git_clone`, build a runtime template first with `template_from_image` (e.g. `python:3.13-slim`).
 
 ## Install the agent skill
 
-Copy `skills/platinum/SKILL.md` (skill name `platinum`), a model-facing SDK cheat sheet, wherever your agent reads skills:
+Copy `skills/platinum/SKILL.md` — an SDK cheat sheet for the model — wherever your agent reads skills:
 
 ```bash
 mkdir -p .claude/skills/platinum
@@ -82,7 +69,7 @@ cp <repo>/skills/platinum/SKILL.md .claude/skills/platinum/
 
 ## Fork on uncertain actions
 
-`fork()` returns `{ id, forked_from, snapshot_id, state }`, not a live handle. Connect and wait before exec:
+`fork()` returns an id, not a live handle. Connect and wait for it before you exec:
 
 ```ts
 import { Platinum, Sandbox } from "@platinum-dev/sdk";
@@ -130,7 +117,7 @@ sbx = client.sandboxes.create(
 )
 ```
 
-`GET /v1/billing/usage?group=sandbox` breaks usage down per sandbox — join on `metadata` for attribution. See [Billing](billing.md).
+`GET /v1/billing/usage?group=sandbox` breaks usage down per sandbox. Join on `metadata` for attribution. See [Billing](billing.md).
 
 ## Send SDK-style create bodies
 

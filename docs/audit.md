@@ -4,33 +4,13 @@ title: Audit log
 description: Who did what in your organization, and when.
 ---
 
-The audit log records every control-plane action in your org — who did it, what it touched, and when. Read it in the dashboard's [Audit tab](https://platinum.dev/dashboard#audit) or via `GET /v1/audit`.
+The audit log records what happens in your organization — who did it, what it touched, and when. Read it in the dashboard's [Audit tab](https://platinum.dev/dashboard#audit) or with `GET /v1/audit`.
 
-Only **org owners and admins** can read the log — it exposes member emails, IPs, and admin actions. Everyone else gets `403`. Audit is an account-level route: an API key works only if an owner/admin minted it **and** it has full `*` scope. Resource-scoped and userless keys are denied. See [API keys](api-keys.md).
-
-## What is recorded
-
-| Prefix | Events |
-|---|---|
-| `auth.*` | `sign_up`, `sign_in`, `sign_in_failed`, `sign_out`, `password_changed`, `session_revoked`, `admin_token_used` |
-| `org.*` | `create`, `delete`, `member_invited`, `invite_accepted`, `invite_revoked`, `member_removed`, `member_role_updated`, `gpu_enabled_set`, `internal_set` |
-| `apikey.*` | `created`, `revoked` |
-| `sandbox.*` | `create`, `create.no_capacity`, `create.rate_limited`, `exec`, `run_code`, `rename`, `stop`, `start`, `pause`, `resume`, `snapshot`, `restore`, `clone`, `fork`, `archive`, `backup`, `restore_from_backup`, `resize`, `migrate`, `migrate.failed`, `expose`, `unexpose`, `revoke_token`, `egress_policy`, `sweep_failed`, `delete` |
-| `host.*` | Async command completions written by the data plane: `host.sandbox.<op>.done` / `.failed` (actorType `system`; `metadata.hostId` / `commandId` / `errorMessage`) |
-| `snapshot.*` | `delete` |
-| `volume.*` | `create`, `attach`, `detach`, `delete` |
-| `app.*` | `create`, `update`, `delete`, `deploy`, `rollback`, `stop`, `start`, `restart` |
-| `git_connection.*` | `create`, `delete` |
-| `user.*` | `account_deleted` |
-| `billing.*` | `credits_exhausted_stop` — a sandbox was auto-stopped on exhausted credits |
-| `admin.*` | Platform-staff actions on your org: `org_created`, `invite_resent`, `invite_revoked`. Impersonation and ban events are org-less (super-admin view only, like failed sign-ins) — but actions performed *while* impersonating land in your org trail with `metadata.impersonated_by`. |
-| `unaudited_mutation` | Safety net: any other mutating API call (e.g. template or webhook changes) — records method, path, and HTTP status |
-
-Auditing covers control-plane actions only. `exec` / `run_code` are logged as events, but per-file operations and traffic inside the sandbox are not. Failed sign-ins carry no org, so they don't appear in the org view.
+Only org owners and admins can read the log; everyone else gets `403`. An API key works only if an owner or admin created it and it has full `*` scope — resource-scoped keys are denied. See [API keys](api-keys.md).
 
 ## Query the log
 
-No SDK or CLI method wraps audit — use the raw-request escape hatch.
+No SDK or CLI method wraps the audit log — use the raw-request escape hatch.
 
 ```ts
 import { Platinum } from "@platinum-dev/sdk";
@@ -57,10 +37,10 @@ curl -s "$PT_API_URL/v1/audit?action=sandbox.&status=denied&limit=100" \
   -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-Response:
+The response is a page of rows plus an offset envelope:
 
 ```jsonc
-// 200 — offset pagination envelope
+// 200
 {
   "rows": [
     {
@@ -68,13 +48,9 @@ Response:
       "action": "sandbox.create",
       "resourceType": "sandbox",
       "resourceId": "sbx_01K…",
-      "actorUserId": "usr_01K…",
       "actorEmail": "dev@acme.com",
-      "actorName": "Ada Dev",
       "actorType": "user",
       "status": "ok",
-      "source": "web",
-      "apiKeyId": null,
       "ip": "203.0.113.7",
       "metadata": {},
       "createdAt": "2026-07-07T09:30:00.000Z"
@@ -99,7 +75,7 @@ Response:
 | `metadata` | Action-specific detail (JSON) |
 | `createdAt` | Event time |
 
-Rows written by system producers (billing webhooks, for example) or predating actor attribution have `null` `actorType` / `status` / `source`. Treat `null` status as `ok` — the `status=ok` filter matches them too.
+Some system rows have `null` `actorType` / `status` / `source`; the `status=ok` filter still matches them.
 
 ### Filters
 
@@ -112,10 +88,29 @@ Rows written by system producers (billing webhooks, for example) or predating ac
 | `since` / `until` | Timestamp bounds (ISO-8601) |
 | `limit` / `offset` | Pagination — `limit` 1–200, default 50 |
 
-There is no export endpoint; page with `limit` / `offset`. Full schema: [API reference](/docs/api).
+There is no export endpoint; page through with `limit` / `offset`. Full schema: [API reference](/docs/api).
+
+## What's recorded
+
+The log covers account and sandbox management. Running code is logged as an event, but file operations and traffic inside a sandbox are not.
+
+| Prefix | Events |
+|---|---|
+| `auth.*` | `sign_up`, `sign_in`, `sign_in_failed`, `sign_out`, `password_changed`, `session_revoked`, `admin_token_used` |
+| `org.*` | `create`, `delete`, `member_invited`, `invite_accepted`, `invite_revoked`, `member_removed`, `member_role_updated`, `gpu_enabled_set`, `internal_set` |
+| `apikey.*` | `created`, `revoked` |
+| `sandbox.*` | `create`, `exec`, `run_code`, `rename`, `stop`, `start`, `pause`, `resume`, `snapshot`, `restore`, `clone`, `fork`, `archive`, `backup`, `restore_from_backup`, `resize`, `expose`, `unexpose`, `revoke_token`, `egress_policy`, `delete` |
+| `snapshot.*` | `delete` |
+| `volume.*` | `create`, `attach`, `detach`, `delete` |
+| `app.*` | `create`, `update`, `delete`, `deploy`, `rollback`, `stop`, `start`, `restart` |
+| `git_connection.*` | `create`, `delete` |
+| `user.*` | `account_deleted` |
+| `billing.*` | `credits_exhausted_stop` — a sandbox was auto-stopped on exhausted credits |
+| `admin.*` | Platform-staff actions on your org. Actions taken while an admin impersonates a member land here too, tagged `metadata.impersonated_by`. |
+| `unaudited_mutation` | Any other mutating call (e.g. template or webhook changes), with its method, path, and status |
 
 ## Retention
 
-Each org keeps its most-recent **10,000** rows for up to **90 days** (platform defaults; per-org overrides exist). Older or excess rows are purged by a background sweep. Platform-forensics rows (org-less `admin.*` / security events) are exempt.
+Each org keeps its most recent **10,000** rows for up to **90 days**. Older or excess rows are removed automatically.
 
-Looking for sandbox logs? There is no log-streaming endpoint. Capture process output via [exec](exec.md) (`stdout`/`stderr` on completion), watch file changes with [filesystem watch](filesystem.md), get lifecycle events pushed via [webhooks](webhooks.md), or attach an interactive [terminal](terminal.md).
+Looking for logs from inside a sandbox? There is no log stream. Capture process output with [exec](exec.md) (`stdout` / `stderr` on completion), watch file changes with [filesystem watch](filesystem.md), receive lifecycle events via [webhooks](webhooks.md), or attach an interactive [terminal](terminal.md).

@@ -29,7 +29,7 @@ pt webhook create --url https://your.app/hooks/platinum \
   --events sandbox.created,sandbox.deleted
 ```
 
-`secret_returned_once` in the 201 response is the only place the signing secret ever appears. It is encrypted at rest and never echoed by any later endpoint.
+This is the only place the signing secret ever appears. Save it now — no later endpoint returns it.
 
 ## Receive a delivery
 
@@ -50,7 +50,7 @@ x-pt-signature:           sha256=<hex>
 }
 ```
 
-The body is always `{ event, org_id, ts, data }`. There is no timestamp header — for replay defense, compare the signed `ts` field against your clock.
+The body is always `{ event, org_id, ts, data }`. There is no timestamp header. For replay protection, compare the `ts` field against your clock.
 
 ## Verify the signature
 
@@ -75,7 +75,7 @@ def verify(sig: str, raw_body: bytes, secret: str) -> bool:
     return hmac.compare_digest(sig, expect)
 ```
 
-MAC the raw request bytes, not re-serialized JSON — re-encoding changes whitespace and breaks the HMAC.
+Sign the raw request bytes, not re-serialized JSON. Re-encoding changes whitespace and breaks the signature.
 
 ## Handle retries
 
@@ -85,7 +85,7 @@ Respond **2xx within 5 seconds**. Anything else — non-2xx, timeout, connection
 |---|---|---|---|---|---|---|
 | Delay | immediate | 30 s | 2 min | 10 min | 1 h | 6 h |
 
-The retry loop scans every 30 s, so delays quantize to that tick. After the 6th failure the delivery is marked `dead_letter`. Deliveries for a deleted or paused webhook dead-letter at their next scheduled retry.
+After the 6th failure the delivery is marked `dead_letter`. Deliveries for a deleted or paused webhook dead-letter at their next retry.
 
 ### Inspect and retry deliveries
 
@@ -142,7 +142,7 @@ Subscribe with exact names or `["*"]` (default — everything).
 | `org.usage_alert` | org spend crosses a configured alert threshold | `spend_micros, alert_micros` |
 | `org.usage_limit_reached` | org spend crosses 50 / 80 / 90 / 100% of its hard limit (once per threshold per period; `blocked` is `true` only at ≥100%) | `pct, spend_micros, limit_micros, blocked` |
 
-Patterns like `"sandbox.*"` are rejected with 400. `snapshot.created` / `snapshot.removed` validate but are reserved — never emitted. `ping` is synthetic, sent only by the test endpoint.
+Patterns like `"sandbox.*"` are rejected with 400. `ping` is sent only by the test endpoint.
 
 ## Configure a webhook
 
@@ -156,4 +156,4 @@ Cap: **20 webhooks per org** — the 21st create returns 409.
 
 ## Use a public URL
 
-URLs resolving to loopback, link-local, private (10/8, 172.16/12, 192.168/16), or CGNAT (100.64/10 — includes Tailscale) addresses are rejected with 400. The check re-runs on every delivery attempt, with the vetted IP pinned. Test locally through a public tunnel URL. Self-hosters can set `PT_WEBHOOK_ALLOW_PRIVATE=1` on the control plane — never in multi-tenant deployments.
+Your endpoint must be publicly reachable. URLs that resolve to loopback, link-local, or private network addresses are rejected with 400. To test against a local server, expose it through a public tunnel URL.
