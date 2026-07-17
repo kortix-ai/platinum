@@ -4,9 +4,9 @@ title: Templates
 description: Custom rootfs images with baked packages, files, and default specs.
 ---
 
-A template is a custom rootfs with packages, files, and default specs baked in. Sandboxes created with `"template": "<name>"` get their own copy — the template itself is never mutated. Builds run in the background: `building` → `ready` or `failed` ([Build behavior](#build-behavior)).
+A template is a reusable image — your packages, files, and default CPU/RAM/disk baked in. Creating a sandbox boots a fresh copy; the template itself never changes. Builds run in the background (`building` → `ready` or `failed`).
 
-When neither `template` nor `image` is set, [sandbox create](sandboxes.md) falls back to the stock global **`pt-base`** — minimal Alpine/busybox rootfs with the in-VM agent, no `python3`, `node`, or `bash`. Build from an image like `python:3.13-slim` for anything more. Manage templates in the [dashboard](https://platinum.dev/dashboard#templates).
+With no `template` or `image`, create uses **`pt-base`** — a minimal base with no Python, Node, or bash. Build from an image like `python:3.13-slim` for more, and manage templates in the [dashboard](https://platinum.dev/dashboard#templates).
 
 ## Choose a build route
 

@@ -409,6 +409,23 @@
 }
 .pt-action-pop a:hover { background: color-mix(in oklab, var(--pt-accent) 8%, var(--color-fd-popover)); }
 
+/* ── "On this page" TOC: one straight rail, no nested-indent bend ──
+   Fumadocs draws a per-item SVG rail that jogs right for nested headings.
+   Hide those SVGs, flatten every item to one indent, and render a single
+   vertical line via a per-item ::before (segments stack into one straight
+   rail; the active item's segment takes the accent colour). */
+.pt-docs-root #nd-toc a > svg { display: none; }
+.pt-docs-root #nd-toc a { padding-inline-start: 18px !important; position: relative; }
+.pt-docs-root #nd-toc a::before {
+  content: '';
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 7px;
+  width: 1px;
+  background: var(--color-fd-border);
+}
+.pt-docs-root #nd-toc a[data-active='true']::before { background: var(--pt-accent); }
+
 /* ── Ask-AI ── */
 .pt-ai-fab {
   position: fixed;

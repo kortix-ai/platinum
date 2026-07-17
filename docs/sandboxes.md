@@ -51,20 +51,6 @@ Every option — type, default, validation rule — lives in the reference for t
 - Python: [`sandboxes.create` kwargs](sdk/python.md#sandboxescreate)
 - Raw HTTP: [`POST /v1/sandboxes`](/docs/api)
 
-Unknown fields are stripped silently — `timeoutMs`, `timeout`, and `autoPause` are not accepted. A create that relies on `timeoutMs` for auto-shutdown gets a sandbox that never auto-stops and keeps billing. Use `auto_stop_minutes` or `type: "ephemeral"`.
-
-Response — `201` with `state: "provisioning"` unless you waited:
-
-```jsonc
-{
-  "id": "sbx_01K…", "name": null, "state": "running",
-  "host_id": "host_01K…", "via": "cold-boot",          // or "restore" (snapshot fast-path)
-  "exposed": [{ "port": 8000, "url": "https://…", "token": "…", "public": false }]
-}
-```
-
-To block server-side, pass `waitForRunning` (TS), `wait_for_running=True` (Python), or `?wait_for_state=running&wait_timeout_ms=60000` on raw HTTP. The same query works on `/stop`, `/start`, and `/resume`. `wait_timeout_ms` defaults to 30000 and caps at 60000; a slower boot returns whatever state was reached.
-
 The create errors worth handling in code — the [API reference](/docs/api) has the full set per endpoint:
 
 | Status | When |
