@@ -27,10 +27,22 @@ describe('compat pagination', () => {
 
 describe('sandbox access token', () => {
   it('preserves authorization context and is sandbox-bound', () => {
+    process.env.PT_COMPAT_TOKEN_SECRET = 'test-compat-secret';
     const token = mintEnvdAccessToken(auth, 'abc123');
     expect(verifyEnvdAccessToken(token, 'abc123')).toEqual(auth);
     expect(verifyEnvdAccessToken(token, 'other')).toBeNull();
     expect(verifyEnvdAccessToken(token + 'x', 'abc123')).toBeNull();
+  });
+
+  it('fails closed when no real signing secret is configured', () => {
+    delete process.env.PT_COMPAT_TOKEN_SECRET;
+    delete process.env.EDGE_HMAC_SECRET;
+    delete process.env.ADMIN_TOKEN;
+    // Mint refuses, and verify rejects everything — the channel is unusable
+    // rather than universally forgeable with the public default secret.
+    expect(() => mintEnvdAccessToken(auth, 'abc123')).toThrow();
+    expect(verifyEnvdAccessToken('forged.signature', 'abc123')).toBeNull();
+    process.env.PT_COMPAT_TOKEN_SECRET = 'test-compat-secret';
   });
 });
 

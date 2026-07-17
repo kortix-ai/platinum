@@ -84,11 +84,17 @@ describe('daytona adapters', () => {
 
   it('maps neutral sandbox -> daytona Sandbox with started state + GiB memory', () => {
     const n = rowToNeutral(sampleRow) as NeutralSandbox;
-    const s = dt.toDaytonaSandbox(n, 'sbx.example.dev');
+    const s = dt.toDaytonaSandbox(n, 'sbx.example.dev', 'https://toolbox.example.dev', 'org_test');
     expect(s.id).toBe('01abcxyz');
     expect(s.state).toBe('started');
     expect(s.memory).toBe(2);          // 2048 MB -> 2 GiB
     expect(s.autoArchiveInterval).toBe(7 * 1440); // days -> minutes
     expect(s.runnerDomain).toBe('sbx.example.dev');
+    // required-by-SDK fields that must always be present & non-null
+    expect(s.user).toBe('root');
+    expect(s.gpu).toBe(0);
+    expect(s.networkBlockAll).toBe(false);
+    expect(s.organizationId).toBe('org_test');
+    expect(s.toolboxProxyUrl).toBe('https://toolbox.example.dev');
   });
 });

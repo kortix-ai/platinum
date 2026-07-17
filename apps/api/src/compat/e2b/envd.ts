@@ -60,10 +60,14 @@ function unary<T extends DescMessage>(req: Request, schema: T, value: Parameters
   });
 }
 
+// Max epoch-ms a protobuf Timestamp can represent (year 9999). Guard against a
+// missing/garbage mtime so encoding the response can never throw.
+const MAX_TS_MS = 253402300799000;
 function entry(path: string, value: NeutralFileEntry) {
-  const modifiedTime = value.mtimeMs == null ? undefined : {
-    seconds: BigInt(Math.floor(value.mtimeMs / 1000)),
-    nanos: Math.floor(value.mtimeMs % 1000) * 1_000_000,
+  const ms = value.mtimeMs;
+  const modifiedTime = ms == null || !Number.isFinite(ms) || ms < 0 || ms > MAX_TS_MS ? undefined : {
+    seconds: BigInt(Math.floor(ms / 1000)),
+    nanos: Math.floor(ms % 1000) * 1_000_000,
   };
   return {
     name: value.name,
@@ -74,6 +78,15 @@ function entry(path: string, value: NeutralFileEntry) {
     permissions: typeof value.mode === 'string' ? value.mode : value.mode.toString(8),
     owner: 'root', group: 'root', modifiedTime, metadata: {},
   };
+}
+
+// The HTTP `/files` write response is parsed by the SDK as `WriteInfo` =
+// { name, type: 'file'|'dir', path }. It must be plain JSON — the protobuf
+// `entry()` above carries BigInt (size / mtime seconds), which `Response.json`
+// (JSON.stringify) cannot serialize, so build a JSON-safe object here instead.
+function writeInfoJson(target: string): Record<string, unknown> {
+  const name = target.substring(target.lastIndexOf('/') + 1) || target;
+  return { name, type: 'file', path: target.startsWith('/') ? target : `/${target}` };
 }
 
 async function handleFiles(req: Request, auth: any, sandboxId: string, url: URL): Promise<Response> {
@@ -102,12 +115,12 @@ async function handleFiles(req: Request, auth: any, sandboxId: string, url: URL)
         if (!(value instanceof File)) continue;
         const target = path || value.name;
         await files.writeFile(auth, sandboxId, target, new Uint8Array(await value.arrayBuffer()));
-        written.push(entry(target.substring(0, target.lastIndexOf('/')) || '/', await files.stat(auth, sandboxId, target)));
+        written.push(writeInfoJson(target));
       }
     } else {
       if (!path) throw new CompatError(400, 'path required', 'invalid_argument');
       await files.writeFile(auth, sandboxId, path, new Uint8Array(await req.arrayBuffer()));
-      written.push(entry(path.substring(0, path.lastIndexOf('/')) || '/', await files.stat(auth, sandboxId, path)));
+      written.push(writeInfoJson(path));
     }
     return Response.json(written);
   }
@@ -146,10 +159,24 @@ async function handleFilesystemRpc(req: Request, auth: any, sandboxId: string, m
   return envdError(501, `filesystem method ${method} is not implemented`);
 }
 
+// The e2b SDK submits every command as `/bin/bash -l -c <script>`. The default
+// rootfs is busybox with no /bin/bash, so run the inner script under the guest's
+// own `sh` instead of a literal bash that would exit 127. Non-shell argv passes
+// through unchanged.
+function unwrapShellCommand(argv: string[]): string | string[] {
+  const [head, ...rest] = argv;
+  const isShell = head === '/bin/bash' || head === 'bash' || head === '/bin/sh' || head === 'sh';
+  if (isShell) {
+    const ci = rest.indexOf('-c');
+    if (ci >= 0 && rest[ci + 1] != null) return rest[ci + 1];
+  }
+  return argv;
+}
+
 async function handleProcessStart(req: Request, auth: any, sandboxId: string): Promise<Response> {
   const input = decodeMessage(StartRequestSchema, req, new Uint8Array(await req.arrayBuffer()));
   if (!input.process?.cmd) throw new CompatError(400, 'process command required', 'invalid_argument');
-  const result = await exec(auth, sandboxId, [input.process.cmd, ...input.process.args], {
+  const result = await exec(auth, sandboxId, unwrapShellCommand([input.process.cmd, ...input.process.args]), {
     cwd: input.process.cwd,
     env: input.process.envs,
     timeoutMs: 300_000,

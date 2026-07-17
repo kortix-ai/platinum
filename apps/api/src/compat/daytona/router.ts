@@ -37,7 +37,7 @@ function toolboxBase(c: any): string {
 }
 
 function mapped(c: any, sbx: any) {
-  return toDaytonaSandbox(sbx, RUNNER_DOMAIN, toolboxBase(c));
+  return toDaytonaSandbox(sbx, RUNNER_DOMAIN, toolboxBase(c), c.get('auth').orgId);
 }
 
 function listQuery(c: any, name: string): string[] {
@@ -135,11 +135,13 @@ daytonaCompatRoute.get('/:id', async (c) => {
   } catch (e) { return fail(c, e); }
 });
 
-// delete
+// delete — the SDK deserializes the 200 body as a Sandbox, so return the
+// (now-destroyed) sandbox rather than an empty body.
 daytonaCompatRoute.delete('/:id', async (c) => {
   try {
+    const sbx = await svc.getSandbox(c.get('auth'), c.req.param('id'));
     await svc.deleteSandbox(c.get('auth'), c.req.param('id'));
-    return c.body(null, 200);
+    return c.json(mapped(c, { ...sbx, state: 'deleted' }));
   } catch (e) { return fail(c, e); }
 });
 
@@ -153,7 +155,7 @@ daytonaCompatRoute.post('/:id/stop', async (c) => {
   catch (e) { return fail(c, e); }
 });
 daytonaCompatRoute.post('/:id/pause', async (c) => {
-  try { await svc.pauseSandbox(c.get('auth'), c.req.param('id')); return c.body(null, 200); }
+  try { return c.json(mapped(c, await svc.pauseSandbox(c.get('auth'), c.req.param('id')))); }
   catch (e) { return fail(c, e); }
 });
 
@@ -174,24 +176,26 @@ daytonaCompatRoute.get('/:id/toolbox-proxy-url', async (c) => {
 });
 
 // interval setters: /:id/autostop/:interval, /:id/autoarchive/:interval, /:id/autodelete/:interval
+// The SDK deserializes each interval-setter's 200 body as a Sandbox, so return
+// the updated sandbox rather than an empty body.
 daytonaCompatRoute.post('/:id/autostop/:interval', async (c) => {
   try {
-    await svc.setLifecycleTimers(c.get('auth'), c.req.param('id'), { autoStopMinutes: parseInt(c.req.param('interval')) || 0 });
-    return c.body(null, 200);
+    const sbx = await svc.setLifecycleTimers(c.get('auth'), c.req.param('id'), { autoStopMinutes: parseInt(c.req.param('interval')) || 0 });
+    return c.json(mapped(c, sbx));
   } catch (e) { return fail(c, e); }
 });
 daytonaCompatRoute.post('/:id/autoarchive/:interval', async (c) => {
   try {
     const min = parseInt(c.req.param('interval')) || 0;
-    await svc.setLifecycleTimers(c.get('auth'), c.req.param('id'), { autoArchiveDays: min <= 0 ? 0 : Math.max(1, Math.ceil(min / 1440)) });
-    return c.body(null, 200);
+    const sbx = await svc.setLifecycleTimers(c.get('auth'), c.req.param('id'), { autoArchiveDays: min <= 0 ? 0 : Math.max(1, Math.ceil(min / 1440)) });
+    return c.json(mapped(c, sbx));
   } catch (e) { return fail(c, e); }
 });
 daytonaCompatRoute.post('/:id/autodelete/:interval', async (c) => {
   try {
     const min = parseInt(c.req.param('interval'));
-    await svc.setLifecycleTimers(c.get('auth'), c.req.param('id'), { autoDeleteDays: min < 0 ? 0 : Math.max(1, Math.ceil(min / 1440)) });
-    return c.body(null, 200);
+    const sbx = await svc.setLifecycleTimers(c.get('auth'), c.req.param('id'), { autoDeleteDays: min < 0 ? 0 : Math.max(1, Math.ceil(min / 1440)) });
+    return c.json(mapped(c, sbx));
   } catch (e) { return fail(c, e); }
 });
 
@@ -200,7 +204,7 @@ daytonaCompatRoute.get('/:id/ports/:port/preview-url', async (c) => {
   try {
     const port = parseInt(c.req.param('port'));
     const ex = await svc.exposePort(c.get('auth'), c.req.param('id'), port, { public: false });
-    return c.json({ url: ex.url, token: ex.token ?? '', legacyProxyUrl: ex.url });
+    return c.json({ sandboxId: c.req.param('id'), url: ex.url, token: ex.token ?? '', legacyProxyUrl: ex.url });
   } catch (e) { return fail(c, e); }
 });
 

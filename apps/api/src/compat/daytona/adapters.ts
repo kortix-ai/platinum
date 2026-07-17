@@ -46,25 +46,37 @@ function toDaytonaState(s: NeutralState): string {
 
 // neutral sandbox → Daytona Sandbox. memory/disk are GiB; intervals reported
 // back in the units Daytona expects (autostop minutes, archive/delete days×1440).
-export function toDaytonaSandbox(sbx: NeutralSandbox, runnerDomain: string, toolboxProxyUrl?: string): Record<string, unknown> {
-  const labels = {
-    ...sbx.metadata,
-    'daytona.code.toolbox.language': sbx.metadata['daytona.code.toolbox.language'] ?? 'python',
-  };
+// The daytona_api_client `Sandbox` model requires non-null id/organizationId/
+// name/user/env/labels/public/networkBlockAll/target/cpu/gpu/memory/disk/
+// toolboxProxyUrl, so every one of those is emitted with a concrete fallback
+// (the SDK's pydantic StrictStr/StrictInt reject null on a required field).
+export function toDaytonaSandbox(
+  sbx: NeutralSandbox, runnerDomain: string, toolboxProxyUrl: string, orgId: string,
+): Record<string, unknown> {
+  // Daytona `labels` is Dict[str,str] — coerce every metadata value to a string
+  // (Platinum metadata can hold nested telemetry objects like res/agent/vmDisk).
+  const labels: Record<string, string> = {};
+  for (const [k, v] of Object.entries(sbx.metadata ?? {})) {
+    labels[k] = typeof v === 'string' ? v : JSON.stringify(v);
+  }
+  if (labels['daytona.code.toolbox.language'] == null) labels['daytona.code.toolbox.language'] = 'python';
 
   return {
     id: sbx.id,
-    name: sbx.name,
-    organizationId: null,
-    target: sbx.region,
+    name: sbx.name ?? sbx.id,
+    organizationId: orgId,
+    user: 'root',
+    target: sbx.region ?? 'default',
     snapshot: sbx.template,
     state: toDaytonaState(sbx.state),
-    cpu: sbx.cpu,
-    memory: sbx.ramMb != null ? Math.round(sbx.ramMb / 1024) : null,
-    disk: sbx.diskGb,
-    autoStopInterval: sbx.autoStopMinutes,
-    autoArchiveInterval: sbx.autoArchiveDays != null ? sbx.autoArchiveDays * 1440 : null,
-    autoDeleteInterval: sbx.autoDeleteDays != null ? sbx.autoDeleteDays * 1440 : null,
+    cpu: sbx.cpu ?? 0,
+    gpu: 0,
+    memory: sbx.ramMb != null ? Math.round(sbx.ramMb / 1024) : 0,
+    disk: sbx.diskGb ?? 0,
+    networkBlockAll: false,
+    autoStopInterval: sbx.autoStopMinutes ?? 0,
+    autoArchiveInterval: sbx.autoArchiveDays != null ? sbx.autoArchiveDays * 1440 : 0,
+    autoDeleteInterval: sbx.autoDeleteDays != null ? sbx.autoDeleteDays * 1440 : -1,
     labels,
     env: sbx.envVars,
     public: false,

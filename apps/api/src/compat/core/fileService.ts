@@ -39,7 +39,7 @@ export async function listDir(auth: AuthCtx, id: string, path: string): Promise<
     isDir: !!e.is_dir,
     size: e.size ?? 0,
     mode: e.mode ?? 0,
-    mtimeMs: e.mtime_ms ?? (typeof e.mtime === 'number' ? e.mtime * 1000 : undefined),
+    mtimeMs: e.mtime_ms ?? (typeof e.mtime === 'number' ? e.mtime : undefined),
   }));
 }
 
@@ -48,12 +48,13 @@ export async function stat(auth: AuthCtx, id: string, path: string): Promise<Neu
   const res = await internalRequest<any>(auth, 'GET', `/${full}/files/stat`, undefined, { path });
   check(res.status, (res.body as any)?.error);
   const e = res.body ?? {};
-  return { name: path.split('/').pop() ?? path, isDir: !!e.is_dir, size: e.size ?? 0, mode: e.mode ?? 0, mtimeMs: e.mtime_ms ?? (typeof e.mtime === 'number' ? e.mtime * 1000 : undefined) };
+  return { name: path.split('/').pop() ?? path, isDir: !!e.is_dir, size: e.size ?? 0, mode: e.mode ?? 0, mtimeMs: e.mtime_ms ?? (typeof e.mtime === 'number' ? e.mtime : undefined) };
 }
 
 export async function mkdir(auth: AuthCtx, id: string, path: string): Promise<void> {
   const full = await resolveFullId(auth, id);
-  const res = await internalRequest(auth, 'POST', `/${full}/files/mkdir`, { path });
+  // Native /files/mkdir reads `path` from the query string, not the body.
+  const res = await internalRequest(auth, 'POST', `/${full}/files/mkdir`, undefined, { path });
   check(res.status, (res.body as any)?.error);
 }
 

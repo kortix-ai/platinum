@@ -8,7 +8,7 @@ import { authenticateCompat } from '../core/auth';
 import { CompatError } from '../core/sandboxService';
 import { exec, runCode } from '../core/execService';
 import * as fs from '../core/fileService';
-import type { AuthCtx } from '../core/types';
+import type { AuthCtx, NeutralFileEntry } from '../core/types';
 
 type Vars = { auth: AuthCtx };
 
@@ -17,6 +17,21 @@ function fail(c: any, e: unknown) {
   if (e instanceof CompatError) return c.json(err(e.status, e.message, e.code ?? 'error'), e.status as any);
   const status = (e as any)?.status ?? 500;
   return c.json(err(status, e instanceof Error ? e.message : String(e), 'internal'), status);
+}
+
+// daytona_toolbox_api_client `FileInfo` requires non-null group/owner/
+// permissions(str)/mode(str)/modTime(str)/modifiedAt/isDir/size/name.
+function toFileInfo(e: NeutralFileEntry) {
+  const modTime = e.mtimeMs != null ? new Date(e.mtimeMs).toISOString() : '';
+  const permissions = typeof e.mode === 'number'
+    ? (e.mode & 0o777).toString(8).padStart(3, '0')
+    : String(e.mode ?? '0');
+  return {
+    name: e.name, isDir: e.isDir, size: e.size,
+    mode: permissions, permissions,
+    modTime, modifiedAt: modTime,
+    owner: 'root', group: 'root',
+  };
 }
 
 export const daytonaToolboxRoute = new Hono<{ Variables: Vars }>();
@@ -59,7 +74,7 @@ daytonaToolboxRoute.post('/:id/process/code-run', async (c) => {
 daytonaToolboxRoute.get('/:id/files', async (c) => {
   try {
     const entries = await fs.listDir(c.get('auth'), c.req.param('id'), c.req.query('path') ?? '/');
-    return c.json(entries.map((e) => ({ name: e.name, isDir: e.isDir, size: e.size, mode: e.mode, modTime: e.mtimeMs })));
+    return c.json(entries.map(toFileInfo));
   } catch (e) { return fail(c, e); }
 });
 daytonaToolboxRoute.get('/:id/files/download', async (c) => {
@@ -149,7 +164,7 @@ daytonaToolboxRoute.delete('/:id/files', async (c) => {
 daytonaToolboxRoute.get('/:id/files/info', async (c) => {
   try {
     const s = await fs.stat(c.get('auth'), c.req.param('id'), c.req.query('path') ?? '');
-    return c.json({ name: s.name, isDir: s.isDir, size: s.size, mode: s.mode, modTime: s.mtimeMs });
+    return c.json(toFileInfo(s));
   } catch (e) { return fail(c, e); }
 });
 daytonaToolboxRoute.get('/:id/files/find', async (c) => {

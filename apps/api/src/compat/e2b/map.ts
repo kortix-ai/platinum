@@ -34,25 +34,30 @@ export function toNeutralCreate(body: any): NeutralCreateSpec {
 
 // neutral sandbox → e2b Sandbox (getInfo / list item shape). e2b embeds the
 // DNS-safe short id everywhere (`sandboxID`), which is what NeutralSandbox.id is.
+// The SDK's SandboxDetail/ListedSandbox models require clientID, cpuCount,
+// diskSizeMB, endAt, envdVersion, memoryMB, sandboxID, startedAt, state,
+// templateID — all non-null — and `state` must be exactly `running` or `paused`.
 export function toE2bSandbox(sbx: NeutralSandbox): Record<string, unknown> {
-  // e2b's state vocabulary is essentially running | paused | stopped-ish.
-  const e2bState =
-    sbx.state === 'running' ? 'running'
-    : sbx.state === 'stopped' || sbx.state === 'archived' ? 'paused'
-    : sbx.state;
+  // e2b's state enum is only running | paused. Anything not actively running
+  // (provisioning/starting/stopped/archived/…) is surfaced as paused.
+  const e2bState = sbx.state === 'running' ? 'running' : 'paused';
+  const startedAt = sbx.createdAt ?? new Date(0).toISOString();
+  const endAt = sbx.createdAt && sbx.autoStopMinutes
+    ? new Date(Date.parse(sbx.createdAt) + sbx.autoStopMinutes * 60_000).toISOString()
+    : startedAt;
   return {
     sandboxID: sbx.id,
-    templateID: sbx.template,
-    alias: sbx.name,
+    templateID: sbx.template ?? 'unknown',
+    alias: sbx.name ?? undefined,
     clientID: '',
     metadata: sbx.metadata,
     state: e2bState,
-    cpuCount: sbx.cpu,
-    memoryMB: sbx.ramMb,
-    startedAt: sbx.createdAt,
-    endAt: sbx.createdAt && sbx.autoStopMinutes
-      ? new Date(Date.parse(sbx.createdAt) + sbx.autoStopMinutes * 60_000).toISOString()
-      : sbx.createdAt,
+    cpuCount: sbx.cpu ?? 0,
+    memoryMB: sbx.ramMb ?? 0,
+    diskSizeMB: sbx.diskGb != null ? sbx.diskGb * 1024 : 0,
+    envdVersion: '0.6.4',
+    startedAt,
+    endAt,
   };
 }
 
