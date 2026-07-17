@@ -1,18 +1,18 @@
 ---
 icon: Box
 title: Sandboxes
-description: "The core unit: create, name, resize, stop/start, lifecycle TTLs, delete."
+description: "Create, list, rename, stop/start, resize, archive, and delete sandboxes."
 ---
 
-A sandbox is one hardware-isolated microVM, booted from a copy-on-write clone of its template. Everything else — exec, files, ports — happens inside one.
+A sandbox is one microVM booted from a copy-on-write clone of its [template](templates.md) — the isolation boundary is the hypervisor, not a container. Manage them in the [dashboard](https://platinum.dev/dashboard#sandboxes) or via the API ([reference](/docs/api)).
 
-## Create a sandbox
+## Create
 
 ```ts
 import { Platinum } from "@platinum-dev/sdk";
 
-const dn = new Platinum({ url: process.env.PT_API_URL!, token: process.env.PT_TOKEN! });
-const sbx = await dn.sandboxes.create(
+const client = new Platinum({ url: process.env.PT_API_URL!, token: process.env.PT_TOKEN! });
+const sbx = await client.sandboxes.create(
   { template: "pt-base", cpu: 2, ram_mb: 1024, type: "ephemeral" },
   { waitForRunning: true },
 );
@@ -22,8 +22,8 @@ const sbx = await dn.sandboxes.create(
 import os
 from platinum import Platinum
 
-dn = Platinum(token=os.environ["PT_TOKEN"])
-sbx = dn.sandboxes.create(template="pt-base", cpu=2, ram_mb=1024,
+client = Platinum(token=os.environ["PT_TOKEN"], api_url=os.environ["PT_API_URL"])
+sbx = client.sandboxes.create(template="pt-base", cpu=2, ram_mb=1024,
                           type="ephemeral", wait_for_running=True)
 ```
 
@@ -33,85 +33,130 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
   -d '{"template":"pt-base","cpu":2,"ram_mb":1024,"type":"ephemeral"}'
 ```
 
-The full create body:
+The example above uses the fields you reach for most. Every option — with its type, default, and validation rule — lives in the reference for whichever surface you call:
 
-```jsonc
-{
-  "template":          "pt-base",
-  "name":              "ci-runner-1",
-  "type":              "persistent",     // or "ephemeral" — sets the TTL defaults below
-  "cpu":               1,                // 1-16
-  "ram_mb":            256,              // 128-32768
-  "disk_gb":           2,                // 1-100; grow-only after create
-  "gpus":              0,                // 0-8; needs the org gpu_enabled flag (403 otherwise)
-  "region":            "fr-par",         // GET /v1/regions lists valid values
-  "env":               { "OPENAI_API_KEY": "sk-…" },
-  "language":          "python",         // run-code default: python | bash | sh | node
-  "auto_stop_minutes": 30,
-  "auto_archive_days": 7,
-  "auto_delete_days":  30,
-  "ssh_keys":          ["ssh-ed25519 AAA…"],   // injected after boot
-  "volume_ids":        ["vol_…"],              // volumes are host-local
-  "metadata":          { "user_id": 42 },      // max 16 KiB serialized
-  "expose":            [{ "port": 8000 }]      // inline expose, max 8 ports
-}
-```
+- TypeScript: [`sandboxes.create` options](sdk/typescript.md#sandboxescreate)
+- Python: [`sandboxes.create` kwargs](sdk/python.md#sandboxescreate)
+- Raw HTTP: [`POST /v1/sandboxes`](/docs/api)
 
-If `cpu` / `ram_mb` / `disk_gb` are omitted, the template's warm-pool spec applies first, then the template's own defaults, then `1 / 512 / 2`. Also accepted: `templateID`, camelCase `ramMb` / `diskGb`, and `envVars` — the native field behind the `env` alias; if both appear they merge and `envVars` wins. Instead of `template` you can pass an inline `image` build spec — mutually exclusive with `template` (`400`), failed build `502`; see [templates](templates.md). `POST /v1/sandboxes/:id/ssh-keys` replaces `authorized_keys` wholesale later.
+Common fields:
 
-> **Warning:** Not accepted: `timeoutMs`, `timeout`, `autoPause`. Validation strips unknown fields silently — a create that relies on `timeoutMs` for auto-shutdown gets a sandbox that never auto-stops and keeps billing. Use `auto_stop_minutes` or `type: "ephemeral"`.
-
-### Response
-
-```jsonc
-HTTP/1.1 201
-{
-  "id":      "sbx_01K…",
-  "name":    null,
-  "state":   "running",      // "provisioning" unless you waited
-  "host_id": "host_01K…",
-  "via":     "cold-boot",    // or "restore" (warm path)
-  // Present iff the body included `expose: […]` AND state reached `running`
-  // within the wait window. Otherwise call POST /v1/sandboxes/:id/expose later.
-  "exposed": [
-    { "port": 8000, "url": "https://8000-01k….sbx.platinum.dev/?t=…", "token": "…", "public": false }
-  ]
-}
-```
-
-Cold boot takes ~1–3 s. The warm-restore path is on by default and fires when the requested shape exactly matches a warm-pool spec, the placement host holds the snapshot, and no volumes are attached; the response then reports `via: "restore"`.
-
-### Create errors
-
-| Status | When | Body |
+| Field | Default | What it does |
 |---|---|---|
-| 400 | `cpu`/`ram_mb`/`disk_gb` below the template minimum | `{"error":"ram_mb=256 is below the template minimum (8192)","requested":…,"minimum":…}` |
-| 403 | `gpus > 0` without the org `gpu_enabled` flag | `{"code":"gpu_not_enabled"}` |
-| 404 | template not found (includes another org's private template) | `{"error":"template not found"}` |
-| 409 | template not `ready` yet | `{"error":"template not ready","state":"building"}` |
-| 409 | `name` already used by an active sandbox in the org | `{"code":"name_taken"}` |
-| 413 | request body over 256 KiB | `{"error":"request body too large"}` |
-| 429 | org sandbox cap reached — counts live states only; stopped/archived don't count | `{"error":"org sandbox cap reached (N/cap) …","count":…,"cap":…}` |
-| 429 | too many creates in flight for the org | `{"error":"too many starts in flight (N/cap) …"}` |
-| 429 | per-IP spawn rate limit (admin tokens exempt) | `{"error":"spawn rate limit exceeded","limit_per_s":…,"burst":…}` |
-| 503 | no host with free capacity for the shape | `{"error":"no capacity","region":…,"pinned_host":…}` |
-| 503 | creation disabled by the operator kill-switch | `{"code":"creation_disabled"}` |
+| `template` | `pt-base` | Template to boot from — or `image` for an inline [build](declarative-builder.md); the two are mutually exclusive |
+| `type` | `persistent` | `persistent` never auto-stops; `ephemeral` applies the auto-lifecycle defaults (see [Lifecycle](#lifecycle)) |
+| `cpu` · `ram_mb` · `disk_gb` | template's defaults | Resource shape; template minimums are enforced |
+| `env` | `{}` | Environment variables exported into the guest at boot |
+| `expose` | — | Ports to publish in the same round-trip as create — [networking](networking.md) |
+| `region` | template's, else any | Where to place the sandbox — [regions](regions.md) |
+| `metadata` | `{}` | Arbitrary JSON (≤ 16 KiB) echoed back on reads |
 
-Schema-level failures — oversize `metadata`, wrong types — share one shape: `400 {"error":"invalid request body","code":"bad_request","issues":[…]}`.
+> **Warning:** Unknown fields are stripped silently — `timeoutMs`, `timeout`, and `autoPause` are not accepted. A create that relies on `timeoutMs` for auto-shutdown gets a sandbox that never auto-stops and keeps billing. Use `auto_stop_minutes` or `type: "ephemeral"`.
 
-## Wait for running
+Response — `201` with `state: "provisioning"` unless you waited:
 
-Without a wait, create returns `201` with `state: "provisioning"` and you poll `GET /v1/sandboxes/:id`. To block on the server, pass `waitForRunning` (TS) / `wait_for_running=True` (Python), or on raw HTTP:
+```jsonc
+{
+  "id": "sbx_01K…", "name": null, "state": "running",
+  "host_id": "host_01K…", "via": "cold-boot",          // or "restore" (snapshot fast-path)
+  "exposed": [{ "port": 8000, "url": "https://…", "token": "…", "public": false }]
+}
+```
+
+To block server-side, pass `waitForRunning` (TS) / `wait_for_running=True` (Python), or `?wait_for_state=running&wait_timeout_ms=60000` on raw HTTP — `wait_timeout_ms` defaults to 30000, capped at 60000; a slower boot returns whatever state was reached. The same query works on `/stop`, `/start`, and `/resume`.
+
+Create errors:
+
+| Status | When |
+|---|---|
+| 400 | spec below the template minimum · unknown `region` · `template` + `image` together |
+| 402 | `insufficient_credits` — org prepaid balance at zero ([billing](billing.md)) |
+| 403 | `gpu_not_enabled` |
+| 404 | template not found (includes another org's private template) |
+| 409 | template not `ready` · `name_taken` · volume not `available` |
+| 413 | body over 256 KiB |
+| 429 | org sandbox cap (live states only) · too many creates in flight · per-IP spawn rate limit |
+| 501 | `runtime_not_implemented` — registered but unimplemented `runtime` |
+| 502 | inline `image` build failed |
+| 503 | no host capacity for the shape · operator kill-switch |
+
+## Lifecycle
+
+| State | Meaning |
+|---|---|
+| `provisioning` | cold spawn in progress |
+| `starting` · `resuming` · `unarchiving` | transient — coming up |
+| `running` | reachable, exec works |
+| `stopping` · `stopped` | frozen to disk |
+| `archiving` · `archived` | tar+zstd in object storage, local disk freed |
+| `restoring` | re-spawn from backup in progress |
+| `migrating` | mid cross-host move — operator-initiated, or automatic when `start`/`resume` can't run on the original host |
+| `failed-start` | VM failed to come up; `start` retries it if it has previously run |
+| `deleted` | tombstoned — 404 on GET, hidden from every list |
+
+Only `running` bills compute (cpu + ram, sampled every 60 s). `stopped` bills local storage only when the operator enables storage billing; `archived` bills nothing. See [billing](billing.md).
+
+### Auto-lifecycle
+
+`type` picks the defaults; explicit `auto_*` values in the create body always win, including explicit `0`:
+
+| `type` | `auto_stop_minutes` | `auto_archive_days` | `auto_delete_days` |
+|---|---|---|---|
+| `persistent` (default) | 0 (never) | 7 | 0 (never) |
+| `ephemeral` | 15 | 7 | 30 |
+
+The reconciler checks every 10 s:
+
+| Field | Trigger | Action |
+|---|---|---|
+| `auto_stop_minutes` | `running`, idle for N min | freeze to disk, same as `stop` |
+| `auto_archive_days` | `stopped` for ≥ N days | archive to object storage |
+| `auto_delete_days` | `archived`, stopped ≥ N days ago | soft-delete |
+
+The delete clock runs from the stop, not the archive: with `auto_archive_days: 7, auto_delete_days: 30`, deletion happens 30 days after the stop. Every start resets the idle window. An operator-set `PT_MAX_AUTO_STOP_MINUTES` caps the idle window even over an explicit `0`.
+
+Activity is any request that reaches the guest: exec, run-code, every file operation, `GET /:id/metrics`, the terminal, and HTTP through an exposed port. A dashboard polling metrics keeps a sandbox alive indefinitely; plain `GET /:id` does not count.
+
+## List
+
+```ts
+const { rows } = await client.sandboxes.list({ state: "running", limit: 100 });
+for await (const s of client.sandboxes.iterate({ state: "running" })) { /* auto-paginate */ }
+```
+
+```python
+rows = client.sandboxes.list(state="running", limit=100)["rows"]
+for s in client.sandboxes.iter(state="running"):
+    ...
+```
 
 ```bash
-POST /v1/sandboxes?wait_for_state=running&wait_timeout_ms=60000
+curl "$PT_API_URL/v1/sandboxes?state=running&limit=100" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-`wait_timeout_ms` defaults to 30000, capped at 60000; a slower boot returns whatever state was reached. Body `{"wait": true}` equals `?wait_for_state=running`. The same query works on `/stop`, `/start`, and `/resume` — not `/pause`.
+Query params: `state` (filter), `limit` (default 50, max 200), `offset`, and `paginated=true` for a `{ rows, total, offset, limit, has_more }` wrapper (the SDKs always use it). Results are org-scoped; deleted sandboxes never appear.
 
-## Name a sandbox
+## Get
 
-`name` is an optional label: max 63 chars, `/^[A-Za-z0-9][A-Za-z0-9 ._-]*$/`, unique per org among non-deleted sandboxes. Set it at create time or rename later.
+```ts
+const s = await client.sandboxes.get("sbx_01K…");
+const sbx = await client.sandboxes.connect("sbx_01K…");
+```
+
+```python
+s = client.sandboxes.get("sbx_01K…")
+sbx = client.sandboxes.connect("sbx_01K…")
+```
+
+```bash
+curl "$PT_API_URL/v1/sandboxes/$SBX" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+The row carries the spec and state plus `region`, `internalIp`, `exposedPorts`, `metadata`, `backupState` / `lastBackupAt`, `errorMessage`, timestamps, and `agent_ready` — guest liveness as `true`, `false`, or `null` (unknown). Live gauges and billing counters live at `GET /:id/metrics` and `GET /:id/usage` (`sbx.metrics()`, `sbx.usage()`; `pt sandbox metrics $SBX`).
+
+## Rename
+
+`PATCH /v1/sandboxes/:id` updates `name`; `null` or `""` clears it. Collisions return `409 name_taken`.
 
 ```ts
 await sbx.rename("ci-runner-2");
@@ -125,54 +170,6 @@ sbx.rename("ci-runner-2")
 curl -X PATCH "$PT_API_URL/v1/sandboxes/$SBX" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"name":"ci-runner-2"}'
 ```
-
-`null` or `""` clears the label. Collisions on create or rename return `409 {"code":"name_taken"}`.
-
-## Get a sandbox
-
-```ts
-const sbx = await dn.sandboxes.get("sbx_01K…");
-```
-
-```python
-sbx = dn.sandboxes.get("sbx_01K…")
-```
-
-```bash
-curl "$PT_API_URL/v1/sandboxes/$SBX" -H "Authorization: Bearer $PT_TOKEN"
-```
-
-The row carries the spec and state plus `region`, `internalIp`, `exposedPorts`, `metadata`, `backupState` / `lastBackupAt`, `errorMessage`, the timestamps (`createdAt`, `startedAt`, `stoppedAt`, `lastActivityAt`), and `agent_ready` — guest liveness as `true`, `false`, or `null` (unknown). Reading the row does not count as activity. Live gauges and billing counters live at `GET /:id/metrics` and `GET /:id/usage` — `sbx.metrics()` and `sbx.usage({ sinceMs })` / `sbx.usage(since_ms)` in the SDKs.
-
-## Sandbox lifecycle
-
-| State | Meaning |
-|---|---|
-| `provisioning` | cold spawn in progress |
-| `starting` · `resuming` · `unarchiving` | transient — coming up |
-| `running` | reachable, exec works |
-| `stopping` · `stopped` | frozen to disk (cold-boot origin: memory + disk; warm-fork origin: disk only — see [persistence](persistence.md)) |
-| `archiving` · `archived` | tar+zstd in S3, local copy freed |
-| `restoring` | re-spawn from S3 backup in progress |
-| `migrating` | mid cross-host move |
-| `failed-start` | VM failed to come up and was reaped, disk kept; `start` retries it if it has previously run |
-| `deleted` | tombstoned — `GET /:id` returns 404 and the row never appears in any list, admin included |
-
-## List sandboxes
-
-```ts
-const rows = await dn.sandboxes.list({ state: "running", limit: 100 });
-```
-
-```python
-rows = dn.sandboxes.list(state="running", limit=100)
-```
-
-```bash
-curl "$PT_API_URL/v1/sandboxes?state=running&limit=100" -H "Authorization: Bearer $PT_TOKEN"
-```
-
-`limit` defaults to 50, max 200; page with `offset`, or add `?paginated=true` for a `{ rows, total, offset, limit, has_more }` wrapper. To auto-paginate, use `dn.sandboxes.iterate({ state, pageSize })` (TS) / `dn.sandboxes.iter(state, page_size)` (Python). Results are org-scoped; bare `ADMIN_TOKEN` callers can cross orgs with `?org_id=<id>` or `?org_id=*`. Deleted sandboxes are filtered out unconditionally.
 
 ## Stop and start
 
@@ -191,19 +188,12 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/stop?wait_for_state=stopped" -H "Aut
 curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/start?wait_for_state=running" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-For cold-boot-origin sandboxes, `stop` writes a memory snapshot and `start` resumes it with processes intact. Warm-fork-origin sandboxes stop disk-only and `start` cold-boots the kept disk. `start` against an `archived` sandbox auto-unarchives from S3 first; duration depends on archive size.
-
-`/pause` and `/resume` are near-aliases, with two differences:
-
-- `/pause` returns `{"state":"stopping"}` immediately; `/resume` honors `?wait_for_state=` and on a saturated or lost host can return `{"state":"migrating"}`.
-- `/start` accepts a retryable `failed-start` sandbox; `/resume` rejects it with `409`. Point retry logic at `/start`.
-
-> **Warning:** Cross-host snapshot resume between different CPU families (e.g. Xeon Haswell → AMD Zen4) may land at `failed-start` — the memory snapshot is bound to the host CPU feature set. Same-family moves work cleanly.
+`stop` writes a memory snapshot where possible and `start` resumes it with processes intact; warm-pool-origin sandboxes stop disk-only and `start` cold-boots the kept disk. `start` against an `archived` sandbox auto-unarchives first, retries a `failed-start` sandbox that has previously run, and returns `402 insufficient_credits` when the org balance is empty. `/pause` and `/resume` are near-aliases of stop/start; point retry logic at `/start` — `/resume` rejects `failed-start` with `409`.
 
 ## Resize
 
 ```ts
-await sbx.resize({ cpu: 4, ram_mb: 8192, disk_gb: 8 });  // at least one field
+await sbx.resize({ cpu: 4, ram_mb: 8192, disk_gb: 8 });
 ```
 
 ```python
@@ -215,49 +205,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/resize" -H "Authorization: Bearer $P
   -H "Content-Type: application/json" -d '{"cpu":4,"ram_mb":8192,"disk_gb":8}'
 ```
 
-Only `stopped` and `failed-start` sandboxes resize; any other state gets `409 {"code":"sandbox_not_resizable"}`. Ranges match create and template minimums are re-enforced. A same-size request returns `400 no_change`; `disk_gb` can only grow — shrinking returns `400 disk_shrink_unsupported`. Resize discards the stop snapshot and cold-boots at the new size: the disk survives, in-memory state does not.
-
-## Auto-stop, auto-archive, auto-delete
-
-`type` picks the TTL defaults; explicit `auto_*` values in the create body always win, including explicit `0`:
-
-| `type` | `auto_stop_minutes` | `auto_archive_days` | `auto_delete_days` |
-|---|---|---|---|
-| `persistent` (default) | 0 (never) | 7 | 0 (never) |
-| `ephemeral` | 15 | 7 | 30 |
-
-A persistent sandbox therefore archives after 7 days stopped unless you send `auto_archive_days: 0`. Resolved values clamp to the org retention ceiling (30 days max), and an operator-set `PT_MAX_AUTO_STOP_MINUTES` caps the idle window even over an explicit `0`.
-
-The reconciler checks every 10 s:
-
-| Field | Trigger | Action |
-|---|---|---|
-| `auto_stop_minutes` | `GREATEST(last_activity_at, started_at, created_at)` older than N min while `running` | freeze to disk, same as `stop` |
-| `auto_archive_days` | `stopped` for ≥ N days | tar+zstd → S3, free local disk |
-| `auto_delete_days` | `archived` AND stopped ≥ N days ago | drop S3 object, soft-delete row |
-
-Every start or resume resets the idle window. The delete clock runs from `stopped_at` (fallback `created_at`), not from when the archive completed — with `auto_archive_days: 7, auto_delete_days: 30`, deletion happens 30 days after the stop, i.e. 23 days after the archive.
-
-Activity is any request that reaches the guest: exec, run-code, every file operation **including stat and directory listing**, `GET /:id/metrics`, and HTTP through an exposed port. A dashboard polling metrics or stat keeps a sandbox alive indefinitely.
-
-### Archive or back up on demand
-
-```ts
-await sbx.archive();   // stopped sandboxes only — 409 otherwise
-await sbx.backup();    // 409 while a backup is already in flight
-```
-
-```python
-sbx.archive()
-sbx.backup()
-```
-
-```bash
-curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/archive" -H "Authorization: Bearer $PT_TOKEN"
-curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/backup"  -H "Authorization: Bearer $PT_TOKEN"
-```
-
-`archive` runs the same tar+zstd-to-S3 path as the TTL. `backup` writes a filesystem-only S3 backup; progress shows in `backupState`.
+Only `stopped` and `failed-start` sandboxes resize (`409 sandbox_not_resizable` otherwise). Ranges match create and template minimums are re-enforced; a same-size request on a stopped box returns `400 no_change`; `disk_gb` can only grow (`400 disk_shrink_unsupported`). Resize discards the stop snapshot and cold-boots at the new size: the disk survives, in-memory state does not.
 
 ## Delete
 
@@ -273,43 +221,31 @@ sbx.delete()
 curl -X DELETE "$PT_API_URL/v1/sandboxes/$SBX" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-Asynchronous: the call returns immediately and the host reaps the VM and rootfs within a few hundred ms. The DB row is soft-deleted, so audit history is preserved. Operators can bulk-delete `failed-start` sandboxes:
+Asynchronous: the call returns immediately and the host reaps the VM and its disk. The row is soft-deleted, so [audit](audit.md) history is preserved. `POST /v1/sandboxes/sweep-failed` bulk-deletes all `failed-start` sandboxes in your org.
 
-```bash
-curl -X POST "$PT_API_URL/v1/sandboxes/sweep-failed" -H "Authorization: Bearer $ADMIN_TOKEN"
-```
+## Archive
 
-## Migrate
-
-> **Operator (admin) only.** Org API keys get `403`; tenants get host moves via admin-driven drain.
-
-```bash
-curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/migrate" \
-  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
-  -d '{"target_host_id":"host_01K…","keep_stopped":false}'
-```
-
-The source host rsyncs the VM directory to the target, the DB pointer flips, the target resumes — or stays stopped with `keep_stopped: true`. Gates: the target's heartbeat must be fresher than 30 s and its CPU microarchitecture snapshot-compatible with the source. Sandboxes with attached volumes are refused — volumes are host-local; detach first, then migrate.
-
-## Restore from backup
+`POST /:id/archive` moves a `stopped` sandbox to cold storage (`409` in any other state): the host tars its VM directory with zstd, uploads to object storage when configured, and frees the local disk. `auto_archive_days` runs the same path automatically. While `archived`, nothing bills — no compute, no storage sampling ([billing](billing.md)).
 
 ```ts
-await sbx.restoreFromBackup();
+await sbx.archive();
+await sbx.start({ waitForRunning: true });
 ```
 
 ```python
-sbx.restore_from_backup()
+sbx.archive()
+sbx.start(wait_for_running=True)
 ```
 
 ```bash
-curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/restore-from-backup" -H "Authorization: Bearer $PT_TOKEN"
+curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/archive" -H "Authorization: Bearer $PT_TOKEN"
+curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/start?wait_for_state=running" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-Use this when a host disappears or the VM dies under it. The sandbox re-spawns on a fresh host from its latest filesystem-only S3 backup, returning `{ id, state: "restoring", host_id, prev_host_id }`. Files written before the backup survive; in-memory state does not — restore is a cold boot.
+There is no separate unarchive endpoint — `start` (or `resume`) is the restore; duration depends on archive size. Restores prefer the original host; when the archive is in object storage and that host is gone, the scheduler re-places it on a host with a compatible CPU family (the archived memory snapshot is CPU-bound).
 
-## See also
+On deployments without object storage the archive stays on the original host's disk — the restore must run there. The `archiveS3Key` field on the row tells you which case you're in.
 
-- **[Exec & files](exec-files.md)** — work with a running sandbox
-- **[Networking](networking.md)** — expose ports, egress policies
-- **[Persistence](persistence.md)** — snapshot, restore, clone, fork, backup
-- **[Templates](templates.md)** — build custom rootfs, inline image specs
+## Snapshots & forks
+
+Beyond stop/start, a running sandbox can be snapshotted (disk + memory, point-in-time), restored, cloned into a new sandbox, or forked live — and running sandboxes take continuous filesystem backups restorable onto a fresh host. See [snapshots](snapshots.md).
