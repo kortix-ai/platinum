@@ -279,6 +279,19 @@
   font-family: var(--font-jetbrains, ui-monospace), monospace;
   font-size: 0.85em;
 }
+/* fenced code blocks — read at body size in the mono face, not Fumadocs'
+   shrunk preset default (~0.8125rem). Inline `code` above stays at 0.85em. */
+.pt-docs-root .prose pre,
+.pt-docs-root figure[data-rehype-pretty-code-figure] pre,
+.pt-docs-root pre.shiki {
+  font-family: var(--font-jetbrains, ui-monospace), monospace;
+}
+.pt-docs-root .prose pre code,
+.pt-docs-root figure[data-rehype-pretty-code-figure] pre code,
+.pt-docs-root pre.shiki code {
+  font-size: 0.9rem;   /* ≈13.5px — visually matches the 0.95rem sans body */
+  line-height: 1.7;    /* matches prose leading */
+}
 .pt-docs-root .prose :is(h2, h3) {
   scroll-margin-top: 5rem;
 }
