@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "vendors": {
+    "e2b": {
+      "configuration": { "pathBase": "/api/e2b", "hostMode": "api.<PT_E2B_DOMAIN> and 49983-<sandbox>.<PT_E2B_DOMAIN>" },
+      "supported": [
+        "sandbox.create", "sandbox.list", "sandbox.getInfo", "sandbox.connect", "sandbox.kill",
+        "sandbox.pause", "sandbox.resume", "sandbox.setTimeout", "commands.run.foreground",
+        "files.read", "files.write", "files.list", "files.stat", "files.exists",
+        "files.makeDir", "files.remove", "files.rename"
+      ],
+      "partial": [
+        { "operation": "sandbox.setTimeout", "reason": "mapped to Platinum idle-stop minutes" },
+        { "operation": "commands.run.foreground", "reason": "output is delivered after completion rather than incrementally" }
+      ],
+      "unsupported": [
+        "commands.background", "commands.connect", "commands.sendStdin", "pty", "files.watchDir",
+        "templates", "snapshots", "volumes", "network.update"
+      ]
+    },
+    "daytona": {
+      "configuration": { "pathBase": "/api/daytona", "rootAliases": ["/sandbox", "/toolbox"] },
+      "supported": [
+        "sandbox.create", "sandbox.list", "sandbox.get", "sandbox.delete", "sandbox.start",
+        "sandbox.stop", "sandbox.pause", "sandbox.resize", "sandbox.setAutostopInterval",
+        "sandbox.setAutoArchiveInterval", "sandbox.setAutoDeleteInterval", "sandbox.getPreviewLink",
+        "process.executeCommand", "process.codeRun", "files.upload", "files.download", "files.list",
+        "files.info", "files.createFolder", "files.delete", "files.find"
+      ],
+      "partial": [
+        { "operation": "sandbox.setAutoArchiveInterval", "reason": "minute values round up to Platinum day granularity" },
+        { "operation": "sandbox.setAutoDeleteInterval", "reason": "minute values round up to Platinum day granularity" },
+        { "operation": "process.codeRun", "reason": "text output only; chart artifacts are empty" }
+      ],
+      "unsupported": [
+        "process.sessions", "process.pty", "computerUse", "lsp", "git", "objectStorage", "snapshots", "volumes"
+      ]
+    }
+  }
+}
