@@ -20,18 +20,11 @@ function useCopy() {
   return { done, copy };
 }
 
-export function PageActions({
-  mdUrl,
-  pageUrl,
-}: {
-  mdUrl: string;
-  pageUrl: string;
-}) {
+export function PageActions({ mdUrl }: { mdUrl: string }) {
   const { done, copy } = useCopy();
   const [open, setOpen] = useState(false);
 
-  const absolute = `https://platinum.dev${pageUrl}`;
-  const prompt = `Read ${absolute}.md and help me use this Platinum API.`;
+  const prompt = `Read https://platinum.dev${mdUrl} and help me use this Platinum API.`;
   const claude = `https://claude.ai/new?q=${encodeURIComponent(prompt)}`;
   const chatgpt = `https://chatgpt.com/?q=${encodeURIComponent(prompt)}`;
 
