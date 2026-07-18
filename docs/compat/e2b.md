@@ -1,16 +1,13 @@
 ---
 title: E2B SDK compatibility
-icon: plug
+icon: Plug
 ---
 
-# Use the E2B SDK with Platinum
-
-Enable `flags.compat_e2b_enabled`, set `PT_E2B_DOMAIN` on the control plane,
-and route both `api.<domain>` and `*.<domain>` to it.
+Point the E2B SDK at Platinum — a Platinum API key and the E2B domain of your Platinum host, no code changes.
 
 ```sh
 export E2B_API_KEY=pt_live_...
-export E2B_DOMAIN=e2b.example.com
+export E2B_DOMAIN=e2b.platinum.dev
 ```
 
 ```ts
@@ -23,15 +20,6 @@ console.log(result.stdout, await sandbox.files.read('/tmp/value.txt'));
 await sandbox.kill();
 ```
 
-The path-addressable control plane is also available at `/api/e2b`. Host mode
-is required by unmodified SDK process and filesystem clients because they derive
-the per-sandbox envd hostname.
+Platinum maps the `base` template to `pt-base`. Lifecycle, paginated listing, foreground commands, and common file operations run as native sandbox operations, and `Sandbox.setTimeout` maps to the idle-stop timer.
 
-Platinum maps `base` to the `pt-base` template. Lifecycle, paginated listing,
-foreground commands, and common file operations are translated to native
-sandbox operations. Background processes, reconnectable sessions, PTYs,
-filesystem watches, template builds, snapshots, and volume APIs return an
-explicit unsupported-operation error.
-
-`Sandbox.setTimeout` maps to Platinum's idle-stop timer. Foreground command
-output is returned after the command completes rather than streamed live.
+Command output returns after the command finishes, not streamed live. Background processes, reconnectable sessions, PTYs, file watches, template builds, snapshots, and volumes return an explicit unsupported-operation error.

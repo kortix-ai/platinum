@@ -1,16 +1,13 @@
 ---
 title: Daytona SDK compatibility
-icon: plug
+icon: Plug
 ---
 
-# Use the Daytona SDK with Platinum
-
-Enable `flags.compat_daytona_enabled` and point the SDK at the dedicated API
-base. A normal Platinum API key works without conversion.
+Point the Daytona SDK at Platinum — a Platinum API key and Platinum's Daytona endpoint, no code changes.
 
 ```sh
 export DAYTONA_API_KEY=pt_live_...
-export DAYTONA_API_URL=https://api.example.com/api/daytona
+export DAYTONA_API_URL=https://api.platinum.dev/api/daytona
 ```
 
 ```ts
@@ -24,16 +21,6 @@ console.log(result.result, String(await sandbox.fs.downloadFile('/tmp/value.txt'
 await client.delete(sandbox);
 ```
 
-The compatibility API serves control-plane calls under
-`/api/daytona/sandbox` and toolbox calls under
-`/api/daytona/toolbox/:sandboxId`. Root `/sandbox` and `/toolbox` aliases
-are retained for SDK configurations that use only the control-plane origin.
+Lifecycle, cursor pagination and common filters, foreground command and code execution, file transfer/list/stat/delete/find, resize, timers, and preview links run as native Platinum operations. Sessions, PTYs, GUI automation, LSP, Git, object storage, snapshot management, and volumes return an explicit unsupported-operation error.
 
-Lifecycle, cursor pagination and common filters, foreground command and code
-execution, file transfer/list/stat/delete/find, resize, timers, and preview
-links are translated to native Platinum operations. Sessions, PTYs, GUI
-automation, LSP, Git, object-storage, snapshot-management, and volume APIs
-return an explicit unsupported-operation error.
-
-Archive and delete timers round minute values up to Platinum's day granularity.
-Code execution returns text output; chart artifacts are empty.
+Archive and delete timers round minutes up to Platinum's day granularity, and code execution returns text output only — chart artifacts are empty.
