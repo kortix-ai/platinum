@@ -295,6 +295,17 @@
 .pt-docs-root .prose :is(h2, h3) {
   scroll-margin-top: 5rem;
 }
+/* Table headers follow the docs theme. The global `th` bar in globals.css is
+   keyed to `.pt-light` (the dashboard's light class); the docs light toggle
+   sets fumadocs' own class instead, so without this the header stays dark on a
+   light page. Theme it through the fd tokens so both finishes read right. */
+.pt-docs-root .prose th {
+  background: var(--color-fd-muted);
+  color: var(--color-fd-muted-foreground);
+  border-bottom: 1px solid var(--color-fd-border);
+  letter-spacing: 0.06em;
+}
+.pt-docs-root .prose td { border-bottom: 1px solid var(--color-fd-border); }
 /* blockquotes as machined callouts */
 .pt-docs-root .prose blockquote {
   border-left: 2px solid var(--pt-accent);
@@ -409,22 +420,34 @@
 }
 .pt-action-pop a:hover { background: color-mix(in oklab, var(--pt-accent) 8%, var(--color-fd-popover)); }
 
-/* ── "On this page" TOC: one straight rail, no nested-indent bend ──
+/* ── "On this page" TOC: one straight rail with a moving purple marker ──
    Fumadocs draws a per-item SVG rail that jogs right for nested headings.
-   Hide those SVGs, flatten every item to one indent, and render a single
-   vertical line via a per-item ::before (segments stack into one straight
-   rail; the active item's segment takes the accent colour). */
+   Hide those SVGs and flatten every item to one indent, so a per-item
+   ::before stacks into one continuous straight rail — every segment shares
+   the same x, so it can never bend. The active heading's segment thickens to
+   the platinum accent, so scrolling slides a purple marker down a neat line. */
 .pt-docs-root #nd-toc a > svg { display: none; }
-.pt-docs-root #nd-toc a { padding-inline-start: 18px !important; position: relative; }
+.pt-docs-root #nd-toc a {
+  padding-inline-start: 18px !important;
+  position: relative;
+}
 .pt-docs-root #nd-toc a::before {
   content: '';
   position: absolute;
   inset-block: 0;
   inset-inline-start: 7px;
   width: 1px;
-  background: var(--color-fd-border);
+  /* the whole rail is a faint platinum purple, so it always reads as one line */
+  background: color-mix(in oklab, var(--pt-accent) 28%, transparent);
+  transition: background 180ms ease, width 180ms ease, inset-inline-start 180ms ease;
 }
-.pt-docs-root #nd-toc a[data-active='true']::before { background: var(--pt-accent); }
+.pt-docs-root #nd-toc a[data-active='true']::before {
+  /* the active heading brightens the marker to full purple and thickens it,
+     so scrolling slides a bright marker down the straight line */
+  width: 2px;
+  inset-inline-start: 6px;
+  background: var(--pt-accent);
+}
 
 /* ── Ask-AI ── */
 .pt-ai-fab {
