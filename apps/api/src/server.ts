@@ -15,6 +15,11 @@ import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
 import { providersRoute } from './api/providers';
 import { volumesRoute } from './api/volumes';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
+import { daytonaCompatRoute } from './compat/daytona/router';
+import { daytonaToolboxRoute } from './compat/daytona/toolbox';
+import { e2bControlPlane } from './compat/e2b/controlPlane';
+import { handleEnvdRequest } from './compat/e2b/envd';
+import { e2bDomainConfigured, matchE2bApiHost, matchEnvdHost } from './compat/e2b/host';
 import { webhooksRoute } from './api/webhooks';
 import { clusterRoute } from './api/cluster';
 import { billingRoute } from './api/billing';
@@ -891,6 +896,31 @@ app.route('/v1/billing', billingRoute);  // prepaid credits + Stripe checkout + 
 app.route('/v1/admin', clusterRoute);   // super-admin only — host fleet management
 app.route('/v1/audit', auditRoute);     // org-facing audit log (owner/admin)
 
+// SDK compatibility endpoints carry their own header-aware authentication and
+// deliberately sit outside /v1/* middleware. Their internal dispatcher still
+// applies scopes, spend limits, and audit safeguards before native operations.
+app.use('/api/e2b',   (c: any, next: any) => cfgBool(K.COMPAT_E2B_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.use('/api/e2b/*', (c: any, next: any) => cfgBool(K.COMPAT_E2B_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.all('/api/e2b/envd/:id/*', (c: any) => {
+  const shortId = c.req.param('id');
+  return handleEnvdRequest(c.req.raw, shortId, `/api/e2b/envd/${shortId}`);
+});
+app.route('/api/e2b', e2bControlPlane);
+
+app.use('/api/daytona/sandbox',   (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.use('/api/daytona/sandbox/*', (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.use('/api/daytona/toolbox/*', (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.route('/api/daytona/sandbox', daytonaCompatRoute);
+app.route('/api/daytona/toolbox', daytonaToolboxRoute);
+
+// Root aliases preserve the exact paths used when an SDK is configured with
+// the control-plane origin rather than the explicit /api/daytona base path.
+app.use('/sandbox',    (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.use('/sandbox/*',  (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.use('/toolbox/*',  (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.route('/sandbox', daytonaCompatRoute);
+app.route('/toolbox', daytonaToolboxRoute);
+
 // Identity probe — UI uses this to know what the current token is allowed
 // to do (admin vs org), pick which buttons to render, etc.
 app.get('/v1/me', (c) => {
@@ -1329,6 +1359,19 @@ const server = Bun.serve({
     headers.delete('x-pt-peer-ip');
     if (peerIP) headers.set('x-pt-peer-ip', peerIP);
     const reqWithPeer = new Request(req, { headers });
+
+    // e2b-compatibility host routing (flags.compat_e2b_enabled + PT_E2B_DOMAIN).
+    // Runs BEFORE the sandbox-preview gateway because the envd control host
+    // `<49983>-<id>.<domain>` must NOT fall into proxySandboxRequest — it is
+    // translated to vsock RPC at the CP, not proxied into the VM. A user's own
+    // service port (`3000-<id>.<domain>`) returns null from matchEnvdHost and
+    // continues to the normal preview/proxy path below.
+    if (e2bDomainConfigured() && cfgBool(K.COMPAT_E2B_ENABLED)) {
+      const incomingHost = req.headers.get('host') ?? '';
+      const envd = matchEnvdHost(incomingHost);
+      if (envd) return handleEnvdRequest(reqWithPeer, envd.shortId);
+      if (matchE2bApiHost(incomingHost)) return e2bControlPlane.fetch(reqWithPeer, srv);
+    }
 
     // Sandbox preview-URL gateway. When PT_SBX_DOMAIN is set and the Host
     // header matches `<port>-<shortid>.<PT_SBX_DOMAIN>`, fan out to the

@@ -1,0 +1,123 @@
+// e2b control plane — served on `api.<PT_E2B_DOMAIN>`.
+//
+// Invoked from the Bun.serve fetch handler (host-based routing). A user sets
+//   E2B_API_KEY=pt_live_…   E2B_DOMAIN=e2b.<host>
+// and the UNMODIFIED e2b SDK's control calls land here. Per-sandbox filesystem/
+// process/pty traffic goes to the envd host instead (see envd.ts, P2/P3).
+
+import { Hono } from 'hono';
+import { authenticateCompat } from '../core/auth';
+import { CompatError } from '../core/sandboxService';
+import * as svc from '../core/sandboxService';
+import { e2bDomainConfigured } from './host';
+import { toE2bCreateResponse, toE2bSandbox, toNeutralCreate } from './map';
+import type { AuthCtx } from '../core/types';
+import { decodeCursor, encodeCursor, pageSize, paginationFingerprint } from '../core/pagination';
+
+type Vars = { auth: AuthCtx };
+
+function e2bError(status: number, message: string) { return { code: status, message }; }
+
+// Turn a thrown CompatError (or anything) into an e2b error envelope.
+function fail(c: any, e: unknown) {
+  if (e instanceof CompatError) return c.json(e2bError(e.status, e.message), e.status as any);
+  const msg = e instanceof Error ? e.message : String(e);
+  return c.json(e2bError(500, msg), 500);
+}
+
+export const e2bControlPlane = new Hono<{ Variables: Vars }>();
+
+e2bControlPlane.use('*', async (c, next) => {
+  const auth = await authenticateCompat(c.req.raw, 'e2b');
+  if (!auth) return c.json(e2bError(401, 'Invalid API key'), 401);
+  c.set('auth', auth);
+  await next();
+});
+
+// Create — blocks until running (e2b's Sandbox.create() returns a ready sandbox).
+e2bControlPlane.post('/sandboxes', async (c) => {
+  try {
+    const body = await c.req.json().catch(() => ({}));
+    const sbx = await svc.createSandbox(c.get('auth'), toNeutralCreate(body));
+    return c.json(toE2bCreateResponse(sbx, e2bDomainConfigured(), c.get('auth')), 201);
+  } catch (e) { return fail(c, e); }
+});
+
+// List — e2b uses GET /v2/sandboxes (running by default). We serve both /v1 and
+// /v2 paths for SDK-version tolerance.
+const listHandler = async (c: any) => {
+  try {
+    const filters = { state: c.req.query('state') ?? '', metadata: c.req.query('metadata') ?? '' };
+    const fingerprint = paginationFingerprint(filters);
+    const offset = decodeCursor(c.req.query('nextToken'), fingerprint);
+    const limit = pageSize(c.req.query('limit'), 100, 100);
+    let sandboxes = await svc.listSandboxes(c.get('auth'));
+    if (filters.state === 'running') sandboxes = sandboxes.filter((s) => s.state === 'running');
+    if (filters.state === 'paused') sandboxes = sandboxes.filter((s) => s.state === 'stopped' || s.state === 'archived');
+    if (filters.metadata) {
+      const wanted = Object.fromEntries(new URLSearchParams(filters.metadata));
+      sandboxes = sandboxes.filter((s) => Object.entries(wanted).every(([k, v]) => s.metadata[k] === v));
+    }
+    const items = sandboxes.slice(offset, offset + limit);
+    const next = offset + items.length < sandboxes.length
+      ? encodeCursor({ offset: offset + items.length, fingerprint })
+      : undefined;
+    if (next) c.header('x-next-token', next);
+    return c.json(items.map(toE2bSandbox));
+  } catch (e) { return fail(c, e); }
+};
+e2bControlPlane.get('/sandboxes', listHandler);
+e2bControlPlane.get('/v2/sandboxes', listHandler);
+
+// getInfo
+e2bControlPlane.get('/sandboxes/:id', async (c) => {
+  try {
+    const sbx = await svc.getSandbox(c.get('auth'), c.req.param('id'));
+    return c.json(toE2bSandbox(sbx));
+  } catch (e) { return fail(c, e); }
+});
+
+// Current SDKs refresh connection credentials through this endpoint.
+e2bControlPlane.post('/sandboxes/:id/connect', async (c) => {
+  try {
+    const sbx = await svc.getSandbox(c.get('auth'), c.req.param('id'));
+    return c.json(toE2bCreateResponse(sbx, e2bDomainConfigured(), c.get('auth')));
+  } catch (e) { return fail(c, e); }
+});
+
+// kill
+e2bControlPlane.delete('/sandboxes/:id', async (c) => {
+  try {
+    await svc.deleteSandbox(c.get('auth'), c.req.param('id'));
+    return c.body(null, 204);
+  } catch (e) { return fail(c, e); }
+});
+
+// setTimeout — e2b sends { timeout } in seconds → auto_stop_minutes.
+e2bControlPlane.post('/sandboxes/:id/timeout', async (c) => {
+  try {
+    const body = await c.req.json().catch(() => ({}));
+    const sec = typeof body?.timeout === 'number' ? body.timeout : 0;
+    await svc.setLifecycleTimers(c.get('auth'), c.req.param('id'), {
+      autoStopMinutes: Math.max(1, Math.ceil(sec / 60)),
+    });
+    return c.body(null, 204);
+  } catch (e) { return fail(c, e); }
+});
+
+// pause / resume (connect)
+e2bControlPlane.post('/sandboxes/:id/pause', async (c) => {
+  try { await svc.pauseSandbox(c.get('auth'), c.req.param('id')); return c.body(null, 204); }
+  catch (e) { return fail(c, e); }
+});
+e2bControlPlane.post('/sandboxes/:id/resume', async (c) => {
+  try {
+    const sbx = await svc.resumeSandbox(c.get('auth'), c.req.param('id'));
+    return c.json(toE2bSandbox(sbx));
+  } catch (e) { return fail(c, e); }
+});
+
+// Anything else in the control-plane surface not yet mapped.
+e2bControlPlane.all('*', (c) =>
+  c.json(e2bError(501, `e2b-compat: ${c.req.method} ${c.req.path} not implemented yet`), 501),
+);

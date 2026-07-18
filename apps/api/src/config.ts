@@ -92,6 +92,12 @@ export const REGISTRY: Record<string, CfgDef> = {
   // ABSENT from the OpenAPI spec + generated SDKs, and the dashboard tab hides.
   // Per-org override via limits.org_overrides[orgId].volumes. See volumesEnabled().
   'flags.volumes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Persistent volumes (/v1/volumes). OFF = the namespace 404s, is hidden from the OpenAPI spec/SDK, and the dashboard tab is hidden. Per-org override via limits.org_overrides[orgId].volumes.' },
+  // Vendor-compatibility endpoints — let an unmodified third-party sandbox SDK
+  // talk to Platinum by pointing it at us. OFF by default → the compat routes
+  // 404 and no compat code runs. Each vendor gates independently. See
+  // apps/api/src/compat/*. Requires the per-vendor domain env (e.g. PT_E2B_DOMAIN).
+  'flags.compat_e2b_enabled':     { type: 'boolean', default: false, category: 'flags', description: 'SDK compatibility control plane. OFF = /api/e2b plus configured API/envd hosts return 404.' },
+  'flags.compat_daytona_enabled': { type: 'boolean', default: false, category: 'flags', description: 'SDK compatibility control plane. OFF = /api/daytona plus root sandbox/toolbox aliases return 404.' },
   // Storage metering. OFF by default: turning it on starts billing every
   // sandbox's disk (disk_gb) per GiB-hour at pricing.storage_gb_hour_micros —
   // for RUNNING sandboxes (on top of cpu+ram) AND STOPPED ones (disk-only, no
@@ -209,6 +215,8 @@ export const K = {
   GITHUB_WEBHOOK_SECRET:  'github.webhook_secret',
   APPS_ENABLED:     'flags.apps_enabled',
   VOLUMES_ENABLED:  'flags.volumes_enabled',
+  COMPAT_E2B_ENABLED:     'flags.compat_e2b_enabled',
+  COMPAT_DAYTONA_ENABLED: 'flags.compat_daytona_enabled',
   BILL_STORAGE:     'flags.bill_storage',
   ORG_MAX_SANDBOXES:'limits.org_max_sandboxes',
   ORG_MAX_INFLIGHT: 'limits.org_max_inflight',
