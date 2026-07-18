@@ -119,6 +119,17 @@ app.onError((err: any, c: any) => {
   }
   const isAuth = m === 'auth';
   if (isAuth) return c.json({ error: 'unauthorized', code: 'unauthorized' }, 401);
+  // Transient DB pooler drop — PlanetScale/PSBouncer reaps a pooled connection
+  // the client still believed was live, so an in-flight query rejects with
+  // `write CONNECTION_ENDED|CLOSED <host>:6432`. NOT a server bug: the next query
+  // opens a fresh connection. Return a retryable 503 (host pollers + SDKs retry)
+  // and log quietly, instead of a 500 "unhandled" that pages Sentry on every
+  // idle-conn reap (was the top prod-error source on /internal/hosts/…/commands/poll).
+  if (['CONNECTION_ENDED', 'CONNECTION_CLOSED', 'CONNECTION_DESTROYED'].includes(err?.code)
+      || /\b(CONNECTION_ENDED|CONNECTION_CLOSED|CONNECTION_DESTROYED)\b/.test(m)) {
+    console.warn(`[server] ${c.req.method} ${path} transient DB connection drop (${err?.code ?? m.slice(0, 48)}) → 503`);
+    return c.json({ error: 'database connection reset, retry', code: 'unavailable' }, 503);
+  }
   console.error(`[server] ${c.req.method} ${path} unhandled:`, err?.stack || err);
   // Genuine 500 — the 4xx/auth/zod branches above already returned, so anything
   // reaching here is an actual server bug worth an alert.
@@ -1299,7 +1310,18 @@ const server = Bun.serve({
   // Content-Length header to return a clean 413 (see limits.ts / shareDispatch).
   maxRequestBodySize: MAX_REQUEST_BODY_BYTES,
   async fetch(req, srv) {
-    const url = new URL(req.url);
+    let url: URL;
+    try {
+      url = new URL(req.url);
+    } catch {
+      // Malformed request-target — internet scanners and HTTP CONNECT proxy
+      // probes hit the public :443 with an authority-form target (e.g.
+      // "1.1.1.1:443") or a bare "/", which new URL() can't parse and would
+      // THROW here, spamming Sentry with ERR_INVALID_URL ("… cannot be parsed
+      // as a URL"). No legitimate client reaches this — Bun hands real requests
+      // an absolute URL — so reject junk cleanly instead of erroring.
+      return new Response('bad request', { status: 400 });
+    }
     // Stamp the *real* TCP peer IP on the request and strip any client-supplied
     // value of the same header. clientIp() trusts this header inside handlers.
     const peerIP = srv.requestIP(req)?.address ?? '';
