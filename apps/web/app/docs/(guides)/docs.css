@@ -279,6 +279,19 @@
   font-family: var(--font-jetbrains, ui-monospace), monospace;
   font-size: 0.85em;
 }
+/* fenced code blocks — read at body size in the mono face, not Fumadocs'
+   shrunk preset default (~0.8125rem). Inline `code` above stays at 0.85em. */
+.pt-docs-root .prose pre,
+.pt-docs-root figure[data-rehype-pretty-code-figure] pre,
+.pt-docs-root pre.shiki {
+  font-family: var(--font-jetbrains, ui-monospace), monospace;
+}
+.pt-docs-root .prose pre code,
+.pt-docs-root figure[data-rehype-pretty-code-figure] pre code,
+.pt-docs-root pre.shiki code {
+  font-size: 0.9rem;   /* ≈13.5px — visually matches the 0.95rem sans body */
+  line-height: 1.7;    /* matches prose leading */
+}
 .pt-docs-root .prose :is(h2, h3) {
   scroll-margin-top: 5rem;
 }
@@ -396,13 +409,22 @@
 }
 .pt-action-pop a:hover { background: color-mix(in oklab, var(--pt-accent) 8%, var(--color-fd-popover)); }
 
-/* ── banner ── */
-.pt-banner {
-  background: color-mix(in oklab, var(--pt-accent) 10%, var(--color-fd-background));
-  border-bottom: 1px solid var(--color-fd-border);
-  font-size: 0.8rem;
+/* ── "On this page" TOC: one straight rail, no nested-indent bend ──
+   Fumadocs draws a per-item SVG rail that jogs right for nested headings.
+   Hide those SVGs, flatten every item to one indent, and render a single
+   vertical line via a per-item ::before (segments stack into one straight
+   rail; the active item's segment takes the accent colour). */
+.pt-docs-root #nd-toc a > svg { display: none; }
+.pt-docs-root #nd-toc a { padding-inline-start: 18px !important; position: relative; }
+.pt-docs-root #nd-toc a::before {
+  content: '';
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 7px;
+  width: 1px;
+  background: var(--color-fd-border);
 }
-.pt-banner a { color: var(--pt-accent); text-decoration: none; font-weight: 600; }
+.pt-docs-root #nd-toc a[data-active='true']::before { background: var(--pt-accent); }
 
 /* ── Ask-AI ── */
 .pt-ai-fab {

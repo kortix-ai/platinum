@@ -8,13 +8,13 @@ const START = [
     href: '/docs/quickstart',
     k: '01',
     title: 'Quickstart',
-    desc: 'API key → running sandbox → first exec, in under a minute.',
+    desc: 'API key to a running sandbox and first exec, in under a minute.',
   },
   {
-    href: '/docs/auth',
+    href: '/docs/sandboxes',
     k: '02',
-    title: 'Authentication',
-    desc: 'Mint API keys, bearer format, org scoping.',
+    title: 'Sandboxes',
+    desc: 'Create, run, and manage the core unit.',
   },
   {
     href: '/docs/api',
@@ -26,28 +26,40 @@ const START = [
 
 const SECTIONS: { label: string; items: { href: string; title: string; desc: string }[] }[] = [
   {
-    label: 'Compute',
+    label: 'Sandboxes',
     items: [
-      { href: '/docs/sandboxes', title: 'Sandboxes', desc: 'Create, lifecycle, fork, autostop — the core unit.' },
-      { href: '/docs/exec-files', title: 'Exec & Files', desc: 'Run commands, code interpreter, full file API, watch.' },
-      { href: '/docs/networking', title: 'Networking', desc: 'Preview URLs, exposed ports, egress control.' },
-      { href: '/docs/persistence', title: 'Persistence', desc: 'Pause/resume, snapshots, what survives what.' },
+      { href: '/docs/sandboxes', title: 'Sandboxes', desc: 'Create, list, resize, archive, and delete.' },
+      { href: '/docs/templates', title: 'Templates', desc: 'Build custom rootfs images with packages and files baked in.' },
+      { href: '/docs/declarative-builder', title: 'Declarative builder', desc: 'Define an image as code and build it from the SDK.' },
+      { href: '/docs/snapshots', title: 'Snapshots', desc: 'Snapshot, restore, clone, fork, and back up state.' },
+      { href: '/docs/regions', title: 'Regions', desc: 'List regions and pick one at create time.' },
+      { href: '/docs/networking', title: 'Networking', desc: 'Expose ports with signed preview URLs; control egress.' },
     ],
   },
   {
-    label: 'Build',
+    label: 'Work inside',
     items: [
-      { href: '/docs/templates', title: 'Templates', desc: 'Bake your own images — packages, files, defaults.' },
-      { href: '/docs/runtimes', title: 'Runtimes', desc: 'What each base runtime ships and when to pick it.' },
-      { href: '/docs/stateful-templates', title: 'Stateful Templates', desc: 'Boot from a warmed, pre-initialized state.' },
+      { href: '/docs/exec', title: 'Processes & code', desc: 'Run commands and code inside a sandbox.' },
+      { href: '/docs/filesystem', title: 'Filesystem', desc: 'Read, write, search, and watch files.' },
+      { href: '/docs/terminal', title: 'Terminal & SSH', desc: 'Interactive shell access and SSH key injection.' },
     ],
   },
   {
-    label: 'Integrate',
+    label: 'Platform',
     items: [
-      { href: '/docs/agents', title: 'AI Agents', desc: 'MCP server, agent skills, tool-use patterns.' },
-      { href: '/docs/sdks', title: 'SDKs & CLI', desc: 'TypeScript, Python, and the pt command line.' },
+      { href: '/docs/volumes', title: 'Volumes', desc: 'Persistent disks that outlive sandboxes.' },
       { href: '/docs/webhooks', title: 'Webhooks', desc: 'Signed lifecycle events pushed to your endpoint.' },
+      { href: '/docs/billing', title: 'Billing', desc: 'Credits, metering, and spend limits.' },
+      { href: '/docs/audit', title: 'Audit log', desc: 'Who did what in your organization, and when.' },
+      { href: '/docs/api-keys', title: 'API keys', desc: 'Mint keys, scopes, and bearer auth.' },
+    ],
+  },
+  {
+    label: 'Clients',
+    items: [
+      { href: '/docs/sdk/typescript', title: 'TypeScript SDK', desc: 'Client reference for @platinum-dev/sdk.' },
+      { href: '/docs/sdk/python', title: 'Python SDK', desc: 'Sync and async clients for platinum-sdk.' },
+      { href: '/docs/cli', title: 'CLI', desc: 'Sandboxes, templates, and volumes from the pt command line.' },
     ],
   },
 ];
@@ -57,14 +69,10 @@ export function DocsIndex() {
     <main className="pt-index">
       <header className="pt-index-hero">
         <div className="pt-index-eyebrow">Documentation</div>
-        <h1 className="pt-index-title">
-          Hardware-isolated sandboxes,
-          <br />
-          <span className="pt-metal-text">documented like an instrument.</span>
-        </h1>
+        <h1 className="pt-index-title">Hardware-isolated sandboxes for AI agents</h1>
         <p className="pt-index-lede">
-          Cloud Hypervisor microVMs on bare metal. Boot in seconds, exec anything,
-          persist everything. Every page here is verified against the running system.
+          Run untrusted and AI-generated code in isolated microVM sandboxes. Exec commands,
+          run code, expose ports, and persist state — over the SDK, REST API, or CLI.
         </p>
       </header>
 

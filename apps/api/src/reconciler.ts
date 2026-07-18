@@ -259,7 +259,7 @@ async function cycle(): Promise<void> {
   const BACKUP_STALE_MULTIPLIER = parseFloat(process.env.PT_BACKUP_STALE_MULTIPLIER ?? '1.5');
   const lostSbx = await db.execute(sql`
     SELECT s.id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb,
-           s.gpus, s.org_id, s.backup_s3_key, s.vsock_cid,
+           s.gpus, s.region, s.org_id, s.backup_s3_key, s.vsock_cid,
            s.last_backup_at, s.backup_interval_min
       FROM ${sandboxes} s
       JOIN hosts h ON h.id = s.host_id
@@ -326,6 +326,9 @@ async function cycle(): Promise<void> {
       const { schedule } = await import('./scheduler');
       const sched = await schedule({
         cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+        // Keep the box IN its region — failover never crosses regions (S3 CAS +
+        // host-local volumes are region-local, so a cross-region restore 404s).
+        region: row.region ?? undefined,
       });
       if (!sched) {
         console.warn(`[reconciler] auto-failover ${sbxId}: no capacity for restore_from_backup — will retry`);
@@ -1624,7 +1627,7 @@ async function reconcileRestoringFailures(): Promise<void> {
          AND op = 'sandbox.restore_from_backup'
        ORDER BY sandbox_id, created_at DESC
     )
-    SELECT s.id, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus,
+    SELECT s.id, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region,
            s.template_id, s.backup_s3_key, s.metadata, l.error_message
       FROM ${sandboxes} s
       JOIN latest l ON l.sandbox_id = s.id
@@ -1683,6 +1686,7 @@ async function reconcileRestoringFailures(): Promise<void> {
     const sched = await schedule({
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
       excludeHostIds: failedHosts,
+      region: row.region ?? undefined,   // stay in-region (region-local S3/volumes)
     });
     if (!sched) continue;
     const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
@@ -1770,7 +1774,7 @@ async function reconcileFailedColdBoots(): Promise<void> {
          AND op IN ('sandbox.create','sandbox.restore_clone')
        ORDER BY sandbox_id, created_at DESC
     )
-    SELECT s.id, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.vsock_cid,
+    SELECT s.id, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region, s.vsock_cid,
            s.template_id, s.env_vars, s.metadata, s.error_message,
            l.op AS cmd_op, l.error_message AS cmd_error
       FROM ${sandboxes} s
@@ -1821,6 +1825,7 @@ async function reconcileFailedColdBoots(): Promise<void> {
     const sched = await schedule({
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
       excludeHostIds: failedHosts,
+      region: row.region ?? undefined,   // stay in-region (region-local S3/volumes)
     });
     if (!sched) continue; // no other host free this cycle — try again next cycle
     const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);

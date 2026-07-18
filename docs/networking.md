@@ -1,18 +1,32 @@
 ---
 icon: Globe
-title: Networking
+title: Networking & ports
 description: Expose ports with signed preview URLs, revoke access, and control egress per sandbox.
 ---
 
-Every sandbox has its own IP behind NAT.
-
-Self-hosting note: sandboxes sit on the host bridge `pt-br0` (`10.42.0.0/16`, NAT'd via nftables masquerade). Keep that range off your LAN and write host firewall rules against it if you need to fence bridge traffic.
-
-> **Warning: sandboxes on the same host can reach each other.** Same-host traffic stays on the bridge at L2 and never enters the nftables `forward` chain, so egress policy does not restrict it. Sandbox A can reach sandbox B's `10.42.x.x` IP even under a default-deny policy. Do not treat co-located sandboxes as network-isolated.
+Expose ports through signed preview URLs, and restrict outbound traffic with a per-sandbox egress policy.
 
 ## Expose a port
 
-The sandbox must be `running` — a sandbox still provisioning or stopped returns `409` (`sandbox_not_running`).
+At create, pair `expose` with a blocking create. Ports open once the sandbox reaches `running`:
+
+```ts
+const sbx = await client.sandboxes.create(
+  { expose: [{ port: 8000 }, { port: 3000, public: true }] },
+  { waitForRunning: true },
+);
+sbx.exposedUrl(8000);
+```
+
+```python
+sbx = client.sandboxes.create(
+    expose=[{"port": 8000}, {"port": 3000, "public": True}],
+    wait_for_running=True,
+)
+sbx.exposed_url(8000)
+```
+
+After create, expose a port on any `running` sandbox:
 
 ```ts
 const { url, token } = await sbx.expose(8000, { ttlSeconds: 3600 });
@@ -24,7 +38,7 @@ print(res["url"])
 ```
 
 ```bash
-curl -X POST "$API/v1/sandboxes/$ID/expose" \
+curl -X POST "$PT_API_URL/v1/sandboxes/$ID/expose" \
   -H "Authorization: Bearer $PT_TOKEN" \
   -d '{"port": 8000, "ttl_seconds": 3600}'
 ```
@@ -41,27 +55,22 @@ Response:
 }
 ```
 
-- `ttl_seconds` is 1..31536000, default 86400 (1 day). `0` is not "no expiry" — it is rejected with `400 {"error":"invalid request body","code":"bad_request"}` (`too_small` in `issues[]`).
-- `public: true` drops the token: anyone with the URL can reach the port.
-- Re-calling `/expose` on the same port mints a fresh token with a new expiry.
-- Ports exposed at create time via the `expose` field ([Quickstart](/docs/quickstart)) are readable with `sbx.exposedUrl(port)` (Python: `sbx.exposed_url(port)`).
+`public: true` drops the token — anyone with the URL can reach the port. Re-exposing a port mints a fresh token with a new expiry.
 
-## Preview URLs and tokens
+## Use preview URLs
 
 ```
 https://<port>-<sbxid-short>.sbx.platinum.dev/<path>?t=<hmac>
 ```
 
-- `<sbxid-short>` is the lowercase ULID tail of `sbx_<ULID>` (drop the `sbx_` prefix).
-- `?t=` is required for private exposures, absent for public ones. Unexposed ports 404.
+- `<sbxid-short>` is the lowercase ULID tail of `sbx_<ULID>` — drop the `sbx_` prefix.
+- Private exposures need the token, as `?t=` or the `x-pt-preview-token` header. Public ones need none.
 - WebSocket upgrades are proxied end-to-end.
-- URLs stay valid if the sandbox migrates to another host.
-
-If a request hits an exposed-port URL of a `stopped` or `archived` sandbox, the edge proxy resumes it, waits for `running`, then forwards the request. The wait is bounded by `AUTO_RESUME_MS` (default 30 s).
+- A request to a `stopped` or `archived` sandbox's URL auto-resumes it, then forwards the request.
 
 ## Revoke access
 
-Kill one leaked token without tearing down the exposure. `reason` is optional, max 200 characters.
+Kill one leaked token without tearing down the exposure:
 
 ```ts
 await sbx.revokeExposeToken(token, "leaked in a screenshot");
@@ -72,7 +81,7 @@ sbx.revoke_expose_token(token, reason="leaked in a screenshot")
 ```
 
 ```bash
-curl -X POST "$API/v1/sandboxes/$ID/expose/revoke" \
+curl -X POST "$PT_API_URL/v1/sandboxes/$ID/expose/revoke" \
   -H "Authorization: Bearer $PT_TOKEN" \
   -d '{"token": "<the t= value>", "reason": "leaked"}'
 ```
@@ -88,17 +97,15 @@ sbx.unexpose(8000)
 ```
 
 ```bash
-curl -X DELETE "$API/v1/sandboxes/$ID/expose/8000" \
+curl -X DELETE "$PT_API_URL/v1/sandboxes/$ID/expose/8000" \
   -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-Unexposing bumps the port's token generation: every previously minted token stays dead even if you re-expose the same port later.
-
-Revocations propagate to the edge two ways — an instant Postgres `NOTIFY` push and a 30-second poll. Usually a revoked token stops working immediately; if the push is lost (for example behind a transaction pooler), the worst-case staleness is about 30 s.
+Unexposing kills every token ever minted for that port — they stay dead even if you re-expose it later.
 
 ## Set an egress policy
 
-Filtering is CIDR-only — there is no port granularity. The sandbox must be `running`.
+Filter outbound traffic by CIDR on a `running` sandbox. There is no port granularity:
 
 ```ts
 await sbx.setEgressPolicy({ mode: "allow", cidrs: ["10.0.0.0/8", "169.254.169.254/32"] });
@@ -109,29 +116,58 @@ sbx.set_egress_policy("allow", ["10.0.0.0/8", "169.254.169.254/32"])
 ```
 
 ```bash
-curl -X POST "$API/v1/sandboxes/$ID/egress-policy" \
+curl -X POST "$PT_API_URL/v1/sandboxes/$ID/egress-policy" \
   -H "Authorization: Bearer $PT_TOKEN" \
   -d '{"mode": "allow", "cidrs": ["10.0.0.0/8", "169.254.169.254/32"]}'
 ```
 
-The mode names describe the list's role, not the default verdict:
+The mode names the list's role, not the default verdict:
 
-- `allow` — listed CIDRs are dropped, everything else is accepted.
-- `deny` — listed CIDRs are accepted, everything else is dropped.
+| `mode` | Listed CIDRs | Everything else |
+|---|---|---|
+| `allow` | dropped | accepted |
+| `deny` | accepted | dropped |
 
-To kill all egress, send `{"mode":"deny","cidrs":[]}` or `{"mode":"allow","cidrs":["0.0.0.0/0"]}`.
+Kill all egress with `{"mode":"deny","cidrs":[]}` (or `{"mode":"allow","cidrs":["0.0.0.0/0"]}`).
 
-> **Warning: `{"mode":"deny","cidrs":["0.0.0.0/0"]}` does NOT kill egress.** In `deny` mode the listed CIDRs are *accepted* — `0.0.0.0/0` matches every packet, so this policy allows everything. Use one of the two kill-all forms above.
+> **Watch out:** `{"mode":"deny","cidrs":["0.0.0.0/0"]}` does the opposite. In `deny` mode the listed CIDRs are *accepted*, and `0.0.0.0/0` matches every packet — so it allows all egress.
 
-The apply is synchronous: the control plane waits up to 5 s for the host to install the nftables rules, then returns `504 apply timed out` or `500 apply failed` on error. The applied policy is persisted at `metadata.egress` and readable via `GET /v1/sandboxes/:id`.
+Read the active policy from `metadata.egress` on `GET /v1/sandboxes/:id`.
 
-> **Warning: egress policy is not a hard security boundary.** A process in the guest can spoof its source IP to slip past its own rules — there is no anti-spoof rule yet. It also never restricts same-host sandbox-to-sandbox traffic (see above).
+Egress policy is not a hard security boundary: a sandbox can spoof its source IP to bypass its own rules, and it never blocks traffic between sandboxes on the same host.
 
-## Reachability
+## Know what's reachable
 
-From inside a sandbox you can reach the internet (NAT'd, subject to your egress policy), other ports on the same sandbox via `127.0.0.1`, and other sandboxes on the same host. You cannot reach the in-VM agent over TCP (it has no TCP listener — the control plane talks to it over an authenticated host-private channel) or the control plane's Postgres.
+From inside a sandbox:
+
+| Destination | Reachable? |
+|---|---|
+| Internet | Yes — subject to your egress policy |
+| Your own ports, via `127.0.0.1` | Yes |
+| Other sandboxes on the same host | Yes — treat co-located sandboxes as reachable |
+
+## Use the dashboard
+
+The [sandbox detail view](https://platinum.dev/dashboard#sandboxes) has a **Ports** tab: expose, unexpose, and copy preview URLs.
+
+## Limits and codes
+
+| Detail | Value |
+|---|---|
+| `expose` at create | Up to 8 entries, same round-trip |
+| Blocking create (raw API) | `wait: true` or `?wait_for_state=running` |
+| Expose on a non-`running` sandbox | `409` / `sandbox_not_running` |
+| `ttl_seconds` | `1..31536000`, default `86400` (1 day); `0` is rejected `400` |
+| Request to an unexposed port | `404` |
+| Revoke `reason` | Optional, max 200 chars |
+| Auto-resume wait | Up to 30 s |
+| Revocation takes effect | Usually instant, worst case ~30 s |
+| Egress apply | Synchronous, up to 5 s; else `504 apply timed out` / `500 apply failed` |
 
 ## See also
 
-- **[Templates](/docs/templates)** — bake services into the rootfs that start on boot
-- **[Persistence](/docs/persistence)** — exposed ports survive pause/resume; auto-resume wakes a stopped sandbox
+- **[Templates](templates.md)** — bake services into the rootfs that start on boot
+- **[Snapshots](snapshots.md)** — exposed ports survive stop/resume; auto-resume wakes a stopped sandbox
+- **[API reference](/docs/api)** — full request/response schemas
+</content>
+</invoke>

@@ -799,8 +799,16 @@ export function startSeedBaker(): void {
   (async () => {
     await ensurePoolOrg();
     while (true) {
-      await maintainOnce();
+      try {
+        await maintainOnce();
+      } catch (e: any) {
+        // A transient fault mid-cycle (e.g. a PlanetScale pooler CONNECTION_CLOSED
+        // on one of the failed-start GC deletes) must NOT escape the loop — that
+        // permanently stops ALL seed baking until the CP restarts. Log and carry
+        // on to the next tick, exactly like the reconciler cycle.
+        console.warn(`[seed-baker] maintain cycle err (continuing): ${e?.message ?? e}`);
+      }
       await Bun.sleep(2000);
     }
-  })().catch((e) => console.error(`[seed-baker] maintenance loop crashed: ${e}`));
+  })().catch((e) => console.error(`[seed-baker] maintenance loop crashed (fatal, before loop): ${e}`));
 }

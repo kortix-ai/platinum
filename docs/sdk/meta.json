@@ -1,0 +1,6 @@
+{
+  "title": "SDKs",
+  "icon": "Package",
+  "defaultOpen": false,
+  "pages": ["typescript", "python"]
+}

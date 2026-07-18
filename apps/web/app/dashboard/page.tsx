@@ -4530,7 +4530,7 @@ function AddHostModal({ api, onClose, onMinted }) {
       h('div', { className: 'label' }, 'label (optional, for the dashboard)'),
       h('input', { value: label, onChange: e => setLabel(e.target.value), placeholder: 'e.g. us-east-1 expansion', className: 'input mb-3' }),
       h('div', { className: 'label' }, 'region hint (optional)'),
-      h('input', { value: region, onChange: e => setRegion(e.target.value), placeholder: 'e.g. fr-par', className: 'input mb-3' }),
+      h('input', { value: region, onChange: e => setRegion(e.target.value), placeholder: 'e.g. eu-west', className: 'input mb-3' }),
       h('div', { className: 'label' }, 'token lifetime (seconds, max 24 h)'),
       h('input', { type: 'number', min: 60, max: 86400, value: ttl, onChange: e => setTtl(e.target.value), className: 'input mb-4' }),
       h('div', { className: 'flex justify-end gap-2' },

@@ -12,9 +12,18 @@ export interface RegionDef {
   datacenters: string[]; // internal DC codes (hosts.region values)
 }
 
-// Launch set. The EU datacenters pool under one public region so a caller picking
-// eu-west gets any of them with automatic fallback. nl-ams (Scaleway Amsterdam,
-// AMS-2) is the prod cluster's DC — callers pick `eu-west`, never the raw DC.
+// Launch set — the public-region PRESETS. A caller picks a preset (eu-west now,
+// us-east once US hosts exist); the scheduler places on any datacenter the preset
+// pools, with automatic fallback. Each preset lists ITS OWN key first so a host
+// can register with the region preset directly (the installer default) — the two
+// bare DC codes that follow (fr-par = the EU dev box, nl-ams = the prod cluster,
+// Scaleway AMS-2) are RETAINED only so already-registered hosts keep matching;
+// new hosts just tag `eu-west`. Callers never see a raw DC code — GET /v1/regions
+// and the admin host list both surface the preset. `us-east` resolves to itself
+// and stays HIDDEN by GET /v1/regions until a US host joins: it's the ready-to-arm
+// preset for the EU→US expansion. Edit LIVE in prod via app_config (K.REGIONS),
+// not here — this is only the code default / safety fallback.
 export const DEFAULT_REGIONS: Record<string, RegionDef> = {
-  'eu-west': { label: 'EU West', datacenters: ['fr-par', 'waw-3', 'nl-ams'] },
+  'eu-west': { label: 'EU West', datacenters: ['eu-west', 'fr-par', 'nl-ams'] },
+  'us-east': { label: 'US East', datacenters: ['us-east'] },
 };

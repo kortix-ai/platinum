@@ -6,6 +6,7 @@ import { defineConfig, defineDocs, frontmatterSchema } from 'fumadocs-mdx/config
 import { remarkMdxMermaid } from 'fumadocs-core/mdx-plugins';
 import remarkCodeTabs from './lib/remark-code-tabs';
 import remarkCallouts from './lib/remark-callouts';
+import remarkMdLinks from './lib/remark-md-links';
 
 // content/docs is an rsync'd copy of the repo-level docs/ (see the sync:docs
 // script, run by dev/build). Turbopack's workspace root is pinned to this app
@@ -26,6 +27,6 @@ export default defineConfig({
     // Plain .md → Fumadocs components: adjacent multi-language code blocks
     // become Tabs; **Lead-in:** blockquotes become Callouts. Keeps the source
     // markdown portable (still renders fine as raw .md on the control plane).
-    remarkPlugins: [remarkMdxMermaid, remarkCodeTabs, remarkCallouts],
+    remarkPlugins: [remarkMdxMermaid, remarkCodeTabs, remarkCallouts, remarkMdLinks],
   },
 });

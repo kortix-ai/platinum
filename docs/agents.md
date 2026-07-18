@@ -1,25 +1,23 @@
 ---
 icon: Bot
-title: AI Agents
+title: AI agents
 description: MCP server, agent skill, llms.txt, OpenAPI — wire Platinum into any agent.
 ---
 
-Platinum ships hooks for AI agents: an MCP server, an agent skill, `llms.txt`, and an OpenAPI 3.1 spec.
+Platinum plugs into any agent through an MCP server, an agent skill, llms.txt, and an OpenAPI spec. Each sandbox is an isolated microVM — a safe place to run agent-generated code. Start with the [Quickstart](quickstart.md), then the [TypeScript](sdk/typescript.md) or [Python](sdk/python.md) SDK.
 
-## MCP server
+## Run the MCP server
 
-The MCP server is a stdio JSON-RPC process that exposes 20 sandbox tools to any MCP-capable client. It is published as `@platinum-dev/mcp` (bin: `platinum-mcp`) — run it with `npx -y @platinum-dev/mcp` or `bunx @platinum-dev/mcp`.
+The MCP server exposes 20 sandbox tools to any MCP client. Run it from a repo checkout after `bun install` in `packages/mcp`.
 
-### Add to your client
-
-The same config works for Claude Code (`.mcp.json` at the project root, or `claude mcp add --scope user`), Cursor (`.cursor/mcp.json`), and Windsurf (`~/.codeium/windsurf/mcp_config.json`):
+One config works for Claude Code (`.mcp.json` at the project root, or `claude mcp add --scope user`), Cursor (`.cursor/mcp.json`), and Windsurf (`~/.codeium/windsurf/mcp_config.json`):
 
 ```json
 {
   "mcpServers": {
     "platinum": {
-      "command": "npx",
-      "args":    ["-y", "@platinum-dev/mcp"],
+      "command": "bun",
+      "args":    ["<repo>/packages/mcp/index.ts"],
       "env":     {
         "PT_API_URL": "https://api.platinum.dev",
         "PT_TOKEN":   "pt_live_…"
@@ -29,83 +27,56 @@ The same config works for Claude Code (`.mcp.json` at the project root, or `clau
 }
 ```
 
-Running from a checkout instead: `"command": "bun", "args": ["run", "<repo>/packages/mcp/index.ts"]`.
-
-`PT_TOKEN` is required — the server refuses to start without it (exit code 2). Mint one in the dashboard under Account → API keys. On startup the server prints its success signal to stderr and identifies itself as `serverInfo.name: "platinum-mcp"`:
+Mint `PT_TOKEN` under [API keys](api-keys.md); the server won't start without it. On startup it prints a ready line:
 
 ```
 [platinum-mcp] ready · API=https://api.platinum.dev · v0.1.0
 ```
 
-### Tools exposed
+### Pick a tool
 
-```
-sandbox_create   sandbox_list   sandbox_get   sandbox_delete
-exec             run_code       fork          pause          resume
-file_read        file_write     file_list     file_find      file_grep
-session_create   session_exec   git_clone
-template_list    template_from_image          metrics
-```
+| Group | Tools |
+|---|---|
+| Lifecycle | `sandbox_create` `sandbox_list` `sandbox_get` `sandbox_delete` `fork` `pause` `resume` |
+| Exec | `exec` `run_code` |
+| Files | `file_read` `file_write` `file_list` `file_find` `file_grep` |
+| Sessions | `session_create` `session_exec` |
+| Git | `git_clone` |
+| Templates / metrics | `template_list` `template_from_image` `metrics` |
 
-Each tool's JSON schema appears in the MCP `tools/list` response. Only `sandbox_create`, `sandbox_list`, `sandbox_get`, and `sandbox_delete` carry the `sandbox_` prefix. Exec and file semantics (limits, encodings, error shapes) are documented in [Exec & Files](/docs/exec-files).
+`git_clone` wraps `exec`. For exec and file behavior, see [Exec](exec.md) and [Filesystem](filesystem.md).
 
-`session_create` and `session_exec` keep a working directory across calls; `git_clone` wraps `exec` with `git`. Two caveats: sessions live in the MCP server's memory and do not survive a server restart, and background processes do not persist between calls.
+Sessions keep a working directory across `session_exec` calls. They don't survive a server restart, and env vars and background processes don't persist between calls.
 
-> **Warning: `run_code` needs a runtime.** `sandbox_create` defaults to the `pt-base` template, and the stock `pt-base` image ships busybox only — no Python or Node. Create the sandbox from a runtime-capable template first (e.g. `template_from_image` with `python:3.13-slim`), or `run_code` fails out of the box.
+`sandbox_create` defaults to the `pt-base` template, which is busybox only — no Python, Node, or git. For `run_code` and `git_clone`, build a runtime template first with `template_from_image` (e.g. `python:3.13-slim`).
 
-### Verify it works
+## Install the agent skill
 
-```bash
-PT_API_URL=https://api.platinum.dev PT_TOKEN=pt_live_… npx -y @platinum-dev/mcp <<EOF
-{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{}}}
-{"jsonrpc":"2.0","id":2,"method":"tools/list"}
-{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sandbox_list","arguments":{"limit":1}}}
-EOF
-```
-
-Expect the `[platinum-mcp] ready` banner on stderr and all 20 tools in the `tools/list` response.
-
-## Agent skill
-
-Skills are short, model-facing instructions that tell an agent how to use a tool. Platinum ships one at `skills/platinum/SKILL.md` (skill name: `platinum`). Copy it into wherever your agent reads skills from — typically `.claude/skills/platinum/SKILL.md`:
+Copy `skills/platinum/SKILL.md` — an SDK cheat sheet for the model — wherever your agent reads skills:
 
 ```bash
 mkdir -p .claude/skills/platinum
 cp <repo>/skills/platinum/SKILL.md .claude/skills/platinum/
 ```
 
-## `llms.txt` — single-file API summary
+## Use llms.txt and OpenAPI
 
-```bash
-GET https://www.platinum.dev/llms.txt
-```
+| URL | Contents |
+|---|---|
+| `https://platinum.dev/llms.txt` | Docs index — every page with URL + one-line description |
+| `https://platinum.dev/llms-full.txt` | Full docs corpus in one file |
+| `https://api.platinum.dev/openapi.json` | OpenAPI 3.1 spec — every path, request/response body, auth scheme. Browsable as the [API reference](/docs/api) |
 
-A curated plaintext summary of the core endpoints — body shapes, one-line descriptions, parameter notes. It is not the full surface; the [OpenAPI spec](#openapi-31-spec) is authoritative.
+## Fork on uncertain actions
 
-## OpenAPI 3.1 spec
-
-```bash
-GET https://api.platinum.dev/openapi.json
-```
-
-Full schema — every path, request/response bodies, auth scheme. Feed it to any OpenAPI client generator to mint a client in your language.
-
-Agents written against the SDKs don't need generated clients: the TypeScript SDK is `@platinum-dev/sdk`, and Python agents get full parity — including an `AsyncPlatinum` async client — from `pip install platinum-sdk` (`from platinum import Platinum, AsyncPlatinum`). See [SDKs & CLI](/docs/sdks).
-
-## Create-body compatibility aliases
-
-`POST /v1/sandboxes` accepts common SDK-style field spellings alongside the native shape: `templateID` is mapped to `template`, and `metadata` / `envVars` are accepted as-is. `timeoutMs` is **not** a field — it is silently stripped, and the sandbox is created with `auto_stop_minutes: 0` (never stops). Set `auto_stop_minutes` explicitly if you need an idle timeout.
-
-## Common agent recipes
-
-**Fork-on-uncertain-action** — `fork()` returns a plain `{ id, forked_from, snapshot_id, state }` result, not a live handle. Rehydrate a `Sandbox` with `connect()` and wait for it to run before exec:
+`fork()` returns an id, not a live handle. Connect and wait for it before you exec:
 
 ```ts
 import { Platinum, Sandbox } from "@platinum-dev/sdk";
 
-async function tryAction(dn: Platinum, parent: Sandbox, action: string[]) {
+async function tryAction(pt: Platinum, parent: Sandbox, action: string[]) {
   const { id } = await parent.fork();
-  const fork = await dn.sandboxes.connect(id);
+  const fork = await client.sandboxes.connect(id);
   await fork.waitRunning();
   const r = await fork.exec(action);
   if (r.exit_code === 0) return { keep: fork, result: r };
@@ -113,23 +84,55 @@ async function tryAction(dn: Platinum, parent: Sandbox, action: string[]) {
   return { keep: parent, result: r };
 }
 ```
+```python
+from platinum import Platinum, Sandbox
 
-**Long-running agent with state** — set `auto_stop_minutes: 30` + `auto_archive_days: 7`. When the agent's user comes back and hits a preview URL, the edge proxy auto-resumes the sandbox from `stopped` or `archived`, waiting up to 30 s for it to boot. Between sessions, stopped sandboxes bill disk storage (GiB-hours) when storage billing is enabled; archived sandboxes accrue nothing.
+def try_action(pt: Platinum, parent: Sandbox, action: list[str]):
+    res = parent.fork()
+    fork = client.sandboxes.connect(res["id"])
+    fork.wait_running()
+    r = fork.exec(action)
+    if r.exit_code == 0:
+        return fork, r
+    fork.delete()
+    return parent, r
+```
 
-**Per-user sandboxes with billing** —
+## Give each user a sandbox
+
+Tag with `metadata`, cap idle time per plan:
+
 ```ts
-const sbx = await dn.sandboxes.create({
+const sbx = await client.sandboxes.create({
   template: "py3-data",
   metadata: { user_id: user.id, plan: user.plan },
   auto_stop_minutes: user.plan === "free" ? 10 : 60,
 });
 ```
+```python
+sbx = client.sandboxes.create(
+    template="py3-data",
+    metadata={"user_id": user.id, "plan": user.plan},
+    auto_stop_minutes=10 if user.plan == "free" else 60,
+)
+```
 
-`GET /v1/billing/usage` returns the org roll-up: `{since, by_event, total_micros, total_usd}`. For per-user attribution, use `?group=sandbox` and join the breakdown with each sandbox's `metadata` from `GET /v1/sandboxes`. `?since_ms=` sets the window (default 30 days); `?series=hour|day` gives a time series; `?org_id` is admin-only.
+`GET /v1/billing/usage?group=sandbox` breaks usage down per sandbox. Join on `metadata` for attribution. See [Billing](billing.md).
+
+## Send SDK-style create bodies
+
+`POST /v1/sandboxes` accepts SDK-style spellings:
+
+| Field | Behavior |
+|---|---|
+| `templateID` | Maps to `template` |
+| `env` | Merges into `envVars` |
+| `metadata` | Passes through (16 KiB cap) |
+| Unknown fields (e.g. `timeoutMs`) | Silently stripped |
+| `type` | Defaults to `"persistent"`, i.e. `auto_stop_minutes: 0` — set explicitly for an idle timeout |
 
 ## See also
 
-- **[Webhooks](/docs/webhooks)** — listen for `sandbox.created` / `sandbox.state_updated` / `sandbox.deleted` events to drive your agent's state machine (a stop shows up as `sandbox.state_updated`; there is no `sandbox.stopped` event)
-- **[Exec & Files](/docs/exec-files)** — ground truth for exec and file-transfer behavior
-- **[SDKs & CLI](/docs/sdks)** — TypeScript and Python clients, `pt` CLI
-- **[Persistence](/docs/persistence)** — fork is the killer agent primitive
+- [Webhooks](webhooks.md) — `sandbox.created` / `sandbox.state_updated` / `sandbox.deleted` drive your agent's state machine (stops arrive as `sandbox.state_updated` — no `sandbox.stopped` event)
+- [Snapshots](snapshots.md) — fork is the agent primitive: snapshot + clone in one call
+- [Templates](templates.md) — build runtime-capable images for `run_code`

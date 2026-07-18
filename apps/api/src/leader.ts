@@ -9,8 +9,8 @@
 // Postgres (dev) and a pooled PlanetScale (prod) — no session state, one cheap
 // query per renew tick.
 //
-// Safety: at most one holder of a non-expired lease. The leader renews every
-// RENEW_MS; the lease lives TTL_MS (= 3× renew, so two missed renewals are
+// Safety: at most one holder of a non-expired lease PER scope. The leader renews
+// every RENEW_MS; the lease lives TTL_MS (= 3× renew, so two missed renewals are
 // tolerated before a standby can take over). All expiry math runs on the DB
 // clock (now()), so node clock skew can't trigger a false takeover. On graceful
 // shutdown the leader releases the lease, so a blue-green swap fails over in
@@ -22,62 +22,87 @@
 // new leader. A single-CP deployment has no contender, so this never fires and
 // the lease just renews itself forever.
 //
-// Scope: one lease row per `scope` (PK). 'global' today. A future per-region
-// control plane sets PT_LEADER_SCOPE='region:eu-west' — each region elects its
-// own leader from this same table with zero code change.
+// MULTI-REGION SCOPES. There is one lease row per `scope` (PK), and a single CP
+// process can hold SEVERAL disjoint scopes at once (each is an independent
+// election). We use two:
+//   'global'      — exactly-once fleet-wide singletons (casGC S3 GC, billing
+//                   sampler, status sampler, webhook retry). Running these twice
+//                   would double-delete chunks / double-bill, so exactly ONE CP
+//                   across ALL regions holds this.
+//   'region:<x>'  — per-region singletons (reconciler, host-reachability probe,
+//                   seedBaker). These reach hosts over the region-LOCAL network,
+//                   so one leader PER region owns them (a US leader must not probe
+//                   EU host internal_ips, and vice-versa).
+// A CP learns its own region from PT_REGION. In a SINGLE-region deploy PT_REGION
+// is unset and `regionLeader` IS `globalLeader`, so every singleton runs on the
+// one elected CP exactly as before — same machinery, just one lease row until
+// PT_REGION is set. Setting PT_REGION=eu-west on today's CP is a behaviour no-op
+// (two lease rows, same holder) that dark-launches the split.
 
 import { randomBytes } from 'node:crypto';
 import { hostname } from 'node:os';
 import { sql } from './db/client';
+import { PT_REGION } from './cpRegion';
 
-const SCOPE = (process.env.PT_LEADER_SCOPE ?? 'global').slice(0, 128);
+export { PT_REGION };
+
 const TTL_MS = 30_000;
 const RENEW_MS = 10_000;
-// Unique per process, so a CP only ever renews/releases its OWN lease.
-const SELF = `${hostname()}-${process.pid}-${randomBytes(4).toString('hex')}`;
 
-let _isLeader = false;
-let _started = false;
-
-/** Live leadership flag (e.g. for a /health readiness field). */
-export function isLeader(): boolean {
-  return _isLeader;
-}
-
-/** One atomic claim/renew. Returns true iff we now hold a fresh lease. */
-async function claim(): Promise<boolean> {
-  const ttl = `${Math.round(TTL_MS / 1000)} seconds`;
-  // INSERT the lease, or take it over if it's already ours OR has lapsed, then
-  // bump expires_at. ON CONFLICT WHERE prevents stealing a live lease held by
-  // someone else; RETURNING is non-empty iff this statement wrote our row.
-  const rows = await sql<{ holder: string }[]>`
-    INSERT INTO leader_lease (scope, holder, acquired_at, renewed_at, expires_at)
-    VALUES (${SCOPE}, ${SELF}, now(), now(), now() + ${ttl}::interval)
-    ON CONFLICT (scope) DO UPDATE
-      SET holder      = ${SELF},
-          acquired_at = CASE WHEN leader_lease.holder = ${SELF}
-                             THEN leader_lease.acquired_at ELSE now() END,
-          renewed_at  = now(),
-          expires_at  = now() + ${ttl}::interval
-      WHERE leader_lease.holder = ${SELF}
-         OR leader_lease.expires_at < now()
-    RETURNING holder
-  `;
-  return rows.length > 0 && rows[0]!.holder === SELF;
+export interface Leader {
+  /** Live leadership flag for this scope (e.g. a /health readiness field). */
+  isLeader(): boolean;
+  /** Register a singleton start; runs exactly once when this CP holds the lease. */
+  runAsLeader(start: () => void): void;
+  /** Drop the lease on graceful shutdown (CAS on holder). No-op if not leader. */
+  release(): Promise<void>;
 }
 
 /**
- * Maintain the leader lease; call `start()` exactly once when this CP first
- * becomes leader. The HTTP layer runs on every CP regardless — only the
- * singleton background loops gate on leadership.
+ * An independent renewable-lease election over ONE `scope` row. Multiple
+ * createLeader() instances in the same process elect independently, so a CP can
+ * hold 'global' AND 'region:<x>' simultaneously. runAsLeader may be called more
+ * than once on the same instance to register several start callbacks under the
+ * same lease.
  */
-export function runAsLeader(start: () => void): void {
-  const go = () => {
-    if (!_started) {
-      _started = true;
-      start();
+export function createLeader(scope: string): Leader {
+  const SCOPE = scope.slice(0, 128);
+  // Unique per process, so a CP only ever renews/releases its OWN lease.
+  const SELF = `${hostname()}-${process.pid}-${randomBytes(4).toString('hex')}`;
+
+  let _isLeader = false;
+  let _ticking = false;
+  const _pending: Array<() => void> = []; // starts not yet fired
+
+  // Fire every start registered before/after we won — each exactly once.
+  const drainStarts = () => {
+    while (_pending.length) {
+      const s = _pending.shift()!;
+      try { s(); } catch (e: any) {
+        console.error(`[leader] start callback threw (scope=${SCOPE}): ${e?.stack ?? e}`);
+      }
     }
   };
+
+  /** One atomic claim/renew. Returns true iff we now hold a fresh lease. */
+  const claim = async (): Promise<boolean> => {
+    const ttl = `${Math.round(TTL_MS / 1000)} seconds`;
+    const rows = await sql<{ holder: string }[]>`
+      INSERT INTO leader_lease (scope, holder, acquired_at, renewed_at, expires_at)
+      VALUES (${SCOPE}, ${SELF}, now(), now(), now() + ${ttl}::interval)
+      ON CONFLICT (scope) DO UPDATE
+        SET holder      = ${SELF},
+            acquired_at = CASE WHEN leader_lease.holder = ${SELF}
+                               THEN leader_lease.acquired_at ELSE now() END,
+            renewed_at  = now(),
+            expires_at  = now() + ${ttl}::interval
+        WHERE leader_lease.holder = ${SELF}
+           OR leader_lease.expires_at < now()
+      RETURNING holder
+    `;
+    return rows.length > 0 && rows[0]!.holder === SELF;
+  };
+
   const tick = async () => {
     let won: boolean;
     try {
@@ -86,43 +111,61 @@ export function runAsLeader(start: () => void): void {
       // DB blip: keep the current role rather than flap. If we were leader, no
       // standby can claim while the DB is unreachable to it either, so staying
       // leader is safe (fail-open, matching the previous behaviour).
-      console.warn(
-        `[leader] tick error (keeping role=${_isLeader ? 'leader' : 'follower'}): ${e?.message ?? e}`,
-      );
-      if (_isLeader) go();
+      console.warn(`[leader] tick error (scope=${SCOPE}, keeping role=${_isLeader ? 'leader' : 'follower'}): ${e?.message ?? e}`);
+      if (_isLeader) drainStarts();
       return;
     }
     if (won) {
       if (!_isLeader) console.log(`[leader] acquired lease (scope=${SCOPE}, self=${SELF})`);
       _isLeader = true;
-      go();
+      drainStarts();
     } else if (_isLeader) {
       // We held it and a standby took over → we stalled past the TTL. Exit so the
       // supervisor restarts us as a follower instead of double-running the loops.
-      console.error(
-        `[leader] LOST lease (scope=${SCOPE}) — another CP took over after a >${TTL_MS}ms stall. Exiting to restart as a follower.`,
-      );
+      console.error(`[leader] LOST lease (scope=${SCOPE}) — another CP took over after a >${TTL_MS}ms stall. Exiting to restart as a follower.`);
       try { await sql.end({ timeout: 2 }); } catch {}
       process.exit(1);
     } else {
       _isLeader = false; // steady-state follower
     }
   };
-  void tick(); // immediate first attempt
-  setInterval(tick, RENEW_MS).unref();
+
+  const runAsLeader = (start: () => void): void => {
+    if (_isLeader) { try { start(); } catch (e: any) { console.error(`[leader] start threw (scope=${SCOPE}): ${e?.stack ?? e}`); } return; }
+    _pending.push(start);
+    if (_ticking) return;
+    _ticking = true;
+    void tick();                      // immediate first attempt
+    setInterval(tick, RENEW_MS).unref();
+  };
+
+  const release = async (): Promise<void> => {
+    if (!_isLeader) return;
+    _isLeader = false;
+    try {
+      await sql`DELETE FROM leader_lease WHERE scope = ${SCOPE} AND holder = ${SELF}`;
+      console.log(`[leader] released lease (scope=${SCOPE}) on shutdown`);
+    } catch (e: any) {
+      console.warn(`[leader] release failed (scope=${SCOPE}): ${e?.message ?? e}`);
+    }
+  };
+
+  return { isLeader: () => _isLeader, runAsLeader, release };
 }
 
-/**
- * Graceful-shutdown handoff: drop our lease (CAS on holder) so a standby takes
- * over in ~one renew tick instead of waiting out the TTL. No-op if not leader.
- */
+// ── The CP's own region + the two lease scopes ───────────────────────────────
+// PT_REGION is the public region this CP serves (e.g. 'eu-west' / 'us-east').
+// Unset ⇒ single-region legacy: regionLeader === globalLeader, so ALL singletons
+// run on one elected CP exactly as before. Also accept a legacy
+// PT_LEADER_SCOPE='region:<x>' as the region source for backwards-compat.
+export const globalLeader: Leader = createLeader('global');
+export const regionLeader: Leader = PT_REGION ? createLeader(`region:${PT_REGION}`) : globalLeader;
+
+// Backward-compat: the 'global' leader is the canonical "am I THE leader" signal
+// (casGC re-checks it at fire time; a legacy runAsLeader() runs under 'global').
+export const isLeader = (): boolean => globalLeader.isLeader();
+export function runAsLeader(start: () => void): void { globalLeader.runAsLeader(start); }
 export async function releaseLeadership(): Promise<void> {
-  if (!_isLeader) return;
-  _isLeader = false;
-  try {
-    await sql`DELETE FROM leader_lease WHERE scope = ${SCOPE} AND holder = ${SELF}`;
-    console.log(`[leader] released lease (scope=${SCOPE}) on shutdown`);
-  } catch (e: any) {
-    console.warn(`[leader] release failed: ${e?.message ?? e}`);
-  }
+  await globalLeader.release();
+  if (regionLeader !== globalLeader) await regionLeader.release();
 }

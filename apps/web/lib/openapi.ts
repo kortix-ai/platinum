@@ -7,7 +7,13 @@ import { createOpenAPI } from 'fumadocs-openapi/server';
 const API = process.env.NEXT_PUBLIC_API_ORIGIN ?? 'https://api.platinum.dev';
 
 // Dashboard/operator surfaces don't belong in the public reference.
-const HIDDEN_TAGS = new Set(['internal', 'admin', 'auth', 'billing']);
+// gpu/capacity/runtimes are fleet introspection; billing/auth ride the dashboard.
+const HIDDEN_TAGS = new Set(['internal', 'admin', 'auth', 'billing', 'gpu', 'capacity', 'runtimes']);
+
+// Operator-only operations that live under an otherwise-public tag.
+// migrate is admin-gated server-side (tenants get 403) — showing it with a
+// playground Send button would be misleading.
+const HIDDEN_PATHS = new Set(['/v1/sandboxes/{id}/migrate']);
 
 // Sidebar copy for the tags we keep (falls back to the tag name).
 const TAG_TITLES: Record<string, string> = {
@@ -17,10 +23,7 @@ const TAG_TITLES: Record<string, string> = {
   volumes: 'Volumes',
   webhooks: 'Webhooks',
   ops: 'Platform',
-  runtimes: 'Platform',
   regions: 'Platform',
-  gpu: 'Platform',
-  capacity: 'Platform',
   me: 'Platform',
 };
 
@@ -42,7 +45,7 @@ async function loadSpec() {
   for (const [path, ops] of Object.entries<any>(spec.paths ?? {})) {
     // Public reference = the /v1 surface. Health probes, installer scripts
     // and other root-level plumbing don't belong here.
-    if (!path.startsWith('/v1/')) {
+    if (!path.startsWith('/v1/') || HIDDEN_PATHS.has(path)) {
       delete spec.paths[path];
       continue;
     }
