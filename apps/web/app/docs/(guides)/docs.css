@@ -426,7 +426,14 @@
    ::before stacks into one continuous straight rail — every segment shares
    the same x, so it can never bend. The active heading's segment thickens to
    the platinum accent, so scrolling slides a purple marker down a neat line. */
-.pt-docs-root #nd-toc a > svg { display: none; }
+/* Hide fumadocs' native rail AND its active thumb: the per-item rail svgs,
+   the absolutely-positioned clip-path thumb svg, and the primary-coloured dot
+   (near-white in dark mode). Our purple ::before rail replaces all of it. The
+   header's lucide icon is position:static, so `svg.absolute` leaves it alone. */
+.pt-docs-root #nd-toc svg.absolute,
+.pt-docs-root #nd-toc [class*='bg-fd-primary'] {
+  display: none !important;
+}
 .pt-docs-root #nd-toc a {
   padding-inline-start: 18px !important;
   position: relative;
