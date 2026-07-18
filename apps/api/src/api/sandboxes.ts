@@ -540,7 +540,7 @@ export function liveUtil(sbx: any): {
 // Hono, so it bumps there via touchActivity — not through loadRunning.)
 async function loadRunning(c: any): Promise<any> {
   const { sbx } = await loadSbx(c);
-  if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+  if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
   if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
   if (!sbx.internalIp) return c.json({ error: 'sandbox has no internal ip' }, 409);
   bumpActivity(sbx.id);
@@ -1248,7 +1248,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .get('/:id', async (c) => {
     const { sbx } = await loadSbx(c);
-    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // Surface templateName (same field the list endpoint adds) so SDK
     // callers don't need a second fetch to render the template column.
     if (sbx.templateId) {
@@ -1264,7 +1264,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // again). 409 if the name is already used by another active sandbox in the org.
   .patch('/:id', async (c) => {
     const { sbx, auth, id } = await loadSbx(c);
-    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     let parsed: { name: string | null };
     try {
       parsed = RenameBody.parse(await c.req.json());
@@ -1303,7 +1303,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Accept token via Authorization header OR ?token= query (browsers can't set headers on WS).
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
-    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running' }, 409);
     if (!sbx.internalIp) return c.json({ error: 'sandbox no ip' }, 503);
 
@@ -1319,7 +1319,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/exec', async (c) => {
     const body = ExecBody.parse(await c.req.json());
     const { sbx, auth, id } = await loadSbxCached(c);
-    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     if (execFlood(id, auth)) return c.json({ error: 'exec rate limit exceeded for this sandbox' }, 429);
 
@@ -1394,7 +1394,16 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           'x-pt-mode': (mode ?? 0o644).toString(8),
         },
       });
-    } catch (e: any) { return c.json({ error: e.message }, 404); }
+    } catch (e: any) {
+      // A missing FILE and a missing SANDBOX both 404 — clients (the MCP) must be
+      // able to tell them apart. loadRunning tags a gone box `sandbox_not_found`;
+      // here we tag a genuine guest ENOENT `path_not_found`. Only the ENOENT case
+      // gets the code — other guest errors (is-a-directory, oversized, vsock proxy
+      // failures) keep the plain 404 they returned before.
+      const msg = e?.message ?? String(e);
+      if (/no such file or directory|enoent/i.test(msg)) return err(c, 404, 'path_not_found', msg);
+      return c.json({ error: msg }, 404);
+    }
   })
   .put('/:id/files', async (c) => {
     const sbx = await loadRunning(c);
@@ -1473,7 +1482,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // GET /:id/files/grep?path=&pattern=&max=  — recursive grep across files.
   // A grep-over-files variant. Returns one line per match
-  // with file:line:content.
+  // with file:line:content. `pattern` is an EXTENDED regex (grep -E / ERE) —
+  // matching the /files/replace contract (sed -E) and what the MCP search tool
+  // advertises to callers. busybox grep and GNU grep both accept -E.
   .get('/:id/files/grep', async (c) => {
     const sbx = await loadRunning(c);
     if (sbx instanceof Response) return sbx;
@@ -1483,7 +1494,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const pattern = c.req.query('pattern');
     if (!pattern) return c.json({ error: 'pattern required' }, 400);
     const max = Math.max(1, Math.min(parseInt(c.req.query('max') ?? '500') || 500, 5000));
-    const r = await execInvmRetry(sbx.id, ['sh', '-c', `grep -RHn -- ${shellq(pattern)} ${shellq(path)} 2>/dev/null | head -${max}`], 30000);
+    const r = await execInvmRetry(sbx.id, ['sh', '-c', `grep -REHn -- ${shellq(pattern)} ${shellq(path)} 2>/dev/null | head -${max}`], 30000);
     if (!r) return c.json({ ok: false, lines: [], error: 'exec failed' }, 502);
     return c.json({ ok: r.ok, lines: (r.stdout ?? '').split('\n').filter(Boolean) });
   })
@@ -1638,7 +1649,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // per-call guest exec. E2B Sandbox.getMetrics()-ish shape.
   .get('/:id/metrics', async (c) => {
     const { sbx } = await loadSbx(c);
-    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // Metrics poll = user action → reset the auto-stop timer so a dashboard
     // left open on the metrics panel doesn't auto-stop an ephemeral sandbox.
     if (sbx.state === 'running') bumpActivity(sbx.id);
@@ -1669,7 +1680,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/:id/usage', async (c) => {
     const id = c.req.param('id');
     const { sbx, auth } = await loadSbx(c);
-    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     const since = c.req.query('since_ms') ? parseInt(c.req.query('since_ms')!) : undefined;
     const usage = await getSandboxUsage(auth.orgId, id, since);
     const live = liveUtil(sbx);   // gated: null unless running + sample fresh
@@ -1727,7 +1738,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
-    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'stopped') return c.json({ error: 'sandbox must be stopped to archive', state: sbx.state }, 409);
     await db.update(sandboxes).set({ state: 'archiving' }).where(eq(sandboxes.id, id));
     await enqueueHostCommand({
@@ -1750,7 +1761,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
-    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox must be running to back up', state: sbx.state }, 409);
     if ((sbx as any).backupState === 'in_progress' || (sbx as any).backupState === 'pending') {
       return c.json({ error: 'backup already in flight', backup_state: (sbx as any).backupState }, 409);
@@ -1787,7 +1798,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
-    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // Prepaid-credit gate — restoring from backup boots new billable compute
     // (sixth spawn path; audit found it ungated). Same shape as /start/resume:
     // gate on the SANDBOX's org, no caller-role exemption.
@@ -1856,7 +1867,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = (await c.req.json().catch(() => null)) as { target_host_id?: string; keep_stopped?: boolean } | null;
     if (!body?.target_host_id) return c.json({ error: 'target_host_id required' }, 400);
     const { sbx } = await loadSbx(c);
-    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     try {
       const r = await migrateSandbox(id, { targetHostId: body.target_host_id, keepStopped: body.keep_stopped });
       await audit(auth, 'sandbox.migrate', id, c);
@@ -1872,7 +1883,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
-    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     if ((sbx.metadata as any)?.pool) return c.json({ error: 'cannot stop pool VM' }, 409);
 
@@ -1897,7 +1908,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
-    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // failed-start is retryable IF the sandbox has previously run (startedAt
     // set): that's a stopped sandbox whose RESUME failed transiently — its
     // jailDir (rootfs + stop-snap) is kept on the host (stopVMKeepDisk +
@@ -2127,7 +2138,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       scrub_env?: string[]; clear_tmp?: boolean; clear_ssh_keys?: boolean;
     };
     const { sbx } = await loadSbx(c);
-    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
 
     const snapId = `snap_${ulid()}`;
@@ -2187,7 +2198,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/:id/snapshots', async (c) => {
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
-    if (!sbx) return c.json({ error: 'not found' }, 404);
+    if (!sbx) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     const rows = await db.select().from(snapshots).where(eq(snapshots.sandboxId, id)).orderBy(desc(snapshots.createdAt));
     return c.json(rows);
   })
@@ -2203,7 +2214,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       eq(sandboxes.id, id),
       orgScope(auth, sandboxes),
     )).limit(1);
-    if (!sbx) return c.json({ error: 'not found' }, 404);
+    if (!sbx) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     const [snap] = await db.select().from(snapshots).where(and(
       eq(snapshots.id, snapId),
       eq(snapshots.sandboxId, id),
@@ -2227,7 +2238,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const body = z.object({ snapshot_id: z.string().optional() }).parse(await c.req.json().catch(() => ({})));
     const { sbx } = await loadSbx(c);
-    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // Prepaid-credit gate — /restore boots the VM from a snapshot even when
     // stopped (seventh spawn path; audit found it ungated — a broke org could
     // restart what the reaper stopped). Same shape as /start/resume: gate on
@@ -2314,7 +2325,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const body = z.object({ snapshot_id: z.string().optional() }).parse(await c.req.json().catch(() => ({})));
     const { sbx } = await loadSbx(c);
-    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // Prepaid-credit gate — a clone is a brand-new billed VM.
     if (auth.role !== 'admin' && await creditGateBlocked(auth.orgId)) {
       return c.json({ error: 'insufficient credits — add credits to clone sandboxes', code: 'insufficient_credits' }, 402);
@@ -2373,7 +2384,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
-    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     // Prepaid-credit gate — a fork spawns a second billed VM from the snapshot.
     if (auth.role !== 'admin' && await creditGateBlocked(auth.orgId)) {
@@ -2463,7 +2474,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       timeout_ms: z.number().int().min(100).max(300000).default(30000),
     }).parse(await c.req.json());
     const { sbx } = await loadSbx(c);
-    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     if (!sbx.internalIp) return c.json({ error: 'no internal ip' }, 409);
     if (execFlood(id, auth)) return c.json({ error: 'exec rate limit exceeded for this sandbox' }, 429);
@@ -2522,7 +2533,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
-    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     if ((sbx.metadata as any)?.pool) return c.json({ error: 'cannot pause pool VM' }, 409);
     const pauseClaim = await db.execute(sqlExpr`UPDATE ${sandboxes} SET state='stopping' WHERE id=${id} AND state='running' RETURNING id`);
@@ -2540,7 +2551,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
-    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'stopped' && sbx.state !== 'archived') {
       return c.json({ error: 'sandbox not paused/archived', state: sbx.state }, 409);
     }
@@ -2739,7 +2750,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }).parse(await c.req.json());
     const cidrs = Array.from(new Set(body.cidrs)); // dedupe canonicalized entries
     const { sbx } = await loadSbx(c);
-    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
 
     const cmdId = await enqueueHostCommand({
@@ -2770,7 +2781,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }).parse(await c.req.json());
 
     const { sbx } = await loadSbx(c);
-    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running' }, 409);
 
     const [out] = await exposePorts(id, sbx.metadata, sbx.exposedPorts ?? null, [body]);
@@ -2786,7 +2797,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const port = parseInt(c.req.param('port'));
     const { sbx } = await loadSbx(c);
-    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     const ports = (sbx.exposedPorts ?? []).filter((p: number) => p !== port);
     const meta = (sbx.metadata ?? {}) as any;
     // Bump the generation BEFORE deleting so a future re-expose carries the
@@ -2812,7 +2823,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const body = z.object({ token: z.string().min(8), reason: z.string().max(200).optional() }).parse(await c.req.json());
     const { sbx } = await loadSbx(c);
-    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // The token's payload includes the sandbox id — verify the caller is
     // authorised to revoke a token bound to this sandbox.
     try {
@@ -2839,7 +2850,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
-    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
 
     await enqueueHostCommand({
       hostId: sbx.hostId!,

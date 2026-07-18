@@ -62,6 +62,7 @@ export const ErrorCodes = {
   NOT_IMPLEMENTED: 'not_implemented',
   // sandboxes
   SANDBOX_NOT_FOUND: 'sandbox_not_found',
+  PATH_NOT_FOUND: 'path_not_found',
   SANDBOX_NOT_RUNNING: 'sandbox_not_running',
   OPERATION_IN_PROGRESS: 'operation_in_progress',
   CAPACITY_EXHAUSTED: 'capacity_exhausted',

@@ -45,6 +45,37 @@ export function capList<T>(items: T[], max: number): { items: T[]; truncated: bo
   return { items: items.slice(0, max), truncated: true, total: items.length };
 }
 
+/** Byte-budget a list of WHOLE strings for structuredContent: take entire
+ *  entries in order until either `maxCount` entries are taken or the total
+ *  (newline-joined) byte size would exceed `maxBytes`. Never splits an entry —
+ *  except a single first entry that alone blows the budget is byte-capped so we
+ *  never return empty on one huge match AND never carry materially more than
+ *  `maxBytes`. `capped` = something was dropped or trimmed. This is the
+ *  structured-side twin of capBytes(items.join('\n')) so structuredContent can't
+ *  smuggle past the text cap. */
+export function capStrings(items: string[], maxCount: number, maxBytes = MAX_TEXT_BYTES):
+  { items: string[]; capped: boolean } {
+  const out: string[] = [];
+  let bytes = 0;
+  let capped = items.length > maxCount;
+  const take = Math.min(items.length, maxCount);
+  for (let i = 0; i < take; i++) {
+    const joiner = out.length ? 1 : 0; // the '\n' that would join this entry
+    const size = enc.encode(items[i]).length;
+    if (bytes + joiner + size <= maxBytes) {
+      bytes += joiner + size;
+      out.push(items[i]);
+      continue;
+    }
+    // Over budget. If nothing fit yet, include a byte-capped slice of this first
+    // (over-large) entry so the agent still sees data without blowing the cap.
+    if (out.length === 0) out.push(capBytes(items[i], maxBytes).text);
+    capped = true;
+    break;
+  }
+  return { items: out, capped };
+}
+
 /** Standard signpost for a capped stream (stdout/stderr/file content). */
 export function truncationNote(c: Capped, hint: string): string {
   if (!c.truncated) return '';

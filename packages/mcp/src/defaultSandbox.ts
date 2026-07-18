@@ -37,10 +37,18 @@ export interface DefaultSandboxOpts {
   autoStopMinutes?: number;
 }
 
+/** Floor for a resolved template's RAM: honor the template's own default, but
+ *  never spawn something so small it can't boot. pt-base enforces 512 already;
+ *  this only guards a template that reports an absurdly low default. */
+const MIN_DEFAULT_RAM_MB = 256;
+
 export class DefaultSandboxManager {
   private createInFlight: Promise<ResolvedSandbox> | null = null;
   /** Last-known default id — a hint, re-verified by GET on every use. */
   private hintId: string | null = null;
+  /** Resolved auto-create template (name + ram), cached after the first lookup
+   *  so we don't re-list templates on every default-box create. */
+  private tpl: { name: string; ramMb: number } | null = null;
 
   constructor(private readonly client: Platinum, private readonly opts: DefaultSandboxOpts = {}) {}
 
@@ -57,15 +65,34 @@ export class DefaultSandboxManager {
     }
   }
 
-  /** Full tagged scan (the cold path / hint miss). Lists once, picks the best. */
+  /** Full tagged scan (the cold path / hint miss). Paginates so a valid tagged
+   *  default sitting past the first page isn't missed → a duplicate default
+   *  created. Bounded (a few pages) to stay cheap; the hot path is the hint-GET,
+   *  not this. Picks the best across scanned pages: live before dormant, newest
+   *  first, and stops early once a live (non-dormant) default is in hand.
+   *  NOTE: the cross-process race (two processes scanning + creating at once) is
+   *  a separate server-side concern and out of scope here. */
   private async scan(): Promise<SandboxState | undefined> {
-    const page = await this.client.sandboxes.list({ limit: 200 });
-    const candidates = page.rows
-      .filter((r) => isDefault(r) && REUSABLE.has(r.state))
-      // live before dormant; newest first within a group.
-      .sort((a, b) => dormant(a.state) - dormant(b.state)
-        || (b.createdAt ?? '').localeCompare(a.createdAt ?? ''));
-    return candidates[0];
+    const PAGE = 200;
+    const MAX_PAGES = 5; // bound the cold path at ~1000 rows
+    let best: SandboxState | undefined;
+    let offset = 0;
+    for (let p = 0; p < MAX_PAGES; p++) {
+      const page = await this.client.sandboxes.list({ limit: PAGE, offset });
+      for (const r of page.rows) {
+        if (!isDefault(r) || !REUSABLE.has(r.state)) continue;
+        const better = !best
+          || dormant(r.state) < dormant(best.state)
+          || (dormant(r.state) === dormant(best.state)
+              && (r.createdAt ?? '').localeCompare(best.createdAt ?? '') > 0);
+        if (better) best = r;
+      }
+      // A live default is immediately reusable — no need to page further.
+      if (best && dormant(best.state) === 0) break;
+      if (!page.has_more || page.rows.length === 0) break;
+      offset += page.rows.length;
+    }
+    return best;
   }
 
   /** Find the tagged default box: verified hint first, then a full scan. */
@@ -94,18 +121,39 @@ export class DefaultSandboxManager {
     return this.createInFlight;
   }
 
+  /** Resolve which template the auto-created default box uses. An explicit
+   *  opts.template is trusted as-is (512 MB floor, unchanged behavior). With no
+   *  pin, resolve a USABLE template once via templates.list(): prefer a ready
+   *  `pt-base`, else the first ready template — hardcoding `pt-base` 404s on
+   *  orgs that don't have it. No ready template at all → a prescriptive error. */
+  private async resolveTemplate(): Promise<{ name: string; ramMb: number }> {
+    if (this.opts.template) return { name: this.opts.template, ramMb: 512 };
+    if (this.tpl) return this.tpl;
+    const rows = await this.client.templates.list();
+    const ready = rows.filter((t) => t.state === 'ready');
+    const pick = ready.find((t) => t.name === 'pt-base') ?? ready[0];
+    if (!pick) {
+      throw new Error('No ready template in this org to auto-create a default sandbox — '
+        + 'create one with sandbox_create and pass its sandbox_id, or add a template.');
+    }
+    // Honor the template's own default RAM (falls back to 512), floored so a
+    // mis-reported tiny default can't spawn an unbootable box.
+    const ramMb = Math.max(pick.defaultRamMb ?? 512, MIN_DEFAULT_RAM_MB);
+    this.tpl = { name: pick.name, ramMb };
+    return this.tpl;
+  }
+
   private async create(): Promise<ResolvedSandbox> {
     // Ephemeral type = bounded lifecycle (auto-stop, then archive, then
     // delete) so an orphaned default box self-cleans instead of billing
     // forever. Small shape: this box is for quick agent commands; the agent
     // can always sandbox_create a bigger one explicitly.
+    const tpl = await this.resolveTemplate();
     const sbx = await this.client.sandboxes.create({
-      template: this.opts.template ?? 'pt-base',
+      template: tpl.name,
       type: 'ephemeral',
       cpu: 1,
-      // pt-base enforces a 512 MB template minimum — 256 is rejected with a 400
-      // (live-verified 2026-07-18).
-      ram_mb: 512,
+      ram_mb: tpl.ramMb,
       disk_gb: 2,
       auto_stop_minutes: this.opts.autoStopMinutes ?? 15,
       metadata: { [DEFAULT_TAG]: true },

@@ -1,9 +1,10 @@
 // output.ts — byte-accurate capping + signposted truncation.
 
 import { describe, it, expect } from 'bun:test';
-import { capBytes, capList, truncationNote, MAX_TEXT_BYTES } from '../src/output.js';
+import { capBytes, capList, capStrings, truncationNote, MAX_TEXT_BYTES } from '../src/output.js';
 
 const enc = new TextEncoder();
+const bytesOf = (a: string[]) => a.reduce((n, s) => n + enc.encode(s).length, 0);
 
 describe('capBytes', () => {
   it('passes short (under-cap) text through untouched', () => {
@@ -76,6 +77,36 @@ describe('capList', () => {
     const r = capList([1, 2, 3], 3);
     expect(r.truncated).toBe(false);
     expect(r.items.length).toBe(3);
+  });
+});
+
+describe('capStrings', () => {
+  it('passes an under-budget list through whole and uncapped', () => {
+    const r = capStrings(['a', 'bb', 'ccc'], 10, 100);
+    expect(r.items).toEqual(['a', 'bb', 'ccc']);
+    expect(r.capped).toBe(false);
+  });
+
+  it('count-caps at maxCount (whole entries)', () => {
+    const r = capStrings(['a', 'b', 'c', 'd'], 2, 1000);
+    expect(r.items).toEqual(['a', 'b']);
+    expect(r.capped).toBe(true);
+  });
+
+  it('byte-caps: takes whole entries until the budget, drops the rest', () => {
+    const items = Array.from({ length: 10 }, () => 'z'.repeat(30)); // 30 bytes each
+    const r = capStrings(items, 100, 100); // budget 100 → 3 entries (30 + 1 + 30 + 1 + 30 = 92) fit; 4th would be 123
+    expect(bytesOf(r.items)).toBeLessThanOrEqual(100);
+    expect(r.items.length).toBe(3);
+    expect(r.items.every((s) => s.length === 30)).toBe(true); // never split
+    expect(r.capped).toBe(true);
+  });
+
+  it('a single over-large first entry is byte-capped (never empty, never past budget)', () => {
+    const r = capStrings(['q'.repeat(120_000)], 10, MAX_TEXT_BYTES);
+    expect(r.items.length).toBe(1);
+    expect(bytesOf(r.items)).toBeLessThanOrEqual(MAX_TEXT_BYTES);
+    expect(r.capped).toBe(true);
   });
 });
 

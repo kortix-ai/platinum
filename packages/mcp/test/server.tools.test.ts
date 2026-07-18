@@ -10,11 +10,13 @@ import { connectServer, callTool, routeMock, type Route } from './helpers.js';
 
 const LIST = '/v1/sandboxes';
 const CREATE = '/v1/sandboxes';
+const TEMPLATES = '/v1/templates';
 const EXEC = /^\/v1\/sandboxes\/[^/]+\/exec$/;
 const START = /^\/v1\/sandboxes\/[^/]+\/start$/;
 const GET_ONE = /^\/v1\/sandboxes\/[^/]+$/;
 const DELETE_ONE = /^\/v1\/sandboxes\/[^/]+$/;
 const FILES = /^\/v1\/sandboxes\/[^/]+\/files$/;
+const FIND = /^\/v1\/sandboxes\/[^/]+\/files\/find$/;
 
 function pt(fetchImpl: typeof fetch): Platinum {
   return new Platinum({ token: 'x', apiUrl: 'http://mock', fetch: fetchImpl });
@@ -26,6 +28,13 @@ const emptyList: Route = {
   respond: () => ({ json: { rows: [], total: 0, has_more: false } }),
 };
 
+/** Auto-create resolves a template via templates.list() → a ready pt-base. */
+const readyTemplates: Route = {
+  method: 'GET',
+  path: TEMPLATES,
+  respond: () => ({ json: [{ id: 'tpl_base', name: 'pt-base', version: '1', state: 'ready', defaultCpu: 1, defaultRamMb: 512 }] }),
+};
+
 const taggedRow = (id: string, state = 'running') => ({
   id, state, metadata: { mcp_default: true }, createdAt: '2026-07-01T00:00:00Z',
 });
@@ -34,6 +43,7 @@ describe('run_command', () => {
   it('(a) happy path: auto-creates the default box and runs the command', async () => {
     const m = routeMock([
       emptyList,
+      readyTemplates,
       { method: 'POST', path: CREATE, respond: () => ({ json: { id: 'sbx_auto', state: 'running', host_id: 'h1' } }) },
       { method: 'POST', path: EXEC, respond: () => ({ json: { result: { stdout: 'hi', stderr: '', exit_code: 0 } } }) },
     ]);
@@ -114,6 +124,7 @@ describe('run_command', () => {
         path.includes('sbx_old')
           ? { status: 404, json: { error: 'gone', code: 'sandbox_not_found' } }
           : { json: { result: { stdout: 'ok', stderr: '', exit_code: 0 } } } },
+      readyTemplates,
       { method: 'POST', path: CREATE, respond: () => ({ json: { id: 'sbx_new', state: 'running' } }) },
     ]);
     const { client, close } = await connectServer(pt(m.fetch));
@@ -171,6 +182,7 @@ describe('run_command', () => {
   it('(h) 429 on create → isError, do-not-retry text', async () => {
     const m = routeMock([
       emptyList,
+      readyTemplates,
       { method: 'POST', path: CREATE, respond: () => ({ status: 429, json: { error: 'rate limited' } }) },
     ]);
     const { client, close } = await connectServer(pt(m.fetch));
@@ -216,6 +228,34 @@ describe('sandbox_delete', () => {
     expect(res.structuredContent!.all_deleted).toBe(false);
     await close();
   });
+
+  it('FIX 5: rejects a batch larger than 100 ids', async () => {
+    const m = routeMock([
+      { method: 'DELETE', path: DELETE_ONE, respond: () => ({ status: 200 }) },
+    ]);
+    const { client, close } = await connectServer(pt(m.fetch));
+    const ids = Array.from({ length: 101 }, (_, i) => `id${i}`);
+    // Zod .max(100) rejects at the schema layer → an isError result, and no
+    // delete fires.
+    const res = await callTool(client, 'sandbox_delete', { ids });
+    expect(res.isError).toBe(true);
+    expect(m.countPath('DELETE', '/v1/sandboxes/')).toBe(0);
+    await close();
+  });
+
+  it('FIX 5: dedupes ids before deleting (a repeated id is one delete)', async () => {
+    const m = routeMock([
+      { method: 'DELETE', path: DELETE_ONE, respond: () => ({ status: 200 }) },
+    ]);
+    const { client, close } = await connectServer(pt(m.fetch));
+    const res = await callTool(client, 'sandbox_delete', { ids: ['dup', 'dup', 'dup', 'other'] });
+
+    const results = res.structuredContent!.results as Array<{ id: string }>;
+    expect(results.map((r) => r.id).sort()).toEqual(['dup', 'other']); // deduped
+    expect(m.count('DELETE', '/v1/sandboxes/dup')).toBe(1);            // one call, not three
+    expect(res.structuredContent!.all_deleted).toBe(true);
+    await close();
+  });
 });
 
 describe('fs_read', () => {
@@ -254,6 +294,84 @@ describe('fs_read', () => {
     expect(res.text).toContain('sandbox_id');
     expect(res.text).toContain('run_command');
     expect(m.count('POST', CREATE)).toBe(0); // a read never spawns a billable VM
+    await close();
+  });
+
+  it('(k) FIX 1: a read on a STOPPED box does NOT start it (read-only)', async () => {
+    const m = routeMock([
+      // files.read 409s: the box is not running.
+      { method: 'GET', path: FILES, respond: () => ({ status: 409, json: { error: 'sandbox not running', code: 'sandbox_not_running' } }) },
+      // refresh() sees a genuinely-down box.
+      { method: 'GET', path: GET_ONE, respond: () => ({ json: { state: 'stopped' } }) },
+      // start() must NEVER be called for a read tool.
+      { method: 'POST', path: START, respond: () => ({ json: { id: 'sbx1', state: 'running' } }) },
+    ]);
+    const { client, close } = await connectServer(pt(m.fetch));
+    const res = await callTool(client, 'fs_read', { sandbox_id: 'sbx1', path: '/f' });
+
+    expect(res.isError).toBe(true);
+    expect(res.text).toContain('Read tools do not start sandboxes');
+    expect(res.text).toMatch(/run_command|run_code/);
+    expect(m.countPath('POST', '/start')).toBe(0); // never resumed → no billing
+    await close();
+  });
+
+  it('(k2) FIX 1: a read on a TRANSITIONAL box waits (does not start), then retries', async () => {
+    let gets = 0;
+    const buf = new Uint8Array(3); buf.fill(0x41);
+    const m = routeMock([
+      { method: 'GET', path: FILES, respond: ({ hit }) =>
+        hit === 0
+          ? { status: 409, json: { error: 'sandbox not running', code: 'sandbox_not_running' } }
+          : { raw: buf } },
+      // slow boot: 'starting' first, 'running' once waitRunning polls.
+      { method: 'GET', path: GET_ONE, respond: () => ({ json: { state: gets++ === 0 ? 'starting' : 'running' } }) },
+      { method: 'POST', path: START, respond: () => ({ json: { id: 'sbx1', state: 'running' } }) },
+    ]);
+    const { client, close } = await connectServer(pt(m.fetch));
+    const res = await callTool(client, 'fs_read', { sandbox_id: 'sbx1', path: '/f' });
+
+    expect(res.isError).toBeFalsy();
+    expect(res.structuredContent!.total_bytes).toBe(3);
+    expect(m.countPath('POST', '/start')).toBe(0); // waited on a starting box, never start()ed
+    await close();
+  });
+});
+
+describe('fs_search', () => {
+  it('FIX 3a: structuredContent matches are BYTE-capped, not just count-capped', async () => {
+    // One 120 KB match: count-only capping would smuggle all 120 KB into
+    // structuredContent. The byte cap must hold it to ~MAX_TEXT_BYTES.
+    const huge = 'x'.repeat(120_000);
+    const m = routeMock([
+      { method: 'GET', path: FIND, respond: () => ({ json: { ok: true, matches: [huge] } }) },
+    ]);
+    const { client, close } = await connectServer(pt(m.fetch));
+    const res = await callTool(client, 'fs_search', { sandbox_id: 'sbx1', path: '/', pattern: '*', mode: 'name' });
+
+    const sc = res.structuredContent!;
+    const bytes = (sc.matches as string[]).reduce((n, s) => n + new TextEncoder().encode(s).length, 0);
+    expect(bytes).toBeLessThanOrEqual(50_000); // never materially past MAX_TEXT_BYTES
+    expect(sc.capped).toBe(true);
+    await close();
+  });
+
+  it('FIX 3a: drops whole overflow matches past the byte budget, keeps early ones', async () => {
+    const many = Array.from({ length: 50 }, (_, i) => `line${i}:` + 'y'.repeat(2_000));
+    const m = routeMock([
+      { method: 'GET', path: FIND, respond: () => ({ json: { ok: true, matches: many } }) },
+    ]);
+    const { client, close } = await connectServer(pt(m.fetch));
+    const res = await callTool(client, 'fs_search', { sandbox_id: 'sbx1', path: '/', pattern: '*', mode: 'name', max: 500 });
+
+    const sc = res.structuredContent!;
+    const kept = sc.matches as string[];
+    const bytes = kept.reduce((n, s) => n + new TextEncoder().encode(s).length, 0);
+    expect(bytes).toBeLessThanOrEqual(50_000);
+    expect(kept.length).toBeLessThan(50);   // some overflow dropped
+    expect(kept.length).toBeGreaterThan(0);  // early matches kept whole
+    expect(kept[0]).toBe(many[0]);           // whole entries, not split
+    expect(sc.capped).toBe(true);
     await close();
   });
 });

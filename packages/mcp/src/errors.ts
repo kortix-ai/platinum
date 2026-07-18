@@ -12,9 +12,22 @@ import {
 } from '@platinum-dev/sdk';
 
 /** A 404 whose request path is a files endpoint is a missing PATH, not a
- *  missing sandbox (the exec/GET-sandbox 404s carry no `/files` segment). */
+ *  missing sandbox (the exec/GET-sandbox 404s carry no `/files` segment). The
+ *  SDK bakes `METHOD /path → status` into the message, so `/files` there means
+ *  the failing request was a files op. */
 export function isPathNotFound(e: unknown): boolean {
   return e instanceof NotFoundError && /\/files\b/.test(e.message);
+}
+
+/** Does this error mean the SANDBOX is gone (vs. a missing file/dir)?
+ *  - The new API contract raises `sandbox_not_found` on ALL sandbox routes
+ *    (including `/files`) when the box is missing → trust the code outright.
+ *  - Legacy prod has no such code: a NON-files 404 (exec/get) is the sandbox;
+ *    a files-op 404 is genuinely ambiguous and is NOT treated as a sandbox 404
+ *    (so it never triggers a wasteful default-box recreate). */
+export function isSandboxNotFound(e: unknown): boolean {
+  if (e instanceof PlatinumError && e.code === 'sandbox_not_found') return true;
+  return e instanceof NotFoundError && !isPathNotFound(e);
 }
 
 export function toolErrorMessage(e: unknown, ctx?: { sandboxId?: string }): string {
@@ -31,12 +44,22 @@ export function toolErrorMessage(e: unknown, ctx?: { sandboxId?: string }): stri
       + `(sandbox_list, then sandbox_delete). ${e.message}`;
   }
   if (e instanceof NotFoundError) {
-    // A 404 from a files endpoint is about the PATH, not the sandbox — the box
-    // exists, the file/dir doesn't. Steering the agent to sandbox_list/create
-    // here would be actively wrong.
-    if (isPathNotFound(e)) {
+    // Precise codes from the API contract take priority over URL sniffing.
+    if (e.code === 'sandbox_not_found') {
+      return `Sandbox${sbx} not found — it was deleted or expired (ephemeral sandboxes `
+        + `self-delete after their lifecycle). Call sandbox_list to see what exists, or `
+        + `sandbox_create for a fresh one. ${e.message}`;
+    }
+    if (e.code === 'path_not_found') {
       return `Path not found on sandbox${sbx}: the sandbox exists but that file or directory `
         + `does not. Check the path with fs_list, or create parent dirs via run_command (mkdir -p). ${e.message}`;
+    }
+    // Legacy prod: a generic `not_found` code on both a missing box AND a missing
+    // path. A files-op 404 is genuinely ambiguous — do NOT claim the sandbox
+    // exists; steer the agent to verify both.
+    if (isPathNotFound(e)) {
+      return `Not found on sandbox${sbx}: either the path doesn't exist, or the sandbox was `
+        + `deleted/expired. Verify the sandbox with sandbox_list, and the path with fs_list. ${e.message}`;
     }
     return `Sandbox${sbx} not found — it may have been deleted or expired (ephemeral sandboxes `
       + `self-delete after their lifecycle). Call sandbox_list to see what exists, or `

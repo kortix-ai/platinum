@@ -5,10 +5,11 @@
 import { describe, it, expect } from 'bun:test';
 import { Platinum } from '@platinum-dev/sdk';
 import { DefaultSandboxManager, DEFAULT_TAG } from '../src/defaultSandbox.js';
-import { routeMock } from './helpers.js';
+import { routeMock, type Route } from './helpers.js';
 
 const LIST = '/v1/sandboxes';
 const CREATE = '/v1/sandboxes';
+const TEMPLATES = '/v1/templates';
 
 function client(mockFetch: typeof fetch): Platinum {
   return new Platinum({ token: 'x', apiUrl: 'http://mock', fetch: mockFetch });
@@ -18,6 +19,12 @@ function client(mockFetch: typeof fetch): Platinum {
 function row(id: string, state: string, tagged: boolean, createdAt: string) {
   return { id, state, metadata: tagged ? { [DEFAULT_TAG]: true } : {}, createdAt };
 }
+
+/** templates.list() responder returning a ready pt-base (512 MB default). */
+const readyPtBase: Route = {
+  method: 'GET', path: TEMPLATES,
+  respond: () => ({ json: [{ id: 'tpl_base', name: 'pt-base', version: '1', state: 'ready', defaultCpu: 1, defaultRamMb: 512 }] }),
+};
 
 describe('DefaultSandboxManager.find', () => {
   it('returns only tagged rows in reusable states, preferring running over stopped', async () => {
@@ -68,9 +75,10 @@ describe('DefaultSandboxManager.resolve', () => {
     expect(m.count('POST', CREATE)).toBe(0); // NO create
   });
 
-  it('creates ONE ephemeral cpu1/ram256/disk2 box tagged mcp_default when none exists', async () => {
+  it('creates ONE ephemeral cpu1/ram512/disk2 box tagged mcp_default when none exists', async () => {
     const m = routeMock([
       { method: 'GET', path: LIST, respond: () => ({ json: { rows: [], total: 0, has_more: false } }) },
+      readyPtBase,
       { method: 'POST', path: CREATE, respond: () => ({ json: { id: 'sbx_new', state: 'running', host_id: 'h1' } }) },
     ]);
     const mgr = new DefaultSandboxManager(client(m.fetch));
@@ -81,8 +89,9 @@ describe('DefaultSandboxManager.resolve', () => {
     const body = create!.body as any;
     expect(body.type).toBe('ephemeral');
     expect(body.cpu).toBe(1);
-    // 512, not less: pt-base enforces a 512 MB template minimum (live-verified).
+    // 512 = the resolved pt-base template's defaultRamMb.
     expect(body.ram_mb).toBe(512);
+    expect(body.template).toBe('pt-base'); // resolved from templates.list(), not hardcoded
     expect(body.disk_gb).toBe(2);
     expect(body.metadata?.[DEFAULT_TAG]).toBe(true);
     expect(m.count('POST', CREATE)).toBe(1);
@@ -91,6 +100,7 @@ describe('DefaultSandboxManager.resolve', () => {
   it('single-flights concurrent first calls into exactly ONE create', async () => {
     const m = routeMock([
       { method: 'GET', path: LIST, respond: () => ({ json: { rows: [], total: 0, has_more: false } }) },
+      readyPtBase,
       { method: 'POST', path: CREATE, respond: () => ({ json: { id: 'sbx_single', state: 'running' } }) },
     ]);
     const mgr = new DefaultSandboxManager(client(m.fetch));
@@ -105,6 +115,7 @@ describe('DefaultSandboxManager.resolve', () => {
   it('propagates a create failure without auto-retrying within one resolve', async () => {
     const m = routeMock([
       { method: 'GET', path: LIST, respond: () => ({ json: { rows: [], total: 0, has_more: false } }) },
+      readyPtBase,
       { method: 'POST', path: CREATE, respond: () => ({ status: 500, json: { error: 'boom' } }) },
     ]);
     const mgr = new DefaultSandboxManager(client(m.fetch));
@@ -117,5 +128,99 @@ describe('DefaultSandboxManager.resolve', () => {
     // proving the manager doesn't cache the failure but also doesn't auto-retry it.
     await expect(mgr.resolve()).rejects.toThrow();
     expect(m.count('POST', CREATE)).toBe(2);
+  });
+});
+
+describe('DefaultSandboxManager template resolution (FIX 2)', () => {
+  it('falls back to the first ready template when pt-base is absent', async () => {
+    const m = routeMock([
+      { method: 'GET', path: LIST, respond: () => ({ json: { rows: [], total: 0, has_more: false } }) },
+      { method: 'GET', path: TEMPLATES, respond: () => ({ json: [
+        { id: 't_build', name: 'building-one', state: 'building', defaultRamMb: 256 }, // not ready → skipped
+        { id: 't_ready', name: 'custom-node', state: 'ready', defaultRamMb: 1024 },
+      ] }) },
+      { method: 'POST', path: CREATE, respond: () => ({ json: { id: 'sbx_fb', state: 'running' } }) },
+    ]);
+    const mgr = new DefaultSandboxManager(client(m.fetch));
+    const r = await mgr.resolve();
+    expect(r).toEqual({ id: 'sbx_fb', created: true });
+
+    const body = m.calls.find((c) => c.method === 'POST' && c.path === CREATE)!.body as any;
+    expect(body.template).toBe('custom-node');   // not the missing pt-base, not the building one
+    expect(body.ram_mb).toBe(1024);              // honors the template's defaultRamMb
+  });
+
+  it("prefers a ready pt-base over other ready templates", async () => {
+    const m = routeMock([
+      { method: 'GET', path: LIST, respond: () => ({ json: { rows: [], total: 0, has_more: false } }) },
+      { method: 'GET', path: TEMPLATES, respond: () => ({ json: [
+        { id: 't_other', name: 'other', state: 'ready', defaultRamMb: 2048 },
+        { id: 't_base', name: 'pt-base', state: 'ready', defaultRamMb: 512 },
+      ] }) },
+      { method: 'POST', path: CREATE, respond: () => ({ json: { id: 'sbx_pref', state: 'running' } }) },
+    ]);
+    const mgr = new DefaultSandboxManager(client(m.fetch));
+    await mgr.resolve();
+    const body = m.calls.find((c) => c.method === 'POST' && c.path === CREATE)!.body as any;
+    expect(body.template).toBe('pt-base');
+    expect(body.ram_mb).toBe(512);
+  });
+
+  it('throws a prescriptive error when NO ready template exists', async () => {
+    const m = routeMock([
+      { method: 'GET', path: LIST, respond: () => ({ json: { rows: [], total: 0, has_more: false } }) },
+      { method: 'GET', path: TEMPLATES, respond: () => ({ json: [
+        { id: 't1', name: 'still-building', state: 'building', defaultRamMb: 512 },
+      ] }) },
+      { method: 'POST', path: CREATE, respond: () => ({ json: { id: 'NOPE', state: 'running' } }) },
+    ]);
+    const mgr = new DefaultSandboxManager(client(m.fetch));
+    await expect(mgr.resolve()).rejects.toThrow(/No ready template/);
+    expect(m.count('POST', CREATE)).toBe(0); // never POSTs an unresolvable create
+  });
+
+  it('honors an explicitly pinned template (no templates.list call)', async () => {
+    const m = routeMock([
+      { method: 'GET', path: LIST, respond: () => ({ json: { rows: [], total: 0, has_more: false } }) },
+      { method: 'POST', path: CREATE, respond: () => ({ json: { id: 'sbx_pin', state: 'running' } }) },
+    ]);
+    const mgr = new DefaultSandboxManager(client(m.fetch), { template: 'my-pinned' });
+    await mgr.resolve();
+    const body = m.calls.find((c) => c.method === 'POST' && c.path === CREATE)!.body as any;
+    expect(body.template).toBe('my-pinned');
+    expect(body.ram_mb).toBe(512);              // pinned path keeps the 512 floor
+    expect(m.count('GET', TEMPLATES)).toBe(0);  // no template listing when pinned
+  });
+});
+
+describe('DefaultSandboxManager.scan pagination (FIX 6)', () => {
+  it('finds a tagged default sitting PAST the first 200-row page', async () => {
+    const page0 = Array.from({ length: 200 }, (_, i) => row(`x${i}`, 'running', false, '2026-07-01T00:00:00Z'));
+    const m = routeMock([
+      { method: 'GET', path: LIST, respond: ({ query }) => {
+        const offset = Number(query.offset ?? 0);
+        return offset === 0
+          ? { json: { rows: page0, total: 201, has_more: true } }
+          : { json: { rows: [row('deep', 'running', true, '2026-07-02T00:00:00Z')], total: 201, has_more: false } };
+      } },
+    ]);
+    const mgr = new DefaultSandboxManager(client(m.fetch));
+    expect((await mgr.find())?.id).toBe('deep');  // found on page 2, not missed
+    expect(m.count('GET', LIST)).toBe(2);          // paged twice
+  });
+
+  it('stops paging early once a live (running) default is in hand', async () => {
+    const m = routeMock([
+      { method: 'GET', path: LIST, respond: ({ query }) => {
+        const offset = Number(query.offset ?? 0);
+        // page 1 already has a running tagged box → no need to page further.
+        return offset === 0
+          ? { json: { rows: [row('live', 'running', true, '2026-07-01T00:00:00Z')], total: 400, has_more: true } }
+          : { json: { rows: [], total: 400, has_more: false } };
+      } },
+    ]);
+    const mgr = new DefaultSandboxManager(client(m.fetch));
+    expect((await mgr.find())?.id).toBe('live');
+    expect(m.count('GET', LIST)).toBe(1); // early exit: one page only
   });
 });

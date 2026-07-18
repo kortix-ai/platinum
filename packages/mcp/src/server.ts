@@ -19,8 +19,8 @@ import { z } from 'zod';
 import {
   Platinum, Sandbox, PlatinumError, ConflictError, NotFoundError,
 } from '@platinum-dev/sdk';
-import { toolErrorMessage, isPathNotFound } from './errors.js';
-import { capBytes, capList, truncationNote, MAX_TEXT_BYTES } from './output.js';
+import { toolErrorMessage, isSandboxNotFound } from './errors.js';
+import { capBytes, capList, capStrings, truncationNote, MAX_TEXT_BYTES } from './output.js';
 import { DefaultSandboxManager, DEFAULT_TAG } from './defaultSandbox.js';
 
 export const VERSION = '0.2.0';
@@ -33,7 +33,8 @@ export type Permission = 'read' | 'exec' | 'write' | 'manage';
 export const ALL_PERMISSIONS: Permission[] = ['read', 'exec', 'write', 'manage'];
 
 export interface BuildServerOpts {
-  /** Template for the auto-created default sandbox (default: pt-base). */
+  /** Template for the auto-created default sandbox. Unset → resolve a usable
+   *  one at create time (a ready pt-base, else the first ready template). */
   defaultTemplate?: string;
   /** auto_stop_minutes for the auto-created default sandbox (default: 15). */
   autoStopMinutes?: number;
@@ -70,6 +71,23 @@ const text = (t: string): TextContent => ({ type: 'text', text: t });
 
 function errResult(e: unknown, ctx?: { sandboxId?: string }): ToolResult {
   return { content: [text(`Error: ${toolErrorMessage(e, ctx)}`)], isError: true };
+}
+
+/** Run `fn` over `items` with at most `limit` in flight — a bounded pool so a
+ *  batch (e.g. sandbox_delete) can't fan out to hundreds of concurrent requests.
+ *  `fn` must not throw (callers fold failures into the result value); results
+ *  keep input order. */
+async function mapPool<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await fn(items[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
 }
 
 /** Shape shared by exec/run-code results after normalization. */
@@ -137,15 +155,22 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   const isExplicit = (explicit: string | undefined) => !!explicit || !!pinned;
 
   // ── recovery wrapper ─────────────────────────────────────────────────────
-  // 409 sandbox_not_running → auto-resume, poll to running, retry ONCE.
-  //   Resume can brick (known platform failure modes), so on a resume failure
-  //   the error says "create a fresh sandbox" — never loop.
-  // 404 on an AUTO-resolved id → the reaper/lifecycle deleted the default box
-  //   underneath us: re-resolve (creates a fresh tagged box), retry ONCE, and
-  //   SAY so in the result.
+  // 409 sandbox_not_running:
+  //   - allowStart (exec/write/expose): auto-resume a stopped/archived box, poll
+  //     to running, retry ONCE. Resume can brick (known platform failure modes),
+  //     so on a resume failure the error says "create a fresh sandbox" — no loop.
+  //   - !allowStart (read tools): a stopped/archived box is NOT started — that
+  //     would violate readOnlyHint and resume billing. Throw a prescriptive
+  //     error instead. A TRANSITIONAL box (starting/resuming/…) is still waited
+  //     on regardless — we aren't causing the start, just riding a slow boot.
+  // 404 that means the SANDBOX is gone, on an AUTO-resolved id → the
+  //   reaper/lifecycle deleted the default box underneath us: re-resolve
+  //   (creates a fresh tagged box), retry ONCE, and SAY so. A legacy ambiguous
+  //   /files 404 is NOT treated as a sandbox 404, so it can't wrongly recreate.
   async function withRecovery<T>(
     id: string,
     wasExplicit: boolean,
+    allowStart: boolean,
     notes: string[],
     run: (sbx: Sandbox) => Promise<T>,
   ): Promise<{ id: string; value: T }> {
@@ -154,10 +179,20 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       return { id, value: await attempt(id) };
     } catch (e) {
       if (e instanceof ConflictError && e.code === 'sandbox_not_running') {
+        const sbx = new Sandbox(client, id);
+        const resumeFailed = (cause: unknown) => new Error(
+          `Sandbox ${id} was not running and could not be brought up `
+          + `(${toolErrorMessage(cause, { sandboxId: id })}). Do not retry in a loop — `
+          + `create a fresh sandbox with sandbox_create and continue there.`);
+        let st;
+        try { st = await sbx.refresh(); } catch (refreshErr) { throw resumeFailed(refreshErr); }
+        const down = st.state === 'stopped' || st.state === 'archived';
+        if (down && !allowStart) {
+          throw new Error(`Sandbox ${id} is stopped. Read tools do not start sandboxes `
+            + `(read-only). Start it by running a command (run_command/run_code), then retry the read.`);
+        }
         try {
-          const sbx = new Sandbox(client, id);
-          const st = await sbx.refresh();
-          if (st.state === 'stopped' || st.state === 'archived') {
+          if (down) {
             // Genuinely down — start it (unarchives if needed).
             await sbx.start({ waitForRunning: true, waitTimeoutMs: 60_000 });
           } else if (st.state !== 'running') {
@@ -165,18 +200,13 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
             // start() would 409 here; just wait for it to come up.
             await sbx.waitRunning({ timeoutMs: 60_000 });
           }
-        } catch (resumeErr) {
-          throw new Error(`Sandbox ${id} was not running and could not be brought up `
-            + `(${toolErrorMessage(resumeErr, { sandboxId: id })}). Do not retry in a loop — `
-            + `create a fresh sandbox with sandbox_create and continue there.`);
-        }
+        } catch (resumeErr) { throw resumeFailed(resumeErr); }
         notes.push(`sandbox ${id} was not running — brought it up`);
         return { id, value: await attempt(id) };
       }
-      // Only a SANDBOX 404 (not a missing file/dir) means the default box is
-      // gone and should be re-resolved. A /files path 404 must never trigger a
-      // sandbox recreate — the box is fine, the path just isn't there.
-      if (e instanceof NotFoundError && !wasExplicit && !isPathNotFound(e)) {
+      // Only a SANDBOX 404 (not a missing file/dir, not a legacy ambiguous
+      // /files 404) means the default box is gone and should be re-resolved.
+      if (!wasExplicit && isSandboxNotFound(e)) {
         const fresh = await defaults.resolve();
         notes.push(`previous default sandbox was deleted (expired or reaped) — `
           + `${fresh.created ? 'created replacement' : 'switched to'} ${fresh.id}`);
@@ -191,9 +221,14 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   // would defeat the point (Claude Code silently truncates ~25k tokens
   // client-side; the server-side signposted cap must stay under that).
   function execResult(sandboxId: string, r: ExecLike, notes: string[], timedOut: boolean, timeoutMs: number, maxBytes?: number): ToolResult {
+    // ONE shared byte budget across stdout+stderr: the result echoes both
+    // channels in BOTH the human text and structuredContent, so a per-channel
+    // cap would let a single call carry ~4×the budget. Cap stdout to the budget,
+    // stderr to whatever's left — stdout+stderr stays ~one budget per copy — and
+    // reuse the SAME capped strings in text and structuredContent.
     const cap = Math.min(maxBytes ?? MAX_TEXT_BYTES, MAX_TEXT_BYTES);
     const out = capBytes(r.stdout, cap);
-    const err = capBytes(r.stderr, cap);
+    const err = capBytes(r.stderr, Math.max(0, cap - out.shownBytes));
     const lines: string[] = [];
     for (const n of notes) lines.push(`[${n}]`);
     if (timedOut) {
@@ -263,7 +298,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     const notes: string[] = [];
     try {
       const id = await resolveExecTarget(sandbox_id, notes);
-      const { id: ranOn, value } = await withRecovery(id, isExplicit(sandbox_id), notes,
+      const { id: ranOn, value } = await withRecovery(id, isExplicit(sandbox_id), true, notes,
         (sbx) => toExecLike(sbx.sh(command, { timeoutMs: timeout_ms })));
       const timedOut = !!value.error && timedOutRe.test(value.error);
       return execResult(ranOn, value, notes, timedOut, timeout_ms, max_bytes);
@@ -295,7 +330,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     const notes: string[] = [];
     try {
       const id = await resolveExecTarget(sandbox_id, notes);
-      const { id: ranOn, value } = await withRecovery(id, isExplicit(sandbox_id), notes,
+      const { id: ranOn, value } = await withRecovery(id, isExplicit(sandbox_id), true, notes,
         (sbx) => toExecLike(sbx.runCode(code, { lang, timeoutMs: timeout_ms })));
       const timedOut = !!value.error && timedOutRe.test(value.error);
       return execResult(ranOn, value, notes, timedOut, timeout_ms, max_bytes);
@@ -328,7 +363,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     const notes: string[] = [];
     try {
       const id = await resolveFsTarget(sandbox_id, notes);
-      const { id: ranOn, value: bytes } = await withRecovery(id, isExplicit(sandbox_id), notes,
+      const { id: ranOn, value: bytes } = await withRecovery(id, isExplicit(sandbox_id), false, notes,
         (sbx) => sbx.files.read(path));
       const total = bytes.length;
       // Clamp offset into [0, total] so a read past EOF yields an empty slice
@@ -389,7 +424,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         };
       }
       const id = await resolveFsTarget(sandbox_id, notes);
-      const { id: ranOn } = await withRecovery(id, isExplicit(sandbox_id), notes,
+      const { id: ranOn } = await withRecovery(id, isExplicit(sandbox_id), true, notes,
         (sbx) => sbx.files.write(path, content));
       const head = notes.map((n) => `[${n}]`);
       return {
@@ -420,7 +455,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     const notes: string[] = [];
     try {
       const id = await resolveFsTarget(sandbox_id, notes);
-      const { id: ranOn, value: entries } = await withRecovery(id, isExplicit(sandbox_id), notes,
+      const { id: ranOn, value: entries } = await withRecovery(id, isExplicit(sandbox_id), false, notes,
         (sbx) => sbx.files.list(path));
       const capped = capList(entries, 500);
       const lines = capped.items.map((e) => `${e.is_dir ? 'd' : '-'} ${String(e.size).padStart(10)} ${e.name}`);
@@ -462,11 +497,14 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     const notes: string[] = [];
     try {
       const id = await resolveFsTarget(sandbox_id, notes);
-      const { id: ranOn, value: matches } = await withRecovery(id, isExplicit(sandbox_id), notes, (sbx) =>
+      const { id: ranOn, value: matches } = await withRecovery(id, isExplicit(sandbox_id), false, notes, (sbx) =>
         mode === 'name' ? sbx.files.find(path, pattern, { max }) : sbx.files.grep(path, pattern, { max }));
       // The API caps at `max` server-side; hitting the cap exactly means "maybe more".
       const atCap = matches.length >= max;
       const body = capBytes(matches.join('\n'));
+      // Byte-cap the STRUCTURED matches too — a count-only cap let a single huge
+      // match smuggle past MAX_TEXT_BYTES in structuredContent.
+      const structured = capStrings(matches, max, MAX_TEXT_BYTES);
       const head = notes.map((n) => `[${n}]`);
       if (atCap) head.push(`[showing ${matches.length} matches (cap hit) — narrow the path or make the pattern more specific]`);
       if (body.truncated) head.push(`[match text truncated at ${body.shownBytes} bytes]`);
@@ -479,7 +517,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         content: [text([...head, body.text].join('\n'))],
         structuredContent: {
           sandbox_id: ranOn, path, mode,
-          matches: matches.slice(0, max), shown: matches.length, capped: atCap || body.truncated,
+          matches: structured.items, shown: matches.length, capped: atCap || structured.capped,
         },
       };
     } catch (e) {
@@ -514,7 +552,9 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       sandbox_id: z.string(), name: z.string().nullable(), state: z.string(), type: z.string(),
       template: z.string(), auto_stop_minutes: z.number().int(),
     },
-    annotations: {},
+    // Not destructive (creates, doesn't mutate/destroy) but spends money and
+    // provisions real infra reachable beyond this process.
+    annotations: { destructiveHint: false, openWorldHint: true },
   }, async (a) => {
     try {
       const sbx = await client.sandboxes.create({
@@ -587,7 +627,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'Delete sandboxes you created when a task finishes — they otherwise bill until their '
       + 'lifecycle reaps them (ephemeral) or forever (persistent).',
     inputSchema: {
-      ids: z.array(z.string().min(1)).min(1).describe('Sandbox ids to delete — from sandbox_list, or as echoed by sandbox_create / run_command results.'),
+      ids: z.array(z.string().min(1)).min(1).max(100).describe('Sandbox ids to delete (max 100 per call) — from sandbox_list, or as echoed by sandbox_create / run_command results.'),
     },
     outputSchema: {
       results: z.array(z.object({
@@ -597,12 +637,17 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     },
     annotations: { destructiveHint: true, idempotentHint: true },
   }, async ({ ids }) => {
-    const settled = await Promise.allSettled(ids.map((id) => client.sandboxes.delete(id)));
-    const results = settled.map((s, i) => {
-      const id = ids[i];
-      if (s.status === 'fulfilled') return { id, deleted: true };
-      if (s.reason instanceof NotFoundError) return { id, deleted: true, note: 'already gone' };
-      return { id, deleted: false, note: toolErrorMessage(s.reason, { sandboxId: id }) };
+    // Dedupe (a repeated id is one delete) and bound concurrency so a big batch
+    // can't fan out to one request per id all at once.
+    const unique = [...new Set(ids)];
+    const results = await mapPool(unique, 8, async (id) => {
+      try {
+        await client.sandboxes.delete(id);
+        return { id, deleted: true };
+      } catch (e) {
+        if (e instanceof NotFoundError) return { id, deleted: true, note: 'already gone' };
+        return { id, deleted: false, note: toolErrorMessage(e, { sandboxId: id }) };
+      }
     });
     const allDeleted = results.every((r) => r.deleted);
     const lines = results.map((r) => `${r.id}: ${r.deleted ? 'deleted' : 'FAILED'}${r.note ? ` (${r.note})` : ''}`);
@@ -632,11 +677,12 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     outputSchema: {
       sandbox_id: z.string(), url: z.string(), port: z.number().int(), public: z.boolean(),
     },
-    annotations: {},
+    // Publishes a port to the internet through the edge proxy.
+    annotations: { openWorldHint: true },
   }, async ({ sandbox_id, port, public: isPublic, ttl_seconds }) => {
     const notes: string[] = [];
     try {
-      const { value: r } = await withRecovery(sandbox_id, true, notes, (sbx) =>
+      const { value: r } = await withRecovery(sandbox_id, true, true, notes, (sbx) =>
         sbx.expose(port, { public: isPublic, ttlSeconds: ttl_seconds }));
       const head = notes.map((n) => `[${n}]`);
       return {
