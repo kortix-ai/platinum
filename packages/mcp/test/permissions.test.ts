@@ -11,10 +11,11 @@ import { ALL_PERMISSIONS, DEFAULT_PERMISSIONS } from '../src/server.js';
 const pt = (f: typeof fetch) => new Platinum({ token: 'x', apiUrl: 'http://mock', fetch: f });
 
 // The complete tool set by group (current scope).
-const READ = ['fs_list', 'fs_read', 'fs_search', 'sandbox_list', 'template_list'];
+const READ = ['fs_list', 'fs_read', 'fs_search', 'fs_stat', 'sandbox_list', 'template_list'];
 const EXEC = ['run_command', 'run_code'];
-const WRITE = ['fs_write'];
-const MANAGE = ['sandbox_create', 'sandbox_delete', 'sandbox_expose'];
+const WRITE = ['fs_write', 'fs_mkdir', 'fs_delete'];
+const MANAGE = ['sandbox_create', 'sandbox_delete', 'sandbox_expose',
+  'sandbox_unexpose', 'sandbox_revoke_exposure', 'sandbox_set_egress'];
 
 describe('T1 permission defaults', () => {
   it('T1.1 default (no opts) registers exactly read+exec+write — manage ABSENT', async () => {
@@ -26,20 +27,21 @@ describe('T1 permission defaults', () => {
     await close();
   });
 
-  it('T1.2 {permissions:["manage"]} registers only the manage tools (back-compat)', async () => {
+  it('T1.2 {permissions:["manage"]} registers only the 6 manage tools (back-compat)', async () => {
     const m = routeMock([]);
     const { client, close } = await connectServer(pt(m.fetch), { permissions: ['manage'] });
     const names = (await client.listTools()).tools.map((t) => t.name).sort();
-    expect(names).toEqual([...MANAGE].sort()); // create/delete/expose only
+    expect(names).toEqual([...MANAGE].sort()); // create/delete/expose/unexpose/revoke/egress only
+    expect(names.length).toBe(6);
     await close();
   });
 
-  it('T1.3 ALL_PERMISSIONS registers all 11 tools', async () => {
+  it('T1.3 ALL_PERMISSIONS registers all 17 tools', async () => {
     const m = routeMock([]);
     const { client, close } = await connectServer(pt(m.fetch), { permissions: ALL_PERMISSIONS });
     const names = (await client.listTools()).tools.map((t) => t.name).sort();
     expect(names).toEqual([...READ, ...EXEC, ...WRITE, ...MANAGE].sort());
-    expect(names.length).toBe(11);
+    expect(names.length).toBe(17);
     await close();
   });
 

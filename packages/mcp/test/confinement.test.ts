@@ -25,7 +25,9 @@ const fullRow = (id = A, state = 'running') => ({
   createdAt: '2026-07-01T00:00:00Z', metadata: { mcp_default: true },
 });
 
-// Foreign id + minimally-valid args for every id-taking tool.
+// Foreign id + minimally-valid args for every id-taking tool. fs_delete uses a
+// NON-critical path so the footgun guard (which runs pre-resolveSandbox) can't
+// short-circuit the confinement rejection under test.
 const FOREIGN_CALLS: Record<string, Record<string, unknown>> = {
   run_command: { sandbox_id: B, command: 'x' },
   run_code: { sandbox_id: B, code: 'x' },
@@ -33,7 +35,13 @@ const FOREIGN_CALLS: Record<string, Record<string, unknown>> = {
   fs_write: { sandbox_id: B, path: '/f', content: 'x' },
   fs_list: { sandbox_id: B, path: '/f' },
   fs_search: { sandbox_id: B, path: '/', pattern: 'x', mode: 'name' },
+  fs_stat: { sandbox_id: B, path: '/f' },
+  fs_mkdir: { sandbox_id: B, path: '/f' },
+  fs_delete: { sandbox_id: B, path: '/f' },
   sandbox_expose: { sandbox_id: B, port: 8080 },
+  sandbox_unexpose: { sandbox_id: B, port: 8080 },
+  sandbox_revoke_exposure: { sandbox_id: B, token: 'tok' },
+  sandbox_set_egress: { sandbox_id: B, policy: { action: 'block_all' } },
 };
 
 describe('T2 confinement', () => {
@@ -102,13 +110,19 @@ describe('T2 confinement', () => {
     await close();
   });
 
-  it('T2.6 confined listTools → sandbox_create + sandbox_delete ABSENT (expose stays)', async () => {
+  it('T2.6 confined listTools → create/delete ABSENT; expose/unexpose/revoke/egress present', async () => {
     const m = routeMock([]);
     const { client, close } = await connectServer(pt(m.fetch), { confinedSandboxId: A, permissions: ALL_PERMISSIONS });
     const names = (await client.listTools()).tools.map((t) => t.name);
-    expect(names).not.toContain('sandbox_create');
-    expect(names).not.toContain('sandbox_delete');
-    expect(names).toContain('sandbox_expose'); // expose is confined, not removed
+    expect(names).not.toContain('sandbox_create'); // creation escapes confinement
+    expect(names).not.toContain('sandbox_delete'); // deleting the confined box bricks the session
+    // These take sandbox_id and are confined by resolveSandbox('net'), not removed.
+    expect(names).toContain('sandbox_expose');
+    expect(names).toContain('sandbox_unexpose');
+    expect(names).toContain('sandbox_revoke_exposure');
+    expect(names).toContain('sandbox_set_egress');
+    // Confined = 17 minus create/delete = 15.
+    expect(names.length).toBe(15);
     await close();
   });
 
