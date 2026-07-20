@@ -755,6 +755,24 @@ export class Sandbox {
       }
       return new Uint8Array(await res.arrayBuffer());
     },
+    /** GET /:id/files (ranged) — read only the byte window [offset, offset+length)
+     *  instead of the whole file. Returns the bytes, the file's total size, and
+     *  whether the window reached EOF. `read()` (whole file) is unchanged; use this
+     *  to page through large files without transferring them in full. */
+    readRange: async (path: string, opts: { offset: number; length: number; timeoutMs?: number }): Promise<{ data: Uint8Array; totalBytes: number; eof: boolean }> => {
+      const res = await this.client.request<Response>('GET', `/v1/sandboxes/${this.id}/files`, undefined,
+        { query: { path, offset: opts.offset, limit: opts.length }, rawResponse: true, timeoutMs: opts.timeoutMs });
+      if (!res.ok) {
+        const text = await res.text();
+        throw errorFromResponse('GET', `/v1/sandboxes/${this.id}/files?path=${path}`, res.status, safeParse(text) ?? text);
+      }
+      const data = new Uint8Array(await res.arrayBuffer());
+      const totalHdr = res.headers?.get?.('x-total-bytes');
+      const totalBytes = totalHdr != null && /^\d+$/.test(totalHdr) ? parseInt(totalHdr, 10) : opts.offset + data.byteLength;
+      const eofHdr = res.headers?.get?.('x-pt-eof');
+      const eof = eofHdr != null ? eofHdr === 'true' : opts.offset + data.byteLength >= totalBytes;
+      return { data, totalBytes, eof };
+    },
     write: async (path: string, body: Uint8Array | string | ArrayBuffer | Blob, opts?: { timeoutMs?: number }): Promise<void> => {
       await this.client.request('PUT', `/v1/sandboxes/${this.id}/files`, undefined,
         { query: { path }, rawBody: body, timeoutMs: opts?.timeoutMs });

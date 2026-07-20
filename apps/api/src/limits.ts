@@ -35,3 +35,9 @@ export const SHARE_MAX_PUT_BYTES = Math.min(
   byteEnv('PT_SHARE_MAX_PUT_BYTES', MAX_REQUEST_BODY_BYTES),
   MAX_REQUEST_BODY_BYTES,
 );
+
+// Per-request cap for a single ranged file read (GET /v1/sandboxes/:id/files with
+// offset/limit). A ranged read exists to fetch a small window cheaply, so the cap
+// is deliberately far below the 256 MiB whole-file buffer — callers wanting the
+// whole file omit the range params and hit the unchanged full-read path.
+export const MAX_RANGE_READ_BYTES = byteEnv('PT_MAX_RANGE_READ_BYTES', 50 * 1024 * 1024);

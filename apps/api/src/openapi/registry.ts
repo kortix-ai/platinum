@@ -302,7 +302,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/sandboxes': [
     q('paginated'), q('limit', 'integer'), q('offset', 'integer'), q('state'),
   ],
-  'GET /v1/sandboxes/{id}/files': [q('path', 'string', true)],
+  'GET /v1/sandboxes/{id}/files': [q('path', 'string', true), q('offset', 'integer'), q('limit', 'integer')],
   'PUT /v1/sandboxes/{id}/files': [q('path', 'string', true), q('mode')],
   'DELETE /v1/sandboxes/{id}/files': [q('path', 'string', true), q('recurse')],
   'GET /v1/sandboxes/{id}/files/stat': [q('path', 'string', true)],

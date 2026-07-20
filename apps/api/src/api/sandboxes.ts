@@ -10,14 +10,14 @@ import { sandboxes, templates, hosts, snapshots, volumes } from '../db/schema';
 import { audit as writeAudit } from '../audit';
 import { desc, inArray } from 'drizzle-orm';
 import { mintHmacToken } from '../hmac';
-import { execInvm, statFile, listDir, deletePath, mkdir, readFile, writeFile, shareRequest } from '../invmAgent';
+import { execInvm, statFile, listDir, deletePath, mkdir, readFile, readFileRange, writeFile, shareRequest } from '../invmAgent';
 import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, emitDelete, getSandboxUsage } from '../billing';
 import { migrateSandbox } from '../migration';
 import { rateAllow } from '../rateLimit';
-import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES } from '../limits';
+import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
 import { schedule, scheduleOnHost, reserveCapacity, releaseCapacity, writeWithVsockCid, isVsockCidCollision, hostCpuRefusePct } from '../scheduler';
 import { cfgBool, orgLimits, K } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
@@ -1384,6 +1384,38 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!path) return c.json({ error: 'path required' }, 400);
     if (path.includes('\0')) return c.json({ error: 'path contains NUL byte' }, 400);
     if (path.split('/').includes('..')) return c.json({ error: 'path contains .. segment' }, 400);
+
+    // Optional ranged read: when `offset` and/or `limit` query params are present
+    // we transfer only that byte window from the guest instead of the whole file
+    // (P1-2: a 1 KiB page no longer pulls the entire file). ABSENT → the unchanged
+    // full-file path below (200, byte-for-byte identical to before).
+    const offsetRaw = c.req.query('offset');
+    const limitRaw = c.req.query('limit');
+    if (offsetRaw !== undefined || limitRaw !== undefined) {
+      const offset = Number(offsetRaw ?? '0');
+      const limit = Number(limitRaw);
+      if (!Number.isInteger(offset) || offset < 0) return err(c, 400, 'bad_request', 'offset must be a non-negative integer');
+      if (!Number.isInteger(limit) || limit <= 0) return err(c, 400, 'bad_request', 'limit must be a positive integer');
+      if (limit > MAX_RANGE_READ_BYTES) return err(c, 400, 'bad_request', `limit exceeds ${MAX_RANGE_READ_BYTES} byte cap`, { max_bytes: MAX_RANGE_READ_BYTES });
+      try {
+        const { data, totalBytes, eof, mode } = await readFileRange(sbx.id, path, { offset, length: limit });
+        return new Response(data, {
+          status: 206,
+          headers: {
+            'content-type': 'application/octet-stream',
+            'content-length': String(data.byteLength),
+            'x-total-bytes': String(totalBytes),
+            'x-pt-eof': eof ? 'true' : 'false',
+            'x-pt-mode': (mode ?? 0o644).toString(8),
+          },
+        });
+      } catch (e: any) {
+        const msg = e?.message ?? String(e);
+        if (/no such file or directory|enoent/i.test(msg)) return err(c, 404, 'path_not_found', msg);
+        return c.json({ error: msg }, 404);
+      }
+    }
+
     try {
       const { size, mode, data } = await readFile(sbx.id, path);
       return new Response(data, {

@@ -51,6 +51,10 @@ type req struct {
 	Size     int64  `json:"size,omitempty"`
 	Mode     uint32 `json:"mode,omitempty"`
 	Recurse  bool   `json:"recurse,omitempty"`
+	// ranged read_file (OPTIONAL). Both absent/0 → whole-file read, byte-for-byte
+	// unchanged. Offset = start byte; Limit = max bytes to stream (>0 to range).
+	Offset   int64  `json:"offset,omitempty"`
+	Limit    int64  `json:"limit,omitempty"`
 	// prep_snapshot params (optional secret/state scrub before the snapshot)
 	ScrubEnv     []string `json:"scrub_env,omitempty"`     // env keys to unset in /etc/environment
 	ClearTmp     bool     `json:"clear_tmp,omitempty"`     // rm -rf /tmp/* /var/tmp/*
@@ -69,6 +73,11 @@ type resp struct {
 	IsDir    bool        `json:"is_dir,omitempty"`
 	Mtime    int64       `json:"mtime,omitempty"`
 	Entries  []fileEntry `json:"entries,omitempty"`
+	// ranged read_file: Returned = bytes actually streamed after this ack (Size
+	// stays the FULL file size). Both omitted on a whole-file read, so that ack
+	// is byte-for-byte identical to before — the reader falls back to Size there.
+	Returned int64       `json:"returned,omitempty"`
+	EOF      bool        `json:"eof,omitempty"`
 	// disk_stats — rootfs visibility from inside the VM. Without this, the
 	// host has no idea that the guest's / is at 100% and every in-VM service
 	// is failing with ENOSPC. Forwarded by host-agent into heartbeat metadata.
@@ -534,6 +543,11 @@ func readJSON(c net.Conn, v any, deadline time.Duration) error {
 // Wire protocol for streaming reads/writes:
 //   read_file:  client sends JSON req → server replies JSON {ok,size}; if ok, server
 //               then writes `size` raw bytes followed by EOF (closes conn).
+//               OPTIONAL ranged read: req may include {offset,limit}; when either
+//               is >0 the ack is {ok,size,mode,returned,eof} where size = FULL file
+//               size and returned = the byte count that follows (server seeks to
+//               offset and streams min(limit, size-offset) bytes). Absent → the
+//               whole-file ack/stream above, byte-for-byte unchanged.
 //   write_file: client sends JSON req {path,size,mode} → server reads `size` raw bytes
 //               from the conn → server replies JSON {ok}.
 // stat/list/delete/mkdir are plain JSON request/response (no streaming).
@@ -547,6 +561,22 @@ func handleReadFile(c net.Conn, r req) {
 	st, err := f.Stat()
 	if err != nil { _ = writeJSON(c, resp{OK: false, Error: err.Error()}); return }
 	if st.IsDir() { _ = writeJSON(c, resp{OK: false, Error: "is a directory"}); return }
+	// Ranged read — OPTIONAL. offset/limit absent (both 0) falls through to the
+	// original whole-file path below, unchanged. When set, seek to offset and
+	// stream at most `limit` bytes; Size stays the full file size (the total),
+	// Returned reports how many bytes actually follow this ack.
+	if r.Offset > 0 || r.Limit > 0 {
+		full := st.Size()
+		off := r.Offset
+		if off < 0 { off = 0 }
+		if off > full { off = full }
+		n := full - off
+		if r.Limit > 0 && r.Limit < n { n = r.Limit }
+		if _, err := f.Seek(off, io.SeekStart); err != nil { _ = writeJSON(c, resp{OK: false, Error: err.Error()}); return }
+		if err := writeJSON(c, resp{OK: true, Size: full, Mode: uint32(st.Mode().Perm()), Returned: n, EOF: off+n >= full}); err != nil { return }
+		if n > 0 { _, _ = io.CopyN(c, f, n) }
+		return
+	}
 	if err := writeJSON(c, resp{OK: true, Size: st.Size(), Mode: uint32(st.Mode().Perm())}); err != nil { return }
 	// Stream raw bytes after the JSON ack.
 	_, _ = io.Copy(c, f)

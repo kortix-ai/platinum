@@ -422,7 +422,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'auto-created (auto-stops after ~15 min idle, later self-deletes; auto-resumed on the next command). '
       + 'Every result names the sandbox it ran on. Background processes are killed when the command '
       + 'returns — daemonize with setsid if something must keep running. On timeout you get PARTIAL '
-      + 'output back. stdout/stderr are capped at 50 KB each with the cut clearly marked. '
+      + 'output back. stdout and stderr share one ~50 KB output budget, with the cut clearly marked. '
       + 'The default pt-base template is busybox-based (sh, nc, wget — no python/git); '
       + 'use template_list + sandbox_create for richer images.',
     inputSchema: {
@@ -507,26 +507,26 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     const notes: string[] = [];
     try {
       const { id, wasExplicit } = await resolveSandbox(sandbox_id, 'fs-read', notes);
-      const { id: ranOn, value: bytes } = await withRecovery(id, wasExplicit, false, notes,
-        (sbx) => sbx.files.read(path));
-      const total = bytes.length;
       if (encoding === 'base64') {
         // Raw byte window — NO UTF-8 snapping (base64 is byte-oriented). Cap the
         // source span so the encoded string (4 chars per 3 bytes) stays under the
-        // 50 KB budget: 37 500 bytes → 50 000 base64 chars. next_offset is the raw
+        // 50 KB budget: 37 500 bytes → 50 000 base64 chars. A RANGED read pulls only
+        // this window off the guest (never the whole file); next_offset is the raw
         // end, so paging by it reproduces the file byte-for-byte.
         const limB = Math.min(limit, 37_500);
-        const start = Math.min(offset, total);
-        const end = Math.min(start + limB, total);
-        const content = Buffer.from(bytes.subarray(start, end)).toString('base64');
-        const shown = end - start;
+        const { id: ranOn, value } = await withRecovery(id, wasExplicit, false, notes,
+          (sbx) => sbx.files.readRange(path, { offset, length: limB }));
+        const { data, totalBytes: total } = value;
+        const content = Buffer.from(data).toString('base64');
+        const shown = data.length;
+        const end = offset + shown;
         const more = end < total;
         const nextOffset = more ? end : null;
         const markers: string[] = [];
         if (offset > total) {
           markers.push(`[offset ${offset} is past end of file (${total} bytes)]`);
-        } else if (start > 0 || more) {
-          markers.push(`[base64 of bytes ${start}–${end} of ${total}${more ? `; re-call with offset=${nextOffset} for more` : ''}]`);
+        } else if (offset > 0 || more) {
+          markers.push(`[base64 of bytes ${offset}–${end} of ${total}${more ? `; re-call with offset=${nextOffset} for more` : ''}]`);
         }
         const head = notes.map((n) => `[${n}]`).concat(markers);
         return {
@@ -538,24 +538,34 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
           },
         };
       }
-      // Snap the [offset, offset+limit) window to UTF-8 sequence boundaries so a
-      // paged read never splits a multibyte character (no U+FFFD) and paging by
-      // next_offset stays byte-exact. shown_bytes is the RAW byte span (end-start);
-      // structured `offset` echoes the request. A window that reaches EOF is not
-      // snapped, so a file that itself ends mid-sequence may lossy-decode its tail.
-      const { start, end, startAdjusted } = utf8Window(bytes, offset, limit);
-      const slice = new TextDecoder('utf-8', { fatal: false }).decode(bytes.subarray(start, end));
+      // utf8: RANGED read of [offset, offset+limit) PLUS 3 bytes of lookahead. The
+      // lookahead lets utf8Window tell a limit-split (a multibyte char straddling
+      // `limit`, with more file after it) from true EOF (the file itself ends
+      // mid-sequence): a real split leaves bytes past `limit` in the window so `end`
+      // snaps back, while at EOF the window is short and is left unsnapped. Snapping
+      // to sequence boundaries means a paged read never splits a character (no
+      // U+FFFD) and paging by next_offset stays byte-exact; the ONLY place a
+      // replacement char survives is a file that itself ends mid-sequence.
+      const { id: ranOn, value } = await withRecovery(id, wasExplicit, false, notes,
+        (sbx) => sbx.files.readRange(path, { offset, length: limit + 3 }));
+      const { data, totalBytes: total } = value;
+      // utf8Window operates on the LOCAL window (data starts at file byte `offset`);
+      // map its [start, end) back to FILE coordinates for the markers/next_offset.
+      const { start, end, startAdjusted } = utf8Window(data, 0, limit);
+      const slice = new TextDecoder('utf-8', { fatal: false }).decode(data.subarray(start, end));
+      const fileStart = offset + start;
+      const fileEnd = offset + end;
       const shown = end - start;
-      const more = end < total;
-      const nextOffset = more ? end : null;
+      const more = fileEnd < total;
+      const nextOffset = more ? fileEnd : null;
       const pastEof = offset > total;
       const markers: string[] = [];
       if (pastEof) {
         markers.push(`[offset ${offset} is past end of file (${total} bytes)]`);
       } else {
-        if (startAdjusted) markers.push(`[offset ${offset} was mid-character; started at byte ${start}]`);
-        if (start > 0 || more) {
-          markers.push(`[showing bytes ${start}–${end} of ${total}${more ? `; re-call with offset=${nextOffset} for more` : ''}]`);
+        if (startAdjusted) markers.push(`[offset ${offset} was mid-character; started at byte ${fileStart}]`);
+        if (fileStart > 0 || more) {
+          markers.push(`[showing bytes ${fileStart}–${fileEnd} of ${total}${more ? `; re-call with offset=${nextOffset} for more` : ''}]`);
         }
       }
       const head = notes.map((n) => `[${n}]`).concat(markers);

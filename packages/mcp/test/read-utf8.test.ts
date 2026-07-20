@@ -19,8 +19,22 @@ const TOTAL = FIX.length; // 11
 const FULL = new TextDecoder().decode(FIX); // 'aé€😀b'
 const dec = (a: Uint8Array) => new TextDecoder('utf-8', { fatal: false }).decode(a);
 
+// fs_read now pages via the RANGED GET /files endpoint (files.readRange), so the
+// double serves the requested [offset, offset+limit) window and reports the file's
+// full size + EOF exactly as the real API does (x-total-bytes / x-pt-eof).
+const rangedFiles = (bytes: Uint8Array) => ({
+  method: 'GET' as const, path: FILES,
+  respond: ({ query }: { query: Record<string, string> }) => {
+    const off = Number(query.offset ?? 0);
+    const lim = Number(query.limit ?? bytes.length);
+    return {
+      raw: bytes.subarray(off, off + lim),
+      headers: { 'x-total-bytes': String(bytes.length), 'x-pt-eof': String(off + lim >= bytes.length) },
+    };
+  },
+});
 const connectFixture = (bytes: Uint8Array) =>
-  connectServer(pt(routeMock([{ method: 'GET', path: FILES, respond: () => ({ raw: bytes }) }]).fetch));
+  connectServer(pt(routeMock([rangedFiles(bytes)]).fetch));
 
 describe('T4 fs_read UTF-8 window', () => {
   it('T4.1 every offset×limit: no U+FFFD, next_offset & shown_bytes match utf8Window', async () => {

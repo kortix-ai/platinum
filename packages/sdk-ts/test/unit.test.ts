@@ -217,6 +217,41 @@ describe('files / networking params', () => {
     expect(calls[1].url.searchParams.has('recurse')).toBe(false);
   });
 
+  test('files.readRange sends offset/limit query + parses X-Total-Bytes and eof header', async () => {
+    const { dn, calls } = client(() => new Response(new Uint8Array([1, 2, 3, 4]), {
+      status: 206,
+      headers: { 'x-total-bytes': '1000', 'x-pt-eof': 'false' },
+    }));
+    const sbx = new Sandbox(dn, 'sbx_1');
+    const r = await sbx.files.readRange('/big.bin', { offset: 512, length: 4 });
+    expect(calls[0].url.searchParams.get('path')).toBe('/big.bin');
+    expect(calls[0].url.searchParams.get('offset')).toBe('512');
+    expect(calls[0].url.searchParams.get('limit')).toBe('4');
+    expect(Array.from(r.data)).toEqual([1, 2, 3, 4]);
+    expect(r.totalBytes).toBe(1000);
+    expect(r.eof).toBe(false);
+  });
+
+  test('files.readRange sends offset=0 and derives eof when x-pt-eof header absent', async () => {
+    const { dn, calls } = client(() => new Response(new Uint8Array([9, 9]), {
+      status: 206,
+      headers: { 'x-total-bytes': '2' },
+    }));
+    const sbx = new Sandbox(dn, 'sbx_1');
+    const r = await sbx.files.readRange('/f', { offset: 0, length: 100 });
+    expect(calls[0].url.searchParams.get('offset')).toBe('0');   // offset 0 must still be sent
+    expect(r.totalBytes).toBe(2);
+    expect(r.eof).toBe(true);                                     // 0 + 2 >= 2
+  });
+
+  test('files.read (whole file) still sends no offset/limit — ranged path is additive', async () => {
+    const { dn, calls } = client(() => new Response(new Uint8Array([7]), { status: 200 }));
+    const sbx = new Sandbox(dn, 'sbx_1');
+    await sbx.files.read('/x');
+    expect(calls[0].url.searchParams.has('offset')).toBe(false);
+    expect(calls[0].url.searchParams.has('limit')).toBe(false);
+  });
+
   test('files.exists maps 404 → false and real errors rethrow', async () => {
     const { dn } = client((c) => c.url.searchParams.get('path') === '/there'
       ? json(200, { ok: true, size: 1, mode: 420 })

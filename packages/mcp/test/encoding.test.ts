@@ -12,8 +12,22 @@ const pt = (f: typeof fetch) => new Platinum({ token: 'x', apiUrl: 'http://mock'
 const S = 'sbx1';
 const FILES = /^\/v1\/sandboxes\/[^/]+\/files$/;
 
+// fs_read pages via the RANGED GET /files endpoint (files.readRange): serve the
+// requested [offset, offset+limit) window and report the file's full size + EOF
+// exactly as the real API does (x-total-bytes / x-pt-eof).
+const rangedFiles = (bytes: Uint8Array) => ({
+  method: 'GET' as const, path: FILES,
+  respond: ({ query }: { query: Record<string, string> }) => {
+    const off = Number(query.offset ?? 0);
+    const lim = Number(query.limit ?? bytes.length);
+    return {
+      raw: bytes.subarray(off, off + lim),
+      headers: { 'x-total-bytes': String(bytes.length), 'x-pt-eof': String(off + lim >= bytes.length) },
+    };
+  },
+});
 const readMock = (bytes: Uint8Array) =>
-  connectServer(pt(routeMock([{ method: 'GET', path: FILES, respond: () => ({ raw: bytes }) }]).fetch));
+  connectServer(pt(routeMock([rangedFiles(bytes)]).fetch));
 
 describe('T4 base64 encoding', () => {
   it('T4.6 read base64 of 00 FF FE 61 00 → exact encode; decodes back byte-exact', async () => {

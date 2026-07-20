@@ -29,6 +29,10 @@ export interface RouteResult {
   json?: unknown;
   /** Raw body (Uint8Array/string) — bypasses JSON serialization (for files.read). */
   raw?: Uint8Array | string;
+  /** Extra response headers, merged in. Setting these on a `raw` GET /files
+   *  responder ALSO opts out of the ranged-endpoint emulation below (the responder
+   *  is treated as already having produced the exact window it wants to return). */
+  headers?: Record<string, string>;
 }
 
 export interface RespondCtx {
@@ -81,11 +85,29 @@ export function routeMock(routes: Route[]): Mock {
         const res = await r.respond({ method, path: pathname, body, query, hit });
         const status = res.status ?? 200;
         if (res.raw !== undefined) {
-          return new Response(res.raw, { status });
+          const headers: Record<string, string> = { ...(res.headers ?? {}) };
+          let bodyOut: Uint8Array | string = res.raw;
+          // Ranged GET /files emulation. The SDK's files.readRange sends offset/limit
+          // and reads x-total-bytes / x-pt-eof off the response to page large files.
+          // A responder that returns the WHOLE file (and sets no headers of its own)
+          // is served here as the requested byte window with those range headers
+          // synthesized — so a plain full-file double keeps faithfully simulating the
+          // ranged endpoint the handler now calls. A responder that sets its own
+          // headers has already produced the exact window it wants; pass it through.
+          const ranged = method === 'GET' && (query.offset !== undefined || query.limit !== undefined);
+          if (ranged && res.headers === undefined) {
+            const full = typeof res.raw === 'string' ? new TextEncoder().encode(res.raw) : res.raw;
+            const off = Number(query.offset ?? 0);
+            const lim = Number(query.limit ?? full.length);
+            bodyOut = full.subarray(off, off + lim);
+            headers['x-total-bytes'] = String(full.length);
+            headers['x-pt-eof'] = String(off + lim >= full.length);
+          }
+          return new Response(bodyOut, { status, headers });
         }
         return new Response(res.json === undefined ? '' : JSON.stringify(res.json), {
           status,
-          headers: { 'content-type': 'application/json' },
+          headers: { 'content-type': 'application/json', ...(res.headers ?? {}) },
         });
       }
     }

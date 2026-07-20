@@ -274,6 +274,97 @@ async function readFileViaProxy(sandboxId: string, path: string, timeoutMs: numb
   }
 }
 
+// readFileRange reads a byte window [offset, offset+length) from a guest file.
+// Additive sibling of readFile — the whole-file path above is untouched. It sends
+// offset/limit in the read_file RPC frame; the agent seeks and streams only the
+// ranged bytes. `totalBytes` is the full file size (independent of the window),
+// `returned` is how many bytes came back, `eof` marks the window reaching EOF.
+export async function readFileRange(
+  sandboxId: string,
+  path: string,
+  opts: { offset: number; length: number },
+  timeoutMs = 120000,
+): Promise<{ totalBytes: number; returned: number; eof: boolean; mode: number; data: Uint8Array }> {
+  const offset = Math.max(0, Math.floor(opts.offset));
+  const limit = Math.max(1, Math.floor(opts.length)); // the API route validates the real cap
+  if (viaProxy(sandboxId)) return readFileRangeViaProxy(sandboxId, path, offset, limit, timeoutMs);
+  const sess = await openSession(sandboxId, timeoutMs);
+  try {
+    await sess.send(jsonHeader({ op: "read_file", path, offset, limit }));
+    const ack = await sess.readJSON<{ ok: boolean; size: number; mode: number; returned?: number; eof?: boolean; error?: string }>();
+    if (!ack.ok) throw new Error(ack.error || "read_file failed");
+    // Old-agent fallback: a guest agent without native ranged support ignores
+    // offset/limit, streams the WHOLE file, and omits `returned` from the ack.
+    // Detect that (no `returned`), read the full `size` bytes it is sending, and
+    // slice the window here so ranged reads stay correct (and stay in frame)
+    // until the in-VM agent is redeployed. No transfer win in this mode — the
+    // whole file is still buffered — but no desync and exact bytes.
+    if (ack.returned === undefined) {
+      if (ack.size > MAX_BUFFERED_FILE_BYTES) throw new Error(`file too large: ${ack.size} > ${MAX_BUFFERED_FILE_BYTES}`);
+      const full = ack.size > 0 ? await sess.readBytes(ack.size) : new Uint8Array(0);
+      const start = Math.min(offset, full.length);
+      const end = Math.min(start + limit, full.length);
+      const data = full.subarray(start, end);
+      return { totalBytes: full.length, returned: data.length, eof: end >= full.length, mode: ack.mode, data };
+    }
+    const returned = ack.returned;
+    if (returned > MAX_BUFFERED_FILE_BYTES) throw new Error(`ranged read too large: ${returned} > ${MAX_BUFFERED_FILE_BYTES}`);
+    const data = returned > 0 ? await sess.readBytes(returned) : new Uint8Array(0);
+    return { totalBytes: ack.size, returned, eof: !!ack.eof, mode: ack.mode, data };
+  } finally {
+    sess.close();
+  }
+}
+
+// readFileRange-via-proxy — same streaming endpoint as readFileViaProxy, but the
+// ack carries {returned,eof} and only `returned` bytes follow (not `size`).
+async function readFileRangeViaProxy(sandboxId: string, path: string, offset: number, limit: number, timeoutMs: number): Promise<{ totalBytes: number; returned: number; eof: boolean; mode: number; data: Uint8Array }> {
+  const reqBody = jsonHeader({ op: 'read_file', path, offset, limit });
+  const tlsOpts = await vsockProxyTLSOpts();
+  const proxyURL = await vsockProxyURLFor(sandboxId);
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const r = await fetch(`${proxyURL}/v1/vsock-rpc-stream/${encodeURIComponent(sandboxId)}`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${VSOCK_PROXY_TOKEN}`,
+        'content-type': 'application/octet-stream',
+      },
+      body: reqBody,
+      signal: ctl.signal,
+      // @ts-ignore Bun pin
+      tls: tlsOpts,
+    });
+    if (!r.ok) throw new Error(`vsock read_file proxy ${r.status}: ${await r.text().catch(() => '')}`);
+    if (!r.body) throw new Error('vsock read_file proxy: no response body');
+    const raw = new Uint8Array(await r.arrayBuffer());
+    if (raw.length < 4) throw new Error(`short read_file reply (${raw.length}B)`);
+    const n = new DataView(raw.buffer, raw.byteOffset, 4).getUint32(0, false);
+    if (raw.length < 4 + n) throw new Error(`truncated read_file ack ${raw.length} < 4+${n}`);
+    const ack = JSON.parse(new TextDecoder().decode(raw.subarray(4, 4 + n))) as { ok: boolean; size: number; mode: number; returned?: number; eof?: boolean; error?: string };
+    if (!ack.ok) throw new Error(ack.error || 'read_file failed');
+    const bodyStart = 4 + n;
+    // Old-agent fallback (see readFileRange): no `returned` → the agent streamed
+    // the whole file; slice the window from the buffered body server-side.
+    if (ack.returned === undefined) {
+      if (ack.size > MAX_BUFFERED_FILE_BYTES) throw new Error(`file too large: ${ack.size} > ${MAX_BUFFERED_FILE_BYTES}`);
+      const full = raw.subarray(bodyStart, bodyStart + ack.size);
+      const s = Math.min(offset, full.length);
+      const e = Math.min(s + limit, full.length);
+      const data = full.subarray(s, e);
+      return { totalBytes: full.length, returned: data.length, eof: e >= full.length, mode: ack.mode, data };
+    }
+    const returned = ack.returned;
+    if (returned > MAX_BUFFERED_FILE_BYTES) throw new Error(`ranged read too large: ${returned} > ${MAX_BUFFERED_FILE_BYTES}`);
+    const end = bodyStart + returned;
+    if (raw.length < end) throw new Error(`truncated read_file body ${raw.length} < ${end}`);
+    return { totalBytes: ack.size, returned, eof: !!ack.eof, mode: ack.mode, data: raw.subarray(bodyStart, end) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // writeFile sends a JSON header + raw bytes. Body is buffered (caller passes Uint8Array).
 // When VSOCK_PROXY_URL is set the whole `<json-hdr><data>` payload goes in one
 // HTTP body and the proxy passes it verbatim to the in-VM agent; the agent
