@@ -8,47 +8,78 @@ Platinum plugs into any agent through an MCP server, an agent skill, llms.txt, a
 
 ## Run the MCP server
 
-The MCP server exposes 20 sandbox tools to any MCP client. Run it from a repo checkout after `bun install` in `packages/mcp`.
+The MCP server (v0.3.0) exposes 17 task-shaped tools to any MCP client. The first-party path is the `pt` CLI: it reads your key from the OS keychain, so no token is ever written into an agent config file.
 
-One config works for Claude Code (`.mcp.json` at the project root, or `claude mcp add --scope user`), Cursor (`.cursor/mcp.json`), and Windsurf (`~/.codeium/windsurf/mcp_config.json`):
+```sh
+pt login                    # once — key goes into the OS keychain
+pt mcp init claude          # or: cursor | windsurf
+```
+
+`pt mcp init` merges the server entry below into the agent's config (Claude Code via `claude mcp add --scope user`, Cursor `~/.cursor/mcp.json`, Windsurf `~/.codeium/windsurf/mcp_config.json`). `pt mcp config` prints the same snippet for manual setup:
 
 ```json
 {
   "mcpServers": {
     "platinum": {
-      "command": "bun",
-      "args":    ["<repo>/packages/mcp/index.ts"],
-      "env":     {
-        "PT_API_URL": "https://api.platinum.dev",
-        "PT_TOKEN":   "pt_live_…"
-      }
+      "type":    "stdio",
+      "command": "pt",
+      "args":    ["mcp", "start", "--permissions", "read,exec,write"]
     }
   }
 }
 ```
 
-Mint `PT_TOKEN` under [API keys](api-keys.md); the server won't start without it. On startup it prints a ready line:
+`pt mcp start` runs the server on stdio and picks up the keychain key at launch. For env-configured use (npx / CI), run the stdio entry directly with a minted [API key](api-keys.md); it refuses to start without `PT_TOKEN`:
+
+```sh
+PT_API_URL=https://api.platinum.dev PT_TOKEN=pt_live_… bun packages/mcp/index.ts
+```
+
+On startup the server logs a ready line to stderr:
 
 ```
-[platinum-mcp] ready · API=https://api.platinum.dev · v0.1.0
+[platinum-mcp] ready · API=https://api.platinum.dev · v0.3.0 · tools=read,exec,write
 ```
 
-### Pick a tool
+### Permissions and scoping
 
-| Group | Tools |
+Tools register in four groups. A tool outside the granted set is never registered, so the model never sees it. A fresh `pt mcp init` grants `read,exec,write` (11 tools); `manage` is opt-in.
+
+| Flag on `pt mcp start` | Effect |
 |---|---|
-| Lifecycle | `sandbox_create` `sandbox_list` `sandbox_get` `sandbox_delete` `fork` `pause` `resume` |
-| Exec | `exec` `run_code` |
-| Files | `file_read` `file_write` `file_list` `file_find` `file_grep` |
-| Sessions | `session_create` `session_exec` |
-| Git | `git_clone` |
-| Templates / metrics | `template_list` `template_from_image` `metrics` |
+| `--permissions read,exec,write,manage` | Choose the groups to register. Default is `read,exec,write`; `manage` (create/delete/expose/egress) is opt-in (env: `PT_MCP_PERMISSIONS`) |
+| `--readonly` | Register only the `read` group |
+| `--allow-public-expose` | Permit `sandbox_expose` with `public:true` (default: private tokenized URLs only) |
+| `--confine-sandbox <id>` | Hard-lock every tool to one sandbox: a foreign `sandbox_id` is rejected, and `sandbox_create` / `sandbox_delete` are not registered |
+| `--sandbox <id>` | Pin the default-sandbox tools to one box without hard confinement (never auto-creates) |
 
-`git_clone` wraps `exec`. For exec and file behavior, see [Exec](exec.md) and [Filesystem](filesystem.md).
+### The 17 tools
 
-Sessions keep a working directory across `session_exec` calls. They don't survive a server restart, and env vars and background processes don't persist between calls.
+`sandbox_id` is **optional** on every exec and filesystem tool: exec tools reuse or create a small ephemeral default sandbox, filesystem tools reuse it but never create one (a read never spawns a billable VM). Every result echoes the sandbox it ran on.
 
-`sandbox_create` defaults to the `pt-base` template, which is busybox only — no Python, Node, or git. For `run_code` and `git_clone`, build a runtime template first with `template_from_image` (e.g. `python:3.13-slim`).
+| Group | Tool | `sandbox_id` | Purpose |
+|---|---|---|---|
+| **read** | `sandbox_list` | — | List your org's sandboxes (recover ids, check state) |
+| | `template_list` | — | List guest-image templates for `sandbox_create` |
+| | `fs_read` | optional | Read a file (`encoding: utf8` paged on UTF-8 boundaries, or `base64`) |
+| | `fs_list` | optional | List a directory |
+| | `fs_search` | optional | `mode: name` glob on filenames, or `mode: content` regex grep |
+| | `fs_stat` | optional | Stat a path (exists / size / mode / mtime); missing is not an error |
+| **exec** | `run_command` | optional | Run a shell command via `sh -c` |
+| | `run_code` | optional | Run a `python` / `node` / `bash` / `sh` snippet |
+| **write** | `fs_write` | optional | Write a file (`utf8` / `base64`, 5 MB cap) |
+| | `fs_mkdir` | optional | Create a directory (`mkdir -p`) |
+| | `fs_delete` | optional | Delete a file or directory (`recurse` for non-empty) |
+| **manage** | `sandbox_create` | — | Create a sandbox microVM (template, size, optional `region`) |
+| | `sandbox_delete` | `ids[]` | Delete one or more sandboxes (batch) |
+| | `sandbox_expose` | required | Expose a port and return the preview URL |
+| | `sandbox_unexpose` | required | Remove a port exposure |
+| | `sandbox_revoke_exposure` | required | Revoke one leaked preview-URL token |
+| | `sandbox_set_egress` | required | Set outbound policy (`block_all` / `allow_only` / `block` / `allow_all`) |
+
+Under `--confine-sandbox`, the thirteen sandbox-bound tools (every exec and filesystem tool plus the four expose/egress tools) are locked to the confined id; `sandbox_list` then reports only that box, and `template_list` is unaffected.
+
+Behavior every agent gets: a stopped default box is auto-resumed once then retried; timeouts return partial output; all output is capped by one shared ~50 KB budget across stdout and stderr (lower it with `max_bytes`) with the cut clearly marked; `429` / `402` errors say **do not retry** and point at `sandbox_list` + `sandbox_delete`. Background processes are reaped when a command returns, so daemonize long-running work with `setsid`. The default `pt-base` template is busybox-based (no Python, Node, or git); pick a richer image with `template_list` + `sandbox_create`. For exec and file behavior, see [Exec](exec.md) and [Filesystem](filesystem.md).
 
 ## Install the agent skill
 

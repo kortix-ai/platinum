@@ -183,7 +183,7 @@ State: `running → migrating → starting → running` (migration.ts).
 - **sdk-ts**: typed `Platinum` client; `Sandbox` methods (exec/sh/runCode/files/expose/fork/snapshot/pause/resume/archive/backup/delete); declarative `Template`/Image builder; `PlatinumError`.
 - **sdk-py**: httpx client, `Sandbox`, `ExecResult.check()`.
 - **cli** (`pt …`): health, sandbox create/get/exec/sh/expose/delete, template list.
-- **mcp**: JSON-RPC stdio server, ~32 tools (create/list/exec/run_code/fork/pause/resume/files/find/grep/metrics/template_*). Fails loudly if `PT_TOKEN` unset. **⚠ 3 tools call endpoints that don't exist** — see gaps.
+- **mcp** (`packages/mcp`, v0.3.0): JSON-RPC stdio server, **17 task-shaped tools** in four permission groups. read (`sandbox_list`, `template_list`, `fs_read`, `fs_list`, `fs_search`, `fs_stat`); exec (`run_command`, `run_code`); write (`fs_write`, `fs_mkdir`, `fs_delete`); manage (`sandbox_create`, `sandbox_delete`, `sandbox_expose`, `sandbox_unexpose`, `sandbox_revoke_exposure`, `sandbox_set_egress`). A fresh `pt mcp init` grants `read,exec,write` (11 tools); `manage` is opt-in. `sandbox_id` is optional on every exec/fs tool (exec reuse-or-creates the ephemeral default box, fs tools reuse-only). Every call routes through `@platinum-dev/sdk`; there are no git, session, fork, pause/resume, or metrics tools. Fails loudly if `PT_TOKEN` unset.
 
 ---
 
@@ -213,7 +213,7 @@ State: `running → migrating → starting → running` (migration.ts).
 
 These are **suspect**, surfaced by the audit — each needs a human decision.
 
-1. **MCP dead tools** (`packages/mcp/index.ts`): `git_clone` → `/:id/git/clone`, `session_create` → `/:id/sessions`, `session_exec` → `/:id/sessions/:sid/exec`. **No such routes exist** (sessions tables were removed, schema.ts:194; git was never implemented). An agent calling these gets a 404. Decide: remove the tools, or implement the endpoints.
+1. **MCP dead tools**: resolved 2026-07-21. The server was rebuilt around 17 task-shaped tools (§12) that all route through `@platinum-dev/sdk`; the old `git_clone`, `session_create`, and `session_exec` tools (which targeted routes that never existed) are gone. No MCP tool now calls a missing endpoint.
 2. **`git.md`** documents a full `/git/*` HTTP API that doesn't exist (banner already added; run git via `exec`).
 3. **Webhook signature** is body-only HMAC with no timestamp ⇒ no replay protection (docs match code per prior decision; hardening is a separate call).
 4. **Webhook retry off-by-one**: code comment says "initial + 4 retries" but the loop delivers 6 attempts.
