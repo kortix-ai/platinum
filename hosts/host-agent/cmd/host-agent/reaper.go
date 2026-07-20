@@ -36,24 +36,39 @@ import (
 // populated vms[].
 func sweepOrphanCH() {
 	out, err := exec.Command("pgrep", "-af", "cloud-hypervisor").Output()
-	if err != nil { return }
+	if err != nil {
+		return
+	}
 	reaped := 0
 	for _, line := range strings.Split(string(out), "\n") {
-		if line == "" || !strings.Contains(line, "/usr/local/bin/cloud-hypervisor") { continue }
+		if line == "" || !strings.Contains(line, "/usr/local/bin/cloud-hypervisor") {
+			continue
+		}
 		fields := strings.Fields(line)
 		pid := fields[0]
 		// Pull --api-socket path from cmdline
 		var apiSock string
 		for i, f := range fields {
-			if f == "--api-socket" && i+1 < len(fields) { apiSock = fields[i+1]; break }
+			if f == "--api-socket" && i+1 < len(fields) {
+				apiSock = fields[i+1]
+				break
+			}
 		}
-		if apiSock == "" { continue }
+		if apiSock == "" {
+			continue
+		}
 		// Map socket back to sandboxID: /var/platinum/data/vms/<sandboxID>/api.sock
 		parts := strings.Split(apiSock, "/")
-		if len(parts) < 2 { continue }
+		if len(parts) < 2 {
+			continue
+		}
 		sandboxID := parts[len(parts)-2]
-		vmsMu.Lock(); _, tracked := vms[sandboxID]; vmsMu.Unlock()
-		if tracked { continue }
+		vmsMu.Lock()
+		_, tracked := vms[sandboxID]
+		vmsMu.Unlock()
+		if tracked {
+			continue
+		}
 		// Not in DB / not recovered — reap it.
 		log.Printf("[host-agent] sweepOrphanCH: killing pid=%s sbx=%s (not tracked)", pid, sandboxID)
 		if p, err := strconv.Atoi(pid); err == nil {
@@ -61,7 +76,9 @@ func sweepOrphanCH() {
 			reaped++
 		}
 	}
-	if reaped > 0 { log.Printf("[host-agent] sweepOrphanCH reaped %d orphan CH processes", reaped) }
+	if reaped > 0 {
+		log.Printf("[host-agent] sweepOrphanCH reaped %d orphan CH processes", reaped)
+	}
 
 	// Inverse direction: a TRACKED VM whose jailDir vanished (manual rm, disk
 	// cleanup gone wrong) is unmanageable — its vsock/api sockets are gone, the
@@ -70,10 +87,14 @@ func sweepOrphanCH() {
 	// stale VM: kill CH, drop the entry, tear down the TAP.
 	vmsMu.Lock()
 	tracked := make(map[string]string, len(vms))
-	for id, v := range vms { tracked[id] = v.jailDir }
+	for id, v := range vms {
+		tracked[id] = v.jailDir
+	}
 	vmsMu.Unlock()
 	for id, dir := range tracked {
-		if dir == "" { continue }
+		if dir == "" {
+			continue
+		}
 		if _, err := os.Stat(dir); os.IsNotExist(err) {
 			log.Printf("[host-agent] sweepOrphanCH: jailDir %s vanished for tracked %s → reaping", dir, id)
 			reapStaleVM(id)
@@ -97,28 +118,45 @@ func sweepOrphanCH() {
 func sweepOrphanTaps() {
 	inUse := map[string]bool{}
 	procs, err := os.ReadDir("/proc")
-	if err != nil { return }
+	if err != nil {
+		return
+	}
 	for _, p := range procs {
-		if _, err := strconv.Atoi(p.Name()); err != nil { continue }
+		if _, err := strconv.Atoi(p.Name()); err != nil {
+			continue
+		}
 		fdinfoDir := filepath.Join("/proc", p.Name(), "fdinfo")
 		fds, err := os.ReadDir(fdinfoDir)
-		if err != nil { continue }
+		if err != nil {
+			continue
+		}
 		for _, fd := range fds {
 			data, err := os.ReadFile(filepath.Join(fdinfoDir, fd.Name()))
-			if err != nil { continue }
+			if err != nil {
+				continue
+			}
 			for _, line := range strings.Split(string(data), "\n") {
-				if !strings.HasPrefix(line, "iff:") { continue }
+				if !strings.HasPrefix(line, "iff:") {
+					continue
+				}
 				name := strings.TrimSpace(strings.TrimPrefix(line, "iff:"))
-				if name != "" { inUse[name] = true }
+				if name != "" {
+					inUse[name] = true
+				}
 			}
 		}
 	}
 	out, err := exec.Command("ip", "tuntap", "show").Output()
-	if err != nil { log.Printf("[reaper] ip tuntap show: %v", err); return }
+	if err != nil {
+		log.Printf("[reaper] ip tuntap show: %v", err)
+		return
+	}
 	deleted, skippedYoung := 0, 0
 	for _, line := range strings.Split(string(out), "\n") {
 		colon := strings.IndexByte(line, ':')
-		if colon < 0 { continue }
+		if colon < 0 {
+			continue
+		}
 		name := line[:colon]
 		// Match only our per-VM TAPs (pt-tap-/clo-/fork-), never the bridge
 		// (pt-br0). The old "aec-" prefix here was a rename leftover that
@@ -129,7 +167,9 @@ func sweepOrphanTaps() {
 			!strings.HasPrefix(name, "pt-fork-") {
 			continue
 		}
-		if inUse[name] { continue }
+		if inUse[name] {
+			continue
+		}
 		if st, err := os.Stat(filepath.Join("/sys/class/net", name)); err == nil {
 			if time.Since(st.ModTime()) < 60*time.Second {
 				skippedYoung++
@@ -159,7 +199,7 @@ func killCHAndWait(cmd *exec.Cmd, jailDir string) {
 		case <-done:
 		case <-time.After(2 * time.Second):
 			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			<-done   // ALWAYS wait for reap, no early return
+			<-done // ALWAYS wait for reap, no early return
 		}
 	}
 
@@ -180,7 +220,10 @@ func killCHAndWait(cmd *exec.Cmd, jailDir string) {
 		deadline := time.Now().Add(10 * time.Second)
 		for time.Now().Before(deadline) {
 			f, err := os.OpenFile(rootfs, os.O_RDWR, 0)
-			if err != nil { time.Sleep(50 * time.Millisecond); continue }
+			if err != nil {
+				time.Sleep(50 * time.Millisecond)
+				continue
+			}
 			if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
 				_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 				f.Close()
@@ -195,11 +238,11 @@ func killCHAndWait(cmd *exec.Cmd, jailDir string) {
 
 // sweepUnusedTemplateRootfs deletes /var/platinum/data/templates/<name>/rootfs.ext4
 // files for templates that:
-//   1. have no live VMs referencing them (no overlay in vms/<sbx>/ was
-//      reflinked from this rootfs in the last hour — approximated via the
-//      template dir's atime),
-//   2. have a chunked manifest in S3 (so we can re-materialize on demand),
-//   3. haven't been used in PT_TEMPLATE_EVICT_AFTER_HOURS hours (default 72).
+//  1. have no live VMs referencing them (no overlay in vms/<sbx>/ was
+//     reflinked from this rootfs in the last hour — approximated via the
+//     template dir's atime),
+//  2. have a chunked manifest in S3 (so we can re-materialize on demand),
+//  3. haven't been used in PT_TEMPLATE_EVICT_AFTER_HOURS hours (default 72).
 //
 // The cas-chunks dir is left alone — those are content-addressed and tiny
 // per-chunk, so the dedup savings far outweigh the storage cost of keeping
@@ -211,11 +254,15 @@ func killCHAndWait(cmd *exec.Cmd, jailDir string) {
 // path's hot loops — no impact on tail latency for spawns.
 func sweepUnusedTemplateRootfs() {
 	evictAfterH, err := strconv.Atoi(os.Getenv("PT_TEMPLATE_EVICT_AFTER_HOURS"))
-	if err != nil || evictAfterH <= 0 { evictAfterH = 72 }
+	if err != nil || evictAfterH <= 0 {
+		evictAfterH = 72
+	}
 	cutoff := time.Now().Add(-time.Duration(evictAfterH) * time.Hour)
 	templatesDir := filepath.Join(dataRoot, "templates")
 	entries, err := os.ReadDir(templatesDir)
-	if err != nil { return }
+	if err != nil {
+		return
+	}
 
 	// Skip dirs that are referenced by any live VM rootfs.ext4 — check the
 	// per-VM overlay dirs and read their reflink-source via the
@@ -224,23 +271,37 @@ func sweepUnusedTemplateRootfs() {
 	recentCutoff := time.Now().Add(-1 * time.Hour)
 	evicted := 0
 	for _, e := range entries {
-		if !e.IsDir() { continue }
+		if !e.IsDir() {
+			continue
+		}
 		name := e.Name()
-		if name == "_kernel" { continue }       // never evict the kernel dir
+		if name == "_kernel" {
+			continue
+		} // never evict the kernel dir
 		rootfsPath := filepath.Join(templatesDir, name, "rootfs.ext4")
 		fi, err := os.Stat(rootfsPath)
-		if err != nil { continue }
+		if err != nil {
+			continue
+		}
 		// Has it been used recently? mtime/atime works as a coarse proxy —
 		// XFS reflink-copy bumps the SOURCE's atime when we read for the
 		// reflink. If atime is unsupported by the mount (noatime), use
 		// mtime as fallback.
 		st, ok := fi.Sys().(*syscall.Stat_t)
-		if !ok { continue }
+		if !ok {
+			continue
+		}
 		lastTouchedNs := st.Atim.Nano()
-		if lastTouchedNs == 0 { lastTouchedNs = fi.ModTime().UnixNano() }
+		if lastTouchedNs == 0 {
+			lastTouchedNs = fi.ModTime().UnixNano()
+		}
 		lastTouched := time.Unix(0, lastTouchedNs)
-		if lastTouched.After(recentCutoff) { continue }  // touched in last hour, skip
-		if lastTouched.After(cutoff) { continue }        // within retention window, skip
+		if lastTouched.After(recentCutoff) {
+			continue
+		} // touched in last hour, skip
+		if lastTouched.After(cutoff) {
+			continue
+		} // within retention window, skip
 		// Final guard: don't evict unless we can prove the template lives in
 		// S3 (so we can re-materialize on the next spawn). The fast proof is
 		// the .manifest-etag sidecar the CAS materializer writes after a
@@ -297,11 +358,11 @@ func templateManifestBackedInS3(name string) bool {
 // sweepUnusedSnapshotTemplates evicts snapshot-templates/<name> dirs (warm
 // CH-snapshot artefacts: rootfs-template.ext4 + memory-ranges + config/state,
 // ~25 GB each) that are BOTH:
-//   1. NOT in the CP-provided keep-set (the seed-baker's desired snapshots:
-//      static/dynamic pools + every stateful-<id> for a ready capture=stateful
-//      template), and
-//   2. atime-stale beyond PT_TEMPLATE_EVICT_AFTER_HOURS (default 72; the SAME
-//      knob the rootfs evictor uses — no new env).
+//  1. NOT in the CP-provided keep-set (the seed-baker's desired snapshots:
+//     static/dynamic pools + every stateful-<id> for a ready capture=stateful
+//     template), and
+//  2. atime-stale beyond PT_TEMPLATE_EVICT_AFTER_HOURS (default 72; the SAME
+//     knob the rootfs evictor uses — no new env).
 //
 // Orphaned snapshots (retired warm-pool leftovers, deprecated stateful
 // captures) otherwise pin ~25 GB apiece forever — the rootfs evictor only ever
@@ -405,14 +466,24 @@ func snapshotLastTouched(dir string) time.Time {
 // catch ghost CH processes that escape the tracked Cmd handle.
 func killOrphanCHForJail(jailDir string) {
 	out, err := exec.Command("pgrep", "-af", "cloud-hypervisor").Output()
-	if err != nil { return }
+	if err != nil {
+		return
+	}
 	for _, line := range strings.Split(string(out), "\n") {
-		if line == "" || !strings.Contains(line, "/usr/local/bin/cloud-hypervisor") { continue }
-		if !strings.Contains(line, jailDir) { continue }
+		if line == "" || !strings.Contains(line, "/usr/local/bin/cloud-hypervisor") {
+			continue
+		}
+		if !strings.Contains(line, jailDir) {
+			continue
+		}
 		fields := strings.Fields(line)
-		if len(fields) < 1 { continue }
+		if len(fields) < 1 {
+			continue
+		}
 		pid, _ := strconv.Atoi(fields[0])
-		if pid <= 0 { continue }
+		if pid <= 0 {
+			continue
+		}
 		_ = syscall.Kill(pid, syscall.SIGKILL)
 		// Best-effort reap; on Linux you can't waitpid on someone else's child,
 		// but the parent (typically systemd or the previous host-agent) handles

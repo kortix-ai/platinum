@@ -3,12 +3,13 @@
 // is set (and the matching access/secret keys).
 //
 // To run locally:
-//   docker run -d --rm --name minio -p 9000:9000 -e MINIO_ROOT_USER=test \
-//       -e MINIO_ROOT_PASSWORD=testtest minio/minio server /data
-//   PT_TEST_S3_ENDPOINT=127.0.0.1:9000 \
-//   PT_TEST_S3_BUCKET=cas-test \
-//   PT_TEST_S3_KEY=test PT_TEST_S3_SECRET=testtest \
-//   go test ./internal/cas -run TestE2E -v
+//
+//	docker run -d --rm --name minio -p 9000:9000 -e MINIO_ROOT_USER=test \
+//	    -e MINIO_ROOT_PASSWORD=testtest minio/minio server /data
+//	PT_TEST_S3_ENDPOINT=127.0.0.1:9000 \
+//	PT_TEST_S3_BUCKET=cas-test \
+//	PT_TEST_S3_KEY=test PT_TEST_S3_SECRET=testtest \
+//	go test ./internal/cas -run TestE2E -v
 package cas
 
 import (
@@ -33,9 +34,9 @@ type fakeUploader struct {
 	prefix string
 }
 
-func (f *fakeUploader) Bucket() string         { return f.bucket }
-func (f *fakeUploader) KeyPrefix() string      { return f.prefix }
-func (f *fakeUploader) Mc() *minio.Client      { return f.mc }
+func (f *fakeUploader) Bucket() string    { return f.bucket }
+func (f *fakeUploader) KeyPrefix() string { return f.prefix }
+func (f *fakeUploader) Mc() *minio.Client { return f.mc }
 
 func TestE2EChunkUploadAndMaterializeRoundTrip(t *testing.T) {
 	endpoint := os.Getenv("PT_TEST_S3_ENDPOINT")

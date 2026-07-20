@@ -41,20 +41,20 @@ type req struct {
 	Cmd       []string `json:"cmd,omitempty"`
 	TimeoutMs int      `json:"timeout_ms,omitempty"`
 	// reconfigure_net params:
-	IP        string   `json:"ip,omitempty"`
-	Mask      int      `json:"mask,omitempty"`
-	Gateway   string   `json:"gateway,omitempty"`
-	Iface     string   `json:"iface,omitempty"`
-	Mac       string   `json:"mac,omitempty"` // unique per-clone MAC; restore clones share the baked one otherwise
+	IP      string `json:"ip,omitempty"`
+	Mask    int    `json:"mask,omitempty"`
+	Gateway string `json:"gateway,omitempty"`
+	Iface   string `json:"iface,omitempty"`
+	Mac     string `json:"mac,omitempty"` // unique per-clone MAC; restore clones share the baked one otherwise
 	// file ops
-	Path     string `json:"path,omitempty"`
-	Size     int64  `json:"size,omitempty"`
-	Mode     uint32 `json:"mode,omitempty"`
-	Recurse  bool   `json:"recurse,omitempty"`
+	Path    string `json:"path,omitempty"`
+	Size    int64  `json:"size,omitempty"`
+	Mode    uint32 `json:"mode,omitempty"`
+	Recurse bool   `json:"recurse,omitempty"`
 	// prep_snapshot params (optional secret/state scrub before the snapshot)
-	ScrubEnv     []string `json:"scrub_env,omitempty"`     // env keys to unset in /etc/environment
-	ClearTmp     bool     `json:"clear_tmp,omitempty"`     // rm -rf /tmp/* /var/tmp/*
-	ClearSSHKeys bool     `json:"clear_ssh_keys,omitempty"`// truncate /root/.ssh/authorized_keys
+	ScrubEnv     []string `json:"scrub_env,omitempty"`      // env keys to unset in /etc/environment
+	ClearTmp     bool     `json:"clear_tmp,omitempty"`      // rm -rf /tmp/* /var/tmp/*
+	ClearSSHKeys bool     `json:"clear_ssh_keys,omitempty"` // truncate /root/.ssh/authorized_keys
 }
 type resp struct {
 	OK       bool   `json:"ok"`
@@ -64,17 +64,17 @@ type resp struct {
 	Error    string `json:"error,omitempty"`
 	TimedOut bool   `json:"timed_out,omitempty"` // exec hit timeout_ms (process group killed)
 	// file ops
-	Size     int64       `json:"size,omitempty"`
-	Mode     uint32      `json:"mode,omitempty"`
-	IsDir    bool        `json:"is_dir,omitempty"`
-	Mtime    int64       `json:"mtime,omitempty"`
-	Entries  []fileEntry `json:"entries,omitempty"`
+	Size    int64       `json:"size,omitempty"`
+	Mode    uint32      `json:"mode,omitempty"`
+	IsDir   bool        `json:"is_dir,omitempty"`
+	Mtime   int64       `json:"mtime,omitempty"`
+	Entries []fileEntry `json:"entries,omitempty"`
 	// disk_stats — rootfs visibility from inside the VM. Without this, the
 	// host has no idea that the guest's / is at 100% and every in-VM service
 	// is failing with ENOSPC. Forwarded by host-agent into heartbeat metadata.
-	Disk     *diskStats  `json:"disk,omitempty"`
+	Disk *diskStats `json:"disk,omitempty"`
 	// free_temp_space — bytes freed by the safe-cleanup sweep.
-	FreedBytes int64     `json:"freed_bytes,omitempty"`
+	FreedBytes int64 `json:"freed_bytes,omitempty"`
 }
 type fileEntry struct {
 	Name  string `json:"name"`
@@ -161,10 +161,14 @@ func main() {
 // are ignored — modules may already be loaded or built into the kernel.
 func loadKernelModules() {
 	var uts syscall.Utsname
-	if err := syscall.Uname(&uts); err != nil { return }
+	if err := syscall.Uname(&uts); err != nil {
+		return
+	}
 	kver := make([]byte, 0, 64)
 	for _, c := range uts.Release {
-		if c == 0 { break }
+		if c == 0 {
+			break
+		}
 		kver = append(kver, byte(c))
 	}
 	base := "/lib/modules/" + string(kver) + "/kernel"
@@ -188,7 +192,9 @@ func loadKernelModules() {
 	emptyParams := [...]byte{0}
 	for _, p := range candidates {
 		buf, err := os.ReadFile(p)
-		if err != nil { continue }
+		if err != nil {
+			continue
+		}
 		// init_module(void *image, unsigned long len, const char *uargs)
 		// syscall #175 on amd64.
 		const sysInitModule = 175
@@ -209,7 +215,9 @@ func handle(c net.Conn) {
 	for {
 		var r req
 		if err := readJSON(c, &r, 0); err != nil {
-			if err != io.EOF { log.Printf("[invm-agent] read: %v", err) }
+			if err != io.EOF {
+				log.Printf("[invm-agent] read: %v", err)
+			}
 			return
 		}
 		// pty + file modes hijack the connection — after handshake reply, raw bytes flow.
@@ -227,17 +235,28 @@ func handle(c net.Conn) {
 		}
 		var out resp
 		switch r.Op {
-		case "ping": out = resp{OK: true}
-		case "exec": out = doExec(r.Cmd, r.TimeoutMs)
-		case "reconfigure_net": out = doReconfigureNet(r)
-		case "stat_file": out = doStatFile(r.Path)
-		case "list_dir": out = doListDir(r.Path)
-		case "delete_path": out = doDeletePath(r.Path, r.Recurse)
-		case "mkdir": out = doMkdir(r.Path, r.Mode)
-		case "prep_snapshot": out = doPrepSnapshot(r)
-		case "disk_stats": out = doDiskStats()
-		case "free_temp_space": out = doFreeTempSpace()
-		default:    out = resp{OK: false, Error: "unknown op: " + r.Op}
+		case "ping":
+			out = resp{OK: true}
+		case "exec":
+			out = doExec(r.Cmd, r.TimeoutMs)
+		case "reconfigure_net":
+			out = doReconfigureNet(r)
+		case "stat_file":
+			out = doStatFile(r.Path)
+		case "list_dir":
+			out = doListDir(r.Path)
+		case "delete_path":
+			out = doDeletePath(r.Path, r.Recurse)
+		case "mkdir":
+			out = doMkdir(r.Path, r.Mode)
+		case "prep_snapshot":
+			out = doPrepSnapshot(r)
+		case "disk_stats":
+			out = doDiskStats()
+		case "free_temp_space":
+			out = doFreeTempSpace()
+		default:
+			out = resp{OK: false, Error: "unknown op: " + r.Op}
 		}
 		if err := writeJSON(c, out); err != nil {
 			log.Printf("[invm-agent] write: %v", err)
@@ -251,10 +270,15 @@ func handle(c net.Conn) {
 // Caller writes keystrokes; we write PTY output.
 func handlePTY(c net.Conn, r req) {
 	cmd := ptyShellCmd()
-	if len(r.Cmd) > 0 { cmd = exec.Command(r.Cmd[0], r.Cmd[1:]...) } // caller-specified command overrides the default shell
+	if len(r.Cmd) > 0 {
+		cmd = exec.Command(r.Cmd[0], r.Cmd[1:]...)
+	} // caller-specified command overrides the default shell
 	cmd.Env = append(os.Environ(), "TERM=xterm-256color")
 	ptmx, err := pty.Start(cmd)
-	if err != nil { writeJSON(c, resp{OK: false, Error: err.Error()}); return }
+	if err != nil {
+		writeJSON(c, resp{OK: false, Error: err.Error()})
+		return
+	}
 	defer func() { _ = ptmx.Close(); _ = cmd.Process.Kill(); _, _ = cmd.Process.Wait() }()
 	// Initial 80x24 — caller can resend later if desired (out of v1 scope).
 	_ = pty.Setsize(ptmx, &pty.Winsize{Rows: 24, Cols: 80})
@@ -293,18 +317,29 @@ func ptyShellCmd() *exec.Cmd {
 //     full timeout even though foo's parent had already exited.
 //  2. We run in a fresh process group (Setpgid) and kill the whole group
 //     (negative pgid) on both exit and timeout, so no grandchild lingers.
+//
 // Either way we ALWAYS return a structured resp — never an empty body.
 func doExec(args []string, timeoutMs int) resp {
-	if len(args) == 0 { return resp{OK: false, Error: "empty cmd"} }
-	if timeoutMs == 0 { timeoutMs = 30000 }
+	if len(args) == 0 {
+		return resp{OK: false, Error: "empty cmd"}
+	}
+	if timeoutMs == 0 {
+		timeoutMs = 30000
+	}
 	cmd := exec.Command(args[0], args[1:]...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	outR, outW, e1 := os.Pipe()
 	errR, errW, e2 := os.Pipe()
 	if e1 != nil || e2 != nil {
-		if outR != nil { outR.Close(); outW.Close() }
-		if errR != nil { errR.Close(); errW.Close() }
+		if outR != nil {
+			outR.Close()
+			outW.Close()
+		}
+		if errR != nil {
+			errR.Close()
+			errW.Close()
+		}
 		return resp{OK: false, Error: "pipe alloc failed", ExitCode: -1}
 	}
 	cmd.Stdout, cmd.Stderr = outW, errW
@@ -313,12 +348,16 @@ func doExec(args []string, timeoutMs int) resp {
 	// returned {ok:false, exit_code:0} — callers that check exit_code instead
 	// of ok would think the command succeeded.
 	if err := cmd.Start(); err != nil {
-		outR.Close(); outW.Close(); errR.Close(); errW.Close()
+		outR.Close()
+		outW.Close()
+		errR.Close()
+		errW.Close()
 		return resp{OK: false, Error: err.Error(), ExitCode: 127}
 	}
 	// Parent drops its write ends; only the child tree holds them now, so the
 	// read ends EOF exactly when the group's last fd-holder is gone.
-	outW.Close(); errW.Close()
+	outW.Close()
+	errW.Close()
 
 	var so, se bytes.Buffer
 	var cw sync.WaitGroup
@@ -333,9 +372,10 @@ func doExec(args []string, timeoutMs int) resp {
 	go func() { st, _ := cmd.Process.Wait(); done <- st }()
 
 	finish := func(st *os.ProcessState, timedOut bool) resp {
-		killGroup()  // reap backgrounded grandchildren so they can't linger/leak the pipe
-		cw.Wait()    // group dead → read ends EOF → copy goroutines drain + exit
-		outR.Close(); errR.Close()
+		killGroup() // reap backgrounded grandchildren so they can't linger/leak the pipe
+		cw.Wait()   // group dead → read ends EOF → copy goroutines drain + exit
+		outR.Close()
+		errR.Close()
 		exit := 0
 		if timedOut {
 			exit = -1
@@ -343,7 +383,12 @@ func doExec(args []string, timeoutMs int) resp {
 			exit = st.ExitCode()
 		}
 		return resp{OK: !timedOut, TimedOut: timedOut, ExitCode: exit, Stdout: so.String(), Stderr: se.String(),
-			Error: func() string { if timedOut { return "timeout" }; return "" }()}
+			Error: func() string {
+				if timedOut {
+					return "timeout"
+				}
+				return ""
+			}()}
 	}
 
 	select {
@@ -383,10 +428,14 @@ func doPrepSnapshot(r req) resp {
 		if err == nil {
 			lines := strings.Split(string(raw), "\n")
 			drop := map[string]bool{}
-			for _, k := range r.ScrubEnv { drop[k] = true }
+			for _, k := range r.ScrubEnv {
+				drop[k] = true
+			}
 			kept := make([]string, 0, len(lines))
 			for _, l := range lines {
-				if i := strings.IndexByte(l, '='); i > 0 && drop[l[:i]] { continue }
+				if i := strings.IndexByte(l, '='); i > 0 && drop[l[:i]] {
+					continue
+				}
 				kept = append(kept, l)
 			}
 			_ = os.WriteFile("/etc/environment", []byte(strings.Join(kept, "\n")), 0644)
@@ -403,7 +452,9 @@ func doPrepSnapshot(r req) resp {
 	mem, err := syscall.Mmap(-1, 0, buf, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANON)
 	if err == nil {
 		// Touch every page once to force allocation, then advise we don't need them.
-		for i := 0; i < buf; i += 4096 { mem[i] = 0 }
+		for i := 0; i < buf; i += 4096 {
+			mem[i] = 0
+		}
 		_ = syscall.Madvise(mem, syscall.MADV_DONTNEED)
 		_ = syscall.Munmap(mem)
 	}
@@ -443,12 +494,16 @@ func binPath(name string) string {
 
 func doReconfigureNet(r req) resp {
 	iface := r.Iface
-	if iface == "" { iface = "eth0" }
+	if iface == "" {
+		iface = "eth0"
+	}
 	if !ifaceRe.MatchString(iface) {
 		return resp{OK: false, Error: "invalid iface"}
 	}
 	mask := r.Mask
-	if mask == 0 { mask = 24 }
+	if mask == 0 {
+		mask = 24
+	}
 	if mask < 0 || mask > 32 {
 		return resp{OK: false, Error: "invalid mask"}
 	}
@@ -513,19 +568,31 @@ func writeJSON(c net.Conn, v any) error {
 	b, _ := json.Marshal(v)
 	hdr := make([]byte, 4)
 	binary.BigEndian.PutUint32(hdr, uint32(len(b)))
-	if _, err := c.Write(hdr); err != nil { return err }
+	if _, err := c.Write(hdr); err != nil {
+		return err
+	}
 	_, err := c.Write(b)
 	return err
 }
 
 func readJSON(c net.Conn, v any, deadline time.Duration) error {
-	if deadline > 0 { c.SetReadDeadline(time.Now().Add(deadline)) } else { c.SetReadDeadline(time.Time{}) }
+	if deadline > 0 {
+		c.SetReadDeadline(time.Now().Add(deadline))
+	} else {
+		c.SetReadDeadline(time.Time{})
+	}
 	hdr := make([]byte, 4)
-	if _, err := io.ReadFull(c, hdr); err != nil { return err }
+	if _, err := io.ReadFull(c, hdr); err != nil {
+		return err
+	}
 	n := binary.BigEndian.Uint32(hdr)
-	if n > 16*1024*1024 { return fmt.Errorf("too large: %d", n) }
+	if n > 16*1024*1024 {
+		return fmt.Errorf("too large: %d", n)
+	}
 	buf := make([]byte, n)
-	if _, err := io.ReadFull(c, buf); err != nil { return err }
+	if _, err := io.ReadFull(c, buf); err != nil {
+		return err
+	}
 	return json.Unmarshal(buf, v)
 }
 
@@ -540,50 +607,95 @@ func readJSON(c net.Conn, v any, deadline time.Duration) error {
 
 func handleReadFile(c net.Conn, r req) {
 	defer c.Close()
-	if r.Path == "" { _ = writeJSON(c, resp{OK: false, Error: "path required"}); return }
+	if r.Path == "" {
+		_ = writeJSON(c, resp{OK: false, Error: "path required"})
+		return
+	}
 	f, err := os.Open(r.Path)
-	if err != nil { _ = writeJSON(c, resp{OK: false, Error: err.Error()}); return }
+	if err != nil {
+		_ = writeJSON(c, resp{OK: false, Error: err.Error()})
+		return
+	}
 	defer f.Close()
 	st, err := f.Stat()
-	if err != nil { _ = writeJSON(c, resp{OK: false, Error: err.Error()}); return }
-	if st.IsDir() { _ = writeJSON(c, resp{OK: false, Error: "is a directory"}); return }
-	if err := writeJSON(c, resp{OK: true, Size: st.Size(), Mode: uint32(st.Mode().Perm())}); err != nil { return }
+	if err != nil {
+		_ = writeJSON(c, resp{OK: false, Error: err.Error()})
+		return
+	}
+	if st.IsDir() {
+		_ = writeJSON(c, resp{OK: false, Error: "is a directory"})
+		return
+	}
+	if err := writeJSON(c, resp{OK: true, Size: st.Size(), Mode: uint32(st.Mode().Perm())}); err != nil {
+		return
+	}
 	// Stream raw bytes after the JSON ack.
 	_, _ = io.Copy(c, f)
 }
 
 func handleWriteFile(c net.Conn, r req) {
 	defer c.Close()
-	if r.Path == "" { _ = writeJSON(c, resp{OK: false, Error: "path required"}); return }
-	if r.Size < 0 { _ = writeJSON(c, resp{OK: false, Error: "negative size"}); return }
-	if err := os.MkdirAll(filepathDir(r.Path), 0755); err != nil { _ = writeJSON(c, resp{OK: false, Error: err.Error()}); return }
+	if r.Path == "" {
+		_ = writeJSON(c, resp{OK: false, Error: "path required"})
+		return
+	}
+	if r.Size < 0 {
+		_ = writeJSON(c, resp{OK: false, Error: "negative size"})
+		return
+	}
+	if err := os.MkdirAll(filepathDir(r.Path), 0755); err != nil {
+		_ = writeJSON(c, resp{OK: false, Error: err.Error()})
+		return
+	}
 	mode := os.FileMode(r.Mode)
-	if mode == 0 { mode = 0644 }
+	if mode == 0 {
+		mode = 0644
+	}
 	f, err := os.OpenFile(r.Path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
-	if err != nil { _ = writeJSON(c, resp{OK: false, Error: err.Error()}); return }
+	if err != nil {
+		_ = writeJSON(c, resp{OK: false, Error: err.Error()})
+		return
+	}
 	// Read exactly r.Size bytes from the conn into the file.
 	if r.Size > 0 {
-		if _, err := io.CopyN(f, c, r.Size); err != nil { f.Close(); _ = writeJSON(c, resp{OK: false, Error: err.Error()}); return }
+		if _, err := io.CopyN(f, c, r.Size); err != nil {
+			f.Close()
+			_ = writeJSON(c, resp{OK: false, Error: err.Error()})
+			return
+		}
 	}
-	if err := f.Close(); err != nil { _ = writeJSON(c, resp{OK: false, Error: err.Error()}); return }
+	if err := f.Close(); err != nil {
+		_ = writeJSON(c, resp{OK: false, Error: err.Error()})
+		return
+	}
 	_ = writeJSON(c, resp{OK: true, Size: r.Size, Mode: uint32(mode)})
 }
 
 func doStatFile(path string) resp {
-	if path == "" { return resp{OK: false, Error: "path required"} }
+	if path == "" {
+		return resp{OK: false, Error: "path required"}
+	}
 	st, err := os.Stat(path)
-	if err != nil { return resp{OK: false, Error: err.Error()} }
+	if err != nil {
+		return resp{OK: false, Error: err.Error()}
+	}
 	return resp{OK: true, Size: st.Size(), Mode: uint32(st.Mode().Perm()), IsDir: st.IsDir(), Mtime: st.ModTime().UnixMilli()}
 }
 
 func doListDir(path string) resp {
-	if path == "" { return resp{OK: false, Error: "path required"} }
+	if path == "" {
+		return resp{OK: false, Error: "path required"}
+	}
 	entries, err := os.ReadDir(path)
-	if err != nil { return resp{OK: false, Error: err.Error()} }
+	if err != nil {
+		return resp{OK: false, Error: err.Error()}
+	}
 	out := make([]fileEntry, 0, len(entries))
 	for _, e := range entries {
 		info, err := e.Info()
-		if err != nil { continue }
+		if err != nil {
+			continue
+		}
 		out = append(out, fileEntry{
 			Name:  e.Name(),
 			Size:  info.Size(),
@@ -595,22 +707,32 @@ func doListDir(path string) resp {
 }
 
 func doDeletePath(path string, recurse bool) resp {
-	if path == "" || path == "/" { return resp{OK: false, Error: "refusing"} }
+	if path == "" || path == "/" {
+		return resp{OK: false, Error: "refusing"}
+	}
 	var err error
 	if recurse {
 		err = os.RemoveAll(path)
 	} else {
 		err = os.Remove(path)
 	}
-	if err != nil { return resp{OK: false, Error: err.Error()} }
+	if err != nil {
+		return resp{OK: false, Error: err.Error()}
+	}
 	return resp{OK: true}
 }
 
 func doMkdir(path string, mode uint32) resp {
-	if path == "" { return resp{OK: false, Error: "path required"} }
+	if path == "" {
+		return resp{OK: false, Error: "path required"}
+	}
 	m := os.FileMode(mode)
-	if m == 0 { m = 0755 }
-	if err := os.MkdirAll(path, m); err != nil { return resp{OK: false, Error: err.Error()} }
+	if m == 0 {
+		m = 0755
+	}
+	if err := os.MkdirAll(path, m); err != nil {
+		return resp{OK: false, Error: err.Error()}
+	}
 	return resp{OK: true}
 }
 
@@ -661,12 +783,18 @@ func doFreeTempSpace() resp {
 	cutoff := time.Now().Add(-24 * time.Hour)
 	for _, dir := range []string{"/tmp", "/var/tmp"} {
 		entries, err := os.ReadDir(dir)
-		if err != nil { continue }
+		if err != nil {
+			continue
+		}
 		for _, e := range entries {
-			if e.IsDir() { continue }
+			if e.IsDir() {
+				continue
+			}
 			p := dir + "/" + e.Name()
 			fi, err := os.Stat(p)
-			if err != nil || fi.ModTime().After(cutoff) { continue }
+			if err != nil || fi.ModTime().After(cutoff) {
+				continue
+			}
 			if err := os.Remove(p); err == nil {
 				freed += fi.Size()
 			}
@@ -680,7 +808,9 @@ func doFreeTempSpace() resp {
 func filepathDir(p string) string {
 	for i := len(p) - 1; i >= 0; i-- {
 		if p[i] == '/' {
-			if i == 0 { return "/" }
+			if i == 0 {
+				return "/"
+			}
 			return p[:i]
 		}
 	}

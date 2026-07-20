@@ -82,7 +82,9 @@ func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
 		return exec.Command(chBinary, chArgs...)
 	}
 	weight := cpu * 100
-	if weight < 100 { weight = 100 }
+	if weight < 100 {
+		weight = 100
+	}
 	// CPUQuota=N% caps a VM at N/100 cores. Without it a single CH process
 	// can grab every physical core on the host — observed 178% CPU on a
 	// 4-vCPU kortix sandbox under burst, starving 16 peers on the same
@@ -90,7 +92,9 @@ func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
 	// Cap at exactly the requested vCPUs so the noisy neighbor blast radius
 	// is bounded by what the customer paid for.
 	cpuQuotaPct := cpu * 100
-	if cpuQuotaPct < 100 { cpuQuotaPct = 100 }
+	if cpuQuotaPct < 100 {
+		cpuQuotaPct = 100
+	}
 	// systemd deactivates scopes a couple seconds AFTER the underlying
 	// process exits, and `systemctl stop` returns when the job is queued,
 	// not when the unit name is freed. The previous design used a fixed

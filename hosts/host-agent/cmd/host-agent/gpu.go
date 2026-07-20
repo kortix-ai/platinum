@@ -23,9 +23,9 @@ import (
 )
 
 var (
-	gpuPoolMu     sync.Mutex
-	gpuPool       []string             // detected at startup, set in main via initGPUPool
-	gpuInUse      = map[string]string{} // BDF -> sandboxID
+	gpuPoolMu          sync.Mutex
+	gpuPool            []string              // detected at startup, set in main via initGPUPool
+	gpuInUse           = map[string]string{} // BDF -> sandboxID
 	vmGpuAssignmentsMu sync.Mutex
 	vmGpuAssignments   = map[string][]string{} // sandboxID -> []BDF
 )
@@ -33,12 +33,17 @@ var (
 func initGPUPool() { gpuPoolMu.Lock(); gpuPool = detectGPUs(); gpuPoolMu.Unlock() }
 
 func claimGPUs(n int) []string {
-	gpuPoolMu.Lock(); defer gpuPoolMu.Unlock()
+	gpuPoolMu.Lock()
+	defer gpuPoolMu.Unlock()
 	out := []string{}
 	for _, bdf := range gpuPool {
-		if _, used := gpuInUse[bdf]; used { continue }
+		if _, used := gpuInUse[bdf]; used {
+			continue
+		}
 		out = append(out, bdf)
-		if len(out) == n { break }
+		if len(out) == n {
+			break
+		}
 	}
 	// Atomic all-or-nothing: previous code returned a partial set of GPUs
 	// already marked '<reserving>' in gpuInUse, then the caller's "did we
@@ -46,14 +51,20 @@ func claimGPUs(n int) []string {
 	// between the partial mark and the release, a concurrent claim saw
 	// those BDFs as in-use and got nothing. Either claim ALL n, or claim
 	// NONE so concurrent callers see a consistent view.
-	if len(out) < n { return nil }
-	for _, bdf := range out { gpuInUse[bdf] = "<reserving>" }
+	if len(out) < n {
+		return nil
+	}
+	for _, bdf := range out {
+		gpuInUse[bdf] = "<reserving>"
+	}
 	return out
 }
 
 func releaseGPUs(bdfs []string) {
 	gpuPoolMu.Lock()
-	for _, bdf := range bdfs { delete(gpuInUse, bdf) }
+	for _, bdf := range bdfs {
+		delete(gpuInUse, bdf)
+	}
 	gpuPoolMu.Unlock()
 	// Rebind each GPU to vfio-pci so any dangling CUDA context from an
 	// ungracefully killed sandbox (CH SIGKILL, kernel panic, OOM) gets
@@ -92,12 +103,17 @@ func detectGPUs() []string {
 	if v := os.Getenv("GPU_PCIS"); v != "" {
 		out := []string{}
 		for _, p := range strings.Split(v, ",") {
-			p = strings.TrimSpace(p); if p != "" { out = append(out, p) }
+			p = strings.TrimSpace(p)
+			if p != "" {
+				out = append(out, p)
+			}
 		}
 		return out
 	}
 	entries, err := os.ReadDir("/sys/bus/pci/drivers/vfio-pci")
-	if err != nil { return nil }
+	if err != nil {
+		return nil
+	}
 	out := []string{}
 	for _, e := range entries {
 		name := e.Name()

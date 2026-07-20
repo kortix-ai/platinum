@@ -19,19 +19,19 @@ import (
 // presenceEntry mirrors one row of the topology matrix: a template
 // directory name and whether its rootfs.ext4 is present locally + size.
 type presenceEntry struct {
-	Name       string `json:"name"`       // dir name under /var/platinum/data/templates/
-	HasRootfs  bool   `json:"hasRootfs"`  // rootfs.ext4 exists at the expected path
-	SizeBytes  int64  `json:"sizeBytes"`  // physical disk usage (sparse), 0 if absent
+	Name      string `json:"name"`      // dir name under /var/platinum/data/templates/
+	HasRootfs bool   `json:"hasRootfs"` // rootfs.ext4 exists at the expected path
+	SizeBytes int64  `json:"sizeBytes"` // physical disk usage (sparse), 0 if absent
 }
 
 // presenceSnapshot is what we ship in the heartbeat. Kept tight so the
 // per-tick body stays under a few KB even on hosts with hundreds of
 // templates.
 type presenceSnapshot struct {
-	Templates       []presenceEntry `json:"templates"`
-	CasChunksCount  int             `json:"casChunksCount"`  // file count in cas-chunks/, recursive
-	CasChunksBytes  int64           `json:"casChunksBytes"`  // total bytes in cas-chunks/
-	KernelPresent   bool            `json:"kernelPresent"`   // /var/platinum/data/templates/_kernel/vmlinux exists
+	Templates      []presenceEntry `json:"templates"`
+	CasChunksCount int             `json:"casChunksCount"` // file count in cas-chunks/, recursive
+	CasChunksBytes int64           `json:"casChunksBytes"` // total bytes in cas-chunks/
+	KernelPresent  bool            `json:"kernelPresent"`  // /var/platinum/data/templates/_kernel/vmlinux exists
 }
 
 // diskBreakdownCategory is one row in the per-host storage panel. `bytes`
@@ -52,10 +52,10 @@ type diskBreakdownCategory struct {
 // statfs(dataRoot); category sizes are recursive du walks of each
 // subdir.
 type diskUsageSnapshot struct {
-	DataRoot      string                  `json:"dataRoot"`      // /var/platinum/data
-	FsTotalBytes  int64                   `json:"fsTotalBytes"`  // statfs.Blocks * statfs.Bsize
-	FsAvailBytes  int64                   `json:"fsAvailBytes"`  // statfs.Bavail * statfs.Bsize
-	Categories    []diskBreakdownCategory `json:"categories"`    // templates / cas-chunks / vms / snapshots / volumes / builds / logs
+	DataRoot     string                  `json:"dataRoot"`     // /var/platinum/data
+	FsTotalBytes int64                   `json:"fsTotalBytes"` // statfs.Blocks * statfs.Bsize
+	FsAvailBytes int64                   `json:"fsAvailBytes"` // statfs.Bavail * statfs.Bsize
+	Categories   []diskBreakdownCategory `json:"categories"`   // templates / cas-chunks / vms / snapshots / volumes / builds / logs
 }
 
 // walkSize sums file sizes under root, recursive. Returns (bytes, file count).
@@ -65,8 +65,12 @@ func walkSize(root string) (int64, int) {
 	var bytes int64
 	var count int
 	_ = filepath.Walk(root, func(_ string, info os.FileInfo, err error) error {
-		if err != nil || info == nil { return nil }
-		if !info.Mode().IsRegular() { return nil }
+		if err != nil || info == nil {
+			return nil
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
 		bytes += info.Size()
 		count++
 		return nil
@@ -89,6 +93,7 @@ type diskCategoryCacheEntry struct {
 	files    int   // cached recursive file count
 	stampSec int64 // wall-clock seconds when cached (TTL ceiling)
 }
+
 var diskCategoryCache sync.Map // string (category name) → diskCategoryCacheEntry
 
 // scanDiskUsage builds the per-host storage panel snapshot. The category
@@ -156,18 +161,25 @@ func scanDiskUsage() diskUsageSnapshot {
 type snapshotTemplateEntry struct {
 	Name string `json:"name"`
 }
+
 func scanSnapshotTemplates() []snapshotTemplateEntry {
 	dir := filepath.Join(dataRoot, "snapshot-templates")
 	entries, err := os.ReadDir(dir)
-	if err != nil { return []snapshotTemplateEntry{} }
+	if err != nil {
+		return []snapshotTemplateEntry{}
+	}
 	out := make([]snapshotTemplateEntry, 0, len(entries))
 	for _, e := range entries {
-		if !e.IsDir() { continue }
+		if !e.IsDir() {
+			continue
+		}
 		// Treat a dir as a valid snapshot-template only if its meta.json
 		// exists — the host-agent writes meta.json AT THE END of the
 		// snapshot-build pipeline, so its presence is a reliable
 		// "snapshot is usable" signal even mid-build.
-		if _, err := os.Stat(filepath.Join(dir, e.Name(), "meta.json")); err != nil { continue }
+		if _, err := os.Stat(filepath.Join(dir, e.Name(), "meta.json")); err != nil {
+			continue
+		}
 		out = append(out, snapshotTemplateEntry{Name: e.Name()})
 	}
 	return out
@@ -178,14 +190,16 @@ func scanSnapshotTemplates() []snapshotTemplateEntry {
 // We skip the kernel subdir from the template list (it's not a template).
 func scanPresence() presenceSnapshot {
 	templatesRoot := filepath.Join(dataRoot, "templates")
-	chunksRoot    := filepath.Join(dataRoot, "cas-chunks")
+	chunksRoot := filepath.Join(dataRoot, "cas-chunks")
 
 	out := presenceSnapshot{Templates: []presenceEntry{}}
 
 	entries, err := os.ReadDir(templatesRoot)
 	if err == nil {
 		for _, e := range entries {
-			if !e.IsDir() { continue }
+			if !e.IsDir() {
+				continue
+			}
 			name := e.Name()
 			if name == "_kernel" {
 				// Track kernel separately.
@@ -215,11 +229,17 @@ func scanPresence() presenceSnapshot {
 	shardEntries, err := os.ReadDir(chunksRoot)
 	if err == nil {
 		for _, shard := range shardEntries {
-			if !shard.IsDir() { continue }
+			if !shard.IsDir() {
+				continue
+			}
 			files, ferr := os.ReadDir(filepath.Join(chunksRoot, shard.Name()))
-			if ferr != nil { continue }
+			if ferr != nil {
+				continue
+			}
 			for _, f := range files {
-				if !f.Type().IsRegular() { continue }
+				if !f.Type().IsRegular() {
+					continue
+				}
 				atomic.AddInt64(&chunkCount, 1)
 				if info, ierr := f.Info(); ierr == nil {
 					atomic.AddInt64(&chunkBytes, info.Size())

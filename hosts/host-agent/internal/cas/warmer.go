@@ -118,7 +118,12 @@ func (w *Warmer) Warmed() []string {
 func (w *Warmer) QueueDepth() int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return len(w.queue) + (func() int { if w.inProgress != "" { return 1 }; return 0 }())
+	return len(w.queue) + (func() int {
+		if w.inProgress != "" {
+			return 1
+		}
+		return 0
+	}())
 }
 
 // Run drains the queue forever. Cancel via ctx. Single goroutine. The

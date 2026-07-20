@@ -100,10 +100,14 @@ func (c *Client) Mc() *minio.Client { return c.mc }
 // instead of multipart for small archives.
 func (c *Client) Upload(ctx context.Context, localPath, key string) (etag string, size int64, err error) {
 	f, err := os.Open(localPath)
-	if err != nil { return "", 0, fmt.Errorf("s3.upload open: %w", err) }
+	if err != nil {
+		return "", 0, fmt.Errorf("s3.upload open: %w", err)
+	}
 	defer f.Close()
 	st, err := f.Stat()
-	if err != nil { return "", 0, fmt.Errorf("s3.upload stat: %w", err) }
+	if err != nil {
+		return "", 0, fmt.Errorf("s3.upload stat: %w", err)
+	}
 
 	// Timeout scales with size — 10 min was an arbitrary cap that bricked
 	// any 13 GB-class archive (Kortix Suna) over a slow link, leaving an
@@ -111,7 +115,9 @@ func (c *Client) Upload(ctx context.Context, localPath, key string) (etag string
 	// auto-clean failed multiparts; storage costs accumulate). Allow up to
 	// 1 GiB/min throughput as a floor + a 10-min minimum for small files.
 	timeout := time.Duration(st.Size()/(1024*1024*1024)*60) * time.Second
-	if timeout < 10*time.Minute { timeout = 10 * time.Minute }
+	if timeout < 10*time.Minute {
+		timeout = 10 * time.Minute
+	}
 	uctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	info, err := c.mc.PutObject(uctx, c.cfg.Bucket, key, f, st.Size(), minio.PutObjectOptions{
@@ -128,9 +134,11 @@ func (c *Client) Upload(ctx context.Context, localPath, key string) (etag string
 		actx, acancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer acancel()
 		for in := range c.mc.ListIncompleteUploads(actx, c.cfg.Bucket, key, false) {
-			if in.Err != nil { continue }
+			if in.Err != nil {
+				continue
+			}
 			_ = c.mc.RemoveIncompleteUpload(actx, c.cfg.Bucket, key)
-			break  // RemoveIncompleteUpload is exact-key; the loop is just to consume the channel
+			break // RemoveIncompleteUpload is exact-key; the loop is just to consume the channel
 		}
 		return "", 0, fmt.Errorf("s3.upload PUT: %w", err)
 	}
@@ -146,19 +154,34 @@ func (c *Client) Download(ctx context.Context, key, localPath string) (size int6
 	}
 	tmp := localPath + ".tmp"
 	f, err := os.Create(tmp)
-	if err != nil { return 0, fmt.Errorf("s3.download create: %w", err) }
-	defer func() { _ = f.Close(); if err != nil { _ = os.Remove(tmp) } }()
+	if err != nil {
+		return 0, fmt.Errorf("s3.download create: %w", err)
+	}
+	defer func() {
+		_ = f.Close()
+		if err != nil {
+			_ = os.Remove(tmp)
+		}
+	}()
 
 	dctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 	obj, err := c.mc.GetObject(dctx, c.cfg.Bucket, key, minio.GetObjectOptions{})
-	if err != nil { return 0, fmt.Errorf("s3.download GET: %w", err) }
+	if err != nil {
+		return 0, fmt.Errorf("s3.download GET: %w", err)
+	}
 	defer obj.Close()
 
 	n, err := io.Copy(f, obj)
-	if err != nil { return n, fmt.Errorf("s3.download stream: %w", err) }
-	if err := f.Close(); err != nil { return n, fmt.Errorf("s3.download close: %w", err) }
-	if err := os.Rename(tmp, localPath); err != nil { return n, fmt.Errorf("s3.download rename: %w", err) }
+	if err != nil {
+		return n, fmt.Errorf("s3.download stream: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return n, fmt.Errorf("s3.download close: %w", err)
+	}
+	if err := os.Rename(tmp, localPath); err != nil {
+		return n, fmt.Errorf("s3.download rename: %w", err)
+	}
 	return n, nil
 }
 

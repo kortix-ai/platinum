@@ -44,7 +44,7 @@ const { sandboxesRoute } = await import('./sandboxes');
 
 // Mount under a parent that injects auth + mirrors server.ts's ZodError→400.
 let currentAuth: any;
-const app = new Hono();
+const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => { c.set('auth', currentAuth); await next(); });
 app.onError((err: any, c: any) => {
   if (err?.name === 'ZodError') return c.json({ error: 'invalid request body', code: 'bad_request', issues: err.issues ?? null }, 400);
@@ -65,7 +65,7 @@ async function patch(id: string, body: unknown, role: 'admin' | 'org' = 'org') {
   const res = await app.request(`/${id}`, {
     method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
   });
-  return { res, json: await res.json().catch(() => null) };
+  return { res, json: (await res.json().catch(() => null)) as any };
 }
 
 beforeEach(() => { selectQueue = []; updateCalls = []; updateThrow = null; });

@@ -184,26 +184,26 @@ func podmanCgroupParentArgs() []string {
 // co-resident guest boot — specifically the virtio-fs vhost-user handshake that
 // gates CH's --vsock bind (root cause, 2026-07-07):
 //
-//	systemd-run --scope --slice=pt-builds.slice -- nice -n 10 ionice -c 3 [sudo] <argv...>
+//		systemd-run --scope --slice=pt-builds.slice -- nice -n 10 ionice -c 3 [sudo] <argv...>
 //
-//   - --slice=pt-builds.slice = CPU CGROUP CAP. This is the fix for the failure
-//     #71 could NOT prevent: nice -n 10 is only a weak scheduler *yield*, so under
-//     a build storm the podman/mkfs tree still grabbed enough CPU to starve
-//     virtiofsd's answer to CH's vhost-user handshake → CH stalled before binding
-//     --vsock → the guest never went vsock-ready → 31s timeout → failed-start.
-//     pt-builds.slice pins the ENTIRE build workload to CPUWeight=50 + CPUQuota=50%
-//     (vs pt-vms.slice's CPUWeight=10000 that now also shelters virtiofsd), so a
-//     build can never win CPU against a booting VM. The scope is transient +
-//     --collect (auto-GC'd on exit); a unique per-launch unit name avoids the
-//     systemd deactivation-window name collision (same reason launchCH suffixes).
-//   - ionice -c 3 = IDLE I/O class: the kernel dispatches this process's block I/O
-//     only when no best-effort/RT process wants the disk. A booting guest's reads
-//     run at the default best-effort class → they always preempt the build.
-//   - nice -n 10 = lower CPU priority so build CPU (podman/tar/mkfs) also yields
-//     WITHIN the build slice (kept as belt-and-braces alongside the cgroup cap).
-//   - sudo (when we aren't root) is placed AFTER nice/ionice so the wrappers apply
-//     to sudo and are inherited by its child. sudo preserves niceness and I/O class
-//     across the exec, and podman/tar/mkfs inherit them in turn.
+//	  - --slice=pt-builds.slice = CPU CGROUP CAP. This is the fix for the failure
+//	    #71 could NOT prevent: nice -n 10 is only a weak scheduler *yield*, so under
+//	    a build storm the podman/mkfs tree still grabbed enough CPU to starve
+//	    virtiofsd's answer to CH's vhost-user handshake → CH stalled before binding
+//	    --vsock → the guest never went vsock-ready → 31s timeout → failed-start.
+//	    pt-builds.slice pins the ENTIRE build workload to CPUWeight=50 + CPUQuota=50%
+//	    (vs pt-vms.slice's CPUWeight=10000 that now also shelters virtiofsd), so a
+//	    build can never win CPU against a booting VM. The scope is transient +
+//	    --collect (auto-GC'd on exit); a unique per-launch unit name avoids the
+//	    systemd deactivation-window name collision (same reason launchCH suffixes).
+//	  - ionice -c 3 = IDLE I/O class: the kernel dispatches this process's block I/O
+//	    only when no best-effort/RT process wants the disk. A booting guest's reads
+//	    run at the default best-effort class → they always preempt the build.
+//	  - nice -n 10 = lower CPU priority so build CPU (podman/tar/mkfs) also yields
+//	    WITHIN the build slice (kept as belt-and-braces alongside the cgroup cap).
+//	  - sudo (when we aren't root) is placed AFTER nice/ionice so the wrappers apply
+//	    to sudo and are inherited by its child. sudo preserves niceness and I/O class
+//	    across the exec, and podman/tar/mkfs inherit them in turn.
 //
 // FALLBACK (dev box / slice not loaded): if pt-builds.slice isn't loaded we drop
 // the slice wrapper and keep just nice/ionice — identical to the pre-fix behaviour,

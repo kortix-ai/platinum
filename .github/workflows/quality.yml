@@ -1,9 +1,11 @@
 name: Quality
 
 # Engineering-quality gates — typecheck, lint, vet, fmt, coverage. Everything
-# runs on every PR, but every job is continue-on-error (warning-only) until
-# its known debt is burned down — apps/api alone has ~57 pre-existing tsc
-# errors. To flip a gate blocking, delete its continue-on-error line.
+# runs on every PR. The typecheck/lint/vet/fmt gates (api-typecheck,
+# edge-typecheck, web, go-quality) are BLOCKING: their known debt was burned
+# down, so they must stay green — a new error fails the check instead of rotting
+# as a permanent red X. Only the coverage jobs (api-coverage, route-coverage)
+# stay continue-on-error (informational; ratchet via their MIN_* envs).
 # Correctness tests live in tests.yml and are the blocking suite.
 
 on:
@@ -18,7 +20,6 @@ concurrency:
 jobs:
   api-typecheck:
     runs-on: ubuntu-latest
-    continue-on-error: true # ~57 known errors — fix, then remove this line
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -29,7 +30,6 @@ jobs:
 
   edge-typecheck:
     runs-on: ubuntu-latest
-    continue-on-error: true # 3 known errors (bun-types drift) — fix, then remove this line
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -40,7 +40,6 @@ jobs:
 
   web:
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -211,7 +210,6 @@ jobs:
 
   go-quality:
     runs-on: ubuntu-latest
-    continue-on-error: true
     strategy:
       fail-fast: false
       matrix:

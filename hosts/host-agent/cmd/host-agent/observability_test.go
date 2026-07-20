@@ -18,11 +18,11 @@ import (
 // BeforeSend has run), so a test can assert on what survived the noise filter.
 type captureTransport struct{ events []*sentry.Event }
 
-func (t *captureTransport) Configure(_ sentry.ClientOptions)           {}
-func (t *captureTransport) SendEvent(e *sentry.Event)                  { t.events = append(t.events, e) }
-func (t *captureTransport) Flush(_ time.Duration) bool                 { return true }
-func (t *captureTransport) FlushWithContext(_ context.Context) bool    { return true }
-func (t *captureTransport) Close()                                     {}
+func (t *captureTransport) Configure(_ sentry.ClientOptions)        {}
+func (t *captureTransport) SendEvent(e *sentry.Event)               { t.events = append(t.events, e) }
+func (t *captureTransport) Flush(_ time.Duration) bool              { return true }
+func (t *captureTransport) FlushWithContext(_ context.Context) bool { return true }
+func (t *captureTransport) Close()                                  {}
 
 // initWithCapture wires the real client options we ship (BeforeSend filter,
 // tags) but swaps in the capturing transport. Returns the recorder.

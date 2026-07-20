@@ -23,8 +23,8 @@ package main
 // `InvalidStateTransition(Paused, Paused)`.
 
 import (
-	"encoding/base64"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -44,11 +44,17 @@ import (
 )
 
 func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clearSSHKeys bool) (any, error) {
-	vmsMu.Lock(); v, ok := vms[sandboxID]; vmsMu.Unlock()
-	if !ok { return nil, fmt.Errorf("sandbox %s not running on this host", sandboxID) }
+	vmsMu.Lock()
+	v, ok := vms[sandboxID]
+	vmsMu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("sandbox %s not running on this host", sandboxID)
+	}
 
 	snapDir := filepath.Join(dataRoot, "snapshots", sandboxID, snapshotID)
-	if err := os.MkdirAll(snapDir, 0755); err != nil { return nil, err }
+	if err := os.MkdirAll(snapDir, 0755); err != nil {
+		return nil, err
+	}
 
 	start := time.Now()
 	// 0. Optional pre-pause secret scrub. Runs in the guest before we pause so
@@ -57,9 +63,15 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 	//    inode if we did this after pause.
 	if clearTmp || clearSSHKeys || len(scrubEnv) > 0 {
 		body := map[string]any{"op": "prep_snapshot"}
-		if clearTmp { body["clear_tmp"] = true }
-		if clearSSHKeys { body["clear_ssh_keys"] = true }
-		if len(scrubEnv) > 0 { body["scrub_env"] = scrubEnv }
+		if clearTmp {
+			body["clear_tmp"] = true
+		}
+		if clearSSHKeys {
+			body["clear_ssh_keys"] = true
+		}
+		if len(scrubEnv) > 0 {
+			body["scrub_env"] = scrubEnv
+		}
 		_ = guestSendRaw(sandboxID, body, 5*time.Second)
 	}
 	// Flush guest page cache to the virtual disk so the rootfs copy below is
@@ -121,19 +133,26 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 			// 2m+ (measured). The signature keeps its original scope —
 			// memory/state/config — same trust model as before the disk was
 			// captured at all (and as the unsigned stop-snap path).
-			if filepath.Base(p) != "rootfs.ext4" { paths = append(paths, p) }
+			if filepath.Base(p) != "rootfs.ext4" {
+				paths = append(paths, p)
+			}
 		}
 		return nil
 	})
 	sort.Strings(paths)
 	for _, p := range paths {
 		f, err := os.Open(p)
-		if err != nil { return nil, fmt.Errorf("manifest hash open %s: %w", p, err) }
+		if err != nil {
+			return nil, fmt.Errorf("manifest hash open %s: %w", p, err)
+		}
 		// Domain-separate per-file: write the basename + 0-byte before the bytes
 		// so two files with identical content but different names hash differently.
 		hasher.Write([]byte(filepath.Base(p)))
 		hasher.Write([]byte{0})
-		if _, err := io.Copy(hasher, f); err != nil { f.Close(); return nil, fmt.Errorf("manifest hash read %s: %w", p, err) }
+		if _, err := io.Copy(hasher, f); err != nil {
+			f.Close()
+			return nil, fmt.Errorf("manifest hash read %s: %w", p, err)
+		}
 		f.Close()
 	}
 	manifestHash := hex.EncodeToString(hasher.Sum(nil))
@@ -151,15 +170,17 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 //   - --net/--vsock overrides ADD a NEW device on top of the restored one (causing 2 vsocks)
 //   - Best path: pass ONLY --kernel --restore --seccomp; let snapshot's config restore.
 //   - Pre-conditions before restore:
-//       1) The snapshot's disk path must exist (we re-create it under the same path)
-//       2) The TAP from the snapshot's net config must exist (we re-create with same name+MAC)
+//     1) The snapshot's disk path must exist (we re-create it under the same path)
+//     2) The TAP from the snapshot's net config must exist (we re-create with same name+MAC)
 //   - For SAME-sandbox restore, the snapshot's paths are exactly what we'd use anyway.
 //   - For clone (different sandbox id), this approach won't work — needs separate handling.
 func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, sourceSandboxID, kernelPath, rootfsPath string) (string, error) {
 	stopVM(sandboxID) // safe even if not running
 
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
-	if err := os.MkdirAll(jailDir, 0755); err != nil { return "", err }
+	if err := os.MkdirAll(jailDir, 0755); err != nil {
+		return "", err
+	}
 	apiSock := filepath.Join(jailDir, "api.sock")
 	// Stale unix sockets from a previously-killed CH would make the new CH
 	// fail with EADDRINUSE before it even gets to load the snapshot. Caught
@@ -170,7 +191,9 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 	_ = os.Remove(filepath.Join(jailDir, "vsock.sock"))
 
 	srcSandbox := sandboxID
-	if clone { srcSandbox = sourceSandboxID }
+	if clone {
+		srcSandbox = sourceSandboxID
+	}
 	snapDir := filepath.Join(dataRoot, "snapshots", srcSandbox, snapshotID)
 
 	// Snapshot-time DISK: snapshots taken since 2026-06-10 carry the rootfs
@@ -195,7 +218,9 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 	}
 	if snapMeta.DiskOnly {
 		ip, err := startVM(sandboxID, snapMeta.Cpu, snapMeta.RamMb, 0, 0, kernelPath, rootfsPath, vsockCid, nil)
-		if err != nil { return "", fmt.Errorf("disk-only snapshot boot: %w", err) }
+		if err != nil {
+			return "", fmt.Errorf("disk-only snapshot boot: %w", err)
+		}
 		log.Printf("[host-agent] sandbox %s restored DISK-ONLY from %s/%s (cold boot of snapshot disk, clone=%v ip=%s)",
 			sandboxID, srcSandbox, snapshotID, clone, ip)
 		return ip, nil
@@ -203,12 +228,20 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 
 	// Read the snapshot's config so we can re-create matching pre-conditions
 	cfgBytes, err := os.ReadFile(filepath.Join(snapDir, "config.json"))
-	if err != nil { return "", fmt.Errorf("read snapshot config: %w", err) }
+	if err != nil {
+		return "", fmt.Errorf("read snapshot config: %w", err)
+	}
 	var cfg struct {
-		Disks  []struct{ Path string `json:"path"` } `json:"disks"`
-		Net    []struct{ Tap, Mac string }           `json:"net"`
-		Cpus   struct{ BootVcpus int `json:"boot_vcpus"` } `json:"cpus"`
-		Memory struct{ Size int64 `json:"size"` }     `json:"memory"`
+		Disks []struct {
+			Path string `json:"path"`
+		} `json:"disks"`
+		Net  []struct{ Tap, Mac string } `json:"net"`
+		Cpus struct {
+			BootVcpus int `json:"boot_vcpus"`
+		} `json:"cpus"`
+		Memory struct {
+			Size int64 `json:"size"`
+		} `json:"memory"`
 	}
 	_ = json.Unmarshal(cfgBytes, &cfg)
 	// Cpu + RAM extracted from the snapshot config drive per-VM cgroup caps
@@ -225,10 +258,14 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 	var ipOct int
 	var oldMac string
 	if clone {
-		if len(cfg.Net) > 0 { oldMac = cfg.Net[0].Mac }
+		if len(cfg.Net) > 0 {
+			oldMac = cfg.Net[0].Mac
+		}
 		var newIP, newMac string
 		ipOct, newIP, newMac, err = allocIP()
-		if err != nil { return "", fmt.Errorf("clone allocIP: %w", err) }
+		if err != nil {
+			return "", fmt.Errorf("clone allocIP: %w", err)
+		}
 		tapName = fmt.Sprintf("pt-fork-%d", ipOct)
 		mac = newMac
 		ip = newIP
@@ -239,7 +276,8 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		// 1) reflink the parent rootfs (CoW — instant on XFS reflink=1)
 		cloneRootfs := filepath.Join(jailDir, "rootfs.ext4")
 		if out, err := exec.Command("cp", "--reflink=auto", rootfsPath, cloneRootfs).CombinedOutput(); err != nil {
-			teardownTAP(tapName); releaseIP(ipOct)
+			teardownTAP(tapName)
+			releaseIP(ipOct)
 			return "", fmt.Errorf("clone rootfs: %w: %s", err, out)
 		}
 		// 2) build a clone-specific snap dir with patched config.json. memory-ranges
@@ -247,22 +285,26 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		//    every clone of the same parent — same trick the warm pool uses.
 		cloneSnapDir := filepath.Join(jailDir, "snap")
 		if err := os.MkdirAll(cloneSnapDir, 0755); err != nil {
-			teardownTAP(tapName); releaseIP(ipOct)
+			teardownTAP(tapName)
+			releaseIP(ipOct)
 			return "", err
 		}
 		patched, err := patchSnapshotConfig(cfgBytes, oldMac, mac, tapName, cloneRootfs, filepath.Join(jailDir, "vsock.sock"), filepath.Join(jailDir, "virtiofs.sock"))
 		if err != nil {
-			teardownTAP(tapName); releaseIP(ipOct)
+			teardownTAP(tapName)
+			releaseIP(ipOct)
 			return "", fmt.Errorf("patch config: %w", err)
 		}
 		if err := os.WriteFile(filepath.Join(cloneSnapDir, "config.json"), patched, 0644); err != nil {
-			teardownTAP(tapName); releaseIP(ipOct)
+			teardownTAP(tapName)
+			releaseIP(ipOct)
 			return "", err
 		}
 		for _, f := range []string{"state.json", "memory-ranges"} {
 			_ = os.Remove(filepath.Join(cloneSnapDir, f))
 			if err := os.Symlink(filepath.Join(snapDir, f), filepath.Join(cloneSnapDir, f)); err != nil {
-				teardownTAP(tapName); releaseIP(ipOct)
+				teardownTAP(tapName)
+				releaseIP(ipOct)
 				return "", fmt.Errorf("symlink %s: %w", f, err)
 			}
 		}
@@ -281,7 +323,9 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		// snap dir, point CH at that, drop --kernel + --net.
 		if len(cfg.Disks) > 0 {
 			dst := cfg.Disks[0].Path
-			if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil { return "", err }
+			if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+				return "", err
+			}
 			if out, err := exec.Command("cp", "--reflink=auto", rootfsPath, dst).CombinedOutput(); err != nil {
 				return "", fmt.Errorf("clone rootfs to %s: %w: %s", dst, err, out)
 			}
@@ -319,18 +363,28 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		}
 		// Build a patched per-sandbox snap dir mirroring the clone-path layout.
 		patchSnapDir := filepath.Join(jailDir, "snap")
-		if err := os.MkdirAll(patchSnapDir, 0755); err != nil { cleanupNet(); return "", err }
+		if err := os.MkdirAll(patchSnapDir, 0755); err != nil {
+			cleanupNet()
+			return "", err
+		}
 		var diskDst string
-		if len(cfg.Disks) > 0 { diskDst = cfg.Disks[0].Path }
+		if len(cfg.Disks) > 0 {
+			diskDst = cfg.Disks[0].Path
+		}
 		patched, err := patchSnapshotConfig(cfgBytes, mac, mac, tapName, diskDst, filepath.Join(jailDir, "vsock.sock"), filepath.Join(jailDir, "virtiofs.sock"))
-		if err != nil { cleanupNet(); return "", fmt.Errorf("patch restore config: %w", err) }
+		if err != nil {
+			cleanupNet()
+			return "", fmt.Errorf("patch restore config: %w", err)
+		}
 		if err := os.WriteFile(filepath.Join(patchSnapDir, "config.json"), patched, 0644); err != nil {
-			cleanupNet(); return "", err
+			cleanupNet()
+			return "", err
 		}
 		for _, f := range []string{"state.json", "memory-ranges"} {
 			_ = os.Remove(filepath.Join(patchSnapDir, f))
 			if err := os.Symlink(filepath.Join(snapDir, f), filepath.Join(patchSnapDir, f)); err != nil {
-				cleanupNet(); return "", fmt.Errorf("symlink %s: %w", f, err)
+				cleanupNet()
+				return "", fmt.Errorf("symlink %s: %w", f, err)
 			}
 		}
 		snapDir = patchSnapDir
@@ -365,11 +419,15 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 	}
 	_ = vsockCid
 	cmd := launchCH(sandboxID, snapCpu, snapRamMb, args)
-	chLog := openLogShared(jailDir, "ch.log"); cmd.Stdout, cmd.Stderr = chLog, chLog
+	chLog := openLogShared(jailDir, "ch.log")
+	cmd.Stdout, cmd.Stderr = chLog, chLog
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		killVirtiofsd(vfsdCmd)
-		if tapName != "" { teardownTAP(tapName); releaseIP(ipOct) }
+		if tapName != "" {
+			teardownTAP(tapName)
+			releaseIP(ipOct)
+		}
 		return "", fmt.Errorf("ch restore start: %w", err)
 	}
 
@@ -384,7 +442,9 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 
 	// Wait for apiSock so we can talk to CH.
 	for i := 0; i < 200; i++ {
-		if _, err := os.Stat(apiSock); err == nil { break }
+		if _, err := os.Stat(apiSock); err == nil {
+			break
+		}
 		time.Sleep(2 * time.Millisecond)
 	}
 
@@ -397,7 +457,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 	if clone {
 		mu, release := snapTemplateLock("fork:" + srcSandbox)
 		mu.Lock()
-		defer release()  // unlock + reap the per-source map entry
+		defer release() // unlock + reap the per-source map entry
 	}
 
 	// CH 51 restore comes up Paused. Resume explicitly.
@@ -417,7 +477,9 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 			rcfgErr = guestSendRaw(sandboxID, map[string]any{
 				"op": "reconfigure_net", "ip": ip, "mask": 16, "gateway": "10.42.0.1",
 			}, 1*time.Second)
-			if rcfgErr == nil { break }
+			if rcfgErr == nil {
+				break
+			}
 			time.Sleep(50 * time.Millisecond)
 		}
 		if rcfgErr != nil {
@@ -462,8 +524,9 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 // slow-leak the map.
 //
 // Pattern:
-//   mu, release := snapTemplateLock(name)
-//   mu.Lock(); defer release()
+//
+//	mu, release := snapTemplateLock(name)
+//	mu.Lock(); defer release()
 //
 // release() unlocks AND decrements refcount; when refcount reaches 0 the
 // entry is deleted from the map. Per-template names (warm-base-256 etc.)
@@ -476,20 +539,26 @@ type lockEntry struct {
 	mu  sync.Mutex
 	ref int
 }
+
 var snapshotTemplateMu sync.Mutex
 var snapshotTemplateLocks = map[string]*lockEntry{}
 
 func snapTemplateLock(name string) (*sync.Mutex, func()) {
 	snapshotTemplateMu.Lock()
 	e, ok := snapshotTemplateLocks[name]
-	if !ok { e = &lockEntry{}; snapshotTemplateLocks[name] = e }
+	if !ok {
+		e = &lockEntry{}
+		snapshotTemplateLocks[name] = e
+	}
 	e.ref++
 	snapshotTemplateMu.Unlock()
 	return &e.mu, func() {
 		e.mu.Unlock()
 		snapshotTemplateMu.Lock()
 		e.ref--
-		if e.ref <= 0 { delete(snapshotTemplateLocks, name) }
+		if e.ref <= 0 {
+			delete(snapshotTemplateLocks, name)
+		}
 		snapshotTemplateMu.Unlock()
 	}
 }
@@ -508,12 +577,20 @@ type snapshotMeta struct {
 // the template dir as rootfs-template.ext4 (so reflink-clones can survive after
 // the source sandbox is deleted). Source VM is killed afterwards.
 func snapshotTemplate(sandboxID, templateName string) (any, error) {
-	vmsMu.Lock(); v, ok := vms[sandboxID]; vmsMu.Unlock()
-	if !ok { return nil, fmt.Errorf("sandbox %s not running on this host", sandboxID) }
+	vmsMu.Lock()
+	v, ok := vms[sandboxID]
+	vmsMu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("sandbox %s not running on this host", sandboxID)
+	}
 
 	snapDir := filepath.Join(dataRoot, "snapshot-templates", templateName)
-	if err := os.RemoveAll(snapDir); err != nil { return nil, err }
-	if err := os.MkdirAll(snapDir, 0755); err != nil { return nil, err }
+	if err := os.RemoveAll(snapDir); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(snapDir, 0755); err != nil {
+		return nil, err
+	}
 
 	// Pre-snapshot prep inside the guest: sync, drop_caches, zero-touch+madv free RAM.
 	// Drops the unique-per-clone byte count after restore because zeroed pages
@@ -556,7 +633,9 @@ func snapshotTemplate(sandboxID, templateName string) (any, error) {
 	totalMs := time.Since(start).Milliseconds()
 	var size int64
 	filepath.Walk(snapDir, func(_ string, info os.FileInfo, err error) error {
-		if err == nil && !info.IsDir() { size += info.Size() }
+		if err == nil && !info.IsDir() {
+			size += info.Size()
+		}
 		return nil
 	})
 	log.Printf("[host-agent] snapshot-template %s built in %dms (snap=%dms size=%dMB guestIp=%s)",
@@ -631,18 +710,28 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	tStart := time.Now()
 	snapDir := filepath.Join(dataRoot, "snapshot-templates", templateName)
 	metaBytes, err := os.ReadFile(filepath.Join(snapDir, "meta.json"))
-	if err != nil { return "", fmt.Errorf("snapshot-template %s missing meta: %w", templateName, err) }
+	if err != nil {
+		return "", fmt.Errorf("snapshot-template %s missing meta: %w", templateName, err)
+	}
 	var meta snapshotMeta
-	if err := json.Unmarshal(metaBytes, &meta); err != nil { return "", fmt.Errorf("snap meta: %w", err) }
+	if err := json.Unmarshal(metaBytes, &meta); err != nil {
+		return "", fmt.Errorf("snap meta: %w", err)
+	}
 	cfgBytes, err := os.ReadFile(filepath.Join(snapDir, "config.json"))
-	if err != nil { return "", fmt.Errorf("read snap config: %w", err) }
+	if err != nil {
+		return "", fmt.Errorf("read snap config: %w", err)
+	}
 
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
-	if err := os.MkdirAll(jailDir, 0755); err != nil { return "", err }
+	if err := os.MkdirAll(jailDir, 0755); err != nil {
+		return "", err
+	}
 	apiSock := filepath.Join(jailDir, "api.sock")
 	cloneRootfs := filepath.Join(jailDir, "rootfs.ext4")
 	cloneSnapDir := filepath.Join(jailDir, "snap")
-	if err := os.MkdirAll(cloneSnapDir, 0755); err != nil { return "", err }
+	if err := os.MkdirAll(cloneSnapDir, 0755); err != nil {
+		return "", err
+	}
 
 	// reflink the template rootfs (CoW — instant on XFS reflink=1)
 	if out, err := exec.Command("cp", "--reflink=auto",
@@ -650,16 +739,18 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 		return "", fmt.Errorf("reflink rootfs: %w: %s", err, out)
 	}
 
-
 	// Allocate fresh IP/TAP/MAC for this clone.
 	ipOct, newIP, newMac, err := allocIP()
-	if err != nil { return "", err }
+	if err != nil {
+		return "", err
+	}
 	tapName := fmt.Sprintf("pt-clo-%d", ipOct)
 	// Detached (not bridged) until reconfigure_net moves the guest off the baked
 	// IP — lets concurrent clones of the same template run in parallel without
 	// the baked-IP L2 collision that used to force per-template serialization.
 	if err := setupTAPDetached(tapName, newMac); err != nil {
-		releaseIP(ipOct); return "", fmt.Errorf("setupTAP: %w", err)
+		releaseIP(ipOct)
+		return "", fmt.Errorf("setupTAP: %w", err)
 	}
 
 	// Pool snapshots are built with skipVirtiofs=true (CH cannot snapshot/
@@ -667,15 +758,23 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	// no fs device; we skip startVirtiofsd entirely. patchSnapshotConfig is
 	// resilient to a missing fs entry — it leaves it absent.
 	patched, err := patchSnapshotConfig(cfgBytes, meta.GuestMac, newMac, tapName, cloneRootfs, filepath.Join(jailDir, "vsock.sock"), "")
-	if err != nil { teardownTAP(tapName); releaseIP(ipOct); return "", err }
+	if err != nil {
+		teardownTAP(tapName)
+		releaseIP(ipOct)
+		return "", err
+	}
 	if err := os.WriteFile(filepath.Join(cloneSnapDir, "config.json"), patched, 0644); err != nil {
-		teardownTAP(tapName); releaseIP(ipOct); return "", err
+		teardownTAP(tapName)
+		releaseIP(ipOct)
+		return "", err
 	}
 	// Symlink the heavy shared files — memory-ranges is what gives us page-sharing across clones.
 	for _, f := range []string{"state.json", "memory-ranges"} {
 		_ = os.Remove(filepath.Join(cloneSnapDir, f))
 		if err := os.Symlink(filepath.Join(snapDir, f), filepath.Join(cloneSnapDir, f)); err != nil {
-			teardownTAP(tapName); releaseIP(ipOct); return "", fmt.Errorf("symlink %s: %w", f, err)
+			teardownTAP(tapName)
+			releaseIP(ipOct)
+			return "", fmt.Errorf("symlink %s: %w", f, err)
 		}
 	}
 
@@ -700,10 +799,13 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 		"--seccomp", "true",
 	}
 	cmd := launchCH(sandboxID, cpu, ramMb, args)
-	chLog := openLogShared(jailDir, "ch.log"); cmd.Stdout, cmd.Stderr = chLog, chLog
+	chLog := openLogShared(jailDir, "ch.log")
+	cmd.Stdout, cmd.Stderr = chLog, chLog
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
-		teardownTAP(tapName); releaseIP(ipOct); return "", fmt.Errorf("ch restore start: %w", err)
+		teardownTAP(tapName)
+		releaseIP(ipOct)
+		return "", fmt.Errorf("ch restore start: %w", err)
 	}
 	// Track in vms[] IMMEDIATELY so sweepOrphanCH (60s ticker) doesn't kill us
 	// during the api.sock-wait + template-mutex + resume window below (can be
@@ -721,7 +823,9 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 
 	// Wait for api.sock to exist (CH writes it once it's ready).
 	for i := 0; i < 200; i++ {
-		if _, err := os.Stat(apiSock); err == nil { break }
+		if _, err := os.Stat(apiSock); err == nil {
+			break
+		}
 		time.Sleep(2 * time.Millisecond)
 	}
 
@@ -757,7 +861,8 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	}
 	conn, err := dialGuestForSandbox(sandboxID, guestPort, postRestoreTimeout)
 	if err != nil {
-		stopVM(sandboxID); return "", fmt.Errorf("guest unreachable post-restore: %w", err)
+		stopVM(sandboxID)
+		return "", fmt.Errorf("guest unreachable post-restore: %w", err)
 	}
 	conn.Close()
 	tReady := time.Now()
@@ -771,7 +876,8 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	// runs in a goroutine on the guest side AFTER the reply is sent).
 	cfg := map[string]any{"op": "reconfigure_net", "ip": newIP, "mask": netmaskBits, "gateway": hostGwIP, "iface": "eth0", "mac": newMac}
 	if err := guestSendRaw(sandboxID, cfg, 2*time.Second); err != nil {
-		stopVM(sandboxID); return "", fmt.Errorf("reconfigure_net: %w", err)
+		stopVM(sandboxID)
+		return "", fmt.Errorf("reconfigure_net: %w", err)
 	}
 	tReconf := time.Now()
 
@@ -781,7 +887,8 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	// verifyGuestOnIP below forces ARP resolution of newIP (the guest's gratuitous
 	// ARP from reconfigure_net fired while detached, so the host re-resolves here).
 	if err := attachTAPBridge(tapName); err != nil {
-		stopVM(sandboxID); return "", fmt.Errorf("attach tap to bridge: %w", err)
+		stopVM(sandboxID)
+		return "", fmt.Errorf("attach tap to bridge: %w", err)
 	}
 
 	// Update the in-memory IP to the new one. Routing-wise, the guest still answers on the old
@@ -848,21 +955,27 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 // per-jail daemon instead of the builder's stale path (the snapshot bakes in absolute paths).
 func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVsockSock string, newVfsdSock ...string) ([]byte, error) {
 	var c map[string]any
-	if err := json.Unmarshal(cfg, &c); err != nil { return nil, fmt.Errorf("config json: %w", err) }
+	if err := json.Unmarshal(cfg, &c); err != nil {
+		return nil, fmt.Errorf("config json: %w", err)
+	}
 	if mem, ok := c["memory"].(map[string]any); ok {
 		mem["mergeable"] = false
 	}
 	if nets, ok := c["net"].([]any); ok {
 		for _, n := range nets {
 			nm, _ := n.(map[string]any)
-			if nm == nil { continue }
+			if nm == nil {
+				continue
+			}
 			nm["tap"] = newTap
 			nm["mac"] = newMac
 			delete(nm, "host_mac")
 		}
 	}
 	if disks, ok := c["disks"].([]any); ok && len(disks) > 0 {
-		if d, ok := disks[0].(map[string]any); ok { d["path"] = newDiskPath }
+		if d, ok := disks[0].(map[string]any); ok {
+			d["path"] = newDiskPath
+		}
 	}
 	// Vsock device must point at this clone's socket (snapshot has the source
 	// sandbox's path embedded; if we don't override it, the restored VM tries
@@ -931,7 +1044,9 @@ func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVso
 		}
 	}
 	out, err := json.Marshal(c)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
@@ -1176,7 +1291,9 @@ func warmOneSnapshot(snapDir string) {
 	var bytesRead int64
 	for _, name := range []string{"memory-ranges", "state.json"} {
 		f, err := os.Open(filepath.Join(snapDir, name))
-		if err != nil { continue }
+		if err != nil {
+			continue
+		}
 		n, _ := io.Copy(io.Discard, f)
 		bytesRead += n
 		f.Close()
@@ -1191,7 +1308,9 @@ func warmOneSnapshot(snapDir string) {
 // would otherwise pay the cold-read penalty.
 func warmSnapshotPageCache() {
 	dirs, err := os.ReadDir(filepath.Join(dataRoot, "snapshot-templates"))
-	if err != nil { return }
+	if err != nil {
+		return
+	}
 	for _, d := range dirs {
 		if d.IsDir() {
 			warmOneSnapshot(filepath.Join(dataRoot, "snapshot-templates", d.Name()))
@@ -1203,23 +1322,37 @@ func warmSnapshotPageCache() {
 // CH unix socket), writes one length-prefixed JSON request, reads the reply.
 func guestSendRaw(sandboxID string, payload map[string]any, timeout time.Duration) error {
 	conn, err := dialGuestForSandbox(sandboxID, guestPort, timeout)
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	defer conn.Close()
 	body, _ := json.Marshal(payload)
 	hdr := make([]byte, 4)
 	binary.BigEndian.PutUint32(hdr, uint32(len(body)))
 	conn.SetWriteDeadline(time.Now().Add(timeout))
-	if _, err := conn.Write(hdr); err != nil { return err }
-	if _, err := conn.Write(body); err != nil { return err }
+	if _, err := conn.Write(hdr); err != nil {
+		return err
+	}
+	if _, err := conn.Write(body); err != nil {
+		return err
+	}
 	conn.SetReadDeadline(time.Now().Add(timeout))
 	rh := make([]byte, 4)
-	if _, err := io.ReadFull(conn, rh); err != nil { return err }
+	if _, err := io.ReadFull(conn, rh); err != nil {
+		return err
+	}
 	n := binary.BigEndian.Uint32(rh)
-	if n > 1<<20 { return fmt.Errorf("oversized reply %d", n) }
+	if n > 1<<20 {
+		return fmt.Errorf("oversized reply %d", n)
+	}
 	rb := make([]byte, n)
-	if _, err := io.ReadFull(conn, rb); err != nil { return err }
+	if _, err := io.ReadFull(conn, rb); err != nil {
+		return err
+	}
 	var r map[string]any
-	if err := json.Unmarshal(rb, &r); err != nil { return err }
+	if err := json.Unmarshal(rb, &r); err != nil {
+		return err
+	}
 	if ok, _ := r["ok"].(bool); !ok {
 		errStr, _ := r["error"].(string)
 		return fmt.Errorf("guest err: %s", errStr)

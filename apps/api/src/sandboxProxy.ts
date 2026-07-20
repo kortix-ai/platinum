@@ -553,7 +553,7 @@ export async function proxySandboxRequest(req: Request): Promise<Response> {
         if (chunkExpectSize) {
           const nl = indexOfCRLF(chunkBuf);
           if (nl < 0) return;          // need more bytes
-          const line = new TextDecoder('latin1').decode(chunkBuf.subarray(0, nl));
+          const line = Buffer.from(chunkBuf.subarray(0, nl)).toString('latin1');
           // Drop chunk-extensions after `;`.
           const sizeHex = line.split(';')[0].trim();
           chunkRemaining = parseInt(sizeHex, 16);
@@ -591,7 +591,7 @@ export async function proxySandboxRequest(req: Request): Promise<Response> {
       const headBytes = raw.subarray(0, headerEnd);
       const rest = raw.subarray(headerEnd + 4);
 
-      const headText = new TextDecoder('latin1').decode(headBytes);
+      const headText = Buffer.from(headBytes).toString('latin1');
       const lines = headText.split('\r\n');
       const status = parseInt((lines[0].split(' ')[1] ?? '502').trim()) || 502;
       const respHeaders = new Headers();

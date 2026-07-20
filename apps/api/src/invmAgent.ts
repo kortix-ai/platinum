@@ -406,7 +406,7 @@ async function openSession(sandboxId: string, timeoutMs: number): Promise<Sessio
     }
   };
 
-  sock.on("data", (data) => { chunks.push(data); total += data.length; tryFulfill(); });
+  sock.on("data", (data: Buffer) => { chunks.push(data); total += data.length; tryFulfill(); });
   sock.on("error", (e) => { endErr = e; tryFulfill(); });
   sock.on("end",   () => { endErr = endErr || new Error("connection closed"); tryFulfill(); });
   sock.on("close", () => { endErr = endErr || new Error("connection closed"); tryFulfill(); });

@@ -1457,7 +1457,7 @@ const server = Bun.serve({
       if (!auth) return new Response('unauthorized', { status: 401 });
       // Sandbox ownership check — org callers can only terminal into their own
       // sandboxes. Admin bypasses (sees every org).
-      const ok = srv.upgrade(req, { data: { sandboxId, authRole: auth.role, authOrgId: auth.orgId } });
+      const ok = srv.upgrade(req, { data: { sandboxId, authRole: auth.role, authOrgId: auth.orgId } as any });
       return ok ? (undefined as any) : new Response('upgrade failed', { status: 500 });
     }
     return app.fetch(reqWithPeer, srv);
@@ -1540,7 +1540,7 @@ const server = Bun.serve({
                   (ws.data as any) = st;
                   // Forward leftover bytes from the same TCP segment through
                   // the ack-strip path below.
-                  if (end < buf.length) data = buf.subarray(end);
+                  if (end < buf.length) data = Buffer.from(buf.subarray(end));
                   else return;
                 }
                 // The in-VM agent emits ONE length-prefixed JSON frame as

@@ -105,7 +105,7 @@ type Materializer struct {
 
 	// Singleflight: per-templateID in-flight materialize. The second
 	// caller blocks on the first's WaitGroup and reads the shared error.
-	mu      sync.Mutex
+	mu       sync.Mutex
 	inflight map[string]*materializeJob
 }
 
@@ -379,9 +379,9 @@ func (m *Materializer) doMaterialize(ctx context.Context, templateID, manifestS3
 func chunkKeyPrefixFromManifest(manifestKey string) string {
 	// Expect ".../templates/<id>/manifest.json" — strip the last 3
 	// components and we have the prefix (possibly empty).
-	d1 := path.Dir(manifestKey)            // .../templates/<id>
-	d2 := path.Dir(d1)                     // .../templates
-	d3 := path.Dir(d2)                     // .../<prefix> or "."
+	d1 := path.Dir(manifestKey) // .../templates/<id>
+	d2 := path.Dir(d1)          // .../templates
+	d3 := path.Dir(d2)          // .../<prefix> or "."
 	if d3 == "." || d3 == "/" {
 		return ""
 	}

@@ -59,10 +59,10 @@ var (
 	// on host-self routes. Freezing hostKey to the boot token here (the old code)
 	// left every poll authenticating as the consumed bootstrap / shared token →
 	// 403 "host credential not authorized for this host id".
-	hostKey    = envOr("PT_HOST_KEY", "")
-	hostID     = envOr("HOST_ID", "")
-	region     = envOr("REGION", "fr-par")
-	zone       = envOr("ZONE", "fr-par-2")
+	hostKey = envOr("PT_HOST_KEY", "")
+	hostID  = envOr("HOST_ID", "")
+	region  = envOr("REGION", "fr-par")
+	zone    = envOr("ZONE", "fr-par-2")
 	// Snapshot-compatibility family. Computed once from /proc/cpuinfo +
 	// region (see family.go); never changes within a host-agent process
 	// lifetime. The empty-string default means "host predates this
@@ -79,7 +79,7 @@ var (
 	// vSwitch / VPC interface), the CP prefers it for the :18048 control-plane RPC
 	// path — lower latency, no public egress, isolated. Empty = CP uses publicIP,
 	// so non-PN hosts are unchanged.
-	internalIP   = envOr("PT_INTERNAL_IP", "")
+	internalIP = envOr("PT_INTERNAL_IP", "")
 	dataRoot   = envOr("DATA_ROOT", "/var/platinum/data")
 	hostIDFile = envOr("HOST_ID_FILE", "/var/lib/platinum/host-id")
 	// Long-lived host api key persisted across restarts. Written the first
@@ -143,12 +143,12 @@ type vmEntry struct {
 	// hot-plugged once it's ready (false for warm-pool skipVirtiofs spawns). Read
 	// by the create/resize caller to decide whether to call attachShareHotplug.
 	wantShare bool
-	jailDir      string
-	apiSock      string
-	vsockCid     uint32
-	tapName      string
-	ip           string // 10.42.0.X
-	mac          string
+	jailDir   string
+	apiSock   string
+	vsockCid  uint32
+	tapName   string
+	ip        string // 10.42.0.X
+	mac       string
 	// cpu + ramMb track the resource spec so we can recreate the per-VM
 	// cgroup scope on stop/start cycles (loadAndResume). 0 when launched
 	// by older code paths that didn't carry the spec through.
@@ -2948,7 +2948,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		// by the boot-watchdog below) and a rare recoverable panic self-heals.
 		// Behaviour-only — does NOT change MMIO/PCI layout, so the snapshot-restore
 		// determinism guaranteed by max_phys_bits/clocksource is untouched.
-		"--cmdline", "console=ttyS0 root=/dev/vda rw " + guestPanicArg() + " clocksource=kvm-clock init=/sbin/pt-init " + netCmdline + volCmdline,
+		"--cmdline", "console=ttyS0 root=/dev/vda rw "+guestPanicArg()+" clocksource=kvm-clock init=/sbin/pt-init "+netCmdline+volCmdline,
 		// max_phys_bits=39: pin the guest physical-address width to a fleet-wide
 		// floor so the PCI/MMIO layout is IDENTICAL on every host and a snapshot
 		// restores anywhere. Hosts differ (E5-2620v3=46, EPYC 7232P=43,
@@ -3061,7 +3061,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	epoch := bootEpochCounter.Add(1)
 	vmsMu.Lock()
 	vms[sandboxID] = &vmEntry{
-		cmd: cmd, // virtiofsdCmd is nil until attachShareHotplug wires it
+		cmd:     cmd, // virtiofsdCmd is nil until attachShareHotplug wires it
 		jailDir: jailDir, apiSock: apiSock,
 		vsockCid: vsockCid, tapName: tapName, ip: ip, mac: mac,
 		cpu: cpu, ramMb: ramMb, epoch: epoch,
@@ -3568,7 +3568,9 @@ func guestReadyTimeout() time.Duration {
 func guestPanicArg() string { return bootwatch.PanicArg(os.Getenv("PT_GUEST_PANIC")) }
 
 // A kernel that can't exec PID 1 panics with e.g.
-//   Kernel panic - not syncing: Requested init /sbin/pt-init failed (error -2).
+//
+//	Kernel panic - not syncing: Requested init /sbin/pt-init failed (error -2).
+//
 // error -2 = ENOENT: the init named in our boot cmdline is missing from the
 // rootfs (or its dynamic loader is) — the exact signature of the dnah→pt init
 // rename shipping a stale template. Without this, that panic masquerades as the

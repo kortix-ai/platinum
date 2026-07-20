@@ -14,23 +14,23 @@ func TestGuestPathRejectsInjection(t *testing.T) {
 	// Each of these would, under the old `HasPrefix("/")` check, reach
 	// debugfsReplaceScript and inject debugfs commands that run as root.
 	reject := []string{
-		"/usr/local/bin/legit\nwrite /etc/shadow /loot",      // newline → injected `write`
-		"/usr/local/bin/legit\ndump /loot /tmp/pwned",        // newline → injected `dump`
-		"/x\nrdump / /tmp/pwned",                             // newline → injected `rdump`
-		"/x\twrite /etc/shadow /loot",                        // tab
-		"/x write /etc/shadow /loot",                         // space splits into extra args
-		"/x\rwrite /etc/shadow /loot",                        // carriage return
-		"/a/../../etc/shadow",                                // parent traversal
-		"/../etc/shadow",                                     // leading traversal
-		"/x;reboot",                                          // shell-ish metachar (also not in class)
-		"/x`id`",                                             // backtick
-		"/x$(id)",                                            // command substitution chars
-		"/x*",                                                // glob
-		"/x\x00y",                                            // NUL
-		"relative/path",                                      // not absolute
-		"",                                                   // empty
-		"/",                                                  // root only — no segment
-		"/légit",                                             // non-ASCII (out of allowlist)
+		"/usr/local/bin/legit\nwrite /etc/shadow /loot", // newline → injected `write`
+		"/usr/local/bin/legit\ndump /loot /tmp/pwned",   // newline → injected `dump`
+		"/x\nrdump / /tmp/pwned",                        // newline → injected `rdump`
+		"/x\twrite /etc/shadow /loot",                   // tab
+		"/x write /etc/shadow /loot",                    // space splits into extra args
+		"/x\rwrite /etc/shadow /loot",                   // carriage return
+		"/a/../../etc/shadow",                           // parent traversal
+		"/../etc/shadow",                                // leading traversal
+		"/x;reboot",                                     // shell-ish metachar (also not in class)
+		"/x`id`",                                        // backtick
+		"/x$(id)",                                       // command substitution chars
+		"/x*",                                           // glob
+		"/x\x00y",                                       // NUL
+		"relative/path",                                 // not absolute
+		"",                                              // empty
+		"/",                                             // root only — no segment
+		"/légit",                                        // non-ASCII (out of allowlist)
 	}
 	for _, p := range reject {
 		if guestPathAllowed(p) {

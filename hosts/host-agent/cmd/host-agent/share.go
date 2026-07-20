@@ -49,19 +49,29 @@ import (
 // Atomic via tmp + rename. Idempotent.
 func rewriteSnapConfigForRestore(cfgPath string) error {
 	b, err := os.ReadFile(cfgPath)
-	if err != nil { return fmt.Errorf("read: %w", err) }
+	if err != nil {
+		return fmt.Errorf("read: %w", err)
+	}
 	var c map[string]any
-	if err := json.Unmarshal(b, &c); err != nil { return fmt.Errorf("parse: %w", err) }
-	if mem, ok := c["memory"].(map[string]any); ok { mem["mergeable"] = false }
+	if err := json.Unmarshal(b, &c); err != nil {
+		return fmt.Errorf("parse: %w", err)
+	}
+	if mem, ok := c["memory"].(map[string]any); ok {
+		mem["mergeable"] = false
+	}
 	// Drop the virtio-fs device so CH's restore never touches vhost-user-fs.
 	// CH tolerates fs=null on restore (it's just a device the guest had a driver
 	// for; the guest's virtio-fs PCI probe finds the device gone and the mount
 	// is re-established by the post-ready hot-plug).
 	delete(c, "fs")
 	out, err := json.Marshal(c)
-	if err != nil { return fmt.Errorf("encode: %w", err) }
+	if err != nil {
+		return fmt.Errorf("encode: %w", err)
+	}
 	tmp := cfgPath + ".new"
-	if err := os.WriteFile(tmp, out, 0o600); err != nil { return fmt.Errorf("write tmp: %w", err) }
+	if err := os.WriteFile(tmp, out, 0o600); err != nil {
+		return fmt.Errorf("write tmp: %w", err)
+	}
 	return os.Rename(tmp, cfgPath)
 }
 
@@ -74,25 +84,39 @@ func rewriteSnapConfigForRestore(cfgPath string) error {
 // Atomic via tmp + rename. Idempotent. No-op fields are skipped silently.
 func rewriteSnapFsSocket(cfgPath, newSock string) error {
 	b, err := os.ReadFile(cfgPath)
-	if err != nil { return fmt.Errorf("read: %w", err) }
+	if err != nil {
+		return fmt.Errorf("read: %w", err)
+	}
 	var c map[string]any
-	if err := json.Unmarshal(b, &c); err != nil { return fmt.Errorf("parse: %w", err) }
-	if mem, ok := c["memory"].(map[string]any); ok { mem["mergeable"] = false }
+	if err := json.Unmarshal(b, &c); err != nil {
+		return fmt.Errorf("parse: %w", err)
+	}
+	if mem, ok := c["memory"].(map[string]any); ok {
+		mem["mergeable"] = false
+	}
 	if fsList, ok := c["fs"].([]any); ok {
 		for _, e := range fsList {
-			if m, ok := e.(map[string]any); ok { m["socket"] = newSock }
+			if m, ok := e.(map[string]any); ok {
+				m["socket"] = newSock
+			}
 		}
 	}
 	out, err := json.Marshal(c)
-	if err != nil { return fmt.Errorf("encode: %w", err) }
+	if err != nil {
+		return fmt.Errorf("encode: %w", err)
+	}
 	tmp := cfgPath + ".new"
-	if err := os.WriteFile(tmp, out, 0o600); err != nil { return fmt.Errorf("write tmp: %w", err) }
+	if err := os.WriteFile(tmp, out, 0o600); err != nil {
+		return fmt.Errorf("write tmp: %w", err)
+	}
 	return os.Rename(tmp, cfgPath)
 }
 
 func startVirtiofsd(sandboxID, jailDir string, cpu, ramMb int) (*exec.Cmd, string, error) {
 	shareDir := filepath.Join(jailDir, "share")
-	if err := os.MkdirAll(shareDir, 0o775); err != nil { return nil, "", err }
+	if err := os.MkdirAll(shareDir, 0o775); err != nil {
+		return nil, "", err
+	}
 	// Per-restart unique socket path. Avoids a vhost-user Listener::Drop race
 	// in CH v52 + virtiofsd 1.x: when v52 tears down the vhost-user channel
 	// during snapshot, the old daemon's async Drop runs `fs::remove_file()`
@@ -427,7 +451,9 @@ func superviseVirtiofsd(sandboxID, jailDir, shareDir, sockPath string, cpu, ramM
 // process group first (covers any helper threads), wait up to 500 ms,
 // SIGKILL if still alive. Idempotent + no-op on nil.
 func killVirtiofsd(cmd *exec.Cmd) {
-	if cmd == nil || cmd.Process == nil { return }
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
 	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
 	done := make(chan struct{})
 	go func() { _, _ = cmd.Process.Wait(); close(done) }()

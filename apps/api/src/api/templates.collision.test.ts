@@ -41,7 +41,7 @@ mock.module('../hostCommandPolicy', () => ({
 const { templatesRoute } = await import('./templates');
 
 let currentAuth: any;
-const app = new Hono();
+const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => { c.set('auth', currentAuth); await next(); });
 app.route('/', templatesRoute);
 

@@ -54,7 +54,7 @@ mock.module('../userSpendLimits', () => ({
 const { billingRoute } = await import('./billing');
 
 let currentAuth: any;
-const app = new Hono();
+const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => { c.set('auth', currentAuth); await next(); });
 app.onError((err: any, c: any) => {
   if (err?.name === 'ZodError') return c.json({ error: 'invalid request body', code: 'bad_request', issues: err.issues ?? null }, 400);
@@ -95,7 +95,7 @@ test('owner GET /user-limits returns members + org cap', async () => {
   dbRows = [{ user_id: 'u_member', role: 'member', name: 'Mem', email: 'mem@x.io' }];
   const r = await get('/user-limits');
   expect(r.status).toBe(200);
-  const body = await r.json();
+  const body = await r.json() as any;
   expect(body.org_limit_usd).toBe(500);
   expect(body.members[0].user_id).toBe('u_member');
   expect(body.members[0].period_spend_usd).toBeCloseTo(12.34, 2);
@@ -120,7 +120,7 @@ test('owner PUT that over-allocates the org cap is rejected (400)', async () => 
   const before = setUserLimitCalls.length;
   const r = await put('/user-limits/u_member', { limit_usd: 200 }); // 400 + 200 = 600 > 500 ✗
   expect(r.status).toBe(400);
-  expect((await r.json()).error).toContain('exceeds org cap');
+  expect(((await r.json()) as any).error).toContain('exceeds org cap');
   expect(setUserLimitCalls.length).toBe(before); // nothing written
 });
 
@@ -149,7 +149,7 @@ test('owner PUT a cap on an OWNER is rejected (400)', async () => {
   const before = setUserLimitCalls.length;
   const r = await put('/user-limits/u_owner2', { limit_usd: 10 });
   expect(r.status).toBe(400);
-  expect((await r.json()).error).toContain('owners cannot be capped');
+  expect(((await r.json()) as any).error).toContain('owners cannot be capped');
   expect(setUserLimitCalls.length).toBe(before);
 });
 
@@ -173,7 +173,7 @@ test('PUT /limits below Σ(member caps) is rejected (400)', async () => {
   allCapsMicros = 300_000_000;      // $300 allocated across members
   const r = await put('/limits', { usage_limit_usd: 1 }); // $1 < $300 ✗
   expect(r.status).toBe(400);
-  expect((await r.json()).error).toContain('below allocated');
+  expect(((await r.json()) as any).error).toContain('below allocated');
 });
 
 test('PUT /limits at/above Σ(member caps) succeeds', async () => {
@@ -187,7 +187,7 @@ test('GET /limits includes my_limit_usd + my_period_spend_usd', async () => {
   as({ orgId: ORG, userId: 'u_capped', role: 'org', orgRole: 'member' });
   const r = await get('/limits');
   expect(r.status).toBe(200);
-  const body = await r.json();
+  const body = await r.json() as any;
   expect(body.my_limit_usd).toBe(50);          // u_capped has a $50 cap
   expect(body.my_period_spend_usd).toBeCloseTo(12.34, 2);
 });
