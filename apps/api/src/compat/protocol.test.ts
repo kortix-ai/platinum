@@ -44,6 +44,69 @@ describe('sandbox access token', () => {
     expect(verifyEnvdAccessToken('forged.signature', 'abc123')).toBeNull();
     process.env.PT_COMPAT_TOKEN_SECRET = 'test-compat-secret';
   });
+
+  // Decode the base64url payload half of `<payload>.<sig>` back to JSON.
+  const decodePayload = (token: string) =>
+    JSON.parse(Buffer.from(token.slice(0, token.lastIndexOf('.')), 'base64url').toString('utf8'));
+
+  it('defaults the TTL to ~15 minutes', () => {
+    process.env.PT_COMPAT_TOKEN_SECRET = 'test-compat-secret';
+    delete process.env.PT_COMPAT_TOKEN_TTL_MS;
+    const before = Date.now();
+    const token = mintEnvdAccessToken(auth, 'abc123');
+    const after = Date.now();
+    const { expiresAt } = decodePayload(token);
+    expect(expiresAt).toBeGreaterThanOrEqual(before + 15 * 60 * 1000);
+    expect(expiresAt).toBeLessThanOrEqual(after + 15 * 60 * 1000);
+  });
+
+  it('honours the PT_COMPAT_TOKEN_TTL_MS override', () => {
+    process.env.PT_COMPAT_TOKEN_SECRET = 'test-compat-secret';
+    process.env.PT_COMPAT_TOKEN_TTL_MS = '60000';
+    const before = Date.now();
+    const token = mintEnvdAccessToken(auth, 'abc123');
+    const after = Date.now();
+    const { expiresAt } = decodePayload(token);
+    expect(expiresAt).toBeGreaterThanOrEqual(before + 60_000);
+    expect(expiresAt).toBeLessThanOrEqual(after + 60_000);
+    delete process.env.PT_COMPAT_TOKEN_TTL_MS;
+  });
+
+  it('is signed by PT_COMPAT_TOKEN_SECRET ONLY — EDGE_HMAC_SECRET/ADMIN_TOKEN do not unlock it', () => {
+    delete process.env.PT_COMPAT_TOKEN_SECRET;
+    process.env.EDGE_HMAC_SECRET = 'some-edge-hmac-secret';
+    process.env.ADMIN_TOKEN = 'some-admin-token';
+    // With PT_COMPAT_TOKEN_SECRET unset the compat secret is the default, so the
+    // channel fails closed even though EDGE_HMAC_SECRET / ADMIN_TOKEN are set —
+    // those fallbacks were removed.
+    expect(() => mintEnvdAccessToken(auth, 'abc123')).toThrow();
+    expect(verifyEnvdAccessToken('forged.signature', 'abc123')).toBeNull();
+    delete process.env.EDGE_HMAC_SECRET;
+    delete process.env.ADMIN_TOKEN;
+    process.env.PT_COMPAT_TOKEN_SECRET = 'test-compat-secret';
+  });
+});
+
+describe('envd auth revalidation', async () => {
+  const { envdAuthRowValid } = await import('./e2b/revalidate');
+  const now = Date.now();
+
+  it('accepts a live, unrevoked, unexpired key row', () => {
+    expect(envdAuthRowValid({ revokedAt: null, expiresAt: null }, now)).toBe(true);
+    expect(envdAuthRowValid({ revokedAt: null, expiresAt: new Date(now + 60_000) }, now)).toBe(true);
+  });
+
+  it('rejects a missing row', () => {
+    expect(envdAuthRowValid(null, now)).toBe(false);
+  });
+
+  it('rejects a revoked key row', () => {
+    expect(envdAuthRowValid({ revokedAt: new Date(now - 1), expiresAt: null }, now)).toBe(false);
+  });
+
+  it('rejects an expired key row', () => {
+    expect(envdAuthRowValid({ revokedAt: null, expiresAt: new Date(now - 1) }, now)).toBe(false);
+  });
 });
 
 describe('envd protobuf descriptors', () => {

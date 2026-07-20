@@ -16,7 +16,7 @@ function b64url(buf: ArrayBuffer | Uint8Array): string {
 async function hmac(payloadBytes: Uint8Array): Promise<Uint8Array> {
   const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(SECRET),
     { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
-  const sig = await crypto.subtle.sign('HMAC', key, payloadBytes);
+  const sig = await crypto.subtle.sign('HMAC', key, new Uint8Array(payloadBytes));
   return new Uint8Array(sig);
 }
 

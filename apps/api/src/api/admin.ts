@@ -882,6 +882,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }, 409);
       inviterUserId = firstAdmin.id;
     }
+    // Guaranteed set past this point (the branch above returns 409 otherwise).
+    inviterUserId = inviterUserId!;
     const Body = z.object({
       email: z.string().email().transform(s => s.toLowerCase().trim()),
       role:  z.enum(['admin', 'member']).default('member'),
@@ -928,6 +930,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         .where(eq(bauthOrganization.id, orgId)).limit(1);
       if (!o) return c.json({ error: `org ${orgId} not found` }, 404);
     }
+
+    // orgId is now guaranteed set: the branch above either minted it or verified
+    // the caller-supplied one exists (the else runs only when orgId is truthy).
+    orgId = orgId!;
 
     const res = await createInvite(c, {
       orgId, email: body.email, role: body.role, inviterUserId,
@@ -1005,6 +1011,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }, 409);
       inviterUserId = firstAdmin.id;
     }
+    // Guaranteed set past this point (the branch above returns 409 otherwise).
+    inviterUserId = inviterUserId!;
     const id = c.req.param('id');
     const [inv] = await db.select().from(bauthInvitation).where(eq(bauthInvitation.id, id)).limit(1);
     if (!inv) return c.json({ error: 'invite not found' }, 404);

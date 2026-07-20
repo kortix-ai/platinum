@@ -692,6 +692,11 @@ const Ico = {
     h('polyline', { points: '16 17 21 12 16 7' }),
     h('line',     { x1: 21, x2: 9, y1: 12, y2: 12 }),
   ]),
+  // book-open (Lucide "BookOpen") — Docs link
+  book: () => _icoSvg([
+    h('path', { d: 'M12 7v14' }),
+    h('path', { d: 'M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z' }),
+  ]),
   // settings cog (Lucide "Settings")
   cog: () => _icoSvg([
     h('path',   { d: 'M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z' }),
@@ -1503,26 +1508,37 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
           )),
           // + Create organization — the ONLY way to make a new org (the settings
           // page has no create/join; joining is via a shared invite link).
+          // Opens the standard Modal — never an inline input crammed into the
+          // popover (user-rejected).
           h('div', { className: 'border-t border-zinc-900 mt-1 pt-1' },
-            creatingOrg
-              ? h('div', { className: 'px-2 py-1 flex gap-1.5 items-center' },
-                  h('input', {
-                    autoFocus: true, value: newOrgName,
-                    onChange: (e) => setNewOrgName(e.target.value),
-                    onKeyDown: (e) => { if (e.key === 'Enter') submitCreateOrg(); if (e.key === 'Escape') { setCreatingOrg(false); setNewOrgName(''); } },
-                    placeholder: 'Organization name', className: 'input flex-1',
-                    style: { height: '1.85rem', fontSize: '12px' },
-                  }),
-                  h('button', { onClick: submitCreateOrg, disabled: !newOrgName.trim(), className: 'btn-secondary', style: { height: '1.85rem', fontSize: '11px', padding: '0 .6rem' } }, 'create'),
-                )
-              : h('button', {
-                  onClick: (e) => { e.stopPropagation(); setCreatingOrg(true); },
-                  className: 'w-full text-left px-3 py-1.5 flex items-center gap-2 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100',
-                },
-                  h('span', { className: 'w-3 text-center text-[14px] leading-none' }, '+'),
-                  h('span', null, 'Create organization'),
-                ),
+            h('button', {
+              onClick: (e) => { e.stopPropagation(); setOrgMenuOpen(false); setCreatingOrg(true); },
+              className: 'w-full text-left px-3 py-1.5 flex items-center gap-2 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100',
+            },
+              h('span', { className: 'w-3 text-center text-[14px] leading-none' }, '+'),
+              h('span', null, 'Create organization'),
+            ),
           ),
+        ),
+        // modal lives OUTSIDE the orgMenuOpen conditional — closing the
+        // popover must not unmount it
+        creatingOrg && h(Modal, {
+          title: 'Create organization',
+          subtitle: 'Sandboxes, templates, and billing are scoped per organization.',
+          onClose: () => { setCreatingOrg(false); setNewOrgName(''); },
+          footer: h(React.Fragment, null,
+            h('button', { className: 'btn-ghost', onClick: () => { setCreatingOrg(false); setNewOrgName(''); } }, 'Cancel'),
+            h('button', { className: 'btn-primary', disabled: !newOrgName.trim(), onClick: submitCreateOrg }, 'Create'),
+          ),
+        },
+          h('label', { className: 'text-[11px] uppercase tracking-wide text-zinc-500 block mb-1.5' }, 'Name'),
+          h('input', {
+            autoFocus: true, value: newOrgName,
+            onChange: (e) => setNewOrgName(e.target.value),
+            onKeyDown: (e) => { if (e.key === 'Enter') submitCreateOrg(); },
+            placeholder: 'Acme Inc.',
+            className: 'input w-full',
+          }),
         ),
       ),
     ),
@@ -1546,6 +1562,15 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
           h('span', { className: 'truncate' }, label),
         ),
       ),
+    ),
+    // Docs — a nav-item-styled external link pinned below the scrollable
+    // list (it's a page link, not a tab, so it lives outside `groups`)
+    h('a', {
+      href: '/docs', target: '_blank', rel: 'noopener',
+      className: 'w-full text-left py-1.5 px-4 mb-2 text-[14px] flex items-center gap-2.5 text-zinc-400 hover:text-zinc-100 flex-shrink-0',
+    },
+      h('span', { className: 'shrink-0 text-current opacity-90', 'aria-hidden': 'true' }, Ico.book?.()),
+      h('span', { className: 'truncate' }, 'Docs'),
     ),
     // Account footer — sign out + the light/dark toggle. This is logout's single
     // home now (removed from the org dropdown); Account settings live in the
@@ -5667,10 +5692,17 @@ function App() {
   // live theme so the body background never flashes — and the runtime toggle
   // still governs it. Removed on unmount so navigating to the dark landing/docs
   // doesn't inherit a white body.
+  //
+  // Gate on sessionAuthed !== false: the light theme is scoped to the authed app
+  // (and its light-styled loading gate). The sign-in screen is dark-ONLY — its card
+  // is bg-zinc-950/60 over a dark body. Without this gate a light-theme user who
+  // signed out kept .pt-boot-light on <html> → white body under the dark sign-in
+  // card → unreadable grey-on-grey. false ⇒ the Login gate is showing ⇒ dark body.
   useEffect(() => {
-    try { document.documentElement.classList.toggle('pt-boot-light', resolvedTheme === 'light'); } catch {}
+    const bootLight = resolvedTheme === 'light' && sessionAuthed !== false;
+    try { document.documentElement.classList.toggle('pt-boot-light', bootLight); } catch {}
     return () => { try { document.documentElement.classList.remove('pt-boot-light'); } catch {} };
-  }, [resolvedTheme]);
+  }, [resolvedTheme, sessionAuthed]);
 
   // Probe cookie auth on mount + every authedAt bump (post-login / post-org-switch).
   useEffect(() => {

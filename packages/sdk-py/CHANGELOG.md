@@ -1,5 +1,25 @@
 # platinum-sdk changelog
 
+## 0.3.0
+
+### Fixed
+- `expose()` now keeps the local exposed-port cache in sync, so `exposed_url(port)`
+  returns the URL for a port exposed **after** create (and `unexpose()` clears it).
+  Sync and async. Previously `exposed_url()` only saw ports from the inline expose at
+  create.
+
+### Removed
+- **`sandbox.share` (virtio-fs) dropped from the async client**, matching the sync
+  client (share was already disabled there). The platform no longer attaches the
+  virtio-fs mount and the API doesn't register `/share/*`, so `.share` is gone from
+  both clients. Move bulk data over `files.*` (≤ 16 MiB) or fetch it via `exec`.
+
+### Changed
+- **`mypy --strict` clean** across the public modules (`platinum`, `platinum.aio`):
+  full parameter/return annotations, no `Any` leaking through typed returns. A
+  scoped `[tool.mypy]` strict block enforces it (the unshipped `_generated` scratch
+  area is excluded). Annotations and `cast()`s only — no behavior change.
+
 ## 0.2.0
 
 ### Fixed

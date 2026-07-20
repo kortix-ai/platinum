@@ -240,7 +240,10 @@ func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs Sn
 	// 2. Rootfs + memory in parallel (independent CAS objects; the
 	// materializer's internal parallelism already saturates its share
 	// of the pipe, but the two objects can stream concurrently).
-	type ferr struct{ name string; err error }
+	type ferr struct {
+		name string
+		err  error
+	}
 	errs := make(chan ferr, 2)
 	pending := 0
 
@@ -264,7 +267,9 @@ func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs Sn
 		fe := <-errs
 		if fe.err != nil {
 			// Drain remaining workers so we don't leak goroutines, then return.
-			for j := i + 1; j < pending; j++ { <-errs }
+			for j := i + 1; j < pending; j++ {
+				<-errs
+			}
 			return fmt.Errorf("%s materialize: %w", fe.name, fe.err)
 		}
 	}
@@ -340,13 +345,19 @@ func untarBytesInto(body []byte, destDir string) error {
 // Both must already be absolute + clean. Belt-and-braces for tar safety.
 func isUnder(parent, child string) bool {
 	rel, err := filepath.Rel(parent, child)
-	if err != nil { return false }
-	if rel == "." { return true }
+	if err != nil {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
 	// Any "../" prefix means we escaped the parent.
 	if len(rel) >= 3 && rel[0] == '.' && rel[1] == '.' && (rel[2] == '/' || rel[2] == filepath.Separator) {
 		return false
 	}
-	if rel == ".." { return false }
+	if rel == ".." {
+		return false
+	}
 	return true
 }
 
@@ -389,4 +400,3 @@ func postReplicaArrived(sandboxID string, snapVersion int64) error {
 	body := map[string]any{"snapVersion": snapVersion}
 	return postJSON(path, body, nil)
 }
-

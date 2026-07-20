@@ -1,6 +1,6 @@
 [project]
 name = "platinum-sdk"
-version = "0.2.0"
+version = "0.3.0"
 description = "Platinum Python SDK — client for hardware-isolated sandbox microVMs."
 readme = "README.md"
 license = { text = "MIT" }
@@ -41,3 +41,13 @@ exclude = ["platinum._generated*"]
 [tool.setuptools.package-data]
 # PEP 561 — ship the py.typed marker so mypy/pyright consume our annotations.
 platinum = ["py.typed"]
+
+[tool.mypy]
+# Strict typing is enforced on the two public modules — both are `mypy --strict`
+# clean. Scope the check to them so a bare `mypy` (no args) validates the public
+# surface. platinum._generated is codegen scratch (unshipped, undeclared deps) —
+# never type-checked. (Both modules `from __future__ import annotations`, so the
+# builtin generics stay 3.9-safe at runtime regardless of the checker version.)
+strict = true
+files = ["platinum/__init__.py", "platinum/aio.py"]
+exclude = "platinum/_generated"

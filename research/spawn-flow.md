@@ -305,7 +305,7 @@ Then the user does anything from this surface:
 sbx.exec(['kortix-cli', '--task', 'do thing'])       // vsock RPC, ~13 ms RTT
 sbx.runCode("print(2+2)", { lang: 'python' })       // shorthand
 sbx.files.write('/tmp/payload', bytes)              // vsock framed-JSON
-sbx.share.write('big.bin', stream)                  // virtio-fs page-cache, 3 GiB/s
+// sbx.share.write('big.bin', stream)               // virtio-fs share DISABLED 2026-07-15 — use sbx.files.write
 sbx.snapshot()                                       // ~70 s for 8 GiB
 sbx.fork()                                           // ~66 ms (warm path)
 sbx.expose(8000)                                     // mints HMAC preview URL

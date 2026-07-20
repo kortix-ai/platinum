@@ -22,10 +22,9 @@
 //   );
 //   // sbx is already running here — no waitRunning() needed.
 //
-// Exec / files / share:
+// Exec / files:
 //   const r = await sbx.exec(['uname','-a']);
 //   await sbx.runCode('print(2+2)', { lang: 'python' });
-//   await sbx.share.put('inputs/data.parquet', fs.readFileSync('./local.parquet'));
 //   const twin = await sbx.fork();
 //   await sbx.delete();
 
@@ -36,7 +35,7 @@ export interface PlatinumOptions {
   url?: string;          // alias for apiUrl — the form the README/quickstart/docs use
   token?: string;        // API key (pt_live_…) OR admin token; falls back to PT_TOKEN env
   fetch?: typeof fetch;  // override (for tests)
-  timeoutMs?: number;    // per-request default; share I/O overrides per call
+  timeoutMs?: number;    // per-request default; file I/O calls override per call
 }
 
 export type SandboxType = 'persistent' | 'ephemeral';
@@ -217,24 +216,6 @@ export interface SandboxMetrics {
   disk_used_mb: number | null;
 }
 
-export interface ShareEntry {
-  name:     string;
-  size:     number;
-  is_dir:   boolean;
-  mode:     string;
-  mtime_ms: number;
-}
-export interface ShareListResult { entries: ShareEntry[]; path: string; }
-export interface ShareStatResult { size: number; is_dir: boolean; mode: string; mtime_ms: number; }
-export interface SharePutResult  { path: string; bytes: number; }
-export interface ShareInfo {
-  guest_mount: string;
-  sandbox_id: string;
-  fs_type: 'virtio-fs';
-  /** Server-side upload cap — pre-check payload sizes against this before put(). */
-  max_put_bytes?: number;
-}
-
 /** One event from files.watch(). 'ready' fires once the server has armed the
  *  baseline (safe to create files from then on); 'change' carries the changed
  *  path; 'heartbeat' ticks every poll interval. */
@@ -252,13 +233,13 @@ export interface RegionInfo {
 // Typed error hierarchy lives in ./errors — PlatinumError remains the base
 // class of everything the SDK throws.
 import {
-  PlatinumError, PlatinumTimeoutError, PlatinumConnectionError, PlatinumCancelledError,
+  PlatinumError, PlatinumTimeoutError, PlatinumConnectionError,
   errorFromResponse,
 } from './errors.js';
 export {
   PlatinumError, ValidationError, AuthenticationError, ForbiddenError,
   NotFoundError, ConflictError, RateLimitError, ServerError,
-  PlatinumTimeoutError, PlatinumConnectionError, PlatinumCancelledError,
+  PlatinumTimeoutError, PlatinumConnectionError,
 } from './errors.js';
 
 // ───────────────────────── client ─────────────────────────
@@ -293,53 +274,67 @@ export class Platinum {
     body?: unknown,
     opts?: { timeoutMs?: number; rawBody?: Uint8Array | string | ArrayBuffer | Blob; rawResponse?: boolean; query?: Record<string, string | number | boolean | undefined>; signal?: AbortSignal },
   ): Promise<T> {
+    const q = opts?.query
+      ? '?' + Object.entries(opts.query)
+          .filter(([, v]) => v !== undefined && v !== '')
+          .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
+          .join('&')
+      : '';
+    const headers: Record<string, string> = { authorization: `Bearer ${this.token}` };
+    // fetch accepts Uint8Array at runtime in every modern runtime (Bun/Node/Deno/
+    // browsers); the lib.dom.d.ts BodyInit union doesn't include it cleanly across
+    // versions, so cast through `any` once at the boundary instead of polluting
+    // every call site.
+    let payload: any;
+    if (opts?.rawBody !== undefined) {
+      payload = opts.rawBody;
+    } else if (body !== undefined) {
+      headers['content-type'] = 'application/json';
+      payload = JSON.stringify(body);
+    }
+    const url = this.apiUrl + path + q;
+
+    // Raw-response WITH a caller-owned signal: the caller owns the deadline, and
+    // its timer must span reading the body — which happens AFTER we hand the
+    // Response back. Skip our own controller/timer entirely; otherwise the
+    // finally below would clear the timer the instant we return, before the body
+    // is ever read (the stalled-body hang this fixes). Forward the caller's
+    // signal to fetch verbatim; the caller maps a fired signal to
+    // timeout-vs-cancel from its own flag.
+    if (opts?.rawResponse && opts.signal) {
+      try {
+        const res = await this._fetch(url, { method, headers, body: payload, signal: opts.signal });
+        return res as unknown as T;
+      } catch (e: unknown) {
+        const msg = e instanceof Error ? e.message : String(e);
+        throw new PlatinumConnectionError(undefined, `${method} ${path} failed: ${msg}`, e);
+      }
+    }
+
     const timeoutMs = opts?.timeoutMs ?? this.timeoutMs;
     const ctl = new AbortController();
     let timedOut = false;
+    let abortedByCaller = false;
     const timer = setTimeout(() => { timedOut = true; ctl.abort(); }, timeoutMs);
-    // An optional caller signal (e.g. an MCP request cancellation) is UNIONed
-    // with the SDK's own timeout controller: EITHER aborting cancels the fetch.
-    // We keep a reference to the external signal so the abort catch below can
-    // tell a caller cancellation (→ PlatinumCancelledError) apart from our own
-    // timer firing (→ PlatinumTimeoutError). Never a retry — the caller asked
-    // to stop. If the caller already aborted, AbortSignal.any yields an
-    // already-aborted signal and fetch rejects at once (no hang).
-    const external = opts?.signal;
-    const signal = external ? AbortSignal.any([ctl.signal, external]) : ctl.signal;
+    // A caller signal on the non-raw path is forwarded onto our internal
+    // controller so a user abort cuts the in-flight request; the flag keeps a
+    // user cancel from being mislabeled as a client-side timeout.
+    const callerSignal = opts?.signal;
+    const onCallerAbort = () => { abortedByCaller = true; ctl.abort(); };
+    if (callerSignal) {
+      if (callerSignal.aborted) onCallerAbort();
+      else callerSignal.addEventListener('abort', onCallerAbort);
+    }
     try {
-      const q = opts?.query
-        ? '?' + Object.entries(opts.query)
-            .filter(([, v]) => v !== undefined && v !== '')
-            .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
-            .join('&')
-        : '';
-      const headers: Record<string, string> = { authorization: `Bearer ${this.token}` };
-      // fetch accepts Uint8Array at runtime in every modern runtime (Bun/Node/Deno/
-      // browsers); the lib.dom.d.ts BodyInit union doesn't include it cleanly across
-      // versions, so cast through `any` once at the boundary instead of polluting
-      // every call site.
-      let payload: any;
-      if (opts?.rawBody !== undefined) {
-        payload = opts.rawBody;
-      } else if (body !== undefined) {
-        headers['content-type'] = 'application/json';
-        payload = JSON.stringify(body);
-      }
       let res: Response;
       try {
-        res = await this._fetch(this.apiUrl + path + q, { method, headers, body: payload, signal });
+        res = await this._fetch(url, { method, headers, body: payload, signal: ctl.signal });
       } catch (e: unknown) {
-        // Transport never yields a Response: our own timer fired (abort), the
-        // caller cancelled via their signal, or the connection itself failed
-        // (DNS/refused/TLS). All become typed errors so callers only ever deal
-        // with the PlatinumError family. Order matters: the timer path is
-        // checked first (unchanged), then a caller cancellation, then transport.
-        if (timedOut) {
-          throw new PlatinumTimeoutError(undefined, `${method} ${path} timed out after ${timeoutMs}ms (client-side)`);
-        }
-        if (external?.aborted) {
-          throw new PlatinumCancelledError(undefined, `${method} ${path} was cancelled by the caller`);
-        }
+        // Transport never yields a Response: a caller abort, our own timer fired,
+        // or the connection itself failed (DNS/refused/TLS). All become typed
+        // errors so callers only ever deal with the PlatinumError family.
+        if (abortedByCaller) throw new PlatinumConnectionError(undefined, `${method} ${path} aborted by caller`, e);
+        if (timedOut) throw new PlatinumTimeoutError(undefined, `${method} ${path} timed out after ${timeoutMs}ms (client-side)`);
         const msg = e instanceof Error ? e.message : String(e);
         throw new PlatinumConnectionError(undefined, `${method} ${path} failed: ${msg}`, e);
       }
@@ -348,15 +343,11 @@ export class Platinum {
       try {
         text = await res.text();
       } catch (e: unknown) {
-        // The body read can also be cut by our own timer (server sent headers,
-        // then stalled), by a caller cancellation, or by a dropped connection —
-        // keep the typed-error contract on this path too.
-        if (timedOut) {
-          throw new PlatinumTimeoutError(undefined, `${method} ${path} timed out after ${timeoutMs}ms while reading the response body`);
-        }
-        if (external?.aborted) {
-          throw new PlatinumCancelledError(undefined, `${method} ${path} was cancelled by the caller while reading the response body`);
-        }
+        // The body read can also be cut by a caller abort, our own timer (server
+        // sent headers, then stalled), or a dropped connection — keep the typed-
+        // error contract on this path too.
+        if (abortedByCaller) throw new PlatinumConnectionError(undefined, `${method} ${path} aborted by caller`, e);
+        if (timedOut) throw new PlatinumTimeoutError(undefined, `${method} ${path} timed out after ${timeoutMs}ms while reading the response body`);
         const msg = e instanceof Error ? e.message : String(e);
         throw new PlatinumConnectionError(undefined, `${method} ${path} failed reading response body: ${msg}`, e);
       }
@@ -369,6 +360,7 @@ export class Platinum {
       return parsed as T;
     } finally {
       clearTimeout(timer);
+      if (callerSignal) callerSignal.removeEventListener('abort', onCallerAbort);
     }
   }
 
@@ -546,19 +538,20 @@ export class Sandbox {
   name: string | null;
   /** Host that runs this sandbox — may change on cross-host resume. */
   hostId: string | null;
-  /** Ports that came pre-exposed in the create response (inline `expose:`).
-   *  Populated only when spec.expose was set AND state reached `running`. */
-  readonly exposed: ReadonlyArray<{ port: number; url: string; token?: string; public: boolean }>;
+  /** Ports currently exposed on this handle. Seeded from the create response's
+   *  inline `expose:` and kept in sync as you call `.expose()` / `.unexpose()`. */
+  private _exposed: Array<{ port: number; url: string; token?: string; public: boolean }>;
+  get exposed(): ReadonlyArray<{ port: number; url: string; token?: string; public: boolean }> { return this._exposed; }
 
   constructor(public readonly client: Platinum, public readonly id: string, init: SandboxInit = {}) {
     this.warm = !!init.warm;
     this.name = init.name ?? null;
     this.hostId = init.hostId ?? null;
-    this.exposed = init.exposed ?? [];
+    this._exposed = init.exposed ? [...init.exposed] : [];
   }
 
-  /** Convenience: URL of a port from the inline expose, or null if it
-   *  wasn't pre-exposed. For ports added after create, call .expose(). */
+  /** Convenience: URL of an exposed port — whether from the inline `expose:` at
+   *  create or a later `.expose()` call — or null if that port isn't exposed. */
   exposedUrl(port: number): string | null {
     return this.exposed.find((e) => e.port === port)?.url ?? null;
   }
@@ -726,10 +719,16 @@ export class Sandbox {
     const body: Record<string, unknown> = { port };
     if (opts?.public !== undefined) body.public = opts.public;
     if (opts?.ttlSeconds !== undefined) body.ttl_seconds = opts.ttlSeconds;
-    return this.client.request<ExposeResult>('POST', `/v1/sandboxes/${this.id}/expose`, body);
+    const res = await this.client.request<ExposeResult>('POST', `/v1/sandboxes/${this.id}/expose`, body);
+    // keep the local cache (and exposedUrl()) in sync with this post-create expose
+    const entry = { port, url: res.url, token: res.token, public: res.token === undefined };
+    const i = this._exposed.findIndex((e) => e.port === port);
+    if (i >= 0) this._exposed[i] = entry; else this._exposed.push(entry);
+    return res;
   }
   async unexpose(port: number): Promise<void> {
     await this.client.request('DELETE', `/v1/sandboxes/${this.id}/expose/${port}`);
+    this._exposed = this._exposed.filter((e) => e.port !== port);
   }
   /** POST /:id/expose/revoke — kill ONE leaked preview token without tearing
    *  down the port (other clients' tokens keep working). */
@@ -766,13 +765,32 @@ export class Sandbox {
   // ── files (vsock — small reads/writes anywhere in the guest FS) ──
   readonly files = {
     read:  async (path: string, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<Uint8Array> => {
-      const res = await this.client.request<Response>('GET', `/v1/sandboxes/${this.id}/files`, undefined,
-        { query: { path }, rawResponse: true, timeoutMs: opts?.timeoutMs, signal: opts?.signal });
-      if (!res.ok) {
-        const text = await res.text();
-        throw errorFromResponse('GET', `/v1/sandboxes/${this.id}/files?path=${path}`, res.status, safeParse(text) ?? text);
+      // Own the timeout here so it spans BOTH the fetch AND the arrayBuffer()
+      // body read — request()'s own timer would be cleared the moment it handed
+      // the Response back, leaving a stalled body to hang forever.
+      const timeoutMs = opts?.timeoutMs ?? this.client.timeoutMs;
+      const ctl = new AbortController();
+      let timedOut = false;
+      const timer = setTimeout(() => { timedOut = true; ctl.abort(); }, timeoutMs);
+      const sig = opts?.signal;
+      const onAbort = () => ctl.abort();
+      if (sig) { if (sig.aborted) ctl.abort(); else sig.addEventListener('abort', onAbort); }
+      try {
+        const res = await this.client.request<Response>('GET', `/v1/sandboxes/${this.id}/files`, undefined,
+          { query: { path }, rawResponse: true, signal: ctl.signal });
+        if (!res.ok) {
+          const text = await res.text();
+          throw errorFromResponse('GET', `/v1/sandboxes/${this.id}/files?path=${path}`, res.status, safeParse(text) ?? text);
+        }
+        return new Uint8Array(await res.arrayBuffer());
+      } catch (e) {
+        if (timedOut) throw new PlatinumTimeoutError(undefined, `GET /v1/sandboxes/${this.id}/files timed out after ${timeoutMs}ms while reading the response body`);
+        if (e instanceof PlatinumError) throw e;   // HTTP error or an already-typed transport error
+        throw new PlatinumConnectionError(undefined, `GET /v1/sandboxes/${this.id}/files failed: ${e instanceof Error ? e.message : String(e)}`, e);
+      } finally {
+        clearTimeout(timer);
+        if (sig) sig.removeEventListener('abort', onAbort);
       }
-      return new Uint8Array(await res.arrayBuffer());
     },
     /** GET /:id/files (ranged) — read only the byte window [offset, offset+length)
      *  instead of the whole file. Returns the bytes, the file's total size, and
@@ -842,7 +860,7 @@ export class Sandbox {
      *      if (ev.event === 'change') console.log(ev.data.path);
      *    }
      */
-    watch: (path: string, opts?: { intervalMs?: number; maxSeconds?: number }) =>
+    watch: (path: string, opts?: { intervalMs?: number; maxSeconds?: number; signal?: AbortSignal }) =>
       this._watchFiles(path, opts),
     list:  async (path: string): Promise<Array<{ name: string; size: number; mode: number; is_dir: boolean }>> => {
       // The API returns { ok, entries } (entries omitted when the dir is empty),
@@ -895,49 +913,71 @@ export class Sandbox {
   */
 
   /** SSE reader behind files.watch(). */
-  private async *_watchFiles(path: string, opts?: { intervalMs?: number; maxSeconds?: number }): AsyncGenerator<WatchEvent, void, unknown> {
+  private async *_watchFiles(path: string, opts?: { intervalMs?: number; maxSeconds?: number; signal?: AbortSignal }): AsyncGenerator<WatchEvent, void, unknown> {
     const maxSeconds = opts?.maxSeconds ?? 300;
     const watchPath = `/v1/sandboxes/${this.id}/files/watch`;
-    const res = await this.client.request<Response>('GET', watchPath, undefined, {
-      query: { path, interval_ms: opts?.intervalMs, max_seconds: maxSeconds },
-      rawResponse: true,
-      timeoutMs: (maxSeconds + 30) * 1000,
-    });
-    if (!res.ok) {
-      const text = await res.text();
-      throw errorFromResponse('GET', watchPath, res.status, safeParse(text) ?? text);
-    }
-    const reader = res.body?.getReader();
-    if (!reader) throw new PlatinumError(0, undefined, 'files.watch: response has no body stream', 'no_stream');
-    const decoder = new TextDecoder();
-    let buf = '';
+    // Own the deadline so it spans BOTH the fetch AND the whole reader loop —
+    // request()'s timer would be cleared the moment it handed the Response back,
+    // leaving a stalled stream to hang forever. A caller signal ends the
+    // generator cleanly (return, not throw).
+    const ctl = new AbortController();
+    let timedOut = false;
+    let abortedByCaller = false;
+    const timer = setTimeout(() => { timedOut = true; ctl.abort(); }, (maxSeconds + 30) * 1000);
+    const sig = opts?.signal;
+    const onAbort = () => { abortedByCaller = true; ctl.abort(); };
+    if (sig) { if (sig.aborted) onAbort(); else sig.addEventListener('abort', onAbort); }
     try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        let idx: number;
-        while ((idx = buf.indexOf('\n\n')) !== -1) {
-          const chunk = buf.slice(0, idx);
-          buf = buf.slice(idx + 2);
-          let event = 'message';
-          let data = '';
-          for (const line of chunk.split('\n')) {
-            if (line.startsWith('event:')) event = line.slice(6).trim();
-            else if (line.startsWith('data:')) data += (data ? '\n' : '') + line.slice(5).trim();
-          }
-          if (event === 'error') throw new PlatinumError(0, data, `files.watch: ${data}`, 'watch_error');
-          if (event === 'change') {
-            let parsed: WatchEvent['data'];
-            try { parsed = JSON.parse(data); } catch { continue; }
-            yield { event: 'change', data: parsed as { ts: number; type: 'file' | 'dir' | 'link' | 'other'; path: string } };
-          } else if (event === 'ready' || event === 'heartbeat') {
-            yield { event, data };
+      const res = await this.client.request<Response>('GET', watchPath, undefined, {
+        query: { path, interval_ms: opts?.intervalMs, max_seconds: maxSeconds },
+        rawResponse: true,
+        signal: ctl.signal,
+      });
+      if (!res.ok) {
+        const text = await res.text();
+        throw errorFromResponse('GET', watchPath, res.status, safeParse(text) ?? text);
+      }
+      const reader = res.body?.getReader();
+      if (!reader) throw new PlatinumError(0, undefined, 'files.watch: response has no body stream', 'no_stream');
+      const decoder = new TextDecoder();
+      let buf = '';
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          let idx: number;
+          while ((idx = buf.indexOf('\n\n')) !== -1) {
+            const chunk = buf.slice(0, idx);
+            buf = buf.slice(idx + 2);
+            let event = 'message';
+            let data = '';
+            for (const line of chunk.split('\n')) {
+              if (line.startsWith('event:')) event = line.slice(6).trim();
+              else if (line.startsWith('data:')) data += (data ? '\n' : '') + line.slice(5).trim();
+            }
+            if (event === 'error') throw new PlatinumError(0, data, `files.watch: ${data}`, 'watch_error');
+            if (event === 'change') {
+              let parsed: WatchEvent['data'];
+              try { parsed = JSON.parse(data); } catch { continue; }
+              yield { event: 'change', data: parsed as { ts: number; type: 'file' | 'dir' | 'link' | 'other'; path: string } };
+            } else if (event === 'ready' || event === 'heartbeat') {
+              yield { event, data };
+            }
           }
         }
+      } finally {
+        reader.cancel().catch(() => {});
       }
+    } catch (e) {
+      // A caller abort ends the stream cleanly; our own timer surfaces as a
+      // timeout; everything else propagates as-is.
+      if (abortedByCaller) return;
+      if (timedOut) throw new PlatinumTimeoutError(undefined, `files.watch timed out after ${(maxSeconds + 30)}s (client-side)`);
+      throw e;
     } finally {
-      reader.cancel().catch(() => {});
+      clearTimeout(timer);
+      if (sig) sig.removeEventListener('abort', onAbort);
     }
   }
 }

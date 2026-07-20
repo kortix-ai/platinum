@@ -60,7 +60,7 @@ mock.module('../scheduler', () => ({ ...actualSched, reserveCapacity: async () =
 const { sandboxesRoute } = await import('./sandboxes');
 
 const ORG = 'org_clone';
-const app = new Hono();
+const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: ORG, apiKeyId: 'key_x', userId: 'usr_x' }); await next(); });
 // Mirror server.ts: an uncaught error becomes a generic 500 — exactly the bug.
 app.onError((err: any, c: any) => {

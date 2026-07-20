@@ -28,13 +28,19 @@ import (
 // bridge↔bridge drop in 03-network.sh; this adds per-sandbox outbound CIDR
 // allow/deny.
 //
-//   mode="allow", cidrs=["10.0.0.0/8"]      → deny those cidrs, allow everything else
-//   mode="deny",  cidrs=["0.0.0.0/0"]       → deny everything (kill all egress)
-//   mode="deny",  cidrs=["1.1.1.1/32"]      → only allow 1.1.1.1, deny everything else
+//	mode="allow", cidrs=["10.0.0.0/8"]      → deny those cidrs, allow everything else
+//	mode="deny",  cidrs=["0.0.0.0/0"]       → deny everything (kill all egress)
+//	mode="deny",  cidrs=["1.1.1.1/32"]      → only allow 1.1.1.1, deny everything else
 func applyEgressPolicy(sandboxID, mode string, cidrs []string) error {
-	vmsMu.Lock(); v, ok := vms[sandboxID]; vmsMu.Unlock()
-	if !ok { return fmt.Errorf("sandbox %s not running on this host", sandboxID) }
-	if mode != "allow" && mode != "deny" { return fmt.Errorf("mode must be allow|deny") }
+	vmsMu.Lock()
+	v, ok := vms[sandboxID]
+	vmsMu.Unlock()
+	if !ok {
+		return fmt.Errorf("sandbox %s not running on this host", sandboxID)
+	}
+	if mode != "allow" && mode != "deny" {
+		return fmt.Errorf("mode must be allow|deny")
+	}
 	chain := egressChainName(v.tapName)
 	// 1. Ensure chain exists, then flush its rules. `delete chain` (the
 	// previous approach) FAILS SILENTLY when the chain still has a jump
@@ -63,14 +69,21 @@ func applyEgressPolicy(sandboxID, mode string, cidrs []string) error {
 	// 3. Per-CIDR rules (external egress only — neighbor traffic already dropped).
 	for _, cidr := range cidrs {
 		var verdict string
-		if mode == "allow" { verdict = "drop" } else { verdict = "accept" }
+		if mode == "allow" {
+			verdict = "drop"
+		} else {
+			verdict = "accept"
+		}
 		args := []string{"add", "rule", "inet", "platinum_filter", chain, "ip", "daddr", cidr, verdict}
 		if out, err := exec.Command("nft", args...).CombinedOutput(); err != nil {
 			return fmt.Errorf("rule %s %s: %w: %s", cidr, verdict, err, out)
 		}
 	}
 	// 4. Default verdict for traffic that didn't match any CIDR.
-	def := "accept"; if mode == "deny" { def = "drop" }
+	def := "accept"
+	if mode == "deny" {
+		def = "drop"
+	}
 	if out, err := exec.Command("nft", "add", "rule", "inet", "platinum_filter", chain, def).CombinedOutput(); err != nil {
 		return fmt.Errorf("default %s: %w: %s", def, err, out)
 	}
@@ -114,11 +127,17 @@ func applyEgressPolicy(sandboxID, mode string, cidrs []string) error {
 // longer chain that shares this one's prefix (egress_x vs egress_x10).
 func removeEgressJumps(chain string) {
 	out, err := exec.Command("nft", "-a", "list", "chain", "inet", "platinum_filter", "forward").Output()
-	if err != nil { return }
+	if err != nil {
+		return
+	}
 	for _, line := range strings.Split(string(out), "\n") {
-		if !strings.Contains(line, "jump "+chain+" ") { continue }
+		if !strings.Contains(line, "jump "+chain+" ") {
+			continue
+		}
 		hi := strings.Index(line, "# handle ")
-		if hi < 0 { continue }
+		if hi < 0 {
+			continue
+		}
 		handle := strings.TrimSpace(line[hi+len("# handle "):])
 		exec.Command("nft", "delete", "rule", "inet", "platinum_filter", "forward", "handle", handle).Run()
 	}
@@ -128,7 +147,9 @@ func removeEgressJumps(chain string) {
 // chain names must be ≤ 32 chars and match [A-Za-z0-9_]+.
 func egressChainName(tapName string) string {
 	s := strings.ReplaceAll(tapName, "-", "_")
-	if len(s) > 32 { s = s[:32] }
+	if len(s) > 32 {
+		s = s[:32]
+	}
 	return "egress_" + s
 }
 
@@ -139,13 +160,19 @@ func egressChainName(tapName string) string {
 // duplicates across re-applies of the policy.
 func cleanExistingJumps(tapName, ip string) {
 	out, err := exec.Command("nft", "-a", "list", "chain", "inet", "platinum_filter", "forward").Output()
-	if err != nil { return }
+	if err != nil {
+		return
+	}
 	for _, line := range strings.Split(string(out), "\n") {
 		legacy := strings.Contains(line, "iifname \""+tapName+"\" jump ")
 		current := ip != "" && strings.Contains(line, "ip saddr "+ip+" jump ")
-		if !legacy && !current { continue }
+		if !legacy && !current {
+			continue
+		}
 		hi := strings.Index(line, "# handle ")
-		if hi < 0 { continue }
+		if hi < 0 {
+			continue
+		}
 		handle := strings.TrimSpace(line[hi+len("# handle "):])
 		exec.Command("nft", "delete", "rule", "inet", "platinum_filter", "forward", "handle", handle).Run()
 	}

@@ -8,7 +8,7 @@ Platinum runs untrusted and AI-generated code in hardware-isolated sandboxes. Ea
 
 Three ways in: [TypeScript](sdk/typescript.md) and [Python](sdk/python.md) SDKs, the [REST API](/docs/api), and the [`pt` CLI](cli.md).
 
-## 1. Get an API token
+## Get an API token
 
 Mint a token in **[the dashboard](https://platinum.dev/dashboard#apikeys)** → **API Keys**, or run `pt login` (mints via browser into your OS keychain).
 
@@ -19,7 +19,7 @@ export PT_TOKEN=pt_live_…
 
 Tokens are org-scoped; every call sends `Authorization: Bearer <token>`. Scopes and expiry: [API keys](api-keys.md).
 
-## 2. Install an SDK
+## Install an SDK
 
 ```bash
 npm install @platinum-dev/sdk
@@ -27,7 +27,7 @@ pip install platinum-sdk
 npm install -g @platinum-dev/cli
 ```
 
-## 3. Create a sandbox and run a command
+## Create a sandbox and run a command
 
 Create from a template, wait for `running`, then exec a command.
 
@@ -66,7 +66,7 @@ curl -sS -X POST $PT_API_URL/v1/sandboxes/$SBX/exec \
 
 Slow boots return `state: "provisioning"` — poll `GET /v1/sandboxes/:id`. Timeouts and errors: [below](#details).
 
-## 4. Run code
+## Run code
 
 `run-code` is a one-call interpreter: pass code, get stdout, stderr, and exit code back.
 
@@ -87,7 +87,7 @@ curl -sS -X POST $PT_API_URL/v1/sandboxes/$SBX/run-code \
 
 Supported `lang`: `python` (default), `node`, `bash`, `sh` — caveats [below](#details). Details: [exec](exec.md).
 
-## 5. Expose a port
+## Expose a port
 
 Start a server, then publish its port to a public URL (this example needs a template with `python3`).
 
@@ -110,7 +110,7 @@ curl -sS -X POST $PT_API_URL/v1/sandboxes/$SBX/expose \
   -d '{"port":8000}'
 ```
 
-## 6. Clean up
+## Clean up
 
 Delete the sandbox when you're done.
 

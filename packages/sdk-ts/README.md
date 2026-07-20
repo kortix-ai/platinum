@@ -94,7 +94,6 @@ Subclasses: `ValidationError` (400) · `AuthenticationError` (401) · `Forbidden
 | Lifecycle | `stop`/`start` (optional server-side wait) · `pause`/`resume` · `kill` · `resize` · `fork` · `clone` · `snapshot` · `listSnapshots` · `deleteSnapshot` · `restore` · `restoreFromBackup` · `archive` · `backup` · `waitRunning` · `waitState` · `refresh` |
 | Execution | `exec(argv \| string)` · `sh(script)` · `runCode(code, {lang})` — defaults to the sandbox's create-time `language` |
 | Files (vsock) | `files.read/write/delete/list/stat/mkdir/exists` · `find` (glob) · `grep` (content) · `replace` (bulk sed) · `watch` (async iterator of change events) |
-| Share (virtio-fs) | `share.get/put/list/stat/mkdir/delete/info` — bulk transfer, works while stopped |
 | Networking | `expose(port, {public, ttlSeconds})` · `unexpose` · `exposedUrl` · `revokeExposeToken` · `setEgressPolicy` · `addSshKeys` |
 | Observability | `metrics()` (live cpu/mem/disk) · `usage()` (billed usage) |
 | Platform | `templates.list/get/delete` · `Template` builder · `webhooks.*` (create/list/update/delete/test/deliveries/retryDelivery) · `volumes.*` (create/list/get/delete/attach/detach) · `regions.list` · `me()` · `health.check` |
@@ -113,8 +112,8 @@ API-key management, audit-log queries, billing.
 ## Limits worth knowing (honest edition)
 
 - **`files.write` bodies must stay ≤ 16 MiB** — larger writes currently truncate and
-  fail through the vsock path. Use `share.put` for anything big (verified fine to
-  hundreds of MiB) and for bulk trees.
+  fail through the vsock path. Split anything bigger into ≤ 16 MiB chunks: write
+  sequential parts, then concatenate them in-guest with `exec` (`cat part.* > out`).
 - **`exec`/`runCode` are buffered**, not streaming: output arrives after the command
   exits. Default timeout 30 s — pass `timeoutMs` for longer runs. `runCode` source is
   capped at 1 MiB.
@@ -134,8 +133,8 @@ opt-in: `PT_E2E=1 PT_API_URL=… PT_TOKEN=… bun test test/sdk.test.ts`.
 
 ## Examples
 
-Runnable scripts in [`examples/`](./examples): create→exec→delete, files vs share
-(including the 16 MiB boundary), expose + fetch a live service.
+Runnable scripts in [`examples/`](./examples): create→exec→delete, expose + fetch a
+live service.
 
 ```sh
 PT_API_URL=… PT_TOKEN=… bun examples/01-create-exec-delete.ts

@@ -1099,7 +1099,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // sandbox row hasn't transitioned yet, which trips the causal
     // reconcileProvisioningRows / reconcileSnapshotBuilderRows sweeps as
     // a false-positive orphan.
-    let webhookSbxRow: { orgId: string } | null = null;
+    let webhookSbxRow: { orgId: string } | undefined;
     let duplicateRace = false;
     await db.transaction(async (tx) => {
       // Conditional finalize: WHERE finished_at IS NULL closes the race two

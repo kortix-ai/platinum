@@ -71,14 +71,7 @@
     { "op": "files.find",  "ts": "files.find",  "py": "files.find" },
     { "op": "files.grep",  "ts": "files.grep",  "py": "files.grep" },
     { "op": "files.replace","ts": "files.replace","py": "files.replace" },
-    { "op": "files.watch", "ts": "files.watch", "py": "files.watch" },
-    { "op": "share.info",  "ts": "share.info",  "py": "share.info" },
-    { "op": "share.list",  "ts": "share.list",  "py": "share.list" },
-    { "op": "share.stat",  "ts": "share.stat",  "py": "share.stat" },
-    { "op": "share.get",   "ts": "share.get",   "py": "share.get" },
-    { "op": "share.put",   "ts": "share.put",   "py": "share.put" },
-    { "op": "share.mkdir", "ts": "share.mkdir", "py": "share.mkdir" },
-    { "op": "share.delete","ts": "share.delete","py": "share.delete" }
+    { "op": "files.watch", "ts": "files.watch", "py": "files.watch" }
   ],
   "template": [
     { "op": "from_image",        "ts": "fromImage",       "py": "from_image" },

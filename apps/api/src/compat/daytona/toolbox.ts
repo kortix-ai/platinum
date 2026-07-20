@@ -122,35 +122,76 @@ daytonaToolboxRoute.post('/:id/files/bulk-upload', async (c) => {
   } catch (e) { return fail(c, e); }
 });
 
-function multipartDownload(parts: Array<{ path: string; data: Uint8Array }>): { body: Uint8Array; contentType: string } {
-  const boundary = `pt-${crypto.randomUUID()}`;
-  const chunks: Uint8Array[] = [];
-  const enc = new TextEncoder();
-  for (const part of parts) {
-    const filename = part.path.replace(/["\r\n]/g, '_');
-    chunks.push(enc.encode(
-      `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\n` +
-      `Content-Type: application/octet-stream\r\nContent-Length: ${part.data.length}\r\n\r\n`,
-    ));
-    chunks.push(part.data, enc.encode('\r\n'));
+const BULK_DOWNLOAD_MAX_PATHS = 64;
+const BULK_DOWNLOAD_MAX_BYTES = 128 * 1024 * 1024; // 128 MiB total cap (DoS guard)
+const BULK_DOWNLOAD_CONCURRENCY = 4;
+
+// Read every requested path with bounded concurrency (≤4 in flight), tracking
+// cumulative bytes and aborting the whole batch the moment the total exceeds the
+// cap. The 413 is thrown BEFORE the response is committed so the caller sees a
+// clean status (a mid-stream error could not change an already-sent 200). Peak
+// memory is bounded by the cap; the old double-buffer (a full `parts` array PLUS
+// a second combined body copy) is gone — the output is streamed part-by-part.
+async function readBulkPaths(auth: AuthCtx, id: string, paths: string[]): Promise<Array<{ path: string; data: Uint8Array }>> {
+  const parts: Array<{ path: string; data: Uint8Array }> = new Array(paths.length);
+  let total = 0;
+  let nextIndex = 0;
+  let aborted = false;
+  async function worker() {
+    while (!aborted) {
+      const i = nextIndex++;
+      if (i >= paths.length) return;
+      const data = await fs.readFile(auth, id, paths[i]);
+      total += data.length;
+      if (total > BULK_DOWNLOAD_MAX_BYTES) {
+        aborted = true;
+        throw new CompatError(413, 'download too large; max 128 MiB total', 'result_too_large');
+      }
+      parts[i] = { path: paths[i], data };
+    }
   }
-  chunks.push(enc.encode(`--${boundary}--\r\n`));
-  const body = new Uint8Array(chunks.reduce((n, chunk) => n + chunk.length, 0));
-  let offset = 0;
-  for (const chunk of chunks) { body.set(chunk, offset); offset += chunk.length; }
-  return { body, contentType: `multipart/form-data; boundary=${boundary}` };
+  const workers = Array.from({ length: Math.min(BULK_DOWNLOAD_CONCURRENCY, paths.length) }, () => worker());
+  await Promise.all(workers);
+  return parts;
 }
 
 daytonaToolboxRoute.post('/:id/files/bulk-download', async (c) => {
   try {
     const body = await c.req.json().catch(() => ({}));
     if (!Array.isArray(body.paths) || !body.paths.length) throw new CompatError(400, 'paths required', 'invalid_request');
-    const parts = await Promise.all(body.paths.map(async (path: unknown) => {
+    if (body.paths.length > BULK_DOWNLOAD_MAX_PATHS) throw new CompatError(400, 'too many paths; max 64', 'invalid_request');
+    // Validate ALL entries are strings up front — before any read is issued.
+    for (const path of body.paths) {
       if (typeof path !== 'string') throw new CompatError(400, 'path must be a string', 'invalid_request');
-      return { path, data: await fs.readFile(c.get('auth'), c.req.param('id'), path) };
-    }));
-    const result = multipartDownload(parts);
-    return c.body(result.body as any, 200, { 'content-type': result.contentType });
+    }
+    const parts = await readBulkPaths(c.get('auth'), c.req.param('id'), body.paths as string[]);
+
+    // Stream the multipart body part-by-part so no combined buffer is ever
+    // materialized. The boundary + Content-Disposition/part-header byte format is
+    // byte-for-byte what the previous helper emitted (the @daytona/sdk busboy
+    // parser depends on it): `--<boundary>\r\n` + form-data headers + `\r\n\r\n`,
+    // then the file bytes, then a trailing `\r\n`; closed by `--<boundary>--\r\n`.
+    const boundary = `pt-${crypto.randomUUID()}`;
+    const enc = new TextEncoder();
+    let idx = 0;
+    const stream = new ReadableStream({
+      pull(controller) {
+        if (idx < parts.length) {
+          const part = parts[idx++];
+          const filename = part.path.replace(/["\r\n]/g, '_');
+          controller.enqueue(enc.encode(
+            `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\n` +
+            `Content-Type: application/octet-stream\r\nContent-Length: ${part.data.length}\r\n\r\n`,
+          ));
+          controller.enqueue(part.data);
+          controller.enqueue(enc.encode('\r\n'));
+        } else {
+          controller.enqueue(enc.encode(`--${boundary}--\r\n`));
+          controller.close();
+        }
+      },
+    });
+    return c.body(stream as any, 200, { 'content-type': `multipart/form-data; boundary=${boundary}` });
   } catch (e) { return fail(c, e); }
 });
 daytonaToolboxRoute.post('/:id/files/folder', async (c) => {

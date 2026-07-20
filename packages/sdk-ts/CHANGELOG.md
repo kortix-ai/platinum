@@ -1,5 +1,33 @@
 # @platinum-dev/sdk changelog
 
+## 0.4.0
+
+### Fixed
+- `expose()` now keeps the local exposed-port cache in sync, so `exposedUrl(port)`
+  returns the URL for a port exposed **after** create (and `unexpose()` clears it).
+  Previously `exposedUrl()` only saw ports from the inline `expose:` at create, so a
+  `expose()` → `exposedUrl()` sequence returned `null`.
+- `files.read` / `files.watch` no longer hang on a stalled response body. Both now
+  own an `AbortController` + timer that spans the fetch **and** the body read
+  (`arrayBuffer()` / the reader loop) — previously the request timer was cleared the
+  instant the `Response` was returned, so a server that sent headers then stalled
+  hung forever. A timer fire surfaces as `PlatinumTimeoutError`.
+- `Template.build()` polls `GET /v1/templates/:id` directly instead of listing every
+  template and `.find()`-ing the row (and dropping the extra detail re-fetch). The
+  poll sleep is now clamped to the remaining deadline, and a transient 404 on the
+  freshly-queued row is tolerated until the wait expires.
+
+### Added
+- `request()`, `files.read`, and `files.watch` accept a `signal?: AbortSignal`. A
+  caller abort cuts the in-flight request and is surfaced as an abort/
+  `PlatinumConnectionError` (never mislabeled as a timeout); aborting `files.watch`
+  ends the async generator cleanly.
+
+### Removed
+- The virtio-fs `share.*` surface (disabled 2026-07-15): dead `ShareEntry` /
+  `ShareInfo` / … types dropped and the `files vs share` example removed. Use
+  `files.*` for guest file I/O.
+
 ## 0.3.0
 
 ### Fixed

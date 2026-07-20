@@ -124,6 +124,24 @@ export async function listSandboxes(auth: AuthCtx, opts?: { state?: string }): P
   return rows;
 }
 
+// Single-page variant of listSandboxes: one paginated native GET so the DB does
+// the offset/limit/state narrowing (no fetch-all-then-slice). Returns the mapped
+// rows plus the DB's total count and has-more flag. Additive — listSandboxes is
+// unchanged and still used by the fetch-all-then-filter paths.
+export async function listSandboxesPage(
+  auth: AuthCtx,
+  opts: { state?: string; limit: number; offset: number },
+): Promise<{ rows: NeutralSandbox[]; total: number; hasMore: boolean }> {
+  const body = unwrap<any>(await internalRequest(auth, 'GET', '/', undefined, {
+    state: opts.state,
+    limit: opts.limit,
+    offset: opts.offset,
+    paginated: 'true',
+  }));
+  const rows: NeutralSandbox[] = (body.rows ?? []).map(rowToNeutral);
+  return { rows, total: body.total ?? rows.length, hasMore: !!body.has_more };
+}
+
 export async function deleteSandbox(auth: AuthCtx, id: string): Promise<void> {
   const full = await resolveFullId(auth, id);
   unwrap<any>(await internalRequest(auth, 'DELETE', '/' + full));

@@ -7,7 +7,7 @@ import { describe, it, expect } from 'bun:test';
 process.env.PT_E2B_DOMAIN = 'e2b.example.dev';
 
 describe('e2b host matchers', async () => {
-  const { matchE2bApiHost, matchEnvdHost, ENVD_PORT, e2bDomainConfigured } = await import('./e2b/host');
+  const { matchE2bApiHost, matchEnvdHost, matchE2bServiceHost, ENVD_PORT, e2bDomainConfigured } = await import('./e2b/host');
 
   it('configured domain is normalized', () => {
     expect(e2bDomainConfigured()).toBe('e2b.example.dev');
@@ -31,6 +31,21 @@ describe('e2b host matchers', async () => {
     expect(matchEnvdHost('3000-abc123.e2b.example.dev')).toBeNull();
     expect(matchEnvdHost('api.e2b.example.dev')).toBeNull();
     expect(matchEnvdHost(`${ENVD_PORT}-abc.other.dev`)).toBeNull();
+  });
+
+  it('matches an e2b service (non-envd) port host', () => {
+    // a user's own service port → { port, shortId } (re-hosted onto preview proxy)
+    expect(matchE2bServiceHost('3000-abc123.e2b.example.dev')).toEqual({ port: 3000, shortId: 'abc123' });
+    expect(matchE2bServiceHost('8080-abc123.e2b.example.dev:443')).toEqual({ port: 8080, shortId: 'abc123' });
+    // the reserved envd control port is NOT a service host (routes to RPC handler)
+    expect(matchE2bServiceHost(`${ENVD_PORT}-abc123.e2b.example.dev`)).toBeNull();
+    // the api control-plane host is not a service host
+    expect(matchE2bServiceHost('api.e2b.example.dev')).toBeNull();
+    // a foreign domain
+    expect(matchE2bServiceHost('3000-abc123.other.dev')).toBeNull();
+    // out-of-range ports
+    expect(matchE2bServiceHost('0-abc123.e2b.example.dev')).toBeNull();
+    expect(matchE2bServiceHost('70000-abc123.e2b.example.dev')).toBeNull();
   });
 });
 

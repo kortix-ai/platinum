@@ -4,7 +4,7 @@ title: AI agents
 description: MCP server, agent skill, llms.txt, OpenAPI — wire Platinum into any agent.
 ---
 
-Platinum plugs into any agent through an MCP server, an agent skill, llms.txt, and an OpenAPI spec. Each sandbox is an isolated microVM — a safe place to run agent-generated code. Start with the [Quickstart](quickstart.md), then the [TypeScript](sdk/typescript.md) or [Python](sdk/python.md) SDK.
+Each sandbox is an isolated microVM — a safe place to run agent-generated code. Point a tool-calling agent at the MCP server below, or drive Platinum directly from the [SDK](sdk/typescript.md).
 
 ## Run the MCP server
 

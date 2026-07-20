@@ -53,11 +53,17 @@ func allocIP() (int, string, string, error) {
 	for tries := 0; tries < (ipMaxNum - ipMinNum + 1); tries++ {
 		n := nextIPNum
 		nextIPNum++
-		if nextIPNum > ipMaxNum { nextIPNum = ipMinNum }
+		if nextIPNum > ipMaxNum {
+			nextIPNum = ipMinNum
+		}
 		// Skip .0 and .255 host octets (broadcast/network addresses).
 		lo := n & 0xff
-		if lo == 0 || lo == 255 { continue }
-		if usedIPs[n] { continue }
+		if lo == 0 || lo == 255 {
+			continue
+		}
+		if usedIPs[n] {
+			continue
+		}
 		usedIPs[n] = true
 		ip := encodeIP(n)
 		hi := (n >> 8) & 0xff
@@ -68,7 +74,9 @@ func allocIP() (int, string, string, error) {
 }
 
 func releaseIP(o int) {
-	ipMu.Lock(); delete(usedIPs, o); ipMu.Unlock()
+	ipMu.Lock()
+	delete(usedIPs, o)
+	ipMu.Unlock()
 }
 
 func setupTAP(tapName, mac string) error {

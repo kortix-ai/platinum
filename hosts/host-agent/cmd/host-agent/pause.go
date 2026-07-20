@@ -34,8 +34,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -153,15 +153,25 @@ func stopDiskOnly(sandboxID string, v *vmEntry, reason string) error {
 	if cpu == 0 || ramMb == 0 {
 		var prev stopSnapMeta
 		if pb, perr := os.ReadFile(filepath.Join(snapDir, "stop-meta.json")); perr == nil && json.Unmarshal(pb, &prev) == nil {
-			if cpu == 0 { cpu = prev.Cpu }
-			if ramMb == 0 { ramMb = prev.RamMb }
+			if cpu == 0 {
+				cpu = prev.Cpu
+			}
+			if ramMb == 0 {
+				ramMb = prev.RamMb
+			}
 		}
 	}
-	if err := os.RemoveAll(snapDir); err != nil { return err }
-	if err := os.MkdirAll(snapDir, 0755); err != nil { return err }
+	if err := os.RemoveAll(snapDir); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(snapDir, 0755); err != nil {
+		return err
+	}
 	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: cpu, RamMb: ramMb, Cid: v.vsockCid, DiskOnly: true}
 	mb, _ := json.Marshal(meta)
-	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil { return err }
+	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil {
+		return err
+	}
 	stopVMKeepDisk(sandboxID)
 	_ = os.Remove(ondemandMarkerPath(v.jailDir)) // VM is down; provenance resets
 	// A PRIOR full stop may have uploaded snap refs to S3 and persisted the
@@ -185,14 +195,15 @@ func stopDiskOnly(sandboxID string, v *vmEntry, reason string) error {
 // snapshotting it captures a process pileup that the next resume RESTORES (a
 // "poisoned" snapshot — the box comes back wedged/FD-exhausted and 502s). Three
 // signatures, any of which trips a disk-only stop (→ clean cold-boot on resume):
-//   1. STUCK `mountpoint` procs — the incident's EXACT signature. A clean guest
-//      has ZERO (the host no longer runs `mountpoint -q`), so even a few is poison;
-//      this catches mild cases (e.g. 25) that a raw total-D threshold would miss.
-//   2. a large generic uninterruptible-sleep (D) pileup — backstop for any other
-//      stuck-IO wedge.
-//   3. the guest so FD/PID-exhausted it can't even FORK the probe ("too many open
-//      files" / "pipe alloc" / "cannot allocate") — the suffocated end-state,
-//      whose empty stdout would otherwise read as healthy.
+//  1. STUCK `mountpoint` procs — the incident's EXACT signature. A clean guest
+//     has ZERO (the host no longer runs `mountpoint -q`), so even a few is poison;
+//     this catches mild cases (e.g. 25) that a raw total-D threshold would miss.
+//  2. a large generic uninterruptible-sleep (D) pileup — backstop for any other
+//     stuck-IO wedge.
+//  3. the guest so FD/PID-exhausted it can't even FORK the probe ("too many open
+//     files" / "pipe alloc" / "cannot allocate") — the suffocated end-state,
+//     whose empty stdout would otherwise read as healthy.
+//
 // Bounded: the guest's own `ps`, 6s host ceiling. Fail-OPEN on a vsock TRANSPORT
 // error (a transient dial/timeout must never needlessly cold-boot a healthy box) —
 // only a guest that actually ANSWERS wedged degrades to a disk-only stop.
@@ -230,13 +241,17 @@ func guestWedged(sandboxID string) (bool, error) {
 }
 
 func pauseAndSave(sandboxID string) error {
-	vmsMu.Lock(); v, ok := vms[sandboxID]; vmsMu.Unlock()
+	vmsMu.Lock()
+	v, ok := vms[sandboxID]
+	vmsMu.Unlock()
 	if !ok {
 		// vms map lost the entry across a host-agent restart and recoverRunningVMs
 		// missed it. Try to recover-on-demand from disk: if the sandbox dir + a live
 		// api.sock are present, reconstruct the vmEntry from CH info and proceed.
 		recovered, err := recoverOneFromDisk(sandboxID)
-		if err != nil { return fmt.Errorf("sandbox %s not running on this host: %w", sandboxID, err) }
+		if err != nil {
+			return fmt.Errorf("sandbox %s not running on this host: %w", sandboxID, err)
+		}
 		v = recovered
 	}
 
@@ -249,7 +264,11 @@ func pauseAndSave(sandboxID string) error {
 	mu := getSnapUploadLock(sandboxID)
 	mu.Lock()
 	holdsMu := true
-	defer func() { if holdsMu { mu.Unlock() } }()
+	defer func() {
+		if holdsMu {
+			mu.Unlock()
+		}
+	}()
 
 	// Warm forks (restore_clone-origin, detectable by the clone's snap/ dir)
 	// get DISK-ONLY stop semantics: CH v52 can't reliably re-snapshot a
@@ -307,8 +326,12 @@ func pauseAndSave(sandboxID string) error {
 	}
 
 	snapDir := filepath.Join(v.jailDir, "stop-snap")
-	if err := os.RemoveAll(snapDir); err != nil { return err }
-	if err := os.MkdirAll(snapDir, 0755); err != nil { return err }
+	if err := os.RemoveAll(snapDir); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(snapDir, 0755); err != nil {
+		return err
+	}
 
 	t := time.Now()
 	// ch-remote talks to CH over its API socket; CombinedOutput() blocks until
@@ -355,7 +378,9 @@ func pauseAndSave(sandboxID string) error {
 
 	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: v.cpu, RamMb: v.ramMb}
 	mb, _ := json.Marshal(meta)
-	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil { return err }
+	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil {
+		return err
+	}
 
 	// Capture jailDir before stopVMKeepDisk clears the vmEntry — we need it
 	// for the async S3 upload below.
@@ -414,9 +439,13 @@ func loadAndResume(sandboxID string) (string, error) {
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	snapDir := filepath.Join(jailDir, "stop-snap")
 	mb, err := os.ReadFile(filepath.Join(snapDir, "stop-meta.json"))
-	if err != nil { return "", fmt.Errorf("read stop-meta: %w", err) }
+	if err != nil {
+		return "", fmt.Errorf("read stop-meta: %w", err)
+	}
 	var meta stopSnapMeta
-	if err := json.Unmarshal(mb, &meta); err != nil { return "", err }
+	if err := json.Unmarshal(mb, &meta); err != nil {
+		return "", err
+	}
 
 	// Rotate ch.log one-deep before this session spawns its CH. The log is
 	// opened O_APPEND across CH sessions in the same jailDir, so a stale
@@ -436,7 +465,9 @@ func loadAndResume(sandboxID string) (string, error) {
 		src := filepath.Join(jailDir, "rootfs-resume-src.ext4")
 		live := filepath.Join(jailDir, "rootfs.ext4")
 		if _, err := os.Stat(live); err == nil {
-			if err := os.Rename(live, src); err != nil { return "", fmt.Errorf("disk-only resume: stage rootfs: %w", err) }
+			if err := os.Rename(live, src); err != nil {
+				return "", fmt.Errorf("disk-only resume: stage rootfs: %w", err)
+			}
 		} else if _, serr := os.Stat(src); serr != nil {
 			return "", fmt.Errorf("disk-only resume: rootfs missing at %s", live)
 		} // else: prior attempt already staged src — reuse it
@@ -471,7 +502,9 @@ func loadAndResume(sandboxID string) (string, error) {
 	// Per-step breadcrumb: each step logs elapsed-from-t0 so the next
 	// failure points at the exact stuck phase (TAP / vfsd / CH start /
 	// api.sock-ready / resume / guest-ready) without strace.
-	step := func(name string) { log.Printf("[host-agent] resume %s step=%s elapsed=%dms", sandboxID, name, time.Since(t).Milliseconds()) }
+	step := func(name string) {
+		log.Printf("[host-agent] resume %s step=%s elapsed=%dms", sandboxID, name, time.Since(t).Milliseconds())
+	}
 
 	// Reserve the IP slot (it was released on stop). Keep the index so the
 	// error paths below can release it — otherwise a failed resume leaks the
@@ -480,12 +513,16 @@ func loadAndResume(sandboxID string) (string, error) {
 	ipIdx := -1
 	if n, _ := fmt.Sscanf(meta.IP, "10.42.%d.%d", &hi, &lo); n == 2 {
 		ipIdx = (hi << 8) | lo
-		ipMu.Lock(); usedIPs[ipIdx] = true; ipMu.Unlock()
+		ipMu.Lock()
+		usedIPs[ipIdx] = true
+		ipMu.Unlock()
 	}
 	// Recreate TAP with the same name+MAC so the snapshot's net config matches.
 	teardownTAP(meta.Tap) // best-effort cleanup of any zombie
 	if err := setupTAP(meta.Tap, meta.Mac); err != nil {
-		if ipIdx >= 0 { releaseIP(ipIdx) }
+		if ipIdx >= 0 {
+			releaseIP(ipIdx)
+		}
 		return "", fmt.Errorf("setupTAP %s: %w", meta.Tap, err)
 	}
 	step("tap-ready")
@@ -554,11 +591,14 @@ func loadAndResume(sandboxID string) (string, error) {
 		"--seccomp", "true",
 	}
 	cmd := launchCH(sandboxID, meta.Cpu, meta.RamMb, args)
-	chLog := openLogShared(jailDir, "ch.log"); cmd.Stdout, cmd.Stderr = chLog, chLog
+	chLog := openLogShared(jailDir, "ch.log")
+	cmd.Stdout, cmd.Stderr = chLog, chLog
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		teardownTAP(meta.Tap)
-		if ipIdx >= 0 { releaseIP(ipIdx) }
+		if ipIdx >= 0 {
+			releaseIP(ipIdx)
+		}
 		return "", fmt.Errorf("ch start: %w", err)
 	}
 	step("ch-spawned")
@@ -588,8 +628,13 @@ func loadAndResume(sandboxID string) (string, error) {
 	{
 		deadline := time.Now().Add(10 * time.Second)
 		for {
-			if _, perr := chRemoteCtx(apiSock, 3*time.Second, "ping"); perr == nil { break }
-			if time.Now().After(deadline) { stopVMKeepDisk(sandboxID); return "", fmt.Errorf("ch api.sock never reached pingable state") }
+			if _, perr := chRemoteCtx(apiSock, 3*time.Second, "ping"); perr == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				stopVMKeepDisk(sandboxID)
+				return "", fmt.Errorf("ch api.sock never reached pingable state")
+			}
 			time.Sleep(20 * time.Millisecond)
 		}
 	}

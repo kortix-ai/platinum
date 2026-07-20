@@ -38,3 +38,24 @@ export function matchEnvdHost(hostHeader: string): { shortId: string } | null {
   if (parseInt(m[1]) !== ENVD_PORT) return null;
   return { shortId: m[2] };
 }
+
+// `<port>-<shortId>.<PT_E2B_DOMAIN>` where <port> is the user's OWN service
+// port — the URL the e2b SDK builds from `sandbox.getHost(port)` to reach a
+// port the sandbox exposed publicly. Same parse as matchEnvdHost, but requires
+// a NON-envd port in 1..65535 (the envd control port routes to the RPC handler
+// above; this is real HTTP/WS traffic destined for the guest). Returns
+// { port, shortId }, or null for the envd port, `api.<domain>`, a foreign
+// domain, or an out-of-range port. server.ts re-hosts a match onto the existing
+// sandbox-preview gateway (PT_SBX_DOMAIN).
+export function matchE2bServiceHost(hostHeader: string): { port: number; shortId: string } | null {
+  if (!E2B_DOMAIN) return null;
+  const host = hostHeader.toLowerCase().split(':')[0];
+  if (!host.endsWith('.' + E2B_DOMAIN)) return null;
+  const first = host.split('.')[0] ?? '';
+  const m = first.match(/^(\d+)-([a-z0-9]+)$/);
+  if (!m) return null;
+  const port = parseInt(m[1]);
+  if (port === ENVD_PORT) return null;
+  if (port < 1 || port > 65535) return null;
+  return { port, shortId: m[2] };
+}

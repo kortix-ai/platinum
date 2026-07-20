@@ -42,8 +42,10 @@ import (
 //   - Materializer's m.parallel default in NewMaterializer
 //
 // Scaling history:
-//   8  → 16 halved cold-spawn for kortix-computer (8 GiB, ~4k chunks).
-//   16 → 64 was the cross-host fast-resume tuning above.
+//
+//	8  → 16 halved cold-spawn for kortix-computer (8 GiB, ~4k chunks).
+//	16 → 64 was the cross-host fast-resume tuning above.
+//
 // The 256 hard ceiling exists because minio-go opens one fresh TCP
 // connection per in-flight request; past ~128 the host runs out of
 // fd budget under burst and connection setup churn eats the gains.
@@ -80,8 +82,8 @@ type Manifest struct {
 	ChunkSize  int      `json:"chunkSize"`
 	TotalSize  int64    `json:"totalSize"`
 	ChunkCount int      `json:"chunkCount"`
-	HashAlgo   string   `json:"hashAlgo"`   // always "sha256" for now
-	Chunks     []string `json:"chunks"`     // hex SHA-256, length == ChunkCount
+	HashAlgo   string   `json:"hashAlgo"` // always "sha256" for now
+	Chunks     []string `json:"chunks"`   // hex SHA-256, length == ChunkCount
 }
 
 // Validate sanity-checks a manifest read from S3. Returns an error

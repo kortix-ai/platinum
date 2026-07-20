@@ -196,13 +196,14 @@ func restoreFromBundle(bundle, canonical string) (bool, error) {
 
 // ensureGuestModules guarantees the canonical guest-kernel modules dir
 // (_kernel/modules/<guest-kver>) is present + complete, self-healing from:
-//   0. the durable co-located bundle (_kernel/modules-<guest-kver>.tar.zst) — the
-//      only source independent of host-kernel drift + apt-archive availability;
-//   1. an on-host modules tree for the EXACT guest kver (present iff the host
-//      is/was running it), preferring /usr/lib then /lib (usrmerge);
-//   2. failing that, `apt-get install linux-modules-<guest-kver>` from the
-//      Ubuntu archive (the superseded kernel's package is still installable
-//      long after autoremove stripped its files), then source (1) again.
+//  0. the durable co-located bundle (_kernel/modules-<guest-kver>.tar.zst) — the
+//     only source independent of host-kernel drift + apt-archive availability;
+//  1. an on-host modules tree for the EXACT guest kver (present iff the host
+//     is/was running it), preferring /usr/lib then /lib (usrmerge);
+//  2. failing that, `apt-get install linux-modules-<guest-kver>` from the
+//     Ubuntu archive (the superseded kernel's package is still installable
+//     long after autoremove stripped its files), then source (1) again.
+//
 // After any successful (1)/(2) stage it writes the (0) bundle, so a host that
 // heals once can always heal thereafter — even after it drifts and the archive
 // drops the kernel. Only if ALL are impossible does it return an actionable error

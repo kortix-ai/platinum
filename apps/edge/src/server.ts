@@ -437,7 +437,7 @@ async function forwardViaRawSocket(opts: {
         if (chunkExpectSize) {
           const nl = indexOfCRLF(chunkBuf);
           if (nl < 0) return;
-          const line = new TextDecoder('latin1').decode(chunkBuf.subarray(0, nl));
+          const line = new TextDecoder('windows-1252').decode(chunkBuf.subarray(0, nl));
           const sizeHex = line.split(';')[0].trim();
           chunkRemaining = parseInt(sizeHex, 16);
           chunkBuf = chunkBuf.subarray(nl + 2);
@@ -467,7 +467,7 @@ async function forwardViaRawSocket(opts: {
       if (end < 0) return false;
       const headBytes = raw.subarray(0, end);
       const rest = raw.subarray(end + 4);
-      const headText = new TextDecoder('latin1').decode(headBytes);
+      const headText = new TextDecoder('windows-1252').decode(headBytes);
       const lines = headText.split('\r\n');
       const status = parseInt((lines[0].split(' ')[1] ?? '502').trim()) || 502;
       const respHeaders = new Headers();
@@ -654,7 +654,7 @@ const server = Bun.serve<WSData>({
       fwHeaders['x-forwarded-for'] = srv.requestIP(req)?.address ?? '';
       fwHeaders['x-forwarded-host'] = host;
 
-      const ok = srv.upgrade<WSData>(req, {
+      const ok = srv.upgrade(req, {
         data: {
           upstreamUrl,
           upstreamHeaders: fwHeaders,

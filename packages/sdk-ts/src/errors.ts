@@ -97,17 +97,6 @@ export class PlatinumTimeoutError extends PlatinumError {
   }
 }
 
-/** The caller cancelled the request through an external AbortSignal (distinct
- *  from the SDK's own timeout timer, which raises PlatinumTimeoutError). status
- *  is always 0. This is NOT a timeout and must never be turned into a retry —
- *  the caller asked to stop waiting. */
-export class PlatinumCancelledError extends PlatinumError {
-  constructor(body: unknown, message: string, code = 'cancelled') {
-    super(0, body, message, code);
-    this.name = 'PlatinumCancelledError';
-  }
-}
-
 /** Transport failure — DNS, refused connection, TLS, socket reset. status is
  *  always 0; `.cause` carries the underlying runtime error. */
 export class PlatinumConnectionError extends PlatinumError {

@@ -25,7 +25,9 @@ import (
 
 func createVolume(volumeID string, sizeGb int) (string, error) {
 	dir := filepath.Join(dataRoot, "volumes")
-	if err := os.MkdirAll(dir, 0755); err != nil { return "", err }
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return "", err
+	}
 	path := filepath.Join(dir, volumeID+".ext4")
 	// truncate (sparse) — only consumes actual bytes written
 	if out, err := exec.Command("truncate", "-s", fmt.Sprintf("%dG", sizeGb), path).CombinedOutput(); err != nil {
@@ -45,13 +47,17 @@ func createVolume(volumeID string, sizeGb int) (string, error) {
 // /sys is always populated.
 func listGuestVdaLetters(sandboxID string) (map[string]bool, error) {
 	res, err := guestExec(sandboxID, []string{"sh", "-c", "ls /sys/class/block/ 2>/dev/null | grep -E '^vd[a-z]+$'"}, 5*time.Second)
-	if err != nil { return nil, fmt.Errorf("guestExec ls /sys/class/block: %w", err) }
+	if err != nil {
+		return nil, fmt.Errorf("guestExec ls /sys/class/block: %w", err)
+	}
 	m := res.(map[string]any)
 	out, _ := m["stdout"].(string)
 	letters := make(map[string]bool)
 	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
 		line = strings.TrimSpace(line)
-		if line != "" { letters[line] = true }
+		if line != "" {
+			letters[line] = true
+		}
 	}
 	return letters, nil
 }
@@ -61,13 +67,21 @@ func listGuestVdaLetters(sandboxID string) (map[string]bool, error) {
 // which /dev/vd? the new device gets, so we diff the listing before/after.
 // Returns the assigned guest device path (e.g. /dev/vdb).
 func attachVolume(sandboxID, volumeID, backingPath, mountPath string) (string, error) {
-	vmsMu.Lock(); v, ok := vms[sandboxID]; vmsMu.Unlock()
-	if !ok || v.apiSock == "" { return "", fmt.Errorf("sandbox %s not running on this host", sandboxID) }
-	if _, err := os.Stat(backingPath); err != nil { return "", fmt.Errorf("backing path %s: %w", backingPath, err) }
+	vmsMu.Lock()
+	v, ok := vms[sandboxID]
+	vmsMu.Unlock()
+	if !ok || v.apiSock == "" {
+		return "", fmt.Errorf("sandbox %s not running on this host", sandboxID)
+	}
+	if _, err := os.Stat(backingPath); err != nil {
+		return "", fmt.Errorf("backing path %s: %w", backingPath, err)
+	}
 
 	// 1. Snapshot existing /dev/vd? letters in the guest.
 	before, err := listGuestVdaLetters(sandboxID)
-	if err != nil { return "", err }
+	if err != nil {
+		return "", err
+	}
 
 	// 2. ch-remote add-disk. CH spec: --disk path=...,readonly=off,id=...
 	// id is opaque to CH but we use it to locate the device on detach.
@@ -98,9 +112,14 @@ func attachVolume(sandboxID, volumeID, backingPath, mountPath string) (string, e
 		after, err := listGuestVdaLetters(sandboxID)
 		if err == nil {
 			for k := range after {
-				if !before[k] { newDev = "/dev/" + k; break }
+				if !before[k] {
+					newDev = "/dev/" + k
+					break
+				}
 			}
-			if newDev != "" { break }
+			if newDev != "" {
+				break
+			}
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
@@ -169,20 +188,30 @@ MAJ=${DEVPAIR%%:*}; MIN=${DEVPAIR##*:}
 // for an int value, masking real exec failures.
 func exitCodeOf(rm map[string]any) int {
 	switch v := rm["exit_code"].(type) {
-	case int:     return v
-	case int64:   return int(v)
-	case float64: return int(v)
-	default:      return 0
+	case int:
+		return v
+	case int64:
+		return int(v)
+	case float64:
+		return int(v)
+	default:
+		return 0
 	}
 }
 func asString(v any) string {
-	if s, ok := v.(string); ok { return s }
+	if s, ok := v.(string); ok {
+		return s
+	}
 	return ""
 }
 
 func detachVolume(sandboxID, volumeID, mountPath, devicePath string) error {
-	vmsMu.Lock(); v, ok := vms[sandboxID]; vmsMu.Unlock()
-	if !ok || v.apiSock == "" { return fmt.Errorf("sandbox %s not running on this host", sandboxID) }
+	vmsMu.Lock()
+	v, ok := vms[sandboxID]
+	vmsMu.Unlock()
+	if !ok || v.apiSock == "" {
+		return fmt.Errorf("sandbox %s not running on this host", sandboxID)
+	}
 
 	// 1. Flush dirty pages, then real umount. Lazy umount is tempting because
 	// a normal umount fails if a process has files open on the mount — but

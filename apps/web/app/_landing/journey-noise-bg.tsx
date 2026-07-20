@@ -24,9 +24,13 @@ export default function JourneyNoiseBg() {
 
   useEffect(() => {
     return subscribeProgress((p) => {
-      // hide the backdrop while in the atom band
+      // hide the backdrop while in the atom band; at full fade also drop it
+      // from compositing entirely so the shader canvas stops costing GPU
       const atom = smoothstep(0.45, 0.52, p) * (1 - smoothstep(0.64, 0.71, p));
-      if (ref.current) ref.current.style.opacity = String(1 - atom);
+      if (ref.current) {
+        ref.current.style.opacity = String(1 - atom);
+        ref.current.style.visibility = atom > 0.98 ? 'hidden' : 'visible';
+      }
     });
   }, []);
 

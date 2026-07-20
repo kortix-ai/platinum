@@ -32,8 +32,16 @@ function fail(c: any, e: unknown) {
 export const daytonaCompatRoute = new Hono<{ Variables: Vars }>();
 
 function toolboxBase(c: any): string {
-  const origin = new URL(c.req.url).origin;
-  return origin + (c.req.path.startsWith('/api/daytona/') ? '/api/daytona/toolbox' : '/toolbox');
+  const u = new URL(c.req.url);
+  // This URL is handed to the vendor SDK, which fetches it from OUTSIDE — so it
+  // must be the public, client-reachable URL. Behind a TLS-terminating proxy
+  // (Cloudflare) the origin receives plain http, so `u.protocol` is `http:` even
+  // though the public scheme is https; handing the SDK an http:// toolbox URL
+  // makes every process/fs call fail (origin refuses the http origin-pull).
+  // Trust x-forwarded-proto for the scheme; the host is already the public host.
+  const proto = c.req.header('x-forwarded-proto')?.split(',')[0]?.trim() || u.protocol.replace(/:$/, '');
+  const path = c.req.path.startsWith('/api/daytona/') ? '/api/daytona/toolbox' : '/toolbox';
+  return `${proto}://${u.host}${path}`;
 }
 
 function mapped(c: any, sbx: any) {
@@ -83,7 +91,35 @@ daytonaCompatRoute.get('/', async (c) => {
     const fingerprint = paginationFingerprint(filters);
     const offset = decodeCursor(c.req.query('cursor'), fingerprint);
     const limit = pageSize(c.req.query('limit'), 20, 100);
-    let rows = await svc.listSandboxes(c.get('auth'));
+
+    // Daytona state vocabulary → native. `started` is Daytona's word for a
+    // running box; everything else forwards verbatim. Dedupe so a client asking
+    // for both `started` and `running` collapses to one native state.
+    const nativeStates = [...new Set(filters.states.map((s) => (s === 'started' ? 'running' : s)))];
+    // Forward a single native state to the DB so it narrows before we adapt. When
+    // ≥2 distinct native states are requested we cannot express that as one
+    // `?state=` filter, so we fetch-all and filter in memory.
+    const forwardState = nativeStates.length === 1 ? nativeStates[0] : undefined;
+
+    // FAST PATH: no Daytona-only filter, the default createdAt-desc order, and at
+    // most one native state → a single paginated DB page (offset/limit/state all
+    // pushed down). No fetch-all, no in-memory sort/slice.
+    const daytonaOnlyFilter = !!(
+      filters.id || filters.name || filters.labels ||
+      filters.snapshots.length || filters.targets.length ||
+      filters.minCpu || filters.maxCpu || filters.minMemory || filters.maxMemory ||
+      filters.minDisk || filters.maxDisk || filters.createdAfter || filters.createdBefore
+    );
+    if (!daytonaOnlyFilter && filters.sort === 'createdAt' && filters.order === 'desc' && nativeStates.length <= 1) {
+      const page = await svc.listSandboxesPage(c.get('auth'), { state: forwardState, limit, offset });
+      const items = page.rows.map((s) => mapped(c, s));
+      const nextCursor = page.hasMore ? encodeCursor({ offset: offset + items.length, fingerprint }) : null;
+      return c.json({ items, nextCursor, total: page.total });
+    }
+
+    // SLOW PATH: fetch-all-then-filter, but narrow at the DB when a single native
+    // state is resolvable so the in-memory pass starts from a smaller set.
+    let rows = await svc.listSandboxes(c.get('auth'), forwardState ? { state: forwardState } : undefined);
     let labels: Record<string, string> = {};
     if (filters.labels) try { labels = JSON.parse(filters.labels); } catch { throw new CompatError(400, 'labels must be valid JSON', 'invalid_request'); }
     const n = (v: string) => v === '' ? undefined : Number(v);

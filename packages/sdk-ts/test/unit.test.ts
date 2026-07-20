@@ -5,7 +5,7 @@ import {
   Platinum, Sandbox, Template, ExecResult,
   PlatinumError, ValidationError, AuthenticationError, ForbiddenError,
   NotFoundError, ConflictError, RateLimitError, ServerError,
-  PlatinumTimeoutError, PlatinumConnectionError, PlatinumCancelledError,
+  PlatinumTimeoutError, PlatinumConnectionError,
 } from '../src/index.js';
 
 type Call = { method: string; url: URL; body?: string };
@@ -27,6 +27,22 @@ const json = (status: number, body: unknown, headers?: Record<string, string>) =
 function client(routes: (call: Call) => Response | Promise<Response>) {
   const m = mockFetch(routes);
   return { dn: new Platinum({ token: 'tok', apiUrl: 'http://t', fetch: m.fetch }), calls: m.calls };
+}
+
+/** A fetch that answers 200 with a body stream that never closes — but errors
+ *  the moment its AbortSignal fires, so a consumer's arrayBuffer()/reader.read()
+ *  rejects. Reproduces a server that sends headers then stalls the body. */
+function stalledFetch(): typeof fetch {
+  return ((_url: any, init: any) => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const sig: AbortSignal | undefined = init?.signal;
+        const onAbort = () => { try { controller.error(new DOMException('aborted', 'AbortError')); } catch { /* already closed */ } };
+        if (sig) { if (sig.aborted) onAbort(); else sig.addEventListener('abort', onAbort); }
+      },
+    });
+    return Promise.resolve(new Response(stream, { status: 200 }));
+  }) as typeof fetch;
 }
 
 describe('constructor', () => {
@@ -123,25 +139,25 @@ describe('cancellation (external AbortSignal)', () => {
   const canceler = (timeoutMs = 60_000) =>
     new Platinum({ token: 't', apiUrl: 'http://t', timeoutMs, fetch: hangUntilAbort });
 
-  test('an external signal aborting mid-flight → PlatinumCancelledError (NOT a timeout)', async () => {
+  test('an external signal aborting mid-flight → PlatinumConnectionError (NOT a timeout)', async () => {
     const ac = new AbortController();
     const dn = canceler();                                  // timer would take 60s — never fires
     const p = dn.request('GET', '/v1/me', undefined, { signal: ac.signal });
     setTimeout(() => ac.abort(), 5);                        // abort while the request is in flight
     let err: unknown;
     try { await p; } catch (e) { err = e; }
-    expect(err).toBeInstanceOf(PlatinumCancelledError);
+    expect(err).toBeInstanceOf(PlatinumConnectionError);
     expect(err).toBeInstanceOf(PlatinumError);              // still in the typed family
     expect(err).not.toBeInstanceOf(PlatinumTimeoutError);   // the key distinction
-    expect((err as PlatinumError).code).toBe('cancelled');
+    expect((err as Error).message).toContain('aborted by caller');
   });
 
-  test('a pre-aborted signal rejects immediately with PlatinumCancelledError (no hang)', async () => {
+  test('a pre-aborted signal rejects immediately with PlatinumConnectionError (no hang)', async () => {
     const ac = new AbortController();
     ac.abort();
     const dn = canceler();
     await expect(dn.request('GET', '/v1/me', undefined, { signal: ac.signal }))
-      .rejects.toBeInstanceOf(PlatinumCancelledError);
+      .rejects.toBeInstanceOf(PlatinumConnectionError);
   });
 
   test('the timer still wins when the signal never aborts → PlatinumTimeoutError', async () => {
@@ -150,7 +166,7 @@ describe('cancellation (external AbortSignal)', () => {
     let err: unknown;
     try { await dn.request('GET', '/v1/me', undefined, { signal: ac.signal }); } catch (e) { err = e; }
     expect(err).toBeInstanceOf(PlatinumTimeoutError);
-    expect(err).not.toBeInstanceOf(PlatinumCancelledError);
+    expect(err).not.toBeInstanceOf(PlatinumConnectionError);
   });
 
   test('no signal → behavior is unchanged (a normal request resolves)', async () => {
@@ -170,7 +186,7 @@ describe('cancellation (external AbortSignal)', () => {
       const ac = new AbortController();
       const p = call(ac.signal);
       setTimeout(() => ac.abort(), 5);
-      await expect(p).rejects.toBeInstanceOf(PlatinumCancelledError);
+      await expect(p).rejects.toBeInstanceOf(PlatinumConnectionError);
     }
   });
 
@@ -186,7 +202,7 @@ describe('cancellation (external AbortSignal)', () => {
     });
     const p = dn.request('GET', '/v1/me', undefined, { signal: ac.signal });
     setTimeout(() => ac.abort(), 5);
-    await expect(p).rejects.toBeInstanceOf(PlatinumCancelledError);
+    await expect(p).rejects.toBeInstanceOf(PlatinumConnectionError);
     expect(hits).toBe(1);
   });
 });
@@ -388,24 +404,74 @@ describe('Template builder', () => {
   });
 
   test('build() works with a real Platinum instance (routes through request)', async () => {
-    let polls = 0;
-    const { dn, calls } = client((c) => {
-      if (c.method === 'POST') return json(200, { id: 'tpl_9' });
-      polls++;
-      return json(200, [{ id: 'tpl_9', state: polls > 1 ? 'ready' : 'building' }]);
-    });
+    const { dn, calls } = client((c) =>
+      c.method === 'POST'
+        ? json(200, { id: 'tpl_9' })
+        : json(200, { id: 'tpl_9', state: 'ready', contentHash: 'abc123' }));
     const r = await Template.fromAlpineImage('3.20').build(dn, { name: 'sdk-unit', wait_ms: 60_000 });
     expect(r.state).toBe('ready');
+    // buildLogs/contentHash come straight off the by-id row — no detail re-fetch.
+    expect(r.content_hash).toBe('abc123');
     // the POST used the client's apiUrl (the old code fetched 'undefined/…')
     expect(calls[0].url.origin).toBe('http://t');
+    // polls the by-id row directly, never the full list
+    expect(calls.some((c) => c.method === 'GET' && c.url.pathname === '/v1/templates/tpl_9')).toBe(true);
+    expect(calls.some((c) => c.url.pathname === '/v1/templates')).toBe(false);
   });
 
-  test('build() wait timeout raises PlatinumTimeoutError instead of returning building', async () => {
-    const { dn } = client((c) => c.method === 'POST'
+  test('build() deadline: polls by-id (never the list), throws PlatinumTimeoutError fast', async () => {
+    const { dn, calls } = client((c) => c.method === 'POST'
       ? json(200, { id: 'tpl_9' })
-      : json(200, [{ id: 'tpl_9', state: 'building' }]));
+      : json(200, { id: 'tpl_9', state: 'building' }));   // perpetually building
+    const started = Date.now();
     let err: unknown;
-    try { await Template.fromAlpineImage('3.20').build(dn, { name: 'sdk-unit', wait_ms: 1 }); } catch (e) { err = e; }
+    try { await Template.fromAlpineImage('3.20').build(dn, { name: 'sdk-unit', wait_ms: 250 }); } catch (e) { err = e; }
     expect(err).toBeInstanceOf(PlatinumTimeoutError);
+    expect(Date.now() - started).toBeLessThan(1500);
+    const gets = calls.filter((c) => c.method === 'GET');
+    expect(gets.length).toBeGreaterThan(0);
+    expect(gets.every((c) => c.url.pathname === '/v1/templates/tpl_9')).toBe(true);
+    expect(calls.some((c) => c.url.pathname === '/v1/templates')).toBe(false);
+  });
+});
+
+describe('signal / timeout ownership (C3)', () => {
+  test('files.read: a stalled body times out (own timer spans arrayBuffer())', async () => {
+    // Pre-fix this hung forever: request()'s timer was cleared the moment the
+    // Response was handed back, before the body was ever read.
+    const dn = new Platinum({ token: 't', apiUrl: 'http://t', fetch: stalledFetch() });
+    const sbx = new Sandbox(dn, 'sbx_1');
+    const started = Date.now();
+    let err: unknown;
+    try { await sbx.files.read('/big', { timeoutMs: 100 }); } catch (e) { err = e; }
+    expect(err).toBeInstanceOf(PlatinumTimeoutError);
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  test('files.read: a caller AbortSignal rejects promptly and is NOT a timeout', async () => {
+    const dn = new Platinum({ token: 't', apiUrl: 'http://t', fetch: stalledFetch() });
+    const sbx = new Sandbox(dn, 'sbx_1');
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 50);
+    const started = Date.now();
+    let err: unknown;
+    try { await sbx.files.read('/big', { timeoutMs: 60_000, signal: ac.signal }); } catch (e) { err = e; }
+    expect(err).toBeInstanceOf(PlatinumError);              // typed, not a raw AbortError
+    expect(err).not.toBeInstanceOf(PlatinumTimeoutError);   // user cancel ≠ timeout
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  test('files.watch: a stalled stream times out (own timer spans the reader loop)', async () => {
+    const dn = new Platinum({ token: 't', apiUrl: 'http://t', fetch: stalledFetch() });
+    const sbx = new Sandbox(dn, 'sbx_1');
+    const started = Date.now();
+    let err: unknown;
+    try {
+      // (maxSeconds + 30) * 1000 → ~100 ms watch deadline for the test.
+      const seen: unknown[] = [];
+      for await (const ev of sbx.files.watch('/w', { maxSeconds: -29.9 })) seen.push(ev);
+    } catch (e) { err = e; }
+    expect(err).toBeInstanceOf(PlatinumTimeoutError);
+    expect(Date.now() - started).toBeLessThan(2000);
   });
 });

@@ -2,7 +2,6 @@
 # Internal planning / positioning / deploy-ops notes — kept in the repo for
 # engineers, but never synced into content/docs (so they stay out of the site,
 # search, /llms*.txt, and the Ask-AI corpus). See sync:docs in package.json.
-agents.md
 FEATURES.md
 git.md
 host-disk-layout.md

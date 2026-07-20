@@ -230,7 +230,9 @@ func TestShare_DeleteEmptyPathWipesEntireShare(t *testing.T) {
 // This is inherently non-deterministic, so it is gated behind PT_RACE_TEST=1 and
 // is a STRESS demonstrator, not a CI gate. It fails (= escape proven) if any
 // iteration manages to write outside the share. Run:
-//   PT_RACE_TEST=1 go test -run TOCTOU -race -count=1 ./cmd/host-agent/
+//
+//	PT_RACE_TEST=1 go test -run TOCTOU -race -count=1 ./cmd/host-agent/
+//
 // The correct fix makes this impossible regardless of timing: do the op via
 // openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS) against an fd of the share root
 // (or O_NOFOLLOW on the final component), instead of a check-then-open.

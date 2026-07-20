@@ -1,11 +1,22 @@
 'use client';
 
-// Sticky tab bar for the right scrollable column. Each tab is anchored to
-// a section by id; the bar highlights the section currently in view using
-// IntersectionObserver (no scroll-listener thrash). Click jumps the right
-// pane to the section. Plain DOM scroll, no router involvement.
+// Sticky tab bar for the right scrollable column. Each tab is anchored to a
+// section by id; the bar highlights the section currently under the bar.
+//
+// Deliberately NOT IntersectionObserver-based: an IO trigger band fails at
+// both extremes — the first section's top sits exactly on the band edge at
+// scroll 0 (rounding can exclude it) and the last section may never reach
+// the band at all on tall viewports (not enough content below it). Instead
+// the active tab derives from scroll position: the last section whose top
+// has crossed under the bar wins, and hitting the scroll floor pins the
+// last tab. Deterministic at both ends.
+//
+// Jumps go through Lenis (the scroller's owner) — a native smooth scrollTo
+// fights Lenis's rAF and lands wherever the tug-of-war ends, which is why
+// clicks used to "not stick".
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { getLenis } from './journey-store';
 
 export interface Tab {
   id: string;
@@ -21,36 +32,49 @@ interface Props {
   scrollRoot: React.RefObject<HTMLElement | null>;
 }
 
+const BAR = 60; // sticky bar height / jump offset
+
 export default function ScrollSpyTabs({ tabs, cta, scrollRoot }: Props) {
   const [active, setActive] = useState<string>(tabs[0]?.id ?? '');
+  // while a clicked jump is in flight, the tracker stands down so the
+  // underline stays on the chosen tab instead of sweeping through
+  const lockUntil = useRef(0);
 
   useEffect(() => {
     const root = scrollRoot.current;
     if (!root) return;
+    const ids = tabs.filter((t) => !t.href).map((t) => t.id);
 
-    const sections = tabs
-      .filter(t => !t.href)
-      .map(t => document.getElementById(t.id))
-      .filter((el): el is HTMLElement => !!el);
+    const pick = () => {
+      if (performance.now() < lockUntil.current) return;
+      const sections = ids
+        .map((id) => document.getElementById(id))
+        .filter((el): el is HTMLElement => !!el);
+      if (sections.length === 0) return;
+      // scroll floor → the last section is current even if it's too short
+      // to ever cross under the bar
+      if (root.scrollTop + root.clientHeight >= root.scrollHeight - 2) {
+        setActive(sections[sections.length - 1].id);
+        return;
+      }
+      const rootTop = root.getBoundingClientRect().top;
+      let cur = sections[0].id;
+      for (const s of sections) {
+        if (s.getBoundingClientRect().top - rootTop <= BAR + 2) cur = s.id;
+      }
+      setActive(cur);
+    };
 
-    if (sections.length === 0) return;
-
-    // Top-edge tracking — section becomes "active" when its top hits the
-    // sticky bar (60px down from the scroll root). rootMargin: -60px top,
-    // -55% bottom means at most one section is in the trigger band at a
-    // time, which avoids the wobble you'd get from intersection ratios.
-    const io = new IntersectionObserver(
-      entries => {
-        // Take the first entry that's currently intersecting; if none are,
-        // fall back to the section whose top is closest above the band.
-        const hit = entries.find(e => e.isIntersecting);
-        if (hit) { setActive(hit.target.id); return; }
-      },
-      { root, rootMargin: '-60px 0px -55% 0px', threshold: 0 },
-    );
-
-    sections.forEach(s => io.observe(s));
-    return () => io.disconnect();
+    let raf = 0;
+    const onScroll = () => {
+      if (!raf) raf = requestAnimationFrame(() => { raf = 0; pick(); });
+    };
+    root.addEventListener('scroll', onScroll, { passive: true });
+    pick();
+    return () => {
+      root.removeEventListener('scroll', onScroll);
+      cancelAnimationFrame(raf);
+    };
   }, [tabs, scrollRoot]);
 
   const jump = (t: Tab) => {
@@ -58,14 +82,24 @@ export default function ScrollSpyTabs({ tabs, cta, scrollRoot }: Props) {
     const root = scrollRoot.current;
     const target = document.getElementById(t.id);
     if (!root || !target) return;
-    const targetTop = target.getBoundingClientRect().top - root.getBoundingClientRect().top + root.scrollTop;
-    root.scrollTo({ top: targetTop - 60, behavior: 'smooth' });
+    setActive(t.id); // instant feedback; the tracker converges here anyway
+    lockUntil.current = performance.now() + 1300;
+    const top = target.getBoundingClientRect().top - root.getBoundingClientRect().top + root.scrollTop - BAR;
+    const lenis = getLenis();
+    if (lenis) {
+      lenis.scrollTo(top, { duration: 1.05, onComplete: () => { lockUntil.current = 0; } });
+    } else {
+      root.scrollTo({ top, behavior: 'smooth' });
+    }
   };
 
   return (
     <div
       className="pt-frame-b flex sticky top-0 z-20 pt-tabbar"
-      style={{ background: 'rgba(10,10,12,0.92)', backdropFilter: 'blur(8px)' }}
+      /* near-opaque solid instead of backdrop-filter — the blur forced a
+         repaint of everything under the sticky bar on every scroll frame,
+         and at 0.97 over dark mono content the difference is invisible */
+      style={{ background: 'rgba(10,10,12,0.97)' }}
     >
       {tabs.map(t => (
         <button
@@ -79,12 +113,12 @@ export default function ScrollSpyTabs({ tabs, cta, scrollRoot }: Props) {
         </button>
       ))}
       {/* spacer pushes the primary CTA to the right edge of the bar (desktop);
-          hidden on mobile where the bar scrolls horizontally instead */}
+          hidden on mobile where the four tabs fill the width instead */}
       <div className="pt-tabbar-spacer" style={{ flex: '1 1 auto' }} />
       {cta && (
         <a
           href={cta.href}
-          className="inline-flex items-center justify-center"
+          className="pt-tabbar-cta inline-flex items-center justify-center"
           style={{
             height: 60,
             padding: '0 26px',
@@ -95,6 +129,8 @@ export default function ScrollSpyTabs({ tabs, cta, scrollRoot }: Props) {
             letterSpacing: '0.18em',
             textTransform: 'uppercase',
             transition: 'background 0.16s ease',
+            whiteSpace: 'nowrap',
+            flexShrink: 0,
           }}
           onMouseEnter={e => { (e.currentTarget as HTMLElement).style.background = 'var(--pt-50)'; }}
           onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = 'var(--pt-100)'; }}

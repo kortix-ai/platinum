@@ -3,13 +3,14 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "bun run sync:docs && next dev",
+    "dev": "bun run sync:source && next dev",
     "dev:lite": "NODE_OPTIONS=\"--max-old-space-size=2560\" next dev",
-    "build": "bun run sync:docs && next build",
+    "build": "bun run sync:source && next build",
     "start": "next start",
     "lint": "eslint app components",
-    "typecheck": "tsc --noEmit",
-    "sync:docs": "node scripts/sync-docs.mjs"
+    "typecheck": "bun run sync:source && tsc --noEmit",
+    "sync:docs": "node scripts/sync-docs.mjs",
+    "sync:source": "bun run sync:docs && fumadocs-mdx"
   },
   "dependencies": {
     "@ai-sdk/openai-compatible": "^3.0.5",

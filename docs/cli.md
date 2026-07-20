@@ -160,6 +160,16 @@ See [API keys](api-keys.md) and [Webhooks](webhooks.md).
 | `pt webhook test <id>` | Send a test event. |
 | `pt webhook list` / `rm <id>` | List / delete. |
 
+## Wire up an AI agent
+
+`pt mcp` runs a stdio MCP server and drops it into your coding agent's config. See [AI agents](agents.md) for the tool list and scoping.
+
+| Command | What it does |
+|---|---|
+| `pt mcp init <claude\|cursor\|windsurf>` | Merge the server into the agent's MCP config (backs up to `.bak`; writes no token). |
+| `pt mcp config [--with-token]` | Print the config snippet. `--with-token` embeds a plaintext key for clients that can't read the keychain. |
+| `pt mcp start [--readonly] [--permissions <groups>] [--sandbox <id>]` | Run the server on stdio — agents launch this; you rarely run it by hand. |
+
 ## Call any endpoint
 
 `pt api` reaches the entire [REST API](/docs/api) — anything without a dedicated command is one request away:

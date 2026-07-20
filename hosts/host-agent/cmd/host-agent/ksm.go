@@ -16,9 +16,9 @@ import (
 
 func tuneKSM() {
 	writes := map[string]string{
-		"/sys/kernel/mm/ksm/run":              "1",
-		"/sys/kernel/mm/ksm/pages_to_scan":    "2000",
-		"/sys/kernel/mm/ksm/sleep_millisecs":  "20",
+		"/sys/kernel/mm/ksm/run":                "1",
+		"/sys/kernel/mm/ksm/pages_to_scan":      "2000",
+		"/sys/kernel/mm/ksm/sleep_millisecs":    "20",
 		"/sys/kernel/mm/ksm/merge_across_nodes": "1",
 	}
 	for path, val := range writes {

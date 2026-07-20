@@ -51,7 +51,7 @@ mock.module('../db/client', () => {
 const { authRoute } = await import('./auth');
 
 let currentAuth: any;
-const app = new Hono();
+const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => { c.set('auth', currentAuth); await next(); });
 app.onError((err: any, c: any) =>
   c.json({ error: String(err?.message ?? err), code: 'internal' }, 500));
@@ -64,7 +64,7 @@ async function patchProfile(body: unknown, auth: any = USER) {
   const res = await app.request('/profile', {
     method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
   });
-  return { res, json: await res.json().catch(() => null) };
+  return { res, json: (await res.json().catch(() => null)) as any };
 }
 
 beforeEach(() => { updateCalls = []; avatarUpserts = []; deleteCount = 0; selectQueue = []; });

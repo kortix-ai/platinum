@@ -19,7 +19,10 @@ function format(metres: number): { mant: string; exp: number } {
 
 export default function ScaleHud() {
   const [p, setP] = useState(0);
-  useEffect(() => subscribeProgress(setP), []);
+  // quantize before setState: identical values bail out of rendering, so the
+  // HUD re-renders ~250×/band instead of on every Lenis frame. 1/1500 is far
+  // below the readout's 0.1-mantissa display precision.
+  useEffect(() => subscribeProgress((v) => setP(Math.round(v * 1500) / 1500)), []);
 
   const seg = Math.min(p, 0.999999) * 6;
   const i = Math.min(5, Math.floor(seg));

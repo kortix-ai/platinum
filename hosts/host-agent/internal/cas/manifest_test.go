@@ -67,9 +67,9 @@ func TestChunkSizeForTailChunk(t *testing.T) {
 	// 3.5 chunks: last chunk should be exactly ChunkSize/2
 	m := &Manifest{
 		Version: 1, ChunkSize: ChunkSize, HashAlgo: "sha256",
-		TotalSize: int64(ChunkSize)*3 + int64(ChunkSize)/2,
+		TotalSize:  int64(ChunkSize)*3 + int64(ChunkSize)/2,
 		ChunkCount: 4,
-		Chunks: []string{makeSha(0), makeSha(1), makeSha(2), makeSha(3)},
+		Chunks:     []string{makeSha(0), makeSha(1), makeSha(2), makeSha(3)},
 	}
 	if err := m.Validate(); err != nil {
 		t.Fatalf("validate: %v", err)
@@ -86,9 +86,9 @@ func TestChunkSizeForAlignedSize(t *testing.T) {
 	// Exactly 2 chunks worth, no tail
 	m := &Manifest{
 		Version: 1, ChunkSize: ChunkSize, HashAlgo: "sha256",
-		TotalSize: int64(ChunkSize) * 2,
+		TotalSize:  int64(ChunkSize) * 2,
 		ChunkCount: 2,
-		Chunks: []string{makeSha(0), makeSha(1)},
+		Chunks:     []string{makeSha(0), makeSha(1)},
 	}
 	if got, want := m.chunkSizeFor(1), ChunkSize; got != want {
 		t.Errorf("aligned last chunk size %d, want %d", got, want)

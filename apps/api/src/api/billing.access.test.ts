@@ -48,7 +48,7 @@ const { billingRoute } = await import('./billing');
 
 // Mount under a parent that injects auth + mirrors server.ts's ZodError → 400.
 let currentAuth: any;
-const app = new Hono();
+const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => { c.set('auth', currentAuth); await next(); });
 app.onError((err: any, c: any) => {
   if (err?.name === 'ZodError') return c.json({ error: 'invalid request body', code: 'bad_request', issues: err.issues ?? null }, 400);
@@ -72,7 +72,7 @@ test('member cannot POST /checkout (403)', async () => {
   as(member);
   const r = await post('/checkout', { pack_id: 'p10' });
   expect(r.status).toBe(403);
-  expect((await r.json()).error).toContain('owner/admin only');
+  expect(((await r.json()) as any).error).toContain('owner/admin only');
 });
 
 test('member cannot POST /auto-topup (403, mutation not called)', async () => {

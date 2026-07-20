@@ -166,21 +166,26 @@ export class Template {
     if (waitMs === 0) return { id, name: opts.name, state: 'building' };
     const deadline = Date.now() + waitMs;
     while (Date.now() < deadline) {
-      const all = await req<Array<Record<string, unknown>>>('GET', '/v1/templates');
-      const me = all.find((t) => t.id === id);
+      // Poll the by-id row directly — it already carries buildLogs/contentHash,
+      // so there's no second detail fetch. A transient 404 (the freshly-queued
+      // row isn't visible to this reader yet) just means "keep polling" until
+      // the deadline; any other error propagates.
+      let me: Record<string, unknown> | undefined;
+      try {
+        me = await req<Record<string, unknown>>('GET', `/v1/templates/${id}`);
+      } catch (e) {
+        if (!(e instanceof PlatinumError && e.status === 404)) throw e;
+        me = undefined;
+      }
       const state = me?.state as string | undefined;
       if (me && (state === 'ready' || state === 'failed')) {
-        // The list view strips buildLogs — fetch the detail row for logs/hash
-        // (fall back to whatever the list row carried).
-        let detail: Record<string, unknown> = me;
-        try { detail = await req<Record<string, unknown>>('GET', `/v1/templates/${id}`); } catch { /* keep list row */ }
         return {
           id, name: opts.name, state,
-          build_logs: (detail.buildLogs ?? detail.build_logs ?? undefined) as string | undefined,
-          content_hash: (detail.contentHash ?? detail.content_hash ?? undefined) as string | undefined,
+          build_logs: (me.buildLogs ?? me.build_logs ?? undefined) as string | undefined,
+          content_hash: (me.contentHash ?? me.content_hash ?? undefined) as string | undefined,
         };
       }
-      await new Promise(res => setTimeout(res, 3000));
+      await new Promise(res => setTimeout(res, Math.max(0, Math.min(3000, deadline - Date.now()))));
     }
     // Timing out is an error, not a result — silently returning 'building' was
     // indistinguishable from a real in-progress answer. The build itself keeps

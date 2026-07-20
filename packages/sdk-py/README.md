@@ -7,8 +7,8 @@ sandbox microVMs (one Cloud Hypervisor VM per sandbox, sub-second boots via a wa
 pip install platinum-sdk     # import name: platinum
 ```
 
-Python ≥ 3.9, fully typed (PEP 561). Sync and async clients. Server-side use only —
-never ship an API key into client-side code.
+Python ≥ 3.9, typed (PEP 561 — ships py.typed; mypy --strict clean). Sync and async
+clients. Server-side use only — never ship an API key into client-side code.
 
 ## Quickstart
 
@@ -106,7 +106,6 @@ surface 1:1 (enforced by `tests/test_unit.py::test_async_mirrors_sync_surface`).
 | Lifecycle | `stop`/`start` (optional server-side wait) · `pause`/`resume` · `kill` · `resize` · `fork` · `clone` · `snapshot` · `list_snapshots` · `delete_snapshot` · `restore` · `restore_from_backup` · `archive` · `backup` · `wait_running` · `wait_state` · `refresh` |
 | Run | `exec(argv \| str)` · `sh(script)` · `run_code(code, lang=None)` — defaults to the sandbox's create-time `language` |
 | Files (vsock) | `files.read/write/delete/list/stat/mkdir/exists` · `find` (glob) · `grep` (content) · `replace` (bulk sed) · `watch` (generator of change events) |
-| Share (virtio-fs) | `share.info` · `list` · `stat` · `get` · `put` · `mkdir` · `delete` — bulk transfer, works while stopped |
 | Networking | `expose(port, public=, ttl_seconds=)` · `unexpose` · `exposed_url` · `revoke_expose_token` · `set_egress_policy` · `add_ssh_keys` |
 | Observability | `metrics()` (live cpu/mem/disk) · `usage()` (billed usage) |
 | Platform | `templates.list/get/delete` · `Template` builder · `webhooks.*` · `volumes.*` · `regions.list()` · `me()` · `health.check()` |
@@ -126,8 +125,8 @@ API-key management, audit-log queries, billing.
 ## Limits worth knowing
 
 - **`files.write` bodies must stay ≤ 16 MiB** — larger writes currently truncate and
-  fail through the vsock path. Use `share.put` for anything big (verified fine to
-  hundreds of MiB) and for bulk trees.
+  fail through the vsock path. Split big files into ≤ 16 MiB chunks, or fetch them
+  directly inside the sandbox (`exec` with `wget`).
 - **`exec`/`run_code` are buffered**, not streaming — output arrives after the command
   exits (default timeout 30 s via `timeout_ms`). `run_code` source is capped at 1 MiB.
 - **Template names and minimums are per-deployment.** `pt-base` (busybox — no

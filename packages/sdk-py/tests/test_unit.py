@@ -14,6 +14,7 @@ import pytest
 import platinum
 from platinum import (
     AsyncPlatinum,
+    AsyncSandbox,
     AuthenticationError,
     ConflictError,
     ExecResult,
@@ -51,6 +52,12 @@ def test_token_env_fallback(monkeypatch):
 
 def test_api_url_trailing_slash():
     assert Platinum(token="t", api_url="http://a//").api_url == "http://a"
+
+
+def test_share_removed_from_surface():
+    """virtio-fs share is disabled — neither client exposes `.share`."""
+    assert not hasattr(Sandbox(Platinum(token="t", api_url="http://t"), "sbx_x"), "share")
+    assert not hasattr(AsyncSandbox(AsyncPlatinum(token="t", api_url="http://t"), "sbx_x"), "share")
 
 
 # ── error mapping ──────────────────────────────────────────────────────────

@@ -19,7 +19,7 @@ import { daytonaCompatRoute } from './compat/daytona/router';
 import { daytonaToolboxRoute } from './compat/daytona/toolbox';
 import { e2bControlPlane } from './compat/e2b/controlPlane';
 import { handleEnvdRequest } from './compat/e2b/envd';
-import { e2bDomainConfigured, matchE2bApiHost, matchEnvdHost } from './compat/e2b/host';
+import { e2bDomainConfigured, matchE2bApiHost, matchE2bServiceHost, matchEnvdHost } from './compat/e2b/host';
 import { webhooksRoute } from './api/webhooks';
 import { clusterRoute } from './api/cluster';
 import { billingRoute } from './api/billing';
@@ -1364,13 +1364,52 @@ const server = Bun.serve({
     // Runs BEFORE the sandbox-preview gateway because the envd control host
     // `<49983>-<id>.<domain>` must NOT fall into proxySandboxRequest — it is
     // translated to vsock RPC at the CP, not proxied into the VM. A user's own
-    // service port (`3000-<id>.<domain>`) returns null from matchEnvdHost and
-    // continues to the normal preview/proxy path below.
+    // service port (`3000-<id>.<domain>`, the URL `sandbox.getHost(port)`
+    // returns) IS proxied into the VM: the matchE2bServiceHost branch below
+    // re-hosts it onto the existing sandbox-preview gateway by rewriting the
+    // Host to `<port>-<id>.<PT_SBX_DOMAIN>` and handing it to the very same
+    // proxySandboxRequest / resolveSandboxWebSocketUpgrade path the native
+    // preview URLs use. getHost() URLs only ever serve ports the sandbox exposed
+    // public; the exposed-port + HMAC gate stays enforced downstream at the host
+    // edge, unchanged by this rewrite.
     if (e2bDomainConfigured() && cfgBool(K.COMPAT_E2B_ENABLED)) {
       const incomingHost = req.headers.get('host') ?? '';
       const envd = matchEnvdHost(incomingHost);
       if (envd) return handleEnvdRequest(reqWithPeer, envd.shortId);
       if (matchE2bApiHost(incomingHost)) return e2bControlPlane.fetch(reqWithPeer, srv);
+      const svc = matchE2bServiceHost(incomingHost);
+      if (svc) {
+        // The e2b service URL rides the SAME preview gateway as native
+        // <port>-<id>.<PT_SBX_DOMAIN> URLs. That gateway is only reachable when
+        // PT_SBX_DOMAIN is configured — without it there is no proxy path to
+        // hand off to, so fail loud rather than fall through to the API.
+        const sbxDomain = sandboxDomainConfigured();
+        if (!sbxDomain) {
+          return new Response('preview domain not configured for e2b service URLs', { status: 503 });
+        }
+        const mappedHost = `${svc.port}-${svc.shortId}.${sbxDomain}`;
+        const mappedHeaders = new Headers(reqWithPeer.headers);
+        mappedHeaders.set('host', mappedHost);
+        // proxySandboxRequest / resolveSandboxWebSocketUpgrade re-parse the Host
+        // header themselves (sandboxProxy.ts) so rewriting it is sufficient — no
+        // need to touch the URL or sandboxProxy.ts. x-pt-peer-ip is carried over.
+        const mappedReq = new Request(reqWithPeer, { headers: mappedHeaders });
+        // Mirror the preview block's split EXACTLY:
+        if (req.headers.get('upgrade')?.toLowerCase() === 'websocket') {
+          // srv.upgrade() needs the ORIGINAL Request — reconstructed ones lose
+          // Bun's internal socket reference (verified elsewhere: passing a
+          // rebuilt Request returns false, passing req works). Header parsing
+          // inside resolveSandboxWebSocketUpgrade uses mappedReq so it sees the
+          // rewritten Host (and the stamped x-pt-peer-ip).
+          const r = await resolveSandboxWebSocketUpgrade(mappedReq);
+          if (r.kind === 'response') return r.response;
+          // Bun's type for `data` is too narrow vs runtime — same `as any` cast
+          // the preview/terminal upgrades use. Runtime accepts arbitrary object.
+          const ok = srv.upgrade(req, { data: r.data as any });
+          return ok ? (undefined as any) : new Response('upgrade failed', { status: 500 });
+        }
+        return proxySandboxRequest(mappedReq);
+      }
     }
 
     // Sandbox preview-URL gateway. When PT_SBX_DOMAIN is set and the Host
@@ -1427,7 +1466,7 @@ const server = Bun.serve({
       }
       // Sandbox ownership check — org callers can only terminal into their own
       // sandboxes. Admin bypasses (sees every org).
-      const ok = srv.upgrade(req, { data: { sandboxId, authRole: auth.role, authOrgId: auth.orgId } });
+      const ok = srv.upgrade(req, { data: { sandboxId, authRole: auth.role, authOrgId: auth.orgId } as any });
       return ok ? (undefined as any) : new Response('upgrade failed', { status: 500 });
     }
     return app.fetch(reqWithPeer, srv);
@@ -1510,7 +1549,7 @@ const server = Bun.serve({
                   (ws.data as any) = st;
                   // Forward leftover bytes from the same TCP segment through
                   // the ack-strip path below.
-                  if (end < buf.length) data = buf.subarray(end);
+                  if (end < buf.length) data = Buffer.from(buf.subarray(end));
                   else return;
                 }
                 // The in-VM agent emits ONE length-prefixed JSON frame as

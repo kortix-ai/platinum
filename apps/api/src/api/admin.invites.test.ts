@@ -90,7 +90,7 @@ const { adminRoute } = await import('./admin');
 
 // Build a tiny Hono app that mounts the admin routes with a stubbed auth ctx.
 let currentAuth: any;
-const app = new Hono();
+const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => { c.set('auth', currentAuth); await next(); });
 app.route('/', adminRoute);
 
@@ -113,7 +113,7 @@ test('POST /invites — org-role caller is refused (admin only)', async () => {
     body: JSON.stringify({ email: 'x@y.com', orgId: 'org_1' }),
   });
   expect(res.status).toBe(403);
-  const j = await res.json();
+  const j = await res.json() as any;
   expect(j.error).toBe('admin only');
 });
 
@@ -169,7 +169,7 @@ test('POST /invites — with orgId, existing org, unique email → creates invit
     body: JSON.stringify({ email: 'invitee@example.com', role: 'member', orgId: 'org_1' }),
   });
   expect(res.status).toBe(200);
-  const j = await res.json();
+  const j = await res.json() as any;
   expect(j.email).toBe('invitee@example.com');
   expect(j.role).toBe('member');
   expect(j.orgId).toBe('org_1');
@@ -199,7 +199,7 @@ test('POST /invites — with orgName creates the org, seeds the inviter as owner
     body: JSON.stringify({ email: 'invitee@example.com', orgName: 'Acme Inc' }),
   });
   expect(res.status).toBe(200);
-  const j = await res.json();
+  const j = await res.json() as any;
   expect(j.orgCreated).toBe(true);
   expect(j.orgId).toMatch(/^org_/);
   const orgInsert = inserts.find(i => i.table === 'bauth_organization');
@@ -258,7 +258,7 @@ test('POST /invites — already-a-member returns 409', async () => {
     body: JSON.stringify({ email: 'member@example.com', orgId: 'org_1' }),
   });
   expect(res.status).toBe(409);
-  const j = await res.json();
+  const j = await res.json() as any;
   expect(j.code).toBe('already_member');
 });
 
@@ -277,7 +277,7 @@ test('POST /invites — dedup: still-pending invite returns the existing row', a
     body: JSON.stringify({ email: 'invitee@example.com', orgId: 'org_1' }),
   });
   expect(res.status).toBe(200);
-  const j = await res.json();
+  const j = await res.json() as any;
   expect(j.id).toBe('inv_ABC123');
   expect(j.deduped).toBe(true);
   expect(j.emailed).toBe(false);
@@ -300,7 +300,7 @@ test('POST /invites — pending cap reached returns 429', async () => {
     body: JSON.stringify({ email: 'x@example.com', orgId: 'org_1' }),
   });
   expect(res.status).toBe(429);
-  const j = await res.json();
+  const j = await res.json() as any;
   expect(j.code).toBe('invite_cap_reached');
 });
 
@@ -319,12 +319,12 @@ test('DELETE /invites/:id — pending invite is soft-cancelled and re-revoke is 
   ];
   const r1 = await app.request('/invites/inv_1', { method: 'DELETE' });
   expect(r1.status).toBe(200);
-  expect((await r1.json()).ok).toBe(true);
+  expect(((await r1.json()) as any).ok).toBe(true);
   // A cancelled row shouldn't be updated again.
   const beforeUpdates = updates.length;
   const r2 = await app.request('/invites/inv_1', { method: 'DELETE' });
   expect(r2.status).toBe(200);
-  const j2 = await r2.json();
+  const j2 = await r2.json() as any;
   expect(j2.already).toBe('cancelled');
   expect(updates.length).toBe(beforeUpdates);   // no extra UPDATE fired
 });

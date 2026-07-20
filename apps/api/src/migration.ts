@@ -17,6 +17,7 @@ import { db } from './db/client';
 import { sandboxes, hosts, hostCommands, volumes } from './db/schema';
 import { eq, sql, and, isNull } from 'drizzle-orm';
 import { enqueueHostCommand } from './hostCommandPolicy';
+import { publicRegionForDatacenter } from './regions';
 
 export type MigrateOpts = { targetHostId: string; keepStopped?: boolean };
 
@@ -103,6 +104,28 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   const [tgt] = await db.select().from(hosts).where(eq(hosts.id, opts.targetHostId)).limit(1);
   if (!src) throw new Error('source host row missing');
   if (!tgt) throw new Error('target host not found');
+  // Cross-region gate. The stop-snap rootfs + memory CAS refs live in the
+  // region-local S3 bucket (PT_S3_* is per-CP/region), so a target in another
+  // PUBLIC region could never fetch them — the restore would 404 on a foreign
+  // bucket, stranding a half-migrated row. Refuse loudly instead. Compare PUBLIC
+  // regions, not raw DC codes: two DCs in one region (nl-ams + fr-par ∈ eu-west)
+  // share the bucket and MUST stay migratable. Single-region fleets never trip
+  // this. publicRegionForDatacenter() maps a mapped DC up to its region and
+  // returns the raw code for an UNMAPPED DC — so two different unmapped DCs
+  // resolve to different strings and ARE refused (safe default: can't prove they
+  // share a bucket). A NULL region (hosts.region is NOT NULL, so only defensive)
+  // skips the guard; the microarch gate below still runs.
+  {
+    const srcReg = publicRegionForDatacenter(src.region);
+    const tgtReg = publicRegionForDatacenter(tgt.region);
+    if (srcReg && tgtReg && srcReg !== tgtReg) {
+      throw new Error(
+        `cross-region migration refused: source ${src.id} is in region '${srcReg}' but target ` +
+        `${tgt.id} is in '${tgtReg}'. The S3 CAS snapshot is region-local and can't be fetched ` +
+        `cross-region. Pick a target in '${srcReg}'.`,
+      );
+    }
+  }
   // Snapshot-compatibility gate (see migrationCompatReason for the full rationale).
   {
     const reason = migrationCompatReason(src, tgt);

@@ -9,6 +9,9 @@ import JourneyQuote from './_landing/journey-quote';
 import ScaleHud from './_landing/scale-hud';
 import RightPane from './_landing/right-pane';
 import InstallCode from './_landing/install-code';
+import FeatureWords from './_landing/feature-words';
+import UseCases from './_landing/use-cases';
+import ConsolePreview from './_landing/console-preview';
 import Economics from './_landing/economics';
 import WheelForwarder from './_landing/wheel-forwarder';
 
@@ -59,11 +62,11 @@ export default function Home() {
 
         {/* bottom bar — quiet CTA left, scene quote right (same baseline) */}
         <div
-          className="px-12 pb-12 flex items-end justify-between"
+          className="px-6 pb-8 sm:px-12 sm:pb-12 flex items-end justify-between"
           style={{ flexShrink: 0, position: 'relative', zIndex: 3, gap: '1.5rem' }}
         >
           <div>
-            <a id="hero-cta-primary" href="/dashboard#login" className="pt-cta-quiet">
+            <a id="hero-cta-primary" href="/dashboard#login" className="pt-cta-quiet" style={{ whiteSpace: 'nowrap' }}>
               Get Started <span style={{ marginLeft: 5 }}>→</span>
             </a>
             {/* probe-managed CTA swap target — kept hidden so the probe's
@@ -80,95 +83,66 @@ export default function Home() {
       {/* ───────────────────────── RIGHT (scrollable) ─────────────────────── */}
       <RightPane>
         {/* ── README ───────────────────────────────────────────────────── */}
-        <section id="readme" className="px-14 py-16" style={{ scrollMarginTop: 60 }}>
-          <div className="pt-label mb-6">README</div>
+        <section id="readme" className="px-6 sm:px-10 lg:px-14 py-16" style={{ scrollMarginTop: 60 }}>
+          <div className="pt-band"><span className="pt-label">README</span></div>
 
-          <p style={{
-            color: 'var(--pt-200)',
-            fontSize: 22,
-            lineHeight: 1.45,
-            letterSpacing: '-0.012em',
-            maxWidth: 720,
-            marginBottom: 14,
-          }}>
-            The sandbox cloud for AI agents. Every one isolated in a{' '}
-            <strong style={{ fontWeight: 600, color: 'var(--pt-50)' }}>real VM</strong>, billed by the second.
+          <p className="pt-hero-h1">
+            <span style={{ color: 'var(--pt-100)' }}>The sandbox cloud for AI agents.</span>
           </p>
 
-          <p className="text-[13.5px] leading-relaxed mb-9" style={{ color: 'var(--pt-500)', maxWidth: 660 }}>
-            Stronger isolation than containers. A third of E2B and Daytona's price. Drop-in for their SDKs.
-          </p>
-
-          <div className="pt-label mb-3" style={{ maxWidth: 760 }}>Get started</div>
           <div className="pt-frame" style={{ maxWidth: 760 }}>
             <InstallCode />
           </div>
         </section>
 
-        {/* ── FEATURES (3×3) ───────────────────────────────────────────── */}
-        <section id="features" className="px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
-          <div className="pt-label mb-8">Features</div>
+        {/* ── FEATURES (word list — giant words, gloss on the active row) ── */}
+        <section id="features" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="pt-band"><span className="pt-label">Features</span></div>
+          <FeatureWords />
+        </section>
 
-          <div
-            className="pt-frame grid pt-feature-grid"
-            style={{
-              gridTemplateColumns: 'repeat(3, 1fr)',
-              borderColor: 'var(--pt-800)',
-              gap: 1,
-              background: 'var(--pt-800)',
-            }}
-          >
-            {[
-              { n: '01', t: 'Real isolation.',           b: 'One KVM microVM per sandbox, own kernel. A kernel exploit ends at the VM wall.' },
-              { n: '02', t: 'No lateral movement.',      b: 'No shared network. Nothing to port-scan, no path between tenants.' },
-              { n: '03', t: 'Stock kernel.',             b: 'No custom modules, no out-of-tree drivers. Secure Boot stays on.' },
-              { n: '04', t: 'Pause here, resume anywhere.', b: 'Stop in one region, resume in another. Memory and disk intact. 4 ms pause.' },
-              { n: '05', t: 'Drop-in for E2B & Daytona.', b: 'Same calls, same templateID, /pause, /resume, /files/watch. Repoint the base URL.' },
-              { n: '06', t: 'Agent-native.',             b: 'MCP server, llms.txt, OpenAPI 3.1, agent skill. One line into Claude Code, Cursor, Windsurf.' },
-              { n: '07', t: 'Files and exec over the API.', b: 'Read, write, and watch the filesystem. Run any command, stream the output.' },
-              { n: '08', t: 'Fork live VMs.',            b: 'Warm once, fork running copies in seconds. Built for RL rollouts and agent fleets.' },
-              { n: '09', t: 'Add hosts in 5 seconds.',   b: 'One curl on fresh Ubuntu, self-registers. No Ansible. Scale out or self-host.' },
-            ].map(c => (
-              <div key={c.n} className="pt-cell">
-                <div className="pt-cell-num">{c.n}</div>
-                <div className="pt-cell-title">{c.t}</div>
-                <div className="pt-cell-body">{c.b}</div>
-              </div>
-            ))}
-          </div>
+        {/* ── USE CASES (what people actually run on Platinum) ─────────── */}
+        <section id="usecases" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="pt-band"><span className="pt-label">Use cases</span></div>
+          <h2 className="text-[26px] sm:text-[34px] leading-[1.12] mb-10" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
+            What runs on Platinum.
+          </h2>
+          <UseCases />
+        </section>
+
+        {/* ── ACCESS (the product, miniaturised — one fleet, every surface) ── */}
+        <section id="access" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t">
+          <div className="pt-band"><span className="pt-label">Access</span></div>
+          <h2 className="text-[26px] sm:text-[34px] leading-[1.12] mb-10" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
+            A sandbox in 400ms.
+          </h2>
+          <ConsolePreview />
         </section>
 
         {/* ── ECONOMICS (interactive pricing vs the competition) ─────────── */}
-        <section id="pricing" className="px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
-          <div className="pt-label mb-3">Economics</div>
-          <h2 className="text-[22px] sm:text-[27px] leading-tight mb-2.5" style={{ color: 'var(--pt-200)', letterSpacing: '-0.01em' }}>
-            <span className="pt-metal">One-third</span> the cost. Same SDK.
+        <section id="pricing" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="pt-band"><span className="pt-label">Economics</span></div>
+          <h2 className="text-[26px] sm:text-[34px] leading-[1.12] mb-10" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
+            Billed by the second.
           </h2>
-          <p className="text-[13px] leading-relaxed mb-9" style={{ color: 'var(--pt-500)', maxWidth: 540 }}>
-            One microVM per sandbox, billed by the second. A drop-in for the E2B and Daytona SDKs at a third of their price. Move the sliders.
-          </p>
           <Economics />
         </section>
 
         {/* ── GET STARTED ──────────────────────────────────────────────── */}
-        <section id="start" className="px-14 py-20 pt-frame-t" style={{ scrollMarginTop: 60 }}>
-          <div className="pt-label mb-3">Get started</div>
-          <h2 className="text-[26px] sm:text-[33px] leading-[1.08] mb-3.5" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
+        <section id="start" className="px-6 sm:px-10 lg:px-14 py-20 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="pt-band"><span className="pt-label">Get started</span></div>
+          <h2 className="text-[26px] sm:text-[33px] leading-[1.08] mb-10" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
             Start building.
           </h2>
-          <p className="text-[13.5px] leading-relaxed mb-10" style={{ color: 'var(--pt-500)', maxWidth: 540 }}>
-            A drop-in for the E2B and Daytona SDKs. Same calls, no rewrite. Spin one up from the CLI, the SDK, or MCP.
-          </p>
           <div className="grid sm:grid-cols-3" style={{ maxWidth: 940, borderTop: '1px solid var(--pt-800)', borderLeft: '1px solid var(--pt-800)' }}>
             {[
-              { k: 'Cloud', t: 'Open the dashboard', b: 'Create a sandbox from the dashboard, CLI, or SDK.', href: '/dashboard#login', cta: 'Dashboard' },
-              { k: 'Migrate', t: 'Switch in an afternoon', b: 'Point @platinum-dev/sdk at your E2B or Daytona code. Nothing to rewrite.', href: '/docs', cta: 'Read the docs' },
-              { k: 'Enterprise', t: 'Talk to us', b: 'Volume pricing, dedicated hosts, GPUs, SLAs.', href: 'mailto:hello@platinum.dev', cta: 'Get in touch' },
+              { k: 'Cloud', t: 'Open the dashboard', href: '/dashboard#login', cta: 'Dashboard' },
+              { k: 'Migrate', t: 'Switch in an afternoon', href: '/docs', cta: 'Read the docs' },
+              { k: 'Enterprise', t: 'Talk to us', href: 'mailto:hello@platinum.dev', cta: 'Get in touch' },
             ].map((c) => (
               <a key={c.k} href={c.href} className="group block p-6 pt-frame-r pt-frame-b" style={{ background: 'var(--pt-950)' }}>
                 <div className="pt-label mb-4" style={{ fontSize: 9.5 }}>{c.k}</div>
-                <div className="text-[15px] mb-2" style={{ color: 'var(--pt-100)' }}>{c.t}</div>
-                <div className="text-[12.5px] leading-relaxed mb-5" style={{ color: 'var(--pt-500)', minHeight: 52 }}>{c.b}</div>
+                <div className="text-[15px] mb-6" style={{ color: 'var(--pt-100)' }}>{c.t}</div>
                 <div className="text-[12px] flex items-center gap-1.5" style={{ color: 'var(--pt-300)' }}>{c.cta}<span className="transition-transform group-hover:translate-x-1">→</span></div>
               </a>
             ))}
@@ -176,7 +150,7 @@ export default function Home() {
         </section>
 
         {/* ── final CTA strip (links only, no headline) ────────────────── */}
-        <section className="px-14 py-10 pt-frame-t flex flex-wrap items-center justify-between gap-3" style={{ fontSize: 12, color: 'var(--pt-500)' }}>
+        <section className="px-6 sm:px-10 lg:px-14 py-10 pt-frame-t flex flex-wrap items-center justify-between gap-3" style={{ fontSize: 12, color: 'var(--pt-500)' }}>
           <a href="/dashboard#login" className="pt-btn-primary">Open dashboard →</a>
           <div className="flex gap-5">
             <a className="hover:text-white" href="/docs">Docs</a>

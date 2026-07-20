@@ -4,6 +4,7 @@ import * as files from '../core/fileService';
 import type { NeutralFileEntry } from '../core/types';
 import { CompatError, getSandbox } from '../core/sandboxService';
 import { verifyEnvdAccessToken } from './accessToken';
+import { revalidateEnvdAuth } from './revalidate';
 import {
   ListDirRequestSchema, ListDirResponseSchema, MakeDirRequestSchema, MakeDirResponseSchema,
   MoveRequestSchema, MoveResponseSchema, RemoveRequestSchema, RemoveResponseSchema,
@@ -207,6 +208,11 @@ export async function handleEnvdRequest(
 ): Promise<Response> {
   const auth = verifyEnvdAccessToken(req.headers.get('x-access-token'), shortId);
   if (!auth) return envdError(401, 'Invalid sandbox access token');
+  // The token stays cryptographically valid for its whole TTL, but the api key
+  // it embeds may have been revoked or expired since mint. Re-check against the
+  // live DB so a revoked key stops working immediately. Same 401 message/shape
+  // as a bad token — no oracle that distinguishes "revoked" from "forged".
+  if (!(await revalidateEnvdAuth(auth))) return envdError(401, 'Invalid sandbox access token');
   try {
     await getSandbox(auth, shortId);
     const url = new URL(req.url);

@@ -28,7 +28,7 @@ import json as _json
 import os
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, Iterator, List, Optional, Union, cast
 
 import httpx
 
@@ -199,7 +199,7 @@ class Platinum:
     def __enter__(self) -> "Platinum":
         return self
 
-    def __exit__(self, *a) -> None:
+    def __exit__(self, *a: object) -> None:
         self._http.close()
 
     def close(self) -> None:
@@ -207,7 +207,7 @@ class Platinum:
 
     # ──────────── low-level request (escape hatch) ────────────
     def request(self, method: str, path: str, *,
-                json: Optional[dict] = None,
+                json: Optional[dict[str, Any]] = None,
                 query: Optional[Dict[str, Any]] = None,
                 content: Optional[_Bytes] = None,
                 raw: bool = False,
@@ -217,7 +217,7 @@ class Platinum:
         (like fetch in the TS SDK); any status >= 400 raises the matching
         PlatinumError subclass, and transport failures raise
         PlatinumTimeoutError / PlatinumConnectionError."""
-        kwargs: dict = {}
+        kwargs: dict[str, Any] = {}
         if json is not None:
             kwargs["json"] = json
         if content is not None:
@@ -251,12 +251,12 @@ class Platinum:
             return r.text
 
     # Backward-compatible internal alias.
-    def _req(self, method: str, path: str, json: Optional[dict] = None) -> Any:
+    def _req(self, method: str, path: str, json: Optional[dict[str, Any]] = None) -> Any:
         return self.request(method, path, json=json)
 
-    def me(self) -> dict:
+    def me(self) -> dict[str, Any]:
         """Identity + role of the current bearer token."""
-        return self.request("GET", "/v1/me")
+        return cast("dict[str, Any]", self.request("GET", "/v1/me"))
 
 
 class _Sandboxes:
@@ -265,7 +265,7 @@ class _Sandboxes:
 
     def create(self, *,
                template: Optional[str] = None,
-               image: Optional[Union["Template", dict]] = None,
+               image: Optional[Union["Template", dict[str, Any]]] = None,
                type: Optional[str] = None,
                region: Optional[str] = None,
                name: Optional[str] = None,
@@ -273,16 +273,16 @@ class _Sandboxes:
                ram_mb: Optional[int] = None,
                disk_gb: Optional[int] = None,
                gpus: Optional[int] = None,
-               env: Optional[dict] = None,
-               env_vars: Optional[dict] = None,
+               env: Optional[dict[str, Any]] = None,
+               env_vars: Optional[dict[str, Any]] = None,
                volume_ids: Optional[List[str]] = None,
                ssh_keys: Optional[List[str]] = None,
                language: Optional[str] = None,
                auto_stop_minutes: Optional[int] = None,
                auto_archive_days: Optional[int] = None,
                auto_delete_days: Optional[int] = None,
-               metadata: Optional[dict] = None,
-               expose: Optional[list] = None,
+               metadata: Optional[dict[str, Any]] = None,
+               expose: Optional[list[dict[str, Any]]] = None,
                wait_for_running: bool = False,
                wait_timeout_ms: Optional[int] = None) -> "Sandbox":
         """Create a sandbox. Pass ``template`` (pre-built name/id) or ``image``
@@ -327,8 +327,8 @@ class _Sandboxes:
         return Sandbox(self._c, r["id"], state=r.get("state"), name=r.get("name"),
                        host_id=r.get("host_id"), warm=r.get("warm"), exposed=r.get("exposed") or [])
 
-    def get(self, sandbox_id: str) -> dict:
-        return self._c.request("GET", f"/v1/sandboxes/{sandbox_id}")
+    def get(self, sandbox_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{sandbox_id}"))
 
     def connect(self, sandbox_id: str) -> "Sandbox":
         """Fetch an existing sandbox by id and return a hydrated handle
@@ -338,13 +338,13 @@ class _Sandboxes:
                        host_id=s.get("hostId"))
 
     def list(self, *, limit: int = 50, offset: int = 0,
-             state: Optional[str] = None) -> dict:
+             state: Optional[str] = None) -> dict[str, Any]:
         """List sandboxes (paginated). Returns ``{rows, total, has_more}``."""
-        return self._c.request("GET", "/v1/sandboxes",
+        return cast("dict[str, Any]", self._c.request("GET", "/v1/sandboxes",
                                query={"paginated": "true", "limit": limit,
-                                      "offset": offset, "state": state})
+                                      "offset": offset, "state": state}))
 
-    def iter(self, *, state: Optional[str] = None, page_size: int = 100):
+    def iter(self, *, state: Optional[str] = None, page_size: int = 100) -> Iterator[dict[str, Any]]:
         """Iterate ALL sandboxes (auto-pagination over list()):
 
             for s in dn.sandboxes.iter(state="running"): ...
@@ -363,23 +363,24 @@ class _Sandboxes:
     def delete(self, sandbox_id: str) -> None:
         self._c.request("DELETE", f"/v1/sandboxes/{sandbox_id}")
 
-    def rename(self, sandbox_id: str, name: Optional[str]) -> dict:
+    def rename(self, sandbox_id: str, name: Optional[str]) -> dict[str, Any]:
         """Set or clear a sandbox's display label. Pass ``None``/``""`` to clear.
         Raises PlatinumError(409) if another active sandbox uses the name."""
-        return self._c.request("PATCH", f"/v1/sandboxes/{sandbox_id}", json={"name": name})
+        return cast("dict[str, Any]", self._c.request(
+            "PATCH", f"/v1/sandboxes/{sandbox_id}", json={"name": name}))
 
 
 class _Templates:
     def __init__(self, client: "Platinum"):
         self._c = client
 
-    def list(self) -> list:
-        return self._c.request("GET", "/v1/templates")
+    def list(self) -> list[dict[str, Any]]:
+        return cast("list[dict[str, Any]]", self._c.request("GET", "/v1/templates"))
 
-    def get(self, template_id: str) -> dict:
+    def get(self, template_id: str) -> dict[str, Any]:
         """GET /v1/templates/:id — one template incl. state/build fields
         (build internals are stripped unless you own it)."""
-        return self._c.request("GET", f"/v1/templates/{template_id}")
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/templates/{template_id}"))
 
     def delete(self, template_id: str) -> None:
         """DELETE /v1/templates/:id — refuses while a build is in flight or a
@@ -395,37 +396,39 @@ class _Webhooks:
         self._c = client
 
     def create(self, url: str, secret: Optional[str] = None,
-               events: Optional[List[str]] = None) -> dict:
+               events: Optional[List[str]] = None) -> dict[str, Any]:
         """POST /v1/webhooks — subscribe a URL. ``events`` defaults to ['*'];
         ``secret`` is generated when omitted and returned ONCE."""
-        return self._c.request("POST", "/v1/webhooks",
-                               json=_compact({"url": url, "secret": secret, "events": events}))
+        return cast("dict[str, Any]", self._c.request("POST", "/v1/webhooks",
+                               json=_compact({"url": url, "secret": secret, "events": events})))
 
-    def list(self, limit: Optional[int] = None, offset: Optional[int] = None) -> list:
-        return self._c.request("GET", "/v1/webhooks", query={"limit": limit, "offset": offset})
+    def list(self, limit: Optional[int] = None, offset: Optional[int] = None) -> list[dict[str, Any]]:
+        return cast("list[dict[str, Any]]", self._c.request(
+            "GET", "/v1/webhooks", query={"limit": limit, "offset": offset}))
 
     def update(self, webhook_id: str, enabled: Optional[bool] = None,
-               url: Optional[str] = None, events: Optional[List[str]] = None) -> dict:
+               url: Optional[str] = None, events: Optional[List[str]] = None) -> dict[str, Any]:
         """PATCH /v1/webhooks/:id — pause/resume (enabled), change url or events."""
-        return self._c.request("PATCH", f"/v1/webhooks/{webhook_id}",
-                               json=_compact({"enabled": enabled, "url": url, "events": events}))
+        return cast("dict[str, Any]", self._c.request("PATCH", f"/v1/webhooks/{webhook_id}",
+                               json=_compact({"enabled": enabled, "url": url, "events": events})))
 
     def delete(self, webhook_id: str) -> None:
         self._c.request("DELETE", f"/v1/webhooks/{webhook_id}")
 
-    def test(self, webhook_id: str) -> dict:
+    def test(self, webhook_id: str) -> dict[str, Any]:
         """POST /v1/webhooks/:id/test — synthetic ping through the real
         delivery path. Poll deliveries() for the result."""
-        return self._c.request("POST", f"/v1/webhooks/{webhook_id}/test", json={})
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/webhooks/{webhook_id}/test", json={}))
 
     def deliveries(self, webhook_id: str, status: Optional[str] = None,
-                   limit: Optional[int] = None, offset: Optional[int] = None) -> dict:
-        return self._c.request("GET", f"/v1/webhooks/{webhook_id}/deliveries",
-                               query={"status": status, "limit": limit, "offset": offset})
+                   limit: Optional[int] = None, offset: Optional[int] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/webhooks/{webhook_id}/deliveries",
+                               query={"status": status, "limit": limit, "offset": offset}))
 
-    def retry_delivery(self, webhook_id: str, delivery_id: str) -> dict:
+    def retry_delivery(self, webhook_id: str, delivery_id: str) -> dict[str, Any]:
         """POST — retry a failed/dead-lettered delivery now, fresh attempt budget."""
-        return self._c.request("POST", f"/v1/webhooks/{webhook_id}/deliveries/{delivery_id}/retry", json={})
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/webhooks/{webhook_id}/deliveries/{delivery_id}/retry", json={}))
 
 
 class _Volumes:
@@ -436,48 +439,48 @@ class _Volumes:
         self._c = client
 
     def create(self, size_gb: Optional[int] = None, mount_path: Optional[str] = None,
-               sandbox_id: Optional[str] = None, host_id: Optional[str] = None) -> dict:
+               sandbox_id: Optional[str] = None, host_id: Optional[str] = None) -> dict[str, Any]:
         """POST /v1/volumes — allocate. Pass ``sandbox_id`` to pin to that
         sandbox's host AND auto-attach when it's running."""
-        return self._c.request("POST", "/v1/volumes",
+        return cast("dict[str, Any]", self._c.request("POST", "/v1/volumes",
                                json=_compact({"size_gb": size_gb, "mount_path": mount_path,
-                                              "sandbox_id": sandbox_id, "host_id": host_id}))
+                                              "sandbox_id": sandbox_id, "host_id": host_id})))
 
-    def list(self, include_deleted: bool = False) -> list:
-        return self._c.request("GET", "/v1/volumes",
-                               query={"include_deleted": "true" if include_deleted else None})
+    def list(self, include_deleted: bool = False) -> list[dict[str, Any]]:
+        return cast("list[dict[str, Any]]", self._c.request("GET", "/v1/volumes",
+                               query={"include_deleted": "true" if include_deleted else None}))
 
-    def get(self, volume_id: str) -> dict:
-        return self._c.request("GET", f"/v1/volumes/{volume_id}")
+    def get(self, volume_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{volume_id}"))
 
-    def delete(self, volume_id: str) -> dict:
-        return self._c.request("DELETE", f"/v1/volumes/{volume_id}")
+    def delete(self, volume_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/volumes/{volume_id}"))
 
-    def attach(self, volume_id: str, sandbox_id: str, mount_path: Optional[str] = None) -> dict:
+    def attach(self, volume_id: str, sandbox_id: str, mount_path: Optional[str] = None) -> dict[str, Any]:
         """POST /v1/volumes/:id/attach — hot-attach to a RUNNING sandbox on
         the same host (virtio-blk + guest mount, ~1s)."""
-        return self._c.request("POST", f"/v1/volumes/{volume_id}/attach",
-                               json=_compact({"sandbox_id": sandbox_id, "mount_path": mount_path}))
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/attach",
+                               json=_compact({"sandbox_id": sandbox_id, "mount_path": mount_path})))
 
-    def detach(self, volume_id: str) -> dict:
-        return self._c.request("POST", f"/v1/volumes/{volume_id}/detach", json={})
+    def detach(self, volume_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/detach", json={}))
 
 
 class _Regions:
     def __init__(self, client: "Platinum"):
         self._c = client
 
-    def list(self) -> list:
+    def list(self) -> list[dict[str, Any]]:
         """Regions with at least one ready host."""
-        return self._c.request("GET", "/v1/regions")
+        return cast("list[dict[str, Any]]", self._c.request("GET", "/v1/regions"))
 
 
 class _Health:
     def __init__(self, client: "Platinum"):
         self._c = client
 
-    def check(self) -> dict:
-        return self._c.request("GET", "/health")
+    def check(self) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", "/health"))
 
 
 # ───────────────────────── sandbox handle ─────────────────────────
@@ -487,7 +490,7 @@ class Sandbox:
     def __init__(self, client: Platinum, sandbox_id: str, *,
                  state: Optional[str] = None, name: Optional[str] = None,
                  host_id: Optional[str] = None, warm: Optional[bool] = None,
-                 exposed: Optional[list] = None):
+                 exposed: Optional[list[dict[str, Any]]] = None):
         self._c = client
         self.id = sandbox_id
         # True if create() returned a warm-pool VM (claim, not fresh spawn).
@@ -496,7 +499,7 @@ class Sandbox:
         self.host_id = host_id
         # Ports pre-exposed via the inline `expose:` field on create — list of
         # {port, url, token?, public}. Empty when the spawn wasn't expose-on-create.
-        self.exposed: list = exposed or []
+        self.exposed: list[dict[str, Any]] = exposed or []
         self.files = _SandboxFiles(self)
         # virtio-fs share DISABLED 2026-07-15 — `sbx.share` removed from the SDK
         # surface: nothing uses /mnt/pt-share (clients use exec + the files API),
@@ -506,25 +509,25 @@ class Sandbox:
         # self.share = _SandboxShare(self)
 
     def exposed_url(self, port: int) -> Optional[str]:
-        """URL of a port pre-exposed at create-time, or None. For ports added
-        later, call .expose()."""
+        """URL of an exposed port — from the inline expose at create or a later
+        .expose() call — or None if that port isn't exposed."""
         for e in self.exposed:
             if e.get("port") == port:
-                return e.get("url")
+                return cast("Optional[str]", e.get("url"))
         return None
 
     # ── lifecycle ──
-    def refresh(self) -> dict:
+    def refresh(self) -> dict[str, Any]:
         s = self._c.sandboxes.get(self.id)
         self.host_id = s.get("hostId", self.host_id)
         self.name = s.get("name")
         return s
 
-    def wait_running(self, timeout: float = 30.0, interval: float = 0.25) -> dict:
+    def wait_running(self, timeout: float = 30.0, interval: float = 0.25) -> dict[str, Any]:
         """Block until the sandbox reaches state='running'."""
         return self.wait_state("running", timeout=timeout, interval=interval)
 
-    def wait_state(self, target: str, timeout: float = 30.0, interval: float = 0.25) -> dict:
+    def wait_state(self, target: str, timeout: float = 30.0, interval: float = 0.25) -> dict[str, Any]:
         """Block until the sandbox reaches ``target`` (e.g. 'stopped' after
         .stop()/.pause()). Raises PlatinumError on a terminal failure state and
         PlatinumTimeoutError on deadline. Always polls at least once."""
@@ -550,94 +553,96 @@ class Sandbox:
     def resume(self) -> None:
         self._c.request("POST", f"/v1/sandboxes/{self.id}/resume", json={})
 
-    def fork(self) -> dict:
-        return self._c.request("POST", f"/v1/sandboxes/{self.id}/fork", json={})
+    def fork(self) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/fork", json={}))
 
     def snapshot(self, name: Optional[str] = None, scrub_env: Optional[List[str]] = None,
-                 clear_tmp: Optional[bool] = None, clear_ssh_keys: Optional[bool] = None) -> dict:
+                 clear_tmp: Optional[bool] = None, clear_ssh_keys: Optional[bool] = None) -> dict[str, Any]:
         """Take a disk+memory snapshot. ``name`` is accepted for compatibility
         but currently ignored by the API. The scrub flags wipe secrets before
         the memory image is taken (useful for snapshots that will be shared).
         Snapshots capture DISK state — tmpfs paths like /tmp do not survive
         into clones/restores. A slow snapshot returns 202 with
         state='in_progress' — poll list_snapshots() for the row."""
-        return self._c.request("POST", f"/v1/sandboxes/{self.id}/snapshot",
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/snapshot",
                                json=_compact({"name": name, "scrub_env": scrub_env,
                                               "clear_tmp": clear_tmp,
-                                              "clear_ssh_keys": clear_ssh_keys}))
+                                              "clear_ssh_keys": clear_ssh_keys})))
 
     def archive(self) -> None:
         self._c.request("POST", f"/v1/sandboxes/{self.id}/archive", json={})
 
-    def rename(self, name: Optional[str]) -> dict:
+    def rename(self, name: Optional[str]) -> dict[str, Any]:
         """Set or clear this sandbox's display label. Raises PlatinumError(409)
         if another active sandbox already uses the name."""
         s = self._c.sandboxes.rename(self.id, name)
         self.name = s.get("name")
         return s
 
-    def backup(self) -> dict:
-        return self._c.request("POST", f"/v1/sandboxes/{self.id}/backup", json={})
+    def backup(self) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/backup", json={}))
 
     def kill(self) -> None:
         """Alias of delete() — the name most sandbox users reach for first."""
         self.delete()
 
     def stop(self, wait_for_stopped: bool = False,
-             wait_timeout_ms: Optional[int] = None) -> dict:
+             wait_timeout_ms: Optional[int] = None) -> dict[str, Any]:
         """POST /:id/stop — stop the VM, keep identity + disk (restart later
         with .start()). ``wait_for_stopped`` holds the response server-side
         until the host confirms (no client polling; server caps at 60s)."""
         wait = wait_for_stopped or wait_timeout_ms is not None
         wait_ms = wait_timeout_ms if wait_timeout_ms is not None else 30_000
-        return self._c.request(
+        return cast("dict[str, Any]", self._c.request(
             "POST", f"/v1/sandboxes/{self.id}/stop", json={},
             query={"wait_for_state": "stopped", "wait_timeout_ms": wait_ms} if wait else None,
-            timeout=(wait_ms / 1000.0 + 30.0) if wait else None)
+            timeout=(wait_ms / 1000.0 + 30.0) if wait else None))
 
     def start(self, wait_for_running: bool = False,
-              wait_timeout_ms: Optional[int] = None) -> dict:
+              wait_timeout_ms: Optional[int] = None) -> dict[str, Any]:
         """POST /:id/start — start a stopped/archived sandbox (also retries a
         transiently failed resume). Same wait semantics as .stop()."""
         wait = wait_for_running or wait_timeout_ms is not None
         wait_ms = wait_timeout_ms if wait_timeout_ms is not None else 30_000
-        return self._c.request(
+        return cast("dict[str, Any]", self._c.request(
             "POST", f"/v1/sandboxes/{self.id}/start", json={},
             query={"wait_for_state": "running", "wait_timeout_ms": wait_ms} if wait else None,
-            timeout=(wait_ms / 1000.0 + 30.0) if wait else None)
+            timeout=(wait_ms / 1000.0 + 30.0) if wait else None))
 
     def resize(self, cpu: Optional[int] = None, ram_mb: Optional[int] = None,
-               disk_gb: Optional[int] = None) -> dict:
+               disk_gb: Optional[int] = None) -> dict[str, Any]:
         """POST /:id/resize — change cpu/ram_mb/disk_gb of a STOPPED sandbox
         and cold-boot it at the new size. Disk survives; in-memory state does
         not. disk_gb can only grow."""
-        return self._c.request("POST", f"/v1/sandboxes/{self.id}/resize",
-                               json=_compact({"cpu": cpu, "ram_mb": ram_mb, "disk_gb": disk_gb}))
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/resize",
+                               json=_compact({"cpu": cpu, "ram_mb": ram_mb, "disk_gb": disk_gb})))
 
-    def clone(self, snapshot_id: Optional[str] = None) -> dict:
+    def clone(self, snapshot_id: Optional[str] = None) -> dict[str, Any]:
         """POST /:id/clone — boot a NEW sandbox from one of this sandbox's
         snapshots (latest when omitted). The source keeps running."""
-        return self._c.request("POST", f"/v1/sandboxes/{self.id}/clone",
-                               json={"snapshot_id": snapshot_id} if snapshot_id else {})
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/clone",
+                               json={"snapshot_id": snapshot_id} if snapshot_id else {}))
 
-    def list_snapshots(self) -> list:
+    def list_snapshots(self) -> list[dict[str, Any]]:
         """GET /:id/snapshots — snapshots taken of this sandbox (newest first)."""
-        return self._c.request("GET", f"/v1/sandboxes/{self.id}/snapshots")
+        return cast("list[dict[str, Any]]", self._c.request("GET", f"/v1/sandboxes/{self.id}/snapshots"))
 
-    def delete_snapshot(self, snapshot_id: str) -> dict:
+    def delete_snapshot(self, snapshot_id: str) -> dict[str, Any]:
         """DELETE /:id/snapshots/:snapId — free the snapshot row + on-host blob."""
-        return self._c.request("DELETE", f"/v1/sandboxes/{self.id}/snapshots/{snapshot_id}")
+        return cast("dict[str, Any]", self._c.request(
+            "DELETE", f"/v1/sandboxes/{self.id}/snapshots/{snapshot_id}"))
 
-    def restore(self, snapshot_id: Optional[str] = None) -> dict:
+    def restore(self, snapshot_id: Optional[str] = None) -> dict[str, Any]:
         """POST /:id/restore — roll THIS sandbox back to a snapshot (latest
         when omitted). Returns state='resuming'; wait_running() to block."""
-        return self._c.request("POST", f"/v1/sandboxes/{self.id}/restore",
-                               json={"snapshot_id": snapshot_id} if snapshot_id else {})
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/restore",
+                               json={"snapshot_id": snapshot_id} if snapshot_id else {}))
 
-    def restore_from_backup(self) -> dict:
+    def restore_from_backup(self) -> dict[str, Any]:
         """POST /:id/restore-from-backup — rebuild this sandbox from its
         off-host backup (409 when no backup exists)."""
-        return self._c.request("POST", f"/v1/sandboxes/{self.id}/restore-from-backup", json={})
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/sandboxes/{self.id}/restore-from-backup", json={}))
 
     # ── exec / run-code ──
     def exec(self, cmd: Union[str, List[str]], timeout_ms: int = 30_000) -> ExecResult:
@@ -671,48 +676,55 @@ class Sandbox:
 
     # ── networking ──
     def expose(self, port: int, public: Optional[bool] = None,
-               ttl_seconds: Optional[int] = None) -> dict:
+               ttl_seconds: Optional[int] = None) -> dict[str, Any]:
         """POST /:id/expose — publish a port through the edge proxy. Default is
         a private HMAC-token URL; ``public=True`` skips the token.
         ``ttl_seconds`` bounds how long the signed URL stays valid."""
-        return self._c.request("POST", f"/v1/sandboxes/{self.id}/expose",
+        res = cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/expose",
                                json=_compact({"port": port, "public": public,
-                                              "ttl_seconds": ttl_seconds}))
+                                              "ttl_seconds": ttl_seconds})))
+        # keep the local cache (and exposed_url()) in sync with this post-create expose
+        entry: dict[str, Any] = {"port": port, "url": res.get("url"),
+                                 "token": res.get("token"), "public": res.get("token") is None}
+        self.exposed = [e for e in self.exposed if e.get("port") != port] + [entry]
+        return res
 
     def unexpose(self, port: int) -> None:
         self._c.request("DELETE", f"/v1/sandboxes/{self.id}/expose/{port}")
+        self.exposed = [e for e in self.exposed if e.get("port") != port]
 
-    def revoke_expose_token(self, token: str, reason: Optional[str] = None) -> dict:
+    def revoke_expose_token(self, token: str, reason: Optional[str] = None) -> dict[str, Any]:
         """POST /:id/expose/revoke — kill ONE leaked preview token without
         tearing down the port (other clients' tokens keep working)."""
-        return self._c.request("POST", f"/v1/sandboxes/{self.id}/expose/revoke",
-                               json=_compact({"token": token, "reason": reason}))
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/expose/revoke",
+                               json=_compact({"token": token, "reason": reason})))
 
-    def set_egress_policy(self, mode: str, cidrs: List[str]) -> dict:
+    def set_egress_policy(self, mode: str, cidrs: List[str]) -> dict[str, Any]:
         """POST /:id/egress-policy — outbound network policy (nftables on the
         host). ``mode`` names the LIST's role, not the default verdict:
         'allow' → listed CIDRs are BLOCKED, everything else allowed (deny-list);
         'deny'  → listed CIDRs are ALLOWED, everything else blocked (allow-list).
         Kill all egress: mode='deny', cidrs=[] (or mode='allow', ['0.0.0.0/0'])."""
-        return self._c.request("POST", f"/v1/sandboxes/{self.id}/egress-policy",
-                               json={"mode": mode, "cidrs": cidrs})
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/egress-policy",
+                               json={"mode": mode, "cidrs": cidrs}))
 
-    def add_ssh_keys(self, keys: List[str]) -> dict:
+    def add_ssh_keys(self, keys: List[str]) -> dict[str, Any]:
         """POST /:id/ssh-keys — replace /root/.ssh/authorized_keys with these keys."""
-        return self._c.request("POST", f"/v1/sandboxes/{self.id}/ssh-keys", json={"keys": keys})
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/sandboxes/{self.id}/ssh-keys", json={"keys": keys}))
 
     # ── observability ──
-    def metrics(self) -> dict:
+    def metrics(self) -> dict[str, Any]:
         """GET /:id/metrics — allocated resources + live cpu/mem/disk
         utilisation (live values are None until the first heartbeat sample,
         ~30s after start)."""
-        return self._c.request("GET", f"/v1/sandboxes/{self.id}/metrics")
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{self.id}/metrics"))
 
-    def usage(self, since_ms: Optional[int] = None) -> dict:
+    def usage(self, since_ms: Optional[int] = None) -> dict[str, Any]:
         """GET /:id/usage — cumulative billed usage (cpu-hours, ram-gb-hours,
         cost) plus live utilisation; ``since_ms`` bounds the window."""
-        return self._c.request("GET", f"/v1/sandboxes/{self.id}/usage",
-                               query={"since_ms": since_ms})
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{self.id}/usage",
+                               query={"since_ms": since_ms}))
 
     def __repr__(self) -> str:
         return f"<Sandbox id={self.id}>"
@@ -726,8 +738,8 @@ class _SandboxFiles:
         self._id = sbx.id
 
     def read(self, path: str, timeout: Optional[float] = None) -> bytes:
-        return self._c.request("GET", f"/v1/sandboxes/{self._id}/files",
-                               query={"path": path}, raw=True, timeout=timeout)
+        return cast("bytes", self._c.request("GET", f"/v1/sandboxes/{self._id}/files",
+                               query={"path": path}, raw=True, timeout=timeout))
 
     def write(self, path: str, body: _Bytes, timeout: Optional[float] = None) -> None:
         self._c.request("PUT", f"/v1/sandboxes/{self._id}/files",
@@ -752,22 +764,23 @@ class _SandboxFiles:
         (whatever ``find -name`` accepts). Returns matched paths."""
         r = self._c.request("GET", f"/v1/sandboxes/{self._id}/files/find",
                             query={"path": path, "pattern": pattern, "max": max})
-        return r.get("matches") or []
+        return cast("list[str]", r.get("matches") or [])
 
     def grep(self, path: str, pattern: str, max: Optional[int] = None) -> List[str]:
         """GET /:id/files/grep — recursive content search. Returns one
         ``file:line:content`` string per match."""
         r = self._c.request("GET", f"/v1/sandboxes/{self._id}/files/grep",
                             query={"path": path, "pattern": pattern, "max": max})
-        return r.get("lines") or []
+        return cast("list[str]", r.get("lines") or [])
 
-    def replace(self, path: str, find: str, replace: str, glob: str = "*") -> dict:
+    def replace(self, path: str, find: str, replace: str, glob: str = "*") -> dict[str, Any]:
         """POST /:id/files/replace — in-place ``sed -E`` find/replace across
         files under ``path`` (``glob`` restricts which files)."""
-        return self._c.request("POST", f"/v1/sandboxes/{self._id}/files/replace",
-                               json={"path": path, "find": find, "replace": replace, "glob": glob})
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self._id}/files/replace",
+                               json={"path": path, "find": find, "replace": replace, "glob": glob}))
 
-    def watch(self, path: str, interval_ms: Optional[int] = None, max_seconds: int = 300):
+    def watch(self, path: str, interval_ms: Optional[int] = None,
+              max_seconds: int = 300) -> Iterator[dict[str, Any]]:
         """Generator of file-change events under ``path``. Yields dicts:
         ``{"event": "ready"|"heartbeat", "data": str}`` and
         ``{"event": "change", "data": {"ts", "type", "path"}}``. Ends after
@@ -814,15 +827,16 @@ class _SandboxFiles:
         except httpx.HTTPError as e:
             raise PlatinumConnectionError(None, f"GET {route} failed: {e}") from e
 
-    def list(self, path: str) -> list:
+    def list(self, path: str) -> list[dict[str, Any]]:
         # API returns {ok, entries?}; unwrap to the entries list (or []).
         r = self._c.request("GET", f"/v1/sandboxes/{self._id}/files/list", query={"path": path})
         if isinstance(r, dict) and r.get("ok") is False:
             raise PlatinumError(0, r, r.get("error") or f"files.list {path} failed")
-        return (r or {}).get("entries") or []
+        return cast("list[dict[str, Any]]", (r or {}).get("entries") or [])
 
-    def stat(self, path: str) -> dict:
-        return self._c.request("GET", f"/v1/sandboxes/{self._id}/files/stat", query={"path": path})
+    def stat(self, path: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request(
+            "GET", f"/v1/sandboxes/{self._id}/files/stat", query={"path": path}))
 
     def mkdir(self, path: str) -> None:
         self._c.request("POST", f"/v1/sandboxes/{self._id}/files/mkdir", query={"path": path})
@@ -835,22 +849,24 @@ class _SandboxShare:
         self._c = sbx._c
         self._id = sbx.id
 
-    def info(self) -> dict:
-        return self._c.request("GET", f"/v1/sandboxes/{self._id}/share/info")
+    def info(self) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{self._id}/share/info"))
 
-    def list(self, path: str = "") -> dict:
-        return self._c.request("GET", f"/v1/sandboxes/{self._id}/share/list", query={"path": path})
+    def list(self, path: str = "") -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request(
+            "GET", f"/v1/sandboxes/{self._id}/share/list", query={"path": path}))
 
-    def stat(self, path: str) -> dict:
-        return self._c.request("GET", f"/v1/sandboxes/{self._id}/share/stat", query={"path": path})
+    def stat(self, path: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request(
+            "GET", f"/v1/sandboxes/{self._id}/share/stat", query={"path": path}))
 
     def get(self, path: str, timeout: float = _SHARE_TIMEOUT) -> bytes:
-        return self._c.request("GET", f"/v1/sandboxes/{self._id}/share/get",
-                               query={"path": path}, raw=True, timeout=timeout)
+        return cast("bytes", self._c.request("GET", f"/v1/sandboxes/{self._id}/share/get",
+                               query={"path": path}, raw=True, timeout=timeout))
 
-    def put(self, path: str, body: _Bytes, timeout: float = _SHARE_TIMEOUT) -> dict:
-        return self._c.request("POST", f"/v1/sandboxes/{self._id}/share/put",
-                               query={"path": path}, content=body, timeout=timeout)
+    def put(self, path: str, body: _Bytes, timeout: float = _SHARE_TIMEOUT) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self._id}/share/put",
+                               query={"path": path}, content=body, timeout=timeout))
 
     def mkdir(self, path: str) -> None:
         self._c.request("POST", f"/v1/sandboxes/{self._id}/share/mkdir", query={"path": path})
@@ -863,7 +879,7 @@ class _SandboxShare:
 # ───────────────────────── template builder ─────────────────────────
 
 
-def _compact(d: dict) -> dict:
+def _compact(d: dict[str, Any]) -> dict[str, Any]:
     """Drop None values so unset optionals are ABSENT on the wire — the API
     validates optional fields with schemas that reject explicit null."""
     return {k: v for k, v in d.items() if v is not None}
@@ -889,7 +905,7 @@ class Template:
     """
 
     base: str
-    steps: List[dict] = field(default_factory=list)
+    steps: list[dict[str, Any]] = field(default_factory=list)
     _entrypoint: Optional[str] = None
     _ready_cmd: Optional[str] = None
 
@@ -978,7 +994,7 @@ class Template:
     # ── build ──
     def to_spec(self, name: str, version: str = "1.0.0", *,
                 default_cpu: int = 1, default_ram_mb: int = 512,
-                default_disk_gb: int = 2, size_mb: int = 1024) -> dict:
+                default_disk_gb: int = 2, size_mb: int = 1024) -> dict[str, Any]:
         # _compact: unset entrypoint/ready_cmd must be ABSENT, not null — the
         # API's schema rejects explicit null (this 400'd every build that
         # didn't set both).
@@ -998,7 +1014,7 @@ class Template:
     def to_image_spec(self, *, default_cpu: Optional[int] = None,
                       default_ram_mb: Optional[int] = None,
                       default_disk_gb: Optional[int] = None,
-                      size_mb: Optional[int] = None) -> dict:
+                      size_mb: Optional[int] = None) -> dict[str, Any]:
         """Inline-image shape for ``POST /v1/sandboxes`` (no name/version —
         Platinum derives a deterministic ``inline-<hash>`` template)."""
         return _compact({
@@ -1015,7 +1031,7 @@ class Template:
     def build(self, dn: "Platinum", name: str, version: str = "1.0.0", *,
               default_cpu: int = 1, default_ram_mb: int = 512,
               default_disk_gb: int = 2, size_mb: int = 1024,
-              wait_ms: int = 5 * 60_000) -> dict:
+              wait_ms: int = 5 * 60_000) -> dict[str, Any]:
         """POST the spec to /v1/templates/from-spec and poll until the template
         leaves 'building'. Returns ``{id, name, state, build_logs?, content_hash?}``.
         ``wait_ms=0`` fires and returns immediately with state='building'; a

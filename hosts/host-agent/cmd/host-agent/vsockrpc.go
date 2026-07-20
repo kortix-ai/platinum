@@ -44,22 +44,22 @@ import (
 //
 // Two paths:
 //
-//   POST /v1/vsock-rpc/<sandbox-id>          — single request, single reply
-//     For ops whose reply is one framed-JSON frame: ping/exec/stat/list/
-//     mkdir/delete/write_file.
+//	POST /v1/vsock-rpc/<sandbox-id>          — single request, single reply
+//	  For ops whose reply is one framed-JSON frame: ping/exec/stat/list/
+//	  mkdir/delete/write_file.
 //
-//   POST /v1/vsock-rpc-stream/<sandbox-id>   — single request, streamed reply
-//     For ops whose reply is "ack frame + raw bytes until EOF": read_file.
-//     The handler pipes everything from the vsock conn to the response body
-//     and flushes — the client reads frame header + N bytes + close.
+//	POST /v1/vsock-rpc-stream/<sandbox-id>   — single request, streamed reply
+//	  For ops whose reply is "ack frame + raw bytes until EOF": read_file.
+//	  The handler pipes everything from the vsock conn to the response body
+//	  and flushes — the client reads frame header + N bytes + close.
 //
 // Auth layers, outermost to innermost:
-//   1. nftables on the host: only CP-box source IP can SYN to :18048
-//   2. TLS terminates here (PT_VSOCK_RPC_TLS_CERT/_KEY)
-//   3. Optional mTLS — when PT_VSOCK_RPC_CLIENT_CA is set, the client must
-//      present a cert signed by that CA, verified by ClientAuth=Require
-//   4. Bearer ADMIN_TOKEN
-//   5. Sandbox-id allowlist (sbx_<ulid>, no path tricks)
+//  1. nftables on the host: only CP-box source IP can SYN to :18048
+//  2. TLS terminates here (PT_VSOCK_RPC_TLS_CERT/_KEY)
+//  3. Optional mTLS — when PT_VSOCK_RPC_CLIENT_CA is set, the client must
+//     present a cert signed by that CA, verified by ClientAuth=Require
+//  4. Bearer ADMIN_TOKEN
+//  5. Sandbox-id allowlist (sbx_<ulid>, no path tricks)
 func startVsockRPCProxy(addr string) {
 	// vsock-rpc auth secret (CP→host). Prefer a dedicated PT_VSOCK_RPC_TOKEN so a
 	// host no longer needs the shared ADMIN_TOKEN at all (that token doubled as
@@ -74,7 +74,7 @@ func startVsockRPCProxy(addr string) {
 		log.Fatalf("[vsock-rpc] PT_VSOCK_RPC_TOKEN or ADMIN_TOKEN must be set when PT_VSOCK_RPC_LISTEN is set")
 	}
 	certFile := os.Getenv("PT_VSOCK_RPC_TLS_CERT")
-	keyFile  := os.Getenv("PT_VSOCK_RPC_TLS_KEY")
+	keyFile := os.Getenv("PT_VSOCK_RPC_TLS_KEY")
 	if certFile == "" || keyFile == "" {
 		log.Fatalf("[vsock-rpc] PT_VSOCK_RPC_TLS_CERT and _KEY must be set — refusing to serve cleartext")
 	}
@@ -124,17 +124,27 @@ func startVsockRPCProxy(addr string) {
 	expectedHeader := []byte("Bearer " + expectedToken)
 	checkAuthM := func(w http.ResponseWriter, r *http.Request, prefix string, allowed ...string) (string, bool) {
 		ok := false
-		for _, m := range allowed { if r.Method == m { ok = true; break } }
+		for _, m := range allowed {
+			if r.Method == m {
+				ok = true
+				break
+			}
+		}
 		if !ok {
-			w.WriteHeader(http.StatusMethodNotAllowed); return "", false
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return "", false
 		}
 		got := []byte(r.Header.Get("Authorization"))
 		if subtle.ConstantTimeCompare(got, expectedHeader) != 1 {
-			w.WriteHeader(http.StatusUnauthorized); _, _ = w.Write([]byte("bad token")); return "", false
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte("bad token"))
+			return "", false
 		}
 		sandboxID := strings.TrimPrefix(r.URL.Path, prefix)
 		if !strings.HasPrefix(sandboxID, "sbx_") || strings.ContainsAny(sandboxID, "/.") {
-			w.WriteHeader(http.StatusBadRequest); _, _ = w.Write([]byte("bad sandbox id")); return "", false
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte("bad sandbox id"))
+			return "", false
 		}
 		return sandboxID, true
 	}
@@ -145,31 +155,41 @@ func startVsockRPCProxy(addr string) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/vsock-rpc/", func(w http.ResponseWriter, r *http.Request) {
 		sandboxID, ok := checkAuth(w, r, "/v1/vsock-rpc/")
-		if !ok { return }
+		if !ok {
+			return
+		}
 		body, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
-		if err != nil { w.WriteHeader(http.StatusBadRequest); return }
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 
 		conn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
 		if err != nil {
-			http.Error(w, fmt.Sprintf("vsock dial: %v", err), http.StatusBadGateway); return
+			http.Error(w, fmt.Sprintf("vsock dial: %v", err), http.StatusBadGateway)
+			return
 		}
 		defer conn.Close()
 		conn.SetDeadline(time.Now().Add(60 * time.Second))
 		if _, err := conn.Write(body); err != nil {
-			http.Error(w, fmt.Sprintf("vsock write: %v", err), http.StatusBadGateway); return
+			http.Error(w, fmt.Sprintf("vsock write: %v", err), http.StatusBadGateway)
+			return
 		}
 		hdr := make([]byte, 4)
 		if _, err := io.ReadFull(conn, hdr); err != nil {
-			http.Error(w, fmt.Sprintf("vsock read header: %v", err), http.StatusBadGateway); return
+			http.Error(w, fmt.Sprintf("vsock read header: %v", err), http.StatusBadGateway)
+			return
 		}
 		n := binary.BigEndian.Uint32(hdr)
 		if n > 16*1024*1024 {
-			http.Error(w, fmt.Sprintf("oversized framed reply %d", n), http.StatusBadGateway); return
+			http.Error(w, fmt.Sprintf("oversized framed reply %d", n), http.StatusBadGateway)
+			return
 		}
 		reply := make([]byte, 4+int(n))
 		copy(reply, hdr)
 		if _, err := io.ReadFull(conn, reply[4:]); err != nil {
-			http.Error(w, fmt.Sprintf("vsock read body: %v", err), http.StatusBadGateway); return
+			http.Error(w, fmt.Sprintf("vsock read body: %v", err), http.StatusBadGateway)
+			return
 		}
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("X-Pt-Sandbox", sandboxID)
@@ -185,18 +205,25 @@ func startVsockRPCProxy(addr string) {
 	const maxReadFileBytes = 256 * 1024 * 1024
 	mux.HandleFunc("/v1/vsock-rpc-stream/", func(w http.ResponseWriter, r *http.Request) {
 		sandboxID, ok := checkAuth(w, r, "/v1/vsock-rpc-stream/")
-		if !ok { return }
+		if !ok {
+			return
+		}
 		body, err := io.ReadAll(io.LimitReader(r.Body, 1*1024*1024)) // request side is tiny — just the JSON RPC frame
-		if err != nil { w.WriteHeader(http.StatusBadRequest); return }
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 
 		conn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
 		if err != nil {
-			http.Error(w, fmt.Sprintf("vsock dial: %v", err), http.StatusBadGateway); return
+			http.Error(w, fmt.Sprintf("vsock dial: %v", err), http.StatusBadGateway)
+			return
 		}
 		defer conn.Close()
 		conn.SetDeadline(time.Now().Add(300 * time.Second)) // big files
 		if _, err := conn.Write(body); err != nil {
-			http.Error(w, fmt.Sprintf("vsock write: %v", err), http.StatusBadGateway); return
+			http.Error(w, fmt.Sprintf("vsock write: %v", err), http.StatusBadGateway)
+			return
 		}
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("X-Pt-Sandbox", sandboxID)
@@ -206,7 +233,9 @@ func startVsockRPCProxy(addr string) {
 		// max read size. The agent closes the socket after sending size bytes,
 		// which surfaces as io.EOF here — that's the normal happy-path end.
 		n, copyErr := io.Copy(w, io.LimitReader(conn, int64(maxReadFileBytes)+4))
-		if flusher != nil { flusher.Flush() }
+		if flusher != nil {
+			flusher.Flush()
+		}
 		if copyErr != nil && copyErr != io.EOF {
 			log.Printf("[vsock-rpc-stream] %s: copied %d B, err=%v", sandboxID, n, copyErr)
 		}
@@ -222,20 +251,29 @@ func startVsockRPCProxy(addr string) {
 	// forever because invm-agent only listens on AF_VSOCK now.
 	mux.HandleFunc("/v1/vsock-rpc-pty/", func(w http.ResponseWriter, r *http.Request) {
 		sandboxID, ok := checkAuthM(w, r, "/v1/vsock-rpc-pty/", http.MethodGet)
-		if !ok { return }
+		if !ok {
+			return
+		}
 		if !strings.EqualFold(r.Header.Get("Upgrade"), "aec-pty") {
-			http.Error(w, "expected Upgrade: aec-pty", http.StatusUpgradeRequired); return
+			http.Error(w, "expected Upgrade: aec-pty", http.StatusUpgradeRequired)
+			return
 		}
 		hj, ok := w.(http.Hijacker)
-		if !ok { http.Error(w, "no hijack", http.StatusInternalServerError); return }
+		if !ok {
+			http.Error(w, "no hijack", http.StatusInternalServerError)
+			return
+		}
 		clientConn, brw, err := hj.Hijack()
-		if err != nil { return }
+		if err != nil {
+			return
+		}
 		defer clientConn.Close()
 
 		vsockConn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
 		if err != nil {
 			_, _ = brw.Writer.WriteString("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-			brw.Writer.Flush(); return
+			brw.Writer.Flush()
+			return
 		}
 		defer vsockConn.Close()
 
@@ -243,13 +281,21 @@ func startVsockRPCProxy(addr string) {
 		hb := []byte(`{"op":"pty"}`)
 		hdr := make([]byte, 4)
 		binary.BigEndian.PutUint32(hdr, uint32(len(hb)))
-		if _, err := vsockConn.Write(hdr); err != nil { return }
-		if _, err := vsockConn.Write(hb); err != nil { return }
+		if _, err := vsockConn.Write(hdr); err != nil {
+			return
+		}
+		if _, err := vsockConn.Write(hb); err != nil {
+			return
+		}
 
 		// Tell the client the upgrade is done. After this, the connection is
 		// raw bidirectional bytes — no more HTTP framing.
-		if _, err := brw.Writer.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: aec-pty\r\nConnection: Upgrade\r\n\r\n"); err != nil { return }
-		if err := brw.Writer.Flush(); err != nil { return }
+		if _, err := brw.Writer.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: aec-pty\r\nConnection: Upgrade\r\n\r\n"); err != nil {
+			return
+		}
+		if err := brw.Writer.Flush(); err != nil {
+			return
+		}
 
 		// Drain anything brw already buffered (the in-VM agent's pty ack JSON
 		// arrives almost immediately after the handshake; we want it out of
@@ -286,7 +332,8 @@ func startVsockRPCProxy(addr string) {
 		// Wait for BOTH directions to terminate before returning. Otherwise
 		// the deferred vsockConn.Close()/clientConn.Close() at the
 		// HandlerFunc tail kicks the survivor mid-stream.
-		<-done; <-done
+		<-done
+		<-done
 	})
 
 	// /v1/share/<sbx>/<op>?path=...
@@ -331,11 +378,13 @@ func shareHandler(expectedHeader []byte) http.HandlerFunc {
 		tail := strings.TrimPrefix(r.URL.Path, "/v1/share/")
 		parts := strings.SplitN(tail, "/", 2)
 		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-			http.Error(w, "bad path: expect /v1/share/<sbx>/<op>", http.StatusBadRequest); return
+			http.Error(w, "bad path: expect /v1/share/<sbx>/<op>", http.StatusBadRequest)
+			return
 		}
 		sandboxID, op := parts[0], parts[1]
 		if !strings.HasPrefix(sandboxID, "sbx_") || strings.ContainsAny(sandboxID, "/.") {
-			http.Error(w, "bad sandbox id", http.StatusBadRequest); return
+			http.Error(w, "bad sandbox id", http.StatusBadRequest)
+			return
 		}
 		// Method whitelist by op
 		methodOK := map[string]string{
@@ -343,14 +392,20 @@ func shareHandler(expectedHeader []byte) http.HandlerFunc {
 			"put": "POST", "mkdir": "POST", "delete": "DELETE",
 		}
 		want, known := methodOK[op]
-		if !known { http.Error(w, "unknown op", http.StatusNotFound); return }
+		if !known {
+			http.Error(w, "unknown op", http.StatusNotFound)
+			return
+		}
 		if r.Method != want {
-			w.Header().Set("Allow", want); http.Error(w, "method not allowed", http.StatusMethodNotAllowed); return
+			w.Header().Set("Allow", want)
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
 		}
 		// Auth: same bearer as the other host-agent routes.
 		got := []byte(r.Header.Get("Authorization"))
 		if subtle.ConstantTimeCompare(got, expectedHeader) != 1 {
-			http.Error(w, "bad token", http.StatusUnauthorized); return
+			http.Error(w, "bad token", http.StatusUnauthorized)
+			return
 		}
 		// Resolve share root for this sandbox. We don't require the VM to be
 		// running — share/ is on disk under the jailDir even when stopped, so
@@ -361,18 +416,21 @@ func shareHandler(expectedHeader []byte) http.HandlerFunc {
 				// Lazily create — host-agent might not have spawned the VM
 				// (cold-bind to share before first start is a valid pattern).
 				if err := os.MkdirAll(shareRoot, 0o775); err != nil {
-					http.Error(w, "share root mkdir: "+err.Error(), http.StatusInternalServerError); return
+					http.Error(w, "share root mkdir: "+err.Error(), http.StatusInternalServerError)
+					return
 				}
 			} else {
-				http.Error(w, "share root stat: "+err.Error(), http.StatusInternalServerError); return
+				http.Error(w, "share root stat: "+err.Error(), http.StatusInternalServerError)
+				return
 			}
 		}
 		// Resolve and constrain the user-supplied path under shareRoot.
 		rel := r.URL.Query().Get("path")
-		clean := filepath.Clean("/" + rel)             // forces leading slash + no ..
-		full  := filepath.Join(shareRoot, clean)
-		if !strings.HasPrefix(full, shareRoot) {        // belt-and-braces traversal check
-			http.Error(w, "path escapes share root", http.StatusBadRequest); return
+		clean := filepath.Clean("/" + rel) // forces leading slash + no ..
+		full := filepath.Join(shareRoot, clean)
+		if !strings.HasPrefix(full, shareRoot) { // belt-and-braces traversal check
+			http.Error(w, "path escapes share root", http.StatusBadRequest)
+			return
 		}
 		// String cleaning above stops `..`, but a hostile guest can plant a
 		// symlink inside its own share pointing at a host path (e.g. /etc/shadow);
@@ -382,20 +440,29 @@ func shareHandler(expectedHeader []byte) http.HandlerFunc {
 		if realRoot, err := filepath.EvalSymlinks(shareRoot); err == nil {
 			probe := full
 			for {
-				if r, e := filepath.EvalSymlinks(probe); e == nil { probe = r; break }
+				if r, e := filepath.EvalSymlinks(probe); e == nil {
+					probe = r
+					break
+				}
 				parent := filepath.Dir(probe)
-				if parent == probe { break }
+				if parent == probe {
+					break
+				}
 				probe = parent
 			}
 			if probe != realRoot && !strings.HasPrefix(probe, realRoot+string(os.PathSeparator)) {
-				http.Error(w, "path escapes share root (symlink)", http.StatusBadRequest); return
+				http.Error(w, "path escapes share root (symlink)", http.StatusBadRequest)
+				return
 			}
 		}
 
 		switch op {
 		case "list":
 			entries, err := os.ReadDir(full)
-			if err != nil { http.Error(w, err.Error(), httpStatusForFsErr(err)); return }
+			if err != nil {
+				http.Error(w, err.Error(), httpStatusForFsErr(err))
+				return
+			}
 			type ent struct {
 				Name    string `json:"name"`
 				Size    int64  `json:"size"`
@@ -406,7 +473,9 @@ func shareHandler(expectedHeader []byte) http.HandlerFunc {
 			out := make([]ent, 0, len(entries))
 			for _, e := range entries {
 				fi, err := e.Info()
-				if err != nil { continue }
+				if err != nil {
+					continue
+				}
 				out = append(out, ent{
 					Name: e.Name(), Size: fi.Size(), IsDir: fi.IsDir(),
 					Mode: fi.Mode().String(), MtimeMs: fi.ModTime().UnixMilli(),
@@ -417,7 +486,10 @@ func shareHandler(expectedHeader []byte) http.HandlerFunc {
 
 		case "stat":
 			fi, err := os.Stat(full)
-			if err != nil { http.Error(w, err.Error(), httpStatusForFsErr(err)); return }
+			if err != nil {
+				http.Error(w, err.Error(), httpStatusForFsErr(err))
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"size": fi.Size(), "is_dir": fi.IsDir(),
@@ -426,30 +498,46 @@ func shareHandler(expectedHeader []byte) http.HandlerFunc {
 
 		case "get":
 			f, err := os.Open(full)
-			if err != nil { http.Error(w, err.Error(), httpStatusForFsErr(err)); return }
+			if err != nil {
+				http.Error(w, err.Error(), httpStatusForFsErr(err))
+				return
+			}
 			defer f.Close()
 			fi, _ := f.Stat()
-			if fi != nil && fi.IsDir() { http.Error(w, "is a directory", http.StatusBadRequest); return }
+			if fi != nil && fi.IsDir() {
+				http.Error(w, "is a directory", http.StatusBadRequest)
+				return
+			}
 			w.Header().Set("Content-Type", "application/octet-stream")
-			if fi != nil { w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10)) }
+			if fi != nil {
+				w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
+			}
 			_, _ = io.Copy(w, f)
 
 		case "put":
 			// Ensure parent exists.
 			if err := os.MkdirAll(filepath.Dir(full), 0o775); err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError); return
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
 			}
 			f, err := os.OpenFile(full, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o664)
-			if err != nil { http.Error(w, err.Error(), httpStatusForFsErr(err)); return }
+			if err != nil {
+				http.Error(w, err.Error(), httpStatusForFsErr(err))
+				return
+			}
 			defer f.Close()
 			n, err := io.Copy(f, r.Body)
-			if err != nil { http.Error(w, err.Error(), http.StatusInternalServerError); return }
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{"path": clean, "bytes": n})
 
 		case "mkdir":
 			if err := os.MkdirAll(full, 0o775); err != nil {
-				http.Error(w, err.Error(), httpStatusForFsErr(err)); return
+				http.Error(w, err.Error(), httpStatusForFsErr(err))
+				return
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{}`))
@@ -459,8 +547,15 @@ func shareHandler(expectedHeader []byte) http.HandlerFunc {
 			// so a one-character typo doesn't nuke a whole agent run.
 			recursive := r.URL.Query().Get("recursive") == "1"
 			var derr error
-			if recursive { derr = os.RemoveAll(full) } else { derr = os.Remove(full) }
-			if derr != nil { http.Error(w, derr.Error(), httpStatusForFsErr(derr)); return }
+			if recursive {
+				derr = os.RemoveAll(full)
+			} else {
+				derr = os.Remove(full)
+			}
+			if derr != nil {
+				http.Error(w, derr.Error(), httpStatusForFsErr(derr))
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{}`))
 		}

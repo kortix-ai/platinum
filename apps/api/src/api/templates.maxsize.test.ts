@@ -44,7 +44,7 @@ const { templatesRoute, ORG_MAX_SIZE_MB: ORG_CAP } = await import('./templates')
 // Mount the route under a parent app that injects an auth context (normally set
 // by upstream middleware). Hono propagates c.var into the mounted router.
 let currentAuth: any;
-const app = new Hono();
+const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => { c.set('auth', currentAuth); await next(); });
 app.route('/', templatesRoute);
 
