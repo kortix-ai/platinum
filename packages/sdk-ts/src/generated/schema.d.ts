@@ -454,6 +454,8 @@ export interface operations {
         parameters: {
             query: {
                 path: string;
+                offset?: number;
+                limit?: number;
             };
             header?: never;
             path: {
