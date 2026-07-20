@@ -41,7 +41,7 @@ export type AuditRow = {
   actorUserId?: string | null;
   actorType?: ActorType | null;
   status?: AuditStatus | null;
-  source?: 'web' | 'sdk' | 'cli' | null;
+  source?: 'web' | 'sdk' | 'cli' | 'mcp' | null;
 };
 
 const FLUSH_INTERVAL_MS = 2_000;
@@ -180,10 +180,15 @@ export function actorTypeOf(auth: AuthCtx): ActorType {
 // Best-effort client classification. Sessions are browsers ('web'); for
 // bearer callers we only claim 'cli'/'sdk' when the User-Agent says so —
 // anything else stays NULL rather than guessing.
-function sourceOf(auth: AuthCtx, headers: Headers): AuditRow['source'] {
+export function sourceOf(auth: AuthCtx, headers: Headers): AuditRow['source'] {
   if (auth.sessionId) return 'web';
   const ua = (headers.get('user-agent') ?? '').toLowerCase();
   if (!ua) return null;
+  // pt-mcp/ MUST be checked before the cli branch: the cli regex requires `pt/`
+  // or `pt-cli/` (a `/` immediately after the optional `-cli`), so `pt-mcp/`
+  // does not match it — but keep mcp first so the ordering is intentional, not
+  // incidental, if either regex is ever loosened.
+  if (/\bpt-mcp\//.test(ua)) return 'mcp';
   if (/\bpt(-cli)?\/|platinum-cli/.test(ua)) return 'cli';
   if (/platinum-sdk|platinum-python|platinum-ts/.test(ua)) return 'sdk';
   return null;

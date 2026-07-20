@@ -5,7 +5,7 @@
 
 import { describe, test, expect, afterEach } from 'bun:test';
 import { Hono } from 'hono';
-import { audit, auditRaw, auditSafetyNet, actorTypeOf, _test } from './audit';
+import { audit, auditRaw, auditSafetyNet, actorTypeOf, sourceOf, _test } from './audit';
 import { canReadAudit } from './api/audit';
 import type { AuthCtx } from './auth';
 
@@ -29,6 +29,34 @@ describe('actorTypeOf', () => {
   });
   test('bare ADMIN_TOKEN → admin_token', () => {
     expect(actorTypeOf(org({ role: 'admin' }))).toBe('admin_token');
+  });
+});
+
+describe('sourceOf', () => {
+  const ua = (s?: string) => new Headers(s ? { 'user-agent': s } : {});
+  test('session → web (UA ignored)', () => {
+    expect(sourceOf(org({ userId: 'u1', sessionId: 's1' }), ua('pt-cli/1.0'))).toBe('web');
+  });
+  test('pt-cli/ and pt/ → cli', () => {
+    expect(sourceOf(org({ apiKeyId: 'k' }), ua('pt-cli/0.3.1'))).toBe('cli');
+    expect(sourceOf(org({ apiKeyId: 'k' }), ua('pt/0.3.1'))).toBe('cli');
+    expect(sourceOf(org({ apiKeyId: 'k' }), ua('platinum-cli/9'))).toBe('cli');
+  });
+  test('platinum-sdk / -python / -ts → sdk', () => {
+    expect(sourceOf(org({ apiKeyId: 'k' }), ua('platinum-sdk/2'))).toBe('sdk');
+    expect(sourceOf(org({ apiKeyId: 'k' }), ua('platinum-python/2'))).toBe('sdk');
+    expect(sourceOf(org({ apiKeyId: 'k' }), ua('platinum-ts/2'))).toBe('sdk');
+  });
+  test('pt-mcp/ → mcp (was previously misclassified as null)', () => {
+    expect(sourceOf(org({ apiKeyId: 'k' }), ua('pt-mcp/0.2.0'))).toBe('mcp');
+  });
+  test('the cli regex does NOT swallow pt-mcp/', () => {
+    // Regression guard: the fix depends on cli matching `pt/` or `pt-cli/` only.
+    expect(/\bpt(-cli)?\/|platinum-cli/.test('pt-mcp/0.2.0')).toBe(false);
+  });
+  test('unknown / empty UA → null', () => {
+    expect(sourceOf(org({ apiKeyId: 'k' }), ua('curl/8.0'))).toBeNull();
+    expect(sourceOf(org({ apiKeyId: 'k' }), ua())).toBeNull();
   });
 });
 

@@ -557,7 +557,7 @@ export const auditEvents = pgTable('audit_events', {
   actorUserId: text('actor_user_id'),
   actorType: text('actor_type'),   // user | api_key | admin_token | system
   status: text('status'),          // ok | denied | error
-  source: text('source'),          // web | sdk | cli
+  source: text('source'),          // web | sdk | cli | mcp
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   orgTimeIdx: index('audit_org_time_idx').on(t.orgId, t.createdAt),

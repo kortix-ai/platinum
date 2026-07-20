@@ -4,7 +4,7 @@ import { Hono } from 'hono';
 import { db, sql, preflightDB } from './db/client';
 import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx } from './auth';
-import { requiredScope, scopeAllows } from './scopes';
+import { requiredScope, scopeAllows, terminalScopeAllowed } from './scopes';
 import { auth as betterAuth, reconcileAdminEmails } from './auth/index';
 import { authRoute } from './api/auth';
 import { sandboxesRoute } from './api/sandboxes';
@@ -1416,6 +1416,15 @@ const server = Bun.serve({
         req,
       ) ?? (url.searchParams.get('token') ? await authenticate(url.searchParams.get('token')!) : null);
       if (!auth) return new Response('unauthorized', { status: 401 });
+      // Scope guard — this branch short-circuits BEFORE app.fetch(), so Hono's
+      // /v1/* scope middleware never runs for the terminal route. Enforce it
+      // here: an interactive PTY is a write-class capability. Unscoped creds
+      // (sessions / ADMIN_TOKEN / host keys), admin role, and '*' bypass; a
+      // scoped org key must carry sandboxes:write, else a sandboxes:read key
+      // would be handed a shell.
+      if (!terminalScopeAllowed(auth)) {
+        return new Response('insufficient_scope: terminal requires sandboxes:write', { status: 403 });
+      }
       // Sandbox ownership check — org callers can only terminal into their own
       // sandboxes. Admin bypasses (sees every org).
       const ok = srv.upgrade(req, { data: { sandboxId, authRole: auth.role, authOrgId: auth.orgId } });

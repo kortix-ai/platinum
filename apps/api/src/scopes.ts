@@ -68,9 +68,29 @@ export function pathToResource(path: string): ResourceKey | null {
 }
 
 // The scope a request requires: read for GET/HEAD, write for anything mutating.
+// Per-route overrides handle non-CRUD verbs whose HTTP method understates the
+// capability. The terminal WS upgrade is a GET but grants an interactive PTY
+// shell — a write-class capability — so it must require write. This keeps the
+// two enforcement points consistent: this table AND the WS upgrade guard in
+// server.ts (which short-circuits before this middleware ever runs).
 export function requiredScope(method: string, path: string): { resource: ResourceKey | null; action: ScopeAction } {
+  const resource = pathToResource(path);
+  if (resource === 'sandboxes' && /\/terminal$/.test(path)) return { resource, action: 'write' };
   const action: ScopeAction = method === 'GET' || method === 'HEAD' ? 'read' : 'write';
-  return { resource: pathToResource(path), action };
+  return { resource, action };
+}
+
+// Decide whether an authenticated credential may open an interactive terminal
+// (PTY) WebSocket. Mirrors the /v1/* scope gate: unscoped credentials (cookie
+// sessions, ADMIN_TOKEN, host/system keys — auth.scopes undefined/null) and
+// admin role bypass; otherwise a scoped org key must carry sandboxes:write, so
+// a sandboxes:read key gets a 403 rather than a shell. Reuses scopeAllows for
+// the '*' + write-implies-read logic (do not reimplement it). Kept pure so both
+// the WS upgrade guard (server.ts) and unit tests share one decision.
+export function terminalScopeAllowed(auth: { role?: string | null; scopes?: string[] | null }): boolean {
+  if (auth.role === 'admin') return true;
+  if (!Array.isArray(auth.scopes)) return true;              // unscoped = full access
+  return scopeAllows(auth.scopes, 'sandboxes', 'write');     // handles '*' and write⊇read
 }
 
 // Does this scope set permit <resource>:<action>? '*' allows all; a write scope
