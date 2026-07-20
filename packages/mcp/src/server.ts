@@ -434,12 +434,15 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     },
     outputSchema: execOutputShape,
     annotations: { destructiveHint: true, openWorldHint: true },
-  }, async ({ sandbox_id, command, timeout_ms, max_bytes }) => {
+  }, async ({ sandbox_id, command, timeout_ms, max_bytes }, extra) => {
     const notes: string[] = [];
     try {
       const { id, wasExplicit } = await resolveSandbox(sandbox_id, 'exec', notes);
+      // extra.signal fires when the MCP client cancels this request; threading it
+      // into the SDK call stops the client from WAITING on a run it no longer
+      // wants (it does NOT itself kill the guest process — that needs the CP).
       const { id: ranOn, value } = await withRecovery(id, wasExplicit, true, notes,
-        (sbx) => toExecLike(sbx.sh(command, { timeoutMs: timeout_ms })));
+        (sbx) => toExecLike(sbx.sh(command, { timeoutMs: timeout_ms, signal: extra.signal })));
       const timedOut = !!value.error && timedOutRe.test(value.error);
       return execResult(ranOn, value, notes, timedOut, timeout_ms, max_bytes);
     } catch (e) {
@@ -466,12 +469,14 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     },
     outputSchema: execOutputShape,
     annotations: { destructiveHint: true, openWorldHint: true },
-  }, async ({ sandbox_id, code, lang, timeout_ms, max_bytes }) => {
+  }, async ({ sandbox_id, code, lang, timeout_ms, max_bytes }, extra) => {
     const notes: string[] = [];
     try {
       const { id, wasExplicit } = await resolveSandbox(sandbox_id, 'exec', notes);
+      // extra.signal: MCP request cancellation stops the client-side wait (see
+      // run_command). It does not itself terminate the running code in the guest.
       const { id: ranOn, value } = await withRecovery(id, wasExplicit, true, notes,
-        (sbx) => toExecLike(sbx.runCode(code, { lang, timeoutMs: timeout_ms })));
+        (sbx) => toExecLike(sbx.runCode(code, { lang, timeoutMs: timeout_ms, signal: extra.signal })));
       const timedOut = !!value.error && timedOutRe.test(value.error);
       return execResult(ranOn, value, notes, timedOut, timeout_ms, max_bytes);
     } catch (e) {
@@ -923,13 +928,17 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     // Not destructive (creates, doesn't mutate/destroy) but spends money and
     // provisions real infra reachable beyond this process.
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, async (a) => {
+  }, async (a, extra) => {
     try {
+      // extra.signal: an MCP request cancellation stops the SDK from WAITING on
+      // the create's running-wait. It does NOT undo a create already in flight
+      // server-side (that needs platform support) — so a cancelled create may
+      // still leave a running sandbox; sandbox_list will surface it.
       const sbx = await client.sandboxes.create({
         template: a.template, name: a.name, type: a.type, region: a.region,
         cpu: a.cpu, ram_mb: a.ram_mb, disk_gb: a.disk_gb,
         env: a.env, language: a.language, auto_stop_minutes: a.auto_stop_minutes,
-      }, { waitForRunning: true, waitTimeoutMs: 60_000 });
+      }, { waitForRunning: true, waitTimeoutMs: 60_000, signal: extra.signal });
       const st = await client.sandboxes.get(sbx.id);
       const lifecycle = a.type === 'ephemeral'
         ? `ephemeral: auto-stops after ${a.auto_stop_minutes}m idle, archives after ~7d, self-deletes after ~30d`

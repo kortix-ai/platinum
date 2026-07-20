@@ -252,12 +252,13 @@ export interface RegionInfo {
 // Typed error hierarchy lives in ./errors — PlatinumError remains the base
 // class of everything the SDK throws.
 import {
-  PlatinumError, PlatinumTimeoutError, PlatinumConnectionError, errorFromResponse,
+  PlatinumError, PlatinumTimeoutError, PlatinumConnectionError, PlatinumCancelledError,
+  errorFromResponse,
 } from './errors.js';
 export {
   PlatinumError, ValidationError, AuthenticationError, ForbiddenError,
   NotFoundError, ConflictError, RateLimitError, ServerError,
-  PlatinumTimeoutError, PlatinumConnectionError,
+  PlatinumTimeoutError, PlatinumConnectionError, PlatinumCancelledError,
 } from './errors.js';
 
 // ───────────────────────── client ─────────────────────────
@@ -290,12 +291,21 @@ export class Platinum {
   async request<T = unknown>(
     method: string, path: string,
     body?: unknown,
-    opts?: { timeoutMs?: number; rawBody?: Uint8Array | string | ArrayBuffer | Blob; rawResponse?: boolean; query?: Record<string, string | number | boolean | undefined> },
+    opts?: { timeoutMs?: number; rawBody?: Uint8Array | string | ArrayBuffer | Blob; rawResponse?: boolean; query?: Record<string, string | number | boolean | undefined>; signal?: AbortSignal },
   ): Promise<T> {
     const timeoutMs = opts?.timeoutMs ?? this.timeoutMs;
     const ctl = new AbortController();
     let timedOut = false;
     const timer = setTimeout(() => { timedOut = true; ctl.abort(); }, timeoutMs);
+    // An optional caller signal (e.g. an MCP request cancellation) is UNIONed
+    // with the SDK's own timeout controller: EITHER aborting cancels the fetch.
+    // We keep a reference to the external signal so the abort catch below can
+    // tell a caller cancellation (→ PlatinumCancelledError) apart from our own
+    // timer firing (→ PlatinumTimeoutError). Never a retry — the caller asked
+    // to stop. If the caller already aborted, AbortSignal.any yields an
+    // already-aborted signal and fetch rejects at once (no hang).
+    const external = opts?.signal;
+    const signal = external ? AbortSignal.any([ctl.signal, external]) : ctl.signal;
     try {
       const q = opts?.query
         ? '?' + Object.entries(opts.query)
@@ -317,13 +327,18 @@ export class Platinum {
       }
       let res: Response;
       try {
-        res = await this._fetch(this.apiUrl + path + q, { method, headers, body: payload, signal: ctl.signal });
+        res = await this._fetch(this.apiUrl + path + q, { method, headers, body: payload, signal });
       } catch (e: unknown) {
-        // Transport never yields a Response: our own timer fired (abort), or the
-        // connection itself failed (DNS/refused/TLS). Both become typed errors so
-        // callers only ever deal with the PlatinumError family.
+        // Transport never yields a Response: our own timer fired (abort), the
+        // caller cancelled via their signal, or the connection itself failed
+        // (DNS/refused/TLS). All become typed errors so callers only ever deal
+        // with the PlatinumError family. Order matters: the timer path is
+        // checked first (unchanged), then a caller cancellation, then transport.
         if (timedOut) {
           throw new PlatinumTimeoutError(undefined, `${method} ${path} timed out after ${timeoutMs}ms (client-side)`);
+        }
+        if (external?.aborted) {
+          throw new PlatinumCancelledError(undefined, `${method} ${path} was cancelled by the caller`);
         }
         const msg = e instanceof Error ? e.message : String(e);
         throw new PlatinumConnectionError(undefined, `${method} ${path} failed: ${msg}`, e);
@@ -334,10 +349,13 @@ export class Platinum {
         text = await res.text();
       } catch (e: unknown) {
         // The body read can also be cut by our own timer (server sent headers,
-        // then stalled) or by a dropped connection — keep the typed-error
-        // contract on this path too.
+        // then stalled), by a caller cancellation, or by a dropped connection —
+        // keep the typed-error contract on this path too.
         if (timedOut) {
           throw new PlatinumTimeoutError(undefined, `${method} ${path} timed out after ${timeoutMs}ms while reading the response body`);
+        }
+        if (external?.aborted) {
+          throw new PlatinumCancelledError(undefined, `${method} ${path} was cancelled by the caller while reading the response body`);
         }
         const msg = e instanceof Error ? e.message : String(e);
         throw new PlatinumConnectionError(undefined, `${method} ${path} failed reading response body: ${msg}`, e);
@@ -371,7 +389,7 @@ export class Platinum {
      */
     create: async (
       spec: SandboxSpec,
-      opts?: { waitForRunning?: boolean; waitTimeoutMs?: number },
+      opts?: { waitForRunning?: boolean; waitTimeoutMs?: number; signal?: AbortSignal },
     ): Promise<Sandbox> => {
       const body: Record<string, unknown> = { ...spec };
       // Convert a Template builder into the wire shape Platinum expects.
@@ -390,7 +408,7 @@ export class Platinum {
         id: string; name?: string | null; state: string; host_id: string; warm?: boolean;
         exposed?: Array<{ port: number; url: string; token?: string; public: boolean }>;
       }>(
-        'POST', '/v1/sandboxes', body, { query, timeoutMs: rpcMs },
+        'POST', '/v1/sandboxes', body, { query, timeoutMs: rpcMs, signal: opts?.signal },
       );
       return new Sandbox(this, created.id, {
         state: created.state, name: created.name ?? null, hostId: created.host_id, warm: created.warm,
@@ -669,32 +687,33 @@ export class Sandbox {
   // ── exec / run-code ──
   /** Run a command. Pass argv (`['ls','-la']`, direct execve) or a plain
    *  string (`'echo hi && ls'`, wrapped in sh -c by the API). */
-  async exec(cmd: string | string[], opts?: { timeoutMs?: number }): Promise<ExecResult> {
+  async exec(cmd: string | string[], opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<ExecResult> {
     const timeoutMs = opts?.timeoutMs ?? 30_000;
     const r = await this.client.request<{ result?: { stdout?: string; stderr?: string; exit_code?: number; error?: string }; error?: string }>(
       'POST', `/v1/sandboxes/${this.id}/exec`,
       { cmd, timeout_ms: timeoutMs },
       // Client deadline sits comfortably above the server's own guest timeout
-      // + queued-path hold so the server always answers first.
-      { timeoutMs: timeoutMs + 10_000 },
+      // + queued-path hold so the server always answers first. `signal` (if the
+      // caller passed one) can cancel the wait independently of the timer.
+      { timeoutMs: timeoutMs + 10_000, signal: opts?.signal },
     );
     if (r.error) throw new PlatinumError(0, r, r.error, 'exec_failed');
     const rr = r.result ?? {};
     return new ExecResult(rr.stdout ?? '', rr.stderr ?? '', rr.exit_code ?? 0, rr.error);
   }
   /** Wrap a shell script — sugar for exec(['sh','-c', script]). */
-  async sh(script: string, opts?: { timeoutMs?: number }): Promise<ExecResult> {
+  async sh(script: string, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<ExecResult> {
     return this.exec(['sh', '-c', script], opts);
   }
   /** POST /v1/sandboxes/:id/run-code — run a snippet. When `lang` is omitted
    *  the sandbox's create-time `language` applies (server default: python). */
-  async runCode(code: string, opts?: { lang?: ExecLang; timeoutMs?: number }): Promise<ExecResult> {
+  async runCode(code: string, opts?: { lang?: ExecLang; timeoutMs?: number; signal?: AbortSignal }): Promise<ExecResult> {
     const timeoutMs = opts?.timeoutMs ?? 30_000;
     // `lang: undefined` is dropped by JSON.stringify → server-side fallback applies.
     const r = await this.client.request<{ stdout?: string; stderr?: string; exit_code?: number; error?: string; duration_ms?: number; lang?: string }>(
       'POST', `/v1/sandboxes/${this.id}/run-code`,
       { code, lang: opts?.lang, timeout_ms: timeoutMs },
-      { timeoutMs: timeoutMs + 10_000 },
+      { timeoutMs: timeoutMs + 10_000, signal: opts?.signal },
     );
     return new ExecResult(r.stdout ?? '', r.stderr ?? '', r.exit_code ?? 0, r.error, r.duration_ms, r.lang);
   }
@@ -746,9 +765,9 @@ export class Sandbox {
 
   // ── files (vsock — small reads/writes anywhere in the guest FS) ──
   readonly files = {
-    read:  async (path: string, opts?: { timeoutMs?: number }): Promise<Uint8Array> => {
+    read:  async (path: string, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<Uint8Array> => {
       const res = await this.client.request<Response>('GET', `/v1/sandboxes/${this.id}/files`, undefined,
-        { query: { path }, rawResponse: true, timeoutMs: opts?.timeoutMs });
+        { query: { path }, rawResponse: true, timeoutMs: opts?.timeoutMs, signal: opts?.signal });
       if (!res.ok) {
         const text = await res.text();
         throw errorFromResponse('GET', `/v1/sandboxes/${this.id}/files?path=${path}`, res.status, safeParse(text) ?? text);
@@ -759,9 +778,9 @@ export class Sandbox {
      *  instead of the whole file. Returns the bytes, the file's total size, and
      *  whether the window reached EOF. `read()` (whole file) is unchanged; use this
      *  to page through large files without transferring them in full. */
-    readRange: async (path: string, opts: { offset: number; length: number; timeoutMs?: number }): Promise<{ data: Uint8Array; totalBytes: number; eof: boolean }> => {
+    readRange: async (path: string, opts: { offset: number; length: number; timeoutMs?: number; signal?: AbortSignal }): Promise<{ data: Uint8Array; totalBytes: number; eof: boolean }> => {
       const res = await this.client.request<Response>('GET', `/v1/sandboxes/${this.id}/files`, undefined,
-        { query: { path, offset: opts.offset, limit: opts.length }, rawResponse: true, timeoutMs: opts.timeoutMs });
+        { query: { path, offset: opts.offset, limit: opts.length }, rawResponse: true, timeoutMs: opts.timeoutMs, signal: opts.signal });
       if (!res.ok) {
         const text = await res.text();
         throw errorFromResponse('GET', `/v1/sandboxes/${this.id}/files?path=${path}`, res.status, safeParse(text) ?? text);
@@ -773,9 +792,9 @@ export class Sandbox {
       const eof = eofHdr != null ? eofHdr === 'true' : opts.offset + data.byteLength >= totalBytes;
       return { data, totalBytes, eof };
     },
-    write: async (path: string, body: Uint8Array | string | ArrayBuffer | Blob, opts?: { timeoutMs?: number }): Promise<void> => {
+    write: async (path: string, body: Uint8Array | string | ArrayBuffer | Blob, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<void> => {
       await this.client.request('PUT', `/v1/sandboxes/${this.id}/files`, undefined,
-        { query: { path }, rawBody: body, timeoutMs: opts?.timeoutMs });
+        { query: { path }, rawBody: body, timeoutMs: opts?.timeoutMs, signal: opts?.signal });
     },
     delete: async (path: string, opts?: { recurse?: boolean }): Promise<void> => {
       await this.client.request('DELETE', `/v1/sandboxes/${this.id}/files`, undefined,

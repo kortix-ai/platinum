@@ -5,7 +5,7 @@ import {
   Platinum, Sandbox, Template, ExecResult,
   PlatinumError, ValidationError, AuthenticationError, ForbiddenError,
   NotFoundError, ConflictError, RateLimitError, ServerError,
-  PlatinumTimeoutError, PlatinumConnectionError,
+  PlatinumTimeoutError, PlatinumConnectionError, PlatinumCancelledError,
 } from '../src/index.js';
 
 type Call = { method: string; url: URL; body?: string };
@@ -105,6 +105,89 @@ describe('error mapping', () => {
     let err: unknown;
     try { await dn.me(); } catch (e) { err = e; }
     expect(err).toBeInstanceOf(PlatinumTimeoutError);
+  });
+});
+
+describe('cancellation (external AbortSignal)', () => {
+  // A fetch that never resolves on its own: it settles ONLY when the signal it
+  // was handed aborts (whether that abort came from the SDK's timeout timer or
+  // the caller's own signal, unioned via AbortSignal.any). Also handles a
+  // signal that was ALREADY aborted before the call — so a pre-aborted signal
+  // rejects at once instead of hanging.
+  const hangUntilAbort = ((_url: any, init: any) => new Promise((_res, reject) => {
+    const fail = () => reject(new DOMException('aborted', 'AbortError'));
+    if (init.signal.aborted) return fail();
+    init.signal.addEventListener('abort', fail);
+  })) as typeof fetch;
+
+  const canceler = (timeoutMs = 60_000) =>
+    new Platinum({ token: 't', apiUrl: 'http://t', timeoutMs, fetch: hangUntilAbort });
+
+  test('an external signal aborting mid-flight → PlatinumCancelledError (NOT a timeout)', async () => {
+    const ac = new AbortController();
+    const dn = canceler();                                  // timer would take 60s — never fires
+    const p = dn.request('GET', '/v1/me', undefined, { signal: ac.signal });
+    setTimeout(() => ac.abort(), 5);                        // abort while the request is in flight
+    let err: unknown;
+    try { await p; } catch (e) { err = e; }
+    expect(err).toBeInstanceOf(PlatinumCancelledError);
+    expect(err).toBeInstanceOf(PlatinumError);              // still in the typed family
+    expect(err).not.toBeInstanceOf(PlatinumTimeoutError);   // the key distinction
+    expect((err as PlatinumError).code).toBe('cancelled');
+  });
+
+  test('a pre-aborted signal rejects immediately with PlatinumCancelledError (no hang)', async () => {
+    const ac = new AbortController();
+    ac.abort();
+    const dn = canceler();
+    await expect(dn.request('GET', '/v1/me', undefined, { signal: ac.signal }))
+      .rejects.toBeInstanceOf(PlatinumCancelledError);
+  });
+
+  test('the timer still wins when the signal never aborts → PlatinumTimeoutError', async () => {
+    const ac = new AbortController();                       // handed in but never aborted
+    const dn = canceler(15);                                // short timeout → timer fires
+    let err: unknown;
+    try { await dn.request('GET', '/v1/me', undefined, { signal: ac.signal }); } catch (e) { err = e; }
+    expect(err).toBeInstanceOf(PlatinumTimeoutError);
+    expect(err).not.toBeInstanceOf(PlatinumCancelledError);
+  });
+
+  test('no signal → behavior is unchanged (a normal request resolves)', async () => {
+    const { dn } = client(() => json(200, { orgId: 'o', role: 'org' }));
+    expect((await dn.me()).orgId).toBe('o');
+  });
+
+  test('signal threads through sh / runCode / sandboxes.create → each cancels', async () => {
+    const dn = canceler();
+    const sbx = new Sandbox(dn, 'sbx_1');
+    const calls: Array<(s: AbortSignal) => Promise<unknown>> = [
+      (s) => sbx.sh('sleep 100', { signal: s }),
+      (s) => sbx.runCode('while True: pass', { signal: s }),
+      (s) => dn.sandboxes.create({ template: 't' }, { waitForRunning: true, signal: s }),
+    ];
+    for (const call of calls) {
+      const ac = new AbortController();
+      const p = call(ac.signal);
+      setTimeout(() => ac.abort(), 5);
+      await expect(p).rejects.toBeInstanceOf(PlatinumCancelledError);
+    }
+  });
+
+  test('cancellation is not turned into a retry (fetch is called exactly once)', async () => {
+    let hits = 0;
+    const ac = new AbortController();
+    const dn = new Platinum({
+      token: 't', apiUrl: 'http://t', timeoutMs: 60_000,
+      fetch: ((_url: any, init: any) => new Promise((_res, reject) => {
+        hits++;
+        init.signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+      })) as typeof fetch,
+    });
+    const p = dn.request('GET', '/v1/me', undefined, { signal: ac.signal });
+    setTimeout(() => ac.abort(), 5);
+    await expect(p).rejects.toBeInstanceOf(PlatinumCancelledError);
+    expect(hits).toBe(1);
   });
 });
 
