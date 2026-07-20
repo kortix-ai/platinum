@@ -30,6 +30,8 @@
 import { db } from './db/client';
 import { sandboxes, hostCommands, volumes, hosts, auditEvents } from './db/schema';
 import { sql, eq, and } from 'drizzle-orm';
+import { regionScope } from './regionSql';
+import { myDatacenters, normalizeToPublicRegion } from './regions';
 import { pingInvm, hasInFlightExec, type PingResult } from './invmAgent';
 import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
 import { releaseCapacity } from './scheduler';
@@ -118,6 +120,7 @@ async function cycle(): Promise<void> {
     UPDATE hosts SET state = 'lost'
      WHERE state != 'lost'
        AND (last_heartbeat IS NULL OR last_heartbeat < NOW() - INTERVAL '5 minutes')
+       AND ${regionScope(sql`region`)}
      RETURNING id, last_heartbeat
   `);
   if ((justLost as any[]).length) {
@@ -151,6 +154,7 @@ async function cycle(): Promise<void> {
          ORDER BY ts DESC LIMIT 1
       ) AS last_lost ON TRUE
      WHERE h.state = 'ready'
+       AND ${regionScope(sql`h.region`)}
        AND NOT EXISTS (
          SELECT 1 FROM host_events r
           WHERE r.host_id = h.id AND r.kind = 'host_recovered'
@@ -267,6 +271,7 @@ async function cycle(): Promise<void> {
        AND s.deleted_at IS NULL
        AND s.org_id <> ${BUILDER_ORG_ID}
        AND h.state = 'lost'
+       AND ${regionScope(sql`h.region`)}
        AND h.last_heartbeat < NOW() - (${HOST_LOST_GRACE_MS / 1000} || ' seconds')::INTERVAL
      LIMIT 50
   `);
@@ -328,7 +333,7 @@ async function cycle(): Promise<void> {
         cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
         // Keep the box IN its region — failover never crosses regions (S3 CAS +
         // host-local volumes are region-local, so a cross-region restore 404s).
-        region: row.region ?? undefined,
+        region: normalizeToPublicRegion(row.region) ?? undefined,
       });
       if (!sched) {
         console.warn(`[reconciler] auto-failover ${sbxId}: no capacity for restore_from_backup — will retry`);
@@ -393,6 +398,11 @@ async function cycle(): Promise<void> {
      WHERE s.state = 'running'
        AND s.internal_ip IS NOT NULL
        AND s.deleted_at IS NULL
+       -- Region scope: only ping guests on THIS CP's hosts. invm-agent dials the
+       -- guest via the host's region-local proxy; a foreign-region CP can't reach
+       -- it → false phantom-reap. Single-region → regionScope=true (no-op).
+       AND (s.host_id IS NULL OR EXISTS (
+             SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
        AND ( s.org_id = ${BUILDER_ORG_ID}
              ${userPingTick ? sql`OR s.started_at < NOW() - INTERVAL '60 seconds'` : sql`AND false`} )
        AND s.started_at IS NOT NULL
@@ -926,6 +936,10 @@ async function cycle(): Promise<void> {
      WHERE state = 'running'
        AND deleted_at IS NULL
        AND (metadata->'vmDisk'->>'usedPct')::int >= ${vmWarnPct}
+       -- Region scope: the critical-band self-heal dials freeTempSpaceInvm on the
+       -- guest (region-local); a foreign CP can't reach it. Single-region → no-op.
+       AND (host_id IS NULL OR EXISTS (
+             SELECT 1 FROM ${hosts} rh WHERE rh.id = host_id AND ${regionScope(sql`rh.region`)}))
      LIMIT 100
   `);
   if ((vmPressureRows as any[]).length) {
@@ -991,6 +1005,7 @@ async function cycle(): Promise<void> {
        WHERE state = 'ready'
          AND extract(epoch from now() - last_heartbeat) < 60
          AND (metadata->'diskUsage'->>'fsTotalBytes') IS NOT NULL
+         AND ${regionScope(sql`region`)}
     )
     SELECT id FROM stressed
      WHERE total > 0
@@ -1078,6 +1093,7 @@ async function cycle(): Promise<void> {
         FROM bad
        WHERE h.id = bad.host_id
          AND h.state = 'ready'
+         AND ${regionScope(sql`h.region`)}
       RETURNING h.id, bad.n
     `);
     if ((drained as any[]).length) {
@@ -1124,6 +1140,7 @@ async function cycle(): Promise<void> {
         FROM bad
        WHERE h.id = bad.host_id
          AND h.state = 'ready'
+         AND ${regionScope(sql`h.region`)}
       RETURNING h.id, bad.tpls, bad.n
     `);
     if ((bootDrained as any[]).length) {
@@ -1162,6 +1179,7 @@ async function cycle(): Promise<void> {
          AND host_id IS NOT NULL
          AND deleted_at IS NULL
          AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
+         AND EXISTS (SELECT 1 FROM ${hosts} rh WHERE rh.id = host_id AND ${regionScope(sql`rh.region`)})
          AND COALESCE(last_backup_at, created_at) < NOW() - (backup_interval_min || ' minutes')::INTERVAL
        ORDER BY host_id, COALESCE(last_backup_at, created_at) ASC
     )
@@ -1207,6 +1225,7 @@ async function cycle(): Promise<void> {
            gpu_allocated      = COALESCE(l.gpus, 0)
       FROM live l
      WHERE h.id = l.host_id
+       AND ${regionScope(sql`h.region`)}
   `);
   // Hosts with zero live sandboxes need to be zeroed too.
   await db.execute(sql`
@@ -1219,6 +1238,7 @@ async function cycle(): Promise<void> {
           AND s.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
      )
        AND (h.cpu_allocated > 0 OR h.ram_allocated_mb > 0 OR h.disk_allocated_gb > 0 OR h.gpu_allocated > 0)
+       AND ${regionScope(sql`h.region`)}
   `);
 }
 
@@ -1332,13 +1352,18 @@ export async function reapNegativeBalances(flags: ReapFlags = liveReapFlags()): 
 // panel) → it empties as work cycles → reboot/update when empty. No live
 // migration, no shared storage — reuses cold-migrate + auto-stop + auto-resume.
 async function reconcileDrainingHosts(): Promise<void> {
-  const draining = await db.execute(sql`SELECT id FROM hosts WHERE state = 'draining'`);
+  const draining = await db.execute(sql`SELECT id FROM hosts WHERE state = 'draining' AND ${regionScope(sql`region`)}`);
   if (!(draining as any[]).length) return;
   const { migrateSandbox, migrationCompatReason } = await import('./migration');
   const allHosts = await db.select().from(hosts);
   const cpu = (h: any) => Number((h.metadata as any)?.cpu_used_pct ?? 0);
+  // Region scope on the target set too: a cold-migrate ships an S3 CAS snapshot
+  // that lives in the source region's bucket — a cross-region target could never
+  // fetch it. Single-region CP (dcs=null) keeps every ready host as a candidate.
+  const dcs = myDatacenters();
   const ready = allHosts
     .filter((h) => h.state === 'ready' && Date.now() - new Date(h.lastHeartbeat as any).getTime() < 30_000)
+    .filter((h) => !dcs || (h.region != null && dcs.includes(h.region)))
     .sort((a, b) => cpu(a) - cpu(b));
   const nowSec = Math.floor(Date.now() / 1000);
   for (const dh of (draining as any[])) {
@@ -1424,6 +1449,8 @@ async function reconcileProvisioningRows(): Promise<void> {
      WHERE s.id = l.sandbox_id
        AND s.state = 'provisioning'
        AND s.deleted_at IS NULL
+       AND (s.host_id IS NULL OR EXISTS (
+             SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
        AND l.status IN ${TERMINAL_STATUS_SQL}
     RETURNING s.id, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus
   `);
@@ -1475,6 +1502,11 @@ export async function reconcileStuckTransitions(): Promise<void> {
      WHERE s.state IN ('stopping','starting','resuming')
        AND s.deleted_at IS NULL
        AND s.org_id <> ${BUILDER_ORG_ID}
+       -- Region scope: this pass pingInvm-dials the guest to truth-source it; a
+       -- foreign-region CP can't reach it and would false-converge. Single-region
+       -- → regionScope=true (no-op). rh: h is the LEFT JOIN used for host_fresh.
+       AND (s.host_id IS NULL OR EXISTS (
+             SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
        AND l.status IN ${TERMINAL_STATUS_SQL}
   `) as any[];
   for (const row of rows) {
@@ -1587,6 +1619,8 @@ async function reconcileStuckArchive(): Promise<void> {
        SET state = CASE WHEN l.status = 'done' THEN 'stopped' ELSE 'archived' END
       FROM latest l
      WHERE s.id = l.sandbox_id AND s.state = 'unarchiving' AND s.deleted_at IS NULL
+       AND (s.host_id IS NULL OR EXISTS (
+             SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
        AND l.status IN ${TERMINAL_STATUS_SQL}
     RETURNING s.id, s.state
   `) as any[];
@@ -1600,6 +1634,8 @@ async function reconcileStuckArchive(): Promise<void> {
        SET state = CASE WHEN l.status = 'done' THEN 'archived' ELSE 'stopped' END
       FROM latest l
      WHERE s.id = l.sandbox_id AND s.state = 'archiving' AND s.deleted_at IS NULL
+       AND (s.host_id IS NULL OR EXISTS (
+             SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
        AND l.status IN ${TERMINAL_STATUS_SQL}
        -- don't mint an unusable archived row: only converge to 'archived' when
        -- the S3 key actually landed (lost stateUpdate may have dropped it).
@@ -1633,6 +1669,12 @@ async function reconcileRestoringFailures(): Promise<void> {
       JOIN latest l ON l.sandbox_id = s.id
      WHERE s.state = 'restoring'
        AND s.deleted_at IS NULL
+       -- Region scope: the retarget UPDATE below is NOT state-guarded, so two
+       -- regional reconcilers would both reschedule the same row onto two hosts
+       -- (double restore). Scoping to the target host's region partitions it —
+       -- the failover placed it in-region. Single-region → regionScope=true.
+       AND (s.host_id IS NULL OR EXISTS (
+             SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
        AND l.status IN ${TERMINAL_STATUS_SQL}
      LIMIT 50
   `);
@@ -1686,7 +1728,7 @@ async function reconcileRestoringFailures(): Promise<void> {
     const sched = await schedule({
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
       excludeHostIds: failedHosts,
-      region: row.region ?? undefined,   // stay in-region (region-local S3/volumes)
+      region: normalizeToPublicRegion(row.region) ?? undefined,   // stay in-region (region-local S3/volumes)
     });
     if (!sched) continue;
     const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
@@ -1781,6 +1823,8 @@ async function reconcileFailedColdBoots(): Promise<void> {
       JOIN latest l ON l.sandbox_id = s.id
      WHERE s.state = 'failed-start'
        AND s.deleted_at IS NULL
+       AND (s.host_id IS NULL OR EXISTS (
+             SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
        AND l.op = 'sandbox.create'
        AND l.status IN ${TERMINAL_STATUS_SQL}
        AND s.stopped_at > NOW() - INTERVAL '10 minutes'
@@ -1825,7 +1869,7 @@ async function reconcileFailedColdBoots(): Promise<void> {
     const sched = await schedule({
       cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
       excludeHostIds: failedHosts,
-      region: row.region ?? undefined,   // stay in-region (region-local S3/volumes)
+      region: normalizeToPublicRegion(row.region) ?? undefined,   // stay in-region (region-local S3/volumes)
     });
     if (!sched) continue; // no other host free this cycle — try again next cycle
     const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
@@ -1893,6 +1937,8 @@ async function reconcileSnapshotBuilderRows(): Promise<void> {
      WHERE s.metadata->>'snapshotBuilder' = 'true'
        AND s.state IN ('running', 'provisioning')
        AND s.deleted_at IS NULL
+       AND (s.host_id IS NULL OR EXISTS (
+             SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
        AND s.id <> ALL(${activeArr}::text[])
        AND NOT EXISTS (
          SELECT 1 FROM ${hostCommands} hc

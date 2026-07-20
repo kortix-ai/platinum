@@ -1816,7 +1816,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const [origHost] = await db.select({ family: hosts.family })
       .from(hosts).where(eq(hosts.id, sbx.hostId!)).limit(1);
     const family = origHost?.family || null;
-    const sched = await schedule({ cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0, family });
+    // Stay in the sandbox's region: the backup lives in the region-local S3 CAS
+    // bucket, so a cross-region host could never fetch it (silent foreign-bucket
+    // 404). Single-region → sbx.region is a local DC → scheduler unaffected.
+    const sched = await schedule({ cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0, region: normalizeToPublicRegion(sbx.region) ?? undefined, family });
     if (!sched) return c.json({ error: 'no capacity' }, 503);
     const [tpl] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
     if (!tpl) return c.json({ error: 'template missing' }, 500);
@@ -1966,7 +1969,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             // is what the comment above warns about — /resume already passes
             // family; /start must too, or it silently lands on an incompatible
             // host and fails-start. null family (legacy host) = no pin.
-            const sched = await schedule({ cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0, family: origHost?.family || null });
+            // Restore stays in-region — the S3 archive is region-local (see
+            // /restore-from-backup). No-op on a single-region fleet.
+            const sched = await schedule({ cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0, region: normalizeToPublicRegion(sbx.region) ?? undefined, family: origHost?.family || null });
             if (sched) targetHostId = sched.hostId;
           } catch { /* keep original host id and let it fail loudly */ }
         }
@@ -2586,7 +2591,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           const [srcHostForFamily] = await db.select({ family: hosts.family })
             .from(hosts).where(eq(hosts.id, sbx.hostId!)).limit(1);
           const family = srcHostForFamily?.family || null;
-          const sched = await schedule({ cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0, family });
+          // Restore stays in-region — the S3 archive is region-local. No-op on
+          // a single-region fleet.
+          const sched = await schedule({ cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0, region: normalizeToPublicRegion(sbx.region) ?? undefined, family });
           if (sched) targetHostId = sched.hostId;
         } catch {}
         if (targetHostId !== sbx.hostId) {
@@ -2672,7 +2679,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           }
         }
         if (!sched) {
-          sched = await schedule({ cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0, region: sbx.region ?? undefined, family });
+          sched = await schedule({ cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0, region: normalizeToPublicRegion(sbx.region) ?? undefined, family });
         }
         if (sched && sched.hostId !== sbx.hostId) {
           await db.update(sandboxes).set({ state: 'migrating' }).where(eq(sandboxes.id, id));

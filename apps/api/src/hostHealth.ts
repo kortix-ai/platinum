@@ -13,7 +13,8 @@ import { hosts } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { probeHostProxy, lastHostProbeError } from './invmAgent';
 import { recordHostEvent } from './hostEvents';
-import { isKnownDatacenter, myDatacenters } from './regions';
+import { isKnownDatacenter } from './regions';
+import { regionScope } from './regionSql';
 
 // Warn ONCE per unmapped datacenter: a host whose region isn't in the public
 // region registry (src/regions.ts) is invisible to public-region placement.
@@ -39,13 +40,12 @@ async function probeAllHosts(): Promise<void> {
   // Region scope: a regional CP probes only ITS region's hosts. probeHostProxy
   // dials the host's internal_ip (region-local, private-network) — a US CP probing
   // an EU host would mark it proxy_reachable=false and the scheduler would drop
-  // the whole remote region. null = single-region CP → probe all (no-op today).
-  const dcs = myDatacenters();
+  // the whole remote region. Single-region CP → regionScope=sql`true` → probe all.
   const rows = (await db.execute(sql`
     SELECT id, public_ip, internal_ip, region, COALESCE(proxy_reachable, true) AS prev
       FROM ${hosts}
      WHERE state <> 'gone'
-       AND ${dcs ? sql`region = ANY(ARRAY[${sql.join(dcs.map((d) => sql`${d}`), sql`, `)}]::text[])` : sql`true`}
+       AND ${regionScope(sql`region`)}
   `)) as Array<{ id: string; public_ip: string; internal_ip: string | null; region: string; prev: boolean }>;
 
   for (const h of rows) {

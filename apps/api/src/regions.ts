@@ -26,7 +26,13 @@ export type { RegionDef };
 // single-region deploy PT_REGION is unset → null → no filter → identical to today.
 export function myDatacenters(): string[] | null {
   if (!PT_REGION) return null;
-  return resolveRegionToDatacenters(PT_REGION);
+  // Empty/unknown resolution → null = manage ALL (fail-open), never an empty
+  // list. An empty DC set would make regionScope() emit `= ANY(ARRAY[]::text[])`
+  // which matches NOTHING — silently disabling this CP's reconciler/probe. A
+  // mis-set PT_REGION (or a region blanked to datacenters:[]) must degrade to
+  // "manage everything", the same as a single-region CP, not to "manage nothing".
+  const dcs = resolveRegionToDatacenters(PT_REGION);
+  return dcs && dcs.length ? dcs : null;
 }
 
 // The current map: the live app_config value, or the code default if unset/empty.

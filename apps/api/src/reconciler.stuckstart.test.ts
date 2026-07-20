@@ -54,7 +54,10 @@ test('reconcileStuckTransitions computes host_fresh + cmd_settled in its query',
 
 test('host-unreachable backstop: fail-closed unless host_fresh AND cmd_settled', () => {
   const i = SRC.indexOf('async function reconcileStuckTransitions');
-  const seg = SRC.slice(i, i + 4500);
+  // Window spans the whole function body — the region-scope EXISTS clause in
+  // the SELECT pushed the ping-handling block down, so a tight 4500-char slice
+  // would truncate `block` before the fail-closed `continue`.
+  const seg = SRC.slice(i, i + 6000);
   const hu = seg.indexOf("ping === 'host-unreachable'");
   expect(hu, 'host-unreachable handled').toBeGreaterThan(-1);
   const block = seg.slice(hu, hu + 1100);
