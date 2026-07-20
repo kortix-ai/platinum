@@ -20,10 +20,10 @@ import {
   Platinum, Sandbox, PlatinumError, ConflictError, NotFoundError,
 } from '@platinum-dev/sdk';
 import { toolErrorMessage, isSandboxNotFound } from './errors.js';
-import { capBytes, capList, capStrings, truncationNote, MAX_TEXT_BYTES } from './output.js';
+import { capBytes, capList, capStrings, truncationNote, utf8Window, MAX_TEXT_BYTES } from './output.js';
 import { DefaultSandboxManager, DEFAULT_TAG } from './defaultSandbox.js';
 
-export const VERSION = '0.2.0';
+export const VERSION = '0.3.0';
 
 /** Tool groups for permission-scoped registration. A tool outside the granted
  *  set is never REGISTERED — the model never sees it (prompt-injection
@@ -31,6 +31,20 @@ export const VERSION = '0.2.0';
  *  control plane's scope gate remains the real enforcement). */
 export type Permission = 'read' | 'exec' | 'write' | 'manage';
 export const ALL_PERMISSIONS: Permission[] = ['read', 'exec', 'write', 'manage'];
+/** Fresh-install default: everything EXCEPT manage. `manage` (sandbox
+ *  create/delete/expose and, later, egress) is opt-in — a bare `pt mcp start`
+ *  can read, run, and write files but cannot create, delete, or publish
+ *  infrastructure until the operator grants it (--permissions read,exec,write,manage). */
+export const DEFAULT_PERMISSIONS: Permission[] = ['read', 'exec', 'write'];
+
+/** Every registered tool that resolves + acts on a specific sandbox id (via
+ *  resolveSandbox). Confinement enforcement lives in resolveSandbox, so any NEW
+ *  id-taking tool MUST both call resolveSandbox and be listed here — the
+ *  confinement test asserts this list equals the set of registered tools that
+ *  accept a sandbox_id, catching a future tool that silently skips the gate. */
+export const SANDBOX_BOUND_TOOLS: string[] = [
+  'run_command', 'run_code', 'fs_read', 'fs_write', 'fs_list', 'fs_search', 'sandbox_expose',
+];
 
 export interface BuildServerOpts {
   /** Template for the auto-created default sandbox. Unset → resolve a usable
@@ -42,10 +56,19 @@ export interface BuildServerOpts {
    *  the tagged default box use this instead, and NEVER auto-create. A pinned
    *  box that disappears is a prescriptive error, not a silent replacement. */
   pinnedSandboxId?: string;
-  /** Which tool groups to register (default: all). read = list/read/search;
-   *  exec = run_command/run_code (may auto-create the default sandbox);
-   *  write = fs_write; manage = sandbox_create/delete/expose. */
+  /** Which tool groups to register (default: DEFAULT_PERMISSIONS = read,exec,
+   *  write — NOT manage). read = list/read/search; exec = run_command/run_code
+   *  (may auto-create the default sandbox); write = fs_write; manage =
+   *  sandbox_create/delete/expose (opt-in). */
   permissions?: Permission[];
+  /** HARD scope: every sandbox-bound tool is locked to this id. Implies pin.
+   *  An explicit foreign sandbox_id is rejected BEFORE any SDK call;
+   *  sandbox_create / sandbox_delete are not registered; a missing box is a
+   *  terminal error, never auto-created. */
+  confinedSandboxId?: string;
+  /** Allow sandbox_expose with public:true (default false → private tokenized
+   *  URLs only). */
+  allowPublicExpose?: boolean;
 }
 
 /** Wrap fetch so every control-plane call is attributable to the MCP surface
@@ -120,39 +143,76 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     template: opts.defaultTemplate,
     autoStopMinutes: opts.autoStopMinutes,
   });
-  const perms = new Set<Permission>(opts.permissions ?? ALL_PERMISSIONS);
+  const perms = new Set<Permission>(opts.permissions ?? DEFAULT_PERMISSIONS);
   const enabled = (p: Permission) => perms.has(p);
-  const pinned = opts.pinnedSandboxId;
+  // Hard confinement (--confine-sandbox) implies the soft pin at the same id.
+  const confined = opts.confinedSandboxId;
+  const pinned = confined ?? opts.pinnedSandboxId;
+  /** manage tools register only when granted AND (for create/delete) when NOT
+   *  confined: creation escapes the scope, and deleting the confined box bricks
+   *  the session — both belong to the operator, not the agent. */
+  const canRegister = (p: Permission, tool: string) =>
+    enabled(p) && !(confined && (tool === 'sandbox_create' || tool === 'sandbox_delete'));
 
   // ── target resolution ────────────────────────────────────────────────────
-  // Exec tools may CREATE the default box; fs tools only REUSE it — a read
-  // should never silently spawn a billable VM. A pinned id (pt mcp start
-  // --sandbox) replaces both paths and never auto-creates.
-  async function resolveExecTarget(explicit: string | undefined, notes: string[]): Promise<string> {
-    if (explicit) return explicit;
-    if (pinned) { notes.push(`sandbox ${pinned} (pinned)`); return pinned; }
-    const r = await defaults.resolve();
-    if (r.created) {
-      notes.push(`sandbox ${r.id} (auto-created: ephemeral default, auto-stops after ~${opts.autoStopMinutes ?? 15}m idle, then archives and self-deletes)`);
-    } else {
-      notes.push(`sandbox ${r.id} (reused default)`);
+  // ONE centralized resolver every sandbox-bound tool calls as its FIRST await.
+  // Confinement is enforced HERE, before any SDK call: an explicit foreign id
+  // throws without revealing whether it exists. Exec tools may CREATE the
+  // default box; fs tools only REUSE it (a read never silently spawns a billable
+  // VM). A pinned id (pt mcp start --sandbox) replaces both paths and never
+  // auto-creates. `wasExplicit` (true for explicit / pinned / confined ids)
+  // feeds withRecovery so only an AUTO-resolved default gets the 404 re-resolve.
+  type Access = 'exec' | 'fs-read' | 'fs-write' | 'net';
+  async function resolveSandbox(
+    explicit: string | undefined,
+    access: Access,
+    notes: string[],
+  ): Promise<{ id: string; wasExplicit: boolean }> {
+    if (confined) {
+      if (explicit !== undefined && explicit !== confined) {
+        // Reject BEFORE any SDK call. Do not reveal whether `explicit` exists.
+        throw new Error(
+          `This MCP server is confined to sandbox ${confined} and cannot touch ${explicit}. `
+          + `Use the confined sandbox (omit sandbox_id), or ask the operator to restart `
+          + `pt mcp start without --confine-sandbox.`);
+      }
+      notes.push(`sandbox ${confined} (confined)`);
+      return { id: confined, wasExplicit: true };
     }
-    return r.id;
-  }
-  async function resolveFsTarget(explicit: string | undefined, notes: string[]): Promise<string> {
-    if (explicit) return explicit;
-    if (pinned) { notes.push(`sandbox ${pinned} (pinned)`); return pinned; }
-    const found = await defaults.find();
+    if (explicit) return { id: explicit, wasExplicit: true };
+    if (pinned) { notes.push(`sandbox ${pinned} (pinned)`); return { id: pinned, wasExplicit: true }; }
+    if (access === 'net') throw new Error('internal: net tools require sandbox_id');
+    if (access === 'exec') {
+      const r = await defaults.resolve();
+      notes.push(r.created
+        ? `sandbox ${r.id} (auto-created: ephemeral default, auto-stops after ~${opts.autoStopMinutes ?? 15}m idle, then archives and self-deletes)`
+        : `sandbox ${r.id} (reused default)`);
+      return { id: r.id, wasExplicit: false };
+    }
+    const found = await defaults.find();   // fs-read / fs-write: reuse-only
     if (!found) {
       throw new Error('No sandbox_id given and no default sandbox exists yet. '
         + 'Pass sandbox_id, or run run_command first (it auto-creates the default sandbox).');
     }
     notes.push(`sandbox ${found.id} (default)`);
-    return found.id;
+    return { id: found.id, wasExplicit: false };
   }
-  /** A pinned box counts as explicit for recovery: 404 → prescriptive error,
-   *  never a silent replacement. */
-  const isExplicit = (explicit: string | undefined) => !!explicit || !!pinned;
+
+  /** Confinement-aware error result: a sandbox_not_found under confinement means
+   *  the locked box was deleted out from under the session — say exactly that
+   *  (restart with a valid --confine-sandbox) instead of the generic
+   *  "create a fresh one", which the agent cannot do while confined. */
+  function toolError(e: unknown, sandboxId?: string): ToolResult {
+    if (confined && isSandboxNotFound(e)) {
+      return {
+        content: [text(`Error: confined sandbox ${confined} no longer exists — restart `
+          + `pt mcp start with a valid --confine-sandbox id. `
+          + toolErrorMessage(e, { sandboxId: sandboxId ?? confined }))],
+        isError: true,
+      };
+    }
+    return errResult(e, { sandboxId });
+  }
 
   // ── recovery wrapper ─────────────────────────────────────────────────────
   // 409 sandbox_not_running:
@@ -286,8 +346,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'The default pt-base template is busybox-based (sh, nc, wget — no python/git); '
       + 'use template_list + sandbox_create for richer images.',
     inputSchema: {
-      sandbox_id: z.string().optional().describe('Sandbox id, as returned by sandbox_create, sandbox_list, or echoed in every run_command result. Omit to reuse the tagged default sandbox (auto-created on first use).'),
-      command: z.string().min(1).describe('Shell command line, run via sh -c.'),
+      sandbox_id: z.string().min(1).max(128).optional().describe('Sandbox id, as returned by sandbox_create, sandbox_list, or echoed in every run_command result. Omit to reuse the tagged default sandbox (auto-created on first use).'),
+      command: z.string().min(1).max(262_144).describe('Shell command line, run via sh -c (max 256 KiB — for a bigger script, write it with fs_write and run `sh /path`).'),
       timeout_ms: z.number().int().min(100).max(300_000).default(30_000),
       max_bytes: z.number().int().min(1_000).max(MAX_TEXT_BYTES).optional()
         .describe(`Optional LOWER cap on returned stdout/stderr bytes (default and ceiling: ${MAX_TEXT_BYTES}). Use to save context on chatty commands.`),
@@ -297,13 +357,13 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   }, async ({ sandbox_id, command, timeout_ms, max_bytes }) => {
     const notes: string[] = [];
     try {
-      const id = await resolveExecTarget(sandbox_id, notes);
-      const { id: ranOn, value } = await withRecovery(id, isExplicit(sandbox_id), true, notes,
+      const { id, wasExplicit } = await resolveSandbox(sandbox_id, 'exec', notes);
+      const { id: ranOn, value } = await withRecovery(id, wasExplicit, true, notes,
         (sbx) => toExecLike(sbx.sh(command, { timeoutMs: timeout_ms })));
       const timedOut = !!value.error && timedOutRe.test(value.error);
       return execResult(ranOn, value, notes, timedOut, timeout_ms, max_bytes);
     } catch (e) {
-      return errResult(e, { sandboxId: sandbox_id });
+      return toolError(e, sandbox_id);
     }
   });
 
@@ -316,7 +376,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'in the guest image — the default pt-base template is busybox-based (sh only); pick a '
       + 'python/node template via template_list + sandbox_create for those languages.',
     inputSchema: {
-      sandbox_id: z.string().optional().describe('Sandbox id, as returned by sandbox_create, sandbox_list, or echoed in every run_code result. Omit to reuse the tagged default sandbox (auto-created on first use).'),
+      sandbox_id: z.string().min(1).max(128).optional().describe('Sandbox id, as returned by sandbox_create, sandbox_list, or echoed in every run_code result. Omit to reuse the tagged default sandbox (auto-created on first use).'),
       code: z.string().min(1).max(1_048_576).describe('Source code, up to 1 MiB.'),
       lang: z.enum(['python', 'bash', 'node', 'sh']).optional()
         .describe("Language. Omitted → the sandbox's create-time language (server default: python)."),
@@ -329,13 +389,13 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   }, async ({ sandbox_id, code, lang, timeout_ms, max_bytes }) => {
     const notes: string[] = [];
     try {
-      const id = await resolveExecTarget(sandbox_id, notes);
-      const { id: ranOn, value } = await withRecovery(id, isExplicit(sandbox_id), true, notes,
+      const { id, wasExplicit } = await resolveSandbox(sandbox_id, 'exec', notes);
+      const { id: ranOn, value } = await withRecovery(id, wasExplicit, true, notes,
         (sbx) => toExecLike(sbx.runCode(code, { lang, timeoutMs: timeout_ms })));
       const timedOut = !!value.error && timedOutRe.test(value.error);
       return execResult(ranOn, value, notes, timedOut, timeout_ms, max_bytes);
     } catch (e) {
-      return errResult(e, { sandboxId: sandbox_id });
+      return toolError(e, sandbox_id);
     }
   });
 
@@ -348,9 +408,9 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'says exactly how many bytes remain and which offset to pass next. sandbox_id optional '
       + '(uses the default sandbox if one exists; reading never creates one).',
     inputSchema: {
-      sandbox_id: z.string().optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
-      path: z.string().min(1),
-      offset: z.number().int().min(0).default(0).describe('Byte offset to start from (for paging large files).'),
+      sandbox_id: z.string().min(1).max(128).optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
+      path: z.string().min(1).max(4096),
+      offset: z.number().int().min(0).max(1_073_741_824).default(0).describe('Byte offset to start from (for paging large files).'),
       limit: z.number().int().min(1).max(MAX_TEXT_BYTES).default(MAX_TEXT_BYTES).describe('Max bytes to return.'),
     },
     outputSchema: {
@@ -362,25 +422,31 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   }, async ({ sandbox_id, path, offset, limit }) => {
     const notes: string[] = [];
     try {
-      const id = await resolveFsTarget(sandbox_id, notes);
-      const { id: ranOn, value: bytes } = await withRecovery(id, isExplicit(sandbox_id), false, notes,
+      const { id, wasExplicit } = await resolveSandbox(sandbox_id, 'fs-read', notes);
+      const { id: ranOn, value: bytes } = await withRecovery(id, wasExplicit, false, notes,
         (sbx) => sbx.files.read(path));
       const total = bytes.length;
-      // Clamp offset into [0, total] so a read past EOF yields an empty slice
-      // with non-negative counts (not a negative shown_bytes).
-      const start = Math.min(offset, total);
-      const end = Math.min(start + limit, total);
+      // Snap the [offset, offset+limit) window to UTF-8 sequence boundaries so a
+      // paged read never splits a multibyte character (no U+FFFD) and paging by
+      // next_offset stays byte-exact. shown_bytes is the RAW byte span (end-start);
+      // structured `offset` echoes the request. A window that reaches EOF is not
+      // snapped, so a file that itself ends mid-sequence may lossy-decode its tail.
+      const { start, end, startAdjusted } = utf8Window(bytes, offset, limit);
       const slice = new TextDecoder('utf-8', { fatal: false }).decode(bytes.subarray(start, end));
       const shown = end - start;
       const more = end < total;
       const nextOffset = more ? end : null;
       const pastEof = offset > total;
-      const marker = pastEof
-        ? `[offset ${offset} is past end of file (${total} bytes)]`
-        : (start > 0 || more)
-          ? `[showing bytes ${start}–${end} of ${total}${more ? `; re-call with offset=${nextOffset} for more` : ''}]`
-          : null;
-      const head = notes.map((n) => `[${n}]`).concat(marker ? [marker] : []);
+      const markers: string[] = [];
+      if (pastEof) {
+        markers.push(`[offset ${offset} is past end of file (${total} bytes)]`);
+      } else {
+        if (startAdjusted) markers.push(`[offset ${offset} was mid-character; started at byte ${start}]`);
+        if (start > 0 || more) {
+          markers.push(`[showing bytes ${start}–${end} of ${total}${more ? `; re-call with offset=${nextOffset} for more` : ''}]`);
+        }
+      }
+      const head = notes.map((n) => `[${n}]`).concat(markers);
       return {
         content: [text([...head, slice].join('\n'))],
         structuredContent: {
@@ -390,7 +456,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         },
       };
     } catch (e) {
-      return errResult(e, { sandboxId: sandbox_id });
+      return toolError(e, sandbox_id);
     }
   });
 
@@ -404,9 +470,13 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'Parent directories must exist (mkdir -p via run_command first). sandbox_id optional '
       + '(uses the default sandbox if one exists).',
     inputSchema: {
-      sandbox_id: z.string().optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
-      path: z.string().min(1),
-      content: z.string(),
+      sandbox_id: z.string().min(1).max(128).optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
+      path: z.string().min(1).max(4096),
+      // Pre-parse CHARACTER bound (Zod, before the handler runs). The
+      // authoritative 5 MB BYTE cap is enforced in-handler below — a char can be
+      // up to 4 UTF-8 bytes, so this ceiling sits above 5 MB with margin and only
+      // rejects the pathologically huge before we bother encoding it.
+      content: z.string().max(7_100_000),
     },
     outputSchema: {
       sandbox_id: z.string(), path: z.string(), bytes_written: z.number().int(),
@@ -423,8 +493,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
           isError: true,
         };
       }
-      const id = await resolveFsTarget(sandbox_id, notes);
-      const { id: ranOn } = await withRecovery(id, isExplicit(sandbox_id), true, notes,
+      const { id, wasExplicit } = await resolveSandbox(sandbox_id, 'fs-write', notes);
+      const { id: ranOn } = await withRecovery(id, wasExplicit, true, notes,
         (sbx) => sbx.files.write(path, content));
       const head = notes.map((n) => `[${n}]`);
       return {
@@ -432,7 +502,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         structuredContent: { sandbox_id: ranOn, path, bytes_written: size },
       };
     } catch (e) {
-      return errResult(e, { sandboxId: sandbox_id });
+      return toolError(e, sandbox_id);
     }
   });
 
@@ -442,8 +512,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       'List a directory in a sandbox. Returns name/size/is_dir per entry, capped at 500 entries '
       + 'with the overflow reported. sandbox_id optional (uses the default sandbox if one exists).',
     inputSchema: {
-      sandbox_id: z.string().optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
-      path: z.string().min(1).default('/root'),
+      sandbox_id: z.string().min(1).max(128).optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
+      path: z.string().min(1).max(4096).default('/root'),
     },
     outputSchema: {
       sandbox_id: z.string(), path: z.string(),
@@ -454,8 +524,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   }, async ({ sandbox_id, path }) => {
     const notes: string[] = [];
     try {
-      const id = await resolveFsTarget(sandbox_id, notes);
-      const { id: ranOn, value: entries } = await withRecovery(id, isExplicit(sandbox_id), false, notes,
+      const { id, wasExplicit } = await resolveSandbox(sandbox_id, 'fs-read', notes);
+      const { id: ranOn, value: entries } = await withRecovery(id, wasExplicit, false, notes,
         (sbx) => sbx.files.list(path));
       const capped = capList(entries, 500);
       const lines = capped.items.map((e) => `${e.is_dir ? 'd' : '-'} ${String(e.size).padStart(10)} ${e.name}`);
@@ -470,7 +540,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         },
       };
     } catch (e) {
-      return errResult(e, { sandboxId: sandbox_id });
+      return toolError(e, sandbox_id);
     }
   });
 
@@ -482,9 +552,9 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + "glob) returning file:line:content. Results are capped — the cap is reported, so narrow "
       + 'the path or pattern rather than paging blindly. sandbox_id optional (uses the default sandbox).',
     inputSchema: {
-      sandbox_id: z.string().optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
-      path: z.string().min(1).default('/root').describe('Directory to search under.'),
-      pattern: z.string().min(1),
+      sandbox_id: z.string().min(1).max(128).optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
+      path: z.string().min(1).max(4096).default('/root').describe('Directory to search under.'),
+      pattern: z.string().min(1).max(512),
       mode: z.enum(['name', 'content']).describe("'name' = glob on filenames; 'content' = regex grep in files."),
       max: z.number().int().min(1).max(500).default(100),
     },
@@ -496,8 +566,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   }, async ({ sandbox_id, path, pattern, mode, max }) => {
     const notes: string[] = [];
     try {
-      const id = await resolveFsTarget(sandbox_id, notes);
-      const { id: ranOn, value: matches } = await withRecovery(id, isExplicit(sandbox_id), false, notes, (sbx) =>
+      const { id, wasExplicit } = await resolveSandbox(sandbox_id, 'fs-read', notes);
+      const { id: ranOn, value: matches } = await withRecovery(id, wasExplicit, false, notes, (sbx) =>
         mode === 'name' ? sbx.files.find(path, pattern, { max }) : sbx.files.grep(path, pattern, { max }));
       // The API caps at `max` server-side; hitting the cap exactly means "maybe more".
       const atCap = matches.length >= max;
@@ -521,13 +591,13 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         },
       };
     } catch (e) {
-      return errResult(e, { sandboxId: sandbox_id });
+      return toolError(e, sandbox_id);
     }
   });
 
   // ═══ Sandbox management ══════════════════════════════════════════════════
 
-  if (enabled('manage')) server.registerTool('sandbox_create', {
+  if (canRegister('manage', 'sandbox_create')) server.registerTool('sandbox_create', {
     title: 'Create sandbox',
     description:
       'Create a Platinum sandbox microVM explicitly (for a specific template/size — for quick '
@@ -537,14 +607,16 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'creation is not retried and a duplicate costs real money; if the result is unclear, '
       + 'check sandbox_list first. Boot typically takes a few seconds.',
     inputSchema: {
-      template: z.string().default('pt-base').describe('Template name or id — see template_list.'),
-      name: z.string().optional().describe('Display label, unique within the org.'),
+      template: z.string().max(128).default('pt-base').describe('Template name or id — see template_list.'),
+      name: z.string().max(128).optional().describe('Display label, unique within the org.'),
       type: z.enum(['persistent', 'ephemeral']).default('ephemeral'),
       cpu: z.number().int().min(1).max(16).default(1),
       // Default 512: the pt-base template rejects less (template minimum).
       ram_mb: z.number().int().min(128).max(32_768).default(512),
       disk_gb: z.number().int().min(1).max(100).default(2),
-      env: z.record(z.string()).optional().describe('Env vars set in the guest.'),
+      env: z.record(z.string().max(128), z.string().max(4096))
+        .refine((o) => Object.keys(o).length <= 64, 'at most 64 env vars')
+        .optional().describe('Env vars set in the guest (≤64 vars; key ≤128, value ≤4096 chars).'),
       language: z.enum(['python', 'bash', 'node', 'sh']).optional().describe('Default language for run_code.'),
       auto_stop_minutes: z.number().int().min(0).default(15).describe('Auto-stop after N idle minutes. 0 disables.'),
     },
@@ -585,7 +657,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'sandbox id, to check state before acting, and to find leftovers: DELETE sandboxes you '
       + 'created once a task is done (sandbox_delete) — running sandboxes consume capacity and credits.',
     inputSchema: {
-      state: z.string().optional().describe("Filter by state, e.g. 'running', 'stopped'."),
+      state: z.string().max(32).optional().describe("Filter by state, e.g. 'running', 'stopped'."),
       limit: z.number().int().min(1).max(200).default(25),
     },
     outputSchema: {
@@ -599,6 +671,38 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, async ({ state, limit }) => {
     try {
+      if (confined) {
+        // Confined: never page the org — surface only the confined box (one GET),
+        // mapped to the same row shape. state/limit are accepted but can only
+        // filter that single row.
+        let s;
+        try {
+          s = await client.sandboxes.get(confined);
+        } catch (e) {
+          if (isSandboxNotFound(e)) {
+            return {
+              content: [text(`[confined sandbox ${confined} no longer exists]`)],
+              structuredContent: { sandboxes: [], shown: 0, total: 0 },
+            };
+          }
+          throw e;
+        }
+        const row = {
+          id: s.id, name: s.name ?? null, state: s.state,
+          type: s.type ?? null, cpu: s.cpu, ram_mb: s.ramMb,
+          template: s.templateName ?? s.templateId ?? null,
+          created_at: s.createdAt,
+          is_default: (s.metadata as Record<string, unknown> | undefined)?.[DEFAULT_TAG] === true,
+        };
+        const rows = state && s.state !== state ? [] : [row];
+        const lines = rows.map((r) =>
+          `${r.id}  ${r.state.padEnd(9)} ${(r.name ?? '-').padEnd(20)} ${r.cpu}cpu/${r.ram_mb}mb  ${r.template ?? ''}${r.is_default ? '  [mcp default]' : ''}`);
+        return {
+          content: [text([`[confined to sandbox ${confined} — listing that sandbox only]`,
+            ...(lines.length ? lines : ['(state filter excluded the confined sandbox)'])].join('\n'))],
+          structuredContent: { sandboxes: rows, shown: rows.length, total: rows.length },
+        };
+      }
       const page = await client.sandboxes.list({ state, limit });
       const rows = page.rows.map((r) => ({
         id: r.id, name: r.name ?? null, state: r.state,
@@ -620,14 +724,14 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     }
   });
 
-  if (enabled('manage')) server.registerTool('sandbox_delete', {
+  if (canRegister('manage', 'sandbox_delete')) server.registerTool('sandbox_delete', {
     title: 'Delete sandboxes',
     description:
       'Delete one or more sandboxes by id. Safe to repeat: an already-deleted id counts as success. '
       + 'Delete sandboxes you created when a task finishes — they otherwise bill until their '
       + 'lifecycle reaps them (ephemeral) or forever (persistent).',
     inputSchema: {
-      ids: z.array(z.string().min(1)).min(1).max(100).describe('Sandbox ids to delete (max 100 per call) — from sandbox_list, or as echoed by sandbox_create / run_command results.'),
+      ids: z.array(z.string().min(1).max(128)).min(1).max(100).describe('Sandbox ids to delete (max 100 per call) — from sandbox_list, or as echoed by sandbox_create / run_command results.'),
     },
     outputSchema: {
       results: z.array(z.object({
@@ -669,10 +773,10 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'The service must be listening on that port inside the sandbox first (and remember: '
       + 'processes started by run_command die when the command returns — use setsid).',
     inputSchema: {
-      sandbox_id: z.string().describe('Sandbox running the service — from sandbox_create, sandbox_list, or the sandbox_id echoed by run_command.'),
+      sandbox_id: z.string().min(1).max(128).describe('Sandbox running the service — from sandbox_create, sandbox_list, or the sandbox_id echoed by run_command.'),
       port: z.number().int().min(1).max(65_535),
       public: z.boolean().default(false),
-      ttl_seconds: z.number().int().min(1).optional(),
+      ttl_seconds: z.number().int().min(1).max(2_592_000).optional(),
     },
     outputSchema: {
       sandbox_id: z.string(), url: z.string(), port: z.number().int(), public: z.boolean(),
@@ -682,15 +786,26 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   }, async ({ sandbox_id, port, public: isPublic, ttl_seconds }) => {
     const notes: string[] = [];
     try {
-      const { value: r } = await withRecovery(sandbox_id, true, true, notes, (sbx) =>
+      // Confinement gate FIRST (rejects a foreign id before any SDK call and
+      // before the public gate, so a confined-server error names the scope).
+      const { id, wasExplicit } = await resolveSandbox(sandbox_id, 'net', notes);
+      if (isPublic && !opts.allowPublicExpose) {
+        return {
+          content: [text('Error: public exposure is disabled on this MCP server. Use the default '
+            + 'private tokenized URL (omit public), or have the operator restart pt mcp start '
+            + 'with --allow-public-expose.')],
+          isError: true,
+        };
+      }
+      const { value: r } = await withRecovery(id, wasExplicit, true, notes, (sbx) =>
         sbx.expose(port, { public: isPublic, ttlSeconds: ttl_seconds }));
       const head = notes.map((n) => `[${n}]`);
       return {
         content: [text([...head, `port ${port} exposed${isPublic ? ' (PUBLIC)' : ' (private, tokenized URL)'}: ${r.url}`].join('\n'))],
-        structuredContent: { sandbox_id, url: r.url, port: r.port, public: r.public },
+        structuredContent: { sandbox_id: id, url: r.url, port: r.port, public: r.public },
       };
     } catch (e) {
-      return errResult(e, { sandboxId: sandbox_id });
+      return toolError(e, sandbox_id);
     }
   });
 

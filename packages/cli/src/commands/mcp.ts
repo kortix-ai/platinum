@@ -14,7 +14,7 @@ import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { Platinum } from '@platinum-dev/sdk';
-import { buildServer, mcpFetch, ALL_PERMISSIONS, VERSION as MCP_VERSION, type Permission } from '@platinum-dev/mcp';
+import { buildServer, mcpFetch, ALL_PERMISSIONS, DEFAULT_PERMISSIONS, VERSION as MCP_VERSION, type Permission } from '@platinum-dev/mcp';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { GLOBAL_ARGS, handler, note } from '../util';
 import { CliError } from '../context';
@@ -25,7 +25,11 @@ import { paint } from '../output';
 // no secret and is safe to commit / sync.
 type ServerEntry = { type: 'stdio'; command: 'pt'; args: string[]; env?: Record<string, string> };
 function serverEntry(withToken?: { token: string; apiUrl: string }): ServerEntry {
-  const entry: ServerEntry = { type: 'stdio', command: 'pt', args: ['mcp', 'start'] };
+  // Emit the least-privilege grant EXPLICITLY (read,exec,write — no manage) so a
+  // written config is self-documenting and stable even if the server default
+  // shifts. To allow create/delete/expose, the operator edits this to
+  // read,exec,write,manage.
+  const entry: ServerEntry = { type: 'stdio', command: 'pt', args: ['mcp', 'start', '--permissions', 'read,exec,write'] };
   // The env variant is opt-in only (`pt mcp config --with-token`); PT_TOKEN and
   // PT_API_URL are exactly what `pt mcp start` reads (see auth.ts / config.ts).
   if (withToken) entry.env = { PT_TOKEN: withToken.token, PT_API_URL: withToken.apiUrl };
@@ -56,8 +60,10 @@ const start = defineCommand({
   args: {
     ...GLOBAL_ARGS,
     readonly: { type: 'boolean', description: 'Register only read tools (list/read/search) — no exec, write, create, delete, or expose' },
-    permissions: { type: 'string', description: `Comma-separated tool groups to register (${ALL_PERMISSIONS.join(',')}); env: PT_MCP_PERMISSIONS` },
+    permissions: { type: 'string', description: `Comma-separated tool groups to register (${ALL_PERMISSIONS.join(',')}); default: ${DEFAULT_PERMISSIONS.join(',')} (manage is opt-in); env: PT_MCP_PERMISSIONS` },
     sandbox: { type: 'string', description: 'Pin all default-sandbox tools to this sandbox id (never auto-creates); env: PT_MCP_SANDBOX' },
+    'confine-sandbox': { type: 'string', description: 'HARD-scope every tool to this sandbox id: explicit foreign ids are rejected, create/delete are not registered; env: PT_MCP_CONFINE_SANDBOX' },
+    'allow-public-expose': { type: 'boolean', description: 'Permit sandbox_expose public:true (default: private tokenized URLs only); env: PT_MCP_ALLOW_PUBLIC_EXPOSE' },
   },
   run: handler(async (ctx, args) => {
     // Imports are static (top of file) so tsup bundles them into the single
@@ -70,16 +76,48 @@ const start = defineCommand({
     const permsRaw = args.readonly ? 'read'
       : (args.permissions ? String(args.permissions) : process.env.PT_MCP_PERMISSIONS);
     const permissions = permsRaw ? parsePermissions(permsRaw) : undefined;
+
+    // Confinement resolution (flag > env). Fail BEFORE connect on a bad combo —
+    // a mid-session throw would kill the whole agent's MCP transport.
+    const rawConfine = args['confine-sandbox'] !== undefined
+      ? String(args['confine-sandbox'])
+      : process.env.PT_MCP_CONFINE_SANDBOX;
+    let confinedSandboxId: string | undefined;
+    if (rawConfine !== undefined) {
+      if (rawConfine.trim() === '') throw new CliError('empty --confine-sandbox', 'pass a sandbox id, e.g. --confine-sandbox sbx_123');
+      confinedSandboxId = rawConfine;
+    }
     const pinnedSandboxId = args.sandbox ? String(args.sandbox) : process.env.PT_MCP_SANDBOX || undefined;
+    if (confinedSandboxId && pinnedSandboxId && pinnedSandboxId !== confinedSandboxId) {
+      throw new CliError('--sandbox and --confine-sandbox disagree', 'pass only --confine-sandbox');
+    }
+    const allowPublicExpose = !!args['allow-public-expose'] || truthyEnv(process.env.PT_MCP_ALLOW_PUBLIC_EXPOSE);
+
     // connect() resolves once the transport is wired; the StdioServerTransport
     // keeps process.stdin flowing, which keeps the process alive afterwards.
-    await buildServer(client, { permissions, pinnedSandboxId }).connect(new StdioServerTransport());
-    // stderr only — stdout is the protocol channel.
-    const scopeNote = permissions ? ` · tools=${permissions.join(',')}` : '';
-    const pinNote = pinnedSandboxId ? ` · sandbox=${pinnedSandboxId}` : '';
-    process.stderr.write(`[platinum-mcp] ready · API=${ctx.apiUrl} · v${MCP_VERSION}${scopeNote}${pinNote}\n`);
+    await buildServer(client, { permissions, pinnedSandboxId, confinedSandboxId, allowPublicExpose })
+      .connect(new StdioServerTransport());
+
+    // stderr only — stdout is the protocol channel. Format (spec §1.5):
+    // tools=<granted groups> ALWAYS; then exactly one of confined=/pin=/neither;
+    // then a manage hint only when manage is absent AND the user made no explicit
+    // permission choice (no --readonly/--permissions/PT_MCP_PERMISSIONS).
+    const effective = permissions ?? DEFAULT_PERMISSIONS;
+    const scopeNote = ` · tools=${effective.join(',')}`;
+    const bindNote = confinedSandboxId ? ` · confined=${confinedSandboxId}`
+      : (pinnedSandboxId ? ` · pin=${pinnedSandboxId}` : '');
+    const manageHint = (!effective.includes('manage') && permsRaw === undefined)
+      ? ' (manage not granted — pass --permissions read,exec,write,manage for create/delete/expose)'
+      : '';
+    process.stderr.write(`[platinum-mcp] ready · API=${ctx.apiUrl} · v${MCP_VERSION}${scopeNote}${bindNote}${manageHint}\n`);
   }),
 });
+
+/** Truthy-env helper for boolean flags mirrored to env: anything set and not an
+ *  explicit false-ish value counts as on. */
+function truthyEnv(v: string | undefined): boolean {
+  return v != null && !['', '0', 'false', 'no', 'off'].includes(v.toLowerCase());
+}
 
 // ── pt mcp config [agent] ─────────────────────────────────────────────────────
 // Print the server snippet to stdout (pipeable). No auth needed for the default,
@@ -174,11 +212,11 @@ const init = defineCommand({
         if (probe.error) {
           note(ctx, paint.yellow('! ') + 'the `claude` CLI was not found on PATH.');
           note(ctx, paint.dim('  → register it yourself with:'));
-          note(ctx, '    ' + paint.cyan('claude mcp add --scope user platinum -- pt mcp start'));
+          note(ctx, '    ' + paint.cyan('claude mcp add --scope user platinum -- pt mcp start --permissions read,exec,write'));
           return;
         }
-        const add = spawnSync('claude', ['mcp', 'add', '--scope', 'user', 'platinum', '--', 'pt', 'mcp', 'start'], { stdio: 'inherit' });
-        if (add.status !== 0) throw new CliError('`claude mcp add` failed', 'run it manually: claude mcp add --scope user platinum -- pt mcp start');
+        const add = spawnSync('claude', ['mcp', 'add', '--scope', 'user', 'platinum', '--', 'pt', 'mcp', 'start', '--permissions', 'read,exec,write'], { stdio: 'inherit' });
+        if (add.status !== 0) throw new CliError('`claude mcp add` failed', 'run it manually: claude mcp add --scope user platinum -- pt mcp start --permissions read,exec,write');
         note(ctx, paint.green('✓') + ' registered platinum (user scope) via the claude CLI');
         note(ctx, paint.dim('  → restart Claude Code, then ask it to list Platinum tools'));
         return;

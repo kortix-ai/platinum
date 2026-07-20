@@ -7,6 +7,7 @@
 import { describe, it, expect } from 'bun:test';
 import { Platinum } from '@platinum-dev/sdk';
 import { connectServer, callTool, routeMock, type Route } from './helpers.js';
+import { ALL_PERMISSIONS } from '../src/server.js';
 
 const LIST = '/v1/sandboxes';
 const CREATE = '/v1/sandboxes';
@@ -203,7 +204,7 @@ describe('sandbox_delete', () => {
         return { status: 500, json: { error: 'boom' } };
       } },
     ]);
-    const { client, close } = await connectServer(pt(m.fetch));
+    const { client, close } = await connectServer(pt(m.fetch), { permissions: ALL_PERMISSIONS });
     const res = await callTool(client, 'sandbox_delete', { ids: ['id1', 'id2', 'id3'] });
 
     const results = res.structuredContent!.results as Array<{ id: string; deleted: boolean; note?: string }>;
@@ -221,7 +222,7 @@ describe('sandbox_delete', () => {
     const m = routeMock([
       { method: 'DELETE', path: DELETE_ONE, respond: () => ({ status: 500, json: { error: 'boom' } }) },
     ]);
-    const { client, close } = await connectServer(pt(m.fetch));
+    const { client, close } = await connectServer(pt(m.fetch), { permissions: ALL_PERMISSIONS });
     const res = await callTool(client, 'sandbox_delete', { ids: ['id1', 'id2', 'id3'] });
 
     expect(res.isError).toBe(true);
@@ -233,7 +234,7 @@ describe('sandbox_delete', () => {
     const m = routeMock([
       { method: 'DELETE', path: DELETE_ONE, respond: () => ({ status: 200 }) },
     ]);
-    const { client, close } = await connectServer(pt(m.fetch));
+    const { client, close } = await connectServer(pt(m.fetch), { permissions: ALL_PERMISSIONS });
     const ids = Array.from({ length: 101 }, (_, i) => `id${i}`);
     // Zod .max(100) rejects at the schema layer → an isError result, and no
     // delete fires.
@@ -247,7 +248,7 @@ describe('sandbox_delete', () => {
     const m = routeMock([
       { method: 'DELETE', path: DELETE_ONE, respond: () => ({ status: 200 }) },
     ]);
-    const { client, close } = await connectServer(pt(m.fetch));
+    const { client, close } = await connectServer(pt(m.fetch), { permissions: ALL_PERMISSIONS });
     const res = await callTool(client, 'sandbox_delete', { ids: ['dup', 'dup', 'dup', 'other'] });
 
     const results = res.structuredContent!.results as Array<{ id: string }>;

@@ -1,7 +1,7 @@
 {
   "name": "@platinum-dev/mcp",
   "publishConfig": { "access": "public" },
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "MCP server exposing Platinum sandbox microVMs as task-shaped tools (stdio transport).",
   "license": "MIT",
   "type": "module",

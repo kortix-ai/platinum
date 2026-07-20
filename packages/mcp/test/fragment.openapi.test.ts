@@ -12,6 +12,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Platinum } from '@platinum-dev/sdk';
 import { connectServer } from './helpers.js';
+import { ALL_PERMISSIONS } from '../src/server.js';
 
 // ── load the published tool schemas via the real MCP protocol ────────────────
 const noopFetch = (async () =>
@@ -26,6 +27,7 @@ let close: () => Promise<void>;
 beforeAll(async () => {
   const { client, close: c } = await connectServer(
     new Platinum({ token: 'x', apiUrl: 'http://mock', fetch: noopFetch }),
+    { permissions: ALL_PERMISSIONS },   // publish every tool's schema (default now excludes manage)
   );
   close = c;
   const { tools } = await client.listTools();

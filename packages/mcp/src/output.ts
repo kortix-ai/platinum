@@ -39,6 +39,25 @@ export function capBytes(text: string, max = MAX_TEXT_BYTES): Capped {
   };
 }
 
+/** Snap [offset, offset+limit) to UTF-8 sequence boundaries (mirrors capBytes'
+ *  continuation-byte convention: a byte is a continuation iff (b & 0xc0) === 0x80).
+ *  Forward-lossless: `end` always lands on a sequence start (unless it hits the
+ *  end of the buffer), so paging with next_offset=end never splits a character
+ *  and never drops bytes. `start` skips a split character's trailing bytes so a
+ *  read that begins mid-character resumes cleanly at the next whole char. The
+ *  ONLY case a partial sequence can survive is end===total — a file that itself
+ *  ends mid-sequence, where there is no further byte to snap to. */
+export function utf8Window(bytes: Uint8Array, offset: number, limit: number):
+  { start: number; end: number; startAdjusted: boolean } {
+  const total = bytes.length;
+  let start = Math.min(Math.max(offset, 0), total);
+  const s0 = start;
+  while (start < total && (bytes[start] & 0xc0) === 0x80) start++;         // skip a split char's tail (≤3 steps)
+  let end = Math.min(start + limit, total);
+  while (end > start && end < total && (bytes[end] & 0xc0) === 0x80) end--; // never cut mid-character
+  return { start, end, startAdjusted: start !== s0 };
+}
+
 /** Cap a list, reporting how many entries were dropped. */
 export function capList<T>(items: T[], max: number): { items: T[]; truncated: boolean; total: number } {
   if (items.length <= max) return { items, truncated: false, total: items.length };

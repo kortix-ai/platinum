@@ -1,0 +1,70 @@
+// T1 — least-privilege permission defaults (S1).
+// The fresh default is read,exec,write (manage EXCLUDED): a bare `pt mcp start`
+// can read/run/write but cannot create, delete, or expose infrastructure until
+// the operator grants manage explicitly. Driven through the real MCP protocol.
+
+import { describe, it, expect } from 'bun:test';
+import { Platinum } from '@platinum-dev/sdk';
+import { connectServer, callTool, routeMock } from './helpers.js';
+import { ALL_PERMISSIONS, DEFAULT_PERMISSIONS } from '../src/server.js';
+
+const pt = (f: typeof fetch) => new Platinum({ token: 'x', apiUrl: 'http://mock', fetch: f });
+
+// The complete tool set by group (current scope).
+const READ = ['fs_list', 'fs_read', 'fs_search', 'sandbox_list', 'template_list'];
+const EXEC = ['run_command', 'run_code'];
+const WRITE = ['fs_write'];
+const MANAGE = ['sandbox_create', 'sandbox_delete', 'sandbox_expose'];
+
+describe('T1 permission defaults', () => {
+  it('T1.1 default (no opts) registers exactly read+exec+write — manage ABSENT', async () => {
+    const m = routeMock([]);
+    const { client, close } = await connectServer(pt(m.fetch)); // no opts → DEFAULT_PERMISSIONS
+    const names = (await client.listTools()).tools.map((t) => t.name).sort();
+    expect(names).toEqual([...READ, ...EXEC, ...WRITE].sort());
+    for (const t of MANAGE) expect(names).not.toContain(t);
+    await close();
+  });
+
+  it('T1.2 {permissions:["manage"]} registers only the manage tools (back-compat)', async () => {
+    const m = routeMock([]);
+    const { client, close } = await connectServer(pt(m.fetch), { permissions: ['manage'] });
+    const names = (await client.listTools()).tools.map((t) => t.name).sort();
+    expect(names).toEqual([...MANAGE].sort()); // create/delete/expose only
+    await close();
+  });
+
+  it('T1.3 ALL_PERMISSIONS registers all 11 tools', async () => {
+    const m = routeMock([]);
+    const { client, close } = await connectServer(pt(m.fetch), { permissions: ALL_PERMISSIONS });
+    const names = (await client.listTools()).tools.map((t) => t.name).sort();
+    expect(names).toEqual([...READ, ...EXEC, ...WRITE, ...MANAGE].sort());
+    expect(names.length).toBe(11);
+    await close();
+  });
+
+  it('T1.4 DEFAULT_PERMISSIONS is read,exec,write (no manage) and is an exact allowlist', async () => {
+    // buildServer treats permissions as an exact allowlist: a group absent from
+    // the set never registers. (parsePermissions' CSV/case tolerance + bogus
+    // rejection is CLI-layer — cli/src/commands/mcp.ts — and validated there.)
+    expect(DEFAULT_PERMISSIONS).toEqual(['read', 'exec', 'write']);
+    expect(DEFAULT_PERMISSIONS).not.toContain('manage');
+    const m = routeMock([]);
+    const { client, close } = await connectServer(pt(m.fetch), { permissions: ['read'] });
+    const names = (await client.listTools()).tools.map((t) => t.name).sort();
+    expect(names).toEqual([...READ].sort()); // only the read group
+    await close();
+  });
+
+  it('T1.5 calling sandbox_create under the default is a tool-not-found — zero SDK calls', async () => {
+    const m = routeMock([]); // any SDK call would throw "no route"
+    const { client, close } = await connectServer(pt(m.fetch)); // default: no manage
+    // An unregistered tool is refused by the protocol (isError "Tool not found"),
+    // and the handler never runs → no control-plane traffic.
+    const res = await callTool(client, 'sandbox_create', {});
+    expect(res.isError).toBe(true);
+    expect(res.text).toMatch(/not found/i);
+    expect(m.calls.length).toBe(0);
+    await close();
+  });
+});
