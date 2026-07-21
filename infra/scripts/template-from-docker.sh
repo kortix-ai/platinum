@@ -775,6 +775,38 @@ if [ -f /etc/environment ]; then
   done < /etc/environment
 fi
 
+# --- Standard-Linux boot floor -------------------------------------------
+# A bare microVM lacks baseline guarantees a normal Linux boot provides.
+# Verified missing 2026-07-21 (Kortix incident): without these, Chromium/
+# Playwright/Python-multiprocessing and many CLIs break in EVERY image, not
+# just Kortix's. Set here — as root, BEFORE launching invm-agent + the image
+# entrypoint — so both inherit them. All idempotent + fail-soft (a guest that
+# already has any of these must not abort PID 1).
+# /dev/shm as a world-writable tmpfs (was a mode-700 root dir): POSIX shm,
+# multiprocessing semaphores, Chromium's default shared memory.
+mkdir -p /dev/shm 2>/dev/null
+mount -t tmpfs -o rw,nosuid,nodev,mode=1777 tmpfs /dev/shm 2>/dev/null || true
+# /dev/fd + std* symlinks that many shells/tools reference literally.
+ln -sf /proc/self/fd   /dev/fd     2>/dev/null || true
+ln -sf /proc/self/fd/0 /dev/stdin  2>/dev/null || true
+ln -sf /proc/self/fd/1 /dev/stdout 2>/dev/null || true
+ln -sf /proc/self/fd/2 /dev/stderr 2>/dev/null || true
+# nofile: kernel default 1024 soft / 4096 hard EMFILEs modern file-watchers,
+# bundlers and Chromium. Root raises the hard cap high and sets a sane soft
+# default; children inherit it and non-root can raise its own soft up to hard.
+ulimit -Hn 1048576 2>/dev/null || true
+ulimit -Sn 65536   2>/dev/null || true
+# Resolvable hostname — the kernel boots as "(none)", so sudo/JVMs/some tooling
+# warn or stall. Set it and make it resolve in /etc/hosts.
+_hn=$(cat /etc/hostname 2>/dev/null); [ -n "$_hn" ] || _hn=aec-sandbox
+hostname "$_hn" 2>/dev/null || true
+grep -qi "[[:space:]]$_hn\(\$\|[[:space:]]\)" /etc/hosts 2>/dev/null || echo "127.0.1.1 $_hn" >> /etc/hosts 2>/dev/null || true
+# machine-id: dbus/Electron/Chromium derive identity from it; empty → warnings.
+[ -s /etc/machine-id ] || head -c16 /dev/urandom 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \n' > /etc/machine-id 2>/dev/null || true
+# Default locale so Unicode-handling tools don't fall back to C and corrupt I/O
+# (respects an image/sandbox-supplied LANG exported just above).
+[ -n "$LANG" ] || export LANG=C.UTF-8
+
 # Background invm-agent. It loads vsock modules itself via init_module(2) and
 # binds AF_VSOCK :18047. It is the ONE load-bearing guest process: a sandbox is
 # "running" iff invm-agent answers, not iff the image's CMD is alive.

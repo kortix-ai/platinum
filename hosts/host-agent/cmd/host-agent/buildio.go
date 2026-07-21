@@ -176,6 +176,32 @@ var archiveGate = make(chan struct{}, 2)
 func acquireArchiveSlot() { archiveGate <- struct{}{} }
 func releaseArchiveSlot() { <-archiveGate }
 
+// heavyOpsGate bounds concurrent heavy S3/CAS byte-movers that were NOT covered
+// by archiveGate (uploads) or buildGate (builds): CAS materialize on cold create,
+// cross-host snap fetch, replica warm, warm-resume S3 fetch, unarchive/restore
+// downloads + extracts, chunk-upload, and template patch. These are the exact
+// FAILOVER-STORM vector — a host dies and the CP re-homes N sandboxes onto a
+// peer, firing N concurrent multi-GB downloads that saturate the NIC so every
+// one deadlines and RECOVERY ITSELF fails, the same shape as the 2026-07-21
+// archive storm. Kept SEPARATE from archiveGate so a background archive burst
+// can't block a foreground user resume (and vice-versa); max concurrent NIC
+// byte-movers is now archiveGate(2) + heavyOpsGate(2) + buildGate(2) = 6, far
+// under the ~21 that stormed. Excess ops queue on the channel — each runs in its
+// own command goroutine (handle()), so nothing user-facing blocks.
+var heavyOpsGate = make(chan struct{}, 2)
+
+func acquireHeavyOp() { heavyOpsGate <- struct{}{} }
+func releaseHeavyOp() { <-heavyOpsGate }
+
+// heavyOp runs f under the heavy-ops gate, scoped tightly to the byte-moving call
+// (not the whole command) so create/start don't serialize their post-fetch boot.
+// defer-releases so a panic in f can't leak the slot.
+func heavyOp(f func() error) error {
+	acquireHeavyOp()
+	defer releaseHeavyOp()
+	return f()
+}
+
 // podmanCgroupParentArgs places podman's build cgroups (INCLUDING the transient
 // buildah layer-build stages) under pt-builds.slice via the cgroupfs manager so
 // they inherit its low IOWeight (10) + CPUQuota cap.

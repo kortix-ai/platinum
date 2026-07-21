@@ -1543,7 +1543,9 @@ func handle(ctx context.Context, c hostCommand) {
 		// pre-flight stat check + reflink-clone path see a normal file.
 		if p.ManifestS3Key != "" && casMat != nil {
 			tMat := time.Now()
-			if err := casMat.Materialize(ctx, p.TemplateID, p.ManifestS3Key, p.RootfsPath, p.TotalSizeBytes); err != nil {
+			if err := heavyOp(func() error {
+				return casMat.Materialize(ctx, p.TemplateID, p.ManifestS3Key, p.RootfsPath, p.TotalSizeBytes)
+			}); err != nil {
 				errMsg = fmt.Sprintf("template materialize failed: %v", err)
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 				break
@@ -1847,6 +1849,9 @@ func handle(ctx context.Context, c hostCommand) {
 			S3Key     string `json:"s3Key,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		// Gate the S3 download + tar extract — the failover unarchive storm vector.
+		acquireHeavyOp()
+		defer releaseHeavyOp()
 		archPath := filepath.Join(dataRoot, "archive", p.SandboxID+".tar.zst")
 		if _, err := os.Stat(archPath); err != nil {
 			if s3Client == nil || p.S3Key == "" {
@@ -2001,6 +2006,10 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = "restore_from_backup needs PT_S3_* configured AND a backup s3Key on the sandbox"
 			break
 		}
+		// Gate the whole restore (S3 download + extract + boot) — this IS the
+		// host-loss failover storm vector (N sandboxes restored onto one peer).
+		acquireHeavyOp()
+		defer releaseHeavyOp()
 		bkDir := filepath.Join(dataRoot, "backups")
 		_ = os.MkdirAll(bkDir, 0o755)
 		bkPath := filepath.Join(bkDir, p.SandboxID+".tar.zst")
@@ -2156,7 +2165,7 @@ func handle(ctx context.Context, c hostCommand) {
 		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
 		t0 := time.Now()
 		fctx, fcancel := context.WithTimeout(context.Background(), 30*time.Minute)
-		ferr := downloadVMDirFromS3(fctx, p.SandboxID, jailDir, p.Refs)
+		ferr := heavyOp(func() error { return downloadVMDirFromS3(fctx, p.SandboxID, jailDir, p.Refs) })
 		fcancel()
 		if ferr != nil {
 			errMsg = fmt.Sprintf("fetch_snap: %v", ferr)
@@ -2229,7 +2238,7 @@ func handle(ctx context.Context, c hostCommand) {
 		if _, statErr := os.Stat(filepath.Join(jailDir, "stop-snap", "stop-meta.json")); os.IsNotExist(statErr) && p.SnapRefs != nil && (p.SnapRefs.HasMemory() || p.SnapRefs.HasRootfs()) {
 			log.Printf("[host-agent] sandbox %s: local stop-snap missing; fetching from S3 via snap_refs", p.SandboxID)
 			fctx, fcancel := context.WithTimeout(context.Background(), 30*time.Minute)
-			ferr := downloadVMDirFromS3(fctx, p.SandboxID, jailDir, *p.SnapRefs)
+			ferr := heavyOp(func() error { return downloadVMDirFromS3(fctx, p.SandboxID, jailDir, *p.SnapRefs) })
 			fcancel()
 			if ferr != nil {
 				errMsg = fmt.Sprintf("snap fetch before start: %v", ferr)
@@ -2367,7 +2376,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// (1800 s default for background ops), so cap our context just
 		// under that.
 		wctx, wcancel := context.WithTimeout(context.Background(), 25*time.Minute)
-		ferr := downloadVMDirFromS3(wctx, p.SandboxID, jailDir, refs)
+		ferr := heavyOp(func() error { return downloadVMDirFromS3(wctx, p.SandboxID, jailDir, refs) })
 		wcancel()
 		if ferr != nil {
 			errMsg = ferr.Error()
@@ -2575,6 +2584,9 @@ func handle(ctx context.Context, c hostCommand) {
 			RootfsPath string `json:"rootfsPath"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		// Gate the chunk-upload (multi-GB rootfs → S3).
+		acquireHeavyOp()
+		defer releaseHeavyOp()
 		if p.TemplateID == "" || p.RootfsPath == "" {
 			errMsg = "chunkify: templateId + rootfsPath required"
 		} else if _, err := os.Stat(p.RootfsPath); err != nil {
@@ -2610,6 +2622,9 @@ func handle(ctx context.Context, c hostCommand) {
 		for i, f := range p.Files {
 			files[i] = patchFile{S3Key: f.S3Key, GuestPath: f.GuestPath, Mode: f.Mode}
 		}
+		// Gate the per-file S3 downloads + ext4 rewrites (CAS delta).
+		acquireHeavyOp()
+		defer releaseHeavyOp()
 		extra, err := patchTemplateFiles(ctx, p.TemplateID, p.SourceTemplateID, p.SourceManifestS3Key, p.SourceTotalSizeBytes, files)
 		if err != nil {
 			errMsg = err.Error()
