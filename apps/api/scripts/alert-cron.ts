@@ -104,7 +104,8 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<Metrics> {
     ['cordonedOrDiskCrit', sql`SELECT count(*)::int AS n FROM hosts
         WHERE state = 'ready'
           AND ((metadata->>'cordoned') = 'true'
-               OR COALESCE((metadata->'diskUsage'->>'usedPct')::float, 0) > 92)`],
+               OR COALESCE((1 - (metadata->'diskUsage'->>'fsAvailBytes')::float
+                              / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) > 92)`],
   ];
   const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0 };
   const settled = await Promise.allSettled(checks.map(([, q]) => q));

@@ -79,7 +79,9 @@ export const hostCpuRefusePct = (): number => cfgNumber(K.CPU_REFUSE_PCT);
 // longer boot guests. Each new signal FAILS OPEN (missing metric ⇒ 0 ⇒ passes)
 // so a metadata gap can never refuse the whole fleet — only a CONFIRMED
 // over-threshold value refuses:
-//   - disk hard-floor: usedPct > 90  (host-agent ships diskUsage.usedPct)
+//   - disk hard-floor: used% > 90, computed (1 - fsAvail/fsTotal)×100 — the host
+//     ships diskUsage.{fsTotalBytes,fsAvailBytes} (NOT a usedPct field; that's
+//     vmDisk, the guest disk). Matches the disk-pressure archive's own formula.
 //   - load saturation: loadAvg1 > 1.5 × cpu_total  (catches I/O-starved hosts
 //     whose cpu% reads low while the run-queue is deep)
 //   - cordoned: the reconciler set metadata.cordoned='true' (slow-boot / disk).
@@ -88,7 +90,8 @@ export const hostCpuRefusePct = (): number => cfgNumber(K.CPU_REFUSE_PCT);
 export const hostHealthGate = () => sql`
         COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
     AND COALESCE(proxy_reachable, true)
-    AND COALESCE((metadata->'diskUsage'->>'usedPct')::float, 0) <= 90
+    AND COALESCE((1 - (metadata->'diskUsage'->>'fsAvailBytes')::float
+                    / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) <= 90
     AND COALESCE((metadata->>'loadAvg1')::float, 0) <= cpu_total * 1.5
     AND COALESCE(metadata->>'cordoned', '') <> 'true'`;
 // CPU allocation overcommit ratio — a host's allocatable vCPUs = cpu_total × this.

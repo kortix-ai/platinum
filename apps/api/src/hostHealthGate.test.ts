@@ -17,7 +17,8 @@ test('scheduler hostHealthGate refuses on disk + load + cordon (not just cpu%)',
   const s = render(hostHealthGate());
   expect(s).toContain('cpu_used_pct');   // pre-existing cpu refuse still there
   expect(s).toContain('diskUsage');       // disk hard-floor …
-  expect(s).toContain('usedPct');         // … reads the host-agent usedPct
+  expect(s).toContain('fsAvailBytes');    // … computed (1 - fsAvail/fsTotal)×100
+  expect(s).toContain('fsTotalBytes');    // … NOT a usedPct field (that's vmDisk)
   expect(s).toContain('90');              // … at the 90% hard-floor (raw literal)
   expect(s).toContain('loadAvg1');        // load saturation …
   expect(s).toContain('cpu_total');       // … per-core (loadAvg1 / cpu_total)

@@ -1189,7 +1189,8 @@ async function cycle(): Promise<void> {
     const cordoned = await db.execute(sql`
       WITH health AS (
         SELECT h.id, ${stuckBootsExpr} AS stuck_boots,
-               COALESCE((h.metadata->'diskUsage'->>'usedPct')::float, 0) AS disk_pct
+               COALESCE((1 - (h.metadata->'diskUsage'->>'fsAvailBytes')::float
+                            / NULLIF((h.metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) AS disk_pct
           FROM hosts h
          WHERE h.state = 'ready'
            AND (h.metadata->>'cordoned') IS DISTINCT FROM 'true'
@@ -1227,7 +1228,8 @@ async function cycle(): Promise<void> {
     const uncordoned = await db.execute(sql`
       WITH health AS (
         SELECT h.id, ${stuckBootsExpr} AS stuck_boots,
-               COALESCE((h.metadata->'diskUsage'->>'usedPct')::float, 0) AS disk_pct
+               COALESCE((1 - (h.metadata->'diskUsage'->>'fsAvailBytes')::float
+                            / NULLIF((h.metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) AS disk_pct
           FROM hosts h
          WHERE h.state = 'ready'
            AND (h.metadata->>'cordoned') = 'true'
