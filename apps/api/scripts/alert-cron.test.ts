@@ -5,7 +5,7 @@ const cfg: Config = {
   stuckProvisioningMin: 3, hostSilentMin: 3, queueBacklogMin: 2,
   failedWindowMin: 5, failedCountThreshold: 5, diskFullPct: 90, webhookUrl: '',
 };
-const zero: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0 };
+const zero: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0 };
 
 describe('evaluate', () => {
   test('all-clear → no alerts', () => {
@@ -37,9 +37,25 @@ describe('evaluate', () => {
   });
 
   test('multiple breaches all surface', () => {
-    const a = evaluate({ stuckProvisioning: 1, silentHosts: 2, queueBacklog: 3, failedCommands: 9, fullHosts: 1 }, cfg);
+    const a = evaluate({ stuckProvisioning: 1, silentHosts: 2, queueBacklog: 3, failedCommands: 9, fullHosts: 1, hostErrorSpike: 0, cordonedOrDiskCrit: 0 }, cfg);
     expect(a.map(x => x.key).sort()).toEqual(
       ['failed_commands', 'host_disk', 'host_silent', 'queue_backlog', 'stuck_provisioning']);
+  });
+
+  // The 2026-07-21 archive storm: one host emitted 362 error events over 90 min
+  // and was invisible. These two would have paged within a minute.
+  test('per-host error spike fires critical at/above 8 (not below)', () => {
+    expect(evaluate({ ...zero, hostErrorSpike: 7 }, cfg)).toHaveLength(0);
+    const a = evaluate({ ...zero, hostErrorSpike: 8 }, cfg);
+    expect(a).toHaveLength(1);
+    expect(a[0].key).toBe('host_error_spike');
+    expect(a[0].severity).toBe('critical');
+  });
+
+  test('cordoned / disk-critical host is critical', () => {
+    const a = evaluate({ ...zero, cordonedOrDiskCrit: 1 }, cfg);
+    expect(a[0].key).toBe('host_cordoned');
+    expect(a[0].severity).toBe('critical');
   });
 });
 

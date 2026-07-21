@@ -66,6 +66,9 @@ export interface Metrics {
   queueBacklog: number;
   failedCommands: number;
   fullHosts: number;
+  // Added after the 2026-07-21 archive storm (invisible for 90 min):
+  hostErrorSpike: number;   // max error host_events on ANY single host in 5 min
+  cordonedOrDiskCrit: number; // hosts auto-cordoned or actually >92% disk-used
 }
 
 export async function gather(sql: postgres.Sql, cfg: Config): Promise<Metrics> {
@@ -88,8 +91,22 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<Metrics> {
     ['fullHosts', sql`SELECT count(*)::int AS n FROM hosts
         WHERE state = 'ready' AND disk_total_gb > 0
           AND disk_allocated_gb::float / disk_total_gb >= ${cfg.diskFullPct} / 100.0`],
+    // A per-host error-event spike is the fingerprint of a host melting down
+    // (the 2026-07-21 storm emitted 362 cmd_failed on one host). max-over-hosts
+    // so ONE bad host trips it regardless of how healthy the rest are.
+    ['hostErrorSpike', sql`SELECT COALESCE(max(cnt), 0)::int AS n FROM (
+        SELECT count(*) AS cnt FROM host_events
+         WHERE severity = 'error' AND ts > now() - make_interval(mins => 5)
+         GROUP BY host_id) x`],
+    // A host the reconciler auto-cordoned, or one whose ACTUAL disk-used (not
+    // just allocation) crossed the danger band — either means it can't safely
+    // take new work and a human should look.
+    ['cordonedOrDiskCrit', sql`SELECT count(*)::int AS n FROM hosts
+        WHERE state = 'ready'
+          AND ((metadata->>'cordoned') = 'true'
+               OR COALESCE((metadata->'diskUsage'->>'usedPct')::float, 0) > 92)`],
   ];
-  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0 };
+  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0 };
   const settled = await Promise.allSettled(checks.map(([, q]) => q));
   settled.forEach((r, i) => {
     const key = checks[i][0];
@@ -117,6 +134,15 @@ export function evaluate(m: Metrics, cfg: Config): Alert[] {
   if (m.fullHosts > 0)
     alerts.push({ key: 'host_disk', severity: 'warning', count: m.fullHosts,
       message: `${m.fullHosts} ready host(s) at >=${cfg.diskFullPct}% disk allocation` });
+  // Thresholds hardcoded (not knobs): a single host with ≥8 error events in 5m is
+  // a meltdown, and ANY cordoned/disk-critical host warrants eyes. These are the
+  // two that would have paged within ~1 min on 2026-07-21 instead of 90 min late.
+  if (m.hostErrorSpike >= 8)
+    alerts.push({ key: 'host_error_spike', severity: 'critical', count: m.hostErrorSpike,
+      message: `a single host emitted ${m.hostErrorSpike} error events in 5m (host melting down — e.g. an archive/backup storm; check host_events)` });
+  if (m.cordonedOrDiskCrit > 0)
+    alerts.push({ key: 'host_cordoned', severity: 'critical', count: m.cordonedOrDiskCrit,
+      message: `${m.cordonedOrDiskCrit} host(s) auto-cordoned or >92% disk-used — cannot safely take new work` });
   return alerts;
 }
 

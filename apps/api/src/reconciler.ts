@@ -1168,6 +1168,88 @@ async function cycle(): Promise<void> {
     }
   }
 
+  // 3.9) Host CORDON — the universal, symptom-based containment added after the
+  // 2026-07-21 archive storm. Every prior guardrail keyed on FAILURE events, but
+  // that host's boots were SLOW not FAILED (0 failed_start) and the cpu-refuse
+  // read 66.8% while it was disk-saturated (92%) + load-30 and could no longer
+  // boot guests — so nothing stopped new sessions landing on it. Cordon is a
+  // metadata flag the scheduler excludes (hostHealthGate), NOT state='draining'
+  // (which triggers cold-migration → MORE S3/NIC load mid-storm). It just stops
+  // NEW placement and self-heals.
+  //   CORDON:   a ready host with ≥2 sandboxes stuck starting/provisioning (no
+  //             internal_ip) past 90s → can't boot guests; OR disk usedPct > 90.
+  //   UNCORDON: a cordoned host that recovered — no stuck boots AND disk < 82
+  //             (hysteresis so it can't flap around the threshold).
+  {
+    const stuckBootsExpr = sql`(SELECT count(*) FROM ${sandboxes} s
+             WHERE s.host_id = h.id AND s.deleted_at IS NULL
+               AND s.state IN ('starting','provisioning')
+               AND s.internal_ip IS NULL
+               AND s.created_at < NOW() - INTERVAL '90 seconds')::int`;
+    const cordoned = await db.execute(sql`
+      WITH health AS (
+        SELECT h.id, ${stuckBootsExpr} AS stuck_boots,
+               COALESCE((h.metadata->'diskUsage'->>'usedPct')::float, 0) AS disk_pct
+          FROM hosts h
+         WHERE h.state = 'ready'
+           AND (h.metadata->>'cordoned') IS DISTINCT FROM 'true'
+           AND ${regionScope(sql`h.region`)}
+      )
+      UPDATE hosts h
+         SET metadata = COALESCE(h.metadata, '{}'::jsonb) || jsonb_build_object(
+               'cordoned', 'true',
+               'cordonReason', CASE WHEN health.stuck_boots >= 2 THEN 'slow_boot' ELSE 'disk_pressure' END,
+               'cordonedAt', now()::text)
+        FROM health
+       WHERE h.id = health.id
+         AND (health.stuck_boots >= 2 OR health.disk_pct > 90)
+      RETURNING h.id, health.stuck_boots, health.disk_pct
+    `);
+    if ((cordoned as any[]).length) {
+      const { recordHostEvent } = await import('./hostEvents');
+      const { captureException } = await import('./observability');
+      for (const r of (cordoned as any[])) {
+        const slow = Number(r.stuck_boots) >= 2;
+        const msg = slow
+          ? `host cordoned: ${r.stuck_boots} sandboxes stuck starting/provisioning >90s — can't boot guests`
+          : `host cordoned: disk ${Math.round(Number(r.disk_pct))}% ≥ 90% hard-floor`;
+        console.warn(`[reconciler] CORDON host ${r.id} — ${msg} → excluded from new placement (self-heals)`);
+        recordHostEvent({
+          hostId: r.id,
+          kind: slow ? 'slow_boot_cordon' : 'disk_pressure_cordon',
+          severity: 'error',
+          message: msg,
+          context: { stuckBoots: Number(r.stuck_boots), diskPct: Number(r.disk_pct) },
+        });
+        captureException(new Error(msg), { hostId: r.id, kind: slow ? 'slow_boot_cordon' : 'disk_pressure_cordon' } as any);
+      }
+    }
+    const uncordoned = await db.execute(sql`
+      WITH health AS (
+        SELECT h.id, ${stuckBootsExpr} AS stuck_boots,
+               COALESCE((h.metadata->'diskUsage'->>'usedPct')::float, 0) AS disk_pct
+          FROM hosts h
+         WHERE h.state = 'ready'
+           AND (h.metadata->>'cordoned') = 'true'
+           AND ${regionScope(sql`h.region`)}
+      )
+      UPDATE hosts h
+         SET metadata = (COALESCE(h.metadata, '{}'::jsonb) - 'cordoned' - 'cordonReason' - 'cordonedAt')
+        FROM health
+       WHERE h.id = health.id
+         AND health.stuck_boots = 0
+         AND health.disk_pct < 82
+      RETURNING h.id
+    `);
+    if ((uncordoned as any[]).length) {
+      const { recordHostEvent } = await import('./hostEvents');
+      for (const r of (uncordoned as any[])) {
+        console.log(`[reconciler] UNCORDON host ${r.id} — recovered (no stuck boots, disk < 82%) → back in scheduling`);
+        recordHostEvent({ hostId: r.id, kind: 'host_uncordoned', severity: 'info', message: 'cordoned host recovered → returned to scheduling' });
+      }
+    }
+  }
+
   // 3.6) Continuous backup of running sandboxes.
   //
   // Scan running sandboxes whose backup_interval_min > 0 and whose

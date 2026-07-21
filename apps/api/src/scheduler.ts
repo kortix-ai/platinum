@@ -71,6 +71,26 @@ async function reconcileHostCapacity(): Promise<void> {
 // honors the legacy PT_HOST_CPU_REFUSE_PCT env. Read per-call so a change
 // propagates without a redeploy.
 export const hostCpuRefusePct = (): number => cfgNumber(K.CPU_REFUSE_PCT);
+
+// Placement HEALTH gate — a host must pass ALL of these to receive new work.
+// Extends the cpu_used_pct refuse with the disk / load / cordon signals added
+// after the 2026-07-21 archive-storm, where cpu% alone (66.8%) let the scheduler
+// keep placing on a host that was disk-saturated (92%) + load-30 and could no
+// longer boot guests. Each new signal FAILS OPEN (missing metric ⇒ 0 ⇒ passes)
+// so a metadata gap can never refuse the whole fleet — only a CONFIRMED
+// over-threshold value refuses:
+//   - disk hard-floor: usedPct > 90  (host-agent ships diskUsage.usedPct)
+//   - load saturation: loadAvg1 > 1.5 × cpu_total  (catches I/O-starved hosts
+//     whose cpu% reads low while the run-queue is deep)
+//   - cordoned: the reconciler set metadata.cordoned='true' (slow-boot / disk).
+// Thresholds are hardcoded on purpose (not operator knobs). Callers embed this
+// after their capacity/region/family predicates.
+export const hostHealthGate = () => sql`
+        COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
+    AND COALESCE(proxy_reachable, true)
+    AND COALESCE((metadata->'diskUsage'->>'usedPct')::float, 0) <= 90
+    AND COALESCE((metadata->>'loadAvg1')::float, 0) <= cpu_total * 1.5
+    AND COALESCE(metadata->>'cordoned', '') <> 'true'`;
 // CPU allocation overcommit ratio — a host's allocatable vCPUs = cpu_total × this.
 export const cpuAllocRatio = (): number => cfgNumber(K.CPU_ALLOC_RATIO);
 
@@ -118,9 +138,7 @@ async function tryAllocateOnAnyHost(
         -- Old/broken agents stop winning bids until they're upgraded — the
         -- 30 s heartbeat-age check above already requires a fresh heartbeat,
         -- so this only excludes hosts whose agent literally omits the field.
-        AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
-       AND COALESCE(proxy_reachable, true)
-        AND COALESCE(proxy_reachable, true)
+        AND ${hostHealthGate()}
       -- Template-locality ORDER BY (primary), then weighted-random lottery
       -- (secondary). When preferTemplateDir is set, every host whose
       -- heartbeat'd templatePresence includes that dir with hasRootfs=true
