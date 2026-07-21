@@ -1012,6 +1012,16 @@ async function cycle(): Promise<void> {
        AND (total::float - avail::float) / total::float >= ${pressureThreshold}
   `);
   for (const h of (pressureRows as any[])) {
+    // Backpressure (2026-07-21 archive-storm): don't queue another archive on a
+    // host that already has some in flight. Without this, a slow/failing S3
+    // upload lets the 10s cadence stack dozens of concurrent archives → NIC
+    // saturation → every upload deadlines → disk never frees → more archives.
+    // The host-agent now caps archive CONCURRENCY too; this caps what we QUEUE.
+    const inflight = (await db.execute(sql`
+      SELECT count(*)::int AS n FROM ${sandboxes}
+       WHERE host_id = ${h.id} AND state = 'archiving' AND deleted_at IS NULL
+    `) as any[])[0].n as number;
+    if (inflight >= 2) continue;
     // One oldest stopped sandbox per pressured host per cycle. Skips pool
     // sandboxes (they're managed by the warm-pool maintenance loop).
     const victim = await db.execute(sql`

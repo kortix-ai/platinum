@@ -156,6 +156,26 @@ func acquireBuildSlot() {
 }
 func releaseBuildSlot() { <-buildGate }
 
+// archiveGate bounds concurrent sandbox archive + backup operations on this host.
+// Each is a tar+zstd of a multi-GB rootfs FOLLOWED BY a multi-GB S3 upload. Run
+// unbounded (the pre-2026-07-21 state), a burst — the disk-pressure archive
+// firing every 10 s while uploads are slow, or many backups coming due at once —
+// piles DOZENS of concurrent uploads onto the host NIC. The NIC saturates, every
+// upload blows its deadline ("s3.upload PUT: context deadline exceeded"), the
+// local .tar.zst is never freed so disk stays full, and the reconciler queues
+// STILL MORE archives: a self-reinforcing storm that pegged all 48 cores and
+// starved guest boots into runtime_not_ready_timeout (the 2026-07-21 incident).
+//
+// Cap = 2 (shared across archive AND backup, since both hit the same disk+NIC):
+// enough that two tenants' captures make progress, few enough that concurrent
+// uploads each get real NIC bandwidth and finish within their deadline. Excess
+// ops queue on the channel — each runs in its own command goroutine (handle()),
+// so nothing user-facing blocks; the capture just completes a little later.
+var archiveGate = make(chan struct{}, 2)
+
+func acquireArchiveSlot() { archiveGate <- struct{}{} }
+func releaseArchiveSlot() { <-archiveGate }
+
 // podmanCgroupParentArgs places podman's build cgroups (INCLUDING the transient
 // buildah layer-build stages) under pt-builds.slice via the cgroupfs manager so
 // they inherit its low IOWeight (10) + CPUQuota cap.

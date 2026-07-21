@@ -1780,6 +1780,16 @@ func handle(ctx context.Context, c hostCommand) {
 		archDir := filepath.Join(dataRoot, "archive")
 		_ = os.MkdirAll(archDir, 0755)
 		archPath := filepath.Join(archDir, p.SandboxID+".tar.zst")
+		// Cap concurrent archive+backup so a burst can't saturate the host NIC and
+		// stall every S3 upload past its deadline (the 2026-07-21 archive-storm).
+		acquireArchiveSlot()
+		defer releaseArchiveSlot()
+		// In S3 mode the local tar is transient (uploaded, then deleted). Guarantee
+		// it's removed on EVERY exit path — a failed upload used to strand it, which
+		// filled the disk and fed the storm's disk-pressure trigger.
+		if s3Client != nil {
+			defer os.Remove(archPath)
+		}
 		// nice + idle-ionice + bounded zstd threads so archiving a stopped box can't
 		// CPU-starve serving VMs co-resident on the host (see backup path / RC-4).
 		out, err := exec.Command("nice", "-n", "19", "ionice", "-c", "3", "tar", "-I", "zstd -T2", "-cf", archPath, "-C", filepath.Join(dataRoot, "vms"), p.SandboxID).CombinedOutput()
@@ -1897,6 +1907,16 @@ func handle(ctx context.Context, c hostCommand) {
 		_ = os.MkdirAll(bkDir, 0o755)
 		stagingRootfs := filepath.Join(bkDir, p.SandboxID+".rootfs.ext4")
 		liveRootfs := filepath.Join(v.jailDir, "rootfs.ext4")
+		metaPath := filepath.Join(bkDir, p.SandboxID+".meta.json")
+		bkPath := filepath.Join(bkDir, p.SandboxID+".tar.zst")
+		// Cap concurrent archive+backup (shared gate) — a burst of captures must not
+		// saturate the NIC and stall every S3 upload past its deadline (2026-07-21).
+		acquireArchiveSlot()
+		defer releaseArchiveSlot()
+		// Local staging (reflink rootfs copy + tar + meta) is always transient (S3 is
+		// the store). A failed upload used to strand the multi-GB rootfs copy here,
+		// filling disk — always clean it up on exit.
+		defer func() { os.Remove(stagingRootfs); os.Remove(metaPath); os.Remove(bkPath) }()
 
 		// Pre-pause: best-effort sync inside the guest to flush dirty pages.
 		// guestSendRaw is short-deadline so a flaky agent doesn't block backup.
@@ -1920,7 +1940,6 @@ func handle(ctx context.Context, c hostCommand) {
 
 		// Tar+zstd the staged rootfs alongside a tiny meta.json so the
 		// restore knows which template to fresh-boot against.
-		metaPath := filepath.Join(bkDir, p.SandboxID+".meta.json")
 		metaJSON, _ := json.Marshal(map[string]any{
 			"sandboxId":  p.SandboxID,
 			"vsockCid":   v.vsockCid,
@@ -1928,7 +1947,6 @@ func handle(ctx context.Context, c hostCommand) {
 			"format":     "rootfs+meta-v1",
 		})
 		_ = os.WriteFile(metaPath, metaJSON, 0o644)
-		bkPath := filepath.Join(bkDir, p.SandboxID+".tar.zst")
 		// Backup compression must NEVER starve co-resident serving VMs. Run under
 		// nice + idle ionice and cap zstd to 2 threads — was `zstd -T0` (all cores,
 		// ~600% CPU) which, with hourly full-rootfs backups on a busy single host,
@@ -2707,6 +2725,14 @@ func handle(ctx context.Context, c hostCommand) {
 	status := "done"
 	if errMsg != "" {
 		status = "failed"
+		// Surface command failures in error tracking (Better Stack). Until now a
+		// failed command only set errMsg (returned to the CP + logged locally), so
+		// real infra failures — s3.upload deadline-exceeded, podman build errors,
+		// disk-full — never reached the error tracker and festered invisibly (the
+		// 2026-07-21 archive-storm went unseen for exactly this reason). Tagged by
+		// op so Better Stack groups them; obsFilterNoise drops the known-benign.
+		captureErr(fmt.Errorf("host-command %s failed: %s", c.Op, errMsg), "host-command",
+			map[string]string{"op": c.Op, "commandId": c.ID})
 	}
 	body := map[string]any{
 		"commandId":    c.ID,
