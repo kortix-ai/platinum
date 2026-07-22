@@ -14,6 +14,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -2251,8 +2252,18 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		if err := pauseAndSave(p.SandboxID); err != nil {
-			errMsg = err.Error()
-			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "errorMessage": errMsg}
+			if errors.Is(err, errAlreadyStopped) {
+				// Already stopped / deleted / never on this host → idempotent no-op
+				// success. Report 'stopped' (the desired end state) and DON'T fail the
+				// command: a stop on a not-running box (duplicate delivery, reconciler
+				// auto-stop of a drifted deleted-but-'stopped' row) must not spam
+				// cmd_failed + 'not running on this host' host_events.
+				log.Printf("[host-agent] sandbox.stop %s: not running here — no-op (already stopped)", p.SandboxID)
+				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "stopped"}
+			} else {
+				errMsg = err.Error()
+				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "errorMessage": errMsg}
+			}
 		} else {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "stopped"}
 		}

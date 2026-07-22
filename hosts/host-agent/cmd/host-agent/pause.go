@@ -39,6 +39,16 @@ import (
 	"time"
 )
 
+// errAlreadyStopped: pauseAndSave sentinel for "this sandbox isn't running on
+// this host" — not in the vms map AND not recoverable from disk (no live
+// api.sock). A STOP on an already-stopped / deleted / never-here box is a
+// no-op, not a failure: returning a hard error here spammed cmd_failed +
+// 'not running on this host' host_events every time the reconciler auto-stopped
+// a drifted (deleted-but-'stopped') row, or a duplicate stop landed. The stop
+// handler unwraps this to report state='stopped' (idempotent success). Genuine
+// pause failures (snapshot error on a LIVE VM) still return a real error.
+var errAlreadyStopped = fmt.Errorf("sandbox not running on this host (already stopped)")
+
 // snapUploadLocks: per-sandbox mutex serializing pauseAndSave +
 // its spawned S3-upload goroutine. Rapid /stop+/resume cycles
 // previously raced: pause N's async uploader was still reading
@@ -250,7 +260,18 @@ func pauseAndSave(sandboxID string) error {
 		// api.sock are present, reconstruct the vmEntry from CH info and proceed.
 		recovered, err := recoverOneFromDisk(sandboxID)
 		if err != nil {
-			return fmt.Errorf("sandbox %s not running on this host: %w", sandboxID, err)
+			// Distinguish "genuinely stopped" from "wedged CH". recoverOneFromDisk
+			// fails for BOTH: no api.sock on disk (VM truly gone → nothing to stop)
+			// AND api.sock present but ch-remote timed out (CH alive but wedged →
+			// a REAL failure that must surface so the reconciler's stuck-'stopping'
+			// backstop can force-kill it). Only the former is an idempotent no-op.
+			// Probe the api.sock directly: absent → already-stopped sentinel;
+			// present → keep the hard error (don't mark a live/wedged VM 'stopped').
+			apiSock := filepath.Join(dataRoot, "vms", sandboxID, "api.sock")
+			if _, statErr := os.Stat(apiSock); os.IsNotExist(statErr) {
+				return fmt.Errorf("%w: %s: %v", errAlreadyStopped, sandboxID, err)
+			}
+			return fmt.Errorf("sandbox %s not stoppable (api.sock present, recovery failed): %w", sandboxID, err)
 		}
 		v = recovered
 	}
