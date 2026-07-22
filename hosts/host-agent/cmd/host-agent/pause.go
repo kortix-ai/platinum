@@ -258,20 +258,54 @@ func pauseAndSave(sandboxID string) error {
 		// vms map lost the entry across a host-agent restart and recoverRunningVMs
 		// missed it. Try to recover-on-demand from disk: if the sandbox dir + a live
 		// api.sock are present, reconstruct the vmEntry from CH info and proceed.
-		recovered, err := recoverOneFromDisk(sandboxID)
-		if err != nil {
-			// Distinguish "genuinely stopped" from "wedged CH". recoverOneFromDisk
-			// fails for BOTH: no api.sock on disk (VM truly gone → nothing to stop)
-			// AND api.sock present but ch-remote timed out (CH alive but wedged →
-			// a REAL failure that must surface so the reconciler's stuck-'stopping'
-			// backstop can force-kill it). Only the former is an idempotent no-op.
-			// Probe the api.sock directly: absent → already-stopped sentinel;
-			// present → keep the hard error (don't mark a live/wedged VM 'stopped').
+		//
+		// recoverOneFromDisk → entryFromDisk runs a SINGLE `ch-remote info`. Under
+		// heavy host load that call can return exit 1 TRANSIENTLY on a perfectly
+		// healthy VM (observed prod 2026-07-22, sbx_01KX3PPS: info failed mid-stop
+		// under load, the handler declared "recovery failed" and errored, but the
+		// VM was fine 8 min later — Running, ch-remote working). A one-shot probe is
+		// too brittle to base an unstoppable-box decision on. Retry a few times with
+		// short backoff first — this alone fixes the transient-under-load case.
+		var recovered *vmEntry
+		var err error
+		for attempt := 1; attempt <= 3; attempt++ {
+			recovered, err = recoverOneFromDisk(sandboxID)
+			if err == nil {
+				break
+			}
+			// No api.sock on disk = the VM is genuinely gone; retrying can't help.
+			// Stop the loop early and fall through to the already-stopped sentinel.
 			apiSock := filepath.Join(dataRoot, "vms", sandboxID, "api.sock")
 			if _, statErr := os.Stat(apiSock); os.IsNotExist(statErr) {
+				break
+			}
+			if attempt < 3 {
+				log.Printf("[host-agent] sandbox %s: recover-for-stop attempt %d/3 failed (%v); retrying", sandboxID, attempt, err)
+				time.Sleep(750 * time.Millisecond)
+			}
+		}
+		if err != nil {
+			// Distinguish "genuinely stopped" from "genuinely wedged CH". Both make
+			// recoverOneFromDisk fail; only the api.sock tells them apart.
+			apiSock := filepath.Join(dataRoot, "vms", sandboxID, "api.sock")
+			if _, statErr := os.Stat(apiSock); os.IsNotExist(statErr) {
+				// VM truly gone (no api.sock) → idempotent no-op. The stop handler
+				// unwraps this to state='stopped' without emitting cmd_failed.
 				return fmt.Errorf("%w: %s: %v", errAlreadyStopped, sandboxID, err)
 			}
-			return fmt.Errorf("sandbox %s not stoppable (api.sock present, recovery failed): %w", sandboxID, err)
+			// api.sock present but ch-remote STILL fails after retries → the VMM is
+			// genuinely wedged (kernel-paniced guest, blocked kthread, hung VMM). A
+			// dead VMM cannot be snapshotted (no clean memory dump), so we can't
+			// produce a resumable stop-snap — but we MUST NOT leave the box stuck-
+			// unstoppable leaking a tap/ip/CH. Force it down: SIGKILL the CH for this
+			// jail, tear down its TAP, release its IP. Then report 'stopped' (the box
+			// IS down; disk is preserved). No stop-snap means a later /start fails
+			// cleanly rather than the VM leaking capacity forever. This is the honest
+			// outcome the CP handles cleanly (releases capacity, converges the row),
+			// versus a hard error that strands the row 'stopping'/'running'.
+			log.Printf("[host-agent] sandbox %s: CH wedged (api.sock present, ch-remote failing after retries: %v); force-terminating (disk kept, no resumable snapshot)", sandboxID, err)
+			forceKillWedgedCHFromDisk(sandboxID)
+			return nil
 		}
 		v = recovered
 	}
@@ -454,6 +488,88 @@ func pauseAndSave(sandboxID string) error {
 		}()
 	}
 	return nil
+}
+
+// forceKillWedgedCHFromDisk is the last-resort teardown for a sandbox whose CH
+// is GENUINELY wedged — api.sock present on disk but ch-remote unresponsive even
+// after pauseAndSave's retries — and which is NOT tracked in the vms map (so the
+// normal teardownVM path, which reads tap/ip from the vmEntry, can't run). A
+// wedged VMM can't be paused/snapshotted, but it MUST NOT be left stuck-
+// unstoppable leaking a tap/ip/CH. This reclaims everything from what's readable
+// off disk / /proc:
+//   - the CH process's kernel+device args carry the tap name (--net tap=…) and
+//     guest IP (pt_ip=… in --cmdline), still readable via /proc/<pid>/cmdline
+//     even while the VMM's API socket is dead — that's the reclaim source.
+//   - SIGKILL every CH bound to this jailDir (killOrphanCHForJail), then tear
+//     down the TAP and release the IP slot.
+//
+// keepDisk semantics: the jailDir (rootfs + any stop-snap) is left intact — this
+// is a stop, not a delete. No new stop-snap is produced (a dead VMM has no clean
+// memory image), so a later /start fails cleanly rather than resuming garbage.
+// Idempotent + fail-safe: every step is best-effort; a missing pid / already-dead
+// CH / absent tap all no-op.
+func forceKillWedgedCHFromDisk(sandboxID string) {
+	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
+	apiSock := filepath.Join(jailDir, "api.sock")
+
+	// Recover tap + ip from the wedged CH's own argv BEFORE we kill it. cmdline is
+	// NUL-separated argv; the tokens we baked at launch are:
+	//   --net  tap=pt-tap-<cid>,mac=<mac>
+	//   --cmdline  console=… pt_ip=10.42.X.Y …
+	var tap, ip string
+	if pid := findCHPidForSock(apiSock); pid > 0 {
+		if b, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline")); err == nil {
+			for _, tok := range strings.Split(string(b), "\x00") {
+				if strings.HasPrefix(tok, "tap=") {
+					// tap=pt-tap-123,mac=… → take up to the first comma
+					tap = strings.SplitN(strings.TrimPrefix(tok, "tap="), ",", 2)[0]
+				}
+				// pt_ip lives inside the space-joined --cmdline token
+				for _, field := range strings.Fields(tok) {
+					if strings.HasPrefix(field, "pt_ip=") {
+						ip = strings.TrimPrefix(field, "pt_ip=")
+					}
+				}
+			}
+		}
+	}
+
+	// Belt-and-braces: a stop-snap on disk may record the tap/ip too. If argv
+	// parsing came up empty (no live pid, older CH argv layout, unreadable /proc),
+	// fall back to the persisted meta so we still free the slot.
+	if tap == "" || ip == "" {
+		if mb, err := os.ReadFile(filepath.Join(jailDir, "stop-snap", "stop-meta.json")); err == nil {
+			var meta stopSnapMeta
+			if json.Unmarshal(mb, &meta) == nil {
+				if tap == "" {
+					tap = meta.Tap
+				}
+				if ip == "" {
+					ip = meta.IP
+				}
+			}
+		}
+	}
+
+	// SIGKILL every CH process bound to this jailDir (there may be a ghost from a
+	// prior botched pause holding the rootfs flock too). This is the same jailDir-
+	// scoped killer teardownVM uses; it doesn't need a tracked Cmd handle.
+	killOrphanCHForJail(jailDir)
+
+	// Reclaim the network resources the dead CH was holding.
+	if tap != "" {
+		teardownTAP(tap)
+	}
+	if ip != "" {
+		var hi, lo int
+		if n, _ := fmt.Sscanf(ip, "10.42.%d.%d", &hi, &lo); n == 2 {
+			releaseIP((hi << 8) | lo)
+		}
+	}
+	// The VMM is down; clear any ondemand provenance so a later /start reasons
+	// about a clean slate.
+	_ = os.Remove(ondemandMarkerPath(jailDir))
+	log.Printf("[host-agent] sandbox %s force-terminated wedged CH (tap=%q ip=%q released, disk kept)", sandboxID, tap, ip)
 }
 
 func loadAndResume(sandboxID string) (string, error) {

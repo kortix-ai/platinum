@@ -1,9 +1,11 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -37,34 +39,97 @@ func TestStopIdempotentNotRunning(t *testing.T) {
 	}
 }
 
-// TestStopWedgedNotNoOp proves the no-op only applies when the VM is GENUINELY
-// gone (no api.sock). A jaildir with an api.sock present but an unresponsive CH
-// (ch-remote can't talk to it) is a WEDGED VM — a real failure that must surface
-// (so the reconciler's stuck-'stopping' backstop can force-kill it), NOT get
-// silently marked 'stopped'. Here the api.sock file exists but nothing listens,
-// so recovery fails WITH the socket present → hard error, not the sentinel.
-func TestStopWedgedNotNoOp(t *testing.T) {
+// TestStopWedgedForceKillsAndTerminalizes proves the wedged-CH branch: a jaildir
+// with an api.sock present but an unresponsive CH (ch-remote can't talk to it,
+// even after retries) is a GENUINELY wedged VM. The old behavior returned a hard
+// error and left the box stuck-unstoppable (relying on a CP backstop that just
+// re-enqueued the same failing stop — the observed sbx_01KX3PPS wedge). The new
+// behavior FORCE-TERMINATES: SIGKILL the CH, release its tap/ip, keep the disk,
+// and return nil so the stop handler reports state='stopped' (the box IS down).
+// The end state is NOT stuck-unstoppable and NOT the already-stopped sentinel,
+// and the box's leaked IP slot is reclaimed.
+func TestStopWedgedForceKillsAndTerminalizes(t *testing.T) {
 	prev := dataRoot
 	dataRoot = t.TempDir()
 	defer func() { dataRoot = prev }()
 
 	id := "sbx_wedged_test"
 	jail := filepath.Join(dataRoot, "vms", id)
-	if err := os.MkdirAll(jail, 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(jail, "stop-snap"), 0o755); err != nil {
 		t.Fatalf("mkdir jail: %v", err)
 	}
 	// Create a bare api.sock FILE (not a live listening socket) so os.Stat finds
-	// it but ch-remote fails → the "present but recovery failed" branch.
+	// it but ch-remote fails on every retry → the wedged-CH force-kill branch.
 	if err := os.WriteFile(filepath.Join(jail, "api.sock"), []byte{}, 0o600); err != nil {
 		t.Fatalf("write api.sock: %v", err)
 	}
+	// A prior stop-meta records the tap+ip this wedged CH holds. findCHPidForSock
+	// finds no real CH (the socket is a plain file), so the force-kill helper falls
+	// back to this meta to reclaim the network slot — the exact leak we must avoid.
+	const ip = "10.42.7.9"
+	ipIdx := (7 << 8) | 9
+	mb, _ := json.Marshal(stopSnapMeta{IP: ip, Tap: "pt-tap-777", Mac: "02:42:00:00:07:09"})
+	if err := os.WriteFile(filepath.Join(jail, "stop-snap", "stop-meta.json"), mb, 0o644); err != nil {
+		t.Fatalf("write stop-meta: %v", err)
+	}
+	// Simulate the leaked IP slot the wedged box is holding.
+	ipMu.Lock()
+	usedIPs[ipIdx] = true
+	ipMu.Unlock()
+	defer func() { ipMu.Lock(); delete(usedIPs, ipIdx); ipMu.Unlock() }()
 
 	err := pauseAndSave(id)
-	if err == nil {
-		t.Fatalf("expected a hard error for a wedged (api.sock-present) box, got nil")
+	if err != nil {
+		t.Fatalf("wedged box must force-terminate to a clean stop (nil), got: %v", err)
 	}
+	// Must NOT be the already-stopped no-op sentinel — that's the "truly gone"
+	// case; a wedged VM took a real force-kill.
 	if errors.Is(err, errAlreadyStopped) {
-		t.Fatalf("a wedged VM (api.sock present) must NOT be treated as already-stopped; got %v", err)
+		t.Fatalf("a wedged VM (api.sock present) must not resolve via the already-stopped sentinel")
+	}
+	// The leaked IP slot must be reclaimed — no stuck resources.
+	ipMu.Lock()
+	stillHeld := usedIPs[ipIdx]
+	ipMu.Unlock()
+	if stillHeld {
+		t.Fatalf("force-kill must release the wedged box's IP slot (idx %d still held)", ipIdx)
+	}
+	// Disk is kept (this is a stop, not a delete): the jaildir survives so a later
+	// /start can fail cleanly rather than the VM leaking forever.
+	if _, statErr := os.Stat(jail); statErr != nil {
+		t.Fatalf("force-kill must keep the disk (jaildir), got stat err: %v", statErr)
+	}
+}
+
+// TestStopTransientRecoveryRetries proves the retry loop that fixes the observed
+// transient-under-load failure (sbx_01KX3PPS): a single ch-remote info returning
+// exit 1 must not immediately declare the box unstoppable. This asserts the
+// retry+backoff scaffolding is present in pauseAndSave (3 attempts, ~750ms) so a
+// transient probe failure gets a real chance to recover before any force-kill.
+func TestStopTransientRecoveryRetries(t *testing.T) {
+	src, err := os.ReadFile("pause.go")
+	if err != nil {
+		t.Fatalf("read pause.go: %v", err)
+	}
+	body := string(src)
+	i := strings.Index(body, "func pauseAndSave(")
+	if i < 0 {
+		t.Fatalf("pauseAndSave not found")
+	}
+	seg := body[i : i+4000]
+	if !strings.Contains(seg, "attempt <= 3") {
+		t.Fatalf("pauseAndSave recovery must retry (3 attempts) before declaring a box unstoppable")
+	}
+	if !strings.Contains(seg, "time.Sleep(750 * time.Millisecond)") {
+		t.Fatalf("pauseAndSave retry must back off (~750ms) between attempts")
+	}
+	if !strings.Contains(seg, "forceKillWedgedCHFromDisk(sandboxID)") {
+		t.Fatalf("pauseAndSave must force-terminate (not hard-error) a genuinely wedged CH after retries")
+	}
+	// The genuinely-gone (no api.sock) path must still be the idempotent sentinel,
+	// not a force-kill — guard we didn't regress the errAlreadyStopped no-op.
+	if !strings.Contains(seg, "errAlreadyStopped") {
+		t.Fatalf("pauseAndSave must keep the already-stopped sentinel for a truly-gone box")
 	}
 }
 
