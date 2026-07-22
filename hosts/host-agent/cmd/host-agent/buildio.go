@@ -422,11 +422,26 @@ func heavyOp(f func() error) error {
 // LOAD-BEARING guard against build-vs-boot starvation is pauseBuildsForBoot (below),
 // which SIGSTOPs the whole build process group while a guest is booting.
 // Gated on useBuildSlice (probed at startup — no-op on dev boxes without the slice).
+//
+// CRITICAL (isolated on prod 2026-07-22, was breaking ~100% of builds): the parent
+// MUST be a LEAF CHILD of the slice ("pt-builds.slice/build"), NEVER the slice
+// itself. pt-builds.slice is a systemd-managed slice: because it carries resource
+// controls (CPUWeight/CPUQuota/IOWeight), systemd enables controllers in its
+// cgroup.subtree_control (observed: "cpu io memory"), which makes it a NON-LEAF
+// cgroup. cgroup v2's "no internal processes" rule then FORBIDS placing any process
+// directly in it, so crun's `write /sys/fs/cgroup/pt-builds.slice/cgroup.procs`
+// returns EBUSY ("Device or resource busy") and the build dies — surfacing either
+// as `exit status 1` at container creation or, a beat later, `container exited on
+// killed`. Nesting one level down into a leaf we own (pt-builds.slice/build) sidesteps
+// the rule while keeping every build process UNDER pt-builds.slice, so the CPU/IO cap
+// is fully preserved (verified live: build proc host cgroup = 0::/pt-builds.slice/build).
+// A single fixed leaf is safe for concurrent builds: crun writes build procs directly
+// into the leaf (no per-build sub-cgroup), so the leaf never becomes non-leaf itself.
 func podmanCgroupParentArgs() []string {
 	if !useBuildSlice {
 		return nil
 	}
-	return []string{"--cgroup-manager=cgroupfs", "--cgroup-parent=pt-builds.slice"}
+	return []string{"--cgroup-manager=cgroupfs", "--cgroup-parent=pt-builds.slice/build"}
 }
 
 // lowPrioBuildCommand builds an *exec.Cmd for a build subprocess wrapped so its
