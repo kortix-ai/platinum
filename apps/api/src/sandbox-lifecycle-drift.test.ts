@@ -1,0 +1,128 @@
+// Fences for the sandbox-lifecycle drift-prevention sweep (2026-07-22).
+//
+// Isolated prod symptom: recurring `sandbox.start … read stop-meta: no such
+// file` and `sandbox.stop … no api.sock` cmd_failed on a handful of sandboxes
+// whose DB state drifted — archive_s3_key set (bytes only in S3) or deleted_at
+// set, while state was still a live one ('running'/'stopped'/'failed-start').
+//
+// These are SOURCE fences (same style as reconciler.stuckstart.test.ts): fast,
+// no DB, and they lock the exact invariants each fix relies on so a future edit
+// can't silently reintroduce the drift class.
+import { test, expect } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const SANDBOXES = readFileSync(join(import.meta.dir, 'api', 'sandboxes.ts'), 'utf8');
+const HOSTS = readFileSync(join(import.meta.dir, 'api', 'hosts.ts'), 'utf8');
+const RECON = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8');
+
+// ── Fix #1: unarchive-on-start keys on archive_s3_key, not state==='archived' ──
+
+test('#1 /start triggers unarchive on archive_s3_key + a snap-untrustworthy state', () => {
+  // The trigger must be a needsUnarchive predicate that requires archiveS3Key set
+  // AND a state where the LOCAL stop-snap can't be trusted (archived | failed-start),
+  // NOT a bare `state === 'archived'` (which skipped the drifted failed-start box
+  // and did a local-snap start → 'read stop-meta: no such file').
+  const i = SANDBOXES.indexOf("post('/:id/start'");
+  expect(i, "/start route must exist").toBeGreaterThan(-1);
+  const seg = SANDBOXES.slice(i, i + 9500);
+  expect(/const needsUnarchive =\s*!!sbx\.archiveS3Key/.test(seg),
+    'needsUnarchive must gate on sbx.archiveS3Key').toBe(true);
+  expect(/needsUnarchive[\s\S]*sbx\.state === 'archived'[\s\S]*sbx\.state === 'failed-start'/.test(seg),
+    "needsUnarchive must include both 'archived' and 'failed-start' states").toBe(true);
+  expect(seg.includes('if (needsUnarchive) {'),
+    'the unarchive branch must be gated on needsUnarchive').toBe(true);
+});
+
+test('#1 /start still prefers the original host + chains a start after unarchive', () => {
+  const i = SANDBOXES.indexOf("post('/:id/start'");
+  const seg = SANDBOXES.slice(i, i + 9500);
+  // original-host preference: reschedule only when the orig host is not alive.
+  expect(seg.includes('const origAlive'), 'keeps original-host preference').toBe(true);
+  // chains start: enqueues sandbox.unarchive, then a sandbox.start after.
+  const un = seg.indexOf("op: 'sandbox.unarchive'");
+  const st = seg.indexOf("op: 'sandbox.start'");
+  expect(un, 'unarchive is enqueued').toBeGreaterThan(-1);
+  expect(st, 'start is enqueued').toBeGreaterThan(-1);
+  expect(un < st, 'unarchive must be enqueued BEFORE the chained start').toBe(true);
+});
+
+test('#1 /start carries snap_refs so a missing local stop-snap self-heals from S3', () => {
+  // Even when NOT unarchiving, a plain /start on a box whose local stop-snap was
+  // reaped must let the host fetch CAS chunks from S3 (same self-heal /resume had),
+  // instead of hitting 'read stop-meta: ENOENT' → failed-start.
+  const i = SANDBOXES.indexOf("post('/:id/start'");
+  // Window must reach the FINAL enqueue (past the long unarchive comment blocks +
+  // capacity reserve). Measured delta to startSnapRefs ~8.3k chars.
+  const seg = SANDBOXES.slice(i, i + 9500);
+  expect(/const startSnapRefs =[\s\S]*snapRefsRootfsKey/.test(seg),
+    '/start must build snapRefs from snap_refs columns').toBe(true);
+  expect(/op: 'sandbox\.start',[\s\S]*startSnapRefs \? \{ snapRefs: startSnapRefs \}/.test(seg),
+    '/start must pass snapRefs in the start payload when present').toBe(true);
+});
+
+// ── Fix #2: drift prevention (write-side guard + reconciler converge) ──
+
+test('#2 a host completion cannot resurrect a deleted_at-stamped row to a live state', () => {
+  // The completion writer must add `deleted_at IS NULL` for any non-'deleted'
+  // state update, so a late 'stopped'/'running' (a stop that raced a DELETE) can't
+  // clobber the tombstone into a startable, billable row.
+  const i = HOSTS.indexOf("const deletedClobberGuard = u.state !== 'deleted'");
+  expect(i, "deletedClobberGuard const must exist in the completion handler").toBeGreaterThan(-1);
+  const seg = HOSTS.slice(i, i + 400);
+  expect(/deletedAt\}?\s*IS NULL/.test(seg),
+    'guard adds deleted_at IS NULL to the update WHERE when the guard is active').toBe(true);
+});
+
+test('#2 archive flow sets state=archived + archive_s3_key atomically (single update)', () => {
+  // Regression guard: the archived completion must write archiveS3Key in the SAME
+  // upd object that carries state, so state and the key land in one tx.update — a
+  // separated write could leave archive_s3_key set with a non-archived state.
+  const i = HOSTS.indexOf("u.state === 'archived' && origCmd?.op === 'sandbox.archive'");
+  expect(i, 'archived-completion branch must exist').toBeGreaterThan(-1);
+  const seg = HOSTS.slice(i, i + 400);
+  expect(seg.includes('upd.archiveS3Key'), 'archiveS3Key written into the shared upd object').toBe(true);
+});
+
+test('#2 reconciler converges both drift signatures', () => {
+  expect(RECON.includes('reconcileDriftedTombstones'),
+    'a reconcileDriftedTombstones sweep must exist').toBe(true);
+  const i = RECON.indexOf('async function reconcileDriftedTombstones');
+  expect(i, 'reconcileDriftedTombstones definition must exist').toBeGreaterThan(-1);
+  const seg = RECON.slice(i, i + 2200);
+  // deleted_at set + live state → deleted (+ re-enqueue delete to purge disk).
+  expect(/deleted_at IS NOT NULL[\s\S]*state IN \('running', 'stopped', 'archived'\)[\s\S]*state = 'deleted'/.test(seg)
+      || /SET state = 'deleted'[\s\S]*deleted_at IS NOT NULL/.test(seg),
+    'converges deleted_at + live state → deleted').toBe(true);
+  expect(seg.includes("op: 'sandbox.delete'"), 're-enqueues host delete to purge on-disk homes').toBe(true);
+  // archive_s3_key set + failed-start → archived.
+  expect(/archive_s3_key IS NOT NULL[\s\S]*state = 'failed-start'[\s\S]*SET state = 'archived'/.test(seg)
+      || /SET state = 'archived'[\s\S]*archive_s3_key IS NOT NULL[\s\S]*failed-start/.test(seg),
+    'converges archive_s3_key + failed-start → archived').toBe(true);
+});
+
+test('#2 the drift sweep runs each reconciler cycle', () => {
+  expect(RECON.includes('await reconcileDriftedTombstones()'),
+    'reconcileDriftedTombstones must be called in the cycle').toBe(true);
+});
+
+// ── Fix #4: never issue stop/start for deleted sandboxes ──
+
+test('#4 auto-stop / auto-archive / auto-delete all filter deleted_at IS NULL', () => {
+  // auto-stop: a deleted-but-'running' row must not receive a spurious sandbox.stop.
+  const stop = RECON.indexOf("SET state = 'stopping'\n     WHERE state = 'running'");
+  expect(stop, 'auto-stop UPDATE must exist').toBeGreaterThan(-1);
+  const stopSeg = RECON.slice(stop, stop + 600);
+  expect(stopSeg.includes('deleted_at IS NULL'), 'auto-stop must filter deleted_at IS NULL').toBe(true);
+  expect(stopSeg.includes('auto_stop_minutes'), 'this is the auto-stop query').toBe(true);
+
+  const arch = RECON.indexOf("SET state = 'archiving'\n     WHERE state = 'stopped'");
+  expect(arch, 'auto-archive UPDATE must exist').toBeGreaterThan(-1);
+  const archSeg = RECON.slice(arch, arch + 600);
+  expect(archSeg.includes('deleted_at IS NULL'), 'auto-archive must filter deleted_at IS NULL').toBe(true);
+
+  const del = RECON.indexOf("SET deleted_at = NOW(), state = 'deleted'\n     WHERE state = 'archived'");
+  expect(del, 'auto-delete UPDATE must exist').toBeGreaterThan(-1);
+  const delSeg = RECON.slice(del, del + 600);
+  expect(delSeg.includes('deleted_at IS NULL'), 'auto-delete must filter deleted_at IS NULL (no double-stamp)').toBe(true);
+});
