@@ -1216,9 +1216,20 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // host; if it moved, the stale completion is dropped (0 rows updated).
         const runGuarded = u.state === 'running' &&
           (origCmd?.op === 'sandbox.start' || origCmd?.op === 'sandbox.resume');
-        const updWhere = runGuarded
-          ? and(eq(sandboxes.id, u.sandboxId), eq(sandboxes.hostId, hostId))
-          : eq(sandboxes.id, u.sandboxId);
+        // Deleted-clobber guard: once deleted_at is stamped the row is a tombstone
+        // (DELETE sets deleted_at NOW, before the host's async completions land).
+        // A late NON-'deleted' completion — e.g. a 'stopped' from a stop cmd that
+        // raced the delete, or a straggling 'running' — must NOT resurrect it to a
+        // live, billable, startable state. This was a prod drift source: DELETE on a
+        // running box enqueued stop+delete; the stop completion arrived AFTER the
+        // delete and wrote state='stopped' onto the deleted_at-set row → a
+        // 'stopped'+deleted zombie that the auto-stop/reconciler then targeted.
+        // 'deleted' itself is always allowed (it's the terminal the tombstone wants).
+        const deletedClobberGuard = u.state !== 'deleted';
+        const conds = [eq(sandboxes.id, u.sandboxId)];
+        if (runGuarded) conds.push(eq(sandboxes.hostId, hostId));
+        if (deletedClobberGuard) conds.push(sql`${sandboxes.deletedAt} IS NULL`);
+        const updWhere = conds.length === 1 ? conds[0] : and(...conds);
         await tx.update(sandboxes).set(upd).where(updWhere);
         const [sbxRow] = await tx.select({ orgId: sandboxes.orgId }).from(sandboxes).where(eq(sandboxes.id, u.sandboxId)).limit(1);
         webhookSbxRow = sbxRow as any;

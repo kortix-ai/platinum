@@ -218,6 +218,16 @@ async function cycle(): Promise<void> {
   // forever. Drive from the terminal cmd. Verified case: kortix-class archive
   // pull > 60s → /start returns 500, row stuck 'unarchiving'.
   await reconcileStuckArchive();
+  // (f) Drifted-tombstone / archive-state guard. Converges two drift classes that
+  // a lost/raced host completion can mint (both observed on prod), so a drifted
+  // row can never be picked up by auto-stop / edge auto-resume with wrong bytes:
+  //   - deleted_at set + a live state  → 'deleted' (+ re-enqueue delete to purge
+  //     host disk). A stop completion that raced a DELETE wrote 'stopped' onto the
+  //     tombstone (now guarded at the write in hosts.ts too; this heals the backlog).
+  //   - archive_s3_key set + 'failed-start' → 'archived'. A prior unarchive→start
+  //     that failed leaves the box's only good copy in S3; 'archived' is what it
+  //     functionally is, and a later /start re-unarchives from S3 (see sandboxes.ts).
+  await reconcileDriftedTombstones();
 
   // 1.6) Seamless host drain. Cold-migrate STOPPED sandboxes off draining hosts
   // (no connected user → invisible; auto-resumes on the new host on next access).
@@ -922,6 +932,7 @@ async function cycle(): Promise<void> {
     UPDATE ${sandboxes}
        SET state = 'stopping'
      WHERE state = 'running'
+       AND deleted_at IS NULL
        AND auto_stop_minutes > 0
        -- Idle clock = the most recent of (last user activity, last start,
        -- creation). GREATEST not COALESCE: a sandbox resumed after being
@@ -946,6 +957,7 @@ async function cycle(): Promise<void> {
     UPDATE ${sandboxes}
        SET state = 'archiving'
      WHERE state = 'stopped'
+       AND deleted_at IS NULL
        AND auto_archive_days > 0
        AND COALESCE(stopped_at, created_at) < NOW() - (auto_archive_days || ' days')::INTERVAL
      RETURNING id, host_id
@@ -963,6 +975,7 @@ async function cycle(): Promise<void> {
     UPDATE ${sandboxes}
        SET deleted_at = NOW(), state = 'deleted'
      WHERE state = 'archived'
+       AND deleted_at IS NULL
        AND auto_delete_days > 0
        AND COALESCE(stopped_at, created_at) < NOW() - (auto_delete_days || ' days')::INTERVAL
      RETURNING id, host_id
@@ -1838,6 +1851,57 @@ async function reconcileStuckArchive(): Promise<void> {
   `) as any[];
   if (un.length || ar.length) {
     console.log(`[reconciler] reconciled stuck transitions: ${un.length} unarchiving, ${ar.length} archiving`);
+  }
+}
+
+// Converge drifted rows whose DB state contradicts a terminal marker. These are
+// minted by a lost or out-of-order host completion (a stop that raced a delete;
+// an unarchive→start that failed leaving the S3 key set). Without this, such a
+// row can be re-picked by auto-stop (a deleted box gets a spurious sandbox.stop →
+// 'no api.sock'/'not running' cmd_failed) or booted with the wrong local bytes
+// (an archived-only box does a plain start → 'read stop-meta: no such file').
+// Idempotent, cheap, and narrowly scoped to the two proven drift signatures.
+async function reconcileDriftedTombstones(): Promise<void> {
+  // deleted_at set but state is still a live/transitional one → finalize to
+  // 'deleted' and re-enqueue the host delete so on-disk homes are purged. Exclude
+  // in-flight transitions (stopping/starting/…) that a legitimate DELETE itself
+  // uses: DELETE stamps deleted_at + state='stopping' and the host's own delete
+  // completion converges it — only sweep rows that have SETTLED into a non-'deleted'
+  // terminal/live state while carrying deleted_at (the raced-completion zombie).
+  const del = await db.execute(sql`
+    UPDATE ${sandboxes} s
+       SET state = 'deleted', stopped_at = COALESCE(s.stopped_at, NOW())
+     WHERE s.deleted_at IS NOT NULL
+       AND s.state IN ('running', 'stopped', 'archived')
+       AND (s.host_id IS NULL OR EXISTS (
+             SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
+    RETURNING s.id, s.host_id
+  `) as any[];
+  for (const row of del) {
+    if (row.host_id) {
+      await enqueueHostCommand({
+        hostId: row.host_id, sandboxId: row.id, op: 'sandbox.delete',
+        payload: { sandboxId: row.id },
+      }).catch(() => {});
+    }
+    console.log(`[reconciler] drift: deleted_at set + live state → deleted (purge enqueued): ${row.id}`);
+  }
+  // archive_s3_key set + failed-start → 'archived'. The box's only recoverable
+  // copy is in S3 (the local unarchive→start failed with no usable stop-snap), so
+  // 'archived' is the truthful state; a later /start re-unarchives from S3. Never
+  // touch a row already deleted (handled above) — hence deleted_at IS NULL.
+  const arch = await db.execute(sql`
+    UPDATE ${sandboxes} s
+       SET state = 'archived'
+     WHERE s.archive_s3_key IS NOT NULL
+       AND s.state = 'failed-start'
+       AND s.deleted_at IS NULL
+       AND (s.host_id IS NULL OR EXISTS (
+             SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
+    RETURNING s.id
+  `) as any[];
+  if (arch.length) {
+    console.log(`[reconciler] drift: archive_s3_key + failed-start → archived (${arch.length} row(s))`);
   }
 }
 
