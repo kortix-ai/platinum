@@ -45,6 +45,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -66,10 +67,30 @@ import (
 // build resumes right after and finishes a few seconds later (it's async/background
 // — nothing user-facing waits on it). The watcher goroutine polls guestBooting at
 // 100ms so the freeze tracks the boot window tightly.
+//
+// PAUSED TIME MUST NOT COUNT AGAINST THE BUILD DEADLINE (2026-07-22). A build's
+// wall-clock budget is the CP's per-command visibility_timeout (1800s = 30 min,
+// hostCommandPolicy.ts) measured against picked_at. But SIGSTOP-paused seconds
+// tick that clock while the build makes ZERO progress — so a build paused enough
+// (even solo, boot after boot) blows the 30-min budget, the reconciler marks its
+// command 'failed' as a phantom "host-agent crash", and the build effectively dies
+// mid network-heavy step (apt/pip/chromium). Verified live: a ppwarm build was
+// killed ~30 min in during pip install purely because it kept getting frozen for
+// co-resident boots. The remedy: track each build's CUMULATIVE paused duration and
+// measure the build's own kill deadline on ACTIVE (unpaused) time, so freezing for
+// boots can never kill it. A real absolute wall-clock ceiling still bounds a
+// genuinely hung build. buildPause holds a pgroup's freeze state + a running total
+// of paused time; pausedSince marks the start of the current freeze.
 var (
 	buildPGMu sync.Mutex
-	buildPGs  = map[int]bool{} // pgid → currently SIGSTOPped
+	buildPGs  = map[int]*buildPause{}
 )
+
+type buildPause struct {
+	stopped     bool          // currently SIGSTOPped
+	pausedSince time.Time     // when the current freeze began (zero if running)
+	pausedTotal time.Duration // cumulative time spent SIGSTOPped
+}
 
 // registerBuildPG records a build's process-group id so the pause watcher can
 // freeze/thaw it. Called right after the build subprocess starts.
@@ -78,7 +99,7 @@ func registerBuildPG(pgid int) {
 		return
 	}
 	buildPGMu.Lock()
-	buildPGs[pgid] = false
+	buildPGs[pgid] = &buildPause{}
 	buildPGMu.Unlock()
 }
 
@@ -89,35 +110,78 @@ func unregisterBuildPG(pgid int) {
 		return
 	}
 	buildPGMu.Lock()
-	if buildPGs[pgid] {
+	if bp := buildPGs[pgid]; bp != nil && bp.stopped {
 		_ = syscall.Kill(-pgid, syscall.SIGCONT)
 	}
 	delete(buildPGs, pgid)
 	buildPGMu.Unlock()
 }
 
+// pausedSoFar returns a build pgroup's cumulative paused duration, INCLUDING the
+// currently-open freeze if it's paused right now. The deadline monitor extends the
+// build's active-time budget by exactly this, so freezing for boots never counts
+// against the build. Unknown pgid → 0 (build already unregistered/finished).
+func pausedSoFar(pgid int) time.Duration {
+	buildPGMu.Lock()
+	defer buildPGMu.Unlock()
+	bp := buildPGs[pgid]
+	if bp == nil {
+		return 0
+	}
+	total := bp.pausedTotal
+	if bp.stopped && !bp.pausedSince.IsZero() {
+		total += time.Since(bp.pausedSince)
+	}
+	return total
+}
+
 // runBuildPauseWatcher freezes every registered build process group while any
-// guest is booting and thaws them otherwise. One instance, started at boot.
+// guest is booting and thaws them otherwise, accumulating each pgroup's paused
+// duration so the deadline monitor can exclude it. One instance, started at boot.
 func runBuildPauseWatcher() {
 	for {
 		time.Sleep(100 * time.Millisecond)
 		booting := guestBooting()
+		now := time.Now()
 		buildPGMu.Lock()
-		for pgid, stopped := range buildPGs {
+		for pgid, bp := range buildPGs {
 			switch {
-			case booting && !stopped:
+			case booting && !bp.stopped:
 				if syscall.Kill(-pgid, syscall.SIGSTOP) == nil {
-					buildPGs[pgid] = true
+					bp.stopped = true
+					bp.pausedSince = now
 				}
-			case !booting && stopped:
+			case !booting && bp.stopped:
 				if syscall.Kill(-pgid, syscall.SIGCONT) == nil {
-					buildPGs[pgid] = false
+					bp.stopped = false
+					if !bp.pausedSince.IsZero() {
+						bp.pausedTotal += now.Sub(bp.pausedSince)
+						bp.pausedSince = time.Time{}
+					}
 				}
 			}
 		}
 		buildPGMu.Unlock()
 	}
 }
+
+// Build deadline ceilings (host-side, self-enforced — NOT env knobs).
+//
+//	buildActiveCeiling — a build is killed when its ACTIVE (unpaused) runtime
+//	  exceeds this. Paused-for-boot seconds are added back before the check, so a
+//	  build that's only slow because it kept getting frozen for boots is NEVER
+//	  killed for it. 45 min of genuine build progress is far past any real
+//	  apt/pip/podman/mkfs step; a build still running that long of ACTIVE work is
+//	  hung (a wedged network fetch, a runaway RUN) and should die so its command
+//	  goes 'failed' → the CP marks the template failed via /commands/complete.
+//	buildWallCeiling — absolute wall-clock backstop regardless of pause
+//	  accounting, so a pathologically boot-storm-paused build can't linger on the
+//	  host literally forever holding a build slot. Generous headroom over the
+//	  active ceiling.
+const (
+	buildActiveCeiling = 45 * time.Minute
+	buildWallCeiling   = 90 * time.Minute
+)
 
 // buildGate bounds how many template builds run concurrently on this host. Builds
 // are the disk-I/O-heaviest thing the host does (mkfs.ext4 -d writes the entire
@@ -290,6 +354,16 @@ func lowPrioBuildCommand(argv ...string) *exec.Cmd {
 // runLowPrioBuild runs a build command to completion, registering its process
 // group with the pause watcher for the duration so it's frozen while any guest
 // is booting. Returns combined stdout+stderr, like cmd.CombinedOutput().
+//
+// A deadline monitor enforces the build's own kill ceiling on ACTIVE (unpaused)
+// time: paused-for-boot seconds are added back before the check, so a build that's
+// slow only because it kept getting frozen for boots is NEVER killed for it. This
+// is what stops the 2026-07-22 failure where a build was killed ~30 min in during
+// pip install purely because it had been paused past the CP's visibility timeout.
+// A hung build (active runtime > ceiling, or absolute wall-clock past the backstop)
+// IS killed — SIGKILL the whole pgroup — and the returned error propagates up so
+// the command completes 'failed' → /commands/complete marks the template failed
+// (the CP wedge-reaper is a backstop, not the primary path).
 func runLowPrioBuild(cmd *exec.Cmd) ([]byte, error) {
 	var buf syncBuffer
 	cmd.Stdout = &buf
@@ -301,9 +375,51 @@ func runLowPrioBuild(cmd *exec.Cmd) ([]byte, error) {
 	pgid := cmd.Process.Pid
 	registerBuildPG(pgid)
 	defer unregisterBuildPG(pgid)
+
+	start := time.Now()
+	done := make(chan struct{})
+	var killed atomicBool
+	// Deadline monitor: poll active runtime = wall − pausedSoFar and kill the
+	// whole process group if it blows the active ceiling (or the absolute wall
+	// backstop). Excluding pausedSoFar is the load-bearing bit — freezing for
+	// boots extends the effective deadline by exactly the frozen duration.
+	go func() {
+		t := time.NewTicker(5 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case now := <-t.C:
+				wall := now.Sub(start)
+				active := wall - pausedSoFar(pgid)
+				if active > buildActiveCeiling || wall > buildWallCeiling {
+					killed.set()
+					// Kill the WHOLE tree (podman → buildah → tar/mkfs), including
+					// scopes that escaped into system.slice — signals follow process
+					// ancestry. SIGCONT first so a frozen tree can actually die.
+					_ = syscall.Kill(-pgid, syscall.SIGCONT)
+					_ = syscall.Kill(-pgid, syscall.SIGKILL)
+					return
+				}
+			}
+		}
+	}()
 	err := cmd.Wait()
+	close(done)
+	if killed.get() {
+		active := time.Since(start) - pausedSoFar(pgid)
+		return buf.Bytes(), fmt.Errorf("build killed: exceeded active-time ceiling %s (active≈%s, wall=%s, paused excluded) — treated as hung; %w",
+			buildActiveCeiling.Round(time.Minute), active.Round(time.Second), time.Since(start).Round(time.Second), err)
+	}
 	return buf.Bytes(), err
 }
+
+// atomicBool is a tiny lock-free flag for the deadline monitor ↔ waiter handoff.
+type atomicBool struct{ v int32 }
+
+func (b *atomicBool) set()      { atomic.StoreInt32(&b.v, 1) }
+func (b *atomicBool) get() bool { return atomic.LoadInt32(&b.v) == 1 }
 
 // syncBuffer is a tiny mutex-guarded bytes.Buffer so the shared Stdout/Stderr
 // writer is safe when the exec package writes from its copy goroutines.
