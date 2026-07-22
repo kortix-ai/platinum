@@ -75,6 +75,29 @@ const POLICIES: Record<string, OpPolicy> = {
   'sandbox.unexpose':             { visibilityTimeoutS: 60,  maxAttempts: 1 },
   'sandbox.ssh-keys':             { visibilityTimeoutS: 60,  maxAttempts: 2 },
 
+  // ── template builds (user is NOT waiting; the HOST is the authority) ─
+  // A build's wall-clock on the host can legitimately run long: heavy apt/pip/
+  // npm/chromium steps, a big mkfs.ext4 -d, AND — critically — SIGSTOP pauses
+  // while co-resident guests boot (pauseBuildsForBoot, buildio.go), which freeze
+  // the build with zero progress. The host self-enforces the real deadline on
+  // ACTIVE (unpaused) time (buildActiveCeiling 45 min / buildWallCeiling 90 min)
+  // and reports the outcome through /commands/complete, which is what flips the
+  // template row ready/failed. So the CP visibility timeout MUST sit ABOVE the
+  // host's wall ceiling — otherwise the reconciler's stuck-in_progress reaper
+  // (reconciler.ts §3.1) marks the command 'failed' while the build is still
+  // legitimately running (paused for boots), the host's later completion is
+  // dropped as a duplicate, and the template wedges 'building' forever — exactly
+  // the 2026-07-22 incident (host_command 'failed' at ~30 min while the row
+  // stayed 'building' 8.5 h). 6000 s = 100 min clears buildWallCeiling (90 min)
+  // with headroom. maxAttempts=1: a build failure is reported explicitly; a
+  // silent re-enqueue would race a same-name rebuild against the still-running
+  // one's rootfs write. The wedge-reaper (reconciler §3.15) is the final backstop.
+  'template.build_from_image':    { visibilityTimeoutS: 6000, maxAttempts: 1 },
+  'template.build_from_spec':     { visibilityTimeoutS: 6000, maxAttempts: 1 },
+  'template.build_from_context':  { visibilityTimeoutS: 6000, maxAttempts: 1 },
+  'template.build_from_git':      { visibilityTimeoutS: 6000, maxAttempts: 1 },
+  'template.patch':               { visibilityTimeoutS: 1800, maxAttempts: 1 },
+
   // ── admin storage-purge ─────────────────────────────────────────
   // template.evict is a fast RemoveAll (targeted rootfs dir); retry a couple
   // times since it's idempotent and disk-reclaim is the whole point. cas.gc
