@@ -89,11 +89,16 @@ test('#2 reconciler converges both drift signatures', () => {
     'a reconcileDriftedTombstones sweep must exist').toBe(true);
   const i = RECON.indexOf('async function reconcileDriftedTombstones');
   expect(i, 'reconcileDriftedTombstones definition must exist').toBeGreaterThan(-1);
-  const seg = RECON.slice(i, i + 2200);
-  // deleted_at set + live state → deleted (+ re-enqueue delete to purge disk).
-  expect(/deleted_at IS NOT NULL[\s\S]*state IN \('running', 'stopped', 'archived'\)[\s\S]*state = 'deleted'/.test(seg)
-      || /SET state = 'deleted'[\s\S]*deleted_at IS NOT NULL/.test(seg),
-    'converges deleted_at + live state → deleted').toBe(true);
+  const seg = RECON.slice(i, i + 3200);
+  // deleted_at set + ANY non-'deleted' state → deleted. Must cover stranded
+  // transitional states too (e.g. a deleted box stuck 'archiving'), so the rule
+  // is state<>'deleted', not a fixed live-state list.
+  expect(/SET state = 'deleted'[\s\S]*deleted_at IS NOT NULL[\s\S]*state <> 'deleted'/.test(seg),
+    "converges deleted_at + any non-'deleted' state → deleted").toBe(true);
+  // Must not race a legitimate in-flight DELETE: skip only when a pending/
+  // in_progress sandbox.delete exists (not any op).
+  expect(/NOT EXISTS[\s\S]*op = 'sandbox\.delete'[\s\S]*status IN \('pending', 'in_progress'\)/.test(seg),
+    'race-guard keys on a pending/in_progress sandbox.delete only').toBe(true);
   expect(seg.includes("op: 'sandbox.delete'"), 're-enqueues host delete to purge on-disk homes').toBe(true);
   // archive_s3_key set + failed-start → archived.
   expect(/archive_s3_key IS NOT NULL[\s\S]*state = 'failed-start'[\s\S]*SET state = 'archived'/.test(seg)

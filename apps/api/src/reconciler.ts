@@ -1863,16 +1863,30 @@ async function reconcileStuckArchive(): Promise<void> {
 // Idempotent, cheap, and narrowly scoped to the two proven drift signatures.
 async function reconcileDriftedTombstones(): Promise<void> {
   // deleted_at set but state is still a live/transitional one → finalize to
-  // 'deleted' and re-enqueue the host delete so on-disk homes are purged. Exclude
-  // in-flight transitions (stopping/starting/…) that a legitimate DELETE itself
-  // uses: DELETE stamps deleted_at + state='stopping' and the host's own delete
-  // completion converges it — only sweep rows that have SETTLED into a non-'deleted'
-  // terminal/live state while carrying deleted_at (the raced-completion zombie).
+  // 'deleted' and re-enqueue the host delete so on-disk homes are purged. A
+  // deleted tombstone should NEVER sit in any non-'deleted' state, so we sweep
+  // EVERY such state (live 'running'/'stopped'/'archived' AND stranded
+  // transitional 'stopping'/'starting'/'archiving'/'unarchiving' — the last is
+  // the class reconcileStuckArchive can't fix because it guards deleted_at IS
+  // NULL, e.g. a deleted box whose disk-pressure archive failed 'Cannot stat: no
+  // such file' and stuck it in 'archiving' forever). The only guard we need is to
+  // not race a legitimate in-flight DELETE (which stamps deleted_at + 'stopping'
+  // and enqueues sandbox.delete): skip rows that still have a PENDING/IN_PROGRESS
+  // host command, so the host's own completion gets first crack; we only converge
+  // once the in-flight DELETE has gone terminal. We key ONLY on a pending/
+  // in_progress sandbox.delete (the op a real DELETE enqueues); any OTHER
+  // in-flight op on a deleted row is moot (the box is gone) and must not block
+  // convergence — a stuck 'archiving' whose archive cmd never finalized would
+  // otherwise strand the tombstone forever.
   const del = await db.execute(sql`
     UPDATE ${sandboxes} s
        SET state = 'deleted', stopped_at = COALESCE(s.stopped_at, NOW())
      WHERE s.deleted_at IS NOT NULL
-       AND s.state IN ('running', 'stopped', 'archived')
+       AND s.state <> 'deleted'
+       AND NOT EXISTS (
+             SELECT 1 FROM ${hostCommands} hc
+              WHERE hc.sandbox_id = s.id AND hc.op = 'sandbox.delete'
+                AND hc.status IN ('pending', 'in_progress'))
        AND (s.host_id IS NULL OR EXISTS (
              SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
     RETURNING s.id, s.host_id
