@@ -2003,7 +2003,23 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
        RETURNING id`);
     if (!(claimed as any[]).length) return c.json({ error: 'start already in progress', code: 'in_progress' }, 409);
 
-    // If archived, queue an unarchive first; chain start after.
+    // If the sandbox's bytes live in S3 and no live LOCAL snapshot is trustworthy,
+    // queue an unarchive first; chain start after.
+    //
+    // KEY on archive_s3_key, NOT state==='archived'. archive_s3_key is set by the
+    // archive flow and NEVER cleared (the S3 tarball is kept for re-resume / GC),
+    // so a sandbox that was archived → unarchived → started → later fell into a
+    // drifted state STILL carries the key. The specific drift that bit prod: an
+    // archived /start unarchives, the chained start fails ('read stop-meta: no such
+    // file'), the row lands in 'failed-start' with archive_s3_key still set and NO
+    // usable local snap — then a retried /start (retryable failed-start) skipped this
+    // branch (state !== 'archived') and did a plain local-snap start → 'no stop-meta'
+    // forever. Gate on the two states where the local snap can't be trusted:
+    //   - 'archived'     : archive tore down the local jaildir; bytes only in S3.
+    //   - 'failed-start' : a prior unarchive/start left no usable local stop-snap.
+    // A 'stopped' box with archive_s3_key set was unarchived-then-cleanly-stopped
+    // (fresh local stop-snap on the original host) → do a normal local start.
+    //
     // Host selection: PREFER the original host. Cross-host unarchive via S3
     // is tempting but unsafe across heterogeneous CPUs — CH's snapshot
     // captures CPUID flags, and restoring on a host with a different
@@ -2011,7 +2027,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // vivo (h1 ≠ h2 microarch → unarchive→start = failed-start). Fall back
     // to the scheduler ONLY if the original host is gone/unhealthy AND
     // there's an S3 key (otherwise the .tar.zst is host-local).
-    if (sbx.state === 'archived') {
+    const needsUnarchive = !!sbx.archiveS3Key
+      && (sbx.state === 'archived' || sbx.state === 'failed-start');
+    if (needsUnarchive) {
       let targetHostId = sbx.hostId!;
       if (sbx.archiveS3Key && sbx.hostId) {
         const [origHost] = await db.select().from(hosts).where(eq(hosts.id, sbx.hostId)).limit(1);
@@ -2066,11 +2084,24 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
     await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, id));
+    // Carry snap_refs (CAS chunk manifests) so the host can fetch the rootfs +
+    // memory snapshot from S3 when the local stop-snap dir is missing (host
+    // restart lost the jaildir, a cleanup reaped it, or a cross-host land). Same
+    // self-heal /resume already had; /start was the odd one out and hit
+    // "read stop-meta: ENOENT" → failed-start whenever the local files were gone.
+    const startSnapRefs = (fresh!.snapRefsRootfsKey && fresh!.snapRefsMemKey) ? {
+      rootfsManifestKey: fresh!.snapRefsRootfsKey,
+      rootfsSizeBytes:   fresh!.snapRefsRootfsSize ?? 0,
+      memManifestKey:    fresh!.snapRefsMemKey,
+      memSizeBytes:      fresh!.snapRefsMemSize ?? 0,
+      sidecarS3Key:      fresh!.snapRefsSidecarKey ?? '',
+      s3Bucket:          fresh!.snapRefsBucket ?? '',
+    } : null;
     await enqueueHostCommand({
       hostId: fresh!.hostId!,
       sandboxId: id,
       op: 'sandbox.start',
-      payload: { sandboxId: id },
+      payload: { sandboxId: id, ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}) },
     });
     await audit(auth, 'sandbox.start', id, c);
     const finalState = await maybeWait(c, id, 'starting');
