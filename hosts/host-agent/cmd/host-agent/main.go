@@ -728,6 +728,15 @@ func main() {
 			sweepOrphanTaps()
 		}
 	}()
+	// 1.75. Runtime capability watcher. The self-test proves every boot-critical
+	// capability (kvm + tun/TAP + CH/virtiofsd/invm-agent/kernel + data root) at
+	// register-time and heals it; this keeps re-proving + healing them on a
+	// RUNNING host every 30s so a mid-flight rmmod / deleted /dev node / kernel
+	// swap (the node-2 .119 failure mode was a RUNTIME loss of /dev/net/tun)
+	// self-heals — and if it can't, self-quarantines the host out of scheduling
+	// within ~30s instead of failing every user session, auto-returning to ready
+	// once healed. See capabilities.go.
+	go func() { defer guard("capabilityWatcher"); capabilityWatcher(ctx) }()
 	// 1.8. Evict materialized template rootfs.ext4 files whose template
 	// hasn't been touched in PT_TEMPLATE_EVICT_AFTER_HOURS (default 72).
 	// Reclaims 256 MB - 8 GB per cold template; chunks stay local so the
@@ -868,58 +877,38 @@ func main() {
 // stuck in 'provisioning' (broken binary, missing kvm, unwritable disk).
 // First-real-spawn validates the rest of the path.
 func runSelfTestAndMarkReady() error {
-	// 1. /dev/kvm — required for cloud-hypervisor to start any VM.
-	if _, err := os.Stat("/dev/kvm"); err != nil {
-		return fmt.Errorf("/dev/kvm not present: %w (install on bare metal with VT-x/AMD-V enabled)", err)
+	// Runtime-critical capabilities (device nodes + kernel modules + core
+	// binaries every sandbox boot depends on, ALL of which can vanish at
+	// runtime): /dev/kvm, /dev/net/tun + a real TAP create, data root writable,
+	// cloud-hypervisor, virtiofsd, invm-agent, guest vmlinux. This is the SINGLE
+	// capability authority — it heals what's healable (modprobe + mknod) before
+	// judging, and the SAME function runs on a 30s runtime ticker (capabilityWatcher)
+	// so a host that loses TAP/kvm mid-flight self-quarantines instead of failing
+	// every session. The old inline checks here SKIPPED the network path ("first-
+	// real-spawn validates the rest") — the exact blind spot that let the TAP-less
+	// node-2 (.119) keep serving traffic. See capabilities.go.
+	if err := verifyRuntimeCapabilities(); err != nil {
+		return err
 	}
-	// 2. Data root writeable — rootfs reflinks land here.
-	if err := os.MkdirAll(dataRoot, 0755); err != nil {
-		return fmt.Errorf("data root %s not writable: %w", dataRoot, err)
-	}
-	probe := filepath.Join(dataRoot, ".self-test-write")
-	if err := os.WriteFile(probe, []byte("ok"), 0644); err != nil {
-		return fmt.Errorf("can't write to %s: %w", dataRoot, err)
-	}
-	_ = os.Remove(probe)
-	// 3. cloud-hypervisor binary present + can print its version. This
-	// catches a broken install (e.g. infra/ch/install.sh failed silently)
-	// before the scheduler hands us a real spawn that would fail-start.
-	if out, err := exec.Command("cloud-hypervisor", "--version").CombinedOutput(); err != nil {
-		return fmt.Errorf("cloud-hypervisor not runnable: %w (output: %s)", err, strings.TrimSpace(string(out)))
-	}
-	// 4. virtiofsd present — without it the per-sandbox share fails.
-	// Path varies by distro; check both /usr/libexec (Ubuntu 24.04 default)
-	// and the legacy /usr/lib/virtiofsd location.
-	if _, err1 := os.Stat("/usr/libexec/virtiofsd"); err1 != nil {
-		if _, err2 := os.Stat("/usr/lib/virtiofsd"); err2 != nil {
-			return fmt.Errorf("virtiofsd missing: not at /usr/libexec/virtiofsd or /usr/lib/virtiofsd (sandbox /mnt/pt-share won't mount)")
-		}
-	}
-	// 5. invm-agent present at the path host-agent stages from. It's
-	// shipped in the install bundle to /var/platinum/data/builds/invm-agent.
+	// invm-agent must be statically linked. A glibc-dynamic binary fails at exec
+	// time inside the alpine/musl rootfs with "not found" (no /lib64/ld-linux-
+	// x86-64.so.2), pt-init panics as PID 1, the kernel panics. From outside this
+	// looks identical to the 15-s vsock timeout. This is a build property of the
+	// staged binary (not a runtime-droppable device), so it stays a startup-only
+	// check here, next to verifyRuntimeCapabilities' invm-agent presence check.
 	invm := filepath.Join(dataRoot, "builds", "invm-agent")
-	if _, err := os.Stat(invm); err != nil {
-		return fmt.Errorf("invm-agent missing at %s: %w (the in-VM init is needed to bring up the guest)", invm, err)
-	}
-	// 5a. invm-agent must be statically linked. A glibc-dynamic binary
-	// fails at exec time inside the alpine/musl rootfs with "not found"
-	// (no /lib64/ld-linux-x86-64.so.2), pt-init panics as PID 1, the
-	// kernel panics. From outside this looks identical to the 15-s vsock
-	// timeout. Catch at self-test instead of every first-spawn.
 	if out, err := exec.Command("file", invm).CombinedOutput(); err == nil &&
 		strings.Contains(string(out), "dynamically linked") {
 		return fmt.Errorf("invm-agent at %s is dynamically linked — must be CGO_ENABLED=0 static build", invm)
 	}
-	// 6. Guest kernel image present. The host-agent's startVM pre-flights
-	// this too, but doing the check here surfaces it at register-time so
-	// the operator sees the misconfig in the dashboard instead of every
-	// first user spawn landing in 'failed-start'. Path is fixed by the
-	// templates table — every template row that resolveImageSpecToTemplate
-	// inserts hard-codes /var/platinum/data/templates/_kernel/vmlinux.
-	kernelPath := filepath.Join(dataRoot, "templates", "_kernel", "vmlinux")
-	if fi, err := os.Stat(kernelPath); err != nil || fi.Size() < 1024*1024 {
-		return fmt.Errorf("guest kernel %s missing or implausibly small: run `bash /opt/platinum/infra/scripts/get-vmlinux.sh %s` to fetch it", kernelPath, kernelPath)
-	}
+	// (guest kernel vmlinux presence is verified inside verifyRuntimeCapabilities
+	// above — every spawn boots it, so it belongs in the runtime authority.)
+	//
+	// The remaining checks are BUILD-path prerequisites (they cause template
+	// BUILD failures, not per-spawn boot failures) so they stay startup-only —
+	// re-probing podman/apt on a 30s ticker would be wasteful and none of them
+	// vanish the way a device node does.
+	//
 	// 7. Template builder script reachable. host-agent's buildTemplateFromImage
 	// stats /opt/platinum/infra/scripts/template-from-docker.sh (and a couple
 	// of fallbacks). Without it every inline-image spawn fails to produce a
@@ -995,7 +984,7 @@ func runSelfTestAndMarkReady() error {
 	if err := postJSON("/internal/hosts/"+hostID+"/state", body, &resp); err != nil {
 		return fmt.Errorf("POST /state ready: %w", err)
 	}
-	log.Printf("[host-agent] self-test passed (kvm + data + cloud-hypervisor + virtiofsd + invm-agent + kernel + builder + podman + zstd + host modules) → state=ready")
+	log.Printf("[host-agent] self-test passed (kvm + tap + data + cloud-hypervisor + virtiofsd + invm-agent + kernel + builder + podman + zstd + host modules) → state=ready")
 	return nil
 }
 
