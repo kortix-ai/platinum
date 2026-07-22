@@ -600,6 +600,75 @@ async function cycle(): Promise<void> {
   // (sandbox-state ⇆ cmd-status reconciliation lives in cycle's §1 — see
   // reconcileProvisioningRows / reconcileSnapshotBuilderRows below.)
 
+  // 3.15) WEDGE GUARD: terminalize templates stuck in state='building' whose
+  // build is no longer live. The template-state transition (building → ready/
+  // failed) lives ONLY in the /commands/complete handler (hosts.ts). When a
+  // template.build_* command goes terminal WITHOUT that handler running — the
+  // stuck-in_progress reaper above (3.1) marks the host_command 'failed' on
+  // visibility-timeout, or a duplicate/late completion is dropped as a no-op —
+  // NOTHING flips the templates row. It polls 'building' forever: verified live
+  // 2026-07-22, host_commands 'failed' at 04:42 while templates.state stayed
+  // 'building' 8.5 h later, so Kortix polled a ppwarm build that would never
+  // resolve and the session never got a sandbox.
+  //
+  // Fire causally, not purely on time: a template is wedged iff it has been
+  // building past a grace floor AND has NO live (pending/in_progress) build
+  // command referencing it. The grace (45 min) sits above the build op's
+  // visibility_timeout (1800s = 30 min default, hostCommandPolicy.ts) so the
+  // command has always had its chance to go terminal + the 3.1 reaper to fire
+  // first — this is the BACKSTOP, the primary path is the host reporting the
+  // failure through /commands/complete. created_at is the build-start clock:
+  // the row is inserted state='building' at enqueue and leaves 'building' the
+  // instant it reaches ready/failed, so a stale created_at can never re-fire.
+  // Scoped UPDATE + host_event mirrors the other reaper steps; ne(deprecated)
+  // guards a mid-build DELETE. build_logs preserves any partial logs.
+  const wedgedTpls = await db.execute(sql`
+    UPDATE templates t
+       SET state = 'failed',
+           build_logs = COALESCE(NULLIF(t.build_logs, ''), '')
+             || E'\n[reconcile] build wedged in state=building > 45 min with no live build command — terminalized to failed so callers stop polling forever (see host_commands for the underlying failure).'
+     WHERE t.state = 'building'
+       AND t.created_at < NOW() - INTERVAL '45 minutes'
+       -- Region scope: only reap templates whose build host is on THIS CP's
+       -- hosts (or that were already un-pinned). A foreign-region CP must not
+       -- terminalize another region's in-flight build. Single-region → no-op.
+       AND (t.host_id IS NULL OR EXISTS (
+             SELECT 1 FROM ${hosts} rh WHERE rh.id = t.host_id AND ${regionScope(sql`rh.region`)}))
+       -- No live build command => the build is provably not running anymore.
+       AND NOT EXISTS (
+         SELECT 1 FROM ${hostCommands} hc
+          WHERE hc.op LIKE 'template.build_%'
+            AND hc.payload->>'templateId' = t.id
+            AND hc.status IN ('pending', 'in_progress')
+       )
+    RETURNING t.id, t.host_id, t.org_id, t.name
+  `);
+  if ((wedgedTpls as any[]).length) {
+    const { recordHostEvent } = await import('./hostEvents');
+    for (const r of (wedgedTpls as any[])) {
+      console.warn(`[reconciler] template ${r.id} (${r.name}) wedged in 'building' > 45 min with no live build cmd → failed`);
+      if (r.host_id) {
+        recordHostEvent({
+          hostId: r.host_id,
+          kind: 'template_build_wedged',
+          severity: 'error',
+          message: `template ${r.name} stuck 'building' > 45 min with no live build command — terminalized to failed`,
+          context: { templateId: r.id, orgId: r.org_id, name: r.name },
+          dedupeWithinMinutes: 60,
+        });
+      }
+      // Notify the owning org (parity with the /commands/complete build result)
+      // so an SDK subscribed to template lifecycle sees the failure and retries/
+      // falls back instead of polling a build that will never resolve.
+      try {
+        const { fireWebhook } = await import('./webhookEmitter');
+        if (r.org_id) fireWebhook(r.org_id, 'template.state_updated', {
+          template_id: r.id, state: 'failed', reason: 'build_wedged',
+        });
+      } catch {}
+    }
+  }
+
   // 3.2) Reap orphan host_commands: sandbox row got hard-deleted (legacy
   // data path). The DB integrity migration scrubbed existing ones; this
   // catches future drift so the count stays at 0 instead of growing.

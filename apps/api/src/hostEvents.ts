@@ -44,7 +44,8 @@ export type HostEventKind =
   | 'boot_health_cordon'      // host auto-CORDONED: cold-boot failures spanned N distinct templates (reversible, self-heals, no migration)
   | 'slow_boot_cordon'        // host auto-cordoned: ≥2 sandboxes stuck starting/provisioning (no internal_ip) past the deadline → can't boot guests
   | 'disk_pressure_cordon'    // host auto-cordoned: disk usedPct crossed the hard-floor (default 90%) → refuse new placement
-  | 'host_uncordoned';        // cordoned host recovered (no stuck boots + disk back under the low-water mark) → returns to scheduling
+  | 'host_uncordoned'         // cordoned host recovered (no stuck boots + disk back under the low-water mark) → returns to scheduling
+  | 'template_build_wedged';  // reconciler terminalized a template stuck in state='building' whose build cmd is no longer live → state='failed'
 
 export type HostEventSeverity = 'info' | 'warn' | 'error';
 
