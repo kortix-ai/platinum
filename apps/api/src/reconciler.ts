@@ -925,33 +925,14 @@ async function cycle(): Promise<void> {
 
   // 3.5) Auto-lifecycle enforcement.
   //   auto_stop_minutes:   running, no activity for N min  →  queue sandbox.stop
+  //   idle hard cap (7d):  running, no activity for 7 days →  queue sandbox.stop
   //   auto_archive_days:   stopped for N days              →  queue sandbox.archive
   //   auto_delete_days:    archived for N days             →  set deleted_at
-  // 0 disables a given step.
-  const stopRows = await db.execute(sql`
-    UPDATE ${sandboxes}
-       SET state = 'stopping'
-     WHERE state = 'running'
-       AND deleted_at IS NULL
-       AND auto_stop_minutes > 0
-       -- Idle clock = the most recent of (last user activity, last start,
-       -- creation). GREATEST not COALESCE: a sandbox resumed after being
-       -- stopped for days has a stale last_activity_at, and COALESCE picked
-       -- it — so the instant the resume reached 'running' this rule fired and
-       -- auto-stopped it again (~10s death-on-resume). started_at is bumped on
-       -- every start/resume, so GREATEST resets the idle window on resume.
-       AND GREATEST(last_activity_at, started_at, created_at) < NOW() - (auto_stop_minutes || ' minutes')::INTERVAL
-       AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
-     RETURNING id, host_id
-  `);
-  for (const row of (stopRows as any[])) {
-    if (!row.host_id) continue;
-    await enqueueHostCommand({
-      hostId: row.host_id, sandboxId: row.id, op: 'sandbox.stop',
-      payload: { sandboxId: row.id },
-    });
-    console.log(`[reconciler] auto-stop: ${row.id}`);
-  }
+  // 0 disables a given step. Auto-stop + hard-cap live in enforceIdleStop()
+  // (extracted so the exact idle-clock predicates are fence-testable — this is
+  // where a subtle started_at/last_activity_at COALESCE nuance let idle boxes
+  // run for weeks; see the function).
+  await enforceIdleStop();
 
   const archRows = await db.execute(sql`
     UPDATE ${sandboxes}
@@ -1544,6 +1525,126 @@ export async function reapNegativeBalances(flags: ReapFlags = liveReapFlags()): 
       actorType: 'system', status: 'ok',
       metadata: { grace_minutes: graceMin },
     });
+  }
+}
+
+// Hard cap for the idle safety net. A *running* box that has gone this long with
+// zero user activity is stopped REGARDLESS of auto_stop_minutes — the never-
+// pile-up backstop for auto_stop=0/NULL boxes. 7 days: the same horizon as the
+// default auto_archive (a *stopped* box archives after 7d), and a running box
+// costs strictly more (live RAM + a host slot), so a full idle week is already
+// generous — no legitimate interactive workload goes 7 days with no traffic at
+// all. Exported so a test can pin it; NOT an env knob (no operator asked to tune
+// it, and a too-low value would stop live work).
+export const IDLE_HARD_CAP_DAYS = 7;
+
+// Auto-stop + hard-idle cap. Extracted from cycle() so the exact idle-clock
+// predicates are directly fence-testable — this pair is where a subtle
+// started_at / last_activity_at interaction (see below) let idle boxes run for
+// weeks. Both steps enqueue sandbox.stop on the owning host.
+export async function enforceIdleStop(): Promise<void> {
+  // ── Auto-stop: running, no user activity for auto_stop_minutes → stop. ──
+  //
+  // Idle clock, TWO independent conditions (BOTH must hold):
+  //
+  //   1. GENUINELY IDLE: GREATEST(last_activity_at, created_at) is older than
+  //      the window. This is *user* idleness only — deliberately NOT started_at.
+  //      Putting started_at inside the GREATEST (the old code did) was the
+  //      run-forever BUG: started_at is bumped on EVERY transition to 'running',
+  //      including a NON-user resume — an auto-resume-on-preview probe, a live-
+  //      migration, a CP-restart re-start. A box idle for days that got migrated
+  //      or probed had its started_at reset to ~now, GREATEST then picked
+  //      started_at, and the box looked "active" → auto-stop never fired even
+  //      with auto_stop_minutes set. Prod proof: sbx_01KXH8R0 ran for days at
+  //      auto_stop=60 with last_activity_at 93h ago while started_at was 1h ago
+  //      (a migration bumped it). So started_at is dropped from the idle measure.
+  //
+  //   2. PAST THE FRESH-RESUME GRACE: started_at is ALSO older than one window.
+  //      This is the death-on-resume protection that condition (1) used to
+  //      (wrongly) fold into GREATEST: a box a user just started after it was
+  //      stopped for days has a stale last_activity_at, so condition (1) is true
+  //      the instant it reaches 'running' — without a grace it would re-stop
+  //      immediately (~10s death-on-resume). The grace gives every fresh start a
+  //      full auto_stop_minutes window to pick up traffic (which bumps
+  //      last_activity_at) first. Crucially it is BOUNDED by started_at, so a
+  //      repeatedly-resumed-but-idle box stops one window after its LAST resume
+  //      instead of running forever. COALESCE(started_at, created_at) covers
+  //      legacy rows that never recorded a started_at.
+  const stopRows = await db.execute(sql`
+    UPDATE ${sandboxes}
+       SET state = 'stopping'
+     WHERE state = 'running'
+       AND deleted_at IS NULL
+       AND auto_stop_minutes > 0
+       AND GREATEST(last_activity_at, created_at) < NOW() - (auto_stop_minutes || ' minutes')::INTERVAL
+       AND COALESCE(started_at, created_at) < NOW() - (auto_stop_minutes || ' minutes')::INTERVAL
+       AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
+       AND ${regionScope(sql`region`)}
+     RETURNING id, host_id
+  `);
+  for (const row of (stopRows as any[])) {
+    if (!row.host_id) continue;
+    await enqueueHostCommand({
+      hostId: row.host_id, sandboxId: row.id, op: 'sandbox.stop',
+      payload: { sandboxId: row.id },
+    });
+    console.log(`[reconciler] auto-stop: ${row.id}`);
+  }
+
+  // ── Hard-idle safety cap — the never-pile-up backstop. ──
+  //
+  // Auto-stop above only fires when auto_stop_minutes > 0. A box with
+  // auto_stop_minutes = 0 / NULL (auto-stop disabled) would otherwise run idle
+  // FOREVER, holding RAM + host disk and never offloading. Prod found boxes idle
+  // 40h–217h that never stopped for exactly this reason. This step force-stops
+  // ANY running box idle past IDLE_HARD_CAP_DAYS REGARDLESS of auto_stop_minutes,
+  // so an idle-disabled box can never silently run for weeks again. A stopped box
+  // then follows the normal archive → delete lifecycle.
+  //
+  // Idle clock here KEEPS started_at in the GREATEST (unlike auto-stop). At a
+  // 7-day horizon a fresh resume is a non-issue — a box that resumed within the
+  // last week is not remotely a weeks-idle pileup — and keeping started_at makes
+  // the cap conservative: it never stops a box that ran *at all* in the last 7
+  // days, only genuinely abandoned ones.
+  //
+  // Exclusions (must NEVER be force-stopped):
+  //   • metadata.persistent = 'true' — the documented opt-out escape hatch. A
+  //     long-lived box (an app VM, the 24/7 self-verifying canary pair, a user's
+  //     intentionally-pinned box) sets this and is exempt forever. There is no
+  //     separate "persistent" column (migration 0019 removed the type shorthand)
+  //     — auto_stop_minutes=0 alone can't tell an intentionally-persistent box
+  //     from a user who just forgot a timeout, so this flag is the explicit,
+  //     intended signal. App rollout stamps it automatically.
+  //   • metadata.pool = 'true' — warm-pool seeds (excluded everywhere else).
+  const hardCapRows = await db.execute(sql`
+    UPDATE ${sandboxes}
+       SET state = 'stopping'
+     WHERE state = 'running'
+       AND deleted_at IS NULL
+       AND GREATEST(last_activity_at, started_at, created_at) < NOW() - (${IDLE_HARD_CAP_DAYS} || ' days')::INTERVAL
+       AND (metadata->>'persistent')::text IS DISTINCT FROM 'true'
+       AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
+       AND ${regionScope(sql`region`)}
+     RETURNING id, host_id, auto_stop_minutes
+  `);
+  if ((hardCapRows as any[]).length > 0) {
+    const { recordHostEvent } = await import('./hostEvents');
+    for (const row of (hardCapRows as any[])) {
+      if (!row.host_id) continue;
+      await enqueueHostCommand({
+        hostId: row.host_id, sandboxId: row.id, op: 'sandbox.stop',
+        payload: { sandboxId: row.id },
+      });
+      recordHostEvent({
+        hostId: row.host_id,
+        sandboxId: row.id,
+        kind: 'idle_hard_cap_stop',
+        severity: 'warn',
+        message: `force-stopped: idle > ${IDLE_HARD_CAP_DAYS}d hard cap (auto_stop_minutes=${row.auto_stop_minutes})`,
+        context: { idleHardCapDays: IDLE_HARD_CAP_DAYS, autoStopMinutes: row.auto_stop_minutes },
+      });
+      console.log(`[reconciler] idle-hard-cap stop (>${IDLE_HARD_CAP_DAYS}d): ${row.id}`);
+    }
   }
 }
 
