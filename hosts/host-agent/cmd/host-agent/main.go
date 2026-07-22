@@ -686,6 +686,14 @@ func main() {
 	// 1.5. Recover in-memory vms map for any CH process still alive on disk.
 	// Lets stop/exec/file ops keep working across host-agent restarts.
 	recoverRunningVMs()
+	// 1.55. Reconcile orphaned in-flight commands. A restart (deploy host-roll)
+	// SIGKILLs any template build / archive / backup this agent was running — the
+	// subprocess dies (its agent-owned stdout pipe breaks → SIGPIPE) but nothing
+	// marked the host_command terminal, so the template zombies in state='building'
+	// (or the sandbox in 'archiving') until the CP visibility-timeout (~100 min for
+	// builds). Every marker still on disk is such an orphan → mark it 'failed' now so
+	// the CP terminalizes it in seconds and the caller can retry. See command_recover.go.
+	reconcileOrphanedCommands()
 	// 1.6. Sweep orphaned CH processes — any cloud-hypervisor not matching a
 	// vmEntry we recovered above is leftover from prior runs and would slowly
 	// OOM the host. Run at startup AND every 60 s so a slow leak doesn't pile
@@ -1515,6 +1523,21 @@ func handle(ctx context.Context, c hostCommand) {
 		sbxLabel = *c.SandboxID
 	}
 	log.Printf("[host-agent] cmd %s op=%s sbx=%s", c.ID, c.Op, sbxLabel)
+	// Record a disk marker for long-running reconcilable ops (template.build*,
+	// sandbox.archive/backup) so that if THIS agent is killed mid-op by a restart,
+	// startup recovery finds the marker and terminalizes the command 'failed' at once
+	// — instead of the template/sandbox zombying until the CP visibility-timeout
+	// (~100 min for builds). No-op for other ops. Removed on completion below.
+	// templateId is pulled generically from the payload (build ops carry it) so the
+	// completion posted at recovery can cascade the template→failed transition.
+	if reconcilableOps[c.Op] {
+		var idp struct {
+			TemplateID string `json:"templateId"`
+		}
+		_ = json.Unmarshal(c.Payload, &idp)
+		writeInflightMarker(c, idp.TemplateID)
+		defer removeInflightMarker(c)
+	}
 	var (
 		result      any
 		errMsg      string
