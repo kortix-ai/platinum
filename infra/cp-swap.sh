@@ -49,6 +49,11 @@ done
 
 if [ "$ok" != 1 ]; then
   echo "✗ GATE FAIL: $next not healthy on :$hp (last: ${r:-none}) — stopping $next, keeping ${cur:-current}"
+  # Surface the failed color's startup error in CI before stopping it. Without
+  # this, the deploy log only says `last: none`, while the actionable exception
+  # remains stranded in the remote systemd journal behind the deploy SSH key.
+  systemctl status "${UNIT}@${next}" --no-pager --full 2>&1 || true
+  journalctl -u "${UNIT}@${next}" -n 120 --no-pager 2>&1 || true
   systemctl stop "${UNIT}@${next}" || true
   exit 1
 fi
