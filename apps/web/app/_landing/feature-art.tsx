@@ -393,6 +393,84 @@ export function HallmarkArt() {
   );
 }
 
+// ── 404 art ──────────────────────────────────────────────────────────────
+// The not-found hero, same voxel world: an isometric "404" whose ZERO is
+// missing. The two 4s are solid glyphs standing on the y = 0 wall — the glyph
+// plane is spanned by u = +x (screen right + DOWN) and v = +l (up), extruded
+// one cell into −y. The descending axis is load-bearing: on the ascending one
+// (u = −y) the 7px-per-column climb cancels the 14.8px level drop, so a 4's
+// short stem lands flush with its descender and the digit reads as an H.
+// Descending, the two add up and the letterform stays a letterform.
+// The zero survives only as its dashed stencil, near outline + extruded far
+// outline: the same "absent" language migrate uses for a departed sandbox.
+// Static, no motion, both themes via --vox-*.
+
+// 4 cells wide, not 3: a 3-wide digit sheared onto the iso plane reads as two
+// towers, and its counter closes up. 4×5 keeps real digit proportions and
+// leaves the counter a 2×2 hole you can see straight through.
+const D4 = ['X..X', 'X..X', 'XXXX', '...X', '...X'];
+const GW = 4, GH = 5;                 // glyph cell box
+const SLOT = 5, RIGHT = 10;           // column offsets: 4 · void · 4 (1-col gaps)
+
+const glyphCells = (rows: string[], o: number): Cell[] =>
+  rows.flatMap((row, r) =>
+    [...row].flatMap((ch, c) => (ch === 'X' ? [{ x: o + c, y: 0, l: GH - 1 - r }] : [])),
+  );
+
+// the wall face as one matrix — u → (W, H2), v → (0, −Z), origin at the
+// bottom-left corner of column `o`. Anything inside is drawn in glyph units.
+const facePlane = (o: number) => `matrix(${W} ${H2} 0 ${-Z} ${(o - 1) * W} ${(o + 1) * H2})`;
+// glyph-unit point → screen, for the extrusion connectors
+const facePt = (o: number, u: number, v: number): [number, number] =>
+  [(o - 1 + u) * W, (o + 1 + u) * H2 - v * Z];
+
+export function NotFoundArt() {
+  const solid = [...glyphCells(D4, 0), ...glyphCells(D4, RIGHT)];
+  // the void's full 4×5 box — never drawn solid, but it owns its space
+  const voidCells: Cell[] = [];
+  for (let c = 0; c < GW; c++) for (let l = 0; l < GH; l++) voidCells.push({ x: SLOT + c, y: 0, l });
+
+  const b = bounds([...solid, ...voidCells]);
+  const s = Math.min(1.5, 236 / (b.maxX - b.minX), 188 / (b.maxY - b.minY));
+  const tx = 130 - ((b.minX + b.maxX) / 2) * s;
+  const ty = 106 - ((b.minY + b.maxY) / 2) * s;
+
+  // a shadow under every cell that actually touches the ground — a 4 stands on
+  // its descender alone, so one ellipse per glyph, tight under the stem. The
+  // void casts none: nothing is standing there.
+  const shadows = solid.filter((c) => c.l === 0).map((c, i) => {
+    const [cx, cy] = proj(c.x, c.y, 0);
+    return <ellipse key={i} cx={cx} cy={cy + H2 + 3} rx={11} ry={4.5} fill="var(--vox-shadow)" />;
+  });
+  // extrusion depth of the wall: one cell into −y = screen up-right
+  const [DX, DY] = [W, -H2];
+  const corner = (u: number, v: number) => {
+    const [x, y] = facePt(SLOT, u, v);
+    return <line key={`${u}-${v}`} x1={x} y1={y} x2={x + DX} y2={y + DY} vectorEffect="non-scaling-stroke" />;
+  };
+
+  return (
+    <svg viewBox="0 0 260 212" fill="none" aria-hidden>
+      <g transform={`translate(${tx.toFixed(1)} ${ty.toFixed(1)}) scale(${s.toFixed(3)})`}>
+        {shadows}
+        <VoxelGroup cells={solid} />
+        <g stroke="var(--vox-edge)" strokeDasharray="5 4">
+          {/* the departed back plane, then the tie lines, then the near outline */}
+          <g transform={`translate(${DX} ${DY}) ${facePlane(SLOT)}`} strokeOpacity={0.3}>
+            <rect x={0} y={0} width={GW} height={GH} vectorEffect="non-scaling-stroke" />
+            <rect x={1} y={1} width={GW - 2} height={GH - 2} vectorEffect="non-scaling-stroke" />
+          </g>
+          <g strokeOpacity={0.3}>{corner(0, 0)}{corner(GW, 0)}{corner(GW, GH)}{corner(0, GH)}</g>
+          <g transform={facePlane(SLOT)} strokeOpacity={0.8}>
+            <rect x={0} y={0} width={GW} height={GH} vectorEffect="non-scaling-stroke" />
+            <rect x={1} y={1} width={GW - 2} height={GH - 2} vectorEffect="non-scaling-stroke" />
+          </g>
+        </g>
+      </g>
+    </svg>
+  );
+}
+
 export default function FeatureArt({ kind }: { kind: FeatureArtKind }) {
   const scene = SCENES[kind];
   const all = scene.cells.concat(scene.ghostCells ?? []);
