@@ -20,7 +20,7 @@ import { migrateSandbox } from '../migration';
 import { rateAllow } from '../rateLimit';
 import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
 import { schedule, scheduleOnHost, reserveCapacity, releaseCapacity, writeWithVsockCid, isVsockCidCollision, hostCpuRefusePct } from '../scheduler';
-import { cfgBool, cfgNumber, orgLimits, K } from '../config';
+import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, K } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter } from '../regions';
 
@@ -264,6 +264,20 @@ const ExecBody = z.object({
 // Shell-escape a string into single-quoted bash form. Used by /files/find,
 // /files/grep, /files/replace to safely interpolate user-supplied paths/patterns.
 function shellq(s: string): string { return "'" + s.replace(/'/g, "'\\''") + "'"; }
+
+// Per-sandbox SPEC ceiling for an org (orgSpecLimits: override > tier > default).
+// Returns the FIRST field that exceeds the org's cap, else null. Checked against the
+// FINAL resolved cpu/ram/disk on create AND resize — so it also closes the "omit the
+// spec and inherit a big template default" path, not just explicit over-requests. With
+// no tier/override configured the caps equal the create-schema max, so this is a no-op.
+function overSpecCap(orgId: string, cpu: number, ramMb: number, diskGb: number):
+  { field: 'cpu' | 'ram_mb' | 'disk_gb'; value: number; cap: number } | null {
+  const lim = orgSpecLimits(orgId);
+  if (cpu   > lim.maxCpu)    return { field: 'cpu',     value: cpu,   cap: lim.maxCpu };
+  if (ramMb > lim.maxRamMb)  return { field: 'ram_mb',  value: ramMb, cap: lim.maxRamMb };
+  if (diskGb > lim.maxDiskGb) return { field: 'disk_gb', value: diskGb, cap: lim.maxDiskGb };
+  return null;
+}
 
 // Reject path inputs that escape the intended subtree. The actual filesystem
 // is jailed to the VM, so an attacker can't read host files via these — but
@@ -897,6 +911,16 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({
         error: `disk_gb=${body.disk_gb} is below the template minimum (${tpl.defaultDiskGb})`,
         template: tpl.name, requested: body.disk_gb, minimum: tpl.defaultDiskGb,
+      }, 400);
+    }
+    // Per-sandbox SIZE ceiling for the org's tier (max cpu/ram/disk of ONE sandbox).
+    // Admins bypass (platform operator can provision anything). Enforced on the FINAL
+    // resolved spec so inheriting a big template default can't bypass it either.
+    if (auth.role !== 'admin') {
+      const over = overSpecCap(auth.orgId, body.cpu, body.ram_mb, body.disk_gb);
+      if (over) return c.json({
+        error: `${over.field}=${over.value} exceeds your plan's per-sandbox limit (${over.cap}) — request a smaller sandbox or ask the operator to raise your tier`,
+        code: 'spec_over_tier_cap', field: over.field, requested: over.value, cap: over.cap,
       }, 400);
     }
 
@@ -2378,6 +2402,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     if (tpl.defaultRamMb && newRam < tpl.defaultRamMb) {
       return err(c, 400, 'below_template_minimum', `ram_mb ${newRam} is below the template minimum (${tpl.defaultRamMb})`, { minimum: tpl.defaultRamMb });
+    }
+    // Per-sandbox SIZE ceiling for the org's tier — same cap as create, so a resize
+    // can't grow a box past the tier limit (admins bypass).
+    if (auth.role !== 'admin') {
+      const over = overSpecCap(auth.orgId, newCpu, newRam, newDisk);
+      if (over) return err(c, 400, 'spec_over_tier_cap', `${over.field}=${over.value} exceeds your plan's per-sandbox limit (${over.cap})`, { field: over.field, requested: over.value, cap: over.cap });
     }
     // Atomically claim stopped|failed-start → starting so a concurrent /start or
     // /resize can't both reserve capacity + boot (same race the /start claim guards).

@@ -1973,7 +1973,13 @@ const OrgsView = ({ token }) => {
 // the org entry wins, else its tier supplies it, else the global default. Saves
 // are whole-object PUTs to /internal/admin/config/<key> — the same validated +
 // audited path the Settings config editor uses.
-const CAP_FIELDS = [['sandboxes', 'sandboxes'], ['inflight', 'in-flight'], ['templates', 'templates']];
+// [field, label] — the tier + org-override tables render one column per entry. Count
+// caps (how MANY) + per-sandbox spec caps (how BIG one sandbox may be: maxCpu vCPU /
+// maxRamMb MB / maxDiskGb GB). A blank cell falls back to the global default.
+const CAP_FIELDS = [
+  ['sandboxes', 'sandboxes'], ['inflight', 'in-flight'], ['templates', 'templates'],
+  ['maxCpu', 'max vCPU'], ['maxRamMb', 'max RAM·MB'], ['maxDiskGb', 'max disk·GB'],
+];
 
 const OrgTiersView = ({ token }) => {
   const { data: cfgData, err, loading } = useFetch('/internal/admin/config.json', token, 0);
@@ -1984,6 +1990,9 @@ const OrgTiersView = ({ token }) => {
     sandboxes: Number(getCfg('limits.org_max_sandboxes')?.value ?? 25),
     inflight:  Number(getCfg('limits.org_max_inflight')?.value ?? 10),
     templates: Number(getCfg('limits.org_max_templates')?.value ?? 10),
+    maxCpu:    Number(getCfg('limits.org_max_cpu')?.value ?? 16),
+    maxRamMb:  Number(getCfg('limits.org_max_ram_mb')?.value ?? 32768),
+    maxDiskGb: Number(getCfg('limits.org_max_disk_gb')?.value ?? 100),
   };
   const orgsById = {};
   (orgsData || []).forEach((o) => { orgsById[o.id] = o; });

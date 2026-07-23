@@ -124,6 +124,16 @@ export const REGISTRY: Record<string, CfgDef> = {
   'limits.org_max_sandboxes': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_SANDBOXES ?? '25'), min: 1, max: 1_000_000, category: 'limits', description: 'Default max concurrent (non-archived) sandboxes per org. Per-org overrides via limits.org_overrides.' },
   'limits.org_max_inflight':  { type: 'number', default: parseInt(process.env.PT_ORG_MAX_INFLIGHT ?? '10'),  min: 1, max: 1_000_000, category: 'limits', description: 'Default max in-flight (provisioning/starting) sandboxes per org.' },
   'limits.org_max_templates': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TEMPLATES ?? '10'), min: 1, max: 1_000_000, category: 'limits', description: 'Default max base templates per org. Per-org overrides via limits.org_overrides.' },
+  // Per-SANDBOX SPEC ceilings — the max size ONE sandbox may be, resolved per-org
+  // (override > tier > this default), enforced on create + resize (see orgSpecLimits).
+  // Defaults = the absolute create-schema max, so with no tier/override set these are a
+  // no-op (identical to before); LOWER a tier's maxCpu/maxRamMb/maxDiskGb (or this
+  // default) to actually cap an org below the hard schema ceiling. A per-org/tier value
+  // ABOVE the create-schema max (sandboxes.ts cpu.max=16 etc.) can't take effect — Zod
+  // rejects the oversized request first — so these only ever tighten, never loosen.
+  'limits.org_max_cpu':     { type: 'number', default: parseInt(process.env.PT_ORG_MAX_CPU ?? '16'),       min: 1,   max: 16,     category: 'limits', description: 'Default max vCPU per SINGLE sandbox. Per-tier via limits.tiers[tier].maxCpu, per-org via limits.org_overrides[org].maxCpu.' },
+  'limits.org_max_ram_mb':  { type: 'number', default: parseInt(process.env.PT_ORG_MAX_RAM_MB ?? '32768'), min: 128, max: 32768,  category: 'limits', description: 'Default max RAM (MB) per SINGLE sandbox. Per-tier via limits.tiers[tier].maxRamMb.' },
+  'limits.org_max_disk_gb': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_DISK_GB ?? '100'),  min: 1,   max: 100,    category: 'limits', description: 'Default max disk (GB) per SINGLE sandbox. Per-tier via limits.tiers[tier].maxDiskGb.' },
   // Per-ORG spawn rate bucket, checked alongside the per-IP one (PT_SPAWN_RATE_PER_S).
   // The IP bucket is trivially defeated by rotating source IPs with one valid
   // token; an org identity cannot be rotated. Both are live-reloadable here.
@@ -144,7 +154,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // a tier via limits.org_overrides[orgId].tier; the tier supplies the base caps.
   // Tiers are pure UI/operator convenience — the resolver still reads numbers, so
   // an org can also carry explicit per-field numbers that override its tier.
-  'limits.tiers':             { type: 'json',   default: { free: { sandboxes: 25, inflight: 10, templates: 10 }, pro: { sandboxes: 100, inflight: 25, templates: 50 }, enterprise: { sandboxes: 500, inflight: 50, templates: 500 } }, category: 'limits', description: 'Named limit tiers: {"<tier>":{"sandboxes":N,"inflight":M,"templates":T}}. Assign an org to a tier via limits.org_overrides[orgId].tier.' },
+  'limits.tiers':             { type: 'json',   default: { free: { sandboxes: 25, inflight: 10, templates: 10, maxCpu: 2, maxRamMb: 2048, maxDiskGb: 10 }, pro: { sandboxes: 100, inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50 }, enterprise: { sandboxes: 500, inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100 } }, category: 'limits', description: 'Named limit tiers: {"<tier>":{"sandboxes":N,"inflight":M,"templates":T,"maxCpu":C,"maxRamMb":R,"maxDiskGb":D}}. Count fields cap how MANY; maxCpu/maxRamMb/maxDiskGb cap the SIZE of one sandbox (create+resize). Assign an org to a tier via limits.org_overrides[orgId].tier; a blank field falls back to the global default.' },
   'limits.org_overrides':     { type: 'json',   default: {},  category: 'limits', description: 'Per-org limit assignments: {"<orgId>":{"tier":"pro"}} to put an org on a named tier, or explicit {"sandboxes":N,"inflight":M,"templates":T} (explicit numbers override the tier). Absent orgs use the defaults above.' },
   // Retention: how many days a STOPPED sandbox may sit on local host disk
   // before the reconciler auto-archives it (stopped → tar+zstd to S3 → local
@@ -239,6 +249,9 @@ export const K = {
   ORG_MAX_SANDBOXES:'limits.org_max_sandboxes',
   ORG_MAX_INFLIGHT: 'limits.org_max_inflight',
   ORG_MAX_TEMPLATES:'limits.org_max_templates',
+  ORG_MAX_CPU:      'limits.org_max_cpu',
+  ORG_MAX_RAM_MB:   'limits.org_max_ram_mb',
+  ORG_MAX_DISK_GB:  'limits.org_max_disk_gb',
   ORG_MAX_APPS:     'limits.org_max_apps',
   SPAWN_ORG_RATE_PER_S: 'limits.spawn_org_rate_per_s',
   SPAWN_ORG_BURST:      'limits.spawn_org_burst',
@@ -348,6 +361,34 @@ export function orgLimits(orgId: string): { sandboxes: number; inflight: number;
       auditMaxRows: pick('auditMaxRows'),
       auditMaxAgeDays: pick('auditMaxAgeDays'),
     };
+  } catch { return def; }
+}
+
+// Per-SANDBOX spec ceilings for an org (max size of ONE sandbox). Same resolution as
+// orgLimits(): explicit number on the org override wins, else its named tier, else the
+// global default (which equals the create-schema hard max, so unset == no-op). Enforced
+// on create + resize (enforceSpecCaps in api/sandboxes.ts). A returned cap ABOVE the
+// create-schema max is harmless — Zod rejects the oversized request before this runs, so
+// these only ever TIGHTEN. Never throws: a malformed map/tier yields the defaults.
+export function orgSpecLimits(orgId: string): { maxCpu: number; maxRamMb: number; maxDiskGb: number } {
+  const def = {
+    maxCpu:    cfgNumber(K.ORG_MAX_CPU),
+    maxRamMb:  cfgNumber(K.ORG_MAX_RAM_MB),
+    maxDiskGb: cfgNumber(K.ORG_MAX_DISK_GB),
+  };
+  try {
+    type OvEntry = { tier?: string; maxCpu?: number; maxRamMb?: number; maxDiskGb?: number };
+    const map = cfgJson<Record<string, OvEntry>>(K.ORG_OVERRIDES) || {};
+    const o = map?.[orgId];
+    if (!o) return def;
+    const tiers = cfgJson<Record<string, OvEntry>>(K.TIERS) || {};
+    const base = (o.tier && tiers[o.tier]) ? tiers[o.tier] : {};
+    const pick = (k: 'maxCpu' | 'maxRamMb' | 'maxDiskGb'): number => {
+      const explicit = Number(o[k]);   if (Number.isFinite(explicit) && explicit > 0) return explicit;
+      const fromTier = Number(base[k]); if (Number.isFinite(fromTier) && fromTier > 0) return fromTier;
+      return def[k];
+    };
+    return { maxCpu: pick('maxCpu'), maxRamMb: pick('maxRamMb'), maxDiskGb: pick('maxDiskGb') };
   } catch { return def; }
 }
 
