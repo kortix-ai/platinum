@@ -37,12 +37,12 @@ beforeAll(async () => { await seed([]); });
 // the unlimited/default state so no other file inherits our seeds.
 afterAll(async () => { await seed([]); });
 
-test('DEFAULT spec caps equal the create-schema max (no-op until a tier lowers them)', async () => {
+test('DEFAULT (unassigned org) = the FREE tier, NOT unlimited', async () => {
   await seed([]);
   const lim = orgSpecLimits(ORG);
-  expect(lim.maxCpu).toBe(16);
-  expect(lim.maxRamMb).toBe(32768);
-  expect(lim.maxDiskGb).toBe(100);
+  expect(lim.maxCpu).toBe(2);       // a new/personal org is capped at free, not the schema max
+  expect(lim.maxRamMb).toBe(2048);
+  expect(lim.maxDiskGb).toBe(10);
 });
 
 test('free tier caps a sandbox SMALL — a default/free org cannot spawn a monster', async () => {
@@ -79,22 +79,22 @@ test('an explicit per-org number OVERRIDES its tier (operator bump, no deploy)',
   expect(lim.maxRamMb).toBe(2048);   // still from the free tier
 });
 
-test('an absent org falls back to the (no-op) defaults', async () => {
+test('an absent org falls back to the free defaults', async () => {
   await seed([{ key: 'limits.org_overrides', value: { some_other_org: { tier: 'free' } } }]);
   const lim = orgSpecLimits(ORG);
-  expect(lim.maxCpu).toBe(16);
-  expect(lim.maxRamMb).toBe(32768);
-  expect(lim.maxDiskGb).toBe(100);
+  expect(lim.maxCpu).toBe(2);
+  expect(lim.maxRamMb).toBe(2048);
+  expect(lim.maxDiskGb).toBe(10);
 });
 
 test('a malformed override / zero / negative never removes the cap (fails safe to default)', async () => {
   await seed([{ key: 'limits.org_overrides', value: 'not-an-object' as any }]);
   const a = orgSpecLimits(ORG);
-  expect(a.maxCpu).toBe(16);
+  expect(a.maxCpu).toBe(2);
   await seed([{ key: 'limits.org_overrides', value: { [ORG]: { maxCpu: 0, maxRamMb: -5 } } }]);
   const b = orgSpecLimits(ORG);
-  expect(b.maxCpu).toBe(16);      // 0 ignored → default, never "unlimited"
-  expect(b.maxRamMb).toBe(32768); // negative ignored → default
+  expect(b.maxCpu).toBe(2);      // 0 ignored → free default, never "unlimited"
+  expect(b.maxRamMb).toBe(2048); // negative ignored → free default
 });
 
 test('a custom tier only tightens what it sets; unset fields fall through to default', async () => {
@@ -104,8 +104,8 @@ test('a custom tier only tightens what it sets; unset fields fall through to def
   ]);
   const lim = orgSpecLimits(ORG);
   expect(lim.maxCpu).toBe(4);          // from the custom tier
-  expect(lim.maxRamMb).toBe(32768);    // unset → global default
-  expect(lim.maxDiskGb).toBe(100);
+  expect(lim.maxRamMb).toBe(2048);     // unset → free default
+  expect(lim.maxDiskGb).toBe(10);
 });
 
 // ── Aggregate resource POOL (orgPoolLimits) — same tier resolver, but 0 = UNLIMITED and
@@ -115,11 +115,12 @@ test('a custom tier only tightens what it sets; unset fields fall through to def
 // loadConfig reads the wrong file's rows) — sharing one mock + one seed avoids it. ─────
 const POOL_ORG = 'org_pool_test';
 
-test('pool: DEFAULT is UNLIMITED (0/0) — no-op until a tier sets a ceiling', async () => {
+test('pool: DEFAULT (unassigned org) = the FREE pool, NOT unlimited', async () => {
   await seed([]);
   const p = orgPoolLimits(POOL_ORG);
-  expect(p.maxTotalCpu).toBe(0);
-  expect(p.maxTotalRamMb).toBe(0);
+  expect(p.maxTotalCpu).toBe(32);       // a new/personal org is capped, only enterprise is unlimited
+  expect(p.maxTotalRamMb).toBe(65536);
+  expect(p.maxTotalDiskGb).toBe(320);
 });
 
 test('pool: free caps the aggregate (32 vCPU / 64 GiB)', async () => {
@@ -165,7 +166,7 @@ test('pool: an explicit per-org number overrides its tier', async () => {
 
 test('pool: absent org / malformed / negative fall back to the default', async () => {
   await seed([{ key: 'limits.org_overrides', value: { other: { tier: 'free' } } }]);
-  expect(orgPoolLimits(POOL_ORG).maxTotalCpu).toBe(0);
+  expect(orgPoolLimits(POOL_ORG).maxTotalCpu).toBe(32);   // free default, not unlimited
   await seed([{ key: 'limits.org_max_total_cpu', value: 50 }, { key: 'limits.org_overrides', value: { [POOL_ORG]: { maxTotalCpu: -5 } } }]);
   expect(orgPoolLimits(POOL_ORG).maxTotalCpu).toBe(50);
 });

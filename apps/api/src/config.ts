@@ -126,22 +126,21 @@ export const REGISTRY: Record<string, CfgDef> = {
   'limits.org_max_templates': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TEMPLATES ?? '10'), min: 1, max: 1_000_000, category: 'limits', description: 'Default max base templates per org. Per-org overrides via limits.org_overrides.' },
   // Per-SANDBOX SPEC ceilings — the max size ONE sandbox may be, resolved per-org
   // (override > tier > this default), enforced on create + resize (see orgSpecLimits).
-  // Defaults = the absolute create-schema max, so with no tier/override set these are a
-  // no-op (identical to before); LOWER a tier's maxCpu/maxRamMb/maxDiskGb (or this
-  // default) to actually cap an org below the hard schema ceiling. A per-org/tier value
-  // ABOVE the create-schema max (sandboxes.ts cpu.max=16 etc.) can't take effect — Zod
-  // rejects the oversized request first — so these only ever tighten, never loosen.
-  'limits.org_max_cpu':     { type: 'number', default: parseInt(process.env.PT_ORG_MAX_CPU ?? '16'),       min: 1,   max: 16,     category: 'limits', description: 'Default max vCPU per SINGLE sandbox. Per-tier via limits.tiers[tier].maxCpu, per-org via limits.org_overrides[org].maxCpu.' },
-  'limits.org_max_ram_mb':  { type: 'number', default: parseInt(process.env.PT_ORG_MAX_RAM_MB ?? '32768'), min: 128, max: 32768,  category: 'limits', description: 'Default max RAM (MB) per SINGLE sandbox. Per-tier via limits.tiers[tier].maxRamMb.' },
-  'limits.org_max_disk_gb': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_DISK_GB ?? '100'),  min: 1,   max: 100,    category: 'limits', description: 'Default max disk (GB) per SINGLE sandbox. Per-tier via limits.tiers[tier].maxDiskGb.' },
+  // Default = the FREE tier: an UNASSIGNED org (a new/personal workspace) is capped at
+  // free, NOT unlimited. Only an org explicitly on a higher tier/override gets more (up
+  // to the absolute create-schema max — sandboxes.ts cpu.max=16 etc. — which Zod enforces
+  // as the hard ceiling, so a tier value above it can't take effect).
+  'limits.org_max_cpu':     { type: 'number', default: parseInt(process.env.PT_ORG_MAX_CPU ?? '2'),      min: 1,   max: 16,     category: 'limits', description: 'Default (free-tier) max vCPU per SINGLE sandbox for an unassigned org. Per-tier via limits.tiers[tier].maxCpu, per-org via limits.org_overrides[org].maxCpu.' },
+  'limits.org_max_ram_mb':  { type: 'number', default: parseInt(process.env.PT_ORG_MAX_RAM_MB ?? '2048'), min: 128, max: 32768,  category: 'limits', description: 'Default (free-tier) max RAM (MB) per SINGLE sandbox. Per-tier via limits.tiers[tier].maxRamMb.' },
+  'limits.org_max_disk_gb': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_DISK_GB ?? '10'),  min: 1,   max: 100,    category: 'limits', description: 'Default (free-tier) max disk (GB) per SINGLE sandbox. Per-tier via limits.tiers[tier].maxDiskGb.' },
   // Per-ORG AGGREGATE resource pool — the TOTAL vCPU / RAM summed across all of an
   // org's currently-allocated (running/starting/provisioning) sandboxes, the Daytona
   // model. 0 = UNLIMITED (the default, so this is a no-op until a tier/override sets a
   // ceiling). Enforced in the spawn advisory lock + resize + start. Stopped/archived
   // sandboxes free the pool (they free host CPU/RAM), matching per-host cpu_allocated.
-  'limits.org_max_total_cpu':     { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TOTAL_CPU ?? '0'),      min: 0, max: 1_000_000, category: 'limits', description: 'Per-org AGGREGATE vCPU pool: max total vCPU across all RUNNING sandboxes. 0 = unlimited. Per-tier via limits.tiers[tier].maxTotalCpu.' },
-  'limits.org_max_total_ram_mb':  { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TOTAL_RAM_MB ?? '0'),  min: 0, max: 1_000_000_000, category: 'limits', description: 'Per-org AGGREGATE RAM pool (MB) across all RUNNING sandboxes. 0 = unlimited. Per-tier via limits.tiers[tier].maxTotalRamMb.' },
-  'limits.org_max_total_disk_gb': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TOTAL_DISK_GB ?? '0'), min: 0, max: 10_000_000, category: 'limits', description: 'Per-org AGGREGATE disk pool (GB) across all RUNNING sandboxes. 0 = unlimited. Per-tier via limits.tiers[tier].maxTotalDiskGb.' },
+  'limits.org_max_total_cpu':     { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TOTAL_CPU ?? '32'),     min: 0, max: 1_000_000, category: 'limits', description: 'Default (free-tier) per-org AGGREGATE vCPU pool: max total vCPU across all RUNNING sandboxes for an unassigned org. 0 = unlimited (enterprise). Per-tier via limits.tiers[tier].maxTotalCpu.' },
+  'limits.org_max_total_ram_mb':  { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TOTAL_RAM_MB ?? '65536'), min: 0, max: 1_000_000_000, category: 'limits', description: 'Default (free-tier) per-org AGGREGATE RAM pool (MB) across all RUNNING sandboxes. 0 = unlimited. Per-tier via limits.tiers[tier].maxTotalRamMb.' },
+  'limits.org_max_total_disk_gb': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TOTAL_DISK_GB ?? '320'), min: 0, max: 10_000_000, category: 'limits', description: 'Default (free-tier) per-org AGGREGATE disk pool (GB) across all RUNNING sandboxes. 0 = unlimited. Per-tier via limits.tiers[tier].maxTotalDiskGb.' },
   // Per-ORG spawn rate bucket, checked alongside the per-IP one (PT_SPAWN_RATE_PER_S).
   // The IP bucket is trivially defeated by rotating source IPs with one valid
   // token; an org identity cannot be rotated. Both are live-reloadable here.
