@@ -20,7 +20,7 @@ mock.module('./db/client', () => {
   return { db: { select: () => chain, execute: async () => [] }, sql: (s: any) => s, url: '' };
 });
 
-const { orgSpecLimits, loadConfig } = await import('./config');
+const { orgSpecLimits, orgPoolLimits, loadConfig } = await import('./config');
 
 async function seed(rows: Array<{ key: string; value: unknown }>) {
   cfgRows = rows;
@@ -100,4 +100,64 @@ test('a custom tier only tightens what it sets; unset fields fall through to def
   expect(lim.maxCpu).toBe(4);          // from the custom tier
   expect(lim.maxRamMb).toBe(32768);    // unset → global default
   expect(lim.maxDiskGb).toBe(100);
+});
+
+// ── Aggregate resource POOL (orgPoolLimits) — same tier resolver, but 0 = UNLIMITED and
+// 0 is AUTHORITATIVE (enterprise pool is unlimited so Kortix never trips). Kept in THIS
+// file (not a separate one) on purpose: a 3rd file that independently mock.module's
+// './db/client' collides in bun's shared test process (the mock is global/last-wins, so
+// loadConfig reads the wrong file's rows) — sharing one mock + one seed avoids it. ─────
+const POOL_ORG = 'org_pool_test';
+
+test('pool: DEFAULT is UNLIMITED (0/0) — no-op until a tier sets a ceiling', async () => {
+  await seed([]);
+  const p = orgPoolLimits(POOL_ORG);
+  expect(p.maxTotalCpu).toBe(0);
+  expect(p.maxTotalRamMb).toBe(0);
+});
+
+test('pool: free caps the aggregate (32 vCPU / 64 GiB)', async () => {
+  await seed([{ key: 'limits.org_overrides', value: { [POOL_ORG]: { tier: 'free' } } }]);
+  const p = orgPoolLimits(POOL_ORG);
+  expect(p.maxTotalCpu).toBe(32);
+  expect(p.maxTotalRamMb).toBe(65536);
+});
+
+test('pool: pro is higher (128 vCPU / 256 GiB)', async () => {
+  await seed([{ key: 'limits.org_overrides', value: { [POOL_ORG]: { tier: 'pro' } } }]);
+  const p = orgPoolLimits(POOL_ORG);
+  expect(p.maxTotalCpu).toBe(128);
+  expect(p.maxTotalRamMb).toBe(262144);
+});
+
+test('pool: enterprise is UNLIMITED (0) — Kortix is never gated', async () => {
+  await seed([{ key: 'limits.org_overrides', value: { [POOL_ORG]: { tier: 'enterprise' } } }]);
+  const p = orgPoolLimits(POOL_ORG);
+  expect(p.maxTotalCpu).toBe(0);
+  expect(p.maxTotalRamMb).toBe(0);
+});
+
+test('pool: a tier maxTotalCpu:0 stays 0 (unlimited), NOT the default — 0 is authoritative', async () => {
+  await seed([
+    { key: 'limits.org_max_total_cpu', value: 999 },
+    { key: 'limits.tiers', value: { vip: { maxTotalCpu: 0, maxTotalRamMb: 0 } } },
+    { key: 'limits.org_overrides', value: { [POOL_ORG]: { tier: 'vip' } } },
+  ]);
+  const p = orgPoolLimits(POOL_ORG);
+  expect(p.maxTotalCpu).toBe(0);
+  expect(p.maxTotalRamMb).toBe(0);
+});
+
+test('pool: an explicit per-org number overrides its tier', async () => {
+  await seed([{ key: 'limits.org_overrides', value: { [POOL_ORG]: { tier: 'free', maxTotalCpu: 200 } } }]);
+  const p = orgPoolLimits(POOL_ORG);
+  expect(p.maxTotalCpu).toBe(200);
+  expect(p.maxTotalRamMb).toBe(65536);
+});
+
+test('pool: absent org / malformed / negative fall back to the default', async () => {
+  await seed([{ key: 'limits.org_overrides', value: { other: { tier: 'free' } } }]);
+  expect(orgPoolLimits(POOL_ORG).maxTotalCpu).toBe(0);
+  await seed([{ key: 'limits.org_max_total_cpu', value: 50 }, { key: 'limits.org_overrides', value: { [POOL_ORG]: { maxTotalCpu: -5 } } }]);
+  expect(orgPoolLimits(POOL_ORG).maxTotalCpu).toBe(50);
 });
