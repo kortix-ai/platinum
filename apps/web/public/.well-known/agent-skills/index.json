@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schemas.agentskills.io/discovery/0.2.0/schema.json",
+  "skills": [
+    {
+      "name": "platinum",
+      "type": "skill-md",
+      "description": "Use Platinum to run code and manage files in hardware-isolated microVM sandboxes.",
+      "url": "/.well-known/agent-skills/platinum/SKILL.md",
+      "digest": "sha256:59ddb9b8be5985b5d3932922bf15c7148676aac1be53880202b0fae96348a75e"
+    }
+  ]
+}

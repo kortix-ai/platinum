@@ -1,6 +1,8 @@
 import type { Metadata, Viewport } from "next";
 import { JetBrains_Mono, Inter } from "next/font/google";
 import { Analytics } from "@vercel/analytics/next";
+import WebMcpTools from "./_agent/webmcp-tools";
+import { SITE_ORIGIN } from "@/lib/site";
 import "./globals.css";
 
 const jetbrains = JetBrains_Mono({
@@ -21,7 +23,7 @@ export const metadata: Metadata = {
   // Absolute base for resolving relative OG/Twitter image URLs (the per-page
   // docs cards use relative paths). Overridable at deploy; defaults to the
   // domain the docs use throughout.
-  metadataBase: new URL(process.env.NEXT_PUBLIC_SITE_URL ?? "https://platinum.dev"),
+  metadataBase: new URL(process.env.NEXT_PUBLIC_SITE_URL ?? SITE_ORIGIN),
   title: {
     default: "Platinum: the sandbox cloud for AI agents",
     template: "%s — Platinum",
@@ -44,7 +46,7 @@ export const metadata: Metadata = {
     description:
       "400 ms cold starts, stop/resume, snapshot & fork — a third of the price of other sandbox clouds.",
     type: "website",
-    url: "https://platinum.dev/",
+    url: `${SITE_ORIGIN}/`,
     images: ["/aec-cover.png"],
   },
   twitter: {
@@ -79,6 +81,7 @@ export default function RootLayout({
               "(function(){try{var s=localStorage.getItem('pt-theme');if(s==='light')document.documentElement.setAttribute('data-pt-theme','light');var p=location.pathname;if(p.indexOf('/dashboard')!==0&&p.indexOf('/admin')!==0&&p.indexOf('/_admin')!==0)return;var admin=p.indexOf('/admin')===0||p.indexOf('/_admin')===0;var light=s==='light'?true:s==='dark'?false:(admin&&window.matchMedia&&!window.matchMedia('(prefers-color-scheme: dark)').matches);if(light)document.documentElement.classList.add('pt-boot-light');}catch(e){}})();",
           }}
         />
+        <WebMcpTools />
         {children}
         <Analytics />
       </body>

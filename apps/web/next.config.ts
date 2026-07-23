@@ -1,5 +1,6 @@
 import type { NextConfig } from "next";
 import { createMDX } from "fumadocs-mdx/next";
+import { AGENT_LINK_HEADER } from "./lib/agent-discovery";
 
 // All API traffic proxies to the control-plane (api.platinum.dev) on the same
 // origin so Better Auth's `pt.session_token` cookie (Domain=.platinum.dev) is
@@ -24,6 +25,19 @@ const nextConfig: NextConfig = {
   // (Next 16 dropped `next lint` so there's no eslint config field here —
   // we run eslint as its own check via `bun run lint`.)
 
+  async headers() {
+    return [{
+      source: "/",
+      headers: [
+        { key: "Link", value: AGENT_LINK_HEADER },
+        {
+          key: "Vary",
+          value: "Accept, RSC, Next-Router-State-Tree, Next-Router-Prefetch, Next-Router-Segment-Prefetch",
+        },
+      ],
+    }];
+  },
+
   async rewrites() {
     return [
       // /_admin/* → /admin/* — Next's filesystem router treats _-prefixed
@@ -37,6 +51,10 @@ const nextConfig: NextConfig = {
       { source: "/internal/:path*", destination: `${API_ORIGIN}/internal/:path*` },
       { source: "/v1/:path*", destination: `${API_ORIGIN}/v1/:path*` },
       { source: "/openapi.json", destination: `${API_ORIGIN}/openapi.json` },
+      // Authenticated Streamable HTTP MCP transport. Discovery metadata lives
+      // at /.well-known/mcp/server-card.json; the transport itself runs on the
+      // control plane and is also reachable same-origin for browser agents.
+      { source: "/mcp", destination: `${API_ORIGIN}/mcp` },
       // Public status page lives on the control plane (computed from live fleet
       // signals). Proxy it onto the apex so the human-typed URL works.
       { source: "/status", destination: `${API_ORIGIN}/status` },

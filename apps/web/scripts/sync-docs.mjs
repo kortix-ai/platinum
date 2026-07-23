@@ -10,9 +10,10 @@
 //   --delete           → remove dest files that no longer exist in source
 //   --delete-excluded  → also remove dest files that match the exclude list
 //   --exclude-from     → docs-site-exclude.txt (basename patterns)
-import { readFileSync, mkdirSync, copyFileSync, rmSync, readdirSync, statSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, copyFileSync, rmSync, readdirSync, statSync, existsSync } from 'node:fs';
 import { join, relative, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const webRoot = join(here, '..'); // apps/web
@@ -67,3 +68,29 @@ if (existsSync(DEST)) {
 }
 
 console.log(`[sync:docs] ${srcFiles.length} files → content/docs (excluded ${excluded.size})`);
+
+// Publish the repo's canonical Platinum skill through the Agent Skills
+// Discovery v0.2.0 well-known path. Generate the digest from the exact bytes
+// copied into public/ so the index can never drift from the served artifact.
+const skillSource = join(webRoot, '..', '..', 'skills', 'platinum', 'SKILL.md');
+const skillPublicDir = join(webRoot, 'public', '.well-known', 'agent-skills');
+const skillDestination = join(skillPublicDir, 'platinum', 'SKILL.md');
+const skillBytes = readFileSync(skillSource);
+const skillDigest = createHash('sha256').update(skillBytes).digest('hex');
+
+mkdirSync(dirname(skillDestination), { recursive: true });
+writeFileSync(skillDestination, skillBytes);
+writeFileSync(join(skillPublicDir, 'index.json'), `${JSON.stringify({
+  $schema: 'https://schemas.agentskills.io/discovery/0.2.0/schema.json',
+  skills: [
+    {
+      name: 'platinum',
+      type: 'skill-md',
+      description: 'Use Platinum to run code and manage files in hardware-isolated microVM sandboxes.',
+      url: '/.well-known/agent-skills/platinum/SKILL.md',
+      digest: `sha256:${skillDigest}`,
+    },
+  ],
+}, null, 2)}\n`);
+
+console.log(`[sync:skills] platinum → public/.well-known/agent-skills (${skillDigest.slice(0, 12)}…)`);

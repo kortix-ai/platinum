@@ -18,6 +18,7 @@ import PtLogo from '@/components/pt-logo';
 import Faq, { FAQ_ITEMS } from './_landing/faq';
 import { highlight } from './_landing/highlight';
 import { SNIPPETS, type Tab } from './_landing/snippets';
+import { SITE_ORIGIN } from '@/lib/site';
 
 export default async function Home() {
   // Shiki runs server-side; the client gets pre-rendered token HTML only.
@@ -42,15 +43,15 @@ export default async function Home() {
             '@graph': [
               {
                 '@type': 'Organization',
-                '@id': 'https://platinum.dev/#org',
+                '@id': `${SITE_ORIGIN}/#org`,
                 name: 'Platinum',
-                url: 'https://platinum.dev',
+                url: SITE_ORIGIN,
                 parentOrganization: { '@type': 'Organization', name: 'Kortix', url: 'https://kortix.com' },
                 sameAs: ['https://github.com/kortix-ai/platinum'],
               },
               {
                 '@type': 'SoftwareApplication',
-                '@id': 'https://platinum.dev/#app',
+                '@id': `${SITE_ORIGIN}/#app`,
                 name: 'Platinum',
                 applicationCategory: 'DeveloperApplication',
                 operatingSystem: 'Cloud',
@@ -62,11 +63,11 @@ export default async function Home() {
                   priceCurrency: 'USD',
                   description: '$0.0168 per vCPU-hour + $0.0054 per GB RAM-hour, billed per second. $10 free credit at signup.',
                 },
-                provider: { '@id': 'https://platinum.dev/#org' },
+                provider: { '@id': `${SITE_ORIGIN}/#org` },
               },
               {
                 '@type': 'FAQPage',
-                '@id': 'https://platinum.dev/#faq',
+                '@id': `${SITE_ORIGIN}/#faq`,
                 mainEntity: FAQ_ITEMS.map((f) => ({
                   '@type': 'Question',
                   name: f.q,

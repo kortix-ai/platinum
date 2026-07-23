@@ -49,6 +49,7 @@ import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
 import { startCasChunkGc, runCasChunkGc } from './casGC';
 import { initObservability, captureException, flushSentry } from './observability';
+import { handleMcpHttp } from './mcpHttp';
 import {
   matchSandboxHost, matchProxyHost, proxySandboxRequest, sandboxDomainConfigured,
   resolveSandboxWebSocketUpgrade, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream,
@@ -746,6 +747,59 @@ app.get('/.well-known/aec-snapshot-key.json', (c) => {
   catch (e: any) { return c.json({ error: String(e?.message ?? e) }, 500); }
 });
 
+// RFC 9728-style protected-resource discovery for the API-key bearer resource.
+// No authorization_servers field is advertised: Platinum does not currently
+// operate an OAuth authorization server, and social-login providers are not
+// token issuers for third-party agents. /auth.md documents the real key flow.
+app.get('/.well-known/oauth-protected-resource', (c) => c.json({
+  resource: 'https://api.platinum.dev',
+  bearer_methods_supported: ['header'],
+  scopes_supported: [
+    '*',
+    'sandboxes:read', 'sandboxes:write',
+    'templates:read', 'templates:write',
+    'volumes:read', 'volumes:write',
+    'apps:read', 'apps:write',
+  ],
+  resource_name: 'Platinum API',
+  resource_documentation: 'https://platinum.dev/auth.md',
+  'https://platinum.dev/authentication_method': 'api_key',
+  'https://platinum.dev/api_key_management': 'https://platinum.dev/dashboard',
+}, 200, { 'cache-control': 'public, max-age=3600' }));
+
+// Current experimental MCP Server Card plus the earlier scanner-compatible
+// serverInfo/transport/capabilities keys. The v1 schema is intentionally open;
+// name/version/remotes are canonical and point at the real /mcp transport.
+app.get('/.well-known/mcp/server-card.json', (c) => c.json({
+  $schema: 'https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json',
+  name: 'dev.platinum/sandboxes',
+  title: 'Platinum Sandboxes',
+  version: '0.3.0',
+  description: 'Run code and manage files in hardware-isolated microVM sandboxes.',
+  remotes: [{
+    type: 'streamable-http',
+    url: 'https://api.platinum.dev/mcp',
+    supportedProtocolVersions: ['2025-11-25', '2025-06-18', '2025-03-26'],
+    headers: [{
+      name: 'Authorization',
+      value: 'Bearer {api_key}',
+      variables: { api_key: {
+        description: 'A scoped Platinum API key created in the dashboard.',
+        format: 'string', isRequired: true, isSecret: true,
+      } },
+    }],
+  }],
+  repository: {
+    source: 'github',
+    url: 'https://github.com/kortix-ai/platinum',
+    subfolder: 'packages/mcp',
+  },
+  websiteUrl: 'https://platinum.dev/docs/agents',
+  serverInfo: { name: 'platinum', version: '0.3.0' },
+  transport: { type: 'streamable-http', endpoint: 'https://api.platinum.dev/mcp' },
+  capabilities: { tools: {} },
+}, 200, { 'cache-control': 'public, max-age=3600' }));
+
 // CORS for browser fetches from the dashboard (web.<your-domain> by default)
 // → api.<your-domain>. EXPLICIT allowlist via PT_DASHBOARD_ORIGINS — never
 // trust the cookie domain alone, because *.sbx.<your-domain> is a sandbox
@@ -803,7 +857,10 @@ const authMiddleware = async (c: any, next: any) => {
   if (PUBLIC_AUTH_PATHS.has(path)) return next();
   if (PUBLIC_AUTH_PATTERNS.some((re) => re.test(path))) return next();
   const auth = await authenticateRequest(c.req.header('authorization'), c.req.header('cookie'), c.req.raw);
-  if (!auth) return c.json({ error: 'unauthorized' }, 401);
+  if (!auth) {
+    c.header('WWW-Authenticate', 'Bearer resource_metadata="https://api.platinum.dev/.well-known/oauth-protected-resource"');
+    return c.json({ error: 'unauthorized' }, 401);
+  }
   // Host-credential confinement. A `host:*` key / `htok_` bootstrap token is a
   // machine credential on hardware that runs untrusted guests; it may reach
   // ONLY the host-agent's own endpoints. Enforced here, at the single point
@@ -829,6 +886,12 @@ const authMiddleware = async (c: any, next: any) => {
 // endpoint with no concurrency backstop at all. Overload throws and app.onError
 // turns it into 503.
 app.all('/api/auth/*', async (c: any) => withAuthSlot('session', () => betterAuth.handler(c.req.raw)));
+
+// Remote MCP transport — authenticated with the same scoped bearer API keys as
+// REST. It intentionally lives outside /v1/* middleware because the transport
+// authenticates before initialization. Its tools then call the normal /v1
+// routes, where scope, spend, audit, and tenant gates are enforced.
+app.all('/mcp', (c: any) => handleMcpHttp(c.req.raw));
 
 // Stripe webhook — PUBLIC, registered BEFORE the /v1/* authMiddleware so it
 // bypasses auth (Stripe authenticates via its signature, verified inside the

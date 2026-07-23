@@ -1,11 +1,12 @@
 import type { MetadataRoute } from 'next';
 import { source } from '@/lib/source';
+import { SITE_ORIGIN } from '@/lib/site';
 
 // Sitemap: landing + marketing pages at full weight, every docs page from the
 // fumadocs source loader beneath. Docs URLs come from the same tree the
 // sidebar renders, so a new doc is in the sitemap the moment it ships.
 export default function sitemap(): MetadataRoute.Sitemap {
-  const base = 'https://platinum.dev';
+  const base = SITE_ORIGIN;
   const marketing: MetadataRoute.Sitemap = [
     { url: `${base}/`, priority: 1, changeFrequency: 'weekly' },
     { url: `${base}/contact`, priority: 0.6, changeFrequency: 'monthly' },
