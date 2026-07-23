@@ -90,8 +90,12 @@ export type OrgQuota = {
   templates: OrgQuotaField;
   // Max size of ONE sandbox this org's tier allows (display-only).
   perSandbox?: { maxCpu: number; maxRamMb: number; maxDiskGb: number };
-  // Aggregate resource pool: total vCPU/RAM in use vs the org's pool (cap null = unlimited).
-  pool?: { cpu: { used: number; cap: number | null }; ramMb: { used: number; cap: number | null } };
+  // Aggregate resource pool: total vCPU/RAM/disk in use vs the org's pool (cap null = unlimited).
+  pool?: {
+    cpu: { used: number; cap: number | null };
+    ramMb: { used: number; cap: number | null };
+    diskGb: { used: number; cap: number | null };
+  };
 };
 
 export type OrganizationTabProps = {
@@ -205,6 +209,40 @@ function QuotaCell({ label, field }: { label: string; field?: OrgQuotaField }) {
       </div>
       <div className="mt-2">
         <SegmentBar used={used} cap={cap} />
+      </div>
+    </div>
+  );
+}
+
+// A resource-pool cell — total vCPU / RAM / disk IN USE. Big used value + unit; a
+// "/ cap" + bar when the tier caps it, or a dim "unlimited" when the pool is open
+// (enterprise). `field` undefined → skeleton. This is the Daytona-style resource view.
+function ResourceCell({ label, unit, field }: {
+  label: string;
+  unit: string;
+  field?: { used: number; cap: number | null };
+}) {
+  const has = !!field;
+  const used = field?.used ?? 0;
+  const cap = field?.cap ?? null;
+  return (
+    <div className="frame px-3 py-3 bg-zinc-950/40">
+      <div className="text-[10px] uppercase tracking-wider text-zinc-500">{label}</div>
+      <div className="mt-1 flex items-baseline gap-1">
+        {has ? (
+          <>
+            <span className="text-[20px] text-zinc-100 tabular-nums">{used}</span>
+            <span className="text-[11px] text-zinc-600">{unit}</span>
+            {cap != null && <span className="text-[12px] text-zinc-600 tabular-nums ml-0.5">/ {cap}</span>}
+          </>
+        ) : (
+          <span className="skeleton skel-value fade-in" style={{ width: '56px' }} />
+        )}
+      </div>
+      <div className="mt-2">
+        {cap != null
+          ? <SegmentBar used={used} cap={cap} />
+          : <div className="h-3.5 flex items-center text-[10px] uppercase tracking-wider text-zinc-700">unlimited</div>}
       </div>
     </div>
   );
@@ -651,36 +689,28 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
                 ? <span className="text-[11px] text-red-400/80">couldn’t load usage</span>
                 : !quota && <span className="skeleton skel-line" style={{ width: '64px', height: '1.1rem', display: 'inline-block', verticalAlign: 'middle' }} />}
           </div>
-          <div className="grid grid-cols-2 gap-2">
-            <QuotaCell label="Sandboxes" field={quota?.sandboxes} />
-            <QuotaCell label="Templates" field={quota?.templates} />
+          {/* Resource usage — total vCPU / RAM / Storage across running sandboxes (the
+              org pool). This is the PRIMARY view (Daytona-style); counts are secondary. */}
+          <div className="grid grid-cols-3 gap-2">
+            <ResourceCell label="vCPU" unit="vCPU" field={quota?.pool?.cpu} />
+            <ResourceCell label="Memory" unit="GB" field={quota?.pool
+              ? { used: Math.round(quota.pool.ramMb.used / 1024), cap: quota.pool.ramMb.cap != null ? Math.round(quota.pool.ramMb.cap / 1024) : null }
+              : undefined} />
+            <ResourceCell label="Storage" unit="GB" field={quota?.pool?.diskGb} />
           </div>
-          {/* Per-sandbox size ceiling — one thin line, not a bar (it's a limit,
-              not usage). Only render once loaded; stays quiet if absent. */}
+          {/* Counts + per-sandbox ceiling — secondary, compact lines. */}
+          <div className="mt-3 flex items-center gap-x-5 gap-y-1 flex-wrap text-[11px]">
+            <span className="text-zinc-500"><span className="text-[10px] uppercase tracking-wider text-zinc-600 mr-1.5">Sandboxes</span><span className="text-zinc-300 tabular-nums">{quota?.sandboxes?.used ?? '—'}</span><span className="text-zinc-600 tabular-nums"> / {quota?.sandboxes?.cap ?? '—'}</span></span>
+            <span className="text-zinc-500"><span className="text-[10px] uppercase tracking-wider text-zinc-600 mr-1.5">Templates</span><span className="text-zinc-300 tabular-nums">{quota?.templates?.used ?? '—'}</span><span className="text-zinc-600 tabular-nums"> / {quota?.templates?.cap ?? '—'}</span></span>
+          </div>
           {quota?.perSandbox && (
-            <div className="mt-2 flex items-center gap-2 flex-wrap">
+            <div className="mt-1 flex items-center gap-2 flex-wrap">
               <span className="text-[10px] uppercase tracking-wider text-zinc-600">Max / sandbox</span>
               <span className="text-[11px] text-zinc-400 tabular-nums">
-                {quota.perSandbox.maxCpu} vCPU · {Math.round(quota.perSandbox.maxRamMb / 1024)} GB RAM · {quota.perSandbox.maxDiskGb} GB disk
+                {quota.perSandbox.maxCpu} vCPU · {Math.round(quota.perSandbox.maxRamMb / 1024)} GB · {quota.perSandbox.maxDiskGb} GB
               </span>
             </div>
           )}
-          {/* Aggregate resource pool — total vCPU/RAM running now vs the org pool.
-              Enterprise pool is unlimited (cap null) → shows the live footprint + "pooled". */}
-          {quota?.pool && (() => {
-            const gb = (mb: number) => Math.round(mb / 1024);
-            const c = quota.pool.cpu, r = quota.pool.ramMb;
-            const unlimited = c.cap == null && r.cap == null;
-            return (
-              <div className="mt-1 flex items-center gap-2 flex-wrap">
-                <span className="text-[10px] uppercase tracking-wider text-zinc-600">In use</span>
-                <span className="text-[11px] text-zinc-400 tabular-nums">
-                  {c.used}{c.cap != null ? ` / ${c.cap}` : ''} vCPU · {gb(r.used)}{r.cap != null ? ` / ${gb(r.cap)}` : ''} GB RAM
-                </span>
-                {unlimited && <span className="text-[10px] uppercase tracking-wider text-zinc-700">pooled · unlimited</span>}
-              </div>
-            );
-          })()}
         </div>
       </Card>
       )}

@@ -290,24 +290,27 @@ function overSpecCap(orgId: string, cpu: number, ramMb: number, diskGb: number):
 // on unlimited it does zero DB work.
 async function poolViolation(
   exec: { execute: (q: any) => Promise<any> },
-  orgId: string, addCpu: number, addRamMb: number, excludeSbxId?: string,
-): Promise<{ resource: 'cpu' | 'ram_mb'; used: number; adding: number; cap: number } | null> {
+  orgId: string, addCpu: number, addRamMb: number, addDiskGb: number, excludeSbxId?: string,
+): Promise<{ resource: 'cpu' | 'ram_mb' | 'disk_gb'; used: number; adding: number; cap: number } | null> {
   const cap = orgPoolLimits(orgId);
-  if (cap.maxTotalCpu <= 0 && cap.maxTotalRamMb <= 0) return null; // unlimited → no query
+  if (cap.maxTotalCpu <= 0 && cap.maxTotalRamMb <= 0 && cap.maxTotalDiskGb <= 0) return null; // unlimited → no query
   const rows = await exec.execute(sqlExpr`
-    SELECT COALESCE(SUM(cpu), 0)::int AS cpu, COALESCE(SUM(ram_mb), 0)::int AS ram_mb
+    SELECT COALESCE(SUM(cpu), 0)::int AS cpu, COALESCE(SUM(ram_mb), 0)::int AS ram_mb, COALESCE(SUM(disk_gb), 0)::int AS disk_gb
       FROM sandboxes
      WHERE org_id = ${orgId}
        AND deleted_at IS NULL
        AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
        AND id <> COALESCE(${excludeSbxId ?? null}, '__none__')
   `) as any;
-  const used = (rows as any[])[0] ?? { cpu: 0, ram_mb: 0 };
+  const used = (rows as any[])[0] ?? { cpu: 0, ram_mb: 0, disk_gb: 0 };
   if (cap.maxTotalCpu > 0 && used.cpu + addCpu > cap.maxTotalCpu) {
     return { resource: 'cpu', used: used.cpu, adding: addCpu, cap: cap.maxTotalCpu };
   }
   if (cap.maxTotalRamMb > 0 && used.ram_mb + addRamMb > cap.maxTotalRamMb) {
     return { resource: 'ram_mb', used: used.ram_mb, adding: addRamMb, cap: cap.maxTotalRamMb };
+  }
+  if (cap.maxTotalDiskGb > 0 && used.disk_gb + addDiskGb > cap.maxTotalDiskGb) {
+    return { resource: 'disk_gb', used: used.disk_gb, adding: addDiskGb, cap: cap.maxTotalDiskGb };
   }
   return null;
 }
@@ -1010,7 +1013,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     type SpawnOutcome =
       | { kind: 'cap_exceeded';      count: number; cap: number }
       | { kind: 'inflight_exceeded'; inflight: number; cap: number }
-      | { kind: 'pool_exceeded';     resource: 'cpu' | 'ram_mb'; used: number; adding: number; cap: number }
+      | { kind: 'pool_exceeded';     resource: 'cpu' | 'ram_mb' | 'disk_gb'; used: number; adding: number; cap: number }
       | { kind: 'insufficient_credits' }
       | { kind: 'volume_bad';        volId: string; state: string }
       | { kind: 'volume_multihost' }
@@ -1095,7 +1098,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // may hold RUNNING at once. 0 = unlimited (enterprise/default → skipped, so Kortix
         // is never gated). Race-safe: inside the same per-org advisory lock as the count /
         // inflight gates, so SUM+INSERT is atomic.
-        const pv = await poolViolation(tx, auth.orgId, body.cpu, body.ram_mb);
+        const pv = await poolViolation(tx, auth.orgId, body.cpu, body.ram_mb, body.disk_gb);
         if (pv) { outcome = { kind: 'pool_exceeded', ...pv }; return; }
         // (Prepaid-credit gate runs PRE-tx above — an in-tx copy here poisoned
         // the transaction on transient query errors; see the gate's comment.)
@@ -1403,7 +1406,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: `too many starts in flight (${outcome.inflight}/${outcome.cap}) — wait a few seconds, or ask the operator to raise PT_ORG_MAX_INFLIGHT`, inflight: outcome.inflight, cap: outcome.cap }, 429);
     }
     if (outcome.kind === 'pool_exceeded') {
-      const unit = outcome.resource === 'cpu' ? 'vCPU' : 'MB RAM';
+      const unit = outcome.resource === 'cpu' ? 'vCPU' : outcome.resource === 'disk_gb' ? 'GB disk' : 'MB RAM';
       return c.json({
         error: `org resource pool exhausted — ${outcome.used}/${outcome.cap} ${unit} in use, this sandbox needs ${outcome.adding} more. Stop some sandboxes or ask the operator to raise your tier.`,
         code: 'pool_exceeded', resource: outcome.resource, used: outcome.used, adding: outcome.adding, cap: outcome.cap,
@@ -2359,10 +2362,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // it IS in the running-sum — exclude it and add its size (others' total + this box).
     // On reject, roll the claim back to 'stopped' (mirrors the capacity-503 path below).
     if (auth.role !== 'admin') {
-      const pv = await poolViolation(db, auth.orgId, fresh!.cpu, fresh!.ramMb, id);
+      const pv = await poolViolation(db, auth.orgId, fresh!.cpu, fresh!.ramMb, fresh!.diskGb, id);
       if (pv) {
         await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
-        return c.json({ error: `org resource pool exhausted — ${pv.used}/${pv.cap} ${pv.resource === 'cpu' ? 'vCPU' : 'MB RAM'} in use, starting this needs ${pv.adding} more. Stop some sandboxes or ask the operator to raise your tier.`, code: 'pool_exceeded', resource: pv.resource, used: pv.used, adding: pv.adding, cap: pv.cap }, 429);
+        return c.json({ error: `org resource pool exhausted — ${pv.used}/${pv.cap} ${pv.resource === 'cpu' ? 'vCPU' : pv.resource === 'disk_gb' ? 'GB disk' : 'MB RAM'} in use, starting this needs ${pv.adding} more. Stop some sandboxes or ask the operator to raise your tier.`, code: 'pool_exceeded', resource: pv.resource, used: pv.used, adding: pv.adding, cap: pv.cap }, 429);
       }
     }
     // Re-reserve the capacity that /stop released — fail-closed if the host is
@@ -2469,8 +2472,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (over) return err(c, 400, 'spec_over_tier_cap', `${over.field}=${over.value} exceeds your plan's per-sandbox limit (${over.cap})`, { field: over.field, requested: over.value, cap: over.cap });
       // Growing + booting this box re-enters the org pool at its NEW size (it's stopped
       // now, so not yet counted — exclude it defensively and add the new size).
-      const pv = await poolViolation(db, auth.orgId, newCpu, newRam, id);
-      if (pv) return err(c, 429, 'pool_exceeded', `org resource pool exhausted — ${pv.used}/${pv.cap} ${pv.resource === 'cpu' ? 'vCPU' : 'MB RAM'} in use, this resize needs ${pv.adding} more`, { resource: pv.resource, used: pv.used, adding: pv.adding, cap: pv.cap });
+      const pv = await poolViolation(db, auth.orgId, newCpu, newRam, newDisk, id);
+      if (pv) return err(c, 429, 'pool_exceeded', `org resource pool exhausted — ${pv.used}/${pv.cap} ${pv.resource === 'cpu' ? 'vCPU' : pv.resource === 'disk_gb' ? 'GB disk' : 'MB RAM'} in use, this resize needs ${pv.adding} more`, { resource: pv.resource, used: pv.used, adding: pv.adding, cap: pv.cap });
     }
     // Atomically claim stopped|failed-start → starting so a concurrent /start or
     // /resize can't both reserve capacity + boot (same race the /start claim guards).

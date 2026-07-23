@@ -127,6 +127,7 @@ test('pool: free caps the aggregate (32 vCPU / 64 GiB)', async () => {
   const p = orgPoolLimits(POOL_ORG);
   expect(p.maxTotalCpu).toBe(32);
   expect(p.maxTotalRamMb).toBe(65536);
+  expect(p.maxTotalDiskGb).toBe(320);
 });
 
 test('pool: pro is higher (128 vCPU / 256 GiB)', async () => {
@@ -141,6 +142,7 @@ test('pool: enterprise is UNLIMITED (0) — Kortix is never gated', async () => 
   const p = orgPoolLimits(POOL_ORG);
   expect(p.maxTotalCpu).toBe(0);
   expect(p.maxTotalRamMb).toBe(0);
+  expect(p.maxTotalDiskGb).toBe(0);
 });
 
 test('pool: a tier maxTotalCpu:0 stays 0 (unlimited), NOT the default — 0 is authoritative', async () => {

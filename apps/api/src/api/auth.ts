@@ -312,12 +312,12 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // enforcement + per-host cpu_allocated use — stopped/archived free it).
     const poolUsed = (async () => {
       const rows = await db.execute<any>(sql`
-        SELECT COALESCE(SUM(cpu),0)::int AS cpu, COALESCE(SUM(ram_mb),0)::int AS ram_mb
+        SELECT COALESCE(SUM(cpu),0)::int AS cpu, COALESCE(SUM(ram_mb),0)::int AS ram_mb, COALESCE(SUM(disk_gb),0)::int AS disk_gb
           FROM sandboxes
          WHERE org_id = ${auth.orgId} AND deleted_at IS NULL
            AND state NOT IN ('failed-start','archived','archiving','stopped','deleted')`);
-      const r = (rows as any[])[0] ?? { cpu: 0, ram_mb: 0 };
-      return { cpu: Number(r.cpu), ramMb: Number(r.ram_mb) };
+      const r = (rows as any[])[0] ?? { cpu: 0, ram_mb: 0, disk_gb: 0 };
+      return { cpu: Number(r.cpu), ramMb: Number(r.ram_mb), diskGb: Number(r.disk_gb) };
     })();
     // Independent counts — run concurrently (mirrors the enforcement queries in
     // sandboxes.ts cap/inflight gates and templates.ts:67 non-derived ready/building).
@@ -348,8 +348,9 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       templates: { used: templatesUsed, cap: caps.templates },
       perSandbox: { maxCpu: spec.maxCpu, maxRamMb: spec.maxRamMb, maxDiskGb: spec.maxDiskGb },
       pool: {
-        cpu:   { used: used.cpu,   cap: pool.maxTotalCpu   > 0 ? pool.maxTotalCpu   : null },
-        ramMb: { used: used.ramMb, cap: pool.maxTotalRamMb > 0 ? pool.maxTotalRamMb : null },
+        cpu:    { used: used.cpu,    cap: pool.maxTotalCpu    > 0 ? pool.maxTotalCpu    : null },
+        ramMb:  { used: used.ramMb,  cap: pool.maxTotalRamMb  > 0 ? pool.maxTotalRamMb  : null },
+        diskGb: { used: used.diskGb, cap: pool.maxTotalDiskGb > 0 ? pool.maxTotalDiskGb : null },
       },
     });
   })
