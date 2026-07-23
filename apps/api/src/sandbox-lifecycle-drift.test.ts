@@ -25,7 +25,7 @@ test('#1 /start triggers unarchive on archive_s3_key + a snap-untrustworthy stat
   // and did a local-snap start → 'read stop-meta: no such file').
   const i = SANDBOXES.indexOf("post('/:id/start'");
   expect(i, "/start route must exist").toBeGreaterThan(-1);
-  const seg = SANDBOXES.slice(i, i + 9500);
+  const seg = SANDBOXES.slice(i, i + 11000);
   expect(/const needsUnarchive =\s*!!sbx\.archiveS3Key/.test(seg),
     'needsUnarchive must gate on sbx.archiveS3Key').toBe(true);
   expect(/needsUnarchive[\s\S]*sbx\.state === 'archived'[\s\S]*sbx\.state === 'failed-start'/.test(seg),
@@ -36,7 +36,7 @@ test('#1 /start triggers unarchive on archive_s3_key + a snap-untrustworthy stat
 
 test('#1 /start still prefers the original host + chains a start after unarchive', () => {
   const i = SANDBOXES.indexOf("post('/:id/start'");
-  const seg = SANDBOXES.slice(i, i + 9500);
+  const seg = SANDBOXES.slice(i, i + 11000);
   // original-host preference: reschedule only when the orig host is not alive.
   expect(seg.includes('const origAlive'), 'keeps original-host preference').toBe(true);
   // chains start: enqueues sandbox.unarchive, then a sandbox.start after.
@@ -53,8 +53,9 @@ test('#1 /start carries snap_refs so a missing local stop-snap self-heals from S
   // instead of hitting 'read stop-meta: ENOENT' → failed-start.
   const i = SANDBOXES.indexOf("post('/:id/start'");
   // Window must reach the FINAL enqueue (past the long unarchive comment blocks +
-  // capacity reserve). Measured delta to startSnapRefs ~8.3k chars.
-  const seg = SANDBOXES.slice(i, i + 9500);
+  // the aggregate-pool re-check + capacity reserve). Grew when the org resource-pool
+  // gate was added to /start (2026-07-23); delta to the start payload ~9.6k chars.
+  const seg = SANDBOXES.slice(i, i + 11000);
   expect(/const startSnapRefs =[\s\S]*snapRefsRootfsKey/.test(seg),
     '/start must build snapRefs from snap_refs columns').toBe(true);
   expect(/op: 'sandbox\.start',[\s\S]*startSnapRefs \? \{ snapRefs: startSnapRefs \}/.test(seg),

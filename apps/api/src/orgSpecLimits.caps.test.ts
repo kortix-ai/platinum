@@ -12,7 +12,7 @@
 // This drives the REAL resolver to lock in the numbers those gates read. Same
 // stubbed-db harness as orgLimits.caps.test.ts. No Postgres.
 
-import { test, expect, mock, beforeAll } from 'bun:test';
+import { test, expect, mock, beforeAll, afterAll } from 'bun:test';
 
 let cfgRows: Array<{ key: string; value: unknown }> = [];
 mock.module('./db/client', () => {
@@ -30,6 +30,12 @@ async function seed(rows: Array<{ key: string; value: unknown }>) {
 const ORG = 'org_spec_test';
 
 beforeAll(async () => { await seed([]); });
+// CRITICAL: reset the SHARED config cache back to defaults after this file. bun runs the
+// whole unit suite in ONE process, so leftover tier/pool caps here leak into other files'
+// sandboxes.ts create paths (orgSpecLimits/orgPoolLimits/orgLimits all read this cache) —
+// e.g. sandbox-lifecycle-drift's create then 429s on a stray pool cap. seed([]) restores
+// the unlimited/default state so no other file inherits our seeds.
+afterAll(async () => { await seed([]); });
 
 test('DEFAULT spec caps equal the create-schema max (no-op until a tier lowers them)', async () => {
   await seed([]);
