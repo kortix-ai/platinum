@@ -432,16 +432,31 @@ func heavyOp(f func() error) error {
 // directly in it, so crun's `write /sys/fs/cgroup/pt-builds.slice/cgroup.procs`
 // returns EBUSY ("Device or resource busy") and the build dies — surfacing either
 // as `exit status 1` at container creation or, a beat later, `container exited on
-// killed`. Nesting one level down into a leaf we own (pt-builds.slice/build) sidesteps
-// the rule while keeping every build process UNDER pt-builds.slice, so the CPU/IO cap
-// is fully preserved (verified live: build proc host cgroup = 0::/pt-builds.slice/build).
-// A single fixed leaf is safe for concurrent builds: crun writes build procs directly
-// into the leaf (no per-build sub-cgroup), so the leaf never becomes non-leaf itself.
+// killed`. Nesting one level down into a leaf we own sidesteps the rule while keeping
+// every build process UNDER pt-builds.slice, so the CPU/IO cap is fully preserved
+// (verified live: build proc host cgroup = 0::/pt-builds.slice/b-<n>).
+//
+// CRITICAL #2 (isolated on prod 2026-07-23): the leaf MUST be UNIQUE PER BUILD, never a
+// shared fixed name. crun writes each build's procs DIRECTLY into --cgroup-parent (no
+// per-container sub-cgroup, confirmed by the EBUSY path above), so two concurrent builds
+// pointed at the SAME leaf land in the SAME cgroup. When either build finishes, crun's
+// cgroup-v2 teardown does `cgroup.kill` on that shared cgroup and SIGKILLs the OTHER
+// build's processes → `container exited on killed` (proven: bpftrace showed build B's
+// crun killing build A's sleep/sh). Kortix warm-pool builds run buildGate-many at once,
+// so a shared leaf cross-killed them constantly. A per-build leaf keyed on the wall clock
+// gives each build its own cgroup that only its own crun ever tears down. crun rmdir's it
+// on exit; a crashed build leaves an empty dir (harmless, cleared on slice teardown).
+var buildLeafSeq atomic.Uint64
+
 func podmanCgroupParentArgs() []string {
 	if !useBuildSlice() {
 		return nil
 	}
-	return []string{"--cgroup-manager=cgroupfs", "--cgroup-parent=pt-builds.slice/build"}
+	// time.Now() for human-readable ordering + an atomic counter so two builds that
+	// start within the same nanosecond STILL get distinct leaves (collision would
+	// re-introduce the cross-kill this guards against).
+	leaf := fmt.Sprintf("pt-builds.slice/b-%d-%d", time.Now().UnixNano(), buildLeafSeq.Add(1))
+	return []string{"--cgroup-manager=cgroupfs", "--cgroup-parent=" + leaf}
 }
 
 // lowPrioBuildCommand builds an *exec.Cmd for a build subprocess wrapped so its

@@ -18,18 +18,29 @@ import (
 // The invariant: the parent MUST be a LEAF CHILD one level under pt-builds.slice
 // (never the bare slice), so crun can hold processes there AND the build stays under
 // pt-builds.slice's CPU/IO cap (verified live: build proc host cgroup =
-// 0::/pt-builds.slice/build).
-func TestBuildCgroupParentIsLeafChild(t *testing.T) {
-	orig := useBuildSliceV.Load()
-	defer func() { useBuildSliceV.Store(orig) }()
-
-	useBuildSliceV.Store(true)
+// 0::/pt-builds.slice/b-<n>).
+//
+// 2026-07-23: the leaf must ALSO be UNIQUE PER BUILD. A shared fixed leaf let two
+// concurrent builds land in the same cgroup, so one build's crun teardown
+// (cgroup-v2 cgroup.kill) SIGKILLed the OTHER build → `container exited on killed`
+// (proven with bpftrace). The uniqueness assertion below fences that regression.
+func cgroupParentOf(t *testing.T) string {
+	t.Helper()
 	parent := ""
 	for _, a := range podmanCgroupParentArgs() {
 		if strings.HasPrefix(a, "--cgroup-parent=") {
 			parent = strings.TrimPrefix(a, "--cgroup-parent=")
 		}
 	}
+	return parent
+}
+
+func TestBuildCgroupParentIsLeafChild(t *testing.T) {
+	orig := useBuildSliceV.Load()
+	defer func() { useBuildSliceV.Store(orig) }()
+
+	useBuildSliceV.Store(true)
+	parent := cgroupParentOf(t)
 	if parent == "" {
 		t.Fatal("expected a --cgroup-parent= arg when useBuildSlice is true")
 	}
@@ -42,6 +53,17 @@ func TestBuildCgroupParentIsLeafChild(t *testing.T) {
 	leaf := strings.TrimPrefix(parent, "pt-builds.slice/")
 	if leaf == "" || strings.Contains(leaf, "/") {
 		t.Fatalf("cgroup-parent %q must be exactly ONE leaf level below the slice, got leaf %q", parent, leaf)
+	}
+
+	// UNIQUENESS: every call must yield a DISTINCT leaf, else concurrent builds share
+	// a cgroup and cross-kill on teardown. Hammer it to catch same-nanosecond collisions.
+	seen := map[string]bool{parent: true}
+	for i := 0; i < 1000; i++ {
+		p := cgroupParentOf(t)
+		if seen[p] {
+			t.Fatalf("REGRESSION: cgroup-parent %q repeated — a shared leaf lets concurrent builds cross-kill (container exited on killed)", p)
+		}
+		seen[p] = true
 	}
 
 	// dev fallback: slice not loaded => no cgroup args at all (unchanged behaviour).
