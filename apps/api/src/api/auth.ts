@@ -19,7 +19,7 @@ import { normalizeScopes, SCOPE_RESOURCES, SCOPE_PRESETS } from '../scopes';
 import { emailEnabled } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
 import { createInvite } from '../invites';
-import { orgLimits, cfgJson, K, appsEnabled, volumesEnabled } from '../config';
+import { orgLimits, orgSpecLimits, cfgJson, K, appsEnabled, volumesEnabled } from '../config';
 
 export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
@@ -325,11 +325,15 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
            AND build_spec->>'derived_from' IS NULL`),
     ]);
 
+    // Per-sandbox SIZE ceiling (max cpu/ram/disk of ONE sandbox) — display-only, so a
+    // user can see the biggest box their tier allows alongside the count usage.
+    const spec = orgSpecLimits(auth.orgId);
     return c.json({
       tier,
       sandboxes: { used: sandboxesUsed, cap: caps.sandboxes },
       inflight:  { used: inflightUsed,  cap: caps.inflight },
       templates: { used: templatesUsed, cap: caps.templates },
+      perSandbox: { maxCpu: spec.maxCpu, maxRamMb: spec.maxRamMb, maxDiskGb: spec.maxDiskGb },
     });
   })
 

@@ -88,6 +88,8 @@ export type OrgQuota = {
   sandboxes: OrgQuotaField;
   inflight: OrgQuotaField;
   templates: OrgQuotaField;
+  // Max size of ONE sandbox this org's tier allows (display-only).
+  perSandbox?: { maxCpu: number; maxRamMb: number; maxDiskGb: number };
 };
 
 export type OrganizationTabProps = {
@@ -651,6 +653,16 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
             <QuotaCell label="Sandboxes" field={quota?.sandboxes} />
             <QuotaCell label="Templates" field={quota?.templates} />
           </div>
+          {/* Per-sandbox size ceiling — one thin line, not a bar (it's a limit,
+              not usage). Only render once loaded; stays quiet if absent. */}
+          {quota?.perSandbox && (
+            <div className="mt-2 flex items-center gap-2 flex-wrap">
+              <span className="text-[10px] uppercase tracking-wider text-zinc-600">Max / sandbox</span>
+              <span className="text-[11px] text-zinc-400 tabular-nums">
+                {quota.perSandbox.maxCpu} vCPU · {Math.round(quota.perSandbox.maxRamMb / 1024)} GB RAM · {quota.perSandbox.maxDiskGb} GB disk
+              </span>
+            </div>
+          )}
         </div>
       </Card>
       )}
