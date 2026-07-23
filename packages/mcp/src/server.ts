@@ -19,6 +19,7 @@ import { z } from 'zod';
 import {
   Platinum, Sandbox, PlatinumError, ConflictError, NotFoundError,
 } from '@platinum-dev/sdk';
+export { Platinum };
 import { toolErrorMessage, isSandboxNotFound } from './errors.js';
 import { capBytes, capList, capStrings, truncationNote, utf8Window, MAX_TEXT_BYTES } from './output.js';
 import { DefaultSandboxManager, DEFAULT_TAG } from './defaultSandbox.js';

@@ -6,8 +6,7 @@
 // through @platinum-dev/sdk, so stdio and HTTP expose one tool contract.
 
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
-import { Platinum } from '@platinum-dev/sdk';
-import { buildServer, mcpFetch } from '@platinum-dev/mcp';
+import { buildServer, mcpFetch, Platinum } from '../../../packages/mcp/src/server.ts';
 import { authenticateRequest } from './auth';
 import { isDashboardOrigin } from './dashboardOrigins';
 

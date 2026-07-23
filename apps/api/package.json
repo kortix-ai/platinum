@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "postinstall": "bun install --cwd ../../packages/sdk-ts && bun run --cwd ../../packages/sdk-ts build",
+    "postinstall": "bun install --cwd ../../packages/sdk-ts && bun run --cwd ../../packages/sdk-ts build && bun install --cwd ../../packages/mcp",
     "dev": "bun --watch src/server.ts",
     "start": "bun src/server.ts",
     "db:migrate": "bun src/db/migrate.ts",
@@ -14,8 +14,6 @@
   "dependencies": {
     "@bufbuild/protobuf": "^2.12.1",
     "@modelcontextprotocol/sdk": "1.29.0",
-    "@platinum-dev/mcp": "file:../../packages/mcp",
-    "@platinum-dev/sdk": "file:../../packages/sdk-ts",
     "@sentry/bun": "^10.65.0",
     "better-auth": "^1.6.11",
     "drizzle-orm": "^0.36.4",
