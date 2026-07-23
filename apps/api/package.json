@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
+    "postinstall": "bun install --cwd ../../packages/sdk-ts && bun run --cwd ../../packages/sdk-ts build",
     "dev": "bun --watch src/server.ts",
     "start": "bun src/server.ts",
     "db:migrate": "bun src/db/migrate.ts",
