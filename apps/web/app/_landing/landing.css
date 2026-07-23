@@ -917,7 +917,6 @@
 .landing-root .pt-hud, .landing-root .pt-quote,
 .landing-root .pt-copy-btn,
 .landing-root .pt-fcard-word, .landing-root .pt-ucard-title,
-.landing-root .pt-nf-path,
 .landing-root .pt-console, .landing-root .pt-console *,
 .landing-root .pt-left header,
 .landing-root .tabular-nums {
@@ -988,25 +987,7 @@
 
 /* ── 404 (app/not-found.tsx) ─────────────────────────────────────────────
  * The voxel tones come from the hover-tier rules above; only the ground
- * shadow and the layout are local. The path readout is a log line, not a
- * badge: hairline box, mono, the URL that missed in primary text. */
+ * shadow and the layout are local. */
 .landing-root .pt-nf-art { --vox-shadow: rgba(0, 0, 0, 0.55); }
 [data-pt-theme='light'] .landing-root .pt-nf-art { --vox-shadow: rgba(0, 0, 0, 0.12); }
 .landing-root .pt-nf-art svg { display: block; width: 100%; height: auto; }
-
-.landing-root .pt-nf-path {
-  display: inline-flex; align-items: baseline; gap: 12px;
-  max-width: 100%;
-  padding: 7px 13px;
-  border: var(--pt-hair);
-  font-size: 11.5px; letter-spacing: 0.04em;
-  color: var(--pt-500);
-}
-.landing-root .pt-nf-path b {
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: 46ch;
-  font-weight: 400;
-  color: var(--pt-200);
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}

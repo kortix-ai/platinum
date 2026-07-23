@@ -7,7 +7,6 @@
 import './_landing/landing.css';
 import { NotFoundArt } from './_landing/feature-art';
 import ThemeToggle from './_landing/theme-toggle';
-import PathReadout from './_404/path-readout';
 import PtLogo from '@/components/pt-logo';
 
 export const metadata = { title: 'Page not found' };
@@ -51,14 +50,7 @@ export default function NotFound() {
           This URL does not match a page on Platinum.
         </p>
 
-        {/* full-width row so the chip's max-width:100% has something to
-            resolve against — a bare centred flex item is max-content wide and
-            a long path would run off a phone screen */}
-        <div style={{ marginTop: 22, width: '100%', display: 'flex', justifyContent: 'center' }}>
-          <PathReadout />
-        </div>
-
-        <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: 10, marginTop: 26 }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: 10, marginTop: 28 }}>
           <a href="/" className="pt-btn-primary">Back home</a>
           <a href="/docs" className="pt-btn-secondary">Read the docs</a>
         </div>
