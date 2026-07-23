@@ -292,15 +292,14 @@ func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
 		wrap = append(wrap,
 			fmt.Sprintf("--property=MemoryHigh=%dM", ramMb*2+slack-64),
 			fmt.Sprintf("--property=MemoryMax=%dM", ramMb*2+slack),
-			// Kill the WHOLE scope on a memcg OOM, not just its largest task.
-			// Without this the kernel picks one victim, which for CH is a single
-			// vCPU thread: the process survives with a dead vCPU and the guest
-			// wedges, a half-dead VM the agent's dead-process detection never
-			// notices. With oom.group the scope dies cleanly and the VM is
-			// reported as a failed start, which is a state we already handle.
-			// Safe for virtiofsd: launchVirtiofsd puts it in its OWN scope
-			// (pt-vfsd-*), so this can never collaterally kill the daemon.
-			"--property=MemoryOOMGroup=yes",
+			// NOTE (2026-07-23 incident): `--property=MemoryOOMGroup=yes` was added
+			// here (93c9af5) to kill the whole scope cleanly on a memcg OOM. But
+			// `systemd-run --scope -p MemoryOOMGroup=yes` is REJECTED by systemd 255
+			// ("Unknown assignment: MemoryOOMGroup=yes", exit 1) — the scope never
+			// starts, so CH never launches. That broke EVERY VM launch
+			// (creates/restores/boot-tests) on prod. MemoryOOMGroup is not settable
+			// on a transient scope via systemd-run on this build; removed. MemoryMax
+			// alone (already present) remains the memcg backstop.
 		)
 	}
 	args := append([]string{}, wrap...)
