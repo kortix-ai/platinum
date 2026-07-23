@@ -10,6 +10,15 @@ import { preAuthGate, rateLimitCounters, rateAllow } from './rateLimit';
 import { AuthOverloadedError, authSemaphoreCounters, withAuthSlot } from './authSemaphore';
 import { isDashboardOrigin } from './dashboardOrigins';
 import { auth as betterAuth, reconcileAdminEmails } from './auth/index';
+import {
+  oauthProviderAuthServerMetadata,
+  oauthProviderOpenIdConfigMetadata,
+} from '@better-auth/oauth-provider';
+import {
+  oauthAgentAuthMetadata,
+  renderOAuthConsentHtml,
+  renderOAuthLoginHtml,
+} from './oauth';
 import { authRoute } from './api/auth';
 import { sandboxesRoute } from './api/sandboxes';
 import { hostsRoute } from './api/hosts';
@@ -747,12 +756,115 @@ app.get('/.well-known/aec-snapshot-key.json', (c) => {
   catch (e: any) { return c.json({ error: String(e?.message ?? e) }, 500); }
 });
 
-// RFC 9728-style protected-resource discovery for the API-key bearer resource.
-// No authorization_servers field is advertised: Platinum does not currently
-// operate an OAuth authorization server, and social-login providers are not
-// token issuers for third-party agents. /auth.md documents the real key flow.
+// Root aliases for the provider metadata. Better Auth owns the canonical
+// metadata and endpoint list; this wrapper only adds the Auth.md agent_auth
+// extension to RFC 8414 output. Keeping the provider as the source prevents
+// discovery from drifting away from executable routes.
+const oauthServerMetadata = oauthProviderAuthServerMetadata(betterAuth);
+const openIdMetadata = oauthProviderOpenIdConfigMetadata(betterAuth);
+app.get('/.well-known/oauth-authorization-server', async (c) => {
+  const upstream = await oauthServerMetadata(c.req.raw);
+  if (!upstream.ok) return upstream;
+  const body = await upstream.json() as Record<string, unknown>;
+  return c.json({ ...body, ...oauthAgentAuthMetadata() }, 200, {
+    'cache-control': 'public, max-age=300',
+    'access-control-allow-origin': '*',
+  });
+});
+app.get('/.well-known/openid-configuration', async (c) => {
+  const upstream = await openIdMetadata(c.req.raw);
+  if (!upstream.ok) return upstream;
+  return new Response(upstream.body, {
+    status: upstream.status,
+    headers: {
+      'content-type': 'application/json',
+      'cache-control': 'public, max-age=300',
+      'access-control-allow-origin': '*',
+    },
+  });
+});
+
+// Minimal same-origin login and consent screens for the OAuth authorization
+// code flow. They forward Better Auth's signed oauth_query unchanged; the
+// provider verifies its signature before it creates a session or consent.
+function oauthForwardRequest(req: Request, path: string, body: unknown): Request {
+  const headers = new Headers(req.headers);
+  headers.delete('content-length');
+  headers.set('content-type', 'application/json');
+  headers.set('accept', 'text/html,application/xhtml+xml');
+  return new Request(new URL(path, req.url).toString(), {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+  });
+}
+
+app.get('/oauth/login', (c) => {
+  const oauthQuery = new URL(c.req.url).searchParams.toString();
+  if (!oauthQuery.includes('sig=')) return c.html(renderOAuthLoginHtml('', 'Invalid or expired authorization request.'), 400);
+  return c.html(renderOAuthLoginHtml(oauthQuery), 200, { 'cache-control': 'no-store' });
+});
+app.post('/oauth/login', async (c) => {
+  const form = await c.req.parseBody();
+  const oauthQuery = String(form.oauth_query ?? '');
+  if (!oauthQuery.includes('sig=')) return c.html(renderOAuthLoginHtml('', 'Invalid or expired authorization request.'), 400);
+  const response = await betterAuth.handler(oauthForwardRequest(c.req.raw, '/api/auth/sign-in/email', {
+    email: String(form.email ?? ''),
+    password: String(form.password ?? ''),
+    oauth_query: oauthQuery,
+  }));
+  if (response.status >= 400) {
+    return c.html(renderOAuthLoginHtml(oauthQuery, 'Email or password is incorrect.'), response.status as any, {
+      'cache-control': 'no-store',
+    });
+  }
+  return response;
+});
+
+app.get('/oauth/consent', async (c) => {
+  const params = new URL(c.req.url).searchParams;
+  const oauthQuery = params.toString();
+  const clientId = params.get('client_id') ?? '';
+  if (!clientId || !params.has('sig')) {
+    return c.html(renderOAuthConsentHtml({
+      clientId, clientName: 'Unknown client', oauthQuery: '', scopes: [],
+      error: 'Invalid or expired authorization request.',
+    }), 400);
+  }
+  try {
+    const client = await (betterAuth.api as any).getOAuthClientPublic({
+      headers: c.req.raw.headers,
+      query: { client_id: clientId },
+    });
+    const scopes = (params.get('scope') ?? '').split(/\s+/).filter(Boolean);
+    return c.html(renderOAuthConsentHtml({
+      clientId,
+      clientName: client?.client_name ?? client?.name ?? clientId,
+      oauthQuery,
+      scopes,
+    }), 200, { 'cache-control': 'no-store' });
+  } catch {
+    return c.html(renderOAuthConsentHtml({
+      clientId, clientName: clientId, oauthQuery, scopes: [],
+      error: 'Sign in again to review this authorization request.',
+    }), 401, { 'cache-control': 'no-store' });
+  }
+});
+app.post('/oauth/consent', async (c) => {
+  const form = await c.req.parseBody();
+  const oauthQuery = String(form.oauth_query ?? '');
+  if (!oauthQuery.includes('sig=')) return c.json({ error: 'invalid oauth query', code: 'bad_request' }, 400);
+  return betterAuth.handler(oauthForwardRequest(c.req.raw, '/api/auth/oauth2/consent', {
+    accept: String(form.accept ?? '') === 'true',
+    oauth_query: oauthQuery,
+  }));
+});
+
+// RFC 9728 protected-resource discovery for OAuth resource JWTs and the
+// backwards-compatible scoped API-key bearer path.
 app.get('/.well-known/oauth-protected-resource', (c) => c.json({
   resource: 'https://api.platinum.dev',
+  authorization_servers: ['https://api.platinum.dev'],
   bearer_methods_supported: ['header'],
   scopes_supported: [
     '*',
@@ -762,8 +874,8 @@ app.get('/.well-known/oauth-protected-resource', (c) => c.json({
     'apps:read', 'apps:write',
   ],
   resource_name: 'Platinum API',
-  resource_documentation: 'https://platinum.dev/auth.md',
-  'https://platinum.dev/authentication_method': 'api_key',
+  resource_documentation: 'https://www.platinum.dev/auth.md',
+  'https://platinum.dev/authentication_methods': ['oauth2', 'api_key'],
   'https://platinum.dev/api_key_management': 'https://platinum.dev/dashboard',
 }, 200, { 'cache-control': 'public, max-age=3600' }));
 

@@ -11,7 +11,8 @@
 
 import { betterAuth } from 'better-auth';
 import { drizzleAdapter } from 'better-auth/adapters/drizzle';
-import { organization, admin, bearer } from 'better-auth/plugins';
+import { organization, admin, bearer, jwt } from 'better-auth/plugins';
+import { oauthProvider } from '@better-auth/oauth-provider';
 import { createAuthMiddleware, APIError } from 'better-auth/api';
 import { ulid } from 'ulid';
 import { eq, and, or, isNull, ne, inArray, sql } from 'drizzle-orm';
@@ -19,14 +20,18 @@ import { db } from '../db/client';
 import { auditRaw } from '../audit';
 import { grantTrialCredits } from '../credits';
 import { clientIpFromHeaders } from '../rateLimit';
+import {
+  OAUTH_SUPPORTED_SCOPES,
+  oauthIssuer,
+  oauthResource,
+} from '../oauth';
 import * as schema from './schema';
 
 const isProd = process.env.PT_PRODUCTION === '1';
 
 // Resolved baseURL: api.platinum.dev in prod, localhost:3000 in dev. Used by
 // Better Auth to build absolute callback URLs for OAuth + to set cookie domain.
-const BASE_URL = process.env.PT_AUTH_BASE_URL
-  ?? (isProd ? 'https://api.platinum.dev' : 'http://localhost:3000');
+const BASE_URL = oauthIssuer();
 
 // Shared cookie domain so the dashboard at platinum.dev can read the
 // session cookie set by api.platinum.dev. Matches the legacy PT_COOKIE_DOMAIN.
@@ -85,6 +90,33 @@ function assertNoSystemTag(md: unknown): void {
   }
 }
 
+async function oauthOrganizationForSession(
+  userId: string | undefined,
+  session: Record<string, unknown> | undefined,
+): Promise<string | undefined> {
+  if (!userId) return undefined;
+  const active = typeof session?.activeOrganizationId === 'string'
+    ? session.activeOrganizationId
+    : undefined;
+  if (active) {
+    const [membership] = await db.select({ id: schema.bauthMember.id })
+      .from(schema.bauthMember).where(and(
+        eq(schema.bauthMember.userId, userId),
+        eq(schema.bauthMember.organizationId, active),
+      )).limit(1);
+    if (membership) return active;
+  }
+  const [membership] = await db.select({ organizationId: schema.bauthMember.organizationId })
+    .from(schema.bauthMember).where(eq(schema.bauthMember.userId, userId)).limit(1);
+  if (!membership) return undefined;
+  if (typeof session?.id === 'string') {
+    await db.update(schema.bauthSession)
+      .set({ activeOrganizationId: membership.organizationId, updatedAt: new Date() })
+      .where(eq(schema.bauthSession.id, session.id));
+  }
+  return membership.organizationId;
+}
+
 export const auth = betterAuth({
   baseURL: BASE_URL,
   secret: SECRET,
@@ -100,6 +132,11 @@ export const auth = betterAuth({
       organization: schema.bauthOrganization,
       member:       schema.bauthMember,
       invitation:   schema.bauthInvitation,
+      oauthClient:       schema.bauthOAuthClient,
+      oauthRefreshToken: schema.bauthOAuthRefreshToken,
+      oauthAccessToken:  schema.bauthOAuthAccessToken,
+      oauthConsent:      schema.bauthOAuthConsent,
+      jwks:              schema.bauthJwks,
     },
   }),
 
@@ -360,6 +397,33 @@ export const auth = betterAuth({
             }
             break;
           }
+          case '/oauth2/token': {
+            if (failed) break;
+            const accessToken = (ctx.context.returned as any)?.access_token as string | undefined;
+            if (!accessToken || accessToken.split('.').length !== 3) break;
+            // JWTs are signed by the provider before this audit hook. Decode
+            // only to attribute the already-issued event; request auth performs
+            // the actual signature/issuer/audience validation.
+            let payload: Record<string, unknown> = {};
+            try { payload = JSON.parse(Buffer.from(accessToken.split('.')[1], 'base64url').toString('utf8')); }
+            catch { break; }
+            const userId = typeof payload.sub === 'string' ? payload.sub : undefined;
+            const orgId = typeof payload.org_id === 'string' ? payload.org_id : null;
+            const clientId = typeof payload.azp === 'string'
+              ? payload.azp
+              : ((ctx.body as any)?.client_id ?? null);
+            await emit('auth.oauth_token_issued', {
+              userId,
+              orgId,
+              resourceType: 'oauth_client',
+              resourceId: clientId,
+              metadata: {
+                resource: (ctx.body as any)?.resource ?? null,
+                scopes: typeof payload.scope === 'string' ? payload.scope.split(/\s+/).filter(Boolean) : [],
+              },
+            });
+            break;
+          }
           // sign-out is handled in the BEFORE hook (session is gone by now).
           case '/change-password':
             await emit('auth.password_changed', { status: failed ? 'denied' : 'ok' });
@@ -494,6 +558,85 @@ export const auth = betterAuth({
   },
 
   plugins: [
+    // Asymmetric ID-token signing + public JWKS. ES256 is widely supported,
+    // rotates every 30 days, and keeps retired keys verifiable for 30 days.
+    jwt({
+      disableSettingJwtHeader: true,
+      jwt: { issuer: BASE_URL },
+      jwks: {
+        keyPairConfig: { alg: 'ES256' },
+        rotationInterval: 60 * 60 * 24 * 30,
+        gracePeriod: 60 * 60 * 24 * 30,
+      },
+    }),
+
+    // Better Auth's current OAuth 2.1 provider. Agents can register public
+    // clients, but every authorization requires PKCE S256 and explicit user
+    // consent. Passing resource=https://api.platinum.dev produces a short-lived
+    // JWT access token; opaque tokens are deliberately not accepted by our API.
+    oauthProvider({
+      loginPage: `${BASE_URL}/oauth/login`,
+      consentPage: `${BASE_URL}/oauth/consent`,
+      scopes: [...OAUTH_SUPPORTED_SCOPES],
+      validAudiences: [oauthResource(), `${oauthResource()}/mcp`],
+      grantTypes: ['authorization_code', 'refresh_token'],
+      accessTokenExpiresIn: 15 * 60,
+      refreshTokenExpiresIn: 30 * 24 * 60 * 60,
+      allowDynamicClientRegistration: true,
+      allowUnauthenticatedClientRegistration: true,
+      clientRegistrationDefaultScopes: ['openid', 'profile', 'email'],
+      clientRegistrationAllowedScopes: [...OAUTH_SUPPORTED_SCOPES],
+      storeClientSecret: 'hashed',
+      storeTokens: 'hashed',
+      prefix: {
+        opaqueAccessToken: 'pt_oauth_',
+        refreshToken: 'pt_refresh_',
+        clientSecret: 'pt_client_',
+      },
+      clientReference: ({ user, session }) => oauthOrganizationForSession(
+        user?.id,
+        session as unknown as Record<string, unknown> | undefined,
+      ),
+      postLogin: {
+        page: `${BASE_URL}/oauth/consent`,
+        shouldRedirect: () => false,
+        consentReferenceId: async ({ user, session, scopes }) => {
+          const orgId = await oauthOrganizationForSession(
+            user.id,
+            session as unknown as Record<string, unknown>,
+          );
+          const requestsApi = scopes.some((scope) => !['openid', 'profile', 'email', 'offline_access'].includes(scope));
+          if (!orgId) {
+            if (requestsApi) throw new APIError('FORBIDDEN', { message: 'Select an organization before granting API access.' });
+            return undefined;
+          }
+          return orgId;
+        },
+      },
+      customAccessTokenClaims: async ({ user, referenceId, resource }) => {
+        if (!resource) return {};
+        if (!user?.id || !referenceId) {
+          throw new APIError('FORBIDDEN', { message: 'API access requires an active organization.' });
+        }
+        const [membership] = await db.select({ id: schema.bauthMember.id })
+          .from(schema.bauthMember)
+          .where(and(
+            eq(schema.bauthMember.organizationId, referenceId),
+            eq(schema.bauthMember.userId, user.id),
+          )).limit(1);
+        if (!membership) throw new APIError('FORBIDDEN', { message: 'Organization membership is no longer active.' });
+        return { org_id: referenceId };
+      },
+      advertisedMetadata: {
+        scopes_supported: [...OAUTH_SUPPORTED_SCOPES],
+        claims_supported: ['sub', 'iss', 'aud', 'exp', 'iat', 'sid', 'scope', 'azp', 'org_id'],
+      },
+      silenceWarnings: {
+        oauthAuthServerConfig: true,
+        openidConfig: true,
+      },
+    }),
+
     // Multi-org with roles. Maps 1:1 onto our legacy orgs/org_members concept,
     // but with Better Auth handling the active-org switch + invite flow.
     organization({

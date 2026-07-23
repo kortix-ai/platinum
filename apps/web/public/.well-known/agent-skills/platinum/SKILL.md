@@ -12,6 +12,17 @@ Use this skill when the user wants to spin up an isolated Linux environment to:
 - host a small HTTP service with a shareable URL
 - build a custom Docker-based template
 
+## Authentication
+
+For autonomous setup, read <https://www.platinum.dev/auth.md>. Discover OAuth
+metadata at <https://api.platinum.dev/.well-known/oauth-authorization-server>,
+register a public client, and use Authorization Code with PKCE S256. Request
+`resource=https://api.platinum.dev`; a human signs in and approves the scopes.
+Pass the resulting access token anywhere this skill uses `PT_TOKEN`.
+
+A user-managed `pt_live_...` API key remains supported for CLI, CI, and manual
+setup. Never ask a user to paste either credential into chat.
+
 ## Quickstart (TypeScript SDK)
 
 ```ts

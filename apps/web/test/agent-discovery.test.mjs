@@ -31,15 +31,15 @@ describe('agent discovery documents', () => {
     expect(entry.status[0].href).toEndWith('/status.json');
   });
 
-  test('keeps authentication metadata truthful', () => {
+  test('publishes OAuth resource metadata and the executable agent flow', () => {
     expect(PROTECTED_RESOURCE_METADATA.bearer_methods_supported).toEqual(['header']);
-    expect(PROTECTED_RESOURCE_METADATA).not.toHaveProperty('authorization_servers');
-    expect(AUTH_MD).toContain('Agent audience: AI agents');
-    expect(AUTH_MD).toContain('Registration URI:');
-    expect(AUTH_MD).toContain('Credential provisioning URI:');
-    expect(AUTH_MD).toContain('Supported registration method:');
-    expect(AUTH_MD).toContain('Credential type: scoped Platinum API key');
-    expect(AUTH_MD).toContain('does not currently operate an OAuth 2.0 authorization server');
+    expect(PROTECTED_RESOURCE_METADATA.authorization_servers).toEqual(['https://api.platinum.dev']);
+    expect(AUTH_MD).toContain('/api/auth/oauth2/register');
+    expect(AUTH_MD).toContain('/api/auth/oauth2/authorize');
+    expect(AUTH_MD).toContain('PKCE S256');
+    expect(AUTH_MD).toContain('resource=https://api.platinum.dev');
+    expect(AUTH_MD).toContain('pt_live_...');
+    expect(AUTH_MD).not.toContain('does not currently operate an OAuth');
   });
 
   test('publishes current and compatibility MCP card fields', () => {

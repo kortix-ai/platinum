@@ -17,12 +17,14 @@
 
 import { db } from './db/client';
 import { apiKeys, hostBootstrapTokens, auditEvents } from './db/schema';
-import { bauthMember, bauthSession } from './auth/schema';
-import { eq, and, isNull, asc, sql } from 'drizzle-orm';
+import { bauthMember, bauthOAuthClient, bauthSession } from './auth/schema';
+import { eq, and, isNull, asc, sql, gt } from 'drizzle-orm';
+import { oauthProviderResourceClient } from '@better-auth/oauth-provider/resource-client';
 import { sha256Hex } from './crypto';
 import { ulid } from 'ulid';
 import { timingSafeEqual } from 'node:crypto';
 import { withAuthSlot, type AuthLane } from './authSemaphore';
+import { oauthIssuer, oauthResource, platinumScopesFromOAuth } from './oauth';
 
 // Constant-time string compare — avoids leaking how many leading bytes matched
 // via response timing (relevant for the static ADMIN_TOKEN, which is compared
@@ -372,9 +374,70 @@ function logAdminTokenUse(req: Request | undefined): void {
   ).catch(() => {});
 }
 
+// Better Auth OAuth Provider resource-client verification. Only JWT resource
+// tokens enter this path; opaque tokens (issued when a client omits `resource`)
+// are intentionally refused so an attacker cannot turn every API request into
+// an authorization-server introspection call.
+async function authenticateOAuthAccessToken(token: string): Promise<AuthCtx | null> {
+  if (token.split('.').length !== 3) return null;
+  try {
+    const { auth } = await import('./auth/index');
+    const verify = oauthProviderResourceClient(auth).getActions().verifyAccessToken;
+    const resource = oauthResource();
+    const payload = await verify(token, {
+      jwksUrl: `${oauthIssuer()}/api/auth/jwks`,
+      verifyOptions: { audience: [resource, `${resource}/mcp`] },
+    });
+
+    const userId = typeof payload.sub === 'string' ? payload.sub : null;
+    const orgId = typeof payload.org_id === 'string' ? payload.org_id : null;
+    const sessionId = typeof payload.sid === 'string' ? payload.sid : null;
+    const clientId = typeof payload.azp === 'string' ? payload.azp : null;
+    const scope = typeof payload.scope === 'string' ? payload.scope : '';
+    if (!userId || !orgId || !sessionId || !clientId) return null;
+
+    // Signature validation proves the token was issued here. These indexed
+    // reads add live authorization state: revoking the session, disabling the
+    // client, or removing membership takes effect on the next request.
+    const now = new Date();
+    const [[session], [client], [membership]] = await Promise.all([
+      db.select({ id: bauthSession.id }).from(bauthSession).where(and(
+        eq(bauthSession.id, sessionId),
+        eq(bauthSession.userId, userId),
+        gt(bauthSession.expiresAt, now),
+      )).limit(1),
+      db.select({ id: bauthOAuthClient.id }).from(bauthOAuthClient).where(and(
+        eq(bauthOAuthClient.clientId, clientId),
+        eq(bauthOAuthClient.disabled, false),
+      )).limit(1),
+      db.select({ role: bauthMember.role }).from(bauthMember).where(and(
+        eq(bauthMember.organizationId, orgId),
+        eq(bauthMember.userId, userId),
+      )).limit(1),
+    ]);
+    if (!session || !client || !membership) return null;
+
+    return {
+      orgId,
+      apiKeyId: `oauth:${clientId}`,
+      userId,
+      // Do not expose the backing OAuth `sid` as an interactive Platinum
+      // session. Session-only account/password routes must still reject an
+      // OAuth bearer even though live-token validation checks that session.
+      // OAuth claims never promote a caller to platform-admin or host.
+      role: 'org',
+      orgRole: membership.role as AuthCtx['orgRole'],
+      scopes: platinumScopesFromOAuth(scope),
+    };
+  } catch (e: any) {
+    if (process.env.PT_AUTH_DEBUG === '1') console.warn('[oauth] access token rejected:', e?.message);
+    return null;
+  }
+}
+
 // authenticateRequest is the single entry-point the middleware uses. It tries
-// (in priority): Bearer token → Better Auth session (cookie or bearer) →
-// nothing. Returns null if no path resolves to a valid AuthCtx.
+// (in priority): API/admin/host bearer → OAuth resource JWT → Better Auth
+// session (cookie or bearer) → nothing. Returns null if no path resolves.
 export async function authenticateRequest(authHeader: string | undefined, _cookieHeader: string | undefined, rawReq?: Request): Promise<AuthCtx | null> {
   // Host-agent traffic gets its own auth concurrency lane so a flood on /v1
   // cannot stop the fleet from authenticating (a fleet that cannot authenticate
@@ -394,6 +457,10 @@ export async function authenticateRequest(authHeader: string | undefined, _cooki
       // with ADMIN_TOKEN today?" without scrubbing access logs.
       if (bearer === ADMIN_TOKEN) logAdminTokenUse(rawReq);
       return a;
+    }
+    if (bearer.split('.').length === 3) {
+      const oauth = await withAuthSlot(lane, () => authenticateOAuthAccessToken(bearer));
+      if (oauth) return oauth;
     }
   }
   // Better Auth session (cookie). Falls through to the bearer path if the

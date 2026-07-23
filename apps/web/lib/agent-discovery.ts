@@ -35,7 +35,7 @@ Platinum provides hardware-isolated microVM sandboxes for running agent-generate
 
 ## Authentication
 
-Programmatic clients use a scoped Platinum API key in the HTTP \`Authorization: Bearer pt_live_...\` header. Create and revoke keys in the dashboard. See [auth.md](${SITE_ORIGIN}/auth.md) for the exact flow.
+Agents can use OAuth 2.1 Authorization Code with PKCE or a scoped Platinum API key. See [auth.md](${SITE_ORIGIN}/auth.md) for registration, scopes, and token instructions.
 `;
 
 export const HOMEPAGE_MARKDOWN_TOKENS = Math.ceil(HOMEPAGE_MARKDOWN.length / 4);
@@ -67,7 +67,8 @@ export const API_CATALOG = {
 };
 
 export const PROTECTED_RESOURCE_METADATA = {
-  resource: SITE_ORIGIN,
+  resource: API_ORIGIN,
+  authorization_servers: [API_ORIGIN],
   bearer_methods_supported: ['header'],
   scopes_supported: [
     '*',
@@ -82,7 +83,7 @@ export const PROTECTED_RESOURCE_METADATA = {
   ],
   resource_name: 'Platinum API',
   resource_documentation: `${SITE_ORIGIN}/auth.md`,
-  [`${SITE_ORIGIN}/authentication_method`]: 'api_key',
+  [`${SITE_ORIGIN}/authentication_methods`]: ['oauth2', 'api_key'],
   [`${SITE_ORIGIN}/api_key_management`]: `${SITE_ORIGIN}/dashboard`,
 };
 
@@ -100,10 +101,10 @@ export const MCP_SERVER_CARD = {
       headers: [
         {
           name: 'Authorization',
-          value: 'Bearer {api_key}',
+          value: 'Bearer {credential}',
           variables: {
-            api_key: {
-              description: 'A scoped Platinum API key created in the dashboard.',
+            credential: {
+              description: 'An OAuth resource access token or scoped Platinum API key.',
               format: 'string',
               isRequired: true,
               isSecret: true,
@@ -128,29 +129,54 @@ export const MCP_SERVER_CARD = {
 
 export const AUTH_MD = `# Platinum auth.md
 
-Platinum APIs and the remote MCP server are for AI agents and other programmatic clients. They authenticate with scoped Platinum API keys.
+Platinum APIs and the remote MCP server support OAuth 2.1 for AI agents. Scoped Platinum API keys remain available for direct user-managed integrations.
 
-## Agent registration
+## OAuth discovery
 
-- Agent audience: AI agents and other programmatic API clients.
-- Registration URI: ${SITE_ORIGIN}/dashboard#signup
-- Credential provisioning URI: ${SITE_ORIGIN}/dashboard
-- Supported registration method: interactive user signup with verified email or a supported social login.
-- Credential type: scoped Platinum API key.
+- Authorization server: ${API_ORIGIN}
+- Authorization server metadata: ${API_ORIGIN}/.well-known/oauth-authorization-server
+- OpenID Connect metadata: ${API_ORIGIN}/.well-known/openid-configuration
+- Protected resource metadata: ${API_ORIGIN}/.well-known/oauth-protected-resource
+- Public client registration: ${API_ORIGIN}/api/auth/oauth2/register
+- Credential type: OAuth 2.1 public client with a JWT resource access token.
 
-1. Open ${SITE_ORIGIN}/dashboard#signup and create a Platinum account.
-2. Open the API keys panel in the dashboard.
-3. Create a key with the minimum resource scopes your agent needs.
-4. Store the returned \`pt_live_...\` value immediately. Platinum shows it once.
+## Register an agent client
 
-Self-service agent registration is the normal user signup and API-key issuance flow. Platinum does not expose an unauthenticated endpoint that silently creates accounts or credentials.
+Register a public client with RFC 7591 dynamic client registration. Public clients have no client secret and cannot skip consent.
+
+\`\`\`http
+POST ${API_ORIGIN}/api/auth/oauth2/register
+Content-Type: application/json
+
+{
+  "client_name": "My agent",
+  "redirect_uris": ["http://127.0.0.1:8765/callback"],
+  "token_endpoint_auth_method": "none",
+  "grant_types": ["authorization_code", "refresh_token"],
+  "response_types": ["code"]
+}
+\`\`\`
+
+The response contains \`client_id\`. Anonymous registration is rate limited and never creates a user, session, access token, or client secret.
+
+## Authorize
+
+Open the authorization endpoint in the user's browser. Use Authorization Code with PKCE S256. Plain PKCE and flows without PKCE are rejected.
+
+\`\`\`text
+${API_ORIGIN}/api/auth/oauth2/authorize?client_id=CLIENT_ID&redirect_uri=CALLBACK&response_type=code&scope=openid%20profile%20sandboxes%3Aread&code_challenge=CHALLENGE&code_challenge_method=S256&resource=${encodeURIComponent(API_ORIGIN)}&state=STATE
+\`\`\`
+
+The user signs in and reviews every requested scope. Exchange the returned code at \`${API_ORIGIN}/api/auth/oauth2/token\` with the original \`code_verifier\` and \`resource=${API_ORIGIN}\`.
+
+Warning: include the \`resource\` parameter. Without it, the authorization server may issue an opaque token that the Platinum API intentionally rejects.
 
 ## Use the credential
 
-Send the key in the standard bearer header:
+Send the JWT access token in the standard bearer header:
 
 \`\`\`http
-Authorization: Bearer pt_live_...
+Authorization: Bearer ACCESS_TOKEN
 \`\`\`
 
 The same header authenticates the REST API at ${API_ORIGIN}/v1 and the Streamable HTTP MCP server at ${API_ORIGIN}/mcp.
@@ -165,18 +191,25 @@ The same header authenticates the REST API at ${API_ORIGIN}/v1 and the Streamabl
 
 Write scopes imply read access for the same resource. Use the smallest set that supports the agent's task.
 
-## Revoke or rotate
+## Refresh and revoke
 
-Delete the key in the dashboard, then create a replacement. Revocation takes effect on the next request.
+Request \`offline_access\` to receive a refresh token. Revoke a refresh or opaque token at \`${API_ORIGIN}/api/auth/oauth2/revoke\`. Resource access tokens expire after 15 minutes. Revoking the backing user session, disabling the client, or removing organization membership rejects the JWT on its next API request.
+
+## Scoped API-key alternative
+
+1. Open ${SITE_ORIGIN}/dashboard#signup and create a Platinum account.
+2. Open the API keys panel.
+3. Create a key with the minimum scopes.
+4. Store the returned \`pt_live_...\` value. Platinum shows it once.
+
+Send it as \`Authorization: Bearer pt_live_...\`. Delete the key in the dashboard to revoke it immediately.
 
 ## Discovery
 
+- OAuth authorization server metadata: ${SITE_ORIGIN}/.well-known/oauth-authorization-server
+- OpenID Connect metadata: ${SITE_ORIGIN}/.well-known/openid-configuration
 - Protected resource metadata: ${SITE_ORIGIN}/.well-known/oauth-protected-resource
 - API catalog: ${SITE_ORIGIN}/.well-known/api-catalog
 - MCP server card: ${SITE_ORIGIN}/.well-known/mcp/server-card.json
 - OpenAPI: ${API_ORIGIN}/openapi.json
-
-## OAuth status
-
-Platinum does not currently operate an OAuth 2.0 authorization server for third-party clients. The social OAuth buttons on the login page authenticate human users; they do not issue OAuth access tokens to agents. API keys are the supported agent credential, so Platinum intentionally does not publish misleading OAuth authorization-server or OpenID Provider metadata.
 `;
