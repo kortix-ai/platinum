@@ -134,6 +134,13 @@ export const REGISTRY: Record<string, CfgDef> = {
   'limits.org_max_cpu':     { type: 'number', default: parseInt(process.env.PT_ORG_MAX_CPU ?? '16'),       min: 1,   max: 16,     category: 'limits', description: 'Default max vCPU per SINGLE sandbox. Per-tier via limits.tiers[tier].maxCpu, per-org via limits.org_overrides[org].maxCpu.' },
   'limits.org_max_ram_mb':  { type: 'number', default: parseInt(process.env.PT_ORG_MAX_RAM_MB ?? '32768'), min: 128, max: 32768,  category: 'limits', description: 'Default max RAM (MB) per SINGLE sandbox. Per-tier via limits.tiers[tier].maxRamMb.' },
   'limits.org_max_disk_gb': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_DISK_GB ?? '100'),  min: 1,   max: 100,    category: 'limits', description: 'Default max disk (GB) per SINGLE sandbox. Per-tier via limits.tiers[tier].maxDiskGb.' },
+  // Per-ORG AGGREGATE resource pool — the TOTAL vCPU / RAM summed across all of an
+  // org's currently-allocated (running/starting/provisioning) sandboxes, the Daytona
+  // model. 0 = UNLIMITED (the default, so this is a no-op until a tier/override sets a
+  // ceiling). Enforced in the spawn advisory lock + resize + start. Stopped/archived
+  // sandboxes free the pool (they free host CPU/RAM), matching per-host cpu_allocated.
+  'limits.org_max_total_cpu':    { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TOTAL_CPU ?? '0'),     min: 0, max: 1_000_000, category: 'limits', description: 'Per-org AGGREGATE vCPU pool: max total vCPU across all RUNNING sandboxes. 0 = unlimited. Per-tier via limits.tiers[tier].maxTotalCpu.' },
+  'limits.org_max_total_ram_mb': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TOTAL_RAM_MB ?? '0'), min: 0, max: 1_000_000_000, category: 'limits', description: 'Per-org AGGREGATE RAM pool (MB) across all RUNNING sandboxes. 0 = unlimited. Per-tier via limits.tiers[tier].maxTotalRamMb.' },
   // Per-ORG spawn rate bucket, checked alongside the per-IP one (PT_SPAWN_RATE_PER_S).
   // The IP bucket is trivially defeated by rotating source IPs with one valid
   // token; an org identity cannot be rotated. Both are live-reloadable here.
@@ -154,7 +161,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // a tier via limits.org_overrides[orgId].tier; the tier supplies the base caps.
   // Tiers are pure UI/operator convenience — the resolver still reads numbers, so
   // an org can also carry explicit per-field numbers that override its tier.
-  'limits.tiers':             { type: 'json',   default: { free: { sandboxes: 25, inflight: 10, templates: 10, maxCpu: 2, maxRamMb: 2048, maxDiskGb: 10 }, pro: { sandboxes: 100, inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50 }, enterprise: { sandboxes: 500, inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100 } }, category: 'limits', description: 'Named limit tiers: {"<tier>":{"sandboxes":N,"inflight":M,"templates":T,"maxCpu":C,"maxRamMb":R,"maxDiskGb":D}}. Count fields cap how MANY; maxCpu/maxRamMb/maxDiskGb cap the SIZE of one sandbox (create+resize). Assign an org to a tier via limits.org_overrides[orgId].tier; a blank field falls back to the global default.' },
+  'limits.tiers':             { type: 'json',   default: { free: { sandboxes: 25, inflight: 10, templates: 10, maxCpu: 2, maxRamMb: 2048, maxDiskGb: 10, maxTotalCpu: 32, maxTotalRamMb: 65536 }, pro: { sandboxes: 100, inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144 }, enterprise: { sandboxes: 500, inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 0, maxTotalRamMb: 0 } }, category: 'limits', description: 'Named limit tiers. Count fields (sandboxes/inflight/templates) cap how MANY; maxCpu/maxRamMb/maxDiskGb cap the SIZE of one sandbox; maxTotalCpu/maxTotalRamMb are the AGGREGATE pool across all running sandboxes (0 = unlimited — enterprise is unlimited so it never trips). Assign an org via limits.org_overrides[orgId].tier; a blank/absent field falls back to the global default.' },
   'limits.org_overrides':     { type: 'json',   default: {},  category: 'limits', description: 'Per-org limit assignments: {"<orgId>":{"tier":"pro"}} to put an org on a named tier, or explicit {"sandboxes":N,"inflight":M,"templates":T} (explicit numbers override the tier). Absent orgs use the defaults above.' },
   // Retention: how many days a STOPPED sandbox may sit on local host disk
   // before the reconciler auto-archives it (stopped → tar+zstd to S3 → local
@@ -252,6 +259,8 @@ export const K = {
   ORG_MAX_CPU:      'limits.org_max_cpu',
   ORG_MAX_RAM_MB:   'limits.org_max_ram_mb',
   ORG_MAX_DISK_GB:  'limits.org_max_disk_gb',
+  ORG_MAX_TOTAL_CPU:    'limits.org_max_total_cpu',
+  ORG_MAX_TOTAL_RAM_MB: 'limits.org_max_total_ram_mb',
   ORG_MAX_APPS:     'limits.org_max_apps',
   SPAWN_ORG_RATE_PER_S: 'limits.spawn_org_rate_per_s',
   SPAWN_ORG_BURST:      'limits.spawn_org_burst',
@@ -389,6 +398,36 @@ export function orgSpecLimits(orgId: string): { maxCpu: number; maxRamMb: number
       return def[k];
     };
     return { maxCpu: pick('maxCpu'), maxRamMb: pick('maxRamMb'), maxDiskGb: pick('maxDiskGb') };
+  } catch { return def; }
+}
+
+// Per-ORG AGGREGATE resource pool (Daytona model): the max TOTAL vCPU / RAM an org may
+// have RUNNING at once, summed across all its allocated sandboxes. Same resolution as
+// orgLimits/orgSpecLimits (explicit override > tier > default). A returned 0 means
+// UNLIMITED (no pool cap) — the default, and what enterprise resolves to, so Kortix is
+// never gated. Unlike the spec/count caps a per-field 0 is a MEANINGFUL value here
+// (unlimited), so the pick() treats a finite >= 0 override/tier value as authoritative
+// (0 = "explicitly unlimited") and only falls through when the field is absent/NaN.
+// Never throws: a malformed map/tier yields the defaults.
+export function orgPoolLimits(orgId: string): { maxTotalCpu: number; maxTotalRamMb: number } {
+  const def = {
+    maxTotalCpu:   cfgNumber(K.ORG_MAX_TOTAL_CPU),
+    maxTotalRamMb: cfgNumber(K.ORG_MAX_TOTAL_RAM_MB),
+  };
+  try {
+    type OvEntry = { tier?: string; maxTotalCpu?: number; maxTotalRamMb?: number };
+    const map = cfgJson<Record<string, OvEntry>>(K.ORG_OVERRIDES) || {};
+    const o = map?.[orgId];
+    if (!o) return def;
+    const tiers = cfgJson<Record<string, OvEntry>>(K.TIERS) || {};
+    const base = (o.tier && tiers[o.tier]) ? tiers[o.tier] : {};
+    // 0 is a valid value (unlimited), so accept any finite >= 0; absent → fall through.
+    const pick = (k: 'maxTotalCpu' | 'maxTotalRamMb'): number => {
+      const explicit = Number(o[k]);   if (Number.isFinite(explicit) && explicit >= 0) return explicit;
+      const fromTier = Number(base[k]); if (Number.isFinite(fromTier) && fromTier >= 0) return fromTier;
+      return def[k];
+    };
+    return { maxTotalCpu: pick('maxTotalCpu'), maxTotalRamMb: pick('maxTotalRamMb') };
   } catch { return def; }
 }
 

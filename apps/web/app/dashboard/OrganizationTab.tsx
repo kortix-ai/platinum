@@ -90,6 +90,8 @@ export type OrgQuota = {
   templates: OrgQuotaField;
   // Max size of ONE sandbox this org's tier allows (display-only).
   perSandbox?: { maxCpu: number; maxRamMb: number; maxDiskGb: number };
+  // Aggregate resource pool: total vCPU/RAM in use vs the org's pool (cap null = unlimited).
+  pool?: { cpu: { used: number; cap: number | null }; ramMb: { used: number; cap: number | null } };
 };
 
 export type OrganizationTabProps = {
@@ -663,6 +665,22 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
               </span>
             </div>
           )}
+          {/* Aggregate resource pool — total vCPU/RAM running now vs the org pool.
+              Enterprise pool is unlimited (cap null) → shows the live footprint + "pooled". */}
+          {quota?.pool && (() => {
+            const gb = (mb: number) => Math.round(mb / 1024);
+            const c = quota.pool.cpu, r = quota.pool.ramMb;
+            const unlimited = c.cap == null && r.cap == null;
+            return (
+              <div className="mt-1 flex items-center gap-2 flex-wrap">
+                <span className="text-[10px] uppercase tracking-wider text-zinc-600">In use</span>
+                <span className="text-[11px] text-zinc-400 tabular-nums">
+                  {c.used}{c.cap != null ? ` / ${c.cap}` : ''} vCPU · {gb(r.used)}{r.cap != null ? ` / ${gb(r.cap)}` : ''} GB RAM
+                </span>
+                {unlimited && <span className="text-[10px] uppercase tracking-wider text-zinc-700">pooled · unlimited</span>}
+              </div>
+            );
+          })()}
         </div>
       </Card>
       )}

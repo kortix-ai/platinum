@@ -19,7 +19,7 @@ import { normalizeScopes, SCOPE_RESOURCES, SCOPE_PRESETS } from '../scopes';
 import { emailEnabled } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
 import { createInvite } from '../invites';
-import { orgLimits, orgSpecLimits, cfgJson, K, appsEnabled, volumesEnabled } from '../config';
+import { orgLimits, orgSpecLimits, orgPoolLimits, cfgJson, K, appsEnabled, volumesEnabled } from '../config';
 
 export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
@@ -308,6 +308,17 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const rows = await db.execute<any>(where);
       return Number((rows as any[])[0]?.used ?? 0);
     };
+    // Aggregate resource pool: current RUNNING total vCPU/RAM (SAME predicate the pool
+    // enforcement + per-host cpu_allocated use — stopped/archived free it).
+    const poolUsed = (async () => {
+      const rows = await db.execute<any>(sql`
+        SELECT COALESCE(SUM(cpu),0)::int AS cpu, COALESCE(SUM(ram_mb),0)::int AS ram_mb
+          FROM sandboxes
+         WHERE org_id = ${auth.orgId} AND deleted_at IS NULL
+           AND state NOT IN ('failed-start','archived','archiving','stopped','deleted')`);
+      const r = (rows as any[])[0] ?? { cpu: 0, ram_mb: 0 };
+      return { cpu: Number(r.cpu), ramMb: Number(r.ram_mb) };
+    })();
     // Independent counts — run concurrently (mirrors the enforcement queries in
     // sandboxes.ts cap/inflight gates and templates.ts:67 non-derived ready/building).
     const [sandboxesUsed, inflightUsed, templatesUsed] = await Promise.all([
@@ -325,15 +336,21 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
            AND build_spec->>'derived_from' IS NULL`),
     ]);
 
-    // Per-sandbox SIZE ceiling (max cpu/ram/disk of ONE sandbox) — display-only, so a
-    // user can see the biggest box their tier allows alongside the count usage.
+    // Per-sandbox SIZE ceiling + the AGGREGATE resource pool — display-only. Pool cap
+    // 0 = unlimited (enterprise) → sent as null so the UI shows "used · unlimited".
     const spec = orgSpecLimits(auth.orgId);
+    const pool = orgPoolLimits(auth.orgId);
+    const used = await poolUsed;
     return c.json({
       tier,
       sandboxes: { used: sandboxesUsed, cap: caps.sandboxes },
       inflight:  { used: inflightUsed,  cap: caps.inflight },
       templates: { used: templatesUsed, cap: caps.templates },
       perSandbox: { maxCpu: spec.maxCpu, maxRamMb: spec.maxRamMb, maxDiskGb: spec.maxDiskGb },
+      pool: {
+        cpu:   { used: used.cpu,   cap: pool.maxTotalCpu   > 0 ? pool.maxTotalCpu   : null },
+        ramMb: { used: used.ramMb, cap: pool.maxTotalRamMb > 0 ? pool.maxTotalRamMb : null },
+      },
     });
   })
 
