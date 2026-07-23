@@ -17,6 +17,10 @@ CLOUDFLARE_API_TOKEN=... infra/scripts/publish-agent-discovery-dns.sh
 
 The token needs Zone DNS Edit and Zone DNSSEC Edit for `platinum.dev`. The script enables Cloudflare DNSSEC and prints the DS parameters. `platinum.dev` uses Namecheap as registrar, so add those DS parameters at Namecheap to complete the chain of trust.
 
+For emergency operator use, the script also accepts `CLOUDFLARE_GLOBAL_API_KEY`
+with `CLOUDFLARE_EMAIL`. Prefer a scoped API token and rotate any global key
+immediately after use.
+
 Validate after DNS and registrar propagation:
 
 ```bash

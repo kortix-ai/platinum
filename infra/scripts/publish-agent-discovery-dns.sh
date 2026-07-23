@@ -5,14 +5,25 @@
 
 set -euo pipefail
 
-: "${CLOUDFLARE_API_TOKEN:?set CLOUDFLARE_API_TOKEN with Zone DNS Edit and Zone DNSSEC Edit}"
+cloudflare_auth_headers=()
+if [[ -n "${CLOUDFLARE_API_TOKEN:-}" ]]; then
+  cloudflare_auth_headers=(-H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}")
+elif [[ -n "${CLOUDFLARE_GLOBAL_API_KEY:-}" && -n "${CLOUDFLARE_EMAIL:-}" ]]; then
+  cloudflare_auth_headers=(
+    -H "X-Auth-Email: ${CLOUDFLARE_EMAIL}"
+    -H "X-Auth-Key: ${CLOUDFLARE_GLOBAL_API_KEY}"
+  )
+else
+  printf 'set CLOUDFLARE_API_TOKEN, or CLOUDFLARE_GLOBAL_API_KEY and CLOUDFLARE_EMAIL\n' >&2
+  exit 1
+fi
 
 zone_name="${PT_AGENT_DISCOVERY_ZONE:-platinum.dev}"
 cloudflare_api="https://api.cloudflare.com/client/v4"
 
 cf_get() {
   curl -fsS \
-    -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+    "${cloudflare_auth_headers[@]}" \
     -H 'Content-Type: application/json' \
     "$1"
 }
@@ -23,20 +34,20 @@ cf_write() {
   local payload="${3:-}"
   if [[ -n "$payload" ]]; then
     curl -fsS -X "$method" \
-      -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+      "${cloudflare_auth_headers[@]}" \
       -H 'Content-Type: application/json' \
       --data "$payload" \
       "$endpoint"
   else
     curl -fsS -X "$method" \
-      -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+      "${cloudflare_auth_headers[@]}" \
       -H 'Content-Type: application/json' \
       "$endpoint"
   fi
 }
 
 zone_response=$(curl -fsS --get \
-  -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+  "${cloudflare_auth_headers[@]}" \
   -H 'Content-Type: application/json' \
   --data-urlencode "name=${zone_name}" \
   --data-urlencode 'status=active' \
@@ -53,7 +64,7 @@ upsert_svcb() {
   local write_response
 
   list_response=$(curl -fsS --get \
-    -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+    "${cloudflare_auth_headers[@]}" \
     -H 'Content-Type: application/json' \
     --data-urlencode 'type=SVCB' \
     --data-urlencode "name=${record_name}" \
@@ -87,7 +98,7 @@ upsert_svcb \
 dnssec_response=$(cf_get "${cloudflare_api}/zones/${zone_id}/dnssec")
 dnssec_status=$(jq -r '.result.status // "disabled"' <<<"$dnssec_response")
 if [[ "$dnssec_status" != 'active' ]]; then
-  dnssec_response=$(cf_write POST "${cloudflare_api}/zones/${zone_id}/dnssec")
+  dnssec_response=$(cf_write PATCH "${cloudflare_api}/zones/${zone_id}/dnssec" '{"status":"active"}')
 fi
 jq -e '.success == true' >/dev/null <<<"$dnssec_response"
 
