@@ -188,43 +188,20 @@ function SegmentBar({ used, cap }: { used: number; cap: number }) {
   );
 }
 
-// When `field` is undefined (quota still loading or the fetch failed) it shows a
-// neutral "—" placeholder rather than a misleading "0 / 0".
-function QuotaCell({ label, field }: { label: string; field?: OrgQuotaField }) {
-  const has = !!field;
-  const used = field?.used ?? 0;
-  const cap = field?.cap ?? 0;
-  return (
-    <div className="frame px-3 py-3 bg-zinc-950/40">
-      <div className="text-[10px] uppercase tracking-wider text-zinc-500">{label}</div>
-      <div className="mt-1 flex items-baseline gap-1">
-        {has ? (
-          <>
-            <span className="text-[20px] text-zinc-100 tabular-nums">{used}</span>
-            <span className="text-[12px] text-zinc-600 tabular-nums">/ {cap}</span>
-          </>
-        ) : (
-          <span className="skeleton skel-value fade-in" style={{ width: '56px' }} />
-        )}
-      </div>
-      <div className="mt-2">
-        <SegmentBar used={used} cap={cap} />
-      </div>
-    </div>
-  );
-}
-
-// A resource-pool cell — total vCPU / RAM / disk IN USE. Big used value + unit; a
-// "/ cap" + bar when the tier caps it, or a dim "unlimited" when the pool is open
-// (enterprise). `field` undefined → skeleton. This is the Daytona-style resource view.
+// One usage cell — big used value (+ optional unit), then either the segmented used/max
+// progress bar when a cap exists, or a dim "unlimited" when the pool is open (enterprise
+// resources). Used for BOTH the counts (Sandboxes/Templates) and the resource pool
+// (vCPU/Memory/Storage) so the whole panel is one uniform grid. `field` undefined →
+// skeleton. cap null OR 0 → unlimited (no bar).
 function ResourceCell({ label, unit, field }: {
   label: string;
-  unit: string;
+  unit?: string;
   field?: { used: number; cap: number | null };
 }) {
   const has = !!field;
   const used = field?.used ?? 0;
   const cap = field?.cap ?? null;
+  const capped = cap != null && cap > 0;
   return (
     <div className="frame px-3 py-3 bg-zinc-950/40">
       <div className="text-[10px] uppercase tracking-wider text-zinc-500">{label}</div>
@@ -232,17 +209,17 @@ function ResourceCell({ label, unit, field }: {
         {has ? (
           <>
             <span className="text-[20px] text-zinc-100 tabular-nums">{used}</span>
-            <span className="text-[11px] text-zinc-600">{unit}</span>
-            {cap != null && <span className="text-[12px] text-zinc-600 tabular-nums ml-0.5">/ {cap}</span>}
+            {unit && <span className="text-[11px] text-zinc-600">{unit}</span>}
+            {capped && <span className="text-[12px] text-zinc-600 tabular-nums ml-0.5">/ {cap}</span>}
           </>
         ) : (
           <span className="skeleton skel-value fade-in" style={{ width: '56px' }} />
         )}
       </div>
       <div className="mt-2">
-        {cap != null
-          ? <SegmentBar used={used} cap={cap} />
-          : <div className="h-3.5 flex items-center text-[10px] uppercase tracking-wider text-zinc-700">unlimited</div>}
+        {capped
+          ? <SegmentBar used={used} cap={cap!} />
+          : <div className="h-3.5 flex items-center text-[10px] uppercase tracking-wider text-zinc-700">{has ? 'unlimited' : ''}</div>}
       </div>
     </div>
   );
@@ -689,22 +666,20 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
                 ? <span className="text-[11px] text-red-400/80">couldn’t load usage</span>
                 : !quota && <span className="skeleton skel-line" style={{ width: '64px', height: '1.1rem', display: 'inline-block', verticalAlign: 'middle' }} />}
           </div>
-          {/* Resource usage — total vCPU / RAM / Storage across running sandboxes (the
-              org pool). This is the PRIMARY view (Daytona-style); counts are secondary. */}
-          <div className="grid grid-cols-3 gap-2">
+          {/* One uniform grid — every metric a card with the segmented used/max progress
+              bar (or "unlimited" when the tier has no cap, e.g. enterprise resources).
+              Counts first, then the vCPU/Memory/Storage pool. */}
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-2">
+            <ResourceCell label="Sandboxes" field={quota?.sandboxes} />
+            <ResourceCell label="Templates" field={quota?.templates} />
             <ResourceCell label="vCPU" unit="vCPU" field={quota?.pool?.cpu} />
             <ResourceCell label="Memory" unit="GB" field={quota?.pool
               ? { used: Math.round(quota.pool.ramMb.used / 1024), cap: quota.pool.ramMb.cap != null ? Math.round(quota.pool.ramMb.cap / 1024) : null }
               : undefined} />
             <ResourceCell label="Storage" unit="GB" field={quota?.pool?.diskGb} />
           </div>
-          {/* Counts + per-sandbox ceiling — secondary, compact lines. */}
-          <div className="mt-3 flex items-center gap-x-5 gap-y-1 flex-wrap text-[11px]">
-            <span className="text-zinc-500"><span className="text-[10px] uppercase tracking-wider text-zinc-600 mr-1.5">Sandboxes</span><span className="text-zinc-300 tabular-nums">{quota?.sandboxes?.used ?? '—'}</span><span className="text-zinc-600 tabular-nums"> / {quota?.sandboxes?.cap ?? '—'}</span></span>
-            <span className="text-zinc-500"><span className="text-[10px] uppercase tracking-wider text-zinc-600 mr-1.5">Templates</span><span className="text-zinc-300 tabular-nums">{quota?.templates?.used ?? '—'}</span><span className="text-zinc-600 tabular-nums"> / {quota?.templates?.cap ?? '—'}</span></span>
-          </div>
           {quota?.perSandbox && (
-            <div className="mt-1 flex items-center gap-2 flex-wrap">
+            <div className="mt-2 flex items-center gap-2 flex-wrap">
               <span className="text-[10px] uppercase tracking-wider text-zinc-600">Max / sandbox</span>
               <span className="text-[11px] text-zinc-400 tabular-nums">
                 {quota.perSandbox.maxCpu} vCPU · {Math.round(quota.perSandbox.maxRamMb / 1024)} GB · {quota.perSandbox.maxDiskGb} GB
