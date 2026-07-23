@@ -130,7 +130,13 @@ export const AUTH_MD = `# Platinum auth.md
 
 Platinum APIs and the remote MCP server are for AI agents and other programmatic clients. They authenticate with scoped Platinum API keys.
 
-## Register
+## Agent registration
+
+- Agent audience: AI agents and other programmatic API clients.
+- Registration URI: ${SITE_ORIGIN}/dashboard#signup
+- Credential provisioning URI: ${SITE_ORIGIN}/dashboard
+- Supported registration method: interactive user signup with verified email or a supported social login.
+- Credential type: scoped Platinum API key.
 
 1. Open ${SITE_ORIGIN}/dashboard#signup and create a Platinum account.
 2. Open the API keys panel in the dashboard.

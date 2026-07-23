@@ -34,6 +34,11 @@ describe('agent discovery documents', () => {
   test('keeps authentication metadata truthful', () => {
     expect(PROTECTED_RESOURCE_METADATA.bearer_methods_supported).toEqual(['header']);
     expect(PROTECTED_RESOURCE_METADATA).not.toHaveProperty('authorization_servers');
+    expect(AUTH_MD).toContain('Agent audience: AI agents');
+    expect(AUTH_MD).toContain('Registration URI:');
+    expect(AUTH_MD).toContain('Credential provisioning URI:');
+    expect(AUTH_MD).toContain('Supported registration method:');
+    expect(AUTH_MD).toContain('Credential type: scoped Platinum API key');
     expect(AUTH_MD).toContain('does not currently operate an OAuth 2.0 authorization server');
   });
 
