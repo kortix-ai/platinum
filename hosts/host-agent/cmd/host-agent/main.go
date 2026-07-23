@@ -3419,6 +3419,12 @@ func releaseDeadVM(sandboxID, who string) {
 		return
 	} // intentional stop/delete already cleaned up
 	log.Printf("[host-agent] CH for %s died unexpectedly (%s) → publishing failed-start + releasing resources", sandboxID, who)
+	// Surface to Better Stack — NOT journal-only. An unexpected CH death is a failed
+	// VM launch; a SPIKE of them is an outage (2026-07-23: a systemd-rejected launch
+	// property killed EVERY launch and it stayed invisible because this only
+	// log.Printf'd). Individual deaths are rare in steady state, so the rate alerts.
+	captureErr(fmt.Errorf("cloud-hypervisor died unexpectedly for %s (%s) — failed-start", sandboxID, who),
+		"ch-died", map[string]string{"host": hostID, "sandbox": sandboxID})
 
 	// Mirror stopVM's cleanup so TAP, IP slot, and GPUs return to the pool
 	// even though this wasn't a deliberate stop.

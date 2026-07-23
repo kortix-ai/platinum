@@ -167,6 +167,11 @@ func gateBuildOnBootTest(templateID, rootfsPath, buildLogs string) (proceed bool
 	if err := bootTestTemplate(templateID, rootfsPath); err != nil {
 		reason := "template built but failed boot test: " + err.Error()
 		log.Printf("[boot-test] template=%s QUARANTINED (not ready): %v", templateID, err)
+		// Surface to Better Stack — a template that builds but won't boot is a real
+		// failure the customer sees as "build failed". Journal-only before (2026-07-23);
+		// a spike here means launches are broken host-wide (e.g. the MemoryOOMGroup CH-death).
+		captureErr(fmt.Errorf("template %s failed boot test — quarantined: %w", templateID, err),
+			"boot-test", map[string]string{"host": hostID, "template": templateID})
 		return false, reason, buildLogs + "\n\n[boot-test] FAILED: " + err.Error() + "\n"
 	}
 	return true, "", buildLogs + "\n\n[boot-test] PASSED — template boots and the in-VM agent came up.\n"
