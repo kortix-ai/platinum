@@ -61,10 +61,11 @@ rsync -aqz \
   "$REPO_ROOT/" "$CP_HOST:/tmp/platinum-deploy/"
 
 # 3. Swap into place via sudo. The rsync-into-/opt/platinum keeps the dest's
-# node_modules (we use --filter 'protect') because installing node deps on
-# every deploy adds 5+ s and a network round-trip we don't need when
-# package.json hasn't changed. If it HAS changed, we run `bun install`
-# explicitly below.
+# node_modules (we use --filter 'protect') so there is no dependency-free window
+# while the new tree is staged. We still repair the dependency tree from the
+# committed lockfile before starting the new color: package-manager layouts can
+# change even when package.json does not (for example, Better Auth needs its
+# nested Zod 4 while the application intentionally remains on Zod 3).
 log "installing on $CP_HOST"
 ssh "$CP_HOST" "sudo -n bash -s" <<EOF
 set -e
@@ -99,11 +100,21 @@ if [ -s /tmp/platinum-deploy/dist/vmlinux ]; then
   install -m 0644 /tmp/platinum-deploy/dist/vmlinux /opt/platinum/dist/vmlinux
 fi
 
-# Reinstall node deps only if package.json changed (lockfile equality).
-if [ ! -d /opt/platinum/apps/api/node_modules ] || \\
-   [ /opt/platinum/apps/api/package.json -nt /opt/platinum/apps/api/node_modules ]; then
-  cd /opt/platinum/apps/api && /root/.bun/bin/bun install >/dev/null
-fi
+# Always reconcile the preserved dependency tree with the committed lockfile.
+# --frozen-lockfile makes package/lock drift fatal; --force repairs stale or
+# incomplete nested dependency layouts instead of trusting node_modules.
+echo "▶ installing control-plane dependencies from frozen lockfile"
+(
+  cd /opt/platinum/apps/api
+  /root/.bun/bin/bun install --frozen-lockfile --force >/dev/null
+
+  # Fail before migrations or the blue-green swap if Better Auth cannot load.
+  # This catches incompatible dependency resolution (notably Zod 3 being
+  # resolved where Better Auth requires its nested Zod 4) at deploy time.
+  /root/.bun/bin/bun -e \
+    'await import("better-auth"); await import("@better-auth/oauth-provider");'
+)
+echo "✓ control-plane auth runtime dependencies load"
 
 # Patch /etc/platinum.env: set or update PT_SOURCE_VERSION.
 sed -i '/^PT_SOURCE_VERSION=/d' /etc/platinum.env
