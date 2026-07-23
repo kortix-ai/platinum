@@ -257,11 +257,34 @@ func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
 	// systemd-run banner for forensics. Names are unique per process so
 	// systemd never tries to reuse one in its deactivation window.
 	unitName := fmt.Sprintf("pt-vm-%s-%d", sandboxID, time.Now().UnixNano())
-	// systemd-run requires --property=KEY=VAL (the -p form needs an
-	// ARG-SEPARATED-BY-SPACE which exec.Command can't express). Using the
-	// long form avoids the "Unknown assignment: =CPUWeight=400" error
-	// systemd-run was throwing when called with -p=KEY=VAL.
-	wrap := []string{
+	wrap := append(vmScopeArgs(unitName, cpu, ramMb), "--", chBinary)
+	args := append(wrap, chArgs...)
+	return exec.Command("systemd-run", args...)
+}
+
+// vmScopeArgs returns the systemd-run --scope arguments (unit + slice + all cgroup
+// --property flags) launchCH uses for a VM of the given spec — WITHOUT the trailing
+// `-- <chBinary> <chArgs>`. It is the SINGLE SOURCE of the launch scope config so the
+// runtime capability self-test (verifyLaunchScopeAccepted) can validate the EXACT same
+// property set the real launch uses is accepted by the local systemd. Keeping one
+// source is the fence for the 2026-07-23 incident: a property that systemd rejects
+// (e.g. MemoryOOMGroup=yes → "Unknown assignment", exit 1) makes systemd-run fail so CH
+// never launches; if the self-test used a different arg list it could pass while real
+// launches die.
+//
+// systemd-run requires --property=KEY=VAL (the -p form needs a space-separated arg
+// exec.Command can't express); the long form also avoids the "Unknown assignment:
+// =CPUWeight=400" error the -p=KEY=VAL form threw.
+func vmScopeArgs(unitName string, cpu, ramMb int) []string {
+	weight := cpu * 100
+	if weight < 100 {
+		weight = 100
+	}
+	cpuQuotaPct := cpu * 100
+	if cpuQuotaPct < 100 {
+		cpuQuotaPct = 100
+	}
+	args := []string{
 		"--scope", "--quiet", "--collect",
 		"--unit=" + unitName,
 		"--slice=pt-vms.slice",
@@ -271,41 +294,53 @@ func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
 		"--property=TasksMax=1024",
 	}
 	if ramMb > 0 {
-		// Slack absorbs CH's RSS (~30-50 MiB), page tables (~0.2% of RAM),
-		// kernel slab + struct-page overhead, snapshot-write buffers, AND
-		// — when UFFD ondemand restore is in use — the source memory-ranges
-		// file's page cache. The UFFD handler reads from the snapshot file
-		// to fault pages in; those reads populate the page cache and
-		// charge it to the VM's memcg. Peak overlap during prefault: ~8
-		// GiB shmem-rss (guest RAM) + ~8 GiB page cache for the source
-		// file = ~2× guest RAM. The kernel WILL evict the page cache to
-		// stay within memcg limit, but file pages under active read
-		// resist eviction and the cgroup OOM-kills CH first
-		// (observed 2026-05-28 on kortix-8GB with patched CH).
-		//
-		// Formula: MemoryMax = ramMb × 2 + 256 MiB. Cgroup limits are
-		// caps, not reservations — non-UFFD VMs never reach the upper
-		// half, so this costs zero RAM at steady state. Covers UFFD's
-		// transient page-cache, copy-mode's snapshot-writeback spike,
-		// AND any future memory-restore-mode that doubles file I/O.
+		// MemoryMax = ramMb×2 + 256 MiB. Slack absorbs CH RSS, page tables, kernel
+		// slab, snapshot-write buffers, AND (UFFD ondemand restore) the source
+		// memory-ranges file's page cache charged to the VM memcg (~2× guest RAM
+		// peak during prefault; observed 2026-05-28 on kortix-8GB). Caps, not
+		// reservations — non-UFFD VMs never reach the upper half, so zero steady cost.
 		slack := 256
-		wrap = append(wrap,
+		args = append(args,
 			fmt.Sprintf("--property=MemoryHigh=%dM", ramMb*2+slack-64),
 			fmt.Sprintf("--property=MemoryMax=%dM", ramMb*2+slack),
-			// NOTE (2026-07-23 incident): `--property=MemoryOOMGroup=yes` was added
-			// here (93c9af5) to kill the whole scope cleanly on a memcg OOM. But
-			// `systemd-run --scope -p MemoryOOMGroup=yes` is REJECTED by systemd 255
-			// ("Unknown assignment: MemoryOOMGroup=yes", exit 1) — the scope never
-			// starts, so CH never launches. That broke EVERY VM launch
-			// (creates/restores/boot-tests) on prod. MemoryOOMGroup is not settable
-			// on a transient scope via systemd-run on this build; removed. MemoryMax
-			// alone (already present) remains the memcg backstop.
+			// DO NOT add properties here without confirming `systemd-run --scope
+			// -p <prop>` accepts them on the prod systemd — MemoryOOMGroup=yes did
+			// not (systemd 255, "Unknown assignment", exit 1) and broke EVERY VM
+			// launch on 2026-07-23. verifyLaunchScopeAccepted() now fences this.
 		)
 	}
-	args := append([]string{}, wrap...)
-	args = append(args, "--", chBinary)
-	args = append(args, chArgs...)
-	return exec.Command("systemd-run", args...)
+	return args
+}
+
+// verifyLaunchScopeAccepted proves the local systemd ACCEPTS the exact systemd-run
+// --scope property set launchCH uses for a real VM, by running that arg set against
+// /bin/true. If systemd rejects any property the scope fails to start (systemd-run
+// exits non-zero and/or prints "Unknown assignment: …") — the same failure that made
+// cloud-hypervisor never launch on 2026-07-23 (MemoryOOMGroup=yes). Cheap: /bin/true
+// exits immediately and --collect GCs the transient scope. The capability guard treats
+// a non-nil return as fatal (host refuses to go ready → deploy roll aborts), so a
+// launch-breaking property can never serve live traffic.
+func verifyLaunchScopeAccepted() error {
+	if !useSystemdRun() {
+		return nil // dev/fallback launches CH directly (no scope) — nothing to validate
+	}
+	unit := fmt.Sprintf("pt-vm-preflight-%d", time.Now().UnixNano())
+	// A representative 1 vCPU / 512 MiB spec exercises every property NAME/format the
+	// real path uses (incl. the ramMb>0 Memory* branch) — and the names/format are
+	// exactly what systemd validates, independent of the numeric values.
+	args := append(vmScopeArgs(unit, 1, 512), "--", "/bin/true")
+	out, err := exec.Command("systemd-run", args...).CombinedOutput()
+	msg := strings.TrimSpace(string(out))
+	if err != nil {
+		return fmt.Errorf("systemd-run rejected the launch scope: %v: %s", err, msg)
+	}
+	// Belt-and-braces: if a systemd build ever warns-and-continues on an unknown
+	// property, treat "Unknown assignment" as a hard failure too — a silently dropped
+	// property changes the VM's real cgroup limits, which must not pass unnoticed.
+	if strings.Contains(msg, "Unknown assignment") {
+		return fmt.Errorf("systemd did not recognise a launch scope property: %s", msg)
+	}
+	return nil
 }
 
 // launchVirtiofsd spawns the per-sandbox virtio-fs daemon INSIDE pt-vms.slice —

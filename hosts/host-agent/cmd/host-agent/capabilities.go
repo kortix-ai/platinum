@@ -190,6 +190,23 @@ func verifyRuntimeCapabilities() error {
 	//     silently rotting the host.
 	assertDevIsDevtmpfs()
 
+	// 2d. The VM launch scope must be ACCEPTED by the local systemd. CRITICAL +
+	//     fail-closed. launchCH runs cloud-hypervisor via `systemd-run --scope` with
+	//     a set of --property flags; if systemd rejects ANY of them the scope never
+	//     starts and CH never launches — every create/restore/boot-test dies with
+	//     "CH died unexpectedly". That is exactly what `--property=MemoryOOMGroup=yes`
+	//     did on 2026-07-23 (systemd 255: "Unknown assignment: MemoryOOMGroup=yes",
+	//     exit 1), silently breaking ALL launches for ~1h. CI cannot catch it (the
+	//     property is a valid Go string; only the real systemd rejects it at runtime)
+	//     and the deploy health-gate only checks that EXISTING VMs re-adopt, not that
+	//     NEW launches work. So the host proves — at startup and every cycle — that
+	//     its OWN real launch property set (vmScopeArgs) is accepted, and refuses to
+	//     go ready otherwise. A ready-refusal aborts the deploy roll, so a
+	//     launch-breaking property can never reach live traffic.
+	if err := verifyLaunchScopeAccepted(); err != nil {
+		return fmt.Errorf("VM launch scope rejected by systemd (cloud-hypervisor could never start): %w", err)
+	}
+
 	// 3. Data root writable — rootfs reflinks + per-VM jail dirs land here.
 	if err := os.MkdirAll(dataRoot, 0755); err != nil {
 		return fmt.Errorf("data root %s not writable: %w", dataRoot, err)
