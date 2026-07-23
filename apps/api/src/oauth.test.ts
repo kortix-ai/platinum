@@ -11,6 +11,7 @@ describe('OAuth agent discovery helpers', () => {
   test('agent_auth points at Better Auth OAuth Provider endpoints', () => {
     const metadata = oauthAgentAuthMetadata('https://api.platinum.dev');
     expect(metadata.agent_auth.register_uri).toBe('https://api.platinum.dev/api/auth/oauth2/register');
+    expect(metadata.agent_auth.claim_uri).toBe('https://api.platinum.dev/api/auth/oauth2/authorize');
     expect(metadata.agent_auth.anonymous.claim_uri).toBe('https://api.platinum.dev/api/auth/oauth2/authorize');
     expect(metadata.agent_auth.revocation_uri).toBe('https://api.platinum.dev/api/auth/oauth2/revoke');
     expect(metadata.agent_auth.identity_types_supported).toEqual(['anonymous']);

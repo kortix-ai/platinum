@@ -35,6 +35,11 @@ export function oauthAgentAuthMetadata(issuer = oauthIssuer()) {
       register_uri: registerUri,
       identity_types_supported: ['anonymous'],
       credential_types_supported: ['oauth2_public_client'],
+      // Auth.md discovery clients currently consume both shapes: the flow-
+      // specific anonymous block and the profile-level claim_uri. They point at
+      // the same human authorization ceremony; neither creates an account or
+      // credential without the user's explicit OAuth consent.
+      claim_uri: authorizeUri,
       anonymous: {
         credential_types_supported: ['oauth2_public_client'],
         claim_uri: authorizeUri,
