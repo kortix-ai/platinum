@@ -20,7 +20,7 @@ import { migrateSandbox } from '../migration';
 import { rateAllow } from '../rateLimit';
 import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
 import { schedule, scheduleOnHost, reserveCapacity, releaseCapacity, writeWithVsockCid, isVsockCidCollision, hostCpuRefusePct } from '../scheduler';
-import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, K } from '../config';
+import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter } from '../regions';
 
@@ -276,6 +276,19 @@ function overSpecCap(orgId: string, cpu: number, ramMb: number, diskGb: number):
   if (cpu   > lim.maxCpu)    return { field: 'cpu',     value: cpu,   cap: lim.maxCpu };
   if (ramMb > lim.maxRamMb)  return { field: 'ram_mb',  value: ramMb, cap: lim.maxRamMb };
   if (diskGb > lim.maxDiskGb) return { field: 'disk_gb', value: diskGb, cap: lim.maxDiskGb };
+  return null;
+}
+
+// GLOBAL per-sandbox FLOOR (sandboxSpecMin): reject a spec below the boot-safety minimum
+// (too little RAM → the in-VM agent can't boot → spurious failed-start). Returns the
+// first field under the floor, else null. Applies to EVERYONE (a broken box is broken for
+// admins too) — unlike overSpecCap this is a safety floor, not a per-tier policy.
+function belowSpecMin(cpu: number, ramMb: number, diskGb: number):
+  { field: 'cpu' | 'ram_mb' | 'disk_gb'; value: number; min: number } | null {
+  const m = sandboxSpecMin();
+  if (cpu   < m.cpu)    return { field: 'cpu',     value: cpu,   min: m.cpu };
+  if (ramMb < m.ramMb)  return { field: 'ram_mb',  value: ramMb, min: m.ramMb };
+  if (diskGb < m.diskGb) return { field: 'disk_gb', value: diskGb, min: m.diskGb };
   return null;
 }
 
@@ -928,6 +941,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const orgRetentionMax = orgLimits(auth.orgId).maxRetentionDays;
       if (body.auto_archive_days > orgRetentionMax) body.auto_archive_days = orgRetentionMax;
     }
+    // GLOBAL per-sandbox floor (boot-safety) — reject a too-tiny box for everyone before
+    // the template-specific minimum below. Same reasoning: a box under the floor fails to
+    // boot and looks like a platform bug.
+    const under = belowSpecMin(body.cpu, body.ram_mb, body.disk_gb);
+    if (under) return c.json({
+      error: `${under.field}=${under.value} is below the minimum (${under.min}) a sandbox may be`,
+      code: 'spec_below_minimum', field: under.field, requested: under.value, minimum: under.min,
+    }, 400);
     // Refuse if the requested specs are below the template's minimums — we'd
     // rather 400 with a clear message than start something that immediately
     // OOMs / fills disk and looks like a platform bug.
@@ -2455,6 +2476,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (newDisk < sbx.diskGb) {
       return err(c, 400, 'disk_shrink_unsupported', `disk_gb can only grow (current ${sbx.diskGb})`, { current_disk_gb: sbx.diskGb });
     }
+    // Global per-sandbox floor (same as create) — a resize can't shrink below it.
+    const under = belowSpecMin(newCpu, newRam, newDisk);
+    if (under) return err(c, 400, 'spec_below_minimum', `${under.field}=${under.value} is below the minimum (${under.min}) a sandbox may be`, { field: under.field, requested: under.value, minimum: under.min });
     // Floor at the template minimums (same as create — a template can declare a
     // minimum cpu/ram it needs to boot).
     const [tpl] = await db.select().from(templates).where(eq(templates.id, sbx.templateId!)).limit(1);

@@ -1990,9 +1990,9 @@ const OrgTiersView = ({ token }) => {
     sandboxes: Number(getCfg('limits.org_max_sandboxes')?.value ?? 25),
     inflight:  Number(getCfg('limits.org_max_inflight')?.value ?? 10),
     templates: Number(getCfg('limits.org_max_templates')?.value ?? 10),
-    maxCpu:    Number(getCfg('limits.org_max_cpu')?.value ?? 16),
-    maxRamMb:  Number(getCfg('limits.org_max_ram_mb')?.value ?? 32768),
-    maxDiskGb: Number(getCfg('limits.org_max_disk_gb')?.value ?? 100),
+    maxCpu:    Number(getCfg('limits.org_max_cpu')?.value ?? 2),
+    maxRamMb:  Number(getCfg('limits.org_max_ram_mb')?.value ?? 2048),
+    maxDiskGb: Number(getCfg('limits.org_max_disk_gb')?.value ?? 10),
   };
   const orgsById = {};
   (orgsData || []).forEach((o) => { orgsById[o.id] = o; });

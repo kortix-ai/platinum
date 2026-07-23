@@ -20,7 +20,7 @@ mock.module('./db/client', () => {
   return { db: { select: () => chain, execute: async () => [] }, sql: (s: any) => s, url: '' };
 });
 
-const { orgSpecLimits, orgPoolLimits, loadConfig } = await import('./config');
+const { orgSpecLimits, orgPoolLimits, sandboxSpecMin, loadConfig } = await import('./config');
 
 async function seed(rows: Array<{ key: string; value: unknown }>) {
   cfgRows = rows;
@@ -169,4 +169,31 @@ test('pool: absent org / malformed / negative fall back to the default', async (
   expect(orgPoolLimits(POOL_ORG).maxTotalCpu).toBe(32);   // free default, not unlimited
   await seed([{ key: 'limits.org_max_total_cpu', value: 50 }, { key: 'limits.org_overrides', value: { [POOL_ORG]: { maxTotalCpu: -5 } } }]);
   expect(orgPoolLimits(POOL_ORG).maxTotalCpu).toBe(50);
+});
+
+// ── Per-sandbox FLOOR (sandboxSpecMin) — GLOBAL boot-safety minimum, admin-tunable. ────
+test('min: DEFAULT floor is a bootable minimum (1 vCPU / 256 MB / 1 GB)', async () => {
+  await seed([]);
+  const m = sandboxSpecMin();
+  expect(m.cpu).toBe(1);
+  expect(m.ramMb).toBe(256);
+  expect(m.diskGb).toBe(1);
+});
+
+test('min: operator can raise the floor live (no deploy)', async () => {
+  await seed([{ key: 'limits.min_ram_mb', value: 1024 }, { key: 'limits.min_cpu', value: 2 }]);
+  const m = sandboxSpecMin();
+  expect(m.cpu).toBe(2);
+  expect(m.ramMb).toBe(1024);
+  expect(m.diskGb).toBe(1);   // unset → default
+});
+
+import { readFileSync as _rf } from 'node:fs';
+import { join as _join } from 'node:path';
+test('min: the floor is enforced on BOTH create and resize (source fence)', () => {
+  const src = _rf(_join(import.meta.dir, 'api', 'sandboxes.ts'), 'utf8');
+  const calls = (src.match(/belowSpecMin\(/g) || []).length;
+  // one helper def + at least one call in create + one in resize
+  expect(calls).toBeGreaterThanOrEqual(3);
+  expect(src.includes("code: 'spec_below_minimum'") || src.includes("'spec_below_minimum'")).toBe(true);
 });

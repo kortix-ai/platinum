@@ -141,6 +141,14 @@ export const REGISTRY: Record<string, CfgDef> = {
   'limits.org_max_total_cpu':     { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TOTAL_CPU ?? '32'),     min: 0, max: 1_000_000, category: 'limits', description: 'Default (free-tier) per-org AGGREGATE vCPU pool: max total vCPU across all RUNNING sandboxes for an unassigned org. 0 = unlimited (enterprise). Per-tier via limits.tiers[tier].maxTotalCpu.' },
   'limits.org_max_total_ram_mb':  { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TOTAL_RAM_MB ?? '65536'), min: 0, max: 1_000_000_000, category: 'limits', description: 'Default (free-tier) per-org AGGREGATE RAM pool (MB) across all RUNNING sandboxes. 0 = unlimited. Per-tier via limits.tiers[tier].maxTotalRamMb.' },
   'limits.org_max_total_disk_gb': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TOTAL_DISK_GB ?? '320'), min: 0, max: 10_000_000, category: 'limits', description: 'Default (free-tier) per-org AGGREGATE disk pool (GB) across all RUNNING sandboxes. 0 = unlimited. Per-tier via limits.tiers[tier].maxTotalDiskGb.' },
+  // Per-SANDBOX FLOOR — the SMALLEST a sandbox may be, GLOBAL (a boot-safety floor, not
+  // a per-tier policy: too little RAM and the in-VM agent won't boot → a spurious
+  // failed-start that looks like a platform bug). Enforced on create + resize for
+  // everyone (no admin bypass — a broken box is broken for anyone). Effective floor =
+  // max(this, the template's own minimum). Admin-tunable in the config editor.
+  'limits.min_cpu':     { type: 'number', default: parseInt(process.env.PT_MIN_CPU ?? '1'),      min: 1,   max: 16,    category: 'limits', description: 'Per-sandbox FLOOR: min vCPU any sandbox may request (create + resize reject below this).' },
+  'limits.min_ram_mb':  { type: 'number', default: parseInt(process.env.PT_MIN_RAM_MB ?? '256'), min: 128, max: 32768, category: 'limits', description: 'Per-sandbox FLOOR: min RAM (MB). Below this the in-VM agent may fail to boot.' },
+  'limits.min_disk_gb': { type: 'number', default: parseInt(process.env.PT_MIN_DISK_GB ?? '1'),  min: 1,   max: 100,   category: 'limits', description: 'Per-sandbox FLOOR: min disk (GB) any sandbox may request.' },
   // Per-ORG spawn rate bucket, checked alongside the per-IP one (PT_SPAWN_RATE_PER_S).
   // The IP bucket is trivially defeated by rotating source IPs with one valid
   // token; an org identity cannot be rotated. Both are live-reloadable here.
@@ -262,6 +270,9 @@ export const K = {
   ORG_MAX_TOTAL_CPU:     'limits.org_max_total_cpu',
   ORG_MAX_TOTAL_RAM_MB:  'limits.org_max_total_ram_mb',
   ORG_MAX_TOTAL_DISK_GB: 'limits.org_max_total_disk_gb',
+  MIN_CPU:               'limits.min_cpu',
+  MIN_RAM_MB:            'limits.min_ram_mb',
+  MIN_DISK_GB:           'limits.min_disk_gb',
   ORG_MAX_APPS:     'limits.org_max_apps',
   SPAWN_ORG_RATE_PER_S: 'limits.spawn_org_rate_per_s',
   SPAWN_ORG_BURST:      'limits.spawn_org_burst',
@@ -431,6 +442,13 @@ export function orgPoolLimits(orgId: string): { maxTotalCpu: number; maxTotalRam
     };
     return { maxTotalCpu: pick('maxTotalCpu'), maxTotalRamMb: pick('maxTotalRamMb'), maxTotalDiskGb: pick('maxTotalDiskGb') };
   } catch { return def; }
+}
+
+// Per-sandbox FLOOR (global, boot-safety) — the smallest cpu/ram/disk a sandbox may be.
+// Enforced on create + resize for everyone; the effective floor is max(this, the
+// template's own minimum). Live-tunable in the admin config editor (category 'limits').
+export function sandboxSpecMin(): { cpu: number; ramMb: number; diskGb: number } {
+  return { cpu: cfgNumber(K.MIN_CPU), ramMb: cfgNumber(K.MIN_RAM_MB), diskGb: cfgNumber(K.MIN_DISK_GB) };
 }
 
 // EXPERIMENTAL apps gate. Global master off (flags.apps_enabled) → nobody, the
