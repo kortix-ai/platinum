@@ -1985,7 +1985,7 @@ export async function reconcileStuckTransitions(): Promise<void> {
 //   archiving   + done   → archived (only once archive_s3_key landed, else the
 //                          row would be an unusable archive; leave for ops)
 //   archiving   + failed → stopped  (revert; data intact under host_id)
-async function reconcileStuckArchive(): Promise<void> {
+export async function reconcileStuckArchive(): Promise<void> {
   const un = await db.execute(sql`
     WITH latest AS (
       SELECT DISTINCT ON (sandbox_id) sandbox_id, status FROM ${hostCommands}
@@ -2003,12 +2003,34 @@ async function reconcileStuckArchive(): Promise<void> {
   `) as any[];
   const ar = await db.execute(sql`
     WITH latest AS (
-      SELECT DISTINCT ON (sandbox_id) sandbox_id, status FROM ${hostCommands}
+      SELECT DISTINCT ON (sandbox_id) sandbox_id, status, error_message FROM ${hostCommands}
        WHERE sandbox_id IS NOT NULL AND op = 'sandbox.archive'
        ORDER BY sandbox_id, created_at DESC
     )
     UPDATE ${sandboxes} s
-       SET state = CASE WHEN l.status = 'done' THEN 'archived' ELSE 'stopped' END
+       SET state = CASE
+             WHEN l.status = 'done' THEN 'archived'
+             -- SOURCE GONE: the on-disk sandbox files no longer exist (host rolled/
+             -- rebooted or the jaildir was GC'd), so tar exits "Cannot stat: No
+             -- such file" on EVERY attempt. Returning it to 'stopped' is the trap:
+             -- auto-archive / disk-pressure immediately re-archive the same idle box
+             -- → the archive fails again → an infinite loop (a kortix box looped for
+             -- 10 days, 2026-07-24). The data is unrecoverable, so terminalize it
+             -- (deleted_at below → reconcileDriftedTombstones finalizes to 'deleted'
+             -- + purges) to break the loop. ONLY on a genuine failure (status<>done);
+             -- a benign "cannot stat" on a sub-file of a SUCCESSFUL archive stays
+             -- 'archived' via the first branch.
+             WHEN l.error_message ILIKE '%cannot stat%' THEN 'failed-start'
+             ELSE 'stopped'
+           END,
+           deleted_at = CASE
+             WHEN l.status <> 'done' AND l.error_message ILIKE '%cannot stat%' THEN NOW()
+             ELSE s.deleted_at END,
+           stopped_at = COALESCE(s.stopped_at, NOW()),
+           error_message = CASE
+             WHEN l.status <> 'done' AND l.error_message ILIKE '%cannot stat%'
+               THEN 'archive failed: sandbox files no longer exist on host (data lost) — terminalized to stop the retry loop'
+             ELSE s.error_message END
       FROM latest l
      WHERE s.id = l.sandbox_id AND s.state = 'archiving' AND s.deleted_at IS NULL
        AND (s.host_id IS NULL OR EXISTS (
