@@ -189,44 +189,30 @@ function SegmentBar({ used, cap }: { used: number; cap: number }) {
   );
 }
 
-// One usage cell — big used value (+ optional unit), then either the segmented used/max
-// progress bar when a cap exists, or a dim "unlimited" when the pool is open (enterprise
-// resources). Used for BOTH the counts (Sandboxes/Templates) and the resource pool
-// (vCPU/Memory/Storage) so the whole panel is one uniform grid. `field` undefined →
-// skeleton. cap null OR 0 → unlimited (no bar).
-function ResourceCell({ label, unit, field, countOnly, sub }: {
+// One RESOURCE limit row — label · used/limit bar · value. Horizontal so the three
+// pool limits (vCPU/Memory/Storage) read as a compact list. The resource pool IS the
+// only governor, so ONLY these get a bar; counts (sandboxes/templates) are plain text
+// below. cap null/0 → "unlimited" (enterprise), no bar. has=false → skeleton.
+function ResourceRow({ label, used, cap, unit, has }: {
   label: string;
+  used: number;
+  cap: number | null;
   unit?: string;
-  field?: { used: number; cap: number | null };
-  // countOnly: this is a plain COUNT, not a governed limit — show the number with a
-  // dim caption, no "/cap" and no bar. Used for Sandboxes: there is no sandbox-count
-  // limit (removed 2026-07-24); the real limits are the vCPU/RAM/storage pool cards.
-  countOnly?: boolean;
-  sub?: string;
+  has: boolean;
 }) {
-  const has = !!field;
-  const used = field?.used ?? 0;
-  const cap = field?.cap ?? null;
-  const capped = !countOnly && cap != null && cap > 0;
+  const capped = cap != null && cap > 0;
+  const suffix = unit ? ` ${unit}` : '';
   return (
-    <div className="frame px-3 py-3 bg-zinc-950/40">
-      <div className="text-[10px] uppercase tracking-wider text-zinc-500">{label}</div>
-      <div className="mt-1 flex items-baseline gap-1">
-        {has ? (
-          <>
-            <span className="text-[20px] text-zinc-100 tabular-nums">{used}</span>
-            {unit && <span className="text-[11px] text-zinc-600">{unit}</span>}
-            {capped && <span className="text-[12px] text-zinc-600 tabular-nums ml-0.5">/ {cap}</span>}
-          </>
-        ) : (
-          <span className="skeleton skel-value fade-in" style={{ width: '56px' }} />
-        )}
+    <div className="flex items-center gap-3">
+      <span className="w-16 shrink-0 text-[10px] uppercase tracking-wider text-zinc-500">{label}</span>
+      <div className="flex-1 min-w-0">
+        {!has
+          ? <span className="skeleton fade-in block" style={{ height: '0.875rem' }} />
+          : capped ? <SegmentBar used={used} cap={cap!} /> : <div className="h-3.5" />}
       </div>
-      <div className="mt-2">
-        {capped
-          ? <SegmentBar used={used} cap={cap!} />
-          : <div className="h-3.5 flex items-center text-[10px] uppercase tracking-wider text-zinc-700">{has ? (countOnly ? (sub ?? 'active') : 'unlimited') : ''}</div>}
-      </div>
+      <span className="w-28 shrink-0 text-right text-[11px] tabular-nums text-zinc-400">
+        {has ? (capped ? `${used} / ${cap}${suffix}` : `${used}${suffix} · unlimited`) : ''}
+      </span>
     </div>
   );
 }
@@ -672,31 +658,26 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
                 ? <span className="text-[11px] text-red-400/80">couldn’t load usage</span>
                 : !quota && <span className="skeleton skel-line" style={{ width: '64px', height: '1.1rem', display: 'inline-block', verticalAlign: 'middle' }} />}
           </div>
-          {/* The resource POOL is the real limit — every running sandbox draws from it,
-              so it (not any sandbox count) is what actually governs. Shown first and
-              prominent as three used/limit bars. Sandboxes is a plain COUNT (no cap —
-              the count is bounded by pool ÷ per-sandbox size, not an arbitrary number);
-              Templates keeps its real count cap. */}
-          <div className="text-[10px] uppercase tracking-wider text-zinc-600 mb-1.5">
-            Resource pool <span className="normal-case tracking-normal text-zinc-700">· shared across your running sandboxes</span>
+          {/* The resource POOL is the only limit — every running sandbox draws from
+              vCPU / Memory / Storage, so only these get a used/limit bar. Counts
+              (sandboxes/templates) + per-sandbox size are plain text below: a sandbox
+              count is NOT a limit (it's bounded by pool ÷ per-sandbox size). */}
+          <div className="space-y-1.5">
+            <ResourceRow label="vCPU"    has={!!quota?.pool} used={quota?.pool?.cpu.used ?? 0} cap={quota?.pool?.cpu.cap ?? null} />
+            <ResourceRow label="Memory"  has={!!quota?.pool} unit="GB"
+              used={Math.round((quota?.pool?.ramMb.used ?? 0) / 1024)}
+              cap={quota?.pool?.ramMb.cap != null ? Math.round(quota.pool.ramMb.cap / 1024) : null} />
+            <ResourceRow label="Storage" has={!!quota?.pool} unit="GB" used={quota?.pool?.diskGb.used ?? 0} cap={quota?.pool?.diskGb.cap ?? null} />
           </div>
-          <div className="grid grid-cols-3 gap-2">
-            <ResourceCell label="vCPU" unit="vCPU" field={quota?.pool?.cpu} />
-            <ResourceCell label="Memory" unit="GB" field={quota?.pool
-              ? { used: Math.round(quota.pool.ramMb.used / 1024), cap: quota.pool.ramMb.cap != null ? Math.round(quota.pool.ramMb.cap / 1024) : null }
-              : undefined} />
-            <ResourceCell label="Storage" unit="GB" field={quota?.pool?.diskGb} />
-          </div>
-          <div className="mt-3 grid grid-cols-2 gap-2">
-            <ResourceCell label="Sandboxes" countOnly sub="active" field={quota?.sandboxes} />
-            <ResourceCell label="Templates" field={quota?.templates} />
-          </div>
-          {quota?.perSandbox && (
-            <div className="mt-2 flex items-center gap-2 flex-wrap">
-              <span className="text-[10px] uppercase tracking-wider text-zinc-600">Per sandbox</span>
-              <span className="text-[11px] text-zinc-400 tabular-nums">
-                up to {quota.perSandbox.maxCpu} vCPU · {Math.round(quota.perSandbox.maxRamMb / 1024)} GB · {quota.perSandbox.maxDiskGb} GB
-              </span>
+          {quota && (
+            <div className="mt-3 pt-3 border-t border-zinc-900/60 space-y-1 text-[11px] text-zinc-500 tabular-nums">
+              <div>
+                <span className="text-zinc-300">{quota.sandboxes.used}</span> sandboxes
+                {' · '}<span className="text-zinc-300">{quota.templates.used}/{quota.templates.cap}</span> templates
+              </div>
+              {quota.perSandbox && (
+                <div>up to {quota.perSandbox.maxCpu} vCPU · {Math.round(quota.perSandbox.maxRamMb / 1024)} GB · {quota.perSandbox.maxDiskGb} GB each</div>
+              )}
             </div>
           )}
         </div>
