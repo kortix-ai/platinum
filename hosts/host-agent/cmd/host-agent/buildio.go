@@ -129,6 +129,7 @@ func unregisterBuildPG(pgid int, templateID string) {
 	if pgid <= 1 {
 		return
 	}
+	emptied := false
 	buildPGMu.Lock()
 	if bp := buildPGs[pgid]; bp != nil && bp.stopped {
 		_ = syscall.Kill(-pgid, syscall.SIGCONT)
@@ -139,10 +140,17 @@ func unregisterBuildPG(pgid int, templateID string) {
 			delete(set, pgid)
 			if len(set) == 0 {
 				delete(buildTplPGs, templateID)
+				emptied = true
 			}
 		}
 	}
 	buildPGMu.Unlock()
+	// Drop the resource baseline once the template's LAST build pgroup is gone.
+	// Done after releasing buildPGMu (forgetBuildProgress takes buildResMu) to
+	// keep a single, consistent lock order and never hold both mutexes at once.
+	if emptied {
+		forgetBuildProgress(templateID)
+	}
 }
 
 // cancelTemplateBuild SIGKILLs every live build for a templateId. Returns how many
@@ -257,6 +265,168 @@ func readPPID(pid int) int {
 	return ppid
 }
 
+// ── DEFENSIBLE-PROGRESS sampler (Phase-5 redesign, 2026-07-23) ───────────────
+//
+// The whole point of the redesign: NEVER equate a bare log-goroutine heartbeat
+// with build progress. A healthy log streamer can heartbeat forever while the
+// build's CHILD is wedged (stuck in an uninterruptible syscall, a hung network
+// fetch). So the outer supervisor, on each silence heartbeat, MEASURES whether
+// the build's process tree actually consumed CPU or did IO since the last look —
+// work a wedged child cannot fake. If it did, the heartbeat is tagged as PROGRESS
+// (advances build_last_output_at on the CP); if not (and not paused-for-boot),
+// it's LIVENESS-only (advances build_last_heartbeat_at only), and a sustained run
+// of those is what lets the CP stall-detector fire on a genuinely wedged build.
+//
+// Linux-only shape (/proc). On a non-Linux dev box the reads return ok=false and
+// buildMadeProgress fails OPEN (never fabricates a stall from a measurement gap).
+type buildResSample struct {
+	cpuJiffies uint64 // Σ utime+stime across the tree (/proc/<pid>/stat)
+	ioBytes    uint64 // Σ read_bytes+write_bytes across the tree (/proc/<pid>/io)
+	ok         bool   // false if nothing could be sampled
+}
+
+var (
+	buildResMu       sync.Mutex
+	buildResBaseline = map[string]buildResSample{}
+)
+
+// readCPUJiffies returns utime+stime (stat fields 14+15) for a pid. After the
+// last ')' the tokens start at field 3 (state), so utime is index 11, stime 12.
+func readCPUJiffies(pid int) (uint64, bool) {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return 0, false
+	}
+	s := string(b)
+	rp := strings.LastIndexByte(s, ')')
+	if rp < 0 || rp+2 >= len(s) {
+		return 0, false
+	}
+	fields := strings.Fields(s[rp+2:])
+	if len(fields) < 13 {
+		return 0, false
+	}
+	utime, e1 := strconv.ParseUint(fields[11], 10, 64)
+	stime, e2 := strconv.ParseUint(fields[12], 10, 64)
+	if e1 != nil || e2 != nil {
+		return 0, false
+	}
+	return utime + stime, true
+}
+
+// readIOBytes returns read_bytes+write_bytes from /proc/<pid>/io (root-readable).
+func readIOBytes(pid int) (uint64, bool) {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/io", pid))
+	if err != nil {
+		return 0, false
+	}
+	var total uint64
+	var found bool
+	for _, line := range strings.Split(string(b), "\n") {
+		f := strings.Fields(line)
+		if len(f) != 2 {
+			continue
+		}
+		if f[0] == "read_bytes:" || f[0] == "write_bytes:" {
+			if v, err := strconv.ParseUint(f[1], 10, 64); err == nil {
+				total += v
+				found = true
+			}
+		}
+	}
+	return total, found
+}
+
+// sampleBuildTreeResources sums CPU jiffies + IO bytes over every live pid in
+// every process group registered for templateID.
+func sampleBuildTreeResources(templateID string) buildResSample {
+	buildPGMu.Lock()
+	roots := make([]int, 0, len(buildTplPGs[templateID]))
+	for pgid := range buildTplPGs[templateID] {
+		roots = append(roots, pgid)
+	}
+	buildPGMu.Unlock()
+	var s buildResSample
+	seen := map[int]bool{}
+	for _, root := range roots {
+		for _, pid := range descendantPIDs(root) {
+			if seen[pid] {
+				continue
+			}
+			seen[pid] = true
+			if cpu, ok := readCPUJiffies(pid); ok {
+				s.cpuJiffies += cpu
+				s.ok = true
+			}
+			if io, ok := readIOBytes(pid); ok {
+				s.ioBytes += io
+				s.ok = true
+			}
+		}
+	}
+	return s
+}
+
+// buildMadeProgress reports whether the build's process tree consumed measurable
+// CPU or IO since the last call for this templateID. First call establishes a
+// baseline (returns true — a just-started build has not had a chance to wedge and
+// we must not report a stall we cannot yet measure). Unsamplable (no pids / non-
+// Linux) → true: fail OPEN, never fabricate a stall from a measurement gap. A
+// wedged child (0 cpu, 0 io between samples) is the ONLY case that returns false.
+func buildMadeProgress(templateID string) bool {
+	cur := sampleBuildTreeResources(templateID)
+	if !cur.ok {
+		return true
+	}
+	buildResMu.Lock()
+	prev, had := buildResBaseline[templateID]
+	buildResBaseline[templateID] = cur
+	buildResMu.Unlock()
+	if !had {
+		return true
+	}
+	// CPU jiffies of the long-lived build leader are monotonic; a transient child
+	// exiting can make the tree SUM dip, but over the heartbeat cadence a busy
+	// build always shows a positive delta on at least some ticks — enough to keep
+	// build_last_output_at fresh. Any positive delta in either dimension = progress.
+	return cur.cpuJiffies > prev.cpuJiffies || cur.ioBytes > prev.ioBytes
+}
+
+// forgetBuildProgress drops a finished template's resource baseline so the map
+// can't grow unbounded across builds.
+func forgetBuildProgress(templateID string) {
+	if templateID == "" {
+		return
+	}
+	buildResMu.Lock()
+	delete(buildResBaseline, templateID)
+	buildResMu.Unlock()
+}
+
+// buildPaused reports whether ANY currently-registered process group for
+// templateID is SIGSTOPped right now (frozen for a co-resident guest boot —
+// see buildPause/runBuildPauseWatcher above). Purely cosmetic/observability:
+// it tags heartbeat + log POSTs with an accurate "paused-for-boot" phase
+// (buildLogSink, templates.go) instead of leaving the admin panel showing a
+// stale "Installing pip packages" while the build is actually frozen solid.
+// It NEVER gates the heartbeat itself (see buildHeartbeatInterval below) —
+// that fires unconditionally on silence, paused or not, which is exactly
+// what keeps a legitimately-paused build from ever looking stale to the CP.
+// Unknown/finished template → false.
+func buildPaused(templateID string) bool {
+	if templateID == "" {
+		return false
+	}
+	buildPGMu.Lock()
+	defer buildPGMu.Unlock()
+	for pgid := range buildTplPGs[templateID] {
+		if bp := buildPGs[pgid]; bp != nil && bp.stopped {
+			return true
+		}
+	}
+	return false
+}
+
 // pausedSoFar returns a build pgroup's cumulative paused duration, INCLUDING the
 // currently-open freeze if it's paused right now. The deadline monitor extends the
 // build's active-time budget by exactly this, so freezing for boots never counts
@@ -322,6 +492,35 @@ const (
 	buildActiveCeiling = 45 * time.Minute
 	buildWallCeiling   = 90 * time.Minute
 )
+
+// buildLogPollInterval is how often the log streamer (runLowPrioBuildTemplate)
+// checks the build's output buffer for newly-flushable lines. 1.5s keeps the
+// admin panel feeling live without hammering the CP. A `var`, not a `const`,
+// purely so tests can shrink it and run in milliseconds instead of real
+// seconds (see buildio_heartbeat_test.go) — never overridden outside tests.
+var buildLogPollInterval = 1500 * time.Millisecond
+
+// buildHeartbeatInterval bounds how long the log streamer can go without
+// POSTing to /build-logs even when the build produces NO new output — INCLUDING
+// the entire duration of a SIGSTOP pause for a co-resident guest boot (buildPause /
+// runBuildPauseWatcher above), which can legitimately run minutes with zero
+// progress by design.
+//
+// WHY THIS EXISTS (2026-07-23): build_last_output_at (schema.ts) is written on
+// every /build-logs POST, but before this change the streamer only POSTed when
+// it had a new whole line to ship — total silence (a long quiet apt/pip step,
+// or a boot-pause) meant NO post at all, so build_last_output_at went just as
+// stale for a legitimately-alive-but-quiet build as for a truly wedged one. The
+// CP reconciler's stall-detector (reconciler.ts reconcileStalledTemplateBuilds,
+// PT_BUILD_STALL_TIMEOUT_MS, default 10 min) reads that timestamp to fail a
+// template stuck 'building' whose host is otherwise live — without a
+// heartbeat during quiet/paused stretches, it would false-kill a build that is
+// doing nothing wrong. 30s here is a >>20x safety margin under that 10-min
+// default: even several missed/slow POSTs (best-effort, 5s timeout, errors
+// swallowed — see buildLogSink) can't make a healthy build look stale.
+//
+// A `var` for the same test-speed reason as buildLogPollInterval.
+var buildHeartbeatInterval = 30 * time.Second
 
 // buildGate bounds how many template builds run concurrently on this host. Builds
 // are the disk-I/O-heaviest thing the host does (mkfs.ext4 -d writes the entire
@@ -549,9 +748,9 @@ func runLowPrioBuild(cmd *exec.Cmd) ([]byte, error) {
 // tail of combined stdout+stderr, cut on LINE boundaries (except the final flush) so
 // per-chunk redaction + phase-detection never split a secret or a marker mid-token.
 func runLowPrioBuildTemplate(templateID string, sink func([]byte), cmd *exec.Cmd) ([]byte, error) {
-	var buf syncBuffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
+	buf := &syncBuffer{cap: buildOutputRingBytes}
+	cmd.Stdout = buf
+	cmd.Stderr = buf
 	if err := cmd.Start(); err != nil {
 		return buf.Bytes(), err
 	}
@@ -585,34 +784,45 @@ func runLowPrioBuildTemplate(templateID string, sink func([]byte), cmd *exec.Cmd
 		streamDone = make(chan struct{})
 		go func() {
 			defer close(streamDone)
-			t := time.NewTicker(1500 * time.Millisecond)
+			t := time.NewTicker(buildLogPollInterval)
 			defer t.Stop()
-			sent := 0
-			// flush ships buffered output past `sent`. wholeLines=true trims to the
-			// last newline (keeps a partial trailing line for next time); false ships
-			// everything (the terminal flush, when no more writes can arrive).
-			flush := func(wholeLines bool) {
-				chunk, _ := buf.snapshotFrom(sent)
-				if len(chunk) == 0 {
-					return
-				}
-				if wholeLines {
-					if nl := lastNewline(chunk); nl >= 0 {
-						chunk = chunk[:nl+1]
-					} else {
-						return // no complete line yet — wait for more
-					}
-				}
-				sent += len(chunk)
-				sink(chunk)
-			}
+			// Owns the cursor + the cross-chunk redaction carry; its only shared
+			// state (buf) is mutex-guarded, so this goroutine races nothing. flush
+			// trims to whole lines (terminal=false) or drains everything incl. the
+			// carry (terminal=true), shipping REDACTED output so a secret can never
+			// be split across two sink calls (see redactCarry).
+			ls := &logStreamer{buf: buf, sink: sink}
+			// HEARTBEAT (2026-07-23, closes the I2 stall-detection gap). A build can
+			// legitimately go quiet for a long stretch — a slow apt/pip step, or
+			// SIGSTOP-paused entirely for a co-resident guest boot (buildPause /
+			// runBuildPauseWatcher above) — during which flush() above never ships
+			// anything. Without a heartbeat, build_last_output_at (schema.ts) goes
+			// stale exactly the same way it would for a truly wedged build, and the
+			// CP reconciler's stall-detector (reconcileStalledTemplateBuilds,
+			// reconciler.ts) can't tell the two apart. So: if buildHeartbeatInterval
+			// elapses with nothing shipped, POST anyway with a nil/empty chunk —
+			// sink (buildLogSink) must NOT treat that as a no-op the way a skipped
+			// tick would. This fires REGARDLESS of pause state: the goroutine here
+			// lives in the host-agent's OWN process, never the build's process
+			// group, so SIGSTOP(-pgid) (which only ever targets that group) can
+			// never freeze it — a paused build keeps heartbeating throughout its
+			// freeze, which is exactly what keeps the CP's stall-detector from
+			// ever false-killing it.
+			lastBeat := time.Now()
 			for {
 				select {
 				case <-done:
-					flush(false) // terminal: ship the remainder, partial line included
+					ls.flush(true) // terminal: ship the remainder + drain the carry
 					return
 				case <-t.C:
-					flush(true) // mid-build: whole lines only
+					if ls.flush(false) {
+						lastBeat = time.Now()
+						continue
+					}
+					if time.Since(lastBeat) >= buildHeartbeatInterval {
+						sink(nil)
+						lastBeat = time.Now()
+					}
 				}
 			}
 		}()
@@ -670,47 +880,275 @@ func lastNewline(b []byte) int {
 	return -1
 }
 
+// firstNewline returns the index of the first '\n' in b, or -1 if there is none.
+// Used by the log streamer to RESYNC to a line boundary after a ring drop-gap so
+// it never redacts (and ships) from a mid-secret point.
+func firstNewline(b []byte) int {
+	for i := 0; i < len(b); i++ {
+		if b[i] == '\n' {
+			return i
+		}
+	}
+	return -1
+}
+
+// redactCarry keeps build-log redaction correct ACROSS chunk boundaries.
+//
+// WHY (best-effort log hygiene): build output is redacted (redactSecrets,
+// templates.go) before it's shipped, but redaction runs per shipped chunk. The
+// normal streamer path cuts only on '\n' and no redactionPatterns match spans a
+// newline, so a whole-line chunk is self-contained. But the two MID-LINE cut
+// paths — force-shipping a >=maxIncompleteLine unbroken line, and resuming after
+// the ring dropped front bytes — can slice a credential in half: neither half
+// matches its pattern, so the raw fragment (e.g. a private-registry auth string
+// podman echoed) ships in the clear. redactCarry closes that: it withholds a
+// bounded tail (redactCarryBytes) of already-processed output, redacts
+// (carry+new) as ONE string so a straddling secret is matched whole, and emits
+// everything EXCEPT the withheld tail — so no secret is ever split across two
+// sink calls, and nothing is double-emitted.
+//
+// NOT safe for concurrent use: it is driven only by the single streamer goroutine
+// (logStreamer.flush). This is a best-effort layer; the authoritative credential
+// control is API-side.
+type redactCarry struct {
+	carry []byte // raw bytes withheld from the previous emit (bounded, see push)
+}
+
+// reset drops the withheld tail. Called on a ring drop-gap, where the carry is no
+// longer contiguous with the resumed (post-gap) data.
+func (rc *redactCarry) reset() { rc.carry = nil }
+
+// push feeds newly-produced RAW output and returns the REDACTED bytes that are
+// safe to ship now (nil when everything is being withheld for more context).
+//
+// holdTail=false is a SAFE cut — a whole-line chunk ending on '\n', or the
+// terminal drain — where nothing can be split (no redactionPatterns match crosses
+// a newline), so it emits everything (carry+new) redacted and clears the carry.
+// holdTail=true is a MID-LINE force-ship cut, where a secret may continue into the
+// NEXT chunk: it withholds a bounded tail so the secret can be redacted whole once
+// its rest arrives.
+func (rc *redactCarry) push(raw []byte, holdTail bool) []byte {
+	if len(rc.carry) == 0 && len(raw) == 0 {
+		return nil
+	}
+	combined := make([]byte, 0, len(rc.carry)+len(raw))
+	combined = append(combined, rc.carry...)
+	combined = append(combined, raw...)
+
+	if !holdTail {
+		rc.carry = nil
+		if len(combined) == 0 {
+			return nil
+		}
+		return []byte(redactSecrets(string(combined)))
+	}
+	// Mid-line cut: not enough yet to safely emit anything — withhold it all
+	// (bounded by redactCarryBytes) and wait for more output.
+	if len(combined) <= redactCarryBytes {
+		rc.carry = combined
+		return nil
+	}
+
+	// Redact (carry+new) as a unit; withhold the last redactCarryBytes RAW bytes so
+	// a secret starting near the tail (whose rest may be in the NEXT chunk) is never
+	// split. Because no redactionPatterns match crosses the withhold boundary in the
+	// common case, redact(combined) == redact(head) ++ redact(hold), i.e. the whole
+	// redaction ends with redact(hold) — so the head-to-emit is exactly that suffix
+	// removed.
+	hold := append([]byte(nil), combined[len(combined)-redactCarryBytes:]...)
+	red := redactSecrets(string(combined))
+	redHold := redactSecrets(string(hold))
+	if strings.HasSuffix(red, redHold) {
+		emit := red[:len(red)-len(redHold)]
+		rc.carry = hold
+		if len(emit) == 0 {
+			return nil
+		}
+		return []byte(emit)
+	}
+
+	// A match longer than the withhold window straddles the boundary (adversarial /
+	// pathological — a real secret is far shorter than redactCarryBytes). Keep
+	// buffering for more context while it stays small…
+	if len(combined) < maxIncompleteLine {
+		rc.carry = combined
+		return nil
+	}
+	// …but bound memory: once it grows past the force-ship cap, ship the redacted
+	// head anyway (best-effort; a match this long may split — the primary
+	// credential control is API-side) and keep only the bounded tail.
+	head := combined[:len(combined)-redactCarryBytes]
+	rc.carry = hold
+	return []byte(redactSecrets(string(head)))
+}
+
+// logStreamer drives the incremental build-log stream: it reads newly-produced
+// bytes from the bounded ring buffer, cuts them on line boundaries (force-shipping
+// an over-long unbroken line), and ships them REDACTED through redactCarry so a
+// secret can never be split across chunks. Owned entirely by the single streamer
+// goroutine in runLowPrioBuildTemplate; the only shared state (buf) is mutex-
+// guarded, so there is no data race.
+type logStreamer struct {
+	buf  *syncBuffer
+	sink func([]byte)
+	sent int         // absolute offset up to which buffer bytes have been CONSUMED
+	rc   redactCarry // redaction carry across chunk cuts
+}
+
+// flush ships buffered output past `sent`. terminal=false trims to the last
+// newline (keeping a partial trailing line for next time, or force-shipping an
+// over-long unbroken line); terminal=true drains everything including the
+// redaction carry (no more writes can arrive). Returns whether it shipped
+// anything, so the caller can drive the heartbeat clock off real activity.
+func (ls *logStreamer) flush(terminal bool) bool {
+	chunk, n := ls.buf.snapshotFrom(ls.sent)
+	if len(chunk) == 0 {
+		ls.sent = n // nothing new (or all dropped) — keep the cursor coherent
+		if terminal {
+			if out := ls.rc.push(nil, false); len(out) > 0 { // drain the withheld tail
+				ls.sink(out)
+				return true
+			}
+		}
+		return false
+	}
+	startAbs := n - len(chunk) // absolute offset of chunk[0]
+
+	// DROP-GAP: the ring dropped bytes between our cursor and here (a flood
+	// overflowed the buffer), so this chunk starts MID-LINE and the withheld carry
+	// is no longer contiguous with it. Redacting from a mid-secret point could ship
+	// a partial credential (its prefix was dropped → the retained tail matches no
+	// pattern). Drop the stale carry and RESYNC to the next line boundary
+	// (redactionPatterns never span a newline), discarding the partial leading line.
+	if startAbs > ls.sent {
+		ls.rc.reset()
+		ls.sent = startAbs
+		if nl := firstNewline(chunk); nl >= 0 {
+			chunk = chunk[nl+1:]
+			startAbs += nl + 1
+			ls.sent = startAbs
+		} else if !terminal && len(chunk) < maxIncompleteLine {
+			return false // no line boundary yet in the retained tail — wait for one
+		}
+		if len(chunk) == 0 {
+			return false
+		}
+	}
+
+	ship := chunk
+	holdTail := false // a whole-line or terminal cut is secret-safe — emit fully
+	if !terminal {
+		if nl := lastNewline(chunk); nl >= 0 {
+			ship = chunk[:nl+1] // whole-line cut — no pattern crosses '\n'
+		} else if len(chunk) >= maxIncompleteLine {
+			ship = chunk    // over-long unbroken line — force-ship so it cannot pin the buffer
+			holdTail = true // MID-LINE cut: withhold a carry so a secret isn't split
+		} else {
+			return false // no complete line yet — wait for more (cursor unchanged)
+		}
+	}
+	ls.sent = startAbs + len(ship)
+	if out := ls.rc.push(ship, holdTail); len(out) > 0 {
+		ls.sink(out)
+		return true
+	}
+	return false
+}
+
 // atomicBool is a tiny lock-free flag for the deadline monitor ↔ waiter handoff.
 type atomicBool struct{ v int32 }
 
 func (b *atomicBool) set()      { atomic.StoreInt32(&b.v, 1) }
 func (b *atomicBool) get() bool { return atomic.LoadInt32(&b.v) == 1 }
 
-// syncBuffer is a tiny mutex-guarded bytes.Buffer so the shared Stdout/Stderr
-// writer is safe when the exec package writes from its copy goroutines.
+// Build-output memory bounds (Phase-5 host-memory hardening, 2026-07-23).
+//
+//	buildOutputRingBytes — the in-memory build-output buffer keeps only the LAST
+//	  this-many bytes. A tenant Dockerfile with unbounded stdout (`yes`, a runaway
+//	  `pip -v`, an infinite loop echoing to the console) used to `append` forever
+//	  into syncBuffer — one build could grow the ROOT host-agent's heap without
+//	  limit and OOM it, taking down every co-resident tenant's guest. Streaming
+//	  already ships output incrementally to the CP (which itself keeps only the
+//	  last 32 KiB), so retaining a bounded tail here loses nothing operators see;
+//	  the only casualty of an over-long build is the earliest bytes of the FINAL
+//	  buildLogs blob, which is exactly the least useful part.
+//	maxIncompleteLine — the streamer normally flushes only up to the last newline,
+//	  buffering a partial trailing line until its newline arrives. A pathological
+//	  single line with NO newline for megabytes would otherwise pin that partial
+//	  forever; force-shipping once it crosses this cap bounds the incomplete-line
+//	  buffer too (the CP re-caps at 32 KiB, so an over-long line is harmless).
+//	redactCarryBytes — the streamer withholds this many trailing RAW bytes from
+//	  each mid-line emit (the force-ship + drop-gap paths) so a redactionPatterns
+//	  secret can NEVER be split across two sink calls and thereby ship a half of it
+//	  in the clear (see redactCarry). Sized safely larger than any realistic
+//	  redactionPatterns match so the whole secret is always redacted as a unit.
+const (
+	buildOutputRingBytes = 1 << 20  // 1 MiB retained tail
+	maxIncompleteLine    = 64 << 10 // 64 KiB force-ship cap for an unbroken line
+	redactCarryBytes     = 1 << 10  // 1 KiB redaction carry (must exceed any secret token)
+)
+
+// syncBuffer is a mutex-guarded, MEMORY-BOUNDED sink for a build's combined
+// stdout/stderr. `cap` (>0) caps the retained tail; older bytes are dropped once
+// the buffer would exceed it. `total` is the monotonic count of ALL bytes ever
+// written, so the streamer's absolute cursor still works even after bytes are
+// dropped off the front. cap==0 = unbounded (legacy behaviour, only used where a
+// bound isn't wired).
 type syncBuffer struct {
-	mu  sync.Mutex
-	buf []byte
+	mu    sync.Mutex
+	buf   []byte // retained tail (≤ ~2*cap between compactions when cap>0)
+	cap   int    // max retained bytes; 0 = unbounded
+	total int    // total bytes ever written (monotonic; survives drops)
 }
 
 func (b *syncBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	b.buf = append(b.buf, p...)
+	b.total += len(p)
+	// Compact lazily at 2*cap into a fresh cap-sized array so a runaway build
+	// can't grow the heap: bounded to ~2*cap between compactions, and the fresh
+	// allocation lets the old (larger) backing array be GC'd.
+	if b.cap > 0 && len(b.buf) > 2*b.cap {
+		tail := b.buf[len(b.buf)-b.cap:]
+		nb := make([]byte, b.cap)
+		copy(nb, tail)
+		b.buf = nb
+	}
 	b.mu.Unlock()
 	return len(p), nil
 }
 func (b *syncBuffer) Bytes() []byte {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.buf
+	out := make([]byte, len(b.buf))
+	copy(out, b.buf)
+	return out
 }
 
-// snapshotFrom returns a COPY of the buffered bytes from `off` onward, taken under
-// the lock, so the log streamer can read the growing buffer concurrently with the
-// exec copy goroutine's Write (which appends and may realloc the backing array).
-// Returning a copy — not a subslice of b.buf — is what makes the concurrent read
-// race-free (Bytes() shares the backing array and is only safe to call after Wait,
-// when no writer is left). Also returns the current length so the caller can
-// advance its cursor. off past the end → empty copy, unchanged length.
+// snapshotFrom returns a COPY of the buffered bytes at absolute offset `off`
+// onward, taken under the lock, so the log streamer can read the growing buffer
+// concurrently with the exec copy goroutine's Write. Returns the copy AND the new
+// absolute end offset (== total bytes ever written) so the caller advances its
+// cursor precisely. If `off` points at bytes already DROPPED off the front (a
+// runaway build overflowed the ring since the last read), the returned chunk
+// starts at the oldest byte still retained — the gap is skipped (memory-safety
+// over completeness; those bytes were already streamed to the CP). off past the
+// end → empty copy, unchanged total.
 func (b *syncBuffer) snapshotFrom(off int) ([]byte, int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	n := len(b.buf)
+	n := b.total
 	if off >= n {
 		return nil, n
 	}
-	out := make([]byte, n-off)
-	copy(out, b.buf[off:])
+	bufStart := b.total - len(b.buf) // absolute offset of buf[0]
+	from := off
+	if from < bufStart {
+		from = bufStart // caller's cursor points at dropped bytes — skip the gap
+	}
+	rel := from - bufStart
+	out := make([]byte, len(b.buf)-rel)
+	copy(out, b.buf[rel:])
 	return out, n
 }
 

@@ -38,12 +38,27 @@ import { pingInvm, hasInFlightExec, type PingResult } from './invmAgent';
 import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
 import { releaseCapacity } from './scheduler';
 import { enqueueHostCommand } from './hostCommandPolicy';
+import {
+  BUILD_PRODUCING_OPS_SQL,
+  BUILD_SECRET_PAYLOAD_FIELDS,
+  safeIntEnv,
+  safeBoolEnv,
+} from './buildOps';
 import { cfgBool, cfgNumber, cfgJson, orgLimits, K } from './config';
 import { auditRaw } from './audit';
 
 const CYCLE_MS = 10_000;   // 10s cycle. Capacity recompute needs to be fast under churn —
                             // 30s left a 503 window between bursts in the burst-e2e test.
 const ORPHAN_CMD_AGE_MS = 10 * 60 * 1000;
+// Host-loss grace period: a host must be state='lost' (itself gated on >5 min
+// no heartbeat, set at the top of cycle()) for a FURTHER 10 min before we treat
+// whatever it was doing as unrecoverable and fail it over. Intentionally longer
+// than the 5-min "mark lost" threshold so a brief network blip never trips a
+// destructive failover. Module-level (not local to one reaper) because it's the
+// SAME threshold both host-loss reapers key off: §1.5 (sandbox failover, below)
+// and reconcileWedgedTemplateBuilds (§1.55, the template.build_* analogue) —
+// one named constant, one grace period, no drift between the two.
+const HOST_LOST_GRACE_MS = 10 * 60 * 1000;
 const CREATE_OPS_SQL = sql`('sandbox.create','sandbox.restore_clone','sandbox.restore_from_backup','sandbox.fork')`;
 const TERMINAL_STATUS_SQL = sql`('done','failed','timeout','cancelled')`;
 // 'sandbox.clone' covers /clone and /fork: both insert a NEW sandbox row in
@@ -263,10 +278,9 @@ async function cycle(): Promise<void> {
   //       the user/SDK can react. Release capacity. Detach volumes (the
   //       volume-stranded sweep further down handles the volume side).
   // Pool VMs are skipped — losing a warm-pool VM is fine, the pool refills.
-  // The HOST_LOST_GRACE_MS bound (10 min) is intentionally longer than
-  // the 5 min "mark host lost" threshold so a brief network blip doesn't
-  // trigger a destructive failover.
-  const HOST_LOST_GRACE_MS = 10 * 60 * 1000;
+  // HOST_LOST_GRACE_MS (10 min, module-level const above) is intentionally
+  // longer than the 5 min "mark host lost" threshold so a brief network blip
+  // doesn't trigger a destructive failover.
   // Refuse to restore from a backup older than this multiplier × the
   // sandbox's configured backup_interval_min. A stale backup means the
   // user's last N minutes of state are lost, AND the restore quietly
@@ -388,6 +402,11 @@ async function cycle(): Promise<void> {
       console.log(`[reconciler] auto-failover ${sbxId}: NO BACKUP — flipped to failed-start`);
     }
   }
+
+  // 1.55) TEMPLATE-BUILD host-loss reaper — the §1.5 pattern above, but for
+  // host_commands rather than sandboxes. See reconcileWedgedTemplateBuilds()
+  // (bottom of file) for the full writeup of the bug and the fix.
+  await reconcileWedgedTemplateBuilds();
 
   // 2) Phantom running — POOL VMs ONLY. We don't phantom-check user sandboxes here
   // because (a) the warmPool ping was producing false negatives under burst load
@@ -648,10 +667,14 @@ async function cycle(): Promise<void> {
        -- terminalize another region's in-flight build. Single-region → no-op.
        AND (t.host_id IS NULL OR EXISTS (
              SELECT 1 FROM ${hosts} rh WHERE rh.id = t.host_id AND ${regionScope(sql`rh.region`)}))
-       -- No live build command => the build is provably not running anymore.
+       -- No live PRODUCING command => the build is provably not running anymore.
+       -- Exact op allow-list (buildOps.ts), NOT a LIKE template.build_ pattern: a
+       -- lingering template.build_cancel must NOT count as "a build is still
+       -- live" (it would suppress this terminalize), and template.patch MUST
+       -- count (it produces an artifact but is not named build_*).
        AND NOT EXISTS (
          SELECT 1 FROM ${hostCommands} hc
-          WHERE hc.op LIKE 'template.build_%'
+          WHERE hc.op IN ${BUILD_PRODUCING_OPS_SQL}
             AND hc.payload->>'templateId' = t.id
             AND hc.status IN ('pending', 'in_progress')
        )
@@ -682,6 +705,17 @@ async function cycle(): Promise<void> {
       } catch {}
     }
   }
+
+  // 3.16) STALL-DETECTION reaper — the LIVE-host counterpart to the §3.15
+  // wedge-guard above. §3.15 only fires once the underlying host_command has
+  // ALREADY gone terminal (NOT EXISTS a live command); this covers the case
+  // where the command is STILL live (host hasn't crashed, isn't 'lost') but
+  // the build itself has gone silent past a threshold. Deliberately kept
+  // disjoint from a host-loss reaper (any future one gated on h.state='lost',
+  // e.g. the templates.build_* host-loss fix under review as PR #190) by
+  // gating on h.state <> 'lost' here — the two can never claim the same row.
+  // See reconcileStalledTemplateBuilds() (bottom of file) for the full writeup.
+  await reconcileStalledTemplateBuilds();
 
   // 3.2) Reap orphan host_commands: sandbox row got hard-deleted (legacy
   // data path). The DB integrity migration scrubbed existing ones; this
@@ -2325,6 +2359,322 @@ async function reconcileFailedColdBoots(): Promise<void> {
   }
 }
 
+// TEMPLATE-BUILD host-loss reaper (§1.55 in cycle()).
+//
+// THE BUG: a template.build_* host_command is enqueued to ONE specific host
+// chosen by pickBuildHost/pickHealthyBuildHost (api/templates.ts) at request
+// time. If that host crashes / goes state='lost' / is network-partitioned
+// BEFORE it ever claims the command (picks it up via /commands/poll), the
+// command sits status='pending' forever with sandbox_id NULL — and NOTHING
+// else in this file reaps it:
+//   - The two pending-command sweeps above (§3 "orphan host_commands" and
+//     §3.2 "ghost host_commands") both require sandbox_id IS NOT NULL (they
+//     JOIN/exist-check against the sandboxes table) — a build command's
+//     sandbox_id is always NULL, so neither sweep's WHERE clause ever matches.
+//   - §1.5 above (the sibling this function mirrors) only reschedules rows in
+//     the sandboxes table, never host_commands.
+//   - The §3.15 wedge-guard can only terminalize a template once its
+//     UNDERLYING host_command has ALREADY gone terminal — a command stuck
+//     'pending' (never claimed) never does, so the 45-min backstop never
+//     fires either. Net effect: templates.state stays 'building' forever and
+//     every caller polling GET /v1/templates spins forever waiting for a
+//     build that will never start.
+//
+// THE FIX, mirroring §1.5's sandbox failover exactly:
+//   - Gate strictly on hosts.state='lost' for > HOST_LOST_GRACE_MS (the SAME
+//     module-level constant §1.5 uses — not a new, shorter timeout). A host
+//     that's alive but briefly partitioned from the CP is never 'lost' this
+//     early (state='lost' itself already carries its own 5-min no-heartbeat
+//     grace, set at the top of cycle()), so a transient blip can never
+//     false-kill a build that's legitimately still running. Total tolerance
+//     before we act: 5 min (mark lost) + 10 min (this grace) = 15 min.
+//   - PREFER RE-ENQUEUE over fail: pick a fresh, healthy host via
+//     pickHealthyBuildHost (exported from api/templates.ts — the EXACT
+//     selection query the HTTP build endpoints use, so there's no second,
+//     driftable copy of that SQL) and re-submit the same op+payload there.
+//     Because pickHealthyBuildHost requires state='ready' AND a heartbeat
+//     fresh within 60s, it can never re-select the very host we're failing
+//     over from (that host is, by construction, 'lost') — so no explicit
+//     "exclude this host" bookkeeping is needed the way reconcileFailedColdBoots
+//     needs one (a cold-boot failure doesn't imply the HOST is down, so that
+//     retry loop must remember which hosts it already tried; a build-host-loss
+//     retry's implicit "must be ready+fresh" filter already guarantees progress).
+//   - templates.host_id is updated to the NEW host as part of the same
+//     transaction as the re-enqueue. This matters: the rootfs is host-local
+//     (v1, no shared storage — see the templates.hostId doc comment in
+//     db/schema.ts), so the build literally cannot succeed on any host other
+//     than the one that ends up owning the eventual rootfs.ext4, and once
+//     ready that pin is what the scheduler uses to place sandboxes from this
+//     template. Leaving it pointed at the dead host would let the retry
+//     "succeed" on host B while every future spawn still tries to boot off
+//     dead host A.
+//   - Mark the template 'failed' (mirroring the ratification UPDATE in
+//     hosts.ts /commands/complete, ~1362-1457, so it leaves 'building' the
+//     same way a real host-reported failure would) whenever no healthy
+//     build host is free THIS cycle, OR the retry budget below is exhausted —
+//     the SAME outcome either way. This is deliberate, not an oversight: the
+//     claim step above already unconditionally terminalizes the stuck
+//     host_command (it must, to stay atomic under concurrent reconcilers —
+//     see the claim comment), so once we reach here there is no live command
+//     left for a LATER cycle's candidate SELECT to ever pick back up. A
+//     "leave it pending and hope a host frees up next cycle" alternative
+//     would need to skip the claim entirely when host-less, which reopens a
+//     template that permanently has zero build capacity in its region to
+//     spinning unclaimed forever with no operator-visible signal — worse
+//     than failing fast. Net effect: PT_BUILD_HOST_LOSS_MAX_ATTEMPTS only
+//     ever protects the "found a replacement host, and THAT host also later
+//     goes lost" chain — a plain "no host was free the instant we looked"
+//     always fails on the spot, budget or no budget. If that's ever not the
+//     desired behavior, the fix is to defer the claim until after a host is
+//     confirmed picked (or budget is confirmed exhausted), not to special-
+//     case this branch.
+//
+// MAX_ATTEMPTS: hostCommandPolicy.ts deliberately sets template.build_* ops to
+// maxAttempts:1 — "a build failure is reported explicitly; a silent re-enqueue
+// would race a same-name rebuild against the still-running one's rootfs
+// write" (see the comment there). That contract is about CONTENT failures (the
+// build actually ran on its host and failed) and must stay intact — this
+// reaper must NOT bump the stuck command's own attempts/max_attempts, because
+// that would silently loosen the "content failures are terminal" guarantee for
+// every future in_progress-visibility-timeout reap of a build op too (§3.1
+// shares that same attempts column). Instead, exactly like
+// reconcileFailedColdBoots's cross-host cold-boot retry, we mint a BRAND NEW
+// host_command (new id, attempts=0) rather than resurrecting the old one, and
+// track OUR OWN separate retry budget — PT_BUILD_HOST_LOSS_MAX_ATTEMPTS
+// (default 2 additional tries beyond the original) — by counting how many
+// template.build_* commands already exist for this templateId. This is a
+// pure infrastructure retry (the host died before the build ever ran; zero
+// content signal either way), so it's correct for it to have its own budget
+// independent of, and never touching, the content-failure contract above.
+// safeIntEnv (not Math.max(0, parseInt(...))): a garbage env value like "abc"
+// parses to NaN, and Math.max(0, NaN) === NaN — a NaN retry budget silently
+// disables the fence (attemptsSoFar < NaN is always false). Clamp to a sane
+// bounded integer instead, defaulting to 2 additional tries.
+export const BUILD_HOST_LOSS_EXTRA_ATTEMPTS = safeIntEnv('PT_BUILD_HOST_LOSS_MAX_ATTEMPTS', 2, { min: 0, max: 20 });
+
+// Capacity-wait deadline (Phase-4 recovery state machine, 2026-07-23). When a
+// build host is lost but the retry budget still has room AND no healthy
+// replacement host is free THIS cycle, we do NOT fail the template on the spot
+// and we do NOT consume a retry — we leave the command pending ("waiting for
+// replacement") and re-evaluate next cycle, so a transiently-full region can
+// recover a build the instant a host frees up. This bounds that wait: once the
+// host has been unreachable for HOST_LOST_GRACE_MS + this, we give up and fail
+// (so a permanently-capacity-starved region still surfaces the failure instead
+// of polling forever). Separate from the retry budget on purpose — one bounds
+// "how many host deaths we survive", this bounds "how long we wait for capacity".
+export const BUILD_CAPACITY_WAIT_MS = safeIntEnv('PT_BUILD_CAPACITY_WAIT_MS', 20 * 60_000, { min: 60_000, max: 6 * 3600_000 });
+
+// Exported for the integration test harness (reconciler.buildhostloss.int.test.ts),
+// same rationale as reconcileStuckTransitions above.
+export async function reconcileWedgedTemplateBuilds(): Promise<void> {
+  // Candidates: a live (pending/in_progress) build command, targeting a
+  // template that's still 'building', whose host has been 'lost' past the
+  // shared grace period. sandbox_id IS NULL is characteristic of every
+  // template.build_* op (never load-bearing here, but stated explicitly to
+  // document why §3/§3.2's sandbox-joined sweeps can never reap these) and
+  // guards against ever matching a sandbox-scoped command by accident.
+  const rows = await db.execute(sql`
+    SELECT hc.id AS cmd_id, hc.op, hc.payload, hc.host_id AS dead_host_id,
+           t.id AS template_id, t.org_id, t.name AS template_name, t.region AS template_region,
+           h.region AS dead_host_region,
+           EXTRACT(EPOCH FROM (NOW() - h.last_heartbeat))::int AS host_dead_secs
+      FROM ${hostCommands} hc
+      JOIN ${hosts} h ON h.id = hc.host_id
+      JOIN templates t ON t.id = hc.payload->>'templateId'
+     WHERE hc.op IN ${BUILD_PRODUCING_OPS_SQL}
+       AND hc.sandbox_id IS NULL
+       -- STRICTLY PENDING ONLY (build-attempt fencing interim, 2026-07-23).
+       -- A 'pending' command means the lost host NEVER claimed the build — there
+       -- is provably no in-flight builder on it, so re-enqueueing a replacement
+       -- can't create two concurrent builders racing the same mutable manifest
+       -- key. An 'in_progress' command MIGHT still be building on a merely-
+       -- partitioned (not truly dead) host; replaying it would let that host's
+       -- later S3 PUT clobber the replacement's winning artifact. Until full
+       -- per-attempt immutable-key fencing exists we do NOT replay in_progress
+       -- work here — the §3.1 visibility-timeout reaper + §3.15 wedge-guard are
+       -- the backstops for a genuinely-dead in_progress build.
+       AND hc.status = 'pending'
+       AND t.state = 'building'
+       AND h.state = 'lost'
+       AND ${regionScope(sql`h.region`)}
+       AND h.last_heartbeat < NOW() - (${HOST_LOST_GRACE_MS / 1000} || ' seconds')::INTERVAL
+     LIMIT 50
+  `);
+  if (!(rows as any[]).length) return;
+
+  const { recordHostEvent } = await import('./hostEvents');
+  const { pickHealthyBuildHost } = await import('./api/templates');
+
+  for (const row of (rows as any[])) {
+    const templateId = row.template_id as string;
+    const deadHostId = row.dead_host_id as string;
+
+    // Count every PRODUCING command ever enqueued for this template — the full
+    // attempt history (this still-pending one included), no separate counter
+    // column. maxTotal = 1 original + N host-loss retries. Exact op allow-list,
+    // NOT `LIKE 'template.build_%'`: a template.build_cancel the user fired must
+    // NOT be counted as a build ATTEMPT, or a single cancel would silently eat
+    // one of the host-loss retries this budget promises. Counted BEFORE any claim
+    // so the count is identical whether or not we terminalize this cycle.
+    const maxTotal = 1 + BUILD_HOST_LOSS_EXTRA_ATTEMPTS;
+    const attemptsSoFar = ((await db.execute(sql`
+      SELECT count(*)::int AS n FROM ${hostCommands}
+       WHERE op IN ${BUILD_PRODUCING_OPS_SQL} AND payload->>'templateId' = ${templateId}
+    `)) as any[])[0].n as number;
+
+    // A build that carried a private-repo credential (from-git `token`) must NOT
+    // be silently auto-recovered by replaying that raw secret to a fresh host:
+    // the token may already be rotated/stale, and copying it around multiplies
+    // its exposure surface across command rows + hosts. We have no vault / short-
+    // lived-token issuer wired here yet, so we fail CLOSED — terminalize with an
+    // actionable error and never replay the secret (and scrub it from the
+    // terminalized command's payload below). A public build has no secret.
+    const carriedSecret = BUILD_SECRET_PAYLOAD_FIELDS.some((f) => {
+      const v = (row.payload as Record<string, unknown> | null)?.[f];
+      return typeof v === 'string' && v.length > 0;
+    });
+
+    // Region scope for the replacement pick (control-plane boundary). NEVER fall
+    // back to an unscoped global pick for a null-region (legacy) template:
+    // pickHealthyBuildHost(undefined) would select ANY ready host in ANY
+    // datacenter, and the rootfs is host/region-local (no cross-region
+    // replication — see templates.hostId doc). Pin the replacement to the SAME
+    // region the lost build host was in (the candidate SELECT already region-
+    // scoped h.region to this CP's datacenters).
+    const replacementRegion = row.template_region ?? row.dead_host_region ?? undefined;
+    const budgetLeft = attemptsSoFar < maxTotal;
+    const host = budgetLeft && !carriedSecret
+      ? await pickHealthyBuildHost(replacementRegion, deadHostId)
+      : null;
+
+    // The atomic claim: terminalize the stuck command, conditional on it STILL
+    // being strictly 'pending' AND the host STILL being 'lost' right now. Two
+    // TOCTOU guards close the window the candidate SELECT opened:
+    //   (1) status = 'pending' — if the "lost" host actually came back and POLLED
+    //       the command (pending → in_progress) since the SELECT, we affect 0 rows
+    //       and leave its live build strictly alone. (We only ever recover
+    //       strictly-pending commands — an in_progress build might still be
+    //       running on a merely-partitioned host, and replaying it would let its
+    //       later S3 PUT clobber the replacement's artifact. Full per-attempt
+    //       immutable-key fencing is the eventual fix; until then we never race a
+    //       possibly-live builder.)
+    //   (2) host still 'lost' — if it re-heartbeated to ready/draining, don't
+    //       terminalize a build it may be about to run.
+    // Also scrubs secret payload fields so a repo token can't linger in durable
+    // "terminal command history". Reused verbatim in both terminal paths below.
+    const secretScrubSql = BUILD_SECRET_PAYLOAD_FIELDS.map((f) => sql` - ${f}`);
+    const claimStuckCmd = (tx: typeof db) => tx.execute(sql`
+      UPDATE ${hostCommands} hc
+         SET status = 'failed', finished_at = NOW(),
+             payload = payload${sql.join(secretScrubSql, sql``)},
+             error_message = COALESCE(error_message || ' ', '') || '[reconcile: build host lost — no heartbeat for > ' || ${Math.round(HOST_LOST_GRACE_MS / 60_000)} || ' min before the build was claimed]'
+       WHERE hc.id = ${row.cmd_id} AND hc.status = 'pending'
+         AND EXISTS (SELECT 1 FROM ${hosts} h WHERE h.id = hc.host_id AND h.state = 'lost')
+       RETURNING hc.id
+    `);
+
+    if (host) {
+      // CRASH-RESUMABLE recovery: claim + host-pin move + replacement enqueue all
+      // in ONE transaction. A crash mid-recovery rolls the whole thing back — the
+      // old command stays 'pending', so the next cycle simply re-selects and
+      // retries (no orphaned "terminalized old command, no replacement" corpse for
+      // the §3.15 wedge-guard to fail). The claim is the atomic gate: concurrent
+      // reconcilers race it, only one wins the strictly-pending UPDATE.
+      let reenqueued = false;
+      await db.transaction(async (tx) => {
+        const claimed = await claimStuckCmd(tx as any);
+        if (!(claimed as any[]).length) return; // lost the claim race / host recovered → no-op commit
+        const moved = await tx.execute(sql`
+          UPDATE templates SET host_id = ${host.id}
+           WHERE id = ${templateId} AND state = 'building'
+           RETURNING id
+        `);
+        if (!(moved as any[]).length) return; // template left 'building' concurrently — command stays claimed, no replacement needed
+        // Defense-in-depth: strip any secret field from the copied payload so a
+        // raw credential is never replayed to the replacement host (carriedSecret
+        // already bars credentialed builds from reaching here — this keeps the
+        // "no raw secret crosses to a replacement" invariant true unconditionally).
+        const cleanPayload = { ...(row.payload as Record<string, unknown>) };
+        for (const f of BUILD_SECRET_PAYLOAD_FIELDS) delete cleanPayload[f];
+        await enqueueHostCommand({ hostId: host.id, sandboxId: null, op: row.op as string, payload: cleanPayload }, tx);
+        reenqueued = true;
+      });
+      if (!reenqueued) continue;
+      const attempt = attemptsSoFar + 1;
+      recordHostEvent({
+        hostId: host.id,
+        kind: 'template_build_host_lost_retry',
+        severity: 'warn',
+        message: `template ${row.template_name} build host ${deadHostId} lost — re-enqueued on ${host.id} (attempt ${attempt}/${maxTotal})`,
+        context: { templateId, orgId: row.org_id, prevHostId: deadHostId, op: row.op, attempt, maxTotal },
+      });
+      console.warn(`[reconciler] template ${templateId} (${row.template_name}) build host lost (${deadHostId}) → re-enqueued on ${host.id} (attempt ${attempt}/${maxTotal})`);
+      continue;
+    }
+
+    // No replacement host was picked. Distinguish "wait for capacity" from "fail":
+    const deadMs = (row.host_dead_secs as number) * 1000;
+    const capacityWaitOver = deadMs > HOST_LOST_GRACE_MS + BUILD_CAPACITY_WAIT_MS;
+    if (budgetLeft && !carriedSecret && !capacityWaitOver) {
+      // WAITING FOR REPLACEMENT: retry budget remains and we're still inside the
+      // capacity-wait deadline, we just had no free host THIS cycle. Do NOT claim
+      // (leave the command 'pending' so the next cycle re-selects and retries the
+      // instant a host frees up) and do NOT consume a retry (no new command minted;
+      // attemptsSoFar is unchanged). A transiently-full region recovers cleanly.
+      recordHostEvent({
+        hostId: deadHostId,
+        kind: 'template_build_waiting_for_replacement',
+        severity: 'warn',
+        message: `template ${row.template_name} build host ${deadHostId} lost — no healthy replacement free (attempt ${attemptsSoFar}/${maxTotal}); waiting for capacity`,
+        context: { templateId, orgId: row.org_id, prevHostId: deadHostId, op: row.op, attemptsSoFar, maxTotal, hostDeadSecs: row.host_dead_secs },
+        dedupeWithinMinutes: 10,
+      });
+      console.warn(`[reconciler] template ${templateId} (${row.template_name}) build host lost (${deadHostId}) — no replacement capacity, waiting (dead ${row.host_dead_secs}s)`);
+      continue;
+    }
+
+    // TERMINAL: budget exhausted, or a credentialed build that can't be replayed,
+    // or the capacity-wait deadline elapsed. Claim + fail the template atomically
+    // so a caller polling GET /v1/templates stops spinning. Guarded on state=
+    // 'building' (mirrors the /commands/complete ratification's state<>'deprecated').
+    const reason = carriedSecret
+      ? `build host ${deadHostId} lost and this build used a private-repo credential that cannot be safely replayed to a replacement host — resubmit the build to retry`
+      : !budgetLeft
+      ? `build host lost repeatedly (${attemptsSoFar} attempt(s), budget=${maxTotal}) — retry budget exhausted`
+      : `build host ${deadHostId} lost and no healthy replacement host became available within the capacity-wait deadline`;
+    let failed = false;
+    await db.transaction(async (tx) => {
+      const claimed = await claimStuckCmd(tx as any);
+      if (!(claimed as any[]).length) return; // lost the claim race / host recovered → no-op commit
+      const failedTpl = await tx.execute(sql`
+        UPDATE templates
+           SET state = 'failed',
+               build_logs = COALESCE(NULLIF(build_logs, ''), '')
+                 || E'\n[reconcile] ' || ${reason} || E' — terminalized to failed so callers stop polling forever (see host_commands for the underlying command).'
+         WHERE id = ${templateId} AND state = 'building'
+        RETURNING id
+      `);
+      failed = (failedTpl as any[]).length > 0;
+    });
+    if (failed) {
+      recordHostEvent({
+        hostId: deadHostId,
+        kind: 'template_build_host_lost',
+        severity: 'error',
+        message: `template ${row.template_name} build host lost — ${reason}`,
+        context: { templateId, orgId: row.org_id, prevHostId: deadHostId, op: row.op, attemptsSoFar, maxTotal },
+      });
+      console.warn(`[reconciler] template ${templateId} (${row.template_name}) — ${reason} → failed`);
+      try {
+        const { fireWebhook } = await import('./webhookEmitter');
+        if (row.org_id) fireWebhook(row.org_id, 'template.state_updated', {
+          template_id: templateId, state: 'failed', reason: 'build_host_lost',
+        });
+      } catch {}
+    }
+  }
+}
+
 // Pool snapshot-builder rows where no host_command is still in flight AND
 // this CP isn't actively building them. Two failure modes are caught:
 //   (a) template.snapshot completed but the deleted-state stateUpdate was
@@ -2366,5 +2716,248 @@ async function reconcileSnapshotBuilderRows(): Promise<void> {
   }
   if ((flipped as any[]).length) {
     console.log(`[reconciler] reaped ${(flipped as any[]).length} orphan snapshot-builder row(s)`);
+  }
+}
+
+// STALL-DETECTION reaper (§3.16 in cycle()) — the "I2" fix (2026-07-23).
+//
+// THE GAP: build_last_output_at (schema.ts) is stamped on every POST to
+// /internal/hosts/:id/build-logs (hosts.ts), which the host-agent's log
+// streamer fires roughly every 1.5s WHILE it has new output to ship. Nothing
+// in this file previously READ that column: a template stuck state='building'
+// on a host that is itself perfectly alive (heartbeating fine) — but whose
+// BUILD has gone silent (a host-agent goroutine wedged, or a child stuck in
+// an uninterruptible syscall that not even the host's own 45-min active-
+// ceiling SIGKILL can reap) — had no backstop short of:
+//   - the §3.15 wedge-guard above, which only fires once the host_command has
+//     ALREADY gone terminal — a command stuck 'in_progress' never does; or
+//   - the build op's own 6000s (100 min) visibility_timeout (§3.1,
+//     hostCommandPolicy.ts), deliberately set far above the host's own 90-min
+//     wall ceiling so it never races a legitimately slow/paused build.
+// Net effect: templates sat 'building' 10-40+ min with a fully-alive host and
+// no operator signal short of that 100-min floor.
+//
+// THE FIX: read build_last_output_at. A live (pending/in_progress) build
+// command, on a host that is NOT 'lost' (h.state <> 'lost' — the exact
+// complement of a host-loss reaper gated on h.state='lost', e.g. the
+// templates.build_* host-loss fix under review as PR #190; the two therefore
+// partition on host state and can never both claim the same row), whose
+// build_last_output_at has gone stale past PT_BUILD_STALL_TIMEOUT_MS (default
+// 10 min) is failed — mirroring the real ratification shape (state='failed' +
+// build_logs note, see hosts.ts /commands/complete and the /:id/cancel route)
+// and, like /:id/cancel, best-effort-enqueuing template.build_cancel to the
+// (still reachable) host so it actually SIGKILLs whatever's left of the
+// wedged build instead of leaking a buildGate concurrency slot forever.
+//
+// FALSE-POSITIVE SAFETY (the entire point of this reaper existing — see
+// buildHeartbeatInterval in hosts/host-agent/cmd/host-agent/buildio.go): a
+// build that's legitimately SIGSTOP-paused for a co-resident guest boot
+// (runBuildPauseWatcher) can sit with zero real output for minutes BY DESIGN.
+// The host-agent's log streamer now heartbeats /build-logs (empty chunk) at
+// least every ~30s REGARDLESS of pause state — that goroutine lives in the
+// host-agent's OWN process, never the frozen build's process group, so it can
+// never itself be SIGSTOPped. 30s heartbeats against a 10-min default
+// threshold is a >>20x margin, so this reaper only ever fires on a build that
+// has ACTUALLY stopped heartbeating; a paused-for-boot build is never
+// touched. This is why the host-side heartbeat MUST ship together with (or
+// before) this reaper — without it, every paused-for-boot build would
+// eventually look stale here too and get killed mid-freeze.
+//
+// build_last_output_at IS NULL is deliberately EXCLUDED, never treated as
+// stale: a template built by a host-agent binary that predates the heartbeat
+// fix never gets the column populated at all (its build only ever POSTs when
+// it has real output). Treating "no data yet" as "stalled" would false-kill
+// every in-flight build on a not-yet-upgraded host during a rollout — this
+// reaper is simply inert for those until the host-agent fleet catches up
+// (the other backstops — §3.15, §3.1's 100-min visibility_timeout — still
+// apply unchanged).
+//
+// Exported for the integration test harness (reconciler.buildstall.int.test.ts),
+// same rationale as reconcileStuckTransitions above. safeIntEnv: a NaN threshold
+// (garbage env) would make the `NOW() - (NaN || ' seconds')::INTERVAL` compare
+// undefined — clamp to a sane bounded ms value.
+export const PT_BUILD_STALL_TIMEOUT_MS = safeIntEnv('PT_BUILD_STALL_TIMEOUT_MS', 600_000, { min: 60_000, max: 6 * 3600_000 });
+
+// ENFORCEMENT GATE for the stall-detector (Phase-5 rollout control, 2026-07-23).
+// The redesigned detector distinguishes PROGRESS (build_last_output_at — stamped
+// only on defensible work: real output, cpu/io movement, or a legitimate paused-
+// for-boot freeze) from LIVENESS (build_last_heartbeat_at — the supervisor is
+// alive, stamped every heartbeat regardless). A build whose PROGRESS is stale
+// while its supervisor is still LIVE (heartbeating) and the host is not 'lost' is
+// a genuinely wedged child — NOT a healthy-but-quiet build masked by a chatty log
+// goroutine (that goroutine now only advances LIVENESS, never PROGRESS).
+//
+// Rollout is old-agent-safe + kill-switched, per the spec's "deploy capable
+// agents → observe-only → enable enforcement gradually":
+//   (1) OLD-AGENT SAFETY (automatic, per-build) — via TIMESTAMP COUPLING, NOT a
+//       capability signal. Enforcement fires only on (heartbeat FRESH + output
+//       STALE). That combination is UNREACHABLE for an old agent, but NOT because
+//       `build_last_heartbeat_at IS NOT NULL` gates it out: /build-logs (hosts.ts)
+//       stamps build_last_heartbeat_at = NOW() on EVERY accepted POST, including
+//       from an old agent shipping a real output chunk — so an old streaming agent
+//       DOES populate that column, and `IS NOT NULL` is NOT an agent-capability
+//       signal. What actually protects old agents is the coupling: build_last_
+//       output_at is only ever stamped on a POST that ALSO stamps build_last_
+//       heartbeat_at (hosts.ts sets output_at ⇐ NOW() only when heartbeat_at does
+//       too), and an old agent NEVER posts progress=false (it only ships real
+//       chunks, which always count as progress) — so for an old agent output_at
+//       tracks heartbeat_at in lockstep and can never be the STALER of the two.
+//       Only a NEW agent's bare heartbeat (empty chunk, progress=false) advances
+//       heartbeat_at WITHOUT output_at, which is the sole way (fresh-heartbeat +
+//       stale-output) becomes reachable. ⚠️ Do NOT "simplify" the freshness
+//       conjunct away thinking IS-NOT-NULL is the real gate: it isn't, and dropping
+//       the output_at≤heartbeat_at coupling reasoning would start false-killing
+//       old-agent builds.
+//   (2) KILL-SWITCH (global): PT_BUILD_STALL_ENFORCE forces OBSERVE-ONLY for the
+//       whole fleet — the detector still fires + emits template_build_stall
+//       _detected events so ops can validate the false-positive rate, but never
+//       terminalizes. The observe-only rollout ships with PT_BUILD_STALL_ENFORCE=0
+//       set explicitly; flip to 1 to enforce once observation looks clean.
+//
+// Read PER-CALL (not a load-time const) so ops can flip the kill-switch without a
+// CP restart mid-rollout, and so tests can exercise observe-only vs enforce.
+//
+// FAIL-SAFE PARSE (safeBoolEnv, buildOps.ts): this is a KILL-SWITCH, so it must
+// never fail toward the dangerous direction (enforcing = killing builds). The old
+// `safeIntEnv(...,1,{min:0,max:1}) === 1` parsed any non-numeric value (`off`,
+// `false`, `no`) to NaN → fell back to the default 1 → KEPT enforcing, so an
+// operator typing `PT_BUILD_STALL_ENFORCE=off` to DISABLE enforcement silently
+// kept killing builds. safeBoolEnv instead: unset → the historical default
+// (enforce; the rollout sets =0 explicitly); any explicit-disable spelling
+// (0/off/false/no/disabled) DISABLES; and — the safety property — a TYPO'd/
+// unrecognized value fails toward OBSERVE-ONLY (false), never silently enforces.
+export function stallEnforcementEnabled(): boolean {
+  return safeBoolEnv('PT_BUILD_STALL_ENFORCE', true, false);
+}
+
+export async function reconcileStalledTemplateBuilds(): Promise<void> {
+  // Candidates: template still 'building', a live PRODUCING host_command whose
+  // host is provably alive (not 'lost'), whose PROGRESS (build_last_output_at)
+  // is stale past the threshold WHILE its supervisor is still LIVE
+  // (build_last_heartbeat_at fresh) — i.e. a wedged child, not a dead host.
+  // hc.host_id (not t.host_id, which is NULL for build_from_image until
+  // ratification) is the authoritative "who's running this build".
+  //
+  // Op allow-list (buildOps.ts), NOT `LIKE 'template.build_%'`: a
+  // template.build_cancel must never be treated as a stalled build to kill.
+  //
+  // The heartbeat conjuncts are LIVENESS + the old-agent safety property — NOT a
+  // capability gate. build_last_heartbeat_at IS NOT NULL only excludes a build
+  // that never streamed at all (no /build-logs POST ever); a streaming old agent
+  // DOES populate it (hosts.ts stamps it on every accepted POST). What keeps this
+  // from false-killing an old agent is the TIMESTAMP COUPLING invariant: output_at
+  // is only ever stamped alongside heartbeat_at, and an old agent never posts
+  // progress=false, so its output_at can never be staler than its heartbeat_at —
+  // making the (heartbeat FRESH + output STALE) firing condition below structurally
+  // unreachable for it. The heartbeat FRESHNESS conjunct (within the stall window)
+  // proves the supervisor is alive right now, so a stale PROGRESS timestamp means
+  // the CHILD wedged (the whole point), not that the host died (§1.55 host-loss
+  // path). Both timestamps stale ⇒ the whole agent went quiet ⇒ leave it to
+  // host-loss / §3.1. Do NOT drop either heartbeat conjunct without preserving the
+  // output_at≤heartbeat_at coupling reasoning — see the ENFORCEMENT GATE note above.
+  const rows = await db.execute(sql`
+    SELECT t.id AS template_id, t.org_id, t.name AS template_name,
+           hc.id AS cmd_id, hc.host_id AS host_id,
+           EXTRACT(EPOCH FROM (NOW() - t.build_last_output_at))::int    AS progress_age_s,
+           EXTRACT(EPOCH FROM (NOW() - t.build_last_heartbeat_at))::int AS heartbeat_age_s
+      FROM templates t
+      JOIN ${hostCommands} hc
+        ON hc.payload->>'templateId' = t.id
+       AND hc.op IN ${BUILD_PRODUCING_OPS_SQL}
+       AND hc.status IN ('pending', 'in_progress')
+      JOIN ${hosts} h ON h.id = hc.host_id
+     WHERE t.state = 'building'
+       AND h.state <> 'lost'
+       AND t.build_last_heartbeat_at IS NOT NULL
+       AND t.build_last_heartbeat_at > NOW() - (${PT_BUILD_STALL_TIMEOUT_MS / 1000} || ' seconds')::INTERVAL
+       AND t.build_last_output_at IS NOT NULL
+       AND t.build_last_output_at < NOW() - (${PT_BUILD_STALL_TIMEOUT_MS / 1000} || ' seconds')::INTERVAL
+       AND ${regionScope(sql`h.region`)}
+     LIMIT 50
+  `);
+  if (!(rows as any[]).length) return;
+
+  const { recordHostEvent } = await import('./hostEvents');
+  const graceMin = Math.round(PT_BUILD_STALL_TIMEOUT_MS / 60_000);
+
+  for (const row of (rows as any[])) {
+    // OBSERVE-ONLY (rollout gate): enforcement globally disabled → detect + emit
+    // a distinct event so ops can validate the false-positive rate, but NEVER
+    // terminalize. build registered/heartbeat/progress ages are all in-context.
+    if (!stallEnforcementEnabled()) {
+      recordHostEvent({
+        hostId: row.host_id,
+        kind: 'template_build_stall_detected',
+        severity: 'warn',
+        message: `template ${row.template_name} PROGRESS stale ${row.progress_age_s}s (supervisor alive, heartbeat ${row.heartbeat_age_s}s) — would stall-fail, but enforcement is OFF (observe-only)`,
+        context: { templateId: row.template_id, orgId: row.org_id, name: row.template_name, progressAgeS: row.progress_age_s, heartbeatAgeS: row.heartbeat_age_s, enforced: false },
+        dedupeWithinMinutes: 60,
+      });
+      console.warn(`[reconciler] template ${row.template_id} (${row.template_name}) stall DETECTED (observe-only, enforcement off): progress ${row.progress_age_s}s stale, heartbeat ${row.heartbeat_age_s}s`);
+      continue;
+    }
+
+    // Atomically CLAIM the stuck command — same idiom as every other reaper
+    // in this file (§3, §3.1, §3.15): a concurrent reconciler tick, or a
+    // genuine last-second completion racing in from the host, only one of us
+    // can win this UPDATE. A lost race just `continue`s (idempotent).
+    const claimed = await db.execute(sql`
+      UPDATE ${hostCommands}
+         SET status = 'failed', finished_at = NOW(),
+             error_message = COALESCE(error_message || ' ', '') || '[reconcile: build produced no output for > ' || ${graceMin} || ' min on a live host — stalled/wedged build]'
+       WHERE id = ${row.cmd_id} AND status IN ('pending', 'in_progress')
+       RETURNING id
+    `);
+    if (!(claimed as any[]).length) continue;
+
+    // Terminalize the template — mirrors the real /commands/complete
+    // ratification (state='failed' + build_logs) and the /:id/cancel route's
+    // own flip, so a caller polling GET /v1/templates sees the exact same
+    // shape of failure it would from a host-reported build error. Guard on
+    // state='building' so a template that raced to ready/failed/deprecated
+    // via some other path in the meantime is never clobbered.
+    const failedTpl = await db.execute(sql`
+      UPDATE templates
+         SET state = 'failed',
+             build_logs = COALESCE(NULLIF(build_logs, ''), '')
+               || E'\n[reconcile] build produced no output for > ' || ${graceMin} || E' min while the host stayed live — terminalized as a stalled/wedged build (see host_commands for the underlying command).'
+       WHERE id = ${row.template_id} AND state = 'building'
+      RETURNING id
+    `);
+    // Already left 'building' concurrently (e.g. a genuine late completion won
+    // the claim race a beat before us — impossible per the guard above — or a
+    // mid-build delete/cancel) — the command is still correctly terminalized
+    // either way; nothing further to do for this row.
+    if (!(failedTpl as any[]).length) continue;
+
+    // Best-effort: tell the (still-alive, still-reachable) host to SIGKILL
+    // whatever's left of the wedged build process group — same as a
+    // user-initiated /:id/cancel — so the host's buildGate concurrency slot
+    // isn't leaked forever. A dead-letter cancel (the build actually finished,
+    // or the host went away in the meantime) is a harmless no-op host-side.
+    try {
+      await enqueueHostCommand({
+        hostId: row.host_id, sandboxId: null,
+        op: 'template.build_cancel',
+        payload: { templateId: row.template_id },
+      });
+    } catch (e: any) {
+      console.warn(`[reconciler] template ${row.template_id} stall-cancel enqueue failed: ${e?.message ?? e}`);
+    }
+    recordHostEvent({
+      hostId: row.host_id,
+      kind: 'template_build_stalled',
+      severity: 'error',
+      message: `template ${row.template_name} build produced no output for > ${graceMin} min on a live host — terminalized to failed`,
+      context: { templateId: row.template_id, orgId: row.org_id, name: row.template_name },
+      dedupeWithinMinutes: 60,
+    });
+    console.warn(`[reconciler] template ${row.template_id} (${row.template_name}) build stalled (no output > ${graceMin} min, host ${row.host_id} live) → failed`);
+    try {
+      const { fireWebhook } = await import('./webhookEmitter');
+      if (row.org_id) fireWebhook(row.org_id, 'template.state_updated', {
+        template_id: row.template_id, state: 'failed', reason: 'build_stalled',
+      });
+    } catch {}
   }
 }

@@ -9,6 +9,7 @@ import type { AuthCtx } from '../auth';
 import { err } from '../apiError';
 import { orgLimits } from '../config';
 import { enqueueHostCommand } from '../hostCommandPolicy';
+import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { isCrossOrgActor } from './_helpers';
 import { createHash } from 'node:crypto';
 import { open } from 'node:fs/promises';
@@ -53,6 +54,32 @@ export function qualifyImageRef(ref: string): string {
   if (isRegistry) return ref;                       // already registry-qualified
   if (slash === -1) return `docker.io/library/${ref}`;  // bare name
   return `docker.io/${ref}`;                        // user/repo on Docker Hub
+}
+
+// Pick a healthy build host: state='ready', heartbeat fresh (<60s), optionally
+// pinned to a region (resolved to DC codes, same as the scheduler) and/or
+// excluding one specific host. Extracted out of pickBuildHost so the
+// reconciler's template-build host-loss reaper (reconciler.ts,
+// reconcileWedgedTemplateBuilds) can pick a REPLACEMENT host for a build whose
+// original host went 'lost', using the EXACT same selection query the HTTP
+// build endpoints use below — one source of truth for "what counts as a
+// healthy build host", not a second copy of this SQL that can drift.
+// Returns null (never a Response — there's no HTTP request in scope from the
+// reconciler) when no healthy host qualifies.
+export async function pickHealthyBuildHost(
+  region?: string | null,
+  excludeHostId?: string | null,
+): Promise<{ id: string; region: string | null } | null> {
+  const dcs = region ? resolveRegionToDatacenters(region) : null;
+  if (region && (!dcs || dcs.length === 0)) return null;
+  const rows = await db.execute(sqlExpr`
+    SELECT id, region FROM hosts
+     WHERE state='ready'
+       AND last_heartbeat > NOW() - INTERVAL '60 seconds'
+       ${excludeHostId ? sqlExpr`AND id <> ${excludeHostId}` : sqlExpr``}
+       AND ${dcs ? sqlExpr`region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`}
+     ORDER BY last_heartbeat DESC LIMIT 1`);
+  return (rows as any[])[0] ?? null;
 }
 
 // Shared prelude for /from-image and /from-spec: org quota + size cap + name
@@ -123,20 +150,9 @@ async function pickBuildHost(
   }
   // Resolve a PUBLIC region (e.g. eu-west) to its datacenter codes, exactly like
   // the scheduler — hosts store DC codes (nl-ams), so a literal `region = 'eu-west'`
-  // match finds nothing and 503s. null region = build anywhere. ANY(ARRAY[..]::text[])
-  // with each value as its own param (the verified-safe shape; `${jsArray}::text[]`
-  // renders as a record and 500s — see scheduler.region.test.ts).
-  const dcs = args.region ? resolveRegionToDatacenters(args.region) : null;
-  if (args.region && (!dcs || dcs.length === 0)) {
-    return Response.json({ error: 'no healthy host available for build', region: args.region, code: 'unavailable' }, { status: 503 });
-  }
-  const rows = await db.execute(sqlExpr`
-    SELECT id, region FROM hosts
-     WHERE state='ready'
-       AND last_heartbeat > NOW() - INTERVAL '60 seconds'
-       AND ${dcs ? sqlExpr`region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`}
-     ORDER BY last_heartbeat DESC LIMIT 1`);
-  const host = (rows as any[])[0];
+  // match finds nothing and 503s. null region = build anywhere. Delegates to
+  // pickHealthyBuildHost (above) for the actual selection query.
+  const host = await pickHealthyBuildHost(args.region);
   if (!host) return Response.json({ error: 'no healthy host available for build', region: args.region ?? null, code: 'unavailable' }, { status: 503 });
   return host;
 }
@@ -1098,7 +1114,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // the template to failed so it's deletable (parity with DELETE's escape hatch).
     const live = await db.execute(sqlExpr`
       SELECT id, host_id FROM host_commands
-       WHERE op LIKE 'template.build_%'
+       WHERE op IN ${BUILD_PRODUCING_OPS_SQL}
          AND payload->>'templateId' = ${id}
          AND status IN ('pending', 'in_progress')
        ORDER BY created_at DESC
@@ -1165,7 +1181,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (tpl.state === 'building') {
       const act = await db.execute(sqlExpr`
         SELECT 1 FROM host_commands
-         WHERE op LIKE 'template.build_%'
+         WHERE op IN ${BUILD_PRODUCING_OPS_SQL}
            AND payload->>'templateId' = ${id}
            AND status IN ('pending', 'in_progress')
          LIMIT 1`) as any[];

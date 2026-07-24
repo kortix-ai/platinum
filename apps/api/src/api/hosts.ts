@@ -10,6 +10,7 @@ import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure } from '../buildRetry';
+import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames } from '../seedBaker';
 import { sha256Hex, b32 } from '../crypto';
 import type { AuthCtx } from '../auth';
@@ -1579,36 +1580,79 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       templateId: z.string().min(1),
       chunk:      z.string().default(''),   // newly-produced tail of build output
       phase:      z.string().max(48).optional(),
+      // PROGRESS vs LIVENESS (provider-migration hardening, Phase 5). The host
+      // sets progress=true when this POST reflects DEFENSIBLE work — real output,
+      // measured cpu/io movement of the build process tree, or a legitimate
+      // paused-for-boot freeze. A bare "still alive, nothing happening" heartbeat
+      // sets progress=false. We NEVER equate a false-progress heartbeat with
+      // progress: it advances only build_last_heartbeat_at (liveness), so a
+      // chatty log goroutine can't keep build_last_output_at fresh over a wedged
+      // child. Defaults false so an older agent that omits the field only ever
+      // bumps liveness — but such agents don't send heartbeats at all, and a real
+      // output chunk still counts as progress via the `|| chunk<>''` below.
+      progress:   z.boolean().optional(),
     }).parse(await c.req.json());
     const { templates } = await import('../db/schema');
-    // Append + heartbeat in one guarded UPDATE. Tail-cap at 32 KiB (matches the
-    // host-side cap on the final buildLogs) so streaming can't grow the row without
-    // bound on a 46-min chatty build. Only touch a row that's still 'building'.
-    //
-    // templateId is caller-supplied, so it must also be proven to belong to THIS
-    // host — hostSelfGuard above only proves the :id in the path is the caller's
-    // own. Without the ownership term, any host could append to (and set the
-    // build_phase of) a template building on any other host.
-    //
-    // Two-armed on purpose: the from-spec build paths pin templates.host_id to
-    // the build host, but build_from_image inserts the row with a NULL host_id,
-    // so a strict host_id equality would silently stop log streaming for those
-    // builds. The EXISTS arm covers them via the build command we dispatched.
-    await db.execute(sql`
+    // A real (non-empty) output chunk is ALWAYS progress, regardless of the flag
+    // (covers agents that ship output without setting progress). An empty chunk
+    // is progress only if the host explicitly said so (paused / cpu-io movement).
+    const isProgress = (body.progress ?? false) || body.chunk.length > 0;
+
+    // AUTHZ / OBSOLETE-ATTEMPT FENCE (Phase 5 LOG/HOST AUTHZ, 2026-07-23).
+    // hostSelfGuard proves the :id path == caller; this proves the caller is the
+    // template's CURRENT builder. Require a LIVE (pending/in_progress) PRODUCING
+    // host_command on THIS host for THIS template. That single term replaces the
+    // old two-armed check and closes a real hole: after a host-loss failover
+    // re-enqueues the build on host B (and terminalizes host A's command), the
+    // OLD host A could still POST here — the previous EXISTS arm matched ANY of
+    // A's commands for the template regardless of status, so a superseded /
+    // partitioned predecessor could keep stamping build_last_output_at + build_
+    // phase, clobbering B's progress and resetting the stall clock. Gating on a
+    // LIVE PRODUCING command means a terminalized (obsolete) attempt matches
+    // nothing → 0 rows updated → 409, and it never touches current timestamps.
+    // Op allow-list excludes template.build_cancel (not a producing op).
+    // TIMESTAMP COUPLING INVARIANT (load-bearing for the stall reaper). Every
+    // accepted POST stamps build_last_heartbeat_at = NOW() UNCONDITIONALLY, while
+    // build_last_output_at is stamped to NOW() only when isProgress — so
+    // output_at ≤ heartbeat_at always holds, and output_at is NEVER advanced
+    // independently of heartbeat_at. reconcileStalledTemplateBuilds relies on this:
+    // it fires only on (heartbeat FRESH + output STALE), which an OLD agent (never
+    // posts progress=false → isProgress always true → output_at tracks heartbeat_at
+    // in lockstep) can never produce. Do NOT stamp output_at without also stamping
+    // heartbeat_at, or you break the old-agent false-kill protection.
+    const updated = await db.execute(sql`
       UPDATE ${templates}
          SET build_logs = RIGHT(COALESCE(build_logs, '') || ${body.chunk}, 32768),
-             build_last_output_at = NOW(),
+             build_last_heartbeat_at = NOW(),
+             build_last_output_at = ${isProgress ? sql`NOW()` : sql`build_last_output_at`},
              build_phase = COALESCE(${body.phase ?? null}, build_phase)
        WHERE id = ${body.templateId} AND state = 'building'
-         AND (
-           host_id = ${hostId}
-           OR EXISTS (
-             SELECT 1 FROM host_commands hc
-              WHERE hc.host_id = ${hostId}
-                AND hc.payload->>'templateId' = ${body.templateId}
-           )
+         AND EXISTS (
+           SELECT 1 FROM host_commands hc
+            WHERE hc.host_id = ${hostId}
+              AND hc.payload->>'templateId' = ${body.templateId}
+              AND hc.status IN ('pending', 'in_progress')
+              AND hc.op IN ${BUILD_PRODUCING_OPS_SQL}
          )
+      RETURNING id
     `);
+    if (!(updated as any[]).length) {
+      // Nothing matched: this host has no live producing command for this
+      // template — an obsolete/superseded attempt, a finished build, or a not-
+      // 'building' row. Refuse (409) and record it so a clobbering predecessor
+      // is visible in the incident timeline. Deduped so a stuck old host that
+      // keeps retrying can't flood the events table.
+      const { recordHostEvent } = await import('../hostEvents');
+      recordHostEvent({
+        hostId,
+        kind: 'build_output_rejected_obsolete',
+        severity: 'warn',
+        message: `rejected /build-logs from ${hostId} for template ${body.templateId}: no live producing command on this host (superseded/finished attempt)`,
+        context: { templateId: body.templateId, isProgress },
+        dedupeWithinMinutes: 30,
+      });
+      return c.json({ error: 'no live build command for this template on this host', code: 'obsolete_build_attempt' }, 409);
+    }
     return c.json({ ok: true });
   })
 

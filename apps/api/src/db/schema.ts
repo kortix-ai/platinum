@@ -187,6 +187,19 @@ export const templates = pgTable('templates', {
   // NULL until the first chunk arrives and are cleared implicitly once the build
   // leaves 'building' (the UI only reads them while building).
   buildLastOutputAt: timestamp('build_last_output_at', { withTimezone: true }),
+  // Build LIVENESS heartbeat, distinct from build_last_output_at (PROGRESS).
+  // Stamped on EVERY /build-logs POST from a lifecycle-heartbeat-capable agent —
+  // including the bare "still alive, no new output" heartbeat the outer build
+  // supervisor emits. build_last_output_at, by contrast, only advances on
+  // DEFENSIBLE progress (real output, cpu/io movement, or a legitimate paused-
+  // for-boot freeze). The stall-detector (reconcileStalledTemplateBuilds) reads
+  // both: PROGRESS stale + LIVENESS fresh = a wedged child on a live host (kill);
+  // it NEVER equates a bare liveness heartbeat with progress, which is what stops
+  // a chatty log goroutine from masking a wedged build. Non-null ALSO serves as
+  // the agent-capability signal that gates stall ENFORCEMENT (older agents that
+  // predate this never populate it, so they're structurally exempt during
+  // rollout). NULL until the first heartbeat; only read while state='building'.
+  buildLastHeartbeatAt: timestamp('build_last_heartbeat_at', { withTimezone: true }),
   buildPhase:        text('build_phase'),
   // Declarative build spec (steps[]) if this template was produced via /from-spec.
   // Stored so we can rebuild deterministically + show the recipe in the panel.

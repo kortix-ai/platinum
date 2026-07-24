@@ -52,8 +52,13 @@ test('wedge-reaper only fires when NO live build command references the template
   // (paused for boots) and mark it failed while it's still running.
   expect(/NOT EXISTS/.test(WEDGE),
     "must gate on NOT EXISTS a live build command").toBe(true);
+  // Exact producing-op allow-list (buildOps.ts), NOT the broad LIKE: a lingering
+  // template.build_cancel must NOT count as "a build is still live" (it would
+  // suppress the terminalize), and template.patch MUST count.
   expect(/op LIKE 'template\.build_%'/.test(WEDGE),
-    "must match every template.build_* op via LIKE").toBe(true);
+    "must NOT use the broad, cancel-including LIKE pattern").toBe(false);
+  expect(/op IN \$\{BUILD_PRODUCING_OPS_SQL\}/.test(WEDGE),
+    "must match producing ops via the centralized exact allow-list").toBe(true);
   expect(/status IN \('pending',\s*'in_progress'\)/.test(WEDGE),
     "must consider only live (pending/in_progress) commands as 'build still running'").toBe(true);
 });
