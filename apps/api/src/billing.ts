@@ -134,7 +134,13 @@ export async function emitDelete(orgId: string, sandboxId: string, cpu: number, 
 
 async function emitUptimeRow(orgId: string, sandboxId: string, userId: string | null, cpu: number, ramMb: number, seconds: number): Promise<void> {
   const cpuQty = seconds * cpu;
-  const cpuPrice = cfgNumber(K.CPU_PRICE);
+  // quantity/unit_price_micros are bigint columns, so the price MUST be an
+  // integer. Round like ramPrice below, emitStorageRow, and the periodic sampler
+  // (buildSampleRows) all do. A fractional config price — e.g. a modeled target
+  // rate accidentally written to pricing.cpu_second_micros — would otherwise make
+  // Postgres reject the whole two-row batch ("invalid input syntax for type
+  // bigint"), silently dropping BOTH the cpu and ram delete-flush fragments.
+  const cpuPrice = Math.round(cfgNumber(K.CPU_PRICE));
   const ramQty = Math.round(seconds * ramMb / 1024);
   const ramPrice = Math.round(cfgNumber(K.RAM_PRICE));
   try {
@@ -165,7 +171,13 @@ async function emitUptimeRow(orgId: string, sandboxId: string, userId: string | 
       },
     ]);
   } catch (e: any) {
+    // Insert failed → no billing_events row was written. Return WITHOUT debiting:
+    // charging the balance for usage we could not record leaves the ledger drawn
+    // down with no backing event row (the same invariant the periodic sampler
+    // keeps — "never debit an org whose insert failed"). This is the delete-flush
+    // path, so there is no next cycle to retry on; the fragment is simply lost.
     console.warn(`[billing] insert err: ${e.message}`);
+    return;
   }
   // Draw the same µ$ down from the org's prepaid credit balance. Gated by
   // flags.billing_enforced so OFF == today's behavior exactly (events still
