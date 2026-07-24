@@ -89,9 +89,17 @@ const POLICIES: Record<string, OpPolicy> = {
   // dropped as a duplicate, and the template wedges 'building' forever — exactly
   // the 2026-07-22 incident (host_command 'failed' at ~30 min while the row
   // stayed 'building' 8.5 h). 6000 s = 100 min clears buildWallCeiling (90 min)
-  // with headroom. maxAttempts=1: a build failure is reported explicitly; a
-  // silent re-enqueue would race a same-name rebuild against the still-running
-  // one's rootfs write. The wedge-reaper (reconciler §3.15) is the final backstop.
+  // with headroom.
+  //
+  // maxAttempts STAYS 1 HERE ON PURPOSE — do NOT raise it to add build retry.
+  // This knob is also read by the reconciler's visibility-timeout reaper
+  // (reconciler.ts §3.1); a >1 here would let it re-enqueue a build that is merely
+  // PAUSED-for-boots and STILL RUNNING on the host → two builds racing the same
+  // rootfs write. Build auto-retry IS implemented, but ONLY on an explicit host
+  // 'failed' completion (the process has exited → no live writer) and classified
+  // transient-vs-terminal — see buildRetry.ts + hosts.ts /commands/complete
+  // (2026-07-24 18.9%-build-fail incident). The wedge-reaper (reconciler §3.15) is
+  // the final backstop for a build whose completion is lost entirely.
   'template.build_from_image':    { visibilityTimeoutS: 6000, maxAttempts: 1 },
   'template.build_from_spec':     { visibilityTimeoutS: 6000, maxAttempts: 1 },
   'template.build_from_context':  { visibilityTimeoutS: 6000, maxAttempts: 1 },

@@ -46,6 +46,8 @@ export type HostEventKind =
   | 'disk_pressure_cordon'    // host auto-cordoned: disk usedPct crossed the hard-floor (default 90%) → refuse new placement
   | 'host_uncordoned'         // cordoned host recovered (no stuck boots + disk back under the low-water mark) → returns to scheduling
   | 'template_build_wedged'   // reconciler terminalized a template stuck in state='building' whose build cmd is no longer live → state='failed'
+  | 'build_retry'             // template.build_* reported a TRANSIENT failure (see buildRetry.ts) → re-enqueued, template stays 'building'
+  | 'build_failed_terminal'   // template.build_* failed terminally (deterministic) or exhausted BUILD_MAX_ATTEMPTS → template marked 'failed'
   | 'cgroup_isolation_degraded' // host reports per-VM cgroup isolation unavailable (pt-vms.slice/systemd-run missing) → cordoned by /heartbeat. Deliberately NOT self_test_fail: that kind is in the reconciler's auto-DRAIN allow-list and draining cold-migrates live VMs.
   | 'idle_hard_cap_stop';     // reconciler force-stopped a running box idle past the hard cap (7d) REGARDLESS of auto_stop_minutes — the never-pile-up backstop for auto_stop=0/NULL boxes
 

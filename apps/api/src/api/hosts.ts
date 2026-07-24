@@ -9,6 +9,7 @@ import { eq, and, sql, ne, inArray } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
 import { enqueueHostCommand } from '../hostCommandPolicy';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure } from '../buildRetry';
 import { desiredSnapshotNames } from '../seedBaker';
 import { sha256Hex, b32 } from '../crypto';
 import type { AuthCtx } from '../auth';
@@ -1179,10 +1180,26 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // the command has retry budget left, re-enqueue (status=pending,
     // picked_at=null, attempts+1) instead of finalizing. The host-agent's
     // poll picks it up next tick. NO state propagation in the retry path —
-    // the sandbox/volume should stay in its provisioning state until either
+    // the sandbox/volume/template stays in its provisioning state until either
     // a retry succeeds or attempts is exhausted.
+    //
+    // Template builds get their OWN classified budget (buildRetry.ts) — the
+    // 2026-07-24 incident: an 18.9% build-fail rate that was ~90% TRANSIENT
+    // (registry/apt/uv/git-bake blips), permanently failing templates because every
+    // build op is maxAttempts=1. We retry them HERE, on the explicit host 'failed'
+    // completion (the build process has already exited → a rerun can't race a live
+    // rootfs writer), UNLESS the failure is deterministic (isTerminalBuildFailure:
+    // bad image ref / boot-test fail / EPERM / ENOSPC). This is DELIBERATELY decoupled
+    // from hostCommandPolicy.maxAttempts (kept at 1) so the reconciler's
+    // visibility-timeout reaper can't re-enqueue a build that's merely PAUSED-for-boots
+    // and STILL RUNNING → two builds racing one rootfs write.
+    const isBuild = isBuildOp(origCmd?.op);
+    const buildTerminal = isBuild && body.status === 'failed'
+      && isTerminalBuildFailure(body.errorMessage, (body.result as any)?.buildLogs);
+    const effMaxAttempts = isBuild ? BUILD_MAX_ATTEMPTS : (origCmd?.maxAttempts ?? 1);
     const attemptsAfter = (origCmd?.attempts ?? 0) + 1;
-    const willRetry = body.status === 'failed' && origCmd && attemptsAfter < (origCmd.maxAttempts ?? 1);
+    const willRetry = body.status === 'failed' && !!origCmd
+      && attemptsAfter < effMaxAttempts && !buildTerminal;
     if (willRetry) {
       await db.update(hostCommands).set({
         status: 'pending',
@@ -1191,7 +1208,15 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         attempts: attemptsAfter,
         errorMessage: body.errorMessage,
       }).where(and(eq(hostCommands.id, body.commandId), eq(hostCommands.hostId, hostId)));
-      console.log(`[hosts] auto-retry cmd ${body.commandId} op=${origCmd.op} attempt=${attemptsAfter}/${origCmd.maxAttempts} reason=${body.errorMessage}`);
+      console.log(`[hosts] auto-retry cmd ${body.commandId} op=${origCmd!.op} attempt=${attemptsAfter}/${effMaxAttempts} reason=${body.errorMessage}`);
+      if (isBuild) {
+        const { recordHostEvent } = await import('../hostEvents');
+        recordHostEvent({
+          hostId, sandboxId: origCmd!.sandboxId, kind: 'build_retry', severity: 'warn',
+          message: `${origCmd!.op}: transient build failure — retry ${attemptsAfter}/${effMaxAttempts}`,
+          context: { commandId: origCmd!.id, op: origCmd!.op, attempt: attemptsAfter, reason: (body.errorMessage ?? '').slice(0, 300) },
+        });
+      }
       return c.json({ ok: true, retry: true, attempts: attemptsAfter });
     }
 
@@ -1495,6 +1520,19 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const ratified = await db.update(templates).set(updateSet)
         .where(and(eq(templates.id, r.templateId), ne(templates.state, 'deprecated')))
         .returning({ id: templates.id });
+      // A build that reaches 'failed' here has already exhausted its transient-retry
+      // budget OR was classified terminal (buildRetry.ts) — record it distinctly from
+      // a first-blip cmd_failed so the timeline shows "we actually gave up", with the
+      // attempt count. Mirrors boot_failed_terminal / restore_failed_terminal.
+      if (!isDone && ratified.length && isBuildOp(origCmd?.op)) {
+        const { recordHostEvent } = await import('../hostEvents');
+        recordHostEvent({
+          hostId, sandboxId: origCmd?.sandboxId ?? null, kind: 'build_failed_terminal', severity: 'error',
+          message: `${origCmd?.op}: build failed after ${attemptsAfter} attempt(s)` +
+            (buildTerminal ? ' (terminal — not retried)' : ' (retries exhausted)'),
+          context: { commandId: origCmd?.id, op: origCmd?.op, attempts: attemptsAfter, terminal: buildTerminal, templateId: r.templateId },
+        });
+      }
       if (!ratified.length) {
         // Deleted mid-build (or already hard-purged by the reconciler's
         // deprecated-row sweep). The build's on-disk/S3 artifacts are orphaned
