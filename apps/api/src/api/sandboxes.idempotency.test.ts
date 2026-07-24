@@ -345,10 +345,12 @@ test('key pointing at a deleted sandbox → key dropped, genuine create proceeds
 });
 
 // 8 ── a failed create must not poison the key ──────────────────────────────
-test('cap_exceeded → 429 and NO key row written', async () => {
+// (No standalone sandbox-count cap anymore — the create burst guard is inflight;
+//  a 429 from it must still leave the idempotency key unwritten.)
+test('inflight_exceeded → 429 and NO key row written', async () => {
   seedCreate();
   selects.idem = [[], []];
-  execQueue = [[], [{ count: 999999 }], [{ inflight: 0 }]];
+  execQueue = [[], [{ inflight: 999999 }]];   // lock, then inflight over the cap
   const { res } = await create({ key: KEY });
   expect(res.status).toBe(429);
   expect(inserts.some((i) => i.table === 'idem')).toBe(false);

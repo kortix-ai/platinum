@@ -19,7 +19,7 @@ import { normalizeScopes, SCOPE_RESOURCES, SCOPE_PRESETS } from '../scopes';
 import { emailEnabled } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
 import { createInvite } from '../invites';
-import { orgLimits, orgSpecLimits, orgPoolLimits, cfgJson, K, appsEnabled, volumesEnabled } from '../config';
+import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, cfgJson, K, appsEnabled, volumesEnabled } from '../config';
 
 export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
@@ -341,9 +341,11 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const spec = orgSpecLimits(auth.orgId);
     const pool = orgPoolLimits(auth.orgId);
     const used = await poolUsed;
+    // Sandbox count cap is DERIVED (pool ÷ per-sandbox min), not a standalone knob.
+    // null = unlimited (pool unlimited on every dimension, e.g. enterprise).
     return c.json({
       tier,
-      sandboxes: { used: sandboxesUsed, cap: caps.sandboxes },
+      sandboxes: { used: sandboxesUsed, cap: orgMaxSandboxes(auth.orgId) },
       inflight:  { used: inflightUsed,  cap: caps.inflight },
       templates: { used: templatesUsed, cap: caps.templates },
       perSandbox: { maxCpu: spec.maxCpu, maxRamMb: spec.maxRamMb, maxDiskGb: spec.maxDiskGb },

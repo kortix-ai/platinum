@@ -1975,9 +1975,11 @@ const OrgsView = ({ token }) => {
 // audited path the Settings config editor uses.
 // [field, label] — the tier + org-override tables render one column per entry. Count
 // caps (how MANY) + per-sandbox spec caps (how BIG one sandbox may be: maxCpu vCPU /
-// maxRamMb MB / maxDiskGb GB). A blank cell falls back to the global default.
+// maxRamMb MB / maxDiskGb GB). A blank cell falls back to the global default. There is
+// NO sandbox-count field: the max sandbox count is derived from the aggregate pool ÷
+// the per-sandbox min (set via the pool + limits.min_* config keys).
 const CAP_FIELDS = [
-  ['sandboxes', 'sandboxes'], ['inflight', 'in-flight'], ['templates', 'templates'],
+  ['inflight', 'in-flight'], ['templates', 'templates'],
   ['maxCpu', 'max vCPU'], ['maxRamMb', 'max RAM·MB'], ['maxDiskGb', 'max disk·GB'],
 ];
 
@@ -1987,7 +1989,6 @@ const OrgTiersView = ({ token }) => {
   const cfg = cfgData?.config || [];
   const getCfg = (k) => cfg.find((c) => c.key === k);
   const defaults = {
-    sandboxes: Number(getCfg('limits.org_max_sandboxes')?.value ?? 25),
     inflight:  Number(getCfg('limits.org_max_inflight')?.value ?? 10),
     templates: Number(getCfg('limits.org_max_templates')?.value ?? 10),
     maxCpu:    Number(getCfg('limits.org_max_cpu')?.value ?? 2),
@@ -2012,8 +2013,8 @@ const OrgTiersView = ({ token }) => {
 
   if ((loading && !cfgData) || tiers === null || ovr === null)
     return html`<div class="fade-in space-y-4">
-      <${SkelTable} heads=${['tier', 'sandboxes', 'inflight', 'templates']} cols=${[{ w: 100 }, { w: 80, num: true }, { w: 80, num: true }, { w: 80, num: true }]} n=${3} />
-      <${SkelTable} heads=${['org', 'tier', 'sandboxes', 'inflight', 'templates']} cols=${[{ w: 140, cls: 'font-mono' }, { w: 100 }, { w: 80, num: true }, { w: 80, num: true }, { w: 80, num: true }]} n=${4} />
+      <${SkelTable} heads=${['tier', 'in-flight', 'templates']} cols=${[{ w: 100 }, { w: 80, num: true }, { w: 80, num: true }]} n=${3} />
+      <${SkelTable} heads=${['org', 'tier', 'in-flight', 'templates']} cols=${[{ w: 140, cls: 'font-mono' }, { w: 100 }, { w: 80, num: true }, { w: 80, num: true }]} n=${4} />
     </div>`;
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
 
@@ -2026,7 +2027,7 @@ const OrgTiersView = ({ token }) => {
       const t = Number(base[k]);  if (Number.isFinite(t) && t > 0) return t;
       return defaults[k];
     };
-    return { sandboxes: pick('sandboxes'), inflight: pick('inflight'), templates: pick('templates') };
+    return { inflight: pick('inflight'), templates: pick('templates') };
   };
 
   const putKey = async (key, value, label) => {

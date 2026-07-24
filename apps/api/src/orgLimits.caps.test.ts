@@ -1,20 +1,19 @@
-// Per-org host-capacity caps guard (template + active-sandbox count, 2026-07).
+// Per-org host-capacity caps guard (template count + DERIVED sandbox count, 2026-07).
 //
 // A single dev org once accumulated ~400 templates + thousands of sandboxes and
-// filled a prod host to 100% disk (ENOSPC). The fix is a per-org cap on BOTH the
-// template count and the active-sandbox count, resolved from the SAME app_config
-// tier system as every other org limit (default → tier → explicit override), so
-// an operator can raise ONE org's cap via /internal/admin/config WITHOUT a deploy
-// while a sane default still prevents any normal org from exhausting a host.
+// filled a prod host to 100% disk (ENOSPC). Templates keep a per-org COUNT cap
+// (stored artifacts, resolved from the app_config tier system: default → tier →
+// explicit override). The sandbox COUNT is NOT a standalone knob (removed
+// 2026-07-24) — it is DERIVED from the aggregate resource POOL ÷ the per-sandbox MIN
+// floor (orgMaxSandboxes). A separate arbitrary count was redundant with the pool and
+// could contradict it.
 //
 // Enforcement lives in the create paths (asserted by comment, not re-run here):
-//   - templates.ts pickBuildHost(): used >= orgLimits(org).templates  → 429
-//     org_template_quota_exceeded (covers every non-admin /from-* build path).
-//   - sandboxes.ts create tx:      count >= orgLimits(org).sandboxes   → 429
-//     (counts only live-VM states, inside a per-org advisory lock; race-free).
+//   - templates.ts pickBuildHost(): used >= orgLimits(org).templates → 429.
+//   - sandboxes.ts create tx:       the POOL gate (pool ÷ min bounds the count) + the
+//     inflight burst guard — NO standalone count check anymore.
 //
-// This test drives the REAL resolver to lock in the numbers those gates read, so
-// a future refactor of the tier map can't silently drop or invert a cap. Same
+// This drives the REAL resolvers to lock in the numbers those gates read. Same
 // stubbed-db harness as retention.clamp.test.ts. No Postgres.
 
 import { test, expect, mock, beforeAll } from 'bun:test';
@@ -25,7 +24,7 @@ mock.module('./db/client', () => {
   return { db: { select: () => chain, execute: async () => [] }, sql: (s: any) => s, url: '' };
 });
 
-const { orgLimits, loadConfig } = await import('./config');
+const { orgLimits, orgMaxSandboxes, loadConfig } = await import('./config');
 
 async function seed(rows: Array<{ key: string; value: unknown }>) {
   cfgRows = rows;
@@ -36,65 +35,59 @@ const ORG = 'org_caps_test';
 
 beforeAll(async () => { await seed([]); });
 
-test('DEFAULT caps prevent a normal org from filling a host', async () => {
+test('DEFAULT: templates capped low; sandbox count DERIVED from free pool ÷ min = 32', async () => {
   await seed([]);
-  const { templates, sandboxes } = orgLimits(ORG);
-  // The incident org had ~400 templates; the default must be far below that so a
-  // normal org is stopped long before it can over-provision host disk.
+  const { templates } = orgLimits(ORG);
   expect(templates).toBe(10);
   expect(templates).toBeLessThan(400);
-  expect(sandboxes).toBe(25);
+  // free pool 32 vCPU / 65536 MB / 320 GB, min 1 vCPU / 256 MB / 1 GB
+  // → min(32/1, 65536/256, 320/1) = min(32, 256, 320) = 32 (vCPU binds)
+  expect(orgMaxSandboxes(ORG)).toBe(32);
 });
 
-test('a named tier raises BOTH caps (enterprise 500/500)', async () => {
-  // Default tier map ships free/pro/enterprise; assign the org to a tier and the
-  // resolver adopts the tier bundle — no explicit numbers, no deploy.
+test('enterprise: templates 500, sandbox count UNLIMITED (pool unlimited → null)', async () => {
   await seed([{ key: 'limits.org_overrides', value: { [ORG]: { tier: 'enterprise' } } }]);
   const lim = orgLimits(ORG);
   expect(lim.templates).toBe(500);
-  expect(lim.sandboxes).toBe(500);
   expect(lim.inflight).toBe(50);
+  expect(orgMaxSandboxes(ORG)).toBeNull();   // pool 0/0/0 = unlimited → never gated (Kortix)
 });
 
-test('pro tier sits between free and enterprise', async () => {
+test('pro: templates 50, sandbox count = pro pool ÷ min = 128', async () => {
   await seed([{ key: 'limits.org_overrides', value: { [ORG]: { tier: 'pro' } } }]);
   const lim = orgLimits(ORG);
   expect(lim.templates).toBe(50);
-  expect(lim.sandboxes).toBe(100);
+  // pro pool 128 vCPU / 262144 MB / 2000 GB → min(128, 1024, 2000) = 128
+  expect(orgMaxSandboxes(ORG)).toBe(128);
 });
 
-test('an explicit per-org number OVERRIDES its tier (operator raise, no deploy)', async () => {
-  // The exact shape an operator PUTs to raise ONE org: tier for the base bundle
-  // plus an explicit field to bump a single cap. Explicit wins over the tier.
+test('an explicit per-org template number OVERRIDES its tier (operator raise, no deploy)', async () => {
   await seed([{ key: 'limits.org_overrides', value: { [ORG]: { tier: 'pro', templates: 300 } } }]);
   const lim = orgLimits(ORG);
-  expect(lim.templates).toBe(300);   // explicit override
-  expect(lim.sandboxes).toBe(100);   // still from the pro tier
+  expect(lim.templates).toBe(300);            // explicit override
+  expect(orgMaxSandboxes(ORG)).toBe(128);     // count still derived from the pro pool
 });
 
-test('a bare explicit number (no tier) works and is per-field independent', async () => {
-  await seed([{ key: 'limits.org_overrides', value: { [ORG]: { templates: 40, sandboxes: 60 } } }]);
-  const lim = orgLimits(ORG);
-  expect(lim.templates).toBe(40);
-  expect(lim.sandboxes).toBe(60);
+test('the BINDING pool dimension wins, and a raised min LOWERS the derived count', async () => {
+  // A tiny RAM pool binds below the CPU pool.
+  await seed([{ key: 'limits.org_overrides', value: { [ORG]: { maxTotalCpu: 64, maxTotalRamMb: 4096, maxTotalDiskGb: 1000 } } }]);
+  expect(orgMaxSandboxes(ORG)).toBe(16);      // min(64, 4096/256=16, 1000) = 16 (RAM binds)
+  // Raise the per-sandbox min RAM → fewer sandboxes fit the same pool.
+  await seed([
+    { key: 'limits.min_ram_mb', value: 512 },
+    { key: 'limits.org_overrides', value: { [ORG]: { maxTotalCpu: 64, maxTotalRamMb: 4096, maxTotalDiskGb: 1000 } } },
+  ]);
+  expect(orgMaxSandboxes(ORG)).toBe(8);        // 4096/512 = 8
 });
 
 test('an absent org falls back to the safe defaults', async () => {
   await seed([{ key: 'limits.org_overrides', value: { some_other_org: { tier: 'enterprise' } } }]);
-  const lim = orgLimits(ORG);
-  expect(lim.templates).toBe(10);
-  expect(lim.sandboxes).toBe(25);
+  expect(orgLimits(ORG).templates).toBe(10);
+  expect(orgMaxSandboxes(ORG)).toBe(32);
 });
 
 test('a malformed override map never removes a cap (fails safe to defaults)', async () => {
-  // Garbage in app_config must not disable the guard — the resolver swallows it.
   await seed([{ key: 'limits.org_overrides', value: 'not-an-object' as any }]);
-  const lim = orgLimits(ORG);
-  expect(lim.templates).toBe(10);
-  expect(lim.sandboxes).toBe(25);
-  // A negative/zero explicit override is ignored → default, never "unlimited".
-  await seed([{ key: 'limits.org_overrides', value: { [ORG]: { templates: 0, sandboxes: -5 } } }]);
-  const lim2 = orgLimits(ORG);
-  expect(lim2.templates).toBe(10);
-  expect(lim2.sandboxes).toBe(25);
+  expect(orgLimits(ORG).templates).toBe(10);
+  expect(orgMaxSandboxes(ORG)).toBe(32);
 });

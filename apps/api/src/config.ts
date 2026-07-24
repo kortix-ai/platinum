@@ -119,10 +119,15 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.bill_storage': { type: 'boolean', default: false, category: 'flags', description: 'Meter sandbox disk (disk_gb) per GiB-hour for running AND stopped sandboxes. OFF = cpu+ram only (legacy). Flip on to charge for persisted disk, standby storage included.' },
   // ── per-org capacity limits (tiers). Defaults equal the legacy env caps, so
   // an empty override map == current behavior. `org_overrides` is the tiers
-  // mechanism: a JSON map {"<orgId>":{"sandboxes":N,"inflight":M}} — an org
-  // present here gets its own caps; any org absent falls back to the defaults.
-  'limits.org_max_sandboxes': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_SANDBOXES ?? '25'), min: 1, max: 1_000_000, category: 'limits', description: 'Default max concurrent (non-archived) sandboxes per org. Per-org overrides via limits.org_overrides.' },
-  'limits.org_max_inflight':  { type: 'number', default: parseInt(process.env.PT_ORG_MAX_INFLIGHT ?? '10'),  min: 1, max: 1_000_000, category: 'limits', description: 'Default max in-flight (provisioning/starting) sandboxes per org.' },
+  // mechanism: a JSON map {"<orgId>":{"inflight":M}} — an org present here gets
+  // its own caps; any org absent falls back to the defaults.
+  //
+  // NOTE: there is NO standalone "max sandboxes" count cap (removed 2026-07-24).
+  // The number of sandboxes an org can run is ALREADY bounded by the aggregate
+  // resource POOL (limits.org_max_total_*) divided by the per-sandbox MIN floor
+  // (limits.min_*) — a separate arbitrary count was redundant and could contradict
+  // the pool. orgMaxSandboxes() derives the display value from pool ÷ min.
+  'limits.org_max_inflight':  { type: 'number', default: parseInt(process.env.PT_ORG_MAX_INFLIGHT ?? '10'),  min: 1, max: 1_000_000, category: 'limits', description: 'Default max in-flight (provisioning/starting) sandboxes per org — a burst/stampede guard on the create pipeline, NOT a resource cap (the pool governs total resources).' },
   'limits.org_max_templates': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TEMPLATES ?? '10'), min: 1, max: 1_000_000, category: 'limits', description: 'Default max base templates per org. Per-org overrides via limits.org_overrides.' },
   // Per-SANDBOX SPEC ceilings — the max size ONE sandbox may be, resolved per-org
   // (override > tier > this default), enforced on create + resize (see orgSpecLimits).
@@ -169,7 +174,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // a tier via limits.org_overrides[orgId].tier; the tier supplies the base caps.
   // Tiers are pure UI/operator convenience — the resolver still reads numbers, so
   // an org can also carry explicit per-field numbers that override its tier.
-  'limits.tiers':             { type: 'json',   default: { free: { sandboxes: 25, inflight: 10, templates: 10, maxCpu: 2, maxRamMb: 2048, maxDiskGb: 10, maxTotalCpu: 32, maxTotalRamMb: 65536, maxTotalDiskGb: 320 }, pro: { sandboxes: 100, inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000 }, enterprise: { sandboxes: 500, inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 0, maxTotalRamMb: 0, maxTotalDiskGb: 0 } }, category: 'limits', description: 'Named limit tiers. Count fields (sandboxes/inflight/templates) cap how MANY; maxCpu/maxRamMb/maxDiskGb cap the SIZE of one sandbox; maxTotalCpu/maxTotalRamMb are the AGGREGATE pool across all running sandboxes (0 = unlimited — enterprise is unlimited so it never trips). Assign an org via limits.org_overrides[orgId].tier; a blank/absent field falls back to the global default.' },
+  'limits.tiers':             { type: 'json',   default: { free: { inflight: 10, templates: 10, maxCpu: 2, maxRamMb: 2048, maxDiskGb: 10, maxTotalCpu: 32, maxTotalRamMb: 65536, maxTotalDiskGb: 320 }, pro: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000 }, enterprise: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 0, maxTotalRamMb: 0, maxTotalDiskGb: 0 } }, category: 'limits', description: 'Named limit tiers. inflight/templates cap counts; maxCpu/maxRamMb/maxDiskGb cap the SIZE of one sandbox; maxTotalCpu/maxTotalRamMb/maxTotalDiskGb are the AGGREGATE resource pool across all running sandboxes (0 = unlimited — enterprise is unlimited so it never trips). There is NO sandbox-count cap: the max number of sandboxes is derived from pool ÷ per-sandbox min (limits.min_*). Assign an org via limits.org_overrides[orgId].tier; a blank/absent field falls back to the global default.' },
   'limits.org_overrides':     { type: 'json',   default: {},  category: 'limits', description: 'Per-org limit assignments: {"<orgId>":{"tier":"pro"}} to put an org on a named tier, or explicit {"sandboxes":N,"inflight":M,"templates":T} (explicit numbers override the tier). Absent orgs use the defaults above.' },
   // Retention: how many days a STOPPED sandbox may sit on local host disk
   // before the reconciler auto-archives it (stopped → tar+zstd to S3 → local
@@ -261,7 +266,6 @@ export const K = {
   COMPAT_E2B_ENABLED:     'flags.compat_e2b_enabled',
   COMPAT_DAYTONA_ENABLED: 'flags.compat_daytona_enabled',
   BILL_STORAGE:     'flags.bill_storage',
-  ORG_MAX_SANDBOXES:'limits.org_max_sandboxes',
   ORG_MAX_INFLIGHT: 'limits.org_max_inflight',
   ORG_MAX_TEMPLATES:'limits.org_max_templates',
   ORG_MAX_CPU:      'limits.org_max_cpu',
@@ -350,10 +354,9 @@ export const cfgJson   = <T = any>(key: string): T => effective(key) as T;
 // before it's offloaded to S3. Hardcoded (not an env knob) on purpose.
 export const RETENTION_CEILING_DAYS = 30;
 
-export function orgLimits(orgId: string): { sandboxes: number; inflight: number; templates: number; maxRetentionDays: number; auditMaxRows: number; auditMaxAgeDays: number } {
+export function orgLimits(orgId: string): { inflight: number; templates: number; maxRetentionDays: number; auditMaxRows: number; auditMaxAgeDays: number } {
   const clampRet = (n: number) => Math.min(Math.max(1, n), RETENTION_CEILING_DAYS);
   const def = {
-    sandboxes: cfgNumber(K.ORG_MAX_SANDBOXES),
     inflight: cfgNumber(K.ORG_MAX_INFLIGHT),
     templates: cfgNumber(K.ORG_MAX_TEMPLATES),
     maxRetentionDays: clampRet(cfgNumber(K.MAX_RETENTION_DAYS)),
@@ -361,13 +364,13 @@ export function orgLimits(orgId: string): { sandboxes: number; inflight: number;
     auditMaxAgeDays: cfgNumber(K.AUDIT_MAX_AGE_DAYS),
   };
   try {
-    type OvEntry = { tier?: string; sandboxes?: number; inflight?: number; templates?: number; maxRetentionDays?: number; auditMaxRows?: number; auditMaxAgeDays?: number };
+    type OvEntry = { tier?: string; inflight?: number; templates?: number; maxRetentionDays?: number; auditMaxRows?: number; auditMaxAgeDays?: number };
     const map = cfgJson<Record<string, OvEntry>>(K.ORG_OVERRIDES) || {};
     const o = map?.[orgId];
     if (!o) return def;
     const tiers = cfgJson<Record<string, OvEntry>>(K.TIERS) || {};
     const base = (o.tier && tiers[o.tier]) ? tiers[o.tier] : {};
-    const pick = (k: 'sandboxes' | 'inflight' | 'templates' | 'maxRetentionDays' | 'auditMaxRows' | 'auditMaxAgeDays'): number => {
+    const pick = (k: 'inflight' | 'templates' | 'maxRetentionDays' | 'auditMaxRows' | 'auditMaxAgeDays'): number => {
       const explicit = Number(o[k]);   if (Number.isFinite(explicit) && explicit > 0) return explicit;
       const fromTier = Number(base[k]); if (Number.isFinite(fromTier) && fromTier > 0) return fromTier;
       return def[k];
@@ -375,7 +378,6 @@ export function orgLimits(orgId: string): { sandboxes: number; inflight: number;
     // maxRetentionDays is hard-clamped to the ceiling: an org can LOWER it, never
     // raise it above 30 (a bogus 9999 override falls back to the ceiling).
     return {
-      sandboxes: pick('sandboxes'),
       inflight: pick('inflight'),
       templates: pick('templates'),
       maxRetentionDays: clampRet(pick('maxRetentionDays')),
@@ -383,6 +385,24 @@ export function orgLimits(orgId: string): { sandboxes: number; inflight: number;
       auditMaxAgeDays: pick('auditMaxAgeDays'),
     };
   } catch { return def; }
+}
+
+// DERIVED max sandbox COUNT — there is no standalone count cap (removed 2026-07-24).
+// The number of sandboxes an org can run is already bounded by the aggregate resource
+// POOL ÷ the per-sandbox MIN floor: with a 1 vCPU / 256 MB / 1 GB minimum and a free
+// pool of 32 vCPU / 64 GiB / 320 GB, that's min(32, 256, 320) = 32 smallest sandboxes.
+// The BINDING dimension wins. Returns null = UNLIMITED (pool unlimited on every
+// dimension, e.g. enterprise) — the box is then bounded only by physical host capacity.
+// Display-only: creation is gated by the pool + per-sandbox size, never by this number.
+export function orgMaxSandboxes(orgId: string): number | null {
+  const pool = orgPoolLimits(orgId);
+  const min = sandboxSpecMin();
+  const cands: number[] = [];
+  if (pool.maxTotalCpu    > 0) cands.push(Math.floor(pool.maxTotalCpu    / Math.max(1, min.cpu)));
+  if (pool.maxTotalRamMb  > 0) cands.push(Math.floor(pool.maxTotalRamMb  / Math.max(1, min.ramMb)));
+  if (pool.maxTotalDiskGb > 0) cands.push(Math.floor(pool.maxTotalDiskGb / Math.max(1, min.diskGb)));
+  if (cands.length === 0) return null;          // pool unlimited on all dimensions
+  return Math.max(1, Math.min(...cands));
 }
 
 // Per-SANDBOX spec ceilings for an org (max size of ONE sandbox). Same resolution as

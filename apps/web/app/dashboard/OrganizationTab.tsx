@@ -85,7 +85,8 @@ export type ReceivedInvite = {
 export type OrgQuotaField = { used: number; cap: number };
 export type OrgQuota = {
   tier: string | null;
-  sandboxes: OrgQuotaField;
+  // Sandbox count is DERIVED (pool ÷ per-sandbox min); cap null = unlimited (enterprise).
+  sandboxes: { used: number; cap: number | null };
   inflight: OrgQuotaField;
   templates: OrgQuotaField;
   // Max size of ONE sandbox this org's tier allows (display-only).

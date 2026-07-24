@@ -1032,7 +1032,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
 
     type SpawnOutcome =
-      | { kind: 'cap_exceeded';      count: number; cap: number }
       | { kind: 'inflight_exceeded'; inflight: number; cap: number }
       | { kind: 'pool_exceeded';     resource: 'cpu' | 'ram_mb' | 'disk_gb'; used: number; adding: number; cap: number }
       | { kind: 'insufficient_credits' }
@@ -1092,21 +1091,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         }
 
         // Per-org tier caps (limits.org_overrides), default tier otherwise.
-        const { sandboxes: cap, inflight: inflightCap } = orgLimits(auth.orgId);
-        // The sandbox cap bounds concurrent COMPUTE, so count only states that hold a
-        // live VM. 'stopped' boxes consume no compute (just storage) — counting them is
-        // what let an org wedge itself on idle/abandoned boxes (incident RC-1: every
-        // used kortix session left a persistent stopped/running box that permanently ate
-        // a slot → 429 while the host was nearly idle). Stopped boxes are bounded by the
-        // separate auto-delete/auto-archive lifecycle, not this concurrency cap.
-        const [{ count }] = await tx.execute(sqlExpr`
-          SELECT count(*)::int AS count FROM sandboxes
-           WHERE org_id = ${auth.orgId}
-             AND deleted_at IS NULL
-             AND state NOT IN ('archived', 'archiving', 'unarchiving', 'failed-start', 'stopped')
-        `) as any;
-        if (count >= cap) { outcome = { kind: 'cap_exceeded', count, cap }; return; }
-
+        // NO standalone sandbox-COUNT cap (removed 2026-07-24): the number of sandboxes
+        // is already bounded by the aggregate resource POOL (below) ÷ the per-sandbox
+        // MIN floor — an arbitrary count was redundant and could contradict the pool.
+        // We still bound the CREATE burst rate (inflight) and the resource pool.
+        const { inflight: inflightCap } = orgLimits(auth.orgId);
         const [{ inflight }] = await tx.execute(sqlExpr`
           SELECT count(*)::int AS inflight FROM sandboxes
            WHERE org_id = ${auth.orgId}
@@ -1419,9 +1408,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     if (outcome.kind === 'name_taken') {
       return c.json({ error: `name '${outcome.name}' is already in use by another active sandbox in this org`, code: 'name_taken', name: outcome.name }, 409);
-    }
-    if (outcome.kind === 'cap_exceeded') {
-      return c.json({ error: `org sandbox cap reached (${outcome.count}/${outcome.cap}) — delete some, or ask the operator to raise PT_ORG_MAX_SANDBOXES`, count: outcome.count, cap: outcome.cap }, 429);
     }
     if (outcome.kind === 'inflight_exceeded') {
       return c.json({ error: `too many starts in flight (${outcome.inflight}/${outcome.cap}) — wait a few seconds, or ask the operator to raise PT_ORG_MAX_INFLIGHT`, inflight: outcome.inflight, cap: outcome.cap }, 429);
