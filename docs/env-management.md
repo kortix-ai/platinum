@@ -183,3 +183,45 @@ genuinely exposed, rotate the **values** too.
 - **The web app.** `apps/web` has no secrets — only `NEXT_PUBLIC_API_ORIGIN`,
   which is public and set in the Vercel project. If it ever gains a real secret,
   add an `apps/web/.env.prod` profile with its own keypair.
+
+## If a secret leaks
+
+It happened on 2026-07-25: `apps/api/.env.uitest` — 30 plaintext values — was
+committed in `3252751c` and deleted two commits later in the SAME PR. CI passed
+because `gitleaks dir .` scans the final working tree, which was clean. The blob
+is in main's history permanently.
+
+**Rotate first, always.** Deleting from history does not un-leak anything: the
+value was pushed, and anyone with repo access (or a cached view of that commit)
+could have taken it. Rewriting history is cleanup, not remediation.
+
+Order of operations:
+
+1. **Rotate every credential in the file**, at its source (Google console,
+   Stripe dashboard, Scaleway IAM, …). Not the ones that "look like test" —
+   all of them; test keys still read and write test data.
+2. **Remove it from the tree** and make sure it is gitignored.
+3. **Decide about history.** Rewriting means `git filter-repo --path <file>
+   --invert-paths` plus a force-push of every affected branch — disruptive with
+   collaborators mid-flight, and GitHub still serves the object by SHA until it
+   GCs, so ask GitHub Support to purge if the exposure warrants it. For a
+   private repo with rotated credentials, rotation alone is usually the right
+   call.
+
+### The three layers that now stop it
+
+| layer | what it catches | when |
+| --- | --- | --- |
+| `.gitignore` | every `.env*` is denied by default; the committable ones are allow-listed by name | before staging |
+| `.githooks/pre-commit` | a staged env file that isn't allow-listed, an allow-listed profile with plaintext values, and credential patterns anywhere in the staged diff | before commit |
+| `secret-scan` CI | the same, plus a scan of the **commit range**, so add-then-delete in one PR still fails | before merge |
+
+Enable the hook once per clone — git does not share `.git/hooks`, which is why
+"we have gitleaks" meant nothing on the laptop where this was committed:
+
+```bash
+bash infra/install-git-hooks.sh
+```
+
+`infra/env.sh check` also refuses any tracked `.env*` outside the allow-list,
+and it needs no key, so CI enforces it on every PR.

@@ -145,6 +145,27 @@ cmd_check() {
   done
   echo "ok   no plaintext values committed"
 
+  # FILE POLICY over the whole repo, not just the two known profiles. gitleaks
+  # matches credential SHAPES, so a .env full of custom-named 64-hex secrets
+  # sails past it — that is precisely what happened with apps/api/.env.uitest on
+  # 2026-07-25 (30 plaintext values, gitleaks: no leaks found). This check does
+  # not care what a value looks like: if git TRACKS a .env* that is not one of
+  # the allow-listed ciphertext/example files, it fails. Deterministic, and it
+  # runs in CI with no key.
+  local tracked_env allowed bad_files=""
+  allowed=" apps/api/.env.dev apps/api/.env.prod apps/api/.env.example .env.example "
+  tracked_env="$(git -C "$ROOT" ls-files 2>/dev/null | grep -E '(^|/)\.env($|\.)' || true)"
+  for f in $tracked_env; do
+    case "$allowed" in *" $f "*) continue ;; esac
+    bad_files="$bad_files $f"
+  done
+  if [ -n "$bad_files" ]; then
+    die "these .env files are TRACKED by git and are not allow-listed:$bad_files
+       An env file in git must be dotenvx-CIPHERTEXT and listed in this check,
+       or it must be gitignored. See docs/env-management.md."
+  fi
+  echo "ok   no unexpected .env files tracked by git"
+
   # Decrypt checks: whichever key source answers (Armor, .env.keys, exported
   # secret) is fine — CI has none of them and still passes the file checks.
   for p in dev prod; do

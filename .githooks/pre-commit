@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Local secret gate. Runs before every commit; enable once per clone with:
+#
+#   bash infra/install-git-hooks.sh
+#
+# Why this exists: on 2026-07-25 apps/api/.env.uitest — 30 PLAINTEXT values
+# including a real Google OAuth client secret, Scaleway S3 keys and a prod
+# Mailtrap token — was committed, then deleted two commits later in the SAME PR.
+# CI's `gitleaks dir .` scans the final working tree, saw nothing, and passed.
+# The blob is in main's history permanently. CI now also scans the commit range,
+# but CI is the SECOND line: by the time it fails the secret is already pushed
+# and must be rotated. This hook stops it while it is still local.
+#
+# Bypass (you own the consequences, and say so in the PR): git commit --no-verify
+set -uo pipefail
+
+fail=0
+root="$(git rev-parse --show-toplevel)"
+
+# The ONLY env files that may be committed. The two profiles are dotenvx
+# ciphertext; the .example files carry key names and placeholders, never values.
+# Keep in sync with .gitignore's negations and infra/env.sh check.
+is_allowed_env() {
+  case "$1" in
+    apps/api/.env.dev|apps/api/.env.prod|apps/api/.env.example|.env.example) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# ── 1. env-file policy, evaluated on what is actually STAGED ───────────────
+# Deliberately NOT `dotenvx precommit`: that treats a GITIGNORED file as safe,
+# so `git add -f apps/api/.env.uitest` sails straight past it — verified. The
+# staged list is the truth, and it is immune to both gitignore and --force.
+staged="$(git diff --cached --name-only --diff-filter=ACM 2>/dev/null || true)"
+for f in $staged; do
+  case "$f" in
+    .env|.env.*|*/.env|*/.env.*) ;;
+    *) continue ;;
+  esac
+  if ! is_allowed_env "$f"; then
+    echo "✗ pre-commit: refusing to commit an env file: $f" >&2
+    echo "    Env files are deny-by-default. Either gitignore it (normal for a local" >&2
+    echo "    or test env), or encrypt it and allow-list it in .githooks/pre-commit," >&2
+    echo "    .gitignore and infra/env.sh. See docs/env-management.md." >&2
+    fail=1
+    continue
+  fi
+  # An ALLOWED profile must still be ciphertext. Running `dotenvx decrypt` for a
+  # local debug session and then committing is the obvious next accident, and it
+  # would ship the real values under a filename everything trusts.
+  case "$f" in
+    *.example) ;;
+    *)
+      plain="$(git show ":$f" 2>/dev/null | grep -E '^[A-Za-z_][A-Za-z0-9_]*=' \
+               | grep -vE '^DOTENV_PUBLIC_KEY[A-Z_]*=' \
+               | grep -vcE '^[A-Za-z_][A-Za-z0-9_]*="?encrypted:' || true)"
+      if [ "${plain:-0}" -gt 0 ]; then
+        echo "✗ pre-commit: $f has $plain PLAINTEXT value(s) staged — it must be ciphertext." >&2
+        echo "    fix: cd apps/api && bunx dotenvx encrypt -f $(basename "$f")" >&2
+        fail=1
+      fi
+      ;;
+  esac
+done
+
+# ── 2. credential patterns anywhere in the staged diff ─────────────────────
+# Catches a key pasted into a .ts/.md/.sh file, which the file policy above
+# says nothing about. Optional locally; CI runs it unconditionally.
+# `gitleaks git --staged` — NOT `gitleaks protect`, which was removed: on
+# v8.30.1 `protect` exits non-zero as an unknown command, which this hook would
+# have read as "credential found" and blocked EVERY commit. Verified against
+# v8.30.1's own --help.
+if command -v gitleaks >/dev/null 2>&1; then
+  if ! gitleaks git . --staged --redact --no-banner >/dev/null 2>&1; then
+    echo "✗ pre-commit: gitleaks found a credential in the staged diff:" >&2
+    gitleaks git . --staged --redact --no-banner 2>&1 | tail -20 >&2
+    fail=1
+  fi
+else
+  echo "· pre-commit: gitleaks not installed (brew install gitleaks) — CI still scans" >&2
+fi
+
+[ "$fail" -eq 0 ] || {
+  echo "" >&2
+  echo "commit BLOCKED — nothing was committed." >&2
+  echo "False positive? git commit --no-verify (and mention it in the PR)." >&2
+  exit 1
+}
+exit 0

@@ -1,18 +1,31 @@
 # Secrets — never commit
+#
+# DENY-BY-DEFAULT on every .env variant. The old list (.env, .env.local,
+# .env.*.local) matched neither `.env.uitest` nor `.env.test` nor `.env.foo` —
+# which is exactly how apps/api/.env.uitest, holding 30 PLAINTEXT values
+# (a real Google OAuth secret, Scaleway S3 keys, a prod Mailtrap token), became
+# trackable and reached main on 2026-07-25. A new env filename must now be
+# allow-listed DELIBERATELY below, not discovered after it leaks.
 .env
-.env.local
-.env.*.local
+.env.*
+*.env
+
 # dotenvx private decryption keys. The whole scheme rests on these never
-# landing in git — share them through 1Password / Dotenv Armor instead.
+# landing in git — share them through Dotenv Armor. Listed after the catch-all
+# for documentation; no negation below re-includes them.
 .env.keys
 *.env.keys
 
-# Exception: the two apps/api dotenvx profiles are CIPHERTEXT (every value is
-# `encrypted:…` under a public key) so they are safe to commit and are the
-# source of truth for /etc/platinum.env. `infra/env.sh check` runs in CI and
-# fails if a plaintext value ever appears in them. See docs/env-management.md.
+# ── the ONLY committable env files ─────────────────────────────────────────
+# The two apps/api profiles are CIPHERTEXT (every value `encrypted:…` under a
+# public key) and are the source of truth for /etc/platinum.env; the .example
+# files carry key names and placeholders, never values. `infra/env.sh check`
+# runs in CI and fails if a plaintext value ever appears in any of them.
+# See docs/env-management.md.
 !apps/api/.env.dev
 !apps/api/.env.prod
+!.env.example
+!apps/api/.env.example
 
 *.pem
 *.key
