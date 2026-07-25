@@ -123,9 +123,9 @@ export default function TabsPage() {
         <button onClick={() => setPrefsOpen((v) => !v)} className="flex items-center px-3 text-[16px] leading-none text-[var(--tb-mut,#6b6b72)] hover:text-[var(--tb-fg,#e4e4e7)]" title="Menu & preferences">⋯</button>
         {prefsOpen && <PrefsMenu onClose={() => setPrefsOpen(false)} />}
       </div>
-      <div className="flex min-w-0 items-center gap-1.5 border-l border-r border-[var(--tb-border,#212126)] px-3">
-        <span className={stateDot(sbx?.state)} />
-        <span className="truncate text-[11px] text-[var(--tb-fg,#e4e4e7)]" title={sbx?.id}>{sbx?.name || 'sandbox'}</span>
+      <div className="flex min-w-0 items-center gap-2 border-r border-[var(--tb-border,#212126)] pl-1 pr-3">
+        <span className={stateDot(sbx?.state)} title={`${sbx?.state ?? ''}${sbx?.id ? ' · ' + sbx.id : ''}`} />
+        {sbx?.name && <span className="truncate text-[11px] text-[var(--tb-fg,#e4e4e7)]">{sbx.name}</span>}
         {sbx?.state === 'stopped' && <button onClick={startSandbox} className="shrink-0 text-[10px] uppercase tracking-wider text-emerald-400/80 hover:text-emerald-300">start</button>}
       </div>
     </>
