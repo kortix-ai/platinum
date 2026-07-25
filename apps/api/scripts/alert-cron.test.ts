@@ -286,3 +286,48 @@ describe('delivery failure', () => {
     ).rejects.toThrow('404');
   });
 });
+
+// ── Better Stack is the delivery channel, not a webhook ────────────────────
+// Platinum runs Better Stack. The prod CP carried a REVOKED Slack hook that
+// 404'd every alert (and, before the journal-first fix, destroyed it). With no
+// webhook configured the alerts must go where every other Platinum error
+// already goes — not silently nowhere.
+describe('Better Stack delivery', () => {
+  const silentHostSql = () => makeSql(['ok', 'ok', { rows: [{ n: 2 }] }], 'ok');
+
+  test('no webhook → alerts are RAISED, not dropped', async () => {
+    const raised: Alert[][] = [];
+    const alerts = await run(silentHostSql(), { ...cfg, webhookUrl: '' }, {
+      post: async () => { throw new Error('must not post'); },
+      raise: async (a) => { raised.push(a); return true; },
+      now: () => new Date(0), host: () => 'cp', sleep: noSleep,
+    });
+    expect(alerts.length).toBeGreaterThan(0);
+    expect(raised).toHaveLength(1);
+    expect(raised[0].map(a => a.key)).toContain('host_silent');
+  });
+
+  test('no webhook AND no DSN → says journal-only instead of claiming delivery', async () => {
+    const warns: string[] = [];
+    const orig = console.warn;
+    console.warn = (...a: unknown[]) => { warns.push(a.map(String).join(' ')); };
+    try {
+      await run(silentHostSql(), { ...cfg, webhookUrl: '' }, {
+        post: async () => { throw new Error('must not post'); },
+        raise: async () => false,          // observability not configured
+        now: () => new Date(0), host: () => 'cp', sleep: noSleep,
+      });
+    } finally { console.warn = orig; }
+    expect(warns.join('\n')).toContain('journal-only');
+  });
+
+  test('an explicit webhook still wins (back-compat for anyone using one)', async () => {
+    const posts: unknown[] = [];
+    await run(silentHostSql(), { ...cfg, webhookUrl: 'https://hook/x' }, {
+      post: async (_u, p) => { posts.push(p); },
+      raise: async () => { throw new Error('must not raise when a webhook is set'); },
+      now: () => new Date(0), host: () => 'cp', sleep: noSleep,
+    });
+    expect(posts).toHaveLength(1);
+  });
+});

@@ -20,6 +20,7 @@
 
 import os from 'node:os';
 import postgres from 'postgres';
+import { initObservability, captureMessage, observabilityEnabled, flushSentry } from '../src/observability';
 
 export type Severity = 'critical' | 'warning';
 
@@ -232,6 +233,22 @@ export function formatPayload(alerts: Alert[], hostname: string, iso: string) {
   };
 }
 
+// One Better Stack event PER ALERT: the message is the fingerprint, so each
+// alert key groups into its own issue instead of one churning blob.
+export async function raiseAlerts(alerts: Alert[]): Promise<boolean> {
+  if (!observabilityEnabled()) return false;
+  for (const a of alerts) {
+    captureMessage(`[alert:${a.key}] ${a.message}`, a.severity === 'critical' ? 'error' : 'warning', {
+      alertKey: a.key,
+      count: a.count,
+      severity: a.severity,
+      source: 'alert-cron',
+    });
+  }
+  await flushSentry(5000);
+  return true;
+}
+
 async function postAlerts(url: string, payload: unknown): Promise<void> {
   const res = await fetch(url, {
     method: 'POST',
@@ -244,6 +261,9 @@ async function postAlerts(url: string, payload: unknown): Promise<void> {
 
 export interface RunDeps {
   post: (url: string, payload: unknown) => Promise<void>;
+  // Raise into Better Stack. Returns false when error tracking isn't configured,
+  // so the caller can say "journal-only" rather than pretending it delivered.
+  raise?: (alerts: Alert[]) => Promise<boolean>;
   now?: () => Date;
   host?: () => string;
   // Injected only so the tests do not have to wait out the real retry backoff.
@@ -281,8 +301,18 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
     (deps.now ?? (() => new Date()))().toISOString(),
   );
   if (!cfg.webhookUrl) {
-    console.log('[alert-cron] PT_ALERT_WEBHOOK_URL unset — findings (dry-run):');
+    console.log(`[alert-cron] ${alerts.length} alert(s) (${payload.severity}):`);
     console.log(JSON.stringify(payload, null, 2));
+    // Platinum runs Better Stack, not a Slack webhook. With no webhook set, the
+    // alerts go where every other Platinum error already goes — same DSN, same
+    // dashboard — instead of requiring a second integration nobody maintains.
+    // (The prod CP had a REVOKED Slack hook here for who knows how long; every
+    // alert 404'd and, before #254, was destroyed by the throw.)
+    if (deps.raise && await deps.raise(alerts)) {
+      console.log(`[alert-cron] raised ${alerts.length} alert(s) in Better Stack`);
+    } else {
+      console.warn('[alert-cron] no webhook AND no PT_SENTRY_DSN — alerts are journal-only');
+    }
     return alerts;
   }
   // ALWAYS print the findings BEFORE attempting delivery. Found on prod
@@ -362,7 +392,9 @@ async function main() {
     await emitConfigFailure(cfg, `DATABASE_URL is malformed: ${e?.message ?? e}`);
     process.exit(2);
   }
-  try { await run(sql, cfg, { post: postAlerts }); }
+  // Init here (not at import) so the DSN is read after the env file is loaded.
+  initObservability({ release: 'alert-cron' });
+  try { await run(sql, cfg, { post: postAlerts, raise: raiseAlerts }); }
   // A throw from sql.end() must not discard a successful run's result.
   finally { try { await sql.end({ timeout: 5 }); } catch {} }
 }
