@@ -23,6 +23,18 @@ import { getPrefs, usePrefs, XTERM_SCHEMES } from './prefs';
 // Falls back to plain bash where tmux isn't installed (no persistence, still works).
 type Props = { sandboxId: string; session: string; active: boolean };
 
+// tmux switches the terminal to its alternate screen buffer when a client attaches
+// (create OR reattach). We use that as the "screen is ready, reveal it" signal.
+const ALT_SCREEN = '\x1b[?1049h';
+const ALT_BYTES = [0x1b, 0x5b, 0x3f, 0x31, 0x30, 0x34, 0x39, 0x68];
+function indexOfBytes(hay: Uint8Array, needle: number[]): number {
+  outer: for (let i = 0; i + needle.length <= hay.length; i++) {
+    for (let j = 0; j < needle.length; j++) if (hay[i + j] !== needle[j]) continue outer;
+    return i;
+  }
+  return -1;
+}
+
 export function TerminalTab({ sandboxId, session, active }: Props) {
   const prefs = usePrefs();
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -36,6 +48,18 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
   const sessRef = useRef<string>('');           // sanitized tmux session name
   const sizeRef = useRef<{ cols: number; rows: number }>({ cols: 0, rows: 0 });
   const resizeTimer = useRef<any>(null);
+  // Keep the pane covered by a clean loader until tmux takes the terminal into its
+  // alternate screen (ESC[?1049h). That hides ALL the connect noise — the login
+  // shell echoing our init line, the prompt, tmux starting — so the user only ever
+  // sees the finished screen. Falls open after a short timeout (e.g. no tmux).
+  const [ready, setReady] = useState(false);
+  const readyRef = useRef(false);
+  const readyTimer = useRef<any>(null);
+  const markReady = () => {
+    if (readyRef.current) return;
+    readyRef.current = true; setReady(true);
+    if (readyTimer.current) { clearTimeout(readyTimer.current); readyTimer.current = null; }
+  };
 
   // ── write helpers ──────────────────────────────────────────────────────────
   const send = (data: string) => { const ws = wsRef.current; if (ws && ws.readyState === WebSocket.OPEN) ws.send(data); };
@@ -69,6 +93,11 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
     wsRef.current = ws;
     ws.onopen = () => {
       reconnectRef.current.tries = 0; setStatus('open'); setNote(null);
+      // cover the pane until tmux's alt-screen arrives (hides the init echo). Fall
+      // open after 1.8s so a tmux-less box (or a missed sequence) still reveals.
+      readyRef.current = false; setReady(false);
+      if (readyTimer.current) clearTimeout(readyTimer.current);
+      readyTimer.current = setTimeout(markReady, 1800);
       // size to the real pane BEFORE launching anything, so the shell (and tmux, and
       // whatever runs in it) is born at the browser's dimensions — no 80×24 default.
       try { fitRef.current?.fit(); } catch {}
@@ -82,7 +111,9 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       // attach if it exists (reconnect / cross-device) else create. If tmux is
       // missing the `if` falls through and we stay in the correctly-sized login shell.
       ws.send(
-        `stty cols ${cols} rows ${rows} 2>/dev/null; ` +
+        // TERM=xterm-256color: matches xterm.js (correct 256-colour + capabilities for
+        // Claude Code) AND makes tmux emit its alt-screen enter (our reveal signal).
+        `export TERM=xterm-256color; stty cols ${cols} rows ${rows} 2>/dev/null; ` +
         `if command -v tmux >/dev/null 2>&1; then ` +
         `exec tmux new-session -A -s ${s} \\; set -g status off \\; set -g window-size manual \\; resize-window -x ${cols} -y ${rows}; ` +
         `fi\n`
@@ -102,8 +133,11 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
     };
     ws.onmessage = (e: MessageEvent) => {
       const t = termRef.current; if (!t) return;
-      if (typeof e.data === 'string') t.write(e.data);
-      else t.write(new Uint8Array(e.data));
+      if (typeof e.data === 'string') { t.write(e.data); if (!readyRef.current && e.data.indexOf(ALT_SCREEN) >= 0) markReady(); }
+      else {
+        const u = new Uint8Array(e.data); t.write(u);
+        if (!readyRef.current && indexOfBytes(u, ALT_BYTES) >= 0) markReady();
+      }
     };
     ws.onclose = () => { setStatus('closed'); if (!disposedRef.current) scheduleReconnect(); };
     ws.onerror = () => { try { ws.close(); } catch {} };
@@ -180,6 +214,7 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       disposedRef.current = true;
       const r = reconnectRef.current; if (r.timer) { clearTimeout(r.timer); r.timer = null; }
       if (resizeTimer.current) { clearTimeout(resizeTimer.current); resizeTimer.current = null; }
+      if (readyTimer.current) { clearTimeout(readyTimer.current); readyTimer.current = null; }
       try { ro?.disconnect(); } catch {}
       try { pasteEl?.removeEventListener('paste', onPasteNative, true); } catch {}
       try { wsRef.current?.close(); } catch {}
@@ -234,7 +269,18 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
   return (
     <div className="relative h-full w-full" style={{ backgroundColor: XTERM_SCHEMES[prefs.termScheme].background }}>
       <div ref={hostRef} className="h-full w-full px-2 pt-2" />
-      {(status !== 'open' || note) && (
+      {/* clean loader over the connect/setup noise until the screen is ready */}
+      {!ready && (
+        <div className="absolute inset-0 z-10 flex items-center justify-center" style={{ backgroundColor: XTERM_SCHEMES[prefs.termScheme].background }}>
+          <div className="flex gap-1.5">
+            {[0, 1, 2].map((i) => (
+              <span key={i} className="h-1.5 w-1.5 animate-pulse rounded-full"
+                style={{ backgroundColor: XTERM_SCHEMES[prefs.termScheme].foreground, opacity: 0.55, animationDelay: `${i * 160}ms`, animationDuration: '1s' }} />
+            ))}
+          </div>
+        </div>
+      )}
+      {ready && (status !== 'open' || note) && (
         <div className="pointer-events-none absolute right-2 top-2 z-10 flex items-center gap-1.5 border border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] px-2 py-1 text-[10px] uppercase tracking-wider text-[var(--tb-dim,#a1a1aa)]">
           <span className={'inline-block h-1.5 w-1.5 ' + (status === 'open' ? 'bg-emerald-400' : status === 'connecting' ? 'bg-amber-400' : 'bg-red-400')} />
           {note || (status === 'connecting' ? 'connecting…' : 'disconnected')}
