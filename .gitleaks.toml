@@ -10,6 +10,20 @@
 useDefault = true
 
 [[allowlists]]
+description = """
+dotenvx-encrypted control-plane profiles. Every value in these two files is an
+`encrypted:` blob under the profile's public key — ciphertext, not a credential,
+so the generic rules would fire on every line for nothing. The path scope is
+narrow (exactly these two files) and the secret-scan workflow runs
+`infra/env.sh check` right after gitleaks, which FAILS if any value in them is
+not ciphertext — so a plaintext secret smuggled into a profile is still caught.
+"""
+paths = [
+  '''^apps/api/\.env\.dev$''',
+  '''^apps/api/\.env\.prod$''',
+]
+
+[[allowlists]]
 description = "RFC 6455 example Sec-WebSocket-Key (base64 of 'the sample nonce'), used by verify/ scripts to hand-roll WS upgrade requests"
 regexes = ['''^dGhlIHNhbXBsZSBub25jZQ==$''']
 

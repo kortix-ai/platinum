@@ -89,6 +89,15 @@ Known gaps to prod-ready (none blocking trial):
 
 ## 4. Knob inventory
 
+> **Where these values live.** For a deployed control plane every `PT_*` below
+> is set in `/etc/platinum.env`, which is **rendered from the repo** — the
+> dotenvx-encrypted `apps/api/.env.dev` / `apps/api/.env.prod`. Change one with
+> `bun run env:set <profile> KEY value` and commit; the next deploy applies it.
+> Editing the file over SSH gets overwritten on the next deploy and is now the
+> wrong move. `bash infra/env.sh diff prod` tells you whether a box has drifted.
+> Runbook: [docs/env-management.md](docs/env-management.md). Runtime-tunable
+> knobs (limits, pricing) still live in the `app_config` DB table, not here.
+
 ### host-agent
 
 | Env | Default | What |

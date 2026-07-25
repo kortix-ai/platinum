@@ -2,6 +2,18 @@
 .env
 .env.local
 .env.*.local
+# dotenvx private decryption keys. The whole scheme rests on these never
+# landing in git — share them through 1Password / Dotenv Armor instead.
+.env.keys
+*.env.keys
+
+# Exception: the two apps/api dotenvx profiles are CIPHERTEXT (every value is
+# `encrypted:…` under a public key) so they are safe to commit and are the
+# source of truth for /etc/platinum.env. `infra/env.sh check` runs in CI and
+# fails if a plaintext value ever appears in them. See docs/env-management.md.
+!apps/api/.env.dev
+!apps/api/.env.prod
+
 *.pem
 *.key
 *_rsa

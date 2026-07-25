@@ -104,9 +104,26 @@ jobs:
           done
           chmod 600 ~/.ssh/config
 
+      # infra/env.sh (called by deploy-bundle.sh) needs a JS runtime for
+      # dotenvx. Only exercised when a DOTENV_PRIVATE_KEY_* secret is set.
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.3.14 }
+
       - name: Deploy (per-node blue-green, health-gated, auto-rollback)
         # PT_NO_BUILD=1: the Go host binaries aren't needed for a CP deploy and
         # aren't in the CI checkout; the CP keeps its existing copies.
+        #
+        # DOTENV_PRIVATE_KEY_*: when set, deploy-bundle.sh renders
+        # /etc/platinum.env from apps/api/.env.{dev,prod} before the swap, so
+        # the repo is the source of truth for CP config. Unset = the file stays
+        # hand-managed (exactly the pre-dotenvx behaviour). The profile is
+        # pinned from the target env, NOT guessed from the host alias — CI
+        # aliases (staging-cp) don't match the laptop ones (dnah-cp).
+        # docs/env-management.md
+        env:
+          PT_ENV_PROFILE: ${{ steps.target.outputs.env == 'production' && 'prod' || 'dev' }}
+          DOTENV_PRIVATE_KEY_DEV: ${{ secrets.DOTENV_PRIVATE_KEY_DEV }}
+          DOTENV_PRIVATE_KEY_PROD: ${{ secrets.DOTENV_PRIVATE_KEY_PROD }}
         run: |
           aliases=""
           for pair in ${{ steps.target.outputs.hosts }}; do aliases="$aliases ${pair%%=*}"; done

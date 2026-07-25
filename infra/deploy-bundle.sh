@@ -50,6 +50,32 @@ fi
 for CP_HOST in "${CP_HOSTS[@]}"; do
 log "── $CP_HOST ──"
 
+# 2a. Render /etc/platinum.env from the encrypted profile that matches this CP
+# (apps/api/.env.dev | .env.prod). OPT-IN: it only runs when the matching
+# DOTENV_PRIVATE_KEY_* is available, so a deploy from a machine without the key
+# leaves the hand-managed file exactly as it is — the pre-dotenvx behaviour.
+# infra/env.sh refuses to drop a key the box already has, and blue-green means
+# a bad env only fails the incoming color while the old one keeps serving.
+# See docs/env-management.md.
+# (a `case` inside ${VAR:-$(...)} trips bash's parser on the pattern's `)` —
+# keep this as a plain if/elif)
+ENV_PROFILE="${PT_ENV_PROFILE:-}"
+if [ -z "$ENV_PROFILE" ]; then
+  case "$CP_HOST" in
+    dnah-cp*) ENV_PROFILE=dev ;;
+    pt-cp*)   ENV_PROFILE=prod ;;
+  esac
+fi
+if [ -n "$ENV_PROFILE" ]; then
+  ENV_KEYVAR="DOTENV_PRIVATE_KEY_$(echo "$ENV_PROFILE" | tr '[:lower:]' '[:upper:]')"
+  if [ -n "${!ENV_KEYVAR:-}" ] || grep -q "^$ENV_KEYVAR=" apps/api/.env.keys 2>/dev/null; then
+    log "rendering /etc/platinum.env ← apps/api/.env.$ENV_PROFILE"
+    PT_DEV_CP_SSH="$CP_HOST" PT_PROD_CP_SSH="$CP_HOST" infra/env.sh render "$ENV_PROFILE" --apply
+  else
+    log "no $ENV_KEYVAR — leaving /etc/platinum.env untouched"
+  fi
+fi
+
 # 2. Stage source + binaries on the CP
 log "staging tree → $CP_HOST:/tmp/platinum-deploy/"
 ssh "$CP_HOST" 'mkdir -p /tmp/platinum-deploy' >/dev/null
@@ -58,7 +84,13 @@ rsync -aqz \
   --exclude 'node_modules/' \
   --exclude '*.linux-amd64' \
   --exclude 'host-agent.linux-amd64' \
+  --exclude '.env.keys' \
+  --exclude '.env.local' \
   "$REPO_ROOT/" "$CP_HOST:/tmp/platinum-deploy/"
+# .env.keys / .env.local are excluded deliberately: the box gets the RENDERED
+# /etc/platinum.env, never the private keys that decrypt every environment, and
+# never an operator's local plaintext. The encrypted profiles do ship — they're
+# ciphertext, and having them on the box makes `infra/env.sh diff` runnable there.
 
 # 3. Swap into place via sudo. The rsync-into-/opt/platinum keeps the dest's
 # node_modules (we use --filter 'protect') so there is no dependency-free window

@@ -6,7 +6,15 @@
   "scripts": {
     "postinstall": "bun install --cwd ../../packages/sdk-ts && bun run --cwd ../../packages/sdk-ts build && bun install --cwd ../../packages/mcp",
     "dev": "bun --watch src/server.ts",
+    "dev:dev-env": "dotenvx run --no-armor --no-native --overload -f .env.dev -- bun --watch src/server.ts",
+    "dev:prod-env": "dotenvx run --no-armor --no-native --overload -f .env.prod -- bun --watch src/server.ts",
     "start": "bun src/server.ts",
+    "env": "bash ../../infra/env.sh",
+    "env:check": "bash ../../infra/env.sh check",
+    "env:pull": "bash ../../infra/env.sh pull",
+    "env:diff": "bash ../../infra/env.sh diff",
+    "env:set": "bash ../../infra/env.sh set",
+    "env:get": "bash ../../infra/env.sh get",
     "db:migrate": "bun src/db/migrate.ts",
     "db:gen": "drizzle-kit generate",
     "db:push": "drizzle-kit push"
@@ -25,8 +33,9 @@
     "zod": "^3.23.8"
   },
   "devDependencies": {
-    "drizzle-kit": "^0.28.1",
+    "@dotenvx/dotenvx": "^2.18.0",
     "@types/bun": "latest",
+    "drizzle-kit": "^0.28.1",
     "typescript": "^5.7.2"
   }
 }

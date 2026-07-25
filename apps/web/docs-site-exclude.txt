@@ -16,3 +16,4 @@ rename-to-pt.md
 SCALEWAY-INTEGRATION.md
 stateful-fork-snapshots.md
 STYLE.md
+env-management.md
