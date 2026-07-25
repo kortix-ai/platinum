@@ -1,0 +1,82 @@
+'use client';
+
+// One browser tab = a live iframe of a port running inside the sandbox. We expose the
+// port (POST /expose → url with the ?t=<hmac-token> baked in) and embed it. The
+// exposure is persisted server-side (survives stop/resume), so this tab restores on
+// reload/other devices. Embedding requires the Caddy frame-ancestors change; until
+// that ships (or if the user's own app sets X-Frame-Options), the iframe is blank and
+// the always-present "Open ↗" is the fallback — no silent failure.
+
+import React, { useEffect, useRef, useState } from 'react';
+import { api } from './lib';
+
+type Props = { sandboxId: string; port: number; running: boolean; active: boolean };
+
+export function BrowserTab({ sandboxId, port, running, active }: Props) {
+  const [url, setUrl] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [nonce, setNonce] = useState(0); // reload key
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const [loaded, setLoaded] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    setErr(null);
+    if (!running) { setErr('stopped'); return; }
+    // Idempotent: exposing an already-exposed port just returns its URL + a fresh token.
+    api.post<{ url: string }>(`/v1/sandboxes/${sandboxId}/expose`, { port, public: false })
+      .then((r) => { if (!cancelled) { setUrl(r.url); setErr(null); } })
+      .catch((e: any) => { if (!cancelled) setErr(e?.status === 409 ? 'stopped' : 'expose-failed'); });
+    return () => { cancelled = true; };
+  }, [sandboxId, port, running, nonce]);
+
+  const openExternal = () => { if (url) window.open(url, '_blank', 'noopener'); };
+  const reload = () => { setLoaded(false); setNonce((n) => n + 1); };
+
+  return (
+    <div className="flex h-full w-full flex-col bg-[#0a0a0c]">
+      {/* toolbar */}
+      <div className="flex h-8 shrink-0 items-center gap-2 border-b border-zinc-900 bg-black/40 px-2">
+        <span className="text-[11px] font-mono text-zinc-400">localhost:{port}</span>
+        <div className="flex-1" />
+        <button onClick={reload} title="reload" className="icon-btn">↻</button>
+        <button onClick={openExternal} title="open in new tab" disabled={!url} className="icon-btn">↗</button>
+      </div>
+      {/* body */}
+      <div className="relative min-h-0 flex-1">
+        {err === 'stopped' && (
+          <Center>sandbox isn’t running — start it to preview <span className="font-mono text-zinc-300">:{port}</span></Center>
+        )}
+        {err === 'expose-failed' && <Center>couldn’t expose port {port}</Center>}
+        {!err && !url && <Center>exposing :{port}…</Center>}
+        {!err && url && (
+          <>
+            <iframe
+              key={nonce}
+              ref={iframeRef}
+              src={url}
+              onLoad={() => setLoaded(true)}
+              className="h-full w-full border-0 bg-white"
+              // Cross-origin (sbx vs app) → already isolated by SOP; keep it tight.
+              sandbox="allow-scripts allow-forms allow-same-origin allow-popups allow-modals allow-downloads"
+              allow="clipboard-read; clipboard-write; fullscreen"
+            />
+            {/* hint overlay if the framed app refuses embedding (blank iframe) */}
+            {!loaded && (
+              <div className="pointer-events-none absolute inset-x-0 bottom-2 flex justify-center">
+                <div className="pointer-events-auto border border-zinc-800 bg-black/85 px-2.5 py-1 text-[10px] text-zinc-400">
+                  blank? this app may block embedding —{' '}
+                  <button onClick={openExternal} className="link pointer-events-auto">open ↗</button>
+                </div>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function Center({ children }: { children: React.ReactNode }) {
+  return <div className="flex h-full w-full items-center justify-center px-6 text-center text-[12px] text-zinc-500">{children}</div>;
+}

@@ -1,0 +1,144 @@
+// Shared helpers for the experimental Platinum Tabs workspace (app/tabs).
+// Isolated from the dashboard on purpose — this is an experimental surface.
+
+export type Sandbox = {
+  id: string;
+  name?: string;
+  state?: string;
+  region?: string;
+  exposedPorts?: number[];
+  metadata?: { exposures?: Record<string, { public?: boolean; has_token?: boolean; generation?: number }> };
+};
+
+export type Tab =
+  | { key: string; kind: 'terminal'; title: string; session: string }
+  | { key: string; kind: 'browser'; title: string; port: number; url: string | null; error?: string | null };
+
+// ── terminal handle registry ─────────────────────────────────────────────────
+// Terminal tabs register an imperative handle (keyed by their tmux session) so the
+// mobile key-bar can drive the ACTIVE terminal (send keys, paste an image, focus)
+// without prop-drilling refs through the tab layout.
+export type TermHandle = { send: (s: string) => void; pasteImage: (b: Blob) => Promise<void>; focus: () => void };
+const termRegistry = new Map<string, TermHandle>();
+export function registerTerm(key: string, h: TermHandle) { termRegistry.set(key, h); }
+export function unregisterTerm(key: string) { termRegistry.delete(key); }
+export function getTerm(key: string): TermHandle | undefined { return termRegistry.get(key); }
+
+// ── network base ────────────────────────────────────────────────────────────
+// HTTP rides the same-origin Next proxy (/v1 → api origin). WebSockets CANNOT go
+// through that rewrite (it carries HTTP only), so the terminal WS must hit the API
+// origin directly; the `pt.session_token` cookie is Domain=.platinum.dev so it
+// rides cross-subdomain. Mirrors the dashboard TerminalPane logic exactly.
+export function wsBase(): string {
+  if (typeof window === 'undefined') return '';
+  const h = window.location.host;
+  const onPlatinum = h === 'platinum.dev' || h.endsWith('.platinum.dev');
+  if (onPlatinum) return 'wss://api.platinum.dev';
+  return (window.location.protocol === 'https:' ? 'wss://' : 'ws://') + h;
+}
+
+async function req(method: string, path: string, opts: RequestInit = {}): Promise<Response> {
+  return fetch(path, { method, credentials: 'include', ...opts });
+}
+export const api = {
+  async get<T = any>(path: string): Promise<T> {
+    const r = await req('GET', path);
+    if (!r.ok) throw Object.assign(new Error(`GET ${path} ${r.status}`), { status: r.status });
+    return r.json();
+  },
+  async post<T = any>(path: string, body?: unknown): Promise<T> {
+    const r = await req('POST', path, { headers: { 'Content-Type': 'application/json' }, body: body != null ? JSON.stringify(body) : undefined });
+    if (!r.ok) throw Object.assign(new Error(`POST ${path} ${r.status}`), { status: r.status, body: await r.json().catch(() => null) });
+    return r.json();
+  },
+};
+
+// ── box-side state (exec + persistent layout + live tmux sessions) ────────────
+// The BOX is the memory: terminals persist as tmux sessions; the tab layout persists
+// as a JSON file on the rootfs (survives stop/resume + any device). No localStorage.
+export async function exec(sandboxId: string, cmd: string): Promise<{ ok: boolean; stdout: string; exit_code: number }> {
+  const r = await api.post<any>(`/v1/sandboxes/${sandboxId}/exec`, { cmd, timeout_ms: 15000 });
+  const res = r?.result ?? r ?? {};
+  return { ok: !!res.ok, stdout: res.stdout ?? '', exit_code: res.exit_code ?? -1 };
+}
+
+const LAYOUT_PATH = '/root/.pt-tabs.json';
+// Serialized tab (no runtime fields like `key`/`url`): terminal→session, browser→port.
+export type TabDesc = { kind: 'terminal'; session: string; title?: string } | { kind: 'browser'; port: number; title?: string };
+
+export async function loadLayout(sandboxId: string): Promise<TabDesc[] | null> {
+  try {
+    const { stdout } = await exec(sandboxId, `cat ${LAYOUT_PATH} 2>/dev/null || true`);
+    const j = JSON.parse(stdout.trim());
+    return Array.isArray(j) ? j : null;
+  } catch { return null; }
+}
+export async function saveLayout(sandboxId: string, tabs: TabDesc[]): Promise<void> {
+  await fetch(`/v1/sandboxes/${sandboxId}/files?path=${encodeURIComponent(LAYOUT_PATH)}`, {
+    method: 'PUT', credentials: 'include', body: JSON.stringify(tabs),
+  }).catch(() => {});
+}
+export async function listTmux(sandboxId: string): Promise<string[]> {
+  try {
+    const { stdout } = await exec(sandboxId, `tmux ls -F '#{session_name}' 2>/dev/null | grep '^pt-' || true`);
+    return stdout.split('\n').map((s) => s.trim()).filter((s) => s.startsWith('pt-'));
+  } catch { return []; }
+}
+export async function killTmux(sandboxId: string, session: string): Promise<void> {
+  const s = session.replace(/[^A-Za-z0-9_-]/g, '');
+  await exec(sandboxId, `tmux kill-session -t ${s} 2>/dev/null || true`).catch(() => {});
+}
+
+// Upload an image (or any blob) into the sandbox and return its in-VM path, so the
+// terminal can paste the path — the way Claude Code ingests a pasted/attached image.
+export async function uploadPaste(sandboxId: string, blob: Blob, ext: string): Promise<string> {
+  const rand = Math.random().toString(36).slice(2, 8) + Date.now().toString(36);
+  const path = `/tmp/pt-paste-${rand}.${ext}`;
+  const r = await fetch(`/v1/sandboxes/${sandboxId}/files?path=${encodeURIComponent(path)}`, {
+    method: 'PUT', credentials: 'include', body: blob,
+  });
+  if (!r.ok) throw Object.assign(new Error(`upload ${r.status}`), { status: r.status });
+  return path;
+}
+
+// ── xterm loader ─────────────────────────────────────────────────────────────
+// Load xterm + the fit addon from the CDN on demand (the dashboard uses the same
+// approach — sidesteps SSR `self`-at-eval crashes and keeps /tabs a plain client
+// page with no dynamic() wrapper). Cached; resolves once window.Terminal is ready.
+let xtermPromise: Promise<void> | null = null;
+export function loadXterm(): Promise<void> {
+  if (typeof window === 'undefined') return Promise.resolve();
+  if ((window as any).Terminal && (window as any).FitAddon) return Promise.resolve();
+  if (xtermPromise) return xtermPromise;
+  xtermPromise = new Promise<void>((resolve, reject) => {
+    const cssId = 'xterm-css';
+    if (!document.getElementById(cssId)) {
+      const l = document.createElement('link');
+      l.id = cssId; l.rel = 'stylesheet';
+      l.href = 'https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.css';
+      document.head.appendChild(l);
+    }
+    const load = (src: string) => new Promise<void>((res, rej) => {
+      const s = document.createElement('script');
+      s.src = src; s.onload = () => res(); s.onerror = () => rej(new Error('load ' + src));
+      document.head.appendChild(s);
+    });
+    load('https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.js')
+      .then(() => load('https://cdn.jsdelivr.net/npm/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.js'))
+      .then(() => resolve())
+      .catch(reject);
+  });
+  return xtermPromise;
+}
+
+// Platinum-dark xterm theme (matches globals.css: #0a0a0c bg, platinum text).
+export const XTERM_THEME = {
+  background: '#0a0a0c', foreground: '#e8e8ec', cursor: '#e8e8ec', cursorAccent: '#0a0a0c',
+  selectionBackground: '#3f3f46', black: '#18181b', brightBlack: '#52525b',
+  red: '#f87171', green: '#34d399', yellow: '#fbbf24', blue: '#60a5fa',
+  magenta: '#a78bfa', cyan: '#22d3ee', white: '#d4d4d8', brightWhite: '#fafafa',
+};
+
+export const IMG_EXT: Record<string, string> = {
+  'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp', 'image/svg+xml': 'svg',
+};

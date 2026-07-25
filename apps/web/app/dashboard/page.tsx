@@ -2236,6 +2236,10 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
       h('div', { className: 'text-zinc-100 text-[15px] font-medium truncate' }, s.name || s.id),
       h('div', { className: 'flex items-center text-zinc-600 text-[11px] font-mono mt-0.5' },
         h('span', { className: 'truncate' }, s.id), copyBtn(s.id)),
+      // Experimental multi-session workspace: terminals (tmux-persistent) + port previews.
+      h('a', { href: '/tabs?id=' + s.id, target: '_blank', rel: 'noopener',
+        className: 'inline-flex items-center gap-1 mt-2 text-[11px] text-zinc-400 hover:text-zinc-100',
+        title: 'Open a multi-terminal + preview workspace (experimental)' }, 'Open in Tabs ↗'),
     ),
     // Status as a dot + label (info, not a button) with the single Start/Stop
     // action pushed to the right — so the status no longer looks like a button
