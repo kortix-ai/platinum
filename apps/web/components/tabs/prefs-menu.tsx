@@ -75,8 +75,10 @@ export function PrefsMenu({ onClose }: { onClose: () => void }) {
           </div>
         </div>
 
-        <div className="border-t border-[var(--tb-border)] pt-2.5">
-          <a href="/dashboard" className="text-[var(--tb-dim)] hover:text-[var(--tb-fg)]">← Dashboard</a>
+        <div className="flex items-center justify-between border-t border-[var(--tb-border)] pt-2.5">
+          {/* installed PWA has no browser reload — give one here (tmux keeps sessions). */}
+          <button onClick={() => { onClose(); location.reload(); }} className="text-[var(--tb-dim)] hover:text-[var(--tb-fg)]">↻ Reload</button>
+          <a href="/dashboard" className="text-[var(--tb-dim)] hover:text-[var(--tb-fg)]">Dashboard →</a>
         </div>
       </div>
     </>
