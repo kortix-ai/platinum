@@ -23,6 +23,7 @@ on:
       - 'apps/api/src/db/**'
       - 'apps/api/drizzle.config.ts' # drift diffs the schema files listed here
       - 'apps/api/src/auth/schema.ts' # drizzle.config.ts diffs this file too
+      - 'infra/deploy-bundle.sh' # production runner for both migration lanes
       - '.github/workflows/db-migrations.yml'
   push:
     branches: [main]
@@ -32,6 +33,7 @@ on:
       - 'apps/api/src/db/**'
       - 'apps/api/drizzle.config.ts' # drift diffs the schema files listed here
       - 'apps/api/src/auth/schema.ts'
+      - 'infra/deploy-bundle.sh'
       - '.github/workflows/db-migrations.yml'
 
 concurrency:
