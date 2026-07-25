@@ -151,6 +151,10 @@ export function loadXterm(): Promise<void> {
     });
     load('https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.js')
       .then(() => load('https://cdn.jsdelivr.net/npm/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.js'))
+      // WebGL renderer = crisp, pixel-aligned glyphs (block art / box-drawing render
+      // right; the DOM renderer smears them). Best-effort: if the CDN or GL context
+      // fails we still resolve and fall back to the DOM renderer.
+      .then(() => load('https://cdn.jsdelivr.net/npm/xterm-addon-webgl@0.16.0/lib/xterm-addon-webgl.js').catch(() => {}))
       .then(() => resolve())
       .catch(reject);
   });

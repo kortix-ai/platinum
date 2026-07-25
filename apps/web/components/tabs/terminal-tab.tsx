@@ -4,10 +4,16 @@
 // fresh PTY host-side — confirmed). xterm.js over the raw-bytes terminal WS; cookie
 // auth rides the .platinum.dev upgrade. Paste: text → straight to the PTY; image →
 // upload via the files API, then paste the in-VM path (how Claude Code takes images).
-// Backend PTY is fixed 80×24 today (resize needs a guest-agent change — noted).
+//
+// SIZING (why TUIs like Claude Code render correctly): the guest PTY is created 80×24,
+// but we resize it to xterm's real fitted grid FROM THE GUEST SIDE — `stty` sets the
+// login shell's winsize on connect, and inside tmux we pin `window-size manual` +
+// `resize-window` so the window tracks the browser exactly. On live resize we push a
+// new size over the side-channel exec API (keeps the raw WS stream clean). No
+// host-agent / invm-agent change needed — the app sees the true window size + SIGWINCH.
 
 import React, { useEffect, useRef, useState } from 'react';
-import { wsBase, loadXterm, uploadPaste, IMG_EXT, registerTerm, unregisterTerm } from './lib';
+import { wsBase, loadXterm, uploadPaste, exec, IMG_EXT, registerTerm, unregisterTerm } from './lib';
 import { getPrefs, usePrefs, XTERM_THEMES } from './prefs';
 
 // Each terminal tab owns a stable tmux session name (pt-<key>). On connect we
@@ -27,9 +33,31 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
   const [note, setNote] = useState<string | null>(null);
   const reconnectRef = useRef<{ tries: number; timer: any }>({ tries: 0, timer: null });
   const disposedRef = useRef(false);
+  const sessRef = useRef<string>('');           // sanitized tmux session name
+  const sizeRef = useRef<{ cols: number; rows: number }>({ cols: 0, rows: 0 });
+  const resizeTimer = useRef<any>(null);
 
   // ── write helpers ──────────────────────────────────────────────────────────
   const send = (data: string) => { const ws = wsRef.current; if (ws && ws.readyState === WebSocket.OPEN) ws.send(data); };
+
+  // Fit xterm to the pane, then push that grid to the guest PTY. On the first call
+  // (after connect) the login shell is still there → `stty`. Once tmux owns the tty
+  // we can't `stty` it (input goes to the pane), so we resize the tmux window via a
+  // separate exec — which reaches the same tmux server over its socket.
+  const applySize = (viaStty: boolean) => {
+    const term = termRef.current, s = sessRef.current;
+    if (!term) return;
+    try { fitRef.current?.fit(); } catch {}
+    const cols = Math.max(2, term.cols | 0), rows = Math.max(2, term.rows | 0);
+    if (cols === sizeRef.current.cols && rows === sizeRef.current.rows) return;
+    sizeRef.current = { cols, rows };
+    if (viaStty) send(`stty cols ${cols} rows ${rows} 2>/dev/null\n`);
+    else if (s) exec(sandboxId, `tmux resize-window -t ${s} -x ${cols} -y ${rows} 2>/dev/null; true`).catch(() => {});
+  };
+  const scheduleResize = () => {
+    if (resizeTimer.current) clearTimeout(resizeTimer.current);
+    resizeTimer.current = setTimeout(() => { resizeTimer.current = null; applySize(false); }, 180);
+  };
 
   const connect = () => {
     if (disposedRef.current) return;
@@ -41,13 +69,35 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
     wsRef.current = ws;
     ws.onopen = () => {
       reconnectRef.current.tries = 0; setStatus('open'); setNote(null);
-      // Attach-or-create the persistent tmux session so the shell survives WS close.
-      // `-A` = attach if it exists, else create; status bar off for max TUI space.
-      // If tmux is missing, the `||` keeps us in the plain login shell.
+      // size to the real pane BEFORE launching anything, so the shell (and tmux, and
+      // whatever runs in it) is born at the browser's dimensions — no 80×24 default.
+      try { fitRef.current?.fit(); } catch {}
+      const term = termRef.current;
+      const cols = Math.max(2, (term?.cols | 0) || 80), rows = Math.max(2, (term?.rows | 0) || 24);
+      sizeRef.current = { cols, rows };
       const s = session.replace(/[^A-Za-z0-9_-]/g, '');
-      // attach-or-create + hide tmux's status bar in the SAME invocation (a separate
-      // `tmux set` before any server exists doesn't stick → the green bar showed).
-      ws.send(`command -v tmux >/dev/null 2>&1 && exec tmux new-session -A -s ${s} \\; set -g status off\n`);
+      sessRef.current = s;
+      // stty sizes the login shell's PTY; then attach-or-create the persistent tmux
+      // session with the status bar off and the window pinned to our grid. `-A` =
+      // attach if it exists (reconnect / cross-device) else create. If tmux is
+      // missing the `if` falls through and we stay in the correctly-sized login shell.
+      ws.send(
+        `stty cols ${cols} rows ${rows} 2>/dev/null; ` +
+        `if command -v tmux >/dev/null 2>&1; then ` +
+        `exec tmux new-session -A -s ${s} \\; set -g status off \\; set -g window-size manual \\; resize-window -x ${cols} -y ${rows}; ` +
+        `fi\n`
+      );
+      // Belt-and-suspenders: once tmux is up, FORCE the window to our grid via the
+      // side-channel exec. Proven on-box that the in-chain resize doesn't always stick
+      // (tmux 3.3a detached), but a standalone resize-window always does — and with
+      // `window-size manual` the window size is decoupled from the client, so this is
+      // authoritative even if stty didn't take. Runs once; live resizes take over after.
+      setTimeout(() => {
+        const t = termRef.current, sn = sessRef.current;
+        if (disposedRef.current || !t || !sn) return;
+        const c = Math.max(2, (t.cols | 0) || 80), r = Math.max(2, (t.rows | 0) || 24);
+        exec(sandboxId, `tmux resize-window -t ${sn} -x ${c} -y ${r} 2>/dev/null; true`).catch(() => {});
+      }, 500);
       termRef.current?.focus();
     };
     ws.onmessage = (e: MessageEvent) => {
@@ -77,14 +127,23 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       const W = window as any;
       const pr = getPrefs();
       const term = new W.Terminal({
-        fontFamily: 'JetBrains Mono, ui-monospace, monospace', fontSize: pr.fontSize, lineHeight: 1.1,
-        theme: XTERM_THEMES[pr.theme], cursorBlink: true, scrollback: 8000, allowProposedApi: true,
-        // The guest PTY is fixed 80×24; fitting the visible grid keeps the pane full
-        // (matches the dashboard terminal). Real resize is a guest-agent follow-up.
+        fontFamily: 'JetBrains Mono, ui-monospace, monospace', fontSize: pr.fontSize,
+        // 1.0 = glyph cells tile with no vertical gap, so Claude Code's block-art logo
+        // and box-drawing borders join cleanly (1.1 left seams between rows).
+        lineHeight: 1.0,
+        theme: XTERM_THEMES[pr.theme], cursorBlink: true, scrollback: 10000, allowProposedApi: true,
       });
       const fit = new W.FitAddon.FitAddon();
       term.loadAddon(fit);
       term.open(hostRef.current);
+      // crisp GPU renderer where available; harmless no-op otherwise
+      try {
+        if (W.WebglAddon) {
+          const gl = new W.WebglAddon.WebglAddon();
+          gl.onContextLoss?.(() => { try { gl.dispose(); } catch {} });
+          term.loadAddon(gl);
+        }
+      } catch {}
       try { fit.fit(); } catch {}
       termRef.current = term; fitRef.current = fit;
 
@@ -92,7 +151,7 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       // images; xterm's own paste still works for plain text as a fallback.)
       term.onData((d: string) => send(d));
 
-      ro = new ResizeObserver(() => { try { fitRef.current?.fit(); } catch {} });
+      ro = new ResizeObserver(() => scheduleResize());
       ro.observe(hostRef.current);
 
       connect();
@@ -100,6 +159,7 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
     return () => {
       disposedRef.current = true;
       const r = reconnectRef.current; if (r.timer) { clearTimeout(r.timer); r.timer = null; }
+      if (resizeTimer.current) { clearTimeout(resizeTimer.current); resizeTimer.current = null; }
       try { ro?.disconnect(); } catch {}
       try { wsRef.current?.close(); } catch {}
       try { termRef.current?.dispose(); } catch {}
@@ -108,17 +168,20 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sandboxId]);
 
-  // refit + refocus when this tab becomes active (it was display:none while hidden)
+  // refit + resize + refocus when this tab becomes active (it was display:none while
+  // hidden, so xterm couldn't measure — remeasure now and push the size to the box).
   useEffect(() => {
-    if (active) { setTimeout(() => { try { fitRef.current?.fit(); } catch {}; termRef.current?.focus(); }, 30); }
+    if (active) setTimeout(() => { applySize(false); termRef.current?.focus(); }, 40);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active]);
 
-  // apply font-size / theme prefs live to the running terminal
+  // apply font-size / theme prefs live, then re-fit (font change → new grid → resize)
   useEffect(() => {
     const t = termRef.current; if (!t) return;
     t.options.fontSize = prefs.fontSize;
     t.options.theme = XTERM_THEMES[prefs.theme];
-    setTimeout(() => { try { fitRef.current?.fit(); } catch {} }, 20);
+    setTimeout(() => applySize(false), 20);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [prefs]);
 
   // ── paste (text + image) ─────────────────────────────────────────────────────

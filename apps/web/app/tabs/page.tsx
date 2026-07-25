@@ -106,12 +106,18 @@ export default function TabsPage() {
   const pickTerminal = (key: string) => convert(key, { key, kind: 'terminal', title: 'terminal', session: 'pt-' + uid() });
   const pickReattach = (key: string, s: string) => { convert(key, { key, kind: 'terminal', title: 'terminal', session: s }); setDetached((d) => d.filter((x) => x !== s)); };
   const pickBrowser = (key: string, port: number) => convert(key, { key, kind: 'browser', title: `:${port}`, port, url: null });
-  const closeTab = (key: string) => setTabs((ts) => {
-    const i = ts.findIndex((t) => t.key === key); const gone = ts[i]; const next = ts.filter((t) => t.key !== key);
-    if (gone?.kind === 'terminal') setDetached((d) => (d.includes(gone.session) ? d : [...d, gone.session]));
+  // ✕ = close this tab FOR GOOD. Only this path kills the tmux session; closing the
+  // browser / refreshing does NOT (the session stays detached and restores from the
+  // saved layout — same tabs on web + mobile). Kill AFTER the terminal unmounts, else
+  // its WS reconnects and `tmux new-session -A` immediately resurrects the session.
+  const closeTab = (key: string) => {
+    const i = tabs.findIndex((t) => t.key === key);
+    const gone = tabs[i];
+    const next = tabs.filter((t) => t.key !== key);
+    setTabs(next);
     if (activeKey === key) setActiveKey(next[Math.max(0, i - 1)]?.key ?? next[0]?.key ?? null);
-    return next;
-  });
+    if (gone?.kind === 'terminal' && id) { const s = gone.session; setTimeout(() => { killTmux(id, s); }, 300); }
+  };
   const killSession = async (s: string) => { if (id) await killTmux(id, s); setDetached((d) => d.filter((x) => x !== s)); };
   const startSandbox = async () => { if (id) try { await api.post(`/v1/sandboxes/${id}/start`); } catch {} };
 
