@@ -11,9 +11,9 @@ import { useEffect, useState } from 'react';
 export type ThemeName = 'platinum' | 'light';
 export type SchemeName =
   | 'platinum' | 'dracula' | 'tokyonight' | 'nord' | 'gruvbox' | 'onedark' | 'solarized' | 'solarizedlight';
-export type Prefs = { fontSize: number; theme: ThemeName; termScheme: SchemeName };
+export type Prefs = { fontSize: number; theme: ThemeName; termScheme: SchemeName; enhancedShell: boolean };
 
-const DEFAULT: Prefs = { fontSize: 13, theme: 'platinum', termScheme: 'platinum' };
+const DEFAULT: Prefs = { fontSize: 13, theme: 'platinum', termScheme: 'platinum', enhancedShell: false };
 const KEY = 'pt.tabs.prefs';
 export const FONT_MIN = 10, FONT_MAX = 20;
 

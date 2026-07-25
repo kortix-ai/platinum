@@ -13,7 +13,7 @@
 // host-agent / invm-agent change needed — the app sees the true window size + SIGWINCH.
 
 import React, { useEffect, useRef, useState } from 'react';
-import { wsBase, loadXterm, uploadPaste, exec, IMG_EXT, registerTerm, unregisterTerm } from './lib';
+import { wsBase, loadXterm, uploadPaste, exec, ensureEnhancedShell, IMG_EXT, registerTerm, unregisterTerm } from './lib';
 import { getPrefs, usePrefs, XTERM_SCHEMES } from './prefs';
 
 // Each terminal tab owns a stable tmux session name (pt-<key>). On connect we
@@ -52,6 +52,7 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
   const reconnectRef = useRef<{ tries: number; timer: any }>({ tries: 0, timer: null });
   const disposedRef = useRef(false);
   const sessRef = useRef<string>('');           // sanitized tmux session name
+  const enhancedRef = useRef(false);            // launch ble.sh bash (enhanced shell ready)
   const sizeRef = useRef<{ cols: number; rows: number }>({ cols: 0, rows: 0 });
   const resizeTimer = useRef<any>(null);
   // Keep the pane covered by a clean loader until tmux takes the terminal into its
@@ -122,12 +123,15 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       // session with the status bar off and the window pinned to our grid. `-A` =
       // attach if it exists (reconnect / cross-device) else create. If tmux is
       // missing the `if` falls through and we stay in the correctly-sized login shell.
+      // enhanced shell: launch bash with the ble.sh rcfile as the session program (new
+      // sessions only; a reattach keeps whatever shell it already has).
+      const shell = enhancedRef.current ? ' bash --rcfile ~/.pt-shell/blerc' : '';
       ws.send(
         // TERM=xterm-256color: matches xterm.js (correct 256-colour + capabilities for
         // Claude Code) AND makes tmux emit its alt-screen enter (our reveal signal).
         `export TERM=xterm-256color; stty cols ${cols} rows ${rows} 2>/dev/null; ` +
         `if command -v tmux >/dev/null 2>&1; then ` +
-        `exec tmux new-session -A -s ${s} \\; set -g status off \\; set -g window-size manual \\; resize-window -x ${cols} -y ${rows}; ` +
+        `exec tmux new-session -A -s ${s}${shell} \\; set -g status off \\; set -g window-size manual \\; resize-window -x ${cols} -y ${rows}; ` +
         `fi\n`
       );
       // Belt-and-suspenders: once tmux is up, FORCE the window to our grid via the
@@ -225,7 +229,17 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       // isn't spewing reports — also restores native wheel scroll.
       window.addEventListener('focus', onFocusReset);
 
-      connect();
+      // enhanced shell: provision ble.sh (idempotent) BEFORE connecting so the launch
+      // can use it. Best-effort — falls back to plain bash if not ready / unsupported.
+      const boot = async () => {
+        if (getPrefs().enhancedShell) {
+          setNote('enabling enhanced shell…');
+          try { enhancedRef.current = await ensureEnhancedShell(sandboxId); } catch { enhancedRef.current = false; }
+          if (!disposedRef.current) setNote(enhancedRef.current ? null : 'enhanced shell installing — reconnect shortly');
+        }
+        if (!disposedRef.current) connect();
+      };
+      boot();
     });
     return () => {
       disposedRef.current = true;

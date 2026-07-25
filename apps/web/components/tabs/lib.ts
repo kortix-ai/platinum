@@ -63,6 +63,55 @@ export async function exec(sandboxId: string, cmd: string): Promise<{ ok: boolea
   return { ok: !!res.ok, stdout: res.stdout ?? '', exit_code: res.exit_code ?? -1 };
 }
 
+// ── enhanced shell (ble.sh) ───────────────────────────────────────────────────
+// Syntax highlighting + fish-style autosuggestions IN bash, via ble.sh (Bash Line
+// Editor) — it has to run inside the sandbox; the browser only renders the ANSI colours
+// the shell emits. Themed with ANSI colour NAMES (cyan/green/…), so the highlighting
+// automatically follows whatever terminal colour scheme is selected. Opt-in.
+const PT_BLERC = [
+  '# platinum enhanced shell — ble.sh, ANSI-themed so it follows the terminal scheme',
+  '[ -f ~/.bashrc ] && . ~/.bashrc',
+  // the guest PTY env can lack $USER; ble.sh warns loudly about it on start — set it.
+  'export USER="${USER:-$(id -un 2>/dev/null || echo root)}"',
+  'if [ -r ~/.pt-shell/ble.sh/ble.sh ]; then',
+  '  source ~/.pt-shell/ble.sh/ble.sh --attach=none 2>/dev/null',
+  '  if [[ ${BLE_VERSION-} ]]; then',
+  '    { ble-face -s auto_complete fg=8',
+  '      ble-face -s syntax_error fg=red',
+  '      ble-face -s command_builtin fg=cyan',
+  '      ble-face -s command_function fg=cyan',
+  '      ble-face -s command_alias fg=cyan',
+  '      ble-face -s syntax_command fg=cyan',
+  '      ble-face -s syntax_quoted fg=green',
+  '      ble-face -s syntax_quotation fg=green',
+  '      ble-face -s syntax_escape fg=magenta',
+  '      ble-face -s syntax_varname fg=yellow',
+  '      ble-face -s syntax_expr fg=yellow',
+  '      ble-face -s command_option fg=8',
+  '      ble-face -s filename_directory fg=blue',
+  '      ble-face -s filename_executable fg=green',
+  '      ble-face -s region bg=8',
+  '    } 2>/dev/null',
+  '    ble-attach',
+  '  fi',
+  'fi',
+  '',
+].join('\n');
+
+// Ensure the enhanced shell is set up. Writes the rc always (fast, idempotent). If
+// ble.sh isn't installed yet, fires the install in the BACKGROUND (curl + xz can exceed
+// the exec window) so it's ready next connect, and returns false → this session uses
+// plain bash. Returns true when ble.sh is present and the terminal can launch it.
+export async function ensureEnhancedShell(sandboxId: string): Promise<boolean> {
+  const b64 = typeof btoa !== 'undefined' ? btoa(PT_BLERC) : Buffer.from(PT_BLERC).toString('base64');
+  await exec(sandboxId, `mkdir -p ~/.pt-shell && echo ${b64} | base64 -d > ~/.pt-shell/blerc`).catch(() => {});
+  const { stdout } = await exec(sandboxId, 'test -r ~/.pt-shell/ble.sh/ble.sh && echo yes || echo no').catch(() => ({ stdout: '' } as any));
+  if (stdout.includes('yes')) return true;
+  const install = "nohup bash -lc 'mkdir -p ~/.pt-shell; command -v xz >/dev/null 2>&1 || { apt-get install -y xz-utils >/dev/null 2>&1 || { apt-get update >/dev/null 2>&1; apt-get install -y xz-utils >/dev/null 2>&1; }; }; cd ~/.pt-shell && curl -fsSL https://github.com/akinomyoga/ble.sh/releases/download/nightly/ble-nightly.tar.xz -o ble.tar.xz && tar xJf ble.tar.xz && rm -rf ble.sh && mv ble-nightly ble.sh && rm -f ble.tar.xz' >/dev/null 2>&1 &";
+  exec(sandboxId, install).catch(() => {});
+  return false;
+}
+
 const LAYOUT_PATH = '/root/.pt-tabs.json';
 // Serialized tab (no runtime fields like `key`/`url`): terminal→session, browser→port.
 export type TabDesc = { kind: 'terminal'; session: string; title?: string } | { kind: 'browser'; port: number; title?: string };
