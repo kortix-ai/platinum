@@ -45,7 +45,9 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       // `-A` = attach if it exists, else create; status bar off for max TUI space.
       // If tmux is missing, the `||` keeps us in the plain login shell.
       const s = session.replace(/[^A-Za-z0-9_-]/g, '');
-      ws.send(`command -v tmux >/dev/null 2>&1 && { tmux set -g status off 2>/dev/null; exec tmux new-session -A -s ${s}; }\n`);
+      // attach-or-create + hide tmux's status bar in the SAME invocation (a separate
+      // `tmux set` before any server exists doesn't stick → the green bar showed).
+      ws.send(`command -v tmux >/dev/null 2>&1 && exec tmux new-session -A -s ${s} \\; set -g status off\n`);
       termRef.current?.focus();
     };
     ws.onmessage = (e: MessageEvent) => {
@@ -165,7 +167,7 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
     <div className="relative h-full w-full" style={{ backgroundColor: XTERM_THEMES[prefs.theme].background }} onPaste={onPaste}>
       <div ref={hostRef} className="h-full w-full px-2 pt-2" />
       {(status !== 'open' || note) && (
-        <div className="pointer-events-none absolute right-2 top-2 z-10 flex items-center gap-1.5 border border-zinc-800 bg-black/80 px-2 py-1 text-[10px] uppercase tracking-wider text-zinc-400">
+        <div className="pointer-events-none absolute right-2 top-2 z-10 flex items-center gap-1.5 border border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] px-2 py-1 text-[10px] uppercase tracking-wider text-[var(--tb-dim,#a1a1aa)]">
           <span className={'inline-block h-1.5 w-1.5 ' + (status === 'open' ? 'bg-emerald-400' : status === 'connecting' ? 'bg-amber-400' : 'bg-red-400')} />
           {note || (status === 'connecting' ? 'connecting…' : 'disconnected')}
         </div>

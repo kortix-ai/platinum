@@ -18,6 +18,7 @@ import { NewTabPane } from '@/components/tabs/new-tab-pane';
 import { TabSwitcher } from '@/components/tabs/tab-switcher';
 import { MobileKeybar } from '@/components/tabs/mobile-keybar';
 import { PrefsMenu } from '@/components/tabs/prefs-menu';
+import { usePrefs, THEME_VARS } from '@/components/tabs/prefs';
 
 const uid = () => Math.random().toString(36).slice(2, 8) + Date.now().toString(36).slice(-3);
 type Auth = 'probing' | 'ok' | 'unauth' | 'denied' | 'notfound' | 'error';
@@ -26,6 +27,7 @@ const stateDot = (s?: string) => 'inline-block h-1.5 w-1.5 shrink-0 rounded-full
 
 export default function TabsPage() {
   const isMobile = useIsMobile();
+  const prefs = usePrefs();
   const [id, setId] = useState<string | null>(null);
   const [auth, setAuth] = useState<Auth>('probing');
   const [sbx, setSbx] = useState<Sandbox | null>(null);
@@ -118,38 +120,38 @@ export default function TabsPage() {
   const context = (
     <>
       <div className="relative flex items-stretch">
-        <button onClick={() => setPrefsOpen((v) => !v)} className="flex items-center px-3 text-[16px] leading-none text-zinc-500 hover:text-zinc-200" title="Menu & preferences">⋯</button>
+        <button onClick={() => setPrefsOpen((v) => !v)} className="flex items-center px-3 text-[16px] leading-none text-[var(--tb-mut,#6b6b72)] hover:text-[var(--tb-fg,#e4e4e7)]" title="Menu & preferences">⋯</button>
         {prefsOpen && <PrefsMenu onClose={() => setPrefsOpen(false)} />}
       </div>
-      <div className="flex min-w-0 items-center gap-1.5 border-l border-r border-zinc-900 px-3">
+      <div className="flex min-w-0 items-center gap-1.5 border-l border-r border-[var(--tb-border,#212126)] px-3">
         <span className={stateDot(sbx?.state)} />
-        <span className="truncate text-[11px] text-zinc-300">{sbx?.name || sbx?.id}</span>
+        <span className="truncate text-[11px] text-[var(--tb-fg,#e4e4e7)]" title={sbx?.id}>{sbx?.name || 'sandbox'}</span>
         {sbx?.state === 'stopped' && <button onClick={startSandbox} className="shrink-0 text-[10px] uppercase tracking-wider text-emerald-400/80 hover:text-emerald-300">start</button>}
       </div>
     </>
   );
 
   return (
-    <div className="flex h-[100dvh] w-full flex-col overflow-hidden bg-[#0a0a0c] text-zinc-200">
+    <div className="flex h-[100dvh] w-full flex-col overflow-hidden" style={{ ...(THEME_VARS[prefs.theme] as React.CSSProperties), background: 'var(--tb-bg)', color: 'var(--tb-fg)' }}>
       {/* ── single header bar (context + desktop tab strip) ── */}
-      <header className="flex h-9 shrink-0 items-stretch border-b border-zinc-900 bg-black/40">
+      <header className="flex h-9 shrink-0 items-stretch border-b border-[var(--tb-border)] bg-[var(--tb-panel)]">
         {context}
         {!isMobile ? (
           <>
             <div className="tabs-scroll flex flex-1 items-stretch">
               {tabs.map((t) => (
                 <div key={t.key}
-                  className={'group flex items-center gap-1.5 border-r border-zinc-900 pl-3 pr-1.5 text-[11px] ' + (t.key === activeKey ? 'bg-zinc-900/70 text-zinc-100' : 'text-zinc-500 hover:text-zinc-300')}
+                  className={'group flex items-center gap-1.5 border-r border-[var(--tb-border,#212126)] pl-3 pr-1.5 text-[11px] ' + (t.key === activeKey ? 'bg-[var(--tb-hover,#ffffff14)] text-[var(--tb-fg,#e4e4e7)]' : 'text-[var(--tb-mut,#6b6b72)] hover:text-[var(--tb-fg,#e4e4e7)]')}
                   style={t.key === activeKey ? { boxShadow: 'inset 0 -1px 0 currentColor' } : undefined}>
                   <button className="flex items-center gap-1.5 py-1" onClick={() => setActiveKey(t.key)}>
-                    <span className="text-zinc-600">{t.kind === 'browser' ? '◻' : t.kind === 'new' ? '＋' : '▸_'}</span>
+                    <span className="text-[var(--tb-mut,#6b6b72)]">{t.kind === 'browser' ? '◻' : t.kind === 'new' ? '＋' : '▸_'}</span>
                     <span className="max-w-[9rem] truncate">{t.title}</span>
                   </button>
                   <button className="icon-btn opacity-0 group-hover:opacity-100" title="close" onClick={() => closeTab(t.key)}>✕</button>
                 </div>
               ))}
             </div>
-            <button className="flex items-center px-3 text-zinc-500 hover:text-zinc-100" title="new tab" onClick={addTab}>＋</button>
+            <button className="flex items-center px-3 text-[var(--tb-mut,#6b6b72)] hover:text-[var(--tb-fg,#e4e4e7)]" title="new tab" onClick={addTab}>＋</button>
           </>
         ) : <div className="flex-1" />}
       </header>
@@ -173,12 +175,12 @@ export default function TabsPage() {
       {isMobile && (
         <>
           {active?.kind === 'terminal' && <MobileKeybar activeSession={active.session} />}
-          <div className="flex h-11 shrink-0 items-center gap-2 border-t border-zinc-900 bg-black/70 px-2" style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}>
-            <button onClick={() => setSwitcher(true)} className="flex h-8 items-center gap-1 border border-zinc-800 px-2.5 text-[12px] text-zinc-300">
+          <div className="flex h-11 shrink-0 items-center gap-2 border-t border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] px-2" style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}>
+            <button onClick={() => setSwitcher(true)} className="flex h-8 items-center gap-1 border border-[var(--tb-border,#212126)] px-2.5 text-[12px] text-[var(--tb-fg,#e4e4e7)]">
               ⧉ <span className="tabular-nums">{tabs.length}</span>
             </button>
-            <div className="flex-1 truncate text-center text-[12px] text-zinc-400">{active?.title ?? ''}</div>
-            <button onClick={addTab} className="flex h-8 items-center border border-zinc-800 px-3 text-[15px] leading-none text-zinc-300" title="new tab">＋</button>
+            <div className="flex-1 truncate text-center text-[12px] text-[var(--tb-dim,#a1a1aa)]">{active?.title ?? ''}</div>
+            <button onClick={addTab} className="flex h-8 items-center border border-[var(--tb-border,#212126)] px-3 text-[15px] leading-none text-[var(--tb-fg,#e4e4e7)]" title="new tab">＋</button>
           </div>
         </>
       )}
@@ -201,7 +203,7 @@ function Gate({ auth }: { auth: Auth }) {
               <span key={i} className="h-2.5 w-2.5 animate-pulse bg-zinc-400" style={{ animationDelay: `${i * 160}ms`, animationDuration: '1s' }} />
             ))}
           </div>
-          <div className="text-[10px] uppercase tracking-[0.3em] text-zinc-600">Platinum Tabs</div>
+          <div className="text-[10px] uppercase tracking-[0.3em] text-[var(--tb-mut,#6b6b72)]">Platinum Tabs</div>
         </div>
       </div>
     );
@@ -214,8 +216,8 @@ function Gate({ auth }: { auth: Auth }) {
   return (
     <div className="grid-bg flex h-[100dvh] w-full items-center justify-center bg-[#0a0a0c] text-center">
       <div className="frame max-w-sm px-6 py-8">
-        <div className="mb-1 text-[11px] uppercase tracking-[0.2em] text-zinc-600">Platinum Tabs</div>
-        <div className="text-[13px] text-zinc-300">{msg[auth]}</div>
+        <div className="mb-1 text-[11px] uppercase tracking-[0.2em] text-[var(--tb-mut,#6b6b72)]">Platinum Tabs</div>
+        <div className="text-[13px] text-[var(--tb-fg,#e4e4e7)]">{msg[auth]}</div>
         <a href="/dashboard" className="link mt-4 inline-block text-[12px]">← Dashboard</a>
       </div>
     </div>

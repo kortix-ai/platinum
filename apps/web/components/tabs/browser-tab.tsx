@@ -34,10 +34,10 @@ export function BrowserTab({ sandboxId, port, running, active }: Props) {
   const reload = () => { setLoaded(false); setNonce((n) => n + 1); };
 
   return (
-    <div className="flex h-full w-full flex-col bg-[#0a0a0c]">
+    <div className="flex h-full w-full flex-col bg-[var(--tb-bg,#0a0a0c)]">
       {/* toolbar */}
-      <div className="flex h-8 shrink-0 items-center gap-2 border-b border-zinc-900 bg-black/40 px-2">
-        <span className="text-[11px] font-mono text-zinc-400">localhost:{port}</span>
+      <div className="flex h-8 shrink-0 items-center gap-2 border-b border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] px-2">
+        <span className="text-[11px] font-mono text-[var(--tb-dim,#a1a1aa)]">localhost:{port}</span>
         <div className="flex-1" />
         <button onClick={reload} title="reload" className="icon-btn">↻</button>
         <button onClick={openExternal} title="open in new tab" disabled={!url} className="icon-btn">↗</button>
@@ -45,7 +45,7 @@ export function BrowserTab({ sandboxId, port, running, active }: Props) {
       {/* body */}
       <div className="relative min-h-0 flex-1">
         {err === 'stopped' && (
-          <Center>sandbox isn’t running — start it to preview <span className="font-mono text-zinc-300">:{port}</span></Center>
+          <Center>sandbox isn’t running — start it to preview <span className="font-mono text-[var(--tb-fg,#e4e4e7)]">:{port}</span></Center>
         )}
         {err === 'expose-failed' && <Center>couldn’t expose port {port}</Center>}
         {!err && !url && <Center>exposing :{port}…</Center>}
@@ -64,7 +64,7 @@ export function BrowserTab({ sandboxId, port, running, active }: Props) {
             {/* hint overlay if the framed app refuses embedding (blank iframe) */}
             {!loaded && (
               <div className="pointer-events-none absolute inset-x-0 bottom-2 flex justify-center">
-                <div className="pointer-events-auto border border-zinc-800 bg-black/85 px-2.5 py-1 text-[10px] text-zinc-400">
+                <div className="pointer-events-auto border border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] px-2.5 py-1 text-[10px] text-[var(--tb-dim,#a1a1aa)]">
                   blank? this app may block embedding —{' '}
                   <button onClick={openExternal} className="link pointer-events-auto">open ↗</button>
                 </div>
@@ -78,5 +78,5 @@ export function BrowserTab({ sandboxId, port, running, active }: Props) {
 }
 
 function Center({ children }: { children: React.ReactNode }) {
-  return <div className="flex h-full w-full items-center justify-center px-6 text-center text-[12px] text-zinc-500">{children}</div>;
+  return <div className="flex h-full w-full items-center justify-center px-6 text-center text-[12px] text-[var(--tb-mut,#6b6b72)]">{children}</div>;
 }

@@ -5,7 +5,7 @@
 
 import { useEffect, useState } from 'react';
 
-export type ThemeName = 'platinum' | 'green' | 'amber' | 'light';
+export type ThemeName = 'platinum' | 'light';
 export type Prefs = { fontSize: number; theme: ThemeName };
 
 const DEFAULT: Prefs = { fontSize: 13, theme: 'platinum' };
@@ -34,14 +34,18 @@ export function usePrefs(): Prefs {
   return p;
 }
 
-// xterm themes. Sharp, monochrome-leaning; ANSI kept legible across all.
+// xterm themes — Platinum (dark, default) and Light. Sharp, monochrome-leaning.
 export const XTERM_THEMES: Record<ThemeName, any> = {
   platinum: { background: '#0a0a0c', foreground: '#e8e8ec', cursor: '#e8e8ec', cursorAccent: '#0a0a0c', selectionBackground: '#3f3f46', black: '#18181b', brightBlack: '#52525b', red: '#f87171', green: '#34d399', yellow: '#fbbf24', blue: '#60a5fa', magenta: '#a78bfa', cyan: '#22d3ee', white: '#d4d4d8', brightWhite: '#fafafa' },
-  green:    { background: '#050705', foreground: '#4ade80', cursor: '#4ade80', cursorAccent: '#050705', selectionBackground: '#14532d', red: '#f87171', green: '#4ade80', yellow: '#a3e635', blue: '#60a5fa', magenta: '#a78bfa', cyan: '#2dd4bf', white: '#bbf7d0', brightWhite: '#dcfce7' },
-  amber:    { background: '#0a0700', foreground: '#fbbf24', cursor: '#fbbf24', cursorAccent: '#0a0700', selectionBackground: '#78350f', red: '#f87171', green: '#a3e635', yellow: '#fbbf24', blue: '#60a5fa', magenta: '#f0abfc', cyan: '#22d3ee', white: '#fde68a', brightWhite: '#fef3c7' },
-  light:    { background: '#f7f7f8', foreground: '#18181b', cursor: '#18181b', cursorAccent: '#f7f7f8', selectionBackground: '#d4d4d8', black: '#18181b', brightBlack: '#52525b', red: '#dc2626', green: '#16a34a', yellow: '#b45309', blue: '#2563eb', magenta: '#7c3aed', cyan: '#0891b2', white: '#3f3f46', brightWhite: '#18181b' },
+  light:    { background: '#ffffff', foreground: '#18181b', cursor: '#18181b', cursorAccent: '#ffffff', selectionBackground: '#d4d4d8', black: '#18181b', brightBlack: '#52525b', red: '#dc2626', green: '#16a34a', yellow: '#b45309', blue: '#2563eb', magenta: '#7c3aed', cyan: '#0891b2', white: '#3f3f46', brightWhite: '#18181b' },
 };
 
-export const THEME_LABELS: Record<ThemeName, string> = { platinum: 'Platinum', green: 'Green', amber: 'Amber', light: 'Light' };
-export const THEME_SWATCH: Record<ThemeName, string> = { platinum: '#e8e8ec', green: '#4ade80', amber: '#fbbf24', light: '#f7f7f8' };
-export const THEMES: ThemeName[] = ['platinum', 'green', 'amber', 'light'];
+export const THEME_LABELS: Record<ThemeName, string> = { platinum: 'Platinum', light: 'Light' };
+export const THEMES: ThemeName[] = ['platinum', 'light'];
+
+// The WHOLE workspace (chrome + terminal) reads these vars off the root, so the theme
+// changes everything — not just the terminal.
+export const THEME_VARS: Record<ThemeName, Record<string, string>> = {
+  platinum: { '--tb-bg': '#0a0a0c', '--tb-panel': '#101013', '--tb-border': '#212126', '--tb-fg': '#e4e4e7', '--tb-dim': '#a1a1aa', '--tb-mut': '#6b6b72', '--tb-hover': 'rgba(255,255,255,0.06)', 'colorScheme': 'dark' },
+  light:    { '--tb-bg': '#f6f6f7', '--tb-panel': '#ffffff', '--tb-border': '#e4e4e7', '--tb-fg': '#18181b', '--tb-dim': '#52525b', '--tb-mut': '#8a8a92', '--tb-hover': 'rgba(0,0,0,0.05)', 'colorScheme': 'light' },
+};
