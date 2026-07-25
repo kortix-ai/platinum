@@ -237,11 +237,10 @@ export default function TabsPage() {
 
   return (
     <div className="flex h-[100dvh] w-full flex-col overflow-hidden" style={{ ...(THEME_VARS[prefs.theme] as React.CSSProperties), background: 'var(--tb-bg)', color: 'var(--tb-fg)', height: vvh ? `${vvh}px` : undefined }}>
-      {/* top safe area (iOS status bar under the black-translucent PWA) — fill with the
-          header colour so the status-bar icons sit on the header, not over the tabs. */}
-      <div className="shrink-0 bg-[var(--tb-panel)]" style={{ height: 'env(safe-area-inset-top)' }} />
-      {/* ── single header bar (context + desktop tab strip) ── */}
-      <header className="flex h-9 shrink-0 items-stretch border-b border-[var(--tb-border)] bg-[var(--tb-panel)]">
+      {/* header bar — pad the top by the iOS safe area (PWA status bar) so the status-bar
+          icons sit on the header colour, never over the tabs. One element, no seam. */}
+      <header className="shrink-0 border-b border-[var(--tb-border)] bg-[var(--tb-panel)]" style={{ paddingTop: 'env(safe-area-inset-top)' }}>
+        <div className="flex h-9 items-stretch">
         {context}
         {!isMobile ? (
           <>
@@ -261,6 +260,7 @@ export default function TabsPage() {
             <button className="flex items-center px-3 text-[var(--tb-mut,#6b6b72)] hover:text-[var(--tb-fg,#e4e4e7)]" title="new tab" onClick={addTab}>＋</button>
           </>
         ) : <div className="flex-1" />}
+        </div>
       </header>
 
       {/* ── content (all tabs mounted; only active shown) ── */}
@@ -282,12 +282,16 @@ export default function TabsPage() {
       {isMobile && (
         <>
           {active?.kind === 'terminal' && <MobileKeybar activeSession={active.session} />}
-          <div className="flex h-11 shrink-0 items-center gap-2 border-t border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] px-2" style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}>
-            <button onClick={() => setSwitcher(true)} className="flex h-8 items-center gap-1 border border-[var(--tb-border,#212126)] px-2.5 text-[12px] text-[var(--tb-fg,#e4e4e7)]">
-              ⧉ <span className="tabular-nums">{tabs.length}</span>
-            </button>
-            <div className="flex-1 truncate text-center text-[12px] text-[var(--tb-dim,#a1a1aa)]">{active ? displayTitle(active) : ''}</div>
-            <button onClick={addTab} className="flex h-8 items-center border border-[var(--tb-border,#212126)] px-3 text-[15px] leading-none text-[var(--tb-fg,#e4e4e7)]" title="new tab">＋</button>
+          {/* pad the container by the bottom safe area (home indicator); the row is a
+              fixed-height inner so the padding never squishes the buttons. */}
+          <div className="shrink-0 border-t border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)]" style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}>
+            <div className="flex h-11 items-center gap-2 px-2">
+              <button onClick={() => setSwitcher(true)} className="flex h-8 items-center gap-1 border border-[var(--tb-border,#212126)] px-2.5 text-[12px] text-[var(--tb-fg,#e4e4e7)]">
+                ⧉ <span className="tabular-nums">{tabs.length}</span>
+              </button>
+              <div className="flex-1 truncate text-center text-[12px] text-[var(--tb-dim,#a1a1aa)]">{active ? displayTitle(active) : ''}</div>
+              <button onClick={addTab} className="flex h-8 items-center border border-[var(--tb-border,#212126)] px-3 text-[15px] leading-none text-[var(--tb-fg,#e4e4e7)]" title="new tab">＋</button>
+            </div>
           </div>
         </>
       )}
