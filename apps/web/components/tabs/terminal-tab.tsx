@@ -14,7 +14,7 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { wsBase, loadXterm, uploadPaste, exec, ensureEnhancedShell, IMG_EXT, registerTerm, unregisterTerm } from './lib';
-import { getPrefs, usePrefs, XTERM_SCHEMES } from './prefs';
+import { getPrefs, usePrefs, xtermTheme } from './prefs';
 
 // Each terminal tab owns a stable tmux session name (pt-<key>). On connect we
 // attach-or-create it, so the shell (and anything running in it, e.g. Claude Code)
@@ -52,7 +52,7 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
   const reconnectRef = useRef<{ tries: number; timer: any }>({ tries: 0, timer: null });
   const disposedRef = useRef(false);
   const sessRef = useRef<string>('');           // sanitized tmux session name
-  const enhancedRef = useRef(false);            // launch ble.sh bash (enhanced shell ready)
+  const enhancedRef = useRef<string>('');       // absolute ble.sh rcfile path when ready
   const sizeRef = useRef<{ cols: number; rows: number }>({ cols: 0, rows: 0 });
   const resizeTimer = useRef<any>(null);
   // Keep the pane covered by a clean loader until tmux takes the terminal into its
@@ -125,13 +125,13 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       // missing the `if` falls through and we stay in the correctly-sized login shell.
       // enhanced shell: launch bash with the ble.sh rcfile as the session program (new
       // sessions only; a reattach keeps whatever shell it already has).
-      const shell = enhancedRef.current ? ' bash --rcfile ~/.pt-shell/blerc' : '';
+      const shell = enhancedRef.current ? ` bash --rcfile ${enhancedRef.current}` : '';
       ws.send(
         // TERM=xterm-256color: matches xterm.js (correct 256-colour + capabilities for
         // Claude Code) AND makes tmux emit its alt-screen enter (our reveal signal).
         `export TERM=xterm-256color; stty cols ${cols} rows ${rows} 2>/dev/null; ` +
         `if command -v tmux >/dev/null 2>&1; then ` +
-        `exec tmux new-session -A -s ${s}${shell} \\; set -g status off \\; set -g window-size manual \\; resize-window -x ${cols} -y ${rows}; ` +
+        `exec tmux new-session -A -D -s ${s}${shell} \\; set -g status off \\; set -g window-size manual \\; resize-window -x ${cols} -y ${rows}; ` +
         `fi\n`
       );
       // Belt-and-suspenders: once tmux is up, FORCE the window to our grid via the
@@ -173,22 +173,24 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
     disposedRef.current = false;
     let ro: ResizeObserver | null = null;
     let pasteEl: HTMLElement | null = null;
-    // Intercept paste at the DOM level in the CAPTURE phase — xterm's hidden textarea
-    // otherwise consumes the event before React's onPaste ever fires (that's why image
-    // paste silently did nothing). Image → upload + bracketed-paste the in-VM path so
-    // Claude Code attaches it. Text falls through to xterm's own (bracketed) paste.
-    const onPasteNative = (e: ClipboardEvent) => {
-      const items = e.clipboardData?.items;
-      if (!items) return;
-      for (const it of Array.from(items)) {
-        if (it.kind === 'file' && it.type.startsWith('image/')) {
-          e.preventDefault(); e.stopPropagation();
-          const blob = it.getAsFile();
-          if (blob) pasteImage(blob);
-          return;
-        }
-      }
+    // Robust image capture: Cmd/Ctrl+V paste AND drag-and-drop, both in the CAPTURE phase
+    // (xterm's hidden textarea eats the paste otherwise — that's why it silently did
+    // nothing). Checks BOTH DataTransfer.items and .files (browsers differ). Upload →
+    // type the in-VM path so Claude Code attaches it. Text falls through to xterm's paste.
+    const firstImage = (items?: DataTransferItemList | null, files?: FileList | null): File | null => {
+      if (items) for (const it of Array.from(items)) if (it.kind === 'file' && it.type.startsWith('image/')) { const f = it.getAsFile(); if (f) return f; }
+      if (files) for (const f of Array.from(files)) if (f.type.startsWith('image/')) return f;
+      return null;
     };
+    const onPasteNative = (e: ClipboardEvent) => {
+      const img = firstImage(e.clipboardData?.items, e.clipboardData?.files);
+      if (img) { e.preventDefault(); e.stopPropagation(); pasteImage(img); }
+    };
+    const onDropNative = (e: DragEvent) => {
+      const img = firstImage(e.dataTransfer?.items, e.dataTransfer?.files);
+      if (img) { e.preventDefault(); e.stopPropagation(); pasteImage(img); }
+    };
+    const onDragOver = (e: DragEvent) => { if (e.dataTransfer?.types?.includes('Files')) e.preventDefault(); };
     const onFocusReset = () => { try { termRef.current?.write(MOUSE_RESET); } catch {} };
     loadXterm().then(() => {
       if (disposedRef.current || !hostRef.current) return;
@@ -199,7 +201,7 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
         // 1.0 = glyph cells tile with no vertical gap, so Claude Code's block-art logo
         // and box-drawing borders join cleanly (1.1 left seams between rows).
         lineHeight: 1.0,
-        theme: XTERM_SCHEMES[pr.termScheme], cursorBlink: true, scrollback: 10000, allowProposedApi: true,
+        theme: xtermTheme(pr.termScheme, pr.theme), cursorBlink: true, scrollback: 10000, allowProposedApi: true,
       });
       const fit = new W.FitAddon.FitAddon();
       term.loadAddon(fit);
@@ -222,9 +224,11 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       ro = new ResizeObserver(() => scheduleResize());
       ro.observe(hostRef.current);
 
-      // capture-phase so we beat xterm's textarea to image pastes
+      // capture-phase so we beat xterm's textarea to image pastes + drops
       pasteEl = hostRef.current;
       pasteEl.addEventListener('paste', onPasteNative, true);
+      pasteEl.addEventListener('drop', onDropNative, true);
+      pasteEl.addEventListener('dragover', onDragOver, true);
       // Returning to the tab clears any leaked mouse/focus tracking so the screen
       // isn't spewing reports — also restores native wheel scroll.
       window.addEventListener('focus', onFocusReset);
@@ -234,7 +238,7 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       const boot = async () => {
         if (getPrefs().enhancedShell) {
           setNote('enabling enhanced shell…');
-          try { enhancedRef.current = await ensureEnhancedShell(sandboxId); } catch { enhancedRef.current = false; }
+          try { enhancedRef.current = await ensureEnhancedShell(sandboxId); } catch { enhancedRef.current = ''; }
           if (!disposedRef.current) setNote(enhancedRef.current ? null : 'enhanced shell installing — reconnect shortly');
         }
         if (!disposedRef.current) connect();
@@ -248,6 +252,8 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       if (readyTimer.current) { clearTimeout(readyTimer.current); readyTimer.current = null; }
       try { ro?.disconnect(); } catch {}
       try { pasteEl?.removeEventListener('paste', onPasteNative, true); } catch {}
+      try { pasteEl?.removeEventListener('drop', onDropNative, true); } catch {}
+      try { pasteEl?.removeEventListener('dragover', onDragOver, true); } catch {}
       try { window.removeEventListener('focus', onFocusReset); } catch {}
       try { wsRef.current?.close(); } catch {}
       try { termRef.current?.dispose(); } catch {}
@@ -267,7 +273,7 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
   useEffect(() => {
     const t = termRef.current; if (!t) return;
     t.options.fontSize = prefs.fontSize;
-    t.options.theme = XTERM_SCHEMES[prefs.termScheme];
+    t.options.theme = xtermTheme(prefs.termScheme, prefs.theme);
     setTimeout(() => applySize(), 20);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [prefs]);
@@ -301,15 +307,15 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
   }, [session]);
 
   return (
-    <div className="relative h-full w-full" style={{ backgroundColor: XTERM_SCHEMES[prefs.termScheme].background }}>
+    <div className="relative h-full w-full" style={{ backgroundColor: xtermTheme(prefs.termScheme, prefs.theme).background }}>
       <div ref={hostRef} className="h-full w-full px-2 pt-2" />
       {/* clean loader over the connect/setup noise until the screen is ready */}
       {!ready && (
-        <div className="absolute inset-0 z-10 flex items-center justify-center" style={{ backgroundColor: XTERM_SCHEMES[prefs.termScheme].background }}>
+        <div className="absolute inset-0 z-10 flex items-center justify-center" style={{ backgroundColor: xtermTheme(prefs.termScheme, prefs.theme).background }}>
           <div className="flex gap-1.5">
             {[0, 1, 2].map((i) => (
               <span key={i} className="h-1.5 w-1.5 animate-pulse rounded-full"
-                style={{ backgroundColor: XTERM_SCHEMES[prefs.termScheme].foreground, opacity: 0.55, animationDelay: `${i * 160}ms`, animationDuration: '1s' }} />
+                style={{ backgroundColor: xtermTheme(prefs.termScheme, prefs.theme).foreground, opacity: 0.55, animationDelay: `${i * 160}ms`, animationDuration: '1s' }} />
             ))}
           </div>
         </div>

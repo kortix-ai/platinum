@@ -8,7 +8,7 @@
 
 import React from 'react';
 import {
-  usePrefs, setPrefs, THEME_LABELS, THEMES, SCHEMES, SCHEME_LABELS, XTERM_SCHEMES, FONT_MIN, FONT_MAX,
+  usePrefs, setPrefs, THEME_LABELS, THEMES, SCHEMES, SCHEME_LABELS, xtermTheme, FONT_MIN, FONT_MAX,
 } from './prefs';
 
 function Kbd({ children }: { children: React.ReactNode }) {
@@ -39,7 +39,7 @@ export function PrefsMenu({ onClose }: { onClose: () => void }) {
           <div className="mb-1.5 text-[var(--tb-dim)]">Terminal colors</div>
           <div className="tabs-scroll flex max-h-44 flex-col gap-0.5 overflow-y-auto pr-0.5">
             {SCHEMES.map((s) => {
-              const c = XTERM_SCHEMES[s];
+              const c = xtermTheme(s, p.theme);
               const on = p.termScheme === s;
               return (
                 <button key={s} onClick={() => setPrefs({ termScheme: s })}

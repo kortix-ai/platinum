@@ -36,7 +36,21 @@ export default function TabsPage() {
   const [detached, setDetached] = useState<string[]>([]);
   const [switcher, setSwitcher] = useState(false);
   const [prefsOpen, setPrefsOpen] = useState(false);
+  const [vvh, setVvh] = useState<number | null>(null);
   const bootedRef = useRef(false);
+
+  // Mobile: when the soft keyboard opens, the visual viewport shrinks but 100dvh does
+  // not — the terminal + key-bar would slide under the keyboard. Pin the workspace to
+  // visualViewport.height so everything stays above the keyboard and the terminal refits.
+  useEffect(() => {
+    const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+    if (!vv) return;
+    const onResize = () => { setVvh(vv.height); if (vv.offsetTop) window.scrollTo(0, 0); };
+    vv.addEventListener('resize', onResize);
+    vv.addEventListener('scroll', onResize);
+    onResize();
+    return () => { vv.removeEventListener('resize', onResize); vv.removeEventListener('scroll', onResize); };
+  }, []);
 
   const running = sbx?.state === 'running';
   const active = tabs.find((t) => t.key === activeKey) || null;
@@ -113,9 +127,16 @@ export default function TabsPage() {
   const closeTab = (key: string) => {
     const i = tabs.findIndex((t) => t.key === key);
     const gone = tabs[i];
-    const next = tabs.filter((t) => t.key !== key);
+    let next = tabs.filter((t) => t.key !== key);
+    // closing the LAST tab lands on the new-tab chooser, never a blank workspace.
+    if (next.length === 0) {
+      const nt: Tab = { key: uid(), kind: 'new', title: 'new' };
+      next = [nt];
+      setActiveKey(nt.key);
+    } else if (activeKey === key) {
+      setActiveKey(next[Math.max(0, i - 1)]?.key ?? next[0]?.key ?? null);
+    }
     setTabs(next);
-    if (activeKey === key) setActiveKey(next[Math.max(0, i - 1)]?.key ?? next[0]?.key ?? null);
     if (gone?.kind === 'terminal' && id) { const s = gone.session; setTimeout(() => { killTmux(id, s); }, 300); }
   };
   const killSession = async (s: string) => { if (id) await killTmux(id, s); setDetached((d) => d.filter((x) => x !== s)); };
@@ -166,7 +187,7 @@ export default function TabsPage() {
   );
 
   return (
-    <div className="flex h-[100dvh] w-full flex-col overflow-hidden" style={{ ...(THEME_VARS[prefs.theme] as React.CSSProperties), background: 'var(--tb-bg)', color: 'var(--tb-fg)' }}>
+    <div className="flex h-[100dvh] w-full flex-col overflow-hidden" style={{ ...(THEME_VARS[prefs.theme] as React.CSSProperties), background: 'var(--tb-bg)', color: 'var(--tb-fg)', height: vvh ? `${vvh}px` : undefined }}>
       {/* ── single header bar (context + desktop tab strip) ── */}
       <header className="flex h-9 shrink-0 items-stretch border-b border-[var(--tb-border)] bg-[var(--tb-panel)]">
         {context}

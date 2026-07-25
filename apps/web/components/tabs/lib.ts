@@ -70,11 +70,15 @@ export async function exec(sandboxId: string, cmd: string): Promise<{ ok: boolea
 // automatically follows whatever terminal colour scheme is selected. Opt-in.
 const PT_BLERC = [
   '# platinum enhanced shell — ble.sh, ANSI-themed so it follows the terminal scheme',
+  // locate ble.sh RELATIVE to this rc, not via ~/$HOME — the guest PTY env can carry a
+  // bad HOME (seen: HOME=/), which would make ~/.pt-shell resolve wrong and silently
+  // skip ble.sh. dirname of this file's own path is always right.
+  '_pt_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"',
   '[ -f ~/.bashrc ] && . ~/.bashrc',
   // the guest PTY env can lack $USER; ble.sh warns loudly about it on start — set it.
   'export USER="${USER:-$(id -un 2>/dev/null || echo root)}"',
-  'if [ -r ~/.pt-shell/ble.sh/ble.sh ]; then',
-  '  source ~/.pt-shell/ble.sh/ble.sh --attach=none 2>/dev/null',
+  'if [ -r "$_pt_dir/ble.sh/ble.sh" ]; then',
+  '  source "$_pt_dir/ble.sh/ble.sh" --attach=none 2>/dev/null',
   '  if [[ ${BLE_VERSION-} ]]; then',
   '    { ble-face -s auto_complete fg=8',
   '      ble-face -s syntax_error fg=red',
@@ -98,18 +102,20 @@ const PT_BLERC = [
   '',
 ].join('\n');
 
-// Ensure the enhanced shell is set up. Writes the rc always (fast, idempotent). If
-// ble.sh isn't installed yet, fires the install in the BACKGROUND (curl + xz can exceed
-// the exec window) so it's ready next connect, and returns false → this session uses
-// plain bash. Returns true when ble.sh is present and the terminal can launch it.
-export async function ensureEnhancedShell(sandboxId: string): Promise<boolean> {
+// Ensure the enhanced shell is set up. Writes the rc always (fast, idempotent) and
+// returns the ABSOLUTE rcfile path when ble.sh is present (tmux runs the session command
+// itself and does NOT expand ~, so a "~/…" rcfile would silently be ignored → plain
+// bash). If ble.sh isn't installed yet, fires the install in the BACKGROUND (curl + xz
+// can exceed the exec window) so it's ready next connect, and returns '' → plain bash.
+export async function ensureEnhancedShell(sandboxId: string): Promise<string> {
   const b64 = typeof btoa !== 'undefined' ? btoa(PT_BLERC) : Buffer.from(PT_BLERC).toString('base64');
-  await exec(sandboxId, `mkdir -p ~/.pt-shell && echo ${b64} | base64 -d > ~/.pt-shell/blerc`).catch(() => {});
+  const { stdout: home } = await exec(sandboxId, `mkdir -p ~/.pt-shell && echo ${b64} | base64 -d > ~/.pt-shell/blerc && printf %s "$HOME"`).catch(() => ({ stdout: '' } as any));
+  const rc = `${(home || '/root').trim() || '/root'}/.pt-shell/blerc`;
   const { stdout } = await exec(sandboxId, 'test -r ~/.pt-shell/ble.sh/ble.sh && echo yes || echo no').catch(() => ({ stdout: '' } as any));
-  if (stdout.includes('yes')) return true;
+  if (stdout.includes('yes')) return rc;
   const install = "nohup bash -lc 'mkdir -p ~/.pt-shell; command -v xz >/dev/null 2>&1 || { apt-get install -y xz-utils >/dev/null 2>&1 || { apt-get update >/dev/null 2>&1; apt-get install -y xz-utils >/dev/null 2>&1; }; }; cd ~/.pt-shell && curl -fsSL https://github.com/akinomyoga/ble.sh/releases/download/nightly/ble-nightly.tar.xz -o ble.tar.xz && tar xJf ble.tar.xz && rm -rf ble.sh && mv ble-nightly ble.sh && rm -f ble.tar.xz' >/dev/null 2>&1 &";
   exec(sandboxId, install).catch(() => {});
-  return false;
+  return '';
 }
 
 const LAYOUT_PATH = '/root/.pt-tabs.json';
