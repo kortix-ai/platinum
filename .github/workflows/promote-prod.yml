@@ -4,10 +4,9 @@ name: Promote → prod
 #
 #   main     — integration line. Auto-deploys to development.
 #   staging  — release-candidate line. Promoted from main, auto-deploys staging.
-#   prod     — production line. PUSH-PROTECTED (a branch ruleset restricts direct
-#           pushes to the github-actions app), so humans cannot push it. This
-#           manual workflow fast-forwards prod to a deployed staging commit; that
-#           push fires deploy-cp.yml against the prod CP nodes (PROD_CP_HOSTS).
+#   prod     — production line. A branch ruleset blocks deletion, force-pushes,
+#           and nonlinear history. This manual workflow is the sanctioned
+#           fast-forward from a deployed staging commit.
 #
 # Fast-forward only: prod is always a strict subset of staging's history.
 # Rollback is a new revert promoted through all three lanes.
@@ -33,7 +32,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: Production
     steps:
-      - name: Require the protected prod workflow ref
+      - name: Require the prod workflow ref
         run: |
           if [ "${{ github.ref_name }}" != prod ]; then
             echo "::error::dispatch this workflow from the prod branch so Production approval and branch policy apply to the protected release line"
