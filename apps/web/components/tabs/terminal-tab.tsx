@@ -31,18 +31,14 @@ const ALT_BYTES = [0x1b, 0x5b, 0x3f, 0x31, 0x30, 0x34, 0x39, 0x68];
 // Claude Code's server crashes without resetting it), the shell fills with "35;27;1M…"
 // — those are mouse-move reports echoed as text. We reset xterm's modes on focus.
 const MOUSE_RESET = '\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l';
-// Keep WHEEL reports (SGR buttons 64/65) so the wheel really SCROLLS via tmux (with
-// `alternate-scroll off` tmux scrolls its pane history instead of faking arrow keys).
-// Drop motion/click reports — a leaked mouse mode would otherwise spew "35;x;yM…" into
-// the shell, and we don't want click-select.
-const dropMouseReport = (d: string): boolean => {
-  if (d.charCodeAt(0) !== 0x1b || d[1] !== '[') return false;
-  if (d[2] === '<') { const b = parseInt(d.slice(3), 10); return b !== 64 && b !== 65; }
-  return d[2] === 'M';
-};
-// SGR wheel sequences — used to synthesize scroll from a mobile swipe (xterm doesn't turn
-// touch into wheel events). Desktop wheel is handled natively by xterm → tmux.
-const WHEEL_UP = '\x1b[<64;1;1M', WHEEL_DOWN = '\x1b[<65;1;1M';
+// Drop ALL mouse reports. We do NOT use tmux mouse mode — the wheel-scroll it gives drops
+// you into tmux copy-mode, which TRAPS typing ("[21/21] (goto line)…" — the user's input
+// went to copy-mode, not the shell). Instead we scroll with Page Up/Down (below). Dropping
+// also stops a leaked mouse mode from spewing "35;x;yM…" into the shell.
+const isMouseReport = (d: string) => d.charCodeAt(0) === 0x1b && d[1] === '[' && (d[2] === '<' || d[2] === 'M');
+// Page scroll keys — Claude Code / less / man / vim scroll their OWN view with these (no
+// tmux copy-mode, so typing is never trapped). Desktop wheel + mobile swipe both send them.
+const PGUP = '\x1b[5~', PGDN = '\x1b[6~';
 function indexOfBytes(hay: Uint8Array, needle: number[]): number {
   outer: for (let i = 0; i + needle.length <= hay.length; i++) {
     for (let j = 0; j < needle.length; j++) if (hay[i + j] !== needle[j]) continue outer;
@@ -138,18 +134,18 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       // manual` + `resize-window` (that froze the window narrow + redrew bash's prompt →
       // double prompt). `-A` = attach-or-create; NO `-D` (that detached the OTHER client,
       // so two live views — mobile PWA + desktop — endlessly ping-ponged detach↔reattach).
-      // `mouse on` + `alternate-scroll off` = the wheel REALLY scrolls tmux history instead
-      // of faking arrow keys. Enhanced shell launches bash with the ble.sh rcfile as the
-      // session program (new sessions only; a reattach keeps its existing shell).
+      // NO `mouse on` either — tmux's wheel-scroll drops you into copy-mode which TRAPS
+      // typing; we scroll with PgUp/PgDn instead. Enhanced shell launches bash with the
+      // ble.sh rcfile as the session program (new sessions only; reattach keeps its shell).
       const shell = enhancedRef.current ? ` bash --rcfile ${enhancedRef.current}` : '';
       ws.send(
         // TERM=xterm-256color: matches xterm.js (correct 256-colour + capabilities for
         // Claude Code) AND makes tmux emit its alt-screen enter (our reveal signal).
         // window-size manual + resize-window pin the window to OUR grid so live
-        // resize-window (below) sticks; mouse on + alternate-scroll off = real wheel scroll.
+        // resize-window (below) sticks.
         `export TERM=xterm-256color; stty cols ${cols} rows ${rows} 2>/dev/null; ` +
         `if command -v tmux >/dev/null 2>&1; then ` +
-        `exec tmux new-session -A -s ${s}${shell} \\; set -g status off \\; set -g mouse on \\; set -g alternate-scroll off \\; set -g window-size manual \\; resize-window -x ${cols} -y ${rows}; ` +
+        `exec tmux new-session -A -s ${s}${shell} \\; set -g status off \\; set -g window-size manual \\; resize-window -x ${cols} -y ${rows}; ` +
         `fi\n`
       );
       // Force the window to our grid once tmux is up (the in-chain resize doesn't always
@@ -207,21 +203,25 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       if (img) { e.preventDefault(); e.stopPropagation(); pasteImage(img); }
     };
     const onDragOver = (e: DragEvent) => { if (e.dataTransfer?.types?.includes('Files')) e.preventDefault(); };
-    // Desktop wheel scrolls natively: with tmux `mouse on` xterm is in mouse mode and
-    // sends wheel reports → tmux scrolls its pane (real scroll, no key faking). We don't
-    // touch the wheel here. Mobile: xterm doesn't turn a swipe into wheel events, so we
-    // synthesize wheel reports from a vertical swipe (and own the gesture so the page can't
-    // scroll / pull-to-refresh).
+    // Scroll = Page Up/Down (the app's own scroll — never tmux copy-mode). Desktop wheel
+    // and mobile swipe both send PgUp/PgDn; we own the gesture so the browser can't scroll
+    // the page or pull-to-refresh.
+    let wheelAcc = 0;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      wheelAcc += e.deltaY;
+      while (Math.abs(wheelAcc) >= 50) { send(wheelAcc < 0 ? PGUP : PGDN); wheelAcc += wheelAcc < 0 ? 50 : -50; }
+    };
     let touchY = 0;
     const onTouchStart = (e: TouchEvent) => { if (e.touches.length === 1) touchY = e.touches[0].clientY; };
     const onTouchMove = (e: TouchEvent) => {
       if (e.touches.length !== 1) return;
       e.preventDefault();
-      const y = e.touches[0].clientY, dy = y - touchY, STEP = 26;
+      const y = e.touches[0].clientY, dy = y - touchY, STEP = 40;
       if (Math.abs(dy) < STEP) return;
       touchY = y;
-      const seq = dy > 0 ? WHEEL_UP : WHEEL_DOWN; // swipe down = scroll to older
-      for (let i = 0; i < Math.min(4, Math.floor(Math.abs(dy) / STEP)); i++) send(seq);
+      const seq = dy > 0 ? PGUP : PGDN; // swipe down = page up (older)
+      for (let i = 0; i < Math.min(3, Math.floor(Math.abs(dy) / STEP)); i++) send(seq);
     };
     const onFocusReset = () => { try { termRef.current?.write(MOUSE_RESET); } catch {} };
     loadXterm().then(() => {
@@ -255,7 +255,7 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       // the clipboard (async Clipboard API) and drop its uploaded path in. THIS is what
       // makes "ctrl+v" actually paste an image here.
       term.onData((d: string) => {
-        if (dropMouseReport(d)) return;
+        if (isMouseReport(d)) return;
         if (d === '\x16') { pasteFromClipboard(); return; }
         send(d);
       });
@@ -270,6 +270,7 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       pasteEl.addEventListener('dragover', onDragOver, true);
       pasteEl.addEventListener('touchstart', onTouchStart, { passive: true });
       pasteEl.addEventListener('touchmove', onTouchMove, { passive: false });
+      pasteEl.addEventListener('wheel', onWheel, { passive: false });
       // Returning to the tab clears any leaked mouse/focus tracking so the screen isn't
       // spewing reports.
       window.addEventListener('focus', onFocusReset);
@@ -298,6 +299,7 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       try { pasteEl?.removeEventListener('dragover', onDragOver, true); } catch {}
       try { pasteEl?.removeEventListener('touchstart', onTouchStart); } catch {}
       try { pasteEl?.removeEventListener('touchmove', onTouchMove); } catch {}
+      try { pasteEl?.removeEventListener('wheel', onWheel); } catch {}
       try { window.removeEventListener('focus', onFocusReset); } catch {}
       try { wsRef.current?.close(); } catch {}
       try { termRef.current?.dispose(); } catch {}
