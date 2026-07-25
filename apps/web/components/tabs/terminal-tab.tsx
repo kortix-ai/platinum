@@ -70,23 +70,25 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
   // ── write helpers ──────────────────────────────────────────────────────────
   const send = (data: string) => { const ws = wsRef.current; if (ws && ws.readyState === WebSocket.OPEN) ws.send(data); };
 
-  // Fit xterm to the pane, then push that grid to the guest PTY. On the first call
-  // (after connect) the login shell is still there → `stty`. Once tmux owns the tty
-  // we can't `stty` it (input goes to the pane), so we resize the tmux window via a
-  // separate exec — which reaches the same tmux server over its socket.
-  const applySize = (viaStty: boolean) => {
+  // Is the pane actually on-screen? A hidden tab is display:none → 0×0, and fitting
+  // then collapses the grid to ~2 cols and reflows whatever's running (Claude Code)
+  // into a sliver. Only ever size when we can measure real pixels.
+  const visible = () => { const h = hostRef.current; return !!h && h.offsetWidth >= 24 && h.offsetHeight >= 24; };
+
+  // Fit xterm to the pane, then push that grid to the tmux window via a separate exec
+  // (reaches the same tmux server over its socket). Never runs while hidden.
+  const applySize = () => {
     const term = termRef.current, s = sessRef.current;
-    if (!term) return;
+    if (!term || !visible()) return;
     try { fitRef.current?.fit(); } catch {}
     const cols = Math.max(2, term.cols | 0), rows = Math.max(2, term.rows | 0);
     if (cols === sizeRef.current.cols && rows === sizeRef.current.rows) return;
     sizeRef.current = { cols, rows };
-    if (viaStty) send(`stty cols ${cols} rows ${rows} 2>/dev/null\n`);
-    else if (s) exec(sandboxId, `tmux resize-window -t ${s} -x ${cols} -y ${rows} 2>/dev/null; true`).catch(() => {});
+    if (s) exec(sandboxId, `tmux resize-window -t ${s} -x ${cols} -y ${rows} 2>/dev/null; true`).catch(() => {});
   };
   const scheduleResize = () => {
     if (resizeTimer.current) clearTimeout(resizeTimer.current);
-    resizeTimer.current = setTimeout(() => { resizeTimer.current = null; applySize(false); }, 180);
+    resizeTimer.current = setTimeout(() => { resizeTimer.current = null; applySize(); }, 180);
   };
 
   const connect = () => {
@@ -106,9 +108,13 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       readyTimer.current = setTimeout(markReady, 1800);
       // size to the real pane BEFORE launching anything, so the shell (and tmux, and
       // whatever runs in it) is born at the browser's dimensions — no 80×24 default.
-      try { fitRef.current?.fit(); } catch {}
+      // Only trust a fit while visible; a background tab is 0×0 and would size to 80×24
+      // (fine) then get corrected by the active-effect / observer once shown.
+      const vis = visible();
+      if (vis) { try { fitRef.current?.fit(); } catch {} }
       const term = termRef.current;
-      const cols = Math.max(2, (term?.cols | 0) || 80), rows = Math.max(2, (term?.rows | 0) || 24);
+      const cols = vis ? Math.max(2, (term?.cols | 0) || 80) : 80;
+      const rows = vis ? Math.max(2, (term?.rows | 0) || 24) : 24;
       sizeRef.current = { cols, rows };
       const s = session.replace(/[^A-Za-z0-9_-]/g, '');
       sessRef.current = s;
@@ -131,7 +137,7 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       // authoritative even if stty didn't take. Runs once; live resizes take over after.
       setTimeout(() => {
         const t = termRef.current, sn = sessRef.current;
-        if (disposedRef.current || !t || !sn) return;
+        if (disposedRef.current || !t || !sn || !visible()) return;
         const c = Math.max(2, (t.cols | 0) || 80), r = Math.max(2, (t.rows | 0) || 24);
         exec(sandboxId, `tmux resize-window -t ${sn} -x ${c} -y ${r} 2>/dev/null; true`).catch(() => {});
       }, 500);
@@ -239,7 +245,7 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
   // refit + resize + refocus when this tab becomes active (it was display:none while
   // hidden, so xterm couldn't measure — remeasure now and push the size to the box).
   useEffect(() => {
-    if (active) setTimeout(() => { applySize(false); termRef.current?.focus(); }, 40);
+    if (active) setTimeout(() => { applySize(); termRef.current?.focus(); }, 40);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active]);
 
@@ -248,22 +254,24 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
     const t = termRef.current; if (!t) return;
     t.options.fontSize = prefs.fontSize;
     t.options.theme = XTERM_SCHEMES[prefs.termScheme];
-    setTimeout(() => applySize(false), 20);
+    setTimeout(() => applySize(), 20);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [prefs]);
 
   // ── image paste ──────────────────────────────────────────────────────────────
+  // Browser can't hand the guest the clipboard image, so we upload it into the sandbox
+  // and TYPE its path (not a bracketed paste — that makes Claude Code go read the
+  // clipboard, which is empty → "No image found in clipboard"). Typed like a dragged
+  // file, Claude Code detects the image path and attaches it as [Image].
   const pasteImage = async (blob: Blob) => {
     const ext = IMG_EXT[blob.type] || 'png';
     setNote('uploading image…');
     try {
       const path = await uploadPaste(sandboxId, blob, ext);
-      // Bracketed paste (not a raw type) so the app treats it as pasted content —
-      // Claude Code then recognizes the image file path and attaches it as [Image].
-      const t = termRef.current;
-      if (t?.paste) t.paste(path); else send(path);
-      setNote(null);
-      t?.focus();
+      send(path + ' ');
+      setNote('image ready — press Enter');
+      termRef.current?.focus();
+      setTimeout(() => setNote(null), 2500);
     } catch (err: any) {
       setNote(err?.status === 409 ? 'sandbox not running' : 'image upload failed');
       setTimeout(() => setNote(null), 2500);
