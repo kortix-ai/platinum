@@ -285,8 +285,27 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
     console.log(JSON.stringify(payload, null, 2));
     return alerts;
   }
-  await deps.post(cfg.webhookUrl, payload);
-  console.log(`[alert-cron] posted ${alerts.length} alert(s) (${payload.severity})`);
+  // ALWAYS print the findings BEFORE attempting delivery. Found on prod
+  // 2026-07-25: PT_ALERT_WEBHOOK_URL pointed at a revoked Slack hook returning
+  // 404, postAlerts threw, main() exited 1 — and the alert content was never
+  // written anywhere. Every alert this cron raised was destroyed by its own
+  // delivery failure, which is precisely why the 2026-07-21 storm and the
+  // multi-day transfer/S3 bleeds paged nobody. The journal is the floor: a
+  // dead webhook must degrade alerting to "logged", never to "lost".
+  console.log(`[alert-cron] ${alerts.length} alert(s) (${payload.severity}):`);
+  console.log(JSON.stringify(payload, null, 2));
+  try {
+    await deps.post(cfg.webhookUrl, payload);
+    console.log(`[alert-cron] delivered ${alerts.length} alert(s) (${payload.severity})`);
+  } catch (e) {
+    // Loud, and distinguishable from "no alerts": an operator grepping for
+    // UNDELIVERED sees both the failure and the payload above it. Rethrow so
+    // systemd marks the unit failed and OnFailure= still fires — but only
+    // AFTER the findings are safely in the journal.
+    console.error(`[alert-cron] UNDELIVERED — webhook rejected the post: ${(e as Error)?.message ?? e}. `
+      + 'The alerts above were NOT delivered; check PT_ALERT_WEBHOOK_URL is still valid.');
+    throw e;
+  }
   return alerts;
 }
 

@@ -254,3 +254,35 @@ describe('recurring failure class', () => {
     expect(a.severity).toBe('warning');
   });
 });
+
+// ── a dead webhook must not destroy the findings ───────────────────────────
+// Found on prod 2026-07-25: PT_ALERT_WEBHOOK_URL pointed at a revoked Slack
+// hook returning 404, so postAlerts threw and the alert content was never
+// written anywhere. Every alert this cron raised was destroyed by its own
+// delivery failure — the reason the 2026-07-21 storm and the multi-day
+// transfer/S3 bleeds paged nobody.
+describe('delivery failure', () => {
+  // One silent host → exactly one critical alert, then a webhook that 404s.
+  const silentHostSql = () => makeSql(['ok', 'ok', { rows: [{ n: 2 }] }], 'ok');
+  const deadWebhook = {
+    post: async () => { throw new Error('webhook POST 404'); },
+    now: () => new Date(0), host: () => 'cp', sleep: noSleep,
+  };
+
+  test('findings are logged BEFORE delivery is attempted', async () => {
+    const lines: string[] = [];
+    const orig = console.log;
+    console.log = (...a: unknown[]) => { lines.push(a.map(String).join(' ')); };
+    try {
+      await run(silentHostSql(), { ...cfg, webhookUrl: 'https://hooks.example/dead' }, deadWebhook)
+        .catch(() => {});
+    } finally { console.log = orig; }
+    expect(lines.join('\n')).toContain('host_silent');   // the finding survived the failure
+  });
+
+  test('it still throws, so systemd marks the unit failed and OnFailure fires', async () => {
+    await expect(
+      run(silentHostSql(), { ...cfg, webhookUrl: 'https://hooks.example/dead' }, deadWebhook),
+    ).rejects.toThrow('404');
+  });
+});
