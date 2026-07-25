@@ -7,7 +7,8 @@
 // Backend PTY is fixed 80×24 today (resize needs a guest-agent change — noted).
 
 import React, { useEffect, useRef, useState } from 'react';
-import { wsBase, loadXterm, uploadPaste, XTERM_THEME, IMG_EXT, registerTerm, unregisterTerm } from './lib';
+import { wsBase, loadXterm, uploadPaste, IMG_EXT, registerTerm, unregisterTerm } from './lib';
+import { getPrefs, usePrefs, XTERM_THEMES } from './prefs';
 
 // Each terminal tab owns a stable tmux session name (pt-<key>). On connect we
 // attach-or-create it, so the shell (and anything running in it, e.g. Claude Code)
@@ -17,6 +18,7 @@ import { wsBase, loadXterm, uploadPaste, XTERM_THEME, IMG_EXT, registerTerm, unr
 type Props = { sandboxId: string; session: string; active: boolean };
 
 export function TerminalTab({ sandboxId, session, active }: Props) {
+  const prefs = usePrefs();
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<any>(null);
   const fitRef = useRef<any>(null);
@@ -71,9 +73,10 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
     loadXterm().then(() => {
       if (disposedRef.current || !hostRef.current) return;
       const W = window as any;
+      const pr = getPrefs();
       const term = new W.Terminal({
-        fontFamily: 'JetBrains Mono, ui-monospace, monospace', fontSize: 13, lineHeight: 1.1,
-        theme: XTERM_THEME, cursorBlink: true, scrollback: 8000, allowProposedApi: true,
+        fontFamily: 'JetBrains Mono, ui-monospace, monospace', fontSize: pr.fontSize, lineHeight: 1.1,
+        theme: XTERM_THEMES[pr.theme], cursorBlink: true, scrollback: 8000, allowProposedApi: true,
         // The guest PTY is fixed 80×24; fitting the visible grid keeps the pane full
         // (matches the dashboard terminal). Real resize is a guest-agent follow-up.
       });
@@ -107,6 +110,14 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
   useEffect(() => {
     if (active) { setTimeout(() => { try { fitRef.current?.fit(); } catch {}; termRef.current?.focus(); }, 30); }
   }, [active]);
+
+  // apply font-size / theme prefs live to the running terminal
+  useEffect(() => {
+    const t = termRef.current; if (!t) return;
+    t.options.fontSize = prefs.fontSize;
+    t.options.theme = XTERM_THEMES[prefs.theme];
+    setTimeout(() => { try { fitRef.current?.fit(); } catch {} }, 20);
+  }, [prefs]);
 
   // ── paste (text + image) ─────────────────────────────────────────────────────
   const onPaste = async (e: React.ClipboardEvent) => {
@@ -151,7 +162,7 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
   }, [session]);
 
   return (
-    <div className="relative h-full w-full bg-[#0a0a0c]" onPaste={onPaste}>
+    <div className="relative h-full w-full" style={{ backgroundColor: XTERM_THEMES[prefs.theme].background }} onPaste={onPaste}>
       <div ref={hostRef} className="h-full w-full px-2 pt-2" />
       {(status !== 'open' || note) && (
         <div className="pointer-events-none absolute right-2 top-2 z-10 flex items-center gap-1.5 border border-zinc-800 bg-black/80 px-2 py-1 text-[10px] uppercase tracking-wider text-zinc-400">

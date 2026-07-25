@@ -90,6 +90,31 @@ export async function killTmux(sandboxId: string, session: string): Promise<void
   await exec(sandboxId, `tmux kill-session -t ${s} 2>/dev/null || true`).catch(() => {});
 }
 
+// Detect ports LISTENING inside the box (so the new-tab screen suggests real ports,
+// not just already-exposed ones). ss (iproute2) → netstat fallback; parse the local
+// address column (field 4) for the port.
+export async function listPorts(sandboxId: string): Promise<number[]> {
+  try {
+    const { stdout } = await exec(sandboxId, `ss -tlnH 2>/dev/null || ss -tln 2>/dev/null || netstat -tln 2>/dev/null`);
+    const ports = new Set<number>();
+    for (const line of stdout.split('\n')) {
+      const f = line.trim().split(/\s+/);
+      if (f.length < 4) continue;
+      const local = f[3]; // Local Address:Port (both ss and netstat)
+      const port = parseInt(local.slice(local.lastIndexOf(':') + 1), 10);
+      if (port > 0 && port < 65536) ports.add(port);
+    }
+    return [...ports].sort((a, b) => a - b);
+  } catch { return []; }
+}
+
+export type DirEntry = { name: string; is_dir: boolean; size: number };
+export async function listDir(sandboxId: string, path: string): Promise<DirEntry[]> {
+  const r = await api.get<any>(`/v1/sandboxes/${sandboxId}/files/list?path=${encodeURIComponent(path)}`);
+  return (r.entries || []).map((e: any) => ({ name: e.name, is_dir: !!e.is_dir, size: e.size ?? 0 }))
+    .sort((a: DirEntry, b: DirEntry) => (a.is_dir === b.is_dir ? a.name.localeCompare(b.name) : a.is_dir ? -1 : 1));
+}
+
 // Upload an image (or any blob) into the sandbox and return its in-VM path, so the
 // terminal can paste the path — the way Claude Code ingests a pasted/attached image.
 export async function uploadPaste(sandboxId: string, blob: Blob, ext: string): Promise<string> {

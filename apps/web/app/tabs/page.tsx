@@ -17,6 +17,7 @@ import { BrowserTab } from '@/components/tabs/browser-tab';
 import { NewTabPane } from '@/components/tabs/new-tab-pane';
 import { TabSwitcher } from '@/components/tabs/tab-switcher';
 import { MobileKeybar } from '@/components/tabs/mobile-keybar';
+import { PrefsMenu } from '@/components/tabs/prefs-menu';
 
 const uid = () => Math.random().toString(36).slice(2, 8) + Date.now().toString(36).slice(-3);
 type Auth = 'probing' | 'ok' | 'unauth' | 'denied' | 'notfound' | 'error';
@@ -32,6 +33,7 @@ export default function TabsPage() {
   const [activeKey, setActiveKey] = useState<string | null>(null);
   const [detached, setDetached] = useState<string[]>([]);
   const [switcher, setSwitcher] = useState(false);
+  const [prefsOpen, setPrefsOpen] = useState(false);
   const bootedRef = useRef(false);
 
   const running = sbx?.state === 'running';
@@ -115,8 +117,11 @@ export default function TabsPage() {
 
   const context = (
     <>
-      <a href="/dashboard" className="flex items-center px-2.5 text-zinc-500 hover:text-zinc-200" title="Dashboard">←</a>
-      <div className="flex min-w-0 items-center gap-1.5 border-r border-zinc-900 pl-0.5 pr-3">
+      <div className="relative flex items-stretch">
+        <button onClick={() => setPrefsOpen((v) => !v)} className="flex items-center px-3 text-[16px] leading-none text-zinc-500 hover:text-zinc-200" title="Menu & preferences">⋯</button>
+        {prefsOpen && <PrefsMenu onClose={() => setPrefsOpen(false)} />}
+      </div>
+      <div className="flex min-w-0 items-center gap-1.5 border-l border-r border-zinc-900 px-3">
         <span className={stateDot(sbx?.state)} />
         <span className="truncate text-[11px] text-zinc-300">{sbx?.name || sbx?.id}</span>
         {sbx?.state === 'stopped' && <button onClick={startSandbox} className="shrink-0 text-[10px] uppercase tracking-wider text-emerald-400/80 hover:text-emerald-300">start</button>}
@@ -156,7 +161,7 @@ export default function TabsPage() {
             {t.kind === 'terminal' && <TerminalTab sandboxId={id!} session={t.session} active={t.key === activeKey} />}
             {t.kind === 'browser' && <BrowserTab sandboxId={id!} port={t.port} running={!!running} active={t.key === activeKey} />}
             {t.kind === 'new' && (
-              <NewTabPane detached={detached} exposedPorts={sbx?.exposedPorts || []}
+              <NewTabPane sandboxId={id!} running={!!running} detached={detached} exposedPorts={sbx?.exposedPorts || []}
                 onTerminal={() => pickTerminal(t.key)} onReattach={(s) => pickReattach(t.key, s)}
                 onKill={killSession} onBrowser={(p) => pickBrowser(t.key, p)} />
             )}
@@ -187,8 +192,22 @@ export default function TabsPage() {
 }
 
 function Gate({ auth }: { auth: Auth }) {
+  if (auth === 'probing') {
+    return (
+      <div className="grid-bg flex h-[100dvh] w-full items-center justify-center bg-[#0a0a0c]">
+        <div className="flex flex-col items-center gap-4">
+          <div className="flex gap-1.5">
+            {[0, 1, 2, 3].map((i) => (
+              <span key={i} className="h-2.5 w-2.5 animate-pulse bg-zinc-400" style={{ animationDelay: `${i * 160}ms`, animationDuration: '1s' }} />
+            ))}
+          </div>
+          <div className="text-[10px] uppercase tracking-[0.3em] text-zinc-600">Platinum Tabs</div>
+        </div>
+      </div>
+    );
+  }
   const msg: Record<string, string> = {
-    probing: 'loading…', unauth: 'Sign in to open this workspace.',
+    unauth: 'Sign in to open this workspace.',
     denied: 'You don’t have access to this sandbox.', notfound: 'Sandbox not found.',
     error: 'Missing or invalid ?id=<sandbox> in the URL.',
   };

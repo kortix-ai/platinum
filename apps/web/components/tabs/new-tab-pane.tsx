@@ -1,45 +1,62 @@
 'use client';
 
-// A "new tab" is a full-pane CHOOSER (not a clipped popover): open it, then pick what
-// this tab becomes — a terminal, a reattached (still-running) session, or a browser on
-// a port. Big tap targets so it works great on mobile.
+// A "new tab" is a full-pane CHOOSER (not a clipped popover): pick what this tab
+// becomes. Terminal up top, then any still-running session to reattach, then PORTS
+// (auto-detected listening ports as one-tap; manual entry tucked under "Advanced"),
+// and a file browser filling the space below. Composed with room to breathe.
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import { listPorts } from './lib';
+import { FileBrowser } from './file-browser';
 
 export function NewTabPane({
-  detached, onTerminal, onReattach, onKill, exposedPorts, onBrowser,
+  sandboxId, running, exposedPorts, detached, onTerminal, onReattach, onKill, onBrowser,
 }: {
+  sandboxId: string;
+  running: boolean;
+  exposedPorts: number[];
   detached: string[];
   onTerminal: () => void;
   onReattach: (session: string) => void;
   onKill: (session: string) => void;
-  exposedPorts: number[];
   onBrowser: (port: number) => void;
 }) {
+  const [ports, setPorts] = useState<number[] | null>(null);
+  const [adv, setAdv] = useState(false);
   const [port, setPort] = useState('');
   const submit = () => { const p = parseInt(port, 10); if (p >= 1 && p <= 65535) onBrowser(p); };
 
-  return (
-    <div className="h-full w-full overflow-y-auto bg-[#0a0a0c]">
-      <div className="mx-auto flex min-h-full max-w-md flex-col justify-center gap-5 px-5 py-8">
-        <div className="text-[11px] uppercase tracking-[0.2em] text-zinc-600">New tab</div>
+  useEffect(() => {
+    let cancel = false;
+    if (!running) { setPorts([]); return; }
+    listPorts(sandboxId).then((live) => {
+      if (cancel) return;
+      const merged = Array.from(new Set([...live, ...exposedPorts])).sort((a, b) => a - b);
+      setPorts(merged);
+    }).catch(() => !cancel && setPorts([]));
+    return () => { cancel = true; };
+  }, [sandboxId, running, exposedPorts]);
 
-        <button onClick={onTerminal}
-          className="frame frame-hover flex items-center gap-3 px-4 py-4 text-left">
-          <span className="text-[18px] text-zinc-400">▸_</span>
-          <span>
+  return (
+    <div className="h-full w-full overflow-hidden bg-[#0a0a0c]">
+      <div className="mx-auto flex h-full w-full max-w-2xl flex-col gap-5 px-5 py-6">
+        <div className="label">New tab</div>
+
+        <button onClick={onTerminal} className="frame frame-hover flex items-center gap-3.5 px-4 py-3.5 text-left">
+          <span className="text-[16px] text-zinc-400">▸_</span>
+          <span className="min-w-0">
             <span className="block text-[13px] text-zinc-100">Terminal</span>
-            <span className="block text-[11px] text-zinc-500">a fresh persistent shell (tmux) — survives reload</span>
+            <span className="block truncate text-[11px] text-zinc-500">fresh persistent shell — survives reload</span>
           </span>
         </button>
 
         {detached.length > 0 && (
           <div>
-            <div className="label mb-1.5">Reattach — still running</div>
-            <div className="flex flex-col gap-1.5">
+            <div className="label mb-2">Reattach — still running</div>
+            <div className="flex flex-col gap-1">
               {detached.map((s) => (
                 <div key={s} className="group flex items-center frame">
-                  <button className="flex flex-1 items-center gap-2 truncate px-3 py-2.5 text-left" onClick={() => onReattach(s)}>
+                  <button className="flex flex-1 items-center gap-2 truncate px-3 py-2 text-left" onClick={() => onReattach(s)}>
                     <span className="text-zinc-500">↺</span>
                     <span className="truncate font-mono text-[11px] text-zinc-300">{s}</span>
                   </button>
@@ -51,21 +68,33 @@ export function NewTabPane({
         )}
 
         <div>
-          <div className="label mb-1.5">Browser — preview a port</div>
-          {exposedPorts.length > 0 && (
-            <div className="mb-2 flex flex-wrap gap-1.5">
-              {exposedPorts.map((p) => (
-                <button key={p} className="frame frame-hover px-2.5 py-1 font-mono text-[11px] text-zinc-300" onClick={() => onBrowser(p)}>:{p}</button>
-              ))}
+          <div className="mb-2 flex items-baseline justify-between">
+            <span className="label">Preview a port</span>
+            <button className="text-[11px] text-zinc-500 hover:text-zinc-300" onClick={() => setAdv((v) => !v)}>{adv ? '▾' : '▸'} Advanced</button>
+          </div>
+          {ports === null ? <div className="text-[11px] text-zinc-600">scanning ports…</div>
+            : ports.length ? (
+              <div className="flex flex-wrap gap-1.5">
+                {ports.map((p) => (
+                  <button key={p} className="frame frame-hover px-2.5 py-1 font-mono text-[12px] text-zinc-300" onClick={() => onBrowser(p)}>:{p}</button>
+                ))}
+              </div>
+            ) : <div className="text-[11px] text-zinc-600">{running ? 'no listening ports detected yet' : 'sandbox not running'}</div>}
+          {adv && (
+            <div className="mt-2.5 flex gap-1.5">
+              <input className="input h-9 flex-1 text-[13px]" inputMode="numeric" placeholder="port — e.g. 3000" value={port}
+                onChange={(e) => setPort(e.target.value.replace(/[^0-9]/g, ''))} onKeyDown={(e) => { if (e.key === 'Enter') submit(); }} />
+              <button className="btn-secondary h-9 px-3" onClick={submit}>Open</button>
             </div>
           )}
-          <div className="flex gap-1.5">
-            <input className="input h-10 flex-1 text-[13px]" inputMode="numeric" placeholder="port — e.g. 3000" value={port}
-              onChange={(e) => setPort(e.target.value.replace(/[^0-9]/g, ''))}
-              onKeyDown={(e) => { if (e.key === 'Enter') submit(); }} />
-            <button className="btn-secondary h-10 px-3" onClick={submit}>Open</button>
-          </div>
         </div>
+
+        {running && (
+          <div className="flex min-h-0 flex-1 flex-col">
+            <div className="label mb-2">Files</div>
+            <FileBrowser sandboxId={sandboxId} />
+          </div>
+        )}
       </div>
     </div>
   );
