@@ -156,21 +156,13 @@ jobs:
           PT_SMOKE_TOKEN: ${{ secrets.PT_SMOKE_TOKEN }}
         run: |
           if [ -z "$PT_SMOKE_TOKEN" ]; then
-            echo "::notice::PT_SMOKE_TOKEN is not provisioned in this GitHub Environment; skipping authenticated smoke"
-            exit 0
+            echo "::error::PT_SMOKE_TOKEN is not provisioned in the selected GitHub Environment"
+            exit 1
           fi
           mkcfg() { printf 'header = "Authorization: Bearer %s"\n' "$PT_SMOKE_TOKEN"; }
           base="${{ steps.target.outputs.base }}"
           code=$(mkcfg | curl -sS -K - -m 10 -o /dev/null -w '%{http_code}' "$base/v1/sandboxes" || echo 000)
           if [ "$code" != 200 ]; then
-            # The legacy repository-level token is production-scoped. Until
-            # Development/Staging override it with their own environment secret,
-            # keep their authenticated check advisory; all public hard gates above
-            # still ran. Production always remains strict.
-            if [ "${{ inputs.environment }}" != production ]; then
-              echo "::warning::authenticated smoke returned $code; provision a lane-specific PT_SMOKE_TOKEN"
-              exit 0
-            fi
             echo "::error::authenticated GET $base/v1/sandboxes returned $code"; exit 1
           fi
           echo "✓ authenticated list 200 on $base"

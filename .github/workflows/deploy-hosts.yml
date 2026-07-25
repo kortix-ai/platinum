@@ -109,6 +109,19 @@ jobs:
             ssh-keyscan -T 10 -t ed25519 "$h" 2>/dev/null >> ~/.ssh/known_hosts || true
           done
           chmod 600 ~/.ssh/known_hosts
+          # Fail before the expensive cross-compile and before rsync if a newly
+          # provisioned host does not authorize the repository deploy key. The
+          # public half is safe to print and makes the repair deterministic:
+          # add exactly this key to ubuntu's authorized_keys, then rerun.
+          deploy_public_key=$(ssh-keygen -y -f ~/.ssh/deploy)
+          deploy_fingerprint=$(printf '%s\n' "$deploy_public_key" | ssh-keygen -lf - | awk '{print $2}')
+          for h in $hosts; do
+            if ! ssh -o ConnectTimeout=10 "$h" true; then
+              echo "::error::ubuntu@$h does not authorize the CI deploy key ($deploy_fingerprint)"
+              echo "::notice title=CI deploy public key::$deploy_public_key platinum-ci-deploy"
+              exit 1
+            fi
+          done
 
       - name: Build host binaries (linux/amd64, version-stamped)
         if: ${{ github.event.inputs.edge_only != 'true' }}

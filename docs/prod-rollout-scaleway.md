@@ -83,6 +83,11 @@ GitHub Actions runs outside the VPC, so it can't reach private CP IPs. Pick one:
 Set `CP_HOSTS="cp1=<reachable-ip> cp2=<reachable-ip>"` and `CP_KNOWN_HOSTS`
 inside the Production GitHub Environment. Reuse `CP_DEPLOY_SSH_KEY`.
 
+Every sandbox host in a GitHub Environment's `HOSTS` variable must authorize
+the public half of the repository `CP_DEPLOY_SSH_KEY` for the `ubuntu` user.
+`deploy-hosts.yml` now checks that before compiling or syncing and prints the
+exact public key needed when a fresh host is missing it.
+
 ## Cutover (current pt-cp → Scaleway prod, minimal downtime)
 
 1. Stand up the 2 CP nodes + LB + Managed PG in the VPC (above).
