@@ -17,6 +17,7 @@ import { ulid } from 'ulid';
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { hostEvents } from './db/schema';
+import { captureException } from './observability';
 
 export type HostEventKind =
   | 'cmd_failed'              // host_command status=failed → captures op + error
@@ -129,6 +130,58 @@ async function insertEvent(e: HostEventInput): Promise<string | undefined> {
   }
 }
 
+// ── Better Stack visibility for HANDLED failures ───────────────────────────
+// Before this, the CP reported exactly FIVE things to Better Stack: unhandled
+// 500s, unhandledRejection, uncaughtException and two cordon cases. Every
+// failure the code HANDLES — a failed host command, a failed start, a build
+// failure, an archive that couldn't upload, a transfer that couldn't connect —
+// went into host_events and nowhere else. That is why 1686 failures over 14
+// days (684 transfer, 813 archive-S3, 189 disk-full) were only ever found by
+// someone running a SQL query by hand. Every severity='error' event now also
+// raises in Better Stack.
+//
+// Rate-limited PER KIND, because the failure mode this exists to catch is a
+// STORM: 250 archive failures an hour would burn the quota and bury the signal
+// under its own noise. One event per kind per window, carrying how many were
+// suppressed since the last one — so the alert says "this is happening 250x/h",
+// which is the number that actually matters.
+const CAPTURE_WINDOW_MS = Math.max(0, Number(process.env.PT_EVENT_CAPTURE_WINDOW_MS ?? 5 * 60_000));
+const lastCapture = new Map<string, { at: number; suppressed: number }>();
+
+// Exported for tests: the decision is pure, the transport is not.
+export function shouldCapture(kind: string, severity: string, now: number): { send: boolean; suppressed: number } {
+  if (severity !== 'error') return { send: false, suppressed: 0 };
+  const seen = lastCapture.get(kind);
+  if (seen && now - seen.at < CAPTURE_WINDOW_MS) {
+    seen.suppressed++;
+    return { send: false, suppressed: seen.suppressed };
+  }
+  const suppressed = seen?.suppressed ?? 0;
+  lastCapture.set(kind, { at: now, suppressed: 0 });
+  return { send: true, suppressed };
+}
+
+export function _resetCaptureWindows(): void { lastCapture.clear(); }
+
+function captureHostEvent(e: HostEventInput, eventId: string | undefined): void {
+  try {
+    const { send, suppressed } = shouldCapture(e.kind, e.severity, Date.now());
+    if (!send) return;
+    // The message is the fingerprint: Better Stack groups by it, so leading
+    // with the kind keeps ONE issue per failure class, not one per sandbox.
+    captureException(new Error(`[${e.kind}] ${e.message.slice(0, 300)}`), {
+      kind: e.kind,
+      hostId: e.hostId,
+      sandboxId: e.sandboxId ?? null,
+      hostEventId: eventId ?? null,
+      suppressedSinceLast: suppressed,
+      ...(e.context ?? {}),
+    });
+  } catch {
+    // Reporting must never break the thing it is reporting on.
+  }
+}
+
 /**
  * Record an event, non-blocking.  The promise is detached on purpose —
  * the caller MUST NOT await it.  Use this from any failure-handling
@@ -136,5 +189,5 @@ async function insertEvent(e: HostEventInput): Promise<string | undefined> {
  */
 export function recordHostEvent(e: HostEventInput): void {
   // fire-and-forget; insertEvent already swallows its own errors
-  insertEvent(e).catch(() => {});
+  insertEvent(e).then((id) => captureHostEvent(e, id)).catch(() => {});
 }
