@@ -213,9 +213,16 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       try { fit.fit(); } catch {}
       termRef.current = term; fitRef.current = fit;
 
-      // stdin → WS. Drop mouse reports so a leaked mouse mode can't spew "35;x;yM…"
-      // into the shell (the wheel scrolls xterm's own scrollback instead).
-      term.onData((d: string) => { if (!isMouseReport(d)) send(d); });
+      // stdin → WS. Drop mouse reports (leaked mouse mode would spew "35;x;yM…"). And
+      // intercept Ctrl+V (0x16): Claude Code tells you to "use ctrl+v", but in a web
+      // terminal that's just a control byte — so instead we read the image straight from
+      // the clipboard (async Clipboard API) and drop its uploaded path in. THIS is what
+      // makes "ctrl+v" actually paste an image here.
+      term.onData((d: string) => {
+        if (isMouseReport(d)) return;
+        if (d === '\x16') { pasteFromClipboard(); return; }
+        send(d);
+      });
 
       ro = new ResizeObserver(() => scheduleResize());
       ro.observe(hostRef.current);
@@ -280,6 +287,22 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
   // [Image] block over a terminal (OSC-52 image paste is "not planned"). So we upload the
   // image into the box and drop its PATH into the prompt as plain text — Claude Code opens
   // it with its Read tool. Type your ask around the path, or just Enter to have it look.
+  // Ctrl+V path: pull an image out of the clipboard via the async API (needs the user
+  // gesture we're inside of). Falls back to a hint if the clipboard has no image or the
+  // browser blocks the read (then the ▧ button / drag-drop still work).
+  const pasteFromClipboard = async () => {
+    try {
+      const items = await (navigator as any).clipboard?.read?.();
+      for (const it of items || []) {
+        const type = (it.types as string[]).find((t) => t.startsWith('image/'));
+        if (type) { const blob = await it.getType(type); await pasteImage(blob); return; }
+      }
+      setNote('no image in clipboard — copy one, or use ▧'); setTimeout(() => setNote(null), 2600);
+    } catch {
+      setNote('clipboard blocked — use ▧ or drag an image in'); setTimeout(() => setNote(null), 2600);
+    }
+  };
+
   const pasteImage = async (blob: Blob) => {
     const ext = IMG_EXT[blob.type] || 'png';
     setNote('uploading image…');
