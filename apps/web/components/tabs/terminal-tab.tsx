@@ -13,7 +13,7 @@
 // host-agent / invm-agent change needed — the app sees the true window size + SIGWINCH.
 
 import React, { useEffect, useRef, useState } from 'react';
-import { wsBase, loadXterm, uploadPaste, exec, ensureEnhancedShell, IMG_EXT, registerTerm, unregisterTerm } from './lib';
+import { wsBase, loadXterm, uploadPaste, ensureEnhancedShell, IMG_EXT, registerTerm, unregisterTerm } from './lib';
 import { getPrefs, usePrefs, xtermTheme } from './prefs';
 
 // Each terminal tab owns a stable tmux session name (pt-<key>). On connect we
@@ -76,16 +76,21 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
   // into a sliver. Only ever size when we can measure real pixels.
   const visible = () => { const h = hostRef.current; return !!h && h.offsetWidth >= 24 && h.offsetHeight >= 24; };
 
-  // Fit xterm to the pane, then push that grid to the tmux window via a separate exec
-  // (reaches the same tmux server over its socket). Never runs while hidden.
+  // Fit xterm, and if the grid genuinely changed, RECONNECT so tmux re-reads the new
+  // client (stty) size — clean and standard. We deliberately do NOT `resize-window` from
+  // a side process: that redraws bash's readline prompt out of place → the "root@… root@…"
+  // double prompt. Never runs while hidden.
   const applySize = () => {
-    const term = termRef.current, s = sessRef.current;
+    const term = termRef.current;
     if (!term || !visible()) return;
     try { fitRef.current?.fit(); } catch {}
     const cols = Math.max(2, term.cols | 0), rows = Math.max(2, term.rows | 0);
     if (cols === sizeRef.current.cols && rows === sizeRef.current.rows) return;
+    const hadSize = sizeRef.current.cols !== 0;
     sizeRef.current = { cols, rows };
-    if (s) exec(sandboxId, `tmux resize-window -t ${s} -x ${cols} -y ${rows} 2>/dev/null; true`).catch(() => {});
+    // first measure happens before connect() (which sttys this size); a LATER change is a
+    // real browser resize → bounce the WS so tmux picks up the new size on reattach.
+    if (hadSize && wsRef.current) { reconnectRef.current.tries = 0; try { wsRef.current.close(); } catch {} }
   };
   const scheduleResize = () => {
     if (resizeTimer.current) clearTimeout(resizeTimer.current);
@@ -119,32 +124,22 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       sizeRef.current = { cols, rows };
       const s = session.replace(/[^A-Za-z0-9_-]/g, '');
       sessRef.current = s;
-      // stty sizes the login shell's PTY; then attach-or-create the persistent tmux
-      // session with the status bar off and the window pinned to our grid. `-A` =
-      // attach if it exists (reconnect / cross-device) else create. If tmux is
-      // missing the `if` falls through and we stay in the correctly-sized login shell.
-      // enhanced shell: launch bash with the ble.sh rcfile as the session program (new
-      // sessions only; a reattach keeps whatever shell it already has).
+      // stty sizes the login-shell PTY to our grid BEFORE tmux starts, so tmux (default
+      // window-size = latest client) sizes the window to exactly this — no `window-size
+      // manual` + `resize-window` (that froze the window at a stale size → Claude too
+      // narrow, and the side-channel resize redrew bash's prompt → double prompt). `-A -D`
+      // = attach-or-create AND detach any other client (stale clients pile up otherwise
+      // and fight over the size). Enhanced shell launches bash with the ble.sh rcfile as
+      // the session program (new sessions only; a reattach keeps its existing shell).
       const shell = enhancedRef.current ? ` bash --rcfile ${enhancedRef.current}` : '';
       ws.send(
         // TERM=xterm-256color: matches xterm.js (correct 256-colour + capabilities for
         // Claude Code) AND makes tmux emit its alt-screen enter (our reveal signal).
         `export TERM=xterm-256color; stty cols ${cols} rows ${rows} 2>/dev/null; ` +
         `if command -v tmux >/dev/null 2>&1; then ` +
-        `exec tmux new-session -A -D -s ${s}${shell} \\; set -g status off \\; set -g window-size manual \\; resize-window -x ${cols} -y ${rows}; ` +
+        `exec tmux new-session -A -D -s ${s}${shell} \\; set -g status off; ` +
         `fi\n`
       );
-      // Belt-and-suspenders: once tmux is up, FORCE the window to our grid via the
-      // side-channel exec. Proven on-box that the in-chain resize doesn't always stick
-      // (tmux 3.3a detached), but a standalone resize-window always does — and with
-      // `window-size manual` the window size is decoupled from the client, so this is
-      // authoritative even if stty didn't take. Runs once; live resizes take over after.
-      setTimeout(() => {
-        const t = termRef.current, sn = sessRef.current;
-        if (disposedRef.current || !t || !sn || !visible()) return;
-        const c = Math.max(2, (t.cols | 0) || 80), r = Math.max(2, (t.rows | 0) || 24);
-        exec(sandboxId, `tmux resize-window -t ${sn} -x ${c} -y ${r} 2>/dev/null; true`).catch(() => {});
-      }, 500);
       termRef.current?.focus();
     };
     ws.onmessage = (e: MessageEvent) => {
