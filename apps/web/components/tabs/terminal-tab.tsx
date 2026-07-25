@@ -343,6 +343,26 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
     }
   };
 
+  // Copy to the system clipboard: the current selection if there is one (desktop mouse-
+  // select), else the visible screen — mobile can't natively select the WebGL canvas, so
+  // "copy the screen and trim" is the reliable path there.
+  const copyOut = async () => {
+    const t = termRef.current; if (!t) return;
+    let text = (t.getSelection?.() || '').trim();
+    if (!text) {
+      const buf = t.buffer?.active;
+      if (buf) {
+        const rows: string[] = [];
+        for (let i = 0; i < t.rows; i++) { const ln = buf.getLine(buf.viewportY + i); if (ln) rows.push(ln.translateToString(true)); }
+        text = rows.join('\n').replace(/\s+$/, '');
+      }
+    }
+    if (!text) { setNote('nothing to copy'); setTimeout(() => setNote(null), 1500); return; }
+    try { await navigator.clipboard.writeText(text); setNote('copied ✓'); }
+    catch { setNote('clipboard blocked'); }
+    setTimeout(() => setNote(null), 1500);
+  };
+
   const pasteImage = async (blob: Blob) => {
     const ext = IMG_EXT[blob.type] || 'png';
     setNote('uploading image…');
@@ -361,7 +381,7 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
   // Register an imperative handle (keyed by the tmux session) so the mobile key-bar
   // can drive this terminal when it's the active tab.
   useEffect(() => {
-    registerTerm(session, { send, pasteImage, focus: () => termRef.current?.focus() });
+    registerTerm(session, { send, pasteImage, copy: copyOut, focus: () => termRef.current?.focus() });
     return () => unregisterTerm(session);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session]);

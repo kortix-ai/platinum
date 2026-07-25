@@ -55,6 +55,7 @@ export function MobileKeybar({ activeSession }: { activeSession: string | null }
         <KBtn label="/" onTap={() => send('/')} />
         <KBtn label="~" onTap={() => send('~')} />
         <div className="flex-1" />
+        <KBtn label="copy" onTap={() => { t()?.copy(); }} />
         <KBtn label="paste" onTap={paste} />
         <KBtn label="＋img" onTap={() => fileRef.current?.click()} />
       </div>

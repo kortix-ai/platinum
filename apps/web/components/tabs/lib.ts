@@ -19,7 +19,7 @@ export type Tab =
 // Terminal tabs register an imperative handle (keyed by their tmux session) so the
 // mobile key-bar can drive the ACTIVE terminal (send keys, paste an image, focus)
 // without prop-drilling refs through the tab layout.
-export type TermHandle = { send: (s: string) => void; pasteImage: (b: Blob) => Promise<void>; focus: () => void };
+export type TermHandle = { send: (s: string) => void; pasteImage: (b: Blob) => Promise<void>; copy: () => void; focus: () => void };
 const termRegistry = new Map<string, TermHandle>();
 export function registerTerm(key: string, h: TermHandle) { termRegistry.set(key, h); }
 export function unregisterTerm(key: string) { termRegistry.delete(key); }
@@ -77,6 +77,12 @@ const PT_BLERC = [
   '[ -f ~/.bashrc ] && . ~/.bashrc',
   // the guest PTY env can lack $USER; ble.sh warns loudly about it on start — set it.
   'export USER="${USER:-$(id -un 2>/dev/null || echo root)}"',
+  // big, deduped history → strong fish/zsh-style autosuggestions (ble.sh ghost text).
+  'export HISTSIZE=100000 HISTFILESIZE=200000 HISTCONTROL=ignoreboth:erasedups',
+  'shopt -s histappend 2>/dev/null',
+  // the sandbox IS the isolation → let Claude Code run --dangerously-skip-permissions as
+  // root (it refuses otherwise "for security reasons"; IS_SANDBOX is the sanctioned opt-in).
+  'export IS_SANDBOX=1',
   'if [ -r "$_pt_dir/ble.sh/ble.sh" ]; then',
   '  source "$_pt_dir/ble.sh/ble.sh" --attach=none 2>/dev/null',
   '  if [[ ${BLE_VERSION-} ]]; then',
