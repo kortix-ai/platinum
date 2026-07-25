@@ -190,14 +190,16 @@ systemctl enable --now platinum-alert-cron.timer
 # lane 1 previously deployed billing code while its concurrent idempotency index
 # was absent, leaving retries able to double-apply credit ledger entries.
 echo "▶ applying DB migrations (expand-only) before swap"
-# Resolve the DB url from the LIVE CP process first — that's the value systemd
-# actually loaded (already unquoted/expanded), so it can't drift from what the
-# app uses. Fall back to the env file only for a cold first-deploy when no CP is
-# running yet (strip any surrounding quotes systemd would otherwise have eaten).
-PT_PID=\$(pgrep -f 'src/server.ts' | head -1)
-PT_DBURL=\$(tr '\0' '\n' < /proc/\$PT_PID/environ 2>/dev/null | grep -m1 '^DATABASE_URL=' | cut -d= -f2-)
+# Resolve the DB URL from the env file we just rendered. It is the source of
+# truth for THIS release and may intentionally change roles/endpoints between
+# deploys. Reading an arbitrary existing `src/server.ts` PID first can select
+# the outgoing blue/green color and run migrations with stale, non-owner
+# credentials. Fall back to a live process only for legacy hand-managed boxes
+# whose env file does not contain DATABASE_URL.
+PT_DBURL=\$(grep -m1 '^DATABASE_URL=' /etc/platinum.env | cut -d= -f2- | tr -d '"')
 if [ -z "\$PT_DBURL" ]; then
-  PT_DBURL=\$(grep -m1 '^DATABASE_URL=' /etc/platinum.env | cut -d= -f2- | tr -d '"')
+  PT_PID=\$(pgrep -f 'src/server.ts' | head -1)
+  PT_DBURL=\$(tr '\0' '\n' < /proc/\$PT_PID/environ 2>/dev/null | grep -m1 '^DATABASE_URL=' | cut -d= -f2-)
 fi
 if [ -z "\$PT_DBURL" ]; then echo "FATAL: cannot resolve DATABASE_URL for migrate" >&2; exit 1; fi
 # PT_MIGRATE_LOCK_TIMEOUT bounds how long a migration WAITS for a lock before
