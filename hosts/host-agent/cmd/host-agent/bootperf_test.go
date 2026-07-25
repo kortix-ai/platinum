@@ -1,10 +1,12 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Guards the two cold-boot latency fixes from 2026-07-25. Both were found by
@@ -77,5 +79,65 @@ func TestDiskSpecIsMultiQueue(t *testing.T) {
 		if !strings.Contains(got, "image_type=raw") {
 			t.Errorf("cpu=%d: lost image_type=raw: %q", tc.cpu, got)
 		}
+	}
+}
+
+// ── cross-host transfer capability ─────────────────────────────────────────
+// The rsync fallback connects as root@<target> (host-agent runs as root) and
+// prod hosts disallow root login, so it could never succeed there. Unprobed, it
+// turned the 2026-07-21 S3 incident into 684 identical "Permission denied
+// (publickey)" failures that hid the real cause. These pin the probe's caching
+// and the "say nothing rather than guess" reporting rule.
+
+func TestHostSSHProbeCachesPerTarget(t *testing.T) {
+	sshProbeMu.Lock()
+	sshProbeCache = map[string]sshProbeResult{}
+	sshProbeCache["10.0.0.1"] = sshProbeResult{at: time.Now(), err: nil}
+	sshProbeCache["10.0.0.2"] = sshProbeResult{at: time.Now(), err: errors.New("Permission denied (publickey)")}
+	sshProbeMu.Unlock()
+
+	if err := hostSSHUsable("10.0.0.1"); err != nil {
+		t.Fatalf("cached OK target must not re-probe: %v", err)
+	}
+	if err := hostSSHUsable("10.0.0.2"); err == nil {
+		t.Fatal("cached failure must be returned, not silently retried")
+	}
+}
+
+func TestHostSSHUsableRejectsEmptyTarget(t *testing.T) {
+	if err := hostSSHUsable(""); err == nil {
+		t.Fatal("empty target must be an error, never an implicit local copy")
+	}
+}
+
+// A host that has never attempted a transfer has nothing honest to report —
+// advertising a guess is worse than staying quiet.
+func TestLastSSHProbeUnknownUntilProbed(t *testing.T) {
+	sshProbeMu.Lock()
+	sshProbeCache = map[string]sshProbeResult{}
+	sshProbeMu.Unlock()
+	if _, known := lastSSHProbe(); known {
+		t.Fatal("must report unknown before any probe has run")
+	}
+
+	sshProbeMu.Lock()
+	sshProbeCache["10.0.0.9"] = sshProbeResult{at: time.Now(), err: errors.New("denied")}
+	sshProbeMu.Unlock()
+	ok, known := lastSSHProbe()
+	if !known || ok {
+		t.Fatalf("after a failed probe want known=true ok=false, got known=%v ok=%v", known, ok)
+	}
+}
+
+// The newest probe wins, so a fixed fleet stops advertising a stale failure.
+func TestLastSSHProbeUsesNewest(t *testing.T) {
+	sshProbeMu.Lock()
+	sshProbeCache = map[string]sshProbeResult{
+		"old": {at: time.Now().Add(-time.Hour), err: errors.New("denied")},
+		"new": {at: time.Now(), err: nil},
+	}
+	sshProbeMu.Unlock()
+	if ok, known := lastSSHProbe(); !known || !ok {
+		t.Fatalf("newest (successful) probe must win, got known=%v ok=%v", known, ok)
 	}
 }

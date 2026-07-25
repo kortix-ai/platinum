@@ -9,7 +9,7 @@ import { eq, and, sql, ne, inArray } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
 import { enqueueHostCommand } from '../hostCommandPolicy';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure } from '../buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames } from '../seedBaker';
 import { sha256Hex, b32 } from '../crypto';
@@ -1491,9 +1491,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // file can materialize it from S3. Legacy host-pinned templates
       // (where host-agent had no S3 configured) leave these undefined and
       // keep working via the hostId pin.
+      // A FAILED template must always carry a reason — see
+      // buildLogsForCompletion for why `?? body.errorMessage` was not enough.
       const updateSet: Record<string, unknown> = {
         state: isDone ? 'ready' : 'failed',
-        buildLogs: (r.buildLogs as string) ?? body.errorMessage ?? null,
+        buildLogs: buildLogsForCompletion(isDone, r.buildLogs, body.errorMessage),
         contentHash: contentHash ?? null,
       };
       if (isDone && typeof r.manifestS3Key === 'string' && r.manifestS3Key.length > 0) {

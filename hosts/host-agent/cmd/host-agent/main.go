@@ -1194,6 +1194,17 @@ func heartbeatLoop(ctx context.Context) {
 			// are both non-nil (both are set together in main() when the
 			// PT_S3_* env vars are populated).
 			body["s3Configured"] = s3Client != nil && casMat != nil
+			// Same idea for the OTHER cross-host path: whether this host can ssh
+			// to a peer, which is what the rsync transfer fallback needs. The
+			// agent has no peer list to probe unprompted, so this reports the
+			// LAST real probe (taken on the first transfer to a given target).
+			// During the 2026-07-21 incident this was false on every prod host
+			// (root login disallowed) and nobody found out until 684 transfers
+			// had failed; now the first failure publishes the fact to the fleet
+			// instead of only to a log line.
+			if ok, known := lastSSHProbe(); known {
+				body["transferSsh"] = ok
+			}
 			// Actual host CPU% over the last heartbeat interval — cheap (~50 µs
 			// to read /proc/stat) and gives the CP a number it can alert on
 			// without needing per-host Prometheus scraping. Sent every tick
@@ -2242,13 +2253,25 @@ func handle(ctx context.Context, c hostCommand) {
 				break
 			}
 			out, err = exec.Command("cp", "-a", "--reflink=auto", src, p.TargetPath).CombinedOutput()
+		} else if serr := hostSSHUsable(p.TargetHost); serr != nil {
+			// Cross-host rsync needs host→host ssh, and host-agent runs as ROOT,
+			// so it connects as root@<target>. Production hosts disallow root
+			// login — so this path CANNOT succeed there. Left unprobed it turned
+			// the 2026-07-21 S3 incident into 684 identical
+			// "Permission denied (publickey)" failures that buried the real
+			// cause (archive uploads blowing their deadline) under an error
+			// about ssh keys. Probe, then fail with the truth.
+			errMsg = fmt.Sprintf("transfer: cross-host rsync unavailable on this fleet (%v). "+
+				"The supported cross-host path is S3 CAS (sandbox.fetch_snap); this rsync fallback only works "+
+				"where host→host ssh is permitted. If you are seeing this, the S3 step failed FIRST — "+
+				"check that host's s3Configured + the preceding s3.upload/fetch error, not ssh keys.", serr)
 		} else {
 			// Remote: rsync over ssh. NO trailing slash on src — without that
 			// fix the SBX dir name strips and contents scatter into the parent
 			// /vms/. With src bare, rsync recreates /vms/SBX/ remotely (matching
 			// the same-box cp -a path).
 			dst := fmt.Sprintf("%s:%s/", p.TargetHost, p.TargetPath)
-			out, err = exec.Command("rsync", "-a", "-e", "ssh -o StrictHostKeyChecking=accept-new", src, dst).CombinedOutput()
+			out, err = exec.Command("rsync", "-a", "-e", "ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes", src, dst).CombinedOutput()
 		}
 		if err != nil {
 			errMsg = fmt.Sprintf("transfer: %v: %s", err, string(out))
@@ -3906,6 +3929,67 @@ func guestReadyTimeout() time.Duration {
 // restore the historical loop-forever behaviour, or a positive N for
 // reboot-after-N-seconds).
 func guestPanicArg() string { return bootwatch.PanicArg(os.Getenv("PT_GUEST_PANIC")) }
+
+// hostSSHUsable reports whether THIS host can ssh to a peer host-agent box,
+// which is what the cross-host rsync transfer fallback needs. host-agent runs
+// as root and prod hosts refuse root login, so the honest answer there is "no"
+// — and knowing that up front is the whole point: it is advertised on every
+// heartbeat (`transferSsh`) so an operator sees it BEFORE a migration needs it,
+// instead of discovering it inside an incident.
+//
+// Result is cached per target (60 s) so a burst of transfers costs one probe.
+// BatchMode=yes guarantees it can never hang on a password prompt.
+var (
+	sshProbeMu    sync.Mutex
+	sshProbeCache = map[string]sshProbeResult{}
+)
+
+type sshProbeResult struct {
+	at  time.Time
+	err error
+}
+
+func hostSSHUsable(target string) error {
+	if target == "" {
+		return fmt.Errorf("no target host")
+	}
+	sshProbeMu.Lock()
+	if c, ok := sshProbeCache[target]; ok && time.Since(c.at) < 60*time.Second {
+		sshProbeMu.Unlock()
+		return c.err
+	}
+	sshProbeMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ssh",
+		"-o", "BatchMode=yes", "-o", "ConnectTimeout=4",
+		"-o", "StrictHostKeyChecking=accept-new",
+		target, "true").CombinedOutput()
+	if err != nil {
+		err = fmt.Errorf("ssh %s: %v: %s", target, err, strings.TrimSpace(string(out)))
+	}
+	sshProbeMu.Lock()
+	sshProbeCache[target] = sshProbeResult{at: time.Now(), err: err}
+	sshProbeMu.Unlock()
+	return err
+}
+
+// lastSSHProbe reports the most recent host→host ssh probe result, if any has
+// been taken. `known=false` means this host has never had to attempt a
+// cross-host transfer, so it has nothing honest to say — better than
+// advertising a guess.
+func lastSSHProbe() (ok bool, known bool) {
+	sshProbeMu.Lock()
+	defer sshProbeMu.Unlock()
+	var newest time.Time
+	for _, r := range sshProbeCache {
+		if r.at.After(newest) {
+			newest, ok, known = r.at, r.err == nil, true
+		}
+	}
+	return ok, known
+}
 
 // Kernel log verbosity for the guest. Silent by default (printk to the UART is
 // a measured 100ms+ of every boot); full output when PT_SERIAL_LOG=1 is set,

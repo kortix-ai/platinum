@@ -6,9 +6,9 @@ import {
 
 const cfg: Config = {
   stuckProvisioningMin: 3, hostSilentMin: 3, queueBacklogMin: 2,
-  failedWindowMin: 5, failedCountThreshold: 5, diskFullPct: 90, webhookUrl: '',
+  failedWindowMin: 5, failedCountThreshold: 5, diskFullPct: 90, recurringFailureCount: 20, webhookUrl: '',
 };
-const zero: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0 };
+const zero: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0 };
 
 describe('evaluate', () => {
   test('all-clear → no alerts', () => {
@@ -130,9 +130,9 @@ describe('probeDb / probeDbWithRetry', () => {
 
 describe('gather', () => {
   test('reports which checks failed without killing the run', async () => {
-    const sql = makeSql(['fail', 'ok', 'ok', 'ok', 'ok', 'ok', { rows: [{ n: 4 }] }]);
+    const sql = makeSql(['fail', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', { rows: [{ n: 4 }] }]);
     const g = await gather(sql, cfg);
-    expect(g.total).toBe(7);
+    expect(g.total).toBe(8);
     expect(g.failed).toEqual(['stuckProvisioning']);
     expect(g.metrics.stuckProvisioning).toBe(0);
     expect(g.metrics.cordonedOrDiskCrit).toBe(4);
@@ -226,5 +226,31 @@ describe('readConfig', () => {
     expect(c.stuckProvisioningMin).toBe(10);
     expect(c.hostSilentMin).toBe(3); // 'oops' → default
     expect(c.webhookUrl).toBe('https://x');
+  });
+});
+
+
+// ── slow-bleed detection ───────────────────────────────────────────────────
+// The shape that hid for two days: ONE error class repeating fleet-wide at a
+// low rate. 684 "Permission denied (publickey)" transfers over ~48h is ~14/hour
+// spread across hosts — never 8-in-5-minutes on a single host, so the existing
+// hostErrorSpike check could not fire by construction.
+describe('recurring failure class', () => {
+  test('a slow steady bleed alerts even though no host spikes', () => {
+    const m = { ...zero, hostErrorSpike: 2, recurringFailure: 40 };
+    const keys = evaluate(m, cfg).map(a => a.key);
+    expect(keys).toContain('recurring_failure');
+    expect(keys).not.toContain('host_error_spike');
+  });
+
+  test('routine noise below the threshold stays quiet', () => {
+    expect(evaluate({ ...zero, recurringFailure: cfg.recurringFailureCount - 1 }, cfg)
+      .map(a => a.key)).not.toContain('recurring_failure');
+  });
+
+  test('the alert names the query an operator should run next', () => {
+    const a = evaluate({ ...zero, recurringFailure: 99 }, cfg).find(x => x.key === 'recurring_failure')!;
+    expect(a.message).toContain('host_events');
+    expect(a.severity).toBe('warning');
   });
 });

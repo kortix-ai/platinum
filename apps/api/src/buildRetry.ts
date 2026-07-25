@@ -64,3 +64,32 @@ export function isTerminalBuildFailure(errorMessage?: string | null, buildLogs?:
     /no space left on device|enospc/.test(s)
   );
 }
+
+// What a template's build_logs column must contain after a build COMPLETES.
+//
+// `templates` has no error_message column, so build_logs is the ONLY channel the
+// dashboard, the API and the customer have for "why did this fail". The previous
+// inline expression was `result.buildLogs ?? errorMessage`, and `??` treats an
+// EMPTY STRING as present — so a failure that produced no output persisted a
+// BLANK reason and surfaced as a bare "Build failed". That is the opaque failure
+// Kortix hit 129 times in 14 days; on our side 5 failed templates in the same
+// window have a zero-length build_logs.
+//
+// Rules:
+//   - success            → the log as produced (null when there is none)
+//   - failure + log      → log, then the error appended (the tail says WHERE, the
+//                          message says WHAT — both are useful, neither is enough)
+//   - failure, no log    → the error alone
+//   - failure, nothing   → a sentence that still tells an operator where to look
+// A failed template can therefore never again reach a customer with no reason.
+export function buildLogsForCompletion(
+  isDone: boolean,
+  rawBuildLogs?: unknown,
+  errorMessage?: string | null,
+): string | null {
+  const raw = typeof rawBuildLogs === 'string' ? rawBuildLogs : '';
+  if (isDone) return raw || null;
+  const reason = (errorMessage ?? '').trim()
+    || 'build failed with no error message and no output — check the host agent journal for this command id';
+  return raw.trim() ? `${raw.replace(/\s+$/, '')}\n\n[build failed] ${reason}` : `[build failed] ${reason}`;
+}

@@ -37,6 +37,7 @@ export interface Config {
   failedWindowMin: number;
   failedCountThreshold: number;
   diskFullPct: number;
+  recurringFailureCount: number;
   webhookUrl: string;
 }
 
@@ -55,6 +56,10 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     failedWindowMin:      num('PT_ALERT_FAILED_WINDOW_MIN', 5),
     failedCountThreshold: num('PT_ALERT_FAILED_COUNT', 5),
     diskFullPct:          num('PT_ALERT_DISK_FULL_PCT', 90),
+    // 20/hour of ONE identical error class. Well above routine noise (a handful
+    // of transient build retries) and far below the ~14/hour × 48h bleeds that
+    // went unseen — those trip it inside the first two hours.
+    recurringFailureCount: num('PT_ALERT_RECURRING_FAILURE_COUNT', 20),
     webhookUrl:           env.PT_ALERT_WEBHOOK_URL ?? '',
   };
 }
@@ -70,6 +75,13 @@ export interface Metrics {
   // Added after the 2026-07-21 archive storm (invisible for 90 min):
   hostErrorSpike: number;   // max error host_events on ANY single host in 5 min
   cordonedOrDiskCrit: number; // hosts auto-cordoned or actually >92% disk-used
+  // Added 2026-07-25: the SLOW-BLEED shape the spike check structurally cannot
+  // see. 684 identical "transfer: Permission denied (publickey)" failures ran
+  // for two days at ~14/hour spread over both hosts — never 8-in-5-min on one
+  // host, so hostErrorSpike never fired and nobody noticed until a fleet audit.
+  // Same window caught 813 archive-upload deadline failures. Counts the LARGEST
+  // single repeated error class over a full hour, fleet-wide.
+  recurringFailure: number;
 }
 
 // A DB-liveness probe that is deliberately NOT one of the 7 checks: it is the
@@ -139,6 +151,14 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
         SELECT count(*) AS cnt FROM host_events
          WHERE severity = 'error' AND ts > now() - make_interval(mins => 5)
          GROUP BY host_id) x`],
+    // ONE error class repeating fleet-wide for an hour. Grouped by the first 60
+    // chars of the message so "transfer: … Permission denied" collapses into a
+    // single class regardless of which sandbox/host it names. This is the check
+    // that would have caught the publickey and S3-deadline bleeds on day one.
+    ['recurringFailure', sql`SELECT COALESCE(max(cnt), 0)::int AS n FROM (
+        SELECT count(*) AS cnt FROM host_events
+         WHERE severity = 'error' AND ts > now() - make_interval(mins => 60)
+         GROUP BY left(message, 60)) x`],
     // A host the reconciler auto-cordoned, or one whose ACTUAL disk-used (not
     // just allocation) crossed the danger band — either means it can't safely
     // take new work and a human should look.
@@ -148,7 +168,7 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
                OR COALESCE((1 - (metadata->'diskUsage'->>'fsAvailBytes')::float
                               / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) > 92)`],
   ];
-  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0 };
+  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0 };
   const failed: (keyof Metrics)[] = [];
   const settled = await Promise.allSettled(checks.map(([, q]) => q));
   settled.forEach((r, i) => {
@@ -192,6 +212,9 @@ export function evaluate(m: Metrics, cfg: Config): Alert[] {
   if (m.hostErrorSpike >= 8)
     alerts.push({ key: 'host_error_spike', severity: 'critical', count: m.hostErrorSpike,
       message: `a single host emitted ${m.hostErrorSpike} error events in 5m (host melting down — e.g. an archive/backup storm; check host_events)` });
+  if (m.recurringFailure >= cfg.recurringFailureCount)
+    alerts.push({ key: 'recurring_failure', severity: 'warning', count: m.recurringFailure,
+      message: `one error class repeated ${m.recurringFailure}× in the last hour fleet-wide — a slow bleed the 5m spike check cannot see; run: SELECT left(message,60), count(*) FROM host_events WHERE severity='error' AND ts > now() - interval '1 hour' GROUP BY 1 ORDER BY 2 DESC LIMIT 5` });
   if (m.cordonedOrDiskCrit > 0)
     alerts.push({ key: 'host_cordoned', severity: 'critical', count: m.cordonedOrDiskCrit,
       message: `${m.cordonedOrDiskCrit} host(s) auto-cordoned or >92% disk-used — cannot safely take new work` });

@@ -5,8 +5,8 @@
 // If someone reverts BUILD_MAX_ATTEMPTS to 1 or loosens the classifier, the 18.9%
 // customer-visible build-failure rate returns; these assertions catch that.
 
-import { test, expect } from 'bun:test';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure } from './buildRetry';
+import { test, expect, describe } from 'bun:test';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion } from './buildRetry';
 
 test('build retry budget is >1 (never silently reverts to no-retry)', () => {
   expect(BUILD_MAX_ATTEMPTS).toBeGreaterThan(1);
@@ -66,4 +66,49 @@ for (const [name, err, logs] of TERMINAL) {
 test('classifier reads the errorMessage too, not just logs (boot-test reason lands in errMsg)', () => {
   expect(isTerminalBuildFailure('template built but failed boot test: ...', null)).toBe(true);
   expect(isTerminalBuildFailure(null, null)).toBe(false); // no signal → transient (retry)
+});
+
+// ── build_logs is the only "why did it fail" channel ────────────────────────
+// Regression guard for the opaque-failure bug: `result.buildLogs ?? errorMessage`
+// let an EMPTY-STRING log win over a real error message, so failed templates
+// reached customers as a bare "Build failed" with no detail (5 such rows in 14
+// days on our side; 129 on Kortix's).
+describe('buildLogsForCompletion', () => {
+  test('failure with NO logs still carries the error message', () => {
+    const out = buildLogsForCompletion(false, '', 'podman build: exit status 1');
+    expect(out).toContain('podman build: exit status 1');
+    expect(out!.trim().length).toBeGreaterThan(0);
+  });
+
+  test('empty string does not win over the error (the actual bug)', () => {
+    // `'' ?? msg` === '' — the exact expression that shipped.
+    expect(buildLogsForCompletion(false, '', 'boom')).not.toBe('');
+  });
+
+  test('failure with logs keeps the tail AND appends the error', () => {
+    const out = buildLogsForCompletion(false, 'STEP 12/31: RUN apt-get install\nE: Unable to fetch', 'exit status 100');
+    expect(out).toContain('E: Unable to fetch');   // where it died
+    expect(out).toContain('exit status 100');      // what died
+  });
+
+  test('failure with neither still tells an operator where to look', () => {
+    const out = buildLogsForCompletion(false, undefined, null);
+    expect(out).toContain('no error message and no output');
+    expect(out).toContain('host agent journal');
+  });
+
+  test('success passes the log through untouched, null when empty', () => {
+    expect(buildLogsForCompletion(true, 'built ok')).toBe('built ok');
+    expect(buildLogsForCompletion(true, '')).toBeNull();
+  });
+
+  test('a failed build can NEVER produce an empty reason', () => {
+    for (const logs of ['', '   ', '\n\n', undefined, null, 42 as unknown]) {
+      for (const err of ['', '   ', null, undefined, 'real error']) {
+        const out = buildLogsForCompletion(false, logs, err as string | null);
+        expect(out).not.toBeNull();
+        expect(out!.trim().length).toBeGreaterThan(10);
+      }
+    }
+  });
 });
