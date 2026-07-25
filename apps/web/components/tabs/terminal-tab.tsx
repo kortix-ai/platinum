@@ -27,6 +27,12 @@ type Props = { sandboxId: string; session: string; active: boolean };
 // (create OR reattach). We use that as the "screen is ready, reveal it" signal.
 const ALT_SCREEN = '\x1b[?1049h';
 const ALT_BYTES = [0x1b, 0x5b, 0x3f, 0x31, 0x30, 0x34, 0x39, 0x68];
+// Turn OFF every mouse/focus tracking mode. If an app leaves mouse tracking on (e.g.
+// Claude Code's server crashes without resetting it), the shell fills with "35;27;1M…"
+// — those are mouse-move reports echoed as text. We reset xterm's modes on focus.
+const MOUSE_RESET = '\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l';
+// A chunk from xterm's input that is a mouse report (SGR "ESC[<…" or legacy "ESC[M…").
+const isMouseReport = (d: string) => d.charCodeAt(0) === 0x1b && d[1] === '[' && (d[2] === '<' || d[2] === 'M');
 function indexOfBytes(hay: Uint8Array, needle: number[]): number {
   outer: for (let i = 0; i + needle.length <= hay.length; i++) {
     for (let j = 0; j < needle.length; j++) if (hay[i + j] !== needle[j]) continue outer;
@@ -173,6 +179,7 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
         }
       }
     };
+    const onFocusReset = () => { try { termRef.current?.write(MOUSE_RESET); } catch {} };
     loadXterm().then(() => {
       if (disposedRef.current || !hostRef.current) return;
       const W = window as any;
@@ -198,8 +205,9 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       try { fit.fit(); } catch {}
       termRef.current = term; fitRef.current = fit;
 
-      // stdin → WS.
-      term.onData((d: string) => send(d));
+      // stdin → WS. Drop mouse reports so a leaked mouse mode can't spew "35;x;yM…"
+      // into the shell (the wheel scrolls xterm's own scrollback instead).
+      term.onData((d: string) => { if (!isMouseReport(d)) send(d); });
 
       ro = new ResizeObserver(() => scheduleResize());
       ro.observe(hostRef.current);
@@ -207,6 +215,9 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       // capture-phase so we beat xterm's textarea to image pastes
       pasteEl = hostRef.current;
       pasteEl.addEventListener('paste', onPasteNative, true);
+      // Returning to the tab clears any leaked mouse/focus tracking so the screen
+      // isn't spewing reports — also restores native wheel scroll.
+      window.addEventListener('focus', onFocusReset);
 
       connect();
     });
@@ -217,6 +228,7 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       if (readyTimer.current) { clearTimeout(readyTimer.current); readyTimer.current = null; }
       try { ro?.disconnect(); } catch {}
       try { pasteEl?.removeEventListener('paste', onPasteNative, true); } catch {}
+      try { window.removeEventListener('focus', onFocusReset); } catch {}
       try { wsRef.current?.close(); } catch {}
       try { termRef.current?.dispose(); } catch {}
       termRef.current = null;
