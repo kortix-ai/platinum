@@ -2,6 +2,7 @@
 
 import { Hono } from 'hono';
 import { db, sql, preflightDB } from './db/client';
+import { denyUnlessBootstrapped } from './hostBootstrapAuth';
 import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx } from './auth';
 import { requiredScope, scopeAllows, terminalScopeAllowed } from './scopes';
@@ -167,9 +168,13 @@ app.onError((err: any, c: any) => {
   return c.json({ error: m.slice(0, 500), code: 'internal' }, 500);
 });
 
-// Public installer for new sandbox hosts. The operator runs
-//   curl -fsSL https://api.<dom>/install.sh | sudo bash -s -- <BOOTSTRAP_TOKEN> [API_URL]
+// Installer for new sandbox hosts. The operator runs
+//   curl -fsSL -H "Authorization: Bearer <BOOTSTRAP_TOKEN>" https://api.<dom>/install.sh \
+//     | sudo bash -s -- <BOOTSTRAP_TOKEN> [API_URL]
 // on a fresh Ubuntu 24.04 bare-metal box and the box joins the cluster.
+// NOT public: the generated script embeds the fleet S3 credentials, the shared
+// vsock-rpc token and (when configured) the cluster migration SSH private key,
+// so it is gated on the same bootstrap token as the bundle download.
 // Script is generated server-side so the hard-coded URLs match this CP.
 // Source version stamp. Computed once at process start. Sources, in order:
 //   1. PT_SOURCE_VERSION env var (set by the deploy script if you want
@@ -240,21 +245,10 @@ const VERSION_FILE_PATH = (() => {
 // the whole repo with apps/). Install on a fresh host: ~15 s of bootstrap
 // + ~0 s for binaries (already built).
 app.get('/install/source.tar.gz', async (c) => {
-  const token = c.req.query('token') ?? '';
-  if (!token.startsWith('htok_')) return c.text('forbidden: bootstrap token required', 403);
-  // sha256-hex the token and look up the unused/unexpired row, same as
-  // auth.ts authenticate() does — but DON'T mark it used; that's the
-  // /register handler's job.
-  const enc = new TextEncoder().encode(token);
-  const digest = await crypto.subtle.digest('SHA-256', enc);
-  const tokenHash = Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
-  const { hostBootstrapTokens } = await import('./db/schema');
-  const { eq } = await import('drizzle-orm');
-  const [row] = await db.select().from(hostBootstrapTokens)
-    .where(eq(hostBootstrapTokens.tokenHash, tokenHash)).limit(1);
-  if (!row || row.usedAt || row.expiresAt.getTime() < Date.now()) {
-    return c.text('forbidden: token invalid or expired', 403);
-  }
+  // Shared with /install.sh — see hostBootstrapAuth.ts. Side-effect free:
+  // the token is consumed by /internal/hosts/register, not by the download.
+  const denied = await denyUnlessBootstrapped(c);
+  if (denied) return c.text(denied, 403);
   // Repo root: CP runs from /opt/platinum/apps/api (per the systemd unit),
   // so the source tree is two levels up. Streamed with tar | gzip — no
   // intermediate file, scales to 100 MB+ without buffering.
@@ -346,6 +340,12 @@ async function cpPublicIp(): Promise<string> {
 }
 
 app.get('/install.sh', async (c) => {
+  // AUTH FIRST — before any process.env secret is read and before cpPublicIp()
+  // does its outbound fetch. This script embeds the fleet S3 access/secret pair,
+  // the shared vsock-rpc token and (when set) the cluster migration SSH private
+  // key; it is an authenticated artifact, not a public one.
+  const denied = await denyUnlessBootstrapped(c);
+  if (denied) return c.text(denied, 403);
   const apiUrl = process.env.PT_PUBLIC_API_URL
     ?? `https://${c.req.header('host') ?? 'api.platinum.dev'}`;
   // Split-box vsock-rpc :18048 wiring — injected ONLY when the CP runs the proxy
@@ -420,7 +420,8 @@ fi
 ` : '';
   const body = `#!/usr/bin/env bash
 # Platinum host installer. Idempotent. Tested on Ubuntu 24.04 + 26.04 bare metal.
-# Usage:  curl -fsSL ${apiUrl}/install.sh | sudo bash -s -- <BOOTSTRAP_TOKEN> [API_URL] [REGION] [ZONE]
+# Usage:  curl -fsSL -H "Authorization: Bearer <BOOTSTRAP_TOKEN>" ${apiUrl}/install.sh \\
+#           | sudo bash -s -- <BOOTSTRAP_TOKEN> [API_URL] [REGION] [ZONE]
 set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "run as root (sudo)"; exit 1; }
 

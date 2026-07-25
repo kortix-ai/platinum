@@ -49,7 +49,8 @@ S3 CAS — re-bake the default-template warm template after):
    the data partitions must be free + unmounted.
 2. **Run the one-command installer — that's the whole thing:**
    ```
-   curl -fsSL https://api.<dom>/install.sh | sudo bash -s -- <BOOTSTRAP_TOKEN> [API_URL] [REGION] [ZONE]
+   curl -fsSL -H "Authorization: Bearer <BOOTSTRAP_TOKEN>" https://api.<dom>/install.sh \
+     | sudo bash -s -- <BOOTSTRAP_TOKEN> [API_URL] [REGION] [ZONE]
    ```
    `01-bootstrap.sh` (which the installer calls) **auto-detects the free NVMe data
    partitions and builds the full-capacity `pt-data` volume itself** (RAID0 → xfs

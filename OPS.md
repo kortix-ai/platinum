@@ -195,7 +195,7 @@ errors: that is why `log` mode exists.
 
 ## 5. Daily-ops cheat sheet
 
-**Add a host:** super-admin → `POST /v1/admin/hosts/bootstrap-tokens`, get `htok_…`, run `curl $API/install.sh | sudo bash -s -- $TOK $API [REGION] [ZONE]` on the new box. Installer fetches the guest kernel (vmlinux), installs Cloud Hypervisor + virtiofsd + zstd (for in-rootfs kernel module decompression), reboots, then the host-agent's self-test runs eleven checks before flipping the host to `ready`. If self-test fails the host stays in `verifying` indefinitely with the failure logged via `journalctl -u platinum-host-agent` — common causes: missing `vmlinux` (re-run `get-vmlinux.sh`), missing `linux-modules-extra-$(uname -r)` (apt-install it), or template-from-docker.sh not at `/opt/platinum/infra/scripts/`.
+**Add a host:** super-admin → `POST /v1/admin/hosts/bootstrap-tokens`, get `htok_…`, run `curl -fsSL -H "Authorization: Bearer $TOK" $API/install.sh | sudo bash -s -- $TOK $API [REGION] [ZONE]` on the new box (the script embeds fleet S3 + vsock credentials, so the download is gated on the same token). Installer fetches the guest kernel (vmlinux), installs Cloud Hypervisor + virtiofsd + zstd (for in-rootfs kernel module decompression), reboots, then the host-agent's self-test runs eleven checks before flipping the host to `ready`. If self-test fails the host stays in `verifying` indefinitely with the failure logged via `journalctl -u platinum-host-agent` — common causes: missing `vmlinux` (re-run `get-vmlinux.sh`), missing `linux-modules-extra-$(uname -r)` (apt-install it), or template-from-docker.sh not at `/opt/platinum/infra/scripts/`.
 
 **Drain a host:** `POST /v1/admin/hosts/:id/state {state:'draining'}` (scheduler skips it; existing sandboxes keep running).
 

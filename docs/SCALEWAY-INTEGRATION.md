@@ -109,7 +109,7 @@ runcmd:
   - |
     export API_URL='${CP_PUBLIC_URL}'
     export TOKEN='${BOOTSTRAP_TOKEN}'   # htok_… already minted in step 4
-    curl -fsSL "$API_URL/install.sh" | sudo bash -s -- "$TOKEN" "$API_URL"
+    curl -fsSL -H "Authorization: Bearer $TOKEN" "$API_URL/install.sh" | sudo bash -s -- "$TOKEN" "$API_URL"
 ```
 
 The installer already exists (the one we serve at `/install.sh`). cloud-init runs as root post-boot, so no extra plumbing.

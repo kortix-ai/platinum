@@ -170,7 +170,9 @@ sudo systemctl enable --now platinum-{network,control-plane,host-agent,edge-prox
 Add a sandbox host from the dashboard (super-admin → **Cluster → + add host**):
 
 ```bash
-curl -fsSL $API/install.sh | sudo bash -s -- htok_… $API                # self-registers in ~5 s
+TOK=htok_…   # mint from the dashboard, or POST /v1/admin/hosts/bootstrap-tokens
+curl -fsSL -H "Authorization: Bearer $TOK" $API/install.sh \
+  | sudo bash -s -- $TOK $API                                          # self-registers in ~5 s
 ```
 
 Full guide + split-box topology + Caddy/TLS in [`DEPLOY.md`](DEPLOY.md).
