@@ -112,3 +112,25 @@ describe('buildLogsForCompletion', () => {
     }
   });
 });
+
+// ── permanent git failures must fail FAST ──────────────────────────────────
+// Every git-clone build failure on prod in 14 days was `remote: Repository not
+// found.` — a repo that does not exist is still missing on attempt 3, so the
+// retry default burned ~20 builds (6-9 min each) and delayed the real signal.
+describe('git source failures', () => {
+  test('Repository not found is terminal — no retry', () => {
+    expect(isTerminalBuildFailure('podman build: exit status 128',
+      "STEP 9/31: RUN git clone 'https://api.example/v1/git/abc.git'\nremote: Repository not found.\nfatal: repository not found")).toBe(true);
+  });
+
+  test('auth failures are terminal — a credential does not fix itself', () => {
+    expect(isTerminalBuildFailure(null, 'fatal: Authentication failed for https://git.example/x.git')).toBe(true);
+    expect(isTerminalBuildFailure(null, "fatal: could not read Username for 'https://git.example': No such device")).toBe(true);
+  });
+
+  test('but a NETWORK blip against the same endpoint still retries', () => {
+    expect(isTerminalBuildFailure(null, "fatal: unable to access 'https://git.example/x.git': Could not resolve host: git.example")).toBe(false);
+    expect(isTerminalBuildFailure(null, "fatal: unable to access 'https://git.example/x.git': Connection timed out")).toBe(false);
+    expect(isTerminalBuildFailure(null, 'error: RPC failed; HTTP 503 curl 22')).toBe(false);
+  });
+});

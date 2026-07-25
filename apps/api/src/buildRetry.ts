@@ -61,7 +61,17 @@ export function isTerminalBuildFailure(errorMessage?: string | null, buildLogs?:
     /operation not permitted|unsupported architecture|unsupported .* arch/.test(s) ||
     // Disk full: the SAME host will fail the rerun immediately — this needs operator
     // GC or a different host, not a blind retry against the same full disk.
-    /no space left on device|enospc/.test(s)
+    /no space left on device|enospc/.test(s) ||
+    // The SOURCE REPO doesn't exist / won't authenticate. Measured on prod
+    // 2026-07-25: every one of the 10 git-clone build failures in 14 days was
+    // `remote: Repository not found.` from the warm-repo bake step cloning the
+    // caller's own git endpoint. A missing repo is missing on attempt 3 too, so
+    // the denylist default (retry) burned ~20 extra builds — 6-9 minutes of
+    // build capacity each — and delayed the real signal by two more attempts.
+    // Deliberately anchored on git's own wording so a NETWORK blip against the
+    // same endpoint ("Could not resolve host", "Connection timed out", 503)
+    // still retries: those are transient, a 404 is not.
+    /repository not found|could not read username|authentication failed|access denied|permission denied \(publickey\)|invalid username or password/.test(s)
   );
 }
 
