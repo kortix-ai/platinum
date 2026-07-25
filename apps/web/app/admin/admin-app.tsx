@@ -408,6 +408,18 @@ const stateColour = (state) => ({
 }[state] || 'b-mut');
 const Badge = ({ state, children }) => html`<span class=${`badge ${stateColour(state)}`}>${children ?? state}</span>`;
 
+// Tri-state (true / false / null=UNKNOWN) badge for host-reported CAPABILITY
+// flags — reflinkSupported, autoRootfsSizing (schema.ts, report-only,
+// 2026-07-25). Distinct from Badge/stateColour above (a closed vocabulary of
+// STATE strings): these are plain booleans where null is a real third state
+// (older agent, or not yet probed this boot) that must NEVER be rendered the
+// same as false. b-run=supported, b-err=explicitly unsupported (a real perf
+// regression worth flagging red, not just idle), b-mut=unknown/not probed.
+const TriBadge = ({ value, yes = 'yes', no = 'no', unknown = '?', title }) => html`
+  <span class=${`badge ${value === true ? 'b-run' : value === false ? 'b-err' : 'b-mut'}`} title=${title || ''}>
+    ${value === true ? yes : value === false ? no : unknown}
+  </span>`;
+
 const Card = ({ className = '', title, action, children }) => html`
   <div class=${`frame ${className}`}>
     ${title && html`
@@ -931,6 +943,13 @@ const HostCard = ({ h, onAction, newest }) => {
             : null)}
       </div>
 
+      <div class="mt-1.5 flex items-center gap-1 text-[11px]">
+        <span class="text-zinc-500">reflink</span>
+        <${TriBadge} value=${h.reflinkSupported} yes="cow" no="no cow" title=${h.reflinkSupported === false ? (h.reflinkProbeError || 'reflink/CoW unsupported on this host') : (h.reflinkSupported === true ? 'copy-on-write reflinks supported' : 'not yet probed')} />
+        <span class="text-zinc-500 ml-2">autosize</span>
+        <${TriBadge} value=${h.autoRootfsSizing} title="host-agent can auto-size template rootfs from actual disk usage (report-only — not yet routed on)" />
+      </div>
+
       <div class="mt-2 space-y-1.5 text-[11px]">
         <div>
           <div class="flex justify-between text-zinc-500"><span><${Cpu} className="w-3 h-3 inline mr-1" strokeWidth=${1.5}/>cpu sold</span><span class="tabular-nums">${h.cpuAllocated}/${h.cpuTotal}</span></div>
@@ -983,7 +1002,7 @@ const HostsTable = ({ hosts, onAction }) => {
     <table class="w-full text-xs data-table">
       <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
         <th></th>
-        <th>id</th><th>region · dc/zone · family</th><th>state</th>
+        <th>id</th><th>region · dc/zone · family</th><th>state</th><th>reflink</th>
         <th>cpu</th><th>ram</th><th>disk</th><th>heartbeat</th><th>agent</th><th></th>
       </tr></thead>
       <tbody class="divide-y divide-zinc-900">${hosts.map(h => html`
@@ -997,6 +1016,7 @@ const HostsTable = ({ hosts, onAction }) => {
             <td class="text-zinc-300">${h.id.slice(0, 24)}</td>
             <td class="text-zinc-400">${h.publicRegion || h.region} · ${h.region}/${h.zone} · ${h.family || '—'}</td>
             <td><${Badge} state=${h.state} /></td>
+            <td><${TriBadge} value=${h.reflinkSupported} yes="cow" no="no cow" title=${h.reflinkSupported === false ? (h.reflinkProbeError || 'reflink/CoW unsupported') : (h.reflinkSupported === true ? 'copy-on-write reflinks supported' : 'not yet probed')} /></td>
             <td class="tabular-nums">${h.cpuAllocated}/${h.cpuTotal}</td>
             <td class="tabular-nums">${(h.ramAllocatedMb/1024).toFixed(1)}/${(h.ramTotalMb/1024).toFixed(1)}g</td>
             <td class="tabular-nums">${h.diskAllocatedGb}/${h.diskTotalGb}g</td>
@@ -1007,7 +1027,7 @@ const HostsTable = ({ hosts, onAction }) => {
           ${openId === h.id && html`
             <tr class="bg-zinc-950/30">
               <td></td>
-              <td colSpan="9" class="pb-3"><${HostStoragePanel} host=${h} /></td>
+              <td colSpan="10" class="pb-3"><${HostStoragePanel} host=${h} /></td>
             </tr>`}
         <//>`)}</tbody></table></div>`;
 };
@@ -2259,7 +2279,15 @@ const TemplateRow = ({ tpl, hosts, token, onAction }) => {
   const tone = ToneCls[cls.tone];
   const live  = tpl.liveSbx ?? 0;
   const total = tpl.totalSbx ?? 0;
-  const sizeStr = tpl.totalSizeBytes ? fmtBytes(tpl.totalSizeBytes) : (tpl.image ? '' : '?');
+  // totalSizeBytes (CAS manifest) is the primary source; rootfsSizeBytes
+  // (P8, inert — the build's own stat() right after creating the rootfs) is
+  // the fallback, so a legacy non-chunked template still shows a real size
+  // instead of blank/'?'. Distinguished in the tooltip so operators know
+  // which measurement they're looking at.
+  const sizeStr = tpl.totalSizeBytes ? fmtBytes(tpl.totalSizeBytes)
+    : tpl.rootfsSizeBytes ? fmtBytes(tpl.rootfsSizeBytes)
+    : (tpl.image ? '' : '?');
+  const sizeTip = tpl.totalSizeBytes ? 'CAS manifest size' : tpl.rootfsSizeBytes ? 'on-disk rootfs size (not yet chunked)' : '';
   const lastUsed = tpl.lastUsedAt ? ageStr2(tpl.lastUsedAt) : '—';
 
   const onChunkify = async () => {
@@ -2304,7 +2332,7 @@ const TemplateRow = ({ tpl, hosts, token, onAction }) => {
       </div>
       <span class="text-zinc-300 tabular-nums text-right">${live}</span>
       <span class="text-zinc-600 tabular-nums text-right">${total}</span>
-      <span class="text-zinc-600 tabular-nums text-right">${sizeStr}</span>
+      <span class="text-zinc-600 tabular-nums text-right" title=${sizeTip}>${sizeStr}</span>
       <span class="text-zinc-500 text-[9px] truncate">last ${lastUsed} · age ${ageStr2(tpl.createdAt)}</span>
       <div class="flex items-center gap-1 shrink-0 justify-end">
         ${!tpl.manifestS3Key && live > 0 && html`

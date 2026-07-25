@@ -2,6 +2,12 @@
 Description=Platinum host agent
 After=network-online.target
 Wants=network-online.target
+# The data root holds every template/snapshot/VM rootfs the agent clones, sizes,
+# and reaps. Order the agent AFTER that mount and make its presence a requirement,
+# so the agent never starts against a not-yet-mounted (empty) data root — which
+# would make the reaper's explicit `.last-used` grandfather + eviction sweeps run
+# over a bare directory. Harmless no-op if /var/platinum/data is not a separate mount.
+RequiresMountsFor=/var/platinum/data
 # Fire a failure alert if the agent crash-loops into the failed state.
 # The referenced unit is a no-op unless PT_ONFAILURE_URL is set in host.env.
 OnFailure=platinum-host-agent-alert.service

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -42,6 +43,101 @@ const LocalChunkDir = "/var/platinum/data/cas-chunks"
 // (256 sub-dirs * a few thousand files each instead of one fat dir).
 func LocalChunkPath(sha string) string {
 	return path.Join(LocalChunkDir, sha[:2], sha)
+}
+
+// zeroChunkBuf is a fixed all-zero buffer, one ChunkSize long. Sliced
+// (never mutated) wherever we need to reason about or hash an all-zero
+// chunk's logical bytes without allocating or touching disk.
+var zeroChunkBuf [ChunkSize]byte
+
+// zeroChunkFullSHA is the sha256 (lowercase hex) of a full ChunkSize
+// all-zero buffer, computed once at package init since it's the sha
+// every non-tail all-zero chunk in every manifest carries — by far the
+// common case (every chunk except at most the last one per template).
+var zeroChunkFullSHA = func() string {
+	h := sha256.Sum256(zeroChunkBuf[:])
+	return hex.EncodeToString(h[:])
+}()
+
+// zeroChunkTailSHACache memoizes the sha256 of an all-zero buffer for
+// chunk lengths OTHER than the full ChunkSize — i.e. the possibly-short
+// tail chunk (manifest.TotalSize % ChunkSize). A given host materializes
+// a bounded set of distinct templates, so this cache stays tiny (one
+// entry per distinct tail length ever seen) — nothing like a per-chunk
+// cost, and computed lazily so package init doesn't need to guess which
+// tail lengths will show up.
+var (
+	zeroChunkTailSHAMu    sync.RWMutex
+	zeroChunkTailSHACache = map[int]string{}
+)
+
+// zeroChunkSHAForLength returns the sha256 (lowercase hex) of an all-zero
+// buffer of exactly `length` bytes. Callers must have already validated
+// 0 < length <= ChunkSize (IsZeroChunkSHA does this); this helper trusts
+// its caller and just does the lookup/compute.
+func zeroChunkSHAForLength(length int) string {
+	if length == ChunkSize {
+		return zeroChunkFullSHA
+	}
+	zeroChunkTailSHAMu.RLock()
+	v, ok := zeroChunkTailSHACache[length]
+	zeroChunkTailSHAMu.RUnlock()
+	if ok {
+		return v
+	}
+
+	h := sha256.Sum256(zeroChunkBuf[:length])
+	v = hex.EncodeToString(h[:])
+
+	zeroChunkTailSHAMu.Lock()
+	zeroChunkTailSHACache[length] = v
+	zeroChunkTailSHAMu.Unlock()
+	return v
+}
+
+// IsZeroChunkSHA reports whether sha (a lowercase-hex sha256 digest, the
+// same shape as a Manifest.Chunks entry) is the hash of an all-zero chunk
+// of exactly `length` bytes. materialize uses this to decide whether a
+// chunk can be skipped entirely — left as the sparse hole the .tmp file's
+// initial truncate already created — instead of fetched and WriteAt'd.
+//
+// HARD length guard: length must be in (0, ChunkSize]. Every real chunk
+// length manifest.chunkSizeFor ever produces falls in that range (either
+// the full ChunkSize or a positive short tail); a length outside it means
+// the caller passed something we don't trust. We refuse the match rather
+// than risk comparing sha against the WRONG length's zero-sha — that
+// mismatch-of-lengths is the one way a "match" here could silently paper
+// over real, non-zero content (sha256 of an all-zero N-byte buffer is a
+// different digest for every distinct N, so getting the length wrong,
+// not a hash collision, is the realistic failure mode this guards).
+func IsZeroChunkSHA(sha string, length int) bool {
+	if length <= 0 || length > ChunkSize {
+		return false
+	}
+	return sha == zeroChunkSHAForLength(length)
+}
+
+// fullVerifyEnabled reports whether PT_CAS_VERIFY_FULL is set, gating the
+// opt-in full-content verify pass after materialize.
+//
+// Unset (default): materialize relies on per-chunk sha equivalence —
+// every fetched chunk's sha256 is already checked against the manifest in
+// fetchChunk, and every skipped chunk's sha is checked against the exact-
+// length zero-sha by IsZeroChunkSHA above — which is strictly stronger
+// than the pre-existing local-cache trust model (length-only). No extra
+// read happens in this mode.
+//
+// Set: after materializing, re-read the resulting file honestly
+// (SHA256File) and compare it against an incremental hash built while
+// materializing (zero regions folded in analytically, everything else
+// read back). A mismatch means the zero-skip bookkeeping itself diverged
+// from what actually landed on disk — see materializeAttempt.
+func fullVerifyEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("PT_CAS_VERIFY_FULL"))) {
+	case "1", "true", "on", "yes":
+		return true
+	}
+	return false
 }
 
 // primeLocalCache writes `data` into /var/platinum/data/cas-chunks/<sha>
@@ -107,6 +203,40 @@ type Materializer struct {
 	// caller blocks on the first's WaitGroup and reads the shared error.
 	mu       sync.Mutex
 	inflight map[string]*materializeJob
+
+	// testChunkDir overrides LocalChunkDir for this instance when
+	// non-empty. Production callers (NewMaterializer) never set it, so
+	// they keep using the real /var/platinum/data/cas-chunks path — this
+	// exists purely so tests can point the local chunk cache at a
+	// t.TempDir() instead of requiring write access to a real,
+	// root-owned system path.
+	testChunkDir string
+
+	// testForceVerifyMismatch, when non-nil, lets a test simulate an
+	// incremental-hash/actual-disk divergence without needing a real
+	// corrupted chunk (which the zero-skip design otherwise makes hard to
+	// produce honestly — see materialize_test.go). Called with the
+	// allowZeroSkip value of the in-progress attempt; returning true
+	// forces that attempt's full-verify check to report a mismatch. nil
+	// in every production path.
+	testForceVerifyMismatch func(allowZeroSkip bool) bool
+}
+
+// chunkDirPath returns the local chunk cache directory this instance
+// uses: testChunkDir when set (tests only), otherwise the real
+// LocalChunkDir every production Materializer uses.
+func (m *Materializer) chunkDirPath() string {
+	if m.testChunkDir != "" {
+		return m.testChunkDir
+	}
+	return LocalChunkDir
+}
+
+// localChunkPath mirrors LocalChunkPath but honors chunkDirPath, so a
+// test-overridden Materializer reads/writes its isolated directory
+// instead of the real global one.
+func (m *Materializer) localChunkPath(sha string) string {
+	return path.Join(m.chunkDirPath(), sha[:2], sha)
 }
 
 type materializeJob struct {
@@ -249,19 +379,127 @@ func (m *Materializer) doMaterialize(ctx context.Context, templateID, manifestS3
 		return fmt.Errorf("cas.materialize disk check: %w", err)
 	}
 
-	// 3. Open the target as a sparse .tmp file. Truncate to full size up
+	// Derive chunk prefix from the manifest key (NOT the local host's
+	// m.prefix). Lets a host with a different PT_S3_PREFIX still find
+	// chunks written by the original builder. See chunkKeyPrefixFromManifest.
+	chunkPrefix := chunkKeyPrefixFromManifest(manifestS3Key)
+
+	// 3-6. Create+truncate+fetch+write+rename, with the sparse zero-skip
+	// optimization enabled, retrying once (zero-skip disabled) on a
+	// PT_CAS_VERIFY_FULL mismatch. See materializeWithRetry.
+	stats, err := m.materializeWithRetry(ctx, templateID, rootfsPath, manifest, chunkPrefix)
+	if err != nil {
+		return err
+	}
+
+	// Persist the manifest's S3 ETag so subsequent Materialize calls can
+	// detect when the manifest behind manifestS3Key has been replaced
+	// (e.g. operator re-chunkifies after a build-script bugfix) and re-
+	// materialize instead of using a now-stale cached rootfs.
+	{
+		hctx, hcancel := context.WithTimeout(ctx, 5*time.Second)
+		cur, herr := m.mc.StatObject(hctx, m.bucket, manifestS3Key, minio.StatObjectOptions{})
+		hcancel()
+		if herr == nil && cur.ETag != "" {
+			_ = os.WriteFile(rootfsPath+".manifest-etag", []byte(cur.ETag), 0o644)
+		}
+	}
+
+	dur := time.Since(tStart)
+	log.Printf("[cas] materialized template=%s chunks=%d local_hit=%d s3_hit=%d bytes_fetched=%d zero_skip=%d elapsed=%s path=%s",
+		templateID, manifest.ChunkCount, stats.localHits, stats.s3Hits,
+		stats.bytesFetched, stats.zeroSkip, dur, rootfsPath)
+	return nil
+}
+
+// materializeWithRetry runs materializeAttempt with zero-skip enabled and,
+// if PT_CAS_VERIFY_FULL flags a mismatch, retries the whole
+// create+truncate+fetch+write+rename sequence EXACTLY ONCE with zero-skip
+// disabled — that retry is what tells us whether an observed mismatch
+// was the new skip bookkeeping diverging from disk (retry clears it) or
+// something else entirely (retry still fails, so we propagate a real
+// error instead of silently trusting a bad rootfs).
+//
+// Split out from doMaterialize so this orchestration — the part that's
+// meaningfully testable without a real S3 manifest round-trip — can be
+// exercised directly against a hand-built manifest in tests.
+func (m *Materializer) materializeWithRetry(ctx context.Context, templateID, rootfsPath string, manifest *Manifest, chunkPrefix string) (materializeStats, error) {
+	stats, err := m.materializeAttempt(ctx, templateID, rootfsPath, manifest, chunkPrefix, true)
+	if err == nil {
+		return stats, nil
+	}
+	var mismatch *verifyMismatchError
+	if !errors.As(err, &mismatch) {
+		return stats, err
+	}
+	log.Printf("[cas] materialize FULL VERIFY MISMATCH template=%s zero_skip=%d expected=%s got=%s — retrying once with zero-skip disabled",
+		mismatch.TemplateID, mismatch.ZeroSkip, mismatch.Expected, mismatch.Got)
+	stats, err = m.materializeAttempt(ctx, templateID, rootfsPath, manifest, chunkPrefix, false)
+	if err != nil {
+		return stats, fmt.Errorf("cas.materialize template=%s: retry after full-verify mismatch (zero_skip=%d) also failed: %w",
+			templateID, mismatch.ZeroSkip, err)
+	}
+	return stats, nil
+}
+
+// materializeStats tallies one materializeAttempt's chunk-fetch outcomes
+// for the caller's log line.
+type materializeStats struct {
+	localHits    int64
+	s3Hits       int64
+	bytesFetched int64
+	zeroSkip     int64
+}
+
+// verifyMismatchError is returned by materializeAttempt when
+// PT_CAS_VERIFY_FULL is set and the fast incremental content hash (built
+// while materializing, folding zero-skip regions in analytically rather
+// than reading them back) disagrees with an honest SHA256File re-read of
+// the resulting tmp file. doMaterialize matches on this type specifically
+// to trigger its one-shot zero-skip-disabled retry.
+type verifyMismatchError struct {
+	TemplateID string
+	ZeroSkip   int64
+	Expected   string // SHA256File(tmpPath) — the honest, unconditional read
+	Got        string // incremental hash built during materialize
+}
+
+func (e *verifyMismatchError) Error() string {
+	return fmt.Sprintf("cas.materialize template=%s: full-verify mismatch (zero_skip=%d expected=%s got=%s)",
+		e.TemplateID, e.ZeroSkip, e.Expected, e.Got)
+}
+
+// materializeAttempt does the create+truncate+fetch+write+rename sequence
+// for one materialize try. Split out of doMaterialize so a full-verify
+// mismatch can retry this exact sequence once with allowZeroSkip=false,
+// without re-fetching the manifest or re-checking disk space.
+//
+// When allowZeroSkip is true, a chunk whose manifest sha matches the
+// well-known all-zero sha for its exact length (IsZeroChunkSHA) is never
+// fetched or WriteAt'd — the .tmp file's initial truncate already left
+// that region as a sparse hole, and skipping is what PRESERVES that
+// sparseness instead of filling the hole with zeros we just fetched.
+// When false (the post-mismatch retry), every chunk — including all-zero
+// ones — is fetched and WriteAt'd for real, i.e. behaves exactly like
+// materialize did before this feature existed.
+func (m *Materializer) materializeAttempt(ctx context.Context, templateID, rootfsPath string, manifest *Manifest, chunkPrefix string, allowZeroSkip bool) (materializeStats, error) {
+	var stats materializeStats
+
+	// Open the target as a sparse .tmp file. Truncate to full size up
 	// front so concurrent WriteAt calls don't grow the file in arbitrary
 	// orders. The file is sparse until we write to it — backing storage
-	// only commits on actual writes.
+	// only commits on actual writes, and any chunk we deliberately don't
+	// WriteAt (zero-skip) stays a hole all the way to materialize's caller.
 	if err := os.MkdirAll(filepath.Dir(rootfsPath), 0o755); err != nil {
-		return fmt.Errorf("cas.materialize mkdir: %w", err)
+		return stats, fmt.Errorf("cas.materialize mkdir: %w", err)
 	}
 	tmpPath := rootfsPath + ".tmp"
-	// Remove any stale .tmp from a previous interrupted run.
+	// Remove any stale .tmp from a previous interrupted run (or, on the
+	// retry call, from this same materialize's first attempt).
 	_ = os.Remove(tmpPath)
 	out, err := os.Create(tmpPath)
 	if err != nil {
-		return fmt.Errorf("cas.materialize create tmp: %w", err)
+		return stats, fmt.Errorf("cas.materialize create tmp: %w", err)
 	}
 	defer func() {
 		_ = out.Close()
@@ -270,32 +508,41 @@ func (m *Materializer) doMaterialize(ctx context.Context, templateID, manifestS3
 		_ = os.Remove(tmpPath)
 	}()
 	if err := out.Truncate(manifest.TotalSize); err != nil {
-		return fmt.Errorf("cas.materialize truncate tmp: %w", err)
+		return stats, fmt.Errorf("cas.materialize truncate tmp: %w", err)
 	}
 
-	// 4. Ensure the local chunk dir exists. infra/01-bootstrap.sh creates
+	// Ensure the local chunk dir exists. infra/01-bootstrap.sh creates
 	// /var/platinum/data/cas-chunks; if the host predates that change, create
-	// it here defensively so we don't fail on first write.
-	if err := os.MkdirAll(LocalChunkDir, 0o755); err != nil {
-		return fmt.Errorf("cas.materialize chunk dir: %w", err)
+	// it here defensively so we don't fail on first write. (Tests use
+	// chunkDirPath()'s override instead of the real system path.)
+	if err := os.MkdirAll(m.chunkDirPath(), 0o755); err != nil {
+		return stats, fmt.Errorf("cas.materialize chunk dir: %w", err)
 	}
 
-	// 5. Parallel chunk fetch. Each worker: try local cache → if miss,
+	// Parallel chunk fetch. Each worker: check zero-skip first (pure
+	// manifest math, no I/O) → if not skipped, try local cache → if miss,
 	// pull from S3 + verify sha + write to local cache → pwrite into the
 	// .tmp file at the right offset.
 	parallel := m.parallel
 	if parallel <= 0 {
 		parallel = 8
 	}
-	// Derive chunk prefix from the manifest key (NOT the local host's
-	// m.prefix). Lets a host with a different PT_S3_PREFIX still find
-	// chunks written by the original builder. See chunkKeyPrefixFromManifest.
-	chunkPrefix := chunkKeyPrefixFromManifest(manifestS3Key)
 	sem := make(chan struct{}, parallel)
 	var wg sync.WaitGroup
 	var firstErr atomic.Value
-	var localHits, s3Hits atomic.Int64
-	var bytesFetched atomic.Int64
+	var localHits, s3Hits, bytesFetched, zeroSkip atomic.Int64
+
+	// isZero records, per chunk index, whether that chunk was zero-
+	// skipped — populated regardless of allowZeroSkip's value being read
+	// per-goroutine below, but only ever set true when allowZeroSkip is
+	// true. Only allocated when full-verify needs it, since it's one bool
+	// per chunk (a few KB even for a huge template — cheap either way,
+	// but no reason to pay it in the hot default path).
+	fullVerify := fullVerifyEnabled()
+	var isZero []bool
+	if fullVerify {
+		isZero = make([]bool, manifest.ChunkCount)
+	}
 
 	for i := 0; i < manifest.ChunkCount; i++ {
 		if e := firstErr.Load(); e != nil {
@@ -308,6 +555,14 @@ func (m *Materializer) doMaterialize(ctx context.Context, templateID, manifestS3
 			defer func() { <-sem }()
 			sha := manifest.Chunks[idx]
 			expectedLen := manifest.chunkSizeFor(idx)
+
+			if allowZeroSkip && IsZeroChunkSHA(sha, expectedLen) {
+				zeroSkip.Add(1)
+				if fullVerify {
+					isZero[idx] = true
+				}
+				return // leave the truncate-created hole sparse
+			}
 
 			data, fromS3, err := m.fetchChunk(ctx, sha, expectedLen, chunkPrefix)
 			if err != nil {
@@ -329,42 +584,100 @@ func (m *Materializer) doMaterialize(ctx context.Context, templateID, manifestS3
 		}(i)
 	}
 	wg.Wait()
+	stats = materializeStats{
+		localHits:    localHits.Load(),
+		s3Hits:       s3Hits.Load(),
+		bytesFetched: bytesFetched.Load(),
+		zeroSkip:     zeroSkip.Load(),
+	}
 	if e := firstErr.Load(); e != nil {
-		return e.(error)
+		return stats, e.(error)
 	}
 
-	// 6. Close + atomic rename.
+	// Opt-in full verify: compare an honest re-read of the tmp file
+	// against the incremental hash built from the same zero/non-zero
+	// bookkeeping the write loop just used. See incrementalContentHash
+	// and verifyMismatchError's doc comments for what a mismatch means.
+	if fullVerify {
+		expected, herr := SHA256File(tmpPath)
+		if herr != nil {
+			return stats, fmt.Errorf("cas.materialize template=%s full-verify read: %w", templateID, herr)
+		}
+		got, herr := incrementalContentHash(out, manifest, isZero)
+		if herr != nil {
+			return stats, fmt.Errorf("cas.materialize template=%s full-verify incremental hash: %w", templateID, herr)
+		}
+		// Test-only fault injection: simulate a divergence between the
+		// incremental hash and the honest re-read without needing a real
+		// corrupted chunk. nil (and thus a no-op) on every production path.
+		if m.testForceVerifyMismatch != nil && m.testForceVerifyMismatch(allowZeroSkip) {
+			got = "forced-mismatch-for-test"
+		}
+		if got != expected {
+			_ = out.Close()
+			_ = os.Remove(tmpPath)
+			_ = os.Remove(rootfsPath + ".manifest-etag")
+			return stats, &verifyMismatchError{
+				TemplateID: templateID,
+				ZeroSkip:   stats.zeroSkip,
+				Expected:   expected,
+				Got:        got,
+			}
+		}
+	}
+
+	// Close + atomic rename.
 	if err := out.Sync(); err != nil {
-		return fmt.Errorf("cas.materialize fsync: %w", err)
+		return stats, fmt.Errorf("cas.materialize fsync: %w", err)
 	}
 	if err := out.Close(); err != nil {
-		return fmt.Errorf("cas.materialize close: %w", err)
+		return stats, fmt.Errorf("cas.materialize close: %w", err)
 	}
 	if err := os.Rename(tmpPath, rootfsPath); err != nil {
-		return fmt.Errorf("cas.materialize rename: %w", err)
+		return stats, fmt.Errorf("cas.materialize rename: %w", err)
 	}
 	// The deferred os.Remove(tmpPath) above is now a no-op (path moved).
 	// We can't unset the defer, but Remove on a non-existent file is
 	// harmless (logs nothing, returns ENOENT we ignore).
+	return stats, nil
+}
 
-	// Persist the manifest's S3 ETag so subsequent Materialize calls can
-	// detect when the manifest behind manifestS3Key has been replaced
-	// (e.g. operator re-chunkifies after a build-script bugfix) and re-
-	// materialize instead of using a now-stale cached rootfs.
-	{
-		hctx, hcancel := context.WithTimeout(ctx, 5*time.Second)
-		cur, herr := m.mc.StatObject(hctx, m.bucket, manifestS3Key, minio.StatObjectOptions{})
-		hcancel()
-		if herr == nil && cur.ETag != "" {
-			_ = os.WriteFile(rootfsPath+".manifest-etag", []byte(cur.ETag), 0o644)
+// incrementalContentHash builds the sha256 of the tmp file's LOGICAL
+// content in chunk order: for indices flagged in isZero it folds in the
+// well-known zero buffer for that chunk's length WITHOUT reading the
+// (sparse-hole) disk region; for every other index it reads the bytes
+// back from out (the file this same materialize attempt just wrote) and
+// folds those in.
+//
+// In the absence of a bug this is byte-for-byte identical to
+// SHA256File(tmpPath) — both represent the exact same logical byte
+// sequence, just arrived at differently (one trusts the zero-skip
+// bookkeeping and skips reading holes, the other honestly reads
+// everything including holes, which any POSIX filesystem hands back as
+// zero bytes). The comparison in materializeAttempt exists to catch a
+// DIVERGENCE between the two, i.e. an implementation bug in the zero-skip
+// bookkeeping itself (wrong length threaded through, an index mismatch
+// between the write loop's skip decision and this hash, a forgotten
+// truncate) — not to re-derive trust in individual chunk content, which
+// is already established per-chunk: every fetched chunk's sha is checked
+// against the manifest in fetchChunk, and every skipped chunk's sha is
+// checked against the exact-length zero-sha by IsZeroChunkSHA.
+func incrementalContentHash(out *os.File, manifest *Manifest, isZero []bool) (string, error) {
+	h := sha256.New()
+	buf := make([]byte, manifest.ChunkSize)
+	for i := 0; i < manifest.ChunkCount; i++ {
+		length := manifest.chunkSizeFor(i)
+		if isZero[i] {
+			h.Write(zeroChunkBuf[:length])
+			continue
 		}
+		offset := int64(i) * int64(manifest.ChunkSize)
+		if _, err := out.ReadAt(buf[:length], offset); err != nil {
+			return "", fmt.Errorf("chunk %d readback: %w", i, err)
+		}
+		h.Write(buf[:length])
 	}
-
-	dur := time.Since(tStart)
-	log.Printf("[cas] materialized template=%s chunks=%d local_hit=%d s3_hit=%d bytes_fetched=%d elapsed=%s path=%s",
-		templateID, manifest.ChunkCount, localHits.Load(), s3Hits.Load(),
-		bytesFetched.Load(), dur, rootfsPath)
-	return nil
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // chunkKeyPrefixFromManifest extracts the bucket-internal prefix from a
@@ -395,7 +708,7 @@ func chunkKeyPrefixFromManifest(manifestKey string) string {
 // Returned `fromS3` is true when we hit S3 (for metrics); false when local
 // cache served the bytes.
 func (m *Materializer) fetchChunk(ctx context.Context, sha string, expectedLen int, chunkPrefix string) ([]byte, bool, error) {
-	localPath := LocalChunkPath(sha)
+	localPath := m.localChunkPath(sha)
 
 	// Local cache hit. We trust the local file — it was sha-verified the
 	// first time it was written. (If the disk corrupts it, the next

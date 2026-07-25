@@ -286,15 +286,21 @@ func sweepUnusedTemplateRootfs() {
 		if name == "_kernel" {
 			continue
 		} // never evict the kernel dir
+		if strings.HasPrefix(name, reflinkchkPrefix) {
+			continue
+		} // never touch an in-flight reflink probe dir
 		rootfsPath := filepath.Join(templatesDir, name, "rootfs.ext4")
 		fi, err := os.Stat(rootfsPath)
 		if err != nil {
 			continue
 		}
-		// Has it been used recently? mtime/atime works as a coarse proxy —
-		// XFS reflink-copy bumps the SOURCE's atime when we read for the
-		// reflink. If atime is unsupported by the mount (noatime), use
-		// mtime as fallback.
+		// Last-used resolution. NOTE: under a noatime mount st.Atim is NONZERO
+		// (it holds the creation / last-explicit-touch time and is NOT bumped by
+		// the reflink read), so the atime branch below is the live one and a
+		// hot-but-old template would look stale — the eviction regression. The
+		// authoritative signal is the explicit `.last-used` sidecar (written on
+		// every reflink use + at startup grandfather); resolveLastTouched folds it
+		// in as max(sidecar, stat), with the stat value as the never-epoch fallback.
 		st, ok := fi.Sys().(*syscall.Stat_t)
 		if !ok {
 			continue
@@ -303,7 +309,7 @@ func sweepUnusedTemplateRootfs() {
 		if lastTouchedNs == 0 {
 			lastTouchedNs = fi.ModTime().UnixNano()
 		}
-		lastTouched := time.Unix(0, lastTouchedNs)
+		lastTouched := resolveLastTouched(filepath.Join(templatesDir, name), time.Unix(0, lastTouchedNs))
 		if lastTouched.After(recentCutoff) {
 			continue
 		} // touched in last hour, skip
@@ -329,6 +335,8 @@ func sweepUnusedTemplateRootfs() {
 			continue
 		}
 		_ = os.Remove(rootfsPath + ".manifest-etag")
+		// Remove the explicit last-used sidecar only AFTER the rootfs is gone.
+		removeLastUsed(filepath.Join(templatesDir, name))
 		evicted++
 		log.Printf("[template-evict] %s last-touched=%s (>%dh) → rootfs.ext4 removed (chunks kept for re-materialize)",
 			name, lastTouched.Format(time.RFC3339), evictAfterH)
@@ -433,11 +441,14 @@ func sweepUnusedSnapshotTemplates() {
 	}
 }
 
-// snapshotLastTouched returns the newest atime among a snapshot dir's rootfs
-// files (rootfs-template.ext4, then any *.ext4), falling back to the dir's own
-// mtime. A restore_clone reflink-reads the rootfs, bumping its atime, so this
-// is a faithful "last actually used" signal. Zero time ⇒ can't tell ⇒ caller
-// treats it as not-stale (keeps the dir).
+// snapshotLastTouched returns a snapshot dir's "last actually used" time. It takes
+// the newest atime/mtime among the dir's rootfs files (rootfs-template.ext4, then
+// any *.ext4), falling back to the dir's own mtime, then folds in the explicit
+// `.last-used` sidecar via resolveLastTouched. NOTE: under a noatime mount the
+// rootfs atime is frozen at build time (the reflink read does NOT bump it), so a
+// warm snapshot restored constantly would look stale — the sidecar (written on
+// every restore_clone use + at grandfather) is the authoritative signal. Zero time
+// ⇒ can't tell ⇒ caller treats it as not-stale (keeps the dir).
 func snapshotLastTouched(dir string) time.Time {
 	candidates := []string{filepath.Join(dir, "rootfs-template.ext4")}
 	if ents, err := os.ReadDir(dir); err == nil {
@@ -466,7 +477,7 @@ func snapshotLastTouched(dir string) time.Time {
 			newest = fi.ModTime()
 		}
 	}
-	return newest
+	return resolveLastTouched(dir, newest)
 }
 
 // killOrphanCHForJail finds and kills any cloud-hypervisor processes whose

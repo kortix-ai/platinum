@@ -55,7 +55,9 @@ export type HostEventKind =
   | 'template_build_stall_detected'  // OBSERVE-ONLY: stall-detector matched a build but enforcement is disabled (rollout gate) — logged, NOT terminalized
   | 'build_output_rejected_obsolete' // /build-logs POST rejected (409): the requesting host has no LIVE producing command for this template — a superseded/historical attempt tried to update current progress/logs
   | 'cgroup_isolation_degraded' // host reports per-VM cgroup isolation unavailable (pt-vms.slice/systemd-run missing) → cordoned by /heartbeat. Deliberately NOT self_test_fail: that kind is in the reconciler's auto-DRAIN allow-list and draining cold-migrates live VMs.
-  | 'idle_hard_cap_stop';     // reconciler force-stopped a running box idle past the hard cap (7d) REGARDLESS of auto_stop_minutes — the never-pile-up backstop for auto_stop=0/NULL boxes
+  | 'idle_hard_cap_stop'      // reconciler force-stopped a running box idle past the hard cap (7d) REGARDLESS of auto_stop_minutes — the never-pile-up backstop for auto_stop=0/NULL boxes
+  | 'reflink_unsupported'          // heartbeat: hosts.reflink_supported flipped true -> false — page-worthy, fork/clone paths fall back to full copies
+  | 'reflink_supported_recovered'; // heartbeat: hosts.reflink_supported flipped false -> true — quiet recovery note
 
 export type HostEventSeverity = 'info' | 'warn' | 'error';
 

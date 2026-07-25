@@ -57,7 +57,9 @@ package main
 // ever switched to a vhost backend, add them here.
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -67,6 +69,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -532,6 +536,12 @@ func capabilityWatcher(ctx context.Context) {
 		// that is carrying live VMs. Deliberately does not self-quarantine on loss
 		// (see refreshLaunchMode) — the control plane owns that policy.
 		refreshLaunchMode()
+		// Reflink (FICLONE) re-probe on the SAME ticker — but REPORT-ONLY and
+		// NON-GATING: it never influences verifyRuntimeCapabilities below or host
+		// readiness. Fired via a single-flight helper that runs the ioctl in its own
+		// 5s-bounded goroutine, so a hung FICLONE can NEVER stall this watcher (the
+		// only runtime kvm/tun-loss detector). Skips if a probe is still in flight.
+		kickReflinkProbe()
 		if err := verifyRuntimeCapabilities(); err != nil {
 			log.Printf("[host-agent] cap-watch: host capability LOST at runtime and self-heal failed: %v — self-quarantining", err)
 			captureErr(err, "cap-watch", map[string]string{"host": hostID})
@@ -566,4 +576,344 @@ func capabilityWatcher(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// ─────────────────────── reflink (FICLONE) probe ───────────────────────
+//
+// A REPORT-ONLY, NON-GATING probe of whether the data-root filesystem supports
+// reflinks (FICLONE / copy-on-write clones). Every per-VM overlay + template
+// clone is a `cp --reflink=auto` (clone.go); on a reflink fs (XFS reflink=1, Btrfs)
+// that's an O(1) CoW share, on a non-reflink fs it silently degrades to a full
+// byte copy. Knowing which a host is on is the foundation the control plane needs
+// to make placement/sizing decisions — but this PR is DELIBERATELY report-only:
+// nothing here changes host readiness, placement, or clone behavior, and there is
+// no strict mode. Enforcement is a later PR. verifyRuntimeCapabilities() never
+// consults this verdict — that is the anti-mass-quarantine guarantee (a host on a
+// non-reflink fs must keep serving; it just copies instead of clones).
+//
+// The probe is a FUNCTIONAL FICLONE: it writes a real nonzero source file and
+// clones it to a real destination, then reads the clone back and byte-compares —
+// so a kernel/fs that accepts the ioctl but produces a wrong image is caught as a
+// distinct verify-mismatch (canary), not reported as supported.
+//
+// Robustness rules (all enforced below):
+//   - QUAD-STATE verdict: UNKNOWN | SUPPORTED | UNSUPPORTED | ERROR(operational).
+//   - Errno classification: EOPNOTSUPP/ENOTTY/EXDEV/EINVAL/ENOSYS => the fs
+//     definitively does NOT support reflinks (UNSUPPORTED). EIO/ENOSPC/EROFS/
+//     EACCES / any unknown errno / a setup failure / a timeout => an OPERATIONAL
+//     error (ERROR) that says nothing about reflink support. A successful ioctl
+//     whose readback bytes differ => verify-mismatch => ERROR/canary.
+//   - SINGLE-FLIGHT + 5s TIMEOUT in a helper goroutine, so a hung ioctl can never
+//     stall capabilityWatcher; skip-if-in-flight so probes never pile up.
+//   - STICKY-LAST-DEFINITIVE: an operational ERROR never overwrites the last
+//     definitive SUPPORTED/UNSUPPORTED verdict.
+//   - DEBOUNCE: a transition only latches after 2 consecutive identical DEFINITIVE
+//     results (~one extra 30s tick); the counter resets if the data-root st_dev
+//     changes (a mount swapped under us) or an operational error interrupts.
+//   - CLEANUP on every path + a pre-sweep of stale `.pt-reflinkchk-*` probe dirs.
+
+// reflinkVerdict is the quad-state result of a reflink probe.
+type reflinkVerdict int
+
+const (
+	reflinkUnknown     reflinkVerdict = iota // no definitive probe yet — heartbeat OMITS reflinkSupported
+	reflinkSupported                         // FICLONE worked + verified — reflinkSupported=true
+	reflinkUnsupported                       // FICLONE definitively rejected by the fs — reflinkSupported=false
+	reflinkErrorState                        // operational error (I/O, setup, timeout, verify-mismatch) — sticky, never latches
+)
+
+func (v reflinkVerdict) String() string {
+	switch v {
+	case reflinkSupported:
+		return "SUPPORTED"
+	case reflinkUnsupported:
+		return "UNSUPPORTED"
+	case reflinkErrorState:
+		return "ERROR"
+	default:
+		return "UNKNOWN"
+	}
+}
+
+const (
+	// reflinkProbeTimeout bounds one functional probe. A hung FICLONE ioctl must
+	// never stall the capability watcher, so the probe runs in its own goroutine
+	// and this is the wall it hits.
+	reflinkProbeTimeout = 5 * time.Second
+	// reflinkchkPrefix names the throwaway per-probe dirs under templates/ and vms/.
+	// The leading dot + this exact prefix is what template/vm sweeps key off to skip
+	// them (see reaper.go / presence.go), and what the probe pre-sweeps at start.
+	reflinkchkPrefix = ".pt-reflinkchk-"
+	// reflinkDebounceN is how many consecutive identical DEFINITIVE results are
+	// required before a transition latches (~one extra 30s tick of confirmation).
+	reflinkDebounceN = 2
+)
+
+// ficloneFn is the FICLONE ioctl, injected through a package var so tests can force
+// any outcome (success/errno/verify-mismatch) without needing a real reflink fs.
+var ficloneFn = func(dstFd, srcFd int) error { return unix.IoctlFileClone(dstFd, srcFd) }
+
+// reflinkDevFn returns the st_dev of the data root, injected so tests can force a
+// mount-race (dev change) to prove the debounce counter resets.
+var reflinkDevFn = func() (uint64, bool) { return statDev(dataRoot) }
+
+// reflinkProbeResult is one probe outcome: a verdict plus a short operational or
+// classification detail (empty on a clean SUPPORTED).
+type reflinkProbeResult struct {
+	verdict reflinkVerdict
+	errText string
+}
+
+var (
+	reflinkMu             sync.Mutex
+	reflinkLatched        reflinkVerdict // last DEFINITIVE verdict latched (Unknown/Supported/Unsupported)
+	reflinkProbeErrText   string         // last operational/classification detail (heartbeat: reflinkProbeError)
+	reflinkInFlight       bool           // single-flight guard
+	reflinkPendingVerdict reflinkVerdict // debounce candidate
+	reflinkPendingCount   int            // consecutive identical DEFINITIVE results
+	reflinkDataRootDev    uint64         // st_dev of dataRoot at last apply (mount-race reset)
+	reflinkDevKnown       bool
+)
+
+// statDev returns the st_dev of path.
+func statDev(path string) (uint64, bool) {
+	var st syscall.Stat_t
+	if err := syscall.Stat(path, &st); err != nil {
+		return 0, false
+	}
+	return uint64(st.Dev), true
+}
+
+// classifyFICLONEError maps a raw FICLONE ioctl error to a verdict. This is the
+// pure, FS-free classification core (unit-tested against every errno):
+//   - nil                                         => SUPPORTED (caller still verifies bytes)
+//   - EOPNOTSUPP/ENOTTY/EXDEV/EINVAL/ENOSYS       => UNSUPPORTED (fs can't reflink)
+//   - EIO/ENOSPC/EROFS/EACCES/unknown/non-errno   => ERROR (operational; says nothing about support)
+func classifyFICLONEError(err error) reflinkProbeResult {
+	if err == nil {
+		return reflinkProbeResult{verdict: reflinkSupported}
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		switch errno {
+		case unix.EOPNOTSUPP, unix.ENOTTY, unix.EXDEV, unix.EINVAL, unix.ENOSYS:
+			return reflinkProbeResult{verdict: reflinkUnsupported, errText: "FICLONE unsupported (" + errno.Error() + ")"}
+		case unix.EIO, unix.ENOSPC, unix.EROFS, unix.EACCES:
+			return reflinkProbeResult{verdict: reflinkErrorState, errText: "FICLONE operational error (" + errno.Error() + ")"}
+		}
+		// Unknown errno — treat as operational, NEVER as a definitive unsupported.
+		return reflinkProbeResult{verdict: reflinkErrorState, errText: "FICLONE unexpected errno (" + errno.Error() + ")"}
+	}
+	// Non-errno error (our own wrapper / setup) — operational.
+	return reflinkProbeResult{verdict: reflinkErrorState, errText: "FICLONE error: " + err.Error()}
+}
+
+// sweepStaleReflinkchk removes any leftover `.pt-reflinkchk-*` probe dirs under dir
+// (from a crashed or timed-out prior probe). Best-effort.
+func sweepStaleReflinkchk(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), reflinkchkPrefix) {
+			_ = os.RemoveAll(filepath.Join(dir, e.Name()))
+		}
+	}
+}
+
+// probeReflinkOnce runs ONE functional FICLONE probe against `root`: it creates a
+// unique 0700 probe dir under both templates/ and vms/, writes a nonzero 0600
+// source (O_NOFOLLOW) in the templates probe dir, FICLONEs it into a 0600 dst in
+// the vms probe dir, then reads the dst back and byte-verifies. Every path — setup
+// failure, unsupported, error, success — cleans up both probe dirs. Returns the
+// classified result; the ioctl itself is `ficloneFn` so tests can force outcomes.
+func probeReflinkOnce(root string) reflinkProbeResult {
+	templatesDir := filepath.Join(root, "templates")
+	vmsDir := filepath.Join(root, "vms")
+	// Pre-sweep stale probe dirs from a prior crashed/timed-out probe.
+	sweepStaleReflinkchk(templatesDir)
+	sweepStaleReflinkchk(vmsDir)
+
+	if err := os.MkdirAll(templatesDir, 0755); err != nil {
+		return reflinkProbeResult{verdict: reflinkErrorState, errText: "probe setup: mkdir templates: " + err.Error()}
+	}
+	if err := os.MkdirAll(vmsDir, 0755); err != nil {
+		return reflinkProbeResult{verdict: reflinkErrorState, errText: "probe setup: mkdir vms: " + err.Error()}
+	}
+	// MkdirTemp creates the dir 0700 with a unique `.pt-reflinkchk-<rand>` name.
+	srcDir, err := os.MkdirTemp(templatesDir, reflinkchkPrefix+"*")
+	if err != nil {
+		return reflinkProbeResult{verdict: reflinkErrorState, errText: "probe setup: srcdir: " + err.Error()}
+	}
+	defer os.RemoveAll(srcDir)
+	dstDir, err := os.MkdirTemp(vmsDir, reflinkchkPrefix+"*")
+	if err != nil {
+		return reflinkProbeResult{verdict: reflinkErrorState, errText: "probe setup: dstdir: " + err.Error()}
+	}
+	defer os.RemoveAll(dstDir)
+
+	srcPath := filepath.Join(srcDir, "src")
+	dstPath := filepath.Join(dstDir, "dst")
+
+	// Nonzero source, 0600, O_EXCL|O_NOFOLLOW. FICLONE of a zero-length file can
+	// no-op on some fs and prove nothing, so write a real payload.
+	content := []byte(fmt.Sprintf("pt-reflink-probe\x00%x%s", time.Now().UnixNano(), strings.Repeat("x", 4096)))
+	sf, err := os.OpenFile(srcPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL|unix.O_NOFOLLOW, 0600)
+	if err != nil {
+		return reflinkProbeResult{verdict: reflinkErrorState, errText: "probe setup: create src: " + err.Error()}
+	}
+	if _, err := sf.Write(content); err != nil {
+		sf.Close()
+		return reflinkProbeResult{verdict: reflinkErrorState, errText: "probe setup: write src: " + err.Error()}
+	}
+	if err := sf.Sync(); err != nil {
+		sf.Close()
+		return reflinkProbeResult{verdict: reflinkErrorState, errText: "probe setup: sync src: " + err.Error()}
+	}
+	sf.Close()
+
+	srcRO, err := os.OpenFile(srcPath, os.O_RDONLY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return reflinkProbeResult{verdict: reflinkErrorState, errText: "probe: open src: " + err.Error()}
+	}
+	defer srcRO.Close()
+	dstF, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL|unix.O_NOFOLLOW, 0600)
+	if err != nil {
+		return reflinkProbeResult{verdict: reflinkErrorState, errText: "probe: create dst: " + err.Error()}
+	}
+	cloneErr := ficloneFn(int(dstF.Fd()), int(srcRO.Fd()))
+	dstF.Close()
+
+	res := classifyFICLONEError(cloneErr)
+	if res.verdict != reflinkSupported {
+		return res // UNSUPPORTED or ERROR — no readback needed
+	}
+	// ioctl reported success — VERIFY the bytes. A mismatch is a distinct
+	// verify-mismatch canary (ERROR), never reported as SUPPORTED.
+	got, err := os.ReadFile(dstPath)
+	if err != nil {
+		return reflinkProbeResult{verdict: reflinkErrorState, errText: "probe: readback dst: " + err.Error()}
+	}
+	if !bytes.Equal(got, content) {
+		return reflinkProbeResult{verdict: reflinkErrorState, errText: fmt.Sprintf("FICLONE verify-mismatch: clone is %d bytes, source is %d (canary)", len(got), len(content))}
+	}
+	return reflinkProbeResult{verdict: reflinkSupported}
+}
+
+// applyReflinkResult folds one probe result into the sticky/debounced state under
+// the lock. Sticky-last-definitive: an operational ERROR never clobbers the latched
+// SUPPORTED/UNSUPPORTED. Debounce: 2 consecutive identical definitive results latch
+// a transition; a data-root st_dev change (mount race) or an operational error
+// resets the debounce streak.
+func applyReflinkResult(res reflinkProbeResult) {
+	reflinkMu.Lock()
+	defer reflinkMu.Unlock()
+
+	// Mount-race reset: a swapped data-root fs invalidates any debounce streak
+	// measured against the old device.
+	if dev, ok := reflinkDevFn(); ok {
+		if reflinkDevKnown && dev != reflinkDataRootDev {
+			reflinkPendingVerdict = reflinkUnknown
+			reflinkPendingCount = 0
+		}
+		reflinkDataRootDev = dev
+		reflinkDevKnown = true
+	}
+
+	switch res.verdict {
+	case reflinkSupported, reflinkUnsupported:
+		if res.verdict == reflinkPendingVerdict {
+			reflinkPendingCount++
+		} else {
+			reflinkPendingVerdict = res.verdict
+			reflinkPendingCount = 1
+		}
+		if reflinkPendingCount >= reflinkDebounceN {
+			reflinkLatched = res.verdict
+		}
+		// On SUPPORTED errText is ""; on UNSUPPORTED it carries the classifying errno.
+		reflinkProbeErrText = res.errText
+	default: // operational ERROR — sticky-last-definitive: DO NOT touch reflinkLatched.
+		reflinkProbeErrText = res.errText
+		reflinkPendingVerdict = reflinkUnknown
+		reflinkPendingCount = 0
+	}
+}
+
+// releaseReflinkInFlight clears the single-flight guard.
+func releaseReflinkInFlight() {
+	reflinkMu.Lock()
+	reflinkInFlight = false
+	reflinkMu.Unlock()
+}
+
+// kickReflinkProbe launches a single-flight, 5s-bounded probe and RETURNS
+// IMMEDIATELY — capabilityWatcher is never blocked. If a probe is already in
+// flight it is a no-op (no goroutine pileup). On timeout it records an operational
+// error (the sticky rule keeps any prior verdict) and holds the single-flight until
+// the hung probe actually returns, so a wedged ioctl cannot spawn a pileup.
+func kickReflinkProbe() {
+	reflinkMu.Lock()
+	if reflinkInFlight {
+		reflinkMu.Unlock()
+		return
+	}
+	reflinkInFlight = true
+	reflinkMu.Unlock()
+
+	go func() {
+		done := make(chan reflinkProbeResult, 1)
+		go func() { done <- probeReflinkOnce(dataRoot) }()
+		select {
+		case res := <-done:
+			applyReflinkResult(res)
+			releaseReflinkInFlight()
+		case <-time.After(reflinkProbeTimeout):
+			applyReflinkResult(reflinkProbeResult{verdict: reflinkErrorState, errText: "reflink probe timed out after " + reflinkProbeTimeout.String()})
+			// Release only once the hung probe finishes — never before, or a wedged
+			// ioctl would let the next tick pile on another probe.
+			go func() { <-done; releaseReflinkInFlight() }()
+		}
+	}()
+}
+
+// reflinkStartupProbe runs one bounded functional probe at startup, applies it, and
+// logs a one-line banner for ssh-level visibility. The verdict does not fully latch
+// until the debounce is satisfied by the next capabilityWatcher tick.
+func reflinkStartupProbe() {
+	done := make(chan reflinkProbeResult, 1)
+	go func() { done <- probeReflinkOnce(dataRoot) }()
+	var res reflinkProbeResult
+	select {
+	case res = <-done:
+	case <-time.After(reflinkProbeTimeout):
+		res = reflinkProbeResult{verdict: reflinkErrorState, errText: "reflink probe timed out after " + reflinkProbeTimeout.String()}
+	}
+	applyReflinkResult(res)
+	detail := ""
+	if res.errText != "" {
+		detail = " — " + res.errText
+	}
+	log.Printf("[host-agent] reflink probe (startup): %s%s [REPORT-ONLY: never gates readiness/placement/clone; reflinkSupported is advertised only after a debounced definitive verdict]", res.verdict, detail)
+}
+
+// reflinkHeartbeatFields returns the wire-contract reflink fields to merge into a
+// heartbeat body:
+//   - supported is non-nil ONLY when a definitive verdict is latched: &true for
+//     SUPPORTED, &false ONLY for a definitive UNSUPPORTED. UNKNOWN => nil => the
+//     caller OMITS reflinkSupported (never a speculative default-false).
+//   - probeErr is the last operational/classification detail, or "" to omit.
+func reflinkHeartbeatFields() (supported *bool, probeErr string) {
+	reflinkMu.Lock()
+	defer reflinkMu.Unlock()
+	switch reflinkLatched {
+	case reflinkSupported:
+		t := true
+		supported = &t
+	case reflinkUnsupported:
+		f := false
+		supported = &f
+	}
+	return supported, reflinkProbeErrText
 }

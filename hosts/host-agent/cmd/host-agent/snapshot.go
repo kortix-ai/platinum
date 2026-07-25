@@ -105,10 +105,9 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 	// 2. Disk: reflink — instant CoW on XFS. (The old memory-only snapshot
 	// rebuilt restore disks from the TEMPLATE's pristine rootfs, silently
 	// losing every file the user wrote.)
-	if out, err := exec.Command("cp", "--reflink=auto",
-		filepath.Join(v.jailDir, "rootfs.ext4"), filepath.Join(snapDir, "rootfs.ext4")).CombinedOutput(); err != nil {
+	if err := cloneRootfsFile(filepath.Join(v.jailDir, "rootfs.ext4"), filepath.Join(snapDir, "rootfs.ext4"), cloneOpts{kind: "snapshot-disk"}); err != nil {
 		exec.Command("ch-remote", "--api-socket", v.apiSock, "resume").Run() // best-effort resume
-		return nil, fmt.Errorf("snapshot rootfs copy: %w: %s", err, out)
+		return nil, fmt.Errorf("snapshot rootfs copy: %w", err)
 	}
 	// 3. Resume
 	if out, err := exec.Command("ch-remote", "--api-socket", v.apiSock, "resume").CombinedOutput(); err != nil {
@@ -284,10 +283,10 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		}
 		// 1) reflink the parent rootfs (CoW — instant on XFS reflink=1)
 		cloneRootfs := filepath.Join(jailDir, "rootfs.ext4")
-		if out, err := exec.Command("cp", "--reflink=auto", rootfsPath, cloneRootfs).CombinedOutput(); err != nil {
+		if err := cloneRootfsFile(rootfsPath, cloneRootfs, cloneOpts{kind: "fork-clone"}); err != nil {
 			teardownTAP(tapName)
 			releaseIP(ipOct)
-			return "", fmt.Errorf("clone rootfs: %w: %s", err, out)
+			return "", fmt.Errorf("clone rootfs: %w", err)
 		}
 		// 2) build a clone-specific snap dir with patched config.json. memory-ranges
 		//    and state.json are symlinked to the parent so KSM gets to dedupe across
@@ -335,8 +334,8 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 			if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
 				return "", err
 			}
-			if out, err := exec.Command("cp", "--reflink=auto", rootfsPath, dst).CombinedOutput(); err != nil {
-				return "", fmt.Errorf("clone rootfs to %s: %w: %s", dst, err, out)
+			if err := cloneRootfsFile(rootfsPath, dst, cloneOpts{kind: "restore"}); err != nil {
+				return "", fmt.Errorf("clone rootfs to %s: %w", dst, err)
 			}
 		}
 		if len(cfg.Net) > 0 {
@@ -627,8 +626,10 @@ func snapshotTemplate(sandboxID, templateName string) (any, error) {
 	// Copy live rootfs into the template (reflink, ~0ms on XFS).
 	srcRootfs := filepath.Join(v.jailDir, "rootfs.ext4")
 	tplRootfs := filepath.Join(snapDir, "rootfs-template.ext4")
-	if out, err := exec.Command("cp", "--reflink=auto", srcRootfs, tplRootfs).CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("copy rootfs to template: %w: %s", err, out)
+	// dst is under snapshot-templates/<name>/ → cloneRootfsFile stamps its
+	// .last-used sidecar (pre + post) so the reaper sees this fresh build as used.
+	if err := cloneRootfsFile(srcRootfs, tplRootfs, cloneOpts{kind: "snapshot-template"}); err != nil {
+		return nil, fmt.Errorf("copy rootfs to template: %w", err)
 	}
 
 	// Write meta so future restores know the snapshot's guest IP/MAC.
@@ -750,10 +751,11 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 		return "", err
 	}
 
-	// reflink the template rootfs (CoW — instant on XFS reflink=1)
-	if out, err := exec.Command("cp", "--reflink=auto",
-		filepath.Join(snapDir, "rootfs-template.ext4"), cloneRootfs).CombinedOutput(); err != nil {
-		return "", fmt.Errorf("reflink rootfs: %w: %s", err, out)
+	// reflink the template rootfs (CoW — instant on XFS reflink=1). src is under
+	// snapshot-templates/<name>/ → cloneRootfsFile stamps ITS .last-used so a warm
+	// snapshot restored constantly isn't reaped despite a frozen (noatime) atime.
+	if err := cloneRootfsFile(filepath.Join(snapDir, "rootfs-template.ext4"), cloneRootfs, cloneOpts{kind: "restore-clone"}); err != nil {
+		return "", fmt.Errorf("reflink rootfs: %w", err)
 	}
 
 	// Allocate fresh IP/TAP/MAC for this clone.

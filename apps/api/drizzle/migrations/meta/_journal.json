@@ -169,6 +169,13 @@
       "when": 1784782634903,
       "tag": "0023_build_lifecycle_heartbeat",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1784944160416,
+      "tag": "0024_reflink_capability_columns",
+      "breakpoints": true
     }
   ]
 }

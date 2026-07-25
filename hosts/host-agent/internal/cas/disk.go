@@ -39,6 +39,13 @@ func checkDiskSpace(path string, needBytes int64) error {
 		return fmt.Errorf("statfs %s: %w", dir, err)
 	}
 	avail := int64(st.Bavail) * int64(st.Bsize)
+	// needBytes is always the manifest's LOGICAL TotalSize, never the
+	// smaller physical size a sparse (zero-skip) materialize might end up
+	// consuming. Deliberately conservative: sizing the gate to the
+	// physical footprint would let two concurrent materializes each pass
+	// this check based on their own optimistic physical estimate, then
+	// both convert holes to real blocks as their guests write, and race
+	// each other into ENOSPC well after the gate said "fits".
 	required := needBytes + safetyMargin
 	if avail < required {
 		return fmt.Errorf("insufficient disk on %s: %d bytes available, %d needed (incl. %d safety margin)",

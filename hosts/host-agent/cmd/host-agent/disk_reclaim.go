@@ -135,8 +135,9 @@ func evictDeprecatedTemplateRootfs() int {
 		}
 		name := e.Name()
 		if name == "_kernel" || name == "." || name == ".." ||
+			strings.HasPrefix(name, reflinkchkPrefix) ||
 			strings.ContainsAny(name, "/") || strings.Contains(name, "..") {
-			continue // never touch the kernel dir or anything path-suspicious
+			continue // never touch the kernel dir, a reflink probe dir, or path-suspicious names
 		}
 		if _, isLive := live[name]; isLive {
 			continue // CP advertises it as live+ready → keep
@@ -146,14 +147,19 @@ func evictDeprecatedTemplateRootfs() int {
 		if err != nil {
 			continue // no rootfs to reclaim (already evicted / partial dir)
 		}
-		// Recent-use guard: skip if touched within the last hour (atime, falling
-		// back to mtime on noatime mounts) — an in-flight materialize the live-set
-		// hasn't caught up to yet.
+		// Recent-use guard: skip if touched within the last hour. NOTE: under a
+		// noatime mount st.Atim is NONZERO (creation/last-explicit-touch time, not
+		// bumped by the reflink read), so the atime branch is the live one; the
+		// explicit `.last-used` sidecar is the authoritative use signal and is
+		// folded in via resolveLastTouched (max(sidecar, stat), stat as the
+		// never-epoch fallback) — an in-flight materialize the live-set hasn't
+		// caught up to yet is thereby never raced.
 		lastTouchedNs := fi.ModTime().UnixNano()
 		if st, sok := fi.Sys().(*syscall.Stat_t); sok && st.Atim.Nano() != 0 {
 			lastTouchedNs = st.Atim.Nano()
 		}
-		if time.Unix(0, lastTouchedNs).After(recentCutoff) {
+		lastTouched := resolveLastTouched(filepath.Join(templatesDir, name), time.Unix(0, lastTouchedNs))
+		if lastTouched.After(recentCutoff) {
 			continue
 		}
 		// S3-backed proof (guard #2). For a deprecated template the sidecar is the
@@ -168,6 +174,8 @@ func evictDeprecatedTemplateRootfs() int {
 			continue
 		}
 		_ = os.Remove(rootfsPath + ".manifest-etag")
+		// Remove the explicit last-used sidecar only AFTER the rootfs is gone.
+		removeLastUsed(filepath.Join(templatesDir, name))
 		evicted++
 		log.Printf("[template-evict] %s DEPRECATED (absent from CP live-set) → rootfs.ext4 removed immediately (chunks kept for re-materialize)", name)
 	}

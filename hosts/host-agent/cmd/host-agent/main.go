@@ -784,6 +784,20 @@ func main() {
 			sweepOrphanTaps()
 		}
 	}()
+	// 1.72. Grandfather explicit template-use timestamps: write a .last-used=now
+	// sidecar for every pre-existing template / snapshot-template that lacks one, so
+	// the switch to explicit last-used timestamps can NEVER mass-evict on the first
+	// post-deploy reaper sweep. Idempotent + absence-guarded. See clone.go.
+	grandfatherLastUsed()
+	// 1.73. Reflink (FICLONE) capability probe — REPORT-ONLY foundation. Detect
+	// whether the local builder supports auto/FIT rootfs sizing (cheap one-time
+	// self-check; advertised only on a positive confirmation), then run ONE
+	// functional FICLONE probe now for an ssh-visible startup banner + to seed the
+	// heartbeat verdict. The capabilityWatcher re-kicks the probe every 30s
+	// (single-flight, 5s-bounded, non-gating). None of this changes host readiness,
+	// placement, or clone behavior — enforcement is a later PR. See capabilities.go.
+	autoRootfsSizingAdvertise = detectAutoRootfsSizing()
+	reflinkStartupProbe()
 	// 1.75. Runtime capability watcher. The self-test proves every boot-critical
 	// capability (kvm + tun/TAP + CH/virtiofsd/invm-agent/kernel + data root) at
 	// register-time and heals it; this keeps re-proving + healing them on a
@@ -1135,6 +1149,40 @@ func republishVsockCert() {
 	}
 }
 
+// autoRootfsSizingAdvertise gates the heartbeat's autoRootfsSizing field. Set once
+// at startup by detectAutoRootfsSizing(); true ONLY on a positive confirmation, so
+// the field is advertised true or omitted (UNKNOWN) — never sent a speculative false.
+var autoRootfsSizingAdvertise bool
+
+// detectAutoRootfsSizing is the cheap one-time startup self-check for whether the
+// LOCAL template builder supports auto/FIT rootfs sizing (`--size-mb auto` → size
+// the ext4 to fit the built image, i.e. FIT_MB). It locates the same builder script
+// buildTemplateFromImage runs and confirms both markers are present. A positive
+// confirmation returns true; script-not-found or markers-absent returns false, in
+// which case the heartbeat OMITS the field (UNKNOWN) rather than claiming false.
+func detectAutoRootfsSizing() bool {
+	for _, p := range []string{
+		os.Getenv("PT_TEMPLATE_BUILDER"),
+		"/home/ubuntu/platinum/infra/scripts/template-from-docker.sh",
+		"/opt/platinum/infra/scripts/template-from-docker.sh",
+	} {
+		if p == "" {
+			continue
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		s := string(b)
+		// Require BOTH the flag and the fit-sizing resolution, so a script that only
+		// mentions --size-mb but lacks the auto→FIT logic never over-advertises.
+		if strings.Contains(s, "--size-mb") && strings.Contains(s, "FIT_MB") {
+			return true
+		}
+	}
+	return false
+}
+
 func heartbeatLoop(ctx context.Context) {
 	t := time.NewTicker(5 * time.Second)
 	defer t.Stop()
@@ -1194,6 +1242,28 @@ func heartbeatLoop(ctx context.Context) {
 			// are both non-nil (both are set together in main() when the
 			// PT_S3_* env vars are populated).
 			body["s3Configured"] = s3Client != nil && casMat != nil
+			// Reflink (FICLONE) capability + auto-rootfs-sizing self-report.
+			// REPORT-ONLY — these NEVER gate readiness/placement/clone behavior
+			// (capabilities.go). Wire contract, matched to the CP agent exactly:
+			//   reflinkSupported — OMITTED until a debounced definitive probe; set to
+			//     an explicit false ONLY on a definitive UNSUPPORTED classification
+			//     (never a speculative default-false);
+			//   reflinkProbeError — the last probe's operational/classification detail,
+			//     omitted when empty;
+			//   autoRootfsSizing — advertised true ONLY when a cheap startup self-check
+			//     confirmed the local builder supports auto/FIT sizing; omitted (UNKNOWN)
+			//     otherwise — never sent false speculatively.
+			if sup, perr := reflinkHeartbeatFields(); sup != nil {
+				body["reflinkSupported"] = *sup
+				if perr != "" {
+					body["reflinkProbeError"] = perr
+				}
+			} else if perr != "" {
+				body["reflinkProbeError"] = perr
+			}
+			if autoRootfsSizingAdvertise {
+				body["autoRootfsSizing"] = true
+			}
 			// Actual host CPU% over the last heartbeat interval — cheap (~50 µs
 			// to read /proc/stat) and gives the CP a number it can alert on
 			// without needing per-host Prometheus scraping. Sent every tick
@@ -2074,7 +2144,7 @@ func handle(ctx context.Context, c hostCommand) {
 			break
 		}
 		_ = os.Remove(stagingRootfs)
-		cpErr := exec.Command("cp", "--reflink=auto", liveRootfs, stagingRootfs).Run()
+		cpErr := cloneRootfsFile(liveRootfs, stagingRootfs, cloneOpts{kind: "backup-stage"})
 		// Resume immediately — we want the pause window short even on cp failure.
 		_, _ = chRemoteCtx(v.apiSock, 30*time.Second, "resume")
 		if cpErr != nil {
@@ -2241,7 +2311,13 @@ func handle(ctx context.Context, c hostCommand) {
 				errMsg = err.Error()
 				break
 			}
-			out, err = exec.Command("cp", "-a", "--reflink=auto", src, p.TargetPath).CombinedOutput()
+			if cerr := cloneRootfsFile(src, p.TargetPath, cloneOpts{preserveAttrs: true, kind: "transfer"}); cerr != nil {
+				// cp -a copies INTO p.TargetPath as p.TargetPath/<basename(src)>;
+				// RemoveAll that copied subdir on error so a partial migration copy
+				// isn't left behind. err carries cp's output for the errMsg below.
+				_ = os.RemoveAll(filepath.Join(p.TargetPath, filepath.Base(src)))
+				err = cerr
+			}
 		} else {
 			// Remote: rsync over ssh. NO trailing slash on src — without that
 			// fix the SBX dir name strips and contents scatter into the parent
@@ -3075,9 +3151,8 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	// operate on the existing overlay. (Template path != overlay path for every
 	// normal create, so this is a no-op for the create hot path.)
 	if rootfsPath != overlayPath {
-		clone := exec.Command("cp", "--reflink=auto", rootfsPath, overlayPath)
-		if out, err := clone.CombinedOutput(); err != nil {
-			return "", fmt.Errorf("clone rootfs: %w: %s", err, out)
+		if err := cloneRootfsFile(rootfsPath, overlayPath, cloneOpts{kind: "startvm-overlay"}); err != nil {
+			return "", fmt.Errorf("clone rootfs: %w", err)
 		}
 	}
 	// Grow the cloned rootfs to the requested disk_gb (your root

@@ -111,6 +111,33 @@ export const hosts = pgTable('hosts', {
   // receiving sandboxes.
   proxyReachable: boolean('proxy_reachable'),
   proxyCheckedAt: timestamp('proxy_checked_at', { withTimezone: true }),
+  // Reflink/CoW capability probe + auto-rootfs-sizing capability (2026-07-25,
+  // report-only foundation). Dedicated columns for the SAME reason as
+  // proxyReachable above: heartbeat/register bodies are handled by code that
+  // REPLACES hosts.metadata wholesale every ~5s (see /heartbeat's
+  // `upd.metadata = md` write in api/hosts.ts) — any capability flag stored
+  // inside metadata gets clobbered on the very next beat. A dedicated column
+  // sidesteps that class of bug entirely.
+  //
+  // Both are TRI-STATE: NULL = UNKNOWN (host-agent predates this field, or
+  // hasn't probed yet this boot) — never coerced to false. Populated ONLY
+  // when the corresponding field is present in the heartbeat/register body;
+  // absent leaves the column (and thus the UNKNOWN state) untouched.
+  //
+  // reflinkSupported: whether this host's data-root filesystem supports
+  // copy-on-write reflinks (cp --reflink=auto is a real fast path, not a
+  // silent full copy). reflinkProbeError carries the probe's failure detail
+  // when known (advisory free text, never parsed by the CP).
+  reflinkSupported:   boolean('reflink_supported'),
+  reflinkProbeError:  text('reflink_probe_error'),
+  // autoRootfsSizing: whether this host-agent can auto-size a template's
+  // rootfs from actual on-disk usage instead of trusting the caller-declared
+  // size_mb. NULL/false hosts keep the existing declared-size behaviour.
+  // Currently INERT: nothing schedules or routes on this yet — see
+  // api/templates.ts pickHealthyBuildHost's PT_ROUTE_AUTOSIZE-gated
+  // predicate (defaulted off; flipping it on before any host reports true
+  // would be a total build outage, since zero hosts currently report it).
+  autoRootfsSizing:   boolean('auto_rootfs_sizing'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   stateIdx: index('hosts_state_idx').on(t.state, t.region),
@@ -228,6 +255,18 @@ export const templates = pgTable('templates', {
   chunkSize:        integer('chunk_size'),           // bytes; null = legacy, expected 1048576 for chunked
   totalSizeBytes:   bigint('total_size_bytes', { mode: 'number' }), // source rootfs byte count
   chunkCount:       integer('chunk_count'),          // total chunks in manifest
+  // Measured on-disk rootfs size in bytes, once a build reports it (P8 size
+  // recording, 2026-07-25). NULL = unknown / not yet reported — distinct
+  // from totalSizeBytes above, which is CAS-chunked-manifest-specific and
+  // only ever populated for templates that went through S3 chunking.
+  // rootfsSizeBytes is reported directly by the build itself (a stat() right
+  // after the rootfs is created) regardless of whether chunking happened, so
+  // legacy host-pinned templates get a size too. INERT today: nothing reads
+  // this for scheduling/capacity yet. See the ratify guard in
+  // POST /:id/commands/complete (api/hosts.ts) — a later failed re-ratify of
+  // the same template (e.g. a failed CAS upload) must never null-overwrite a
+  // good stat-based size a prior successful build already recorded.
+  rootfsSizeBytes:  bigint('rootfs_size_bytes', { mode: 'number' }),
   // ── Stateful capture (experimental, opt-in) ──────────────────────────────
   // 'none' (default) = normal cold-boot template. 'stateful' = boot the rootfs,
   // wait for captureCondition, then snapshot the RUNNING VM (warm memory +

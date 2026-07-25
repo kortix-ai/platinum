@@ -56,6 +56,14 @@ const RegisterBody = z.object({
   // "1/10 apt", "4/10 grub", etc. Surfaced in the dashboard so operators
   // see what step the install is on rather than just "installing for 4 min".
   installStage: z.string().max(120).optional(),
+  // Reflink/CoW support probe + auto-rootfs-sizing capability — report-only,
+  // TRI-STATE (absent = UNKNOWN, never coerced to false). A host-agent that
+  // already knows its answer at boot (before its first heartbeat) can report
+  // it here; see HeartbeatBody below for the full rationale and the
+  // dedicated hosts columns these land in (schema.ts, never metadata).
+  reflinkSupported:   z.boolean().optional(),
+  reflinkProbeError:  z.string().max(500).optional(),
+  autoRootfsSizing:   z.boolean().optional(),
 });
 
 const HeartbeatBody = z.object({
@@ -225,6 +233,26 @@ const HeartbeatBody = z.object({
   // CH's --restore requires to match (family/microarch alone is too coarse:
   // same-microarch SKUs with different clocks die at resume on SetTscKhz).
   cpuModel: z.string().max(128).optional(),
+  // Reflink/CoW support probe (advisory, report-only). TRI-STATE: absent =
+  // UNKNOWN (older host-agent, or hasn't probed this boot) — NEVER coerced
+  // to false. true/false is the host-agent's verdict for whether its
+  // data-root filesystem supports fast copy-on-write reflinks
+  // (cp --reflink=auto is a real fast path, not a silent full copy).
+  // reflinkProbeError carries the probe's failure detail when known. This is
+  // a PLAIN z.object — unknown keys are silently stripped by zod, so these
+  // fields MUST be declared here explicitly or the host-agent's values never
+  // arrive at all. Written to dedicated columns (hosts.reflink_supported /
+  // .reflink_probe_error), NEVER metadata — see schema.ts's proxyReachable
+  // precedent: this heartbeat handler REPLACES metadata wholesale every
+  // ~5s and would clobber a capability flag stored there. Report-only:
+  // nothing schedules on these yet (a CP-side transition alert fires on a
+  // true->false edge — see the heartbeat handler below).
+  reflinkSupported:  z.boolean().optional(),
+  reflinkProbeError: z.string().max(500).optional(),
+  // Auto-rootfs-sizing capability, same tri-state discipline. See
+  // api/templates.ts pickHealthyBuildHost's PT_ROUTE_AUTOSIZE-gated
+  // predicate (defaulted off) for the (currently inert) consumer.
+  autoRootfsSizing:  z.boolean().optional(),
 });
 
 const CompleteBody = z.object({
@@ -385,6 +413,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       providerRegion:     body.providerRegion     ?? '',
       providerId:         body.providerId         ?? null,
       family:             body.family             ?? '',
+      reflinkSupported:   body.reflinkSupported   ?? null,
+      reflinkProbeError:  body.reflinkProbeError  ?? null,
+      autoRootfsSizing:   body.autoRootfsSizing   ?? null,
     }).onConflictDoUpdate({
       target: hosts.id,
       set: {
@@ -418,6 +449,15 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(body.providerInstanceId ? { providerInstanceId: body.providerInstanceId } : {}),
         ...(body.providerRegion     ? { providerRegion:     body.providerRegion }     : {}),
         ...(body.providerId         ? { providerId:         body.providerId }         : {}),
+        // Tri-state capability flags: write ONLY when the re-register
+        // actually carries a value (!== undefined, not truthy — false is a
+        // real, meaningful probe result and must land, not be dropped like
+        // the empty-string family/provider fields above). Absent leaves the
+        // column at whatever it already holds, preserving UNKNOWN or a
+        // previously-learned value across a bare restart.
+        ...(body.reflinkSupported  !== undefined ? { reflinkSupported:  body.reflinkSupported }  : {}),
+        ...(body.reflinkProbeError !== undefined ? { reflinkProbeError: body.reflinkProbeError } : {}),
+        ...(body.autoRootfsSizing  !== undefined ? { autoRootfsSizing:  body.autoRootfsSizing }  : {}),
       },
     });
     if (bs) {
@@ -524,8 +564,30 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!['ready', 'draining', 'quarantined', 'gone'].includes(body.state)) {
       return c.json({ error: 'invalid state' }, 400);
     }
-    await db.update(hosts).set({ state: body.state }).where(eq(hosts.id, id));
-    return c.json({ id, state: body.state });
+    // Conditional-transition guard, HOST-INITIATED calls only. The host-agent
+    // hits this to self-report ready (self-test passed) or quarantined
+    // (capability probe failed) — but it has zero visibility into
+    // operator/reconciler-owned states: draining (operator is evacuating
+    // it), lost (reconciler: heartbeat aged out), gone (operator removed
+    // it). A bare unconditional UPDATE let a host-agent's stale/slow
+    // self-test result land AFTER an operator started draining it and
+    // silently un-drain it mid-evacuation — a live operator-drain-clobber
+    // bug. The CASE is evaluated server-side in the SAME statement as the
+    // write (no read-then-write race window), mirroring /register's
+    // installing-guard CASE above. Admin/operator calls (including
+    // api/cluster.ts's own dedicated unconditional endpoint) are the
+    // deliberate override and bypass this guard entirely.
+    const stateValue = auth.role === 'host'
+      ? sql`CASE WHEN ${hosts.state} IN ('draining', 'lost', 'gone') THEN ${hosts.state} ELSE ${body.state}::text END`
+      : sql`${body.state}::text`;
+    // Return the ACTUAL resulting state (not just the requested one) so a
+    // host-agent whose self-report was refused by the guard can reconcile
+    // its own view instead of assuming its request always won.
+    const [row] = await db.update(hosts).set({ state: stateValue })
+      .where(eq(hosts.id, id))
+      .returning({ state: hosts.state });
+    if (!row) return c.json({ error: 'host not found' }, 404);
+    return c.json({ id, state: row.state });
   })
 
   .post('/:id/heartbeat', async (c) => {
@@ -535,7 +597,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Detect the lost → ready transition BEFORE the UPDATE so we can record
     // a host_recovered event with the precise duration we were down. Read
     // before mutate; the timestamp comparison is on the freshly-updated row.
-    const [prevStateRow] = await db.select({ state: hosts.state, lastHeartbeat: hosts.lastHeartbeat })
+    const [prevStateRow] = await db.select({ state: hosts.state, lastHeartbeat: hosts.lastHeartbeat, reflinkSupported: hosts.reflinkSupported })
       .from(hosts).where(eq(hosts.id, id)).limit(1);
     // Auto-revert from 'lost' on a fresh heartbeat. Reconciler step 0 flips
     // hosts.state → 'lost' after 5 min of silence; without this the operator
@@ -551,6 +613,30 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // before we log. Capturing the previous row state here so we know to
     // emit one even if the bottom of the handler is interrupted.
     const wasLost = prevStateRow?.state === 'lost';
+    // CP-side reflink-support transition alert (replaces agent-side dedup —
+    // no in-memory state, purely a DB-vs-incoming diff, so it survives agent
+    // restarts). Computed here, BEFORE the write, from the row read above;
+    // emitted after the UPDATE commits (mirrors host_recovered below).
+    // true -> false is page-worthy (a host that could reflink-CoW just lost
+    // that fast path — forks/clones fall back to real full copies, turning
+    // an instant operation slow and disk-hungry). false -> true is a quiet
+    // recovery note. Any other edge (including UNKNOWN -> known, the common
+    // first-probe case) is NOT a transition — it's simply learning the
+    // capability for the first time, not losing or regaining it — so it
+    // does not fire. Report-only: this NEVER touches hosts.state.
+    const reflinkEdge: 'lost' | 'recovered' | null =
+      prevStateRow?.reflinkSupported === true && body.reflinkSupported === false ? 'lost'
+      : prevStateRow?.reflinkSupported === false && body.reflinkSupported === true ? 'recovered'
+      : null;
+    // Report-only capability columns — written ONLY when present in the
+    // body (never metadata; see HeartbeatBody's comment). Absent leaves the
+    // column (and the UNKNOWN tri-state) untouched. These can NEVER
+    // influence hosts.state — this heartbeat handler owns capacity/liveness
+    // fields only; scheduling exclusion (if any, later) reads the dedicated
+    // columns directly, never state.
+    if (body.reflinkSupported !== undefined) upd.reflinkSupported = body.reflinkSupported;
+    if (body.reflinkProbeError !== undefined) upd.reflinkProbeError = body.reflinkProbeError;
+    if (body.autoRootfsSizing !== undefined) upd.autoRootfsSizing = body.autoRootfsSizing;
     if (body.cpuAllocated !== undefined) upd.cpuAllocated = body.cpuAllocated;
     if (body.ramAllocatedMb !== undefined) upd.ramAllocatedMb = body.ramAllocatedMb;
     if (body.diskAllocatedGb !== undefined) upd.diskAllocatedGb = body.diskAllocatedGb;
@@ -641,6 +727,19 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       upd.metadata = md;
     }
     await db.update(hosts).set(upd).where(eq(hosts.id, id));
+
+    if (reflinkEdge) {
+      const { recordHostEvent } = await import('../hostEvents');
+      recordHostEvent({
+        hostId: id,
+        kind: reflinkEdge === 'lost' ? 'reflink_unsupported' : 'reflink_supported_recovered',
+        severity: reflinkEdge === 'lost' ? 'error' : 'info',
+        message: reflinkEdge === 'lost'
+          ? `host lost reflink/CoW support${body.reflinkProbeError ? ` — ${body.reflinkProbeError}` : ''} (falls back to full-copy paths)`
+          : 'host regained reflink/CoW support',
+        context: { reflinkProbeError: body.reflinkProbeError ?? null },
+      });
+    }
 
     // Per-sandbox heartbeat stats → metadata, ONE write per sandbox per
     // heartbeat (disk + cgroup res merged, so we don't rewrite the row twice).
@@ -1496,6 +1595,22 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         buildLogs: (r.buildLogs as string) ?? body.errorMessage ?? null,
         contentHash: contentHash ?? null,
       };
+      // P8 size recording (2026-07-25, inert): dedicated column for the
+      // measured on-disk rootfs size, reported directly by the build (a
+      // stat() right after creating the file) regardless of whether it also
+      // went through CAS chunking below. GUARD: only ever WRITE the key when
+      // THIS completion carries a concrete number — deliberately NOT
+      // `r.rootfsSizeBytes ?? null`. Unlike contentHash above (which
+      // intentionally clears on a failed completion — a failed build's
+      // rootfs isn't valid), a size must never be null-overwritten by a
+      // LATER failed re-ratify of the SAME template (e.g. template.chunkify
+      // completing with its own CAS upload failed): omitting the key
+      // entirely when absent leaves the column at whatever a prior
+      // successful build already recorded. Nothing reads this for
+      // scheduling/capacity yet — pure reporting.
+      if (typeof r.rootfsSizeBytes === 'number' && Number.isFinite(r.rootfsSizeBytes) && r.rootfsSizeBytes >= 0) {
+        updateSet.rootfsSizeBytes = r.rootfsSizeBytes;
+      }
       if (isDone && typeof r.manifestS3Key === 'string' && r.manifestS3Key.length > 0) {
         updateSet.manifestS3Key  = r.manifestS3Key;
         updateSet.manifestSha256 = r.manifestSha256 ?? null;

@@ -66,18 +66,30 @@ export function qualifyImageRef(ref: string): string {
 // healthy build host", not a second copy of this SQL that can drift.
 // Returns null (never a Response — there's no HTTP request in scope from the
 // reconciler) when no healthy host qualifies.
+//
+// PT_ROUTE_AUTOSIZE (env, default OFF): when '1', additionally requires
+// auto_rootfs_sizing = true. DELIBERATELY FAIL-CLOSED when enabled — a host
+// that hasn't reported the capability (NULL) or reported it unsupported
+// (false) is excluded, not treated as "probably fine". That is exactly why
+// the default must stay off: as of this change NO host-agent build reports
+// auto_rootfs_sizing yet, so flipping this on today would exclude every
+// build host — a total build outage. Flip it on only after fleet rollout
+// confirms ready hosts are reporting true. Fully inert while off (the
+// predicate compiles to `true`, i.e. no behavior change).
 export async function pickHealthyBuildHost(
   region?: string | null,
   excludeHostId?: string | null,
 ): Promise<{ id: string; region: string | null } | null> {
   const dcs = region ? resolveRegionToDatacenters(region) : null;
   if (region && (!dcs || dcs.length === 0)) return null;
+  const requireAutoRootfsSizing = process.env.PT_ROUTE_AUTOSIZE === '1';
   const rows = await db.execute(sqlExpr`
     SELECT id, region FROM hosts
      WHERE state='ready'
        AND last_heartbeat > NOW() - INTERVAL '60 seconds'
        ${excludeHostId ? sqlExpr`AND id <> ${excludeHostId}` : sqlExpr``}
        AND ${dcs ? sqlExpr`region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`}
+       AND ${requireAutoRootfsSizing ? sqlExpr`auto_rootfs_sizing = true` : sqlExpr`true`}
      ORDER BY last_heartbeat DESC LIMIT 1`);
   return (rows as any[])[0] ?? null;
 }

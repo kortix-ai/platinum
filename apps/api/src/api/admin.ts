@@ -905,6 +905,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              cpu_total, cpu_allocated, ram_total_mb, ram_allocated_mb,
              disk_total_gb, disk_allocated_gb, gpu_total, gpu_allocated,
              agent_version, last_heartbeat, metadata,
+             -- Report-only capability flags (2026-07-25). Tri-state: NULL =
+             -- UNKNOWN, surfaced as-is (never coerced) so the dashboard can
+             -- render a real third "not yet probed" state.
+             reflink_supported, reflink_probe_error, auto_rootfs_sizing,
              EXTRACT(EPOCH FROM (now() - last_heartbeat))::int AS hb_age_s,
              (SELECT count(*)::int FROM sandboxes
                 WHERE host_id = hosts.id
@@ -924,6 +928,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       SELECT t.id, t.org_id, t.name, t.version, t.region, t.state, t.host_id, t.image,
              t.rootfs_path, t.manifest_s3_key, t.manifest_sha256,
              t.chunk_size, t.total_size_bytes, t.chunk_count, t.created_at,
+             -- P8 size recording (inert, 2026-07-25): measured on-disk rootfs
+             -- size once a build reports it. NULL = unknown/not yet reported.
+             t.rootfs_size_bytes,
              (SELECT count(*)::int FROM sandboxes s
                 WHERE s.template_id = t.id AND s.deleted_at IS NULL
                   AND s.state IN ('running','provisioning','stopped','paused')) AS live_sbx,

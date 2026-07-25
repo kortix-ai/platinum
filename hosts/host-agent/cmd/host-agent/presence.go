@@ -10,6 +10,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -201,6 +202,9 @@ func scanPresence() presenceSnapshot {
 				continue
 			}
 			name := e.Name()
+			if strings.HasPrefix(name, reflinkchkPrefix) {
+				continue // transient reflink-probe dir — not a template
+			}
 			if name == "_kernel" {
 				// Track kernel separately.
 				if fi, kerr := os.Stat(filepath.Join(templatesRoot, "_kernel", "vmlinux")); kerr == nil && !fi.IsDir() {
