@@ -1,11 +1,12 @@
 'use client';
 
 // Platinum Tabs — experimental multi-session workspace for ONE sandbox.
-// URL: /tabs?id=<sandboxId>. Terminals (independent tmux-backed shells, persistent
-// across browser close) + browser tabs (live port previews). Auth = the dashboard's
-// session cookie (GET /v1/sandboxes/:id gates access). Isolated from the dashboard.
+// URL: /tabs?id=<sandboxId>. Terminals (tmux-persistent, survive browser close) +
+// browser tabs (live port previews). Auth = the dashboard's session cookie. Isolated.
+// ONE header bar. "+" opens a new tab whose screen IS the chooser (no popover). Mobile
+// gets a Safari-style bottom bar + tab switcher.
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useIsMobile } from '@/lib/use-is-mobile';
 import {
   api, listTmux, loadLayout, saveLayout, killTmux,
@@ -13,11 +14,14 @@ import {
 } from '@/components/tabs/lib';
 import { TerminalTab } from '@/components/tabs/terminal-tab';
 import { BrowserTab } from '@/components/tabs/browser-tab';
-import { NewTabMenu } from '@/components/tabs/new-tab-menu';
+import { NewTabPane } from '@/components/tabs/new-tab-pane';
+import { TabSwitcher } from '@/components/tabs/tab-switcher';
 import { MobileKeybar } from '@/components/tabs/mobile-keybar';
 
 const uid = () => Math.random().toString(36).slice(2, 8) + Date.now().toString(36).slice(-3);
 type Auth = 'probing' | 'ok' | 'unauth' | 'denied' | 'notfound' | 'error';
+const stateDot = (s?: string) => 'inline-block h-1.5 w-1.5 shrink-0 rounded-full ' +
+  (s === 'running' ? 'bg-emerald-400' : s === 'stopped' ? 'bg-zinc-500' : ['starting', 'stopping', 'resuming', 'restoring'].includes(s || '') ? 'bg-amber-400' : s === 'archived' ? 'bg-zinc-600' : 'bg-red-500');
 
 export default function TabsPage() {
   const isMobile = useIsMobile();
@@ -27,13 +31,13 @@ export default function TabsPage() {
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [activeKey, setActiveKey] = useState<string | null>(null);
   const [detached, setDetached] = useState<string[]>([]);
-  const [menuOpen, setMenuOpen] = useState(false);
+  const [switcher, setSwitcher] = useState(false);
   const bootedRef = useRef(false);
 
   const running = sbx?.state === 'running';
   const active = tabs.find((t) => t.key === activeKey) || null;
 
-  // ── read ?id ────────────────────────────────────────────────────────────────
+  // read ?id
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const q = new URLSearchParams(window.location.search).get('id');
@@ -41,17 +45,14 @@ export default function TabsPage() {
     if (!q) setAuth('error');
   }, []);
 
-  // ── auth + restore workspace ─────────────────────────────────────────────────
+  // auth + restore
   useEffect(() => {
     if (!id || bootedRef.current) return;
     bootedRef.current = true;
     (async () => {
       let s: Sandbox;
       try { s = await api.get<Sandbox>(`/v1/sandboxes/${id}`); }
-      catch (e: any) {
-        setAuth(e?.status === 401 ? 'unauth' : e?.status === 403 ? 'denied' : e?.status === 404 ? 'notfound' : 'error');
-        return;
-      }
+      catch (e: any) { setAuth(e?.status === 401 ? 'unauth' : e?.status === 403 ? 'denied' : e?.status === 404 ? 'notfound' : 'error'); return; }
       setSbx(s); setAuth('ok');
       await restore(id, s);
     })();
@@ -59,16 +60,14 @@ export default function TabsPage() {
   }, [id]);
 
   const restore = async (sid: string, s: Sandbox) => {
-    const isRunning = s.state === 'running';
     const layout: TabDesc[] | null = await loadLayout(sid).catch(() => null);
-    const live: string[] = isRunning ? await listTmux(sid).catch(() => []) : [];
+    const live: string[] = s.state === 'running' ? await listTmux(sid).catch(() => []) : [];
     const built: Tab[] = [];
     const shown = new Set<string>();
     for (const d of layout || []) {
       if (d.kind === 'terminal') { built.push({ key: uid(), kind: 'terminal', title: d.title || 'terminal', session: d.session }); shown.add(d.session); }
       else built.push({ key: uid(), kind: 'browser', title: d.title || `:${d.port}`, port: d.port, url: null });
     }
-    // First-load (no saved layout): surface every alive tmux session as a tab.
     if (!layout) for (const sess of live) { built.push({ key: uid(), kind: 'terminal', title: 'terminal', session: sess }); shown.add(sess); }
     if (built.length === 0) built.push({ key: uid(), kind: 'terminal', title: 'terminal', session: 'pt-' + uid() });
     setDetached(live.filter((x) => !shown.has(x)));
@@ -76,138 +75,129 @@ export default function TabsPage() {
     setActiveKey(built[0].key);
   };
 
-  // ── persist layout (debounced) + poll state ──────────────────────────────────
+  // persist layout (debounced) — skip unfinished 'new' chooser tabs
   const saveTimer = useRef<any>(null);
   useEffect(() => {
-    if (auth !== 'ok' || !id || tabs.length === 0) return;
+    if (auth !== 'ok' || !id || !running) return;
     if (saveTimer.current) clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(() => {
-      const desc: TabDesc[] = tabs.map((t) => t.kind === 'terminal'
-        ? { kind: 'terminal', session: t.session, title: t.title }
-        : { kind: 'browser', port: t.port, title: t.title });
-      if (running) saveLayout(id, desc);
+      const desc: TabDesc[] = tabs.flatMap((t): TabDesc[] => t.kind === 'terminal' ? [{ kind: 'terminal', session: t.session, title: t.title }]
+        : t.kind === 'browser' ? [{ kind: 'browser', port: t.port, title: t.title }] : []);
+      if (desc.length) saveLayout(id, desc);
     }, 800);
     return () => { if (saveTimer.current) clearTimeout(saveTimer.current); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tabs, auth, id, running]);
 
+  // poll state
   useEffect(() => {
     if (auth !== 'ok' || !id) return;
-    const t = setInterval(async () => {
-      try { const s = await api.get<Sandbox>(`/v1/sandboxes/${id}`); setSbx(s); } catch {}
-    }, 5000);
+    const t = setInterval(async () => { try { setSbx(await api.get<Sandbox>(`/v1/sandboxes/${id}`)); } catch {} }, 5000);
     return () => clearInterval(t);
   }, [auth, id]);
 
   // ── tab ops ──────────────────────────────────────────────────────────────────
-  const focusTab = (key: string) => setActiveKey(key);
-  const addTerminal = (session?: string) => {
-    const t: Tab = { key: uid(), kind: 'terminal', title: 'terminal', session: session || 'pt-' + uid() };
-    setTabs((ts) => [...ts, t]); setActiveKey(t.key);
-    if (session) setDetached((d) => d.filter((x) => x !== session));
-  };
-  const addBrowser = (port: number) => {
-    const t: Tab = { key: uid(), kind: 'browser', title: `:${port}`, port, url: null };
-    setTabs((ts) => [...ts, t]); setActiveKey(t.key);
-  };
-  const closeTab = (key: string) => {
-    setTabs((ts) => {
-      const idx = ts.findIndex((t) => t.key === key);
-      const gone = ts[idx];
-      const next = ts.filter((t) => t.key !== key);
-      // A closed terminal DETACHES (stays alive) — offer it back in the + menu.
-      if (gone?.kind === 'terminal') setDetached((d) => (d.includes(gone.session) ? d : [...d, gone.session]));
-      if (activeKey === key) setActiveKey(next[Math.max(0, idx - 1)]?.key ?? null);
-      return next;
-    });
-  };
-  const killSession = async (session: string) => {
-    if (id) await killTmux(id, session);
-    setDetached((d) => d.filter((x) => x !== session));
-  };
-  const startSandbox = async () => { if (!id) return; try { await api.post(`/v1/sandboxes/${id}/start`); } catch {} };
+  const convert = (key: string, next: Tab) => setTabs((ts) => ts.map((t) => (t.key === key ? next : t)));
+  const addTab = () => { const t: Tab = { key: uid(), kind: 'new', title: 'new' }; setTabs((ts) => [...ts, t]); setActiveKey(t.key); setSwitcher(false); };
+  const pickTerminal = (key: string) => convert(key, { key, kind: 'terminal', title: 'terminal', session: 'pt-' + uid() });
+  const pickReattach = (key: string, s: string) => { convert(key, { key, kind: 'terminal', title: 'terminal', session: s }); setDetached((d) => d.filter((x) => x !== s)); };
+  const pickBrowser = (key: string, port: number) => convert(key, { key, kind: 'browser', title: `:${port}`, port, url: null });
+  const closeTab = (key: string) => setTabs((ts) => {
+    const i = ts.findIndex((t) => t.key === key); const gone = ts[i]; const next = ts.filter((t) => t.key !== key);
+    if (gone?.kind === 'terminal') setDetached((d) => (d.includes(gone.session) ? d : [...d, gone.session]));
+    if (activeKey === key) setActiveKey(next[Math.max(0, i - 1)]?.key ?? next[0]?.key ?? null);
+    return next;
+  });
+  const killSession = async (s: string) => { if (id) await killTmux(id, s); setDetached((d) => d.filter((x) => x !== s)); };
+  const startSandbox = async () => { if (id) try { await api.post(`/v1/sandboxes/${id}/start`); } catch {} };
 
-  // ── gates ────────────────────────────────────────────────────────────────────
-  if (auth !== 'ok') return <Gate auth={auth} id={id} />;
+  if (auth !== 'ok') return <Gate auth={auth} />;
+
+  const context = (
+    <>
+      <a href="/dashboard" className="flex items-center px-2.5 text-zinc-500 hover:text-zinc-200" title="Dashboard">←</a>
+      <div className="flex min-w-0 items-center gap-1.5 border-r border-zinc-900 pl-0.5 pr-3">
+        <span className={stateDot(sbx?.state)} />
+        <span className="truncate text-[11px] text-zinc-300">{sbx?.name || sbx?.id}</span>
+        {sbx?.state === 'stopped' && <button onClick={startSandbox} className="shrink-0 text-[10px] uppercase tracking-wider text-emerald-400/80 hover:text-emerald-300">start</button>}
+      </div>
+    </>
+  );
 
   return (
-    <div className="flex h-[100dvh] w-full flex-col bg-[#0a0a0c] text-zinc-200">
-      {/* header */}
-      <header className="flex h-10 shrink-0 items-center gap-2 border-b border-zinc-900 px-2">
-        <a href="/dashboard" className="icon-btn" title="back to dashboard">←</a>
-        <span className="truncate text-[13px] text-zinc-100">{sbx?.name || sbx?.id}</span>
-        <span className={'badge ' + (running ? 'b-run' : sbx?.state === 'stopped' ? 'b-stop' : 'b-mut')}>{sbx?.state || '—'}</span>
-        {sbx?.region && <span className="hidden text-[10px] uppercase tracking-wider text-zinc-600 sm:inline">{sbx.region}</span>}
-        <div className="flex-1" />
-        {!running && sbx?.state === 'stopped' && <button className="btn-secondary h-7 px-2 text-[11px]" onClick={startSandbox}>Start</button>}
+    <div className="flex h-[100dvh] w-full flex-col overflow-hidden bg-[#0a0a0c] text-zinc-200">
+      {/* ── single header bar (context + desktop tab strip) ── */}
+      <header className="flex h-9 shrink-0 items-stretch border-b border-zinc-900 bg-black/40">
+        {context}
+        {!isMobile ? (
+          <>
+            <div className="tabs-scroll flex flex-1 items-stretch">
+              {tabs.map((t) => (
+                <div key={t.key}
+                  className={'group flex items-center gap-1.5 border-r border-zinc-900 pl-3 pr-1.5 text-[11px] ' + (t.key === activeKey ? 'bg-zinc-900/70 text-zinc-100' : 'text-zinc-500 hover:text-zinc-300')}
+                  style={t.key === activeKey ? { boxShadow: 'inset 0 -1px 0 currentColor' } : undefined}>
+                  <button className="flex items-center gap-1.5 py-1" onClick={() => setActiveKey(t.key)}>
+                    <span className="text-zinc-600">{t.kind === 'browser' ? '◻' : t.kind === 'new' ? '＋' : '▸_'}</span>
+                    <span className="max-w-[9rem] truncate">{t.title}</span>
+                  </button>
+                  <button className="icon-btn opacity-0 group-hover:opacity-100" title="close" onClick={() => closeTab(t.key)}>✕</button>
+                </div>
+              ))}
+            </div>
+            <button className="flex items-center px-3 text-zinc-500 hover:text-zinc-100" title="new tab" onClick={addTab}>＋</button>
+          </>
+        ) : <div className="flex-1" />}
       </header>
 
-      {/* tab bar */}
-      <div className="relative flex h-9 shrink-0 items-stretch border-b border-zinc-900 bg-black/30">
-        <div className="tabs-scroll flex flex-1 items-stretch">
-          {tabs.map((t) => (
-            <div key={t.key}
-              className={'group flex items-center gap-1.5 border-r border-zinc-900 pl-3 pr-1.5 text-[11px] ' +
-                (t.key === activeKey ? 'bg-zinc-900/70 text-zinc-100' : 'text-zinc-500 hover:text-zinc-300')}
-              style={t.key === activeKey ? { boxShadow: 'inset 0 -1px 0 currentColor' } : undefined}>
-              <button className="flex items-center gap-1.5 py-1" onClick={() => focusTab(t.key)}>
-                <span className="text-zinc-600">{t.kind === 'terminal' ? '▸_' : '◻'}</span>
-                <span className="max-w-[9rem] truncate">{t.title}</span>
-              </button>
-              <button className="icon-btn opacity-0 group-hover:opacity-100" title="close" onClick={() => closeTab(t.key)}>✕</button>
-            </div>
-          ))}
-        </div>
-        <div className="relative flex items-center">
-          <button className="icon-btn mx-1" title="new tab" onClick={() => setMenuOpen((v) => !v)}>＋</button>
-          {menuOpen && (
-            <NewTabMenu
-              detached={detached}
-              onNewTerminal={() => addTerminal()}
-              onReattach={(s) => addTerminal(s)}
-              onKill={killSession}
-              exposedPorts={sbx?.exposedPorts || []}
-              onNewBrowser={addBrowser}
-              onClose={() => setMenuOpen(false)}
-            />
-          )}
-        </div>
-      </div>
-
-      {/* content — all tabs stay MOUNTED (sessions/iframes persist); only active shown */}
+      {/* ── content (all tabs mounted; only active shown) ── */}
       <div className="relative min-h-0 flex-1">
-        {tabs.length === 0 && <div className="flex h-full items-center justify-center text-[12px] text-zinc-600">no tabs — click ＋</div>}
         {tabs.map((t) => (
           <div key={t.key} className="absolute inset-0" style={{ display: t.key === activeKey ? 'block' : 'none' }}>
-            {t.kind === 'terminal'
-              ? <TerminalTab sandboxId={id!} session={t.session} active={t.key === activeKey} />
-              : <BrowserTab sandboxId={id!} port={t.port} running={!!running} active={t.key === activeKey} />}
+            {t.kind === 'terminal' && <TerminalTab sandboxId={id!} session={t.session} active={t.key === activeKey} />}
+            {t.kind === 'browser' && <BrowserTab sandboxId={id!} port={t.port} running={!!running} active={t.key === activeKey} />}
+            {t.kind === 'new' && (
+              <NewTabPane detached={detached} exposedPorts={sbx?.exposedPorts || []}
+                onTerminal={() => pickTerminal(t.key)} onReattach={(s) => pickReattach(t.key, s)}
+                onKill={killSession} onBrowser={(p) => pickBrowser(t.key, p)} />
+            )}
           </div>
         ))}
       </div>
 
-      {/* mobile keybar for the active terminal */}
-      {isMobile && active?.kind === 'terminal' && <MobileKeybar activeSession={active.session} />}
+      {/* ── mobile bottom: keybar (when terminal) + Safari-style nav ── */}
+      {isMobile && (
+        <>
+          {active?.kind === 'terminal' && <MobileKeybar activeSession={active.session} />}
+          <div className="flex h-11 shrink-0 items-center gap-2 border-t border-zinc-900 bg-black/70 px-2" style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}>
+            <button onClick={() => setSwitcher(true)} className="flex h-8 items-center gap-1 border border-zinc-800 px-2.5 text-[12px] text-zinc-300">
+              ⧉ <span className="tabular-nums">{tabs.length}</span>
+            </button>
+            <div className="flex-1 truncate text-center text-[12px] text-zinc-400">{active?.title ?? ''}</div>
+            <button onClick={addTab} className="flex h-8 items-center border border-zinc-800 px-3 text-[15px] leading-none text-zinc-300" title="new tab">＋</button>
+          </div>
+        </>
+      )}
+
+      {isMobile && switcher && (
+        <TabSwitcher tabs={tabs} activeKey={activeKey}
+          onSelect={(k) => { setActiveKey(k); setSwitcher(false); }} onClose={closeTab} onAdd={addTab} onDismiss={() => setSwitcher(false)} />
+      )}
     </div>
   );
 }
 
-// ── access / error gate ────────────────────────────────────────────────────────
-function Gate({ auth, id }: { auth: Auth; id: string | null }) {
+function Gate({ auth }: { auth: Auth }) {
   const msg: Record<string, string> = {
-    probing: 'loading…',
-    unauth: 'Sign in to open this workspace.',
-    denied: 'You don’t have access to this sandbox.',
-    notfound: 'Sandbox not found.',
-    error: id ? 'Something went wrong.' : 'Missing ?id=<sandbox> in the URL.',
+    probing: 'loading…', unauth: 'Sign in to open this workspace.',
+    denied: 'You don’t have access to this sandbox.', notfound: 'Sandbox not found.',
+    error: 'Missing or invalid ?id=<sandbox> in the URL.',
   };
   return (
     <div className="grid-bg flex h-[100dvh] w-full items-center justify-center bg-[#0a0a0c] text-center">
       <div className="frame max-w-sm px-6 py-8">
         <div className="mb-1 text-[11px] uppercase tracking-[0.2em] text-zinc-600">Platinum Tabs</div>
         <div className="text-[13px] text-zinc-300">{msg[auth]}</div>
-        {auth === 'unauth' && <a href={`/dashboard`} className="btn-secondary mt-4 inline-block px-3 py-1.5 text-[12px]">Go to sign in</a>}
-        {(auth === 'denied' || auth === 'notfound' || auth === 'error') && <a href="/dashboard" className="link mt-4 inline-block text-[12px]">← Dashboard</a>}
+        <a href="/dashboard" className="link mt-4 inline-block text-[12px]">← Dashboard</a>
       </div>
     </div>
   );

@@ -11,6 +11,7 @@ export type Sandbox = {
 };
 
 export type Tab =
+  | { key: string; kind: 'new'; title: string }
   | { key: string; kind: 'terminal'; title: string; session: string }
   | { key: string; kind: 'browser'; title: string; port: number; url: string | null; error?: string | null };
 
