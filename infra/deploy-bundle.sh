@@ -179,13 +179,16 @@ systemctl enable --now platinum-alert-cron.timer
 # build depends on MUST be applied before that build takes traffic. Our
 # migrations are expand-only (ADD COLUMN / CREATE INDEX … IF NOT EXISTS), so the
 # still-live OLD color tolerates the additive change during the window, and the
-# NEW color finds the columns it needs the instant cp-swap promotes it. This is
-# the versioned migrator (apps/api/src/db/migrate.ts): it applies only committed
-# drizzle/migrations/*.sql not yet in __drizzle_migrations and is a no-op when
-# nothing is pending. Under \`set -e\` a failure here ABORTS the deploy before
-# the swap — so schema-broken code never reaches the swap's health gate (which
-# only probes /health and would otherwise pass a broken build, exactly how a
-# missing 'sandboxes.name' migration once shipped a 500 to prod).
+# NEW color finds the columns/indexes it needs the instant cp-swap promotes it.
+#
+# There are TWO committed migration lanes and both are load-bearing:
+#   1. drizzle/migrations/*.sql — checksum-tracked by src/db/migrate.ts
+#   2. migrations/*.sql         — idempotent operational SQL, including
+#      CREATE INDEX CONCURRENTLY that cannot run inside Drizzle's transaction
+#
+# Under \`set -e\`, failure in either lane ABORTS before the swap. Running only
+# lane 1 previously deployed billing code while its concurrent idempotency index
+# was absent, leaving retries able to double-apply credit ledger entries.
 echo "▶ applying DB migrations (expand-only) before swap"
 # Resolve the DB url from the LIVE CP process first — that's the value systemd
 # actually loaded (already unquoted/expanded), so it can't drift from what the
@@ -202,6 +205,16 @@ if [ -z "\$PT_DBURL" ]; then echo "FATAL: cannot resolve DATABASE_URL for migrat
 # a known-heavy migration without editing this script:
 #   PT_MIGRATE_LOCK_TIMEOUT=60s bash infra/deploy-bundle.sh …
 ( cd /opt/platinum/apps/api && DATABASE_URL="\$PT_DBURL" PT_MIGRATE_LOCK_TIMEOUT="${PT_MIGRATE_LOCK_TIMEOUT:-10s}" /root/.bun/bin/bun src/db/migrate.ts )
+
+echo "▶ applying operational DB migrations (idempotent, non-transactional)"
+for migration in /opt/platinum/apps/api/migrations/*.sql; do
+  # One-shot legacy data cutover: it intentionally drops its source tables and
+  # is not contractually re-runnable. All other hand migrations are enforced as
+  # idempotent by db-migrations.yml and are safe on every deploy.
+  case "\$migration" in */bauth_cutover.sql) echo "  skip \$(basename "\$migration") (one-shot legacy cutover)"; continue;; esac
+  echo "  apply \$(basename "\$migration")"
+  psql "\$PT_DBURL" -v ON_ERROR_STOP=1 -f "\$migration"
+done
 
 bash /opt/platinum/infra/cp-swap.sh
 EOF

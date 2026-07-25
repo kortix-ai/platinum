@@ -101,6 +101,11 @@ exact public key needed when a fresh host is missing it.
 7. Re-point host `CONTROL_PLANE_URL` at the LB; hosts re-register (rolling, via
    `deploy-hosts`).
 
+Every control-plane deployment runs both committed migration lanes before its
+blue-green swap: checksum-tracked Drizzle migrations and the idempotent
+`apps/api/migrations/*.sql` operational files. The latter is where concurrent
+hot-table indexes live; skipping it is not a supported deployment path.
+
 ## Host updates in prod (unchanged + one gap)
 
 Hosts already roll zero-downtime: `KillMode=process` keeps microVMs alive across a
