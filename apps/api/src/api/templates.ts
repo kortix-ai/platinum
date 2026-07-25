@@ -66,20 +66,54 @@ export function qualifyImageRef(ref: string): string {
 // healthy build host", not a second copy of this SQL that can drift.
 // Returns null (never a Response — there's no HTTP request in scope from the
 // reconciler) when no healthy host qualifies.
+// Heartbeat freshness tiers for build placement. FRESH is the normal path;
+// TOLERANCE is the "missed a few beats" fallback. TOLERANCE must stay below the
+// reconciler's HOST_LOST_GRACE_MS (10 min) so we never place on a host the CP
+// has already declared lost — pinned by buildHostPick.test.ts.
+export const BUILD_HOST_FRESH_S = 60;
+export const BUILD_HOST_TOLERANCE_S = 300;
+
 export async function pickHealthyBuildHost(
   region?: string | null,
   excludeHostId?: string | null,
 ): Promise<{ id: string; region: string | null } | null> {
   const dcs = region ? resolveRegionToDatacenters(region) : null;
   if (region && (!dcs || dcs.length === 0)) return null;
-  const rows = await db.execute(sqlExpr`
-    SELECT id, region FROM hosts
-     WHERE state='ready'
-       AND last_heartbeat > NOW() - INTERVAL '60 seconds'
-       ${excludeHostId ? sqlExpr`AND id <> ${excludeHostId}` : sqlExpr``}
-       AND ${dcs ? sqlExpr`region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`}
-     ORDER BY last_heartbeat DESC LIMIT 1`);
-  return (rows as any[])[0] ?? null;
+  // TWO-TIER liveness. Tier 1 is a fresh heartbeat; tier 2 tolerates a host that
+  // has merely missed a few beats.
+  //
+  // Why: the heartbeat cadence is ~15s and this used to demand < 60s, full stop
+  // — so a host-agent restart (every host ROLL does one), a CP<->host blip, or a
+  // beat delayed under load made the ONLY answer a hard 503 to the customer with
+  // no retry. Kortix saw 6 of those in 14 days and read them as "Platinum build
+  // capacity runs out"; there is no capacity check here at all, it was a
+  // liveness window failing closed.
+  //
+  // A build is a 6-9 MINUTE job. Queueing it on a host that missed four beats is
+  // strictly better than failing the caller outright: the command waits in
+  // host_commands and the agent picks it up the moment it is back, and if the
+  // host really is gone the reconciler's host-lost + build-retry paths
+  // re-enqueue it elsewhere. The tolerance is deliberately BELOW the reconciler's
+  // HOST_LOST_GRACE_MS (10 min) — see the invariant test — so this can never
+  // hand a build to a host the CP has already written off.
+  const pick = async (withinSeconds: number) => {
+    const rows = await db.execute(sqlExpr`
+      SELECT id, region FROM hosts
+       WHERE state='ready'
+         AND last_heartbeat > NOW() - (${withinSeconds} || ' seconds')::INTERVAL
+         ${excludeHostId ? sqlExpr`AND id <> ${excludeHostId}` : sqlExpr``}
+         AND ${dcs ? sqlExpr`region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`}
+       ORDER BY last_heartbeat DESC LIMIT 1`);
+    return (rows as any[])[0] ?? null;
+  };
+  const fresh = await pick(BUILD_HOST_FRESH_S);
+  if (fresh) return fresh;
+  const stale = await pick(BUILD_HOST_TOLERANCE_S);
+  if (stale) {
+    console.warn(`[build] no host with a fresh heartbeat; queueing on ${stale.id} `
+      + `(last seen within ${BUILD_HOST_TOLERANCE_S}s) instead of 503ing the caller`);
+  }
+  return stale;
 }
 
 // Shared prelude for /from-image and /from-spec: org quota + size cap + name
@@ -153,7 +187,13 @@ async function pickBuildHost(
   // match finds nothing and 503s. null region = build anywhere. Delegates to
   // pickHealthyBuildHost (above) for the actual selection query.
   const host = await pickHealthyBuildHost(args.region);
-  if (!host) return Response.json({ error: 'no healthy host available for build', region: args.region ?? null, code: 'unavailable' }, { status: 503 });
+  if (!host) {
+    // Retry-After: this is a liveness condition, not a permanent rejection —
+    // tell the caller to come back rather than surfacing a dead end.
+    return Response.json(
+      { error: 'no healthy host available for build', region: args.region ?? null, code: 'unavailable', retry_after_s: 30 },
+      { status: 503, headers: { 'Retry-After': '30' } });
+  }
   return host;
 }
 
