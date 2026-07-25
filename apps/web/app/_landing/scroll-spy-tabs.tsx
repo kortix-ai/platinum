@@ -28,8 +28,10 @@ export interface Tab {
 interface Props {
   tabs: Tab[];
   // Optional primary CTA that sits at the far right of the tab bar.
-  // Renders as a filled platinum button, not a section tab.
-  cta?: { label: string; href: string };
+  // Renders as a filled platinum button, not a section tab. `id` lets a probe
+  // find it — cta-probe.tsx swaps "Sign in" → "Dashboard" once it confirms a
+  // live session (see #nav-cta there).
+  cta?: { label: string; href: string; id?: string };
   scrollRoot: React.RefObject<HTMLElement | null>;
 }
 
@@ -140,6 +142,7 @@ export default function ScrollSpyTabs({ tabs, cta, scrollRoot }: Props) {
       <div className="pt-tabbar-spacer" style={{ flex: '1 1 auto' }} />
       {cta && (
         <a
+          id={cta.id}
           href={cta.href}
           className="pt-tabbar-cta inline-flex items-center justify-center"
           style={{
