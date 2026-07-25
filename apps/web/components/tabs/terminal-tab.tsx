@@ -122,6 +122,23 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
   useEffect(() => {
     disposedRef.current = false;
     let ro: ResizeObserver | null = null;
+    let pasteEl: HTMLElement | null = null;
+    // Intercept paste at the DOM level in the CAPTURE phase — xterm's hidden textarea
+    // otherwise consumes the event before React's onPaste ever fires (that's why image
+    // paste silently did nothing). Image → upload + bracketed-paste the in-VM path so
+    // Claude Code attaches it. Text falls through to xterm's own (bracketed) paste.
+    const onPasteNative = (e: ClipboardEvent) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (const it of Array.from(items)) {
+        if (it.kind === 'file' && it.type.startsWith('image/')) {
+          e.preventDefault(); e.stopPropagation();
+          const blob = it.getAsFile();
+          if (blob) pasteImage(blob);
+          return;
+        }
+      }
+    };
     loadXterm().then(() => {
       if (disposedRef.current || !hostRef.current) return;
       const W = window as any;
@@ -147,12 +164,15 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       try { fit.fit(); } catch {}
       termRef.current = term; fitRef.current = fit;
 
-      // stdin → WS. (Paste is handled by the container's onPaste so we can route
-      // images; xterm's own paste still works for plain text as a fallback.)
+      // stdin → WS.
       term.onData((d: string) => send(d));
 
       ro = new ResizeObserver(() => scheduleResize());
       ro.observe(hostRef.current);
+
+      // capture-phase so we beat xterm's textarea to image pastes
+      pasteEl = hostRef.current;
+      pasteEl.addEventListener('paste', onPasteNative, true);
 
       connect();
     });
@@ -161,6 +181,7 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       const r = reconnectRef.current; if (r.timer) { clearTimeout(r.timer); r.timer = null; }
       if (resizeTimer.current) { clearTimeout(resizeTimer.current); resizeTimer.current = null; }
       try { ro?.disconnect(); } catch {}
+      try { pasteEl?.removeEventListener('paste', onPasteNative, true); } catch {}
       try { wsRef.current?.close(); } catch {}
       try { termRef.current?.dispose(); } catch {}
       termRef.current = null;
@@ -184,34 +205,18 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [prefs]);
 
-  // ── paste (text + image) ─────────────────────────────────────────────────────
-  const onPaste = async (e: React.ClipboardEvent) => {
-    const items = e.clipboardData?.items;
-    if (!items) return;
-    // image first
-    for (const it of Array.from(items)) {
-      if (it.kind === 'file' && it.type.startsWith('image/')) {
-        e.preventDefault();
-        const blob = it.getAsFile();
-        if (!blob) return;
-        await pasteImage(blob);
-        return;
-      }
-    }
-    // plain text → straight to PTY (xterm would also do this, but we want the same
-    // path as the image branch and to keep focus on the terminal)
-    const text = e.clipboardData.getData('text');
-    if (text) { e.preventDefault(); send(text); }
-  };
-
+  // ── image paste ──────────────────────────────────────────────────────────────
   const pasteImage = async (blob: Blob) => {
     const ext = IMG_EXT[blob.type] || 'png';
     setNote('uploading image…');
     try {
       const path = await uploadPaste(sandboxId, blob, ext);
-      send(path + ' '); // paste the in-VM path; Claude Code reads the image from it
+      // Bracketed paste (not a raw type) so the app treats it as pasted content —
+      // Claude Code then recognizes the image file path and attaches it as [Image].
+      const t = termRef.current;
+      if (t?.paste) t.paste(path); else send(path);
       setNote(null);
-      termRef.current?.focus();
+      t?.focus();
     } catch (err: any) {
       setNote(err?.status === 409 ? 'sandbox not running' : 'image upload failed');
       setTimeout(() => setNote(null), 2500);
@@ -227,7 +232,7 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
   }, [session]);
 
   return (
-    <div className="relative h-full w-full" style={{ backgroundColor: XTERM_SCHEMES[prefs.termScheme].background }} onPaste={onPaste}>
+    <div className="relative h-full w-full" style={{ backgroundColor: XTERM_SCHEMES[prefs.termScheme].background }}>
       <div ref={hostRef} className="h-full w-full px-2 pt-2" />
       {(status !== 'open' || note) && (
         <div className="pointer-events-none absolute right-2 top-2 z-10 flex items-center gap-1.5 border border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] px-2 py-1 text-[10px] uppercase tracking-wider text-[var(--tb-dim,#a1a1aa)]">

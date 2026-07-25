@@ -121,6 +121,34 @@ export default function TabsPage() {
   const killSession = async (s: string) => { if (id) await killTmux(id, s); setDetached((d) => d.filter((x) => x !== s)); };
   const startSandbox = async () => { if (id) try { await api.post(`/v1/sandboxes/${id}/start`); } catch {} };
 
+  // ── keyboard shortcuts ─────────────────────────────────────────────────────────
+  // Alt-based + capture phase so they fire even while the terminal owns focus (xterm
+  // only sees a key we don't claim). Alt avoids the browser's reserved Cmd/Ctrl combos.
+  // Alt+T new · Alt+W close · Alt+[ / Alt+] prev/next · Alt+1..9 jump. e.code so an
+  // Option-produced glyph (macOS) doesn't matter.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!e.altKey || e.ctrlKey || e.metaKey) return;
+      if ((document.activeElement as HTMLElement | null)?.tagName === 'INPUT') return; // let form fields type
+      const idx = tabs.findIndex((t) => t.key === activeKey);
+      const go = (t?: Tab) => { if (t) setActiveKey(t.key); };
+      let hit = true;
+      switch (e.code) {
+        case 'KeyT': addTab(); break;
+        case 'KeyW': if (activeKey) closeTab(activeKey); break;
+        case 'BracketLeft': if (tabs.length) go(tabs[(idx - 1 + tabs.length) % tabs.length]); break;
+        case 'BracketRight': if (tabs.length) go(tabs[(idx + 1) % tabs.length]); break;
+        default:
+          if (/^Digit[1-9]$/.test(e.code)) go(tabs[parseInt(e.code.slice(5), 10) - 1]);
+          else hit = false;
+      }
+      if (hit) { e.preventDefault(); e.stopPropagation(); }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tabs, activeKey]);
+
   if (auth !== 'ok') return <Gate auth={auth} />;
 
   const context = (

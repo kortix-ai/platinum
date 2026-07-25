@@ -11,6 +11,10 @@ import {
   usePrefs, setPrefs, THEME_LABELS, THEMES, SCHEMES, SCHEME_LABELS, XTERM_SCHEMES, FONT_MIN, FONT_MAX,
 } from './prefs';
 
+function Kbd({ children }: { children: React.ReactNode }) {
+  return <kbd className="justify-self-end border border-[var(--tb-border)] px-1.5 py-[1px] font-mono text-[10px] text-[var(--tb-dim)]">{children}</kbd>;
+}
+
 export function PrefsMenu({ onClose }: { onClose: () => void }) {
   const p = usePrefs();
   return (
@@ -58,6 +62,16 @@ export function PrefsMenu({ onClose }: { onClose: () => void }) {
             <button className="icon-btn" onClick={() => setPrefs({ fontSize: p.fontSize - 1 })} disabled={p.fontSize <= FONT_MIN}>−</button>
             <span className="w-7 text-center tabular-nums text-[var(--tb-fg)]">{p.fontSize}</span>
             <button className="icon-btn" onClick={() => setPrefs({ fontSize: p.fontSize + 1 })} disabled={p.fontSize >= FONT_MAX}>+</button>
+          </div>
+        </div>
+
+        <div className="mb-1 border-t border-[var(--tb-border)] pt-2.5">
+          <div className="mb-1.5 text-[var(--tb-dim)]">Shortcuts</div>
+          <div className="grid grid-cols-[1fr_auto] gap-x-3 gap-y-1 text-[11px] text-[var(--tb-mut)]">
+            <span>New tab</span><Kbd>⌥T</Kbd>
+            <span>Close tab</span><Kbd>⌥W</Kbd>
+            <span>Prev / next</span><Kbd>⌥[ ⌥]</Kbd>
+            <span>Jump to tab</span><Kbd>⌥1–9</Kbd>
           </div>
         </div>
 
