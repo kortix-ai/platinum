@@ -192,7 +192,7 @@ systemctl enable --now platinum-alert-cron.timer
 echo "▶ applying DB migrations (expand-only) before swap"
 # Resolve the DB URL from the env file we just rendered. It is the source of
 # truth for THIS release and may intentionally change roles/endpoints between
-# deploys. Reading an arbitrary existing `src/server.ts` PID first can select
+# deploys. Reading an arbitrary existing src/server.ts PID first can select
 # the outgoing blue/green color and run migrations with stale, non-owner
 # credentials. Fall back to a live process only for legacy hand-managed boxes
 # whose env file does not contain DATABASE_URL.
@@ -202,6 +202,28 @@ if [ -z "\$PT_DBURL" ]; then
   PT_DBURL=\$(tr '\0' '\n' < /proc/\$PT_PID/environ 2>/dev/null | grep -m1 '^DATABASE_URL=' | cut -d= -f2-)
 fi
 if [ -z "\$PT_DBURL" ]; then echo "FATAL: cannot resolve DATABASE_URL for migrate" >&2; exit 1; fi
+
+# The original single-box installs use PostgreSQL on loopback. Some historical
+# tables on those boxes were created by the postgres OS role before
+# platinum_admin became the application role, so replaying otherwise-idempotent
+# DDL as platinum_admin can fail with "must be owner of table". Use local peer
+# auth as postgres for the hand-written DDL lane. Managed/external databases
+# continue to use the profile's migration-capable DATABASE_URL.
+PT_DBHOST=\$(DATABASE_URL="\$PT_DBURL" /root/.bun/bin/bun -e \
+  'const u = new URL(process.env.DATABASE_URL); console.log(u.hostname)')
+PT_DBNAME=\$(DATABASE_URL="\$PT_DBURL" /root/.bun/bin/bun -e \
+  'const u = new URL(process.env.DATABASE_URL); console.log(decodeURIComponent(u.pathname.slice(1)))')
+if [ -z "\$PT_DBNAME" ]; then echo "FATAL: DATABASE_URL has no database name" >&2; exit 1; fi
+case "\$PT_DBHOST" in
+  127.0.0.1|localhost|::1)
+    echo "▶ local PostgreSQL detected — operational DDL uses the postgres owner role"
+    PT_PSQL=(runuser -u postgres -- psql -d "\$PT_DBNAME")
+    ;;
+  *)
+    PT_PSQL=(psql "\$PT_DBURL")
+    ;;
+esac
+
 # PT_MIGRATE_LOCK_TIMEOUT bounds how long a migration WAITS for a lock before
 # aborting the deploy (before the swap, with the batch rolled back). Raise it for
 # a known-heavy migration without editing this script:
@@ -215,7 +237,7 @@ for migration in /opt/platinum/apps/api/migrations/*.sql; do
   # idempotent by db-migrations.yml and are safe on every deploy.
   case "\$migration" in */bauth_cutover.sql) echo "  skip \$(basename "\$migration") (one-shot legacy cutover)"; continue;; esac
   echo "  apply \$(basename "\$migration")"
-  psql "\$PT_DBURL" -v ON_ERROR_STOP=1 -f "\$migration"
+  "\${PT_PSQL[@]}" -v ON_ERROR_STOP=1 -f "\$migration"
 done
 
 bash /opt/platinum/infra/cp-swap.sh

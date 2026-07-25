@@ -42,3 +42,9 @@ test('migrate resolves DATABASE_URL from the systemd env file (with a live-proce
   // Fail loud if it can't find a DB url rather than silently skipping migrations.
   expect(/cannot resolve DATABASE_URL/i.test(DEPLOY)).toBe(true);
 });
+
+test('operational migrations use the owner role for a loopback PostgreSQL database', () => {
+  expect(DEPLOY.includes('127.0.0.1|localhost|::1')).toBe(true);
+  expect(DEPLOY.includes('runuser -u postgres -- psql')).toBe(true);
+  expect(DEPLOY.includes('"\\${PT_PSQL[@]}" -v ON_ERROR_STOP=1')).toBe(true);
+});
