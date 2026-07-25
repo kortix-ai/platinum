@@ -3157,9 +3157,35 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	}
 	// Disks: CH takes ONE --disk flag with multiple space-separated specs.
 	// CH maps them to vda, vdb, vdc, ... in order.
-	diskArgs := []string{fmt.Sprintf("path=%s,readonly=off,image_type=raw", overlayPath)}
+	//
+	// num_queues: CH defaults virtio-blk to ONE queue, so every block request
+	// from every vCPU serialised through a single virtqueue and a single host
+	// thread. Measured on prod (2026-07-25): a 6-vCPU kortix guest had exactly
+	// one queue (`/sys/block/vda/mq` = 1) while its workload — opencode start,
+	// node_modules, git objects — is thousands of concurrent small reads. Cold
+	// reads cost 3.8× warm (783ms vs 205ms for 2176 files), and that penalty is
+	// paid on EVERY boot because each project's 13.6 GB image is far too big to
+	// stay in host page cache. One queue per vCPU (CH's own recommendation, and
+	// what Firecracker/QEMU do by default) lets those reads overlap.
+	// queue_size 256 (CH default 128) keeps more requests in flight per queue.
+	//
+	// Restore is unaffected: CH rebuilds devices from the SNAPSHOT's config on
+	// --restore (see rewriteSnapConfigForRestore), so already-stopped sandboxes
+	// resume with the queue count they were snapshotted with. Only fresh boots
+	// pick this up.
+	blkQueues := cpu
+	if blkQueues < 1 {
+		blkQueues = 1
+	}
+	if blkQueues > 8 {
+		blkQueues = 8 // past ~8 the per-queue host threads cost more than they win
+	}
+	diskSpec := func(path string) string {
+		return fmt.Sprintf("path=%s,readonly=off,image_type=raw,num_queues=%d,queue_size=256", path, blkQueues)
+	}
+	diskArgs := []string{diskSpec(overlayPath)}
 	for _, v := range vols {
-		diskArgs = append(diskArgs, fmt.Sprintf("path=%s,readonly=off,image_type=raw", v.BackingPath))
+		diskArgs = append(diskArgs, diskSpec(v.BackingPath))
 	}
 	args = append(args, "--disk")
 	args = append(args, diskArgs...)
@@ -3200,7 +3226,15 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		// by the boot-watchdog below) and a rare recoverable panic self-heals.
 		// Behaviour-only — does NOT change MMIO/PCI layout, so the snapshot-restore
 		// determinism guaranteed by max_phys_bits/clocksource is untouched.
-		"--cmdline", "console=ttyS0 root=/dev/vda rw "+guestPanicArg()+" clocksource=kvm-clock init=/sbin/pt-init "+netCmdline+volCmdline,
+		// quiet loglevel=1: the guest formats every printk and writes it to the
+		// 8250 UART. Measured on prod (2026-07-25), boot stalls 146ms at the line
+		// right after `printk: legacy console [ttyS0] enabled` and keeps paying
+		// per-message cost for the rest of the ~1.19s kernel boot. The console
+		// DEVICE stays (console=ttyS0 + `--serial null`) — dropping it is what
+		// wedged the 2026-06-18 AMS-2 boots — this only stops shouting into it.
+		// PT_SERIAL_LOG=1 (the debug path that tees the console to a file) keeps
+		// full verbosity, so nothing is lost when you actually want the log.
+		"--cmdline", "console=ttyS0 "+guestQuietArg()+"root=/dev/vda rw "+guestPanicArg()+" clocksource=kvm-clock init=/sbin/pt-init "+netCmdline+volCmdline,
 		// max_phys_bits=39: pin the guest physical-address width to a fleet-wide
 		// floor so the PCI/MMIO layout is IDENTICAL on every host and a snapshot
 		// restores anywhere. Hosts differ (E5-2620v3=46, EPYC 7232P=43,
@@ -3872,6 +3906,17 @@ func guestReadyTimeout() time.Duration {
 // restore the historical loop-forever behaviour, or a positive N for
 // reboot-after-N-seconds).
 func guestPanicArg() string { return bootwatch.PanicArg(os.Getenv("PT_GUEST_PANIC")) }
+
+// Kernel log verbosity for the guest. Silent by default (printk to the UART is
+// a measured 100ms+ of every boot); full output when PT_SERIAL_LOG=1 is set,
+// because that is the flag an operator flips precisely to read the boot log.
+// Returns a trailing space so it concatenates cleanly, or "" when verbose.
+func guestQuietArg() string {
+	if os.Getenv("PT_SERIAL_LOG") == "1" {
+		return ""
+	}
+	return "quiet loglevel=1 "
+}
 
 // A kernel that can't exec PID 1 panics with e.g.
 //
