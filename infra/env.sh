@@ -175,16 +175,18 @@ cmd_check() {
   # secret) is fine — CI has none of them and still passes the file checks.
   local decrypted=()
   for p in "${profiles[@]}"; do
-    # `|| true` is load-bearing: with `set -e -o pipefail`, a failed decrypt
-    # (no key, or no JS runtime to run dotenvx at all — the secret-scan job has
-    # neither) makes grep match nothing, the pipeline exit non-zero, and the
-    # assignment abort the script. That turned "cannot decrypt here, which is
-    # fine" into a RED required check on every PR.
-    local n; n="$(dx get -f "$(profile_file "$p")" --format json 2>/dev/null | grep -oE '"[A-Z_0-9]+":' | wc -l | tr -d ' ' || true)"
+    # Count output only after dotenvx exits successfully. On a missing key it
+    # can print a JSON-shaped partial result before returning non-zero; counting
+    # that stream used to mistake "40 encrypted fields" for a successful
+    # decrypt, then the second invocation failed the keyless PR secret scan.
+    local json; json="$(mktmp)"
+    if dx get -f "$(profile_file "$p")" --format json > "$json" 2>/dev/null; then
+      local n; n="$(grep -oE '"[A-Z_0-9]+":' "$json" | wc -l | tr -d ' ' || true)"
+    else
+      local n=0
+    fi
     if [ "${n:-0}" -gt 1 ]; then
       echo "ok   $p — $((n - 1)) keys decrypt"
-      local json; json="$(mktmp)"
-      dx get -f "$(profile_file "$p")" --format json > "$json"
       decrypted+=("$json")
     else
       have_keys=0
