@@ -237,6 +237,9 @@ export default function TabsPage() {
 
   return (
     <div className="flex h-[100dvh] w-full flex-col overflow-hidden" style={{ ...(THEME_VARS[prefs.theme] as React.CSSProperties), background: 'var(--tb-bg)', color: 'var(--tb-fg)', height: vvh ? `${vvh}px` : undefined }}>
+      {/* top safe area (iOS status bar under the black-translucent PWA) — fill with the
+          header colour so the status-bar icons sit on the header, not over the tabs. */}
+      <div className="shrink-0 bg-[var(--tb-panel)]" style={{ height: 'env(safe-area-inset-top)' }} />
       {/* ── single header bar (context + desktop tab strip) ── */}
       <header className="flex h-9 shrink-0 items-stretch border-b border-[var(--tb-border)] bg-[var(--tb-panel)]">
         {context}
