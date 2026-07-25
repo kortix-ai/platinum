@@ -22,7 +22,15 @@ bad()  { echo "  ✗ $1"; fail=$((fail+1)); }
 skip() { echo "  · SKIP $1"; skip=$((skip+1)); }
 
 DOTENVX="$ROOT/apps/api/node_modules/.bin/dotenvx"
-[ -x "$DOTENVX" ] || DOTENVX=""
+# Fall back to the PINNED package so CI covers the round trip too — an
+# unpinned `bunx dotenvx` resolves a different release whose flags differ.
+if [ ! -x "$DOTENVX" ] && command -v bunx >/dev/null 2>&1; then
+  DOTENVX="$WORK/dotenvx-shim"
+  printf '#!/usr/bin/env bash\nexec bunx @dotenvx/dotenvx@2.18.0 "$@"\n' > "$DOTENVX"
+  chmod +x "$DOTENVX"
+elif [ ! -x "$DOTENVX" ]; then
+  DOTENVX=""
+fi
 
 # A repo that looks enough like ours: the real hook, the real ignore rules.
 new_repo() {
