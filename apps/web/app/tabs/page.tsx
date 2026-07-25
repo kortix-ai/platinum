@@ -65,6 +65,20 @@ export default function TabsPage() {
     return () => { vv.removeEventListener('resize', onResize); vv.removeEventListener('scroll', onResize); };
   }, []);
 
+  // /tabs is a fixed full-screen app — kill page overscroll / pull-to-refresh (mobile
+  // pulled-to-refresh when you tried to scroll the terminal) and any body scroll. Scoped
+  // to this route: restored on unmount so the rest of the site scrolls normally.
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const h = document.documentElement, b = document.body;
+    const prev = { ho: h.style.overscrollBehavior, bo: b.style.overscrollBehavior, bof: b.style.overflow, bh: b.style.height };
+    h.style.overscrollBehavior = 'none';
+    b.style.overscrollBehavior = 'none';
+    b.style.overflow = 'hidden';
+    b.style.height = '100%';
+    return () => { h.style.overscrollBehavior = prev.ho; b.style.overscrollBehavior = prev.bo; b.style.overflow = prev.bof; b.style.height = prev.bh; };
+  }, []);
+
   const running = sbx?.state === 'running';
   const active = tabs.find((t) => t.key === activeKey) || null;
   const displayTitle = (t: Tab) => (t.kind === 'terminal' ? liveTitles[t.session] || t.title : t.title);

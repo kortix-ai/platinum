@@ -202,12 +202,14 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
     const onTouchStart = (e: TouchEvent) => { if (e.touches.length === 1) touchY = e.touches[0].clientY; };
     const onTouchMove = (e: TouchEvent) => {
       if (e.touches.length !== 1) return;
+      // The terminal OWNS vertical touch — swallow every move so the browser can't scroll
+      // the page or pull-to-refresh (that was the "swipe up refreshes the page" bug).
+      e.preventDefault();
       const y = e.touches[0].clientY, dy = y - touchY, STEP = 22;
       if (Math.abs(dy) < STEP) return;
       touchY = y;
       const seq = dy > 0 ? WHEEL_UP : WHEEL_DOWN;
       for (let i = 0; i < Math.min(5, Math.floor(Math.abs(dy) / STEP)); i++) send(seq);
-      e.preventDefault();
     };
     const onFocusReset = () => { try { termRef.current?.write(MOUSE_RESET); } catch {} };
     loadXterm().then(() => {
@@ -354,7 +356,7 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
 
   return (
     <div className="relative h-full w-full" style={{ backgroundColor: xtermTheme(prefs.termScheme, prefs.theme).background }}>
-      <div ref={hostRef} className="h-full w-full px-2 pt-2" />
+      <div ref={hostRef} className="h-full w-full px-2 pt-2" style={{ touchAction: 'none' }} />
       {/* clean loader over the connect/setup noise until the screen is ready */}
       {!ready && (
         <div className="absolute inset-0 z-10 flex items-center justify-center" style={{ backgroundColor: xtermTheme(prefs.termScheme, prefs.theme).background }}>
