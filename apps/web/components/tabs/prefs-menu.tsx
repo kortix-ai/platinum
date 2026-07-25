@@ -56,17 +56,6 @@ export function PrefsMenu({ onClose }: { onClose: () => void }) {
           </div>
         </div>
 
-        <button onClick={() => setPrefs({ enhancedShell: !p.enhancedShell })}
-          className="mb-3 flex w-full items-center justify-between text-left">
-          <span className="min-w-0 pr-2">
-            <span className="block text-[var(--tb-dim)]">Enhanced shell</span>
-            <span className="block text-[10px] text-[var(--tb-mut)]">syntax + autosuggest · new terminals</span>
-          </span>
-          <span className={'relative h-4 w-7 shrink-0 rounded-full transition-colors ' + (p.enhancedShell ? 'bg-[var(--tb-fg)]' : 'bg-[var(--tb-border)]')}>
-            <span className={'absolute top-0.5 h-3 w-3 rounded-full bg-[var(--tb-panel)] transition-all ' + (p.enhancedShell ? 'left-3.5' : 'left-0.5')} />
-          </span>
-        </button>
-
         <div className="mb-3 flex items-center justify-between">
           <span className="text-[var(--tb-dim)]">Font size</span>
           <div className="flex items-center gap-1">
