@@ -9,7 +9,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useIsMobile } from '@/lib/use-is-mobile';
 import {
-  api, listTmux, loadLayout, saveLayout, killTmux,
+  api, exec, listTmux, loadLayout, saveLayout, killTmux,
   type Sandbox, type Tab, type TabDesc,
 } from '@/components/tabs/lib';
 import { TerminalTab } from '@/components/tabs/terminal-tab';
@@ -21,6 +21,18 @@ import { PrefsMenu } from '@/components/tabs/prefs-menu';
 import { usePrefs, THEME_VARS } from '@/components/tabs/prefs';
 
 const uid = () => Math.random().toString(36).slice(2, 8) + Date.now().toString(36).slice(-3);
+// A terminal tab labels itself by what's running in it (like iTerm/Warp): the foreground
+// process, or — at a shell — the cwd basename. Derived from tmux's pane info.
+const SHELLS = new Set(['bash', 'sh', 'zsh', 'fish', 'dash', 'ash']);
+function deriveTitle(cmd?: string, path?: string): string {
+  const c = (cmd || '').replace(/^-/, '').trim();
+  if (!c) return 'terminal';
+  if (SHELLS.has(c)) {
+    const base = (path || '').replace(/\/+$/, '').split('/').pop() || '/';
+    return base === 'root' || base === '' ? '~' : base;
+  }
+  return c; // claude, vim, node, python, …
+}
 type Auth = 'probing' | 'ok' | 'unauth' | 'denied' | 'notfound' | 'error';
 const stateDot = (s?: string) => 'inline-block h-1.5 w-1.5 shrink-0 rounded-full ' +
   (s === 'running' ? 'bg-emerald-400' : s === 'stopped' ? 'bg-zinc-500' : ['starting', 'stopping', 'resuming', 'restoring'].includes(s || '') ? 'bg-amber-400' : s === 'archived' ? 'bg-zinc-600' : 'bg-red-500');
@@ -37,6 +49,7 @@ export default function TabsPage() {
   const [switcher, setSwitcher] = useState(false);
   const [prefsOpen, setPrefsOpen] = useState(false);
   const [vvh, setVvh] = useState<number | null>(null);
+  const [liveTitles, setLiveTitles] = useState<Record<string, string>>({}); // session → live label
   const bootedRef = useRef(false);
 
   // Mobile: when the soft keyboard opens, the visual viewport shrinks but 100dvh does
@@ -54,6 +67,8 @@ export default function TabsPage() {
 
   const running = sbx?.state === 'running';
   const active = tabs.find((t) => t.key === activeKey) || null;
+  const displayTitle = (t: Tab) => (t.kind === 'terminal' ? liveTitles[t.session] || t.title : t.title);
+  const tabIcon = (k: Tab['kind']) => (k === 'browser' ? '◰' : k === 'new' ? '＋' : '▸_');
 
   // read ?id
   useEffect(() => {
@@ -113,6 +128,26 @@ export default function TabsPage() {
     const t = setInterval(async () => { try { setSbx(await api.get<Sandbox>(`/v1/sandboxes/${id}`)); } catch {} }, 5000);
     return () => clearInterval(t);
   }, [auth, id]);
+
+  // poll each terminal tab's live label (foreground process / cwd) in ONE exec
+  useEffect(() => {
+    if (auth !== 'ok' || !id || !running) return;
+    let stop = false;
+    const tick = async () => {
+      try {
+        const { stdout } = await exec(id, "tmux list-panes -a -F '#{session_name}|#{pane_current_command}|#{pane_current_path}' 2>/dev/null || true");
+        const m: Record<string, string> = {};
+        for (const line of stdout.split('\n')) {
+          const [sess, cmd, path] = line.split('|');
+          if (sess?.startsWith('pt-')) m[sess] = deriveTitle(cmd, path);
+        }
+        if (!stop) setLiveTitles(m);
+      } catch {}
+    };
+    tick();
+    const iv = setInterval(tick, 5000);
+    return () => { stop = true; clearInterval(iv); };
+  }, [auth, id, running]);
 
   // ── tab ops ──────────────────────────────────────────────────────────────────
   const convert = (key: string, next: Tab) => setTabs((ts) => ts.map((t) => (t.key === key ? next : t)));
@@ -199,8 +234,8 @@ export default function TabsPage() {
                   className={'group flex items-center gap-1.5 border-r border-[var(--tb-border,#212126)] pl-3 pr-1.5 text-[11px] ' + (t.key === activeKey ? 'bg-[var(--tb-hover,#ffffff14)] text-[var(--tb-fg,#e4e4e7)]' : 'text-[var(--tb-mut,#6b6b72)] hover:text-[var(--tb-fg,#e4e4e7)]')}
                   style={t.key === activeKey ? { boxShadow: 'inset 0 -1px 0 currentColor' } : undefined}>
                   <button className="flex items-center gap-1.5 py-1" onClick={() => setActiveKey(t.key)}>
-                    <span className="text-[var(--tb-mut,#6b6b72)]">{t.kind === 'browser' ? '◻' : t.kind === 'new' ? '＋' : '▸_'}</span>
-                    <span className="max-w-[9rem] truncate">{t.title}</span>
+                    <span className="text-[var(--tb-mut,#6b6b72)]">{tabIcon(t.kind)}</span>
+                    <span className="max-w-[9rem] truncate">{displayTitle(t)}</span>
                   </button>
                   <button className="icon-btn opacity-0 group-hover:opacity-100" title="close" onClick={() => closeTab(t.key)}>✕</button>
                 </div>
@@ -234,14 +269,14 @@ export default function TabsPage() {
             <button onClick={() => setSwitcher(true)} className="flex h-8 items-center gap-1 border border-[var(--tb-border,#212126)] px-2.5 text-[12px] text-[var(--tb-fg,#e4e4e7)]">
               ⧉ <span className="tabular-nums">{tabs.length}</span>
             </button>
-            <div className="flex-1 truncate text-center text-[12px] text-[var(--tb-dim,#a1a1aa)]">{active?.title ?? ''}</div>
+            <div className="flex-1 truncate text-center text-[12px] text-[var(--tb-dim,#a1a1aa)]">{active ? displayTitle(active) : ''}</div>
             <button onClick={addTab} className="flex h-8 items-center border border-[var(--tb-border,#212126)] px-3 text-[15px] leading-none text-[var(--tb-fg,#e4e4e7)]" title="new tab">＋</button>
           </div>
         </>
       )}
 
       {isMobile && switcher && (
-        <TabSwitcher tabs={tabs} activeKey={activeKey}
+        <TabSwitcher tabs={tabs} activeKey={activeKey} titles={liveTitles}
           onSelect={(k) => { setActiveKey(k); setSwitcher(false); }} onClose={closeTab} onAdd={addTab} onDismiss={() => setSwitcher(false)} />
       )}
     </div>

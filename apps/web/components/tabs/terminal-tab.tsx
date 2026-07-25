@@ -31,8 +31,16 @@ const ALT_BYTES = [0x1b, 0x5b, 0x3f, 0x31, 0x30, 0x34, 0x39, 0x68];
 // Claude Code's server crashes without resetting it), the shell fills with "35;27;1M…"
 // — those are mouse-move reports echoed as text. We reset xterm's modes on focus.
 const MOUSE_RESET = '\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l';
-// A chunk from xterm's input that is a mouse report (SGR "ESC[<…" or legacy "ESC[M…").
-const isMouseReport = (d: string) => d.charCodeAt(0) === 0x1b && d[1] === '[' && (d[2] === '<' || d[2] === 'M');
+// Should this xterm input chunk (a mouse report) be dropped? We KEEP wheel (SGR buttons
+// 64/65) so scrolling reaches tmux, but drop motion/click reports — a leaked mouse mode
+// would otherwise spew "35;x;yM…" into the shell.
+const dropMouseReport = (d: string): boolean => {
+  if (d.charCodeAt(0) !== 0x1b || d[1] !== '[') return false;
+  if (d[2] === '<') { const b = parseInt(d.slice(3), 10); return b !== 64 && b !== 65; }
+  return d[2] === 'M';
+};
+// SGR wheel sequences (with tmux `mouse on`, these scroll the pane).
+const WHEEL_UP = '\x1b[<64;1;1M', WHEEL_DOWN = '\x1b[<65;1;1M';
 function indexOfBytes(hay: Uint8Array, needle: number[]): number {
   outer: for (let i = 0; i + needle.length <= hay.length; i++) {
     for (let j = 0; j < needle.length; j++) if (hay[i + j] !== needle[j]) continue outer;
@@ -138,7 +146,7 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
         // Claude Code) AND makes tmux emit its alt-screen enter (our reveal signal).
         `export TERM=xterm-256color; stty cols ${cols} rows ${rows} 2>/dev/null; ` +
         `if command -v tmux >/dev/null 2>&1; then ` +
-        `exec tmux new-session -A -D -s ${s}${shell} \\; set -g status off; ` +
+        `exec tmux new-session -A -D -s ${s}${shell} \\; set -g status off \\; set -g mouse on; ` +
         `fi\n`
       );
       termRef.current?.focus();
@@ -187,6 +195,20 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       if (img) { e.preventDefault(); e.stopPropagation(); pasteImage(img); }
     };
     const onDragOver = (e: DragEvent) => { if (e.dataTransfer?.types?.includes('Files')) e.preventDefault(); };
+    // Mobile scroll: xterm doesn't turn touch drags into wheel events, so a swipe can't
+    // scroll a full-screen app (Claude Code). Translate a vertical swipe into SGR wheel
+    // sequences — with tmux `mouse on` these scroll the pane. Swipe down = see older.
+    let touchY = 0;
+    const onTouchStart = (e: TouchEvent) => { if (e.touches.length === 1) touchY = e.touches[0].clientY; };
+    const onTouchMove = (e: TouchEvent) => {
+      if (e.touches.length !== 1) return;
+      const y = e.touches[0].clientY, dy = y - touchY, STEP = 22;
+      if (Math.abs(dy) < STEP) return;
+      touchY = y;
+      const seq = dy > 0 ? WHEEL_UP : WHEEL_DOWN;
+      for (let i = 0; i < Math.min(5, Math.floor(Math.abs(dy) / STEP)); i++) send(seq);
+      e.preventDefault();
+    };
     const onFocusReset = () => { try { termRef.current?.write(MOUSE_RESET); } catch {} };
     loadXterm().then(() => {
       if (disposedRef.current || !hostRef.current) return;
@@ -219,7 +241,7 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       // the clipboard (async Clipboard API) and drop its uploaded path in. THIS is what
       // makes "ctrl+v" actually paste an image here.
       term.onData((d: string) => {
-        if (isMouseReport(d)) return;
+        if (dropMouseReport(d)) return;
         if (d === '\x16') { pasteFromClipboard(); return; }
         send(d);
       });
@@ -232,6 +254,8 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       pasteEl.addEventListener('paste', onPasteNative, true);
       pasteEl.addEventListener('drop', onDropNative, true);
       pasteEl.addEventListener('dragover', onDragOver, true);
+      pasteEl.addEventListener('touchstart', onTouchStart, { passive: true });
+      pasteEl.addEventListener('touchmove', onTouchMove, { passive: false });
       // Returning to the tab clears any leaked mouse/focus tracking so the screen
       // isn't spewing reports — also restores native wheel scroll.
       window.addEventListener('focus', onFocusReset);
@@ -258,6 +282,8 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       try { pasteEl?.removeEventListener('paste', onPasteNative, true); } catch {}
       try { pasteEl?.removeEventListener('drop', onDropNative, true); } catch {}
       try { pasteEl?.removeEventListener('dragover', onDragOver, true); } catch {}
+      try { pasteEl?.removeEventListener('touchstart', onTouchStart); } catch {}
+      try { pasteEl?.removeEventListener('touchmove', onTouchMove); } catch {}
       try { window.removeEventListener('focus', onFocusReset); } catch {}
       try { wsRef.current?.close(); } catch {}
       try { termRef.current?.dispose(); } catch {}
