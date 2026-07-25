@@ -107,7 +107,9 @@ HSEC=$(echo "$M" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("t
 HTOK_TO_DEL+=("$HID")
 
 EXP=$(echo "$M" | python3 -c 'import sys,json,datetime; iso=json.load(sys.stdin)["expires_at"].rstrip("Z").split(".")[0]; print(int((datetime.datetime.fromisoformat(iso) - datetime.datetime.utcnow()).total_seconds()))')
-[ "$EXP" -ge 3540 ] && [ "$EXP" -le 3620 ] && ok "A1 default TTL ~1h ($EXP s)" || nope "A1 ttl" "expected ~3600, got $EXP"
+# Default is 24h (TOKEN_TTL_MS in cluster.ts) — raised from 1h after Elastic
+# Metal provisioning outlived the old token before the box was SSH-reachable.
+[ "$EXP" -ge 86340 ] && [ "$EXP" -le 86420 ] && ok "A1 default TTL ~24h ($EXP s)" || nope "A1 ttl" "expected ~86400, got $EXP"
 
 M2=$(mint_token "e2e-A2-$RUN" 120)
 HID2=$(echo "$M2" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("id",""))')
@@ -118,8 +120,13 @@ HTOK_TO_DEL+=("$HID2")
 
 TS=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "$H" -H "$J" "$API/v1/admin/hosts/bootstrap-tokens" -d '{"label":"x","ttl_seconds":10}')
 [ "$TS" = "400" ] && ok "A3 ttl_seconds<60 → 400" || nope "A3 ttl-min" "got $TS"
+# Ceiling is 7d (TOKEN_MAX_TTL_MS = 604800s); 999999s is over it.
 TS=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "$H" -H "$J" "$API/v1/admin/hosts/bootstrap-tokens" -d '{"label":"x","ttl_seconds":999999}')
-[ "$TS" = "400" ] && ok "A3 ttl_seconds>86400 → 400" || nope "A3 ttl-max" "got $TS"
+[ "$TS" = "400" ] && ok "A3 ttl_seconds>7d → 400" || nope "A3 ttl-max" "got $TS"
+MCEIL=$(mint_token "e2e-A3-ceiling-$RUN" 604800)
+CID=$(echo "$MCEIL" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("id",""))')
+[ -n "$CID" ] && ok "A3 ttl_seconds=7d (the ceiling) accepted" || nope "A3 ttl-ceiling" "$MCEIL"
+[ -n "$CID" ] && HTOK_TO_DEL+=("$CID")
 
 IC=$(echo "$M" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("install_command",""))')
 echo "$IC" | grep -q "/install.sh" && echo "$IC" | grep -q "$HSEC" && ok "A4 install_command embeds token + URL" || nope "A4 install_command" "$IC"

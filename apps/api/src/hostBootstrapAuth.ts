@@ -39,12 +39,30 @@ export function readBootstrapToken(c: {
   return c.req.query('token') ?? '';
 }
 
+// Shape of a real bootstrap token, checked BEFORE we hash or query. Both mint
+// sites produce `htok_` + 16 chars of the base32 alphabet — cluster.ts's b32(16)
+// and providers.ts's randomB32(16) — and ulid()-derived ids are Crockford base32,
+// so every token this system has ever issued is `htok_` + alphanumerics. The
+// bounds are deliberately generous (8..128) so a future widening of the secret
+// doesn't silently start rejecting live tokens; the point is only to reject
+// junk without paying for it.
+//
+// Why it matters: /install.sh is unauthenticated by nature — the token IS the
+// authentication — so anything reaching it is attacker-controlled. Pre-fix the
+// route did zero database work; the gate necessarily adds a lookup, and this
+// keeps a flood of garbage from turning into a flood of queries (and from
+// hashing an arbitrarily long attacker-supplied string). A flood of
+// correctly-shaped tokens still costs one indexed lookup each, which is exactly
+// what any bogus `pt_live_` bearer against /v1/* already costs — that shared
+// surface is bounded by preAuthGate (rateLimit.ts), not here.
+const TOKEN_SHAPE = /^htok_[A-Za-z0-9]{8,128}$/;
+
 /**
  * True when `token` is a live, unused, unexpired host bootstrap token.
  * Side-effect free — does not mark the token used.
  */
 export async function isValidBootstrapToken(token: string): Promise<boolean> {
-  if (!token.startsWith('htok_')) return false;
+  if (!TOKEN_SHAPE.test(token)) return false;
   const tokenHash = await sha256Hex(token);
   const [row] = await db.select().from(hostBootstrapTokens)
     .where(eq(hostBootstrapTokens.tokenHash, tokenHash)).limit(1);

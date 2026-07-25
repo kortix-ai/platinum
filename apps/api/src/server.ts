@@ -536,15 +536,19 @@ trap 'kill \$ANNOUNCE_PID 2>/dev/null || true' EXIT
 stage()  { echo "\$1" > "\$PT_INSTALL_STAGE_FILE"; echo "[install] stage \$1"; }
 
 # Pre-built host bundle: binaries + infra scripts only. No source code, no
-# Go toolchain needed on this host. Authenticated by the bootstrap token;
-# token gets consumed later by /register (post-reboot, host-agent).
+# Go toolchain needed on this host. Authenticated by the bootstrap token in an
+# Authorization header — NOT ?token=, which Cloudflare/Caddy access logs retain
+# and which stays usable for the rest of the install (it is spent by /register
+# post-reboot, not by this download). The endpoint still accepts ?token= for
+# cloud-init callers that cannot set headers.
 stage "1/10 apt + bundle download"
 apt-get update -qq
 apt-get install -y -q curl tar gzip
 mkdir -p "$INSTALL_DIR"
 echo "[install] fetching host bundle from $API_URL/install/source.tar.gz"
 curl --fail --show-error --silent --location \\
-  "$API_URL/install/source.tar.gz?token=$TOKEN" \\
+  -H "Authorization: Bearer $TOKEN" \\
+  "$API_URL/install/source.tar.gz" \\
   | tar xz -C "$INSTALL_DIR"
 echo "[install] extracted bundle to $INSTALL_DIR (\$(du -sh $INSTALL_DIR | cut -f1))"
 

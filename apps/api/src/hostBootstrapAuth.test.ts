@@ -97,23 +97,23 @@ test('a pt_live_ admin-shaped key → denied (htok_ only)', async () => {
 
 // ── token-state matrix ──────────────────────────────────────────────────────
 test('htok_ that is not in the DB → denied', async () => {
-  expect(await isValidBootstrapToken('htok_neverminted')).toBe(false);
+  expect(await isValidBootstrapToken('htok_NEVERMINTED2345')).toBe(false);
 });
 
 test('expired htok_ → denied', async () => {
-  await seed('htok_expired', { expiresAt: new Date(Date.now() - 1000) });
-  expect(await isValidBootstrapToken('htok_expired')).toBe(false);
+  await seed('htok_EXPIRED234567AB', { expiresAt: new Date(Date.now() - 1000) });
+  expect(await isValidBootstrapToken('htok_EXPIRED234567AB')).toBe(false);
 });
 
 test('already-used htok_ → denied', async () => {
-  await seed('htok_used', { usedAt: new Date() });
-  expect(await isValidBootstrapToken('htok_used')).toBe(false);
+  await seed('htok_USED234567ABCDE', { usedAt: new Date() });
+  expect(await isValidBootstrapToken('htok_USED234567ABCDE')).toBe(false);
 });
 
 test('valid unused unexpired htok_ → allowed', async () => {
-  await seed('htok_good');
-  expect(await isValidBootstrapToken('htok_good')).toBe(true);
-  expect(await denyUnlessBootstrapped(ctx({ header: 'Bearer htok_good' }))).toBeNull();
+  await seed('htok_GOOD234567ABCDE');
+  expect(await isValidBootstrapToken('htok_GOOD234567ABCDE')).toBe(true);
+  expect(await denyUnlessBootstrapped(ctx({ header: 'Bearer htok_GOOD234567ABCDE' }))).toBeNull();
 });
 
 // ── the download must not burn the token ────────────────────────────────────
@@ -121,37 +121,72 @@ test('valid unused unexpired htok_ → allowed', async () => {
 // ever registers. Consuming on download would break the install on request #2;
 // marking used is /internal/hosts/register's job alone.
 test('validating does not consume the token (no DB writes, row untouched)', async () => {
-  await seed('htok_good');
-  await denyUnlessBootstrapped(ctx({ header: 'Bearer htok_good' }));
-  await denyUnlessBootstrapped(ctx({ header: 'Bearer htok_good' })); // same token, second endpoint
+  await seed('htok_GOOD234567ABCDE');
+  await denyUnlessBootstrapped(ctx({ header: 'Bearer htok_GOOD234567ABCDE' }));
+  await denyUnlessBootstrapped(ctx({ header: 'Bearer htok_GOOD234567ABCDE' })); // same token, second endpoint
   expect(writes).toBe(0);
-  expect(rows[await sha256Hex('htok_good')].usedAt).toBeNull();
-  expect(await isValidBootstrapToken('htok_good')).toBe(true); // still live
+  expect(rows[await sha256Hex('htok_GOOD234567ABCDE')].usedAt).toBeNull();
+  expect(await isValidBootstrapToken('htok_GOOD234567ABCDE')).toBe(true); // still live
 });
 
 // ── token is matched by hash, never stored/compared in plaintext ────────────
 test('lookup is by sha256 hash of the token', async () => {
-  await seed('htok_good');
-  await isValidBootstrapToken('htok_good');
-  expect(lookedUpHash).toBe(await sha256Hex('htok_good'));
+  await seed('htok_GOOD234567ABCDE');
+  await isValidBootstrapToken('htok_GOOD234567ABCDE');
+  expect(lookedUpHash).toBe(await sha256Hex('htok_GOOD234567ABCDE'));
   expect(lookedUpHash).not.toContain('htok_');
+});
+
+// ── malformed tokens are rejected without touching the database ─────────────
+// /install.sh is unauthenticated by nature, so everything reaching it is
+// attacker-controlled. Pre-gate the route did zero DB work; junk must not turn
+// into queries (nor into a sha256 over an arbitrarily long supplied string).
+test('junk that cannot be a token never reaches the DB', async () => {
+  const junk = [
+    '', 'htok_', 'htok_short', 'hunter2', 'pt_live_a_b',
+    'htok_' + 'A'.repeat(129),          // over the length bound
+    'htok_has-a-dash', 'htok_has_underscore', "htok_' OR '1'='1",
+    'htok_sp ace', 'htok_new\nline', 'htok_' + 'A'.repeat(100_000),
+  ];
+  for (const t of junk) {
+    lookedUpHash = null;
+    expect(await isValidBootstrapToken(t), `${t.slice(0, 24)} should be rejected`).toBe(false);
+    expect(lookedUpHash, `${t.slice(0, 24)} reached the DB`).toBeNull();
+  }
+});
+
+// The shape check must never reject a token this system actually issues.
+// Both mint sites are `htok_` + 16 chars of the base32 alphabet
+// (cluster.ts b32(16), providers.ts randomB32(16)).
+test('real minted token shapes still reach the DB', async () => {
+  const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  for (let i = 0; i < 50; i++) {
+    const secret = Array.from({ length: 16 }, (_, j) => B32[(i * 7 + j * 3) % 32]).join('');
+    const token = `htok_${secret}`;
+    lookedUpHash = null;
+    await isValidBootstrapToken(token);
+    // Read through a cast: TS narrows the variable to `null` from the
+    // assignment above, not seeing that the mocked db.where() reassigns it.
+    expect(lookedUpHash as string | null, `${token} was rejected before the DB`)
+      .toBe(await sha256Hex(token));
+  }
 });
 
 // ── token extraction ────────────────────────────────────────────────────────
 test('header form is accepted, case-insensitively on the scheme', () => {
-  expect(readBootstrapToken(ctx({ header: 'Bearer htok_x' }))).toBe('htok_x');
-  expect(readBootstrapToken(ctx({ header: 'bearer htok_x' }))).toBe('htok_x');
-  expect(readBootstrapToken(ctx({ header: '  Bearer   htok_x  ' }))).toBe('htok_x');
+  expect(readBootstrapToken(ctx({ header: 'Bearer htok_XXXX234567ABCDE' }))).toBe('htok_XXXX234567ABCDE');
+  expect(readBootstrapToken(ctx({ header: 'bearer htok_XXXX234567ABCDE' }))).toBe('htok_XXXX234567ABCDE');
+  expect(readBootstrapToken(ctx({ header: '  Bearer   htok_XXXX234567ABCDE  ' }))).toBe('htok_XXXX234567ABCDE');
 });
 
 // ?token= stays supported for cloud-init/user_data paths that cannot set
 // headers — and because the in-script bundle fetch already uses it.
 test('query form is accepted as a fallback', () => {
-  expect(readBootstrapToken(ctx({ query: 'htok_x' }))).toBe('htok_x');
+  expect(readBootstrapToken(ctx({ query: 'htok_XXXX234567ABCDE' }))).toBe('htok_XXXX234567ABCDE');
 });
 
 test('header wins over query when both are present', () => {
-  expect(readBootstrapToken(ctx({ header: 'Bearer htok_header', query: 'htok_query' }))).toBe('htok_header');
+  expect(readBootstrapToken(ctx({ header: 'Bearer htok_HEADER234567ABC', query: 'htok_QUERY234567ABCD' }))).toBe('htok_HEADER234567ABC');
 });
 
 // Non-Bearer schemes must not be silently treated as a token.
@@ -164,12 +199,12 @@ test('a Basic authorization header is not read as a bootstrap token', async () =
 // Invalid / expired / used must be indistinguishable, or the response tells an
 // unauthenticated prober which of their guesses hit a real row.
 test('invalid, expired and used all return the same denial string', async () => {
-  await seed('htok_expired', { expiresAt: new Date(Date.now() - 1000) });
-  await seed('htok_used', { usedAt: new Date() });
+  await seed('htok_EXPIRED234567AB', { expiresAt: new Date(Date.now() - 1000) });
+  await seed('htok_USED234567ABCDE', { usedAt: new Date() });
   const denials = await Promise.all([
-    denyUnlessBootstrapped(ctx({ header: 'Bearer htok_nosuch' })),
-    denyUnlessBootstrapped(ctx({ header: 'Bearer htok_expired' })),
-    denyUnlessBootstrapped(ctx({ header: 'Bearer htok_used' })),
+    denyUnlessBootstrapped(ctx({ header: 'Bearer htok_NOSUCH234567ABC' })),
+    denyUnlessBootstrapped(ctx({ header: 'Bearer htok_EXPIRED234567AB' })),
+    denyUnlessBootstrapped(ctx({ header: 'Bearer htok_USED234567ABCDE' })),
     denyUnlessBootstrapped(ctx()),
   ]);
   expect(new Set(denials).size).toBe(1);

@@ -87,6 +87,18 @@ test('neither handler hand-rolls its own token check', () => {
   }
 });
 
+// The generated installer fetches the bundle with the token still live. It must
+// use a header: a query string is retained by Cloudflare/Caddy access logs, and
+// the token stays usable until /register spends it post-reboot.
+test('the generated installer fetches the bundle with an Authorization header', () => {
+  const body = handlerBody('/install.sh');
+  const fetchLine = body.split('\n').find((l) => l.includes('/install/source.tar.gz') && l.includes('$API_URL'));
+  expect(fetchLine, 'bundle fetch not found in the generated script').toBeDefined();
+  expect(fetchLine, 'bundle fetch must not put the token in the query string')
+    .not.toContain('token=$TOKEN');
+  expect(body).toContain('-H "Authorization: Bearer $TOKEN"');
+});
+
 // The operator-facing copy-paste command must carry the token in a header. If it
 // regresses to a bare curl, the documented flow 403s and someone will "fix" it
 // by reopening the route.
