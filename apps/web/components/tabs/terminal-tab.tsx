@@ -13,7 +13,7 @@
 // host-agent / invm-agent change needed — the app sees the true window size + SIGWINCH.
 
 import React, { useEffect, useRef, useState } from 'react';
-import { wsBase, loadXterm, uploadPaste, ensureEnhancedShell, IMG_EXT, registerTerm, unregisterTerm } from './lib';
+import { wsBase, loadXterm, uploadPaste, exec, ensureEnhancedShell, IMG_EXT, registerTerm, unregisterTerm } from './lib';
 import { getPrefs, usePrefs, xtermTheme } from './prefs';
 
 // Each terminal tab owns a stable tmux session name (pt-<key>). On connect we
@@ -31,15 +31,17 @@ const ALT_BYTES = [0x1b, 0x5b, 0x3f, 0x31, 0x30, 0x34, 0x39, 0x68];
 // Claude Code's server crashes without resetting it), the shell fills with "35;27;1M…"
 // — those are mouse-move reports echoed as text. We reset xterm's modes on focus.
 const MOUSE_RESET = '\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l';
-// Should this xterm input chunk (a mouse report) be dropped? We KEEP wheel (SGR buttons
-// 64/65) so scrolling reaches tmux, but drop motion/click reports — a leaked mouse mode
-// would otherwise spew "35;x;yM…" into the shell.
+// Keep WHEEL reports (SGR buttons 64/65) so the wheel really SCROLLS via tmux (with
+// `alternate-scroll off` tmux scrolls its pane history instead of faking arrow keys).
+// Drop motion/click reports — a leaked mouse mode would otherwise spew "35;x;yM…" into
+// the shell, and we don't want click-select.
 const dropMouseReport = (d: string): boolean => {
   if (d.charCodeAt(0) !== 0x1b || d[1] !== '[') return false;
   if (d[2] === '<') { const b = parseInt(d.slice(3), 10); return b !== 64 && b !== 65; }
   return d[2] === 'M';
 };
-// SGR wheel sequences (with tmux `mouse on`, these scroll the pane).
+// SGR wheel sequences — used to synthesize scroll from a mobile swipe (xterm doesn't turn
+// touch into wheel events). Desktop wheel is handled natively by xterm → tmux.
 const WHEEL_UP = '\x1b[<64;1;1M', WHEEL_DOWN = '\x1b[<65;1;1M';
 function indexOfBytes(hay: Uint8Array, needle: number[]): number {
   outer: for (let i = 0; i + needle.length <= hay.length; i++) {
@@ -85,21 +87,19 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
   // into a sliver. Only ever size when we can measure real pixels.
   const visible = () => { const h = hostRef.current; return !!h && h.offsetWidth >= 24 && h.offsetHeight >= 24; };
 
-  // Fit xterm, and if the grid genuinely changed, RECONNECT so tmux re-reads the new
-  // client (stty) size — clean and standard. We deliberately do NOT `resize-window` from
-  // a side process: that redraws bash's readline prompt out of place → the "root@… root@…"
-  // double prompt. Never runs while hidden.
+  // Fit xterm, and on a real size change push the new grid to tmux via `resize-window`
+  // over the side-channel exec — SMOOTH (no WS bounce → no loader flash on every mobile
+  // keyboard show/hide). The old double-prompt this caused is gone now that ble.sh is
+  // default (it redraws the prompt cleanly on resize; Claude Code reflows natively).
+  // Never runs while hidden (a 0×0 tab would resize the window to a sliver).
   const applySize = () => {
-    const term = termRef.current;
+    const term = termRef.current, s = sessRef.current;
     if (!term || !visible()) return;
     try { fitRef.current?.fit(); } catch {}
     const cols = Math.max(2, term.cols | 0), rows = Math.max(2, term.rows | 0);
     if (cols === sizeRef.current.cols && rows === sizeRef.current.rows) return;
-    const hadSize = sizeRef.current.cols !== 0;
     sizeRef.current = { cols, rows };
-    // first measure happens before connect() (which sttys this size); a LATER change is a
-    // real browser resize → bounce the WS so tmux picks up the new size on reattach.
-    if (hadSize && wsRef.current) { reconnectRef.current.tries = 0; try { wsRef.current.close(); } catch {} }
+    if (s) exec(sandboxId, `tmux resize-window -t ${s} -x ${cols} -y ${rows} 2>/dev/null; true`).catch(() => {});
   };
   const scheduleResize = () => {
     if (resizeTimer.current) clearTimeout(resizeTimer.current);
@@ -135,20 +135,32 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       sessRef.current = s;
       // stty sizes the login-shell PTY to our grid BEFORE tmux starts, so tmux (default
       // window-size = latest client) sizes the window to exactly this — no `window-size
-      // manual` + `resize-window` (that froze the window at a stale size → Claude too
-      // narrow, and the side-channel resize redrew bash's prompt → double prompt). `-A -D`
-      // = attach-or-create AND detach any other client (stale clients pile up otherwise
-      // and fight over the size). Enhanced shell launches bash with the ble.sh rcfile as
-      // the session program (new sessions only; a reattach keeps its existing shell).
+      // manual` + `resize-window` (that froze the window narrow + redrew bash's prompt →
+      // double prompt). `-A` = attach-or-create; NO `-D` (that detached the OTHER client,
+      // so two live views — mobile PWA + desktop — endlessly ping-ponged detach↔reattach).
+      // `mouse on` + `alternate-scroll off` = the wheel REALLY scrolls tmux history instead
+      // of faking arrow keys. Enhanced shell launches bash with the ble.sh rcfile as the
+      // session program (new sessions only; a reattach keeps its existing shell).
       const shell = enhancedRef.current ? ` bash --rcfile ${enhancedRef.current}` : '';
       ws.send(
         // TERM=xterm-256color: matches xterm.js (correct 256-colour + capabilities for
         // Claude Code) AND makes tmux emit its alt-screen enter (our reveal signal).
+        // window-size manual + resize-window pin the window to OUR grid so live
+        // resize-window (below) sticks; mouse on + alternate-scroll off = real wheel scroll.
         `export TERM=xterm-256color; stty cols ${cols} rows ${rows} 2>/dev/null; ` +
         `if command -v tmux >/dev/null 2>&1; then ` +
-        `exec tmux new-session -A -D -s ${s}${shell} \\; set -g status off \\; set -g mouse on; ` +
+        `exec tmux new-session -A -s ${s}${shell} \\; set -g status off \\; set -g mouse on \\; set -g alternate-scroll off \\; set -g window-size manual \\; resize-window -x ${cols} -y ${rows}; ` +
         `fi\n`
       );
+      // Force the window to our grid once tmux is up (the in-chain resize doesn't always
+      // stick on tmux 3.3a; a standalone resize-window does, and window-size manual makes
+      // it authoritative). Guarded to visible so a background tab can't shrink it.
+      setTimeout(() => {
+        const t = termRef.current, sn = sessRef.current;
+        if (disposedRef.current || !t || !sn || !visible()) return;
+        const c = Math.max(2, (t.cols | 0) || 80), r = Math.max(2, (t.rows | 0) || 24);
+        exec(sandboxId, `tmux resize-window -t ${sn} -x ${c} -y ${r} 2>/dev/null; true`).catch(() => {});
+      }, 500);
       termRef.current?.focus();
     };
     ws.onmessage = (e: MessageEvent) => {
@@ -195,21 +207,21 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       if (img) { e.preventDefault(); e.stopPropagation(); pasteImage(img); }
     };
     const onDragOver = (e: DragEvent) => { if (e.dataTransfer?.types?.includes('Files')) e.preventDefault(); };
-    // Mobile scroll: xterm doesn't turn touch drags into wheel events, so a swipe can't
-    // scroll a full-screen app (Claude Code). Translate a vertical swipe into SGR wheel
-    // sequences — with tmux `mouse on` these scroll the pane. Swipe down = see older.
+    // Desktop wheel scrolls natively: with tmux `mouse on` xterm is in mouse mode and
+    // sends wheel reports → tmux scrolls its pane (real scroll, no key faking). We don't
+    // touch the wheel here. Mobile: xterm doesn't turn a swipe into wheel events, so we
+    // synthesize wheel reports from a vertical swipe (and own the gesture so the page can't
+    // scroll / pull-to-refresh).
     let touchY = 0;
     const onTouchStart = (e: TouchEvent) => { if (e.touches.length === 1) touchY = e.touches[0].clientY; };
     const onTouchMove = (e: TouchEvent) => {
       if (e.touches.length !== 1) return;
-      // The terminal OWNS vertical touch — swallow every move so the browser can't scroll
-      // the page or pull-to-refresh (that was the "swipe up refreshes the page" bug).
       e.preventDefault();
-      const y = e.touches[0].clientY, dy = y - touchY, STEP = 22;
+      const y = e.touches[0].clientY, dy = y - touchY, STEP = 26;
       if (Math.abs(dy) < STEP) return;
       touchY = y;
-      const seq = dy > 0 ? WHEEL_UP : WHEEL_DOWN;
-      for (let i = 0; i < Math.min(5, Math.floor(Math.abs(dy) / STEP)); i++) send(seq);
+      const seq = dy > 0 ? WHEEL_UP : WHEEL_DOWN; // swipe down = scroll to older
+      for (let i = 0; i < Math.min(4, Math.floor(Math.abs(dy) / STEP)); i++) send(seq);
     };
     const onFocusReset = () => { try { termRef.current?.write(MOUSE_RESET); } catch {} };
     loadXterm().then(() => {
@@ -258,8 +270,8 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       pasteEl.addEventListener('dragover', onDragOver, true);
       pasteEl.addEventListener('touchstart', onTouchStart, { passive: true });
       pasteEl.addEventListener('touchmove', onTouchMove, { passive: false });
-      // Returning to the tab clears any leaked mouse/focus tracking so the screen
-      // isn't spewing reports — also restores native wheel scroll.
+      // Returning to the tab clears any leaked mouse/focus tracking so the screen isn't
+      // spewing reports.
       window.addEventListener('focus', onFocusReset);
 
       // enhanced shell: provision ble.sh (idempotent) BEFORE connecting so the launch
