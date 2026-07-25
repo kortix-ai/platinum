@@ -51,7 +51,7 @@ for CP_HOST in "${CP_HOSTS[@]}"; do
 log "── $CP_HOST ──"
 
 # 2a. Render /etc/platinum.env from the encrypted profile that matches this CP
-# (apps/api/.env.dev | .env.prod). OPT-IN: it only runs when the matching
+# (apps/api/.env.dev | .env.staging | .env.prod). OPT-IN: it only runs when the matching
 # DOTENV_PRIVATE_KEY_* is available, so a deploy from a machine without the key
 # leaves the hand-managed file exactly as it is — the pre-dotenvx behaviour.
 # infra/env.sh refuses to drop a key the box already has, and blue-green means
@@ -62,15 +62,17 @@ log "── $CP_HOST ──"
 ENV_PROFILE="${PT_ENV_PROFILE:-}"
 if [ -z "$ENV_PROFILE" ]; then
   case "$CP_HOST" in
-    dnah-cp*) ENV_PROFILE=dev ;;
-    pt-cp*)   ENV_PROFILE=prod ;;
+    dev-cp*|dnah-cp*) ENV_PROFILE=dev ;;
+    staging-cp*)      ENV_PROFILE=staging ;;
+    pt-cp*)           ENV_PROFILE=prod ;;
   esac
 fi
 if [ -n "$ENV_PROFILE" ]; then
   ENV_KEYVAR="DOTENV_PRIVATE_KEY_$(echo "$ENV_PROFILE" | tr '[:lower:]' '[:upper:]')"
   if [ -n "${!ENV_KEYVAR:-}" ] || grep -q "^$ENV_KEYVAR=" apps/api/.env.keys 2>/dev/null; then
     log "rendering /etc/platinum.env ← apps/api/.env.$ENV_PROFILE"
-    PT_DEV_CP_SSH="$CP_HOST" PT_PROD_CP_SSH="$CP_HOST" infra/env.sh render "$ENV_PROFILE" --apply
+    PT_DEV_CP_SSH="$CP_HOST" PT_STAGING_CP_SSH="$CP_HOST" PT_PROD_CP_SSH="$CP_HOST" \
+      infra/env.sh render "$ENV_PROFILE" --apply
   else
     log "no $ENV_KEYVAR — leaving /etc/platinum.env untouched"
   fi

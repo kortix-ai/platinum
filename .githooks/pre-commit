@@ -17,12 +17,12 @@ set -uo pipefail
 fail=0
 root="$(git rev-parse --show-toplevel)"
 
-# The ONLY env files that may be committed. The two profiles are dotenvx
+# The ONLY env files that may be committed. The three profiles are dotenvx
 # ciphertext; the .example files carry key names and placeholders, never values.
 # Keep in sync with .gitignore's negations and infra/env.sh check.
 is_allowed_env() {
   case "$1" in
-    apps/api/.env.dev|apps/api/.env.prod|apps/api/.env.example|.env.example) return 0 ;;
+    apps/api/.env.dev|apps/api/.env.staging|apps/api/.env.prod|apps/api/.env.example|.env.example) return 0 ;;
     *) return 1 ;;
   esac
 }

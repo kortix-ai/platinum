@@ -2,9 +2,8 @@ import type { NextConfig } from "next";
 import { createMDX } from "fumadocs-mdx/next";
 import { AGENT_LINK_HEADER } from "./lib/agent-discovery";
 
-// All API traffic proxies to the control-plane (api.platinum.dev) on the same
-// origin so Better Auth's `pt.session_token` cookie (Domain=.platinum.dev) is
-// sent automatically. Mirrors the existing apps/web/vercel.json rewrites 1:1.
+// Every Vercel branch supplies its matching control-plane origin. Browser HTTP
+// stays same-origin while dev, staging, and production remain isolated.
 const API_ORIGIN =
   process.env.NEXT_PUBLIC_API_ORIGIN ?? "https://api.platinum.dev";
 

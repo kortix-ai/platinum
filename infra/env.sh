@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Platinum env management — one entry point for the dotenvx profiles.
 #
-#   apps/api/.env.dev    encrypted profile for the DEV control plane   (dnah-cp)
-#   apps/api/.env.prod   encrypted profile for the PROD control plane  (pt-cp)
+#   apps/api/.env.dev      encrypted profile for the DEVELOPMENT control plane
+#   apps/api/.env.staging  encrypted profile for the STAGING control plane
+#   apps/api/.env.prod     encrypted profile for the PRODUCTION control plane
 #   apps/api/.env.local  plaintext, gitignored, YOUR machine only
 #   apps/api/.env.keys   private decryption keys, gitignored, NEVER commit
 #
@@ -19,7 +20,7 @@
 #   diff    <profile>      compare the profile against the LIVE box (names only)
 #   render  <profile> [--apply]   install the profile as /etc/platinum.env
 #   keys    push|pull [profile]  share keys through the team vault (Dotenv Armor)
-#   keys    <dev|prod|all>       print/copy a raw key — only when Armor isn't an option
+#   keys    <dev|staging|prod|all>  print/copy a raw key — only when Armor isn't an option
 #
 # `diff` and `render` need SSH to the target host; everything else is local.
 set -euo pipefail
@@ -83,16 +84,18 @@ mktmp() { local f; f="$(mktemp)"; TMPS+=("$f"); printf '%s' "$f"; }
 # profile name → env file + ssh target of the control plane it configures
 profile_file() {
   case "$1" in
-    dev)  echo "$API/.env.dev" ;;
-    prod) echo "$API/.env.prod" ;;
-    *)    die "unknown profile '$1' (dev|prod)" ;;
+    dev)     echo "$API/.env.dev" ;;
+    staging) echo "$API/.env.staging" ;;
+    prod)    echo "$API/.env.prod" ;;
+    *)       die "unknown profile '$1' (dev|staging|prod)" ;;
   esac
 }
 profile_host() {
   case "$1" in
-    dev)  echo "${PT_DEV_CP_SSH:-dnah-cp}" ;;
-    prod) echo "${PT_PROD_CP_SSH:-pt-cp}" ;;
-    *)    die "unknown profile '$1' (dev|prod)" ;;
+    dev)     echo "${PT_DEV_CP_SSH:-dev-cp}" ;;
+    staging) echo "${PT_STAGING_CP_SSH:-staging-cp}" ;;
+    prod)    echo "${PT_PROD_CP_SSH:-pt-cp}" ;;
+    *)       die "unknown profile '$1' (dev|staging|prod)" ;;
   esac
 }
 # Probe rather than assume: dnah-cp logs in as a sudo user, pt-cp as root, and
@@ -123,8 +126,8 @@ need_key() {
 # them on every PR and prove nothing plaintext was committed. The DECRYPT
 # checks need a key and are skipped where there isn't one.
 cmd_check() {
-  local pub=() have_keys=1
-  for p in dev prod; do
+  local profiles=(dev staging prod) pub=() have_keys=1
+  for p in "${profiles[@]}"; do
     local f; f="$(profile_file "$p")"
     [ -f "$f" ] || die "$f is missing"
     grep -q '^[A-Z_0-9]*="\?encrypted:' "$f" || die "$f has no encrypted values — run: bunx dotenvx encrypt -f $f"
@@ -133,12 +136,14 @@ cmd_check() {
     [ -n "$this_pub" ] || die "$f has no DOTENV_PUBLIC_KEY — it was never encrypted"
     pub+=("$this_pub")
   done
-  [ "${pub[0]#*=}" != "${pub[1]#*=}" ] || die "dev and prod share a keypair — they must be distinct"
+  [ "${pub[0]#*=}" != "${pub[1]#*=}" ] || die "dev and staging share a keypair — they must be distinct"
+  [ "${pub[0]#*=}" != "${pub[2]#*=}" ] || die "dev and prod share a keypair — they must be distinct"
+  [ "${pub[1]#*=}" != "${pub[2]#*=}" ] || die "staging and prod share a keypair — they must be distinct"
   echo "ok   keypairs are present and distinct"
   # A plaintext value in a committed profile is the failure this whole scheme
   # exists to prevent — fail loud, not quietly. The public key is the one line
   # that is meant to be readable.
-  for p in dev prod; do
+  for p in "${profiles[@]}"; do
     local bad; bad="$(grep -E '^[A-Z_0-9]+=' "$(profile_file "$p")" \
       | grep -vE '^DOTENV_PUBLIC_KEY_[A-Z]+=' | grep -vE '^[A-Z_0-9]+="?encrypted:' | cut -d= -f1 || true)"
     [ -z "$bad" ] || die "$p profile has UNENCRYPTED values: $(echo "$bad" | tr '\n' ' ')— run: bunx dotenvx encrypt -f $(profile_file "$p")"
@@ -153,7 +158,7 @@ cmd_check() {
   # the allow-listed ciphertext/example files, it fails. Deterministic, and it
   # runs in CI with no key.
   local tracked_env allowed bad_files=""
-  allowed=" apps/api/.env.dev apps/api/.env.prod apps/api/.env.example .env.example "
+  allowed=" apps/api/.env.dev apps/api/.env.staging apps/api/.env.prod apps/api/.env.example .env.example "
   tracked_env="$(git -C "$ROOT" ls-files 2>/dev/null | grep -E '(^|/)\.env($|\.)' || true)"
   for f in $tracked_env; do
     case "$allowed" in *" $f "*) continue ;; esac
@@ -168,16 +173,86 @@ cmd_check() {
 
   # Decrypt checks: whichever key source answers (Armor, .env.keys, exported
   # secret) is fine — CI has none of them and still passes the file checks.
-  for p in dev prod; do
+  local decrypted=()
+  for p in "${profiles[@]}"; do
     # `|| true` is load-bearing: with `set -e -o pipefail`, a failed decrypt
     # (no key, or no JS runtime to run dotenvx at all — the secret-scan job has
     # neither) makes grep match nothing, the pipeline exit non-zero, and the
     # assignment abort the script. That turned "cannot decrypt here, which is
     # fine" into a RED required check on every PR.
     local n; n="$(dx get -f "$(profile_file "$p")" --format json 2>/dev/null | grep -oE '"[A-Z_0-9]+":' | wc -l | tr -d ' ' || true)"
-    if [ "${n:-0}" -gt 1 ]; then echo "ok   $p — $((n - 1)) keys decrypt"; else have_keys=0; fi
+    if [ "${n:-0}" -gt 1 ]; then
+      echo "ok   $p — $((n - 1)) keys decrypt"
+      local json; json="$(mktmp)"
+      dx get -f "$(profile_file "$p")" --format json > "$json"
+      decrypted+=("$json")
+    else
+      have_keys=0
+    fi
   done
-  [ "$have_keys" = 1 ] || echo "note cannot decrypt here — no key vault session, key file or exported key (file checks passed)"
+  if [ "$have_keys" = 1 ]; then
+    node - "${decrypted[@]}" <<'NODE'
+const fs = require('fs');
+const names = ['dev', 'staging', 'prod'];
+const envs = process.argv.slice(2).map((path) => JSON.parse(fs.readFileSync(path, 'utf8')));
+const expected = {
+  dev: {
+    PT_PUBLIC_API_URL: 'https://api-dev.platinum.dev',
+    PT_AUTH_BASE_URL: 'https://api-dev.platinum.dev',
+    PT_PUBLIC_APP_ORIGIN: 'https://dev.platinum.dev',
+    PT_SBX_DOMAIN: 'sbx-dev.platinum.dev',
+    PT_SENTRY_ENV: 'dev',
+  },
+  staging: {
+    PT_PUBLIC_API_URL: 'https://api-staging.platinum.dev',
+    PT_AUTH_BASE_URL: 'https://api-staging.platinum.dev',
+    PT_PUBLIC_APP_ORIGIN: 'https://staging.platinum.dev',
+    PT_SBX_DOMAIN: 'sbx-staging.platinum.dev',
+    PT_SENTRY_ENV: 'staging',
+  },
+  prod: {
+    PT_PUBLIC_API_URL: 'https://api.platinum.dev',
+    PT_AUTH_BASE_URL: 'https://api.platinum.dev',
+    PT_PUBLIC_APP_ORIGIN: 'https://platinum.dev',
+    PT_SBX_DOMAIN: 'sbx.platinum.dev',
+    PT_SENTRY_ENV: 'production',
+  },
+};
+const errors = [];
+for (let i = 0; i < envs.length; i++) {
+  const name = names[i], env = envs[i];
+  for (const [key, want] of Object.entries(expected[name])) {
+    if (env[key] !== want) errors.push(`${name}.${key} must be ${want}`);
+  }
+  if (env.PT_PRODUCTION !== '1') errors.push(`${name}.PT_PRODUCTION must be 1 for a hosted control plane`);
+  const trusted = new Set(String(env.PT_AUTH_TRUSTED_ORIGINS || '').split(',').map((v) => v.trim()).filter(Boolean));
+  for (const key of ['PT_PUBLIC_API_URL', 'PT_AUTH_BASE_URL', 'PT_PUBLIC_APP_ORIGIN']) {
+    if (!trusted.has(env[key])) errors.push(`${name}.PT_AUTH_TRUSTED_ORIGINS must contain ${env[key]}`);
+  }
+}
+const distinctKeys = [
+  'DATABASE_URL', 'ADMIN_TOKEN', 'PT_BAUTH_SECRET', 'PT_SECRETS_KEY',
+  'PT_SIG_PRIVATE_KEY', 'EDGE_HMAC_SECRET', 'PT_VSOCK_PROXY_TOKEN',
+];
+for (const key of distinctKeys) {
+  const values = envs.map((env) => env[key]).filter(Boolean);
+  if (values.length !== envs.length || new Set(values).size !== envs.length) {
+    errors.push(`${key} must be present and distinct in dev, staging, and prod`);
+  }
+}
+const storageNamespaces = envs.map((env) => `${env.PT_S3_ENDPOINT}/${env.PT_S3_BUCKET}/${env.PT_S3_PREFIX}`);
+if (new Set(storageNamespaces).size !== envs.length) {
+  errors.push('PT_S3 endpoint/bucket/prefix namespace must be distinct in dev, staging, and prod');
+}
+if (errors.length) {
+  for (const error of errors) console.error(`error: ${error}`);
+  process.exit(1);
+}
+console.log('ok   decrypted profiles have isolated databases, secrets, URLs, domains, and storage namespaces');
+NODE
+  else
+    echo "note cannot decrypt all profiles here — no key vault session, key file or exported key (file checks passed)"
+  fi
 }
 
 cmd_ls()  { dx get -f "$(profile_file "$1")" --format json | grep -oE '"[A-Z_0-9]+":' | tr -d '":' | sort; }
@@ -192,17 +267,17 @@ cmd_set() {
 # reaches them through Dotenv Armor, the team key vault dotenvx ships with:
 # they run `dotenvx-armor login` and decrypt with NO key file on disk at all
 # (this is how the Kortix repo works — it has no .env.keys anywhere).
-#   keys push        put both profiles' keys into the team vault (one-time)
+#   keys push        put all profiles' keys into the team vault (one-time)
 #   keys pull        fetch them onto this machine as apps/api/.env.keys
 # The raw form (`keys dev`) stays for the case Armor can't cover — a machine
 # with no vault session — and is per profile on purpose: `keys dev` runs
 # everything locally, so only people who deploy ever need prod.
-PT_ARMOR_TEAM="${PT_ARMOR_TEAM:-go-marko-kortix-ai}"
+PT_ARMOR_TEAM="${PT_ARMOR_TEAM:-kortix}"
 cmd_keys() {
   local which="${1:-}" mode="${2:-}" vars=()
   case "$which" in
     push|pull)
-      local verb="$which" p profiles=(dev prod)
+      local verb="$which" p profiles=(dev staging prod)
       [ -n "$mode" ] && profiles=("$mode")
       # NOT through dx(): it injects -fk, which `armor` has no option for and
       # answers by printing its help instead of doing anything.
@@ -215,10 +290,11 @@ cmd_keys() {
   esac
   case "$which" in
     dev)  vars=(DOTENV_PRIVATE_KEY_DEV) ;;
+    staging) vars=(DOTENV_PRIVATE_KEY_STAGING) ;;
     prod) vars=(DOTENV_PRIVATE_KEY_PROD) ;;
-    all)  vars=(DOTENV_PRIVATE_KEY_DEV DOTENV_PRIVATE_KEY_PROD) ;;
+    all)  vars=(DOTENV_PRIVATE_KEY_DEV DOTENV_PRIVATE_KEY_STAGING DOTENV_PRIVATE_KEY_PROD) ;;
     *)    die "usage: env.sh keys push|pull [profile]   (team vault — the normal way)
-              env.sh keys <dev|prod|all> [--print]  (raw key, no vault available)" ;;
+              env.sh keys <dev|staging|prod|all> [--print]  (raw key, no vault available)" ;;
   esac
   [ -f "$API/.env.keys" ] || die "no apps/api/.env.keys on this machine — ask a teammate to send you one"
   local out="" v

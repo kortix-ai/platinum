@@ -7,6 +7,7 @@
     "postinstall": "bun install --cwd ../../packages/sdk-ts && bun run --cwd ../../packages/sdk-ts build && bun install --cwd ../../packages/mcp",
     "dev": "bun --watch src/server.ts",
     "dev:dev-env": "dotenvx run --no-armor --no-native --overload -f .env.dev -- bun --watch src/server.ts",
+    "dev:staging-env": "dotenvx run --no-armor --no-native --overload -f .env.staging -- bun --watch src/server.ts",
     "dev:prod-env": "dotenvx run --no-armor --no-native --overload -f .env.prod -- bun --watch src/server.ts",
     "start": "bun src/server.ts",
     "env": "bash ../../infra/env.sh",

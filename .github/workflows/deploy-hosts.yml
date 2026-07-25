@@ -1,6 +1,8 @@
 name: Deploy Hosts
 
-# MANUAL host-agent roll (workflow_dispatch only — NOT auto-on-push).
+# Host-agent roll:
+#   main host-runtime changes → automatically roll Development.HOSTS only
+#   workflow_dispatch         → deliberately roll a selected environment
 #
 # Why manual, unlike the control plane: hosts run LIVE microVMs. A host-agent
 # roll restarts the systemd unit; deploy-hosts.sh health-gates that restart
@@ -25,23 +27,44 @@ name: Deploy Hosts
 # which had silently gone missing and broke every non-waw-3 roll.)
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'hosts/**'
+      - 'apps/edge/**'
+      - 'infra/build-host-binaries.sh'
+      - 'infra/deploy-hosts.sh'
+      - 'infra/restart-edge-proxy.sh'
+      - 'infra/scripts/host-install.sh'
+      - 'infra/scripts/template-from-docker.sh'
+      - 'infra/scripts/build-guest-rootfs.sh'
+      - 'infra/systemd/platinum-host-agent.service'
+      - 'infra/systemd/platinum-edge-proxy.service'
+      - '.github/workflows/deploy-hosts.yml'
   workflow_dispatch:
     inputs:
-      hosts:
-        description: 'Hosts to roll — space-separated public IPs (the control-plane "roll" button passes host.public_ip automatically). Roll one as a canary first.'
+      environment:
+        description: 'Fleet environment'
+        type: choice
+        options: [Development, Staging, Production]
+        default: Development
         required: true
+      hosts:
+        description: 'Optional explicit space-separated public IPs; blank uses that GitHub Environment HOSTS variable'
+        required: false
       edge_only:
         description: 'Emergency repair: restart and health-gate only platinum-edge-proxy; do not sync source or restart host-agent.'
         required: false
         default: 'false'
 
 concurrency:
-  group: deploy-hosts
+  group: deploy-hosts-${{ github.event_name == 'push' && 'Development' || inputs.environment }}
   cancel-in-progress: false # never interrupt an in-flight health-gated roll
 
 jobs:
   roll:
     runs-on: ubuntu-latest
+    environment: ${{ github.event_name == 'push' && 'Development' || inputs.environment }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -49,10 +72,21 @@ jobs:
           fetch-depth: 0 # build-host-binaries.sh stamps the version from `git rev-parse`
 
       - name: Configure SSH to the hosts
+        id: target
         env:
-          HOSTS_INPUT: ${{ github.event.inputs.hosts }}
+          EXPLICIT_HOSTS: ${{ inputs.hosts }}
+          ENVIRONMENT_HOSTS: ${{ vars.HOSTS }}
           DEPLOY_KEY: ${{ secrets.CP_DEPLOY_SSH_KEY }}
         run: |
+          hosts="$EXPLICIT_HOSTS"
+          [ -n "$(printf %s "$hosts" | tr -d ' ')" ] || hosts="$ENVIRONMENT_HOSTS"
+          [ -n "$(printf %s "$hosts" | tr -d ' ')" ] || {
+            echo "::error::no hosts supplied and HOSTS is empty in the selected GitHub Environment"; exit 1;
+          }
+          [ -n "$(printf %s "$DEPLOY_KEY" | tr -d '[:space:]')" ] || {
+            echo "::error::CP_DEPLOY_SSH_KEY is empty"; exit 1;
+          }
+          echo "hosts=$hosts" >> "$GITHUB_OUTPUT"
           mkdir -p ~/.ssh && chmod 700 ~/.ssh
           printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/deploy
           chmod 600 ~/.ssh/deploy
@@ -71,7 +105,7 @@ jobs:
           # Replaces the hand-maintained HOSTS_KNOWN_HOSTS that rotted whenever a
           # host was added/reimaged. StrictHostKeyChecking stays on, so a host
           # whose key can't be scanned (down/unreachable) fails fast.
-          for h in $HOSTS_INPUT; do
+          for h in $hosts; do
             ssh-keyscan -T 10 -t ed25519 "$h" 2>/dev/null >> ~/.ssh/known_hosts || true
           done
           chmod 600 ~/.ssh/known_hosts
@@ -83,11 +117,15 @@ jobs:
       - name: Roll selected hosts (health-gated, abort-on-failure)
         if: ${{ github.event.inputs.edge_only != 'true' }}
         env:
-          HOSTS_INPUT: ${{ github.event.inputs.hosts }}
-        run: infra/deploy-hosts.sh $HOSTS_INPUT
+          HOSTS_INPUT: ${{ steps.target.outputs.hosts }}
+        run: |
+          read -r -a target_hosts <<< "$HOSTS_INPUT"
+          infra/deploy-hosts.sh "${target_hosts[@]}"
 
       - name: Restart edge proxy only (health-gated)
         if: ${{ github.event.inputs.edge_only == 'true' }}
         env:
-          HOSTS_INPUT: ${{ github.event.inputs.hosts }}
-        run: infra/restart-edge-proxy.sh $HOSTS_INPUT
+          HOSTS_INPUT: ${{ steps.target.outputs.hosts }}
+        run: |
+          read -r -a target_hosts <<< "$HOSTS_INPUT"
+          infra/restart-edge-proxy.sh "${target_hosts[@]}"

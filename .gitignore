@@ -17,12 +17,13 @@
 *.env.keys
 
 # ── the ONLY committable env files ─────────────────────────────────────────
-# The two apps/api profiles are CIPHERTEXT (every value `encrypted:…` under a
+# The three apps/api profiles are CIPHERTEXT (every value `encrypted:…` under a
 # public key) and are the source of truth for /etc/platinum.env; the .example
 # files carry key names and placeholders, never values. `infra/env.sh check`
 # runs in CI and fails if a plaintext value ever appears in any of them.
 # See docs/env-management.md.
 !apps/api/.env.dev
+!apps/api/.env.staging
 !apps/api/.env.prod
 !.env.example
 !apps/api/.env.example

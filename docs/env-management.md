@@ -10,8 +10,9 @@ Kortix's keys: different repo, different blast radius, no shared key material.
 
 | File | What it is | In git |
 | --- | --- | --- |
-| `apps/api/.env.dev` | dev control plane (`dnah-cp`) | yes — ciphertext |
-| `apps/api/.env.prod` | prod control plane (`pt-cp`) | yes — ciphertext |
+| `apps/api/.env.dev` | development control plane | yes — ciphertext |
+| `apps/api/.env.staging` | staging control plane | yes — ciphertext |
+| `apps/api/.env.prod` | production control plane | yes — ciphertext |
 | `apps/api/.env.local` | your machine's plaintext env | **no** |
 | `apps/api/.env.keys` | private keys — optional, the vault can serve them instead | **never** |
 | `apps/api/.env.example` | every key, documented, no values | yes |
@@ -19,7 +20,7 @@ Kortix's keys: different repo, different blast radius, no shared key material.
 There is deliberately no committed `.env`: Bun auto-loads `.env` and `.env.local`
 from the working directory, and the control plane's working directory *is*
 `apps/api` — a committed `.env` would inject `encrypted:…` strings over the real
-values on the box. `.env.dev` and `.env.prod` are never auto-loaded.
+values on the box. The named profiles never auto-load.
 
 ## Get set up
 
@@ -28,7 +29,7 @@ file on your disk:
 
 ```bash
 curl -sfS https://dotenvx.sh/armor | sh   # once per machine
-dotenvx-armor login                       # must be in the go-marko-kortix-ai team
+dotenvx-armor login                       # must be in the kortix team
 ```
 
 If you'd rather hold the keys locally, `bash infra/env.sh keys pull` writes
@@ -45,11 +46,11 @@ important thing: every value in the committed profiles is ciphertext.
 ## Add a teammate
 
 Keys are shared through **[Dotenv Armor](https://dotenvx.com/armor)** — the key
-vault dotenvx ships with, the same one the Kortix repo uses. Both Platinum keys
-are pushed to the `go-marko-kortix-ai` team. Nobody emails a key around, and no
+vault dotenvx ships with, the same one the Kortix repo uses. All Platinum keys
+are pushed to the `kortix` team. Nobody emails a key around, and no
 password manager is involved.
 
-Both keys are already in the vault (`bash infra/env.sh keys push` re-pushes
+All keys are already in the vault (`bash infra/env.sh keys push` re-pushes
 after a rotation). So onboarding is:
 
 ```bash
@@ -57,7 +58,7 @@ curl -sfS https://dotenvx.sh/armor | sh    # once per machine
 dotenvx-armor login                        # their account, in the team
 git clone git@github.com:kortix-ai/platinum.git && cd platinum/apps/api
 bun install
-bun run env:check                          # ok  dev — 37 keys decrypt
+bun run env:check                          # dev, staging, and prod decrypt
 bun run env:pull dev && bun run dev
 ```
 
@@ -89,6 +90,7 @@ bun run env:pull dev     # writes .env.local from the dev profile (plaintext, gi
 bun run dev              # Bun auto-loads .env.local
 
 bun run dev:dev-env      # or: run against dev without materializing plaintext
+bun run dev:staging-env  # staging data and integrations
 bun run dev:prod-env     # against PRODUCTION data — real DB, LIVE Stripe. Read-only work only.
 ```
 
@@ -134,9 +136,9 @@ Guards, in order:
 5. **Opt-in.** Without the key the deploy leaves `/etc/platinum.env` untouched,
    which is exactly the behaviour that predates this system.
 
-CI holds the keys as the repo secrets `DOTENV_PRIVATE_KEY_DEV` and
-`DOTENV_PRIVATE_KEY_PROD`; `deploy-cp.yml` pins the profile from the branch
-(`main` → dev, `prod` → prod) rather than guessing from a host alias.
+Each GitHub Environment holds one `DOTENV_PRIVATE_KEY` secret.
+`deploy-cp.yml` maps `main → dev`, `staging → staging`, and `prod → prod`.
+The workflow never guesses an environment from a host alias.
 
 ## Check a box for drift
 
@@ -180,9 +182,8 @@ genuinely exposed, rotate the **values** too.
 
 - **Sandbox hosts.** Host agents get their config from the bootstrap-token
   install flow, per node, not from these profiles.
-- **The web app.** `apps/web` has no secrets — only `NEXT_PUBLIC_API_ORIGIN`,
-  which is public and set in the Vercel project. If it ever gains a real secret,
-  add an `apps/web/.env.prod` profile with its own keypair.
+- **The web app.** `apps/web` has no secrets. Vercel sets public API and site
+  origins per branch. Add a separate encrypted profile if the web app gains secrets.
 
 ## If a secret leaks
 

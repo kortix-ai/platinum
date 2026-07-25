@@ -1,8 +1,9 @@
 name: Deploy Control Plane
 
-# Auto-deploy the platinum control plane on push:
-#   push to main → STAGING control plane
-#   push to prod → PRODUCTION control plane (the LB-fronted CP nodes)
+# Auto-deploy the Platinum control plane on push:
+#   main    → DEVELOPMENT
+#   staging → STAGING
+#   prod    → PRODUCTION
 #
 # Reuses the proven infra/deploy-bundle.sh, which now rolls EACH node in the
 # target list sequentially. Every node's swap is itself zero-downtime
@@ -12,10 +13,9 @@ name: Deploy Control Plane
 # rolling node-by-node behind the Scaleway LB keeps the fleet serving throughout;
 # the expand-only, idempotent DB migration runs harmlessly on each node.
 #
-# Promotion model: main is the integration line (auto → staging). To ship prod,
-# open a PR main → prod and merge it (review-gated by branch protection); the
-# merge push to prod fires this workflow against the prod nodes. Rollback = revert
-# the prod commit (re-deploys prior code) or re-run from a known-good sha.
+# Promotion model: main is the integration line. The promotion workflows
+# fast-forward main → staging, then staging → prod. A branch can only deploy to
+# its matching GitHub Environment, which owns that lane's hosts and dotenvx key.
 #
 # Hosts are NOT touched here — they run live VMs and roll via the separate,
 # manual deploy-hosts workflow.
@@ -28,20 +28,17 @@ name: Deploy Control Plane
 #
 # Required repo config:
 #   secret CP_DEPLOY_SSH_KEY        — deploy key; matching pubkey in each CP node's authorized_keys
-#   STAGING (push to main):
-#     var  STAGING_CP_HOSTS         — "alias=ip" pairs, space-separated (default: pt-cp=<CP_SSH_HOST>)
-#     var  STAGING_CP_KNOWN_HOSTS   — pinned host key lines for the staging node(s)
-#     var  CP_SSH_HOST / CP_SSH_KNOWN_HOSTS — legacy single-host fallback (today's pt-cp)
-#   PRODUCTION (push to prod):
-#     var  PROD_CP_HOSTS            — "alias=ip" pairs for the prod CP nodes, e.g. "cp1=10.0.0.11 cp2=10.0.0.12"
-#     var  PROD_CP_KNOWN_HOSTS      — pinned host key lines for the prod nodes
+#   GitHub Environments Development, Staging, Production, each with:
+#     var    CP_HOSTS                — "alias=user@ip" pairs, space-separated
+#     var    CP_KNOWN_HOSTS          — pinned host key lines for those nodes
+#     secret DOTENV_PRIVATE_KEY      — only that environment's decrypt key
 #   NOTE on reachability: CI must reach each node's SSH. Either give the prod
 #   nodes a public IP firewalled to GitHub's Actions ranges + this key, or set the
 #   "ip" to a bastion-forwarded address. See docs/prod-rollout-scaleway.md §CI.
 
 on:
   push:
-    branches: [main, prod]
+    branches: [main, staging, prod]
     paths:
       - 'apps/api/**'
       - 'packages/**'
@@ -66,6 +63,7 @@ jobs:
   deploy:
     needs: tests
     runs-on: ubuntu-latest
+    environment: ${{ github.ref_name == 'prod' && 'Production' || github.ref_name == 'staging' && 'Staging' || 'Development' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -75,22 +73,28 @@ jobs:
       - name: Select target environment
         id: target
         run: |
-          if [ "${{ github.ref }}" = "refs/heads/prod" ]; then
-            echo "env=production" >> "$GITHUB_OUTPUT"
-            echo "hosts=${{ vars.PROD_CP_HOSTS }}" >> "$GITHUB_OUTPUT"
-            { echo 'known<<KH'; printf '%s\n' "${{ vars.PROD_CP_KNOWN_HOSTS }}"; echo KH; } >> "$GITHUB_OUTPUT"
-          else
-            echo "env=staging" >> "$GITHUB_OUTPUT"
-            hosts="${{ vars.STAGING_CP_HOSTS }}"
-            # Fallback alias is staging-cp, NEVER pt-cp: 'pt-cp' is reserved for the
-            # production box only, so a misconfig can't deploy to the pt/dev box
-            # under the prod name (which is exactly how an earlier deploy went astray).
-            [ -n "$hosts" ] || hosts="staging-cp=${{ vars.CP_SSH_HOST }}"
-            echo "hosts=$hosts" >> "$GITHUB_OUTPUT"
-            kh="${{ vars.STAGING_CP_KNOWN_HOSTS }}"
-            [ -n "$kh" ] || kh="${{ vars.CP_SSH_KNOWN_HOSTS }}"
-            { echo 'known<<KH'; printf '%s\n' "$kh"; echo KH; } >> "$GITHUB_OUTPUT"
-          fi
+          case "${{ github.ref_name }}" in
+            main)    env=development; profile=dev ;;
+            staging) env=staging;     profile=staging ;;
+            prod)    env=production;  profile=prod ;;
+            *) echo "::error::unsupported deployment branch ${{ github.ref_name }}"; exit 1 ;;
+          esac
+          hosts="${{ vars.CP_HOSTS }}"
+          known="${{ vars.CP_KNOWN_HOSTS }}"
+          [ -n "$(printf %s "$hosts" | tr -d ' ')" ] || {
+            echo "::error::CP_HOSTS is empty in the selected GitHub Environment"; exit 1;
+          }
+          [ -n "$(printf %s "$known" | tr -d ' ')" ] || {
+            echo "::error::CP_KNOWN_HOSTS is empty in the selected GitHub Environment"; exit 1;
+          }
+          {
+            echo "env=$env"
+            echo "profile=$profile"
+            echo "hosts=$hosts"
+            echo 'known<<KH'
+            printf '%s\n' "$known"
+            echo KH
+          } >> "$GITHUB_OUTPUT"
 
       - name: Configure SSH to the control plane node(s)
         run: |
@@ -125,14 +129,18 @@ jobs:
         # aliases (staging-cp) don't match the laptop ones (dnah-cp).
         # docs/env-management.md
         env:
-          PT_ENV_PROFILE: ${{ steps.target.outputs.env == 'production' && 'prod' || 'dev' }}
-          DOTENV_PRIVATE_KEY_DEV: ${{ secrets.DOTENV_PRIVATE_KEY_DEV }}
-          DOTENV_PRIVATE_KEY_PROD: ${{ secrets.DOTENV_PRIVATE_KEY_PROD }}
+          PT_ENV_PROFILE: ${{ steps.target.outputs.profile }}
+          DOTENV_PRIVATE_KEY: ${{ secrets.DOTENV_PRIVATE_KEY }}
         run: |
-          aliases=""
-          for pair in ${{ steps.target.outputs.hosts }}; do aliases="$aliases ${pair%%=*}"; done
-          echo "deploying to:$aliases (env=${{ steps.target.outputs.env }})"
-          PT_NO_BUILD=1 infra/deploy-bundle.sh $aliases
+          [ -n "$DOTENV_PRIVATE_KEY" ] || {
+            echo "::error::DOTENV_PRIVATE_KEY is missing from the selected GitHub Environment"; exit 1;
+          }
+          upper=$(printf %s "$PT_ENV_PROFILE" | tr '[:lower:]' '[:upper:]')
+          export "DOTENV_PRIVATE_KEY_${upper}=$DOTENV_PRIVATE_KEY"
+          aliases=()
+          for pair in ${{ steps.target.outputs.hosts }}; do aliases+=("${pair%%=*}"); done
+          echo "deploying to: ${aliases[*]} (env=${{ steps.target.outputs.env }})"
+          PT_NO_BUILD=1 infra/deploy-bundle.sh "${aliases[@]}"
 
       - name: Verify the new version is live on every node
         # Reliable check: read each node's ACTIVE color private health port — the
@@ -143,7 +151,9 @@ jobs:
           rc=0
           for pair in ${{ steps.target.outputs.hosts }}; do
             alias="${pair%%=*}"; seen=""
-            for i in $(seq 1 10); do
+            retry=0
+            while [ "$retry" -lt 10 ]; do
+              retry=$((retry + 1))
               seen=$(ssh "$alias" 'c=$(cat /etc/platinum/cp-active 2>/dev/null); [ "$c" = blue ] && hp=3001 || hp=3002; curl -s -m3 "http://127.0.0.1:$hp/"' 2>/dev/null | grep -oE "git:[0-9a-f]+" | head -1)
               [ "$seen" = "$want" ] && break
               sleep 3
@@ -159,6 +169,6 @@ jobs:
     needs: deploy
     uses: ./.github/workflows/smoke.yml
     with:
-      environment: ${{ github.ref == 'refs/heads/prod' && 'production' || 'staging' }}
+      environment: ${{ github.ref_name == 'prod' && 'production' || github.ref_name == 'staging' && 'staging' || 'development' }}
       want_version: ${{ github.sha }}
     secrets: inherit

@@ -8,12 +8,14 @@ blue-green swap, just rolled across 2 nodes behind a load balancer.
 
 | Branch | Deploys to | How |
 |---|---|---|
-| `main` | **staging** CP | auto on push (`deploy-cp.yml`) |
-| `prod` | **production** CP (LB-fronted nodes) | auto on push; you only push to `prod` via a reviewed PR |
+| `main` | **development** CP | auto on push (`deploy-cp.yml`) |
+| `staging` | **staging** CP | fast-forward promotion from `main` |
+| `prod` | **production** CP | fast-forward promotion from `staging` |
 
-Promotion = open a PR `main → prod`, merge it. Branch-protect `prod` (require PR +
-green checks). Rollback = revert the prod commit (re-deploys prior code) or re-run
-the workflow from a known-good sha. Mirrors how comp does `dev → prod`.
+Use `promote-staging.yml` for `main → staging`.
+Use `promote-prod.yml` for `staging → prod`.
+Both workflows refuse divergent or out-of-lane commits.
+Rollback starts with a revert on `main`, then follows the same promotion path.
 
 ## What changed in the repo (the whole change)
 
@@ -21,10 +23,8 @@ the workflow from a known-good sha. Mirrors how comp does `dev → prod`.
    sequentially. One arg = today's behaviour, untouched. Safe because each node's
    swap is already zero-downtime (SO_REUSEPORT) and migrations are idempotent, so
    a half-rolled fleet keeps serving (expand-only schema tolerated both sides).
-2. `deploy-cp.yml` is now environment-aware: `main → STAGING_CP_HOSTS`,
-   `prod → PROD_CP_HOSTS` (each a space list of `alias=ip` pairs). With no staging
-   vars set it falls back to today's single `pt-cp`, so nothing breaks before
-   Scaleway exists.
+2. `deploy-cp.yml` reads `CP_HOSTS`, `CP_KNOWN_HOSTS`, and `DOTENV_PRIVATE_KEY`
+   from the selected GitHub Environment. Empty configuration fails before deployment.
 
 That's it. No new daemon, no orchestrator, no LB-drain dance — the per-node
 zero-downtime swap means we don't even pull a node out of the LB to deploy it.
@@ -80,18 +80,18 @@ GitHub Actions runs outside the VPC, so it can't reach private CP IPs. Pick one:
   deploy key (what `pt-cp` does today — simplest, fine for 2 nodes).
 - **Bastion**: set the `alias=ip` to a jump-host-forwarded address.
 
-Set `PROD_CP_HOSTS="cp1=<reachable-ip> cp2=<reachable-ip>"` + `PROD_CP_KNOWN_HOSTS`
-(pinned host keys) + reuse `CP_DEPLOY_SSH_KEY`.
+Set `CP_HOSTS="cp1=<reachable-ip> cp2=<reachable-ip>"` and `CP_KNOWN_HOSTS`
+inside the Production GitHub Environment. Reuse `CP_DEPLOY_SSH_KEY`.
 
 ## Cutover (current pt-cp → Scaleway prod, minimal downtime)
 
 1. Stand up the 2 CP nodes + LB + Managed PG in the VPC (above).
 2. Migrate the DB: dump `pt-cp`'s PG → restore into Managed PG (or use it as the
    new primary; one short maintenance window for the final dump+switch).
-3. Set `PROD_CP_HOSTS` / `PROD_CP_KNOWN_HOSTS`; point both nodes'
+3. Set Production `CP_HOSTS` and `CP_KNOWN_HOSTS`; point both nodes'
    `DATABASE_URL` at Managed PG.
-4. Create the `prod` branch from `main`, protect it.
-5. Merge `main → prod` → workflow rolls both nodes (each zero-downtime, verified).
+4. Protect the `staging` and `prod` promotion branches.
+5. Promote `staging → prod`; the workflow rolls every production node.
 6. Flip DNS / the LB to the new nodes; keep `pt-cp` warm as rollback for a day.
 7. Re-point host `CONTROL_PLANE_URL` at the LB; hosts re-register (rolling, via
    `deploy-hosts`).

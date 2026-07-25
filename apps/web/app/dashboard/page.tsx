@@ -15,6 +15,7 @@ import { SpawnSandboxModal } from '@/components/spawn-sandbox-modal';
 import PtLogo from '@/components/pt-logo';
 import { PaneTabs } from '@/components/pane-tabs';
 import { useIsMobile } from '@/lib/use-is-mobile';
+import { browserWebSocketOrigin } from '@/lib/runtime-origin';
 import { OrganizationTab } from './OrganizationTab';
 import { AppsTab } from './AppsTab';   // EXPERIMENTAL apps — gated on me.features.appsEnabled (removable with the feature)
 import { Avatar } from './Avatar';
@@ -3262,9 +3263,7 @@ function TerminalPane({ sandbox, bare }) {
         // WS). The pt session cookie is scoped to .platinum.dev, so it is
         // same-site with api.platinum.dev and still auto-attached on the upgrade
         // for cookie auth. Localhost / previews stay same-origin.
-        const wsBase = (location.hostname === 'platinum.dev' || location.hostname.endsWith('.platinum.dev'))
-          ? 'wss://api.platinum.dev'
-          : location.origin.replace(/^http/, 'ws');
+        const wsBase = browserWebSocketOrigin();
         const wsUrl = `${wsBase}/v1/sandboxes/${sandbox.id}/terminal`;
         ws = new WebSocket(wsUrl);
         ws.binaryType = 'arraybuffer';

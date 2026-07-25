@@ -1,5 +1,6 @@
 // Shared helpers for the experimental Platinum Tabs workspace (app/tabs).
 // Isolated from the dashboard on purpose — this is an experimental surface.
+import { browserWebSocketOrigin } from '@/lib/runtime-origin';
 
 export type Sandbox = {
   id: string;
@@ -31,11 +32,7 @@ export function getTerm(key: string): TermHandle | undefined { return termRegist
 // origin directly; the `pt.session_token` cookie is Domain=.platinum.dev so it
 // rides cross-subdomain. Mirrors the dashboard TerminalPane logic exactly.
 export function wsBase(): string {
-  if (typeof window === 'undefined') return '';
-  const h = window.location.host;
-  const onPlatinum = h === 'platinum.dev' || h.endsWith('.platinum.dev');
-  if (onPlatinum) return 'wss://api.platinum.dev';
-  return (window.location.protocol === 'https:' ? 'wss://' : 'ws://') + h;
+  return browserWebSocketOrigin();
 }
 
 async function req(method: string, path: string, opts: RequestInit = {}): Promise<Response> {

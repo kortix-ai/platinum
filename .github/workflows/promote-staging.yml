@@ -1,0 +1,52 @@
+name: Promote → staging
+
+# The sanctioned main → staging promotion. It only fast-forwards, so staging
+# always names a commit already tested and deployed on the development lane.
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: 'main commit to promote (blank = current main HEAD)'
+        required: false
+        type: string
+
+concurrency:
+  group: promote-staging
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: staging
+      - name: Fast-forward staging → main
+        run: |
+          set -euo pipefail
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git fetch origin main
+          target="${{ inputs.sha }}"
+          [ -n "$target" ] || target="$(git rev-parse origin/main)"
+          git merge-base --is-ancestor "$target" origin/main || {
+            echo "::error::${target:0:12} is not on main"; exit 1;
+          }
+          git merge-base --is-ancestor HEAD "$target" || {
+            echo "::error::staging has diverged from ${target:0:12}; refusing a non-fast-forward promotion"; exit 1;
+          }
+          git merge --ff-only "$target"
+          git push origin HEAD:staging
+      - name: Deploy staging
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # GITHUB_TOKEN pushes do not recursively trigger push workflows.
+          gh workflow run deploy-cp.yml --ref staging
+          echo "### Promoted staging to \`$(git rev-parse --short HEAD)\`" >> "$GITHUB_STEP_SUMMARY"
