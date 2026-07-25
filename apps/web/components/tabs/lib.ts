@@ -107,12 +107,15 @@ const PT_BLERC = [
 // itself and does NOT expand ~, so a "~/…" rcfile would silently be ignored → plain
 // bash). If ble.sh isn't installed yet, fires the install in the BACKGROUND (curl + xz
 // can exceed the exec window) so it's ready next connect, and returns '' → plain bash.
+const shellRcReady = new Map<string, string>(); // sandboxId → abs rc path, once ble.sh is confirmed present
 export async function ensureEnhancedShell(sandboxId: string): Promise<string> {
+  const cached = shellRcReady.get(sandboxId);
+  if (cached) return cached; // reconnects skip the round-trips
   const b64 = typeof btoa !== 'undefined' ? btoa(PT_BLERC) : Buffer.from(PT_BLERC).toString('base64');
   const { stdout: home } = await exec(sandboxId, `mkdir -p ~/.pt-shell && echo ${b64} | base64 -d > ~/.pt-shell/blerc && printf %s "$HOME"`).catch(() => ({ stdout: '' } as any));
   const rc = `${(home || '/root').trim() || '/root'}/.pt-shell/blerc`;
   const { stdout } = await exec(sandboxId, 'test -r ~/.pt-shell/ble.sh/ble.sh && echo yes || echo no').catch(() => ({ stdout: '' } as any));
-  if (stdout.includes('yes')) return rc;
+  if (stdout.includes('yes')) { shellRcReady.set(sandboxId, rc); return rc; }
   const install = "nohup bash -lc 'mkdir -p ~/.pt-shell; command -v xz >/dev/null 2>&1 || { apt-get install -y xz-utils >/dev/null 2>&1 || { apt-get update >/dev/null 2>&1; apt-get install -y xz-utils >/dev/null 2>&1; }; }; cd ~/.pt-shell && curl -fsSL https://github.com/akinomyoga/ble.sh/releases/download/nightly/ble-nightly.tar.xz -o ble.tar.xz && tar xJf ble.tar.xz && rm -rf ble.sh && mv ble-nightly ble.sh && rm -f ble.tar.xz' >/dev/null 2>&1 &";
   exec(sandboxId, install).catch(() => {});
   return '';

@@ -13,7 +13,7 @@ export type SchemeName =
   | 'platinum' | 'dracula' | 'tokyonight' | 'nord' | 'gruvbox' | 'onedark' | 'solarized';
 export type Prefs = { fontSize: number; theme: ThemeName; termScheme: SchemeName; enhancedShell: boolean };
 
-const DEFAULT: Prefs = { fontSize: 13, theme: 'platinum', termScheme: 'platinum', enhancedShell: false };
+const DEFAULT: Prefs = { fontSize: 13, theme: 'platinum', termScheme: 'platinum', enhancedShell: true };
 const KEY = 'pt.tabs.prefs';
 export const FONT_MIN = 10, FONT_MAX = 20;
 

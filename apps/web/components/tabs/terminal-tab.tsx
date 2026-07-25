@@ -51,6 +51,7 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
   const [note, setNote] = useState<string | null>(null);
   const reconnectRef = useRef<{ tries: number; timer: any }>({ tries: 0, timer: null });
   const disposedRef = useRef(false);
+  const fileRef = useRef<HTMLInputElement | null>(null);  // hidden picker for the attach-image button
   const sessRef = useRef<string>('');           // sanitized tmux session name
   const enhancedRef = useRef<string>('');       // absolute ble.sh rcfile path when ready
   const sizeRef = useRef<{ cols: number; rows: number }>({ cols: 0, rows: 0 });
@@ -232,9 +233,10 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       // can use it. Best-effort — falls back to plain bash if not ready / unsupported.
       const boot = async () => {
         if (getPrefs().enhancedShell) {
-          setNote('enabling enhanced shell…');
+          // silent when ble.sh is already there (cached/fast); only surface a note if we
+          // fall back to plain bash while it installs in the background.
           try { enhancedRef.current = await ensureEnhancedShell(sandboxId); } catch { enhancedRef.current = ''; }
-          if (!disposedRef.current) setNote(enhancedRef.current ? null : 'enhanced shell installing — reconnect shortly');
+          if (!enhancedRef.current && !disposedRef.current) { setNote('setting up shell…'); setTimeout(() => setNote(null), 2500); }
         }
         if (!disposedRef.current) connect();
       };
@@ -273,20 +275,20 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [prefs]);
 
-  // ── image paste ──────────────────────────────────────────────────────────────
-  // Browser can't hand the guest the clipboard image, so we upload it into the sandbox
-  // and TYPE its path (not a bracketed paste — that makes Claude Code go read the
-  // clipboard, which is empty → "No image found in clipboard"). Typed like a dragged
-  // file, Claude Code detects the image path and attaches it as [Image].
+  // ── image attach (paste / drop / button) ─────────────────────────────────────
+  // A headless sandbox has NO clipboard tool, and Claude Code can't show the native
+  // [Image] block over a terminal (OSC-52 image paste is "not planned"). So we upload the
+  // image into the box and drop its PATH into the prompt as plain text — Claude Code opens
+  // it with its Read tool. Type your ask around the path, or just Enter to have it look.
   const pasteImage = async (blob: Blob) => {
     const ext = IMG_EXT[blob.type] || 'png';
     setNote('uploading image…');
     try {
       const path = await uploadPaste(sandboxId, blob, ext);
       send(path + ' ');
-      setNote('image ready — press Enter');
+      setNote('image added — Enter, or ask about it');
       termRef.current?.focus();
-      setTimeout(() => setNote(null), 2500);
+      setTimeout(() => setNote(null), 3000);
     } catch (err: any) {
       setNote(err?.status === 409 ? 'sandbox not running' : 'image upload failed');
       setTimeout(() => setNote(null), 2500);
@@ -321,6 +323,16 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
           {note || (status === 'connecting' ? 'connecting…' : 'disconnected')}
         </div>
       )}
+      {/* reliable image attach — no dependency on the browser paste event firing. Also
+          works via Cmd/Ctrl+V paste and drag-drop onto the terminal. */}
+      {ready && (
+        <button onClick={() => fileRef.current?.click()} title="Attach image — also ⌘V paste or drag one in"
+          className="absolute bottom-2 right-2 z-10 border border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] px-2 py-1 text-[10px] uppercase tracking-wider text-[var(--tb-mut,#6b6b72)] opacity-40 transition-opacity hover:opacity-100 hover:text-[var(--tb-fg,#e4e4e7)]">
+          ▧ image
+        </button>
+      )}
+      <input ref={fileRef} type="file" accept="image/*" className="hidden"
+        onChange={(e) => { const f = e.target.files?.[0]; e.currentTarget.value = ''; if (f) pasteImage(f); }} />
     </div>
   );
 }
