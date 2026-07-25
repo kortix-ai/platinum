@@ -2258,12 +2258,23 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
       kv('Template', s.templateName || s.template_name || s.template || '—', { copy: s.templateName || s.template_name || s.template }),
       kv('IP', s.internalIp || '—', { mono: true, copy: s.internalIp }),
       ports.length ? kv('Ports', ports.map(p => (p.port ?? p)).join(', ')) : null,
-      kv('Egress', (() => {
+      kv('Network', (() => {
+        // metadata.network is the current shape; metadata.egress is the
+        // pre-existing one and still present on older rows.
+        const n = s.metadata?.network;
+        if (n) {
+          const denyAll = (n.deny || []).includes('0.0.0.0/0');
+          const named = (n.allow || []).length + (n.domains || []).length;
+          if (denyAll && !named) return 'no egress';
+          if (denyAll) return `allow-list (${named})`;
+          if ((n.deny || []).length) return `block-list (${n.deny.length})`;
+          return (n.rules || []).length ? `open · ${n.rules.length} header rule${n.rules.length === 1 ? '' : 's'}` : 'open';
+        }
         const eg = s.metadata?.egress;
         if (!eg) return 'open';
-        const n = (eg.cidrs || []).length;
-        if (eg.mode === 'deny') return n ? `allow-list (${n})` : 'blocked';
-        return (eg.cidrs || []).includes('0.0.0.0/0') ? 'blocked' : (n ? `block-list (${n})` : 'open');
+        const c = (eg.cidrs || []).length;
+        if (eg.mode === 'deny') return c ? `allow-list (${c})` : 'no egress';
+        return (eg.cidrs || []).includes('0.0.0.0/0') ? 'no egress' : (c ? `block-list (${c})` : 'open');
       })()),
       s.forkedFromId ? kv('Forked from', s.forkedFromId, { mono: true, copy: s.forkedFromId }) : null,
     )),
@@ -2698,89 +2709,306 @@ function SnapshotsModal({ api, sandbox, onClose, embedded }) {
   return h(Drawer, { title: `Snapshots · ${sandbox.id}`, onClose, width: '680px' }, body);
 }
 
-// ── egress policy editor ──────────────────────────────────────────
-// POST /:id/egress-policy. The mode names the LIST's role, not the default
-// verdict: allow = default-open with a blocklist, deny = default-closed with
-// an allowlist. Kill-all = deny + empty list; "open" = allow + empty list.
-// Reads current policy back from sandbox metadata.egress.
-function EgressSection({ api, sandboxId, current, onApplied }) {
-  const cur = current || null;
-  const [mode, setMode]   = useState(cur?.mode || 'allow');
-  const [cidrs, setCidrs] = useState((cur?.cidrs || []).join('\n'));
-  const [busy, setBusy]   = useState(false);
-  const [err, setErr]     = useState('');
-  const [ok, setOk]       = useState(false);
+// ── network policy ────────────────────────────────────────────────
+// POST /:id/network (replace semantics) + GET /:id/network.
+//
+// The model is small but its semantics are the kind people get wrong, so the
+// panel is built around making the CURRENT EFFECT legible rather than around
+// the fields:
+//   - one plain-English sentence, recomputed as you type, says what the policy
+//     will actually do;
+//   - entries are validated inline against the same rules the API enforces, so
+//     "domains can't go in the block list" is answered before you hit Apply;
+//   - a domain allow-list is meaningless unless everything else is blocked, and
+//     the API rejects that combination — so the panel offers the fix inline
+//     instead of letting you discover it as a 400.
 
-  const apply = async (m, list) => {
-    setBusy(true); setErr(''); setOk(false);
+// Mirror of the server validators (apps/api/src/api/network.ts). Kept in sync
+// deliberately: the API is authoritative, this exists so the common mistakes
+// are caught before a round-trip.
+const OCTET_RE = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
+const LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+function classifyEntry(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return { kind: 'bad', error: 'empty' };
+  // Digits and dots only means it is being offered as an address — validate it
+  // as one so a typo like "1.1.1" fails here rather than silently never
+  // matching anything.
+  if (/^[0-9./]+$/.test(s)) {
+    const [ip, pfxRaw] = s.split('/');
+    const o = ip.split('.');
+    if (o.length !== 4 || !o.every(x => OCTET_RE.test(x))) return { kind: 'bad', error: 'not a valid IPv4 address' };
+    const pfx = pfxRaw === undefined ? 32 : Number(pfxRaw);
+    if (!Number.isInteger(pfx) || pfx < 0 || pfx > 32) return { kind: 'bad', error: 'prefix must be 0–32' };
+    const n = ((+o[0] << 24) >>> 0) + (+o[1] << 16) + (+o[2] << 8) + +o[3];
+    const hostMask = pfx === 32 ? 0 : (0xffffffff >>> pfx);
+    if ((n & hostMask) !== 0) return { kind: 'bad', error: 'has host bits set — use the network address' };
+    if (+o[0] === 10 && +o[1] === 42 && pfx >= 16) return { kind: 'bad', error: 'that is the sandbox subnet — neighbours are always isolated' };
+    return { kind: 'cidr', value: `${o.join('.')}/${pfx}` };
+  }
+  let d = s.replace(/\.$/, '');
+  const wild = d.startsWith('*.');
+  if (wild) d = d.slice(2);
+  if (!d) return { kind: 'bad', error: 'empty domain' };
+  if (d.length > 253) return { kind: 'bad', error: 'too long' };
+  if (/[^a-z0-9.-]/.test(d)) return { kind: 'bad', error: 'letters, digits, - and . only (use punycode for IDN)' };
+  if (!d.split('.').every(l => LABEL_RE.test(l))) return { kind: 'bad', error: 'not a valid hostname' };
+  return { kind: 'domain', value: (wild ? '*.' : '') + d };
+}
+
+const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const FORBIDDEN_HEADERS = new Set(['host', 'content-length', 'transfer-encoding', 'connection',
+  'upgrade', 'keep-alive', 'te', 'trailer', 'expect', 'proxy-authenticate', 'proxy-authorization', 'proxy-connection']);
+
+function headerError(name, value) {
+  if (!name && !value) return null;
+  if (!name || !HEADER_NAME_RE.test(name)) return 'invalid header name';
+  if (FORBIDDEN_HEADERS.has(name.toLowerCase())) return `${name} controls message framing and can't be set`;
+  if (/[\r\n]/.test(value)) return 'value can\'t contain a line break';
+  if (value.length > 1024) return 'value too long';
+  return null;
+}
+
+// Entry chips with inline validation. Beats a textarea here: each value is a
+// discrete thing that is individually valid or not, and the error belongs next
+// to the value that caused it.
+function EntryChips({ items, onChange, placeholder, allow, disabled }) {
+  const [draft, setDraft] = useState('');
+  const commit = (raw) => {
+    const parts = String(raw).split(/[\s,]+/).map(x => x.trim()).filter(Boolean);
+    if (!parts.length) return;
+    onChange([...items, ...parts.filter(p => !items.includes(p))]);
+    setDraft('');
+  };
+  return h('div', { className: 'frame bg-black/20 px-2 py-2 flex flex-wrap gap-1.5 items-center min-h-[var(--ctl-h)]' },
+    items.map((it, i) => {
+      const c = classifyEntry(it);
+      const rejected = c.kind === 'bad' ? c.error
+        : (allow === 'cidr' && c.kind === 'domain') ? 'the block list takes addresses only — put hostnames in Reachable'
+        : null;
+      return h('span', {
+        key: it + i, title: rejected || undefined,
+        className: 'inline-flex items-center gap-1.5 border px-2 py-0.5 text-[12px] font-mono ' +
+          (rejected ? 'border-red-900/70 bg-red-950/30 text-red-300' : 'border-zinc-800 bg-zinc-950 text-zinc-300'),
+      },
+        it,
+        !disabled && h('button', {
+          type: 'button', 'aria-label': `remove ${it}`,
+          className: 'text-zinc-600 hover:text-zinc-200 leading-none',
+          onClick: () => onChange(items.filter((_, j) => j !== i)),
+        }, '×'),
+      );
+    }),
+    !disabled && h('input', {
+      value: draft, placeholder: items.length ? '' : placeholder, spellCheck: false,
+      onChange: e => setDraft(e.target.value),
+      onKeyDown: e => {
+        if (e.key === 'Enter' || e.key === ',' || e.key === ' ') { e.preventDefault(); commit(draft); }
+        else if (e.key === 'Backspace' && !draft && items.length) onChange(items.slice(0, -1));
+      },
+      onBlur: () => commit(draft),
+      className: 'flex-1 min-w-[10rem] bg-transparent outline-none text-[12px] font-mono text-zinc-200 placeholder:text-zinc-600',
+    }),
+  );
+}
+
+function NetworkSection({ api, sandboxId, onApplied }) {
+  const [loaded, setLoaded]   = useState(null);   // policy as the server has it
+  const [allow, setAllow]     = useState([]);
+  const [deny, setDeny]       = useState([]);
+  const [rules, setRules]     = useState([]);     // [{host, name, value}]
+  const [busy, setBusy]       = useState(false);
+  const [err, setErr]         = useState('');
+  const [warn, setWarn]       = useState('');
+  const [ok, setOk]           = useState(false);
+
+  const hydrate = (v) => {
+    setAllow(v.allow_out || []);
+    setDeny(v.deny_out || []);
+    const rs = [];
+    for (const [host, list] of Object.entries(v.rules || {}))
+      for (const [name, value] of Object.entries(list?.[0]?.transform?.headers || {})) rs.push({ host, name, value });
+    setRules(rs);
+    setLoaded(v);
+  };
+  useEffect(() => {
+    let alive = true;
+    api.get(`/v1/sandboxes/${sandboxId}/network`)
+      .then(v => { if (alive) hydrate(v); })
+      .catch(e => { if (alive) setErr(String(e?.message || e)); });
+    return () => { alive = false; };
+  }, [sandboxId]);
+
+  const ALL = '0.0.0.0/0';
+  const denyAll   = deny.includes(ALL);
+  const domains   = allow.filter(a => classifyEntry(a).kind === 'domain');
+  const addresses = allow.filter(a => classifyEntry(a).kind === 'cidr');
+  const liveRules = rules.filter(r => r.host && r.name && r.value);
+
+  // The whole point of the panel: what this policy DOES, in one sentence.
+  const effect = (() => {
+    if (denyAll && !allow.length) return 'No outbound traffic. The sandbox cannot reach anything.';
+    // Name the destinations rather than counting them — "2 hostnames" tells you
+    // nothing you can act on, and at these list sizes the names always fit.
+    const list = (xs) => xs.length <= 3
+      ? xs.slice(0, -1).join(', ') + (xs.length > 1 ? ' and ' : '') + xs[xs.length - 1]
+      : `${xs.slice(0, 2).join(', ')} and ${xs.length - 2} more`;
+    if (denyAll) return `Only ${list([...domains, ...addresses])} reachable. Everything else is blocked.`;
+    if (deny.length) return `Everything reachable except ${list(deny)}.`;
+    return 'Full outbound internet access.';
+  })();
+
+  const problems = [];
+  for (const a of allow) { const c = classifyEntry(a); if (c.kind === 'bad') problems.push(`${a}: ${c.error}`); }
+  for (const d of deny) {
+    const c = classifyEntry(d);
+    if (c.kind === 'bad') problems.push(`${d}: ${c.error}`);
+    else if (c.kind === 'domain') problems.push(`${d}: the block list takes addresses only`);
+  }
+  for (const r of rules) { const e = headerError(r.name, r.value); if (e) problems.push(e); if ((r.name || r.value) && !r.host) problems.push('a header rule needs a host'); }
+  // The one non-obvious rule in the whole model, surfaced with its fix attached.
+  const needsDenyAll = domains.length > 0 && !denyAll;
+
+  const dirty = loaded && (
+    JSON.stringify([...allow].sort()) !== JSON.stringify([...(loaded.allow_out || [])].sort()) ||
+    JSON.stringify([...deny].sort())  !== JSON.stringify([...(loaded.deny_out || [])].sort()) ||
+    JSON.stringify(liveRules) !== JSON.stringify((() => {
+      const rs = [];
+      for (const [host, list] of Object.entries(loaded.rules || {}))
+        for (const [name, value] of Object.entries(list?.[0]?.transform?.headers || {})) rs.push({ host, name, value });
+      return rs;
+    })())
+  );
+
+  const apply = async (over) => {
+    setBusy(true); setErr(''); setWarn(''); setOk(false);
+    const a = over?.allow ?? allow, d = over?.deny ?? deny, rl = over?.rules ?? liveRules;
+    const byHost = {};
+    for (const r of rl) (byHost[r.host] = byHost[r.host] || {})[r.name] = r.value;
+    const body = {
+      allow_out: a, deny_out: d,
+      rules: Object.fromEntries(Object.entries(byHost).map(([hst, hdrs]) => [hst, [{ transform: { headers: hdrs } }]])),
+    };
     try {
-      await api.post(`/v1/sandboxes/${sandboxId}/egress-policy`, { mode: m, cidrs: list });
-      setMode(m); setCidrs(list.join('\n'));
+      const res = await api.post(`/v1/sandboxes/${sandboxId}/network`, body);
+      hydrate(res);
+      if (res.warning) setWarn(res.warning);
       setOk(true); setTimeout(() => setOk(false), 1800);
       onApplied?.();
     } catch (e) { setErr(String(e?.message || e)); }
     finally { setBusy(false); }
   };
-  const parse = () => cidrs.split(/[\s,]+/).map(x => x.trim()).filter(Boolean);
 
-  const blockedAll = cur && ((cur.mode === 'deny' && (cur.cidrs || []).length === 0) ||
-    (cur.mode === 'allow' && (cur.cidrs || []).includes('0.0.0.0/0')));
-  const summary = !cur
-    ? 'open — no policy applied'
-    : blockedAll ? 'ALL egress blocked'
-    : cur.mode === 'deny'
-      ? `default-deny · ${cur.cidrs.length} CIDR${cur.cidrs.length === 1 ? '' : 's'} allowed`
-      : (cur.cidrs.length === 0 ? 'open — empty blocklist'
-        : `default-allow · ${cur.cidrs.length} CIDR${cur.cidrs.length === 1 ? '' : 's'} blocked`);
+  const statusTone = !loaded ? 'text-zinc-600'
+    : (denyAll && !allow.length) ? 'text-red-400'
+    : (denyAll || deny.length) ? 'text-amber-300' : 'text-zinc-500';
+  const statusText = !loaded ? 'loading…'
+    : (denyAll && !allow.length) ? 'no egress'
+    : denyAll ? `allow-list · ${allow.length}`
+    : deny.length ? `block-list · ${deny.length}` : 'open';
 
-  // one context line — only the sentence for the active mode, not both
-  const modeHint = mode === 'allow'
-    ? 'Drops the listed CIDRs, allows everything else.'
-    : 'Allows only the listed CIDRs, drops everything else.';
+  const rowLabel = (t, hint) => h('div', { className: 'flex items-baseline gap-2 mb-1.5' },
+    h('div', { className: 'label' }, t),
+    hint && h('div', { className: 'text-[11px] text-zinc-600' }, hint),
+  );
+
+  const quick = (label, tone, onClick) => h('button', {
+    type: 'button', disabled: busy, onClick,
+    className: 'frame frame-hover px-2 py-1 text-[11px] text-zinc-500 ' + tone,
+  }, label);
 
   return h('div', { className: 'frame bg-zinc-950/30 p-4 mt-4' },
-    h('div', { className: 'flex items-center justify-between gap-3 mb-3' },
-      h('div', { className: 'label' }, 'egress policy'),
-      h('span', { className: 'text-[11px] ' + (blockedAll ? 'text-red-400' : (cur ? 'text-zinc-300' : 'text-zinc-500')) }, summary),
-    ),
-    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }, err),
-    h('div', { className: 'flex items-center gap-2.5' },
-      h(Segmented, {
-        options: [
-          { key: 'allow', label: 'Block listed' },
-          { key: 'deny',  label: 'Allow listed only' },
-        ],
-        value: mode, onChange: setMode, ariaLabel: 'egress mode', tall: true,
-      }),
+    h('div', { className: 'flex items-center gap-2 mb-2.5' },
+      h('div', { className: 'label' }, 'network'),
+      h('span', { className: 'text-[11px] ' + statusTone }, statusText),
+      // Quick actions rather than a two-state toggle: an allow-list is neither
+      // "internet on" nor "internet off", and a control that has to lie about
+      // the current state is worse than no control.
       h('div', { className: 'ml-auto flex gap-1.5' },
-        h('button', {
-          type: 'button', disabled: busy,
-          className: 'frame frame-hover px-2.5 py-1.5 text-[11px] text-zinc-400 hover:text-red-300',
-          onClick: async () => {
-            if (await confirm({ title: 'Block ALL egress?', body: 'The sandbox loses every outbound route until you change the policy.', confirmLabel: 'Block all', danger: true }))
-              apply('deny', []);
-          },
-        }, 'block all'),
-        h('button', {
-          type: 'button', disabled: busy,
-          className: 'frame frame-hover px-2.5 py-1.5 text-[11px] text-zinc-400 hover:text-zinc-100',
-          onClick: () => apply('allow', []),
-        }, 'open'),
+        quick('block all', 'hover:text-red-300', async () => {
+          if (await confirm({ title: 'Block all outbound traffic?', body: 'The sandbox loses every route out until you change this.', confirmLabel: 'Block all', danger: true })) {
+            setAllow([]); setDeny([ALL]); setRules([]);
+            apply({ allow: [], deny: [ALL], rules: [] });
+          }
+        }),
+        quick('allow all', 'hover:text-zinc-100', () => { setAllow([]); setDeny([]); apply({ allow: [], deny: [] }); }),
       ),
     ),
-    // the active-mode explanation, quiet, right under the toggle it describes
-    h('div', { className: 'text-[11px] text-zinc-600 mt-2' }, modeHint),
-    h('textarea', {
-      value: cidrs, onChange: e => setCidrs(e.target.value), rows: 3, spellCheck: false,
-      placeholder: '169.254.169.254/32\n10.0.0.0/8',
-      className: 'input w-full mt-2.5 font-mono text-[12px] leading-relaxed', style: { height: 'auto' },
-    }),
-    h('div', { className: 'flex items-center gap-3 mt-2.5' },
+    // The effect sentence gets its own full-width line. It is the most useful
+    // text in the panel — truncating it to share a row was exactly backwards.
+    h('div', { className: 'text-[12px] text-zinc-300 mb-4 leading-relaxed' }, effect),
+    err  && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }, err),
+    warn && h('div', { className: 'frame border-amber-900/60 bg-amber-950/20 text-amber-300 text-[12px] px-3 py-2 mb-3' }, warn),
+
+    rowLabel('Reachable', 'addresses, hostnames or *.wildcards'),
+    h(EntryChips, { items: allow, onChange: setAllow, disabled: busy, placeholder: 'api.example.com, *.github.com, 8.8.8.8' }),
+    needsDenyAll && h('div', { className: 'flex items-center gap-2 mt-1.5 text-[11px] text-amber-300/90' },
+      h('span', null, 'Hostname rules only apply once everything else is blocked.'),
       h('button', {
-        type: 'button', onClick: () => apply(mode, parse()), disabled: busy,
+        type: 'button', className: 'underline underline-offset-2 hover:text-amber-200',
+        onClick: () => setDeny([...deny.filter(x => x !== ALL), ALL]),
+      }, 'block everything else'),
+    ),
+
+    h('div', { className: 'mt-3' },
+      rowLabel('Blocked', 'addresses only'),
+      h(EntryChips, { items: deny, onChange: setDeny, disabled: busy, allow: 'cidr', placeholder: '169.254.169.254/32, 10.0.0.0/8' }),
+    ),
+
+    h('div', { className: 'mt-3' },
+      rowLabel('Request headers', 'injected on outbound calls to a host'),
+      rules.length > 0 && h('div', { className: 'grid gap-1.5 mb-1.5', style: { gridTemplateColumns: 'minmax(0,1.2fr) minmax(0,1fr) minmax(0,1.4fr) auto' } },
+        ...rules.flatMap((r, i) => [
+          h('input', {
+            key: `h${i}`, value: r.host, placeholder: 'api.example.com', spellCheck: false,
+            className: 'input font-mono text-[12px]',
+            onChange: e => setRules(rules.map((x, j) => j === i ? { ...x, host: e.target.value.trim() } : x)),
+          }),
+          h('input', {
+            key: `n${i}`, value: r.name, placeholder: 'X-Header', spellCheck: false,
+            className: 'input font-mono text-[12px]',
+            onChange: e => setRules(rules.map((x, j) => j === i ? { ...x, name: e.target.value.trim() } : x)),
+          }),
+          h('input', {
+            key: `v${i}`, value: r.value, placeholder: 'value', spellCheck: false,
+            className: 'input font-mono text-[12px]',
+            onChange: e => setRules(rules.map((x, j) => j === i ? { ...x, value: e.target.value } : x)),
+          }),
+          h('button', {
+            key: `x${i}`, type: 'button', 'aria-label': 'remove rule',
+            className: 'frame frame-hover px-2 text-[12px] text-zinc-500 hover:text-red-300',
+            onClick: () => setRules(rules.filter((_, j) => j !== i)),
+          }, '×'),
+        ]),
+      ),
+      h('button', {
+        type: 'button', className: 'frame frame-hover px-2.5 py-1.5 text-[11px] text-zinc-400 hover:text-zinc-100',
+        onClick: () => setRules([...rules, { host: '', name: '', value: '' }]),
+      }, '+ add header'),
+      // Honest about what a header on an HTTPS host costs: the platform has to
+      // terminate TLS for that host to write into the request.
+      liveRules.length > 0 && h('div', { className: 'text-[11px] text-zinc-600 mt-2 leading-relaxed' },
+        'To add headers over HTTPS, Platinum terminates TLS for ',
+        h('span', { className: 'text-zinc-400' }, [...new Set(liveRules.map(r => r.host))].join(', ')),
+        ' using a certificate authority generated for this sandbox alone. Every other host is passed through untouched.'),
+    ),
+
+    problems.length > 0 && h('div', { className: 'frame border-red-900/50 bg-red-950/15 text-red-300/90 text-[11px] px-3 py-2 mt-3 space-y-0.5' },
+      problems.slice(0, 4).map((p, i) => h('div', { key: i }, p)),
+    ),
+
+    h('div', { className: 'flex items-center gap-2 mt-3' },
+      h('button', {
+        type: 'button', onClick: () => apply(), disabled: busy || !!problems.length || !dirty,
         className: 'btn-primary whitespace-nowrap',
       }, busy ? 'applying…' : (ok ? 'applied ✓' : 'Apply')),
-      h('div', { className: 'text-[11px] text-zinc-600' }, 'IPv4 CIDRs · one per line or comma-separated'),
+      dirty && h('button', {
+        type: 'button', onClick: () => hydrate(loaded), disabled: busy,
+        className: 'frame frame-hover px-2.5 py-1.5 text-[11px] text-zinc-400 hover:text-zinc-100',
+      }, 'Revert'),
+      dirty && h('span', { className: 'text-[11px] text-amber-300/80' }, 'unsaved'),
+      h('div', { className: 'ml-auto text-[11px] text-zinc-600' }, 'applies immediately · no restart'),
     ),
   );
 }
@@ -2940,7 +3168,7 @@ function PortsModal({ api, sandbox, onClose, onChange, embedded }) {
     ),
 
     // ─ per-sandbox outbound network policy ─
-    h(EgressSection, { api, sandboxId: sandbox.id, current: sbx.metadata?.egress, onApplied: refresh }),
+    h(NetworkSection, { api, sandboxId: sandbox.id, onApplied: refresh }),
   );
   if (embedded) return h('div', { className: 'flex flex-col h-full min-h-0 p-4 overflow-y-auto' }, body);
   return h(Drawer, {

@@ -5,6 +5,10 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { ulid } from 'ulid';
 import { egressCidrList } from './egressCidr';
+import {
+  normalizeNetwork, policyFromLegacy, toHostPayload, toPublicView,
+  storedPolicy, egressPayload, type NetworkPolicy,
+} from './network';
 import { db } from '../db/client';
 import { sandboxes, templates, hosts, snapshots, volumes, sandboxIdempotencyKeys } from '../db/schema';
 import { canonicalJson, sha256hex, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
@@ -218,6 +222,15 @@ const CreateBody = z.object({
     public:      z.boolean().default(false),
     ttl_seconds: z.number().int().positive().max(31536000).optional(),
   })).max(8).optional(),
+  // Network policy at create time. Deliberately NOT a post-create step: the
+  // host applies this to the TAP before cloud-hypervisor starts, so a sandbox
+  // created with a locked-down policy never has a route out — not even for the
+  // duration of its own boot. Shape + validation live in ./network.ts; kept
+  // loose here so its human error messages survive instead of collapsing into
+  // a generic zod path.
+  network: z.unknown().optional(),
+  allow_internet_access: z.boolean().optional(),
+  allowInternetAccess:   z.boolean().optional(),
 }).transform((b) => {
   // Default lifecycle when a field is omitted: never auto-stop, auto-ARCHIVE 7d
   // after stop (offload to S3, local disk freed, resumable on start — never a
@@ -261,6 +274,79 @@ const ExecBody = z.object({
   ),
   timeout_ms: z.number().int().min(100).max(300000).default(30000),
 });
+
+/**
+ * Can this host enforce this policy?
+ *
+ * Agents advertise the network-policy wire version they implement in their
+ * register/heartbeat metadata (`netPolicyV`). A missing value means an agent
+ * from before the field existed.
+ *
+ * The bar depends on what the policy needs. Domain rules and request transforms
+ * exist only in v2, so those REQUIRE an advertised v2. A pure address policy is
+ * expressible in the original {mode, cidrs} surface, which every agent has
+ * always understood and which the payload still carries — so those place
+ * anywhere and are enforced identically.
+ */
+function hostSupportsPolicy(hostMetadata: unknown, policy: NetworkPolicy): boolean {
+  if (policy.domains.length === 0 && policy.rules.length === 0) return true;
+  const v = Number((hostMetadata as any)?.netPolicyV ?? 0);
+  return Number.isFinite(v) && v >= 2;
+}
+
+/**
+ * Apply a network policy to a RUNNING sandbox and persist it.
+ *
+ * The single write path behind both POST /:id/network and the legacy
+ * POST /:id/egress-policy, so the two surfaces can never drift into enforcing
+ * different things.
+ *
+ * Order matters: the host applies FIRST and the row is updated only after it
+ * confirms. Persisting optimistically would leave `metadata.network` claiming a
+ * restrictive policy the datapath never installed — and that stored value is
+ * what every later start/migration replays, so the lie would become permanent.
+ */
+async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Promise<
+  { ok: true; warning?: string } | { ok: false; response: Response }
+> {
+  const { sbx } = await loadSbx(c);
+  if (!sbx || sbx.deletedAt) {
+    return { ok: false, response: err(c, 404, 'sandbox_not_found', 'sandbox not found') };
+  }
+  if (sbx.state !== 'running') {
+    return { ok: false, response: c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409) };
+  }
+  const cmdId = await enqueueHostCommand({
+    hostId: sbx.hostId!, sandboxId: id,
+    op: 'sandbox.egress_policy',
+    payload: toHostPayload(id, policy),
+  });
+  // nftables ops are sub-50ms; the extra budget covers a transform policy, which
+  // also mints a certificate authority and imports it into the guest over vsock.
+  const cmd = await waitForCommand(cmdId, 15_000, 25);
+  if (!cmd) return { ok: false, response: c.json({ error: 'apply timed out', code: 'network_apply_timeout' }, 504) };
+  if (cmd.status === 'failed') {
+    return { ok: false, response: c.json({ error: 'apply failed', code: 'network_apply_failed', detail: cmd.errorMessage }, 500) };
+  }
+  // The host echoes the wire version it actually enforced. A host-agent that
+  // predates domain filtering understands only {mode, cidrs} and applies the
+  // conservative approximation — never weaker, but a caller who asked for
+  // hostname rules deserves to be told they did not land rather than believe
+  // they did.
+  let warning: string | undefined;
+  const appliedV = Number((cmd.result as any)?.v ?? 1);
+  if (appliedV < 2 && (policy.domains.length > 0 || policy.rules.length > 0)) {
+    warning = "this sandbox's host has not been upgraded for domain rules or transforms; "
+      + 'the CIDR part of the policy is in force and everything else is denied';
+  }
+  const meta = { ...((sbx.metadata ?? {}) as Record<string, unknown>) };
+  meta.network = { ...policy, applied_at: new Date().toISOString() };
+  // The pre-existing shape is dropped: keeping a stale metadata.egress next to a
+  // fresh metadata.network would give storedPolicy() two answers.
+  delete (meta as any).egress;
+  await db.update(sandboxes).set({ metadata: meta }).where(eq(sandboxes.id, id));
+  return { ok: true, warning };
+}
 
 // Shell-escape a string into single-quoted bash form. Used by /files/find,
 // /files/grep, /files/replace to safely interpolate user-supplied paths/patterns.
@@ -795,6 +881,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (throttled) return throttled;
     const raw = CreateBody.parse(await c.req.json());
 
+    // Network policy: normalized here so an invalid one is a 400 with a human
+    // message BEFORE any capacity is reserved, a template is built, or a VM is
+    // scheduled. Failing late would leave a running sandbox whose policy never
+    // applied — the exact "I asked for locked-down and got open" outcome.
+    let netPolicy: NetworkPolicy | null = null;
+    try {
+      netPolicy = normalizeNetwork(raw);
+    } catch (e: any) {
+      return c.json({ error: String(e?.message ?? e), code: 'network_policy_invalid' }, 400);
+    }
+
     // ── idempotency replay lookup (opt-in, gated on the header) ──────────────
     // Deliberately placed HERE: after the body parse (we hash the parsed body,
     // so the 256 KiB cap, the spawn limiter and the malformed-JSON error shape
@@ -1046,6 +1143,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       | { kind: 'volume_bad';        volId: string; state: string }
       | { kind: 'volume_multihost' }
       | { kind: 'no_capacity'; pinnedHostId: string | null }
+      | { kind: 'policy_unsupported'; hostId: string }
       | { kind: 'name_taken';        name: string }
       // Idempotency-Key hit resolved INSIDE the tx (concurrent duplicate). The
       // replay body is built post-tx: it runs maybeWait, which must never poll
@@ -1183,8 +1281,23 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         : await schedule({ cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus, region: effectiveRegion, preferTemplateDir, preferSnapshotName }, tx);
       if (!placement) { outcome = { kind: 'no_capacity', pinnedHostId }; return; }
 
-      const [hostRow] = await tx.select({ region: hosts.region }).from(hosts).where(eq(hosts.id, placement.hostId)).limit(1);
+      const [hostRow] = await tx.select({ region: hosts.region, metadata: hosts.metadata })
+        .from(hosts).where(eq(hosts.id, placement.hostId)).limit(1);
       const sbxRegion = hostRow?.region ?? null;
+
+      // FAIL CLOSED on a host that cannot enforce the requested policy.
+      //
+      // A host-agent predating this feature ignores the `egress` field in a
+      // create payload entirely — it does not know the key. The sandbox would
+      // boot with NO policy while this control plane records, and reports, a
+      // restrictive one: the worst possible failure for a security control, and
+      // exactly what a real cross-host e2e hit when only one of two dev hosts
+      // had been rolled. Agents advertise `metadata.netPolicyV`; anything less
+      // than the version this policy needs means "do not place here".
+      if (netPolicy && !hostSupportsPolicy(hostRow?.metadata, netPolicy)) {
+        outcome = { kind: 'policy_unsupported', hostId: placement.hostId };
+        return;
+      }
       const sbxId = `sbx_${ulid()}`;
 
       // Name uniqueness pre-check. The per-org advisory lock above (non-admins)
@@ -1222,7 +1335,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         language:         body.language ?? null,
         envVars:          body.envVars,
         // Stash ssh_keys in metadata so the post-running poller (outside tx) can inject them.
-        metadata: body.ssh_keys.length ? { ...body.metadata, ssh_keys: body.ssh_keys } : body.metadata,
+        metadata: {
+          ...body.metadata,
+          ...(body.ssh_keys.length ? { ssh_keys: body.ssh_keys } : {}),
+          // Persisted so the policy can be REPLAYED byte-identically on every
+          // later transition that hands the sandbox a fresh TAP (start, resume,
+          // unarchive, host migration). Without this a stop→start silently
+          // returns a locked-down sandbox to open egress.
+          ...(netPolicy ? { network: { ...netPolicy, applied_at: new Date().toISOString() } } : {}),
+        },
       });
 
       // The billing anchor, in the SAME transaction as the sandbox row. The
@@ -1347,8 +1468,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         op: useRestore ? 'sandbox.restore_clone' : 'sandbox.create',
         ...(createVisTimeoutS !== undefined ? { visibilityTimeoutS: createVisTimeoutS } : {}),
         payload: useRestore
-          ? { sandboxId: sbxId, templateName: cfg!.snapshotName, cpu: body.cpu, ramMb: body.ram_mb, envVars: body.envVars }
+          ? { sandboxId: sbxId, templateName: cfg!.snapshotName, cpu: body.cpu, ramMb: body.ram_mb, envVars: body.envVars,
+              ...(netPolicy ? { egress: toHostPayload(sbxId, netPolicy) } : {}) }
           : { sandboxId: sbxId, cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus,
+              // Applied to the TAP before the VM starts — see startVM in the
+              // host-agent. A failure there fails the START rather than
+              // downgrading to open egress.
+              ...(netPolicy ? { egress: toHostPayload(sbxId, netPolicy) } : {}),
               vsockCid: placement.vsockCid, kernelPath: tpl.kernelPath, rootfsPath: tpl.rootfsPath,
               envVars: body.envVars, volumes: vols,
               // Chunked-template materialization. When the template was
@@ -1445,6 +1571,20 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (outcome.kind === 'volume_multihost') {
       return c.json({ error: 'volumes span multiple hosts; only one host_id supported per sandbox' }, 409);
     }
+    if (outcome.kind === 'policy_unsupported') {
+      // 503, not 400: the request is valid and will succeed once the fleet is
+      // rolled. Explicit about WHY, because "no capacity" would send an operator
+      // hunting for a resource problem that does not exist.
+      fireForget('audit', audit(auth, 'sandbox.create.no_capacity', `network_policy_unsupported@host=${outcome.hostId}`, c));
+      return c.json({
+        error: 'no host available that can enforce the requested network policy — '
+          + 'this sandbox was NOT created rather than started without it',
+        code: 'network_policy_unsupported',
+        host_id: outcome.hostId,
+        region: effectiveRegion,
+      }, 503);
+    }
+
     if (outcome.kind === 'no_capacity') {
       fireForget('audit', audit(auth, 'sandbox.create.no_capacity', `${body.cpu}c/${body.ram_mb}m/${body.disk_gb}g${effectiveRegion ? `@${effectiveRegion}` : ''}${outcome.pinnedHostId ? `@host=${outcome.pinnedHostId}` : ''}`, c));
       return c.json({ error: 'no capacity', region: effectiveRegion, pinned_host: outcome.pinnedHostId }, 503);
@@ -2442,7 +2582,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       hostId: fresh!.hostId!,
       sandboxId: id,
       op: 'sandbox.start',
-      payload: { sandboxId: id, ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}) },
+      payload: { sandboxId: id, ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}), ...egressPayload(id, fresh!) },
     });
     await audit(auth, 'sandbox.start', id, c);
     const finalState = await maybeWait(c, id, 'starting');
@@ -3187,7 +3327,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             try {
               await migrateSandbox(id, { targetHostId: sched.hostId, keepStopped: true });
               await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, id));
-              await enqueueHostCommand({ hostId: sched.hostId, sandboxId: id, op: 'sandbox.start', payload: { sandboxId: id } });
+              await enqueueHostCommand({ hostId: sched.hostId, sandboxId: id, op: 'sandbox.start', payload: { sandboxId: id, ...egressPayload(id, sbx) } });
             } catch (e: any) {
               console.warn(`[resume] async migrate+start ${id}: ${e?.message ?? e}`);
               await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id)).catch(() => {});
@@ -3215,7 +3355,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     } : null;
     await enqueueHostCommand({
       hostId: fresh!.hostId!, sandboxId: id, op: 'sandbox.start',
-      payload: { sandboxId: id, ...(snapRefs ? { snapRefs } : {}) },
+      payload: { sandboxId: id, ...(snapRefs ? { snapRefs } : {}), ...egressPayload(id, fresh!) },
     });
     await audit(auth, 'sandbox.resume', id, c);
     const finalState = await maybeWait(c, id, 'starting');
@@ -3256,25 +3396,55 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       cidrs: egressCidrList,
     }).parse(await c.req.json());
     const cidrs = Array.from(new Set(body.cidrs)); // dedupe canonicalized entries
-    const { sbx } = await loadSbx(c);
-    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
-    if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
-
-    const cmdId = await enqueueHostCommand({
-      hostId: sbx.hostId!, sandboxId: id,
-      op: 'sandbox.egress_policy',
-      payload: { sandboxId: id, mode: body.mode, cidrs },
-    });
-    // Wait briefly for host-agent to apply — nftables ops are fast (<50 ms).
-    const cmd = await waitForCommand(cmdId, 5_000, 25);
-    if (!cmd) return c.json({ error: 'apply timed out' }, 504);
-    if (cmd.status === 'failed') return c.json({ error: 'apply failed', detail: cmd.errorMessage }, 500);
-    // Persist on the sandbox row so callers can read it back.
-    const meta = (sbx.metadata ?? {}) as any;
-    meta.egress = { mode: body.mode, cidrs, applied_at: new Date().toISOString() };
-    await db.update(sandboxes).set({ metadata: meta }).where(eq(sandboxes.id, id));
+    // Translated into the same canonical policy the /network surface uses, so
+    // there is ONE enforcement path, one persisted shape and one replay — not a
+    // second legacy pipeline quietly diverging from the first.
+    const res = await applyNetworkPolicy(c, id, policyFromLegacy(body.mode, cidrs));
+    if (!res.ok) return res.response;
     await audit(auth, 'sandbox.egress_policy', id, c);
     return c.json({ ok: true, mode: body.mode, cidrs });
+  })
+
+  // GET /:id/network — read back the policy in force, in E2B's vocabulary.
+  .get('/:id/network', async (c) => {
+    const id = c.req.param('id');
+    const { sbx } = await loadSbx(c);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    const p = storedPolicy(sbx);
+    // No policy was ever set: egress is open, which is the documented default.
+    if (!p) return c.json({ allow_internet_access: true, allow_out: [], deny_out: [], rules: {}, proxy: false });
+    return c.json(toPublicView(p, (sbx.metadata as any)?.network?.applied_at));
+  })
+
+  // POST /:id/network — E2B's updateNetwork. REPLACE semantics, not merge: the
+  // body is the complete new policy, and `{}` clears every rule. Merging would
+  // make "lock this down" depend on what was there before, which is the wrong
+  // default for a security control.
+  //
+  //   { "allow_internet_access": false }
+  //   { "deny_out": ["0.0.0.0/0"], "allow_out": ["api.example.com"] }
+  //   { "deny_out": ["8.8.8.8"] }
+  //   { "rules": { "api.example.com": [{ "transform": { "headers": {"X-H":"v"} } }] } }
+  .post('/:id/network', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const raw = await c.req.json().catch(() => ({}));
+    // Accept both the wrapped form ({network:{...}}, matching create) and the
+    // bare form the SDKs send ({allowOut, denyOut, rules}).
+    const wrapped = raw && typeof raw === 'object'
+      && ('network' in raw || 'allow_internet_access' in raw || 'allowInternetAccess' in raw);
+    let policy: NetworkPolicy | null;
+    try {
+      // An empty body is a valid instruction ("clear everything"), so it
+      // normalizes to the open policy rather than being treated as "no change".
+      policy = normalizeNetwork(wrapped ? raw : { network: raw ?? {} }) ?? policyFromLegacy('allow', []);
+    } catch (e: any) {
+      return c.json({ error: String(e?.message ?? e), code: 'network_policy_invalid' }, 400);
+    }
+    const res = await applyNetworkPolicy(c, id, policy);
+    if (!res.ok) return res.response;
+    await audit(auth, 'sandbox.network', id, c);
+    return c.json({ ok: true, ...toPublicView(policy, new Date().toISOString()), ...(res.warning ? { warning: res.warning } : {}) });
   })
 
   .post('/:id/expose', async (c) => {

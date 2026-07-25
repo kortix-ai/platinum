@@ -666,6 +666,22 @@ func loadAndResume(sandboxID string) (string, error) {
 		}
 		return "", fmt.Errorf("setupTAP %s: %w", meta.Tap, err)
 	}
+	// Re-apply the network policy onto the fresh TAP, before CH is relaunched.
+	//
+	// teardownTAP deletes the per-sandbox nft chain, so WITHOUT this a stop→start
+	// hands a locked-down sandbox back its full open egress — silently, with the
+	// control plane still reporting the restrictive policy. The control plane
+	// replays metadata.network into this command's payload for exactly this
+	// reason; the same hazard is why migration.ts replays it across a host move.
+	if w, ok := takePendingEgress(sandboxID); ok {
+		if err := applyEgressPolicyToTap(sandboxID, meta.Tap, meta.IP, w); err != nil {
+			teardownTAP(meta.Tap)
+			if ipIdx >= 0 {
+				releaseIP(ipIdx)
+			}
+			return "", fmt.Errorf("re-apply network policy on start: %w", err)
+		}
+	}
 	step("tap-ready")
 
 	apiSock := filepath.Join(jailDir, "api.sock")

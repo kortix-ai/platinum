@@ -96,6 +96,93 @@ export interface SandboxSpec {
    *  the create response, saving one round-trip. With `waitForRunning`,
    *  the spawn → reachable URL is a single Atlantic RTT. Max 8 entries. */
   expose?:            Array<{ port: number; public?: boolean; ttl_seconds?: number }>;
+  /** Outbound internet access. Default true. A falsy value is exactly
+   *  `network: { denyOut: ['0.0.0.0/0'] }`. Applied to the VM's interface
+   *  BEFORE it boots, so a sandbox created with `false` never had a route out. */
+  allowInternetAccess?: boolean;
+  /** Fine-grained egress: allow/deny lists and per-host request transforms. */
+  network?:           NetworkConfig;
+}
+
+/** `0.0.0.0/0` — every destination. Prefer the selector form
+ *  (`denyOut: ({ allTraffic }) => [allTraffic]`), which reads better and cannot
+ *  be typo'd; this constant stays for callers that want the literal. */
+export const ALL_TRAFFIC = '0.0.0.0/0';
+
+/** One per-host rule. `transform.headers` is injected into matching outbound
+ *  HTTP/HTTPS requests by the egress proxy. */
+export interface NetworkRule {
+  transform?: { headers?: Record<string, string> };
+}
+
+/** Context handed to the selector callbacks. */
+export interface NetworkSelectorCtx {
+  allTraffic: typeof ALL_TRAFFIC;
+  rules: Map<string, NetworkRule[]>;
+}
+
+type NetworkList = string[] | ((ctx: NetworkSelectorCtx) => string[]);
+
+/**
+ * Per-sandbox egress policy.
+ *
+ * Entries in `allowOut` may be IPs, CIDRs, hostnames or `*.wildcards`;
+ * `denyOut` takes addresses only. **Allow always wins over deny.** Using a
+ * hostname requires denying everything else, so a domain list cannot read like
+ * a restriction while leaving egress open.
+ *
+ *   // only google.com is reachable
+ *   { allowOut: ['google.com'], denyOut: ({ allTraffic }) => [allTraffic] }
+ *
+ *   // inject a header on calls to one host, everything else untouched
+ *   { rules: { 'api.example.com': [{ transform: { headers: { 'X-H': 'v' } } }] } }
+ *
+ * Registering a rule grants no egress by itself — reference the host in
+ * `allowOut` too (`allowOut: ({ rules }) => [...rules.keys()]`).
+ *
+ * Domain matching reads the TLS SNI on :443 and the Host header on :80. Other
+ * ports are filtered by address only. Header injection into HTTPS terminates
+ * TLS at the host for THAT host alone, using a certificate authority generated
+ * per sandbox and trusted only inside it; every other connection is passed
+ * through untouched.
+ */
+export interface NetworkConfig {
+  allowOut?: NetworkList;
+  denyOut?:  NetworkList;
+  rules?:    Record<string, NetworkRule[]> | Map<string, NetworkRule[]>;
+  /** Also settable at the top level of the create options. */
+  allowInternetAccess?: boolean;
+}
+
+/** Resolve the selector callbacks and Map form into the plain JSON the API
+ *  takes. Exported for the SDK's own tests; callers never need it. */
+export function serializeNetwork(net: NetworkConfig | undefined): Record<string, unknown> | undefined {
+  if (!net) return undefined;
+  const rules = net.rules instanceof Map ? Object.fromEntries(net.rules) : (net.rules ?? {});
+  const ctx: NetworkSelectorCtx = { allTraffic: ALL_TRAFFIC, rules: new Map(Object.entries(rules)) };
+  const list = (v: NetworkList | undefined) => (typeof v === 'function' ? v(ctx) : v);
+  const out: Record<string, unknown> = {};
+  const allowOut = list(net.allowOut);
+  const denyOut  = list(net.denyOut);
+  if (allowOut) out.allow_out = allowOut;
+  if (denyOut)  out.deny_out  = denyOut;
+  if (net.rules) out.rules = rules;
+  if (net.allowInternetAccess !== undefined) out.allow_internet_access = net.allowInternetAccess;
+  return out;
+}
+
+/** Read-back shape of GET /:id/network. */
+export interface NetworkView {
+  allow_internet_access: boolean;
+  allow_out: string[];
+  deny_out: string[];
+  rules: Record<string, NetworkRule[]>;
+  proxy: boolean;
+  applied_at?: string;
+  /** Present when the sandbox's host is too old to enforce hostname rules or
+   *  transforms; the address part of the policy is in force and the rest is
+   *  denied. */
+  warning?: string;
 }
 
 export interface SandboxState {
@@ -388,6 +475,11 @@ export class Platinum {
       if (spec.image && typeof (spec.image as { toImageSpec?: unknown }).toImageSpec === 'function') {
         body.image = (spec.image as { toImageSpec(): Record<string, unknown> }).toImageSpec();
       }
+      // Resolve the network selector callbacks / Map form into plain JSON. A
+      // function or a Map would serialize to `{}` and the caller would get an
+      // open sandbox while believing it was locked down, so this conversion is
+      // never optional.
+      if (spec.network) body.network = serializeNetwork(spec.network);
       const wait = opts?.waitForRunning || opts?.waitTimeoutMs;
       const query = wait
         ? { wait_for_state: 'running', wait_timeout_ms: opts?.waitTimeoutMs ?? 60_000 }
@@ -743,6 +835,27 @@ export class Sandbox {
    *  Kill all egress: {mode:'deny', cidrs:[]} or {mode:'allow', cidrs:['0.0.0.0/0']}. */
   async setEgressPolicy(policy: { mode: 'allow' | 'deny'; cidrs: string[] }): Promise<{ ok: boolean; mode: string; cidrs: string[] }> {
     return this.client.request('POST', `/v1/sandboxes/${this.id}/egress-policy`, policy);
+  }
+  /** POST /:id/network — replace this sandbox's egress policy in place, no
+   *  restart.
+   *
+   *  REPLACE, not merge: the argument is the complete new policy, and
+   *  `updateNetwork({})` clears every rule. Merging would make "lock this down"
+   *  depend on whatever was set before, which is the wrong default for a
+   *  security control.
+   *
+   *      await sbx.updateNetwork({ allowInternetAccess: false });
+   *      await sbx.updateNetwork({
+   *        denyOut: ({ allTraffic }) => [allTraffic],
+   *        allowOut: ['api.example.com'],
+   *      });
+   */
+  async updateNetwork(net: NetworkConfig = {}): Promise<NetworkView & { ok: boolean }> {
+    return this.client.request('POST', `/v1/sandboxes/${this.id}/network`, serializeNetwork(net) ?? {});
+  }
+  /** GET /:id/network — the policy currently in force. */
+  async getNetwork(): Promise<NetworkView> {
+    return this.client.request('GET', `/v1/sandboxes/${this.id}/network`);
   }
   /** POST /:id/ssh-keys — replace /root/.ssh/authorized_keys with these keys. */
   async addSshKeys(keys: string[]): Promise<{ ok: boolean; count: number }> {

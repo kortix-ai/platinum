@@ -34,6 +34,7 @@ import (
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/bootwatch"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/egresspolicy"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/family"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/recovery"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/s3"
@@ -763,6 +764,11 @@ func main() {
 			if err := ensureEgressGuard(); err != nil {
 				log.Printf("[host-agent] ERROR egress guard re-apply failed: %v", err)
 			}
+			// Same self-heal for the egress proxy's input rule, on the hosts
+			// that have a sandbox using it. Without the rule the chain's
+			// terminal `ct state new drop` swallows every redirected
+			// connection and domain-filtered egress stops dead.
+			reconcileProxyInput()
 		}
 	}()
 	// 1.66. Warm every snapshot-template's memory-ranges into page cache.
@@ -1059,7 +1065,20 @@ func register() (string, error) {
 		"gpuTotal":     len(gpuPCIs),
 		"agentVersion": agentVersion,
 		"family":       hostFamily,
-		"metadata":     map[string]any{"dataRoot": dataRoot, "gpuPCIs": gpuPCIs, "cpuModel": hostCpuModel},
+		"metadata": map[string]any{
+			"dataRoot": dataRoot, "gpuPCIs": gpuPCIs, "cpuModel": hostCpuModel,
+			// Network-policy wire version this agent enforces. The control plane
+			// refuses to place a sandbox carrying a v2 policy (domain rules or a
+			// request transform) on a host that does not advertise it.
+			//
+			// Without this, a rolling deploy fails OPEN in the worst possible
+			// way: an agent that predates the feature ignores the `egress` field
+			// in a create payload entirely, so the sandbox boots with no policy
+			// while the control plane records — and reports — a restrictive one.
+			// Caught by a real cross-host e2e, where the second dev host had not
+			// been rolled yet.
+			"netPolicyV": netPolicyVersion,
+		},
 	}
 	// Provider provenance — populated by host-install.sh from the cloud
 	// provider that booted this host. Empty for manually-deployed hosts, in
@@ -1665,8 +1684,17 @@ func handle(ctx context.Context, c hostCommand) {
 				BackingPath string `json:"backingPath"`
 				MountPath   string `json:"mountPath"`
 			} `json:"volumes"`
+			// Create-time network policy. Applied by startVM the moment the TAP
+			// exists and BEFORE cloud-hypervisor starts, so a sandbox created
+			// with a locked-down policy never had a route out — not even for
+			// the duration of its own boot.
+			Egress *egresspolicy.Wire `json:"egress,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		if p.Egress != nil {
+			setPendingEgress(p.SandboxID, *p.Egress)
+			defer clearPendingEgress(p.SandboxID)
+		}
 		// Mark a cold boot in progress for the WHOLE spawn (materialize → clone →
 		// boot-ready loop). While set, the cas-warmer pauses and new build heavy-
 		// phases hold off so the booting guest's virtio-blk reads aren't starved off
@@ -1793,6 +1821,13 @@ func handle(ctx context.Context, c hostCommand) {
 			if vok && v != nil && v.wantShare {
 				go attachShareHotplug(p.SandboxID, v.jailDir, v.cpu, v.ramMb, v.epoch)
 			}
+			// Finish a create-time transform policy: the nft half was in force
+			// before the guest booted, but importing the MITM authority into
+			// its trust store needs an agent to talk to. Synchronous on purpose
+			// — the sandbox must not be reported running until its policy is
+			// entirely in force. A no-op for every policy without a transform,
+			// which is all of them unless the caller asked for one.
+			syncGuestCA(p.SandboxID)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		} else {
 			errMsg = fmt.Sprintf("in-VM agent didn't respond across %d boot attempts", guestBootAttempts)
@@ -2358,19 +2393,31 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 
 	case "sandbox.egress_policy":
-		// Apply a per-sandbox egress policy as nftables rules on the sandbox's TAP.
-		// Modes: "allow" (default-allow, deny listed cidrs) or "deny" (default-deny,
-		// allow listed cidrs). Same threat-model coverage as CubeVS's eBPF egress.
+		// Apply a per-sandbox network policy: nftables rules on the sandbox's
+		// TAP, plus — when the policy needs a hostname to decide, or carries a
+		// request transform — a redirect of :80/:443 into the egress proxy.
+		//
+		// The payload carries BOTH the v2 shape and the original {mode, cidrs}
+		// approximation. Which one is honoured is decided by `v` in
+		// internal/egresspolicy: a v1 payload never yields a proxy, so an old
+		// control plane cannot arm one by accident.
 		var p struct {
-			SandboxID string   `json:"sandboxId"`
-			Mode      string   `json:"mode"` // "allow" or "deny"
-			CIDRs     []string `json:"cidrs"`
+			SandboxID string `json:"sandboxId"`
+			egresspolicy.Wire
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		if err := applyEgressPolicy(p.SandboxID, p.Mode, p.CIDRs); err != nil {
+		if err := applyEgressPolicy(p.SandboxID, p.Wire); err != nil {
 			errMsg = err.Error()
 		} else {
-			result = map[string]any{"ok": true, "mode": p.Mode, "cidrs": p.CIDRs}
+			// Echo the version actually enforced. The control plane compares it
+			// against what it sent, so a sandbox landing on a host-agent that
+			// predates domain filtering is reported to the caller instead of
+			// silently enforcing less than they asked for.
+			result = map[string]any{
+				"ok": true, "v": 2,
+				"mode": p.Mode, "cidrs": p.CIDRs,
+				"domains": len(p.Domains), "rules": len(p.Rules), "proxy": p.Proxy,
+			}
 		}
 
 	case "sandbox.stop":
@@ -2399,8 +2446,18 @@ func handle(ctx context.Context, c hostCommand) {
 		var p struct {
 			SandboxID string    `json:"sandboxId"`
 			SnapRefs  *SnapRefs `json:"snapRefs,omitempty"`
+			// The sandbox's stored policy, replayed by the control plane.
+			// teardownTAP deleted the nft chain when it stopped, so a start
+			// with no policy in the payload means a locked-down sandbox comes
+			// back wide open. loadAndResume applies it to the new TAP before CH
+			// runs.
+			Egress *egresspolicy.Wire `json:"egress,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		if p.Egress != nil {
+			setPendingEgress(p.SandboxID, *p.Egress)
+			defer clearPendingEgress(p.SandboxID)
+		}
 		// If the local stop-snap is missing (host crash, manual cleanup,
 		// or cross-host resume to a host that never held the sandbox),
 		// fetch the bytes from S3 first using the snap_refs the CP
@@ -2424,6 +2481,9 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else {
+			// A restored guest carries the trust store from the snapshot it was
+			// taken with; re-import so a rotated authority still verifies.
+			syncGuestCA(p.SandboxID)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		}
 
@@ -2900,13 +2960,24 @@ func handle(ctx context.Context, c hostCommand) {
 			Cpu          int               `json:"cpu"`
 			RamMb        int               `json:"ramMb"`
 			EnvVars      map[string]string `json:"envVars"`
+			// Same create-time policy as sandbox.create; restoreClone applies it
+			// while the TAP is still off the bridge.
+			Egress *egresspolicy.Wire `json:"egress,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		if p.Egress != nil {
+			setPendingEgress(p.SandboxID, *p.Egress)
+			defer clearPendingEgress(p.SandboxID)
+		}
 		ip, err := restoreClone(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else {
+			// The guest is up by the time restoreClone returns, so a transform
+			// policy's trust-store import completes before the sandbox is
+			// reported running.
+			syncGuestCA(p.SandboxID)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		}
 
@@ -3157,6 +3228,22 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		return "", fmt.Errorf("setupTAP: %w", err)
 	}
 	log.Printf("[perf] %s setupTAP=%dms", sandboxID, time.Since(tClone).Milliseconds())
+	// Create-time network policy, applied to the TAP BEFORE cloud-hypervisor is
+	// launched. Doing it here rather than after the boot is the whole point: a
+	// policy installed once the guest is running has already lost, because the
+	// guest had unfiltered egress for the width of its own boot. A sandbox
+	// created with `allowInternetAccess:false` must never have had a route out.
+	//
+	// Fail the START, don't downgrade to open: a caller who asked for a locked
+	// sandbox and got an open one is strictly worse off than one who got an
+	// error.
+	if w, ok := takePendingEgress(sandboxID); ok {
+		if err := applyEgressPolicyToTap(sandboxID, tapName, ip, w); err != nil {
+			teardownTAP(tapName)
+			releaseIP(ipOct)
+			return "", fmt.Errorf("apply create-time network policy: %w", err)
+		}
+	}
 	tTap := time.Now()
 
 	// Network config passed via custom kernel cmdline tokens — pt-init parses these.

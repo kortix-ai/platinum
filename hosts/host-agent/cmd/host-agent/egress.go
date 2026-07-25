@@ -22,9 +22,12 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/egresspolicy"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/netguard"
 )
 
@@ -210,25 +213,89 @@ func equalStrings(a, b []string) bool {
 // bridge pt_l2_v1 and chain pt_xtenant, both host-agent owned, see l2iso.go);
 // this adds per-sandbox outbound CIDR allow/deny.
 //
-//	mode="allow", cidrs=["10.0.0.0/8"]      → deny those cidrs, allow everything else
-//	mode="deny",  cidrs=["0.0.0.0/0"]       → deny everything (kill all egress)
-//	mode="deny",  cidrs=["1.1.1.1/32"]      → only allow 1.1.1.1, deny everything else
-func applyEgressPolicy(sandboxID, mode string, cidrs []string) error {
-	// Best-effort: makes it structurally impossible for a per-sandbox chain to
-	// exist without the always-on guard. Never fail the policy apply over it.
-	if err := ensureEgressGuard(); err != nil {
-		log.Printf("[host-agent] WARN egress guard: %v", err)
-	}
+// The wire payload is re-validated here, not trusted: internal/egresspolicy
+// owns both the parse and the rule compilation, so the ONLY strings that reach
+// nft argv are ones that survived a charset it controls. See that package for
+// why emission order is the policy.
+//
+// Two enforcement paths, chosen by the policy itself:
+//   - Pure CIDR (every sandbox today) → nft alone. Nothing is added to the
+//     datapath.
+//   - Domain filtering or a transform → the same nft chain PLUS a redirect of
+//     :80/:443 into the egress proxy, which is the only component that can see
+//     a hostname.
+func applyEgressPolicy(sandboxID string, w egresspolicy.Wire) error {
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	vmsMu.Unlock()
 	if !ok {
 		return fmt.Errorf("sandbox %s not running on this host", sandboxID)
 	}
-	if mode != "allow" && mode != "deny" {
-		return fmt.Errorf("mode must be allow|deny")
+	return applyEgressPolicyToTap(sandboxID, v.tapName, v.ip, w)
+}
+
+// pendingEgress holds a create-time policy between the command handler reading
+// it off the wire and startVM applying it to the freshly-created TAP.
+//
+// The same shape as pendingEnvVars, and for the same reason: startVM's
+// signature is already long, and a create that never reaches startVM must not
+// leave the value behind.
+var (
+	pendingEgressMu sync.Mutex
+	pendingEgress   = map[string]egresspolicy.Wire{}
+)
+
+func setPendingEgress(sandboxID string, w egresspolicy.Wire) {
+	pendingEgressMu.Lock()
+	pendingEgress[sandboxID] = w
+	pendingEgressMu.Unlock()
+}
+
+// takePendingEgress reads the create-time policy WITHOUT consuming it: the
+// cold-boot path retries the whole VM bring-up up to four times, each with a
+// fresh TAP, and a policy consumed by the first attempt would leave every later
+// attempt unprotected. clearPendingEgress runs once the command completes.
+func takePendingEgress(sandboxID string) (egresspolicy.Wire, bool) {
+	pendingEgressMu.Lock()
+	defer pendingEgressMu.Unlock()
+	w, ok := pendingEgress[sandboxID]
+	return w, ok
+}
+
+func clearPendingEgress(sandboxID string) {
+	pendingEgressMu.Lock()
+	delete(pendingEgress, sandboxID)
+	pendingEgressMu.Unlock()
+}
+
+// applyEgressPolicyToTap is the real implementation. It takes the interface and
+// address explicitly so it can run BEFORE the vms[] entry exists — which is
+// what lets a create-time policy be in force from the guest's first packet.
+func applyEgressPolicyToTap(sandboxID, tapName, vmIP string, w egresspolicy.Wire) error {
+	// Best-effort: makes it structurally impossible for a per-sandbox chain to
+	// exist without the always-on guard. Never fail the policy apply over it.
+	if err := ensureEgressGuard(); err != nil {
+		log.Printf("[host-agent] WARN egress guard: %v", err)
 	}
-	chain := egressChainName(v.tapName)
+	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
+	pol, err := egresspolicy.Parse(w)
+	if err != nil {
+		// Reject BEFORE touching nft. A policy that is half-understood must
+		// never be half-installed: the flush below would already have dropped
+		// the previous, possibly restrictive, rules.
+		return fmt.Errorf("invalid egress policy: %w", err)
+	}
+	// Arm the proxy before the redirect rule exists, so no packet is ever sent
+	// to a port with nothing listening on it.
+	if pol.Proxy {
+		if err := startEgressProxy(); err != nil {
+			return err
+		}
+		if err := ensureProxyInput(); err != nil {
+			return err
+		}
+	}
+	chain := egressChainName(tapName)
 	// 1. Ensure chain exists, then flush its rules. `delete chain` (the
 	// previous approach) FAILS SILENTLY when the chain still has a jump
 	// rule pointing at it from forward — and we don't drop the jump until
@@ -240,10 +307,10 @@ func applyEgressPolicy(sandboxID, mode string, cidrs []string) error {
 	if out, err := exec.Command("nft", "flush", "chain", "inet", "platinum_filter", chain).CombinedOutput(); err != nil {
 		return fmt.Errorf("flush chain: %w: %s", err, out)
 	}
-	// 2. Cross-tenant isolation — ALWAYS the first rule in the per-sandbox chain.
-	// Drop anything destined to the sandbox /16 (i.e. another sandbox) BEFORE the
-	// tenant's per-CIDR rules can green-light it. nft `accept` is terminal, so a
-	// tenant policy like {mode:"allow",cidrs:[]} or {mode:"deny",cidrs:["10.42.0.0/16"]}
+	// 2-4. The compiled rules, in order. Rule 1 is ALWAYS the cross-tenant drop:
+	// anything destined to the sandbox /16 (i.e. another sandbox) is dropped
+	// BEFORE the tenant's own rules can green-light it. nft `accept` is
+	// terminal, so a policy that allows a broad superset (0.0.0.0/0, 10.0.0.0/8)
 	// would otherwise green-light a neighbour from inside this chain. The
 	// gateway (10.42.0.1) is host-local → INPUT hook, never this FORWARD chain,
 	// so it needs no carve-out here.
@@ -253,30 +320,11 @@ func applyEgressPolicy(sandboxID, mode string, cidrs []string) error {
 	// chain, and every other ip-layer rule, never sees) and chain pt_xtenant at
 	// forward priority -20 for the routed path, ahead of every jump inserted
 	// here.
-	if out, err := exec.Command("nft", "add", "rule", "inet", "platinum_filter", chain,
-		"ip", "daddr", bridgeSubnet, "drop").CombinedOutput(); err != nil {
-		return fmt.Errorf("isolation drop: %w: %s", err, out)
-	}
-	// 3. Per-CIDR rules (external egress only — neighbor traffic already dropped).
-	for _, cidr := range cidrs {
-		var verdict string
-		if mode == "allow" {
-			verdict = "drop"
-		} else {
-			verdict = "accept"
-		}
-		args := []string{"add", "rule", "inet", "platinum_filter", chain, "ip", "daddr", cidr, verdict}
+	for _, r := range pol.FilterRules() {
+		args := append([]string{"add", "rule", "inet", "platinum_filter", chain}, r...)
 		if out, err := exec.Command("nft", args...).CombinedOutput(); err != nil {
-			return fmt.Errorf("rule %s %s: %w: %s", cidr, verdict, err, out)
+			return fmt.Errorf("rule %v: %w: %s", r, err, out)
 		}
-	}
-	// 4. Default verdict for traffic that didn't match any CIDR.
-	def := "accept"
-	if mode == "deny" {
-		def = "drop"
-	}
-	if out, err := exec.Command("nft", "add", "rule", "inet", "platinum_filter", chain, def).CombinedOutput(); err != nil {
-		return fmt.Errorf("default %s: %w: %s", def, err, out)
 	}
 	// 5. Hook chain into forward — INSERTED at the top so it runs BEFORE the
 	// generic "iifname pt-br0 oifname ext accept" rule (which would otherwise
@@ -303,13 +351,250 @@ func applyEgressPolicy(sandboxID, mode string, cidrs []string) error {
 	// every cycle. While disarmed, a malicious guest can still forge a source
 	// address and dodge its own egress policy; the cross-tenant drops are
 	// unaffected either way.
-	cleanExistingJumps(v.tapName, v.ip)
+	cleanExistingJumps(tapName, vmIP)
 	if out, err := exec.Command("nft", "insert", "rule", "inet", "platinum_filter", "forward",
-		"ip", "saddr", v.ip, "jump", chain).CombinedOutput(); err != nil {
+		"ip", "saddr", vmIP, "jump", chain).CombinedOutput(); err != nil {
 		return fmt.Errorf("hook chain: %w: %s", err, out)
 	}
-	log.Printf("[host-agent] egress policy applied: sbx=%s tap=%s mode=%s cidrs=%v", sandboxID, v.tapName, mode, cidrs)
+
+	// 6. Proxy arming. The registry entry MUST exist before the redirect rule
+	// does: a connection reaching the proxy with no policy on file is refused
+	// (fail closed), so installing them the other way round would drop traffic
+	// for the width of the race.
+	var ca *sandboxCA
+	if pol.NeedsCA() {
+		if ca, err = loadOrCreateSandboxCA(sandboxID, jailDir); err != nil {
+			return fmt.Errorf("egress CA: %w", err)
+		}
+	}
+	if pol.Proxy {
+		proxyRegister(vmIP, tapName, sandboxID, pol, ca)
+	} else {
+		proxyUnregister(vmIP)
+	}
+	if err := setRedirectRules(vmIP, pol); err != nil {
+		// Roll the registry back so it never claims a policy the datapath is not
+		// enforcing.
+		if pol.Proxy {
+			proxyUnregister(vmIP)
+		}
+		return err
+	}
+
+	// 7. Guest trust store. Only for a policy carrying a transform — the single
+	// case where a header cannot be injected without terminating TLS. A guest
+	// that is not up yet (create-time apply) is not an error: the pending flag
+	// makes the create path finish the job once the in-VM agent answers.
+	if ca != nil {
+		if err := installCAInGuest(sandboxID, ca); err != nil {
+			log.Printf("[host-agent] egress CA install deferred for %s: %v", sandboxID, err)
+			markCAPending(vmIP)
+		}
+	} else if hadCA(sandboxID) {
+		// The policy no longer needs an authority. Withdraw the one the guest was
+		// asked to trust rather than leave a live MITM capability with no purpose.
+		forgetSandboxCA(sandboxID)
+		go removeCAFromGuest(sandboxID)
+	}
+
+	log.Printf("[host-agent] egress policy applied: sbx=%s tap=%s allow=%d deny=%d domains=%d rules=%d proxy=%v",
+		sandboxID, tapName, len(pol.Allow), len(pol.Deny), len(pol.Domains), len(pol.Rules), pol.Proxy)
 	return nil
+}
+
+// netPolicyVersion is the network-policy wire version this agent enforces.
+// Advertised in the register/heartbeat metadata so the control plane can refuse
+// to place a v2 policy on a host that would silently ignore it. Bump only when
+// the ENFORCEMENT contract changes, never for an internal refactor.
+const netPolicyVersion = 2
+
+// egressNatTable is a table of our own rather than a chain in platinum_nat:
+// 03-network.sh deletes and recreates that table wholesale on every run, which
+// would take every live sandbox's redirect with it.
+const egressNatTable = "platinum_egress"
+
+// ensureEgressNat creates the redirect table/chain. Idempotent; re-creates
+// itself after an operator's `nft flush ruleset`.
+func ensureEgressNat() error {
+	exec.Command("nft", "add", "table", "ip", egressNatTable).Run()
+	// dstnat priority (-100), the standard hook point for a redirect.
+	if out, err := exec.Command("nft", "add", "chain", "ip", egressNatTable, "prerouting",
+		"{ type nat hook prerouting priority dstnat ; policy accept ; }").CombinedOutput(); err != nil {
+		return fmt.Errorf("egress nat chain: %w: %s", err, bytes.TrimSpace(out))
+	}
+	return nil
+}
+
+// setRedirectRules makes the sandbox's redirect rules match its policy exactly:
+// installed when the policy needs the proxy, absent when it does not.
+func setRedirectRules(vmIP string, pol *egresspolicy.Policy) error {
+	rules := pol.RedirectRules(vmIP, proxyPort)
+	if len(rules) == 0 {
+		removeRedirectRules(vmIP)
+		return nil
+	}
+	if err := ensureEgressNat(); err != nil {
+		return err
+	}
+	// Replace, don't append: a re-apply must not leave the previous generation's
+	// rule behind, and prerouting is first-match-wins.
+	removeRedirectRules(vmIP)
+	for _, r := range rules {
+		args := append([]string{"add", "rule", "ip", egressNatTable, "prerouting"}, r...)
+		if out, err := exec.Command("nft", args...).CombinedOutput(); err != nil {
+			return fmt.Errorf("redirect rule %v: %w: %s", r, err, bytes.TrimSpace(out))
+		}
+	}
+	return nil
+}
+
+// removeRedirectRules drops every prerouting rule for one sandbox IP.
+//
+// Called at teardown as well as on re-apply. Missing it would be worse than a
+// leak: allocIP() recycles addresses, so a later sandbox handed the freed IP
+// would inherit a redirect into a proxy that holds no policy for it — and the
+// proxy fails closed, which presents as "the network is broken" with no clue
+// why.
+func removeRedirectRules(vmIP string) {
+	out, err := exec.Command("nft", "-a", "list", "chain", "ip", egressNatTable, "prerouting").Output()
+	if err != nil {
+		return // table absent — nothing to clean
+	}
+	needle := "ip saddr " + vmIP + " "
+	for _, line := range strings.Split(string(out), "\n") {
+		if !strings.Contains(line, needle) {
+			continue
+		}
+		hi := strings.Index(line, "# handle ")
+		if hi < 0 {
+			continue
+		}
+		handle := strings.TrimSpace(line[hi+len("# handle "):])
+		exec.Command("nft", "delete", "rule", "ip", egressNatTable, "prerouting", "handle", handle).Run()
+	}
+}
+
+var proxyInputLogged bool
+
+// ensureProxyInput opens the proxy port to sandboxes on the host's INPUT chain.
+//
+// The base ruleset (01-bootstrap.sh) ends its input chain with `ct state new
+// drop`, so without this rule the host itself drops every redirected connection
+// and egress simply stops for any sandbox using domain filtering. Installed at
+// runtime rather than in the bootstrap file so it also lands on
+// already-provisioned hosts, and re-checked on every apply plus the 60s guard
+// tick so it self-heals after an operator's `nft flush ruleset`.
+//
+// Scoped to the bridge interface AND the sandbox subnet. Together with the
+// listener binding to the bridge address rather than 0.0.0.0, the port is
+// unreachable from off-host for two independent reasons.
+//
+// Deliberately NOT a sync.Once: a Once consumed by a failure would never retry,
+// leaving the port shut for the life of the process.
+func ensureProxyInput() error {
+	// Cheap idempotence check. The port number appears in no other input rule,
+	// so its presence alongside an accept is a sufficient marker.
+	if out, err := exec.Command("nft", "list", "chain", "inet", "platinum_filter", "input").Output(); err == nil {
+		for _, line := range strings.Split(string(out), "\n") {
+			if strings.Contains(line, "dport "+strconv.Itoa(proxyPort)) && strings.Contains(line, "accept") {
+				return nil
+			}
+		}
+	}
+	// insert, not add: it has to precede the chain's terminal `ct state new drop`.
+	args := []string{
+		"insert", "rule", "inet", "platinum_filter", "input",
+		"iifname", bridgeName,
+		"ip", "saddr", bridgeSubnet,
+		"tcp", "dport", strconv.Itoa(proxyPort),
+		"ct", "state", "new", "accept",
+	}
+	if o, e := exec.Command("nft", args...).CombinedOutput(); e != nil {
+		return fmt.Errorf("proxy input rule: %w: %s", e, bytes.TrimSpace(o))
+	}
+	if !proxyInputLogged {
+		proxyInputLogged = true
+		log.Printf("[host-agent] egress proxy input rule installed (%s:%d from %s)", bridgeName, proxyPort, bridgeSubnet)
+	}
+	return nil
+}
+
+// reconcileProxyInput re-asserts the input rule from the 60s guard tick, but
+// only on hosts that actually have a sandbox using the proxy. A host whose
+// sandboxes never use domain filtering keeps its ruleset untouched.
+func reconcileProxyInput() {
+	proxyReg.RLock()
+	inUse := len(proxyReg.byIP) > 0
+	proxyReg.RUnlock()
+	if !inUse {
+		return
+	}
+	if err := ensureProxyInput(); err != nil {
+		log.Printf("[host-agent] WARN egress proxy input rule: %v", err)
+	}
+}
+
+// markCAPending records that the guest was not reachable when the authority was
+// installed, so the create path retries once the in-VM agent answers.
+func markCAPending(vmIP string) {
+	proxyReg.Lock()
+	defer proxyReg.Unlock()
+	if e := proxyReg.byIP[vmIP]; e != nil {
+		e.caPending = true
+	}
+}
+
+func hadCA(sandboxID string) bool {
+	caMu.Lock()
+	defer caMu.Unlock()
+	_, ok := caCache[sandboxID]
+	return ok
+}
+
+// syncGuestCA finishes a deferred trust-store install. Called once the in-VM
+// agent answers, so a create-time policy is fully in force before the sandbox
+// is ever reported running.
+func syncGuestCA(sandboxID string) {
+	vmsMu.Lock()
+	v, ok := vms[sandboxID]
+	vmsMu.Unlock()
+	if !ok {
+		return
+	}
+	proxyReg.Lock()
+	e := proxyReg.byIP[v.ip]
+	pending := e != nil && e.caPending && e.ca != nil
+	var ca *sandboxCA
+	if pending {
+		ca = e.ca
+		e.caPending = false
+	}
+	proxyReg.Unlock()
+	if !pending {
+		return
+	}
+	if err := installCAInGuest(sandboxID, ca); err != nil {
+		log.Printf("[host-agent] WARN egress CA install failed for %s: %v", sandboxID, err)
+		markCAPending(v.ip)
+	}
+}
+
+// releaseEgressProxyStateByTap drops everything the proxy holds for one
+// sandbox, given only the interface name teardownTAP has.
+//
+// A no-op for the overwhelming majority of sandboxes, which never armed the
+// proxy. For the ones that did, skipping it would be worse than a leak — see
+// removeRedirectRules for the recycled-IP hazard.
+func releaseEgressProxyStateByTap(tapName string) {
+	ip, sandboxID := proxyIPForTap(tapName)
+	if ip == "" {
+		return
+	}
+	removeRedirectRules(ip)
+	proxyUnregister(ip)
+	if sandboxID != "" {
+		forgetSandboxCA(sandboxID)
+	}
 }
 
 // removeEgressJumps deletes any rule in the forward chain that jumps to the

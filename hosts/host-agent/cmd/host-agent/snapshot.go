@@ -911,6 +911,17 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	if bakedIP, _, ok := l2iso.MACToIP(meta.GuestMac); ok {
 		binds = append(binds, l2iso.Binding{IP: bakedIP, MAC: meta.GuestMac})
 	}
+	// Create-time network policy for a warm fork, applied while the TAP is still
+	// DETACHED from the bridge — so, exactly as on the cold path, a locked-down
+	// sandbox never has a route out. The policy is keyed on newIP, which the
+	// guest is in the middle of moving onto, so it has to be installed before
+	// the interface joins the segment rather than after.
+	if w, ok := takePendingEgress(sandboxID); ok {
+		if err := applyEgressPolicyToTap(sandboxID, tapName, newIP, w); err != nil {
+			stopVM(sandboxID)
+			return "", fmt.Errorf("apply create-time network policy: %w", err)
+		}
+	}
 	if err := attachTAPBridge(tapName, binds...); err != nil {
 		stopVM(sandboxID)
 		return "", fmt.Errorf("attach tap to bridge: %w", err)

@@ -85,6 +85,8 @@ export async function createSandbox(auth: AuthCtx, spec: NeutralCreateSpec): Pro
   if (spec.autoStopMinutes != null) body.auto_stop_minutes = spec.autoStopMinutes;
   if (spec.autoArchiveDays != null) body.auto_archive_days = spec.autoArchiveDays;
   if (spec.autoDeleteDays != null) body.auto_delete_days = spec.autoDeleteDays;
+  if (spec.network !== undefined) body.network = spec.network;
+  if (spec.allowInternetAccess !== undefined) body.allow_internet_access = spec.allowInternetAccess;
   // Vendors' create() returns a ready-to-use sandbox, so default to waiting.
   body.wait = spec.wait ?? true;
 
@@ -96,6 +98,18 @@ export async function createSandbox(auth: AuthCtx, spec: NeutralCreateSpec): Pro
   } catch {
     return rowToNeutral(created);
   }
+}
+
+/** Replace a running sandbox's egress policy (e2b's updateNetwork). */
+export async function updateNetwork(auth: AuthCtx, id: string, network: unknown): Promise<unknown> {
+  const full = await resolveFullId(auth, id);
+  return unwrap<any>(await internalRequest(auth, 'POST', `/${full}/network`, (network ?? {}) as any));
+}
+
+/** The egress policy currently in force. */
+export async function getNetwork(auth: AuthCtx, id: string): Promise<unknown> {
+  const full = await resolveFullId(auth, id);
+  return unwrap<any>(await internalRequest(auth, 'GET', `/${full}/network`));
 }
 
 export async function getSandbox(auth: AuthCtx, id: string): Promise<NeutralSandbox> {

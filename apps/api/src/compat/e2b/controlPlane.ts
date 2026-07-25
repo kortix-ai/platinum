@@ -130,6 +130,21 @@ e2bControlPlane.post('/sandboxes/:id/resume', async (c) => {
   } catch (e) { return fail(c, e); }
 });
 
+// network — e2b's updateNetwork(). REPLACE semantics: the body is the complete
+// new policy and `{}` clears every rule, same as the native surface. The SDKs
+// resolve their selector callbacks client-side, so the body is already plain
+// JSON in the shape Platinum validates.
+e2bControlPlane.post('/sandboxes/:id/network', async (c) => {
+  try {
+    const body = await c.req.json().catch(() => ({}));
+    return c.json(await svc.updateNetwork(c.get('auth'), c.req.param('id'), body) as any);
+  } catch (e) { return fail(c, e); }
+});
+e2bControlPlane.get('/sandboxes/:id/network', async (c) => {
+  try { return c.json(await svc.getNetwork(c.get('auth'), c.req.param('id')) as any); }
+  catch (e) { return fail(c, e); }
+});
+
 // Anything else in the control-plane surface not yet mapped.
 e2bControlPlane.all('*', (c) =>
   c.json(e2bError(501, `e2b-compat: ${c.req.method} ${c.req.path} not implemented yet`), 501),

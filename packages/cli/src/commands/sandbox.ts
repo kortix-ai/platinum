@@ -580,6 +580,57 @@ const egressClear = defineCommand({
   }),
 });
 
+// POST /:id/network — the full policy surface: allow/deny lists that accept
+// hostnames as well as addresses, plus per-host header transforms.
+//
+// REPLACE semantics, matching the API: what you pass is the complete new
+// policy, and `pt sandbox network <id>` with no flags clears everything.
+const network = defineCommand({
+  meta: { name: 'network', description: "Set a running sandbox's egress policy (addresses, domains, header transforms)." },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true },
+    'allow-out': { type: 'string', description: 'Comma-separated IPs, CIDRs, hostnames or *.wildcards' },
+    'deny-out': { type: 'string', description: "Comma-separated IPs/CIDRs ('all' expands to 0.0.0.0/0)" },
+    'no-internet': { type: 'boolean', description: 'Block all outbound (same as --deny-out all)' },
+    header: { type: 'string', description: "Repeatable 'host:Name:Value' — inject a header on requests to host" },
+    show: { type: 'boolean', description: 'Print the policy in force and exit' },
+  },
+  run: handler(async (ctx, args) => {
+    if (args.show) {
+      render(await ctx.client.get(`/v1/sandboxes/${args.id}/network`), ctx.output);
+      return;
+    }
+    const split = (v: unknown) => (v ? String(v).split(',').map((s) => s.trim()).filter(Boolean) : undefined);
+    // 'all' is a convenience spelling; the API only knows the CIDR.
+    const denyOut = split(args['deny-out'])?.map((d) => (d === 'all' ? '0.0.0.0/0' : d));
+    // citty gives a string for one --header and an array for several.
+    const rawHeaders = args.header === undefined ? [] : (Array.isArray(args.header) ? args.header : [args.header]);
+    const rules: Record<string, Array<{ transform: { headers: Record<string, string> } }>> = {};
+    for (const h of rawHeaders as string[]) {
+      // host:Name:Value — split twice only, so a value may contain ':'.
+      const first = String(h).indexOf(':');
+      const second = String(h).indexOf(':', first + 1);
+      if (first < 1 || second < 0) {
+        throw new CliError(`bad --header '${h}'`, "use --header 'api.example.com:X-Header:Content'");
+      }
+      const host = String(h).slice(0, first);
+      const name = String(h).slice(first + 1, second);
+      const value = String(h).slice(second + 1);
+      const entry = rules[host]?.[0] ?? { transform: { headers: {} } };
+      entry.transform.headers[name] = value;
+      rules[host] = [entry];
+    }
+    const body: Record<string, unknown> = {};
+    const allowOut = split(args['allow-out']);
+    if (allowOut) body.allow_out = allowOut;
+    if (denyOut) body.deny_out = denyOut;
+    if (Object.keys(rules).length) body.rules = rules;
+    if (args['no-internet']) body.allow_internet_access = false;
+    render(await ctx.client.post(`/v1/sandboxes/${args.id}/network`, body), ctx.output);
+  }),
+});
+
 // `pt sandbox ssh <id>` — an interactive shell in the box, over the same
 // WebSocket PTY the dashboard terminal uses (GET /:id/terminal). Not the SSH
 // protocol: no port 22, no keys, no networking exposure — it rides the CLI's
@@ -670,7 +721,7 @@ export const sandboxCommand = defineCommand({
     expose, unexpose, revoke, open,
     cp, fs: fsCmd,
     snapshot, snapshots, 'snapshot-rm': snapshotRm, restore, backup, 'restore-from-backup': restoreFromBackup,
-    fork, clone, resize, metrics, egress, 'egress-clear': egressClear,
+    fork, clone, resize, metrics, egress, 'egress-clear': egressClear, network,
     stop: lifecycle('stop', 'stop', 'stopped'), start: lifecycle('start', 'start', 'started'),
     pause: lifecycle('pause', 'pause', 'paused'), resume: lifecycle('resume', 'resume', 'resumed'),
     archive: lifecycle('archive', 'archive', 'archived'),

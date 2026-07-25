@@ -28,6 +28,11 @@ export function toNeutralCreate(body: any): NeutralCreateSpec {
     envVars: (body?.envVars ?? body?.envs ?? {}) as Record<string, string>,
     metadata: (body?.metadata ?? {}) as Record<string, string>,
     autoStopMinutes: timeoutSec != null ? Math.max(1, Math.ceil(timeoutSec / 60)) : undefined,
+    // e2b's own field names for the egress policy. The SDKs resolve their
+    // selector callbacks client-side, so what arrives is already plain JSON in
+    // the same shape Platinum validates — forwarded verbatim.
+    network: body?.network,
+    allowInternetAccess: body?.allowInternetAccess ?? body?.allow_internet_access,
     wait: true,
   };
 }

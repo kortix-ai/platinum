@@ -38,6 +38,8 @@ __all__ = [
     "PlatinumError", "ValidationError", "AuthenticationError", "ForbiddenError",
     "NotFoundError", "ConflictError", "RateLimitError", "ServerError",
     "PlatinumTimeoutError", "PlatinumConnectionError",
+    "ALL_TRAFFIC",
+    "serialize_network",
 ]
 
 # Default per-request timeout (seconds). Share/file bulk I/O overrides per call.
@@ -283,6 +285,8 @@ class _Sandboxes:
                auto_delete_days: Optional[int] = None,
                metadata: Optional[dict[str, Any]] = None,
                expose: Optional[list[dict[str, Any]]] = None,
+               allow_internet_access: Optional[bool] = None,
+               network: Optional[dict[str, Any]] = None,
                wait_for_running: bool = False,
                wait_timeout_ms: Optional[int] = None) -> "Sandbox":
         """Create a sandbox. Pass ``template`` (pre-built name/id) or ``image``
@@ -294,6 +298,12 @@ class _Sandboxes:
 
         Each ``expose`` entry: ``{"port": int, "public": bool=False,
         "ttl_seconds": int?}``. Max 8; the URL(s) fold into the create response.
+
+        ``allow_internet_access=False`` is exactly ``network={"deny_out":
+        [ALL_TRAFFIC]}``. Either way the policy is applied to the VM's
+        interface BEFORE it boots, so a locked-down sandbox never has a route
+        out — not even for the duration of its own boot. See
+        :func:`serialize_network` for the ``network`` shape.
         """
         body: Dict[str, Any] = {}
         if template is not None:
@@ -309,9 +319,15 @@ class _Sandboxes:
             ("auto_archive_days", auto_archive_days),
             ("auto_delete_days", auto_delete_days),
             ("metadata", metadata), ("expose", expose),
+            ("allow_internet_access", allow_internet_access),
         ):
             if v is not None:
                 body[k] = v
+        # Resolve the selector callables into plain JSON. A lambda would
+        # serialize to nothing and the caller would get an open sandbox while
+        # believing it was locked down, so this is never optional.
+        if network is not None:
+            body["network"] = serialize_network(network)
 
         query = None
         rpc_timeout = None
@@ -708,6 +724,28 @@ class Sandbox:
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/egress-policy",
                                json={"mode": mode, "cidrs": cidrs}))
 
+    def update_network(self, network: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        """POST /:id/network — replace this sandbox's egress policy in place,
+        no restart.
+
+        REPLACE, not merge: the argument is the complete new policy and
+        ``update_network({})`` clears every rule. Merging would make "lock this
+        down" depend on whatever was set before, which is the wrong default for
+        a security control.
+
+            sbx.update_network({"allow_internet_access": False})
+            sbx.update_network({
+                "deny_out": lambda ctx: [ctx.all_traffic],
+                "allow_out": ["api.example.com"],
+            })
+        """
+        return cast("dict[str, Any]", self._c.request(
+            "POST", f"/v1/sandboxes/{self.id}/network", json=serialize_network(network or {})))
+
+    def get_network(self) -> dict[str, Any]:
+        """GET /:id/network — the policy currently in force."""
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/sandboxes/{self.id}/network"))
+
     def add_ssh_keys(self, keys: List[str]) -> dict[str, Any]:
         """POST /:id/ssh-keys — replace /root/.ssh/authorized_keys with these keys."""
         return cast("dict[str, Any]", self._c.request(
@@ -883,6 +921,63 @@ def _compact(d: dict[str, Any]) -> dict[str, Any]:
     """Drop None values so unset optionals are ABSENT on the wire — the API
     validates optional fields with schemas that reject explicit null."""
     return {k: v for k, v in d.items() if v is not None}
+
+
+# ───────────────────────── network policy ─────────────────────────
+
+#: ``0.0.0.0/0`` — every destination. Prefer the selector form
+#: (``lambda ctx: [ctx.all_traffic]``), which reads better and cannot be
+#: typo'd; this constant stays for callers that want the literal.
+ALL_TRAFFIC = "0.0.0.0/0"
+
+
+@dataclass
+class NetworkSelectorCtx:
+    """Context handed to the ``allow_out`` / ``deny_out`` callables."""
+    all_traffic: str
+    rules: dict[str, Any]
+
+
+def serialize_network(network: dict[str, Any]) -> dict[str, Any]:
+    """Resolve the selector callables in a network config into plain JSON.
+
+    The config mirrors the TS SDK:
+
+        {
+          "allow_out": ["api.example.com", "8.8.8.8"],   # IPs, CIDRs, hostnames, *.wildcards
+          "deny_out":  lambda ctx: [ctx.all_traffic],     # addresses only
+          "rules": {"api.example.com": [{"transform": {"headers": {"X-H": "v"}}}]},
+          "allow_internet_access": False,
+        }
+
+    **Allow always wins over deny.** Using a hostname requires denying
+    everything else, so a domain list cannot read like a restriction while
+    leaving egress open. Registering a rule grants no egress by itself —
+    reference the host in ``allow_out`` too
+    (``lambda ctx: list(ctx.rules.keys())``).
+
+    camelCase keys are accepted as aliases so a config can be shared verbatim
+    with the TS SDK.
+    """
+    rules = network.get("rules") or {}
+    ctx = NetworkSelectorCtx(all_traffic=ALL_TRAFFIC, rules=rules)
+
+    def resolve(v: Any) -> Any:
+        return v(ctx) if callable(v) else v
+
+    out: dict[str, Any] = {}
+    allow_out = resolve(network.get("allow_out", network.get("allowOut")))
+    deny_out = resolve(network.get("deny_out", network.get("denyOut")))
+    internet = network.get("allow_internet_access", network.get("allowInternetAccess"))
+    if allow_out is not None:
+        out["allow_out"] = list(allow_out)
+    if deny_out is not None:
+        out["deny_out"] = list(deny_out)
+    if network.get("rules") is not None:
+        out["rules"] = rules
+    if internet is not None:
+        out["allow_internet_access"] = internet
+    return out
 
 
 @dataclass
