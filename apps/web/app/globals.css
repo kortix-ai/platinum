@@ -355,6 +355,45 @@ select.input {
 @media (prefers-reduced-motion: reduce) {
   .drawer-backdrop, .drawer-panel { transition-duration: 1ms; }
 }
+/* Close (×) — a real hit target, not a bare glyph. It is the ONLY way out of a
+ * full-screen mobile sheet (no backdrop left to tap), so it grows to 44px there. */
+.drawer-x {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 2rem; height: 2rem; margin: -.25rem -.5rem -.25rem 0;
+  font-size: 20px; line-height: 1; color: #71717a;
+}
+.drawer-x:hover { color: #e4e4e7; }
+.pt-light .drawer-x { color: #71717a; }
+.pt-light .drawer-x:hover { color: #18181b; }
+/* Tab strip that scrolls sideways once the labels overrun a phone width. */
+.tabs-scroll { overflow-x: auto; scrollbar-width: none; -ms-overflow-style: none; overscroll-behavior-x: contain; }
+.tabs-scroll::-webkit-scrollbar { display: none; }
+
+/* Mobile: a drawer is a FULL-SCREEN sheet ───────────────────────────────────
+ * Below md there is no room for a peek of the page behind it, and the 6vw of
+ * backdrop that used to be left over was too thin to aim at — so the panel
+ * takes the whole viewport (100dvh, so the browser toolbar can't clip the
+ * footer) and the head's × becomes the exit. `!important` beats the inline
+ * max-width every call site passes (min(1180px, 94vw) & friends).
+ * The flush two-pane body stacks into ONE column: the panel's own tab bar is
+ * what reaches the second pane (terminal / build log / env), which below md is
+ * otherwise unreachable. Head/foot pick up the notch + home-indicator insets. */
+@media (max-width: 767px) {
+  .drawer-panel { max-width: 100% !important; height: 100dvh; border-left: 0; }
+  .drawer-head {
+    padding: .9rem 1rem; padding-top: max(.9rem, env(safe-area-inset-top));
+  }
+  .drawer-body { padding: 1.1rem; }
+  .drawer-body-flush { flex-direction: column; }
+  .drawer-foot {
+    padding: .85rem 1rem;
+    padding-bottom: max(.85rem, env(safe-area-inset-bottom));
+  }
+  .drawer-x { width: 2.75rem; height: 2.75rem; margin-right: -.75rem; }
+  /* Centered dialogs get the same treatment in miniature: the container's p-6
+   * stays, but the shell may use the full height it needs. */
+  .modal-shell { max-height: calc(100dvh - 3rem); }
+}
 .pt-light .drawer-panel { background: #ffffff; border-left-color: #e4e4e7; }
 .pt-light .drawer-head, .pt-light .drawer-foot { border-color: #f4f4f5; }
 

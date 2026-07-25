@@ -13,6 +13,8 @@ import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react'
 import { createPortal } from 'react-dom';
 import { SpawnSandboxModal } from '@/components/spawn-sandbox-modal';
 import PtLogo from '@/components/pt-logo';
+import { PaneTabs } from '@/components/pane-tabs';
+import { useIsMobile } from '@/lib/use-is-mobile';
 import { OrganizationTab } from './OrganizationTab';
 import { AppsTab } from './AppsTab';   // EXPERIMENTAL apps — gated on me.features.appsEnabled (removable with the feature)
 import { Avatar } from './Avatar';
@@ -266,7 +268,7 @@ function Modal({ title, subtitle, onClose, children, footer, wide = false }) {
           h('div', { className: 'text-zinc-100 text-[15px]' }, title),
           subtitle && h('div', { className: 'text-zinc-500 text-[12px] mt-0.5' }, subtitle),
         ),
-        h('button', { onClick: onClose, className: 'btn-ghost text-[18px]', 'aria-label': 'close' }, '×'),
+        h('button', { onClick: onClose, className: 'drawer-x', 'aria-label': 'close' }, '×'),
       ),
       h('div', { className: 'modal-body' }, children),
       footer && h('div', { className: 'modal-foot' }, footer),
@@ -310,7 +312,7 @@ function Drawer({ title, subtitle, onClose, children, footer, width, flush }) {
           h('div', { className: 'text-zinc-100 text-[16px] font-medium' }, title),
           subtitle && h('div', { className: 'text-zinc-500 text-[12px] mt-0.5' }, subtitle),
         ),
-        h('button', { onClick: close, className: 'btn-ghost text-[18px]', 'aria-label': 'close' }, '×'),
+        h('button', { onClick: close, className: 'drawer-x', 'aria-label': 'close' }, '×'),
       ),
       h('div', { className: flush ? 'drawer-body-flush' : 'drawer-body' }, children),
       footer && h('div', { className: 'drawer-foot' }, footer),
@@ -2196,7 +2198,12 @@ function ResizeRow({ api, s, running }) {
 }
 
 function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onRename, onDelete, act }) {
-  const [tab, setTab] = useState('terminal');   // right-pane view: 'terminal' | 'files'
+  // Right-pane view. On mobile the panel is ONE column and the details column
+  // joins the same tab set as 'overview' — so `null` means "whatever this
+  // viewport's default is", resolved below without a layout-flashing effect.
+  const [tabState, setTab] = useState(null);
+  const mobile = useIsMobile();
+  const tab = tabState ?? (mobile ? 'overview' : 'terminal');
   const running = s.state === 'running';
   const stopped = s.state === 'stopped';
   const res = s.metadata && s.metadata.res;
@@ -2217,8 +2224,13 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
     title ? h('div', { className: 'text-[10px] uppercase tracking-wider text-zinc-600 mb-1.5' }, title) : null, body);
   const chip = (text) => h('span', { className: 'inline-flex items-center border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-[12px] text-zinc-300 tabular-nums' }, text);
 
-  // Left column — everything about the sandbox (scrolls independently).
-  const details = h('div', { className: 'w-full md:w-[380px] md:shrink-0 overflow-y-auto md:border-r border-zinc-900 p-5' },
+  // Left column — everything about the sandbox (scrolls independently). On
+  // mobile it isn't a column at all: it's the 'overview' tab of the one pane.
+  const details = h('div', {
+    className: mobile
+      ? 'flex-1 min-h-0 overflow-y-auto p-5'
+      : 'w-full md:w-[380px] md:shrink-0 overflow-y-auto md:border-r border-zinc-900 p-5',
+  },
     // Identity
     h('div', { className: 'min-w-0' },
       h('div', { className: 'text-zinc-100 text-[15px] font-medium truncate' }, s.name || s.id),
@@ -2280,11 +2292,15 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
   // Minified uppercase tabs, active gets a hairline underline. Terminal/Files/
   // Ports/Snapshots need a running box; Settings always renders (Rename/Delete
   // work on a stopped box). key on tab+id so panes remount.
+  // Mobile prepends Overview: the strip is then the ONLY way to reach the
+  // terminal and friends, which used to be `hidden md:flex` — i.e. simply
+  // absent on a phone, leaving the panel a read-only fact sheet.
   const TABS = [
+    mobile ? { id: 'overview', label: 'Overview' } : null,
     { id: 'terminal', label: 'Terminal' }, { id: 'files', label: 'Files' },
     { id: 'ports', label: 'Network' }, { id: 'snapshots', label: 'Snapshots' },
     { id: 'settings', label: 'Settings' },
-  ];
+  ].filter(Boolean);
   const notRunning = h('div', { className: 'flex-1 flex flex-col items-center justify-center text-center gap-1.5 px-6' },
     h('div', { className: 'w-11 h-11 border border-zinc-800 flex items-center justify-center mb-1 text-zinc-600' },
       h('svg', { width: 17, height: 17, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' },
@@ -2316,31 +2332,29 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
   );
   // bg-zinc-950 (not a raw hex) so it flips to near-white under .pt-light; the
   // terminal surface itself stays dark (TerminalPane keeps its own dark bg).
-  const terminal = h('div', { className: 'hidden md:flex flex-1 min-w-0 flex-col bg-zinc-950' },
-    h('div', { className: 'h-9 flex items-stretch border-b border-zinc-900 shrink-0 px-1' },
-      TABS.map(t => h('button', {
-        key: t.id, onClick: () => setTab(t.id),
-        className: 'px-3 flex items-center text-[10.5px] uppercase tracking-[0.16em] transition-colors ' +
-          (tab === t.id ? 'text-zinc-100' : 'text-zinc-500 hover:text-zinc-300'),
-        // currentColor underline → follows the (theme-adapted) active text colour.
-        style: tab === t.id ? { boxShadow: 'inset 0 -1px 0 currentColor' } : undefined,
-      }, t.label)),
-    ),
-    tab === 'settings'
-      ? settingsPanel
-      : !running
-        ? notRunning
-        : tab === 'files'
-          ? h('div', { className: 'flex-1 min-h-0', key: 'files-' + s.id }, h(ShareFilesModal, { api, sandbox: s, embedded: true }))
-          : tab === 'ports'
-            ? h('div', { className: 'flex-1 min-h-0', key: 'ports-' + s.id }, h(PortsModal, { api, sandbox: s, embedded: true, onChange: () => {} }))
-            : tab === 'snapshots'
-              ? h('div', { className: 'flex-1 min-h-0', key: 'snaps-' + s.id }, h(SnapshotsModal, { api, sandbox: s, embedded: true }))
-              : h(TerminalPane, { sandbox: s, bare: true, key: 'term-' + s.id }),
+  const workspace = h('div', {
+    className: (mobile ? 'flex ' : 'hidden md:flex bg-zinc-950 ') + 'flex-1 min-h-0 min-w-0 flex-col',
+  },
+    h(PaneTabs, { tabs: TABS, active: tab, onSelect: setTab }),
+    tab === 'overview'
+      ? details
+      : tab === 'settings'
+        ? settingsPanel
+        : !running
+          ? notRunning
+          : tab === 'files'
+            ? h('div', { className: 'flex-1 min-h-0', key: 'files-' + s.id }, h(ShareFilesModal, { api, sandbox: s, embedded: true }))
+            : tab === 'ports'
+              ? h('div', { className: 'flex-1 min-h-0', key: 'ports-' + s.id }, h(PortsModal, { api, sandbox: s, embedded: true, onChange: () => {} }))
+              : tab === 'snapshots'
+                ? h('div', { className: 'flex-1 min-h-0', key: 'snaps-' + s.id }, h(SnapshotsModal, { api, sandbox: s, embedded: true }))
+                : h(TerminalPane, { sandbox: s, bare: true, key: 'term-' + s.id }),
   );
 
+  // Desktop = details column + workspace side by side. Mobile = workspace only,
+  // with the details column living inside it as the Overview tab.
   return h(Drawer, { title: 'Sandbox details', onClose, width: 'min(1180px, 94vw)', flush: true },
-    details, terminal);
+    mobile ? workspace : h(React.Fragment, null, details, workspace));
 }
 
 // Snapshots modal — list snapshots for a sandbox + take new + delete + restore.
@@ -3314,6 +3328,10 @@ function TemplateDetail({ api, template: initial, onClose, onEdit, onDelete, can
   const preRef  = React.useRef(null);
   const stick   = React.useRef(true);                // auto-scroll while pinned to bottom
   const building = t.state === 'building';
+  // Mobile collapses the two panes into one tabbed column — a failed build's
+  // log is the whole reason this panel exists, so it can't be desktop-only.
+  const mobile  = useIsMobile();
+  const [mtab, setMtab] = useState('details');
 
   const cleanLog = (r) => (r?.buildLogs ?? r?.build_logs ?? '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').replace(/\r/g, '');
 
@@ -3413,7 +3431,11 @@ function TemplateDetail({ api, template: initial, onClose, onEdit, onDelete, can
   const editable = mutable && t.state !== 'deprecated' && t.state !== 'building';
   const deletable = mutable && t.state !== 'deprecated';
 
-  const details = h('div', { className: 'w-full md:w-[400px] md:shrink-0 overflow-y-auto md:border-r border-zinc-900 p-5' },
+  const details = h('div', {
+    className: mobile
+      ? 'flex-1 min-h-0 overflow-y-auto p-5'
+      : 'w-full md:w-[400px] md:shrink-0 overflow-y-auto md:border-r border-zinc-900 p-5',
+  },
     h('div', { className: 'min-w-0' },
       h('div', { className: 'text-zinc-100 text-[15px] font-medium break-all' }, t.name),
       h('div', { className: 'flex items-center text-zinc-600 text-[11px] font-mono mt-0.5' },
@@ -3499,10 +3521,22 @@ function TemplateDetail({ api, template: initial, onClose, onEdit, onDelete, can
         : h('div', { className: 'flex-1 flex flex-col items-center justify-center text-center gap-1.5 px-6' },
             h('div', { className: 'text-zinc-400 text-[13px]' }, t.state === 'failed' ? (phase === 'cancelled' ? 'Build cancelled.' : 'No build log was captured for this failure.') : 'No build log for this template.'),
             h('div', { className: 'text-zinc-600 text-[12px]' }, t.state === 'failed' ? (phase === 'cancelled' ? 'You stopped this build; the template is deletable.' : 'The build failed before producing output.') : 'It built successfully with no captured output.'));
-  const buildPane = h('div', { className: 'hidden md:flex flex-1 min-w-0 flex-col bg-zinc-950' }, header, stream);
+  const buildPane = h('div', {
+    className: (mobile ? 'flex ' : 'hidden md:flex ') + 'flex-1 min-w-0 min-h-0 flex-col bg-zinc-950',
+  }, header, stream);
 
+  // Mobile: one column behind a Details / Build log tab strip. Desktop: the
+  // usual side-by-side split.
   return h(Drawer, { title: 'Template', onClose, width: 'min(1080px, 94vw)', flush: true },
-    details, buildPane);
+    mobile
+      ? h('div', { className: 'flex flex-1 min-h-0 min-w-0 flex-col' },
+          h(PaneTabs, {
+            tabs: [{ id: 'details', label: 'Details' }, { id: 'log', label: 'Build log' }],
+            active: mtab, onSelect: setMtab,
+          }),
+          mtab === 'details' ? details : buildPane,
+        )
+      : h(React.Fragment, null, details, buildPane));
 }
 
 // Pull the most telling line out of a build log for a one-line headline:
@@ -3645,6 +3679,11 @@ function NewTemplateModal({ api, onClose, onCreated, appsEnabled }) {
   const [entrypoint, setEntrypoint] = useState('');
   const [readyCmd,   setReadyCmd]   = useState('');
   const [rtab,    setRtab]    = useState('env');         // right-pane tab: env | setup | advanced
+  // Mobile has no right pane — the same tabs run the single column, with the
+  // core config as 'basics'. Without this, env/setup/advanced were unreachable
+  // on a phone and a template could only ever be built bare.
+  const mobile = useIsMobile();
+  const [mtab, setMtab] = useState('basics');
   const [busy,    setBusy]    = useState(false);
   const [err,     setErr]     = useState('');
   const [fieldErr, setFieldErr] = useState({});       // { fieldKey: message } from zod issues
@@ -3711,6 +3750,10 @@ function NewTemplateModal({ api, onClose, onCreated, appsEnabled }) {
   // advanced; git builds have none of those (the repo's Dockerfile defines them),
   // so the right pane shows repository access instead.
   const imageTabs = [['env', 'Env variables'], ['setup', 'Setup commands'], ['advanced', 'Advanced']];
+  // Mobile: one strip drives the whole form — Basics + those same tabs.
+  const mobileTabs = [{ id: 'basics', label: 'Basics' }].concat(
+    gitMode ? [{ id: 'git', label: 'Repository' }] : imageTabs.map(([id, label]) => ({ id, label })));
+  const pickMobileTab = (id) => { setMtab(id); if (id !== 'basics' && id !== 'git') setRtab(id); };
 
   return h(Drawer, {
     title: 'New template',
@@ -3723,9 +3766,12 @@ function NewTemplateModal({ api, onClose, onCreated, appsEnabled }) {
       h('button', { type: 'submit', form: 'new-tpl-form', disabled: busy || !name || (gitMode ? !repo : !image), className: 'btn-primary' }, busy ? 'queueing…' : 'Build template'),
     ),
   },
-    h('form', { id: 'new-tpl-form', onSubmit: submit, className: 'flex flex-col md:flex-row w-full min-h-0 md:h-full' },
+    h('form', { id: 'new-tpl-form', onSubmit: submit, className: 'flex flex-col md:flex-row w-full min-h-0 md:h-full' + (mobile ? ' flex-1' : '') },
+      // Mobile tab strip. Panes are mounted/unmounted rather than display:none'd:
+      // a hidden `required` input makes Chrome silently refuse the submit.
+      mobile && h(PaneTabs, { tabs: mobileTabs, active: mtab, onSelect: pickMobileTab }),
       // ── LEFT pane: core config (source · name · image/repo · resources) ──
-      h('div', { className: 'w-full md:w-[400px] md:shrink-0 md:border-r border-zinc-900 overflow-y-auto p-5 space-y-5' },
+      (!mobile || mtab === 'basics') && h('div', { className: (mobile ? 'flex-1 min-h-0' : 'w-full md:w-[400px] md:shrink-0 md:border-r border-zinc-900') + ' overflow-y-auto p-5 space-y-5' },
         err && h('div', { className: 'text-[12px] text-red-400 frame border-red-900/60 bg-red-950/20 px-3 py-2' }, err),
 
         // source — docker image vs git repo. Git builds are the apps build
@@ -3735,7 +3781,7 @@ function NewTemplateModal({ api, onClose, onCreated, appsEnabled }) {
           h('div', { className: 'label mb-2' }, 'build from'),
           h('div', { className: 'flex' },
             [['image', 'Docker image'], ['git', 'Git repo']].map(([m, lbl], i) => h('button', {
-              key: m, type: 'button', onClick: () => { setSource(m); setErr(''); setFieldErr({}); if (m === 'git') setRtab('env'); },
+              key: m, type: 'button', onClick: () => { setSource(m); setErr(''); setFieldErr({}); setMtab('basics'); if (m === 'git') setRtab('env'); },
               'aria-pressed': source === m,
               className: 'flex-1 h-9 text-[11px] uppercase tracking-wider transition-colors border border-zinc-800 ' +
                 (i ? 'border-l-0 ' : '') +
@@ -3782,18 +3828,15 @@ function NewTemplateModal({ api, onClose, onCreated, appsEnabled }) {
         ),
       ),
 
-      // ── RIGHT pane: tabbed (image) or repository access (git). Hidden < md. ──
-      h('div', { className: 'hidden md:flex flex-1 min-w-0 flex-col' },
-        // tab bar — image mode only (git has no env/setup/advanced)
-        !gitMode && h('div', { className: 'h-9 flex items-stretch border-b border-zinc-900 shrink-0 px-1' },
-          imageTabs.map(([id, label]) => h('button', {
-            key: id, type: 'button', onClick: () => setRtab(id),
-            className: 'px-3 flex items-center text-[10.5px] uppercase tracking-[0.16em] transition-colors ' +
-              (rtab === id ? 'text-zinc-100' : 'text-zinc-500 hover:text-zinc-300'),
-            style: rtab === id ? { boxShadow: 'inset 0 -1px 0 currentColor' } : undefined,
-          }, label)),
-        ),
-        gitMode && h('div', { className: 'h-9 flex items-center border-b border-zinc-900 shrink-0 px-4 text-[10.5px] uppercase tracking-[0.16em] text-zinc-100' }, 'Repository access'),
+      // ── RIGHT pane: tabbed (image) or repository access (git). Below md it is
+      // not a column but the non-Basics tabs of the strip above. ──
+      (!mobile || mtab !== 'basics') && h('div', { className: (mobile ? 'flex ' : 'hidden md:flex ') + 'flex-1 min-w-0 min-h-0 flex-col' },
+        // tab bar — image mode only (git has no env/setup/advanced), desktop
+        // only (mobile's strip already carries these tabs)
+        !mobile && !gitMode && h(PaneTabs, {
+          tabs: imageTabs.map(([id, label]) => ({ id, label })), active: rtab, onSelect: setRtab,
+        }),
+        !mobile && gitMode && h('div', { className: 'h-9 flex items-center border-b border-zinc-900 shrink-0 px-4 text-[10.5px] uppercase tracking-[0.16em] text-zinc-100' }, 'Repository access'),
 
         // body
         h('div', { className: 'flex-1 overflow-y-auto p-5' },
