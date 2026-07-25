@@ -14,7 +14,7 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { wsBase, loadXterm, uploadPaste, exec, IMG_EXT, registerTerm, unregisterTerm } from './lib';
-import { getPrefs, usePrefs, XTERM_THEMES } from './prefs';
+import { getPrefs, usePrefs, XTERM_SCHEMES } from './prefs';
 
 // Each terminal tab owns a stable tmux session name (pt-<key>). On connect we
 // attach-or-create it, so the shell (and anything running in it, e.g. Claude Code)
@@ -131,7 +131,7 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
         // 1.0 = glyph cells tile with no vertical gap, so Claude Code's block-art logo
         // and box-drawing borders join cleanly (1.1 left seams between rows).
         lineHeight: 1.0,
-        theme: XTERM_THEMES[pr.theme], cursorBlink: true, scrollback: 10000, allowProposedApi: true,
+        theme: XTERM_SCHEMES[pr.termScheme], cursorBlink: true, scrollback: 10000, allowProposedApi: true,
       });
       const fit = new W.FitAddon.FitAddon();
       term.loadAddon(fit);
@@ -179,7 +179,7 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
   useEffect(() => {
     const t = termRef.current; if (!t) return;
     t.options.fontSize = prefs.fontSize;
-    t.options.theme = XTERM_THEMES[prefs.theme];
+    t.options.theme = XTERM_SCHEMES[prefs.termScheme];
     setTimeout(() => applySize(false), 20);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [prefs]);
@@ -227,7 +227,7 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
   }, [session]);
 
   return (
-    <div className="relative h-full w-full" style={{ backgroundColor: XTERM_THEMES[prefs.theme].background }} onPaste={onPaste}>
+    <div className="relative h-full w-full" style={{ backgroundColor: XTERM_SCHEMES[prefs.termScheme].background }} onPaste={onPaste}>
       <div ref={hostRef} className="h-full w-full px-2 pt-2" />
       {(status !== 'open' || note) && (
         <div className="pointer-events-none absolute right-2 top-2 z-10 flex items-center gap-1.5 border border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] px-2 py-1 text-[10px] uppercase tracking-wider text-[var(--tb-dim,#a1a1aa)]">

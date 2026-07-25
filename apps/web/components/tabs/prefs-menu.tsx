@@ -1,23 +1,26 @@
 'use client';
 
-// The ⋯ menu (top-left, where a back button would be). Workspace preferences —
-// terminal + UI theme (Platinum dark / Light) and terminal font size, persisted in
-// localStorage and applied to the WHOLE workspace. Opens from the left so it never
-// clips off-screen. A Dashboard link lives at the bottom.
+// The ⋯ menu (top-left, where a back button would be). Workspace preferences:
+// Appearance = the chrome theme (Platinum dark / Light). Terminal colors = the xterm
+// syntax palette (Dracula, Nord, …), shown with a swatch and applied live. Plus the
+// terminal font size and a Dashboard link. All persisted in localStorage. Opens from
+// the left so it never clips off-screen.
 
 import React from 'react';
-import { usePrefs, setPrefs, THEME_LABELS, THEMES, FONT_MIN, FONT_MAX } from './prefs';
+import {
+  usePrefs, setPrefs, THEME_LABELS, THEMES, SCHEMES, SCHEME_LABELS, XTERM_SCHEMES, FONT_MIN, FONT_MAX,
+} from './prefs';
 
 export function PrefsMenu({ onClose }: { onClose: () => void }) {
   const p = usePrefs();
   return (
     <>
       <div className="fixed inset-0 z-40" onClick={onClose} />
-      <div className="absolute left-1 top-9 z-50 w-56 border border-[var(--tb-border)] bg-[var(--tb-panel)] p-3 text-[12px] shadow-xl" style={{ color: 'var(--tb-fg)' }}>
+      <div className="absolute left-1 top-9 z-50 w-64 border border-[var(--tb-border)] bg-[var(--tb-panel)] p-3 text-[12px] shadow-xl" style={{ color: 'var(--tb-fg)' }}>
         <div className="mb-2 text-[10px] uppercase tracking-[0.16em] text-[var(--tb-mut)]">Preferences</div>
 
         <div className="mb-3">
-          <div className="mb-1.5 text-[var(--tb-dim)]">Theme</div>
+          <div className="mb-1.5 text-[var(--tb-dim)]">Appearance</div>
           <div className="grid grid-cols-2 gap-1">
             {THEMES.map((t) => (
               <button key={t} onClick={() => setPrefs({ theme: t })}
@@ -25,6 +28,27 @@ export function PrefsMenu({ onClose }: { onClose: () => void }) {
                 {THEME_LABELS[t]}
               </button>
             ))}
+          </div>
+        </div>
+
+        <div className="mb-3">
+          <div className="mb-1.5 text-[var(--tb-dim)]">Terminal colors</div>
+          <div className="tabs-scroll flex max-h-44 flex-col gap-0.5 overflow-y-auto pr-0.5">
+            {SCHEMES.map((s) => {
+              const c = XTERM_SCHEMES[s];
+              const on = p.termScheme === s;
+              return (
+                <button key={s} onClick={() => setPrefs({ termScheme: s })}
+                  className={'flex items-center gap-2 border px-1.5 py-1 text-left ' + (on ? 'border-[var(--tb-fg)]' : 'border-transparent hover:border-[var(--tb-border)]')}>
+                  <span className="flex h-4 w-9 shrink-0 items-center gap-[2px] px-[3px]" style={{ background: c.background, boxShadow: 'inset 0 0 0 1px rgba(128,128,128,0.3)' }}>
+                    {[c.red, c.green, c.yellow, c.blue, c.magenta].map((col: string, i: number) => (
+                      <span key={i} className="h-1.5 w-1.5 rounded-full" style={{ background: col }} />
+                    ))}
+                  </span>
+                  <span className={on ? 'text-[var(--tb-fg)]' : 'text-[var(--tb-dim)]'}>{SCHEME_LABELS[s]}</span>
+                </button>
+              );
+            })}
           </div>
         </div>
 
