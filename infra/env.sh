@@ -148,7 +148,12 @@ cmd_check() {
   # Decrypt checks: whichever key source answers (Armor, .env.keys, exported
   # secret) is fine — CI has none of them and still passes the file checks.
   for p in dev prod; do
-    local n; n="$(dx get -f "$(profile_file "$p")" --format json 2>/dev/null | grep -oE '"[A-Z_0-9]+":' | wc -l | tr -d ' ')"
+    # `|| true` is load-bearing: with `set -e -o pipefail`, a failed decrypt
+    # (no key, or no JS runtime to run dotenvx at all — the secret-scan job has
+    # neither) makes grep match nothing, the pipeline exit non-zero, and the
+    # assignment abort the script. That turned "cannot decrypt here, which is
+    # fine" into a RED required check on every PR.
+    local n; n="$(dx get -f "$(profile_file "$p")" --format json 2>/dev/null | grep -oE '"[A-Z_0-9]+":' | wc -l | tr -d ' ' || true)"
     if [ "${n:-0}" -gt 1 ]; then echo "ok   $p — $((n - 1)) keys decrypt"; else have_keys=0; fi
   done
   [ "$have_keys" = 1 ] || echo "note cannot decrypt here — no key vault session, key file or exported key (file checks passed)"
