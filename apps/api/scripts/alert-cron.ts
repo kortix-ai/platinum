@@ -344,8 +344,18 @@ async function main() {
     // cron would page a false db_unreachable CRITICAL every tick while the seven
     // real checks stayed blind. Invisible on dev/CI, which talk to Postgres
     // directly. It goes through `options` instead, which IS tracked.
+    // NO statement_timeout in the startup packet. The prod DB sits behind a
+    // PgBouncer TRANSACTION pooler which rejects it — verified live on prod
+    // 2026-07-25: `unsupported startup parameter in options: statement_timeout`
+    // on every connection, while the same URL connects fine without it. So this
+    // cron could NEVER query prod: every run alerted db_unreachable, and the
+    // dead webhook then destroyed even that. It is the same failure the CP's own
+    // db/client.ts documents from the 2026-06-18 bring-up incident, repeated
+    // here because the CI guard only scanned db/client.ts + db/migrate.ts.
+    // Per-query caps belong server-side (`ALTER ROLE … SET statement_timeout`);
+    // this script is read-only counting queries with a connect timeout anyway.
     sql = postgres(dbUrl, { max: 1, prepare: false, connect_timeout: 5, idle_timeout: 5,
-                            connection: { options: '-c statement_timeout=10000' } as any });
+                            connection: { application_name: 'platinum-alert-cron' } as any });
   } catch (e: any) {
     // postgres() was OUTSIDE the try before: a malformed DATABASE_URL threw
     // straight past every alerting path to the fatal handler below.

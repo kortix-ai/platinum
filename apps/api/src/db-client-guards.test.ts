@@ -18,6 +18,11 @@ import { join } from 'node:path';
 
 const SRC = readFileSync(join(import.meta.dir, 'db/client.ts'), 'utf8');
 const MIGRATE_SRC = readFileSync(join(import.meta.dir, 'db/migrate.ts'), 'utf8');
+// alert-cron builds its OWN client. It was outside this guard and shipped
+// `connection: { options: '-c statement_timeout=10000' }`, which the prod
+// transaction pooler rejects on EVERY connection — so the domain alerting could
+// never query prod at all. Any new pg client must be added here.
+const ALERT_CRON_SRC = readFileSync(join(import.meta.dir, '../scripts/alert-cron.ts'), 'utf8');
 
 // PgBouncer's hardcoded tracked startup parameters — the only ones safe to send
 // in the startup packet through a transaction pooler. `options` is included
@@ -30,7 +35,10 @@ const POOLER_SAFE = new Set([
   'timezone',
   'standard_conforming_strings',
   'extra_float_digits',
-  'options',
+  // NOT 'options': it is a passthrough, so `options: '-c statement_timeout=…'`
+  // sails past a key-name check and is then rejected by the pooler at connect
+  // time — exactly how alert-cron shipped broken. Proven on prod 2026-07-25:
+  // "unsupported startup parameter in options: statement_timeout".
 ]);
 
 // Pull the keys of EVERY `connection: { ... } as any` object literal passed to
@@ -134,4 +142,17 @@ test('db/client.ts exposes a fail-loud boot preflight', () => {
     'db/client.ts must export preflightDB() — the boot gate that crashes the CP loud when the DB is ' +
       'unreachable/misconfigured, instead of silently binding :3000 as a DB-less follower.',
   ).toBe(true);
+});
+
+
+// Every client, not just the two in db/. A guard that covers some of the
+// process's connections lets the rest drift back into the incident — which is
+// precisely what happened to alert-cron.
+test('alert-cron sends no pooler-hostile startup parameters', () => {
+  for (const k of connectionKeys(ALERT_CRON_SRC)) {
+    expect(POOLER_SAFE.has(k),
+      `alert-cron.ts sends startup parameter "${k}"; the prod transaction pooler rejects ` +
+      `anything outside PgBouncer's tracked set, so EVERY connection fails and the domain ` +
+      `alerting goes blind. Set per-query caps server-side instead.`).toBe(true);
+  }
 });
