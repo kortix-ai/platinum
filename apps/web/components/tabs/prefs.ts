@@ -11,9 +11,13 @@ import { useEffect, useState } from 'react';
 export type ThemeName = 'platinum' | 'light';
 export type SchemeName =
   | 'platinum' | 'dracula' | 'tokyonight' | 'nord' | 'gruvbox' | 'onedark' | 'solarized';
-export type Prefs = { fontSize: number; theme: ThemeName; termScheme: SchemeName; enhancedShell: boolean };
+export type Prefs = { fontSize: number; theme: ThemeName; termScheme: SchemeName };
 
-const DEFAULT: Prefs = { fontSize: 13, theme: 'platinum', termScheme: 'platinum', enhancedShell: true };
+// NOTE: no `enhancedShell` knob. It used to be a pref, its toggle was removed, and
+// getPrefs() merges STORED over DEFAULT — so anyone whose browser had stored
+// `false` was stuck with a plain bash forever, with no UI to undo it. The
+// enhanced shell is now unconditional.
+const DEFAULT: Prefs = { fontSize: 13, theme: 'platinum', termScheme: 'platinum' };
 const KEY = 'pt.tabs.prefs';
 export const FONT_MIN = 10, FONT_MAX = 20;
 

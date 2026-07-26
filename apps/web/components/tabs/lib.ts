@@ -80,7 +80,9 @@ const PT_BLERC = [
   // the sandbox IS the isolation → let Claude Code run --dangerously-skip-permissions as
   // root (it refuses otherwise "for security reasons"; IS_SANDBOX is the sanctioned opt-in).
   'export IS_SANDBOX=1',
-  'if [ -r "$_pt_dir/ble.sh/ble.sh" ]; then',
+  // guard on BLE_VERSION: ~/.bashrc (sourced above) may already have loaded ble.sh,
+  // and sourcing it twice in one shell is not safe.
+  'if [ -r "$_pt_dir/ble.sh/ble.sh" ] && [ -z "${BLE_VERSION-}" ]; then',
   '  source "$_pt_dir/ble.sh/ble.sh" --attach=none 2>/dev/null',
   '  if [[ ${BLE_VERSION-} ]]; then',
   '    { ble-face -s auto_complete fg=8',

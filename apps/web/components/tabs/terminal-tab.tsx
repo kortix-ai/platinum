@@ -311,12 +311,13 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       // enhanced shell: provision ble.sh (idempotent) BEFORE connecting so the launch
       // can use it. Best-effort — falls back to plain bash if not ready / unsupported.
       const boot = async () => {
-        if (getPrefs().enhancedShell) {
-          // silent when ble.sh is already there (cached/fast); only surface a note if we
-          // fall back to plain bash while it installs in the background.
-          try { enhancedRef.current = await ensureEnhancedShell(sandboxId); } catch { enhancedRef.current = ''; }
-          if (!enhancedRef.current && !disposedRef.current) { setNote('setting up shell…'); setTimeout(() => setNote(null), 2500); }
-        }
+        // Unconditional: this used to be gated on a `enhancedShell` pref whose toggle
+        // was later removed, so a browser that had stored `false` could never get the
+        // enhanced shell back — it silently connected plain bash forever.
+        // silent when ble.sh is already there (cached/fast); only surface a note if we
+        // fall back to plain bash while it installs in the background.
+        try { enhancedRef.current = await ensureEnhancedShell(sandboxId); } catch { enhancedRef.current = ''; }
+        if (!enhancedRef.current && !disposedRef.current) { setNote('setting up shell…'); setTimeout(() => setNote(null), 2500); }
         if (!disposedRef.current) connect();
       };
       boot();
