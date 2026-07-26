@@ -1819,7 +1819,7 @@ const CapacityView = ({ token, overview }) => {
 // ── TOP ORGS — who's driving load right now ──────────────────────────────
 const TopOrgsView = ({ token }) => {
   const { data, err, loading } = useFetch('/internal/admin/top-orgs.json', token, 10000);
-  if (loading && !data) return html`<${SkelTable} heads=${['org', 'running', 'created·1h', 'created·24h', 'live RAM']} cols=${[{ w: 180, cls: 'font-mono' }, { w: 60, num: true }, { w: 70, num: true }, { w: 70, num: true }, { w: 100, num: true }]} n=${8} />`;
+  if (loading && !data) return html`<${SkelTable} heads=${['org', 'running', 'created·1h', 'created·24h', 'live RAM']} cols=${[{ w: 220 }, { w: 60, num: true }, { w: 70, num: true }, { w: 70, num: true }, { w: 100, num: true }]} n=${8} />`;
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
   if (!data?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">no orgs with activity yet</div>`;
   return html`
@@ -1830,7 +1830,10 @@ const TopOrgsView = ({ token }) => {
       </tr></thead>
       <tbody class="divide-y divide-zinc-900">${data.map(o => html`
         <tr key=${o.orgId}>
-          <td class="font-mono text-zinc-300">${o.orgId}</td>
+          <td class="text-zinc-300">
+            <div class="truncate max-w-[260px]">${o.orgName || o.orgSlug || html`<span class="text-zinc-600">(no name)</span>`}</div>
+            <div class="font-mono text-[10px] text-zinc-600 truncate max-w-[260px]" title=${o.orgId}>${o.orgId}</div>
+          </td>
           <td class="tabular-nums">${o.running}</td>
           <td class="tabular-nums">${o.created_1h ?? o.created1h ?? 0}</td>
           <td class="tabular-nums">${o.created_24h ?? o.created24h ?? 0}</td>
