@@ -206,11 +206,33 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
     // Scroll = Page Up/Down (the app's own scroll — never tmux copy-mode). Desktop wheel
     // and mobile swipe both send PgUp/PgDn; we own the gesture so the browser can't scroll
     // the page or pull-to-refresh.
+    // Desktop wheel needs one more thing than touch does. xterm's OWN alternate-scroll
+    // emulation (Terminal._bindMouse) turns a wheel event into ↑/↓ ARROW KEYS whenever the
+    // buffer has no scrollback — which is always true under tmux, because tmux lives on the
+    // alternate screen. Its listener sits on .xterm, a CHILD of this host, so a bubble-phase
+    // handler here ran second: the app got arrows first, then our PgUp/PgDn. Mobile never
+    // emits `wheel`, which is exactly why scrolling worked there and misbehaved on the web.
+    // So we take the gesture in the CAPTURE phase and stop it before xterm can see it.
+    const PAGE_PX = 100, MAX_PAGES = 3;
     let wheelAcc = 0;
     const onWheel = (e: WheelEvent) => {
-      e.preventDefault();
-      wheelAcc += e.deltaY;
-      while (Math.abs(wheelAcc) >= 50) { send(wheelAcc < 0 ? PGUP : PGDN); wheelAcc += wheelAcc < 0 ? 50 : -50; }
+      // No tmux (plain shell on the normal buffer): xterm's own scrollback IS the right
+      // behaviour, so leave the event alone and let it through.
+      if (termRef.current?.buffer?.active?.type !== 'alternate') return;
+      e.preventDefault(); e.stopPropagation();
+      // deltaMode: 0 = pixels (trackpads), 1 = LINES (a real mouse wheel reports ~3 per
+      // notch), 2 = pages. Unnormalised, a mouse needed ~17 notches to move one page.
+      const px = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaMode === 2 ? e.deltaY * PAGE_PX : e.deltaY;
+      wheelAcc += px;
+      let pages = 0;
+      while (Math.abs(wheelAcc) >= PAGE_PX && pages < MAX_PAGES) {
+        send(wheelAcc < 0 ? PGUP : PGDN);
+        wheelAcc += wheelAcc < 0 ? PAGE_PX : -PAGE_PX;
+        pages++;
+      }
+      // Trackpad inertia can deliver a huge delta in one event; drop the remainder rather
+      // than queueing a burst of pages the user never asked for.
+      if (pages === MAX_PAGES) wheelAcc = 0;
     };
     let touchY = 0;
     const onTouchStart = (e: TouchEvent) => { if (e.touches.length === 1) touchY = e.touches[0].clientY; };
@@ -270,7 +292,8 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       pasteEl.addEventListener('dragover', onDragOver, true);
       pasteEl.addEventListener('touchstart', onTouchStart, { passive: true });
       pasteEl.addEventListener('touchmove', onTouchMove, { passive: false });
-      pasteEl.addEventListener('wheel', onWheel, { passive: false });
+      // capture:true — must beat xterm's own wheel listener on .xterm (see onWheel).
+      pasteEl.addEventListener('wheel', onWheel, { passive: false, capture: true });
       // Returning to the tab clears any leaked mouse/focus tracking so the screen isn't
       // spewing reports.
       window.addEventListener('focus', onFocusReset);
@@ -299,7 +322,7 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       try { pasteEl?.removeEventListener('dragover', onDragOver, true); } catch {}
       try { pasteEl?.removeEventListener('touchstart', onTouchStart); } catch {}
       try { pasteEl?.removeEventListener('touchmove', onTouchMove); } catch {}
-      try { pasteEl?.removeEventListener('wheel', onWheel); } catch {}
+      try { pasteEl?.removeEventListener('wheel', onWheel, true); } catch {}
       try { window.removeEventListener('focus', onFocusReset); } catch {}
       try { wsRef.current?.close(); } catch {}
       try { termRef.current?.dispose(); } catch {}
