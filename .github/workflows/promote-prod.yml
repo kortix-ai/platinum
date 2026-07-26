@@ -31,6 +31,7 @@ jobs:
   promote:
     runs-on: ubuntu-latest
     environment: Production
+    timeout-minutes: 40
     steps:
       - name: Require the prod workflow ref
         run: |
@@ -63,17 +64,45 @@ jobs:
           fi
           git merge --ff-only "$TARGET"
           git push origin HEAD:prod
-      - name: Deploy prod
+      - name: Deploy and verify prod
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           # A GITHUB_TOKEN push does NOT trigger deploy-cp's push event
           # (anti-recursion), so dispatch it explicitly on the prod ref —
           # workflow_dispatch DOES fire with GITHUB_TOKEN. deploy-cp resolves
           # ref=prod → the Production GitHub Environment and rolls those nodes.
+          target="$(git rev-parse HEAD)"
+          dispatched_at="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
           gh workflow run deploy-cp.yml --ref prod
+
+          # Tie the promotion result to the exact downstream deploy. A green
+          # promotion therefore proves tests, migrations, blue-green rollout,
+          # per-node version checks, public TLS, and authenticated smoke.
+          run_id=""
+          for attempt in $(seq 1 30); do
+            run_id="$(
+              gh run list \
+                --workflow deploy-cp.yml \
+                --branch prod \
+                --event workflow_dispatch \
+                --limit 20 \
+                --json databaseId,headSha,createdAt \
+                --jq "[.[] | select(.headSha == \"$target\" and .createdAt >= \"$dispatched_at\")][0].databaseId // empty"
+            )"
+            [ -n "$run_id" ] && break
+            sleep 2
+          done
+          [ -n "$run_id" ] || {
+            echo "::error::could not find the production deploy run for ${target:0:12}"
+            exit 1
+          }
+
+          gh run watch "$run_id" --exit-status
+          deploy_url="$(gh run view "$run_id" --json url --jq .url)"
           {
-            echo "### Promoted to prod"
-            echo "- prod now at \`$(git rev-parse --short HEAD)\`"
-            echo "- dispatched \`deploy-cp.yml\` on \`prod\` → rolls Production.CP_HOSTS."
+            echo "### Promoted and verified production"
+            echo "- prod: \`${target:0:12}\`"
+            echo "- deploy: $deploy_url"
           } >> "$GITHUB_STEP_SUMMARY"

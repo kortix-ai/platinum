@@ -22,6 +22,7 @@ permissions:
 jobs:
   promote:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,10 +44,42 @@ jobs:
           }
           git merge --ff-only "$target"
           git push origin HEAD:staging
-      - name: Deploy staging
+      - name: Deploy and verify staging
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           # GITHUB_TOKEN pushes do not recursively trigger push workflows.
+          target="$(git rev-parse HEAD)"
+          dispatched_at="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
           gh workflow run deploy-cp.yml --ref staging
-          echo "### Promoted staging to \`$(git rev-parse --short HEAD)\`" >> "$GITHUB_STEP_SUMMARY"
+
+          # Find the exact workflow_dispatch run for the SHA we just promoted.
+          # Waiting here makes this promotion red when tests, migrations, the
+          # blue-green swap, version proof, or authenticated smoke is red.
+          run_id=""
+          for attempt in $(seq 1 30); do
+            run_id="$(
+              gh run list \
+                --workflow deploy-cp.yml \
+                --branch staging \
+                --event workflow_dispatch \
+                --limit 20 \
+                --json databaseId,headSha,createdAt \
+                --jq "[.[] | select(.headSha == \"$target\" and .createdAt >= \"$dispatched_at\")][0].databaseId // empty"
+            )"
+            [ -n "$run_id" ] && break
+            sleep 2
+          done
+          [ -n "$run_id" ] || {
+            echo "::error::could not find the staging deploy run for ${target:0:12}"
+            exit 1
+          }
+
+          gh run watch "$run_id" --exit-status
+          deploy_url="$(gh run view "$run_id" --json url --jq .url)"
+          {
+            echo "### Promoted and verified staging"
+            echo "- staging: \`${target:0:12}\`"
+            echo "- deploy: $deploy_url"
+          } >> "$GITHUB_STEP_SUMMARY"
