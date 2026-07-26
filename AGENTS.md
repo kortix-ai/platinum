@@ -1,0 +1,97 @@
+# Platinum agent operating contract
+
+These instructions apply to the entire repository. A more specific `AGENTS.md`
+may add rules for its subtree.
+
+## Read before changing environments or releases
+
+- Read [`docs/development-release-runbook.md`](docs/development-release-runbook.md).
+- Read [`docs/env-management.md`](docs/env-management.md) before touching env
+  profiles, dotenvx keys, GitHub secrets, or `/etc/platinum.env`.
+- Read [`docs/prod-rollout-scaleway.md`](docs/prod-rollout-scaleway.md) before
+  replacing or expanding production infrastructure.
+
+## Canonical release flow
+
+Platinum has three ordered release lines:
+
+```text
+feature branch -> pull request -> main -> staging -> prod
+                                   dev      staging    production
+```
+
+- `main` is the development integration branch. A push deploys Development.
+- Promote `main` to `staging` with `promote-staging.yml`.
+- Promote `staging` to `prod` with `promote-prod.yml`, dispatched from `prod`.
+- Never merge arbitrary commits directly into `staging` or `prod`.
+- Promotions are fast-forward only. Do not force-push or rewrite release lines.
+- Roll back with a new revert on `main`, then promote that revert through both
+  downstream lanes.
+- A green promotion means its exact downstream deployment passed. Do not claim
+  an environment is live from branch state alone.
+
+| Lane | Branch | GitHub Environment | API | Web | dotenvx profile |
+| --- | --- | --- | --- | --- | --- |
+| Development | `main` | `Development` | `https://api-dev.platinum.dev` | `https://dev.platinum.dev` | `apps/api/.env.dev` |
+| Staging | `staging` | `Staging` | `https://api-staging.platinum.dev` | `https://staging.platinum.dev` | `apps/api/.env.staging` |
+| Production | `prod` | `Production` | `https://api.platinum.dev` | `https://platinum.dev` | `apps/api/.env.prod` |
+
+## Secrets and local development
+
+- The named profiles above contain committed ciphertext. Plaintext never belongs
+  in git.
+- Local plaintext belongs only in ignored `apps/api/.env.local`.
+- Never create a committed root `.env` or `apps/api/.env`.
+- Never print, log, commit, paste into a PR, or place a secret in a command
+  argument. Use stdin, an environment-scoped GitHub secret, Dotenv Armor, or the
+  macOS Keychain as appropriate.
+- Do not copy Production values into Development or Staging.
+- Treat `bun run dev:prod-env` as production access. Keep it read-only unless the
+  user explicitly authorizes a production mutation.
+- Install the repository secret gate in each clone:
+  `bash infra/install-git-hooks.sh`.
+- Before development, run `bun install` and `bun run env:check` in `apps/api`.
+  Use `bun run env:pull dev` to materialize the local development profile.
+- A leaked value must be rotated at its provider. History cleanup is not a
+  substitute for rotation.
+
+## Deployment truth
+
+`.github/workflows/deploy-cp.yml` is the control-plane deployment source of
+truth. It maps the branch to exactly one GitHub Environment, runs the blocking
+test suite, renders the matching encrypted profile, applies migrations, performs
+a blue-green rollout, proves the exact SHA on every node, and runs public plus
+authenticated smoke checks.
+
+The GitHub Environment owns its lane-specific:
+
+- `CP_HOSTS` and `CP_KNOWN_HOSTS` variables;
+- `DOTENV_PRIVATE_KEY` and `PT_SMOKE_TOKEN` secrets;
+- optional environment-specific `CP_DEPLOY_SSH_KEY` override.
+
+Do not hardcode control-plane hosts or private keys in workflows. Inspect the
+GitHub Environment when infrastructure changes.
+
+The web deployment is branch-bound in Vercel:
+
+- `main` -> `dev.platinum.dev`
+- `staging` -> `staging.platinum.dev`
+- `prod` -> `platinum.dev`
+
+Cloudflare owns API and sandbox DNS. The current staging wildcard is
+`*.sbx-staging.platinum.dev`. Keep sandbox wildcards DNS-only because Caddy on
+the sandbox host terminates their TLS.
+
+## Definition of done
+
+For a release or infrastructure change, report these states separately:
+
+1. commit or PR state;
+2. branch promotion state;
+3. deployment workflow result for the exact SHA;
+4. live public API health, manifest, auth-gate, and authenticated smoke;
+5. web deployment readiness when the web app changed;
+6. DNS and TLS proof when routing changed.
+
+Preserve unrelated local edits. Use a clean worktree from current `origin/main`
+for broad release, security, or infrastructure work.

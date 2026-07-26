@@ -147,9 +147,11 @@ bun run env:pull dev     # .env.local ← the dev profile
 bun run dev              # run the control plane locally
 ```
 
-Change a value with `bun run env:set <dev|prod> KEY value` and commit the
+Change a value with `bun run env:set <dev|staging|prod> KEY value` and commit the
 ciphertext — the deploy renders it onto `/etc/platinum.env`, so nobody edits env
 files over SSH. Full runbook: [docs/env-management.md](docs/env-management.md).
+The internal development and promotion flow lives in
+[docs/development-release-runbook.md](docs/development-release-runbook.md).
 
 ## Architecture
 

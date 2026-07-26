@@ -17,3 +17,4 @@ SCALEWAY-INTEGRATION.md
 stateful-fork-snapshots.md
 STYLE.md
 env-management.md
+development-release-runbook.md
