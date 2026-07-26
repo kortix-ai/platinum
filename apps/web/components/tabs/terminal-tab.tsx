@@ -143,9 +143,19 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
         // Claude Code) AND makes tmux emit its alt-screen enter (our reveal signal).
         // window-size manual + resize-window pin the window to OUR grid so live
         // resize-window (below) sticks.
+        //
+        // `set -w`, NOT `set -g`, and that one character is load-bearing: with
+        // window-size manual set GLOBALLY, tmux 3.3a SEGFAULTS the whole server
+        // the moment a second session is created — i.e. every time you opened a
+        // second tab, taking every other tab down with it ("[server exited
+        // unexpectedly]"). Reproduced deterministically on the box: three plain
+        // sessions are fine, `set -g status off` is fine, and `set -g
+        // window-size manual` + a second new-session crashes every time.
+        // Window-scoped gives identical sizing behaviour (verified: resize-window
+        // still applies, 3 concurrent sessions, no crash).
         `export TERM=xterm-256color; stty cols ${cols} rows ${rows} 2>/dev/null; ` +
         `if command -v tmux >/dev/null 2>&1; then ` +
-        `exec tmux new-session -A -s ${s}${shell} \\; set -g status off \\; set -g window-size manual \\; resize-window -x ${cols} -y ${rows}; ` +
+        `exec tmux new-session -A -s ${s}${shell} \\; set -g status off \\; set -w window-size manual \\; resize-window -x ${cols} -y ${rows}; ` +
         `fi\n`
       );
       // Force the window to our grid once tmux is up (the in-chain resize doesn't always
