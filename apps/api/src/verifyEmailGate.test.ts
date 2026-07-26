@@ -1,0 +1,205 @@
+// Throttle for POST /api/auth/send-verification-email.
+//
+// The endpoint sends mail to an address the caller names and better-auth serves
+// it without a session, so the two things this file has to prove are that the
+// limit actually bites per-mailbox (not just per-IP, or one attacker bombs one
+// inbox from a botnet) and that it cannot touch anything else on the way.
+//
+// rateCheck's buckets are a module-global Map shared by every test in this
+// process, so each case uses its own address / IP and its own explicit `now`.
+// That is also why the gate takes `now`: same convention as preAuthGate.
+
+import { test, expect, describe } from 'bun:test';
+
+// dashboardOrigins.ts reads PT_DASHBOARD_ORIGINS into a module-level const at
+// import time, so the 429's CORS headers can only be exercised if this is set
+// BEFORE the import chain runs. Hence the dynamic import.
+process.env.PT_DASHBOARD_ORIGINS = 'https://platinum.dev';
+const { verifyEmailSendGate, verifySendTargetEmail, PER_EMAIL, PER_IP, VERIFY_SEND_PATH, MAX_PEEK_BYTES } =
+  await import('./verifyEmailGate');
+
+const T0 = 1_800_000_000_000;
+
+// Distinct IP per case unless a test is specifically about the IP bucket, so
+// the per-address assertions are never the per-IP limit in disguise.
+function post(email: string | undefined, opts: { ip?: string; path?: string; body?: string; ct?: string | null; origin?: string } = {}) {
+  const headers = new Headers();
+  if (opts.ct !== null) headers.set('content-type', opts.ct ?? 'application/json');
+  headers.set('x-pt-peer-ip', opts.ip ?? `203.0.113.${Math.floor(Math.random() * 250) + 1}`);
+  if (opts.origin) headers.set('origin', opts.origin);
+  const body = opts.body !== undefined ? opts.body : JSON.stringify({ email, callbackURL: '/dashboard?verified=1' });
+  return new Request(`https://api.platinum.dev${opts.path ?? VERIFY_SEND_PATH}`, { method: 'POST', headers, body });
+}
+const call = (req: Request, now = T0, isPreview = false) =>
+  verifyEmailSendGate(req, req.method, new URL(req.url), isPreview, now);
+
+describe('per-address bucket', () => {
+  test(`trips after ${PER_EMAIL.burst} sends for one email`, async () => {
+    const email = 'burst@example.com';
+    const ip = '198.51.100.10';
+    for (let i = 0; i < PER_EMAIL.burst; i++) {
+      expect(await call(post(email, { ip }), T0 + i)).toBeNull();
+    }
+    const res = await call(post(email, { ip }), T0 + PER_EMAIL.burst);
+    expect(res?.status).toBe(429);
+  });
+
+  test('a different email is unaffected by the tripped one', async () => {
+    const ip = '198.51.100.11';
+    for (let i = 0; i <= PER_EMAIL.burst; i++) await call(post('victim@example.com', { ip }), T0 + i);
+    // Same IP, fresh mailbox: the address bucket must not be the reason this
+    // one is refused. (The IP bucket is looser than the email bucket, so it
+    // still has tokens here.)
+    expect(await call(post('bystander@example.com', { ip }), T0 + 50)).toBeNull();
+  });
+
+  test('one mailbox cannot be bombed from many IPs', async () => {
+    // The whole point of keying on the address. Every request below comes from
+    // a brand-new IP, which always has a full bucket.
+    const email = 'target@example.com';
+    for (let i = 0; i < PER_EMAIL.burst; i++) {
+      expect(await call(post(email, { ip: `192.0.2.${i + 1}` }), T0 + i)).toBeNull();
+    }
+    const res = await call(post(email, { ip: '192.0.2.200' }), T0 + PER_EMAIL.burst);
+    expect(res?.status).toBe(429);
+  });
+
+  test('the address is normalised, so case and padding are not a fresh bucket', async () => {
+    const ip = '198.51.100.12';
+    for (let i = 0; i < PER_EMAIL.burst; i++) await call(post('Norm@Example.com', { ip }), T0 + i);
+    const res = await call(post('  norm@example.COM  ', { ip }), T0 + PER_EMAIL.burst);
+    expect(res?.status).toBe(429);
+  });
+
+  test('tokens come back as time passes', async () => {
+    const email = 'refill@example.com';
+    const ip = '198.51.100.13';
+    for (let i = 0; i < PER_EMAIL.burst; i++) await call(post(email, { ip }), T0 + i);
+    expect((await call(post(email, { ip }), T0 + 1000))?.status).toBe(429);
+    // One token per 1/ratePerS seconds. Step past that and the next send goes.
+    const refillMs = (1 / PER_EMAIL.ratePerS) * 1000;
+    expect(await call(post(email, { ip }), T0 + refillMs + 1000)).toBeNull();
+  });
+});
+
+describe('per-IP bucket', () => {
+  test(`trips after ${PER_IP.burst} sends from one IP across different mailboxes`, async () => {
+    const ip = '198.51.100.20';
+    for (let i = 0; i < PER_IP.burst; i++) {
+      expect(await call(post(`spray${i}@example.com`, { ip }), T0 + i)).toBeNull();
+    }
+    const res = await call(post('spray-final@example.com', { ip }), T0 + PER_IP.burst);
+    expect(res?.status).toBe(429);
+  });
+
+  test('a different IP is unaffected', async () => {
+    const ip = '198.51.100.21';
+    for (let i = 0; i <= PER_IP.burst; i++) await call(post(`s${i}@example.com`, { ip }), T0 + i);
+    expect(await call(post('elsewhere@example.com', { ip: '198.51.100.22' }), T0 + 50)).toBeNull();
+  });
+});
+
+describe('the 429 itself', () => {
+  const trip = async (email: string, ip: string) => {
+    for (let i = 0; i < PER_EMAIL.burst; i++) await call(post(email, { ip }), T0 + i);
+    return (await call(post(email, { ip, origin: 'https://platinum.dev' }), T0 + PER_EMAIL.burst))!;
+  };
+
+  test('carries Retry-After, in seconds, matching the refill rate', async () => {
+    const res = await trip('retry@example.com', '198.51.100.30');
+    expect(res.status).toBe(429);
+    const ra = Number(res.headers.get('retry-after'));
+    expect(Number.isInteger(ra)).toBe(true);
+    expect(ra).toBeGreaterThan(0);
+    // An empty per-address bucket is one full refill interval away from a token.
+    expect(ra).toBeLessThanOrEqual(Math.ceil(1 / PER_EMAIL.ratePerS));
+  });
+
+  test('uses the API error envelope', async () => {
+    const res = await trip('envelope@example.com', '198.51.100.31');
+    expect(res.headers.get('content-type')).toContain('application/json');
+    const body = await res.json() as any;
+    expect(body.code).toBe('rate_limited');
+    expect(typeof body.error).toBe('string');
+  });
+
+  test('mirrors dashboard CORS, since it answers ahead of Hono', async () => {
+    // Without these the browser reports an opaque network error and the
+    // dashboard can never show the 429.
+    const res = await trip('cors@example.com', '198.51.100.32');
+    expect(res.headers.get('access-control-allow-origin')).toBe('https://platinum.dev');
+    expect(res.headers.get('access-control-allow-credentials')).toBe('true');
+    expect(res.headers.get('vary')).toBe('Origin');
+  });
+});
+
+describe('it cannot touch anything else', () => {
+  test('a different path is never gated, even hammered', async () => {
+    for (let i = 0; i < PER_IP.burst * 3; i++) {
+      const req = post('other@example.com', { ip: '198.51.100.40', path: '/api/auth/sign-in/email' });
+      expect(await call(req, T0 + i)).toBeNull();
+    }
+  });
+
+  test('a path that merely starts with the gated one is not gated', async () => {
+    for (let i = 0; i < PER_IP.burst * 2; i++) {
+      const req = post('pfx@example.com', { ip: '198.51.100.41', path: `${VERIFY_SEND_PATH}/extra` });
+      expect(await call(req, T0 + i)).toBeNull();
+    }
+  });
+
+  test('a non-POST method on the same path is not gated', async () => {
+    for (let i = 0; i < PER_IP.burst * 2; i++) {
+      const req = new Request(`https://api.platinum.dev${VERIFY_SEND_PATH}`, {
+        method: 'GET', headers: { 'x-pt-peer-ip': '198.51.100.42' },
+      });
+      expect(await verifyEmailSendGate(req, 'GET', new URL(req.url), false, T0 + i)).toBeNull();
+    }
+  });
+
+  test('preview-host traffic is carved out: that path belongs to the tenant', async () => {
+    for (let i = 0; i < PER_IP.burst * 2; i++) {
+      expect(await call(post('tenant@example.com', { ip: '198.51.100.43' }), T0 + i, true)).toBeNull();
+    }
+  });
+});
+
+describe('body handling', () => {
+  test('reading the email leaves the body intact for the downstream handler', async () => {
+    // The gate peeks at a clone. If it consumed the real body, better-auth
+    // would see an empty request and 400 a perfectly good call.
+    const req = post('intact@example.com', { ip: '198.51.100.50' });
+    await call(req);
+    expect(req.bodyUsed).toBe(false);
+    expect(await req.json()).toEqual({ email: 'intact@example.com', callbackURL: '/dashboard?verified=1' });
+  });
+
+  for (const [label, opts] of [
+    ['malformed JSON',      { body: '{not json' }],
+    ['empty body',          { body: '' }],
+    ['non-JSON content-type', { ct: 'text/plain' }],
+    ['no content-type',     { ct: null }],
+    ['JSON without an email field', { body: JSON.stringify({ callbackURL: '/x' }) }],
+    ['email of the wrong type', { body: JSON.stringify({ email: { a: 1 } }) }],
+    ['oversize body',       { body: JSON.stringify({ email: 'x@y.z', pad: 'p'.repeat(MAX_PEEK_BYTES * 2) }) }],
+  ] as const) {
+    test(`${label} degrades to IP-only limiting, never a rejection`, async () => {
+      const ip = `198.51.100.${60 + label.length % 30}`;
+      // No address means no address bucket: the first PER_IP.burst go through
+      // on the IP bucket alone, and none of them 400 or throw.
+      const req = post(undefined, { ip, ...opts } as any);
+      expect(await verifySendTargetEmail(req)).toBeNull();
+      expect(await call(req, T0)).toBeNull();
+      expect(req.bodyUsed).toBe(false);
+    });
+  }
+
+  test('an unparseable body still counts against the IP bucket', async () => {
+    const ip = '198.51.100.99';
+    for (let i = 0; i < PER_IP.burst; i++) {
+      expect(await call(post(undefined, { ip, body: '{not json' }), T0 + i)).toBeNull();
+    }
+    const res = await call(post(undefined, { ip, body: '{not json' }), T0 + PER_IP.burst);
+    expect(res?.status).toBe(429);
+  });
+});

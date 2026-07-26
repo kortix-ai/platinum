@@ -21,6 +21,8 @@ import { auditRaw } from '../audit';
 import { grantTrialCredits } from '../credits';
 import { clientIpFromHeaders } from '../rateLimit';
 import { maybeEvaluateOrg, grantEmailMilestone } from '../tierUpgrade';
+import { sendEmail, appBaseUrl } from '../email/client';
+import { renderVerifyEmail } from '../email/templates/verify';
 import {
   OAUTH_SUPPORTED_SCOPES,
   oauthIssuer,
@@ -55,6 +57,15 @@ const TRUSTED_ORIGINS = [
   'http://localhost:5173',
   ...(process.env.PT_AUTH_TRUSTED_ORIGINS?.split(',').map(s => s.trim()).filter(Boolean) ?? []),
 ];
+
+// Verification-link lifetime. Better Auth defaults to 1h, which is short for a
+// link a person clicks out of their inbox the next morning. The token is a
+// stateless HS256 JWT with no DB row behind it (createEmailVerificationToken in
+// node_modules/better-auth/dist/api/routes/email-verification.mjs), so this
+// expiry is the only thing that ever retires it. Replay is harmless: the route
+// short-circuits on an already-verified user before afterEmailVerification
+// runs, so the milestone credit cannot fire twice off one link.
+const EMAIL_VERIFY_TTL_SECONDS = 60 * 60 * 24;   // 24h
 
 // Resolve the signing-out user from the session cookie. The /sign-out endpoint
 // runs no session middleware, so the after-hook has no ctx.context.session; the
@@ -127,6 +138,38 @@ async function softDeleteOrganization(
       deleted_by = EXCLUDED.deleted_by,
       reason     = EXCLUDED.reason
   `);
+}
+
+// Point the verification round trip back at the DASHBOARD, not at this API.
+//
+// Better Auth hands sendVerificationEmail a fully built link,
+//   `${ctx.context.baseURL}/verify-email?token=…&callbackURL=<uri-encoded>`
+// where baseURL already carries the /api/auth base path, so the emailed link is
+// e.g. https://api.platinum.dev/api/auth/verify-email?token=…&callbackURL=… .
+// On the return leg GET /verify-email finishes with `ctx.redirect(callbackURL)`
+// and better-call's redirect is a literal `headers.set('location', url)`
+// (node_modules/better-call/dist/context.mjs). A RELATIVE callbackURL is
+// therefore resolved by the browser against the API origin: `/dashboard` lands
+// the user on api.platinum.dev/dashboard, where nothing is served. Rewriting it
+// to the app origin here is what makes a relative callbackURL usable at all.
+//
+// Absolute callbackURLs are left alone: Better Auth already checked them
+// against trustedOrigins on the way in, and re-homing them would break any
+// second app host we ever add.
+export function pinCallbackToAppOrigin(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    const cb = u.searchParams.get('callbackURL');
+    // Single-slash paths only. `//host` and `/\host` are protocol-relative and
+    // would re-aim the redirect at a foreign origin; Better Auth's own
+    // relative-path check already refuses them, and this never reconstructs an
+    // absolute URL out of one either.
+    if (!cb || !cb.startsWith('/') || cb.startsWith('//') || cb.startsWith('/\\')) return rawUrl;
+    u.searchParams.set('callbackURL', `${appBaseUrl()}${cb}`);
+    return u.toString();
+  } catch {
+    return rawUrl;   // link fixup must never be the reason a send fails
+  }
 }
 
 async function oauthOrganizationForSession(
@@ -205,13 +248,56 @@ export const auth = betterAuth({
     },
   },
 
-  // Tier-upgrade event hook: email verification is one of the ladder's rungs
-  // (billing.tier_ladder requires.emailVerified). afterEmailVerification fires
-  // once better-auth flips emailVerified=true (send-verification-email flow,
-  // requireEmailVerification is false above so this is opt-in today). Nudge
-  // every org this user OWNS — maybeEvaluateOrg is itself flag-gated and never
-  // throws; the SELECT is wrapped so a query hiccup can't break verification.
+  // Email verification. Opt-in, never a sign-in gate: a user asks for it from
+  // the dashboard, clicks the link, and better-auth flips emailVerified=true,
+  // which is one rung of the tier ladder (billing.tier_ladder
+  // requires.emailVerified) plus a one-time milestone credit.
   emailVerification: {
+    expiresIn: EMAIL_VERIFY_TTL_SECONDS,
+
+    // Deliberately false (also the library default, pinned here because the
+    // choice is load-bearing). True mints a full session for whoever opens the
+    // link, which turns this mail into a password-less sign-in for anyone who
+    // can read the mailbox. The user is already signed in when the dashboard
+    // asks for verification, so there is nothing to gain and a whole auth
+    // bypass to lose. requireEmailVerification stays false too: verification is
+    // a tier-ladder signal, never a sign-in gate.
+    autoSignInAfterVerification: false,
+
+    // Sender for POST /api/auth/send-verification-email. Without this key the
+    // endpoint 400s with VERIFICATION_EMAIL_NOT_ENABLED and nobody can ever
+    // verify. Registered unconditionally rather than behind emailEnabled():
+    // the auth instance is built once at import time, so gating on env here
+    // would make the endpoint's very existence depend on boot ordering. When
+    // Mailtrap is unconfigured sendEmail is already a logged no-op, and the
+    // dashboard learns not to promise delivery from emailEnabled() over
+    // GET /v1/auth/config.
+    sendVerificationEmail: async ({ user, url }) => {
+      try {
+        const { subject, html, text } = renderVerifyEmail({
+          verifyUrl: pinCallbackToAppOrigin(url),
+          recipientEmail: user.email,
+          expiresInHours: EMAIL_VERIFY_TTL_SECONDS / 3600,
+        });
+        const res = await sendEmail({ to: user.email, subject, html, text, category: 'email-verify' });
+        // sendEmail logs the unconfigured skip and any Mailtrap error itself.
+        // Only the case it cannot describe is logged here: a configured send
+        // that still came back not-sent.
+        if (!res.sent && !res.skipped) {
+          console.warn(`[bauth] verification email not sent to ${user.email}: ${res.error ?? res.status}`);
+        }
+      } catch (e: any) {
+        // sendVerificationEmailFn awaits this with no guard of its own
+        // (email-verification.mjs), so a throw here 500s the caller. Delivery
+        // is best-effort, exactly like the org-invite mail in invites.ts.
+        console.warn(`[bauth] verification email render/send failed for ${user.id}: ${e?.message ?? e}`);
+      }
+    },
+
+    // Tier-upgrade event hook. Fires once better-auth flips emailVerified=true.
+    // Nudge every org this user OWNS: maybeEvaluateOrg is itself flag-gated and
+    // never throws, and the SELECT is wrapped so a query hiccup cannot break
+    // the verification itself.
     afterEmailVerification: async (user) => {
       try {
         const rows = await db.execute(sql`

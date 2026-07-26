@@ -9,6 +9,7 @@ import { requiredScope, scopeAllows, terminalScopeAllowed } from './scopes';
 import { scopedSandboxIds, inScope, sandboxIdFromPath } from './sandboxScope';
 import { hostConfinementDenial } from './hostConfinement';
 import { preAuthGate, rateLimitCounters, rateAllow } from './rateLimit';
+import { verifyEmailSendGate } from './verifyEmailGate';
 import { AuthOverloadedError, authSemaphoreCounters, withAuthSlot } from './authSemaphore';
 import { isDashboardOrigin } from './dashboardOrigins';
 import { auth as betterAuth, reconcileAdminEmails } from './auth/index';
@@ -1699,13 +1700,19 @@ const server = Bun.serve({
     // of traffic ahead of Hono's onError, so a bug here would 429 or 500
     // everything, including host-agent traffic, which is the exact outage it
     // exists to prevent. Defaults to log-only mode (PT_PREAUTH_MODE).
+
+    // isPreviewHost is hoisted so the verification-email gate below reuses the
+    // SAME decision rather than re-deriving it from the matchers (the two must
+    // never disagree). It stays false if the block throws, which can only
+    // over-apply a single-path throttle to preview traffic, never under-apply.
+    let isPreviewHost = false;
     try {
       const incomingHost = req.headers.get('host') ?? '';
       // Preview / e2b service hosts carry TENANT APPLICATION traffic (a single
       // SPA page load is 100+ subresources) and never reach auth.ts. Computed
       // with the same matchers the routing below uses, so the gate and the
       // router can never disagree about what a preview host is.
-      const isPreviewHost = Boolean(
+      isPreviewHost = Boolean(
         (!!sandboxDomainConfigured() && matchProxyHost(incomingHost)) ||
         (e2bDomainConfigured() && cfgBool(K.COMPAT_E2B_ENABLED) &&
           (!!matchEnvdHost(incomingHost) || matchE2bApiHost(incomingHost) || !!matchE2bServiceHost(incomingHost))));
@@ -1713,6 +1720,20 @@ const server = Bun.serve({
       if (limited) return limited;
     } catch (e: any) {
       console.warn(`[preauth] gate error (fail-open): ${e?.message ?? e}`);
+    }
+
+    // Verification-email throttle. Sits HERE, next to the pre-auth gate, rather
+    // than in a Hono middleware on the /api/auth mount, for the same reason
+    // that gate does: this is the only choke point that also covers the
+    // pre-Hono short-circuits below, so there is no host or upgrade path that
+    // can route around it. Unlike preAuthGate it always enforces, and it reads
+    // the body (from a clone) to key on the target address, hence its own
+    // await and its own fail-open catch. See verifyEmailGate.ts.
+    try {
+      const denied = await verifyEmailSendGate(reqWithPeer, req.method, url, isPreviewHost);
+      if (denied) return denied;
+    } catch (e: any) {
+      console.warn(`[verifygate] gate error (fail-open): ${e?.message ?? e}`);
     }
 
     // e2b-compatibility host routing (flags.compat_e2b_enabled + PT_E2B_DOMAIN).

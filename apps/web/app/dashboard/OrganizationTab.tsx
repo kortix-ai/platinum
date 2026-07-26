@@ -11,6 +11,7 @@
 
 import React, { useCallback, useEffect, useState } from 'react';
 import { Avatar } from './Avatar';
+import { PlanPanel } from './PlanPanel';
 
 // ── shared shapes (mirror what page.tsx already provides) ──────────────────
 export type OrgApi = {
@@ -107,6 +108,10 @@ export type OrganizationTabProps = {
   authedAt?: number;
   onAuthedAtBump?: () => void;
   onRefreshMe?: () => void;
+  // A platform admin (me.role === 'admin') is billing-capable everywhere else in
+  // the dashboard, so they may read the plan even when their org role is member.
+  // Optional: the tab works unchanged when the caller does not pass it.
+  platformAdmin?: boolean;
   // Which slice to render. 'organization' (default) = active org + quota +
   // create/join. 'members' = the members roster + invites. Members got its own
   // sidebar tab; both views share this component's data-loading + handlers.
@@ -437,7 +442,7 @@ function ReceivedInvitesModal({ invites, busyId, onJoin, onDecline, onClose }: {
   );
 }
 
-export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtBump, onRefreshMe, view = 'organization' }: OrganizationTabProps) {
+export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtBump, onRefreshMe, platformAdmin, view = 'organization' }: OrganizationTabProps) {
   // Organization is now one consolidated page: org header + usage, members
   // roster + invites, and create/join — all shown together. The `view` prop is
   // vestigial (Members lost its own nav item); deep-links to #members render
@@ -455,6 +460,9 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
   const myRole = me?.orgRole ?? activeOrg?.role ?? 'member';
   const isOwner = myRole === 'owner';
   const isOwnerOrAdmin = myRole === 'owner' || myRole === 'admin';
+  // Who may read the plan. GET /v1/billing/tier is owner/admin on the server, and
+  // a platform admin passes that gate too. Members get no plan card at all.
+  const canViewPlan = isOwnerOrAdmin || !!platformAdmin;
   const myUserId = me?.user?.id;
   // NOTE: we deliberately do NOT gate invites on the "personal" flag. That flag
   // is a slug-shape heuristic (name-xxxxxx) that ALSO matches user-created orgs,
@@ -648,15 +656,21 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
           </div>
         </div>
 
-        {/* Quota — current usage vs this org's tier caps */}
+        {/* Quota — current usage vs this org's tier caps. This block owns USAGE
+            only. The tier itself (and its ceilings) belongs to the plan card
+            below, so the tier chip shows here only for people who don't get
+            that card: otherwise the same tier would be stated twice, three
+            lines apart. */}
         <div className="mt-4 pt-4 border-t border-zinc-900">
           <div className="flex items-center justify-between mb-2">
             <span className="text-[11px] uppercase tracking-wider text-zinc-500">Usage</span>
-            {quota?.tier
-              ? <Chip>{quota.tier} tier</Chip>
-              : quotaErr
-                ? <span className="text-[11px] text-red-400/80">couldn’t load usage</span>
-                : !quota && <span className="skeleton skel-line" style={{ width: '64px', height: '1.1rem', display: 'inline-block', verticalAlign: 'middle' }} />}
+            {quotaErr
+              ? <span className="text-[11px] text-red-400/80">couldn’t load usage</span>
+              : canViewPlan
+                ? null
+                : quota?.tier
+                  ? <Chip>{quota.tier} tier</Chip>
+                  : !quota && <span className="skeleton skel-line" style={{ width: '64px', height: '1.1rem', display: 'inline-block', verticalAlign: 'middle' }} />}
           </div>
           {/* The resource POOL is the only limit — every running sandbox draws from
               vCPU / Memory / Storage, so only these get a used/limit bar. Counts
@@ -675,7 +689,10 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
                 <span className="text-zinc-300">{quota.sandboxes.used}</span> sandboxes
                 {' · '}<span className="text-zinc-300">{quota.templates.used}/{quota.templates.cap}</span> templates
               </div>
-              {quota.perSandbox && (
+              {/* Per-sandbox ceilings are a PLAN fact, so the plan card states
+                  them for anyone who sees it. Members have no plan card, so
+                  they get the line here instead. */}
+              {quota.perSandbox && !canViewPlan && (
                 <div>up to {quota.perSandbox.maxCpu} vCPU · {Math.round(quota.perSandbox.maxRamMb / 1024)} GB · {quota.perSandbox.maxDiskGb} GB each</div>
               )}
             </div>
@@ -683,6 +700,12 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
         </div>
       </Card>
       )}
+
+      {/* Plan — the org's tier, its ceilings, and the ladder above it. Sits
+          directly under the active-org card because both describe the same
+          thing: what this organization IS. Renders nothing for members (the
+          endpoint is owner/admin only and is never called for them). */}
+      {showOrg && <PlanPanel api={api} canManage={canViewPlan} authedAt={authedAt} />}
 
       {/* Members roster + role management */}
       {showMembers && (

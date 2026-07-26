@@ -402,7 +402,12 @@ export interface TierStatus {
   managed: boolean;                 // false ⇒ manual/internal (no auto progression)
   currentTier: string;
   limits: { poolCpu: number; poolRamMb: number; poolDiskGb: number; maxCpu: number; maxRamMb: number; maxDiskGb: number; inflight: number; templates: number };
-  ladder?: Array<{ tier: string; rank: number; requires: Rung['requires']; met: boolean; current: boolean }>;
+  // Each rung carries its OWN resource bundle (same shape as the top-level `limits`
+  // above) so the dashboard can show what that rung unlocks without a second call.
+  // Resolved purely from limits.tiers[rung.tier] + global defaults (see
+  // limitsForTier) — NOT the calling org's own overrides, since this describes what
+  // the PLAN grants in general, not this org's effective limits.
+  ladder?: Array<{ tier: string; rank: number; requires: Rung['requires']; met: boolean; current: boolean; limits: TierStatus['limits'] }>;
   next?: { tier: string; missing: string[] } | null;
   signals?: { emailVerified: boolean; hasCard: boolean; cashPaidUsd: number; cashRolling30dUsd: number };
 }
@@ -427,6 +432,40 @@ function limitsOf(orgId: string): TierStatus['limits'] {
     maxCpu: spec.maxCpu, maxRamMb: spec.maxRamMb, maxDiskGb: spec.maxDiskGb,
     inflight: lim.inflight, templates: lim.templates,
   };
+}
+
+// The resource bundle a TIER NAME itself grants — limits.tiers[tier], falling back
+// field-by-field to the same global config defaults orgPoolLimits/orgSpecLimits/
+// orgLimits fall back to. Deliberately org-agnostic (no org override layer): this
+// answers "what does rung X unlock", not "what does org Y currently have".
+//
+// Per-field fallback MIRRORS those resolvers exactly:
+//   - POOL fields (poolCpu/poolRamMb/poolDiskGb): a finite value >= 0 on the tier
+//     bundle is authoritative — 0 means explicitly UNLIMITED, so it must survive
+//     and never be replaced by the default. Only an absent/NaN field falls through.
+//   - spec + count fields (maxCpu/maxRamMb/maxDiskGb/inflight/templates): only a
+//     finite value > 0 counts; 0/absent/NaN falls through to the default.
+// A tier with no entry in limits.tiers (or a malformed tiers map) degrades to the
+// all-default bundle — never thrown, never NaN, never omitted, so every ladder rung
+// always carries a `limits` object. Exported (pure, config-cache-only — no org, no
+// DB) so it's directly unit-testable without the DB-backed getTierStatus() path.
+export function limitsForTier(tier: string): TierStatus['limits'] {
+  const def = {
+    poolCpu: cfgNumber(K.ORG_MAX_TOTAL_CPU), poolRamMb: cfgNumber(K.ORG_MAX_TOTAL_RAM_MB), poolDiskGb: cfgNumber(K.ORG_MAX_TOTAL_DISK_GB),
+    maxCpu: cfgNumber(K.ORG_MAX_CPU), maxRamMb: cfgNumber(K.ORG_MAX_RAM_MB), maxDiskGb: cfgNumber(K.ORG_MAX_DISK_GB),
+    inflight: cfgNumber(K.ORG_MAX_INFLIGHT), templates: cfgNumber(K.ORG_MAX_TEMPLATES),
+  };
+  try {
+    const tiers = cfgJson<Record<string, any>>(K.TIERS) || {};
+    const base = (tier && tiers[tier] && typeof tiers[tier] === 'object') ? tiers[tier] : {};
+    const pool = (k: string, d: number): number => { const v = Number(base[k]); return (Number.isFinite(v) && v >= 0) ? v : d; };
+    const spec = (k: string, d: number): number => { const v = Number(base[k]); return (Number.isFinite(v) && v > 0) ? v : d; };
+    return {
+      poolCpu: pool('maxTotalCpu', def.poolCpu), poolRamMb: pool('maxTotalRamMb', def.poolRamMb), poolDiskGb: pool('maxTotalDiskGb', def.poolDiskGb),
+      maxCpu: spec('maxCpu', def.maxCpu), maxRamMb: spec('maxRamMb', def.maxRamMb), maxDiskGb: spec('maxDiskGb', def.maxDiskGb),
+      inflight: spec('inflight', def.inflight), templates: spec('templates', def.templates),
+    };
+  } catch { return def; }
 }
 
 function missingFor(r: Rung, sig: Signals): string[] {
@@ -467,6 +506,7 @@ export async function getTierStatus(orgId: string): Promise<TierStatus> {
   const rungs = ladder.map((r) => ({
     tier: r.tier, rank: r.rank, requires: r.requires,
     met: rungMet(r, sig), current: r.tier === current,
+    limits: limitsForTier(r.tier),
   }));
   const nextRung = ladder.filter((r) => r.rank > currentRank && !rungMet(r, sig)).sort((a, b) => a.rank - b.rank)[0]
     ?? ladder.filter((r) => r.rank > currentRank).sort((a, b) => a.rank - b.rank)[0] ?? null;

@@ -14,7 +14,7 @@
 //
 // Run: `bun test src/tierUpgrade.test.ts`
 
-import { test, expect, describe, mock, beforeAll } from 'bun:test';
+import { test, expect, describe, mock, beforeAll, afterAll } from 'bun:test';
 import type { Rung, Signals } from './tierUpgrade';
 
 // Mutable seed of app_config rows that loadConfig() will read. No Postgres.
@@ -24,7 +24,7 @@ mock.module('./db/client', () => {
   return { db: { select: () => chain, execute: async () => [] }, sql: (s: any) => s, url: '' };
 });
 
-const { pickTier, readLadder } = await import('./tierUpgrade');
+const { pickTier, readLadder, limitsForTier, getTierStatus } = await import('./tierUpgrade');
 const { loadConfig, K } = await import('./config');
 
 // Reseed the config cache from cfgRows for the current case.
@@ -34,6 +34,11 @@ async function seed(rows: Array<{ key: string; value: unknown }>) {
 }
 
 beforeAll(async () => { await seed([]); });
+// CRITICAL: reset the SHARED config cache back to defaults after this file — bun runs
+// the whole unit suite in ONE process, and limits.tiers/limits.org_overrides/
+// flags.tier_auto_upgrade are read by config.ts's other resolvers too (see
+// orgSpecLimits.caps.test.ts's identical note).
+afterAll(async () => { await seed([]); });
 
 // ── signals helper ──────────────────────────────────────────────────────────
 
@@ -223,5 +228,111 @@ describe('readLadder', () => {
     // itself misbehaves, not just when it returns a normal rejection.
     await seed([{ key: K.TIER_LADDER, value: [{ tier: 'x', get rank() { throw new Error('boom'); } }] }]);
     expect(readLadder().map((r) => r.tier)).toEqual(['free', 't1', 't2', 't3', 't4']);
+  });
+});
+
+// ── limitsForTier: the resource bundle a RUNG advertises (new, additive) ────
+// Reads limits.tiers[tier] with the SAME per-field fallback as orgPoolLimits /
+// orgSpecLimits / orgLimits (see orgSpecLimits.caps.test.ts for the resolver-side
+// numbers this mirrors), but deliberately WITHOUT an org-override layer — it
+// describes what the PLAN grants, not a specific org's effective limits. Global
+// REGISTRY defaults exercised here: maxCpu=2, maxRamMb=2048, maxDiskGb=10,
+// maxTotalCpu=32, maxTotalRamMb=65536, maxTotalDiskGb=320, inflight=10, templates=10.
+
+describe('limitsForTier', () => {
+  test('a tier absent from limits.tiers → the all-default bundle (never thrown, never NaN, never omitted)', async () => {
+    await seed([]);
+    expect(limitsForTier('nonexistent-tier')).toEqual({
+      poolCpu: 32, poolRamMb: 65536, poolDiskGb: 320,
+      maxCpu: 2, maxRamMb: 2048, maxDiskGb: 10,
+      inflight: 10, templates: 10,
+    });
+  });
+
+  test('a tier defined in limits.tiers → its bundle is reflected; fields it omits fall through to default', async () => {
+    await seed([{
+      key: K.TIERS,
+      value: { pro: { maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, inflight: 50, templates: 50 } },
+    }]);
+    expect(limitsForTier('pro')).toEqual({
+      poolCpu: 128, poolRamMb: 262144, poolDiskGb: 320,   // poolDiskGb unset on the tier → default
+      maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50,
+      inflight: 50, templates: 50,
+    });
+  });
+
+  test('pool 0 survives as UNLIMITED — not replaced by the default (0 is authoritative for pool fields only)', async () => {
+    await seed([{ key: K.TIERS, value: { enterprise: { maxTotalCpu: 0, maxTotalRamMb: 0, maxTotalDiskGb: 0 } } }]);
+    const lim = limitsForTier('enterprise');
+    expect(lim.poolCpu).toBe(0);
+    expect(lim.poolRamMb).toBe(0);
+    expect(lim.poolDiskGb).toBe(0);
+    // the spec/count fields are untouched by the tier entry → still default
+    expect(lim.maxCpu).toBe(2);
+    expect(lim.inflight).toBe(10);
+  });
+
+  test('spec/count 0 does NOT survive — unlike pool fields, 0 means "unset" here and falls back to default', async () => {
+    await seed([{ key: K.TIERS, value: { odd: { maxCpu: 0, maxRamMb: 0, inflight: 0, templates: 0 } } }]);
+    expect(limitsForTier('odd')).toEqual({
+      poolCpu: 32, poolRamMb: 65536, poolDiskGb: 320,
+      maxCpu: 2, maxRamMb: 2048, maxDiskGb: 10,
+      inflight: 10, templates: 10,
+    });
+  });
+
+  test('a malformed limits.tiers (wrong type entirely) degrades to the all-default bundle, never throws', async () => {
+    await seed([{ key: K.TIERS, value: 'not-an-object' as any }]);
+    expect(limitsForTier('anything')).toEqual({
+      poolCpu: 32, poolRamMb: 65536, poolDiskGb: 320,
+      maxCpu: 2, maxRamMb: 2048, maxDiskGb: 10,
+      inflight: 10, templates: 10,
+    });
+  });
+
+  test("a tier entry that is itself the wrong type (e.g. a string) is ignored, not indexed into", async () => {
+    await seed([{ key: K.TIERS, value: { weird: 'oops' } }]);
+    expect(limitsForTier('weird').maxCpu).toBe(2);
+  });
+});
+
+// ── getTierStatus: the untouched early-return shapes (flag-off / non-managed) ──
+// Both paths return BEFORE any DB read (effectiveTier/limitsOf are config-cache-only:
+// no `ladder` key at all is ever built), so they run fine under this file's
+// DB-mocked harness and prove the new `limits`-on-rung field cannot leak in where
+// no ladder exists — zero change to what these responses looked like before.
+
+describe('getTierStatus: unchanged when the flag is off or the org is not managed', () => {
+  test('flag off (default) → no ladder, no signals, no next — plan limits only', async () => {
+    await seed([]);   // flags.tier_auto_upgrade defaults to false
+    const status = await getTierStatus('org_flag_off_test');
+    expect(status.enabled).toBe(false);
+    expect(status.managed).toBe(true);
+    expect(status.currentTier).toBe('free');
+    expect(status.limits).toEqual({
+      poolCpu: 32, poolRamMb: 65536, poolDiskGb: 320,
+      maxCpu: 2, maxRamMb: 2048, maxDiskGb: 10,
+      inflight: 10, templates: 10,
+    });
+    expect('ladder' in status).toBe(false);
+    expect('next' in status).toBe(false);
+    expect('signals' in status).toBe(false);
+    expect(Object.keys(status).sort()).toEqual(['currentTier', 'enabled', 'limits', 'managed']);
+  });
+
+  test('a manual override expressing a tier → managed:false, its own tier, no ladder (even with the flag on)', async () => {
+    const ORG = 'org_manual_override_test';
+    await seed([
+      { key: K.TIER_AUTO_UPGRADE, value: true },
+      { key: K.ORG_OVERRIDES, value: { [ORG]: { tier: 'enterprise' } } },
+    ]);
+    const status = await getTierStatus(ORG);
+    expect(status.enabled).toBe(true);
+    expect(status.managed).toBe(false);
+    expect(status.currentTier).toBe('enterprise');
+    expect('ladder' in status).toBe(false);
+    expect('next' in status).toBe(false);
+    expect('signals' in status).toBe(false);
+    expect(Object.keys(status).sort()).toEqual(['currentTier', 'enabled', 'limits', 'managed']);
   });
 });
