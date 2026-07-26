@@ -6,7 +6,7 @@
 // `orgs`, `org_members`, `org_invites`, `user_sessions`, `password_resets`
 // was migrated to bauth_* in migrations/bauth_cutover.sql.
 
-import { pgTable, text, integer, bigint, jsonb, timestamp, primaryKey, index, uniqueIndex, unique, boolean } from 'drizzle-orm/pg-core';
+import { pgTable, text, integer, bigint, jsonb, timestamp, primaryKey, index, uniqueIndex, unique, boolean, type AnyPgColumn } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization, bauthUser } from '../auth/schema';
 
@@ -330,6 +330,17 @@ export const sandboxes = pgTable('sandboxes', {
   // auth has no user (ADMIN_TOKEN / host / bootstrap tokens). Set once at
   // create from auth.userId; copied onto each billing_event for the user roll-up.
   createdBy: text('created_by'),
+  // Parent/child grouping. NULL = a root sandbox; a value = this row is a child
+  // of that sandbox. Set once at create and never re-parented, which makes
+  // cycles structurally impossible: a parent must already exist to be named.
+  // The point is delegation — a client, or an agent holding the CLI INSIDE a
+  // sandbox, can spawn a subtree and manage exactly its own descendants without
+  // a second grouping primitive. Same org always (enforced at create).
+  // ON DELETE SET NULL mirrors hostId: hard-deleting a parent orphans its
+  // children rather than silently destroying live compute someone is using.
+  // The API refuses to delete a parent that still has live children (409), so
+  // a subtree is torn down leaves-first and nothing is destroyed implicitly.
+  parentId: text('parent_id').references((): AnyPgColumn => sandboxes.id, { onDelete: 'set null' }),
   templateId: text('template_id').notNull().references(() => templates.id),
   // ON DELETE SET NULL: soft-deleted sandbox rows live on for audit/billing
   // trail; the FK shouldn't pin the hosts row when an operator removes the

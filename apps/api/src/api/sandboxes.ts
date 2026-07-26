@@ -183,6 +183,10 @@ const CreateBody = z.object({
   }),
   envVars: z.record(z.string()).default({}),
   env: z.record(z.string()).optional(),   // E2B-style key
+  // Parent sandbox. Omit for a root sandbox. Must be a live sandbox in the same
+  // org — validated in the handler so an agent driving the API from inside a
+  // sandbox can only ever build a subtree under something it already owns.
+  parent_id: z.string().min(1).max(128).optional(),
   volume_ids: z.array(z.string()).default([]),
   ssh_keys: z.array(z.string()).default([]), // OpenSSH public keys, one per line
   // Auto-lifecycle — the sole description of a sandbox's lifecycle. 0 = disabled
@@ -997,6 +1001,24 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (auth.role !== 'admin' && tpl.orgId && tpl.orgId !== auth.orgId) {
       return c.json({ error: 'template not found', template: raw.template }, 404);
     }
+    // Parent resolution. The parent must be a live sandbox the CALLER can see,
+    // which is what keeps a subtree inside one tenant: we match on org_id here
+    // rather than trusting the id, so naming another org's sandbox is a plain
+    // 404 (same shape as the template check above — never confirm existence).
+    // Only the id is needed, so this is one indexed point lookup, not loadSbx.
+    // Cycles need no check: a parent must already exist and parent_id is never
+    // reassigned, so the graph can only ever be a forest.
+    if (raw.parent_id) {
+      const [parent] = await db.select({ id: sandboxes.id })
+        .from(sandboxes)
+        .where(and(
+          eq(sandboxes.id, raw.parent_id),
+          sqlExpr`deleted_at IS NULL`,
+          auth.role === 'admin' ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+        ))
+        .limit(1);
+      if (!parent) return err(c, 404, 'parent_not_found', `parent sandbox ${raw.parent_id} not found`);
+    }
     // Mark this gen as in-use so the seed-baker keeps its warm snapshot baked
     // (use-driven resolution; see seedBaker DYNAMIC_*). Fire-and-forget — never
     // gate the spawn on it. THROTTLED: only writes when the timestamp is stale
@@ -1318,6 +1340,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         name: body.name ?? null,
         orgId: auth.orgId,
         createdBy: auth.userId ?? null,   // per-user spend attribution; null for system/host tokens
+        parentId: body.parent_id ?? null, // null = root sandbox (validated above)
         templateId: tpl.id,
         hostId: placement.hostId,
         region: sbxRegion,
@@ -1703,9 +1726,18 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const adminCrossOrg = isBareAdmin && orgQ === '*';
     const adminPickedOrg = isBareAdmin && orgQ && orgQ !== '*';
     const orgId = adminPickedOrg ? orgQ! : auth.orgId;
+    // Tree filter. ?parent_id=<id> lists that sandbox's direct children;
+    // ?parent_id=none lists only roots. Absent = the flat list every existing
+    // client already gets — the default is deliberately unchanged, so adding
+    // parents never reshapes anyone's list view.
+    const parentQ = c.req.query('parent_id');
+    const parentFilter = parentQ === undefined ? sqlExpr`true`
+      : parentQ === 'none' || parentQ === 'null' ? sqlExpr`parent_id IS NULL`
+      : eq(sandboxes.parentId, parentQ);
     const where = and(
       adminCrossOrg ? sqlExpr`true` : eq(sandboxes.orgId, orgId),
       sqlExpr`deleted_at IS NULL`,
+      parentFilter,
       stateFilter ? eq(sandboxes.state, stateFilter as any) : sqlExpr`true`,
       // Hide pool VMs from normal callers — they're internal. Admin sees
       // them only when explicitly asking for cross-org.
@@ -1727,6 +1759,27 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!paginated) return c.json(out);
     const [{ count }] = await db.execute(sqlExpr`SELECT count(*)::int AS count FROM sandboxes WHERE ${where}`) as any;
     return c.json({ rows: out, total: Number(count ?? 0), offset, limit, has_more: offset + rows.length < Number(count ?? 0) });
+  })
+
+  // GET /v1/sandboxes/:id/children — the direct children of one sandbox.
+  // Same rows as ?parent_id=<id>, but it goes through loadSbx first, so asking
+  // about a sandbox you don't own is a 404 rather than an empty list: an empty
+  // list would let a caller probe which ids exist. Depth is one level on
+  // purpose — a client that wants the whole tree walks it, and that keeps every
+  // response bounded by the same page size as any other list.
+  .get('/:id/children', async (c) => {
+    const { sbx, auth, id } = await loadSbx(c);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    const limit  = Math.min(Math.max(Number.parseInt(c.req.query('limit')  ?? '50') || 50, 1), 200);
+    const offset = Math.max(Number.parseInt(c.req.query('offset') ?? '0') || 0, 0);
+    const rows = await db.select().from(sandboxes)
+      .where(and(
+        eq(sandboxes.parentId, id),
+        eq(sandboxes.orgId, sbx.orgId),
+        sqlExpr`deleted_at IS NULL`,
+      ))
+      .orderBy(desc(sandboxes.createdAt)).limit(limit).offset(offset);
+    return c.json((rows as any[]).map(withPublicRegion));
   })
 
   .get('/:id', async (c) => {
@@ -3528,6 +3581,24 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+
+    // A parent never disappears out from under its children: silently orphaning
+    // them leaves billable compute running that nothing points at any more. So
+    // this refuses, and names the children so the caller can act on the answer
+    // (delete them, then retry — two calls, and the CLI does it in one command).
+    // Deliberately NOT a ?cascade=true flag: recursive destruction of live
+    // compute deserves its own change with its own tests, not a query
+    // parameter bolted onto the billing-critical delete path.
+    const children = await db.select({ id: sandboxes.id }).from(sandboxes)
+      .where(and(eq(sandboxes.parentId, id), sqlExpr`deleted_at IS NULL`));
+    if (children.length) {
+      return c.json({
+        error: 'sandbox has children',
+        code: 'sandbox_has_children',
+        detail: `${children.length} live child sandbox(es) must be deleted first`,
+        children: children.map((r) => r.id),
+      }, 409);
+    }
 
     await enqueueHostCommand({
       hostId: sbx.hostId!,
