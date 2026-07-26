@@ -190,6 +190,13 @@ export function DitherClouds() {
   const prefs = usePrefs();
   const ref = useRef<HTMLCanvasElement | null>(null);
   const light = prefs.theme === 'light';
+  // The GL context is created ONCE for the canvas's lifetime. Theme changes only swap
+  // uniforms + redraw — tearing the effect down on theme flip called loseContext() and
+  // the re-setup got the SAME (now dead) context back: the background vanished forever
+  // on every theme switch.
+  const lightRef = useRef(light);
+  lightRef.current = light;
+  const themeHook = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     const cv = ref.current;
@@ -224,9 +231,12 @@ export function DitherClouds() {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
       gl.uniform1i(U('uFlow'), 1);
 
-      const ink = INK[light ? 'light' : 'dark'];
-      gl.uniform3f(U('uInk'), ink[0] / 255, ink[1] / 255, ink[2] / 255);
-      gl.uniform1f(U('uLight'), light ? 1 : 0);
+      const applyTheme = () => {
+        const ink = INK[lightRef.current ? 'light' : 'dark'];
+        gl.uniform3f(U('uInk'), ink[0] / 255, ink[1] / 255, ink[2] / 255);
+        gl.uniform1f(U('uLight'), lightRef.current ? 1 : 0);
+      };
+      applyTheme();
 
       loadPhoto().then((img) => {
         if (gone) return;
@@ -256,6 +266,7 @@ export function DitherClouds() {
           gl.uniform2f(U('uPOff'), 1 - offx, TOP);
           draw(performance.now() / 1000);
         };
+        themeHook.current = () => { applyTheme(); draw(performance.now() / 1000); };
         ro.observe(parent);
         let last = 0;
         const loop = (ms: number) => {
@@ -272,6 +283,7 @@ export function DitherClouds() {
         gone = true;
         cancelAnimationFrame(raf);
         ro.disconnect();
+        themeHook.current = null;
         gl.getExtension('WEBGL_lose_context')?.loseContext();
       };
     }
@@ -283,12 +295,15 @@ export function DitherClouds() {
         const w = parent.clientWidth, h = parent.clientHeight;
         if (!w || !h) return;
         cv.width = Math.ceil(w / DOT); cv.height = Math.ceil(h / DOT);
-        renderStatic(cv, img, light);
+        renderStatic(cv, img, lightRef.current);
       };
+      themeHook.current = () => sizeAndRender();
       ro.observe(parent);
     }).catch(() => {});
-    return () => { gone = true; ro.disconnect(); };
-  }, [light]);
+    return () => { gone = true; ro.disconnect(); themeHook.current = null; };
+  }, []);
+
+  useEffect(() => { themeHook.current?.(); }, [light]);
 
   return (
     <canvas ref={ref} aria-hidden
@@ -302,7 +317,7 @@ export function DitherClouds() {
 export function CloudScrim() {
   return (
     <div aria-hidden className="pointer-events-none absolute inset-0" style={{
-      background: 'linear-gradient(180deg, color-mix(in srgb, var(--tb-bg, #0a0a0c) 52%, transparent) 0%, color-mix(in srgb, var(--tb-bg, #0a0a0c) 26%, transparent) 30%, transparent 58%)',
+      background: 'linear-gradient(180deg, color-mix(in srgb, var(--tb-bg, #0a0a0c) 60%, transparent) 0%, color-mix(in srgb, var(--tb-bg, #0a0a0c) 30%, transparent) 30%, transparent 58%)',
     }} />
   );
 }

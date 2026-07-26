@@ -13,8 +13,17 @@
 // host-agent / invm-agent change needed — the app sees the true window size + SIGWINCH.
 
 import React, { useEffect, useRef, useState } from 'react';
-import { wsBase, loadXterm, uploadPaste, exec, ensureEnhancedShell, hasTmuxSession, IMG_EXT, registerTerm, unregisterTerm } from './lib';
+import { wsBase, loadXterm, uploadPaste, exec, ensureEnhancedShell, hasTmuxSession, capturePane, IMG_EXT, registerTerm, unregisterTerm } from './lib';
 import { getPrefs, usePrefs, xtermTheme } from './prefs';
+
+// Mouse-tracking DECSET/DECRST params. When an app (Claude Code does) enables mouse
+// tracking, xterm hands click-drag to the APP and text selection dies — while we drop
+// every outgoing mouse report anyway (settled: no tmux mouse mode, wheel = PgUp/PgDn).
+// So the tracking modes are swallowed at the parser: xterm never enters tracking mode,
+// click-drag is ALWAYS selection, and the app sees exactly what it saw before (no
+// reports). 1004 (focus events) is deliberately NOT here — tmux uses it and it doesn't
+// affect selection.
+const MOUSE_MODES = new Set([9, 1000, 1001, 1002, 1003, 1005, 1006, 1015, 1016]);
 
 // next/font only exposes JetBrains Mono through a CSS var — xterm's renderer needs a
 // concrete font-family list or it silently falls back to the default mono.
@@ -35,10 +44,6 @@ type Props = { sandboxId: string; session: string; active: boolean; running: boo
 // (create OR reattach). We use that as the "screen is ready, reveal it" signal.
 const ALT_SCREEN = '\x1b[?1049h';
 const ALT_BYTES = [0x1b, 0x5b, 0x3f, 0x31, 0x30, 0x34, 0x39, 0x68];
-// Turn OFF every mouse/focus tracking mode. If an app leaves mouse tracking on (e.g.
-// Claude Code's server crashes without resetting it), the shell fills with "35;27;1M…"
-// — those are mouse-move reports echoed as text. We reset xterm's modes on focus.
-const MOUSE_RESET = '\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l';
 // Drop ALL mouse reports. We do NOT use tmux mouse mode — the wheel-scroll it gives drops
 // you into tmux copy-mode, which TRAPS typing ("[21/21] (goto line)…" — the user's input
 // went to copy-mode, not the shell). Instead we scroll with Page Up/Down (below). Dropping
@@ -68,7 +73,6 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
   const [note, setNote] = useState<string | null>(null);
   const reconnectRef = useRef<{ tries: number; timer: any }>({ tries: 0, timer: null });
   const disposedRef = useRef(false);
-  const fileRef = useRef<HTMLInputElement | null>(null);  // hidden picker for the attach-image button
   const sessRef = useRef<string>('');           // sanitized tmux session name
   const enhancedRef = useRef<string>('');       // absolute ble.sh rcfile path when ready
   const sizeRef = useRef<{ cols: number; rows: number }>({ cols: 0, rows: 0 });
@@ -78,6 +82,12 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
   // shell echoing our init line, the prompt, tmux starting — so the user only ever
   // sees the finished screen. Falls open after a short timeout (e.g. no tmux).
   const [ready, setReady] = useState(false);
+  const [textView, setTextView] = useState<string | null>(null); // selectable scrollback overlay
+  const [copied, setCopied] = useState<string | null>(null);     // overlay-local copy feedback
+  const textRef = useRef<HTMLPreElement | null>(null);
+  const textViewRef = useRef<string | null>(null);               // handle-registry closures are stale — read via ref
+  textViewRef.current = textView;
+  const openingText = useRef(false);
   const readyRef = useRef(false);
   const readyTimer = useRef<any>(null);
   const markReady = () => {
@@ -285,7 +295,6 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
       const seq = dy > 0 ? PGUP : PGDN; // swipe down = page up (older)
       for (let i = 0; i < Math.min(3, Math.floor(Math.abs(dy) / STEP)); i++) send(seq);
     };
-    const onFocusReset = () => { try { termRef.current?.write(MOUSE_RESET); } catch {} };
     loadXterm().then(() => {
       if (disposedRef.current || !hostRef.current) return;
       const W = window as any;
@@ -311,6 +320,22 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
       try { fit.fit(); } catch {}
       termRef.current = term; fitRef.current = fit;
 
+      // Selection must ALWAYS work — swallow app mouse-tracking mode switches (see
+      // MOUSE_MODES). A mixed CSI (mouse + non-mouse params in one sequence) is split:
+      // the non-mouse remainder is re-injected via term.write (parser queues it), so
+      // e.g. ESC[?1049;1000h still enters the alt screen without arming tracking.
+      try {
+        const mkSwallow = (final: 'h' | 'l') => (params: any) => {
+          const ps: number[] = Array.from(params, (p: any) => (Array.isArray(p) ? p[0] : p));
+          if (ps.length === 0 || !ps.some((p) => MOUSE_MODES.has(p))) return false;
+          const rest = ps.filter((p) => !MOUSE_MODES.has(p));
+          if (rest.length) term.write(`\x1b[?${rest.join(';')}${final}`);
+          return true;
+        };
+        term.parser.registerCsiHandler({ prefix: '?', final: 'h' }, mkSwallow('h'));
+        term.parser.registerCsiHandler({ prefix: '?', final: 'l' }, mkSwallow('l'));
+      } catch {}
+
       // stdin → WS. Drop mouse reports (leaked mouse mode would spew "35;x;yM…"). And
       // intercept Ctrl+V (0x16): Claude Code tells you to "use ctrl+v", but in a web
       // terminal that's just a control byte — so instead we read the image straight from
@@ -334,9 +359,6 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
       pasteEl.addEventListener('touchmove', onTouchMove, { passive: false });
       // capture:true — must beat xterm's own wheel listener on .xterm (see onWheel).
       pasteEl.addEventListener('wheel', onWheel, { passive: false, capture: true });
-      // Returning to the tab clears any leaked mouse/focus tracking so the screen isn't
-      // spewing reports.
-      window.addEventListener('focus', onFocusReset);
 
       // Whatever happens to the connection, never leave the loader dots spinning
       // forever — a tab mounted against a stopped box never reaches onopen (where the
@@ -370,7 +392,6 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
       try { pasteEl?.removeEventListener('touchstart', onTouchStart); } catch {}
       try { pasteEl?.removeEventListener('touchmove', onTouchMove); } catch {}
       try { pasteEl?.removeEventListener('wheel', onWheel, true); } catch {}
-      try { window.removeEventListener('focus', onFocusReset); } catch {}
       try { wsRef.current?.close(); } catch {}
       try { termRef.current?.dispose(); } catch {}
       termRef.current = null;
@@ -419,6 +440,17 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
   // select), else the visible screen — mobile can't natively select the WebGL canvas, so
   // "copy the screen and trim" is the reliable path there.
   const copyOut = async () => {
+    // scrollback overlay open → copy ITS selection (or all of it), not the hidden
+    // terminal screen behind it (the keybar 'copy' next to 'sel' hit this)
+    const tv = textViewRef.current;
+    if (tv !== null) {
+      const sel = (window.getSelection()?.toString() || '').trim();
+      const out = sel || tv;
+      try { await navigator.clipboard.writeText(out); setCopied(sel ? 'selection copied ✓' : 'copied all ✓'); }
+      catch { setCopied('clipboard blocked'); }
+      setTimeout(() => setCopied(null), 1500);
+      return;
+    }
     const t = termRef.current; if (!t) return;
     let text = (t.getSelection?.() || '').trim();
     if (!text) {
@@ -434,6 +466,40 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
     catch { setNote('clipboard blocked'); }
     setTimeout(() => setNote(null), 1500);
   };
+
+  // The text view: tmux's full scrollback (or xterm's buffer as fallback) rendered as
+  // a native <pre> — real browser selection on desktop AND mobile, and the only way to
+  // read history past the alt screen at a shell prompt without tmux copy-mode.
+  const openText = async () => {
+    if (openingText.current) return; // one capture at a time — repeat taps piled up execs
+    openingText.current = true;
+    setNote('loading scrollback…');
+    try {
+      let text: string | null = null;
+      if (sessRef.current) text = await capturePane(sandboxId, sessRef.current);
+      if (text === null) {
+        const t = termRef.current, buf = t?.buffer?.active;
+        if (buf) {
+          const rows: string[] = [];
+          for (let i = 0; i < buf.length; i++) { const ln = buf.getLine(i); if (ln) rows.push(ln.translateToString(true)); }
+          text = rows.join('\n');
+        }
+      }
+      if (!disposedRef.current) setTextView((text ?? '').replace(/\s+$/, '') || '(empty)');
+    } finally {
+      openingText.current = false;
+      setNote(null);
+    }
+  };
+  // open at the BOTTOM (the newest output is what you came to copy) and take FOCUS —
+  // otherwise the advertised Esc-close either does nothing or, worse, the Esc goes to
+  // the hidden PTY and interrupts a running Claude turn.
+  useEffect(() => {
+    if (textView !== null && textRef.current) {
+      textRef.current.scrollTop = textRef.current.scrollHeight;
+      textRef.current.focus();
+    }
+  }, [textView]);
 
   const pasteImage = async (blob: Blob) => {
     const ext = IMG_EXT[blob.type] || 'png';
@@ -459,7 +525,7 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
       // has the mode on (Claude Code does), so a multi-line clipboard doesn't submit
       // the prompt at the first newline.
       paste: (s: string) => { try { termRef.current?.paste(s); } catch { send(s); } },
-      pasteImage, copy: copyOut, focus: () => termRef.current?.focus(),
+      pasteImage, copy: copyOut, focus: () => termRef.current?.focus(), openText,
     });
     return () => unregisterTerm(session);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -467,7 +533,7 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
 
   return (
     <div className="relative h-full w-full" style={{ backgroundColor: xtermTheme(prefs.termScheme, prefs.theme).background }}>
-      <div ref={hostRef} className="h-full w-full px-2 pt-2" style={{ touchAction: 'none' }} />
+      <div ref={hostRef} className="h-full w-full px-2 pb-1.5 pt-2" style={{ touchAction: 'none' }} />
       {/* clean loader over the connect/setup noise until the screen is ready */}
       {!ready && (
         <div className="absolute inset-0 z-10 flex items-center justify-center" style={{ backgroundColor: xtermTheme(prefs.termScheme, prefs.theme).background }}>
@@ -481,7 +547,7 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
       )}
       {/* another device ✕-killed this session — dead end, offer a clean exit */}
       {gone && (
-        <div className="absolute inset-0 z-20 flex items-center justify-center" style={{ backgroundColor: xtermTheme(prefs.termScheme, prefs.theme).background }}>
+        <div className="absolute inset-0 z-40 flex items-center justify-center" style={{ backgroundColor: xtermTheme(prefs.termScheme, prefs.theme).background }}>
           <div className="border border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] px-5 py-4 text-center">
             <div className="text-[12px] text-[var(--tb-fg,#e4e4e7)]">session ended on another device</div>
             <button onClick={() => onSessionGone(session)} className="btn-secondary mt-3 h-8 px-3 text-[12px]">Close tab</button>
@@ -492,7 +558,7 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
           NOT a full cover: the frozen screen stays readable (coming back to read what
           Claude finished before auto-stop must not require resuming billing). */}
       {!gone && !running && (
-        <div className="pointer-events-none absolute inset-x-0 top-6 z-20 flex justify-center">
+        <div className="pointer-events-none absolute inset-x-0 top-6 z-40 flex justify-center">
           <div className="pointer-events-auto border border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] px-4 py-3 text-center shadow-lg">
             <div className="text-[12px] text-[var(--tb-fg,#e4e4e7)]">sandbox isn’t running</div>
             <div className="mt-0.5 text-[11px] text-[var(--tb-mut,#6b6b72)]">the screen below is frozen — it reconnects on start</div>
@@ -506,16 +572,33 @@ export function TerminalTab({ sandboxId, session, active, running, onStart, onSe
           {note || (status === 'connecting' ? 'connecting…' : 'disconnected')}
         </div>
       )}
-      {/* reliable image attach — no dependency on the browser paste event firing. Also
-          works via Cmd/Ctrl+V paste and drag-drop onto the terminal. */}
-      {ready && (
-        <button onClick={() => fileRef.current?.click()} title="Attach image — also ⌘V paste or drag one in"
+      {/* selectable scrollback — one quiet corner affordance (image attach is DnD/⌘V
+          on desktop and the keybar on mobile; a second corner button was clutter) */}
+      {ready && textView === null && (
+        <button onClick={openText} title="Scrollback as selectable text — read history, select & copy"
           className="absolute bottom-2 right-2 z-10 border border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] px-2 py-1 text-[10px] uppercase tracking-wider text-[var(--tb-mut,#6b6b72)] opacity-40 transition-opacity hover:opacity-100 hover:text-[var(--tb-fg,#e4e4e7)]">
-          ▧ image
+          ⌗ text
         </button>
       )}
-      <input ref={fileRef} type="file" accept="image/*" className="hidden"
-        onChange={(e) => { const f = e.target.files?.[0]; e.currentTarget.value = ''; if (f) pasteImage(f); }} />
+      {/* text view — native selection on any device; ESC or ✕ closes. Takes FOCUS on
+          open so keystrokes (and Esc) can't leak into the live PTY underneath. */}
+      {textView !== null && (
+        <div className="absolute inset-0 z-30 flex flex-col bg-[var(--tb-panel,#101013)]"
+          onKeyDown={(e) => { if (e.key === 'Escape') { e.stopPropagation(); setTextView(null); termRef.current?.focus(); } }}>
+          <div className="flex h-9 shrink-0 items-center gap-2 border-b border-[var(--tb-border,#212126)] px-3">
+            <span className="text-[10px] uppercase tracking-wider text-[var(--tb-dim,#a1a1aa)]">scrollback — select &amp; copy</span>
+            <div className="flex-1" />
+            <button className="icon-btn w-auto px-2 text-[10px] uppercase tracking-wider" title="copy everything"
+              onClick={() => { navigator.clipboard.writeText(textView).then(() => setCopied('copied ✓')).catch(() => setCopied('clipboard blocked')); setTimeout(() => setCopied(null), 1500); }}>
+              {copied || '⎘ copy all'}
+            </button>
+            <button className="icon-btn" title="close (Esc)" onClick={() => { setTextView(null); termRef.current?.focus(); }}>✕</button>
+          </div>
+          <pre ref={textRef} tabIndex={0}
+            className="min-h-0 flex-1 select-text overflow-auto whitespace-pre-wrap break-words px-3 py-2 font-mono text-[12px] leading-[1.35] text-[var(--tb-fg,#e4e4e7)] focus:outline-none"
+            style={{ userSelect: 'text', WebkitUserSelect: 'text', touchAction: 'auto' }}>{textView}</pre>
+        </div>
+      )}
     </div>
   );
 }

@@ -172,7 +172,15 @@ export default function TabsPage() {
     if (read.ok) layoutReadyRef.current = true;
     setDetached(live.filter((x) => !shown.has(x)));
     setTabs(built);
-    setActiveKey(built[0].key);
+    // land on the tab this DEVICE was on before the refresh (identity = session/port,
+    // not the regenerated key); cross-device active state stays independent.
+    let first = built[0].key;
+    try {
+      const want = localStorage.getItem('pt.tabs.active:' + sid);
+      const hit = want && built.find((t) => (t.kind === 'terminal' ? 's:' + t.session : t.kind === 'browser' ? 'p:' + t.port : '') === want);
+      if (hit) first = hit.key;
+    } catch {}
+    setActiveKey(first);
     bootDoneRef.current = true;
     // degraded boot on a RUNNING box (read failed) — start the recovery loop now;
     // the running-transition effect won't fire again because running never changes
@@ -437,6 +445,16 @@ export default function TabsPage() {
     stripRef.current?.querySelector(`[data-tabkey="${CSS.escape(activeKey || '')}"]`)?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
   }, [activeKey, tabs.length]);
 
+  // remember the active tab per device (restored in restore()). Gated on a loaded
+  // layout: a degraded boot's virgin fallback terminal must not clobber the memory —
+  // resync discards that tab, and the stored identity would point at a ghost.
+  useEffect(() => {
+    if (!id || !activeKey || !layoutReadyRef.current) return;
+    const t = tabs.find((x) => x.key === activeKey);
+    if (!t || t.kind === 'new') return;
+    try { localStorage.setItem('pt.tabs.active:' + id, t.kind === 'terminal' ? 's:' + t.session : 'p:' + t.port); } catch {}
+  }, [activeKey, tabs, id]);
+
   if (auth !== 'ok') return <Gate auth={auth} onRetry={() => { setAuth('probing'); }} />;
 
   const light = prefs.theme === 'light';
@@ -475,6 +493,7 @@ export default function TabsPage() {
               onWheel={(e) => { if (stripRef.current && Math.abs(e.deltaY) > Math.abs(e.deltaX)) stripRef.current.scrollLeft += e.deltaY; }}>
               {tabs.map((t) => (
                 <div key={t.key} data-tabkey={t.key}
+                  onAuxClick={(e) => { if (e.button === 1) { e.preventDefault(); requestClose(t.key); } }}
                   className={'group flex shrink-0 items-center gap-1.5 border-r border-[var(--tb-border,#212126)] pl-3 pr-1.5 text-[11px] ' + (t.key === activeKey ? 'bg-[var(--tb-hover,#ffffff14)] text-[var(--tb-fg,#e4e4e7)]' : 'text-[var(--tb-mut,#6b6b72)] hover:text-[var(--tb-fg,#e4e4e7)]')}
                   style={t.key === activeKey ? { boxShadow: 'inset 0 -1px 0 currentColor' } : undefined}>
                   <button className="flex items-center gap-1.5 py-1" onClick={() => setActiveKey(t.key)}>
@@ -484,8 +503,11 @@ export default function TabsPage() {
                   <button className={'icon-btn tab-x' + (confirmKill === t.key ? ' danger !opacity-100' : '')} title={confirmKill === t.key ? 'click again — something is running here' : 'close'} onClick={() => requestClose(t.key)}>✕</button>
                 </div>
               ))}
+              {/* ＋ rides directly after the last tab (browser convention), but sticks
+                  to the right edge once tabs overflow — reachable at any tab count */}
+              <button onClick={addTab} title="new tab (⌥T)"
+                className="sticky right-0 z-10 flex shrink-0 items-center border-l border-r border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] px-3 text-[var(--tb-mut,#6b6b72)] hover:text-[var(--tb-fg,#e4e4e7)]">＋</button>
             </div>
-            <button className="flex items-center px-3 text-[var(--tb-mut,#6b6b72)] hover:text-[var(--tb-fg,#e4e4e7)]" title="new tab" onClick={addTab}>＋</button>
           </>
         ) : <div className="flex-1" />}
         </div>
@@ -502,6 +524,7 @@ export default function TabsPage() {
             {t.kind === 'browser' && <BrowserTab sandboxId={id!} port={t.port} running={!!running} active={t.key === activeKey} />}
             {t.kind === 'new' && (
               <NewTabPane sandboxId={id!} state={sbx?.state} name={sbx?.name} region={sbx?.region}
+                spec={{ cpu: sbx?.cpu, ramMb: sbx?.ramMb, diskGb: sbx?.diskGb }}
                 active={t.key === activeKey} detached={detached} titles={liveInfo} exposedPorts={sbx?.exposedPorts || []}
                 onTerminal={() => pickTerminal(t.key)} onReattach={(s) => pickReattach(t.key, s)}
                 onKill={killSession} onBrowser={(p) => pickBrowser(t.key, p)} onStart={startSandbox} />
@@ -556,7 +579,7 @@ function Gate({ auth, onRetry }: { auth: Auth; onRetry: () => void }) {
               <span key={i} className="h-2.5 w-2.5 animate-pulse bg-[var(--tb-dim,#a1a1aa)]" style={{ animationDelay: `${i * 160}ms`, animationDuration: '1s' }} />
             ))}
           </div>
-          <div className="nt-shadow text-[10px] uppercase tracking-[0.3em] text-[var(--tb-dim,#a1a1aa)]">Platinum Tabs</div>
+          <div className="text-[10px] uppercase tracking-[0.3em] text-[var(--tb-dim,#a1a1aa)]">Platinum Tabs</div>
         </div>
       ) : (
         <div className="relative max-w-sm border border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] px-6 py-8">

@@ -62,6 +62,8 @@ export function MobileKeybar({ activeSession }: { activeSession: string | null }
           <KBtn label="~" onTap={() => send('~')} />
         </div>
         <div className="flex shrink-0 items-center gap-1 border-l border-[var(--tb-border,#212126)] px-1.5 py-1.5">
+          {/* selectable-text scrollback — THE mobile way to select part of the screen */}
+          <KBtn label="sel" onTap={() => { t()?.openText(); }} />
           <KBtn label="copy" onTap={() => { t()?.copy(); }} />
           <KBtn label="paste" onTap={paste} />
           <KBtn label="＋img" onTap={() => fileRef.current?.click()} />

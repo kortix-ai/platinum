@@ -369,23 +369,19 @@ select.input {
 .tabs-scroll { overflow-x: auto; scrollbar-width: none; -ms-overflow-style: none; overscroll-behavior-x: contain; }
 .tabs-scroll::-webkit-scrollbar { display: none; }
 
-/* ── /tabs new-tab chooser (poster over DitherClouds) ─────────────────────────
- * .nt-rise: staggered section entrance (delay set inline per section).
- * .nt-shadow: dense small-radius shadow layers ≈ a soft outline, so text laid
- * directly on the dither field stays legible on the brightest cloud cores. */
 /* Tab-strip close ✕ — hover-revealed on pointer devices, but ALWAYS visible where
  * hover doesn't exist (touch): an invisible close button is no close button. */
 .tab-x { opacity: 0; }
 .group:hover .tab-x, .tab-x:focus-visible { opacity: 1; }
 @media (hover: none) { .tab-x { opacity: 0.7; } }
 
-@keyframes nt-rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
-.nt-rise { animation: nt-rise .45s cubic-bezier(.2, .7, .2, 1) both; }
+/* ── /tabs new-tab chooser (poster over DitherClouds) ─────────────────────────
+ * .nt-rise: staggered section entrance (delay set inline per section). Quick —
+ * the workspace should feel native, not animated. NO text-shadows anywhere:
+ * anything that must be legible sits on a solid panel instead. */
+@keyframes nt-rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+.nt-rise { animation: nt-rise .3s cubic-bezier(.2, .7, .2, 1) both; }
 @media (prefers-reduced-motion: reduce) { .nt-rise { animation: none; } }
-.nt-shadow {
-  text-shadow: 0 1px 2px var(--tb-bg, #0a0a0c), 0 0 5px var(--tb-bg, #0a0a0c),
-    0 0 5px var(--tb-bg, #0a0a0c), 0 0 14px var(--tb-bg, #0a0a0c);
-}
 
 /* Mobile: a drawer is a FULL-SCREEN sheet ───────────────────────────────────
  * Below md there is no room for a peek of the page behind it, and the 6vw of

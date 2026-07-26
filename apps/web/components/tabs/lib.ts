@@ -7,6 +7,9 @@ export type Sandbox = {
   name?: string;
   state?: string;
   region?: string;
+  cpu?: number;
+  ramMb?: number;
+  diskGb?: number;
   exposedPorts?: number[];
   metadata?: { exposures?: Record<string, { public?: boolean; has_token?: boolean; generation?: number }> };
 };
@@ -20,7 +23,7 @@ export type Tab =
 // Terminal tabs register an imperative handle (keyed by their tmux session) so the
 // mobile key-bar can drive the ACTIVE terminal (send keys, paste an image, focus)
 // without prop-drilling refs through the tab layout.
-export type TermHandle = { send: (s: string) => void; paste: (s: string) => void; pasteImage: (b: Blob) => Promise<void>; copy: () => void; focus: () => void };
+export type TermHandle = { send: (s: string) => void; paste: (s: string) => void; pasteImage: (b: Blob) => Promise<void>; copy: () => void; focus: () => void; openText: () => void };
 const termRegistry = new Map<string, TermHandle>();
 export function registerTerm(key: string, h: TermHandle) { termRegistry.set(key, h); }
 export function unregisterTerm(key: string) { termRegistry.delete(key); }
@@ -190,6 +193,21 @@ export async function saveLayout(sandboxId: string, tabs: TabDesc[], opts?: { ke
 // ✕-killed it, and blindly running `new-session -A` would resurrect it as an empty
 // impostor shell. Returns null when the probe itself failed (box stopped, exec down) —
 // the caller should treat that as "unknown", not "gone".
+// Full scrollback of a tmux session as plain text (-J joins wrapped lines). This is
+// the select/scroll escape hatch: the alt screen has no native scrollback at a shell
+// prompt, and mobile can't drag-select a canvas — a selectable text overlay can do
+// both. Capped at 5000 lines.
+export async function capturePane(sandboxId: string, session: string): Promise<string | null> {
+  const s = session.replace(/[^A-Za-z0-9_-]/g, '');
+  try {
+    // exec's `ok` is only "didn't time out" — a failed capture (no tmux, no server,
+    // session gone) completes ok:true with a nonzero exit. Gate on the EXIT CODE or
+    // the caller's xterm-buffer fallback never runs.
+    const { ok, exit_code, stdout } = await exec(sandboxId, `tmux capture-pane -pJt ${s} -S -5000 2>/dev/null`);
+    return ok && exit_code === 0 ? stdout : null;
+  } catch { return null; }
+}
+
 export async function hasTmuxSession(sandboxId: string, session: string): Promise<boolean | null> {
   const s = session.replace(/[^A-Za-z0-9_-]/g, '');
   // Only "tmux server up AND this session absent" is a definite no. No tmux binary
