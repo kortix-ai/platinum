@@ -492,15 +492,18 @@ export default function TabsPage() {
             <div ref={stripRef} className="tabs-scroll flex flex-1 items-stretch"
               onWheel={(e) => { if (stripRef.current && Math.abs(e.deltaY) > Math.abs(e.deltaX)) stripRef.current.scrollLeft += e.deltaY; }}>
               {tabs.map((t) => (
-                <div key={t.key} data-tabkey={t.key}
+                <div key={t.key} data-tabkey={t.key} role="tab" aria-selected={t.key === activeKey}
+                  onClick={() => setActiveKey(t.key)}
                   onAuxClick={(e) => { if (e.button === 1) { e.preventDefault(); requestClose(t.key); } }}
-                  className={'group flex shrink-0 items-center gap-1.5 border-r border-[var(--tb-border,#212126)] pl-3 pr-1.5 text-[11px] ' + (t.key === activeKey ? 'bg-[var(--tb-hover,#ffffff14)] text-[var(--tb-fg,#e4e4e7)]' : 'text-[var(--tb-mut,#6b6b72)] hover:text-[var(--tb-fg,#e4e4e7)]')}
+                  className={'group flex shrink-0 cursor-pointer items-center gap-1.5 border-r border-[var(--tb-border,#212126)] pl-3 pr-1.5 text-[11px] ' + (t.key === activeKey ? 'bg-[var(--tb-hover,#ffffff14)] text-[var(--tb-fg,#e4e4e7)]' : 'text-[var(--tb-mut,#6b6b72)] hover:text-[var(--tb-fg,#e4e4e7)]')}
                   style={t.key === activeKey ? { boxShadow: 'inset 0 -1px 0 currentColor' } : undefined}>
-                  <button className="flex items-center gap-1.5 py-1" onClick={() => setActiveKey(t.key)}>
+                  {/* the WHOLE tab selects — not just the label */}
+                  <span className="flex items-center gap-1.5 py-1">
                     <span className="text-[var(--tb-mut,#6b6b72)]">{tabIcon(t.kind)}</span>
                     <span className="max-w-[9rem] truncate">{confirmKill === t.key ? '✕ again to kill' : displayTitle(t)}</span>
-                  </button>
-                  <button className={'icon-btn tab-x' + (confirmKill === t.key ? ' danger !opacity-100' : '')} title={confirmKill === t.key ? 'click again — something is running here' : 'close'} onClick={() => requestClose(t.key)}>✕</button>
+                  </span>
+                  <button className={'icon-btn tab-x' + (confirmKill === t.key ? ' danger !opacity-100' : '')} title={confirmKill === t.key ? 'click again — something is running here' : 'close'}
+                    onClick={(e) => { e.stopPropagation(); requestClose(t.key); }}>✕</button>
                 </div>
               ))}
               {/* ＋ rides directly after the last tab (browser convention), but sticks

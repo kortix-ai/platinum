@@ -249,7 +249,13 @@ export function DitherClouds() {
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
         gl.uniform1i(U('uPhoto'), 0);
 
+        // NOTHING may draw before the first sizeAndRender: with uRes/uPScale still at
+        // their zero defaults the shader divides by zero → NaN UVs → the GPU samples
+        // arbitrary photo texels, and the un-dithered photo smears across the pane for
+        // a frame or two at load.
+        let sized = false;
         const draw = (t: number) => {
+          if (!sized) return;
           gl.uniform1f(U('uT'), t);
           gl.drawArrays(gl.TRIANGLES, 0, 3);
         };
@@ -264,14 +270,16 @@ export function DitherClouds() {
           const sx = w / dw, offx = -((w - dw) / 2) / dw;
           gl.uniform2f(U('uPScale'), -sx, h / dh);  // mirrored
           gl.uniform2f(U('uPOff'), 1 - offx, TOP);
+          sized = true;
           draw(performance.now() / 1000);
         };
         themeHook.current = () => { applyTheme(); draw(performance.now() / 1000); };
         ro.observe(parent);
+        sizeAndRender(); // RO's initial callback lands a frame late — size NOW
         let last = 0;
         const loop = (ms: number) => {
           // skip frames while the pane is display:none — resume when it returns
-          if (ms - last > FRAME_MS && cv.width > 1 && parent.clientWidth) {
+          if (ms - last > FRAME_MS && parent.clientWidth) {
             last = ms; draw(ms / 1000);
           }
           raf = requestAnimationFrame(loop);
@@ -299,6 +307,7 @@ export function DitherClouds() {
       };
       themeHook.current = () => sizeAndRender();
       ro.observe(parent);
+      sizeAndRender();
     }).catch(() => {});
     return () => { gone = true; ro.disconnect(); themeHook.current = null; };
   }, []);
