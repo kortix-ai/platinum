@@ -67,3 +67,23 @@ test('sandboxIdFromPath extracts the target, and only from a real sandboxes path
   expect(sandboxIdFromPath('/v1/sandboxes-evil/sbx_x')).toBeNull();
   expect(sandboxIdFromPath('/v1/templates/tpl_x')).toBeNull();
 });
+
+// ── the self-delete guard ────────────────────────────────────────────────────
+// A scoped key may delete its CHILDREN but never the sandbox it is scoped to.
+// This is the rule that was missing when a cleanup loop scraped ids out of
+// `children -o json`, picked up the parentId field, and deleted the scope root
+// — which was the machine the agent was running on. The route enforces it by
+// asking whether the target id is one of the scope roots, so that is what is
+// pinned here.
+test('the scope ROOT is identifiable as such — the delete guard depends on it', () => {
+  const roots = scopedSandboxIds([`sandbox:${SBX}`]);
+  expect(roots.includes(SBX)).toBe(true);        // → DELETE on it must be refused
+  expect(roots.includes('sbx_a_child')).toBe(false); // → a child stays deletable
+});
+
+test('an unscoped credential is never caught by the self-delete guard', () => {
+  // Deleting your own sandbox from the dashboard or with a full-access key is
+  // still legitimate; the guard applies only to sandbox-scoped keys.
+  expect(scopedSandboxIds(['*'])).toEqual([]);
+  expect(scopedSandboxIds(undefined)).toEqual([]);
+});

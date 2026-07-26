@@ -6,6 +6,12 @@ import { render, paint, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
 
+// citty parses `--no-wait` as the NEGATION of a `wait` flag (args.wait === false)
+// rather than setting args['no-wait'], so reading only the latter silently
+// ignored the flag and every create blocked until running. Accept both spellings.
+const noWait = (args: Record<string, unknown>): boolean =>
+  args['no-wait'] === true || args.wait === false;
+
 const AGE = (iso?: string) => {
   if (!iso) return '-';
   const s = (Date.now() - new Date(iso).getTime()) / 1000;
@@ -146,7 +152,7 @@ const create = defineCommand({
       throw e;
     }
     sp.stop();
-    if (!args['no-wait'] && sb.state !== 'running') {
+    if (!noWait(args) && sb.state !== 'running') {
       sb = await waitFor(ctx, sb.id, 'running', Number(args.timeout || 120) * 1000);
     }
     note(ctx, paint.green('✓') + ` ${sb.id} ${stateColor(sb.state)}`);
@@ -491,7 +497,7 @@ const restore = defineCommand({
     const sp = spinner('restoring');
     let r = await ctx.client.post(`/v1/sandboxes/${args.id}/restore`, args.snapshot ? { snapshot_id: args.snapshot } : {}).finally(() => sp.stop());
     note(ctx, paint.green('✓') + ` restore started for ${args.id}`);
-    if (!args['no-wait']) r = await waitFor(ctx, String(args.id), 'running', Number(args.timeout || 120) * 1000);
+    if (!noWait(args)) r = await waitFor(ctx, String(args.id), 'running', Number(args.timeout || 120) * 1000);
     render(r, ctx.output);
   }),
 });

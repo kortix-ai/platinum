@@ -3610,6 +3610,24 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
 
+    // A `sandbox:<id>` key may delete its CHILDREN but never the sandbox it is
+    // scoped to — which is the machine the agent holding that key is running
+    // on. Self-deletion is not a capability anyone wants delegated: the agent
+    // kills its own host mid-command, and whatever was uncommitted goes with
+    // it. (This is not hypothetical. A cleanup loop that scraped ids out of
+    // `children -o json` picked up the parentId field, called DELETE on the
+    // scope root, and was authorized — the sandbox had to be recovered from an
+    // S3 backup.) Unscoped credentials — a session, a full-access key — are
+    // unaffected: deleting your own box deliberately is still allowed.
+    const scopeRoots = scopedSandboxIds(auth.scopes);
+    if (scopeRoots.includes(id)) {
+      return c.json({
+        error: 'this API key is scoped to this sandbox and cannot delete it',
+        code: 'cannot_delete_scope_root',
+        detail: 'a sandbox-scoped key may delete its children, never the sandbox it is scoped to',
+      }, 403);
+    }
+
     // A parent never disappears out from under its children: silently orphaning
     // them leaves billable compute running that nothing points at any more. So
     // this refuses, and names the children so the caller can act on the answer
