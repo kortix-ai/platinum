@@ -220,6 +220,17 @@ case "\$PT_DBHOST" in
     PT_PSQL=(runuser -u postgres -- psql -d "\$PT_DBNAME")
     ;;
   *)
+    # Remote/managed PostgreSQL boxes do not necessarily have a local server
+    # package, so `psql` may be absent even though the Bun driver can run the
+    # versioned migration lane. Reconcile the client dependency here before
+    # touching the operational DDL lane. This keeps a fresh CP host deployable
+    # without a one-off bootstrap command and still fails closed if apt fails.
+    if ! command -v psql >/dev/null 2>&1; then
+      echo "▶ installing PostgreSQL client for remote operational migrations"
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update -qq
+      apt-get install -y -qq postgresql-client
+    fi
     PT_PSQL=(psql "\$PT_DBURL")
     ;;
 esac

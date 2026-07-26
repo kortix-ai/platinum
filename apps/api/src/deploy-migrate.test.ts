@@ -48,3 +48,15 @@ test('operational migrations use the owner role for a loopback PostgreSQL databa
   expect(DEPLOY.includes('runuser -u postgres -- psql')).toBe(true);
   expect(DEPLOY.includes('"\\${PT_PSQL[@]}" -v ON_ERROR_STOP=1')).toBe(true);
 });
+
+test('remote operational migrations install the PostgreSQL client when missing', () => {
+  const remoteCaseAt = DEPLOY.indexOf('installing PostgreSQL client for remote operational migrations');
+  const clientCheckAt = DEPLOY.lastIndexOf('command -v psql', remoteCaseAt);
+  const installAt = DEPLOY.indexOf('apt-get install -y -qq postgresql-client', remoteCaseAt);
+  const remotePsqlAt = DEPLOY.indexOf('PT_PSQL=(psql', remoteCaseAt);
+
+  expect(clientCheckAt, 'remote DB branch must probe for psql').toBeGreaterThan(-1);
+  expect(installAt, 'remote DB branch must reconcile the client package').toBeGreaterThan(-1);
+  expect(remotePsqlAt, 'remote DB branch must invoke psql after reconciliation').toBeGreaterThan(-1);
+  expect(clientCheckAt < installAt && installAt < remotePsqlAt).toBe(true);
+});
