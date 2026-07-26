@@ -1,23 +1,32 @@
 'use client';
 
-// DitherClouds — procedural cumulus pushed through an 8×8 Bayer ordered dither: the
-// 1-bit halftone-poster look. Pure canvas, zero deps. One tileable value-noise texture
-// is built once; five billowed octaves drift at slightly different speeds so the shapes
-// morph rather than just translate. The field stays strictly binary (dot / no dot —
-// density carries the tone); dot ink is quantized to three steps so cloud cores go
-// bright without ever smearing into an airbrush wash. Clouds live in the top of the
-// pane and fade out by ~60% height so UI below sits on clean background.
+// DitherClouds — a REAL cloud photograph pushed through an 8×8 Bayer ordered dither:
+// the 1-bit halftone-poster look. The photo carries the morphology (lobed cumulus,
+// self-shadowed undersides, clear-sky gaps) — a procedural noise field was tried first
+// and read as fog blobs, never as clouds. Strictly binary dots; DENSITY carries the
+// tone, exactly like a print:
+//   dark theme  — light ink, density = luminance (bright cumulus = dense pale dots)
+//   light theme — dark ink, density = 1 − luminance (paper shows through the clouds,
+//                 sky goes dense ink)
+// The sky is crushed to near-empty by an aggressive black point (stray dots read as
+// film grain), and density is CAPPED so even cloud cores keep dither holes — a flat
+// fill is what made v1 look like slop. Static poster: renders on mount/resize/theme
+// only, zero idle CPU. 1 sample = 3 css px with pixelated upscale.
 //
-// Renders chunky (1 sample = 3 css px, pixelated upscale) at ~11 fps — ~6ms/frame at
-// desktop size. `run=false` (pane hidden) stops the loop; prefers-reduced-motion gets
-// a static frame. The parent must be position:relative; the canvas fills it.
+// Photo: "Cumulus congestus early stages" — Wikimedia Commons, PUBLIC DOMAIN
+// (author Couch-scratching-cats, released as own work into the public domain).
+// Shipped as /public/tabs-sky.jpg (638×481, 33 KB). Drawn mirrored, top 16% cropped,
+// so the towers sit right of center and the hero text gets the dark-sky quadrant.
 
 import React, { useEffect, useRef } from 'react';
 import { usePrefs } from './prefs';
 
-const DOT = 3;          // css px per dither cell
-const FRAME_MS = 90;    // ~11 fps
-const TEX = 256, MASK = TEX - 1;
+const DOT = 3;            // css px per dither cell
+const TOP = 0.16;         // fraction of photo height cropped off the top
+const LO = 0.32, HI = 0.88, GAM = 1.1; // levels: crush sky, keep cloud-surface texture
+const DMAX = 0.9;         // density cap — cores keep holes, never a flat fill
+const FADE_A = 0.26, FADE_B = 0.8;     // clouds fade out down the pane, UI sits on clean bg
+const INK: Record<'dark' | 'light', number[]> = { dark: [176, 176, 186], light: [58, 58, 66] };
 
 // prettier-ignore
 const BAYER = [
@@ -31,120 +40,79 @@ const BAYER = [
   63, 31, 55, 23, 61, 29, 53, 21,
 ];
 
-// body / mid / core dot inks per workspace theme
-const INKS: Record<'dark' | 'light', number[][]> = {
-  dark:  [[34, 34, 40], [74, 74, 86], [158, 158, 170]],
-  light: [[219, 219, 224], [180, 180, 189], [128, 128, 140]],
-};
-
-const F  = [0.055, 0.11, 0.22, 0.44, 0.88]; // octave frequencies (texture px per canvas px)
-const WT = [0.42, 0.26, 0.16, 0.10, 0.06];  // octave weights (sum 1)
-const SP = [0.9, 1.5, 2.3, 3.4, 5];         // drift, texture px/s — slow; morph comes from relative speeds
-
-function mulberry32(a: number) {
-  return () => {
-    a |= 0; a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-// Tileable value noise (8×8 lattice, quintic interpolation), built once per session.
-let _tex: Float32Array | null = null;
-function texture(): Float32Array {
-  if (_tex) return _tex;
-  const rnd = mulberry32(0x9e3779b9);
-  const L = 8, cell = TEX / L;
-  const lat = new Float32Array(L * L);
-  for (let i = 0; i < lat.length; i++) lat[i] = rnd();
-  const t = new Float32Array(TEX * TEX);
-  for (let y = 0; y < TEX; y++) {
-    const gy = y / cell, y0 = Math.floor(gy), fy = gy - y0;
-    const sy = fy * fy * fy * (fy * (fy * 6 - 15) + 10);
-    for (let x = 0; x < TEX; x++) {
-      const gx = x / cell, x0 = Math.floor(gx), fx = gx - x0;
-      const sx = fx * fx * fx * (fx * (fx * 6 - 15) + 10);
-      const a = lat[(y0 % L) * L + (x0 % L)], b = lat[(y0 % L) * L + ((x0 + 1) % L)];
-      const c = lat[((y0 + 1) % L) * L + (x0 % L)], d = lat[((y0 + 1) % L) * L + ((x0 + 1) % L)];
-      t[y * TEX + x] = a + (b - a) * sx + (c - a) * sy + (a - b - c + d) * sx * sy;
-    }
-  }
-  return (_tex = t);
-}
-
-function sample(T: Float32Array, u: number, v: number): number {
-  let x = u % TEX; if (x < 0) x += TEX;
-  let y = v % TEX; if (y < 0) y += TEX;
-  const x0 = x | 0, y0 = y | 0, fx = x - x0, fy = y - y0;
-  const x1 = (x0 + 1) & MASK, y1 = (y0 + 1) & MASK;
-  const r0 = y0 << 8, r1 = y1 << 8;
-  const a = T[r0 + x0], b = T[r0 + x1], c = T[r1 + x0], d = T[r1 + x1];
-  return a + (b - a) * fx + (c - a) * fy + (a - b - c + d) * fx * fy;
-}
-
 const sstep = (a: number, b: number, x: number) => {
   const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
   return t * t * (3 - 2 * t);
 };
 
-export function DitherClouds({ run = true }: { run?: boolean }) {
+let photoPromise: Promise<HTMLImageElement> | null = null;
+function loadPhoto(): Promise<HTMLImageElement> {
+  if (!photoPromise) {
+    photoPromise = new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = reject;
+      img.src = '/tabs-sky.jpg';
+    });
+  }
+  return photoPromise;
+}
+
+export function DitherClouds() {
   const prefs = usePrefs();
   const ref = useRef<HTMLCanvasElement | null>(null);
-  const dark = prefs.theme !== 'light';
+  const light = prefs.theme === 'light';
 
   useEffect(() => {
     const cv = ref.current;
     const parent = cv?.parentElement;
-    const ctx = cv?.getContext('2d');
+    const ctx = cv?.getContext('2d', { willReadFrequently: true });
     if (!cv || !parent || !ctx) return;
-    const ink = INKS[dark ? 'dark' : 'light'];
-    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    let img: ImageData | null = null;
-    let raf = 0, last = 0;
-    const u = new Float32Array(5), v = new Float32Array(5);
+    const ink = INK[light ? 'light' : 'dark'];
+    let photo: HTMLImageElement | null = null;
+    let gone = false;
 
-    const render = (t: number) => {
-      if (!img) return;
-      const W = cv.width, H = cv.height, data = img.data, T = texture();
-      let p = 0;
+    const render = () => {
+      if (!photo) return;
+      const W = cv.width, H = cv.height;
+      if (!W || !H) return;
+      // cover: fill the width AND the fade region's height with the cropped photo
+      const s = Math.max(W / photo.width, (H * FADE_B) / (photo.height * (1 - TOP)));
+      const dw = photo.width * s, dh = photo.height * s;
+      ctx.clearRect(0, 0, W, H);
+      ctx.save();
+      ctx.translate(W, 0); ctx.scale(-1, 1); // mirror — towers right, dark sky behind the hero
+      ctx.drawImage(photo, (W - dw) / 2, -TOP * dh, dw, dh);
+      ctx.restore();
+      const d = ctx.getImageData(0, 0, W, H);
+      const px = d.data;
       for (let y = 0; y < H; y++) {
-        const att = 1 - sstep(0.24, 0.58, y / H); // clouds fade out by ~60% height
-        for (let o = 0; o < 5; o++) { v[o] = y * F[o] + t * SP[o] * 0.13; u[o] = t * SP[o]; }
+        const f = 1 - sstep(FADE_A, FADE_B, y / H);
+        const att = f * f; // squared → long soft tail, no visible shelf where dense haze ends
         for (let x = 0; x < W; x++) {
-          let m = 0;
-          for (let o = 0; o < 5; o++) {
-            m += WT[o] * (1 - Math.abs(2 * sample(T, u[o], v[o]) - 1)); // billow → cumulus
-            u[o] += F[o];
-          }
-          let c = (m - 0.66) * 4.0 + 0.5;
-          c = c < 0 ? 0 : c > 0.85 ? 0.85 : c; // cap: cores keep holes, never a flat fill
-          c = c * c * (3 - 2 * c) * att;
-          if (c > BAYER[((y & 7) << 3) | (x & 7)] / 64) {
-            const g = c * c;
-            const k = ink[g < 0.3 ? 0 : g < 0.6 ? 1 : 2];
-            data[p++] = k[0]; data[p++] = k[1]; data[p++] = k[2]; data[p++] = 255;
-          } else { data[p++] = 0; data[p++] = 0; data[p++] = 0; data[p++] = 0; }
+          const i = (y * W + x) * 4;
+          let L = (0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2]) / 255;
+          if (px[i + 3] === 0) L = light ? 1 : 0; // beyond the photo = clear sky
+          L = Math.min(1, Math.max(0, (L - LO) / (HI - LO)));
+          L = Math.pow(L, GAM);
+          const density = Math.min(light ? 1 - L : L, DMAX) * att;
+          if (density > BAYER[((y & 7) << 3) | (x & 7)] / 64) {
+            px[i] = ink[0]; px[i + 1] = ink[1]; px[i + 2] = ink[2]; px[i + 3] = 255;
+          } else { px[i + 3] = 0; }
         }
       }
-      ctx.putImageData(img, 0, 0);
+      ctx.putImageData(d, 0, 0);
     };
 
-    const loop = (tms: number) => {
-      if (tms - last >= FRAME_MS) { last = tms; render(tms / 1000); }
-      raf = requestAnimationFrame(loop);
-    };
     const ro = new ResizeObserver(() => {
       const w = parent.clientWidth, h = parent.clientHeight;
       if (!w || !h) return; // hidden pane — keep the old frame
       cv.width = Math.ceil(w / DOT); cv.height = Math.ceil(h / DOT);
-      img = ctx.createImageData(cv.width, cv.height);
-      render(reduced ? 120 : performance.now() / 1000);
+      render();
     });
-    ro.observe(parent);
-    if (run && !reduced) raf = requestAnimationFrame(loop);
-    return () => { cancelAnimationFrame(raf); ro.disconnect(); };
-  }, [dark, run]);
+    loadPhoto().then((img) => { if (!gone) { photo = img; ro.observe(parent); } }).catch(() => {});
+    return () => { gone = true; ro.disconnect(); };
+  }, [light]);
 
   return (
     <canvas ref={ref} aria-hidden
@@ -154,7 +122,7 @@ export function DitherClouds({ run = true }: { run?: boolean }) {
 }
 
 // Zenith scrim — sky darkens toward the top of the pane, so small text near the top
-// always clears the brightest cloud cores. Render it between the canvas and content.
+// always clears the brightest cloud masses. Render it between the canvas and content.
 export function CloudScrim() {
   return (
     <div aria-hidden className="pointer-events-none absolute inset-0" style={{
