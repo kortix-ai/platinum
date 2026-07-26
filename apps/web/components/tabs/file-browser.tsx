@@ -24,13 +24,13 @@ export function FileBrowser({ sandboxId }: { sandboxId: string }) {
   const parts = path.split('/').filter(Boolean);
 
   return (
-    <div className="frame flex min-h-0 flex-col bg-[var(--tb-panel,#101013)]">
+    <div className="flex min-h-0 flex-1 flex-col border border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)]">
       {/* breadcrumb */}
       <div className="flex h-8 shrink-0 items-center gap-1 overflow-x-auto border-b border-[var(--tb-border,#212126)] px-2.5 text-[11px] tabs-scroll">
         <button className="text-[var(--tb-mut,#6b6b72)] hover:text-[var(--tb-fg,#e4e4e7)]" onClick={() => setPath('/')}>/</button>
         {parts.map((p, i) => (
           <React.Fragment key={i}>
-            <span className="text-[var(--tb-mut,#6b6b72)]">/</span>
+            {i > 0 && <span className="text-[var(--tb-mut,#6b6b72)]">/</span>}
             <button className="truncate text-[var(--tb-dim,#a1a1aa)] hover:text-[var(--tb-fg,#e4e4e7)]" onClick={() => setPath('/' + parts.slice(0, i + 1).join('/'))}>{p}</button>
           </React.Fragment>
         ))}

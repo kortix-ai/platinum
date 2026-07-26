@@ -15,6 +15,7 @@ import {
 import { TerminalTab } from '@/components/tabs/terminal-tab';
 import { BrowserTab } from '@/components/tabs/browser-tab';
 import { NewTabPane } from '@/components/tabs/new-tab-pane';
+import { DitherClouds, CloudScrim } from '@/components/tabs/dither-clouds';
 import { TabSwitcher } from '@/components/tabs/tab-switcher';
 import { MobileKeybar } from '@/components/tabs/mobile-keybar';
 import { PrefsMenu } from '@/components/tabs/prefs-menu';
@@ -270,9 +271,10 @@ export default function TabsPage() {
             {t.kind === 'terminal' && <TerminalTab sandboxId={id!} session={t.session} active={t.key === activeKey} />}
             {t.kind === 'browser' && <BrowserTab sandboxId={id!} port={t.port} running={!!running} active={t.key === activeKey} />}
             {t.kind === 'new' && (
-              <NewTabPane sandboxId={id!} running={!!running} detached={detached} exposedPorts={sbx?.exposedPorts || []}
+              <NewTabPane sandboxId={id!} state={sbx?.state} name={sbx?.name} region={sbx?.region}
+                active={t.key === activeKey} detached={detached} titles={liveTitles} exposedPorts={sbx?.exposedPorts || []}
                 onTerminal={() => pickTerminal(t.key)} onReattach={(s) => pickReattach(t.key, s)}
-                onKill={killSession} onBrowser={(p) => pickBrowser(t.key, p)} />
+                onKill={killSession} onBrowser={(p) => pickBrowser(t.key, p)} onStart={startSandbox} />
             )}
           </div>
         ))}
@@ -304,33 +306,36 @@ export default function TabsPage() {
   );
 }
 
+// The gate screens (loading / unauth / error) wear the same dithered-clouds poster as
+// the new-tab chooser — it's the first thing you see, so the workspace opens on the
+// look instead of a flat placeholder. Themed like the workspace (prefs, not hardcoded).
 function Gate({ auth }: { auth: Auth }) {
-  if (auth === 'probing') {
-    return (
-      <div className="grid-bg flex h-[100dvh] w-full items-center justify-center bg-[#0a0a0c]">
-        <div className="flex flex-col items-center gap-4">
+  const prefs = usePrefs();
+  return (
+    <div className="relative flex h-[100dvh] w-full items-center justify-center overflow-hidden text-center"
+      style={{ ...(THEME_VARS[prefs.theme] as React.CSSProperties), background: 'var(--tb-bg)', color: 'var(--tb-fg)' }}>
+      <DitherClouds />
+      <CloudScrim />
+      {auth === 'probing' ? (
+        <div className="relative flex flex-col items-center gap-4">
           <div className="flex gap-1.5">
             {[0, 1, 2, 3].map((i) => (
-              <span key={i} className="h-2.5 w-2.5 animate-pulse bg-zinc-400" style={{ animationDelay: `${i * 160}ms`, animationDuration: '1s' }} />
+              <span key={i} className="h-2.5 w-2.5 animate-pulse bg-[var(--tb-dim,#a1a1aa)]" style={{ animationDelay: `${i * 160}ms`, animationDuration: '1s' }} />
             ))}
           </div>
-          <div className="text-[10px] uppercase tracking-[0.3em] text-[var(--tb-mut,#6b6b72)]">Platinum Tabs</div>
+          <div className="nt-shadow text-[10px] uppercase tracking-[0.3em] text-[var(--tb-dim,#a1a1aa)]">Platinum Tabs</div>
         </div>
-      </div>
-    );
-  }
-  const msg: Record<string, string> = {
-    unauth: 'Sign in to open this workspace.',
-    denied: 'You don’t have access to this sandbox.', notfound: 'Sandbox not found.',
-    error: 'Missing or invalid ?id=<sandbox> in the URL.',
-  };
-  return (
-    <div className="grid-bg flex h-[100dvh] w-full items-center justify-center bg-[#0a0a0c] text-center">
-      <div className="frame max-w-sm px-6 py-8">
-        <div className="mb-1 text-[11px] uppercase tracking-[0.2em] text-[var(--tb-mut,#6b6b72)]">Platinum Tabs</div>
-        <div className="text-[13px] text-[var(--tb-fg,#e4e4e7)]">{msg[auth]}</div>
-        <a href="/dashboard" className="link mt-4 inline-block text-[12px]">← Dashboard</a>
-      </div>
+      ) : (
+        <div className="relative max-w-sm border border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] px-6 py-8">
+          <div className="mb-1 text-[11px] uppercase tracking-[0.2em] text-[var(--tb-mut,#6b6b72)]">Platinum Tabs</div>
+          <div className="text-[13px] text-[var(--tb-fg,#e4e4e7)]">{{
+            unauth: 'Sign in to open this workspace.',
+            denied: 'You don’t have access to this sandbox.', notfound: 'Sandbox not found.',
+            error: 'Missing or invalid ?id=<sandbox> in the URL.',
+          }[auth as string]}</div>
+          <a href="/dashboard" className="link mt-4 inline-block text-[12px]">← Dashboard</a>
+        </div>
+      )}
     </div>
   );
 }

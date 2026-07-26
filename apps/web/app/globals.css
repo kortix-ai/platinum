@@ -369,6 +369,18 @@ select.input {
 .tabs-scroll { overflow-x: auto; scrollbar-width: none; -ms-overflow-style: none; overscroll-behavior-x: contain; }
 .tabs-scroll::-webkit-scrollbar { display: none; }
 
+/* ── /tabs new-tab chooser (poster over DitherClouds) ─────────────────────────
+ * .nt-rise: staggered section entrance (delay set inline per section).
+ * .nt-shadow: dense small-radius shadow layers ≈ a soft outline, so text laid
+ * directly on the dither field stays legible on the brightest cloud cores. */
+@keyframes nt-rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+.nt-rise { animation: nt-rise .45s cubic-bezier(.2, .7, .2, 1) both; }
+@media (prefers-reduced-motion: reduce) { .nt-rise { animation: none; } }
+.nt-shadow {
+  text-shadow: 0 1px 2px var(--tb-bg, #0a0a0c), 0 0 5px var(--tb-bg, #0a0a0c),
+    0 0 5px var(--tb-bg, #0a0a0c), 0 0 14px var(--tb-bg, #0a0a0c);
+}
+
 /* Mobile: a drawer is a FULL-SCREEN sheet ───────────────────────────────────
  * Below md there is no room for a peek of the page behind it, and the 6vw of
  * backdrop that used to be left over was too thin to aim at — so the panel
