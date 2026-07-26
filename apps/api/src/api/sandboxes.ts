@@ -13,7 +13,7 @@ import { db } from '../db/client';
 import { sandboxes, templates, hosts, snapshots, volumes, sandboxIdempotencyKeys } from '../db/schema';
 import { canonicalJson, sha256hex, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { audit as writeAudit } from '../audit';
-import { desc, inArray } from 'drizzle-orm';
+import { desc, inArray, or } from 'drizzle-orm';
 import { mintHmacToken } from '../hmac';
 import { execInvm, statFile, listDir, deletePath, mkdir, readFile, readFileRange, writeFile, shareRequest } from '../invmAgent';
 import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
@@ -28,6 +28,7 @@ import { schedule, scheduleOnHost, reserveCapacity, releaseCapacity, writeWithVs
 import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter } from '../regions';
+import { scopedSandboxIds } from '../sandboxScope';
 
 // The re-place lifecycle paths (start / clone / fork) all use the same atomic
 // fail-closed reserveCapacity() that cold-boot uses — 503 rather than physically
@@ -1008,6 +1009,23 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Only the id is needed, so this is one indexed point lookup, not loadSbx.
     // Cycles need no check: a parent must already exist and parent_id is never
     // reassigned, so the graph can only ever be a forest.
+    // A `sandbox:<id>` key may only create CHILDREN of the sandbox it is scoped
+    // to. Without this, a scoped key could spawn free-floating sandboxes that
+    // fall outside its own scope — compute it creates but can never see or
+    // delete again. An explicit parent_id must match; an omitted one is filled
+    // in rather than rejected, so the common call ("give me another box") does
+    // the safe thing by default.
+    const keyRoots = scopedSandboxIds(auth.scopes);
+    if (keyRoots.length) {
+      if (!raw.parent_id) {
+        raw.parent_id = keyRoots[0];
+      } else if (!keyRoots.includes(raw.parent_id)) {
+        return c.json({
+          error: `this API key is scoped to sandbox ${keyRoots.join(', ')} — a new sandbox must be its direct child`,
+          code: 'sandbox_out_of_scope',
+        }, 403);
+      }
+    }
     if (raw.parent_id) {
       const [parent] = await db.select({ id: sandboxes.id })
         .from(sandboxes)
@@ -1734,9 +1752,19 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const parentFilter = parentQ === undefined ? sqlExpr`true`
       : parentQ === 'none' || parentQ === 'null' ? sqlExpr`parent_id IS NULL`
       : eq(sandboxes.parentId, parentQ);
+    // A `sandbox:<id>` key sees ONLY its own sandbox and that sandbox's
+    // children — never the rest of the org's list. Applied as a WHERE clause,
+    // not a post-filter, so pagination counts stay honest.
+    // inArray(), NOT a raw `IN ${array}` — drizzle does not expand a JS array
+    // inside a raw sql template, and that exact mistake once 500'd every create.
+    const listRoots = scopedSandboxIds(auth.scopes);
+    const scopeFilter = listRoots.length
+      ? or(inArray(sandboxes.id, listRoots), inArray(sandboxes.parentId, listRoots))
+      : sqlExpr`true`;
     const where = and(
       adminCrossOrg ? sqlExpr`true` : eq(sandboxes.orgId, orgId),
       sqlExpr`deleted_at IS NULL`,
+      scopeFilter,
       parentFilter,
       stateFilter ? eq(sandboxes.state, stateFilter as any) : sqlExpr`true`,
       // Hide pool VMs from normal callers — they're internal. Admin sees

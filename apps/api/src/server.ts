@@ -6,6 +6,7 @@ import { denyUnlessBootstrapped } from './hostBootstrapAuth';
 import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx } from './auth';
 import { requiredScope, scopeAllows, terminalScopeAllowed } from './scopes';
+import { scopedSandboxIds, inScope, sandboxIdFromPath } from './sandboxScope';
 import { hostConfinementDenial } from './hostConfinement';
 import { preAuthGate, rateLimitCounters, rateAllow } from './rateLimit';
 import { AuthOverloadedError, authSemaphoreCounters, withAuthSlot } from './authSemaphore';
@@ -1104,7 +1105,26 @@ app.use('/v1/*', async (c: any, next: any) => {
   const path = new URL(c.req.url).pathname;
   if (method === 'GET' && (path === '/v1/auth/me' || path === '/v1/auth/whoami')) return next();
   const { resource, action } = requiredScope(method, path);
-  if (resource && scopeAllows(auth.scopes, resource, action)) return next();
+  if (resource && scopeAllows(auth.scopes, resource, action)) {
+    // Object-level confinement for `sandbox:<id>` keys. scopeAllows above only
+    // answered "may this key touch the sandboxes route group"; this answers "may
+    // it touch THIS sandbox", which needs the row. Anything addressing a
+    // specific sandbox must be the scoped sandbox or one of its children.
+    // Collection routes (list, create) carry no id and are confined inside
+    // sandboxes.ts instead — list is filtered to the subtree, create is forced
+    // to parent inside it.
+    const roots = scopedSandboxIds(auth.scopes);
+    if (roots.length) {
+      const target = sandboxIdFromPath(path);
+      if (target && !(await inScope(target, roots))) {
+        return c.json({
+          error: `this API key is scoped to sandbox ${roots.join(', ')} and its children`,
+          code: 'sandbox_out_of_scope',
+        }, 403);
+      }
+    }
+    return next();
+  }
   return c.json({
     error: resource
       ? `this API key is not authorized for ${resource}:${action} — its scopes are [${auth.scopes.join(', ')}]`
@@ -1823,6 +1843,17 @@ const server = Bun.serve({
       // would be handed a shell.
       if (!terminalScopeAllowed(auth)) {
         return new Response('insufficient_scope: terminal requires sandboxes:write', { status: 403 });
+      }
+      // Object-level confinement, for the same short-circuit reason as above: a
+      // `sandbox:<id>` key passes the scope check (it IS a sandboxes:write-class
+      // credential), so without this it would be handed a root PTY on ANY
+      // sandbox in the org. A shell is the most powerful thing this API grants —
+      // it must be confined to the scoped sandbox and its children.
+      {
+        const termRoots = scopedSandboxIds(auth.scopes);
+        if (termRoots.length && !(await inScope(sandboxId, termRoots))) {
+          return new Response('forbidden: this API key is scoped to another sandbox', { status: 403 });
+        }
       }
       // Sandbox ownership check — org callers can only terminal into their own
       // sandboxes. Admin bypasses (sees every org).
