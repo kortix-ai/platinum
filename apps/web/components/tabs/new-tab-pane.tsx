@@ -65,7 +65,7 @@ export function NewTabPane({
 
   return (
     <div className="relative h-full w-full overflow-hidden bg-[var(--tb-bg,#0a0a0c)]">
-      <DitherClouds run={active} />
+      <DitherClouds />
       <CloudScrim />
       <div className="absolute inset-0 overflow-y-auto">
         <div className="relative mx-auto flex min-h-full w-full max-w-2xl flex-col gap-6 px-5 pb-6">
