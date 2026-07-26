@@ -373,6 +373,12 @@ select.input {
  * .nt-rise: staggered section entrance (delay set inline per section).
  * .nt-shadow: dense small-radius shadow layers ≈ a soft outline, so text laid
  * directly on the dither field stays legible on the brightest cloud cores. */
+/* Tab-strip close ✕ — hover-revealed on pointer devices, but ALWAYS visible where
+ * hover doesn't exist (touch): an invisible close button is no close button. */
+.tab-x { opacity: 0; }
+.group:hover .tab-x, .tab-x:focus-visible { opacity: 1; }
+@media (hover: none) { .tab-x { opacity: 0.7; } }
+
 @keyframes nt-rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
 .nt-rise { animation: nt-rise .45s cubic-bezier(.2, .7, .2, 1) both; }
 @media (prefers-reduced-motion: reduce) { .nt-rise { animation: none; } }

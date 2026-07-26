@@ -33,18 +33,20 @@ export function NewTabPane({
   active: boolean;
   exposedPorts: number[];
   detached: string[];
-  titles: Record<string, string>;
+  titles: Record<string, { title: string; busy: boolean }>;
   onTerminal: () => void;
   onReattach: (session: string) => void;
   onKill: (session: string) => void;
   onBrowser: (port: number) => void;
-  onStart: () => void;
+  onStart: () => Promise<unknown>;
 }) {
   const running = state === 'running';
   const transition = TRANSITIONS.has(state || '');
   const [live, setLive] = useState<number[] | null>(null); // ports LISTENING in the box (null = scanning)
   const [port, setPort] = useState('');
   const [starting, setStarting] = useState(false); // Start clicked; the 5s state poll hasn't caught up yet
+  const [startErr, setStartErr] = useState(false);
+  const [armKill, setArmKill] = useState<string | null>(null); // detached session armed for a 2nd kill tap
 
   useEffect(() => {
     if (!active || !running) { if (!running) setLive(null); return; }
@@ -57,7 +59,19 @@ export function NewTabPane({
     return () => { stop = true; clearInterval(iv); };
   }, [sandboxId, active, running]);
 
-  useEffect(() => { if (running || transition) setStarting(false); }, [running, transition]);
+  useEffect(() => { if (running || transition) { setStarting(false); setStartErr(false); } }, [running, transition]);
+  // watchdog: if the start call succeeded but state never leaves 'stopped' (capacity
+  // wait, lost poll), un-stick the button so the user can retry instead of staring at
+  // an eternal "Starting…"
+  useEffect(() => {
+    if (!starting) return;
+    const t = setTimeout(() => { setStarting(false); setStartErr(true); }, 25000);
+    return () => clearTimeout(t);
+  }, [starting]);
+  const doStart = () => {
+    setStartErr(false); setStarting(true);
+    onStart().catch(() => { setStarting(false); setStartErr(true); });
+  };
 
   const ports = Array.from(new Set([...(live || []), ...exposedPorts])).sort((a, b) => a - b);
   const submit = () => { const p = parseInt(port, 10); if (p >= 1 && p <= 65535) onBrowser(p); };
@@ -83,14 +97,16 @@ export function NewTabPane({
 
           <div className="nt-rise flex flex-col gap-2" style={{ animationDelay: '60ms' }}>
             {!running && (
-              <button autoFocus disabled={busy} onClick={() => { setStarting(true); onStart(); }}
+              <button autoFocus disabled={busy} onClick={doStart}
                 className={CARD + (busy ? ' opacity-70' : '')}>
                 <span className={'w-9 shrink-0 whitespace-nowrap text-center text-[17px] text-[var(--tb-dim,#a1a1aa)]' + (busy ? ' animate-pulse' : '')}>▶</span>
                 <span className="min-w-0">
                   <span className="block text-[13px] text-[var(--tb-fg,#e4e4e7)]">
-                    {busy ? (state === 'resuming' || state === 'restoring' ? 'Resuming…' : 'Starting…') : 'Start sandbox'}
+                    {busy ? (state === 'resuming' || state === 'restoring' ? 'Resuming…' : 'Starting…') : startErr ? 'Start failed — retry' : 'Start sandbox'}
                   </span>
-                  <span className="block truncate text-[11px] text-[var(--tb-mut,#6b6b72)]">terminals and previews need the sandbox up</span>
+                  <span className="block truncate text-[11px] text-[var(--tb-mut,#6b6b72)]">
+                    {startErr ? 'the start call didn’t go through — tap to try again' : 'terminals and previews need the sandbox up'}
+                  </span>
                 </span>
                 {!busy && <kbd className={KBD}>↵</kbd>}
               </button>
@@ -113,10 +129,20 @@ export function NewTabPane({
                   <div key={s} className="flex items-center border border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] transition-colors hover:border-[var(--tb-dim,#a1a1aa)]">
                     <button className="flex min-w-0 flex-1 items-center gap-2.5 px-3 py-2.5 text-left" onClick={() => onReattach(s)}>
                       <span className="shrink-0 text-[var(--tb-mut,#6b6b72)]">↺</span>
-                      <span className="truncate text-[12px] text-[var(--tb-fg,#e4e4e7)]">{titles[s] || 'shell'}</span>
+                      <span className="truncate text-[12px] text-[var(--tb-fg,#e4e4e7)]">{titles[s]?.title || 'shell'}</span>
                       <span className="shrink-0 font-mono text-[10px] text-[var(--tb-mut,#6b6b72)]">{s}</span>
                     </button>
-                    <button className="icon-btn danger mr-1.5 shrink-0" title="kill session" onClick={() => onKill(s)}>✕</button>
+                    {/* killing a detached session is irreversible — arm on first tap when
+                        something is running in it, 44px-min target either way */}
+                    <button
+                      className={'mr-1 flex h-10 shrink-0 items-center justify-center px-3 text-[12px] ' + (armKill === s ? 'text-red-400' : 'text-[var(--tb-mut,#6b6b72)] hover:text-red-400')}
+                      title="kill session"
+                      onClick={() => {
+                        if (titles[s]?.busy && armKill !== s) { setArmKill(s); setTimeout(() => setArmKill((v) => (v === s ? null : v)), 2000); return; }
+                        setArmKill(null); onKill(s);
+                      }}>
+                      {armKill === s ? 'kill?' : '✕'}
+                    </button>
                   </div>
                 ))}
               </div>
@@ -136,11 +162,17 @@ export function NewTabPane({
                 {live === null && ports.length === 0 && [0, 1, 2].map((i) => (
                   <span key={i} className="h-[30px] w-14 animate-pulse border border-[var(--tb-border,#212126)] bg-[var(--tb-hover,#ffffff14)]" style={{ animationDelay: `${i * 150}ms` }} />
                 ))}
-                <input
-                  className="w-24 border border-dashed border-[var(--tb-border,#212126)] bg-transparent px-2.5 py-1.5 font-mono text-[12px] text-[var(--tb-fg,#e4e4e7)] placeholder:text-[var(--tb-mut,#6b6b72)] focus:border-solid focus:border-[var(--tb-dim,#a1a1aa)] focus:outline-none"
-                  inputMode="numeric" placeholder=":port" title="open any port — Enter" value={port}
-                  onChange={(e) => setPort(e.target.value.replace(/[^0-9]/g, ''))}
-                  onKeyDown={(e) => { if (e.key === 'Enter') submit(); }} />
+                <span className="flex items-stretch">
+                  <input
+                    className="w-24 border border-dashed border-[var(--tb-border,#212126)] bg-transparent px-2.5 py-1.5 font-mono text-[12px] text-[var(--tb-fg,#e4e4e7)] placeholder:text-[var(--tb-mut,#6b6b72)] focus:border-solid focus:border-[var(--tb-dim,#a1a1aa)] focus:outline-none"
+                    inputMode="numeric" enterKeyHint="go" placeholder=":port" title="open any port — Enter" value={port}
+                    onChange={(e) => setPort(e.target.value.replace(/[^0-9]/g, ''))}
+                    onKeyDown={(e) => { if (e.key === 'Enter') submit(); }} />
+                  {/* the iOS numeric pad has no return key — give the value a button */}
+                  {port && (
+                    <button className="border border-l-0 border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] px-2.5 font-mono text-[12px] text-[var(--tb-fg,#e4e4e7)]" onClick={submit}>→</button>
+                  )}
+                </span>
               </div>
               {live !== null && ports.length === 0 && (
                 <div className="mt-2 text-[11px] text-[var(--tb-mut,#6b6b72)]">no listening ports yet — start a server and its chip appears here</div>

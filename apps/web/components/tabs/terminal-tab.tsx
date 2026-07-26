@@ -13,15 +13,23 @@
 // host-agent / invm-agent change needed — the app sees the true window size + SIGWINCH.
 
 import React, { useEffect, useRef, useState } from 'react';
-import { wsBase, loadXterm, uploadPaste, exec, ensureEnhancedShell, IMG_EXT, registerTerm, unregisterTerm } from './lib';
+import { wsBase, loadXterm, uploadPaste, exec, ensureEnhancedShell, hasTmuxSession, IMG_EXT, registerTerm, unregisterTerm } from './lib';
 import { getPrefs, usePrefs, xtermTheme } from './prefs';
+
+// next/font only exposes JetBrains Mono through a CSS var — xterm's renderer needs a
+// concrete font-family list or it silently falls back to the default mono.
+function monoFamily(): string {
+  let v = '';
+  try { v = getComputedStyle(document.documentElement).getPropertyValue('--font-jetbrains').trim(); } catch {}
+  return (v ? v + ', ' : '') + 'ui-monospace, Menlo, monospace';
+}
 
 // Each terminal tab owns a stable tmux session name (pt-<key>). On connect we
 // attach-or-create it, so the shell (and anything running in it, e.g. Claude Code)
 // SURVIVES browser close / refresh / reconnect — the tmux server keeps it detached,
 // and reopening /tabs reattaches to the same live session with full scrollback.
 // Falls back to plain bash where tmux isn't installed (no persistence, still works).
-type Props = { sandboxId: string; session: string; active: boolean };
+type Props = { sandboxId: string; session: string; active: boolean; running: boolean; onStart: () => void; onSessionGone: (session: string) => void };
 
 // tmux switches the terminal to its alternate screen buffer when a client attaches
 // (create OR reattach). We use that as the "screen is ready, reveal it" signal.
@@ -47,8 +55,11 @@ function indexOfBytes(hay: Uint8Array, needle: number[]): number {
   return -1;
 }
 
-export function TerminalTab({ sandboxId, session, active }: Props) {
+export function TerminalTab({ sandboxId, session, active, running, onStart, onSessionGone }: Props) {
   const prefs = usePrefs();
+  const runningRef = useRef(running);
+  runningRef.current = running;
+  const [gone, setGone] = useState(false); // session was killed on another device
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<any>(null);
   const fitRef = useRef<any>(null);
@@ -102,8 +113,18 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
     resizeTimer.current = setTimeout(() => { resizeTimer.current = null; applySize(); }, 180);
   };
 
-  const connect = () => {
+  const connect = async () => {
     if (disposedRef.current) return;
+    // Don't hammer a stopped box — the running-effect below reconnects on start.
+    if (!runningRef.current) { setStatus('closed'); return; }
+    // RE-attach only: if another device ✕-killed this session, `new-session -A` would
+    // resurrect it as an empty impostor shell — probe first. exec failure = unknown →
+    // proceed (never brick on a flaky probe); a definite "no" ends this tab.
+    if (reconnectRef.current.tries > 0 && sessRef.current) {
+      const exists = await hasTmuxSession(sandboxId, sessRef.current);
+      if (disposedRef.current) return;
+      if (exists === false) { setGone(true); setStatus('closed'); return; }
+    }
     setStatus('connecting');
     const url = `${wsBase()}/v1/sandboxes/${sandboxId}/terminal`;
     let ws: WebSocket;
@@ -184,11 +205,20 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
   const scheduleReconnect = () => {
     const r = reconnectRef.current;
     if (disposedRef.current || r.timer) return;
-    const delay = Math.min(8000, 500 * 2 ** r.tries);
     r.tries++;
+    // Box not running: don't loop against a wall — the running-effect reconnects when
+    // it comes back. The overlay below explains and offers start.
+    if (!runningRef.current) { setStatus('closed'); return; }
+    const delay = Math.min(8000, 500 * 2 ** r.tries);
     setNote(`disconnected — reconnecting…`);
     r.timer = setTimeout(() => { r.timer = null; connect(); }, delay);
   };
+
+  // Box came back (or first became) running while this tab sat disconnected → reconnect.
+  useEffect(() => {
+    if (running && !gone && !disposedRef.current && status === 'closed' && !reconnectRef.current.timer) connect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [running]);
 
   // ── mount xterm + WS ─────────────────────────────────────────────────────────
   useEffect(() => {
@@ -261,7 +291,7 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       const W = window as any;
       const pr = getPrefs();
       const term = new W.Terminal({
-        fontFamily: 'JetBrains Mono, ui-monospace, monospace', fontSize: pr.fontSize,
+        fontFamily: monoFamily(), fontSize: pr.fontSize,
         // 1.0 = glyph cells tile with no vertical gap, so Claude Code's block-art logo
         // and box-drawing borders join cleanly (1.1 left seams between rows).
         lineHeight: 1.0,
@@ -307,6 +337,12 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       // Returning to the tab clears any leaked mouse/focus tracking so the screen isn't
       // spewing reports.
       window.addEventListener('focus', onFocusReset);
+
+      // Whatever happens to the connection, never leave the loader dots spinning
+      // forever — a tab mounted against a stopped box never reaches onopen (where the
+      // 1.8s fallback used to be armed), so arm a mount-level fallback too.
+      if (readyTimer.current) clearTimeout(readyTimer.current);
+      readyTimer.current = setTimeout(markReady, 4000);
 
       // enhanced shell: provision ble.sh (idempotent) BEFORE connecting so the launch
       // can use it. Best-effort — falls back to plain bash if not ready / unsupported.
@@ -417,7 +453,14 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
   // Register an imperative handle (keyed by the tmux session) so the mobile key-bar
   // can drive this terminal when it's the active tab.
   useEffect(() => {
-    registerTerm(session, { send, pasteImage, copy: copyOut, focus: () => termRef.current?.focus() });
+    registerTerm(session, {
+      send,
+      // paste MUST go through xterm — it wraps in bracketed-paste markers when the app
+      // has the mode on (Claude Code does), so a multi-line clipboard doesn't submit
+      // the prompt at the first newline.
+      paste: (s: string) => { try { termRef.current?.paste(s); } catch { send(s); } },
+      pasteImage, copy: copyOut, focus: () => termRef.current?.focus(),
+    });
     return () => unregisterTerm(session);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session]);
@@ -436,7 +479,28 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
           </div>
         </div>
       )}
-      {ready && (status !== 'open' || note) && (
+      {/* another device ✕-killed this session — dead end, offer a clean exit */}
+      {gone && (
+        <div className="absolute inset-0 z-20 flex items-center justify-center" style={{ backgroundColor: xtermTheme(prefs.termScheme, prefs.theme).background }}>
+          <div className="border border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] px-5 py-4 text-center">
+            <div className="text-[12px] text-[var(--tb-fg,#e4e4e7)]">session ended on another device</div>
+            <button onClick={() => onSessionGone(session)} className="btn-secondary mt-3 h-8 px-3 text-[12px]">Close tab</button>
+          </div>
+        </div>
+      )}
+      {/* box down — explain instead of an eternal "reconnecting…". A floating card,
+          NOT a full cover: the frozen screen stays readable (coming back to read what
+          Claude finished before auto-stop must not require resuming billing). */}
+      {!gone && !running && (
+        <div className="pointer-events-none absolute inset-x-0 top-6 z-20 flex justify-center">
+          <div className="pointer-events-auto border border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] px-4 py-3 text-center shadow-lg">
+            <div className="text-[12px] text-[var(--tb-fg,#e4e4e7)]">sandbox isn’t running</div>
+            <div className="mt-0.5 text-[11px] text-[var(--tb-mut,#6b6b72)]">the screen below is frozen — it reconnects on start</div>
+            <button onClick={onStart} className="btn-secondary mt-2 h-8 px-3 text-[12px]">▶ Start sandbox</button>
+          </div>
+        </div>
+      )}
+      {ready && !gone && running && (status !== 'open' || note) && (
         <div className="pointer-events-none absolute right-2 top-2 z-10 flex items-center gap-1.5 border border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] px-2 py-1 text-[10px] uppercase tracking-wider text-[var(--tb-dim,#a1a1aa)]">
           <span className={'inline-block h-1.5 w-1.5 ' + (status === 'open' ? 'bg-emerald-400' : status === 'connecting' ? 'bg-amber-400' : 'bg-red-400')} />
           {note || (status === 'connecting' ? 'connecting…' : 'disconnected')}

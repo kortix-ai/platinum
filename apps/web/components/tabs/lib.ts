@@ -20,7 +20,7 @@ export type Tab =
 // Terminal tabs register an imperative handle (keyed by their tmux session) so the
 // mobile key-bar can drive the ACTIVE terminal (send keys, paste an image, focus)
 // without prop-drilling refs through the tab layout.
-export type TermHandle = { send: (s: string) => void; pasteImage: (b: Blob) => Promise<void>; copy: () => void; focus: () => void };
+export type TermHandle = { send: (s: string) => void; paste: (s: string) => void; pasteImage: (b: Blob) => Promise<void>; copy: () => void; focus: () => void };
 const termRegistry = new Map<string, TermHandle>();
 export function registerTerm(key: string, h: TermHandle) { termRegistry.set(key, h); }
 export function unregisterTerm(key: string) { termRegistry.delete(key); }
@@ -123,9 +123,17 @@ const PT_BLERC = [
 // bash). If ble.sh isn't installed yet, fires the install in the BACKGROUND (curl + xz
 // can exceed the exec window) so it's ready next connect, and returns '' → plain bash.
 const shellRcReady = new Map<string, string>(); // sandboxId → abs rc path, once ble.sh is confirmed present
+const shellInFlight = new Map<string, Promise<string>>(); // dedup: N tabs mounting at once share one probe/install
 export async function ensureEnhancedShell(sandboxId: string): Promise<string> {
   const cached = shellRcReady.get(sandboxId);
   if (cached) return cached; // reconnects skip the round-trips
+  const pending = shellInFlight.get(sandboxId);
+  if (pending) return pending;
+  const p = ensureEnhancedShellInner(sandboxId).finally(() => shellInFlight.delete(sandboxId));
+  shellInFlight.set(sandboxId, p);
+  return p;
+}
+async function ensureEnhancedShellInner(sandboxId: string): Promise<string> {
   const b64 = typeof btoa !== 'undefined' ? btoa(PT_BLERC) : Buffer.from(PT_BLERC).toString('base64');
   const { stdout: home } = await exec(sandboxId, `mkdir -p ~/.pt-shell && echo ${b64} | base64 -d > ~/.pt-shell/blerc && printf %s "$HOME"`).catch(() => ({ stdout: '' } as any));
   const rc = `${(home || '/root').trim() || '/root'}/.pt-shell/blerc`;
@@ -140,17 +148,61 @@ const LAYOUT_PATH = '/root/.pt-tabs.json';
 // Serialized tab (no runtime fields like `key`/`url`): terminal→session, browser→port.
 export type TabDesc = { kind: 'terminal'; session: string; title?: string } | { kind: 'browser'; port: number; title?: string };
 
-export async function loadLayout(sandboxId: string): Promise<TabDesc[] | null> {
-  try {
-    const { stdout } = await exec(sandboxId, `cat ${LAYOUT_PATH} 2>/dev/null || true`);
-    const j = JSON.parse(stdout.trim());
-    return Array.isArray(j) ? j : null;
-  } catch { return null; }
+// Anything in the box can rewrite the layout file (a Claude run, a truncated write) —
+// validate every entry or a corrupt file bricks the workspace on every reload. Drops
+// non-conforming entries; caps the list. Distinguishes READ FAILURE (exec down /
+// timeout — `ok:false`, caller must NOT overwrite the file) from file absence
+// (`ok:true, layout:null` — safe to start fresh and save over it).
+export type LayoutRead = { ok: boolean; layout: TabDesc[] | null };
+const SESSION_RE = /^pt-[A-Za-z0-9_-]{1,64}$/;
+function validateLayout(j: unknown): TabDesc[] | null {
+  if (!Array.isArray(j)) return null;
+  const out: TabDesc[] = [];
+  for (const d of j.slice(0, 20)) {
+    if (!d || typeof d !== 'object') continue;
+    const title = typeof (d as any).title === 'string' ? (d as any).title.slice(0, 120) : undefined;
+    if ((d as any).kind === 'terminal' && SESSION_RE.test((d as any).session)) {
+      if (!out.some((t) => t.kind === 'terminal' && t.session === (d as any).session)) out.push({ kind: 'terminal', session: (d as any).session, title });
+    } else if ((d as any).kind === 'browser' && Number.isInteger((d as any).port) && (d as any).port >= 1 && (d as any).port <= 65535) {
+      out.push({ kind: 'browser', port: (d as any).port, title });
+    }
+  }
+  return out.length ? out : null;
 }
-export async function saveLayout(sandboxId: string, tabs: TabDesc[]): Promise<void> {
+export async function loadLayout(sandboxId: string): Promise<LayoutRead> {
+  // The absent-file case must be POSITIVELY identified (sentinel echo) — an in-box
+  // exec failure/timeout comes back as HTTP 200 with ok:false + empty stdout, and
+  // treating that as "no file" is how a wedged box got its real layout overwritten.
+  let r: { ok: boolean; stdout: string };
+  try { r = await exec(sandboxId, `if [ -f ${LAYOUT_PATH} ]; then cat ${LAYOUT_PATH}; else echo __PT_NO_FILE__; fi`); }
+  catch { return { ok: false, layout: null }; }
+  if (!r.ok) return { ok: false, layout: null };
+  if (r.stdout.includes('__PT_NO_FILE__')) return { ok: true, layout: null };
+  try { return { ok: true, layout: validateLayout(JSON.parse(r.stdout.trim())) }; }
+  catch { return { ok: true, layout: null }; } // corrupt file — fine to overwrite
+}
+export async function saveLayout(sandboxId: string, tabs: TabDesc[], opts?: { keepalive?: boolean }): Promise<void> {
   await fetch(`/v1/sandboxes/${sandboxId}/files?path=${encodeURIComponent(LAYOUT_PATH)}`, {
-    method: 'PUT', credentials: 'include', body: JSON.stringify(tabs),
+    method: 'PUT', credentials: 'include', body: JSON.stringify(tabs), keepalive: opts?.keepalive,
   }).catch(() => {});
+}
+// Does this tmux session still exist? Used before a RE-attach: another device may have
+// ✕-killed it, and blindly running `new-session -A` would resurrect it as an empty
+// impostor shell. Returns null when the probe itself failed (box stopped, exec down) —
+// the caller should treat that as "unknown", not "gone".
+export async function hasTmuxSession(sandboxId: string, session: string): Promise<boolean | null> {
+  const s = session.replace(/[^A-Za-z0-9_-]/g, '');
+  // Only "tmux server up AND this session absent" is a definite no. No tmux binary
+  // (plain-bash fallback boxes) and no server at all (cold boot lost it; or the killed
+  // session was the server's last, taking the server down) must read as UNKNOWN —
+  // `new-session -A` recreating there is the settled restore behavior, not a bug.
+  try {
+    const { stdout } = await exec(sandboxId,
+      `if ! command -v tmux >/dev/null 2>&1; then echo notmux; elif ! tmux ls >/dev/null 2>&1; then echo noserver; elif tmux has-session -t ${s} 2>/dev/null; then echo yes; else echo no; fi`);
+    if (stdout.includes('yes')) return true;
+    if (stdout.includes('notmux') || stdout.includes('noserver')) return null;
+    return stdout.includes('no') ? false : null;
+  } catch { return null; }
 }
 export async function listTmux(sandboxId: string): Promise<string[]> {
   try {

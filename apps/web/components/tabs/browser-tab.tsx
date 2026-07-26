@@ -18,6 +18,8 @@ export function BrowserTab({ sandboxId, port, running, active }: Props) {
   const [nonce, setNonce] = useState(0); // reload key
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const [loaded, setLoaded] = useState(false);
+  const [slow, setSlow] = useState(false); // only show the "blank?" hint after a beat
+  const attemptsRef = useRef(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -25,13 +27,36 @@ export function BrowserTab({ sandboxId, port, running, active }: Props) {
     if (!running) { setErr('stopped'); return; }
     // Idempotent: exposing an already-exposed port just returns its URL + a fresh token.
     api.post<{ url: string }>(`/v1/sandboxes/${sandboxId}/expose`, { port, public: false })
-      .then((r) => { if (!cancelled) { setUrl(r.url); setErr(null); } })
-      .catch((e: any) => { if (!cancelled) setErr(e?.status === 409 ? 'stopped' : 'expose-failed'); });
+      .then((r) => { if (!cancelled) { attemptsRef.current = 0; setUrl(r.url); setErr(null); } })
+      .catch((e: any) => {
+        if (cancelled) return;
+        setErr(e?.status === 409 ? 'stopped' : 'expose-failed');
+        // A restored tab often races the resume window (poll says running, host not
+        // serving yet) — a one-shot failure was permanent until manual ↻. Retry a few
+        // times with backoff before settling on the error state.
+        if (e?.status !== 409 && attemptsRef.current < 3) {
+          const wait = 1000 * 2 ** attemptsRef.current;
+          attemptsRef.current++;
+          setTimeout(() => { if (!cancelled) setNonce((n) => n + 1); }, wait);
+        }
+      });
     return () => { cancelled = true; };
   }, [sandboxId, port, running, nonce]);
 
+  // switching to a failed tab is intent — give it one fresh attempt
+  useEffect(() => {
+    if (active && err === 'expose-failed') { attemptsRef.current = 0; setErr(null); setNonce((n) => n + 1); }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active]);
+
+  useEffect(() => {
+    if (loaded || err || !url) { setSlow(false); return; }
+    const t = setTimeout(() => setSlow(true), 4000);
+    return () => clearTimeout(t);
+  }, [loaded, err, url, nonce]);
+
   const openExternal = () => { if (url) window.open(url, '_blank', 'noopener'); };
-  const reload = () => { setLoaded(false); setNonce((n) => n + 1); };
+  const reload = () => { setLoaded(false); attemptsRef.current = 0; setNonce((n) => n + 1); };
 
   return (
     <div className="flex h-full w-full flex-col bg-[var(--tb-bg,#0a0a0c)]">
@@ -56,13 +81,17 @@ export function BrowserTab({ sandboxId, port, running, active }: Props) {
               ref={iframeRef}
               src={url}
               onLoad={() => setLoaded(true)}
-              className="h-full w-full border-0 bg-white"
+              // transparent until the page paints — a hardcoded white pane used to
+              // flash into the dark workspace on every open
+              className="h-full w-full border-0"
+              style={{ background: loaded ? '#fff' : 'transparent' }}
               // Cross-origin (sbx vs app) → already isolated by SOP; keep it tight.
               sandbox="allow-scripts allow-forms allow-same-origin allow-popups allow-modals allow-downloads"
               allow="clipboard-read; clipboard-write; fullscreen"
             />
-            {/* hint overlay if the framed app refuses embedding (blank iframe) */}
-            {!loaded && (
+            {/* hint overlay if the framed app refuses embedding (blank iframe) — only
+                after a grace period, or every slow dev server "blocks embedding" */}
+            {!loaded && slow && (
               <div className="pointer-events-none absolute inset-x-0 bottom-2 flex justify-center">
                 <div className="pointer-events-auto border border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] px-2.5 py-1 text-[10px] text-[var(--tb-dim,#a1a1aa)]">
                   blank? this app may block embedding —{' '}
