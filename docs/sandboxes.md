@@ -151,6 +151,65 @@ curl "$PT_API_URL/v1/sandboxes?state=running&limit=100" -H "Authorization: Beare
 
 Query params: `state`, `limit` (default 50, max 200), `offset`, and `paginated=true`. Results are org-scoped.
 
+## Parent and child sandboxes
+
+A sandbox can be the child of another sandbox. Set `parent_id` at create time. A sandbox without a `parent_id` is a top-level sandbox.
+
+Use this to group related sandboxes. An agent working inside a sandbox can create child sandboxes and manage only those.
+
+```ts
+const child = await client.sandboxes.create({ template: "pt-base", parent_id: parent.id });
+const kids = await client.sandboxes.children(parent.id);
+```
+
+```python
+child = client.sandboxes.create(template="pt-base", parent_id=parent["id"])
+kids = client.sandboxes.children(parent["id"])
+```
+
+```bash
+pt sandbox create -t pt-base --parent sbx_01K…
+pt sandbox children sbx_01K…
+```
+
+```curl
+curl -X POST "$PT_API_URL/v1/sandboxes" -H "Authorization: Bearer $PT_TOKEN" \
+  -H 'Content-Type: application/json' -d '{"template":"pt-base","parent_id":"sbx_01K…"}'
+curl "$PT_API_URL/v1/sandboxes/$SBX/children" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+The parent must be running and in the same organization. A missing parent returns 404.
+
+`parent_id` is set once at create. You cannot move a sandbox to a different parent.
+
+List sandboxes by position in the tree with `parent_id`:
+
+```ts
+const children = await client.sandboxes.list({ parent_id: parent.id });
+const roots = await client.sandboxes.list({ rootsOnly: true });
+```
+
+```python
+children = client.sandboxes.list(parent_id=parent["id"])["rows"]
+roots = client.sandboxes.list(roots_only=True)["rows"]
+```
+
+```bash
+pt sandbox list --parent sbx_01K…
+pt sandbox list --roots
+```
+
+```curl
+curl "$PT_API_URL/v1/sandboxes?parent_id=$SBX" -H "Authorization: Bearer $PT_TOKEN"
+curl "$PT_API_URL/v1/sandboxes?parent_id=none" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+The default list is unchanged. Without `parent_id` you get every sandbox in the organization.
+
+**Warning:** delete children before the parent. Deleting a parent that still has live children returns 409. The response names the blocking children.
+
+Deleting a sandbox never deletes its children.
+
 ## Get
 
 ```ts

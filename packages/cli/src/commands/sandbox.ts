@@ -57,12 +57,33 @@ async function waitFor(ctx: Ctx, id: string, state: string, timeoutMs: number): 
 
 const list = defineCommand({
   meta: { name: 'list', description: 'List sandboxes.' },
-  args: { ...GLOBAL_ARGS, state: { type: 'string', description: 'Filter by state (running, stopped, …)' }, limit: { type: 'string', description: 'Max rows (default 50)' } },
+  args: {
+    ...GLOBAL_ARGS,
+    state: { type: 'string', description: 'Filter by state (running, stopped, …)' },
+    parent: { type: 'string', description: 'Only children of this sandbox' },
+    roots: { type: 'boolean', description: 'Only top-level sandboxes (no parent)' },
+    limit: { type: 'string', description: 'Max rows (default 50)' },
+  },
   run: handler(async (ctx, args) => {
     const q: Record<string, unknown> = { paginated: 'true', limit: args.limit || '50' };
     if (args.state) q.state = args.state;
+    // --roots and --parent are the same server-side filter; 'none' is the
+    // sentinel the API takes for "no parent".
+    if (args.roots) q.parent_id = 'none';
+    else if (args.parent) q.parent_id = args.parent;
     const r = await ctx.client.get('/v1/sandboxes', q);
     render(r.rows ?? r, ctx.output, COLS);
+  }),
+});
+
+// The tree view. Separate from `list --parent` because this goes through the
+// server's /children route, which 404s on a sandbox you don't own instead of
+// returning an empty list — so a wrong id reads as "not yours", not "no kids".
+const children = defineCommand({
+  meta: { name: 'children', description: 'List the child sandboxes of a sandbox.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'Parent sandbox id' } },
+  run: handler(async (ctx, args) => {
+    render(await ctx.client.get(`/v1/sandboxes/${args.id}/children`), ctx.output, COLS);
   }),
 });
 
@@ -82,6 +103,7 @@ const create = defineCommand({
     ram: { type: 'string', description: 'RAM in MB' },
     disk: { type: 'string', description: 'Disk in GB' },
     region: { type: 'string', description: 'Region' },
+    parent: { type: 'string', description: 'Create as a child of this sandbox' },
     env: { type: 'string', description: 'Env vars "K=V,K2=V2"' },
     'no-wait': { type: 'boolean', description: 'Return immediately, do not wait for running' },
     timeout: { type: 'string', description: 'Wait timeout seconds (default 120)' },
@@ -103,6 +125,7 @@ const create = defineCommand({
     if (args.ram) body.ram_mb = Number(args.ram);
     if (args.disk) body.disk_gb = Number(args.disk);
     if (args.region || ctx.region) body.region = args.region || ctx.region;
+    if (args.parent) body.parent_id = args.parent;
     if (args.env) {
       const env: Record<string, string> = {};
       for (const kv of String(args.env).split(',')) { const i = kv.indexOf('='); if (i > 0) env[kv.slice(0, i)] = kv.slice(i + 1); }
@@ -717,7 +740,7 @@ const ssh = defineCommand({
 export const sandboxCommand = defineCommand({
   meta: { name: 'sandbox', description: 'Create and manage sandboxes.' },
   subCommands: {
-    list, ls: list, get, create, rename, exec, 'run-code': runCode, ssh, shell: ssh, wait: waitCmd,
+    list, ls: list, get, children, create, rename, exec, 'run-code': runCode, ssh, shell: ssh, wait: waitCmd,
     expose, unexpose, revoke, open,
     cp, fs: fsCmd,
     snapshot, snapshots, 'snapshot-rm': snapshotRm, restore, backup, 'restore-from-backup': restoreFromBackup,

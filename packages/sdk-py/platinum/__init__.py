@@ -280,6 +280,7 @@ class _Sandboxes:
                volume_ids: Optional[List[str]] = None,
                ssh_keys: Optional[List[str]] = None,
                language: Optional[str] = None,
+               parent_id: Optional[str] = None,
                auto_stop_minutes: Optional[int] = None,
                auto_archive_days: Optional[int] = None,
                auto_delete_days: Optional[int] = None,
@@ -315,6 +316,7 @@ class _Sandboxes:
             ("ram_mb", ram_mb), ("disk_gb", disk_gb), ("gpus", gpus),
             ("env", env), ("envVars", env_vars), ("volume_ids", volume_ids),
             ("ssh_keys", ssh_keys), ("language", language),
+            ("parent_id", parent_id),
             ("auto_stop_minutes", auto_stop_minutes),
             ("auto_archive_days", auto_archive_days),
             ("auto_delete_days", auto_delete_days),
@@ -354,11 +356,27 @@ class _Sandboxes:
                        host_id=s.get("hostId"))
 
     def list(self, *, limit: int = 50, offset: int = 0,
-             state: Optional[str] = None) -> dict[str, Any]:
-        """List sandboxes (paginated). Returns ``{rows, total, has_more}``."""
+             state: Optional[str] = None, parent_id: Optional[str] = None,
+             roots_only: bool = False) -> dict[str, Any]:
+        """List sandboxes (paginated). Returns ``{rows, total, has_more}``.
+
+        ``parent_id`` narrows to that sandbox's direct children;
+        ``roots_only=True`` narrows to top-level sandboxes. ``roots_only``
+        wins, so passing both cannot produce a contradictory filter.
+        """
         return cast("dict[str, Any]", self._c.request("GET", "/v1/sandboxes",
                                query={"paginated": "true", "limit": limit,
-                                      "offset": offset, "state": state}))
+                                      "offset": offset, "state": state,
+                                      "parent_id": "none" if roots_only else parent_id}))
+
+    def children(self, sandbox_id: str) -> list[dict[str, Any]]:
+        """The direct children of one sandbox.
+
+        Raises ``NotFoundError`` for a sandbox you do not own, rather than
+        returning an empty list.
+        """
+        return cast("list[dict[str, Any]]",
+                    self._c.request("GET", f"/v1/sandboxes/{sandbox_id}/children"))
 
     def iter(self, *, state: Optional[str] = None, page_size: int = 100) -> Iterator[dict[str, Any]]:
         """Iterate ALL sandboxes (auto-pagination over list()):

@@ -90,6 +90,10 @@ export interface SandboxSpec {
   auto_stop_minutes?:  number;
   auto_archive_days?:  number;
   auto_delete_days?:   number;
+  /** Parent sandbox. Omit for a top-level sandbox; set it and this sandbox is
+   *  a child of that one, listable via `sandboxes.children(parentId)`. The
+   *  parent must be live and in the same organization. */
+  parent_id?:         string;
   /** Arbitrary metadata — surfaced on GET /v1/sandboxes/:id. */
   metadata?:          Record<string, unknown>;
   /** Inline expose: same as POST /v1/sandboxes/:id/expose but folded into
@@ -506,11 +510,21 @@ export class Platinum {
       const s = await this.sandboxes.get(id);
       return new Sandbox(this, s.id, { state: s.state, name: s.name ?? null, hostId: s.hostId ?? null });
     },
-    list:   async (opts?: { limit?: number; offset?: number; state?: string }): Promise<{ rows: SandboxState[]; total: number; has_more: boolean }> => {
+    list:   async (opts?: { limit?: number; offset?: number; state?: string; parent_id?: string; rootsOnly?: boolean }): Promise<{ rows: SandboxState[]; total: number; has_more: boolean }> => {
       return this.request('GET', '/v1/sandboxes', undefined, {
-        query: { paginated: 'true', limit: opts?.limit ?? 50, offset: opts?.offset ?? 0, state: opts?.state },
+        query: {
+          paginated: 'true', limit: opts?.limit ?? 50, offset: opts?.offset ?? 0, state: opts?.state,
+          // 'none' is the server's sentinel for "no parent". rootsOnly wins so
+          // passing both can't silently produce a contradictory filter.
+          parent_id: opts?.rootsOnly ? 'none' : opts?.parent_id,
+        },
       });
     },
+    /** GET /v1/sandboxes/:id/children — the direct children of one sandbox.
+     *  Throws NotFoundError(404) for a sandbox you don't own, rather than
+     *  returning an empty list. */
+    children: async (id: string): Promise<SandboxState[]> =>
+      this.request('GET', `/v1/sandboxes/${id}/children`),
     delete: async (id: string): Promise<void> => { await this.request('DELETE', `/v1/sandboxes/${id}`); },
     /** Set or clear a sandbox's display label by id. Pass null/'' to clear it.
      *  Throws ConflictError(409) if another active sandbox already uses the name. */
