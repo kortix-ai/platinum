@@ -831,13 +831,19 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/top-orgs.json', async (c) => {
     const rows = await db.execute(sql`
       SELECT s.org_id,
+             o.name  AS org_name,
+             o.slug  AS org_slug,
              COUNT(*)            FILTER (WHERE s.deleted_at IS NULL AND s.state = 'running') ::int AS running,
              COUNT(*)            FILTER (WHERE s.created_at > NOW() - INTERVAL '1 hour')      ::int AS created_1h,
              COUNT(*)            FILTER (WHERE s.created_at > NOW() - INTERVAL '24 hours')    ::int AS created_24h,
              COALESCE(SUM(CASE WHEN s.state = 'running' THEN s.ram_mb ELSE 0 END), 0)         ::bigint AS ram_mb_live
         FROM sandboxes s
+        -- LEFT so an org whose row was deleted still shows its activity (with a
+        -- null name) instead of vanishing from the very view you'd use to chase
+        -- a capacity spike.
+   LEFT JOIN bauth_organization o ON o.id = s.org_id
        WHERE s.org_id != 'org_pool_warm_internal'
-       GROUP BY s.org_id
+       GROUP BY s.org_id, o.name, o.slug
        ORDER BY running DESC, created_24h DESC
        LIMIT 25
     `);
