@@ -98,6 +98,16 @@ const PT_BLERC = [
   '      ble-face -s filename_directory fg=blue',
   '      ble-face -s filename_executable fg=green',
   '      ble-face -s region bg=8',
+  // The autosuggestion itself. It IS ble.sh's default, but the whole feature the
+  // user asks for by name ("show me the command I already ran") hangs off this
+  // one option, so it is set explicitly rather than inherited from a default a
+  // future ble.sh nightly could flip.
+  '      bleopt complete_auto_complete=1',
+  // Share history ACROSS live tabs. Without it each tab keeps its own in-memory
+  // list until exit, so a command run in tab A is invisible to tab B's
+  // suggestions — which reads exactly like "autocomplete is broken" when you
+  // work across tabs, and /tabs is a multi-tab workspace by design.
+  '      bleopt history_share=1',
   '    } 2>/dev/null',
   '    ble-attach',
   '  fi',
