@@ -43,14 +43,20 @@ export const FAQ_ITEMS: { q: string; a: string; links?: { href: string; label: s
 
 export default function Faq() {
   return (
-    <div>
+    // .pt-faq-plate is the dashed drafting boundary + corner marks (landing.css,
+    // RIGHT-PANE DRAFTING FRAME). Items carry only a top hairline — the plate
+    // closes the list at the bottom, so there is no doubled rule between rows.
+    <div className="pt-faq-plate">
       {FAQ_ITEMS.map((f) => (
-        <details key={f.q} className="pt-faq pt-frame-b">
+        <details key={f.q} className="pt-faq">
           <summary className="pt-faq-q">
             <span>{f.q}</span>
+            {/* a plus that drops its vertical stroke when the row opens —
+                machined, and it never spins like a chevron */}
             <span className="pt-faq-mark" aria-hidden>
-              <svg width="11" height="11" viewBox="0 0 12 12" fill="none">
-                <path d="M4.5 2.5 L8 6 L4.5 9.5" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" />
+              <svg width="9" height="9" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round">
+                <line x1="1" y1="5" x2="9" y2="5" />
+                <line className="pt-faq-mark-v" x1="5" y1="1" x2="5" y2="9" />
               </svg>
             </span>
           </summary>

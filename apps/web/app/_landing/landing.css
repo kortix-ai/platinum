@@ -518,6 +518,12 @@
   --vox-edge-p: #7a7a85;
   --vox-l-p: #2c2c33; --vox-r-p: #3a3a43; --vox-t-p: #4e4e58;
   --vox-shadow: rgba(0, 0, 0, 0.55);
+  /* stud cladding — one tonal step above the face it sits on, so the gutter
+   * between studs reads as the recess and the piece looks pixel-built rather
+   * than noisy. Same -p accent split as the faces. */
+  --vox-px-l: #26262d; --vox-px-r: #30303a; --vox-px-t: #41414b;
+  --vox-px-l-p: #3a3a44; --vox-px-r-p: #4a4a56; --vox-px-t-p: #61616e;
+  --vox-hot: #7c5fd0;
 }
 /* the 404 hero rides the BRIGHT (hover-tier) tones as its resting state — it
  * is a standalone piece with nothing to hover, not one cell in a grid */
@@ -528,9 +534,15 @@
   --vox-edge-p: #a8a8b4;
   --vox-l-p: #34343c; --vox-r-p: #44444e; --vox-t-p: #5b5b66;
 }
+.landing-root .pt-fcard:hover .pt-fcard-art {
+  --vox-px-l: #33333c; --vox-px-r: #41414c; --vox-px-t: #565663;
+  --vox-px-l-p: #46464f; --vox-px-r-p: #575763; --vox-px-t-p: #70707e;
+  --vox-hot: #a78bfa;
+}
 .landing-root .pt-fcard-art polygon,
 .landing-root .pt-fcard-art line,
-.landing-root .pt-fcard-art polyline {
+.landing-root .pt-fcard-art polyline,
+.landing-root .pt-fcard-art use {
   transition: fill 0.25s ease, stroke 0.25s ease;
 }
 /* the art absorbs the cell's spare height; the svg is absolutely positioned
@@ -598,10 +610,51 @@
   --vox-l: #232329; --vox-r: #303038; --vox-t: #45454e;
   --vox-edge-p: #a8a8b4;
   --vox-l-p: #34343c; --vox-r-p: #44444e; --vox-t-p: #5b5b66;
+  --vox-px-l: #33333c; --vox-px-r: #41414c; --vox-px-t: #565663;
+  --vox-px-l-p: #46464f; --vox-px-r-p: #575763; --vox-px-t-p: #70707e;
+  --vox-hot: #a78bfa;
 }
 .landing-root .pt-ucard .pt-fcard-art rect,
 .landing-root .pt-ucard .pt-fcard-art circle {
   transition: fill 0.25s ease, stroke 0.25s ease;
+}
+
+/* ── pixel-skin motion ────────────────────────────────────────────────────
+ * The one sanctioned exception to "no motion on the right-pane artifacts"
+ * (user call, 2026-07-27). Pure CSS off the card's :hover — the art is still
+ * a server component, no client JS anywhere near it.
+ *
+ * Glyph studs (the purple pixel-art on a top face) slide one stud along a
+ * face axis; drifters peel off the surface and fade. React sets --vx-dx/dy
+ * per stud; inside an SVG a `px` translate is one LOCAL user unit, so the
+ * travel scales with the piece instead of being fixed screen pixels.
+ *
+ * These selectors are deliberately one class deeper than the generic
+ * `.pt-fcard-art polygon` transition above — otherwise that rule's higher
+ * specificity replaces `transition` and nothing ever moves. */
+.landing-root .pt-fcard-art .pt-vx-hot {
+  fill: var(--vox-hot);
+  transition: fill 0.25s ease, transform 0.5s cubic-bezier(0.22, 0.68, 0.24, 1);
+}
+.landing-root .pt-fcard-art .pt-vx-drift {
+  transition: transform 0.55s cubic-bezier(0.22, 0.68, 0.24, 1), opacity 0.55s ease;
+}
+.landing-root .pt-fcard:hover .pt-vx-shift,
+.landing-root .pt-ucard:hover .pt-vx-shift,
+.landing-root .pt-fcard:hover .pt-vx-drift,
+.landing-root .pt-ucard:hover .pt-vx-drift {
+  transform: translate(var(--vx-dx), var(--vx-dy));
+}
+.landing-root .pt-fcard:hover .pt-vx-drift,
+.landing-root .pt-ucard:hover .pt-vx-drift { opacity: 0; }
+
+@media (prefers-reduced-motion: reduce) {
+  .landing-root .pt-fcard-art .pt-vx-hot,
+  .landing-root .pt-fcard-art .pt-vx-drift { transition: fill 0.25s ease; }
+  .landing-root .pt-fcard:hover .pt-vx-shift,
+  .landing-root .pt-ucard:hover .pt-vx-shift,
+  .landing-root .pt-fcard:hover .pt-vx-drift,
+  .landing-root .pt-ucard:hover .pt-vx-drift { transform: none; opacity: 1; }
 }
 @media (max-width: 639px) {
   .landing-root .pt-ucard { flex-direction: column; align-items: flex-start; gap: 8px; padding: 16px; }
@@ -851,6 +904,11 @@
   --vox-edge-p: #6d6d76;
   --vox-l-p: #d4d4da; --vox-r-p: #c8c8cf; --vox-t-p: #e2e2e7;
   --vox-shadow: rgba(0, 0, 0, 0.12);
+  /* on paper the studs are the RECESS, not the highlight: a whiter stud on a
+   * near-white face is invisible, so the grid steps DOWN one tone instead */
+  --vox-px-l: #dcdce2; --vox-px-r: #d2d2d8; --vox-px-t: #e6e6ea;
+  --vox-px-l-p: #c6c6cd; --vox-px-r-p: #babac2; --vox-px-t-p: #d4d4db;
+  --vox-hot: #8b6fe0;
 }
 [data-pt-theme='light'] .landing-root .pt-fcard:hover .pt-fcard-art,
 [data-pt-theme='light'] .landing-root .pt-ucard:hover .pt-fcard-art,
@@ -859,6 +917,12 @@
   --vox-l: #dedee3; --vox-r: #d2d2d8; --vox-t: #ececf0;
   --vox-edge-p: #52525b;
   --vox-l-p: #c8c8cf; --vox-r-p: #bcbcc4; --vox-t-p: #d8d8de;
+}
+[data-pt-theme='light'] .landing-root .pt-fcard:hover .pt-fcard-art,
+[data-pt-theme='light'] .landing-root .pt-ucard:hover .pt-fcard-art {
+  --vox-px-l: #d0d0d7; --vox-px-r: #c4c4cb; --vox-px-t: #dcdce2;
+  --vox-px-l-p: #b8b8c1; --vox-px-r-p: #acacb5; --vox-px-t-p: #c8c8d0;
+  --vox-hot: #6d4fd6;
 }
 
 /* ── theme toggle (bottom row of the left pane, better-auth position) ── */
@@ -991,3 +1055,180 @@
 .landing-root .pt-nf-art { --vox-shadow: rgba(0, 0, 0, 0.55); }
 [data-pt-theme='light'] .landing-root .pt-nf-art { --vox-shadow: rgba(0, 0, 0, 0.12); }
 .landing-root .pt-nf-art svg { display: block; width: 100%; height: auto; }
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * RIGHT-PANE DRAFTING FRAME
+ *
+ * SCOPE: every rule below is nested under `.pt-right`, which lives in
+ * right-pane.tsx and is rendered by app/page.tsx and nothing else. /contact,
+ * /404 and the legal shell all reuse `.pt-band`, `.pt-label` and `.pt-frame-*`
+ * from this stylesheet — restyling those bare would silently redesign three
+ * pages that are out of scope for this pass. Keep new selectors under
+ * `.pt-right`.
+ *
+ * THE LANGUAGE: a drafting sheet. Two DASHED margin rails run the full scroll
+ * height, every section rule is SHARP and crosses them, and each crossing is
+ * stamped with a small solid registration mark. Dashed is the sheet; sharp is
+ * the content sitting on it. That split is why the specimen grids keep their
+ * plain hairline frames untouched — a dashed outline around an already-framed
+ * grid would be the nested box the design system bans, and it would put two
+ * dashed verticals a few pixels apart in the margin.
+ * ═════════════════════════════════════════════════════════════════════════ */
+
+.landing-root .pt-right {
+  --pt-rail: #232329;   /* the dashed sheet rules */
+  --pt-mark: #4b4b55;   /* registration stamp — reads above the rail */
+  /* Rails hug the pane edge, well outside the section padding. They started
+   * at padding−18px and landed ~7px from the FAQ plate's dashed boundary —
+   * two dashed verticals that close together read as a printing error, not a
+   * margin rule. Keep a wide channel between the sheet edge and any plate. */
+  --pt-rail-x: 8px;
+  interpolate-size: allow-keywords;   /* lets the FAQ animate height → auto */
+
+  /* the two margin rails. Painted on the scroll container itself, so they are
+   * pinned to the pane and full height in both layouts (desktop: this element
+   * scrolls; mobile: it grows). A non-scrolling dash phase is the point —
+   * rails that scrolled would shimmer against the content. */
+  background-image:
+    repeating-linear-gradient(to bottom, var(--pt-rail) 0 5px, transparent 5px 11px),
+    repeating-linear-gradient(to bottom, var(--pt-rail) 0 5px, transparent 5px 11px);
+  background-size: 1px 100%, 1px 100%;
+  background-position: var(--pt-rail-x) 0, calc(100% - var(--pt-rail-x)) 0;
+  background-repeat: no-repeat, no-repeat;
+}
+@media (min-width: 640px)  { .landing-root .pt-right { --pt-rail-x: 14px; } }
+@media (min-width: 1024px) { .landing-root .pt-right { --pt-rail-x: 20px; } }
+[data-pt-theme='light'] .landing-root .pt-right {
+  --pt-rail: #dfdfe4;
+  --pt-mark: #a6a6b0;
+}
+
+/* Below 1279px the layout stacks and `.pt-mobile-content` stops being
+ * display:contents — it becomes a block with an OPAQUE backdrop, which paints
+ * straight over the rails on .pt-right. Redraw them on that element there.
+ * Height is the full content height, so one long dash run, not a tile. */
+@media (max-width: 1279px) {
+  .landing-root .pt-right .pt-mobile-content {
+    background-color: var(--pt-950);
+    background-image:
+      repeating-linear-gradient(to bottom, var(--pt-rail) 0 5px, transparent 5px 11px),
+      repeating-linear-gradient(to bottom, var(--pt-rail) 0 5px, transparent 5px 11px);
+    background-size: 1px 100%, 1px 100%;
+    background-position: var(--pt-rail-x) 0, calc(100% - var(--pt-rail-x)) 0;
+    background-repeat: no-repeat, no-repeat;
+  }
+}
+
+/* section rules cross the rails; stamp the crossings. The 1px offsets centre a
+ * 3px mark on a 1px rail — background-position percentages resolve against
+ * (container − image), so the right-hand mark needs +1px, not −1px. */
+.landing-root .pt-right section { position: relative; }
+.landing-root .pt-right section.pt-frame-t::before {
+  content: '';
+  position: absolute;
+  left: 0; right: 0; top: -2px; height: 3px;
+  pointer-events: none;
+  background:
+    linear-gradient(var(--pt-mark), var(--pt-mark)) calc(var(--pt-rail-x) - 1px) 0 / 3px 3px no-repeat,
+    linear-gradient(var(--pt-mark), var(--pt-mark)) calc(100% - var(--pt-rail-x) + 1px) 0 / 3px 3px no-repeat;
+}
+
+/* Two weights of horizontal rule, so the page has a hierarchy instead of one
+ * uniform hairline: the section boundary stays SHARP (major), the caption rule
+ * under it goes DASHED (minor) and matches the rails it runs into. */
+.landing-root .pt-right .pt-band { border-bottom: 1px dashed var(--pt-rail); }
+
+/* section captions get bracketed like a drawing callout. Pseudo-elements, so
+ * the DOM text — and therefore the copy — is untouched. */
+.landing-root .pt-right .pt-band .pt-label::before { content: '[ '; color: var(--pt-mark); }
+.landing-root .pt-right .pt-band .pt-label::after  { content: ' ]'; color: var(--pt-mark); }
+
+/* ── FAQ ──────────────────────────────────────────────────────────────────
+ * The one block with no frame of its own, so it gets the sheet's plate: a
+ * dashed boundary standing off the content with a solid mark on each corner.
+ * Inside, everything is sharp — hairline item rules and a machined +/− toggle
+ * in its own square. */
+.landing-root .pt-right .pt-faq-plate {
+  position: relative;
+  max-width: 860px;
+  outline: 1px dashed var(--pt-rail);
+  outline-offset: 12px;              /* outline never affects layout */
+  border-bottom: 1px solid var(--pt-800);
+}
+.landing-root .pt-right .pt-faq-plate::after {
+  content: '';
+  position: absolute;
+  inset: -15px;                      /* 5px mark, centred on the dashed corner */
+  pointer-events: none;
+  background:
+    linear-gradient(var(--pt-mark), var(--pt-mark)) 0 0        / 5px 5px no-repeat,
+    linear-gradient(var(--pt-mark), var(--pt-mark)) 100% 0     / 5px 5px no-repeat,
+    linear-gradient(var(--pt-mark), var(--pt-mark)) 0 100%     / 5px 5px no-repeat,
+    linear-gradient(var(--pt-mark), var(--pt-mark)) 100% 100%  / 5px 5px no-repeat;
+}
+
+.landing-root .pt-right .pt-faq-q {
+  align-items: center;
+  padding: 17px 2px;
+  transition: color 0.15s ease;
+}
+/* the toggle: a plus that loses its vertical stroke when the row opens.
+ * Sharper than a rotating chevron and it reads as a machined control. */
+.landing-root .pt-right .pt-faq-mark {
+  width: 22px; height: 22px;
+  align-items: center; justify-content: center;
+  border: 1px solid var(--pt-800);
+  color: var(--pt-400);
+  transform: none;                   /* the old rule rotated the whole mark */
+  transition: border-color 0.16s ease, color 0.16s ease;
+}
+.landing-root .pt-right .pt-faq:hover .pt-faq-mark,
+.landing-root .pt-right .pt-faq[open] .pt-faq-mark {
+  border-color: var(--pt-machined);
+  color: var(--pt-100);
+}
+.landing-root .pt-right .pt-faq[open] .pt-faq-mark { transform: none; }
+.landing-root .pt-right .pt-faq-mark-v {
+  transform-origin: 50% 50%;
+  transition: transform 0.26s cubic-bezier(0.3, 0.7, 0.2, 1), opacity 0.2s ease;
+}
+.landing-root .pt-right .pt-faq[open] .pt-faq-mark-v { transform: scaleY(0); opacity: 0; }
+
+/* open rows carry a platinum spine in the left margin of the plate — purple
+ * stays reserved for the voxel glyphs, chrome does not borrow it */
+.landing-root .pt-right .pt-faq { position: relative; }
+.landing-root .pt-right .pt-faq::before {
+  content: '';
+  position: absolute;
+  left: -13px; top: -1px; bottom: 0; width: 1px;
+  background: var(--pt-100);
+  transform: scaleY(0);
+  transform-origin: 50% 0;
+  transition: transform 0.3s cubic-bezier(0.3, 0.7, 0.2, 1);
+}
+.landing-root .pt-right .pt-faq[open]::before { transform: scaleY(1); }
+
+/* height animation — Chromium ships ::details-content + interpolate-size;
+ * everywhere else the disclosure just snaps, exactly as it does today */
+@supports selector(::details-content) {
+  .landing-root .pt-right .pt-faq::details-content {
+    block-size: 0;
+    overflow: hidden;
+    opacity: 0;
+    content-visibility: hidden;
+    transition:
+      block-size 0.34s cubic-bezier(0.3, 0.7, 0.2, 1),
+      opacity 0.22s ease,
+      content-visibility 0.34s allow-discrete;
+  }
+  .landing-root .pt-right .pt-faq[open]::details-content {
+    block-size: auto;
+    opacity: 1;
+    content-visibility: visible;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .landing-root .pt-right .pt-faq::details-content { transition: none; }
+  .landing-root .pt-right .pt-faq::before { transition: none; }
+}

@@ -1,21 +1,43 @@
-// Feature art — isometric voxel illustrations for the FEATURES grid.
-// Faithful JSX port of the dashboard's empty-state voxel renderer
+// Feature art — isometric voxel illustrations for the FEATURES + USE CASES
+// grids. Faithful JSX port of the dashboard's empty-state voxel renderer
 // (app/dashboard/page.tsx `eaVoxelSvg`): the silhouette underlay is drawn
 // FILLED + fat-stroked so the shaded faces painted on top erase every
 // internal edge — only the outer 1px contour survives. Three solid face
 // tints (left/right/top) give the pieces real volume; an accent set
 // (`p`-flagged cells) lifts focal cubes one step brighter. All tones are
 // --vox-* CSS vars declared in landing.css so hover can brighten the whole
-// piece. Static — no motion, no text.
+// piece.
+//
+// PIXEL SKIN (opt-in via `skin`): every VISIBLE face is clad in a lattice of
+// studs laid out in that face's own basis, so the grid shears with the
+// projection and stays continuous across neighbouring cubes (they share one
+// lattice). The cladding costs one <use> per face — the PX×PX rects live once
+// in <defs> — so a scene is a dozen elements, not several hundred. On top of
+// the cladding sit two hand-placed sets: the GLYPH (the scene's meaning,
+// rendered as purple studs on a top surface — this replaces the old vector
+// engravings, which floated off-grid) and the DRIFTERS (a deterministic ~5%
+// of studs that peel off and fade on card hover). NotFoundArt deliberately
+// renders unskinned, so /404 is untouched by any of this.
+//
+// GRID DISCIPLINE: the projection admits exactly three directions — +x
+// (W, H2), +y (−W, H2) and +l (0, −Z). Every connector, trail and bracket
+// runs along one of them, and every cube sits on an integer lattice cell.
+// Chrome that ignored this (horizontal streams, a 16° trajectory, an
+// axis-aligned browser chip) read as stickers pasted on the illustration.
 
 export type FeatureArtKind = 'isolate' | 'pause' | 'fork' | 'migrate' | 'scale';
 
 type Cell = { x: number; y: number; l?: number; p?: boolean };
+type Vec = [number, number];
 // Z = √(W² + H2²): the vertical edge matches the horizontal edge lengths, so
 // a voxel is a TRUE cube on screen. The dashboard's 13/7/13 reads subtly
 // squashed at landing sizes — don't copy it back.
 const W = 13, H2 = 7, Z = 14.8;
-const proj = (x: number, y: number, l = 0): [number, number] => [(x - y) * W, (x + y) * H2 - l * Z];
+const proj = (x: number, y: number, l = 0): Vec => [(x - y) * W, (x + y) * H2 - l * Z];
+
+// the only three legal directions in this world (+l is plain [0, −Z])
+const IX: Vec = [W, H2];    // +x → screen down-right
+const IY: Vec = [-W, H2];   // +y → screen down-left
 
 function faces(c: Cell) {
   const [cx, cy] = proj(c.x, c.y, c.l ?? 0);
@@ -39,9 +61,200 @@ function bounds(cells: Cell[]) {
 const sorted = (cells: Cell[]) =>
   [...cells].sort((a, b) => (a.x + a.y) - (b.x + b.y) || (a.l ?? 0) - (b.l ?? 0));
 
-// exact eaVoxelSvg two-pass rendering: filled underlay below shaded faces
-function VoxelGroup({ cells }: { cells: Cell[] }) {
+// ── pixel skin ────────────────────────────────────────────────────────────
+
+const PX = 3;             // studs per cube edge — "medium" pixels
+const PX_INSET = 0.055;   // gutter around each stud, in cell units
+
+type FaceKey = 'top' | 'left' | 'right';
+
+// origin + the two edge vectors of a face, in projected space. On the TOP
+// face u runs −y (screen up-right) and v runs +x (screen down-right) — the
+// same reading axes the ingot engraving uses, so glyphs sit the way the old
+// vector engravings did.
+function faceBasis(c: Cell, f: FaceKey): { o: Vec; u: Vec; v: Vec } {
+  const [cx, cy] = proj(c.x, c.y, c.l ?? 0);
+  if (f === 'top')  return { o: [cx - W, cy + H2 - Z], u: [W, -H2], v: [W, H2] };
+  if (f === 'left') return { o: [cx - W, cy + H2 - Z], u: [W, H2],  v: [0, Z] };
+  return              { o: [cx, cy + 2 * H2 - Z],      u: [W, -H2], v: [0, Z] };
+}
+
+// one stud as a world-space polygon, optionally displaced — used for every
+// stud that has to move or recolour on its own (glyph, drifters, trails)
+function stud(c: Cell, f: FaceKey, i: number, j: number, d: Vec = [0, 0]) {
+  const { o, u, v } = faceBasis(c, f);
+  const a = (i + PX_INSET) / PX, b = (i + 1 - PX_INSET) / PX;
+  const p = (j + PX_INSET) / PX, q = (j + 1 - PX_INSET) / PX;
+  const P = (s: number, t: number) =>
+    `${(o[0] + s * u[0] + t * v[0] + d[0]).toFixed(2)},${(o[1] + s * u[1] + t * v[1] + d[1]).toFixed(2)}`;
+  return `${P(a, p)} ${P(b, p)} ${P(b, q)} ${P(a, q)}`;
+}
+
+// a face is clad only if nothing is stacked against it — cladding a hidden
+// face would just burn markup and, drawn a pass later, bleed through
+const ckey = (x: number, y: number, l: number) => `${x}:${y}:${l}`;
+function visibleFaces(cells: Cell[]) {
+  const filled = new Set(cells.map((c) => ckey(c.x, c.y, c.l ?? 0)));
+  return (c: Cell): FaceKey[] => {
+    const l = c.l ?? 0;
+    const out: FaceKey[] = [];
+    if (!filled.has(ckey(c.x, c.y, l + 1))) out.push('top');
+    if (!filled.has(ckey(c.x, c.y + 1, l))) out.push('left');
+    if (!filled.has(ckey(c.x + 1, c.y, l))) out.push('right');
+    return out;
+  };
+}
+
+// the stud sheet: one PX×PX grid of unit rects, instanced per face by <use>
+// with the face basis as its matrix (rect x rides u, rect y rides v)
+function StudSheet({ id }: { id: string }) {
+  const w = ((1 - 2 * PX_INSET) / PX).toFixed(4);
+  const cells: React.ReactNode[] = [];
+  for (let i = 0; i < PX; i++) {
+    for (let j = 0; j < PX; j++) {
+      cells.push(
+        <rect
+          key={`${i}-${j}`}
+          x={((i + PX_INSET) / PX).toFixed(4)}
+          y={((j + PX_INSET) / PX).toFixed(4)}
+          width={w} height={w}
+        />,
+      );
+    }
+  }
+  return <g id={id}>{cells}</g>;
+}
+
+// FNV-ish hash — deterministic so server and client agree (Math.random would
+// tear on hydration) and so a scene's drifters never move between renders
+function h32(...n: number[]) {
+  let h = 2166136261;
+  for (const v of n) h = Math.imul(h ^ (Math.round(v * 8) + 0x9e37), 16777619);
+  return ((h >>> 0) % 100000) / 100000;
+}
+
+// a glyph laid out in stud coordinates on a top surface: column C reads along
+// −y (screen up-right), row R along +x (screen down-right). Origin `at` is
+// the cell holding stud (0,0), i.e. the MAX-y, MIN-x cell of the surface.
+type Glyph = { rows: string[]; at: { x: number; y: number; l: number } };
+type Placed = { c: Cell; f: FaceKey; i: number; j: number };
+
+function glyphStuds(g: Glyph): Placed[] {
+  const out: Placed[] = [];
+  g.rows.forEach((row, R) =>
+    [...row].forEach((ch, C) => {
+      if (ch !== 'X') return;
+      out.push({
+        c: { x: g.at.x + Math.floor(R / PX), y: g.at.y - Math.floor(C / PX), l: g.at.l },
+        f: 'top', i: C % PX, j: R % PX,
+      });
+    }),
+  );
+  return out;
+}
+
+const pkey = (p: Placed) => `${p.c.x}:${p.c.y}:${p.c.l}:${p.f}:${p.i}:${p.j}`;
+
+// studs that peel off the surface and fade when the card is hovered — the
+// "some of them come apart" half of the skin
+function driftStuds(cells: Cell[], taken: Set<string>): Placed[] {
+  const vis = visibleFaces(cells);
+  const out: Placed[] = [];
+  for (const c of cells) {
+    const l = c.l ?? 0;
+    for (const f of vis(c)) {
+      const fi = f === 'top' ? 0 : f === 'left' ? 1 : 2;
+      for (let i = 0; i < PX; i++) {
+        for (let j = 0; j < PX; j++) {
+          if (h32(c.x, c.y, l, fi, i, j) <= 0.945) continue;
+          const p: Placed = { c, f, i, j };
+          if (!taken.has(pkey(p))) out.push(p);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+// the moving parts. Glyph studs slide one stud along a face axis; drifters
+// lift straight off the surface (+l is the one direction that reads as
+// "leaving" from any face) and fade. Both are CSS-only, keyed off the card's
+// :hover, staggered so the field comes apart rather than snapping.
+function SkinMotion({ cells, glyphs }: { cells: Cell[]; glyphs?: Glyph[] }) {
+  const placed = (glyphs ?? []).flatMap(glyphStuds);
+  const taken = new Set(placed.map(pkey));
+  const drift = driftStuds(cells, taken);
+  return (
+    <>
+      {drift.map((p, n) => {
+        const r = h32(p.c.x, p.c.y, p.c.l ?? 0, p.i, p.j, 7);
+        const lift = 5 + r * 5;
+        return (
+          <polygon
+            key={`d${n}`}
+            className="pt-vx-drift"
+            points={stud(p.c, p.f, p.i, p.j)}
+            style={{
+              fill: `var(--vox-px-${p.f[0]}${p.c.p ? '-p' : ''})`,
+              ['--vx-dx' as string]: `${((r - 0.5) * 5).toFixed(2)}px`,
+              ['--vx-dy' as string]: `${-lift.toFixed(2)}px`,
+              transitionDelay: `${Math.round(r * 260)}ms`,
+            }}
+          />
+        );
+      })}
+      {placed.map((p, n) => {
+        const r = h32(p.c.x, p.c.y, p.c.l ?? 0, p.i, p.j, 3);
+        const { u, v } = faceBasis(p.c, p.f);
+        // ~45% of the glyph shifts a single stud, so the mark deforms on
+        // hover without dissolving into unreadable confetti
+        const move = r > 0.55;
+        const axis: Vec = r > 0.775 || (r > 0.55 && r <= 0.6625) ? u : v;
+        const sign = r > 0.7 ? 1 : -1;
+        return (
+          <polygon
+            key={`g${n}`}
+            className={move ? 'pt-vx-hot pt-vx-shift' : 'pt-vx-hot'}
+            points={stud(p.c, p.f, p.i, p.j)}
+            style={
+              move
+                ? {
+                    ['--vx-dx' as string]: `${((axis[0] * sign) / PX).toFixed(2)}px`,
+                    ['--vx-dy' as string]: `${((axis[1] * sign) / PX).toFixed(2)}px`,
+                    transitionDelay: `${Math.round(r * 200)}ms`,
+                  }
+                : undefined
+            }
+          />
+        );
+      })}
+    </>
+  );
+}
+
+// a stud marching along one of the three iso axes — this is what replaced the
+// horizontal "stream" rules and the off-grid trajectory arrow
+function studTrail(
+  key: string, c: Cell, f: FaceKey, i: number, j: number,
+  dir: Vec, steps: number[], hot = false,
+) {
+  return steps.map((k, n) => (
+    <polygon
+      key={`${key}${n}`}
+      points={stud(c, f, i, j, [dir[0] * k, dir[1] * k])}
+      fill={hot ? 'var(--vox-hot)' : 'var(--vox-px-t-p)'}
+      opacity={Math.max(0.18, 1 - n * 0.19)}
+    />
+  ));
+}
+
+// exact eaVoxelSvg two-pass rendering: filled underlay below shaded faces.
+// The cladding is interleaved into pass two, per cell, so a nearer cube's
+// faces paint over an earlier cube's studs (a separate third pass would let
+// them bleed through).
+function VoxelGroup({ cells, skin }: { cells: Cell[]; skin?: string }) {
   const s = sorted(cells);
+  const vis = visibleFaces(cells);
   const face = (points: string, v: string, sw: number, key: string) => (
     <polygon key={key} points={points} style={{ fill: `var(${v})`, stroke: `var(${v})`, strokeWidth: sw }} strokeLinejoin="round" />
   );
@@ -58,6 +271,18 @@ function VoxelGroup({ cells }: { cells: Cell[] }) {
             {face(f.left,  '--vox-l' + sfx, 1, 'l')}
             {face(f.right, '--vox-r' + sfx, 1, 'r')}
             {face(f.top,   '--vox-t' + sfx, 1, 't')}
+            {skin && vis(c).map((k) => {
+              const { o, u, v } = faceBasis(c, k);
+              return (
+                <use
+                  key={k}
+                  className="pt-vx-stud"
+                  href={`#${skin}`}
+                  transform={`matrix(${u[0]} ${u[1]} ${v[0]} ${v[1]} ${o[0].toFixed(2)} ${o[1].toFixed(2)})`}
+                  fill={`var(--vox-px-${k[0]}${sfx})`}
+                />
+              );
+            })}
           </g>
         );
       })}
@@ -67,17 +292,17 @@ function VoxelGroup({ cells }: { cells: Cell[] }) {
 
 // ghost = departed origin: just the outer silhouette, dashed. Convex hull
 // (monotone chain) over every projected face vertex of the block.
-function ghostOutline(cells: Cell[]) {
-  const pts: [number, number][] = [];
+function hull(cells: Cell[]): Vec[] {
+  const pts: Vec[] = [];
   for (const c of cells) {
     const [cx, cy] = proj(c.x, c.y, c.l ?? 0);
     pts.push([cx, cy - Z], [cx + W, cy + H2 - Z], [cx - W, cy + H2 - Z],
              [cx, cy + 2 * H2], [cx + W, cy + H2], [cx - W, cy + H2]);
   }
   pts.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-  const cross = (o: number[], a: number[], b: number[]) =>
+  const cross = (o: Vec, a: Vec, b: Vec) =>
     (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
-  const lower: [number, number][] = [], upper: [number, number][] = [];
+  const lower: Vec[] = [], upper: Vec[] = [];
   for (const p of pts) {
     while (lower.length > 1 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop();
     lower.push(p);
@@ -86,8 +311,10 @@ function ghostOutline(cells: Cell[]) {
     while (upper.length > 1 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop();
     upper.push(p);
   }
-  return lower.slice(0, -1).concat(upper.slice(0, -1)).map((p) => p.join(',')).join(' ');
+  return lower.slice(0, -1).concat(upper.slice(0, -1));
 }
+
+const ghostOutline = (cells: Cell[]) => hull(cells).map((p) => p.join(',')).join(' ');
 
 // solid 2×2×2 block with its back corner at (bx, by)
 const block = (bx: number, by: number): Cell[] => {
@@ -101,74 +328,117 @@ interface Scene {
   ghostCells?: Cell[];           // dashed silhouette only — no lattice
   under?: React.ReactNode;       // drawn in voxel space, beneath the cubes
   over?: React.ReactNode;        // drawn in voxel space, above the cubes
+  glyphs?: Glyph[];              // purple studs, laid on a top surface
 }
 
-// isolate: corner ticks marking the sealed boundary around the unit
-const isoB = bounds(block(0, 0));
-const tick = (x: number, y: number, k: string) => (
-  <g key={k} stroke="var(--vox-edge)" strokeWidth={1} opacity={0.4}>
-    <line x1={x - 2.6} y1={y} x2={x + 2.6} y2={y} />
-    <line x1={x} y1={y - 2.6} x2={x} y2={y + 2.6} />
-  </g>
-);
+// isolate's containment marks. The old version dropped axis-aligned "+"
+// crosses at the BOUNDING BOX corners — but the block projects to a hexagon,
+// so the crosses sat where the form has no corner, in the one orientation the
+// world forbids. These trace the actual silhouette: a dashed offset hull with
+// a short bracket on each of its six vertices, every arm parallel to a real
+// edge of the piece.
+function containment(cells: Cell[], off: number, arm: number) {
+  const h = hull(cells);
+  const cx = h.reduce((a, p) => a + p[0], 0) / h.length;
+  const cy = h.reduce((a, p) => a + p[1], 0) / h.length;
+  const push = (p: Vec): Vec => {
+    const [dx, dy] = [p[0] - cx, p[1] - cy];
+    const m = Math.hypot(dx, dy) || 1;
+    return [p[0] + (dx / m) * off, p[1] + (dy / m) * off];
+  };
+  const out = h.map(push);
+  const seg = (a: Vec, b: Vec, k: string) => {
+    const m = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+    return (
+      <line key={k} x1={a[0].toFixed(1)} y1={a[1].toFixed(1)}
+        x2={(a[0] + ((b[0] - a[0]) / m) * arm).toFixed(1)}
+        y2={(a[1] + ((b[1] - a[1]) / m) * arm).toFixed(1)} />
+    );
+  };
+  return (
+    <>
+      <polygon
+        points={out.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ')}
+        fill="none" stroke="var(--vox-edge)" strokeWidth={1}
+        strokeDasharray="3 4" strokeOpacity={0.4} strokeLinejoin="round"
+      />
+      <g stroke="var(--vox-edge)" strokeWidth={1.2} strokeOpacity={0.75} strokeLinecap="round">
+        {out.map((p, n) => (
+          <g key={n}>
+            {seg(p, out[(n + out.length - 1) % out.length], `a${n}`)}
+            {seg(p, out[(n + 1) % out.length], `b${n}`)}
+          </g>
+        ))}
+      </g>
+    </>
+  );
+}
+
+// migrate: the departed block's three front edges, derived from the
+// projection rather than hardcoded screen coordinates. V is the front vertical
+// corner of block(0,0)'s top layer; the arms run −x, −y and straight down.
+const GHOST_V: Vec = [proj(1, 1, 1)[0], proj(1, 1, 1)[1] + 2 * H2 - Z];
+const arm = (d: Vec, k: number) =>
+  <line x1={GHOST_V[0]} y1={GHOST_V[1]} x2={GHOST_V[0] + d[0] * k} y2={GHOST_V[1] + d[1] * k} />;
 
 const SCENES: Record<FeatureArtKind, Scene> = {
   // one self-contained unit inside a marked boundary
   isolate: {
     cells: block(0, 0),
-    over: (
-      <>
-        {tick(isoB.minX - 9, isoB.minY - 4, 'tl')}
-        {tick(isoB.maxX + 9, isoB.minY - 4, 'tr')}
-        {tick(isoB.minX - 9, isoB.maxY + 4, 'bl')}
-        {tick(isoB.maxX + 9, isoB.maxY + 4, 'br')}
-      </>
-    ),
+    over: containment(block(0, 0), 9, 5),
+    glyphs: [{ rows: ['......', '......', '..XX..', '..XX..', '......', '......'], at: { x: 0, y: 1, l: 1 } }],
   },
   // the unit itself becomes the ‖ glyph: two tall slabs, one bar of air between
   pause: {
     cells: [0, 2].flatMap((x) =>
       [0, 1].flatMap((y) => [0, 1, 2].map((l) => ({ x, y, l }))),
     ),
+    glyphs: [
+      { rows: ['......', 'XXXXXX', '......'], at: { x: 0, y: 1, l: 2 } },
+      { rows: ['......', 'XXXXXX', '......'], at: { x: 2, y: 1, l: 2 } },
+    ],
   },
-  // one warm parent, two live copies spun off — connectors run center-to-
-  // center UNDER the solid cubes, so only the in-between segment shows
+  // one warm parent, two live copies spun off. The old version ran diagonal
+  // center-to-center lines to two children at different levels and distances,
+  // so the fan read lopsided AND spoke a different connector language than
+  // evals right next to it. Now both scenes use the same schematic bus, and
+  // the children are symmetric: same level, same drop, even spacing.
   fork: {
     cells: [
       ...block(0, 0),
-      { x: 3, y: -1, l: 1, p: true },
-      { x: 4, y: 1, l: 0, p: true },
+      { x: 3, y: -1, l: 0, p: true },
+      { x: 5, y: -3, l: 0, p: true },
     ],
     under: (
       <g stroke="var(--vox-edge)" strokeWidth={1} strokeOpacity={0.8}>
-        <line x1={proj(0.5, 0.5, 1)[0]} y1={proj(0.5, 0.5, 1)[1]} x2={proj(3, -1, 1)[0]} y2={proj(3, -1, 1)[1]} />
-        <line x1={proj(0.5, 0.5, 1)[0]} y1={proj(0.5, 0.5, 1)[1]} x2={proj(4, 1, 0)[0]} y2={proj(4, 1, 0)[1]} />
+        <line x1={0} y1={-15.6} x2={0} y2={-24} />
+        <line x1={0} y1={-24} x2={104} y2={-24} />
+        <line x1={52} y1={-24} x2={52} y2={0} />
+        <line x1={104} y1={-24} x2={104} y2={0} />
       </g>
     ),
+    glyphs: [
+      { rows: ['......', '......', '..XX..', '..XX..', '......', '......'], at: { x: 0, y: 1, l: 1 } },
+      { rows: ['.X.', 'XXX', '.X.'], at: { x: 3, y: -1, l: 0 } },
+      { rows: ['.X.', 'XXX', '.X.'], at: { x: 5, y: -3, l: 0 } },
+    ],
   },
   // the same unit, a new home — dashed departed silhouette, solid arrival.
-  // The trajectory runs from the ghost's right edge to the arrival's center,
-  // so the solid block swallows its far end; the head sits in the gap.
+  // The arrival is now a PURE +x translation of the ghost (5 cells), so the
+  // path between them runs along a real axis of the world; the old 4.5/−0.5
+  // offset put it at 16.3°, an angle nothing else in the piece uses. The
+  // trajectory is a stud trail rather than an arrow: it says "materialising"
+  // in the same pixel language the rest of the skin speaks.
   migrate: {
-    cells: block(4.5, -0.5),
+    cells: block(5, 0),
     ghostCells: block(0, 0),
     under: (
-      <>
-        {/* the ghost's internal Y — the three front-corner edges that make
-            the dashed silhouette read as a departed cube, not a flat hex */}
-        <g stroke="var(--vox-edge)" strokeWidth={1} strokeDasharray="3 3" strokeOpacity={0.45}>
-          <line x1={0} y1={-1.6} x2={-26} y2={-15.6} />
-          <line x1={0} y1={-1.6} x2={26} y2={-15.6} />
-          <line x1={0} y1={-1.6} x2={0} y2={28} />
-        </g>
-        <line x1={26} y1={9.6} x2={65} y2={21} stroke="var(--vox-edge)" strokeWidth={1.2} strokeOpacity={0.75} />
-      </>
-    ),
-    over: (
-      <g transform="translate(37 12.8) rotate(16.3)" stroke="var(--vox-edge)" strokeWidth={1.2} fill="none" strokeOpacity={0.9}>
-        <polyline points="-4.5,-3 0,0 -4.5,3" />
+      <g stroke="var(--vox-edge)" strokeWidth={1} strokeDasharray="3 3" strokeOpacity={0.45}>
+        {arm([-W, -H2], 2)}{arm([W, -H2], 2)}{arm([0, Z], 2)}
       </g>
     ),
+    over: <>{studTrail('m', { x: 1, y: 0, l: 1 }, 'right', 1, 1, IX, [0.95, 1.4, 1.85, 2.3, 2.75], true)}</>,
+    glyphs: [{ rows: ['......', '......', '..XX..', '..XX..', '......', '......'], at: { x: 5, y: 1, l: 1 } }],
   },
   // one host becomes a fleet — ascending columns, the crown lit
   scale: {
@@ -177,124 +447,128 @@ const SCENES: Record<FeatureArtKind, Scene> = {
       { x: 1, y: 1, l: 0 }, { x: 1, y: 1, l: 1 },
       { x: 2, y: 0, l: 0 }, { x: 2, y: 0, l: 1 }, { x: 2, y: 0, l: 2, p: true },
     ],
+    glyphs: [{ rows: ['.X.', 'XXX', '.X.'], at: { x: 2, y: 0, l: 2 } }],
   },
 };
 
 // ── use-case art ─────────────────────────────────────────────────────────
-// Same voxel system, four new compositions for the USE CASES section. The
-// top-face engraving trick (one plane matrix, like the ingot) carries the
-// meaning: code lines on the box for agents, a prompt glyph for execution.
+// Same voxel system, six compositions for the USE CASES section. What used to
+// be vector engraving on the top face (code bars, prompt, magnifier, chart) is
+// now pixel-art in purple studs: the meaning rides the same lattice as the
+// surface it sits on, instead of floating above it in its own coordinates.
 export type UseCaseArtKind = 'agent' | 'exec' | 'evals' | 'preview' | 'research' | 'data';
-
-// top-face plane of block(0,0) (S=2, top at l=2): text-right ascends +x,
-// text-down runs the other face diagonal — identical basis to the ingot
-const TOP_O = proj(0, 2, 2);
-const TOP_M = `matrix(${W} ${-H2} ${W} ${H2} ${TOP_O[0]} ${TOP_O[1]})`;
 
 interface UCScene {
   cells: Cell[];
   under?: React.ReactNode;
   over?: React.ReactNode;
+  glyphs?: Glyph[];
   // widen the auto bounds so screen-space chrome isn't clipped
   extend?: { minX?: number; maxX?: number; minY?: number; maxY?: number };
 }
 
+// preview's browser chip, rebuilt on a real plane of the world. It used to be
+// an axis-aligned rectangle floating above the piece — the single most
+// off-grid element in the set, and it read as a UI sticker rather than
+// something in the scene. This stands it on the −y wall: "right" runs +x,
+// "up" runs +l, exactly like the 404 glyphs.
+const WALL_Y = 0.5;
+const wall = (x: number, l: number): Vec => [(x - WALL_Y) * W, (x + WALL_Y) * H2 - l * Z];
+const wallPath = (pts: [number, number][]) => pts.map((p) => wall(p[0], p[1]).map((n) => n.toFixed(1)).join(',')).join(' ');
+
 const UC_SCENES: Record<UseCaseArtKind, UCScene> = {
-  // a small bright agent feeds code into the machine — the code sits
-  // engraved on the sandbox's top face
+  // a small bright agent docked against the machine's shoulder, feeding it
+  // code. The satellite used to sit at (−1.9, −0.7, 1.0) — fractional cells,
+  // off the lattice every other cube obeys — with a 65° tether. It is now a
+  // real cell resting on the block's top-left corner, and needs no tether.
   agent: {
-    cells: [...block(0, 0), { x: -1.9, y: -0.7, l: 1.0, p: true }],
-    under: (
-      <line x1={-15.6} y1={-33} x2={0} y2={0} stroke="var(--vox-edge)" strokeWidth={1} strokeOpacity={0.8} />
-    ),
-    over: (
-      <g transform={TOP_M} fill="var(--vox-edge-p)" opacity={0.85}>
-        <rect x={0.3} y={0.42} width={1.4} height={0.17} />
-        <rect x={0.3} y={0.88} width={0.9} height={0.17} />
-        <rect x={0.3} y={1.34} width={1.2} height={0.17} />
-      </g>
-    ),
+    cells: [...block(0, 0), { x: -2, y: 0, l: 1, p: true }],
+    glyphs: [{ rows: ['XXXX..', '......', 'XX....', '......', 'XXX...', '......'], at: { x: 0, y: 1, l: 1 } }],
   },
-  // a prompt engraved on the box, output streaming off its right face
+  // a prompt on the box, output streaming off its right face. The stream used
+  // to be three HORIZONTAL rules — flat overlay in a world with no horizontal
+  // edges. It now marches along +x, as studs shed by the face it leaves.
   exec: {
     cells: block(0, 0),
     over: (
       <>
-        <g transform={TOP_M} stroke="var(--vox-edge-p)" strokeWidth={0.14} fill="none" opacity={0.9}>
-          <polyline points="0.45,0.55 0.8,0.8 0.45,1.05" />
-          <line x1={1.0} y1={1.05} x2={1.4} y2={1.05} />
-        </g>
-        <g stroke="var(--vox-edge-p)" strokeWidth={1.4} strokeLinecap="round">
-          <line x1={30} y1={-4} x2={58} y2={-4} strokeOpacity={0.85} />
-          <line x1={30} y1={3} x2={50} y2={3} strokeOpacity={0.55} />
-          <line x1={30} y1={10} x2={42} y2={10} strokeOpacity={0.3} />
-        </g>
+        {studTrail('e0', { x: 1, y: 0, l: 1 }, 'right', 0, 1, IX, [0.7, 1.15, 1.6, 2.05, 2.5], true)}
+        {studTrail('e1', { x: 1, y: 0, l: 0 }, 'right', 1, 0, IX, [0.85, 1.3, 1.75], true)}
       </>
     ),
+    glyphs: [{ rows: ['......', 'XX....', '.XX...', '..XX..', '.XX...', 'XX....'], at: { x: 0, y: 1, l: 1 } }],
   },
-  // one lit snapshot above, three identical runs in a clean row below.
-  // Connectors are orthogonal schematic traces — stem → bus → three drops —
-  // not diagonal spokes pinned to cube corners.
+  // one lit snapshot above, three identical runs in a clean row below, tied
+  // by an orthogonal schematic bus. Cells were at 1.75/−2.75/l=1.4 and
+  // 3.25/−1.25 — a non-integer LEVEL is the one offence the eye catches every
+  // time, because it breaks the shared horizon. Runs now sit at a constant
+  // x+y (one screen row) and the snapshot on a whole level.
   evals: {
     cells: [
-      { x: 1.75, y: -2.75, l: 1.4, p: true },
-      { x: 2, y: 0, l: 0 }, { x: 3.25, y: -1.25, l: 0 }, { x: 4.5, y: -2.5, l: 0 },
+      { x: 2, y: -3, l: 1, p: true },
+      { x: 2, y: 0, l: 0 }, { x: 3.5, y: -1.5, l: 0 }, { x: 5, y: -3, l: 0 },
     ],
     under: (
       <g stroke="var(--vox-edge)" strokeWidth={1} strokeOpacity={0.8}>
-        <line x1={58.5} y1={-13.7} x2={58.5} y2={-8} />
-        <line x1={26} y1={-8} x2={91} y2={-8} />
-        <line x1={26} y1={-8} x2={26} y2={-0.5} />
-        <line x1={58.5} y1={-8} x2={58.5} y2={-0.5} />
-        <line x1={91} y1={-8} x2={91} y2={-0.5} />
+        <line x1={65} y1={-7.8} x2={65} y2={-4.5} />
+        <line x1={26} y1={-4.5} x2={104} y2={-4.5} />
+        <line x1={26} y1={-4.5} x2={26} y2={1} />
+        <line x1={65} y1={-4.5} x2={65} y2={1} />
+        <line x1={104} y1={-4.5} x2={104} y2={1} />
       </g>
     ),
+    glyphs: [{ rows: ['XX.', 'XX.', '...'], at: { x: 2, y: -3, l: 1 } }],
   },
-  // sources stream IN from the left (mirror of exec's output), a magnifier
-  // engraved on the top face — the box reads what it's fed and digs
+  // sources converging from two axes and from above, a magnifier on the face.
+  // The old version was exec mirrored — same three rules, pointing the other
+  // way — so two of the six cards read as one illustration at card size.
+  // Arriving on different axes gives it its own silhouette of motion.
   research: {
     cells: block(0, 0),
     over: (
       <>
-        <g transform={TOP_M} stroke="var(--vox-edge-p)" strokeWidth={0.14} fill="none" opacity={0.9}>
-          <circle cx={0.82} cy={0.78} r={0.36} />
-          <line x1={1.09} y1={1.05} x2={1.5} y2={1.46} />
-        </g>
-        <g stroke="var(--vox-edge-p)" strokeWidth={1.4} strokeLinecap="round">
-          <line x1={-58} y1={-4} x2={-30} y2={-4} strokeOpacity={0.85} />
-          <line x1={-50} y1={3} x2={-30} y2={3} strokeOpacity={0.55} />
-          <line x1={-42} y1={10} x2={-30} y2={10} strokeOpacity={0.3} />
-        </g>
+        {studTrail('r0', { x: 0, y: 1, l: 1 }, 'left', 0, 0, [-IX[0], -IX[1]], [0.75, 1.2, 1.65, 2.1])}
+        {studTrail('r1', { x: 0, y: 1, l: 0 }, 'left', 1, 0, [-IX[0], -IX[1]], [0.9, 1.35, 1.8])}
+        {studTrail('r2', { x: 0, y: 0, l: 1 }, 'top', 2, 0, [-IY[0], -IY[1]], [0.8, 1.25, 1.7])}
       </>
     ),
+    glyphs: [{ rows: ['.XX...', 'X..X..', 'X..X..', '.XX...', '...X..', '....X.'], at: { x: 0, y: 1, l: 1 } }],
   },
-  // ascending bars engraved on the top face — the box turns data into a chart
+  // the box turns data into a chart. Single-stud bars with gaps between them
+  // dissolve into scattered dots once the plane is sheared — a SOLID ascending
+  // mass is the only bar-chart silhouette that survives at 6×6 on this face.
   data: {
     cells: block(0, 0),
-    over: (
-      <g transform={TOP_M} fill="var(--vox-edge-p)" opacity={0.85}>
-        <rect x={0.35} y={1.15} width={0.28} height={0.45} />
-        <rect x={0.83} y={0.8} width={0.28} height={0.8} />
-        <rect x={1.31} y={0.45} width={0.28} height={1.15} />
-      </g>
-    ),
+    glyphs: [{ rows: ['......', '......', '....XX', '..XXXX', 'XXXXXX', '......'], at: { x: 0, y: 1, l: 1 } }],
   },
-  // the box, published: a browser chip hangs off its top-right corner
+  // the box, published: a browser chip standing on the −y wall above it, hung
+  // off the peak by one strut. The chip's bottom edge is PARALLEL to the
+  // block's upper-right silhouette edge (both run +x), so a constant offset
+  // clears the piece everywhere along it — and the window keeps a landscape
+  // proportion instead of collapsing into a blade.
   preview: {
     cells: block(0, 0),
-    extend: { minY: -50, maxX: 74 },
+    extend: { minY: -50 },
     over: (
       <>
-        <line x1={26} y1={-15.6} x2={32} y2={-27} stroke="var(--vox-edge)" strokeWidth={1} strokeOpacity={0.8} />
-        <g stroke="var(--vox-edge-p)" fill="none" strokeWidth={1}>
-          <rect x={26} y={-45} width={46} height={18} strokeOpacity={0.9} />
-          <circle cx={31.5} cy={-36} r={1.2} fill="var(--vox-edge-p)" stroke="none" />
-          <circle cx={36} cy={-36} r={1.2} fill="var(--vox-edge-p)" stroke="none" opacity={0.6} />
-          <circle cx={40.5} cy={-36} r={1.2} fill="var(--vox-edge-p)" stroke="none" opacity={0.35} />
-          <line x1={46} y1={-36} x2={66} y2={-36} strokeOpacity={0.5} />
+        <line
+          x1={0} y1={-29.6} x2={wall(0.5, 2.878)[0]} y2={wall(0.5, 2.878)[1]}
+          stroke="var(--vox-edge)" strokeWidth={1} strokeOpacity={0.8}
+        />
+        <polygon points={wallPath([[0.5, 2.878], [2.5, 2.878], [2.5, 3.828], [0.5, 3.828]])}
+          fill="none" stroke="var(--vox-edge-p)" strokeWidth={1} strokeOpacity={0.9} />
+        <polyline points={wallPath([[0.5, 3.498], [2.5, 3.498]])}
+          fill="none" stroke="var(--vox-edge-p)" strokeWidth={1} strokeOpacity={0.5} />
+        <g fill="var(--vox-hot)">
+          <polygon points={wallPath([[0.68, 3.56], [0.88, 3.56], [0.88, 3.78], [0.68, 3.78]])} />
+          <polygon points={wallPath([[0.98, 3.56], [1.18, 3.56], [1.18, 3.78], [0.98, 3.78]])} opacity={0.6} />
+          <polygon points={wallPath([[1.28, 3.56], [1.48, 3.56], [1.48, 3.78], [1.28, 3.78]])} opacity={0.32} />
         </g>
+        <polyline points={wallPath([[0.75, 3.15], [2.25, 3.15]])}
+          fill="none" stroke="var(--vox-edge-p)" strokeWidth={1} strokeOpacity={0.45} />
       </>
     ),
+    glyphs: [{ rows: ['......', '.XXXX.', '.X..X.', '.X..X.', '.XXXX.', '......'], at: { x: 0, y: 1, l: 1 } }],
   },
 };
 
@@ -315,12 +589,12 @@ export function UseCaseArt({ kind }: { kind: UseCaseArtKind }) {
   const scene = UC_SCENES[kind];
   const b = bounds(scene.cells);
   const s = UC_SCALE;
+  const id = `vx-uc-${kind}`;
   // Center every scene on its base CUBE (cells bounds), never the extended
-  // chrome bounds. `preview`'s browser chip reaches up and to the right;
-  // folding that into the centering dragged its cube off the shared center
-  // (low and left vs the other cards). `extend` only feeds the shared-scale
-  // fit (ucFit) now — the chip hangs into the top-right margin, exactly like
-  // exec/research let their streams run past the cube.
+  // chrome bounds. `preview`'s browser chip reaches up; folding that into the
+  // centering dragged its cube off the shared center (low vs the other cards).
+  // `extend` only feeds the shared-scale fit (ucFit) now — the chip hangs into
+  // the top margin, exactly like exec/research let their trails run past.
   const tx = 80 - ((b.minX + b.maxX) / 2) * s;
   const ty = 52 - ((b.minY + b.maxY) / 2) * s;
   const shadowX = tx + ((b.minX + b.maxX) / 2) * s;
@@ -328,10 +602,12 @@ export function UseCaseArt({ kind }: { kind: UseCaseArtKind }) {
   const shadowW = Math.max(18, Math.min(38, (b.maxX - b.minX) * s * 0.42));
   return (
     <svg viewBox="0 0 160 112" fill="none" aria-hidden>
+      <defs><StudSheet id={id} /></defs>
       <ellipse cx={shadowX} cy={shadowY + 4} rx={shadowW} ry={4} fill="var(--vox-shadow)" />
       <g transform={`translate(${tx.toFixed(1)} ${ty.toFixed(1)}) scale(${s.toFixed(3)})`}>
         {scene.under}
-        <VoxelGroup cells={scene.cells} />
+        <VoxelGroup cells={scene.cells} skin={id} />
+        <SkinMotion cells={scene.cells} glyphs={scene.glyphs} />
         {scene.over}
       </g>
     </svg>
@@ -341,9 +617,9 @@ export function UseCaseArt({ kind }: { kind: UseCaseArtKind }) {
 // hallmark — the periodic tile with actual form: a machined platinum slab in
 // the same projection, element engraved on its top face. Same two-pass
 // rendering (filled underlay → solid faces) and the same ground shadow, so
-// the ingot rests in the same world as the five primitives. The engraving
-// lives in top-face plane coordinates via one matrix: u → world +x (13,7),
-// v → world +y (−13,7); everything inside is laid out on a plain S×S square.
+// the ingot rests in the same world as the five primitives. Deliberately the
+// one UNCLAD piece in the grid: it is the polished hallmark the pixel-built
+// primitives are stamped for, and a stud grid under the Pt would muddy it.
 export function HallmarkArt() {
   const S = 3.4, h = 0.85;
   const pt = (x: number, y: number, l: number) => proj(x, y, l).join(',');
@@ -403,7 +679,8 @@ export function HallmarkArt() {
 // Descending, the two add up and the letterform stays a letterform.
 // The zero survives only as its dashed stencil, near outline + extruded far
 // outline: the same "absent" language migrate uses for a departed sandbox.
-// Static, no motion, both themes via --vox-*.
+// Static, no motion, both themes via --vox-*. Renders UNSKINNED on purpose —
+// /404 is out of scope for the landing's pixel pass.
 
 // 4 cells wide, not 3: a 3-wide digit sheared onto the iso plane reads as two
 // towers, and its counter closes up. 4×5 keeps real digit proportions and
@@ -421,7 +698,7 @@ const glyphCells = (rows: string[], o: number): Cell[] =>
 // bottom-left corner of column `o`. Anything inside is drawn in glyph units.
 const facePlane = (o: number) => `matrix(${W} ${H2} 0 ${-Z} ${(o - 1) * W} ${(o + 1) * H2})`;
 // glyph-unit point → screen, for the extrusion connectors
-const facePt = (o: number, u: number, v: number): [number, number] =>
+const facePt = (o: number, u: number, v: number): Vec =>
   [(o - 1 + u) * W, (o + 1 + u) * H2 - v * Z];
 
 export function NotFoundArt() {
@@ -478,8 +755,9 @@ export default function FeatureArt({ kind }: { kind: FeatureArtKind }) {
   const s = Math.min(1.9, 124 / (b.maxX - b.minX), 84 / (b.maxY - b.minY));
   const tx = 80 - ((b.minX + b.maxX) / 2) * s;
   const ty = 52 - ((b.minY + b.maxY) / 2) * s;
+  const id = `vx-ft-${kind}`;
   // ground shadow under the SOLID mass only (a departed ghost casts none),
-  // touching the base so the piece reads as resting — no float, no motion
+  // touching the base so the piece reads as resting — no float
   const sb = bounds(scene.cells);
   const shadowX = tx + ((sb.minX + sb.maxX) / 2) * s;
   const shadowY = ty + sb.maxY * s;
@@ -487,6 +765,7 @@ export default function FeatureArt({ kind }: { kind: FeatureArtKind }) {
 
   return (
     <svg viewBox="0 0 160 112" fill="none" aria-hidden>
+      <defs><StudSheet id={id} /></defs>
       <ellipse cx={shadowX} cy={shadowY + 4} rx={shadowW} ry={4} fill="var(--vox-shadow)" />
       <g transform={`translate(${tx.toFixed(1)} ${ty.toFixed(1)}) scale(${s.toFixed(3)})`}>
         {scene.under}
@@ -497,7 +776,8 @@ export default function FeatureArt({ kind }: { kind: FeatureArtKind }) {
             strokeDasharray="3 3" strokeOpacity={0.6} strokeLinejoin="round"
           />
         )}
-        <VoxelGroup cells={scene.cells} />
+        <VoxelGroup cells={scene.cells} skin={id} />
+        <SkinMotion cells={scene.cells} glyphs={scene.glyphs} />
         {scene.over}
       </g>
     </svg>
