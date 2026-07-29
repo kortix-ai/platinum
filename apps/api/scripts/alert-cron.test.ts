@@ -8,7 +8,7 @@ const cfg: Config = {
   stuckProvisioningMin: 3, hostSilentMin: 3, queueBacklogMin: 2,
   failedWindowMin: 5, failedCountThreshold: 5, diskFullPct: 90, recurringFailureCount: 20,
   denialWindowMin: 10, denialCountThreshold: 1,
-  ramAllocRatio: 0.8, ramTightFreeMb: 4096, fleetSlotsWarn: 12, fleetSlotsCrit: 4, webhookUrl: '',
+  ramAllocRatio: 0.8, ramTightFreeMb: 4096, fleetSlotsWarn: 12, fleetSlotsCrit: 4, fleetBreachTicks: 3, fleetCheckEnabled: true, webhookUrl: '',
   buildWindowMin: 30, buildFailThreshold: 1,
 };
 const zero: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0 };
@@ -95,6 +95,38 @@ describe('evaluate', () => {
 
   test('a FAILED fleet-slots check (Infinity default) never fires a false capacity alert', () => {
     expect(evaluate({ ...zero, fleetSlots: Number.POSITIVE_INFINITY }, cfg)).toHaveLength(0);
+  });
+
+  // 2026-07-29, twenty minutes after the fleet-slots check shipped: the
+  // ephemeral-sandbox sawtooth dipped 35 → 11 → 31 slots and the dip paged.
+  // A real exhaustion PERSISTS (07-28 stayed depleted for hours) — the breach
+  // must survive consecutive ticks before it is worth a human's attention.
+  test('a 1-tick dip below warn stays SILENT (the 07-29 sawtooth)', () => {
+    expect(evaluate({ ...zero, fleetSlots: cfg.fleetSlotsWarn - 1 }, cfg, 1)).toHaveLength(0);
+    expect(evaluate({ ...zero, fleetSlots: cfg.fleetSlotsWarn - 1 }, cfg, 2)).toHaveLength(0);
+  });
+
+  test('a breach persisting fleetBreachTicks ticks fires', () => {
+    const a = evaluate({ ...zero, fleetSlots: cfg.fleetSlotsWarn - 1 }, cfg, cfg.fleetBreachTicks);
+    expect(a).toHaveLength(1);
+    expect(a[0].severity).toBe('warning');
+  });
+
+  test('critical tier is persistence-gated too (user_denied covers instant exhaustion)', () => {
+    expect(evaluate({ ...zero, fleetSlots: cfg.fleetSlotsCrit - 1 }, cfg, 2)).toHaveLength(0);
+    expect(evaluate({ ...zero, fleetSlots: cfg.fleetSlotsCrit - 1 }, cfg, 3)[0].severity).toBe('critical');
+  });
+
+  test('dev/staging (fleetCheckEnabled=false) never pages capacity — toy fleets read 0 slots', () => {
+    const devCfg = { ...cfg, fleetCheckEnabled: false };
+    expect(evaluate({ ...zero, fleetSlots: 0 }, devCfg, 99)).toHaveLength(0);
+  });
+
+  test('readConfig enables the fleet check only for production env', () => {
+    expect(readConfig({ PT_ENV: 'production' }).fleetCheckEnabled).toBe(true);
+    expect(readConfig({ PT_ENV: 'staging' }).fleetCheckEnabled).toBe(false);
+    expect(readConfig({}).fleetCheckEnabled).toBe(false);
+    expect(readConfig({ PT_ALERT_FLEET_FORCE: '1' }).fleetCheckEnabled).toBe(true);
   });
 
   test('a SINGLE refused user request is critical', () => {

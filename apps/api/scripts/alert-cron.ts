@@ -45,6 +45,8 @@ export interface Config {
   ramTightFreeMb: number;
   fleetSlotsWarn: number;
   fleetSlotsCrit: number;
+  fleetBreachTicks: number;
+  fleetCheckEnabled: boolean;
   buildWindowMin: number;
   buildFailThreshold: number;
   webhookUrl: string;
@@ -88,6 +90,21 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     // next real burst is refusals.
     fleetSlotsWarn: num('PT_ALERT_FLEET_SLOTS_WARN', 12),
     fleetSlotsCrit: num('PT_ALERT_FLEET_SLOTS_CRIT', 4),
+    // The workload is a create/delete SAWTOOTH (ephemeral sandboxes): headroom
+    // legitimately dips for a couple of minutes and recovers (2026-07-29: 35 →
+    // 11 → 31 slots inside twenty minutes; the dip paged and was noise). A real
+    // exhaustion PERSISTS — 07-28 stayed depleted for hours. Require the breach
+    // on this many CONSECUTIVE 2-min cron ticks before the capacity alert
+    // fires. userFacingDenials still pages on the FIRST actual refusal, so this
+    // persistence gate cannot hide a real outage.
+    fleetBreachTicks: num('PT_ALERT_FLEET_BREACH_TICKS', 3),
+    // Capacity is a PRODUCTION concern. The dev/staging CPs run this same cron
+    // against their toy fleets (two dev hosts packed with test junk read as
+    // "0 slots — add a host NOW") and spammed the shared channel with criticals
+    // the evening the check shipped. Same env resolution as observability.
+    fleetCheckEnabled:
+      (env.PT_SENTRY_ENV || env.PT_ENV || env.NODE_ENV || 'dev') === 'production'
+      || env.PT_ALERT_FLEET_FORCE === '1',
     buildWindowMin: num('PT_ALERT_BUILD_WINDOW_MIN', 30),
     // 1, for the same reason as denials: a failed build is a customer blocked.
     buildFailThreshold: num('PT_ALERT_BUILD_FAIL_COUNT', 1),
@@ -277,8 +294,32 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
   return { metrics: m, failed, total: checks.length };
 }
 
-// Pure: metrics + config → the alerts that should fire.
-export function evaluate(m: Metrics, cfg: Config): Alert[] {
+// The fleet-capacity breach streak, persisted in app_config so it survives the
+// stateless 2-min cron runs (and any future second CP). One upsert computes the
+// new streak atomically: breached → +1, recovered → 0. On a state failure we
+// return the tick threshold (fail toward alerting): a broken state row must
+// degrade to the pre-persistence behavior, never to silence.
+export async function bumpFleetStreak(sql: postgres.Sql, breached: boolean, cfg: Config): Promise<number> {
+  try {
+    const rows = await sql`INSERT INTO app_config (key, value, updated_by)
+      VALUES ('alert.fleet_breach_streak', jsonb_build_object('streak', ${breached ? 1 : 0}::int), 'alert-cron')
+      ON CONFLICT (key) DO UPDATE
+        SET value = jsonb_build_object('streak',
+              CASE WHEN ${breached} THEN COALESCE((app_config.value->>'streak')::int, 0) + 1 ELSE 0 END),
+            updated_at = now(), updated_by = 'alert-cron'
+      RETURNING (value->>'streak')::int AS n`;
+    const n = (rows as any)?.[0]?.n;
+    return typeof n === 'number' ? n : cfg.fleetBreachTicks;
+  } catch (e) {
+    console.error('[alert-cron] fleet streak state failed:', (e as any)?.message ?? e);
+    return cfg.fleetBreachTicks;
+  }
+}
+
+// Pure: metrics + config → the alerts that should fire. fleetStreak = how many
+// consecutive ticks the fleet-capacity breach has persisted (see bumpFleetStreak);
+// defaults to "long enough" so callers without state keep threshold semantics.
+export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.MAX_SAFE_INTEGER): Alert[] {
   const alerts: Alert[] = [];
   if (m.stuckProvisioning > 0)
     alerts.push({ key: 'stuck_provisioning', severity: 'critical', count: m.stuckProvisioning,
@@ -309,10 +350,10 @@ export function evaluate(m: Metrics, cfg: Config): Alert[] {
       message: `${m.cordonedOrDiskCrit} host(s) auto-cordoned or >92% disk-used — cannot safely take new work` });
   // INVERTED metric (smaller = worse). A failed query leaves it at the Infinity
   // default rather than 0, so a broken check can never fire a false critical.
-  if (m.fleetSlots < cfg.fleetSlotsCrit)
+  if (cfg.fleetCheckEnabled && m.fleetSlots < cfg.fleetSlotsCrit && fleetStreak >= cfg.fleetBreachTicks)
     alerts.push({ key: 'fleet_capacity_low', severity: 'critical', count: m.fleetSlots,
       message: `fleet can place only ${m.fleetSlots} more ${cfg.ramTightFreeMb} MiB sandbox(es) (ready+uncordoned hosts, ${cfg.ramAllocRatio} RAM reserve) — the next burst gets refused; add a host NOW (infra/host-install.sh)` });
-  else if (m.fleetSlots < cfg.fleetSlotsWarn)
+  else if (cfg.fleetCheckEnabled && m.fleetSlots < cfg.fleetSlotsWarn && fleetStreak >= cfg.fleetBreachTicks)
     alerts.push({ key: 'fleet_capacity_low', severity: 'warning', count: m.fleetSlots,
       message: `fleet placement headroom is down to ${m.fleetSlots} × ${cfg.ramTightFreeMb} MiB sandboxes (warn <${cfg.fleetSlotsWarn}) — capacity is thinning; plan a host add before the next burst` });
   if (m.failedBuilds >= cfg.buildFailThreshold)
@@ -393,7 +434,8 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
       // "all 7 failed" test would misclassify this as a partial degrade.
       alerts = [dbUnreachableAlert(`${failed.length}/${total} checks rejected and the DB is no longer answering`)];
     } else {
-      alerts = evaluate(metrics, cfg);
+      const streak = await bumpFleetStreak(sql, metrics.fleetSlots < cfg.fleetSlotsWarn, cfg);
+      alerts = evaluate(metrics, cfg, streak);
     }
   }
   if (alerts.length === 0) return alerts;
