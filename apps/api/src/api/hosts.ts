@@ -1520,7 +1520,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         if (r.s3Key)    upd.backupS3Key    = r.s3Key;
         if (r.s3ETag)   upd.backupS3Etag   = r.s3ETag;
         if (typeof r.sizeBytes === 'number') upd.backupSizeBytes = r.sizeBytes;
-      } else if (/not running on this host/i.test(String(body.error ?? ''))) {
+      } else if (/not running on this host/i.test(String(body.errorMessage ?? ''))) {
         // The hourly backup racing auto-stop: interval fires the same minute the
         // sandbox stops (interval=60m, auto-stop=60m ⇒ deterministic collision).
         // Not a backup failure — the box is simply no longer running. A latched
