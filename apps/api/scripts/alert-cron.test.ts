@@ -8,10 +8,10 @@ const cfg: Config = {
   stuckProvisioningMin: 3, hostSilentMin: 3, queueBacklogMin: 2,
   failedWindowMin: 5, failedCountThreshold: 5, diskFullPct: 90, recurringFailureCount: 20,
   denialWindowMin: 10, denialCountThreshold: 1,
-  ramAllocRatio: 0.8, ramTightFreeMb: 4096, webhookUrl: '',
+  ramAllocRatio: 0.8, ramTightFreeMb: 4096, fleetSlotsWarn: 12, fleetSlotsCrit: 4, webhookUrl: '',
   buildWindowMin: 30, buildFailThreshold: 1,
 };
-const zero: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, ramTightHosts: 0 };
+const zero: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0 };
 
 describe('evaluate', () => {
   test('all-clear → no alerts', () => {
@@ -64,28 +64,37 @@ describe('evaluate', () => {
     expect(a[0].severity).toBe('critical');
   });
 
-  // 2026-07-27: two real creates were refused `no capacity` (a deploy drain
-  // blanked host heartbeats past the scheduler's freshness gate) on a fleet at
-  // 12% CPU. Every existing check watches infrastructure, so all eight read
-  // healthy and the USER reported the outage to us. These lock the gap shut.
-  // 2026-07-28: a host sat past the RAM reserve for 260 minutes contributing zero
-  // placement capacity, and nothing paged until 71 customers had been refused —
-  // fullHosts only ever measured DISK. This is the leading indicator.
-  test('a host with no RAM headroom warns BEFORE anyone is refused', () => {
-    const a = evaluate({ ...zero, ramTightHosts: 1 }, cfg);
+  // 2026-07-28: fleet placement capacity walked to zero and 71 customers were
+  // refused with no earlier page. 2026-07-29: the per-host version of this
+  // check cried wolf on a HEALTHY fleet — template locality deliberately packs
+  // one host toward the reserve while another sat at 38% with 39 free slots.
+  // Fleet SLOTS is the number that actually precedes refusals.
+  test('fleet slots below warn threshold warns BEFORE anyone is refused', () => {
+    const a = evaluate({ ...zero, fleetSlots: cfg.fleetSlotsWarn - 1 }, cfg);
     expect(a).toHaveLength(1);
-    expect(a[0].key).toBe('host_ram_tight');
+    expect(a[0].key).toBe('fleet_capacity_low');
     expect(a[0].severity).toBe('warning');
   });
 
-  test('RAM headroom is independent of the disk metric', () => {
-    // fullHosts (disk) stays 0 in the exact scenario that refused customers.
-    const a = evaluate({ ...zero, ramTightHosts: 2, fullHosts: 0 }, cfg);
-    expect(a.map(x => x.key)).toEqual(['host_ram_tight']);
+  test('fleet slots below crit threshold is critical', () => {
+    const a = evaluate({ ...zero, fleetSlots: cfg.fleetSlotsCrit - 1 }, cfg);
+    expect(a).toHaveLength(1);
+    expect(a[0].key).toBe('fleet_capacity_low');
+    expect(a[0].severity).toBe('critical');
   });
 
-  test('ample RAM headroom stays silent', () => {
-    expect(evaluate({ ...zero, ramTightHosts: 0 }, cfg)).toHaveLength(0);
+  test('one packed host with fleet headroom elsewhere stays SILENT (2026-07-29 wolf-cry)', () => {
+    // 39 slots free on the other host — exactly the scenario the old per-host
+    // check paged on. Healthy fleet: no alert.
+    expect(evaluate({ ...zero, fleetSlots: 39 }, cfg)).toHaveLength(0);
+  });
+
+  test('at the warn threshold exactly stays silent (strict less-than)', () => {
+    expect(evaluate({ ...zero, fleetSlots: cfg.fleetSlotsWarn }, cfg)).toHaveLength(0);
+  });
+
+  test('a FAILED fleet-slots check (Infinity default) never fires a false capacity alert', () => {
+    expect(evaluate({ ...zero, fleetSlots: Number.POSITIVE_INFINITY }, cfg)).toHaveLength(0);
   });
 
   test('a SINGLE refused user request is critical', () => {
@@ -189,7 +198,7 @@ describe('gather', () => {
     expect(g.metrics.stuckProvisioning).toBe(0);
     expect(g.metrics.cordonedOrDiskCrit).toBe(4);
     expect(g.metrics.userFacingDenials).toBe(7);
-    expect(g.metrics.ramTightHosts).toBe(2);
+    expect(g.metrics.fleetSlots).toBe(2);
     expect(g.metrics.failedBuilds).toBe(3);
   });
 
@@ -225,7 +234,10 @@ describe('run', () => {
   });
 
   test('all-clear stays silent', async () => {
-    const sql = makeSql([], 'ok');
+    // call 0 is the probe; call 6 is fleetSlots, whose HEALTHY value is a big
+    // number (inverted metric) — the 'ok' fallback of n:0 would mean a fleet
+    // with zero placement capacity, which rightly fires.
+    const sql = makeSql(['ok', 'ok', 'ok', 'ok', 'ok', 'ok', { rows: [{ n: 39 }] }], 'ok');
     const { posts, deps: d } = deps();
     expect(await run(sql, webhookCfg, d)).toHaveLength(0);
     expect(posts).toHaveLength(0);
@@ -243,8 +255,9 @@ describe('run', () => {
   });
 
   test('a partial check failure with a live DB still reports the real breaches', async () => {
-    // probe ok, first check fails, silentHosts returns 2, rest ok, re-probe ok.
-    const sql = makeSql(['ok', 'fail', { rows: [{ n: 2 }] }], 'ok');
+    // probe ok, first check fails, silentHosts returns 2, fleetSlots healthy,
+    // rest ok, re-probe ok.
+    const sql = makeSql(['ok', 'fail', { rows: [{ n: 2 }] }, 'ok', 'ok', 'ok', { rows: [{ n: 39 }] }], 'ok');
     const { posts, deps: d } = deps();
     const alerts = await run(sql, webhookCfg, d);
     expect(alerts.map(a => a.key)).toEqual(['host_silent']);
