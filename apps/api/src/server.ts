@@ -180,8 +180,12 @@ app.onError((err: any, c: any) => {
   // opens a fresh connection. Return a retryable 503 (host pollers + SDKs retry)
   // and log quietly, instead of a 500 "unhandled" that pages Sentry on every
   // idle-conn reap (was the top prod-error source on /internal/hosts/…/commands/poll).
-  if (['CONNECTION_ENDED', 'CONNECTION_CLOSED', 'CONNECTION_DESTROYED'].includes(err?.code)
-      || /\b(CONNECTION_ENDED|CONNECTION_CLOSED|CONNECTION_DESTROYED)\b/.test(m)) {
+  // CONNECT_TIMEOUT joined the list 2026-07-29: a PlanetScale pooler episode
+  // (Jul 28 18:44–00:10) surfaced 7 unhandled 500s on the host poll route as
+  // `write CONNECT_TIMEOUT eu-central-1.pg.psdb.cloud:6432` — same transient
+  // class (fresh connection succeeds on retry), same correct answer: 503.
+  if (['CONNECTION_ENDED', 'CONNECTION_CLOSED', 'CONNECTION_DESTROYED', 'CONNECT_TIMEOUT'].includes(err?.code)
+      || /\b(CONNECTION_ENDED|CONNECTION_CLOSED|CONNECTION_DESTROYED|CONNECT_TIMEOUT)\b/.test(m)) {
     console.warn(`[server] ${c.req.method} ${path} transient DB connection drop (${err?.code ?? m.slice(0, 48)}) → 503`);
     return c.json({ error: 'database connection reset, retry', code: 'unavailable' }, 503);
   }
