@@ -621,40 +621,137 @@
 
 /* ── pixel-skin motion ────────────────────────────────────────────────────
  * The one sanctioned exception to "no motion on the right-pane artifacts"
- * (user call, 2026-07-27). Pure CSS off the card's :hover — the art is still
- * a server component, no client JS anywhere near it.
+ * (user call, 2026-07-27). Pure CSS off the card's :hover — the art remains
+ * a server component with no client JS.
  *
- * Glyph studs (the purple pixel-art on a top face) slide one stud along a
- * face axis; drifters peel off the surface and fade. React sets --vx-dx/dy
- * per stud; inside an SVG a `px` translate is one LOCAL user unit, so the
- * travel scales with the piece instead of being fixed screen pixels.
+ * Violet signals make a short lattice-aligned phase slip. A fine stroked
+ * afterimage crosses the gap and vanishes, so the move reads as a material
+ * scan instead of a chunky pixel jump. Only a tiny set of TOP studs drifts,
+ * and only by a fraction of a cell. React supplies local SVG distances through
+ * --vx-*; the movement therefore scales with the piece.
  *
  * These selectors are deliberately one class deeper than the generic
  * `.pt-fcard-art polygon` transition above — otherwise that rule's higher
- * specificity replaces `transition` and nothing ever moves. */
-.landing-root .pt-fcard-art .pt-vx-hot {
-  fill: var(--vox-hot);
-  transition: fill 0.25s ease, transform 0.5s cubic-bezier(0.22, 0.68, 0.24, 1);
+ * specificity replaces `transition` and nothing moves. */
+.landing-root .pt-fcard-art .pt-vx-glyph {
+  fill: var(--vox-px-t-p);
+  transform: translate(0, 0);
+  transform-box: fill-box;
+  transform-origin: center;
+  will-change: transform;
+  transition:
+    fill 0.25s ease,
+    transform 0.72s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.landing-root .pt-fcard-art .pt-vx-hot { fill: var(--vox-hot); }
+.landing-root .pt-fcard:hover .pt-vx-glyph,
+.landing-root .pt-ucard:hover .pt-vx-glyph { fill: var(--vox-hot); }
+.landing-root .pt-fcard-art .pt-vx-echo {
+  fill: none;
+  stroke: var(--vox-hot);
+  stroke-width: 0.72;
+  vector-effect: non-scaling-stroke;
+  opacity: 0;
+  transform: translate(0, 0);
+  transform-box: fill-box;
+  transform-origin: center;
+  pointer-events: none;
 }
 .landing-root .pt-fcard-art .pt-vx-drift {
-  transition: transform 0.55s cubic-bezier(0.22, 0.68, 0.24, 1), opacity 0.55s ease;
+  transform: translate(0, 0);
+  transform-box: fill-box;
+  transform-origin: center;
+  will-change: transform, opacity;
+  transition:
+    transform 0.76s cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 0.58s cubic-bezier(0.4, 0, 0.2, 1);
+}
+.landing-root .pt-fcard-art .pt-vx-packet {
+  transform: translate(0, 0);
+  transform-box: fill-box;
+  transform-origin: center;
+  will-change: transform, opacity;
+  transition:
+    transform 0.64s cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 0.38s ease;
 }
 .landing-root .pt-fcard:hover .pt-vx-shift,
 .landing-root .pt-ucard:hover .pt-vx-shift,
 .landing-root .pt-fcard:hover .pt-vx-drift,
-.landing-root .pt-ucard:hover .pt-vx-drift {
+.landing-root .pt-ucard:hover .pt-vx-drift,
+.landing-root .pt-fcard:hover .pt-vx-packet,
+.landing-root .pt-ucard:hover .pt-vx-packet {
   transform: translate(var(--vx-dx), var(--vx-dy));
+  transition-delay: var(--vx-delay, 0ms);
 }
 .landing-root .pt-fcard:hover .pt-vx-drift,
 .landing-root .pt-ucard:hover .pt-vx-drift { opacity: 0; }
+.landing-root .pt-fcard:hover .pt-vx-packet,
+.landing-root .pt-ucard:hover .pt-vx-packet { opacity: 1; }
+.landing-root .pt-fcard:hover .pt-vx-echo,
+.landing-root .pt-ucard:hover .pt-vx-echo {
+  animation: pt-vx-phase 0.92s cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation-delay: var(--vx-delay, 0ms);
+}
+.landing-root .pt-fcard:hover .pt-vx-forge,
+.landing-root .pt-ucard:hover .pt-vx-forge {
+  animation: pt-vx-forge 0.92s cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation-delay: var(--vx-delay, 0ms);
+}
+
+@keyframes pt-vx-phase {
+  0%   { opacity: 0; transform: translate(0, 0); }
+  22%  { opacity: 0.5; transform: translate(var(--vx-ex), var(--vx-ey)); }
+  58%  { opacity: 0.18; }
+  100% { opacity: 0; transform: translate(var(--vx-dx), var(--vx-dy)); }
+}
+@keyframes pt-vx-forge {
+  0%   { transform: translate(0, 0); }
+  42%  { transform: translate(var(--vx-dx), var(--vx-dy)); }
+  64%  { transform: translate(var(--vx-dx), var(--vx-dy)); }
+  100% { transform: translate(0, 0); }
+}
+
+/* Evaluation tree: the permanent gray scaffold explains the topology. On
+ * hover, this overlay draws root → split bus → three leaves in reading order.
+ * pathLength=1 in the SVG makes every segment animate at the same perceived
+ * speed even though their physical lengths differ. */
+.landing-root .pt-fcard-art .pt-vx-branch {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+  opacity: 0;
+  transition:
+    stroke-dashoffset 0.54s cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 0.24s ease;
+}
+.landing-root .pt-ucard:hover .pt-vx-branch {
+  stroke-dashoffset: 0;
+  opacity: 0.92;
+}
+.landing-root .pt-ucard:hover .pt-vx-branch-root  { transition-delay: 0ms; }
+.landing-root .pt-ucard:hover .pt-vx-branch-leaf-l { transition-delay: 190ms; }
+.landing-root .pt-ucard:hover .pt-vx-branch-leaf-c { transition-delay: 255ms; }
+.landing-root .pt-ucard:hover .pt-vx-branch-leaf-r { transition-delay: 320ms; }
 
 @media (prefers-reduced-motion: reduce) {
-  .landing-root .pt-fcard-art .pt-vx-hot,
-  .landing-root .pt-fcard-art .pt-vx-drift { transition: fill 0.25s ease; }
+  .landing-root .pt-fcard-art .pt-vx-glyph,
+  .landing-root .pt-fcard-art .pt-vx-drift,
+  .landing-root .pt-fcard-art .pt-vx-packet,
+  .landing-root .pt-fcard-art .pt-vx-branch {
+    transition: fill 0.25s ease;
+    will-change: auto;
+  }
+  .landing-root .pt-fcard-art .pt-vx-echo { display: none; }
+  .landing-root .pt-fcard:hover .pt-vx-forge,
+  .landing-root .pt-ucard:hover .pt-vx-forge { animation: none; }
   .landing-root .pt-fcard:hover .pt-vx-shift,
   .landing-root .pt-ucard:hover .pt-vx-shift,
   .landing-root .pt-fcard:hover .pt-vx-drift,
-  .landing-root .pt-ucard:hover .pt-vx-drift { transform: none; opacity: 1; }
+  .landing-root .pt-ucard:hover .pt-vx-drift,
+  .landing-root .pt-fcard:hover .pt-vx-packet,
+  .landing-root .pt-ucard:hover .pt-vx-packet { transform: none; opacity: 1; }
 }
 @media (max-width: 639px) {
   .landing-root .pt-ucard { flex-direction: column; align-items: flex-start; gap: 8px; padding: 16px; }
