@@ -96,6 +96,10 @@ const actualPolicy = await import('../hostCommandPolicy');
 mock.module('../hostCommandPolicy', () => ({ ...actualPolicy, enqueueHostCommand: async () => undefined }));
 
 mock.module('../billingGate', () => ({
+  // creditGateBlockReason is what the spawn paths call now: it returns
+  // 'org_deleted' | 'insufficient_credits' | null, so a soft-deleted org gets a
+  // 410 rather than a misleading 402 about credits.
+  creditGateBlockReason: async () => null,
   creditGateBlocked: async () => false,
   billingEnforcedFor: async () => false,
 }));

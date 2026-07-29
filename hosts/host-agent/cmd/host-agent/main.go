@@ -34,6 +34,7 @@ import (
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/bootwatch"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/egresspolicy"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/family"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/recovery"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/s3"
@@ -763,6 +764,11 @@ func main() {
 			if err := ensureEgressGuard(); err != nil {
 				log.Printf("[host-agent] ERROR egress guard re-apply failed: %v", err)
 			}
+			// Same self-heal for the egress proxy's input rule, on the hosts
+			// that have a sandbox using it. Without the rule the chain's
+			// terminal `ct state new drop` swallows every redirected
+			// connection and domain-filtered egress stops dead.
+			reconcileProxyInput()
 		}
 	}()
 	// 1.66. Warm every snapshot-template's memory-ranges into page cache.
@@ -851,6 +857,12 @@ func main() {
 			// dir that predates the delete-time RemoveAll fix). Fail-closed on
 			// any CP error; see snapshot_orphan_sweep.go for the safety proof.
 			snapshotOrphanSweep()
+			// Stale archive staging: reclaim archive/<id>.tar.zst left behind when
+			// the agent died mid-archive (the 2026-07-21 storm left 167 GB across
+			// the prod hosts). Only removes a tarball whose bytes are provably safe
+			// elsewhere — see archive_staging_sweep.go, which explains why an
+			// age-based cleaner here would have destroyed 16 production sandboxes.
+			archiveStagingSweep()
 		}
 	}()
 	// Disk self-heal safety valve. Every 90s, if the data disk is at/over the
@@ -1073,7 +1085,20 @@ func register() (string, error) {
 		"gpuTotal":     len(gpuPCIs),
 		"agentVersion": agentVersion,
 		"family":       hostFamily,
-		"metadata":     map[string]any{"dataRoot": dataRoot, "gpuPCIs": gpuPCIs, "cpuModel": hostCpuModel},
+		"metadata": map[string]any{
+			"dataRoot": dataRoot, "gpuPCIs": gpuPCIs, "cpuModel": hostCpuModel,
+			// Network-policy wire version this agent enforces. The control plane
+			// refuses to place a sandbox carrying a v2 policy (domain rules or a
+			// request transform) on a host that does not advertise it.
+			//
+			// Without this, a rolling deploy fails OPEN in the worst possible
+			// way: an agent that predates the feature ignores the `egress` field
+			// in a create payload entirely, so the sandbox boots with no policy
+			// while the control plane records — and reports — a restrictive one.
+			// Caught by a real cross-host e2e, where the second dev host had not
+			// been rolled yet.
+			"netPolicyV": netPolicyVersion,
+		},
 	}
 	// Provider provenance — populated by host-install.sh from the cloud
 	// provider that booted this host. Empty for manually-deployed hosts, in
@@ -1263,6 +1288,17 @@ func heartbeatLoop(ctx context.Context) {
 			}
 			if autoRootfsSizingAdvertise {
 				body["autoRootfsSizing"] = true
+			}
+			// Same idea for the OTHER cross-host path: whether this host can ssh
+			// to a peer, which is what the rsync transfer fallback needs. The
+			// agent has no peer list to probe unprompted, so this reports the
+			// LAST real probe (taken on the first transfer to a given target).
+			// During the 2026-07-21 incident this was false on every prod host
+			// (root login disallowed) and nobody found out until 684 transfers
+			// had failed; now the first failure publishes the fact to the fleet
+			// instead of only to a log line.
+			if ok, known := lastSSHProbe(); known {
+				body["transferSsh"] = ok
 			}
 			// Actual host CPU% over the last heartbeat interval — cheap (~50 µs
 			// to read /proc/stat) and gives the CP a number it can alert on
@@ -1724,8 +1760,17 @@ func handle(ctx context.Context, c hostCommand) {
 				BackingPath string `json:"backingPath"`
 				MountPath   string `json:"mountPath"`
 			} `json:"volumes"`
+			// Create-time network policy. Applied by startVM the moment the TAP
+			// exists and BEFORE cloud-hypervisor starts, so a sandbox created
+			// with a locked-down policy never had a route out — not even for
+			// the duration of its own boot.
+			Egress *egresspolicy.Wire `json:"egress,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		if p.Egress != nil {
+			setPendingEgress(p.SandboxID, *p.Egress)
+			defer clearPendingEgress(p.SandboxID)
+		}
 		// Mark a cold boot in progress for the WHOLE spawn (materialize → clone →
 		// boot-ready loop). While set, the cas-warmer pauses and new build heavy-
 		// phases hold off so the booting guest's virtio-blk reads aren't starved off
@@ -1852,6 +1897,13 @@ func handle(ctx context.Context, c hostCommand) {
 			if vok && v != nil && v.wantShare {
 				go attachShareHotplug(p.SandboxID, v.jailDir, v.cpu, v.ramMb, v.epoch)
 			}
+			// Finish a create-time transform policy: the nft half was in force
+			// before the guest booted, but importing the MITM authority into
+			// its trust store needs an agent to talk to. Synchronous on purpose
+			// — the sandbox must not be reported running until its policy is
+			// entirely in force. A no-op for every policy without a transform,
+			// which is all of them unless the caller asked for one.
+			syncGuestCA(p.SandboxID)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		} else {
 			errMsg = fmt.Sprintf("in-VM agent didn't respond across %d boot attempts", guestBootAttempts)
@@ -2001,6 +2053,38 @@ func handle(ctx context.Context, c hostCommand) {
 		// filled the disk and fed the storm's disk-pressure trigger.
 		if s3Client != nil {
 			defer os.Remove(archPath)
+		}
+		// IDEMPOTENCE: source gone, but S3 already holds this sandbox's archive →
+		// this is a REDELIVERY of an archive that already succeeded, not data loss.
+		//
+		// Without this, the retry runs tar against a directory the first (successful)
+		// attempt already removed, fails "Cannot stat: No such file", and
+		// reconcileStuckArchive reads that exact string as source-gone and
+		// TERMINALIZES the sandbox — deleted_at + "data lost" — while a perfectly
+		// good tarball sits in S3. 8 sandboxes were deleted that way (2026-07-14 and
+		// 07-27) and had to be restored by hand.
+		//
+		// Redelivery is normal here: sandbox.archive has maxAttempts 3 and a 1800 s
+		// visibility timeout, and an archive queued behind the concurrency gate can
+		// exceed it. Reporting success is the truthful answer — the bytes ARE in
+		// object storage under this key.
+		if _, serr := os.Stat(src); os.IsNotExist(serr) && s3Client != nil {
+			key := s3Client.Key("archives", p.SandboxID+".tar.zst")
+			ctx3, cancel3 := context.WithTimeout(context.Background(), 30*time.Second)
+			size, etag, exists, herr := s3Client.Stat(ctx3, key)
+			cancel3()
+			if herr == nil && exists && size > 0 {
+				log.Printf("[host-agent] sandbox %s archive already in s3://%s/%s (%d bytes) and source is gone — treating redelivery as done",
+					p.SandboxID, s3Client.Bucket(), key, size)
+				result = map[string]any{
+					"ok": true, "path": archPath, "sizeBytes": size,
+					"s3Bucket": s3Client.Bucket(), "s3Key": key, "s3ETag": etag,
+				}
+				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "archived"}
+				break
+			}
+			// No object either → genuinely gone. Fall through so tar produces the
+			// "Cannot stat" the CP terminalizes on; that path is still correct.
 		}
 		// nice + idle-ionice + bounded zstd threads so archiving a stopped box can't
 		// CPU-starve serving VMs co-resident on the host (see backup path / RC-4).
@@ -2318,13 +2402,25 @@ func handle(ctx context.Context, c hostCommand) {
 				_ = os.RemoveAll(filepath.Join(p.TargetPath, filepath.Base(src)))
 				err = cerr
 			}
+		} else if serr := hostSSHUsable(p.TargetHost); serr != nil {
+			// Cross-host rsync needs host→host ssh, and host-agent runs as ROOT,
+			// so it connects as root@<target>. Production hosts disallow root
+			// login — so this path CANNOT succeed there. Left unprobed it turned
+			// the 2026-07-21 S3 incident into 684 identical
+			// "Permission denied (publickey)" failures that buried the real
+			// cause (archive uploads blowing their deadline) under an error
+			// about ssh keys. Probe, then fail with the truth.
+			errMsg = fmt.Sprintf("transfer: cross-host rsync unavailable on this fleet (%v). "+
+				"The supported cross-host path is S3 CAS (sandbox.fetch_snap); this rsync fallback only works "+
+				"where host→host ssh is permitted. If you are seeing this, the S3 step failed FIRST — "+
+				"check that host's s3Configured + the preceding s3.upload/fetch error, not ssh keys.", serr)
 		} else {
 			// Remote: rsync over ssh. NO trailing slash on src — without that
 			// fix the SBX dir name strips and contents scatter into the parent
 			// /vms/. With src bare, rsync recreates /vms/SBX/ remotely (matching
 			// the same-box cp -a path).
 			dst := fmt.Sprintf("%s:%s/", p.TargetHost, p.TargetPath)
-			out, err = exec.Command("rsync", "-a", "-e", "ssh -o StrictHostKeyChecking=accept-new", src, dst).CombinedOutput()
+			out, err = exec.Command("rsync", "-a", "-e", "ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes", src, dst).CombinedOutput()
 		}
 		if err != nil {
 			errMsg = fmt.Sprintf("transfer: %v: %s", err, string(out))
@@ -2411,19 +2507,31 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 
 	case "sandbox.egress_policy":
-		// Apply a per-sandbox egress policy as nftables rules on the sandbox's TAP.
-		// Modes: "allow" (default-allow, deny listed cidrs) or "deny" (default-deny,
-		// allow listed cidrs). Same threat-model coverage as CubeVS's eBPF egress.
+		// Apply a per-sandbox network policy: nftables rules on the sandbox's
+		// TAP, plus — when the policy needs a hostname to decide, or carries a
+		// request transform — a redirect of :80/:443 into the egress proxy.
+		//
+		// The payload carries BOTH the v2 shape and the original {mode, cidrs}
+		// approximation. Which one is honoured is decided by `v` in
+		// internal/egresspolicy: a v1 payload never yields a proxy, so an old
+		// control plane cannot arm one by accident.
 		var p struct {
-			SandboxID string   `json:"sandboxId"`
-			Mode      string   `json:"mode"` // "allow" or "deny"
-			CIDRs     []string `json:"cidrs"`
+			SandboxID string `json:"sandboxId"`
+			egresspolicy.Wire
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		if err := applyEgressPolicy(p.SandboxID, p.Mode, p.CIDRs); err != nil {
+		if err := applyEgressPolicy(p.SandboxID, p.Wire); err != nil {
 			errMsg = err.Error()
 		} else {
-			result = map[string]any{"ok": true, "mode": p.Mode, "cidrs": p.CIDRs}
+			// Echo the version actually enforced. The control plane compares it
+			// against what it sent, so a sandbox landing on a host-agent that
+			// predates domain filtering is reported to the caller instead of
+			// silently enforcing less than they asked for.
+			result = map[string]any{
+				"ok": true, "v": 2,
+				"mode": p.Mode, "cidrs": p.CIDRs,
+				"domains": len(p.Domains), "rules": len(p.Rules), "proxy": p.Proxy,
+			}
 		}
 
 	case "sandbox.stop":
@@ -2452,8 +2560,18 @@ func handle(ctx context.Context, c hostCommand) {
 		var p struct {
 			SandboxID string    `json:"sandboxId"`
 			SnapRefs  *SnapRefs `json:"snapRefs,omitempty"`
+			// The sandbox's stored policy, replayed by the control plane.
+			// teardownTAP deleted the nft chain when it stopped, so a start
+			// with no policy in the payload means a locked-down sandbox comes
+			// back wide open. loadAndResume applies it to the new TAP before CH
+			// runs.
+			Egress *egresspolicy.Wire `json:"egress,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		if p.Egress != nil {
+			setPendingEgress(p.SandboxID, *p.Egress)
+			defer clearPendingEgress(p.SandboxID)
+		}
 		// If the local stop-snap is missing (host crash, manual cleanup,
 		// or cross-host resume to a host that never held the sandbox),
 		// fetch the bytes from S3 first using the snap_refs the CP
@@ -2477,6 +2595,9 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else {
+			// A restored guest carries the trust store from the snapshot it was
+			// taken with; re-import so a rotated authority still verifies.
+			syncGuestCA(p.SandboxID)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		}
 
@@ -2953,13 +3074,24 @@ func handle(ctx context.Context, c hostCommand) {
 			Cpu          int               `json:"cpu"`
 			RamMb        int               `json:"ramMb"`
 			EnvVars      map[string]string `json:"envVars"`
+			// Same create-time policy as sandbox.create; restoreClone applies it
+			// while the TAP is still off the bridge.
+			Egress *egresspolicy.Wire `json:"egress,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		if p.Egress != nil {
+			setPendingEgress(p.SandboxID, *p.Egress)
+			defer clearPendingEgress(p.SandboxID)
+		}
 		ip, err := restoreClone(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else {
+			// The guest is up by the time restoreClone returns, so a transform
+			// policy's trust-store import completes before the sandbox is
+			// reported running.
+			syncGuestCA(p.SandboxID)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		}
 
@@ -3209,6 +3341,22 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		return "", fmt.Errorf("setupTAP: %w", err)
 	}
 	log.Printf("[perf] %s setupTAP=%dms", sandboxID, time.Since(tClone).Milliseconds())
+	// Create-time network policy, applied to the TAP BEFORE cloud-hypervisor is
+	// launched. Doing it here rather than after the boot is the whole point: a
+	// policy installed once the guest is running has already lost, because the
+	// guest had unfiltered egress for the width of its own boot. A sandbox
+	// created with `allowInternetAccess:false` must never have had a route out.
+	//
+	// Fail the START, don't downgrade to open: a caller who asked for a locked
+	// sandbox and got an open one is strictly worse off than one who got an
+	// error.
+	if w, ok := takePendingEgress(sandboxID); ok {
+		if err := applyEgressPolicyToTap(sandboxID, tapName, ip, w); err != nil {
+			teardownTAP(tapName)
+			releaseIP(ipOct)
+			return "", fmt.Errorf("apply create-time network policy: %w", err)
+		}
+	}
 	tTap := time.Now()
 
 	// Network config passed via custom kernel cmdline tokens — pt-init parses these.
@@ -3232,9 +3380,35 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	}
 	// Disks: CH takes ONE --disk flag with multiple space-separated specs.
 	// CH maps them to vda, vdb, vdc, ... in order.
-	diskArgs := []string{fmt.Sprintf("path=%s,readonly=off,image_type=raw", overlayPath)}
+	//
+	// num_queues: CH defaults virtio-blk to ONE queue, so every block request
+	// from every vCPU serialised through a single virtqueue and a single host
+	// thread. Measured on prod (2026-07-25): a 6-vCPU kortix guest had exactly
+	// one queue (`/sys/block/vda/mq` = 1) while its workload — opencode start,
+	// node_modules, git objects — is thousands of concurrent small reads. Cold
+	// reads cost 3.8× warm (783ms vs 205ms for 2176 files), and that penalty is
+	// paid on EVERY boot because each project's 13.6 GB image is far too big to
+	// stay in host page cache. One queue per vCPU (CH's own recommendation, and
+	// what Firecracker/QEMU do by default) lets those reads overlap.
+	// queue_size 256 (CH default 128) keeps more requests in flight per queue.
+	//
+	// Restore is unaffected: CH rebuilds devices from the SNAPSHOT's config on
+	// --restore (see rewriteSnapConfigForRestore), so already-stopped sandboxes
+	// resume with the queue count they were snapshotted with. Only fresh boots
+	// pick this up.
+	blkQueues := cpu
+	if blkQueues < 1 {
+		blkQueues = 1
+	}
+	if blkQueues > 8 {
+		blkQueues = 8 // past ~8 the per-queue host threads cost more than they win
+	}
+	diskSpec := func(path string) string {
+		return fmt.Sprintf("path=%s,readonly=off,image_type=raw,num_queues=%d,queue_size=256", path, blkQueues)
+	}
+	diskArgs := []string{diskSpec(overlayPath)}
 	for _, v := range vols {
-		diskArgs = append(diskArgs, fmt.Sprintf("path=%s,readonly=off,image_type=raw", v.BackingPath))
+		diskArgs = append(diskArgs, diskSpec(v.BackingPath))
 	}
 	args = append(args, "--disk")
 	args = append(args, diskArgs...)
@@ -3275,7 +3449,15 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		// by the boot-watchdog below) and a rare recoverable panic self-heals.
 		// Behaviour-only — does NOT change MMIO/PCI layout, so the snapshot-restore
 		// determinism guaranteed by max_phys_bits/clocksource is untouched.
-		"--cmdline", "console=ttyS0 root=/dev/vda rw "+guestPanicArg()+" clocksource=kvm-clock init=/sbin/pt-init "+netCmdline+volCmdline,
+		// quiet loglevel=1: the guest formats every printk and writes it to the
+		// 8250 UART. Measured on prod (2026-07-25), boot stalls 146ms at the line
+		// right after `printk: legacy console [ttyS0] enabled` and keeps paying
+		// per-message cost for the rest of the ~1.19s kernel boot. The console
+		// DEVICE stays (console=ttyS0 + `--serial null`) — dropping it is what
+		// wedged the 2026-06-18 AMS-2 boots — this only stops shouting into it.
+		// PT_SERIAL_LOG=1 (the debug path that tees the console to a file) keeps
+		// full verbosity, so nothing is lost when you actually want the log.
+		"--cmdline", "console=ttyS0 "+guestQuietArg()+"root=/dev/vda rw "+guestPanicArg()+" clocksource=kvm-clock init=/sbin/pt-init "+netCmdline+volCmdline,
 		// max_phys_bits=39: pin the guest physical-address width to a fleet-wide
 		// floor so the PCI/MMIO layout is IDENTICAL on every host and a snapshot
 		// restores anywhere. Hosts differ (E5-2620v3=46, EPYC 7232P=43,
@@ -3947,6 +4129,78 @@ func guestReadyTimeout() time.Duration {
 // restore the historical loop-forever behaviour, or a positive N for
 // reboot-after-N-seconds).
 func guestPanicArg() string { return bootwatch.PanicArg(os.Getenv("PT_GUEST_PANIC")) }
+
+// hostSSHUsable reports whether THIS host can ssh to a peer host-agent box,
+// which is what the cross-host rsync transfer fallback needs. host-agent runs
+// as root and prod hosts refuse root login, so the honest answer there is "no"
+// — and knowing that up front is the whole point: it is advertised on every
+// heartbeat (`transferSsh`) so an operator sees it BEFORE a migration needs it,
+// instead of discovering it inside an incident.
+//
+// Result is cached per target (60 s) so a burst of transfers costs one probe.
+// BatchMode=yes guarantees it can never hang on a password prompt.
+var (
+	sshProbeMu    sync.Mutex
+	sshProbeCache = map[string]sshProbeResult{}
+)
+
+type sshProbeResult struct {
+	at  time.Time
+	err error
+}
+
+func hostSSHUsable(target string) error {
+	if target == "" {
+		return fmt.Errorf("no target host")
+	}
+	sshProbeMu.Lock()
+	if c, ok := sshProbeCache[target]; ok && time.Since(c.at) < 60*time.Second {
+		sshProbeMu.Unlock()
+		return c.err
+	}
+	sshProbeMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ssh",
+		"-o", "BatchMode=yes", "-o", "ConnectTimeout=4",
+		"-o", "StrictHostKeyChecking=accept-new",
+		target, "true").CombinedOutput()
+	if err != nil {
+		err = fmt.Errorf("ssh %s: %v: %s", target, err, strings.TrimSpace(string(out)))
+	}
+	sshProbeMu.Lock()
+	sshProbeCache[target] = sshProbeResult{at: time.Now(), err: err}
+	sshProbeMu.Unlock()
+	return err
+}
+
+// lastSSHProbe reports the most recent host→host ssh probe result, if any has
+// been taken. `known=false` means this host has never had to attempt a
+// cross-host transfer, so it has nothing honest to say — better than
+// advertising a guess.
+func lastSSHProbe() (ok bool, known bool) {
+	sshProbeMu.Lock()
+	defer sshProbeMu.Unlock()
+	var newest time.Time
+	for _, r := range sshProbeCache {
+		if r.at.After(newest) {
+			newest, ok, known = r.at, r.err == nil, true
+		}
+	}
+	return ok, known
+}
+
+// Kernel log verbosity for the guest. Silent by default (printk to the UART is
+// a measured 100ms+ of every boot); full output when PT_SERIAL_LOG=1 is set,
+// because that is the flag an operator flips precisely to read the boot log.
+// Returns a trailing space so it concatenates cleanly, or "" when verbose.
+func guestQuietArg() string {
+	if os.Getenv("PT_SERIAL_LOG") == "1" {
+		return ""
+	}
+	return "quiet loglevel=1 "
+}
 
 // A kernel that can't exec PID 1 panics with e.g.
 //

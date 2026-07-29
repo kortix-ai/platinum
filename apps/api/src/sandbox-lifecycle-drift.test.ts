@@ -126,10 +126,17 @@ test('#4 auto-stop / auto-archive / auto-delete all filter deleted_at IS NULL', 
   expect(stopSeg.includes('deleted_at IS NULL'), 'auto-stop must filter deleted_at IS NULL').toBe(true);
   expect(stopSeg.includes('auto_stop_minutes'), 'this is the auto-stop query').toBe(true);
 
-  const arch = RECON.indexOf("SET state = 'archiving'\n     WHERE state = 'stopped'");
+  // auto-archive: same treatment as auto-stop above — key on the predicate that
+  // uniquely marks the query, not on the `SET state = 'archiving'` opener. The
+  // sweep is now per-host bounded, so the eligibility predicates live in a CTE
+  // and the SET no longer sits adjacent to the WHERE. Anchoring on the literal
+  // statement shape made this test fail for a *formatting* change while the
+  // property under test (deleted rows are excluded) was never at risk.
+  const arch = RECON.indexOf('auto_archive_days > 0');
   expect(arch, 'auto-archive UPDATE must exist').toBeGreaterThan(-1);
-  const archSeg = RECON.slice(arch, arch + 600);
+  const archSeg = RECON.slice(arch - 400, arch + 600);
   expect(archSeg.includes('deleted_at IS NULL'), 'auto-archive must filter deleted_at IS NULL').toBe(true);
+  expect(archSeg.includes("state = 'stopped'"), 'this is the auto-archive query').toBe(true);
 
   const del = RECON.indexOf("SET deleted_at = NOW(), state = 'deleted'\n     WHERE state = 'archived'");
   expect(del, 'auto-delete UPDATE must exist').toBeGreaterThan(-1);

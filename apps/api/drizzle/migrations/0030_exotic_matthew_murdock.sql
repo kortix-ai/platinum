@@ -1,0 +1,2 @@
+ALTER TABLE "billing_payment_methods" ADD COLUMN "fingerprint" text;--> statement-breakpoint
+CREATE UNIQUE INDEX IF NOT EXISTS "billing_pm_org_fingerprint_live_idx" ON "billing_payment_methods" USING btree ("org_id","fingerprint") WHERE detached_at IS NULL;

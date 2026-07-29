@@ -11,6 +11,8 @@
 
 import { test, expect, mock, describe, beforeEach } from 'bun:test';
 import { sha256Hex } from './crypto';
+import { apiKeys } from './db/schema';
+import { bauthMember } from './auth/schema';
 
 // The repo's standard fake credential (allowlisted by exact value in
 // .gitleaks.toml). Reused rather than invented so the secret scanner has
@@ -22,18 +24,26 @@ const TOKEN_HASH = await sha256Hex(TOKEN);
 
 // The api_keys row authenticate() will find. Mutated per-test.
 let keyRow: any;
+let membershipRow: any;
 
 mock.module('./db/client', () => {
-  const chain: any = {
-    from() { return this; },
-    where() { return this; },
-    // getAdminOrgId's selects are ordered; without this the ADMIN_TOKEN / htok
-    // paths die on `.orderBy is not a function`.
-    orderBy() { return this; },
-    limit() { return Promise.resolve(keyRow ? [keyRow] : []); },
-  };
   const db: any = {
-    select: () => chain,
+    select: () => {
+      let table: any;
+      const chain: any = {
+        from(value: any) { table = value; return this; },
+        where() { return this; },
+        // getAdminOrgId's selects are ordered; without this the ADMIN_TOKEN /
+        // htok paths die on `.orderBy is not a function`.
+        orderBy() { return this; },
+        limit() {
+          if (table === apiKeys) return Promise.resolve(keyRow ? [keyRow] : []);
+          if (table === bauthMember) return Promise.resolve(membershipRow ? [membershipRow] : []);
+          return Promise.resolve([]);
+        },
+      };
+      return chain;
+    },
     update: () => ({ set: () => ({ where: () => ({ execute: async () => undefined, catch: () => undefined }) }) }),
     insert: () => ({ values: async () => undefined }),
     execute: async () => [],
@@ -46,6 +56,7 @@ mock.module('./db/client', () => {
 const { authenticate } = await import('./auth');
 
 beforeEach(() => {
+  membershipRow = null;
   keyRow = {
     id: 'key_host', orgId: 'org_admin', userId: null,
     prefix: PREFIX, hash: TOKEN_HASH,
@@ -118,5 +129,26 @@ describe('non-host keys are unchanged', () => {
   test('a wrong secret with a valid prefix is rejected', async () => {
     // Same prefix, different secret — derived so no second literal exists.
     expect(await authenticate(TOKEN + 'x')).toBeNull();
+  });
+});
+
+describe('user-attributed key membership', () => {
+  beforeEach(() => {
+    keyRow.userId = 'usr_member';
+    keyRow.scopes = ['sandboxes:write'];
+    keyRow.name = 'member key';
+  });
+
+  test('a key whose creator is still an org member authenticates with their live role', async () => {
+    membershipRow = { role: 'member' };
+    const ctx = await authenticate(TOKEN);
+    expect(ctx).not.toBeNull();
+    expect(ctx!.userId).toBe('usr_member');
+    expect(ctx!.orgRole).toBe('member');
+  });
+
+  test('a key whose creator is no longer an org member authenticates as nobody', async () => {
+    membershipRow = null;
+    expect(await authenticate(TOKEN)).toBeNull();
   });
 });

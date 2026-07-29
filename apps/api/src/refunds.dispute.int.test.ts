@@ -1,0 +1,426 @@
+// Chargebacks against a REAL Postgres — the clawback arithmetic and the netting
+// invariant, over rows the real webhook grant path wrote.
+//
+// WHY THIS FILE EXISTS. A dispute is a refund that the customer routed through
+// their bank, and for a long time it was not treated as one: `funds_withdrawn`
+// debited `dispute.amount × 10 000` flat. On a $500 pack that granted $600 that
+// withdrew $500 and left $100 of free credit behind — the exact leak the refund
+// path was fixed for, still open on the other door. Unclamped, it also stacked on
+// top of an earlier partial refund and removed the same credit twice.
+//
+// Making the withdrawal credit-denominated is the easy half. The hard half is that
+// `funds_reinstated` must give back EXACTLY what the withdrawal took: the moment
+// the withdrawal is ratio-derived and clamped, a reinstatement that recomputes
+// from the disputed cash (or from the grant as it stands NOW) over- or
+// under-credits a customer who WON their dispute. So the reinstatement replays the
+// recorded `dispute:<id>:withdrawn` ledger row and nothing else, and the tests
+// below assert the pair sums to 0 by reading the real rows back.
+//
+// Mocked aggregates are what hid the original refund bug (src/refunds.test.ts
+// hands the clamp whatever number the test wants), so nothing about the ledger is
+// mocked here. The only stub is the Stripe SDK, which a test cannot reach.
+//
+// Mocking note: mock.module is process-global. Run PER FILE:
+//   bun test src/refunds.dispute.int.test.ts
+
+import { expect, beforeAll, afterAll, mock } from 'bun:test';
+import type postgres from 'postgres';
+import { dbTest, intPg, DB_READY } from './test/integration';
+import { makeOrg, cleanupOrg } from './test/factories';
+
+// ── Stripe stub (the ONLY mock in this file) ──────────────────────────────
+const stripeState: {
+  charge: (id: string) => any;
+  pi: (id: string) => any;
+  sessionsFor: (pi: string) => any[];
+} = {
+  charge: (id) => ({ id, payment_intent: null, customer: null, metadata: {} }),
+  pi: (id) => ({ id, customer: null, metadata: {} }),
+  sessionsFor: () => [],
+};
+
+mock.module('./stripe', () => ({
+  getStripe: () => ({
+    charges: { retrieve: async (id: string) => stripeState.charge(id) },
+    paymentIntents: { retrieve: async (id: string) => stripeState.pi(id) },
+    checkout: {
+      sessions: {
+        list: async (a: any) => ({ data: stripeState.sessionsFor(a?.payment_intent) }),
+        retrieve: async (id: string) => ({ id, payment_intent: null }),
+      },
+    },
+  }),
+  stripeWebhookSecret: () => 'whsec_test',
+  billingConfigured: () => true,
+}));
+
+const {
+  handleRefund, handleDisputeFundsWithdrawn, handleDisputeFundsReinstated, grantedMicrosFor,
+} = await import('./refunds');
+const { grantFromCheckoutSession } = await import('./api/stripeWebhook');
+const { createOrder, attachSession } = await import('./billingOrders');
+
+let pg: ReturnType<typeof postgres> | null = null;
+const ORGS: string[] = [];
+// Unique per run so a re-run never collides with rows a previous run left behind.
+const RUN = `${process.pid}${Date.now().toString(36)}`;
+let seq = 0;
+const uid = (p: string) => `${p}_${RUN}_${seq++}`;
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  pg = intPg();
+});
+
+afterAll(async () => {
+  if (!pg) return;
+  for (const org of ORGS) {
+    // audit_events.org_id is a real FK and cleanupOrg does not cover it; the code
+    // under test writes rows there, so this suite owns their removal.
+    await pg`DELETE FROM audit_events WHERE org_id = ${org}`;
+    await cleanupOrg(pg, org);
+  }
+  await pg.end();
+});
+
+async function newOrg(): Promise<string> {
+  const org = await makeOrg(pg!);
+  ORGS.push(org);
+  return org;
+}
+
+const balance = async (org: string): Promise<number> => {
+  const [row] = await pg!`SELECT balance_micros FROM credit_accounts WHERE org_id = ${org}`;
+  return row ? Number(row.balance_micros) : 0;
+};
+
+const ledgerRow = async (org: string, key: string): Promise<any> => {
+  const [row] = await pg!`SELECT amount_micros, type, external_ref, metadata
+                            FROM credit_ledger WHERE org_id = ${org} AND idempotency_key = ${key}`;
+  return row ?? null;
+};
+
+/** Every ledger row of a type, so "exactly one row" is assertable. */
+const rowsOfType = async (org: string, type: string): Promise<any[]> =>
+  (await pg!`SELECT amount_micros, idempotency_key FROM credit_ledger
+              WHERE org_id = ${org} AND type = ${type} ORDER BY created_at, idempotency_key`) as any[];
+
+/** The sum of every ledger row for an org — the balance, recomputed from history. */
+const ledgerSum = async (org: string): Promise<number> => {
+  const [row] = await pg!`SELECT COALESCE(SUM(amount_micros), 0) AS s FROM credit_ledger WHERE org_id = ${org}`;
+  return Number(row.s);
+};
+
+const auditActions = async (org: string): Promise<string[]> => {
+  const rows = await pg!`SELECT action FROM audit_events WHERE org_id = ${org}`;
+  return rows.map((r: any) => r.action);
+};
+
+/**
+ * Grant a purchase through the ACTUAL webhook code path, so the ledger row's
+ * external_ref is whatever production would really write.
+ */
+async function purchase(org: string, opts: { chargeCents: number; creditMicros: number }) {
+  const sessionId = uid('cs');
+  const piId = uid('pi');
+  const order = await createOrder({
+    orgId: org, packId: 'test-pack',
+    quotedChargeCents: opts.chargeCents, quotedCreditMicros: opts.creditMicros,
+  });
+  await attachSession(order.id, sessionId);
+  await grantFromCheckoutSession({
+    id: uid('evt'),
+    type: 'checkout.session.completed',
+    data: {
+      object: {
+        id: sessionId, mode: 'payment', payment_status: 'paid',
+        amount_total: opts.chargeCents, currency: 'usd',
+        payment_intent: piId,
+        metadata: { org_id: org, order_id: order.id },
+      },
+    },
+  });
+  return { sessionId, piId, orderId: order.id };
+}
+
+/** Point the Stripe stub at one payment: charge → PI → session. */
+function stripeSees(opts: { piId: string; sessionId?: string | null; chargeCents?: number | null; piOrgId?: string | null }) {
+  stripeState.charge = (id: string) => ({
+    id, payment_intent: opts.piId, customer: null, metadata: {},
+    ...(opts.chargeCents ? { amount: opts.chargeCents, currency: 'usd' } : {}),
+  });
+  stripeState.pi = (id: string) => ({
+    id, customer: null,
+    metadata: opts.piOrgId ? { org_id: opts.piOrgId } : {},
+  });
+  stripeState.sessionsFor = (pi: string) =>
+    (opts.sessionId && pi === opts.piId ? [{ id: opts.sessionId }] : []);
+}
+
+const dispute = (type: string, piId: string, cents: number, disputeId: string) => ({
+  id: uid('evt'), type,
+  data: {
+    object: {
+      id: disputeId, amount: cents, currency: 'usd',
+      charge: uid('ch'), payment_intent: piId, reason: 'fraudulent', status: 'needs_response',
+    },
+  },
+});
+
+const withdrawn = (piId: string, cents: number, id: string) =>
+  dispute('charge.dispute.funds_withdrawn', piId, cents, id);
+const reinstated = (piId: string, cents: number, id: string) =>
+  dispute('charge.dispute.funds_reinstated', piId, cents, id);
+
+/** A succeeded refund of `cents` against `piId`. */
+const refund = (piId: string, cents: number, refundId: string) => ({
+  id: uid('evt'),
+  type: 'refund.created',
+  data: {
+    object: {
+      id: refundId, status: 'succeeded', amount: cents, currency: 'usd',
+      charge: uid('ch'), payment_intent: piId, reason: 'requested_by_customer',
+    },
+  },
+});
+
+// ── the leak: a chargeback is denominated in CREDIT ───────────────────────
+
+dbTest('the bonus pack from the brief: a 50000¢ chargeback on a 60000000µ$ grant removes ALL 60000000µ$', async () => {
+  const org = await newOrg();
+  const { sessionId, piId } = await purchase(org, { chargeCents: 50_000, creditMicros: 60_000_000 });
+  expect(await balance(org)).toBe(60_000_000);
+
+  stripeSees({ piId, sessionId, chargeCents: 50_000 });
+  const dpId = uid('dp');
+  await handleDisputeFundsWithdrawn(withdrawn(piId, 50_000, dpId));
+
+  const row = await ledgerRow(org, `dispute:${dpId}:withdrawn`);
+  expect(Number(row.amount_micros)).toBe(-60_000_000);      // NOT -50_000_000 (the cash)
+  expect(row.type).toBe('dispute');
+  expect(row.metadata.clawback_basis).toBe('order.quote(full)');
+  expect(await balance(org)).toBe(0);
+});
+
+dbTest('and that same dispute, reinstated, credits back EXACTLY 60000000µ$ — the pair nets to 0', async () => {
+  const org = await newOrg();
+  const { sessionId, piId } = await purchase(org, { chargeCents: 50_000, creditMicros: 60_000_000 });
+  stripeSees({ piId, sessionId, chargeCents: 50_000 });
+  const dpId = uid('dp');
+
+  await handleDisputeFundsWithdrawn(withdrawn(piId, 50_000, dpId));
+  expect(await balance(org)).toBe(0);
+
+  // The event still says 50 000¢. A reinstatement that believed it would return
+  // 50 000 000µ$ and leave the customer 10 000 000µ$ short of where they started.
+  await handleDisputeFundsReinstated(reinstated(piId, 50_000, dpId));
+
+  const back = await ledgerRow(org, `dispute:${dpId}:reinstated`);
+  expect(Number(back.amount_micros)).toBe(+60_000_000);
+  expect(back.metadata.reinstate_basis).toBe('dispute.withdrawal_row');
+  expect(Number(back.metadata.withdrawn_micros)).toBe(-60_000_000);
+  // Filed under the SAME payment as the withdrawal it reverses — carried off the
+  // withdrawal row, not re-derived from Stripe — so the payment's net grant is
+  // restored and a later refund of it still has something to claw back.
+  expect(back.metadata.payment_intent).toBe(piId);
+  expect(back.metadata.checkout_session).toBe(sessionId);
+
+  // The invariant, read back off the real rows: the two halves sum to zero, under
+  // two distinct keys, and the org is exactly where it started.
+  const disputes = await rowsOfType(org, 'dispute');
+  expect(disputes).toHaveLength(2);
+  expect(new Set(disputes.map((r) => r.idempotency_key)).size).toBe(2);
+  expect(disputes.reduce((s, r) => s + Number(r.amount_micros), 0)).toBe(0);
+  expect(await balance(org)).toBe(60_000_000);
+  expect(await ledgerSum(org)).toBe(60_000_000);
+});
+
+dbTest('a HALF chargeback of a bonus pack takes half the GRANT, not half the cash', async () => {
+  const org = await newOrg();
+  const { sessionId, piId } = await purchase(org, { chargeCents: 50_000, creditMicros: 600_000_000 });
+
+  stripeSees({ piId, sessionId, chargeCents: 50_000 });
+  const dpId = uid('dp');
+  await handleDisputeFundsWithdrawn(withdrawn(piId, 25_000, dpId));
+
+  expect(Number((await ledgerRow(org, `dispute:${dpId}:withdrawn`)).amount_micros)).toBe(-300_000_000);
+  expect(await balance(org)).toBe(300_000_000);
+
+  // Half was taken, so half is what comes back.
+  await handleDisputeFundsReinstated(reinstated(piId, 25_000, dpId));
+  expect(Number((await ledgerRow(org, `dispute:${dpId}:reinstated`)).amount_micros)).toBe(+300_000_000);
+  expect(await balance(org)).toBe(600_000_000);
+});
+
+// ── the clamp: a dispute after a refund cannot remove the same credit twice ─
+
+dbTest('a PARTIAL REFUND then a full chargeback removes the grant ONCE, never twice', async () => {
+  const org = await newOrg();
+  const { sessionId, piId, orderId } = await purchase(org, { chargeCents: 50_000, creditMicros: 600_000_000 });
+  stripeSees({ piId, sessionId, chargeCents: 50_000 });
+
+  // Half the money already went back as a refund: 300 000 000µ$ of the grant is gone.
+  await handleRefund(refund(piId, 25_000, uid('re')));
+  expect(await balance(org)).toBe(300_000_000);
+
+  // The bank then pulls the WHOLE charge. Unclamped this took the full 600 000 000µ$
+  // basis and drove the org 300 000 000µ$ negative for credit it never held — with
+  // enforcement on, that stops their sandboxes.
+  const dpId = uid('dp');
+  await handleDisputeFundsWithdrawn(withdrawn(piId, 50_000, dpId));
+
+  expect(Number((await ledgerRow(org, `dispute:${dpId}:withdrawn`)).amount_micros)).toBe(-300_000_000);
+  expect(await balance(org)).toBe(0);
+  // Total removed == total granted. Not a microdollar more.
+  expect((await grantedMicrosFor({ orgId: org, paymentIntentId: piId, sessionId, orderId })))
+    .toEqual({ net: 0, gross: 600_000_000 });
+});
+
+dbTest('a chargeback then a refund of the same payment likewise stops at the grant', async () => {
+  const org = await newOrg();
+  const { sessionId, piId } = await purchase(org, { chargeCents: 50_000, creditMicros: 600_000_000 });
+  stripeSees({ piId, sessionId, chargeCents: 50_000 });
+
+  const dpId = uid('dp');
+  await handleDisputeFundsWithdrawn(withdrawn(piId, 25_000, dpId));   // −300 000 000
+  const reId = uid('re');
+  await handleRefund(refund(piId, 50_000, reId));                     // basis 600M, clamped to 300M
+
+  expect(Number((await ledgerRow(org, `refund:${reId}`)).amount_micros)).toBe(-300_000_000);
+  expect(await balance(org)).toBe(0);
+});
+
+// ── redelivery ────────────────────────────────────────────────────────────
+
+dbTest('a REDELIVERED funds_withdrawn debits exactly once', async () => {
+  const org = await newOrg();
+  const { sessionId, piId } = await purchase(org, { chargeCents: 50_000, creditMicros: 600_000_000 });
+  stripeSees({ piId, sessionId, chargeCents: 50_000 });
+  const dpId = uid('dp');
+
+  await handleDisputeFundsWithdrawn(withdrawn(piId, 50_000, dpId));
+  await handleDisputeFundsWithdrawn(withdrawn(piId, 50_000, dpId));   // Stripe retry
+  await handleDisputeFundsWithdrawn(withdrawn(piId, 50_000, dpId));   // and again
+
+  const rows = await rowsOfType(org, 'dispute');
+  expect(rows).toHaveLength(1);
+  expect(Number(rows[0].amount_micros)).toBe(-600_000_000);
+  expect(await balance(org)).toBe(0);
+  // The redelivery is a no-op, not a "this payment granted nothing" alarm.
+  expect(await auditActions(org)).not.toContain('billing.dispute_nothing_granted');
+});
+
+dbTest('a REDELIVERED funds_reinstated credits exactly once', async () => {
+  const org = await newOrg();
+  const { sessionId, piId } = await purchase(org, { chargeCents: 50_000, creditMicros: 600_000_000 });
+  stripeSees({ piId, sessionId, chargeCents: 50_000 });
+  const dpId = uid('dp');
+
+  await handleDisputeFundsWithdrawn(withdrawn(piId, 50_000, dpId));
+  await handleDisputeFundsReinstated(reinstated(piId, 50_000, dpId));
+  await handleDisputeFundsReinstated(reinstated(piId, 50_000, dpId));
+
+  expect(await rowsOfType(org, 'dispute')).toHaveLength(2);
+  expect(await balance(org)).toBe(600_000_000);
+});
+
+dbTest('withdrawn → reinstated → withdrawn still nets correctly', async () => {
+  const org = await newOrg();
+  const { sessionId, piId, orderId } = await purchase(org, { chargeCents: 50_000, creditMicros: 600_000_000 });
+  stripeSees({ piId, sessionId, chargeCents: 50_000 });
+  const dpId = uid('dp');
+
+  await handleDisputeFundsWithdrawn(withdrawn(piId, 50_000, dpId));
+  expect(await balance(org)).toBe(0);
+  await handleDisputeFundsReinstated(reinstated(piId, 50_000, dpId));
+  expect(await balance(org)).toBe(600_000_000);
+
+  // The reinstatement restored the payment's NET grant, so this late redelivery of
+  // the withdrawal is once again a legitimate-looking 600 000 000µ$ clawback — and
+  // is stopped by the idempotency key alone. Both defences are load-bearing.
+  await handleDisputeFundsWithdrawn(withdrawn(piId, 50_000, dpId));
+  expect(await balance(org)).toBe(600_000_000);
+  expect(await rowsOfType(org, 'dispute')).toHaveLength(2);
+  expect(await ledgerSum(org)).toBe(600_000_000);
+
+  // And a genuinely NEW dispute on the same payment can still take what is there,
+  // exactly once — the reinstatement did not double the payment's grant.
+  const dp2 = uid('dp');
+  await handleDisputeFundsWithdrawn(withdrawn(piId, 50_000, dp2));
+  expect(Number((await ledgerRow(org, `dispute:${dp2}:withdrawn`)).amount_micros)).toBe(-600_000_000);
+  expect(await balance(org)).toBe(0);
+  expect((await grantedMicrosFor({ orgId: org, paymentIntentId: piId, sessionId, orderId })).net).toBe(0);
+});
+
+dbTest('after a won dispute, a LATER refund of the same payment can still claw back the grant', async () => {
+  // The reinstatement has to file under the payment's identity, not just under the
+  // dispute: if it did not, this refund would find a net-zero payment and take
+  // nothing while the customer keeps both the credit and their money.
+  const org = await newOrg();
+  const { sessionId, piId } = await purchase(org, { chargeCents: 50_000, creditMicros: 600_000_000 });
+  stripeSees({ piId, sessionId, chargeCents: 50_000 });
+  const dpId = uid('dp');
+
+  await handleDisputeFundsWithdrawn(withdrawn(piId, 50_000, dpId));
+  await handleDisputeFundsReinstated(reinstated(piId, 50_000, dpId));
+
+  const reId = uid('re');
+  await handleRefund(refund(piId, 50_000, reId));
+  expect(Number((await ledgerRow(org, `refund:${reId}`)).amount_micros)).toBe(-600_000_000);
+  expect(await balance(org)).toBe(0);
+});
+
+// ── nothing granted, nothing taken ────────────────────────────────────────
+
+dbTest('a chargeback on a payment that granted NOTHING removes nothing, and audits', async () => {
+  const org = await newOrg();
+  // Attributable (the PaymentIntent we authored names the org) but no grant was
+  // ever filed against it — an int4-ceiling casualty, a failed grant, a stray PI.
+  const piId = uid('pi');
+  stripeSees({ piId, sessionId: null, chargeCents: 50_000, piOrgId: org });
+
+  const dpId = uid('dp');
+  await handleDisputeFundsWithdrawn(withdrawn(piId, 50_000, dpId));
+
+  expect(await ledgerRow(org, `dispute:${dpId}:withdrawn`)).toBeNull();
+  expect(await balance(org)).toBe(0);
+  expect(await auditActions(org)).toContain('billing.dispute_nothing_granted');
+
+  // …and the reinstatement of that non-withdrawal mints nothing either.
+  await handleDisputeFundsReinstated(reinstated(piId, 50_000, dpId));
+  expect(await ledgerRow(org, `dispute:${dpId}:reinstated`)).toBeNull();
+  expect(await balance(org)).toBe(0);
+  expect(await ledgerSum(org)).toBe(0);
+});
+
+dbTest('a chargeback on an ALREADY fully refunded payment takes nothing more', async () => {
+  const org = await newOrg();
+  const { sessionId, piId } = await purchase(org, { chargeCents: 50_000, creditMicros: 600_000_000 });
+  stripeSees({ piId, sessionId, chargeCents: 50_000 });
+
+  await handleRefund(refund(piId, 50_000, uid('re')));
+  expect(await balance(org)).toBe(0);
+
+  const dpId = uid('dp');
+  await handleDisputeFundsWithdrawn(withdrawn(piId, 50_000, dpId));
+  expect(await ledgerRow(org, `dispute:${dpId}:withdrawn`)).toBeNull();
+  expect(await balance(org)).toBe(0);
+});
+
+// ── tenancy ───────────────────────────────────────────────────────────────
+
+dbTest('one org\'s chargeback never reaches another org\'s identically-shaped payment', async () => {
+  const a = await newOrg();
+  const b = await newOrg();
+  const pa = await purchase(a, { chargeCents: 50_000, creditMicros: 600_000_000 });
+  await purchase(b, { chargeCents: 50_000, creditMicros: 600_000_000 });
+
+  stripeSees({ piId: pa.piId, sessionId: pa.sessionId, chargeCents: 50_000 });
+  const dpId = uid('dp');
+  await handleDisputeFundsWithdrawn(withdrawn(pa.piId, 50_000, dpId));
+  await handleDisputeFundsReinstated(reinstated(pa.piId, 50_000, dpId));
+
+  expect(await balance(a)).toBe(600_000_000);
+  expect(await balance(b)).toBe(600_000_000);
+  expect(await rowsOfType(b, 'dispute')).toHaveLength(0);
+});

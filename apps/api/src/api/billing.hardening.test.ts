@@ -1,0 +1,916 @@
+// Billing router hardening — the 500s, the cross-org read, and the money gate.
+//
+// Each test pins a defect that was live:
+//   • `?limit=abc` → `LIMIT NaN` → PG 22P02 → 500, and
+//     `?since_ms=9999999999999999` → `new Date(...).toISOString()` RangeError → 500;
+//   • the checkout-session cache was keyed on the session id ALONE and returned the
+//     hit BEFORE the metadata.org_id check, so within the 5s TTL an owner/admin of
+//     any other org could read a foreign session's state and its `resume_url` —
+//     a live Stripe Checkout bearer link;
+//   • a pack with a non-numeric bonus_pct made credit_micros NaN, Stripe charged,
+//     the webhook 200'd, and the customer got nothing;
+//   • the 502 interpolated Stripe's error text, so a misconfigured CP told a paying
+//     customer to "Set it in apps/api/.env";
+//   • `{enabled:false}` alone silently wiped the stored threshold and amount.
+//
+// Mocking note: mock.module is process-global. Run PER FILE:
+//   bun test src/api/billing.hardening.test.ts
+
+import { test, expect, beforeEach, mock } from 'bun:test';
+import { Hono } from 'hono';
+
+const state: any = {
+  packs: [{ id: 'starter', usd: 10 }] as any[],
+  custom: { enabled: true, min_usd: 5, max_usd: 1000 },
+  account: null as any,
+  cards: [] as any[],
+  createOrderCalls: [] as any[],
+  createOrderImpl: null as null | ((a: any) => Promise<any>),
+  sessionCreate: [] as any[],
+  sessionCreateImpl: null as null | ((a: any) => Promise<any>),
+  sessionRetrieve: null as null | ((id: string) => Promise<any>),
+  retrieveCount: 0,
+  ledgerRows: [] as any[],
+  ledgerCalls: [] as any[],
+  usageCalls: [] as any[],
+  setAutoTopupCalls: [] as any[],
+  setPmCalls: [] as any[],
+  recoverCalls: [] as string[],
+  detachCalls: [] as any[],
+  defaultCalls: [] as any[],
+  syncCalls: [] as any[],
+  claimCalls: [] as any[],
+  claimCard: null as any,
+  claimAlready: false,
+  pageCalls: [] as any[],
+  billingConfigured: true,
+  orderBySession: {} as Record<string, any>,
+};
+
+mock.module('../db/client', () => {
+  const chain: any = { from() { return this; }, where() { return this; }, limit() { return Promise.resolve([{ orgId: 'org_a', stripeCustomerId: 'cus_1' }]); } };
+  return { db: { select: () => chain, execute: async () => state.ledgerRows }, sql: (s: any) => s, url: '' };
+});
+
+// SNAPSHOT the real module before mocking it. `{ ...(await import(...)) }` copies
+// the live bindings NOW; reading `realConfig.cfgNumber` from inside the factory
+// would instead read the ALREADY-MOCKED export, and the delegation would recurse
+// into itself forever (a silent CPU spin that looks exactly like a hung test).
+const cfg = { ...(await import('../config')) };
+mock.module('../config', () => ({
+  ...cfg,
+  cfgJson: (k: string) => (k === 'billing.credit_packs' ? state.packs : (k === 'billing.custom_amount' ? state.custom : cfg.cfgJson(k))),
+}));
+
+mock.module('../billingGate', () => ({ billingEnforcedFor: async () => false }));
+
+// The real allowlist is read from PT_DASHBOARD_ORIGINS at import time, which a
+// test cannot set after the fact. Pin one dashboard origin instead.
+mock.module('../dashboardOrigins', () => ({
+  DASHBOARD_ORIGINS: ['https://dash.example'],
+  isDashboardOrigin: (o: string) => o === 'https://dash.example',
+}));
+
+mock.module('../stripe', () => ({
+  billingConfigured: () => state.billingConfigured,
+  getStripe: () => ({
+    customers: { create: async () => ({ id: 'cus_1' }) },
+    checkout: {
+      sessions: {
+        create: async (a: any) => {
+          state.sessionCreate.push(a);
+          if (state.sessionCreateImpl) return state.sessionCreateImpl(a);
+          return { id: 'cs_new', url: 'https://checkout.stripe.com/c/pay/cs_new' };
+        },
+        retrieve: async (id: string) => {
+          state.retrieveCount++;
+          if (state.sessionRetrieve) return state.sessionRetrieve(id);
+          return { id, status: 'open', url: 'https://checkout.stripe.com/RESUME', metadata: { org_id: 'org_a' } };
+        },
+      },
+    },
+  }),
+}));
+
+// billing.ts imports getTierStatus from ../tierUpgrade; stub it so the real engine
+// (which imports addCredits from the mocked ../credits below) isn't loaded here.
+mock.module('../tierUpgrade', () => ({
+  getTierStatus: async () => ({ enabled: false, managed: false, currentTier: 'free', limits: {} }),
+}));
+
+mock.module('../credits', () => ({
+  getAccount: async (orgId: string) => state.account ?? {
+    orgId, balanceMicros: 0, autoTopupEnabled: false, autoTopupThresholdMicros: null,
+    autoTopupAmountMicros: null, autoTopupPaymentMethodId: null,
+    autoTopupSuspendedAt: null, autoTopupSuspendedReason: null, negativeSince: null,
+  },
+  getLedger: async (orgId: string, limit?: number) => { state.ledgerCalls.push(limit); return []; },
+  setAutoTopup: async (...a: any[]) => {
+    state.setAutoTopupCalls.push(a);
+    // Reflect the write back into the account the handler re-reads, so the echoed
+    // response is the stored state rather than a stale fixture.
+    const [, enabled, thresholdMicros, amountMicros] = a;
+    state.account = {
+      ...state.account,
+      autoTopupEnabled: enabled,
+      autoTopupThresholdMicros: thresholdMicros,
+      autoTopupAmountMicros: amountMicros,
+    };
+  },
+  setAutoTopupPaymentMethod: async (...a: any[]) => { state.setPmCalls.push(a); },
+}));
+
+mock.module('../billing', () => ({
+  getOrgUsage: async (o: string, since?: number) => { state.usageCalls.push(['usage', since]); return { by_event: {}, total_micros: 0, total_usd: 0 }; },
+  getOrgUsageBySandbox: async (o: string, since?: number, limit?: number) => { state.usageCalls.push(['by_sandbox', since, limit]); return { by_sandbox: [] }; },
+  getOrgUsageSeries: async (o: string, since?: number) => { state.usageCalls.push(['series', since]); return { series: [] }; },
+  getUserSpendMicros: async () => 0,
+}));
+
+mock.module('../spendLimits', () => ({
+  // the routes refresh the gate AFTER their transaction commits
+  refreshOrgOverLimit: async () => {},
+  getUsageLimits: async () => ({ usageLimitMicros: null, usageAlertMicros: null, periodSpendMicros: 0, periodStart: '2026-07-01' }),
+  setUsageLimits: async () => {},
+  monthStartMs: (now = Date.now()) => { const d = new Date(now); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1); },
+}));
+
+// validateQuote IS the gate under test, so keep the real implementation and stub
+// only the DB-backed functions around it.
+const realOrders = await import('../billingOrders');
+mock.module('../billingOrders', () => ({
+  ...realOrders,
+  createOrder: async (a: any) => {
+    state.createOrderCalls.push(a);
+    if (state.createOrderImpl) return state.createOrderImpl(a);
+    return { id: 'bo_new', orgId: a.orgId, quotedChargeCents: a.quotedChargeCents, quotedCreditMicros: a.quotedCreditMicros, currency: 'usd', packId: a.packId, state: 'quoted', packSnapshot: a.packSnapshot ?? {}, stripeSessionId: null, stripeCustomerId: a.stripeCustomerId ?? null, createdBy: a.createdBy ?? null, createdAt: new Date(), updatedAt: new Date() };
+  },
+  attachSession: async () => {},
+  listOrders: async () => [],
+  getOrderBySession: async (id: string) => state.orderBySession?.[id] ?? null,
+}));
+
+mock.module('../paymentMethods', () => ({
+  listPaymentMethods: async () => state.cards,
+  listPaymentMethodsPage: async (_org: string, o: { limit: number; offset: number }) => {
+    state.pageCalls.push(o);
+    return { cards: state.cards.slice(o.offset, o.offset + o.limit), total: state.cards.length };
+  },
+  getPaymentMethod: async (org: string, id: string) => state.cards.find((k: any) => k.id === id) ?? null,
+  getPaymentMethodById: async (id: string) => state.cards.find((k: any) => k.id === id) ?? null,
+  detachPaymentMethod: async (org: string, card: any) => {
+    state.detachCalls.push([org, card.id]);
+    return { card, autoTopupDisabled: true, reason: 'auto top-up was turned off because it was funded by this card', alreadyGoneAtStripe: false };
+  },
+  setDefaultPaymentMethod: async (org: string, id: string) => {
+    state.defaultCalls.push([org, id]);
+    const card = state.cards.find((k: any) => k.id === id && !k.detachedAt);
+    return card ? { ...card, isDefault: true } : null;
+  },
+  syncPaymentMethodsFromStripe: async (org: string, cus: string) => {
+    state.syncCalls.push([org, cus]);
+    return { cards: state.cards, duplicatesRemoved: 2, prunedRows: 0 };
+  },
+  claimCardFromSetupSession: async (session: any) => {
+    state.claimCalls.push(session.id);
+    return { card: state.claimCard, alreadyOnFile: state.claimAlready };
+  },
+  cardPublic: (c: any) => (c ? { id: c.id, brand: c.brand, last4: c.last4, exp_month: c.expMonth, exp_year: c.expYear, is_default: c.isDefault, created_at: c.createdAt } : null),
+}));
+
+mock.module('../autoTopup', () => ({
+  topupBoundsUsd: () => ({ min_usd: 5, max_usd: 2000, min_gap_usd: 10 }),
+  recoverAutoTopup: async (o: string) => { state.recoverCalls.push(o); return { cleared: true, canceled: 0 }; },
+}));
+
+const { billingRoute, finiteInt } = await import('./billing');
+// The REAL token bucket is left in place (the throttle is a real defence worth
+// exercising), so drop its state between tests or the 6th checkout in the file
+// 429s and every later assertion measures the limiter instead of the code.
+const { __resetBucketsForTest } = await import('../rateLimit');
+
+let currentAuth: any;
+const app = new Hono<{ Variables: { auth: any } }>();
+app.use('*', async (c, next) => { c.set('auth', currentAuth); await next(); });
+app.onError((err: any, c: any) => {
+  if (err?.name === 'ZodError') return c.json({ error: 'invalid request body', code: 'bad_request', issues: err.issues ?? null }, 400);
+  return c.json({ error: String(err?.message ?? err), code: 'internal' }, 500);
+});
+app.route('/', billingRoute);
+
+const OWNER_A = { orgId: 'org_a', userId: 'u_owner', role: 'org', orgRole: 'owner' };
+const OWNER_B = { orgId: 'org_b', userId: 'u_owner_b', role: 'org', orgRole: 'owner' };
+const MEMBER_A = { orgId: 'org_a', userId: 'u_member', role: 'org', orgRole: 'member' };
+
+const as = (a: any) => { currentAuth = a; };
+const get = (p: string) => app.request(p);
+const post = (p: string, b: any, headers: Record<string, string> = {}) =>
+  app.request(p, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(b) });
+const del = (p: string) => app.request(p, { method: 'DELETE' });
+
+const CARD = {
+  id: 'pm_row1', orgId: 'org_a', stripePaymentMethodId: 'pm_s1', stripeCustomerId: 'cus_1',
+  brand: 'visa', last4: '4242', expMonth: 12, expYear: 2030, isDefault: true,
+  detachedAt: null, createdAt: new Date(),
+};
+
+beforeEach(() => {
+  __resetBucketsForTest();
+  as(OWNER_A);
+  state.packs = [{ id: 'starter', usd: 10 }];
+  state.custom = { enabled: true, min_usd: 5, max_usd: 1000 };
+  state.account = null;
+  state.cards = [];
+  state.createOrderCalls = [];
+  state.createOrderImpl = null;
+  state.sessionCreate = [];
+  state.sessionCreateImpl = null;
+  state.sessionRetrieve = null;
+  state.retrieveCount = 0;
+  state.ledgerRows = [];
+  state.ledgerCalls = [];
+  state.usageCalls = [];
+  state.setAutoTopupCalls = [];
+  state.setPmCalls = [];
+  state.recoverCalls = [];
+  state.detachCalls = [];
+  state.defaultCalls = [];
+  state.syncCalls = [];
+  state.claimCalls = [];
+  state.claimCard = null;
+  state.claimAlready = false;
+  state.pageCalls = [];
+  state.billingConfigured = true;
+  state.orderBySession = {};
+});
+
+// ── finiteInt ─────────────────────────────────────────────────────────────
+
+test('finiteInt: garbage falls back, out-of-range clamps, floats truncate', () => {
+  expect(finiteInt('abc', { min: 1, max: 500, fallback: 50 })).toBe(50);
+  expect(finiteInt('', { min: 1, max: 500, fallback: 50 })).toBe(50);
+  expect(finiteInt(undefined, { min: 1, max: 500, fallback: 50 })).toBe(50);
+  expect(finiteInt('NaN', { min: 1, max: 500, fallback: 7 })).toBe(7);
+  expect(finiteInt('Infinity', { min: 1, max: 500, fallback: 7 })).toBe(7);
+  expect(finiteInt('-1e999', { min: 1, max: 500, fallback: 7 })).toBe(7);
+  expect(finiteInt('9999', { min: 1, max: 500 })).toBe(500);
+  expect(finiteInt('-5', { min: 1, max: 500 })).toBe(1);
+  expect(finiteInt('12.9', { min: 1, max: 500 })).toBe(12);
+  expect(finiteInt('0x10', { min: 1, max: 500 })).toBe(16);
+  expect(finiteInt(undefined, { min: 1, max: 500 })).toBeUndefined();
+});
+
+test('finiteInt never returns a value that can produce LIMIT NaN or an invalid Date', () => {
+  for (const raw of ['abc', 'NaN', 'null', '{}', '9999999999999999', '-1', '1e400', ' ']) {
+    const v = finiteInt(raw, { min: 0, max: Date.now(), fallback: undefined });
+    if (v !== undefined) {
+      expect(Number.isSafeInteger(v)).toBe(true);
+      expect(() => new Date(v).toISOString()).not.toThrow();
+    }
+  }
+});
+
+// ── /ledger + /usage no longer 500 ────────────────────────────────────────
+
+test('GET /ledger?limit=abc → 200 with the fallback limit (was 500 via LIMIT NaN)', async () => {
+  const r = await get('/ledger?limit=abc');
+  expect(r.status).toBe(200);
+  expect(state.ledgerCalls[0]).toBeUndefined();
+});
+
+test('GET /ledger?limit=99999 clamps to 500', async () => {
+  expect((await get('/ledger?limit=99999')).status).toBe(200);
+  expect(state.ledgerCalls[0]).toBe(500);
+});
+
+test('GET /usage?since_ms=9999999999999999 → 200 (was 500 via RangeError)', async () => {
+  const r = await get('/usage?since_ms=9999999999999999');
+  expect(r.status).toBe(200);
+  const [, since] = state.usageCalls[0];
+  expect(() => new Date(since).toISOString()).not.toThrow();
+});
+
+test('GET /usage?since_ms=abc → 200, no since filter applied', async () => {
+  expect((await get('/usage?since_ms=abc')).status).toBe(200);
+  expect(state.usageCalls[0]).toEqual(['usage', undefined]);
+});
+
+test('GET /usage?group=sandbox&limit=abc → 200', async () => {
+  expect((await get('/usage?group=sandbox&limit=abc')).status).toBe(200);
+  expect(state.usageCalls[0]).toEqual(['by_sandbox', undefined, undefined]);
+});
+
+test('GET /usage?series=hour&since_ms=-5 → 200 (negative clamps to 0)', async () => {
+  expect((await get('/usage?series=hour&since_ms=-5')).status).toBe(200);
+  expect(state.usageCalls[0]).toEqual(['series', 0]);
+});
+
+// ── checkout: the money gate ──────────────────────────────────────────────
+
+test('a pack with bonus_pct:"oops" is REFUSED with a 400 and NEVER reaches Stripe', async () => {
+  state.packs = [{ id: 'bad', usd: 10, bonus_pct: 'oops' }];
+  const r = await post('/checkout', { pack_id: 'bad' });
+  expect(r.status).toBe(400);
+  expect(((await r.json()) as any).error).toContain('misconfigured');
+  // The decisive assertions: no charge was created, and no quote was persisted.
+  expect(state.sessionCreate).toHaveLength(0);
+  expect(state.createOrderCalls).toHaveLength(0);
+});
+
+test('bonus_pct of -100 / -200 / NaN / Infinity are all REFUSED before Stripe', async () => {
+  // null / undefined / '' are NOT in this list: `?? 0` and JS numeric coercion
+  // make all three mean "no bonus", which is the default for every shipped pack.
+  for (const bonus_pct of [-100, -200, NaN, Infinity, 'x' as any, 1e15, {} as any, [1, 2] as any]) {
+    __resetBucketsForTest();
+    state.sessionCreate = [];
+    state.packs = [{ id: 'bad', usd: 10, bonus_pct }];
+    const r = await post('/checkout', { pack_id: 'bad' });
+    expect(r.status).toBe(400);
+    expect(state.sessionCreate).toHaveLength(0);
+  }
+});
+
+test('a pack with a non-numeric usd is REFUSED', async () => {
+  for (const usd of ['10' as any, NaN, 0, -5, Infinity, null as any]) {
+    __resetBucketsForTest();
+    state.sessionCreate = [];
+    state.packs = [{ id: 'bad', usd }];
+    expect((await post('/checkout', { pack_id: 'bad' })).status).toBe(400);
+    expect(state.sessionCreate).toHaveLength(0);
+  }
+});
+
+test('a VALID bonus pack (credit > charge) is allowed through — bonuses are legitimate', async () => {
+  state.packs = [{ id: 'pro', usd: 50, bonus_pct: 20 }];
+  const r = await post('/checkout', { pack_id: 'pro' });
+  expect(r.status).toBe(200);
+  const order = state.createOrderCalls[0];
+  expect(order.quotedChargeCents).toBe(5000);
+  expect(order.quotedCreditMicros).toBe(60_000_000);      // $60 credit on a $50 charge
+  expect(order.packSnapshot).toEqual({ id: 'pro', usd: 50, bonus_pct: 20 });
+});
+
+test('the quote is frozen BEFORE the Stripe session is created', async () => {
+  const seq: string[] = [];
+  state.createOrderImpl = async (a: any) => { seq.push('order'); return { id: 'bo_new', orgId: a.orgId, quotedChargeCents: a.quotedChargeCents, quotedCreditMicros: a.quotedCreditMicros, currency: 'usd', packId: a.packId, state: 'quoted', packSnapshot: {}, stripeSessionId: null, stripeCustomerId: null, createdBy: null, createdAt: new Date(), updatedAt: new Date() }; };
+  state.sessionCreateImpl = async () => { seq.push('session'); return { id: 'cs_new', url: 'https://x' }; };
+  await post('/checkout', { pack_id: 'starter' });
+  expect(seq).toEqual(['order', 'session']);
+});
+
+test('the session carries order_id and NEVER asks Stripe to keep the card', async () => {
+  const r = await post('/checkout', { pack_id: 'starter' });
+  expect(r.status).toBe(200);
+  const s = state.sessionCreate[0];
+  expect(s.metadata.order_id).toBe('bo_new');
+  expect(s.metadata.org_id).toBe('org_a');
+  expect(s.metadata.credit_micros).toBe('10000000');       // kept for in-flight legacy sessions
+  expect(s.payment_intent_data.metadata.order_id).toBe('bo_new');
+  // Buying credits once must not put a card on file. A card is stored only via
+  // the explicit add-card flow (mode:'setup') below.
+  expect(s.payment_intent_data.setup_future_usage).toBeUndefined();
+  expect(s.mode).toBe('payment');
+  expect(s.line_items[0].price_data.unit_amount).toBe(1000);
+  expect((await r.json() as any).order_id).toBe('bo_new');
+});
+
+test('the line-item amount ALWAYS equals the quoted charge (the webhook asserts on it)', async () => {
+  state.packs = [{ id: 'odd', usd: 19.99 }];
+  await post('/checkout', { pack_id: 'odd' });
+  expect(state.sessionCreate[0].line_items[0].price_data.unit_amount)
+    .toBe(state.createOrderCalls[0].quotedChargeCents);
+});
+
+test('a custom amount is credited 1:1 and quoted the same way', async () => {
+  const r = await post('/checkout', { amount_usd: 25.5 });
+  expect(r.status).toBe(200);
+  expect(state.createOrderCalls[0].quotedChargeCents).toBe(2550);
+  expect(state.createOrderCalls[0].quotedCreditMicros).toBe(25_500_000);
+});
+
+test('a Stripe failure returns a GENERIC 502 with a reference — never the upstream text', async () => {
+  state.sessionCreateImpl = async () => {
+    throw new Error('STRIPE_SECRET_KEY is not set — required to use billing. Set it in apps/api/.env (sk_test_… in dev)');
+  };
+  const r = await post('/checkout', { pack_id: 'starter' });
+  expect(r.status).toBe(502);
+  const body: any = await r.json();
+  expect(body.error).not.toContain('STRIPE_SECRET_KEY');
+  expect(body.error).not.toContain('.env');
+  expect(body.error).not.toContain('sk_test');
+  expect(body.reference).toMatch(/^ref_/);
+  expect(body.error).toContain(body.reference);
+});
+
+test('a member still cannot start a checkout', async () => {
+  as(MEMBER_A);
+  expect((await post('/checkout', { pack_id: 'starter' })).status).toBe(403);
+  expect(state.createOrderCalls).toHaveLength(0);
+});
+
+// ── checkout-session cache: the cross-org read ────────────────────────────
+
+test('a WARM cache does not leak another org\'s session — the probe still 404s', async () => {
+  // org_a warms the cache for its own session (state 'open' + resume_url).
+  state.sessionRetrieve = async (id: string) => ({ id, status: 'open', url: 'https://checkout.stripe.com/RESUME', metadata: { org_id: 'org_a' } });
+  const own = await get('/checkout-session/cs_test_abcdefgh');
+  expect(own.status).toBe(200);
+  expect(((await own.json()) as any).resume_url).toContain('RESUME');
+
+  // org_b probes the SAME id inside the 5s TTL. Under the old session-only key
+  // this returned the cached body — including the live Stripe bearer link.
+  as(OWNER_B);
+  const probe = await get('/checkout-session/cs_test_abcdefgh');
+  expect(probe.status).toBe(404);
+  const body: any = await probe.json();
+  expect(body.resume_url).toBeUndefined();
+  expect(JSON.stringify(body)).not.toContain('RESUME');
+});
+
+test('a repeated cross-org probe is served from the negative cache, not from Stripe', async () => {
+  state.sessionRetrieve = async (id: string) => ({ id, status: 'open', url: 'https://x/RESUME', metadata: { org_id: 'org_a' } });
+  as(OWNER_B);
+  expect((await get('/checkout-session/cs_test_probe123')).status).toBe(404);
+  const after = state.retrieveCount;
+  expect((await get('/checkout-session/cs_test_probe123')).status).toBe(404);
+  expect(state.retrieveCount).toBe(after);           // no second upstream call
+});
+
+test('a bogus cs_ id is negative-cached so a loop cannot burn the Stripe read budget', async () => {
+  state.sessionRetrieve = async () => { const e: any = new Error('No such session'); e.code = 'resource_missing'; throw e; };
+  const r1 = await get('/checkout-session/cs_test_bogus001');
+  expect(r1.status).toBe(404);
+  const after = state.retrieveCount;
+  for (let i = 0; i < 5; i++) expect((await get('/checkout-session/cs_test_bogus001')).status).toBe(404);
+  expect(state.retrieveCount).toBe(after);
+});
+
+test('the SAME org reading its own session twice hits the cache (the collapse still works)', async () => {
+  state.sessionRetrieve = async (id: string) => ({ id, status: 'open', url: 'https://x', metadata: { org_id: 'org_a' } });
+  await get('/checkout-session/cs_test_mine0001');
+  const after = state.retrieveCount;
+  await get('/checkout-session/cs_test_mine0001');
+  expect(state.retrieveCount).toBe(after);
+});
+
+test('a member does NOT get resume_url even on a cache hit', async () => {
+  state.sessionRetrieve = async (id: string) => ({ id, status: 'open', url: 'https://x/SECRET', metadata: { org_id: 'org_a' } });
+  await get('/checkout-session/cs_test_redact01');           // owner warms it
+  as(MEMBER_A);
+  const r = await get('/checkout-session/cs_test_redact01');
+  expect(r.status).toBe(200);
+  const body: any = await r.json();
+  expect(body.state).toBe('open');
+  expect(body.resume_url).toBeUndefined();
+});
+
+test('a malformed session id is rejected without any Stripe call', async () => {
+  for (const id of ['nope', 'cs', 'cs_', 'pi_abcdefgh', '../etc/passwd']) {
+    const r = await get(`/checkout-session/${encodeURIComponent(id)}`);
+    expect([404, 400]).toContain(r.status);
+  }
+  expect(state.retrieveCount).toBe(0);
+});
+
+// ── /account contract ─────────────────────────────────────────────────────
+
+test('GET /account returns the full contract the dashboard codes against', async () => {
+  state.cards = [CARD];
+  state.account = {
+    orgId: 'org_a', balanceMicros: -2_500_000, autoTopupEnabled: true,
+    autoTopupThresholdMicros: 10_000_000, autoTopupAmountMicros: 50_000_000,
+    autoTopupPaymentMethodId: 'pm_row1', autoTopupSuspendedAt: new Date('2026-07-20T00:00:00Z'),
+    autoTopupSuspendedReason: 'card declined (expired_card)',
+    negativeSince: new Date('2026-07-24T12:00:00Z'),
+  };
+  const r = await get('/account');
+  expect(r.status).toBe(200);
+  const b: any = await r.json();
+  expect(b).toEqual({
+    balance_micros: -2_500_000,
+    balance_usd: -2.5,
+    auto_topup: {
+      enabled: true,
+      threshold_usd: 10,
+      // target = threshold + amount. The panel takes the target as input.
+      target_usd: 60,
+      amount_usd: 50,
+      payment_method: { brand: 'visa', last4: '4242', exp_month: 12, exp_year: 2030 },
+      suspended_reason: 'card declined (expired_card)',
+      min_usd: 5,
+      max_usd: 2000,
+      min_gap_usd: 10,
+    },
+    has_customer: true,
+    has_saved_card: true,
+    billing_configured: true,
+    negative_since: '2026-07-24T12:00:00.000Z',
+    grace_minutes: 60,
+    enforced: false,
+    low_balance_warn_usd: 5,
+  });
+});
+
+test('GET /account with no card and no auto-topup returns nulls, not undefined', async () => {
+  const b: any = await (await get('/account')).json();
+  expect(b.has_saved_card).toBe(false);
+  expect(b.auto_topup.payment_method).toBeNull();
+  expect(b.auto_topup.suspended_reason).toBeNull();
+  expect(b.negative_since).toBeNull();
+});
+
+test('billing_configured reflects the Stripe key — the UI can stop offering a dead button', async () => {
+  state.billingConfigured = false;
+  expect(((await (await get('/account')).json()) as any).billing_configured).toBe(false);
+});
+
+test('auto_topup.payment_method is null when the selected card was DETACHED', async () => {
+  state.cards = [];                                  // listPaymentMethods excludes detached
+  state.account = { orgId: 'org_a', balanceMicros: 0, autoTopupEnabled: true, autoTopupThresholdMicros: 1, autoTopupAmountMicros: 1, autoTopupPaymentMethodId: 'pm_row1', autoTopupSuspendedAt: null, autoTopupSuspendedReason: 'saved card removed', negativeSince: null };
+  const b: any = await (await get('/account')).json();
+  expect(b.auto_topup.payment_method).toBeNull();
+  expect(b.auto_topup.suspended_reason).toBe('saved card removed');
+});
+
+test('a member can read /account (viewing is not a capability)', async () => {
+  as(MEMBER_A);
+  expect((await get('/account')).status).toBe(200);
+});
+
+// ── /payment-methods ──────────────────────────────────────────────────────
+
+test('GET /payment-methods is member-readable and never leaks the Stripe pm_ handle', async () => {
+  state.cards = [CARD];
+  state.account = { orgId: 'org_a', autoTopupPaymentMethodId: 'pm_row1', autoTopupEnabled: true, autoTopupThresholdMicros: 1, autoTopupAmountMicros: 1, autoTopupSuspendedAt: null, autoTopupSuspendedReason: null, balanceMicros: 0, negativeSince: null };
+  as(MEMBER_A);
+  const r = await get('/payment-methods');
+  expect(r.status).toBe(200);
+  const b: any = await r.json();
+  expect(b.payment_methods[0]).toEqual({
+    id: 'pm_row1', brand: 'visa', last4: '4242', exp_month: 12, exp_year: 2030,
+    is_default: true, created_at: expect.anything(), is_auto_topup: true,
+  });
+  expect(JSON.stringify(b)).not.toContain('pm_s1');
+  expect(JSON.stringify(b)).not.toContain('cus_1');
+});
+
+test('GET /payment-methods paginates and reports the total', async () => {
+  state.cards = Array.from({ length: 7 }, (_, i) => ({ ...CARD, id: 'pm_row' + i }));
+  const r = await get('/payment-methods?limit=2&offset=4');
+  const b: any = await r.json();
+  expect(state.pageCalls[0]).toEqual({ limit: 2, offset: 4 });
+  expect(b.payment_methods.map((k: any) => k.id)).toEqual(['pm_row4', 'pm_row5']);
+  expect(b).toMatchObject({ total: 7, limit: 2, offset: 4 });
+});
+
+test('GET /payment-methods defaults to a bounded page, never the whole list', async () => {
+  state.cards = Array.from({ length: 40 }, (_, i) => ({ ...CARD, id: 'pm_row' + i }));
+  const b: any = await (await get('/payment-methods')).json();
+  expect(b.payment_methods).toHaveLength(5);
+  expect(b.total).toBe(40);
+  // Garbage paging params fall back instead of reaching Postgres as NaN.
+  const junk: any = await (await get('/payment-methods?limit=abc&offset=-9')).json();
+  expect(junk.limit).toBe(5);
+  expect(junk.offset).toBe(0);
+});
+
+test('POST /payment-methods/setup opens a mode:setup session and is owner/admin only', async () => {
+  as(MEMBER_A);
+  expect((await post('/payment-methods/setup', {})).status).toBe(403);
+  expect(state.sessionCreate).toHaveLength(0);
+
+  as(OWNER_A);
+  const r = await post('/payment-methods/setup', {});
+  expect(r.status).toBe(200);
+  const s = state.sessionCreate[0];
+  expect(s.mode).toBe('setup');
+  expect(s.customer).toBe('cus_1');
+  expect(s.payment_method_types).toEqual(['card']);
+  expect(s.metadata.org_id).toBe('org_a');
+  // No line items and no amount: adding a card must never charge anyone.
+  expect(s.line_items).toBeUndefined();
+  expect((await r.json() as any).url).toContain('checkout.stripe.com');
+  // The return params must NOT be `billing`/`cs`: the purchase watcher strips
+  // those on mount, which swallowed the add-card return before the dashboard
+  // could claim the card or say anything to the customer.
+  expect(s.success_url).toContain('card=saved');
+  expect(s.success_url).toContain('card_cs={CHECKOUT_SESSION_ID}');
+  expect(s.success_url).not.toContain('billing=');
+  expect(s.cancel_url).not.toContain('billing=');
+});
+
+test('the return URL points at the DASHBOARD, never at the API host', async () => {
+  // The dashboard proxies /v1/* server-side, so the request origin is the control
+  // plane. Guessing it sent customers back to an API host that answers
+  // `{"error":"no such route"}` in JSON after they pressed Save card at Stripe.
+  delete process.env.PT_PUBLIC_APP_ORIGIN;
+  await post('/payment-methods/setup', {}, { origin: 'https://dash.example' });
+  expect(state.sessionCreate.at(-1).success_url).toStartWith('https://dash.example/dashboard');
+  expect(state.sessionCreate.at(-1).cancel_url).toStartWith('https://dash.example/dashboard');
+
+  // An origin that is NOT on the dashboard allowlist is ignored: a redirect
+  // target taken from an unvetted header is an open redirect carrying a session id.
+  await post('/payment-methods/setup', {}, { origin: 'https://evil.example' });
+  expect(state.sessionCreate.at(-1).success_url).not.toContain('evil.example');
+
+  // Explicit config always wins.
+  process.env.PT_PUBLIC_APP_ORIGIN = 'https://platinum.example';
+  await post('/payment-methods/setup', {}, { origin: 'https://dash.example' });
+  expect(state.sessionCreate.at(-1).success_url).toStartWith('https://platinum.example/dashboard');
+  delete process.env.PT_PUBLIC_APP_ORIGIN;
+});
+
+test('POST /payment-methods/setup 503s when Stripe is not configured', async () => {
+  state.billingConfigured = false;
+  const r = await post('/payment-methods/setup', {});
+  expect(r.status).toBe(503);
+  expect(state.sessionCreate).toHaveLength(0);
+});
+
+test('POST /payment-methods/:id/default is owner/admin only and 404s on an unknown card', async () => {
+  state.cards = [CARD];
+  as(MEMBER_A);
+  expect((await post('/payment-methods/pm_row1/default', {})).status).toBe(403);
+  expect(state.defaultCalls).toHaveLength(0);
+
+  as(OWNER_A);
+  expect((await post('/payment-methods/pm_nope/default', {})).status).toBe(404);
+  const r = await post('/payment-methods/pm_row1/default', {});
+  expect(r.status).toBe(200);
+  expect(state.defaultCalls.at(-1)).toEqual(['org_a', 'pm_row1']);
+  const b: any = await r.json();
+  expect(b.payment_method.is_default).toBe(true);
+  expect(JSON.stringify(b)).not.toContain('pm_s1');       // still no Stripe handle
+});
+
+test('POST /payment-methods/claim says when the card was ALREADY on file', async () => {
+  state.claimCard = CARD;
+  state.claimAlready = true;
+  state.sessionRetrieve = async (id: string) => ({ id, mode: 'setup', status: 'complete', metadata: { org_id: 'org_a' } });
+  const r = await post('/payment-methods/claim', { session_id: 'cs_test_abcdefgh' });
+  expect(r.status).toBe(200);
+  const b: any = await r.json();
+  expect(b.already_on_file).toBe(true);
+  expect(b.payment_method.id).toBe('pm_row1');
+  expect(JSON.stringify(b)).not.toContain('pm_s1');
+});
+
+test('POST /payment-methods/claim REFUSES a session belonging to another org', async () => {
+  // Claiming a foreign session would attach THEIR card to THIS org.
+  state.claimCard = CARD;
+  state.sessionRetrieve = async (id: string) => ({ id, mode: 'setup', status: 'complete', metadata: { org_id: 'org_b' } });
+  const r = await post('/payment-methods/claim', { session_id: 'cs_test_abcdefgh' });
+  expect(r.status).toBe(404);
+  expect(state.claimCalls).toHaveLength(0);
+});
+
+test('POST /payment-methods/claim rejects a non-setup session and a malformed id', async () => {
+  state.sessionRetrieve = async (id: string) => ({ id, mode: 'payment', status: 'complete', metadata: { org_id: 'org_a' } });
+  expect((await post('/payment-methods/claim', { session_id: 'cs_test_abcdefgh' })).status).toBe(400);
+  // A junk id must not cost an upstream call at all.
+  const before = state.retrieveCount;
+  expect((await post('/payment-methods/claim', { session_id: 'not-a-session' })).status).toBe(400);
+  expect(state.retrieveCount).toBe(before);
+});
+
+test('POST /payment-methods/claim is owner/admin only', async () => {
+  as(MEMBER_A);
+  expect((await post('/payment-methods/claim', { session_id: 'cs_test_abcdefgh' })).status).toBe(403);
+  expect(state.claimCalls).toHaveLength(0);
+});
+
+test('POST /payment-methods/sync is owner/admin only and reports what it collapsed', async () => {
+  state.cards = [CARD];
+  as(MEMBER_A);
+  expect((await post('/payment-methods/sync', {})).status).toBe(403);
+  expect(state.syncCalls).toHaveLength(0);
+
+  as(OWNER_A);
+  const r = await post('/payment-methods/sync', {});
+  expect(r.status).toBe(200);
+  expect(state.syncCalls).toEqual([['org_a', 'cus_1']]);
+  const b: any = await r.json();
+  expect(b.duplicates_removed).toBe(2);
+  expect(b.payment_methods[0].id).toBe('pm_row1');
+});
+
+test('DELETE /payment-methods/:id is owner/admin only', async () => {
+  state.cards = [CARD];
+  as(MEMBER_A);
+  expect((await del('/payment-methods/pm_row1')).status).toBe(403);
+  expect(state.detachCalls).toHaveLength(0);
+});
+
+test('DELETE reports that auto top-up was turned off, so the UI can explain it', async () => {
+  state.cards = [CARD];
+  const r = await del('/payment-methods/pm_row1');
+  expect(r.status).toBe(200);
+  const b: any = await r.json();
+  expect(b.deleted).toBe(true);
+  expect(b.auto_topup_disabled).toBe(true);
+  expect(b.reason).toContain('auto top-up was turned off');
+});
+
+test('DELETE of an unknown or foreign card 404s', async () => {
+  state.cards = [];
+  expect((await del('/payment-methods/pm_nope')).status).toBe(404);
+  state.cards = [{ ...CARD, detachedAt: new Date() }];
+  expect((await del('/payment-methods/pm_row1')).status).toBe(404);
+});
+
+// ── /auto-topup validation ────────────────────────────────────────────────
+
+test('{enabled:false} alone PRESERVES the stored threshold and amount (it used to wipe them)', async () => {
+  state.account = { orgId: 'org_a', balanceMicros: 0, autoTopupEnabled: true, autoTopupThresholdMicros: 10_000_000, autoTopupAmountMicros: 50_000_000, autoTopupPaymentMethodId: 'pm_row1', autoTopupSuspendedAt: null, autoTopupSuspendedReason: null, negativeSince: null };
+  const r = await post('/auto-topup', { enabled: false });
+  expect(r.status).toBe(200);
+  expect(state.setAutoTopupCalls[0]).toEqual(['org_a', false, 10_000_000, 50_000_000]);
+});
+
+test('explicit null CLEARS a value (undefined vs null, as PUT /limits already does)', async () => {
+  state.account = { orgId: 'org_a', balanceMicros: 0, autoTopupEnabled: false, autoTopupThresholdMicros: 10_000_000, autoTopupAmountMicros: 50_000_000, autoTopupPaymentMethodId: null, autoTopupSuspendedAt: null, autoTopupSuspendedReason: null, negativeSince: null };
+  await post('/auto-topup', { enabled: false, threshold_usd: null });
+  expect(state.setAutoTopupCalls[0]).toEqual(['org_a', false, null, 50_000_000]);
+});
+
+test('enabling WITHOUT a saved card → 409 with an actionable message', async () => {
+  state.cards = [];
+  const r = await post('/auto-topup', { enabled: true, threshold_usd: 10, amount_usd: 50 });
+  expect(r.status).toBe(409);
+  const b: any = await r.json();
+  expect(b.code).toBe('conflict');
+  // Names the surface that actually adds one now — buying credits no longer does.
+  expect(b.error).toContain('add a card under Payment methods');
+  expect(state.setAutoTopupCalls).toHaveLength(0);
+});
+
+test('enabling without BOTH threshold and amount → 400', async () => {
+  state.cards = [CARD];
+  expect((await post('/auto-topup', { enabled: true })).status).toBe(400);
+  expect((await post('/auto-topup', { enabled: true, threshold_usd: 10 })).status).toBe(400);
+  expect((await post('/auto-topup', { enabled: true, amount_usd: 50 })).status).toBe(400);
+  expect(state.setAutoTopupCalls).toHaveLength(0);
+});
+
+// ── target-based auto top-up ───────────────────────────────────────────────
+// The customer states an absolute balance to restore ("bring me back to $Y"),
+// not an amount to add. Storage is unchanged: amount = target - threshold, so the
+// engine's top-up-to-target arithmetic is untouched.
+
+test('target_usd stores the DERIVED amount, so the engine restores exactly that balance', async () => {
+  state.cards = [CARD];
+  const r = await post('/auto-topup', { enabled: true, threshold_usd: 10, target_usd: 60 });
+  expect(r.status).toBe(200);
+  // amount = 60 - 10 = 50
+  expect(state.setAutoTopupCalls[0]).toEqual(['org_a', true, 10_000_000, 50_000_000]);
+  const b: any = await r.json();
+  expect(b.auto_topup.target_usd).toBe(60);
+});
+
+test('the response echoes the absolute target the customer typed', async () => {
+  state.cards = [CARD];
+  const b: any = await (await post('/auto-topup', { enabled: true, threshold_usd: 25, target_usd: 100 })).json();
+  expect(b.auto_topup.threshold_usd).toBe(25);
+  expect(b.auto_topup.target_usd).toBe(100);
+  expect(b.auto_topup.amount_usd).toBe(75);       // the derived delta we charge
+  expect(b.auto_topup.min_gap_usd).toBe(10);
+});
+
+test('a target that does not clear the threshold by min_gap is REJECTED', async () => {
+  state.cards = [CARD];
+  const r = await post('/auto-topup', { enabled: true, threshold_usd: 10, target_usd: 15 });
+  expect(r.status).toBe(400);
+  expect(((await r.json()) as any).error).toContain('at least $10 above the threshold');
+  expect(state.setAutoTopupCalls).toHaveLength(0);
+});
+
+test('a target BELOW the threshold is REJECTED rather than stored as a negative amount', async () => {
+  state.cards = [CARD];
+  const r = await post('/auto-topup', { enabled: true, threshold_usd: 50, target_usd: 20 });
+  expect(r.status).toBe(400);
+  expect(state.setAutoTopupCalls).toHaveLength(0);
+});
+
+test('threshold 0 AND target 0 DISABLES and clears, whatever enabled says', async () => {
+  state.cards = [CARD];
+  const r = await post('/auto-topup', { enabled: true, threshold_usd: 0, target_usd: 0 });
+  expect(r.status).toBe(200);
+  // disabled, both values cleared — not a validation failure
+  expect(state.setAutoTopupCalls[0]).toEqual(['org_a', false, null, null]);
+  const b: any = await r.json();
+  expect(b.auto_topup.enabled).toBe(false);
+  expect(b.auto_topup.threshold_usd).toBeNull();
+  expect(b.auto_topup.target_usd).toBeNull();
+});
+
+test('target_usd without a threshold is REJECTED (nothing to measure the gap against)', async () => {
+  state.cards = [CARD];
+  state.account = { ...state.account, autoTopupThresholdMicros: null };
+  const r = await post('/auto-topup', { enabled: true, target_usd: 60 });
+  expect(r.status).toBe(400);
+  expect(state.setAutoTopupCalls).toHaveLength(0);
+});
+
+test('the legacy amount_usd delta still works, so older clients keep functioning', async () => {
+  state.cards = [CARD];
+  const r = await post('/auto-topup', { enabled: true, threshold_usd: 10, amount_usd: 50 });
+  expect(r.status).toBe(200);
+  expect(state.setAutoTopupCalls[0]).toEqual(['org_a', true, 10_000_000, 50_000_000]);
+});
+
+test('threshold_usd of 0 is REJECTED (it would only fire after the gate already blocked work)', async () => {
+  state.cards = [CARD];
+  const r = await post('/auto-topup', { enabled: true, threshold_usd: 0, amount_usd: 50 });
+  expect(r.status).toBe(400);
+  expect(((await r.json()) as any).error).toContain('greater than 0');
+});
+
+test('a top-up outside the configured [min,max] is REJECTED', async () => {
+  state.cards = [CARD];
+  // A $1 top-up now trips the GAP rule first: the target must clear the threshold
+  // by min_gap_usd (10), which sits above the range floor (5), so no amount can
+  // fail the range low end without failing the gap first.
+  const low = await post('/auto-topup', { enabled: true, threshold_usd: 10, amount_usd: 1 });
+  expect(low.status).toBe(400);
+  expect(((await low.json()) as any).error).toContain('at least $10 above the threshold');
+  const high = await post('/auto-topup', { enabled: true, threshold_usd: 10, amount_usd: 5000 });
+  expect(high.status).toBe(400);
+  expect(((await high.json()) as any).error).toContain('outside the allowed');
+  expect(state.setAutoTopupCalls).toHaveLength(0);
+});
+
+test('a valid enable stores the settings, points at the default card, and echoes the state', async () => {
+  state.cards = [CARD];
+  const r = await post('/auto-topup', { enabled: true, threshold_usd: 10, amount_usd: 50 });
+  expect(r.status).toBe(200);
+  expect(state.setAutoTopupCalls[0]).toEqual(['org_a', true, 10_000_000, 50_000_000]);
+  expect(state.setPmCalls).toEqual([['org_a', 'pm_row1']]);
+  const b: any = await r.json();
+  expect(b.ok).toBe(true);
+  expect(b.auto_topup.min_usd).toBe(5);
+  expect(b.auto_topup.max_usd).toBe(2000);
+});
+
+test('an explicit enable on a SUSPENDED account clears the breaker and frees the stuck attempt', async () => {
+  state.cards = [CARD];
+  state.account = { orgId: 'org_a', balanceMicros: 0, autoTopupEnabled: false, autoTopupThresholdMicros: 10_000_000, autoTopupAmountMicros: 50_000_000, autoTopupPaymentMethodId: 'pm_row1', autoTopupSuspendedAt: new Date(), autoTopupSuspendedReason: 'authentication required', negativeSince: null };
+  const r = await post('/auto-topup', { enabled: true });
+  expect(r.status).toBe(200);
+  expect(state.recoverCalls).toEqual(['org_a']);
+});
+
+test('disabling does NOT clear a suspension (only an explicit enable is the customer saying "fixed")', async () => {
+  state.cards = [CARD];
+  state.account = { orgId: 'org_a', balanceMicros: 0, autoTopupEnabled: true, autoTopupThresholdMicros: 1, autoTopupAmountMicros: 1, autoTopupPaymentMethodId: 'pm_row1', autoTopupSuspendedAt: new Date(), autoTopupSuspendedReason: 'card declined', negativeSince: null };
+  await post('/auto-topup', { enabled: false });
+  expect(state.recoverCalls).toHaveLength(0);
+});
+
+test('a member still cannot change auto top-up', async () => {
+  as(MEMBER_A);
+  expect((await post('/auto-topup', { enabled: true, threshold_usd: 10, amount_usd: 50 })).status).toBe(403);
+  expect(state.setAutoTopupCalls).toHaveLength(0);
+});
+
+test('a negative or absurd threshold/amount is rejected by the schema, not stored', async () => {
+  state.cards = [CARD];
+  expect((await post('/auto-topup', { enabled: true, threshold_usd: -5, amount_usd: 50 })).status).toBe(400);
+  expect((await post('/auto-topup', { enabled: true, threshold_usd: 10, amount_usd: -50 })).status).toBe(400);
+  expect((await post('/auto-topup', { enabled: true, threshold_usd: 10, amount_usd: 1e12 })).status).toBe(400);
+  expect(state.setAutoTopupCalls).toHaveLength(0);
+});
+
+test('the per-org checkout throttle still bites after the burst (it was NOT removed)', async () => {
+  state.packs = [{ id: 'starter', usd: 10 }];
+  const codes: number[] = [];
+  for (let i = 0; i < 7; i++) codes.push((await post('/checkout', { pack_id: 'starter' })).status);
+  expect(codes.filter((s) => s === 200).length).toBeLessThanOrEqual(5);
+  expect(codes).toContain(429);
+});
+
+// ── fail-closed ownership on the session probe ────────────────────────────
+
+test('a session with NO org_id metadata is NOT readable by an arbitrary org (fail-closed)', async () => {
+  // Sessions created by hand in the Stripe dashboard, or by another integration on
+  // the same account, carry no org_id. The old check only rejected a MISMATCH, so
+  // those were readable — including resume_url — by every org on the platform.
+  state.sessionRetrieve = async (id: string) => ({ id, status: 'open', url: 'https://x/ORPHAN', metadata: {} });
+  const r = await get('/checkout-session/cs_test_orphan01');
+  expect(r.status).toBe(404);
+  expect(JSON.stringify(await r.json())).not.toContain('ORPHAN');
+});
+
+test('...but it IS readable when a billing_orders row proves this org owns it', async () => {
+  state.sessionRetrieve = async (id: string) => ({ id, status: 'open', url: 'https://x/MINE', metadata: {} });
+  state.orderBySession = { cs_test_owned001: { id: 'bo_1', orgId: 'org_a' } };
+  const r = await get('/checkout-session/cs_test_owned001');
+  expect(r.status).toBe(200);
+  expect(((await r.json()) as any).resume_url).toContain('MINE');
+});
+
+test('an order owned by ANOTHER org does not unlock the session either', async () => {
+  state.sessionRetrieve = async (id: string) => ({ id, status: 'open', url: 'https://x/THEIRS', metadata: {} });
+  state.orderBySession = { cs_test_other001: { id: 'bo_2', orgId: 'org_b' } };
+  const r = await get('/checkout-session/cs_test_other001');
+  expect(r.status).toBe(404);
+});

@@ -6,6 +6,12 @@ import { render, paint, type Column } from '../output';
 import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
 
+// citty parses `--no-wait` as the NEGATION of a `wait` flag (args.wait === false)
+// rather than setting args['no-wait'], so reading only the latter silently
+// ignored the flag and every create blocked until running. Accept both spellings.
+const noWait = (args: Record<string, unknown>): boolean =>
+  args['no-wait'] === true || args.wait === false;
+
 const AGE = (iso?: string) => {
   if (!iso) return '-';
   const s = (Date.now() - new Date(iso).getTime()) / 1000;
@@ -57,12 +63,33 @@ async function waitFor(ctx: Ctx, id: string, state: string, timeoutMs: number): 
 
 const list = defineCommand({
   meta: { name: 'list', description: 'List sandboxes.' },
-  args: { ...GLOBAL_ARGS, state: { type: 'string', description: 'Filter by state (running, stopped, …)' }, limit: { type: 'string', description: 'Max rows (default 50)' } },
+  args: {
+    ...GLOBAL_ARGS,
+    state: { type: 'string', description: 'Filter by state (running, stopped, …)' },
+    parent: { type: 'string', description: 'Only children of this sandbox' },
+    roots: { type: 'boolean', description: 'Only top-level sandboxes (no parent)' },
+    limit: { type: 'string', description: 'Max rows (default 50)' },
+  },
   run: handler(async (ctx, args) => {
     const q: Record<string, unknown> = { paginated: 'true', limit: args.limit || '50' };
     if (args.state) q.state = args.state;
+    // --roots and --parent are the same server-side filter; 'none' is the
+    // sentinel the API takes for "no parent".
+    if (args.roots) q.parent_id = 'none';
+    else if (args.parent) q.parent_id = args.parent;
     const r = await ctx.client.get('/v1/sandboxes', q);
     render(r.rows ?? r, ctx.output, COLS);
+  }),
+});
+
+// The tree view. Separate from `list --parent` because this goes through the
+// server's /children route, which 404s on a sandbox you don't own instead of
+// returning an empty list — so a wrong id reads as "not yours", not "no kids".
+const children = defineCommand({
+  meta: { name: 'children', description: 'List the child sandboxes of a sandbox.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'Parent sandbox id' } },
+  run: handler(async (ctx, args) => {
+    render(await ctx.client.get(`/v1/sandboxes/${args.id}/children`), ctx.output, COLS);
   }),
 });
 
@@ -82,6 +109,7 @@ const create = defineCommand({
     ram: { type: 'string', description: 'RAM in MB' },
     disk: { type: 'string', description: 'Disk in GB' },
     region: { type: 'string', description: 'Region' },
+    parent: { type: 'string', description: 'Create as a child of this sandbox' },
     env: { type: 'string', description: 'Env vars "K=V,K2=V2"' },
     'no-wait': { type: 'boolean', description: 'Return immediately, do not wait for running' },
     timeout: { type: 'string', description: 'Wait timeout seconds (default 120)' },
@@ -103,6 +131,7 @@ const create = defineCommand({
     if (args.ram) body.ram_mb = Number(args.ram);
     if (args.disk) body.disk_gb = Number(args.disk);
     if (args.region || ctx.region) body.region = args.region || ctx.region;
+    if (args.parent) body.parent_id = args.parent;
     if (args.env) {
       const env: Record<string, string> = {};
       for (const kv of String(args.env).split(',')) { const i = kv.indexOf('='); if (i > 0) env[kv.slice(0, i)] = kv.slice(i + 1); }
@@ -123,7 +152,7 @@ const create = defineCommand({
       throw e;
     }
     sp.stop();
-    if (!args['no-wait'] && sb.state !== 'running') {
+    if (!noWait(args) && sb.state !== 'running') {
       sb = await waitFor(ctx, sb.id, 'running', Number(args.timeout || 120) * 1000);
     }
     note(ctx, paint.green('✓') + ` ${sb.id} ${stateColor(sb.state)}`);
@@ -468,7 +497,7 @@ const restore = defineCommand({
     const sp = spinner('restoring');
     let r = await ctx.client.post(`/v1/sandboxes/${args.id}/restore`, args.snapshot ? { snapshot_id: args.snapshot } : {}).finally(() => sp.stop());
     note(ctx, paint.green('✓') + ` restore started for ${args.id}`);
-    if (!args['no-wait']) r = await waitFor(ctx, String(args.id), 'running', Number(args.timeout || 120) * 1000);
+    if (!noWait(args)) r = await waitFor(ctx, String(args.id), 'running', Number(args.timeout || 120) * 1000);
     render(r, ctx.output);
   }),
 });
@@ -580,6 +609,57 @@ const egressClear = defineCommand({
   }),
 });
 
+// POST /:id/network — the full policy surface: allow/deny lists that accept
+// hostnames as well as addresses, plus per-host header transforms.
+//
+// REPLACE semantics, matching the API: what you pass is the complete new
+// policy, and `pt sandbox network <id>` with no flags clears everything.
+const network = defineCommand({
+  meta: { name: 'network', description: "Set a running sandbox's egress policy (addresses, domains, header transforms)." },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true },
+    'allow-out': { type: 'string', description: 'Comma-separated IPs, CIDRs, hostnames or *.wildcards' },
+    'deny-out': { type: 'string', description: "Comma-separated IPs/CIDRs ('all' expands to 0.0.0.0/0)" },
+    'no-internet': { type: 'boolean', description: 'Block all outbound (same as --deny-out all)' },
+    header: { type: 'string', description: "Repeatable 'host:Name:Value' — inject a header on requests to host" },
+    show: { type: 'boolean', description: 'Print the policy in force and exit' },
+  },
+  run: handler(async (ctx, args) => {
+    if (args.show) {
+      render(await ctx.client.get(`/v1/sandboxes/${args.id}/network`), ctx.output);
+      return;
+    }
+    const split = (v: unknown) => (v ? String(v).split(',').map((s) => s.trim()).filter(Boolean) : undefined);
+    // 'all' is a convenience spelling; the API only knows the CIDR.
+    const denyOut = split(args['deny-out'])?.map((d) => (d === 'all' ? '0.0.0.0/0' : d));
+    // citty gives a string for one --header and an array for several.
+    const rawHeaders = args.header === undefined ? [] : (Array.isArray(args.header) ? args.header : [args.header]);
+    const rules: Record<string, Array<{ transform: { headers: Record<string, string> } }>> = {};
+    for (const h of rawHeaders as string[]) {
+      // host:Name:Value — split twice only, so a value may contain ':'.
+      const first = String(h).indexOf(':');
+      const second = String(h).indexOf(':', first + 1);
+      if (first < 1 || second < 0) {
+        throw new CliError(`bad --header '${h}'`, "use --header 'api.example.com:X-Header:Content'");
+      }
+      const host = String(h).slice(0, first);
+      const name = String(h).slice(first + 1, second);
+      const value = String(h).slice(second + 1);
+      const entry = rules[host]?.[0] ?? { transform: { headers: {} } };
+      entry.transform.headers[name] = value;
+      rules[host] = [entry];
+    }
+    const body: Record<string, unknown> = {};
+    const allowOut = split(args['allow-out']);
+    if (allowOut) body.allow_out = allowOut;
+    if (denyOut) body.deny_out = denyOut;
+    if (Object.keys(rules).length) body.rules = rules;
+    if (args['no-internet']) body.allow_internet_access = false;
+    render(await ctx.client.post(`/v1/sandboxes/${args.id}/network`, body), ctx.output);
+  }),
+});
+
 // `pt sandbox ssh <id>` — an interactive shell in the box, over the same
 // WebSocket PTY the dashboard terminal uses (GET /:id/terminal). Not the SSH
 // protocol: no port 22, no keys, no networking exposure — it rides the CLI's
@@ -666,11 +746,11 @@ const ssh = defineCommand({
 export const sandboxCommand = defineCommand({
   meta: { name: 'sandbox', description: 'Create and manage sandboxes.' },
   subCommands: {
-    list, ls: list, get, create, rename, exec, 'run-code': runCode, ssh, shell: ssh, wait: waitCmd,
+    list, ls: list, get, children, create, rename, exec, 'run-code': runCode, ssh, shell: ssh, wait: waitCmd,
     expose, unexpose, revoke, open,
     cp, fs: fsCmd,
     snapshot, snapshots, 'snapshot-rm': snapshotRm, restore, backup, 'restore-from-backup': restoreFromBackup,
-    fork, clone, resize, metrics, egress, 'egress-clear': egressClear,
+    fork, clone, resize, metrics, egress, 'egress-clear': egressClear, network,
     stop: lifecycle('stop', 'stop', 'stopped'), start: lifecycle('start', 'start', 'started'),
     pause: lifecycle('pause', 'pause', 'paused'), resume: lifecycle('resume', 'resume', 'resumed'),
     archive: lifecycle('archive', 'archive', 'archived'),

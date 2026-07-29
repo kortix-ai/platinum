@@ -131,6 +131,28 @@ await sbx.delete();
 
 **E2B drop-in:** `E2B_API_URL=$PT_API_URL E2B_API_KEY=$PT_TOKEN` — upstream `@e2b/code-interpreter` works unchanged.
 
+### Working on the control plane
+
+Control-plane config is committed to the repo, encrypted with
+[dotenvx](https://dotenvx.com) — one profile per environment, each with its own
+Platinum keypair, shared through the team key vault
+([Dotenv Armor](https://dotenvx.com/armor)) — no key file on your disk:
+
+```bash
+curl -sfS https://dotenvx.sh/armor | sh   # once per machine
+dotenvx-armor login                       # grants this machine decryption
+cd apps/api && bun install
+bun run env:check        # every profile decrypts, keypairs distinct, no plaintext
+bun run env:pull dev     # .env.local ← the dev profile
+bun run dev              # run the control plane locally
+```
+
+Change a value with `bun run env:set <dev|staging|prod> KEY value` and commit the
+ciphertext — the deploy renders it onto `/etc/platinum.env`, so nobody edits env
+files over SSH. Full runbook: [docs/env-management.md](docs/env-management.md).
+The internal development and promotion flow lives in
+[docs/development-release-runbook.md](docs/development-release-runbook.md).
+
 ## Architecture
 
 ```
@@ -170,7 +192,9 @@ sudo systemctl enable --now platinum-{network,control-plane,host-agent,edge-prox
 Add a sandbox host from the dashboard (super-admin → **Cluster → + add host**):
 
 ```bash
-curl -fsSL $API/install.sh | sudo bash -s -- htok_… $API                # self-registers in ~5 s
+TOK=htok_…   # mint from the dashboard, or POST /v1/admin/hosts/bootstrap-tokens
+curl -fsSL -H "Authorization: Bearer $TOK" $API/install.sh \
+  | sudo bash -s -- $TOK $API                                          # self-registers in ~5 s
 ```
 
 Full guide + split-box topology + Caddy/TLS in [`DEPLOY.md`](DEPLOY.md).

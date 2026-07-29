@@ -2,22 +2,20 @@ name: Promote → prod
 
 # The ONLY sanctioned way the production line (prod) advances.
 #
-#   main  — integration line. Auto-deploys to the staging CP on every push.
-#   prod  — production line. PUSH-PROTECTED (a branch ruleset restricts direct
-#           pushes to the github-actions app), so humans cannot push it. This
-#           manual workflow fast-forwards prod to a reviewed main commit; that
-#           push fires deploy-cp.yml against the prod CP nodes (PROD_CP_HOSTS).
+#   main     — integration line. Auto-deploys to development.
+#   staging  — release-candidate line. Promoted from main, auto-deploys staging.
+#   prod     — production line. A branch ruleset blocks deletion, force-pushes,
+#           and nonlinear history. This manual workflow is the sanctioned
+#           fast-forward from a deployed staging commit.
 #
-# Fast-forward only: prod is always a strict subset of main's reviewed history,
-# so a promotion can never introduce a commit that didn't land on main first.
-# Rollback = re-run with an older main `sha` (re-deploys that code) or revert on
-# main then promote.
+# Fast-forward only: prod is always a strict subset of staging's history.
+# Rollback is a new revert promoted through all three lanes.
 
 on:
   workflow_dispatch:
     inputs:
       sha:
-        description: "main commit to promote (blank = current main HEAD)"
+        description: "staging commit to promote (blank = current staging HEAD)"
         required: false
         type: string
 
@@ -32,39 +30,79 @@ permissions:
 jobs:
   promote:
     runs-on: ubuntu-latest
+    environment: Production
+    timeout-minutes: 40
     steps:
+      - name: Require the prod workflow ref
+        run: |
+          if [ "${{ github.ref_name }}" != prod ]; then
+            echo "::error::dispatch this workflow from the prod branch so Production approval and branch policy apply to the protected release line"
+            exit 1
+          fi
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           ref: prod
-      - name: Fast-forward prod → main
+      - name: Fast-forward prod → staging
         run: |
           set -euo pipefail
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git fetch origin main
+          git fetch origin staging
           TARGET="${{ inputs.sha }}"
-          [ -z "$TARGET" ] && TARGET="$(git rev-parse origin/main)"
+          [ -z "$TARGET" ] && TARGET="$(git rev-parse origin/staging)"
           echo "Promoting prod $(git rev-parse --short HEAD) → ${TARGET:0:9}"
+          if ! git merge-base --is-ancestor "$TARGET" origin/staging; then
+            echo "::error::${TARGET:0:9} is not on staging"
+            exit 1
+          fi
           # Refuse anything that isn't a fast-forward: prod must stay an ancestor
           # of the target, i.e. a strict subset of main's history.
           if ! git merge-base --is-ancestor "$(git rev-parse HEAD)" "$TARGET"; then
-            echo "::error::prod ($(git rev-parse --short HEAD)) is not an ancestor of ${TARGET:0:9} — divergent history, refusing non-fast-forward promotion"
+            echo "::error::prod is not an ancestor of ${TARGET:0:9} — refusing a non-fast-forward promotion"
             exit 1
           fi
           git merge --ff-only "$TARGET"
           git push origin HEAD:prod
-      - name: Deploy prod
+      - name: Deploy and verify prod
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           # A GITHUB_TOKEN push does NOT trigger deploy-cp's push event
           # (anti-recursion), so dispatch it explicitly on the prod ref —
           # workflow_dispatch DOES fire with GITHUB_TOKEN. deploy-cp resolves
-          # ref=prod → PROD_CP_HOSTS and rolls those nodes (blue-green, gated).
+          # ref=prod → the Production GitHub Environment and rolls those nodes.
+          target="$(git rev-parse HEAD)"
+          dispatched_at="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
           gh workflow run deploy-cp.yml --ref prod
+
+          # Tie the promotion result to the exact downstream deploy. A green
+          # promotion therefore proves tests, migrations, blue-green rollout,
+          # per-node version checks, public TLS, and authenticated smoke.
+          run_id=""
+          for attempt in $(seq 1 30); do
+            run_id="$(
+              gh run list \
+                --workflow deploy-cp.yml \
+                --branch prod \
+                --event workflow_dispatch \
+                --limit 20 \
+                --json databaseId,headSha,createdAt \
+                --jq "[.[] | select(.headSha == \"$target\" and .createdAt >= \"$dispatched_at\")][0].databaseId // empty"
+            )"
+            [ -n "$run_id" ] && break
+            sleep 2
+          done
+          [ -n "$run_id" ] || {
+            echo "::error::could not find the production deploy run for ${target:0:12}"
+            exit 1
+          }
+
+          gh run watch "$run_id" --exit-status
+          deploy_url="$(gh run view "$run_id" --json url --jq .url)"
           {
-            echo "### Promoted to prod"
-            echo "- prod now at \`$(git rev-parse --short HEAD)\`"
-            echo "- dispatched \`deploy-cp.yml\` on \`prod\` → rolls \`PROD_CP_HOSTS\` (pt-cp)."
+            echo "### Promoted and verified production"
+            echo "- prod: \`${target:0:12}\`"
+            echo "- deploy: $deploy_url"
           } >> "$GITHUB_STEP_SUMMARY"

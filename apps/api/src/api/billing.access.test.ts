@@ -18,7 +18,11 @@ import { Hono } from 'hono';
 
 mock.module('../db/client', () => {
   const chain: any = { from() { return this; }, where() { return this; }, limit() { return Promise.resolve([]); } };
-  return { db: { select: () => chain, execute: async () => [] }, sql: (s: any) => s, url: '' };
+  const tx: any = { execute: async () => [] };
+  return {
+    db: { select: () => chain, execute: async () => [], transaction: async (fn: any) => fn(tx) },
+    sql: (s: any) => s, url: '',
+  };
 });
 
 let setAutoTopupCalls = 0;
@@ -27,6 +31,18 @@ mock.module('../credits', () => ({
   getAccount: async () => ({ balanceMicros: 0, autoTopupEnabled: false, autoTopupThresholdMicros: null, autoTopupAmountMicros: null }),
   getLedger: async () => [],
   setAutoTopup: async () => { setAutoTopupCalls++; },
+  // api/billing.ts now reaches ../autoTopup and ../paymentMethods, which pull more
+  // of ../credits. A module mock must cover EVERY export the import GRAPH touches
+  // or the whole file fails to load with "Export named ... not found" — so mirror
+  // the credits surface here rather than only what this router calls directly.
+  setAutoTopupPaymentMethod: async () => {},
+  suspendAutoTopup: async () => {},
+  clearAutoTopupSuspension: async () => {},
+  applyCreditAdjustment: async () => ({ applied: true, balanceMicros: 0, ledgerId: 'cl_test' }),
+  addCredits: async () => ({ applied: true, balanceMicros: 0 }),
+  useCredits: async () => 0,
+  grantTrialCredits: async () => {},
+  grantLegacyTrialCredits: async () => ({ applied: true, balanceMicros: 0 }),
 }));
 
 mock.module('../billing', () => ({
@@ -37,6 +53,8 @@ mock.module('../billing', () => ({
 }));
 
 mock.module('../spendLimits', () => ({
+  // the routes refresh the gate AFTER their transaction commits
+  refreshOrgOverLimit: async () => {},
   getUsageLimits: async () => ({ usageLimitMicros: null, usageAlertMicros: null, periodSpendMicros: 0, periodStart: '2026-06-01' }),
   setUsageLimits: async () => { setUsageLimitsCalls++; },
   // Re-exported for ../userSpendLimits (pulled in via billing.ts) — the mock

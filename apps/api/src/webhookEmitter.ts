@@ -37,6 +37,12 @@ export const WEBHOOK_EVENTS = [
   'snapshot.created', 'snapshot.removed',
   'template.state_updated',
   'org.usage_alert', 'org.usage_limit_reached',
+  // Balance events, edge-triggered on crossing DOWN and re-armed only once the
+  // balance recovers (dedup state lives in billing_notifications, deliberately not
+  // the monthly alerted_mask). These exist because the dashboard banner used to be
+  // the ONLY signal that an org was out of credits, so an unattended workload got
+  // no warning at all before the reaper stopped its sandboxes.
+  'billing.credits_low', 'billing.credits_exhausted',
 ] as const;
 export type WebhookEvent = (typeof WEBHOOK_EVENTS)[number] | 'ping';
 

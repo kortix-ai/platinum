@@ -69,6 +69,21 @@ export function isCrossOrgActor(auth: AuthCtx): boolean {
  *   if (cmd.status==='failed') → 500 'op failed: '+cmd.errorMessage
  *   if (cmd.status==='done')   → use cmd.result
  */
+/**
+ * How long /start and /resume hold the HTTP request open waiting for a
+ * sandbox.unarchive before handing the caller a retry instead.
+ *
+ * Ceiling is Caddy's `response_header_timeout 90s` in front of the API: hold
+ * longer and the caller gets a 502 rather than our answer. 45 s leaves room
+ * for the pool/capacity checks and the start enqueue that follow.
+ *
+ * It deliberately does NOT try to cover a whole unarchive — prod p50 is 111 s
+ * (multi-GB S3 fetch + tar-zstd extract), p90 167 s. It covers the fast path,
+ * where a still-cached local tarball lands in ~3 s. Anything slower converges
+ * asynchronously through reconcileStuckArchive instead of racing the boot.
+ */
+export const UNARCHIVE_INLINE_WAIT_MS = 45_000;
+
 export async function waitForCommand(
   cmdId: string,
   timeoutMs: number,

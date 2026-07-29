@@ -1,0 +1,119 @@
+// The placement lottery must weight the resource that actually RUNS OUT.
+//
+// It used to square the CPU-idle term and multiply by free-RAM%:
+//     power(100 - cpu_used_pct, 2) * free_ram_pct * random()
+// CPU-idle² spans 1…10,000 while free-RAM% spans 0…100, so CPU outweighed RAM by
+// two orders of magnitude — and CPU is not what saturates.
+//
+// Prod, 2026-07-28: .119 held 48 GiB LESS free RAM than .121 yet won ~64% of the
+// lottery (575,320 vs 414,096) purely for reading 2.7% cpu_used_pct against
+// 24.8%. Big shapes concentrated there (6c/12288m: 86 → .119 vs 45 → .121), its
+// RAM ratcheted up, it crossed the 0.8 reserve, dropped out of candidacy, and
+// every create funnelled onto the other host until it hit the line too — 71
+// no_capacity events in 4 hours, a 39% refusal rate, with 107-118 GB of physical
+// RAM free fleet-wide the whole time. Nothing was full; the lottery packed the
+// wrong host.
+//
+// These are STATISTICAL assertions over many placements, because random() is a
+// deliberate term (it stops bursts herding while cpu_used_pct is 5s stale). They
+// are written with wide margins so they fail on a broken weighting, not on luck.
+//
+// Real Postgres; owns its fixtures; cleaned after.
+
+import { expect, beforeAll, afterAll } from 'bun:test';
+import type postgres from 'postgres';
+import { dbTest, intPg, DB_READY } from './test/integration';
+import { makeHost } from './test/factories';
+import { schedule } from './scheduler';
+
+let pg: ReturnType<typeof postgres> | null = null;
+const hostIds: string[] = [];
+
+/** A ready host with an explicit RAM commitment and reported CPU load. */
+async function host(o: { ramAllocMb: number; cpuUsedPct: number; cpuAlloc?: number }): Promise<string> {
+  const id = await makeHost(pg!, { state: 'ready' });
+  hostIds.push(id);
+  await pg!`UPDATE hosts
+               SET cpu_total = 240, ram_total_mb = 386303, disk_total_gb = 6000,
+                   cpu_allocated = ${o.cpuAlloc ?? 0},
+                   ram_allocated_mb = ${o.ramAllocMb},
+                   disk_allocated_gb = 0,
+                   last_heartbeat = now(),
+                   metadata = jsonb_build_object(
+                     'cpu_used_pct', ${o.cpuUsedPct}::float,
+                     'diskUsage', jsonb_build_object(
+                       'fsTotalBytes', 7450000000000::float,
+                       'fsAvailBytes', 4000000000000::float))
+             WHERE id = ${id}`;
+  return id;
+}
+
+/** Isolate each case: schedule() considers the WHOLE fleet, so hosts left by an
+ *  earlier test would compete in the next one's lottery. */
+async function reset() {
+  for (const id of hostIds.splice(0)) await pg!`DELETE FROM hosts WHERE id = ${id}`;
+  await pg!`UPDATE hosts SET state = 'lost' WHERE state NOT IN ('lost','gone')`;
+}
+
+/** Place n sandboxes-worth of 4 GiB requests, counting winners per host. */
+async function lottery(n: number): Promise<Record<string, number>> {
+  const won: Record<string, number> = {};
+  for (let i = 0; i < n; i++) {
+    const p = await schedule({ cpu: 2, ramMb: 4096, diskGb: 20, gpus: 0 });
+    if (p) {
+      won[p.hostId] = (won[p.hostId] ?? 0) + 1;
+      // schedule() reserves; undo it so each draw sees the same fixture state.
+      await pg!`UPDATE hosts SET cpu_allocated = cpu_allocated - 2,
+                  ram_allocated_mb = ram_allocated_mb - 4096,
+                  disk_allocated_gb = disk_allocated_gb - 20 WHERE id = ${p.hostId}`;
+    }
+  }
+  return won;
+}
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  pg = intPg();
+  await pg`UPDATE hosts SET state = 'lost' WHERE state NOT IN ('lost','gone')`;
+});
+afterAll(async () => {
+  if (!pg) return;
+  for (const id of hostIds) await pg`DELETE FROM hosts WHERE id = ${id}`;
+  await pg.end();
+});
+
+dbTest('THE PROD CASE: the RAM-freer host wins, even though it is busier on CPU', async () => {
+  await reset();
+  // Mirrors 2026-07-28. A: idle CPU but heavily committed RAM (the old winner).
+  //                      B: busy CPU, far more free RAM (the host we should pick).
+  // The EXACT prod state at 13:50 on 2026-07-28, so this discriminates:
+  //   old weight: A (97.3² × 60.77 = 575,320) BEATS B (75.2² × 73.23 = 414,096)
+  //   new weight: B wins — it is the host with RAM left, which is what runs out.
+  const A = await host({ ramAllocMb: 151_552, cpuUsedPct: 2.7 });
+  const B = await host({ ramAllocMb: 103_424, cpuUsedPct: 24.8 });
+  // Weight ratio here is ~1.32:1 in B's favour (p(B)≈0.57), so this is asserted
+  // over enough draws that noise cannot flip it: at n=150 the gap is ~21 wins
+  // with sd≈6. Asserting a tight per-run share instead would be a coin-flip.
+  const won = await lottery(150);
+  expect((won[B] ?? 0)).toBeGreaterThan(won[A] ?? 0);
+});
+
+dbTest('CPU still breaks ties when RAM is equal', async () => {
+  await reset();
+  // Same RAM ⇒ the linear CPU-idle term decides, so a thrashing host loses.
+  const busy = await host({ ramAllocMb: 150_000, cpuUsedPct: 80 });
+  const idle = await host({ ramAllocMb: 150_000, cpuUsedPct: 5 });
+  const won = await lottery(60);
+  expect((won[idle] ?? 0)).toBeGreaterThan(won[busy] ?? 0);
+});
+
+dbTest('a host past the RAM reserve is not selected at all', async () => {
+  await reset();
+  // 0.8 × 386303 = 309042. Over that line the host must be invisible to
+  // placement — this is the exclusion that made the fleet funnel onto one host.
+  const over = await host({ ramAllocMb: 330_000, cpuUsedPct: 1 });
+  const ok = await host({ ramAllocMb: 120_000, cpuUsedPct: 50 });
+  const won = await lottery(25);
+  expect(won[over] ?? 0).toBe(0);
+  expect(won[ok] ?? 0).toBe(25);
+});

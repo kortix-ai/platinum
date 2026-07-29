@@ -355,6 +355,59 @@ select.input {
 @media (prefers-reduced-motion: reduce) {
   .drawer-backdrop, .drawer-panel { transition-duration: 1ms; }
 }
+/* Close (×) — a real hit target, not a bare glyph. It is the ONLY way out of a
+ * full-screen mobile sheet (no backdrop left to tap), so it grows to 44px there. */
+.drawer-x {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 2rem; height: 2rem; margin: -.25rem -.5rem -.25rem 0;
+  font-size: 20px; line-height: 1; color: #71717a;
+}
+.drawer-x:hover { color: #e4e4e7; }
+.pt-light .drawer-x { color: #71717a; }
+.pt-light .drawer-x:hover { color: #18181b; }
+/* Tab strip that scrolls sideways once the labels overrun a phone width. */
+.tabs-scroll { overflow-x: auto; scrollbar-width: none; -ms-overflow-style: none; overscroll-behavior-x: contain; }
+.tabs-scroll::-webkit-scrollbar { display: none; }
+
+/* Tab-strip close ✕ — hover-revealed on pointer devices, but ALWAYS visible where
+ * hover doesn't exist (touch): an invisible close button is no close button. */
+.tab-x { opacity: 0; }
+.group:hover .tab-x, .tab-x:focus-visible { opacity: 1; }
+@media (hover: none) { .tab-x { opacity: 0.7; } }
+
+/* ── /tabs new-tab chooser (poster over DitherClouds) ─────────────────────────
+ * .nt-rise: staggered section entrance (delay set inline per section). Quick —
+ * the workspace should feel native, not animated. NO text-shadows anywhere:
+ * anything that must be legible sits on a solid panel instead. */
+@keyframes nt-rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+.nt-rise { animation: nt-rise .3s cubic-bezier(.2, .7, .2, 1) both; }
+@media (prefers-reduced-motion: reduce) { .nt-rise { animation: none; } }
+
+/* Mobile: a drawer is a FULL-SCREEN sheet ───────────────────────────────────
+ * Below md there is no room for a peek of the page behind it, and the 6vw of
+ * backdrop that used to be left over was too thin to aim at — so the panel
+ * takes the whole viewport (100dvh, so the browser toolbar can't clip the
+ * footer) and the head's × becomes the exit. `!important` beats the inline
+ * max-width every call site passes (min(1180px, 94vw) & friends).
+ * The flush two-pane body stacks into ONE column: the panel's own tab bar is
+ * what reaches the second pane (terminal / build log / env), which below md is
+ * otherwise unreachable. Head/foot pick up the notch + home-indicator insets. */
+@media (max-width: 767px) {
+  .drawer-panel { max-width: 100% !important; height: 100dvh; border-left: 0; }
+  .drawer-head {
+    padding: .9rem 1rem; padding-top: max(.9rem, env(safe-area-inset-top));
+  }
+  .drawer-body { padding: 1.1rem; }
+  .drawer-body-flush { flex-direction: column; }
+  .drawer-foot {
+    padding: .85rem 1rem;
+    padding-bottom: max(.85rem, env(safe-area-inset-bottom));
+  }
+  .drawer-x { width: 2.75rem; height: 2.75rem; margin-right: -.75rem; }
+  /* Centered dialogs get the same treatment in miniature: the container's p-6
+   * stays, but the shell may use the full height it needs. */
+  .modal-shell { max-height: calc(100dvh - 3rem); }
+}
 .pt-light .drawer-panel { background: #ffffff; border-left-color: #e4e4e7; }
 .pt-light .drawer-head, .pt-light .drawer-foot { border-color: #f4f4f5; }
 
@@ -724,3 +777,274 @@ html.pt-boot-light body { background: #ffffff; }
 @keyframes pt-dot-pulse { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: .35; transform: scale(.72); } }
 .pt-cursor-blink { animation: pt-cursor-blink 1.05s step-end infinite; }
 @keyframes pt-cursor-blink { 50% { opacity: 0; } }
+
+/* ══════════════════════════════════════════════════════════════════════════
+ * DATE PICKER (components/date-picker.tsx)
+ * ──────────────────────────────────────────────────────────────────────────
+ * Chrome for the one date/time chooser used by dashboard + admin. Replaces the
+ * browser's native calendar, which ignored the type scale, the hairline chrome
+ * and the sharp edges, and looked different on every OS.
+ *
+ * Design rules it follows: radius 0 everywhere; 1px hairlines only; mono
+ * tabular numerals so a 1 and a 7 occupy the same column and the grid never
+ * shimmers between months; filled-platinum selection (same fill as `.seg-on`,
+ * NOT purple — purple stays a rare accent); micro-labels uppercase + tracked.
+ *
+ * Sizing: the day grid is 7 × 36px = 252px, so `--dp-w` is 252 + 2×9 padding.
+ * The width is pinned here rather than left to content, so the panel does not
+ * jitter horizontally as the body swaps day → month → year; the month/year
+ * grids are sized to the same 216px the six day rows occupy. Height still
+ * varies a little per view (weekday row / presets row / year pager), which the
+ * component re-measures on every view change.
+ * The panel is PORTALLED to <body>, so it is styled with literal hex + a
+ * `.pt-light` override rather than relying on the zinc ramp inheriting.
+ * ════════════════════════════════════════════════════════════════════════ */
+:root { --dp-cell: 36px; --dp-pad: 9px; --dp-w: calc(var(--dp-cell) * 7 + var(--dp-pad) * 2); }
+
+/* No wrapper element: the component renders the trigger as a bare Fragment
+ * child so it inherits exactly the layout the native <input> had (a flex item
+ * in an inline row, a cell in a 2-col grid). The popover is `position: fixed`
+ * and portalled, so nothing here needs a positioning context. */
+
+/* Visually-hidden text (accessible name / live region) — not `display:none`,
+ * which would hide it from screen readers too. */
+.dp-sr {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+}
+
+/* ── trigger: a <button> wearing `.input`, so it lines up pixel-for-pixel with
+ *    every sibling field on the same --ctl-h baseline ─────────────────────── */
+.dp-trigger {
+  display: flex; align-items: center; justify-content: space-between; gap: .5rem;
+  text-align: left; line-height: 1; cursor: pointer;
+  /* Floor the height at the control baseline. `.input` already sets `height`,
+   * but call sites that shrink an inline control pass Tailwind's `!h-auto`
+   * (`height: auto !important`) — which a native <input type="date"> and a
+   * <select> both IGNORE, since browsers give those an intrinsic height, so
+   * they still rendered at 36px next to their siblings. A <button> honours it
+   * and collapsed to text height, leaving the field visibly shorter than the
+   * select and the save button beside it. min-height reproduces the native
+   * floor so those rows keep lining up. */
+  min-height: var(--ctl-h);
+  /* Same reason `select.input` strips it: while `appearance` is the native
+   * widget value, Chrome paints its own button face for `:disabled` and the
+   * declared `background: #000` is ignored — the field flashed light grey on
+   * white text. Computed background was already correct; the UA widget was
+   * drawing over it. */
+  appearance: none; -webkit-appearance: none;
+}
+/* `.input:focus` would paint a ring on plain mouse clicks (buttons take focus on
+ * click); restrict it to keyboard focus and let the OPEN state carry the ring. */
+.dp-trigger:focus { outline: none; }
+.dp-trigger:focus-visible,
+.dp-trigger[aria-expanded="true"] { outline: 1px solid #e8e8ec; outline-offset: -1px; }
+.dp-trigger:hover:not(:disabled) { border-color: #3f3f46; }
+.dp-trigger:disabled { opacity: .45; cursor: not-allowed; }
+.dp-trigger .dp-value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+/* Inline/table-row variant — the caller still supplies the height + padding
+ * overrides its sibling controls use; this only tightens the internals. */
+.dp-trigger.is-compact { gap: .3rem; }
+.dp-trigger[data-empty] .dp-value { color: #52525b; }
+.dp-trigger-right { display: inline-flex; align-items: center; gap: .5rem; color: #52525b; flex: none; }
+.dp-trigger:hover:not(:disabled) .dp-trigger-right { color: #a1a1aa; }
+/* The weekday tail — the human affordance a bare ISO date lacks. */
+.dp-dow-tag { font-size: 9px; letter-spacing: .1em; color: #52525b; }
+.dp-trigger.input-error:focus-visible,
+.dp-trigger.input-error[aria-expanded="true"] { outline-color: #b91c1c; }
+
+/* ── popover ───────────────────────────────────────────────────────────────
+ * z-index sits above the drawer (61) and the admin modal (50) so the panel is
+ * never trapped underneath the surface that hosts the field. */
+.dp-scrim { position: fixed; inset: 0; z-index: 70; }
+.dp-panel {
+  position: fixed; z-index: 71;
+  width: var(--dp-w); padding: var(--dp-pad);
+  background: #0a0a0a; border: 1px solid #3f3f46;
+  box-shadow: 0 16px 40px -12px rgba(0, 0, 0, .8);
+  font-family: var(--font-mono);
+  user-select: none;
+}
+
+/* head — ‹ month year › */
+.dp-head { display: flex; align-items: center; justify-content: space-between; gap: .25rem; }
+.dp-title { display: flex; align-items: baseline; gap: .4rem; }
+.dp-title-btn {
+  background: transparent; border: 0; padding: 2px 4px;
+  font-family: inherit; font-size: 12px; color: #e8e8ec; cursor: pointer;
+  border-bottom: 1px solid transparent; transition: color .12s, border-color .12s;
+}
+.dp-title-btn:hover { border-bottom-color: #52525b; }
+.dp-title-btn.is-on { color: #0a0a0c; background: #e8e8ec; border-bottom-color: transparent; }
+.dp-title-year { color: #a1a1aa; font-variant-numeric: tabular-nums; }
+.dp-title-year.is-on { color: #0a0a0c; }
+.dp-nav {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 26px; height: 26px; color: #a1a1aa;
+  background: transparent; border: 1px solid transparent; cursor: pointer;
+  transition: color .12s, border-color .12s, background .12s;
+}
+.dp-nav:hover { color: #fafafa; border-color: #3f3f46; background: rgba(255, 255, 255, .04); }
+
+/* weekday header — the only uppercase micro-row in the panel */
+.dp-dow {
+  display: grid; grid-template-columns: repeat(7, var(--dp-cell));
+  margin-top: .55rem; padding-bottom: .35rem; border-bottom: 1px solid #1f1f23;
+}
+.dp-dow span {
+  text-align: center; font-size: 9px; letter-spacing: .12em;
+  text-transform: uppercase; color: #52525b;
+}
+
+/* day grid */
+.dp-grid { margin-top: .2rem; }
+.dp-week { display: grid; grid-template-columns: repeat(7, var(--dp-cell)); }
+.dp-day {
+  height: var(--dp-cell); display: flex; align-items: center; justify-content: center;
+  background: transparent; border: 1px solid transparent;
+  font-family: inherit; font-size: 12px; font-variant-numeric: tabular-nums;
+  color: #d4d4d8; cursor: pointer;
+  transition: background .1s, color .1s, border-color .1s;
+}
+.dp-day:hover:not(:disabled) { background: rgba(255, 255, 255, .06); color: #fafafb; }
+.dp-day:focus-visible { outline: 1px solid #e8e8ec; outline-offset: -1px; }
+.dp-day.is-outside { color: #3f3f46; }
+/* today = hairline box (neutral, not the accent — purple stays rare) */
+.dp-day.is-today { border-color: #3f3f46; color: #fafafb; }
+/* selected = the platinum fill, and it outranks `today` when they coincide */
+.dp-day.is-sel,
+.dp-day.is-sel.is-today,
+.dp-day.is-sel.is-outside { background: #e8e8ec; border-color: #e8e8ec; color: #0a0a0c; }
+.dp-day.is-sel:hover:not(:disabled) { background: #fafafb; color: #0a0a0c; }
+.dp-day:disabled { color: #35353a; cursor: not-allowed; background: transparent; }
+
+/* month / year pickers — same footprint as the day grid so nothing jumps */
+.dp-pick { display: grid; gap: 1px; margin-top: .55rem; }
+.dp-pick-month { grid-template-columns: repeat(3, 1fr); }
+.dp-pick-year { grid-template-columns: repeat(3, 1fr); }
+.dp-cell {
+  height: calc(var(--dp-cell) * 6 / 4); display: flex; align-items: center; justify-content: center;
+  background: transparent; border: 1px solid transparent;
+  font-family: inherit; font-size: 12px; color: #d4d4d8; cursor: pointer;
+  transition: background .1s, color .1s, border-color .1s;
+}
+.dp-cell-year { font-variant-numeric: tabular-nums; }
+.dp-cell:hover:not(:disabled) { background: rgba(255, 255, 255, .06); color: #fafafb; }
+.dp-cell:focus-visible { outline: 1px solid #e8e8ec; outline-offset: -1px; }
+.dp-cell.is-cursor { border-color: #3f3f46; color: #fafafb; }
+.dp-cell.is-sel { background: #e8e8ec; border-color: #e8e8ec; color: #0a0a0c; }
+.dp-cell:disabled { color: #35353a; cursor: not-allowed; background: transparent; }
+.dp-year-pager { grid-column: 1 / -1; display: flex; justify-content: center; gap: .35rem; margin-top: .2rem; }
+
+/* time row — two segments in one framed control, so HH:mm reads as a single
+ * field rather than two inputs that happen to sit next to each other */
+.dp-time {
+  display: flex; align-items: center; gap: .6rem;
+  margin-top: .55rem; padding-top: .55rem; border-top: 1px solid #1f1f23;
+}
+.dp-time-label {
+  font-size: 9px; letter-spacing: .12em; text-transform: uppercase;
+  color: #52525b; flex: none;
+}
+.dp-time-field {
+  display: inline-flex; align-items: center;
+  border: 1px solid #27272a; background: #000; height: 28px; padding: 0 .35rem;
+}
+.dp-time-field:focus-within { outline: 1px solid #e8e8ec; outline-offset: -1px; }
+.dp-seg {
+  width: 2.1ch; background: transparent; border: 0; color: #e8e8ec;
+  font-family: inherit; font-size: 12px; font-variant-numeric: tabular-nums;
+  text-align: center; padding: 0;
+}
+.dp-seg:focus { outline: none; }
+.dp-colon { color: #52525b; font-size: 12px; padding: 0 1px; }
+
+/* preset chips + footer actions */
+.dp-presets {
+  display: flex; flex-wrap: wrap; gap: 4px;
+  margin-top: .55rem; padding-top: .55rem; border-top: 1px solid #1f1f23;
+}
+.dp-chip {
+  padding: 3px 7px; font-family: inherit; font-size: 10px;
+  letter-spacing: .04em; text-transform: uppercase;
+  color: #a1a1aa; background: transparent; border: 1px solid #27272a; cursor: pointer;
+  transition: color .12s, border-color .12s;
+}
+.dp-chip:hover:not(:disabled) { color: #fafafb; border-color: #3f3f46; }
+.dp-chip:disabled { opacity: .35; cursor: not-allowed; }
+
+.dp-foot {
+  display: flex; align-items: center; justify-content: space-between;
+  margin-top: .55rem; padding-top: .5rem; border-top: 1px solid #1f1f23;
+}
+.dp-foot-right { display: flex; align-items: center; gap: .35rem; }
+.dp-mini {
+  padding: 3px 7px; font-family: inherit; font-size: 11px;
+  color: #a1a1aa; background: transparent; border: 1px solid transparent; cursor: pointer;
+  transition: color .12s, border-color .12s, background .12s;
+}
+.dp-mini:hover:not(:disabled) { color: #fafafb; border-color: #3f3f46; }
+.dp-mini.is-strong { color: #e8e8ec; border-color: #27272a; }
+.dp-mini.is-strong:hover:not(:disabled) { background: #e8e8ec; color: #0a0a0c; border-color: #e8e8ec; }
+.dp-mini:disabled { opacity: .3; cursor: not-allowed; }
+
+/* ── light ────────────────────────────────────────────────────────────────── */
+.pt-light .dp-trigger:focus-visible,
+.pt-light .dp-trigger[aria-expanded="true"] { outline-color: #7c3aed; }
+.pt-light .dp-trigger:hover:not(:disabled) { border-color: #a1a1aa; }
+.pt-light .dp-trigger[data-empty] .dp-value { color: #a1a1aa; }
+.pt-light .dp-trigger-right { color: #a1a1aa; }
+.pt-light .dp-trigger:hover:not(:disabled) .dp-trigger-right { color: #52525b; }
+.pt-light .dp-dow-tag { color: #a1a1aa; }
+.pt-light .dp-trigger.input-error:focus-visible,
+.pt-light .dp-trigger.input-error[aria-expanded="true"] { outline-color: #dc2626; }
+
+.pt-light .dp-panel {
+  background: #ffffff; border-color: #d4d4d8;
+  box-shadow: 0 16px 40px -14px rgba(24, 24, 27, .22);
+}
+.pt-light .dp-title-btn { color: #18181b; }
+.pt-light .dp-title-btn:hover { border-bottom-color: #a1a1aa; }
+.pt-light .dp-title-btn.is-on { color: #ffffff; background: #18181b; }
+.pt-light .dp-title-year { color: #52525b; }
+.pt-light .dp-title-year.is-on { color: #ffffff; }
+.pt-light .dp-nav { color: #52525b; }
+.pt-light .dp-nav:hover { color: #18181b; border-color: #d4d4d8; background: rgba(0, 0, 0, .04); }
+.pt-light .dp-dow { border-bottom-color: #ececef; }
+.pt-light .dp-dow span { color: #a1a1aa; }
+.pt-light .dp-day { color: #3f3f46; }
+.pt-light .dp-day:hover:not(:disabled) { background: rgba(0, 0, 0, .05); color: #18181b; }
+.pt-light .dp-day:focus-visible { outline-color: #7c3aed; }
+.pt-light .dp-day.is-outside { color: #c8c8cd; }
+.pt-light .dp-day.is-today { border-color: #a1a1aa; color: #18181b; }
+.pt-light .dp-day.is-sel,
+.pt-light .dp-day.is-sel.is-today,
+.pt-light .dp-day.is-sel.is-outside { background: #18181b; border-color: #18181b; color: #ffffff; }
+.pt-light .dp-day.is-sel:hover:not(:disabled) { background: #000000; color: #ffffff; }
+.pt-light .dp-day:disabled { color: #cdcdd3; }
+.pt-light .dp-cell { color: #3f3f46; }
+.pt-light .dp-cell:hover:not(:disabled) { background: rgba(0, 0, 0, .05); color: #18181b; }
+.pt-light .dp-cell:focus-visible { outline-color: #7c3aed; }
+.pt-light .dp-cell.is-cursor { border-color: #a1a1aa; color: #18181b; }
+.pt-light .dp-cell.is-sel { background: #18181b; border-color: #18181b; color: #ffffff; }
+.pt-light .dp-cell:disabled { color: #cdcdd3; }
+.pt-light .dp-time { border-top-color: #ececef; }
+.pt-light .dp-time-label { color: #a1a1aa; }
+.pt-light .dp-time-field { background: #ffffff; border-color: #d4d4d8; }
+.pt-light .dp-time-field:focus-within { outline-color: #7c3aed; }
+.pt-light .dp-seg { color: #18181b; }
+.pt-light .dp-colon { color: #a1a1aa; }
+.pt-light .dp-presets { border-top-color: #ececef; }
+.pt-light .dp-chip { color: #52525b; border-color: #e4e4e7; }
+.pt-light .dp-chip:hover:not(:disabled) { color: #18181b; border-color: #a1a1aa; }
+.pt-light .dp-foot { border-top-color: #ececef; }
+.pt-light .dp-mini { color: #52525b; }
+.pt-light .dp-mini:hover:not(:disabled) { color: #18181b; border-color: #d4d4d8; }
+.pt-light .dp-mini.is-strong { color: #18181b; border-color: #e4e4e7; }
+.pt-light .dp-mini.is-strong:hover:not(:disabled) { background: #18181b; color: #ffffff; border-color: #18181b; }
+
+/* Phones: the panel is the widest thing on screen at 320px, so let it shrink
+ * with the viewport instead of forcing a horizontal scroll on <body>. */
+@media (max-width: 360px) {
+  .dp-panel { --dp-cell: 32px; }
+}

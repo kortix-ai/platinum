@@ -1,0 +1,228 @@
+# Environment + secrets
+
+Platinum's control-plane config lives in the repo, encrypted with
+[dotenvx](https://dotenvx.com). The ciphertext is committed; only the private
+decryption key is secret. Git is the source of truth for what a control plane
+runs — `/etc/platinum.env` is a rendered artifact, not a file you edit.
+
+Platinum has its **own keypairs**, one per environment. They are unrelated to
+Kortix's keys: different repo, different blast radius, no shared key material.
+
+| File | What it is | In git |
+| --- | --- | --- |
+| `apps/api/.env.dev` | development control plane | yes — ciphertext |
+| `apps/api/.env.staging` | staging control plane | yes — ciphertext |
+| `apps/api/.env.prod` | production control plane | yes — ciphertext |
+| `apps/api/.env.local` | your machine's plaintext env | **no** |
+| `apps/api/.env.keys` | private keys — optional, the vault can serve them instead | **never** |
+| `apps/api/.env.example` | every key, documented, no values | yes |
+
+There is deliberately no committed `.env`: Bun auto-loads `.env` and `.env.local`
+from the working directory, and the control plane's working directory *is*
+`apps/api` — a committed `.env` would inject `encrypted:…` strings over the real
+values on the box. The named profiles never auto-load.
+
+## Get set up
+
+You need to be able to decrypt. The normal way is the team key vault — no key
+file on your disk:
+
+```bash
+curl -sfS https://dotenvx.sh/armor | sh   # once per machine
+dotenvx-armor login                       # must be in the kortix team
+```
+
+If you'd rather hold the keys locally, `bash infra/env.sh keys pull` writes
+them to `apps/api/.env.keys` (0600, gitignored). Then confirm:
+
+```bash
+cd apps/api && bun install     # installs the pinned dotenvx
+bun run env:check
+```
+
+`env:check` also runs in CI **without** the keys, where it proves a weaker but
+important thing: every value in the committed profiles is ciphertext.
+
+## Add a teammate
+
+Keys are shared through **[Dotenv Armor](https://dotenvx.com/armor)** — the key
+vault dotenvx ships with, the same one the Kortix repo uses. All Platinum keys
+are pushed to the `kortix` team. Nobody emails a key around, and no
+password manager is involved.
+
+All keys are already in the vault (`bash infra/env.sh keys push` re-pushes
+after a rotation). So onboarding is:
+
+```bash
+curl -sfS https://dotenvx.sh/armor | sh    # once per machine
+dotenvx-armor login                        # their account, in the team
+git clone git@github.com:kortix-ai/platinum.git && cd platinum/apps/api
+bun install
+bun run env:check                          # dev, staging, and prod decrypt
+bun run env:pull dev && bun run dev
+```
+
+That is the whole handover. Their machine holds **no key file at all** —
+dotenvx fetches the private key from the vault at decrypt time. If they prefer a
+local copy: `bash infra/env.sh keys pull` writes `apps/api/.env.keys` (0600).
+
+Membership of the Armor team is therefore the access control. Someone who
+shouldn't decrypt prod shouldn't be in the team that holds the prod key —
+`dotenvx armor move` relocates a key to a different team.
+
+**No vault session (a CI box, an air-gapped machine)?** Then a raw key:
+`bash infra/env.sh keys dev` copies it to the clipboard — deliberately not to
+the terminal, where a key survives in scrollback, screen shares and shell
+history. `--print` overrides that. `keys dev` is enough to run everything
+locally; hand over `prod` only to people who deploy.
+
+**When someone leaves**, rotate the keypair (see below), `bash infra/env.sh keys
+push` the new one, and remove them from the Armor team. A new keypair stops
+**future** decryption, but they may already have seen the values — if the
+departure is unfriendly, rotate the values themselves (DB password,
+`ADMIN_TOKEN`, `PT_BAUTH_SECRET`, S3 and Stripe keys), not just the keypair.
+
+## Run the API locally
+
+```bash
+cd apps/api
+bun run env:pull dev     # writes .env.local from the dev profile (plaintext, gitignored)
+bun run dev              # Bun auto-loads .env.local
+
+bun run dev:dev-env      # or: run against dev without materializing plaintext
+bun run dev:staging-env  # staging data and integrations
+bun run dev:prod-env     # against PRODUCTION data — real DB, LIVE Stripe. Read-only work only.
+```
+
+`dev:prod-env` exists for debugging against prod state. It is the same code path
+prod runs, pointed at prod's database. Treat every write as a production write.
+
+## Change a value
+
+```bash
+cd apps/api
+bun run env:get prod STRIPE_SECRET_KEY          # read one value
+bun run env:set prod PT_SIGNUP_MODE invite      # encrypt a new value in
+git add .env.prod && git commit                 # the ciphertext is the change
+```
+
+The value reaches the box on the next deploy of that branch. Nothing else to do
+— no SSH, no hand-editing `/etc/platinum.env`.
+
+Adding a *new* key: set it in the profile, add it to `.env.example` with a
+one-line description, and use it in code. `env:set` on a key that isn't in
+`.env.example` is fine but leaves the surface undocumented.
+
+## How prod gets it
+
+`infra/deploy-bundle.sh` renders the profile onto the box before the blue-green
+swap, if — and only if — the matching `DOTENV_PRIVATE_KEY_*` is present in the
+deploy environment:
+
+```
+apps/api/.env.prod  ──decrypt──▶  /etc/platinum.env (0600)  ──▶ systemd EnvironmentFile
+```
+
+Guards, in order:
+
+1. **No silent removals.** The render refuses if a key exists on the box but not
+   in the profile. `PT_ENV_ALLOW_REMOVE=1` is the deliberate override.
+2. **Machine-managed keys survive.** `PT_SOURCE_VERSION` (stamped by the deploy)
+   and `PUBLIC_HOST_IP` (per node) are read off the box and re-appended.
+3. **A backup per render.** `/etc/platinum.env.bak.<timestamp>`.
+4. **Blue-green contains the blast.** A broken env only fails the *incoming*
+   color; the health gate aborts the swap and the old color keeps serving with
+   the env it already loaded.
+5. **Opt-in.** Without the key the deploy leaves `/etc/platinum.env` untouched,
+   which is exactly the behaviour that predates this system.
+
+Each GitHub Environment holds one `DOTENV_PRIVATE_KEY` secret.
+`deploy-cp.yml` maps `main → dev`, `staging → staging`, and `prod → prod`.
+The workflow never guesses an environment from a host alias.
+
+## Check a box for drift
+
+```bash
+bash infra/env.sh diff prod
+```
+
+It compares the profile against the live `/etc/platinum.env` and prints key
+names with `differs` / `on box only` / `profile only` — **never values**. A
+drift report that leaks the secret it reports on is worse than no report.
+
+Run it after any manual intervention on a CP. `in sync` means the box runs
+exactly what the repo says.
+
+## Rotate a keypair
+
+There is no `dotenvx rotate` in the pinned version — rotation is decrypt,
+drop the old key, re-encrypt. Using `prod` as the example:
+
+```bash
+cd apps/api
+bun run env:pull prod                                          # plaintext → .env.local
+grep -v '^DOTENV_PRIVATE_KEY_PROD=' .env.keys > /tmp/k && mv /tmp/k .env.keys
+# rewrite .env.prod from .env.local, WITHOUT the DOTENV_PUBLIC_KEY_PROD line —
+# dotenvx mints a fresh keypair for any file that has no public key
+bunx dotenvx encrypt --no-armor --no-native -f .env.prod       # new pair → .env.keys
+rm .env.local
+cd ../.. && bash infra/env.sh check && bash infra/env.sh diff prod   # must be: in sync
+bash infra/env.sh keys push prod                                    # new key → team vault
+```
+
+Then update the `DOTENV_PRIVATE_KEY_PROD` GitHub secret and commit the
+re-encrypted profile. Teammates pick the new key up from the vault
+automatically; anyone holding a local `.env.keys` runs `env.sh keys pull`.
+
+A new keypair only stops *future* decryption. The old ciphertext is still in git
+history and anyone who had the old key can still read it there. If a key was
+genuinely exposed, rotate the **values** too.
+
+## Not covered here
+
+- **Sandbox hosts.** Host agents get their config from the bootstrap-token
+  install flow, per node, not from these profiles.
+- **The web app.** `apps/web` has no secrets. Vercel sets public API and site
+  origins per branch. Add a separate encrypted profile if the web app gains secrets.
+
+## If a secret leaks
+
+It happened on 2026-07-25: `apps/api/.env.uitest` — 30 plaintext values — was
+committed in `3252751c` and deleted two commits later in the SAME PR. CI passed
+because `gitleaks dir .` scans the final working tree, which was clean. The blob
+is in main's history permanently.
+
+**Rotate first, always.** Deleting from history does not un-leak anything: the
+value was pushed, and anyone with repo access (or a cached view of that commit)
+could have taken it. Rewriting history is cleanup, not remediation.
+
+Order of operations:
+
+1. **Rotate every credential in the file**, at its source (Google console,
+   Stripe dashboard, Scaleway IAM, …). Not the ones that "look like test" —
+   all of them; test keys still read and write test data.
+2. **Remove it from the tree** and make sure it is gitignored.
+3. **Decide about history.** Rewriting means `git filter-repo --path <file>
+   --invert-paths` plus a force-push of every affected branch — disruptive with
+   collaborators mid-flight, and GitHub still serves the object by SHA until it
+   GCs, so ask GitHub Support to purge if the exposure warrants it. For a
+   private repo with rotated credentials, rotation alone is usually the right
+   call.
+
+### The three layers that now stop it
+
+| layer | what it catches | when |
+| --- | --- | --- |
+| `.gitignore` | every `.env*` is denied by default; the committable ones are allow-listed by name | before staging |
+| `.githooks/pre-commit` | a staged env file that isn't allow-listed, an allow-listed profile with plaintext values, and credential patterns anywhere in the staged diff | before commit |
+| `secret-scan` CI | the same, plus a scan of the **commit range**, so add-then-delete in one PR still fails | before merge |
+
+Enable the hook once per clone — git does not share `.git/hooks`, which is why
+"we have gitleaks" meant nothing on the laptop where this was committed:
+
+```bash
+bash infra/install-git-hooks.sh
+```
+
+`infra/env.sh check` also refuses any tracked `.env*` outside the allow-list,
+and it needs no key, so CI enforces it on every PR.

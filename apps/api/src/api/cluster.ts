@@ -365,11 +365,16 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Single curl + bash, token + control plane URL as args so the script
     // never has to ship an embedded secret. Region/zone go as positional
     // args (sudo strips env vars by default — see install.sh comment).
+    // The token appears twice by design: once in the Authorization header to
+    // AUTHORIZE the download (the script body embeds fleet S3 + vsock secrets,
+    // so it is not a public asset), and once as $1 for the script itself to
+    // register with. Header, not ?token=, so the secret stays out of proxy
+    // and access logs.
     const apiUrl = process.env.PT_PUBLIC_API_URL ?? `https://${c.req.header('host') ?? 'api.platinum.dev'}`;
     const rgnSuffix = body.region
       ? ` ${body.region} ${body.region}` // zone defaults to region name (e.g. waw-3 → waw-3 if no separate zone in scaleway's flat naming)
       : '';
-    const installCmd = `curl -fsSL ${apiUrl}/install.sh | sudo bash -s -- ${secret} ${apiUrl}${rgnSuffix}`;
+    const installCmd = `curl -fsSL -H 'Authorization: Bearer ${secret}' ${apiUrl}/install.sh | sudo bash -s -- ${secret} ${apiUrl}${rgnSuffix}`;
     return c.json({
       id, expires_at: expiresAt.toISOString(),
       label: body.label ?? null, region: body.region ?? null,

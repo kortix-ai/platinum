@@ -31,8 +31,32 @@ test('the migrate step does not swallow failures (set -e aborts the deploy)', ()
 });
 
 test('migrate resolves DATABASE_URL from the systemd env file (with a live-process fallback)', () => {
-  expect(DEPLOY.includes('/etc/platinum.env')).toBe(true);
-  expect(DEPLOY.includes('DATABASE_URL=')).toBe(true);
+  const envFileLookupAt = DEPLOY.indexOf("grep -m1 '^DATABASE_URL=' /etc/platinum.env");
+  const liveProcessLookupAt = DEPLOY.indexOf("grep -m1 '^DATABASE_URL='", envFileLookupAt + 1);
+  expect(envFileLookupAt, 'deploy must read the just-rendered release env').toBeGreaterThan(-1);
+  expect(liveProcessLookupAt, 'deploy must retain a live-process fallback for legacy boxes').toBeGreaterThan(-1);
+  expect(
+    envFileLookupAt < liveProcessLookupAt,
+    'the incoming release env must win over stale blue/green process credentials',
+  ).toBe(true);
   // Fail loud if it can't find a DB url rather than silently skipping migrations.
   expect(/cannot resolve DATABASE_URL/i.test(DEPLOY)).toBe(true);
+});
+
+test('operational migrations use the owner role for a loopback PostgreSQL database', () => {
+  expect(DEPLOY.includes('127.0.0.1|localhost|::1')).toBe(true);
+  expect(DEPLOY.includes('runuser -u postgres -- psql')).toBe(true);
+  expect(DEPLOY.includes('"\\${PT_PSQL[@]}" -v ON_ERROR_STOP=1')).toBe(true);
+});
+
+test('remote operational migrations install the PostgreSQL client when missing', () => {
+  const remoteCaseAt = DEPLOY.indexOf('installing PostgreSQL client for remote operational migrations');
+  const clientCheckAt = DEPLOY.lastIndexOf('command -v psql', remoteCaseAt);
+  const installAt = DEPLOY.indexOf('apt-get install -y -qq postgresql-client', remoteCaseAt);
+  const remotePsqlAt = DEPLOY.indexOf('PT_PSQL=(psql', remoteCaseAt);
+
+  expect(clientCheckAt, 'remote DB branch must probe for psql').toBeGreaterThan(-1);
+  expect(installAt, 'remote DB branch must reconcile the client package').toBeGreaterThan(-1);
+  expect(remotePsqlAt, 'remote DB branch must invoke psql after reconciliation').toBeGreaterThan(-1);
+  expect(clientCheckAt < installAt && installAt < remotePsqlAt).toBe(true);
 });

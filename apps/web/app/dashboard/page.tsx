@@ -12,7 +12,11 @@
 import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { SpawnSandboxModal } from '@/components/spawn-sandbox-modal';
+import { DatePicker } from '@/components/date-picker';
 import PtLogo from '@/components/pt-logo';
+import { PaneTabs } from '@/components/pane-tabs';
+import { useIsMobile } from '@/lib/use-is-mobile';
+import { browserWebSocketOrigin } from '@/lib/runtime-origin';
 import { OrganizationTab } from './OrganizationTab';
 import { AppsTab } from './AppsTab';   // EXPERIMENTAL apps — gated on me.features.appsEnabled (removable with the feature)
 import { Avatar } from './Avatar';
@@ -266,7 +270,7 @@ function Modal({ title, subtitle, onClose, children, footer, wide = false }) {
           h('div', { className: 'text-zinc-100 text-[15px]' }, title),
           subtitle && h('div', { className: 'text-zinc-500 text-[12px] mt-0.5' }, subtitle),
         ),
-        h('button', { onClick: onClose, className: 'btn-ghost text-[18px]', 'aria-label': 'close' }, '×'),
+        h('button', { onClick: onClose, className: 'drawer-x', 'aria-label': 'close' }, '×'),
       ),
       h('div', { className: 'modal-body' }, children),
       footer && h('div', { className: 'modal-foot' }, footer),
@@ -310,7 +314,7 @@ function Drawer({ title, subtitle, onClose, children, footer, width, flush }) {
           h('div', { className: 'text-zinc-100 text-[16px] font-medium' }, title),
           subtitle && h('div', { className: 'text-zinc-500 text-[12px] mt-0.5' }, subtitle),
         ),
-        h('button', { onClick: close, className: 'btn-ghost text-[18px]', 'aria-label': 'close' }, '×'),
+        h('button', { onClick: close, className: 'drawer-x', 'aria-label': 'close' }, '×'),
       ),
       h('div', { className: flush ? 'drawer-body-flush' : 'drawer-body' }, children),
       footer && h('div', { className: 'drawer-foot' }, footer),
@@ -1416,6 +1420,16 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
   // users (even admin ones) don't need to think about which host their sandbox
   // lands on; that's the scheduler's job.
   // Each item is [hashKey, label, iconKey] — iconKey resolves against `Ico`.
+  // Same predicate the AuditLog panel and the server's audit gate use.
+  const canViewAudit = me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin';
+  // Org-creation allowance, straight from GET /v1/auth/me (`orgLimit`), which
+  // computes it with the same helper POST /v1/auth/orgs enforces with. Never
+  // recount `me.orgs` here: that list is every org the user BELONGS to, while
+  // the cap counts only the ones they OWN, so a member of several teams would be
+  // wrongly locked out. Absent field (older CP) → no cap, never block the button.
+  const orgCap = me?.orgLimit?.cap ?? null;
+  const orgOwned = me?.orgLimit?.owned ?? 0;
+  const orgCapReached = !!me?.orgLimit && !me.orgLimit.exempt && orgCap != null && orgOwned >= orgCap;
   const groups = [
     ['Compute', [
       ['sandboxes', 'Sandboxes', 'box'],
@@ -1435,7 +1449,11 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
     ]],
     ['Team', [
       ['organization', 'Organization', 'building'],
-      ['audit',        'Audit log',    'scroll'],
+      // Audit log is owner/admin only on the server (GET /v1/audit 403s a
+      // member). Listing it for everyone made it a dead nav item: a member
+      // clicked into a page whose entire content was a refusal notice. Hide the
+      // entry instead — the notice still exists for anyone who deep-links.
+      ...(canViewAudit ? [['audit', 'Audit log', 'scroll']] : []),
     ]],
     ['Billing', [
       ['billing', 'Billing', 'card'],
@@ -1499,13 +1517,20 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
         ),
       ),
       // Org switcher — popover, no page reload. Click-outside / Escape close.
-      activeOrg && h('div', { className: 'relative', ref: orgMenuRef },
+      // Gated on the SESSION, not on activeOrg resolving inside orgs[]: the
+      // active org can legitimately be missing from that list (it was deleted
+      // out from under you by another owner — the list drops archived orgs, the
+      // session still points at one). Hiding the switcher there would take the
+      // only way out — switching org, and "+ Create organization" — with it.
+      me?.user && h('div', { className: 'relative', ref: orgMenuRef },
         h('button', {
           onClick: () => setOrgMenuOpen(v => !v),
           className: 'w-full text-left frame frame-hover px-2 py-1.5 flex items-center justify-between text-[12px]',
         },
           h('span', { className: 'truncate' },
-            h('span', { className: 'text-zinc-200' }, activeOrg.name),
+            activeOrg
+              ? h('span', { className: 'text-zinc-200' }, activeOrg.name)
+              : h('span', { className: 'text-zinc-500' }, 'No organization'),
           ),
           h('span', { className: 'text-zinc-500 ml-2' }, orgMenuOpen ? '▾' : '▸'),
         ),
@@ -1529,14 +1554,36 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
           // page has no create/join; joining is via a shared invite link).
           // Opens the standard Modal — never an inline input crammed into the
           // popover (user-rejected).
+          // At the ceiling the button is disabled rather than hidden: a control
+          // that vanishes reads as a missing feature, while a disabled one that
+          // says why reads as a limit — and the limit is the thing we want
+          // understood. `title` carries the reason on hover; aria-disabled keeps
+          // it reachable by screen readers, which a bare `disabled` would mute.
           h('div', { className: 'border-t border-zinc-900 mt-1 pt-1' },
             h('button', {
-              onClick: (e) => { e.stopPropagation(); setOrgMenuOpen(false); setCreatingOrg(true); },
-              className: 'w-full text-left px-3 py-1.5 flex items-center gap-2 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100',
+              onClick: (e) => {
+                e.stopPropagation();
+                if (orgCapReached) return;
+                setOrgMenuOpen(false); setCreatingOrg(true);
+              },
+              disabled: orgCapReached,
+              'aria-disabled': orgCapReached || undefined,
+              title: orgCapReached
+                ? `Organization limit reached (${orgCap}). Delete one to create another.`
+                : undefined,
+              className: 'w-full text-left px-3 py-1.5 flex items-center gap-2 '
+                + (orgCapReached
+                  ? 'text-zinc-600 cursor-not-allowed'
+                  : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100'),
             },
               h('span', { className: 'w-3 text-center text-[14px] leading-none' }, '+'),
               h('span', null, 'Create organization'),
+              orgCapReached && h('span', { className: 'ml-auto text-[10px] tabular-nums text-zinc-700' }, `${orgOwned}/${orgCap}`),
             ),
+            // The tooltip alone is not enough: it needs a hover, which is a
+            // no-op on touch. State the limit inline too, once, in one line.
+            orgCapReached && h('div', { className: 'px-3 pb-1 pt-0.5 text-[10.5px] text-zinc-600 leading-snug' },
+              `Limit of ${orgCap} reached. Delete one to create another.`),
           ),
         ),
         // modal lives OUTSIDE the orgMenuOpen conditional — closing the
@@ -2196,7 +2243,12 @@ function ResizeRow({ api, s, running }) {
 }
 
 function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onRename, onDelete, act }) {
-  const [tab, setTab] = useState('terminal');   // right-pane view: 'terminal' | 'files'
+  // Right-pane view. On mobile the panel is ONE column and the details column
+  // joins the same tab set as 'overview' — so `null` means "whatever this
+  // viewport's default is", resolved below without a layout-flashing effect.
+  const [tabState, setTab] = useState(null);
+  const mobile = useIsMobile();
+  const tab = tabState ?? (mobile ? 'overview' : 'terminal');
   const running = s.state === 'running';
   const stopped = s.state === 'stopped';
   const res = s.metadata && s.metadata.res;
@@ -2217,13 +2269,22 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
     title ? h('div', { className: 'text-[10px] uppercase tracking-wider text-zinc-600 mb-1.5' }, title) : null, body);
   const chip = (text) => h('span', { className: 'inline-flex items-center border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-[12px] text-zinc-300 tabular-nums' }, text);
 
-  // Left column — everything about the sandbox (scrolls independently).
-  const details = h('div', { className: 'w-full md:w-[380px] md:shrink-0 overflow-y-auto md:border-r border-zinc-900 p-5' },
+  // Left column — everything about the sandbox (scrolls independently). On
+  // mobile it isn't a column at all: it's the 'overview' tab of the one pane.
+  const details = h('div', {
+    className: mobile
+      ? 'flex-1 min-h-0 overflow-y-auto p-5'
+      : 'w-full md:w-[380px] md:shrink-0 overflow-y-auto md:border-r border-zinc-900 p-5',
+  },
     // Identity
     h('div', { className: 'min-w-0' },
       h('div', { className: 'text-zinc-100 text-[15px] font-medium truncate' }, s.name || s.id),
       h('div', { className: 'flex items-center text-zinc-600 text-[11px] font-mono mt-0.5' },
         h('span', { className: 'truncate' }, s.id), copyBtn(s.id)),
+      // Experimental multi-session workspace: terminals (tmux-persistent) + port previews.
+      h('a', { href: '/tabs?id=' + s.id, target: '_blank', rel: 'noopener',
+        className: 'inline-flex items-center gap-1 mt-2 text-[11px] text-zinc-400 hover:text-zinc-100',
+        title: 'Open a multi-terminal + preview workspace (experimental)' }, 'Open in Tabs ↗'),
     ),
     // Status as a dot + label (info, not a button) with the single Start/Stop
     // action pushed to the right — so the status no longer looks like a button
@@ -2242,12 +2303,23 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
       kv('Template', s.templateName || s.template_name || s.template || '—', { copy: s.templateName || s.template_name || s.template }),
       kv('IP', s.internalIp || '—', { mono: true, copy: s.internalIp }),
       ports.length ? kv('Ports', ports.map(p => (p.port ?? p)).join(', ')) : null,
-      kv('Egress', (() => {
+      kv('Network', (() => {
+        // metadata.network is the current shape; metadata.egress is the
+        // pre-existing one and still present on older rows.
+        const n = s.metadata?.network;
+        if (n) {
+          const denyAll = (n.deny || []).includes('0.0.0.0/0');
+          const named = (n.allow || []).length + (n.domains || []).length;
+          if (denyAll && !named) return 'no egress';
+          if (denyAll) return `allow-list (${named})`;
+          if ((n.deny || []).length) return `block-list (${n.deny.length})`;
+          return (n.rules || []).length ? `open · ${n.rules.length} header rule${n.rules.length === 1 ? '' : 's'}` : 'open';
+        }
         const eg = s.metadata?.egress;
         if (!eg) return 'open';
-        const n = (eg.cidrs || []).length;
-        if (eg.mode === 'deny') return n ? `allow-list (${n})` : 'blocked';
-        return (eg.cidrs || []).includes('0.0.0.0/0') ? 'blocked' : (n ? `block-list (${n})` : 'open');
+        const c = (eg.cidrs || []).length;
+        if (eg.mode === 'deny') return c ? `allow-list (${c})` : 'no egress';
+        return (eg.cidrs || []).includes('0.0.0.0/0') ? 'no egress' : (c ? `block-list (${c})` : 'open');
       })()),
       s.forkedFromId ? kv('Forked from', s.forkedFromId, { mono: true, copy: s.forkedFromId }) : null,
     )),
@@ -2280,11 +2352,15 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
   // Minified uppercase tabs, active gets a hairline underline. Terminal/Files/
   // Ports/Snapshots need a running box; Settings always renders (Rename/Delete
   // work on a stopped box). key on tab+id so panes remount.
+  // Mobile prepends Overview: the strip is then the ONLY way to reach the
+  // terminal and friends, which used to be `hidden md:flex` — i.e. simply
+  // absent on a phone, leaving the panel a read-only fact sheet.
   const TABS = [
+    mobile ? { id: 'overview', label: 'Overview' } : null,
     { id: 'terminal', label: 'Terminal' }, { id: 'files', label: 'Files' },
     { id: 'ports', label: 'Network' }, { id: 'snapshots', label: 'Snapshots' },
     { id: 'settings', label: 'Settings' },
-  ];
+  ].filter(Boolean);
   const notRunning = h('div', { className: 'flex-1 flex flex-col items-center justify-center text-center gap-1.5 px-6' },
     h('div', { className: 'w-11 h-11 border border-zinc-800 flex items-center justify-center mb-1 text-zinc-600' },
       h('svg', { width: 17, height: 17, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' },
@@ -2316,31 +2392,29 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
   );
   // bg-zinc-950 (not a raw hex) so it flips to near-white under .pt-light; the
   // terminal surface itself stays dark (TerminalPane keeps its own dark bg).
-  const terminal = h('div', { className: 'hidden md:flex flex-1 min-w-0 flex-col bg-zinc-950' },
-    h('div', { className: 'h-9 flex items-stretch border-b border-zinc-900 shrink-0 px-1' },
-      TABS.map(t => h('button', {
-        key: t.id, onClick: () => setTab(t.id),
-        className: 'px-3 flex items-center text-[10.5px] uppercase tracking-[0.16em] transition-colors ' +
-          (tab === t.id ? 'text-zinc-100' : 'text-zinc-500 hover:text-zinc-300'),
-        // currentColor underline → follows the (theme-adapted) active text colour.
-        style: tab === t.id ? { boxShadow: 'inset 0 -1px 0 currentColor' } : undefined,
-      }, t.label)),
-    ),
-    tab === 'settings'
-      ? settingsPanel
-      : !running
-        ? notRunning
-        : tab === 'files'
-          ? h('div', { className: 'flex-1 min-h-0', key: 'files-' + s.id }, h(ShareFilesModal, { api, sandbox: s, embedded: true }))
-          : tab === 'ports'
-            ? h('div', { className: 'flex-1 min-h-0', key: 'ports-' + s.id }, h(PortsModal, { api, sandbox: s, embedded: true, onChange: () => {} }))
-            : tab === 'snapshots'
-              ? h('div', { className: 'flex-1 min-h-0', key: 'snaps-' + s.id }, h(SnapshotsModal, { api, sandbox: s, embedded: true }))
-              : h(TerminalPane, { sandbox: s, bare: true, key: 'term-' + s.id }),
+  const workspace = h('div', {
+    className: (mobile ? 'flex ' : 'hidden md:flex bg-zinc-950 ') + 'flex-1 min-h-0 min-w-0 flex-col',
+  },
+    h(PaneTabs, { tabs: TABS, active: tab, onSelect: setTab }),
+    tab === 'overview'
+      ? details
+      : tab === 'settings'
+        ? settingsPanel
+        : !running
+          ? notRunning
+          : tab === 'files'
+            ? h('div', { className: 'flex-1 min-h-0', key: 'files-' + s.id }, h(ShareFilesModal, { api, sandbox: s, embedded: true }))
+            : tab === 'ports'
+              ? h('div', { className: 'flex-1 min-h-0', key: 'ports-' + s.id }, h(PortsModal, { api, sandbox: s, embedded: true, onChange: () => {} }))
+              : tab === 'snapshots'
+                ? h('div', { className: 'flex-1 min-h-0', key: 'snaps-' + s.id }, h(SnapshotsModal, { api, sandbox: s, embedded: true }))
+                : h(TerminalPane, { sandbox: s, bare: true, key: 'term-' + s.id }),
   );
 
+  // Desktop = details column + workspace side by side. Mobile = workspace only,
+  // with the details column living inside it as the Overview tab.
   return h(Drawer, { title: 'Sandbox details', onClose, width: 'min(1180px, 94vw)', flush: true },
-    details, terminal);
+    mobile ? workspace : h(React.Fragment, null, details, workspace));
 }
 
 // Snapshots modal — list snapshots for a sandbox + take new + delete + restore.
@@ -2680,89 +2754,306 @@ function SnapshotsModal({ api, sandbox, onClose, embedded }) {
   return h(Drawer, { title: `Snapshots · ${sandbox.id}`, onClose, width: '680px' }, body);
 }
 
-// ── egress policy editor ──────────────────────────────────────────
-// POST /:id/egress-policy. The mode names the LIST's role, not the default
-// verdict: allow = default-open with a blocklist, deny = default-closed with
-// an allowlist. Kill-all = deny + empty list; "open" = allow + empty list.
-// Reads current policy back from sandbox metadata.egress.
-function EgressSection({ api, sandboxId, current, onApplied }) {
-  const cur = current || null;
-  const [mode, setMode]   = useState(cur?.mode || 'allow');
-  const [cidrs, setCidrs] = useState((cur?.cidrs || []).join('\n'));
-  const [busy, setBusy]   = useState(false);
-  const [err, setErr]     = useState('');
-  const [ok, setOk]       = useState(false);
+// ── network policy ────────────────────────────────────────────────
+// POST /:id/network (replace semantics) + GET /:id/network.
+//
+// The model is small but its semantics are the kind people get wrong, so the
+// panel is built around making the CURRENT EFFECT legible rather than around
+// the fields:
+//   - one plain-English sentence, recomputed as you type, says what the policy
+//     will actually do;
+//   - entries are validated inline against the same rules the API enforces, so
+//     "domains can't go in the block list" is answered before you hit Apply;
+//   - a domain allow-list is meaningless unless everything else is blocked, and
+//     the API rejects that combination — so the panel offers the fix inline
+//     instead of letting you discover it as a 400.
 
-  const apply = async (m, list) => {
-    setBusy(true); setErr(''); setOk(false);
+// Mirror of the server validators (apps/api/src/api/network.ts). Kept in sync
+// deliberately: the API is authoritative, this exists so the common mistakes
+// are caught before a round-trip.
+const OCTET_RE = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
+const LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+function classifyEntry(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return { kind: 'bad', error: 'empty' };
+  // Digits and dots only means it is being offered as an address — validate it
+  // as one so a typo like "1.1.1" fails here rather than silently never
+  // matching anything.
+  if (/^[0-9./]+$/.test(s)) {
+    const [ip, pfxRaw] = s.split('/');
+    const o = ip.split('.');
+    if (o.length !== 4 || !o.every(x => OCTET_RE.test(x))) return { kind: 'bad', error: 'not a valid IPv4 address' };
+    const pfx = pfxRaw === undefined ? 32 : Number(pfxRaw);
+    if (!Number.isInteger(pfx) || pfx < 0 || pfx > 32) return { kind: 'bad', error: 'prefix must be 0–32' };
+    const n = ((+o[0] << 24) >>> 0) + (+o[1] << 16) + (+o[2] << 8) + +o[3];
+    const hostMask = pfx === 32 ? 0 : (0xffffffff >>> pfx);
+    if ((n & hostMask) !== 0) return { kind: 'bad', error: 'has host bits set — use the network address' };
+    if (+o[0] === 10 && +o[1] === 42 && pfx >= 16) return { kind: 'bad', error: 'that is the sandbox subnet — neighbours are always isolated' };
+    return { kind: 'cidr', value: `${o.join('.')}/${pfx}` };
+  }
+  let d = s.replace(/\.$/, '');
+  const wild = d.startsWith('*.');
+  if (wild) d = d.slice(2);
+  if (!d) return { kind: 'bad', error: 'empty domain' };
+  if (d.length > 253) return { kind: 'bad', error: 'too long' };
+  if (/[^a-z0-9.-]/.test(d)) return { kind: 'bad', error: 'letters, digits, - and . only (use punycode for IDN)' };
+  if (!d.split('.').every(l => LABEL_RE.test(l))) return { kind: 'bad', error: 'not a valid hostname' };
+  return { kind: 'domain', value: (wild ? '*.' : '') + d };
+}
+
+const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const FORBIDDEN_HEADERS = new Set(['host', 'content-length', 'transfer-encoding', 'connection',
+  'upgrade', 'keep-alive', 'te', 'trailer', 'expect', 'proxy-authenticate', 'proxy-authorization', 'proxy-connection']);
+
+function headerError(name, value) {
+  if (!name && !value) return null;
+  if (!name || !HEADER_NAME_RE.test(name)) return 'invalid header name';
+  if (FORBIDDEN_HEADERS.has(name.toLowerCase())) return `${name} controls message framing and can't be set`;
+  if (/[\r\n]/.test(value)) return 'value can\'t contain a line break';
+  if (value.length > 1024) return 'value too long';
+  return null;
+}
+
+// Entry chips with inline validation. Beats a textarea here: each value is a
+// discrete thing that is individually valid or not, and the error belongs next
+// to the value that caused it.
+function EntryChips({ items, onChange, placeholder, allow, disabled }) {
+  const [draft, setDraft] = useState('');
+  const commit = (raw) => {
+    const parts = String(raw).split(/[\s,]+/).map(x => x.trim()).filter(Boolean);
+    if (!parts.length) return;
+    onChange([...items, ...parts.filter(p => !items.includes(p))]);
+    setDraft('');
+  };
+  return h('div', { className: 'frame bg-black/20 px-2 py-2 flex flex-wrap gap-1.5 items-center min-h-[var(--ctl-h)]' },
+    items.map((it, i) => {
+      const c = classifyEntry(it);
+      const rejected = c.kind === 'bad' ? c.error
+        : (allow === 'cidr' && c.kind === 'domain') ? 'the block list takes addresses only — put hostnames in Reachable'
+        : null;
+      return h('span', {
+        key: it + i, title: rejected || undefined,
+        className: 'inline-flex items-center gap-1.5 border px-2 py-0.5 text-[12px] font-mono ' +
+          (rejected ? 'border-red-900/70 bg-red-950/30 text-red-300' : 'border-zinc-800 bg-zinc-950 text-zinc-300'),
+      },
+        it,
+        !disabled && h('button', {
+          type: 'button', 'aria-label': `remove ${it}`,
+          className: 'text-zinc-600 hover:text-zinc-200 leading-none',
+          onClick: () => onChange(items.filter((_, j) => j !== i)),
+        }, '×'),
+      );
+    }),
+    !disabled && h('input', {
+      value: draft, placeholder: items.length ? '' : placeholder, spellCheck: false,
+      onChange: e => setDraft(e.target.value),
+      onKeyDown: e => {
+        if (e.key === 'Enter' || e.key === ',' || e.key === ' ') { e.preventDefault(); commit(draft); }
+        else if (e.key === 'Backspace' && !draft && items.length) onChange(items.slice(0, -1));
+      },
+      onBlur: () => commit(draft),
+      className: 'flex-1 min-w-[10rem] bg-transparent outline-none text-[12px] font-mono text-zinc-200 placeholder:text-zinc-600',
+    }),
+  );
+}
+
+function NetworkSection({ api, sandboxId, onApplied }) {
+  const [loaded, setLoaded]   = useState(null);   // policy as the server has it
+  const [allow, setAllow]     = useState([]);
+  const [deny, setDeny]       = useState([]);
+  const [rules, setRules]     = useState([]);     // [{host, name, value}]
+  const [busy, setBusy]       = useState(false);
+  const [err, setErr]         = useState('');
+  const [warn, setWarn]       = useState('');
+  const [ok, setOk]           = useState(false);
+
+  const hydrate = (v) => {
+    setAllow(v.allow_out || []);
+    setDeny(v.deny_out || []);
+    const rs = [];
+    for (const [host, list] of Object.entries(v.rules || {}))
+      for (const [name, value] of Object.entries(list?.[0]?.transform?.headers || {})) rs.push({ host, name, value });
+    setRules(rs);
+    setLoaded(v);
+  };
+  useEffect(() => {
+    let alive = true;
+    api.get(`/v1/sandboxes/${sandboxId}/network`)
+      .then(v => { if (alive) hydrate(v); })
+      .catch(e => { if (alive) setErr(String(e?.message || e)); });
+    return () => { alive = false; };
+  }, [sandboxId]);
+
+  const ALL = '0.0.0.0/0';
+  const denyAll   = deny.includes(ALL);
+  const domains   = allow.filter(a => classifyEntry(a).kind === 'domain');
+  const addresses = allow.filter(a => classifyEntry(a).kind === 'cidr');
+  const liveRules = rules.filter(r => r.host && r.name && r.value);
+
+  // The whole point of the panel: what this policy DOES, in one sentence.
+  const effect = (() => {
+    if (denyAll && !allow.length) return 'No outbound traffic. The sandbox cannot reach anything.';
+    // Name the destinations rather than counting them — "2 hostnames" tells you
+    // nothing you can act on, and at these list sizes the names always fit.
+    const list = (xs) => xs.length <= 3
+      ? xs.slice(0, -1).join(', ') + (xs.length > 1 ? ' and ' : '') + xs[xs.length - 1]
+      : `${xs.slice(0, 2).join(', ')} and ${xs.length - 2} more`;
+    if (denyAll) return `Only ${list([...domains, ...addresses])} reachable. Everything else is blocked.`;
+    if (deny.length) return `Everything reachable except ${list(deny)}.`;
+    return 'Full outbound internet access.';
+  })();
+
+  const problems = [];
+  for (const a of allow) { const c = classifyEntry(a); if (c.kind === 'bad') problems.push(`${a}: ${c.error}`); }
+  for (const d of deny) {
+    const c = classifyEntry(d);
+    if (c.kind === 'bad') problems.push(`${d}: ${c.error}`);
+    else if (c.kind === 'domain') problems.push(`${d}: the block list takes addresses only`);
+  }
+  for (const r of rules) { const e = headerError(r.name, r.value); if (e) problems.push(e); if ((r.name || r.value) && !r.host) problems.push('a header rule needs a host'); }
+  // The one non-obvious rule in the whole model, surfaced with its fix attached.
+  const needsDenyAll = domains.length > 0 && !denyAll;
+
+  const dirty = loaded && (
+    JSON.stringify([...allow].sort()) !== JSON.stringify([...(loaded.allow_out || [])].sort()) ||
+    JSON.stringify([...deny].sort())  !== JSON.stringify([...(loaded.deny_out || [])].sort()) ||
+    JSON.stringify(liveRules) !== JSON.stringify((() => {
+      const rs = [];
+      for (const [host, list] of Object.entries(loaded.rules || {}))
+        for (const [name, value] of Object.entries(list?.[0]?.transform?.headers || {})) rs.push({ host, name, value });
+      return rs;
+    })())
+  );
+
+  const apply = async (over) => {
+    setBusy(true); setErr(''); setWarn(''); setOk(false);
+    const a = over?.allow ?? allow, d = over?.deny ?? deny, rl = over?.rules ?? liveRules;
+    const byHost = {};
+    for (const r of rl) (byHost[r.host] = byHost[r.host] || {})[r.name] = r.value;
+    const body = {
+      allow_out: a, deny_out: d,
+      rules: Object.fromEntries(Object.entries(byHost).map(([hst, hdrs]) => [hst, [{ transform: { headers: hdrs } }]])),
+    };
     try {
-      await api.post(`/v1/sandboxes/${sandboxId}/egress-policy`, { mode: m, cidrs: list });
-      setMode(m); setCidrs(list.join('\n'));
+      const res = await api.post(`/v1/sandboxes/${sandboxId}/network`, body);
+      hydrate(res);
+      if (res.warning) setWarn(res.warning);
       setOk(true); setTimeout(() => setOk(false), 1800);
       onApplied?.();
     } catch (e) { setErr(String(e?.message || e)); }
     finally { setBusy(false); }
   };
-  const parse = () => cidrs.split(/[\s,]+/).map(x => x.trim()).filter(Boolean);
 
-  const blockedAll = cur && ((cur.mode === 'deny' && (cur.cidrs || []).length === 0) ||
-    (cur.mode === 'allow' && (cur.cidrs || []).includes('0.0.0.0/0')));
-  const summary = !cur
-    ? 'open — no policy applied'
-    : blockedAll ? 'ALL egress blocked'
-    : cur.mode === 'deny'
-      ? `default-deny · ${cur.cidrs.length} CIDR${cur.cidrs.length === 1 ? '' : 's'} allowed`
-      : (cur.cidrs.length === 0 ? 'open — empty blocklist'
-        : `default-allow · ${cur.cidrs.length} CIDR${cur.cidrs.length === 1 ? '' : 's'} blocked`);
+  const statusTone = !loaded ? 'text-zinc-600'
+    : (denyAll && !allow.length) ? 'text-red-400'
+    : (denyAll || deny.length) ? 'text-amber-300' : 'text-zinc-500';
+  const statusText = !loaded ? 'loading…'
+    : (denyAll && !allow.length) ? 'no egress'
+    : denyAll ? `allow-list · ${allow.length}`
+    : deny.length ? `block-list · ${deny.length}` : 'open';
 
-  // one context line — only the sentence for the active mode, not both
-  const modeHint = mode === 'allow'
-    ? 'Drops the listed CIDRs, allows everything else.'
-    : 'Allows only the listed CIDRs, drops everything else.';
+  const rowLabel = (t, hint) => h('div', { className: 'flex items-baseline gap-2 mb-1.5' },
+    h('div', { className: 'label' }, t),
+    hint && h('div', { className: 'text-[11px] text-zinc-600' }, hint),
+  );
+
+  const quick = (label, tone, onClick) => h('button', {
+    type: 'button', disabled: busy, onClick,
+    className: 'frame frame-hover px-2 py-1 text-[11px] text-zinc-500 ' + tone,
+  }, label);
 
   return h('div', { className: 'frame bg-zinc-950/30 p-4 mt-4' },
-    h('div', { className: 'flex items-center justify-between gap-3 mb-3' },
-      h('div', { className: 'label' }, 'egress policy'),
-      h('span', { className: 'text-[11px] ' + (blockedAll ? 'text-red-400' : (cur ? 'text-zinc-300' : 'text-zinc-500')) }, summary),
-    ),
-    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }, err),
-    h('div', { className: 'flex items-center gap-2.5' },
-      h(Segmented, {
-        options: [
-          { key: 'allow', label: 'Block listed' },
-          { key: 'deny',  label: 'Allow listed only' },
-        ],
-        value: mode, onChange: setMode, ariaLabel: 'egress mode', tall: true,
-      }),
+    h('div', { className: 'flex items-center gap-2 mb-2.5' },
+      h('div', { className: 'label' }, 'network'),
+      h('span', { className: 'text-[11px] ' + statusTone }, statusText),
+      // Quick actions rather than a two-state toggle: an allow-list is neither
+      // "internet on" nor "internet off", and a control that has to lie about
+      // the current state is worse than no control.
       h('div', { className: 'ml-auto flex gap-1.5' },
-        h('button', {
-          type: 'button', disabled: busy,
-          className: 'frame frame-hover px-2.5 py-1.5 text-[11px] text-zinc-400 hover:text-red-300',
-          onClick: async () => {
-            if (await confirm({ title: 'Block ALL egress?', body: 'The sandbox loses every outbound route until you change the policy.', confirmLabel: 'Block all', danger: true }))
-              apply('deny', []);
-          },
-        }, 'block all'),
-        h('button', {
-          type: 'button', disabled: busy,
-          className: 'frame frame-hover px-2.5 py-1.5 text-[11px] text-zinc-400 hover:text-zinc-100',
-          onClick: () => apply('allow', []),
-        }, 'open'),
+        quick('block all', 'hover:text-red-300', async () => {
+          if (await confirm({ title: 'Block all outbound traffic?', body: 'The sandbox loses every route out until you change this.', confirmLabel: 'Block all', danger: true })) {
+            setAllow([]); setDeny([ALL]); setRules([]);
+            apply({ allow: [], deny: [ALL], rules: [] });
+          }
+        }),
+        quick('allow all', 'hover:text-zinc-100', () => { setAllow([]); setDeny([]); apply({ allow: [], deny: [] }); }),
       ),
     ),
-    // the active-mode explanation, quiet, right under the toggle it describes
-    h('div', { className: 'text-[11px] text-zinc-600 mt-2' }, modeHint),
-    h('textarea', {
-      value: cidrs, onChange: e => setCidrs(e.target.value), rows: 3, spellCheck: false,
-      placeholder: '169.254.169.254/32\n10.0.0.0/8',
-      className: 'input w-full mt-2.5 font-mono text-[12px] leading-relaxed', style: { height: 'auto' },
-    }),
-    h('div', { className: 'flex items-center gap-3 mt-2.5' },
+    // The effect sentence gets its own full-width line. It is the most useful
+    // text in the panel — truncating it to share a row was exactly backwards.
+    h('div', { className: 'text-[12px] text-zinc-300 mb-4 leading-relaxed' }, effect),
+    err  && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }, err),
+    warn && h('div', { className: 'frame border-amber-900/60 bg-amber-950/20 text-amber-300 text-[12px] px-3 py-2 mb-3' }, warn),
+
+    rowLabel('Reachable', 'addresses, hostnames or *.wildcards'),
+    h(EntryChips, { items: allow, onChange: setAllow, disabled: busy, placeholder: 'api.example.com, *.github.com, 8.8.8.8' }),
+    needsDenyAll && h('div', { className: 'flex items-center gap-2 mt-1.5 text-[11px] text-amber-300/90' },
+      h('span', null, 'Hostname rules only apply once everything else is blocked.'),
       h('button', {
-        type: 'button', onClick: () => apply(mode, parse()), disabled: busy,
+        type: 'button', className: 'underline underline-offset-2 hover:text-amber-200',
+        onClick: () => setDeny([...deny.filter(x => x !== ALL), ALL]),
+      }, 'block everything else'),
+    ),
+
+    h('div', { className: 'mt-3' },
+      rowLabel('Blocked', 'addresses only'),
+      h(EntryChips, { items: deny, onChange: setDeny, disabled: busy, allow: 'cidr', placeholder: '169.254.169.254/32, 10.0.0.0/8' }),
+    ),
+
+    h('div', { className: 'mt-3' },
+      rowLabel('Request headers', 'injected on outbound calls to a host'),
+      rules.length > 0 && h('div', { className: 'grid gap-1.5 mb-1.5', style: { gridTemplateColumns: 'minmax(0,1.2fr) minmax(0,1fr) minmax(0,1.4fr) auto' } },
+        ...rules.flatMap((r, i) => [
+          h('input', {
+            key: `h${i}`, value: r.host, placeholder: 'api.example.com', spellCheck: false,
+            className: 'input font-mono text-[12px]',
+            onChange: e => setRules(rules.map((x, j) => j === i ? { ...x, host: e.target.value.trim() } : x)),
+          }),
+          h('input', {
+            key: `n${i}`, value: r.name, placeholder: 'X-Header', spellCheck: false,
+            className: 'input font-mono text-[12px]',
+            onChange: e => setRules(rules.map((x, j) => j === i ? { ...x, name: e.target.value.trim() } : x)),
+          }),
+          h('input', {
+            key: `v${i}`, value: r.value, placeholder: 'value', spellCheck: false,
+            className: 'input font-mono text-[12px]',
+            onChange: e => setRules(rules.map((x, j) => j === i ? { ...x, value: e.target.value } : x)),
+          }),
+          h('button', {
+            key: `x${i}`, type: 'button', 'aria-label': 'remove rule',
+            className: 'frame frame-hover px-2 text-[12px] text-zinc-500 hover:text-red-300',
+            onClick: () => setRules(rules.filter((_, j) => j !== i)),
+          }, '×'),
+        ]),
+      ),
+      h('button', {
+        type: 'button', className: 'frame frame-hover px-2.5 py-1.5 text-[11px] text-zinc-400 hover:text-zinc-100',
+        onClick: () => setRules([...rules, { host: '', name: '', value: '' }]),
+      }, '+ add header'),
+      // Honest about what a header on an HTTPS host costs: the platform has to
+      // terminate TLS for that host to write into the request.
+      liveRules.length > 0 && h('div', { className: 'text-[11px] text-zinc-600 mt-2 leading-relaxed' },
+        'To add headers over HTTPS, Platinum terminates TLS for ',
+        h('span', { className: 'text-zinc-400' }, [...new Set(liveRules.map(r => r.host))].join(', ')),
+        ' using a certificate authority generated for this sandbox alone. Every other host is passed through untouched.'),
+    ),
+
+    problems.length > 0 && h('div', { className: 'frame border-red-900/50 bg-red-950/15 text-red-300/90 text-[11px] px-3 py-2 mt-3 space-y-0.5' },
+      problems.slice(0, 4).map((p, i) => h('div', { key: i }, p)),
+    ),
+
+    h('div', { className: 'flex items-center gap-2 mt-3' },
+      h('button', {
+        type: 'button', onClick: () => apply(), disabled: busy || !!problems.length || !dirty,
         className: 'btn-primary whitespace-nowrap',
       }, busy ? 'applying…' : (ok ? 'applied ✓' : 'Apply')),
-      h('div', { className: 'text-[11px] text-zinc-600' }, 'IPv4 CIDRs · one per line or comma-separated'),
+      dirty && h('button', {
+        type: 'button', onClick: () => hydrate(loaded), disabled: busy,
+        className: 'frame frame-hover px-2.5 py-1.5 text-[11px] text-zinc-400 hover:text-zinc-100',
+      }, 'Revert'),
+      dirty && h('span', { className: 'text-[11px] text-amber-300/80' }, 'unsaved'),
+      h('div', { className: 'ml-auto text-[11px] text-zinc-600' }, 'applies immediately · no restart'),
     ),
   );
 }
@@ -2922,7 +3213,7 @@ function PortsModal({ api, sandbox, onClose, onChange, embedded }) {
     ),
 
     // ─ per-sandbox outbound network policy ─
-    h(EgressSection, { api, sandboxId: sandbox.id, current: sbx.metadata?.egress, onApplied: refresh }),
+    h(NetworkSection, { api, sandboxId: sandbox.id, onApplied: refresh }),
   );
   if (embedded) return h('div', { className: 'flex flex-col h-full min-h-0 p-4 overflow-y-auto' }, body);
   return h(Drawer, {
@@ -3016,9 +3307,7 @@ function TerminalPane({ sandbox, bare }) {
         // WS). The pt session cookie is scoped to .platinum.dev, so it is
         // same-site with api.platinum.dev and still auto-attached on the upgrade
         // for cookie auth. Localhost / previews stay same-origin.
-        const wsBase = (location.hostname === 'platinum.dev' || location.hostname.endsWith('.platinum.dev'))
-          ? 'wss://api.platinum.dev'
-          : location.origin.replace(/^http/, 'ws');
+        const wsBase = browserWebSocketOrigin();
         const wsUrl = `${wsBase}/v1/sandboxes/${sandbox.id}/terminal`;
         ws = new WebSocket(wsUrl);
         ws.binaryType = 'arraybuffer';
@@ -3314,6 +3603,10 @@ function TemplateDetail({ api, template: initial, onClose, onEdit, onDelete, can
   const preRef  = React.useRef(null);
   const stick   = React.useRef(true);                // auto-scroll while pinned to bottom
   const building = t.state === 'building';
+  // Mobile collapses the two panes into one tabbed column — a failed build's
+  // log is the whole reason this panel exists, so it can't be desktop-only.
+  const mobile  = useIsMobile();
+  const [mtab, setMtab] = useState('details');
 
   const cleanLog = (r) => (r?.buildLogs ?? r?.build_logs ?? '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').replace(/\r/g, '');
 
@@ -3413,7 +3706,11 @@ function TemplateDetail({ api, template: initial, onClose, onEdit, onDelete, can
   const editable = mutable && t.state !== 'deprecated' && t.state !== 'building';
   const deletable = mutable && t.state !== 'deprecated';
 
-  const details = h('div', { className: 'w-full md:w-[400px] md:shrink-0 overflow-y-auto md:border-r border-zinc-900 p-5' },
+  const details = h('div', {
+    className: mobile
+      ? 'flex-1 min-h-0 overflow-y-auto p-5'
+      : 'w-full md:w-[400px] md:shrink-0 overflow-y-auto md:border-r border-zinc-900 p-5',
+  },
     h('div', { className: 'min-w-0' },
       h('div', { className: 'text-zinc-100 text-[15px] font-medium break-all' }, t.name),
       h('div', { className: 'flex items-center text-zinc-600 text-[11px] font-mono mt-0.5' },
@@ -3499,10 +3796,22 @@ function TemplateDetail({ api, template: initial, onClose, onEdit, onDelete, can
         : h('div', { className: 'flex-1 flex flex-col items-center justify-center text-center gap-1.5 px-6' },
             h('div', { className: 'text-zinc-400 text-[13px]' }, t.state === 'failed' ? (phase === 'cancelled' ? 'Build cancelled.' : 'No build log was captured for this failure.') : 'No build log for this template.'),
             h('div', { className: 'text-zinc-600 text-[12px]' }, t.state === 'failed' ? (phase === 'cancelled' ? 'You stopped this build; the template is deletable.' : 'The build failed before producing output.') : 'It built successfully with no captured output.'));
-  const buildPane = h('div', { className: 'hidden md:flex flex-1 min-w-0 flex-col bg-zinc-950' }, header, stream);
+  const buildPane = h('div', {
+    className: (mobile ? 'flex ' : 'hidden md:flex ') + 'flex-1 min-w-0 min-h-0 flex-col bg-zinc-950',
+  }, header, stream);
 
+  // Mobile: one column behind a Details / Build log tab strip. Desktop: the
+  // usual side-by-side split.
   return h(Drawer, { title: 'Template', onClose, width: 'min(1080px, 94vw)', flush: true },
-    details, buildPane);
+    mobile
+      ? h('div', { className: 'flex flex-1 min-h-0 min-w-0 flex-col' },
+          h(PaneTabs, {
+            tabs: [{ id: 'details', label: 'Details' }, { id: 'log', label: 'Build log' }],
+            active: mtab, onSelect: setMtab,
+          }),
+          mtab === 'details' ? details : buildPane,
+        )
+      : h(React.Fragment, null, details, buildPane));
 }
 
 // Pull the most telling line out of a build log for a one-line headline:
@@ -3645,6 +3954,11 @@ function NewTemplateModal({ api, onClose, onCreated, appsEnabled }) {
   const [entrypoint, setEntrypoint] = useState('');
   const [readyCmd,   setReadyCmd]   = useState('');
   const [rtab,    setRtab]    = useState('env');         // right-pane tab: env | setup | advanced
+  // Mobile has no right pane — the same tabs run the single column, with the
+  // core config as 'basics'. Without this, env/setup/advanced were unreachable
+  // on a phone and a template could only ever be built bare.
+  const mobile = useIsMobile();
+  const [mtab, setMtab] = useState('basics');
   const [busy,    setBusy]    = useState(false);
   const [err,     setErr]     = useState('');
   const [fieldErr, setFieldErr] = useState({});       // { fieldKey: message } from zod issues
@@ -3711,6 +4025,10 @@ function NewTemplateModal({ api, onClose, onCreated, appsEnabled }) {
   // advanced; git builds have none of those (the repo's Dockerfile defines them),
   // so the right pane shows repository access instead.
   const imageTabs = [['env', 'Env variables'], ['setup', 'Setup commands'], ['advanced', 'Advanced']];
+  // Mobile: one strip drives the whole form — Basics + those same tabs.
+  const mobileTabs = [{ id: 'basics', label: 'Basics' }].concat(
+    gitMode ? [{ id: 'git', label: 'Repository' }] : imageTabs.map(([id, label]) => ({ id, label })));
+  const pickMobileTab = (id) => { setMtab(id); if (id !== 'basics' && id !== 'git') setRtab(id); };
 
   return h(Drawer, {
     title: 'New template',
@@ -3723,9 +4041,12 @@ function NewTemplateModal({ api, onClose, onCreated, appsEnabled }) {
       h('button', { type: 'submit', form: 'new-tpl-form', disabled: busy || !name || (gitMode ? !repo : !image), className: 'btn-primary' }, busy ? 'queueing…' : 'Build template'),
     ),
   },
-    h('form', { id: 'new-tpl-form', onSubmit: submit, className: 'flex flex-col md:flex-row w-full min-h-0 md:h-full' },
+    h('form', { id: 'new-tpl-form', onSubmit: submit, className: 'flex flex-col md:flex-row w-full min-h-0 md:h-full' + (mobile ? ' flex-1' : '') },
+      // Mobile tab strip. Panes are mounted/unmounted rather than display:none'd:
+      // a hidden `required` input makes Chrome silently refuse the submit.
+      mobile && h(PaneTabs, { tabs: mobileTabs, active: mtab, onSelect: pickMobileTab }),
       // ── LEFT pane: core config (source · name · image/repo · resources) ──
-      h('div', { className: 'w-full md:w-[400px] md:shrink-0 md:border-r border-zinc-900 overflow-y-auto p-5 space-y-5' },
+      (!mobile || mtab === 'basics') && h('div', { className: (mobile ? 'flex-1 min-h-0' : 'w-full md:w-[400px] md:shrink-0 md:border-r border-zinc-900') + ' overflow-y-auto p-5 space-y-5' },
         err && h('div', { className: 'text-[12px] text-red-400 frame border-red-900/60 bg-red-950/20 px-3 py-2' }, err),
 
         // source — docker image vs git repo. Git builds are the apps build
@@ -3735,7 +4056,7 @@ function NewTemplateModal({ api, onClose, onCreated, appsEnabled }) {
           h('div', { className: 'label mb-2' }, 'build from'),
           h('div', { className: 'flex' },
             [['image', 'Docker image'], ['git', 'Git repo']].map(([m, lbl], i) => h('button', {
-              key: m, type: 'button', onClick: () => { setSource(m); setErr(''); setFieldErr({}); if (m === 'git') setRtab('env'); },
+              key: m, type: 'button', onClick: () => { setSource(m); setErr(''); setFieldErr({}); setMtab('basics'); if (m === 'git') setRtab('env'); },
               'aria-pressed': source === m,
               className: 'flex-1 h-9 text-[11px] uppercase tracking-wider transition-colors border border-zinc-800 ' +
                 (i ? 'border-l-0 ' : '') +
@@ -3782,18 +4103,15 @@ function NewTemplateModal({ api, onClose, onCreated, appsEnabled }) {
         ),
       ),
 
-      // ── RIGHT pane: tabbed (image) or repository access (git). Hidden < md. ──
-      h('div', { className: 'hidden md:flex flex-1 min-w-0 flex-col' },
-        // tab bar — image mode only (git has no env/setup/advanced)
-        !gitMode && h('div', { className: 'h-9 flex items-stretch border-b border-zinc-900 shrink-0 px-1' },
-          imageTabs.map(([id, label]) => h('button', {
-            key: id, type: 'button', onClick: () => setRtab(id),
-            className: 'px-3 flex items-center text-[10.5px] uppercase tracking-[0.16em] transition-colors ' +
-              (rtab === id ? 'text-zinc-100' : 'text-zinc-500 hover:text-zinc-300'),
-            style: rtab === id ? { boxShadow: 'inset 0 -1px 0 currentColor' } : undefined,
-          }, label)),
-        ),
-        gitMode && h('div', { className: 'h-9 flex items-center border-b border-zinc-900 shrink-0 px-4 text-[10.5px] uppercase tracking-[0.16em] text-zinc-100' }, 'Repository access'),
+      // ── RIGHT pane: tabbed (image) or repository access (git). Below md it is
+      // not a column but the non-Basics tabs of the strip above. ──
+      (!mobile || mtab !== 'basics') && h('div', { className: (mobile ? 'flex ' : 'hidden md:flex ') + 'flex-1 min-w-0 min-h-0 flex-col' },
+        // tab bar — image mode only (git has no env/setup/advanced), desktop
+        // only (mobile's strip already carries these tabs)
+        !mobile && !gitMode && h(PaneTabs, {
+          tabs: imageTabs.map(([id, label]) => ({ id, label })), active: rtab, onSelect: setRtab,
+        }),
+        !mobile && gitMode && h('div', { className: 'h-9 flex items-center border-b border-zinc-900 shrink-0 px-4 text-[10.5px] uppercase tracking-[0.16em] text-zinc-100' }, 'Repository access'),
 
         // body
         h('div', { className: 'flex-1 overflow-y-auto p-5' },
@@ -3980,61 +4298,448 @@ function UsageHistoryChart({ api, authedAt }) {
 }
 
 // ── prepaid credits panel ──────────────────────────────────────────
-// Balance + credit-pack purchase (Stripe hosted Checkout) + ledger. Shown at
-// the top of the Billing tab. Buying a pack POSTs /v1/billing/checkout and
-// redirects the browser to Stripe; on return the dashboard lands on
-// /dashboard?billing=success|cancel which we detect here to toast + refetch.
-function CreditsPanel({ api, authedAt, canManage }) {
+// Balance + credit-pack purchase (Stripe hosted Checkout) + auto top-up + ledger.
+// Shown at the top of the Billing tab. Buying a pack POSTs /v1/billing/checkout,
+// RECORDS the pending session locally, then redirects to Stripe; on return the
+// dashboard lands on /dashboard?billing=pending|cancel and PendingPurchaseWatcher
+// reconciles it against the server.
+//
+// Honesty rules, each one paid for by a real lie this panel used to tell:
+//   - `has_saved_card` gates every auto-top-up claim. `has_customer` flips true
+//     after an ABANDONED checkout, so it never meant "a card is on file" — the
+//     "add credits once so your card is saved" warning vanished for people who
+//     had no card at all.
+//   - auto top-up is TOP-UP-TO-TARGET: the charge brings the balance UP TO
+//     (threshold + amount). It is not "add $N".
+//   - the balance only goes red when `enforced` says a low balance has
+//     consequences for THIS org. Most orgs sit at $0 with nothing enforced.
+//   - the purchase UI only renders when `billing_configured`, otherwise the
+//     click toasts the server's raw ".env" setup error at a customer.
+
+// Tolerant reads of the newer billing shapes — an older control plane omits
+// them entirely, and a missing field must degrade to "unknown", never to NaN.
+const pmList = (r) => {
+  const arr = Array.isArray(r) ? r : (r?.payment_methods || r?.methods || r?.cards || r?.data);
+  return Array.isArray(arr) ? arr.filter((x) => x && (x.id || x.last4)) : [];
+};
+// Cards per page in the Payment methods block. Matches the server's default page
+// size, so the pager and the API agree without passing the number around.
+const CARD_PAGE_SIZE = 5;
+// '' → null (unset), 'abc' → NaN so a caller can reject it. Number('') is 0 and
+// Number('abc') is NaN, and BOTH used to reach the server: NaN serialised to
+// null and silently wiped the stored threshold, 0 read as "top up below $0".
+const usdOrNull = (v) => {
+  const t = String(v ?? '').trim();
+  if (t === '') return null;
+  const n = Number(t);
+  return Number.isFinite(n) ? n : NaN;
+};
+const fmtUsd = (n) => Number(n).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+// Postgres timestamps can arrive as '2026-07-25 10:00:00+00' when a row passes
+// straight through — not ISO enough for every browser's Date parser.
+const parseTsMs = (v) => {
+  if (!v) return NaN;
+  return Date.parse(String(v).replace(' ', 'T').replace(/([+-]\d{2})$/, '$1:00'));
+};
+const fmtMinutes = (m) => {
+  const n = Math.max(0, Math.round(Number(m) || 0));
+  if (n < 60) return n + (n === 1 ? ' minute' : ' minutes');
+  const hrs = Math.round(n / 60);
+  if (hrs < 48) return hrs + (hrs === 1 ? ' hour' : ' hours');
+  const days = Math.round(hrs / 24);
+  return days + (days === 1 ? ' day' : ' days');
+};
+const cardLabel = (pm) => {
+  const brand = String(pm?.brand || 'card');
+  return brand.charAt(0).toUpperCase() + brand.slice(1) + ' •••• ' + String(pm?.last4 || '••••');
+};
+const cardExp = (pm) => {
+  const m = Number(pm?.exp_month), y = Number(pm?.exp_year);
+  if (!Number.isFinite(m) || !Number.isFinite(y) || m < 1 || m > 12) return null;
+  return { m, y, label: 'exp ' + String(m).padStart(2, '0') + '/' + String(y).slice(-2) };
+};
+const cardExpired = (pm) => {
+  const e = cardExp(pm);
+  if (!e) return false;
+  const now = new Date();
+  return e.y < now.getUTCFullYear() || (e.y === now.getUTCFullYear() && e.m < now.getUTCMonth() + 1);
+};
+
+// `onCardsChanged` tells the tab that the set of saved cards may have moved, so
+// the "no payment method" banner above can re-check instead of going stale.
+function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged }) {
   const [account, setAccount] = useState(null);
+  const [acctErr, setAcctErr] = useState('');   // /account failed — say so, don't render blanks
   const [packs, setPacks] = useState(null);
   const [custom, setCustom] = useState(null);   // { enabled, min_usd, max_usd }
   const [ledger, setLedger] = useState(null);
+  const [cards, setCards] = useState(null);     // GET /v1/billing/payment-methods, [] when unavailable
   const [sel, setSel] = useState(null);         // selected pack id, or 'custom'
   const [customUsd, setCustomUsd] = useState('');
   const [busy, setBusy] = useState(false);
-  // Auto top-up: charge the saved card automatically when the balance falls
-  // below a threshold. Mirrors POST /v1/billing/auto-topup {enabled, threshold, amount}.
-  const [at, setAt] = useState({ enabled: false, threshold: '', amount: '' });
+  // Auto top-up: charge the saved card off-session when the balance falls below
+  // a threshold, restoring it to an absolute target the customer sets directly
+  // (not an amount-to-add). Mirrors POST /v1/billing/auto-topup {enabled,
+  // threshold_usd, target_usd}. `seed` is the server's copy of the same three
+  // fields — the diff against it is what makes the panel dirty (the toggle used
+  // to claim "on" while the server still had enabled:false).
+  const [at, setAt] = useState({ enabled: false, threshold: '', target: '' });
+  const [seed, setSeed] = useState({ enabled: false, threshold: '', target: '' });
   const [atBusy, setAtBusy] = useState(false);
+  const [cardBusy, setCardBusy] = useState('');   // payment-method id being removed
+  const [defaultBusy, setDefaultBusy] = useState('');   // id being promoted
+  const [addCardBusy, setAddCardBusy] = useState(false);
+  // Cards are PAGED, not scrolled: the list endpoint returns one page plus the
+  // total, so an org with a dozen cards renders a fixed-height block.
+  const [cardPage, setCardPage] = useState(0);
+  const [cardTotal, setCardTotal] = useState(0);
+  const addRef = useRef(null);
+  const cardsRef = useRef(null);
+  // Promo redemption. Uniform failure message: the server gives the same 400
+  // for "code doesn't exist" and "code exists but expired/exhausted/disabled"
+  // so this panel never leaks which case it is either.
+  const [promoCode, setPromoCode] = useState('');
+  const [promoBusy, setPromoBusy] = useState(false);
+  const [promoErr, setPromoErr] = useState('');
 
-  const refresh = () => {
-    api.get('/v1/billing/account').then(setAccount).catch(() => {});
-    api.get('/v1/billing/credit-packs').then(r => { setPacks(r.packs || []); setCustom(r.custom || null); }).catch(() => {});
-    api.get('/v1/billing/ledger?limit=8').then(r => setLedger(r.ledger || [])).catch(() => {});
+  const loadAccount = () => api.get('/v1/billing/account', { quiet: true })
+    .then((a) => { setAccount(a); setAcctErr(''); })
+    .catch((e) => { setAcctErr(String(e?.message || e) || 'unavailable'); });
+  // One page of cards. `total` is what the pager counts against; an older server
+  // that returns a bare list still works (the length becomes the total).
+  const loadCards = (page = cardPage) => {
+    if (!canManage) return Promise.resolve();
+    const offset = page * CARD_PAGE_SIZE;
+    return api.get(`/v1/billing/payment-methods?limit=${CARD_PAGE_SIZE}&offset=${offset}`, { quiet: true })
+      .then((r) => {
+        const list = pmList(r);
+        setCards(list);
+        setCardTotal(Number.isFinite(Number(r?.total)) ? Number(r.total) : offset + list.length);
+      })
+      .catch(() => { setCards([]); setCardTotal(0); });
   };
-  useEffect(refresh, [api, authedAt]);
+  const refresh = () => {
+    loadAccount();
+    api.get('/v1/billing/credit-packs').then(r => { setPacks(r.packs || []); setCustom(r.custom || null); }).catch(() => setPacks([]));
+    api.get('/v1/billing/ledger?limit=8').then(r => setLedger(r.ledger || [])).catch(() => {});
+    // Cards are owner/admin only, and the endpoint is absent on older servers —
+    // a 403/404 here is an answer ("no list available"), not an error to toast.
+    loadCards();
+  };
+  useEffect(refresh, [api, authedAt, canManage]);
+  useEffect(() => { loadCards(cardPage); }, [cardPage]);
 
-  // Seed the auto-topup inputs from the account whenever it (re)loads.
+  // Returning from the hosted add-card page. Stripe has already attached the
+  // card; the webhook records it, but a sync makes the new card visible NOW
+  // rather than at webhook speed — and the same call collapses any duplicate
+  // handles the org accumulated back when purchases saved cards.
+  useEffect(() => {
+    if (typeof window === 'undefined' || !canManage) return;
+    const q = new URLSearchParams(location.search);
+    const outcome = q.get('card');
+    // `card`/`card_cs`, not `billing`/`cs`: the purchase watcher deletes those on
+    // mount, so a shared name meant whichever effect ran first ate the other's
+    // return and the customer got no feedback at all.
+    if (outcome !== 'saved' && outcome !== 'cancel') return;
+    const cs = q.get('card_cs');
+    const u = new URL(location.href);
+    u.searchParams.delete('card'); u.searchParams.delete('card_cs');
+    history.replaceState(null, '', u.toString());
+    if (outcome === 'cancel') { toast.info('No card was added.'); return; }
+    setAddCardBusy(true);
+    // With the session id we can claim THIS card and say whether it was new;
+    // without one (an older link) fall back to a full reconcile.
+    const done = cs
+      ? api.post('/v1/billing/payment-methods/claim', { session_id: cs }, { quiet: true })
+          .then((r) => {
+            if (r?.pending) toast.info('Card saved. It will appear here shortly.');
+            else if (r?.already_on_file) toast.info('This payment method was already added.');
+            else toast.success('Card added.');
+          })
+      : api.post('/v1/billing/payment-methods/sync', {}, { quiet: true })
+          // Without a session id we reconcile the whole customer, so we cannot
+          // name which card is new — but we can at least not claim success when
+          // the org still has none. The webhook may yet land, so this reads as a
+          // delay rather than a failure.
+          .then((r) => {
+            if (!Number(r?.total)) toast.info('Card saved. It will appear here shortly.');
+            else toast.success('Card added.');
+          });
+    done
+      // The webhook records the card either way, so a failure here is a display
+      // delay, not a lost card. Say that instead of claiming failure.
+      .catch(() => toast.info('Card saved. It will appear here shortly.'))
+      .finally(() => { setAddCardBusy(false); setCardPage(0); loadAccount(); loadCards(0); onCardsChanged?.(); });
+  }, [api, canManage]);
+
+  // Redeem a promo code for one-time account credit. Uppercase + trim before
+  // sending (the server's codes are case-insensitive-by-convention but stored
+  // uppercase) — { quiet: true } suppresses useApi's generic toast so the
+  // specific copy below (verbatim 400, canned 429/503) is the only message shown.
+  const redeemPromo = async () => {
+    const code = promoCode.trim().toUpperCase();
+    if (!code || promoBusy) return;
+    setPromoBusy(true); setPromoErr('');
+    try {
+      const res = await api.post('/v1/billing/promotions/redeem', { code }, { quiet: true });
+      toast.success(`$${fmtUsd(res?.credit_usd)} in credits added.`);
+      setPromoCode('');
+      refresh();   // pulls the new balance + the ledger row into recent activity
+    } catch (e) {
+      const status = e?.status;
+      const serverMsg = e?.body?.error;
+      setPromoErr(
+        status === 429 ? 'Too many attempts, try again shortly.'
+        : status === 503 ? 'Billing is temporarily unavailable.'
+        : (status === 400 && serverMsg) ? serverMsg
+        : 'This promotion code is invalid or unavailable.'
+      );
+    } finally { setPromoBusy(false); }
+  };
+
+  // Seed BOTH the inputs and the dirty baseline from the account whenever it
+  // (re)loads — including after a failed save, which is how the checkbox gets
+  // pulled back to server truth instead of lying about being on.
   useEffect(() => {
     if (!account) return;
     const a = account.auto_topup || {};
-    setAt({
+    const s = {
       enabled: !!a.enabled,
       threshold: a.threshold_usd == null ? '' : String(a.threshold_usd),
-      amount: a.amount_usd == null ? '' : String(a.amount_usd),
-    });
+      // target_usd is the absolute balance to restore — the direct input now,
+      // not a derived threshold+amount sum.
+      target: a.target_usd == null ? '' : String(a.target_usd),
+    };
+    setAt(s);
+    setSeed(s);
   }, [account]);
 
-  // Persist auto-topup. `nextEnabled` lets the master toggle flip-and-save in one
-  // click; when enabling, both thresholds are required (the server would reject
-  // an enabled config with null amounts).
+  const atCfg = account?.auto_topup || null;
+  // Explicit null-check: Number(null) is 0, which would advertise a "$0.00" floor.
+  const minUsd = atCfg?.min_usd != null && Number.isFinite(Number(atCfg.min_usd)) ? Number(atCfg.min_usd) : null;
+  const maxUsd = atCfg?.max_usd != null && Number.isFinite(Number(atCfg.max_usd)) ? Number(atCfg.max_usd) : null;
+  // How far the target must sit above the threshold. Falls back to the server's
+  // own default (10) when an older deployment omits the field, rather than
+  // hardcoding it into the copy below.
+  const minGapUsd = atCfg?.min_gap_usd != null && Number.isFinite(Number(atCfg.min_gap_usd)) ? Number(atCfg.min_gap_usd) : 10;
+  const hasCard = !!account?.has_saved_card;
+  // Only "positively known to have no card". An older server omits the field, and
+  // an absent field must not permanently disable the Save button.
+  const noCardKnown = account != null && account.has_saved_card === false;
+  // What gates the auto top-up Save button and raises the "add a card first"
+  // notice. Both signals have to agree: /account says no card AND the list came
+  // back empty, so a transient failure of either one never blocks a customer who
+  // does have a card on file.
+  const noCards = noCardKnown && cards != null && cards.length === 0;
+  const suspended = atCfg?.suspended_reason ? String(atCfg.suspended_reason) : '';
+  // Dirty is now purely about the two VALUES. There is no master checkbox left to
+  // stage an on/off flip: the buttons carry the intent, so `at.enabled` only ever
+  // holds what the server last said and can never diverge from `seed`.
+  const atDirty = at.threshold !== seed.threshold || at.target !== seed.target;
+  const thrNum = usdOrNull(at.threshold);
+  const tgtNum = usdOrNull(at.target);
+  // Both fields at zero is a valid submit — it disables auto top-up outright, so
+  // it must never trip the gap/bounds rules below.
+  const bothZero = thrNum === 0 && tgtNum === 0;
+  // Client-side mirror of the server's own rules, so a save never round-trips
+  // a 400 the user has to decode. Runs whether or not top-ups are currently on:
+  // the primary button IS the intent now, so "Activate top-ups" has to be able to
+  // refuse a bad pair before the round-trip. Both fields at zero still bypasses
+  // everything — that is the explicit disable.
+  const atErr = (() => {
+    if (bothZero) return '';
+    // The server REFUSES to enable without a saved card (409), so say it here.
+    if (noCardKnown) return 'Add credits once to save a card. Auto top-up cannot be turned on without one.';
+    if (thrNum == null) return 'Set the balance threshold to top up below.';
+    if (Number.isNaN(thrNum)) return 'Threshold must be a dollar amount.';
+    if (!(thrNum > 0)) return 'Threshold must be above $0.';
+    if (tgtNum == null) return 'Set the balance to bring it up to.';
+    if (Number.isNaN(tgtNum)) return 'Target must be a dollar amount.';
+    const gap = tgtNum - thrNum;
+    if (gap < minGapUsd) return `Target must be at least $${fmtUsd(minGapUsd)} above the threshold. Try $${fmtUsd(thrNum + minGapUsd)} or higher.`;
+    if (minUsd != null && gap < minUsd) return `The gap between threshold and target must be at least $${fmtUsd(minUsd)}.`;
+    if (maxUsd != null && gap > maxUsd) return `The gap between threshold and target must be at most $${fmtUsd(maxUsd)}.`;
+    return '';
+  })();
+  // …but only NAG once there is something to nag about. Two empty boxes on an org
+  // that never turned top-ups on is not an error state, it is the initial state:
+  // the button is simply disabled until a pair is typed.
+  const atErrShown = (atDirty || seed.enabled) ? atErr : '';
+
+  // Persist auto top-up. `nextEnabled` carries the intent of the button that was
+  // pressed (Activate / Save changes → true, Deactivate → false). Enabling
+  // validates against the SAME rules the server enforces (threshold > 0, target
+  // at least min_gap_usd above it, the resulting charge within [min_usd,
+  // max_usd], a card on file) — UNLESS both fields are zero, which is the
+  // customer disabling outright and must always go through.
+  // Deactivating (nextEnabled === false) never forwards the raw inputs — an
+  // unparsable box used to arrive as null and wipe the stored config — it
+  // resends what the server already has, so "off" only changes the flag.
   const saveAutoTopup = async (nextEnabled) => {
     const enabled = nextEnabled == null ? at.enabled : nextEnabled;
-    const threshold = String(at.threshold).trim() === '' ? null : Number(at.threshold);
-    const amount = String(at.amount).trim() === '' ? null : Number(at.amount);
-    if (enabled) {
-      if (!(threshold >= 0)) { toast.error('Set the balance threshold to top up below'); return; }
-      if (!(amount > 0)) { toast.error('Set an amount to add'); return; }
+    let threshold = null, target = null;
+    if (nextEnabled === false) {
+      threshold = atCfg?.threshold_usd ?? null;
+      target = atCfg?.target_usd ?? null;
+    } else {
+      threshold = thrNum;
+      target = tgtNum;
+      if (!(threshold === 0 && target === 0)) {
+        if (noCardKnown) { toast.error('Add credits once to save a card. Auto top-up cannot be turned on without one.'); return; }
+        const gap = (threshold != null && target != null) ? target - threshold : NaN;
+        const bad = threshold == null || Number.isNaN(threshold) || !(threshold > 0)
+          || target == null || Number.isNaN(target) || Number.isNaN(gap)
+          || gap < minGapUsd || (minUsd != null && gap < minUsd) || (maxUsd != null && gap > maxUsd);
+        if (bad) { toast.error(atErr || 'Set a threshold and a target within the allowed range.'); return; }
+      }
     }
     setAtBusy(true);
     try {
-      await api.post('/v1/billing/auto-topup', { enabled, threshold_usd: threshold, amount_usd: amount });
-      setAt(s => ({ ...s, enabled }));
-      toast.success(enabled ? 'Auto top-up on' : 'Auto top-up off');
-      refresh();
-    } catch { /* useApi toasted */ }
+      const res = await api.post('/v1/billing/auto-topup', { enabled, threshold_usd: threshold, target_usd: target });
+      // Trust the server's echoed state for the toast, not the flag we sent —
+      // {threshold:0, target:0} disables regardless of what `enabled` said.
+      const isOn = !!res?.auto_topup?.enabled;
+      toast.success(isOn ? 'Auto top-up on.' : 'Auto top-up off.');
+      refresh();   // re-seeds inputs + clears the dirty marker from server truth
+    } catch {
+      // useApi toasted the reason. Re-read the account so an optimistic checkbox
+      // can't outlive a rejected save.
+      loadAccount();
+    }
     finally { setAtBusy(false); }
   };
+
+  // Cards on file. `payment_method` on the account is the one auto top-up will
+  // charge; the list endpoint supplies the id needed to remove it.
+  const atPm = atCfg?.payment_method || null;
+  const cardRows = (cards && cards.length) ? cards : (atPm ? [atPm] : []);
+  const isAtCard = (pm) => {
+    if (pm?.is_auto_topup === true) return true;   // the list says so outright
+    if (pm?.is_auto_topup === false) return false;
+    if (!atPm) return false;
+    if (pm?.id && atPm.id) return pm.id === atPm.id;
+    // Last-4 matching is a fallback for the account-summary-only case. It CANNOT
+    // discriminate between two cards ending in the same digits, so it only
+    // applies when there is exactly one row to be wrong about.
+    return cardRows.length === 1 && !!(pm?.last4 && atPm.last4 && String(pm.last4) === String(atPm.last4));
+  };
+  // Two rows that agree on brand, last four and expiry are the same physical card
+  // under two Stripe handles — the residue of the old flow, where every purchase
+  // saved its own payment method. Collapse them into ONE row here rather than
+  // making the customer guess which of four identical rows to remove.
+  //
+  // There used to be a "Remove N duplicates" button instead. It POSTed
+  // /payment-methods/sync, which only collapses handles that share a Stripe
+  // FINGERPRINT, while this count is brand+last4+expiry — so it routinely
+  // offered to remove duplicates the server would never touch, then reported
+  // "Cards are up to date" with every row still sitting there. A button that
+  // cannot fix what it points at is worse than no button.
+  //
+  // The survivor is the handle that carries meaning: the one auto top-up charges,
+  // else the default, else the first. LIMITATION: Remove only deletes the
+  // survivor's id, so a sibling handle can surface as the row's replacement on
+  // the next load. The row says how many are hidden so that is never a surprise.
+  const cardGroups = (() => {
+    const by = new Map();
+    for (const pm of cardRows) {
+      const k = [pm?.brand, pm?.last4, pm?.exp_month, pm?.exp_year].join('|');
+      const g = by.get(k);
+      if (g) g.push(pm); else by.set(k, [pm]);
+    }
+    return Array.from(by.values()).map((g) => ({
+      pm: g.find(isAtCard) || g.find((p) => p?.is_default) || g[0],
+      hidden: g.length - 1,
+    }));
+  })();
+  const collapsedAny = cardGroups.length < cardRows.length;
+
+  // Removing the card auto top-up points at turns auto top-up OFF server-side.
+  // Say that BEFORE the confirm, then report what the server actually did.
+  const removeCard = async (pm) => {
+    const id = pm?.id;
+    if (!id) return;
+    const ok = await confirm({
+      title: 'Remove this card?',
+      // Warn ONLY when removing this card really would switch auto top-up off:
+      // it is the card auto top-up charges, or it is the org's LAST card — and
+      // auto top-up is actually on. `cardRows.length` was the wrong count here:
+      // it is the current PAGE, so an org with six cards sitting on page two was
+      // told every removal would disable auto top-up. And with auto top-up off
+      // there is nothing to switch off, so the sentence was simply untrue.
+      body: cardLabel(pm) + ' is removed from this organization.'
+        + (atCfg?.enabled && (isAtCard(pm) || cardTotal === 1)
+          ? '\n\nAuto top-up charges this card, so removing it switches auto top-up OFF. Add another card and turn it back on.'
+          : ''),
+      confirmWord: 'remove', confirmLabel: 'Remove card', danger: true,
+    });
+    if (!ok) return;
+    setCardBusy(id);
+    try {
+      const res = await api.del('/v1/billing/payment-methods/' + encodeURIComponent(id));
+      // The server says what it did to auto top-up (and why). Prefer ITS wording
+      // over guessing; only fall back to our own when it says nothing.
+      const off = res?.auto_topup_disabled === true;
+      const reason = String(res?.reason || res?.auto_topup_suspended_reason || '');
+      toast.success(reason
+        ? 'Card removed. ' + reason.charAt(0).toUpperCase() + reason.slice(1)
+        : (off ? 'Card removed. Auto top-up is off.' : 'Card removed.'));
+      // The page can empty out under a removal — step back rather than showing
+      // "no cards" on page 2 of a list that still has cards on page 1.
+      if (cards && cards.length === 1 && cardPage > 0) setCardPage(cardPage - 1);
+      refresh();
+      onCardsChanged?.();   // the "no payment method" banner above may need to come back
+    } catch { /* useApi toasted */ }
+    finally { setCardBusy(''); }
+  };
+
+  // Add a card WITHOUT paying: Stripe's hosted page collects it against a
+  // SetupIntent and hands it back attached to this org's customer. Nothing is
+  // charged, and this is the only path that puts a card on file.
+  const addCard = async () => {
+    if (addCardBusy) return;
+    setAddCardBusy(true);
+    try {
+      const { url } = await api.post('/v1/billing/payment-methods/setup', {});
+      if (url) window.location.assign(url);
+      else setAddCardBusy(false);
+    } catch { setAddCardBusy(false); /* useApi toasted */ }
+  };
+
+  // One choice, not two: the default card is the card auto top-up charges, so
+  // the server moves both together.
+  const makeDefault = async (pm) => {
+    const id = pm?.id;
+    if (!id || defaultBusy) return;
+    setDefaultBusy(id);
+    try {
+      await api.post('/v1/billing/payment-methods/' + encodeURIComponent(id) + '/default', {});
+      toast.success(cardLabel(pm) + ' is now the default card.');
+      loadAccount();
+      loadCards();
+    } catch { /* useApi toasted */ }
+    finally { setDefaultBusy(''); }
+  };
+
+  // Where "you need a card first" sends people.
+  const focusCards = () => {
+    try { cardsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch {}
+  };
+
+  // suspended_reason is free-form server text ('authentication required',
+  // 'card declined (…)', 'daily cap exceeded', 'saved card removed', …). Match
+  // loosely and group by RECOVERY, since that is the only thing the copy has to
+  // get right. Authentication is the odd one out: it needs the customer back
+  // on-session, which a background sweep can never be.
+  const needsAuth  = /authenticat|requires?_action|3ds|sca/i.test(suspended);
+  const cardIssue  = /declin|card_error|insufficient|expired|incorrect|card (missing|removed|unavailable|gone)|not be set up|no saved card/i.test(suspended);
+  const cappedOut  = /cap|attempt|cooldown/i.test(suspended);
+  const suspendedFix = needsAuth
+    ? 'Your bank wants the card authenticated, which a background charge can never do. Add the card again under Payment methods (Stripe authenticates it as you add it), then turn auto top-up back on.'
+    : cardIssue
+      ? 'The card could not be charged, so we stopped retrying it. Add a working card under Payment methods, make it the default, then turn auto top-up back on.'
+      : cappedOut
+        ? 'Auto top-up hit its safety cap and stopped. Review the threshold and amount, then turn it back on.'
+        : 'Auto top-up stopped after a failed charge. Check the card, then turn it back on.';
 
   // Stripe-return handling moved to PendingPurchaseWatcher (App root): the old
   // one-shot here toasted "credits added" straight off the untrusted ?billing=
@@ -4043,15 +4748,28 @@ function CreditsPanel({ api, authedAt, canManage }) {
   // server-observed ledger row; this panel just refetches when App bumps
   // authedAt on grant.
 
+  // A pack with no usable `usd` used to render "Add $undefined" and "NaN" — drop
+  // malformed entries instead of pricing them at NaN.
+  const packList = (packs || []).filter(p => p && p.id != null && Number.isFinite(Number(p.usd)) && Number(p.usd) > 0);
+  const customOk = !!(custom && custom.enabled
+    && Number.isFinite(Number(custom.min_usd)) && Number.isFinite(Number(custom.max_usd))
+    && Number(custom.max_usd) >= Number(custom.min_usd));
+  // Nothing configured to sell: an empty grid over a permanently disabled button
+  // told the user nothing.
+  const noOptions = packs !== null && packList.length === 0 && !customOk;
+  // Stripe isn't wired up on this deployment. Hide the whole purchase path — the
+  // packs come from config, not Stripe, so they render fine and then 500.
+  const payUnavailable = account != null && account.billing_configured === false;
+
   // Resolve the currently selected purchase → { usd, body } or null if invalid.
   const resolve = () => {
     if (sel === 'custom') {
       const amt = parseFloat(customUsd);
-      if (!custom || !isFinite(amt) || amt < custom.min_usd || amt > custom.max_usd) return null;
+      if (!customOk || !isFinite(amt) || amt < Number(custom.min_usd) || amt > Number(custom.max_usd)) return null;
       return { usd: amt, body: { amount_usd: Math.round(amt * 100) / 100 } };
     }
-    const p = (packs || []).find(x => x.id === sel);
-    return p ? { usd: p.usd, body: { pack_id: p.id } } : null;
+    const p = packList.find(x => x.id === sel);
+    return p ? { usd: Number(p.usd), body: { pack_id: p.id } } : null;
   };
   const picked = resolve();
 
@@ -4060,35 +4778,141 @@ function CreditsPanel({ api, authedAt, canManage }) {
     setBusy(true);
     try {
       const { url } = await api.post('/v1/billing/checkout', picked.body);
-      if (url) window.location.assign(url);
+      if (!url) return;
+      // Record the pending session BEFORE leaving the page. Everything that
+      // reconciles a return keys off this record: without it the ?billing=cancel
+      // toast was dead code (it only fires for a session this browser started,
+      // and nothing ever wrote one) and a completed purchase was only noticed
+      // via the ?billing=pending round-trip.
+      const m = String(url).match(/cs_[A-Za-z0-9_]{8,250}/);
+      if (m && orgId) {
+        const stored = lsRead();
+        if (!stored[m[0]]) { stored[m[0]] = { orgId, startedAt: Date.now() }; lsWrite(stored); }
+      }
+      window.location.assign(url);
     } catch (e) { /* useApi already toasts */ }
     finally { setBusy(false); }
   };
 
   const balanceUsd = account ? Number(account.balance_usd || 0) : null;
-  const low = balanceUsd != null && balanceUsd <= 0;
+  const enforced = !!account?.enforced;
+  const out = balanceUsd != null && balanceUsd <= 0;
+  // Red + "out of credits" ONLY when the balance actually has consequences for
+  // this org. Most orgs sit at $0 with enforcement off; painting them red was a
+  // false alarm on every Billing open.
+  const alarm = enforced && out;
   const tile = (selected) =>
     'frame px-3 py-3.5 text-left transition-colors ' +
     (selected ? 'border-zinc-100 bg-zinc-100/[0.04]' : 'frame-hover');
 
-  return h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
-    // ── balance ──
-    h('div', { className: 'flex items-end justify-between gap-4 mb-5' },
-      h('div', null,
-        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1.5' }, 'credit balance'),
-        h('div', { className: 'text-4xl tabular-nums leading-none ' + (low ? 'text-red-400' : 'text-brand-500') },
-          balanceUsd == null ? '—' : '$' + balanceUsd.toFixed(2)),
+  // The two fields keep themselves legal instead of explaining the rule in prose.
+  // Typing a threshold defaults the target to threshold + the minimum gap, and
+  // leaving the target below that floor snaps it back on blur. Both are only
+  // DEFAULTS: any target at or above the floor is left exactly as typed.
+  const floorFor = (thr) => {
+    const n = Number(thr);
+    return Number.isFinite(n) ? Math.max(0, n) + minGapUsd : null;
+  };
+  const onThresholdChange = (raw) => setAt((s) => {
+    const floor = floorFor(raw);
+    if (floor == null || String(raw).trim() === '') return { ...s, threshold: raw };
+    const cur = Number(s.target);
+    // Only fill or lift: a target the customer set ABOVE the floor is theirs.
+    const keep = String(s.target).trim() !== '' && Number.isFinite(cur) && cur >= floor;
+    return { ...s, threshold: raw, target: keep ? s.target : String(floor) };
+  });
+  const onTargetBlur = () => setAt((s) => {
+    const floor = floorFor(s.threshold);
+    if (floor == null || String(s.threshold).trim() === '') return s;
+    const cur = Number(s.target);
+    if (String(s.target).trim() !== '' && Number.isFinite(cur) && cur >= floor) return s;
+    return { ...s, target: String(floor) };
+  });
+
+  // Five stacked cards, in the order the money moves: what you HAVE (balance +
+  // the 30-day spend beside it + the promo box attached under it), what you can
+  // buy ONCE, the cards on file, the standing instruction that charges them, and
+  // the ledger. Cards before auto top-up on purpose: auto top-up is meaningless
+  // without one, so the thing it depends on is read first.
+  return h(React.Fragment, null,
+    // ── balance ── the promo box is ATTACHED below it (same frame, hairline
+    // divider, no gap): redeeming a code is the other way to move this number,
+    // so it belongs to the balance rather than to a section of its own.
+    h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
+      // Balance alone. The 30-day spend used to sit beside it as a secondary
+      // stat and it did not survive contact with a real account: on a $0
+      // balance the left column grows a second line, the right column drops
+      // into the gap beside it, and the two figures read as one broken block.
+      // Spend is a different question anyway ("what did I burn" vs "what do I
+      // have"), so it went back to its own card at the foot of the tab.
+      h('div', { className: 'flex flex-wrap items-baseline gap-2.5' },
+        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1.5 w-full' }, 'credit balance'),
+        h('div', { className: 'text-4xl tabular-nums leading-none ' + (alarm ? 'text-red-400' : out ? 'text-zinc-300' : 'text-brand-500') },
+          balanceUsd == null ? '—'
+            : (balanceUsd < 0 ? '−$' + fmtUsd(Math.abs(balanceUsd)) : '$' + fmtUsd(balanceUsd))),
+        alarm && h('div', { className: 'badge b-err text-[11px]' },
+          balanceUsd < 0 ? 'balance overdrawn' : 'out of credits'),
       ),
-      low && h('div', { className: 'badge b-err text-[11px]' }, 'out of credits'),
+      // A failed read is worth saying, because the number above is then a lie.
+      // "A $0 balance is not enforced here" is NOT: it explains an internal
+      // policy to someone who never asked, on the most-visited billing state
+      // there is. Enforcement still speaks for itself when it bites, via the
+      // alarm badge and the low-credit banner.
+      acctErr && h('div', { className: 'text-[12px] text-amber-400/90 mt-2' },
+        'Balance unavailable right now. ',
+        h('button', { type: 'button', onClick: loadAccount, className: 'underline text-amber-300' }, 'retry')),
+
+      // ── apply promotional code (owner/admin only, same gate as add-credits
+      // below — a member can view the balance but must not be able to move it).
+      canManage && h('div', { className: 'mt-4 pt-4 border-t border-zinc-900' },
+        h('div', { className: 'flex flex-wrap items-center justify-between gap-x-4 gap-y-3' },
+          h('div', { className: 'min-w-0' },
+            // No subtitle: the heading and the field's own placeholder already
+            // say what this is.
+            h('div', { className: 'text-[13px] text-zinc-200' }, 'Apply promotional code'),
+          ),
+          h('div', { className: 'flex items-center gap-2 shrink-0' },
+            h('input', {
+              type: 'text', value: promoCode, disabled: promoBusy,
+              onChange: e => setPromoCode(e.target.value),
+              onKeyDown: e => { if (e.key === 'Enter') redeemPromo(); },
+              placeholder: 'Promo code', className: 'input w-[200px]',
+            }),
+            h('button', {
+              type: 'button', onClick: redeemPromo, disabled: promoBusy || !promoCode.trim(),
+              className: 'btn-primary shrink-0',
+            }, promoBusy ? 'redeeming…' : 'Redeem'),
+          ),
+        ),
+        promoErr && h('div', { className: 'text-[12px] text-amber-400 mt-2' }, promoErr),
+      ),
     ),
+
+    // ── one-time top-up ── a single purchase, distinct from the standing
+    // instruction further down. Named for what it is so the two never blur.
+    h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
+    h('div', { ref: addRef, className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2.5' }, 'one-time top-up'),
 
     // ── add credits (owner/admin only — members can view the balance but not
     // spend org money; the server also 403s POST /checkout for members) ──
     !canManage && h('div', { className: 'text-[12px] text-zinc-500' },
       'Only owners and admins can add credits.'),
 
-    canManage && h(React.Fragment, null,
-    h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'add credits'),
+    // Stripe not configured: the packs are config-driven and render happily, so
+    // without this gate the buyer gets the server's setup error as a toast.
+    canManage && payUnavailable && h('div', { className: 'frame px-3 py-2.5' },
+      h('div', { className: 'text-[12px] text-zinc-300' }, 'Card payments are not set up on this deployment.'),
+      h('div', { className: 'text-[12px] text-zinc-500 mt-1' },
+        'Credits cannot be bought here and auto top-up cannot run until an operator configures the payment provider.'),
+    ),
+
+    canManage && !payUnavailable && h(React.Fragment, null,
+    noOptions
+      ? h('div', { className: 'frame px-3 py-2.5' },
+          h('div', { className: 'text-[12px] text-zinc-300' }, 'No credit packs are available.'),
+          h('div', { className: 'text-[12px] text-zinc-500 mt-1' },
+            'An operator configures the packs (or enables custom amounts) before credits can be bought.'))
+      : h(React.Fragment, null,
     h('div', { className: 'grid grid-cols-2 sm:grid-cols-4 gap-2 mb-3' },
       // Loading: 4 skeleton tiles at the exact pack-tile height (frame px-3 py-3.5
       // + text-lg leading-none value + text-[10px] mt-1.5 sub) so the grid — and
@@ -4097,23 +4921,23 @@ function CreditsPanel({ api, authedAt, canManage }) {
         ? [0, 1, 2, 3].map(i => h('div', { key: 'skpack' + i, className: 'frame px-3 py-3.5' },
             h('span', { className: 'skeleton', style: { display: 'block', width: '52px', height: '1.125rem' } }),
             h('span', { className: 'skeleton', style: { display: 'block', width: '38px', height: '0.625rem', marginTop: '0.375rem' } })))
-        : (packs || []).map(p =>
+        : packList.map(p =>
             h('button', { key: p.id, type: 'button', onClick: () => setSel(p.id), className: tile(sel === p.id) },
-              h('div', { className: 'text-lg tabular-nums text-zinc-100 leading-none' }, '$' + p.usd),
+              h('div', { className: 'text-lg tabular-nums text-zinc-100 leading-none' }, '$' + Number(p.usd)),
               // Surface the bonus: a pack with bonus_pct grants MORE credit than
               // its price, so show the credited total (else the user never sees it).
-              p.bonus_pct > 0
-                ? h('div', { className: 'text-[10px] mt-1.5 text-brand-400 tabular-nums' }, '+' + p.bonus_pct + '% · $' + Number(p.credit_usd ?? p.usd).toFixed(0) + ' credit')
+              Number(p.bonus_pct) > 0 && Number.isFinite(Number(p.credit_usd ?? p.usd))
+                ? h('div', { className: 'text-[10px] mt-1.5 text-brand-400 tabular-nums' }, '+' + Number(p.bonus_pct) + '% · $' + Number(p.credit_usd ?? p.usd).toFixed(0) + ' credit')
                 : h('div', { className: 'text-[10px] mt-1.5 text-zinc-600' }, 'credits'),
             )),
-      packs !== null && custom && custom.enabled && h('button', { key: '__custom', type: 'button', onClick: () => setSel('custom'), className: tile(sel === 'custom') },
+      packs !== null && customOk && h('button', { key: '__custom', type: 'button', onClick: () => setSel('custom'), className: tile(sel === 'custom') },
         h('div', { className: 'text-lg text-zinc-100 leading-none' }, 'Custom'),
         h('div', { className: 'text-[10px] mt-1.5 text-zinc-600' }, `$${custom.min_usd}–$${custom.max_usd}`),
       ),
     ),
 
     // custom amount input (only when the Custom tile is active)
-    sel === 'custom' && custom && h('div', { className: 'flex items-center gap-2 mb-3 max-w-[260px]' },
+    sel === 'custom' && customOk && h('div', { className: 'flex items-center gap-2 mb-3 max-w-[260px]' },
       h('div', { className: 'relative flex-1' },
         h('span', { className: 'absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-[13px]' }, '$'),
         h('input', {
@@ -4125,51 +4949,198 @@ function CreditsPanel({ api, authedAt, canManage }) {
     ),
 
     h('button', { type: 'button', disabled: !picked || busy, onClick: buy, className: 'btn-primary w-full' },
-      busy ? 'redirecting…' : (picked ? `Add $${picked.usd}` : 'Select an amount')),
+      busy ? 'redirecting…' : (picked ? `Add $${fmtUsd(picked.usd)}` : 'Select an amount')),
     h('div', { className: 'text-[11px] text-zinc-600 mt-3' },
-      'Secure checkout by Stripe. Credits are drawn down as your sandboxes run.'),
+      'Secure checkout by Stripe.'),
+      ),
+    ),
+    ),
 
-    // ── auto top-up ── charge the saved card when the balance runs low.
-    h('div', { className: 'mt-6 pt-5 border-t border-zinc-900' },
-      h('label', { className: 'flex items-center gap-2.5 cursor-pointer select-none' },
-        h(Checkbox, {
-          checked: at.enabled, label: 'auto top-up',
-          onChange: () => { at.enabled ? saveAutoTopup(false) : setAt(s => ({ ...s, enabled: true })); },
-        }),
-        h('span', { className: 'text-[13px] text-zinc-200' }, 'Auto top-up'),
+    // ── payment methods ── cards live in their own block, and BEFORE auto
+    // top-up: adding one is a deliberate act, and it is the thing auto top-up
+    // depends on, so it is read first.
+    canManage && !payUnavailable && h('div', { ref: cardsRef, className: 'frame bg-zinc-950/40 p-4 mb-4' },
+      h('div', { className: 'flex items-center justify-between gap-3 mb-2.5' },
+        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'payment methods'),
+        h('button', {
+          type: 'button', onClick: addCard, disabled: addCardBusy, className: 'btn-primary',
+        }, addCardBusy ? 'opening Stripe…' : 'Add card'),
+      ),
+
+      cards === null
+        ? h('div', { className: 'frame px-3 py-2.5' },
+            h('span', { className: 'skeleton', style: { display: 'block', width: '160px', height: '0.9rem' } }))
+        : cardGroups.length
+          ? h(React.Fragment, null,
+              h('div', { className: 'frame divide-y divide-zinc-900' },
+                cardGroups.map(({ pm, hidden }, i) => h('div', { key: pm.id || pm.last4 || i, className: 'flex items-center gap-3 px-3 py-2.5' },
+                  h('div', { className: 'min-w-0' },
+                    h('div', { className: 'text-[13px] text-zinc-200 flex items-center gap-2' },
+                      cardLabel(pm),
+                      pm.is_default && h('span', { className: 'badge b-mut text-[10px]' }, 'default'),
+                      cardExpired(pm) && h('span', { className: 'badge b-err text-[10px]' }, 'expired'),
+                    ),
+                    // The hidden-handle count rides the secondary line. Collapsing
+                    // rows silently would be its own lie: the customer would see
+                    // one card here and a different number in Stripe's receipts.
+                    h('div', { className: 'text-[11px] text-zinc-500' },
+                      [
+                        cardExp(pm)?.label,
+                        isAtCard(pm) ? 'charged by auto top-up' : null,
+                        hidden > 0 ? `${hidden} duplicate ${hidden === 1 ? 'entry' : 'entries'} hidden` : null,
+                      ].filter(Boolean).join(' · ') || 'on file'),
+                  ),
+                  h('span', { className: 'ml-auto flex items-center gap-1' },
+                    pm.id && !pm.is_default && h('button', {
+                      type: 'button', onClick: () => makeDefault(pm), disabled: !!defaultBusy,
+                      className: 'btn-ghost text-[12px] text-zinc-300 hover:text-zinc-100',
+                    }, defaultBusy === pm.id ? 'setting…' : 'Make default'),
+                    pm.id && h('button', {
+                      type: 'button', onClick: () => removeCard(pm), disabled: cardBusy === pm.id,
+                      className: 'btn-ghost text-[12px] text-red-300 hover:text-red-200',
+                    }, cardBusy === pm.id ? 'removing…' : 'Remove'),
+                  ),
+                ))),
+              // Pager, never an endless scroll: fixed page size, and the range
+              // reads off the server's total rather than what happens to be loaded.
+              // Once anything is collapsed that range would be a lie (the page
+              // shows fewer rows than the server counted), so drop to a plain
+              // count of what is actually on screen and keep the buttons honest
+              // by still paging over the server's totals.
+              cardTotal > CARD_PAGE_SIZE && h('div', { className: 'flex items-center justify-between gap-3 mt-2' },
+                h('span', { className: 'text-[11px] text-zinc-500 tabular-nums' },
+                  collapsedAny
+                    ? `${cardGroups.length} ${cardGroups.length === 1 ? 'card' : 'cards'} shown, duplicates collapsed`
+                    : `${cardPage * CARD_PAGE_SIZE + 1}–${Math.min(cardTotal, cardPage * CARD_PAGE_SIZE + cardRows.length)} of ${cardTotal}`),
+                h('span', { className: 'flex gap-1.5' },
+                  h('button', {
+                    type: 'button', disabled: cardPage === 0, onClick: () => setCardPage(p => Math.max(0, p - 1)),
+                    className: 'btn-ghost text-[12px]',
+                  }, 'Previous'),
+                  h('button', {
+                    type: 'button',
+                    disabled: (cardPage + 1) * CARD_PAGE_SIZE >= cardTotal,
+                    onClick: () => setCardPage(p => p + 1),
+                    className: 'btn-ghost text-[12px]',
+                  }, 'Next'),
+                ),
+              ),
+            )
+          : h('div', { className: 'frame px-3 py-3' },
+              h('div', { className: 'text-[13px] text-zinc-300' }, 'No card saved yet.'),
+            ),
+    ),
+
+    // ── automatic top-up ── restores the balance to an absolute target the
+    // customer sets directly, charged against the saved card. LAST of the money
+    // controls: it is the standing instruction, so it reads after the one-time
+    // purchase and after the cards it charges.
+    //
+    // There is no master checkbox any more. A checkbox that only STAGED an
+    // enable (nothing stored until Save) while its uncheck persisted instantly
+    // was two different contracts on one control. The buttons below carry the
+    // intent instead, and each one says what it will do.
+    canManage && !payUnavailable && h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
+      h('div', { className: 'flex flex-wrap items-center gap-2.5 mb-1.5' },
+        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'automatic top-up'),
         atBusy && h('span', { className: 'text-[11px] text-zinc-500' }, 'saving…'),
+        !atBusy && atDirty && h('span', { className: 'text-[11px] text-amber-400' }, 'not saved yet'),
+        !atBusy && !atDirty && h('span', { className: 'badge b-mut text-[10px]' },
+          !seed.enabled ? 'off' : suspended ? 'paused' : hasCard ? 'active' : 'needs a card'),
       ),
-      h('div', { className: 'text-[12px] text-zinc-500 mt-1.5 ml-[26px]' },
-        'Automatically add credits when your balance falls below a threshold.'),
-      at.enabled && h(React.Fragment, null,
-        h('div', { className: 'mt-3 ml-[26px] flex flex-wrap items-end gap-3' },
-          h('label', { className: 'block' },
-            h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'when balance below'),
-            h('div', { className: 'relative w-[130px]' },
-              h('span', { className: 'absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-[13px]' }, '$'),
-              h('input', { type: 'number', min: '0', step: '1', value: at.threshold,
-                onChange: e => setAt(s => ({ ...s, threshold: e.target.value })),
-                placeholder: '10', className: 'input', style: { paddingLeft: '1.5rem' } }))),
-          h('label', { className: 'block' },
-            h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'add'),
-            h('div', { className: 'relative w-[130px]' },
-              h('span', { className: 'absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-[13px]' }, '$'),
-              h('input', { type: 'number', min: '1', step: '1', value: at.amount,
-                onChange: e => setAt(s => ({ ...s, amount: e.target.value })),
-                placeholder: '25', className: 'input', style: { paddingLeft: '1.5rem' } }))),
-          h('button', { type: 'button', onClick: () => saveAutoTopup(), disabled: atBusy, className: 'btn-primary' },
-            atBusy ? 'saving…' : 'Save'),
-        ),
-        !account?.has_customer && h('div', { className: 'text-[12px] text-amber-400/80 mt-2 ml-[26px]' },
-          'Add credits once so your card is saved — auto top-up charges that card.'),
+      // One line. The two labelled fields under it say the rest, and the fields
+      // keep themselves legal, so the old paragraph about thresholds, targets,
+      // what today's charge would be, and the allowed range is gone.
+      h('div', { className: 'text-[12px] text-zinc-500' },
+        'Charge the card back up to a target when the balance runs low.'),
+
+      // Suspension is a stop, not a warning — show it before anything else and
+      // name the one recovery step that applies.
+      suspended && h('div', { className: 'mt-3 frame border-red-900/60 bg-red-950/15 px-3 py-2.5 max-w-[520px]' },
+        h('div', { className: 'text-[12px] text-red-300' }, 'Auto top-up is paused until this is resolved.'),
+        h('div', { className: 'text-[12px] text-red-400/90 mt-1' }, suspendedFix),
+        h('div', { className: 'text-[11px] text-zinc-500 mt-1.5' },
+          'Reported reason: ', h('code', { className: 'text-zinc-400' }, suspended)),
+        needsAuth || cardIssue
+          ? h('button', { type: 'button', onClick: focusCards, className: 'btn-primary mt-2.5' }, 'Go to payment methods')
+          : h('button', { type: 'button', onClick: () => saveAutoTopup(true), disabled: atBusy, className: 'btn-primary mt-2.5' },
+              atBusy ? 'saving…' : 'Turn auto top-up back on'),
       ),
-    ),
+
+      // Which card this charges. One line, because the cards themselves live in
+      // their own section above — auto top-up follows the default.
+      hasCard && atPm && h('div', { className: 'text-[12px] text-zinc-500 mt-2' },
+        'Charged to ', h('span', { className: 'text-zinc-300' }, cardLabel(atPm)),
+        cardExp(atPm)?.label ? ` (${cardExp(atPm).label})` : '', '.'),
+
+      // No card on file: there is nothing to configure, so the inputs are not
+      // shown at all — just the one action that unblocks the section. The server
+      // 409s an enable without a card anyway, so this asks before the round-trip.
+      // Same conservative detection as everywhere else (`noCards`): /account says
+      // no card AND the list came back empty, so a transient failure of either
+      // never walls off a customer who does have one.
+      // Notice only, no button: Payment methods sits directly above with its own
+      // Add card, and two identical CTAs a few rows apart is just noise. This
+      // says why the section is inert and points at the one already on screen.
+      noCards
+        ? h('div', { className: 'mt-3 frame border-amber-900/60 bg-amber-950/15 px-3 py-2.5 max-w-[520px]' },
+            h('div', { className: 'text-[12px] text-amber-300' },
+              'Add a card to activate automatic top-ups.'),
+          )
+        : h(React.Fragment, null,
+            h('div', { className: 'mt-3 flex flex-wrap items-end gap-3' },
+              h('label', { className: 'block' },
+                h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'when balance is below'),
+                h('div', { className: 'relative w-[172px]' },
+                  h('span', { className: 'absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-[13px]' }, '$'),
+                  h('input', { type: 'number', min: '0', step: '1', value: at.threshold,
+                    onChange: e => onThresholdChange(e.target.value),
+                    placeholder: '10', className: 'input', style: { paddingLeft: '1.5rem' } }))),
+              h('label', { className: 'block' },
+                h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'bring balance to'),
+                h('div', { className: 'relative w-[172px]' },
+                  h('span', { className: 'absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-[13px]' }, '$'),
+                  h('input', { type: 'number', min: '0', step: '1', value: at.target,
+                    onChange: e => setAt(s => ({ ...s, target: e.target.value })),
+                    // Snap up on the way OUT, never mid-keystroke: correcting while
+                    // someone types "1" on the way to "100" would fight them.
+                    onBlur: onTargetBlur,
+                    placeholder: '35', className: 'input', style: { paddingLeft: '1.5rem' } }))),
+              // Three states, one row. OFF → the only action is to start it.
+              // ON + edited → save the new pair, with stopping still one click
+              // away. ON + untouched → nothing to save, so only the quiet stop
+              // remains. Deactivate goes through saveAutoTopup(false), which
+              // resends the STORED pair and never the raw inputs.
+              !seed.enabled
+                ? h('button', {
+                    type: 'button', onClick: () => saveAutoTopup(true),
+                    disabled: atBusy || !!atErr, className: 'btn-primary',
+                  }, atBusy ? 'saving…' : 'Activate top-ups')
+                : h(React.Fragment, null,
+                    atDirty && h('button', {
+                      type: 'button', onClick: () => saveAutoTopup(true),
+                      disabled: atBusy || !!atErr, className: 'btn-primary',
+                    }, atBusy ? 'saving…' : 'Save changes'),
+                    h('button', {
+                      type: 'button', onClick: () => saveAutoTopup(false), disabled: atBusy,
+                      className: 'btn-secondary',
+                    }, 'Deactivate top-ups'),
+                  ),
+            ),
+            // No standing rules line: the fields enforce the gap themselves, so
+            // it only ever restated what the inputs had already done. Errors are
+            // still shown, because those mean something went wrong.
+            // The "not saved yet" marker beside the heading already says this;
+            // a second sentence under the inputs said it twice.
+            atErrShown && h('div', { className: 'text-[12px] text-amber-400 mt-1.5' }, atErrShown),
+          ),
     ),
 
-    // ── recent activity ──
-    ledger && ledger.length > 0 && h('div', { className: 'mt-6' },
-      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'recent activity'),
-      h('div', { className: 'frame divide-y divide-zinc-900' },
+    // ── recent activity ── its own block now that the panel is a stack of
+    // cards; the rows carry the card's padding, so no nested frame.
+    ledger && ledger.length > 0 && h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
+      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'recent activity'),
+      h('div', { className: 'divide-y divide-zinc-900' },
         ledger.map(r => {
           const d = r.created_at ? new Date(String(r.created_at).replace(' ', 'T')) : null;
           const when = d && !isNaN(d.getTime())
@@ -4177,7 +5148,7 @@ function CreditsPanel({ api, authedAt, canManage }) {
               d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
             : '';
           const label = r.type === 'usage' ? 'usage' : r.type === 'purchase' ? 'purchase' : r.type;
-          return h('div', { key: r.id, className: 'flex items-center justify-between px-3 py-2 text-[12px]' },
+          return h('div', { key: r.id, className: 'flex items-center justify-between py-2 text-[12px]' },
             h('span', { className: 'flex items-center gap-2 min-w-0' },
               h('span', { className: 'badge b-mut shrink-0' }, label),
               h('span', { className: 'text-zinc-500 truncate' }, when),
@@ -4214,12 +5185,24 @@ function LimitsPanel({ api, authedAt, canManage }) {
   useEffect(() => { setData(null); refresh(); }, [api, authedAt]);
 
   // Empty string → null (clear the threshold). Only the touched field is sent;
-  // the server leaves the other unchanged.
+  // the server leaves the other unchanged. A limit of 0 is REJECTED server-side
+  // (it would block every request while reading as "no limit"), so say that here
+  // instead of round-tripping a 400.
   const save = async (which) => {
     const raw = which === 'limit' ? limitInput : alertInput;
     const trimmed = String(raw).trim();
-    if (trimmed !== '' && !(Number(trimmed) >= 0)) { toast.error('enter a non-negative dollar amount'); return; }
-    const value = trimmed === '' ? null : Number(trimmed);
+    const n = trimmed === '' ? null : Number(trimmed);
+    if (n != null && !Number.isFinite(n)) { toast.error('Enter a dollar amount, or clear the field.'); return; }
+    if (n != null && !(n > 0)) {
+      toast.error(which === 'limit'
+        // A 0 hard limit blocks every request while reading as "no limit", so the
+        // server refuses to store it.
+        ? 'A limit of $0 is not accepted. Enter an amount above $0, or clear the field to remove the limit.'
+        // A 0 alert is accepted but never fires, so it is not worth storing.
+        : 'An alert at $0 never fires. Enter an amount above $0, or clear the field to remove the alert.');
+      return;
+    }
+    const value = n;
     const key = which === 'limit' ? 'usage_limit_usd' : 'usage_alert_usd';
     setBusy(which);
     try {
@@ -4235,6 +5218,10 @@ function LimitsPanel({ api, authedAt, canManage }) {
   const spend = data ? Number(data.period_spend_usd || 0) : 0;
   const limit = data && data.usage_limit_usd != null ? Number(data.usage_limit_usd) : null;
   const pct = limit && limit > 0 ? Math.min(100, Math.round((spend / limit) * 100)) : null;
+  // 100% used to render in the same dim grey as 3%. Escalate the tone, and say
+  // what is actually happening to requests at each step.
+  const pctTone = pct == null ? '' : pct >= 100 ? 'text-red-400' : pct >= 90 ? 'text-amber-400' : 'text-zinc-500';
+  const barTone = pct == null ? '' : pct >= 100 ? 'bg-red-500' : pct >= 90 ? 'bg-amber-500' : 'bg-brand-500';
 
   // Members can VIEW the limits but not change them (server PUT is owner/admin
   // only). For them the inputs are read-only and the Set button is hidden.
@@ -4255,11 +5242,29 @@ function LimitsPanel({ api, authedAt, canManage }) {
     );
 
   return h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
-    h('div', { className: 'flex items-baseline justify-between mb-1' },
+    h('div', { className: 'flex items-baseline justify-between gap-3 mb-1' },
       h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'spend limits'),
       data && h('div', { className: 'text-[11px] text-zinc-600 tabular-nums' },
-        '$', spend.toFixed(2), ' spent this period',
-        pct != null && h('span', { className: 'text-zinc-500' }, ` · ${pct}% of limit`)),
+        '$', spend.toFixed(2), ' spent this month',
+        pct != null && h('span', { className: pctTone }, ` · ${pct}% of limit`)),
+    ),
+    // The two spend figures on this tab measure DIFFERENT windows. On the 2nd of
+    // the month they differ by ~30x, so label both rather than let people
+    // reconcile them.
+    data && h('div', { className: 'text-[11px] text-zinc-600' },
+      'Calendar month, UTC', data.period_start ? ' · since ' + String(data.period_start).slice(0, 10) : '',
+      '. The Overview estimate covers a rolling 30 days, so the two differ.'),
+    // Gauge — tone escalates at 90% / 100%.
+    pct != null && h('div', { className: 'mt-2.5 max-w-[420px]' },
+      h('div', { className: 'h-1.5 bg-zinc-900 overflow-hidden' },
+        h('div', { className: 'h-full ' + barTone, style: { width: Math.max(1, pct) + '%' } })),
+      pct >= 100
+        ? h('div', { className: 'text-[12px] text-red-400 mt-1.5' },
+            'Limit reached. Spend-increasing requests are blocked until the limit is raised or the month rolls over.')
+        : pct >= 90
+          ? h('div', { className: 'text-[12px] text-amber-400 mt-1.5' },
+              'Close to the limit. Spend-increasing requests are blocked at 100%.')
+          : null,
     ),
     !canManage && h('div', { className: 'text-[12px] text-zinc-500 mt-1' },
       'Only owners and admins can change spend limits.'),
@@ -4306,6 +5311,81 @@ function LimitsPanel({ api, authedAt, canManage }) {
   );
 }
 
+// ── member-facing billing ──────────────────────────────────────────────────
+// The WHOLE Billing tab for a plain member. Deliberately not a trimmed-down
+// version of the owner view: a member has no relationship with the org wallet.
+// They cannot fund it, spend it freely, or influence it, so leading with a
+// four-digit balance and the org's purchase history told them someone else's
+// money story and buried the only number that governs them.
+//
+// A per-user cap is NOT a wallet — it reserves no credits (Sigma(caps) is
+// validated against the org's usage LIMIT, never its balance). So this says
+// "spend against your cap", never "your balance", and it states the org wallet
+// as a separate precondition rather than folding the two into one figure.
+function MemberSpendPanel({ api, authedAt }) {
+  const [data, setData] = useState(null);
+  const [err, setErr] = useState('');
+  useEffect(() => {
+    setData(null); setErr('');
+    api.get('/v1/billing/limits', { quiet: true })
+      .then(setData)
+      .catch(e => setErr(String(e?.message || e)));
+  }, [api, authedAt]);
+
+  const spend = data ? Number(data.my_period_spend_usd || 0) : 0;
+  const cap   = data && data.my_limit_usd != null ? Number(data.my_limit_usd) : null;
+  const pct   = cap && cap > 0 ? Math.min(100, Math.round((spend / cap) * 100)) : null;
+  const remaining = cap != null ? Math.max(0, cap - spend) : null;
+  const pctTone = pct == null ? '' : pct >= 100 ? 'text-red-400' : pct >= 90 ? 'text-amber-400' : 'text-zinc-500';
+  const barTone = pct == null ? '' : pct >= 100 ? 'bg-red-500' : pct >= 90 ? 'bg-amber-500' : 'bg-brand-500';
+
+  return h(React.Fragment, null,
+    h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
+      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1.5' },
+        cap != null ? 'your spend this period' : 'your spend'),
+      !data && !err
+        ? h('div', { className: 'text-4xl' },
+            h('span', { className: 'skeleton', style: { display: 'inline-block', width: '170px', height: '1em', verticalAlign: 'middle' } }))
+        : h('div', { className: 'flex flex-wrap items-baseline gap-2.5' },
+            h('div', { className: 'text-4xl tabular-nums leading-none ' + (pct != null && pct >= 100 ? 'text-red-400' : 'text-brand-500') },
+              '$' + spend.toFixed(2)),
+            cap != null && h('div', { className: 'text-[13px] text-zinc-500 tabular-nums' },
+              'of $' + cap.toFixed(2) + ' cap',
+              pct != null && h('span', { className: pctTone }, ` · ${pct}%`)),
+          ),
+      err && h('div', { className: 'text-[12px] text-amber-400/90 mt-2' }, 'Could not load your spend right now.'),
+      data && h('div', { className: 'text-[11px] text-zinc-600 mt-1.5' },
+        'Calendar month, UTC',
+        data.period_start ? ' · since ' + String(data.period_start).slice(0, 10) : '',
+        '. Resets at the start of next month.'),
+      // Gauge only when a cap actually exists — a bar with no ceiling is noise.
+      pct != null && h('div', { className: 'mt-3 max-w-[420px]' },
+        h('div', { className: 'h-1.5 bg-zinc-900 overflow-hidden' },
+          h('div', { className: 'h-full ' + barTone, style: { width: Math.max(1, pct) + '%' } })),
+        pct >= 100
+          ? h('div', { className: 'text-[12px] text-red-400 mt-1.5' },
+              'Cap reached. Creating or starting sandboxes is blocked until an owner raises your cap, or the month rolls over.')
+          : h('div', { className: 'text-[12px] text-zinc-500 mt-1.5' },
+              '$' + remaining.toFixed(2) + ' left before new sandboxes are blocked.'),
+      ),
+      data && cap == null && h('div', { className: 'text-[12px] text-zinc-500 mt-2' },
+        'No personal spend cap is set for you.'),
+    ),
+    // Says the quiet part out loud: a cap is not money, and the org wallet can
+    // still stop them even at 0% of their cap. Without this the member reads a
+    // healthy gauge and cannot explain an insufficient_credits 402.
+    h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
+      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1.5' }, 'billing'),
+      h('div', { className: 'text-[13px] text-zinc-300' },
+        'This organization’s credits, payment methods and invoices are managed by its owners and admins.'),
+      h('div', { className: 'text-[12px] text-zinc-500 mt-1.5' },
+        cap != null
+          ? 'Your cap limits how much you can spend. It does not reserve credits — if the organization runs out, new sandboxes are blocked for everyone regardless of your remaining cap.'
+          : 'If the organization runs out of credits, new sandboxes are blocked until an owner adds more.'),
+    ),
+  );
+}
+
 // Per-member spend caps (owner/admin only). Each member gets a hard monthly
 // cap; over it their spend-increasing calls 402. Caps are allocated against the
 // org usage limit — the server enforces Σ(caps) ≤ org limit and refuses to cap
@@ -4314,6 +5394,11 @@ function MemberCapsPanel({ api, authedAt }) {
   const [data, setData] = useState(null);
   const [inputs, setInputs] = useState({});   // user_id -> string
   const [busy, setBusy] = useState('');        // user_id being saved
+  // user_id -> ts of the last successful save. The ONLY feedback used to be a
+  // toast, and the row itself never changed, so a save that worked looked
+  // identical to one that did nothing — the audit trail shows a real operator
+  // clicking Set four times in 1.3s, writing the same cap four times over.
+  const [saved, setSaved] = useState({});
 
   const refresh = () => {
     api.get('/v1/billing/user-limits').then(d => {
@@ -4324,6 +5409,13 @@ function MemberCapsPanel({ api, authedAt }) {
     }).catch(() => {});
   };
   useEffect(() => { setData(null); refresh(); }, [api, authedAt]);
+  // Expire the per-row "saved" flash. Without a timer the flag is only re-read
+  // on the next unrelated render, so it would linger or never clear at all.
+  useEffect(() => {
+    if (!Object.keys(saved).length) return;
+    const t = setTimeout(() => setSaved({}), 2600);
+    return () => clearTimeout(t);
+  }, [saved]);
 
   const save = async (m) => {
     const raw = String(inputs[m.user_id] ?? '').trim();
@@ -4332,7 +5424,10 @@ function MemberCapsPanel({ api, authedAt }) {
     setBusy(m.user_id);
     try {
       await api.put('/v1/billing/user-limits/' + m.user_id, JSON.stringify({ limit_usd: value }));
-      toast.success(value == null ? 'Cap cleared' : 'Cap set');
+      toast.success(value == null
+        ? `Cap cleared for ${m.name || m.email || 'member'}`
+        : `Cap set to $${Number(value).toFixed(2)} for ${m.name || m.email || 'member'}`);
+      setSaved(s => ({ ...s, [m.user_id]: Date.now() }));
       refresh();
     } catch { /* useApi toasted the server message (e.g. exceeds org cap) */ }
     finally { setBusy(''); }
@@ -4341,6 +5436,10 @@ function MemberCapsPanel({ api, authedAt }) {
   const orgLimit = data && data.org_limit_usd != null ? Number(data.org_limit_usd) : null;
   const allocated = data ? Number(data.total_allocated_usd || 0) : 0;
   const remaining = orgLimit != null ? Math.max(0, orgLimit - allocated) : null;
+  // Every member used to render, each with a number input — a 500-person org
+  // meant 500 controlled inputs on one screen. Page it like the other lists.
+  const members = (data && data.members) || [];
+  const pg = usePaged(members, 25);
 
   return h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
     h('div', { className: 'flex items-baseline justify-between gap-3 mb-1' },
@@ -4357,18 +5456,26 @@ function MemberCapsPanel({ api, authedAt }) {
           [0, 1, 2].map(i => h('div', { key: 'skcap' + i, className: 'flex items-center justify-between px-3 py-2.5' },
             SkelLine(140, { height: '0.85rem' }),
             h('div', { className: 'skeleton', style: { width: '110px', height: 'var(--ctl-h)' } }))))
-      : (data.members || []).length === 0
+      : members.length === 0
         ? h('div', { className: 'text-[12px] text-zinc-500' }, 'No members yet.')
-        : h('div', { className: 'frame divide-y divide-zinc-900' },
-            data.members.map(m => {
+        : h(React.Fragment, null,
+          h('div', { className: 'frame divide-y divide-zinc-900' },
+            pg.slice.map(m => {
               const isOwner = m.role === 'owner';
+              // The CURRENT stored cap, stated on the row. The input alone could
+              // not confirm a save (it holds whatever was typed), so the row now
+              // reports what the server actually has.
+              const capLabel = m.limit_usd == null ? 'no cap' : '$' + Number(m.limit_usd).toFixed(2) + ' cap';
+              const justSaved = saved[m.user_id] && Date.now() - saved[m.user_id] < 2500;
               return h('div', { key: m.user_id, className: 'flex items-center gap-3 px-3 py-2.5' },
                 h('div', { className: 'min-w-0 flex-1' },
                   h('div', { className: 'text-[13px] text-zinc-200 truncate' }, m.name || m.email || m.user_id),
                   h('div', { className: 'text-[11px] text-zinc-500 truncate' },
                     (m.name && m.email ? m.email + ' · ' : '') + m.role +
-                    ' · $' + Number(m.period_spend_usd || 0).toFixed(2) + ' this period'),
+                    ' · $' + Number(m.period_spend_usd || 0).toFixed(2) + ' this period' +
+                    (isOwner ? '' : ' · ' + capLabel)),
                 ),
+                justSaved && h('span', { className: 'text-[11px] text-brand-400 shrink-0' }, 'saved'),
                 isOwner
                   ? h('div', { className: 'text-[12px] text-zinc-600 shrink-0' }, 'uncapped')
                   : h('div', { className: 'flex items-center gap-2 shrink-0' },
@@ -4386,27 +5493,264 @@ function MemberCapsPanel({ api, authedAt }) {
                     ),
               );
             })),
+          h(TablePager, { ...pg, noun: 'member', nounPlural: 'members' }),
+        ),
   );
 }
 
-function Billing({ api, authedAt, canManage, initialSub }) {
+// ── billing banners ────────────────────────────────────────────────
+// Local preview harness. `?banner=card|email|all|none` FORCES the strips on (or
+// all of them off) so both states can be reviewed from a link, without having to
+// manufacture a real billing account. LOCALHOST ONLY: a shared production link
+// must never be able to make the product claim a billing state that isn't real.
+// The param is deliberately NOT stripped from the URL, so a reload keeps the
+// preview and no other handler has to know about it.
+const BANNER_FORCE_VALUES = ['card', 'email', 'all', 'none'];
+const bannerForce = () => {
+  if (typeof window === 'undefined') return '';
+  const local = process.env.NODE_ENV !== 'production'
+    || ['localhost', '127.0.0.1', '::1', '[::1]'].includes(location.hostname);
+  if (!local) return '';
+  const v = new URLSearchParams(location.search).get('banner');
+  return BANNER_FORCE_VALUES.includes(v) ? v : '';
+};
+// Re-sending the verification mail is rate-limited in the UI as well as on the
+// server: without it, a stuck user clicks the button ten times and buries the
+// real message under ten identical ones.
+const VERIFY_COOLDOWN_MS = 30_000;
+
+// Two quiet, actionable strips above the Billing tab. Both are nudges, not
+// alarms, so they use the neutral frame idiom rather than the red/amber ones
+// that are reserved for money actually going wrong.
+//
+// Iron rule: never raise a banner whose CTA the viewer cannot complete.
+//   - the card strip needs canManage (a member cannot add a card; the server
+//     403s the setup POST) AND `billing_configured` (no payment provider on this
+//     deployment means "Add card" is a dead end).
+//   - "no card" must be POSITIVELY known: `has_saved_card === false` AND a card
+//     list that actually loaded and came back empty. A 403/404/timeout on either
+//     read leaves it unknown, and unknown must never accuse a paying customer of
+//     having no card on file.
+//   - email verification is per-USER, so it shows for members too: everyone can
+//     verify their own address, and it is what the plan ladder checks first.
+//   - no dismiss control on either: both clear themselves the moment the thing
+//     they describe is done, and a dismissed nudge is a nudge that never returns.
+function BillingBanners({ api, me, canManage, authedAt, reloadKey }) {
+  const [acct, setAcct] = useState(null);          // null = not answered yet
+  const [cardsEmpty, setCardsEmpty] = useState(null);   // null = unknown, never "no"
+  // Whether this deployment can actually DELIVER mail. A 200 from
+  // send-verification-email does not mean sent: with no provider configured the
+  // server logs a skip and still returns 200, so "check your inbox" would be a
+  // promise the deployment cannot keep. Same signal the Organization tab reads
+  // for invites. null = unknown (config read failed), and unknown never promises.
+  const [emailEnabled, setEmailEnabled] = useState(null);
+  const [addBusy, setAddBusy] = useState(false);
+  const [sendBusy, setSendBusy] = useState(false);
+  const [sentAt, setSentAt] = useState(0);
+  const [, setCooldownTick] = useState(0);
+  // Read once, on mount: the harness is a review aid, not live state.
+  const [forced] = useState(bannerForce);
+
+  // Quiet reads — a billing hiccup must not toast on top of every Billing open.
+  // Both failures leave their signal UNKNOWN rather than falling back to a value
+  // (the panel below learned this the hard way: its own loader treats a failed
+  // card fetch as [], which is fine for a list and fatal for an accusation).
+  useEffect(() => {
+    if (!canManage) { setAcct(null); setCardsEmpty(null); return; }
+    let dead = false;
+    api.get('/v1/billing/account', { quiet: true })
+      .then((a) => { if (!dead) setAcct(a); })
+      .catch(() => {});
+    // limit=1: the only question here is "is there at least one?".
+    api.get('/v1/billing/payment-methods?limit=1&offset=0', { quiet: true })
+      .then((r) => {
+        if (dead) return;
+        const total = Number(r?.total);
+        setCardsEmpty(pmList(r).length === 0 && !(Number.isFinite(total) && total > 0));
+      })
+      .catch(() => {});
+    return () => { dead = true; };
+  }, [api, canManage, authedAt, reloadKey]);
+
+  // Deployment-wide and unauthenticated, so it is read once and not re-read per
+  // org switch.
+  useEffect(() => {
+    let dead = false;
+    api.get('/v1/auth/config', { quiet: true })
+      .then((c) => { if (!dead) setEmailEnabled(!!c?.emailEnabled); })
+      .catch(() => {});
+    return () => { dead = true; };
+  }, [api]);
+
+  // Tick the cooldown label down, then stop: clearing sentAt tears the interval
+  // down through this effect's own cleanup.
+  useEffect(() => {
+    if (!sentAt) return;
+    const iv = setInterval(() => {
+      if (Date.now() >= sentAt + VERIFY_COOLDOWN_MS) setSentAt(0);
+      setCooldownTick((t) => t + 1);
+    }, 1000);
+    return () => clearInterval(iv);
+  }, [sentAt]);
+  const cooldown = sentAt ? Math.max(0, Math.ceil((sentAt + VERIFY_COOLDOWN_MS - Date.now()) / 1000)) : 0;
+
+  // Same flow the panel below uses: Stripe's hosted page collects the card
+  // against a SetupIntent, nothing is charged. Busy stays true through the
+  // redirect on success, so the button cannot be double-fired mid-navigation.
+  const addCard = async () => {
+    if (addBusy) return;
+    setAddBusy(true);
+    try {
+      const { url } = await api.post('/v1/billing/payment-methods/setup', {});
+      if (url) window.location.assign(url);
+      else setAddBusy(false);
+    } catch { setAddBusy(false); /* useApi toasted */ }
+  };
+
+  const sendVerification = async () => {
+    const email = me?.user?.email;
+    if (!email || sendBusy || cooldown > 0) return;
+    setSendBusy(true);
+    try {
+      // Better Auth's own endpoint. `callbackURL` is where it drops the user
+      // after the link is clicked, and it has three hard constraints:
+      //   - ABSOLUTE. Better Auth's redirect is a literal Location header, so a
+      //     relative path resolves against the API origin and lands on a host
+      //     that serves no dashboard. location.origin is the dashboard the user
+      //     is already on, so dev and prod are both right with no hardcoded host
+      //     (it must be a trusted origin: prod is baked in, local dev comes from
+      //     PT_AUTH_TRUSTED_ORIGINS).
+      //   - NO fragment. The relative-callback allowlist regex has no '#' in
+      //     either character class, so a '#' 403s the POST outright before any
+      //     mail is rendered.
+      //   - the tab travels as a QUERY param for the same reason, and because
+      //     the failure leg appends `error=<CODE>` blindly: anything after a '#'
+      //     would swallow it and the return leg would read `error` as null.
+      const r = await fetch(API + '/api/auth/send-verification-email', {
+        method: 'POST', credentials: 'include',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          email,
+          callbackURL: `${location.origin}/dashboard?verified=1&tab=billing`,
+        }),
+      });
+      if (r.ok) {
+        // 200 means accepted, not delivered. Only promise an inbox when the
+        // deployment is positively known to send mail.
+        toast.success(emailEnabled === true
+          ? 'Verification email sent. Check your inbox.'
+          : 'Verification email requested.');
+        setSentAt(Date.now());
+      } else {
+        let msg = '';
+        try { const b = await r.json(); msg = String(b?.message || b?.error || ''); } catch {}
+        toast.error(msg || 'Could not send the verification email.');
+      }
+    } catch {
+      toast.error('Could not send the verification email.');
+    } finally { setSendBusy(false); }
+  };
+
+  const muted = forced === 'none';
+  const configured = acct != null && acct.billing_configured !== false;
+  const noCardKnown = acct != null && acct.has_saved_card === false;
+  const showCard = !muted && ((forced === 'card' || forced === 'all')
+    || (canManage && configured && noCardKnown && cardsEmpty === true));
+  const showEmail = !muted && ((forced === 'email' || forced === 'all')
+    || me?.user?.emailVerified === false);
+  if (!showCard && !showEmail) return null;
+
+  // Amber, not neutral: both strips are an unfinished setup step, which is the
+  // same "needs attention, nothing is broken" tone the rest of the dashboard
+  // already paints amber (failed starts, the auto-top-up no-card notice, host
+  // warnings). Red stays reserved for consequences that have already landed,
+  // like the low-credit banner. The amber-* scale is inverted under .pt-light in
+  // globals.css, so these exact classes carry both themes.
+  const strip = (key, headline, detail, cta) => h('div', {
+    key,
+    className: 'frame border-amber-900/60 bg-amber-950/15 px-3 py-2 mb-2 flex flex-wrap items-center justify-between gap-3',
+  },
+    h('span', { className: 'text-[12px] text-amber-300' },
+      h('strong', { className: 'font-medium' }, headline),
+      h('span', { className: 'text-amber-400/90 ml-2' }, detail),
+    ),
+    cta,
+  );
+
+  return h('div', { className: 'mb-3' },
+    // No promise of a credit amount here. The milestone grants are config-driven
+    // (default 0) and never reach the browser, so "get $X" would be a number this
+    // page cannot know.
+    showCard && strip('card', 'No card on file.',
+      'Add one to turn on automatic top-ups. Nothing is charged when you add it.',
+      h('button', {
+        type: 'button', onClick: addCard, disabled: addBusy,
+        className: 'text-[12px] px-2.5 py-1 frame frame-hover text-amber-200 hover:text-amber-100 whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed',
+      }, addBusy ? 'opening Stripe…' : 'Add card')),
+    showEmail && strip('email', 'Verify your email address.',
+      // Kept short on purpose: the strip is one flex row that wraps, and a longer
+      // sentence pushes the button onto its own line at ordinary widths.
+      'We’ll send a link to ' + (me?.user?.email || 'your address') + '. One click confirms it.',
+      // No mail provider on this deployment means the button would return 200 and
+      // deliver nothing, which is exactly the CTA-you-cannot-complete this
+      // component refuses to render. State the reason instead of offering it.
+      emailEnabled === false
+        ? h('span', { className: 'text-[11px] text-amber-400/80 whitespace-nowrap' },
+            'Email delivery is not configured here')
+        : h('button', {
+            type: 'button', onClick: sendVerification, disabled: sendBusy || cooldown > 0,
+            className: 'text-[12px] px-2.5 py-1 frame frame-hover text-amber-200 hover:text-amber-100 whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed',
+          }, sendBusy ? 'sending…' : cooldown > 0 ? `Sent, resend in ${cooldown}s` : 'Send verification email')),
+  );
+}
+
+function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
   const [sub, setSub] = useState(initialSub || 'overview');
   const [usage, setUsage] = useState(null);
   const [bySandbox, setBySandbox] = useState(null);
   const [err, setErr] = useState('');
+  // Bumped whenever the panel below does something that can change whether a card
+  // exists (Stripe add-card return, remove). BillingBanners re-checks on it, so
+  // the "no payment method" strip clears the moment the card lands instead of
+  // sitting there until the next full page load.
+  const [cardSignal, setCardSignal] = useState(0);
+  const onCardsChanged = useCallback(() => setCardSignal(n => n + 1), []);
   // The usage roll-up is light and needed by BOTH Overview (estimated cost) and
   // Usage (stat grid) — fetch on open. The per-sandbox breakdown (up to 200 rows)
   // is only shown on the Usage sub-tab, so fetch it LAZILY the first time that tab
   // is opened rather than on every Billing open — that's what made billing slow.
+  // Skipped entirely for a member: this is the ORG-wide cost roll-up and the
+  // member view renders none of it, so fetching it would be pulling org money
+  // data for a page that has no place to put it.
   useEffect(() => {
     setUsage(null);
     setBySandbox(null);
+    if (!canManage) return;
     api.get('/v1/billing/usage').then(setUsage).catch(e => setErr(String(e?.message || e)));
-  }, [api, authedAt]);
+  }, [api, authedAt, canManage]);
   useEffect(() => {
     if (sub !== 'usage' || bySandbox) return;
     api.get('/v1/billing/usage?group=sandbox&limit=200').then(setBySandbox).catch(() => {});
   }, [api, authedAt, sub, bySandbox]);
+
+  // A plain member gets ONE page, not a trimmed copy of the owner's three.
+  // Every surface behind these sub-tabs is org money: Overview is the wallet +
+  // the purchase ledger, Usage is the org-wide cost roll-up, Limits is the org
+  // cap. None of it is theirs, none of it is actionable for them, and the
+  // balance in particular reads as spendable when it is not. Their own cap and
+  // spend is the whole story, so that is the whole page.
+  //
+  // BillingBanners is inlined rather than reusing the `banners` const below,
+  // which is declared after this branch. With canManage false it renders only
+  // the verify-your-email strip (the add-a-card strip is owner/admin gated) —
+  // which is correct here: email verification is per-user, so it is the one
+  // billing nudge a member can actually act on.
+  if (!canManage) {
+    return h(React.Fragment, null,
+      h(BillingBanners, { api, me, canManage, authedAt, reloadKey: cardSignal }),
+      h(MemberSpendPanel, { api, authedAt }),
+    );
+  }
 
   // Sub-tabs — same look as the sandbox detail panel's right-pane tabs. Only one
   // section shows at a time so Billing isn't an overwhelming stack.
@@ -4418,28 +5762,43 @@ function Billing({ api, authedAt, canManage, initialSub }) {
         style: sub === id ? { boxShadow: 'inset 0 -1px 0 currentColor' } : undefined,
       }, label)));
 
+  // Two quiet, actionable strips ABOVE the sub-tabs, so they are the first thing
+  // read on every Billing sub-tab and never scroll away under a section.
+  const banners = h(BillingBanners, { api, me, canManage, authedAt, reloadKey: cardSignal });
+
   // Limits is self-contained (its own fetch) — don't gate it on billing usage.
-  if (sub === 'limits') return h(React.Fragment, null, tabBar,
+  if (sub === 'limits') return h(React.Fragment, null, banners, tabBar,
     h(LimitsPanel, { api, authedAt, canManage }),
     // Per-member caps are an owner/admin allocation tool — the GET 403s for members.
     canManage && h(MemberCapsPanel, { api, authedAt }));
   // Overview (default) — render CreditsPanel IMMEDIATELY so the balance + add-credits
   // panel (its own parallel fetch) loads without waiting behind the usage roll-up.
-  // The estimated-cost card fills in when usage arrives. This is what made billing
-  // feel slow: the whole page used to block on the usage query first.
+  // The 30-day spend beside the balance fills in when usage arrives. This is what
+  // made billing feel slow: the whole page used to block on the usage query first.
   if (sub === 'overview') {
     const oTotal = usage ? (usage.total_usd ?? usage.totalUsd ?? 0) : null;
     const oSince = usage?.since ? new Date(usage.since) : null;
     return h(React.Fragment, null,
+      banners,
       tabBar,
-      h(CreditsPanel, { api, authedAt, canManage }),
+      h(CreditsPanel, { api, authedAt, canManage, orgId, onCardsChanged }),
+      // ── estimated cost ── its own card at the foot of the tab, which is where
+      // it was before it was briefly folded into the balance card. It answers a
+      // different question from the balance and it arrives on a separate fetch,
+      // so it skeletons in down here without holding anything above it up.
+      // The window caveat is load-bearing: this is a ROLLING 30 days while the
+      // Limits tab counts the calendar month in UTC, and on the 2nd of the month
+      // the two differ by ~30x.
       h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4 flex items-baseline gap-4' },
         h('div', null,
-          h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'estimated cost'),
+          h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'estimated cost · last 30 days'),
           oTotal == null
             ? (err ? h('div', { className: 'text-zinc-600 text-[15px] py-1' }, '—')
-                   : h('div', { className: 'text-4xl' }, h('span', { className: 'skeleton', style: { display: 'inline-block', width: '150px', height: '1em', verticalAlign: 'middle' } })))
+                   : h('div', { className: 'text-4xl' },
+                       h('span', { className: 'skeleton', style: { display: 'inline-block', width: '150px', height: '1em', verticalAlign: 'middle' } })))
             : h('div', { className: 'text-4xl text-brand-400 tabular-nums' }, '$', Number(oTotal).toFixed(4)),
+          h('div', { className: 'text-[11px] text-zinc-600 mt-1.5' },
+            'Rolling window. The Limits tab counts the calendar month (UTC).'),
         ),
         oSince && h('div', { className: 'text-[11px] text-zinc-600 ml-auto' },
           'since ', oSince.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })),
@@ -4447,8 +5806,8 @@ function Billing({ api, authedAt, canManage, initialSub }) {
     );
   }
   // Usage sub-tab needs the full usage roll-up.
-  if (err) return h(React.Fragment, null, tabBar, h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, err));
-  if (!usage) return h(React.Fragment, null, tabBar,
+  if (err) return h(React.Fragment, null, banners, tabBar, h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, err));
+  if (!usage) return h(React.Fragment, null, banners, tabBar,
     h('div', { className: 'fade-in' },
       // mirror the loaded usage layout: chart controls + 240px chart, the
       // exact 3-up stat grid, then the by-sandbox + by-event tables — so the
@@ -4491,6 +5850,7 @@ function Billing({ api, authedAt, canManage, initialSub }) {
 
   // Usage sub-tab — the history chart + stat grid + per-sandbox / per-event tables.
   if (sub === 'usage') return h(React.Fragment, null,
+    banners,
     tabBar,
     h(UsageHistoryChart, { api, authedAt }),
     h('div', { className: 'grid grid-cols-3 gap-px bg-zinc-900 frame mb-4' },
@@ -4509,7 +5869,7 @@ function Billing({ api, authedAt, canManage, initialSub }) {
 
   // Overview is handled above (before the usage gate) so its credits panel loads
   // in parallel; nothing else falls through here.
-  return h(React.Fragment, null, tabBar);
+  return h(React.Fragment, null, banners, tabBar);
 }
 
 // Per-sandbox cost table — sortable, default cost desc. Driven by
@@ -4573,6 +5933,14 @@ function BillingByEventTable({ byEvent }) {
   );
   const { sorted, sort, onSort } = useSorted(rows, 'micros', 'desc');
   const pg = usePaged(sorted, 10, `${sort.key}:${sort.dir}`);
+  // An empty roll-up used to render a header row over an empty body, which reads
+  // as a broken table rather than "nothing metered yet".
+  if (!rows.length) return h('div', { className: 'frame py-8 mb-2' },
+    h(EmptyState, {
+      art: EaArt.card(), delay: -1,
+      title: 'Nothing metered yet.',
+      hint: 'per-event costs appear here once sandboxes run',
+    }));
   return h(React.Fragment, null,
     h('div', { className: 'frame overflow-x-auto' },
       h('table', { className: 'w-full data-table' },
@@ -5725,7 +7093,11 @@ function CreateKeyDrawer({ api, resources, onClose, onCreated }) {
         onChange: e => setName(e.target.value), onKeyDown: e => { if (e.key === 'Enter') submit(); },
       })),
     h(Field, { label: 'Expires', hint: 'Leave empty for a key that never expires.' },
-      h('input', { type: 'date', className: 'input w-full', value: expires, min: tomorrow, onChange: e => setExpires(e.target.value) })),
+      h(DatePicker, {
+        value: expires, min: tomorrow, onChange: setExpires,
+        placeholder: 'Never expires', 'aria-label': 'Expiry date',
+        presets: [{ label: '30 days', days: 30 }, { label: '90 days', days: 90 }, { label: '1 year', days: 365 }],
+      })),
     h(Field, { label: 'Access', className: 'mb-0' },
       h(Segmented, {
         full: true, value: mode, onChange: setMode, ariaLabel: 'Access level',
@@ -6167,6 +7539,9 @@ function PendingPurchaseWatcher({ api, me, canManage, onGranted, visible }) {
         // on every tick/reload, so the green strip never expired (live bug:
         // "$5 added keeps staying in the header").
         if (r.clearAt) continue;
+        // `expired` is terminal too — Stripe will never revive that session, so
+        // stop polling but keep the record so the strip can explain it.
+        if (r.state === 'expired') continue;
         const age = Date.now() - (r.startedAt || 0);
         if (age > 78 * 3600_000) {   // 72h Stripe retry ladder + margin
           r.state = 'lost'; r.dismissed = false; changed = true;
@@ -6175,6 +7550,7 @@ function PendingPurchaseWatcher({ api, me, canManage, onGranted, visible }) {
         try {
           const j = await api.get('/v1/billing/checkout-session/' + encodeURIComponent(cs), { quiet: true });
           r.failedPolls = 0;
+          r.rateLimited = false;
           if (j.state && j.state !== 'unknown') { r.state = j.state; r.resumeUrl = j.resume_url || null; changed = true; }
           if (j.state === 'granted') {
             r.amountUsd = j.amount_usd; changed = true;
@@ -6187,9 +7563,15 @@ function PendingPurchaseWatcher({ api, me, canManage, onGranted, visible }) {
             }
             r.clearAt = Date.now() + 4000;   // green strip lives ~4s (6s read as lingering)
           }
-          if (j.state === 'expired') { delete stored[cs]; changed = true; }
+          // Expired sessions used to be deleted silently, so the strip just
+          // vanished and the buyer never learned why. Keep the record in a
+          // terminal state and TELL them (it's dismissible).
+          if (j.state === 'expired') { r.state = 'expired'; changed = true; }
         } catch (e) {
           r.failedPolls = (r.failedPolls || 0) + 1; changed = true;
+          // A 429 is the server asking us to slow down, NOT "can't reach the
+          // server" — its own state, and the reschedule below backs off.
+          r.rateLimited = e?.status === 429;
           if (e?.status === 404) { delete stored[cs]; }   // foreign/garbage cs — quiet drop
         }
       }
@@ -6209,8 +7591,16 @@ function PendingPurchaseWatcher({ api, me, canManage, onGranted, visible }) {
       const live = remaining.filter((r) => !r.clearAt);
       let delay;
       if (live.length) {
-        const oldest = Math.min(...live.map((r) => Date.now() - (r.startedAt || 0)));
-        delay = oldest < 30_000 ? 2000 : oldest < 300_000 ? 10_000 : 60_000;
+        // Failures back off exponentially (4s, 8s … capped at 2min). The cadence
+        // used to be age-based only, so a rate-limited or down endpoint got
+        // hammered at 2s for the first 30 seconds and then every 10s.
+        const failed = Math.max(0, ...live.map((r) => r.failedPolls || 0));
+        if (failed > 0) {
+          delay = Math.min(120_000, 2000 * Math.pow(2, Math.min(failed, 6)));
+        } else {
+          const oldest = Math.min(...live.map((r) => Date.now() - (r.startedAt || 0)));
+          delay = oldest < 30_000 ? 2000 : oldest < 300_000 ? 10_000 : 60_000;
+        }
       } else {
         delay = Math.max(300, Math.min(...remaining.map((r) => r.clearAt)) - Date.now() + 100);
       }
@@ -6227,7 +7617,7 @@ function PendingPurchaseWatcher({ api, me, canManage, onGranted, visible }) {
   if (!visible || !mine.length) return null;   // strip renders on Billing only; hooks above always run
 
   const dismiss = (cs) => { const s = lsRead(); delete s[cs]; lsWrite(s); setRecs({ ...s }); };
-  const strip = (cls, body) => h('div', { className: 'frame px-3 py-2 mb-5 flex items-center justify-between gap-3 ' + cls }, body);
+  const strip = (cls, body, key) => h('div', { key, className: 'frame px-3 py-2 mb-5 flex items-center justify-between gap-3 ' + cls }, body);
 
   return h(React.Fragment, null, mine.map(([cs, r]) => {
     const age = Date.now() - (r.startedAt || 0);
@@ -6247,21 +7637,31 @@ function PendingPurchaseWatcher({ api, me, canManage, onGranted, visible }) {
       h('span', { className: 'flex gap-2' },
         canManage && r.resumeUrl && h('a', { href: r.resumeUrl, className: 'text-[12px] px-2.5 py-1 frame frame-hover text-zinc-200 whitespace-nowrap' }, 'Resume payment'),
         h('button', { onClick: () => dismiss(cs), className: 'text-[12px] px-2.5 py-1 frame frame-hover text-zinc-400 whitespace-nowrap' }, 'Dismiss')));
+    // expired — Stripe closed the session before it was paid. Terminal, and it
+    // used to be deleted silently (the strip just disappeared mid-purchase).
+    if (r.state === 'expired') return h('div', { key: cs, className: 'frame border-zinc-800 bg-zinc-950/40 px-3 py-2 mb-5 flex items-center justify-between gap-3' },
+      h('span', { className: 'text-[12px] text-zinc-400' },
+        'That checkout expired before payment. No charge was made, so start a new one to add credits.'),
+      h('button', { onClick: () => dismiss(cs), className: 'text-[12px] px-2.5 py-1 frame frame-hover text-zinc-400 whitespace-nowrap' }, 'Dismiss'));
     // pending_async — slow rail
     if (r.state === 'pending_async') return strip('border-sky-900/60 bg-sky-950/15', h('span', { className: 'text-[12px] text-sky-300' },
-      'Payment initiated — your payment method takes longer to settle. Credits will be added automatically once it clears.'));
+      'Payment initiated — your payment method takes longer to settle. Credits will be added automatically once it clears.'), cs);
+    // rate-limited — the status endpoint told us to slow down. Not the same thing
+    // as "can't reach the server", and nothing about the payment is at risk.
+    if (r.rateLimited) return strip('border-amber-900/60 bg-amber-950/15', h('span', { className: 'text-[12px] text-amber-300' },
+      'Too many status checks, so we are slowing down. Your payment is unaffected and credits are added automatically.'), cs);
     // network trouble — zero successful polls in a row
     if ((r.failedPolls || 0) >= 3) return strip('border-amber-900/60 bg-amber-950/15', h('span', { className: 'text-[12px] text-amber-300' },
-      "Can't reach the server to confirm your payment — retrying…"));
+      "Can't reach the server to confirm your payment — retrying…"), cs);
     // delayed — >5min without a grant (webhook slow / CP was down)
     if (age > 300_000) return strip('border-amber-900/60 bg-amber-950/15', h('span', { className: 'text-[12px] text-amber-300' },
       r.state === 'processing'
         ? 'Payment approved — confirmation from Stripe is delayed. Credits will be added automatically (retries continue for up to 72 hours). Safe to close this page.'
-        : "We haven't seen confirmation for this checkout yet. If you completed payment, credits will be added automatically — safe to close this page."));
+        : "We haven't seen confirmation for this checkout yet. If you completed payment, credits will be added automatically — safe to close this page."), cs);
     // fresh — confirming. Copy stays conditional until the server has spoken.
     return strip('border-zinc-800 bg-zinc-950/40', h('span', { className: 'text-[12px] text-zinc-300 flex items-center gap-2' },
       h('span', { className: 'inline-block w-3 h-3 border-2 border-zinc-600 border-t-zinc-200 rounded-full animate-spin' }),
-      r.state === 'processing' ? 'Payment approved — adding your credits…' : 'Confirming your payment with Stripe…'));
+      r.state === 'processing' ? 'Payment approved — adding your credits…' : 'Confirming your payment with Stripe…'), cs);
   }));
 }
 
@@ -6274,6 +7674,11 @@ function PendingPurchaseWatcher({ api, me, canManage, onGranted, visible }) {
 // (flag + allowlist + internal bypass), so the banner never threatens
 // consequences that don't apply. Quiet fetch — a billing hiccup must not
 // toast on every tab.
+//
+// `negative_since` + `grace_minutes` turn "stopped soon" into a real deadline,
+// and once that deadline has passed this is the ONLY place in the product that
+// explains why running sandboxes were stopped. The 60s refetch also ticks the
+// countdown down.
 function LowCreditBanner({ api, authedAt, onGoBilling, canManage }) {
   const [acct, setAcct] = useState(null);
   useEffect(() => {
@@ -6290,19 +7695,39 @@ function LowCreditBanner({ api, authedAt, onGoBilling, canManage }) {
   const bal = Number(acct.balance_usd ?? 0);
   const warn = Number(acct.low_balance_warn_usd ?? 0);
   const out = bal <= 0;
+  const negative = bal < 0;
   if (!out && !(warn > 0 && bal < warn)) return null;
+
+  // Real deadline instead of "soon": the reaper stops running sandboxes once the
+  // balance has been negative for longer than the grace window. grace_minutes 0
+  // means the next reconciler pass, so never render "in 0 minutes".
+  const graceMin = Number(acct.grace_minutes);
+  const negMs = parseTsMs(acct.negative_since);
+  const haveGrace = Number.isFinite(graceMin) && graceMin >= 0;
+  const clock = negative && Number.isFinite(negMs) && haveGrace;
+  const leftMin = clock ? Math.ceil((negMs + graceMin * 60_000 - Date.now()) / 60_000) : null;
+  // Grace elapsed ⇒ the stop has already run. Nothing in the product used to say
+  // this, so a stopped sandbox looked like a platform failure.
+  const fired = clock && leftMin <= 0;
+
+  const headline = fired ? 'Sandboxes stopped: out of credits.'
+    : negative ? `Out of credits: $${fmtUsd(Math.abs(bal))} overdrawn.`
+    : out ? 'Out of credits.'
+    : `Low credits: $${fmtUsd(bal)} left.`;
+  const detail = fired
+    ? 'Running sandboxes were stopped after the grace period. Nothing was deleted: add credits, then start them again.'
+    : clock && leftMin > 0
+      ? `New sandboxes are blocked. Running ones stop in about ${fmtMinutes(leftMin)}.`
+      : out
+        ? (haveGrace && graceMin > 0
+            ? `New sandboxes are blocked. Running ones keep going for about ${fmtMinutes(graceMin)} once the balance goes negative, then stop.`
+            : 'New sandboxes are blocked. Running ones stop once the balance goes negative.')
+        : 'Your sandboxes stop once the balance runs out. Top up to avoid interruption.';
 
   return h('div', { className: 'frame border-red-900/60 bg-red-950/15 px-3 py-2 mb-5 flex items-center justify-between gap-3' },
     h('span', { className: 'text-[12px] text-red-300' },
-      out
-        ? h(React.Fragment, null,
-            h('strong', { className: 'font-medium' }, 'Out of credits.'),
-            h('span', { className: 'text-red-400 ml-2' },
-              'New sandboxes are blocked and running ones will be stopped soon. Add credits to keep things running.'))
-        : h(React.Fragment, null,
-            h('strong', { className: 'font-medium' }, `Low credits — $${bal.toFixed(2)} left.`),
-            h('span', { className: 'text-red-400 ml-2' },
-              'Your sandboxes stop once the balance runs out. Top up to avoid interruption.')),
+      h('strong', { className: 'font-medium' }, headline),
+      h('span', { className: 'text-red-400 ml-2' }, detail),
     ),
     // Members can't buy (server 403s POST /checkout; CreditsPanel shows the
     // same wall) — don't dead-end them on a CTA they can't complete.
@@ -6477,6 +7902,67 @@ function App() {
     })();
   }, [sessionAuthed, inviteHandled, api]);
 
+  // Return leg of the email-verification link. The callbackURL we send is
+  // `${origin}/dashboard?verified=1&tab=billing` (absolute and fragment-free —
+  // see the send site for why), so Better Auth drops the user back here with the
+  // flag already flipped. All this does is clear the params, restore the tab, say
+  // so, and bump authedAt to re-read /me (the "email not verified" banner and the
+  // plan signals both hang off that snapshot).
+  //
+  // `verified`/`tab` are OURS and get deleted whenever this is our return. `error`
+  // is NOT ours by name: it is generic enough that a future redirect could use it,
+  // so it is only consumed when it arrives WITH `verified`, or when the code is
+  // one Better Auth emits here. Every other handler follows the same discipline
+  // (the card return owns `card`/`card_cs`, the purchase watcher owns
+  // `billing`/`cs`, the share link owns `invite`) — a shared param name used to
+  // mean whichever effect ran first ate the other's return and the user got no
+  // feedback at all.
+  useEffect(() => {
+    if (!sessionAuthed || typeof window === 'undefined') return;
+    const q = new URLSearchParams(location.search);
+    const flag = q.get('verified');
+    // QUERY STRING only. Better Auth appends `error=<CODE>` to the callbackURL,
+    // and the codes are uppercase: TOKEN_EXPIRED, INVALID_TOKEN, USER_NOT_FOUND.
+    // The last one names neither "token" nor "verif", so it is matched by name —
+    // leaving it in the URL would strand the user with no explanation at all.
+    const errCode = q.get('error') || '';
+    const ourError = !!errCode && (flag != null || /token|verif|user_not_found/i.test(errCode));
+    if (flag == null && !ourError) return;
+    // No #fragment survives the round trip, so the tab rides back as a query
+    // param. Only a KNOWN key is honoured; anything else is dropped rather than
+    // dumped on the "unknown tab" screen. Setting it here also re-syncs the hash,
+    // because the tab→hash effect below runs off this same state.
+    const wantTab = q.get('tab');
+    const knownTab = !!wantTab && Object.prototype.hasOwnProperty.call(TAB_META, wantTab);
+    const u = new URL(location.href);
+    if (flag != null) u.searchParams.delete('verified');
+    if (ourError) u.searchParams.delete('error');
+    u.searchParams.delete('tab');
+    // The tab has to be written into the FRAGMENT here, in the SAME
+    // replaceState. setTab on its own loses a race and the user lands back on
+    // Sandboxes (observed, not theorised): the tab→hash effect above is declared
+    // first, so on the commit where sessionAuthed flips it runs with the still
+    // default tab, sets `#sandboxes`, and QUEUES a hashchange. Our setTab lands
+    // next, but that queued event fires afterwards and its handler sets the tab
+    // straight back from the hash. replaceState fires no hashchange, so writing
+    // the fragment and the state together leaves the two agreeing either way.
+    if (knownTab) u.hash = wantTab;
+    history.replaceState({}, '', u.toString());
+    if (knownTab) setTab(wantTab);
+    if (ourError) {
+      toast.error('That verification link did not work. Send a new one from the Billing tab.');
+      return;
+    }
+    if (flag === '1') {
+      // Deliberately neutral. Better Auth adds no success param of its own, and an
+      // already-verified user clicking an old link short-circuits to this SAME
+      // redirect — so "just verified" would be wrong on a re-click. Stating the
+      // end state is true either way, and re-reading /me is idempotent.
+      toast.success('Email address confirmed.');
+      setAuthedAt(Date.now());
+    }
+  }, [sessionAuthed]);
+
   if (sessionAuthed === null) {
     return h('div', { className: (resolvedTheme === 'light' ? 'pt-light ' : '') + 'min-h-screen flex items-center justify-center text-zinc-600 text-[13px]' }, 'loading…');
   }
@@ -6514,13 +8000,19 @@ function App() {
     if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
     body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Cluster management moved to ', h('a', { href: '/_admin/', className: 'underline' }, '/_admin/'), '.');
   }
-  else if (tab === 'billing')   body = h(Billing,   { api, authedAt, canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin' });
-  else if (tab === 'limits')    body = h(Billing,   { api, authedAt, canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin', initialSub: 'limits' });   // Limits folded into Billing's sub-tabs; deep-link lands on it
+  // orgId is threaded down to CreditsPanel so a checkout can record its pending
+  // session (keyed by org) BEFORE redirecting to Stripe.
+  // `me` rides along for the banners at the top of the tab: the email-verification
+  // one is a per-user signal, not an org one.
+  else if (tab === 'billing')   body = h(Billing,   { api, me, authedAt, orgId: me?.orgId, canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin' });
+  else if (tab === 'limits')    body = h(Billing,   { api, me, authedAt, orgId: me?.orgId, canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin', initialSub: 'limits' });   // Limits folded into Billing's sub-tabs; deep-link lands on it
   else if (tab === 'apikeys')   body = h(ApiKeys,  { api, me, authedAt });
   else if (tab === 'webhooks')  body = h(Webhooks,  { api, authedAt });
   else if (tab === 'audit')     body = h(AuditLog,  { api, me, authedAt });
-  else if (tab === 'organization') body = h(OrganizationTab, { api, me, toast, confirm, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe });
-  else if (tab === 'members')   body = h(OrganizationTab, { api, me, toast, confirm, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe, view: 'members' });
+  // `platformAdmin` is the PLATFORM role (me.role), not the org role — the plan
+  // panel that lives on this tab needs to tell an operator apart from an owner.
+  else if (tab === 'organization') body = h(OrganizationTab, { api, me, toast, confirm, authedAt, platformAdmin: me?.role === 'admin', onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe });
+  else if (tab === 'members')   body = h(OrganizationTab, { api, me, toast, confirm, authedAt, platformAdmin: me?.role === 'admin', onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe, view: 'members' });
   else if (tab === 'account')   body = h(Account,   { api, me, onLogout: logout, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe });
   else body = h('div', { className: 'text-zinc-500' }, 'unknown tab');
 

@@ -17,6 +17,7 @@ import { Hono } from 'hono';
 import { sandboxesRoute } from '../../api/sandboxes';
 import { auditSafetyNet } from '../../audit';
 import { isOverLimit } from '../../spendLimits';
+import { isOrgTombstoned } from '../../orgTombstone';
 import { isUserOverLimit } from '../../userSpendLimits';
 import { scopeAllows } from '../../scopes';
 import type { AuthCtx } from './types';
@@ -60,14 +61,26 @@ dispatcher.use('*', async (c, next) => {
   }, 403);
 });
 
-// 2) Spend-limit gate — mirrors server.ts. Spend-INCREASING methods (POST/PUT/
-//    PATCH) are refused with 402 when the org (or acting user) is over its hard
-//    limit; GET/HEAD/DELETE stay open. Admins exempt. Fail-open on unknown org.
+// 2) Soft-delete + spend-limit gate — mirrors server.ts. Spend-INCREASING
+//    methods (POST/PUT/PATCH) are refused when the org is deleted, or when the
+//    org (or acting user) is over its hard limit; GET/HEAD/DELETE stay open.
+//    Admins exempt. Fail-open on unknown org.
+//
+//    The tombstone half MUST be here and not only in the /v1 middleware: this
+//    plane is mounted outside /v1 (server.ts registers /api/e2b, /api/daytona,
+//    /sandbox), so the native gate never runs for it. Without this, a
+//    soft-deleted org could still drive its sandboxes through the vendor
+//    surface — setting auto-stop, exec'ing, writing files — while the identical
+//    native call returned 410. Only the handful of handlers carrying their own
+//    inline creditGate check were covered; everything else was open.
 dispatcher.use('*', async (c, next) => {
   const method = c.req.method;
   if (method === 'GET' || method === 'HEAD' || method === 'DELETE') return next();
   const auth = c.get('auth');
   if (!auth || auth.role === 'admin') return next();
+  if (await isOrgTombstoned(auth.orgId)) {
+    return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+  }
   if (isOverLimit(auth.orgId)) {
     return c.json({ error: 'usage limit reached', code: 'usage_limit_exceeded' }, 402);
   }

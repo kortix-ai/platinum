@@ -9,7 +9,7 @@
 import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
-import { makeOrg } from './test/factories';
+import { makeOrg, cleanupOrg } from './test/factories';
 import { addCredits, useCredits, grantTrialCredits, getAccount } from './credits';
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -28,30 +28,30 @@ beforeAll(async () => {
 
 afterAll(async () => {
   if (!pg) return;
-  await pg`DELETE FROM bauth_organization WHERE id = ${ORG}`; // cascades account + ledger
+  await cleanupOrg(pg, ORG);
   await pg.end();
 });
 
 dbTest('grant → debit past zero → negative_since stamps; further debit keeps the ORIGINAL stamp', async () => {
-  await addCredits({ orgId: ORG, amountMicros: 1_000_000, type: 'grant', description: 'seed' });
+  await addCredits({ orgId: ORG, amountMicros: 1_000_000, type: 'grant', description: 'seed', idempotencyKey: `test-seed:${ORG}` });
   expect(await negSince()).toBeNull();                     // positive: no stamp
 
-  await useCredits({ orgId: ORG, amountMicros: 1_500_000 });  // → -0.50
+  await useCredits({ orgId: ORG, amountMicros: 1_500_000, idempotencyKey: `test-use1:${ORG}` });  // → -0.50
   const first = await negSince();
   expect(first).not.toBeNull();                            // crossed below zero: stamped
 
-  await useCredits({ orgId: ORG, amountMicros: 200_000 });    // → -0.70, still negative
+  await useCredits({ orgId: ORG, amountMicros: 200_000, idempotencyKey: `test-use2:${ORG}` });    // → -0.70, still negative
   const second = await negSince();
   expect(second?.getTime()).toBe(first!.getTime());        // clock NOT reset by further bleed
 });
 
 dbTest('top-up back above zero clears negative_since; exact zero also clears', async () => {
-  await addCredits({ orgId: ORG, amountMicros: 5_000_000, type: 'purchase', description: 'topup' }); // → +4.30
+  await addCredits({ orgId: ORG, amountMicros: 5_000_000, type: 'purchase', description: 'topup', idempotencyKey: `test-topup:${ORG}` }); // → +4.30
   expect(await negSince()).toBeNull();
 
   // Drive to exactly 0 — the reaper keys on balance < 0, so 0 must be clean.
   const acct = await getAccount(ORG);
-  await useCredits({ orgId: ORG, amountMicros: acct.balanceMicros });
+  await useCredits({ orgId: ORG, amountMicros: acct.balanceMicros, idempotencyKey: `test-use3:${ORG}` });
   expect((await getAccount(ORG)).balanceMicros).toBe(0);
   expect(await negSince()).toBeNull();
 });

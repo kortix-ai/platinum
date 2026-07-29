@@ -15,7 +15,7 @@
 // change propagates fleet-wide within REFRESH_MS.
 
 import { db } from './db/client';
-import { appConfig } from './db/schema';
+import { appConfig, orgAutoTier } from './db/schema';
 import { eq } from 'drizzle-orm';
 import { DEFAULT_REGIONS } from './regionsDefault';
 
@@ -27,6 +27,257 @@ interface CfgDef {
   max?: number;
   category: string;
   description: string;
+  /**
+   * Per-key SHAPE check, run after the coarse type/bounds test passes. Return an
+   * operator-readable error message, or null when the value is acceptable.
+   *
+   * This exists because `type:'json'` only ever asserted "is a non-null object",
+   * which let structurally broken money config through: a credit pack with
+   * `bonus_pct:"oops"` charged the card and granted NaN → zero credit (the
+   * webhook still 200s, so Stripe never retries and the money is simply gone),
+   * and `bonus_pct:1e9` granted $100,000,010 for $10. Enforced on BOTH the write
+   * path (setConfig → 400) and the load path (a bad row is ignored + logged, and
+   * the code default is used — fail-safe, same as an out-of-bounds number).
+   */
+  validate?: (v: unknown) => string | null;
+}
+
+// ── shape validators ───────────────────────────────────────────────────────
+// Pure, exported for tests. Each returns null when the value is fine, else an
+// operator-readable reason. They must be TOTAL: any input, including strings,
+// null, nested junk and NaN, has to produce a message rather than throw.
+
+const isFinNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+const j = (v: unknown) => { try { return JSON.stringify(v) ?? String(v); } catch { return String(v); } };
+
+/**
+ * billing.credit_packs — the array the dashboard renders and the Stripe checkout
+ * prices from. Every field is load-bearing on a money path, so all of them are
+ * checked: a non-string/empty `id` breaks pack lookup at claim time, a duplicate
+ * `id` makes which-pack-you-bought ambiguous, a non-positive/non-finite `usd`
+ * mints a bogus Checkout line, and a non-finite or out-of-range `bonus_pct`
+ * either grants NOTHING for a real charge (NaN) or grants an absurd fortune.
+ */
+export function validateCreditPacks(v: unknown): string | null {
+  if (!Array.isArray(v)) return `must be an ARRAY of packs [{"id":"starter","usd":10}], got ${j(v)}`;
+  const seen = new Set<string>();
+  for (let i = 0; i < v.length; i++) {
+    const p = v[i] as any;
+    const at = `credit_packs[${i}]`;
+    if (p === null || typeof p !== 'object' || Array.isArray(p)) return `${at} must be an object, got ${j(p)}`;
+    if (typeof p.id !== 'string' || p.id.trim() === '') return `${at}.id must be a non-empty string, got ${j(p.id)}`;
+    if (seen.has(p.id)) return `${at}.id ${j(p.id)} is a DUPLICATE — pack ids must be unique (a purchase is claimed by id)`;
+    seen.add(p.id);
+    if (!isFinNum(p.usd) || p.usd <= 0) return `${at} (${p.id}).usd must be a finite number > 0, got ${j(p.usd)}`;
+    if ('bonus_pct' in p && p.bonus_pct !== undefined) {
+      if (!isFinNum(p.bonus_pct)) {
+        return `${at} (${p.id}).bonus_pct must be a finite NUMBER in [0, 100] (or omit the field), got ${j(p.bonus_pct)}`
+          + ' — a non-numeric bonus makes the granted credit NaN, so the customer is charged in full and receives ZERO credit';
+      }
+      if (p.bonus_pct < 0 || p.bonus_pct > 100) {
+        return `${at} (${p.id}).bonus_pct must be within [0, 100], got ${p.bonus_pct}`
+          + ' — a negative bonus grants less than was paid, and an oversized one grants a fortune for pocket change';
+      }
+    }
+  }
+  return null;
+}
+
+/** billing.custom_amount — the "enter any amount" top-up bounds. */
+export function validateCustomAmount(v: unknown): string | null {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) {
+    return `must be an object {"enabled":bool,"min_usd":N,"max_usd":M}, got ${j(v)}`;
+  }
+  const o = v as any;
+  if (typeof o.enabled !== 'boolean') return `.enabled must be a boolean, got ${j(o.enabled)}`;
+  if (!isFinNum(o.min_usd) || o.min_usd <= 0) return `.min_usd must be a finite number > 0, got ${j(o.min_usd)}`;
+  if (!isFinNum(o.max_usd)) return `.max_usd must be a finite number, got ${j(o.max_usd)}`;
+  if (o.max_usd < o.min_usd) return `.max_usd (${o.max_usd}) must be >= .min_usd (${o.min_usd})`;
+  return null;
+}
+
+/** billing.enforce_org_allowlist — org ids only; anything else is a typo. */
+export function validateOrgIdList(v: unknown): string | null {
+  if (!Array.isArray(v)) return `must be an ARRAY of org ids ["org_..."], got ${j(v)}`;
+  for (let i = 0; i < v.length; i++) {
+    const s = v[i];
+    if (typeof s !== 'string' || !/^[A-Za-z0-9_-]+$/.test(s)) {
+      return `entry [${i}] must be an org id matching /^[A-Za-z0-9_-]+$/, got ${j(s)}`;
+    }
+  }
+  return null;
+}
+
+/** billing.tier_upgrade_mode — exactly "observe" or "enforce" (nothing else). */
+export function validateTierMode(v: unknown): string | null {
+  if (v !== 'observe' && v !== 'enforce') return `must be exactly "observe" or "enforce", got ${j(v)}`;
+  return null;
+}
+
+/** billing.tier_eligibility_started_at — "" (no cutoff) or an ISO-8601 timestamp. */
+export function validateEligibilityStartedAt(v: unknown): string | null {
+  if (typeof v !== 'string') return `must be a string ("" for no cutoff, else an ISO-8601 timestamp), got ${j(v)}`;
+  if (v.trim() === '') return null;
+  if (!Number.isFinite(Date.parse(v))) return `must be "" or a valid ISO-8601 timestamp, got ${j(v)}`;
+  return null;
+}
+
+/** billing.tier_ladder — ordered rungs [{tier,rank,requires}]; fail closed on any malformation. */
+// Fields that MUST be a non-negative finite number when present. Deliberately
+// not an exhaustive schema: see the note on unknown fields below.
+const TIER_NUMERIC_FIELDS = new Set([
+  'inflight', 'templates', 'sandboxes', 'maxCpu', 'maxRamMb', 'maxDiskGb',
+  'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb',
+  'maxRetentionDays', 'auditMaxRows', 'auditMaxAgeDays',
+]);
+
+// Per-org feature gates that live in the SAME map and are booleans, not caps:
+// appsEnabled() reads `apps !== false` and volumesEnabled() reads
+// `volumes !== false` (config.ts, and the flags.apps_enabled /
+// flags.volumes_enabled descriptions). A validator that only understood numbers
+// would reject the documented dark-launch value {"apps": false}.
+const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'volumes']);
+
+/**
+ * Why unknown fields are ACCEPTED here.
+ *
+ * configValidationError is not only the write gate — loadConfig runs it on every
+ * refresh and, when it fails, drops THE WHOLE KEY and falls back to the code
+ * default. So an over-strict validator does not reject one bad entry, it
+ * silently reverts every org's overrides (or every tier) platform-wide, on a
+ * console.warn. That is a far worse outcome than the typo it would have caught,
+ * and this list falling behind the code is not hypothetical: `apps`, `volumes`
+ * and `sandboxes` are all live fields that an "exhaustive" list missed.
+ *
+ * So: validate the VALUE of fields we know, and the overall shape. Do not
+ * pretend to own the field set.
+ */
+function checkLimitField(at: string, field: string, raw: unknown): string | null {
+  if (TIER_BOOL_OR_NUMERIC_FIELDS.has(field)) {
+    if (typeof raw === 'boolean') return null;
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) return null;
+    return `${at}.${field} must be a boolean or a non-negative finite number, got ${j(raw)}`;
+  }
+  if (TIER_NUMERIC_FIELDS.has(field)) {
+    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) {
+      return `${at}.${field} must be a non-negative finite number, got ${j(raw)}`;
+    }
+  }
+  return null;
+}
+
+/**
+ * limits.tiers — { "<tierName>": { inflight, maxCpu, ... } }.
+ *
+ * Unvalidated until now, unlike billing.tier_ladder right below it. The
+ * resolvers are defensive (a garbage bundle falls through to the defaults), so
+ * a typo did not crash anything — it silently gave the org DIFFERENT quotas
+ * than the operator typed, with no feedback at write time. That is the worst
+ * kind of config bug: it looks applied.
+ */
+export function validateTiers(v: unknown): string | null {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) {
+    return `must be an OBJECT of {"<tier>":{...}}, got ${j(v)}`;
+  }
+  for (const [name, bundle] of Object.entries(v as Record<string, unknown>)) {
+    const at = `tiers[${JSON.stringify(name)}]`;
+    if (name.trim() === '') return `${at}: tier name must be a non-empty string`;
+    if (bundle === null || typeof bundle !== 'object' || Array.isArray(bundle)) {
+      return `${at} must be an object of numeric caps, got ${j(bundle)}`;
+    }
+    for (const [field, raw] of Object.entries(bundle as Record<string, unknown>)) {
+      const bad = checkLimitField(at, field, raw);
+      if (bad) return bad;
+    }
+  }
+  return null;
+}
+
+/**
+ * limits.org_overrides — { "<orgId>": { tier?: string, <numeric fields> } }.
+ *
+ * `tier` must be a STRING. It was previously copied straight into the
+ * /v1/auth/orgs/quota response, so writing {"tier":12345} served a raw number
+ * where the documented shape is string|null.
+ */
+export function validateOrgOverrides(v: unknown): string | null {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) {
+    return `must be an OBJECT keyed by org id, got ${j(v)}`;
+  }
+  for (const [orgId, entry] of Object.entries(v as Record<string, unknown>)) {
+    const at = `org_overrides[${JSON.stringify(orgId)}]`;
+    if (!/^[A-Za-z0-9_-]+$/.test(orgId)) return `${at}: org id must match [A-Za-z0-9_-]+`;
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      return `${at} must be an object, got ${j(entry)}`;
+    }
+    for (const [field, raw] of Object.entries(entry as Record<string, unknown>)) {
+      if (field === 'tier') {
+        // The one field that was actually leaking: a non-string tier was copied
+        // straight into GET /v1/auth/orgs/quota, whose shape is string|null.
+        if (typeof raw !== 'string' || raw.trim() === '') {
+          return `${at}.tier must be a non-empty string naming a tier, got ${j(raw)}`;
+        }
+        continue;
+      }
+      const bad = checkLimitField(at, field, raw);
+      if (bad) return bad;
+    }
+  }
+  return null;
+}
+
+export function validateTierLadder(v: unknown): string | null {
+  if (!Array.isArray(v)) return `must be an ARRAY of rungs [{"tier":"t1","rank":1,"requires":{...}}], got ${j(v)}`;
+  const tiers = new Set<string>();
+  const ranks = new Set<number>();
+  for (let i = 0; i < v.length; i++) {
+    const r = v[i] as any;
+    const at = `tier_ladder[${i}]`;
+    if (r === null || typeof r !== 'object' || Array.isArray(r)) return `${at} must be an object, got ${j(r)}`;
+    if (typeof r.tier !== 'string' || r.tier.trim() === '') return `${at}.tier must be a non-empty string, got ${j(r.tier)}`;
+    if (tiers.has(r.tier)) return `${at}.tier ${j(r.tier)} is a DUPLICATE — tier names must be unique`;
+    tiers.add(r.tier);
+    if (!Number.isInteger(r.rank)) return `${at}.rank must be a finite INTEGER, got ${j(r.rank)}`;
+    if (ranks.has(r.rank)) return `${at}.rank ${r.rank} is a DUPLICATE — ranks order the ladder and must be unique`;
+    ranks.add(r.rank);
+    const req = r.requires;
+    if (req !== undefined) {
+      if (req === null || typeof req !== 'object' || Array.isArray(req)) return `${at}.requires must be an object, got ${j(req)}`;
+      if ('emailVerified' in req && typeof req.emailVerified !== 'boolean') return `${at}.requires.emailVerified must be a boolean`;
+      if ('savedCard' in req && typeof req.savedCard !== 'boolean') return `${at}.requires.savedCard must be a boolean`;
+      if (req.cashPaidCents !== undefined && (!Number.isSafeInteger(req.cashPaidCents) || req.cashPaidCents < 0)) {
+        return `${at}.requires.cashPaidCents must be a non-negative safe integer (cents), got ${j(req.cashPaidCents)}`;
+      }
+      if (req.window !== undefined && req.window !== 'cumulative' && req.window !== 'rolling30d') {
+        return `${at}.requires.window must be "cumulative" or "rolling30d", got ${j(req.window)}`;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * pricing.*_micros — must be a WHOLE, non-negative µ$ amount.
+ *
+ * Every emit path reads these as `Math.round(cfgNumber(...))` (billing.ts
+ * emitUptimeRow / emitStorageRow / the estimator), so a fractional rate is
+ * silently truncated: 0.4 µ$ becomes 0 and that resource then bills FREE for the
+ * whole fleet, with nothing in the logs. 0 is deliberately still allowed — "this
+ * resource is free" is a legitimate policy — the bug being closed is the silent
+ * truncation of a value the operator believed was in effect.
+ */
+export function validateMicrosPrice(unit: string): (v: unknown) => string | null {
+  return (v: unknown): string | null => {
+    if (!isFinNum(v)) return `must be a finite number of µ$ ${unit}, got ${j(v)}`;
+    if (!Number.isInteger(v)) {
+      return `must be a WHOLE number of µ$ ${unit} — got ${v}, which every billing emit path rounds`
+        + ` (Math.round) to ${Math.round(v)}${Math.round(v) === 0 ? ', i.e. this resource would bill FREE fleet-wide' : ''}.`
+        + ' 1 µ$ = $0.000001; use 0 only if you intend the resource to be free.';
+    }
+    if (!Number.isSafeInteger(v)) return `must be a safe integer number of µ$ ${unit}, got ${j(v)}`;
+    if (v < 0) return `must be >= 0 µ$ ${unit}, got ${v}`;
+    return null;
+  };
 }
 
 // The ONLY settable keys. Defaults MUST equal the current hardcoded/env value.
@@ -38,9 +289,11 @@ export const REGISTRY: Record<string, CfgDef> = {
   //   cpu 10 µ$/vCPU-s   = $0.036/vCPU-hr  (~28% under)
   //   ram 4 µ$/GiB-s     = $0.0144/GiB-hr  (~11% under)
   //   storage 90 µ$/GiB-h= $0.065/GiB-month (~17% under)
-  'pricing.cpu_second_micros':       { type: 'number', default: 10, min: 0, max: 1e7, category: 'pricing', description: 'µ$ per vCPU-second' },
-  'pricing.ram_gib_second_micros':   { type: 'number', default: 4,  min: 0, max: 1e6, category: 'pricing', description: 'µ$ per GiB-second' },
-  'pricing.storage_gb_hour_micros':  { type: 'number', default: 90, min: 0, max: 1e7, category: 'pricing', description: 'µ$ per GB-hour' },
+  // NOTE the integer validators: the emit paths round these, so a fractional
+  // rate silently bills FREE. min stays 0 (a free resource is a valid policy).
+  'pricing.cpu_second_micros':       { type: 'number', default: 10, min: 0, max: 1e7, category: 'pricing', description: 'µ$ per vCPU-second (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per vCPU-second') },
+  'pricing.ram_gib_second_micros':   { type: 'number', default: 4,  min: 0, max: 1e6, category: 'pricing', description: 'µ$ per GiB-second (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per GiB-second') },
+  'pricing.storage_gb_hour_micros':  { type: 'number', default: 90, min: 0, max: 1e7, category: 'pricing', description: 'µ$ per GB-hour (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per GiB-hour') },
   // ── competitor benchmark + profitability model (admin Finance panel). These do
   // NOT change live billing — they drive the read-only pricing/margin view.
   // Reference rates seeded from a representative market competitor (2026):
@@ -100,10 +353,23 @@ export const REGISTRY: Record<string, CfgDef> = {
   // namespace 404s and no apps code, service, or DB query runs (feature invisible).
   // Per-org dark-launch via limits.org_overrides[orgId].apps. See appsEnabled().
   'flags.apps_enabled': { type: 'boolean', default: false, category: 'flags', description: 'EXPERIMENTAL on-demand app deployments (/v1/apps). OFF = the namespace 404s and no apps code runs. Per-org dark-launch via limits.org_overrides[orgId].apps.' },
+  // Promotions / coupon redemption. OFF = the redeem endpoint 404s and no promo
+  // code can be entered; admins can still create campaigns so they are ready to
+  // launch. Flip on to open public redemption.
+  'flags.promotions': { type: 'boolean', default: false, category: 'flags', description: 'Promo-code redemption (/v1/billing/promotions/redeem). OFF = redemption is closed (404) though admins may still create campaigns. A promo grants FIXED prepaid wallet credit, once per org, within the campaign window.' },
   // Persistent volumes (/v1/volumes). OFF by default → the namespace 404s, is
   // ABSENT from the OpenAPI spec + generated SDKs, and the dashboard tab hides.
   // Per-org override via limits.org_overrides[orgId].volumes. See volumesEnabled().
   'flags.volumes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Persistent volumes (/v1/volumes). OFF = the namespace 404s, is hidden from the OpenAPI spec/SDK, and the dashboard tab is hidden. Per-org override via limits.org_overrides[orgId].volumes.' },
+  // Automatic tier upgrades (tierUpgrade.ts). OFF = the evaluator never runs — no
+  // org is ever moved up a tier and no milestone credit is granted, and the
+  // dashboard shows the current plan without any "unlock next tier" progression.
+  // ON = orgs auto-advance free→t1→t2→t3→t4 as they verify email / add a card /
+  // pay real cash (see billing.tier_ladder), and email-verify / card-link
+  // milestone credits (billing.grant_*_usd) are granted once each. Upgrades-only:
+  // the engine never lowers a tier. Internal orgs and orgs on a manual/non-ladder
+  // tier (pro/enterprise/explicit numbers) are never touched.
+  'flags.tier_auto_upgrade': { type: 'boolean', default: false, category: 'flags', description: 'Automatic tier upgrades + milestone credit grants. OFF = a TRUE KILL SWITCH: the evaluator never runs (no tier changes, no milestone grants, no upgrade CTAs) AND previously-granted auto-tiers are no longer applied — every org reverts to its manual/base limits, so flipping off is a clean rollback. ON = orgs auto-advance free→t1→t2→t3→t4 on email-verify / card-on-file / real cash paid (billing.tier_ladder), reconciling DOWN if a clawback revokes cash (billing.tier_reclaim), and one-time email-verify/card-link credits (billing.grant_*_usd) are granted. Internal + manual-tier (pro/enterprise/explicit) orgs are exempt.' },
   // Vendor-compatibility endpoints — let an unmodified third-party sandbox SDK
   // talk to Platinum by pointing it at us. OFF by default → the compat routes
   // 404 and no compat code runs. Each vendor gates independently. See
@@ -138,6 +404,19 @@ export const REGISTRY: Record<string, CfgDef> = {
   'limits.org_max_cpu':     { type: 'number', default: parseInt(process.env.PT_ORG_MAX_CPU ?? '2'),      min: 1,   max: 16,     category: 'limits', description: 'Default (free-tier) max vCPU per SINGLE sandbox for an unassigned org. Per-tier via limits.tiers[tier].maxCpu, per-org via limits.org_overrides[org].maxCpu.' },
   'limits.org_max_ram_mb':  { type: 'number', default: parseInt(process.env.PT_ORG_MAX_RAM_MB ?? '2048'), min: 128, max: 32768,  category: 'limits', description: 'Default (free-tier) max RAM (MB) per SINGLE sandbox. Per-tier via limits.tiers[tier].maxRamMb.' },
   'limits.org_max_disk_gb': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_DISK_GB ?? '10'),  min: 1,   max: 100,    category: 'limits', description: 'Default (free-tier) max disk (GB) per SINGLE sandbox. Per-tier via limits.tiers[tier].maxDiskGb.' },
+  // How many LIVE organizations one user may own. Counts orgs where the user is
+  // `owner` and the org is not tombstoned, so deleting an org frees a slot and a
+  // user is never permanently stuck at the ceiling by their own cleanup.
+  //
+  // This is the ONLY enforcement of that ceiling. Better Auth's organization
+  // plugin carries an `organizationLimit: 5` (src/auth/index.ts), but it guards
+  // its own POST /api/auth/organization/create, and nothing in this product calls
+  // that route — the dashboard posts to POST /v1/auth/orgs. So the plugin's cap
+  // guarded a door nobody walks through and org creation was unbounded: one
+  // account could loop the endpoint and mint orgs indefinitely, each landing on
+  // the default free-tier allowance. Kept at 5 to match the intent already
+  // written there; raise per deployment rather than per user.
+  'limits.max_orgs_per_user': { type: 'number', default: parseInt(process.env.PT_MAX_ORGS_PER_USER ?? '5'), min: 1, max: 1000, category: 'limits', description: 'Max LIVE organizations a single user may OWN (deleted orgs do not count, so deleting one frees a slot). Enforced on POST /v1/auth/orgs; platform admins are exempt. Orgs a user merely belongs to are never counted.' },
   // Per-ORG AGGREGATE resource pool — the TOTAL vCPU / RAM summed across all of an
   // org's currently-allocated (running/starting/provisioning) sandboxes, the Daytona
   // model. 0 = UNLIMITED (the default, so this is a no-op until a tier/override sets a
@@ -174,8 +453,15 @@ export const REGISTRY: Record<string, CfgDef> = {
   // a tier via limits.org_overrides[orgId].tier; the tier supplies the base caps.
   // Tiers are pure UI/operator convenience — the resolver still reads numbers, so
   // an org can also carry explicit per-field numbers that override its tier.
-  'limits.tiers':             { type: 'json',   default: { free: { inflight: 10, templates: 10, maxCpu: 2, maxRamMb: 2048, maxDiskGb: 10, maxTotalCpu: 32, maxTotalRamMb: 65536, maxTotalDiskGb: 320 }, pro: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000 }, enterprise: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 0, maxTotalRamMb: 0, maxTotalDiskGb: 0 } }, category: 'limits', description: 'Named limit tiers. inflight/templates cap counts; maxCpu/maxRamMb/maxDiskGb cap the SIZE of one sandbox; maxTotalCpu/maxTotalRamMb/maxTotalDiskGb are the AGGREGATE resource pool across all running sandboxes (0 = unlimited — enterprise is unlimited so it never trips). There is NO sandbox-count cap: the max number of sandboxes is derived from pool ÷ per-sandbox min (limits.min_*). Assign an org via limits.org_overrides[orgId].tier; a blank/absent field falls back to the global default.' },
-  'limits.org_overrides':     { type: 'json',   default: {},  category: 'limits', description: 'Per-org limit assignments: {"<orgId>":{"tier":"pro"}} to put an org on a named tier, or explicit {"sandboxes":N,"inflight":M,"templates":T} (explicit numbers override the tier). Absent orgs use the defaults above.' },
+  // The ladder tiers free < t1 < t2 < t3 < t4 are the rungs the automatic
+  // tier-upgrade engine (tierUpgrade.ts, gated by flags.tier_auto_upgrade) climbs
+  // on email-verify / card-on-file / real cash paid — see billing.tier_ladder for
+  // the qualification rules. Each rung is >= the free floor on every dimension, so
+  // an upgrade never reduces an org (upgrades-only). `pro`/`enterprise` are kept
+  // for existing manual assignments and are NOT part of the auto-ladder — the
+  // engine never touches an org sitting on a non-ladder tier.
+  'limits.tiers':             { type: 'json',   default: { free: { inflight: 10, templates: 10, maxCpu: 2, maxRamMb: 2048, maxDiskGb: 10, maxTotalCpu: 32, maxTotalRamMb: 65536, maxTotalDiskGb: 320 }, t1: { inflight: 15, templates: 20, maxCpu: 4, maxRamMb: 4096, maxDiskGb: 20, maxTotalCpu: 48, maxTotalRamMb: 98304, maxTotalDiskGb: 480 }, t2: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000 }, t3: { inflight: 40, templates: 200, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 256, maxTotalRamMb: 524288, maxTotalDiskGb: 4000 }, t4: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 512, maxTotalRamMb: 1048576, maxTotalDiskGb: 8000 }, pro: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000 }, enterprise: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 0, maxTotalRamMb: 0, maxTotalDiskGb: 0 } }, validate: validateTiers, category: 'limits', description: 'Named limit tiers. inflight/templates cap counts; maxCpu/maxRamMb/maxDiskGb cap the SIZE of one sandbox; maxTotalCpu/maxTotalRamMb/maxTotalDiskGb are the AGGREGATE resource pool across all running sandboxes (0 = unlimited — enterprise is unlimited so it never trips). free<t1<t2<t3<t4 are the auto-upgrade rungs (see billing.tier_ladder); pro/enterprise are manual-only. Assign an org via limits.org_overrides[orgId].tier; a blank/absent field falls back to the global default.' },
+  'limits.org_overrides':     { type: 'json',   default: {},  validate: validateOrgOverrides, category: 'limits', description: 'Per-org limit assignments: {"<orgId>":{"tier":"pro"}} to put an org on a named tier, or explicit {"sandboxes":N,"inflight":M,"templates":T} (explicit numbers override the tier). Absent orgs use the defaults above.' },
   // Retention: how many days a STOPPED sandbox may sit on local host disk
   // before the reconciler auto-archives it (stopped → tar+zstd to S3 → local
   // dir freed → state='archived'; a start re-fetches and resumes it — offload,
@@ -204,31 +490,97 @@ export const REGISTRY: Record<string, CfgDef> = {
     { id: 'starter', usd: 10 },
     { id: 'pro',     usd: 50 },
     { id: 'scale',   usd: 200 },
-  ], category: 'billing', description: 'Purchasable credit packs: [{"id":"...","usd":N}]. Credited 1:1. (Optional bonus_pct per pack is supported but off by default — set it only if you want a volume discount.)' },
+  ], category: 'billing', description: 'Purchasable credit packs: [{"id":"...","usd":N}]. Credited 1:1. (Optional bonus_pct per pack is supported but off by default — set it only if you want a volume discount.) Validated: unique non-empty id, finite usd > 0, bonus_pct finite in [0,100].', validate: validateCreditPacks },
   // Custom "enter any amount" top-up alongside the fixed packs. enabled=false
   // hides it; min/max bound what a buyer may enter (no bonus on custom amounts).
   'billing.custom_amount':  { type: 'json',   default: { enabled: true, min_usd: 5, max_usd: 1000 },
-    category: 'billing', description: 'Custom credit top-up: {"enabled":bool,"min_usd":N,"max_usd":M}. Lets buyers enter any amount in [min,max]; credited 1:1 (no bonus).' },
+    category: 'billing', description: 'Custom credit top-up: {"enabled":bool,"min_usd":N,"max_usd":M}. Lets buyers enter any amount in [min,max]; credited 1:1 (no bonus).', validate: validateCustomAmount },
   // One-time signup grant so a fresh org can evaluate before paying. Granted
   // ONLY by the signup personal-org hook (auth/index.ts user.create.after) —
   // deliberately NEVER on POST /v1/auth/orgs, which would let one account farm
   // the grant by looping org creation. Idempotent per org via the ledger's
   // UNIQUE idempotency key. 0 disables the grant.
-  'billing.trial_credit_usd': { type: 'number', default: 10, category: 'billing', description: 'One-time trial credit (USD) granted to the personal org created at SIGNUP (not to later POST /v1/auth/orgs orgs — that would allow farming trial credits by looping org creation). 0 = no trial. Affects future signups only; idempotent per org.' },
+  // BOUNDED (0..1000): unbounded, a fat-fingered 100000 here grants $100,000 of
+  // real credit to EVERY new signup, unreviewed, within one config-refresh (20s).
+  'billing.trial_credit_usd': { type: 'number', default: 10, min: 0, max: 1000, category: 'billing', description: 'One-time trial credit (USD) granted to the personal org created at SIGNUP (not to later POST /v1/auth/orgs orgs — that would allow farming trial credits by looping org creation). 0 = no trial. Affects future signups only; idempotent per org.' },
+  // ── milestone credit grants + tier-upgrade engine (tierUpgrade.ts) ─────────
+  // One-time bonus credit for reaching a milestone (the Daytona-style "free money
+  // on the way in"). Bonus → recorded with NULL cash, so it NEVER counts toward
+  // the cash-based tier rungs. Granted once per org (idempotency key
+  // milestone:<name>:<orgId>) and only while flags.tier_auto_upgrade is on.
+  // 0 = that milestone grants nothing. Signup's grant stays on trial_credit_usd.
+  'billing.grant_email_verified_usd': { type: 'number', default: 0, min: 0, max: 1000, category: 'billing', description: 'One-time bonus credit (USD) the first time an org owner verifies their email. Bonus (records no cash, so it cannot climb a paid tier). 0 = disabled. Only while flags.tier_auto_upgrade is on.' },
+  'billing.grant_card_linked_usd':    { type: 'number', default: 0, min: 0, max: 1000, category: 'billing', description: 'One-time bonus credit (USD) the first time an org saves a payment card. Bonus (records no cash). 0 = disabled. Only while flags.tier_auto_upgrade is on.' },
+  // enforce = the evaluator mutates limits.org_overrides. observe = it only logs
+  // the decision to billing_tier_grants (a dry-run). Anything != 'observe' is
+  // treated as enforce (default-safe).
+  'billing.tier_upgrade_mode': { type: 'string', default: 'enforce', category: 'billing', description: 'How auto tier-upgrades apply: "enforce" (default) changes the org\'s limits; "observe" only records the decision to billing_tier_grants without changing limits (dry-run). Ignored while flags.tier_auto_upgrade is off.', validate: validateTierMode },
+  // Reconcile-to-qualification vs strict upgrades-only. true (default, SECURE) =
+  // an org is always set to the highest rung it CURRENTLY qualifies for, so a
+  // refund / chargeback / card-removal that revokes a condition re-qualifies its
+  // AUTO tier back down (never below the free floor, never a manual tier). false =
+  // literal upgrades-only: a tier, once earned, is never lowered even if the cash
+  // that bought it is clawed back — simpler, but a pay-then-refund keeps the tier
+  // for free, so only set false if you accept that.
+  'billing.tier_reclaim': { type: 'boolean', default: true, category: 'billing', description: 'true (default) = auto tiers reconcile to current qualification (a clawback / removed card can lower an AUTO tier, never below free, never a manual tier). false = upgrades-only (earned tiers never lowered — but pay-then-refund keeps the tier for free). Ignored while flags.tier_auto_upgrade is off.' },
+  // Rollout cutoff for PAID qualification. Automatic tiers deliberately do NOT count
+  // historical spend: only cash paid at/after this timestamp counts toward the paid
+  // rungs (t2+). "" = no cutoff (count all cash — dev/test only). Set it to the
+  // rollout instant in prod so existing orgs stay on their current limits until they
+  // pay NEW money. Milestone bonuses are likewise only granted on new post-rollout
+  // events, never for legacy verified-email / old-card state.
+  'billing.tier_eligibility_started_at': { type: 'string', default: '', category: 'billing', description: 'ISO-8601 timestamp: only credit_ledger cash rows created at/after this count toward paid tier qualification (t2+). "" = no cutoff (all cash counts — use only in dev). Set to the rollout instant so historical purchases never auto-promote existing orgs. Ignored while flags.tier_auto_upgrade is off.', validate: validateEligibilityStartedAt },
+  // The upgrade ladder. rank orders the rungs (higher = better); tier names a key
+  // in limits.tiers. requires: emailVerified (owner), savedCard (card on file),
+  // cashPaidCents (net REAL cash in cents), window 'cumulative' (all-time) |
+  // 'rolling30d'. An org gets the highest rank whose requires are ALL met.
+  'billing.tier_ladder': { type: 'json', default: [
+    { tier: 'free', rank: 0, requires: {} },
+    { tier: 't1',   rank: 1, requires: { emailVerified: true } },
+    { tier: 't2',   rank: 2, requires: { emailVerified: true, savedCard: true, cashPaidCents: 2500,   window: 'cumulative' } },
+    { tier: 't3',   rank: 3, requires: { cashPaidCents: 50000,  window: 'cumulative' } },
+    { tier: 't4',   rank: 4, requires: { cashPaidCents: 200000, window: 'rolling30d' } },
+  ], category: 'billing', description: 'Automatic tier-upgrade ladder: [{tier,rank,requires:{emailVerified?,savedCard?,cashPaidCents?,window?}}]. tier must be a key in limits.tiers (a rung with no bundle is safely skipped). An org receives the highest rank whose requires are all satisfied (net real cash only — promo/bonus never counts). window: cumulative | rolling30d. Ignored while flags.tier_auto_upgrade is off. Validated: unique tiers, unique integer ranks, non-negative cash, valid window.', validate: validateTierLadder },
   // Dashboard warning threshold. The banner is only shown when enforcement is
   // on — with it off a "low credits" warning would threaten consequences that
   // don't exist.
-  'billing.low_balance_warn_usd': { type: 'number', default: 5, category: 'billing', description: 'Dashboard shows the low-credit warning banner when an org balance falls below this (USD). Only shown while flags.billing_enforced is on. 0 = warn only once the balance is exhausted.' },
+  'billing.low_balance_warn_usd': { type: 'number', default: 5, min: 0, max: 10000, category: 'billing', description: 'Dashboard shows the low-credit warning banner when an org balance falls below this (USD). Only shown while flags.billing_enforced is on. 0 = warn only once the balance is exhausted.' },
   // How long a balance may sit below zero before the reconciler stops the
   // org's running sandboxes (stop, never delete — disk is kept and the boxes
   // restart after a top-up). The grace exists because debits land on a 60s
   // sampling cadence: a box legitimately runs a little past $0.
-  'billing.negative_grace_minutes': { type: 'number', default: 60, category: 'billing', description: 'Minutes an org balance may stay negative before running sandboxes are auto-STOPPED (never deleted) by the reconciler. Applies only while flags.billing_enforced is on.' },
+  // BOUNDED (0..10080 = 7 days): the reaper's grace window. Unbounded, a typo
+  // could park it far enough out that no negative org is ever stopped.
+  'billing.negative_grace_minutes': { type: 'number', default: 60, min: 0, max: 10080, category: 'billing', description: 'Minutes an org balance may stay negative before running sandboxes are auto-STOPPED (never deleted) by the reconciler. Applies only while flags.billing_enforced is on.' },
   // Pilot-rollout scope for enforcement. Non-empty = ONLY these org ids are
   // enforced (gated + debited + reaped); everyone else stays metering-only.
   // Empty [] = enforcement applies to all orgs. Lets real-money enforcement
   // roll out org-by-org instead of a cluster-wide flip.
-  'billing.enforce_org_allowlist': { type: 'json', default: [], category: 'billing', description: 'Org ids to scope billing enforcement to: ["org_..."]. Empty = all orgs. Ignored while flags.billing_enforced is off.' },
+  'billing.enforce_org_allowlist': { type: 'json', default: [], category: 'billing', description: 'Org ids to scope billing enforcement to: ["org_..."]. Empty = all orgs. Ignored while flags.billing_enforced is off.', validate: validateOrgIdList },
+  // ── auto top-up (autoTopup.ts) ───────────────────────────────────────────
+  // Master kill switch for the off-session recharge sweep. DEFAULT OFF, and that
+  // is deliberate: credit_accounts.auto_topup_enabled rows already exist in
+  // production from the period when the setting was stored but inert, so flipping
+  // this on immediately starts charging cards that those orgs opted into under a
+  // UI that never charged them. Announce, then enable.
+  'flags.auto_topup': { type: 'boolean', default: false, category: 'flags', description: 'Off-session auto top-up sweep. ON = orgs with auto_topup_enabled, a saved card and a balance below their threshold are charged automatically (top-up-to-target). OFF = settings are stored but never acted on. WARNING: orgs opted in while the feature was inert — announce before enabling.' },
+  'billing.auto_topup_min_amount_usd': { type: 'number', default: 5, min: 1, max: 100000, category: 'billing', description: 'Smallest auto top-up amount a customer may configure (USD).' },
+  'billing.auto_topup_max_amount_usd': { type: 'number', default: 2000, min: 1, max: 100000, category: 'billing', description: 'Largest auto top-up amount a customer may configure (USD).' },
+  // Runaway guards. Even with top-up-to-target semantics and the one-in-flight DB
+  // index, a pathological usage spike could legitimately re-trigger repeatedly;
+  // these bound the blast radius in money and in attempts per day.
+  'billing.auto_topup_daily_cap_usd': { type: 'number', default: 2000, min: 0, max: 1000000, category: 'billing', description: 'Maximum total auto top-up charged to one org in a rolling 24h. 0 = no cap. Charges are CLAMPED to the remaining headroom; auto top-up is suspended only once the headroom cannot fund a minimum top-up. Keep this >= billing.auto_topup_max_amount_usd, or an org configuring the max amount can never top up at all.' },
+  'billing.auto_topup_max_attempts_per_day': { type: 'number', default: 6, min: 1, max: 100, category: 'billing', description: 'Maximum auto top-up ATTEMPTS (successful or not) per org in a rolling 24h.' },
+  // The customer sets a threshold and a TARGET ("bring my balance to $Y"), not an
+  // amount to add. This is the minimum distance between them: too small a gap
+  // means the balance re-crosses the threshold almost immediately and the org
+  // churns through attempts and card-issuer velocity limits for pennies.
+  'billing.auto_topup_min_gap_usd': { type: 'number', default: 10, min: 1, max: 100000, category: 'billing', description: 'Minimum difference between the auto top-up threshold and the target balance (USD). The target must be at least this much higher than the threshold.' },
+  'billing.auto_topup_cooldown_minutes': { type: 'number', default: 15, min: 1, max: 1440, category: 'billing', description: 'Minimum minutes between auto top-up attempts for one org, measured from the last attempt regardless of outcome.' },
+  // How long an unpaid Checkout quote (billing_orders row) stays claimable before
+  // it is marked expired. Stripe sessions themselves expire at 24h; the extra
+  // margin covers the async-settlement rails.
+  'billing.order_ttl_hours': { type: 'number', default: 72, min: 1, max: 720, category: 'billing', description: 'Hours an unpaid purchase quote stays valid before being marked expired.' },
   // ── placement / regions ──────────────────────────────────────────────────
   // The public↔datacenter map used both for scheduling and for the region a user
   // picks. Users only ever see/select the PUBLIC region; a host self-reports a raw
@@ -262,7 +614,9 @@ export const K = {
   GITHUB_APP_CLIENT_SECRET: 'github.app_client_secret',
   GITHUB_WEBHOOK_SECRET:  'github.webhook_secret',
   APPS_ENABLED:     'flags.apps_enabled',
+  PROMOTIONS:       'flags.promotions',
   VOLUMES_ENABLED:  'flags.volumes_enabled',
+  TIER_AUTO_UPGRADE: 'flags.tier_auto_upgrade',
   COMPAT_E2B_ENABLED:     'flags.compat_e2b_enabled',
   COMPAT_DAYTONA_ENABLED: 'flags.compat_daytona_enabled',
   BILL_STORAGE:     'flags.bill_storage',
@@ -271,6 +625,7 @@ export const K = {
   ORG_MAX_CPU:      'limits.org_max_cpu',
   ORG_MAX_RAM_MB:   'limits.org_max_ram_mb',
   ORG_MAX_DISK_GB:  'limits.org_max_disk_gb',
+  MAX_ORGS_PER_USER: 'limits.max_orgs_per_user',
   ORG_MAX_TOTAL_CPU:     'limits.org_max_total_cpu',
   ORG_MAX_TOTAL_RAM_MB:  'limits.org_max_total_ram_mb',
   ORG_MAX_TOTAL_DISK_GB: 'limits.org_max_total_disk_gb',
@@ -290,8 +645,22 @@ export const K = {
   CUSTOM_AMOUNT:    'billing.custom_amount',
   TRIAL_CREDIT_USD: 'billing.trial_credit_usd',
   LOW_BALANCE_WARN_USD: 'billing.low_balance_warn_usd',
+  GRANT_EMAIL_VERIFIED_USD: 'billing.grant_email_verified_usd',
+  GRANT_CARD_LINKED_USD:    'billing.grant_card_linked_usd',
+  TIER_UPGRADE_MODE:        'billing.tier_upgrade_mode',
+  TIER_LADDER:              'billing.tier_ladder',
+  TIER_RECLAIM:             'billing.tier_reclaim',
+  TIER_ELIGIBILITY_STARTED_AT: 'billing.tier_eligibility_started_at',
   NEGATIVE_GRACE_MINUTES: 'billing.negative_grace_minutes',
   ENFORCE_ORG_ALLOWLIST: 'billing.enforce_org_allowlist',
+  AUTO_TOPUP:            'flags.auto_topup',
+  TOPUP_MIN_USD:         'billing.auto_topup_min_amount_usd',
+  TOPUP_MAX_USD:         'billing.auto_topup_max_amount_usd',
+  TOPUP_DAILY_CAP_USD:   'billing.auto_topup_daily_cap_usd',
+  TOPUP_MAX_ATTEMPTS:    'billing.auto_topup_max_attempts_per_day',
+  TOPUP_MIN_GAP_USD:     'billing.auto_topup_min_gap_usd',
+  TOPUP_COOLDOWN_MIN:    'billing.auto_topup_cooldown_minutes',
+  ORDER_TTL_HOURS:       'billing.order_ttl_hours',
   REGIONS:          'placement.regions',
 } as const;
 
@@ -299,11 +668,73 @@ const REFRESH_MS = 20_000;
 const cache = new Map<string, number | boolean | string>();
 let everLoaded = false;
 
+// The auto-assigned tier per org (org_auto_tier table), mirrored into memory so
+// the hot-path resolvers stay synchronous & cache-only like the rest of config.
+// Kept SEPARATE from limits.org_overrides so the tier engine's one-row writes and
+// the admin's blob edits never collide. Refreshed on the same cadence as config
+// (loadConfig) and immediately after an upgrade (refreshAutoTierCache). Empty (and
+// resolvers fall back to the manual override / default) if the table is absent
+// mid-migration — never throws.
+let autoTierCache = new Map<string, { tier: string; rank: number }>();
+
+async function loadAutoTiers(): Promise<void> {
+  try {
+    const rows = await db.select().from(orgAutoTier);
+    const next = new Map<string, { tier: string; rank: number }>();
+    for (const r of rows) next.set(r.orgId, { tier: r.tier, rank: Number(r.rank) });
+    autoTierCache = next;
+  } catch (e: any) {
+    // Table missing (pre-migration) or DB blip — keep the last-known map.
+    console.warn(`[config] auto-tier load failed (${e?.message ?? e}); keeping last-known`);
+  }
+}
+
+// Force an immediate auto-tier cache refresh (called right after the engine
+// upserts org_auto_tier, so a just-upgraded org sees its new limits at once).
+export async function refreshAutoTierCache(): Promise<void> { await loadAutoTiers(); }
+
+// Refresh ONE org's auto-tier cache entry (single-row read), so an upgrade doesn't
+// reload the whole fleet's table — avoids O(N^2) reads when many orgs upgrade in a
+// burst (e.g. the first sweep after the flag is flipped on). Never throws.
+export async function refreshAutoTierOrg(orgId: string): Promise<void> {
+  try {
+    const rows = await db.select().from(orgAutoTier).where(eq(orgAutoTier.orgId, orgId));
+    if (rows.length) autoTierCache.set(orgId, { tier: rows[0].tier, rank: Number(rows[0].rank) });
+    else autoTierCache.delete(orgId);
+  } catch (e: any) {
+    console.warn(`[config] auto-tier org refresh failed org=${orgId}: ${e?.message ?? e}`);
+  }
+}
+
+/**
+ * The single validation choke point. Returns null when the value may be stored,
+ * else an operator-readable reason. Coarse type + bounds first, then the key's
+ * own shape validator — so a validator can assume it was handed the right
+ * primitive kind (an object/array for 'json', a finite number for 'number').
+ *
+ * A validator that itself throws is reported as invalid rather than propagating:
+ * this runs on the config LOAD path too, and loadConfig must never die.
+ */
+export function configValidationError(def: CfgDef, v: unknown): string | null {
+  if (def.type === 'number') {
+    if (typeof v !== 'number' || !Number.isFinite(v)) return `expected a finite number, got ${j(v)}`;
+    if (def.min !== undefined && v < def.min) return `must be >= ${def.min}, got ${v}`;
+    if (def.max !== undefined && v > def.max) return `must be <= ${def.max}, got ${v}`;
+  } else if (def.type === 'boolean') {
+    if (typeof v !== 'boolean') return `expected a boolean, got ${j(v)}`;
+  } else if (def.type === 'json') {
+    // jsonb object (arrays/objects ok), never a scalar.
+    if (v === null || typeof v !== 'object') return `expected a JSON object or array, got ${j(v)}`;
+  } else {
+    if (typeof v !== 'string') return `expected a string, got ${j(v)}`;
+  }
+  if (!def.validate) return null;
+  try { return def.validate(v); }
+  catch (e: any) { return `validator threw: ${e?.message ?? e}`; }
+}
+
 function isValid(def: CfgDef, v: unknown): boolean {
-  if (def.type === 'number')  return typeof v === 'number'  && Number.isFinite(v) && (def.min === undefined || v >= def.min) && (def.max === undefined || v <= def.max);
-  if (def.type === 'boolean') return typeof v === 'boolean';
-  if (def.type === 'json')    return v !== null && typeof v === 'object'; // jsonb object (arrays/objects ok), never a scalar
-  return typeof v === 'string';
+  return configValidationError(def, v) === null;
 }
 
 // Load all overrides from the DB into the cache. Never throws — on DB error it
@@ -316,8 +747,9 @@ export async function loadConfig(): Promise<void> {
       const def = REGISTRY[r.key];
       if (!def) continue; // unknown/retired key — ignore
       const v = r.value as unknown;
-      if (isValid(def, v)) next.set(r.key, v as any);
-      else console.warn(`[config] ignoring out-of-bounds ${r.key}=${JSON.stringify(v)} — using default ${JSON.stringify(def.default)}`);
+      const why = configValidationError(def, v);
+      if (!why) next.set(r.key, v as any);
+      else console.warn(`[config] ignoring invalid ${r.key}=${j(v)} (${why}) — using default ${j(def.default)}`);
     }
     cache.clear();
     for (const [k, v] of next) cache.set(k, v);
@@ -325,6 +757,8 @@ export async function loadConfig(): Promise<void> {
   } catch (e: any) {
     console.warn(`[config] load failed (${e?.message ?? e}); using ${everLoaded ? 'last-known cache' : 'code defaults'}`);
   }
+  // Auto-tier assignments live in their own table; refresh them on the same beat.
+  await loadAutoTiers();
 }
 
 export function startConfigRefresh(): void {
@@ -354,6 +788,52 @@ export const cfgJson   = <T = any>(key: string): T => effective(key) as T;
 // before it's offloaded to S3. Hardcoded (not an env knob) on purpose.
 export const RETENTION_CEILING_DAYS = 30;
 
+// Explicit numeric limit fields a manual override may carry. Their presence (or a
+// `tier`) marks an org as ADMIN-managed, so the auto-tier engine leaves it alone
+// and the manual entry wins in the resolvers. Orthogonal booleans (apps/volumes
+// dark-launch) are deliberately NOT here — they don't express tier intent.
+const MANUAL_NUMERIC_KEYS = ['inflight','templates','maxCpu','maxRamMb','maxDiskGb','maxTotalCpu','maxTotalRamMb','maxTotalDiskGb','maxRetentionDays','auditMaxRows','auditMaxAgeDays'] as const;
+
+// Does a manual override entry express a TIER or an explicit LIMIT (vs only an
+// orthogonal dark-launch flag)? If so the org is admin-managed. Never throws.
+export function manualExpressesTier(entry: any): boolean {
+  if (!entry || typeof entry !== 'object') return false;
+  if (entry.tier != null && entry.tier !== '') return true;
+  for (const k of MANUAL_NUMERIC_KEYS) {
+    const v = entry[k];
+    if (v != null && v !== '' && Number.isFinite(Number(v))) return true;
+  }
+  // 'apps' as a NUMBER is a quota override (manual); as a boolean it's dark-launch.
+  if (typeof entry.apps === 'number' && Number.isFinite(entry.apps)) return true;
+  return false;
+}
+
+// The effective override entry for an org, MERGING the admin-owned manual override
+// (limits.org_overrides) with the engine-owned auto tier (org_auto_tier). Manual
+// ALWAYS wins: if it expresses a tier/limit it is returned as-is and the auto tier
+// is ignored. Otherwise the auto tier supplies `tier` while any orthogonal manual
+// flags are preserved. undefined when neither exists. Never throws.
+function resolveOrgEntry(orgId: string): any {
+  let manual: any;
+  try { manual = (cfgJson<Record<string, any>>(K.ORG_OVERRIDES) || {})?.[orgId]; } catch { manual = undefined; }
+  if (manualExpressesTier(manual)) return manual;              // admin-managed: manual wins outright
+  // TRUE KILL SWITCH: auto tiers are applied ONLY while the feature is on. Flipping
+  // flags.tier_auto_upgrade off reverts every org to its manual/base limits (and
+  // closes the "a clawback while off keeps the tier" gap, since nothing applies it).
+  if (cfgBool(K.TIER_AUTO_UPGRADE)) {
+    const auto = autoTierCache.get(orgId);
+    if (auto) return { ...(manual && typeof manual === 'object' ? manual : {}), tier: auto.tier };
+  }
+  return manual;                                               // orthogonal-only manual, or nothing
+}
+
+// Is an org auto-MANAGED by the tier engine? Yes unless a manual override
+// expresses a tier/limit. Fail-safe: any error → treat as manual (engine skips).
+export function orgIsAutoManaged(orgId: string): boolean {
+  try { return !manualExpressesTier((cfgJson<Record<string, any>>(K.ORG_OVERRIDES) || {})?.[orgId]); }
+  catch { return false; }
+}
+
 export function orgLimits(orgId: string): { inflight: number; templates: number; maxRetentionDays: number; auditMaxRows: number; auditMaxAgeDays: number } {
   const clampRet = (n: number) => Math.min(Math.max(1, n), RETENTION_CEILING_DAYS);
   const def = {
@@ -365,8 +845,7 @@ export function orgLimits(orgId: string): { inflight: number; templates: number;
   };
   try {
     type OvEntry = { tier?: string; inflight?: number; templates?: number; maxRetentionDays?: number; auditMaxRows?: number; auditMaxAgeDays?: number };
-    const map = cfgJson<Record<string, OvEntry>>(K.ORG_OVERRIDES) || {};
-    const o = map?.[orgId];
+    const o = resolveOrgEntry(orgId) as OvEntry | undefined;
     if (!o) return def;
     const tiers = cfgJson<Record<string, OvEntry>>(K.TIERS) || {};
     const base = (o.tier && tiers[o.tier]) ? tiers[o.tier] : {};
@@ -419,8 +898,7 @@ export function orgSpecLimits(orgId: string): { maxCpu: number; maxRamMb: number
   };
   try {
     type OvEntry = { tier?: string; maxCpu?: number; maxRamMb?: number; maxDiskGb?: number };
-    const map = cfgJson<Record<string, OvEntry>>(K.ORG_OVERRIDES) || {};
-    const o = map?.[orgId];
+    const o = resolveOrgEntry(orgId) as OvEntry | undefined;
     if (!o) return def;
     const tiers = cfgJson<Record<string, OvEntry>>(K.TIERS) || {};
     const base = (o.tier && tiers[o.tier]) ? tiers[o.tier] : {};
@@ -449,8 +927,7 @@ export function orgPoolLimits(orgId: string): { maxTotalCpu: number; maxTotalRam
   };
   try {
     type OvEntry = { tier?: string; maxTotalCpu?: number; maxTotalRamMb?: number; maxTotalDiskGb?: number };
-    const map = cfgJson<Record<string, OvEntry>>(K.ORG_OVERRIDES) || {};
-    const o = map?.[orgId];
+    const o = resolveOrgEntry(orgId) as OvEntry | undefined;
     if (!o) return def;
     const tiers = cfgJson<Record<string, OvEntry>>(K.TIERS) || {};
     const base = (o.tier && tiers[o.tier]) ? tiers[o.tier] : {};
@@ -502,8 +979,7 @@ export function volumesEnabled(orgId: string, isAdmin: boolean): boolean {
 export function orgMaxApps(orgId: string): number {
   const def = cfgNumber(K.ORG_MAX_APPS);
   try {
-    const map = cfgJson<Record<string, { tier?: string; apps?: number }>>(K.ORG_OVERRIDES) || {};
-    const o = map?.[orgId];
+    const o = resolveOrgEntry(orgId) as { tier?: string; apps?: number } | undefined;
     if (!o) return def;
     const explicit = Number(o.apps);
     if (Number.isFinite(explicit) && explicit >= 0) return explicit;
@@ -533,10 +1009,8 @@ export function effectiveConfig() {
 export async function setConfig(key: string, value: unknown, updatedBy: string): Promise<{ old: unknown; value: unknown }> {
   const def = REGISTRY[key];
   if (!def) throw new Error(`unknown config key: ${key}`);
-  if (!isValid(def, value)) {
-    const bounds = def.type === 'number' && def.min !== undefined ? ` in [${def.min}, ${def.max}]` : '';
-    throw new Error(`invalid value for ${key}: expected ${def.type}${bounds}, got ${JSON.stringify(value)}`);
-  }
+  const why = configValidationError(def, value);
+  if (why) throw new Error(`invalid value for ${key}: ${why}`);
   const old = cache.has(key) ? cache.get(key) : def.default;
   await db.insert(appConfig).values({ key, value: value as any, updatedBy, updatedAt: new Date() })
     .onConflictDoUpdate({ target: appConfig.key, set: { value: value as any, updatedBy, updatedAt: new Date() } });

@@ -4,7 +4,7 @@ title: Networking & ports
 description: Expose sandbox ports with signed preview URLs, revoke access, and filter outbound traffic per sandbox.
 ---
 
-Networking controls traffic in and out of a sandbox. Expose ports through signed preview URLs. Filter outbound traffic with a per-sandbox egress policy.
+Networking controls traffic in and out of a sandbox. Expose ports through signed preview URLs. Filter outbound traffic per sandbox by address or hostname, and add headers to outbound requests.
 
 ## Expose ports at create
 
@@ -123,9 +123,139 @@ curl -X DELETE "$PT_API_URL/v1/sandboxes/$ID/expose/8000" \
   -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-## Set an egress policy
+## Block internet access
 
-The policy filters outbound traffic by CIDR. There is no port granularity. The sandbox must be `running`.
+Set `allowInternetAccess` to `false` at create. The policy applies to the sandbox interface before the sandbox boots. A blocked sandbox never has a route out.
+
+```ts
+const sbx = await client.sandboxes.create(
+  { allowInternetAccess: false },
+  { waitForRunning: true },
+);
+```
+
+```python
+sbx = client.sandboxes.create(allow_internet_access=False, wait_for_running=True)
+```
+
+```bash
+pt sandbox network $ID --no-internet
+```
+
+```curl
+curl -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
+  -H "Authorization: Bearer $PT_TOKEN" \
+  -d '{"template": "pt-base", "allow_internet_access": false}'
+```
+
+`allowInternetAccess: false` is the same policy as `denyOut: ["0.0.0.0/0"]`.
+
+## Allow only some destinations
+
+`allowOut` accepts IP addresses, CIDR blocks, hostnames and `*.` wildcards. `denyOut` accepts addresses only. Allow rules always win over deny rules.
+
+Warning: a hostname allow-list needs `denyOut` to block everything else. The API rejects the combination without it.
+
+```ts
+const sbx = await client.sandboxes.create({
+  network: {
+    allowOut: ["api.example.com", "*.github.com", "8.8.8.8"],
+    denyOut: ({ allTraffic }) => [allTraffic],
+  },
+});
+```
+
+```python
+sbx = client.sandboxes.create(network={
+    "allow_out": ["api.example.com", "*.github.com", "8.8.8.8"],
+    "deny_out": lambda ctx: [ctx.all_traffic],
+})
+```
+
+```bash
+pt sandbox network $ID --allow-out api.example.com,*.github.com,8.8.8.8 --deny-out all
+```
+
+```curl
+curl -X POST "$PT_API_URL/v1/sandboxes/$ID/network" \
+  -H "Authorization: Bearer $PT_TOKEN" \
+  -d '{"allow_out": ["api.example.com", "*.github.com", "8.8.8.8"], "deny_out": ["0.0.0.0/0"]}'
+```
+
+`*.github.com` matches any subdomain of `github.com`. It does not match `github.com` itself.
+
+Platinum reads the hostname from the TLS server name on port 443 and the `Host` header on port 80. Traffic on other ports is filtered by address only. A hostname allow-list also permits DNS to `1.1.1.1` and `8.8.8.8` on port 53.
+
+Platinum resolves an allowed hostname itself and connects to that result. A sandbox cannot reach a different address by claiming an allowed name.
+
+## Update the policy on a running sandbox
+
+`updateNetwork` replaces the whole policy. It does not merge. An empty object clears every rule.
+
+```ts
+await sbx.updateNetwork({ denyOut: ["8.8.8.8"] });
+await sbx.updateNetwork({});
+```
+
+```python
+sbx.update_network({"deny_out": ["8.8.8.8"]})
+sbx.update_network({})
+```
+
+```bash
+pt sandbox network $ID --deny-out 8.8.8.8
+pt sandbox network $ID --show
+```
+
+```curl
+curl -X POST "$PT_API_URL/v1/sandboxes/$ID/network" \
+  -H "Authorization: Bearer $PT_TOKEN" \
+  -d '{"deny_out": ["8.8.8.8"]}'
+```
+
+The policy survives stop and start. Read it back with `GET /v1/sandboxes/$ID/network`.
+
+## Add headers to outbound requests
+
+A rule injects headers into requests to one host. Register rules under `network.rules`.
+
+Warning: a rule grants no access. List the host in `allowOut` as well when you also block other traffic.
+
+```ts
+await sbx.updateNetwork({
+  rules: { "api.example.com": [{ transform: { headers: { "X-Tenant": "acme" } } }] },
+});
+```
+
+```python
+sbx.update_network({
+    "rules": {"api.example.com": [{"transform": {"headers": {"X-Tenant": "acme"}}}]},
+})
+```
+
+```bash
+pt sandbox network $ID --header 'api.example.com:X-Tenant:acme'
+```
+
+```curl
+curl -X POST "$PT_API_URL/v1/sandboxes/$ID/network" \
+  -H "Authorization: Bearer $PT_TOKEN" \
+  -d '{"rules": {"api.example.com": [{"transform": {"headers": {"X-Tenant": "acme"}}}]}}'
+```
+
+Platinum terminates TLS for a host that has a rule. Header injection into HTTPS is impossible otherwise. Platinum generates a certificate authority for that sandbox alone, trusts it inside the sandbox, and verifies the origin certificate on the outbound connection. Every host without a rule passes through untouched.
+
+Headers that control message framing are rejected. That list covers `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Upgrade`, `Keep-Alive`, `TE`, `Trailer`, `Expect` and the `Proxy-` headers.
+
+## Understand a blocked connection
+
+A blocked TCP connection can still look open inside the sandbox. Platinum accepts the connection before it reads the destination hostname.
+
+Check for an application-level response instead. A blocked HTTP request returns `403` with the header `X-Platinum-Egress: blocked`. A blocked HTTPS connection closes without a TLS handshake.
+
+## Set an address policy (original API)
+
+`setEgressPolicy` filters by CIDR only. It remains supported and maps onto the same enforcement.
 
 Caveat: the egress policy is not a hard security boundary. A malicious process in the sandbox can spoof its source IP to evade the rules.
 
@@ -166,12 +296,12 @@ From inside a sandbox:
 
 | Destination | Reachable? |
 |---|---|
-| Internet | Yes, subject to the egress policy |
+| Internet | Yes, subject to the network policy |
 | Own ports, via `127.0.0.1` | Yes |
 
 ## Use the dashboard
 
-The [sandbox detail view](https://platinum.dev/dashboard#sandboxes) has a **Ports** tab. Expose, unexpose, and copy preview URLs there.
+The [sandbox detail view](https://platinum.dev/dashboard#sandboxes) has a **Ports** tab. Expose, unexpose, and copy preview URLs there.\n\nThe same view has a **network** panel. Edit the reachable and blocked lists, add request headers, and read one sentence describing what the policy does. Changes apply immediately without a restart.
 
 ## See also
 

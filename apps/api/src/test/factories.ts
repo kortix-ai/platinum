@@ -6,9 +6,12 @@
 // id it created so the caller can wire relations and clean up. IDs are unique
 // per process+call, so parallel suites never collide.
 //
-// Cleanup: delete the org last — bauth_organization cascades to credit_accounts
-// and credit_ledger. sandboxes/hosts/templates are deleted explicitly by the
-// suite that made them.
+// Cleanup: call cleanupOrg() — it deletes the financial rows explicitly and THEN
+// the org. bauth_organization no longer cascades to credit_accounts /
+// credit_ledger / billing_*: those tables are the accounting record, so a hard
+// org DELETE must fail loudly instead of silently erasing them. Deleting the org
+// directly now raises a foreign-key violation once any billing row exists.
+// sandboxes/hosts/templates are still deleted explicitly by the suite that made them.
 
 import type postgres from 'postgres';
 
@@ -100,10 +103,47 @@ export async function makeHostCommand(
 export async function makeSandbox(
   pg: PG,
   rel: { orgId: string; templateId: string; hostId?: string | null },
-  opts: { id?: string; state?: string } = {},
+  opts: { id?: string; state?: string; billedThrough?: string } = {},
 ): Promise<string> {
   const id = opts.id ?? uniq('sbx_test');
   await pg`INSERT INTO sandboxes (id, org_id, template_id, host_id, state, cpu, ram_mb, disk_gb, created_at)
            VALUES (${id}, ${rel.orgId}, ${rel.templateId}, ${rel.hostId ?? null}, ${opts.state ?? 'running'}, 1, 512, 2, now())`;
+  // Seed the metering watermark, exactly as POST /v1/sandboxes does. The sampler
+  // INNER JOINs this table (it is the billing anchor), so a sandbox without a
+  // watermark is invisible to billing — which is the correct production behaviour
+  // and would otherwise make metering tests silently bill nothing.
+  await pg`INSERT INTO sandbox_billing_watermark (sandbox_id, billed_through, storage_billed_through, updated_at)
+           VALUES (${id},
+                   COALESCE(${opts.billedThrough ?? null}::timestamptz, now()),
+                   COALESCE(${opts.billedThrough ?? null}::timestamptz, now()),
+                   now())
+           ON CONFLICT (sandbox_id) DO NOTHING`;
   return id;
+}
+
+/**
+ * Tear down an org and everything financial that references it, in FK order.
+ *
+ * Exists because the money tables are deliberately ON DELETE NO ACTION: production
+ * must never lose a ledger row to an org deletion, which means tests cannot lean on
+ * a cascade either. Safe to call for an org that has no billing rows.
+ */
+export async function cleanupOrg(pg: PG, orgId: string): Promise<void> {
+  // audit_events references the org NO ACTION too, so it must go first or the
+  // org DELETE raises 23503 and the fixture leaks into the dev DB, where the
+  // next suite's auto-topup sweep happily treats it as a live candidate.
+  await pg`DELETE FROM audit_events             WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM credit_ledger            WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM billing_events           WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM billing_notifications    WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM topup_attempts           WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM billing_payment_methods  WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM billing_refund_requests  WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM billing_orders           WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM billing_customers        WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM credit_accounts          WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM user_spend_limits        WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM org_tombstones           WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM org_suspensions          WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM bauth_organization       WHERE id     = ${orgId}`;
 }

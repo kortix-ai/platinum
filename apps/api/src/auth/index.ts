@@ -17,9 +17,13 @@ import { createAuthMiddleware, APIError } from 'better-auth/api';
 import { ulid } from 'ulid';
 import { eq, and, or, isNull, ne, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/client';
+import { invalidateOrgTombstone, isOrgTombstoned } from '../orgTombstone';
 import { auditRaw } from '../audit';
 import { grantTrialCredits } from '../credits';
 import { clientIpFromHeaders } from '../rateLimit';
+import { maybeEvaluateOrg, grantEmailMilestone } from '../tierUpgrade';
+import { sendEmail, appBaseUrl } from '../email/client';
+import { renderVerifyEmail } from '../email/templates/verify';
 import {
   OAUTH_SUPPORTED_SCOPES,
   oauthIssuer,
@@ -55,6 +59,15 @@ const TRUSTED_ORIGINS = [
   ...(process.env.PT_AUTH_TRUSTED_ORIGINS?.split(',').map(s => s.trim()).filter(Boolean) ?? []),
 ];
 
+// Verification-link lifetime. Better Auth defaults to 1h, which is short for a
+// link a person clicks out of their inbox the next morning. The token is a
+// stateless HS256 JWT with no DB row behind it (createEmailVerificationToken in
+// node_modules/better-auth/dist/api/routes/email-verification.mjs), so this
+// expiry is the only thing that ever retires it. Replay is harmless: the route
+// short-circuits on an already-verified user before afterEmailVerification
+// runs, so the milestone credit cannot fire twice off one link.
+const EMAIL_VERIFY_TTL_SECONDS = 60 * 60 * 24;   // 24h
+
 // Resolve the signing-out user from the session cookie. The /sign-out endpoint
 // runs no session middleware, so the after-hook has no ctx.context.session; the
 // cookie `pt.session_token=<token>.<sig>` still carries the raw token, which is
@@ -87,6 +100,79 @@ function assertNoSystemTag(md: unknown): void {
   }
   if (o && typeof o === 'object' && 'system' in o) {
     throw new APIError('BAD_REQUEST', { message: 'organization metadata key "system" is reserved' });
+  }
+}
+
+// Orgs are never hard-deleted. Every financial table (billing_customers,
+// credit_accounts, credit_ledger, billing_orders, topup_attempts,
+// billing_notifications) declares org_id ON DELETE NO ACTION — the accounting
+// record must outlive an org, on purpose (db/schema.ts, ~line 674) — and
+// org_tombstones ITSELF has org_id REFERENCES bauth_organization.id, so the org
+// row has to keep existing forever just to be a valid FK target for its own
+// tombstone. A hard DELETE of bauth_organization would therefore throw a raw
+// 23503 for basically every real org (the signup trial grant alone gives it a
+// credit_ledger row) — this writes the soft-delete record instead, matching the
+// exemption predicate billingNotify.ts / autoTopup.ts / api/admin.ts already
+// gate new work on: `NOT EXISTS (SELECT 1 FROM org_tombstones t WHERE
+// t.org_id = o.id)`. Upsert, not insert-only: calling this twice for the same
+// org (a retried /organization/delete) must stay a no-op, not a duplicate-key
+// error — refreshes deleted_at/deleted_by/reason to the latest call, keeps
+// whichever email was captured first.
+async function softDeleteOrganization(
+  organization: { id: string; name?: string | null },
+  actor: { id: string; email?: string | null },
+): Promise<void> {
+  await db.execute(sql`
+    INSERT INTO org_tombstones (org_id, name, email, deleted_at, deleted_by, reason)
+    VALUES (
+      ${organization.id},
+      ${organization.name ?? null},
+      COALESCE((SELECT email FROM billing_customers WHERE org_id = ${organization.id}), ${actor.email ?? null}),
+      now(),
+      ${actor.id},
+      'organization.delete'
+    )
+    ON CONFLICT (org_id) DO UPDATE SET
+      name       = EXCLUDED.name,
+      email      = COALESCE(org_tombstones.email, EXCLUDED.email),
+      deleted_at = now(),
+      deleted_by = EXCLUDED.deleted_by,
+      reason     = EXCLUDED.reason
+  `);
+  // Drop the memo so the write-gate bites on the very next request rather than
+  // up to one TTL later. Other processes converge on their own expiry.
+  invalidateOrgTombstone(organization.id);
+}
+
+// Point the verification round trip back at the DASHBOARD, not at this API.
+//
+// Better Auth hands sendVerificationEmail a fully built link,
+//   `${ctx.context.baseURL}/verify-email?token=…&callbackURL=<uri-encoded>`
+// where baseURL already carries the /api/auth base path, so the emailed link is
+// e.g. https://api.platinum.dev/api/auth/verify-email?token=…&callbackURL=… .
+// On the return leg GET /verify-email finishes with `ctx.redirect(callbackURL)`
+// and better-call's redirect is a literal `headers.set('location', url)`
+// (node_modules/better-call/dist/context.mjs). A RELATIVE callbackURL is
+// therefore resolved by the browser against the API origin: `/dashboard` lands
+// the user on api.platinum.dev/dashboard, where nothing is served. Rewriting it
+// to the app origin here is what makes a relative callbackURL usable at all.
+//
+// Absolute callbackURLs are left alone: Better Auth already checked them
+// against trustedOrigins on the way in, and re-homing them would break any
+// second app host we ever add.
+export function pinCallbackToAppOrigin(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    const cb = u.searchParams.get('callbackURL');
+    // Single-slash paths only. `//host` and `/\host` are protocol-relative and
+    // would re-aim the redirect at a foreign origin; Better Auth's own
+    // relative-path check already refuses them, and this never reconstructs an
+    // absolute URL out of one either.
+    if (!cb || !cb.startsWith('/') || cb.startsWith('//') || cb.startsWith('/\\')) return rawUrl;
+    u.searchParams.set('callbackURL', `${appBaseUrl()}${cb}`);
+    return u.toString();
+  } catch {
+    return rawUrl;   // link fixup must never be the reason a send fails
   }
 }
 
@@ -163,6 +249,72 @@ export const auth = betterAuth({
       hash:   async (pw: string)            => Bun.password.hash(pw, { algorithm: 'argon2id', timeCost: 2, memoryCost: 19 * 1024 }),
       // @ts-ignore — Bun-only API
       verify: async ({ password, hash }: { password: string; hash: string }) => Bun.password.verify(password, hash),
+    },
+  },
+
+  // Email verification. Opt-in, never a sign-in gate: a user asks for it from
+  // the dashboard, clicks the link, and better-auth flips emailVerified=true,
+  // which is one rung of the tier ladder (billing.tier_ladder
+  // requires.emailVerified) plus a one-time milestone credit.
+  emailVerification: {
+    expiresIn: EMAIL_VERIFY_TTL_SECONDS,
+
+    // Deliberately false (also the library default, pinned here because the
+    // choice is load-bearing). True mints a full session for whoever opens the
+    // link, which turns this mail into a password-less sign-in for anyone who
+    // can read the mailbox. The user is already signed in when the dashboard
+    // asks for verification, so there is nothing to gain and a whole auth
+    // bypass to lose. requireEmailVerification stays false too: verification is
+    // a tier-ladder signal, never a sign-in gate.
+    autoSignInAfterVerification: false,
+
+    // Sender for POST /api/auth/send-verification-email. Without this key the
+    // endpoint 400s with VERIFICATION_EMAIL_NOT_ENABLED and nobody can ever
+    // verify. Registered unconditionally rather than behind emailEnabled():
+    // the auth instance is built once at import time, so gating on env here
+    // would make the endpoint's very existence depend on boot ordering. When
+    // Mailtrap is unconfigured sendEmail is already a logged no-op, and the
+    // dashboard learns not to promise delivery from emailEnabled() over
+    // GET /v1/auth/config.
+    sendVerificationEmail: async ({ user, url }) => {
+      try {
+        const { subject, html, text } = renderVerifyEmail({
+          verifyUrl: pinCallbackToAppOrigin(url),
+          recipientEmail: user.email,
+          expiresInHours: EMAIL_VERIFY_TTL_SECONDS / 3600,
+        });
+        const res = await sendEmail({ to: user.email, subject, html, text, category: 'email-verify' });
+        // sendEmail logs the unconfigured skip and any Mailtrap error itself.
+        // Only the case it cannot describe is logged here: a configured send
+        // that still came back not-sent.
+        if (!res.sent && !res.skipped) {
+          console.warn(`[bauth] verification email not sent to ${user.email}: ${res.error ?? res.status}`);
+        }
+      } catch (e: any) {
+        // sendVerificationEmailFn awaits this with no guard of its own
+        // (email-verification.mjs), so a throw here 500s the caller. Delivery
+        // is best-effort, exactly like the org-invite mail in invites.ts.
+        console.warn(`[bauth] verification email render/send failed for ${user.id}: ${e?.message ?? e}`);
+      }
+    },
+
+    // Tier-upgrade event hook. Fires once better-auth flips emailVerified=true.
+    // Nudge every org this user OWNS: maybeEvaluateOrg is itself flag-gated and
+    // never throws, and the SELECT is wrapped so a query hiccup cannot break
+    // the verification itself.
+    afterEmailVerification: async (user) => {
+      try {
+        const rows = await db.execute(sql`
+          SELECT organization_id FROM bauth_member WHERE user_id = ${user.id} AND role = 'owner'
+        `) as any[];
+        for (const row of rows) {
+          const orgId = row.organization_id as string;
+          void grantEmailMilestone(orgId, user.id);   // one-time email-verified bonus (new event)
+          void maybeEvaluateOrg(orgId);                // email verification unlocks t1
+        }
+      } catch (e: any) {
+        console.warn('[bauth] tier eval on email verification failed:', e?.message);
+      }
     },
   },
 
@@ -264,6 +416,12 @@ export const auth = betterAuth({
             // One-time trial credit so the first spawn isn't 402'd when
             // billing enforcement is on. Idempotent per org; never throws.
             await grantTrialCredits(orgId);
+            // Enroll the brand-new org into the tier engine. Covers OAuth sign-ins
+            // that arrive already email-verified (no later verification event fires):
+            // grant the one-time email bonus if verified, and evaluate for t1. Both
+            // are flag-gated no-ops and never throw.
+            void grantEmailMilestone(orgId, user.id);
+            void maybeEvaluateOrg(orgId);
             // This databaseHook is the ONLY real signup path (email/password
             // AND OAuth first-sign-in both land here) — audit account + org
             // creation from it, not from route-path switching.
@@ -498,10 +656,22 @@ export const auth = betterAuth({
           case '/organization/delete': {
             // Most destructive org action — audit it against the org being
             // deleted so its trail records its own end.
+            //
+            // beforeDeleteOrganization (organizationHooks above) ALWAYS throws:
+            // it never lets the underlying row delete run, so a genuinely
+            // successful call surfaces as APIError('OK', { archived: true })
+            // rather than the route's normal 200. `failed` alone (true for ANY
+            // thrown APIError) would therefore misfile every soft-delete as
+            // 'denied' — tell the two apart by the thrown status/body instead,
+            // the same way the /callback/:id case above ignores `failed` and
+            // decides success from newSession.
             const orgId = (ctx.body as any)?.organizationId ?? null;
-            await emit('org.delete', {
+            const returned = ctx.context.returned as any;
+            const archived = failed && returned?.statusCode === 200 && returned?.body?.archived === true;
+            await emit(archived ? 'org.soft_delete' : 'org.delete', {
               orgId, resourceType: 'org', resourceId: orgId,
-              status: failed ? 'denied' : 'ok',
+              status: archived ? 'ok' : (failed ? 'denied' : 'ok'),
+              metadata: archived ? { message: returned?.body?.message ?? null } : undefined,
             });
             break;
           }
@@ -662,7 +832,46 @@ export const auth = betterAuth({
         // crud-org re-merges ctx.body over it, re-adding fields the route
         // deliberately stripped. Throw.
         beforeCreateOrganization: async ({ organization }) => { assertNoSystemTag(organization?.metadata); },
-        beforeUpdateOrganization: async ({ organization }) => { assertNoSystemTag(organization?.metadata); },
+        beforeUpdateOrganization: async ({ organization, member }: any) => {
+          assertNoSystemTag(organization?.metadata);
+          // A soft-deleted org may not be renamed or re-tagged. /api/auth/* is
+          // mounted before the /v1 middleware that carries the write gate, so
+          // this surface is not covered by it — without this check the org
+          // rename endpoint stayed open on a tenant that answers 410 everywhere
+          // else. Resolve the id defensively: the update payload may not carry
+          // it, but the acting member's row always does.
+          const orgId = organization?.id ?? member?.organizationId;
+          if (orgId && await isOrgTombstoned(String(orgId))) {
+            throw new APIError('GONE', { message: 'this organization has been deleted' });
+          }
+        },
+        // crud-org.mjs (node_modules/better-auth/dist/plugins/organization/routes/
+        // crud-org.mjs, `const deleteOrganization = …`) runs this BEFORE calling
+        // adapter.deleteOrganization(organizationId), passed { organization, user }
+        // (no `member`, unlike beforeUpdateOrganization) plus a GenericEndpointContext.
+        // Unlike beforeCreate/beforeUpdate, there is no `{ data }` return contract
+        // to alter or cancel the operation — the ONLY way to stop the row delete is
+        // to throw before returning, which is what this does, always: soft-delete
+        // and never let the hard DELETE run (see softDeleteOrganization above for
+        // why "always" rather than "only when the org has billing rows" — the org
+        // row must survive forever regardless, or org_tombstones' own FK to it
+        // breaks the day this org DOES accrue a financial row).
+        //
+        // Throwing APIError('OK', …) ends the request with 200 + this exact JSON
+        // body instead of the normal `ctx.json(org)` — the same "APIError as a
+        // successful terminal response" idiom the /callback/:id case in the audit
+        // tap below already relies on for OAuth redirects. This is a deliberate,
+        // documented result, not a caller error, so it must not read as one; the
+        // `/organization/delete` audit case below tells the two apart by status.
+        beforeDeleteOrganization: async ({ organization, user }) => {
+          await softDeleteOrganization(organization, user);
+          throw new APIError('OK', {
+            message: 'Organization archived: deactivated, excluded from billing, and no longer usable. Its financial and audit records are retained, so the underlying record is not erased.',
+            organizationId: organization.id,
+            archived: true,
+            deleted: false,
+          });
+        },
       },
     }),
 

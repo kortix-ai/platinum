@@ -6,7 +6,7 @@
 // `orgs`, `org_members`, `org_invites`, `user_sessions`, `password_resets`
 // was migrated to bauth_* in migrations/bauth_cutover.sql.
 
-import { pgTable, text, integer, bigint, jsonb, timestamp, primaryKey, index, uniqueIndex, boolean } from 'drizzle-orm/pg-core';
+import { pgTable, text, integer, bigint, jsonb, timestamp, primaryKey, index, uniqueIndex, unique, boolean, type AnyPgColumn } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization, bauthUser } from '../auth/schema';
 
@@ -369,6 +369,17 @@ export const sandboxes = pgTable('sandboxes', {
   // auth has no user (ADMIN_TOKEN / host / bootstrap tokens). Set once at
   // create from auth.userId; copied onto each billing_event for the user roll-up.
   createdBy: text('created_by'),
+  // Parent/child grouping. NULL = a root sandbox; a value = this row is a child
+  // of that sandbox. Set once at create and never re-parented, which makes
+  // cycles structurally impossible: a parent must already exist to be named.
+  // The point is delegation — a client, or an agent holding the CLI INSIDE a
+  // sandbox, can spawn a subtree and manage exactly its own descendants without
+  // a second grouping primitive. Same org always (enforced at create).
+  // ON DELETE SET NULL mirrors hostId: hard-deleting a parent orphans its
+  // children rather than silently destroying live compute someone is using.
+  // The API refuses to delete a parent that still has live children (409), so
+  // a subtree is torn down leaves-first and nothing is destroyed implicitly.
+  parentId: text('parent_id').references((): AnyPgColumn => sandboxes.id, { onDelete: 'set null' }),
   templateId: text('template_id').notNull().references(() => templates.id),
   // ON DELETE SET NULL: soft-deleted sandbox rows live on for audit/billing
   // trail; the FK shouldn't pin the hosts row when an operator removes the
@@ -709,22 +720,46 @@ export const billingEvents = pgTable('billing_events', {
 // SAME unit billing_events already emits — no conversions anywhere.
 
 // One Stripe customer per org. Created lazily on first checkout.
+//
+// FINANCIAL-RETENTION RULE (applies to this table, credit_accounts,
+// credit_ledger, billing_orders, topup_attempts): org_id is NO ACTION, never
+// CASCADE. These rows ARE the accounting record — balance reconstruction,
+// purchase/refund/dispute history, and the grant-dedup keys all live here, so a
+// hard org DELETE must FAIL LOUDLY rather than silently erase them. billing_events
+// already behaved this way; the money tables used to cascade, which meant deleting
+// a never-spawned org destroyed its purchase history AND let a late Stripe retry
+// hit FK 23503 (classified permanent → 200 → paid, never credited). Orgs are
+// soft-deleted instead; see orgTombstones below.
 export const billingCustomers = pgTable('billing_customers', {
-  orgId:            text('org_id').primaryKey().references(() => bauthOrganization.id, { onDelete: 'cascade' }),
+  orgId:            text('org_id').primaryKey().references(() => bauthOrganization.id),
   stripeCustomerId: text('stripe_customer_id').notNull().unique('billing_customers_stripe_customer_id_key'),
   email:            text('email'),
   createdAt:        timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
-// The org's live credit balance (µ$). Absent row == zero balance. auto_topup_*
-// columns are scaffolding for the phase-2 off-session recharge; v1 only stores
-// the settings (the actual charge is not wired yet).
+// The org's live credit balance (µ$). Absent row == zero balance.
 export const creditAccounts = pgTable('credit_accounts', {
-  orgId:                    text('org_id').primaryKey().references(() => bauthOrganization.id, { onDelete: 'cascade' }),
+  orgId:                    text('org_id').primaryKey().references(() => bauthOrganization.id),
   balanceMicros:            bigint('balance_micros', { mode: 'number' }).notNull().default(0),
+  // ── auto top-up (autoTopup.ts) ───────────────────────────────────────────
+  // TOP-UP-TO-TARGET semantics, deliberately not "add a fixed amount": the
+  // sweep charges whatever it takes to bring the balance UP TO
+  // (threshold + amount), so a balance far below the threshold cannot leave the
+  // account still-below-threshold and re-fire forever. `amount > threshold`
+  // does NOT prevent that loop (balance −$100, threshold $500, amount $501 →
+  // new balance $401, still below → recharge again).
   autoTopupEnabled:         boolean('auto_topup_enabled').notNull().default(false),
   autoTopupThresholdMicros: bigint('auto_topup_threshold_micros', { mode: 'number' }),
   autoTopupAmountMicros:    bigint('auto_topup_amount_micros', { mode: 'number' }),
+  // Which saved card the off-session charge uses. NULL = no card on file, so
+  // auto top-up is configured-but-inert and the UI must say so.
+  autoTopupPaymentMethodId: text('auto_topup_payment_method_id'),
+  // Circuit breaker. Set when Stripe returns a hard decline or requires_action
+  // (SCA needs the customer back ON-session, which a sweep can never do), so we
+  // stop retrying a card that will keep failing. Cleared when the customer
+  // completes recovery or replaces the card.
+  autoTopupSuspendedAt:     timestamp('auto_topup_suspended_at', { withTimezone: true }),
+  autoTopupSuspendedReason: text('auto_topup_suspended_reason'),
   // ── per-org spend limits (spendLimits.ts) ────────────────────────────────
   // Both nullable: NULL = unset (no cap / no alert). Periods are calendar-month
   // UTC; the *_micros caps are absolute spend-this-period thresholds, NOT
@@ -774,21 +809,62 @@ export const userSpendLimits = pgTable('user_spend_limits', {
 
 // Append-only credit ledger: one row per balance change. amount_micros is
 // SIGNED (+ grant / − usage). balance_after_micros snapshots the running
-// balance for audit. stripe_event_id is UNIQUE — it is the webhook-idempotency
-// guard: a redelivered Stripe event can't double-grant because the INSERT
-// conflicts. NULL for usage rows (no Stripe event drives them).
+// balance for audit.
+//
+// TWO dedup keys, both UNIQUE, both load-bearing:
+//   - stripe_event_id — the ORIGINAL guard, kept because rows written by the
+//     pre-adjustment code used it (including the synthetic `trial:<orgId>` key).
+//     Still written for Stripe-driven rows so a redelivery of an event granted by
+//     the old code path continues to dedup.
+//   - idempotency_key — the BUSINESS key used by applyCreditAdjustment: every
+//     write names the thing it is paying for (`evt:<id>`, `refund:<id>`,
+//     `dispute:<id>:withdrawn`, `topup:<attemptId>`, `legacy-trial:<org>:v1`,
+//     `admin:<ulid>`). This is what makes a manual grant or a clawback replay
+//     safe — plain addCredits() without a key was NOT idempotent.
+// NEVER purge this table. Retention here is the accounting record (see the
+// FINANCIAL-RETENTION RULE above); only raw billing_events may be rolled up and
+// expired, and only once reconciliation exists.
 export const creditLedger = pgTable('credit_ledger', {
   id:                 text('id').primaryKey(),
-  orgId:              text('org_id').notNull().references(() => bauthOrganization.id, { onDelete: 'cascade' }),
+  orgId:              text('org_id').notNull().references(() => bauthOrganization.id),
   amountMicros:       bigint('amount_micros', { mode: 'number' }).notNull(),
   balanceAfterMicros: bigint('balance_after_micros', { mode: 'number' }).notNull(),
-  type:               text('type').notNull(), // 'purchase' | 'usage' | 'grant' | 'refund' | 'topup'
+  // 'purchase'|'usage'|'grant'|'refund'|'dispute'|'topup'|'admin_adjustment'|'promotion'
+  // Explicit and REQUIRED: a refund clawback or an admin correction must never
+  // masquerade as sandbox consumption (the old useCredits() hard-coded 'usage').
+  type:               text('type').notNull(),
   description:        text('description'),
   stripeEventId:      text('stripe_event_id').unique('credit_ledger_stripe_event_id_key'),
+  idempotencyKey:     text('idempotency_key').unique('credit_ledger_idempotency_key_key'),
+  // Actual CASH that moved through Stripe for this row, in CENTS (Stripe's unit),
+  // signed the same direction as amount_micros. This is deliberately NOT the
+  // credit granted: a $50 pack that grants $60 of wallet credit is +5000 cash,
+  // not +6000, so tier qualification counts real money paid, not bonus credit.
+  // NULL for rows that moved no cash (trial, promotion, admin_adjustment, usage)
+  // and for historical rows a backfill could not reconstruct; readers treat NULL
+  // as 0, which under-counts (safe: an org qualifies later, never wrongly early).
+  cashDeltaCents:     integer('cash_delta_cents'),
+  // WHO and WHY. Required for admin_adjustment (enforced in applyCreditAdjustment,
+  // not by the column, so historical rows stay valid).
+  actorId:            text('actor_id'),
+  actorType:          text('actor_type'),   // 'system' | 'admin' | 'stripe' | 'user'
+  reason:             text('reason'),
+  // Immutable external reference: the Stripe object this row answers for
+  // (pi_…, re_…, dp_…, cs_…). Lets a human reconcile a balance against Stripe
+  // without guessing from the description.
+  externalRef:        text('external_ref'),
   metadata:           jsonb('metadata').$type<Record<string, unknown>>().default({}),
   createdAt:          timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   orgTimeIdx: index('credit_ledger_org_time_idx').on(t.orgId, t.createdAt.desc().nullsFirst()),
+  // Reconciliation lookups: "what did we already do about this Stripe object".
+  extRefIdx: index('credit_ledger_ext_ref_idx').on(t.externalRef),
+  // NOTE: credit_ledger_payments_idx (the admin payments list's scan index) is
+  // deliberately NOT declared here. credit_ledger is a hot table, and a plain
+  // CREATE INDEX inside the transactional migrator blocks writers for the whole
+  // build — so like every other index on this table it lives in
+  // apps/api/migrations/ and is built CONCURRENTLY outside a transaction.
+  // See 2026-07-27-credit-ledger-payments-index.sql.
 }));
 
 // DEPRECATED — no longer written to. Used to be a pre-INSERT dedup layer, but
@@ -800,6 +876,386 @@ export const stripeWebhookEvents = pgTable('stripe_webhook_events', {
   eventId:     text('event_id').primaryKey(),
   type:        text('type').notNull(),
   processedAt: timestamp('processed_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+// ── Durable purchase quote ────────────────────────────────────────────────
+// Written BEFORE the buyer is redirected to Stripe, and never mutated after.
+// The webhook grants against THIS row, not against the live billing.credit_packs
+// config and not against a charge==credit equation.
+//
+// Why both alternatives are wrong: the config is mutable (an admin editing a
+// pack's bonus_pct between redirect and webhook would grant the NEW amount for
+// the OLD charge), and a strict `credit <= amount_total` assertion breaks
+// legitimate bonus packs outright — a $50 pack with a 20% bonus is SUPPOSED to
+// grant $60. The immutable quote is the only thing that can validate both.
+//
+// pack_snapshot preserves the exact pack config that produced the quote, so a
+// dispute months later can be reconstructed even after the config changed.
+export const billingOrders = pgTable('billing_orders', {
+  id:                 text('id').primaryKey(),
+  orgId:              text('org_id').notNull().references(() => bauthOrganization.id),
+  // NULL until checkout.sessions.create returns. UNIQUE so the webhook can look
+  // the order up by session id, and so one session maps to exactly one order.
+  stripeSessionId:    text('stripe_session_id').unique('billing_orders_session_key'),
+  stripeCustomerId:   text('stripe_customer_id'),
+  packId:             text('pack_id').notNull(),          // pack id, or 'custom'
+  // The QUOTE. quoted_charge_cents is what Stripe is told to charge;
+  // quoted_credit_micros is what the webhook is allowed to grant. Both frozen.
+  quotedChargeCents:  integer('quoted_charge_cents').notNull(),
+  quotedCreditMicros: bigint('quoted_credit_micros', { mode: 'number' }).notNull(),
+  currency:           text('currency').notNull().default('usd'),
+  packSnapshot:       jsonb('pack_snapshot').$type<Record<string, unknown>>().default({}),
+  // 'quoted' | 'paid' | 'granted' | 'refunded' | 'disputed' | 'canceled' | 'expired'
+  state:              text('state').notNull().default('quoted'),
+  createdBy:          text('created_by'),
+  createdAt:          timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt:          timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  orgTimeIdx: index('billing_orders_org_time_idx').on(t.orgId, t.createdAt.desc().nullsFirst()),
+  stateIdx:   index('billing_orders_state_idx').on(t.state),
+}));
+
+// ── Saved cards ───────────────────────────────────────────────────────────
+// Populated ONLY by the explicit "add card" flow (Checkout in mode:'setup', which
+// creates a SetupIntent and attaches a reusable PaymentMethod to the Customer).
+// A one-off credit purchase deliberately does NOT save the card — a customer who
+// never asked us to keep their card must not end up with one on file.
+// Card metadata only — no PAN, no CVC, nothing PCI-relevant ever lands here.
+export const billingPaymentMethods = pgTable('billing_payment_methods', {
+  id:                    text('id').primaryKey(),
+  orgId:                 text('org_id').notNull().references(() => bauthOrganization.id),
+  stripePaymentMethodId: text('stripe_payment_method_id').notNull().unique('billing_pm_stripe_id_key'),
+  stripeCustomerId:      text('stripe_customer_id').notNull(),
+  brand:                 text('brand'),
+  last4:                 text('last4'),
+  expMonth:              integer('exp_month'),
+  expYear:               integer('exp_year'),
+  // Stripe's stable per-card hash (same PAN → same fingerprint within an account).
+  // The pm_ id is NOT a card identity: entering the same card in two checkouts
+  // mints two PaymentMethods, which is how one card became four rows in the UI.
+  // This is the identity the anti-duplicate index below is built on.
+  fingerprint:           text('fingerprint'),
+  isDefault:             boolean('is_default').notNull().default(false),
+  // Soft-detach: keep the row so a historical topup_attempt still resolves to
+  // the card it used, even after the customer removes it.
+  detachedAt:            timestamp('detached_at', { withTimezone: true }),
+  createdAt:             timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  orgIdx: index('billing_pm_org_idx').on(t.orgId),
+  // One ACTIVE row per (org, card). Partial so removed rows never block re-adding
+  // the same card, and NULL fingerprints (rows written before Stripe's hash was
+  // stored) never collide with each other — Postgres treats NULLs as distinct.
+  liveCardIdx: uniqueIndex('billing_pm_org_fingerprint_live_idx')
+    .on(t.orgId, t.fingerprint)
+    .where(sql`detached_at IS NULL`),
+}));
+
+// ── Auto top-up attempt state machine ─────────────────────────────────────
+// One row per attempt. The row is the CLAIM: the sweep inserts 'pending' under a
+// partial unique index that permits at most ONE in-flight attempt per org, so a
+// 60s sweep firing again before the first PaymentIntent's webhook lands cannot
+// create a second charge. That guarantee lives in the DB, not in a leader lock.
+//
+// stripe_idempotency_key is PER ATTEMPT and derived from the attempt id: a static
+// key cannot represent future top-ups (Stripe prunes idempotency keys after ~24h),
+// and reusing one would either collapse two legitimate top-ups into one charge or
+// silently replay a stale response.
+export const topupAttempts = pgTable('topup_attempts', {
+  id:                    text('id').primaryKey(),
+  orgId:                 text('org_id').notNull().references(() => bauthOrganization.id),
+  // 'pending' → 'processing' → 'succeeded' | 'failed' | 'requires_action' | 'canceled'
+  // Terminal states are succeeded/failed/canceled. requires_action is terminal for
+  // the SWEEP (only the customer can resolve SCA) but recoverable by the customer.
+  state:                 text('state').notNull().default('pending'),
+  // Decision inputs, frozen at claim time so the audit trail explains WHY we charged.
+  triggerBalanceMicros:  bigint('trigger_balance_micros', { mode: 'number' }).notNull(),
+  thresholdMicros:       bigint('threshold_micros', { mode: 'number' }).notNull(),
+  targetMicros:          bigint('target_micros', { mode: 'number' }).notNull(),
+  // What we charge and what we grant on success. Derived from top-up-to-target.
+  chargeCents:           integer('charge_cents').notNull(),
+  creditMicros:          bigint('credit_micros', { mode: 'number' }).notNull(),
+  stripePaymentIntentId: text('stripe_payment_intent_id').unique('topup_attempts_pi_key'),
+  stripeIdempotencyKey:  text('stripe_idempotency_key').notNull().unique('topup_attempts_idem_key'),
+  paymentMethodId:       text('payment_method_id'),
+  failureCode:           text('failure_code'),
+  failureMessage:        text('failure_message'),
+  // Set when the grant lands, so a redelivered payment_intent.succeeded is a no-op
+  // even if the ledger key were somehow absent.
+  grantedAt:             timestamp('granted_at', { withTimezone: true }),
+  settledAt:             timestamp('settled_at', { withTimezone: true }),
+  createdAt:             timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt:             timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  orgTimeIdx: index('topup_attempts_org_time_idx').on(t.orgId, t.createdAt.desc().nullsFirst()),
+  stateIdx:   index('topup_attempts_state_idx').on(t.state),
+}));
+
+// ── Operator-issued refunds ───────────────────────────────────────────────
+// One row per refund an admin issues from the panel. The row is the CLAIM: it is
+// inserted BEFORE the Stripe call, under a UNIQUE on the namespaced idempotency
+// key, so two operators (or one double-click, or a proxy replaying the POST)
+// cannot put two refunds on the same charge.
+//
+// WHY THIS TABLE AND NOT JUST STRIPE'S IDEMPOTENCY KEY. Both are needed and they
+// stop different failures. Stripe's key collapses a RETRY after a lost response —
+// but only for ~24h, and only once the request has reached Stripe. This row
+// collapses a CONCURRENT double-submit at our own DB, before any network call,
+// and it survives forever as the record of who asked for what and why. Neither
+// alone is sufficient: without the Stripe key a retry after a timeout issues a
+// second real refund; without this row two parallel requests both pass their
+// pre-checks and race into Stripe with different keys.
+//
+// It is deliberately NOT the money record — credit_ledger is, written by the
+// shared refund handler off the `refund:<id>` key. This table records the
+// INTENT and its outcome, which is what an operator triaging "did my refund go
+// through?" actually needs to see.
+export const billingRefundRequests = pgTable('billing_refund_requests', {
+  id:              text('id').primaryKey(),
+  orgId:           text('org_id').notNull().references(() => bauthOrganization.id),
+  // The charge being reversed, by both of its names (see refunds.ts: a purchase
+  // is a Checkout Session wrapped around a PaymentIntent, and a refund only ever
+  // names the PI).
+  paymentIntentId: text('payment_intent_id').notNull(),
+  checkoutSessionId: text('checkout_session_id'),
+  orderId:         text('order_id'),
+  // What was asked for, in Stripe's unit. NULL amount == "refund whatever is
+  // still refundable", resolved to a number before the call and stored here.
+  amountCents:     integer('amount_cents').notNull(),
+  currency:        text('currency').notNull().default('usd'),
+  // 'pending' → 'succeeded' | 'failed'. 'pending' also covers the window where
+  // Stripe accepted the refund but has not settled it (ACH-style rails), and the
+  // crash window between the claim and the API call — an operator seeing a stuck
+  // 'pending' row knows to check Stripe before re-issuing.
+  state:           text('state').notNull().default('pending'),
+  stripeRefundId:  text('stripe_refund_id').unique('billing_refund_requests_refund_key'),
+  stripeReason:    text('stripe_reason'),           // duplicate|fraudulent|requested_by_customer
+  // WHY, in the operator's words. Required by the API, mirrored into the audit
+  // row and the customer-visible ledger line.
+  reason:          text('reason').notNull(),
+  failureCode:     text('failure_code'),
+  failureMessage:  text('failure_message'),
+  // The namespaced business key. UNIQUE is the whole point of this row.
+  idempotencyKey:  text('idempotency_key').notNull().unique('billing_refund_requests_idem_key'),
+  actorId:         text('actor_id'),
+  actorType:       text('actor_type').notNull().default('admin'),
+  createdAt:       timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt:       timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  orgTimeIdx: index('billing_refund_requests_org_time_idx').on(t.orgId, t.createdAt.desc().nullsFirst()),
+  piIdx:      index('billing_refund_requests_pi_idx').on(t.paymentIntentId),
+}));
+
+// ── Fenced per-sandbox metering watermark ─────────────────────────────────
+// THE anchor for "what has already been billed", replacing MAX(billing_events.ts).
+//
+// Why the old anchor was unsafe: reading MAX(ts) and then inserting is
+// read-then-write with no atomicity, so two concurrent samplers (leader failover,
+// a control-pool blip that leaves the old leader believing it still holds the
+// lease, blue-green drain) both read the same anchor and both bill the same
+// seconds. A UNIQUE on (sandbox_id, ts, size_class) does NOT fix that: each
+// sampler stamps its own now(), so both rows are distinct and both insert cleanly.
+//
+// The fix is a compare-and-swap. A biller reads billed_through, computes the
+// interval, then in ONE transaction inserts the billing_events rows AND does
+//   UPDATE ... SET billed_through = $new WHERE sandbox_id = $id AND billed_through = $observed
+// If that UPDATE reports 0 rows another biller already claimed the interval, the
+// transaction rolls back and no rows are written. This is what makes the sampler,
+// the stop-flush and the delete-flush mutually exclusive without any lock.
+export const sandboxBillingWatermark = pgTable('sandbox_billing_watermark', {
+  sandboxId:     text('sandbox_id').primaryKey(),
+  // Everything strictly before this instant has been billed for compute.
+  billedThrough: timestamp('billed_through', { withTimezone: true }).notNull(),
+  // Storage advances independently: a stopped rootfs still occupies NVMe, so
+  // storage keeps accruing across a gap that compute must not be billed for.
+  storageBilledThrough: timestamp('storage_billed_through', { withTimezone: true }),
+  // Set by the terminal flush (delete/reap). Once stamped, no further interval is
+  // ever billed for this sandbox, so a racing sampler cycle cannot re-bill a
+  // deleted box.
+  finalizedAt:   timestamp('finalized_at', { withTimezone: true }),
+  updatedAt:     timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+// ── Balance notification dedup ────────────────────────────────────────────
+// Deliberately NOT credit_accounts.alerted_mask: that mask is per calendar MONTH
+// and is only advanced by a sweep that skips accounts with no usage_limit set, so
+// reusing it would (a) never fire for the orgs that need it most and (b) reset
+// mid-crisis on the 1st. Balance state is not periodic — it is edge-triggered on
+// crossing down, and must re-arm only after the balance recovers.
+export const billingNotifications = pgTable('billing_notifications', {
+  orgId:            text('org_id').notNull().references(() => bauthOrganization.id),
+  // 'balance_low' | 'credits_exhausted' | 'topup_failed' | 'topup_requires_action'
+  kind:             text('kind').notNull(),
+  notifiedAt:       timestamp('notified_at', { withTimezone: true }).defaultNow().notNull(),
+  balanceAtNotify:  bigint('balance_at_notify', { mode: 'number' }),
+  // Set when the condition clears, which re-arms the notification.
+  clearedAt:        timestamp('cleared_at', { withTimezone: true }),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.orgId, t.kind] }),
+}));
+
+// ── Org tombstones ────────────────────────────────────────────────────────
+// The replacement identity for a deleted org. Because every financial table is
+// NO ACTION on org_id, a hard DELETE of an org with billing history now fails;
+// the delete path soft-deletes and records here instead. Keeps the ledger's
+// org_id a valid FK forever while still recording that the tenant is gone.
+export const orgTombstones = pgTable('org_tombstones', {
+  orgId:      text('org_id').primaryKey().references(() => bauthOrganization.id),
+  name:       text('name'),
+  email:      text('email'),
+  deletedAt:  timestamp('deleted_at', { withTimezone: true }).defaultNow().notNull(),
+  deletedBy:  text('deleted_by'),
+  reason:     text('reason'),
+});
+
+// ── Org suspensions ───────────────────────────────────────────────────────
+// A REVERSIBLE freeze, as opposed to the permanent archival above. A suspended
+// org keeps its data and its running sandboxes; it just cannot start new spend
+// or mutate anything until the suspension lifts. Deletion is the wrong tool for
+// "stop this tenant for now" and there was previously nothing between the two.
+//
+// Its own table rather than a bauth_organization.metadata flag (where gpuEnabled
+// and internal live) for one reason: that jsonb is writable BY THE TENANT via
+// better-auth's /api/auth/organization/update, which guards only the reserved
+// `system` key — an org could clear its own suspension. A row here is reachable
+// solely through the admin surface.
+//
+// expires_at is REQUIRED and load-bearing: every read predicate carries
+// `expires_at > now()`, so a suspension lifts itself with no sweep and no
+// operator action. There is deliberately no "suspend forever" — that is what
+// deletion is for.
+export const orgSuspensions = pgTable('org_suspensions', {
+  orgId:       text('org_id').primaryKey().references(() => bauthOrganization.id),
+  reason:      text('reason').notNull(),
+  suspendedAt: timestamp('suspended_at', { withTimezone: true }).defaultNow().notNull(),
+  suspendedBy: text('suspended_by'),
+  expiresAt:   timestamp('expires_at', { withTimezone: true }).notNull(),
+  // NULL = never clean up (the default). When set, the reconciler stops — never
+  // deletes or archives — this org's running sandboxes once the org has been
+  // suspended for this many hours, so an unsuspend restores the tenant intact.
+  cleanupGraceHours: integer('cleanup_grace_hours'),
+});
+
+// ── Promotions / coupons ──────────────────────────────────────────────────
+// A promo code grants a FIXED amount of prepaid wallet credit, redeemed through
+// the same applyCreditAdjustment primitive every other grant uses (atomic,
+// idempotent). It is NOT a Stripe Checkout discount: the credit lands in the
+// wallet and, once redeemed, never expires. The campaign's start/end window
+// controls only WHEN a code may be redeemed.
+//
+// FINANCIAL-RETENTION RULE (same as the other billing tables): org_id/promotion_id
+// are NO ACTION, never CASCADE, and a campaign is archived (disabled_at), never
+// hard-deleted. redemptions are the money trail.
+export const billingPromotions = pgTable('billing_promotions', {
+  id:              text('id').primaryKey(),
+  name:            text('name').notNull(),           // internal campaign name
+  // Canonical form: uppercased, [A-Z0-9_-]. UNIQUE across generated AND custom
+  // codes, so the two share one namespace and can never collide.
+  codeNormalized:  text('code_normalized').notNull().unique('billing_promotions_code_key'),
+  // FIXED credit granted per redemption. Required and finite so the campaign's
+  // maximum exposure (credit x cap) is always calculable.
+  creditMicros:    bigint('credit_micros', { mode: 'number' }).notNull(),
+  startsAt:        timestamp('starts_at', { withTimezone: true }).notNull(),
+  endsAt:          timestamp('ends_at', { withTimezone: true }).notNull(),
+  // REQUIRED cap. Every promotion has a bounded financial exposure; there is no
+  // unlimited campaign in v1.
+  maxRedemptions:  integer('max_redemptions').notNull(),
+  redemptionCount: integer('redemption_count').notNull().default(0),
+  enabled:         boolean('enabled').notNull().default(true),
+  notes:           text('notes'),
+  createdBy:       text('created_by'),
+  createdAt:       timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt:       timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  disabledAt:      timestamp('disabled_at', { withTimezone: true }),   // archive marker, never DELETE
+}, (t) => ({
+  // Admin list orders by recency; the window/status is computed, not indexed.
+  createdIdx: index('billing_promotions_created_idx').on(t.createdAt.desc().nullsFirst()),
+}));
+
+// One row per (promotion, org). The UNIQUE is the one-redemption-per-org gate;
+// the promotion row's FOR UPDATE lock is the cap gate. Between them, two orgs
+// racing for the last slot resolve to exactly one winner.
+export const billingPromotionRedemptions = pgTable('billing_promotion_redemptions', {
+  id:           text('id').primaryKey(),
+  promotionId:  text('promotion_id').notNull().references(() => billingPromotions.id),
+  orgId:        text('org_id').notNull().references(() => bauthOrganization.id),
+  actorUserId:  text('actor_user_id'),
+  amountMicros: bigint('amount_micros', { mode: 'number' }).notNull(),
+  // The credit_ledger row this redemption created, for reconciliation.
+  ledgerId:     text('ledger_id'),
+  redeemedAt:   timestamp('redeemed_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  oncePerOrg: unique('billing_promo_redemption_once').on(t.promotionId, t.orgId),
+  // Once per USER as well as once per org. Orgs are free and uncapped, so
+  // (promotion, org) alone priced a campaign at "credit × however many orgs one
+  // person cares to create" — measured at $425 from a single $25 code before
+  // this existed. Same two-key shape billing_milestone_claims already uses for
+  // exactly this reason. actor_user_id is nullable and Postgres treats NULLs as
+  // distinct, so this does not bind a system/ADMIN_TOKEN redemption — that
+  // credential can already move credit directly, so it is not an escalation.
+  oncePerUser: unique('billing_promo_redemption_user').on(t.promotionId, t.actorUserId),
+  orgIdx:     index('billing_promo_redemption_org_idx').on(t.orgId),
+}));
+
+// ── Automatic tier grants (tierUpgrade.ts) ────────────────────────────────
+// Append-only audit of every automatic tier decision: what the engine moved an
+// org from/to (or, in observe mode, WOULD have moved), the rank of the new tier,
+// the mode, and a snapshot of the qualification signals at decision time. This is
+// the "why did this org's limits change" trail; NO ACTION on the FK, never
+// CASCADE-deleted. Milestone CREDIT grants are NOT logged here — they land in
+// credit_ledger like every other grant.
+export const billingTierGrants = pgTable('billing_tier_grants', {
+  id:         text('id').primaryKey(),
+  orgId:      text('org_id').notNull().references(() => bauthOrganization.id),
+  fromTier:   text('from_tier'),                 // null = org had no explicit tier
+  toTier:     text('to_tier').notNull(),
+  rank:       integer('rank').notNull(),         // rank of toTier in the ladder
+  mode:       text('mode').notNull(),            // 'enforce' | 'observe'
+  // Signals that justified the decision: emailVerified, hasCard, cashPaidCents
+  // (cumulative), rolling30dCents. For audit / dispute.
+  snapshot:   jsonb('snapshot').$type<Record<string, unknown>>().default({}),
+  actorType:  text('actor_type').notNull().default('system'),
+  createdAt:  timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  orgTimeIdx: index('billing_tier_grants_org_time_idx').on(t.orgId, t.createdAt.desc().nullsFirst()),
+  // Observe-mode dedup: at most one "would move org → tier" row per (org, target).
+  // A partial UNIQUE (not a WHERE NOT EXISTS) so concurrent observers can't both
+  // insert. Enforce rows are real transitions (a reclaim cycle legitimately revisits
+  // a to_tier), so they are deliberately NOT covered by this predicate.
+  observeOnce: uniqueIndex('billing_tier_grants_observe_once').on(t.orgId, t.toTier).where(sql`mode = 'observe'`),
+}));
+
+// One row per milestone the engine has granted, the authoritative once-each guard.
+// TWO unique constraints, both load-bearing: (milestone, org_id) stops owner
+// rotation from re-claiming an org's bonus; (milestone, user_id) stops one user
+// farming the bonus across many orgs. Milestones are granted only on genuine
+// post-rollout events (email-verification callback, a newly saved card, a new
+// verified signup) — never by scanning legacy state — so an existing org's
+// long-ago-verified email or old card never retro-awards a bonus.
+export const billingMilestoneClaims = pgTable('billing_milestone_claims', {
+  id:          text('id').primaryKey(),
+  milestone:   text('milestone').notNull(),      // 'email_verified' | 'card_linked'
+  orgId:       text('org_id').notNull().references(() => bauthOrganization.id),
+  userId:      text('user_id').notNull(),
+  amountMicros: bigint('amount_micros', { mode: 'number' }).notNull(),
+  createdAt:   timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  oncePerOrg:  unique('billing_milestone_claim_org').on(t.milestone, t.orgId),
+  oncePerUser: unique('billing_milestone_claim_user').on(t.milestone, t.userId),
+}));
+
+// The current auto-assigned tier for an org (tierUpgrade.ts). ONE row per
+// auto-managed org — the engine's write target, deliberately SEPARATE from the
+// admin-editable limits.org_overrides blob so an admin config save can never
+// blind-overwrite an auto upgrade (and vice versa), and so a single upgrade is a
+// one-row write, not a rewrite of the whole fleet's JSON. The resolvers merge
+// this UNDER the manual override (manual always wins; config.ts resolveOrgEntry).
+// rank is the ladder rank of `tier`, stored so the engine reads the current rank
+// EXPLICITLY rather than re-deriving it — a mis-derivation is how you downgrade.
+export const orgAutoTier = pgTable('org_auto_tier', {
+  orgId:     text('org_id').primaryKey().references(() => bauthOrganization.id),
+  tier:      text('tier').notNull(),
+  rank:      integer('rank').notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
 // Public status-page samples: one row per component per 60s (status.ts). The

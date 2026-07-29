@@ -8,6 +8,8 @@
 // original is line-for-line readable. Convert to JSX during the redesign pass.
 
 import React, { useState, useEffect } from 'react';
+import { PaneTabs } from '@/components/pane-tabs';
+import { useIsMobile } from '@/lib/use-is-mobile';
 const h = React.createElement as any;
 
 type ApiPost = (path: string, body: unknown) => Promise<any>;
@@ -85,7 +87,7 @@ function Modal({ title, subtitle, onClose, children, footer, wide, panel }: any)
           h('div', { className: 'text-zinc-100 text-[16px] font-medium' }, title),
           subtitle && h('div', { className: 'text-zinc-500 text-[12px] mt-0.5' }, subtitle),
         ),
-        h('button', { onClick: close, className: 'btn-ghost text-[18px]', 'aria-label': 'close' }, '×'),
+        h('button', { onClick: close, className: 'drawer-x', 'aria-label': 'close' }, '×'),
       ),
       // `panel` = flush two-pane body (no padding) so the config column + the
       // env/metadata pane fill the width; otherwise the normal padded body.
@@ -106,10 +108,12 @@ const numericCls = fieldCls + ' text-right font-mono';
 const areaCls    = inputCls + ' py-2 font-mono';
 const labelCls   = 'text-[11px] uppercase tracking-wider text-zinc-500';
 const hintCls    = 'text-[10px] text-zinc-600 leading-snug';
-// Lifecycle sub-labels: terse + single-line (whitespace-nowrap) so all three
+// Lifecycle sub-labels: terse + single-line (md+ whitespace-nowrap) so all three
 // columns keep a one-line header and their inputs share a baseline. The full
 // "after N idle/stopped/archived" semantics live in the flow line below.
-const subLabelCls = 'text-[10px] uppercase tracking-wider text-zinc-600 whitespace-nowrap';
+// Below md the three columns are ~110px wide and nowrap made the labels run
+// into each other ("AUTO-ARCHIVE · DAYSAUTO-DELETE · DAYS") — there they wrap.
+const subLabelCls = 'text-[10px] uppercase tracking-wider text-zinc-600 md:whitespace-nowrap';
 
 export function SpawnSandboxModal({
   open,
@@ -139,6 +143,10 @@ export function SpawnSandboxModal({
   const [envRaw,      setEnvRaw]      = useState('');
   const [metadataRaw, setMetadataRaw] = useState('');
   const [rightTab, setRightTab] = useState<'env' | 'metadata'>('env');   // right-pane tab
+  // Below md the two panes become one tabbed column, so the right pane's
+  // contents (env vars, metadata) stay reachable instead of vanishing.
+  const mobile = useIsMobile();
+  const [mtab, setMtab] = useState<'config' | 'env' | 'metadata'>('config');
   // Env vars edit as a key/value table by default (raw JSON stays one click away
   // for paste-in). envPairs is the source of truth in table mode; envRaw in raw
   // mode. We sync one into the other only on toggle so neither view loses input.
@@ -264,7 +272,10 @@ export function SpawnSandboxModal({
   // shape as the CPU/RAM/Disk controls. `unit` is shown in the sub-label; `max`
   // is the server-enforced ceiling.
   const lifeField = (label: string, value: number, setValue: (n: number) => void, max: number) =>
-    h('label', { className: 'flex flex-col gap-1' },
+    // justify-end bottom-aligns the input inside its equal-height grid row, so a
+    // label that wraps to two lines (phone widths) can't shove its input down
+    // out of line with its neighbours.
+    h('label', { className: 'flex flex-col gap-1 justify-end' },
       h('span', { className: subLabelCls }, label),
       h('input', {
         type: 'number', min: 0, max, value,
@@ -295,9 +306,16 @@ export function SpawnSandboxModal({
       }, busy ? 'creating…' : 'Create sandbox'),
     ),
   },
+    // Mobile: one strip over one column — Configure · Env variables · Metadata.
+    mobile && h(PaneTabs, {
+      tabs: [{ id: 'config', label: 'Configure' }, { id: 'env', label: 'Env variables' }, { id: 'metadata', label: 'Metadata' }],
+      active: mtab,
+      onSelect: (id: any) => { setMtab(id); if (id !== 'config') setRightTab(id); },
+    }),
+
     // LEFT pane — the core config (Name · Template · Lifecycle · Resources ·
-    // Region · Volumes). Scrolls independently; on mobile it's the whole panel.
-    h('div', { className: 'w-full md:w-[400px] md:shrink-0 md:border-r border-zinc-900 overflow-y-auto p-5 flex flex-col gap-4' },
+    // Region · Volumes). Scrolls independently; on mobile it's the Configure tab.
+    (!mobile || mtab === 'config') && h('div', { className: (mobile ? 'flex-1 min-h-0' : 'w-full md:w-[400px] md:shrink-0 md:border-r border-zinc-900') + ' overflow-y-auto p-5 flex flex-col gap-4' },
 
       // Error banner — pinned at the top so a spawn failure (e.g. the usage-limit
       // 402) is visible immediately, not hidden below the fold past the form.
@@ -426,17 +444,14 @@ export function SpawnSandboxModal({
 
     ),
 
-    // RIGHT pane — Env variables / Metadata as tabs (desktop). The core config
-    // on the left is enough on mobile, so this pane is hidden below md.
-    h('div', { className: 'hidden md:flex flex-1 min-w-0 flex-col' },
-      h('div', { className: 'h-9 flex items-stretch border-b border-zinc-900 shrink-0 px-1' },
-        [['env', 'Env variables'], ['metadata', 'Metadata']].map(([id, label]: any) => h('button', {
-          key: id, type: 'button', onClick: () => setRightTab(id),
-          className: 'px-3 flex items-center text-[10.5px] uppercase tracking-[0.16em] transition-colors ' +
-            (rightTab === id ? 'text-zinc-100' : 'text-zinc-500 hover:text-zinc-300'),
-          style: rightTab === id ? { boxShadow: 'inset 0 -1px 0 currentColor' } : undefined,
-        }, label)),
-      ),
+    // RIGHT pane — Env variables / Metadata as tabs. Below md it isn't a column:
+    // it's the non-Configure tabs of the strip above (it used to be dropped
+    // entirely, so a phone could never set an env var on a new sandbox).
+    (!mobile || mtab !== 'config') && h('div', { className: (mobile ? 'flex ' : 'hidden md:flex ') + 'flex-1 min-w-0 min-h-0 flex-col' },
+      !mobile && h(PaneTabs, {
+        tabs: [{ id: 'env', label: 'Env variables' }, { id: 'metadata', label: 'Metadata' }],
+        active: rightTab, onSelect: setRightTab,
+      }),
       h('div', { className: 'flex-1 overflow-y-auto p-5' },
         rightTab === 'env'
           ? h('div', { className: 'flex flex-col gap-2' },

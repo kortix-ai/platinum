@@ -165,4 +165,8 @@ func teardownTAP(tapName string) {
 	chain := egressChainName(tapName)
 	removeEgressJumps(chain)
 	exec.Command("nft", "delete", "chain", "inet", "platinum_filter", chain).Run()
+	// And the proxy half of the policy: the nat redirect rule plus the in-memory
+	// registry entry and MITM authority. Same recycled-IP hazard as the jump
+	// rules above (see releaseEgressProxyStateByTap).
+	releaseEgressProxyStateByTap(tapName)
 }

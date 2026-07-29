@@ -33,7 +33,10 @@ test('every reader divides the storage class by 3600 (no 3600x overbill)', () =>
 
 test('the sampler only meters storage when the flag is on (and stopped only then)', () => {
   expect(BILL.includes('cfgBool(K.BILL_STORAGE)'), 'sampler must gate storage on the flag').toBe(true);
-  // stopped sandboxes are only swept into the query when billStorage is true.
-  expect(/billStorage \?\s*sql`IN \('running', 'stopped'\)`\s*:\s*sql`= 'running'`/.test(BILL),
-    'stopped sandboxes billed only when storage flag is on').toBe(true);
+  // STOPPED sandboxes enter the query only when billStorage is on (their rootfs
+  // still occupies NVMe). 'stopping' is ALWAYS swept: the guest is alive until the
+  // host confirms, so it is a compute state in billingFinalize and the sampler has
+  // to agree, or neither bills those seconds.
+  expect(/billStorage \?\s*sql`IN \('running', 'stopping', 'stopped'\)`\s*:\s*sql`IN \('running', 'stopping'\)`/.test(BILL),
+    'stopped billed only with the flag; stopping always billed').toBe(true);
 });

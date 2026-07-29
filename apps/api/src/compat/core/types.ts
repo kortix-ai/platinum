@@ -62,6 +62,11 @@ export interface NeutralCreateSpec {
   autoDeleteDays?: number;
   wait?: boolean;           // block until running (vendors' create() blocks)
   waitTimeoutMs?: number;
+  /** Egress policy, in the shape apps/api/src/api/network.ts validates. Passed
+   *  straight through: the vendor surfaces and Platinum's own use the same
+   *  vocabulary, so translating here would only add a place to drift. */
+  network?: unknown;
+  allowInternetAccess?: boolean;
 }
 
 export interface NeutralExecResult {

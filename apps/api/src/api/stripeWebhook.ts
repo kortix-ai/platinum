@@ -1,76 +1,422 @@
 // Stripe webhook — PUBLIC (no auth) and signature-verified. Mounted in
 // server.ts BEFORE the /v1/* authMiddleware so it bypasses auth (Hono applies
 // middleware only to routes registered after it), exactly like the Better Auth
-// handler. Stripe authenticates itself via the stripe-signature header, which
-// we verify against the raw request bytes.
+// handler. Stripe authenticates itself via the stripe-signature header, which we
+// verify against the raw request bytes.
 //
-// Idempotency: credit grants are keyed on the Stripe event id via
-// credit_ledger.stripe_event_id UNIQUE inside addCredits — a redelivered event
-// hits ON CONFLICT DO NOTHING and returns applied:false. We DO NOT pre-INSERT
-// into stripe_webhook_events any more: that used to commit in its own tx BEFORE
-// addCredits, so a transient DB blip inside addCredits + a swallow-and-200 in
-// the outer catch would poison every retry (dedup wins → grant never re-runs →
-// customer paid, wallet empty). Rely on the ledger UNIQUE alone; return 5xx on
-// transient errors so Stripe's 3-day retry ladder can recover.
+// This is the ONLY code path that grants purchased credit, and it is
+// unauthenticated, so every decision here is defensive:
+//
+//   BOUNDED BODY. The read is capped at 1 MiB by STREAMING and aborting, not by
+//   trusting Content-Length. A header check alone is bypassable (chunked transfer,
+//   absent or lying header) and `c.req.text()` buffers the whole thing before any
+//   check can run — an unauthenticated OOM. Rejection is a 413 BEFORE verification.
+//
+//   GRANT AGAINST THE FROZEN QUOTE, never the session metadata. billing_orders
+//   holds what we promised; the session tells us what Stripe collected; we grant
+//   only when they agree. Trusting `metadata.credit_micros` is what let a pack
+//   with `bonus_pct:"oops"` charge $10 and grant NaN → warn → 200 → customer paid,
+//   wallet empty, no retry.
+//
+//   IDEMPOTENCY IS THE BUSINESS KEY. `evt:<event.id>` plus stripeEventId for the
+//   legacy dedup domain. We DO NOT pre-INSERT into stripe_webhook_events: that
+//   used to commit in its own tx BEFORE the grant, so a transient DB blip plus a
+//   swallow-and-200 poisoned every retry.
+//
+//   THE GRANT IS FILED UNDER THE PAYMENT INTENT. Checkout events know a Session
+//   (`cs_…`); every LATER event about that money — refund, dispute, balance
+//   transaction — knows only the PaymentIntent (`pi_…`). Filing the ledger row
+//   under the session id made the grant invisible to the clawback path, which
+//   clamps by PI: a refunded customer kept every purchased credit while their
+//   money went back. external_ref is the PI; the session id stays in metadata.
+//
+//   TRANSIENT ERRORS RETURN 5xx. Stripe's ~72h ladder is the recovery mechanism.
+//   An unresolvable refund THROWS rather than acking, because acking a clawback
+//   that arrived before its grant drops it forever.
 
 import type { Context } from 'hono';
-import { db } from '../db/client';
-import { sql } from 'drizzle-orm';
-import { ulid } from 'ulid';
 import { getStripe, stripeWebhookSecret } from '../stripe';
-import { addCredits } from '../credits';
+import { applyCreditAdjustment } from '../credits';
+import {
+  billingAudit, getOrderById, getOrderBySession, markOrderState, type BillingOrder,
+} from '../billingOrders';
+import { captureCardFromCheckoutSession, captureCardFromSetupSession } from '../paymentMethods';
+import { reconcileTopupFailed, reconcileTopupSucceeded } from '../autoTopup';
+import { maybeEvaluateOrg } from '../tierUpgrade';
+import {
+  handleDisputeClosed, handleDisputeCreated, handleDisputeFundsReinstated,
+  handleDisputeFundsWithdrawn, handleRefund,
+} from '../refunds';
 
-// Postgres error codes that are PERMANENT for a given payload — retrying with
-// the same event will never succeed. Return 200 so Stripe stops hammering; log
-// + audit so an operator sees it. Everything else (connection, deadlock,
-// timeout, unknown) rethrows → Hono onError → 500 → Stripe retries.
-const PERMANENT_PG_CODES = new Set(['23503', '22003', '22P02']);
+/** Stripe's own event payloads top out well under this; the largest documented
+ *  objects are a few tens of KiB. 1 MiB is generous and still bounded. */
+export const MAX_WEBHOOK_BYTES = 1_048_576;
+
+// Postgres error codes that are PERMANENT for a given payload — retrying with the
+// same event will never succeed. Return 200 so Stripe stops hammering; log +
+// audit so an operator sees it. Everything else (connection, deadlock, timeout,
+// unknown) rethrows → Hono onError → 500 → Stripe retries.
+// 22003 (numeric out of range) is deliberately NOT here. It signals an
+// arithmetic/typing BUG on our side, not an unprocessable payload, and acking it
+// 200 meant a real payment was swallowed with no retry and no credit. Let Stripe
+// redeliver so a fix within the 72h ladder still lands the grant.
+const PERMANENT_PG_CODES = new Set(['23503', '22P02', '22001']);
 function isPermanent(err: any): boolean {
+  // An unattributable clawback is explicitly NOT permanent — the whole point is
+  // that Stripe retries until the purchase grant it reverses has landed.
+  if (err?.name === 'UnresolvedChargeError') return false;
   const code = err?.code ?? err?.cause?.code;
   if (code && PERMANENT_PG_CODES.has(code)) return true;
   const msg = String(err?.message ?? '');
   if (msg.includes('amountMicros must be > 0')) return true;
+  if (msg.includes('must be a non-zero finite number')) return true;
   return false;
 }
 
-// Shared grant path for checkout.session.completed (sync/card) and
-// async_payment_succeeded (SEPA/ACH/OXXO once settled). Stripe's contract says
-// these are mutually exclusive per session; the ledger UNIQUE on
-// stripe_event_id defends against Stripe redelivery of either.
-async function grantFromCheckoutSession(event: any): Promise<void> {
+// ── bounded raw-body read ─────────────────────────────────────────────────
+
+type BodyRead =
+  | { ok: true; payload: Buffer }
+  | { ok: false; tooLarge: true }
+  | { ok: false; tooLarge: false; reason: string };
+
+/**
+ * Read the request body as EXACT bytes, aborting past MAX_WEBHOOK_BYTES.
+ *
+ * The bytes must be exact because that is what the signature covers — one
+ * re-encode round trip through a lossy decode would fail verification on any
+ * non-ASCII payload. So we accumulate Uint8Array chunks and hand Stripe a Buffer
+ * over them, never a decoded-then-re-encoded string.
+ */
+export async function readBoundedBody(c: Context): Promise<BodyRead> {
+  // Fast path: an honest oversize Content-Length lets us refuse without reading a
+  // byte. NOT a substitute for the streaming cap — a chunked or lying request has
+  // no usable header, which is exactly why the cap below is unconditional.
+  const cl = c.req.header('content-length');
+  if (cl) {
+    const n = Number(cl);
+    if (Number.isFinite(n) && n > MAX_WEBHOOK_BYTES) return { ok: false, tooLarge: true };
+  }
+
+  const stream = c.req.raw.body;
+  if (!stream) {
+    // No stream (empty body, or a runtime that already buffered). arrayBuffer() is
+    // safe here only because the header check above bounds the honest case; the
+    // length is re-checked after the fact regardless.
+    try {
+      const ab = await c.req.raw.arrayBuffer();
+      if (ab.byteLength > MAX_WEBHOOK_BYTES) return { ok: false, tooLarge: true };
+      return { ok: true, payload: Buffer.from(new Uint8Array(ab)) };
+    } catch (e: any) {
+      return { ok: false, tooLarge: false, reason: String(e?.message ?? e) };
+    }
+  }
+
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > MAX_WEBHOOK_BYTES) {
+        // Stop pulling immediately — do not buffer the rest to find out how big it is.
+        await reader.cancel().catch(() => {});
+        return { ok: false, tooLarge: true };
+      }
+      chunks.push(value);
+    }
+  } catch (e: any) {
+    return { ok: false, tooLarge: false, reason: String(e?.message ?? e) };
+  }
+
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const ch of chunks) { out.set(ch, off); off += ch.byteLength; }
+  return { ok: true, payload: Buffer.from(out) };
+}
+
+// ── purchase grants ───────────────────────────────────────────────────────
+
+/**
+ * The PaymentIntent behind a Checkout Session — the id every LATER Stripe event
+ * about this money will use.
+ *
+ * A refund, a dispute and a balance transaction all name the PaymentIntent; only
+ * the checkout events know the Session. Filing the purchase grant under `cs_…`
+ * therefore made it invisible to the clawback path, which looks up by `pi_…`: a
+ * refunded customer kept every purchased credit. So the grant is filed under the
+ * PI and the session id is kept in metadata.
+ *
+ * `payment_intent` is present on `checkout.session.completed` for mode=payment;
+ * the retrieve is the belt-and-braces path for a payload that somehow lacks it.
+ * Best-effort throughout — falling back to the session id still grants (and the
+ * refund path resolves that shape too), whereas throwing here would turn a
+ * collected payment into a retry.
+ */
+async function sessionPaymentIntentId(s: any): Promise<string | null> {
+  const direct = typeof s?.payment_intent === 'string' ? s.payment_intent : (s?.payment_intent?.id ?? null);
+  if (direct) return direct;
+  if (!s?.id) return null;
+  try {
+    const full: any = await getStripe().checkout.sessions.retrieve(s.id);
+    return typeof full?.payment_intent === 'string' ? full.payment_intent : (full?.payment_intent?.id ?? null);
+  } catch (e: any) {
+    console.warn(`[stripe] could not resolve payment_intent for session ${s.id}: ${e?.message ?? e}`);
+    return null;
+  }
+}
+
+/** Find the frozen quote: by session id (UNIQUE), else by the id we stamped into
+ *  the session metadata (covers the window where attachSession lost a race). */
+async function findOrder(session: any): Promise<BillingOrder | null> {
+  if (session?.id) {
+    const bySession = await getOrderBySession(session.id);
+    if (bySession) return bySession;
+  }
+  const metaId = session?.metadata?.order_id;
+  if (typeof metaId === 'string' && metaId.startsWith('bo_')) {
+    const byId = await getOrderById(metaId);
+    if (byId) return byId;
+  }
+  return null;
+}
+
+/**
+ * Shared grant path for checkout.session.completed (card) and
+ * async_payment_succeeded (SEPA/ACH/OXXO once settled). Stripe's contract says
+ * these are mutually exclusive per session; the ledger's idempotency key defends
+ * against a redelivery of either.
+ */
+export async function grantFromCheckoutSession(event: any): Promise<void> {
   const s = event.data.object as any;
   if (s.mode !== 'payment') return;
-  const orgId = s.metadata?.org_id;
-  const creditMicros = parseInt(s.metadata?.credit_micros ?? '0', 10);
-  if (!orgId || !(creditMicros > 0)) {
-    console.warn(`[stripe] ${event.type} missing org_id/credit_micros: ${s.id}`);
+
+  const order = await findOrder(s);
+  // Resolved BEFORE the grant so the ledger row carries it: this is the id the
+  // refund/dispute path will search by months from now.
+  const piId = await sessionPaymentIntentId(s);
+
+  // ADAPTIVE PRICING. Stripe can present the buyer a local currency (this account
+  // offers INR alongside USD, and defaults to INR for an India session). When the
+  // buyer actually pays in the presented currency, Stripe sets session.currency /
+  // amount_total to the PRESENTMENT values and reports the settlement values under
+  // currency_conversion. Comparing presentment values against a USD quote would
+  // then refuse a perfectly good payment: the customer is charged and receives no
+  // credit. Always validate against the settlement values when a conversion applies.
+  const conv = (s as any).currency_conversion ?? null;
+  const settledCurrency = String(conv?.source_currency ?? s.currency ?? 'usd').toLowerCase();
+  const settledAmount = Number(conv?.amount_total ?? s.amount_total);
+  const sessionCurrency = settledCurrency;
+
+  if (order) {
+    // ── the two assertions that make the quote meaningful ──
+    // A mismatch means the money collected is not the money quoted, so the credit
+    // quoted is not the credit owed. Refuse and escalate rather than guess.
+    const amountOk = settledAmount === order.quotedChargeCents;
+    const currencyOk = sessionCurrency === order.currency.toLowerCase();
+    const orgOk = !s.metadata?.org_id || s.metadata.org_id === order.orgId;
+    if (!amountOk || !currencyOk || !orgOk) {
+      console.error(
+        `[stripe] ORDER MISMATCH ${event.type} session=${s.id} order=${order.id}: ` +
+        `amount ${settledAmount} (presented ${s.amount_total} ${String(s.currency)}) vs quoted ${order.quotedChargeCents}, ` +
+        `currency ${sessionCurrency} vs ${order.currency}, ` +
+        `session org ${s.metadata?.org_id ?? '-'} vs order org ${order.orgId} — NOT granting`,
+      );
+      await billingAudit({
+        orgId: order.orgId,
+        action: 'billing.order_mismatch',
+        resourceType: 'billing_order',
+        resourceId: order.id,
+        metadata: {
+          checkout_session: s.id,
+          amount_total: s.amount_total ?? null,
+          quoted_charge_cents: order.quotedChargeCents,
+          session_currency: sessionCurrency,
+          quoted_currency: order.currency,
+          session_org_id: s.metadata?.org_id ?? null,
+          order_org_id: order.orgId,
+          event_id: event.id,
+          event_type: event.type,
+        },
+        status: 'error',
+      });
+      return;                                                // 200 — retrying cannot fix a mismatch
+    }
+
+    await markOrderState(order.id, 'paid');
+    const res = await applyCreditAdjustment({
+      orgId: order.orgId,
+      amountMicros: order.quotedCreditMicros,                // EXACTLY the frozen quote
+      // REAL cash (USD cents). The mismatch guards above proved settledAmount ===
+      // quotedChargeCents AND the settled currency === the order currency, so this
+      // is the actual money collected in the order's (USD) currency — the figure
+      // tier qualification counts, distinct from quotedCreditMicros (may include bonus).
+      cashDeltaCents: order.quotedChargeCents,
+      type: 'purchase',
+      idempotencyKey: `evt:${event.id}`,
+      // Legacy dedup mirror: a redelivery of an event the OLD addCredits already
+      // granted still collides on credit_ledger.stripe_event_id.
+      stripeEventId: event.id,
+      // The PAYMENT INTENT, not the session. It is the id a refund names, and the
+      // one the clawback path clamps against. Session id falls back only when the
+      // PI could not be resolved at all, and stays in metadata either way.
+      externalRef: piId ?? s.id,
+      description: 'Credit purchase',
+      actorType: 'stripe',
+      metadata: {
+        checkout_session: s.id,
+        payment_intent: piId,
+        order_id: order.id,
+        pack_id: order.packId,
+        charge_cents: order.quotedChargeCents,
+        source_event: event.type,
+      },
+    });
+    await markOrderState(order.id, 'granted');
+    void maybeEvaluateOrg(order.orgId);
+    console.log(
+      `[stripe] ${event.type} org=${order.orgId} order=${order.id} +${order.quotedCreditMicros}µ$ ` +
+      `(charged ${order.quotedChargeCents}¢) applied=${res.applied} balance=${res.balanceMicros}µ$`,
+    );
     return;
   }
-  const res = await addCredits({
+
+  // ── legacy path: a session created before billing_orders existed ──
+  // In-flight sessions must still pay out, so metadata.credit_micros is honoured —
+  // but only through the safe-integer gate that the original bug drove straight
+  // through, and it is audited so the tail of legacy grants is visible.
+  const orgId = s.metadata?.org_id;
+  const rawCredit = s.metadata?.credit_micros;
+  // Number(), NOT parseInt(): parseInt('1e19', 10) is 1, so a corrupted value
+  // used to grant one microdollar and look successful.
+  const creditMicros = Number(rawCredit);
+  // SETTLEMENT amount, not presentment. Under Adaptive Pricing an India session
+  // presents INR while settling USD, and Stripe reports the settlement values
+  // under currency_conversion — already resolved at the top of this function and
+  // used by the order branch. Reading s.amount_total directly here made both the
+  // ceiling below and the cash figure wrong by the exchange rate.
+  const amountTotal = Number.isFinite(settledAmount) ? settledAmount : Number(s.amount_total);
+  const sane = Number.isSafeInteger(creditMicros) && creditMicros > 0;
+  // Loose ceiling relative to what Stripe actually collected. No real pack bonus
+  // comes close to 10×; a value that does is corruption, not generosity.
+  // FAIL CLOSED. The old form short-circuited to "within ceiling" whenever
+  // amount_total was absent, zero or non-finite, so a $0 session could grant an
+  // arbitrary credit_micros straight out of attacker-adjacent metadata. On this
+  // legacy branch there is no order to validate against, so an unknown amount is
+  // exactly when we must refuse, not when we should wave it through.
+  const withinCeiling = Number.isFinite(amountTotal) && amountTotal > 0
+    && creditMicros <= amountTotal * 10_000 * 10;
+  if (!orgId || !sane || !withinCeiling) {
+    console.error(
+      `[stripe] ${event.type} session=${s.id} has NO order row and unusable metadata ` +
+      `(org=${orgId ?? '-'} credit_micros=${String(rawCredit)} amount_total=${String(s.amount_total)}) — NOT granting`,
+    );
+    await billingAudit({
+      orgId: orgId ?? null,
+      action: 'billing.grant_unusable_metadata',
+      resourceType: 'checkout_session',
+      resourceId: s.id,
+      metadata: {
+        credit_micros: String(rawCredit ?? ''), amount_total: s.amount_total ?? null,
+        event_id: event.id, event_type: event.type,
+        reason: !orgId ? 'missing org_id' : (!sane ? 'credit_micros not a positive safe integer' : 'credit_micros exceeds 10x the amount charged'),
+      },
+      status: 'error',
+    });
+    return;
+  }
+  // cash_delta_cents must be USD cents. amount_total alone is minor units of
+  // whatever currency was PRESENTED, so recording it unconditionally over-counted
+  // real cash by the exchange rate: a live INR session for 88000 paise (about
+  // US$10) was written as $880. That column is what tierUpgrade sums, so the one
+  // payment carried the org from the free floor to t3, a rung that asks for $500.
+  //
+  // settledCurrency/settledAmount resolve Adaptive Pricing, so an INR-presented
+  // session that actually settles USD still records the correct figure — which
+  // is the common case on this account and the one worth getting right. Only a
+  // genuinely non-USD SETTLEMENT records nothing, because there is no honest
+  // conversion available here. The credit is unaffected either way: it comes
+  // from metadata.credit_micros and is bounded by the ceiling above.
+  const isUsd = settledCurrency === 'usd';
+  if (!isUsd) {
+    console.warn(
+      `[stripe] LEGACY PATH ${event.type} session=${s.id} settled in ${settledCurrency || 'unknown'} — ` +
+      'granting credit but recording NO real cash (no USD settlement figure available)',
+    );
+  }
+  const res = await applyCreditAdjustment({
     orgId,
     amountMicros: creditMicros,
+    cashDeltaCents: isUsd && Number.isFinite(amountTotal) ? amountTotal : undefined,
     type: 'purchase',
+    idempotencyKey: `evt:${event.id}`,
+    stripeEventId: event.id,
+    externalRef: piId ?? s.id,
     description: 'Credit purchase',
-    stripeEventId: event.id, // idempotency: redelivery won't double-grant
-    metadata: { checkout_session: s.id, pack_id: s.metadata?.pack_id, source_event: event.type },
+    actorType: 'stripe',
+    metadata: {
+      checkout_session: s.id, payment_intent: piId, pack_id: s.metadata?.pack_id ?? null,
+      source_event: event.type, legacy_metadata_grant: true,
+    },
   });
-  console.log(`[stripe] ${event.type} org=${orgId} +${creditMicros}µ$ applied=${res.applied} balance=${res.balanceMicros}µ$`);
+  void maybeEvaluateOrg(orgId);
+  console.warn(
+    `[stripe] LEGACY PATH ${event.type} org=${orgId} +${creditMicros}µ$ applied=${res.applied} ` +
+    `balance=${res.balanceMicros}µ$ — no billing_orders row for session ${s.id}`,
+  );
+  await billingAudit({
+    orgId,
+    action: 'billing.legacy_metadata_grant',
+    resourceType: 'checkout_session',
+    resourceId: s.id,
+    metadata: {
+      credit_micros: creditMicros, amount_total: s.amount_total ?? null, applied: res.applied, event_id: event.id,
+      // Recorded so "why is this org's cash total lower than its payments"
+      // is answerable without re-deriving it from Stripe.
+      currency: settledCurrency || null, cash_recorded: isUsd,
+    },
+  });
 }
+
+/** Card capture is best-effort AFTER the grant: a failure here must not turn a
+ *  webhook whose credit already landed into an endless Stripe retry.
+ *
+ *  Only sessions from an older deploy can still yield a card here — a purchase no
+ *  longer asks Stripe to keep the payment method (the capture itself re-checks
+ *  setup_future_usage and bails when it is absent). */
+async function captureCardBestEffort(session: any): Promise<void> {
+  try {
+    await captureCardFromCheckoutSession(session);
+  } catch (e: any) {
+    console.warn(`[stripe] card capture failed for session ${session?.id}: ${e?.message ?? e}`);
+  }
+}
+
+// ── handler ───────────────────────────────────────────────────────────────
 
 export async function stripeWebhookHandler(c: Context): Promise<Response> {
   const sig = c.req.header('stripe-signature');
   if (!sig) return c.json({ error: 'missing stripe-signature', code: 'bad_request' }, 400);
 
-  // RAW body — must be the exact bytes Stripe signed. Do NOT use c.req.json().
-  const raw = await c.req.text();
+  const read = await readBoundedBody(c);
+  if (!read.ok) {
+    if (read.tooLarge) {
+      console.warn(`[stripe] rejected oversize webhook body (> ${MAX_WEBHOOK_BYTES} bytes)`);
+      return c.json({ error: 'request body too large', code: 'payload_too_large' }, 413);
+    }
+    console.warn(`[stripe] could not read webhook body: ${read.reason}`);
+    return c.json({ error: 'could not read request body', code: 'bad_request' }, 400);
+  }
 
   let event: any;
   try {
     // MUST be the async variant: Bun's crypto is SubtleCrypto (async), and the
-    // synchronous constructEvent throws "SubtleCryptoProvider cannot be used in
-    // a synchronous context" under Bun/Workers/Deno. constructEventAsync uses
-    // the same verification with the async provider.
-    event = await getStripe().webhooks.constructEventAsync(raw, sig, stripeWebhookSecret());
+    // synchronous constructEvent throws "SubtleCryptoProvider cannot be used in a
+    // synchronous context" under Bun/Workers/Deno.
+    event = await getStripe().webhooks.constructEventAsync(read.payload, sig, stripeWebhookSecret());
   } catch (e: any) {
     console.warn(`[stripe] signature verification failed: ${e?.message ?? e}`);
     return c.json({ error: 'invalid signature', code: 'bad_request' }, 400);
@@ -78,47 +424,112 @@ export async function stripeWebhookHandler(c: Context): Promise<Response> {
 
   try {
     switch (event.type) {
-      // Sync path: card / any method that settles at checkout completion.
-      // Async completes arrive unpaid; the async_payment_succeeded case below
-      // is what grants for those. Guarding on payment_status='paid' means an
-      // unpaid completed is a silent no-op here — the resend that carries the
-      // money is a different event with its own event.id.
+      // ── purchases ──────────────────────────────────────────────────────
+      // Sync path: card / any method that settles at checkout completion. An
+      // unpaid completed is a silent no-op here; the resend that carries the money
+      // is a different event with its own id.
       case 'checkout.session.completed': {
         const s = event.data.object as any;
-        if (s.payment_status === 'paid') await grantFromCheckoutSession(event);
+        // mode:'setup' is the explicit "add a card" flow — no money moved, so
+        // there is nothing to grant. The SetupIntent has attached a reusable
+        // PaymentMethod to the Customer; record it. (The dashboard also syncs on
+        // return, so a slow webhook costs visibility, not correctness.)
+        if (s.mode === 'setup') {
+          try {
+            await captureCardFromSetupSession(s);
+          } catch (e: any) {
+            console.warn(`[stripe] setup capture failed for session ${s?.id}: ${e?.message ?? e}`);
+          }
+          break;
+        }
+        if (s.payment_status === 'paid') {
+          await grantFromCheckoutSession(event);
+          // Legacy only: sessions created before purchases stopped saving cards.
+          await captureCardBestEffort(s);
+        }
         break;
       }
-      // Async path: SEPA/ACH/OXXO/Bacs. Arrives when funds actually settle,
-      // hours to days after the checkout completed. Shares the grant path;
-      // ledger UNIQUE(stripe_event_id) prevents double-grant if Stripe ever
-      // fires both a completed(paid) and an async_payment_succeeded for the
-      // same session (their contract says it won't, but we don't rely on it).
+      // Async path: SEPA/ACH/OXXO/Bacs. Arrives when funds actually settle, hours
+      // to days after the checkout completed.
       case 'checkout.session.async_payment_succeeded': {
         await grantFromCheckoutSession(event);
+        await captureCardBestEffort(event.data.object);
         break;
       }
       case 'checkout.session.async_payment_failed': {
         const s = event.data.object as any;
-        await db.execute(sql`
-          INSERT INTO audit_events (id, org_id, action, resource_type, resource_id, metadata, actor_type, status, created_at)
-          VALUES (${'ae_' + ulid()}, ${s.metadata?.org_id ?? null}, ${'billing.async_payment_failed'}, ${'checkout_session'}, ${s.id}, ${JSON.stringify({ payment_method_types: s.payment_method_types ?? null })}::jsonb, 'system', 'error', now())
-        `).catch(() => {});
+        const order = await findOrder(s);
+        if (order) await markOrderState(order.id, 'canceled');
+        await billingAudit({
+          orgId: s.metadata?.org_id ?? order?.orgId ?? null,
+          action: 'billing.async_payment_failed',
+          resourceType: 'checkout_session',
+          resourceId: s.id,
+          metadata: { payment_method_types: s.payment_method_types ?? null, order_id: order?.id ?? null },
+          status: 'error',
+        });
+        break;
+      }
+      case 'checkout.session.expired': {
+        const s = event.data.object as any;
+        const order = await findOrder(s);
+        if (order) await markOrderState(order.id, 'expired');
+        break;
+      }
+
+      // ── auto top-up (off-session) ──────────────────────────────────────
+      // These are PaymentIntent events, not Checkout Session events, so the grant
+      // path above cannot see them at all.
+      case 'payment_intent.succeeded': {
+        const pi = event.data.object as any;
+        if (pi?.metadata?.topup_attempt_id) await reconcileTopupSucceeded(pi, event.id);
         break;
       }
       case 'payment_intent.payment_failed': {
         const pi = event.data.object as any;
-        // Audit only — nothing to revoke for a prepaid model. Fire-and-forget:
-        // a duplicate audit row on Stripe's rare manual-resend is preferable
-        // to letting an audit hiccup take down the retry.
-        // Note: org_id lives in pi.metadata thanks to payment_intent_data in
-        // billing.ts's checkout.sessions.create — Stripe does not auto-copy
-        // Session metadata to the underlying PaymentIntent.
-        await db.execute(sql`
-          INSERT INTO audit_events (id, org_id, action, resource_type, resource_id, metadata, actor_type, status, created_at)
-          VALUES (${'ae_' + ulid()}, ${pi.metadata?.org_id ?? null}, ${'billing.payment_failed'}, ${'payment_intent'}, ${pi.id}, ${JSON.stringify({ last_payment_error: pi.last_payment_error?.message ?? null })}::jsonb, 'system', 'error', now())
-        `).catch(() => {});
+        if (pi?.metadata?.topup_attempt_id) {
+          await reconcileTopupFailed(pi, event.id);
+          break;
+        }
+        // A one-off purchase that failed: nothing to revoke in a prepaid model.
+        // org_id is present because checkout.sessions.create sets
+        // payment_intent_data.metadata (Stripe does not copy Session metadata down).
+        await billingAudit({
+          orgId: pi.metadata?.org_id ?? null,
+          action: 'billing.payment_failed',
+          resourceType: 'payment_intent',
+          resourceId: pi.id,
+          metadata: { last_payment_error: pi.last_payment_error?.message ?? null },
+          status: 'error',
+        });
         break;
       }
+
+      // ── clawbacks ──────────────────────────────────────────────────────
+      // refund.* rather than charge.refunded: refunds are partial-capable and
+      // pass through pending/failed states, and only 'succeeded' means money moved.
+      case 'refund.created':
+      case 'refund.updated': {
+        await handleRefund(event);
+        break;
+      }
+      case 'charge.dispute.created': {
+        await handleDisputeCreated(event);
+        break;
+      }
+      case 'charge.dispute.funds_withdrawn': {
+        await handleDisputeFundsWithdrawn(event);
+        break;
+      }
+      case 'charge.dispute.funds_reinstated': {
+        await handleDisputeFundsReinstated(event);
+        break;
+      }
+      case 'charge.dispute.closed': {
+        await handleDisputeClosed(event);
+        break;
+      }
+
       default:
         // Unknown/uninteresting event type — Stripe delivers many. Ack + skip.
         break;
@@ -128,15 +539,25 @@ export async function stripeWebhookHandler(c: Context): Promise<Response> {
       // Payload can never succeed — 200 so Stripe stops retrying; loud log +
       // audit for operator triage.
       console.error(`[stripe] PERMANENT handler error for ${event.type} ${event.id}: ${e?.message ?? e} (code=${e?.code ?? e?.cause?.code ?? 'n/a'})`);
-      await db.execute(sql`
-        INSERT INTO audit_events (id, org_id, action, resource_type, resource_id, metadata, actor_type, status, created_at)
-        VALUES (${'ae_' + ulid()}, ${null}, ${'billing.webhook_permanent_error'}, ${'stripe_event'}, ${event.id}, ${JSON.stringify({ event_type: event.type, error: String(e?.message ?? e), pg_code: e?.code ?? e?.cause?.code ?? null })}::jsonb, 'system', 'error', now())
-      `).catch(() => {});
+      await billingAudit({
+        orgId: event?.data?.object?.metadata?.org_id ?? null,
+        action: 'billing.webhook_permanent_error',
+        resourceType: 'stripe_event',
+        resourceId: event.id,
+        metadata: {
+          event_type: event.type,
+          error: String(e?.message ?? e),
+          pg_code: e?.code ?? e?.cause?.code ?? null,
+        },
+        status: 'error',
+      });
       return c.json({ received: true, error: 'permanent' });
     }
     // Transient — rethrow. Hono onError renders 500 with code:'internal', and
-    // Stripe's redelivery ladder (5m, 15m, 1h, up to ~72h) will replay this
-    // event. The ledger UNIQUE stops any double-grant when the retry lands.
+    // Stripe's redelivery ladder (5m, 15m, 1h, up to ~72h) replays this event. The
+    // ledger's idempotency key stops any double-grant when the retry lands. An
+    // UnresolvedChargeError takes this path DELIBERATELY: the refund it carries
+    // must be applied once its purchase grant exists, and only a retry gets there.
     console.error(`[stripe] TRANSIENT handler error for ${event.type} ${event.id}: ${e?.message ?? e} — rethrowing so Stripe retries`);
     throw e;
   }

@@ -42,6 +42,25 @@
 	}
 }
 
+# Like security_headers but WITHOUT the blanket X-Frame-Options DENY — used ONLY on
+# the *.sbx.platinum.dev preview block so the experimental "Platinum Tabs" workspace
+# can embed a preview in an iframe. X-Frame-Options can't express a specific
+# cross-origin parent, so we drop it and add a SCOPED `frame-ancestors` CSP that
+# whitelists ONLY our first-party app origins — third-party framing (clickjacking)
+# stays blocked. `+Content-Security-Policy` ADDS the directive (doesn't replace an
+# upstream CSP the user's app may set). If the user's app sets its own X-Frame-Options
+# it passes through and the tab falls back to "Open ↗" (we respect the app's wishes).
+(security_headers_frameable) {
+	header {
+		-Server
+		-X-Powered-By
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options nosniff
+		+Content-Security-Policy "frame-ancestors https://platinum.dev https://www.platinum.dev https://app.platinum.dev"
+		Referrer-Policy no-referrer
+	}
+}
+
 (proxy_to_bun) {
 	reverse_proxy 127.0.0.1:3000 {
 		# X-Forwarded-For chain preservation: Caddy 2 appends remote_host by
@@ -108,7 +127,9 @@ api.platinum.dev {
 		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
 	}
 	encode zstd gzip
-	import security_headers
+	# frameable variant (see snippet) — lets Platinum Tabs embed previews; framing is
+	# still restricted to our first-party app origins via frame-ancestors.
+	import security_headers_frameable
 	header X-Robots-Tag "noindex, nofollow"
 	import proxy_to_bun
 }

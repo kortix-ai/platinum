@@ -46,6 +46,9 @@ import {
 } from './buildOps';
 import { cfgBool, cfgNumber, cfgJson, orgLimits, K } from './config';
 import { auditRaw } from './audit';
+import { finalizeInterval, isComputeState } from './billingFinalize';
+import type { GateFlags } from './billingGate';
+import { sweepTierUpgrades } from './tierUpgrade';
 
 const CYCLE_MS = 10_000;   // 10s cycle. Capacity recompute needs to be fast under churn —
                             // 30s left a 503 window between bursts in the burst-e2e test.
@@ -998,23 +1001,8 @@ async function cycle(): Promise<void> {
   // run for weeks; see the function).
   await enforceIdleStop();
 
-  const archRows = await db.execute(sql`
-    UPDATE ${sandboxes}
-       SET state = 'archiving'
-     WHERE state = 'stopped'
-       AND deleted_at IS NULL
-       AND auto_archive_days > 0
-       AND COALESCE(stopped_at, created_at) < NOW() - (auto_archive_days || ' days')::INTERVAL
-     RETURNING id, host_id
-  `);
-  for (const row of (archRows as any[])) {
-    if (!row.host_id) continue;
-    await enqueueHostCommand({
-      hostId: row.host_id, sandboxId: row.id, op: 'sandbox.archive',
-      payload: { sandboxId: row.id },
-    });
-    console.log(`[reconciler] auto-archive: ${row.id}`);
-  }
+  await enforceAutoArchive();
+  await reapNeverUsedTemplates();
 
   const delRows = await db.execute(sql`
     UPDATE ${sandboxes}
@@ -1054,6 +1042,69 @@ async function cycle(): Promise<void> {
   // and step 4 capacity self-heal run every cycle no matter what.
   try { await reapNegativeBalances(); }
   catch (e: any) { console.warn(`[reconciler] negative-balance reap err: ${e.message}`); }
+
+  // 3.52a) Suspension cleanup. A suspended org whose optional cleanup grace has
+  // elapsed gets its running sandboxes STOPPED, on exactly the same terms as the
+  // negative-balance reaper above: stopped, never archived and never deleted, so
+  // unsuspending and starting restores the tenant intact. Orgs suspended without
+  // a grace (the default) are untouched — their boxes keep running, they just
+  // can't start new ones. Own try/catch for the same starvation reason.
+  try { await reapSuspendedOrgs(); }
+  catch (e: any) { console.warn(`[reconciler] suspension cleanup reap err: ${e.message}`); }
+
+  // 3.52b) Tier-upgrade safety-net sweep. The event hooks (checkout grant,
+  // auto-topup settle, card capture, email verification) cover the moment
+  // qualification changes, but this catches what they can't: reclaim (a
+  // refund/chargeback/card-removal revoking a condition) and rolling-30d
+  // window expiry. Flag-gated and never throws on its own; try/catch here
+  // only mirrors the guard every other sweep in this cycle already uses, so
+  // a defensive bug in it can't starve the steps after it.
+  try { await sweepTierUpgrades(); }
+  catch (e: any) { console.warn(`[reconciler] tier-upgrade sweep err: ${e.message}`); }
+
+  // 3.53) FINALIZE the metering watermark for soft-deleted sandboxes. This is the
+  // net under every terminal path the reconciler owns (host-loss failover,
+  // restore/boot budget exhaustion, phantom reap, auto-delete, /sweep-failed) plus
+  // any delete whose own flush failed or never ran.
+  //
+  // It used to be one set-based UPDATE that stamped finalized_at and nothing else.
+  // Blind-stamping is a silent revenue drop AND a race: whenever this cycle beat
+  // the delete handler's flush, it closed the watermark first and the residual
+  // interval — everything since the last 60s sample — was thrown away with no
+  // error anywhere. Now each open row is FINALIZED for real (billed, charged, then
+  // stamped, all in one transaction), and the flush's compare-and-swap makes the
+  // two paths mutually exclusive: whoever gets there second sees finalized_at set
+  // and writes nothing.
+  await closeDeletedWatermarks();
+
+  // 3.54) REPAIR: adopt any live sandbox that has no watermark row.
+  //
+  // The sampler INNER JOINs the watermark, so an orphan is billed $0 FOREVER and
+  // every health counter stays green (`lost=0`, and the candidates===0 warning
+  // needs the WHOLE fleet to bill nothing, so one healthy box masks any number of
+  // orphans). Orphans are created by the deploy itself: the migrator runs before
+  // the swap, so the old color serves POST /v1/sandboxes with no ensureWatermark
+  // for the length of the rollout. ensureWatermark is also fire-and-forget, so a
+  // DB blip after the create transaction commits leaves one behind.
+  //
+  // Adopting at now() deliberately forfeits the un-anchored past rather than
+  // guessing created_at, which would retro-bill up to MAX_SAMPLE_SECS per box on a
+  // fleet that has just finished deploying. Under-bill once, then meter correctly.
+  try {
+    const adopted = await db.execute(sql`
+      INSERT INTO sandbox_billing_watermark (sandbox_id, billed_through, storage_billed_through, updated_at)
+      SELECT s.id, now(), now(), now()
+        FROM ${sandboxes} s
+        LEFT JOIN sandbox_billing_watermark w ON w.sandbox_id = s.id
+       WHERE w.sandbox_id IS NULL
+         AND s.deleted_at IS NULL
+      ON CONFLICT (sandbox_id) DO NOTHING
+      RETURNING sandbox_id
+    `) as any[];
+    if (adopted.length) {
+      console.warn(`[reconciler] adopted ${adopted.length} sandbox(es) with no billing watermark — they were billing $0`);
+    }
+  } catch (e: any) { console.warn(`[reconciler] watermark repair err: ${e.message}`); }
 
   // 3.55) In-VM disk pressure. host-agent polls each running sandbox's
   // statfs("/") every ~30 s and ships it in heartbeat as sandboxDiskStats[].
@@ -1504,6 +1555,102 @@ async function cycle(): Promise<void> {
 // (each is an S3 CAS transfer). The host empties over a few cycles.
 const DRAIN_MIGRATIONS_PER_CYCLE = 3;
 
+// ── Terminal metering close-out (cycle step 3.53) ─────────────────────────
+
+// Per-cycle bound. Each row is its own transaction (claim + rows + debit), so an
+// unbounded pass would be an unbounded charging run — exactly the kind of thing
+// that must not be able to run away on a backlog or a bad deploy. The set drains
+// over a few cycles; nothing is lost, because the watermark stays open until it
+// is finalized.
+const RESIDUAL_CLOSE_PER_CYCLE = 100;
+
+// Residuals are billed only for sandboxes deleted inside this window. Anything
+// older is stamped closed WITHOUT billing: a watermark still open days after the
+// delete means its flush never ran at all, and quietly charging a customer today
+// for an interval that ended last month — dated last month, against a balance
+// they have since topped up — is worse than forfeiting it. Bounds the blast
+// radius of this step to one day of deletes.
+export const RESIDUAL_BILL_MAX_AGE_HOURS = 24;
+
+/**
+ * Finalize the metering watermark of every soft-deleted sandbox: bill the
+ * residual interval, charge it, then stamp finalized_at — one transaction each.
+ *
+ * Cannot double-bill against the delete handler's own flush: both go through
+ * finalizeInterval's compare-and-swap under a row lock, so the second one to
+ * arrive sees finalized_at already set and writes nothing.
+ *
+ * `flags` is the same DI seam as reapNegativeBalances: tests drive enforcement
+ * against real rows without touching the process-global config cache.
+ */
+export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
+  try {
+    const open = await db.execute(sql`
+      SELECT s.id, s.org_id, s.created_by, s.cpu, s.ram_mb, s.disk_gb, s.state,
+             s.stopped_at, s.deleted_at
+        FROM sandbox_billing_watermark w
+        JOIN ${sandboxes} s ON s.id = w.sandbox_id
+       WHERE s.deleted_at IS NOT NULL
+         AND s.deleted_at > now() - (${RESIDUAL_BILL_MAX_AGE_HOURS} || ' hours')::interval
+         AND w.finalized_at IS NULL
+         -- Pool VMs are platform inventory, not customer compute. The sampler
+         -- excludes them by exactly this predicate; a close-out that billed them
+         -- would charge the pool's org for a whole lifetime of un-sampled
+         -- seconds. They are stamped closed below instead.
+         AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
+       ORDER BY s.deleted_at DESC
+       LIMIT ${RESIDUAL_CLOSE_PER_CYCLE}
+    `) as any[];
+    for (const r of open) {
+      const deletedAt = new Date(r.deleted_at);
+      const compute = isComputeState(r.state);
+      // The interval ends when the sandbox died, NEVER at now(): the DELETE
+      // handler leaves the row in 'stopping' (a compute state) with deleted_at
+      // stamped, so billing to now() here would charge running rates for every
+      // cycle the row sat around — the exact over-bill the fenced primitive was
+      // written to kill. A box that was already stopped ends at its stopped_at.
+      const endAt = compute ? deletedAt : (r.stopped_at ? new Date(r.stopped_at) : deletedAt);
+      try {
+        const res = await finalizeInterval({
+          spec: {
+            sandboxId: r.id, orgId: r.org_id, userId: r.created_by ?? null,
+            cpu: r.cpu, ramMb: r.ram_mb, diskGb: r.disk_gb,
+          },
+          endAt,
+          computeUntil: compute,
+          terminal: true,
+          flags,
+        });
+        if (res.billed) {
+          console.log(`[reconciler] close-out ${r.id}: compute=${res.computeSecs}s storage=${res.storageSecs}s ` +
+                      `micros=${Math.round(res.micros)} debited=${res.debitedMicros}`);
+        }
+      } catch (e: any) {
+        // Left OPEN deliberately: an un-finalized watermark is retried next
+        // cycle, a wrongly-stamped one is money gone for good.
+        console.warn(`[reconciler] close-out failed for ${r.id}: ${e?.message ?? e}`);
+      }
+    }
+  } catch (e: any) { console.warn(`[reconciler] watermark close err: ${e.message}`); }
+
+  // Everything the billing pass does not own — deleted longer ago than the
+  // window, and pool VMs — is stamped closed so no later cycle can resurrect an
+  // interval for a sandbox that is gone. Set-based and cheap: the WHERE only
+  // matches rows that are deleted AND still open.
+  try {
+    await db.execute(sql`
+      UPDATE sandbox_billing_watermark w
+         SET finalized_at = now(), updated_at = now()
+        FROM ${sandboxes} s
+       WHERE s.id = w.sandbox_id
+         AND s.deleted_at IS NOT NULL
+         AND w.finalized_at IS NULL
+         AND (s.deleted_at <= now() - (${RESIDUAL_BILL_MAX_AGE_HOURS} || ' hours')::interval
+              OR (s.metadata->>'pool')::text IS NOT DISTINCT FROM 'true')
+    `);
+  } catch (e: any) { console.warn(`[reconciler] stale watermark close err: ${e.message}`); }
+}
+
 // Negative-balance reaper — see the call site in cycle() step 3.52. Split out
 // so a throw here can't skip the rest of the cycle (callers still get the
 // try/catch around cycle(), but this also keeps the SQL testable).
@@ -1593,6 +1740,59 @@ export async function reapNegativeBalances(flags: ReapFlags = liveReapFlags()): 
       resourceType: 'sandbox', resourceId: row.id,
       actorType: 'system', status: 'ok',
       metadata: { grace_minutes: graceMin },
+    });
+  }
+}
+
+// Suspension cleanup reaper — see the call site in cycle() step 3.52a. Deliberately
+// a near-twin of reapNegativeBalances above: same claim-then-enqueue shape, same
+// exemptions, same per-row isolation. The differences are the selection predicate
+// and, more importantly, what it does NOT do — it never archives and never
+// deletes, so lifting the suspension and starting the box gives the tenant back
+// exactly what they had.
+//
+// Only orgs with a non-NULL cleanup_grace_hours are touched. NULL (the default)
+// means "freeze new spend but leave what's running alone", which is the right
+// default for a reversible action: a suspension applied by mistake should cost
+// the tenant nothing but time.
+//
+// The grace clock runs from suspended_at, which the suspend upsert deliberately
+// does NOT bump on conflict — otherwise an operator editing the reason would
+// silently hand the org a fresh grace window every time.
+export async function reapSuspendedOrgs(): Promise<void> {
+  const rows = await db.execute(sql`
+    UPDATE ${sandboxes} SET state = 'stopping'
+     WHERE state = 'running'
+       AND deleted_at IS NULL
+       AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
+       AND org_id <> ${BUILDER_ORG_ID}
+       AND org_id IN (
+         SELECT s.org_id
+           FROM org_suspensions s
+          WHERE s.cleanup_grace_hours IS NOT NULL
+            AND s.expires_at > now()
+            AND s.suspended_at < NOW() - (s.cleanup_grace_hours || ' hours')::INTERVAL
+       )
+     RETURNING id, host_id, org_id
+  `);
+  for (const row of (rows as any[])) {
+    // Per-row isolation, same reasoning as the reaper above: one dead or foreign
+    // host row must not abort the remaining stops.
+    try {
+      if (row.host_id) {
+        await enqueueHostCommand({
+          hostId: row.host_id, sandboxId: row.id, op: 'sandbox.stop',
+          payload: { sandboxId: row.id },
+        });
+      }
+    } catch (e: any) {
+      console.warn(`[reconciler] suspension-cleanup stop enqueue failed for ${row.id}: ${e.message}`);
+    }
+    console.log(`[reconciler] suspension-cleanup stop: ${row.id} org=${row.org_id}`);
+    void auditRaw({
+      orgId: row.org_id, action: 'org.suspension_cleanup_stop',
+      resourceType: 'sandbox', resourceId: row.id,
+      actorType: 'system', status: 'ok',
     });
   }
 }
@@ -1862,6 +2062,111 @@ async function reconcileProvisioningRows(): Promise<void> {
 //   for > 3 min) gate that backstop so we never race an in-flight stateUpdate
 //   or a transient CP↔host blip.
 // Exported for the live restore-reaper repro harness (verify/restore-reaper-repro.ts).
+// Auto-archive sweep: stopped for auto_archive_days → queue sandbox.archive.
+// Extracted from cycle() for the same reason enforceIdleStop() was — the fence
+// that matters here is a SQL predicate (the per-host cap), and a source-only
+// check can't verify it. See reconciler.archivebackpressure.int.test.ts.
+export async function enforceAutoArchive(): Promise<void> {
+  // Bounded per host. The host executes at most 2 archives concurrently
+  // (archiveGate, the 2026-07-21 archive-storm fix), so an unbounded sweep just
+  // builds a queue the host can't drain: enqueue 250 and the tail waits ~2.5 h,
+  // blows sandbox.archive's 1800 s visibility timeout, gets re-enqueued by the
+  // stuck-command reaper, and burns max_attempts until it's marked failed. Every
+  // one of those is a healthy box that lands back in 'stopped' having done
+  // nothing — and the whole fleet's archive throughput goes to retry churn.
+  // Nothing capped this: the sweep flipped EVERY eligible row in one tick.
+  // Reproduced 2026-07-27 (254 enqueued at once) and throttled by hand.
+  //
+  // 4 = twice the gate, so a host always has the next archive ready the instant
+  // one finishes, and never a backlog deeper than a few minutes. Oldest-idle
+  // first, so a box can't starve behind newer ones; the rest are simply picked up
+  // on a later tick. Idle boxes are not urgent — steady drain beats a thundering
+  // herd. Hardcoded on purpose (no env knob for something with one right answer).
+  const archRows = await db.execute(sql`
+    WITH inflight AS (
+      SELECT host_id, COUNT(*) AS n
+        FROM ${hostCommands}
+       WHERE op = 'sandbox.archive'
+         AND status IN ('pending', 'in_progress')
+       GROUP BY host_id
+    ), eligible AS (
+      SELECT id, host_id,
+             ROW_NUMBER() OVER (
+               PARTITION BY host_id
+               ORDER BY COALESCE(stopped_at, created_at) ASC
+             ) AS rn
+        FROM ${sandboxes}
+       WHERE state = 'stopped'
+         AND deleted_at IS NULL
+         AND host_id IS NOT NULL
+         AND auto_archive_days > 0
+         AND COALESCE(stopped_at, created_at) < NOW() - (auto_archive_days || ' days')::INTERVAL
+    )
+    UPDATE ${sandboxes} s
+       SET state = 'archiving'
+      FROM eligible e
+      LEFT JOIN inflight i ON i.host_id = e.host_id
+     WHERE s.id = e.id
+       AND e.rn <= GREATEST(0, 4 - COALESCE(i.n, 0))
+     RETURNING s.id, s.host_id
+  `);
+  for (const row of (archRows as any[])) {
+    if (!row.host_id) continue;
+    await enqueueHostCommand({
+      hostId: row.host_id, sandboxId: row.id, op: 'sandbox.archive',
+      payload: { sandboxId: row.id },
+    });
+    console.log(`[reconciler] auto-archive: ${row.id}`);
+  }
+}
+
+// Reap templates that were built and then never once used.
+//
+// Nothing did this. sweepUnusedSnapshotTemplates evicts SNAPSHOT templates from
+// host disk; the template rows themselves accumulated forever. On 2026-07-27 prod
+// held 253 ready templates of which 162 had NEVER booted a sandbox — 142 of them
+// `kortix-ppwarm-*`, from a prebake that bakes per project whether or not the
+// project ever runs here. Deleting 137 by hand reclaimed 1.1 TB, and three more
+// were queued within minutes of the cleanup. A manual sweep is not a fix when the
+// source keeps producing; without this the disk simply refills and we walk back
+// into the ENOSPC that started all of it.
+//
+// SAFETY — "never used" is deliberately strict, and this only ever deprecates:
+//   - last_used_at IS NULL: not "idle", NEVER used, not once.
+//   - AND no sandbox row has ever referenced it — belt and braces, since a very
+//     old row could predate last_used_at being written.
+//   - AND ready for > 7 days. Someone who builds a template and boots it a week
+//     later is untouched; someone who never boots it at all is not.
+//   - state='ready' only: never touch building (a live build) or failed.
+// It sets state='deprecated' and frees the name — the SAME transition
+// DELETE /v1/templates/:id performs, so disk reclaim runs through the proven
+// host-eviction + cas-gc path rather than anything new. The row survives for
+// billing/audit, and the template can simply be rebuilt under its old name.
+//
+// BOUNDED per tick, for the reason today taught us the hard way: an unbounded
+// sweep enqueued 254 archives against a gate of 2 and turned healthy work into
+// retry churn. 20 per tick drains a large backlog within minutes at a 10 s cycle
+// while never handing the hosts more eviction than they can absorb.
+export async function reapNeverUsedTemplates(): Promise<void> {
+  const rows = await db.execute(sql`
+    UPDATE templates t
+       SET state = 'deprecated',
+           name  = t.name || '__unused_' || substr(t.id, 5, 8)
+     WHERE t.id IN (
+       SELECT id FROM templates
+        WHERE state = 'ready'
+          AND last_used_at IS NULL
+          AND created_at < NOW() - INTERVAL '7 days'
+          AND NOT EXISTS (SELECT 1 FROM ${sandboxes} s WHERE s.template_id = templates.id)
+        ORDER BY created_at ASC
+        LIMIT 20)
+    RETURNING t.id, t.name, t.org_id`) as any[];
+  if (rows.length) {
+    console.log(`[reconciler] reaped ${rows.length} never-used template(s) (ready >7d, never booted): ` +
+      rows.map(r => r.name).join(', '));
+  }
+}
+
 export async function reconcileStuckTransitions(): Promise<void> {
   const rows = await db.execute(sql`
     WITH latest AS (
@@ -1954,7 +2259,13 @@ export async function reconcileStuckTransitions(): Promise<void> {
       }
     } else { // starting | resuming
       if (ping === 'alive') {
-        await db.execute(sql`UPDATE ${sandboxes} SET state='running' WHERE id=${id} AND state IN ('starting','resuming')`);
+        // started_at MUST be stamped here. This is the lost-stateUpdate recovery
+        // path, and the compute clamp floors the billable base at started_at: a
+        // box that was stopped for hours and is adopted back to 'running' without
+        // it bills the whole stopped gap (bounded by MAX_SAMPLE_SECS, so ~15min
+        // per occurrence), and a clone/fork whose stateUpdate was lost keeps a
+        // NULL started_at and repeats that over-bill on every later cycle.
+        await db.execute(sql`UPDATE ${sandboxes} SET state='running', started_at=NOW() WHERE id=${id} AND state IN ('starting','resuming')`);
         console.log(`[reconciler] stuck ${row.state} (guest alive) → running: ${id}`);
       } else if (row.cmd_op === 'sandbox.restore') {
         // A stuck in-place restore whose guest never came up reverts to 'stopped'

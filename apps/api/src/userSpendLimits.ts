@@ -18,6 +18,7 @@
 import { db } from './db/client';
 import { sql } from 'drizzle-orm';
 import { getUserSpendMicros } from './billing';
+import type { Executor } from './billingFinalize';
 import { monthStartMs } from './spendLimits';
 import { sendEmail, appBaseUrl } from './email/client';
 import { renderUsageEmail } from './email/templates/usageLimit';
@@ -64,42 +65,143 @@ export async function getUserLimit(orgId: string, userId: string): Promise<UserL
 
 // Set/clear a user's cap (null clears → row deleted). Refreshes the gate cache
 // inline so a raised/cleared cap takes effect on the very next request.
-export async function setUserLimit(orgId: string, userId: string, usageLimitMicros: number | null): Promise<void> {
+export async function setUserLimit(
+  orgId: string,
+  userId: string,
+  usageLimitMicros: number | null,
+  // Optional executor so the caller can run this inside the same transaction as
+  // its Σ(caps) ≤ org cap check, under an advisory lock. Read-then-write across
+  // two connections let two concurrent PUTs both observe the old allocation and
+  // both pass, landing a total above the org cap.
+  ex: Executor = db,
+): Promise<void> {
   if (usageLimitMicros == null) {
-    await db.execute(sql`DELETE FROM user_spend_limits WHERE org_id = ${orgId} AND user_id = ${userId}`);
-    userOverLimitCache.delete(ck(orgId, userId));
+    await ex.execute(sql`DELETE FROM user_spend_limits WHERE org_id = ${orgId} AND user_id = ${userId}`);
+    // Only touch the cache when we own the write. Inside a caller's transaction
+    // the DELETE is not committed yet, so clearing here would unblock the member
+    // on the strength of a transaction that may still roll back. The caller
+    // refreshes after commit instead (refreshUserOverLimit).
+    if (ex === db) userOverLimitCache.delete(ck(orgId, userId));
     return;
   }
-  await db.execute(sql`
+  await ex.execute(sql`
     INSERT INTO user_spend_limits (org_id, user_id, usage_limit_micros, period_start, alerted_mask, updated_at)
     VALUES (${orgId}, ${userId}, ${usageLimitMicros}, ${new Date(monthStartMs()).toISOString()}::timestamptz, 0, now())
     ON CONFLICT (org_id, user_id) DO UPDATE SET
       usage_limit_micros = ${usageLimitMicros},
       updated_at = now()
   `);
+  // Cache refresh needs a month-to-date aggregate. When a transaction was
+  // passed, that read must NOT happen here: the caller is inside a transaction
+  // holding one pooled connection plus an advisory lock, and issuing a query on
+  // the outer pool from there means one request occupying two connections while
+  // its peers queue on the lock still holding theirs. Under a burst that can
+  // exhaust the pool and stall every DB-backed request. The caller refreshes
+  // after commit instead — see refreshUserOverLimit.
+  if (ex === db) await refreshUserOverLimit(orgId, userId, usageLimitMicros);
+}
+
+/**
+ * Recompute one user's gate entry. Safe to call after a transaction has
+ * committed; never call it while holding one.
+ */
+export async function refreshUserOverLimit(
+  orgId: string,
+  userId: string,
+  usageLimitMicros?: number | null,
+): Promise<void> {
+  let limit = usageLimitMicros;
+  if (limit === undefined) {
+    const rows = (await db.execute(sql`
+      SELECT usage_limit_micros FROM user_spend_limits
+       WHERE org_id = ${orgId} AND user_id = ${userId} LIMIT 1
+    `)) as any[];
+    limit = rows[0]?.usage_limit_micros == null ? null : Number(rows[0].usage_limit_micros);
+  }
+  if (limit == null) { userOverLimitCache.delete(ck(orgId, userId)); return; }
   const spend = await getUserSpendMicros(orgId, userId, monthStartMs()).catch(() => 0);
-  userOverLimitCache.set(ck(orgId, userId), spend >= usageLimitMicros);
+  userOverLimitCache.set(ck(orgId, userId), spend >= limit);
+}
+
+/**
+ * Every member cap in an org plus every member's period spend, in exactly TWO
+ * queries — one row-per-user cap read and one `GROUP BY user_id` aggregate.
+ *
+ * Replaces the per-member fan-out the /user-limits endpoint used to do: it ran
+ * `getUserLimit` inside an unbounded `Promise.all` over the member list, i.e.
+ * 2 queries per member (1 + 2×200 = 401 round trips for a 200-member org) with
+ * up to N *concurrent* month-long billing_events aggregates — 500 of them for a
+ * 500-member org, all hitting the same index at once. One owner opening the
+ * Billing tab could saturate the pool.
+ *
+ * Returns a Map keyed by user_id. A member absent from the map has no cap and no
+ * attributed spend; the caller supplies the member list (and its names/roles), so
+ * a capped user who has since left the org still appears here and can be spotted.
+ */
+export interface BulkUserLimit {
+  usageLimitMicros: number | null;
+  periodSpendMicros: number;
+}
+export interface UserLimitsBulk {
+  periodStart: string;
+  byUser: Map<string, BulkUserLimit>;
+}
+
+export async function getUserLimitsBulk(orgId: string): Promise<UserLimitsBulk> {
+  const startMs = monthStartMs();
+  const since = new Date(startMs).toISOString();
+  const [capRows, spendRows] = await Promise.all([
+    db.execute(sql`
+      SELECT user_id, usage_limit_micros FROM user_spend_limits
+       WHERE org_id = ${orgId} AND usage_limit_micros IS NOT NULL
+    `) as Promise<any[]>,
+    // MUST match billing.ts getUserSpendMicros exactly: storage rows hold
+    // GiB-SECONDS at a per-GiB-HOUR price, so they are divided by 3600 while
+    // cpu/ram rows are not. A reader that forgets the divisor over-counts storage
+    // by 3600x (see billing.storage.test.ts, which fences every reader).
+    db.execute(sql`
+      SELECT user_id,
+             COALESCE(SUM(
+               CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
+                    ELSE quantity * unit_price_micros END
+             ), 0) AS micros
+        FROM billing_events
+       WHERE org_id = ${orgId}
+         AND user_id IS NOT NULL
+         AND ts >= ${since}::timestamptz
+       GROUP BY user_id
+    `) as Promise<any[]>,
+  ]);
+
+  const byUser = new Map<string, BulkUserLimit>();
+  const ensure = (userId: string): BulkUserLimit => {
+    let e = byUser.get(userId);
+    if (!e) { e = { usageLimitMicros: null, periodSpendMicros: 0 }; byUser.set(userId, e); }
+    return e;
+  };
+  for (const r of capRows) ensure(r.user_id as string).usageLimitMicros = Number(r.usage_limit_micros);
+  for (const r of spendRows) ensure(r.user_id as string).periodSpendMicros = Math.round(Number(r.micros ?? 0));
+  return { periodStart: new Date(startMs).toISOString(), byUser };
 }
 
 // All capped users in an org + each one's spend this period. Powers the Org-tab
-// list and the set-time over-allocation validation.
+// list and the set-time over-allocation validation. Backed by the bulk reader, so
+// it is 2 queries regardless of how many members are capped (it used to issue one
+// month-long aggregate per capped user, concurrently).
 export async function listUserLimits(orgId: string): Promise<{ userId: string; usageLimitMicros: number; periodSpendMicros: number }[]> {
-  const rows = (await db.execute(sql`
-    SELECT user_id, usage_limit_micros FROM user_spend_limits
-     WHERE org_id = ${orgId} AND usage_limit_micros IS NOT NULL
-  `)) as any[];
-  const startMs = monthStartMs();
-  return Promise.all(rows.map(async (r) => ({
-    userId: r.user_id as string,
-    usageLimitMicros: Number(r.usage_limit_micros),
-    periodSpendMicros: await getUserSpendMicros(orgId, r.user_id, startMs),
-  })));
+  const { byUser } = await getUserLimitsBulk(orgId);
+  const out: { userId: string; usageLimitMicros: number; periodSpendMicros: number }[] = [];
+  for (const [userId, v] of byUser) {
+    if (v.usageLimitMicros == null) continue;   // spend-only rows aren't "capped users"
+    out.push({ userId, usageLimitMicros: v.usageLimitMicros, periodSpendMicros: v.periodSpendMicros });
+  }
+  return out;
 }
 
 // Sum of all member caps in an org EXCEPT one user (the one being set). Used to
 // validate that Σ(caps) stays within the org's usage_limit at set-time.
-export async function sumOtherUserLimitMicros(orgId: string, exceptUserId: string): Promise<number> {
-  const rows = (await db.execute(sql`
+export async function sumOtherUserLimitMicros(orgId: string, exceptUserId: string, ex: Executor = db): Promise<number> {
+  const rows = (await ex.execute(sql`
     SELECT COALESCE(SUM(usage_limit_micros), 0) AS total FROM user_spend_limits
      WHERE org_id = ${orgId} AND user_id <> ${exceptUserId} AND usage_limit_micros IS NOT NULL
   `)) as any[];
@@ -108,8 +210,8 @@ export async function sumOtherUserLimitMicros(orgId: string, exceptUserId: strin
 
 // Sum of ALL member caps in an org. Used when setting the ORG cap, to refuse
 // lowering it below what's already allocated across members.
-export async function sumUserLimitMicros(orgId: string): Promise<number> {
-  const rows = (await db.execute(sql`
+export async function sumUserLimitMicros(orgId: string, ex: Executor = db): Promise<number> {
+  const rows = (await ex.execute(sql`
     SELECT COALESCE(SUM(usage_limit_micros), 0) AS total FROM user_spend_limits
      WHERE org_id = ${orgId} AND usage_limit_micros IS NOT NULL
   `)) as any[];
@@ -118,8 +220,13 @@ export async function sumUserLimitMicros(orgId: string): Promise<number> {
 
 // Per-cycle sweep over every capped user. Cheap when few opt in. Never throws —
 // the caller is the 60s billing sampler.
-export async function evaluateUserSpendLimits(): Promise<void> {
-  const rows = (await db.execute(sql`
+export async function evaluateUserSpendLimits(opts?: { notify?: boolean; ex?: Executor }): Promise<void> {
+  // notify=false is the refresh-only mode every non-leader process runs; see the
+  // matching note in spendLimits.evaluateSpendLimits.
+  const notify = opts?.notify !== false;
+  // Background scans run on the control pool so they cannot starve requests.
+  const ex: Executor = opts?.ex ?? db;
+  const rows = (await ex.execute(sql`
     SELECT org_id, user_id, usage_limit_micros, period_start, alerted_mask
       FROM user_spend_limits
      WHERE usage_limit_micros IS NOT NULL
@@ -127,14 +234,27 @@ export async function evaluateUserSpendLimits(): Promise<void> {
   const periodStartMs = monthStartMs();
   for (const row of rows) {
     try {
-      await evaluateOne(row, periodStartMs);
+      await evaluateOne(row, periodStartMs, notify, ex);
     } catch (e: any) {
       console.warn(`[user-spend-limits] eval ${row.org_id}/${row.user_id}: ${e?.message ?? e}`);
     }
   }
+
+  // Evict stale entries, mirroring the org-level sweep. The query above is the
+  // complete set of capped users, so anything still cached has had its cap
+  // cleared by a route this process did not serve. Without this, clearing a cap
+  // on one process left every OTHER process 402-ing that member for the life of
+  // the process — with no row in the database to explain why.
+  const live = new Set<string>(rows.map((r) => ck(r.org_id, r.user_id)));
+  for (const key of [...userOverLimitCache.keys()]) {
+    if (!live.has(key)) {
+      userOverLimitCache.delete(key);
+      console.log(`[user-spend-limits] evicted stale gate entry for ${key} (no cap row)`);
+    }
+  }
 }
 
-async function evaluateOne(row: any, periodStartMs: number): Promise<void> {
+async function evaluateOne(row: any, periodStartMs: number, notify = true, ex: Executor = db): Promise<void> {
   const orgId: string = row.org_id;
   const userId: string = row.user_id;
   const limit = row.usage_limit_micros == null ? null : Number(row.usage_limit_micros);
@@ -145,15 +265,22 @@ async function evaluateOne(row: any, periodStartMs: number): Promise<void> {
   let mask: number = row.alerted_mask ?? 0;
   if (storedMs < periodStartMs) {
     mask = 0;
-    await db.execute(sql`
-      UPDATE user_spend_limits
-         SET period_start = ${new Date(periodStartMs).toISOString()}::timestamptz, alerted_mask = 0
-       WHERE org_id = ${orgId} AND user_id = ${userId}
-    `);
+    // Refresh-only passes never write; the rollover belongs to the leader.
+    if (notify) {
+      await db.execute(sql`
+        UPDATE user_spend_limits
+           SET period_start = ${new Date(periodStartMs).toISOString()}::timestamptz, alerted_mask = 0
+         WHERE org_id = ${orgId} AND user_id = ${userId}
+      `);
+    }
   }
 
-  const spend = await getUserSpendMicros(orgId, userId, periodStartMs);
+  const spend = await getUserSpendMicros(orgId, userId, periodStartMs, ex);
   userOverLimitCache.set(ck(orgId, userId), spend >= limit);
+
+  // The gate cache above is what every process needs; the emails below are
+  // once-per-fleet side effects.
+  if (!notify) return;
 
   let newMask = mask;
   if (limit > 0) {
@@ -161,7 +288,10 @@ async function evaluateOne(row: any, periodStartMs: number): Promise<void> {
       const at = Math.floor((limit * t.pct) / 100);
       if (spend >= at && !(mask & t.bit)) {
         newMask |= t.bit;
-        await notifyUserLimit(userId, t.pct, spend, limit).catch(() => {});
+        // Dispatched, not awaited: this loop runs inside the 60s billing sampler,
+        // once per capped user, and awaiting a mail-provider round trip here put
+        // network latency on the fleet's billing cadence. Best-effort either way.
+        void notifyUserLimit(userId, t.pct, spend, limit).catch(() => {});
       }
     }
   }

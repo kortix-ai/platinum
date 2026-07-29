@@ -149,6 +149,31 @@ export function captureException(error: unknown, context?: CaptureContext): void
   });
 }
 
+/** Is error tracking actually wired up? Callers with a fallback path (the
+ *  alert cron logs to the journal instead) need to know. */
+export function observabilityEnabled(): boolean { return enabled; }
+
+/**
+ * Report a NON-exception finding — a domain alert, not a crash. The alert cron
+ * uses this: Platinum runs Better Stack, not a Slack webhook, so its alerts
+ * belong in the same place every other error already goes rather than behind a
+ * second integration nobody maintains. `level` maps our two severities onto
+ * Sentry's; the message is the fingerprint, so there is one issue per alert KEY.
+ */
+export function captureMessage(
+  message: string,
+  level: 'error' | 'warning',
+  context?: CaptureContext,
+): void {
+  if (!enabled) return;
+  Sentry.withScope((scope) => {
+    scope.setLevel(level);
+    if (context) for (const [k, v] of Object.entries(context)) scope.setExtra(k, v);
+    if (context?.alertKey) scope.setTag('alertKey', String(context.alertKey));
+    Sentry.captureMessage(message);
+  });
+}
+
 /**
  * Flush buffered events before the process exits. Mirrors the audit-buffer
  * flush in gracefulShutdown so a blue-green swap doesn't drop the error tail.

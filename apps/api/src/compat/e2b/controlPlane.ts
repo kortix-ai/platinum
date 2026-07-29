@@ -7,6 +7,7 @@
 
 import { Hono } from 'hono';
 import { authenticateCompat } from '../core/auth';
+import { isOrgTombstoned } from '../../orgTombstone';
 import { AuthOverloadedError } from '../../authSemaphore';
 import { CompatError } from '../core/sandboxService';
 import * as svc from '../core/sandboxService';
@@ -38,6 +39,19 @@ e2bControlPlane.onError((err: any, c: any) => {
     return c.json(e2bError(503, 'overloaded, retry'), 503);
   }
   return fail(c, err);
+});
+
+// Soft-delete gate on the app itself. The canonical vendor host dispatches
+// e2bControlPlane.fetch() straight from the Bun fetch handler, so a middleware
+// registered on the /api/e2b mount in server.ts never runs for it.
+e2bControlPlane.use('*', async (c, next) => {
+  const m = c.req.method;
+  if (m === 'GET' || m === 'HEAD') return next();
+  const auth = await authenticateCompat(c.req.raw, 'e2b');
+  if (auth && auth.role !== 'admin' && await isOrgTombstoned(auth.orgId)) {
+    return c.json({ code: 410, message: 'this organization has been deleted' }, 410);
+  }
+  return next();
 });
 
 e2bControlPlane.use('*', async (c, next) => {
@@ -128,6 +142,21 @@ e2bControlPlane.post('/sandboxes/:id/resume', async (c) => {
     const sbx = await svc.resumeSandbox(c.get('auth'), c.req.param('id'));
     return c.json(toE2bSandbox(sbx));
   } catch (e) { return fail(c, e); }
+});
+
+// network — e2b's updateNetwork(). REPLACE semantics: the body is the complete
+// new policy and `{}` clears every rule, same as the native surface. The SDKs
+// resolve their selector callbacks client-side, so the body is already plain
+// JSON in the shape Platinum validates.
+e2bControlPlane.post('/sandboxes/:id/network', async (c) => {
+  try {
+    const body = await c.req.json().catch(() => ({}));
+    return c.json(await svc.updateNetwork(c.get('auth'), c.req.param('id'), body) as any);
+  } catch (e) { return fail(c, e); }
+});
+e2bControlPlane.get('/sandboxes/:id/network', async (c) => {
+  try { return c.json(await svc.getNetwork(c.get('auth'), c.req.param('id')) as any); }
+  catch (e) { return fail(c, e); }
 });
 
 // Anything else in the control-plane surface not yet mapped.

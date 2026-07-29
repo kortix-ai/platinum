@@ -25,6 +25,7 @@
     "sdk",
     "cli",
     "agents",
+    "dev-sandbox",
     "---API Reference---",
     "api"
   ]

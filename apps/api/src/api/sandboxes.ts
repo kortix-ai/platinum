@@ -5,17 +5,22 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { ulid } from 'ulid';
 import { egressCidrList } from './egressCidr';
+import {
+  normalizeNetwork, policyFromLegacy, toHostPayload, toPublicView,
+  storedPolicy, egressPayload, type NetworkPolicy,
+} from './network';
 import { db } from '../db/client';
 import { sandboxes, templates, hosts, snapshots, volumes, sandboxIdempotencyKeys } from '../db/schema';
 import { canonicalJson, sha256hex, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { audit as writeAudit } from '../audit';
-import { desc, inArray } from 'drizzle-orm';
+import { desc, inArray, or } from 'drizzle-orm';
 import { mintHmacToken } from '../hmac';
 import { execInvm, statFile, listDir, deletePath, mkdir, readFile, readFileRange, writeFile, shareRequest } from '../invmAgent';
 import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
-import { emitCreate, emitDelete, getSandboxUsage } from '../billing';
+import { emitCreate, getSandboxUsage } from '../billing';
+import { finalizeInterval, isComputeState, ensureWatermark } from '../billingFinalize';
 import { migrateSandbox } from '../migration';
 import { rateAllow } from '../rateLimit';
 import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
@@ -23,6 +28,7 @@ import { schedule, scheduleOnHost, reserveCapacity, releaseCapacity, writeWithVs
 import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter } from '../regions';
+import { scopedSandboxIds } from '../sandboxScope';
 
 // The re-place lifecycle paths (start / clone / fork) all use the same atomic
 // fail-closed reserveCapacity() that cold-boot uses — 503 rather than physically
@@ -32,10 +38,11 @@ import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion,
 import { BUILDER_ORG_ID } from '../seedBaker';
 import { withRetry } from '../db/retry';
 import { enqueueHostCommand } from '../hostCommandPolicy';
-import { creditGateBlocked } from '../billingGate';
+import { creditGateBlockReason } from '../billingGate';
+import { suspendedResponse } from '../orgSuspension';
 import { err } from '../apiError';
 import { eq, and, sql as sqlExpr } from 'drizzle-orm';
-import { orgScope, isCrossOrgActor, waitForCommand } from './_helpers';
+import { orgScope, isCrossOrgActor, waitForCommand, UNARCHIVE_INLINE_WAIT_MS } from './_helpers';
 import type { AuthCtx } from '../auth';
 
 // CreateBody accepts BOTH Platinum-native fields AND the E2B SDK shape so the e2b-code-interpreter
@@ -178,6 +185,10 @@ const CreateBody = z.object({
   }),
   envVars: z.record(z.string()).default({}),
   env: z.record(z.string()).optional(),   // E2B-style key
+  // Parent sandbox. Omit for a root sandbox. Must be a live sandbox in the same
+  // org — validated in the handler so an agent driving the API from inside a
+  // sandbox can only ever build a subtree under something it already owns.
+  parent_id: z.string().min(1).max(128).optional(),
   volume_ids: z.array(z.string()).default([]),
   ssh_keys: z.array(z.string()).default([]), // OpenSSH public keys, one per line
   // Auto-lifecycle — the sole description of a sandbox's lifecycle. 0 = disabled
@@ -217,6 +228,15 @@ const CreateBody = z.object({
     public:      z.boolean().default(false),
     ttl_seconds: z.number().int().positive().max(31536000).optional(),
   })).max(8).optional(),
+  // Network policy at create time. Deliberately NOT a post-create step: the
+  // host applies this to the TAP before cloud-hypervisor starts, so a sandbox
+  // created with a locked-down policy never has a route out — not even for the
+  // duration of its own boot. Shape + validation live in ./network.ts; kept
+  // loose here so its human error messages survive instead of collapsing into
+  // a generic zod path.
+  network: z.unknown().optional(),
+  allow_internet_access: z.boolean().optional(),
+  allowInternetAccess:   z.boolean().optional(),
 }).transform((b) => {
   // Default lifecycle when a field is omitted: never auto-stop, auto-ARCHIVE 7d
   // after stop (offload to S3, local disk freed, resumable on start — never a
@@ -260,6 +280,79 @@ const ExecBody = z.object({
   ),
   timeout_ms: z.number().int().min(100).max(300000).default(30000),
 });
+
+/**
+ * Can this host enforce this policy?
+ *
+ * Agents advertise the network-policy wire version they implement in their
+ * register/heartbeat metadata (`netPolicyV`). A missing value means an agent
+ * from before the field existed.
+ *
+ * The bar depends on what the policy needs. Domain rules and request transforms
+ * exist only in v2, so those REQUIRE an advertised v2. A pure address policy is
+ * expressible in the original {mode, cidrs} surface, which every agent has
+ * always understood and which the payload still carries — so those place
+ * anywhere and are enforced identically.
+ */
+function hostSupportsPolicy(hostMetadata: unknown, policy: NetworkPolicy): boolean {
+  if (policy.domains.length === 0 && policy.rules.length === 0) return true;
+  const v = Number((hostMetadata as any)?.netPolicyV ?? 0);
+  return Number.isFinite(v) && v >= 2;
+}
+
+/**
+ * Apply a network policy to a RUNNING sandbox and persist it.
+ *
+ * The single write path behind both POST /:id/network and the legacy
+ * POST /:id/egress-policy, so the two surfaces can never drift into enforcing
+ * different things.
+ *
+ * Order matters: the host applies FIRST and the row is updated only after it
+ * confirms. Persisting optimistically would leave `metadata.network` claiming a
+ * restrictive policy the datapath never installed — and that stored value is
+ * what every later start/migration replays, so the lie would become permanent.
+ */
+async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Promise<
+  { ok: true; warning?: string } | { ok: false; response: Response }
+> {
+  const { sbx } = await loadSbx(c);
+  if (!sbx || sbx.deletedAt) {
+    return { ok: false, response: err(c, 404, 'sandbox_not_found', 'sandbox not found') };
+  }
+  if (sbx.state !== 'running') {
+    return { ok: false, response: c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409) };
+  }
+  const cmdId = await enqueueHostCommand({
+    hostId: sbx.hostId!, sandboxId: id,
+    op: 'sandbox.egress_policy',
+    payload: toHostPayload(id, policy),
+  });
+  // nftables ops are sub-50ms; the extra budget covers a transform policy, which
+  // also mints a certificate authority and imports it into the guest over vsock.
+  const cmd = await waitForCommand(cmdId, 15_000, 25);
+  if (!cmd) return { ok: false, response: c.json({ error: 'apply timed out', code: 'network_apply_timeout' }, 504) };
+  if (cmd.status === 'failed') {
+    return { ok: false, response: c.json({ error: 'apply failed', code: 'network_apply_failed', detail: cmd.errorMessage }, 500) };
+  }
+  // The host echoes the wire version it actually enforced. A host-agent that
+  // predates domain filtering understands only {mode, cidrs} and applies the
+  // conservative approximation — never weaker, but a caller who asked for
+  // hostname rules deserves to be told they did not land rather than believe
+  // they did.
+  let warning: string | undefined;
+  const appliedV = Number((cmd.result as any)?.v ?? 1);
+  if (appliedV < 2 && (policy.domains.length > 0 || policy.rules.length > 0)) {
+    warning = "this sandbox's host has not been upgraded for domain rules or transforms; "
+      + 'the CIDR part of the policy is in force and everything else is denied';
+  }
+  const meta = { ...((sbx.metadata ?? {}) as Record<string, unknown>) };
+  meta.network = { ...policy, applied_at: new Date().toISOString() };
+  // The pre-existing shape is dropped: keeping a stale metadata.egress next to a
+  // fresh metadata.network would give storedPolicy() two answers.
+  delete (meta as any).egress;
+  await db.update(sandboxes).set({ metadata: meta }).where(eq(sandboxes.id, id));
+  return { ok: true, warning };
+}
 
 // Shell-escape a string into single-quoted bash form. Used by /files/find,
 // /files/grep, /files/replace to safely interpolate user-supplied paths/patterns.
@@ -390,6 +483,38 @@ function bumpActivity(sandboxId: string): void {
 // — silent swallow was hiding broken audit logging + missed webhook deliveries.
 function fireForget(label: string, p: Promise<unknown>): void {
   p.catch((e) => console.warn(`[${label}] failed:`, e?.message ?? e));
+}
+
+// The unarchive hasn't finished, so we must NOT boot the VM. 202 + Retry-After,
+// row left in 'unarchiving'.
+//
+// This exists because both /start and /resume used to fall straight through to
+// the start when the wait elapsed: waitForCommand returns NULL on timeout, and
+// the only guard was `cmd?.status === 'failed'`, which null does not match. So
+// a timeout — the *expected* outcome for any real archive — was treated as
+// success. CH then opened a rootfs.ext4 that tar had not written yet and died
+//   Fatal error: VmRestore(... Cannot open disk path ... No such file or
+//   directory (os error 2))
+// leaving the row in failed-start AND stranding the multi-GB extract on disk
+// forever (nothing reconciles 'archived' against a jaildir that exists — 3 such
+// dirs found on prod .121, 2026-07-25).
+//
+// This was the COMMON path, not an edge case: 23 of 29 prod unarchives ran
+// longer than the old 60 s wait (p50 111 s, p90 167 s, max 1985 s).
+//
+// Leaving the row in 'unarchiving' is what makes the retry work — the state is
+// already reconciled: reconcileStuckArchive flips 'unarchiving' + cmd done →
+// 'stopped' (and + cmd failed → 'archived'), so the caller's next /start finds
+// the bytes local and boots in seconds. Callers already drive off `state`; the
+// dashboard and edge-proxy auto-resume both poll it.
+function stillUnarchiving(c: any, id: string, hostId: string, commandId: string) {
+  return c.json({
+    id,
+    state: 'unarchiving',
+    host_id: hostId,
+    command_id: commandId,
+    message: 'restoring from archive — poll state or retry shortly',
+  }, 202, { 'Retry-After': '20' });
 }
 
 // Shared expose logic. Called both from POST /v1/sandboxes (when caller
@@ -794,6 +919,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (throttled) return throttled;
     const raw = CreateBody.parse(await c.req.json());
 
+    // Network policy: normalized here so an invalid one is a 400 with a human
+    // message BEFORE any capacity is reserved, a template is built, or a VM is
+    // scheduled. Failing late would leave a running sandbox whose policy never
+    // applied — the exact "I asked for locked-down and got open" outcome.
+    let netPolicy: NetworkPolicy | null = null;
+    try {
+      netPolicy = normalizeNetwork(raw);
+    } catch (e: any) {
+      return c.json({ error: String(e?.message ?? e), code: 'network_policy_invalid' }, 400);
+    }
+
     // ── idempotency replay lookup (opt-in, gated on the header) ──────────────
     // Deliberately placed HERE: after the body parse (we hash the parsed body,
     // so the 256 KiB cap, the spawn limiter and the malformed-JSON error shape
@@ -890,7 +1026,23 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Org-scoped: by-name resolves to the CALLER's own-org row or a global one —
     // never a different org's same-named template (per-org names, #88).
     const tpl = await lookupTemplate(raw.template, auth);
-    if (!tpl) return c.json({ error: 'template not found', template: raw.template }, 404);
+    if (!tpl) {
+      // AUDIT IT. This 404 used to be silent: no audit row, no host event, no
+      // sandbox row — so it was invisible to every dashboard and alert we have.
+      // On 2026-07-27 that cost a real conclusion: asked whether anyone hits the
+      // documented `pt-base` default (which exists in no org), the only evidence
+      // available was "no template audit events" and "no creates with an
+      // unresolvable template" — both vacuous, because a failed create writes
+      // NOTHING.
+      //
+      // Recorded for MEASUREMENT, not paging: the action name deliberately does
+      // not match the user_denied alert's patterns, because a mistyped template
+      // is user error and paging on it would be noise — the same call already
+      // made for auth.sign_in_failed. It makes "is anyone actually hitting the
+      // documented default?" a query instead of a guess.
+      fireForget('audit', audit(auth, 'sandbox.create.template_not_found', String(raw.template ?? ''), c));
+      return c.json({ error: 'template not found', template: raw.template }, 404);
+    }
     if (tpl.state !== 'ready') return c.json({ error: 'template not ready', state: tpl.state }, 409);
     // Org isolation (defense-in-depth, mainly for the by-id path): users can only
     // spawn from their own templates or globals (org_id IS NULL). Admins can spawn
@@ -898,6 +1050,41 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // longer surface a foreign-org row here.
     if (auth.role !== 'admin' && tpl.orgId && tpl.orgId !== auth.orgId) {
       return c.json({ error: 'template not found', template: raw.template }, 404);
+    }
+    // Parent resolution. The parent must be a live sandbox the CALLER can see,
+    // which is what keeps a subtree inside one tenant: we match on org_id here
+    // rather than trusting the id, so naming another org's sandbox is a plain
+    // 404 (same shape as the template check above — never confirm existence).
+    // Only the id is needed, so this is one indexed point lookup, not loadSbx.
+    // Cycles need no check: a parent must already exist and parent_id is never
+    // reassigned, so the graph can only ever be a forest.
+    // A `sandbox:<id>` key may only create CHILDREN of the sandbox it is scoped
+    // to. Without this, a scoped key could spawn free-floating sandboxes that
+    // fall outside its own scope — compute it creates but can never see or
+    // delete again. An explicit parent_id must match; an omitted one is filled
+    // in rather than rejected, so the common call ("give me another box") does
+    // the safe thing by default.
+    const keyRoots = scopedSandboxIds(auth.scopes);
+    if (keyRoots.length) {
+      if (!raw.parent_id) {
+        raw.parent_id = keyRoots[0];
+      } else if (!keyRoots.includes(raw.parent_id)) {
+        return c.json({
+          error: `this API key is scoped to sandbox ${keyRoots.join(', ')} — a new sandbox must be its direct child`,
+          code: 'sandbox_out_of_scope',
+        }, 403);
+      }
+    }
+    if (raw.parent_id) {
+      const [parent] = await db.select({ id: sandboxes.id })
+        .from(sandboxes)
+        .where(and(
+          eq(sandboxes.id, raw.parent_id),
+          sqlExpr`deleted_at IS NULL`,
+          auth.role === 'admin' ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+        ))
+        .limit(1);
+      if (!parent) return err(c, 404, 'parent_not_found', `parent sandbox ${raw.parent_id} not found`);
     }
     // Mark this gen as in-use so the seed-baker keeps its warm snapshot baked
     // (use-driven resolution; see seedBaker DYNAMIC_*). Fire-and-forget — never
@@ -1026,8 +1213,16 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // 40001/40P01) surfaced a 500. Outside the tx the fail-open is genuinely
     // open, and the gate needs no lock — the reaper's grace window covers the
     // gate-then-debit race. Strict at <= 0 for NEW spend; admin exempt;
-    // internal orgs + allowlist scoping live inside creditGateBlocked.
-    if (auth.role !== 'admin' && await creditGateBlocked(auth.orgId)) {
+    // internal orgs + allowlist scoping live inside creditGateBlockReason,
+// which also refuses a soft-deleted org outright.
+    // A deleted organization must not be told it is short of credits: that
+    // implies paying would fix it. One query, two distinct answers.
+    const gateReason = auth.role !== 'admin' && await creditGateBlockReason(auth.orgId);
+    if (gateReason === 'org_deleted') {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    if (gateReason === 'org_suspended') return suspendedResponse(c, auth.orgId);
+    if (gateReason === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to create sandboxes', code: 'insufficient_credits' }, 402);
     }
 
@@ -1038,6 +1233,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       | { kind: 'volume_bad';        volId: string; state: string }
       | { kind: 'volume_multihost' }
       | { kind: 'no_capacity'; pinnedHostId: string | null }
+      | { kind: 'policy_unsupported'; hostId: string }
       | { kind: 'name_taken';        name: string }
       // Idempotency-Key hit resolved INSIDE the tx (concurrent duplicate). The
       // replay body is built post-tx: it runs maybeWait, which must never poll
@@ -1175,8 +1371,23 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         : await schedule({ cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus, region: effectiveRegion, preferTemplateDir, preferSnapshotName }, tx);
       if (!placement) { outcome = { kind: 'no_capacity', pinnedHostId }; return; }
 
-      const [hostRow] = await tx.select({ region: hosts.region }).from(hosts).where(eq(hosts.id, placement.hostId)).limit(1);
+      const [hostRow] = await tx.select({ region: hosts.region, metadata: hosts.metadata })
+        .from(hosts).where(eq(hosts.id, placement.hostId)).limit(1);
       const sbxRegion = hostRow?.region ?? null;
+
+      // FAIL CLOSED on a host that cannot enforce the requested policy.
+      //
+      // A host-agent predating this feature ignores the `egress` field in a
+      // create payload entirely — it does not know the key. The sandbox would
+      // boot with NO policy while this control plane records, and reports, a
+      // restrictive one: the worst possible failure for a security control, and
+      // exactly what a real cross-host e2e hit when only one of two dev hosts
+      // had been rolled. Agents advertise `metadata.netPolicyV`; anything less
+      // than the version this policy needs means "do not place here".
+      if (netPolicy && !hostSupportsPolicy(hostRow?.metadata, netPolicy)) {
+        outcome = { kind: 'policy_unsupported', hostId: placement.hostId };
+        return;
+      }
       const sbxId = `sbx_${ulid()}`;
 
       // Name uniqueness pre-check. The per-org advisory lock above (non-admins)
@@ -1197,6 +1408,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         name: body.name ?? null,
         orgId: auth.orgId,
         createdBy: auth.userId ?? null,   // per-user spend attribution; null for system/host tokens
+        parentId: body.parent_id ?? null, // null = root sandbox (validated above)
         templateId: tpl.id,
         hostId: placement.hostId,
         region: sbxRegion,
@@ -1214,8 +1426,25 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         language:         body.language ?? null,
         envVars:          body.envVars,
         // Stash ssh_keys in metadata so the post-running poller (outside tx) can inject them.
-        metadata: body.ssh_keys.length ? { ...body.metadata, ssh_keys: body.ssh_keys } : body.metadata,
+        metadata: {
+          ...body.metadata,
+          ...(body.ssh_keys.length ? { ssh_keys: body.ssh_keys } : {}),
+          // Persisted so the policy can be REPLAYED byte-identically on every
+          // later transition that hands the sandbox a fresh TAP (start, resume,
+          // unarchive, host migration). Without this a stop→start silently
+          // returns a locked-down sandbox to open egress.
+          ...(netPolicy ? { network: { ...netPolicy, applied_at: new Date().toISOString() } } : {}),
+        },
       });
+
+      // The billing anchor, in the SAME transaction as the sandbox row. The
+      // sampler INNER JOINs this table, so a sandbox without a watermark is
+      // invisible to billing and accrues $0 forever — it does NOT fall back to
+      // created_at. This used to run fire-and-forget after the commit, so any
+      // blip in that window minted a permanently free sandbox that the
+      // reconciler could only adopt later at now(), forfeiting everything it had
+      // already run. A sandbox row and its meter are now one write.
+      await ensureWatermark(sbxId, new Date(), tx);
 
       // Idempotency record, in the SAME transaction as the sandbox row and in
       // the success arm ONLY. Every soft-failure outcome above returns before
@@ -1330,8 +1559,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         op: useRestore ? 'sandbox.restore_clone' : 'sandbox.create',
         ...(createVisTimeoutS !== undefined ? { visibilityTimeoutS: createVisTimeoutS } : {}),
         payload: useRestore
-          ? { sandboxId: sbxId, templateName: cfg!.snapshotName, cpu: body.cpu, ramMb: body.ram_mb, envVars: body.envVars }
+          ? { sandboxId: sbxId, templateName: cfg!.snapshotName, cpu: body.cpu, ramMb: body.ram_mb, envVars: body.envVars,
+              ...(netPolicy ? { egress: toHostPayload(sbxId, netPolicy) } : {}) }
           : { sandboxId: sbxId, cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus,
+              // Applied to the TAP before the VM starts — see startVM in the
+              // host-agent. A failure there fails the START rather than
+              // downgrading to open egress.
+              ...(netPolicy ? { egress: toHostPayload(sbxId, netPolicy) } : {}),
               vsockCid: placement.vsockCid, kernelPath: tpl.kernelPath, rootfsPath: tpl.rootfsPath,
               envVars: body.envVars, volumes: vols,
               // Chunked-template materialization. When the template was
@@ -1428,6 +1662,20 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (outcome.kind === 'volume_multihost') {
       return c.json({ error: 'volumes span multiple hosts; only one host_id supported per sandbox' }, 409);
     }
+    if (outcome.kind === 'policy_unsupported') {
+      // 503, not 400: the request is valid and will succeed once the fleet is
+      // rolled. Explicit about WHY, because "no capacity" would send an operator
+      // hunting for a resource problem that does not exist.
+      fireForget('audit', audit(auth, 'sandbox.create.no_capacity', `network_policy_unsupported@host=${outcome.hostId}`, c));
+      return c.json({
+        error: 'no host available that can enforce the requested network policy — '
+          + 'this sandbox was NOT created rather than started without it',
+        code: 'network_policy_unsupported',
+        host_id: outcome.hostId,
+        region: effectiveRegion,
+      }, 503);
+    }
+
     if (outcome.kind === 'no_capacity') {
       fireForget('audit', audit(auth, 'sandbox.create.no_capacity', `${body.cpu}c/${body.ram_mb}m/${body.disk_gb}g${effectiveRegion ? `@${effectiveRegion}` : ''}${outcome.pinnedHostId ? `@host=${outcome.pinnedHostId}` : ''}`, c));
       return c.json({ error: 'no capacity', region: effectiveRegion, pinned_host: outcome.pinnedHostId }, 503);
@@ -1454,6 +1702,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     await audit(auth, 'sandbox.create', sbxId, c);
     fireForget('emitCreate', emitCreate(auth.orgId, sbxId, auth.userId ?? null, body.cpu, body.ram_mb, body.disk_gb));
+    // The metering watermark is seeded INSIDE the create transaction above, not
+    // here. The reconciler's repair sweep (cycle step 3.54) remains the safety
+    // net for the deploy window, where the old color still serves creates.
     fireForget('webhook.sandbox.created.cold', import('../webhookEmitter').then(({ fireWebhook }) =>
       fireWebhook(auth.orgId, 'sandbox.created', {
         sandbox_id: sbxId, host_id: placement.hostId, template: tpl.name,
@@ -1543,9 +1794,28 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const adminCrossOrg = isBareAdmin && orgQ === '*';
     const adminPickedOrg = isBareAdmin && orgQ && orgQ !== '*';
     const orgId = adminPickedOrg ? orgQ! : auth.orgId;
+    // Tree filter. ?parent_id=<id> lists that sandbox's direct children;
+    // ?parent_id=none lists only roots. Absent = the flat list every existing
+    // client already gets — the default is deliberately unchanged, so adding
+    // parents never reshapes anyone's list view.
+    const parentQ = c.req.query('parent_id');
+    const parentFilter = parentQ === undefined ? sqlExpr`true`
+      : parentQ === 'none' || parentQ === 'null' ? sqlExpr`parent_id IS NULL`
+      : eq(sandboxes.parentId, parentQ);
+    // A `sandbox:<id>` key sees ONLY its own sandbox and that sandbox's
+    // children — never the rest of the org's list. Applied as a WHERE clause,
+    // not a post-filter, so pagination counts stay honest.
+    // inArray(), NOT a raw `IN ${array}` — drizzle does not expand a JS array
+    // inside a raw sql template, and that exact mistake once 500'd every create.
+    const listRoots = scopedSandboxIds(auth.scopes);
+    const scopeFilter = listRoots.length
+      ? or(inArray(sandboxes.id, listRoots), inArray(sandboxes.parentId, listRoots))
+      : sqlExpr`true`;
     const where = and(
       adminCrossOrg ? sqlExpr`true` : eq(sandboxes.orgId, orgId),
       sqlExpr`deleted_at IS NULL`,
+      scopeFilter,
+      parentFilter,
       stateFilter ? eq(sandboxes.state, stateFilter as any) : sqlExpr`true`,
       // Hide pool VMs from normal callers — they're internal. Admin sees
       // them only when explicitly asking for cross-org.
@@ -1567,6 +1837,27 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!paginated) return c.json(out);
     const [{ count }] = await db.execute(sqlExpr`SELECT count(*)::int AS count FROM sandboxes WHERE ${where}`) as any;
     return c.json({ rows: out, total: Number(count ?? 0), offset, limit, has_more: offset + rows.length < Number(count ?? 0) });
+  })
+
+  // GET /v1/sandboxes/:id/children — the direct children of one sandbox.
+  // Same rows as ?parent_id=<id>, but it goes through loadSbx first, so asking
+  // about a sandbox you don't own is a 404 rather than an empty list: an empty
+  // list would let a caller probe which ids exist. Depth is one level on
+  // purpose — a client that wants the whole tree walks it, and that keeps every
+  // response bounded by the same page size as any other list.
+  .get('/:id/children', async (c) => {
+    const { sbx, auth, id } = await loadSbx(c);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    const limit  = Math.min(Math.max(Number.parseInt(c.req.query('limit')  ?? '50') || 50, 1), 200);
+    const offset = Math.max(Number.parseInt(c.req.query('offset') ?? '0') || 0, 0);
+    const rows = await db.select().from(sandboxes)
+      .where(and(
+        eq(sandboxes.parentId, id),
+        eq(sandboxes.orgId, sbx.orgId),
+        sqlExpr`deleted_at IS NULL`,
+      ))
+      .orderBy(desc(sandboxes.createdAt)).limit(limit).offset(offset);
+    return c.json((rows as any[]).map(withPublicRegion));
   })
 
   .get('/:id', async (c) => {
@@ -2157,7 +2448,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Prepaid-credit gate — restoring from backup boots new billable compute
     // (sixth spawn path; audit found it ungated). Same shape as /start/resume:
     // gate on the SANDBOX's org, no caller-role exemption.
-    if (await creditGateBlocked(sbx.orgId)) {
+    // A deleted organization must not be told it is short of credits: that
+    // implies paying would fix it. One query, two distinct answers.
+    const gateReason = await creditGateBlockReason(sbx.orgId);
+    if (gateReason === 'org_deleted') {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    if (gateReason === 'org_suspended') return suspendedResponse(c, sbx.orgId);
+    if (gateReason === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to restore sandboxes', code: 'insufficient_credits' }, 402);
     }
     const bkKey = (sbx as any).backupS3Key as string | null;
@@ -2283,8 +2581,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // SANDBOX's org (the payer), with NO caller-role exemption: the edge proxy
     // auto-resumes via ADMIN_TOKEN, so an admin bypass here would let any HTTP
     // hit on an exposed port undo the negative-balance reaper's stop. Internal
-    // orgs / allowlist scoping still exempt inside creditGateBlocked.
-    if (await creditGateBlocked(sbx.orgId)) {
+    // orgs / allowlist scoping still exempt inside creditGateBlockReason.
+    // A deleted organization must not be told it is short of credits: that
+    // implies paying would fix it. One query, two distinct answers.
+    const gateReason = await creditGateBlockReason(sbx.orgId);
+    if (gateReason === 'org_deleted') {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    if (gateReason === 'org_suspended') return suspendedResponse(c, sbx.orgId);
+    if (gateReason === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to start sandboxes', code: 'insufficient_credits' }, 402);
     }
     // Serialize concurrent starts: atomically claim the transition so only one
@@ -2358,8 +2663,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         hostId: targetHostId, sandboxId: id, op: 'sandbox.unarchive',
         payload: { sandboxId: id, s3Key: sbx.archiveS3Key ?? undefined },
       });
-      const cmd = await waitForCommand(unCmd, 60_000);
+      const cmd = await waitForCommand(unCmd, UNARCHIVE_INLINE_WAIT_MS);
       if (cmd?.status === 'failed') return c.json({ error: 'unarchive failed', commandId: unCmd }, 500);
+      if (cmd?.status !== 'done') return stillUnarchiving(c, id, targetHostId, unCmd);
     }
 
     // Re-load to pick up any host_id rebind from the unarchive branch above.
@@ -2410,7 +2716,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       hostId: fresh!.hostId!,
       sandboxId: id,
       op: 'sandbox.start',
-      payload: { sandboxId: id, ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}) },
+      payload: { sandboxId: id, ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}), ...egressPayload(id, fresh!) },
     });
     await audit(auth, 'sandbox.start', id, c);
     const finalState = await maybeWait(c, id, 'starting');
@@ -2447,6 +2753,22 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // from the intact overlay recovers the workspace instead of stranding it.
     if (sbx.state !== 'stopped' && sbx.state !== 'failed-start') {
       return err(c, 409, 'sandbox_not_resizable', `resize requires a stopped or failed-start sandbox (state=${sbx.state})`, { state: sbx.state });
+    }
+    // Credit gate. /resize is a full COLD BOOT (it claims stopped -> starting,
+    // reserves capacity and enqueues sandbox.resize_boot), so leaving it ungated
+    // made it a general-purpose "start my stopped box at $0" primitive: a customer
+    // the negative-balance reaper had just stopped could bring every box back by
+    // "resizing" it. Same posture as /start — no admin skip, because the edge
+    // proxy's auto-resume holds ADMIN_TOKEN and must not be able to undo a stop.
+    // A deleted organization must not be told it is short of credits: that
+    // implies paying would fix it. One query, two distinct answers.
+    const gateReason = await creditGateBlockReason(sbx.orgId);
+    if (gateReason === 'org_deleted') {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    if (gateReason === 'org_suspended') return suspendedResponse(c, sbx.orgId);
+    if (gateReason === 'insufficient_credits') {
+      return err(c, 402, 'insufficient_credits', 'insufficient credits — add credits to resize sandboxes');
     }
     const newCpu  = body.cpu     ?? sbx.cpu;
     const newRam  = body.ram_mb  ?? sbx.ramMb;
@@ -2658,7 +2980,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // stopped (seventh spawn path; audit found it ungated — a broke org could
     // restart what the reaper stopped). Same shape as /start/resume: gate on
     // the SANDBOX's org, no caller-role exemption.
-    if (await creditGateBlocked(sbx.orgId)) {
+    // A deleted organization must not be told it is short of credits: that
+    // implies paying would fix it. One query, two distinct answers.
+    const gateReason = await creditGateBlockReason(sbx.orgId);
+    if (gateReason === 'org_deleted') {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    if (gateReason === 'org_suspended') return suspendedResponse(c, sbx.orgId);
+    if (gateReason === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to restore sandboxes', code: 'insufficient_credits' }, 402);
     }
 
@@ -2742,7 +3071,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // Prepaid-credit gate — a clone is a brand-new billed VM.
-    if (auth.role !== 'admin' && await creditGateBlocked(auth.orgId)) {
+    // A deleted organization must not be told it is short of credits: that
+    // implies paying would fix it. One query, two distinct answers.
+    const gateReason = auth.role !== 'admin' && await creditGateBlockReason(auth.orgId);
+    if (gateReason === 'org_deleted') {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    if (gateReason === 'org_suspended') return suspendedResponse(c, auth.orgId);
+    if (gateReason === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to clone sandboxes', code: 'insufficient_credits' }, 402);
     }
     // Same spawn budget as POST / — a clone mints a new billed VM.
@@ -2791,6 +3127,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                  kernelPath: tpl2?.kernelPath, rootfsPath: tpl2?.rootfsPath },
     });
     await audit(auth, 'sandbox.clone', newId, c);
+    // Clone and fork used to write NO billing anchor: no sandbox.create row and
+    // no watermark, so the sampler fell back to created_at for them and the
+    // "emitCreate always writes a row" comment in billing.ts was false for two
+    // production paths.
+    fireForget('emitCreate', emitCreate(sbx.orgId, newId, auth.userId ?? null, sbx.cpu, sbx.ramMb, sbx.diskGb));
+    // Awaited, so the anchor exists before the caller can act on the clone. The
+    // insert is not transactional here (writeWithVsockCid retries it), so a
+    // failure is logged rather than fatal — the reconciler adopts the orphan.
+    await ensureWatermark(newId).catch((e: any) => console.warn(`[billing] clone watermark ${newId}: ${e?.message ?? e}`));
     return c.json({ id: newId, cloned_from: id, snapshot_id: snapId, state: 'resuming' }, 201);
   })
 
@@ -2805,7 +3150,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     // Prepaid-credit gate — a fork spawns a second billed VM from the snapshot.
-    if (auth.role !== 'admin' && await creditGateBlocked(auth.orgId)) {
+    // A deleted organization must not be told it is short of credits: that
+    // implies paying would fix it. One query, two distinct answers.
+    const gateReason = auth.role !== 'admin' && await creditGateBlockReason(auth.orgId);
+    if (gateReason === 'org_deleted') {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    if (gateReason === 'org_suspended') return suspendedResponse(c, auth.orgId);
+    if (gateReason === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to fork sandboxes', code: 'insufficient_credits' }, 402);
     }
     // Same spawn budget as POST /, and checked BEFORE the snapshot enqueue:
@@ -2874,6 +3226,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                  kernelPath: tpl3?.kernelPath, rootfsPath: tpl3?.rootfsPath },
     });
     await audit(auth, 'sandbox.fork', newId, c);
+    fireForget('emitCreate', emitCreate(sbx.orgId, newId, auth.userId ?? null, sbx.cpu, sbx.ramMb, sbx.diskGb));
+    await ensureWatermark(newId).catch((e: any) => console.warn(`[billing] fork watermark ${newId}: ${e?.message ?? e}`));
     return c.json({ id: newId, forked_from: id, snapshot_id: snapId, state: 'resuming',
                     snapshot_size_bytes: snapResult.sizeBytes ?? 0, snapshot_took_ms: snapResult.tookMs ?? 0 }, 201);
   })
@@ -2984,7 +3338,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // let any inbound preview-URL request restart what the negative-balance
     // reaper stopped (verified: apps/edge/src/server.ts wakeIfNeeded → this
     // route). The 402 leaves the box stopped; the edge logs and gives up.
-    if (await creditGateBlocked(sbx.orgId)) {
+    // A deleted organization must not be told it is short of credits: that
+    // implies paying would fix it. One query, two distinct answers.
+    const gateReason = await creditGateBlockReason(sbx.orgId);
+    if (gateReason === 'org_deleted') {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    if (gateReason === 'org_suspended') return suspendedResponse(c, sbx.orgId);
+    if (gateReason === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to resume sandboxes', code: 'insufficient_credits' }, 402);
     }
     // Atomic claim — serialize concurrent resumes (same race as /start: each
@@ -3026,8 +3387,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         hostId: targetHostId, sandboxId: id, op: 'sandbox.unarchive',
         payload: { sandboxId: id, s3Key: sbx.archiveS3Key ?? undefined },
       });
-      const cmd = await waitForCommand(unCmd, 60_000);
+      const cmd = await waitForCommand(unCmd, UNARCHIVE_INLINE_WAIT_MS);
       if (cmd?.status === 'failed') return c.json({ error: 'unarchive failed' }, 500);
+      if (cmd?.status !== 'done') return stillUnarchiving(c, id, targetHostId, unCmd);
     } else {
       // stopped — if source host can't take the start (lost or out of
       // capacity), kick off async migrate+start on an alternate host and
@@ -3105,7 +3467,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             try {
               await migrateSandbox(id, { targetHostId: sched.hostId, keepStopped: true });
               await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, id));
-              await enqueueHostCommand({ hostId: sched.hostId, sandboxId: id, op: 'sandbox.start', payload: { sandboxId: id } });
+              await enqueueHostCommand({ hostId: sched.hostId, sandboxId: id, op: 'sandbox.start', payload: { sandboxId: id, ...egressPayload(id, sbx) } });
             } catch (e: any) {
               console.warn(`[resume] async migrate+start ${id}: ${e?.message ?? e}`);
               await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id)).catch(() => {});
@@ -3133,7 +3495,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     } : null;
     await enqueueHostCommand({
       hostId: fresh!.hostId!, sandboxId: id, op: 'sandbox.start',
-      payload: { sandboxId: id, ...(snapRefs ? { snapRefs } : {}) },
+      payload: { sandboxId: id, ...(snapRefs ? { snapRefs } : {}), ...egressPayload(id, fresh!) },
     });
     await audit(auth, 'sandbox.resume', id, c);
     const finalState = await maybeWait(c, id, 'starting');
@@ -3174,25 +3536,55 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       cidrs: egressCidrList,
     }).parse(await c.req.json());
     const cidrs = Array.from(new Set(body.cidrs)); // dedupe canonicalized entries
-    const { sbx } = await loadSbx(c);
-    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
-    if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
-
-    const cmdId = await enqueueHostCommand({
-      hostId: sbx.hostId!, sandboxId: id,
-      op: 'sandbox.egress_policy',
-      payload: { sandboxId: id, mode: body.mode, cidrs },
-    });
-    // Wait briefly for host-agent to apply — nftables ops are fast (<50 ms).
-    const cmd = await waitForCommand(cmdId, 5_000, 25);
-    if (!cmd) return c.json({ error: 'apply timed out' }, 504);
-    if (cmd.status === 'failed') return c.json({ error: 'apply failed', detail: cmd.errorMessage }, 500);
-    // Persist on the sandbox row so callers can read it back.
-    const meta = (sbx.metadata ?? {}) as any;
-    meta.egress = { mode: body.mode, cidrs, applied_at: new Date().toISOString() };
-    await db.update(sandboxes).set({ metadata: meta }).where(eq(sandboxes.id, id));
+    // Translated into the same canonical policy the /network surface uses, so
+    // there is ONE enforcement path, one persisted shape and one replay — not a
+    // second legacy pipeline quietly diverging from the first.
+    const res = await applyNetworkPolicy(c, id, policyFromLegacy(body.mode, cidrs));
+    if (!res.ok) return res.response;
     await audit(auth, 'sandbox.egress_policy', id, c);
     return c.json({ ok: true, mode: body.mode, cidrs });
+  })
+
+  // GET /:id/network — read back the policy in force, in E2B's vocabulary.
+  .get('/:id/network', async (c) => {
+    const id = c.req.param('id');
+    const { sbx } = await loadSbx(c);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    const p = storedPolicy(sbx);
+    // No policy was ever set: egress is open, which is the documented default.
+    if (!p) return c.json({ allow_internet_access: true, allow_out: [], deny_out: [], rules: {}, proxy: false });
+    return c.json(toPublicView(p, (sbx.metadata as any)?.network?.applied_at));
+  })
+
+  // POST /:id/network — E2B's updateNetwork. REPLACE semantics, not merge: the
+  // body is the complete new policy, and `{}` clears every rule. Merging would
+  // make "lock this down" depend on what was there before, which is the wrong
+  // default for a security control.
+  //
+  //   { "allow_internet_access": false }
+  //   { "deny_out": ["0.0.0.0/0"], "allow_out": ["api.example.com"] }
+  //   { "deny_out": ["8.8.8.8"] }
+  //   { "rules": { "api.example.com": [{ "transform": { "headers": {"X-H":"v"} } }] } }
+  .post('/:id/network', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const raw = await c.req.json().catch(() => ({}));
+    // Accept both the wrapped form ({network:{...}}, matching create) and the
+    // bare form the SDKs send ({allowOut, denyOut, rules}).
+    const wrapped = raw && typeof raw === 'object'
+      && ('network' in raw || 'allow_internet_access' in raw || 'allowInternetAccess' in raw);
+    let policy: NetworkPolicy | null;
+    try {
+      // An empty body is a valid instruction ("clear everything"), so it
+      // normalizes to the open policy rather than being treated as "no change".
+      policy = normalizeNetwork(wrapped ? raw : { network: raw ?? {} }) ?? policyFromLegacy('allow', []);
+    } catch (e: any) {
+      return c.json({ error: String(e?.message ?? e), code: 'network_policy_invalid' }, 400);
+    }
+    const res = await applyNetworkPolicy(c, id, policy);
+    if (!res.ok) return res.response;
+    await audit(auth, 'sandbox.network', id, c);
+    return c.json({ ok: true, ...toPublicView(policy, new Date().toISOString()), ...(res.warning ? { warning: res.warning } : {}) });
   })
 
   .post('/:id/expose', async (c) => {
@@ -3277,6 +3669,42 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
 
+    // A `sandbox:<id>` key may delete its CHILDREN but never the sandbox it is
+    // scoped to — which is the machine the agent holding that key is running
+    // on. Self-deletion is not a capability anyone wants delegated: the agent
+    // kills its own host mid-command, and whatever was uncommitted goes with
+    // it. (This is not hypothetical. A cleanup loop that scraped ids out of
+    // `children -o json` picked up the parentId field, called DELETE on the
+    // scope root, and was authorized — the sandbox had to be recovered from an
+    // S3 backup.) Unscoped credentials — a session, a full-access key — are
+    // unaffected: deleting your own box deliberately is still allowed.
+    const scopeRoots = scopedSandboxIds(auth.scopes);
+    if (scopeRoots.includes(id)) {
+      return c.json({
+        error: 'this API key is scoped to this sandbox and cannot delete it',
+        code: 'cannot_delete_scope_root',
+        detail: 'a sandbox-scoped key may delete its children, never the sandbox it is scoped to',
+      }, 403);
+    }
+
+    // A parent never disappears out from under its children: silently orphaning
+    // them leaves billable compute running that nothing points at any more. So
+    // this refuses, and names the children so the caller can act on the answer
+    // (delete them, then retry — two calls, and the CLI does it in one command).
+    // Deliberately NOT a ?cascade=true flag: recursive destruction of live
+    // compute deserves its own change with its own tests, not a query
+    // parameter bolted onto the billing-critical delete path.
+    const children = await db.select({ id: sandboxes.id }).from(sandboxes)
+      .where(and(eq(sandboxes.parentId, id), sqlExpr`deleted_at IS NULL`));
+    if (children.length) {
+      return c.json({
+        error: 'sandbox has children',
+        code: 'sandbox_has_children',
+        detail: `${children.length} live child sandbox(es) must be deleted first`,
+        children: children.map((r) => r.id),
+      }, 409);
+    }
+
     await enqueueHostCommand({
       hostId: sbx.hostId!,
       sandboxId: id,
@@ -3290,9 +3718,63 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // as a startable, billable row. deleted_at IS NULL guards every reconciler
     // query, so this makes the delete final; capacity still releases via the
     // completion or the 10s deleted_at-aware capacity recompute.
-    await db.update(sandboxes).set({ state: 'stopping', deletedAt: new Date() }).where(eq(sandboxes.id, id));
+    // Capture the PRE-transition facts in the SAME statement that moves the row.
+    // This ordering is load-bearing: the flush used to run AFTER this UPDATE and
+    // re-read state itself, so it always saw 'stopping' (a compute state) and
+    // billed to now() — charging a box that had been stopped for weeks at full
+    // running rates. The CTE snapshots state/stopped_at as they were, and the
+    // flush is told those facts rather than re-deriving them.
+    const [prev] = await db.execute(sqlExpr`
+      WITH prev AS (
+        SELECT state, stopped_at FROM ${sandboxes} WHERE id = ${id}
+      )
+      UPDATE ${sandboxes}
+         SET state = 'stopping', deleted_at = now()
+       WHERE id = ${id}
+      RETURNING (SELECT state      FROM prev) AS prev_state,
+                (SELECT stopped_at FROM prev) AS prev_stopped_at
+    `) as any[];
     await audit(auth, 'sandbox.delete', id, c);
-    fireForget('emitDelete', emitDelete(sbx.orgId, id, sbx.cpu, sbx.ramMb));
+    // Terminal flush: bills the outstanding interval and stamps the watermark
+    // finalized, so no later sampler cycle can bill this sandbox again. A box that
+    // was already stopped bills up to its stopped_at, never to now().
+    const wasCompute = isComputeState(prev?.prev_state ?? sbx.state);
+    const endAt = wasCompute
+      ? new Date()
+      : (prev?.prev_stopped_at ? new Date(prev.prev_stopped_at) : (sbx.stoppedAt ? new Date(sbx.stoppedAt) : null));
+    // AWAITED, and its outcome is read. Fire-and-forget threw the result away,
+    // which is how a metered-but-never-charged interval went unnoticed: the
+    // debit now commits inside the same transaction as the claim, so "billed"
+    // and "charged" cannot diverge. A failure leaves the watermark OPEN (the
+    // transaction rolls back whole) and the reconciler's close-out sweep bills
+    // the residual on a later cycle — so it is logged, not swallowed, and the
+    // delete itself still succeeds.
+    try {
+      // Pool VMs are the platform's own pre-warmed sandboxes, owned by the builder
+      // org. The sampler and the reconciler's close-out both skip them, so the
+      // delete flush has to as well or deleting one books up to MAX_SAMPLE_SECS
+      // against our own internal org. Nobody real is billed either way; this just
+      // keeps the internal ledger free of noise. The watermark is still CLOSED, so
+      // no later cycle can pick the sandbox up.
+      const isPoolVm = String((sbx.metadata as any)?.pool ?? '') === 'true'
+        || sbx.orgId === BUILDER_ORG_ID;
+      const flush = await finalizeInterval({
+        spec: { sandboxId: id, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
+                cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
+        // A non-running box with no stopped_at has no honest interval end; bill
+        // nothing rather than inventing now() (that was the original over-bill).
+        // A pool VM gets the same treatment: close the meter, bill nothing.
+        endAt: isPoolVm ? new Date(0) : (endAt ?? new Date(0)),
+        computeUntil: isPoolVm ? false : wasCompute,
+        terminal: true,
+      });
+      if (flush.billed) {
+        console.log(`[billing] delete flush ${id} compute=${flush.computeSecs}s storage=${flush.storageSecs}s ` +
+                    `micros=${Math.round(flush.micros)} debited=${flush.debitedMicros}`);
+      }
+    } catch (e: any) {
+      console.error(`[billing] delete flush FAILED for ${id} — residual left open for the reconciler: ${e?.message ?? e}`);
+    }
     import('../webhookEmitter').then(({ fireWebhook }) => fireWebhook(sbx.orgId, 'sandbox.deleted', {
       sandbox_id: id, host_id: sbx.hostId,
     })).catch(() => {});

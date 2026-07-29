@@ -10,7 +10,7 @@
 import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
-import { makeOrg, makeCreditAccount, makeTemplate, makeHost, makeSandbox } from './test/factories';
+import { makeOrg, makeCreditAccount, makeTemplate, makeHost, makeSandbox, cleanupOrg } from './test/factories';
 import { reapNegativeBalances, type ReapFlags } from './reconciler';
 
 const EPOCH = new Date(0);
@@ -45,7 +45,7 @@ afterAll(async () => {
   await pg`DELETE FROM templates WHERE id = ${TPL}`;
   await pg`DELETE FROM hosts WHERE id = ${HOST}`;
   await pg`DELETE FROM audit_events WHERE org_id = ${ORG}`;
-  await pg`DELETE FROM bauth_organization WHERE id = ${ORG}`; // cascades account + ledger
+  await cleanupOrg(pg, ORG);
   await pg.end();
 });
 

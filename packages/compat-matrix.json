@@ -7,15 +7,17 @@
         "sandbox.create", "sandbox.list", "sandbox.getInfo", "sandbox.connect", "sandbox.kill",
         "sandbox.pause", "sandbox.resume", "sandbox.setTimeout", "commands.run.foreground",
         "files.read", "files.write", "files.list", "files.stat", "files.exists",
-        "files.makeDir", "files.remove", "files.rename"
+        "files.makeDir", "files.remove", "files.rename",
+        "sandbox.allowInternetAccess", "sandbox.network", "network.update"
       ],
       "partial": [
         { "operation": "sandbox.setTimeout", "reason": "mapped to Platinum idle-stop minutes" },
-        { "operation": "commands.run.foreground", "reason": "output is delivered after completion rather than incrementally" }
+        { "operation": "commands.run.foreground", "reason": "output is delivered after completion rather than incrementally" },
+        { "operation": "sandbox.network", "reason": "transform.headers are injected on HTTP/1.1; a request whose Host disagrees with the TLS SNI is refused rather than followed" }
       ],
       "unsupported": [
         "commands.background", "commands.connect", "commands.sendStdin", "pty", "files.watchDir",
-        "templates", "snapshots", "volumes", "network.update"
+        "templates", "snapshots", "volumes"
       ]
     },
     "daytona": {

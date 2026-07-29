@@ -107,7 +107,9 @@ HSEC=$(echo "$M" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("t
 HTOK_TO_DEL+=("$HID")
 
 EXP=$(echo "$M" | python3 -c 'import sys,json,datetime; iso=json.load(sys.stdin)["expires_at"].rstrip("Z").split(".")[0]; print(int((datetime.datetime.fromisoformat(iso) - datetime.datetime.utcnow()).total_seconds()))')
-[ "$EXP" -ge 3540 ] && [ "$EXP" -le 3620 ] && ok "A1 default TTL ~1h ($EXP s)" || nope "A1 ttl" "expected ~3600, got $EXP"
+# Default is 24h (TOKEN_TTL_MS in cluster.ts) — raised from 1h after Elastic
+# Metal provisioning outlived the old token before the box was SSH-reachable.
+[ "$EXP" -ge 86340 ] && [ "$EXP" -le 86420 ] && ok "A1 default TTL ~24h ($EXP s)" || nope "A1 ttl" "expected ~86400, got $EXP"
 
 M2=$(mint_token "e2e-A2-$RUN" 120)
 HID2=$(echo "$M2" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("id",""))')
@@ -118,8 +120,13 @@ HTOK_TO_DEL+=("$HID2")
 
 TS=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "$H" -H "$J" "$API/v1/admin/hosts/bootstrap-tokens" -d '{"label":"x","ttl_seconds":10}')
 [ "$TS" = "400" ] && ok "A3 ttl_seconds<60 → 400" || nope "A3 ttl-min" "got $TS"
+# Ceiling is 7d (TOKEN_MAX_TTL_MS = 604800s); 999999s is over it.
 TS=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "$H" -H "$J" "$API/v1/admin/hosts/bootstrap-tokens" -d '{"label":"x","ttl_seconds":999999}')
-[ "$TS" = "400" ] && ok "A3 ttl_seconds>86400 → 400" || nope "A3 ttl-max" "got $TS"
+[ "$TS" = "400" ] && ok "A3 ttl_seconds>7d → 400" || nope "A3 ttl-max" "got $TS"
+MCEIL=$(mint_token "e2e-A3-ceiling-$RUN" 604800)
+CID=$(echo "$MCEIL" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("id",""))')
+[ -n "$CID" ] && ok "A3 ttl_seconds=7d (the ceiling) accepted" || nope "A3 ttl-ceiling" "$MCEIL"
+[ -n "$CID" ] && HTOK_TO_DEL+=("$CID")
 
 IC=$(echo "$M" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("install_command",""))')
 echo "$IC" | grep -q "/install.sh" && echo "$IC" | grep -q "$HSEC" && ok "A4 install_command embeds token + URL" || nope "A4 install_command" "$IC"
@@ -186,18 +193,45 @@ STILL=$(psql_q "SELECT count(*)::int FROM hosts" )
 [ "$STILL" -ge 2 ] && ok "A15 hosts table still exists ($STILL rows)" || nope "A15 sqli-dropped" "$STILL"
 
 # ════════════════════════════════════════════════════════════════════
-hr "B. /install.sh — content sanity"
+hr "B. /install.sh — auth gate + content sanity"
 # ════════════════════════════════════════════════════════════════════
-SH=$(curl -sS "$API/install.sh")
+# The script embeds fleet S3 creds + the shared vsock token, so it is gated on a
+# bootstrap token like the bundle is. HSEC was consumed by the A7 register, so
+# mint a fresh one for this section.
+MB=$(mint_token "e2e-B-$RUN" 300)
+BSEC=$(echo "$MB" | python3 -c 'import sys,json;print(json.load(sys.stdin)["token_returned_once"])')
+HTOK_TO_DEL+=("$(echo "$MB" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')")
+BAUTH="Authorization: Bearer $BSEC"
+SH=$(curl -sS -H "$BAUTH" "$API/install.sh")
 echo "$SH" | head -1 | grep -q '^#!/usr/bin/env bash' && ok "B1 shebang" || nope "B1 shebang" ""
 echo "$SH" | grep -q 'set -euo pipefail' && ok "B2 strict mode" || nope "B2 strict" "missing"
 echo "$SH" | grep -q '\[ -e /dev/kvm \]' && ok "B3 /dev/kvm check" || nope "B3 kvm" "missing"
 echo "$SH" | grep -q 'bootstrap token required' && ok "B4 token arg required" || nope "B4 arg" "missing"
 echo "$SH" | grep -q 'systemctl enable --now platinum-host-agent' && ok "B5 starts systemd" || nope "B5 systemd" "missing"
-CT=$(curl -sI "$API/install.sh" | grep -i 'content-type' | tr -d '\r')
+CT=$(curl -sI -H "$BAUTH" "$API/install.sh" | grep -i 'content-type' | tr -d '\r')
 echo "$CT" | grep -qi 'shellscript\|x-sh\|text/plain' && ok "B6 content-type ok" || nope "B6 ct" "$CT"
+
+# B7 — the gate. An unauthenticated GET used to return 200 with the fleet S3
+# access/secret pair and the shared vsock token in the body.
 PCODE=$(curl -s -o /dev/null -w "%{http_code}" "$API/install.sh")
-[ "$PCODE" = "200" ] && ok "B7 install.sh public (no auth)" || nope "B7 public" "$PCODE"
+[ "$PCODE" = "403" ] && ok "B7 install.sh refuses unauthenticated (403)" || nope "B7 UNAUTH LEAK" "$PCODE"
+for BAD in "hunter2" "htok_deadbeefdeadbeefdeadbeefdeadbeef"; do
+  BC=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $BAD" "$API/install.sh")
+  [ "$BC" = "403" ] && ok "B7 bogus token → 403 (${BAD:0:10}…)" || nope "B7 bogus token" "$BC"
+done
+GC=$(curl -s -o /dev/null -w "%{http_code}" -H "$BAUTH" "$API/install.sh")
+[ "$GC" = "200" ] && ok "B7 valid bootstrap token → 200" || nope "B7 valid token" "$GC"
+# No secret may appear in a denial body.
+DENY=$(curl -s "$API/install.sh")
+echo "$DENY" | grep -qE 'PT_S3|PT_VSOCK_RPC_TOKEN|MIG_KEY' && nope "B7 denial body leaks secrets" "$DENY" || ok "B7 denial body carries no secrets"
+# Downloading must NOT consume the token — the operator fetches the script AND
+# the bundle before the host ever registers.
+RC2=$(curl -s -o /dev/null -w "%{http_code}" -H "$BAUTH" "$API/install.sh")
+[ "$RC2" = "200" ] && ok "B7 token not consumed by download (re-fetch 200)" || nope "B7 token consumed" "$RC2"
+BUN=$(curl -s -o /dev/null -w "%{http_code}" -H "$BAUTH" "$API/install/source.tar.gz")
+[ "$BUN" = "200" ] || [ "$BUN" = "503" ] && ok "B7 same token still opens the bundle ($BUN)" || nope "B7 bundle" "$BUN"
+UBUN=$(curl -s -o /dev/null -w "%{http_code}" "$API/install/source.tar.gz")
+[ "$UBUN" = "403" ] && ok "B7 bundle refuses unauthenticated (403)" || nope "B7 bundle unauth" "$UBUN"
 
 # B8 — install.sh is idempotent-shaped: doesn't re-clone if /opt/platinum exists
 echo "$SH" | grep -q 'INSTALL_DIR.*exists.*re-bootstrap' && ok "B8 idempotent re-bootstrap branch" || nope "B8 idempotent" "missing"

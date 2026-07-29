@@ -598,7 +598,13 @@ const server = Bun.serve<WSData>({
   idleTimeout: Math.max(30, Math.ceil(AUTO_RESUME_MS / 1000) + 5),
   async fetch(req, srv) {
     const start = performance.now();
-    const url = new URL(req.url);
+    // Bun normally gives fetch() an absolute request URL, but direct loopback
+    // probes can arrive as only "/" (observed on fresh hosts). The one-argument
+    // URL constructor throws on that form, turning a healthy edge process into
+    // an HTTP 500 and making the deploy health gate reject every rollout.
+    // A fixed base is safe because only pathname/searchParams are used below;
+    // absolute URLs keep their own origin.
+    const url = new URL(req.url, 'http://localhost');
     const host = req.headers.get('host') ?? '';
     const parsed = parseHost(host);
     if (!parsed) return notFound('host-format');

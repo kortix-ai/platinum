@@ -61,6 +61,76 @@ export function isTerminalBuildFailure(errorMessage?: string | null, buildLogs?:
     /operation not permitted|unsupported architecture|unsupported .* arch/.test(s) ||
     // Disk full: the SAME host will fail the rerun immediately — this needs operator
     // GC or a different host, not a blind retry against the same full disk.
-    /no space left on device|enospc/.test(s)
+    /no space left on device|enospc/.test(s) ||
+    // The SOURCE REPO doesn't exist / won't authenticate. Measured on prod
+    // 2026-07-25: every one of the 10 git-clone build failures in 14 days was
+    // `remote: Repository not found.` from the warm-repo bake step cloning the
+    // caller's own git endpoint. A missing repo is missing on attempt 3 too, so
+    // the denylist default (retry) burned ~20 extra builds — 6-9 minutes of
+    // build capacity each — and delayed the real signal by two more attempts.
+    // Deliberately anchored on git's own wording so a NETWORK blip against the
+    // same endpoint ("Could not resolve host", "Connection timed out", 503)
+    // still retries: those are transient, a 404 is not.
+    /repository not found|could not read username|authentication failed|access denied|permission denied \(publickey\)|invalid username or password/.test(s)
   );
+}
+
+/**
+ * Is this failed command a BENIGN RACE rather than something an operator should
+ * be paged about?
+ *
+ * A backup is scheduled only for a sandbox that is `running` and not deleted
+ * (reconciler.ts §backup: `WHERE state='running' AND deleted_at IS NULL`), but
+ * the host executes it moments later — and the box may have been stopped or
+ * deleted in between. The host then correctly answers "not running on this
+ * host". Nothing is broken: the backup simply has nothing to copy, and the next
+ * cycle skips the row entirely because it is no longer running.
+ *
+ * Measured on prod over 7 days: 26 such failures, and of the sandboxes involved
+ * 20 were `deleted` and 5 `stopped` by the time the command ran. So 25 of 26
+ * were this race — each one raising a Better Stack error. That is the same
+ * disease as the always-on "stuck" badge: an alert that fires on healthy
+ * behaviour trains people to ignore the channel.
+ *
+ * Deliberately NARROW. It matches the backup/stop-shaped "not running" answer
+ * only. A failed exec, a failed archive, or a build failure stays an error —
+ * those mean a user's request did not happen. This one means a scheduled
+ * background copy found its subject already gone, which is the expected end of
+ * a sandbox's life.
+ */
+export function isBenignCommandFailure(op?: string | null, errorMessage?: string | null): boolean {
+  if (!op || !errorMessage) return false;
+  const msg = errorMessage.toLowerCase();
+  // Only the background-copy ops: a user never waits on these.
+  if (op !== 'sandbox.backup') return false;
+  return /not running on this host|no api\.sock|sandbox .* not running/.test(msg);
+}
+
+// What a template's build_logs column must contain after a build COMPLETES.
+//
+// `templates` has no error_message column, so build_logs is the ONLY channel the
+// dashboard, the API and the customer have for "why did this fail". The previous
+// inline expression was `result.buildLogs ?? errorMessage`, and `??` treats an
+// EMPTY STRING as present — so a failure that produced no output persisted a
+// BLANK reason and surfaced as a bare "Build failed". That is the opaque failure
+// Kortix hit 129 times in 14 days; on our side 5 failed templates in the same
+// window have a zero-length build_logs.
+//
+// Rules:
+//   - success            → the log as produced (null when there is none)
+//   - failure + log      → log, then the error appended (the tail says WHERE, the
+//                          message says WHAT — both are useful, neither is enough)
+//   - failure, no log    → the error alone
+//   - failure, nothing   → a sentence that still tells an operator where to look
+// A failed template can therefore never again reach a customer with no reason.
+export function buildLogsForCompletion(
+  isDone: boolean,
+  rawBuildLogs?: unknown,
+  errorMessage?: string | null,
+): string | null {
+  const raw = typeof rawBuildLogs === 'string' ? rawBuildLogs : '';
+  if (isDone) return raw || null;
+  const reason = (errorMessage ?? '').trim()
+    || 'build failed with no error message and no output — check the host agent journal for this command id';
+  return raw.trim() ? `${raw.replace(/\s+$/, '')}\n\n[build failed] ${reason}` : `[build failed] ${reason}`;
 }

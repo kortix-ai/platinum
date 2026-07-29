@@ -17,6 +17,7 @@ import { db } from './db/client';
 import { sandboxes, hosts, hostCommands, volumes } from './db/schema';
 import { eq, sql, and, isNull } from 'drizzle-orm';
 import { enqueueHostCommand } from './hostCommandPolicy';
+import { storedPolicy, toHostPayload } from './api/network';
 import { publicRegionForDatacenter } from './regions';
 
 export type MigrateOpts = { targetHostId: string; keepStopped?: boolean };
@@ -325,22 +326,20 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // permanently-stuck 'migrating' row.
   if (startedRunning && !opts.keepStopped) {
     await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, sandboxId));
+    // FMEA G5 (security): the target VM gets a FRESH TAP, which defaults to
+    // ALLOW-all egress. A sandbox with a locked-down policy must NOT silently
+    // regain open egress across a host move.
+    //
+    // Carried IN the start command rather than sent after it: the host applies
+    // the policy to the TAP before cloud-hypervisor runs, so the migrated guest
+    // never has a moment of unfiltered egress. The previous follow-up command
+    // left exactly that window open, and swallowed its own failures.
+    const netPolicy = storedPolicy(sbx);
     await enqueueHostCommand({
       hostId: tgt.id, sandboxId, op: 'sandbox.start',
-      payload: { sandboxId },
+      payload: { sandboxId, ...(netPolicy ? { egress: toHostPayload(sandboxId, netPolicy) } : {}) },
     });
     if (!await waitState(sandboxId, 'running', 30000)) throw new Error('start on target did not complete');
-    // FMEA G5 (security): the target VM gets a FRESH TAP, which defaults to
-    // ALLOW-all egress. A sandbox with a locked-down egress policy must NOT
-    // silently regain open egress across a host move — replay metadata.egress
-    // onto the new host (nftables apply is ~50ms; the host-agent owns the rule).
-    const eg = (sbx.metadata as any)?.egress;
-    if (eg && eg.mode) {
-      await enqueueHostCommand({
-        hostId: tgt.id, sandboxId, op: 'sandbox.egress_policy',
-        payload: { sandboxId, mode: eg.mode, cidrs: eg.cidrs ?? [] },
-      }).catch(() => {});
-    }
   } else if (!startedRunning) {
     await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, sandboxId));
   }

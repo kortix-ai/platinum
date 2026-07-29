@@ -1,22 +1,61 @@
 // Prepaid credit engine. The org's balance is held in micro-dollars (µ$), the
 // SAME unit billing.ts emits, so usage debits need no conversion.
 //
-// Correctness invariants:
-//   - Every balance change is one ATOMIC transaction: append a signed ledger
-//     row + move the balance, never one without the other.
-//   - Grants are IDEMPOTENT on stripe_event_id (UNIQUE). A redelivered Stripe
-//     webhook re-runs addCredits with the same event id; the ledger INSERT
-//     conflicts and the balance is left untouched. This is the single guard
-//     that stops double-grants — Stripe WILL redeliver.
-//   - SELECT … FOR UPDATE serializes concurrent changes to the same org's row.
+// ONE primitive writes money: applyCreditAdjustment. Everything else in this
+// file is a thin, typed wrapper over it. That is deliberate — the previous shape
+// had two entry points with different guarantees, and both were wrong for the
+// jobs they were about to be handed:
+//
+//   - useCredits() hard-coded type='usage', so a refund clawback or an admin
+//     correction routed through it would appear in the customer's ledger as
+//     sandbox consumption.
+//   - addCredits() without a stripeEventId did a bare append+bump with NO
+//     idempotency at all, so a retried manual grant (a backfill loop, an ops
+//     re-run) silently granted twice.
+//
+// Correctness invariants, all enforced here and nowhere else:
+//   - Every balance change is ONE transaction: claim a signed ledger row, move
+//     the balance, backfill the balance snapshot. Never one without the other.
+//     A caller that is ALREADY writing the thing being paid for (the metering
+//     rows a usage debit answers for) may hand its open transaction in via
+//     `tx`, so the usage row and the money it costs commit or vanish together.
+//   - Every change carries a BUSINESS idempotency key naming what it pays for
+//     (`evt:<id>`, `refund:<id>`, `dispute:<id>:withdrawn`, `topup:<attemptId>`,
+//     `cycle:<org>:<ts>`, `legacy-trial:<org>:v1`, `admin:<ulid>`). Replay-safe
+//     by construction, which is what makes ops re-runs and Stripe redelivery safe.
+//   - The claim INSERT uses a TARGETLESS `ON CONFLICT DO NOTHING`, so it dedups
+//     against BOTH unique keys (idempotency_key and the legacy stripe_event_id).
+//     That is what lets new code share a dedup domain with rows written by the
+//     old addCredits — including the synthetic `trial:<orgId>` keys already in
+//     production.
+//   - amount_micros is SIGNED. Positive credits, negative debits. Zero is refused.
 
 import { db } from './db/client';
-import { creditAccounts, creditLedger } from './db/schema';
+import { creditAccounts } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { cfgNumber, K } from './config';
 
-export type LedgerType = 'purchase' | 'usage' | 'grant' | 'refund' | 'topup';
+// 'dispute' and 'admin_adjustment' are new. Both are debits in practice but the
+// type is what the customer's ledger and any accounting export will show, so it
+// must never be collapsed into 'usage'.
+export type LedgerType =
+  | 'purchase' | 'usage' | 'grant' | 'refund' | 'dispute' | 'topup' | 'admin_adjustment' | 'promotion';
+
+// The ONLY ledger types on which real Stripe cash moves. cash_delta_cents is
+// accepted solely for these; a stray value on a bonus/promo/trial/grant/admin row
+// is ignored, so bonus credit can never be counted as real money toward a
+// spend-based tier (the anti-gaming invariant the tier engine depends on).
+const CASH_LEDGER_TYPES = new Set<LedgerType>(['purchase', 'topup', 'refund', 'dispute']);
+
+export type ActorType = 'system' | 'admin' | 'stripe' | 'user';
+
+/**
+ * An open drizzle transaction (or `db` itself). Structural — `execute` only —
+ * because PostgresJsDatabase and PgTransaction share no nominal base, the same
+ * shape billingGate.ts already uses for its Executor.
+ */
+export type CreditExecutor = { execute: (q: any) => Promise<any> };
 
 export interface CreditAccount {
   orgId: string;
@@ -24,93 +63,249 @@ export interface CreditAccount {
   autoTopupEnabled: boolean;
   autoTopupThresholdMicros: number | null;
   autoTopupAmountMicros: number | null;
+  autoTopupPaymentMethodId: string | null;
+  autoTopupSuspendedAt: Date | null;
+  autoTopupSuspendedReason: string | null;
+  negativeSince: Date | null;
 }
+
+const EMPTY_ACCOUNT = (orgId: string): CreditAccount => ({
+  orgId,
+  balanceMicros: 0,
+  autoTopupEnabled: false,
+  autoTopupThresholdMicros: null,
+  autoTopupAmountMicros: null,
+  autoTopupPaymentMethodId: null,
+  autoTopupSuspendedAt: null,
+  autoTopupSuspendedReason: null,
+  negativeSince: null,
+});
 
 // Read an org's account, defaulting a missing row to a zero balance.
 export async function getAccount(orgId: string): Promise<CreditAccount> {
   const [row] = await db.select().from(creditAccounts).where(sql`${creditAccounts.orgId} = ${orgId}`).limit(1);
-  if (!row) {
-    return { orgId, balanceMicros: 0, autoTopupEnabled: false, autoTopupThresholdMicros: null, autoTopupAmountMicros: null };
-  }
+  if (!row) return EMPTY_ACCOUNT(orgId);
+  const n = (v: unknown) => (v == null ? null : Number(v));
   return {
     orgId,
     balanceMicros: Number(row.balanceMicros),
     autoTopupEnabled: row.autoTopupEnabled,
-    autoTopupThresholdMicros: row.autoTopupThresholdMicros == null ? null : Number(row.autoTopupThresholdMicros),
-    autoTopupAmountMicros: row.autoTopupAmountMicros == null ? null : Number(row.autoTopupAmountMicros),
+    autoTopupThresholdMicros: n(row.autoTopupThresholdMicros),
+    autoTopupAmountMicros: n(row.autoTopupAmountMicros),
+    autoTopupPaymentMethodId: row.autoTopupPaymentMethodId ?? null,
+    autoTopupSuspendedAt: row.autoTopupSuspendedAt ?? null,
+    autoTopupSuspendedReason: row.autoTopupSuspendedReason ?? null,
+    negativeSince: row.negativeSince ?? null,
   };
 }
+
+export interface AdjustmentArgs {
+  orgId: string;
+  /** SIGNED µ$. Positive credits the org, negative debits it. Zero is refused. */
+  amountMicros: number;
+  type: LedgerType;
+  /**
+   * REQUIRED business idempotency key. Name the THING being paid for, never a
+   * timestamp-of-convenience: the whole point is that a replay of the same
+   * real-world event collapses to one ledger row.
+   */
+  idempotencyKey: string;
+  /** Human-facing line in the customer's ledger. */
+  description?: string;
+  /** WHY. Mandatory for admin_adjustment — refused without it. */
+  reason?: string;
+  actorId?: string;
+  actorType?: ActorType;
+  /** The Stripe object this row answers for (pi_…, re_…, dp_…, cs_…). */
+  externalRef?: string;
+  /**
+   * The REAL cash (in Stripe's unit, CENTS) that moved for this row, signed the
+   * same direction as amountMicros. Deliberately NOT the credit granted: a $50
+   * pack that grants $60 of wallet credit is +5000 cash, not +6000. Set ONLY on
+   * rows where actual money moved (purchase, topup, refund, dispute); left NULL
+   * (omitted) for bonus/trial/promotion/admin/usage rows, so tier qualification
+   * counts real money paid, not bonus credit. Readers treat NULL as 0.
+   */
+  cashDeltaCents?: number;
+  /**
+   * Legacy dedup mirror. Set for Stripe-driven rows so a redelivery of an event
+   * that the OLD code path already granted still dedups against
+   * credit_ledger.stripe_event_id.
+   */
+  stripeEventId?: string;
+  metadata?: Record<string, unknown>;
+  /**
+   * OPEN transaction to apply this adjustment in. When set, the ledger row and
+   * the balance move join the caller's unit of work instead of opening their
+   * own — so a metered interval and the debit that pays for it commit together
+   * or not at all. Omit (the default) and this opens its own transaction, which
+   * is what every pre-existing caller does.
+   *
+   * The caller owns commit/rollback. Do NOT pass a transaction that may still
+   * fail for reasons unrelated to the money, unless losing the debit on that
+   * failure is the intent.
+   */
+  tx?: CreditExecutor;
+}
+
+export interface AdjustmentResult {
+  /** false == this exact key was already applied; the balance was NOT moved. */
+  applied: boolean;
+  balanceMicros: number;
+  ledgerId: string | null;
+}
+
+/**
+ * The single money-moving primitive. Atomic, idempotent, typed, attributed.
+ *
+ * Deliberately allows the balance to go NEGATIVE: a usage debit that outruns the
+ * balance, a refund clawback on spent credit, and a dispute withdrawal all
+ * legitimately end below zero. Blocking new spend is the gate's job
+ * (billingGate.ts) and stopping running work is the reaper's (reconciler.ts).
+ * Refusing the debit here would silently drop real money owed.
+ */
+export async function applyCreditAdjustment(args: AdjustmentArgs): Promise<AdjustmentResult> {
+  const {
+    orgId, amountMicros, type, idempotencyKey, description, reason,
+    actorId, actorType, externalRef, stripeEventId, metadata, cashDeltaCents,
+  } = args;
+  // Real cash is int cents, and ONLY on rows where money actually moved. The
+  // type allowlist is defense-in-depth: even if a caller passes cashDeltaCents on
+  // a promotion/grant/admin row, we drop it so bonus credit can never masquerade
+  // as real cash toward a spend-based tier.
+  let cashCents: number | null = null;
+  if (cashDeltaCents != null && Number.isFinite(cashDeltaCents)) {
+    if (CASH_LEDGER_TYPES.has(type)) cashCents = Math.round(cashDeltaCents);
+    else console.warn(`[credits] ignoring cashDeltaCents on non-cash type='${type}' key=${idempotencyKey}`);
+  }
+
+  if (!Number.isFinite(amountMicros) || Math.round(amountMicros) === 0) {
+    throw new Error(`applyCreditAdjustment: amountMicros must be a non-zero finite number (got ${amountMicros})`);
+  }
+  if (!idempotencyKey) {
+    throw new Error('applyCreditAdjustment: idempotencyKey is required');
+  }
+  // An unexplained manual balance change is unauditable. Enforced in code, not
+  // as a NOT NULL, so pre-existing rows stay valid.
+  if (type === 'admin_adjustment' && !(reason && actorId)) {
+    throw new Error('applyCreditAdjustment: admin_adjustment requires both reason and actorId');
+  }
+  const delta = Math.round(amountMicros);
+
+  const apply = async (tx: CreditExecutor): Promise<AdjustmentResult> => {
+    // Claim first. TARGETLESS ON CONFLICT so EITHER unique key (idempotency_key
+    // or the legacy stripe_event_id) blocks the insert and yields 0 rows.
+    // balance_after_micros is backfilled below once we hold the post-move balance;
+    // no reader can observe the placeholder because it never leaves this tx.
+    const claimed = await tx.execute(sql`
+      INSERT INTO credit_ledger (
+        id, org_id, amount_micros, balance_after_micros, type, description,
+        stripe_event_id, idempotency_key, actor_id, actor_type, reason, external_ref,
+        cash_delta_cents, metadata, created_at
+      )
+      VALUES (
+        ${'cl_' + ulid()}, ${orgId}, ${delta}, 0, ${type}, ${description ?? null},
+        ${stripeEventId ?? null}, ${idempotencyKey}, ${actorId ?? null},
+        ${actorType ?? 'system'}, ${reason ?? null}, ${externalRef ?? null},
+        ${cashCents}, ${JSON.stringify(metadata ?? {})}::jsonb, now()
+      )
+      ON CONFLICT DO NOTHING
+      RETURNING id
+    `) as any[];
+
+    if (claimed.length === 0) {
+      // Already applied. Report the current balance without moving it.
+      const cur = await getBalanceForUpdate(tx, orgId);
+      return { applied: false, balanceMicros: cur, ledgerId: null };
+    }
+
+    const ledgerId = claimed[0].id as string;
+    const balance = await bumpBalance(tx, orgId, delta);
+    await tx.execute(sql`UPDATE credit_ledger SET balance_after_micros = ${balance} WHERE id = ${ledgerId}`);
+    return { applied: true, balanceMicros: balance, ledgerId };
+  };
+
+  // Borrow the caller's transaction when one was handed in; otherwise own one.
+  // Same statements either way — the ONLY difference is who decides to commit.
+  return args.tx ? apply(args.tx) : db.transaction(apply);
+}
+
+// ── typed wrappers ────────────────────────────────────────────────────────
 
 export interface AddCreditsArgs {
   orgId: string;
   amountMicros: number;       // positive
-  type: LedgerType;           // 'purchase' | 'grant' | 'refund' | 'topup'
+  type: LedgerType;
   description?: string;
-  stripeEventId?: string;     // idempotency key for Stripe-driven grants
+  /** Doubles as the business idempotency key when idempotencyKey is absent. */
+  stripeEventId?: string;
+  idempotencyKey?: string;
+  reason?: string;
+  actorId?: string;
+  actorType?: ActorType;
+  externalRef?: string;
   metadata?: Record<string, unknown>;
 }
 
-// Grant credits atomically + idempotently. Returns the resulting balance and
-// whether this call actually applied (false == duplicate event, no-op).
+/**
+ * Credit an org. Kept for call-site compatibility, now strictly idempotent: a
+ * key is REQUIRED (explicitly, or via stripeEventId). The old "no key means just
+ * append" branch is gone, because that is exactly how a re-run double-granted.
+ */
 export async function addCredits(args: AddCreditsArgs): Promise<{ applied: boolean; balanceMicros: number }> {
-  const { orgId, amountMicros, type, description, stripeEventId, metadata } = args;
-  if (!(amountMicros > 0)) throw new Error(`addCredits: amountMicros must be > 0 (got ${amountMicros})`);
-
-  return db.transaction(async (tx) => {
-    // Idempotency gate: claim the ledger row first. ON CONFLICT DO NOTHING on
-    // the UNIQUE stripe_event_id means a redelivered event inserts 0 rows.
-    if (stripeEventId) {
-      const claimed = await tx.execute(sql`
-        INSERT INTO credit_ledger (id, org_id, amount_micros, balance_after_micros, type, description, stripe_event_id, metadata, created_at)
-        VALUES (${'cl_' + ulid()}, ${orgId}, ${amountMicros}, 0, ${type}, ${description ?? null}, ${stripeEventId}, ${JSON.stringify(metadata ?? {})}::jsonb, now())
-        ON CONFLICT (stripe_event_id) DO NOTHING
-        RETURNING id
-      `) as any[];
-      if (claimed.length === 0) {
-        // Duplicate event — already granted. Return the current balance.
-        const cur = await getBalanceForUpdate(tx, orgId);
-        return { applied: false, balanceMicros: cur };
-      }
-      const ledgerId = claimed[0].id;
-      const balance = await bumpBalance(tx, orgId, amountMicros);
-      // Backfill the snapshot now that we hold the post-change balance.
-      await tx.execute(sql`UPDATE credit_ledger SET balance_after_micros = ${balance} WHERE id = ${ledgerId}`);
-      return { applied: true, balanceMicros: balance };
-    }
-
-    // No idempotency key (manual grant) — straightforward append + bump.
-    const balance = await bumpBalance(tx, orgId, amountMicros);
-    await tx.execute(sql`
-      INSERT INTO credit_ledger (id, org_id, amount_micros, balance_after_micros, type, description, metadata, created_at)
-      VALUES (${'cl_' + ulid()}, ${orgId}, ${amountMicros}, ${balance}, ${type}, ${description ?? null}, ${JSON.stringify(metadata ?? {})}::jsonb, now())
-    `);
-    return { applied: true, balanceMicros: balance };
-  });
+  if (!(args.amountMicros > 0)) {
+    throw new Error(`addCredits: amountMicros must be > 0 (got ${args.amountMicros})`);
+  }
+  const key = args.idempotencyKey ?? args.stripeEventId;
+  if (!key) throw new Error('addCredits: idempotencyKey or stripeEventId is required');
+  const res = await applyCreditAdjustment({ ...args, amountMicros: args.amountMicros, idempotencyKey: key });
+  return { applied: res.applied, balanceMicros: res.balanceMicros };
 }
 
-// Debit credits for usage. Signed-negative ledger row + balance decrement, in
-// one transaction. No-op for amountMicros <= 0. The balance is ALLOWED to go
-// slightly negative within a sampling cycle — the POST /v1/sandboxes gate is
-// what blocks new spend, not this debit.
-export async function useCredits(args: { orgId: string; amountMicros: number; description?: string; metadata?: Record<string, unknown> }): Promise<number> {
-  const { orgId, amountMicros, description, metadata } = args;
-  if (!(amountMicros > 0)) return (await getAccount(orgId)).balanceMicros;
-
-  return db.transaction(async (tx) => {
-    const balance = await bumpBalance(tx, orgId, -amountMicros);
-    await tx.execute(sql`
-      INSERT INTO credit_ledger (id, org_id, amount_micros, balance_after_micros, type, description, metadata, created_at)
-      VALUES (${'cl_' + ulid()}, ${orgId}, ${-amountMicros}, ${balance}, ${'usage'}, ${description ?? null}, ${JSON.stringify(metadata ?? {})}::jsonb, now())
-    `);
-    return balance;
+/**
+ * Debit an org for metered usage. `idempotencyKey` is required so a replayed
+ * cycle (or a human replaying an un-applied debit from the warn log) collapses
+ * instead of charging twice. The balance is allowed to go negative.
+ *
+ * Pass `tx` to settle inside the transaction that writes the metering rows.
+ * That is what makes "metered" and "charged" the same event rather than two
+ * hopeful steps: there is no window in which usage is recorded, the watermark
+ * has advanced past it, and the money was never taken.
+ */
+export async function useCredits(args: {
+  orgId: string;
+  amountMicros: number;      // positive magnitude; written as a negative row
+  idempotencyKey: string;
+  description?: string;
+  metadata?: Record<string, unknown>;
+  tx?: CreditExecutor;
+}): Promise<number> {
+  // Sub-µ$ amounts round to a zero-value row, which applyCreditAdjustment
+  // refuses outright. Report the balance instead of throwing — and never open a
+  // second connection while the caller holds a transaction open.
+  if (!(Math.round(args.amountMicros) > 0)) {
+    return args.tx ? await getBalance(args.tx, args.orgId) : (await getAccount(args.orgId)).balanceMicros;
+  }
+  const res = await applyCreditAdjustment({
+    orgId: args.orgId,
+    amountMicros: -Math.round(args.amountMicros),
+    type: 'usage',
+    idempotencyKey: args.idempotencyKey,
+    description: args.description ?? 'sandbox usage',
+    actorType: 'system',
+    metadata: args.metadata,
+    tx: args.tx,
   });
+  return res.balanceMicros;
 }
 
-// Recent ledger rows for an org (newest first).
+// Recent ledger rows for an org (newest first). Surfaces type/reason/external_ref
+// so a customer can tell a usage debit from a refund clawback.
 export async function getLedger(orgId: string, limit = 50): Promise<any[]> {
   const lim = Math.min(Math.max(1, limit), 500);
   const rows = await db.execute(sql`
-    SELECT id, amount_micros, balance_after_micros, type, description, created_at
+    SELECT id, amount_micros, balance_after_micros, type, description, reason,
+           external_ref, created_at
       FROM credit_ledger
      WHERE org_id = ${orgId}
      ORDER BY created_at DESC
@@ -124,15 +319,18 @@ export async function getLedger(orgId: string, limit = 50): Promise<any[]> {
     balance_after_usd: Number(r.balance_after_micros) / 1_000_000,
     type: r.type,
     description: r.description,
+    reason: r.reason ?? null,
+    external_ref: r.external_ref ?? null,
     created_at: r.created_at,
   }));
 }
 
-// One-time trial credit for a freshly created org. Idempotent per org: the
-// grant rides the ledger's UNIQUE idempotency column with a synthetic
-// `trial:<orgId>` key, so a hook retry / double call can never grant twice.
-// Never throws — org creation must not fail because the grant hiccuped (the
-// caller logs; a missed grant is recoverable by re-calling, thanks to the key).
+// One-time trial credit for a freshly created org. Idempotent per org via the
+// synthetic `trial:<orgId>` key. That exact key string is LOAD-BEARING: rows in
+// production were written with it under stripe_event_id, and the targetless
+// ON CONFLICT above dedups against both columns, so re-calling this for an org
+// that was granted by the old code path is still a no-op.
+// Never throws — org creation must not fail because the grant hiccuped.
 export async function grantTrialCredits(orgId: string): Promise<void> {
   try {
     const usd = cfgNumber(K.TRIAL_CREDIT_USD);
@@ -142,7 +340,8 @@ export async function grantTrialCredits(orgId: string): Promise<void> {
       amountMicros: Math.round(usd * 1_000_000),
       type: 'grant',
       description: 'Trial credits',
-      stripeEventId: `trial:${orgId}`, // idempotency key (column is the generic dedup key, not Stripe-only)
+      stripeEventId: `trial:${orgId}`,
+      idempotencyKey: `trial:${orgId}`,
       metadata: { trial: true },
     });
     if (res.applied) console.log(`[credits] trial grant org=${orgId} $${usd}`);
@@ -151,8 +350,48 @@ export async function grantTrialCredits(orgId: string): Promise<void> {
   }
 }
 
-// Persist auto-topup settings (the off-session recharge itself is phase 2).
-export async function setAutoTopup(orgId: string, enabled: boolean, thresholdMicros: number | null, amountMicros: number | null): Promise<void> {
+/**
+ * Retroactive trial grant for an org that predates the signup hook. Separate key
+ * namespace (`legacy-trial:<org>:v1`) from grantTrialCredits on purpose: an org
+ * that already got the real signup grant must still be eligible for exactly one
+ * backfill, and a second backfill campaign can mint `:v2` without colliding.
+ */
+export async function grantLegacyTrialCredits(
+  orgId: string, usd: number, actorId: string,
+): Promise<{ applied: boolean; balanceMicros: number }> {
+  if (!(usd > 0)) throw new Error('grantLegacyTrialCredits: usd must be > 0');
+  return addCredits({
+    orgId,
+    amountMicros: Math.round(usd * 1_000_000),
+    type: 'grant',
+    description: 'Retroactive trial credits',
+    idempotencyKey: `legacy-trial:${orgId}:v1`,
+    reason: 'billing-enforcement backfill',
+    actorId,
+    actorType: 'admin',
+    metadata: { legacyTrial: true },
+  });
+}
+
+// ── auto top-up settings ──────────────────────────────────────────────────
+
+export interface AutoTopupSettings {
+  enabled: boolean;
+  thresholdMicros: number | null;
+  amountMicros: number | null;
+}
+
+/**
+ * Persist auto top-up settings. Writes ONLY the three settings columns and
+ * deliberately leaves the suspension state alone — see clearAutoTopupSuspension
+ * for the one path that re-arms a suspended account.
+ *
+ * Validation (amount, threshold, their relationship) lives at the API boundary
+ * so the error reaches the user as a 400; this function is the storage step.
+ */
+export async function setAutoTopup(
+  orgId: string, enabled: boolean, thresholdMicros: number | null, amountMicros: number | null,
+): Promise<void> {
   await db.execute(sql`
     INSERT INTO credit_accounts (org_id, balance_micros, auto_topup_enabled, auto_topup_threshold_micros, auto_topup_amount_micros, updated_at)
     VALUES (${orgId}, 0, ${enabled}, ${thresholdMicros}, ${amountMicros}, now())
@@ -161,6 +400,44 @@ export async function setAutoTopup(orgId: string, enabled: boolean, thresholdMic
       auto_topup_threshold_micros = ${thresholdMicros},
       auto_topup_amount_micros = ${amountMicros},
       updated_at = now()
+  `);
+}
+
+/** Point auto top-up at a saved card (or clear it when the card is removed). */
+export async function setAutoTopupPaymentMethod(orgId: string, paymentMethodId: string | null): Promise<void> {
+  await db.execute(sql`
+    INSERT INTO credit_accounts (org_id, balance_micros, auto_topup_payment_method_id, updated_at)
+    VALUES (${orgId}, 0, ${paymentMethodId}, now())
+    ON CONFLICT (org_id) DO UPDATE SET
+      auto_topup_payment_method_id = ${paymentMethodId},
+      updated_at = now()
+  `);
+}
+
+/**
+ * Trip the circuit breaker. Called on a hard decline or on requires_action —
+ * SCA needs the customer back ON-session, which a background sweep can never
+ * satisfy, so retrying the same card every 60s would only pile up failed
+ * PaymentIntents and card-issuer velocity flags.
+ */
+export async function suspendAutoTopup(orgId: string, reason: string): Promise<void> {
+  await db.execute(sql`
+    UPDATE credit_accounts
+       SET auto_topup_suspended_at = COALESCE(auto_topup_suspended_at, now()),
+           auto_topup_suspended_reason = ${reason},
+           updated_at = now()
+     WHERE org_id = ${orgId}
+  `);
+}
+
+/** Re-arm after the customer fixes the card or completes authentication. */
+export async function clearAutoTopupSuspension(orgId: string): Promise<void> {
+  await db.execute(sql`
+    UPDATE credit_accounts
+       SET auto_topup_suspended_at = NULL,
+           auto_topup_suspended_reason = NULL,
+           updated_at = now()
+     WHERE org_id = ${orgId}
   `);
 }
 
@@ -173,17 +450,29 @@ export async function setAutoTopup(orgId: string, enabled: boolean, thresholdMic
 async function bumpBalance(tx: any, orgId: string, deltaMicros: number): Promise<number> {
   const rows = await tx.execute(sql`
     INSERT INTO credit_accounts (org_id, balance_micros, negative_since, updated_at)
-    VALUES (${orgId}, ${deltaMicros}, CASE WHEN ${deltaMicros} < 0 THEN now() END, now())
+    -- ::bigint on EVERY use. Without it Postgres infers int4 from the VALUES list
+    -- and the arithmetic, capping any single adjustment at 2147483647 µ$ =
+    -- $2147.483647 with a 22003 out-of-range error. balance_micros is int8, so the
+    -- column was never the limit; the untyped bind was. A $3000 purchase would be
+    -- charged, throw here, and (22003 being classed permanent) be acked 200 to
+    -- Stripe: money taken, nothing granted, no retry.
+    VALUES (${orgId}, ${deltaMicros}::bigint, CASE WHEN ${deltaMicros}::bigint < 0 THEN now() END, now())
     ON CONFLICT (org_id) DO UPDATE SET
-      balance_micros = credit_accounts.balance_micros + ${deltaMicros},
+      balance_micros = credit_accounts.balance_micros + ${deltaMicros}::bigint,
       negative_since = CASE
-        WHEN credit_accounts.balance_micros + ${deltaMicros} >= 0 THEN NULL
+        WHEN credit_accounts.balance_micros + ${deltaMicros}::bigint >= 0 THEN NULL
         ELSE COALESCE(credit_accounts.negative_since, now())
       END,
       updated_at = now()
     RETURNING balance_micros
   `) as any[];
   return Number(rows[0].balance_micros);
+}
+
+// Unlocked read, for the no-op paths that only need a number to hand back.
+async function getBalance(tx: CreditExecutor, orgId: string): Promise<number> {
+  const rows = await tx.execute(sql`SELECT balance_micros FROM credit_accounts WHERE org_id = ${orgId}`) as any[];
+  return rows.length ? Number(rows[0].balance_micros) : 0;
 }
 
 async function getBalanceForUpdate(tx: any, orgId: string): Promise<number> {

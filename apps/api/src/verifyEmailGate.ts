@@ -1,0 +1,128 @@
+// Admission control for POST /api/auth/send-verification-email.
+//
+// This is the one auth route that makes the control plane send mail to an
+// address the CALLER names, and better-auth serves it WITHOUT a session: with
+// no session it looks the user up by email and sends anyway, behind a 500ms
+// constant-time floor (sendVerificationEmail in
+// node_modules/better-auth/dist/api/routes/email-verification.mjs). That is an
+// unauthenticated trigger for outbound mail to any known-unverified address.
+//
+// Nothing else covers it:
+//   - better-auth's own limiter has a 3/60s rule for exactly this path, but
+//     rateLimit.enabled defaults to `NODE_ENV === 'production'` and nothing in
+//     this repo sets NODE_ENV. Turning it on is not an option either: it would
+//     also impose 3 per 10s on /sign-in, and sign-in must keep behaving
+//     identically.
+//   - preAuthGate does see the path (POST /api/auth/* at 5/s) but defaults to
+//     'log' mode, which counts a denial and lets the request through unless
+//     PT_PREAUTH_MODE=enforce.
+//
+// So this gate is deliberately unconditional. No env flag, no mode, no
+// NODE_ENV, and no off switch to misconfigure.
+
+import { rateCheck, rateLimitIp, noteRateDenial } from './rateLimit';
+import { isDashboardOrigin } from './dashboardOrigins';
+
+// Exact path. Compared with ===, never a prefix, so no other route can be
+// caught by this gate however the router later changes.
+export const VERIFY_SEND_PATH = '/api/auth/send-verification-email';
+
+// Rates. A human who did not get the mail resends once, waits, maybe twice
+// more: 3/hour per address covers that with nothing left over for a flood, and
+// refills one token per 20 minutes. The per-IP bucket is looser so a shared
+// office egress, or one person with two accounts, is not collateral damage,
+// while still holding a single origin far below anything that reads as abuse.
+export const PER_EMAIL = { ratePerS: 3 / 3600, burst: 3 };    // 3/h,  1 token per 20 min
+export const PER_IP    = { ratePerS: 10 / 3600, burst: 10 };  // 10/h, 1 token per 6 min
+
+// Ceiling on what the address peek will buffer. Well above any legitimate
+// {email, callbackURL} and far below anything worth spending memory on.
+export const MAX_PEEK_BYTES = 4096;
+
+/**
+ * Best-effort read of the target address.
+ *
+ * Peeks at a CLONE: a Request body reads exactly once, and the downstream
+ * handler still has to parse it. Every reason not to get a clean address
+ * (absent body, wrong content-type, unparseable JSON, no email field) degrades
+ * to IP-only limiting and lets the request through. better-auth owns the 400
+ * for a bad body; this must never become the thing that rejects a request
+ * better-auth would have accepted.
+ */
+export async function verifySendTargetEmail(req: Request): Promise<string | null> {
+  try {
+    if (!(req.headers.get('content-type') ?? '').toLowerCase().includes('json')) return null;
+    // A real body here is {email, callbackURL}: a few hundred bytes. Refuse to
+    // buffer anything bigger, so the peek can never itself become the DoS.
+    // Content-Length is only a fast path, not the guard: it is absent on a
+    // chunked request (and on a Request built in-process), so the decoded text
+    // is length-checked too before anything parses it.
+    const len = Number(req.headers.get('content-length') ?? '');
+    if (Number.isFinite(len) && len > MAX_PEEK_BYTES) return null;
+    const raw = await req.clone().text();
+    if (raw.length > MAX_PEEK_BYTES) return null;
+    const body: any = JSON.parse(raw);
+    const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : '';
+    return email || null;
+  } catch {
+    return null;
+  }
+}
+
+// 429 in the API's normal error envelope.
+//
+// This answers from Bun.serve's fetch, ahead of Hono, so neither the CORS
+// middleware nor ensureErrorCode runs for it: the code and the dashboard CORS
+// headers have to be set by hand or the browser reports an opaque network
+// error instead of a 429 it could surface. Same reasoning, and the same header
+// set, as deniedResponse() in rateLimit.ts.
+function denied(req: Request, retryAfterS: number, reason: string): Response {
+  noteRateDenial(reason);
+  const headers: Record<string, string> = {
+    'content-type': 'application/json',
+    'retry-after': String(Math.max(1, retryAfterS)),
+  };
+  const origin = req.headers.get('origin') ?? '';
+  if (origin && isDashboardOrigin(origin)) {
+    headers['access-control-allow-origin'] = origin;
+    headers['vary'] = 'Origin';
+    headers['access-control-allow-credentials'] = 'true';
+  }
+  return new Response(JSON.stringify({
+    error: 'too many verification emails requested, try again shortly',
+    code: 'rate_limited',
+  }), { status: 429, headers });
+}
+
+/**
+ * Returns a 429 to send, or null to let the request continue.
+ *
+ * Matches METHOD + EXACT PATH only. The caller wraps this so any internal
+ * error fails OPEN, the same posture as the preAuthGate call beside it.
+ *
+ * Both buckets must pass, and the EMAIL bucket is checked first. That ordering
+ * is the rule spawnAdmit already documents: rateCheck always admits, and
+ * creates a bucket for, a never-seen key, so checking the rotatable axis first
+ * would sell one free send per fresh IP. The un-rotatable axis here is the
+ * target mailbox, which is precisely what an attacker is trying to bomb. The
+ * cost of this ordering is that an IP-denied request has already burned an
+ * email token, which is acceptable: an IP-denied request is abusive anyway.
+ */
+export async function verifyEmailSendGate(
+  req: Request, method: string, url: URL, isPreviewHost: boolean, now: number = Date.now(),
+): Promise<Response | null> {
+  if (method !== 'POST' || url.pathname !== VERIFY_SEND_PATH) return null;
+  // A tenant app on a preview host may legitimately serve this exact path.
+  // That is their traffic, not ours. Same carve-out preAuthGate makes.
+  if (isPreviewHost) return null;
+
+  // Bucket keys live in the in-process Map only and are never logged.
+  const email = await verifySendTargetEmail(req);
+  if (email) {
+    const d = rateCheck(`vemail:addr:${email}`, PER_EMAIL.ratePerS, PER_EMAIL.burst, now);
+    if (!d.ok) return denied(req, d.retryAfterS, 'verify_email_addr');
+  }
+  const d = rateCheck(`vemail:ip:${rateLimitIp(req.headers)}`, PER_IP.ratePerS, PER_IP.burst, now);
+  if (!d.ok) return denied(req, d.retryAfterS, 'verify_email_ip');
+  return null;
+}

@@ -30,6 +30,7 @@ from . import (
     PlatinumTimeoutError,
     Template,
     _compact,
+    serialize_network,
     _error_from_response,
     _DEFAULT_TIMEOUT,
 )
@@ -132,11 +133,14 @@ class _AsyncSandboxes:
                      volume_ids: Optional[List[str]] = None,
                      ssh_keys: Optional[List[str]] = None,
                      language: Optional[str] = None,
+                     parent_id: Optional[str] = None,
                      auto_stop_minutes: Optional[int] = None,
                      auto_archive_days: Optional[int] = None,
                      auto_delete_days: Optional[int] = None,
                      metadata: Optional[dict[str, Any]] = None,
                      expose: Optional[list[dict[str, Any]]] = None,
+                     allow_internet_access: Optional[bool] = None,
+                     network: Optional[dict[str, Any]] = None,
                      wait_for_running: bool = False,
                      wait_timeout_ms: Optional[int] = None) -> "AsyncSandbox":
         """Async twin of sandboxes.create — same params and wait semantics."""
@@ -150,13 +154,17 @@ class _AsyncSandboxes:
             ("ram_mb", ram_mb), ("disk_gb", disk_gb), ("gpus", gpus),
             ("env", env), ("envVars", env_vars), ("volume_ids", volume_ids),
             ("ssh_keys", ssh_keys), ("language", language),
+            ("parent_id", parent_id),
             ("auto_stop_minutes", auto_stop_minutes),
             ("auto_archive_days", auto_archive_days),
             ("auto_delete_days", auto_delete_days),
             ("metadata", metadata), ("expose", expose),
+            ("allow_internet_access", allow_internet_access),
         ):
             if v is not None:
                 body[k] = v
+        if network is not None:
+            body["network"] = serialize_network(network)
 
         query = None
         rpc_timeout = None
@@ -516,6 +524,13 @@ class AsyncSandbox:
     async def set_egress_policy(self, mode: str, cidrs: List[str]) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("POST", f"/v1/sandboxes/{self.id}/egress-policy",
                                      json={"mode": mode, "cidrs": cidrs}))
+
+    async def update_network(self, network: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request(
+            "POST", f"/v1/sandboxes/{self.id}/network", json=serialize_network(network or {})))
+
+    async def get_network(self) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("GET", f"/v1/sandboxes/{self.id}/network"))
 
     async def add_ssh_keys(self, keys: List[str]) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request(

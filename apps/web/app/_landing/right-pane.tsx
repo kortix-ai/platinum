@@ -22,7 +22,8 @@ const TABS: Tab[] = [
   { id: 'docs',         label: 'Docs', href: '/docs' },
 ];
 
-const CTA = { label: 'Sign in', href: '/dashboard#login' };
+// id lets cta-probe swap it to "Dashboard" for a signed-in visitor
+const CTA = { id: 'nav-cta', label: 'Sign in', href: '/dashboard#login' };
 
 export default function RightPane({ children }: { children: React.ReactNode }) {
   const scrollRef = useRef<HTMLElement | null>(null);

@@ -10,6 +10,12 @@
 //   - allowlist scoping               → non-empty list = only those orgs enforced
 //   - internal orgs                   → bauth_organization.metadata.internal=true
 //
+// creditGateBlocked has one override that beats every exemption above: a
+// soft-deleted org (org_tombstones — see auth/index.ts) is always refused new
+// compute, flag/allowlist/internal/balance notwithstanding. See that
+// function's own comment for why the check lives there and not in
+// billingEnforcedFor.
+//
 // Fail-open on lookup errors: a transient DB blip must not turn into a
 // platform-wide 402 outage. The debit side is equally fail-open (billing.ts),
 // so the failure modes match: worst case is a short window of free spend,
@@ -52,18 +58,77 @@ export async function billingEnforcedFor(orgId: string, ex: Executor = db, flags
   return true;
 }
 
-// True when the org must be refused new spend (enforced AND balance <= 0).
+// Why creditGateBlocked (not billingEnforcedFor) for the tombstone check:
+// billingEnforcedFor answers "is prepaid enforcement live for this org", and
+// that exact question also drives the DEBIT path and the negative-grace
+// reaper (billing.ts) for sandboxes the org already has running. Bending its
+// answer for a tombstoned org would change debiting/reaping behaviour for
+// those already-running boxes — a question neither of those callers is
+// asking and this task isn't scoped to touch. creditGateBlocked is the one
+// thing the 7 spawn call sites in api/sandboxes.ts ask ("may this org start
+// NEW compute"), so it is the one that should refuse a deleted tenant.
+//
+// Distinguishes WHY a block happened so callers that want a clearer error
+// than a blanket "insufficient_credits" (misleading for a deleted org — it
+// implies paying would fix it) can ask. Additive: creditGateBlocked below is
+// unchanged in signature/behaviour for existing callers, and delegates to
+// this so the SQL lives in exactly one place.
+// 'org_suspended' is the same class of answer as 'org_deleted': an absolute
+// override that beats the flag, the allowlist, the internal bypass and a
+// positive balance. It differs only in being reversible, which is why callers
+// map it to 403 (temporary) rather than 410 (gone).
+export type GateBlockReason = 'org_deleted' | 'org_suspended' | 'insufficient_credits';
+
+export async function creditGateBlockReason(
+  orgId: string,
+  ex: Executor = db,
+  flags: GateFlags = liveFlags(),
+): Promise<GateBlockReason | null> {
+  let tombstoned = false;
+  let suspended = false;
+  let balance = 0;
+  try {
+    // One round trip for all three checks. The tombstone and suspension halves
+    // must fire even when the org isn't otherwise enforced (flag off, or
+    // excluded by allowlist), so they can't simply reuse billingEnforcedFor's
+    // short-circuit — instead they ride along with the balance lookup that
+    // already exists here rather than paying for a query of their own.
+    // The suspension half carries expires_at > now() so a lapsed suspension
+    // stops blocking without anyone having to clear the row.
+    const rows = await ex.execute(sql`
+      SELECT
+        EXISTS (SELECT 1 FROM org_tombstones t WHERE t.org_id = ${orgId}) AS tombstoned,
+        EXISTS (SELECT 1 FROM org_suspensions s WHERE s.org_id = ${orgId} AND s.expires_at > now()) AS suspended,
+        COALESCE((SELECT balance_micros FROM credit_accounts WHERE org_id = ${orgId}), 0) AS balance
+    `) as any[];
+    tombstoned = rows[0]?.tombstoned === true;
+    suspended = rows[0]?.suspended === true;
+    balance = Number(rows[0]?.balance ?? 0);
+  } catch (e: any) {
+    // Fail-open, matching billingEnforcedFor's posture above: a transient DB
+    // blip on this lookup must not turn into a platform-wide 402, and a
+    // tombstone-lookup failure specifically must not turn into a
+    // wrongly-blocked deleted-org error either — both would be worse than the
+    // actual risk, which is a short, recoverable window where a just-deleted
+    // org (or an underfunded one) can still spawn. Never fail closed here.
+    console.warn(`[billing] tombstone/balance lookup failed for ${orgId} (fail-open): ${e?.message ?? e}`);
+    return null;
+  }
+  // Absolute override: a soft-deleted org can never start new compute,
+  // regardless of the enforcement flag, allowlist scoping, the internal-org
+  // bypass, or a positive balance it still happens to carry.
+  if (tombstoned) return 'org_deleted';
+  // Same absolute-override placement as the tombstone: a suspended org starts no
+  // new compute regardless of flag, allowlist, internal bypass, or balance.
+  if (suspended) return 'org_suspended';
+  if (!(await billingEnforcedFor(orgId, ex, flags))) return null;
+  return balance <= 0 ? 'insufficient_credits' : null;
+}
+
+// True when the org must be refused new spend: either it is soft-deleted
+// (org_tombstones) or enforcement is live for it AND its balance is <= 0.
 // A missing credit_accounts row reads as $0 — correct for enforcement: an org
 // that never received a grant or purchase has nothing to spend.
 export async function creditGateBlocked(orgId: string, ex: Executor = db, flags: GateFlags = liveFlags()): Promise<boolean> {
-  if (!(await billingEnforcedFor(orgId, ex, flags))) return false;
-  try {
-    const rows = await ex.execute(sql`
-      SELECT COALESCE((SELECT balance_micros FROM credit_accounts WHERE org_id = ${orgId}), 0) AS balance
-    `) as any[];
-    return Number(rows[0]?.balance ?? 0) <= 0;
-  } catch (e: any) {
-    console.warn(`[billing] balance lookup failed for ${orgId} (fail-open): ${e?.message ?? e}`);
-    return false;
-  }
+  return (await creditGateBlockReason(orgId, ex, flags)) !== null;
 }

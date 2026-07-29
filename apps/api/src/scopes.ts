@@ -44,7 +44,23 @@ export const SCOPE_PRESETS = [
 export function normalizeScopes(input: string[]): string[] {
   const out = new Set<string>();
   for (const raw of input) {
-    const s = String(raw).trim().toLowerCase();
+    const trimmed = String(raw).trim();
+    // `sandbox:<id>` (SINGULAR) confines the key to one sandbox and its children
+    // — see sandboxScope.ts. Matched BEFORE the lowercasing below, because a
+    // sandbox id is an uppercase ULID (sbx_01KYCG…): lowercasing it would mint a
+    // scope naming a sandbox that does not exist, and every request would 403
+    // for a reason nobody could see. `sandbox:*` is rejected on purpose —
+    // org-wide access is the plural `sandboxes` token, and a silent widening
+    // here is the difference between "this box" and "every box you own".
+    if (/^sandbox:/i.test(trimmed)) {
+      const id = trimmed.slice('sandbox:'.length);
+      if (!/^[A-Za-z0-9_-]{3,128}$/.test(id)) {
+        throw new Error(`invalid sandbox scope "${trimmed}" — expected sandbox:<sandbox_id>`);
+      }
+      out.add(`sandbox:${id}`);
+      continue;
+    }
+    const s = trimmed.toLowerCase();
     if (!s) continue;
     if (s === '*') return ['*'];
     // privileged host scopes are minted elsewhere (hosts.ts /register), never here
@@ -102,6 +118,13 @@ export function terminalScopeAllowed(auth: { role?: string | null; scopes?: stri
 export function scopeAllows(scopes: string[], resource: ResourceKey | null, action: ScopeAction): boolean {
   if (scopes.includes('*')) return true;
   if (!resource) return false;
+  // A `sandbox:<id>` key passes the sandboxes ROUTE gate, and is then confined
+  // to its own sandbox + children by the object-level check in server.ts. Two
+  // gates on purpose: this one is path-shaped and knows nothing about rows, so
+  // it must never be the only thing standing between a scoped key and another
+  // tenant's box. It grants NOTHING outside `sandboxes` — templates, volumes
+  // and apps still require their own tokens.
+  if (resource === 'sandboxes' && scopes.some((s) => s.startsWith('sandbox:'))) return true;
   if (scopes.includes(resource) || scopes.includes(`${resource}:*`)) return true;
   if (scopes.includes(`${resource}:write`)) return true;     // write implies read
   if (action === 'read' && scopes.includes(`${resource}:read`)) return true;

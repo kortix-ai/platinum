@@ -1,12 +1,15 @@
 // Platinum control plane — Bun + Hono entry.
 
 import { Hono } from 'hono';
-import { db, sql, preflightDB } from './db/client';
+import { db, dbControl, sql, preflightDB } from './db/client';
+import { denyUnlessBootstrapped } from './hostBootstrapAuth';
 import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx } from './auth';
 import { requiredScope, scopeAllows, terminalScopeAllowed } from './scopes';
+import { scopedSandboxIds, inScope, sandboxIdFromPath } from './sandboxScope';
 import { hostConfinementDenial } from './hostConfinement';
 import { preAuthGate, rateLimitCounters, rateAllow } from './rateLimit';
+import { verifyEmailSendGate } from './verifyEmailGate';
 import { AuthOverloadedError, authSemaphoreCounters, withAuthSlot } from './authSemaphore';
 import { isDashboardOrigin } from './dashboardOrigins';
 import { auth as betterAuth, reconcileAdminEmails } from './auth/index';
@@ -24,12 +27,16 @@ import { sandboxesRoute } from './api/sandboxes';
 import { hostsRoute } from './api/hosts';
 import { templatesRoute } from './api/templates';
 import { adminRoute } from './api/admin';
+import { promotionsAdminRoute } from './api/promotionsAdmin';
+import { tierAdminRoute } from './api/tierAdmin';
+import { paymentsAdminRoute } from './api/paymentsAdmin';
 import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
 import { providersRoute } from './api/providers';
 import { volumesRoute } from './api/volumes';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
 import { daytonaCompatRoute } from './compat/daytona/router';
 import { daytonaToolboxRoute } from './compat/daytona/toolbox';
+import { authenticateCompat } from './compat/core/auth';
 import { e2bControlPlane } from './compat/e2b/controlPlane';
 import { handleEnvdRequest } from './compat/e2b/envd';
 import { e2bDomainConfigured, matchE2bApiHost, matchE2bServiceHost, matchEnvdHost } from './compat/e2b/host';
@@ -42,14 +49,17 @@ import { auditSafetyNet, flushAudit, stopAuditFlush } from './audit';
 import { stripeWebhookHandler } from './api/stripeWebhook';
 import { startSeedBaker } from './seedBaker';
 import { startReconciler } from './reconciler';
-import { startBillingSampler } from './billing';
+import { startBillingSampler, startSpendLimitRefresher } from './billing';
 import { isOverLimit } from './spendLimits';
+import { isOrgTombstoned, invalidateOrgTombstone } from './orgTombstone';
+import { getOrgSuspension } from './orgSuspension';
+import { tombstoneAllows, suspensionAllows } from './writeGatePolicy';
 import { isUserOverLimit } from './userSpendLimits';
 import { MAX_REQUEST_BODY_BYTES } from './limits';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
 import { loadConfig, startConfigRefresh, cfgBool, K } from './config';
-import { guardBillingEnforcement } from './billingGuard';
+import { guardBillingEnforcement, assertLedgerDedupIndex } from './billingGuard';
 import { ensureErrorCode } from './apiError';
 import { startHostReachabilityProbe } from './hostHealth';
 import { listRuntimes } from './runtimes';
@@ -88,7 +98,25 @@ app.use('*', async (c: any, next: any) => {
   // tears down existing connections too and we 502 in-flight requests
   // we were about to drain cleanly.
   const path = (() => { try { return new URL(c.req.url).pathname; } catch { return c.req.path ?? '/'; } })();
-  if (shuttingDown && path !== '/health') {
+  // Host HEARTBEATS must keep being served while we drain, or the drain makes the
+  // whole FLEET look dead and the next CP refuses to place anything.
+  //
+  // The scheduler requires last_heartbeat < 30 s (scheduler.ts). A drain runs up to
+  // 30 s, and during it every host poll/heartbeat got 503 shutting_down — hosts hold
+  // keep-alive connections, so they stay pinned to the dying instance instead of
+  // being re-balanced onto the new color by SO_REUSEPORT. 29 s of rejected
+  // heartbeats (2026-07-27 14:12:05→14:12:34, 60 rejections across both prod hosts)
+  // pushed last_heartbeat past 30 s, so POST /v1/sandboxes found zero eligible hosts
+  // and returned `no capacity` — with both hosts idle at 12-15% CPU. Two real user
+  // creates failed at 14:12:36 and 14:12:37, in the gap between the old instance
+  // exiting and the new one taking over.
+  //
+  // Serving it is safe: the handler only stamps liveness + capacity counters, it
+  // starts nothing and owns no lease. Refusing it is what costs us. /health is
+  // exempt for the same shape of reason (the LB must see us as alive while
+  // draining).
+  const drainExempt = path === '/health' || /^\/internal\/hosts\/[^/]+\/heartbeat$/.test(path);
+  if (shuttingDown && !drainExempt) {
     c.header('Retry-After', '5');
     return c.json({ error: 'shutting down', code: 'shutting_down' }, 503);
   }
@@ -167,9 +195,13 @@ app.onError((err: any, c: any) => {
   return c.json({ error: m.slice(0, 500), code: 'internal' }, 500);
 });
 
-// Public installer for new sandbox hosts. The operator runs
-//   curl -fsSL https://api.<dom>/install.sh | sudo bash -s -- <BOOTSTRAP_TOKEN> [API_URL]
+// Installer for new sandbox hosts. The operator runs
+//   curl -fsSL -H "Authorization: Bearer <BOOTSTRAP_TOKEN>" https://api.<dom>/install.sh \
+//     | sudo bash -s -- <BOOTSTRAP_TOKEN> [API_URL]
 // on a fresh Ubuntu 24.04 bare-metal box and the box joins the cluster.
+// NOT public: the generated script embeds the fleet S3 credentials, the shared
+// vsock-rpc token and (when configured) the cluster migration SSH private key,
+// so it is gated on the same bootstrap token as the bundle download.
 // Script is generated server-side so the hard-coded URLs match this CP.
 // Source version stamp. Computed once at process start. Sources, in order:
 //   1. PT_SOURCE_VERSION env var (set by the deploy script if you want
@@ -240,21 +272,10 @@ const VERSION_FILE_PATH = (() => {
 // the whole repo with apps/). Install on a fresh host: ~15 s of bootstrap
 // + ~0 s for binaries (already built).
 app.get('/install/source.tar.gz', async (c) => {
-  const token = c.req.query('token') ?? '';
-  if (!token.startsWith('htok_')) return c.text('forbidden: bootstrap token required', 403);
-  // sha256-hex the token and look up the unused/unexpired row, same as
-  // auth.ts authenticate() does — but DON'T mark it used; that's the
-  // /register handler's job.
-  const enc = new TextEncoder().encode(token);
-  const digest = await crypto.subtle.digest('SHA-256', enc);
-  const tokenHash = Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
-  const { hostBootstrapTokens } = await import('./db/schema');
-  const { eq } = await import('drizzle-orm');
-  const [row] = await db.select().from(hostBootstrapTokens)
-    .where(eq(hostBootstrapTokens.tokenHash, tokenHash)).limit(1);
-  if (!row || row.usedAt || row.expiresAt.getTime() < Date.now()) {
-    return c.text('forbidden: token invalid or expired', 403);
-  }
+  // Shared with /install.sh — see hostBootstrapAuth.ts. Side-effect free:
+  // the token is consumed by /internal/hosts/register, not by the download.
+  const denied = await denyUnlessBootstrapped(c);
+  if (denied) return c.text(denied, 403);
   // Repo root: CP runs from /opt/platinum/apps/api (per the systemd unit),
   // so the source tree is two levels up. Streamed with tar | gzip — no
   // intermediate file, scales to 100 MB+ without buffering.
@@ -346,6 +367,12 @@ async function cpPublicIp(): Promise<string> {
 }
 
 app.get('/install.sh', async (c) => {
+  // AUTH FIRST — before any process.env secret is read and before cpPublicIp()
+  // does its outbound fetch. This script embeds the fleet S3 access/secret pair,
+  // the shared vsock-rpc token and (when set) the cluster migration SSH private
+  // key; it is an authenticated artifact, not a public one.
+  const denied = await denyUnlessBootstrapped(c);
+  if (denied) return c.text(denied, 403);
   const apiUrl = process.env.PT_PUBLIC_API_URL
     ?? `https://${c.req.header('host') ?? 'api.platinum.dev'}`;
   // Split-box vsock-rpc :18048 wiring — injected ONLY when the CP runs the proxy
@@ -420,7 +447,8 @@ fi
 ` : '';
   const body = `#!/usr/bin/env bash
 # Platinum host installer. Idempotent. Tested on Ubuntu 24.04 + 26.04 bare metal.
-# Usage:  curl -fsSL ${apiUrl}/install.sh | sudo bash -s -- <BOOTSTRAP_TOKEN> [API_URL] [REGION] [ZONE]
+# Usage:  curl -fsSL -H "Authorization: Bearer <BOOTSTRAP_TOKEN>" ${apiUrl}/install.sh \\
+#           | sudo bash -s -- <BOOTSTRAP_TOKEN> [API_URL] [REGION] [ZONE]
 set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "run as root (sudo)"; exit 1; }
 
@@ -535,15 +563,19 @@ trap 'kill \$ANNOUNCE_PID 2>/dev/null || true' EXIT
 stage()  { echo "\$1" > "\$PT_INSTALL_STAGE_FILE"; echo "[install] stage \$1"; }
 
 # Pre-built host bundle: binaries + infra scripts only. No source code, no
-# Go toolchain needed on this host. Authenticated by the bootstrap token;
-# token gets consumed later by /register (post-reboot, host-agent).
+# Go toolchain needed on this host. Authenticated by the bootstrap token in an
+# Authorization header — NOT ?token=, which Cloudflare/Caddy access logs retain
+# and which stays usable for the rest of the install (it is spent by /register
+# post-reboot, not by this download). The endpoint still accepts ?token= for
+# cloud-init callers that cannot set headers.
 stage "1/10 apt + bundle download"
 apt-get update -qq
 apt-get install -y -q curl tar gzip
 mkdir -p "$INSTALL_DIR"
 echo "[install] fetching host bundle from $API_URL/install/source.tar.gz"
 curl --fail --show-error --silent --location \\
-  "$API_URL/install/source.tar.gz?token=$TOKEN" \\
+  -H "Authorization: Bearer $TOKEN" \\
+  "$API_URL/install/source.tar.gz" \\
   | tar xz -C "$INSTALL_DIR"
 echo "[install] extracted bundle to $INSTALL_DIR (\$(du -sh $INSTALL_DIR | cut -f1))"
 
@@ -997,6 +1029,60 @@ const authMiddleware = async (c: any, next: any) => {
 // goes through authenticateRequest, so it would otherwise be the one auth-class
 // endpoint with no concurrency backstop at all. Overload throws and app.onError
 // turns it into 503.
+// Soft-delete gate for the better-auth organization plugin. /api/auth/* is
+// mounted outside /v1, so the write gate there does not cover it, and the
+// plugin exposes real membership mutations: invite-member, remove-member and
+// update-member-role all worked on a tombstoned org (remove-member actually
+// removed a member). Gating the whole mutating surface centrally rather than
+// hook-by-hook, so a plugin upgrade that adds a verb is covered by default.
+//
+// Escape hatches mirror the /v1 allowlist: creating a replacement org, making
+// one active, and leaving the dead org.
+const BA_ORG_WRITE_ALLOW = new Set(['create', 'set-active', 'leave']);
+app.use('/api/auth/organization/*', async (c: any, next: any) => {
+  const m = c.req.method;
+  if (m === 'GET' || m === 'HEAD') return next();
+  const seg = new URL(c.req.url).pathname.split('/').filter(Boolean).pop() ?? '';
+  if (BA_ORG_WRITE_ALLOW.has(seg)) return next();
+  const candidates = new Set<string>();
+  // The body may name an org other than the caller's active one. Read it from a
+  // CLONE so the untouched original stream still reaches better-auth.
+  try {
+    const b: any = await c.req.raw.clone().json();
+    if (typeof b?.organizationId === 'string') candidates.add(b.organizationId);
+    // accept-invitation names an INVITATION, not an org, and the accepter's
+    // active org is a different tenant — so without this the target org is
+    // never considered and an invite into a deleted org stays acceptable.
+    if (typeof b?.invitationId === 'string') {
+      const rows = (await sql`SELECT organization_id FROM bauth_invitation WHERE id = ${b.invitationId} LIMIT 1`) as any[];
+      if (rows[0]?.organization_id) candidates.add(String(rows[0].organization_id));
+    }
+  } catch { /* no/!json body — fall back to the session's active org */ }
+  try {
+    const a = await authenticateRequest(c.req.header('authorization'), c.req.header('cookie'), c.req.raw);
+    if (a?.orgId) candidates.add(a.orgId);
+  } catch { /* unauthenticated — better-auth will answer for itself */ }
+  for (const id of candidates) {
+    if (await isOrgTombstoned(id)) {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    // Suspension is resolved over the SAME candidate set, which is what makes
+    // the invitation case work: /api/auth/organization/* is mounted outside the
+    // /v1 middleware, and accept-invitation names an invitation rather than an
+    // org, so without the lookup above a pending invite would still walk a new
+    // member into a frozen tenant.
+    const susp = await getOrgSuspension(id);
+    if (susp) {
+      return c.json({
+        error: `this organization is suspended: ${susp.reason}`,
+        code: 'organization_suspended',
+        reason: susp.reason,
+        expiresAt: susp.expiresAt.toISOString(),
+      }, 403);
+    }
+  }
+  return next();
+});
 app.all('/api/auth/*', async (c: any) => withAuthSlot('session', () => betterAuth.handler(c.req.raw)));
 
 // Remote MCP transport — authenticated with the same scoped bearer API keys as
@@ -1043,6 +1129,17 @@ app.use('/v1/*', auditSafetyNet);
 // isOverLimit() is fail-OPEN (unknown org → not blocked), so a cold cache or an
 // org with no limit set is never trapped.
 const SPEND_GATE_OPEN_PREFIXES = ['/v1/billing/', '/v1/auth/'];
+// The only writes a soft-deleted org may still make: create a replacement org,
+// and switch out of the dead one. Without these the member is stuck inside a
+// tenant that refuses everything, with no way to move on.
+//
+// The /v1/orgs aliases are listed too. They 308 to the canonical paths (see the
+// redirect registrations further down), but this middleware runs BEFORE any
+// route, so listing only the canonical spelling meant the documented alias —
+// the one an SDK or a script is most likely to reach for — 410'd and stranded
+// exactly the member this allowlist exists to rescue.
+// Both allowlists live in writeGatePolicy.ts so they can be asserted without
+// booting the control plane. See that module for why each entry is there.
 app.use('/v1/*', async (c: any, next: any) => {
   const method = c.req.method;
   const auth = c.get('auth') as AuthCtx | undefined;
@@ -1061,9 +1158,44 @@ app.use('/v1/*', async (c: any, next: any) => {
       }, 429);
     }
   }
+  // Suspension is evaluated for DELETE too, which is the one place it must NOT
+  // copy the tombstone's shape. A deleted tenant is winding down, so letting it
+  // shed resources is a kindness. A SUSPENDED tenant is coming back, and the
+  // whole promise of the freeze — nothing archived, nothing deleted, unsuspend
+  // restores it intact — is only true if the tenant cannot delete either. It is
+  // also what the in-product banner already claims ("no new sandboxes or
+  // changes"), and a freeze that a suspended-for-abuse org can answer by
+  // deleting its sandboxes, keys and members is not a freeze.
+  //
+  // Runs before the GET/HEAD/DELETE early-return below, so the two gates
+  // deliberately diverge here rather than sharing one predicate.
+  if (method !== 'GET' && method !== 'HEAD' && auth && auth.role !== 'admin') {
+    const p = new URL(c.req.url).pathname;
+    if (!suspensionAllows(p)) {
+      const susp = await getOrgSuspension(auth.orgId);
+      if (susp) {
+        return c.json({
+          error: `this organization is suspended: ${susp.reason}`,
+          code: 'organization_suspended',
+          reason: susp.reason,
+          expiresAt: susp.expiresAt.toISOString(),
+        }, 403);
+      }
+    }
+  }
   if (method === 'GET' || method === 'HEAD' || method === 'DELETE') return next();
   if (!auth || auth.role === 'admin') return next();
   const path = new URL(c.req.url).pathname;
+  // Soft-deleted org: refuse writes. Checked BEFORE the spend gate's open
+  // prefixes, because /v1/auth/* is exactly where the interesting writes are —
+  // a tombstoned org could otherwise still mint API keys and invite members,
+  // which is to say deletion revoked nothing. Reads (GET/HEAD) and DELETE stay
+  // open above so the tenant can still export and shed resources, /v1/billing
+  // reads still settle, and the two escape hatches below let them move on.
+  if (!tombstoneAllows(path) && await isOrgTombstoned(auth.orgId)) {
+    return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+  }
+  // (Suspension was already resolved above, before the DELETE early-return.)
   if (SPEND_GATE_OPEN_PREFIXES.some((p) => path.startsWith(p))) return next();
   if (isOverLimit(auth.orgId)) {
     return c.json({
@@ -1097,7 +1229,26 @@ app.use('/v1/*', async (c: any, next: any) => {
   const path = new URL(c.req.url).pathname;
   if (method === 'GET' && (path === '/v1/auth/me' || path === '/v1/auth/whoami')) return next();
   const { resource, action } = requiredScope(method, path);
-  if (resource && scopeAllows(auth.scopes, resource, action)) return next();
+  if (resource && scopeAllows(auth.scopes, resource, action)) {
+    // Object-level confinement for `sandbox:<id>` keys. scopeAllows above only
+    // answered "may this key touch the sandboxes route group"; this answers "may
+    // it touch THIS sandbox", which needs the row. Anything addressing a
+    // specific sandbox must be the scoped sandbox or one of its children.
+    // Collection routes (list, create) carry no id and are confined inside
+    // sandboxes.ts instead — list is filtered to the subtree, create is forced
+    // to parent inside it.
+    const roots = scopedSandboxIds(auth.scopes);
+    if (roots.length) {
+      const target = sandboxIdFromPath(path);
+      if (target && !(await inScope(target, roots))) {
+        return c.json({
+          error: `this API key is scoped to sandbox ${roots.join(', ')} and its children`,
+          code: 'sandbox_out_of_scope',
+        }, 403);
+      }
+    }
+    return next();
+  }
   return c.json({
     error: resource
       ? `this API key is not authorized for ${resource}:${action} — its scopes are [${auth.scopes.join(', ')}]`
@@ -1177,17 +1328,53 @@ app.route('/v1/audit', auditRoute);     // org-facing audit log (owner/admin)
 // SDK compatibility endpoints carry their own header-aware authentication and
 // deliberately sit outside /v1/* middleware. Their internal dispatcher still
 // applies scopes, spend limits, and audit safeguards before native operations.
+//
+// Soft-delete gate for the whole compat surface. These planes route around the
+// /v1 middleware, and only the handful of native handlers with their own inline
+// creditGate check were refusing a deleted tenant — so auto-stop, exec, file
+// writes, expose and the rest stayed open on an org that answers 410 on every
+// equivalent native call. Placing it at the mounts (rather than in the internal
+// dispatcher) covers the routes that write directly instead of dispatching.
+// Resolution is the shared compat resolver, so behaviour matches each vendor's
+// header handling; an unauthenticated request falls through to the router's own
+// 401 rather than being told anything about the org.
+const compatTombstoneGate = (vendor: 'e2b' | 'daytona') => async (c: any, next: any) => {
+  const m = c.req.method;
+  if (m === 'GET' || m === 'HEAD' || m === 'DELETE') return next();
+  let auth: AuthCtx | null = null;
+  try { auth = await authenticateCompat(c.req.raw, vendor); } catch { return next(); }
+  if (auth && auth.role !== 'admin' && await isOrgTombstoned(auth.orgId)) {
+    return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+  }
+  // Suspension rides along for the same reason the tombstone does: this plane
+  // routes around the /v1 middleware entirely, so a freeze that only lived there
+  // would be a freeze any tenant could step around by switching SDKs.
+  if (auth && auth.role !== 'admin') {
+    const susp = await getOrgSuspension(auth.orgId);
+    if (susp) {
+      return c.json({
+        error: `this organization is suspended: ${susp.reason}`,
+        code: 'organization_suspended',
+        reason: susp.reason,
+        expiresAt: susp.expiresAt.toISOString(),
+      }, 403);
+    }
+  }
+  return next();
+};
 app.use('/api/e2b',   (c: any, next: any) => cfgBool(K.COMPAT_E2B_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/api/e2b/*', (c: any, next: any) => cfgBool(K.COMPAT_E2B_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.all('/api/e2b/envd/:id/*', (c: any) => {
   const shortId = c.req.param('id');
   return handleEnvdRequest(c.req.raw, shortId, `/api/e2b/envd/${shortId}`);
 });
+app.use('/api/e2b/*', compatTombstoneGate('e2b'));
 app.route('/api/e2b', e2bControlPlane);
 
 app.use('/api/daytona/sandbox',   (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/api/daytona/sandbox/*', (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/api/daytona/toolbox/*', (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.use('/api/daytona/*', compatTombstoneGate('daytona'));
 app.route('/api/daytona/sandbox', daytonaCompatRoute);
 app.route('/api/daytona/toolbox', daytonaToolboxRoute);
 
@@ -1196,6 +1383,8 @@ app.route('/api/daytona/toolbox', daytonaToolboxRoute);
 app.use('/sandbox',    (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/sandbox/*',  (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/toolbox/*',  (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.use('/sandbox/*', compatTombstoneGate('daytona'));
+app.use('/toolbox/*', compatTombstoneGate('daytona'));
 app.route('/sandbox', daytonaCompatRoute);
 app.route('/toolbox', daytonaToolboxRoute);
 
@@ -1352,7 +1541,14 @@ app.get('/metrics', async (c) => {
       (SELECT count(*)::int FROM ${hcT} WHERE status = 'failed') AS commands_failed,
       (SELECT COALESCE(EXTRACT(EPOCH FROM (NOW() - MIN(created_at)))::int, 0)
          FROM ${hcT} WHERE status = 'in_progress') AS commands_oldest_in_progress_age_s,
-      (SELECT COALESCE(SUM(quantity * unit_price_micros), 0)::bigint FROM ${billingEvents} WHERE ts > NOW() - INTERVAL '1 hour') AS billing_micros_last_hour
+      -- Storage rows hold GiB-SECONDS against a per-GiB-HOUR price, so their µ$ is
+      -- quantity*price/3600. Omitting the divisor (as this did) overstates storage
+      -- revenue by 3600x the moment flags.bill_storage is on, and this gauge is what
+      -- an operator watches to decide whether metering looks sane. Same CASE every
+      -- reader in billing.ts applies.
+      (SELECT COALESCE(SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
+                                ELSE quantity * unit_price_micros END), 0)::bigint
+         FROM ${billingEvents} WHERE ts > NOW() - INTERVAL '1 hour') AS billing_micros_last_hour
   `);
   const m = (hRows as any[])[0] ?? {};
   // Per-host live CPU% + load1 + capacity ratios. One line per host gives the
@@ -1469,6 +1665,13 @@ app.post('/internal/gc/cas-sweep', async (c) => {
 app.route('/internal/hosts', hostsRoute);
 app.route('/internal/admin', adminRoute);
 app.route('/internal/admin', providersRoute);
+app.route('/internal/admin/promotions', promotionsAdminRoute);
+app.route('/internal/admin/tiers', tierAdminRoute);
+// Payments + operator-issued refunds. Mounted at the same prefix as adminRoute
+// (Hono falls through to the next router when the first does not match), so the
+// org-scoped levers here read as /internal/admin/orgs/:id/… alongside the
+// credit adjustment adminRoute already owns.
+app.route('/internal/admin', paymentsAdminRoute);
 
 // The browser-facing UI (landing, /dashboard, /_admin, /docs, /llms.txt) lives
 // on platinum.dev — Vercel, served from apps/web (Next.js). The control plane
@@ -1594,7 +1797,7 @@ startConfigRefresh();
 // Refuse to boot with flags.billing_enforced=true while the gate + trial-credit
 // path aren't wired — flipping that flag today would silently allow unbounded
 // negative balances and 402 every new signup. See src/billingGuard.ts.
-if (import.meta.main) guardBillingEnforcement();
+if (import.meta.main) { guardBillingEnforcement(); void assertLedgerDedupIndex(); }
 // Singleton background workers — run on the elected leader only, so a second CP
 // (HA pair, or a deploy overlap) can't double-reap / double-bill / double-spawn.
 // Split across two lease scopes (see leader.ts):
@@ -1613,6 +1816,12 @@ regionLeader.runAsLeader(() => {
   startReconciler();
   startHostReachabilityProbe();
 });
+// NOT a leader singleton, deliberately. The spend-limit gate is read from an
+// in-process cache, so every process that serves requests has to maintain its
+// own copy or it fails open on limits the leader is enforcing. This pass writes
+// nothing and sends nothing — the emails and dedup state stay with the sampler
+// above. See startSpendLimitRefresher.
+startSpendLimitRefresher(() => globalLeader.isLeader(), dbControl);
 
 const server = Bun.serve({
   port,
@@ -1663,13 +1872,19 @@ const server = Bun.serve({
     // of traffic ahead of Hono's onError, so a bug here would 429 or 500
     // everything, including host-agent traffic, which is the exact outage it
     // exists to prevent. Defaults to log-only mode (PT_PREAUTH_MODE).
+
+    // isPreviewHost is hoisted so the verification-email gate below reuses the
+    // SAME decision rather than re-deriving it from the matchers (the two must
+    // never disagree). It stays false if the block throws, which can only
+    // over-apply a single-path throttle to preview traffic, never under-apply.
+    let isPreviewHost = false;
     try {
       const incomingHost = req.headers.get('host') ?? '';
       // Preview / e2b service hosts carry TENANT APPLICATION traffic (a single
       // SPA page load is 100+ subresources) and never reach auth.ts. Computed
       // with the same matchers the routing below uses, so the gate and the
       // router can never disagree about what a preview host is.
-      const isPreviewHost = Boolean(
+      isPreviewHost = Boolean(
         (!!sandboxDomainConfigured() && matchProxyHost(incomingHost)) ||
         (e2bDomainConfigured() && cfgBool(K.COMPAT_E2B_ENABLED) &&
           (!!matchEnvdHost(incomingHost) || matchE2bApiHost(incomingHost) || !!matchE2bServiceHost(incomingHost))));
@@ -1677,6 +1892,20 @@ const server = Bun.serve({
       if (limited) return limited;
     } catch (e: any) {
       console.warn(`[preauth] gate error (fail-open): ${e?.message ?? e}`);
+    }
+
+    // Verification-email throttle. Sits HERE, next to the pre-auth gate, rather
+    // than in a Hono middleware on the /api/auth mount, for the same reason
+    // that gate does: this is the only choke point that also covers the
+    // pre-Hono short-circuits below, so there is no host or upgrade path that
+    // can route around it. Unlike preAuthGate it always enforces, and it reads
+    // the body (from a clone) to key on the target address, hence its own
+    // await and its own fail-open catch. See verifyEmailGate.ts.
+    try {
+      const denied = await verifyEmailSendGate(reqWithPeer, req.method, url, isPreviewHost);
+      if (denied) return denied;
+    } catch (e: any) {
+      console.warn(`[verifygate] gate error (fail-open): ${e?.message ?? e}`);
     }
 
     // e2b-compatibility host routing (flags.compat_e2b_enabled + PT_E2B_DOMAIN).
@@ -1808,6 +2037,17 @@ const server = Bun.serve({
       if (!terminalScopeAllowed(auth)) {
         return new Response('insufficient_scope: terminal requires sandboxes:write', { status: 403 });
       }
+      // Object-level confinement, for the same short-circuit reason as above: a
+      // `sandbox:<id>` key passes the scope check (it IS a sandboxes:write-class
+      // credential), so without this it would be handed a root PTY on ANY
+      // sandbox in the org. A shell is the most powerful thing this API grants —
+      // it must be confined to the scoped sandbox and its children.
+      {
+        const termRoots = scopedSandboxIds(auth.scopes);
+        if (termRoots.length && !(await inScope(sandboxId, termRoots))) {
+          return new Response('forbidden: this API key is scoped to another sandbox', { status: 403 });
+        }
+      }
       // Sandbox ownership check — org callers can only terminal into their own
       // sandboxes. Admin bypasses (sees every org).
       const ok = srv.upgrade(req, { data: { sandboxId, authRole: auth.role, authOrgId: auth.orgId } as any });
@@ -1825,6 +2065,23 @@ const server = Bun.serve({
         openSandboxProxyUpstream(ws as any);
         return;
       }
+      // KEEPALIVE. Bun.serve's idleTimeout (60 s, above) applies to WebSockets, and
+      // an interactive terminal is legitimately silent for minutes: a TUI like Claude
+      // Code sitting at its prompt sends nothing and receives nothing. The socket was
+      // therefore being closed mid-session; the client reconnected, and the fresh
+      // `bash -l` printed its prompt + the echoed init line into an xterm that was
+      // still showing tmux's ALTERNATE screen — so a shell prompt appeared painted
+      // through the middle of the running TUI, and only a manual refresh (clean
+      // attach + full redraw) cleared it. Reported 2026-07-27.
+      //
+      // A ping is the right keepalive: it resets the idle timer without putting a
+      // single byte into the PTY (anything sent as data would be typed into the
+      // user's shell). Browsers cannot send pings from JS, so this has to be the
+      // server's job. Interval is well under the timeout so one dropped ping is
+      // harmless. Cleared in close() — see the paired clearInterval there.
+      (ws.data as any).keepAlive = setInterval(() => {
+        try { ws.ping(); } catch { /* socket already going away */ }
+      }, 25_000);
       const { sandboxId, authRole, authOrgId } = (ws.data as any);
       // Buffer keystrokes that arrive before the in-VM TCP socket is ready.
       // Without this, the user types as soon as they see "connected" (WS handshake
@@ -1970,6 +2227,11 @@ const server = Bun.serve({
     },
     close(ws, code, reason) {
       liveWS.delete(ws);
+      // Paired with the keepalive interval started in open(). Must run for EVERY
+      // kind (including the early-return sandbox-proxy path) — a surviving timer
+      // pins its ws forever and leaks one interval per closed connection.
+      const ka = (ws.data as any)?.keepAlive;
+      if (ka) { clearInterval(ka); (ws.data as any).keepAlive = null; }
       if ((ws.data as any)?.kind === 'sandbox-proxy') {
         closeSandboxProxyUpstream(ws as any, code, reason);
         return;

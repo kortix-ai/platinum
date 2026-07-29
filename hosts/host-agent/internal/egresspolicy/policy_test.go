@@ -1,0 +1,382 @@
+package egresspolicy
+
+import (
+	"fmt"
+	"net/netip"
+	"strings"
+	"testing"
+)
+
+func mustParse(t *testing.T, w Wire) *Policy {
+	t.Helper()
+	p, err := Parse(w)
+	if err != nil {
+		t.Fatalf("Parse(%+v): %v", w, err)
+	}
+	return p
+}
+
+func mustReject(t *testing.T, w Wire, why string) {
+	t.Helper()
+	if p, err := Parse(w); err == nil {
+		t.Fatalf("%s: expected rejection, got %+v", why, p)
+	}
+}
+
+// ── the root sink: nothing dangerous may reach nft argv ─────────────────────
+
+func TestParseRejectsNftArgvInjection(t *testing.T) {
+	// nft joins its argv into one buffer and re-parses it, so a value carrying a
+	// space or ';' would execute extra statements as root. The control plane
+	// rejects these too; this is the second, independent gate.
+	for _, evil := range []string{
+		"1.1.1.1/32 accept ; flush ruleset",
+		"1.1.1.1/32;drop",
+		"1.1.1.1/32\naccept",
+		"1.1.1.1/32 || true",
+		"$(id)", "`id`", "{1.1.1.1}", "1.1.1.1/32 counter",
+		"", " ", "1.1.1.1/32 ", " 1.1.1.1/32",
+		"::1/128", "2001:db8::/32", // v6: the rule is `ip daddr`, v4-only
+		"1.1.1", "999.1.1.1", "1.2.3.4/33", "1.2.3.4/-1",
+	} {
+		mustReject(t, Wire{V: 2, Deny: []string{evil}}, fmt.Sprintf("deny %q", evil))
+		mustReject(t, Wire{V: 2, Allow: []string{evil}, Deny: []string{AllTraffic}}, fmt.Sprintf("allow %q", evil))
+	}
+}
+
+func TestParseRejectsHostBitsAndBridgeSubnet(t *testing.T) {
+	mustReject(t, Wire{V: 2, Deny: []string{"10.1.2.3/24"}}, "host bits set")
+	mustReject(t, Wire{V: 2, Allow: []string{"10.42.0.0/16"}, Deny: []string{AllTraffic}}, "bridge subnet")
+	mustReject(t, Wire{V: 2, Allow: []string{"10.42.7.0/24"}, Deny: []string{AllTraffic}}, "inside bridge subnet")
+	mustReject(t, Wire{V: 2, Allow: []string{"10.42.1.5/32"}, Deny: []string{AllTraffic}}, "single neighbour")
+}
+
+func TestParseAcceptsBroadSupersets(t *testing.T) {
+	// "allow everything" is a legitimate policy and is indistinguishable from a
+	// superset that happens to contain the bridge. It is safe because the
+	// cross-tenant drop is rule #1 and nft is first-match-wins — asserted by
+	// TestFilterRulesAlwaysStartWithCrossTenantDrop. The control plane accepts
+	// these too (apps/api/src/api/egressCidr.ts); diverging would 500 a create
+	// that the CP already blessed.
+	for _, c := range []string{"0.0.0.0/0", "10.0.0.0/8"} {
+		p := mustParse(t, Wire{V: 2, Allow: []string{c}, Deny: []string{AllTraffic}})
+		if p.Decide("", addr("10.42.1.5")) != VerdictAllowByCIDR {
+			t.Fatalf("%s should be an allow at the policy layer", c)
+		}
+		// ...and the chain still drops the neighbour before that allow is read.
+		if first := strings.Join(p.FilterRules()[0], " "); first != "ip daddr 10.42.0.0/16 drop" {
+			t.Fatalf("%s: isolation drop not first: %q", c, first)
+		}
+	}
+}
+
+func TestParseRejectsOversizedLists(t *testing.T) {
+	big := make([]string, 65)
+	for i := range big {
+		big[i] = fmt.Sprintf("10.%d.%d.0/24", i/256, i%256)
+	}
+	mustReject(t, Wire{V: 2, Deny: big}, "65 deny entries")
+}
+
+// ── the wire sink: nothing dangerous may reach an HTTP header ───────────────
+
+func ruleWire(headers map[string]string) Wire {
+	return Wire{V: 2, Proxy: true, Rules: []Rule{{Host: "api.example.com", Headers: headers}}}
+}
+
+func TestParseRejectsHeaderSmuggling(t *testing.T) {
+	for _, v := range []string{
+		"a\r\nX-Injected: 1",
+		"a\nX-Injected: 1",
+		"a\rX: 1",
+		"a\r\n\r\nGET /admin HTTP/1.1\r\nHost: x\r\n\r\n",
+		"a\x00b", "a\x7fb", "café",
+	} {
+		mustReject(t, ruleWire(map[string]string{"X-H": v}), fmt.Sprintf("value %q", v))
+	}
+	for _, n := range []string{"X-H\r\nEvil", "X H", "X:H", "", "X\x00H", strings.Repeat("a", 65)} {
+		mustReject(t, ruleWire(map[string]string{n: "v"}), fmt.Sprintf("name %q", n))
+	}
+}
+
+func TestParseRejectsFramingHeaders(t *testing.T) {
+	// Overriding these desynchronizes the proxy↔origin stream, which is request
+	// smuggling by another route. Case must not matter.
+	for _, n := range []string{
+		"Host", "host", "HOST", "Content-Length", "content-length", "Transfer-Encoding",
+		"Connection", "Upgrade", "Keep-Alive", "TE", "Trailer", "Expect",
+		"Proxy-Authorization", "Proxy-Authenticate", "Proxy-Connection",
+	} {
+		mustReject(t, ruleWire(map[string]string{n: "x"}), "header "+n)
+	}
+}
+
+func TestParseAcceptsOrdinaryHeaders(t *testing.T) {
+	p := mustParse(t, ruleWire(map[string]string{"X-Header": "Content", "Authorization": "Bearer abc"}))
+	if got := p.RuleFor("api.example.com"); got["X-Header"] != "Content" || got["Authorization"] != "Bearer abc" {
+		t.Fatalf("headers not preserved: %v", got)
+	}
+}
+
+func TestParseRejectsTooManyHeadersAndHosts(t *testing.T) {
+	many := map[string]string{}
+	for i := 0; i < 17; i++ {
+		many[fmt.Sprintf("X-H%d", i)] = "v"
+	}
+	mustReject(t, ruleWire(many), "17 headers")
+
+	var rules []Rule
+	for i := 0; i < 33; i++ {
+		rules = append(rules, Rule{Host: fmt.Sprintf("h%d.example.com", i), Headers: map[string]string{"X-H": "v"}})
+	}
+	mustReject(t, Wire{V: 2, Proxy: true, Rules: rules}, "33 rule hosts")
+}
+
+// ── domains ─────────────────────────────────────────────────────────────────
+
+func TestNormalizeDomain(t *testing.T) {
+	for in, want := range map[string]string{
+		"API.Example.COM.":   "api.example.com",
+		"*.Foo.com":          "*.foo.com",
+		"  a.b.c  ":          "a.b.c",
+		"xn--80ak6aa92e.com": "xn--80ak6aa92e.com", // punycode passes through
+	} {
+		got, err := NormalizeDomain(in)
+		if err != nil || got != want {
+			t.Fatalf("NormalizeDomain(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	for _, bad := range []string{
+		"https://example.com", "example.com:443", "example.com/p", "exa mple.com",
+		"foo.*.com", "*foo.com", "**.foo.com", "foo..com", ".foo.com", "foo-.com",
+		"-foo.com", "foo_bar.com", "exämple.com", "*.", "*", "", "  ",
+		strings.Repeat("a", 64) + ".com",
+		"ex;ample.com", "ex$ample.com", "ex`ample.com", "ex\nample.com", "ex\x00.com",
+	} {
+		if got, err := NormalizeDomain(bad); err == nil {
+			t.Fatalf("NormalizeDomain(%q) accepted as %q", bad, got)
+		}
+	}
+}
+
+func TestMatchDomainWildcardSemantics(t *testing.T) {
+	p := mustParse(t, Wire{V: 2, Proxy: true, Deny: []string{AllTraffic},
+		Domains: []string{"example.com", "*.github.com"}})
+
+	for _, h := range []string{"example.com", "EXAMPLE.COM", "example.com.", "a.github.com", "a.b.github.com"} {
+		if !p.MatchDomain(h) {
+			t.Fatalf("expected match: %q", h)
+		}
+	}
+	for _, h := range []string{
+		"github.com",          // "*.github.com" does not match the parent itself
+		"notexample.com",      // suffix confusion
+		"example.com.evil.io", // the allowed name as a LABEL of an attacker domain
+		"evil.io",
+		"xexample.com",
+		"", " ",
+	} {
+		if p.MatchDomain(h) {
+			t.Fatalf("unexpected match: %q", h)
+		}
+	}
+}
+
+func TestDomainFilteringRequiresDefaultDeny(t *testing.T) {
+	// A domain allow-list under default-allow reads like a restriction and is
+	// not one. Refuse rather than install it.
+	mustReject(t, Wire{V: 2, Proxy: true, Domains: []string{"a.com"}}, "no deny-all")
+	mustReject(t, Wire{V: 2, Proxy: true, Domains: []string{"a.com"}, Deny: []string{"8.8.8.8/32"}}, "partial deny")
+	mustParse(t, Wire{V: 2, Proxy: true, Domains: []string{"a.com"}, Deny: []string{AllTraffic}})
+}
+
+func TestProxyFlagMustMatchContent(t *testing.T) {
+	// A policy claiming proxy=false while carrying domains would install nft
+	// rules that silently never engage; the reverse would arm a proxy for a
+	// pure-CIDR policy. Both are refused.
+	mustReject(t, Wire{V: 2, Proxy: false, Domains: []string{"a.com"}, Deny: []string{AllTraffic}}, "domains without proxy")
+	mustReject(t, Wire{V: 2, Proxy: true, Allow: []string{"1.1.1.1/32"}, Deny: []string{AllTraffic}}, "proxy without content")
+}
+
+// ── decision precedence ─────────────────────────────────────────────────────
+
+func addr(s string) netip.Addr { return netip.MustParseAddr(s) }
+
+func TestDecidePrecedence(t *testing.T) {
+	p := mustParse(t, Wire{V: 2, Deny: []string{AllTraffic}, Allow: []string{"1.1.1.1/32"}})
+	if v := p.Decide("", addr("1.1.1.1")); v != VerdictAllowByCIDR {
+		t.Fatalf("allow must beat deny: %v", v)
+	}
+	if v := p.Decide("", addr("9.9.9.9")); v != VerdictDeny {
+		t.Fatalf("default-deny must deny: %v", v)
+	}
+
+	open := mustParse(t, Wire{V: 2})
+	if v := open.Decide("", addr("9.9.9.9")); v != VerdictAllowByCIDR {
+		t.Fatalf("absent policy must allow: %v", v)
+	}
+
+	dom := mustParse(t, Wire{V: 2, Proxy: true, Deny: []string{AllTraffic}, Domains: []string{"ok.com"}})
+	if v := dom.Decide("ok.com", addr("9.9.9.9")); v != VerdictAllowByDomain {
+		t.Fatalf("domain must win over deny-all: %v", v)
+	}
+	if v := dom.Decide("bad.com", addr("9.9.9.9")); v != VerdictDeny {
+		t.Fatalf("unlisted domain must be denied: %v", v)
+	}
+	// No hostname at all (raw-IP TLS, or a hello with no SNI) falls back to the
+	// address decision — which under default-deny is a deny.
+	if v := dom.Decide("", addr("9.9.9.9")); v != VerdictDeny {
+		t.Fatalf("no-SNI under default-deny must be denied: %v", v)
+	}
+}
+
+func TestDecideUnmapsV4In6(t *testing.T) {
+	p := mustParse(t, Wire{V: 2, Deny: []string{"9.9.9.9/32"}})
+	if v := p.Decide("", netip.MustParseAddr("::ffff:9.9.9.9")); v != VerdictDeny {
+		t.Fatalf("v4-in-v6 must not dodge a deny: %v", v)
+	}
+}
+
+func TestRuleForPrefersExactOverWildcard(t *testing.T) {
+	p := mustParse(t, Wire{V: 2, Proxy: true, Rules: []Rule{
+		{Host: "*.example.com", Headers: map[string]string{"X-Which": "wild"}},
+		{Host: "api.example.com", Headers: map[string]string{"X-Which": "exact"}},
+	}})
+	if got := p.RuleFor("api.example.com")["X-Which"]; got != "exact" {
+		t.Fatalf("exact rule must win: %q", got)
+	}
+	if got := p.RuleFor("other.example.com")["X-Which"]; got != "wild" {
+		t.Fatalf("wildcard should apply: %q", got)
+	}
+	if got := p.RuleFor("example.com"); got != nil {
+		t.Fatalf("parent must not match a wildcard rule: %v", got)
+	}
+}
+
+// ── nft compilation ─────────────────────────────────────────────────────────
+
+func joined(rules [][]string) []string {
+	out := make([]string, len(rules))
+	for i, r := range rules {
+		out[i] = strings.Join(r, " ")
+	}
+	return out
+}
+
+func TestFilterRulesOrderIsTheSemantics(t *testing.T) {
+	p := mustParse(t, Wire{V: 2, Proxy: true,
+		Deny: []string{AllTraffic}, Allow: []string{"1.1.1.1/32"},
+		AllowDNS: []string{"8.8.8.8/32"}, Domains: []string{"ok.com"}})
+	got := joined(p.FilterRules())
+	want := []string{
+		"ip daddr 10.42.0.0/16 drop",              // cross-tenant, never overridable
+		"ip daddr 8.8.8.8/32 udp dport 53 accept", // resolver, :53 only
+		"ip daddr 8.8.8.8/32 tcp dport 53 accept",
+		"ip daddr 1.1.1.1/32 accept", // allow before deny → allow wins
+		"ip daddr 0.0.0.0/0 drop",
+		"accept",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d rules %v, want %d", len(got), got, len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("rule %d = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+func TestFilterRulesAlwaysStartWithCrossTenantDrop(t *testing.T) {
+	for _, w := range []Wire{
+		{V: 2},
+		{V: 2, Allow: []string{"0.0.0.0/0"}},
+		{V: 1, Mode: "allow", CIDRs: nil},
+		{V: 1, Mode: "deny", CIDRs: []string{"1.1.1.1/32"}},
+	} {
+		p := mustParse(t, w)
+		first := strings.Join(p.FilterRules()[0], " ")
+		if first != "ip daddr 10.42.0.0/16 drop" {
+			t.Fatalf("%+v: first rule is %q", w, first)
+		}
+	}
+}
+
+func TestRedirectRulesExcludeTheBridgeSubnet(t *testing.T) {
+	p := mustParse(t, Wire{V: 2, Proxy: true, Deny: []string{AllTraffic}, Domains: []string{"a.com"}})
+	got := joined(p.RedirectRules("10.42.1.5", 18050))
+	if len(got) != 1 {
+		t.Fatalf("want 1 redirect rule, got %v", got)
+	}
+	// Without the daddr exclusion, redirect (a prerouting hook) would divert
+	// sandbox→sandbox traffic past pt_xtenant and pt_l2_v1 entirely.
+	if !strings.Contains(got[0], "ip daddr != 10.42.0.0/16") {
+		t.Fatalf("redirect rule must exclude the bridge subnet: %q", got[0])
+	}
+	if !strings.Contains(got[0], "ip saddr 10.42.1.5") || !strings.Contains(got[0], "redirect to :18050") {
+		t.Fatalf("bad redirect rule: %q", got[0])
+	}
+}
+
+func TestRedirectRulesAbsentWithoutProxy(t *testing.T) {
+	p := mustParse(t, Wire{V: 2, Deny: []string{AllTraffic}, Allow: []string{"1.1.1.1/32"}})
+	if r := p.RedirectRules("10.42.1.5", 18050); r != nil {
+		t.Fatalf("pure-CIDR policy must not arm the proxy: %v", r)
+	}
+}
+
+// ── v1 compatibility ────────────────────────────────────────────────────────
+
+func TestV1TranslationMatchesTheDocumentedSemantics(t *testing.T) {
+	// mode="allow" → listed CIDRs dropped, default accept.
+	p := mustParse(t, Wire{V: 1, Mode: "allow", CIDRs: []string{"1.1.1.1/32"}})
+	if p.Decide("", addr("1.1.1.1")) != VerdictDeny || p.Decide("", addr("9.9.9.9")) != VerdictAllowByCIDR {
+		t.Fatal("v1 allow-mode mistranslated")
+	}
+	// mode="deny" → listed CIDRs accepted, default drop.
+	p = mustParse(t, Wire{V: 1, Mode: "deny", CIDRs: []string{"1.1.1.1/32"}})
+	if p.Decide("", addr("1.1.1.1")) != VerdictAllowByCIDR || p.Decide("", addr("9.9.9.9")) != VerdictDeny {
+		t.Fatal("v1 deny-mode mistranslated")
+	}
+	// Both documented kill-all forms.
+	for _, w := range []Wire{{V: 1, Mode: "deny"}, {V: 1, Mode: "allow", CIDRs: []string{AllTraffic}}} {
+		if mustParse(t, w).Decide("", addr("9.9.9.9")) != VerdictDeny {
+			t.Fatalf("%+v should kill all egress", w)
+		}
+	}
+	mustReject(t, Wire{V: 1, Mode: "nonsense"}, "bad v1 mode")
+	mustReject(t, Wire{V: 0}, "missing v1 mode")
+}
+
+func TestV1PayloadCannotSmuggleV2Fields(t *testing.T) {
+	// A v1 payload that also carries domains/rules must have them ignored, not
+	// honoured — otherwise the version gate is decorative.
+	p := mustParse(t, Wire{V: 1, Mode: "deny", CIDRs: []string{"1.1.1.1/32"},
+		Domains: []string{"evil.com"}, Proxy: true,
+		Rules: []Rule{{Host: "a.com", Headers: map[string]string{"X": "y"}}}})
+	if p.Proxy || len(p.Domains) != 0 || len(p.Rules) != 0 {
+		t.Fatalf("v1 payload leaked v2 fields: %+v", p)
+	}
+}
+
+func TestNeedsCAOnlyForTransforms(t *testing.T) {
+	dom := mustParse(t, Wire{V: 2, Proxy: true, Deny: []string{AllTraffic}, Domains: []string{"a.com"}})
+	if dom.NeedsCA() {
+		t.Fatal("domain filtering reads SNI in the clear — it must never need an MITM CA")
+	}
+	tr := mustParse(t, ruleWire(map[string]string{"X-H": "v"}))
+	if !tr.NeedsCA() {
+		t.Fatal("a transform on HTTPS requires termination")
+	}
+}
+
+func TestFingerprintIsStableAndSensitive(t *testing.T) {
+	a := mustParse(t, Wire{V: 2, Deny: []string{AllTraffic}, Allow: []string{"1.1.1.1/32", "8.8.8.8/32"}})
+	b := mustParse(t, Wire{V: 2, Deny: []string{AllTraffic}, Allow: []string{"8.8.8.8/32", "1.1.1.1/32"}})
+	if a.Fingerprint() != b.Fingerprint() {
+		t.Fatal("order must not change the fingerprint")
+	}
+	c := mustParse(t, Wire{V: 2, Deny: []string{AllTraffic}, Allow: []string{"1.1.1.1/32"}})
+	if a.Fingerprint() == c.Fingerprint() {
+		t.Fatal("a different policy must have a different fingerprint")
+	}
+}

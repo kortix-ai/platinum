@@ -9,7 +9,7 @@ import { eq, and, sql, ne, inArray } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
 import { enqueueHostCommand } from '../hostCommandPolicy';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure } from '../buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion, isBenignCommandFailure } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames } from '../seedBaker';
 import { sha256Hex, b32 } from '../crypto';
@@ -938,7 +938,17 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              AND deleted_at IS NULL
              AND (
                -- normal case: dir belongs to a sandbox assigned to this host
-               (host_id = ${id} AND state NOT IN ('deleted'))
+               (host_id = ${id} AND state NOT IN ('deleted')
+                -- ...EXCEPT an 'archived' row whose master copy is in S3. Its
+                -- jaildir is supposed to be gone (sandbox.archive removes it
+                -- after a successful upload), so one that still exists is a
+                -- leak: a restore extracted the ~40 GB dir, the boot failed,
+                -- the row fell back to 'archived', and nothing ever cleaned
+                -- up (3 such dirs on prod .121, 2026-07-25). Reaping is safe
+                -- and self-healing — a later /start re-fetches from S3, which
+                -- is exactly what an archived box does anyway. Gated on the
+                -- key actually existing, so a local-only archive is untouched.
+                AND NOT (state = 'archived' AND archive_s3_key IS NOT NULL))
                -- migration in flight: keep the partial transfer alive on the
                -- receiving host. host_id flips to target only AFTER step 3 of
                -- migrateSandbox; without this clause the target's heartbeat
@@ -972,6 +982,18 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
            WHERE sandbox_id = ANY(${arrLit}::text[])
              AND host_id    = ${id}
              AND op         = 'sandbox.warm_chunks'
+             AND status     IN ('pending', 'in_progress')
+           UNION
+          -- Unarchive in flight: tar is writing vms/<id>/ RIGHT NOW (p50 111 s,
+          -- max 1985 s on prod — several heartbeats wide). The archived-row
+          -- clause above would otherwise reap a half-extracted rootfs mid-write,
+          -- turning a slow restore into a corrupt one. Belt-and-braces: /start
+          -- flips the row to 'unarchiving' first, so this only matters if that
+          -- update is lost or rolled back.
+          SELECT sandbox_id AS id FROM ${hostCommands}
+           WHERE sandbox_id = ANY(${arrLit}::text[])
+             AND host_id    = ${id}
+             AND op         = 'sandbox.unarchive'
              AND status     IN ('pending', 'in_progress')
         `);
         const keep = new Set((keepRows as any[]).map(r => r.id));
@@ -1378,8 +1400,57 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // root cause of the 503 "no capacity" errors under burst load — failed creates
         // kept their cpu/ram allocation forever.
         if (u.state === 'stopped' || u.state === 'deleted' || u.state === 'failed-start') {
-          upd.stoppedAt = new Date();
+          const stoppedAt = new Date();
+          upd.stoppedAt = stoppedAt;
           const [sbx] = await tx.select().from(sandboxes).where(eq(sandboxes.id, u.sandboxId)).limit(1);
+          // RESIDUAL FLUSH. This is the single place every stop funnels through
+          // (user /stop, /pause, auto-stop, the negative-balance reaper, drain), so
+          // the interval is closed out here rather than at six separate claim sites.
+          //
+          // Without it, everything since the last 60s sample was simply lost: the
+          // compute base is floored at started_at, which is re-stamped on the next
+          // transition to running, so the pre-stop remainder could never be billed.
+          // That also made a stop/start loop timed just under the tick approach a
+          // $0 compute bill, and the tick phase is discoverable through
+          // GET /v1/sandboxes/:id/usage.
+          //
+          // Compute only for a real running -> stopped transition. 'deleted' was
+          // already closed out by the delete handler (the watermark's finalized_at
+          // makes this a no-op), and a 'failed-start' box is not terminal — it can
+          // still be resized or restarted.
+          if (u.state === 'stopped' && sbx) {
+            const { finalizeInterval, isComputeState } = await import('../billingFinalize');
+            // AWAITED, and settled inside THIS transaction. Fire-and-forget was a
+            // straight revenue hole: the residual was metered by a promise nobody
+            // waited on, whose result nobody read, and which charged nothing at
+            // all. The debit now commits with the state transition, under a
+            // SAVEPOINT so a billing failure rolls back only the billing — a stop
+            // that cannot be charged must still complete, or the box wedges in
+            // 'stopping' and accrues compute forever.
+            try {
+              const flush = await finalizeInterval({
+                spec: { sandboxId: sbx.id, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
+                        cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
+                endAt: stoppedAt,
+                // Pre-transition state, read BEFORE the UPDATE. A failed
+                // sandbox.resize_boot is rewritten from 'failed-start' to 'stopped'
+                // upstream, and /resize only accepts an already-stopped box, so an
+                // unconditional true billed phantom cpu+ram for a box never running.
+                computeUntil: isComputeState(sbx.state),
+                terminal: false,
+                tx,
+              });
+              if (flush.billed) {
+                console.log(`[billing] stop flush ${sbx.id} compute=${flush.computeSecs}s storage=${flush.storageSecs}s ` +
+                            `micros=${Math.round(flush.micros)} debited=${flush.debitedMicros}`);
+              }
+            } catch (e: any) {
+              // Visible and actionable: the interval was NOT claimed (the
+              // savepoint rolled the watermark back with it), so this is money
+              // owed that no later cycle will pick up on its own.
+              console.error(`[billing] stop flush FAILED for ${sbx.id} — residual unbilled: ${e?.message ?? e}`);
+            }
+          }
           if (sbx?.hostId) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0, tx);
           // On delete OR failed-start: detach any attached volumes.
           if (u.state === 'deleted' || u.state === 'failed-start') {
@@ -1432,13 +1503,19 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // when applicable. Non-blocking — never delays the response.
     if (origCmd && body.status === 'failed') {
       const { recordHostEvent } = await import('../hostEvents');
+      // A backup that found its sandbox already stopped/deleted is a benign race,
+      // not an incident — it is still RECORDED on the timeline, just at 'warn' so
+      // it never pages. Only 'error' reaches Better Stack (hostEvents.shouldCapture).
+      // 25 of 26 such failures in 7 days were this race; alerting on healthy
+      // behaviour is how a channel gets ignored. See isBenignCommandFailure.
+      const benign = isBenignCommandFailure(origCmd.op, body.errorMessage);
       recordHostEvent({
         hostId,
         sandboxId: origCmd.sandboxId,
-        kind: 'cmd_failed',
-        severity: 'error',
+        kind: benign ? 'cmd_failed_benign' : 'cmd_failed',
+        severity: benign ? 'warn' : 'error',
         message: `${origCmd.op}: ${body.errorMessage ?? 'no error message'}`,
-        context: { commandId: origCmd.id, op: origCmd.op, attempts: attemptsAfter, errorMessage: body.errorMessage },
+        context: { commandId: origCmd.id, op: origCmd.op, attempts: attemptsAfter, errorMessage: body.errorMessage, benign },
       });
     }
     if (body.sandboxStateUpdate?.state === 'failed-start') {
@@ -1590,9 +1667,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // file can materialize it from S3. Legacy host-pinned templates
       // (where host-agent had no S3 configured) leave these undefined and
       // keep working via the hostId pin.
+      // A FAILED template must always carry a reason — see
+      // buildLogsForCompletion for why `?? body.errorMessage` was not enough.
       const updateSet: Record<string, unknown> = {
         state: isDone ? 'ready' : 'failed',
-        buildLogs: (r.buildLogs as string) ?? body.errorMessage ?? null,
+        buildLogs: buildLogsForCompletion(isDone, r.buildLogs, body.errorMessage),
         contentHash: contentHash ?? null,
       };
       // P8 size recording (2026-07-25, inert): dedicated column for the

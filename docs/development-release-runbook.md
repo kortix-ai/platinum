@@ -1,0 +1,323 @@
+# Development and release runbook
+
+This runbook defines Platinum's development, staging, and production flow. It is
+the internal operator reference for humans and autonomous agents.
+
+## Release model
+
+Every change starts on a feature branch and reaches `main` through a pull
+request. Each release branch corresponds to one isolated runtime environment.
+
+```text
+feature branch
+      |
+      v
+ pull request
+      |
+      v
+ main --------> staging --------> prod
+ Development     Staging          Production
+ automatic       manual promote   manual promote
+```
+
+| Lane | Branch | GitHub Environment | Public API | Public web | Sandbox domain | Profile |
+| --- | --- | --- | --- | --- | --- | --- |
+| Development | `main` | `Development` | `api-dev.platinum.dev` | `dev.platinum.dev` | `*.sbx-dev.platinum.dev` | `.env.dev` |
+| Staging | `staging` | `Staging` | `api-staging.platinum.dev` | `staging.platinum.dev` | `*.sbx-staging.platinum.dev` | `.env.staging` |
+| Production | `prod` | `Production` | `api.platinum.dev` | `platinum.dev` | `*.sbx.platinum.dev` | `.env.prod` |
+
+The profiles live in `apps/api`. Each profile uses a distinct dotenvx keypair,
+database, host inventory, public URL set, namespace, and smoke token.
+
+GitHub Environment deployment policies bind:
+
+- `Development` to `main`;
+- `Staging` to `staging`;
+- `Production` to `prod`.
+
+`main` requires a pull request and required checks. `main`, `staging`, and
+`prod` block deletion and force-pushes. The release branches must remain a
+single fast-forward history.
+
+## First-time setup
+
+Install the local secret gate and authenticate to the team dotenvx vault:
+
+```bash
+bash infra/install-git-hooks.sh
+curl -sfS https://dotenvx.sh/armor | sh
+dotenvx-armor login
+cd apps/api
+bun install
+bun run env:check
+bun run env:pull dev
+bun run dev
+```
+
+`env:check` must report that Development, Staging, and Production decrypt and
+that their keypairs are distinct. `env:pull dev` writes plaintext only to the
+ignored `apps/api/.env.local`.
+
+Use `bun run dev:dev-env` when plaintext must not be materialized. Do not use
+`dev:staging-env` or `dev:prod-env` for normal development. Those commands
+connect local code to shared data and integrations.
+
+Read [`env-management.md`](env-management.md) for key rotation, adding values,
+drift checks, and leak response.
+
+## Daily development
+
+Start from the latest remote development line:
+
+```bash
+git fetch origin
+git switch -c <type>/<short-name> origin/main
+cd apps/api
+bun install
+bun run env:check
+bun run env:pull dev
+bun run dev
+```
+
+Make the narrowest change that solves the task. Run the relevant local tests,
+then push the feature branch and open a pull request into `main`.
+
+When an application or deployment change merges, the `main` push starts:
+
+1. the blocking test workflow;
+2. the Development control-plane deployment;
+3. database migrations;
+4. a sequential blue-green node rollout;
+5. an exact-version check on every configured node;
+6. public and authenticated Development smoke checks.
+
+Vercel separately builds the `main` web commit for `dev.platinum.dev`.
+
+## Promote Development to Staging
+
+Promote a known `main` SHA. Blank `sha` means the current `main` head.
+
+```bash
+git fetch origin
+target="$(git rev-parse origin/main)"
+gh workflow run promote-staging.yml --ref main -f sha="$target"
+gh run list --workflow promote-staging.yml --limit 5
+```
+
+The workflow checks that the target belongs to `main`, fast-forwards `staging`,
+dispatches `deploy-cp.yml` on `staging`, finds the downstream run for the exact
+SHA, and waits for it. A failed Staging deploy makes the promotion red.
+
+Do not continue to Production until:
+
+- the promotion workflow is green;
+- `origin/staging` equals the intended SHA;
+- the linked Staging deploy is green;
+- the Staging API and web app serve the intended build;
+- any changed sandbox routing passes wildcard TLS and runtime checks.
+
+## Promote Staging to Production
+
+Production can only receive a commit already on `staging`. Dispatch this
+workflow from the `prod` ref so GitHub applies the Production environment gate.
+
+```bash
+git fetch origin
+target="$(git rev-parse origin/staging)"
+gh workflow run promote-prod.yml --ref prod -f sha="$target"
+gh run list --workflow promote-prod.yml --limit 5
+```
+
+The workflow fast-forwards `prod`, dispatches `deploy-cp.yml` on `prod`, binds
+to the exact downstream run, and waits for all deployment and smoke gates.
+
+Never merge an unrelated commit directly to `prod`. Never release a candidate
+because it is merely the latest commit. Confirm the candidate contains the
+requested feature, fix, or exact pull request.
+
+## What the deploy workflow guarantees
+
+`.github/workflows/deploy-cp.yml` maps:
+
+```text
+main     -> Development -> profile dev
+staging  -> Staging     -> profile staging
+prod     -> Production  -> profile prod
+```
+
+Each GitHub Environment supplies:
+
+| Setting | Type | Purpose |
+| --- | --- | --- |
+| `CP_HOSTS` | variable | `alias=user@address` control-plane targets |
+| `CP_KNOWN_HOSTS` | variable | pinned SSH host keys |
+| `DOTENV_PRIVATE_KEY` | secret | matching profile decryption key |
+| `PT_SMOKE_TOKEN` | secret | lane-specific authenticated smoke |
+| `CP_DEPLOY_SSH_KEY` | secret override | lane-specific deploy identity when needed |
+
+The repository-level `CP_DEPLOY_SSH_KEY` is the default. Staging currently uses
+an environment override.
+
+The deploy renders the selected ciphertext profile to `/etc/platinum.env`,
+applies both migration systems, and starts the inactive color. It only swaps
+traffic after health and exact-version checks pass. A broken incoming color
+leaves the old color serving.
+
+The post-deploy smoke checks:
+
+- `/health` returns `200` with `status: ok`;
+- `/` returns the Platinum API manifest;
+- unauthenticated `/v1/sandboxes` returns `401` or `403` with a machine code;
+- authenticated `/v1/sandboxes` returns `200`;
+- every control-plane node serves the requested git SHA.
+
+## Web, DNS, and TLS
+
+Vercel owns the web deployments:
+
+| Branch | Domain |
+| --- | --- |
+| `main` | `dev.platinum.dev` |
+| `staging` | `staging.platinum.dev` |
+| `prod` | `platinum.dev` |
+
+Cloudflare owns the public DNS zone. Current routing includes:
+
+- `dev.platinum.dev` and `staging.platinum.dev` to Vercel;
+- `api-dev.platinum.dev`, `api-staging.platinum.dev`, and `api.platinum.dev`
+  through Cloudflare to their control planes;
+- `*.sbx-staging.platinum.dev` directly to the Staging Scaleway sandbox host.
+
+The Staging sandbox wildcard is DNS-only. Caddy on the host terminates TLS and
+routes the API plus sandbox wildcard. Its Let's Encrypt wildcard certificate
+renews through Certbot's systemd timer.
+
+The current Staging sandbox host is the Scaleway machine at `51.159.165.90`.
+The canonical control-plane target remains the Staging GitHub Environment's
+`CP_HOSTS` value. Update GitHub and DNS together when the machine changes.
+
+Host replacement has one known reproducibility gap: the current Caddy and
+Certbot bootstrap is not fully encoded in repository provisioning automation.
+Before deleting or replacing this machine, capture and codify that bootstrap.
+
+## Safe verification
+
+Confirm branch ancestry and exact heads:
+
+```bash
+git fetch origin
+git rev-parse origin/main origin/staging origin/prod
+git rev-list --left-right --count origin/staging...origin/main
+git rev-list --left-right --count origin/prod...origin/staging
+```
+
+Confirm recent promotions and deployments:
+
+```bash
+gh run list --workflow promote-staging.yml --limit 5
+gh run list --workflow promote-prod.yml --limit 5
+gh run list --workflow deploy-cp.yml --limit 10
+```
+
+Confirm the public API contract:
+
+```bash
+for base in \
+  https://api-dev.platinum.dev \
+  https://api-staging.platinum.dev \
+  https://api.platinum.dev
+do
+  curl -fsS "$base/health"
+  curl -fsS "$base/"
+  curl -sS -o /dev/null -w '%{http_code}\n' "$base/v1/sandboxes"
+done
+```
+
+Use the manual `Smoke` workflow for a full authenticated and exact-version
+check. Select the matching environment and provide the full expected SHA.
+
+Inspect GitHub configuration without reading secret values:
+
+```bash
+gh api repos/kortix-ai/platinum/environments \
+  --jq '.environments[].name'
+gh api repos/kortix-ai/platinum/environments/Staging/secrets \
+  --jq '.secrets[].name'
+gh api repos/kortix-ai/platinum/environments/Staging/variables \
+  --jq '.variables[].name'
+```
+
+## Failure and rollback
+
+If a deploy fails, do not advance the next lane. Read the exact downstream
+deploy linked by the promotion run. Fix the cause on a feature branch and merge
+the fix into `main`.
+
+To roll back application code:
+
+1. revert the bad change on a new branch from `main`;
+2. merge the revert through a pull request;
+3. wait for Development proof;
+4. promote the revert to Staging;
+5. verify Staging;
+6. promote the revert to Production.
+
+Do not reset, rewrite, or force-push release branches. Database migrations are
+append-only and expand-only. A code rollback must tolerate the migrated schema.
+
+Retrying `deploy-cp.yml` on the same branch is valid when the code is correct
+and the failure was transient. The workflow still reruns tests, exact-version
+proof, and smoke checks.
+
+## Credential handling
+
+Never commit or document credential values. Do not put long-lived credentials
+in `.zshrc`, shell history, command arguments, screenshots, or agent prompts.
+
+The operator Mac stores the Cloudflare Global API Key in the macOS Keychain
+under service `kortix.cloudflare.global-api-key`. Scripts should read it at
+runtime without echoing it.
+
+The Global API Key was exposed during setup. Replace it with a scoped Cloudflare
+API token limited to Zone Read and DNS Edit for `platinum.dev`. Then:
+
+1. replace the Staging Certbot credential with `dns_cloudflare_api_token`;
+2. run a real `certbot renew --dry-run`;
+3. rotate or revoke the exposed Global API Key;
+4. update the Keychain entry if emergency global-key access remains necessary.
+
+The current Staging Certbot credential file is root-only at
+`/root/.secrets/certbot/cloudflare.ini`. Never copy it into this repository.
+
+When a repository secret leaks, rotate every value at its provider first. Then
+remove the file, confirm the ignore and secret-scan gates, and decide whether
+history cleanup plus a GitHub Support object purge is warranted.
+
+## Last verified baseline
+
+This is a dated evidence snapshot, not a substitute for current verification.
+
+On 2026-07-26:
+
+- `main`, `staging`, and `prod` all pointed to
+  `97ddd790a4a0c52332e69f0e163835a637dc39d5`;
+- branch divergence was zero in both promotion steps;
+- Development deploy
+  [30203989955](https://github.com/kortix-ai/platinum/actions/runs/30203989955)
+  passed;
+- Staging promotion
+  [30204071825](https://github.com/kortix-ai/platinum/actions/runs/30204071825)
+  and deploy
+  [30204078117](https://github.com/kortix-ai/platinum/actions/runs/30204078117)
+  passed;
+- Production promotion
+  [30204175598](https://github.com/kortix-ai/platinum/actions/runs/30204175598)
+  and deploy
+  [30204183395](https://github.com/kortix-ai/platinum/actions/runs/30204183395)
+  passed;
+- all three public APIs passed health, manifest, auth-gate, and authenticated
+  smoke checks;
+- the Staging wildcard certificate and renewal dry-run passed;
+- the Vercel deployments for all three branch SHAs were ready.
+
+Refresh this section only after proving the complete flow again.

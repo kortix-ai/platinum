@@ -11,7 +11,7 @@
 import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
-import { makeOrg, makeTemplate, makeSandbox } from './test/factories';
+import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
 import { sampleUptime, MAX_SAMPLE_SECS } from './billing';
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -30,9 +30,17 @@ async function seed(opts: { state?: string; anchorSecsAgo?: number | null; start
   if (opts.pool) await pg!`UPDATE sandboxes SET metadata = ${pg!.json({ pool: 'true' })} WHERE id = ${id}`;
   if (opts.deleted) await pg!`UPDATE sandboxes SET deleted_at = now() WHERE id = ${id}`;
   if (opts.anchorSecsAgo != null) {
+    // Keep the create event (readers still surface it) but the BILLING ANCHOR is
+    // sandbox_billing_watermark now, not MAX(billing_events.ts). The watermark is
+    // claimed by compare-and-swap in the same transaction as the insert, which is
+    // what makes two concurrent samplers unable to bill the same seconds twice.
     await pg!`INSERT INTO billing_events (id, org_id, sandbox_id, event_type, size_class, quantity, unit_price_micros, ts)
               VALUES (${'bill_seed_' + id}, ${ORG}, ${id}, 'sandbox.create', '1vcpu_512mb_2gb', 1, 0,
                       now() - (${opts.anchorSecsAgo} || ' seconds')::interval)`;
+    await pg!`UPDATE sandbox_billing_watermark
+                 SET billed_through = now() - (${opts.anchorSecsAgo} || ' seconds')::interval,
+                     storage_billed_through = now() - (${opts.anchorSecsAgo} || ' seconds')::interval
+               WHERE sandbox_id = ${id}`;
   }
   return id;
 }
@@ -60,11 +68,12 @@ afterAll(async () => {
   if (!pg) return;
   for (const id of SBX) {
     await pg`DELETE FROM billing_events WHERE sandbox_id = ${id}`;
+    await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`;
     await pg`DELETE FROM sandboxes WHERE id = ${id}`;
   }
   await pg`DELETE FROM billing_events WHERE org_id = ${ORG}`;
   await pg`DELETE FROM templates WHERE id = ${TPL}`;
-  await pg`DELETE FROM bauth_organization WHERE id = ${ORG}`;   // cascades credit rows
+  await cleanupOrg(pg, ORG);
   await pg.end();
 });
 

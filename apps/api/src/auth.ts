@@ -261,18 +261,21 @@ async function authenticateInner(token: string): Promise<AuthCtx | null> {
     // Expiry: an expired key authenticates as nobody (401), same as revoked.
     // NULL expires_at = never expires (every legacy key).
     if (key.expiresAt && key.expiresAt.getTime() <= Date.now()) return null;
-    if (shouldTouch('key:' + key.id)) {
-      db.update(apiKeys).set({ lastUsedAt: new Date() }).where(eq(apiKeys.id, key.id))
-        .execute().catch(() => {});  // UX hint, not load-bearing
-    }
-    // If this key was minted by a user, surface their org-role.
+    // A user-attributed key is valid only while its creator is still a member
+    // of the key's org. Member removal used to leave every key they minted
+    // usable indefinitely; the optional orgRole below then failed open.
     let orgRole: AuthCtx['orgRole'];
     if (key.userId) {
       const [m] = await db.select().from(bauthMember).where(and(
         eq(bauthMember.organizationId, key.orgId),
         eq(bauthMember.userId, key.userId),
       )).limit(1);
-      orgRole = m?.role as AuthCtx['orgRole'];
+      if (!m) return null;
+      orgRole = m.role as AuthCtx['orgRole'];
+    }
+    if (shouldTouch('key:' + key.id)) {
+      db.update(apiKeys).set({ lastUsedAt: new Date() }).where(eq(apiKeys.id, key.id))
+        .execute().catch(() => {});  // UX hint, not load-bearing
     }
     // Host-bound keys (minted by /register when authed by a bootstrap token,
     // scoped to ['host:*']) carry the dedicated 'host' role — enough to pass

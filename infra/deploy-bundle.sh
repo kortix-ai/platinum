@@ -50,6 +50,34 @@ fi
 for CP_HOST in "${CP_HOSTS[@]}"; do
 log "── $CP_HOST ──"
 
+# 2a. Render /etc/platinum.env from the encrypted profile that matches this CP
+# (apps/api/.env.dev | .env.staging | .env.prod). OPT-IN: it only runs when the matching
+# DOTENV_PRIVATE_KEY_* is available, so a deploy from a machine without the key
+# leaves the hand-managed file exactly as it is — the pre-dotenvx behaviour.
+# infra/env.sh refuses to drop a key the box already has, and blue-green means
+# a bad env only fails the incoming color while the old one keeps serving.
+# See docs/env-management.md.
+# (a `case` inside ${VAR:-$(...)} trips bash's parser on the pattern's `)` —
+# keep this as a plain if/elif)
+ENV_PROFILE="${PT_ENV_PROFILE:-}"
+if [ -z "$ENV_PROFILE" ]; then
+  case "$CP_HOST" in
+    dev-cp*|dnah-cp*) ENV_PROFILE=dev ;;
+    staging-cp*)      ENV_PROFILE=staging ;;
+    pt-cp*)           ENV_PROFILE=prod ;;
+  esac
+fi
+if [ -n "$ENV_PROFILE" ]; then
+  ENV_KEYVAR="DOTENV_PRIVATE_KEY_$(echo "$ENV_PROFILE" | tr '[:lower:]' '[:upper:]')"
+  if [ -n "${!ENV_KEYVAR:-}" ] || grep -q "^$ENV_KEYVAR=" apps/api/.env.keys 2>/dev/null; then
+    log "rendering /etc/platinum.env ← apps/api/.env.$ENV_PROFILE"
+    PT_DEV_CP_SSH="$CP_HOST" PT_STAGING_CP_SSH="$CP_HOST" PT_PROD_CP_SSH="$CP_HOST" \
+      infra/env.sh render "$ENV_PROFILE" --apply
+  else
+    log "no $ENV_KEYVAR — leaving /etc/platinum.env untouched"
+  fi
+fi
+
 # 2. Stage source + binaries on the CP
 log "staging tree → $CP_HOST:/tmp/platinum-deploy/"
 ssh "$CP_HOST" 'mkdir -p /tmp/platinum-deploy' >/dev/null
@@ -58,7 +86,13 @@ rsync -aqz \
   --exclude 'node_modules/' \
   --exclude '*.linux-amd64' \
   --exclude 'host-agent.linux-amd64' \
+  --exclude '.env.keys' \
+  --exclude '.env.local' \
   "$REPO_ROOT/" "$CP_HOST:/tmp/platinum-deploy/"
+# .env.keys / .env.local are excluded deliberately: the box gets the RENDERED
+# /etc/platinum.env, never the private keys that decrypt every environment, and
+# never an operator's local plaintext. The encrypted profiles do ship — they're
+# ciphertext, and having them on the box makes `infra/env.sh diff` runnable there.
 
 # 3. Swap into place via sudo. The rsync-into-/opt/platinum keeps the dest's
 # node_modules (we use --filter 'protect') so there is no dependency-free window
@@ -145,29 +179,77 @@ systemctl enable --now platinum-alert-cron.timer
 # build depends on MUST be applied before that build takes traffic. Our
 # migrations are expand-only (ADD COLUMN / CREATE INDEX … IF NOT EXISTS), so the
 # still-live OLD color tolerates the additive change during the window, and the
-# NEW color finds the columns it needs the instant cp-swap promotes it. This is
-# the versioned migrator (apps/api/src/db/migrate.ts): it applies only committed
-# drizzle/migrations/*.sql not yet in __drizzle_migrations and is a no-op when
-# nothing is pending. Under \`set -e\` a failure here ABORTS the deploy before
-# the swap — so schema-broken code never reaches the swap's health gate (which
-# only probes /health and would otherwise pass a broken build, exactly how a
-# missing 'sandboxes.name' migration once shipped a 500 to prod).
+# NEW color finds the columns/indexes it needs the instant cp-swap promotes it.
+#
+# There are TWO committed migration lanes and both are load-bearing:
+#   1. drizzle/migrations/*.sql — checksum-tracked by src/db/migrate.ts
+#   2. migrations/*.sql         — idempotent operational SQL, including
+#      CREATE INDEX CONCURRENTLY that cannot run inside Drizzle's transaction
+#
+# Under \`set -e\`, failure in either lane ABORTS before the swap. Running only
+# lane 1 previously deployed billing code while its concurrent idempotency index
+# was absent, leaving retries able to double-apply credit ledger entries.
 echo "▶ applying DB migrations (expand-only) before swap"
-# Resolve the DB url from the LIVE CP process first — that's the value systemd
-# actually loaded (already unquoted/expanded), so it can't drift from what the
-# app uses. Fall back to the env file only for a cold first-deploy when no CP is
-# running yet (strip any surrounding quotes systemd would otherwise have eaten).
-PT_PID=\$(pgrep -f 'src/server.ts' | head -1)
-PT_DBURL=\$(tr '\0' '\n' < /proc/\$PT_PID/environ 2>/dev/null | grep -m1 '^DATABASE_URL=' | cut -d= -f2-)
+# Resolve the DB URL from the env file we just rendered. It is the source of
+# truth for THIS release and may intentionally change roles/endpoints between
+# deploys. Reading an arbitrary existing src/server.ts PID first can select
+# the outgoing blue/green color and run migrations with stale, non-owner
+# credentials. Fall back to a live process only for legacy hand-managed boxes
+# whose env file does not contain DATABASE_URL.
+PT_DBURL=\$(grep -m1 '^DATABASE_URL=' /etc/platinum.env | cut -d= -f2- | tr -d '"')
 if [ -z "\$PT_DBURL" ]; then
-  PT_DBURL=\$(grep -m1 '^DATABASE_URL=' /etc/platinum.env | cut -d= -f2- | tr -d '"')
+  PT_PID=\$(pgrep -f 'src/server.ts' | head -1)
+  PT_DBURL=\$(tr '\0' '\n' < /proc/\$PT_PID/environ 2>/dev/null | grep -m1 '^DATABASE_URL=' | cut -d= -f2-)
 fi
 if [ -z "\$PT_DBURL" ]; then echo "FATAL: cannot resolve DATABASE_URL for migrate" >&2; exit 1; fi
+
+# The original single-box installs use PostgreSQL on loopback. Some historical
+# tables on those boxes were created by the postgres OS role before
+# platinum_admin became the application role, so replaying otherwise-idempotent
+# DDL as platinum_admin can fail with "must be owner of table". Use local peer
+# auth as postgres for the hand-written DDL lane. Managed/external databases
+# continue to use the profile's migration-capable DATABASE_URL.
+PT_DBHOST=\$(DATABASE_URL="\$PT_DBURL" /root/.bun/bin/bun -e \
+  'const u = new URL(process.env.DATABASE_URL); console.log(u.hostname)')
+PT_DBNAME=\$(DATABASE_URL="\$PT_DBURL" /root/.bun/bin/bun -e \
+  'const u = new URL(process.env.DATABASE_URL); console.log(decodeURIComponent(u.pathname.slice(1)))')
+if [ -z "\$PT_DBNAME" ]; then echo "FATAL: DATABASE_URL has no database name" >&2; exit 1; fi
+case "\$PT_DBHOST" in
+  127.0.0.1|localhost|::1)
+    echo "▶ local PostgreSQL detected — operational DDL uses the postgres owner role"
+    PT_PSQL=(runuser -u postgres -- psql -d "\$PT_DBNAME")
+    ;;
+  *)
+    # Remote/managed PostgreSQL boxes do not necessarily have a local server
+    # package, so `psql` may be absent even though the Bun driver can run the
+    # versioned migration lane. Reconcile the client dependency here before
+    # touching the operational DDL lane. This keeps a fresh CP host deployable
+    # without a one-off bootstrap command and still fails closed if apt fails.
+    if ! command -v psql >/dev/null 2>&1; then
+      echo "▶ installing PostgreSQL client for remote operational migrations"
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update -qq
+      apt-get install -y -qq postgresql-client
+    fi
+    PT_PSQL=(psql "\$PT_DBURL")
+    ;;
+esac
+
 # PT_MIGRATE_LOCK_TIMEOUT bounds how long a migration WAITS for a lock before
 # aborting the deploy (before the swap, with the batch rolled back). Raise it for
 # a known-heavy migration without editing this script:
 #   PT_MIGRATE_LOCK_TIMEOUT=60s bash infra/deploy-bundle.sh …
 ( cd /opt/platinum/apps/api && DATABASE_URL="\$PT_DBURL" PT_MIGRATE_LOCK_TIMEOUT="${PT_MIGRATE_LOCK_TIMEOUT:-10s}" /root/.bun/bin/bun src/db/migrate.ts )
+
+echo "▶ applying operational DB migrations (idempotent, non-transactional)"
+for migration in /opt/platinum/apps/api/migrations/*.sql; do
+  # One-shot legacy data cutover: it intentionally drops its source tables and
+  # is not contractually re-runnable. All other hand migrations are enforced as
+  # idempotent by db-migrations.yml and are safe on every deploy.
+  case "\$migration" in */bauth_cutover.sql) echo "  skip \$(basename "\$migration") (one-shot legacy cutover)"; continue;; esac
+  echo "  apply \$(basename "\$migration")"
+  "\${PT_PSQL[@]}" -v ON_ERROR_STOP=1 -f "\$migration"
+done
 
 bash /opt/platinum/infra/cp-swap.sh
 EOF

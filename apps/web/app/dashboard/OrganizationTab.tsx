@@ -10,12 +10,16 @@
 // it stays decoupled from that file.
 
 import React, { useCallback, useEffect, useState } from 'react';
+import { DatePicker } from '@/components/date-picker';
 import { Avatar } from './Avatar';
+import { PlanPanel } from './PlanPanel';
 
 // ── shared shapes (mirror what page.tsx already provides) ──────────────────
 export type OrgApi = {
   get: (path: string, opts?: unknown) => Promise<any>;
-  post: (path: string, body?: unknown) => Promise<any>;
+  // The third arg is page.tsx's per-call options (e.g. `{ quiet: true }` to
+  // suppress the automatic error toast); it was missing from this signature.
+  post: (path: string, body?: unknown, opts?: unknown) => Promise<any>;
   patch: (path: string, body?: unknown) => Promise<any>;
   put: (path: string, raw?: unknown) => Promise<any>;
   del: (path: string) => Promise<any>;
@@ -85,6 +89,9 @@ export type ReceivedInvite = {
 export type OrgQuotaField = { used: number; cap: number };
 export type OrgQuota = {
   tier: string | null;
+  // Set while the org is suspended (a reversible admin freeze). null otherwise.
+  // Rides on the quota payload because that's already fetched on this page.
+  suspended?: { reason: string; expiresAt: string } | null;
   // Sandbox count is DERIVED (pool ÷ per-sandbox min); cap null = unlimited (enterprise).
   sandboxes: { used: number; cap: number | null };
   inflight: OrgQuotaField;
@@ -107,6 +114,10 @@ export type OrganizationTabProps = {
   authedAt?: number;
   onAuthedAtBump?: () => void;
   onRefreshMe?: () => void;
+  // A platform admin (me.role === 'admin') is billing-capable everywhere else in
+  // the dashboard, so they may read the plan even when their org role is member.
+  // Optional: the tab works unchanged when the caller does not pass it.
+  platformAdmin?: boolean;
   // Which slice to render. 'organization' (default) = active org + quota +
   // create/join. 'members' = the members roster + invites. Members got its own
   // sidebar tab; both views share this component's data-loading + handlers.
@@ -218,6 +229,75 @@ function ResourceRow({ label, used, cap, unit, has }: {
 }
 
 // A small framed chip — neutral by default, accent for the caller's own role.
+// Inline editor for a pending invite: role and expiry, saved with one PATCH.
+// The picker is bounded to [today, today + 7d] because the server caps a new
+// expiry at the same TTL a fresh invite gets — better to make the out-of-range
+// date unpickable than to explain a 400 afterwards.
+//
+// `iso()` is UTC-based (toISOString) ON PURPOSE here, unlike the local-time
+// formatting in lib/date-value.ts: save() sends `${date}T23:59:59.000Z`, so the
+// bound has to be measured on the same UTC axis as the payload. Formatting it
+// locally would let a user west of UTC pick a date whose 23:59:59Z has already
+// passed, which the server rejects as a non-future expiry. <DatePicker> treats
+// min/max as opaque YYYY-MM-DD strings and compares them lexically, so passing
+// these through changes nothing.
+function InviteEditor({ invite, busy, onSave, onCancel }: {
+  invite: OrgInvite;
+  busy: boolean;
+  onSave: (patch: { role?: string; expiresAt?: string }) => void;
+  onCancel: () => void;
+}) {
+  const [role, setRole] = useState(String(invite.role ?? 'member'));
+  const iso = (d: Date) => d.toISOString().slice(0, 10);
+  const today = new Date();
+  const maxDate = new Date(today.getTime() + 7 * 24 * 60 * 60 * 1000);
+  const [date, setDate] = useState(invite.expiresAt ? iso(new Date(invite.expiresAt)) : iso(maxDate));
+
+  const save = () => {
+    const patch: { role?: string; expiresAt?: string } = {};
+    if (role !== String(invite.role ?? 'member')) patch.role = role;
+    // Send end-of-day so picking "today" doesn't resolve to a midnight already
+    // in the past, which the server would reject as a non-future expiry.
+    const picked = new Date(`${date}T23:59:59.000Z`);
+    if (!invite.expiresAt || picked.getTime() !== new Date(invite.expiresAt).getTime()) {
+      patch.expiresAt = picked.toISOString();
+    }
+    if (!patch.role && !patch.expiresAt) { onCancel(); return; }
+    onSave(patch);
+  };
+
+  return (
+    <span className="flex items-center gap-1.5">
+      <select
+        value={role}
+        onChange={(e) => setRole(e.target.value)}
+        aria-label="Invite role"
+        className="input !h-auto py-0 px-1 text-[11px]"
+      >
+        <option value="member">member</option>
+        <option value="admin">admin</option>
+      </select>
+      {/* clearable={false}: an expiry is required here — save() would build
+          `new Date('T23:59:59.000Z')` from an empty value and throw on
+          .toISOString(). Nothing else in this editor offers a "no expiry". */}
+      <DatePicker
+        compact
+        clearable={false}
+        value={date}
+        min={iso(today)}
+        max={iso(maxDate)}
+        onChange={setDate}
+        aria-label="Invite expiry"
+        className="!h-auto py-0 px-1 text-[11px]"
+      />
+      <button onClick={save} disabled={busy} className="btn-primary text-[11px] py-0 px-1.5 disabled:opacity-40">
+        {busy ? '…' : 'save'}
+      </button>
+      <button onClick={onCancel} disabled={busy} className="btn-ghost text-[11px] py-0 px-1">cancel</button>
+    </span>
+  );
+}
+
 function Chip({ children, accent = false }: { children: React.ReactNode; accent?: boolean }) {
   return (
     <span className={
@@ -437,7 +517,7 @@ function ReceivedInvitesModal({ invites, busyId, onJoin, onDecline, onClose }: {
   );
 }
 
-export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtBump, onRefreshMe, view = 'organization' }: OrganizationTabProps) {
+export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtBump, onRefreshMe, platformAdmin, view = 'organization' }: OrganizationTabProps) {
   // Organization is now one consolidated page: org header + usage, members
   // roster + invites, and create/join — all shown together. The `view` prop is
   // vestigial (Members lost its own nav item); deep-links to #members render
@@ -455,6 +535,9 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
   const myRole = me?.orgRole ?? activeOrg?.role ?? 'member';
   const isOwner = myRole === 'owner';
   const isOwnerOrAdmin = myRole === 'owner' || myRole === 'admin';
+  // Who may read the plan. GET /v1/billing/tier is owner/admin on the server, and
+  // a platform admin passes that gate too. Members get no plan card at all.
+  const canViewPlan = isOwnerOrAdmin || !!platformAdmin;
   const myUserId = me?.user?.id;
   // NOTE: we deliberately do NOT gate invites on the "personal" flag. That flag
   // is a slug-shape heuristic (name-xxxxxx) that ALSO matches user-created orgs,
@@ -495,8 +578,18 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
   const [seenIds, setSeenIds] = useState<Set<string>>(new Set());
   useEffect(() => { setSeenIds(loadSeenInvites(myUserId)); }, [myUserId]);
 
+  // `receivedCount` is the cheap poll: the banner only ever needed a number, and
+  // the full list drags in an org + inviter join per row. The list is fetched
+  // alongside it because the banner also names the single-invite case, but the
+  // count is what the banner's visibility keys on, so the two are requested
+  // together and the count wins on disagreement (it is the same predicate,
+  // server-side, so they only disagree across a race).
+  const [receivedCount, setReceivedCount] = useState(0);
   const refreshReceived = useCallback(() => {
-    if (!myUserId) { setReceived([]); return; }
+    if (!myUserId) { setReceived([]); setReceivedCount(0); return; }
+    api.get('/v1/auth/orgs/invites/received/count', { quiet: true })
+      .then((r: { count?: number }) => setReceivedCount(Number(r?.count ?? 0)))
+      .catch(() => setReceivedCount(0));
     api.get('/v1/auth/orgs/invites/received', { quiet: true })
       .then((r: ReceivedInvite[]) => setReceived(Array.isArray(r) ? r : []))
       .catch(() => setReceived([]));
@@ -504,6 +597,14 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
   useEffect(() => { refreshReceived(); }, [refreshReceived, authedAt]);
 
   const hasNewInvites = received.some((inv) => !seenIds.has(inv.id));
+  // Falls back to the list length if the count request itself failed, so a
+  // transient error on the cheap call can't hide invitations the user has.
+  const pendingInviteCount = receivedCount || received.length;
+
+  // Mirrors the server's last-owner guard so the Leave affordance is disabled
+  // with a reason rather than 409ing on click. Derived from the roster the page
+  // already loads; the server check is the one that actually decides.
+  const isLastOwner = isOwner && members.filter((m) => m.role === 'owner').length <= 1;
 
   // Opening the panel = the user has seen everything currently pending → stop
   // the glow and persist that so it stays quiet until a new invite arrives.
@@ -575,23 +676,62 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
     } catch (e: any) { toast.error(String(e?.message || e)); }
   }, [api, confirm, refreshMembers, toast]);
 
+  // Walk out of the active org. Distinct from removeMember below even for your
+  // own row: DELETE /orgs/members/:userId is owner/admin-gated, so a plain
+  // member "leaving" through it just got a 403. POST /orgs/leave is the
+  // self-service door.
+  const [leaveBusy, setLeaveBusy] = useState(false);
+  const leaveOrg = useCallback(async () => {
+    if (!await confirm({
+      title: `Leave ${activeOrg?.name ?? 'this organization'}?`,
+      body: 'You lose access to its sandboxes, and your API keys for it are revoked. An owner or admin can re-invite you later.',
+      confirmLabel: 'Leave', danger: true,
+    })) return;
+    setLeaveBusy(true);
+    try {
+      await api.post('/v1/auth/orgs/leave', {});
+      window.location.href = '/dashboard';
+    } catch (e: any) {
+      toast.error(String(e?.message || e));
+      setLeaveBusy(false);
+    }
+  }, [api, confirm, activeOrg?.name, toast]);
+
   const removeMember = useCallback(async (userId: string, email?: string | null) => {
-    const self = userId === myUserId;
-    const ok = await confirm(self
-      ? { title: 'Leave this organization?', body: 'You can be re-invited later by any owner or admin.', confirmLabel: 'Leave', danger: true }
-      : { title: `Remove ${email ?? 'this member'}?`, body: 'They lose access to every sandbox and key in this organization.', confirmLabel: 'Remove', danger: true });
-    if (!ok) return;
+    // Your own row routes to the leave endpoint: same intent, but the one that
+    // a member is actually allowed to call.
+    if (userId === myUserId) return leaveOrg();
+    if (!await confirm({
+      title: `Remove ${email ?? 'this member'}?`,
+      body: 'They lose access to every sandbox and key in this organization.',
+      confirmLabel: 'Remove', danger: true,
+    })) return;
     try { await api.del('/v1/auth/orgs/members/' + userId); }
     catch (e: any) { toast.error(String(e?.message || e)); return; }
-    if (self) { window.location.href = '/dashboard'; return; }
     refreshMembers();
-  }, [api, confirm, myUserId, refreshMembers, toast]);
+  }, [api, confirm, myUserId, leaveOrg, refreshMembers, toast]);
 
   const revokeInvite = useCallback(async (id: string) => {
     if (!await confirm({ title: 'Revoke invite?', body: 'The invitee can no longer accept this code.', confirmLabel: 'Revoke', danger: true })) return;
     try { await api.del('/v1/auth/orgs/invites/' + id); refreshInvites(); }
     catch (e: any) { toast.error(String(e?.message || e)); }
   }, [api, confirm, refreshInvites, toast]);
+
+  // Editing a pending invite in place, rather than revoke-and-resend: the accept
+  // link the recipient already has stays valid, and no second email goes out for
+  // what is usually a corrected role.
+  const [editingInvite, setEditingInvite] = useState<string>('');
+  const [editBusy, setEditBusy] = useState(false);
+  const updateInvite = useCallback(async (id: string, patch: { role?: string; expiresAt?: string }) => {
+    setEditBusy(true);
+    try {
+      await api.patch('/v1/auth/orgs/invites/' + id, patch);
+      setEditingInvite('');
+      refreshInvites();
+    } catch (e: any) {
+      toast.error(String(e?.message || e));
+    } finally { setEditBusy(false); }
+  }, [api, refreshInvites, toast]);
 
   // POSTs the invite; returns the created row (id + acceptUrl + emailed) so the
   // modal can either confirm "emailed" or fall back to a copy link. Throws on
@@ -605,42 +745,146 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
   // Create org now lives in the sidebar org-switcher; joining is via a shared
   // invite link handled on load — so the old createOrg/joinOrg handlers are gone.
 
+  // ── rename / delete (owner only) ──────────────────────────────────────────
+  // Both go through the better-auth organization plugin rather than a /v1 route:
+  // the plugin already carries the guards we want (permission check, the
+  // reserved-metadata assertion, and the soft-delete hook that writes the
+  // tombstone instead of dropping the row).
+  const [renaming, setRenaming] = useState(false);
+  const [draftName, setDraftName] = useState('');
+  const [renameBusy, setRenameBusy] = useState(false);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+
+  const startRename = useCallback(() => {
+    setDraftName(activeOrg?.name ?? '');
+    setRenaming(true);
+  }, [activeOrg?.name]);
+
+  const submitRename = useCallback(async () => {
+    const name = draftName.trim();
+    if (!activeOrg || !name || name === activeOrg.name) { setRenaming(false); return; }
+    setRenameBusy(true);
+    try {
+      await api.post('/api/auth/organization/update', {
+        organizationId: activeOrg.id,
+        data: { name },
+      });
+      setRenaming(false);
+      toast.success('Organization renamed');
+      onRefreshMe?.();          // sidebar + header read the name from /me
+    } catch (e: any) {
+      toast.error(String(e?.message || e));
+    } finally { setRenameBusy(false); }
+  }, [api, activeOrg, draftName, toast, onRefreshMe]);
+
+  const deleteOrg = useCallback(async () => {
+    if (!activeOrg) return;
+    // Deleting the only org would strand the session with nowhere to land, so
+    // the button is disabled in that case and this is just belt-and-braces.
+    const others = orgs.filter((o) => o.id !== activeOrg.id);
+    if (others.length === 0) {
+      toast.error('You need at least one other organization before deleting this one');
+      return;
+    }
+    if (!await confirm({
+      title: `Delete ${activeOrg.name}?`,
+      body: 'The organization is deactivated immediately: it stops billing and no one can use it or its sandboxes again. Its billing and audit records are retained, so this is not an erasure. You cannot undo this.',
+      confirmLabel: 'Delete organization',
+      danger: true,
+    })) return;
+    setDeleteBusy(true);
+    try {
+      // 200 + { archived: true } is the documented success shape — the plugin's
+      // delete hook throws APIError('OK') to stop the hard row delete, so this
+      // resolves rather than rejecting.
+      await api.post('/api/auth/organization/delete', { organizationId: activeOrg.id });
+      // The session still points at the org we just archived, where every write
+      // 410s. Move to another one before refreshing, or the dashboard comes back
+      // up inside a dead tenant.
+      await api.post('/v1/auth/orgs/switch', { orgId: others[0].id }, { quiet: true });
+      toast.success(`${activeOrg.name} deleted`);
+      onAuthedAtBump?.();
+    } catch (e: any) {
+      toast.error(String(e?.message || e));
+    } finally { setDeleteBusy(false); }
+  }, [api, activeOrg, orgs, confirm, toast, onAuthedAtBump]);
+
   return (
     <>
       {/* Glowing invitations banner — appears whenever the current user has
           pending invites to other orgs. Glows platinum-purple while there are
           unseen invites; opening the panel settles it. Shown on every org view
           (Organization + Members) so it's not missable. */}
-      {received.length > 0 && (
+      {pendingInviteCount > 0 && (
         <button
           type="button"
           onClick={openInvitesPanel}
-          aria-label={`Review ${received.length} organization invitation${received.length === 1 ? '' : 's'}`}
+          aria-label={`Review ${pendingInviteCount} organization invitation${pendingInviteCount === 1 ? '' : 's'}`}
           className={'invite-banner w-full flex items-center justify-between gap-4 px-4 py-2.5 mb-4 text-left' + (hasNewInvites ? ' is-new' : '')}
         >
           <span className="flex items-center gap-3 min-w-0">
-            <span className="invite-pip">{received.length}</span>
+            <span className="invite-pip">{pendingInviteCount}</span>
             <span className="text-[13px] truncate">
-              {received.length === 1
+              {pendingInviteCount === 1 && received[0]
                 ? `${received[0].orgName} invited you to join`
-                : `You have ${received.length} pending invitations`}
+                : `You have ${pendingInviteCount} pending invitations`}
             </span>
           </span>
           <span className="invite-cta shrink-0">Review →</span>
         </button>
       )}
 
-      {/* Header — active org + your access + quota. Read-only on purpose:
-          switching orgs happens in the sidebar account dropdown only. */}
+      {/* Suspension notice. A suspended org 403s every write, so the tenant is
+          told why and until when in-product rather than having to read it out of
+          an error body. Sits above the org card because it explains everything
+          below it. */}
+      {showOrg && quota?.suspended && (
+        <div className="frame border-red-900/60 bg-red-950/20 px-4 py-3 mb-4">
+          <div className="text-[11px] uppercase tracking-wider text-red-400/90 mb-1">Organization suspended</div>
+          <div className="text-[13px] text-zinc-200">{quota.suspended.reason}</div>
+          <div className="text-[11px] text-zinc-500 mt-1">
+            No new sandboxes or changes until {new Date(quota.suspended.expiresAt).toLocaleString()}.
+            Anything already running keeps running. Contact support if this looks wrong.
+          </div>
+        </div>
+      )}
+
+      {/* Header — active org + your access + quota. Switching orgs still happens
+          in the sidebar account dropdown only; renaming, leaving and deleting the
+          active org live here. */}
       {showOrg && (
       <Card>
         <div className="flex items-start justify-between gap-4">
           <div className="min-w-0">
             <div className="text-[11px] uppercase tracking-wider text-zinc-500 mb-1">Active organization</div>
-            <div className="flex items-center gap-2">
-              <span className="text-[16px] text-zinc-100 truncate max-w-[18rem]">{activeOrg?.name ?? '—'}</span>
-              {activeOrg?.personal && <span className="text-[10px] text-zinc-600 uppercase tracking-wider">personal</span>}
-            </div>
+            {renaming ? (
+              <form
+                className="flex items-center gap-2"
+                onSubmit={(e) => { e.preventDefault(); void submitRename(); }}
+              >
+                <input
+                  autoFocus
+                  value={draftName}
+                  onChange={(e) => setDraftName(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Escape') setRenaming(false); }}
+                  maxLength={80}
+                  aria-label="Organization name"
+                  className="input text-[15px] py-0.5 max-w-[18rem]"
+                />
+                <button type="submit" disabled={renameBusy || !draftName.trim()} className="btn-primary text-[12px]">
+                  {renameBusy ? 'Saving…' : 'Save'}
+                </button>
+                <button type="button" onClick={() => setRenaming(false)} className="btn-ghost text-[12px]">Cancel</button>
+              </form>
+            ) : (
+              <div className="flex items-center gap-2">
+                <span className="text-[16px] text-zinc-100 truncate max-w-[18rem]">{activeOrg?.name ?? '—'}</span>
+                {activeOrg?.personal && <span className="text-[10px] text-zinc-600 uppercase tracking-wider">personal</span>}
+                {isOwner && activeOrg && (
+                  <button onClick={startRename} className="btn-ghost text-[12px] text-zinc-400 hover:text-zinc-200">rename</button>
+                )}
+              </div>
+            )}
           </div>
           <div className="flex items-center gap-2 shrink-0">
             <span className="text-[10px] uppercase tracking-wider text-zinc-600">your access</span>
@@ -648,15 +892,21 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
           </div>
         </div>
 
-        {/* Quota — current usage vs this org's tier caps */}
+        {/* Quota — current usage vs this org's tier caps. This block owns USAGE
+            only. The tier itself (and its ceilings) belongs to the plan card
+            below, so the tier chip shows here only for people who don't get
+            that card: otherwise the same tier would be stated twice, three
+            lines apart. */}
         <div className="mt-4 pt-4 border-t border-zinc-900">
           <div className="flex items-center justify-between mb-2">
             <span className="text-[11px] uppercase tracking-wider text-zinc-500">Usage</span>
-            {quota?.tier
-              ? <Chip>{quota.tier} tier</Chip>
-              : quotaErr
-                ? <span className="text-[11px] text-red-400/80">couldn’t load usage</span>
-                : !quota && <span className="skeleton skel-line" style={{ width: '64px', height: '1.1rem', display: 'inline-block', verticalAlign: 'middle' }} />}
+            {quotaErr
+              ? <span className="text-[11px] text-red-400/80">couldn’t load usage</span>
+              : canViewPlan
+                ? null
+                : quota?.tier
+                  ? <Chip>{quota.tier} tier</Chip>
+                  : !quota && <span className="skeleton skel-line" style={{ width: '64px', height: '1.1rem', display: 'inline-block', verticalAlign: 'middle' }} />}
           </div>
           {/* The resource POOL is the only limit — every running sandbox draws from
               vCPU / Memory / Storage, so only these get a used/limit bar. Counts
@@ -675,14 +925,73 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
                 <span className="text-zinc-300">{quota.sandboxes.used}</span> sandboxes
                 {' · '}<span className="text-zinc-300">{quota.templates.used}/{quota.templates.cap}</span> templates
               </div>
-              {quota.perSandbox && (
+              {/* Per-sandbox ceilings are a PLAN fact, so the plan card states
+                  them for anyone who sees it. Members have no plan card, so
+                  they get the line here instead. */}
+              {quota.perSandbox && !canViewPlan && (
                 <div>up to {quota.perSandbox.maxCpu} vCPU · {Math.round(quota.perSandbox.maxRamMb / 1024)} GB · {quota.perSandbox.maxDiskGb} GB each</div>
               )}
             </div>
           )}
         </div>
+
+        {/* Leave — available to everyone, because being unable to walk out of an
+            org without asking its owner is not a state anyone should be in. The
+            last owner is blocked (it would orphan the org), and that is also
+            what keeps you inside your own personal org.
+
+            Sits above Delete deliberately: leaving is the far commoner intent,
+            and the two read as a pair — leave takes you out, delete takes the
+            org out for everyone. */}
+        {activeOrg && (
+          <div className="mt-4 pt-4 border-t border-zinc-900 flex items-center justify-between gap-4">
+            <div className="min-w-0">
+              <div className="text-[11px] uppercase tracking-wider text-zinc-500">Leave organization</div>
+              <div className="text-[11px] text-zinc-600 mt-0.5">
+                {isLastOwner
+                  ? 'You are the last owner. Make someone else an owner first.'
+                  : 'You lose access to its sandboxes, and your API keys for it are revoked.'}
+              </div>
+            </div>
+            <button
+              onClick={leaveOrg}
+              disabled={leaveBusy || isLastOwner}
+              className="btn-ghost text-[12px] text-red-400 hover:text-red-300 shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              {leaveBusy ? 'Leaving…' : 'Leave'}
+            </button>
+          </div>
+        )}
+
+        {/* Delete — owner only, and never the last org: archiving the one org
+            you're left in would park the session somewhere every write 410s. */}
+        {isOwner && activeOrg && (
+          <div className="mt-4 pt-4 border-t border-zinc-900 flex items-center justify-between gap-4">
+            <div className="min-w-0">
+              <div className="text-[11px] uppercase tracking-wider text-zinc-500">Delete organization</div>
+              <div className="text-[11px] text-zinc-600 mt-0.5">
+                {orgs.length <= 1
+                  ? 'You need at least one other organization before deleting this one.'
+                  : 'Deactivates it for everyone. Billing and audit records are retained.'}
+              </div>
+            </div>
+            <button
+              onClick={deleteOrg}
+              disabled={deleteBusy || orgs.length <= 1}
+              className="btn-ghost text-[12px] text-red-400 hover:text-red-300 shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              {deleteBusy ? 'Deleting…' : 'Delete'}
+            </button>
+          </div>
+        )}
       </Card>
       )}
+
+      {/* Plan — the org's tier, its ceilings, and the ladder above it. Sits
+          directly under the active-org card because both describe the same
+          thing: what this organization IS. Renders nothing for members (the
+          endpoint is owner/admin only and is never called for them). */}
+      {showOrg && <PlanPanel api={api} canManage={canViewPlan} authedAt={authedAt} />}
 
       {/* Members roster + role management */}
       {showMembers && (
@@ -754,14 +1063,24 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
         <Card label="Invites">
           <div className="space-y-1">
             {invites.map((i) => (
-              <div key={i.id} className="flex items-center justify-between text-[12px] py-0.5">
+              <div key={i.id} className="flex items-center justify-between gap-2 text-[12px] py-0.5">
                 <div className="min-w-0 flex items-center gap-2">
                   <span className="text-zinc-300 truncate">{i.email}</span>
-                  <span className="text-zinc-600">{i.role ?? 'member'}</span>
-                  <span className="text-[10px] text-zinc-500 uppercase tracking-wider">{i.status || 'pending'}</span>
+                  {editingInvite === i.id
+                    ? <InviteEditor invite={i} busy={editBusy} onSave={(p) => updateInvite(i.id, p)} onCancel={() => setEditingInvite('')} />
+                    : <>
+                        <span className="text-zinc-600">{i.role ?? 'member'}</span>
+                        <span className="text-[10px] text-zinc-500 uppercase tracking-wider">{i.status || 'pending'}</span>
+                        {i.expiresAt && i.status === 'pending' && (
+                          <span className="text-[10px] text-zinc-600">expires {new Date(i.expiresAt).toLocaleDateString()}</span>
+                        )}
+                      </>}
                 </div>
-                {i.status === 'pending' && (
-                  <button onClick={() => revokeInvite(i.id)} className="btn-ghost text-[12px] text-red-400 hover:text-red-300">revoke</button>
+                {i.status === 'pending' && editingInvite !== i.id && (
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button onClick={() => setEditingInvite(i.id)} className="btn-ghost text-[12px] text-zinc-400 hover:text-zinc-200">edit</button>
+                    <button onClick={() => revokeInvite(i.id)} className="btn-ghost text-[12px] text-red-400 hover:text-red-300">revoke</button>
+                  </div>
                 )}
               </div>
             ))}

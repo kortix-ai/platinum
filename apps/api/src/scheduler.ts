@@ -275,9 +275,33 @@ async function tryAllocateOnAnyHost(
               ) THEN 1 ELSE 0 END
             ) DESC,`
           : sql``}
+        -- Placement lottery, weighted by the resource that actually RUNS OUT.
+        --
+        -- This used to square the CPU-idle term and multiply it by free-RAM%:
+        --     power(100 - cpu_used_pct, 2) * free_ram_pct * random()
+        -- CPU-idle² spans 1…10,000 while free-RAM% spans 0…100, so CPU outweighed
+        -- RAM by two orders of magnitude — and CPU is not what saturates. Measured
+        -- on prod 2026-07-28: .119 held 48 GiB LESS free RAM than .121 yet won ~64%
+        -- of the lottery (weight 575,320 vs 414,096) purely for reading 2.7%
+        -- cpu_used_pct against 24.8%. Big shapes concentrated there (6c/12288m:
+        -- 86 → .119 vs 45 → .121), its RAM ratcheted up in 12 GB steps while its CPU
+        -- stayed idle, it crossed the 0.8 reserve, fell out of candidacy entirely,
+        -- and every create funnelled onto .121 until that hit the line too — 71
+        -- no_capacity events over 4 hours, a 39% refusal rate, with 107-118 GB of
+        -- physical RAM free fleet-wide the entire time. Nothing was full; the
+        -- lottery just packed the wrong host.
+        --
+        -- So: free RAM (against the ALLOCATABLE ceiling, the line placement is
+        -- actually judged against) is the primary term, squared to dominate the way
+        -- CPU used to. CPU-idle stays as a linear tie-breaker so a host that is
+        -- thrashing still loses to an equally-RAM-free peer. random() keeps bursts
+        -- from herding onto one host while cpu_used_pct is stale (5 s heartbeat lag).
         (
-            power(GREATEST(100.0 - COALESCE((metadata->>'cpu_used_pct')::float, 100), 1)::float, 2)
-          * ((GREATEST(ram_total_mb - ram_allocated_mb, 1)::float * 100.0) / GREATEST(ram_total_mb, 1)::float)
+            power(GREATEST(
+              (ram_total_mb * ${ramAllocRatio()}::float8 - ram_allocated_mb) * 100.0
+                / GREATEST(ram_total_mb * ${ramAllocRatio()}::float8, 1),
+              1)::float, 2)
+          * GREATEST(100.0 - COALESCE((metadata->>'cpu_used_pct')::float, 100), 1)::float
           * random()
         ) DESC
       LIMIT 1

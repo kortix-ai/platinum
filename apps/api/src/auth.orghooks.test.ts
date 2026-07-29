@@ -7,13 +7,31 @@
 // fail OPEN. Two things are pinned here: the hooks as this app configured them,
 // and the parameter name in the INSTALLED better-auth source, so a library
 // upgrade that renames it reds this test instead of silently opening the guard.
+//
+// beforeDeleteOrganization is covered here too (unit-level, mocked db.execute):
+// it must ALWAYS soft-delete and ALWAYS throw — the only way better-auth's
+// crud-org.mjs can be stopped from hard-deleting the org row (financial tables
+// are ON DELETE NO ACTION on org_id; a hard delete 23503s once the org has any
+// billing row). Real end-to-end behaviour (a tombstone row lands, no raw FK
+// error, the org survives, the existing exemption predicates then exclude it)
+// is proven against real Postgres in auth.orgdelete.int.test.ts — this file
+// only pins the wiring and the thrown-result shape.
 
 import { test, expect, mock, describe } from 'bun:test';
 import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const AUTH_INDEX_TS = readFileSync(join(import.meta.dir, 'auth/index.ts'), 'utf8');
 
 // No Postgres: constructing the auth instance must not touch the DB.
+// db.execute is exercised by beforeDeleteOrganization (the org_tombstones
+// upsert) — captured instead of run against a real database.
+const executeCalls: unknown[] = [];
 mock.module('./db/client', () => ({
-  db: { select: () => ({ from: () => ({ where: () => ({ limit: async () => [] }) }) }) },
+  db: {
+    select: () => ({ from: () => ({ where: () => ({ limit: async () => [] }) }) }),
+    execute: async (q: unknown) => { executeCalls.push(q); return []; },
+  },
   sql: {},
   url: '',
 }));
@@ -77,10 +95,74 @@ describe('organizationHooks reject the reserved system metadata key', () => {
       new URL('../node_modules/better-auth/dist/plugins/organization/routes/crud-org.mjs', import.meta.url),
       'utf8',
     );
-    for (const hook of ['beforeCreateOrganization', 'beforeUpdateOrganization']) {
+    for (const hook of ['beforeCreateOrganization', 'beforeUpdateOrganization', 'beforeDeleteOrganization']) {
       const at = src.indexOf(`organizationHooks.${hook}({`);
       expect(at).toBeGreaterThan(-1);
       expect(src.slice(at, at + 200)).toContain('organization:');
     }
+    // beforeDeleteOrganization specifically: confirm it runs BEFORE
+    // adapter.deleteOrganization and has no `{ data }` merge afterward like
+    // create/update do — that asymmetry is WHY this hook can only cancel the
+    // delete by throwing (see beforeDeleteOrganization in auth/index.ts).
+    const deleteAt = src.indexOf('const deleteOrganization = ');
+    expect(deleteAt).toBeGreaterThan(-1);
+    const deleteFnSrc = src.slice(deleteAt, deleteAt + 2200);
+    const hookAt = deleteFnSrc.indexOf('beforeDeleteOrganization');
+    const adapterAt = deleteFnSrc.indexOf('adapter.deleteOrganization(organizationId)');
+    expect(hookAt).toBeGreaterThan(-1);
+    expect(adapterAt).toBeGreaterThan(hookAt);
+  });
+});
+
+describe('beforeDeleteOrganization always soft-deletes and blocks the hard row delete', () => {
+  test('the hook is wired up', () => {
+    expect(typeof hooks?.beforeDeleteOrganization).toBe('function');
+  });
+
+  test('writes exactly one org_tombstones upsert, then throws a 200 "archived" result — never a { data } return', async () => {
+    executeCalls.length = 0;
+    const organization = { id: 'org_del_1', name: 'Doomed Org' };
+    let caught: any = null;
+    let result: unknown;
+    try {
+      result = await hooks.beforeDeleteOrganization({ organization, user });
+    } catch (e: any) {
+      caught = e;
+    }
+    // A truthy return here would be pointless: crud-org.mjs never reads a
+    // return value from this hook (see the previous test) — only a throw can
+    // stop the underlying row delete. Confirm this hook always throws, so it
+    // can never accidentally fall through to a hard DELETE.
+    expect(result).toBeUndefined();
+    expect(caught).not.toBeNull();
+    expect(caught.statusCode).toBe(200);       // APIError('OK', …) — success, not a caller error
+    expect(caught.body.archived).toBe(true);
+    expect(caught.body.deleted).toBe(false);
+    expect(caught.body.organizationId).toBe('org_del_1');
+    expect(executeCalls.length).toBe(1);       // exactly one write: the tombstone upsert
+  });
+
+  test('the write targets org_tombstones and is an upsert keyed on org_id (safe to call twice)', () => {
+    // Introspecting the captured drizzle SQL object is brittle across
+    // versions; assert against the SOURCE instead (same technique
+    // api/admin.billing.test.ts uses for its raw-SQL fragments).
+    const fnAt = AUTH_INDEX_TS.indexOf('async function softDeleteOrganization(');
+    expect(fnAt).toBeGreaterThan(-1);
+    const fnSrc = AUTH_INDEX_TS.slice(fnAt, fnAt + 1200);
+    expect(fnSrc).toContain('INSERT INTO org_tombstones');
+    expect(fnSrc).toContain('ON CONFLICT (org_id) DO UPDATE SET');
+    expect(fnSrc).toContain('org_id, name, email, deleted_at, deleted_by, reason');
+  });
+
+  test('a real /organization/delete refusal (bad auth, unknown org, …) must still read as `denied`, not `archived`', () => {
+    // The audit tap's '/organization/delete' case (auth/index.ts) tells a
+    // genuine denial apart from our own soft-delete result by statusCode ===
+    // 200 AND body.archived === true — pin that an ordinary error (401/403/
+    // 400/404, never status 200) can never be mistaken for an archive.
+    const caseAt = AUTH_INDEX_TS.indexOf("case '/organization/delete':");
+    expect(caseAt).toBeGreaterThan(-1);
+    const caseSrc = AUTH_INDEX_TS.slice(caseAt, caseAt + 1500);
+    expect(caseSrc).toContain("returned?.statusCode === 200");
+    expect(caseSrc).toContain('returned?.body?.archived === true');
   });
 });

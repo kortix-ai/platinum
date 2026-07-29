@@ -105,6 +105,52 @@ Scopes limit what a key can touch. Only user-minted keys carry scopes. Dashboard
 
 List the full scope model with `pt key scopes`.
 
+## Scope a key to one sandbox
+
+A `sandbox:<id>` scope confines a key to one sandbox and its direct children. The key can do nothing else in the organization.
+
+Use this to give an agent running inside a sandbox its own credential. Inject the key when you create the sandbox. The agent can then drive its own sandbox and create child sandboxes, and it cannot reach any other sandbox you own.
+
+A sandbox cannot mint a key for itself. You create the key and inject it.
+
+```ts
+// The SDK has no key-management surface. Mint the key with the CLI or REST below,
+// then inject the token when you create the child sandbox.
+await client.sandboxes.create({ template: "pt-base", parent_id: sbx.id, env: { PT_TOKEN: scopedToken } });
+```
+
+```python
+# The SDK has no key-management surface. Mint the key with the CLI or REST below,
+# then inject the token when you create the child sandbox.
+client.sandboxes.create(template="pt-base", parent_id=sbx["id"], env={"PT_TOKEN": scoped_token})
+```
+
+```bash
+pt key create --name agent --scope "sandbox:sbx_01K…"
+```
+
+```curl
+curl -X POST "$PT_API_URL/v1/auth/api-keys" -H "Authorization: Bearer $PT_TOKEN" \
+  -H 'Content-Type: application/json' -d '{ "name": "agent", "scopes": ["sandbox:sbx_01K…"] }'
+```
+
+The key grants these, and nothing more:
+
+| Request | Result |
+|---|---|
+| Any call on the scoped sandbox | Allowed |
+| Any call on a direct child of it | Allowed |
+| Create a sandbox | Allowed, as a child of the scoped sandbox |
+| Any call on another sandbox | 403 `sandbox_out_of_scope` |
+| Templates, volumes, apps | 403 — add those scopes separately |
+
+**Warning:** the scope covers one level. A grandchild is out of scope.
+
+Listing sandboxes with this key returns only the scoped sandbox and its children.
+
+`sandbox:*` is rejected. Organization-wide sandbox access is the `sandboxes` scope.
+
+
 ## List keys
 
 List rows carry `id`, `prefix`, `name`, `scopes`, `createdAt`, `lastUsedAt`, `expiresAt`, and `revokedAt` — never the token. The `prefix` is the leading part of the key. Use it to tell keys apart.

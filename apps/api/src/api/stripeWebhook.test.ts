@@ -1,30 +1,54 @@
-// Stripe webhook handler tests — the correctness properties around the C1 fix
-// (2026-07). Verifies: signature gate, dedup via credit_ledger UNIQUE (NOT a
-// pre-INSERT layer), permanent-vs-transient error classification, async
-// payment paths, and shape of the audit rows we do write.
+// Stripe webhook — the money-safety properties.
 //
-// Mocking note: mock.module is process-global in bun. We mock ONLY the modules
-// this handler pulls (../stripe, ../credits, ../db/client) and use counters +
-// a per-test reset. The real ../db/schema and ../ulid are safe to import bare.
+// What is actually asserted here, and why each one is a real failure mode:
+//   • the quote is authoritative: the grant is order.quotedCreditMicros, never
+//     session.metadata.credit_micros, so an admin editing bonus_pct mid-flight
+//     cannot change what an already-charged customer receives;
+//   • an amount/currency/org mismatch does NOT grant, audits, and still 200s
+//     (a retry cannot fix a mismatch, and 5xx-ing forever hides it);
+//   • the legacy metadata path survives, but only through a safe-integer gate —
+//     'NaN' and '1e19' used to slip past `parseInt` + `> 0`;
+//   • an oversize body is 413'd WITHOUT being buffered and WITHOUT verification;
+//   • a refund that arrives before its purchase grant THROWS (5xx → Stripe
+//     retries) rather than acking the clawback into oblivion;
+//   • off-session top-ups arrive as PaymentIntent events, which the checkout
+//     grant path structurally cannot see.
+//
+// Mocking note: mock.module is process-global in bun. Run PER FILE:
+//   bun test src/api/stripeWebhook.test.ts
 
 import { test, expect, beforeEach, mock } from 'bun:test';
 import { Hono } from 'hono';
+import { PgDialect } from 'drizzle-orm/pg-core';
 
-// --- module stubs (process-global; keep narrow and reset via counters) ------
+const dialect = new PgDialect();
+const rendered = (q: any) => {
+  try { return dialect.sqlToQuery(q); } catch { return { sql: String(q), params: [] as any[] }; }
+};
 
 const state: any = {
   verifyThrows: null as null | Error,
+  verifiedPayload: null as any,
   event: null as any,
-  addCreditsCalls: [] as any[],
-  addCreditsImpl: (async () => ({ applied: true, balanceMicros: 1_000_000 })) as (args: any) => Promise<any>,
-  dbExecuteCalls: [] as { sql: string; params: any[] }[],
-  dbExecuteImpl: (async () => []) as (q: any) => Promise<any>,
+  adjustCalls: [] as any[],
+  adjustImpl: (async () => ({ applied: true, balanceMicros: 10_000_000, ledgerId: 'cl_1' })) as (a: any) => Promise<any>,
+  queries: [] as { sql: string; params: any[] }[],
+  order: null as any,
+  markCalls: [] as any[],
+  captureCalls: [] as any[],
+  setupCaptureCalls: [] as any[],
+  topupSucceeded: [] as any[],
+  topupFailed: [] as any[],
+  refundCalls: [] as any[],
+  refundImpl: (async () => {}) as (e: any) => Promise<void>,
+  disputeCalls: [] as any[],
 };
 
 mock.module('../stripe', () => ({
   getStripe: () => ({
     webhooks: {
-      constructEventAsync: async (_raw: string, _sig: string, _secret: string) => {
+      constructEventAsync: async (payload: any, _sig: string, _secret: string) => {
+        state.verifiedPayload = payload;
         if (state.verifyThrows) throw state.verifyThrows;
         return state.event;
       },
@@ -33,284 +57,640 @@ mock.module('../stripe', () => ({
   stripeWebhookSecret: () => 'whsec_test',
 }));
 
-mock.module('../credits', () => ({
-  addCredits: async (args: any) => {
-    state.addCreditsCalls.push(args);
-    return state.addCreditsImpl(args);
-  },
-}));
-
-// drizzle's SQL wrapper stores queryChunks as an alternating
-// [string, Param, string, Param, ...] array. Stringify by joining literal
-// chunks and interpolating Param.value, so assertions can grep for values
-// (e.g. the action name we passed via ${...}).
-function stringifySql(q: any): string {
-  const chunks = q?.queryChunks ?? [];
-  return chunks
-    .map((c: any) => {
-      if (typeof c === 'string') return c;
-      if (c && typeof c === 'object') {
-        if ('value' in c) return typeof c.value === 'string' ? c.value : JSON.stringify(c.value);
-        if ('name' in c) return String(c.name);
-      }
-      return '';
-    })
-    .join('');
-}
-
 mock.module('../db/client', () => ({
   db: {
-    execute: async (q: any) => {
-      state.dbExecuteCalls.push({ text: stringifySql(q), raw: q });
-      return state.dbExecuteImpl(q);
-    },
+    execute: async (q: any) => { state.queries.push(rendered(q)); return []; },
   },
-  sql: (strings: any, ...values: any[]) => ({ queryChunks: strings, values }),
 }));
 
-// Import AFTER mocks so the handler binds to them.
-const { stripeWebhookHandler } = await import('./stripeWebhook');
+// stripeWebhook fires the tier evaluator after a grant; stub it so the real engine
+// (which imports addCredits from the mocked ../credits below) isn't loaded here.
+mock.module('../tierUpgrade', () => ({
+  maybeEvaluateOrg: async () => {},
+}));
+
+mock.module('../credits', () => ({
+  applyCreditAdjustment: async (a: any) => { state.adjustCalls.push(a); return state.adjustImpl(a); },
+}));
+
+mock.module('../billingOrders', () => ({
+  getOrderBySession: async (id: string) => (state.order?.stripeSessionId === id ? state.order : null),
+  getOrderById: async (id: string) => (state.order?.id === id ? state.order : null),
+  markOrderState: async (id: string, s: string) => { state.markCalls.push([id, s]); return true; },
+  billingAudit: async (row: any) => { state.queries.push({ sql: `AUDIT ${row.action}`, params: [row.orgId, row.resourceId, row.status ?? 'ok'] }); },
+}));
+
+mock.module('../paymentMethods', () => ({
+  captureCardFromCheckoutSession: async (s: any) => { state.captureCalls.push(s?.id); return null; },
+  captureCardFromSetupSession: async (s: any) => { state.setupCaptureCalls.push(s?.id); return null; },
+}));
+
+mock.module('../autoTopup', () => ({
+  reconcileTopupSucceeded: async (pi: any, ev: string) => { state.topupSucceeded.push([pi?.id, ev]); },
+  reconcileTopupFailed: async (pi: any, ev: string) => { state.topupFailed.push([pi?.id, ev]); },
+}));
+
+mock.module('../refunds', () => ({
+  handleRefund: async (e: any) => { state.refundCalls.push(e.id); await state.refundImpl(e); },
+  handleDisputeCreated: async (e: any) => { state.disputeCalls.push(['created', e.id]); },
+  handleDisputeFundsWithdrawn: async (e: any) => { state.disputeCalls.push(['withdrawn', e.id]); },
+  handleDisputeFundsReinstated: async (e: any) => { state.disputeCalls.push(['reinstated', e.id]); },
+  handleDisputeClosed: async (e: any) => { state.disputeCalls.push(['closed', e.id]); },
+}));
+
+const { stripeWebhookHandler, MAX_WEBHOOK_BYTES } = await import('./stripeWebhook');
 
 function makeApp() {
   const app = new Hono();
-  // Mirror server.ts:101-122 onError so a thrown handler renders as 500.
-  app.onError((err: any, c: any) => {
-    return c.json({ error: String(err?.message ?? err).slice(0, 500), code: 'internal' }, 500);
-  });
+  // Mirror server.ts's onError so a thrown handler renders as 500.
+  app.onError((err: any, c: any) => c.json({ error: String(err?.message ?? err).slice(0, 500), code: 'internal' }, 500));
   app.post('/webhooks/stripe', (c) => stripeWebhookHandler(c));
   return app;
 }
 
-async function post(app: Hono, body: string, headers: Record<string, string> = {}): Promise<Response> {
+async function post(app: Hono, body: any, headers: Record<string, string> = {}): Promise<Response> {
   return app.fetch(new Request('http://x/webhooks/stripe', {
-    method: 'POST',
-    body,
+    method: 'POST', body,
     headers: { 'stripe-signature': 't=1,v1=deadbeef', ...headers },
   }));
 }
 
+const auditActions = () => state.queries.filter((q: any) => q.sql.startsWith('AUDIT ')).map((q: any) => q.sql.slice(6));
+
 beforeEach(() => {
   state.verifyThrows = null;
+  state.verifiedPayload = null;
   state.event = null;
-  state.addCreditsCalls = [];
-  state.addCreditsImpl = async () => ({ applied: true, balanceMicros: 1_000_000 });
-  state.dbExecuteCalls = [];
-  state.dbExecuteImpl = async () => [];
+  state.adjustCalls = [];
+  state.adjustImpl = async () => ({ applied: true, balanceMicros: 10_000_000, ledgerId: 'cl_1' });
+  state.queries = [];
+  state.order = null;
+  state.markCalls = [];
+  state.captureCalls = [];
+  state.setupCaptureCalls = [];
+  state.topupSucceeded = [];
+  state.topupFailed = [];
+  state.refundCalls = [];
+  state.refundImpl = async () => {};
+  state.disputeCalls = [];
 });
 
-// -------------- signature gate -------------------------------------------
+const ORDER = {
+  id: 'bo_1', orgId: 'org_a', stripeSessionId: 'cs_1', stripeCustomerId: 'cus_1',
+  packId: 'pro', quotedChargeCents: 5000, quotedCreditMicros: 60_000_000,   // $50 charge, $60 credit
+  currency: 'usd', packSnapshot: { id: 'pro', usd: 50, bonus_pct: 20 }, state: 'quoted',
+  createdBy: 'u_1', createdAt: new Date(), updatedAt: new Date(),
+};
 
-test('missing stripe-signature header → 400, no work done', async () => {
-  const app = makeApp();
-  const r = await app.fetch(new Request('http://x/webhooks/stripe', { method: 'POST', body: '{}' }));
-  expect(r.status).toBe(400);
-  expect(state.addCreditsCalls).toHaveLength(0);
-  expect(state.dbExecuteCalls).toHaveLength(0);
-});
-
-test('bad signature → 400, no work done', async () => {
-  state.verifyThrows = new Error('No signatures found matching the expected signature');
-  const app = makeApp();
-  const r = await post(app, '{}');
-  expect(r.status).toBe(400);
-  expect(state.addCreditsCalls).toHaveLength(0);
-  expect(state.dbExecuteCalls).toHaveLength(0);
-});
-
-// -------------- checkout.session.completed (sync/card) -------------------
-
-const goodCheckoutEvent = (id = 'evt_1', sessionId = 'cs_1') => ({
-  id,
+const sessionEvent = (over: any = {}, evtId = 'evt_1') => ({
+  id: evtId,
   type: 'checkout.session.completed',
   data: {
     object: {
-      id: sessionId,
-      mode: 'payment',
-      payment_status: 'paid',
-      metadata: { org_id: 'org_a', pack_id: 'starter', credit_micros: '10000000' },
+      id: 'cs_1', mode: 'payment', payment_status: 'paid',
+      amount_total: 5000, currency: 'usd',
+      metadata: { org_id: 'org_a', pack_id: 'pro', order_id: 'bo_1', credit_micros: '60000000' },
+      payment_intent: 'pi_1',
+      ...over,
     },
   },
 });
 
-test('checkout.session.completed (paid, valid metadata) → grants credits, 200', async () => {
-  state.event = goodCheckoutEvent();
-  const app = makeApp();
-  const r = await post(app, '{}');
+// ── add-card sessions (mode:'setup') ──────────────────────────────────────
+
+test('a mode:setup session records the card and grants NOTHING', async () => {
+  // No money moved, so a grant here would be credit out of thin air. The card
+  // capture is the entire job.
+  state.order = ORDER;
+  state.event = sessionEvent({ mode: 'setup', payment_status: 'unpaid', payment_intent: null, setup_intent: 'si_1' }, 'evt_setup');
+  const r = await post(makeApp(), '{}');
   expect(r.status).toBe(200);
-  expect(state.addCreditsCalls).toHaveLength(1);
-  const call = state.addCreditsCalls[0];
-  expect(call.orgId).toBe('org_a');
-  expect(call.amountMicros).toBe(10_000_000);
-  expect(call.stripeEventId).toBe('evt_1'); // idempotency key
-  expect(call.type).toBe('purchase');
+  expect(state.setupCaptureCalls).toEqual(['cs_1']);
+  expect(state.captureCalls).toHaveLength(0);
+  expect(state.adjustCalls).toHaveLength(0);
 });
 
-test('unpaid completed → no grant (waits for async_payment_succeeded)', async () => {
-  const e = goodCheckoutEvent();
-  e.data.object.payment_status = 'unpaid';
-  state.event = e;
-  const app = makeApp();
-  const r = await post(app, '{}');
-  expect(r.status).toBe(200);
-  expect(state.addCreditsCalls).toHaveLength(0);
+test('an UNPAID payment session is still a no-op (only setup mode skips the paid check)', async () => {
+  state.order = ORDER;
+  state.event = sessionEvent({ payment_status: 'unpaid' }, 'evt_unpaid_setupguard');
+  expect((await post(makeApp(), '{}')).status).toBe(200);
+  expect(state.adjustCalls).toHaveLength(0);
+  expect(state.setupCaptureCalls).toHaveLength(0);
+  expect(state.captureCalls).toHaveLength(0);
 });
 
-test('completed with missing org_id → 200, no grant (warns)', async () => {
-  const e = goodCheckoutEvent();
-  (e.data.object.metadata as any).org_id = undefined;
-  state.event = e;
-  const app = makeApp();
-  const r = await post(app, '{}');
-  expect(r.status).toBe(200);
-  expect(state.addCreditsCalls).toHaveLength(0);
+// ── signature gate ────────────────────────────────────────────────────────
+
+test('missing stripe-signature → 400, no work done', async () => {
+  const r = await makeApp().fetch(new Request('http://x/webhooks/stripe', { method: 'POST', body: '{}' }));
+  expect(r.status).toBe(400);
+  expect(state.adjustCalls).toHaveLength(0);
+  expect(state.queries).toHaveLength(0);
 });
 
-test('completed with credit_micros=0 → 200, no grant', async () => {
-  const e = goodCheckoutEvent();
-  e.data.object.metadata.credit_micros = '0';
-  state.event = e;
-  const app = makeApp();
-  const r = await post(app, '{}');
-  expect(r.status).toBe(200);
-  expect(state.addCreditsCalls).toHaveLength(0);
+test('bad signature → 400, no work done', async () => {
+  state.verifyThrows = new Error('No signatures found matching the expected signature');
+  const r = await post(makeApp(), '{}');
+  expect(r.status).toBe(400);
+  expect(state.adjustCalls).toHaveLength(0);
 });
 
-test('credit_micros parsed with radix 10 — "1e19" does not silently overflow', async () => {
-  const e = goodCheckoutEvent();
-  e.data.object.metadata.credit_micros = '1e19';
-  state.event = e;
-  const app = makeApp();
-  const r = await post(app, '{}');
-  expect(r.status).toBe(200);
-  // parseInt('1e19', 10) = 1 — bounded, safe, one credit granted (documents behavior).
-  expect(state.addCreditsCalls).toHaveLength(1);
-  expect(state.addCreditsCalls[0].amountMicros).toBe(1);
+// ── bounded body ──────────────────────────────────────────────────────────
+
+test('oversize body → 413 BEFORE signature verification, and is never handed to Stripe', async () => {
+  const big = 'x'.repeat(MAX_WEBHOOK_BYTES + 1024);
+  const r = await post(makeApp(), big);
+  expect(r.status).toBe(413);
+  expect(((await r.json()) as any).code).toBe('payload_too_large');
+  // The decisive assertion: verification never ran, so nothing buffered the body
+  // into Stripe's verifier either.
+  expect(state.verifiedPayload).toBeNull();
+  expect(state.adjustCalls).toHaveLength(0);
 });
 
-// -------------- redelivery / idempotency ---------------------------------
+test('a LYING content-length cannot get an oversize body through — the stream cap is unconditional', async () => {
+  state.event = sessionEvent();
+  state.order = ORDER;
+  const big = 'x'.repeat(MAX_WEBHOOK_BYTES + 1);
+  // Claim a tiny body. Hono/Bun will not trust our header for the actual stream,
+  // and the streaming counter is what refuses it.
+  const r = await post(makeApp(), big, { 'content-length': '12' });
+  expect(r.status).toBe(413);
+  expect(state.verifiedPayload).toBeNull();
+});
 
-test('Stripe redelivers same event.id → addCredits called both times, applied:false the second time', async () => {
-  state.event = goodCheckoutEvent('evt_dup');
-  let calls = 0;
-  state.addCreditsImpl = async () => {
-    calls++;
-    return { applied: calls === 1, balanceMicros: 10_000_000 };
-  };
+test('an honest oversize content-length is refused on the fast path', async () => {
+  const r = await post(makeApp(), 'small', { 'content-length': String(MAX_WEBHOOK_BYTES + 1) });
+  expect(r.status).toBe(413);
+  expect(state.verifiedPayload).toBeNull();
+});
+
+test('a body exactly AT the cap is accepted (off-by-one guard)', async () => {
+  state.event = { id: 'evt_ok', type: 'customer.updated', data: { object: {} } };
+  const r = await post(makeApp(), 'x'.repeat(MAX_WEBHOOK_BYTES));
+  expect(r.status).toBe(200);
+  expect(state.verifiedPayload).not.toBeNull();
+});
+
+test('the payload handed to Stripe is the EXACT bytes, multi-byte UTF-8 intact', async () => {
+  state.event = { id: 'evt_u', type: 'customer.updated', data: { object: {} } };
+  const body = JSON.stringify({ note: 'naïve — 日本語 — 🎉' });
+  await post(makeApp(), body);
+  expect(Buffer.isBuffer(state.verifiedPayload)).toBe(true);
+  expect(state.verifiedPayload.toString('utf8')).toBe(body);
+  expect(state.verifiedPayload.byteLength).toBe(Buffer.byteLength(body, 'utf8'));
+});
+
+// ── grant against the frozen quote ────────────────────────────────────────
+
+test('grants EXACTLY order.quotedCreditMicros (a bonus pack: $50 charged, $60 credited)', async () => {
+  state.event = sessionEvent();
+  state.order = ORDER;
+  const r = await post(makeApp(), '{}');
+  expect(r.status).toBe(200);
+  expect(state.adjustCalls).toHaveLength(1);
+  const a = state.adjustCalls[0];
+  expect(a.orgId).toBe('org_a');
+  expect(a.amountMicros).toBe(60_000_000);           // the QUOTE, not the charge
+  expect(a.type).toBe('purchase');
+  expect(a.idempotencyKey).toBe('evt:evt_1');
+  expect(a.stripeEventId).toBe('evt_1');             // legacy dedup domain too
+  // The PAYMENT INTENT, not the session. A refund names the PI and nothing else,
+  // so a grant filed under cs_… is invisible to the clawback path — which is
+  // exactly how a refunded customer used to keep every purchased credit.
+  expect(a.externalRef).toBe('pi_1');
+  expect(a.metadata.checkout_session).toBe('cs_1');  // still recorded, just not the key
+  expect(a.metadata.payment_intent).toBe('pi_1');
+  expect(a.metadata.order_id).toBe('bo_1');
+});
+
+test('a session with no resolvable PaymentIntent still grants, filed under the session id', async () => {
+  // Fallback only. The refund path resolves session-shaped refs too, so a grant
+  // still reconciles; refusing to grant here would mean a collected payment with
+  // an empty wallet.
+  state.event = sessionEvent({ payment_intent: null }, 'evt_nopi');
+  state.order = ORDER;
+  await post(makeApp(), '{}');
+  expect(state.adjustCalls).toHaveLength(1);
+  expect(state.adjustCalls[0].externalRef).toBe('cs_1');
+  expect(state.adjustCalls[0].amountMicros).toBe(60_000_000);
+});
+
+test('session metadata is IGNORED when an order exists — tampered credit_micros cannot inflate the grant', async () => {
+  state.event = sessionEvent({ metadata: { org_id: 'org_a', order_id: 'bo_1', credit_micros: '999999999999' } });
+  state.order = ORDER;
+  await post(makeApp(), '{}');
+  expect(state.adjustCalls[0].amountMicros).toBe(60_000_000);
+});
+
+test('order is marked paid then granted', async () => {
+  state.event = sessionEvent();
+  state.order = ORDER;
+  await post(makeApp(), '{}');
+  expect(state.markCalls).toEqual([['bo_1', 'paid'], ['bo_1', 'granted']]);
+});
+
+test('the order is found by metadata.order_id when the session binding lost the race', async () => {
+  state.event = sessionEvent({ id: 'cs_unbound' });
+  state.order = { ...ORDER, stripeSessionId: null };      // attachSession never landed
+  await post(makeApp(), '{}');
+  expect(state.adjustCalls).toHaveLength(1);
+  expect(state.adjustCalls[0].amountMicros).toBe(60_000_000);
+});
+
+// ── mismatch: do not grant ────────────────────────────────────────────────
+
+test('amount_total ≠ quoted charge → NO grant, audit row, 200', async () => {
+  state.event = sessionEvent({ amount_total: 100 });       // Stripe collected $1, quote said $50
+  state.order = ORDER;
+  const r = await post(makeApp(), '{}');
+  expect(r.status).toBe(200);
+  expect(state.adjustCalls).toHaveLength(0);
+  expect(auditActions()).toContain('billing.order_mismatch');
+  expect(state.markCalls).toHaveLength(0);
+});
+
+test('currency mismatch → NO grant, audit row', async () => {
+  state.event = sessionEvent({ currency: 'eur' });
+  state.order = ORDER;
+  await post(makeApp(), '{}');
+  expect(state.adjustCalls).toHaveLength(0);
+  expect(auditActions()).toContain('billing.order_mismatch');
+});
+
+test('session org ≠ order org → NO grant (cross-tenant grant refused)', async () => {
+  state.event = sessionEvent({ metadata: { org_id: 'org_evil', order_id: 'bo_1' } });
+  state.order = ORDER;
+  await post(makeApp(), '{}');
+  expect(state.adjustCalls).toHaveLength(0);
+  expect(auditActions()).toContain('billing.order_mismatch');
+});
+
+test('amount_total as a numeric string still matches (Stripe sends numbers, be liberal)', async () => {
+  state.event = sessionEvent({ amount_total: '5000' as any });
+  state.order = ORDER;
+  await post(makeApp(), '{}');
+  expect(state.adjustCalls).toHaveLength(1);
+});
+
+test('a missing amount_total does NOT grant', async () => {
+  state.event = sessionEvent({ amount_total: undefined });
+  state.order = ORDER;
+  await post(makeApp(), '{}');
+  expect(state.adjustCalls).toHaveLength(0);
+  expect(auditActions()).toContain('billing.order_mismatch');
+});
+
+// ── redelivery / idempotency ──────────────────────────────────────────────
+
+test('a redelivered event does not double-grant (same key both times, second applied:false)', async () => {
+  state.event = sessionEvent({}, 'evt_dup');
+  state.order = ORDER;
+  let n = 0;
+  state.adjustImpl = async () => { n++; return { applied: n === 1, balanceMicros: 60_000_000, ledgerId: n === 1 ? 'cl_1' : null }; };
   const app = makeApp();
-  const r1 = await post(app, '{}');
-  const r2 = await post(app, '{}');
-  expect(r1.status).toBe(200);
-  expect(r2.status).toBe(200);
-  expect(state.addCreditsCalls).toHaveLength(2);
-  // Both calls carry the same event id — ledger UNIQUE inside addCredits is what dedups.
-  expect(state.addCreditsCalls[0].stripeEventId).toBe('evt_dup');
-  expect(state.addCreditsCalls[1].stripeEventId).toBe('evt_dup');
+  expect((await post(app, '{}')).status).toBe(200);
+  expect((await post(app, '{}')).status).toBe(200);
+  expect(state.adjustCalls).toHaveLength(2);
+  expect(state.adjustCalls[0].idempotencyKey).toBe('evt:evt_dup');
+  expect(state.adjustCalls[1].idempotencyKey).toBe('evt:evt_dup');   // same key → ledger dedups
 });
 
 test('NO pre-INSERT into stripe_webhook_events (regression guard)', async () => {
-  state.event = goodCheckoutEvent();
-  const app = makeApp();
-  await post(app, '{}');
-  const wrote = state.dbExecuteCalls.some((c: any) => c.text.includes('stripe_webhook_events'));
-  expect(wrote).toBe(false);
+  state.event = sessionEvent();
+  state.order = ORDER;
+  await post(makeApp(), '{}');
+  expect(state.queries.some((q: any) => q.sql.includes('stripe_webhook_events'))).toBe(false);
 });
 
-// -------------- transient error → 500 → Stripe retries -------------------
+// ── legacy metadata path (pre-deploy sessions) ────────────────────────────
 
-test('transient addCredits error (DB connection) → 500 so Stripe retries', async () => {
-  state.event = goodCheckoutEvent('evt_transient');
-  state.addCreditsImpl = async () => { throw new Error('Connection terminated unexpectedly'); };
-  const app = makeApp();
+test('no order row → falls back to metadata.credit_micros and says so', async () => {
+  state.event = sessionEvent({ metadata: { org_id: 'org_a', pack_id: 'starter', credit_micros: '10000000' } });
+  state.order = null;
+  const r = await post(makeApp(), '{}');
+  expect(r.status).toBe(200);
+  expect(state.adjustCalls).toHaveLength(1);
+  expect(state.adjustCalls[0].amountMicros).toBe(10_000_000);
+  expect(state.adjustCalls[0].metadata.legacy_metadata_grant).toBe(true);
+  expect(auditActions()).toContain('billing.legacy_metadata_grant');
+});
+
+test('legacy path: a USD session records amount_total as real cash', async () => {
+  state.event = sessionEvent({
+    amount_total: 1000, currency: 'usd',
+    metadata: { org_id: 'org_a', credit_micros: '10000000' },
+  });
+  state.order = null;
+  await post(makeApp(), '{}');
+  expect(state.adjustCalls).toHaveLength(1);
+  expect(state.adjustCalls[0].cashDeltaCents).toBe(1000);
+});
+
+test('legacy path: a NON-USD session grants credit but records NO real cash', async () => {
+  // amount_total is minor units of the PRESENTMENT currency. A live INR session
+  // for 88000 paise (about US$10) was being written as cash_delta_cents 88000,
+  // i.e. $880 — an 88x over-count of the column tierUpgrade sums, which carried
+  // the org from the free floor to t3 (a $500 rung) off a $10 payment.
+  state.event = sessionEvent({
+    amount_total: 88000, currency: 'inr',
+    metadata: { org_id: 'org_a', credit_micros: '10000000' },
+  });
+  state.order = null;
+  const r = await post(makeApp(), '{}');
+  expect(r.status).toBe(200);
+  expect(state.adjustCalls).toHaveLength(1);
+  // Credit is unaffected — it comes from metadata, not from amount_total.
+  expect(state.adjustCalls[0].amountMicros).toBe(10_000_000);
+  // But nothing is claimed about real cash, so no tier rung can be bought.
+  expect(state.adjustCalls[0].cashDeltaCents).toBeUndefined();
+  expect(auditActions()).toContain('billing.legacy_metadata_grant');
+});
+
+test('legacy path: adaptive pricing (INR presented, USD settled) records the USD figure', async () => {
+  // The common shape on this account: the buyer is shown INR, Stripe settles USD
+  // and reports it under currency_conversion. Reading the presentment values
+  // would either over-count the cash 88x or, if we simply refused anything
+  // non-USD, throw away a perfectly good figure sitting in the payload.
+  state.event = sessionEvent({
+    amount_total: 88000, currency: 'inr',
+    currency_conversion: { source_currency: 'usd', amount_total: 1000 },
+    metadata: { org_id: 'org_a', credit_micros: '10000000' },
+  } as any);
+  state.order = null;
+  await post(makeApp(), '{}');
+  expect(state.adjustCalls).toHaveLength(1);
+  expect(state.adjustCalls[0].cashDeltaCents).toBe(1000);   // $10, not $880
+});
+
+test('legacy path: credit ceiling uses the SETTLED amount, not the presentment', async () => {
+  // The 10x anti-corruption ceiling is computed from the amount charged. Against
+  // an 88000-paise presentment it would have allowed ~$8800 of credit for a $10
+  // payment — the same FX error, in the guard rather than the record.
+  state.event = sessionEvent({
+    amount_total: 88000, currency: 'inr',
+    currency_conversion: { source_currency: 'usd', amount_total: 1000 },
+    metadata: { org_id: 'org_a', credit_micros: '500000000' },  // $500 for a $10 charge
+  } as any);
+  state.order = null;
+  await post(makeApp(), '{}');
+  expect(state.adjustCalls).toHaveLength(0);
+  expect(auditActions()).toContain('billing.grant_unusable_metadata');
+});
+
+test('legacy path: credit_micros="NaN" grants NOTHING and is audited (the money-loss case)', async () => {
+  state.event = sessionEvent({ metadata: { org_id: 'org_a', credit_micros: 'NaN' } });
+  state.order = null;
+  const r = await post(makeApp(), '{}');
+  expect(r.status).toBe(200);
+  expect(state.adjustCalls).toHaveLength(0);
+  expect(auditActions()).toContain('billing.grant_unusable_metadata');
+});
+
+test('legacy path: credit_micros="1e19" is REFUSED (parseInt used to make it 1µ$ and look fine)', async () => {
+  state.event = sessionEvent({ metadata: { org_id: 'org_a', credit_micros: '1e19' } });
+  state.order = null;
+  await post(makeApp(), '{}');
+  expect(state.adjustCalls).toHaveLength(0);
+  expect(auditActions()).toContain('billing.grant_unusable_metadata');
+});
+
+test('legacy path: negative / zero / missing credit_micros grants nothing', async () => {
+  for (const v of ['-5000000', '0', undefined]) {
+    state.adjustCalls = [];
+    state.event = sessionEvent({ metadata: { org_id: 'org_a', credit_micros: v } });
+    state.order = null;
+    await post(makeApp(), '{}');
+    expect(state.adjustCalls).toHaveLength(0);
+  }
+});
+
+test('legacy path: credit wildly beyond what was charged is REFUSED by the 10x ceiling', async () => {
+  // $50 collected, 1000x credit claimed.
+  state.event = sessionEvent({ amount_total: 5000, metadata: { org_id: 'org_a', credit_micros: '50000000000' } });
+  state.order = null;
+  await post(makeApp(), '{}');
+  expect(state.adjustCalls).toHaveLength(0);
+  expect(auditActions()).toContain('billing.grant_unusable_metadata');
+});
+
+test('legacy path: a real 20% bonus is WITHIN the ceiling and still grants', async () => {
+  state.event = sessionEvent({ amount_total: 5000, metadata: { org_id: 'org_a', credit_micros: '60000000' } });
+  state.order = null;
+  await post(makeApp(), '{}');
+  expect(state.adjustCalls).toHaveLength(1);
+  expect(state.adjustCalls[0].amountMicros).toBe(60_000_000);
+});
+
+test('legacy path: missing org_id grants nothing', async () => {
+  state.event = sessionEvent({ metadata: { credit_micros: '10000000' } });
+  state.order = null;
+  await post(makeApp(), '{}');
+  expect(state.adjustCalls).toHaveLength(0);
+});
+
+// ── payment_status / mode guards ──────────────────────────────────────────
+
+test('unpaid completed → no grant (waits for async_payment_succeeded)', async () => {
+  state.event = sessionEvent({ payment_status: 'unpaid' });
+  state.order = ORDER;
+  const r = await post(makeApp(), '{}');
+  expect(r.status).toBe(200);
+  expect(state.adjustCalls).toHaveLength(0);
+  expect(state.captureCalls).toHaveLength(0);
+});
+
+test('mode !== payment → no grant (subscription sessions are not credit purchases)', async () => {
+  state.event = sessionEvent({ mode: 'subscription' });
+  state.order = ORDER;
+  await post(makeApp(), '{}');
+  expect(state.adjustCalls).toHaveLength(0);
+});
+
+test('async_payment_succeeded grants via the same order path', async () => {
+  state.event = { ...sessionEvent({}, 'evt_async'), type: 'checkout.session.async_payment_succeeded' };
+  state.order = ORDER;
+  await post(makeApp(), '{}');
+  expect(state.adjustCalls).toHaveLength(1);
+  expect(state.adjustCalls[0].amountMicros).toBe(60_000_000);
+  expect(state.adjustCalls[0].idempotencyKey).toBe('evt:evt_async');
+});
+
+test('async_payment_failed cancels the order + audits, no grant', async () => {
+  state.event = { id: 'evt_af', type: 'checkout.session.async_payment_failed', data: { object: { id: 'cs_1', metadata: { org_id: 'org_a' }, payment_method_types: ['sepa_debit'] } } };
+  state.order = ORDER;
+  await post(makeApp(), '{}');
+  expect(state.adjustCalls).toHaveLength(0);
+  expect(state.markCalls).toEqual([['bo_1', 'canceled']]);
+  expect(auditActions()).toContain('billing.async_payment_failed');
+});
+
+test('checkout.session.expired marks the order expired', async () => {
+  state.event = { id: 'evt_exp', type: 'checkout.session.expired', data: { object: { id: 'cs_1', metadata: { org_id: 'org_a' } } } };
+  state.order = ORDER;
+  await post(makeApp(), '{}');
+  expect(state.markCalls).toEqual([['bo_1', 'expired']]);
+  expect(state.adjustCalls).toHaveLength(0);
+});
+
+// ── card capture ──────────────────────────────────────────────────────────
+
+test('a paid session captures the saved card AFTER the grant', async () => {
+  state.event = sessionEvent();
+  state.order = ORDER;
+  await post(makeApp(), '{}');
+  expect(state.captureCalls).toEqual(['cs_1']);
+});
+
+test('a card-capture failure does NOT fail the webhook (the grant already landed)', async () => {
+  state.event = sessionEvent();
+  state.order = ORDER;
+  mock.module('../paymentMethods', () => ({
+    captureCardFromCheckoutSession: async () => { throw new Error('Stripe timeout'); },
+    captureCardFromSetupSession: async () => { throw new Error('Stripe timeout'); },
+  }));
+  const { stripeWebhookHandler: h } = await import('./stripeWebhook');
+  const app = new Hono();
+  app.onError((e: any, c: any) => c.json({ error: String(e?.message), code: 'internal' }, 500));
+  app.post('/webhooks/stripe', (c) => h(c));
   const r = await post(app, '{}');
+  expect(r.status).toBe(200);
+  expect(state.adjustCalls).toHaveLength(1);
+  // restore for the remaining tests in this file
+  mock.module('../paymentMethods', () => ({
+    captureCardFromCheckoutSession: async (s: any) => { state.captureCalls.push(s?.id); return null; },
+    captureCardFromSetupSession: async (s: any) => { state.setupCaptureCalls.push(s?.id); return null; },
+  }));
+});
+
+// ── auto top-up reconciliation ────────────────────────────────────────────
+
+test('payment_intent.succeeded WITH topup_attempt_id reconciles the attempt', async () => {
+  state.event = { id: 'evt_pi', type: 'payment_intent.succeeded', data: { object: { id: 'pi_9', metadata: { org_id: 'org_a', topup_attempt_id: 'tua_1' } } } };
+  const r = await post(makeApp(), '{}');
+  expect(r.status).toBe(200);
+  expect(state.topupSucceeded).toEqual([['pi_9', 'evt_pi']]);
+  expect(state.adjustCalls).toHaveLength(0);      // the grant happens inside autoTopup
+});
+
+test('payment_intent.succeeded WITHOUT topup_attempt_id is ignored (purchases grant via the session)', async () => {
+  state.event = { id: 'evt_pi2', type: 'payment_intent.succeeded', data: { object: { id: 'pi_10', metadata: { org_id: 'org_a' } } } };
+  await post(makeApp(), '{}');
+  expect(state.topupSucceeded).toHaveLength(0);
+  expect(state.adjustCalls).toHaveLength(0);
+});
+
+test('payment_intent.payment_failed WITH topup_attempt_id reconciles instead of just auditing', async () => {
+  state.event = { id: 'evt_pf', type: 'payment_intent.payment_failed', data: { object: { id: 'pi_11', metadata: { org_id: 'org_a', topup_attempt_id: 'tua_2' } } } };
+  await post(makeApp(), '{}');
+  expect(state.topupFailed).toEqual([['pi_11', 'evt_pf']]);
+  expect(auditActions()).not.toContain('billing.payment_failed');
+});
+
+test('payment_intent.payment_failed for a one-off purchase audits with the org attached', async () => {
+  state.event = { id: 'evt_pf2', type: 'payment_intent.payment_failed', data: { object: { id: 'pi_12', metadata: { org_id: 'org_a' }, last_payment_error: { message: 'card declined' } } } };
+  await post(makeApp(), '{}');
+  expect(state.topupFailed).toHaveLength(0);
+  expect(auditActions()).toContain('billing.payment_failed');
+});
+
+// ── refunds / disputes routing ────────────────────────────────────────────
+
+test('refund.created and refund.updated BOTH route to the refund handler', async () => {
+  for (const type of ['refund.created', 'refund.updated']) {
+    state.refundCalls = [];
+    state.event = { id: `evt_${type}`, type, data: { object: { id: 're_1', status: 'succeeded', amount: 500 } } };
+    const r = await post(makeApp(), '{}');
+    expect(r.status).toBe(200);
+    expect(state.refundCalls).toHaveLength(1);
+  }
+});
+
+test('charge.refunded is NOT consumed (partial/pending refunds make it the wrong surface)', async () => {
+  state.event = { id: 'evt_cr', type: 'charge.refunded', data: { object: { id: 'ch_1', amount_refunded: 500 } } };
+  const r = await post(makeApp(), '{}');
+  expect(r.status).toBe(200);
+  expect(state.refundCalls).toHaveLength(0);
+  expect(state.adjustCalls).toHaveLength(0);
+});
+
+test('a refund arriving BEFORE its grant throws → 500 so Stripe retries (never ack-and-forget)', async () => {
+  state.event = { id: 'evt_early', type: 'refund.created', data: { object: { id: 're_early', status: 'succeeded', amount: 5000 } } };
+  const e: any = new Error('unresolved refund re_early: no org for charge=ch_x pi=- — returning 5xx so Stripe retries');
+  e.name = 'UnresolvedChargeError';
+  state.refundImpl = async () => { throw e; };
+  const r = await post(makeApp(), '{}');
   expect(r.status).toBe(500);
-  const body: any = await r.json();
-  expect(body.code).toBe('internal');
+  expect(((await r.json()) as any).code).toBe('internal');
+});
+
+test('the three dispute money events route to their distinct handlers', async () => {
+  const map: Record<string, string> = {
+    'charge.dispute.created': 'created',
+    'charge.dispute.funds_withdrawn': 'withdrawn',
+    'charge.dispute.funds_reinstated': 'reinstated',
+    'charge.dispute.closed': 'closed',
+  };
+  for (const [type, kind] of Object.entries(map)) {
+    state.disputeCalls = [];
+    state.event = { id: `evt_${kind}`, type, data: { object: { id: 'dp_1', amount: 5000, currency: 'usd' } } };
+    const r = await post(makeApp(), '{}');
+    expect(r.status).toBe(200);
+    expect(state.disputeCalls).toEqual([[kind, `evt_${kind}`]]);
+  }
+});
+
+// ── error classification ──────────────────────────────────────────────────
+
+test('transient grant error → 500 so Stripe retries', async () => {
+  state.event = sessionEvent({}, 'evt_transient');
+  state.order = ORDER;
+  state.adjustImpl = async () => { throw new Error('Connection terminated unexpectedly'); };
+  const r = await post(makeApp(), '{}');
+  expect(r.status).toBe(500);
 });
 
 test('transient failure then Stripe retry succeeds → grant lands exactly once', async () => {
-  state.event = goodCheckoutEvent('evt_retry');
-  let attempt = 0;
-  state.addCreditsImpl = async () => {
-    attempt++;
-    if (attempt === 1) throw new Error('deadlock detected');
-    return { applied: true, balanceMicros: 10_000_000 };
+  state.event = sessionEvent({}, 'evt_retry');
+  state.order = ORDER;
+  let n = 0;
+  state.adjustImpl = async () => {
+    n++;
+    if (n === 1) throw new Error('deadlock detected');
+    return { applied: true, balanceMicros: 60_000_000, ledgerId: 'cl_2' };
   };
   const app = makeApp();
-  const r1 = await post(app, '{}');
-  expect(r1.status).toBe(500); // Stripe will retry
-  const r2 = await post(app, '{}'); // Stripe's retry
-  expect(r2.status).toBe(200);
-  expect(state.addCreditsCalls).toHaveLength(2); // one throw, one success
+  expect((await post(app, '{}')).status).toBe(500);
+  expect((await post(app, '{}')).status).toBe(200);
+  expect(state.adjustCalls).toHaveLength(2);
 });
 
-// -------------- permanent error → 200 (no retry storm) -------------------
-
-test('permanent PG error (FK cascade, 23503) → 200 + audit row, no retry', async () => {
-  state.event = goodCheckoutEvent('evt_perm');
-  const err: any = new Error('insert or update on table violates foreign key constraint');
-  err.code = '23503';
-  state.addCreditsImpl = async () => { throw err; };
-  const app = makeApp();
-  const r = await post(app, '{}');
+test('permanent PG error (23503) → 200 + audit row, no retry storm', async () => {
+  state.event = sessionEvent({}, 'evt_perm');
+  state.order = ORDER;
+  const e: any = new Error('violates foreign key constraint');
+  e.code = '23503';
+  state.adjustImpl = async () => { throw e; };
+  const r = await post(makeApp(), '{}');
   expect(r.status).toBe(200);
-  const body: any = await r.json();
-  expect(body.error).toBe('permanent');
-  const auditWritten = state.dbExecuteCalls.some((c: any) => c.text.includes('billing.webhook_permanent_error'));
-  expect(auditWritten).toBe(true);
+  expect(((await r.json()) as any).error).toBe('permanent');
+  expect(auditActions()).toContain("billing.webhook_permanent_error");
 });
 
-test('permanent addCredits precondition (amountMicros must be > 0) → 200, no retry', async () => {
-  state.event = goodCheckoutEvent('evt_prec');
-  state.addCreditsImpl = async () => { throw new Error('addCredits: amountMicros must be > 0 (got -1)'); };
-  const app = makeApp();
-  const r = await post(app, '{}');
-  expect(r.status).toBe(200);
+test('an UnresolvedChargeError is NEVER classified permanent, even wrapped in a PG-ish shape', async () => {
+  state.event = { id: 'evt_u', type: 'refund.created', data: { object: { id: 're_u', status: 'succeeded', amount: 100 } } };
+  const e: any = new Error('unresolved');
+  e.name = 'UnresolvedChargeError';
+  e.code = '23503';                                  // even with a permanent-looking code
+  state.refundImpl = async () => { throw e; };
+  const r = await post(makeApp(), '{}');
+  expect(r.status).toBe(500);                        // must retry — the grant may land later
 });
 
-// -------------- async_payment_succeeded ----------------------------------
-
-test('checkout.session.async_payment_succeeded → grants via same path', async () => {
-  state.event = {
-    id: 'evt_async_ok',
-    type: 'checkout.session.async_payment_succeeded',
-    data: {
-      object: {
-        id: 'cs_async',
-        mode: 'payment',
-        payment_status: 'paid',
-        metadata: { org_id: 'org_b', pack_id: 'pro', credit_micros: '50000000' },
-      },
-    },
-  };
-  const app = makeApp();
-  const r = await post(app, '{}');
-  expect(r.status).toBe(200);
-  expect(state.addCreditsCalls).toHaveLength(1);
-  expect(state.addCreditsCalls[0].orgId).toBe('org_b');
-  expect(state.addCreditsCalls[0].amountMicros).toBe(50_000_000);
-  expect(state.addCreditsCalls[0].stripeEventId).toBe('evt_async_ok');
-});
-
-test('async_payment_failed → audit only, no grant, 200', async () => {
-  state.event = {
-    id: 'evt_async_fail',
-    type: 'checkout.session.async_payment_failed',
-    data: { object: { id: 'cs_x', metadata: { org_id: 'org_c' }, payment_method_types: ['sepa_debit'] } },
-  };
-  const app = makeApp();
-  const r = await post(app, '{}');
-  expect(r.status).toBe(200);
-  expect(state.addCreditsCalls).toHaveLength(0);
-  const audit = state.dbExecuteCalls.some((c: any) => c.text.includes('billing.async_payment_failed'));
-  expect(audit).toBe(true);
-});
-
-// -------------- unknown event types ------------------------------------
-
-test('unknown event type → 200, no grant, no audit', async () => {
+test('unknown event type → 200, nothing done', async () => {
   state.event = { id: 'evt_unk', type: 'customer.updated', data: { object: {} } };
-  const app = makeApp();
-  const r = await post(app, '{}');
+  const r = await post(makeApp(), '{}');
   expect(r.status).toBe(200);
-  expect(state.addCreditsCalls).toHaveLength(0);
+  expect(state.adjustCalls).toHaveLength(0);
+  expect(state.queries).toHaveLength(0);
 });

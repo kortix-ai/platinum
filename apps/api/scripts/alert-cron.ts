@@ -20,6 +20,7 @@
 
 import os from 'node:os';
 import postgres from 'postgres';
+import { initObservability, captureMessage, observabilityEnabled, flushSentry } from '../src/observability';
 
 export type Severity = 'critical' | 'warning';
 
@@ -37,6 +38,11 @@ export interface Config {
   failedWindowMin: number;
   failedCountThreshold: number;
   diskFullPct: number;
+  recurringFailureCount: number;
+  denialWindowMin: number;
+  denialCountThreshold: number;
+  ramAllocRatio: number;
+  ramTightFreeMb: number;
   webhookUrl: string;
 }
 
@@ -55,6 +61,22 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     failedWindowMin:      num('PT_ALERT_FAILED_WINDOW_MIN', 5),
     failedCountThreshold: num('PT_ALERT_FAILED_COUNT', 5),
     diskFullPct:          num('PT_ALERT_DISK_FULL_PCT', 90),
+    // 20/hour of ONE identical error class. Well above routine noise (a handful
+    // of transient build retries) and far below the ~14/hour × 48h bleeds that
+    // went unseen — those trip it inside the first two hours.
+    recurringFailureCount: num('PT_ALERT_RECURRING_FAILURE_COUNT', 20),
+    // The cron runs every 2 min; a 10 min window means a short burst is still
+    // reported on the next few runs rather than vanishing between ticks.
+    denialWindowMin:      num('PT_ALERT_DENIAL_WINDOW_MIN', 10),
+    // 1, on purpose. This counts requests a CUSTOMER was refused, so the first
+    // one already matters — the 2026-07-27 incident produced exactly two.
+    denialCountThreshold: num('PT_ALERT_DENIAL_COUNT', 1),
+    // Mirrors overcommit.ram_alloc_ratio. Kept as its own knob because the cron
+    // runs out-of-process from the API and must not import the config registry.
+    ramAllocRatio: Number(env.PT_ALERT_RAM_ALLOC_RATIO ?? 0.8) || 0.8,
+    // One typical sandbox (2c/4096m is 62 of the 71 refusals). A host that cannot
+    // fit one more is out of the placement pool for practical purposes.
+    ramTightFreeMb: num('PT_ALERT_RAM_TIGHT_FREE_MB', 4096),
     webhookUrl:           env.PT_ALERT_WEBHOOK_URL ?? '',
   };
 }
@@ -70,6 +92,27 @@ export interface Metrics {
   // Added after the 2026-07-21 archive storm (invisible for 90 min):
   hostErrorSpike: number;   // max error host_events on ANY single host in 5 min
   cordonedOrDiskCrit: number; // hosts auto-cordoned or actually >92% disk-used
+  // Added 2026-07-25: the SLOW-BLEED shape the spike check structurally cannot
+  // see. 684 identical "transfer: Permission denied (publickey)" failures ran
+  // for two days at ~14/hour spread over both hosts — never 8-in-5-min on one
+  // host, so hostErrorSpike never fired and nobody noticed until a fleet audit.
+  // Same window caught 813 archive-upload deadline failures. Counts the LARGEST
+  // single repeated error class over a full hour, fleet-wide.
+  recurringFailure: number;
+  // Added 2026-07-27. Every check above watches INFRASTRUCTURE — hosts, queues,
+  // commands, disk. None watched whether users were being turned away, and those
+  // are different events: a refused create writes an audit_events row and nothing
+  // else. No host_event, no failed command, no stuck row.
+  //
+  // So when two real creates got `no capacity` at 14:12:36-37 (a deploy drain
+  // blanked every host heartbeat past the scheduler's 30 s freshness gate, on a
+  // fleet at 12% CPU), the alerting was structurally blind and the USER reported
+  // it to us. Counts API-level refusals — the shape a customer actually feels.
+  userFacingDenials: number;
+  // Ready hosts with no room left for a typical sandbox, measured against the
+  // allocatable ceiling. Leading indicator for the capacity refusals that
+  // userFacingDenials only reports after the fact.
+  ramTightHosts: number;
 }
 
 // A DB-liveness probe that is deliberately NOT one of the 7 checks: it is the
@@ -132,6 +175,18 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     ['fullHosts', sql`SELECT count(*)::int AS n FROM hosts
         WHERE state = 'ready' AND disk_total_gb > 0
           AND disk_allocated_gb::float / disk_total_gb >= ${cfg.diskFullPct} / 100.0`],
+    // RAM headroom against the ALLOCATABLE ceiling — the line placement is
+    // actually judged against (ram_total_mb x overcommit.ram_alloc_ratio), not
+    // physical. fullHosts above only ever measured DISK, so a host at 95% of
+    // physical RAM never tripped anything: on 2026-07-28 a host sat past the
+    // reserve for 260 minutes, contributing zero placement capacity, while the
+    // only page that fired was userFacingDenials — i.e. AFTER 71 customer
+    // requests had already been refused. This is the leading indicator that was
+    // missing. Counts ready hosts that can no longer take a typical 4 GiB box.
+    ['ramTightHosts', sql`SELECT count(*)::int AS n FROM hosts
+        WHERE state = 'ready' AND ram_total_mb > 0
+          AND (ram_total_mb::float8 * ${cfg.ramAllocRatio}::float8 - ram_allocated_mb::float8)
+              < ${cfg.ramTightFreeMb}::float8`],
     // A per-host error-event spike is the fingerprint of a host melting down
     // (the 2026-07-21 storm emitted 362 cmd_failed on one host). max-over-hosts
     // so ONE bad host trips it regardless of how healthy the rest are.
@@ -139,6 +194,14 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
         SELECT count(*) AS cnt FROM host_events
          WHERE severity = 'error' AND ts > now() - make_interval(mins => 5)
          GROUP BY host_id) x`],
+    // ONE error class repeating fleet-wide for an hour. Grouped by the first 60
+    // chars of the message so "transfer: … Permission denied" collapses into a
+    // single class regardless of which sandbox/host it names. This is the check
+    // that would have caught the publickey and S3-deadline bleeds on day one.
+    ['recurringFailure', sql`SELECT COALESCE(max(cnt), 0)::int AS n FROM (
+        SELECT count(*) AS cnt FROM host_events
+         WHERE severity = 'error' AND ts > now() - make_interval(mins => 60)
+         GROUP BY left(message, 60)) x`],
     // A host the reconciler auto-cordoned, or one whose ACTUAL disk-used (not
     // just allocation) crossed the danger band — either means it can't safely
     // take new work and a human should look.
@@ -147,8 +210,20 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
           AND ((metadata->>'cordoned') = 'true'
                OR COALESCE((1 - (metadata->'diskUsage'->>'fsAvailBytes')::float
                               / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) > 92)`],
+    // User-facing refusals. Deliberately keyed on the ACTION PREFIX, not an
+    // enumerated list: every `*.no_capacity` / `*.denied` / `*.rejected` audit
+    // action counts, so a refusal added later is covered on the day it ships
+    // instead of the day someone remembers to extend this query. Excludes
+    // auth.sign_in_failed — a wrong password is a user error, not our outage.
+    ['userFacingDenials', sql`SELECT count(*)::int AS n FROM audit_events
+        WHERE created_at > now() - make_interval(mins => ${cfg.denialWindowMin})
+          AND status IN ('error', 'denied')
+          AND action <> 'auth.sign_in_failed'
+          AND (action LIKE '%no_capacity%' OR action LIKE '%denied%'
+               OR action LIKE '%rejected%' OR action LIKE '%exhausted%'
+               OR action LIKE '%_limit%')`],
   ];
-  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0 };
+  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, ramTightHosts: 0 };
   const failed: (keyof Metrics)[] = [];
   const settled = await Promise.allSettled(checks.map(([, q]) => q));
   settled.forEach((r, i) => {
@@ -192,9 +267,22 @@ export function evaluate(m: Metrics, cfg: Config): Alert[] {
   if (m.hostErrorSpike >= 8)
     alerts.push({ key: 'host_error_spike', severity: 'critical', count: m.hostErrorSpike,
       message: `a single host emitted ${m.hostErrorSpike} error events in 5m (host melting down — e.g. an archive/backup storm; check host_events)` });
+  if (m.recurringFailure >= cfg.recurringFailureCount)
+    alerts.push({ key: 'recurring_failure', severity: 'warning', count: m.recurringFailure,
+      message: `one error class repeated ${m.recurringFailure}× in the last hour fleet-wide — a slow bleed the 5m spike check cannot see; run: SELECT left(message,60), count(*) FROM host_events WHERE severity='error' AND ts > now() - interval '1 hour' GROUP BY 1 ORDER BY 2 DESC LIMIT 5` });
   if (m.cordonedOrDiskCrit > 0)
     alerts.push({ key: 'host_cordoned', severity: 'critical', count: m.cordonedOrDiskCrit,
       message: `${m.cordonedOrDiskCrit} host(s) auto-cordoned or >92% disk-used — cannot safely take new work` });
+  // CRITICAL at >0, and the threshold is deliberately 1: unlike the host metrics,
+  // this counts requests a CUSTOMER was refused. One is already a bad session, and
+  // on 2026-07-27 the total was exactly two — a threshold of 5 would have stayed
+  // silent through the very incident this check exists for.
+  if (m.ramTightHosts > 0)
+    alerts.push({ key: 'host_ram_tight', severity: 'warning', count: m.ramTightHosts,
+      message: `${m.ramTightHosts} ready host(s) cannot fit another ${cfg.ramTightFreeMb} MiB sandbox (RAM allocation at/over the ${cfg.ramAllocRatio} reserve) — placement capacity is shrinking; the next burst gets refused` });
+  if (m.userFacingDenials >= cfg.denialCountThreshold)
+    alerts.push({ key: 'user_denied', severity: 'critical', count: m.userFacingDenials,
+      message: `${m.userFacingDenials} user request(s) REFUSED in the last ${cfg.denialWindowMin}m (capacity / limits / denials) — customers are seeing failures; run: SELECT action, count(*) FROM audit_events WHERE status IN ('error','denied') AND created_at > now() - interval '${cfg.denialWindowMin} minutes' GROUP BY 1 ORDER BY 2 DESC` });
   return alerts;
 }
 
@@ -209,6 +297,22 @@ export function formatPayload(alerts: Alert[], hostname: string, iso: string) {
   };
 }
 
+// One Better Stack event PER ALERT: the message is the fingerprint, so each
+// alert key groups into its own issue instead of one churning blob.
+export async function raiseAlerts(alerts: Alert[]): Promise<boolean> {
+  if (!observabilityEnabled()) return false;
+  for (const a of alerts) {
+    captureMessage(`[alert:${a.key}] ${a.message}`, a.severity === 'critical' ? 'error' : 'warning', {
+      alertKey: a.key,
+      count: a.count,
+      severity: a.severity,
+      source: 'alert-cron',
+    });
+  }
+  await flushSentry(5000);
+  return true;
+}
+
 async function postAlerts(url: string, payload: unknown): Promise<void> {
   const res = await fetch(url, {
     method: 'POST',
@@ -221,6 +325,9 @@ async function postAlerts(url: string, payload: unknown): Promise<void> {
 
 export interface RunDeps {
   post: (url: string, payload: unknown) => Promise<void>;
+  // Raise into Better Stack. Returns false when error tracking isn't configured,
+  // so the caller can say "journal-only" rather than pretending it delivered.
+  raise?: (alerts: Alert[]) => Promise<boolean>;
   now?: () => Date;
   host?: () => string;
   // Injected only so the tests do not have to wait out the real retry backoff.
@@ -258,12 +365,41 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
     (deps.now ?? (() => new Date()))().toISOString(),
   );
   if (!cfg.webhookUrl) {
-    console.log('[alert-cron] PT_ALERT_WEBHOOK_URL unset — findings (dry-run):');
+    console.log(`[alert-cron] ${alerts.length} alert(s) (${payload.severity}):`);
     console.log(JSON.stringify(payload, null, 2));
+    // Platinum runs Better Stack, not a Slack webhook. With no webhook set, the
+    // alerts go where every other Platinum error already goes — same DSN, same
+    // dashboard — instead of requiring a second integration nobody maintains.
+    // (The prod CP had a REVOKED Slack hook here for who knows how long; every
+    // alert 404'd and, before #254, was destroyed by the throw.)
+    if (deps.raise && await deps.raise(alerts)) {
+      console.log(`[alert-cron] raised ${alerts.length} alert(s) in Better Stack`);
+    } else {
+      console.warn('[alert-cron] no webhook AND no PT_SENTRY_DSN — alerts are journal-only');
+    }
     return alerts;
   }
-  await deps.post(cfg.webhookUrl, payload);
-  console.log(`[alert-cron] posted ${alerts.length} alert(s) (${payload.severity})`);
+  // ALWAYS print the findings BEFORE attempting delivery. Found on prod
+  // 2026-07-25: PT_ALERT_WEBHOOK_URL pointed at a revoked Slack hook returning
+  // 404, postAlerts threw, main() exited 1 — and the alert content was never
+  // written anywhere. Every alert this cron raised was destroyed by its own
+  // delivery failure, which is precisely why the 2026-07-21 storm and the
+  // multi-day transfer/S3 bleeds paged nobody. The journal is the floor: a
+  // dead webhook must degrade alerting to "logged", never to "lost".
+  console.log(`[alert-cron] ${alerts.length} alert(s) (${payload.severity}):`);
+  console.log(JSON.stringify(payload, null, 2));
+  try {
+    await deps.post(cfg.webhookUrl, payload);
+    console.log(`[alert-cron] delivered ${alerts.length} alert(s) (${payload.severity})`);
+  } catch (e) {
+    // Loud, and distinguishable from "no alerts": an operator grepping for
+    // UNDELIVERED sees both the failure and the payload above it. Rethrow so
+    // systemd marks the unit failed and OnFailure= still fires — but only
+    // AFTER the findings are safely in the journal.
+    console.error(`[alert-cron] UNDELIVERED — webhook rejected the post: ${(e as Error)?.message ?? e}. `
+      + 'The alerts above were NOT delivered; check PT_ALERT_WEBHOOK_URL is still valid.');
+    throw e;
+  }
   return alerts;
 }
 
@@ -302,15 +438,27 @@ async function main() {
     // cron would page a false db_unreachable CRITICAL every tick while the seven
     // real checks stayed blind. Invisible on dev/CI, which talk to Postgres
     // directly. It goes through `options` instead, which IS tracked.
+    // NO statement_timeout in the startup packet. The prod DB sits behind a
+    // PgBouncer TRANSACTION pooler which rejects it — verified live on prod
+    // 2026-07-25: `unsupported startup parameter in options: statement_timeout`
+    // on every connection, while the same URL connects fine without it. So this
+    // cron could NEVER query prod: every run alerted db_unreachable, and the
+    // dead webhook then destroyed even that. It is the same failure the CP's own
+    // db/client.ts documents from the 2026-06-18 bring-up incident, repeated
+    // here because the CI guard only scanned db/client.ts + db/migrate.ts.
+    // Per-query caps belong server-side (`ALTER ROLE … SET statement_timeout`);
+    // this script is read-only counting queries with a connect timeout anyway.
     sql = postgres(dbUrl, { max: 1, prepare: false, connect_timeout: 5, idle_timeout: 5,
-                            connection: { options: '-c statement_timeout=10000' } as any });
+                            connection: { application_name: 'platinum-alert-cron' } as any });
   } catch (e: any) {
     // postgres() was OUTSIDE the try before: a malformed DATABASE_URL threw
     // straight past every alerting path to the fatal handler below.
     await emitConfigFailure(cfg, `DATABASE_URL is malformed: ${e?.message ?? e}`);
     process.exit(2);
   }
-  try { await run(sql, cfg, { post: postAlerts }); }
+  // Init here (not at import) so the DSN is read after the env file is loaded.
+  initObservability({ release: 'alert-cron' });
+  try { await run(sql, cfg, { post: postAlerts, raise: raiseAlerts }); }
   // A throw from sql.end() must not discard a successful run's result.
   finally { try { await sql.end({ timeout: 5 }); } catch {} }
 }

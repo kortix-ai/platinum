@@ -22,12 +22,13 @@ import {
   ChevronRight, Cpu, MemoryStick, HardDrive,
   Gauge, AlertTriangle, AlertCircle, CheckCircle2, Users,
   ShieldOff, SlidersHorizontal, Truck, Search, Sun, Moon, Monitor,
-  Mail, Send, Copy, Plus,
+  Mail, Send, Copy, Plus, RotateCcw, CreditCard,
 } from 'lucide-react';
 import { Terminal } from 'xterm';
 import { FitAddon } from 'xterm-addon-fit';
 import 'xterm/css/xterm.css';
 import { SpawnSandboxModal } from '@/components/spawn-sandbox-modal';
+import { DateTimePicker } from '@/components/date-picker';
 
 // Re-publish xterm as globals so the original `new window.Terminal({...})` and
 // `new window.FitAddon.FitAddon()` code paths in TerminalModal still resolve.
@@ -204,6 +205,7 @@ const uiConfirm = (props) => _dlgOpen('confirm', props); // → Promise<boolean>
 const uiAlert   = (props) => _dlgOpen('alert', props);   // → Promise<void>
 const uiPrompt  = (props) => _dlgOpen('prompt', props);  // → Promise<string|null>
 const uiDrain   = (props) => _dlgOpen('drain', props);   // → Promise<object|null>
+const uiSuspend = (props) => _dlgOpen('suspend', props); // → Promise<object|null>
 
 // "1440" → "1d", "90" → "1h 30m" — humanises the drain restart deadline.
 const fmtMins = (m) => {
@@ -339,6 +341,82 @@ const DrainDialog = ({ label, onClose }) => {
     <//>`;
 };
 
+// Suspending an org: a reversible freeze (no new spend, no mutations) with a
+// mandatory reason and a mandatory end date. Modelled on DrainDialog rather than
+// a uiPrompt chain because three stacked prompts for one action is exactly the
+// off-brand flow those helpers were introduced to replace.
+//
+// There is no "forever" option on purpose: the API requires an expiry so a
+// suspension always lifts itself, and an org you never intend to unfreeze should
+// be deleted instead.
+const SUSPEND_WINDOWS = [
+  { id: '1',  title: '24 hours',  blurb: 'A pause to get attention. Lifts itself tomorrow.' },
+  { id: '7',  title: '7 days',    blurb: 'A real freeze while something gets resolved.' },
+  { id: '30', title: '30 days',   blurb: 'Long hold. Consider deletion if it will not come back.' },
+];
+const SuspendDialog = ({ label, onClose }) => {
+  const [days, setDays] = useState('7');
+  const [reason, setReason] = useState('');
+  const [grace, setGrace] = useState('');
+  const submit = () => {
+    const r = reason.trim();
+    if (!r) return;                                  // reason is required server-side
+    const expiresAt = new Date(Date.now() + (parseInt(days, 10) || 7) * 86400000).toISOString();
+    // Empty grace means "leave running sandboxes alone", which is the default and
+    // the safe answer. A typed 0 is a real value (stop them on the next cycle).
+    const g = grace.trim() === '' ? undefined : parseInt(grace, 10);
+    onClose({ reason: r, expiresAt, ...(g === undefined || Number.isNaN(g) ? {} : { cleanupGraceHours: g }) });
+  };
+  const footer = html`<${React.Fragment}>
+    <button class="btn-secondary" onClick=${() => onClose(null)}>Cancel</button>
+    <button class="btn-danger-solid" disabled=${!reason.trim()} onClick=${submit}>Suspend org</button>
+  <//>`;
+  return html`
+    <${DialogShell} onClose=${() => onClose(null)} icon=${AlertTriangle} tone="danger" wide=${true}
+      title="Suspend organization" subtitle=${label} footer=${footer}>
+      <${React.Fragment}>
+      <div class="text-[12px] text-zinc-400 mb-3">
+        Blocks new sandboxes and every change for this org. Data is kept and running sandboxes keep running.
+      </div>
+      <div class="space-y-2">
+        ${SUSPEND_WINDOWS.map((w) => {
+          const active = days === w.id;
+          return html`
+            <button key=${w.id} type="button" onClick=${() => setDays(w.id)}
+              class=${`w-full text-left flex items-start gap-3 px-3 py-2.5 border transition-colors ${active ? 'border-red-500/50 bg-red-500/[0.07]' : 'border-zinc-800 hover:border-zinc-700 bg-black/[0.02]'}`}>
+              <div class=${`shrink-0 mt-0.5 w-5 h-5 inline-flex items-center justify-center border ${active ? 'border-red-400 text-red-400' : 'border-zinc-700 text-zinc-600'}`}>
+                <${AlertTriangle} className="w-3 h-3" strokeWidth=${1.5} />
+              </div>
+              <div class="min-w-0">
+                <div class=${`text-[12px] ${active ? 'text-red-300' : 'text-zinc-200'}`}>${w.title}</div>
+                <div class="text-[11px] text-zinc-500 leading-snug mt-0.5">${w.blurb}</div>
+              </div>
+            </button>`;
+        })}
+      </div>
+      <div class="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-3 border-t border-zinc-900 pt-3">
+        <div>
+          <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">Reason (required, shown to the org)</div>
+          <input autoFocus value=${reason} placeholder="payment dispute under review"
+            onInput=${(e) => setReason(e.target.value)}
+            class="w-full bg-black border border-zinc-800 focus:border-zinc-300 px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-zinc-200/30" />
+        </div>
+        <div>
+          <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">Cleanup grace (hours, optional)</div>
+          <input value=${grace} inputMode="numeric" placeholder="leave blank"
+            onInput=${(e) => setGrace(e.target.value.replace(/[^0-9]/g, ''))}
+            class="w-full bg-black border border-zinc-800 focus:border-zinc-300 px-2.5 py-1.5 text-xs font-mono text-right outline-none focus:ring-1 focus:ring-zinc-200/30" />
+          <div class="text-[10px] text-zinc-600 mt-1">
+            ${grace.trim() === ''
+              ? 'Running sandboxes are left alone.'
+              : `Running sandboxes are STOPPED after ${grace}h suspended. Never deleted.`}
+          </div>
+        </div>
+      </div>
+      <//>
+    <//>`;
+};
+
 // Shared confirm/alert layout (icon + message + buttons). `requireType` adds a
 // type-to-confirm gate for destructive actions: the primary button stays
 // disabled until the operator types the exact phrase (e.g. "delete"), so a
@@ -391,6 +469,7 @@ const DialogHost = () => {
   if (!d) return null;
   const close = (v) => _dlgResolve(d.id, v);
   if (d.kind === 'drain')  return html`<${DrainDialog}  key=${d.id} ...${d.props} onClose=${close} />`;
+  if (d.kind === 'suspend') return html`<${SuspendDialog} key=${d.id} ...${d.props} onClose=${close} />`;
   if (d.kind === 'prompt') return html`<${PromptDialog} key=${d.id} ...${d.props} onClose=${close} />`;
   return html`<${ConfirmDialog} key=${d.id} kind=${d.kind} props=${d.props} onClose=${close} />`;
 };
@@ -1417,7 +1496,22 @@ const CommandsTab = ({ token }) => {
               <td class="text-zinc-200 font-mono">${c.op}</td>
               <td class="text-zinc-400 font-mono">${c.sandboxId?.slice(0, 22) || '—'}</td>
               <td class="text-zinc-400 font-mono">${c.hostId?.slice(0, 12) || '—'}</td>
-              <td><${Badge} state=${c.status} /></td>
+              <td>
+                <${Badge} state=${c.status} />
+                ${/* A build's elapsed time alone can't tell "working" from "wedged" —
+                      a healthy template build runs ~5 min (p50 292s, max 497s). The
+                      phase plus seconds-since-last-output does tell you: a live build
+                      sits near 0s and a stalled one climbs. Only rendered when the
+                      join produced something, so non-build rows are untouched. */
+                  c.progressPhase && c.status === 'in_progress' ? html`
+                  <div class="text-[10px] text-zinc-500 mt-0.5 whitespace-nowrap">
+                    ${c.progressPhase}
+                    ${typeof c.progressIdleS === 'number' ? html`
+                      <span class=${c.progressIdleS > 120 ? 'text-amber-400' : 'text-zinc-600'}>
+                        · ${c.progressIdleS > 120 ? `silent ${c.progressIdleS}s` : `live ${c.progressIdleS}s`}
+                      </span>` : ''}
+                  </div>` : ''}
+              </td>
               <td class="text-red-400">${c.errorMessage || ''}</td>
             </tr>`)}</tbody>
         </table></div>`}
@@ -1839,7 +1933,7 @@ const CapacityView = ({ token, overview }) => {
 // ── TOP ORGS — who's driving load right now ──────────────────────────────
 const TopOrgsView = ({ token }) => {
   const { data, err, loading } = useFetch('/internal/admin/top-orgs.json', token, 10000);
-  if (loading && !data) return html`<${SkelTable} heads=${['org', 'running', 'created·1h', 'created·24h', 'live RAM']} cols=${[{ w: 180, cls: 'font-mono' }, { w: 60, num: true }, { w: 70, num: true }, { w: 70, num: true }, { w: 100, num: true }]} n=${8} />`;
+  if (loading && !data) return html`<${SkelTable} heads=${['org', 'running', 'created·1h', 'created·24h', 'live RAM']} cols=${[{ w: 220 }, { w: 60, num: true }, { w: 70, num: true }, { w: 70, num: true }, { w: 100, num: true }]} n=${8} />`;
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
   if (!data?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">no orgs with activity yet</div>`;
   return html`
@@ -1850,7 +1944,10 @@ const TopOrgsView = ({ token }) => {
       </tr></thead>
       <tbody class="divide-y divide-zinc-900">${data.map(o => html`
         <tr key=${o.orgId}>
-          <td class="font-mono text-zinc-300">${o.orgId}</td>
+          <td class="text-zinc-300">
+            <div class="truncate max-w-[260px]">${o.orgName || o.orgSlug || html`<span class="text-zinc-600">(no name)</span>`}</div>
+            <div class="font-mono text-[10px] text-zinc-600 truncate max-w-[260px]" title=${o.orgId}>${o.orgId}</div>
+          </td>
           <td class="tabular-nums">${o.running}</td>
           <td class="tabular-nums">${o.created_1h ?? o.created1h ?? 0}</td>
           <td class="tabular-nums">${o.created_24h ?? o.created24h ?? 0}</td>
@@ -1875,6 +1972,35 @@ const OrgsView = ({ token }) => {
       reload?.();
     } catch (e) {
       await uiAlert({ title: 'Toggle failed', subtitle: org.id, body: e.message, tone: 'danger' });
+    } finally {
+      setBusyOrgId(null);
+    }
+  };
+
+  // Suspend / unsuspend. Suspending collects a reason + window (and an optional
+  // cleanup grace) in one dialog; lifting is a single confirm, because it is the
+  // safe direction and an operator undoing a mistake shouldn't have to fill in a
+  // form to do it.
+  const setSuspended = async (org, suspend) => {
+    let body = null;
+    if (suspend) {
+      body = await uiSuspend({ label: org.name || org.id });
+      if (!body) return;
+    } else if (!(await uiConfirm({
+      title: 'Lift suspension?',
+      subtitle: org.name || org.id,
+      body: 'The org can create sandboxes and make changes again immediately.',
+    }))) return;
+    setBusyOrgId(org.id + ':suspend');
+    try {
+      const r = await apiFetch('/internal/admin/orgs/' + org.id + '/' + (suspend ? 'suspend' : 'unsuspend'), token, {
+        method: 'POST',
+        body: JSON.stringify(body ?? {}),
+      });
+      if (!r.ok) throw new Error('HTTP ' + r.status + ' ' + (await r.text()).slice(0, 200));
+      reload?.();
+    } catch (e) {
+      await uiAlert({ title: suspend ? 'Suspend failed' : 'Unsuspend failed', subtitle: org.id, body: e.message, tone: 'danger' });
     } finally {
       setBusyOrgId(null);
     }
@@ -1938,15 +2064,18 @@ const OrgsView = ({ token }) => {
       setBusyOrgId(null);
     }
   };
-  if (loading && !data) return html`<${SkelTable} heads=${['org', 'name', 'kind', 'active', 'gpus in use', 'gpu access', 'revenue', 'storage']} cols=${[{ w: 120, cls: 'font-mono' }, { w: 150 }, { w: 80 }, { w: 50, num: true }, { w: 60, num: true }, { type: 'badge', w: 50 }, { type: 'badge', w: 50 }, { type: 'badge', w: 50 }]} n=${8} />`;
+  if (loading && !data) return html`<${SkelTable} heads=${['org', 'name', 'kind', 'active', 'gpus in use', 'gpu access', 'billable', 'access', 'purge']} cols=${[{ w: 120, cls: 'font-mono' }, { w: 150 }, { w: 80 }, { w: 50, num: true }, { w: 60, num: true }, { type: 'badge', w: 50 }, { type: 'badge', w: 50 }, { type: 'badge', w: 50 }, { type: 'badge', w: 50 }]} n=${8} />`;
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
   if (!data?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">no orgs</div>`;
   return html`
     <div class="overflow-x-auto">
     <table class="w-full text-xs data-table">
+      <!-- the last two columns are the internal/billable toggle and a purge
+           button; they were labelled "revenue" and "storage", which described
+           neither what they show nor what clicking them does. -->
       <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
         <th>org</th><th>name</th><th>kind</th>
-        <th>active</th><th>gpus in use</th><th>gpu access</th><th>revenue</th><th>storage</th>
+        <th>active</th><th>gpus in use</th><th>gpu access</th><th>billable</th><th>access</th><th>purge</th>
       </tr></thead>
       <tbody class="divide-y divide-zinc-900">${data.map(o => html`
         <tr key=${o.id}>
@@ -1971,6 +2100,17 @@ const OrgsView = ({ token }) => {
               onClick=${() => toggle(o, 'internal', !o.internal)}
               title="internal orgs are excluded from finance revenue and shown as internal spend"
             >${busyOrgId === o.id + ':internal' ? '…' : (o.internal ? 'internal · make billable' : 'billable · make internal')}</button>
+          </td>
+          <td>
+            <button
+              class=${'badge ' + (o.suspended ? 'b-err' : 'b-mut')}
+              style=${{ cursor: 'pointer', opacity: busyOrgId === o.id + ':suspend' ? 0.5 : 1 }}
+              disabled=${busyOrgId === o.id + ':suspend'}
+              onClick=${() => setSuspended(o, !o.suspended)}
+              title=${o.suspended
+                ? `suspended: ${o.suspensionReason || '—'} · lifts ${o.suspensionExpiresAt ? new Date(o.suspensionExpiresAt).toLocaleString() : '—'}`
+                : 'freeze this org: no new sandboxes and no changes, reversibly. data and running sandboxes are kept'}
+            >${busyOrgId === o.id + ':suspend' ? '…' : (o.suspended ? 'suspended · lift' : 'active · suspend')}</button>
           </td>
           <td>
             <button
@@ -2476,12 +2616,71 @@ const TopologyView = ({ token, onCreate, navigate }) => {
     </div>`;
 };
 
+// ── BILLING BLAST RADIUS (shared by the config gate + the credits view) ──
+// GET /internal/admin/billing/blast-radius answers "who does enforcement hit
+// right now". Field names are the backend's to choose, so read tolerantly and
+// render '—' rather than NaN when a key is missing. A 403 (non-admin) or an
+// older control plane must never block the dialog — it degrades to "unavailable".
+const KEY_BILLING_ENFORCED = 'flags.billing_enforced';
+const KEY_AUTO_TOPUP = 'flags.auto_topup';
+const fetchBlastRadius = async (token) => {
+  try { return await apiJSON('/internal/admin/billing/blast-radius', token); }
+  catch (e) { return { _err: String(e?.message || e) || 'unavailable' }; }
+};
+// Only accept real numbers / numeric strings — an array under the same key would
+// coerce to 0 and quietly under-report the blast radius.
+const brNum = (o, keys) => {
+  for (const k of keys) {
+    const raw = o?.[k];
+    if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+    if (typeof raw === 'string' && raw.trim() !== '' && Number.isFinite(Number(raw))) return Number(raw);
+  }
+  return null;
+};
+// counts are over the FULL population; would_block / already_negative are lists
+// capped at ?limit (…_truncated says so).
+const brPick = (b, keys) => brNum(b?.counts, keys) ?? brNum(b, keys) ?? brNum(b?.totals, keys);
+const brOrgsBlocked = (b) => brPick(b, ['would_block', 'orgs_blocked', 'blocked_orgs']);
+const brRunningSbx  = (b) => brPick(b, ['running_sandboxes', 'sandboxes_running']);
+const brNegOrgs     = (b) => brPick(b, ['already_negative', 'orgs_negative']);
+const brNoAccount   = (b) => brPick(b, ['no_credit_account']);
+const brGraceMin    = (b) => brNum(b?.enforcement, ['grace_minutes']) ?? brNum(b, ['grace_minutes']);
+const brRows = (b) => {
+  const arr = Array.isArray(b?.would_block) ? b.would_block : (Array.isArray(b) ? b : (b?.orgs || b?.rows));
+  return Array.isArray(arr) ? arr : [];
+};
+const brNegRows = (b) => (Array.isArray(b?.already_negative) ? b.already_negative : []);
+const brOrgId   = (o) => o?.org_id || o?.orgId || o?.id || '';
+const brBalUsd  = (o) => {
+  const v = brNum(o, ['balance_usd', 'balanceUsd']);
+  if (v != null) return v;
+  const m = brNum(o, ['balance_micros', 'balanceMicros']);
+  return m == null ? null : m / 1_000_000;
+};
+const brRunning = (o) => brNum(o, ['running_sandboxes', 'runningSandboxes', 'running', 'active_sandboxes', 'activeSandboxes']);
+const usdStr = (n, d = 2) => (n == null ? '—' : (n < 0 ? '−$' : '$') + Math.abs(Number(n)).toFixed(d));
+const numStr = (n) => (n == null ? '—' : Number(n).toLocaleString());
+// Confirm dialogs quote the value being written. A json key (limits.tiers,
+// billing.credit_packs) serialises to hundreds of characters on one line, which
+// would blow out the dialog — quote it, but bounded.
+const shortJson = (v) => {
+  const s = JSON.stringify(v);
+  if (s == null) return String(v);
+  return s.length > 400 ? s.slice(0, 400) + '… (truncated)' : s;
+};
+
 // ── RUNTIME CONFIG ───────────────────────────────────────────────────────
 // Live tweak of pricing / overcommit threshold / feature flags. Backed by
 // GET/PUT/DELETE /internal/admin/config[.json|/:key] (app_config table). Every
 // write is server-validated (type + bounds) and audited; the UI mirrors the
 // bounds and confirms pricing changes (financially sensitive). source=db means
 // overridden; reset (DELETE) reverts to the code default.
+//
+// Editors: boolean → toggle, json → validated textarea, string → text input,
+// everything else → number. Before the json/string editors existed, every
+// json/string key was UNEDITABLE from here — including
+// billing.enforce_org_allowlist, the one mechanism for a staged enforcement
+// rollout, which made a pilot a psql-only operation.
 const ConfigView = ({ token }) => {
   // 15s refresh (NOT 0 — useInterval does setInterval(fn, ms), and 0 floods the
   // API). Edits-in-progress are kept in `edits`, so a refresh never clobbers a
@@ -2495,8 +2694,68 @@ const ConfigView = ({ token }) => {
   // Mutations go through apiFetch (relative path + cookie auth) — the web-next
   // helper. There is no base-URL const in this panel, so a raw fetch that
   // prefixes one would throw at click time. Enforced by admin-ui-guards.test.ts.
+  const cfgVal = (k) => cfg.find((c) => c.key === k)?.value;
+
   const put = async (item, value) => {
-    if (item.category === 'pricing' && !(await uiConfirm({ title: 'Change pricing config?', subtitle: item.key, body: `Set ${item.key} = ${JSON.stringify(value)}\n\nApplies to FUTURE usage only (already-billed rows keep their price).`, confirmLabel: 'Apply', tone: 'warn' }))) return;
+    // Anything that moves real money gets a confirm; the two enforcement master
+    // switches also get type-to-confirm. The old gate fired ONLY for
+    // category === 'pricing', so flags.billing_enforced (category 'flags') was
+    // one unconfirmed click away from enforcing real money fleet-wide.
+    const key = item.key;
+    const hardGate = key === KEY_BILLING_ENFORCED || key === KEY_AUTO_TOPUP;
+    const moneyish = item.category === 'pricing' || item.category === 'billing'
+      || /^flags\.(bill|auto_topup)/.test(key) || hardGate;
+    if (moneyish) {
+      const on = value === true;
+      let title = 'Change billing config?';
+      let body = `Set ${key} = ${shortJson(value)}`;
+      let tone = 'warn';
+      if (item.category === 'pricing') {
+        title = 'Change pricing config?';
+        body = `Set ${key} = ${shortJson(value)}\n\nApplies to FUTURE usage only (already-billed rows keep their price).`;
+      } else if (key === KEY_BILLING_ENFORCED) {
+        title = on ? 'Enforce billing fleet-wide?' : 'Stop enforcing billing?';
+        tone = on ? 'danger' : 'warn';
+        const cfgGrace = Number(cfgVal('billing.negative_grace_minutes'));
+        const allow = cfgVal('billing.enforce_org_allowlist');
+        if (on) {
+          const br = await fetchBlastRadius(token);
+          const graceMin = brGraceMin(br) ?? (Number.isFinite(cfgGrace) ? cfgGrace : null);
+          const scoped = br?.enforcement?.allowlist_scoped ?? (Array.isArray(allow) && allow.length > 0);
+          const scopeSize = brNum(br?.enforcement, ['allowlist_size']) ?? (Array.isArray(allow) ? allow.length : null);
+          const pastGrace = brNegRows(br).filter((o) => o?.past_grace === true).length;
+          const radius = br?._err
+            ? `Blast radius unavailable (${br._err}). Proceed only if you already know the impact.`
+            : 'Blast radius right now:\n'
+              + `  · ${numStr(brOrgsBlocked(br))} org(s) blocked immediately (balance at or below $0)\n`
+              + `  · ${numStr(brRunningSbx(br))} running sandbox(es) inside those orgs\n`
+              + `  · ${numStr(brNegOrgs(br))} org(s) already negative${pastGrace ? `, ${pastGrace} of them past the grace window` : ''}\n`
+              + `  · ${numStr(brNoAccount(br))} of the blocked orgs have no credit account at all`;
+          body = 'Balances start being debited and spend-increasing requests start being refused for every org in scope.\n\n'
+            + radius
+            + `\n\nRunning sandboxes are STOPPED after the grace window (${graceMin == null ? 'billing.negative_grace_minutes' : graceMin + ' minutes'}), never deleted.\n`
+            + (scoped
+              ? `Scoped by billing.enforce_org_allowlist to ${numStr(scopeSize)} org(s).`
+              : 'billing.enforce_org_allowlist is empty, so this applies to ALL orgs. Admins and internal orgs stay exempt.');
+        } else {
+          body = 'Balances stop being debited and no request is refused for a low balance. Metering keeps running.\n\n'
+            + 'Already-stopped sandboxes are not restarted.';
+        }
+      } else if (key === KEY_AUTO_TOPUP) {
+        title = on ? 'Enable off-session auto top-up?' : 'Disable auto top-up?';
+        tone = on ? 'danger' : 'warn';
+        body = on
+          ? 'Every org with auto top-up configured, a saved card and a balance under its threshold starts being CHARGED automatically.\n\n'
+            + 'Orgs opted in while the feature was inert, so announce this before enabling.'
+          : 'No card is charged automatically any more. Stored auto top-up settings are kept but never acted on.';
+      }
+      const ok = await uiConfirm({
+        title, subtitle: key, body, tone,
+        confirmLabel: hardGate ? (on ? 'Enable' : 'Disable') : 'Apply',
+        requireType: hardGate ? (on ? 'enable' : 'disable') : undefined,
+      });
+      if (!ok) return;
+    }
     setBusy(item.key); setMsg(null);
     try {
       const r = await apiFetch('/internal/admin/config/' + encodeURIComponent(item.key), token, {
@@ -2543,6 +2802,17 @@ const ConfigView = ({ token }) => {
               const draft = edits[item.key];
               const changed = draft !== undefined;
               const cur = changed ? draft : item.value;
+              // json edits live in `edits` as TEXT so a half-typed object survives
+              // the 15s refresh (same rule as every other field here); the save
+              // button stays disabled until it parses.
+              const jsonText = item.type === 'json'
+                ? (changed ? draft : JSON.stringify(item.value ?? null, null, 2))
+                : '';
+              let jsonErr = null;
+              if (item.type === 'json' && changed) {
+                try { JSON.parse(draft); } catch (e) { jsonErr = String(e?.message || e); }
+              }
+              const jsonRows = Math.min(14, Math.max(3, String(jsonText).split('\n').length));
               return html`
                 <tr key=${item.key} class="border-b border-zinc-900 align-top">
                   <td class="py-2 px-3 w-2/5">
@@ -2558,6 +2828,30 @@ const ConfigView = ({ token }) => {
                           onClick=${() => put(item, !item.value)}>
                           ${cur ? 'enabled' : 'disabled'}
                         </button>`
+                      : item.type === 'json'
+                      ? html`<div class="flex flex-col gap-1" style=${{ minWidth: '20rem' }}>
+                          <textarea rows=${jsonRows} spellcheck=${false} value=${jsonText}
+                            class="input font-mono"
+                            style=${{ width: '100%', height: 'auto', lineHeight: 1.45, padding: '.35rem .5rem', whiteSpace: 'pre' }}
+                            onInput=${e => setEdits(s => ({ ...s, [item.key]: e.target.value }))}></textarea>
+                          ${jsonErr && html`<div class="text-[10px] text-red-400">not valid JSON · ${jsonErr}</div>`}
+                          <div class="flex items-center gap-2">
+                            <button class="btn-secondary" style=${{ height: '28px', padding: '0 .6rem', fontSize: '11px' }}
+                              disabled=${!changed || !!jsonErr || busy === item.key}
+                              onClick=${() => put(item, JSON.parse(draft))}>save</button>
+                            ${changed && html`<button class="text-[11px] text-zinc-500 hover:text-zinc-300"
+                              onClick=${() => setEdits(s => { const n = { ...s }; delete n[item.key]; return n; })}>discard edit</button>`}
+                          </div>
+                        </div>`
+                      : item.type === 'string'
+                      ? html`<div class="flex items-center gap-2">
+                          <input type="text" spellcheck=${false} value=${cur ?? ''}
+                            class="input font-mono" style=${{ width: '16rem' }}
+                            onInput=${e => setEdits(s => ({ ...s, [item.key]: e.target.value }))} />
+                          <button class="btn-secondary" style=${{ height: '28px', padding: '0 .6rem', fontSize: '11px' }}
+                            disabled=${!changed || busy === item.key}
+                            onClick=${() => put(item, String(draft))}>save</button>
+                        </div>`
                       : html`<div class="flex items-center gap-2">
                           <input type="number" value=${cur} min=${item.min} max=${item.max} step="any"
                             class="input tabular-nums" style=${{ width: '7rem' }}
@@ -2567,7 +2861,8 @@ const ConfigView = ({ token }) => {
                             onClick=${() => put(item, Number(draft))}>save</button>
                         </div>`}
                   </td>
-                  <td class="px-3 py-2 text-zinc-500 whitespace-nowrap">
+                  <td class=${'px-3 py-2 text-zinc-500 ' + (item.type === 'json' ? 'max-w-[14rem] truncate' : 'whitespace-nowrap')}
+                      title=${JSON.stringify(item.default)}>
                     default ${JSON.stringify(item.default)}${item.min !== undefined ? ' · ' + item.min + '–' + item.max : ''}
                   </td>
                   <td class="px-3 py-2">
@@ -2581,6 +2876,1125 @@ const ConfigView = ({ token }) => {
           </tbody></table>
         </div>`)}
       <div class="text-[10px] text-zinc-600 px-1">changes apply fleet-wide within ~20s · every write is server-validated + audited · pricing is not retroactive</div>
+    </div>`;
+};
+
+// ── BILLING · enforcement blast radius + per-org credit adjustments ────────
+// Read:  GET /internal/admin/billing/blast-radius   (who enforcement hits now)
+//        GET /internal/admin/orgs/:id/credits       (balance + recent ledger)
+// Write: POST /internal/admin/orgs/:id/credits {amount_usd, reason}
+// The reason is REQUIRED here because the write lands in an audited ledger and
+// changes a real balance; a negative amount deducts and asks for type-to-confirm.
+const BillingCreditsView = ({ token }) => {
+  const { data, err, loading, reload } = useFetch('/internal/admin/billing/blast-radius', token, 0);
+  const [orgId, setOrgId] = useState('');
+  const [amount, setAmount] = useState('');
+  const [reason, setReason] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [acct, setAcct] = useState(null);
+  const [acctErr, setAcctErr] = useState('');
+  const rows = brRows(data);
+  // Idempotency key per FORM CONTENT: a double-click, or a retry after a lost
+  // response, collapses into one adjustment instead of paying twice. Editing any
+  // field mints a new key (a deliberate second adjustment). Charset matches the
+  // server's ^[A-Za-z0-9:_.-]+$.
+  const keyRef = useRef({ sig: '', key: '' });
+  const idemKey = (sig) => {
+    if (keyRef.current.sig !== sig) {
+      keyRef.current = { sig, key: 'admin-ui-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8) };
+    }
+    return keyRef.current.key;
+  };
+
+  const loadOrg = async (id) => {
+    setAcct(null); setAcctErr('');
+    if (!id) return;
+    try { setAcct(await apiJSON('/internal/admin/orgs/' + encodeURIComponent(id) + '/credits', token)); }
+    catch (e) { setAcctErr(String(e?.message || e)); }
+  };
+  const select = (id) => { setOrgId(id); loadOrg(id); };
+
+  const submit = async () => {
+    const id = String(orgId).trim();
+    const amt = Number(String(amount).trim());
+    if (!id) { await uiAlert({ title: 'No org selected', body: 'Enter or pick an org id first.', tone: 'warn' }); return; }
+    if (!Number.isFinite(amt) || amt === 0) {
+      await uiAlert({ title: 'Enter an amount', body: 'A non-zero dollar amount is required. A negative amount deducts.', tone: 'warn' });
+      return;
+    }
+    if (String(reason).trim().length < 3) {
+      await uiAlert({ title: 'Reason required', body: 'This adjustment is audited. Say why it is being made.', tone: 'warn' });
+      return;
+    }
+    const grant = amt > 0;
+    const ok = await uiConfirm({
+      title: grant ? 'Grant credits?' : 'Deduct credits?',
+      subtitle: id,
+      body: `${grant ? 'Grant' : 'Deduct'} $${Math.abs(amt).toFixed(2)} ${grant ? 'to' : 'from'} ${id}.\n\n`
+        + `Reason: ${String(reason).trim()}\n\nThis changes a real balance and writes an audited ledger row.`,
+      tone: grant ? 'success' : 'danger',
+      confirmLabel: grant ? 'Grant' : 'Deduct',
+      requireType: grant ? undefined : 'deduct',
+    });
+    if (!ok) return;
+    setSaving(true);
+    try {
+      const res = await apiJSON('/internal/admin/orgs/' + encodeURIComponent(id) + '/credits', token, {
+        method: 'POST',
+        body: JSON.stringify({
+          amount_usd: amt,
+          reason: String(reason).trim(),
+          idempotency_key: idemKey(`${id}|${amt}|${String(reason).trim()}`),
+        }),
+      });
+      // applied:false means this exact key already landed — the balance did NOT
+      // move again. Say so rather than let it read as a second adjustment.
+      await uiAlert({
+        title: res?.applied === false ? 'Already applied' : (grant ? 'Credits granted' : 'Credits deducted'),
+        subtitle: id,
+        body: res?.applied === false
+          ? 'This adjustment was already applied, so the balance is unchanged.\n\n'
+            + `Balance: ${usdStr(brNum(res, ['balance_usd']))}`
+          : `${usdStr(brNum(res, ['amount_usd']))} applied.\n\nBalance: ${usdStr(brNum(res, ['balance_usd']))}`,
+        tone: res?.applied === false ? 'warn' : 'success',
+      });
+      setAmount(''); setReason('');
+      await loadOrg(id);
+      reload?.();
+    } catch (e) {
+      await uiAlert({ title: 'Adjustment failed', subtitle: id, body: String(e?.message || e), tone: 'danger' });
+    } finally { setSaving(false); }
+  };
+
+  const balUsd = acct == null ? null
+    : (brNum(acct, ['balance_usd', 'balanceUsd']) ?? (brNum(acct, ['balance_micros', 'balanceMicros']) == null ? null : brNum(acct, ['balance_micros', 'balanceMicros']) / 1_000_000));
+  const ledger = Array.isArray(acct?.ledger) ? acct.ledger : [];
+
+  return html`
+    <div class="space-y-4">
+      <!-- blast radius -->
+      <div>
+        <div class="flex items-baseline gap-3 px-1 mb-1">
+          <div class="text-[11px] uppercase tracking-wider text-zinc-500">enforcement blast radius</div>
+          <div class="text-[10px] text-zinc-600">
+            ${numStr(brOrgsBlocked(data))} org(s) blocked · ${numStr(brRunningSbx(data))} running sandbox(es) · ${numStr(brNegOrgs(data))} already negative
+            ${data?.enforcement ? html`<span class="ml-2">· flag ${data.enforcement.flag_on ? 'ON' : 'off'}${data.enforcement.allowlist_scoped ? ` · scoped to ${numStr(brNum(data.enforcement, ['allowlist_size']))}` : ''} · grace ${numStr(brGraceMin(data))}m</span>` : null}
+          </div>
+          <button class="ml-auto text-[10px] text-zinc-500 hover:text-zinc-200" onClick=${() => reload?.()}>refresh</button>
+        </div>
+        ${loading && !data
+          ? html`<${SkelTable} heads=${['org', 'name', 'balance', 'running', 'negative for', '']} cols=${[{ w: 140, cls: 'font-mono' }, { w: 140 }, { w: 70, num: true }, { w: 50, num: true }, { w: 110 }, { type: 'btns', n: 1, cls: 'text-right' }]} n=${6} />`
+          : err
+            ? html`<div class="p-4 text-red-400 text-xs">${err} · blast radius unavailable (platform admin only).</div>`
+            : rows.length === 0
+              ? html`<div class="p-6 text-center text-xs text-zinc-500">
+                  no orgs would be blocked right now${brOrgsBlocked(data) == null ? ' (or this control plane does not report the list yet)' : ''}.
+                </div>`
+              : html`<div class="overflow-x-auto"><table class="w-full text-xs data-table">
+                  <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+                    <th>org</th><th>name</th><th>balance</th><th>running</th><th>negative for</th><th></th>
+                  </tr></thead>
+                  <tbody class="divide-y divide-zinc-900">${rows.map((o, i) => html`
+                    <tr key=${brOrgId(o) || i}>
+                      <td class="font-mono text-zinc-300">${brOrgId(o) || '—'}</td>
+                      <td class="text-zinc-200">
+                        ${o.name || '—'}
+                        ${o.no_credit_account === true ? html`<span class="badge b-mut ml-1.5" title="no credit_accounts row, reads as $0">no account</span>` : null}
+                        ${o.auto_topup_enabled === true ? html`<span class="badge b-run ml-1.5" title="auto top-up is on for this org">auto</span>` : null}
+                      </td>
+                      <td class=${'tabular-nums ' + ((brBalUsd(o) ?? 0) < 0 ? 'text-red-400' : 'text-zinc-300')}>${usdStr(brBalUsd(o))}</td>
+                      <td class="tabular-nums text-zinc-400">${numStr(brRunning(o))}</td>
+                      <td class="text-zinc-500">
+                        ${o.negative_since ? ageStr(o.negative_since) : '—'}
+                        ${o.past_grace === true ? html`<span class="badge b-err ml-1.5" title="running sandboxes get STOPPED (never deleted) on the next reconciler pass">past grace</span>` : null}
+                      </td>
+                      <td class="text-right">
+                        <button class="text-[11px] text-zinc-400 hover:text-zinc-100 border border-zinc-800 px-2 py-0.5"
+                          onClick=${() => select(brOrgId(o))}>credits</button>
+                      </td>
+                    </tr>`)}
+                  </tbody></table>
+                  ${data?.would_block_truncated === true ? html`<div class="px-3 py-2 text-[10px] text-zinc-600 border-t border-zinc-900">
+                    list capped at ${numStr(brNum(data, ['limit']))} rows · the counts above cover every org
+                  </div>` : null}
+                </div>`}
+      </div>
+
+      <!-- per-org credit adjustment -->
+      <div class="frame p-3">
+        <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-2">adjust credits</div>
+        <div class="flex flex-wrap items-end gap-2">
+          <div>
+            <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">org id</div>
+            <input value=${orgId} placeholder="org_…" spellcheck=${false}
+              class="input font-mono" style=${{ width: '16rem' }}
+              onInput=${e => setOrgId(e.target.value)}
+              onBlur=${() => loadOrg(String(orgId).trim())} />
+          </div>
+          <div>
+            <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">amount usd</div>
+            <input type="number" step="any" value=${amount} placeholder="25"
+              class="input tabular-nums" style=${{ width: '8rem' }}
+              onInput=${e => setAmount(e.target.value)} />
+          </div>
+          <div class="flex-1" style=${{ minWidth: '14rem' }}>
+            <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">reason (required)</div>
+            <input value=${reason} placeholder="goodwill credit · incident 2026-07-25"
+              class="input" style=${{ width: '100%' }}
+              onInput=${e => setReason(e.target.value)} />
+          </div>
+          <button class="btn-secondary" disabled=${saving} onClick=${submit}>
+            ${saving ? 'applying…' : 'apply'}
+          </button>
+        </div>
+        <div class="text-[10px] text-zinc-600 mt-2">positive grants, negative deducts · audited · the balance changes immediately</div>
+
+        ${acctErr && html`<div class="mt-3 text-xs text-red-400">${acctErr}</div>`}
+        ${acct && html`
+          <div class="mt-3 border-t border-zinc-900 pt-3">
+            <div class="flex flex-wrap items-baseline gap-3">
+              <div class="text-[10px] uppercase tracking-wider text-zinc-500">balance</div>
+              <div class=${'text-lg tabular-nums ' + ((balUsd ?? 0) < 0 ? 'text-red-400' : 'text-zinc-100')}>${usdStr(balUsd)}</div>
+              ${acct.org?.name ? html`<div class="text-[11px] text-zinc-400">${acct.org.name}</div>` : null}
+              ${acct.org?.internal === true ? html`<span class="badge b-mut" title="internal orgs are exempt from enforcement">internal</span>` : null}
+              ${acct.negative_since && html`<div class="text-[10px] text-red-400">
+                negative for ${ageStr(acct.negative_since)}${acct.grace_deadline ? ` · stops at ${timeStr(acct.grace_deadline)} UTC` : ''}
+              </div>`}
+              ${acct.enforcement && html`<div class="text-[10px] text-zinc-500">
+                enforcement ${acct.enforcement.live_for_org ? 'LIVE for this org' : (acct.enforcement.flag_on ? 'flag on, not in scope for this org' : 'off fleet-wide')}
+              </div>`}
+              ${acct.auto_topup?.enabled === true ? html`<span class="badge b-run" title=${'threshold $' + (acct.auto_topup.threshold_usd ?? '?') + ' · amount $' + (acct.auto_topup.amount_usd ?? '?')}>auto top-up on</span>` : null}
+              ${acct.auto_topup?.suspended_reason ? html`<span class="badge b-err" title=${String(acct.auto_topup.suspended_reason)}>top-up paused</span>` : null}
+            </div>
+            ${ledger.length === 0
+              ? html`<div class="text-xs text-zinc-500 mt-2">no ledger rows for this org yet.</div>`
+              : html`<table class="w-full text-xs data-table mt-2">
+                  <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+                    <th>when</th><th>type</th><th>amount</th><th>reason</th>
+                  </tr></thead>
+                  <tbody class="divide-y divide-zinc-900">${ledger.slice(0, 15).map((r, i) => {
+                    const amt = brNum(r, ['amount_usd', 'amountUsd']) ?? (brNum(r, ['amount_micros', 'amountMicros']) == null ? null : brNum(r, ['amount_micros', 'amountMicros']) / 1_000_000);
+                    return html`<tr key=${r.id || i}>
+                      <td class="text-zinc-500 whitespace-nowrap">${r.created_at || r.createdAt ? ageStr(r.created_at || r.createdAt) + ' ago' : '—'}</td>
+                      <td class="text-zinc-400">${r.type || r.kind || '—'}</td>
+                      <td class=${'tabular-nums ' + ((amt ?? 0) < 0 ? 'text-zinc-300' : 'text-emerald-300')}>${usdStr(amt, 4)}</td>
+                      <td class="text-zinc-500">${r.reason || r.description || '—'}</td>
+                    </tr>`;
+                  })}</tbody></table>`}
+          </div>`}
+      </div>
+    </div>`;
+};
+
+// ── PAYMENTS · REFUNDS — every inbound charge, and the lever to send it back ──
+//
+// Read:  GET  /internal/admin/payments                (list, all orgs, filterable)
+//        GET  /internal/admin/payments/:id            (detail + LIVE Stripe + consequences)
+// Write: POST /internal/admin/payments/:pi/refund     (idempotency key REQUIRED)
+//        POST /internal/admin/orgs/:id/tier/reclaim   (one-way: only ever lowers)
+//        POST /internal/admin/orgs/:id/auto-topup/suspend|resume
+//
+// The screen is built around one idea: a refund is never just a refund. It claws
+// back credit (possibly past zero, which starts the reaper's grace clock), it can
+// strand an org on a tier its signals no longer earn, and — if it reverses an auto
+// top-up — it can hand the sweep a below-threshold balance and an armed card,
+// which re-charges the customer within the next cycle. So the result of a refund
+// is not a toast; it is a panel showing all three, each with its own undo.
+
+const centsUsd = (c, d = 2) => (c == null ? '—'
+  : (Number(c) < 0 ? '−$' : '$') + Math.abs(Number(c) / 100).toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d }));
+const microsUsd = (m, d = 2) => (m == null ? '—'
+  : (Number(m) < 0 ? '−$' : '$') + Math.abs(Number(m) / 1_000_000).toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d }));
+
+const PAY_STATE_BADGE = {
+  settled: 'b-run', partially_refunded: 'b-stop', refunded: 'b-mut', disputed: 'b-err',
+};
+const PAY_STATE_LABEL = {
+  settled: 'settled', partially_refunded: 'part. refunded', refunded: 'refunded', disputed: 'disputed',
+};
+const PayStateBadge = ({ state }) => html`
+  <span class=${`badge ${PAY_STATE_BADGE[state] || 'b-mut'}`}>${PAY_STATE_LABEL[state] || state}</span>`;
+
+// A labelled figure. `tone` colours the number, never the label — the eye should
+// land on the amount that is unusual, not on a wall of coloured text.
+const PayStat = ({ label, value, sub, tone = 'text-zinc-100' }) => html`
+  <div class="frame p-2.5">
+    <div class="text-[10px] uppercase tracking-wider text-zinc-500">${label}</div>
+    <div class=${`text-base tabular-nums mt-0.5 ${tone}`}>${value}</div>
+    ${sub && html`<div class="text-[10px] text-zinc-600 mt-0.5">${sub}</div>`}
+  </div>`;
+
+// One consequence of a refund: what happened, and the button that undoes it.
+const ConsequenceCard = ({ icon: Icon, label, tone = 'neutral', headline, detail, action }) => html`
+  <div class="frame p-2.5 flex flex-col gap-1.5">
+    <div class="flex items-center gap-1.5">
+      <div class=${`w-5 h-5 inline-flex items-center justify-center border ${DLG_TONE[tone] || DLG_TONE.neutral}`}>
+        <${Icon} className="w-3 h-3" strokeWidth=${1.5} />
+      </div>
+      <div class="text-[10px] uppercase tracking-wider text-zinc-500">${label}</div>
+    </div>
+    <div class="text-[12px] text-zinc-200 leading-snug">${headline}</div>
+    ${detail && html`<div class="text-[10px] text-zinc-500 leading-relaxed">${detail}</div>`}
+    ${action && html`<div class="mt-auto pt-1">${action}</div>`}
+  </div>`;
+
+// The three things a clawback knocks over, each with its revert. Rendered inside
+// the detail modal after a refund AND standalone on any payment, because the
+// tier gap and the top-up risk exist whether or not this session caused them.
+const ConsequencesPanel = ({ c, token, orgId, onChanged }) => {
+  const [busy, setBusy] = useState('');
+  if (!c) return null;
+  const at = c.auto_topup || {};
+  const tier = c.tier || {};
+
+  const reclaim = async () => {
+    const ok = await uiConfirm({
+      title: 'Reclaim this tier?',
+      subtitle: orgId,
+      body: `${orgId} sits on ${tier.currentTier} but currently qualifies for ${tier.qualifiesTier ?? 'free'}.\n\n`
+        + 'This lowers the org to what its signals earn right now. It can only ever LOWER a tier — '
+        + 'if the org qualifies for what it holds, nothing happens.',
+      tone: 'danger', confirmLabel: 'Reclaim', requireType: 'reclaim',
+    });
+    if (!ok) return;
+    setBusy('tier');
+    try {
+      const res = await apiJSON(`/internal/admin/orgs/${encodeURIComponent(orgId)}/tier/reclaim`, token, {
+        method: 'POST', body: JSON.stringify({ reason: 'refund issued — reclaiming to qualification' }),
+      });
+      await uiAlert({
+        title: res?.status === 'reclaimed' ? 'Tier reclaimed' : 'Nothing to reclaim',
+        subtitle: orgId,
+        body: res?.status === 'reclaimed'
+          ? `${res.fromTier} → ${res.toTier}. The new limits apply immediately.`
+          : `No change: ${res?.reason || 'the org still qualifies for its current tier'}.`,
+        tone: res?.status === 'reclaimed' ? 'success' : 'warn',
+      });
+      onChanged?.();
+    } catch (e) {
+      await uiAlert({ title: 'Reclaim failed', subtitle: orgId, body: String(e?.message || e), tone: 'danger' });
+    } finally { setBusy(''); }
+  };
+
+  const topup = async (mode) => {
+    if (mode === 'suspend') {
+      const ok = await uiConfirm({
+        title: 'Suspend auto top-up?',
+        subtitle: orgId,
+        body: 'The sweep stops charging this org\'s card. Their settings (threshold, amount, card) are left '
+          + 'untouched, so resuming restores the exact previous behaviour.',
+        tone: 'warn', confirmLabel: 'Suspend',
+      });
+      if (!ok) return;
+    }
+    setBusy('topup');
+    try {
+      await apiJSON(`/internal/admin/orgs/${encodeURIComponent(orgId)}/auto-topup/${mode}`, token, {
+        method: 'POST',
+        body: JSON.stringify(mode === 'suspend' ? { reason: 'suspended by admin after a refund' } : {}),
+      });
+      onChanged?.();
+    } catch (e) {
+      await uiAlert({ title: 'Auto top-up change failed', subtitle: orgId, body: String(e?.message || e), tone: 'danger' });
+    } finally { setBusy(''); }
+  };
+
+  const negative = (c.balance_micros ?? 0) < 0;
+
+  // TIER. Three distinct states, and the difference matters: the engine fixes
+  // some gaps on its own, and telling an operator to click a button for one of
+  // those is how a panel teaches people to ignore it.
+  const tierCard = !tier.managed
+    ? { tone: 'neutral', headline: 'Manual or internal org', detail: tier.reason || 'the auto-tier engine never touches this org', action: null }
+    : tier.overTier
+      ? {
+          tone: tier.wouldAutoReclaim ? 'warn' : 'danger',
+          headline: `Holding ${tier.currentTier}, qualifies for ${tier.qualifiesTier ?? 'free'}`,
+          detail: tier.wouldAutoReclaim
+            ? 'Every gate is open, so the next sweep reclaims this automatically. Click only to do it now.'
+            : `Nothing will fix this on its own — ${!tier.enabled ? 'the tier engine is off fleet-wide'
+                : tier.mode !== 'enforce' ? 'the engine is in observe mode' : 'billing.tier_reclaim is off'}.`,
+          action: html`<button class="btn-danger" disabled=${busy === 'tier'} onClick=${reclaim}>
+            ${busy === 'tier' ? 'reclaiming…' : 'reclaim tier'}</button>`,
+        }
+      : { tone: 'success', headline: `On ${tier.currentTier}, and still earns it`, detail: null, action: null };
+
+  // AUTO TOP-UP. `will_recharge` is flag-gated; `would_recharge_if_enabled` is
+  // the org's own configuration. An armed org held back only by the fleet flag
+  // is still a charge waiting to happen, so it gets a warning, not a green tick.
+  const topupCard = at.suspended
+    ? {
+        tone: 'warn', headline: 'Suspended',
+        detail: at.suspended_reason || 'the circuit breaker is tripped',
+        action: html`<button class="btn-secondary" disabled=${busy === 'topup'} onClick=${() => topup('resume')}>
+          ${busy === 'topup' ? 'working…' : 're-arm'}</button>`,
+      }
+    : at.will_recharge || at.would_recharge_if_enabled
+      ? {
+          tone: at.will_recharge ? 'danger' : 'warn',
+          headline: at.will_recharge
+            ? `Will re-charge ${centsUsd((at.amount_usd ?? 0) * 100)} on the next sweep`
+            : 'Armed and under threshold',
+          detail: at.will_recharge
+            ? `Balance is under the ${centsUsd((at.threshold_usd ?? 0) * 100)} threshold with a card on file — the customer sees this refund and a fresh identical charge.`
+            : at.note,
+          action: html`<button class="btn-danger" disabled=${busy === 'topup'} onClick=${() => topup('suspend')}>
+            ${busy === 'topup' ? 'working…' : 'suspend top-up'}</button>`,
+        }
+      : { tone: 'neutral', headline: at.enabled ? 'No re-charge due' : 'Off for this org', detail: at.note, action: null };
+
+  return html`
+    <div class="grid gap-2" style=${{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))' }}>
+      <${ConsequenceCard} icon=${Gauge} label="balance"
+        tone=${negative ? 'danger' : 'neutral'}
+        headline=${microsUsd(c.balance_micros)}
+        detail=${negative
+          ? `Negative since ${ageStr(c.negative_since)} ago · sandboxes STOP at ${timeStr(c.grace_deadline)} UTC (${c.grace_minutes}m grace)`
+          : 'wallet is in credit'} />
+      <${ConsequenceCard} icon=${TrendingUp} label="tier" ...${tierCard} />
+      <${ConsequenceCard} icon=${CreditCard} label="auto top-up" ...${topupCard} />
+    </div>`;
+};
+
+// The refund form. Lives inline in the detail modal rather than in a nested
+// dialog, because the operator needs the Stripe figures above it while typing an
+// amount — and because the typed confirmation belongs on the LAST step, not this one.
+const RefundForm = ({ payment, stripe, token, onDone, onCancel }) => {
+  const refundable = stripe?.refundable_cents ?? null;
+  const [amount, setAmount] = useState('');            // blank == everything refundable
+  const [reason, setReason] = useState('');
+  const [stripeReason, setStripeReason] = useState('requested_by_customer');
+  const [suspend, setSuspend] = useState(payment.type === 'topup');
+  const [busy, setBusy] = useState(false);
+
+  // One key per FORM CONTENT: a double-click or a retry after a lost response
+  // collapses into one refund; editing any field mints a new key (a deliberate
+  // second refund). Charset matches the server's ^[A-Za-z0-9:_.-]+$.
+  const keyRef = useRef({ sig: '', key: '' });
+  const idemKey = (sig) => {
+    if (keyRef.current.sig !== sig) {
+      keyRef.current = { sig, key: 'ui-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8) };
+    }
+    return keyRef.current.key;
+  };
+
+  const amt = String(amount).trim() === '' ? null : Number(String(amount).trim());
+  const amtCents = amt == null ? refundable : Math.round(amt * 100);
+  const overLimit = refundable != null && amtCents != null && amtCents > refundable;
+  const badAmount = amt != null && (!Number.isFinite(amt) || amt <= 0);
+
+  const submit = async () => {
+    if (badAmount) { await uiAlert({ title: 'Enter a valid amount', body: 'Leave it blank to refund everything still refundable, or enter a positive dollar amount.', tone: 'warn' }); return; }
+    if (overLimit) { await uiAlert({ title: 'Amount is too large', body: `Stripe reports ${centsUsd(refundable)} still refundable on this payment.`, tone: 'warn' }); return; }
+    if (String(reason).trim().length < 3) { await uiAlert({ title: 'Reason required', body: 'This refund is audited and the reason is stored on the Stripe refund. Say why.', tone: 'warn' }); return; }
+
+    const ok = await uiConfirm({
+      title: `Refund ${centsUsd(amtCents)}?`,
+      subtitle: payment.payment_intent,
+      body: `${centsUsd(amtCents)} goes back to ${payment.org_name || payment.org_id}.\n\n`
+        + `Reason: ${String(reason).trim()}\n\n`
+        + 'This moves REAL money at Stripe and immediately claws back the credit it bought — '
+        + 'the wallet may go negative.'
+        + (suspend ? '\n\nAuto top-up will also be suspended for this org.' : ''),
+      tone: 'danger', confirmLabel: 'Refund', requireType: 'refund',
+    });
+    if (!ok) return;
+
+    setBusy(true);
+    try {
+      const res = await apiJSON(`/internal/admin/payments/${encodeURIComponent(payment.payment_intent)}/refund`, token, {
+        method: 'POST',
+        body: JSON.stringify({
+          ...(amt == null ? {} : { amount_usd: amt }),
+          reason: String(reason).trim(),
+          stripe_reason: stripeReason,
+          suspend_auto_topup: suspend,
+          idempotency_key: idemKey(`${payment.payment_intent}|${amtCents}|${String(reason).trim()}|${suspend}`),
+        }),
+      });
+      onDone(res);
+    } catch (e) {
+      // An INDETERMINATE failure is not a failure — the refund may well have gone
+      // through. Retrying is the right move, but ONLY under the same key: a new
+      // one would issue a second real refund. The form keeps its key as long as
+      // the fields are untouched, so "try again" is literally correct here.
+      const msg = String(e?.message || e);
+      const indeterminate = msg.includes('stripe_indeterminate') || msg.includes('did not complete');
+      await uiAlert({
+        title: indeterminate ? 'Refund outcome unknown' : 'Refund failed',
+        subtitle: payment.payment_intent,
+        body: indeterminate
+          ? `${msg}\n\nPress Refund again WITHOUT editing any field — that reuses the same key, checks Stripe, and finishes the job either way.`
+          : msg,
+        tone: indeterminate ? 'warn' : 'danger',
+      });
+    } finally { setBusy(false); }
+  };
+
+  return html`
+    <div class="frame p-3 space-y-2.5">
+      <div class="text-[11px] uppercase tracking-wider text-zinc-500">issue a refund</div>
+      <div class="flex flex-wrap items-end gap-2">
+        <div>
+          <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">amount usd</div>
+          <input type="number" step="0.01" min="0" value=${amount}
+            placeholder=${refundable == null ? 'full' : (refundable / 100).toFixed(2)}
+            class=${'input tabular-nums ' + (overLimit || badAmount ? 'border-red-500/60' : '')}
+            style=${{ width: '9rem' }} onInput=${e => setAmount(e.target.value)} />
+        </div>
+        <div>
+          <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">stripe reason</div>
+          <select value=${stripeReason} class="input" style=${{ width: '13rem' }}
+            onChange=${e => setStripeReason(e.target.value)}>
+            <option value="requested_by_customer">requested by customer</option>
+            <option value="duplicate">duplicate</option>
+            <option value="fraudulent">fraudulent</option>
+          </select>
+        </div>
+        <div class="flex-1" style=${{ minWidth: '15rem' }}>
+          <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">reason (required, audited)</div>
+          <input value=${reason} placeholder="customer cancelled — ticket #1234" class="input"
+            style=${{ width: '100%' }} onInput=${e => setReason(e.target.value)} />
+        </div>
+      </div>
+      <label class="flex items-center gap-2 text-[11px] text-zinc-400 cursor-pointer select-none">
+        <input type="checkbox" checked=${suspend} onChange=${e => setSuspend(e.target.checked)} />
+        <span>suspend auto top-up for this org</span>
+        ${payment.type === 'topup' && html`<span class="badge b-stop">recommended — this IS a top-up</span>`}
+      </label>
+      <div class="text-[10px] text-zinc-600">
+        ${refundable == null
+          ? 'Stripe could not be reached, so the refundable amount is unknown — the server will refuse rather than refund blind.'
+          : `${centsUsd(refundable)} still refundable · blank amount refunds all of it`}
+      </div>
+      <div class="flex items-center gap-2 pt-0.5">
+        <button class="btn-danger-solid" disabled=${busy || refundable === 0} onClick=${submit}>
+          ${busy ? 'refunding…' : 'refund'}
+        </button>
+        <button class="btn-secondary" disabled=${busy} onClick=${onCancel}>cancel</button>
+      </div>
+    </div>`;
+};
+
+// The drill-down. One live Stripe read sits behind this screen; everything else
+// is our own record. `drift` is the payoff — a refund issued in the Stripe
+// dashboard whose webhook never landed shows up here instead of staying
+// invisible until someone reconciles the books by hand.
+const PaymentDetail = ({ id, token, onClose, onMutated }) => {
+  const [data, setData] = useState(null);
+  const [err, setErr] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [showForm, setShowForm] = useState(false);
+  const [result, setResult] = useState(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try { setData(await apiJSON(`/internal/admin/payments/${encodeURIComponent(id)}`, token)); setErr(''); }
+    catch (e) { setErr(String(e?.message || e)); }
+    finally { setLoading(false); }
+  }, [id, token]);
+  useEffect(() => { load(); }, [load]);
+
+  const p = data?.payment;
+  const s = data?.stripe;
+  const drift = data?.drift;
+  const refundable = s?.refundable_cents ?? null;
+
+  const afterRefund = async (res) => {
+    setResult(res);
+    setShowForm(false);
+    await load();
+    onMutated?.();
+  };
+
+  const body = html`
+    <div class="space-y-3">
+      ${loading && !data ? html`<div class="p-6 text-center text-xs text-zinc-500"><${Spinner} /> loading payment…</div>` : null}
+      ${err ? html`<div class="p-3 text-xs text-red-400">${err}</div>` : null}
+      ${p && html`<${React.Fragment}>
+
+        <!-- headline figures -->
+        <div class="grid gap-2" style=${{ gridTemplateColumns: 'repeat(4, minmax(0, 1fr))' }}>
+          <${PayStat} label="charged" value=${centsUsd(p.cash_cents)}
+            sub=${p.type === 'topup' ? 'auto top-up' : (p.pack_id || 'credit purchase')} />
+          <${PayStat} label="credit granted" value=${microsUsd(p.credit_micros)}
+            sub=${p.cash_cents && p.credit_micros > p.cash_cents * 10_000 ? 'includes a pack bonus' : null}
+            tone="text-emerald-300" />
+          <${PayStat} label="refunded" value=${centsUsd(p.refunded_cents)}
+            sub=${p.clawed_back_micros ? `${microsUsd(p.clawed_back_micros)} of credit clawed back` : 'nothing yet'}
+            tone=${p.refunded_cents > 0 ? 'text-amber-300' : 'text-zinc-500'} />
+          <${PayStat} label="refundable now" value=${refundable == null ? '—' : centsUsd(refundable)}
+            sub=${s?.ok === false ? 'Stripe unreachable' : 'live from Stripe'}
+            tone=${refundable ? 'text-zinc-100' : 'text-zinc-500'} />
+        </div>
+
+        <!-- identity -->
+        <div class="frame p-2.5 text-[11px] space-y-1">
+          <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <${PayStateBadge} state=${p.state} />
+            <span class="text-zinc-300">${p.org_name || '—'}</span>
+            <span class="font-mono text-zinc-500">${p.org_id}</span>
+            <span class="text-zinc-600 ml-auto">${ageStr(p.created_at)} ago</span>
+          </div>
+          <div class="grid gap-x-4 gap-y-0.5 text-[10px] font-mono text-zinc-600"
+               style=${{ gridTemplateColumns: 'repeat(2, minmax(0, 1fr))' }}>
+            ${p.payment_intent && html`<div>pi · <span class="text-zinc-400">${p.payment_intent}</span></div>`}
+            ${p.checkout_session && html`<div>cs · <span class="text-zinc-400">${p.checkout_session}</span></div>`}
+            ${p.order_id && html`<div>order · <span class="text-zinc-400">${p.order_id}</span></div>`}
+            ${p.attempt_id && html`<div>attempt · <span class="text-zinc-400">${p.attempt_id}</span></div>`}
+          </div>
+        </div>
+
+        <!-- the reconciliation check: Stripe's number vs ours -->
+        ${drift && html`
+          <div class="frame p-2.5 border-amber-500/40">
+            <div class="flex items-start gap-2">
+              <${AlertTriangle} className="w-3.5 h-3.5 text-amber-400 mt-0.5 shrink-0" strokeWidth=${1.5} />
+              <div class="text-[11px] leading-relaxed">
+                <div class="text-amber-300">Stripe and this ledger disagree by ${centsUsd(Math.abs(drift.delta_cents))}.</div>
+                <div class="text-zinc-500 mt-0.5">
+                  Stripe says ${centsUsd(drift.stripe_refunded_cents)} refunded; we recorded ${centsUsd(drift.local_refunded_cents)}.
+                  ${drift.delta_cents > 0
+                    ? ' A refund was almost certainly issued in the Stripe dashboard and its webhook never landed — the credit was never clawed back.'
+                    : ' We clawed back more than Stripe refunded. Check for a hand-written ledger adjustment.'}
+                </div>
+              </div>
+            </div>
+          </div>`}
+
+        <!-- what a refund did / would knock over -->
+        ${result && html`
+          <div class=${`frame p-2.5 ${result.applied ? 'border-emerald-500/40' : 'border-amber-500/40'}`}>
+            <div class="flex items-start gap-2">
+              <${result.applied ? CheckCircle2 : AlertCircle} className=${`w-3.5 h-3.5 mt-0.5 shrink-0 ${result.applied ? 'text-emerald-400' : 'text-amber-400'}`} strokeWidth=${1.5} />
+              <div class="text-[11px] leading-relaxed">
+                <div class=${result.applied ? 'text-emerald-300' : 'text-amber-300'}>
+                  ${result.applied
+                    ? `${centsUsd(result.amount_cents)} refunded${result.state === 'pending' ? ' — Stripe has not settled it yet' : ''}.`
+                    // The server distinguishes "already issued" from "failed,
+                    // use a new key", so show ITS message rather than a single
+                    // catch-all that would be wrong for one of them.
+                    : (result.message || 'No second refund was issued.')}
+                </div>
+                ${result.resumed && html`<div class="text-[10px] text-amber-300/80 mt-0.5">
+                  finished an earlier attempt that was claimed but never completed — no duplicate was created
+                </div>`}
+                <div class="text-zinc-500 mt-0.5">
+                  ${result.refund_id ? html`<span class="font-mono">${result.refund_id}</span> · ` : null}
+                  ${result.clawback?.applied ? 'credit clawed back' : result.state === 'pending'
+                    ? 'the credit clawback lands when Stripe settles it'
+                    : (result.clawback?.error ? `clawback FAILED: ${result.clawback.error}` : 'no clawback applied')}
+                  ${result.auto_topup_suspended ? ' · auto top-up suspended' : ''}
+                </div>
+              </div>
+            </div>
+          </div>`}
+
+        <div>
+          <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1.5 px-0.5">
+            ${result ? 'what this refund knocked over' : 'org state'}
+          </div>
+          <${ConsequencesPanel} c=${data.consequences} token=${token} orgId=${p.org_id}
+            onChanged=${() => { load(); onMutated?.(); }} />
+        </div>
+
+        <!-- refund -->
+        ${showForm
+          ? html`<${RefundForm} payment=${p} stripe=${s} token=${token}
+                   onDone=${afterRefund} onCancel=${() => setShowForm(false)} />`
+          : html`
+            <div class="flex items-center gap-2">
+              <button class="btn-danger" disabled=${!data.stripe_configured || !p.payment_intent || refundable === 0}
+                onClick=${() => setShowForm(true)}>
+                <${RotateCcw} className="w-3 h-3 inline-block mr-1 -mt-0.5" strokeWidth=${1.5} /> refund…
+              </button>
+              <span class="text-[10px] text-zinc-600">
+                ${!data.stripe_configured ? 'billing is not configured on this control plane'
+                  : !p.payment_intent ? 'no PaymentIntent recorded — refund it in the Stripe dashboard'
+                  : refundable === 0 ? 'nothing left to refund'
+                  // null ≠ 0: Stripe could not be read at all. Saying "— still
+                  // refundable" here reads as "nothing left", which is the
+                  // opposite of the truth.
+                  : refundable == null ? `Stripe unreachable${s?.error ? ` (${s.error})` : ''} — the refundable amount is unknown`
+                  : `${centsUsd(refundable)} still refundable`}
+              </span>
+            </div>`}
+
+        <!-- history -->
+        ${(data.clawbacks?.length > 0) && html`
+          <div>
+            <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1 px-0.5">clawbacks against this payment</div>
+            <table class="w-full text-xs data-table">
+              <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+                <th>when</th><th>type</th><th>credit</th><th>cash</th><th>by</th><th>reason</th>
+              </tr></thead>
+              <tbody class="divide-y divide-zinc-900">${data.clawbacks.map((r, i) => html`
+                <tr key=${r.id || i}>
+                  <td class="text-zinc-500 whitespace-nowrap">${ageStr(r.created_at)} ago</td>
+                  <td class="text-zinc-400">${r.type}${r.kind ? ` · ${r.kind}` : ''}</td>
+                  <td class="tabular-nums text-zinc-300">${microsUsd(r.amount_micros, 4)}</td>
+                  <td class="tabular-nums text-zinc-400">${centsUsd(r.cash_delta_cents)}</td>
+                  <td class="text-zinc-600">${r.actor_type || '—'}</td>
+                  <td class="text-zinc-500">${r.reason || r.description || '—'}</td>
+                </tr>`)}
+              </tbody></table>
+          </div>`}
+
+        ${(data.refund_requests?.length > 0) && html`
+          <div>
+            <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1 px-0.5">refunds issued from this panel</div>
+            <table class="w-full text-xs data-table">
+              <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+                <th>when</th><th>amount</th><th>state</th><th>refund id</th><th>reason</th>
+              </tr></thead>
+              <tbody class="divide-y divide-zinc-900">${data.refund_requests.map((r, i) => html`
+                <tr key=${r.id || i}>
+                  <td class="text-zinc-500 whitespace-nowrap">${ageStr(r.created_at)} ago</td>
+                  <td class="tabular-nums text-zinc-300">${centsUsd(r.amount_cents)}</td>
+                  <td><${Badge} state=${r.state === 'succeeded' ? 'done' : r.state === 'failed' ? 'failed' : 'pending'}>${r.state}<//></td>
+                  <td class="font-mono text-zinc-600">${r.stripe_refund_id || '—'}</td>
+                  <td class="text-zinc-500">${r.failure_message || r.reason || '—'}</td>
+                </tr>`)}
+              </tbody></table>
+          </div>`}
+      <//>`}
+    </div>`;
+
+  return html`
+    <div class="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-6"
+      onClick=${(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div class="modal-shell" style=${{ maxWidth: '940px' }}>
+        <div class="modal-head">
+          <span class="text-[11px] uppercase tracking-wider text-zinc-400">
+            payment ${p ? `· ${centsUsd(p.cash_cents)}` : ''}
+          </span>
+          <button onClick=${onClose} class="icon-btn"><${X} className="w-3.5 h-3.5" strokeWidth=${1.5} /></button>
+        </div>
+        <div class="modal-body">${body}</div>
+      </div>
+    </div>`;
+};
+
+const PAY_TYPES  = [['all', 'all types'], ['purchase', 'purchases'], ['topup', 'auto top-ups']];
+const PAY_STATES = [['all', 'all states'], ['settled', 'settled'], ['partially_refunded', 'partially refunded'],
+                    ['refunded', 'refunded'], ['disputed', 'disputed']];
+
+const PaymentsView = ({ token }) => {
+  const [limit, setLimit]   = useState(50);
+  const [offset, setOffset] = useState(0);
+  const [qRaw, setQRaw]     = useState('');
+  const [type, setType]     = useState('all');
+  const [state, setState]   = useState('all');
+  const [open, setOpen]     = useState(null);
+  const q = useDebounced(qRaw, 300);
+  const { data, err, loading, reload } = usePaginated('/internal/admin/payments', token,
+    { limit, offset, q, extra: { type, state } });
+  const rows = data?.rows || [];
+
+  const setFilter = (fn) => (v) => { fn(v); setOffset(0); };
+
+  return html`
+    <div>
+      <div class="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-zinc-800">
+        <div class="relative">
+          <${Search} className="w-3 h-3 absolute left-2 top-1/2 -translate-y-1/2 text-zinc-600" strokeWidth=${1.5} />
+          <input value=${qRaw} placeholder="org, name, pi_…, cs_…, order" spellcheck=${false}
+            class="input pl-7" style=${{ width: '20rem' }}
+            onInput=${e => { setQRaw(e.target.value); setOffset(0); }} />
+        </div>
+        <!-- .input is width:100%, so these must be pinned or each select eats a
+             whole toolbar row and pushes the table off the first screen. -->
+        <select value=${type} class="input" style=${{ width: '10rem' }}
+          onChange=${e => setFilter(setType)(e.target.value)}>
+          ${PAY_TYPES.map(([v, l]) => html`<option key=${v} value=${v}>${l}</option>`)}
+        </select>
+        <select value=${state} class="input" style=${{ width: '13rem' }}
+          onChange=${e => setFilter(setState)(e.target.value)}>
+          ${PAY_STATES.map(([v, l]) => html`<option key=${v} value=${v}>${l}</option>`)}
+        </select>
+        ${data?.stripe_configured === false && html`
+          <span class="badge b-err" title="STRIPE_SECRET_KEY is unset on this control plane">refunds unavailable</span>`}
+        <button class="ml-auto text-[10px] text-zinc-500 hover:text-zinc-200" onClick=${reload}>refresh</button>
+      </div>
+
+      ${loading && !rows.length
+        ? html`<${SkelTable}
+            heads=${['when', 'org', 'type', 'charged', 'credit', 'refunded', 'state', '']}
+            cols=${[{ w: 60 }, { w: 150 }, { w: 60 }, { w: 60, num: true }, { w: 60, num: true }, { w: 60, num: true }, { type: 'badge' }, { type: 'btns', n: 1, cls: 'text-right' }]}
+            n=${8} />`
+        : err
+          ? html`<div class="p-4 text-red-400 text-xs">${err} · payments unavailable (platform admin only).</div>`
+          : rows.length === 0
+            ? html`<div class="p-8 text-center text-xs text-zinc-500">
+                no payments match${q || type !== 'all' || state !== 'all' ? ' these filters' : ' yet'}.
+              </div>`
+            : html`<div class="overflow-x-auto"><table class="w-full text-xs data-table">
+                <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+                  <th>when</th><th>org</th><th>type</th>
+                  <th class="text-right">charged</th><th class="text-right">credit</th><th class="text-right">refunded</th>
+                  <th>state</th><th></th>
+                </tr></thead>
+                <tbody class="divide-y divide-zinc-900">${rows.map((r) => html`
+                  <tr key=${r.ledger_id} class="hover:bg-zinc-900/40 cursor-pointer"
+                      onClick=${() => setOpen(r.payment_intent || r.ledger_id)}>
+                    <td class="text-zinc-500 whitespace-nowrap" title=${String(r.created_at)}>${ageStr(r.created_at)} ago</td>
+                    <td class="min-w-0">
+                      <div class="text-zinc-200 truncate" style=${{ maxWidth: '15rem' }}>${r.org_name || '—'}</div>
+                      <div class="text-[10px] font-mono text-zinc-600 truncate" style=${{ maxWidth: '15rem' }}>${r.org_id}</div>
+                    </td>
+                    <td class="text-zinc-400">
+                      ${r.type === 'topup' ? 'top-up' : 'purchase'}
+                      ${r.admin_refunds > 0 ? html`<span class="badge b-arch ml-1" title="refunded from this panel">panel</span>` : null}
+                    </td>
+                    <td class="text-right tabular-nums text-zinc-200">${centsUsd(r.cash_cents)}</td>
+                    <td class="text-right tabular-nums text-zinc-400" title=${`net after clawbacks: ${microsUsd(r.net_credit_micros)}`}>
+                      ${microsUsd(r.credit_micros)}
+                    </td>
+                    <td class=${'text-right tabular-nums ' + (r.refunded_cents > 0 ? 'text-amber-300' : 'text-zinc-700')}>
+                      ${r.refunded_cents > 0 ? centsUsd(r.refunded_cents) : '—'}
+                    </td>
+                    <td><${PayStateBadge} state=${r.state} /></td>
+                    <td class="text-right">
+                      <${ChevronRight} className="w-3.5 h-3.5 text-zinc-600 inline-block" strokeWidth=${1.5} />
+                    </td>
+                  </tr>`)}
+                </tbody></table>
+              </div>`}
+
+      <${Pager} total=${data?.total || 0} offset=${offset} limit=${limit} has_more=${data?.has_more}
+        onOffset=${setOffset} onLimit=${(n) => { setLimit(n); setOffset(0); }} />
+
+      ${open && html`<${PaymentDetail} id=${open} token=${token}
+        onClose=${() => setOpen(null)} onMutated=${reload} />`}
+    </div>`;
+};
+
+// ── PROMOTIONS — campaign codes that grant one-time account credit ────────
+// Read:  GET /internal/admin/promotions                    (list, every status)
+//        GET /internal/admin/promotions/:id/redemptions     (who redeemed it)
+// Write: POST  /internal/admin/promotions                   (create)
+//        POST  /internal/admin/promotions/:id/disable        (irreversible — confirm)
+// There is no delete: a promotion is retired via disable only, so the audit
+// trail (which org redeemed what, for how much) always resolves to a real row.
+const usdCommas = (n, d = 2) => {
+  const v = Number(n);
+  return Number.isFinite(v) ? (v < 0 ? '−$' : '$') + Math.abs(v).toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d }) : '—';
+};
+const fmtPromoDate = (v) => {
+  if (!v) return '—';
+  const d = new Date(String(v).replace(' ', 'T'));
+  return Number.isFinite(d.getTime()) ? d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : '—';
+};
+// Promotion status isn't in stateColour's vocabulary (it knows sandbox/host
+// states) — alias onto ones that already carry the right colour, same trick
+// as INVITE_BADGE_ALIAS above: active=green, scheduled=blue, exhausted=amber,
+// expired/disabled=muted.
+const PROMO_BADGE_ALIAS = {
+  active:    'running',
+  scheduled: 'archived',
+  exhausted: 'pending',
+  expired:   'stopped',
+  disabled:  'stopped',
+};
+
+// Expandable per-row detail — fetched lazily, only while its row is open, so
+// loading the list never fans out into N detail queries.
+const PromoRedemptions = ({ token, promo }) => {
+  const { data, err, loading } = useFetch(`/internal/admin/promotions/${encodeURIComponent(promo.id)}/redemptions`, token, 0);
+  const rows = Array.isArray(data?.redemptions) ? data.redemptions : [];
+  if (loading && !data) return html`<div class="px-3 py-3"><${Spinner} /></div>`;
+  if (err) return html`<div class="px-3 py-3 text-red-400 text-[11px]">${err}</div>`;
+  if (rows.length === 0) return html`<div class="px-3 py-3 text-[11px] text-zinc-500">no redemptions yet.</div>`;
+  return html`
+    <div class="px-3 pb-3">
+      <table class="w-full text-[11px] data-table">
+        <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+          <th>org</th><th>amount</th><th>redeemed</th>
+        </tr></thead>
+        <tbody class="divide-y divide-zinc-900">${rows.map((r, i) => html`
+          <tr key=${r.id ?? i}>
+            <td class="text-zinc-300">${r.org_name || r.org_id || '—'}</td>
+            <td class="tabular-nums text-emerald-300">${usdCommas(r.amount_usd)}</td>
+            <td class="text-zinc-500 whitespace-nowrap">${r.redeemed_at ? ageStr(r.redeemed_at) + ' ago' : '—'}</td>
+          </tr>`)}
+        </tbody>
+      </table>
+    </div>`;
+};
+
+// New-campaign form. codeMode toggles auto-generated vs. a custom code (server
+// 409s a duplicate custom code — surfaced here, not guessed client-side).
+// "Maximum exposure" is a pure client preview (credit × cap); the server's
+// exposure_max_usd on the saved row is the source of truth once it comes back.
+const CreatePromotionModal = ({ token, onClose, onCreated }) => {
+  const [name, setName] = useState('');
+  const [creditUsd, setCreditUsd] = useState('');
+  const [codeMode, setCodeMode] = useState('auto');   // 'auto' | 'custom'
+  const [code, setCode] = useState('');
+  const [startsAt, setStartsAt] = useState('');
+  const [endsAt, setEndsAt] = useState('');
+  const [maxRedemptions, setMaxRedemptions] = useState('');
+  const [notes, setNotes] = useState('');
+  const [enabled, setEnabled] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+
+  const creditNum = Number(creditUsd);
+  const capNum = Number(maxRedemptions);
+  const exposureUsd = Number.isFinite(creditNum) && creditNum > 0 && Number.isFinite(capNum) && capNum > 0
+    ? creditNum * capNum : null;
+
+  const submit = async () => {
+    setErr('');
+    const nm = name.trim();
+    if (!nm) return setErr('name the campaign');
+    if (!Number.isFinite(creditNum) || creditNum <= 0) return setErr('credit amount must be a dollar amount above $0');
+    if (codeMode === 'custom' && !code.trim()) return setErr('enter a custom code, or switch to auto-generate');
+    if (!startsAt) return setErr('set a start date/time');
+    if (!endsAt) return setErr('set an expiry date/time');
+    const startIso = new Date(startsAt).toISOString();
+    const endIso = new Date(endsAt).toISOString();
+    if (!Number.isFinite(new Date(startIso).getTime()) || !Number.isFinite(new Date(endIso).getTime())) return setErr('start/expiry must be valid dates');
+    if (new Date(endIso).getTime() <= new Date(startIso).getTime()) return setErr('expiry must be after the start');
+    if (!Number.isFinite(capNum) || capNum < 1 || !Number.isInteger(capNum)) return setErr('max redemptions must be a whole number of at least 1');
+
+    const body = {
+      name: nm,
+      credit_usd: creditNum,
+      starts_at: startIso,
+      ends_at: endIso,
+      max_redemptions: capNum,
+      enabled,
+      ...(notes.trim() ? { notes: notes.trim() } : {}),
+      ...(codeMode === 'custom' ? { code: code.trim().toUpperCase() } : {}),
+    };
+    setBusy(true);
+    try {
+      const r = await apiFetch('/internal/admin/promotions', token, { method: 'POST', body: JSON.stringify(body) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        setErr(j?.code === 'code_taken' ? 'That code is already taken.' : (j?.error || `${r.status}`));
+        return;
+      }
+      onCreated?.(j?.promotion);
+    } catch (e) {
+      setErr(String(e?.message || e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return html`
+    <${Modal} title="new promotion" onClose=${onClose}>
+      <div class="p-5 space-y-4 text-xs">
+        <${Field} label="internal campaign name">
+          <${Input} value=${name} onChange=${(e) => setName(e.target.value)} placeholder="Summer 2026 launch" autoFocus />
+        <//>
+        <${Field} label="credit amount (usd)">
+          <div class="relative" style=${{ width: '140px' }}>
+            <span class="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500">$</span>
+            <${Input} type="number" min="0" step="1" value=${creditUsd}
+              onChange=${(e) => setCreditUsd(e.target.value)} placeholder="25"
+              className="tabular-nums" style=${{ paddingLeft: '1.4rem', width: '100%' }} />
+          </div>
+        <//>
+        <${Field} label="code">
+          <div class="flex gap-1 text-[11px] mb-2">
+            <button onClick=${() => setCodeMode('auto')}
+              class=${`px-2 py-1 border ${codeMode === 'auto' ? 'border-brand-500 text-brand-400 bg-brand-500/10' : 'border-zinc-800 text-zinc-500 hover:text-zinc-300'}`}>auto-generate</button>
+            <button onClick=${() => setCodeMode('custom')}
+              class=${`px-2 py-1 border ${codeMode === 'custom' ? 'border-brand-500 text-brand-400 bg-brand-500/10' : 'border-zinc-800 text-zinc-500 hover:text-zinc-300'}`}>custom</button>
+          </div>
+          ${codeMode === 'custom'
+            ? html`<${Input} value=${code} onChange=${(e) => setCode(e.target.value.toUpperCase())} placeholder="SUMMER25" className="font-mono" />`
+            : html`<div class="text-[11px] text-zinc-500">a code is generated on save.</div>`}
+        <//>
+        <div class="grid grid-cols-2 gap-3">
+          <${Field} label="starts">
+            <${DateTimePicker} value=${startsAt} onChange=${setStartsAt}
+              placeholder="pick a start" aria-label="promotion start" />
+          <//>
+          <${Field} label="expires">
+            <${DateTimePicker} value=${endsAt} onChange=${setEndsAt}
+              placeholder="pick an expiry" aria-label="promotion expiry" align="end" />
+          <//>
+        </div>
+        <${Field} label="max total redemptions">
+          <${Input} type="number" min="1" step="1" value=${maxRedemptions}
+            onChange=${(e) => setMaxRedemptions(e.target.value)} placeholder="500"
+            className="tabular-nums" style=${{ width: '140px' }} />
+        <//>
+        <div class="frame px-3 py-2 flex items-baseline justify-between">
+          <span class="text-[11px] uppercase tracking-wider text-zinc-500">maximum exposure</span>
+          <span class="tabular-nums text-zinc-100">${exposureUsd == null ? '—' : usdCommas(exposureUsd)}</span>
+        </div>
+        <${Field} label="internal notes" hint="not shown to customers">
+          <textarea value=${notes} onChange=${(e) => setNotes(e.target.value)} rows="2"
+            class="input" style=${{ width: '100%', height: 'auto', padding: '.4rem .6rem' }}></textarea>
+        <//>
+        <label class="flex items-center gap-2.5 cursor-pointer select-none">
+          <button type="button" onClick=${() => setEnabled((v) => !v)}
+            class=${'badge ' + (enabled ? 'b-run' : 'b-mut')}>${enabled ? 'enabled' : 'disabled'}</button>
+          <span class="text-zinc-500">live for redemption immediately once saved (when enabled)</span>
+        </label>
+        ${err ? html`<div class="text-red-400 text-[11px]">${err}</div>` : null}
+        <div class="flex justify-end gap-2 pt-1">
+          <${Btn} variant="subtle" onClick=${onClose} disabled=${busy}>cancel<//>
+          <${Btn} variant="primary" onClick=${submit} disabled=${busy}>
+            ${busy ? html`<${Spinner} />` : 'create promotion'}
+          <//>
+        </div>
+      </div>
+    <//>`;
+};
+
+const PromotionsView = ({ token }) => {
+  const { data, err, loading, reload } = useFetch('/internal/admin/promotions', token, 15000);
+  const [creating, setCreating] = useState(false);
+  const [expandedId, setExpandedId] = useState(null);
+  const [busyId, setBusyId] = useState('');
+  const rows = Array.isArray(data?.promotions) ? data.promotions : [];
+
+  const copyCode = (p) => { if (p.code) navigator.clipboard?.writeText(p.code); };
+
+  const disable = async (p) => {
+    if (!(await uiConfirm({
+      title: 'Disable this promotion?', subtitle: p.name || p.code,
+      body: `${p.code || 'This code'} stops accepting redemptions immediately. There is no re-enable — this cannot be undone.`,
+      confirmLabel: 'Disable', tone: 'danger',
+    }))) return;
+    setBusyId(p.id);
+    try {
+      const r = await apiFetch(`/internal/admin/promotions/${encodeURIComponent(p.id)}/disable`, token, { method: 'POST' });
+      if (!r.ok) { const j = await r.json().catch(() => ({})); await uiAlert({ title: 'disable failed', body: j?.error || `${r.status}`, tone: 'danger' }); }
+    } finally { setBusyId(''); reload(); }
+  };
+
+  return html`
+    <div>
+      <div class="p-3 border-b border-zinc-800 flex items-center gap-3">
+        <div class="text-[11px] text-zinc-500">${rows.length ? `${rows.length} promotion(s)` : ''}</div>
+        <div class="ml-auto">
+          <${Btn} variant="primary" onClick=${() => setCreating(true)}>
+            <${Plus} className="w-3 h-3 inline-block mr-1" strokeWidth=${1.5} /> new promotion
+          <//>
+        </div>
+      </div>
+      ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
+        loading && rows.length === 0 ? html`<${SkelTable} heads=${['', 'code', 'credit', 'window', 'redeemed', 'exposure', 'status', 'actions']} cols=${[{ w: 20 }, { w: 100, cls: 'font-mono' }, { w: 60, num: true }, { w: 140 }, { w: 70, num: true }, { w: 150, num: true }, { type: 'badge' }, { type: 'btns', n: 2, cls: 'text-right' }]} n=${6} />` :
+        rows.length === 0 ? html`<div class="p-6 text-center text-zinc-500 text-xs">no promotions yet. create one to get started.</div>` : html`
+        <div class="overflow-x-auto">
+        <table class="w-full text-xs data-table">
+          <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+            <th></th><th>code</th><th>credit</th><th>window</th><th>redeemed</th><th>exposure</th><th>status</th><th class="text-right pr-3">actions</th>
+          </tr></thead>
+          <tbody class="divide-y divide-zinc-900">${rows.map((p) => html`
+            <${React.Fragment} key=${p.id}>
+              <tr>
+                <td>
+                  <button class="text-zinc-500 hover:text-zinc-200" onClick=${() => setExpandedId(expandedId === p.id ? null : p.id)}>
+                    <${ChevronRight} className=${`w-3.5 h-3.5 transition-transform ${expandedId === p.id ? 'rotate-90' : ''}`} strokeWidth=${1.5}/>
+                  </button>
+                </td>
+                <td class="font-mono text-zinc-200">${p.code || '—'}</td>
+                <td class="tabular-nums text-zinc-300">${usdCommas(p.credit_usd)}</td>
+                <td class="text-zinc-400 whitespace-nowrap">${fmtPromoDate(p.starts_at)} to ${fmtPromoDate(p.ends_at)}</td>
+                <td class="tabular-nums text-zinc-400">${numStr(p.redemption_count)}/${numStr(p.max_redemptions)}</td>
+                <td class="tabular-nums text-zinc-400">${usdCommas(p.exposure_used_usd)} / ${usdCommas(p.exposure_max_usd)}</td>
+                <td><${Badge} state=${PROMO_BADGE_ALIAS[p.status] || 'stopped'}>${p.status || '—'}<//></td>
+                <td class="text-right pr-2 whitespace-nowrap">
+                  <${IconBtn} icon=${Copy} label="copy code" onClick=${() => copyCode(p)} disabled=${!p.code} />
+                  <${IconBtn} icon=${ShieldOff ?? Trash2} label="disable" tone="danger" onClick=${() => disable(p)}
+                    disabled=${busyId === p.id || p.status === 'disabled'} loading=${busyId === p.id} />
+                </td>
+              </tr>
+              ${expandedId === p.id ? html`
+                <tr class="bg-zinc-950/30">
+                  <td></td>
+                  <td colSpan="7" class="pb-1">
+                    ${p.notes ? html`<div class="px-3 pt-2 text-[11px] text-zinc-500">note: ${p.notes}</div>` : null}
+                    <${PromoRedemptions} token=${token} promo=${p} />
+                  </td>
+                </tr>` : null}
+            <//>`)}
+          </tbody>
+        </table></div>`}
+      ${creating ? html`<${CreatePromotionModal} token=${token} onClose=${() => setCreating(false)}
+        onCreated=${() => { setCreating(false); reload(); }} />` : null}
+    </div>`;
+};
+
+// ── AUTOMATIC TIER GRANTS — org auto-tier ladder audit trail ───────────────
+// Read:  GET  /internal/admin/tiers?limit=50              (recent grants, all orgs, newest first)
+// Write: POST /internal/admin/tiers/orgs/:id/reevaluate     (re-run the evaluator for one org)
+// There is no "set tier" here — evaluateOrg() only reconciles an org to whatever
+// it currently qualifies for right now, so reevaluate can never grant a tier the
+// org's own signals don't support (same posture as tierAdmin.ts on the server).
+// mode='observe' rows are DRY-RUN decisions (billing.tier_upgrade_mode=observe)
+// logged for visibility only — nothing moved; mode='enforce' rows are real
+// transitions. Badge reuses the shared running/archived colours: enforce=green
+// (it happened), observe=blue (it was only logged).
+const fmtCents = (c) => '$' + (Number(c || 0) / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+// snapshot is the signal state AT the moment of the grant (tierUpgrade.ts
+// applyTier) — not live data, so it can (correctly) disagree with an org's
+// CURRENT signals after e.g. a later chargeback.
+const tierSnapshotSummary = (s) => {
+  if (!s || typeof s !== 'object') return '—';
+  const bits = [];
+  if (typeof s.emailVerified === 'boolean') bits.push(s.emailVerified ? 'email ✓' : 'email ✗');
+  if (typeof s.hasCard === 'boolean') bits.push(s.hasCard ? 'card ✓' : 'card ✗');
+  if (s.cashCumCents != null) bits.push(fmtCents(s.cashCumCents) + ' paid');
+  return bits.length ? bits.join(' · ') : '—';
+};
+
+const TiersView = ({ token }) => {
+  const { data, err, loading, reload } = useFetch('/internal/admin/tiers?limit=50', token, 15000);
+  const [busyId, setBusyId] = useState('');
+  const rows = Array.isArray(data?.grants) ? data.grants : [];
+
+  const reevaluate = async (orgId) => {
+    if (!orgId || busyId) return;
+    setBusyId(orgId);
+    try {
+      const r = await apiFetch(`/internal/admin/tiers/orgs/${encodeURIComponent(orgId)}/reevaluate`, token, { method: 'POST' });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { await uiAlert({ title: 'reevaluate failed', body: j?.error || `${r.status}`, tone: 'danger' }); return; }
+      await uiAlert({
+        title: j.changed ? 'tier updated' : 'no change',
+        body: `org is now on ${j.status?.currentTier ?? '—'}`,
+        tone: j.changed ? 'success' : 'neutral',
+      });
+    } finally { setBusyId(''); reload(); }
+  };
+
+  return html`
+    <div>
+      <div class="p-3 border-b border-zinc-800 flex items-center gap-3">
+        <div class="text-[11px] text-zinc-500">${rows.length ? `${rows.length} recent grant(s)` : ''}</div>
+      </div>
+      ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
+        loading && rows.length === 0 ? html`<${SkelTable} heads=${['org', 'from → to', 'rank', 'mode', 'signals', 'when', 'actions']} cols=${[{ w: 140 }, { w: 110 }, { w: 40, num: true }, { type: 'badge' }, { w: 160 }, { w: 60 }, { type: 'btns', n: 1, cls: 'text-right' }]} n=${8} />` :
+        rows.length === 0 ? html`<div class="p-6 text-center text-zinc-500 text-xs">no automatic tier grants yet.</div>` : html`
+        <div class="overflow-x-auto">
+        <table class="w-full text-xs data-table">
+          <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+            <th>org</th><th>from → to</th><th class="text-right">rank</th><th>mode</th><th>signals</th><th>when</th><th class="text-right pr-3">actions</th>
+          </tr></thead>
+          <tbody class="divide-y divide-zinc-900">${rows.map((g) => html`
+            <tr key=${g.id ?? (g.org_id + String(g.created_at))}>
+              <td class="text-zinc-200 truncate" style=${{ maxWidth: '160px' }} title=${g.org_id}>${g.org_name || g.org_id || '—'}</td>
+              <td class="text-zinc-300 capitalize whitespace-nowrap">${g.from_tier || 'free'} → ${g.to_tier}</td>
+              <td class="tabular-nums text-zinc-400 text-right">${numStr(g.rank)}</td>
+              <td><${Badge} state=${g.mode === 'enforce' ? 'running' : 'archived'}>${g.mode || '—'}<//></td>
+              <td class="text-zinc-500 whitespace-nowrap">${tierSnapshotSummary(g.snapshot)}</td>
+              <td class="text-zinc-500 whitespace-nowrap">${ageStr(g.created_at)} ago</td>
+              <td class="text-right pr-2">
+                <${IconBtn} icon=${RefreshCw} label="reevaluate this org" onClick=${() => reevaluate(g.org_id)}
+                  disabled=${!g.org_id || (busyId && busyId !== g.org_id)} loading=${busyId === g.org_id} />
+              </td>
+            </tr>`)}
+          </tbody>
+        </table></div>`}
     </div>`;
 };
 
@@ -3082,11 +4496,18 @@ const NAV = [
   ] },
   { id: 'workloads',     label: 'compute units', icon: Box },
   { id: 'orgs',          label: 'orgs',          icon: Users, subs: [
-    { id: 'activity',  label: 'activity' },
-    { id: 'invites',   label: 'invites' },
-    { id: 'tiers',     label: 'tiers · limits' },
-    { id: 'flags',     label: 'flags' },
-    { id: 'billing',   label: 'billing' },
+    { id: 'activity',    label: 'activity' },
+    { id: 'invites',     label: 'invites' },
+    { id: 'tiers',       label: 'tiers · limits' },
+    { id: 'flags',       label: 'flags' },
+    { id: 'billing',     label: 'billing' },
+    { id: 'credits',     label: 'credits · enforcement' },
+    { id: 'payments',    label: 'payments · refunds' },
+    { id: 'promotions',  label: 'promotions' },
+    // NOTE: id is 'tier-grants', not 'tiers' — 'tiers' is already taken by the
+    // manual per-org tier/limits editor above (OrgTiersView, label 'tiers ·
+    // limits'). This tab is the read-only AUTOMATIC tier-upgrade grant log.
+    { id: 'tier-grants', label: 'auto-tiers' },
   ] },
   { id: 'observability', label: 'observability', icon: ClipboardList, subs: [
     { id: 'commands',  label: 'commands' },
@@ -3146,6 +4567,10 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
         if (activeSub === 'tiers')   return html`<${Card} title="orgs · tiers + per-org limits"><${OrgTiersView} token=${token} /><//>`;
         if (activeSub === 'flags')   return html`<${Card} title="orgs · billing + feature flags"><${OrgsView} token=${token} /><//>`;
         if (activeSub === 'billing') return html`<${Card} title="billing · per-org usage, last 24h"><${BillingView} token=${token} /><//>`;
+        if (activeSub === 'credits') return html`<${Card} title="credits · enforcement blast radius + per-org adjustments"><${BillingCreditsView} token=${token} /><//>`;
+        if (activeSub === 'payments') return html`<${Card} title="payments · every inbound charge, refundable in place"><${PaymentsView} token=${token} /><//>`;
+        if (activeSub === 'promotions') return html`<${Card} title="promotions · campaign codes"><${PromotionsView} token=${token} /><//>`;
+        if (activeSub === 'tier-grants') return html`<${Card} title="orgs · automatic tier upgrade grants"><${TiersView} token=${token} /><//>`;
         return html`<${Card} title="orgs · most-active first"><${TopOrgsView} token=${token} /><//>`;
       case 'observability':
         if (activeSub === 'events') return html`<${Card} title="host events · failures, recoveries, restores"><${EventsView} token=${token} /><//>`;

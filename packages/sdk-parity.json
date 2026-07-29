@@ -58,6 +58,8 @@
     { "op": "unexpose",    "ts": "unexpose",    "py": "unexpose" },
     { "op": "revoke_expose_token", "ts": "revokeExposeToken", "py": "revoke_expose_token" },
     { "op": "set_egress_policy",   "ts": "setEgressPolicy",   "py": "set_egress_policy" },
+    { "op": "update_network",      "ts": "updateNetwork",     "py": "update_network" },
+    { "op": "get_network",         "ts": "getNetwork",        "py": "get_network" },
     { "op": "add_ssh_keys",        "ts": "addSshKeys",        "py": "add_ssh_keys" },
     { "op": "metrics",     "ts": "metrics",     "py": "metrics" },
     { "op": "usage",       "ts": "usage",       "py": "usage" },

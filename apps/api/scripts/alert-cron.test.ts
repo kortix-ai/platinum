@@ -6,9 +6,11 @@ import {
 
 const cfg: Config = {
   stuckProvisioningMin: 3, hostSilentMin: 3, queueBacklogMin: 2,
-  failedWindowMin: 5, failedCountThreshold: 5, diskFullPct: 90, webhookUrl: '',
+  failedWindowMin: 5, failedCountThreshold: 5, diskFullPct: 90, recurringFailureCount: 20,
+  denialWindowMin: 10, denialCountThreshold: 1,
+  ramAllocRatio: 0.8, ramTightFreeMb: 4096, webhookUrl: '',
 };
-const zero: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0 };
+const zero: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, ramTightHosts: 0 };
 
 describe('evaluate', () => {
   test('all-clear → no alerts', () => {
@@ -59,6 +61,53 @@ describe('evaluate', () => {
     const a = evaluate({ ...zero, cordonedOrDiskCrit: 1 }, cfg);
     expect(a[0].key).toBe('host_cordoned');
     expect(a[0].severity).toBe('critical');
+  });
+
+  // 2026-07-27: two real creates were refused `no capacity` (a deploy drain
+  // blanked host heartbeats past the scheduler's freshness gate) on a fleet at
+  // 12% CPU. Every existing check watches infrastructure, so all eight read
+  // healthy and the USER reported the outage to us. These lock the gap shut.
+  // 2026-07-28: a host sat past the RAM reserve for 260 minutes contributing zero
+  // placement capacity, and nothing paged until 71 customers had been refused —
+  // fullHosts only ever measured DISK. This is the leading indicator.
+  test('a host with no RAM headroom warns BEFORE anyone is refused', () => {
+    const a = evaluate({ ...zero, ramTightHosts: 1 }, cfg);
+    expect(a).toHaveLength(1);
+    expect(a[0].key).toBe('host_ram_tight');
+    expect(a[0].severity).toBe('warning');
+  });
+
+  test('RAM headroom is independent of the disk metric', () => {
+    // fullHosts (disk) stays 0 in the exact scenario that refused customers.
+    const a = evaluate({ ...zero, ramTightHosts: 2, fullHosts: 0 }, cfg);
+    expect(a.map(x => x.key)).toEqual(['host_ram_tight']);
+  });
+
+  test('ample RAM headroom stays silent', () => {
+    expect(evaluate({ ...zero, ramTightHosts: 0 }, cfg)).toHaveLength(0);
+  });
+
+  test('a SINGLE refused user request is critical', () => {
+    const a = evaluate({ ...zero, userFacingDenials: 1 }, cfg);
+    expect(a).toHaveLength(1);
+    expect(a[0].key).toBe('user_denied');
+    expect(a[0].severity).toBe('critical');
+  });
+
+  test('the real incident count (2) fires — a count-of-5 threshold would not have', () => {
+    expect(evaluate({ ...zero, userFacingDenials: 2 }, cfg)).toHaveLength(1);
+  });
+
+  test('zero denials stays silent', () => {
+    expect(evaluate({ ...zero, userFacingDenials: 0 }, cfg)).toHaveLength(0);
+  });
+
+  test('denials fire even when every infrastructure metric is healthy', () => {
+    // The whole point: hosts idle, queues empty, disk fine — and users still
+    // being turned away. Nothing else in this file would have said a word.
+    const a = evaluate({ ...zero, userFacingDenials: 2 }, cfg);
+    expect(a.map(x => x.key)).toEqual(['user_denied']);
+    expect(a[0].message).toContain('REFUSED');
   });
 });
 
@@ -130,12 +179,15 @@ describe('probeDb / probeDbWithRetry', () => {
 
 describe('gather', () => {
   test('reports which checks failed without killing the run', async () => {
-    const sql = makeSql(['fail', 'ok', 'ok', 'ok', 'ok', 'ok', { rows: [{ n: 4 }] }]);
+    // Order mirrors the checks array in gather(); userFacingDenials is last.
+    const sql = makeSql(['fail', 'ok', 'ok', 'ok', 'ok', { rows: [{ n: 2 }] }, 'ok', 'ok', { rows: [{ n: 4 }] }, { rows: [{ n: 7 }] }]);
     const g = await gather(sql, cfg);
-    expect(g.total).toBe(7);
+    expect(g.total).toBe(10);
     expect(g.failed).toEqual(['stuckProvisioning']);
     expect(g.metrics.stuckProvisioning).toBe(0);
     expect(g.metrics.cordonedOrDiskCrit).toBe(4);
+    expect(g.metrics.userFacingDenials).toBe(7);
+    expect(g.metrics.ramTightHosts).toBe(2);
   });
 
   test('a fulfilled-but-empty rowset marks the key failed instead of throwing', async () => {
@@ -226,5 +278,108 @@ describe('readConfig', () => {
     expect(c.stuckProvisioningMin).toBe(10);
     expect(c.hostSilentMin).toBe(3); // 'oops' → default
     expect(c.webhookUrl).toBe('https://x');
+  });
+});
+
+
+// ── slow-bleed detection ───────────────────────────────────────────────────
+// The shape that hid for two days: ONE error class repeating fleet-wide at a
+// low rate. 684 "Permission denied (publickey)" transfers over ~48h is ~14/hour
+// spread across hosts — never 8-in-5-minutes on a single host, so the existing
+// hostErrorSpike check could not fire by construction.
+describe('recurring failure class', () => {
+  test('a slow steady bleed alerts even though no host spikes', () => {
+    const m = { ...zero, hostErrorSpike: 2, recurringFailure: 40 };
+    const keys = evaluate(m, cfg).map(a => a.key);
+    expect(keys).toContain('recurring_failure');
+    expect(keys).not.toContain('host_error_spike');
+  });
+
+  test('routine noise below the threshold stays quiet', () => {
+    expect(evaluate({ ...zero, recurringFailure: cfg.recurringFailureCount - 1 }, cfg)
+      .map(a => a.key)).not.toContain('recurring_failure');
+  });
+
+  test('the alert names the query an operator should run next', () => {
+    const a = evaluate({ ...zero, recurringFailure: 99 }, cfg).find(x => x.key === 'recurring_failure')!;
+    expect(a.message).toContain('host_events');
+    expect(a.severity).toBe('warning');
+  });
+});
+
+// ── a dead webhook must not destroy the findings ───────────────────────────
+// Found on prod 2026-07-25: PT_ALERT_WEBHOOK_URL pointed at a revoked Slack
+// hook returning 404, so postAlerts threw and the alert content was never
+// written anywhere. Every alert this cron raised was destroyed by its own
+// delivery failure — the reason the 2026-07-21 storm and the multi-day
+// transfer/S3 bleeds paged nobody.
+describe('delivery failure', () => {
+  // One silent host → exactly one critical alert, then a webhook that 404s.
+  const silentHostSql = () => makeSql(['ok', 'ok', { rows: [{ n: 2 }] }], 'ok');
+  const deadWebhook = {
+    post: async () => { throw new Error('webhook POST 404'); },
+    now: () => new Date(0), host: () => 'cp', sleep: noSleep,
+  };
+
+  test('findings are logged BEFORE delivery is attempted', async () => {
+    const lines: string[] = [];
+    const orig = console.log;
+    console.log = (...a: unknown[]) => { lines.push(a.map(String).join(' ')); };
+    try {
+      await run(silentHostSql(), { ...cfg, webhookUrl: 'https://hooks.example/dead' }, deadWebhook)
+        .catch(() => {});
+    } finally { console.log = orig; }
+    expect(lines.join('\n')).toContain('host_silent');   // the finding survived the failure
+  });
+
+  test('it still throws, so systemd marks the unit failed and OnFailure fires', async () => {
+    await expect(
+      run(silentHostSql(), { ...cfg, webhookUrl: 'https://hooks.example/dead' }, deadWebhook),
+    ).rejects.toThrow('404');
+  });
+});
+
+// ── Better Stack is the delivery channel, not a webhook ────────────────────
+// Platinum runs Better Stack. The prod CP carried a REVOKED Slack hook that
+// 404'd every alert (and, before the journal-first fix, destroyed it). With no
+// webhook configured the alerts must go where every other Platinum error
+// already goes — not silently nowhere.
+describe('Better Stack delivery', () => {
+  const silentHostSql = () => makeSql(['ok', 'ok', { rows: [{ n: 2 }] }], 'ok');
+
+  test('no webhook → alerts are RAISED, not dropped', async () => {
+    const raised: Alert[][] = [];
+    const alerts = await run(silentHostSql(), { ...cfg, webhookUrl: '' }, {
+      post: async () => { throw new Error('must not post'); },
+      raise: async (a) => { raised.push(a); return true; },
+      now: () => new Date(0), host: () => 'cp', sleep: noSleep,
+    });
+    expect(alerts.length).toBeGreaterThan(0);
+    expect(raised).toHaveLength(1);
+    expect(raised[0].map(a => a.key)).toContain('host_silent');
+  });
+
+  test('no webhook AND no DSN → says journal-only instead of claiming delivery', async () => {
+    const warns: string[] = [];
+    const orig = console.warn;
+    console.warn = (...a: unknown[]) => { warns.push(a.map(String).join(' ')); };
+    try {
+      await run(silentHostSql(), { ...cfg, webhookUrl: '' }, {
+        post: async () => { throw new Error('must not post'); },
+        raise: async () => false,          // observability not configured
+        now: () => new Date(0), host: () => 'cp', sleep: noSleep,
+      });
+    } finally { console.warn = orig; }
+    expect(warns.join('\n')).toContain('journal-only');
+  });
+
+  test('an explicit webhook still wins (back-compat for anyone using one)', async () => {
+    const posts: unknown[] = [];
+    await run(silentHostSql(), { ...cfg, webhookUrl: 'https://hook/x' }, {
+      post: async (_u, p) => { posts.push(p); },
+      raise: async () => { throw new Error('must not raise when a webhook is set'); },
+      now: () => new Date(0), host: () => 'cp', sleep: noSleep,
+    });
+    expect(posts).toHaveLength(1);
   });
 });

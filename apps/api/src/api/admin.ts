@@ -7,7 +7,7 @@
 
 import { Hono } from 'hono';
 import { db } from '../db/client';
-import { hosts } from '../db/schema';
+import { hosts, sandboxes } from '../db/schema';
 import { bauthInvitation, bauthMember, bauthOrganization } from '../auth/schema';
 import { auditRaw } from '../audit';
 import { sql, eq } from 'drizzle-orm';
@@ -16,9 +16,12 @@ import { z } from 'zod';
 import type { AuthCtx } from '../auth';
 import { captureStatefulTemplate } from '../seedBaker';
 import { publicRegionForDatacenter } from '../regions';
-import { effectiveConfig, setConfig, resetConfig, cfgNumber, cfgJson, K } from '../config';
+import { effectiveConfig, setConfig, resetConfig, cfgBool, cfgNumber, cfgJson, K } from '../config';
 import { createInvite, sendInviteEmail } from '../invites';
 import { appBaseUrl } from '../email/client';
+import { applyCreditAdjustment, getAccount, getLedger, grantLegacyTrialCredits } from '../credits';
+import { billingEnforcedFor } from '../billingGate';
+import { invalidateOrgSuspension } from '../orgSuspension';
 
 // db.execute(sql`SELECT *`) returns rows with raw snake_case column names. The
 // React panel expects camelCase (matches drizzle's .select() shape). camelize
@@ -30,6 +33,22 @@ function camelize<T extends Record<string, any>>(row: T): any {
   return out;
 }
 function camelizeAll(rows: any[]): any[] { return rows.map(camelize); }
+
+// Render the FIRST zod issue as "field: message" — same shape server.ts's global
+// onError produces. Zod's bare message for an absent required field is just
+// "required", which tells an operator nothing about WHICH field is missing.
+function zodMessage(e: any): string {
+  const first = e?.issues?.[0];
+  if (!first) return e?.message ?? 'invalid body';
+  const field = Array.isArray(first.path) && first.path.length ? first.path.join('.') : '';
+  return field ? `${field}: ${first.message}` : String(first.message);
+}
+
+// Business-key charset for admin credit adjustments (POST /orgs/:id/credits) —
+// restricted so it stays greppable in the ledger. Shared between the body
+// field (validated by zod at the route) and the `Idempotency-Key` header
+// (which zod never sees, since headers aren't part of the parsed body).
+const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9:_.\-]{1,200}$/;
 
 export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
@@ -111,10 +130,27 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const q = (c.req.query('q') ?? '').trim().toLowerCase();
     const statusFilter = c.req.query('status');   // pending/in_progress/done/failed
     const filters = sql`true
-      ${statusFilter ? sql`AND status = ${statusFilter}` : sql``}
-      ${q ? sql`AND (lower(op) LIKE ${'%' + q + '%'} OR lower(coalesce(sandbox_id,'')) LIKE ${'%' + q + '%'} OR lower(coalesce(host_id,'')) LIKE ${'%' + q + '%'} OR lower(coalesce(error_message,'')) LIKE ${'%' + q + '%'})` : sql``}`;
-    const rows = await db.execute(sql`SELECT * FROM host_commands WHERE ${filters} ORDER BY created_at DESC LIMIT ${limit} OFFSET ${offset}`);
-    const cnt  = await db.execute(sql`SELECT count(*)::int AS count FROM host_commands WHERE ${filters}`);
+      ${statusFilter ? sql`AND c.status = ${statusFilter}` : sql``}
+      ${q ? sql`AND (lower(c.op) LIKE ${'%' + q + '%'} OR lower(coalesce(c.sandbox_id,'')) LIKE ${'%' + q + '%'} OR lower(coalesce(c.host_id,'')) LIKE ${'%' + q + '%'} OR lower(coalesce(c.error_message,'')) LIKE ${'%' + q + '%'})` : sql``}`;
+    // Progress for build commands. An `in_progress` row shows elapsed time and
+    // nothing else, so a perfectly healthy 6-minute template build is visually
+    // IDENTICAL to a wedged one — asked about three of them today, the only way
+    // to tell was a hand-written query. The signal already exists, just on the
+    // templates row: build_phase and build_last_output_at (what the #217 stall
+    // detector watches). Surface it so "working" and "stuck" are distinguishable
+    // at a glance: a live build's idle counter sits near zero, a wedged one climbs.
+    // LEFT JOIN, so every non-build command is unaffected and both columns are null.
+    const rows = await db.execute(sql`
+      SELECT c.*,
+             t.build_phase AS progress_phase,
+             CASE WHEN t.build_last_output_at IS NOT NULL
+                  THEN round(extract(epoch from now() - t.build_last_output_at))::int
+             END AS progress_idle_s
+        FROM host_commands c
+        LEFT JOIN templates t
+          ON c.op LIKE 'template.build%' AND t.id = c.payload->>'templateId'
+       WHERE ${filters} ORDER BY c.created_at DESC LIMIT ${limit} OFFSET ${offset}`);
+    const cnt  = await db.execute(sql`SELECT count(*)::int AS count FROM host_commands c WHERE ${filters}`);
     const total = Number((cnt as any[])[0]?.count ?? 0);
     return c.json({ rows: camelizeAll(rows as any[]), total, offset, limit, has_more: offset + (rows as any[]).length < total });
   })
@@ -123,16 +159,381 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Restrict aggregate window to 1 h by default (was 24 h — full-table scan over
     // every billing sample on a long-running cluster). Override with ?hours=24.
     const hours = Math.max(1, Math.min(168, parseInt(c.req.query('hours') ?? '1') || 1));
+    // Two fixes vs. the original aggregate, both silent wrong-number bugs:
+    //
+    //  1. RAM summed size_class='ram_mb' ONLY. That is the LEGACY class — the
+    //     sampler has emitted 'ram_gib' since the ram_gib migration, so this
+    //     column read 0 for every org. Handle BOTH, normalizing to MB-seconds
+    //     exactly like getSandboxUsage: legacy 'ram_mb' rows were stored ÷10
+    //     (emitUptimeRow's bigint workaround) so ×10, and 'ram_gib' rows are
+    //     GiB-seconds so ×1024.
+    //  2. micros_total was SUM(quantity * unit_price_micros) with no storage
+    //     divisor. Storage rows hold GiB-SECONDS at a per-GiB-HOUR price, so
+    //     every other reader (getOrgUsage, getUserSpendMicros, the finance
+    //     series) divides by 3600. Without it this overstates storage revenue
+    //     by 3600x the moment flags.bill_storage is on.
     const r = await db.execute(sql`
       SELECT org_id,
              SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'cpu'    THEN quantity ELSE 0 END)::bigint AS cpu_seconds,
-             SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'ram_mb' THEN quantity ELSE 0 END)::bigint AS ram_mb_seconds,
-             SUM(quantity * unit_price_micros)::bigint AS micros_total
+             SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'ram_mb'  THEN quantity * 10
+                      WHEN event_type = 'sandbox.uptime' AND size_class = 'ram_gib' THEN quantity * 1024
+                      ELSE 0 END)::bigint AS ram_mb_seconds,
+             SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
+                      ELSE quantity * unit_price_micros END)::bigint AS micros_total
       FROM billing_events
       WHERE ts > NOW() - (${hours} || ' hours')::INTERVAL
       GROUP BY org_id ORDER BY micros_total DESC NULLS LAST
     `);
     return c.json(camelizeAll(r as any[]));
+  })
+
+  // ── Billing rescue levers ─────────────────────────────────────────────────
+  // The ops surface that did not exist: correcting a balance meant hand-written
+  // SQL against credit_ledger + credit_accounts (two tables that must move
+  // together or the balance stops matching its own ledger), and there was no way
+  // to see who a billing_enforced flip would block before flipping it.
+  //
+  // Authorization, three deep: the /internal/* middleware admits role
+  // 'admin' | 'host'; hostConfinement.ts refuses any host credential reaching a
+  // path outside its allowlist (nothing here is on it); and each handler below
+  // re-asserts role === 'admin' so the guarantee doesn't rest on a middleware
+  // two files away staying correct. Money endpoints get the explicit check.
+
+  // GET /internal/admin/orgs/:id/credits — balance, the negative-grace clock,
+  // recent ledger, auto-topup state, and whether enforcement is actually live
+  // for this org (so "why isn't this customer blocked?" is answerable).
+  .get('/orgs/:id/credits', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const orgId = c.req.param('id');
+    const [org] = (await db.execute(sql`
+      SELECT id, name, COALESCE(metadata->>'internal', '') = 'true' AS internal
+        FROM bauth_organization WHERE id = ${orgId} LIMIT 1
+    `)) as any[];
+    if (!org) return c.json({ error: 'org not found', org_id: orgId }, 404);
+    const limit = Math.min(Math.max(parseInt(c.req.query('limit') ?? '50'), 1), 500);
+    const [acct, ledger, enforcedForOrg] = await Promise.all([
+      getAccount(orgId),
+      getLedger(orgId, limit),
+      billingEnforcedFor(orgId).catch(() => false),
+    ]);
+    const graceMinutes = cfgNumber(K.NEGATIVE_GRACE_MINUTES);
+    const negSince = acct.negativeSince ? new Date(acct.negativeSince) : null;
+    return c.json({
+      org: { id: org.id, name: org.name ?? null, internal: org.internal === true },
+      balance_micros: acct.balanceMicros,
+      balance_usd: acct.balanceMicros / 1_000_000,
+      negative_since: negSince ? negSince.toISOString() : null,
+      negative_for_seconds: negSince ? Math.floor((Date.now() - negSince.getTime()) / 1000) : null,
+      // When the reaper would STOP (never delete) this org's running sandboxes.
+      grace_minutes: graceMinutes,
+      grace_deadline: negSince ? new Date(negSince.getTime() + graceMinutes * 60_000).toISOString() : null,
+      enforcement: {
+        flag_on: cfgBool(K.BILLING_ENFORCED),
+        live_for_org: enforcedForOrg,   // flag AND allowlist scope AND not internal
+      },
+      auto_topup: {
+        enabled: acct.autoTopupEnabled,
+        threshold_usd: acct.autoTopupThresholdMicros == null ? null : acct.autoTopupThresholdMicros / 1_000_000,
+        amount_usd: acct.autoTopupAmountMicros == null ? null : acct.autoTopupAmountMicros / 1_000_000,
+        payment_method_id: acct.autoTopupPaymentMethodId,
+        suspended_at: acct.autoTopupSuspendedAt ? new Date(acct.autoTopupSuspendedAt).toISOString() : null,
+        suspended_reason: acct.autoTopupSuspendedReason,
+      },
+      ledger,
+      ledger_limit: limit,
+    });
+  })
+
+  // POST /internal/admin/orgs/:id/credits
+  //   header  Idempotency-Key?           (either this or the body field is REQUIRED)
+  //   body    { amount_usd: signed non-zero, reason: required, idempotency_key?, description? }
+  //
+  // Routes through applyCreditAdjustment so the ledger row and the balance move
+  // in ONE transaction and a retry (double-click, ops re-run, a proxy replaying
+  // the POST) collapses instead of paying twice — but ONLY if the retry replays
+  // the same key. This endpoint moves money by hand, so the key cannot be
+  // optional: a key used to be minted as `admin:<ulid>` when the caller left it
+  // out, which is unique per REQUEST rather than per intended adjustment — a
+  // retry after a lost response (500, dropped connection, timeout) would then
+  // mint a fresh key and move the balance a second time. Every caller now
+  // supplies a key, via whichever of the two is more convenient for it.
+  .post('/orgs/:id/credits', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const orgId = c.req.param('id');
+    const Body = z.object({
+      // Signed. Positive credits (goodwill, a support make-good), negative
+      // claws back (a chargeback we ate, a mis-grant). Capped at ±$1M so a
+      // fat-fingered exponent can't mint a fortune in one request.
+      amount_usd: z.number().finite().refine((v) => v !== 0, 'amount_usd must be non-zero')
+        .refine((v) => Math.abs(v) <= 1_000_000, 'amount_usd must be within ±1,000,000'),
+      reason: z.string().trim().min(1, 'reason is required').max(500),
+      idempotency_key: z.string().trim().regex(IDEMPOTENCY_KEY_RE,
+        'idempotency_key may only contain A-Z a-z 0-9 : _ . - (max 200 chars)').optional(),
+      description: z.string().trim().min(1).max(500).optional(),
+    });
+    let body: z.infer<typeof Body>;
+    try { body = Body.parse(await c.req.json()); }
+    catch (e: any) { return c.json({ error: zodMessage(e), code: 'bad_request' }, 400); }
+
+    // Header takes precedence when both are given — `Idempotency-Key` is the
+    // conventional home for this (Stripe et al.); the body field exists for
+    // callers where setting a custom header is awkward. Whichever source, it
+    // must pass the same charset/length check: the header bypasses zod above.
+    const headerKey = c.req.header('Idempotency-Key')?.trim();
+    const suppliedKey = headerKey || body.idempotency_key;
+    if (!suppliedKey) {
+      return c.json({
+        error: 'idempotency_key is required: pass an Idempotency-Key header or an idempotency_key body field',
+        code: 'bad_request',
+      }, 400);
+    }
+    if (headerKey && !IDEMPOTENCY_KEY_RE.test(headerKey)) {
+      return c.json({ error: 'Idempotency-Key may only contain A-Z a-z 0-9 : _ . - (max 200 chars)', code: 'bad_request' }, 400);
+    }
+
+    const [org] = (await db.execute(sql`SELECT id FROM bauth_organization WHERE id = ${orgId} LIMIT 1`)) as any[];
+    if (!org) return c.json({ error: 'org not found', org_id: orgId }, 404);
+
+    const micros = Math.round(body.amount_usd * 1_000_000);
+    if (micros === 0) {
+      return c.json({ error: `amount_usd ${body.amount_usd} rounds to 0 µ$ — the smallest adjustment is $0.000001`, code: 'bad_request' }, 400);
+    }
+    // applyCreditAdjustment REFUSES an admin_adjustment without an actor. A
+    // session admin has a userId; an ADMIN_TOKEN curl does not, so name the
+    // credential instead of inventing a user (credit_ledger.actor_id is free
+    // text with no FK, and "which token did this" is the auditable fact).
+    const actorId = (auth.userId as string | undefined) ?? `admin_token:${auth.apiKeyId ?? 'env'}`;
+    // ALWAYS namespace the supplied key, per-org. credit_ledger.idempotency_key
+    // is UNIQUE globally, not per org, so an unprefixed admin key could collide
+    // with (and pre-burn) a key this system reserves for itself: typing
+    // `evt:<id>` or `refund:<id>` would silently swallow the matching Stripe
+    // grant or clawback when it later arrives — namespacing by org ALSO means
+    // the same raw key in two different orgs is two different ledger keys, not
+    // a collision. Strip a caller-supplied `admin:` prefix first, so a key that
+    // already looks namespaced does not become admin:<org>:admin:<key>.
+    const rawKey = suppliedKey.replace(/^admin:/, '');
+    if (!rawKey) {
+      return c.json({ error: 'idempotency_key must contain characters other than the admin: prefix', code: 'bad_request' }, 400);
+    }
+    const idempotencyKey = `admin:${orgId}:${rawKey}`;
+
+    let res: Awaited<ReturnType<typeof applyCreditAdjustment>>;
+    try {
+      res = await applyCreditAdjustment({
+        orgId,
+        amountMicros: micros,
+        type: 'admin_adjustment',
+        idempotencyKey,
+        reason: body.reason,
+        actorId,
+        actorType: 'admin',
+        description: body.description ?? (micros > 0 ? 'Admin credit adjustment' : 'Admin debit adjustment'),
+        metadata: {
+          admin: true,
+          actor_role: auth.role ?? null,
+          api_key_id: auth.apiKeyId ?? null,
+        },
+      });
+    } catch (e: any) {
+      // Every throw inside applyCreditAdjustment is an argument-validation
+      // refusal (zero amount, missing key, admin_adjustment without reason or
+      // actor) — a caller error, not ours. Anything else is a real fault and
+      // must keep its 500 so it pages instead of reading as a bad request.
+      const m = String(e?.message ?? e);
+      if (m.startsWith('applyCreditAdjustment:')) return c.json({ error: m, code: 'bad_request' }, 400);
+      throw e;
+    }
+
+    (c as any).set('audited', true);
+    await auditRaw({
+      orgId, apiKeyId: auth.apiKeyId ?? null, actorUserId: auth.userId ?? null,
+      actorType: 'admin_token', action: 'billing.admin_credit_adjustment',
+      resourceType: 'credit_account', resourceId: orgId, status: 'ok',
+      metadata: {
+        amount_usd: body.amount_usd, amount_micros: micros, reason: body.reason,
+        idempotency_key: idempotencyKey,
+        applied: res.applied, ledger_id: res.ledgerId,
+        balance_after_usd: res.balanceMicros / 1_000_000,
+        actor_id: actorId, actor_role: auth.role ?? null,
+      },
+    }, { sync: true });
+
+    return c.json({
+      applied: res.applied,   // false = this exact key was already applied; balance untouched
+      balance_usd: res.balanceMicros / 1_000_000,
+      balance_micros: res.balanceMicros,
+      amount_usd: micros / 1_000_000,
+      ledger_id: res.ledgerId,
+      idempotency_key: idempotencyKey,
+      ...(res.applied ? {} : { message: 'idempotency_key already applied — balance unchanged' }),
+    });
+  })
+
+  // POST /internal/admin/orgs/:id/credits/legacy-trial   body { usd? }
+  // Retroactive signup grant for an org that predates the signup hook. Safe to
+  // re-run: keyed `legacy-trial:<org>:v1`, so a second call is a no-op EVEN WITH
+  // a different usd (the key names the campaign, not the amount).
+  .post('/orgs/:id/credits/legacy-trial', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const orgId = c.req.param('id');
+    const Body = z.object({ usd: z.number().finite().positive().max(1000).optional() });
+    let body: z.infer<typeof Body>;
+    try { body = Body.parse(await c.req.json().catch(() => ({}))); }
+    catch (e: any) { return c.json({ error: zodMessage(e), code: 'bad_request' }, 400); }
+
+    const [org] = (await db.execute(sql`SELECT id FROM bauth_organization WHERE id = ${orgId} LIMIT 1`)) as any[];
+    if (!org) return c.json({ error: 'org not found', org_id: orgId }, 404);
+
+    const usd = body.usd ?? cfgNumber(K.TRIAL_CREDIT_USD);
+    if (!(usd > 0)) {
+      return c.json({
+        error: `no grant amount — billing.trial_credit_usd is ${usd}; pass {"usd": N} explicitly`,
+        code: 'bad_request',
+      }, 400);
+    }
+    const actorId = (auth.userId as string | undefined) ?? `admin_token:${auth.apiKeyId ?? 'env'}`;
+    const res = await grantLegacyTrialCredits(orgId, usd, actorId);
+
+    (c as any).set('audited', true);
+    await auditRaw({
+      orgId, apiKeyId: auth.apiKeyId ?? null, actorUserId: auth.userId ?? null,
+      actorType: 'admin_token', action: 'billing.legacy_trial_grant',
+      resourceType: 'credit_account', resourceId: orgId, status: 'ok',
+      metadata: { usd, applied: res.applied, balance_after_usd: res.balanceMicros / 1_000_000, actor_id: actorId },
+    }, { sync: true });
+
+    return c.json({
+      applied: res.applied,
+      usd,
+      balance_usd: res.balanceMicros / 1_000_000,
+      idempotency_key: `legacy-trial:${orgId}:v1`,
+      ...(res.applied ? {} : { message: 'this org already received the legacy trial grant — balance unchanged' }),
+    });
+  })
+
+  // GET /internal/admin/billing/blast-radius?limit=200
+  //
+  // The pre-flip preview. Answers "if I turn flags.billing_enforced on right
+  // now, WHO stops being able to create sandboxes, and how much work is running
+  // in those orgs?" — using the gate's own predicate so the preview can't drift
+  // from the enforcement it previews:
+  //   balance <= 0  (an org with NO credit_accounts row reads as $0 — exactly
+  //                  how creditGateBlocked sees it, and the population most
+  //                  likely to be surprised)
+  //   MINUS internal orgs (metadata.internal='true') and the warm pool, which
+  //         the gate exempts
+  //   MINUS soft-deleted tenants (org_tombstones)
+  //   SCOPED to billing.enforce_org_allowlist when it is non-empty.
+  .get('/billing/blast-radius', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const limit = Math.min(Math.max(parseInt(c.req.query('limit') ?? '200'), 1), 1000);
+    const rawAllow = cfgJson<string[]>(K.ENFORCE_ORG_ALLOWLIST);
+    // Sanitize before building the Postgres array literal. The config validator
+    // now rejects anything outside [A-Za-z0-9_-], but a row written before it
+    // existed could still carry a comma/brace/quote that would corrupt (or
+    // inject into) the literal — so filter here too rather than trust the store.
+    const allow = Array.isArray(rawAllow)
+      ? rawAllow.filter((s): s is string => typeof s === 'string' && /^[A-Za-z0-9_-]+$/.test(s))
+      : [];
+    const scoped = allow.length > 0;
+    const graceMinutes = cfgNumber(K.NEGATIVE_GRACE_MINUTES);
+
+    // One predicate, used by the count and the list, so they can never disagree.
+    const eligible = sql`
+      o.id <> 'org_pool_warm_internal'
+      AND COALESCE(o.metadata->>'internal', '') <> 'true'
+      AND NOT EXISTS (SELECT 1 FROM org_tombstones t WHERE t.org_id = o.id)
+      ${scoped ? sql`AND o.id = ANY(${'{' + allow.join(',') + '}'}::text[])` : sql``}`;
+    const from = sql`
+        FROM bauth_organization o
+        LEFT JOIN credit_accounts ca ON ca.org_id = o.id
+        LEFT JOIN (
+               SELECT org_id, count(*)::int AS running
+                 FROM sandboxes
+                WHERE deleted_at IS NULL AND state IN ('running', 'starting', 'provisioning')
+                GROUP BY org_id
+             ) r ON r.org_id = o.id`;
+    const cols = sql`
+        o.id AS org_id, o.name,
+        (ca.org_id IS NULL) AS no_credit_account,
+        COALESCE(ca.balance_micros, 0)::bigint AS balance_micros,
+        ca.negative_since,
+        COALESCE(ca.auto_topup_enabled, false) AS auto_topup_enabled,
+        COALESCE(r.running, 0)::int AS running_sandboxes`;
+
+    const [counts] = (await db.execute(sql`
+      SELECT COUNT(*)::int AS would_block,
+             COALESCE(SUM(COALESCE(r.running, 0)), 0)::int AS running_sandboxes,
+             COUNT(*) FILTER (WHERE COALESCE(ca.balance_micros, 0) < 0)::int AS already_negative,
+             COUNT(*) FILTER (WHERE ca.org_id IS NULL)::int AS no_credit_account
+      ${from}
+       WHERE ${eligible} AND COALESCE(ca.balance_micros, 0) <= 0
+    `)) as any[];
+
+    const blockedRows = (await db.execute(sql`
+      SELECT ${cols}
+      ${from}
+       WHERE ${eligible} AND COALESCE(ca.balance_micros, 0) <= 0
+       ORDER BY COALESCE(r.running, 0) DESC, COALESCE(ca.balance_micros, 0) ASC, o.id
+       LIMIT ${limit}
+    `)) as any[];
+
+    // Already-negative orgs: the reaper's population. past_grace = its running
+    // sandboxes get STOPPED (never deleted) on the next reconciler pass once
+    // enforcement is live.
+    const negativeRows = (await db.execute(sql`
+      SELECT ${cols}
+      ${from}
+       WHERE ${eligible} AND COALESCE(ca.balance_micros, 0) < 0
+       ORDER BY ca.negative_since ASC NULLS LAST, o.id
+       LIMIT ${limit}
+    `)) as any[];
+
+    const nowMs = Date.now();
+    const shape = (r: any) => {
+      const neg = r.negative_since ? new Date(r.negative_since) : null;
+      const ageS = neg ? Math.floor((nowMs - neg.getTime()) / 1000) : null;
+      return {
+        org_id: r.org_id,
+        name: r.name ?? null,
+        balance_micros: Number(r.balance_micros),
+        balance_usd: Number(r.balance_micros) / 1_000_000,
+        no_credit_account: r.no_credit_account === true,
+        running_sandboxes: Number(r.running_sandboxes),
+        auto_topup_enabled: r.auto_topup_enabled === true,
+        negative_since: neg ? neg.toISOString() : null,
+        negative_for_seconds: ageS,
+        grace_deadline: neg ? new Date(neg.getTime() + graceMinutes * 60_000).toISOString() : null,
+        past_grace: ageS != null && ageS >= graceMinutes * 60,
+      };
+    };
+
+    return c.json({
+      generated_at: new Date().toISOString(),
+      enforcement: {
+        flag_on: cfgBool(K.BILLING_ENFORCED),
+        allowlist_scoped: scoped,
+        allowlist_size: allow.length,
+        allowlist_invalid_entries: Array.isArray(rawAllow) ? rawAllow.length - allow.length : 0,
+        grace_minutes: graceMinutes,
+      },
+      // Counts are over the FULL population; the lists are capped at `limit`.
+      counts: {
+        would_block: Number(counts?.would_block ?? 0),
+        running_sandboxes: Number(counts?.running_sandboxes ?? 0),
+        already_negative: Number(counts?.already_negative ?? 0),
+        no_credit_account: Number(counts?.no_credit_account ?? 0),
+      },
+      limit,
+      would_block: blockedRows.map(shape),
+      would_block_truncated: blockedRows.length >= limit,
+      already_negative: negativeRows.map(shape),
+      already_negative_truncated: negativeRows.length >= limit,
+    });
   })
 
   // ── finance: pricing-vs-competitor + profitability P&L. Read-only model — joins
@@ -167,7 +568,54 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     `)) as any[];
     const burnUsdHr = Number(cap.priced_cents_hr) / 100 + Number(cap.hosts_unpriced) * fallbackHostUsd;
     const capCpu = Number(cap.cpu_total);
-    const costPerVcpuHr = capCpu > 0 ? burnUsdHr / capCpu : 0;   // marginal $/vCPU-h at full util (CPU = binding constraint)
+    const costPerVcpuHr = capCpu > 0 ? burnUsdHr / capCpu : 0;   // marginal $/vCPU-h at NOMINAL capacity (see shape model below)
+    // ── BINDING-CONSTRAINT / STRANDED-CAPACITY model ────────────────────────
+    // costPerVcpuHr divides burn by every vCPU we own, which silently assumes all
+    // of them are sellable. Real traffic says otherwise: a host runs out of the
+    // resource its WORKLOAD is hungriest for, and everything else on the box is
+    // paid for but unsellable.
+    //
+    // Measured on prod 2026-07-29: demand is ~2048 MB per vCPU (989 sandboxes at
+    // 2c/4096m, 131 at 6c/12288m) while a host supplies 1610 MB per vCPU — and
+    // only 0.8 of that is offered for new placement. RAM therefore exhausts while
+    // CPU sits at ~24-30%, which is exactly what the 71 no_capacity rejections in
+    // 24h were: refusals on a fleet with most of its CPU idle.
+    //
+    // So the honest unit cost divides burn by the vCPU we can actually SELL. Both
+    // numbers are reported — nominal for continuity, effective for decisions —
+    // because the gap between them is the whole point: it is the fraction of the
+    // machine the current host shape wastes on this workload.
+    const ramRatio = cfgNumber(K.RAM_ALLOC_RATIO);
+    const [dem] = (await db.execute(sql`
+      SELECT COALESCE(AVG(ram_mb::numeric / NULLIF(cpu, 0)), 0)::float AS mb_per_vcpu,
+             COUNT(*)::int AS n
+        FROM ${sandboxes}
+       WHERE created_at > NOW() - (${hours} || ' hours')::INTERVAL AND cpu > 0
+    `)) as any[];
+    const demandMbPerVcpu = Number(dem?.mb_per_vcpu ?? 0);
+    const capRamMb = Number(cap.ram_total_mb ?? 0);
+    // What one vCPU can actually be paired with, after the placement reserve.
+    const supplyMbPerVcpu = capCpu > 0 ? (capRamMb * ramRatio) / capCpu : 0;
+    // <1 ⇒ RAM binds and that fraction of CPU is sellable. ≥1 ⇒ CPU binds; RAM is
+    // the stranded side. Guarded so a fleet with no demand sample reports 1 (no
+    // claim) rather than dividing by zero and inventing a number.
+    const sellableCpuFrac = demandMbPerVcpu > 0 && supplyMbPerVcpu > 0
+      ? Math.min(1, supplyMbPerVcpu / demandMbPerVcpu) : 1;
+    const bindingResource = sellableCpuFrac < 0.995 ? 'ram' : 'cpu';
+    const capacityShape = {
+      demand_mb_per_vcpu: demandMbPerVcpu,
+      demand_sample_n: Number(dem?.n ?? 0),
+      supply_mb_per_vcpu_raw: capCpu > 0 ? capRamMb / capCpu : 0,
+      supply_mb_per_vcpu_sellable: supplyMbPerVcpu,
+      ram_alloc_ratio: ramRatio,
+      binding_resource: bindingResource,
+      sellable_cpu_frac: sellableCpuFrac,
+      stranded_cpu_pct: (1 - sellableCpuFrac) * 100,
+      stranded_vcpu: capCpu * (1 - sellableCpuFrac),
+      // The burn attributable to CPU we can never sell at this workload mix.
+      stranded_cost_usd_hr: burnUsdHr * (1 - sellableCpuFrac),
+      cost_per_sellable_vcpu_hr: sellableCpuFrac > 0 ? costPerVcpuHr / sellableCpuFrac : 0,
+    };
     // revenue/usage over the window. Units: cpu rows = vCPU-seconds, ram_gib =
     // GiB-seconds (legacy ram_mb ×10/1024), storage = GiB-seconds. Orgs flagged
     // internal (bauth_organization.metadata.internal) plus the warm pool are
@@ -254,6 +702,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         burn_usd_per_hour: burnUsdHr, burn_usd_per_day: burnUsdHr * 24, burn_usd_per_month: burnUsdHr * 730,
         capacity: { vcpu: capCpu, ram_gib: Number(cap.ram_total_mb) / 1024, disk_gb: Number(cap.disk_total_gb) },
         cost_per_vcpu_hour_usd: costPerVcpuHr,
+        // What the fleet can actually SELL, vs what it owns. See the
+        // binding-constraint model above — this is the number that explains
+        // capacity rejections on a fleet whose CPU looks idle.
+        capacity_shape: capacityShape,
       },
       usage: { cpu_hours: cpuS / 3600, ram_gib_hours: ramGibS / 3600, storage_gb_hours: storGibS / 3600 },
       internal: {
@@ -432,12 +884,42 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // Stuck / hung host-commands — anything `pending` or `in_progress` for too
   // long is usually a sign of a host-agent hiccup. Two minutes is the
   // poll interval × a couple of failed attempts. Operator can clear by hand.
+  // "Stuck" must mean NOT PROGRESSING, not merely old.
+  //
+  // This was a flat `older than 2 minutes` over every op. Template builds
+  // legitimately take 5-8 minutes (measured over the last 20 completions: p50
+  // 292 s, max 497 s), so EVERY build was flagged stuck for roughly two-thirds
+  // of its normal life and the badge never cleared. An alarm that is always on
+  // is not an alarm — it trained us to ignore it, and healthy builds got
+  // reported as incidents three separate times in one day.
+  //
+  // Builds carry a liveness signal the age check ignores: templates
+  // .build_last_output_at, the same field the #217 stall detector watches. A
+  // build writing output one second ago is not stuck at ANY age; one that has
+  // gone silent is stuck at any age. So builds are judged on silence and every
+  // other op keeps the age rule (an exec or a stop really should be done in
+  // 2 minutes).
+  //
+  // Fail-CLOSED on a missing template row (t.id IS NULL): we cannot prove
+  // liveness, so it stays visible rather than vanishing from the operator's list.
   .get('/stuck.json', async (c) => {
     const rows = await db.execute(sql`
-      SELECT * FROM host_commands
-       WHERE status IN ('pending', 'in_progress')
-         AND created_at < NOW() - INTERVAL '2 minutes'
-       ORDER BY created_at ASC
+      SELECT c.*,
+             t.build_phase AS progress_phase,
+             CASE WHEN t.build_last_output_at IS NOT NULL
+                  THEN round(extract(epoch from now() - t.build_last_output_at))::int
+             END AS progress_idle_s
+        FROM host_commands c
+        LEFT JOIN templates t
+          ON c.op LIKE 'template.build%' AND t.id = c.payload->>'templateId'
+       WHERE c.status IN ('pending', 'in_progress')
+         AND c.created_at < NOW() - INTERVAL '2 minutes'
+         AND (
+           c.op NOT LIKE 'template.build%'
+           OR t.id IS NULL
+           OR COALESCE(t.build_last_output_at, t.created_at) < NOW() - INTERVAL '2 minutes'
+         )
+       ORDER BY c.created_at ASC
        LIMIT 100
     `);
     return c.json(camelizeAll(rows as any[]));
@@ -448,13 +930,19 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/top-orgs.json', async (c) => {
     const rows = await db.execute(sql`
       SELECT s.org_id,
+             o.name  AS org_name,
+             o.slug  AS org_slug,
              COUNT(*)            FILTER (WHERE s.deleted_at IS NULL AND s.state = 'running') ::int AS running,
              COUNT(*)            FILTER (WHERE s.created_at > NOW() - INTERVAL '1 hour')      ::int AS created_1h,
              COUNT(*)            FILTER (WHERE s.created_at > NOW() - INTERVAL '24 hours')    ::int AS created_24h,
              COALESCE(SUM(CASE WHEN s.state = 'running' THEN s.ram_mb ELSE 0 END), 0)         ::bigint AS ram_mb_live
         FROM sandboxes s
+        -- LEFT so an org whose row was deleted still shows its activity (with a
+        -- null name) instead of vanishing from the very view you'd use to chase
+        -- a capacity spike.
+   LEFT JOIN bauth_organization o ON o.id = s.org_id
        WHERE s.org_id != 'org_pool_warm_internal'
-       GROUP BY s.org_id
+       GROUP BY s.org_id, o.name, o.slug
        ORDER BY running DESC, created_24h DESC
        LIMIT 25
     `);
@@ -519,8 +1007,17 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              COALESCE((o.metadata->>'internal')::boolean, false) AS internal,
              o.created_at,
              COALESCE(s.active, 0)::int AS active_sandboxes,
-             COALESCE(s.gpus_in_use, 0)::int AS gpus_in_use
+             COALESCE(s.gpus_in_use, 0)::int AS gpus_in_use,
+             -- Suspension, joined on the SAME expires_at > now() predicate the
+             -- request path uses, so the admin list can never show a tenant as
+             -- frozen after the freeze has already lapsed.
+             (sus.org_id IS NOT NULL) AS suspended,
+             sus.reason AS suspension_reason,
+             sus.expires_at AS suspension_expires_at,
+             sus.cleanup_grace_hours AS suspension_cleanup_grace_hours
         FROM bauth_organization o
+   LEFT JOIN org_suspensions sus
+          ON sus.org_id = o.id AND sus.expires_at > now()
    LEFT JOIN (
               SELECT org_id,
                      COUNT(*) FILTER (WHERE deleted_at IS NULL AND state NOT IN ('stopped','archived','failed-start','deleted')) AS active,
@@ -596,6 +1093,102 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       metadata: { enabled: body.enabled, actor_role: auth?.role ?? 'unknown' },
     }, { sync: true });
     return c.json({ ok: true, org: camelize(row) });
+  })
+
+  // ── Org suspension ──────────────────────────────────────────────────────────
+  // A reversible freeze: the tenant keeps its data and its running sandboxes but
+  // starts no new spend and mutates nothing until it lifts. The lever that was
+  // missing between "do nothing" and "delete the org forever".
+  //
+  //   POST /internal/admin/orgs/:id/suspend
+  //     { reason, expiresAt, cleanupGraceHours? }
+  //   POST /internal/admin/orgs/:id/unsuspend
+  //
+  // expiresAt is REQUIRED and must be in the future: every read predicate carries
+  // `expires_at > now()`, so the suspension lifts itself. There is deliberately
+  // no indefinite suspension — an org you never intend to unfreeze should be
+  // deleted, which is a different (and audited, and irreversible) operation.
+  .post('/orgs/:id/suspend', async (c) => {
+    const id = c.req.param('id');
+    let raw: any;
+    try { raw = await c.req.json(); }
+    catch { return c.json({ error: 'invalid JSON body' }, 400); }
+    const parsed = z.object({
+      reason: z.string().trim().min(1).max(500),
+      expiresAt: z.string().datetime({ offset: true }),
+      // 0 is meaningful (stop this org's sandboxes immediately), which is why
+      // this is `.optional()` and not a falsy-defaulted number: `?? null` on a
+      // 0 would silently turn "clean up now" into "never clean up".
+      cleanupGraceHours: z.number().int().min(0).max(8760).optional(),
+    }).safeParse(raw);
+    if (!parsed.success) {
+      return c.json({ error: 'invalid body', detail: parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`) }, 400);
+    }
+    const { reason, expiresAt, cleanupGraceHours } = parsed.data;
+    const expires = new Date(expiresAt);
+    if (expires.getTime() <= Date.now()) {
+      return c.json({ error: 'expiresAt must be in the future', code: 'invalid_expiry' }, 400);
+    }
+
+    // Check the org exists FIRST. The insert would fail on the FK anyway, but as
+    // a raw 23503 rather than something an operator can read.
+    const [org] = await db.select({ id: bauthOrganization.id, name: bauthOrganization.name })
+      .from(bauthOrganization).where(eq(bauthOrganization.id, id)).limit(1);
+    if (!org) return c.json({ error: 'org not found', org_id: id }, 404);
+
+    const auth = c.get('auth');
+    // Upsert: re-suspending an already-suspended org extends/edits it rather
+    // than 409ing, which is what an operator adjusting a reason or a window
+    // actually wants. suspended_at is left alone on conflict — the cleanup grace
+    // clock runs from the ORIGINAL suspension, so editing the reason can't
+    // silently hand the org a fresh grace window.
+    await db.execute(sql`
+      INSERT INTO org_suspensions (org_id, reason, suspended_by, expires_at, cleanup_grace_hours)
+      VALUES (${id}, ${reason}, ${auth?.userId ?? 'admin_token'}, ${expires.toISOString()}::timestamptz,
+              ${cleanupGraceHours ?? null})
+      ON CONFLICT (org_id) DO UPDATE
+        SET reason = EXCLUDED.reason,
+            suspended_by = EXCLUDED.suspended_by,
+            expires_at = EXCLUDED.expires_at,
+            cleanup_grace_hours = EXCLUDED.cleanup_grace_hours
+    `);
+    invalidateOrgSuspension(id);
+    await auditRaw({
+      orgId: id, apiKeyId: auth?.apiKeyId ?? null,
+      action: 'org.suspended', resourceType: 'org', resourceId: id,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: {
+        reason, expires_at: expires.toISOString(),
+        cleanup_grace_hours: cleanupGraceHours ?? null,
+        actor_role: auth?.role ?? 'unknown',
+      },
+    }, { sync: true });
+    return c.json({
+      ok: true,
+      org: { id: org.id, name: org.name },
+      suspension: { reason, expiresAt: expires.toISOString(), cleanupGraceHours: cleanupGraceHours ?? null },
+    });
+  })
+
+  .post('/orgs/:id/unsuspend', async (c) => {
+    const id = c.req.param('id');
+    // Idempotent by design: an operator hitting this twice, or lifting a
+    // suspension that already expired on its own, is a success, not a 404.
+    const r = await db.execute(sql`
+      DELETE FROM org_suspensions WHERE org_id = ${id} RETURNING org_id
+    `);
+    const wasSuspended = (r as any[]).length > 0;
+    invalidateOrgSuspension(id);
+    if (wasSuspended) {
+      const auth = c.get('auth');
+      await auditRaw({
+        orgId: id, apiKeyId: auth?.apiKeyId ?? null,
+        action: 'org.unsuspended', resourceType: 'org', resourceId: id,
+        actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+        metadata: { actor_role: auth?.role ?? 'unknown' },
+      }, { sync: true });
+    }
+    return c.json({ ok: true, wasSuspended });
   })
 
   // ── Per-org storage purge ───────────────────────────────────────────────────

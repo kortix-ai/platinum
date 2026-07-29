@@ -1,5 +1,13 @@
 # DEPLOY.md — provisioning Platinum
 
+> **Config for an existing control plane lives in the repo, not on the box.**
+> `/etc/platinum.env` is rendered from the dotenvx-encrypted profiles
+> (`apps/api/.env.dev`, `apps/api/.env.prod`) at deploy time. To change a value
+> on a running CP, do NOT edit the file over SSH — run `bun run env:set` and
+> commit. See **[docs/env-management.md](docs/env-management.md)**. The
+> hand-written `/etc/platinum.env` blocks below are for bringing up a **brand
+> new box**, where there is nothing to render from yet.
+
 End-to-end deploy guide. Two topologies are supported:
 
 | Topology | Boxes | Use case |
@@ -155,7 +163,9 @@ curl -X POST "$API_URL/v1/admin/hosts/bootstrap-tokens" \
   -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
   -d '{"region":"fr-par","zone":"fr-par-2"}'
 # copy the `install_command` from the response, run it on the new box:
-curl -fsSL $API_URL/install.sh | sudo bash -s -- htok_… $API_URL fr-par fr-par-2
+TOK=htok_…
+curl -fsSL -H "Authorization: Bearer $TOK" $API_URL/install.sh \
+  | sudo bash -s -- $TOK $API_URL fr-par fr-par-2
 # auto-reboots, host-agent comes up on the post-reboot boot and self-tests:
 #   kvm, data root, cloud-hypervisor, virtiofsd, invm-agent (static),
 #   guest kernel (vmlinux), template-from-docker.sh, podman, zstd,

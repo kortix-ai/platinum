@@ -73,7 +73,7 @@ async function loadSpec() {
   // '/' first → playground defaults to same-origin (proxied to the CP).
   spec.servers = [
     { url: '/', description: 'This origin (proxied)' },
-    { url: 'https://api.platinum.dev', description: 'Production' },
+    { url: API, description: 'This environment (direct)' },
   ];
   return spec;
 }
