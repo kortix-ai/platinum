@@ -44,7 +44,7 @@ dbTest('the RAM-headroom check specifically survives its float ratio', async () 
   // Exercised across the range the config permits.
   for (const ratio of [0.5, 0.8, 0.95, 1]) {
     const g = await gather(pg!, { ...readConfig({}), ramAllocRatio: ratio });
-    expect(g.failed).not.toContain('ramTightHosts');
-    expect(Number.isFinite(g.metrics.ramTightHosts)).toBe(true);
+    expect(g.failed).not.toContain('fleetSlots');
+    expect(Number.isFinite(g.metrics.fleetSlots)).toBe(true);
   }
 });

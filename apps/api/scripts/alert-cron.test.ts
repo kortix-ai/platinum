@@ -413,7 +413,7 @@ describe('failed builds', () => {
   const m = (over: Partial<Metrics> = {}): Metrics => ({
     stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0,
     fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0,
-    userFacingDenials: 0, ramTightHosts: 0, failedBuilds: 0, ...over,
+    userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, ...over,
   });
 
   test('ONE failed build pages — a build that reached failed already spent its retries', () => {
