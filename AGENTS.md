@@ -48,6 +48,14 @@ feature branch -> pull request -> main -> staging -> prod
 - Do not copy Production values into Development or Staging.
 - Treat `bun run dev:prod-env` as production access. Keep it read-only unless the
   user explicitly authorizes a production mutation.
+- Never start a macOS/local control plane on port `3002`, expose it to the
+  tailnet, or enable its leader-owned control loops unless the user explicitly
+  authorizes live-host control for that exact run. Never set
+  `PT_ALLOW_LOCAL_LIVE_CONTROL_PLANE=1` on an agent's own initiative.
+- Never send local events, heartbeats, or alert webhooks to an external
+  observability service unless the user explicitly authorizes that exact run.
+  Never set `PT_ALLOW_LOCAL_EXTERNAL_OBSERVABILITY=1` on an agent's own
+  initiative.
 - Install the repository secret gate in each clone:
   `bash infra/install-git-hooks.sh`.
 - Before development, run `bun install` and `bun run env:check` in `apps/api`.

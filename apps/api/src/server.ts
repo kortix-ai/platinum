@@ -69,6 +69,7 @@ import { startWebhookRetryLoop } from './webhookEmitter';
 import { startCasChunkGc, runCasChunkGc } from './casGC';
 import { initObservability, captureException, flushSentry } from './observability';
 import { handleMcpHttp } from './mcpHttp';
+import { enforceLocalRuntimeSafety } from './localRuntimeSafety';
 import {
   matchSandboxHost, matchProxyHost, proxySandboxRequest, sandboxDomainConfigured,
   resolveSandboxWebSocketUpgrade, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream,
@@ -76,6 +77,15 @@ import {
 } from './sandboxProxy';
 
 type Variables = { auth: AuthCtx };
+
+// A local Mac must never silently become a fleet control plane. In July 2026 a
+// detached dev process bound :3002, accepted polls from a live sandbox host,
+// ran the auto-archive reconciler, and reported the resulting failure into the
+// shared Better Stack project. Apply the interlock before observability is
+// initialized or any leader-owned control loop starts.
+const localRuntimeSafety = import.meta.main
+  ? enforceLocalRuntimeSafety()
+  : { bindHostname: undefined, backgroundWorkersEnabled: true, blockedObservabilityVars: [] };
 
 const app = new Hono<{ Variables: Variables }>();
 // Logger middleware was writing one line per request under burst load — at 600+
@@ -1809,17 +1819,19 @@ if (import.meta.main) { guardBillingEnforcement(); void assertLedgerDedupIndex()
 //   REGION — per-region; reach hosts over the region-LOCAL network.
 // In a single-region deploy regionLeader === globalLeader, so all seven run on the
 // one elected CP exactly as before.
-globalLeader.runAsLeader(() => {
-  startBillingSampler();
-  startStatusSampler();
-  startWebhookRetryLoop();
-  startCasChunkGc();
-});
-regionLeader.runAsLeader(() => {
-  startSeedBaker();
-  startReconciler();
-  startHostReachabilityProbe();
-});
+if (localRuntimeSafety.backgroundWorkersEnabled) {
+  globalLeader.runAsLeader(() => {
+    startBillingSampler();
+    startStatusSampler();
+    startWebhookRetryLoop();
+    startCasChunkGc();
+  });
+  regionLeader.runAsLeader(() => {
+    startSeedBaker();
+    startReconciler();
+    startHostReachabilityProbe();
+  });
+}
 // NOT a leader singleton, deliberately. The spend-limit gate is read from an
 // in-process cache, so every process that serves requests has to maintain its
 // own copy or it fails open on limits the leader is enforcing. This pass writes
@@ -1829,6 +1841,7 @@ startSpendLimitRefresher(() => globalLeader.isLeader(), dbControl);
 
 const server = Bun.serve({
   port,
+  hostname: localRuntimeSafety.bindHostname,
   // SO_REUSEPORT: lets a new CP instance bind this same port alongside the old
   // one during a blue-green deploy, so the port is never left unserved (proven:
   // zero refused requests across the handoff). Harmless with a single instance.
