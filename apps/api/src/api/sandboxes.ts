@@ -37,6 +37,7 @@ import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpe
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter } from '../regions';
 import { scopedSandboxIds } from '../sandboxScope';
+import { sweepFailedSandboxes } from '../sweepFailed';
 
 // The re-place lifecycle paths (start / clone / fork) all use the same atomic
 // fail-closed reserveCapacity() that cold-boot uses — 503 rather than physically
@@ -4478,24 +4479,31 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ id, state: 'stopping' });
   })
 
-  // Sweep all failed-start rows in the caller's org. They never had IPs
-  // allocated and can't be revived, so we skip the host-agent delete cmd
-  // and mark them deleted directly. Surfaced as a "Clear failed" button
-  // in the dashboard so users can clean stuck pool overflow without
-  // clicking through 50 individual delete confirmations.
+  // Sweep failed-start rows in ONE org. Surfaced as a "Clear failed" button in
+  // the dashboard so users can clean stuck pool overflow without clicking
+  // through 50 individual delete confirmations.
+  //
+  // Scoped to auth.orgId for EVERY caller including admins. An admin who really
+  // wants the whole fleet passes all_orgs=true and says so in the audit record;
+  // before that, admin-ness silently turned this into a cross-tenant delete and
+  // one click destroyed 10 sandboxes across 4 orgs. Restorable rows are kept
+  // regardless of scope — see sweepFailedSandboxes().
   .post('/sweep-failed', async (c) => {
     const auth = c.get('auth');
-    const where = auth.role === 'admin'
-      ? sqlExpr`state = 'failed-start' AND deleted_at IS NULL`
-      : sqlExpr`state = 'failed-start' AND deleted_at IS NULL AND org_id = ${auth.orgId}`;
-    const r = await db.execute(sqlExpr`
-      UPDATE sandboxes SET deleted_at = NOW(), state = 'deleted'
-       WHERE ${where}
-      RETURNING id
-    `) as any;
-    const ids = (Array.isArray(r) ? r : r.rows ?? []).map((x: any) => x.id);
-    await audit(auth, 'sandbox.sweep_failed', `count=${ids.length}`, c);
-    return c.json({ ok: true, swept: ids.length, ids });
+    const q = c.req.query('all_orgs');
+    const wantsAllOrgs = q === '1' || q === 'true';
+    if (wantsAllOrgs && auth.role !== 'admin') {
+      return err(c, 403, 'forbidden', 'all_orgs sweep requires an admin credential');
+    }
+    const { swept, kept } = await sweepFailedSandboxes({
+      orgId: auth.orgId ?? null,
+      allOrgs: wantsAllOrgs,
+    });
+    // Record the SCOPE, not just the count: "count=10" gave no way to tell a
+    // one-org cleanup from a fleet-wide one when reading the trail afterwards.
+    await audit(auth, 'sandbox.sweep_failed',
+      `count=${swept.length} scope=${wantsAllOrgs ? 'all_orgs' : auth.orgId ?? 'none'} kept=${kept.length}`, c);
+    return c.json({ ok: true, swept: swept.length, ids: swept, kept });
   })
 
   // GET/PUT /:id/secrets and DELETE /:id/secrets/:alias. Defined in
