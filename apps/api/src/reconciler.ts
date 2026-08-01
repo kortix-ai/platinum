@@ -62,6 +62,62 @@ const ORPHAN_CMD_AGE_MS = 10 * 60 * 1000;
 // and reconcileWedgedTemplateBuilds (§1.55, the template.build_* analogue) —
 // one named constant, one grace period, no drift between the two.
 const HOST_LOST_GRACE_MS = 10 * 60 * 1000;
+// How long after creation a running sandbox waits for its FIRST off-host backup.
+//
+// THE INCIDENT (node-2, hard reset): 10 running sandboxes died with the host and
+// only 4 were restorable. The rest had never been backed up — not because backup
+// was off, but because the due-predicate was
+//
+//     COALESCE(last_backup_at, created_at) < NOW() - backup_interval_min
+//
+// which makes a brand-new sandbox wait a FULL interval (default 60 min) for its
+// first copy. For that hour the host's local disk is the only copy in existence,
+// so any host loss is unrecoverable data loss, and the sandboxes MOST likely to
+// be lost are the newest ones. The steady-state interval is a tuning knob; the
+// first copy is a durability floor, so it is deliberately not the same number.
+export const FIRST_BACKUP_AFTER_MIN = 3;
+
+/**
+ * Claim the sandboxes due for a backup this cycle, flipping them to
+ * backup_state='pending' so the next cycle can't claim them twice.
+ *
+ * Two rules beyond "is it due":
+ *   • at most ONE per host — backups are tar+S3 and starting 25 at once
+ *     saturates the NIC (see the 2026-07-21 archive storm). DISTINCT ON (host_id)
+ *     plus the pending/in_progress exclusion caps it at one IN FLIGHT per host.
+ *   • never-backed-up sandboxes are claimed FIRST. The old ordering sorted on
+ *     COALESCE(last_backup_at, created_at), which ranks a sandbox that has NO
+ *     copy anywhere (recent created_at) BELOW one that already has an hour-old
+ *     copy — exactly backwards, since only the former is destroyed by host loss.
+ *
+ * Exported so the integration test drives the real query rather than a copy of
+ * it that can silently drift back to the broken predicate.
+ */
+export async function claimDueBackups(): Promise<{ id: string; host_id: string }[]> {
+  const rows = await db.execute(sql`
+    WITH due AS (
+      SELECT DISTINCT ON (host_id) id, host_id
+        FROM ${sandboxes}
+       WHERE state = 'running'
+         AND backup_interval_min > 0
+         AND COALESCE(backup_state, 'none') NOT IN ('pending','in_progress')
+         AND host_id IS NOT NULL
+         AND deleted_at IS NULL
+         AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
+         AND EXISTS (SELECT 1 FROM ${hosts} rh WHERE rh.id = host_id AND ${regionScope(sql`rh.region`)})
+         AND (CASE WHEN last_backup_at IS NULL
+                   THEN created_at     < NOW() - make_interval(mins => ${FIRST_BACKUP_AFTER_MIN})
+                   ELSE last_backup_at < NOW() - (backup_interval_min || ' minutes')::INTERVAL
+              END)
+       ORDER BY host_id, (last_backup_at IS NOT NULL), COALESCE(last_backup_at, created_at) ASC
+    )
+    UPDATE ${sandboxes} SET backup_state = 'pending'
+     WHERE id IN (SELECT id FROM due)
+    RETURNING id, host_id
+  `);
+  return rows as any[];
+}
+
 const CREATE_OPS_SQL = sql`('sandbox.create','sandbox.restore_clone','sandbox.restore_from_backup','sandbox.fork')`;
 const TERMINAL_STATUS_SQL = sql`('done','failed','timeout','cancelled')`;
 // 'sandbox.clone' covers /clone and /fork: both insert a NEW sandbox row in
@@ -1468,35 +1524,8 @@ async function cycle(): Promise<void> {
     }
   }
 
-  // 3.6) Continuous backup of running sandboxes.
-  //
-  // Scan running sandboxes whose backup_interval_min > 0 and whose
-  // last_backup_at is older than the interval. Mark backup_state=pending
-  // and queue sandbox.backup. The orthogonal backup_state column means
-  // we don't disturb the lifecycle (sandbox stays 'running'); the cron
-  // doesn't pick the same row twice while a backup is in flight.
-  //
-  // Per-host cap: at most ONE backup in flight per host per cycle —
-  // backups are heavy (tar+S3 upload) and starting 25 of them at once
-  // would saturate the NIC. distinctOn(host_id) handles this.
-  const backupRows = await db.execute(sql`
-    WITH due AS (
-      SELECT DISTINCT ON (host_id) id, host_id
-        FROM ${sandboxes}
-       WHERE state = 'running'
-         AND backup_interval_min > 0
-         AND COALESCE(backup_state, 'none') NOT IN ('pending','in_progress')
-         AND host_id IS NOT NULL
-         AND deleted_at IS NULL
-         AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
-         AND EXISTS (SELECT 1 FROM ${hosts} rh WHERE rh.id = host_id AND ${regionScope(sql`rh.region`)})
-         AND COALESCE(last_backup_at, created_at) < NOW() - (backup_interval_min || ' minutes')::INTERVAL
-       ORDER BY host_id, COALESCE(last_backup_at, created_at) ASC
-    )
-    UPDATE ${sandboxes} SET backup_state = 'pending'
-     WHERE id IN (SELECT id FROM due)
-    RETURNING id, host_id
-  `);
+  // 3.6) Continuous backup of running sandboxes. See claimDueBackups().
+  const backupRows = await claimDueBackups();
   for (const row of (backupRows as any[])) {
     await enqueueHostCommand({
       hostId: row.host_id, sandboxId: row.id, op: 'sandbox.backup',
