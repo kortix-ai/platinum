@@ -267,6 +267,13 @@
       "when": 1785442139325,
       "tag": "0037_amusing_lake",
       "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "7",
+      "when": 1785620992135,
+      "tag": "0038_natural_sleeper",
+      "breakpoints": true
     }
   ]
 }
