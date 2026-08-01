@@ -699,6 +699,27 @@ export function forwardOverTcp(opts: {
     // failures here protects us regardless of whether Bun.connect returns
     // a sync Socket or an async Promise in any given build.
     let sock: any;
+    // Bun's socket.write() is a PARTIAL write: it returns how many bytes the
+    // kernel accepted and does NOT buffer the remainder. A bare write of a
+    // body bigger than the socket send buffer (~128KiB) silently drops the
+    // tail — the upstream sees Content-Length: N with M < N body bytes, waits
+    // forever for the rest, and the request dies as
+    // upstream-closed-before-headers. That was the fleet-wide ceiling on
+    // sandbox uploads. Queue what the kernel didn't take and keep writing
+    // from the drain() callback. (Same fix in apps/edge rawForward.ts —
+    // the two forwarders mirror each other; change both together.)
+    const sendQueue: Uint8Array[] = [];
+    const sendMore = (s: any) => {
+      if (dead) { sendQueue.length = 0; return; }
+      while (sendQueue.length) {
+        const head = sendQueue[0]!;
+        let n: number;
+        try { n = s.write(head); } catch { sendQueue.length = 0; return; }
+        if (n >= head.byteLength) { sendQueue.shift(); continue; }
+        if (n > 0) sendQueue[0] = head.subarray(n);
+        return; // kernel buffer full — drain() re-enters
+      }
+    };
     const connectPromise = Promise.resolve(bunConnect({
       hostname,
       port,
@@ -708,8 +729,12 @@ export function forwardOverTcp(opts: {
           // Aborted while the SYN was still outstanding: Bun.connect can't be
           // cancelled, so the socket arrives after we are already dead.
           if (dead) { try { s.end(); } catch {} return; }
-          s.write(reqBytes);
-          if (reqBodyBytes) s.write(reqBodyBytes);
+          sendQueue.push(reqBytes);
+          if (reqBodyBytes) sendQueue.push(reqBodyBytes);
+          sendMore(s);
+        },
+        drain(s) {
+          sendMore(s);
         },
         data(_s, chunk) {
           // Post-teardown packet. Enqueuing into a dead controller would throw
