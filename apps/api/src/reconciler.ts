@@ -464,6 +464,12 @@ async function cycle(): Promise<void> {
     }
   }
 
+  // 1.52) The other half of §1.5: a host that hard-resets and comes BACK never
+  // becomes 'lost', so its sandboxes are phantom-reaped rather than failed over.
+  // See restorePhantomReaped().
+  try { await restorePhantomReaped(); }
+  catch (e: any) { console.warn(`[reconciler] phantom-restore err: ${e.message}`); }
+
   // 1.55) TEMPLATE-BUILD host-loss reaper — the §1.5 pattern above, but for
   // host_commands rather than sandboxes. See reconcileWedgedTemplateBuilds()
   // (bottom of file) for the full writeup of the bug and the fix.
@@ -2093,6 +2099,124 @@ async function reconcileProvisioningRows(): Promise<void> {
 //   for > 3 min) gate that backstop so we never race an in-flight stateUpdate
 //   or a transient CP↔host blip.
 // Exported for the live restore-reaper repro harness (verify/restore-reaper-repro.ts).
+/** How long after the reap a phantom stays eligible for automatic restore. */
+const PHANTOM_RESTORE_WINDOW_MS = 60 * 60_000;
+
+/**
+ * Restore phantom-reaped sandboxes that have a usable backup.
+ *
+ * THE GAP (node-2, 2026-08-01). §1.5 above already restores a sandbox from S3
+ * when its host is lost — but it is gated on `h.state = 'lost'` AND no heartbeat
+ * for HOST_LOST_GRACE_MS. A host that HARD-RESETS and comes back healthy never
+ * satisfies that: it re-heartbeats within seconds, reports an ownedSandboxes list
+ * that no longer contains its VMs, and the phantom reaper (hosts.ts) flips those
+ * rows to 'failed-start'. The host is fine, so §1.5 never looks at them.
+ *
+ * The rows then sit in 'failed-start' indefinitely — with complete, minutes-old
+ * backups sitting in S3 — until a human notices. On 2026-08-01 what noticed them
+ * first was an admin clicking "Clear failed", which tombstoned 10 sandboxes
+ * across 4 orgs; four were restorable and one had been running for a week.
+ *
+ * So the recovery no longer waits for a human. A reaped sandbox whose backup is
+ * fresh enough to restore gets restored, on the same staleness rule §1.5 uses:
+ * an old backup is silently-wrong data, and quietly reviving one is worse than
+ * leaving the row for an operator (the sweep now keeps it either way).
+ *
+ * Restore is attempted ONCE per reap — `metadata.autoRestoredAt` fences it — so
+ * a sandbox whose restore keeps failing can't spin the fleet. A later reap
+ * re-arms it, because the fence is compared against the CURRENT stopped_at.
+ */
+export async function restorePhantomReaped(): Promise<void> {
+  const BACKUP_STALE_MULTIPLIER = parseFloat(process.env.PT_BACKUP_STALE_MULTIPLIER ?? '1.5');
+  const rows = await db.execute(sql`
+    SELECT s.id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region,
+           s.backup_s3_key, s.last_backup_at, s.backup_interval_min, s.stopped_at
+      FROM ${sandboxes} s
+     WHERE s.state = 'failed-start'
+       AND s.deleted_at IS NULL
+       AND s.backup_state = 'completed'
+       AND s.backup_s3_key IS NOT NULL
+       AND s.last_backup_at IS NOT NULL
+       -- The reaper's own marker. Scoped to it on purpose: a boot that FAILED is
+       -- not a healthy box that lost its host, and restoring one would loop.
+       AND s.error_message LIKE 'reaped: VM not in host ownedSandboxes%'
+       AND s.stopped_at > NOW() - (${PHANTOM_RESTORE_WINDOW_MS / 1000} || ' seconds')::INTERVAL
+       -- One attempt per reap: re-armed when a later reap moves stopped_at.
+       AND (s.metadata->>'autoRestoredAt' IS NULL
+            OR (s.metadata->>'autoRestoredAt')::timestamptz < s.stopped_at)
+       AND EXISTS (SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)})
+     LIMIT 20
+  `);
+
+  for (const row of (rows as any[])) {
+    const sbxId = row.id as string;
+    // Same staleness rule as §1.5. interval = 0 (one-shot backup) has no
+    // staleness concept — that backup was taken deliberately, so honour it.
+    if (row.backup_interval_min > 0) {
+      const ageMs = Date.now() - new Date(row.last_backup_at).getTime();
+      if (ageMs > row.backup_interval_min * 60_000 * BACKUP_STALE_MULTIPLIER) {
+        console.log(`[reconciler] phantom-restore ${sbxId}: backup ${Math.floor(ageMs / 60_000)} min stale — leaving for an operator`);
+        continue;
+      }
+    }
+    const { schedule } = await import('./scheduler');
+    const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
+    const sched = await schedule({
+      cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      region: normalizeToPublicRegion(row.region) ?? undefined,
+      minSecretPolicyV,
+    });
+    if (!sched) {
+      console.warn(`[reconciler] phantom-restore ${sbxId}: no capacity — will retry`);
+      continue;
+    }
+    const { templates: tpl } = await import('./db/schema');
+    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
+    if (!tplRow) {
+      console.warn(`[reconciler] phantom-restore ${sbxId}: template ${row.template_id} missing — skipping`);
+      continue;
+    }
+    // Stamp the fence and claim the row in ONE statement, re-checking the state
+    // we selected on. Two CPs (or a cycle overlapping itself) would otherwise
+    // both schedule the same sandbox and race two restores onto two hosts.
+    const claimed = await db.execute(sql`
+      UPDATE ${sandboxes}
+         SET state = 'restoring',
+             prev_host_id = host_id,
+             host_id = ${sched.hostId},
+             vsock_cid = ${sched.vsockCid},
+             internal_ip = NULL,
+             error_message = NULL,
+             metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('autoRestoredAt', NOW())
+       WHERE id = ${sbxId}
+         AND state = 'failed-start'
+         AND deleted_at IS NULL
+      RETURNING id
+    `);
+    if (!(claimed as any[]).length) continue;   // someone else got it
+
+    await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+    await enqueueHostCommand({
+      hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
+      payload: {
+        sandboxId: sbxId, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
+        cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
+        kernelPath: (tplRow as any).kernelPath,
+      },
+    });
+    const { recordHostEvent } = await import('./hostEvents');
+    recordHostEvent({
+      hostId: sched.hostId,
+      sandboxId: sbxId,
+      kind: 'restore_retry',
+      severity: 'warn',
+      message: `phantom-reaped sandbox auto-restored from backup (${row.host_id} → ${sched.hostId})`,
+      context: { prevHostId: row.host_id, lastBackupAt: row.last_backup_at },
+    });
+    console.log(`[reconciler] phantom-restore ${sbxId}: ${row.host_id} → ${sched.hostId} via S3 backup`);
+  }
+}
+
 // Auto-archive sweep: stopped for auto_archive_days → queue sandbox.archive.
 // Extracted from cycle() for the same reason enforceIdleStop() was — the fence
 // that matters here is a SQL predicate (the per-host cap), and a source-only

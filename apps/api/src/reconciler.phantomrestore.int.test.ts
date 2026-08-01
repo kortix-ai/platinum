@@ -1,0 +1,186 @@
+// A sandbox whose host REBOOTED must come back on its own.
+//
+// THE GAP (node-2, 2026-08-01 14:32). §1.5's host-loss failover restores a
+// sandbox from S3 when its host is lost — gated on `hosts.state = 'lost'` plus
+// HOST_LOST_GRACE_MS with no heartbeat. A host that hard-resets does not qualify:
+// it re-heartbeats within seconds, reports an ownedSandboxes list that no longer
+// contains its VMs, and the phantom reaper flips those rows to 'failed-start'.
+// The host is healthy, so §1.5 never considers them.
+//
+// The rows then sit in 'failed-start' with complete, minutes-old backups in S3
+// until a human notices. What noticed them on 2026-08-01 was an admin clicking
+// "Clear failed" three minutes later, which tombstoned 10 sandboxes across 4
+// orgs — four of them restorable, one running for a week.
+//
+// So the SELECT below is the fix, and this pins its exact eligibility rules:
+// what qualifies, what must never be auto-revived, and that it cannot loop.
+//
+// Real Postgres, owned fixtures, drives reconciler's REAL query.
+
+import { expect, beforeAll, afterAll, describe } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type postgres from 'postgres';
+import { dbTest, intPg, DB_READY } from './test/integration';
+import { makeOrg, makeHost, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
+
+let pg: ReturnType<typeof postgres> | null = null;
+let orgId = '';
+let tplId = '';
+let hostId = '';
+const sbxIds: string[] = [];
+
+const REAPED = 'reaped: VM not in host ownedSandboxes for >60s (host=h1)';
+
+/**
+ * A sandbox as the phantom reaper leaves one, with knobs for every rule.
+ *   backup      'completed' | 'pending' | null
+ *   backupMin   minutes since the backup completed
+ *   stoppedMin  minutes since the reap
+ *   err         the error_message the reaper wrote
+ *   restoredAgo minutes since a previous auto-restore attempt (the fence)
+ */
+async function reaped(o: {
+  backup?: 'completed' | 'pending' | null; backupMin?: number; stoppedMin?: number;
+  err?: string; state?: string; intervalMin?: number; restoredAgo?: number | null;
+} = {}): Promise<string> {
+  const id = await makeSandbox(pg!, { orgId, templateId: tplId, hostId }, { state: o.state ?? 'failed-start' });
+  sbxIds.push(id);
+  const bk = o.backup === undefined ? 'completed' : o.backup;
+  await pg!`
+    UPDATE sandboxes
+       SET error_message = ${o.err ?? REAPED},
+           backup_state  = ${bk},
+           backup_s3_key = ${bk ? `prod/backups/${id}.tar.zst` : null},
+           last_backup_at = ${bk === 'completed' ? pg!`now() - make_interval(mins => ${o.backupMin ?? 20})` : null},
+           backup_interval_min = ${o.intervalMin ?? 60},
+           stopped_at = now() - make_interval(mins => ${o.stoppedMin ?? 5}),
+           metadata = ${o.restoredAgo == null ? null
+                         : pg!`jsonb_build_object('autoRestoredAt', (now() - make_interval(mins => ${o.restoredAgo}))::text)`}
+     WHERE id = ${id}`;
+  return id;
+}
+
+/**
+ * The reconciler's REAL eligibility query, read from source so the test cannot
+ * drift from the shipped predicate: everything between the SELECT and LIMIT of
+ * restorePhantomReaped(), with the region guard dropped (the fixture host is in
+ * the test DC and regionScope is a no-op single-region).
+ */
+function eligibilitySql(): string {
+  const src = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8');
+  const fn = src.slice(src.indexOf('export async function restorePhantomReaped'));
+  const q = fn.slice(fn.indexOf('SELECT s.id'), fn.indexOf('LIMIT 20'));
+  return q
+    .replace(/\$\{sandboxes\}/g, 'sandboxes')
+    .replace(/AND EXISTS \(SELECT 1 FROM \$\{hosts\}[\s\S]*?\)\n/, '')
+    .replace(/\$\{PHANTOM_RESTORE_WINDOW_MS \/ 1000\}/, '3600');
+}
+
+const eligible = async (): Promise<string[]> =>
+  (await pg!.unsafe(eligibilitySql())).map((r: any) => r.id);
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  pg = intPg();
+  await pg`UPDATE sandboxes SET state = 'stopped' WHERE state = 'failed-start' AND deleted_at IS NULL`;
+  orgId = await makeOrg(pg);
+  tplId = await makeTemplate(pg);
+  hostId = await makeHost(pg, { state: 'ready' });
+});
+afterAll(async () => {
+  if (!pg) return;
+  for (const id of sbxIds) {
+    await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`;
+    await pg`DELETE FROM sandboxes WHERE id = ${id}`;
+  }
+  if (tplId) await pg`DELETE FROM templates WHERE id = ${tplId}`;
+  if (hostId) await pg`DELETE FROM hosts WHERE id = ${hostId}`;
+  if (orgId) await cleanupOrg(pg, orgId);
+  await pg.end();
+});
+
+describe('what gets auto-restored', () => {
+  dbTest('THE NODE-2 CASE: reaped 5 min ago, 20-min-old backup ⇒ eligible', async () => {
+    // This is the exact row that sat in failed-start until it was swept.
+    const id = await reaped({ stoppedMin: 5, backupMin: 20 });
+    expect(await eligible()).toContain(id);
+  });
+
+  dbTest('a one-shot backup (interval 0) is eligible at any age', async () => {
+    // interval=0 means the user took ONE backup deliberately; it has no
+    // staleness concept, so age must not exclude it here. (The age gate for
+    // periodic backups is applied in JS, not in this predicate.)
+    const id = await reaped({ intervalMin: 0, backupMin: 5000 });
+    expect(await eligible()).toContain(id);
+  });
+});
+
+describe('what must never be auto-restored', () => {
+  dbTest('no backup at all — nothing to restore from', async () => {
+    const id = await reaped({ backup: null });
+    expect(await eligible()).not.toContain(id);
+  });
+
+  dbTest('a half-written backup is not restorable', async () => {
+    const id = await reaped({ backup: 'pending' });
+    expect(await eligible()).not.toContain(id);
+  });
+
+  dbTest('a FAILED BOOT is not a phantom — restoring it would loop', async () => {
+    // The decisive scope rule. A sandbox that failed to boot is failed-start too,
+    // and auto-restoring it would re-fail forever. Only the reaper's own marker
+    // qualifies.
+    for (const err of [
+      'runtime_not_ready_timeout',
+      'ch api.sock never reached pingable state',
+      'reconcile: stuck starting, guest dead',
+    ]) {
+      const id = await reaped({ err });
+      expect(await eligible(), err).not.toContain(id);
+    }
+  });
+
+  dbTest('a reap older than the window is left for an operator', async () => {
+    // Reviving a box someone stopped caring about hours ago is its own surprise.
+    const id = await reaped({ stoppedMin: 90 });
+    expect(await eligible()).not.toContain(id);
+  });
+
+  dbTest('a deleted row is never revived', async () => {
+    const id = await reaped();
+    await pg!`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE id = ${id}`;
+    expect(await eligible()).not.toContain(id);
+  });
+
+  dbTest('a running sandbox is untouched', async () => {
+    const id = await reaped({ state: 'running' });
+    expect(await eligible()).not.toContain(id);
+  });
+});
+
+describe('the fence: one attempt per reap, so it cannot spin the fleet', () => {
+  dbTest('already auto-restored AFTER this reap ⇒ not eligible again', async () => {
+    const id = await reaped({ stoppedMin: 10, restoredAgo: 5 });   // restored after the reap
+    expect(await eligible()).not.toContain(id);
+  });
+
+  dbTest('a LATER reap re-arms it', async () => {
+    // Restored at T-10, reaped again at T-5: the box lost its host a second
+    // time and deserves a second restore. Comparing the fence against the
+    // CURRENT stopped_at is what makes that work.
+    const id = await reaped({ stoppedMin: 5, restoredAgo: 10 });
+    expect(await eligible()).toContain(id);
+  });
+});
+
+// Structural: the wiring is what makes any of this run.
+dbTest('restorePhantomReaped is called from the reconciler cycle', () => {
+  const src = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8');
+  const cycleBody = src.slice(src.indexOf('async function cycle()'), src.indexOf('// 3.6) Continuous backup'));
+  expect(cycleBody).toContain('await restorePhantomReaped()');
+  // The claim must re-check the state it selected on, or two CPs restore the
+  // same sandbox onto two hosts.
+  const fn = src.slice(src.indexOf('export async function restorePhantomReaped'));
+  expect(fn.slice(0, fn.indexOf('\n}\n'))).toContain("AND state = 'failed-start'");
+});
