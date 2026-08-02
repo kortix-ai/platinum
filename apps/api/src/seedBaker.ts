@@ -15,6 +15,7 @@ import { cfgNumber, K } from "./config";
 
 import { resolveRegionToDatacenters } from "./regions";
 import { enqueueHostCommand } from "./hostCommandPolicy";
+import { regionScope } from "./regionSql";
 import { wakeHost } from "./commandWake";
 
 export const BUILDER_ORG_ID = "org_pool_warm_internal"; // value kept for existing DB rows
@@ -170,7 +171,8 @@ async function reapAbandonedDynamicGens(): Promise<void> {
     if (!victims.length) continue;
     if (!readyHosts) readyHosts = (await db.execute(sql`
       SELECT id FROM ${hosts}
-       WHERE state = 'ready' AND COALESCE(metadata->>'cordoned', '') <> 'true'`)) as any[];
+       WHERE state = 'ready' AND COALESCE(metadata->>'cordoned', '') <> 'true'
+       AND ${regionScope(sql`region`)}`)) as any[];
     for (const v of victims) {
       const snapName = `warm-${v.name}`;            // captured BEFORE mangle
       await db.execute(sql`UPDATE ${templates} SET state = 'deprecated', name = name || '__reaped' WHERE id = ${v.id}`);
@@ -242,7 +244,8 @@ export async function invalidateStatefulSnapshot(tplId: string): Promise<void> {
   const snapshotName = `stateful-${tplId}`;
   const readyHosts = await db.execute(sql`
     SELECT id FROM ${hosts}
-     WHERE state = 'ready' AND COALESCE(metadata->>'cordoned', '') <> 'true'`);
+     WHERE state = 'ready' AND COALESCE(metadata->>'cordoned', '') <> 'true'
+       AND ${regionScope(sql`region`)}`);
   for (const h of readyHosts as any[]) {
     snapshotsBuiltPerHost.delete(`${h.id}|${snapshotName}`);
     lastBuildFailure.delete(`${h.id}|${snapshotName}`);
@@ -696,6 +699,7 @@ async function maintainOnce(): Promise<void> {
       FROM ${hosts}
      WHERE state = 'ready'
        AND COALESCE(metadata->>'cordoned', '') <> 'true'
+       AND ${regionScope(sql`region`)}
        AND extract(epoch from now() - last_heartbeat) < 60
   `);
   const hostIds: string[] = (readyHosts as any[]).map(r => r.id);

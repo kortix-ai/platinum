@@ -128,3 +128,43 @@ dbTest('every host selection in seedBaker excludes cordoned hosts', async () => 
   }
   expect(missing).toEqual([]);
 });
+
+// REGION SCOPING — the other half of "don't send work to a host you don't own".
+//
+// seedBaker runs under regionLeader, i.e. ONE INSTANCE PER REGION. Its host queries were
+// region-blind, so a US control plane would have selected EU hosts and baked stateful
+// seeds onto them across the Atlantic — duplicating the EU baker's work and dialling
+// hosts it has no business touching. Same shape as the cordon bug above: a bare
+// `state = 'ready'` host query that looks right and is wrong.
+//
+// Byte-identical no-op in a single-region deploy: PT_REGION unset -> myDatacenters() is
+// null -> regionScope() renders `true`.
+dbTest('every host selection in seedBaker is REGION-scoped too', () => {
+  const src = readFileSync(join(import.meta.dir, 'seedBaker.ts'), 'utf8');
+  const missing: string[] = [];
+  for (let i = 0; ; ) {
+    const j = src.indexOf("state = 'ready'", i);
+    if (j < 0) break;
+    const before = src.slice(Math.max(0, j - 300), j);
+    // HOST queries only — `templates.state = 'ready'` is the same string and has nothing
+    // to do with regions.
+    if (/FROM\s+\$\{hosts\}|FROM\s+hosts\b/.test(before)) {
+      const window = src.slice(Math.max(0, j - 300), j + 400);
+      if (!window.includes('regionScope')) {
+        missing.push(`offset ${j}: …${src.slice(j - 60, j + 80).replace(/\s+/g, ' ')}…`);
+      }
+    }
+    i = j + 1;
+  }
+  expect(missing).toEqual([]);
+});
+
+dbTest('regionScope is a no-op when PT_REGION is unset — single-region is unchanged', async () => {
+  // The safety property that lets this ship dark: with no PT_REGION the predicate must
+  // render `true`, so today's fleet behaves exactly as before.
+  const { regionScope } = await import('./regionSql');
+  const { sql } = await import('drizzle-orm');
+  const frag: any = regionScope(sql`region`);
+  const rendered = JSON.stringify(frag);
+  expect(rendered).toContain('true');
+});
