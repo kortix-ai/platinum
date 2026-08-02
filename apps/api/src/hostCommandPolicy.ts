@@ -245,6 +245,7 @@ import { ulid } from 'ulid';
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { hostCommands } from './db/schema';
+import { wakeHost } from './commandWake';
 import { egressPayload } from './api/network';
 import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
 
@@ -337,5 +338,14 @@ export async function enqueueHostCommand(args: EnqueueArgs, tx?: any): Promise<s
     visibilityTimeoutS: args.visibilityTimeoutS ?? policy.visibilityTimeoutS,
     maxAttempts:        args.maxAttempts        ?? policy.maxAttempts,
   });
+  // Wake any host long-polling for work. Fire-and-forget by construction (see
+  // commandWake.ts): the command is already durable, and a missed wakeup costs one
+  // wait window, never a lost command.
+  //
+  // NOTE: when dbOrTx is a transaction this fires BEFORE commit, so a woken host can
+  // race ahead and see nothing. That is harmless — the claim query finds no row, the
+  // host re-enters the wait, and the post-commit state is picked up by the next wakeup
+  // or the wait timeout. Waking early is strictly better than not waking at all.
+  wakeHost(args.hostId);
   return id;
 }

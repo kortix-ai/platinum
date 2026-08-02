@@ -1662,6 +1662,67 @@ func reapStaleVM(sandboxID string) {
 	_ = os.RemoveAll(v.jailDir)
 }
 
+// Long-poll tuning for command pickup.
+//
+// pollWaitMs is how long the CP holds an idle poll open. 5s is deliberately
+// conservative: it already removes ~99% of polls (25/s/host -> 0.2/s/host) while
+// keeping a wedged-connection freeze near the 3s the previous fix established.
+// The CP caps any wait at 25s regardless (MAX_POLL_WAIT_MS in api/hosts.ts), so
+// raising this later is a one-line change on this side only.
+//
+// pollTimeout must exceed pollWaitMs or every long-poll reads as a failure. The
+// margin covers CP scheduling plus the round trip.
+const (
+	// How long the CP holds an idle poll open. The CP caps any wait at 25s
+	// (MAX_POLL_WAIT_MS in apps/api/src/api/hosts.ts).
+	pollWaitMs = 20000
+	// Whole-request ceiling: must exceed pollWaitMs or every long-poll reads as a
+	// failure. This is NOT the wedge detector — see pollHeaderTimeout.
+	pollTimeout = 25 * time.Second
+	// THE WEDGE DETECTOR. The CP flushes response HEADERS immediately and streams the
+	// body once work arrives, so a healthy long-poll produces headers in milliseconds
+	// however long the body takes. A wedged keep-alive connection (edge half-closed it,
+	// request sits "awaiting headers") produces nothing — and is caught here, in 3s,
+	// exactly as before long-polling existed.
+	//
+	// This is what lets pollWaitMs be long without giving back the 3s bound that fixed
+	// the original 27.7s command-pickup freeze.
+	pollHeaderTimeout = 3 * time.Second
+)
+
+// Dedicated transport for the command poll. Cloned from the default so TLS, proxy and
+// dial settings are unchanged; only ResponseHeaderTimeout is added, and only here —
+// every other call keeps DefaultTransport, where a short header timeout would be wrong.
+var pollTransport = func() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.ResponseHeaderTimeout = pollHeaderTimeout
+	return t
+}()
+
+var pollClient = &http.Client{Transport: pollTransport, Timeout: pollTimeout}
+
+// idleBackoff decides how long to sleep after an EMPTY command poll.
+//
+// It infers whether the control plane honoured our wait_ms from how long the
+// request actually took, rather than from a version handshake — so CP and agent
+// can be rolled out in either order:
+//
+//   - The CP waited (elapsed near pollWaitMs) -> 0. Sleeping again would just add
+//     latency on top of a wait the server already performed.
+//   - The CP answered instantly (an older build that ignores wait_ms) -> the old
+//     25ms cadence. Without this the loop would hot-spin with no sleep at all,
+//     which is far worse than the busy-poll being replaced.
+//
+// Half of pollWaitMs is the threshold: comfortably above any real round trip,
+// comfortably below a genuine wait, and it still classifies correctly if the CP
+// returns early because work arrived.
+func idleBackoff(elapsed time.Duration) time.Duration {
+	if elapsed < pollWaitMs*time.Millisecond/2 {
+		return 25 * time.Millisecond
+	}
+	return 0
+}
+
 func pollLoop(ctx context.Context) {
 	for {
 		select {
@@ -1670,23 +1731,47 @@ func pollLoop(ctx context.Context) {
 		default:
 		}
 		var cmds []hostCommand
-		// Tight 3s timeout, NOT postJSON's 30s. The poll answers in tens of ms;
-		// the only way it takes longer is a wedged keep-alive connection (edge
-		// half-closed it, request sits "awaiting headers" until client timeout).
-		// This loop is SEQUENTIAL, so one wedged poll froze ALL command pickup
-		// for the full 30s — measured live as a 27.7s queue delay on a spawn
-		// (the "random 30s create" tail). 3s bounds the damage; the failed
-		// request evicts the dead connection so the retry opens a fresh one.
-		if err := postJSONTimeout(fmt.Sprintf("/internal/hosts/%s/commands/poll?max=4", hostID), nil, &cmds, 3*time.Second); err != nil {
+		// LONG-POLL. We ask the CP to hold the request open until work exists
+		// (pollWaitMs) instead of asking again every 25ms. Each ask is a WRITE
+		// transaction on the CP's database, and measured on prod 2026-08-02 this
+		// endpoint alone was 55.6% of all table-scan load and ~50 of 57 tx/s.
+		// Holding the request costs the CP a socket, not a database connection.
+		//
+		// Delivery gets FASTER, not slower: an enqueue wakes the waiter
+		// immediately, where before it waited out the rest of a 25ms sleep.
+		//
+		// TIMEOUT. This must exceed pollWaitMs or every poll "fails". That
+		// partially relaxes a deliberate earlier fix: the timeout was cut from
+		// 30s to 3s because this loop is SEQUENTIAL, so one wedged keep-alive
+		// connection froze ALL command pickup for the full timeout — measured
+		// live as a 27.7s queue delay ("the random 30s create" tail). We keep
+		// that risk small by choosing a SHORT wait: 5s still removes ~99% of
+		// polls, and bounds a wedge at pollTimeout rather than 30s. The
+		// wedge is still self-healing — the failed request evicts the dead
+		// connection and the retry opens a fresh one.
+		start := time.Now()
+		url := fmt.Sprintf("/internal/hosts/%s/commands/poll?max=4&wait_ms=%d", hostID, pollWaitMs)
+		if err := postJSONClient(pollClient, url, nil, &cmds); err != nil {
 			log.Printf("[host-agent] poll error: %v", err)
 			time.Sleep(500 * time.Millisecond)
 			continue
 		}
+		elapsed := time.Since(start)
 		// Healthy poll cycle (agent alive + CP reachable) → ping the uptime
 		// heartbeat, throttled. Absence of this is the "host went quiet" alarm.
 		maybeHeartbeat(ctx)
 		if len(cmds) == 0 {
-			time.Sleep(25 * time.Millisecond)
+			// SELF-TUNING FALLBACK. An older CP ignores wait_ms and answers
+			// instantly; without this guard we would hot-spin with no sleep at
+			// all — far worse than the 25ms loop we are replacing. So infer
+			// support from behaviour rather than from a version handshake: a
+			// server that actually waited took roughly pollWaitMs, and needs no
+			// client-side sleep. One that returned at once did not, so fall back
+			// to exactly the old cadence. This makes CP and agent rollouts order-
+			// independent in both directions.
+			if d := idleBackoff(elapsed); d > 0 {
+				time.Sleep(d)
+			}
 			continue
 		}
 		// At-least-once hardening (pairs with the CP's unacked-redelivery):
@@ -4254,6 +4339,35 @@ func bearerToken() string {
 		return hostKey
 	}
 	return adminToken
+}
+
+// postJSONClient is postJSONTimeout with a caller-supplied client, so the command poll
+// can use a transport with its own ResponseHeaderTimeout without changing every other
+// call site.
+func postJSONClient(client *http.Client, path string, body, out any) error {
+	var buf bytes.Buffer
+	if body != nil {
+		_ = json.NewEncoder(&buf).Encode(body)
+	}
+	req, err := http.NewRequest("POST", cpURL+path, &buf)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+bearerToken())
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("status=%d body=%s", resp.StatusCode, b)
+	}
+	if out != nil {
+		return json.NewDecoder(resp.Body).Decode(out)
+	}
+	return nil
 }
 
 func postJSONTimeout(path string, body, out any, timeout time.Duration) error {

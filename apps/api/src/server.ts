@@ -7,6 +7,7 @@ import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx } from './auth';
 import { requiredScope, scopeAllows, suspiciousScopePath, terminalScopeAllowed } from './scopes';
 import { scopedSandboxIds, inScope, sandboxIdFromPath } from './sandboxScope';
+import { drainWaiters } from './commandWake';
 import { hostConfinementDenial } from './hostConfinement';
 import { preAuthGate, rateLimitCounters, rateAllow } from './rateLimit';
 import { verifyEmailSendGate } from './verifyEmailGate';
@@ -2347,6 +2348,10 @@ const DRAIN_TIMEOUT_MS = parseInt(process.env.PT_DRAIN_TIMEOUT_MS ?? '30000');
 async function gracefulShutdown(signal: string) {
   if (shuttingDown) return;
   shuttingDown = true;
+  // Release held-open command polls immediately, or the swap sits behind up to
+  // MAX_POLL_WAIT_MS of long-polling requests per host. Agents fall back to their own
+  // poll interval for the few seconds the drain takes.
+  drainWaiters();
   console.log(`[control-plane] ${signal} received — draining (inFlight=${inFlight}, liveWS=${liveWS.size}, deadline=${DRAIN_TIMEOUT_MS}ms)`);
   // Close live WebSockets with 1012 (Service Restart) so clients reconnect.
   // Under reusePort blue-green overlap they land on the already-live new

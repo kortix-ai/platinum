@@ -33,7 +33,16 @@ import {
   type SecretRow as LeaseSecretRow,
 } from '../orgSecrets/lease';
 import { egressPayload } from './network';
+import { waitForWork, waitsDisabled } from '../commandWake';
+
 import { keyringConfigured, openSecret } from '../orgSecrets/crypto';
+
+// Ceiling on how long the CP will hold a command poll open. 25 s sits under the common
+// 30 s proxy/idle timeouts in front of us (Caddy, the host agent's own client) so a wait
+// always ends in a normal empty response rather than a timeout the agent has to treat as
+// an error. It is also the worst-case delivery delay if a wakeup is ever missed — e.g. a
+// command enqueued by the other blue-green colour during a swap.
+const MAX_POLL_WAIT_MS = 25_000;
 
 const RegisterBody = z.object({
   id: z.string().optional(),
@@ -1467,7 +1476,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
     const max = parseInt(c.req.query('max') ?? '8');
-    const rows = await db.execute(sql`
+
+    // The claim. Unchanged, and still the ONLY thing that hands a command to a host —
+    // long-polling below only decides WHEN to run it, never what it returns.
+    const claim = () => db.execute(sql`
       WITH picked AS (
         SELECT id FROM ${hostCommands}
          WHERE host_id = ${id} AND finished_at IS NULL AND (
@@ -1484,7 +1496,76 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
        WHERE id IN (SELECT id FROM picked)
        RETURNING *
     `);
-    return c.json(rows);
+
+    const rows = await claim();
+    if ((rows as any[]).length) return c.json(rows);
+
+    // LONG-POLL. Opt-in via ?wait_ms — an agent that doesn't send it behaves exactly as
+    // before, so CP and host-agent can roll out in either order.
+    //
+    // Why this exists: the agent's 25 ms busy-loop made this endpoint 55.6% of all
+    // database table-scan load and ~50 of 57 tx/s, and its cost scales with DB RTT, so a
+    // US control plane on the EU database would pin most of a pooled connection per host
+    // just asking "anything yet?". Holding the request open costs a socket, not a
+    // connection: the DB is released the moment the claim above returns.
+    //
+    // Delivery gets FASTER, not slower — an enqueue wakes the waiter immediately instead
+    // of waiting out the remainder of a sleep.
+    const waitMs = Math.min(Math.max(parseInt(c.req.query('wait_ms') ?? '0') || 0, 0), MAX_POLL_WAIT_MS);
+    if (waitMs === 0) return c.json(rows);
+
+    // Never hold a request open while draining — the swap would sit behind it.
+    if (waitsDisabled()) return c.json(rows);
+
+    // STREAM THE RESPONSE so the HEADERS go out NOW and only the BODY waits.
+    //
+    // This is what makes long-polling safe. The agent's loop is sequential, so a wedged
+    // keep-alive connection (edge half-closed it; the request sits "awaiting headers"
+    // forever) used to freeze ALL command pickup until the client timeout — measured
+    // live as a 27.7 s queue delay. The previous fix was to cut that timeout to 3 s,
+    // which long-polling would otherwise force us to give back, because a held-open poll
+    // and a dead socket look identical when both are silent.
+    //
+    // Flushing headers immediately breaks that tie: a healthy CP answers with headers in
+    // milliseconds no matter how long the body takes, so the agent can keep a TIGHT
+    // ResponseHeaderTimeout (wedge detected as fast as before) while allowing a long body
+    // wait. Liveness is proven by the headers; the body carries the result.
+    const body = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        // PRIMING BYTE. Bun does not put response headers on the wire until the stream
+        // produces its first chunk — verified: without this, headers and body both
+        // arrived together at 1511 ms in a 1500 ms-delay probe, which would make the
+        // agent's 3 s ResponseHeaderTimeout kill every long-poll longer than 3 s.
+        // A single space forces the headers out immediately and is skipped by every JSON
+        // parser (Go's json.Decoder included), so the payload is unaffected.
+        controller.enqueue(new TextEncoder().encode(' '));
+        try {
+          await waitForWork(id, waitMs, c.req.raw.signal);
+          // Client gone (agent restarted, proxy dropped it, CP draining)? Do NOT claim.
+          // Claiming marks rows in_progress for a receiver that no longer exists, and they
+          // then sit un-acked until the 3 s redelivery window — so every dropped poll would
+          // add 3 s to a command's delivery. Pinned by the disconnect test in
+          // commandLongPoll.int.test.ts, which failed exactly this way before the guard.
+          const out = c.req.raw.signal?.aborted
+            ? []
+            // Re-claim whether woken or timed out: the wakeup bus is in-process, so a
+            // command enqueued by the other blue-green colour never signals us. The
+            // timeout IS the correctness backstop; the wakeup is only the fast path.
+            : await claim();
+          controller.enqueue(new TextEncoder().encode(JSON.stringify(out)));
+        } catch {
+          // Any failure mid-wait yields an empty batch rather than a torn body: the agent
+          // treats it as "no work", re-polls, and nothing is lost — the rows were never
+          // claimed.
+          controller.enqueue(new TextEncoder().encode('[]'));
+        } finally {
+          controller.close();
+        }
+      },
+    });
+    return new Response(body, {
+      headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+    });
   })
 
   // Delivery receipt: the host-agent confirms it RECEIVED these commands.
