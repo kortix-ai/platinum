@@ -347,8 +347,9 @@ export async function enqueueHostCommand(args: EnqueueArgs, tx?: any): Promise<s
   // this system has been bitten by before.
   //
   // So transactional callers own their own signal and must call wakeHost() AFTER the
-  // transaction commits. There is exactly one such call site today
-  // (reconciler.ts, the wedged-build re-dispatch) and it does.
+  // transaction commits. Five call sites do this today (sandbox create, seedBaker's
+  // builder spawn, and three reconciler paths); commandWakeCoverage.test.ts fails if a
+  // sixth appears without one.
   //
   // Fire-and-forget by construction (see commandWake.ts): the command is already
   // durable, and a missed wakeup costs one wait window of latency, never a command.

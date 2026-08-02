@@ -47,6 +47,7 @@ import { sweepFailedSandboxes } from '../sweepFailed';
 import { BUILDER_ORG_ID } from '../seedBaker';
 import { withRetry } from '../db/retry';
 import { enqueueHostCommand } from '../hostCommandPolicy';
+import { wakeHost } from '../commandWake';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
 import { err } from '../apiError';
@@ -2067,6 +2068,16 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
       throw e;
     }
+
+    // POST-COMMIT WAKE. The sandbox.create/restore_clone enqueue above runs INSIDE the
+    // transaction, so enqueueHostCommand deliberately does not signal (the row is
+    // invisible until COMMIT and the wakeup would be consumed against an empty claim —
+    // see the comment there). Signal here, where the row is committed and a long-polling
+    // host is guaranteed to find it.
+    //
+    // Measured on dev without this: sandbox.create dispatch p50 was 19,994 ms — the full
+    // long-poll window — because nothing woke the host. With it, 2-48 ms.
+    if (outcome?.kind === 'cold' && outcome.placement?.hostId) wakeHost(outcome.placement.hostId);
 
     // ── post-tx: surface errors as HTTP, run side effects on success ──
     // Replay resolved under the advisory lock. maybeWait runs out here, never

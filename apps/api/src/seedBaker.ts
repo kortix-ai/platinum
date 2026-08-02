@@ -15,6 +15,7 @@ import { cfgNumber, K } from "./config";
 
 import { resolveRegionToDatacenters } from "./regions";
 import { enqueueHostCommand } from "./hostCommandPolicy";
+import { wakeHost } from "./commandWake";
 
 export const BUILDER_ORG_ID = "org_pool_warm_internal"; // value kept for existing DB rows
 
@@ -483,6 +484,9 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
       },
     }, tx);
   });
+  // POST-COMMIT WAKE: the enqueue above runs inside the transaction, so
+  // enqueueHostCommand stays silent (row invisible until COMMIT). Signal here.
+  wakeHost(placement.hostId);
   console.log(`[seed-baker] building snapshot template '${cfg.snapshotName}' via builder ${builderId} on host=${placement.hostId}`);
 
   // Wait for the builder to reach 'running' OR 'failed-start' — whichever
