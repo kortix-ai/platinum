@@ -7,7 +7,7 @@
 
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '../../db/client';
-import { sandboxes } from '../../db/schema';
+import { sandboxes, volumes } from '../../db/schema';
 import { internalRequest } from './dispatch';
 import { toNeutralState } from './state';
 import type { AuthCtx, NeutralCreateSpec, NeutralSandbox } from './types';
@@ -32,6 +32,24 @@ export async function resolveFullId(auth: AuthCtx, idOrShort: string): Promise<s
   return row.id;
 }
 
+// The mount path a volume is actually mounted at, or null when this caller
+// cannot see the volume (wrong org, soft-deleted, or never existed — the create
+// that follows fails the attach with its own error, which is the better place
+// to report it).
+//
+// Read straight from the table rather than through internalRequest: the compat
+// dispatcher mounts ONLY sandboxesRoute, so a `/v1/volumes/...` path there never
+// matches a route and comes back 404 — a guard built on it silently passes
+// everything. Org-scoped exactly like resolveFullId, so this cannot be used to
+// probe another tenant's volumes.
+export async function volumeMountPath(auth: AuthCtx, volumeId: string): Promise<string | null> {
+  const scope = auth.role === 'admin'
+    ? sql`${volumes.id} = ${volumeId} and ${volumes.deletedAt} is null`
+    : sql`${volumes.id} = ${volumeId} and ${volumes.orgId} = ${auth.orgId} and ${volumes.deletedAt} is null`;
+  const [row] = await db.select({ mountPath: volumes.mountPath }).from(volumes).where(scope).limit(1);
+  return row?.mountPath ?? null;
+}
+
 // Map a raw Platinum sandbox row (create response OR GET row) to a NeutralSandbox.
 export function rowToNeutral(row: any): NeutralSandbox {
   const id: string = row.id ?? row.sandbox_id ?? '';
@@ -44,6 +62,9 @@ export function rowToNeutral(row: any): NeutralSandbox {
     cpu: row.cpu ?? null,
     ramMb: row.ramMb ?? row.ram_mb ?? null,
     diskGb: row.diskGb ?? row.disk_gb ?? null,
+    // A real column, so it must be carried: dropping it here is what forced the
+    // vendor mappers to report a constant 0 GPUs for a GPU-backed sandbox.
+    gpus: row.gpus ?? null,
     metadata: (row.metadata ?? {}) as Record<string, string>,
     envVars: (row.envVars ?? row.env_vars ?? {}) as Record<string, string>,
     autoStopMinutes: row.autoStopMinutes ?? row.auto_stop_minutes ?? null,
@@ -87,6 +108,10 @@ export async function createSandbox(auth: AuthCtx, spec: NeutralCreateSpec): Pro
   if (spec.autoDeleteDays != null) body.auto_delete_days = spec.autoDeleteDays;
   if (spec.network !== undefined) body.network = spec.network;
   if (spec.allowInternetAccess !== undefined) body.allow_internet_access = spec.allowInternetAccess;
+  // Volume attachments. Native create takes `volume_ids: string[]` and mounts
+  // each volume at the mount_path recorded on the volume row, so a per-request
+  // mount path (which some vendor create shapes carry) has nowhere to go here.
+  if (spec.volumeIds?.length) body.volume_ids = spec.volumeIds;
   // Vendors' create() returns a ready-to-use sandbox, so default to waiting.
   body.wait = spec.wait ?? true;
 
@@ -179,6 +204,50 @@ export const startSandbox = (auth: AuthCtx, id: string) => lifecycle(auth, id, '
 export const stopSandbox = (auth: AuthCtx, id: string) => lifecycle(auth, id, 'stop');
 export const pauseSandbox = (auth: AuthCtx, id: string) => lifecycle(auth, id, 'pause');
 export const resumeSandbox = (auth: AuthCtx, id: string) => lifecycle(auth, id, 'resume');
+
+/** Freeze a STOPPED sandbox to cold storage (native POST /:id/archive).
+ *
+ *  Native answers 409 unless the sandbox is already stopped. That precondition
+ *  is surfaced verbatim rather than papered over with an implicit stop: a
+ *  caller who thinks a running workload was archived is worse off than one who
+ *  gets told to stop it first. */
+export const archiveSandbox = (auth: AuthCtx, id: string) => lifecycle(auth, id, 'archive');
+
+/** Snapshot a RUNNING sandbox and boot a clone from that snapshot (native
+ *  POST /:id/fork).
+ *
+ *  Native requires state=running, is credit-gated and spawn-throttled, and
+ *  answers 201 with a receipt — `{id, forked_from, snapshot_id, state, …}`,
+ *  not a sandbox row. Vendors expect the new sandbox back, so the row is
+ *  fetched here. Every native precondition failure propagates unchanged. */
+export async function forkSandbox(auth: AuthCtx, id: string): Promise<NeutralSandbox> {
+  const full = await resolveFullId(auth, id);
+  const res = unwrap<any>(await internalRequest(auth, 'POST', `/${full}/fork`, {}));
+  const newId: string = res?.id ?? res?.sandbox_id ?? '';
+  // A 2xx with no id means the fork ran but we cannot name what it produced —
+  // report it instead of handing back a sandbox object built around ''.
+  if (!newId) throw new CompatError(502, 'fork did not return a sandbox id', 'upstream_error');
+  // The clone row is inserted by the same request that answered, so this is a
+  // read-after-own-write, not a race. Only a 404 falls back to the receipt:
+  // swallowing a 402/403/500 here would render cpu/ram/disk as 0 — plausible
+  // and wrong — instead of telling the caller what went wrong.
+  try {
+    return await getSandbox(auth, newId);
+  } catch (e) {
+    if (e instanceof CompatError && e.status === 404) return rowToNeutral({ ...res, id: newId });
+    throw e;
+  }
+}
+
+/** Allocated resources + live utilisation (native GET /:id/metrics).
+ *
+ *  `cpu_pct`, `mem_used_mb` and `disk_used_mb` are NULL until the first
+ *  heartbeat sample lands (~30 s after start) and whenever the sample goes
+ *  stale. Callers must render "no sample yet", never coerce the null to 0. */
+export async function getMetrics(auth: AuthCtx, id: string): Promise<Record<string, unknown>> {
+  const full = await resolveFullId(auth, id);
+  return unwrap<Record<string, unknown>>(await internalRequest(auth, 'GET', `/${full}/metrics`));
+}
 
 export async function resizeSandbox(auth: AuthCtx, id: string, spec: { cpu?: number; ramMb?: number; diskGb?: number }): Promise<NeutralSandbox> {
   return lifecycle(auth, id, 'resize', { cpu: spec.cpu, ram_mb: spec.ramMb, disk_gb: spec.diskGb });

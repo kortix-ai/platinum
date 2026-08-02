@@ -37,6 +37,8 @@ export interface NeutralSandbox {
   cpu: number | null;
   ramMb: number | null;
   diskGb: number | null;
+  /** `sandboxes.gpus` — a real allocation (0-8, org-gated), not a constant. */
+  gpus: number | null;
   metadata: Record<string, string>;
   envVars: Record<string, string>;
   autoStopMinutes: number | null;
@@ -67,6 +69,9 @@ export interface NeutralCreateSpec {
    *  vocabulary, so translating here would only add a place to drift. */
   network?: unknown;
   allowInternetAccess?: boolean;
+  /** Existing volume ids to attach at create. Each mounts at the mount path
+   *  stored on the volume itself — native create has no per-attachment path. */
+  volumeIds?: string[];
 }
 
 export interface NeutralExecResult {
@@ -83,6 +88,11 @@ export interface NeutralFileEntry {
   size: number;
   mode: string | number;
   mtimeMs?: number;
+  // Ownership as reported by the guest — absent today (the in-VM agent's
+  // stat/list ops carry no uid/gid), present the moment it starts reporting it.
+  // Adapters render an absent value as unknown, never as an invented owner.
+  owner?: string;
+  group?: string;
 }
 
 // A compat request carries the resolved Platinum auth context plus the vendor it

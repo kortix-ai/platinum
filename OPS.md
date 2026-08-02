@@ -259,6 +259,46 @@ Stored secret values are sealed with a keyring, not a single key:
 | `PT_SECRETS_ACTIVE_KID` | kid new writes are sealed under. Unset = feature off, endpoints 501. |
 | `PT_SECRETS_KEY_<KID>` | 32-byte hex key for that kid. **Every kid still referenced by a stored row must stay loaded.** |
 
+`PT_SECRETS_KEY` (no trailing underscore) is a DIFFERENT key: the v1
+context-free one for `cloud_providers` and webhook credentials. It does not
+enable org secrets, and `keyringAbsent()` deliberately does not count it. A
+profile with only `PT_SECRETS_KEY` set reads as configured and is not.
+
+### Two keys, and only one of them is in the env
+
+They get confused because both are "the secrets key". They are not the same
+key, they do not live in the same place, and only one is recoverable.
+
+| | `PT_SECRETS_KEY_<KID>` | `/etc/platinum/sealing.key` |
+|---|---|---|
+| Holds | the secret values at rest, in Postgres | nothing at rest; it opens a lease bundle in transit |
+| Lives | the env profile, dotenvx ciphertext in git | one host's disk, mode 0600 |
+| Created by | an operator, `openssl rand -hex 32` | host-agent itself, at first boot |
+| Recoverable | yes, from the env profile | **no** |
+
+The control plane stores `sealing_pubkey` / `sealing_kid` and nothing else: the
+private scalar never reaches Postgres, S3, git or the env. There is no copy to
+restore from, by design.
+
+**That is survivable, and it is not a backup problem.** A host-agent restart
+reloads the same file, re-advertises the same pubkey, and the soak clause
+(`sealing_pubkey IS DISTINCT FROM <new>`) does not fire — credentials ride
+straight through a restart. Only a host that comes up *without* the file
+(reimage, fresh disk) mints a new key, and that is a rotation: 15-minute soak,
+leases answer `423`, then it re-seals to the new key and recovers on its own.
+Secret values are never at risk, since they are sealed under the keyring above.
+
+So do not escrow it. A copy of a host's sealing key opens every lease bundle
+addressed to that host, which is a worse position than the 15 minutes it saves.
+What to do instead:
+
+- Keep `/etc/platinum` on persistent disk, which it already is on bare metal.
+- Drain a host before reimaging it, or budget 15 minutes of credential downtime.
+- Leave the permissions alone. The agent refuses to load a key that is not
+  exactly `0600`, or one in a group/other-writable directory, and deliberately
+  does not chmod it for you — quietly tightening it would hide however that
+  came to be. That failure is loud at boot and is not a soak.
+
 `openSecret` resolves the kid named in the row with no fallback. Flipping
 `PT_SECRETS_ACTIVE_KID` therefore protects only *future* writes: the moment the
 old key leaves the env, every value still sealed under it stops opening, the

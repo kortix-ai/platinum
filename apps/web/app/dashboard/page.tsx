@@ -889,7 +889,9 @@ const _eaStyle = (fill, stroke, w) => ({
 // Voxel renderer — isometric unit cubes in two passes: a fat-stroked
 // silhouette underlay (only its outer edge survives) below shaded faces with
 // no internal grid lines. Geometry is verbatim from the design project.
-function eaVoxelSvg(cells, maxH) {
+// `extra` is painted last, in the same viewBox, for marks engraved onto a
+// finished face (see the padlock's keyhole).
+function eaVoxelSvg(cells, maxH, extra) {
   const w = 13, vh2 = 7, z = 13;
   const sorted = cells.slice().sort((a, b) => (a.x + a.y) - (b.x + b.y) || (a.l || 0) - (b.l || 0));
   let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
@@ -922,7 +924,7 @@ function eaVoxelSvg(cells, maxH) {
   return h('svg', {
     width: Math.round(vw * s), height: Math.round(vh * s),
     viewBox: `${minX - pad} ${minY - pad} ${vw} ${vh}`, fill: 'none',
-  }, under.concat(over));
+  }, under.concat(over, extra || []));
 }
 
 const EaArt = {
@@ -972,18 +974,40 @@ const EaArt = {
       h('circle', { cx: 98, cy: 33, r: 3, style: _eaStyle('--ea-accent') }),
     ),
   ),
-  // secrets — a shut padlock on an isometric plinth. Its face carries a
-  // redaction bar instead of a keyhole on purpose: a keyhole is an invitation to
-  // open, and there is nothing here to open. No endpoint returns the value.
-  lock: () => h('svg', { width: 140, height: 96, viewBox: '0 0 140 96', fill: 'none' },
-    h('polygon', { points: '70,63 100,74 70,85 40,74', style: _eaStyle('--ea-left', '--ea-line') }),
-    h('path', { d: 'M58 38 V30 A12 12 0 0 1 82 30 V38', strokeLinecap: 'round', style: _eaStyle(null, '--ea-p-line', 3) }),
-    h('rect', { x: 50, y: 36, width: 40, height: 34, rx: 4, style: _eaStyle('--ea-mid', '--ea-line', 1.5) }),
-    // The redaction bar. `--ea-line` as a FILL on purpose: it is the one tone
-    // that stays legible against --ea-mid in both the dark and the light ramp.
-    h('rect', { x: 58, y: 48, width: 24, height: 7, rx: 3.5, style: _eaStyle('--ea-line') }),
-    h('circle', { cx: 70, cy: 62, r: 3, style: _eaStyle('--ea-accent') }),
-  ),
+  // secrets — a shut padlock, cut from the same unit cubes as the key on API
+  // keys so the two credential pages read as one family. One solid object: the
+  // old piece stacked a flat plinth, a 2D padlock and the ground shadow into
+  // three competing planes, and the plinth's wings read as an arrow.
+  lock: () => {
+    const cells = [];
+    // Body — a 5 x 3 x 5 block. A cube whose +x, +y and +l neighbours all exist
+    // can never show a face (those are the only three the renderer draws), so
+    // the interior is dropped: this ships as a shell, not 75 stacked cubes.
+    for (let x = 0; x <= 4; x++) for (let y = 0; y <= 2; y++) for (let l = 0; l <= 4; l++) {
+      if (x < 4 && y < 2 && l < 4) continue;
+      cells.push({ x, y, l });
+    }
+    // Shackle — one cube thick on the centre plane y = 1, standing on the body
+    // top and closing over a real opening. `p` puts it one tonal step brighter
+    // than the body, which is what separates the metal from the block.
+    [[0, 5], [0, 6], [1, 7], [2, 7], [3, 7], [4, 6], [4, 5]]
+      .forEach(([x, l]) => cells.push({ x, y: 1, l, p: 1 }));
+    // Keyhole, engraved into the y = 2 face rather than drawn over it. That
+    // face is spanned by +x (13, 7) and by -l (0, 13), so a single matrix puts
+    // a plain circle-and-stem into the same perspective as the cubes; the
+    // origin is the top-left corner of cube (0, 2, 4)'s left face.
+    // `--ea-vox-edge` as a FILL on purpose: it is the one tone that stays
+    // legible against the face in both the dark and the light ramp.
+    const u = 2.5, v = 2.3, r = 0.5;
+    const keyhole = h('g', {
+      key: 'keyhole', transform: 'matrix(13 7 0 13 -39 -44)',
+      style: { fill: 'var(--ea-vox-edge)' },
+    },
+      h('circle', { cx: u, cy: v, r }),
+      h('path', { d: `M${u - r * 0.42} ${v + r * 0.55}L${u + r * 0.42} ${v + r * 0.55}L${u + r * 0.85} ${v + 1.15}L${u - r * 0.85} ${v + 1.15}Z` }),
+    );
+    return eaVoxelSvg(cells, 118, [keyhole]);
+  },
 };
 
 // Shared empty-state block: floating art over a pulsing ground shadow, then

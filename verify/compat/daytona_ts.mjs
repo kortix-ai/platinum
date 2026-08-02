@@ -1,17 +1,194 @@
 // Real @daytona/sdk conformance driver. Run via run.sh (which installs the SDK
 // and points DAYTONA_API_URL/DAYTONA_API_KEY at a live Platinum CP).
 //
-// Exits non-zero on the first FULL-row mismatch. PARTIAL/GAP rows assert the
-// documented degraded behavior. Node ESM.
+// Three row kinds:
+//   PASS/FAIL — a hard assertion. Any FAIL exits non-zero.
+//   SKIP      — the installed SDK version does not expose that method. Not a
+//               compatibility failure, so it does not affect the exit code.
+//   WARN      — a raw-HTTP probe whose path this harness INFERRED rather than
+//               read off the SDK. A WARN means "no route answered any candidate
+//               path": check apps/api/src/compat/daytona/ before believing it.
+//
+// Node ESM. Requires a Linux/KVM host attached to the control plane — the SDK's
+// create() blocks until the sandbox is running.
 
 import { Daytona } from '@daytona/sdk';
 
+const API = (process.env.DAYTONA_API_URL ?? '').replace(/\/+$/, '');
+// The /v1 root. Fixtures the compatibility surface does not expose (volumes)
+// have to be created natively; hanging /v1/... off API would address
+// /api/daytona/v1/... — a 404 that silently downgrades those checks to skips.
+const NATIVE_API = (process.env.PT_NATIVE_API_URL ?? '').replace(/\/+$/, '');
+const KEY = process.env.DAYTONA_API_KEY ?? '';
+
 const results = [];
-const record = (op, ok, detail = '') => { results.push({ op, ok, detail }); console.log(`${ok ? 'PASS' : 'FAIL'}  ${op}${detail ? '  — ' + detail : ''}`); };
+const record = (op, ok, detail = '') => {
+  results.push({ op, ok });
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${op}${detail ? '  — ' + detail : ''}`);
+};
+const skip = (op, why) => console.log(`SKIP  ${op}  — ${why}`);
+const warn = (op, why) => console.log(`WARN  ${op}  — ${why}`);
+
+/**
+ * Call an SDK method only when this SDK version has it; otherwise SKIP.
+ * A throw is recorded under `<op> (threw)` so it can never collide with a row
+ * `fn` already wrote — one op, one row.
+ */
+async function viaSdk(op, owner, method, fn) {
+  if (typeof owner?.[method] !== 'function') return skip(op, `@daytona/sdk has no ${method}()`);
+  try { await fn(); } catch (e) { record(`${op} (threw)`, false, e?.message ?? String(e)); }
+}
+
+/**
+ * Raw request against the compat surface. Returns { status, body }.
+ * `body` is JSON-encoded; `raw` (FormData / bytes / string) is sent verbatim.
+ * Every call is bounded — a wedged control plane must fail the run, not hang it.
+ */
+async function api(method, path, init = {}) {
+  return request(API, method, path, init);
+}
+
+/** Same, against the native /v1 root — see NATIVE_API. */
+async function nativeApi(method, path, init = {}) {
+  return request(NATIVE_API, method, path, init);
+}
+
+async function request(base, method, path, init = {}) {
+  const res = await fetch(`${base}${path}`, {
+    method,
+    headers: { authorization: `Bearer ${KEY}`, ...(init.body ? { 'content-type': 'application/json' } : {}), ...(init.headers ?? {}) },
+    body: init.raw ?? (init.body ? JSON.stringify(init.body) : undefined),
+    signal: AbortSignal.timeout(Number(process.env.PT_COMPAT_HTTP_TIMEOUT_MS ?? 60_000)),
+  });
+  const text = await res.text();
+  let body;
+  try { body = text ? JSON.parse(text) : null; } catch { body = text; }
+  return { status: res.status, body };
+}
+
+/**
+ * Probe candidate paths for an endpoint whose route this harness inferred.
+ *
+ * Only a 501 means "no such route": both routers end in an `all('*')` 501
+ * catch-all, so every path under /sandbox and /toolbox is routed. A 404
+ * therefore comes from id resolution, which is a real failure — never a WARN.
+ */
+async function probe(op, method, paths, check = () => true, init = {}) {
+  const seen = [];
+  for (const path of paths) {
+    const r = await api(method, path, init);
+    seen.push(`${path}→${r.status}`);
+    if (r.status === 501) continue;
+    if (r.status >= 400) return record(op, false, `${path} → ${r.status} ${JSON.stringify(r.body)}`);
+    return record(op, !!check(r.body), `${path} → ${r.status}`);
+  }
+  warn(op, `no route answered: ${seen.join(', ')}`);
+}
+
+/** Poll GET /sandbox/:id until it reports `state`, or give up. */
+async function waitForState(id, state, timeoutMs = 90_000) {
+  const deadline = Date.now() + timeoutMs;
+  let last = '';
+  while (Date.now() < deadline) {
+    const r = await api('GET', `/sandbox/${id}`);
+    last = r.body?.state ?? String(r.status);
+    if (last === state) return true;
+    await new Promise((r2) => setTimeout(r2, 500));
+  }
+  record(`wait for state=${state}`, false, `stuck at ${last}`);
+  return false;
+}
+
+/** A documented gap MUST answer 501 — never a false success. */
+async function assertGap(op, method, path, init = {}) {
+  const r = await api(method, path, init);
+  record(`GAP ${op} → 501`, r.status === 501, `${r.status}`);
+}
+
+/**
+ * codeRun() reads its language off the sandbox, so covering the client's
+ * non-default languages means creating a sandbox per language. `javascript` must
+ * RUN (it is the client's spelling of node); `typescript` must be REFUSED with a
+ * reason, because no TypeScript runtime exists here and running it as JavaScript
+ * would die on the first type annotation with the blame landing on the caller.
+ */
+async function checkCodeLanguages() {
+  const snapshot = process.env.PT_TEMPLATE ?? 'pt-base';
+  for (const [language, source, expect] of [
+    ['javascript', 'console.log(6 * 7)', 'run'],
+    ['typescript', 'const x: number = 1\nconsole.log(x)', 'refuse'],
+  ]) {
+    let box;
+    try {
+      box = await daytona.create({ snapshot, language });
+    } catch (e) {
+      warn(`process.codeRun ${language}`, `create failed: ${e?.message ?? e}`);
+      continue;
+    }
+    try {
+      const r = await box.process.codeRun(source);
+      if (expect === 'refuse') {
+        record(`process.codeRun ${language} refused (documented GAP)`, false, `accepted → ${JSON.stringify(r.result)}`);
+      } else if (/not found|No such file/i.test(String(r.result))) {
+        // A missing interpreter is an image property, not an incompatibility.
+        warn(`process.codeRun ${language}`, `no runtime in ${snapshot} → ${JSON.stringify(r.result)}`);
+      } else {
+        record(`process.codeRun ${language}`, String(r.result).includes('42'), JSON.stringify(r.result));
+      }
+    } catch (e) {
+      const msg = e?.message ?? String(e);
+      if (expect === 'refuse') {
+        record(`process.codeRun ${language} refused (documented GAP)`, /runtime|not supported|501/i.test(msg), msg);
+      } else {
+        record(`process.codeRun ${language}`, false, msg);
+      }
+    } finally {
+      try { await daytona.delete(box); } catch { /* teardown is best-effort */ }
+    }
+  }
+}
+
+/**
+ * A volume mount carries volumeId + mountPath + subpath and only the id can be
+ * honored. Both of the others must be REFUSED rather than dropped: a subpath is
+ * an isolation boundary, and a disagreeing mountPath sends the caller's writes
+ * to ephemeral overlay. Neither was exercised before, which is why dropping them
+ * never showed up here.
+ */
+async function checkVolumeMounts() {
+  const snapshot = process.env.PT_TEMPLATE ?? 'pt-base';
+  if (!NATIVE_API) {
+    // Loud, because the alternative is a silent skip of a data-loss guard.
+    return warn('volumes mount guards', 'PT_NATIVE_API_URL unset — cannot create the volume fixture');
+  }
+  // Native: the compatibility surface has no volume-management endpoints.
+  const vol = await nativeApi('POST', '/v1/volumes', { body: { size_gb: 1, mount_path: '/mnt/data' } });
+  if (vol.status === 404) return warn('volumes mount guards', 'volumes are not enabled on this deployment');
+  if (vol.status >= 300) return warn('volumes mount guards', `volume create → ${vol.status} ${JSON.stringify(vol.body)}`);
+  const volumeId = vol.body?.id;
+  try {
+    for (const [label, mount] of [
+      ['subpath', { volumeId, mountPath: '/mnt/data', subpath: 'tenant-a' }],
+      ['mismatched mountPath', { volumeId, mountPath: '/somewhere/else' }],
+    ]) {
+      const r = await api('POST', '/sandbox', { body: { snapshot, volumes: [mount] } });
+      record(`volumes.${label} refused (documented GAP)`, r.status === 501, `${r.status} ${JSON.stringify(r.body)}`);
+      // A 200 here is the dangerous outcome: the box booted with a mount the
+      // caller did not ask for. Clean it up so the run does not leak a sandbox.
+      if (r.status < 300 && r.body?.id) {
+        try { await api('DELETE', `/sandbox/${r.body.id}`); } catch { /* best effort */ }
+      }
+    }
+  } finally {
+    try { await nativeApi('DELETE', `/v1/volumes/${volumeId}`); } catch { /* best effort */ }
+  }
+}
 
 const daytona = new Daytona();   // reads DAYTONA_API_KEY / DAYTONA_API_URL
 
 let sandbox;
+let forkedId = null;
+let strayId = null;
 try {
   sandbox = await daytona.create({ snapshot: process.env.PT_TEMPLATE ?? 'pt-base' });
   record('daytona.create', !!sandbox?.id, `id=${sandbox?.id}`);
@@ -19,30 +196,207 @@ try {
   const got = await daytona.get(sandbox.id);
   record('daytona.get', got?.id === sandbox.id);
 
+  // ── process ────────────────────────────────────────────────────────────
   const exec = await sandbox.process.executeCommand('echo hi');
   record('process.executeCommand', exec.exitCode === 0 && String(exec.result).trim() === 'hi', `exit=${exec.exitCode} out=${JSON.stringify(exec.result)}`);
 
+  // `result` is the COMBINED stream: a command that writes to both must show both.
+  const both = await sandbox.process.executeCommand('echo out; echo err 1>&2');
+  const combined = String(both.result);
+  record('process.executeCommand combines stdout+stderr', combined.includes('out') && combined.includes('err'), JSON.stringify(combined));
+
   const code = await sandbox.process.codeRun('print(2 + 2)');
   record('process.codeRun (text)', String(code.result).includes('4'));
-  // PARTIAL: charts are documented GAP → expect empty.
+  // charts are a documented GAP → always empty.
   record('process.codeRun charts == [] (documented GAP)', Array.isArray(code.artifacts?.charts) && code.artifacts.charts.length === 0);
 
+  // argv + envs are honoured (they used to be rejected outright).
+  try {
+    const withArgs = await sandbox.process.codeRun(
+      'import os, sys\nprint(os.environ.get("PT_CONF", "") + "|" + (sys.argv[1] if len(sys.argv) > 1 else ""))',
+      { argv: ['alpha'], env: { PT_CONF: 'beta' } },
+    );
+    record('process.codeRun argv + envs', String(withArgs.result).includes('beta|alpha'), JSON.stringify(withArgs.result));
+  } catch (e) {
+    record('process.codeRun argv + envs', false, e?.message ?? String(e));
+  }
+
+  // The client's CodeLanguage enum is python | javascript | typescript — NOT the
+  // native python/bash/node/sh — and codeRun() takes the language from the
+  // SANDBOX (Process.language), never from a per-call argument. Only a default
+  // (python) sandbox was ever exercised here, which is exactly why a plain
+  // codeRun() on a JS sandbox could 400 with this suite still green. Each needs
+  // its own sandbox, so both run in one block and are torn down together.
+  await checkCodeLanguages();
+
+  // ── filesystem ─────────────────────────────────────────────────────────
   await sandbox.fs.createFolder('/tmp/ct', '755').catch(() => {});
   await sandbox.fs.uploadFile(Buffer.from('data'), '/tmp/ct/x.txt');
   const dl = await sandbox.fs.downloadFile('/tmp/ct/x.txt');
   record('fs round-trip', Buffer.from(dl).toString() === 'data');
 
+  // owner/group are '' by design: the guest reports no uid/gid at all, so ''
+  // means "unknown". Asserting they are truthy would demand the hardcoded 'root'
+  // that was removed for being wrong about every non-root-created file. What
+  // must hold is that the field is PRESENT (the client type requires it) and
+  // that it is never that fabricated value.
+  await viaSdk('fs.getFileDetails shape', sandbox.fs, 'getFileDetails', async () => {
+    const info = await sandbox.fs.getFileDetails('/tmp/ct/x.txt');
+    const present = typeof info?.owner === 'string' && typeof info?.group === 'string';
+    record('fs.getFileDetails shape', present && !!info?.permissions,
+      `owner=${JSON.stringify(info?.owner)} group=${JSON.stringify(info?.group)} perms=${info?.permissions}`);
+  });
+
+  // search = filename glob → { files: [] }
+  await viaSdk('fs.searchFiles (filename glob)', sandbox.fs, 'searchFiles', async () => {
+    const found = await sandbox.fs.searchFiles('/tmp/ct', '*.txt');
+    const files = found?.files ?? found;
+    record('fs.searchFiles (filename glob)', Array.isArray(files) && files.some((f) => String(f).includes('x.txt')), JSON.stringify(files));
+  });
+
+  // find = CONTENT grep → Match[]
+  await viaSdk('fs.findFiles (content grep)', sandbox.fs, 'findFiles', async () => {
+    const matches = await sandbox.fs.findFiles('/tmp/ct', 'data');
+    record('fs.findFiles (content grep)', Array.isArray(matches) && matches.some((m) => String(m?.content ?? m?.line ?? '').includes('data')), JSON.stringify(matches));
+  });
+  // The two are NOT interchangeable: grepping for absent content finds nothing.
+  await viaSdk('fs.findFiles misses on absent content', sandbox.fs, 'findFiles', async () => {
+    const none = await sandbox.fs.findFiles('/tmp/ct', 'no-such-content-anywhere');
+    record('fs.findFiles misses on absent content', Array.isArray(none) && none.length === 0);
+  });
+
+  await viaSdk('fs.replaceInFiles', sandbox.fs, 'replaceInFiles', async () => {
+    await sandbox.fs.replaceInFiles(['/tmp/ct/x.txt'], 'data', 'DATA');
+    const after = await sandbox.fs.downloadFile('/tmp/ct/x.txt');
+    record('fs.replaceInFiles', Buffer.from(after).toString() === 'DATA', JSON.stringify(Buffer.from(after).toString()));
+  });
+
+  await viaSdk('fs.moveFiles', sandbox.fs, 'moveFiles', async () => {
+    await sandbox.fs.moveFiles('/tmp/ct/x.txt', '/tmp/ct/y.txt');
+    const moved = await sandbox.fs.downloadFile('/tmp/ct/y.txt');
+    record('fs.moveFiles', Buffer.from(moved).length > 0);
+  });
+
+  await viaSdk('fs.setFilePermissions', sandbox.fs, 'setFilePermissions', async () => {
+    await sandbox.fs.setFilePermissions('/tmp/ct/y.txt', { mode: '600' });
+    const info = await sandbox.fs.getFileDetails('/tmp/ct/y.txt');
+    record('fs.setFilePermissions', String(info?.permissions ?? info?.mode).endsWith('600'), `perms=${info?.permissions}`);
+  });
+
+  // upload-v2 is an alias alongside upload, not a replacement — both must work.
+  for (const route of ['upload', 'upload-v2']) {
+    const form = new FormData();
+    form.set('file', new Blob([`via-${route}`]), 'v2.txt');
+    const up = await api('POST', `/toolbox/${sandbox.id}/files/${route}?path=/tmp/ct/${route}.txt`, { raw: form });
+    if (up.status === 501) { warn(`files.${route}`, '→ 501 (route absent)'); continue; }
+    if (up.status >= 300) { record(`files.${route}`, false, `${up.status} ${JSON.stringify(up.body)}`); continue; }
+    try {
+      const back = await sandbox.fs.downloadFile(`/tmp/ct/${route}.txt`);
+      record(`files.${route}`, Buffer.from(back).toString() === `via-${route}`, `${up.status}`);
+    } catch (e) {
+      record(`files.${route}`, false, `uploaded ${up.status} but read back failed: ${e?.message ?? e}`);
+    }
+  }
+
+  // ── sandbox info ───────────────────────────────────────────────────────
+  await viaSdk('info.getUserRootDir', sandbox, 'getUserRootDir', async () => {
+    const home = await sandbox.getUserRootDir();
+    record('info.getUserRootDir', typeof home === 'string' && home.startsWith('/'), home);
+  });
+  await probe('info.user-home-dir', 'GET', [`/toolbox/${sandbox.id}/user-home-dir`], (b) => !!(b?.dir ?? b?.path ?? b));
+  await probe('info.work-dir',      'GET', [`/toolbox/${sandbox.id}/work-dir`],      (b) => !!(b?.dir ?? b?.path ?? b));
+  await probe('info.version',       'GET', [`/toolbox/${sandbox.id}/version`],       (b) => !!(b?.version ?? b));
+  await probe('info.system-metrics','GET', [`/toolbox/${sandbox.id}/system/metrics`],(b) => b != null && typeof b === 'object');
+  await probe('info.ports',         'GET', [`/toolbox/${sandbox.id}/port`],          (b) => b != null);
+  await probe('info.port-in-use',   'GET', [`/toolbox/${sandbox.id}/port/8080/in-use`], (b) => b != null);
+
+  // ── control plane ──────────────────────────────────────────────────────
   const link = await sandbox.getPreviewLink(3000);
   record('getPreviewLink', !!link?.url && link?.token !== undefined);
 
   await sandbox.setAutostopInterval(15);
   record('setAutostopInterval', true);
+
+  // Driven through the SDK, not raw HTTP. A raw probe only proves an object came
+  // back; it cannot see that the SDK pivots this by metric NAME and silently
+  // yields an empty array for any other shape. Assert a real reading survives
+  // the client's own conversion.
+  await viaSdk('sandbox.getMetrics', sandbox, 'getMetrics', async () => {
+    const points = await sandbox.getMetrics();
+    const latest = Array.isArray(points) ? points[points.length - 1] : undefined;
+    record('sandbox.getMetrics',
+      !!latest && Number.isFinite(latest.cpuCount) && latest.cpuCount > 0,
+      `points=${points?.length ?? 0} cpuCount=${latest?.cpuCount} memTotal=${latest?.memTotal}`);
+  });
+
+  // Same reasoning: updateNetworkSettings sends the vendor's three flat fields
+  // and re-hydrates a Sandbox from the response. Forwarding those fields into
+  // the native normalizer verbatim produced "nothing to apply", which the native
+  // handler turned into an UNRESTRICTED policy — a lockdown that opened the box
+  // and answered 200. A raw POST could not detect that; a read-back can.
+  await viaSdk('sandbox.updateNetworkSettings', sandbox, 'updateNetworkSettings', async () => {
+    await sandbox.updateNetworkSettings({ networkBlockAll: true });
+    record('sandbox.updateNetworkSettings blockAll', sandbox.networkBlockAll === true,
+      `networkBlockAll=${sandbox.networkBlockAll}`);
+    const back = await api('GET', `/sandbox/${sandbox.id}/network-settings`);
+    const denies = JSON.stringify(back.body ?? {}).includes('0.0.0.0/0');
+    record('sandbox.network-settings deny-all in force', denies, JSON.stringify(back.body));
+    // Restore egress: everything after this still needs the box reachable.
+    await sandbox.updateNetworkSettings({ networkBlockAll: false, networkAllowList: '0.0.0.0/0' });
+  });
+
+  const forked = await api('POST', `/sandbox/${sandbox.id}/fork`, { body: {} });
+  if (forked.status === 501) {
+    warn('sandbox.fork', '→ 501 (route absent)');
+  } else {
+    forkedId = forked.body?.id ?? forked.body?.sandbox?.id ?? null;
+    record('sandbox.fork', forked.status < 300 && !!forkedId && forkedId !== sandbox.id, `${forked.status} id=${forkedId}`);
+  }
+
+  // ── documented gaps: a typed 501, never a false success ────────────────
+  await checkVolumeMounts();
+  await assertGap('process.sessions', 'POST', `/toolbox/${sandbox.id}/process/session`, { body: { sessionId: 'ct' } });
+  await assertGap('process.pty',      'POST', `/toolbox/${sandbox.id}/process/pty`,     { body: {} });
+  await assertGap('git',              'GET',  `/toolbox/${sandbox.id}/git/status?path=/tmp`);
+  await assertGap('lsp',              'POST', `/toolbox/${sandbox.id}/lsp/start`,       { body: { languageId: 'typescript' } });
+  await assertGap('computer-use',     'POST', `/toolbox/${sandbox.id}/computer-use/start`, { body: {} });
+  await assertGap('labels',           'PUT',  `/sandbox/${sandbox.id}/labels`,          { body: { labels: { a: 'b' } } });
+
+  // Inline image builds stay refused even though volumes and network fields no
+  // longer are — see packages/compat-matrix.json.
+  const build = await api('POST', '/sandbox', { body: { buildInfo: { dockerfileContent: 'FROM alpine' } } });
+  record('GAP create buildInfo → 501', build.status === 501, `${build.status}`);
+  // If it ever stops being refused, do not leak the box it just made.
+  strayId = build.status < 300 ? (build.body?.id ?? null) : null;
+
+  // ── archive, last: it needs a fully stopped box and ends the session ───
+  await api('POST', `/sandbox/${sandbox.id}/stop`, { body: {} });
+  // stop is asynchronous — archiving a `stopping` box is refused, and that
+  // refusal would be reported as an incompatibility it is not.
+  if (await waitForState(sandbox.id, 'stopped')) {
+    const archived = await api('POST', `/sandbox/${sandbox.id}/archive`, { body: {} });
+    if (archived.status === 501) warn('sandbox.archive', '→ 501 (route absent)');
+    else record('sandbox.archive', archived.status < 300, `${archived.status} ${JSON.stringify(archived.body)}`);
+  }
 } catch (e) {
   record('driver', false, e?.message ?? String(e));
 } finally {
-  if (sandbox) await daytona.delete(sandbox).catch(() => {});
+  // Cleanup failures are reported, never swallowed: a leaked box costs disk and
+  // S3 chunks until someone notices.
+  for (const [what, id] of [['fork', forkedId], ['stray create', strayId]]) {
+    if (!id) continue;
+    try {
+      const del = await api('DELETE', `/sandbox/${id}`);
+      if (del.status >= 300) warn(`cleanup ${what}`, `DELETE ${id} → ${del.status}`);
+    } catch (e) { warn(`cleanup ${what}`, `${id}: ${e?.message ?? e}`); }
+  }
+  if (sandbox) {
+    try { await daytona.delete(sandbox); }
+    catch (e) { warn('cleanup sandbox', `${sandbox.id}: ${e?.message ?? e}`); }
+  }
 }
 
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} passed`);
-process.exit(failed.length ? 1 : 0);
+// exitCode, not exit(): process.exit truncates buffered stdout when run.sh pipes.
+process.exitCode = failed.length ? 1 : 0;

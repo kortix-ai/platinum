@@ -1,5 +1,6 @@
 {
-  "schemaVersion": 1,
+  "_comment": "Hand-maintained truth table for the SDK compatibility layers in apps/api/src/compat. `supported` lists operations the layer serves; `partial` annotates a SUPPORTED operation whose behavior differs in a way a caller can observe; `unsupported` lists what the layer deliberately does not serve. An unsupported operation on a MOUNTED path answers a typed 501 and never a false success; a service that is not routed at all (snapshot registry, standalone volume API, object storage) answers the app's 404. Every `supported` entry is a bare operation name; every `partial` and `unsupported` entry is {operation, reason}. Keep this file in step with verify/compat/*.mjs and docs/sdk/.",
+  "schemaVersion": 2,
   "vendors": {
     "e2b": {
       "configuration": { "pathBase": "/api/e2b", "hostMode": "api.<PT_E2B_DOMAIN> and 49983-<sandbox>.<PT_E2B_DOMAIN>" },
@@ -16,26 +17,107 @@
         { "operation": "sandbox.network", "reason": "transform.headers are injected on HTTP/1.1; a request whose Host disagrees with the TLS SNI is refused rather than followed" }
       ],
       "unsupported": [
-        "commands.background", "commands.connect", "commands.sendStdin", "pty", "files.watchDir",
-        "templates", "snapshots", "volumes"
+        {
+          "operation": "commands.background",
+          "reason": "guest exec SIGKILLs the whole process group when the call returns, so nothing survives the request"
+        },
+        {
+          "operation": "commands.connect",
+          "reason": "there is no surviving process to reconnect to — see commands.background"
+        },
+        {
+          "operation": "commands.sendStdin",
+          "reason": "stdin cannot be written to a process that no longer exists once its call returned"
+        },
+        {
+          "operation": "pty",
+          "reason": "a PTY here dies with the connection, has no resize path, and returns no exit code"
+        },
+        {
+          "operation": "files.watchDir",
+          "reason": "the envd bridge implements the request/response filesystem methods only; there is no streaming channel for watch events"
+        },
+        {
+          "operation": "templates",
+          "reason": "template builds are managed through Platinum's native API and CLI"
+        },
+        {
+          "operation": "snapshots",
+          "reason": "Platinum has no named-image registry; templates cover the same ground and are managed natively"
+        },
+        {
+          "operation": "volumes",
+          "reason": "Platinum volumes are managed through the native API"
+        }
       ]
     },
     "daytona": {
       "configuration": { "pathBase": "/api/daytona", "rootAliases": ["/sandbox", "/toolbox"] },
       "supported": [
         "sandbox.create", "sandbox.list", "sandbox.get", "sandbox.delete", "sandbox.start",
-        "sandbox.stop", "sandbox.pause", "sandbox.resize", "sandbox.setAutostopInterval",
-        "sandbox.setAutoArchiveInterval", "sandbox.setAutoDeleteInterval", "sandbox.getPreviewLink",
-        "process.executeCommand", "process.codeRun", "files.upload", "files.download", "files.list",
-        "files.info", "files.createFolder", "files.delete", "files.find"
+        "sandbox.stop", "sandbox.pause", "sandbox.archive", "sandbox.fork", "sandbox.resize",
+        "sandbox.setAutostopInterval", "sandbox.setAutoArchiveInterval", "sandbox.setAutoDeleteInterval",
+        "sandbox.getPreviewLink", "sandbox.getNetworkSettings", "sandbox.updateNetworkSettings",
+        "sandbox.getMetrics", "sandbox.toolboxProxyUrl",
+        "process.executeCommand", "process.codeRun",
+        "files.upload", "files.uploadV2", "files.bulkUpload", "files.bulkDownload",
+        "files.download", "files.list", "files.info",
+        "files.createFolder", "files.delete", "files.move", "files.setPermissions",
+        "files.find", "files.search", "files.replace",
+        "toolbox.userHomeDir", "toolbox.workDir", "toolbox.version", "toolbox.systemMetrics",
+        "toolbox.listPorts", "toolbox.portInUse"
       ],
       "partial": [
+        { "operation": "sandbox.create", "reason": "inline image builds (`buildInfo`) are refused — name a Platinum template through `snapshot` instead. A `volumes` array and the network fields no longer cause a refusal" },
         { "operation": "sandbox.setAutoArchiveInterval", "reason": "minute values round up to Platinum day granularity" },
         { "operation": "sandbox.setAutoDeleteInterval", "reason": "minute values round up to Platinum day granularity" },
-        { "operation": "process.codeRun", "reason": "text output only; chart artifacts are empty" }
+        { "operation": "process.executeCommand", "reason": "`result` is the combined stdout+stderr delivered after the command exits, not streamed; `artifacts.charts` is always empty" },
+        { "operation": "process.codeRun", "reason": "`result` is the combined stdout+stderr delivered after the snippet exits; `artifacts.charts` is always empty — no chart artifact is ever extracted. `python` and `javascript` run; `typescript` is refused with 501 because no TypeScript runtime exists in the run-code set and executing it as JavaScript would fail on the first type annotation" },
+        { "operation": "files.replace", "reason": "the pattern is a regular expression, matching the vendor contract; a path that does not exist is a per-file failure rather than a silent success" },
+        { "operation": "volumes.attach", "reason": "only the volume id is honored. `subpath` is refused: a volume attaches whole, so a narrowed mount cannot be enforced and honoring the id alone would expose everything the volume holds. `mountPath` is refused when it disagrees with the volume's own mount path, which is fixed at volume-create time" },
+        { "operation": "files.bulkDownload", "reason": "capped at 64 paths and 128 MiB per request; a batch over either cap is refused rather than truncated" }
       ],
       "unsupported": [
-        "process.sessions", "process.pty", "computerUse", "lsp", "git", "objectStorage", "snapshots", "volumes"
+        {
+          "operation": "process.sessions",
+          "reason": "guest exec SIGKILLs the whole process group when the call returns, so no process survives between calls for a named session to attach to"
+        },
+        {
+          "operation": "process.pty",
+          "reason": "vendor PTY sessions are named and survive a reconnect; ours dies with the connection, has no resize path, and returns no exit code"
+        },
+        {
+          "operation": "sandbox.setLabels",
+          "reason": "no native backing for PUT /labels — `PATCH /:id` is rename-only and labels are settable only at create"
+        },
+        {
+          "operation": "git",
+          "reason": "no platform capability at any layer"
+        },
+        {
+          "operation": "lsp",
+          "reason": "no platform capability at any layer"
+        },
+        {
+          "operation": "computerUse",
+          "reason": "no platform capability at any layer"
+        },
+        {
+          "operation": "secrets",
+          "reason": "Platinum org secrets are transform-only: the value is injected by the host egress proxy into an allowlisted request header and never reaches the guest — no environment variable, no placeholder, no file — so the vendor's env-var injection model cannot be honored"
+        },
+        {
+          "operation": "snapshots",
+          "reason": "the vendor's snapshot registry (create/list/activate a named image) has no native equivalent; `snapshot` on create selects a Platinum template instead"
+        },
+        {
+          "operation": "objectStorage",
+          "reason": "no tenant-facing object storage API exists at any layer"
+        },
+        {
+          "operation": "volumes.manage",
+          "reason": "the standalone volume create/list/delete API is not served on this surface; Platinum volumes are managed through the native API"
+        }
       ]
     }
   }

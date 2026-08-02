@@ -4,6 +4,7 @@ import { toNeutralState } from './core/state';
 import { rowToNeutral } from './core/sandboxService';
 import * as e2b from './e2b/map';
 import * as dt from './daytona/adapters';
+import { normalizeNetwork } from '../api/network';
 import type { NeutralSandbox } from './core/types';
 
 const sampleRow = {
@@ -96,5 +97,122 @@ describe('daytona adapters', () => {
     expect(s.networkBlockAll).toBe(false);
     expect(s.organizationId).toBe('org_test');
     expect(s.toolboxProxyUrl).toBe('https://toolbox.example.dev');
+  });
+});
+
+// Every field below used to be a hardcoded constant on the response. These
+// assert each one now tracks the row it claims to describe.
+describe('daytona response fields track real state', () => {
+  const base = () => rowToNeutral(sampleRow) as NeutralSandbox;
+  const map = (n: any) => dt.toDaytonaSandbox(n, 'sbx.example.dev', 'https://toolbox.example.dev', 'org_test');
+  const withMeta = (metadata: Record<string, unknown>) => ({ ...base(), metadata });
+  const denyAll = { v: 2, allow: [], deny: ['0.0.0.0/0'], domains: [], allowDns: [], rules: [], proxy: false };
+
+  it('public is true only when a port is exposed without a token', () => {
+    expect(map(base()).public).toBe(false);
+    expect(map(withMeta({ exposures: { '3000': { public: false, has_token: true, generation: 0 } } })).public).toBe(false);
+    expect(map(withMeta({ exposures: { '3000': { public: true, has_token: false, generation: 0 } } })).public).toBe(true);
+    // one public port among token-gated ones still makes the sandbox public
+    expect(map(withMeta({
+      exposures: { '3000': { public: false, has_token: true }, '8080': { public: true, has_token: false } },
+    })).public).toBe(true);
+    // the create response carries `exposed[]` rather than metadata.exposures
+    expect(map({ ...base(), exposed: [{ port: 80, url: 'https://x/', public: true }] }).public).toBe(true);
+    expect(map({ ...base(), exposed: [{ port: 80, url: 'https://x/', public: false }] }).public).toBe(false);
+  });
+
+  it('networkBlockAll is derived from the stored egress policy', () => {
+    expect(map(base()).networkBlockAll).toBe(false);              // no policy ⇒ open
+    expect(map(withMeta({ network: denyAll })).networkBlockAll).toBe(true);
+    // an allow-list under default-deny is NOT block-all
+    expect(map(withMeta({ network: { ...denyAll, allow: ['10.0.0.0/8'] } })).networkBlockAll).toBe(false);
+    expect(map(withMeta({
+      network: { ...denyAll, domains: ['example.com'], allowDns: ['1.1.1.1/32'], proxy: true },
+    })).networkBlockAll).toBe(false);
+    // default-allow with a few blocked CIDRs is not block-all either
+    expect(map(withMeta({ network: { ...denyAll, deny: ['10.0.0.0/8'] } })).networkBlockAll).toBe(false);
+    // legacy metadata.egress rows are read too
+    expect(map(withMeta({ egress: { mode: 'deny', cidrs: [] } })).networkBlockAll).toBe(true);
+    expect(map(withMeta({ egress: { mode: 'allow', cidrs: ['10.0.0.0/8'] } })).networkBlockAll).toBe(false);
+  });
+
+  it('survives a malformed policy on caller-writable metadata', () => {
+    // metadata is caller-writable, so a hand-planted metadata.network must not
+    // throw and take the whole list page down with it.
+    for (const network of [{ v: 2, rules: 'nope' }, { v: 2, rules: [null] }, { v: 2 }, 'not-an-object']) {
+      expect(map(withMeta({ network })).networkBlockAll).toBe(false);
+    }
+    expect(map({ ...base(), metadata: undefined }).networkBlockAll).toBe(false);
+  });
+
+  it('does not report the org-secret bootstrap lockdown as block-all', () => {
+    // CP-authored default-deny half; the policy in force also carries the
+    // derived domains that make the credential's host reachable.
+    expect(map(withMeta({ network: { ...denyAll, source: 'org-secrets-create-v1' } })).networkBlockAll).toBe(false);
+    // the same lockdown WITHOUT the marker is a real tenant block-all
+    expect(map(withMeta({ network: denyAll })).networkBlockAll).toBe(true);
+  });
+
+  it('gpu reports the allocation on the row', () => {
+    expect(map(base()).gpu).toBe(0);                              // no GPU allocated
+    expect(map({ ...base(), gpus: 2 }).gpu).toBe(2);
+  });
+
+  it('never invents a toolbox language label', () => {
+    expect((map(base()).labels as Record<string, string>)['daytona.code.toolbox.language']).toBeUndefined();
+    // a label the caller actually supplied is preserved verbatim
+    const supplied = map(withMeta({ 'daytona.code.toolbox.language': 'node' })).labels as Record<string, string>;
+    expect(supplied['daytona.code.toolbox.language']).toBe('node');
+  });
+
+  it('user is the guest user every sandbox actually runs as', () => {
+    expect(map(base()).user).toBe('root');
+  });
+});
+
+describe('daytona create mapping: volumes + network', () => {
+  it('maps networkBlockAll onto a deny-all policy', () => {
+    expect(dt.toNeutralCreate({ snapshot: 'pt-base', networkBlockAll: true }).network)
+      .toEqual({ deny_out: ['0.0.0.0/0'] });
+  });
+
+  it('maps both allow-lists onto allow_out under default-deny', () => {
+    expect(dt.toNeutralCreate({ networkAllowList: '10.0.0.0/8, 1.2.3.4/32', domainAllowList: 'example.com' }).network)
+      .toEqual({ allow_out: ['10.0.0.0/8', '1.2.3.4/32', 'example.com'], deny_out: ['0.0.0.0/0'] });
+    // array form (client versions differ) maps identically
+    expect(dt.toNeutralCreate({ networkAllowList: ['10.0.0.0/8'] }).network)
+      .toEqual({ allow_out: ['10.0.0.0/8'], deny_out: ['0.0.0.0/0'] });
+  });
+
+  it('block-all wins over a contradictory allow-list', () => {
+    expect(dt.toNeutralCreate({ networkBlockAll: true, networkAllowList: '10.0.0.0/8' }).network)
+      .toEqual({ deny_out: ['0.0.0.0/0'] });
+  });
+
+  it('emits no policy when none was requested', () => {
+    expect(dt.toNeutralCreate({ snapshot: 'pt-base' }).network).toBeUndefined();
+    expect(dt.toNeutralCreate({ networkBlockAll: false }).network).toBeUndefined();
+    expect(dt.toNeutralCreate({ networkAllowList: '' }).network).toBeUndefined();
+  });
+
+  it('maps volumes to native volume ids (mount paths belong to the volume row)', () => {
+    expect(dt.toNeutralCreate({ volumes: [{ volumeId: 'vol_1', mountPath: '/data' }, { volumeId: 'vol_2' }] }).volumeIds)
+      .toEqual(['vol_1', 'vol_2']);
+    expect(dt.toNeutralCreate({ volumes: ['vol_3'] }).volumeIds).toEqual(['vol_3']);
+    expect(dt.toNeutralCreate({ snapshot: 'pt-base' }).volumeIds).toBeUndefined();
+    expect(dt.toNeutralCreate({ volumes: [] }).volumeIds).toBeUndefined();
+    expect(dt.toNeutralCreate({ volumes: [{ mountPath: '/data' }] }).volumeIds).toBeUndefined();
+  });
+
+  // The two halves have to agree: what create stores must read back as what the
+  // caller asked for. normalizeNetwork is the real validator the native route runs.
+  it('round-trips create policy -> stored policy -> response flag', () => {
+    const stored = (body: any) => normalizeNetwork({ network: dt.toNeutralCreate(body).network });
+    const flag = (metadata: Record<string, unknown>) =>
+      dt.toDaytonaSandbox({ ...(rowToNeutral(sampleRow) as NeutralSandbox), metadata } as any, 'd', 't', 'o').networkBlockAll;
+
+    expect(flag({ network: stored({ networkBlockAll: true }) })).toBe(true);
+    expect(flag({ network: stored({ networkAllowList: '10.0.0.0/8' }) })).toBe(false);
+    expect(flag({ network: stored({ domainAllowList: 'example.com' }) })).toBe(false);
   });
 });
