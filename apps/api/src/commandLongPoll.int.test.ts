@@ -200,3 +200,61 @@ describe('the claim itself is unchanged', () => {
     await pg!`DELETE FROM hosts WHERE id = ${other}`;
   });
 });
+
+describe('visibility: a wakeup is only emitted when the row is COMMITTED', () => {
+  // THE RULE. enqueueHostCommand signals a waiting host, but a signal is only useful if
+  // the reader can SEE the row. Inside a caller's transaction the INSERT is invisible
+  // until COMMIT, so a wakeup fired there is CONSUMED before the data exists: the waiter
+  // claims nothing, re-arms for a fresh window, and the now-committed command waits that
+  // whole window out. That is a LOST wakeup, not a late one — the "random 30s create"
+  // failure shape this system has been bitten by before.
+  //
+  // Hence: wake when there is no transaction (the INSERT autocommits), stay silent when
+  // there is one, and let that caller signal after it commits. Exactly one call site in
+  // the codebase enqueues inside a transaction (reconciler.ts, wedged-build re-dispatch)
+  // and it does exactly that.
+
+  dbTest('NO transaction: the enqueue wakes a waiting host', async () => {
+    const { enqueueHostCommand } = await import('./hostCommandPolicy');
+    const waiter = waitForWork(hostId, 5_000);
+    await Bun.sleep(20);
+    await enqueueHostCommand({ hostId, sandboxId: sbxId, op: 'sandbox.stop', payload: { sandboxId: sbxId } });
+    expect(await waiter).toBe(true);                 // woken, and the row is visible
+    expect((await claim(hostId)).length).toBeGreaterThan(0);
+  });
+
+  dbTest('INSIDE a transaction: NO wakeup is emitted', async () => {
+    // The decisive assertion. If this regresses, delivery still works — the wait timeout
+    // catches it — but a create can silently stall for a whole wait window, which is
+    // exactly the bug class we are avoiding.
+    const { enqueueHostCommand } = await import('./hostCommandPolicy');
+    const { db } = await import('./db/client');
+
+    const waiter = waitForWork(hostId, 700);
+    await Bun.sleep(20);
+    await (db as any).transaction(async (tx: any) => {
+      await enqueueHostCommand({ hostId, sandboxId: sbxId, op: 'sandbox.stop', payload: { sandboxId: sbxId } }, tx);
+    });
+    // No signal was emitted, so the waiter runs out its (short) window rather than being
+    // woken mid-transaction into an empty claim.
+    expect(await waiter).toBe(false);
+
+    // …and the command is still delivered: the timeout is the correctness backstop.
+    expect((await claim(hostId)).length).toBeGreaterThan(0);
+  });
+
+  dbTest('a transactional caller CAN wake explicitly after committing', async () => {
+    // The pattern reconciler.ts uses: enqueue in the tx, signal once it has committed.
+    const { enqueueHostCommand } = await import('./hostCommandPolicy');
+    const { db } = await import('./db/client');
+
+    const waiter = waitForWork(hostId, 5_000);
+    await Bun.sleep(20);
+    await (db as any).transaction(async (tx: any) => {
+      await enqueueHostCommand({ hostId, sandboxId: sbxId, op: 'sandbox.stop', payload: { sandboxId: sbxId } }, tx);
+    });
+    wakeHost(hostId);                                 // post-commit, as the real caller does
+    expect(await waiter).toBe(true);
+    expect((await claim(hostId)).length).toBeGreaterThan(0);
+  });
+});

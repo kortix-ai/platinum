@@ -38,6 +38,7 @@ import { pingInvm, hasInFlightExec, type PingResult } from './invmAgent';
 import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
 import { releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
 import { enqueueHostCommand } from './hostCommandPolicy';
+import { wakeHost } from './commandWake';
 import {
   BUILD_PRODUCING_OPS_SQL,
   BUILD_SECRET_PAYLOAD_FIELDS,
@@ -3092,6 +3093,11 @@ export async function reconcileWedgedTemplateBuilds(): Promise<void> {
         reenqueued = true;
       });
       if (!reenqueued) continue;
+      // POST-COMMIT WAKE. This is the one enqueue in the codebase that runs inside a
+      // transaction, so enqueueHostCommand deliberately does NOT signal (it would be
+      // consumed before the row is visible — see the comment there). Signal here, where
+      // the COMMIT has happened and a woken host is guaranteed to find the row.
+      wakeHost(host.id);
       const attempt = attemptsSoFar + 1;
       recordHostEvent({
         hostId: host.id,

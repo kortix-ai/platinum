@@ -338,14 +338,20 @@ export async function enqueueHostCommand(args: EnqueueArgs, tx?: any): Promise<s
     visibilityTimeoutS: args.visibilityTimeoutS ?? policy.visibilityTimeoutS,
     maxAttempts:        args.maxAttempts        ?? policy.maxAttempts,
   });
-  // Wake any host long-polling for work. Fire-and-forget by construction (see
-  // commandWake.ts): the command is already durable, and a missed wakeup costs one
-  // wait window, never a lost command.
+  // Wake any host long-polling for work — but ONLY when the row is already VISIBLE to
+  // a reader. With no transaction the INSERT above autocommits, so a woken host will
+  // find it. Inside a caller's transaction the row stays invisible until COMMIT, and a
+  // wakeup fired here would be CONSUMED before the data exists: the waiter claims
+  // nothing, re-arms, and the now-committed command waits out a whole new window. That
+  // is a lost wakeup, not a late one, and it is the "random 30s create" failure shape
+  // this system has been bitten by before.
   //
-  // NOTE: when dbOrTx is a transaction this fires BEFORE commit, so a woken host can
-  // race ahead and see nothing. That is harmless — the claim query finds no row, the
-  // host re-enters the wait, and the post-commit state is picked up by the next wakeup
-  // or the wait timeout. Waking early is strictly better than not waking at all.
-  wakeHost(args.hostId);
+  // So transactional callers own their own signal and must call wakeHost() AFTER the
+  // transaction commits. There is exactly one such call site today
+  // (reconciler.ts, the wedged-build re-dispatch) and it does.
+  //
+  // Fire-and-forget by construction (see commandWake.ts): the command is already
+  // durable, and a missed wakeup costs one wait window of latency, never a command.
+  if (!tx) wakeHost(args.hostId);
   return id;
 }

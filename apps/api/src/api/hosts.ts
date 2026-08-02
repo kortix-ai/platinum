@@ -1540,23 +1540,24 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // parser (Go's json.Decoder included), so the payload is unaffected.
         controller.enqueue(new TextEncoder().encode(' '));
         try {
-          await waitForWork(id, waitMs, c.req.raw.signal);
+          const woken = await waitForWork(id, waitMs, c.req.raw.signal);
+          void woken;
+
           // Client gone (agent restarted, proxy dropped it, CP draining)? Do NOT claim.
           // Claiming marks rows in_progress for a receiver that no longer exists, and they
           // then sit un-acked until the 3 s redelivery window — so every dropped poll would
           // add 3 s to a command's delivery. Pinned by the disconnect test in
-          // commandLongPoll.int.test.ts, which failed exactly this way before the guard.
-          const out = c.req.raw.signal?.aborted
-            ? []
-            // Re-claim whether woken or timed out: the wakeup bus is in-process, so a
-            // command enqueued by the other blue-green colour never signals us. The
-            // timeout IS the correctness backstop; the wakeup is only the fast path.
-            : await claim();
+          // commandLongPoll.int.test.ts, which failed exactly this way without the guard.
+          //
+          // Otherwise claim whether we were woken or timed out: the wakeup bus is
+          // in-process, so a command enqueued by the other blue-green colour never signals
+          // us. The timeout IS the correctness backstop; the wakeup is only the fast path.
+          const out = c.req.raw.signal?.aborted ? [] : await claim();
           controller.enqueue(new TextEncoder().encode(JSON.stringify(out)));
         } catch {
           // Any failure mid-wait yields an empty batch rather than a torn body: the agent
-          // treats it as "no work", re-polls, and nothing is lost — the rows were never
-          // claimed.
+          // treats it as "no work" and re-polls, and nothing is lost — on this path the
+          // rows were never claimed.
           controller.enqueue(new TextEncoder().encode('[]'));
         } finally {
           controller.close();
