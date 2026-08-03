@@ -40,6 +40,33 @@ if [ "${PT_NO_BUILD:-0}" != "1" ]; then
   VERSION="$VERSION" infra/build-host-binaries.sh
 fi
 
+# 1b. The binaries in dist/ must actually BE the version we are about to label
+# them with. PT_NO_BUILD ships whatever is already in dist/, while step 3 stamps
+# PT_SOURCE_VERSION from the current git sha — so a stale dist/ gets deployed
+# wearing a fresh label, and the lie is invisible until a host misbehaves.
+#
+# That is not hypothetical. On 2026-08-03 prod node-4 was installed FRESH and
+# came up on a 2026-07-14 agent: the CP bundle was a Jul-14 build labelled
+# git:70d330fe0e02 (Aug 2). Three weeks of host fixes missing — the cas.gc op
+# (so its sweeps failed with "unknown op"), the build cgroup EBUSY fix, the /dev
+# runtime capability guard. node-1/node-2 were fine only because they are rolled
+# by the CI workflow, which always builds from source. Every host INSTALLED from
+# the CP inherited the stale binary.
+#
+# The version is compiled in via -ldflags, so read it back and fail loudly on a
+# mismatch. A host bootstrapping from the wrong code is worth stopping a deploy.
+for bin in host-agent invm-agent; do
+  [ -f "dist/$bin" ] || continue
+  built=$(go version -m "dist/$bin" 2>/dev/null | grep -m1 -oE 'main\.agentVersion=[^" ]+' | cut -d= -f2)
+  [ -n "$built" ] || built=$(strings "dist/$bin" 2>/dev/null | grep -m1 -oE 'git:[0-9a-f]{12}[^ ]*')
+  if [ -n "$built" ] && [ "$built" != "$VERSION" ]; then
+    echo "ERROR: dist/$bin was built at '$built' but this deploy labels the bundle '$VERSION'." >&2
+    echo "       Newly installed hosts would bootstrap '$built' while the CP claims '$VERSION'." >&2
+    echo "       Rebuild (drop PT_NO_BUILD=1) or check out the matching commit." >&2
+    exit 1
+  fi
+done
+
 # 2+3. Stage + swap each CP node SEQUENTIALLY. Rolling node-by-node behind a
 # load balancer is safe because (a) each node's own swap is zero-downtime
 # (cp-swap.sh: SO_REUSEPORT blue-green, never unbinds :3000) so the node stays
