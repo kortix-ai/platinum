@@ -128,22 +128,36 @@ export async function liveManifestKeys(): Promise<LiveManifest[]> {
   // US manifest key out of the EU bucket, 404s, and — being fail-closed —
   // ABORTS THE ENTIRE FLEET-WIDE SWEEP, permanently, from the day the first US
   // template exists. No-op today: regionScope() is `true` until PT_REGION is set.
-  // myDatacenters() is null until PT_REGION is set, and `dcs ?? []` with the
-  // `dcs === null` short-circuit keeps the single-region query BYTE-IDENTICAL
-  // to before — the filter is inert rather than merely permissive.
+  // PT_REGION IS ALREADY SET in both prod and dev (eu-west), so this filter is
+  // ACTIVE — not dormant. It matches everything today only because every host
+  // and sandbox sits in an eu-west datacenter.
+  //
+  // A NULL or empty region MUST be treated as ours. This is a GC live set: an
+  // over-inclusive set merely fails to reclaim something, while an
+  // under-inclusive one DELETES DATA. `'' = ANY(ARRAY[...])` is false, so
+  // without this clause an unregioned row drops out of the live set and the S3
+  // sweep frees its chunks — permanently, because for an ARCHIVED sandbox S3 is
+  // the only copy.
+  //
+  // Not hypothetical: prod carries sbx_01KYK6HNFFXRJR0ZGWZY6XR26C, archived,
+  // region '', WITH snap refs. Caught before this shipped. Fail-open here is
+  // the same discipline the rest of the module already applies (the non-empty
+  // guard, the 48h safety window, the abort on any unreadable manifest).
   const dcs = myDatacenters();
   const tpls = (await sql`
     SELECT manifest_s3_key AS key FROM templates
      WHERE manifest_s3_key IS NOT NULL AND state IN ('ready','building')
        AND name NOT LIKE '%__deleted%'
-       AND (${dcs === null} OR region = ANY(${dcs ?? []}::text[]))`) as any[];
+       AND (${dcs === null} OR region IS NULL OR region = ''
+            OR region = ANY(${dcs ?? []}::text[]))`) as any[];
   const snaps = (await sql`
     SELECT snap_refs_bucket AS bucket, snap_refs_rootfs_key AS rootfs, snap_refs_mem_key AS mem,
            (state <> 'archived') AS pin_local
       FROM sandboxes
      WHERE deleted_at IS NULL
        AND (snap_refs_rootfs_key IS NOT NULL OR snap_refs_mem_key IS NOT NULL)
-       AND (${dcs === null} OR region = ANY(${dcs ?? []}::text[]))`) as any[];
+       AND (${dcs === null} OR region IS NULL OR region = ''
+            OR region = ANY(${dcs ?? []}::text[]))`) as any[];
   const out: LiveManifest[] = [];
   for (const t of tpls) out.push({ bucket: null, key: t.key, pinLocal: true });
   for (const s of snaps) {

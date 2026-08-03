@@ -34,7 +34,8 @@ async function liveTemplateKeys(dcs: string[] | null): Promise<string[]> {
     SELECT manifest_s3_key AS key FROM templates
      WHERE manifest_s3_key IS NOT NULL AND state IN ('ready','building')
        AND name NOT LIKE '%__deleted%'
-       AND (${dcs === null} OR region = ANY(${dcs ?? []}::text[]))`;
+       AND (${dcs === null} OR region IS NULL OR region = ''
+            OR region = ANY(${dcs ?? []}::text[]))`;
   return rows.map((r: any) => r.key);
 }
 
@@ -98,14 +99,23 @@ describe('the live set is scoped to the sweeping CP', () => {
     expect(keys).toContain(k2);        // NOT filtered when unscoped
   });
 
-  dbTest('a template with a NULL region is excluded once scoped — and that is deliberate', async () => {
-    // A region-less template cannot be attributed to a bucket, so a scoped
-    // sweep must not assume it is local. Prod has zero such rows today; if any
-    // appear they must be backfilled before a second region exists, which is
-    // exactly the fail-OPEN default the architecture doc flags.
+  dbTest('DATA LOSS GUARD: a NULL-region row is INCLUDED, never filtered out', async () => {
+    // The bug this pins, caught before it shipped. PT_REGION is already set in
+    // prod and dev, so the filter is ACTIVE — and `'' = ANY(ARRAY[...])` is
+    // false, so an unregioned row dropped out of the live set and the S3 sweep
+    // would free its chunks. For an ARCHIVED sandbox S3 is the ONLY copy, so
+    // that is permanent customer data loss. Prod carries exactly such a row:
+    // sbx_01KYK6HNFFXRJR0ZGWZY6XR26C, archived, region '', with snap refs.
+    //
+    // A GC live set must fail OPEN: over-inclusive merely declines to reclaim,
+    // under-inclusive deletes data.
     const nullKey = `prod/templates/nullregion_${Date.now()}/manifest.json`;
+    const emptyKey = `prod/templates/emptyregion_${Date.now()}/manifest.json`;
     await template(null, nullKey);
-    expect(await liveTemplateKeys(['eu-west', 'nl-ams'])).not.toContain(nullKey);
+    await template('', emptyKey);
+    const scoped = await liveTemplateKeys(['eu-west', 'nl-ams']);
+    expect(scoped).toContain(nullKey);
+    expect(scoped).toContain(emptyKey);
     expect(await liveTemplateKeys(null)).toContain(nullKey);
   });
 });
@@ -128,7 +138,8 @@ describe('sandbox snap manifests are scoped the same way', () => {
       SELECT snap_refs_rootfs_key AS k FROM sandboxes
        WHERE deleted_at IS NULL
          AND (snap_refs_rootfs_key IS NOT NULL OR snap_refs_mem_key IS NOT NULL)
-         AND (${false} OR region = ANY(${['eu-west', 'fr-par', 'nl-ams']}::text[]))`;
+         AND (${false} OR region IS NULL OR region = ''
+              OR region = ANY(${['eu-west', 'fr-par', 'nl-ams']}::text[]))`;
     const keys = rows.map((r: any) => r.k);
     expect(keys).toContain(`snaps/${eu}/rootfs.json`);
     expect(keys).not.toContain(`snaps/${us}/rootfs.json`);
