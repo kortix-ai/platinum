@@ -691,6 +691,7 @@ async function exposePorts(
   sbxMetadata: any,
   sbxExposedPorts: number[] | null,
   reqs: ExposeReq[],
+  sbxDatacenter?: string | null,
 ): Promise<ExposedPort[]> {
   if (reqs.length === 0) return [];
   const sbxDomain = (process.env.PT_SBX_DOMAIN ?? '').toLowerCase().replace(/^\.+|\.+$/g, '');
@@ -699,6 +700,35 @@ async function exposePorts(
   const portSuffix = isStdPort ? '' : `:${publicPort}`;
   const scheme = publicPort === 80 ? 'http' : 'https';
   const shortId = sbxId.replace(/^sbx_/, '').toLowerCase();
+  // Region label: `<port>-<shortid>.<region>.<domain>`.
+  //
+  // The point is that DNS alone routes a preview to the control plane that owns
+  // the sandbox — no lookup, no cross-region proxy hop. Without it, a US preview
+  // arriving at EU DNS has to be resolved and proxied back across the Atlantic
+  // (~87 ms each way), forever, for every URL ever issued in the flat shape.
+  //
+  // PUBLIC region, not the datacenter. sandboxes.region stores the DC (nl-ams);
+  // the public region (eu-west) spans several DCs, so labelling with the DC
+  // would change a sandbox's public URL when it moves between fr-par and nl-ams
+  // inside the same region. Same translation the read path does (see toApi).
+  //
+  // Additive: both matchSandboxHost (sandboxProxy.ts) and the host edge's
+  // parseHost read ONLY the first label, so previously-issued flat URLs keep
+  // resolving and this needs no migration.
+  //
+  // A DNS wildcard matches exactly ONE label, so *.sbx.<dom> does NOT cover
+  // this. Bringing up a new public region REQUIRES its own
+  // `*.<region>.sbx.<dom>` record + Caddy site block, alongside its hosts —
+  // otherwise URLs minted for it resolve nowhere. Falls back to the flat shape
+  // when the sandbox has no region yet, so an unplaced box still gets a URL.
+  // publicRegionForDatacenter PASSES THROUGH an unrecognised datacenter (it
+  // returns the input, so the read path can surface an odd value rather than
+  // hide it). A DNS label cannot do that: `.not-a-real-dc.sbx.<dom>` has no
+  // record and no certificate, so the preview would resolve nowhere. Only label
+  // with a value that is genuinely a public region; anything else degrades to
+  // the flat shape, which always resolves.
+  const resolvedRegion = publicRegionForDatacenter(sbxDatacenter ?? null);
+  const regionLabel = resolvedRegion && isPublicRegion(resolvedRegion) ? `.${resolvedRegion}` : '';
   const meta: any = { ...(sbxMetadata ?? {}) };
   meta.exposures = { ...(meta.exposures ?? {}) };
   const ports = new Set<number>(sbxExposedPorts ?? []);
@@ -710,7 +740,7 @@ async function exposePorts(
     const generation = Math.max(prev.generation ?? 0, revokedGen);
     let url: string;
     if (sbxDomain) {
-      url = `${scheme}://${req.port}-${shortId}.${sbxDomain}${portSuffix}/`;
+      url = `${scheme}://${req.port}-${shortId}${regionLabel}.${sbxDomain}${portSuffix}/`;
     } else {
       const publicHost = process.env.PUBLIC_HOST_IP ?? '127.0.0.1';
       url = `http://${req.port}-${shortId}.${publicHost}.nip.io${portSuffix}/`;
@@ -2216,9 +2246,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     let exposed: ExposedPort[] | undefined;
     if (body.expose && body.expose.length && finalState === 'running') {
-      const [latest] = await db.select({ metadata: sandboxes.metadata, exposedPorts: sandboxes.exposedPorts })
+      const [latest] = await db.select({ metadata: sandboxes.metadata, exposedPorts: sandboxes.exposedPorts, region: sandboxes.region })
         .from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
-      exposed = await exposePorts(sbxId, latest?.metadata, latest?.exposedPorts ?? null, body.expose);
+      exposed = await exposePorts(sbxId, latest?.metadata, latest?.exposedPorts ?? null, body.expose, latest?.region ?? null);
     }
     const created = { id: sbxId, name: body.name ?? null, state: finalState, host_id: placement.hostId, via: useRestore ? 'restore' : 'cold-boot' };
     // Response fidelity for a later replay. Stored WITHOUT the `exposed` array:
@@ -4244,7 +4274,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running' }, 409);
 
-    const [out] = await exposePorts(id, sbx.metadata, sbx.exposedPorts ?? null, [body]);
+    const [out] = await exposePorts(id, sbx.metadata, sbx.exposedPorts ?? null, [body], sbx.region ?? null);
     await audit(auth, 'sandbox.expose', id, c);
     return c.json({ url: out.url, port: out.port, sandbox_id: id, token: out.token, public: out.public });
   })

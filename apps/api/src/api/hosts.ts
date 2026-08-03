@@ -9,6 +9,7 @@ import { eq, and, or, sql, ne, isNull, inArray, gt, lt } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
 import { enqueueHostCommand } from '../hostCommandPolicy';
+import { isKnownDatacenter, isPublicRegion } from '../regions';
 import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion, isBenignCommandFailure } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames } from '../seedBaker';
@@ -708,6 +709,20 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(body.providerId         ? { providerId:         body.providerId }         : {}),
       },
     });
+    // Surface a host that registered into a region we don't recognise. The
+    // agent defaults REGION to "fr-par" when unset, so a mis-provisioned or
+    // legacy host can claim a region it isn't in — which silently mis-places
+    // workloads and splits the snapshot-compat family. host-install.sh now
+    // refuses to install without an explicit region; this catches everything
+    // that predates it, or that registers by some other path. Logged, not
+    // rejected: refusing the registration would strand a host that is otherwise
+    // healthy, and the family normalisation below already contains the damage.
+    if (body.region && !isKnownDatacenter(body.region) && !isPublicRegion(body.region)) {
+      console.warn(
+        `[hosts] ${id} registered with region='${body.region}', which is not a known datacenter ` +
+        `or public region — it will not match region-scoped placement. Check PROVIDER_REGION/REGION on that host.`,
+      );
+    }
     // Keep the family's region suffix pinned to the row's authoritative region.
     // See familyForRegion above: the agent defaults REGION to "fr-par" when it
     // is unset, and a re-register overwrites family but not region, so a host

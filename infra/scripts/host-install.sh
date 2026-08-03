@@ -40,7 +40,19 @@ PROVIDER="${PROVIDER:-manual}"
 PROVIDER_INSTANCE_ID="${PROVIDER_INSTANCE_ID:-}"
 PROVIDER_REGION="${PROVIDER_REGION:-}"
 PROVIDER_ID="${PROVIDER_ID:-}"
-REGION="${PROVIDER_REGION:-fr-par}"
+# A host MUST declare where it physically is. This used to default to `fr-par`,
+# which is how prod ended up with node-1/node-2 reporting fr-par while sitting in
+# nl-ams: the region feeds hosts.region AND the host-agent's snapshot-compat
+# `family` (vendor-microarch-region), so a wrong value silently split three
+# identical machines in one rack into two incompatible families — node-4 could
+# take fresh creates but was excluded from every resume, and migrations between
+# them were refused. In a multi-region fleet the same default would register a US
+# box as EU and hand it EU workloads.
+#
+# Failing the install is recoverable in seconds (pass the var). A silently
+# mis-regioned host is not: it looks healthy and misbehaves weeks later.
+: "${PROVIDER_REGION:?host must declare its region — set PROVIDER_REGION (e.g. PROVIDER_REGION=nl-ams). It sets hosts.region and the snapshot-compat family; a wrong value silently mis-places workloads.}"
+REGION="$PROVIDER_REGION"
 ZONE="${PT_ZONE:-${REGION}-1}"
 
 log() { printf '\033[36m▶\033[0m %s\n' "$*"; }
