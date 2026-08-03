@@ -528,6 +528,39 @@ async function bootstrapClaimDenied(id: string): Promise<{ status: 409 | 400; er
   };
 }
 
+/**
+ * Re-point a host-agent-computed family at the region the CP considers
+ * authoritative.
+ *
+ * family is `<vendor>-<microarch>-<region>` and gates two things: the
+ * scheduler's exact-match placement filter, and migrationCompatReason (which
+ * strips the trailing `-<hosts.region>` to recover the microarch). Both break
+ * when the family's region suffix disagrees with hosts.region.
+ *
+ * They disagreed in prod. host-agent resolves `region = envOr("REGION",
+ * "fr-par")`, and node-1/node-2 had no REGION in /etc/platinum/host.env — so
+ * they silently classified as `amd-siena-fr-par` while sitting in nl-ams. A
+ * re-register overwrites family but NOT region, so the mismatch persisted. The
+ * effect: node-4 (correctly `amd-siena-nl-ams`) shared no family with the other
+ * two, so it could take fresh creates but was excluded from every resume, and
+ * migrations between them were refused outright — identical EPYC 8434P hosts,
+ * same rack, treated as incompatible silicon.
+ *
+ * The agent tells us which region it used, so the suffix strip is unambiguous
+ * even though microarchs contain dashes themselves (skylake-sp, icelake-sp) and
+ * splitting the string would not be.
+ *
+ * Returns the family unchanged when there is nothing to fix or when the shape
+ * isn't recognised — this normalises a known drift, it does not invent labels.
+ */
+export function familyForRegion(family: string, agentRegion: string, authoritativeRegion: string): string {
+  if (!family || !agentRegion || !authoritativeRegion) return family;
+  if (agentRegion === authoritativeRegion) return family;
+  const suffix = `-${agentRegion}`;
+  if (!family.endsWith(suffix)) return family;
+  return `${family.slice(0, -suffix.length)}-${authoritativeRegion}`;
+}
+
 export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/register', async (c) => {
@@ -675,6 +708,23 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(body.providerId         ? { providerId:         body.providerId }         : {}),
       },
     });
+    // Keep the family's region suffix pinned to the row's authoritative region.
+    // See familyForRegion above: the agent defaults REGION to "fr-par" when it
+    // is unset, and a re-register overwrites family but not region, so a host
+    // can silently classify into a region it is not in and stop sharing a
+    // family with its own rack-mates. Only fires on the drift case.
+    if (body.family && body.region) {
+      const [cur] = await db.select({ region: hosts.region, family: hosts.family })
+        .from(hosts).where(eq(hosts.id, id)).limit(1);
+      const fixed = familyForRegion(body.family, body.region, cur?.region ?? '');
+      if (cur && fixed !== cur.family) {
+        console.warn(
+          `[hosts] ${id} reported region=${body.region} family=${body.family} but its region is ` +
+          `${cur.region} — storing family=${fixed} so scheduling and migration still match its rack-mates`,
+        );
+        await db.update(hosts).set({ family: fixed }).where(eq(hosts.id, id));
+      }
+    }
     if (bs) {
       // Consume the bootstrap token ATOMICALLY — claim it only if still unused.
       // authenticate() checks used_at, but that read is separated from this
