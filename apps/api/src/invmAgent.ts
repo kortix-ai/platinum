@@ -15,6 +15,7 @@ import { networkInterfaces } from "node:os";
 import { join } from "node:path";
 import { db } from "./db/client";
 import { sandboxes, hosts } from "./db/schema";
+import { myDatacenters } from "./regions";
 import { sql as sqlExpr } from "drizzle-orm";
 
 const GUEST_PORT = 18047;
@@ -29,6 +30,14 @@ const VM_DATA_ROOT = process.env.PT_VM_DATA_ROOT ?? "/var/platinum/data/vms";
 // Cache by sandboxId for 5s — the host assignment doesn't change in normal
 // operation (only on host-loss reschedule), and re-querying Postgres on every
 // /exec call would be silly.
+/** Thrown when a CP is asked to dial a host outside its own region. A distinct
+ *  type so the router can turn it into a 421/redirect once CP→CP proxying
+ *  exists, instead of a generic 500. */
+export class CrossRegionDialError extends Error {
+  readonly code = 'cross_region_dial';
+  constructor(message: string) { super(message); this.name = 'CrossRegionDialError'; }
+}
+
 const PROXY_PORT = parseInt(process.env.PT_VSOCK_PROXY_PORT ?? "18048");
 const _proxyCache = new Map<string, { url: string; until: number }>();
 const PROXY_CACHE_TTL_MS = 5000;
@@ -37,12 +46,34 @@ async function vsockProxyURLFor(sandboxId: string): Promise<string> {
   const cached = _proxyCache.get(sandboxId);
   if (cached && cached.until > now) return cached.url;
   const rows = await db.execute(sqlExpr`
-    SELECT h.public_ip, h.internal_ip
+    SELECT h.public_ip, h.internal_ip, h.region
       FROM ${sandboxes} s
       JOIN ${hosts} h ON h.id = s.host_id
      WHERE s.id = ${sandboxId}
      LIMIT 1
-  `) as Array<{ public_ip: string; internal_ip: string | null }>;
+  `) as Array<{ public_ip: string; internal_ip: string | null; region: string | null }>;
+  // A CP dials ONLY hosts in its own region. Refuse loudly rather than build a
+  // URL we should never open.
+  //
+  // Why refuse instead of allowing a slow path: the dial prefers the host's
+  // PRIVATE address, and private ranges are per-region. A US CP resolving an EU
+  // sandbox would build https://172.16.4.3:18048 and reach whatever answers on
+  // 172.16.4.3 *in the US* — a live US host, not a timeout. Silently talking to
+  // the wrong machine is far worse than an error, and the two other guards
+  // (per-host nft allowlist, disjoint ranges) are defence in depth, not a
+  // substitute for not trying.
+  //
+  // No-op in a single-region fleet: myDatacenters() is null until PT_REGION is
+  // set, so this cannot fire today.
+  const dcs = myDatacenters();
+  const hostRegion = rows[0]?.region ?? null;
+  if (dcs && hostRegion && !dcs.includes(hostRegion)) {
+    throw new CrossRegionDialError(
+      `sandbox ${sandboxId} lives on a host in '${hostRegion}', which this control plane ` +
+      `(datacenters: ${dcs.join(',')}) does not serve — the request must be routed to that ` +
+      `region's control plane, not dialled from here`,
+    );
+  }
   // Prefer the host's private-network IP when present (lower latency, no public
   // egress, traffic isolated off the public internet). Falls back to public_ip
   // when no private network is configured, so non-PN deployments are unchanged.
