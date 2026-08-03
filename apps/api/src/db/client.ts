@@ -12,9 +12,26 @@ if (process.env.PT_PRODUCTION === '1' && url === DEFAULT_URL) {
 //   max:64           — at 50-concurrent /sandboxes load each request needs
 //                      ~2 connections. 20 was too tight; 64 gives headroom
 //                      on a 60GB box. Override via PT_DB_POOL_MAX.
-//   max_lifetime:1800 — cycle each connection every 30 min to free Postgres'
-//                       per-connection prepared-statement plan cache. Without
-//                       this, sustained-load connections never recycle.
+//   max_lifetime:120  — WAS 1800 (30 min), for the plan-cache reason below. That
+//                       is also how long a WRITE-DEAD connection stays in the
+//                       pool. On 2026-08-03 PlanetScale moved the primary and
+//                       some pooled connections kept landing on a read-only
+//                       backend: the CP logged `cannot execute UPDATE/INSERT in
+//                       a read-only transaction` 593 times in 20 minutes —
+//                       heartbeats, command polls, the reconciler cycle,
+//                       seed-baker and leader-lease renewal all failing — while
+//                       a FRESH connection wrote fine and pg_is_in_recovery()
+//                       was false. Nothing evicts a poisoned connection, so the
+//                       blast radius was bounded only by max_lifetime.
+//                       120s keeps the plan-cache recycling (its original
+//                       purpose) and bounds a repeat to ~2 minutes instead of
+//                       ~30. At a ~15-connection pool that is ~7 reconnects a
+//                       minute, which the pooler absorbs.
+//                       This is a MITIGATION, not the fix: the real fix is to
+//                       detect SQLSTATE 25006 and evict that connection
+//                       immediately (research/multiregion/01-two-region-
+//                       architecture.md, Phase 0.1), which also stops a second
+//                       CP from split-braining on leader.ts:115-121.
 //   connect_timeout:5  — fail fast on DB unreachable; CP returns 503 instead
 //                        of hanging Bun's event loop.
 //   statement_timeout  — per-session runaway-query cap. Set SERVER-SIDE
@@ -25,7 +42,7 @@ if (process.env.PT_PRODUCTION === '1' && url === DEFAULT_URL) {
 const poolMax = parseInt(process.env.PT_DB_POOL_MAX ?? '64');
 const baseOpts = {
   idle_timeout: 30,
-  max_lifetime: 60 * 30,
+  max_lifetime: 120,
   connect_timeout: 5,
   // PlanetScale/PSBouncer (transaction pooler) can't reuse server-side prepared
   // statements across pooled connections — disable them. Harmless on a direct
