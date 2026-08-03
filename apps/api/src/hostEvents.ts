@@ -48,6 +48,8 @@ export type HostEventKind =
   | 'boot_health_drain'       // (legacy) host auto-drained on cold-boot failures — replaced by boot_health_cordon (drain cold-migrates → SSH wedge)
   | 'boot_health_cordon'      // host auto-CORDONED: cold-boot failures spanned N distinct templates (reversible, self-heals, no migration)
   | 'slow_boot_cordon'        // host auto-cordoned: ≥2 sandboxes stuck starting/provisioning (no internal_ip) past the deadline → can't boot guests
+  | 'host_reset_cordon'       // host auto-cordoned: hard-reset detected (phantom_reaped burst ≥4 VMs in one minute) → hardware fault suspected, STICKY until an operator clears it
+  | 'host_reset_drain'        // host auto-draining: ≥2 hard-resets in 30d with a healthy same-family peer → stopped sandboxes evacuate to other machines
   | 'disk_pressure_cordon'    // host auto-cordoned: disk usedPct crossed the hard-floor (default 90%) → refuse new placement
   | 'host_uncordoned'         // cordoned host recovered (no stuck boots + disk back under the low-water mark) → returns to scheduling
   | 'template_build_wedged'   // reconciler terminalized a template stuck in state='building' whose build cmd is no longer live → state='failed'

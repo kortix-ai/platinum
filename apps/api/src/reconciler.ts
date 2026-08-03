@@ -1495,6 +1495,93 @@ async function cycle(): Promise<void> {
         captureException(new Error(msg), { hostId: r.id, kind: slow ? 'slow_boot_cordon' : 'disk_pressure_cordon' } as any);
       }
     }
+    // 1.6b) HARDWARE-RESET CONTAINMENT — cordon, then self-offload.
+    //
+    // A host whose CPU is failing hard-resets, takes every running VM with it,
+    // and comes BACK in ~3.5 min. That is shorter than the 5-min "mark lost"
+    // threshold, so §1.5 never fires and the host keeps taking placements as if
+    // nothing happened. prod node-2 did this SIX times between 2026-07-05 and
+    // 08-02 (BERT: "event severity: fatal", "IA32/X64 processor error",
+    // "Error Structure Type: cache error", Processor Context Corrupt) while
+    // still receiving ~37% of creates.
+    //
+    // The reliable signature is not the heartbeat gap — it is the orphaned VMs.
+    // A reset ALWAYS phantom-reaps every box that was running on it, in one
+    // burst. Real bursts on prod were 13 and 10 in a single minute; the only
+    // other phantom_reaped event in 7 days was an isolated 1. >=4 separates
+    // them with a wide margin.
+    //
+    // Two stages, proportionate to the evidence:
+    //   1 burst  -> CORDON. Stop sending new work. One reset could be a power
+    //              blip, and a cordon costs nothing but placement on one host.
+    //   2 bursts -> DRAIN. A pattern, not an accident. state='draining' hands
+    //              the host to the drain loop below, which cold-migrates its
+    //              stopped sandboxes (those with S3 snap refs) onto healthy
+    //              hosts at a bounded rate. Running boxes are deliberately left
+    //              alone: moving them is disruptive, and if the host does reset
+    //              they are restored from backup by §1.52 anyway.
+    //
+    // The cordon is STICKY — excluded from the un-cordon sweep below, exactly
+    // like cgroup_isolation. Disk and boot health say nothing about whether a
+    // CPU is throwing uncorrected cache errors, and silicon does not heal. An
+    // operator clears it (after an RMA), or the host stays out of rotation.
+    //
+    // Never drains the last host: requires a healthy, uncordoned, same-family
+    // peer to move onto, or the box would be evacuated to nowhere.
+    const RESET_BURST_MIN_VMS = 4;
+    const resetHosts = await db.execute(sql`
+      WITH bursts AS (
+        SELECT e.host_id, date_trunc('minute', e.ts) AS minute, count(*) AS lost
+          FROM host_events e
+         WHERE e.kind = 'phantom_reaped'
+           AND e.ts > NOW() - INTERVAL '30 days'
+         GROUP BY 1, 2
+        HAVING count(*) >= ${RESET_BURST_MIN_VMS}
+      ), agg AS (
+        SELECT host_id, count(*)::int AS resets, max(minute) AS last_reset, max(lost)::int AS worst
+          FROM bursts GROUP BY 1
+      )
+      SELECT h.id, agg.resets, agg.last_reset, agg.worst, h.state,
+             COALESCE(h.metadata->>'cordonReason', '') AS cordon_reason,
+             (SELECT count(*) FROM hosts p
+               WHERE p.id <> h.id AND p.state = 'ready'
+                 AND COALESCE(p.metadata->>'cordoned', '') <> 'true'
+                 AND p.family = h.family
+                 AND p.last_heartbeat > NOW() - INTERVAL '90 seconds')::int AS healthy_peers
+        FROM agg JOIN hosts h ON h.id = agg.host_id
+       WHERE h.state IN ('ready', 'draining')
+         AND ${regionScope(sql`h.region`)}
+    `);
+    for (const r of (resetHosts as any[])) {
+      const resets = Number(r.resets);
+      const peers = Number(r.healthy_peers);
+      const { recordHostEvent } = await import('./hostEvents');
+      const { captureException } = await import('./observability');
+      if (r.cordon_reason !== 'host_reset') {
+        const msg = `host cordoned: ${resets} hard-reset(s) in 30d (worst lost ${r.worst} running sandboxes in one minute) — `
+          + `hardware fault suspected; excluded from new placement until an operator clears it`;
+        await db.execute(sql`
+          UPDATE hosts SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+            'cordoned', 'true', 'cordonReason', 'host_reset', 'cordonedAt', now()::text)
+           WHERE id = ${r.id}`);
+        console.warn(`[reconciler] CORDON host ${r.id} — ${msg}`);
+        recordHostEvent({ hostId: r.id as string, kind: 'host_reset_cordon', severity: 'error', message: msg,
+          context: { resets, worstBurst: Number(r.worst), lastReset: r.last_reset } });
+        captureException(new Error(msg), { hostId: r.id, kind: 'host_reset_cordon' } as any);
+      }
+      if (resets >= 2 && r.state === 'ready' && peers > 0) {
+        await db.execute(sql`UPDATE hosts SET state = 'draining' WHERE id = ${r.id} AND state = 'ready'`);
+        const msg = `host draining automatically: ${resets} hard-resets in 30d with ${peers} healthy peer(s) — `
+          + `evacuating stopped sandboxes to other machines (running boxes stay; §1.52 restores them from backup if it resets again)`;
+        console.warn(`[reconciler] AUTO-DRAIN host ${r.id} — ${msg}`);
+        recordHostEvent({ hostId: r.id as string, kind: 'host_reset_drain', severity: 'error', message: msg,
+          context: { resets, healthyPeers: peers } });
+        captureException(new Error(msg), { hostId: r.id, kind: 'host_reset_drain' } as any);
+      } else if (resets >= 2 && r.state === 'ready' && peers === 0) {
+        console.warn(`[reconciler] host ${r.id} has ${resets} resets but NO healthy same-family peer — cordoned only, not drained (nowhere to evacuate to)`);
+      }
+    }
+
     const uncordoned = await db.execute(sql`
       WITH health AS (
         SELECT h.id, ${stuckBootsExpr} AS stuck_boots,
@@ -1511,6 +1598,10 @@ async function cycle(): Promise<void> {
            -- lifted only by the host reporting vmSlice=true on a heartbeat
            -- (see cgroupIsolationCordon in api/hosts.ts).
            AND COALESCE(h.metadata->>'cordonReason', '') <> 'cgroup_isolation'
+           -- Nor is a hardware-reset cordon ours to clear. Disk and boot health
+           -- say nothing about a CPU throwing uncorrected cache errors, and
+           -- silicon does not heal. Cleared by an operator, after an RMA.
+           AND COALESCE(h.metadata->>'cordonReason', '') <> 'host_reset'
            AND ${regionScope(sql`h.region`)}
       )
       UPDATE hosts h
