@@ -1898,16 +1898,16 @@ func handle(ctx context.Context, c hostCommand) {
 			// template into S3, it sends the manifest key + expected size so the
 			// host-agent can fetch it on demand. Legacy templates leave these
 			// empty and rely on rootfsPath being present locally (host-pinned).
-			TemplateID     string `json:"templateId,omitempty"`
-			ManifestS3Key  string `json:"manifestS3Key,omitempty"`
+			TemplateID    string `json:"templateId,omitempty"`
+			ManifestS3Key string `json:"manifestS3Key,omitempty"`
 			// Which bucket the manifest lives in. Empty means "use this host's
 			// own PT_S3_BUCKET" — the single-bucket behaviour, unchanged. Once
 			// a second region exists this is what stops a US host resolving an
 			// EU-built manifest key against its own regional bucket and 404ing
 			// at materialize.
 			ManifestS3Bucket string `json:"manifestS3Bucket,omitempty"`
-			TotalSizeBytes int64  `json:"totalSizeBytes,omitempty"`
-			Volumes        []struct {
+			TotalSizeBytes   int64  `json:"totalSizeBytes,omitempty"`
+			Volumes          []struct {
 				ID          string `json:"id"`
 				BackingPath string `json:"backingPath"`
 				MountPath   string `json:"mountPath"`
