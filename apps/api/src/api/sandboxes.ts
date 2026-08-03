@@ -3226,6 +3226,94 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (cmd?.status !== 'done') return stillUnarchiving(c, id, targetHostId, unCmd);
     }
 
+    // STOPPED BOX ON A DEAD HOST — re-place it from its S3 stop-snap.
+    //
+    // The branch above rescues an ARCHIVED sandbox whose host is gone, because
+    // it keys on archive_s3_key. A merely STOPPED one fell through it and kept
+    // targetHostId = the dead host, so /start enqueued onto a corpse and the
+    // caller got `503 capacity — host saturated` forever: a message about RAM
+    // for what is actually host loss. Measured on prod 2026-08-03: 238 stopped
+    // sandboxes, 236 of them carrying snap_refs — i.e. the S3 material to
+    // re-place them was already in hand and already in the /start payload.
+    // reconciler §1.5 failover doesn't cover them either (running/starting/
+    // resuming only), and /resume is an alias for /start, so there was no route
+    // back for a stopped box whose host died.
+    //
+    // Same shape as the archived rescue, with the stop-snap instead of the
+    // tarball: schedule a compatible host, have it pull the snap from S3
+    // (sandbox.fetch_snap — the migration fast path, which does NOT need the
+    // source host alive because it reads S3), rebind, then fall through to the
+    // normal start, which now finds the stop-snap locally.
+    //
+    // Three guards, each load-bearing:
+    //   FAMILY  — a stop-snap is a CH memory image; restoring across
+    //             microarchitectures dies with CpuidCheckCompatibility. Pin to
+    //             the source host's family exactly as the archived path does.
+    //   FRESH   — refs older than stopped_at describe a PRIOR stop, so
+    //             restoring them would resurrect pre-stop memory. Identical
+    //             predicate to migration.ts.
+    //   S3      — the target must actually be S3-configured, or fetch_snap
+    //             cannot resolve the chunks.
+    // Anything unmet: leave the box on its original host and let the normal
+    // path report, rather than silently landing it somewhere it can't restore.
+    //
+    // The fetch is awaited INLINE (this is a synchronous /start), so it gets the
+    // 45 s inline budget rather than migration's 10 min cap. A large cold pull
+    // can exceed that. On timeout we deliberately do NOT rebind: the row stays
+    // on its original host and the request fails as it does today — but the
+    // fetch keeps running and warms the target's chunk cache, so the retry hits
+    // mostly-local chunks and completes fast. Self-healing across attempts, and
+    // at no point is the row pointed at a host that cannot restore it.
+    if (!needsUnarchive && sbx.hostId && sbx.snapRefsRootfsKey && sbx.snapRefsMemKey) {
+      const [origHost] = await db.select().from(hosts).where(eq(hosts.id, sbx.hostId)).limit(1);
+      const origAlive = origHost && origHost.state === 'ready'
+        && origHost.lastHeartbeat
+        && (Date.now() - new Date(origHost.lastHeartbeat).getTime() < 60_000)
+        && Number(origHost.secretPolicyV ?? 0) >= minSecretPolicyV;
+      const refsFresh = !!(sbx.snapRefsUploadedAt
+        && (!sbx.stoppedAt || sbx.snapRefsUploadedAt >= sbx.stoppedAt));
+      if (!origAlive && refsFresh) {
+        try {
+          const sched = await schedule({
+            cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
+            gpus: sbx.gpus ?? 0,
+            region: normalizeToPublicRegion(sbx.region) ?? undefined,
+            family: origHost?.family || null,
+            minSecretPolicyV,
+          });
+          const [tgt] = sched
+            ? await db.select().from(hosts).where(eq(hosts.id, sched.hostId)).limit(1)
+            : [undefined as any];
+          if (sched && tgt && (tgt.metadata as any)?.s3Configured) {
+            const fetchCmd = await enqueueHostCommand({
+              hostId: sched.hostId, sandboxId: id, op: 'sandbox.fetch_snap',
+              payload: {
+                sandboxId: id,
+                refs: {
+                  rootfsManifestKey: sbx.snapRefsRootfsKey,
+                  rootfsSizeBytes:   sbx.snapRefsRootfsSize ?? 0,
+                  memManifestKey:    sbx.snapRefsMemKey,
+                  memSizeBytes:      sbx.snapRefsMemSize ?? 0,
+                  sidecarS3Key:      sbx.snapRefsSidecarKey ?? '',
+                  s3Bucket:          sbx.snapRefsBucket ?? '',
+                },
+              },
+            });
+            const fetched = await waitForCommand(fetchCmd, UNARCHIVE_INLINE_WAIT_MS);
+            if (fetched?.status === 'done') {
+              await db.update(sandboxes).set({ hostId: sched.hostId }).where(eq(sandboxes.id, id));
+              invalidateSbx(id);
+              console.warn(`[start] ${id}: host ${sbx.hostId} is not ready — re-placed on ${sched.hostId} from its S3 stop-snap`);
+            } else {
+              console.warn(`[start] ${id}: fetch_snap to ${sched.hostId} did not complete (cmd=${fetchCmd}); leaving on ${sbx.hostId}`);
+            }
+          }
+        } catch (e: any) {
+          console.warn(`[start] ${id}: dead-host re-placement failed (${e?.message ?? e}); leaving on ${sbx.hostId}`);
+        }
+      }
+    }
+
     // Re-load to pick up any host_id rebind from the unarchive branch above.
     const [fresh] = await db.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
     // Resuming re-enters the org resource pool (a stopped box had freed it). Check
