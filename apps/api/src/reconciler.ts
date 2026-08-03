@@ -1495,6 +1495,46 @@ async function cycle(): Promise<void> {
         captureException(new Error(msg), { hostId: r.id, kind: slow ? 'slow_boot_cordon' : 'disk_pressure_cordon' } as any);
       }
     }
+    const uncordoned = await db.execute(sql`
+      WITH health AS (
+        SELECT h.id, ${stuckBootsExpr} AS stuck_boots,
+               COALESCE((1 - (h.metadata->'diskUsage'->>'fsAvailBytes')::float
+                            / NULLIF((h.metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) AS disk_pct,
+               (SELECT count(*) FROM host_events e
+                 WHERE e.host_id = h.id AND e.kind = 'failed_start' AND e.severity = 'error'
+                   AND e.ts > NOW() - INTERVAL '10 minutes')::int AS recent_fails
+          FROM hosts h
+         WHERE h.state = 'ready'
+           AND (h.metadata->>'cordoned') = 'true'
+           -- A cgroup-isolation cordon is NOT ours to clear: disk and boot
+           -- health say nothing about whether pt-vms.slice is loaded. It is
+           -- lifted only by the host reporting vmSlice=true on a heartbeat
+           -- (see cgroupIsolationCordon in api/hosts.ts).
+           AND COALESCE(h.metadata->>'cordonReason', '') <> 'cgroup_isolation'
+           -- Nor is a hardware-reset cordon ours to clear. Disk and boot health
+           -- say nothing about a CPU throwing uncorrected cache errors, and
+           -- silicon does not heal. Cleared by an operator, after an RMA.
+           AND COALESCE(h.metadata->>'cordonReason', '') <> 'host_reset'
+           AND ${regionScope(sql`h.region`)}
+      )
+      UPDATE hosts h
+         SET metadata = (COALESCE(h.metadata, '{}'::jsonb) - 'cordoned' - 'cordonReason' - 'cordonedAt')
+        FROM health
+       WHERE h.id = health.id
+         AND health.stuck_boots = 0
+         AND health.disk_pct < 82
+         AND health.recent_fails = 0
+      RETURNING h.id
+    `);
+    if ((uncordoned as any[]).length) {
+      const { recordHostEvent } = await import('./hostEvents');
+      for (const r of (uncordoned as any[])) {
+        console.log(`[reconciler] UNCORDON host ${r.id} — recovered (no stuck boots, disk < 82%) → back in scheduling`);
+        recordHostEvent({ hostId: r.id, kind: 'host_uncordoned', severity: 'info', message: 'cordoned host recovered → returned to scheduling' });
+      }
+    }
+  }
+
     // 1.6b) HARDWARE-RESET CONTAINMENT — cordon, then self-offload.
     //
     // A host whose CPU is failing hard-resets, takes every running VM with it,
@@ -1581,46 +1621,6 @@ async function cycle(): Promise<void> {
         console.warn(`[reconciler] host ${r.id} has ${resets} resets but NO healthy same-family peer — cordoned only, not drained (nowhere to evacuate to)`);
       }
     }
-
-    const uncordoned = await db.execute(sql`
-      WITH health AS (
-        SELECT h.id, ${stuckBootsExpr} AS stuck_boots,
-               COALESCE((1 - (h.metadata->'diskUsage'->>'fsAvailBytes')::float
-                            / NULLIF((h.metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) AS disk_pct,
-               (SELECT count(*) FROM host_events e
-                 WHERE e.host_id = h.id AND e.kind = 'failed_start' AND e.severity = 'error'
-                   AND e.ts > NOW() - INTERVAL '10 minutes')::int AS recent_fails
-          FROM hosts h
-         WHERE h.state = 'ready'
-           AND (h.metadata->>'cordoned') = 'true'
-           -- A cgroup-isolation cordon is NOT ours to clear: disk and boot
-           -- health say nothing about whether pt-vms.slice is loaded. It is
-           -- lifted only by the host reporting vmSlice=true on a heartbeat
-           -- (see cgroupIsolationCordon in api/hosts.ts).
-           AND COALESCE(h.metadata->>'cordonReason', '') <> 'cgroup_isolation'
-           -- Nor is a hardware-reset cordon ours to clear. Disk and boot health
-           -- say nothing about a CPU throwing uncorrected cache errors, and
-           -- silicon does not heal. Cleared by an operator, after an RMA.
-           AND COALESCE(h.metadata->>'cordonReason', '') <> 'host_reset'
-           AND ${regionScope(sql`h.region`)}
-      )
-      UPDATE hosts h
-         SET metadata = (COALESCE(h.metadata, '{}'::jsonb) - 'cordoned' - 'cordonReason' - 'cordonedAt')
-        FROM health
-       WHERE h.id = health.id
-         AND health.stuck_boots = 0
-         AND health.disk_pct < 82
-         AND health.recent_fails = 0
-      RETURNING h.id
-    `);
-    if ((uncordoned as any[]).length) {
-      const { recordHostEvent } = await import('./hostEvents');
-      for (const r of (uncordoned as any[])) {
-        console.log(`[reconciler] UNCORDON host ${r.id} — recovered (no stuck boots, disk < 82%) → back in scheduling`);
-        recordHostEvent({ hostId: r.id, kind: 'host_uncordoned', severity: 'info', message: 'cordoned host recovered → returned to scheduling' });
-      }
-    }
-  }
 
   // 3.6) Continuous backup of running sandboxes. See claimDueBackups().
   const backupRows = await claimDueBackups();
