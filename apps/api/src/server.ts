@@ -1686,6 +1686,12 @@ app.get('/metrics', async (c) => {
 // pinned. Absent/true pinLocal means pin, so an old host-agent that ignores
 // the field keeps the old conservative behaviour.
 app.post('/internal/gc/chunk-manifests', async (c) => {
+  // liveManifestKeys() is already region-scoped to THIS control plane's
+  // datacenters (casGC.ts), which is what a host in this region needs: its
+  // local sweep is fail-closed, so handing it a manifest it cannot fetch —
+  // another region's template key, resolved against its own regional bucket —
+  // would abort that host's sweep every cycle and it would never reclaim disk
+  // again. Inert in a single-region fleet.
   return c.json({ manifests: await liveManifestKeys() });
 });
 // Manual trigger for the S3 CAS chunk sweep (the global counterpart to the

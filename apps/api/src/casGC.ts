@@ -50,6 +50,7 @@
 
 import { sql } from './db/client';
 import { isLeader } from './leader';
+import { myDatacenters } from './regions';
 
 // Mirror the host GC's 24h, doubled for the S3 path because the stakes are
 // permanent loss rather than a re-fetch. No env knob — this is a safety floor,
@@ -121,16 +122,28 @@ function makeClient(cfg: S3Cfg): any {
 export type LiveManifest = { bucket: string | null; key: string; pinLocal: boolean };
 
 export async function liveManifestKeys(): Promise<LiveManifest[]> {
+  // Region-scoped. A template built in another region has its manifest in THAT
+  // region's bucket, so this CP can neither read it nor is it responsible for
+  // the chunks it references. Without this filter the sweep tries to fetch a
+  // US manifest key out of the EU bucket, 404s, and — being fail-closed —
+  // ABORTS THE ENTIRE FLEET-WIDE SWEEP, permanently, from the day the first US
+  // template exists. No-op today: regionScope() is `true` until PT_REGION is set.
+  // myDatacenters() is null until PT_REGION is set, and `dcs ?? []` with the
+  // `dcs === null` short-circuit keeps the single-region query BYTE-IDENTICAL
+  // to before — the filter is inert rather than merely permissive.
+  const dcs = myDatacenters();
   const tpls = (await sql`
     SELECT manifest_s3_key AS key FROM templates
      WHERE manifest_s3_key IS NOT NULL AND state IN ('ready','building')
-       AND name NOT LIKE '%__deleted%'`) as any[];
+       AND name NOT LIKE '%__deleted%'
+       AND (${dcs === null} OR region = ANY(${dcs ?? []}::text[]))`) as any[];
   const snaps = (await sql`
     SELECT snap_refs_bucket AS bucket, snap_refs_rootfs_key AS rootfs, snap_refs_mem_key AS mem,
            (state <> 'archived') AS pin_local
       FROM sandboxes
      WHERE deleted_at IS NULL
-       AND (snap_refs_rootfs_key IS NOT NULL OR snap_refs_mem_key IS NOT NULL)`) as any[];
+       AND (snap_refs_rootfs_key IS NOT NULL OR snap_refs_mem_key IS NOT NULL)
+       AND (${dcs === null} OR region = ANY(${dcs ?? []}::text[]))`) as any[];
   const out: LiveManifest[] = [];
   for (const t of tpls) out.push({ bucket: null, key: t.key, pinLocal: true });
   for (const s of snaps) {
@@ -188,11 +201,19 @@ export async function runCasChunkGc(opts: { dryRun: boolean }): Promise<CasGcRes
   const clientFor = (bucket: string | null): any =>
     !bucket || bucket === cfg.bucket ? defClient : makeClient({ ...cfg, bucket });
   for (const m of manifests) {
-    if (m.bucket && m.bucket !== cfg.bucket) otherBuckets.add(m.bucket);
+    // A manifest in ANOTHER region's bucket is not ours to read, and not ours
+    // to protect: with region-local storage its chunks live in that bucket too,
+    // so nothing it references can be in the prefix we delete from. Skip it and
+    // record the bucket. Previously we fetched it and a failure aborted the
+    // whole sweep — which is precisely how a second region would have silently
+    // stopped all garbage collection fleet-wide.
+    if (m.bucket && m.bucket !== cfg.bucket) { otherBuckets.add(m.bucket); continue; }
     let text: string;
     try {
       text = await clientFor(m.bucket).file(m.key).text();
     } catch (e: any) {
+      // A manifest in OUR OWN bucket that we cannot read still aborts: the live
+      // set would be incomplete and we would delete chunks that are in use.
       return { ...base, reason: `manifest fetch ${m.bucket ?? cfg.bucket}/${m.key} failed (abort, fail-closed): ${e?.message ?? e}`, ms: Date.now() - t0 };
     }
     let chunks: unknown;
