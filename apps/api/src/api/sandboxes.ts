@@ -35,7 +35,7 @@ import {
 } from '../scheduler';
 import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
-import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter } from '../regions';
+import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion } from '../regions';
 import { scopedSandboxIds } from '../sandboxScope';
 import { sweepFailedSandboxes } from '../sweepFailed';
 
@@ -146,7 +146,13 @@ export function deriveRuntimeReadiness(sbx: any): { runtime_ready: boolean | nul
 
 const withPublicRegion = <T extends { region?: string | null }>(s: T): T & { datacenter: string | null; agent_ready: boolean | null; runtime_ready: boolean | null; runtime_reason: string | null } => {
   const rr = deriveRuntimeReadiness(s as any);
-  return { ...s, region: publicRegionForDatacenter(s.region ?? null) as any, datacenter: (s.region ?? null) as string | null, agent_ready: deriveAgentReady(s as any), runtime_ready: rr.runtime_ready, runtime_reason: rr.runtime_reason };
+  const pub = publicRegionForDatacenter(s.region ?? null);
+  // api_url tells the client which control plane owns this sandbox. Today it is
+  // the same apex for every sandbox (inert until PT_REGIONAL_API=1 and the
+  // regional DNS exists), but shipping the FIELD now means SDKs can pin to it
+  // before a second region exists — so deployed clients already route correctly
+  // on the day it appears, instead of needing a coordinated upgrade.
+  return { ...s, region: pub as any, datacenter: (s.region ?? null) as string | null, api_url: apiOriginForRegion(pub), agent_ready: deriveAgentReady(s as any), runtime_ready: rr.runtime_ready, runtime_reason: rr.runtime_reason };
 };
 
 // Optional human-friendly sandbox label. Letters,
