@@ -20,8 +20,16 @@ test('scheduler hostHealthGate refuses on disk + load + cordon (not just cpu%)',
   expect(s).toContain('fsAvailBytes');    // … computed (1 - fsAvail/fsTotal)×100
   expect(s).toContain('fsTotalBytes');    // … NOT a usedPct field (that's vmDisk)
   expect(s).toContain('90');              // … at the 90% hard-floor (raw literal)
-  expect(s).toContain('loadAvg1');        // load saturation …
-  expect(s).toContain('cpu_total');       // … per-core (loadAvg1 / cpu_total)
+  expect(s).toContain("'load1'");         // load saturation …
+  expect(s).toContain('cpu_total');       // … per-core (load1 / cpu_total)
+  // This assertion used to read toContain('loadAvg1') — and THAT IS WHY THE BUG
+  // SURVIVED. Nothing writes `loadAvg1`; api/hosts.ts writes `md.load1` from the
+  // heartbeat's loadAvg1 FIELD, and /metrics + the admin panel both read
+  // `load1`. So COALESCE(NULL, 0) made the predicate unconditionally true and
+  // the gate never once refused a placement — while this test happily fenced the
+  // wrong key in place. Verified on prod 2026-08-03: load1 populated on all
+  // three hosts, loadAvg1 NULL on all three.
+  expect(s).not.toContain('loadAvg1');
   expect(s).toContain('cordoned');        // reconciler cordon flag excluded
   // Fail-OPEN on the new signals: a missing metric COALESCEs to a passing value,
   // so a metadata gap can never refuse the whole fleet (0 <= 90, 0 <= load cap).
@@ -90,4 +98,17 @@ test('reconciler cordon: symptom-based, metadata-flag (not drain), self-healing'
   expect(/disk_pct < 82/.test(seg)).toBe(true);
   expect(seg).toContain("'slow_boot_cordon'");
   expect(seg).toContain("'host_uncordoned'");
+});
+
+// The gate reads a metadata key that something else has to WRITE. Nothing in the
+// type system connects those two, which is exactly how they drifted for months.
+// Pin the contract: whatever key the gate reads must be the key the heartbeat
+// handler writes.
+test('the load key the gate reads is the key the heartbeat writes', () => {
+  const gate = render(hostHealthGate());
+  const hostsSrc = readFileSync(join(import.meta.dir, 'api', 'hosts.ts'), 'utf8');
+  const readKey = gate.match(/metadata->>'([a-zA-Z0-9_]*load[a-zA-Z0-9_]*)'/i)?.[1];
+  expect(readKey).toBeTruthy();
+  // The writer assigns `md.<key> = ...` in the heartbeat handler.
+  expect(hostsSrc).toContain(`md.${readKey}`);
 });

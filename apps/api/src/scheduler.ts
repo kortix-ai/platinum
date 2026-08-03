@@ -105,8 +105,14 @@ export const hostCpuRefusePct = (): number => cfgNumber(K.CPU_REFUSE_PCT);
 //   - disk hard-floor: used% > 90, computed (1 - fsAvail/fsTotal)×100 — the host
 //     ships diskUsage.{fsTotalBytes,fsAvailBytes} (NOT a usedPct field; that's
 //     vmDisk, the guest disk). Matches the disk-pressure archive's own formula.
-//   - load saturation: loadAvg1 > 1.5 × cpu_total  (catches I/O-starved hosts
-//     whose cpu% reads low while the run-queue is deep)
+//   - load saturation: load1 > 1.5 × cpu_total  (catches I/O-starved hosts
+//     whose cpu% reads low while the run-queue is deep). The metadata key is
+//     `load1` — api/hosts.ts writes `md.load1` from the heartbeat's loadAvg1
+//     field, and /metrics + the admin panel both read `load1`. This predicate
+//     read `loadAvg1`, which NOTHING writes, so COALESCE(NULL, 0) made it
+//     unconditionally true: the gate added after the archive storm had never
+//     once refused a placement. Verified on prod 2026-08-03 — load1 populated
+//     on all three hosts, loadAvg1 NULL on all three.
 //   - cordoned: the reconciler set metadata.cordoned='true' (slow-boot / disk).
 // Thresholds are hardcoded on purpose (not operator knobs). Callers embed this
 // after their capacity/region/family predicates.
@@ -115,7 +121,7 @@ export const hostHealthGate = () => sql`
     AND COALESCE(proxy_reachable, true)
     AND COALESCE((1 - (metadata->'diskUsage'->>'fsAvailBytes')::float
                     / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) <= 90
-    AND COALESCE((metadata->>'loadAvg1')::float, 0) <= cpu_total * 1.5
+    AND COALESCE((metadata->>'load1')::float, 0) <= cpu_total * 1.5
     AND COALESCE(metadata->>'cordoned', '') <> 'true'`;
 
 // Per-sandbox WORST-CASE rootfs footprint, in bytes. A sandbox's rootfs.ext4 is

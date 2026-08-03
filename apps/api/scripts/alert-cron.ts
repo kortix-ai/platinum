@@ -66,7 +66,13 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     queueBacklogMin:      num('PT_ALERT_QUEUE_BACKLOG_MIN', 2),
     failedWindowMin:      num('PT_ALERT_FAILED_WINDOW_MIN', 5),
     failedCountThreshold: num('PT_ALERT_FAILED_COUNT', 5),
-    diskFullPct:          num('PT_ALERT_DISK_FULL_PCT', 90),
+    // 85 = the point the host's own emergency reclaim engages
+    // (diskPressureHighWaterPct, disk_reclaim.go). 90 was the CORDON point, so
+    // the alert arrived after the fleet had already started refusing placement.
+    // The ladder below it is 78 (cold-evict low-water) and 80 (auto-archive
+    // escalation); 85 is the first rung that means "the gentle paths did not
+    // keep up".
+    diskFullPct:          num('PT_ALERT_DISK_FULL_PCT', 85),
     // 20/hour of ONE identical error class. Well above routine noise (a handful
     // of transient build retries) and far below the ~14/hour × 48h bleeds that
     // went unseen — those trip it inside the first two hours.
@@ -130,6 +136,16 @@ export interface Metrics {
   // Same window caught 813 archive-upload deadline failures. Counts the LARGEST
   // single repeated error class over a full hour, fleet-wide.
   recurringFailure: number;
+  // Added 2026-08-03. A host hard-reset (node-2 throws fatal uncorrected CPU
+  // cache errors every ~7-10 days) takes every VM on the box with it, but the
+  // outage is ~3.5 min — SHORTER than it looks detectable. host_silent needs a
+  // 3-min-stale heartbeat and the cron ticks every 2 min, so the condition is
+  // true for only ~30 s and a sampler misses it roughly 3 times in 4. This is
+  // edge-triggered instead: a crash ALWAYS orphans its running VMs, and the
+  // reaper records one phantom_reaped per VM. Real bursts on prod were 13 and
+  // 10 in a single minute (node-2, Aug 2 and Aug 1); the only other event in 7
+  // days was an isolated 1. Largest single-host burst in one minute.
+  hostVmLoss: number;
   // Added 2026-07-27. Every check above watches INFRASTRUCTURE — hosts, queues,
   // commands, disk. None watched whether users were being turned away, and those
   // are different events: a refused create writes an audit_events row and nothing
@@ -209,9 +225,20 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
         WHERE status = 'pending' AND created_at < now() - make_interval(mins => ${cfg.queueBacklogMin})`],
     ['failedCommands', sql`SELECT count(*)::int AS n FROM host_commands
         WHERE status = 'failed' AND finished_at > now() - make_interval(mins => ${cfg.failedWindowMin})`],
+    // REAL filesystem usage, not allocation. This read
+    // `disk_allocated_gb / disk_total_gb`, which is wrong twice over:
+    // allocation only counts RUNNING sandboxes (238 of prod's 269 live rows are
+    // stopped, and stopped frees the reservation), and `disk_total_gb` is
+    // `df --output=avail` — AVAILABLE space, not total. Measured 2026-08-03:
+    // the predicate read 9.1% on node-1 while df said 52.1%. It could not fire,
+    // which left the entire band unwatched — 78% (cold-evict low-water), 80%
+    // (auto-archive escalation), 85% (host emergency reclaim), 90% (cordon).
+    // Same expression `cordonedOrDiskCrit` below already uses.
     ['fullHosts', sql`SELECT count(*)::int AS n FROM hosts
-        WHERE state = 'ready' AND disk_total_gb > 0
-          AND disk_allocated_gb::float / disk_total_gb >= ${cfg.diskFullPct} / 100.0`],
+        WHERE state = 'ready'
+          AND COALESCE((1 - (metadata->'diskUsage'->>'fsAvailBytes')::float
+                          / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0)
+              >= ${cfg.diskFullPct}`],
     // FLEET placement headroom in typical-sandbox slots, against the same
     // allocatable ceiling the scheduler judges (ram_total_mb × ram_alloc_ratio).
     // This replaced a per-host "any host tight" count: template/warm-snapshot
@@ -271,10 +298,18 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
           AND (action LIKE '%no_capacity%' OR action LIKE '%denied%'
                OR action LIKE '%rejected%' OR action LIKE '%exhausted%'
                OR action LIKE '%_limit%')`],
+    // Appended LAST on purpose: alert-cron.test.ts mocks `sql` positionally by
+    // call index, so inserting a check mid-array silently reshuffles every
+    // assertion after it. Order is functionally irrelevant — checks are keyed
+    // by name — so new ones go on the end.
+    ['hostVmLoss', sql`SELECT COALESCE(max(c), 0)::int AS n FROM (
+          SELECT count(*) AS c FROM host_events
+           WHERE kind = 'phantom_reaped' AND ts > now() - make_interval(mins => 10)
+           GROUP BY host_id, date_trunc('minute', ts)) q`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0 };
+  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0 };
   const failed: (keyof Metrics)[] = [];
   const settled = await Promise.allSettled(checks.map(([, q]) => q));
   settled.forEach((r, i) => {
@@ -335,10 +370,17 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
       message: `${m.failedCommands} host command(s) failed in the last ${cfg.failedWindowMin}m` });
   if (m.fullHosts > 0)
     alerts.push({ key: 'host_disk', severity: 'warning', count: m.fullHosts,
-      message: `${m.fullHosts} ready host(s) at >=${cfg.diskFullPct}% disk allocation` });
+      message: `${m.fullHosts} ready host(s) at >=${cfg.diskFullPct}% disk USED (real filesystem usage, not allocation)` });
   // Thresholds hardcoded (not knobs): a single host with ≥8 error events in 5m is
   // a meltdown, and ANY cordoned/disk-critical host warrants eyes. These are the
   // two that would have paged within ~1 min on 2026-07-21 instead of 90 min late.
+  // >3 cleanly separates a crash from noise: prod's two real host resets
+  // orphaned 13 and 10 VMs in one minute, while the only benign event in 7 days
+  // was a single stray. Deliberately independent of heartbeat state — that is
+  // the whole point, since the heartbeat gap is too brief to sample reliably.
+  if (m.hostVmLoss > 3)
+    alerts.push({ key: 'host_vm_loss', severity: 'critical', count: m.hostVmLoss,
+      message: `a single host lost ${m.hostVmLoss} running sandboxes in one minute (phantom_reaped burst — host hard-reset/crash; survivors rolled back to their last backup)` });
   if (m.hostErrorSpike >= 8)
     alerts.push({ key: 'host_error_spike', severity: 'critical', count: m.hostErrorSpike,
       message: `a single host emitted ${m.hostErrorSpike} error events in 5m (host melting down — e.g. an archive/backup storm; check host_events)` });
