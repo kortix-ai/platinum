@@ -1608,11 +1608,32 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     try {
     await withRetry(() => db.transaction(async (tx) => {
-      // Per-org spawn serialization. Released automatically on COMMIT/ROLLBACK.
-      // hashtext('sbx-spawn:' || org_id) collides only across unrelated orgs;
+      // Per-org, PER-REGION spawn serialization. Released automatically on
+      // COMMIT/ROLLBACK. hashtext() collides only across unrelated orgs;
       // collisions cost one extra tx of wait — harmless.
+      //
+      // The region is in the key because this lock is held across ~10
+      // SEQUENTIAL round trips (the idempotency lookup, the concurrent-count
+      // and inflight-count queries, schedule()'s SELECT … FOR UPDATE + UPDATE
+      // hosts, the host-region lookup, the INSERT). At the EU CP's 13.75 ms
+      // that is ~167 ms; from a US CP on the same EU primary it is ~900 ms —
+      // and with a GLOBAL key a US spawn would head-of-line-block every EU
+      // spawn for the same org. Scoping it per region makes the regions
+      // independent.
+      //
+      // KNOWN CONSEQUENCE, deliberate: the org resource-pool check inside this
+      // lock counts GLOBALLY, so two regions can now admit concurrently and
+      // exceed the pool by at most (regions − 1) sandboxes per burst. It
+      // self-corrects on the next create, which is acceptable for a soft
+      // resource pool. It would NOT be acceptable for a hard billing cap — if
+      // any cap is ever made hard, it must be enforced somewhere other than
+      // under a region-scoped lock.
+      //
+      // 'any' rather than '' for an unpinned create, so the key is readable in
+      // pg_locks and cannot collide with a region literally named ''.
       if (auth.role !== 'admin') {
-        await tx.execute(sqlExpr`select pg_advisory_xact_lock(hashtext(${'sbx-spawn:' + auth.orgId}))`);
+        const spawnLockKey = `sbx-spawn:${auth.orgId}:${effectiveRegion ?? 'any'}`;
+        await tx.execute(sqlExpr`select pg_advisory_xact_lock(hashtext(${spawnLockKey}))`);
 
         // Concurrent-duplicate resolution. The advisory lock serializes us
         // AFTER the winner committed, so the winner's key row is visible here.
