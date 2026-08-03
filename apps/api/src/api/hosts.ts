@@ -2093,6 +2093,17 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       };
       if (isDone && typeof r.manifestS3Key === 'string' && r.manifestS3Key.length > 0) {
         updateSet.manifestS3Key  = r.manifestS3Key;
+        // Record WHICH BUCKET the builder actually wrote to, rather than
+        // leaving it NULL and letting every future reader resolve it against
+        // its own PT_S3_BUCKET. That default is correct with one bucket and
+        // wrong with two: a US host handed an EU-built template would resolve
+        // the key against the US bucket and 404 at materialize. The host
+        // reports its own bucket, so this records where the bytes landed
+        // instead of where we assume they are. Older agents omit it and the
+        // column stays NULL, which reads exactly as it does today.
+        if (typeof r.manifestS3Bucket === 'string' && r.manifestS3Bucket.length > 0) {
+          updateSet.manifestS3Bucket = r.manifestS3Bucket;
+        }
         updateSet.manifestSha256 = r.manifestSha256 ?? null;
         updateSet.chunkSize      = r.chunkSize     ?? null;
         updateSet.totalSizeBytes = r.totalSizeBytes ?? null;

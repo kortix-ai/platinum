@@ -321,6 +321,16 @@ export const templates = pgTable('templates', {
   // host-pinned rootfsPath, no S3 dependency. Migration is lazy — old
   // templates work unchanged until they're rebuilt.
   manifestS3Key:    text('manifest_s3_key'),
+  // Which BUCKET manifest_s3_key lives in. NULL means "resolve from the
+  // reader's own PT_S3_BUCKET", which is correct while there is exactly one
+  // bucket and ambiguous the moment there are two: a US host handed an
+  // EU-built template resolves the key against its own regional bucket and
+  // 404s at materialize. sandboxes already carry per-object buckets
+  // (snap_refs_bucket / archive_s3_bucket / backup_s3_bucket) for this reason;
+  // templates were the gap. Written on build completion from the building
+  // host's own bucket, so it records where the bytes actually landed rather
+  // than where we assume they are.
+  manifestS3Bucket: text('manifest_s3_bucket'),
   manifestSha256:   text('manifest_sha256'),         // integrity check for manifest JSON
   chunkSize:        integer('chunk_size'),           // bytes; null = legacy, expected 1048576 for chunked
   totalSizeBytes:   bigint('total_size_bytes', { mode: 'number' }), // source rootfs byte count

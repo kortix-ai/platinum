@@ -1,0 +1,1 @@
+ALTER TABLE "templates" ADD COLUMN "manifest_s3_bucket" text;

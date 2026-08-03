@@ -2063,6 +2063,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               // templates leave these undefined and rely on the host pin.
               templateId:     tpl.id,
               manifestS3Key:  tpl.manifestS3Key ?? undefined,
+              // The bucket the manifest actually lives in. Omitted for older
+              // templates (column NULL), where the host falls back to its own
+              // PT_S3_BUCKET — today's behaviour, unchanged. Once a second
+              // region exists this is what stops a US host resolving an
+              // EU-built key against the wrong bucket.
+              manifestS3Bucket: tpl.manifestS3Bucket ?? undefined,
               totalSizeBytes: tpl.totalSizeBytes ?? undefined },
       }, tx);
 

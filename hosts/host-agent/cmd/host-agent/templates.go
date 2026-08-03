@@ -249,6 +249,12 @@ func maybeChunkUpload(ctx context.Context, templateID, rootfsPath string) map[st
 		templateID, manifest.ChunkCount, manifest.TotalSize, time.Since(tStart))
 	return map[string]any{
 		"manifestS3Key":  cas.ManifestKey(s3Client.KeyPrefix(), templateID),
+		// Report WHICH BUCKET we wrote to. The key itself carries no bucket, so
+		// without this every future reader resolves it against its own
+		// PT_S3_BUCKET — fine with one bucket, wrong the moment a second region
+		// exists. The CP stores it in templates.manifest_s3_bucket and ships it
+		// back in the spawn payload.
+		"manifestS3Bucket": s3Client.Bucket(),
 		"manifestSha256": manSha,
 		"chunkSize":      manifest.ChunkSize,
 		"totalSizeBytes": manifest.TotalSize,

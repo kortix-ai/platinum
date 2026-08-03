@@ -135,7 +135,31 @@ func NewMaterializer(mc *minio.Client, bucket, prefix string) *Materializer {
 // On success, rootfsPath is a complete ext4 file ready for the existing
 // XFS-reflink-then-startVM path. We deliberately don't change the path
 // or its semantics — chunked is a purely additive download mechanism.
+// Materialize fetches a template from THIS host's configured bucket. Unchanged
+// entry point for every caller whose object lives in the local bucket.
 func (m *Materializer) Materialize(ctx context.Context, templateID, manifestS3Key, rootfsPath string, expectedSize int64) error {
+	return m.MaterializeFrom(ctx, "", templateID, manifestS3Key, rootfsPath, expectedSize)
+}
+
+// MaterializeFrom is Materialize against an EXPLICIT bucket.
+//
+// A manifest key carries no bucket (cas/upload.go emits
+// "<prefix>/templates/<id>/manifest.json"), so a reader has always resolved it
+// against its own PT_S3_BUCKET. That is correct with one bucket and wrong with
+// two: a US host handed an EU-built template would look in the US bucket and
+// 404. The control plane now records which bucket the builder actually wrote to
+// (templates.manifest_s3_bucket) and ships it in the spawn payload.
+//
+// An empty bucket means "mine", so every existing caller and every template
+// built before the column existed behaves exactly as it does today.
+//
+// Chunk fetches follow the manifest: chunks for a foreign manifest live in that
+// same foreign bucket, which is why the bucket is threaded through rather than
+// applied only to the manifest GET.
+func (m *Materializer) MaterializeFrom(ctx context.Context, bucket, templateID, manifestS3Key, rootfsPath string, expectedSize int64) error {
+	if bucket == "" {
+		bucket = m.bucket
+	}
 	// Fast path: already materialized AND the manifest hasn't changed since.
 	// Size alone isn't enough — re-chunkify of a same-size rootfs (common
 	// after a build-script bugfix) produces a new manifest pointing at new
@@ -154,7 +178,7 @@ func (m *Materializer) Materialize(ctx context.Context, templateID, manifestS3Ke
 			// HEAD the current manifest object — cheap (~80 ms) round-trip;
 			// runs once per spawn placement, not per chunk.
 			hctx, hcancel := context.WithTimeout(ctx, 5*time.Second)
-			cur, herr := m.mc.StatObject(hctx, m.bucket, manifestS3Key, minio.StatObjectOptions{})
+			cur, herr := m.mc.StatObject(hctx, bucket, manifestS3Key, minio.StatObjectOptions{})
 			hcancel()
 			if herr == nil && cur.ETag != "" && cur.ETag == cachedEtag {
 				return nil
@@ -218,17 +242,18 @@ func (m *Materializer) Materialize(ctx context.Context, templateID, manifestS3Ke
 		job.wg.Done()
 	}()
 
-	job.err = m.doMaterialize(ctx, templateID, manifestS3Key, rootfsPath)
+	job.err = m.doMaterialize(ctx, bucket, templateID, manifestS3Key, rootfsPath)
 	return job.err
 }
 
-func (m *Materializer) doMaterialize(ctx context.Context, templateID, manifestS3Key, rootfsPath string) error {
+// bucket is already resolved by MaterializeFrom (empty => this host's own).
+func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, manifestS3Key, rootfsPath string) error {
 	tStart := time.Now()
 
 	// 1. Fetch + validate manifest.
 	mctx, mcancel := context.WithTimeout(ctx, 30*time.Second)
 	defer mcancel()
-	mObj, err := m.mc.GetObject(mctx, m.bucket, manifestS3Key, minio.GetObjectOptions{})
+	mObj, err := m.mc.GetObject(mctx, bucket, manifestS3Key, minio.GetObjectOptions{})
 	if err != nil {
 		return fmt.Errorf("cas.materialize manifest GET: %w", err)
 	}
@@ -353,7 +378,7 @@ func (m *Materializer) doMaterialize(ctx context.Context, templateID, manifestS3
 	// materialize instead of using a now-stale cached rootfs.
 	{
 		hctx, hcancel := context.WithTimeout(ctx, 5*time.Second)
-		cur, herr := m.mc.StatObject(hctx, m.bucket, manifestS3Key, minio.StatObjectOptions{})
+		cur, herr := m.mc.StatObject(hctx, bucket, manifestS3Key, minio.StatObjectOptions{})
 		hcancel()
 		if herr == nil && cur.ETag != "" {
 			_ = os.WriteFile(rootfsPath+".manifest-etag", []byte(cur.ETag), 0o644)

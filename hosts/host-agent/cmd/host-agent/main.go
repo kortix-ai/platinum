@@ -1900,6 +1900,12 @@ func handle(ctx context.Context, c hostCommand) {
 			// empty and rely on rootfsPath being present locally (host-pinned).
 			TemplateID     string `json:"templateId,omitempty"`
 			ManifestS3Key  string `json:"manifestS3Key,omitempty"`
+			// Which bucket the manifest lives in. Empty means "use this host's
+			// own PT_S3_BUCKET" — the single-bucket behaviour, unchanged. Once
+			// a second region exists this is what stops a US host resolving an
+			// EU-built manifest key against its own regional bucket and 404ing
+			// at materialize.
+			ManifestS3Bucket string `json:"manifestS3Bucket,omitempty"`
 			TotalSizeBytes int64  `json:"totalSizeBytes,omitempty"`
 			Volumes        []struct {
 				ID          string `json:"id"`
@@ -1925,7 +1931,8 @@ func handle(ctx context.Context, c hostCommand) {
 		if p.ManifestS3Key != "" && casMat != nil {
 			tMat := time.Now()
 			if err := heavyOp(func() error {
-				return casMat.Materialize(ctx, p.TemplateID, p.ManifestS3Key, p.RootfsPath, p.TotalSizeBytes)
+				// Bucket from the payload; empty => this host's own (unchanged today).
+				return casMat.MaterializeFrom(ctx, p.ManifestS3Bucket, p.TemplateID, p.ManifestS3Key, p.RootfsPath, p.TotalSizeBytes)
 			}); err != nil {
 				errMsg = fmt.Sprintf("template materialize failed: %v", err)
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
