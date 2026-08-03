@@ -2100,6 +2100,11 @@ async function reconcileProvisioningRows(): Promise<void> {
 //   for > 3 min) gate that backstop so we never race an in-flight stateUpdate
 //   or a transient CP↔host blip.
 // Exported for the live restore-reaper repro harness (verify/restore-reaper-repro.ts).
+// Host disk fraction at which stopped sandboxes are archived EARLY, ignoring their
+// retention window. Sits below the host-side emergency valve (85%, disk_reclaim.go) so
+// the gentle, bounded drain starts before the emergency that cannot help.
+const DISK_PRESSURE_ARCHIVE_FRAC = 0.80;
+
 /** How long after the reap a phantom stays eligible for automatic restore. */
 const PHANTOM_RESTORE_WINDOW_MS = 60 * 60_000;
 
@@ -2245,18 +2250,55 @@ export async function enforceAutoArchive(): Promise<void> {
        WHERE op = 'sandbox.archive'
          AND status IN ('pending', 'in_progress')
        GROUP BY host_id
+    ), pressure AS (
+      -- Host disk usage, straight from the heartbeat the agent already sends
+      -- (hosts.metadata.diskUsage). NULL-safe: a host that has not reported yet
+      -- simply is not under pressure.
+      SELECT id AS host_id,
+             1 - (metadata->'diskUsage'->>'fsAvailBytes')::float8
+               / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float8, 0) AS used_frac
+        FROM ${hosts}
+       WHERE metadata->'diskUsage'->>'fsTotalBytes' IS NOT NULL
     ), eligible AS (
-      SELECT id, host_id,
+      SELECT s.id, s.host_id,
              ROW_NUMBER() OVER (
-               PARTITION BY host_id
-               ORDER BY COALESCE(stopped_at, created_at) ASC
+               PARTITION BY s.host_id
+               ORDER BY COALESCE(s.stopped_at, s.created_at) ASC
              ) AS rn
-        FROM ${sandboxes}
-       WHERE state = 'stopped'
-         AND deleted_at IS NULL
-         AND host_id IS NOT NULL
-         AND auto_archive_days > 0
-         AND COALESCE(stopped_at, created_at) < NOW() - (auto_archive_days || ' days')::INTERVAL
+        FROM ${sandboxes} s
+        LEFT JOIN pressure p ON p.host_id = s.host_id
+       WHERE s.state = 'stopped'
+         AND s.deleted_at IS NULL
+         AND s.host_id IS NOT NULL
+         -- auto_archive_days = 0 is an explicit "never auto-archive" opt-out and is
+         -- honoured even under pressure. Archiving a box someone deliberately pinned
+         -- would be a worse surprise than a full disk.
+         AND s.auto_archive_days > 0
+         AND (
+           -- Normal: the box has been idle past its retention window.
+           COALESCE(s.stopped_at, s.created_at) < NOW() - (s.auto_archive_days || ' days')::INTERVAL
+           -- DISK-PRESSURE ESCALATION. Archive the oldest stopped boxes early when the
+           -- host is filling, instead of waiting out their window.
+           --
+           -- Why this exists: the host-side safety valve (diskPressureHighWaterPct = 85
+           -- in disk_reclaim.go) reclaims deleted-sandbox dirs, orphan template rootfs,
+           -- then cas-gc. Reconciled against prod 2026-08-03 with the disk at 82%: the
+           -- first two sets were EMPTY, and cas-gc could only find 15 GiB of a 3.6 TiB
+           -- store. So the valve would have fired at 85% and freed almost nothing while
+           -- the disk kept climbing to ENOSPC — the 2026-07-21 incident shape.
+           --
+           -- cas-gc was starved because archived sandboxes still pinned their chunks
+           -- locally (fixed in casGC.ts/gc.go: pinLocal). That fix and this one are
+           -- halves of the same path — archiving offloads a stopped box to S3, and the
+           -- now-unpinned chunks become reclaimable on the next sweep. Before it,
+           -- archiving under pressure freed a VM dir and left the same bytes behind in
+           -- cas-chunks, which is why the disk climbed with auto-archive working.
+           --
+           -- Archiving IS the reclaim path for that data: it offloads to S3 and frees
+           -- the rootfs, and the box stays restorable. 80% starts the drain with
+           -- headroom below the host valve rather than racing it.
+           OR COALESCE(p.used_frac, 0) >= ${DISK_PRESSURE_ARCHIVE_FRAC}
+         )
     )
     UPDATE ${sandboxes} s
        SET state = 'archiving'
