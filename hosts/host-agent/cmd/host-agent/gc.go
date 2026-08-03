@@ -129,12 +129,21 @@ func casGCRun(dryRun bool) (casGCStats, error) {
 	// 1) Live manifest keys from the CP (global set across all templates+snaps).
 	//
 	// pinLocal splits that set. This dir is a CACHE in front of S3 —
-	// materialize.go is explicit that "correctness comes from S3", fetchChunk
-	// falls back to S3 on a local miss, and the archived-restore path
-	// (downloadVMDirFromS3) goes through the same materializer. So the local
-	// sweep only has to keep what this host can actually serve from disk, and
-	// the CP marks pinLocal:false for the one class with no local presence:
-	// ARCHIVED sandboxes.
+	// materialize.go is explicit that "correctness comes from S3" and fetchChunk
+	// falls back to S3 on a local miss. So the local sweep only has to keep what
+	// this host can actually serve from disk, and the CP marks pinLocal:false
+	// for the one class with no local presence: ARCHIVED sandboxes.
+	//
+	// Two independent reasons that is safe for an archived box. Its restore
+	// reads the archive tarball (sandbox.unarchive via archive_s3_key), not
+	// these chunks — the stop-snap manifests still hanging off older archived
+	// rows are stale pointers. And even a path that did read them would
+	// re-materialize from S3, which the S3 sweep still protects.
+	//
+	// Proven on dev 2026-08-03: archive a sandbox, age every chunk past the
+	// window, run a real sweep that physically deleted 5,053 chunks / 5 GiB,
+	// then restore — marker file intact, and a fresh create still materialized
+	// from S3.
 	//
 	// That class was the whole leak. Archiving chunks a sandbox's files,
 	// uploads them, and deletes the VM dir — but cacheLocal() leaves every
