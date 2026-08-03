@@ -26,6 +26,7 @@ import {
 } from './oauth';
 import { authRoute } from './api/auth';
 import { sandboxesRoute } from './api/sandboxes';
+import { decideProxy, forwardToRegion, isProxyableRequest, PROXY_HEADER } from './crossRegionProxy';
 import { hostsRoute } from './api/hosts';
 import { templatesRoute } from './api/templates';
 import { adminRoute } from './api/admin';
@@ -1318,6 +1319,27 @@ app.all('/v1/orgs', (c: any) => c.redirect('/v1/auth/orgs', 308));
 app.all('/v1/orgs/*', (c: any) => c.redirect(c.req.path.replace('/v1/orgs', '/v1/auth/orgs'), 308));
 app.all('/v1/api-keys', (c: any) => c.redirect('/v1/auth/api-keys', 308));
 app.all('/v1/api-keys/*', (c: any) => c.redirect(c.req.path.replace('/v1/api-keys', '/v1/auth/api-keys'), 308));
+// Cross-region routing. Sits in FRONT of the sandbox routes so a request that
+// landed on the wrong control plane is forwarded before any handler tries to
+// dial a host it is not allowed to reach (invmAgent.ts refuses cross-region
+// dials by design). No-op in a single-region fleet: decideProxy() returns
+// 'local' whenever myDatacenters() is null.
+app.use('/v1/sandboxes/:id/*', async (c, next) => {
+  const id = c.req.param('id');
+  if (!id || !id.startsWith('sbx_')) return next();
+  if (!isProxyableRequest(c.req.raw)) return next();   // WS: served locally, fails legibly
+  const d = await decideProxy(id, c.req.header(PROXY_HEADER) === '1');
+  if (d.kind === 'local') return next();
+  if (d.kind === 'loop') {
+    // Second hop and we still do not own it — a stale region map or a mis-tagged
+    // host. Bouncing it back would loop two control planes until one fell over.
+    return c.json({
+      error: `sandbox ${id} routed here as region '${d.region}', which this control plane does not serve`,
+      code: 'cross_region_loop',
+    }, 502);
+  }
+  return forwardToRegion(c, d.origin);
+});
 app.route('/v1/sandboxes', sandboxesRoute);
 // Git-repo template builds are the apps build primitive (from-git powers apps'
 // git source; nothing else uses it). Gate that single route on flags.apps_enabled
