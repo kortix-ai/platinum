@@ -25,7 +25,15 @@
 
 import { describe, test, expect } from 'bun:test';
 import { publicRegionForDatacenter, isPublicRegion } from '../regions';
-import { matchSandboxHost } from '../sandboxProxy';
+
+// sandboxProxy captures SBX_DOMAIN from the environment at MODULE LOAD, and
+// matchSandboxHost returns null for everything when it is empty. Set it before
+// the import or this file passes vacuously in any environment that does not
+// define it — which is exactly what happened in CI on the first run: the three
+// positive assertions failed and the two "is rejected" ones passed for the
+// wrong reason.
+process.env.PT_SBX_DOMAIN ??= 'sbx.platinum.dev';
+const { matchSandboxHost } = await import('../sandboxProxy');
 
 /** Exactly the construction exposePorts performs. */
 function previewHost(port: number, sbxId: string, datacenter: string | null): string {
@@ -70,6 +78,12 @@ describe('preview URL carries the public region', () => {
 });
 
 describe('both shapes still route (no migration needed)', () => {
+  test('the matcher is actually configured (guards against vacuous passes)', () => {
+    // Every assertion below compares against null, so an unconfigured
+    // SBX_DOMAIN would make the negative cases pass for the wrong reason.
+    expect(matchSandboxHost(`8300-${SHORT}.sbx.platinum.dev`)).not.toBeNull();
+  });
+
   const cases: Array<[string, string]> = [
     ['flat (issued before this change)', `8300-${SHORT}.sbx.platinum.dev`],
     ['regional (issued now)', `8300-${SHORT}.eu-west.sbx.platinum.dev`],
