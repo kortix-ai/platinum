@@ -25,6 +25,7 @@ package main
 // skip and log. No new env knobs — the one threshold is hardcoded inline.
 
 import (
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -32,6 +33,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
 )
 
 // diskPressureHighWaterPct is the used-% of the data disk at or above which the
@@ -244,7 +247,107 @@ func reclaimUnderDiskPressure() {
 		log.Printf("[disk-reclaim] S3 not configured — skipping casGC (chunks can't be safely GC'd without the live manifest set)")
 	}
 
+	// 4) Still over the mark? Evict the COLDEST chunks by age, whether or not a
+	//    manifest still references them.
+	//
+	//    Steps 1-3 are all liveness-driven: they free only what nothing points
+	//    at. That makes the whole valve starvable, and on 2026-08-03 it was —
+	//    prod node-1 sat at 82% with steps 1+2 finding nothing and cas-gc able
+	//    to reclaim 15 GiB of a 3.6 TiB store, because archived sandboxes still
+	//    pinned 1.93 TiB of chunks. Every byte was "referenced", so the valve
+	//    would have fired at 85% and freed nothing while the disk climbed to
+	//    ENOSPC.
+	//
+	//    That specific pin is fixed (pinLocal, gc.go), but the shape recurs
+	//    whenever some future policy references more than it should. Age-based
+	//    eviction cannot be starved that way, and it is safe for exactly the
+	//    reason the pinLocal fix is: this dir is a CACHE. materialize.go —
+	//    "correctness comes from S3" — and fetchChunk re-pulls on a miss, so the
+	//    worst case is a slower next materialize, never data loss. This is the
+	//    property that makes the local store BOUNDED rather than merely tidy.
+	if usedPct, ok := dataDiskUsedPct(); ok && usedPct >= diskPressureHighWaterPct {
+		if freed := evictColdChunks(); freed > 0 {
+			log.Printf("[disk-reclaim] cold-chunk eviction freed %d MiB", freed>>20)
+		}
+	}
+
 	if after, ok := dataDiskUsedPct(); ok {
 		log.Printf("[disk-reclaim] aggressive reclaim done: freed %d deprecated template rootfs; disk now at %d%%", freedTpls, after)
 	}
+}
+
+// diskPressureLowWaterPct is where cold-chunk eviction stops. The gap below the
+// high-water mark keeps the emergency from re-arming on the next tick and
+// thrashing the cache.
+const diskPressureLowWaterPct = 78
+
+// coldChunkAgeLadder is walked mildest-first, so eviction gives up the least
+// useful chunks it can and stops as soon as the disk is back under the low-water
+// mark. A chunk younger than the last rung is never evicted here — that window
+// covers in-flight materializes and just-uploaded archives.
+var coldChunkAgeLadder = []time.Duration{
+	30 * 24 * time.Hour,
+	14 * 24 * time.Hour,
+	7 * 24 * time.Hour,
+	3 * 24 * time.Hour,
+	24 * time.Hour,
+}
+
+// evictColdChunks drops local chunks not touched within a ladder of ages until
+// the disk is back under diskPressureLowWaterPct. Returns bytes freed.
+//
+// Age comes from atime where the mount provides it, falling back to mtime on
+// noatime mounts — the same read evictDeprecatedTemplateRootfs uses. On a
+// noatime mount mtime means "when we wrote it", which is a weaker signal than
+// real use but still evicts oldest-first, and correctness never depends on the
+// choice: everything here is re-fetchable.
+func evictColdChunks() int64 {
+	var freed int64
+	for _, age := range coldChunkAgeLadder {
+		if usedPct, ok := dataDiskUsedPct(); !ok || usedPct <= diskPressureLowWaterPct {
+			return freed
+		}
+		cutoff := time.Now().Add(-age)
+		var n int
+		var bytes int64
+		_ = filepath.WalkDir(cas.LocalChunkDir, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			// Never touch a partial write; the writer renames into place.
+			if strings.HasSuffix(d.Name(), ".tmp") {
+				return nil
+			}
+			fi, serr := d.Info()
+			if serr != nil {
+				return nil
+			}
+			lastTouchedNs := fi.ModTime().UnixNano()
+			if st, sok := fi.Sys().(*syscall.Stat_t); sok && st.Atim.Nano() != 0 {
+				lastTouchedNs = st.Atim.Nano()
+			}
+			if time.Unix(0, lastTouchedNs).After(cutoff) {
+				return nil
+			}
+			sz := fi.Size()
+			if rerr := os.Remove(p); rerr != nil {
+				return nil
+			}
+			n++
+			bytes += sz
+			// Re-check the disk every 20k deletes so we stop as soon as we are
+			// under the low-water mark instead of draining the whole rung.
+			if n%20000 == 0 {
+				if usedPct, ok := dataDiskUsedPct(); ok && usedPct <= diskPressureLowWaterPct {
+					return fs.SkipAll
+				}
+			}
+			return nil
+		})
+		freed += bytes
+		if n > 0 {
+			log.Printf("[cold-evict] age>%s: evicted %d chunks (%d MiB)", age, n, bytes>>20)
+		}
+	}
+	return freed
 }
