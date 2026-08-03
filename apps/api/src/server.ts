@@ -70,7 +70,7 @@ import { listRuntimes } from './runtimes';
 import { listRegions } from './regions';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
-import { startCasChunkGc, runCasChunkGc } from './casGC';
+import { startCasChunkGc, runCasChunkGc, liveManifestKeys } from './casGC';
 import { initObservability, captureException, flushSentry } from './observability';
 import { handleMcpHttp } from './mcpHttp';
 import {
@@ -1662,24 +1662,31 @@ app.get('/metrics', async (c) => {
 // SHAs, and sweeps any local cas-chunk not in the set (see host-agent gc.go).
 // Behind the /internal/* admin gate; host keys (scope host:*) qualify. Returns
 // {bucket:null} for template manifests (host uses its default bucket).
+// Live-manifest set for chunk GC. Consumed by BOTH sweeps, which need
+// different subsets — hence pinLocal:
+//
+//   S3 sweep (casGC.ts)   — S3 *is* the backing store, so a wrongly-deleted
+//                           chunk is PERMANENT loss. It must protect every
+//                           manifest here and ignores pinLocal entirely.
+//   host sweep (gc.go)    — /var/platinum/data/cas-chunks is a CACHE in front
+//                           of S3 (materialize.go: "correctness comes from
+//                           S3"; fetchChunk falls back to S3 on a local miss).
+//                           It only needs to pin what a host can actually
+//                           serve from disk.
+//
+// An ARCHIVED sandbox has no local presence by definition — archiving chunks
+// its files, uploads them, and deletes the VM dir. But cacheLocal() also
+// leaves every uploaded chunk in the local store, and pinning it here kept it
+// there forever: archiving freed a VM dir and deposited the same bytes into
+// cas-chunks, so net local reclaim was ~zero. Marking archived rows
+// pinLocal:false lets the host sweep drop that dead cache; the S3 copy (still
+// protected above) is re-fetched if the sandbox is ever restored.
+//
+// Deliberately EXACTLY state='archived' — 'archiving' is mid-upload and stays
+// pinned. Absent/true pinLocal means pin, so an old host-agent that ignores
+// the field keeps the old conservative behaviour.
 app.post('/internal/gc/chunk-manifests', async (c) => {
-  const { sql: sqlExpr } = await import('drizzle-orm');
-  const tpls = await db.execute(sqlExpr`
-    SELECT manifest_s3_key AS key FROM templates
-     WHERE manifest_s3_key IS NOT NULL AND state IN ('ready','building')
-       AND name NOT LIKE '%__deleted%'`) as any[];
-  const snaps = await db.execute(sqlExpr`
-    SELECT snap_refs_bucket AS bucket, snap_refs_rootfs_key AS rootfs, snap_refs_mem_key AS mem
-      FROM sandboxes
-     WHERE deleted_at IS NULL
-       AND (snap_refs_rootfs_key IS NOT NULL OR snap_refs_mem_key IS NOT NULL)`) as any[];
-  const manifests: { bucket: string | null; key: string }[] = [];
-  for (const t of tpls) manifests.push({ bucket: null, key: t.key });
-  for (const s of snaps) {
-    if (s.rootfs) manifests.push({ bucket: s.bucket ?? null, key: s.rootfs });
-    if (s.mem)    manifests.push({ bucket: s.bucket ?? null, key: s.mem });
-  }
-  return c.json({ manifests });
+  return c.json({ manifests: await liveManifestKeys() });
 });
 // Manual trigger for the S3 CAS chunk sweep (the global counterpart to the
 // host-agent local cas-gc). dryRun=1 classifies orphans without deleting — run

@@ -3160,10 +3160,10 @@ func handle(ctx context.Context, c hostCommand) {
 		// next materialize — never data loss.
 		if s3Client == nil {
 			errMsg = "cas.gc: S3 not configured on this host (PT_S3_* unset)"
-		} else if err := casGC(false); err != nil {
+		} else if st, err := casGCRun(false); err != nil {
 			errMsg = fmt.Sprintf("cas.gc: %v", err)
 		} else {
-			result = map[string]any{"casGc": "ran"}
+			result = map[string]any{"casGc": "ran", "stats": st}
 		}
 
 	case "template.chunkify":

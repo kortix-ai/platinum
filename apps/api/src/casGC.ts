@@ -96,24 +96,47 @@ function makeClient(cfg: S3Cfg): any {
   });
 }
 
-// The exact live-manifest set the host GC fetches via /internal/gc/chunk-
-// manifests, computed in-process here. Returns {bucket,key} pairs; bucket is
-// null for template manifests (→ default bucket).
-async function liveManifestKeys(): Promise<{ bucket: string | null; key: string }[]> {
+// THE live-manifest set, shared by both sweeps. This used to exist twice —
+// here and inline in the /internal/gc/chunk-manifests route — under a comment
+// asserting the two predicates were identical. They now differ on purpose, so
+// they get one definition rather than a comment promising they match.
+//
+// bucket is null for template manifests (→ default bucket).
+//
+// pinLocal answers "must a HOST keep these chunks on its disk?", and only the
+// host sweep reads it:
+//
+//   S3 sweep (below)      — ignores pinLocal and protects EVERY entry. S3 is
+//                           the backing store; a wrong delete is permanent
+//                           loss of a template or snapshot.
+//   host sweep (gc.go)    — keeps only pinLocal entries. Its chunk dir is a
+//                           cache in front of S3 (materialize.go: "correctness
+//                           comes from S3"), so a wrong delete is a re-fetch.
+//
+// ARCHIVED sandboxes are the one class with no local presence — archiving
+// uploads the chunks and deletes the VM dir. Pinning them locally anyway meant
+// archiving freed a VM dir and left the same bytes in cas-chunks forever:
+// 1976 GiB of a 5.57 TiB host, measured on prod node-1. Exactly 'archived' is
+// unpinned; 'archiving' is mid-upload and stays pinned.
+export type LiveManifest = { bucket: string | null; key: string; pinLocal: boolean };
+
+export async function liveManifestKeys(): Promise<LiveManifest[]> {
   const tpls = (await sql`
     SELECT manifest_s3_key AS key FROM templates
      WHERE manifest_s3_key IS NOT NULL AND state IN ('ready','building')
        AND name NOT LIKE '%__deleted%'`) as any[];
   const snaps = (await sql`
-    SELECT snap_refs_bucket AS bucket, snap_refs_rootfs_key AS rootfs, snap_refs_mem_key AS mem
+    SELECT snap_refs_bucket AS bucket, snap_refs_rootfs_key AS rootfs, snap_refs_mem_key AS mem,
+           (state <> 'archived') AS pin_local
       FROM sandboxes
      WHERE deleted_at IS NULL
        AND (snap_refs_rootfs_key IS NOT NULL OR snap_refs_mem_key IS NOT NULL)`) as any[];
-  const out: { bucket: string | null; key: string }[] = [];
-  for (const t of tpls) out.push({ bucket: null, key: t.key });
+  const out: LiveManifest[] = [];
+  for (const t of tpls) out.push({ bucket: null, key: t.key, pinLocal: true });
   for (const s of snaps) {
-    if (s.rootfs) out.push({ bucket: s.bucket ?? null, key: s.rootfs });
-    if (s.mem) out.push({ bucket: s.bucket ?? null, key: s.mem });
+    const pinLocal = s.pin_local !== false;
+    if (s.rootfs) out.push({ bucket: s.bucket ?? null, key: s.rootfs, pinLocal });
+    if (s.mem) out.push({ bucket: s.bucket ?? null, key: s.mem, pinLocal });
   }
   return out;
 }
