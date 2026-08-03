@@ -140,6 +140,22 @@ jobs:
           aliases=()
           for pair in ${{ steps.target.outputs.hosts }}; do aliases+=("${pair%%=*}"); done
           echo "deploying to: ${aliases[*]} (env=${{ steps.target.outputs.env }})"
+          # Build the host binaries so the CP's /install bundle matches the
+          # source we are shipping.
+          #
+          # This used to be PT_NO_BUILD=1 with nothing building them first. dist/
+          # is gitignored, so in a fresh CI checkout it is EMPTY — deploy-bundle
+          # shipped no binaries and the CP silently kept whatever a laptop had
+          # last pushed. The prod bundle stayed frozen at a 2026-07-14 build for
+          # three weeks, and every host INSTALLED from it inherited that code:
+          # prod node-4 was provisioned 2026-08-03 and came up on the Jul-14
+          # agent (no cas.gc op, no build-cgroup fix, no /dev runtime guard).
+          # Rolled hosts were fine because deploy-hosts.yml always builds.
+          #
+          # Same script deploy-hosts.yml and deploy-bundle.sh use, so all three
+          # produce byte-identical binaries. deploy-bundle then verifies the
+          # built version matches the label it stamps.
+          infra/build-host-binaries.sh
           PT_NO_BUILD=1 infra/deploy-bundle.sh "${aliases[@]}"
 
       - name: Verify the new version is live on every node

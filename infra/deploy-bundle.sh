@@ -55,8 +55,19 @@ fi
 #
 # The version is compiled in via -ldflags, so read it back and fail loudly on a
 # mismatch. A host bootstrapping from the wrong code is worth stopping a deploy.
+#
+# An ABSENT binary is the more dangerous half. dist/ is gitignored, so a CI
+# checkout starts empty; with PT_NO_BUILD=1 and nothing built, the bundle ships
+# no binaries at all and the CP silently keeps the last one it was ever given.
+# That is how the prod bundle stayed frozen on a Jul-14 build for three weeks.
+# Refuse rather than leave the CP serving an unknown vintage to new hosts.
 for bin in host-agent invm-agent; do
-  [ -f "dist/$bin" ] || continue
+  if [ ! -f "dist/$bin" ]; then
+    echo "ERROR: dist/$bin is missing, so this deploy would ship no host binaries and" >&2
+    echo "       leave ${CP_HOSTS[*]} serving whatever /install bundle they already have." >&2
+    echo "       Run infra/build-host-binaries.sh first (or drop PT_NO_BUILD=1)." >&2
+    exit 1
+  fi
   built=$(go version -m "dist/$bin" 2>/dev/null | grep -m1 -oE 'main\.agentVersion=[^" ]+' | cut -d= -f2)
   [ -n "$built" ] || built=$(strings "dist/$bin" 2>/dev/null | grep -m1 -oE 'git:[0-9a-f]{12}[^ ]*')
   if [ -n "$built" ] && [ "$built" != "$VERSION" ]; then
