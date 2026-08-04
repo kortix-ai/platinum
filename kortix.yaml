@@ -54,6 +54,12 @@ env:
     - SCW_SECRET_KEY
     - SCW_PROJECT_ID
     - SCW_ORG_ID
+    # flowcheck (qa agent) — dev-CP tenant key + recorder inputs
+    - PT_QA_API_KEY
+    - PT_QA_VERCEL_BYPASS
+    - QA_USER
+    - QA_PASS
+    - QA_SLACK_CHANNEL
 sandbox:
   default: suna-dev
   templates:

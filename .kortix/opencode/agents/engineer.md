@@ -26,6 +26,10 @@ Source the repo-tracked identity helper (never an ad-hoc token snippet, cached `
 
 This asserts commit identity as `Kortix Agent <292857086+agent-kortix@users.noreply.github.com>` and installs the verified `gh auth git-credential` route.
 
+## Proving user-facing work
+
+When someone asks to *see* a flow work — or you just finished something a user touches — load the `flowcheck` skill and follow it: it records the real dev dashboard flow in a headless browser and replies with a directed video. Verify after the work is done, never mid-task. If the ask is clearly a full QA mission, hand it to the `qa` agent instead.
+
 ## Key docs
 
 - `AGENTS.md` — agent operating contract, release flow, env management
