@@ -40,14 +40,31 @@ import { migrationCompatReason } from './migration';
 export const REBALANCE_TRIGGER_SPREAD_PCT = 12;
 
 /**
- * Stop when the gap is down to this. Strictly below TRIGGER, and that gap IS the
- * hysteresis: a fleet that starts balancing keeps going until it is properly
- * level, instead of stopping the instant it drops under the trigger and then
- * re-triggering on the next wobble. It is also the floor for a FORCED rebalance
- * — moving onto a host that is not meaningfully emptier is not a rebalance, it
- * is just IO, and it can invert the gradient.
+ * Once balancing has STARTED, keep going until the gap is down to this.
+ *
+ * Strictly below TRIGGER, and that gap is the hysteresis. Without it the pass
+ * starts at 12pp and stops at 12pp, which parks the fleet exactly on the
+ * threshold and re-fires on every wobble across it — churn that moves sandboxes
+ * forever without ever making the fleet level. With it, a fleet that crosses
+ * 12pp is driven down to 6pp and then left alone until it drifts 12pp apart
+ * again.
+ *
+ * It is also the hard floor for a FORCED rebalance: moving onto a host that is
+ * not meaningfully emptier is not a rebalance, it is just IO, and it can invert
+ * the gradient.
  */
 export const REBALANCE_SETTLED_SPREAD_PCT = 6;
+
+/**
+ * How long a balancing episode stays "in progress" after its last move.
+ *
+ * This is what makes the hysteresis above real without inventing new state: a
+ * recent rebalance event means we are mid-episode, so the lower threshold
+ * applies. Comfortably longer than the cooldown (so an episode survives the
+ * pause between batches) and short enough that a fleet which has been quiet for
+ * half an hour is treated as settled again.
+ */
+export const REBALANCE_EPISODE_SEC = 1800;
 
 /**
  * Never shuffle bytes around a fleet that is not filling up. At 20% vs 35% the
@@ -98,8 +115,15 @@ export type RebalancePlan =
  * operator who just added a host and does not want to wait for the gradient. It
  * does NOT bypass the settled floor or the compatibility check — a manual button
  * may skip an optimisation's patience, never its safety.
+ *
+ * `inEpisode` says a balancing run is already under way (the caller saw a recent
+ * rebalance event). It lowers the bar from TRIGGER to SETTLED so the run
+ * finishes the job instead of stopping back on the threshold it started at.
  */
-export function planRebalance(hosts: RebalanceHost[], opts: { force?: boolean } = {}): RebalancePlan {
+export function planRebalance(
+  hosts: RebalanceHost[],
+  opts: { force?: boolean; inEpisode?: boolean } = {},
+): RebalancePlan {
   if (hosts.length < 2) {
     return { move: false, reason: `need 2+ healthy hosts to rebalance (have ${hosts.length})`, spreadPct: null };
   }
@@ -118,9 +142,14 @@ export function planRebalance(hosts: RebalanceHost[], opts: { force?: boolean } 
       return { move: false, spreadPct,
         reason: `fleet is not filling up (fullest ${source.diskPct.toFixed(0)}% < ${REBALANCE_MIN_SOURCE_PCT}%)` };
     }
-    if (spreadPct < REBALANCE_TRIGGER_SPREAD_PCT) {
+    // Mid-episode the bar drops to SETTLED, so a run that has already started
+    // finishes levelling the fleet rather than stopping where it began.
+    const bar = opts.inEpisode ? REBALANCE_SETTLED_SPREAD_PCT : REBALANCE_TRIGGER_SPREAD_PCT;
+    if (spreadPct < bar) {
       return { move: false, spreadPct,
-        reason: `fleet is balanced (spread ${spreadPct.toFixed(0)}pp < ${REBALANCE_TRIGGER_SPREAD_PCT}pp)` };
+        reason: opts.inEpisode
+          ? `fleet is level (spread ${spreadPct.toFixed(0)}pp < ${bar}pp) — rebalance complete`
+          : `fleet is balanced (spread ${spreadPct.toFixed(0)}pp < ${bar}pp)` };
     }
   }
 

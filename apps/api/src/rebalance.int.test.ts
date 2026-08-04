@@ -18,7 +18,7 @@ import { expect, beforeAll, afterAll, describe } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
-import { REBALANCE_MIGRATIONS_PER_CYCLE, REBALANCE_COOLDOWN_SEC } from './rebalance';
+import { REBALANCE_MIGRATIONS_PER_CYCLE, REBALANCE_COOLDOWN_SEC, REBALANCE_EPISODE_SEC } from './rebalance';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let orgId = '';
@@ -210,6 +210,36 @@ describe('the guard queries', () => {
        WHERE kind = 'rebalance_migrate' AND host_id = ${FULL}
          AND ts > NOW() - make_interval(secs => ${REBALANCE_COOLDOWN_SEC}) LIMIT 1`;
     expect(expired.length).toBe(0);
+  });
+
+  dbTest('the episode query returns the AGE of the last rebalance, not just a flag', async () => {
+    // One query drives two decisions — cooldown (age < 120s → do not move at
+    // all) and episode (age < 1800s → keep going at the lower threshold). The
+    // extract(epoch …) cast is new SQL and has to be exercised for real.
+    const episodeSql = (p: any, windowSec: number) => p`
+      SELECT extract(epoch FROM NOW() - ts) AS age_sec
+        FROM host_events
+       WHERE kind = 'rebalance_migrate'
+         AND ts > NOW() - make_interval(secs => ${windowSec})
+       ORDER BY ts DESC LIMIT 1`;
+
+    await pg!`DELETE FROM host_events WHERE host_id = ${FULL} AND kind = 'rebalance_migrate'`;
+    expect((await episodeSql(pg!, 1800)).length).toBe(0);          // quiet fleet: no episode
+
+    // A move 5 minutes ago: past the cooldown, still inside the episode window.
+    await pg!`INSERT INTO host_events (id, host_id, kind, severity, message, ts)
+              VALUES (${'he_ep_' + Date.now()}, ${FULL}, 'rebalance_migrate', 'info', 'ep',
+                      now() - interval '5 minutes')`;
+    const [mid] = await episodeSql(pg!, 1800);
+    const age = Number(mid.age_sec);
+    expect(Number.isFinite(age)).toBe(true);
+    expect(age).toBeGreaterThan(REBALANCE_COOLDOWN_SEC);   // → not cooling down
+    expect(age).toBeLessThan(REBALANCE_EPISODE_SEC);       // → but still mid-episode
+
+    // An hour ago: the episode has expired, the fleet counts as settled again.
+    await pg!`UPDATE host_events SET ts = now() - interval '1 hour'
+               WHERE host_id = ${FULL} AND kind = 'rebalance_migrate'`;
+    expect((await episodeSql(pg!, REBALANCE_EPISODE_SEC)).length).toBe(0);
   });
 
   dbTest("'rebalance_migrate' is accepted by the host_events kind constraint", async () => {
