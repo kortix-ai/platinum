@@ -396,7 +396,13 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   fwd['host'] = appHost ? edgeHostForApp(route) : incomingHost;
   fwd['x-forwarded-for']   = req.headers.get('x-real-ip') ?? req.headers.get('x-forwarded-for') ?? '';
   fwd['x-forwarded-host']  = incomingHost;
-  fwd['x-forwarded-proto'] = url.protocol.replace(':', '');
+  // Honour the scheme the CLIENT used, which is NOT this hop's scheme.
+  // Caddy terminates TLS and forwards plain HTTP to the CP, so url.protocol here
+  // is always 'http' — stamping it told every guest app that an HTTPS request
+  // arrived over HTTP. Measured end to end on prod 2026-08-04: an https:// curl
+  // reached the guest as x-forwarded-proto: http. Caddy already sends the true
+  // value (reverse_proxy sets X-Forwarded-Proto by default); prefer it.
+  fwd['x-forwarded-proto'] = req.headers.get('x-forwarded-proto') ?? url.protocol.replace(':', '');
 
   // Pre-resolved route hint (same shape the HTTP path uses; host edge
   // verifies sig with shared EDGE_HINT_SECRET).
@@ -548,7 +554,13 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal): P
   fwdHeaders.set('host', edgeHost);
   fwdHeaders.set('x-forwarded-for', req.headers.get('x-real-ip') ?? req.headers.get('x-forwarded-for') ?? '');
   fwdHeaders.set('x-forwarded-host', incomingHost);
-  fwdHeaders.set('x-forwarded-proto', url.protocol.replace(':', ''));
+  // Honour the scheme the CLIENT used, which is NOT this hop's scheme.
+  // Caddy terminates TLS and forwards plain HTTP to the CP, so url.protocol here
+  // is always 'http' — stamping it told every guest app that an HTTPS request
+  // arrived over HTTP. Measured end to end on prod 2026-08-04: an https:// curl
+  // reached the guest as x-forwarded-proto: http. Caddy already sends the true
+  // value (reverse_proxy sets X-Forwarded-Proto by default); prefer it.
+  fwdHeaders.set('x-forwarded-proto', req.headers.get('x-forwarded-proto') ?? url.protocol.replace(':', ''));
 
   // Pre-resolved route hint so the host edge can skip its own Postgres lookup
   // (the CP's Postgres is bound to localhost, not reachable from sandbox hosts).
