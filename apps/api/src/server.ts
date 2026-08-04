@@ -73,6 +73,7 @@ import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
 import { startCasChunkGc, runCasChunkGc, liveManifestKeys } from './casGC';
 import { initObservability, captureException, flushSentry } from './observability';
+import { isReadOnlyDbError } from './dbErrors';
 import { handleMcpHttp } from './mcpHttp';
 import {
   matchSandboxHost, matchProxyHost, proxySandboxRequest, sandboxDomainConfigured,
@@ -218,8 +219,9 @@ app.onError((err: any, c: any) => {
   // /health/deep does not cover it either — the poison there was per-connection,
   // so a probe on one pooled connection reports writable. A 503 nobody sees is
   // worse than a 500 that pages. Report it, just don't dress it up as a 500.
-  const readOnlyDb = err?.code === '25006'
-    || /^cannot execute [A-Z ]+ in a read-only transaction$/i.test(m.trim());
+  // One definition, shared with the background workers (see dbErrors.ts) so the
+  // reconciler / seed-baker / leader / billing classify this identically.
+  const readOnlyDb = isReadOnlyDbError(err);
   if (readOnlyDb) {
     console.warn(`[server] ${c.req.method} ${path} database is read-only (standby/recovery or default_transaction_read_only=on) → 503`);
     try {
