@@ -40,7 +40,12 @@ if (process.env.PT_PRODUCTION === '1' && url === DEFAULT_URL) {
 //                        as a startup parameter: the prod PgBouncer transaction
 //                        pooler rejects it (see connection{} note below).
 //   application_name   — shows in pg_stat_activity per CP process.
-const poolMax = parseInt(process.env.PT_DB_POOL_MAX ?? '64');
+// Default sized for the SMALLEST database we actually run against (PlanetScale
+// PS-10, max_connections=25), not for a big one. The old default of 64 could not
+// fit that server even once, and nothing checked — see assertPoolFitsServer and
+// the 2026-08-04 incident. Raise it per-environment via PT_DB_POOL_MAX when the
+// server genuinely has the headroom; the boot guard will confirm.
+const poolMax = parseInt(process.env.PT_DB_POOL_MAX ?? '8');
 const baseOpts = {
   idle_timeout: 30,
   max_lifetime: 120,
@@ -138,12 +143,64 @@ export const dbControl = drizzle(sqlControl, { schema });
 // rejecting a startup param, bad creds, missing DB/role) fails every attempt fast
 // and exits with an actionable message. This is the guard that converts the
 // "unsupported startup parameter" silent-degradation into an immediate crash.
+/**
+ * Refuse to oversubscribe the server's connection budget.
+ *
+ * PROD OUTAGE, 2026-08-04. PT_DB_POOL_MAX was 40 (code default 64) against a
+ * PlanetScale PS-10 with `max_connections = 25`. The CP alone held 17 of 22
+ * usable slots, and once the server ran out Postgres started answering
+ *
+ *     FATAL: remaining connection slots are reserved for roles with the
+ *            SUPERUSER attribute
+ *
+ * which is fatal in a way that does NOT look like connection exhaustion:
+ * PgBouncer could no longer open its own auth connection ("failed to refresh
+ * auth file") and began serving the READ-ONLY REPLICA instead. Every write in
+ * the fleet then failed with SQLSTATE 25006 — 35% of them at peak, including
+ * user-facing sandbox creates — while `pg_is_in_recovery()` still reported
+ * primary and health checks (a bare `select 1`) stayed green. Hours were spent
+ * treating it as a provider failover because nothing pointed at pool sizing.
+ *
+ * The budget is knowable at boot, so check it there and say so loudly. Warn
+ * rather than exit: a CP that refuses to start during a capacity squeeze makes
+ * an incident worse, and a smaller-than-configured pool still works.
+ */
+async function assertPoolFitsServer(): Promise<void> {
+  try {
+    const [row] = await sql`
+      SELECT current_setting('max_connections')::int AS max_conn,
+             current_setting('superuser_reserved_connections')::int AS reserved` as any[];
+    const maxConn = Number(row?.max_conn ?? 0);
+    const reserved = Number(row?.reserved ?? 0);
+    if (!maxConn) return;
+    const usable = maxConn - reserved;
+    const ours = poolMax + controlMax;
+    // Leave room for the OTHER consumers that share this database: each host's
+    // edge proxy, replication, the provider's exporter/pooler/Patroni, and any
+    // second CP during a blue-green swap (both colours are briefly live).
+    const budget = Math.floor(usable * 0.6);
+    if (ours > budget) {
+      console.error(
+        `[db] CRITICAL: pool oversubscribed. This CP may open ${ours} connections ` +
+        `(PT_DB_POOL_MAX=${poolMax} + control=${controlMax}) but the server allows ` +
+        `${maxConn} total, ${usable} non-superuser. Exhausting them makes PgBouncer ` +
+        `fail its auth refresh and serve the READ-ONLY REPLICA, which surfaces as ` +
+        `"cannot execute INSERT in a read-only transaction" on every write — not as ` +
+        `a connection error. Set PT_DB_POOL_MAX<=${Math.max(2, budget - controlMax)}. ` +
+        `(prod incident 2026-08-04)`);
+    } else {
+      console.log(`[db] pool budget ok: ${ours} of ${usable} usable (server max_connections=${maxConn})`);
+    }
+  } catch { /* never let a diagnostic stop the CP from booting */ }
+}
+
 export async function preflightDB(): Promise<void> {
   const ATTEMPTS = 5;
   for (let i = 1; i <= ATTEMPTS; i++) {
     try {
       await sql`select 1`;
       if (i > 1) console.log(`[db] preflight ok on attempt ${i}`);
+      await assertPoolFitsServer();
       return;
     } catch (e: any) {
       const msg = String(e?.message ?? e);
