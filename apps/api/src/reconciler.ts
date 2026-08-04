@@ -1518,7 +1518,7 @@ async function cycle(): Promise<void> {
            AND ${regionScope(sql`h.region`)}
       )
       UPDATE hosts h
-         SET metadata = (COALESCE(h.metadata, '{}'::jsonb) - 'cordoned' - 'cordonReason' - 'cordonedAt')
+         SET metadata = (COALESCE(h.metadata, '{}'::jsonb) - 'cordoned' - 'cordonReason' - 'cordonedAt' - 'autoDrainedAt')
         FROM health
        WHERE h.id = health.id
          AND health.stuck_boots = 0
@@ -1582,6 +1582,7 @@ async function cycle(): Promise<void> {
           FROM bursts GROUP BY 1
       )
       SELECT h.id, agg.resets, agg.last_reset, agg.worst, h.state,
+             h.metadata->>'autoDrainedAt' AS auto_drained_at,
              COALESCE(h.metadata->>'cordonReason', '') AS cordon_reason,
              (SELECT count(*) FROM hosts p
                WHERE p.id <> h.id AND p.state = 'ready'
@@ -1609,15 +1610,33 @@ async function cycle(): Promise<void> {
           context: { resets, worstBurst: Number(r.worst), lastReset: r.last_reset } });
         captureException(new Error(msg), { hostId: r.id, kind: 'host_reset_cordon' } as any);
       }
-      if (resets >= 2 && r.state === 'ready' && peers > 0) {
-        await db.execute(sql`UPDATE hosts SET state = 'draining' WHERE id = ${r.id} AND state = 'ready'`);
+      // ONCE per hardware fault, not once per cycle. /internal/hosts/:id/state
+      // is host-agent callable ("self-test -> ready"), so a host that keeps
+      // resetting posts itself back to 'ready' and this rule would re-drain it
+      // every ~10 s reconciler tick — observed on prod node-2: four
+      // host_reset_drain events in 35 seconds, each one paging. The drain
+      // itself was harmless (nothing left to evacuate); the alert storm was
+      // not.
+      //
+      // autoDrainedAt is the latch. It is cleared by the same operator action
+      // that clears the sticky host_reset cordon — i.e. after an RMA — so a
+      // machine that is genuinely returned to service can be drained again if
+      // it starts resetting anew.
+      const alreadyAutoDrained = !!r.auto_drained_at;
+      if (resets >= 2 && r.state === 'ready' && peers > 0 && !alreadyAutoDrained) {
+        await db.execute(sql`
+          UPDATE hosts
+             SET state = 'draining',
+                 metadata = COALESCE(metadata, '{}'::jsonb)
+                          || jsonb_build_object('autoDrainedAt', now()::text)
+           WHERE id = ${r.id} AND state = 'ready'`);
         const msg = `host draining automatically: ${resets} hard-resets in 30d with ${peers} healthy peer(s) — `
           + `evacuating stopped sandboxes to other machines (running boxes stay; §1.52 restores them from backup if it resets again)`;
         console.warn(`[reconciler] AUTO-DRAIN host ${r.id} — ${msg}`);
         recordHostEvent({ hostId: r.id as string, kind: 'host_reset_drain', severity: 'error', message: msg,
           context: { resets, healthyPeers: peers } });
         captureException(new Error(msg), { hostId: r.id, kind: 'host_reset_drain' } as any);
-      } else if (resets >= 2 && r.state === 'ready' && peers === 0) {
+      } else if (resets >= 2 && r.state === 'ready' && peers === 0 && !alreadyAutoDrained) {
         console.warn(`[reconciler] host ${r.id} has ${resets} resets but NO healthy same-family peer — cordoned only, not drained (nowhere to evacuate to)`);
       }
     }

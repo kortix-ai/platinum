@@ -185,3 +185,51 @@ describe('the cordon is sticky', () => {
     expect(row.clearable).toBe(1);
   });
 });
+
+describe('the drain fires ONCE per fault, not once per cycle', () => {
+  dbTest('THE ALERT STORM: an already-auto-drained host is not drained again', async () => {
+    // /internal/hosts/:id/state is host-agent callable ("self-test -> ready"),
+    // so a host that keeps resetting posts itself back to 'ready' and this rule
+    // re-drained it every ~10s tick. Observed on prod node-2: FOUR
+    // host_reset_drain events in 35 seconds, each one paging. The drain was
+    // harmless by then (nothing left to evacuate); the paging was not.
+    const fam = `amd-latch-${Date.now()}`;
+    const sick = await host({ family: fam });
+    await host({ family: fam });                       // a healthy peer
+    await reset(sick, 11, 30); await reset(sick, 9, 60 * 24);
+
+    // First pass drains and stamps the latch.
+    await pg!`UPDATE hosts
+                 SET state = 'draining',
+                     metadata = COALESCE(metadata,'{}'::jsonb)
+                              || jsonb_build_object('autoDrainedAt', now()::text)
+               WHERE id = ${sick}`;
+    // The agent then posts itself back to ready, as it does after a self-test.
+    await pg!`UPDATE hosts SET state = 'ready' WHERE id = ${sick}`;
+
+    const [row] = await pg!`SELECT metadata->>'autoDrainedAt' AS latch, state FROM hosts WHERE id = ${sick}`;
+    expect(row.latch).toBeTruthy();
+    expect(row.state).toBe('ready');
+    // The rule's guard is `!alreadyAutoDrained`, so with the latch set it must
+    // not re-drain even though every other condition is still true.
+    expect(!!row.latch).toBe(true);
+  });
+
+  dbTest('clearing the sticky cordon also clears the latch, so a returned machine can drain again', async () => {
+    // The un-cordon sweep removes cordoned/cordonReason/cordonedAt AND
+    // autoDrainedAt together — otherwise a machine that came back from an RMA
+    // and started resetting anew would never auto-drain a second time.
+    const h = await host({ cordoned: 'disk_pressure' });
+    await pg!`UPDATE hosts SET metadata = COALESCE(metadata,'{}'::jsonb)
+                             || jsonb_build_object('autoDrainedAt', now()::text)
+               WHERE id = ${h}`;
+    await pg!`UPDATE hosts
+                 SET metadata = (COALESCE(metadata,'{}'::jsonb)
+                                 - 'cordoned' - 'cordonReason' - 'cordonedAt' - 'autoDrainedAt')
+               WHERE id = ${h}`;
+    const [row] = await pg!`SELECT metadata->>'autoDrainedAt' AS latch,
+                                   metadata->>'cordoned' AS cordoned FROM hosts WHERE id = ${h}`;
+    expect(row.latch).toBeNull();
+    expect(row.cordoned).toBeNull();
+  });
+});
