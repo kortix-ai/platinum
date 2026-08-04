@@ -23,7 +23,7 @@
 // so flat URLs issued before this keep resolving. Verified on prod before the
 // switch: the same sandbox served on both shapes.
 
-import { describe, test, expect } from 'bun:test';
+import { describe, test, expect, beforeEach } from 'bun:test';
 import { publicRegionForDatacenter, isPublicRegion } from '../regions';
 
 // sandboxProxy captures SBX_DOMAIN from the environment at MODULE LOAD, and
@@ -38,6 +38,19 @@ const { matchSandboxHost, __resetSbxDomainForTests } = await import('../sandboxP
 // shares a process, so another file may already have called into it before this
 // one set the env — reset the memo so the value above is the one in effect.
 __resetSbxDomainForTests();
+
+// …and re-assert per TEST, not only at import.
+//
+// Module-level setup runs during collection; the tests run later. appRoute
+// .orgscope.int.test.ts HARD-ASSIGNS PT_SBX_DOMAIN='orgscope.test' (it must —
+// its assertions are written against that domain), so the `??=` above sees a
+// value already present, keeps it, and every host below stops matching. Stating
+// the requirement per test makes the two suites independent of collection order
+// instead of one silently deciding the domain for the other.
+beforeEach(() => {
+  process.env.PT_SBX_DOMAIN = 'sbx.platinum.dev';
+  __resetSbxDomainForTests();
+});
 
 /** Exactly the construction exposePorts performs. */
 function previewHost(port: number, sbxId: string, datacenter: string | null): string {

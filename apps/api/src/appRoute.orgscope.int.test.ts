@@ -29,16 +29,30 @@
 //
 // Run: bun test src/appRoute.orgscope.int.test.ts
 
-import { expect, beforeAll, afterAll } from 'bun:test';
+import { expect, beforeAll, beforeEach, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from './test/factories';
 
-// sandboxProxy reads PT_SBX_DOMAIN / EDGE_HINT_SECRET into module-level consts
-// at import time — set them BEFORE the dynamic import below.
+// sandboxProxy needs PT_SBX_DOMAIN / EDGE_HINT_SECRET before it is imported.
 process.env.PT_SBX_DOMAIN = 'orgscope.test';
 process.env.EDGE_HINT_SECRET = 'orgscope-int-test-secret';
-const { matchAppHost, matchProxyHost, resolveSandboxWebSocketUpgrade } = await import('./sandboxProxy');
+const { matchAppHost, matchProxyHost, resolveSandboxWebSocketUpgrade, __resetSbxDomainForTests } =
+  await import('./sandboxProxy');
+
+// Re-assert at RUN time. This suite HARD-ASSIGNS the domain (it must — the
+// assertions below are written against `orgscope.test`), which means whichever
+// of these two suites imported last used to win for both. That is how this file
+// silently broke four assertions in preview-url-region.test.ts, whose hosts are
+// under `sbx.platinum.dev`: it set its domain with `??=`, saw ours already
+// there, and every one of its lookups returned null.
+//
+// Now each suite states its own requirement per test and clears the memo, so
+// neither depends on collection order.
+beforeEach(() => {
+  process.env.PT_SBX_DOMAIN = 'orgscope.test';
+  __resetSbxDomainForTests();
+});
 
 const SLUG = 'collide';
 const APP_PORT = 8080;

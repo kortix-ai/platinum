@@ -28,7 +28,18 @@ mock.module('./db/client', () => ({
   db: { execute: async () => (sandboxExists ? [{ host_region: hostRegion }] : []) },
   sql: {}, url: '',
 }));
+// Spread the REAL module and override only what this suite steers.
+//
+// mock.module() is PROCESS-GLOBAL and replaces the module wholesale, so a
+// partial stub deletes every export it does not list — for every other file in
+// the same process. This stub used to name 3 of regions.ts's 10 exports, and the
+// next suite to import the real module died with
+//   SyntaxError: Export named 'isPublicRegion' not found in module regions.ts
+// which surfaced as 4 unrelated failures in preview-url-region.test.ts.
+// Capturing the real module first keeps every other export intact.
+const realRegions = await import('./regions');
 mock.module('./regions', () => ({
+  ...realRegions,
   myDatacenters: () => myDcs,
   publicRegionForDatacenter: (dc: string | null) => {
     if (!dc) return null;

@@ -21,13 +21,27 @@
 import { test, expect, describe, beforeEach, afterEach } from 'bun:test';
 import { apiOriginForRegion } from './regions';
 
-const saved = { ...process.env };
-beforeEach(() => {
-  delete process.env.PT_REGIONAL_API;
-  delete process.env.PT_API_HOST;
-  delete process.env.PT_API_SCHEME;
+// Restore ONLY the three keys this suite touches.
+//
+// `process.env = { ...saved }` looks equivalent and is not: it REPLACES the
+// whole environment with a snapshot taken when this file was imported. Every
+// suite sharing the process then loses anything it set after that moment — and
+// module-level setup in another test file runs at import time while its tests
+// run later, so the wipe lands in between. That is how this suite silently broke
+// four assertions in preview-url-region.test.ts, which sets PT_SBX_DOMAIN at
+// module scope: matchSandboxHost saw an empty domain and returned null for
+// everything. Touch only what we own.
+const OWNED = ['PT_REGIONAL_API', 'PT_API_HOST', 'PT_API_SCHEME'] as const;
+const saved: Record<string, string | undefined> = {};
+for (const k of OWNED) saved[k] = process.env[k];
+
+beforeEach(() => { for (const k of OWNED) delete process.env[k]; });
+afterEach(() => {
+  for (const k of OWNED) {
+    if (saved[k] === undefined) delete process.env[k];
+    else process.env[k] = saved[k];
+  }
 });
-afterEach(() => { process.env = { ...saved }; });
 
 describe('inert until the regional DNS exists', () => {
   test('without PT_REGIONAL_API every region reports the apex', () => {

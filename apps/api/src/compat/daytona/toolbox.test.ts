@@ -151,18 +151,45 @@ describe('daytona toolbox bulk-download hardening', () => {
     )).toBe(true);
     expect(raw.endsWith(`--${boundary}--\r\n`)).toBe(true);
 
-    // And it parses through a real multipart parser (same job busboy does).
+    // BYTE-EXACTNESS is the property that actually matters, and it is asserted
+    // here directly on the wire rather than through a parser. `bin` deliberately
+    // contains 0x00 and 0xFD-0xFF: a writer that treated the body as text (or
+    // ran it through a UTF-8 round-trip) would mangle exactly those bytes.
+    const binStart = raw.indexOf(`filename="/b.bin"`);
+    expect(binStart).toBeGreaterThan(0);
+    const bodyStart = raw.indexOf('\r\n\r\n', binStart) + 4;
+    const onWire = Uint8Array.from(
+      raw.slice(bodyStart, bodyStart + bin.length), (c) => c.charCodeAt(0));
+    expect(onWire).toEqual(bin);                       // all 6 bytes, unmangled
+    expect(raw.slice(bodyStart + bin.length, bodyStart + bin.length + 2)).toBe('\r\n');
+
+    // And it parses through a real multipart parser.
+    //
+    // The parsed payload is deliberately NUL-FREE. Bun 1.3.9's Request.formData()
+    // silently drops the filename AND the entire body of any part whose content
+    // contains a 0x00 byte — verified against hand-written, spec-correct
+    // multipart, so it is the parser and not this writer:
+    //     two text parts                 -> /a.txt(11) /b.txt(6)
+    //     text + binary containing NUL   -> /a.txt(11) NONAME(0)
+    //     text + same binary without NUL -> /a.txt(11) /b.bin(5)
+    // Asserting the NUL payload through that parser tests Bun, not us, and fails
+    // for a reason we cannot fix. The byte-exact check above covers the NUL case;
+    // this covers "a real parser can read what we emit".
+    const parseable = new Uint8Array([1, 2, 253, 254, 255]);
+    fileBytes = { '/a.txt': hello, '/c.bin': parseable };
+    const res2 = await bulkDownload(['/a.txt', '/c.bin']);
+    const ct2 = res2.headers.get('content-type') ?? '';
     const form = await new Request('http://x/', {
       method: 'POST',
-      headers: { 'content-type': ct },
-      body: bodyBuf,
+      headers: { 'content-type': ct2 },
+      body: await res2.arrayBuffer(),
     }).formData();
     const files = form.getAll('file') as File[];
     expect(files.length).toBe(2);
     expect(files[0].name).toBe('/a.txt');
     expect(new Uint8Array(await files[0].arrayBuffer())).toEqual(hello);
-    expect(files[1].name).toBe('/b.bin');
-    expect(new Uint8Array(await files[1].arrayBuffer())).toEqual(bin);
+    expect(files[1].name).toBe('/c.bin');
+    expect(new Uint8Array(await files[1].arrayBuffer())).toEqual(parseable);
   });
 });
 

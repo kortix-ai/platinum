@@ -9,7 +9,7 @@ import {
   rateAllow, clientIpFromHeaders, rateLimitIp, preAuthGate, rateLimitCounters,
   __resetBucketsForTest, __bucketCountForTest, __hasBucketForTest,
 } from './rateLimit';
-import { DASHBOARD_ORIGINS } from './dashboardOrigins';
+import { dashboardOrigins } from './dashboardOrigins';
 
 let n = 0;
 const k = () => `t${n++}:${Math.round(performance.now())}`; // unique-enough per case
@@ -184,11 +184,11 @@ test('preAuthGate: the 429 carries CORS headers for a configured dashboard origi
   process.env.PT_PREAUTH_MODE = 'enforce';
   process.env.PT_PREAUTH_BURST = '1';
   const ip = '203.0.113.206';
-  const origin = DASHBOARD_ORIGINS[0] ?? 'https://platinum.dev';
+  const origin = dashboardOrigins()[0] ?? 'https://platinum.dev';
   gate(req('/v1/sandboxes', { ip, origin }));
   const denied = gate(req('/v1/sandboxes', { ip, origin }))!;
   expect(denied.status).toBe(429);
-  if (DASHBOARD_ORIGINS.length) {
+  if (dashboardOrigins().length) {
     expect(denied.headers.get('access-control-allow-origin')).toBe(origin);
     expect(denied.headers.get('access-control-allow-credentials')).toBe('true');
     expect(denied.headers.get('vary')).toBe('Origin');

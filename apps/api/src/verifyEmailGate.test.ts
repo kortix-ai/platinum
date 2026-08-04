@@ -9,14 +9,23 @@
 // process, so each case uses its own address / IP and its own explicit `now`.
 // That is also why the gate takes `now`: same convention as preAuthGate.
 
-import { test, expect, describe } from 'bun:test';
+import { test, expect, describe, beforeEach } from 'bun:test';
 
-// dashboardOrigins.ts reads PT_DASHBOARD_ORIGINS into a module-level const at
-// import time, so the 429's CORS headers can only be exercised if this is set
-// BEFORE the import chain runs. Hence the dynamic import.
+// The 429's CORS headers can only be exercised with an allowlist configured.
+// Setting it before the import is not enough on its own: dashboardOrigins
+// memoizes on first USE, and in a shared-process run another suite may have
+// already imported AND called into it, freezing an empty list. That is why this
+// suite passed alone and failed in the full run. Re-assert per test and clear
+// the memo so the value below wins regardless of collection order.
 process.env.PT_DASHBOARD_ORIGINS = 'https://platinum.dev';
 const { verifyEmailSendGate, verifySendTargetEmail, PER_EMAIL, PER_IP, VERIFY_SEND_PATH, MAX_PEEK_BYTES } =
   await import('./verifyEmailGate');
+const { __resetDashboardOriginsForTests } = await import('./dashboardOrigins');
+
+beforeEach(() => {
+  process.env.PT_DASHBOARD_ORIGINS = 'https://platinum.dev';
+  __resetDashboardOriginsForTests();
+});
 
 const T0 = 1_800_000_000_000;
 

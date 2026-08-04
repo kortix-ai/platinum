@@ -24,7 +24,12 @@ mock.module('./db/client', () => ({
   db: { execute: async () => (hostRow ? [hostRow] : []) },
   sql: {}, url: '',
 }));
-mock.module('./regions', () => ({ myDatacenters: () => myDcs }));
+// Spread the REAL module — mock.module() is PROCESS-GLOBAL and replaces the
+// module wholesale, so naming only myDatacenters would delete the other NINE
+// exports of regions.ts for every suite sharing this process (see the same note
+// in crossRegionProxy.test.ts, where it broke preview-url-region.test.ts).
+const realRegions = await import('./regions');
+mock.module('./regions', () => ({ ...realRegions, myDatacenters: () => myDcs }));
 
 const { vsockProxyURLForTest, CrossRegionDialError } = await import('./invmAgent')
   .then((m: any) => ({
