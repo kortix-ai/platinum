@@ -18,7 +18,8 @@
     "env:get": "bash ../../infra/env.sh get",
     "db:migrate": "bun src/db/migrate.ts",
     "db:gen": "drizzle-kit generate",
-    "db:push": "drizzle-kit push"
+    "db:push": "drizzle-kit push",
+    "test:isolated": "bash scripts/test-isolated.sh"
   },
   "dependencies": {
     "@better-auth/oauth-provider": "1.6.24",

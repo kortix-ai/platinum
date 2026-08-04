@@ -33,7 +33,11 @@ import { publicRegionForDatacenter, isPublicRegion } from '../regions';
 // positive assertions failed and the two "is rejected" ones passed for the
 // wrong reason.
 process.env.PT_SBX_DOMAIN ??= 'sbx.platinum.dev';
-const { matchSandboxHost } = await import('../sandboxProxy');
+const { matchSandboxHost, __resetSbxDomainForTests } = await import('../sandboxProxy');
+// The module memoises the domain on first USE. Under `bun test` every file
+// shares a process, so another file may already have called into it before this
+// one set the env — reset the memo so the value above is the one in effect.
+__resetSbxDomainForTests();
 
 /** Exactly the construction exposePorts performs. */
 function previewHost(port: number, sbxId: string, datacenter: string | null): string {

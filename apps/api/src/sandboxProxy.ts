@@ -37,21 +37,41 @@ import { connect as bunConnect } from 'bun';
 
 // Hostname suffix the gateway responds to. Set PT_SBX_DOMAIN=sbx.your.dom.
 // Anything not ending with this suffix falls through to the normal API.
-const SBX_DOMAIN = (process.env.PT_SBX_DOMAIN ?? '').toLowerCase().replace(/^\.+|\.+$/g, '');
+// Read on FIRST USE, not at module load.
+//
+// Captured at import, this became order-dependent in a way that only showed up
+// under `bun test`: every test file shares one process, so whichever file
+// imported this module first decided SBX_DOMAIN for all of them. A file that
+// imported it before setting PT_SBX_DOMAIN left the domain empty, and
+// matchSandboxHost then returned null for every host — silently turning the
+// negative assertions in other files into vacuous passes and the positive ones
+// into failures.
+//
+// Memoised on first call, so the cost is one read and production behaviour is
+// unchanged (the env does not change within a process).
+let _sbxDomain: string | null = null;
+function sbxDomainValue(): string {
+  if (_sbxDomain === null) {
+    _sbxDomain = (process.env.PT_SBX_DOMAIN ?? '').toLowerCase().replace(/^\.+|\.+$/g, '');
+  }
+  return _sbxDomain;
+}
+/** Test-only: drop the memo so a suite can set the env and re-read it. */
+export function __resetSbxDomainForTests(): void { _sbxDomain = null; }
 
 // Where each sandbox host's edge-proxy lives. The default `:80` matches the
 // systemd unit. Override only if you remap.
 const EDGE_PORT = parseInt(process.env.PT_EDGE_PORT ?? '80');
 
-export function sandboxDomainConfigured(): string { return SBX_DOMAIN; }
+export function sandboxDomainConfigured(): string { return sbxDomainValue(); }
 
 // Match `Host: <port>-<shortid>.<SBX_DOMAIN>`. Returns parsed parts or null.
 // `shortid` is the lowercase tail of `sbx_<ulid>` — the same shape the
 // existing edge-proxy uses.
 export function matchSandboxHost(hostHeader: string): { port: number; shortId: string } | null {
-  if (!SBX_DOMAIN) return null;
+  if (!sbxDomainValue()) return null;
   const host = hostHeader.toLowerCase().split(':')[0]; // strip :port if any
-  if (!host.endsWith('.' + SBX_DOMAIN)) return null;
+  if (!host.endsWith('.' + sbxDomainValue())) return null;
   const first = host.split('.')[0] ?? '';
   const m = first.match(/^(\d+)-([a-z0-9]+)$/);
   if (!m) return null;
@@ -70,8 +90,8 @@ export function matchSandboxHost(hostHeader: string): { port: number; shortId: s
 // sandbox URL ever matches here. Delete this block + the matchAppHost calls in
 // the two entry points to remove.
 export function matchAppHost(hostHeader: string): { slug: string; port: number } | null {
-  if (!SBX_DOMAIN) return null;
-  const appsSuffix = '.apps.' + SBX_DOMAIN;
+  if (!sbxDomainValue()) return null;
+  const appsSuffix = '.apps.' + sbxDomainValue();
   const host = hostHeader.toLowerCase().split(':')[0];
   if (!host.endsWith(appsSuffix)) return null;
   const slug = host.slice(0, host.length - appsSuffix.length);
@@ -93,7 +113,7 @@ export function matchAppHost(hostHeader: string): { slug: string; port: number }
 function edgeHostForApp(route: RouteRow): string {
   const port = route.exposedPorts[0];
   const shortId = route.sbxId.replace(/^sbx_/, '').toLowerCase();
-  return `${port}-${shortId}.${SBX_DOMAIN}`;
+  return `${port}-${shortId}.${sbxDomainValue()}`;
 }
 
 // Resolve <slug> → the app's CURRENT live sandbox as a RouteRow. One JOIN,
