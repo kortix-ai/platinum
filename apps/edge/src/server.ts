@@ -662,6 +662,11 @@ const server = Bun.serve<WSData>({
       }
       fwHeaders['x-forwarded-for'] = srv.requestIP(req)?.address ?? '';
       fwHeaders['x-forwarded-host'] = host;
+      // Same scheme preservation as the HTTP path below — this one never sent the
+      // header at all. A guest that upgrades a WebSocket and then builds an
+      // absolute URL, or decides on Secure cookies, needs to know the client
+      // arrived over TLS.
+      fwHeaders['x-forwarded-proto'] = req.headers.get('x-forwarded-proto') ?? 'http';
 
       const ok = srv.upgrade(req, {
         data: {
@@ -687,7 +692,22 @@ const server = Bun.serve<WSData>({
     fwHeaders.set('host', `${parsed.port}-${parsed.shortId}.aec.local`);
     fwHeaders.set('x-forwarded-for', srv.requestIP(req)?.address ?? '');
     fwHeaders.set('x-forwarded-host', host);
-    fwHeaders.set('x-forwarded-proto', 'http');
+    // PRESERVE the scheme the CLIENT actually used.
+    //
+    // This was hardcoded to 'http', which describes the LAST HOP (CP → edge is
+    // plain HTTP inside the private network) rather than the request. Every
+    // preview URL is served to the user over HTTPS via Caddy, so a guest app read
+    //     x-forwarded-proto: http
+    // on a request that was HTTPS end to end. Measured through the real public
+    // path on prod 2026-08-04: an `https://` curl arrived in the guest as `http`.
+    //
+    // Anything that trusts the header then misbehaves in ways that look like the
+    // app's own fault — absolute URLs and OAuth callbacks built as http://, a
+    // redirect loop in frameworks that force HTTPS, and Secure-cookie decisions
+    // flipping. The CP already derives this correctly from the incoming URL
+    // (sandboxProxy.ts sets it from url.protocol), so honour what arrives and
+    // only fall back to 'http' when there is nothing to honour.
+    fwHeaders.set('x-forwarded-proto', req.headers.get('x-forwarded-proto') ?? 'http');
 
     try {
       const resp = await forwardViaRawSocket({
