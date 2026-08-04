@@ -135,6 +135,55 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   //        user dashboard. STOPPED ones still evacuate now. At restartAfter the
   //        reconciler force-cycles the running ones (so the user got warned).
   //   {dry_run:true} → report only, don't change state.
+  // Rebalance the fleet NOW: move stopped sandboxes from the fullest host to the
+  // emptiest. The reconciler already does this continuously; this is the manual
+  // handle for an operator who just added a host and does not want to wait for
+  // the gradient to drain on its own.
+  //
+  // {dry_run:true} reports what WOULD move without moving it.
+  // {force:true} bypasses the trigger threshold and the cooldown — for use right
+  //   after adding a host, when the fleet is technically "not full enough" to
+  //   trigger but an operator wants the new box populated now. It does NOT
+  //   bypass the safety floor: it still refuses to move onto a host that is not
+  //   meaningfully emptier, still requires snapshot compatibility, and still
+  //   moves only stopped sandboxes with S3 snapshots.
+  .post('/rebalance', async (c) => {
+    const denied = requireAdmin(c); if (denied) return denied;
+    const body = z.object({ dry_run: z.boolean().optional(), force: z.boolean().optional() })
+      .parse(await c.req.json().catch(() => ({})));
+
+    const fleet = await db.execute(sql`
+      SELECT h.id, h.public_ip, h.state, (h.metadata->>'cordoned') = 'true' AS cordoned,
+             COALESCE((1 - (h.metadata->'diskUsage'->>'fsAvailBytes')::float
+                          / NULLIF((h.metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) AS disk_pct,
+             (SELECT count(*) FROM sandboxes s
+               WHERE s.host_id = h.id AND s.deleted_at IS NULL AND s.state = 'stopped'
+                 AND s.snap_refs_rootfs_key IS NOT NULL AND s.snap_refs_mem_key IS NOT NULL
+                 AND (s.metadata->>'pool') IS NULL)::int AS movable
+        FROM hosts h WHERE h.state IN ('ready','draining')
+       ORDER BY disk_pct DESC`) as any[];
+    const view = fleet.map((h) => ({
+      host_id: h.id, ip: h.public_ip, state: h.state, cordoned: !!h.cordoned,
+      disk_pct: Math.round(Number(h.disk_pct)), movable_sandboxes: Number(h.movable),
+    }));
+
+    if (body.dry_run) {
+      const live = fleet.filter((h) => h.state === 'ready' && !h.cordoned);
+      const spread = live.length >= 2
+        ? Number(live[0].disk_pct) - Number(live[live.length - 1].disk_pct) : 0;
+      return c.json({ dry_run: true, fleet: view, spread_pct: Math.round(spread),
+        would_move: live.length >= 2 && spread >= 6 ? `${live[0].public_ip} → ${live[live.length - 1].public_ip}` : null });
+    }
+
+    const { rebalanceFleet } = await import('../reconciler');
+    const res = await rebalanceFleet({ force: body.force });
+    audit(c, 'cluster.rebalance', {
+      resourceType: 'host', resourceId: res.source ?? null,
+      metadata: { moved: res.moved, target: res.target, spreadPct: res.spreadPct, reason: res.reason, force: !!body.force },
+    });
+    return c.json({ ...res, fleet: view });
+  })
+
   .post('/hosts/:id/drain', async (c) => {
     const denied = requireAdmin(c); if (denied) return denied;
     const id = c.req.param('id');
