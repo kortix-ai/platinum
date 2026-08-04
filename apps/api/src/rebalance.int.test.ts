@@ -180,9 +180,47 @@ describe('the fleet-gradient query', () => {
 });
 
 describe('the guard queries', () => {
-  dbTest('the drain-priority check executes', async () => {
-    const rows = await pg!`SELECT 1 FROM hosts WHERE state = 'draining' LIMIT 1`;
-    expect(Array.isArray(rows)).toBe(true);
+  // A host stays state='draining' from the moment it is condemned until an
+  // operator removes it. node-2 sat there awaiting an RMA after its 5th
+  // unplanned reboot (2026-08-04). Gating on the mere EXISTENCE of a draining
+  // host would have disabled rebalancing for that whole period — exactly when
+  // the surviving hosts are absorbing its load and most need levelling.
+  const drainSql = (p: any) => p`
+    SELECT 1 FROM hosts h
+     WHERE h.state = 'draining'
+       AND EXISTS (
+         SELECT 1 FROM sandboxes s
+          WHERE s.host_id = h.id AND s.state = 'stopped' AND s.deleted_at IS NULL
+            AND (s.metadata->>'pool') IS NULL AND s.org_id <> 'org_pool_warm_internal'
+            AND s.snap_refs_rootfs_key IS NOT NULL AND s.snap_refs_mem_key IS NOT NULL)
+     LIMIT 1`;
+
+  dbTest('defers while a drain still has sandboxes to evacuate', async () => {
+    await pg!`DELETE FROM sandboxes WHERE host_id = ${FULL}`;
+    await pg!`UPDATE hosts SET state = 'draining' WHERE id = ${FULL}`;
+    const id = await makeSandbox(pg as any, { orgId, templateId: tplId, hostId: FULL }, { state: 'stopped' });
+    await pg!`UPDATE sandboxes SET snap_refs_rootfs_key = 'r', snap_refs_mem_key = 'm' WHERE id = ${id}`;
+    expect((await drainSql(pg!)).length).toBe(1);       // work pending → rebalance stands down
+  });
+
+  dbTest('does NOT defer to a drained host parked awaiting an RMA', async () => {
+    // The live case. node-2 was drained down to archived-only rows and then sat
+    // in 'draining' indefinitely; rebalancing must resume.
+    await pg!`DELETE FROM sandboxes WHERE host_id = ${FULL}`;
+    const archived = await makeSandbox(pg as any, { orgId, templateId: tplId, hostId: FULL }, { state: 'archived' });
+    expect(archived).toBeTruthy();
+    expect((await drainSql(pg!)).length).toBe(0);       // nothing movable left → rebalance proceeds
+  });
+
+  dbTest('an unmovable sandbox does not hold a drain open forever', async () => {
+    // A disk-only VM can never migrate, so counting it as pending work would
+    // block rebalancing permanently. Archiving is its evacuation path.
+    await pg!`DELETE FROM sandboxes WHERE host_id = ${FULL}`;
+    const id = await makeSandbox(pg as any, { orgId, templateId: tplId, hostId: FULL }, { state: 'stopped' });
+    await pg!`UPDATE sandboxes SET snap_refs_rootfs_key = NULL, snap_refs_mem_key = NULL WHERE id = ${id}`;
+    expect((await drainSql(pg!)).length).toBe(0);
+    await pg!`DELETE FROM sandboxes WHERE host_id = ${FULL}`;
+    await pg!`UPDATE hosts SET state = 'ready' WHERE id = ${FULL}`;
   });
 
   dbTest('the cooldown check executes and sees a rebalance event', async () => {
