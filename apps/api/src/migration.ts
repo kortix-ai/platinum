@@ -56,6 +56,52 @@ export type CompatHost = { id: string; family: string | null; region: string | n
 // VM booted before that rollout isn't portable. We don't gate on that here —
 // migrateSandbox's non-destructive rollback makes a failed attempt a no-op, and
 // ephemeral sandboxes cycle onto the new config quickly.
+/**
+ * Why this sandbox cannot be shipped to another host, or null if it can.
+ *
+ * REFUSE EARLY instead of dispatching a doomed transfer. S3 CAS is the only
+ * cross-host transport on this fleet; the rsync fallback needs host→host ssh,
+ * which is not permitted, so the host-agent answers "cross-host rsync
+ * unavailable on this fleet". Without this guard the CP enqueued the command
+ * anyway, sat on a 10-minute deadline, and then failed — and because the
+ * failure arrives as a host_command error it ALSO PAGED, for a request that
+ * could never have succeeded. (Observed on prod 2026-08-04, five times.)
+ *
+ * A sandbox arrives here without fresh refs for one of two honest reasons, and
+ * neither is an incident:
+ *   - its stop-snapshot has not finished uploading. That upload is
+ *     ASYNCHRONOUS — 'stopped' lands first, and the refs appeared ~34s later
+ *     for a small box, measured on prod. Retrying later simply works.
+ *   - it is a warm-fork / disk-only VM that never had a snapshot at all. It can
+ *     never move as-is; archiving it to S3 frees the host AND lets it start
+ *     anywhere, which is the actual evacuation path for such a box.
+ *
+ * Same-box moves are deliberately exempt: they pass targetHost:'' and never ssh,
+ * so a local relocation works with no snapshot at all.
+ */
+export function crossHostTransferRefusal(opts: {
+  sameBox: boolean;
+  haveRootfsKey: boolean;
+  haveMemKey: boolean;
+  refsFresh: boolean;
+  sandboxId: string;
+}): string | null {
+  if (opts.sameBox) return null;
+  if (opts.haveRootfsKey && opts.haveMemKey && opts.refsFresh) return null;
+
+  // Name the specific missing piece — "stale" and "never existed" have
+  // different operator actions, and a generic message would hide which it is.
+  const why = !opts.haveRootfsKey || !opts.haveMemKey
+    ? `rootfs_key=${opts.haveRootfsKey ? 'set' : 'MISSING'}, mem_key=${opts.haveMemKey ? 'set' : 'MISSING'}`
+    : 'snapshot is STALE (uploaded before the sandbox last stopped)';
+  return (
+    `sandbox ${opts.sandboxId} has no usable cross-host snapshot, so it cannot move between hosts (${why}). `
+    + `A stopped sandbox uploads its snapshot asynchronously — retry once snap_refs_uploaded_at is set. `
+    + `A disk-only/warm-fork VM never gets one: archive it to S3 instead, which frees the host and lets it `
+    + `start on any host.`
+  );
+}
+
 export function migrationCompatReason(src: CompatHost, tgt: CompatHost): string | null {
   const microarch = (h: CompatHost): string => {
     const fam = (h.family ?? '').toLowerCase();
@@ -308,6 +354,16 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     const sameBox =
       src.publicIp === tgt.publicIp ||
       (!!src.internalIp && !!tgt.internalIp && src.internalIp === tgt.internalIp);
+
+    const refusal = crossHostTransferRefusal({
+      sameBox,
+      haveRootfsKey: !!cur.snapRefsRootfsKey,
+      haveMemKey: !!cur.snapRefsMemKey,
+      refsFresh,
+      sandboxId,
+    });
+    if (refusal) throw new Error(refusal);
+
     const xferCmd = await enqueueHostCommand({
       hostId: src.id, sandboxId, op: 'sandbox.transfer',
       payload: {
