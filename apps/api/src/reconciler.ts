@@ -1741,7 +1741,7 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
   source?: string; target?: string; spreadPct?: number | null;
 }> {
   const { migrateSandbox } = await import('./migration');
-  const { planRebalance, REBALANCE_MIGRATIONS_PER_CYCLE, REBALANCE_COOLDOWN_SEC } = await import('./rebalance');
+  const { planRebalance, REBALANCE_MIGRATIONS_PER_CYCLE, REBALANCE_COOLDOWN_SEC, REBALANCE_EPISODE_SEC } = await import('./rebalance');
 
   // A drain is a stronger and more urgent signal than a gradient, and it targets
   // the lowest-CPU host while this targets the emptiest-disk host. Letting both
@@ -1751,13 +1751,23 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
     SELECT 1 FROM hosts WHERE state = 'draining' AND ${regionScope(sql`region`)} LIMIT 1`);
   if ((draining as any[]).length) return { moved: 0, reason: 'a host is draining — drain takes priority' };
 
+  // One query answers both questions. Inside the cooldown we must not move at
+  // all (disk metrics have not caught up); inside the wider episode window we
+  // are mid-run, which lowers the threshold so the run finishes levelling the
+  // fleet instead of stopping on the line it started at.
+  let inEpisode = false;
   if (!opts.force) {
-    const recent = await db.execute(sql`
-      SELECT 1 FROM host_events
+    const [last] = await db.execute(sql`
+      SELECT extract(epoch FROM NOW() - ts) AS age_sec
+        FROM host_events
        WHERE kind = 'rebalance_migrate'
-         AND ts > NOW() - make_interval(secs => ${REBALANCE_COOLDOWN_SEC})
-       LIMIT 1`);
-    if ((recent as any[]).length) return { moved: 0, reason: 'cooling down — waiting for disk metrics to settle' };
+         AND ts > NOW() - make_interval(secs => ${REBALANCE_EPISODE_SEC})
+       ORDER BY ts DESC LIMIT 1`) as any[];
+    const ageSec = last ? Number(last.age_sec) : null;
+    if (ageSec !== null && ageSec < REBALANCE_COOLDOWN_SEC) {
+      return { moved: 0, reason: 'cooling down — waiting for disk metrics to settle' };
+    }
+    inEpisode = ageSec !== null;
   }
 
   // Viable participants: healthy, heartbeating, uncordoned, in our region, and
@@ -1777,7 +1787,7 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
 
   const plan = planRebalance(
     rows.map((h) => ({ id: h.id as string, publicIp: h.public_ip, family: h.family, region: h.region, diskPct: Number(h.disk_pct) })),
-    { force: opts.force },
+    { force: opts.force, inEpisode },
   );
   if (!plan.move) return { moved: 0, reason: plan.reason, spreadPct: plan.spreadPct };
 

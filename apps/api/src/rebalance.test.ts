@@ -99,17 +99,33 @@ describe('the trigger threshold', () => {
 
 describe('hysteresis', () => {
   test('the settled threshold is strictly below the trigger', () => {
-    // This gap IS the hysteresis. Were they equal, a fleet would stop the instant
-    // it dropped under the trigger and re-trigger on the next wobble, moving
-    // sandboxes back and forth forever.
+    // This gap IS the hysteresis. Were they equal, the pass would start at 12pp
+    // and stop at 12pp, parking the fleet exactly on the line and re-firing on
+    // every wobble across it.
     expect(REBALANCE_SETTLED_SPREAD_PCT).toBeLessThan(REBALANCE_TRIGGER_SPREAD_PCT);
   });
 
-  test('a fleet between settled and trigger is NOT re-triggered', () => {
-    // The band where an automatic pass must stay asleep.
+  test('a fleet in the band is NOT started, but a run already going CONTINUES', () => {
+    // The whole point of the two thresholds, and the bug this pinned: the first
+    // implementation ignored the settled value entirely in automatic mode, so a
+    // run stopped the moment it dipped under the trigger — leaving the fleet
+    // permanently ~12pp apart and re-triggering forever.
     const mid = (REBALANCE_TRIGGER_SPREAD_PCT + REBALANCE_SETTLED_SPREAD_PCT) / 2;
-    const p = planRebalance([h('a', 70), h('b', 70 - mid)]);
+    const fleet = [h('a', 70), h('b', 70 - mid)];
+    expect(planRebalance(fleet).move).toBe(false);                      // not started
+    expect(planRebalance(fleet, { inEpisode: true }).move).toBe(true);  // but finished
+  });
+
+  test('a run in progress stops once the fleet is genuinely level', () => {
+    const p = planRebalance([h('a', 70), h('b', 70 - REBALANCE_SETTLED_SPREAD_PCT + 1)], { inEpisode: true });
     expect(p.move).toBe(false);
+    expect(p.move === false && p.reason).toContain('rebalance complete');
+  });
+
+  test('being mid-run does not bypass the min-source floor', () => {
+    // An episode lowers the SPREAD bar only. If the fleet has emptied out below
+    // the floor there is nothing worth moving, episode or not.
+    expect(planRebalance([h('a', 40), h('b', 5)], { inEpisode: true }).move).toBe(false);
   });
 
   test('a forced rebalance still refuses inside the settled band', () => {
@@ -190,20 +206,47 @@ describe('the real prod fleet', () => {
     expect(p.move === true && p.target.id).toBe('node-1');
   });
 
-  test('it converges — the corrected fleet no longer triggers', () => {
+  test('it converges, and converges to LEVEL rather than to the trigger line', () => {
     // The property that matters most: this must reach a fixed point rather than
-    // moving sandboxes forever. Model the move as bytes leaving one host and
-    // arriving on the other and check it stops.
+    // moving sandboxes forever. Model each pass as bytes leaving the fuller host
+    // and arriving on the emptier one, with the episode flag set after the first
+    // move — exactly what the reconciler does via the recent-event window.
     let fleet = prod();
     let passes = 0;
-    while (planRebalance(fleet).move && passes < 100) {
+    let started = false;
+    for (;;) {
+      const p = planRebalance(fleet, { inEpisode: started });
+      if (!p.move || passes >= 100) break;
+      started = true;
       const [a, b] = fleet[0].diskPct >= fleet[1].diskPct ? [0, 1] : [1, 0];
       fleet[a] = { ...fleet[a], diskPct: fleet[a].diskPct - 2 };
       fleet[b] = { ...fleet[b], diskPct: fleet[b].diskPct + 2 };
       passes++;
     }
-    expect(passes).toBeLessThan(100);                       // converged, did not oscillate
-    expect(Math.abs(fleet[0].diskPct - fleet[1].diskPct)).toBeLessThan(REBALANCE_TRIGGER_SPREAD_PCT);
+    expect(passes).toBeLessThan(100);   // converged, did not oscillate
+    // Genuinely level — NOT merely parked just under the trigger, which is what
+    // the pre-hysteresis version did.
+    const finalSpread = Math.abs(fleet[0].diskPct - fleet[1].diskPct);
+    expect(finalSpread).toBeLessThan(REBALANCE_SETTLED_SPREAD_PCT);
+  });
+
+  test('it never overshoots into an inverted gradient', () => {
+    // Moving past equal would start a fresh imbalance in the other direction and
+    // bounce the same sandboxes back and forth. The settled floor prevents it.
+    let fleet = prod();
+    let started = false;
+    const orderPreserved: boolean[] = [];
+    for (let i = 0; i < 100; i++) {
+      const p = planRebalance(fleet, { inEpisode: started });
+      if (!p.move) break;
+      started = true;
+      const [a, b] = fleet[0].diskPct >= fleet[1].diskPct ? [0, 1] : [1, 0];
+      fleet[a] = { ...fleet[a], diskPct: fleet[a].diskPct - 2 };
+      fleet[b] = { ...fleet[b], diskPct: fleet[b].diskPct + 2 };
+      // node-4 started fuller; it must never end up more than a step emptier.
+      orderPreserved.push(fleet[0].diskPct >= fleet[1].diskPct - 4);
+    }
+    expect(orderPreserved.every(Boolean)).toBe(true);
   });
 
   test('a cordoned host is the caller\'s job to exclude, and excluding it still works', () => {
