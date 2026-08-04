@@ -1,6 +1,7 @@
 import { drizzle } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import * as schema from './schema';
+import { isReadOnlyDbError } from '../dbErrors';
 
 const DEFAULT_URL = 'postgres://platinum_admin:devpass_change_me@127.0.0.1:5432/platinum';
 export const url = process.env.DATABASE_URL ?? DEFAULT_URL;
@@ -68,6 +69,42 @@ export const sql = postgres(url, {
   } as any,
 });
 export const db = drizzle(sql, { schema });
+
+/**
+ * Run a WRITE that must survive a read-only pooler backend.
+ *
+ * WHY THIS EXISTS — measured on prod 2026-08-04. PlanetScale put part of the
+ * pooler into a read-only state. Direct writes succeeded 40/40 and user-facing
+ * creates worked throughout, yet a fraction of pooled backends stayed pinned to
+ * a node refusing writes and produced ~31 failures per minute across the
+ * reconciler, seed-baker, leader lease, billing, host-health and secrets — for
+ * fifteen minutes, across a CP restart, because the poison is per-BACKEND and a
+ * client reconnect does not move it.
+ *
+ * The asymmetry is the whole point: retrying works. A read-only error aborts the
+ * transaction server-side, so nothing partial was written and the operation is
+ * safe to run again; the next attempt is very likely handed a different backend,
+ * which writes fine. Without this, each caller either dies or skips a cycle and
+ * the fleet limps until the provider finishes moving.
+ *
+ * Only for read-only failures. A connection drop, a constraint violation or a
+ * bug must surface immediately — retrying those hides real problems.
+ */
+export async function withWriteRetry<T>(fn: () => Promise<T>, attempts = 4): Promise<T> {
+  let last: unknown;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await fn();
+    } catch (e) {
+      last = e;
+      if (!isReadOnlyDbError(e)) throw e;
+      // Small backoff: long enough for the pool to hand out a different backend,
+      // short enough that a 10s reconcile cycle still completes inside its tick.
+      if (i < attempts - 1) await new Promise((r) => setTimeout(r, 50 * (i + 1)));
+    }
+  }
+  throw last;
+}
 
 // Dedicated pool for the timer-driven control loops (reconciler, leader lease,
 // host reachability probe). Request handlers must NEVER use it.

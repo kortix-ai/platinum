@@ -47,6 +47,7 @@ import { hostname } from 'node:os';
 // drain of the REQUEST pool, which is a different concern.
 import { sql, sqlControl } from './db/client';
 import { PT_REGION } from './cpRegion';
+import { withWriteRetry } from './db/client';
 
 export { PT_REGION };
 
@@ -110,7 +111,15 @@ export function createLeader(scope: string): Leader {
   const tick = async () => {
     let won: boolean;
     try {
-      won = await claim();
+      // Retry a read-only backend rather than silently skipping the renewal.
+      //
+      // On 2026-08-04 a PlanetScale pooler window pinned a fraction of backends
+      // read-only for ~15 minutes. Every claim that landed on one threw, this
+      // branch kept the old role, and the lease drifted toward expiry while the
+      // DB was perfectly writable on the next connection. Losing the lease stops
+      // EVERY leader-only pass — auto-stop, backups, drain, rebalance — so this
+      // is the write least able to afford a skipped cycle.
+      won = await withWriteRetry(claim);
     } catch (e: any) {
       // DB blip: keep the current role rather than flap. If we were leader, no
       // standby can claim while the DB is unreachable to it either, so staying
