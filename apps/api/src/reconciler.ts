@@ -1744,12 +1744,27 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
   const { planRebalance, REBALANCE_MIGRATIONS_PER_CYCLE, REBALANCE_COOLDOWN_SEC, REBALANCE_EPISODE_SEC } = await import('./rebalance');
 
   // A drain is a stronger and more urgent signal than a gradient, and it targets
-  // the lowest-CPU host while this targets the emptiest-disk host. Letting both
-  // run would have them compete for the same stopped sandboxes and could move one
-  // ONTO a host that is being evacuated. Drain wins; rebalance waits it out.
+  // the lowest-CPU host while this targets the emptiest-disk host. Running both
+  // at once would have them compete for the same stopped sandboxes and could
+  // move one ONTO a host that is being evacuated. Drain wins.
+  //
+  // But only while it still has work to do. A host stays state='draining' from
+  // the moment it is condemned until an operator removes it — node-2 sat there
+  // awaiting an RMA after its 5th unplanned reboot — and gating on the mere
+  // EXISTENCE of a draining host would disable rebalancing for that entire
+  // period, which is exactly when the surviving hosts are absorbing its load and
+  // most need levelling. So the test is whether anything is still queued to
+  // evacuate, using the same movability filter the drain pass itself applies.
   const draining = await db.execute(sql`
-    SELECT 1 FROM hosts WHERE state = 'draining' AND ${regionScope(sql`region`)} LIMIT 1`);
-  if ((draining as any[]).length) return { moved: 0, reason: 'a host is draining — drain takes priority' };
+    SELECT 1 FROM hosts h
+     WHERE h.state = 'draining' AND ${regionScope(sql`h.region`)}
+       AND EXISTS (
+         SELECT 1 FROM ${sandboxes} s
+          WHERE s.host_id = h.id AND s.state = 'stopped' AND s.deleted_at IS NULL
+            AND (s.metadata->>'pool') IS NULL AND s.org_id <> ${BUILDER_ORG_ID}
+            AND s.snap_refs_rootfs_key IS NOT NULL AND s.snap_refs_mem_key IS NOT NULL)
+     LIMIT 1`);
+  if ((draining as any[]).length) return { moved: 0, reason: 'a host is still evacuating — drain takes priority' };
 
   // One query answers both questions. Inside the cooldown we must not move at
   // all (disk metrics have not caught up); inside the wider episode window we
