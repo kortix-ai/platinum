@@ -202,14 +202,14 @@ A binding grants the authority to make those requests, not access to the credent
 
 ```ts
 const secret = await client.secrets.create({
-  name: "stripe-live",
-  value: `Bearer ${process.env.STRIPE_KEY!}`,   // the FINISHED header value
-  allow: ["api.stripe.com"],          // exact hostnames, no wildcards
+  name: "search-api",
+  value: `Bearer ${process.env.SEARCH_API_KEY!}`,   // the FINISHED header value
+  allow: ["api.example.com"],         // exact hostnames, no wildcards
   headers: ["authorization"],
 });
 // attach at create — the egress it needs is applied before the VM boots
-const sbx = await client.sandboxes.create({ template: "pt-base", secrets: ["stripe-live"] });
-await sbx.sh("curl -sS https://api.stripe.com/v1/charges");   // the proxy adds the header
+const sbx = await client.sandboxes.create({ template: "pt-base", secrets: ["search-api"] });
+await sbx.sh("curl -sS https://api.example.com/v1/search?q=platinum");   // the proxy adds the header
 ```
 
 Store the finished header value, scheme prefix and all: the proxy writes it verbatim. A client library that refuses to construct without a key takes any placeholder (`new OpenAI({ apiKey: "unused" })`) — the proxy overwrites the header the guest set.

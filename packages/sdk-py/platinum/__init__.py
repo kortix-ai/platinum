@@ -310,7 +310,7 @@ class _Sandboxes:
 
         ``secrets``: org secrets this sandbox may spend, attached before it
         boots. Max 16. A bare string is a secret id or name
-        (``secrets=["stripe-live"]``); the object form
+        (``secrets=["search-api"]``); the object form
         (``{"secret": ..., "alias": ..., "header": ...}``) is for a second
         binding of the same secret or an explicit header. The egress the
         credential needs is DERIVED — each secret's allowed hostnames and the
@@ -738,9 +738,9 @@ class _Secrets:
     over HTTPS only, for the exact hostnames in ``allow``. Plain HTTP is
     refused, not passed through unarmed.
 
-        s = dn.secrets.create("stripe-live", os.environ["STRIPE_KEY"],
-                              allow=["api.stripe.com"], headers=["authorization"])
-        dn.secrets.bind(sandbox_id=sbx.id, secret=s["name"], env_name="STRIPE")
+        s = dn.secrets.create("search-api", os.environ["SEARCH_API_KEY"],
+                              allow=["api.example.com"], headers=["authorization"])
+        dn.secrets.bind(sandbox_id=sbx.id, secret=s["name"], env_name="SEARCH_API")
 
     ``allow`` IS the security boundary: a sandbox can spend the credential
     against any host on that list, so only list hosts that consume it.
@@ -849,7 +849,7 @@ class _Secrets:
         if resolved is None or resolved == "":
             raise PlatinumError(
                 0, None,
-                'secrets.bind: give an alias — the key this binding is addressed by (e.g. alias="stripe")',
+                'secrets.bind: give an alias — the key this binding is addressed by (e.g. alias="search-api")',
                 "alias_required")
         return _to_binding(self._c.request("POST", "/v1/secrets/bindings", json={
             "sandbox_id": sandbox_id, "secret": secret, "alias": resolved, "env_name": resolved}))
@@ -960,12 +960,22 @@ class Sandbox:
 
     def snapshot(self, name: Optional[str] = None, scrub_env: Optional[List[str]] = None,
                  clear_tmp: Optional[bool] = None, clear_ssh_keys: Optional[bool] = None) -> dict[str, Any]:
-        """Take a disk+memory snapshot. ``name`` is accepted for compatibility
-        but currently ignored by the API. The scrub flags wipe secrets before
-        the memory image is taken (useful for snapshots that will be shared).
-        Snapshots capture DISK state — tmpfs paths like /tmp do not survive
-        into clones/restores. A slow snapshot returns 202 with
-        state='in_progress' — poll list_snapshots() for the row."""
+        """Take a DISK snapshot. ``name`` is accepted for compatibility but
+        currently ignored by the API. The scrub flags wipe secrets before the
+        disk image is taken (useful for snapshots that will be shared).
+
+        Snapshots capture disk state only. RAM and running processes are NOT
+        captured, so clone()/restore() cold-boot the snapshot disk and tmpfs
+        paths like /tmp come back empty. Memory state is preserved only across
+        stop()/start() (and their pause()/resume() aliases).
+
+        Even on that memory-preserving path, a nested hypervisor running inside
+        the sandbox (qemu/KVM, an Android emulator) must be cold-restarted
+        after a resume: its guest CPU state is not part of what gets restored,
+        and process-bound transports such as ADB will not recover on their own.
+
+        A slow snapshot returns 202 with state='in_progress' — poll
+        list_snapshots() for the row."""
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/snapshot",
                                json=_compact({"name": name, "scrub_env": scrub_env,
                                               "clear_tmp": clear_tmp,
@@ -1297,7 +1307,7 @@ class _SandboxSecrets:
         than being re-minted — which would disarm and re-arm every credential
         on the box on every deploy. ``set([])`` detaches everything.
 
-            sbx.secrets.set(["stripe-live", {"secret": "openai", "header": "authorization"}])
+            sbx.secrets.set(["search-api", {"secret": "openai", "header": "authorization"}])
 
         Needs ``secrets:use``; a ``sandbox:<id>`` key cannot call this, which
         is what stops a box arming itself.

@@ -1450,14 +1450,18 @@ func heartbeatLoop(ctx context.Context) {
 					SandboxID       string `json:"sandboxId"`
 					CPUUsageUsec    int64  `json:"cpuUsageUsec"`
 					MemCurrentBytes int64  `json:"memCurrentBytes"`
+					// omitempty: an older CP ignores it, and a newer CP treats
+					// its absence as "unknown limit" — so host and CP can roll
+					// in either order.
+					MemLimitBytes int64 `json:"memLimitBytes,omitempty"`
 				}
 				res := make([]sbxResEntry, 0, len(owned))
 				for _, sid := range owned {
-					cpu, mem, ok := cgroupResStatsFor(sid)
+					cpu, mem, memMax, ok := cgroupResStatsFor(sid)
 					if !ok {
 						continue
 					}
-					res = append(res, sbxResEntry{SandboxID: sid, CPUUsageUsec: cpu, MemCurrentBytes: mem})
+					res = append(res, sbxResEntry{SandboxID: sid, CPUUsageUsec: cpu, MemCurrentBytes: mem, MemLimitBytes: memMax})
 				}
 				if len(res) > 0 {
 					body["sandboxResStats"] = res
@@ -4753,19 +4757,28 @@ func latestCPUUsedPct() float64 {
 // since the nanosecond suffix isn't tracked in the heartbeat loop. Returns
 // ok=false if the VM has no live scope (stopped / never started) or the files
 // are unreadable — the caller just omits it from the heartbeat.
-func cgroupResStatsFor(sandboxID string) (cpuUsageUsec int64, memCurrentBytes int64, ok bool) {
+// memLimitBytes is memory.max for the same scope — the cgroup's own ceiling
+// (cgroup.go: ram_mb*2 + 256 MiB). It ships alongside memory.current so the CP
+// can publish a denominator from the SAME accounting domain as the numerator.
+// Without it, `mem_used_mb` (host cgroup, page cache included) was published
+// next to `mem_total_mb` (the sandbox's spec RAM), and a disk-heavy guest drove
+// the pair past 100% — 209% measured on a 2 GiB box with plain `dd`, no nested
+// KVM required. memory.current can never exceed memory.max: the kernel throttles
+// at memory.high and OOM-kills at memory.max, so this ratio is bounded by the
+// kernel rather than by convention.
+func cgroupResStatsFor(sandboxID string) (cpuUsageUsec int64, memCurrentBytes int64, memLimitBytes int64, ok bool) {
 	base := os.Getenv("PT_VM_CGROUP_BASE")
 	if base == "" {
 		base = "/sys/fs/cgroup/pt.slice/pt-vms.slice"
 	}
 	matches, _ := filepath.Glob(base + "/pt-vm-" + sandboxID + "-*.scope")
 	if len(matches) == 0 {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	dir := matches[0]
 	cpuB, err := os.ReadFile(dir + "/cpu.stat")
 	if err != nil {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	for _, line := range strings.Split(string(cpuB), "\n") {
 		if strings.HasPrefix(line, "usage_usec ") {
@@ -4780,7 +4793,16 @@ func cgroupResStatsFor(sandboxID string) (cpuUsageUsec int64, memCurrentBytes in
 			memCurrentBytes = v
 		}
 	}
-	return cpuUsageUsec, memCurrentBytes, true
+	// memory.max reads literally "max" when no limit is set (cgroup.go always
+	// sets one, but a hand-started VM or a future codepath might not). Leave it
+	// 0 in that case — the CP treats 0 as "unknown" and simply omits the field
+	// rather than publishing a denominator it cannot justify.
+	if limB, err := os.ReadFile(dir + "/memory.max"); err == nil {
+		if v, e := strconv.ParseInt(strings.TrimSpace(string(limB)), 10, 64); e == nil {
+			memLimitBytes = v
+		}
+	}
+	return cpuUsageUsec, memCurrentBytes, memLimitBytes, true
 }
 
 func readCPUStat() (total, idle, steal int64, ok bool) {

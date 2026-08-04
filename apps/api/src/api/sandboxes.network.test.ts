@@ -93,11 +93,25 @@ function mkHandle(via: string) {
     insert: (t: any) => ({ values: async () => undefined, returning: () => Promise.resolve([]) }),
     update: (t: any) => ({
       set: (v: Row) => ({
-        where: async () => {
-          const sql: Record<string, { text: string; params: any[] }> = {};
-          for (const [k, val] of Object.entries(v)) if (val instanceof SQL) sql[k] = render(val);
-          updates.push({ table: tableName(t), via, set: v, sql });
-          trace.push(`update:${tableName(t)}:${via}`);
+        // `where` is awaited directly by most callers, but the expose-revoke
+        // path chains `.returning()` onto it (it reports the committed
+        // exposed_ports rather than the snapshot it loaded). So this is a
+        // thenable that also carries `.returning`, and recording happens once
+        // either way.
+        where: () => {
+          let recorded = false;
+          const record = () => {
+            if (recorded) return;
+            recorded = true;
+            const sql: Record<string, { text: string; params: any[] }> = {};
+            for (const [k, val] of Object.entries(v)) if (val instanceof SQL) sql[k] = render(val);
+            updates.push({ table: tableName(t), via, set: v, sql });
+            trace.push(`update:${tableName(t)}:${via}`);
+          };
+          return {
+            then: (res: any, rej: any) => { record(); return Promise.resolve(undefined).then(res, rej); },
+            returning: () => { record(); return Promise.resolve([{ exposedPorts: [] }]); },
+          };
         },
       }),
     }),
@@ -296,31 +310,36 @@ test('DELETE /:id/expose/:port bumps the generation with a jsonb merge too', asy
   expect(params).toContain('3000');
   // Nothing else on the row is even named, so nothing else can be lost.
   expect(JSON.stringify(params)).not.toContain('network');
-  expect(u.set.exposedPorts).toEqual([8080]);
+
+  // `exposed_ports` is computed in SQL for the same reason `metadata` is. It
+  // used to be written back from the array this handler loaded, which is a
+  // read-modify-write in the other half of the same statement: a concurrent
+  // expose landing in between either resurrected the port being revoked or
+  // dropped an unrelated one. The column is jsonb, not a Postgres array, so
+  // removal is a jsonb_agg rebuild rather than array_remove.
+  expect(u.set.exposedPorts instanceof SQL, 'exposedPorts must be a SQL expression').toBe(true);
+  const ports = u.sql.exposedPorts;
+  expect(ports.text).toContain('"sandboxes"."exposed_ports"');
+  expect(ports.text).toContain('jsonb_agg');
+  expect(ports.params).toContain(3000);          // the port being revoked
+  // The loaded snapshot ([8080, 3000]) must not appear anywhere in the write.
+  expect(JSON.stringify(ports.params)).not.toContain('8080');
 });
 
 // ── 3. a policy edit cannot disarm an attached credential ───────────────────
 
-test('POST /:id/network that drops the default-deny is REFUSED while a secret is bound', async () => {
+test('POST /:id/network can switch to allow-all while preserving the bound transform', async () => {
   seedSandbox();
   seedBinding();
-  // The one-liner a plain member — or the sandbox-scoped key inside the guest —
-  // could send. `sandboxes:write` is all it takes, and only an org owner/admin
-  // was ever allowed to attach the credential it disarms.
   const r = await req('POST', `/${ID}/network`, { allow_internet_access: true });
-  expect(r.status).toBe(409);
+  expect(r.status).toBe(200);
   const body = await jsonOf(r);
-  expect(body.code).toBe('policy_cannot_carry_secret');
-  expect(body.required.join(' ')).toContain(ALL_TRAFFIC);
-  // The hostname is REPORTED (it is what is at stake) but is no longer one of
-  // the things the caller has to fix — the merge derives it.
-  expect(body.required.length).toBe(1);
-  expect(body.secret_allow).toEqual(['api.stripe.com']);
-  // Refused BEFORE the host is touched and before anything is stored: the old
-  // behaviour was 200 {ok:true} plus an indefinite 503 on every HTTPS request to
-  // api.stripe.com, with nothing connecting the two.
-  expect(enqueued).toEqual([]);
-  expect(metaUpdate()).toBeUndefined();
+  expect(body.allow_internet_access).toBe(true);
+  expect(body.managed.destinations).toEqual(['api.stripe.com']);
+  expect(enqueued[0].payload).toMatchObject({ deny: [], domains: [], proxy: true });
+  expect(enqueued[0].payload.rules).toEqual([{ host: 'api.stripe.com', headers: { authorization: PLACEHOLDER } }]);
+  const written = JSON.parse(metaUpdate()!.sql.metadata.params[0]);
+  expect(written.network).toMatchObject({ deny: [], domains: [], proxy: false });
 });
 
 // A policy that keeps deny-all but never names the secret's host used to be
@@ -364,13 +383,13 @@ test('the response separates the tenant policy (`owned`) from the derived half (
   expect(JSON.stringify(body)).not.toContain(PLACEHOLDER);
 });
 
-test('the LEGACY /egress-policy surface is gated too (one write path, one gate)', async () => {
+test('the LEGACY /egress-policy allow-all surface preserves the transform too', async () => {
   seedSandbox();
   seedBinding();
   const r = await req('POST', `/${ID}/egress-policy`, { mode: 'allow', cidrs: [] });
-  expect(r.status).toBe(409);
-  expect((await jsonOf(r)).code).toBe('policy_cannot_carry_secret');
-  expect(enqueued).toEqual([]);
+  expect(r.status).toBe(200);
+  expect(enqueued[0].payload).toMatchObject({ deny: [], domains: [], proxy: true });
+  expect(enqueued[0].payload.rules).toEqual([{ host: 'api.stripe.com', headers: { authorization: PLACEHOLDER } }]);
 });
 
 test('a policy that STILL carries the credential is applied, with the derived rule merged in', async () => {

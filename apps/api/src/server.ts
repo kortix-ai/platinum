@@ -194,6 +194,40 @@ app.onError((err: any, c: any) => {
     console.warn(`[server] ${c.req.method} ${path} transient DB connection drop (${err?.code ?? m.slice(0, 48)}) → 503`);
     return c.json({ error: 'database connection reset, retry', code: 'unavailable' }, 503);
   }
+  // Read-only database. Server-side Postgres error (SQLSTATE 25006), returned
+  // when the connected node is a standby in recovery or has
+  // `default_transaction_read_only = on`. The application cannot cause it and
+  // cannot fix it by retrying THIS request, but it is transient infrastructure
+  // state, not a code bug — so it belongs with the class above rather than in
+  // the "unhandled 500 + page Sentry" bucket, where on 2026-07-27 it produced
+  // 150+ identical generic exceptions that named neither the cause nor the fix.
+  // Callers (host pollers, SDKs) already retry 503. Runbook: OPS.md, and
+  // GET /health/deep reports the condition directly.
+  //
+  // SQLSTATE-first, and the message fallback is ANCHORED. An unanchored
+  // substring match is a trap here: the phrase can appear inside an error the
+  // application really did cause — a 22P02 echoing caller-supplied input, a
+  // build log, a misconfigured env value — and silently downgrade a genuine
+  // bug to "transient infra, retry", stripping the actionable message from both
+  // the response and the log. Proven live during review with a bad
+  // PT_ADMIN_ORG_ID whose name embedded the phrase.
+  //
+  // And it still reports. Skipping captureException here would blind the exact
+  // class of incident #431 was FOUND by: that write-dead pooled connection
+  // surfaced only because request-path errors reached Sentry as unhandled 500s.
+  // /health/deep does not cover it either — the poison there was per-connection,
+  // so a probe on one pooled connection reports writable. A 503 nobody sees is
+  // worse than a 500 that pages. Report it, just don't dress it up as a 500.
+  const readOnlyDb = err?.code === '25006'
+    || /^cannot execute [A-Z ]+ in a read-only transaction$/i.test(m.trim());
+  if (readOnlyDb) {
+    console.warn(`[server] ${c.req.method} ${path} database is read-only (standby/recovery or default_transaction_read_only=on) → 503`);
+    try {
+      const auth = c.get('auth') as AuthCtx | undefined;
+      captureException(err, { method: c.req.method, path, orgId: auth?.orgId, apiKeyId: auth?.apiKeyId, dbReadOnly: true });
+    } catch { /* enrichment must never mask the original error */ }
+    return c.json({ error: 'database is read-only, retry', code: 'unavailable' }, 503);
+  }
   console.error(`[server] ${c.req.method} ${path} unhandled:`, err?.stack || err);
   // Genuine 500 — the 4xx/auth/zod branches above already returned, so anything
   // reaching here is an actual server bug worth an alert.
@@ -770,6 +804,53 @@ app.get('/health', async (c) => {
   }
   if (!_healthProbe.ok) return c.json({ status: 'error', error: _healthProbe.err }, 500);
   return c.json({ status: 'ok', ts: new Date().toISOString() });
+});
+
+// /health proves the DB answers a SELECT. It does NOT prove the DB accepts
+// WRITES, and those are not the same failure: a node in recovery (or one with
+// `default_transaction_read_only = on`) serves reads perfectly while every
+// UPDATE fails with `cannot execute UPDATE in a read-only transaction`. That is
+// exactly what happened on 2026-07-27 — host heartbeats, command poll/complete
+// and expose all 500'd for the whole window while /health reported `ok`.
+//
+// Kept as a SEPARATE endpoint on purpose: /health gates deploy rollouts (see
+// .github/workflows/{smoke,quality,nightly}.yml), and folding a write-capability
+// assertion into it would turn a database-side incident into a blocked deploy.
+// This one is for monitors and for the on-call runbook (OPS.md).
+//
+// The probe is two reads, not a scratch write — `pg_is_in_recovery()` plus the
+// session's `transaction_read_only` tell us the same thing with no side effects
+// and no table to maintain.
+let _deepProbe: { ts: number; body: any; code: 200 | 503 } | null = null;
+const HEALTH_DEEP_TTL_MS = 2000;
+app.get('/health/deep', async (c) => {
+  if (!_deepProbe || Date.now() - _deepProbe.ts >= HEALTH_DEEP_TTL_MS) {
+    try {
+      const [r] = await sql`
+        SELECT pg_is_in_recovery() AS in_recovery,
+               current_setting('transaction_read_only') AS read_only`;
+      const inRecovery = r.in_recovery === true;
+      const readOnly = String(r.read_only) === 'on';
+      const writable = !inRecovery && !readOnly;
+      _deepProbe = {
+        ts: Date.now(),
+        code: writable ? 200 : 503,
+        body: {
+          status: writable ? 'ok' : 'degraded',
+          db: { writable, in_recovery: inRecovery, transaction_read_only: readOnly },
+          ...(writable ? {} : {
+            reason: inRecovery
+              ? 'connected node is a standby in recovery — writes will be refused'
+              : 'default_transaction_read_only is on — writes will be refused',
+          }),
+          ts: new Date().toISOString(),
+        },
+      };
+    } catch (e) {
+      _deepProbe = { ts: Date.now(), code: 503, body: { status: 'error', error: String(e) } };
+    }
+  }
+  return c.json(_deepProbe.body, _deepProbe.code);
 });
 
 // Public status page — no auth. /status renders HTML (server-side, survives

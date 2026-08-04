@@ -305,6 +305,10 @@ const HeartbeatBody = z.object({
     sandboxId:       z.string(),
     cpuUsageUsec:    z.number().int().nonnegative(),
     memCurrentBytes: z.number().int().nonnegative(),
+    // memory.max for the same scope. Optional so a host-agent older than the
+    // field keeps validating (it simply doesn't send it, and the CP omits the
+    // derived `mem_limit_mb` for that sandbox rather than inventing one).
+    memLimitBytes:   z.number().int().nonnegative().optional(),
   })).optional(),
   // Per-sandbox in-VM agent liveness, derived from the same 30s vsock disk RPC
   // (success == agent answered). Persisted to metadata.agent.{ready,at} so the
@@ -1011,11 +1015,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // is derived inline by delta vs the stored sample; the `>= prev` guard
     // nulls it on a counter reset (VM restart → new scope → usage_usec drops).
     const statsAt = new Date().toISOString();
-    const merged = new Map<string, { disk?: any; cpu?: number; mem?: number; agent?: boolean; runtimeReady?: boolean | null; runtimeReason?: string | null }>();
+    const merged = new Map<string, { disk?: any; cpu?: number; mem?: number; memLimit?: number | null; agent?: boolean; runtimeReady?: boolean | null; runtimeReason?: string | null }>();
     for (const s of body.sandboxDiskStats ?? [])
       merged.set(s.sandboxId, { ...merged.get(s.sandboxId), disk: { totalBytes: s.totalBytes, availBytes: s.availBytes, usedPct: s.usedPct, at: statsAt } });
     for (const s of body.sandboxResStats ?? [])
-      merged.set(s.sandboxId, { ...merged.get(s.sandboxId), cpu: s.cpuUsageUsec, mem: s.memCurrentBytes });
+      merged.set(s.sandboxId, { ...merged.get(s.sandboxId), cpu: s.cpuUsageUsec, mem: s.memCurrentBytes, memLimit: s.memLimitBytes ?? null });
     for (const s of body.sandboxAgentReady ?? [])
       merged.set(s.sandboxId, {
         ...merged.get(s.sandboxId),
@@ -1028,7 +1032,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       });
     if (merged.size) {
       const valuesSql = [...merged].map(([sid, st]) =>
-        sql`(${sid}, ${st.disk ? JSON.stringify(st.disk) : null}::jsonb, ${st.cpu ?? null}::bigint, ${st.mem ?? null}::bigint, ${st.agent ?? null}::boolean, ${st.runtimeReady ?? null}::boolean, ${st.runtimeReason ?? null}::text)`);
+        sql`(${sid}, ${st.disk ? JSON.stringify(st.disk) : null}::jsonb, ${st.cpu ?? null}::bigint, ${st.mem ?? null}::bigint, ${st.memLimit ?? null}::bigint, ${st.agent ?? null}::boolean, ${st.runtimeReady ?? null}::boolean, ${st.runtimeReason ?? null}::text)`);
       await db.execute(sql`
         UPDATE ${sandboxes} s
            SET metadata = COALESCE(s.metadata, '{}'::jsonb)
@@ -1056,6 +1060,28 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                  )) ELSE '{}'::jsonb END)
              || (CASE WHEN v.cpu_usage IS NOT NULL THEN jsonb_build_object('res', jsonb_build_object(
                    'cpuUsageUsec', v.cpu_usage, 'memCurrentBytes', v.mem, 'at', ${statsAt}::text,
+                   -- memLimitBytes is memory.max for the same scope, so a
+                   -- consumer has a denominator from the same domain as
+                   -- memCurrentBytes. COALESCE keeps the last known limit when
+                   -- a pre-field host-agent omits it (the limit is static for
+                   -- the life of the VM, so a carried-forward value is right).
+                   -- jsonb_typeof guard, NOT a bare ::bigint cast. metadata is
+                   -- caller-supplied on create (the reserved-key strip only
+                   -- removes pool/maintenance/vmDisk), so a sandbox can be born
+                   -- holding res.memLimitBytes = "abc". An unguarded cast makes
+                   -- that abort THIS ENTIRE STATEMENT — and the statement is
+                   -- one UPDATE covering every sandbox in the host batch, so a
+                   -- single poisoned row would silently drop res, vmDisk and
+                   -- agent.ready/agent.misses for all of its neighbours. The
+                   -- agent counter feeds the phantom reaper, so losing it is
+                   -- not merely cosmetic. COALESCE short-circuits, so the
+                   -- fallback is only reached when v.mem_limit IS NULL — i.e.
+                   -- an older host-agent — which is precisely the rollout
+                   -- window. Bad input now degrades to NULL.
+                   'memLimitBytes', COALESCE(
+                     v.mem_limit,
+                     CASE WHEN jsonb_typeof(s.metadata->'res'->'memLimitBytes') = 'number'
+                          THEN (s.metadata->'res'->>'memLimitBytes')::bigint END),
                    'cpuPct', CASE
                      WHEN (s.metadata->'res'->>'cpuUsageUsec') IS NOT NULL AND (s.metadata->'res'->>'at') IS NOT NULL
                       AND s.cpu > 0 AND v.cpu_usage >= (s.metadata->'res'->>'cpuUsageUsec')::bigint
@@ -1065,7 +1091,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                        / (EXTRACT(EPOCH FROM (${statsAt}::timestamptz - (s.metadata->'res'->>'at')::timestamptz)) * s.cpu * 1000000) * 100, 1)))
                      ELSE NULL END
                  )) ELSE '{}'::jsonb END)
-          FROM (VALUES ${sql.join(valuesSql, sql`, `)}) AS v(id, disk, cpu_usage, mem, agent, runtime_ready, runtime_reason)
+          FROM (VALUES ${sql.join(valuesSql, sql`, `)}) AS v(id, disk, cpu_usage, mem, mem_limit, agent, runtime_ready, runtime_reason)
          WHERE s.id = v.id AND s.host_id = ${id} AND s.deleted_at IS NULL
       `).catch((e: any) => console.warn(`[heartbeat] sandbox-stats write failed: ${e?.message ?? e}`));
     }

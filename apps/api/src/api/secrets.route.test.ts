@@ -1050,29 +1050,17 @@ test('PATCH with nothing to change is a 400, not a silent no-op rewrap', async (
 // refused to arm minutes later with nothing pointing back at the bind.
 // ---------------------------------------------------------------------------
 
-test('bind is REFUSED on a policy that cannot carry a credential, and says what is missing', async () => {
+test('bind accepts both absent and explicit allow-all policies without changing their base posture', async () => {
   reset();
   const id = await seedSecret();
-  // No policy at all: the message must tell them where to set one.
   const r0 = await post('/bindings', { sandbox_id: 'sbx_OPEN', secret_id: id, env_name: 'STRIPE_KEY' });
-  expect(r0.status).toBe(409);
-  const b0 = await jsonOf(r0);
-  expect(b0.code).toBe('policy_cannot_carry_secret');
-  expect(b0.required.join(' ')).toContain('/network');
+  expect(r0.status).toBe(201);
 
-  // A policy that exists but is default-ALLOW. This is the ONE refusal left:
-  // forcing a default-deny onto a sandbox that never asked for one would cut
-  // egress the tenant never asked us to cut. The hostname is no longer part of
-  // the message because it is no longer part of the problem — the merge derives
-  // it (see network.ts withDerivedRules).
   const r = await post('/bindings', { sandbox_id: 'sbx_ALLOWALL', secret_id: id, env_name: 'STRIPE_KEY' });
-  expect(r.status).toBe(409);
-  const body = await jsonOf(r);
-  expect(body.code).toBe('policy_cannot_carry_secret');
-  expect(body.required.join(' ')).toContain('0.0.0.0/0');
-  expect(body.secret_allow).toEqual(['api.stripe.com']);   // still reported, not demanded
-  // And nothing was attached, by either attempt.
-  expect(store.sandbox_secret_bindings.length).toBe(0);
+  expect(r.status).toBe(201);
+  expect(store.sandbox_secret_bindings.length).toBe(2);
+  expect(store.sandboxes.find((s) => s.id === 'sbx_OPEN')!.metadata?.network).toBeUndefined();
+  expect(store.sandboxes.find((s) => s.id === 'sbx_ALLOWALL')!.metadata.network.deny).toEqual([]);
 });
 
 // ── the domains refusal is GONE ────────────────────────────────────────────
@@ -1100,15 +1088,15 @@ test('bind on a default-deny policy that never named the host SUCCEEDS and deriv
   expect(sbx.metadata.network.domains).toEqual([]);
 });
 
-test('a refused bind leaves NO binding row, NO rule and NO epoch bump', async () => {
+test('an open-base bind bumps the epoch and never stores its derived rule', async () => {
   reset();
   const id = await seedSecret();
   const before = store.sandboxes.find((s) => s.id === 'sbx_OPEN')!.secretsEpoch;
   await post('/bindings', { sandbox_id: 'sbx_OPEN', secret_id: id, env_name: 'K' });
   const after = store.sandboxes.find((s) => s.id === 'sbx_OPEN')!;
-  expect(after.secretsEpoch).toBe(before);
+  expect(after.secretsEpoch).toBe(before + 1);
   expect(after.metadata?.network?.rules ?? []).toEqual([]);
-  expect(store.sandbox_secret_bindings.length).toBe(0);
+  expect(store.sandbox_secret_bindings.length).toBe(1);
 });
 
 test('an accepted bind PUSHES a transform rule carrying the placeholder, and stores none', async () => {

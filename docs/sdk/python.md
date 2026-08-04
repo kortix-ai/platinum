@@ -207,14 +207,14 @@ A binding grants the authority to make those requests, not access to the credent
 
 ```python
 secret = client.secrets.create(
-    "stripe-live",
-    f"Bearer {os.environ['STRIPE_KEY']}",   # the FINISHED header value
-    allow=["api.stripe.com"],          # exact hostnames, no wildcards
+    "search-api",
+    f"Bearer {os.environ['SEARCH_API_KEY']}",   # the FINISHED header value
+    allow=["api.example.com"],         # exact hostnames, no wildcards
     headers=["authorization"],
 )
 # attach at create — the egress it needs is applied before the VM boots
-sbx = client.sandboxes.create(template="pt-base", secrets=["stripe-live"])
-sbx.sh("curl -sS https://api.stripe.com/v1/charges")   # the proxy adds the header
+sbx = client.sandboxes.create(template="pt-base", secrets=["search-api"])
+sbx.sh("curl -sS https://api.example.com/v1/search?q=platinum")   # the proxy adds the header
 ```
 
 Store the finished header value, scheme prefix and all: the proxy writes it verbatim. A client library that refuses to construct without a key takes any placeholder (`OpenAI(api_key="unused")`) — the proxy overwrites the header the guest set.

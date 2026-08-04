@@ -161,6 +161,20 @@ func secPolicy(t *testing.T, rules []egresspolicy.Rule, domains []string, allowC
 	return pol
 }
 
+// secOpenPolicy is the control-plane wire shape for a default-open sandbox
+// carrying secret transforms: transform rules arm the proxy, while an empty
+// domain list leaves general Internet reachability unchanged.
+func secOpenPolicy(t *testing.T, rules []egresspolicy.Rule, denyCIDRs []string) *egresspolicy.Policy {
+	t.Helper()
+	pol, err := egresspolicy.Parse(egresspolicy.Wire{
+		V: 2, Proxy: true, Deny: denyCIDRs, Rules: rules,
+	})
+	if err != nil {
+		t.Fatalf("parse open policy: %v", err)
+	}
+	return pol
+}
+
 // secEntry registers a proxy entry (policy + a real per-sandbox CA) for a
 // sandbox and returns it, undoing the registration at test end.
 func secEntry(t *testing.T, sandboxID, ip string, pol *egresspolicy.Policy) *proxyEntry {
@@ -712,11 +726,10 @@ func min(a, b int) int {
 // ── unit: arm-time policy compatibility ─────────────────────────────────────
 
 // TestSecretsPolicySupportsArming is the BLOCKING check from the design.
-// Forcing Policy.Proxy=true was never enough to terminate TLS: handleTLS
-// splices on `len(RuleFor(sni)) == 0`, which is PER-SNI, while NeedsCA() —
-// what decides whether a CA exists at all — is `len(p.Rules) > 0`, a GLOBAL
-// property. Each case below is a policy under which a credential would have
-// gone out spliced, unsubstituted and unscrubbed, with no error anywhere.
+// Forcing Policy.Proxy=true was never enough to terminate TLS: the exact
+// credential destination still needs a placeholder-carrying transform and a
+// ready CA. Default-deny is deliberately NOT one of these security invariants;
+// rule-only default-open and custom/default-allow policies are valid shapes.
 func TestSecretsPolicySupportsArming(t *testing.T) {
 	secArena(t)
 	ph := secPlaceholder("armcheck")
@@ -751,24 +764,36 @@ func TestSecretsPolicySupportsArming(t *testing.T) {
 			wantErr: "not acknowledged",
 		},
 		{
-			name:    "no default deny",
-			wire:    egresspolicy.Wire{V: 2, Proxy: true, Rules: []egresspolicy.Rule{goodRule}},
-			view:    view,
-			wantErr: "domain allow-list",
+			name: "default open with exact transform",
+			wire: egresspolicy.Wire{V: 2, Proxy: true, Rules: []egresspolicy.Rule{goodRule}},
+			view: view,
+		},
+		{
+			name: "custom default allow with unrelated explicit deny",
+			wire: egresspolicy.Wire{V: 2, Proxy: true, Deny: []string{"198.51.100.0/24"}, Rules: []egresspolicy.Rule{goodRule}},
+			view: view,
 		},
 		{
 			name: "allow-listed host has no transform rule",
 			wire: egresspolicy.Wire{V: 2, Proxy: true, Domains: []string{secHostA, secHostB}, Deny: []string{egresspolicy.AllTraffic},
 				Rules: []egresspolicy.Rule{goodRule}},
 			view:    secView(ph, []string{secHostA, secHostB}, []string{"authorization"}),
-			wantErr: "no transform rule",
+			wantErr: "no exact transform rule",
 		},
 		{
-			name: "host is not on the sandbox domain list at all",
+			name: "wildcard transform is not an exact credential grant",
+			wire: egresspolicy.Wire{V: 2, Proxy: true, Rules: []egresspolicy.Rule{{
+				Host: "*.example.com", Headers: map[string]string{secAuthHeader: "Bearer " + ph},
+			}}},
+			view:    view,
+			wantErr: "no exact transform rule",
+		},
+		{
+			name: "binding host remains blocked by default deny",
 			wire: egresspolicy.Wire{V: 2, Proxy: true, Domains: []string{secHostA}, Deny: []string{egresspolicy.AllTraffic},
-				Rules: []egresspolicy.Rule{goodRule}},
+				Rules: []egresspolicy.Rule{goodRule, {Host: secHostB, Headers: map[string]string{secAuthHeader: "Bearer " + ph}}}},
 			view:    secView(ph, []string{secHostB}, []string{"authorization"}),
-			wantErr: "not on the sandbox's domain allow-list",
+			wantErr: "blocked by the sandbox's network policy",
 		},
 		{
 			name: "the transform rule carries a DIFFERENT placeholder",
@@ -1000,6 +1025,32 @@ func secArmedSandbox(t *testing.T, sandboxID, ip string, views []SecretBindingVi
 	return ent
 }
 
+// secOpenArmedSandbox is the same fixture with rule-only/default-open policy
+// semantics. It is intentionally separate from secArmedSandbox so tests state
+// which network posture they are exercising instead of hiding it in a bool.
+func secOpenArmedSandbox(t *testing.T, sandboxID, ip string, views []SecretBindingView, values []string) *proxyEntry {
+	t.Helper()
+	secArena(t)
+	secHealthy(t)
+	var rules []egresspolicy.Rule
+	seen := map[string]bool{}
+	for _, v := range views {
+		for _, h := range v.Allow {
+			if seen[h] {
+				continue
+			}
+			seen[h] = true
+			rules = append(rules, egresspolicy.Rule{
+				Host: h, Headers: map[string]string{secAuthHeader: "Bearer " + v.Placeholder},
+			})
+		}
+	}
+	pol := secOpenPolicy(t, rules, nil)
+	ent := secEntry(t, sandboxID, ip, pol)
+	secArm(t, sandboxID, views, values)
+	return ent
+}
+
 // ── substitution, end to end ────────────────────────────────────────────────
 
 // TestArmedSubstitutionReachesTheOrigin is the happy path: the transform rule
@@ -1032,6 +1083,44 @@ func TestArmedSubstitutionReachesTheOrigin(t *testing.T) {
 		t.Fatalf("origin saw Authorization = %q, want %q", got, "Bearer "+secCred)
 	}
 	_ = readBody(t, resp)
+}
+
+// TestDefaultOpenSubstitutionReachesOnlyTheNamedOrigin is the Vercel-like
+// policy shape: the sandbox keeps ordinary Internet access, while the exact
+// transform destination is still terminated, substituted and dialed by name.
+func TestDefaultOpenSubstitutionReachesOnlyTheNamedOrigin(t *testing.T) {
+	ph := secPlaceholder("open-happy")
+	ent := secOpenArmedSandbox(t, "sbx_open_happy", "10.42.7.41",
+		[]SecretBindingView{secView(ph, []string{secHostA}, []string{"authorization"})},
+		[]string{secCred})
+	if ok, why := secretsHealthy("sbx_open_happy"); !ok {
+		t.Fatalf("default-open binding did not arm: %s", why)
+	}
+	if got := ent.policy.Decide(secHostA, netip.MustParseAddr("203.0.113.10")); got != egresspolicy.VerdictAllowByCIDR {
+		t.Fatalf("secret host verdict = %v, want ordinary default-open allow", got)
+	}
+	if got := ent.policy.Decide(secHostB, netip.MustParseAddr("198.51.100.20")); got != egresspolicy.VerdictAllowByCIDR {
+		t.Fatalf("unrelated host verdict = %v, want ordinary default-open allow", got)
+	}
+	if got := ent.policy.RuleFor(secHostB); got != nil {
+		t.Fatalf("unrelated host inherited credential transform: %v", got)
+	}
+
+	origin := echoOrigin(t, nil, "ok")
+	rig := startArmedRig(t, ent, secHostA, origin, egresspolicy.VerdictAllowByCIDR)
+	req := rig.send(t, http.MethodGet, "/v1/open", secHostA, nil)
+	resp := rig.read(t, req)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	_ = readBody(t, resp)
+	if got := origin.lastAuth(); got != "Bearer "+secCred {
+		t.Fatalf("origin saw Authorization = %q, want substituted credential", got)
+	}
+	wantDial := fmt.Sprintf("%d|%s", egresspolicy.VerdictAllowByDomain, secHostA)
+	if got := rig.dials(); len(got) != 1 || got[0] != wantDial {
+		t.Fatalf("dials = %v, want [%s] — open egress must not weaken forced host-side name resolution", got, wantDial)
+	}
 }
 
 // TestCrossSandboxPlaceholderReplayForwardsUnchanged is the reason the
@@ -1798,6 +1887,65 @@ func TestPolicyReapplyDisarms(t *testing.T) {
 	}
 }
 
+func TestPolicyReapplyFromRestrictedToDefaultOpenKeepsSecretsArmed(t *testing.T) {
+	ph := secPlaceholder("reapply-open")
+	const sandboxID, ip = "sbx_reapply_open", "10.42.7.42"
+	ent := secArmedSandbox(t, sandboxID, ip,
+		[]SecretBindingView{secView(ph, []string{secHostA}, []string{"authorization"})},
+		[]string{secCred}, nil, nil)
+	if !secretsArmed(sandboxID) {
+		t.Fatal("restricted fixture did not arm")
+	}
+	open := secOpenPolicy(t, []egresspolicy.Rule{{
+		Host: secHostA, Headers: map[string]string{secAuthHeader: "Bearer " + ph},
+	}}, nil)
+	proxyRegister(ip, "pt-test-"+sandboxID, sandboxID, open, ent.ca, true)
+	if !secretsArmed(sandboxID) {
+		t.Fatal("credential was disarmed solely because the network posture changed to default-open")
+	}
+	if ok, why := secretsHealthy(sandboxID); !ok {
+		t.Fatalf("credential became unhealthy after a valid open-policy reapply: %s", why)
+	}
+}
+
+func TestPolicyReapplyClosesTransformedKeepaliveBeforeNewDeny(t *testing.T) {
+	ph := secPlaceholder("reapply-keepalive")
+	const sandboxID, ip = "sbx_reapply_keepalive", "10.42.7.43"
+	ent := secOpenArmedSandbox(t, sandboxID, ip,
+		[]SecretBindingView{secView(ph, []string{secHostA}, []string{"authorization"})},
+		[]string{secCred})
+	origin := echoOrigin(t, nil, "ok")
+	rig := startArmedRig(t, ent, secHostA, origin, egresspolicy.VerdictAllowByCIDR)
+	req := rig.send(t, http.MethodGet, "/before-deny", secHostA, nil)
+	resp := rig.read(t, req)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("first request status = %d, want 200", resp.StatusCode)
+	}
+	_ = readBody(t, resp)
+	if got := ent.active.count(); got != 1 {
+		t.Fatalf("tracked parsed connections = %d, want 1 before reapply", got)
+	}
+
+	// Same transform and lease, but a new explicit deny covering the connection's
+	// destination. The old pumpHTTP retains `ent`, so merely publishing the new
+	// entry is insufficient: that keepalive and its upstream must be closed.
+	denied := secOpenPolicy(t, []egresspolicy.Rule{{
+		Host: secHostA, Headers: map[string]string{secAuthHeader: "Bearer " + ph},
+	}}, []string{"203.0.113.0/24"})
+	proxyRegister(ip, "pt-test-"+sandboxID, sandboxID, denied, ent.ca, true)
+	select {
+	case <-rig.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("transformed keepalive survived a policy generation that explicitly denied its destination")
+	}
+	if got := len(origin.requests()); got != 1 {
+		t.Fatalf("origin requests = %d, want only the pre-deny request", got)
+	}
+	if !secretsArmed(sandboxID) {
+		t.Fatal("valid lease was zeroized by a reachability-only policy reapply")
+	}
+}
+
 // ── forced termination at the TLS layer ─────────────────────────────────────
 
 // TestArmedSandboxTerminatesEvenWithoutARule used to live here. It pinned the
@@ -1814,73 +1962,90 @@ func TestPolicyReapplyDisarms(t *testing.T) {
 // TestNonCredentialHostIsSplicedIntact in egressproxy_scope_test.go, which
 // asserts the inverse and carries the reasoning.
 
-// TestArmedSandboxRefusesEmptySNI: ParseSNI returns ("", nil) as SUCCESS for a
-// hello with no server_name. Once termination is triggered by "this sandbox has
-// an armed binding" rather than by "this SNI has a rule", an empty SNI would
-// mean pinnedHost == "" and the Host↔SNI pin would be skipped entirely — on a
-// connection admitted by a CIDR allow, which is a destination the guest chose.
-func TestArmedSandboxRefusesEmptySNI(t *testing.T) {
-	ph := secPlaceholder("nosni")
-	secArena(t)
-	secHealthy(t)
-	pol := secPolicy(t, []egresspolicy.Rule{
-		{Host: secHostA, Headers: map[string]string{secAuthHeader: "Bearer " + ph}},
-	}, []string{secHostA}, []string{"203.0.113.0/24"})
-	ent := secEntry(t, "sbx_nosni", "10.42.7.19", pol)
-	secArm(t, "sbx_nosni",
-		[]SecretBindingView{secView(ph, []string{secHostA}, []string{"authorization"})},
-		[]string{secCred})
-
-	dialed := make(chan struct{}, 1)
-	prevDial := dialUpstreamFn
-	dialUpstreamFn = func(egresspolicy.Verdict, string, netip.AddrPort, int) (net.Conn, error) {
+// TestArmedSandboxSNIlessTLSFollowsAddressPolicy proves an unnamed connection
+// cannot inherit a secret transform, but also is not globally disabled merely
+// because the sandbox has a binding. With no SNI there is no transform key:
+// default-open and an explicit IP allow splice; default-deny blocks.
+func TestArmedSandboxSNIlessTLSFollowsAddressPolicy(t *testing.T) {
+	allowed := func(t *testing.T, ent *proxyEntry, dst netip.AddrPort) {
+		t.Helper()
+		origin := newTLSSpliceOrigin(t, ent.ca, "raw-ip")
+		prevDial := dialUpstreamFn
+		dialUpstreamFn = func(v egresspolicy.Verdict, host string, _ netip.AddrPort, _ int) (net.Conn, error) {
+			if v != egresspolicy.VerdictAllowByCIDR || host != "" {
+				t.Errorf("SNI-less dial = (%v, %q), want address-authorized raw splice", v, host)
+			}
+			return net.Dial("tcp", origin.addr)
+		}
+		t.Cleanup(func() { dialUpstreamFn = prevDial })
+		guestSide, proxySide := net.Pipe()
+		done := make(chan struct{})
+		go func() { defer close(done); handleTLS(proxySide, ent, dst) }()
+		tc := tls.Client(guestSide, &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12})
+		if err := tc.Handshake(); err != nil {
+			t.Fatalf("address-authorized SNI-less TLS did not splice: %v", err)
+		}
+		if got := tc.ConnectionState().PeerCertificates[0].Subject.CommonName; got != spliceOriginCN {
+			t.Fatalf("SNI-less TLS served CN %q, want real origin CN %q", got, spliceOriginCN)
+		}
+		_ = tc.Close()
+		_ = guestSide.Close()
 		select {
-		case dialed <- struct{}{}:
-		default:
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("SNI-less splice did not close")
 		}
-		return nil, fmt.Errorf("must not dial")
 	}
-	t.Cleanup(func() { dialUpstreamFn = prevDial })
 
-	guestSide, proxySide := net.Pipe()
-	dst := netip.AddrPortFrom(netip.MustParseAddr("203.0.113.10"), 443)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		handleTLS(proxySide, ent, dst)
-	}()
+	t.Run("default open splices", func(t *testing.T) {
+		ph := secPlaceholder("nosni-open")
+		ent := secOpenArmedSandbox(t, "sbx_nosni_open", "10.42.7.19",
+			[]SecretBindingView{secView(ph, []string{secHostA}, []string{"authorization"})}, []string{secCred})
+		allowed(t, ent, netip.AddrPortFrom(netip.MustParseAddr("203.0.113.10"), 443))
+	})
 
-	// ServerName "" and no SNI extension at all: crypto/tls omits server_name
-	// when ServerName is empty, which is the case ParseSNI reports as a
-	// SUCCESSFUL parse with an empty result.
-	//
-	// The handshake runs in a goroutine because handleTLS does not close the
-	// connection on this path — handleProxyConn's defer does that in
-	// production — so a synchronous Handshake would wait for a ServerHello
-	// that is never coming.
-	tc := tls.Client(guestSide, &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12})
-	hs := make(chan error, 1)
-	go func() { hs <- tc.Handshake() }()
+	t.Run("default deny with explicit IP allow splices", func(t *testing.T) {
+		ph := secPlaceholder("nosni-allow")
+		secArena(t)
+		secHealthy(t)
+		pol := secPolicy(t, []egresspolicy.Rule{{Host: secHostA, Headers: map[string]string{secAuthHeader: "Bearer " + ph}}},
+			[]string{secHostA}, []string{"203.0.113.0/24"})
+		ent := secEntry(t, "sbx_nosni_allow", "10.42.7.20", pol)
+		secArm(t, "sbx_nosni_allow", []SecretBindingView{secView(ph, []string{secHostA}, []string{"authorization"})}, []string{secCred})
+		allowed(t, ent, netip.AddrPortFrom(netip.MustParseAddr("203.0.113.10"), 443))
+	})
 
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("handleTLS did not return — an armed sandbox's SNI-less hello must be refused, not served")
-	}
-	_ = guestSide.Close()
-	select {
-	case err := <-hs:
-		if err == nil {
-			t.Fatalf("the guest completed a TLS handshake for an SNI-less hello on an armed sandbox")
+	t.Run("default deny blocks", func(t *testing.T) {
+		ph := secPlaceholder("nosni-deny")
+		ent := secArmedSandbox(t, "sbx_nosni_deny", "10.42.7.21",
+			[]SecretBindingView{secView(ph, []string{secHostA}, []string{"authorization"})}, []string{secCred}, nil, nil)
+		dialed := false
+		prevDial := dialUpstreamFn
+		dialUpstreamFn = func(egresspolicy.Verdict, string, netip.AddrPort, int) (net.Conn, error) {
+			dialed = true
+			return nil, fmt.Errorf("must not dial")
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatalf("the guest's handshake neither completed nor failed after the proxy refused")
-	}
-	select {
-	case <-dialed:
-		t.Fatalf("the proxy dialed upstream for an SNI-less hello on an armed sandbox")
-	default:
-	}
+		t.Cleanup(func() { dialUpstreamFn = prevDial })
+		guestSide, proxySide := net.Pipe()
+		dst := netip.AddrPortFrom(netip.MustParseAddr("203.0.113.10"), 443)
+		done := make(chan struct{})
+		go func() { defer close(done); handleTLS(proxySide, ent, dst) }()
+		tc := tls.Client(guestSide, &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12})
+		hs := make(chan error, 1)
+		go func() { hs <- tc.Handshake() }()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("default-deny SNI-less handler did not refuse")
+		}
+		_ = guestSide.Close()
+		if err := <-hs; err == nil {
+			t.Fatal("default-deny SNI-less handshake succeeded")
+		}
+		if dialed {
+			t.Fatal("default-deny SNI-less request reached the dialer")
+		}
+	})
 }
 
 // TestConnectionOpenedBeforeArmingIsStillTerminated is the regression test for

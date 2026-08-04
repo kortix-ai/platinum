@@ -175,7 +175,7 @@ class OnEcho1(Enum):
 
 class State1(Enum):
     """
-    armed = the host has it and the box is up (spend it). arming = consistent but the datapath has not caught up (still booting, or the ~15s lease cycle has not run) — retry, do not reconfigure. unavailable = waiting will not help (secret deleted, header taken, or the egress policy cannot carry a credential at all).
+    armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.
     """
     armed = 'armed'
     arming = 'arming'
@@ -192,7 +192,7 @@ class AttachedSecret(BaseModel):
     header: str | None = Field(None, description='Header the derive actually placed it in — the outcome, not the request.')
     on_echo: OnEcho1 | None = None
     gen: int | None = None
-    state: State1 = Field(..., description='armed = the host has it and the box is up (spend it). arming = consistent but the datapath has not caught up (still booting, or the ~15s lease cycle has not run) — retry, do not reconfigure. unavailable = waiting will not help (secret deleted, header taken, or the egress policy cannot carry a credential at all).')
+    state: State1 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
 
 
 class State2(Enum):
@@ -204,11 +204,19 @@ class State2(Enum):
     unavailable = 'unavailable'
 
 
+class NetworkMode(Enum):
+    open = 'open'
+    restricted = 'restricted'
+
+
 class ImpliedEgress(BaseModel):
     """
-    What the bindings ADD to this sandbox’s egress. Nothing here is stored: it is recomputed from the bindings on every push.
+    The host-managed credential overlay. Nothing here is stored in the user-owned network policy.
     """
-    domains: list[str]
+    network_mode: NetworkMode | None = None
+    credential_hosts: list[str] | None = Field(None, description='Exact HTTPS destinations that may receive a credential.')
+    network_exceptions: list[str] | None = Field(None, description='Destinations added to reachability under restricted mode. Empty under open mode.')
+    domains: list[str] = Field(..., description='Compatibility alias for network_exceptions.')
     rules: dict[str, list[str]] = Field(..., description='host → the header NAMES written on requests to it. Never the values.')
     proxy: bool
 
@@ -221,6 +229,6 @@ class SandboxSecrets(BaseModel):
     epoch: int = Field(..., description='Configuration version the control plane wants the host to carry.')
     leased_epoch: int = Field(..., description='What the host last leased. Behind `epoch` on a running sandbox means still arming.')
     state: State2 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
-    policy_blocked: list[str] | None = Field(None, description="Present only when this sandbox's egress policy cannot carry a credential at all; each entry names a rule it is missing.")
-    implied_egress: ImpliedEgress = Field(..., description='What the bindings ADD to this sandbox’s egress. Nothing here is stored: it is recomputed from the bindings on every push.')
+    policy_blocked: list[str] | None = Field(None, description='Compatibility field. Secret routing supports open, restricted, and custom network policies, so v2 normally returns an empty list.')
+    implied_egress: ImpliedEgress = Field(..., description='The host-managed credential overlay. Nothing here is stored in the user-owned network policy.')
     secrets: list[AttachedSecret]

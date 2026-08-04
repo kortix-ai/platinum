@@ -86,6 +86,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/egresspolicy"
@@ -216,15 +217,11 @@ type proxyEntry struct {
 	// credential placeholder on the wire for SOME host. It is a STATIC property
 	// of the policy, computed once here.
 	//
-	// It is deliberately whole-sandbox, and since termination became a
-	// per-destination decision (credentialDest) it has exactly two jobs left:
-	//
-	//   - proxyRegister tears down this sandbox's open splices when a re-apply
-	//     starts carrying a placeholder. Which destination gained it is not
-	//     knowable from a splice — nothing about one is parsed — so the sweep is
-	//     over all of them; and
-	//   - a :443 hello with no server_name is refused. That is the one case with
-	//     no destination to decide about (see handleTLS).
+	// It is deliberately whole-sandbox. Since termination became a
+	// per-destination decision (credentialDest), it primarily marks the pre-arm
+	// window in which a rule already carries a placeholder but the lease has not
+	// arrived. An unnamed TLS destination cannot match a transform and therefore
+	// cannot receive a credential; its address policy is authoritative.
 	//
 	// ── Why a STATIC flag, and not a live armed reading ─────────────────────
 	// This is the property the pre-arm window rests on, and it is the one thing
@@ -247,17 +244,31 @@ type proxyEntry struct {
 	// that introduces a placeholder where the previous policy had none, which is
 	// why proxyRegister tears down whatever the previous entry left open.
 	carriesPlaceholder bool
+	// policyGen/spliceGen are the generations of the shared connection trackers
+	// when this immutable entry was published. A policy re-apply bumps both
+	// before publishing its replacement, so a handler that raced the re-apply
+	// cannot register a connection against stale policy after the sweep.
+	policyGen uint64
+	// spliceGen also advances after the pre-arm splice sweep. Atomic publication
+	// lets connections begun before that sweep fail while connections begun
+	// afterwards use the same policy normally.
+	spliceGen atomic.Uint64
+	// active tracks parsed/terminated HTTP connections. Unlike the live lease,
+	// the *policy* is fixed in proxyEntry and pumpHTTP historically kept using it
+	// for the whole keepalive lifetime. Every re-apply closes these connections;
+	// the guest reconnects and is dispatched against the replacement entry.
+	active *liveSplices
 	// live tracks the connections this sandbox currently holds OPAQUE, so a
 	// re-apply has something to tear down. Only spliced connections are in it —
 	// plus a :443 connection that upgraded to 101, which is a splice by another
-	// route. A terminated connection is left out because it re-reads the LEASE
-	// on every request (armedFor/secretsBlocked), which is what a credential
-	// change needs it to see; note that it does NOT re-read the policy, since it
-	// holds the *proxyEntry it was dispatched with.
+	// route. Parsed connections live in active: they re-read the LEASE on every
+	// request, but retain this immutable policy and therefore must reconnect on
+	// every policy generation.
 	live *liveSplices
 }
 
-// liveSplices is the set of teardowns for one sandbox's opaque connections.
+// liveSplices is a generation-checked set of connection teardowns. `live` uses
+// it for opaque streams and `active` uses it for parsed HTTP connections.
 //
 // Keyed by a serial rather than by net.Conn so a handler removes exactly its
 // own entry, and holding a closure rather than a conn so both ends of a splice
@@ -355,6 +366,13 @@ func (e *proxyEntry) liveSet() *liveSplices {
 	return e.live
 }
 
+func (e *proxyEntry) activeSet() *liveSplices {
+	if e == nil || e.active == nil {
+		return &liveSplices{}
+	}
+	return e.active
+}
+
 func proxyRegister(ip, tap, sandboxID string, p *egresspolicy.Policy, ca *sandboxCA, caReady bool) {
 	proxyReg.Lock()
 	prev := proxyReg.byIP[ip]
@@ -365,32 +383,29 @@ func proxyRegister(ip, tap, sandboxID string, p *egresspolicy.Policy, ca *sandbo
 	// the older generation's splices running with nothing holding a handle to
 	// them.
 	live := prev.liveSet()
+	active := prev.activeSet()
+	// EVERY policy generation invalidates every connection decided under the
+	// previous one. Opaque splices cannot be re-decided at all, while parsed
+	// keepalives re-read leases but retain this immutable *proxyEntry and their
+	// upstream socket. Closing both classes is the only atomic interpretation of
+	// a newly added deny or removed allow.
+	var closedSplices, closedParsed int
+	if prev != nil {
+		closedSplices = live.closeAll()
+		closedParsed = active.closeAll()
+	}
 	ent := &proxyEntry{sandboxID: sandboxID, tap: tap, policy: p, ca: ca,
 		caPending:          ca != nil && !caReady,
-		carriesPlaceholder: policyCarriesPlaceholder(p), live: live}
+		carriesPlaceholder: policyCarriesPlaceholder(p),
+		policyGen:          active.gen0(),
+		active:             active, live: live}
+	ent.spliceGen.Store(live.gen0())
 	proxyReg.byIP[ip] = ent
 	proxyReg.byTap[tap] = ip
 	proxyReg.Unlock()
-	// A policy that carries a placeholder must not leave the sandbox's
-	// already-open opaque connections running. Each was spliced against a
-	// SPECIFIC destination, decided under the PREVIOUS policy, and the new one
-	// may have grown a transform rule for exactly that destination — at which
-	// point it is a credential destination being served over a socket nothing
-	// can substitute into, refuse on, or scrub. Which destination a splice was
-	// for is not recoverable (a splice parses nothing and is deliberately not
-	// indexed by name), so the sweep is over all of them.
-	//
-	// This used to close nothing in practice, because a placeholder-carrying
-	// policy spliced nothing at all. Under per-destination termination it does:
-	// a sandbox with a credential for one host holds ordinary splices to every
-	// other host, and a re-apply now ends them. That is the intended cost —
-	// re-applies are rare (create, resume, restore, boot rehydrate, an operator
-	// network change) and the guest reconnects — but it is a real one, so do not
-	// move policy re-application onto any hot path.
-	if ent.carriesPlaceholder && prev != nil {
-		if n := live.closeAll(); n > 0 {
-			secretLog("closed %d spliced connection(s) for %s: the applied policy now carries a credential placeholder", n, sandboxID)
-		}
+	if closedSplices+closedParsed > 0 {
+		secretLog("closed %d spliced and %d parsed connection(s) for %s: egress policy generation changed",
+			closedSplices, closedParsed, sandboxID)
 	}
 	// A policy re-apply can narrow the domain list or drop a transform rule out
 	// from under a credential that is already armed. Re-validate here rather
@@ -449,12 +464,18 @@ func proxyConnRelease(sandboxID string) {
 func proxyUnregister(ip string) {
 	proxyReg.Lock()
 	sandboxID := ""
+	var ent *proxyEntry
 	if e := proxyReg.byIP[ip]; e != nil {
+		ent = e
 		delete(proxyReg.byTap, e.tap)
 		sandboxID = e.sandboxID
 	}
 	delete(proxyReg.byIP, ip)
 	proxyReg.Unlock()
+	if ent != nil {
+		ent.live.closeAll()
+		ent.active.closeAll()
+	}
 	// No proxy entry means no termination, so nothing could be substituted or
 	// scrubbed. Leaving a credential armed past that point is a credential with
 	// no datapath to protect it. (secretsHealthy would also catch this on the
@@ -691,24 +712,11 @@ func handleTLS(c net.Conn, ent *proxyEntry, dst netip.AddrPort) {
 
 	armed := armedFor(ent.sandboxID)
 
-	// ── The unnamed destination ─────────────────────────────────────────────
-	//
-	// ParseSNI returns ("", nil) as SUCCESS for a hello with no server_name, so
-	// an unnamed connection would otherwise fall through the gate below as "a
-	// destination whose transform rule carries no placeholder". That is a
-	// different statement from "a destination we could not identify", and only
-	// the first of the two is safe to reason about per destination.
-	//
-	// Refused for any sandbox in the credential datapath. Nothing downstream
-	// could actually leak the credential over such a connection — a splice
-	// substitutes nothing, and substituteRequest refuses outright when
-	// pinnedHost is empty — but this is the one shape the per-destination model
-	// has no destination for, and every real client sends SNI, so the refusal
-	// costs a sandbox nothing it will miss.
-	if sni == "" && (ent.carriesPlaceholder || armed != nil) {
-		proxyLog(ent, "armed-refuse-no-sni", "", dst, "this sandbox is in the credential datapath and this hello carries no server_name")
-		return
-	}
+	// An unnamed TLS connection has no transform key and therefore cannot carry
+	// a credential. It follows the address verdict above: default-open (or an
+	// explicit CIDR allow under default-deny) splices it normally; a denied
+	// address returned before this point. substituteRequest independently
+	// requires a non-empty pinnedHost, so no later HTTP path can widen this.
 
 	// ── Termination, decided per destination ────────────────────────────────
 	//
@@ -749,8 +757,8 @@ func handleTLS(c net.Conn, ent *proxyEntry, dst netip.AddrPort) {
 		// destination the guest chose, so it is long and attacker-influenceable;
 		// a sweep landing inside it would find an empty set and this handler
 		// would splice anyway. add() refuses if the generation moved.
-		spliceGen := ent.live.gen0()
-		up, err := dialUpstreamFn(verdict, sni, dst, 443)
+		spliceGen := ent.spliceGen.Load()
+		up, err := dialUpstreamForPolicy(ent.policy, verdict, sni, dst, 443)
 		if err != nil {
 			proxyLog(ent, "dial-fail", sni, dst, err.Error())
 			return
@@ -866,6 +874,12 @@ func handleHTTP(c net.Conn, ent *proxyEntry, dst netip.AddrPort) {
 // spent on another.
 func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 	pinnedHost string, dst netip.AddrPort, port int, sniHeaders map[string]string) {
+	active := ent.activeSet()
+	activeID, ok := active.add(func() { _ = client.Close() }, ent.policyGen)
+	if !ok {
+		return
+	}
+	defer active.remove(activeID)
 
 	br := bufio.NewReader(client)
 	bw := bufio.NewWriter(client)
@@ -929,7 +943,7 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		// the upgrade coming back (an exchange bounded only by exchangeTimeout)
 		// is exactly the window in which a sweep must win. add() refuses if the
 		// generation moved, and the connection is dropped instead of tunnelled.
-		spliceGen := ent.live.gen0()
+		spliceGen := ent.spliceGen.Load()
 
 		// CONNECT is refused explicitly. Nothing routes one here today — guest
 		// traffic is REDIRECTED, so it addresses the origin rather than a proxy
@@ -1157,9 +1171,15 @@ func pumpHTTP(client net.Conn, ent *proxyEntry, sniVerdict egresspolicy.Verdict,
 		key := fmt.Sprintf("%d|%s|%s", dialVerdict, host, dst)
 		if upKey != key {
 			closeUp()
-			nc, err := dialUpstreamFn(dialVerdict, host, dst, port)
+			nc, err := dialUpstreamForPolicy(ent.policy, dialVerdict, host, dst, port)
 			if err != nil {
 				detail, _, _ := sticky.scrubString(err.Error())
+				if errors.Is(err, errEgressPolicyBlocked) {
+					proxyLog(ent, "deny-resolved", host, dst, detail)
+					writeProxyError(bw, http.StatusForbidden,
+						fmt.Sprintf("egress to %q is blocked by this sandbox's network policy", host))
+					return
+				}
 				proxyLog(ent, "dial-fail", host, dst, detail)
 				writeProxyError(bw, http.StatusBadGateway, "upstream connect failed")
 				return
@@ -1505,9 +1525,58 @@ func writeProxyError(bw *bufio.Writer, code int, msg string) {
 // production configuration below (both vars default to the real functions
 // and nothing outside a _test.go file ever reassigns them).
 var (
-	dialUpstreamFn   = dialUpstream
-	reoriginateTLSFn = reoriginateTLS
+	dialUpstreamFn      = dialUpstream
+	reoriginateTLSFn    = reoriginateTLS
+	lookupUpstreamIPsFn = lookupUpstreamIPs
 )
+
+var errEgressPolicyBlocked = errors.New("egress blocked by sandbox policy")
+
+func lookupUpstreamIPs(host string) ([]netip.Addr, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
+	defer cancel()
+	return net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
+}
+
+// dialUpstreamForPolicy closes the second half of explicit-deny precedence for
+// proxied names. Policy.Decide checks the guest's original destination, but a
+// VerdictAllowByDomain deliberately ignores that address and resolves the name
+// itself. Without checking the resolved address too, a guest could dial an
+// allowed decoy IP, claim an allowed SNI, and make the host connect to an IP the
+// tenant explicitly denied.
+//
+// Policies with no explicit deny retain the ordinary dial path (and its single
+// resolution). When an explicit deny exists, resolve exactly once here, filter
+// the results through both the always-on confused-deputy guard and the tenant
+// policy, then hand the selected literal address to dialUpstreamFn. The real
+// dialer's Control hook still rechecks the always-on guard immediately before
+// connect(2), while using a literal address removes a DNS-rebinding window.
+func dialUpstreamForPolicy(p *egresspolicy.Policy, v egresspolicy.Verdict, host string, dst netip.AddrPort, port int) (net.Conn, error) {
+	if v != egresspolicy.VerdictAllowByDomain || host == "" || p == nil || !p.HasExplicitDeny() {
+		return dialUpstreamFn(v, host, dst, port)
+	}
+	ips, err := lookupUpstreamIPsFn(host)
+	if err != nil {
+		return nil, fmt.Errorf("resolve %s: %w", host, err)
+	}
+	ips = egresspolicy.FilterDialable(ips)
+	var lastErr error
+	for _, ip := range ips {
+		if !p.AllowsDomainAddress(ip) {
+			continue
+		}
+		candidate := netip.AddrPortFrom(ip, uint16(port))
+		c, err := dialUpstreamFn(egresspolicy.VerdictAllowByCIDR, "", candidate, port)
+		if err == nil {
+			return c, nil
+		}
+		lastErr = err
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, fmt.Errorf("%w: %s resolves only to denied addresses", errEgressPolicyBlocked, host)
+}
 
 // dialUpstream connects to the real destination.
 //
@@ -1525,9 +1594,7 @@ func dialUpstream(v egresspolicy.Verdict, host string, dst netip.AddrPort, port 
 		Control: controlDialable,
 	}
 	if v == egresspolicy.VerdictAllowByDomain && host != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
-		defer cancel()
-		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
+		ips, err := lookupUpstreamIPs(host)
 		if err != nil {
 			return nil, fmt.Errorf("resolve %s: %w", host, err)
 		}
@@ -1707,11 +1774,17 @@ func closeSplicesFor(sandboxID string) int {
 			break
 		}
 	}
-	proxyReg.RUnlock()
 	if ent == nil {
+		proxyReg.RUnlock()
 		return 0
 	}
-	return ent.live.closeAll()
+	// Keep registration excluded until the new generation is published. Dials
+	// that captured the old generation fail add(); new dials load this value and
+	// are admitted under the unchanged policy after the lease is armed.
+	n := ent.live.closeAll()
+	ent.spliceGen.Store(ent.live.gen0())
+	proxyReg.RUnlock()
+	return n
 }
 
 // scrubIfArmed applies response scrubbing when a lease is actually armed. Its

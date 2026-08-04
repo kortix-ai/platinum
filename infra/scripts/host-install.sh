@@ -230,6 +230,19 @@ else
   echo "    fleets). Per-host keys (omit PT_ADMIN_TOKEN) are preferred: one leaked shared token"
   echo "    = whole-fleet takeover."
 fi
+# PT_L2_ISOLATION pins the anti-spoof verdict. secretsCapability() advertises the
+# org-secret datapath only while it reads 'enforce', because the egress proxy
+# identifies a tenant by source IP and audit mode COUNTS a spoofed packet instead
+# of dropping it. It is written here rather than left to the l2Mode() default,
+# which is 'audit': that default is the right landing place for a host that
+# predates the anti-spoof rules and whose live guests have never been checked
+# against them, but a host being installed has no guests to grandfather. Starting
+# one in audit only means secrets silently do not work on it, behind a lease error
+# that blames the agent version. Existing hosts are migrated by hand, after
+# reading their audit counters — see OPS.md 6b.
+#
+# Kept OUT of the heredoc body: every host.env in the fleet is comment-free, and
+# this file is a systemd EnvironmentFile that gates host boot.
 cat > /etc/platinum/host.env <<HOSTENV
 CONTROL_PLANE_URL=$PT_API_URL
 ADMIN_TOKEN=$ADMIN_TOKEN
@@ -239,6 +252,7 @@ PROVIDER=$PROVIDER
 PROVIDER_INSTANCE_ID=$PROVIDER_INSTANCE_ID
 PROVIDER_REGION=$PROVIDER_REGION
 PROVIDER_ID=$PROVIDER_ID
+PT_L2_ISOLATION=enforce
 HOSTENV
 # Private-network IP (optional). Reported on register; the CP prefers it for the
 # :18048 control-plane RPC (lower latency, no public egress, isolated). Empty = the

@@ -99,7 +99,10 @@ export type HostCapabilityRow = { secretPolicyV: number | null };
  * host first: the gate below refuses placement on anything that advertises less
  * than this, so the CP is always the last thing rolled.
  */
-export const SECRETS_WIRE_VERSION = 1;
+// v2 decouples credential transforms from the sandbox's default network
+// verdict. Hosts must understand rule-only overlays on default-open policies;
+// selecting a v1 host would accept the sandbox and then refuse to arm it.
+export const SECRETS_WIRE_VERSION = 2;
 
 /** The one code every "this host cannot carry a credential" refusal answers. */
 export const SECRETS_UNSUPPORTED_HOST = 'secrets_unsupported_host';
@@ -292,7 +295,17 @@ export function hostLeaseGate(host: HostGateRow | undefined, now: Date): HostGat
   if (!hostSupportsSecrets(host)) {
     return {
       status: 423,
-      error: `host does not advertise the org-secret datapath (secretsV ${hostSecretsWireV(host)} < ${SECRETS_WIRE_VERSION}) — upgrade the host agent`,
+      // Name BOTH causes. secretsCapability() is an AND of two things — the
+      // datapath being up and anti-spoof actually enforcing — and a host whose
+      // agent is new enough still advertises 0 while PT_L2_ISOLATION is left at
+      // its 'audit' default. "upgrade the host agent" sent a real operator to
+      // roll binaries that were already current, while a bound sandbox retried
+      // this 423 every 30s. A message that names one of two causes is worse
+      // than one that names neither, because it is followed.
+      error:
+        `host does not advertise the org-secret datapath (secretsV ${hostSecretsWireV(host)} < ${SECRETS_WIRE_VERSION}). ` +
+        `Either the host agent predates it, or PT_L2_ISOLATION is not 'enforce' on that host ` +
+        `(anti-spoof must drop, not audit, before a credential can be delivered).`,
       code: SECRETS_UNSUPPORTED_HOST,
     };
   }

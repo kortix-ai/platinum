@@ -339,10 +339,10 @@ function reset() {
     hostId: null, manifestS3Key: null, totalSizeBytes: null, region: null,
     defaultCpu: null, defaultRamMb: null, defaultDiskGb: null, lastUsedAt: null,
   });
-  // secretPolicyV: 1 is REQUIRED, not decoration. netPolicyV 2 alone describes a
+  // secretPolicyV: 2 is REQUIRED, not decoration. netPolicyV 2 alone describes a
   // host that understands transform rules but has no substitution layer — it
   // would apply the rule verbatim and put the literal placeholder on the wire.
-  store.hosts.push({ id: 'host_1', region: 'fr-par', metadata: { netPolicyV: 2 }, secretPolicyV: 1 });
+  store.hosts.push({ id: 'host_1', region: 'fr-par', metadata: { netPolicyV: 2 }, secretPolicyV: 2 });
   store.sandboxes.push({
     id: 'sbx_A', orgId: ORG, name: null, state: 'running', hostId: 'host_1', deletedAt: null,
     secretsEpoch: 0, secretsLeasedEpoch: 0, envVars: {}, metadata: { network: structuredClone(CARRYING) },
@@ -463,13 +463,16 @@ test('an unresolvable secret fails the whole PUT and attaches nothing', async ()
   expect(bindings().length).toBe(0);
 });
 
-test('a default-ALLOW policy is refused — the CP never cuts egress the tenant did not ask us to cut', async () => {
+test('a default-ALLOW policy stays open while the secret is attached as a rule-only overlay', async () => {
   sbxA().metadata = { network: { ...CARRYING, deny: [] } };
   as(OWNER);
   const r = await req('PUT', '/sbx_A/secrets', { secrets: ['stripe'] });
-  expect(r.status).toBe(409);
-  expect((await jsonOf(r)).code).toBe('policy_cannot_carry_secret');
-  expect(bindings().length).toBe(0);
+  expect(r.status).toBe(200);
+  expect(bindings().length).toBe(1);
+  const pushed = enqueued.filter((e) => e.op === 'sandbox.egress_policy').pop()!.payload;
+  expect(pushed.deny).toEqual([]);
+  expect(pushed.domains).toEqual([]);
+  expect(pushed.rules).toEqual([{ host: 'api.stripe.com', headers: { authorization: bindings()[0].placeholder } }]);
 });
 
 test('a host that REFUSES the policy restores the previous set and answers 503', async () => {
@@ -603,6 +606,9 @@ test('GET returns descriptors only — never a value, never a placeholder', asyn
     on_echo: 'block',
     gen: 1,
   });
+  expect(body.implied_egress.network_mode).toBe('restricted');
+  expect(body.implied_egress.credential_hosts).toEqual(['api.stripe.com']);
+  expect(body.implied_egress.network_exceptions).toEqual(['api.stripe.com']);
   expect(body.implied_egress.domains).toEqual(['api.stripe.com']);
   expect(body.implied_egress.rules).toEqual({ 'api.stripe.com': ['authorization'] });
 });
@@ -638,16 +644,18 @@ test('a sandbox with no bindings reads as armed with an empty set (nothing wante
   expect(body.policy_blocked).toBeUndefined();
 });
 
-test('an egress policy that cannot carry a credential is reported, not hidden', async () => {
+test('switching a bound sandbox to default-ALLOW keeps the binding armed', async () => {
   as(OWNER);
   await req('PUT', '/sbx_A/secrets', { secrets: ['stripe'] });
   sbxA().secretsLeasedEpoch = sbxA().secretsEpoch;
-  // A later POST /:id/network could not do this (it is refused), but a restore
-  // from an old snapshot or a hand-edited row can.
   sbxA().metadata = { network: { ...CARRYING, deny: [] } };
   const body = await jsonOf(await req('GET', '/sbx_A/secrets'));
-  expect(body.state).toBe('unavailable');
-  expect(body.policy_blocked.join(' ')).toContain(ALL_TRAFFIC);
+  expect(body.state).toBe('armed');
+  expect(body.policy_blocked).toBeUndefined();
+  expect(body.implied_egress.network_mode).toBe('open');
+  expect(body.implied_egress.credential_hosts).toEqual(['api.stripe.com']);
+  expect(body.implied_egress.network_exceptions).toEqual([]);
+  expect(body.implied_egress.domains).toEqual([]);
 });
 
 // ---------------------------------------------------------------------------
@@ -735,23 +743,18 @@ test('create attaches the set and the CREATE COMMAND already carries the placeho
   // later out of band and nothing reporting it.
   const cmd = createCmd()!;
   expect(cmd.payload.egress.rules).toEqual([{ host: 'api.stripe.com', headers: { authorization: b.placeholder } }]);
-  expect(cmd.payload.egress.domains).toEqual(['api.stripe.com']);
-  expect(cmd.payload.egress.allowDns.length).toBeGreaterThan(0);
+  expect(cmd.payload.egress.domains).toEqual([]);       // open base: transform, not allow-list
+  expect(cmd.payload.egress.allowDns).toEqual([]);
   expect(cmd.payload.egress.proxy).toBe(true);
 });
 
-test('create with secrets and NO network policy authors a default-deny by itself', async () => {
+test('create with secrets and NO network policy preserves the absent/default-open tenant base', async () => {
   as(OWNER);
   const r = await create({ secrets: ['stripe'] });
   const body = await jsonOf(r);
   const stored = store.sandboxes.find((s) => s.id === body.id)!.metadata.network;
-  // The caller expressed both instructions in one atomic request and there is no
-  // prior policy to clobber, so "give me a box that can spend this" is authored
-  // as default-deny — and ONLY the verdict is stored, because the hostnames are
-  // derived on every push.
-  expect(stored.deny).toEqual([ALL_TRAFFIC]);
-  expect(stored.domains).toEqual([]);
-  expect(stored.source).toBe('org-secrets-create-v1');
+  expect(stored).toBeUndefined();
+  expect(createCmd()!.payload.egress).toMatchObject({ deny: [], domains: [], proxy: true });
 });
 
 test('create with secrets refuses user env that overrides host-managed TLS trust', async () => {
@@ -804,7 +807,7 @@ test('detaching the final create-time secret restores ordinary open networking',
   expect(body.policy_blocked).toBeUndefined();
 });
 
-test('detaching the final create-time secret while stopped removes bootstrap deny before next start', async () => {
+test('detaching the final create-time secret while stopped leaves no policy to replay', async () => {
   as(OWNER);
   const created = await jsonOf(await create({ secrets: ['stripe'] }));
   const row = store.sandboxes.find((s) => s.id === created.id)!;
@@ -817,7 +820,7 @@ test('detaching the final create-time secret while stopped removes bootstrap den
   expect(row.metadata.network).toBeUndefined();
 });
 
-test('detaching while stop is in flight removes bootstrap deny once the TAP is gone', async () => {
+test('detaching while stop is in flight leaves the absent/default-open base untouched', async () => {
   as(OWNER);
   const created = await jsonOf(await create({ secrets: ['stripe'] }));
   const row = store.sandboxes.find((s) => s.id === created.id)!;
@@ -826,9 +829,6 @@ test('detaching while stop is in flight removes bootstrap deny once the TAP is g
 
   const r = await req('PUT', `/${created.id}/secrets`, { secrets: [] });
   expect(r.status).toBe(200);
-  expect(row.metadata.network.source).toBe('org-secrets-create-v1');
-  row.state = 'stopped';
-  await Bun.sleep(300);
   expect(row.metadata.network).toBeUndefined();
 });
 
@@ -844,17 +844,16 @@ test('detaching from an explicit tenant default-deny preserves the tenant policy
   expect(sbxA().metadata.network.deny).toEqual([ALL_TRAFFIC]);
 });
 
-test('create with secrets alongside an explicit default-ALLOW policy is a 409, and creates nothing', async () => {
+test('create with secrets alongside explicit default-ALLOW keeps that policy and carries a rule-only overlay', async () => {
   as(OWNER);
   const before = store.sandboxes.length;
   const r = await create({ secrets: ['stripe'], allow_internet_access: true });
-  expect(r.status).toBe(409);
-  expect((await jsonOf(r)).code).toBe('policy_cannot_carry_secret');
-  // Refused BEFORE any row, reservation or build exists: a sandbox that exists
-  // and cannot spend its credential is the exact failure this kills.
-  expect(store.sandboxes.length).toBe(before);
-  expect(store.sandbox_secret_bindings.length).toBe(0);
-  expect(enqueued).toEqual([]);
+  expect(r.status).toBe(201);
+  expect(store.sandboxes.length).toBe(before + 1);
+  expect(store.sandbox_secret_bindings.length).toBe(1);
+  const created = store.sandboxes.at(-1)!;
+  expect(created.metadata.network).toMatchObject({ deny: [], domains: [], proxy: false });
+  expect(createCmd()!.payload.egress).toMatchObject({ deny: [], domains: [], proxy: true });
 });
 
 test('an explicit default-DENY policy is stored verbatim and the secret host is merged onto the wire', async () => {

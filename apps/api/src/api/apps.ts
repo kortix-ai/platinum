@@ -272,6 +272,27 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
 
+    // Slugs are GLOBALLY addressable — the app URL is `<slug>.apps.<domain>`
+    // and carries no org — while the unique index behind the 23505 below is
+    // per-(org_id, slug). So a duplicate across orgs used to insert cleanly and
+    // then contend for one hostname, which the resolver silently awarded to the
+    // older org (see lookupAppRoute in sandboxProxy.ts). That let any member of
+    // an app-enabled org squat another org's hostname and receive its traffic
+    // and cookies. Reject the collision here so no new one can form.
+    //
+    // Racy by construction (two orgs claiming the same new slug in the same
+    // instant both pass this check), but lookupAppRoute fails closed on an
+    // ambiguous slug, so the race degrades to "neither routes" rather than
+    // "the wrong one routes". A global unique index is the durable fix and
+    // wants its own expand-only migration.
+    const [taken] = await db.execute(sqlExpr`
+      SELECT org_id FROM apps
+       WHERE slug = lower(${body.slug}) AND deleted_at IS NULL AND org_id <> ${auth.orgId}
+       LIMIT 1`) as any[];
+    if (taken) {
+      return c.json({ error: `slug '${body.slug}' is already in use`, code: 'slug_taken' }, 409);
+    }
+
     const id = `app_${ulid()}`;
     try {
       await db.insert(apps).values({

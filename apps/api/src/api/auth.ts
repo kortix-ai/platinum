@@ -6,6 +6,7 @@
 // bauth_* tables; nothing here touches a legacy users/orgs/etc. table.
 
 import { Hono } from 'hono';
+import { evict, evictPrefix, authCacheKey } from '../authCache';
 import { isOrgTombstoned } from '../orgTombstone';
 import { z } from 'zod';
 import { db } from '../db/client';
@@ -565,11 +566,15 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (m.role === 'owner' && await lockOwnersAndCount(tx, auth.orgId) <= 1) {
         return { blocked: true as const };
       }
+      // RETURNING the PREFIX, not just the id: the auth cache is keyed by
+      // prefix (it is what a bearer token carries), so an id tells us nothing
+      // we can evict with. Without this a removed member's keys keep
+      // authenticating for the cache TTL.
       const revoked = await tx.update(apiKeys).set({ revokedAt: new Date() }).where(and(
         eq(apiKeys.orgId, auth.orgId),
         eq(apiKeys.userId, target),
         isNull(apiKeys.revokedAt),
-      )).returning({ id: apiKeys.id });
+      )).returning({ id: apiKeys.id, prefix: apiKeys.prefix });
       await tx.delete(bauthMember).where(and(
         eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, target),
       ));
@@ -577,12 +582,20 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         eq(bauthSession.userId, target),
         sql`(${bauthSession.activeOrganizationId} = ${auth.orgId} OR ${bauthSession.activeOrganizationId} IS NULL)`,
       )).returning({ id: bauthSession.id });
-      return { blocked: false as const, revokedKeyCount: revoked.length, killedSessionCount: killed.length };
+      return { blocked: false as const, revokedKeyCount: revoked.length, killedSessionCount: killed.length,
+               revokedPrefixes: revoked.map((r) => r.prefix) };
     });
     if (outcome.blocked) {
       return c.json({ error: "can't remove the last owner — transfer ownership first" }, 409);
     }
     const revokedKeyCount = outcome.revokedKeyCount;
+    // AFTER commit, never before: evicting inside the transaction would let a
+    // concurrent request re-populate the cache from the pre-commit row and
+    // leave a revoked key working for the full TTL. Evicting after a rollback
+    // would merely cost a cache miss, so this ordering is safe in both
+    // directions.
+    for (const pfx of outcome.revokedPrefixes) evict(authCacheKey.apiKey(pfx));
+    evict(authCacheKey.member(auth.orgId, target));
     await audit(c, 'org.member_removed', {
       resourceType: 'user', resourceId: target, sync: true,
       metadata: {
@@ -612,6 +625,8 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         )).limit(1);
         if (cur?.role === 'owner' && await lockOwnersAndCount(tx, auth.orgId) <= 1) return true;
       }
+      // The member row is cached (it supplies orgRole); a role change must not
+      // wait out the TTL.
       await tx.update(bauthMember).set({ role: body.role }).where(and(
         eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, target),
       ));
@@ -620,6 +635,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (demotedLastOwner) {
       return c.json({ error: "can't demote the last owner — transfer ownership first" }, 409);
     }
+    evict(authCacheKey.member(auth.orgId, target));
     await audit(c, 'org.member_role_updated', {
       resourceType: 'user', resourceId: target, sync: true,
       metadata: { role: body.role },
@@ -665,11 +681,12 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         eq(apiKeys.orgId, auth.orgId),
         eq(apiKeys.userId, me),
         isNull(apiKeys.revokedAt),
-      )).returning({ id: apiKeys.id });
+      )).returning({ id: apiKeys.id, prefix: apiKeys.prefix });
       await tx.delete(bauthMember).where(and(
         eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, me),
       ));
-      return { blocked: false as const, revokedKeyCount: revoked.length };
+      return { blocked: false as const, revokedKeyCount: revoked.length,
+               revokedPrefixes: revoked.map((r) => r.prefix) };
     });
     if (outcome.blocked) {
       return c.json({
@@ -678,6 +695,8 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }, 409);
     }
     const revokedKeyCount = outcome.revokedKeyCount;
+    for (const pfx of outcome.revokedPrefixes) evict(authCacheKey.apiKey(pfx));
+    evict(authCacheKey.member(auth.orgId, me));
     // Repoint the session at some org the user is still in. Leaving this to the
     // resolver in auth/index.ts would also work (it self-heals an active org the
     // user is no longer a member of), but doing it here means the response can
@@ -1110,10 +1129,13 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .delete('/api-keys/:id', async (c) => {
     const auth = c.get('auth');
     const keyId = c.req.param('id');
-    await db.update(apiKeys).set({ revokedAt: new Date() }).where(and(
+    const revokedRows = await db.update(apiKeys).set({ revokedAt: new Date() }).where(and(
       eq(apiKeys.id, keyId),
       eq(apiKeys.orgId, auth.orgId),
-    ));
+    )).returning({ prefix: apiKeys.prefix });
+    // Evict immediately so THIS control plane never serves the revoked row
+    // again — the cache TTL is a backstop for other processes, not for us.
+    for (const r of revokedRows) evict(authCacheKey.apiKey(r.prefix));
     // Audit credential REVOKE — a revoked key that an attacker re-enabled, or a
     // surprise revocation locking out a service, both need a trail.
     await audit(c, 'apikey.revoked', { resourceType: 'apikey', resourceId: keyId, sync: true });

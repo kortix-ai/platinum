@@ -10,7 +10,6 @@ import {
   normalizeNetwork, policyFromLegacy, toHostPayload, toPublicView,
   storedPolicy, inheritedNetworkMetadata, effectivePolicy, effectivePolicyForApply,
   lockSandboxPolicy, PolicyCapError, PolicyLockBusyError, policyCapCode,
-  SECRET_BOOTSTRAP_NETWORK_SOURCE,
   type NetworkPolicy,
 } from './network';
 import { db } from '../db/client';
@@ -62,8 +61,8 @@ import { mint as mintPlaceholder } from '../orgSecrets/placeholder';
 import { hostSupportsSecrets, SECRETS_WIRE_VERSION } from '../orgSecrets/lease';
 import { sandboxSecretBindings } from '../orgSecrets/schema';
 import {
-  boundSecretHosts, deriveRules, policyGapsForBinding, secretTrustEnvConflicts,
-  unplacedBindings, withDerivedRules, ALL_TRAFFIC,
+  boundSecretHosts, deriveRules, secretTrustEnvConflicts,
+  unplacedBindings, withDerivedRules,
 } from './network';
 import type { AuthCtx } from '../auth';
 
@@ -409,46 +408,19 @@ async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Pr
       return { ok: false, response: c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409) };
     }
 
-    // The wire policy, and the answer to a question a REPLACE has to ask that a
-    // read does not: would this policy leave an already-attached credential
-    // unarmable? The host's arming condition is the same one bind checks (a
-    // default-deny, and the secret's hostnames reachable), and its answer to a
-    // policy that fails it is to refuse the sandbox's WHOLE lease — while the
-    // derived transform rule still writes the placeholder, so every HTTPS
-    // request to that hostname 503s indefinitely with nothing pointing back at
-    // the edit that did it.
-    //
-    // Bind checked this; neither policy surface did. So a principal holding only
-    // `sandboxes:write` — a plain org member, or the `sandbox:<id>`-scoped key
-    // handed to the agent INSIDE the box — could POST
-    // {"allow_internet_access": true} and permanently disarm a credential that
-    // only an org owner or admin was allowed to attach. Refused, with the same
-    // actionable body bind returns.
-    //
-    // Refuse rather than clamp on the cap for the same reason: a policy over a
+    // Merge CP-owned transforms onto the requested tenant base before applying
+    // it. Refuse rather than clamp on the cap: a policy over a
     // host ceiling is rejected wholesale by egresspolicy.Parse, which would take
     // the sandbox's entire nft chain with it. Naming the cap here is the only
     // place a caller can act on it.
     let wire: NetworkPolicy;
     try {
       const merged = await effectivePolicyForApply(tx, id, policy);
-      if (!merged.ok) {
-        return { ok: false, response: c.json({
-          error: `this sandbox holds ${merged.bindings} org-secret binding(s) and this policy cannot carry `
-            + `${merged.bindings > 1 ? 'them' : 'it'}: ${merged.missing.join('; ')}. Unbind first if that is what you meant.`,
-          code: 'policy_cannot_carry_secret',
-          required: merged.missing,
-          secret_allow: merged.hosts,
-        }, 409) };
-      }
       wire = merged.wire;
     } catch (e: any) {
       if (e instanceof PolicyCapError) {
         return { ok: false, response: c.json({
-          // `default_allow` is not a budget problem and its message already
-          // names its own fix, so it does not get the unbind-or-move advice.
-          error: e.cap === 'default_allow' ? e.message
-            : `${e.message} — unbind a secret from this sandbox, or move the transform to another host`,
+          error: `${e.message} — unbind a secret from this sandbox, or move the transform to another host`,
           code: policyCapCode(e.cap), cap: e.cap, limit: e.limit, host: e.host ?? null,
         }, 409) };
       }
@@ -692,12 +664,31 @@ function stillUnarchiving(c: any, id: string, hostId: string, commandId: string)
 // both paths so SDKs can swap freely.
 type ExposeReq = { port: number; public: boolean; ttl_seconds?: number };
 type ExposedPort = { port: number; url: string; token?: string; public: boolean };
+// Read, mint and write are ONE unit, under a row lock taken at the top.
+//
+// This used to accept `metadata` / `exposedPorts` as parameters — the caller's
+// snapshot from an earlier SELECT — merge into them in memory, then blind-write
+// both columns back. Two concurrent exposes both read before either wrote, so
+// the second silently erased the first: both calls returned 200 with a signed
+// URL, only one port survived, and the loser's URL 404'd `port-not-exposed`.
+// Because `metadata` was overwritten wholesale it also reverted keys no expose
+// has any business touching — `network` (an applied egress lockdown) and
+// `revoked_generations` (which resurrects a revoked port AND re-validates every
+// leaked token minted before the revoke).
+//
+// Why the lock rather than the atomic `||` merge the DELETE handler below uses:
+// `generation` is derived from the row and then baked into the signed token, so
+// a SQL-side merge alone would fix the write while still minting against a
+// stale generation — handing the caller a URL the edge rejects as `bad-token`.
+// Reading, minting and writing have to sit inside the same critical section.
+//
+// The section holds no network I/O — one SELECT plus WebCrypto — so a plain row
+// lock is cheaper here than the advisory lock the policy path needs
+// (`lockSandboxPolicy`, which spans a ~15s host round trip). `audit()` stays
+// outside, at the call sites.
 async function exposePorts(
   sbxId: string,
-  sbxMetadata: any,
-  sbxExposedPorts: number[] | null,
   reqs: ExposeReq[],
-  sbxDatacenter?: string | null,
 ): Promise<ExposedPort[]> {
   if (reqs.length === 0) return [];
   const sbxDomain = (process.env.PT_SBX_DOMAIN ?? '').toLowerCase().replace(/^\.+|\.+$/g, '');
@@ -733,38 +724,69 @@ async function exposePorts(
   // record and no certificate, so the preview would resolve nowhere. Only label
   // with a value that is genuinely a public region; anything else degrades to
   // the flat shape, which always resolves.
-  const resolvedRegion = publicRegionForDatacenter(sbxDatacenter ?? null);
-  const regionLabel = resolvedRegion && isPublicRegion(resolvedRegion) ? `.${resolvedRegion}` : '';
-  const meta: any = { ...(sbxMetadata ?? {}) };
-  meta.exposures = { ...(meta.exposures ?? {}) };
-  const ports = new Set<number>(sbxExposedPorts ?? []);
-  const out: ExposedPort[] = [];
-  for (const req of reqs) {
-    ports.add(req.port);
-    const prev = meta.exposures[String(req.port)] ?? {};
-    const revokedGen = meta.revoked_generations?.[String(req.port)] ?? 0;
-    const generation = Math.max(prev.generation ?? 0, revokedGen);
-    let url: string;
-    if (sbxDomain) {
-      url = `${scheme}://${req.port}-${shortId}${regionLabel}.${sbxDomain}${portSuffix}/`;
-    } else {
-      const publicHost = process.env.PUBLIC_HOST_IP ?? '127.0.0.1';
-      url = `http://${req.port}-${shortId}.${publicHost}.nip.io${portSuffix}/`;
+  return db.transaction(async (tx) => {
+    // FOR NO KEY UPDATE: serialises concurrent exposes (and the revoke below)
+    // on this row. Re-read inside the lock — the caller's snapshot is never
+    // trusted.
+    //
+    // Deliberately NOT `FOR UPDATE`, which is a strictly stronger lock than
+    // this path needs and than the blind UPDATE it replaced. `FOR UPDATE`
+    // conflicts with `FOR KEY SHARE`, which Postgres takes on the parent row
+    // for every FK reference — and four tables reference sandboxes.id
+    // (snapshots, sandboxes.parent_id, volumes.attached_to,
+    // sandbox_replicas). Using it coupled exposes to snapshot/clone/fork/
+    // volume-attach traffic in BOTH directions: measured on dev, a snapshot
+    // INSERT against a sandbox under 8-way expose load went from p95 1.2 ms to
+    // 51 ms, and an expose blocked behind a create transaction that holds
+    // KEY SHARE on the parent for its whole body.
+    //
+    // `FOR NO KEY UPDATE` still self-conflicts and still conflicts with a plain
+    // UPDATE, so the serialisation this fix depends on is identical — it just
+    // stops blocking readers that only need the key to stay put. It is also
+    // exactly the lock the previous blind UPDATE took implicitly, so this
+    // restores main's concurrency behaviour against everything except another
+    // writer of the same row.
+    // `region` is read here too rather than passed in, so the datacenter the
+    // URL is labelled with comes from the same consistent snapshot as the
+    // exposures being written (a sandbox can be migrated between regions).
+    const [row] = await tx.select({
+      metadata: sandboxes.metadata,
+      exposedPorts: sandboxes.exposedPorts,
+      region: sandboxes.region,
+    }).from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1).for('no key update');
+    const resolvedRegion = publicRegionForDatacenter(row?.region ?? null);
+    const regionLabel = resolvedRegion && isPublicRegion(resolvedRegion) ? `.${resolvedRegion}` : '';
+    const meta: any = { ...(row?.metadata ?? {}) };
+    meta.exposures = { ...(meta.exposures ?? {}) };
+    const ports = new Set<number>(row?.exposedPorts ?? []);
+    const out: ExposedPort[] = [];
+    for (const req of reqs) {
+      ports.add(req.port);
+      const prev = meta.exposures[String(req.port)] ?? {};
+      const revokedGen = meta.revoked_generations?.[String(req.port)] ?? 0;
+      const generation = Math.max(prev.generation ?? 0, revokedGen);
+      let url: string;
+      if (sbxDomain) {
+        url = `${scheme}://${req.port}-${shortId}${regionLabel}.${sbxDomain}${portSuffix}/`;
+      } else {
+        const publicHost = process.env.PUBLIC_HOST_IP ?? '127.0.0.1';
+        url = `http://${req.port}-${shortId}.${publicHost}.nip.io${portSuffix}/`;
+      }
+      let token: string | undefined;
+      if (!req.public) {
+        token = await mintHmacToken(sbxId, req.port, req.ttl_seconds ?? 86400, generation);
+        url = `${url}?t=${token}`;
+      }
+      meta.exposures[String(req.port)] = { public: req.public, has_token: !req.public, generation };
+      out.push({ port: req.port, url, token, public: req.public });
     }
-    let token: string | undefined;
-    if (!req.public) {
-      token = await mintHmacToken(sbxId, req.port, req.ttl_seconds ?? 86400, generation);
-      url = `${url}?t=${token}`;
-    }
-    meta.exposures[String(req.port)] = { public: req.public, has_token: !req.public, generation };
-    out.push({ port: req.port, url, token, public: req.public });
-  }
-  // One UPDATE covers exposedPorts + metadata for all requested ports.
-  await db.update(sandboxes).set({
-    exposedPorts: Array.from(ports),
-    metadata: meta,
-  }).where(eq(sandboxes.id, sbxId));
-  return out;
+    // One UPDATE covers exposedPorts + metadata for all requested ports.
+    await tx.update(sandboxes).set({
+      exposedPorts: Array.from(ports),
+      metadata: meta,
+    }).where(eq(sandboxes.id, sbxId));
+    return out;
+  });
 }
 
 // Server-side wait for `POST /v1/sandboxes?wait_for_state=running` (and
@@ -951,6 +973,7 @@ async function loadSbxCached(c: any) {
 export const LIVE_STALE_MS = 95_000; // 3× the 30s heartbeat collection cadence + slack
 export function liveUtil(sbx: any): {
   cpu_pct: number | null; mem_used_bytes: number | null; mem_used_mb: number | null;
+  mem_limit_mb: number | null;
   disk_used_pct: number | null; disk_avail_bytes: number | null; disk_used_mb: number | null; at: string;
 } | null {
   if (sbx.state !== 'running') return null;
@@ -966,6 +989,15 @@ export function liveUtil(sbx: any): {
     cpu_pct: resFresh ? (res.cpuPct ?? null) : null,
     mem_used_bytes: resFresh ? (res.memCurrentBytes ?? null) : null,
     mem_used_mb: resFresh && res.memCurrentBytes != null ? Math.round(res.memCurrentBytes / (1024 * 1024)) : null,
+    // The denominator that belongs with mem_used_mb. Both are HOST cgroup v2
+    // numbers for the VM's scope; `mem_total_mb` next to them is the guest's
+    // SPEC RAM, a different accounting domain, which is why the published pair
+    // could read >100% (measured 209% on a 2 GiB box doing plain buffered disk
+    // I/O — the excess is host page cache the VMM is charged for, and nested
+    // KVM is NOT required to reproduce it, contrary to issue #335's title).
+    // memory.current can never exceed memory.max, so used/limit is bounded by
+    // the kernel. null when the host-agent predates the field.
+    mem_limit_mb: resFresh && res.memLimitBytes != null ? Math.round(res.memLimitBytes / (1024 * 1024)) : null,
     disk_used_pct: diskFresh ? (vmDisk.usedPct ?? null) : null,
     disk_avail_bytes: diskFresh ? (vmDisk.availBytes ?? null) : null,
     disk_used_mb: diskUsedMb,
@@ -1197,7 +1229,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // scheduled. Failing late would leave a running sandbox whose policy never
     // applied — the exact "I asked for locked-down and got open" outcome.
     let netPolicy: NetworkPolicy | null = null;
-    let secretBootstrapNetwork = false;
     try {
       netPolicy = normalizeNetwork(raw);
     } catch (e: any) {
@@ -1306,31 +1337,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         }, 409);
       }
 
-      // POLICY SYNTHESIS. The caller expressed both instructions in ONE atomic
-      // request, so there is no prior policy to clobber and no ambiguity about
-      // what they meant: "give me a box that can spend this credential" is
-      // "default-deny, plus wherever the credential goes". The hostnames are
-      // derived (network.ts), so the authored policy is just the verdict.
-      //
-      // An EXPLICIT default-allow alongside secrets is refused rather than
-      // silently overridden. The two instructions genuinely contradict — the
-      // host refuses to arm a credential without a default-deny — and picking a
-      // winner would either cut egress they asked for or ship a credential they
-      // were told was armed and is not.
-      if (!netPolicy) {
-        netPolicy = normalizeNetwork({ network: { deny_out: [ALL_TRAFFIC] } });
-        secretBootstrapNetwork = true;
-      } else {
-        const gaps = policyGapsForBinding(netPolicy);
-        if (gaps.length) {
-          return c.json({
-            error: `this request asks for a sandbox with an org secret attached and a network policy that cannot `
-              + `carry one: ${gaps.join('; ')}`,
-            code: 'policy_cannot_carry_secret',
-            required: gaps,
-          }, 409);
-        }
-      }
+      // Secret routing is a host-managed overlay, not a network posture. A
+      // missing policy remains Platinum's ordinary default-open behavior; an
+      // explicit allow-all remains allow-all; and an explicit lockdown remains
+      // locked down except for the binding-derived exact destinations. The
+      // composition is validated below without mutating `netPolicy`, which is
+      // the tenant-owned base persisted on the sandbox row.
 
       try {
         // The CHEAP path, and deliberately not the decision. It runs unlocked so
@@ -1861,7 +1873,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             network: {
               ...netPolicy,
               applied_at: new Date().toISOString(),
-              ...(secretBootstrapNetwork ? { source: SECRET_BOOTSTRAP_NETWORK_SOURCE } : {}),
             },
           } : {}),
         },
@@ -2044,8 +2055,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       //
       // Gated on there being bindings at all: a create with no secrets must not
       // pay an extra read, and `netPolicy` alone is already byte-exact for it.
-      const egressWire = netPolicy && attachSet.length
-        ? (await effectivePolicy(tx, sbxId, netPolicy)) ?? netPolicy
+      const egressWire = attachSet.length
+        ? await effectivePolicy(tx, sbxId, netPolicy)
         : netPolicy;
       await enqueueHostCommand({
         hostId: placement.hostId,
@@ -2279,9 +2290,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     let exposed: ExposedPort[] | undefined;
     if (body.expose && body.expose.length && finalState === 'running') {
-      const [latest] = await db.select({ metadata: sandboxes.metadata, exposedPorts: sandboxes.exposedPorts, region: sandboxes.region })
-        .from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
-      exposed = await exposePorts(sbxId, latest?.metadata, latest?.exposedPorts ?? null, body.expose, latest?.region ?? null);
+      exposed = await exposePorts(sbxId, body.expose);
     }
     const created = { id: sbxId, name: body.name ?? null, state: finalState, host_id: placement.hostId, via: useRestore ? 'restore' : 'cold-boot' };
     // Response fidelity for a later replay. Stored WITHOUT the `exposed` array:
@@ -2870,7 +2879,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       age_seconds: Math.round((Date.now() - new Date(sbx.createdAt).getTime()) / 1000),
       // null until the first heartbeat sample lands (~30s after start) or when stale.
       cpu_pct:      live?.cpu_pct ?? null,
+      // mem_used_mb is HOST cgroup memory.current (page cache included), so
+      // compare it against mem_limit_mb — its same-domain ceiling — not against
+      // mem_total_mb, which is the guest's spec RAM. See liveUtil().
       mem_used_mb:  live?.mem_used_mb ?? null,
+      mem_limit_mb: live?.mem_limit_mb ?? null,
       disk_used_mb: live?.disk_used_mb ?? null,
     });
   })
@@ -2905,6 +2918,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         cpu_pct: live.cpu_pct,
         mem_used_bytes: live.mem_used_bytes,
         mem_used_mb: live.mem_used_mb,
+        // Same-domain ceiling for the two mem_used_* fields above, which
+        // otherwise ship here with no denominator at all.
+        mem_limit_mb: live.mem_limit_mb,
         at: live.at,
       } : null,
     });
@@ -4317,23 +4333,22 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     const p = storedPolicy(sbx);
-    // No policy was ever set: egress is open, which is the documented default.
-    // Rendered through the same projection rather than as a hand-written literal
-    // so `owned`/`managed` are present here too — a dashboard that hydrates its
-    // form from `owned` must not have to special-case the commonest sandbox.
-    if (!p) return c.json(toPublicView(policyFromLegacy('allow', [])));
     const appliedAt = (sbx.metadata as any)?.network?.applied_at;
     try {
       // `p` is passed as `owned` so the read-back can separate what the tenant
       // wrote from what the bindings added — see toPublicView.
-      return c.json(toPublicView((await effectivePolicy(db, id, p)) ?? p, appliedAt, p));
+      const effective = await effectivePolicy(db, id, p);
+      return c.json(toPublicView(effective ?? policyFromLegacy('allow', []), appliedAt, p));
     } catch (e: any) {
       // Unreachable through the API — bind and POST both refuse an over-cap
       // merge — so this is a hand-edited row, and a read is the wrong place to
       // 500 over it. Report the tenant's policy and say what is wrong with the
       // rest rather than inventing a rule set.
       if (e instanceof PolicyCapError) {
-        return c.json({ ...toPublicView(p, appliedAt), warning: `${e.message}; secret transform rules are not being applied` });
+        return c.json({
+          ...toPublicView(p ?? policyFromLegacy('allow', []), appliedAt, p),
+          warning: `${e.message}; secret transform rules are not being applied`,
+        });
       }
       throw e;
     }
@@ -4395,7 +4410,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running' }, 409);
 
-    const [out] = await exposePorts(id, sbx.metadata, sbx.exposedPorts ?? null, [body], sbx.region ?? null);
+    const [out] = await exposePorts(id, [body]);
     await audit(auth, 'sandbox.expose', id, c);
     return c.json({ url: out.url, port: out.port, sandbox_id: id, token: out.token, public: out.public });
   })
@@ -4409,7 +4424,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const port = parseInt(c.req.param('port'));
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
-    const ports = (sbx.exposedPorts ?? []).filter((p: number) => p !== port);
+    // `exposed_ports` is computed in SQL for the same reason `metadata` below
+    // is: writing back the array this handler loaded is a read-modify-write,
+    // and a concurrent expose landing between the two either resurrects the
+    // port being revoked or drops an unrelated one. The column is jsonb, not a
+    // Postgres array, so the removal is a jsonb_agg rebuild rather than
+    // array_remove. `::int` cast for the same PARSE-time reason spelled out
+    // below. `remaining` comes back via RETURNING so the response reports the
+    // row as it actually committed, not as this handler imagined it.
     // Bump the generation BEFORE deleting so a future re-expose carries the
     // incremented value forward — that's how we make leaked tokens 401 even
     // after the user re-exposes the same port. Stash it in a sibling
@@ -4431,8 +4453,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // parameter $n" — i.e. every revocation 500s. A test that inspects the
     // rendered SQL cannot see that; only executing it can.
     const key = String(port);
-    await db.update(sandboxes).set({
-      exposedPorts: ports,
+    const [revoked] = await db.update(sandboxes).set({
+      exposedPorts: sqlExpr`(
+        SELECT coalesce(jsonb_agg(e), '[]'::jsonb)
+        FROM jsonb_array_elements(coalesce(${sandboxes.exposedPorts}, '[]'::jsonb)) e
+        WHERE e <> to_jsonb(${port}::int)
+      )`,
       metadata: sqlExpr`
         (coalesce(${sandboxes.metadata}, '{}'::jsonb) #- ARRAY['exposures', ${key}::text])
         || jsonb_build_object(
@@ -4443,9 +4469,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                     coalesce((${sandboxes.metadata} #>> ARRAY['exposures', ${key}::text, 'generation'])::int, 0) + 1
                   ))
            )`,
-    }).where(eq(sandboxes.id, id));
+    }).where(eq(sandboxes.id, id)).returning({ exposedPorts: sandboxes.exposedPorts });
     await audit(auth, 'sandbox.unexpose', id, c);
-    return c.json({ ok: true, id, port, remaining: ports });
+    return c.json({ ok: true, id, port, remaining: revoked?.exposedPorts ?? [] });
   })
 
   // POST /:id/expose/revoke  { token }

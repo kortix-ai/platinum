@@ -350,7 +350,7 @@ func arenaFreeScratch(i int) {
 //
 // So the control plane refuses to place a credential on any host advertising
 // less than its own SECRETS_WIRE_VERSION, and a MISSING value is 0.
-const secretsWireVersion = 1
+const secretsWireVersion = 2
 
 // secretsDatapathUp is set once the credential path is actually running:
 // hardening passed, a sealing identity exists, and the lease loop is starting.
@@ -744,8 +744,32 @@ func secretsProxyEntry(sandboxID string) *proxyEntry {
 	defer proxyReg.RUnlock()
 	for _, e := range proxyReg.byIP {
 		if e != nil && e.sandboxID == sandboxID {
-			snapshot := *e
-			return &snapshot
+			// Field by field, NOT `snapshot := *e`.
+			//
+			// proxyEntry carries spliceGen, an atomic the datapath Stores into
+			// after the entry is published. Copying the struct copies that
+			// counter into a detached one: `go vet` rejects it, and — worse — a
+			// caller that ever read spliceGen off this snapshot would sit on a
+			// frozen generation and miss exactly the re-apply and pre-arm-sweep
+			// bumps the counter exists to publish. The live trackers (active,
+			// live) are left out for the same reason: a snapshot of a mutable
+			// set is a lie, and callers here have never wanted one.
+			//
+			// What IS carried is the publish-time configuration the callers of
+			// this function read, under the RLock that the caPending writers in
+			// egress.go take. Adding a field is therefore a deliberate act, not
+			// something a future struct member inherits by accident.
+			return &proxyEntry{
+				sandboxID: e.sandboxID,
+				tap:       e.tap,
+				policy:    e.policy,
+				ca:        e.ca,
+				caPending: e.caPending,
+				caSyncing: e.caSyncing,
+
+				carriesPlaceholder: e.carriesPlaceholder,
+				policyGen:          e.policyGen,
+			}
 		}
 	}
 	return nil

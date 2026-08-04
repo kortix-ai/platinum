@@ -364,7 +364,7 @@ class _AsyncSecrets:
         if resolved is None or resolved == "":
             raise PlatinumError(
                 0, None,
-                'secrets.bind: give an alias — the key this binding is addressed by (e.g. alias="stripe")',
+                'secrets.bind: give an alias — the key this binding is addressed by (e.g. alias="search-api")',
                 "alias_required")
         return _to_binding(await self._c.request("POST", "/v1/secrets/bindings", json={
             "sandbox_id": sandbox_id, "secret": secret, "alias": resolved, "env_name": resolved}))

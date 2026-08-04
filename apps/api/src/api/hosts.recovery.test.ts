@@ -197,7 +197,7 @@ function reset() {
     // heartbeat). The lease gate refuses a host that advertises less than the
     // CP's own wire version, so a fixture without it answers 423 and never
     // reaches the window assertions below.
-    secretPolicyV: 1,
+    secretPolicyV: 2,
   });
   currentAuth = HOST_A;
 }

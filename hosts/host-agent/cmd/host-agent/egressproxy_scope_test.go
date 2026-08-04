@@ -259,6 +259,154 @@ func TestNonCredentialHostIsSplicedIntact(t *testing.T) {
 	}
 }
 
+// TestDefaultOpenNonCredentialHostIsSplicedIntact pins the other half of the
+// open-egress contract. A rule-only secret overlay must not turn every other
+// destination into a domain allow-list entry or a TLS MITM target.
+func TestDefaultOpenNonCredentialHostIsSplicedIntact(t *testing.T) {
+	ph := secPlaceholder("open-splice")
+	ent := secOpenArmedSandbox(t, "sbx_open_splice", "10.42.9.11",
+		[]SecretBindingView{secView(ph, []string{secHostA}, []string{"authorization"})},
+		[]string{secCred})
+	origin := newTLSSpliceOrigin(t, ent.ca, "ordinary-open-egress")
+
+	sawVerdict := make(chan egresspolicy.Verdict, 1)
+	prevDial := dialUpstreamFn
+	dialUpstreamFn = func(v egresspolicy.Verdict, host string, _ netip.AddrPort, _ int) (net.Conn, error) {
+		sawVerdict <- v
+		if host != secHostB {
+			t.Errorf("dialed %q, want unrelated host %q", host, secHostB)
+		}
+		return net.Dial("tcp", origin.addr)
+	}
+	t.Cleanup(func() { dialUpstreamFn = prevDial })
+
+	guestSide, proxySide := net.Pipe()
+	dst := netip.AddrPortFrom(netip.MustParseAddr("203.0.113.10"), 443)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handleTLS(proxySide, ent, dst)
+	}()
+	tc := tls.Client(guestSide, &tls.Config{
+		ServerName: secHostB, InsecureSkipVerify: true, MinVersion: tls.VersionTLS12,
+		NextProtos: []string{"h2", "http/1.1"},
+	})
+	if err := tc.Handshake(); err != nil {
+		t.Fatalf("unrelated destination was not passed through under default-open: %v", err)
+	}
+	state := tc.ConnectionState()
+	if got := state.PeerCertificates[0].Subject.CommonName; got != spliceOriginCN {
+		t.Fatalf("guest saw CN %q, want origin CN %q — unrelated open egress was MITM'd", got, spliceOriginCN)
+	}
+	if got := state.NegotiatedProtocol; got != "h2" {
+		t.Fatalf("ALPN = %q, want origin-negotiated h2 passthrough", got)
+	}
+	if got := <-sawVerdict; got != egresspolicy.VerdictAllowByCIDR {
+		t.Fatalf("dial verdict = %v, want ordinary default-open address allow", got)
+	}
+	_ = tc.Close()
+	_ = guestSide.Close()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("open-egress splice did not close")
+	}
+}
+
+func TestDomainDialChecksResolvedAddressAgainstExplicitDeny(t *testing.T) {
+	pol, err := egresspolicy.Parse(egresspolicy.Wire{
+		V: 2, Proxy: true,
+		Deny:    []string{"198.51.100.0/24", egresspolicy.AllTraffic},
+		Domains: []string{secHostA},
+	})
+	if err != nil {
+		t.Fatalf("parse policy: %v", err)
+	}
+	decoy := netip.AddrPortFrom(netip.MustParseAddr("192.0.2.9"), 443)
+	if got := pol.Decide(secHostA, decoy.Addr()); got != egresspolicy.VerdictAllowByDomain {
+		t.Fatalf("fixture verdict = %v, want domain allow through catch-all deny", got)
+	}
+
+	prevLookup, prevDial := lookupUpstreamIPsFn, dialUpstreamFn
+	t.Cleanup(func() { lookupUpstreamIPsFn, dialUpstreamFn = prevLookup, prevDial })
+	lookupUpstreamIPsFn = func(string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("198.51.100.7")}, nil
+	}
+	dialed := false
+	dialUpstreamFn = func(egresspolicy.Verdict, string, netip.AddrPort, int) (net.Conn, error) {
+		dialed = true
+		return nil, nil
+	}
+	if _, err := dialUpstreamForPolicy(pol, egresspolicy.VerdictAllowByDomain, secHostA, decoy, 443); err == nil {
+		t.Fatal("domain dial reached an address the tenant explicitly denied")
+	}
+	if dialed {
+		t.Fatal("dialer was called for an explicitly denied resolved address")
+	}
+
+	lookupUpstreamIPsFn = func(string) ([]netip.Addr, error) {
+		return []netip.Addr{
+			netip.MustParseAddr("198.51.100.8"),
+			netip.MustParseAddr("203.0.113.8"),
+		}, nil
+	}
+	var selected netip.AddrPort
+	dialUpstreamFn = func(v egresspolicy.Verdict, host string, dst netip.AddrPort, _ int) (net.Conn, error) {
+		if v != egresspolicy.VerdictAllowByCIDR || host != "" {
+			t.Errorf("filtered domain dial = (%v, %q), want literal-address dial", v, host)
+		}
+		selected = dst
+		left, right := net.Pipe()
+		_ = right.Close()
+		return left, nil
+	}
+	c, err := dialUpstreamForPolicy(pol, egresspolicy.VerdictAllowByDomain, secHostA, decoy, 443)
+	if err != nil {
+		t.Fatalf("domain dial with an allowed resolved address: %v", err)
+	}
+	_ = c.Close()
+	if got := selected.Addr().String(); got != "203.0.113.8" {
+		t.Fatalf("selected resolved address = %s, want explicit-deny candidate skipped", got)
+	}
+}
+
+func TestResolvedPolicyDenyReturnsPlatform403(t *testing.T) {
+	ph := secPlaceholder("resolved-403")
+	const sandboxID = "sbx_resolved_403"
+	secArena(t)
+	secHealthy(t)
+	pol := secOpenPolicy(t, []egresspolicy.Rule{{
+		Host: secHostA, Headers: map[string]string{secAuthHeader: "Bearer " + ph},
+	}}, []string{"198.51.100.0/24"})
+	ent := secEntry(t, sandboxID, "10.42.9.12", pol)
+	secArm(t, sandboxID,
+		[]SecretBindingView{secView(ph, []string{secHostA}, []string{"authorization"})},
+		[]string{secCred})
+
+	prevLookup := lookupUpstreamIPsFn
+	lookupUpstreamIPsFn = func(string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("198.51.100.22")}, nil
+	}
+	t.Cleanup(func() { lookupUpstreamIPsFn = prevLookup })
+	origin := echoOrigin(t, nil, "must-not-arrive")
+	rig := startArmedRig(t, ent, secHostA, origin, egresspolicy.VerdictAllowByCIDR)
+	req := rig.send(t, http.MethodGet, "/denied", secHostA, nil)
+	resp := rig.read(t, req)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403 for a policy-resolved deny", resp.StatusCode)
+	}
+	if got := resp.Header.Get("X-Platinum-Egress"); got != "blocked" {
+		t.Fatalf("X-Platinum-Egress = %q, want blocked", got)
+	}
+	body := readBody(t, resp)
+	if strings.Contains(body, secCred) || strings.Contains(body, ph) {
+		t.Fatalf("403 body leaked credential material: %q", body)
+	}
+	if got := len(origin.requests()); got != 0 {
+		t.Fatalf("denied resolved destination received %d request(s)", got)
+	}
+}
+
 // TestTerminatedNonCredentialHostIsNotHygieneChecked is the same narrowing one
 // layer in: secHostB has a transform rule (so it IS terminated, to inject that
 // rule's header) but the rule carries no placeholder, so it is not a credential
@@ -699,4 +847,40 @@ func TestSpliceRefusedWhenTheSweepLandsMidDial(t *testing.T) {
 		t.Fatalf("live splices = %d, want 0 — the refused connection must not be registered", n)
 	}
 	_ = guestSide.Close()
+}
+
+func TestPreArmSweepPublishesFreshSpliceGeneration(t *testing.T) {
+	const (
+		ip  = "10.42.254.18"
+		tap = "pt-test-pre-arm-generation"
+		sbx = "sbx_pre_arm_generation"
+	)
+	proxyRegister(ip, tap, sbx, &egresspolicy.Policy{Proxy: true}, nil, true)
+	t.Cleanup(func() { proxyUnregister(ip) })
+
+	proxyReg.RLock()
+	ent := proxyReg.byIP[ip]
+	proxyReg.RUnlock()
+	if ent == nil {
+		t.Fatal("proxy entry was not registered")
+	}
+	before := ent.spliceGen.Load()
+	id, ok := ent.live.add(func() {}, before)
+	if !ok {
+		t.Fatal("pre-arm splice fixture was unexpectedly stale")
+	}
+	defer ent.live.remove(id)
+
+	if n := closeSplicesFor(sbx); n != 1 {
+		t.Fatalf("closed splices = %d, want 1", n)
+	}
+	after := ent.spliceGen.Load()
+	if after == before || after != ent.live.gen0() {
+		t.Fatalf("published generation = %d, tracker = %d, previous = %d", after, ent.live.gen0(), before)
+	}
+	if id, ok := ent.live.add(func() {}, after); !ok {
+		t.Fatal("a new unrelated splice remained permanently stale after arming")
+	} else {
+		ent.live.remove(id)
+	}
 }

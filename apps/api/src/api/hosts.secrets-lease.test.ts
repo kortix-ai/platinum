@@ -28,7 +28,7 @@ import { SQL, Param, getTableColumns, getTableName } from 'drizzle-orm';
 import { generateKeyPairSync, createPublicKey } from 'node:crypto';
 import { sandboxes, hosts, orgSuspensions } from '../db/schema';
 import { orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../orgSecrets/schema';
-import { SECRETS_UNSUPPORTED_HOST } from '../orgSecrets/lease';
+import { SECRETS_UNSUPPORTED_HOST, SECRETS_WIRE_VERSION } from '../orgSecrets/lease';
 
 // A live keyring, set BEFORE ./hosts is imported: the lease route 503s without
 // one and nothing below would be reached.
@@ -257,7 +257,7 @@ function reset() {
     // An agent that advertises the delivery datapath. The heartbeat writes this
     // column from `secretsV` on every beat; 0 is an un-upgraded host, and the
     // capability describe below is what proves the gate reads it.
-    secretPolicyV: 1,
+    secretPolicyV: SECRETS_WIRE_VERSION,
   });
   currentAuth = HOST_A;
 }
@@ -849,7 +849,7 @@ describe('secrets capability', () => {
   test('an advertising host still leases — the gate is not a blanket refusal', async () => {
     armSealing();
     bindOneSecret();
-    store.hosts[0].secretPolicyV = 1;
+    store.hosts[0].secretPolicyV = SECRETS_WIRE_VERSION;
     const r = await lease();
     expect(r.status).toBe(200);
     expect((await jsonOf(r)).items[0].status).toBe('ok');

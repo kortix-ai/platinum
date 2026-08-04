@@ -187,8 +187,8 @@ See [API keys](api-keys.md) and [Webhooks](webhooks.md).
 **The value is never a command-line flag.** There is no `--value`. It is read from a hidden prompt when you have a terminal, and from stdin when you do not, so it never reaches your shell history, `ps`, or a CI log.
 
 ```bash
-printf 'Bearer %s' "$STRIPE_KEY" | pt secret create stripe-live --allow api.stripe.com --header authorization
-pt sandbox create -t pt-base --secret stripe-live      # attach at create
+printf 'Bearer %s' "$SEARCH_API_KEY" | pt secret create search-api --allow api.example.com --header authorization
+pt sandbox create -t pt-base --secret search-api       # attach at create
 pt sandbox secrets $SBX                                # what does this box carry?
 ```
 
@@ -206,7 +206,7 @@ Store the finished header value, scheme prefix and all: the proxy writes it verb
 | `pt sandbox create --secret <name>` | Attach a secret at create. Repeatable; the egress it needs is applied before the VM boots. |
 | `pt sandbox secrets <id>` | What that sandbox carries, and whether each credential is `armed` / `arming` / `unavailable`. |
 
-Editing a secret's allowed hosts has no dedicated command, and needs the `secrets:use` scope as well as `secrets:write`: `pt api PATCH /v1/secrets/<id> -d '{"allow":["api.stripe.com"]}'`.
+Editing a secret's allowed hosts has no dedicated command, and needs the `secrets:use` scope as well as `secrets:write`: `pt api PATCH /v1/secrets/<id> -d '{"allow":["api.example.com"]}'`.
 
 ## View billing and audit
 

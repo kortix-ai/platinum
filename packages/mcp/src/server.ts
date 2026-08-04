@@ -1561,7 +1561,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       // keeps working. One field, two spellings: give either.
       alias: z.string().regex(/^[A-Za-z_][A-Za-z0-9_-]{0,63}$/, "letters, digits, '_' and '-'")
         .optional()
-        .describe("Key this binding is addressed by (e.g. 'stripe'). NOT an env var: nothing of this name exists inside the guest. Defaults to nothing — give this or env_name."),
+        .describe("Key this binding is addressed by (e.g. 'search-api'). NOT an env var: nothing of this name exists inside the guest. Defaults to nothing — give this or env_name."),
       env_name: z.string().regex(/^[A-Za-z_][A-Za-z0-9_-]{0,63}$/, "letters, digits, '_' and '-'")
         .optional()
         .describe('Deprecated spelling of `alias`. Same field; send one of the two.'),
@@ -1586,7 +1586,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         return errText('alias and env_name are the same field and were given different values — send one of them');
       }
       const key = alias ?? env_name;
-      if (!key) return errText("give an alias — the key this binding is addressed by, e.g. alias: 'stripe'");
+      if (!key) return errText("give an alias — the key this binding is addressed by, e.g. alias: 'search-api'");
       const b = await client.secrets.bind({ sandbox_id: id, secret, alias: key });
       const head = notes.map((n) => `[${n}]`);
       return {

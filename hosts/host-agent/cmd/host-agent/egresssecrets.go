@@ -403,15 +403,19 @@ func secretsPolicySupportsArming(views []SecretBindingView, ent *proxyEntry) err
 	if !pol.Proxy {
 		return errors.New("policy does not arm the egress proxy")
 	}
-	// A binding on a policy with no domain list and no default-deny is a
-	// default-ALLOW proxy: :80/:443 are redirected, and every other port leaves
-	// the box without passing through anything in this file.
-	if len(pol.Domains) == 0 {
-		return errors.New("policy has no domain allow-list")
-	}
-	if !pol.DefaultDeny() {
-		return fmt.Errorf("policy does not deny %s by default", egresspolicy.AllTraffic)
-	}
+	// A domain allow-list and default-deny are a NETWORK posture, not a
+	// credential-substitution boundary. A default-allow policy with transform
+	// rules still redirects :80/:443 into this proxy; only the exact hosts whose
+	// rules carry placeholders are terminated and substituted, while unrelated
+	// destinations are passed through normally. Requiring DefaultDeny here
+	// coupled "attach a credential" to "remove general Internet access" even
+	// though none of the checks that keep the credential outside the guest rely
+	// on that posture.
+	//
+	// The actual boundary is checked below: every exact binding host must have a
+	// transform carrying this binding's placeholder in a header it owns, the
+	// proxy and CA must be ready, and the request datapath independently forces
+	// HTTPS plus a host-side name resolution before writing the credential.
 	// No authority means no leaf certificate, means handleTLS cannot terminate,
 	// means nothing can be substituted OR scrubbed.
 	if ent.ca == nil {
@@ -436,12 +440,12 @@ func secretsPolicySupportsArming(views []SecretBindingView, ent *proxyEntry) err
 				return fmt.Errorf("allow %q: wildcards are not accepted", raw)
 			}
 			host := egresspolicy.NormalizeHost(raw)
-			if !pol.MatchDomain(host) {
-				return fmt.Errorf("allow %q is not on the sandbox's domain allow-list", host)
+			if !pol.HostReachable(host) {
+				return fmt.Errorf("allow %q is blocked by the sandbox's network policy", host)
 			}
-			rule := pol.RuleFor(host)
+			rule := pol.ExactRuleFor(host)
 			if len(rule) == 0 {
-				return fmt.Errorf("allow %q has no transform rule, so TLS would not be terminated for it", host)
+				return fmt.Errorf("allow %q has no exact transform rule, so TLS would not be terminated for it", host)
 			}
 			// Occurrences, not headers, and counted across the WHOLE rule for
 			// this host rather than only across the headers the binding named.

@@ -167,11 +167,11 @@ export function SpawnSandboxModal({
   // common attach — the placeholder shows the default instead of pre-filling it,
   // so an untouched row is provably untouched and never lands on the wire.
   const [secretSel, setSecretSel] = useState<{ id: string; alias: string; header: string }[]>([]);
-  // The one instruction that contradicts an attach: the control plane synthesizes
-  // default-deny for a create that carries secrets, and refuses an explicit
-  // default-allow next to one. Offered here so the conflict is visible while
-  // choosing rather than discovered as a 409.
-  const [openEgress, setOpenEgress] = useState(false);
+  // Network reachability and credential routing are independent choices. Full
+  // internet access is the ordinary sandbox default; selecting a secret never
+  // changes it behind the user's back. Restricted mode is an explicit hardening
+  // choice and the secret destinations become its managed exceptions.
+  const [openEgress, setOpenEgress] = useState(true);
   const [envRaw,      setEnvRaw]      = useState('');
   const [metadataRaw, setMetadataRaw] = useState('');
   const [rightTab, setRightTab] = useState<'env' | 'metadata'>('env');   // right-pane tab
@@ -226,7 +226,7 @@ export function SpawnSandboxModal({
   // frame when reopening. Clearing on close means the next open paints clean.
   // Secrets reset with it: a credential left checked from a previous open would
   // be attached to the next sandbox without anyone asking for it.
-  useEffect(() => { if (!open) { setErr(''); setName(''); setSecretSel([]); setOpenEgress(false); } }, [open]);
+  useEffect(() => { if (!open) { setErr(''); setName(''); setSecretSel([]); setOpenEgress(true); } }, [open]);
 
   if (!open) return null;
 
@@ -256,7 +256,7 @@ export function SpawnSandboxModal({
 
   // One attach on the wire. The default alias is the secret's own name and the
   // default header is the first one it names, so a row that overrode neither is
-  // just the secret: the common request stays {"secrets":["stripe-live"]} rather
+  // just the secret: the common request stays {"secrets":["search-api"]} rather
   // than an object restating what the server already knows.
   const toEntry = (sel: { id: string; alias: string; header: string }): SecretEntry => {
     const s = secretById(sel.id);
@@ -322,10 +322,11 @@ export function SpawnSandboxModal({
         auto_delete_days:  Number(autoDeleteDay)  || 0,
         ...(volIds.length ? { volume_ids: volIds }    : {}),
         ...(secretSel.length ? { secrets: secretSel.map(toEntry) } : {}),
-        // Only ever sent when explicitly asked for. Omitted otherwise so a
-        // sandbox with no attached secret keeps the platform default, and one
-        // with a secret gets the default-deny the credential requires.
-        ...(secretSel.length && openEgress ? { allow_internet_access: true } : {}),
+        // A secret must never choose the sandbox's network posture implicitly.
+        // With no secrets, omit the ordinary open default unless the user chose
+        // Restricted. With secrets, send the explicit choice so the request is
+        // unambiguous and the server can compose the credential routes onto it.
+        ...((secretSel.length || !openEgress) ? { allow_internet_access: openEgress } : {}),
         ...(gpuEnabled && Number(gpus) > 0 ? { gpus: Number(gpus) } : {}),
         ...(env      ? { env } : {}),
         ...(metadata ? { metadata } : {}),
@@ -479,11 +480,57 @@ export function SpawnSandboxModal({
         ),
       ),
 
+      // ── 4. Network access ──────────────────────────────────────────────
+      // This is deliberately separate from Secrets below. A credential route
+      // controls where Platinum may authenticate; this control decides where
+      // the sandbox may connect at all.
+      h('div', { className: 'flex flex-col gap-1.5' },
+        h('span', { className: labelCls }, 'Network access'),
+        h('div', {
+          role: 'group',
+          'aria-label': 'Outbound network access',
+          className: 'grid grid-cols-2 border border-zinc-800 p-1 gap-1 bg-black/20',
+        },
+          h('button', {
+            type: 'button',
+            'aria-pressed': openEgress,
+            onClick: () => setOpenEgress(true),
+            className: 'h-9 px-3 text-left text-[12px] border transition-colors ' +
+              (openEgress
+                ? 'border-zinc-600 bg-zinc-900 text-zinc-100'
+                : 'border-transparent text-zinc-500 hover:text-zinc-300'),
+          }, 'Full internet'),
+          h('button', {
+            type: 'button',
+            'aria-pressed': !openEgress,
+            onClick: () => setOpenEgress(false),
+            className: 'h-9 px-3 text-left text-[12px] border transition-colors ' +
+              (!openEgress
+                ? 'border-amber-900/70 bg-amber-950/20 text-amber-200'
+                : 'border-transparent text-zinc-500 hover:text-zinc-300'),
+          }, 'Restricted'),
+        ),
+        h('span', { className: openEgress ? hintCls : hintWarnCls },
+          openEgress
+            ? 'Open outbound access.'
+            : secretSel.length
+              ? 'Only attached-secret destinations are reachable. Add other routes later from Network.'
+              : 'No outbound traffic until you add a route from Network.'),
+        // The one thing the modes differ on for a credential, in the neutral
+        // hint style the other options use. Short on purpose: this sits under a
+        // control the user is mid-decision on, and the line it replaced spent
+        // two sentences restating "exact routes" from the line above it before
+        // warning that untrusted code can forward what it reads — an accusation
+        // about the user's own code, attached to no action they can take.
+        openEgress && secretSel.length > 0 && h('span', { className: hintCls },
+          'Credentials stay on their routes. Their data doesn’t.'),
+      ),
+
       // Region is intentionally omitted — the template is already bound to a
       // region, and the scheduler places the sandbox there; a second picker just
       // duplicated it. (Volume host-pinning still constrains placement below.)
 
-      // ── 4. Volumes (only when caller has any available) ─────────────────
+      // ── 5. Volumes (only when caller has any available) ─────────────────
       volumes.length > 0 && h('div', { className: 'flex flex-col gap-1' },
         h('div', { className: 'flex items-center justify-between' },
           h('span', { className: labelCls },
@@ -514,7 +561,7 @@ export function SpawnSandboxModal({
         ),
       ),
 
-      // ── 5. Secrets (only when the org has any) ──────────────────────────
+      // ── 6. Secrets (only when the org has any) ──────────────────────────
       // An org credential the sandbox SPENDS but never HOLDS: the host's egress
       // proxy writes it into the request header on the way out. Nothing about it
       // reaches the guest, which is why a row offers a header and not a value.
@@ -567,22 +614,24 @@ export function SpawnSandboxModal({
           }),
         ),
 
-        // The egress an attach implies, at the moment of choice — the sandbox is
-        // locked to the hosts the credentials name. One line, computed from the
-        // list already fetched.
-        secretSel.length > 0 && (openEgress
-          ? h('span', { className: hintWarnCls },
-              'Refused (409): a credential needs default-deny egress.')
-          : h('span', { className: hintCls },
-              'Egress: only ', h('span', { className: 'font-mono text-zinc-400' }, secretHosts.join(', ')), '.')),
-
-        secretSel.length > 0 && h('label', { className: 'flex items-center gap-2 text-[10px] text-zinc-600 cursor-pointer' },
-          h('input', {
-            type: 'checkbox', checked: openEgress,
-            onChange: () => setOpenEgress(v => !v),
-            className: 'accent-zinc-300',
-          }),
-          h('span', null, 'Keep full outbound access'),
+        // Credential routes are system-managed and intentionally shown apart
+        // from network reachability. The exact hosts are the security boundary;
+        // no credential is placed on ordinary traffic to any other destination.
+        secretSel.length > 0 && h('div', {
+          className: 'border border-zinc-800 bg-black/20 px-3 py-2.5 mt-1',
+        },
+          h('div', { className: 'text-[10px] uppercase tracking-wider text-zinc-500 mb-1.5' },
+            'Managed credential routes'),
+          h('div', { className: 'flex flex-wrap gap-1.5' },
+            secretHosts.map(host => h('span', {
+              key: host,
+              className: 'border border-zinc-800 bg-zinc-950 px-2 py-0.5 text-[11px] font-mono text-zinc-300',
+            }, host)),
+          ),
+          h('div', { className: 'text-[10px] text-zinc-600 mt-2 leading-relaxed' },
+            openEgress
+              ? 'Only these HTTPS requests receive a credential. Other destinations remain reachable without one.'
+              : 'Only these destinations are reachable, and only their HTTPS requests receive a credential.'),
         ),
       ),
 

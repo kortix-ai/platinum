@@ -55,7 +55,7 @@ import { keyringConfigured } from '../orgSecrets/crypto';
 import { mint } from '../orgSecrets/placeholder';
 import { LEASEABLE_SANDBOX_STATES, hostSupportsSecrets } from '../orgSecrets/lease';
 import {
-  boundSecretHosts, derivedForSandbox, lockSandboxPolicy, policyGapsForBinding,
+  ALL_TRAFFIC, boundSecretHosts, derivedForSandbox, lockSandboxPolicy,
   secretTrustEnvConflicts, storedPolicy, unplacedBindings, withDerivedRules,
   PolicyCapError, policyCapCode,
   type DerivedForSandbox, type NetworkPolicy,
@@ -64,8 +64,7 @@ import {
   MAX_BINDINGS_PER_SANDBOX, SecretInputError, armWhenRunning, bumpSecretsEpoch,
   canManageSecrets, confirmRestoredPolicy, denyUnlessManager, handle, hasSecretsUse,
   isSecretId, jsonBody, parseAlias, policyTarget, pushEffectivePolicy,
-  POLICY_APPLY_WAIT_MS, readAlias, releaseSecretBootstrapPolicyWithoutLiveTap,
-  releaseSecretBootstrapPolicyAfterStop, UNKNOWN_POLICY_STATE_MESSAGE,
+  POLICY_APPLY_WAIT_MS, readAlias, UNKNOWN_POLICY_STATE_MESSAGE,
 } from './secrets';
 import { orgScope } from './_helpers';
 import { audit } from '../audit';
@@ -333,7 +332,10 @@ export function describeSandboxSecrets(args: {
   bindings: Array<{ id: string; secretId: string; envName: string; headerName: string | null; placeholder: string }>;
   secrets: Map<string, { name: string; allow: string[]; headers: string[]; currentGen: number; onEcho: string }>;
 }): Record<string, unknown> {
-  const gaps = policyGapsForBinding(args.policy);
+  // Secret transforms are valid on both default-open and restricted bases.
+  // Network reachability is represented by the composed overlay, not as a
+  // binding-level blocked state.
+  const gaps: string[] = [];
   const unplacedIds = new Set(unplacedBindings(args.derived).map((u) => u.bindingId));
   const items = args.bindings.map((b) => {
     const s = args.secrets.get(b.secretId);
@@ -375,12 +377,16 @@ export function describeSandboxSecrets(args: {
     // synthesized bootstrap policy, and reporting that ordinary open sandbox
     // as "policy_blocked" would contradict the armed empty-set state.
     ...(items.length > 0 && gaps.length ? { policy_blocked: gaps } : {}),
-    // What the bindings ADD to this sandbox's egress. Named `implied` because
-    // none of it is stored: it is recomputed from the rows on every push, and a
-    // caller who wants to know why api.stripe.com is reachable should be able to
-    // see that it is reachable BECAUSE of a binding.
+    // Separate credential destinations from reachability exceptions. In open
+    // mode the binding adds only transforms; claiming it also added a domain
+    // allow would misdescribe the user's unchanged network posture.
     implied_egress: {
-      domains: boundSecretHosts(args.derived),
+      network_mode: args.policy?.deny.includes(ALL_TRAFFIC) ? 'restricted' : 'open',
+      credential_hosts: boundSecretHosts(args.derived),
+      network_exceptions: args.policy?.deny.includes(ALL_TRAFFIC) ? boundSecretHosts(args.derived) : [],
+      // Compatibility spelling: `domains` now means actual reachability
+      // exceptions, not every destination carrying a transform.
+      domains: args.policy?.deny.includes(ALL_TRAFFIC) ? boundSecretHosts(args.derived) : [],
       rules: Object.fromEntries(args.derived.rules.map((r) => [r.host, Object.keys(r.headers).sort()])),
       proxy: args.derived.rules.length > 0,
     },
@@ -573,11 +579,7 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const { id, row } = await loadTarget(tx, c, true);
       if (!row || row.deletedAt || row.state === 'deleted') return { kind: 'no_sandbox' as const };
 
-      // Can this sandbox's policy carry a credential at all? Only the default
-      // verdict is asked about — the hostnames are derived (see network.ts).
       const pol = storedPolicy(row as { metadata?: unknown });
-      const gaps = policyGapsForBinding(pol);
-      if (specs.length > 0 && gaps.length) return { kind: 'policy' as const, missing: gaps };
 
       // Can the HOST carry one? A binding derives a transform rule that this
       // sandbox's host will apply; a host with no substitution layer applies it
@@ -674,13 +676,6 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
 
     if (out.kind === 'no_sandbox') return noSandbox(c);
-    if (out.kind === 'policy') {
-      return c.json({
-        error: `this sandbox's egress policy cannot carry a credential: ${out.missing.join('; ')}`,
-        code: 'policy_cannot_carry_secret',
-        required: out.missing,
-      }, 409);
-    }
     if (out.kind === 'host_unsupported') {
       // 409, not 503: unlike create, there is no other host to try — this
       // sandbox already lives on that one. Roll the host agent, then re-bind.
@@ -804,11 +799,6 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // before these rows existed, so its frozen payload cannot carry them.
       armWhenRunning(id);
     }
-    if (['stopped', 'archived', 'failed-start'].includes(out.row.state)) {
-      await releaseSecretBootstrapPolicyWithoutLiveTap(id).catch(() => false);
-    } else if (out.row.state === 'stopping') {
-      releaseSecretBootstrapPolicyAfterStop(id);
-    }
 
     await audit(c, 'sandbox.secrets.replace', {
       resourceType: 'sandbox', resourceId: id, sync: true,
@@ -859,18 +849,13 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // is done.
     let warning: string | undefined;
     const t = await policyTarget(db, out.id);
-    if (t && !t.deleted && t.state === 'running' && t.hostId && t.pol) {
+    if (t && !t.deleted && t.state === 'running' && t.hostId) {
       const ok = await pushEffectivePolicy(out.id, POLICY_APPLY_WAIT_MS).catch(() => false);
       if (!ok) {
         warning = 'the credential is revoked, but the host did not accept the updated egress policy — '
           + 'requests from this sandbox to that hostname will fail closed until the policy is re-applied '
           + '(POST /v1/sandboxes/:id/network, or the next start)';
       }
-    }
-    if (['stopped', 'archived', 'failed-start'].includes(out.row.state)) {
-      await releaseSecretBootstrapPolicyWithoutLiveTap(out.id).catch(() => false);
-    } else if (out.row.state === 'stopping') {
-      releaseSecretBootstrapPolicyAfterStop(out.id);
     }
 
     await audit(c, 'sandbox.secrets.detach', {

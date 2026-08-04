@@ -107,7 +107,7 @@ export interface SandboxSpec {
   /** Fine-grained egress: allow/deny lists and per-host request transforms. */
   network?:           NetworkConfig;
   /** Org secrets this sandbox may spend, attached before it boots. Max 16.
-   *  A bare string is a secret id or name (`secrets: ['stripe-live']`).
+   *  A bare string is a secret id or name (`secrets: ['search-api']`).
    *
    *  The egress the credential needs is DERIVED: each secret's allowed
    *  hostnames and the header it lands in are added to this sandbox's policy
@@ -692,6 +692,8 @@ export interface SandboxMetrics {
   ts: string;
   state: string;
   cpu_count: number;
+  /** The sandbox's configured (guest) RAM. This is the SPEC value — it is the
+   *  denominator for what you asked for, NOT for `mem_used_mb`. */
   mem_total_mb: number;
   disk_total_gb: number;
   gpus?: number;
@@ -701,7 +703,18 @@ export interface SandboxMetrics {
   age_seconds: number;
   /** null until the first heartbeat sample lands (~30 s after start) or when stale. */
   cpu_pct: number | null;
+  /** Host cgroup `memory.current` for the VM's scope, in MiB — the memory the
+   *  hypervisor process is charged for, which INCLUDES host page cache from the
+   *  guest's disk I/O. It is therefore routinely larger than what the guest
+   *  reports for itself, and can exceed `mem_total_mb`.
+   *
+   *  Divide by `mem_limit_mb`, not by `mem_total_mb`: those two are the same
+   *  accounting domain and the kernel guarantees the ratio stays ≤ 100%. */
   mem_used_mb: number | null;
+  /** Host cgroup `memory.max` for the same scope, in MiB — the ceiling the
+   *  kernel throttles and OOM-kills against. null when the sandbox's host agent
+   *  predates this field. */
+  mem_limit_mb: number | null;
   disk_used_mb: number | null;
 }
 
@@ -1021,8 +1034,8 @@ export class Platinum {
    * refused, not passed through unarmed.
    *
    *     const s = await client.secrets.create({
-   *       name: 'stripe-live', value: 'Bearer ' + process.env.STRIPE_KEY!,
-   *       allow: ['api.stripe.com'], headers: ['authorization'],
+   *       name: 'search-api', value: 'Bearer ' + process.env.SEARCH_API_KEY!,
+   *       allow: ['api.example.com'], headers: ['authorization'],
    *     });
    *     // attach at create — the egress it needs is derived and applied
    *     // before the VM boots:
@@ -1098,7 +1111,7 @@ export class Platinum {
      *  you can re-send — a deploy, a redeploy — prefer `sbx.secrets.set()`,
      *  which diffs against what is attached and leaves unchanged entries alone.
      *
-     *      await client.secrets.bind({ sandbox_id: sbx.id, secret: 'stripe-live', alias: 'stripe' });
+     *      await client.secrets.bind({ sandbox_id: sbx.id, secret: 'search-api', alias: 'search-api' });
      */
     bind: async (spec: {
       sandbox_id: string;
@@ -1112,7 +1125,7 @@ export class Platinum {
       const alias = spec.alias ?? spec.env_name;
       if (alias === undefined || alias === '') {
         throw new PlatinumError(0, undefined,
-          'secrets.bind: give an alias — the key this binding is addressed by (e.g. { alias: "stripe" })',
+          'secrets.bind: give an alias — the key this binding is addressed by (e.g. { alias: "search-api" })',
           'alias_required');
       }
       // Two spellings that DISAGREE is a mistake with two intentions in it, and
@@ -1233,10 +1246,18 @@ export class Sandbox {
   async pause():    Promise<void> { await this.client.request('POST', `/v1/sandboxes/${this.id}/pause`, {}); }
   async resume():   Promise<void> { await this.client.request('POST', `/v1/sandboxes/${this.id}/resume`, {}); }
   async fork():     Promise<ForkResult> { return this.client.request('POST', `/v1/sandboxes/${this.id}/fork`, {}); }
-  /** Take a disk+memory snapshot. Optional scrub flags wipe secrets before
-   *  the memory image is taken (useful when the snapshot will be shared).
-   *  Note: snapshots capture DISK state — tmpfs paths like /tmp do not
-   *  survive into clones/restores. */
+  /** Take a DISK snapshot. Optional scrub flags wipe secrets before the disk
+   *  image is taken (useful when the snapshot will be shared).
+   *
+   *  Snapshots capture disk state only. RAM and running processes are NOT
+   *  captured, so `clone()`/`restore()` cold-boot the snapshot disk and tmpfs
+   *  paths like /tmp come back empty. Memory state is preserved only across
+   *  `stop()`/`start()` (and their `pause()`/`resume()` aliases).
+   *
+   *  Even on that memory-preserving path, a nested hypervisor running inside
+   *  the sandbox (qemu/KVM, an Android emulator) must be cold-restarted after
+   *  a resume: its guest CPU state is not part of what gets restored, and
+   *  process-bound transports such as ADB will not recover on their own. */
   async snapshot(opts?: { scrub_env?: string[]; clear_tmp?: boolean; clear_ssh_keys?: boolean }): Promise<SnapshotResult> {
     return this.client.request('POST', `/v1/sandboxes/${this.id}/snapshot`, opts ?? {});
   }
@@ -1435,7 +1456,7 @@ export class Sandbox {
      *  being re-minted — which would disarm and re-arm every credential on the
      *  box on every deploy. `set([])` detaches everything.
      *
-     *      await sbx.secrets.set(['stripe-live', { secret: 'openai', header: 'authorization' }]);
+     *      await sbx.secrets.set(['search-api', { secret: 'openai', header: 'authorization' }]);
      *
      *  Needs `secrets:use`; a `sandbox:<id>` key cannot do this, which is what
      *  stops a box arming itself. */

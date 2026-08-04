@@ -21,6 +21,7 @@ import { bauthMember, bauthOAuthClient, bauthSession } from './auth/schema';
 import { eq, and, isNull, asc, sql, gt } from 'drizzle-orm';
 import { oauthProviderResourceClient } from '@better-auth/oauth-provider/resource-client';
 import { sha256Hex } from './crypto';
+import { cached, evict, evictPrefix, authCacheKey } from './authCache';
 import { ulid } from 'ulid';
 import { timingSafeEqual } from 'node:crypto';
 import { withAuthSlot, type AuthLane } from './authSemaphore';
@@ -254,7 +255,16 @@ async function authenticateInner(token: string): Promise<AuthCtx | null> {
   const u3 = u2 > 0 ? token.indexOf('_', u2 + 1) : -1;
   const prefix = u3 > 0 ? token.substring(0, u3) : '';
   if (prefix.startsWith('pt_live_')) {
-    const [key] = await db.select().from(apiKeys).where(and(eq(apiKeys.prefix, prefix), isNull(apiKeys.revokedAt))).limit(1);
+    // Cached on the PREFIX (the public half of the token). The row — hash
+    // included — is what is cached, never a verdict: the sha256 + ctEq below
+    // still runs on every request, so a hit is a full credential check. See
+    // authCache.ts note 1. Revocation evicts this key directly, so the TTL only
+    // ever covers a change made by a DIFFERENT process.
+    const key = await cached(authCacheKey.apiKey(prefix), async () => {
+      const [row] = await db.select().from(apiKeys)
+        .where(and(eq(apiKeys.prefix, prefix), isNull(apiKeys.revokedAt))).limit(1);
+      return row ?? null;
+    });
     if (!key) return null;
     const hash = await sha256Hex(token);
     if (!ctEq(hash, key.hash)) return null;
@@ -266,10 +276,13 @@ async function authenticateInner(token: string): Promise<AuthCtx | null> {
     // usable indefinitely; the optional orgRole below then failed open.
     let orgRole: AuthCtx['orgRole'];
     if (key.userId) {
-      const [m] = await db.select().from(bauthMember).where(and(
-        eq(bauthMember.organizationId, key.orgId),
-        eq(bauthMember.userId, key.userId),
-      )).limit(1);
+      const m = await cached(authCacheKey.member(key.orgId, key.userId), async () => {
+        const [row] = await db.select().from(bauthMember).where(and(
+          eq(bauthMember.organizationId, key.orgId!),
+          eq(bauthMember.userId, key.userId!),
+        )).limit(1);
+        return row ?? null;
+      });
       if (!m) return null;
       orgRole = m.role as AuthCtx['orgRole'];
     }

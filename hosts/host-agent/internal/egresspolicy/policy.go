@@ -9,8 +9,8 @@
 //
 // ── Ordering is the semantics ───────────────────────────────────────────────
 // The control plane's model (apps/api/src/api/network.ts) has an allow list and
-// a deny list live at once, with "allow always wins". nft is first-match-wins,
-// so that is expressed purely by emission order:
+// a deny list live at once, with explicit address allows winning. nft is
+// first-match-wins, so that is expressed purely by emission order:
 //
 //  1. drop  → the sandbox /16          (cross-tenant, never overridable)
 //  2. accept→ DNS resolvers, port 53   (only when domain filtering is on)
@@ -298,11 +298,72 @@ func (p *Policy) defaultDeny() bool {
 }
 
 // DefaultDeny reports whether the policy denies everything not explicitly
-// allowed. Exported for the secret-substitution arming check: a credential may
-// only be armed on a sandbox whose egress is closed by default, because
-// otherwise every port other than :80/:443 leaves the box without passing
-// through the proxy that does the scrubbing.
+// allowed. This is a network-posture property, independent of whether exact
+// HTTPS destinations carry host-injected credentials.
 func (p *Policy) DefaultDeny() bool { return p.defaultDeny() }
+
+// HostReachable reports whether the policy can admit an HTTPS request named
+// for host, independent of the address it resolves to at request time.
+//
+// A matching domain is an explicit name grant and therefore punches through
+// the catch-all default deny. Without one, a default-allow policy admits the
+// host normally. The only impossible shape is a default-deny policy with no
+// matching domain and no explicit allow-all CIDR. Address-specific denies are
+// intentionally not guessed about here: the dial path resolves the name and
+// applies AllowsDomainAddress to the real address immediately before connect.
+func (p *Policy) HostReachable(host string) bool {
+	if p == nil {
+		return false
+	}
+	if p.MatchDomain(host) {
+		return true
+	}
+	for _, a := range p.Allow {
+		if a.Bits() == 0 {
+			return true
+		}
+	}
+	return !p.defaultDeny()
+}
+
+// HasExplicitDeny reports whether this policy has an address deny narrower
+// than the catch-all default-deny marker. A proxied domain must be resolved and
+// checked against these prefixes before the host dials it; checking only the
+// guest-chosen original destination lets a forged SNI use an allowed decoy
+// address to escort the proxy toward an explicitly denied resolved address.
+func (p *Policy) HasExplicitDeny() bool {
+	if p == nil {
+		return false
+	}
+	for _, d := range p.Deny {
+		if d.Bits() != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// AllowsDomainAddress applies the address half of a domain-authorized dial.
+// Explicit address allows retain their documented precedence; an explicit deny
+// then wins over the domain grant; the catch-all default deny is ignored
+// because admitting named domains through it is the purpose of the grant.
+func (p *Policy) AllowsDomainAddress(addr netip.Addr) bool {
+	if p == nil {
+		return false
+	}
+	addr = canonical(addr)
+	for _, a := range p.Allow {
+		if a.Contains(addr) {
+			return true
+		}
+	}
+	for _, d := range p.Deny {
+		if d.Bits() != 0 && d.Contains(addr) {
+			return false
+		}
+	}
+	return true
+}
 
 // ValidateHeaderName reports whether name may be written by a transform. It is
 // the name half of the check Parse already runs over every rule; exported so
@@ -388,15 +449,26 @@ func MatchOne(pattern, host string) bool {
 	return host == pattern
 }
 
-// RuleFor returns the headers to inject for host, or nil.
-func (p *Policy) RuleFor(host string) map[string]string {
+// ExactRuleFor returns the headers on a rule declared for exactly host, or nil.
+// Secret arming uses this stricter lookup so a wildcard transform can never be
+// mistaken for an exact credential-destination grant.
+func (p *Policy) ExactRuleFor(host string) map[string]string {
 	h := NormalizeHost(host)
-	// Exact rules win over wildcard rules regardless of declaration order.
 	for _, r := range p.Rules {
 		if !strings.HasPrefix(r.Host, "*.") && r.Host == h {
 			return r.Headers
 		}
 	}
+	return nil
+}
+
+// RuleFor returns the headers to inject for host, or nil. Exact rules win over
+// wildcard rules regardless of declaration order.
+func (p *Policy) RuleFor(host string) map[string]string {
+	if exact := p.ExactRuleFor(host); len(exact) > 0 {
+		return exact
+	}
+	h := NormalizeHost(host)
 	for _, r := range p.Rules {
 		if strings.HasPrefix(r.Host, "*.") && MatchOne(r.Host, h) {
 			return r.Headers
@@ -425,8 +497,10 @@ const (
 // may be empty. dst is the original destination address recovered from the
 // redirected socket.
 //
-// Precedence follows the control plane's contract exactly: allow beats deny,
-// and an unmatched destination is allowed (absent policy, egress is open).
+// Precedence follows the control plane's contract exactly: an explicit address
+// allow wins; an explicit address deny wins over a domain grant; a domain grant
+// punches through only the catch-all default deny; and an otherwise unmatched
+// destination is allowed (absent policy, egress is open).
 //
 // The domain branch returns VerdictAllowByDomain rather than a plain allow on
 // purpose. A guest controls BOTH the address it dials and the name it claims,
@@ -435,14 +509,19 @@ const (
 // through a domain allow-list. The proxy closes that by resolving the name
 // itself and dialing the result, so claiming google.com gets you google.com.
 func (p *Policy) Decide(host string, dst netip.Addr) Verdict {
-	if host != "" && p.MatchDomain(host) {
-		return VerdictAllowByDomain
-	}
 	dst = canonical(dst)
 	for _, a := range p.Allow {
 		if a.Contains(dst) {
 			return VerdictAllowByCIDR
 		}
+	}
+	for _, d := range p.Deny {
+		if d.Bits() != 0 && d.Contains(dst) {
+			return VerdictDeny
+		}
+	}
+	if host != "" && p.MatchDomain(host) {
+		return VerdictAllowByDomain
 	}
 	for _, d := range p.Deny {
 		if d.Contains(dst) {

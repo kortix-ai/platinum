@@ -105,17 +105,51 @@ async function lookupAppRoute(slug: string): Promise<RouteRow | null> {
   const key = 'app:' + slug;
   const c = routeCache.get(key);
   if (c && c.until > now) return c.row;
+  // LIMIT 2, not 1, so an ambiguous slug is DETECTABLE rather than silently
+  // resolved. `apps` is unique on (org_id, slug) — per-org, not global (see
+  // apps/schema.ts `apps_org_slug_uniq`) — but this hostname carries no org, so
+  // two orgs can both own `myapp` and `myapp.apps.<domain>` has to pick one.
+  //
+  // It was not picking at random, which would at least have been noisy: with
+  // LIMIT 1 the planner served the row straight out of that index, and the index
+  // is ordered by (org_id, slug), so the LOWEST org_id won every time. Org ids
+  // are time-ordered ULIDs, so the OLDER org deterministically and permanently
+  // captured a newer org's slug (measured 20/20). Slugs are caller-chosen and
+  // the create path only rejects duplicates within an org, so this is squattable
+  // rather than accidental. App routes are forced public:true below, so the
+  // hijacker's VM would serve the victim's hostname with no token at all, and
+  // receive the victim's visitors' cookies.
+  //
+  // Refusing to route an ambiguous slug is the fail-closed answer and needs no
+  // migration: the victim gets a clean 404 instead of a silent MITM, and the
+  // create path (api/apps.ts) now rejects cross-org duplicates so no new
+  // collision can form. Making `slug` globally unique is the real fix, but that
+  // is an index change that has to be reconciled against any rows already
+  // colliding, so it belongs in its own expand-only migration.
   const rows = await sql`
     SELECT s.id AS sbx_id, h.public_ip AS public_ip, s.state AS state,
            s.internal_ip AS internal_ip, s.org_id AS org_id,
            s.exposed_ports AS exposed_ports, s.metadata AS metadata,
-           s.deleted_at AS deleted_at, a.port AS app_port
+           s.deleted_at AS deleted_at, a.port AS app_port, a.org_id AS app_org_id
       FROM apps a
-      JOIN sandboxes s ON s.id = a.current_sandbox_id
+      JOIN sandboxes s ON s.id = a.current_sandbox_id AND s.deleted_at IS NULL
       LEFT JOIN hosts h ON h.id = s.host_id
      WHERE a.slug = lower(${slug}) AND a.deleted_at IS NULL
-     LIMIT 1
+     LIMIT 2
   `;
+  // `s.deleted_at IS NULL` is part of the JOIN, not an afterthought: only a
+  // claimant that can actually SERVE counts as a claimant. Without it, an org
+  // whose sandbox was deleted still holds a row here — its app row outlives the
+  // VM, and org soft-delete writes org_tombstones without touching `apps` — so
+  // a corpse would make a live app on the same slug refuse to route, taking
+  // down the one tenant who did nothing wrong. Refusing on a genuine two-live-
+  // claimant tie is the security property; refusing because of a dead row is
+  // just an outage.
+  if (rows.length > 1 && (rows[0] as any).app_org_id !== (rows[1] as any).app_org_id) {
+    console.error(`[app-route] REFUSING ambiguous slug ${JSON.stringify(slug)} — claimed by multiple orgs; routing nowhere until it is resolved`);
+    routeCache.set(key, { row: null, until: now + ROUTE_CACHE_TTL_MS });
+    return null;
+  }
   const r = rows[0] as any;
   const row: RouteRow | null = r ? {
     sbxId: r.sbx_id,
@@ -327,7 +361,14 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   // pair to skip its own DB lookup. `sec-websocket-key`/`-version` are added
   // by Bun's WebSocket client itself.
   const fwd: Record<string, string> = {};
-  for (const h of ['cookie', 'sec-websocket-protocol', 'origin', 'user-agent']) {
+  // x-pt-token / x-pt-preview-token are preview credentials the edge's HMAC gate
+  // accepts (apps/edge/src/previewToken.ts) for callers that cannot put the
+  // token in the URL. They were missing from this allowlist, so a header-borne
+  // token authenticated over HTTP but was silently dropped on the WS path and
+  // the upgrade 404'd at the edge as `token-required`. Fail-closed, so it was a
+  // correctness gap rather than a hole — but it made `?t=` the only carrier that
+  // worked for WebSockets, which is precisely the case a browser cannot satisfy.
+  for (const h of ['cookie', 'sec-websocket-protocol', 'origin', 'user-agent', 'x-pt-token', 'x-pt-preview-token']) {
     const v = req.headers.get(h); if (v) fwd[h] = v;
   }
   // App routes need an edge-parseable Host (see edgeHostForApp / the HTTP path);

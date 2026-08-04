@@ -14,7 +14,7 @@ import {
   storedPolicy, egressPayload, inheritedNetworkMetadata, toHostPayload,
   deriveRules, withDerivedRules, freeHeaderFor, unplacedBindings, PolicyCapError,
   MAX_HEADERS_PER_HOST, MAX_RULE_HOSTS, MAX_DOMAINS, policyCapCode,
-  REDACTED_SECRET_HEADER, boundSecretHosts, policyGapsForBinding, effectivePolicyForApply,
+  REDACTED_SECRET_HEADER, boundSecretHosts, effectivePolicyForApply,
   isSecretBootstrapPolicy, SECRET_BOOTSTRAP_NETWORK_SOURCE, unrestrictedNetworkPolicy,
   secretTrustEnvConflicts,
 } from './network';
@@ -436,8 +436,20 @@ describe('read-back view', () => {
       const v = toPublicView(TENANT);
       expect(v.owned.allow_out).toEqual(['api.openai.com']);
       expect(v.managed).toEqual({
-        allow_out: [], rules: {}, reason: v.managed.reason, bindings: 0,
+        allow_out: [], destinations: [], rules: {}, reason: v.managed.reason, bindings: 0,
       });
+    });
+
+    test('an absent/default-open owned base still exposes its managed transform destinations', () => {
+      const eff = withDerivedRules(null, [
+        { host: 'api.stripe.com', headers: { authorization: PH } },
+      ])!;
+      const v = toPublicView(eff, undefined, null);
+      expect(v.allow_internet_access).toBe(true);
+      expect(v.owned).toMatchObject({ allow_internet_access: true, allow_out: [], deny_out: [] });
+      expect(v.managed.allow_out).toEqual([]);
+      expect(v.managed.destinations).toEqual(['api.stripe.com']);
+      expect(v.managed.bindings).toBe(1);
     });
 
     test('an old row still carrying a literal <org-secret> is stripped from `owned`, not echoed', () => {
@@ -480,19 +492,15 @@ describe('effectivePolicyForApply', () => {
     expect((r as any).wire.rules).toEqual([{ host: 'api.stripe.com', headers: { authorization: 'pt_secret_A' } }]);
   });
 
-  test('dropping the default-deny is REFUSED while a binding is attached', async () => {
+  test('dropping the default-deny keeps the binding as a rule-only overlay', async () => {
     // Exactly what POST /:id/network {"allow_internet_access": true} produces.
     const open = ok({ allowInternetAccess: true });
     const r = await effectivePolicyForApply(fakeDb(BINDING, SECRET), 'sbx_1', open);
-    expect(r.ok).toBe(false);
-    const bad = r as Exclude<typeof r, { ok: true }>;
-    expect(bad.bindings).toBe(1);
-    // The hostname is still REPORTED (it is what the caller needs to know is at
-    // stake) but it is no longer one of the things they have to fix: the merge
-    // would have supplied it. The only remaining gap is the default verdict.
-    expect(bad.hosts).toEqual(['api.stripe.com']);
-    expect(bad.missing.join(' ')).toContain(ALL_TRAFFIC);
-    expect(bad.missing.length).toBe(1);
+    expect(r.ok).toBe(true);
+    const wire = (r as any).wire;
+    expect(wire.deny).toEqual([]);
+    expect(wire.domains).toEqual([]);
+    expect(wire.rules).toEqual([{ host: 'api.stripe.com', headers: { authorization: 'pt_secret_A' } }]);
   });
 
   test('keeping the deny but dropping the hostname is now ACCEPTED and merged', async () => {
@@ -521,21 +529,6 @@ describe('effectivePolicyForApply', () => {
     })).toEqual(['api.stripe.com', 'files.stripe.com']);
   });
 
-  test('policyGapsForBinding names the missing piece, and nothing when there is none', () => {
-    expect(policyGapsForBinding(CARRYING)).toEqual([]);
-    expect(policyGapsForBinding(null)[0]).toContain('/network');
-  });
-
-  // ── the domains gap is GONE: the CP derives it ────────────────────────────
-  // It used to be the second half of policyGapsForBinding, and it meant a bind
-  // was refused until the caller had separately typed the hostname the control
-  // plane already knew. Now the merge adds it, so the only refusable state left
-  // is the default verdict.
-  test('a default-deny policy that does NOT name the host is no longer a gap', () => {
-    const elsewhere = ok({ network: { allowOut: ['api.openai.com'], denyOut: [ALL_TRAFFIC] } });
-    expect(policyGapsForBinding(elsewhere)).toEqual([]);
-  });
-
   test('a policy naming a different host now MERGES the bound host in instead of being refused', async () => {
     const elsewhere = ok({ network: { allowOut: ['api.openai.com'], denyOut: [ALL_TRAFFIC] } });
     const r = await effectivePolicyForApply(fakeDb(BINDING, SECRET), 'sbx_1', elsewhere);
@@ -547,11 +540,11 @@ describe('effectivePolicyForApply', () => {
     expect(elsewhere.domains).toEqual(['api.openai.com']);
   });
 
-  test('dropping the default-deny is still REFUSED (the CP never cuts egress on its own)', async () => {
+  test('dropping the default-deny preserves open egress and keeps the transform', async () => {
     const open = ok({ allowInternetAccess: true });
     const r = await effectivePolicyForApply(fakeDb(BINDING, SECRET), 'sbx_1', open);
-    expect(r.ok).toBe(false);
-    expect((r as any).missing.join(' ')).toContain(ALL_TRAFFIC);
+    expect(r.ok).toBe(true);
+    expect((r as any).wire).toMatchObject({ deny: [], domains: [], proxy: true });
   });
 });
 
@@ -610,15 +603,22 @@ describe('derived domains', () => {
     expect(withDerivedRules(nearly, [RULE], ['api.stripe.com'])!.domains.length).toBe(MAX_DOMAINS);
   });
 
-  test('a merge that would add domains under default-ALLOW throws (the host would refuse to arm)', () => {
+  test('default-ALLOW uses a rule-only overlay and does not invent a domain allow-list', () => {
     const open = ok({ allowInternetAccess: true });
-    let err: any = null;
-    try { withDerivedRules(open, [RULE], ['api.stripe.com']); } catch (e) { err = e; }
-    expect(err).toBeInstanceOf(PolicyCapError);
-    expect(err.cap).toBe('default_allow');
-    // Caught by every existing PolicyCapError handler rather than 500ing out of
-    // a read — that is why it is not its own class.
-    expect(policyCapCode(err.cap)).toBe('policy_cannot_carry_secret');
+    const p = withDerivedRules(open, [RULE], ['api.stripe.com'])!;
+    expect(p.domains).toEqual([]);
+    expect(p.allowDns).toEqual([]);
+    expect(p.rules).toEqual([RULE]);
+    expect(p.proxy).toBe(true);
+  });
+
+  test('a rule-only overlay preserves explicit deny CIDRs byte-for-byte', () => {
+    const openWithDeny = ok({ network: { denyOut: ['203.0.113.0/24'] } });
+    const p = withDerivedRules(openWithDeny, [RULE], ['api.stripe.com'])!;
+    expect(p.deny).toEqual(['203.0.113.0/24']);
+    expect(p.domains).toEqual([]);
+    expect(p.rules).toEqual([RULE]);
+    expect(openWithDeny.deny).toEqual(['203.0.113.0/24']);
   });
 
   test('no bindings and no hosts ⇒ identity, so the replay stays byte-identical', () => {
@@ -687,13 +687,21 @@ describe('egressPayload', () => {
       .toEqual([ALL_TRAFFIC]);
   });
 
-  test('never asks about bindings for a sandbox with no policy', async () => {
-    // The short-circuit is what keeps the replay's cost unchanged for the
-    // overwhelming majority of sandboxes, which have no credential bound.
+  test('checks bindings even without a stored policy so fresh-TAP replay cannot lose an open-base transform', async () => {
     let asked = 0;
     const counting = { select: () => { asked++; return fakeDb().select(); } };
     await egressPayload('sbx_1', { metadata: {} }, counting);
-    expect(asked).toBe(0);
+    expect(asked).toBe(1);
+  });
+
+  test('replays a rule-only transform on a fresh TAP with no stored tenant policy', async () => {
+    const db = fakeDb(
+      [{ id: 'sb_1', secretId: 'sec_1', placeholder: 'pt_secret_A' }],
+      [{ id: 'sec_1', allow: ['api.stripe.com'], headers: ['authorization'] }],
+    );
+    const eg = await egressPayload('sbx_1', { metadata: {} }, db) as any;
+    expect(eg.egress).toMatchObject({ deny: [], domains: [], allowDns: [], proxy: true });
+    expect(eg.egress.rules).toEqual([{ host: 'api.stripe.com', headers: { authorization: 'pt_secret_A' } }]);
   });
 
   test('merges the binding-derived transform rules in', async () => {
@@ -862,8 +870,10 @@ describe('withDerivedRules', () => {
     expect(p.rules[0].headers).toEqual({ authorization: 'pt_secret_A', 'x-t': 'keep' });
   });
 
-  test('no stored policy stays null even with bindings (fail closed, never invent a chain)', () => {
-    expect(withDerivedRules(null, [RULE])).toBeNull();
+  test('no stored policy composes an internal unrestricted rule-only wire policy', () => {
+    const p = withDerivedRules(null, [RULE])!;
+    expect(p).toMatchObject({ allow: [], deny: [], domains: [], allowDns: [], proxy: true });
+    expect(p.rules).toEqual([RULE]);
   });
 
   test('over the per-host header ceiling it THROWS, naming the cap and the host', () => {
@@ -930,15 +940,14 @@ describe('clone/fork policy inheritance', () => {
     expect(inheritedNetworkMetadata(null)).toEqual({});
   });
 
-  test('a child inherits the lockdown but not the parent-only secret bootstrap ownership marker', () => {
+  test('a child does not inherit the legacy CP-authored secret bootstrap lockdown', () => {
     const parent = { metadata: { network: {
       v: 2, allow: [], deny: [ALL_TRAFFIC], domains: [], allowDns: [], rules: [], proxy: false,
       source: SECRET_BOOTSTRAP_NETWORK_SOURCE,
     } } };
     expect(isSecretBootstrapPolicy(parent)).toBe(true);
     const child = inheritedNetworkMetadata(parent) as any;
-    expect(child.network.deny).toEqual([ALL_TRAFFIC]);
-    expect(child.network.source).toBeUndefined();
+    expect(child).toEqual({});
     expect(isSecretBootstrapPolicy({ metadata: child })).toBe(false);
   });
 });

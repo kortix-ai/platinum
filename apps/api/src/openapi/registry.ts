@@ -222,7 +222,7 @@ export const COMPONENTS: Record<string, JSON> = {
       gen: { type: ['integer', 'null'] },
       state: {
         type: 'string', enum: ['armed', 'arming', 'unavailable'],
-        description: 'armed = the host has it and the box is up (spend it). arming = consistent but the datapath has not caught up (still booting, or the ~15s lease cycle has not run) — retry, do not reconfigure. unavailable = waiting will not help (secret deleted, header taken, or the egress policy cannot carry a credential at all).',
+        description: 'armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.',
       },
     },
     required: ['binding_id', 'secret_id', 'alias', 'env_name', 'hosts', 'state'],
@@ -240,13 +240,16 @@ export const COMPONENTS: Record<string, JSON> = {
       },
       policy_blocked: {
         type: 'array', items: { type: 'string' },
-        description: "Present only when this sandbox's egress policy cannot carry a credential at all; each entry names a rule it is missing.",
+        description: 'Compatibility field. Secret routing supports open, restricted, and custom network policies, so v2 normally returns an empty list.',
       },
       implied_egress: {
         type: 'object',
-        description: 'What the bindings ADD to this sandbox’s egress. Nothing here is stored: it is recomputed from the bindings on every push.',
+        description: 'The host-managed credential overlay. Nothing here is stored in the user-owned network policy.',
         properties: {
-          domains: { type: 'array', items: { type: 'string' } },
+          network_mode: { type: 'string', enum: ['open', 'restricted'] },
+          credential_hosts: { type: 'array', items: { type: 'string' }, description: 'Exact HTTPS destinations that may receive a credential.' },
+          network_exceptions: { type: 'array', items: { type: 'string' }, description: 'Destinations added to reachability under restricted mode. Empty under open mode.' },
+          domains: { type: 'array', items: { type: 'string' }, description: 'Compatibility alias for network_exceptions.' },
           rules: {
             type: 'object', additionalProperties: { type: 'array', items: { type: 'string' } },
             description: 'host → the header NAMES written on requests to it. Never the values.',

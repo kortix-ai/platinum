@@ -68,7 +68,7 @@ const stubDb = {
     lookups++;
     return sbxRow ? [{
       hasLiveSecrets: bindingRows.length > 0,
-      secretPolicyV: 1,
+      secretPolicyV: 2,
       ...sbxRow,
     }] : [];
   },
@@ -297,16 +297,17 @@ describe('binding-derived transform rules are merged into every fresh-TAP replay
     expect(Object.keys(rule.headers).sort()).toEqual(['authorization', 'x-tenant']);
   });
 
-  test('a sandbox with no stored policy is not given one by a binding', async () => {
-    // A bind is refused on a sandbox with no policy, so this state is
-    // unreachable through the API. If it is reached anyway, the answer is the
-    // same "no egress key at all" — inventing a policy here would apply an nft
-    // chain nobody asked for, and the host refuses to arm a credential it cannot
-    // protect, which is the correct fail-closed direction.
+  test('a sandbox with no stored policy replays an internal open transform overlay', async () => {
+    // The tenant still owns no policy. The fresh-TAP payload nevertheless needs
+    // a rule-only proxy policy or start/resume/migration would silently lose the
+    // binding until an out-of-band re-push happened.
     sbxRow = { metadata: {} };
     BOUND();
     await enqueue('sandbox.start');
-    expect('egress' in enqueued.payload).toBe(false);
+    expect(enqueued.payload.egress).toMatchObject({ deny: [], domains: [], allowDns: [], proxy: true });
+    expect(enqueued.payload.egress.rules).toEqual([
+      { host: 'api.stripe.com', headers: { authorization: 'pt_secret_ABCDEFGHJKMNPQRSTVWXYZ0123' } },
+    ]);
   });
 
   test('no-TAP ops still cost no queries at all, bindings or not', async () => {

@@ -10,6 +10,25 @@ Run one-shot commands and code snippets inside a sandbox. Use `exec` for command
 
 `POST /v1/sandboxes/:id/exec` runs one process. The call returns when the process exits or `timeout_ms` fires. The default timeout is 30 s. The maximum is 300 s.
 
+> **A reverse proxy in front of the API may cut the request sooner than
+> `timeout_ms`.** On the hosted API the edge gives up waiting for response
+> headers after 90 s, so an exec whose command runs longer than that fails with
+> a bare `504` from the edge rather than the API's own
+> `{"code":"exec_timeout"}` — even though the request was accepted. The command
+> itself keeps running in the sandbox; only the result is lost.
+>
+> For anything that may run past ~90 s, don't hold the request open. Detach with
+> `setsid` and poll for completion:
+>
+> ```ts
+> await sbx.sh("setsid sh -c 'long-job > /tmp/job.log 2>&1; echo $? > /tmp/job.rc' &");
+> // then poll /tmp/job.rc with short execs
+> ```
+>
+> Self-hosted deployments can raise `response_header_timeout` in
+> `infra/caddy/Caddyfile` to the full 300 s. Behind a CDN, check its origin
+> timeout too — Cloudflare's is ~100 s and it returns `524`, not `504`.
+
 An argv array runs with `execve`. A string runs with `sh -c`. `sh()` is shorthand for the string form. `check()` throws on a non-zero exit code.
 
 ```ts

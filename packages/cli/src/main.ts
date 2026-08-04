@@ -115,10 +115,10 @@ const EXAMPLES: Record<string, [string, string][]> = {
     ['pt key scopes', 'list available scopes + presets'],
   ],
   'pt secret': [
-    ['printf %s "$KEY" | pt secret create stripe --allow api.stripe.com --header authorization', 'store a credential (value on stdin, never a flag)'],
-    ['pt secret bind stripe --sandbox <id> --env-name STRIPE', 'let one sandbox spend it'],
+    ['printf %s "$KEY" | pt secret create search-api --allow api.example.com --header authorization', 'store a credential (value on stdin, never a flag)'],
+    ['pt secret bind search-api --sandbox <id> --env-name SEARCH_API', 'let one sandbox spend it'],
     ['pt secret rotate <sec_id>', 'new value, same bindings — no sandbox is recreated'],
-    ['pt secret update <sec_id> --allow api.stripe.com,files.stripe.com', 'edit name/description/routing (never the value)'],
+    ['pt secret update <sec_id> --allow api.example.com,files.example.com', 'edit name/description/routing (never the value)'],
   ],
   'pt webhook': [
     ['pt webhook create --url https://example.com/hook', 'add an endpoint (secret shown once)'],

@@ -18,10 +18,19 @@ import { Hono } from 'hono';
 // ── DB stub: the cid-bearing sandbox INSERT collides once, everything else ok ──
 let sbxInsertAttempts = 0;
 let selectQueue: any[][] = [];
+// A drizzle select is THENABLE at every stage, not only after .limit(): the
+// clone path reads the sandbox's secret bindings with a .where()-terminated
+// query, and a stub that only resolves on .limit() hands that `await` the
+// builder object itself — which then fails on `.map is not a function` and
+// surfaces as the very 500 this test exists to catch, from an unrelated cause.
+// Modelling `then` keeps the stub honest about which shape the real client has.
 const selectChain: any = {
   from() { return this; }, where() { return this; },
   orderBy() { return this; }, offset() { return this; },
   limit() { return Promise.resolve(selectQueue.shift() ?? []); },
+  then(onFulfilled: any, onRejected: any) {
+    return Promise.resolve(selectQueue.shift() ?? []).then(onFulfilled, onRejected);
+  },
 };
 mock.module('../db/client', () => ({
   db: {

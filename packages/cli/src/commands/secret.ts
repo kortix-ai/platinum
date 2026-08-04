@@ -118,7 +118,7 @@ function parseLimit(v: unknown): number {
 function assertExactHosts(allow: string[]): string[] {
   if (!allow.length) {
     throw new CliError('--allow must name at least one hostname',
-      'a secret with no destination can never be spent, e.g. --allow api.stripe.com');
+      'a secret with no destination can never be spent, e.g. --allow api.example.com');
   }
   const bad = allow.find((h) => h.includes('*'));
   if (bad) {
@@ -292,7 +292,7 @@ export function readBindAlias(args: Record<string, unknown>): string {
   }
   if (!uniq.length) {
     throw new CliError('--alias is required',
-      'it is the key this binding is addressed by, e.g. --alias stripe — NOT an env var: nothing of that name exists in the guest');
+      'it is the key this binding is addressed by, e.g. --alias search-api — NOT an env var: nothing of that name exists in the guest');
   }
   return uniq[0];
 }
@@ -303,7 +303,7 @@ const bind = defineCommand({
     ...GLOBAL_ARGS,
     secret: { type: 'positional', required: true, description: 'Secret name or id' },
     sandbox: { type: 'string', required: true, description: 'Sandbox id' },
-    alias: { type: 'string', description: "Key this binding is addressed by, e.g. stripe (not an env var: nothing of this name exists in the guest)" },
+    alias: { type: 'string', description: "Key this binding is addressed by, e.g. search-api (not an env var: nothing of this name exists in the guest)" },
   },
   run: handler(async (ctx, args) => {
     const alias = readBindAlias(args);
