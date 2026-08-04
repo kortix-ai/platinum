@@ -117,3 +117,82 @@ dbTest('an isolated phantom reap is NOT a crash', async () => {
     await pg!`DELETE FROM host_events WHERE host_id = ${hid}`;
   }
 });
+
+// ── 2026-08-04: an alert that repeats after the system has already responded ──
+
+dbTest('a RESET-cordoned host that has already been drained stops alerting', async () => {
+  // node-2's CPU throws fatal cache errors. The reconciler cordoned it (sticky,
+  // operator-clears-after-RMA) and drained it — and then this alert fired every
+  // 2-minute tick, forever, with nothing left for anyone to do. An alert that
+  // repeats after the response has happened trains people to ignore it, which
+  // costs more than the signal it carries.
+  const id = `host_terminal_${Date.now()}`;
+  await pg!`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb,
+                               cpu_allocated, ram_allocated_mb, disk_allocated_gb, last_heartbeat, metadata)
+            VALUES (${id}, 'eu-west', 'nl-ams-2', '10.0.0.91', 'ready', 240, 386303, 3000, 0, 0, 0, now(),
+                    jsonb_build_object('cordoned','true','cordonReason','host_reset',
+                                       'autoDrainedAt', now()::text))`;
+  try {
+    const g = await gather(pg!, readConfig({}));
+    expect(g.failed).toEqual([]);
+    expect(g.metrics.cordonedOrDiskCrit).toBe(0);
+  } finally {
+    await pg!`DELETE FROM hosts WHERE id = ${id}`;
+  }
+});
+
+dbTest('a reset-cordoned host that was NOT drained still alerts — that one is unresolved', async () => {
+  // No healthy same-family peer means the reconciler could only cordon it. The
+  // fleet is down a host with nowhere to evacuate to, which genuinely wants eyes.
+  const id = `host_notdrained_${Date.now()}`;
+  await pg!`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb,
+                               cpu_allocated, ram_allocated_mb, disk_allocated_gb, last_heartbeat, metadata)
+            VALUES (${id}, 'eu-west', 'nl-ams-2', '10.0.0.92', 'ready', 240, 386303, 3000, 0, 0, 0, now(),
+                    jsonb_build_object('cordoned','true','cordonReason','host_reset'))`;
+  try {
+    const g = await gather(pg!, readConfig({}));
+    expect(g.metrics.cordonedOrDiskCrit).toBeGreaterThan(0);
+  } finally {
+    await pg!`DELETE FROM hosts WHERE id = ${id}`;
+  }
+});
+
+dbTest('a TRANSIENT cordon still alerts — slow_boot and disk_pressure self-heal', async () => {
+  // The suppression must be narrow. These cordons lift on their own once the
+  // symptom clears, so while they persist they are worth surfacing.
+  for (const reason of ['slow_boot', 'disk_pressure']) {
+    const id = `host_transient_${reason}_${Date.now()}`;
+    await pg!`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb,
+                                 cpu_allocated, ram_allocated_mb, disk_allocated_gb, last_heartbeat, metadata)
+              VALUES (${id}, 'eu-west', 'nl-ams-2', '10.0.0.93', 'ready', 240, 386303, 3000, 0, 0, 0, now(),
+                      jsonb_build_object('cordoned','true','cordonReason',${reason}::text,
+                                         'autoDrainedAt', now()::text))`;
+    try {
+      const g = await gather(pg!, readConfig({}));
+      expect(g.metrics.cordonedOrDiskCrit, `${reason} must still alert`).toBeGreaterThan(0);
+    } finally {
+      await pg!`DELETE FROM hosts WHERE id = ${id}`;
+    }
+  }
+});
+
+dbTest('the >92% disk limb is untouched by the suppression', async () => {
+  // A host at 94% used with a terminal cordon must STILL alert — the disk is a
+  // separate, live hazard.
+  const id = `host_diskcrit_${Date.now()}`;
+  const total = 7_000_000_000_000;
+  await pg!`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb,
+                               cpu_allocated, ram_allocated_mb, disk_allocated_gb, last_heartbeat, metadata)
+            VALUES (${id}, 'eu-west', 'nl-ams-2', '10.0.0.94', 'ready', 240, 386303, 3000, 0, 0, 0, now(),
+                    jsonb_build_object('cordoned','true','cordonReason','host_reset',
+                                       'autoDrainedAt', now()::text,
+                                       'diskUsage', jsonb_build_object(
+                                         'fsTotalBytes', ${total}::bigint,
+                                         'fsAvailBytes', ${Math.round(total * 0.06)}::bigint)))`;
+  try {
+    const g = await gather(pg!, readConfig({}));
+    expect(g.metrics.cordonedOrDiskCrit).toBeGreaterThan(0);
+  } finally {
+    await pg!`DELETE FROM hosts WHERE id = ${id}`;
+  }
+});

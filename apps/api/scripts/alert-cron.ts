@@ -274,9 +274,29 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     // A host the reconciler auto-cordoned, or one whose ACTUAL disk-used (not
     // just allocation) crossed the danger band — either means it can't safely
     // take new work and a human should look.
+    // A cordoned host is a STATE, not an event, and this cron has no ack — so a
+    // host cordoned for a TERMINAL reason pages every 2 minutes forever. That
+    // happened: node-2's CPU throws fatal cache errors, the reconciler cordoned
+    // it (sticky, operator-clears-after-RMA) and drained it, and this then fired
+    // on every tick with nothing left for anyone to do. An alert that repeats
+    // after the system has already responded trains people to ignore it, which
+    // costs far more than the one it was trying to surface.
+    //
+    // So: suppress ONLY the case that is both terminal and already handled —
+    // cordonReason 'host_reset' WITH the drain latch set, meaning the reconciler
+    // has cordoned it AND evacuated it. What remains is physically replacing
+    // hardware, which a page every 2 minutes does not accelerate.
+    //
+    // Everything else still alerts. slow_boot and disk_pressure are transient
+    // and self-healing, so their cordon genuinely wants eyes; the >92% disk
+    // limb is untouched; and a reset-cordoned host that has NOT been drained
+    // (no healthy peer to evacuate to) still fires, because that one really is
+    // unresolved.
     ['cordonedOrDiskCrit', sql`SELECT count(*)::int AS n FROM hosts
         WHERE state = 'ready'
-          AND ((metadata->>'cordoned') = 'true'
+          AND ((((metadata->>'cordoned') = 'true')
+                AND NOT ((metadata->>'cordonReason') = 'host_reset'
+                         AND (metadata->>'autoDrainedAt') IS NOT NULL))
                OR COALESCE((1 - (metadata->'diskUsage'->>'fsAvailBytes')::float
                               / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) > 92)`],
     // User-facing refusals. Deliberately keyed on the ACTION PREFIX, not an
