@@ -1405,11 +1405,56 @@ const ScalewayProvisionModal = ({ token, onClose }) => {
 // ── HOSTS TAB WRAPPER (adds the action buttons over HostsView) ──────────
 const HostsTab = ({ hosts, token, onAddHost, onScaleway }) => {
   const [toast, setToast] = useState(null);
+  const [rebalancing, setRebalancing] = useState(false);
   useEffect(() => {
     if (!toast) return;
     const t = setTimeout(() => setToast(null), 3500);
     return () => clearTimeout(t);
   }, [toast]);
+
+  // Level the fleet's disk NOW, instead of waiting for the reconciler's slow
+  // continuous pass. The two moments an operator wants this: right after adding
+  // a host (it starts empty and would otherwise only receive NEW placements, so
+  // it stays empty for as long as the existing sandboxes live), and right after
+  // a drain (which piles every evacuated sandbox onto whichever host had the
+  // lowest CPU at that moment).
+  //
+  // Only STOPPED sandboxes with S3 snapshots move, so this is invisible to
+  // users — they cold-resume on the new host on next access. Running sandboxes
+  // are never touched.
+  const rebalance = async () => {
+    // Show what WOULD happen before doing anything — the fleet's current disk
+    // gradient is the whole basis for the decision, so the operator should see
+    // it rather than trust a button.
+    const preview = await apiJSON('/v1/admin/rebalance', token, {
+      method: 'POST', body: JSON.stringify({ dry_run: true }),
+    }).catch(() => null);
+    if (!preview) { await uiAlert({ title: 'Rebalance', body: 'could not read fleet state', tone: 'danger' }); return; }
+
+    const lines = (preview.fleet || []).map((h) =>
+      `  ${String(h.ip || h.host_id).padEnd(16)} ${String(h.disk_pct).padStart(3)}% disk · ${h.movable_sandboxes} movable${h.cordoned ? ' · CORDONED' : ''}${h.state === 'draining' ? ' · draining' : ''}`).join('\n');
+    if (!(await uiConfirm({
+      title: 'Rebalance the fleet?',
+      subtitle: preview.would_move ? `${preview.would_move}  (spread ${preview.spread_pct}pp)` : `spread ${preview.spread_pct}pp — nothing to do`,
+      body: `Moves STOPPED sandboxes from the fullest host to the emptiest. Invisible to users: they cold-resume on the new host on next access. Running sandboxes are never touched.\n\n${lines}`,
+      confirmLabel: 'Rebalance now',
+    }))) return;
+
+    setRebalancing(true);
+    try {
+      // force: the operator asked explicitly, so skip the automatic pass's
+      // patience (its trigger threshold and cooldown). It does NOT skip safety —
+      // the server still refuses an incompatible pair or a target that is not
+      // meaningfully emptier.
+      const j = await apiJSON('/v1/admin/rebalance', token, {
+        method: 'POST', body: JSON.stringify({ force: true }),
+      });
+      setToast(j.moved ? `rebalance: ${j.reason}` : `rebalance: nothing moved — ${j.reason}`);
+    } catch (e) {
+      await uiAlert({ title: 'Rebalance failed', body: String(e?.message || e), tone: 'danger' });
+    } finally { setRebalancing(false); }
+  };
+
   return html`
     <div>
       <div class="flex items-center gap-2 px-3 py-2 border-b border-zinc-800">
@@ -1418,6 +1463,9 @@ const HostsTab = ({ hosts, token, onAddHost, onScaleway }) => {
           adding capacity: <span class="text-zinc-400">+ add host</span> mints a one-time install token to paste on a fresh bare-metal box;
           <span class="text-zinc-400">buy scaleway</span> provisions one for you.
         </div>
+        <${Btn} variant="ghost" onClick=${rebalance} disabled=${rebalancing}>
+          ${rebalancing ? 'rebalancing…' : 'rebalance disk'}
+        <//>
         <${Btn} variant="ghost"   onClick=${onScaleway}>buy scaleway host<//>
         <${Btn} variant="primary" onClick=${onAddHost}>+ add host<//>
       </div>
