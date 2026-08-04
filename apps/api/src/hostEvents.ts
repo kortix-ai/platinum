@@ -51,6 +51,7 @@ export type HostEventKind =
   | 'host_reset_cordon'       // host auto-cordoned: hard-reset detected (phantom_reaped burst ≥4 VMs in one minute) → hardware fault suspected, STICKY until an operator clears it
   | 'host_reset_drain'        // host auto-draining: ≥2 hard-resets in 30d with a healthy same-family peer → stopped sandboxes evacuate to other machines
   | 'rebalance_migrate'       // fleet rebalance moved stopped sandboxes down the disk gradient (fullest → emptiest). Info-level: routine optimisation, never an incident. Doubles as the pass's own cooldown marker.
+  | 'drain_archive_unmovable' // drain archived a sandbox that has no cross-host snapshot (warm-fork/disk-only). Archive is the only evacuation path for that class; without it the box is stranded on a condemned host until its retention window expires.
   | 'disk_pressure_cordon'    // host auto-cordoned: disk usedPct crossed the hard-floor (default 90%) → refuse new placement
   | 'host_uncordoned'         // cordoned host recovered (no stuck boots + disk back under the low-water mark) → returns to scheduling
   | 'template_build_wedged'   // reconciler terminalized a template stuck in state='building' whose build cmd is no longer live → state='failed'
