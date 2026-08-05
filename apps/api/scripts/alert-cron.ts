@@ -126,6 +126,7 @@ export interface Metrics {
   queueBacklog: number;
   failedCommands: number;
   fullHosts: number;
+  dbConnPctUsed: number;
   // Added after the 2026-07-21 archive storm (invisible for 90 min):
   hostErrorSpike: number;   // max error host_events on ANY single host in 5 min
   cordonedOrDiskCrit: number; // hosts auto-cordoned or actually >92% disk-used
@@ -326,10 +327,28 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
           SELECT count(*) AS c FROM host_events
            WHERE kind = 'phantom_reaped' AND ts > now() - make_interval(mins => 10)
            GROUP BY host_id, date_trunc('minute', ts)) q`],
+    // DATABASE CONNECTION HEADROOM — the check that would have caught the
+    // 2026-08-04 read-only incident BEFORE it happened.
+    //
+    // Exhausting max_connections does not surface as a connection error. Postgres
+    // starts answering "remaining connection slots are reserved for roles with
+    // the SUPERUSER attribute", PgBouncer can no longer open its own auth
+    // connection ("failed to refresh auth file"), and it begins serving the
+    // READ-ONLY REPLICA. Every write in the fleet then fails with SQLSTATE 25006
+    // while pg_is_in_recovery() still reports primary and /health — a bare
+    // `select 1` — stays green throughout. There is no signal until writes die.
+    //
+    // The number is knowable at any moment, so watch it. On the prod PS-10 the
+    // provider's own processes hold 15 of 25, which leaves very little room: this
+    // fires while there is still headroom to act, instead of after the fleet has
+    // gone read-only.
+    ['dbConnPctUsed', sql`
+      SELECT (count(*)::float / NULLIF(current_setting('max_connections')::float, 0) * 100)::int AS n
+        FROM pg_stat_activity`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0 };
+  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, dbConnPctUsed: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0 };
   const failed: (keyof Metrics)[] = [];
   const settled = await Promise.allSettled(checks.map(([, q]) => q));
   settled.forEach((r, i) => {
@@ -388,6 +407,15 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   if (m.failedCommands >= cfg.failedCountThreshold)
     alerts.push({ key: 'failed_commands', severity: 'warning', count: m.failedCommands,
       message: `${m.failedCommands} host command(s) failed in the last ${cfg.failedWindowMin}m` });
+  // 80%: enough room left to shed a pool or restart a colour before writes die.
+  // Hardcoded, not a knob — the failure past this point is total and silent, so
+  // there is no environment where a laxer threshold is the right answer.
+  if (m.dbConnPctUsed >= 80)
+    alerts.push({ key: 'db_conn_headroom', severity: 'critical', count: m.dbConnPctUsed,
+      message: `database connections ${m.dbConnPctUsed}% of max_connections — at 100% PgBouncer loses its auth `
+        + `connection and serves the READ-ONLY REPLICA, which fails every write with SQLSTATE 25006 while `
+        + `pg_is_in_recovery() still says primary and /health stays green. Check pg_stat_activity by `
+        + `application_name (prod incident 2026-08-04)` });
   if (m.fullHosts > 0)
     alerts.push({ key: 'host_disk', severity: 'warning', count: m.fullHosts,
       message: `${m.fullHosts} ready host(s) at >=${cfg.diskFullPct}% disk USED (real filesystem usage, not allocation)` });

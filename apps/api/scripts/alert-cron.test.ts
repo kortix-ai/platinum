@@ -225,7 +225,7 @@ describe('gather', () => {
     // failedBuilds sits immediately before it.
     const sql = makeSql(['fail', 'ok', 'ok', 'ok', 'ok', { rows: [{ n: 2 }] }, 'ok', 'ok', { rows: [{ n: 4 }] }, { rows: [{ n: 3 }] }, { rows: [{ n: 7 }] }]);
     const g = await gather(sql, cfg);
-    expect(g.total).toBe(12);
+    expect(g.total).toBe(13);   // +dbConnPctUsed (appended LAST — the sql mock is positional)
     expect(g.failed).toEqual(['stuckProvisioning']);
     expect(g.metrics.stuckProvisioning).toBe(0);
     expect(g.metrics.cordonedOrDiskCrit).toBe(4);
