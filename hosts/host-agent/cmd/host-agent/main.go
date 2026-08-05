@@ -4138,7 +4138,74 @@ func trackVM(sandboxID string, v *vmEntry) {
 	}
 }
 
+// reserveIPsFromLiveCH marks every IP a LIVE hypervisor is already using, read
+// from that process's own kernel cmdline.
+//
+// WHY THIS RUNS BEFORE ANYTHING ELSE
+// usedIPs lives in memory (network.go), so a host-agent restart starts with an
+// empty pool. It was refilled only by trackVM, which runs per VM AFTER a
+// successful entryFromDisk — and entryFromDisk talks to ch-remote with a 2 s
+// timeout. A VM whose probe fails is deliberately HELD rather than reaped
+// (handleRecoveryFailure), so it keeps running, keeps its address... and its
+// slot looks free. The next allocIP() hands that address to a second live VM.
+//
+// The two then ARP-fight: DNS still resolves (a short UDP exchange with the
+// gateway) while every TCP connection dies. Nothing is marked failed, both rows
+// read 'running' and health is green, so it surfaces to the user as a session
+// that hangs forever. Prod, 2026-08-04, after a host roll: two Kortix sandboxes
+// on node-4 both holding 10.42.1.2, both with dead web traffic, for hours.
+//
+// /proc is the ground truth here and needs no cooperation from the guest, the
+// jaildir or ch-remote: if a hypervisor is alive, its --cmdline still carries the
+// pt_ip it booted with. Reserving from that makes the pool correct even for VMs
+// recovery cannot otherwise rebuild.
+func reserveIPsFromLiveCH() {
+	ents, err := os.ReadDir("/proc")
+	if err != nil {
+		// Fail LOUD and do not proceed silently: allocating from an empty pool
+		// is precisely how duplicates are minted.
+		log.Printf("[host-agent] WARNING: /proc unreadable (%v) — cannot reserve in-use IPs; " +
+			"a new sandbox may collide with a running one", err)
+		return
+	}
+	reserved := 0
+	for _, e := range ents {
+		if _, err := strconv.Atoi(e.Name()); err != nil {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline"))
+		if err != nil {
+			continue // exited mid-scan
+		}
+		raw := string(b)
+		fields := strings.Split(strings.TrimRight(raw, "\x00"), "\x00")
+		if len(fields) == 0 || !isCHArgv0(fields[0]) {
+			continue
+		}
+		_, ip := recovery.ParseCHArgvTapIP(raw)
+		if ip == "" {
+			continue
+		}
+		oct, ok := recovery.IPOct(ip)
+		if !ok {
+			continue
+		}
+		ipMu.Lock()
+		if !usedIPs[oct] {
+			usedIPs[oct] = true
+			reserved++
+		}
+		ipMu.Unlock()
+	}
+	log.Printf("[host-agent] reserved %d in-use guest IP(s) from live hypervisors before recovery", reserved)
+}
+
 func recoverRunningVMs() {
+	// FIRST: reserve every address a live hypervisor already holds. Must precede
+	// any path that can call allocIP(), or a restart can hand a running VM's IP
+	// to a new sandbox (see the function comment).
+	reserveIPsFromLiveCH()
+
 	entries, err := os.ReadDir(filepath.Join(dataRoot, "vms"))
 	if err != nil {
 		return
