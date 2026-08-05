@@ -18,7 +18,7 @@ import { canonicalJson, sha256hex, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } 
 import { audit as writeAudit } from '../audit';
 import { desc, inArray, or } from 'drizzle-orm';
 import { mintHmacToken } from '../hmac';
-import { execInvm, statFile, listDir, deletePath, mkdir, readFile, readFileRange, writeFile, shareRequest } from '../invmAgent';
+import { execInvm, statFile, listDir, deletePath, mkdir, readFile, readFileRange, writeFile, shareRequest, probeReadinessInvm } from '../invmAgent';
 import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
@@ -141,6 +141,69 @@ export function deriveRuntimeReadiness(sbx: any): { runtime_ready: boolean | nul
   if (rr === true) return { runtime_ready: true, runtime_reason: null };
   if (rr === false) return { runtime_ready: false, runtime_reason: a?.runtimeReason ?? null };
   return none; // absent → UNKNOWN (image without a runtime health surface)
+}
+
+// How long after start a PENDING readiness verdict is worth asking about live.
+//
+// Bounded deliberately. This exists for the boot window, where the host's 30s
+// heartbeat cadence — not the sandbox — is what makes a caller wait. An older
+// sandbox that still reads not-ready has a real problem, not a reporting delay,
+// and must not add a guest RPC to every read of every box.
+const READINESS_PROBE_WINDOW_MS = 10 * 60_000;
+
+// Answer "is it ready?" by ASKING, when the cached answer is both pending and
+// young enough that the 30s heartbeat is the likely reason.
+//
+// PROD 2026-08-05, cold-boot kortix sandbox: the guest reported
+// {"runtimeReady":true} at 6.0s, and this API did not say so until 30.4s —
+// 24 seconds of pure reporting lag, because readiness only arrives on the host's
+// 30s heartbeat. Kortix polls this field before using the session, so a sandbox
+// that was usable at 6s made the user wait 30, against ~6s on Daytona. Nothing
+// was actually slow; we were just answering from a stale cache.
+//
+// Fail-open in every direction: an unreachable guest returns null and the cached
+// verdict stands, so a transient probe failure can never regress a ready
+// sandbox to not-ready.
+// Whether asking the guest is warranted. Pure, so the policy is testable
+// without mocking the RPC layer: probe ONLY a running sandbox whose readiness is
+// still pending and which started recently enough that the 30s heartbeat is the
+// plausible explanation.
+export function shouldProbeReadiness(sbx: any, nowMs = Date.now()): boolean {
+  if (!sbx || sbx.state !== 'running') return false;
+  if (deriveAgentReady(sbx) === true && deriveRuntimeReadiness(sbx).runtime_ready === true) return false;
+  const startedAt = sbx.startedAt ?? sbx.started_at ?? null;
+  if (!startedAt) return false;
+  const age = nowMs - new Date(startedAt).getTime();
+  if (!Number.isFinite(age) || age < 0) return false;
+  return age <= READINESS_PROBE_WINDOW_MS;
+}
+
+export async function freshenReadinessIfPending<T extends Record<string, any>>(sbx: T): Promise<T> {
+  if (!shouldProbeReadiness(sbx)) return sbx;
+
+  const p = await probeReadinessInvm(sbx.id as string);
+  if (!p) return sbx;                                              // unreachable → keep cached view
+
+  const now = new Date().toISOString();
+  const prev = ((sbx as any).metadata?.agent ?? {}) as Record<string, any>;
+  const agent: Record<string, any> = {
+    ...prev,
+    ready: p.alive,
+    misses: p.alive ? 0 : (Number(prev.misses) || 0),
+    at: now,
+    // Absent runtimeReady (an older baked in-VM agent) must stay UNKNOWN rather
+    // than being written as false — same tri-state discipline as the heartbeat.
+    ...(p.runtimeReady === null
+      ? {}
+      : { runtimeReady: p.runtimeReady, runtimeReadyAt: now, runtimeReason: p.runtimeReason }),
+  };
+  // Merge only the 'agent' key so a concurrent metadata write is not clobbered.
+  db.execute(sqlExpr`
+    UPDATE ${sandboxes}
+       SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('agent', ${JSON.stringify(agent)}::jsonb)
+     WHERE id = ${sbx.id}
+  `).catch(() => {});
+  return { ...sbx, metadata: { ...((sbx as any).metadata ?? {}), agent } } as T;
 }
 
 const withPublicRegion = <T extends { region?: string | null }>(s: T): T & { datacenter: string | null; agent_ready: boolean | null; runtime_ready: boolean | null; runtime_reason: string | null } => {
@@ -2421,7 +2484,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         .from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
       if (t) (sbx as any).templateName = t.name;
     }
-    return c.json(withPublicRegion(sbx as any));
+    // Ask the guest directly when readiness is still pending and the sandbox is
+    // young — otherwise this answers from a cache the host only refreshes every
+    // 30s, which is what made a 6s-ready sandbox report not-ready for 30s.
+    // Single-sandbox GET only: the LIST endpoint must never fan out guest RPCs.
+    return c.json(withPublicRegion(await freshenReadinessIfPending(sbx as any)));
   })
 
   // PATCH /v1/sandboxes/:id — update mutable sandbox fields. Today only `name`

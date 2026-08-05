@@ -186,6 +186,44 @@ export async function execInvm(sandboxId: string, cmd: string[], timeoutMs = 300
 //                        ECONNREFUSED, DNS, AbortError — CP has no signal
 //                        about the guest. Caller must NOT reap.
 //
+// Readiness, asked LIVE instead of waited for.
+//
+// The host samples per-sandbox readiness inside its heartbeat, on a 30s cadence
+// ("no guest RPC, so we do it inline on the same 30s cadence"). That is fine for
+// a background health view and badly wrong for the question a caller actually
+// asks: "can I use this sandbox yet?".
+//
+// Measured on prod 2026-08-05, cold-boot kortix sandbox:
+//     +2.8s  state=running
+//     +6.0s  guest runtime TRULY ready ({"runtimeReady":true})
+//    +30.4s  the API finally reported agent_ready/runtime_ready true
+// 24 seconds of pure reporting lag. Kortix polls that field, so a session that
+// was usable at 6s made the user wait 30 — against ~6s on Daytona.
+//
+// runtimeReady/runtimeReason ride on the ping reply already (see the host's
+// guestProbe in vsockclient.go), so this is the SAME data the heartbeat carries,
+// just fetched on demand. Returns null when the probe could not reach the guest;
+// null must read as "no opinion" so a cached verdict is never regressed by a
+// transient failure.
+export async function probeReadinessInvm(
+  sandboxId: string,
+  timeoutMs = 1200,
+): Promise<{ alive: boolean; runtimeReady: boolean | null; runtimeReason: string | null } | null> {
+  try {
+    const r = await rpcJSON<{ ok: boolean; runtimeReady?: boolean; runtimeReason?: string }>(
+      sandboxId, { op: 'ping' }, timeoutMs,
+    );
+    if (!r?.ok) return { alive: false, runtimeReady: null, runtimeReason: null };
+    return {
+      alive: true,
+      runtimeReady: typeof r.runtimeReady === 'boolean' ? r.runtimeReady : null,
+      runtimeReason: r.runtimeReason ?? null,
+    };
+  } catch {
+    return null;
+  }
+}
+
 // FAA bias: when in doubt, return 'host-unreachable'. A false-negative on
 // reaping leaves an operator-visible "running" sandbox that ops can clean
 // up manually; a false-positive destroys user state irrecoverably.
