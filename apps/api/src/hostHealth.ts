@@ -43,11 +43,11 @@ async function probeAllHosts(): Promise<void> {
   // an EU host would mark it proxy_reachable=false and the scheduler would drop
   // the whole remote region. Single-region CP → regionScope=sql`true` → probe all.
   const rows = (await db.execute(sql`
-    SELECT id, public_ip, internal_ip, region, COALESCE(proxy_reachable, true) AS prev
+    SELECT id, public_ip, internal_ip, region, state, COALESCE(proxy_reachable, true) AS prev
       FROM ${hosts}
      WHERE state <> 'gone'
        AND ${regionScope(sql`region`)}
-  `)) as Array<{ id: string; public_ip: string; internal_ip: string | null; region: string; prev: boolean }>;
+  `)) as Array<{ id: string; public_ip: string; internal_ip: string | null; region: string; state: string; prev: boolean }>;
 
   for (const h of rows) {
     if (h.region && !isKnownDatacenter(h.region) && !_warnedUnmappedDcs.has(h.region)) {
@@ -65,16 +65,33 @@ async function probeAllHosts(): Promise<void> {
     `).catch((e: any) => console.warn(`[host-health] update ${h.id}: ${e?.message ?? e}`));
     // Loud on transition so an operator sees the partition (and its recovery).
     if (h.prev !== reachable) {
+      // A QUARANTINED host being unreachable is the operator's own instruction
+      // taking effect, not a partition. Quarantine is what you set before the
+      // datacentre reboots a machine into rescue, reseats it, or takes it for an
+      // RMA — so the probe failing is the outcome you asked for. Paging for it is
+      // the noise that trains people to ignore this channel, and this channel
+      // reports real network partitions.
+      //
+      // Caught live on 2026-08-05: node-2 was quarantined and rebooted into
+      // rescue for a CPU RMA. host_lost correctly logged at 'info' (it already
+      // knows about quarantine) while this probe fired at 'error' seconds
+      // earlier — the same event, two severities, one of them wrong.
+      //
+      // Still RECORDED, because the scheduling exclusion must stay visible in the
+      // timeline; only the severity reflects that it was planned.
+      const planned = h.state === 'quarantined';
       recordHostEvent({
         hostId: h.id,
         kind: reachable ? 'proxy_reachable' : 'proxy_unreachable',
-        severity: reachable ? 'info' : 'error',
+        severity: reachable || planned ? 'info' : 'error',
         message: reachable
           ? 'CP->host:18048 reachable again — host returns to scheduling'
           // FAA: include the probe failure reason so a silent exclusion explains
           // itself (e.g. "self-signed certificate" = the host's :18048 cert isn't
           // CA:TRUE / not in the CP's trust bundle) instead of a generic message.
-          : `CP cannot reach host vsock-rpc proxy (:18048) — excluded from scheduling (exec/files would fail)${lastHostProbeError.get(h.public_ip) ? ` — ${lastHostProbeError.get(h.public_ip)}` : ''}`,
+          : planned
+            ? `quarantined host unreachable on :18048 — expected (operator took it out of service; rescue boot / maintenance / RMA)`
+            : `CP cannot reach host vsock-rpc proxy (:18048) — excluded from scheduling (exec/files would fail)${lastHostProbeError.get(h.public_ip) ? ` — ${lastHostProbeError.get(h.public_ip)}` : ''}`,
       });
     }
   }));
