@@ -308,6 +308,12 @@ async function cycle(): Promise<void> {
   //     functionally is, and a later /start re-unarchives from S3 (see sandboxes.ts).
   await reconcileDriftedTombstones();
 
+  // (g) DUPLICATE GUEST IP guard. Two live VMs on one host booted with the same
+  // 10.42.x.y ARP-fight: DNS keeps working (a short UDP round trip to the
+  // gateway) while every TCP connection dies, so it reads to the user as "my
+  // sandbox has no internet" with nothing failing anywhere we look.
+  await reconcileDuplicateGuestIps();
+
   // 1.6) Seamless host drain. Cold-migrate STOPPED sandboxes off draining hosts
   // (no connected user → invisible; auto-resumes on the new host on next access).
   await reconcileDrainingHosts();
@@ -2232,6 +2238,72 @@ export async function enforceIdleStop(): Promise<void> {
 // they next idle/auto-stop. Operator flow: flip a host to 'draining' (admin
 // panel) → it empties as work cycles → reboot/update when empty. No live
 // migration, no shared storage — reuses cold-migrate + auto-stop + auto-resume.
+/**
+ * Two live sandboxes on ONE host must never hold the same guest IP.
+ *
+ * WHY THIS CAN HAPPEN AT ALL
+ * The host-agent's IP allocator keeps `usedIPs` in memory (network.go). On
+ * restart it is rebuilt only from VMs whose entry can be reconstructed from
+ * disk + ch-remote (trackVM); anything it cannot rebuild leaves that slot
+ * looking free, and the next allocIP() hands the address to a second live VM.
+ * Every host-agent restart — a deploy, a roll, a crash — is therefore a chance
+ * to mint a duplicate. Observed on prod 2026-08-04 after a host roll: two Kortix
+ * sandboxes on node-4 both holding 10.42.1.2, and BOTH had dead web traffic.
+ *
+ * WHY THE SYMPTOM IS SO MISLEADING
+ * DNS still resolves, because that is a short UDP exchange with the gateway.
+ * TCP does not survive the ARP fight, so HTTPS hangs and the agent inside looks
+ * like it is thinking. Nothing is marked failed, no command errors, the sandbox
+ * is 'running', and health is green — it presents as a slow or hung session.
+ *
+ * WHAT THIS DOES
+ * Detects the collision from the database (host_id, internal_ip) and reports it
+ * loudly, which is the part that was missing: the condition was invisible.
+ * Healing is left to an operator by default because both victims are live
+ * customer VMs and picking one to stop is a judgement call — but the event names
+ * the exact sandboxes, so the fix is one /stop away.
+ */
+async function reconcileDuplicateGuestIps(): Promise<void> {
+  const dupes = await db.execute(sql`
+    SELECT s.host_id, h.public_ip, s.internal_ip,
+           count(*)::int AS n,
+           array_agg(s.id ORDER BY s.created_at) AS ids
+      FROM ${sandboxes} s
+      JOIN hosts h ON h.id = s.host_id
+     WHERE s.deleted_at IS NULL
+       AND s.state IN ('running', 'starting')
+       AND s.internal_ip IS NOT NULL
+       AND ${regionScope(sql`h.region`)}
+     GROUP BY s.host_id, h.public_ip, s.internal_ip
+    HAVING count(*) > 1`) as any[];
+
+  if (!dupes.length) return;
+  const { recordHostEvent } = await import('./hostEvents');
+  const { captureException } = await import('./observability');
+
+  for (const d of dupes) {
+    const ids: string[] = (d.ids ?? []) as string[];
+    const msg =
+      `duplicate guest IP ${d.internal_ip} on ${d.public_ip}: ${d.n} live sandboxes ` +
+      `(${ids.join(', ')}). They ARP-fight — DNS resolves but TCP dies, so each one ` +
+      `reads as "no internet"/hung. Stop the newest to free the address.`;
+    console.error(`[reconciler] ${msg}`);
+    // Deduped per (host, ip) so a standing collision does not re-page every cycle.
+    recordHostEvent({
+      hostId: d.host_id as string,
+      kind: 'duplicate_guest_ip',
+      severity: 'error',
+      message: msg,
+      context: { internalIp: d.internal_ip, sandboxIds: ids, count: d.n },
+      // Keyed on (hostId, kind, sandboxId) — sandboxId is left unset so ONE
+      // event covers the collision rather than one per victim, and 60 minutes
+      // keeps a standing collision from re-paging every 10s cycle.
+      dedupeWithinMinutes: 60,
+    });
+    captureException(new Error(msg), { hostId: d.host_id, internalIp: d.internal_ip, sandboxIds: ids } as any);
+  }
+}
+
 async function reconcileDrainingHosts(): Promise<void> {
   const draining = await db.execute(sql`SELECT id FROM hosts WHERE state = 'draining' AND ${regionScope(sql`region`)}`);
   if (!(draining as any[]).length) return;
