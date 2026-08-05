@@ -83,9 +83,20 @@ test('reconciler auto-uncordon must not clear a cgroup-isolation cordon', () => 
   const SRC = readFileSync(join(import.meta.dir, '..', 'reconciler.ts'), 'utf8');
   const i = SRC.indexOf('const uncordoned = await db.execute');
   expect(i).toBeGreaterThan(-1);
-  const seg = SRC.slice(i, i + 2000);
+  // Slice to the END of the statement rather than a fixed byte window. The
+  // block grows as each exemption is documented (a 'probation' exclusion landed
+  // 2026-08-05), and a fixed window quietly starts asserting against a
+  // TRUNCATED query — reporting a regression in predicates that are still
+  // there, just past the cutoff.
+  const end = SRC.indexOf('`);', i);
+  expect(end).toBeGreaterThan(i);
+  const seg = SRC.slice(i, end);
   // The guard: disk/boot health says nothing about whether pt-vms.slice is loaded.
   expect(seg).toContain("COALESCE(h.metadata->>'cordonReason', '') <> 'cgroup_isolation'");
+  // Probation is exempt for a related reason: this step clears on the ABSENCE
+  // of failed_start events, but a cordoned host is handed no work, so absence
+  // is guaranteed and proves nothing. Only a real boot lifts probation.
+  expect(seg).toContain("COALESCE(h.metadata->>'cordonReason', '') <> 'probation'");
   // …and the health predicates it replaces are untouched.
   expect(seg).toContain('health.stuck_boots = 0');
   expect(seg).toContain('health.disk_pct < 82');

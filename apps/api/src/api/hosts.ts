@@ -1009,6 +1009,31 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     await db.update(hosts).set(upd).where(eq(hosts.id, id));
 
+    // A host that just came back has NOT proven it can serve anything.
+    //
+    // PROD 2026-08-05: .125 emitted host_recovered at 20:09:44 and the seed
+    // baker placed real work on it at 20:09:51 — SEVEN seconds later — onto a
+    // box whose CAS was cold and whose agent was still starting. All five
+    // placements failed ('context canceled' mid-materialize) and boot-health
+    // cordoned it at 20:09:58. The auto-revert above treats a single heartbeat
+    // as proof of readiness, but a heartbeat only proves the agent's HTTP
+    // listener is up — not that it can materialize a template or boot a guest.
+    //
+    // So the lost → ready edge lands CORDONED. verifyProbationHosts() clears it
+    // by actually booting a sandbox there. Cordon (not state='verifying')
+    // because a host lost to a mere network blip never restarts its agent and
+    // so would never re-run its self-test — it would sit in 'verifying'
+    // forever. A cordon keeps the host's identity and self-clears on proof.
+    if (wasLost) {
+      await db.execute(sql`
+        UPDATE ${hosts}
+           SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+                 'cordoned', 'true', 'cordonReason', 'probation', 'cordonedAt', now()::text)
+         WHERE id = ${id}
+           AND state = 'ready'
+           AND COALESCE(metadata->>'cordoned', '') <> 'true'`);
+    }
+
     // Per-sandbox heartbeat stats → metadata, ONE write per sandbox per
     // heartbeat (disk + cgroup res merged, so we don't rewrite the row twice).
     // metadata || $jsonb is concurrency-safe vs other per-row writers. cpuPct

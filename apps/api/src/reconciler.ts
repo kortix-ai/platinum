@@ -331,6 +331,14 @@ async function cycle(): Promise<void> {
   // sandbox has no internet" with nothing failing anywhere we look.
   await reconcileDuplicateGuestIps();
 
+  // (h) PROBATION verification. A host returning from 'lost' is cordoned until
+  // it proves — by booting a real sandbox through the real create path — that it
+  // can actually serve. See probation.ts for the 2026-08-05 incident this closes.
+  // NOT awaited: a cold first boot pulls an entire rootfs out of S3 and can take
+  // minutes, and the cycle behind it does capacity, billing and failover. The
+  // pass guards its own re-entry and swallows its own errors.
+  void (await import('./probation')).verifyProbationHosts();
+
   // 1.6) Seamless host drain. Cold-migrate STOPPED sandboxes off draining hosts
   // (no connected user → invisible; auto-resumes on the new host on next access).
   await reconcileDrainingHosts();
@@ -1550,6 +1558,14 @@ async function cycle(): Promise<void> {
            -- say nothing about a CPU throwing uncorrected cache errors, and
            -- silicon does not heal. Cleared by an operator, after an RMA.
            AND COALESCE(h.metadata->>'cordonReason', '') <> 'host_reset'
+           -- Nor a probation cordon, and for a subtle reason: this step clears
+           -- on the ABSENCE of failures, but a cordoned host is given no work,
+           -- so absence is guaranteed. It would lift probation having proven
+           -- nothing — precisely the false confidence that let the scheduler
+           -- load .125 seven seconds after it came back on 2026-08-05.
+           -- Probation is lifted only by verifyProbationHosts(), which boots a
+           -- real sandbox on the host and requires it to succeed.
+           AND COALESCE(h.metadata->>'cordonReason', '') <> 'probation'
            AND ${regionScope(sql`h.region`)}
       )
       UPDATE hosts h

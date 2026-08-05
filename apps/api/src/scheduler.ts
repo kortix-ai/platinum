@@ -465,6 +465,10 @@ export async function scheduleOnHost(
   req: {
     cpu: number; ramMb: number; diskGb: number; gpus?: number;
     minSecretPolicyV?: number;
+    // Place onto a CORDONED host anyway. Exactly one caller may set this: the
+    // probation verifier, whose whole job is to prove a cordoned host can boot.
+    // Everything else is new work and must respect the cordon.
+    allowCordoned?: boolean;
   },
   tx?: DBOrTx,
 ): Promise<Placement | null> {
@@ -491,6 +495,13 @@ export async function scheduleOnHost(
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
        AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
        AND COALESCE(proxy_reachable, true)
+       -- A cordon must stop ALL new placement, not only free-choice scheduling.
+       -- PROD 2026-08-05: boot-health cordoned a host at 20:09:58 and the seed
+       -- baker still placed on it at 20:10:47 — 49s later — because this
+       -- named-host path never read the flag; only schedule()'s hostHealthGate()
+       -- did. Every caller of this function (seed baker, admin-pinned create,
+       -- replica placement) is NEW work, so the cordon applies to all of them.
+       AND ${req.allowCordoned ? sql`TRUE` : sql`COALESCE(metadata->>'cordoned', '') <> 'true'`}
      RETURNING id
   `);
   if (!(upd as any[])[0]) return null;
