@@ -2279,28 +2279,67 @@ async function reconcileDuplicateGuestIps(): Promise<void> {
 
   if (!dupes.length) return;
   const { recordHostEvent } = await import('./hostEvents');
-  const { captureException } = await import('./observability');
 
   for (const d of dupes) {
     const ids: string[] = (d.ids ?? []) as string[];
-    const msg =
-      `duplicate guest IP ${d.internal_ip} on ${d.public_ip}: ${d.n} live sandboxes ` +
-      `(${ids.join(', ')}). They ARP-fight — DNS resolves but TCP dies, so each one ` +
-      `reads as "no internet"/hung. Stop the newest to free the address.`;
-    console.error(`[reconciler] ${msg}`);
-    // Deduped per (host, ip) so a standing collision does not re-page every cycle.
+    // HEAL IT rather than page a human to do it.
+    //
+    // The first version only reported, reasoning that both victims are live
+    // customer VMs so choosing one to stop is a judgement call. That was wrong
+    // in practice: BOTH victims already have dead TCP, so leaving it alone
+    // preserves nothing — it keeps two sandboxes broken and re-pages every cycle
+    // until somebody reads the message and runs the stop by hand. An alert whose
+    // only remedy is a manual step the reader must translate is noise, and noise
+    // is what makes a real page get ignored.
+    //
+    // Stop the NEWEST: it is the one that took an address already in use, it has
+    // the least state to lose, and stopping it restores the survivor's network
+    // immediately (measured on prod: http=000 -> http=200 within seconds). It
+    // keeps its disk and gets a fresh IP on next start — the same cold resume
+    // users already get from auto-stop.
+    const newest = ids[ids.length - 1];
+    let healed = false;
+    if (newest) {
+      try {
+        // Claim it the way /stop does, so a racing user action or a second
+        // reconcile cycle is a no-op instead of a double stop.
+        const claimed = await db.execute(sql`
+          UPDATE ${sandboxes} SET state = 'stopping'
+           WHERE id = ${newest} AND state IN ('running', 'starting') AND deleted_at IS NULL
+          RETURNING id`);
+        if ((claimed as any[]).length) {
+          await enqueueHostCommand({ hostId: d.host_id as string, sandboxId: newest, op: 'sandbox.stop', payload: { sandboxId: newest } });
+          healed = true;
+        }
+      } catch (e: any) {
+        console.warn(`[reconciler] duplicate-ip heal failed for ${newest}: ${e.message}`);
+      }
+    }
+
+    const msg = healed
+      ? `duplicate guest IP ${d.internal_ip} on ${d.public_ip}: ${d.n} live sandboxes ` +
+        `(${ids.join(', ')}) — STOPPED the newest (${newest}) to free the address. The ` +
+        `survivor's network recovers immediately; the stopped one keeps its disk and gets ` +
+        `a fresh IP on next start.`
+      : `duplicate guest IP ${d.internal_ip} on ${d.public_ip}: ${d.n} live sandboxes ` +
+        `(${ids.join(', ')}). Could NOT stop ${newest} automatically — stop it by hand to ` +
+        `free the address.`;
+    console.warn(`[reconciler] ${msg}`);
     recordHostEvent({
       hostId: d.host_id as string,
       kind: 'duplicate_guest_ip',
-      severity: 'error',
+      // A healed collision is INFO: the system fixed itself and nobody needs to
+      // wake up. Only a heal that FAILED is an error, because only then does it
+      // need a person.
+      severity: healed ? 'info' : 'error',
       message: msg,
-      context: { internalIp: d.internal_ip, sandboxIds: ids, count: d.n },
-      // Keyed on (hostId, kind, sandboxId) — sandboxId is left unset so ONE
-      // event covers the collision rather than one per victim, and 60 minutes
-      // keeps a standing collision from re-paging every 10s cycle.
+      context: { internalIp: d.internal_ip, sandboxIds: ids, count: d.n, healed, stopped: healed ? newest : null },
       dedupeWithinMinutes: 60,
     });
-    captureException(new Error(msg), { hostId: d.host_id, internalIp: d.internal_ip, sandboxIds: ids } as any);
+    if (!healed) {
+      const { captureException } = await import('./observability');
+      captureException(new Error(msg), { hostId: d.host_id, internalIp: d.internal_ip, sandboxIds: ids } as any);
+    }
   }
 }
 

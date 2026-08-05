@@ -218,7 +218,12 @@ echo "PT_SOURCE_VERSION=$VERSION" >> /etc/platinum.env
 install -m 0644 /opt/platinum/infra/systemd/platinum-control-plane@.service \
   /etc/systemd/system/platinum-control-plane@.service
 systemctl daemon-reload
-grep -q '^PT_DB_POOL_MAX=' /etc/platinum.env || echo 'PT_DB_POOL_MAX=40' >> /etc/platinum.env
+# 8, not 40. A PS-10 allows 25 connections total (22 non-superuser) and this CP
+# also runs a control pool, so 40 could never fit — it exhausted the slots on
+# 2026-08-04, PgBouncer lost its own auth connection, and the fleet was served
+# the READ-ONLY REPLICA. db/client.ts clamps to what the server reports, so this
+# is just a sane starting point rather than the guarantee.
+grep -q '^PT_DB_POOL_MAX=' /etc/platinum.env || echo 'PT_DB_POOL_MAX=8' >> /etc/platinum.env
 
 # Domain-alert cron (Layer 3). Install the service+timer and enable it — without
 # this the alert-cron ships inert. Seed /etc/platinum/alert.env (dry-run until an

@@ -156,3 +156,51 @@ describe('the alert', () => {
     expect(row.severity).toBe('error');   // error: a customer sandbox has no network
   });
 });
+
+// ── the heal, not just the detection ────────────────────────────────────────
+//
+// Reporting alone was wrong: BOTH victims already have dead TCP, so "leave it
+// to an operator" keeps two sandboxes broken and re-pages every cycle. The pass
+// now stops the newest and only escalates when that fails.
+describe('healing', () => {
+  const claim = (p: any, id: string) => p`
+    UPDATE sandboxes SET state = 'stopping'
+     WHERE id = ${id} AND state IN ('running','starting') AND deleted_at IS NULL
+    RETURNING id`;
+
+  dbTest('the NEWEST is the one chosen — it took an address already in use', async () => {
+    await pg!`DELETE FROM sandboxes WHERE host_id IN (${HOST_A}, ${HOST_B})`;
+    const older = await mk(HOST_A, '10.42.3.1');
+    const newer = await mk(HOST_A, '10.42.3.1');
+    const rows = await dupeSql(pg!);
+    const ids = rows[0].ids as string[];
+    expect(ids[ids.length - 1]).toBe(newer);   // array_agg ORDER BY created_at
+    expect(ids[0]).toBe(older);                // the survivor is left running
+  });
+
+  dbTest('the stop claim is idempotent — a second cycle is a no-op', async () => {
+    // Without the state guard, two reconcile cycles (or a racing user /stop)
+    // would each enqueue a stop for the same sandbox.
+    await pg!`DELETE FROM sandboxes WHERE host_id IN (${HOST_A}, ${HOST_B})`;
+    const id = await mk(HOST_A, '10.42.3.2');
+    expect((await claim(pg!, id)).length).toBe(1);
+    expect((await claim(pg!, id)).length).toBe(0);
+  });
+
+  dbTest('a sandbox the user already stopped is not claimed', async () => {
+    await pg!`DELETE FROM sandboxes WHERE host_id IN (${HOST_A}, ${HOST_B})`;
+    const id = await mk(HOST_A, '10.42.3.3');
+    await pg!`UPDATE sandboxes SET state = 'stopped' WHERE id = ${id}`;
+    expect((await claim(pg!, id)).length).toBe(0);
+  });
+
+  dbTest("'info' severity is writable — a healed collision must not page", async () => {
+    // The whole point of healing: nobody wakes up for a problem the system
+    // already fixed. Only a FAILED heal stays an error.
+    const eid = 'he_dupheal_' + Date.now();
+    await pg!`INSERT INTO host_events (id, host_id, kind, severity, message, ts)
+              VALUES (${eid}, ${HOST_A}, 'duplicate_guest_ip', 'info', 'healed', now())`;
+    const [row] = await pg!`SELECT severity FROM host_events WHERE id = ${eid}`;
+    expect(row.severity).toBe('info');
+  });
+});

@@ -45,7 +45,71 @@ if (process.env.PT_PRODUCTION === '1' && url === DEFAULT_URL) {
 // fit that server even once, and nothing checked — see assertPoolFitsServer and
 // the 2026-08-04 incident. Raise it per-environment via PT_DB_POOL_MAX when the
 // server genuinely has the headroom; the boot guard will confirm.
-const poolMax = parseInt(process.env.PT_DB_POOL_MAX ?? '8');
+const poolRequested = parseInt(process.env.PT_DB_POOL_MAX ?? '8');
+
+/**
+ * Ask the server how many connections exist, BEFORE building the real pool.
+ *
+ * One short-lived max:1 client. If anything goes wrong we return null and the
+ * requested size stands — a diagnostic must never be what stops the CP booting.
+ */
+async function probeServerConnLimit(): Promise<{ maxConn: number; usable: number } | null> {
+  let probe: ReturnType<typeof postgres> | null = null;
+  try {
+    probe = postgres(url, { max: 1, connect_timeout: 5, idle_timeout: 1, prepare: false,
+      connection: { application_name: 'platinum-cp-probe' } as any });
+    const [row] = await probe`
+      SELECT current_setting('max_connections')::int AS max_conn,
+             current_setting('superuser_reserved_connections')::int AS reserved` as any[];
+    const maxConn = Number(row?.max_conn ?? 0);
+    if (!maxConn) return null;
+    return { maxConn, usable: maxConn - Number(row?.reserved ?? 0) };
+  } catch { return null; }
+  finally { try { await probe?.end({ timeout: 2 }); } catch { /* nothing to salvage */ } }
+}
+
+/**
+ * CLAMP the pool to what the server can actually take.
+ *
+ * A warning was not enough. On 2026-08-04 PT_DB_POOL_MAX=40 against a PS-10
+ * (max_connections=25) exhausted the slots, PgBouncer lost its own auth
+ * connection, and it began serving the READ-ONLY REPLICA — every write in the
+ * fleet failing with SQLSTATE 25006 while pg_is_in_recovery() still said primary
+ * and /health stayed green. I set it to 8 live and the incident cleared.
+ *
+ * The next deploy put 40 straight back, because /etc/platinum.env is rendered
+ * from the committed encrypted profile. The boot guard printed its CRITICAL line
+ * naming the exact fix — and the CP started anyway and re-exhausted the server.
+ * A guard that can be ignored by a config file is not a guard.
+ *
+ * So the environment now expresses a REQUEST, and the server has the final say.
+ * 60% of usable leaves room for the other consumers on the same database: each
+ * host's edge proxy, replication, the provider's exporter/pooler/Patroni, and the
+ * second CP colour that is briefly live during a blue-green swap.
+ *
+ * Fail-open by design: if the probe cannot answer, the requested size stands.
+ * Refusing to size a pool because a probe timed out would turn a slow database
+ * into no control plane at all.
+ */
+const _limit = await probeServerConnLimit();
+const controlMaxRequested = parseInt(process.env.PT_DB_POOL_CONTROL_MAX ?? '8');
+let poolMax = poolRequested;
+if (_limit) {
+  const budget = Math.max(2, Math.floor(_limit.usable * 0.6) - controlMaxRequested);
+  if (poolRequested > budget) {
+    console.error(
+      `[db] CLAMPING request pool ${poolRequested} -> ${budget}. The server allows ` +
+      `${_limit.maxConn} connections (${_limit.usable} non-superuser) and this CP also runs a ` +
+      `control pool of ${controlMaxRequested}. Oversubscribing exhausts the slots, which makes ` +
+      `PgBouncer fail its auth refresh and serve the READ-ONLY REPLICA — every write then fails ` +
+      `with "cannot execute INSERT in a read-only transaction" while health stays green. ` +
+      `Fix PT_DB_POOL_MAX in the environment; this clamp is a backstop, not a setting. ` +
+      `(prod incident 2026-08-04)`);
+    poolMax = budget;
+  } else {
+    console.log(`[db] pool ${poolMax} of ${_limit.usable} usable (server max_connections=${_limit.maxConn})`);
+  }
+}
 const baseOpts = {
   idle_timeout: 30,
   max_lifetime: 120,
@@ -125,7 +189,7 @@ export async function withWriteRetry<T>(fn: () => Promise<T>, attempts = 4): Pro
 // reservation only helps if the reserved connections stay unloaded. Same option
 // set as the request pool (shared baseOpts so the two cannot drift) with a
 // distinct application_name so pg_stat_activity shows the split.
-const controlMax = parseInt(process.env.PT_DB_POOL_CONTROL_MAX ?? '8');
+const controlMax = controlMaxRequested;
 export const sqlControl = postgres(url, {
   ...baseOpts,
   max: controlMax,
