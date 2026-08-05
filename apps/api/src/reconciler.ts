@@ -195,22 +195,39 @@ async function cycle(): Promise<void> {
   // host_event so the operator can see "host went down at 14:32" in the
   // timeline — without this, host-loss is invisible until the failover step
   // (1.5) actually moves a sandbox 10 minutes later.
+  // `prev.state` is the value BEFORE this UPDATE: a self-join in an UPDATE sees
+  // the pre-update snapshot, which is how we can tell a host that vanished
+  // unexpectedly from one an operator had already taken out of service.
   const justLost = await db.execute(sql`
-    UPDATE hosts SET state = 'lost'
-     WHERE state != 'lost'
-       AND (last_heartbeat IS NULL OR last_heartbeat < NOW() - INTERVAL '5 minutes')
-       AND ${regionScope(sql`region`)}
-     RETURNING id, last_heartbeat
+    UPDATE hosts h SET state = 'lost'
+      FROM hosts prev
+     WHERE prev.id = h.id
+       AND h.state != 'lost'
+       AND (h.last_heartbeat IS NULL OR h.last_heartbeat < NOW() - INTERVAL '5 minutes')
+       AND ${regionScope(sql`h.region`)}
+     RETURNING h.id, h.last_heartbeat, prev.state AS prev_state
   `);
   if ((justLost as any[]).length) {
     const { recordHostEvent } = await import('./hostEvents');
     for (const h of (justLost as any[])) {
+      // A QUARANTINED host going silent is not an incident — it is the operator's
+      // own instruction taking effect. Quarantine is explicitly "out of service,
+      // a human must re-enable me", so it is exactly what you set before handing
+      // a machine to the datacentre for a rescue boot, a reseat or an RMA. Paging
+      // for the silence you just arranged is the noise that trains people to
+      // ignore the channel — and this channel carries real host failures.
+      //
+      // The state still becomes 'lost' (that is accurate, and the scheduler must
+      // skip it either way); only the severity reflects that we knew.
+      const planned = h.prev_state === 'quarantined';
       recordHostEvent({
         hostId: h.id,
         kind: 'host_lost',
-        severity: 'error',
-        message: `host went silent — no heartbeat for >5 min`,
-        context: { lastHeartbeat: h.last_heartbeat },
+        severity: planned ? 'info' : 'error',
+        message: planned
+          ? `quarantined host went silent — expected (operator took it out of service; rescue boot / maintenance / RMA)`
+          : `host went silent — no heartbeat for >5 min`,
+        context: { lastHeartbeat: h.last_heartbeat, prevState: h.prev_state, planned },
       });
     }
   }
