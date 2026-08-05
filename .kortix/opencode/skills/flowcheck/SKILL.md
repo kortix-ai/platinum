@@ -85,13 +85,25 @@ Dashboard login pattern:
 export default async function run({ page, log }) {
   log('login');
   await page.goto(process.env.DASH_URL + '/dashboard');
-  await page.getByLabel(/email/i).fill(process.env.QA_USER);
-  await page.getByLabel(/password/i).fill(process.env.QA_PASS);
-  await page.getByRole('button', { name: /sign in|log in/i }).click();
-  await page.waitForURL('**/dashboard**');
+  await page.waitForSelector('input[placeholder="you@example.com"]', { timeout: 20000 });
+  await page.fill('input[placeholder="you@example.com"]', process.env.QA_USER);
+  await page.fill('input[type="password"]', process.env.QA_PASS);
+  await page.click('button.btn-platinum');
+  await page.waitForSelector('text=Templates', { timeout: 30000 });
   // ... the mission's flow, step by step, with log() and real user waits
 }
 ```
+
+### Known markup (verified against `apps/web/app/dashboard/page.tsx` — check there when something moved)
+
+| Surface | What works |
+| --- | --- |
+| Left nav | `text=Sandboxes` · `Templates` · `Apps` · `API Keys` · `Secrets` · `Webhooks` · `Organization` · `Audit log` · `Billing` · `Account` |
+| Page title | `h1:has-text("<Tab>")` — there are no page subtitles, don't wait for one |
+| Sandboxes | `input[placeholder="search sandboxes…"]`, state `<select>`, table headers SANDBOX/STATE/TEMPLATE/REGION |
+| Templates | `input[placeholder="search templates…"]`, `text=+ New template` |
+| New template | name `input[placeholder="my-python"]`, image `input[placeholder="python:3.13-slim"]`, submit `button:has-text("Build template")` (form `#new-tpl-form`) |
+| API keys | key rows show name + truncated `pt_live_…` prefix + scope badges |
 
 Upload it and start the harness DETACHED (`/exec` hard-caps at 300s and SIGKILLs its process group the moment it returns; only `setsid` survives, and it needs the `sleep 1` to finish detaching before the exec returns — without it the child is killed in the race; e2e-verified both ways):
 
