@@ -86,7 +86,7 @@ describe('a cordon stops named-host placement, not just free-choice scheduling',
 
   dbTest('refuses regardless of WHICH cordon it is', async () => {
     // Every cordon reason in the system routed through this same blind spot.
-    for (const reason of ['slow_boot', 'disk_pressure', 'cgroup_isolation', 'host_reset', 'probation']) {
+    for (const reason of ['slow_boot', 'disk_pressure', 'cgroup_isolation', 'host_reset', 'probation', 'edge_down']) {
       await resetHost(cordonMeta(reason));
       expect(await scheduleOnHost(HOST, PROBE)).toBeNull();
     }

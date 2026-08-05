@@ -37,6 +37,94 @@ export function startHostReachabilityProbe(): void {
   })();
 }
 
+// Apply the edge verdict. Records the transition, and contains a dead edge with
+// a cordon — reversible, self-healing, and never applied while it would take the
+// last serving host out.
+async function reconcileEdgeHealth(
+  h: { id: string; state: string },
+  ok: boolean,
+  anyEdgeHealthy: boolean,
+): Promise<void> {
+  const [row] = (await db.execute(sql`
+    SELECT COALESCE(metadata->>'edgeOk', '')        AS prev,
+           COALESCE(metadata->>'cordonReason', '')  AS cordon_reason
+      FROM ${hosts} WHERE id = ${h.id}
+  `)) as Array<{ prev: string; cordon_reason: string }>;
+  const prev = !row || row.prev === '' ? null : row.prev === 'true';
+  const cordonedForEdge = row?.cordon_reason === 'edge_down';
+
+  await db.execute(sql`
+    UPDATE ${hosts}
+       SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+             'edgeOk', ${ok ? 'true' : 'false'}, 'edgeCheckedAt', now()::text)
+     WHERE id = ${h.id}
+  `).catch((e: any) => console.warn(`[host-health] edge state ${h.id}: ${e?.message ?? e}`));
+
+  if (!ok && !cordonedForEdge && h.state === 'ready' && anyEdgeHealthy) {
+    await db.execute(sql`
+      UPDATE ${hosts}
+         SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+               'cordoned', 'true', 'cordonReason', 'edge_down', 'cordonedAt', now()::text)
+       WHERE id = ${h.id}
+         AND COALESCE(metadata->>'cordoned', '') <> 'true'
+    `).catch((e: any) => console.warn(`[host-health] edge cordon ${h.id}: ${e?.message ?? e}`));
+  }
+  // Self-heal: the moment the edge answers again, the cordon it caused is lifted.
+  if (ok && cordonedForEdge) {
+    await db.execute(sql`
+      UPDATE ${hosts}
+         SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'cordoned' - 'cordonReason' - 'cordonedAt')
+       WHERE id = ${h.id} AND COALESCE(metadata->>'cordonReason', '') = 'edge_down'
+    `).catch((e: any) => console.warn(`[host-health] edge uncordon ${h.id}: ${e?.message ?? e}`));
+  }
+
+  if (prev === null || prev === ok) return;   // only speak on a transition
+  const planned = h.state === 'quarantined';
+  recordHostEvent({
+    hostId: h.id,
+    kind: ok ? 'edge_reachable' : 'edge_unreachable',
+    severity: ok || planned ? 'info' : 'error',
+    message: ok
+      ? 'host edge proxy (:80) answering again — public previews restored'
+      : planned
+        ? 'quarantined host edge proxy (:80) not answering — expected (operator took it out of service)'
+        : anyEdgeHealthy
+          ? 'host edge proxy (:80) not answering — every preview URL and exposed port on this host is dead; cordoned'
+          : 'host edge proxy (:80) not answering AND no host in the fleet has a healthy edge — NOT cordoning (that would take the whole public datapath out); investigate the edge deploy',
+    context: { anyEdgeHealthy },
+  });
+}
+
+// Does the host's EDGE proxy answer on :80?
+//
+// The :18048 probe above covers exec/files. NOTHING covered the edge, which is
+// the entire public datapath: every preview URL and every exposed sandbox port
+// is served by the per-host edge proxy. A host with a dead edge stays 'ready',
+// keeps taking placements, and 502s every preview on it — invisibly.
+//
+// PROD 2026-08-05: node-2's replacement ran for hours with an EMPTY
+// /etc/platinum/edge-proxy.env. Its edge fell back to :8080 with no database,
+// so it was listening on the wrong port and serving nothing, while the host's
+// 11-check self-test passed, it registered 'ready', and it accepted workloads.
+// The install script hard-requires PT_EDGE_HMAC_SECRET/PT_DATABASE_URL for
+// exactly this reason, but nothing verified the RESULT afterwards.
+//
+// Any HTTP status counts as alive: the edge answers 404 for an unrouted Host
+// header, which is a healthy answer. Only a connection failure/timeout is dead.
+async function probeHostEdge(publicIp: string, timeoutMs = 4000): Promise<boolean> {
+  try {
+    const res = await fetch(`http://${publicIp}/`, {
+      method: 'GET',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: { 'user-agent': 'platinum-cp-edge-probe' },
+    });
+    return typeof res.status === 'number' && res.status > 0;
+  } catch {
+    return false;
+  }
+}
+
 async function probeAllHosts(): Promise<void> {
   // Region scope: a regional CP probes only ITS region's hosts. probeHostProxy
   // dials the host's internal_ip (region-local, private-network) — a US CP probing
@@ -56,8 +144,21 @@ async function probeAllHosts(): Promise<void> {
     }
   }
 
+  // Edge health, probed for every host FIRST so the cordon decision below can
+  // see the whole fleet at once. Cordoning a host whose edge is down is only
+  // safe while some OTHER host can still serve the public datapath — a bad edge
+  // deploy that breaks every host at once must not cordon the entire fleet and
+  // turn a degradation into a total outage.
+  const edgeOk = new Map<string, boolean>();
   await Promise.all(rows.map(async (h) => {
     if (!h.public_ip) return;
+    edgeOk.set(h.id, await probeHostEdge(h.public_ip));
+  }));
+  const anyEdgeHealthy = [...edgeOk.values()].some(Boolean);
+
+  await Promise.all(rows.map(async (h) => {
+    if (!h.public_ip) return;
+    await reconcileEdgeHealth(h, edgeOk.get(h.id) ?? true, anyEdgeHealthy);
     const reachable = await probeHostProxy(h.public_ip, 4000, h.internal_ip);
     // Dedicated CP-owned columns — never touched by the heartbeat's metadata write.
     await db.execute(sql`

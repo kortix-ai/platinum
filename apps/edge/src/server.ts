@@ -23,7 +23,20 @@ const PORT = parseInt(process.env.EDGE_PORT ?? '8080');
 // (small per-query parse cost). The timeouts stop a slow query from pinning a
 // pooled connection forever and exhausting the shared connection budget.
 const DB = postgres(process.env.DATABASE_URL ?? 'postgres://platinum_admin:devpass_change_me@127.0.0.1:5432/platinum', {
-  max: parseInt(process.env.EDGE_DB_POOL_MAX ?? '16'),
+  // 2, not 16. This pool is PER HOST and multiplies by fleet size, against a
+  // server whose max_connections is 25. Three hosts at the old ceiling is 48
+  // potential connections — more than the whole budget, before the CP takes its
+  // share. That is exactly the shape of the 2026-08-04 READ-ONLY outage, where
+  // our own oversubscription (a pool of 40 vs 25) made PgBouncer lose its auth
+  // connection and start serving a read-only replica; pg_is_in_recovery() lied
+  // and /health stayed green throughout.
+  //
+  // The edge only ever runs TWO queries: a route lookup (trivial indexed) and a
+  // 30s token_revocations poll. Two connections cover both with headroom, and
+  // postgres.js opens lazily and reaps at idle_timeout, so the steady state is
+  // ~1. The ceiling is what matters here, and it must not scale the fleet into
+  // the database's limit.
+  max: parseInt(process.env.EDGE_DB_POOL_MAX ?? '2'),
   idle_timeout: 30,
   max_lifetime: 60 * 30,
   connect_timeout: 5,

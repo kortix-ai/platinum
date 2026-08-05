@@ -1566,6 +1566,10 @@ async function cycle(): Promise<void> {
            -- Probation is lifted only by verifyProbationHosts(), which boots a
            -- real sandbox on the host and requires it to succeed.
            AND COALESCE(h.metadata->>'cordonReason', '') <> 'probation'
+           -- Nor an edge cordon: boot health and disk say nothing about whether
+           -- the host's edge proxy answers on :80. It is lifted by the edge
+           -- probe in hostHealth.ts the moment the proxy responds again.
+           AND COALESCE(h.metadata->>'cordonReason', '') <> 'edge_down'
            AND ${regionScope(sql`h.region`)}
       )
       UPDATE hosts h
