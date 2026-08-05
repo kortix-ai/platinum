@@ -74,62 +74,42 @@ function stripEchoedDockerfile(logs: string): string {
     .join('\n');
 }
 
+/**
+ * The denylist, as DATA rather than a wall of `||`.
+ *
+ * Every entry carries a `sample`: the canonical text that must match it. That is
+ * not documentation — buildRetry.test.ts iterates this array and, for each entry,
+ * asserts BOTH directions:
+ *
+ *   - the sample inside an ECHOED Dockerfile instruction  -> NOT terminal
+ *   - the sample in real builder OUTPUT                   -> terminal
+ *
+ * So a pattern added later is fenced automatically. That matters because this
+ * denylist matches USER-CONTROLLED TEXT — a build log contains the customer's own
+ * Dockerfile, their package manager's chatter, their filenames — and on
+ * 2026-08-05 exactly that bit us: `/unsupported .* arch/` matched the string
+ * "unsupported uv architecture" inside an echoed `case` arm that never ran, and a
+ * build that had merely stalled on apt was marked non-retryable.
+ *
+ * Adding an entry without a sample fails to compile; adding one whose sample is
+ * matchable from echoed source fails the test. Neither can be forgotten.
+ */
+export const TERMINAL_BUILD_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; sample: string }> = [
+  { name: 'boot_test', re: /failed boot test|\[boot-test\] failed/, sample: 'failed boot test' },
+  { name: 'bad_image_ref', re: /invalid reference format|manifest unknown|name unknown|unauthorized: authentication required|requested access to the resource is denied|repository name must be lowercase/, sample: 'invalid reference format' },
+  { name: 'eperm_or_arch', re: /operation not permitted|unsupported architecture|unsupported .* arch/, sample: 'operation not permitted' },
+  { name: 'disk_full', re: /no space left on device|enospc/, sample: 'no space left on device' },
+  { name: 'git_auth', re: /repository not found|could not read username|authentication failed|access denied|permission denied \(publickey\)|invalid username or password/, sample: 'repository not found' },
+  { name: 'missing_copy_source', re: /copier: stat:[^\n]*no such file or directory/, sample: 'copier: stat: /x/y: no such file or directory' },
+  { name: 'dockerfile_syntax', re: /dockerfile parse error|unknown instruction|unknown flag:/, sample: 'dockerfile parse error' },
+  { name: 'base_image_unusable', re: /did not resolve to an alias|unsupported image-specific operation on artifact/, sample: 'did not resolve to an alias' },
+  { name: 'esm_missing_export', re: /does not provide an export named/, sample: "does not provide an export named 'getOAuthApiKey'" },
+  { name: 'pip_no_record', re: /record file not found/, sample: 'record file not found' },
+];
+
 export function isTerminalBuildFailure(errorMessage?: string | null, buildLogs?: string | null): boolean {
   const s = `${errorMessage ?? ''}\n${stripEchoedDockerfile(buildLogs ?? '')}`.toLowerCase();
-  return (
-    // Rootfs built but won't boot. The host ALREADY retries the boot internally
-    // (bootTestAttempts in boottest.go) before declaring this, so it's almost always
-    // a real rootfs defect — rebuilding the whole image to re-boot-test is wasteful.
-    /failed boot test|\[boot-test\] failed/.test(s) ||
-    // Malformed / non-existent / unauthorized image reference — a user typo or a bad
-    // pin (e.g. "python:3-13:slim" → invalid reference format). A rerun can't fix it.
-    /invalid reference format|manifest unknown|name unknown|unauthorized: authentication required|requested access to the resource is denied|repository name must be lowercase/.test(s) ||
-    // Deterministic Dockerfile/permission bug: a non-root USER rm-ing a root-owned file
-    // in sticky /tmp is EPERM every time (the 2026-07-24 rm-EPERM bucket); a tripped
-    // arch guard is deterministic too.
-    /operation not permitted|unsupported architecture|unsupported .* arch/.test(s) ||
-    // Disk full: the SAME host will fail the rerun immediately — this needs operator
-    // GC or a different host, not a blind retry against the same full disk.
-    /no space left on device|enospc/.test(s) ||
-    // The SOURCE REPO doesn't exist / won't authenticate. Measured on prod
-    // 2026-07-25: every one of the 10 git-clone build failures in 14 days was
-    // `remote: Repository not found.` from the warm-repo bake step cloning the
-    // caller's own git endpoint. A missing repo is missing on attempt 3 too, so
-    // the denylist default (retry) burned ~20 extra builds — 6-9 minutes of
-    // build capacity each — and delayed the real signal by two more attempts.
-    // Deliberately anchored on git's own wording so a NETWORK blip against the
-    // same endpoint ("Could not resolve host", "Connection timed out", 503)
-    // still retries: those are transient, a 404 is not.
-    /repository not found|could not read username|authentication failed|access denied|permission denied \(publickey\)|invalid username or password/.test(s) ||
-    // A COPY/ADD source that isn't in the build context. The context is the SAME
-    // tarball on every attempt, so a missing source is missing on attempt 3 too.
-    // Anchored on buildah's own `copier: stat:` wording rather than the bare
-    // "no such file or directory", which also shows up inside RUN steps where a
-    // rerun genuinely can help. Measured 2026-07-29: a Dockerfile heredoc
-    // (`COPY <<'TAG' /dst`) makes buildah 1.33 look for a literal file named
-    // `<<TAG`, and that burned three ~9-minute attempts before reporting only
-    // "build failed". Heredocs are now expanded before the build (heredoc.go);
-    // this keeps any OTHER missing-source from costing 27 minutes to learn.
-    /copier: stat:[^\n]*no such file or directory/.test(s) ||
-    // Containerfile syntax the builder cannot parse — deterministic by nature.
-    /dockerfile parse error|unknown instruction|unknown flag:/.test(s) ||
-    // The BASE IMAGE reference itself is unusable. Measured on the prod failure
-    // corpus 2026-07-30 (48 failures, 21 days) — both of these burned three
-    // ~6-9 minute attempts to re-learn something the input settled:
-    //   FROM python312            → short-name never resolves; registries.conf
-    //                               is identical on the next attempt.
-    //   FROM docker.io/ai/qwen3   → an AI-model OCI artifact, not a runnable
-    //                               image; its media type will not change.
-    /did not resolve to an alias|unsupported image-specific operation on artifact/.test(s) ||
-    // An ESM binding that the resolved package genuinely does not export. Both
-    // versions are PINNED in the Dockerfile, so every attempt resolves the same
-    // two packages and fails identically (prod: pi-coding-agent@0.80.6 importing
-    // getOAuthApiKey from pi-ai@0.80.6).
-    /does not provide an export named/.test(s) ||
-    // pip asked to replace a package the DISTRO installed, so there is no RECORD
-    // to uninstall. The base image is the same next attempt.
-    /record file not found/.test(s)
-  );
+  return TERMINAL_BUILD_PATTERNS.some((p) => p.re.test(s));
 }
 
 /**

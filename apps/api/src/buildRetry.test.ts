@@ -6,7 +6,7 @@
 // customer-visible build-failure rate returns; these assertions catch that.
 
 import { test, expect, describe } from 'bun:test';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion } from './buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion, TERMINAL_BUILD_PATTERNS } from './buildRetry';
 
 test('build retry budget is >1 (never silently reverts to no-retry)', () => {
   expect(BUILD_MAX_ATTEMPTS).toBeGreaterThan(1);
@@ -334,5 +334,60 @@ describe('a Dockerfile that mentions a terminal phrase is still retryable', () =
 
   test('a hung build with a clean log stays retryable', () => {
     expect(isTerminalBuildFailure(HUNG, 'STEP 1/2: RUN apt-get update\nGet:1 ...')).toBe(false);
+  });
+});
+
+// ── THE FENCE: every denylist pattern, present and future ───────────────────
+//
+// This iterates TERMINAL_BUILD_PATTERNS itself, so a pattern added next year is
+// covered the moment it is written. That is the point: the 2026-08-05 bug was
+// not "someone wrote a bad regex", it was "this denylist matches USER-CONTROLLED
+// TEXT and nothing checked that". A build log contains the customer's own
+// Dockerfile, their package manager's chatter, their filenames.
+//
+// For each entry we assert BOTH directions, because either failure is expensive:
+//   - matched from echoed source   -> a transient failure is never retried
+//   - not matched in real output   -> three attempts wasted re-learning a
+//                                     deterministic failure (~9 min each)
+describe('no denylist pattern can be tripped by echoed Dockerfile source', () => {
+  test('the denylist is non-empty and every entry carries a sample', () => {
+    // Guards the guard: an empty list would make every assertion below vacuous.
+    expect(TERMINAL_BUILD_PATTERNS.length).toBeGreaterThanOrEqual(10);
+    for (const p of TERMINAL_BUILD_PATTERNS) {
+      expect(p.sample.length, `${p.name} needs a sample`).toBeGreaterThan(0);
+    }
+  });
+
+  test('every sample really does match its own pattern', () => {
+    // If a sample drifts from its regex the two tests below pass vacuously.
+    for (const p of TERMINAL_BUILD_PATTERNS) {
+      expect(p.re.test(p.sample.toLowerCase()), `${p.name}: sample no longer matches`).toBe(true);
+    }
+  });
+
+  for (const p of TERMINAL_BUILD_PATTERNS) {
+    test(`[${p.name}] is IGNORED inside an echoed STEP instruction`, () => {
+      // A defensive Dockerfile legitimately contains these strings — in an echo,
+      // a comment, a guard clause. It must not doom its own build.
+      const logs = [
+        'STEP 1/9: FROM ubuntu:22.04',
+        `STEP 2/9: RUN if [ -z "$OK" ]; then echo "${p.sample}" >&2; exit 1; fi`,
+        'Get:1 http://archive.ubuntu.com/ubuntu jammy InRelease [270 kB]',
+      ].join('\n');
+      expect(isTerminalBuildFailure('podman build: build killed: exceeded active-time ceiling', logs)).toBe(false);
+    });
+
+    test(`[${p.name}] is still CAUGHT in real builder output`, () => {
+      // The line this must not cross: stripping echoes must not blind the
+      // classifier to an actual deterministic failure.
+      const logs = ['STEP 2/9: RUN do-something', p.sample].join('\n');
+      expect(isTerminalBuildFailure(null, logs)).toBe(true);
+    });
+  }
+
+  test('and in errorMessage, which is the builder\'s own verdict', () => {
+    for (const p of TERMINAL_BUILD_PATTERNS) {
+      expect(isTerminalBuildFailure(p.sample, 'STEP 1/2: RUN echo hi')).toBe(true);
+    }
   });
 });
