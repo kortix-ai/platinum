@@ -407,12 +407,26 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   if (m.failedCommands >= cfg.failedCountThreshold)
     alerts.push({ key: 'failed_commands', severity: 'warning', count: m.failedCommands,
       message: `${m.failedCommands} host command(s) failed in the last ${cfg.failedWindowMin}m` });
-  // 80%: enough room left to shed a pool or restart a colour before writes die.
-  // Hardcoded, not a knob — the failure past this point is total and silent, so
-  // there is no environment where a laxer threshold is the right answer.
-  if (m.dbConnPctUsed >= 80)
+  // 92%, not 80% — and the difference matters more than the number.
+  //
+  // 80% looked right on paper and would have PAGED CONTINUOUSLY: on the prod
+  // PS-10 the provider's own processes (an unnamed pool, Patroni's heartbeat and
+  // REST API, two replication streams) hold 16 of 25 connections, so ~80% IS the
+  // healthy baseline. This control plane holds 3 and each host's edge proxy 1.
+  // An alert that fires on the steady state is the noise that trains people to
+  // ignore the channel — the same mistake as the advisory duplicate-IP page.
+  //
+  // 92% of 25 is 23, leaving ~2 slots: enough to shed a pool or restart a colour,
+  // and far enough above baseline that firing means something actually changed.
+  // Hardcoded, not a knob: past this point the failure is total and silent, so no
+  // environment wants a laxer value.
+  //
+  // If this fires steadily rather than transiently, the answer is not a higher
+  // threshold — it is a bigger database. 16 of 25 going to the provider leaves
+  // very little for a CP plus a per-host edge proxy.
+  if (m.dbConnPctUsed >= 92)
     alerts.push({ key: 'db_conn_headroom', severity: 'critical', count: m.dbConnPctUsed,
-      message: `database connections ${m.dbConnPctUsed}% of max_connections — at 100% PgBouncer loses its auth `
+      message: `database connections ${m.dbConnPctUsed}% of max_connections (baseline is ~80%: the provider holds 16 of 25) — at 100% PgBouncer loses its auth `
         + `connection and serves the READ-ONLY REPLICA, which fails every write with SQLSTATE 25006 while `
         + `pg_is_in_recovery() still says primary and /health stays green. Check pg_stat_activity by `
         + `application_name (prod incident 2026-08-04)` });
