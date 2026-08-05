@@ -94,6 +94,45 @@ describe('a dead edge takes the host out of scheduling', () => {
   });
 });
 
+describe('the edge state write actually executes', () => {
+  // The predicate tests below pass whether or not the WRITE works. It did not:
+  // shipped 2026-08-05 with a bare bound parameter inside jsonb_build_object(),
+  // which Postgres rejects with "could not determine data type of parameter $1".
+  // The caller .catch()es and logs, so the probe was silently inert in prod —
+  // edgeOk never written, containment never able to fire. Execute the real
+  // statement so a missing cast fails here instead of in production.
+  dbTest('the edgeOk write is accepted by Postgres (needs the ::text cast)', async () => {
+    await resetHost();
+    for (const ok of [true, false]) {
+      await pg!`
+        UPDATE hosts
+           SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+                 'edgeOk', ${ok ? 'true' : 'false'}::text, 'edgeCheckedAt', now()::text)
+         WHERE id = ${HOST}`;
+      const [row] = await pg!`SELECT metadata->>'edgeOk' AS ok, metadata->>'edgeCheckedAt' AS at FROM hosts WHERE id = ${HOST}`;
+      expect(row.ok).toBe(ok ? 'true' : 'false');
+      expect(row.at).toBeTruthy();
+    }
+  });
+
+  dbTest('the cordon and uncordon writes execute too', async () => {
+    await resetHost();
+    await pg!`
+      UPDATE hosts
+         SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+               'cordoned', 'true', 'cordonReason', 'edge_down', 'cordonedAt', now()::text)
+       WHERE id = ${HOST} AND COALESCE(metadata->>'cordoned', '') <> 'true'`;
+    let [row] = await pg!`SELECT metadata->>'cordonReason' AS r FROM hosts WHERE id = ${HOST}`;
+    expect(row.r).toBe('edge_down');
+    await pg!`
+      UPDATE hosts
+         SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'cordoned' - 'cordonReason' - 'cordonedAt')
+       WHERE id = ${HOST} AND COALESCE(metadata->>'cordonReason', '') = 'edge_down'`;
+    [row] = await pg!`SELECT metadata->>'cordonReason' AS r FROM hosts WHERE id = ${HOST}`;
+    expect(row.r).toBeNull();
+  });
+});
+
 describe('the generic auto-uncordon must not clear it', () => {
   // That sweep clears on the ABSENCE of failed_start events, which says nothing
   // about whether :80 answers. Only the edge probe may lift an edge cordon.

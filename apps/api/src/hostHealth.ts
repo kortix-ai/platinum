@@ -53,10 +53,16 @@ async function reconcileEdgeHealth(
   const prev = !row || row.prev === '' ? null : row.prev === 'true';
   const cordonedForEdge = row?.cordon_reason === 'edge_down';
 
+  // ::text is REQUIRED on the bound parameter. Inside jsonb_build_object()
+  // Postgres cannot infer a bare $1's type and fails the whole statement with
+  // "could not determine data type of parameter $1" — which the .catch() below
+  // then swallows into a log line, leaving the probe silently inert. Caught on
+  // prod within minutes of deploy: every host logged it and edgeOk was never
+  // written, so the containment would never have fired.
   await db.execute(sql`
     UPDATE ${hosts}
        SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
-             'edgeOk', ${ok ? 'true' : 'false'}, 'edgeCheckedAt', now()::text)
+             'edgeOk', ${ok ? 'true' : 'false'}::text, 'edgeCheckedAt', now()::text)
      WHERE id = ${h.id}
   `).catch((e: any) => console.warn(`[host-health] edge state ${h.id}: ${e?.message ?? e}`));
 
