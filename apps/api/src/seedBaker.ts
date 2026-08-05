@@ -516,13 +516,34 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
       : `deadline ${builderDeadlineMs/1000}s exceeded (state=${row?.state ?? 'unknown'})`;
     console.warn(`[seed-baker] builder ${builderId} on host=${placement.hostId} did not reach running after ${elapsed}ms — ${reason}`);
     const { recordHostEvent } = await import('./hostEvents');
+    // ONE failed bake is not an incident. These builders are internal
+    // (org_pool_warm_internal), nothing customer-facing depends on a given
+    // attempt, and the bake retries on the next maintain tick — on a different
+    // host, since the per-host backoff steers it away. Paging on each one is
+    // how five alerts fired inside 60 seconds on 2026-08-05 when a single host
+    // came back unproven: noise that buried the actual finding.
+    //
+    // What IS worth a human: the same snapshot failing over and over, because
+    // then the seed never bakes and forks stay cold. So count recent failures
+    // for THIS snapshot and escalate only once it is clearly not transient.
+    // Same philosophy as cmd_failed_benign — 'warn' keeps it in the incident
+    // timeline without paging.
+    const prior = await db.execute(sql`
+      SELECT count(*)::int AS n
+        FROM host_events
+       WHERE kind = 'warm_pool_fail'
+         AND context->>'snapshotName' = ${cfg.snapshotName}
+         AND ts > now() - interval '1 hour'`);
+    const persistent = Number((prior as any[])[0]?.n ?? 0) >= 2;   // this one makes 3
     recordHostEvent({
       hostId: placement.hostId,
       sandboxId: builderId,
       kind: 'warm_pool_fail',
-      severity: 'error',
-      message: `warm-pool builder for ${cfg.snapshotName} failed: ${reason}`,
-      context: { snapshotName: cfg.snapshotName, elapsedMs: elapsed, deadlineMs: builderDeadlineMs },
+      severity: persistent ? 'error' : 'warn',
+      message: persistent
+        ? `warm-pool builder for ${cfg.snapshotName} failed repeatedly (3+ in 1h): ${reason}`
+        : `warm-pool builder for ${cfg.snapshotName} failed: ${reason} (will retry)`,
+      context: { snapshotName: cfg.snapshotName, elapsedMs: elapsed, deadlineMs: builderDeadlineMs, persistent },
     });
     // CRITICAL: if waitState returned false due to deadline (state still
     // 'provisioning'), the CH process is STILL ALIVE on the host eating
