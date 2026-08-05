@@ -205,9 +205,16 @@ export async function execInvm(sandboxId: string, cmd: string[], timeoutMs = 300
 // just fetched on demand. Returns null when the probe could not reach the guest;
 // null must read as "no opinion" so a cached verdict is never regressed by a
 // transient failure.
+// 2500ms, not 1200. The host's own guestProbe budgets 2s to dial + 2s to read,
+// and during a cold boot the guest is busy enough that a 1.2s ceiling times out
+// intermittently — the probe then returns null, we silently fall back to the 30s
+// heartbeat, and the lag reappears at random. Measured on prod: 11.4s on one
+// boot and 29.6s (i.e. straight back to heartbeat timing) on the very next.
+// This ceiling only ever applies to a young sandbox whose readiness is pending,
+// and it is spent to avoid a 30s wait.
 export async function probeReadinessInvm(
   sandboxId: string,
-  timeoutMs = 1200,
+  timeoutMs = 2500,
 ): Promise<{ alive: boolean; runtimeReady: boolean | null; runtimeReason: string | null } | null> {
   try {
     const r = await rpcJSON<{ ok: boolean; runtimeReady?: boolean; runtimeReason?: string }>(
