@@ -142,7 +142,32 @@ curl -sf -A 'platinum-qa/0.1' "$API/v1/sandboxes/$SBX/files?path=/qa/out/flow.mp
 
 On failure also pull `/qa/out/fail.png`.
 
-## 4. Report to Slack
+## 4. Report
+
+Report where the work lives. A mission that came from Slack answers in that thread; a fix you opened a PR for gets the recording **on the PR**, so a reviewer sees the flow without leaving the diff. Do both when both apply.
+
+### On a pull request
+
+GitHub renders a GIF inline but shows an mp4 as a plain link, so attach the GIF and link the mp4. The harness already produced `/qa/out/flow.gif` (sized under GitHub's 10MB image ceiling — `status.json.gif` tells you the bytes; if it's null, post the mp4 as a link and say so).
+
+Recordings live on the `qa-recordings` release so no video ever lands in git history:
+
+```sh
+. /workspace/.kortix/scripts/agent-kortix-github-auth      # required before any gh mutation
+gh release view qa-recordings -R kortix-ai/platinum >/dev/null 2>&1 || \
+  gh release create qa-recordings -R kortix-ai/platinum --prerelease \
+    --title "QA flow recordings" --notes "flowcheck evidence; safe to prune."
+gh release upload qa-recordings -R kortix-ai/platinum "/tmp/$RUN.gif" --clobber
+gh pr comment "$PR" -R kortix-ai/platinum --body "**PASS** — <flow>. <what a user experiences>.
+
+![flow](https://github.com/kortix-ai/platinum/releases/download/qa-recordings/$RUN.gif)
+
+Recorded on dev in a throwaway sandbox, then deleted."
+```
+
+Name the asset after the run (`$RUN.gif`) so it never collides with another mission's. The repo is private, so the image loads for anyone signed in who can see the PR — which is exactly the intended audience.
+
+### In Slack
 
 Called from a thread — reply there (this is your one `slack send` for the turn):
 
@@ -177,6 +202,7 @@ Anything the flow itself created inside the product (templates, sandboxes, keys 
 ## 6. Fix loop (when FAIL)
 
 - The bug is yours. Fix it in your session workspace on its branch, verify (typecheck + affected tests + re-record the SAME flow against the fix when feasible), open a CR/PR.
+- Put the recording on that PR (step 4) — the before/after of a fix is the most useful thing a reviewer can see. If you re-recorded after the fix, attach the passing run and say what the failing one did.
 - Branch verify without waiting for a deploy: spawn ONE extra sandbox (cpu 4 / ram_mb 8192, same auto_* knobs), run the branch's full stack inside it with zero hosts — local Postgres + `bun run db:migrate` + API (`bun run dev`, `PT_PRODUCTION` unset, never the dev DATABASE_URL or dev S3 creds) + web (`NEXT_PUBLIC_API_ORIGIN=http://localhost:3001`) — and point the recorder at it. Sandbox creates 503 "no capacity" there by design; UI/auth/template-CRUD flows all work.
 - NEVER merge. A human replies "merge it" in the thread; only then merge.
 - Post the CR link as a thread reply to your Slack report.

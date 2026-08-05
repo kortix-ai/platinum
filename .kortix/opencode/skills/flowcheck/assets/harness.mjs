@@ -188,6 +188,29 @@ try {
   } catch {}
 }
 
+// GitHub renders a GIF inline in a PR comment but treats an mp4 as a link, so a
+// PR-bound report needs both. Keep it under GitHub's 10MB image ceiling by
+// stepping the width down until it fits.
+let gif = null;
+if (fs.existsSync(`${OUT}/flow.mp4`)) {
+  for (const [w, fps] of [[900, 10], [720, 8], [560, 6]]) {
+    try {
+      const filters = `fps=${fps},scale=${w}:-1:flags=lanczos`;
+      execFileSync('ffmpeg', ['-y', '-i', `${OUT}/flow.mp4`, '-vf', `${filters},palettegen=stats_mode=diff`,
+        `${OUT}/palette.png`], { stdio: 'ignore' });
+      execFileSync('ffmpeg', ['-y', '-i', `${OUT}/flow.mp4`, '-i', `${OUT}/palette.png`,
+        '-lavfi', `${filters}[x];[x][1:v]paletteuse=dither=bayer:bayer_scale=3`,
+        '-loop', '0', `${OUT}/flow.gif`], { stdio: 'ignore' });
+      const bytes = fs.statSync(`${OUT}/flow.gif`).size;
+      if (bytes <= 9_500_000) { gif = { path: `${OUT}/flow.gif`, bytes, width: w, fps }; break; }
+    } catch (e) {
+      fs.appendFileSync(`${OUT}/steps.log`, `gif encode failed at ${w}px: ${e}\n`);
+      break;
+    }
+  }
+  try { fs.rmSync(`${OUT}/palette.png`, { force: true }); } catch {}
+}
+
 // Known-benign: the dashboard probes /v1/auth/me before a session cookie exists,
 // so the login screen ALWAYS emits 401s. Split them out instead of making every
 // verdict argue about them.
@@ -201,6 +224,7 @@ fs.writeFileSync(`${OUT}/status.json`, JSON.stringify({
   error,
   duration_ms: Date.now() - started,
   cut,
+  gif,              // {path,bytes,width,fps} — inline-playable in a GitHub PR comment
   steps,
   console_errors: consoleErrors.slice(0, 50),
   network_errors: realNet.slice(0, 50),
