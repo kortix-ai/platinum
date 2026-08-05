@@ -4164,7 +4164,7 @@ func reserveIPsFromLiveCH() {
 	if err != nil {
 		// Fail LOUD and do not proceed silently: allocating from an empty pool
 		// is precisely how duplicates are minted.
-		log.Printf("[host-agent] WARNING: /proc unreadable (%v) — cannot reserve in-use IPs; " +
+		log.Printf("[host-agent] WARNING: /proc unreadable (%v) — cannot reserve in-use IPs; "+
 			"a new sandbox may collide with a running one", err)
 		return
 	}
