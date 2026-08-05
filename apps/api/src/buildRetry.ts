@@ -129,6 +129,30 @@ export function isTerminalBuildFailure(errorMessage?: string | null, buildLogs?:
 export function isBenignCommandFailure(op?: string | null, errorMessage?: string | null): boolean {
   if (!op || !errorMessage) return false;
   const msg = errorMessage.toLowerCase();
+
+  // A CREATE whose sandbox was DELETED while it was still building.
+  //
+  // create is asynchronous on the host: clone the rootfs, grow it, boot CH. A
+  // user (or a test, or an SDK doing create-then-cancel) can DELETE inside that
+  // window, and delete removes the jail directory. The next step then fails on a
+  // path that no longer exists:
+  //
+  //   grow rootfs resize2fs 40G: open: No such file or directory while opening
+  //   /var/platinum/data/vms/sbx_.../rootfs.ext4
+  //
+  // Nothing is broken — the sandbox was deliberately destroyed and the work was
+  // correctly abandoned. Observed on prod 2026-08-05: three creates deleted
+  // within ONE SECOND each raised a failed_start plus a cmd_failed page. Same
+  // disease as the backup race below: an alert that fires on healthy behaviour
+  // trains people to ignore the channel.
+  //
+  // Narrow on purpose — it must name the vanished JAIL PATH. A resize2fs that
+  // fails for any other reason (ENOSPC, a corrupt fs) is still a real failure
+  // that cost a user their sandbox.
+  if (op === 'sandbox.create' || op === 'sandbox.restore_clone' || op === 'sandbox.fork') {
+    if (/no such file or directory/.test(msg) && /\/vms\/sbx_[a-z0-9]+/i.test(msg)) return true;
+  }
+
   // Only the background-copy ops: a user never waits on these.
   if (op !== 'sandbox.backup') return false;
   return /not running on this host|no api\.sock|sandbox .* not running/.test(msg);

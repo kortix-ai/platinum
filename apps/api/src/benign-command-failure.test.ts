@@ -59,3 +59,45 @@ describe('benign command failures', () => {
     expect(isBenignCommandFailure(undefined, undefined)).toBe(false);
   });
 });
+
+// ── create cancelled mid-flight (prod 2026-08-05) ───────────────────────────
+//
+// create is asynchronous on the host: clone rootfs, grow it, boot CH. A DELETE
+// inside that window removes the jail directory, so the next step fails on a
+// path that no longer exists. Three creates deleted within ONE SECOND each
+// raised a failed_start plus a cmd_failed page, for sandboxes that were
+// deliberately destroyed.
+describe('a create whose sandbox was deleted while it was still building', () => {
+  const REAL = 'grow rootfs resize2fs 40G: exit status 1: resize2fs 1.47.0 (5-Feb-2023)\n'
+    + 'open: No such file or directory while opening '
+    + '/var/platinum/data/vms/sbx_01KZ7JEQNHNNZ3D0NGPN7R1NTD/rootfs.ext4';
+
+  test('the verbatim production error is benign', () => {
+    expect(isBenignCommandFailure('sandbox.create', REAL)).toBe(true);
+  });
+
+  test('the clone and fork paths race the same way', () => {
+    expect(isBenignCommandFailure('sandbox.restore_clone', REAL)).toBe(true);
+    expect(isBenignCommandFailure('sandbox.fork', REAL)).toBe(true);
+  });
+
+  test('a resize2fs failure that is NOT a vanished jail stays an ERROR', () => {
+    // The line this must not cross. ENOSPC or a corrupt filesystem cost a user
+    // their sandbox and have to keep paging.
+    expect(isBenignCommandFailure('sandbox.create',
+      'grow rootfs truncate 40G: no space left on device')).toBe(false);
+    expect(isBenignCommandFailure('sandbox.create',
+      'grow rootfs resize2fs 40G: exit status 1: The filesystem is already 10485760 blocks long')).toBe(false);
+  });
+
+  test('"no such file" WITHOUT a sandbox jail path is still an error', () => {
+    // Requiring the /vms/sbx_… path is what keeps this narrow: a missing kernel
+    // or template is a broken host, not a cancelled create.
+    expect(isBenignCommandFailure('sandbox.create',
+      'open: No such file or directory while opening /var/platinum/data/kernels/vmlinux')).toBe(false);
+  });
+
+  test('exec is never benign — a user was waiting on it', () => {
+    expect(isBenignCommandFailure('sandbox.exec', REAL)).toBe(false);
+  });
+});
