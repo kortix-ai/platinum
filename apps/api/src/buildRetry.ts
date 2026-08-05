@@ -45,8 +45,37 @@ export function isBuildOp(op?: string | null): boolean {
 // Reads BOTH the wrapped errorMessage ("podman build: exit status 1") and the last
 // 32 KiB of buildLogs (which carries the real failing line — the dispatcher packs it
 // into result.buildLogs on failure), because the real cause lives in the logs.
+/**
+ * The builder ECHOES each Dockerfile instruction before running it:
+ *
+ *   STEP 8/39: RUN case "$(uname -m)" in x86_64) ... ;; *) echo "unsupported uv
+ *   architecture: $(uname -m)" >&2; exit 1 ;; esac
+ *
+ * That is SOURCE, not output — the `*)` arm above never ran, the architecture
+ * was fine, and the build went on for another 31 steps. But the denylist below
+ * substring-matches the whole log, so `/unsupported .* arch/` hit the echoed
+ * text and marked the build terminal.
+ *
+ * Measured on prod 2026-08-05: a Kortix build hung 45 minutes on an apt stall
+ * reaching archive.ubuntu.com — textbook transient, exactly what the retry
+ * exists for — and was never retried because its own Dockerfile contained a
+ * defensive error string. Any Dockerfile that says "no space left on device",
+ * "permission denied" or "unsupported architecture" in an echo, a comment or a
+ * guard clause silently makes its builds non-retryable.
+ *
+ * So strip the echoed instructions before matching. A REAL deterministic failure
+ * appears in the builder's own output or the error message, never only inside
+ * the text of a command that was about to run.
+ */
+function stripEchoedDockerfile(logs: string): string {
+  return logs
+    .split('\n')
+    .filter((line) => !/^STEP\s+\d+\/\d+:/i.test(line.trimStart()))
+    .join('\n');
+}
+
 export function isTerminalBuildFailure(errorMessage?: string | null, buildLogs?: string | null): boolean {
-  const s = `${errorMessage ?? ''}\n${buildLogs ?? ''}`.toLowerCase();
+  const s = `${errorMessage ?? ''}\n${stripEchoedDockerfile(buildLogs ?? '')}`.toLowerCase();
   return (
     // Rootfs built but won't boot. The host ALREADY retries the boot internally
     // (bootTestAttempts in boottest.go) before declaring this, so it's almost always

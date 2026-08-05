@@ -277,3 +277,62 @@ describe('deterministic failures measured on the prod corpus', () => {
     expect(isTerminalBuildFailure(null, null)).toBe(false);
   });
 });
+
+// ── echoed Dockerfile source must not decide retryability (prod 2026-08-05) ──
+//
+// The builder prints each instruction before running it:
+//   STEP 8/39: RUN case "$(uname -m)" in x86_64) ... ;; *) echo "unsupported uv
+//   architecture: $(uname -m)" >&2; exit 1 ;; esac
+// That `*)` arm never ran — the architecture was fine and the build continued for
+// another 31 steps. But the denylist substring-matched the whole log, so a
+// Kortix build that hung 45 minutes on an apt stall reaching archive.ubuntu.com
+// (textbook transient) was marked terminal and never retried.
+describe('a Dockerfile that mentions a terminal phrase is still retryable', () => {
+  const HUNG = 'podman build: build killed: exceeded active-time ceiling 45m0s '
+    + '(active≈45m0s, wall=45m0s, paused excluded) — treated as hung; signal: killed';
+
+  test('the verbatim production case is NOT terminal', () => {
+    const logs = [
+      'STEP 7/39: USER kortix',
+      'STEP 8/39: RUN case "$(uname -m)" in       x86_64) uv_arch=x86_64 ;;'
+        + '       *) echo "unsupported uv architecture: $(uname -m)" >&2; exit 1 ;;     esac',
+      'Get:1 http://archive.ubuntu.com/ubuntu jammy InRelease [270 kB]',
+      'Ign:1 http://archive.ubuntu.com/ubuntu jammy InRelease',
+    ].join('\n');
+    expect(isTerminalBuildFailure(HUNG, logs)).toBe(false);
+  });
+
+  test('every denylist phrase is ignored when it appears only in an echoed STEP', () => {
+    // A defensive Dockerfile can legitimately contain any of these strings.
+    for (const phrase of [
+      'no space left on device',
+      'operation not permitted',
+      'unsupported architecture',
+      'repository not found',
+      'permission denied (publickey)',
+      'dockerfile parse error',
+    ]) {
+      const logs = `STEP 3/12: RUN echo "${phrase}" >&2 && exit 1\nsome real output\n`;
+      expect(isTerminalBuildFailure(HUNG, logs)).toBe(false);
+    }
+  });
+
+  test('the SAME phrase in real builder OUTPUT is still terminal', () => {
+    // The line this must not cross: stripping echoes must not blind us to an
+    // actual deterministic failure.
+    expect(isTerminalBuildFailure(null,
+      'STEP 3/12: RUN dd if=/dev/zero of=/big\nerror: no space left on device')).toBe(true);
+    expect(isTerminalBuildFailure(null,
+      'STEP 4/12: RUN rm -rf /tmp/x\nrm: cannot remove: operation not permitted')).toBe(true);
+  });
+
+  test('an errorMessage is always honoured, echoes or not', () => {
+    // errorMessage is the builder's own verdict, never Dockerfile text.
+    expect(isTerminalBuildFailure('podman build: no space left on device',
+      'STEP 1/2: RUN echo hi')).toBe(true);
+  });
+
+  test('a hung build with a clean log stays retryable', () => {
+    expect(isTerminalBuildFailure(HUNG, 'STEP 1/2: RUN apt-get update\nGet:1 ...')).toBe(false);
+  });
+});
