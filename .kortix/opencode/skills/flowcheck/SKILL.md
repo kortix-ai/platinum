@@ -31,6 +31,11 @@ The mission arrives as a thread message and you answer in that thread. Assume th
 API=https://api-dev.platinum.dev
 AUTH="Authorization: Bearer $PT_QA_API_KEY"
 RUN=qa-$(date +%s)
+
+# `jq` is NOT installed in a Kortix session sandbox; python3 is. Two helpers the
+# snippets below use — paste them once per shell.
+jqid()  { python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])'; }
+jqf()   { python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }
 ```
 
 ## 0. Preflight (2 seconds — never skip)
@@ -57,7 +62,7 @@ SBX=$(curl -sf -A 'platinum-qa/0.1' -X POST "$API/v1/sandboxes?wait_for_state=ru
   "metadata":{"qa_run":"'$RUN'"},
   "env":{"DASH_URL":"https://dev.platinum.dev",
          "VERCEL_BYPASS":"'$PT_QA_VERCEL_BYPASS'",
-         "QA_USER":"'$QA_USER'","QA_PASS":"'$QA_PASS'"}}' | jq -r .id)
+         "QA_USER":"'$QA_USER'","QA_PASS":"'$QA_PASS'"}}' | jqid)
 ```
 
 `auto_stop_minutes` + `auto_archive_days` + `auto_delete_days` are the crash backstop, not the cleanup plan — you still delete the sandbox yourself (step 5). Boot is 35-40s in practice (measured, not seconds) and a cold host can take 2-3 min, so always poll GET /v1/sandboxes/$SBX until state=running rather than trusting one wait.
@@ -163,7 +168,8 @@ curl -sf -A 'platinum-qa/0.1' -X DELETE "$API/v1/sandboxes/$SBX" -H "$AUTH"
 Run this on EVERY exit path — pass, fail, or your own crash. Then sweep for stragglers before finishing:
 
 ```sh
-curl -sf -A 'platinum-qa/0.1' "$API/v1/sandboxes" -H "$AUTH" | jq -r '.[] | select(.name|startswith("qa-")) | .id'
+curl -sf -A 'platinum-qa/0.1' "$API/v1/sandboxes" -H "$AUTH" \
+  | python3 -c 'import json,sys; [print(r["id"], r.get("name")) for r in json.load(sys.stdin) if str(r.get("name","")).startswith("qa-")]'
 ```
 
 Anything the flow itself created inside the product (templates, sandboxes, keys made via the UI) gets deleted through the same UI/API before you finish — that deletion is part of the flow test.
@@ -195,10 +201,10 @@ Already built on dev as `qa-recorder` (tpl_01KZ79SKGGPSV9ZDFTW93P3DEC, state rea
 ```sh
 tar czf /tmp/qa-recorder.tgz Dockerfile harness.mjs
 P=$(curl -sf -A 'platinum-qa/0.1' -X POST "$API/v1/templates/from-build/presign" -H "$AUTH")
-curl -sf -X PUT "$(echo "$P" | jq -r .upload_url)" --data-binary @/tmp/qa-recorder.tgz
+curl -sf -X PUT "$(echo "$P" | jqf upload_url)" --data-binary @/tmp/qa-recorder.tgz
 TPL=$(curl -sf -A 'platinum-qa/0.1' -X POST "$API/v1/templates/from-build" -H "$AUTH" -H 'content-type: application/json' \
-  -d '{"name":"qa-recorder","context_s3_key":"'$(echo "$P" | jq -r .context_s3_key)'",
-       "size_mb":12288,"default_cpu":2,"default_ram_mb":4096,"default_disk_gb":10}' | jq -r .id)
+  -d '{"name":"qa-recorder","context_s3_key":"'$(echo "$P" | jqf context_s3_key)'",
+       "size_mb":12288,"default_cpu":2,"default_ram_mb":4096,"default_disk_gb":10}' | jqf id)
 # poll GET $API/v1/templates/$TPL until state=ready; buildLogs is in that response on failure
 ```
 
