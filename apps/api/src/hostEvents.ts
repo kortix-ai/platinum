@@ -36,6 +36,7 @@ export type HostEventKind =
   | 'host_lost'               // host's last_heartbeat aged past the threshold
   | 'host_recovered'          // host came back after host_lost
   | 'host_verified'          // probation lifted: the host booted a real sandbox
+  | 'host_region_mismatch'   // host reports a different region than the CP has stored; stored wins, family pinned to it
   | 'probation_failed'       // a host in the fleet cannot boot a guest
   | 'restore_retry'           // sandbox.restore_from_backup failed → retrying on a different host
   | 'restore_failed_terminal' // exhausted PT_RESTORE_MAX_ATTEMPTS retries → failed-start

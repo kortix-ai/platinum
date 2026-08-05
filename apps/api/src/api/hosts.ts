@@ -743,6 +743,30 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         );
         await db.update(hosts).set({ family: fixed }).where(eq(hosts.id, id));
       }
+      // A region DISAGREEMENT is worth surfacing even when the normalisation
+      // above is a no-op, because the stored region wins and the operator may
+      // be the one who is right.
+      //
+      // PROD 2026-08-05: .125 registered from AMS-2 as fr-par (REGION unset →
+      // the agent's old default), so hosts.region was persisted as fr-par. After
+      // REGION was corrected on the box, the agent re-registered reporting
+      // eu-west — and this path dutifully rewrote its family BACK to
+      // amd-siena-fr-par, because the stale stored region outranks the host.
+      // Nothing surfaced but a console line nobody reads, and the host stayed
+      // snapshot-incompatible with its own rack-mates until it was fixed by
+      // hand. Correcting a host is an admin region edit; this at least makes the
+      // disagreement visible instead of silently re-breaking it.
+      if (cur && cur.region && body.region && cur.region !== body.region) {
+        recordHostEvent({
+          hostId: id,
+          kind: 'host_region_mismatch',
+          severity: 'warn',
+          message: `host reports region=${body.region} but the CP has region=${cur.region} — family pinned to ${fixed}. ` +
+                   `If the host is right, update hosts.region (the stored value wins).`,
+          context: { agentRegion: body.region, storedRegion: cur.region, agentFamily: body.family, storedFamily: fixed },
+          dedupeWithinMinutes: 60,
+        });
+      }
     }
     if (bs) {
       // Consume the bootstrap token ATOMICALLY — claim it only if still unused.
@@ -909,6 +933,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // /register write stays authoritative on bootstrap AND an
     // operator override (manual UPDATE for testing a new taxonomy)
     // doesn't get silently overwritten by the next tick.
+    //
+    // Deliberately NOT "adopt whatever the host reports": the beat carries no
+    // region, so it cannot run familyForRegion(), and blindly taking body.family
+    // would undo that normalisation on the very next tick — re-breaking the
+    // 2026-08-03 fix every 5 seconds. Region disagreement is resolved at
+    // /register, where both regions are in hand.
     if (body.family && body.family !== '') {
       upd.family = sql`CASE WHEN family = '' THEN ${body.family}::text ELSE family END`;
     }
@@ -1033,6 +1063,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
            AND state = 'ready'
            AND COALESCE(metadata->>'cordoned', '') <> 'true'`);
     }
+
 
     // Per-sandbox heartbeat stats → metadata, ONE write per sandbox per
     // heartbeat (disk + cgroup res merged, so we don't rewrite the row twice).

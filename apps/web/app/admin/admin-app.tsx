@@ -1048,12 +1048,23 @@ const HostCard = ({ h, onAction, newest }) => {
     </div>`;
 };
 
-const HostsView = ({ hosts, onAction }) => {
+const HostsView = ({ hosts, onAction, sourceVersion }) => {
   if (!hosts?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">No hosts.</div>`;
-  // Fleet's most-common agent version = "current"; hosts off it get an ↑update flag.
-  const vc = {};
-  hosts.forEach(h => { if (h.agentVersion) vc[h.agentVersion] = (vc[h.agentVersion] || 0) + 1; });
-  const newest = Object.entries(vc).sort((a, b) => b[1] - a[1])[0]?.[0] || '';
+  // "Current" = the agent build the CP actually serves (PT_SOURCE_VERSION), NOT
+  // the fleet's most common version.
+  //
+  // The old majority vote inverted the moment stale hosts outnumbered fresh
+  // ones: on 2026-08-05 two hosts 11 commits behind outvoted the one host on
+  // main, so the ONLY up-to-date machine was the one flagged "↑ update" — and
+  // the two that genuinely needed rolling looked current. Popularity is not
+  // recency. Fall back to the vote only if an older CP reports no source
+  // version, so the badge degrades rather than disappearing mid-deploy.
+  let newest = sourceVersion || '';
+  if (!newest) {
+    const vc = {};
+    hosts.forEach(h => { if (h.agentVersion) vc[h.agentVersion] = (vc[h.agentVersion] || 0) + 1; });
+    newest = Object.entries(vc).sort((a, b) => b[1] - a[1])[0]?.[0] || '';
+  }
   if (hosts.length <= 12) {
     return html`
       <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 p-2">
@@ -1414,7 +1425,7 @@ const ScalewayProvisionModal = ({ token, onClose }) => {
 };
 
 // ── HOSTS TAB WRAPPER (adds the action buttons over HostsView) ──────────
-const HostsTab = ({ hosts, token, onAddHost, onScaleway }) => {
+const HostsTab = ({ hosts, token, onAddHost, onScaleway, sourceVersion }) => {
   const [toast, setToast] = useState(null);
   const [rebalancing, setRebalancing] = useState(false);
   useEffect(() => {
@@ -1481,7 +1492,7 @@ const HostsTab = ({ hosts, token, onAddHost, onScaleway }) => {
         <${Btn} variant="primary" onClick=${onAddHost}>+ add host<//>
       </div>
       ${toast && html`<div class="border-b border-zinc-700/40 bg-zinc-900/40 px-3 py-1.5 text-[11px] text-zinc-100">${toast}</div>`}
-      <${HostsView} hosts=${hosts} onAction=${setToast} />
+      <${HostsView} hosts=${hosts} onAction=${setToast} sourceVersion=${sourceVersion} />
     </div>`;
 };
 
@@ -4626,7 +4637,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
       case 'fleet':
         return activeSub === 'templates'
           ? html`<${TopologyView} token=${token} onCreate=${() => setShowNewTpl(true)} navigate=${navigate} />`
-          : html`<${Card} title="hosts"><${HostsTab} hosts=${data?.hosts || []} token=${token} onAddHost=${() => setShowAddHost(true)} onScaleway=${() => setShowScaleway(true)} /><//>`;
+          : html`<${Card} title="hosts"><${HostsTab} hosts=${data?.hosts || []} sourceVersion=${data?.sourceVersion || ''} token=${token} onAddHost=${() => setShowAddHost(true)} onScaleway=${() => setShowScaleway(true)} /><//>`;
       case 'workloads': return html`<${Card} title="compute units · all orgs"><${SandboxesTab} token=${token} onShell=${setShellTarget} onCreate=${() => setShowNewSbx(true)} /><//>`;
       case 'orgs':
         if (activeSub === 'invites') return html`<${Card} title="beta invites · admin"><${InvitesTab} token=${token} /><//>`;

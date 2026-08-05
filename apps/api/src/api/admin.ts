@@ -864,6 +864,15 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     return c.json({
       now: new Date().toISOString(),
+      // The agent build a host SHOULD be running: the source version this CP
+      // serves from /install/source.tar.gz, stamped by deploy-bundle.sh.
+      //
+      // The admin UI used to infer "current" by MAJORITY VOTE across the fleet,
+      // which inverts the moment more hosts are stale than fresh: on 2026-08-05
+      // two hosts on an 11-commit-old build outvoted the one host actually on
+      // main, and the UI flagged the up-to-date machine as needing an update.
+      // Popularity is not recency — this is the authoritative target.
+      sourceVersion: process.env.PT_SOURCE_VERSION ?? '',
       cluster: {
         hosts_total:        hosts.length,
         hosts_ready,
@@ -993,6 +1002,13 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       templates: camelizeAll(tplRows as any[]),
       commands:  camelizeAll(cmdRows as any[]),
       stats,
+      // The agent build a host SHOULD be running — the source version this CP
+      // serves from /install/source.tar.gz. The hosts tab compares against it
+      // instead of taking a majority vote of the fleet, which inverts as soon
+      // as stale hosts outnumber fresh ones (2026-08-05: two hosts 11 commits
+      // behind outvoted the one host on main, and the UI told the operator to
+      // update the only current machine).
+      sourceVersion: process.env.PT_SOURCE_VERSION ?? '',
       now: new Date().toISOString(),
     });
   })

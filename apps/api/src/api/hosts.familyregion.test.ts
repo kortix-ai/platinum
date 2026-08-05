@@ -19,7 +19,46 @@
 // because the agent reports which region it used, making the suffix strip exact.
 
 import { describe, test, expect } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { familyForRegion } from './hosts';
+
+// THE SAME DEFAULT BIT US TWICE.
+//
+// 2026-08-03 (above) was patched downstream with familyForRegion(), leaving the
+// cause in place. On 2026-08-05 node-2's replacement came up in AMS-2 with no
+// REGION set, defaulted to fr-par, and carried amd-siena-fr-par while every peer
+// carried amd-siena-eu-west — snapshot-incompatible with its own rack-mates
+// while reading 'ready' and taking work. Worse, once REGION was corrected on the
+// box the agent re-registered as eu-west and this very normalisation rewrote its
+// family BACK to fr-par, because the stale stored region outranks the host.
+//
+// The fix is at the source: the agent has no region default and refuses to
+// start without REGION/ZONE, exactly as install.sh already demands
+// PROVIDER_REGION. A guessed region is not a cosmetic mislabel — it silently
+// partitions the fleet. This asserts the default cannot creep back.
+describe('the host-agent must not guess its region', () => {
+  const MAIN = readFileSync(
+    join(import.meta.dir, '..', '..', '..', '..', 'hosts', 'host-agent', 'cmd', 'host-agent', 'main.go'),
+    'utf8',
+  );
+
+  test('REGION and ZONE have NO fallback value', () => {
+    expect(MAIN).toMatch(/region\s*=\s*envOr\("REGION",\s*""\)/);
+    expect(MAIN).toMatch(/zone\s*=\s*envOr\("ZONE",\s*""\)/);
+  });
+
+  test('no fr-par default survives anywhere in the agent entrypoint', () => {
+    // This fleet has no fr-par. Any literal here is the landmine coming back.
+    expect(MAIN).not.toMatch(/envOr\("(REGION|ZONE)",\s*"fr-par/);
+  });
+
+  test('an unset region is fatal, not silently defaulted', () => {
+    expect(MAIN).toMatch(/if region == "" \|\| zone == "" \{/);
+    const guard = MAIN.slice(MAIN.indexOf('if region == "" || zone == "" {'));
+    expect(guard.slice(0, 400)).toContain('log.Fatalf');
+  });
+});
 
 describe('familyForRegion', () => {
   test('THE BUG: repoints a family classified under the default region', () => {

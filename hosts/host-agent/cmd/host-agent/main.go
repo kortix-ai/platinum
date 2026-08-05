@@ -64,8 +64,12 @@ var (
 	// 403 "host credential not authorized for this host id".
 	hostKey = envOr("PT_HOST_KEY", "")
 	hostID  = envOr("HOST_ID", "")
-	region  = envOr("REGION", "fr-par")
-	zone    = envOr("ZONE", "fr-par-2")
+	// NO DEFAULT, on purpose — see the fail-loud check at the top of main().
+	// A guessed region silently produces a snapshot-compat family that no peer
+	// shares, which reads as a perfectly healthy host that nothing can migrate
+	// to or from.
+	region = envOr("REGION", "")
+	zone   = envOr("ZONE", "")
 	// Snapshot-compatibility family. Computed once from /proc/cpuinfo +
 	// region (see family.go); never changes within a host-agent process
 	// lifetime. The empty-string default means "host predates this
@@ -570,6 +574,23 @@ func main() {
 			}
 			return
 		}
+	}
+	// A host may NOT guess where it is.
+	//
+	// region feeds the snapshot-compat family (vendor-microarch-region), which
+	// gates migration and cross-host restore. A wrong value is not a cosmetic
+	// mislabel: the host shares no family with its own rack-mates, so nothing
+	// can migrate to or from it and cross-host restores refuse — all while it
+	// looks perfectly healthy and keeps accepting work.
+	//
+	// This used to default to "fr-par"/"fr-par-2", a region this fleet does not
+	// have. PROD 2026-08-05: node-2's replacement came up in AMS-2 with REGION
+	// unset, registered as fr-par, and carried family amd-siena-fr-par while
+	// every peer carried amd-siena-eu-west. Nothing reported a problem. Refuse
+	// to start instead — install.sh already hard-requires PROVIDER_REGION for
+	// exactly this reason, and every host in the fleet sets both today.
+	if region == "" || zone == "" {
+		log.Fatalf("[host-agent] REGION and ZONE must be set in /etc/platinum/host.env (got REGION=%q ZONE=%q). They set hosts.region/zone and the snapshot-compat family; a guessed value silently mis-places workloads.", region, zone)
 	}
 	acquireSingletonLock()
 	// Process-wide memory hygiene, BEFORE anything else runs: PR_SET_DUMPABLE=0
