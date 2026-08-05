@@ -126,7 +126,7 @@ export interface Metrics {
   queueBacklog: number;
   failedCommands: number;
   fullHosts: number;
-  dbConnPctUsed: number;
+  ourDbConns: number;
   // Added after the 2026-07-21 archive storm (invisible for 90 min):
   hostErrorSpike: number;   // max error host_events on ANY single host in 5 min
   cordonedOrDiskCrit: number; // hosts auto-cordoned or actually >92% disk-used
@@ -327,28 +327,28 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
           SELECT count(*) AS c FROM host_events
            WHERE kind = 'phantom_reaped' AND ts > now() - make_interval(mins => 10)
            GROUP BY host_id, date_trunc('minute', ts)) q`],
-    // DATABASE CONNECTION HEADROOM — the check that would have caught the
-    // 2026-08-04 read-only incident BEFORE it happened.
+    // OUR OWN connection count — not a percentage of the server total.
     //
-    // Exhausting max_connections does not surface as a connection error. Postgres
-    // starts answering "remaining connection slots are reserved for roles with
-    // the SUPERUSER attribute", PgBouncer can no longer open its own auth
-    // connection ("failed to refresh auth file"), and it begins serving the
-    // READ-ONLY REPLICA. Every write in the fleet then fails with SQLSTATE 25006
-    // while pg_is_in_recovery() still reports primary and /health — a bare
-    // `select 1` — stays green throughout. There is no signal until writes die.
+    // The first version of this alerted on total utilisation and PAGED
+    // CONTINUOUSLY. Measured on prod: 21 of 25 connections, rock steady, of which
+    // only 5 are ours — PlanetScale's own processes (an unnamed pool, Patroni's
+    // heartbeat and REST API, two replication streams) hold 16 permanently. So
+    // ~84% IS the baseline, and NO percentage threshold works: near it, it fires
+    // forever; above it, there is no warning left to give.
     //
-    // The number is knowable at any moment, so watch it. On the prod PS-10 the
-    // provider's own processes hold 15 of 25, which leaves very little room: this
-    // fires while there is still headroom to act, instead of after the fleet has
-    // gone read-only.
-    ['dbConnPctUsed', sql`
-      SELECT (count(*)::float / NULLIF(current_setting('max_connections')::float, 0) * 100)::int AS n
-        FROM pg_stat_activity`],
+    // What we can actually act on is OUR share. It is normally 5 (a clamped
+    // request pool, a control pool, one edge proxy per host). It climbs only when
+    // something of ours leaks — a colour that failed to close its pools on
+    // shutdown, which is exactly the bug that caused the 2026-08-04 read-only
+    // incident and is now fixed. That is a real, actionable signal; the
+    // provider's 16 is a constant we cannot do anything about.
+    ['ourDbConns', sql`
+      SELECT count(*)::int AS n FROM pg_stat_activity
+       WHERE application_name LIKE 'platinum%'`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, dbConnPctUsed: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0 };
+  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0 };
   const failed: (keyof Metrics)[] = [];
   const settled = await Promise.allSettled(checks.map(([, q]) => q));
   settled.forEach((r, i) => {
@@ -407,29 +407,22 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   if (m.failedCommands >= cfg.failedCountThreshold)
     alerts.push({ key: 'failed_commands', severity: 'warning', count: m.failedCommands,
       message: `${m.failedCommands} host command(s) failed in the last ${cfg.failedWindowMin}m` });
-  // 92%, not 80% — and the difference matters more than the number.
+  // 16, not a percentage. Our steady state is 5; a blue-green swap briefly
+  // doubles the CP's pools, so ~12 is the legitimate peak. 16 means a colour
+  // leaked its pools and never drained — the precise failure that exhausted the
+  // server on 2026-08-04 and put the whole fleet on the read-only replica.
   //
-  // 80% looked right on paper and would have PAGED CONTINUOUSLY: on the prod
-  // PS-10 the provider's own processes (an unnamed pool, Patroni's heartbeat and
-  // REST API, two replication streams) hold 16 of 25 connections, so ~80% IS the
-  // healthy baseline. This control plane holds 3 and each host's edge proxy 1.
-  // An alert that fires on the steady state is the noise that trains people to
-  // ignore the channel — the same mistake as the advisory duplicate-IP page.
-  //
-  // 92% of 25 is 23, leaving ~2 slots: enough to shed a pool or restart a colour,
-  // and far enough above baseline that firing means something actually changed.
-  // Hardcoded, not a knob: past this point the failure is total and silent, so no
-  // environment wants a laxer value.
-  //
-  // If this fires steadily rather than transiently, the answer is not a higher
-  // threshold — it is a bigger database. 16 of 25 going to the provider leaves
-  // very little for a CP plus a per-host edge proxy.
-  if (m.dbConnPctUsed >= 92)
-    alerts.push({ key: 'db_conn_headroom', severity: 'critical', count: m.dbConnPctUsed,
-      message: `database connections ${m.dbConnPctUsed}% of max_connections (baseline is ~80%: the provider holds 16 of 25) — at 100% PgBouncer loses its auth `
-        + `connection and serves the READ-ONLY REPLICA, which fails every write with SQLSTATE 25006 while `
-        + `pg_is_in_recovery() still says primary and /health stays green. Check pg_stat_activity by `
-        + `application_name (prod incident 2026-08-04)` });
+  // Hardcoded, and deliberately NOT a percentage of max_connections: that version
+  // paged continuously because the provider holds 16 of 25 connections at rest,
+  // making ~84% the healthy baseline. An alert that fires on the steady state is
+  // the noise that trains people to ignore the channel.
+  if (m.ourDbConns >= 16)
+    alerts.push({ key: 'db_conn_leak', severity: 'critical', count: m.ourDbConns,
+      message: `${m.ourDbConns} database connections held by OUR processes (normal is ~5, ~12 mid-deploy). `
+        + `A colour that leaked its pools exhausts the server, and exhaustion is silent: PgBouncer loses its `
+        + `auth connection and serves the READ-ONLY REPLICA, so every write fails with SQLSTATE 25006 while `
+        + `pg_is_in_recovery() still says primary and /health stays green. `
+        + `Check pg_stat_activity by application_name for a platinum-cp-<pid> whose process is gone.` });
   if (m.fullHosts > 0)
     alerts.push({ key: 'host_disk', severity: 'warning', count: m.fullHosts,
       message: `${m.fullHosts} ready host(s) at >=${cfg.diskFullPct}% disk USED (real filesystem usage, not allocation)` });
