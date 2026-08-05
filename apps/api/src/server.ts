@@ -1,7 +1,7 @@
 // Platinum control plane — Bun + Hono entry.
 
 import { Hono } from 'hono';
-import { db, dbControl, sql, preflightDB } from './db/client';
+import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { denyUnlessBootstrapped } from './hostBootstrapAuth';
 import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx } from './auth';
@@ -2496,7 +2496,25 @@ async function gracefulShutdown(signal: string) {
   // Hand off leadership before closing the pool so a standby CP takes over the
   // singleton loops in ~one renew tick instead of waiting out the lease TTL.
   try { await releaseLeadership(); } catch {}
-  try { await sql.end({ timeout: 5 }); } catch {}
+  // Close BOTH pools. sqlControl was missed, so every blue-green swap orphaned
+  // up to PT_DB_POOL_CONTROL_MAX connections — measured on prod 2026-08-05: a
+  // dead CP still held 10 idle server connections five minutes after exiting.
+  // On a PlanetScale PS-10 (25 total, 22 non-superuser) two deploys close
+  // together are then enough to exhaust the server, and exhaustion is not a
+  // clean error: PgBouncer loses its own auth connection and starts serving the
+  // READ-ONLY REPLICA, so every write fails with SQLSTATE 25006 while
+  // pg_is_in_recovery() still reports primary and /health stays green.
+  //
+  // Closed in parallel with one deadline: they are independent pools and a slow
+  // request pool must not eat the control pool's budget. Best-effort, as before —
+  // a pool that will not close must never stop the process exiting, or the swap
+  // hangs and BOTH colours hold connections.
+  try {
+    await Promise.allSettled([
+      sql.end({ timeout: 5 }),
+      sqlControl.end({ timeout: 5 }),
+    ]);
+  } catch {}
   process.exit(0);
 }
 process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));

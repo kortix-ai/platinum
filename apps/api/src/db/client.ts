@@ -53,17 +53,20 @@ const poolRequested = parseInt(process.env.PT_DB_POOL_MAX ?? '8');
  * One short-lived max:1 client. If anything goes wrong we return null and the
  * requested size stands — a diagnostic must never be what stops the CP booting.
  */
-async function probeServerConnLimit(): Promise<{ maxConn: number; usable: number } | null> {
+async function probeServerConnLimit(): Promise<{ maxConn: number; usable: number; others: number } | null> {
   let probe: ReturnType<typeof postgres> | null = null;
   try {
     probe = postgres(url, { max: 1, connect_timeout: 5, idle_timeout: 1, prepare: false,
       connection: { application_name: 'platinum-cp-probe' } as any });
     const [row] = await probe`
       SELECT current_setting('max_connections')::int AS max_conn,
-             current_setting('superuser_reserved_connections')::int AS reserved` as any[];
+             current_setting('superuser_reserved_connections')::int AS reserved,
+             (SELECT count(*) FROM pg_stat_activity
+               WHERE application_name NOT LIKE 'platinum-cp%'
+                 AND application_name <> 'platinum-cp-probe')::int AS others` as any[];
     const maxConn = Number(row?.max_conn ?? 0);
     if (!maxConn) return null;
-    return { maxConn, usable: maxConn - Number(row?.reserved ?? 0) };
+    return { maxConn, usable: maxConn - Number(row?.reserved ?? 0), others: Number(row?.others ?? 0) };
   } catch { return null; }
   finally { try { await probe?.end({ timeout: 2 }); } catch { /* nothing to salvage */ } }
 }
@@ -95,11 +98,23 @@ const _limit = await probeServerConnLimit();
 const controlMaxRequested = parseInt(process.env.PT_DB_POOL_CONTROL_MAX ?? '8');
 let poolMax = poolRequested;
 if (_limit) {
-  const budget = Math.max(2, Math.floor(_limit.usable * 0.6) - controlMaxRequested);
+  // Size from what is ACTUALLY free, not a percentage of the theoretical total.
+  //
+  // A flat 60% was still too generous: on the prod PS-10, PlanetScale's own
+  // processes hold 15 of the 25 connections (an unnamed pool, Patroni's
+  // heartbeat and REST API, two replication streams), so 60% of 22 handed us a
+  // budget larger than the server had left. Counting the live non-CP backends
+  // makes the number real. HEADROOM covers the other consumers that are not
+  // connected at this instant — each host's edge proxy, and the second CP colour
+  // during a blue-green swap.
+  const HEADROOM = 4;
+  const free = _limit.usable - _limit.others - HEADROOM;
+  const budget = Math.max(2, free - controlMaxRequested);
   if (poolRequested > budget) {
     console.error(
       `[db] CLAMPING request pool ${poolRequested} -> ${budget}. The server allows ` +
-      `${_limit.maxConn} connections (${_limit.usable} non-superuser) and this CP also runs a ` +
+      `${_limit.maxConn} connections (${_limit.usable} non-superuser), ${_limit.others} are already ` +
+      `held by other processes, and this CP also runs a ` +
       `control pool of ${controlMaxRequested}. Oversubscribing exhausts the slots, which makes ` +
       `PgBouncer fail its auth refresh and serve the READ-ONLY REPLICA — every write then fails ` +
       `with "cannot execute INSERT in a read-only transaction" while health stays green. ` +
@@ -107,7 +122,8 @@ if (_limit) {
       `(prod incident 2026-08-04)`);
     poolMax = budget;
   } else {
-    console.log(`[db] pool ${poolMax} of ${_limit.usable} usable (server max_connections=${_limit.maxConn})`);
+    console.log(`[db] pool ${poolMax}+${controlMaxRequested}ctl of ${_limit.usable} usable ` +
+      `(${_limit.others} held by others, server max_connections=${_limit.maxConn})`);
   }
 }
 const baseOpts = {
