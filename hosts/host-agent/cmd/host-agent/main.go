@@ -1368,6 +1368,29 @@ func heartbeatLoop(ctx context.Context) {
 					"everDegraded": everDegraded,
 					"uncappedVMs":  uncapped,
 				}
+				// /dev POPULATION. One readdir; reported so the CP can cordon a
+				// host whose device tree has decayed.
+				//
+				// PROD 2026-08-06, node-4: /dev fell to TEN entries against 216 on
+				// its two healthy rack-mates. podman lost /dev/null mid-build
+				// ("open /dev/null: no such file or directory"), a customer's
+				// template build produced no output for 45 minutes and was
+				// terminalized, and systemctl failed so the host silently lost its
+				// cgroup isolation (vmSlice true→false). It kept serving and kept
+				// taking new work throughout.
+				//
+				// The existing capability guard could not see it: it probes TAP and
+				// kvm, and BOTH of those nodes get recreated on demand — /dev/null,
+				// /dev/kvm and /dev/net/tun all carried timestamps from minutes
+				// earlier. So the guard passed on a host that was 95% gone. The
+				// COUNT is what discriminates, and it is nearly free to collect.
+				//
+				// Reported raw, with no threshold here: the CP decides, so the
+				// judgement can be tuned without rolling the fleet. A CP that never
+				// sees this key must treat it as UNKNOWN, never as degraded.
+				if ents, err := os.ReadDir("/dev"); err == nil {
+					body["devEntries"] = len(ents)
+				}
 				// Snapshot-template inventory for the warm-pool provisioner.
 				// Without this, the CP can't tell whether a host has built
 				// e.g. warm-base-256 yet — it would enqueue restore_clone on

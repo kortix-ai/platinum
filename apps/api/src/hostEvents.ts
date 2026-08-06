@@ -38,6 +38,7 @@ export type HostEventKind =
   | 'host_verified'          // probation lifted: the host booted a real sandbox
   | 'edge_unreachable'       // host edge proxy (:80) not answering — previews/exposed ports on it are dead
   | 'edge_reachable'         // host edge proxy (:80) answering again
+  | 'dev_decayed'            // host /dev lost most of its device nodes — builds stall, cgroup isolation drops
   | 'host_region_mismatch'   // host reports a different region than the CP has stored; stored wins, family pinned to it
   | 'probation_failed'       // a host in the fleet cannot boot a guest
   | 'restore_retry'           // sandbox.restore_from_backup failed → retrying on a different host

@@ -357,6 +357,10 @@ const HeartbeatBody = z.object({
     everDegraded: z.boolean().optional(),
     uncappedVMs:  z.number().int().nonnegative().optional(),
   }).optional(),
+  // How many entries the host sees in /dev. OPTIONAL: an un-rolled agent sends
+  // nothing, and absent MUST read as unknown — never as decayed. See the
+  // DEV_ENTRIES_FLOOR check below for the incident behind it.
+  devEntries: z.number().int().nonnegative().optional(),
   // In-place upgrade path for `family` — host-agent stamps every
   // heartbeat so a host that registered before the column existed
   // populates hosts.family on its next tick without operator action.
@@ -1038,6 +1042,49 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       upd.metadata = md;
     }
     await db.update(hosts).set(upd).where(eq(hosts.id, id));
+
+    // A DECAYED /dev means this host cannot be trusted with new work.
+    //
+    // PROD 2026-08-06, node-4: /dev fell to TEN entries while its two rack-mates
+    // had 216. podman lost /dev/null mid-build ("open /dev/null: no such file or
+    // directory"), a customer's template build produced no output for 45 minutes
+    // and was terminalized, and systemctl failed so the host silently dropped its
+    // cgroup isolation. It stayed 'ready' and kept accepting placements throughout.
+    //
+    // The 2026-07-22 capability guard could not catch this: it probes TAP and kvm,
+    // and both of those nodes are recreated on demand — /dev/null, /dev/kvm and
+    // /dev/net/tun all carried timestamps from minutes earlier, so the guard
+    // passed on a host that was 95% gone. The COUNT is the signal.
+    //
+    // 64 sits far below any healthy host (216 measured on both good ones) and far
+    // above the decayed one (10), so it cannot fire on a merely lean machine.
+    // Absent = UNKNOWN and does nothing, so an un-rolled agent is never cordoned.
+    //
+    // cordonReason 'host_reset' on purpose: that reason is exempt from the
+    // reconciler's auto-uncordon, because a decayed /dev is repaired by a REBOOT,
+    // not by waiting. Device trees do not heal themselves.
+    const DEV_ENTRIES_FLOOR = 64;
+    if (typeof body.devEntries === 'number' && body.devEntries < DEV_ENTRIES_FLOOR) {
+      const devCordoned = await db.execute(sql`
+        UPDATE ${hosts}
+           SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+                 'cordoned', 'true', 'cordonReason', 'host_reset', 'cordonedAt', now()::text,
+                 'devEntries', ${body.devEntries}::int)
+         WHERE id = ${id}
+           AND COALESCE(metadata->>'cordoned', '') <> 'true'
+        RETURNING id`);
+      if ((devCordoned as any[]).length) {
+        recordHostEvent({
+          hostId: id,
+          kind: 'dev_decayed',
+          severity: 'error',
+          message: `host /dev has decayed to ${body.devEntries} entries (healthy hosts report ~216) — cordoned. ` +
+                   `podman/systemctl lose /dev/null, builds stall and cgroup isolation drops. Needs a REBOOT; ` +
+                   `drain the running sandboxes first.`,
+          context: { devEntries: body.devEntries, floor: DEV_ENTRIES_FLOOR },
+        });
+      }
+    }
 
     // A host that just came back has NOT proven it can serve anything.
     //
