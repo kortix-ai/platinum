@@ -331,6 +331,14 @@ async function cycle(): Promise<void> {
   // sandbox has no internet" with nothing failing anywhere we look.
   await reconcileDuplicateGuestIps();
 
+  // (h2) TEMPLATE PREWARM. Assemble hot template rootfs images on hosts that
+  // lack them, so the FIRST create of a new template generation on a host does
+  // not spend p50 11s / p95 13.6s assembling ~20k chunks inside a user's session
+  // start. Not awaited and never fatal — it is an optimisation, and the host
+  // runs it under heavyOp so a booting guest always wins the disk.
+  void (await import('./templatePrewarm')).prewarmTemplates()
+    .catch((e: any) => console.warn(`[prewarm] pass failed: ${e?.message ?? e}`));
+
   // (h) PROBATION verification. A host returning from 'lost' is cordoned until
   // it proves — by booting a real sandbox through the real create path — that it
   // can actually serve. See probation.ts for the 2026-08-05 incident this closes.

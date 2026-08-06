@@ -117,6 +117,12 @@ const POLICIES: Record<string, OpPolicy> = {
   // walks the full cas-chunks store + fetches every live manifest from S3 —
   // multi-minute on a big host; one attempt (the daily sweep is the backstop).
   'template.evict':               { visibilityTimeoutS: 120,  maxAttempts: 2 },
+  // template.materialize pre-assembles a template rootfs so the FIRST create on
+  // a host doesn't pay for it inside a user's session (p50 11s, p95 13.6s). It
+  // reflink-assembles ~20k chunks and may pull from S3 on a cold host, so it
+  // gets a generous window; it is a pure no-op when the file already exists,
+  // which makes retries free.
+  'template.materialize':         { visibilityTimeoutS: 900,  maxAttempts: 2 },
   'cas.gc':                       { visibilityTimeoutS: 1800, maxAttempts: 1 },
 };
 
@@ -226,6 +232,7 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'template.patch':               'no-tap',
   'template.chunkify':            'no-tap',
   'template.evict':               'no-tap',
+  'template.materialize':         'no-tap',
   'template.drop_snapshot':       'no-tap',
   'template.boot_test':           'no-tap',
   'cas.gc':                       'no-tap',

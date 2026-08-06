@@ -3153,6 +3153,58 @@ func handle(ctx context.Context, c hostCommand) {
 			}
 		}
 
+	case "template.materialize":
+		// Pre-assemble a template's rootfs.ext4 on THIS host, so the first
+		// sandbox that lands here does not pay for it inside a user's session.
+		//
+		// Measured on prod 2026-08-05: the FIRST create of a template generation
+		// on a host costs p50 11.03s / p95 13.57s, against p50 1.57s for every
+		// create after it — and the cost is NOT S3. 89% of slow materializes had
+		// s3_hit=0 bytes_fetched=0: the chunks were already local and the time
+		// went into reflink-assembling ~20480 of them into a 20 GiB file. Kortix
+		// spawned from 86 distinct template generations in 7 days and the
+		// scheduler only prefers hosts that already hold the rootfs, so a fresh
+		// generation is a lottery whose winner pays ~11s of somebody's session.
+		//
+		// Deliberately NOT the stateful/snapshot path — this is the plain
+		// chunked rootfs, the same assembly sandbox.create already performs.
+		//
+		// Idempotent: MaterializeFrom is a no-op when the file is present, so
+		// at-least-once redelivery costs nothing.
+		var p struct {
+			TemplateID       string `json:"templateId"`
+			ManifestS3Key    string `json:"manifestS3Key"`
+			ManifestS3Bucket string `json:"manifestS3Bucket"`
+			RootfsPath       string `json:"rootfsPath"`
+			TotalSizeBytes   int64  `json:"totalSizeBytes"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		switch {
+		case p.ManifestS3Key == "" || p.RootfsPath == "":
+			errMsg = "template.materialize: manifestS3Key and rootfsPath are required"
+		case casMat == nil:
+			errMsg = "template.materialize: CAS materializer not configured (PT_S3_* unset)"
+		default:
+			if _, err := os.Stat(p.RootfsPath); err == nil {
+				result = map[string]any{"templateId": p.TemplateID, "alreadyPresent": true}
+				break
+			}
+			tMat := time.Now()
+			// heavyOp, exactly like the create path: a PREWARM must never win disk
+			// I/O against a guest that is actually booting. Starving a cold boot is
+			// what flipped sandboxes to failed-start during build storms, and a
+			// prewarm has no deadline worth defending.
+			if err := heavyOp(func() error {
+				return casMat.MaterializeFrom(ctx, p.ManifestS3Bucket, p.TemplateID, p.ManifestS3Key, p.RootfsPath, p.TotalSizeBytes)
+			}); err != nil {
+				errMsg = fmt.Sprintf("template.materialize: %v", err)
+			} else {
+				ms := time.Since(tMat).Milliseconds()
+				log.Printf("[perf] prewarm materialize=%dms (template=%s) — first create here no longer pays it", ms, p.TemplateID)
+				result = map[string]any{"templateId": p.TemplateID, "ms": ms}
+			}
+		}
+
 	case "template.evict":
 		// Targeted rootfs eviction for the admin "purge org storage" op. Unlike
 		// the periodic sweepUnusedTemplateRootfs (atime/staleness-gated, ~1/run),

@@ -1,0 +1,145 @@
+// The first sandbox on a host must not pay to assemble the template.
+//
+// PROD 2026-08-05: first create of a template generation on a host cost p50
+// 11.03s / p95 13.57s; every create after it on that host cost p50 1.57s. The
+// cost is NOT S3 — 89% of slow materializes had s3_hit=0 bytes_fetched=0, i.e.
+// the chunks were already local and the time went into reflink-assembling ~20480
+// of them into a 20 GiB rootfs. Kortix spawns from ~86 template generations a
+// week and the scheduler only prefers hosts that already hold the rootfs, so a
+// fresh generation is a lottery whose winner pays ~11s of a real session. That
+// is most of the gap against Daytona's ~6s.
+//
+// Everything here rides on ONE predicate: "does this host already have this
+// template's rootfs assembled?" Get it wrong in the false direction and we
+// re-warm forever in a loop; wrong the other way and we warm nothing and the
+// tax stays. So the predicate is pinned against real Postgres, including the
+// join key — presence entries are keyed by the on-disk DIRECTORY name, not the
+// template id, which is the easiest thing to get wrong here.
+
+import { expect, beforeAll, afterAll, describe } from 'bun:test';
+import postgres from 'postgres';
+import { dbTest, DB_READY } from './test/integration';
+
+const PG_URL = process.env.DATABASE_URL
+  ?? 'postgres://platinum_admin:devpass_change_me@127.0.0.1:5432/platinum';
+
+let pg: ReturnType<typeof postgres> | null = null;
+const HOST = 'host_prewarm_test';
+const DIR = 'org_prewarmtest__tpl-alpha';
+const ROOTFS = `/var/platinum/data/templates/${DIR}/rootfs.ext4`;
+
+// Verbatim shape of the presence check in templatePrewarm.ts.
+const hostLacksRootfs = (p: any, dir: string) => p`
+  SELECT h.id
+    FROM hosts h
+   WHERE h.id = ${HOST}
+     AND h.state = 'ready'
+     AND COALESCE(h.metadata->>'cordoned', '') <> 'true'
+     AND extract(epoch from now() - h.last_heartbeat) < 60
+     AND NOT EXISTS (
+       SELECT 1
+         FROM jsonb_array_elements(
+                CASE WHEN jsonb_typeof(h.metadata->'templatePresence'->'templates') = 'array'
+                     THEN h.metadata->'templatePresence'->'templates'
+                     ELSE '[]'::jsonb END) e
+        WHERE e.value->>'name' = ${dir}
+          AND COALESCE((e.value->>'hasRootfs')::boolean, false)
+     )`;
+
+async function setHost(meta: Record<string, unknown>, opts: { state?: string; hbAgeSec?: number } = {}) {
+  const md = pg!.json(meta as any);
+  await pg!`
+    INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb,
+                       last_heartbeat, created_at, metadata)
+    VALUES (${HOST}, 'test-dc', 'tz', '203.0.113.94', ${opts.state ?? 'ready'}, 8, 16384, 1000,
+            now() - ${`${opts.hbAgeSec ?? 0} seconds`}::interval, now(), ${md})
+    ON CONFLICT (id) DO UPDATE
+      SET state = ${opts.state ?? 'ready'},
+          last_heartbeat = now() - ${`${opts.hbAgeSec ?? 0} seconds`}::interval,
+          metadata = ${md}`;
+}
+
+const presence = (entries: Array<{ name: string; hasRootfs: boolean }>) => ({
+  templatePresence: { templates: entries.map((e) => ({ ...e, sizeBytes: 21474836480 })) },
+});
+
+beforeAll(async () => { if (DB_READY) pg = postgres(PG_URL, { max: 4, connect_timeout: 5 }); });
+afterAll(async () => {
+  if (!pg) return;
+  await pg`DELETE FROM hosts WHERE id = ${HOST}`;
+  await pg.end();
+});
+
+describe('does this host already have the rootfs?', () => {
+  dbTest('THE CASE: host has never seen the template → warm it', async () => {
+    await setHost(presence([]));
+    expect((await hostLacksRootfs(pg!, DIR)).length).toBe(1);
+  });
+
+  dbTest('host already has it assembled → do NOT warm (or we loop forever)', async () => {
+    await setHost(presence([{ name: DIR, hasRootfs: true }]));
+    expect((await hostLacksRootfs(pg!, DIR)).length).toBe(0);
+  });
+
+  dbTest('knows the template but has no rootfs → still warm it', async () => {
+    // hasRootfs:false is the real shape for a template the host has heard of
+    // (chunks present) but never assembled. That is exactly the 11s case.
+    await setHost(presence([{ name: DIR, hasRootfs: false }]));
+    expect((await hostLacksRootfs(pg!, DIR)).length).toBe(1);
+  });
+
+  dbTest('a DIFFERENT template being present does not count', async () => {
+    await setHost(presence([{ name: 'org_other__tpl-beta', hasRootfs: true }]));
+    expect((await hostLacksRootfs(pg!, DIR)).length).toBe(1);
+  });
+
+  dbTest('the join key is the DIRECTORY, not the template id', async () => {
+    // Presence entries are keyed by the on-disk dir (org_x__name). Matching on
+    // the template id silently never matches, so we would warm the same rootfs
+    // on every cycle forever while the host already had it.
+    await setHost(presence([{ name: 'tpl_01KZB0NHBFR5VHDJE6VS8EDRKE', hasRootfs: true }]));
+    expect((await hostLacksRootfs(pg!, DIR)).length).toBe(1);
+    await setHost(presence([{ name: DIR, hasRootfs: true }]));
+    expect((await hostLacksRootfs(pg!, DIR)).length).toBe(0);
+  });
+
+  dbTest('the directory is extracted correctly from rootfs_path', async () => {
+    const [r] = await pg!`SELECT (regexp_match(${ROOTFS}, '/templates/([^/]+)/'))[1] AS dir`;
+    expect(r.dir).toBe(DIR);
+  });
+
+  dbTest('a malformed rootfs_path yields NULL and is skipped, not warmed blindly', async () => {
+    const [r] = await pg!`SELECT (regexp_match('/no/templates/here', '/templates/([^/]+)/'))[1] AS dir`;
+    expect(r.dir).toBeNull();
+  });
+
+  dbTest('missing/!array templatePresence is treated as "has nothing"', async () => {
+    // A host that has never reported presence must still be warmable, and the
+    // CASE guard must not throw on a non-array value.
+    await setHost({});
+    expect((await hostLacksRootfs(pg!, DIR)).length).toBe(1);
+    await setHost({ templatePresence: { templates: {} } as any });
+    expect((await hostLacksRootfs(pg!, DIR)).length).toBe(1);
+  });
+});
+
+describe('which hosts are eligible at all', () => {
+  dbTest('a CORDONED host is never prewarmed', async () => {
+    // It is taking no work, so warming it spends disk I/O for nothing — and a
+    // cordon often means the host is already unwell.
+    await setHost({ ...presence([]), cordoned: 'true', cordonReason: 'edge_down' });
+    expect((await hostLacksRootfs(pg!, DIR)).length).toBe(0);
+  });
+
+  dbTest('a host with a stale heartbeat is skipped', async () => {
+    await setHost(presence([]), { hbAgeSec: 120 });
+    expect((await hostLacksRootfs(pg!, DIR)).length).toBe(0);
+  });
+
+  dbTest('a non-ready host is skipped', async () => {
+    for (const state of ['lost', 'draining', 'quarantined', 'installing', 'verifying']) {
+      await setHost(presence([]), { state });
+      expect((await hostLacksRootfs(pg!, DIR)).length).toBe(0);
+    }
+  });
+});
