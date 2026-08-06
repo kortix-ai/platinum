@@ -25,6 +25,34 @@ const _warnedUnmappedDcs = new Set<string>();
 const PROBE_INTERVAL_MS = 30_000;
 let started = false;
 
+// How many CONSECUTIVE failed probes before we call it an outage.
+//
+// A host ROLL restarts platinum-host-agent, so :18048 disappears for a few
+// seconds of entirely planned work. Measured on prod across 10 days — every
+// Stopping→Started window on the three live hosts, n=38 — the agent is down
+// 0.1–20.1s, while the probe cadence is a steady 33.2s (53 consecutive gaps off
+// the CP journal). So a roll can fail AT MOST ONE probe. At N=1 (the old
+// behaviour) that single probe booked severity='error' and paged: the 2026-08-06
+// roll produced two error events, 33.3s and 33.2s wide, for healthy machines.
+//
+// Every GENUINE host-down in the same window failed at least 8 consecutive
+// probes (shortest real outage measured: 259.1s). So N=2 separates them cleanly:
+// 0 of 38 rolls alert, 7 of 7 real outages alert. N=3 buys nothing and doubles
+// the delay.
+//
+// What this costs: a real partition is reported one cycle (~33s) later. That is
+// only the ALERT — the scheduling exclusion is not delayed at all, because
+// proxy_reachable=false is written on the FIRST failed probe, before this block,
+// and the scheduler/status/placement paths all gate on that column. Containment
+// still lands immediately; only the page waits for confirmation.
+const UNREACHABLE_PROBES_TO_ALERT = 2;
+
+// Consecutive failed probes per host, and whether we have already announced the
+// outage. In-process on purpose: a CP restart resets them, which at worst
+// re-confirms an ongoing outage one cycle later — the same cost as N=2 itself.
+const consecProxyFail = new Map<string, number>();
+const announcedProxyDown = new Set<string>();
+
 export function startHostReachabilityProbe(): void {
   if (started) return;
   started = true;
@@ -170,8 +198,21 @@ async function probeAllHosts(): Promise<void> {
     await db.execute(sql`
       UPDATE ${hosts} SET proxy_reachable = ${reachable}, proxy_checked_at = now() WHERE id = ${h.id}
     `).catch((e: any) => console.warn(`[host-health] update ${h.id}: ${e?.message ?? e}`));
-    // Loud on transition so an operator sees the partition (and its recovery).
-    if (h.prev !== reachable) {
+    // Loud on a CONFIRMED outage, and on its recovery — not on a single missed
+    // probe, which is all a planned host roll ever produces. See
+    // UNREACHABLE_PROBES_TO_ALERT above for the measurements behind N=2.
+    const fails = reachable ? 0 : (consecProxyFail.get(h.id) ?? 0) + 1;
+    if (reachable) consecProxyFail.delete(h.id);
+    else consecProxyFail.set(h.id, fails);
+    const speak = reachable
+      // Recovery is only news if we announced the outage. Without this, every
+      // roll would still emit a lone "reachable again" for an outage nobody was
+      // ever told about.
+      ? announcedProxyDown.delete(h.id)
+      // === not >=, so a long outage announces exactly once instead of every cycle.
+      : fails === UNREACHABLE_PROBES_TO_ALERT;
+    if (!reachable && speak) announcedProxyDown.add(h.id);
+    if (speak) {
       // A QUARANTINED host being unreachable is the operator's own instruction
       // taking effect, not a partition. Quarantine is what you set before the
       // datacentre reboots a machine into rescue, reseats it, or takes it for an

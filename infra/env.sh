@@ -66,7 +66,7 @@ dx() {
 
 # Machine- or deploy-managed keys: they live ON the box, never in a profile.
 # PT_SOURCE_VERSION is stamped by deploy-bundle.sh; PUBLIC_HOST_IP is per node.
-PRESERVE=(PT_SOURCE_VERSION PUBLIC_HOST_IP)
+PRESERVE=(PT_SOURCE_VERSION PT_HOST_SOURCE_VERSIONS PUBLIC_HOST_IP)
 
 die() { echo "error: $*" >&2; exit 1; }
 

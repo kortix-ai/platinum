@@ -84,9 +84,45 @@ import {
 type Variables = { auth: AuthCtx };
 
 const app = new Hono<{ Variables: Variables }>();
-// Logger middleware was writing one line per request under burst load — at 600+
-// req/sec that's a lot of stdout / journald write amplification. Drop it; we still
-// have /metrics for visibility and audit_events for traceability.
+// Request log — one structured line per NON-CHATTY request.
+//
+// A full logger was removed here because at 600+ req/sec it was pure write
+// amplification, and the reasoning was sound: /metrics plus audit_events were
+// supposed to cover visibility and traceability. In practice they don't. During
+// the 2026-08-05 latency investigation we could not answer the most basic
+// question — what does Kortix actually CALL, how often, and how slow is it —
+// because audit_events records only mutations and the journal records nothing.
+// That was the single biggest blind spot of the whole investigation.
+//
+// So this brings back the log while keeping the reason it was removed:
+//   - the pure-liveness and long-poll routes are SKIPPED. They are the bulk of
+//     traffic and are already observable via the heartbeat age metric and the
+//     host_commands table, so they buy nothing here.
+//   - no headers, no bodies, and NO QUERY STRING. Credentials genuinely travel
+//     in the query on some routes (hostBootstrapAuth reads ?token=, apps reads
+//     ?code=), so logging it would leak them into the journal.
+//
+// Registered outermost, BEFORE the graceful-shutdown gate below, deliberately:
+// that makes the drain-time 503s visible. Those were invisible during the
+// 2026-07-27 drain incident, which is how two real user creates were lost
+// without a trace. c.get('auth') is read AFTER next(), so the later auth
+// middleware has already populated it.
+const REQLOG_SKIP = /^\/(health|metrics)$|^\/internal\/hosts\/[^/]+\/(heartbeat|commands\/poll)$/;
+app.use('*', async (c: any, next: any) => {
+  const started = performance.now();
+  try {
+    await next();
+  } finally {
+    const path = c.req.path as string;
+    if (!REQLOG_SKIP.test(path)) {
+      const ms = Math.round(performance.now() - started);
+      const auth = c.get('auth') as { orgId?: string | null; hostId?: string | null; role?: string | null } | undefined;
+      // Identify the CALLER, never the credential.
+      const who = auth?.hostId ? `host:${auth.hostId}` : auth?.orgId ? `org:${auth.orgId}` : (auth?.role ?? 'anon');
+      console.log(`[req] ${c.req.method} ${path} ${c.res?.status ?? 0} ${ms}ms ${who}`);
+    }
+  }
+});
 
 // Graceful-shutdown gate. Registered FIRST so it short-circuits before any
 // other middleware (auth, body parse, route) fires. The actual SIGTERM

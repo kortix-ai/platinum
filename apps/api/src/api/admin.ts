@@ -873,6 +873,16 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // main, and the UI flagged the up-to-date machine as needing an update.
       // Popularity is not recency — this is the authoritative target.
       sourceVersion: process.env.PT_SOURCE_VERSION ?? '',
+      // The agent builds that are CURRENT for this source tree, as a set.
+      //
+      // sourceVersion alone is the wrong comparison for the badge: it bumps on
+      // EVERY CP deploy, including commits touching no host code, so the whole
+      // fleet instantly reads stale. Every commit after the last host-touching
+      // one ships byte-identical host binaries, so deploy-bundle.sh publishes
+      // [last host-touching commit .. HEAD] and a host matching ANY of them is
+      // current. Empty (older CP) → the UI falls back to sourceVersion.
+      hostSourceVersions: (process.env.PT_HOST_SOURCE_VERSIONS ?? '')
+        .split(',').map((x) => x.trim()).filter(Boolean),
       cluster: {
         hosts_total:        hosts.length,
         hosts_ready,
@@ -1009,6 +1019,16 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // behind outvoted the one host on main, and the UI told the operator to
       // update the only current machine).
       sourceVersion: process.env.PT_SOURCE_VERSION ?? '',
+      // The agent builds that are CURRENT for this source tree, as a set.
+      //
+      // sourceVersion alone is the wrong comparison for the badge: it bumps on
+      // EVERY CP deploy, including commits touching no host code, so the whole
+      // fleet instantly reads stale. Every commit after the last host-touching
+      // one ships byte-identical host binaries, so deploy-bundle.sh publishes
+      // [last host-touching commit .. HEAD] and a host matching ANY of them is
+      // current. Empty (older CP) → the UI falls back to sourceVersion.
+      hostSourceVersions: (process.env.PT_HOST_SOURCE_VERSIONS ?? '')
+        .split(',').map((x) => x.trim()).filter(Boolean),
       now: new Date().toISOString(),
     });
   })

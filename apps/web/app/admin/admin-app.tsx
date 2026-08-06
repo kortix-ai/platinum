@@ -968,15 +968,28 @@ const HostStoragePanel = ({ host }) => {
 // (it used to render in full on every card — the main source of clutter). Uses
 // the shared `frame`/`badge` classes + the existing Badge/IconBtn/HostActions so
 // it matches the user dashboard's look and reuses one set of primitives.
-const HostCard = ({ h, onAction, newest }) => {
+const HostCard = ({ h, onAction, newest, currentSet }) => {
   const [showStorage, setShowStorage] = useState(false);
   const cpuPct = h.cpuTotal ? Math.round(100 * h.cpuAllocated / h.cpuTotal) : 0;
   const ramPct = h.ramTotalMb ? Math.round(100 * h.ramAllocatedMb / h.ramTotalMb) : 0;
   const beat = h.lastHeartbeat && (Date.now() - new Date(h.lastHeartbeat).getTime() < 60_000);
   const ver = h.agentVersion || '—';
-  // "behind" = this host's agent version differs from the fleet's most-common
-  // one → an update/roll is available to reconcile it.
-  const behind = !!(h.agentVersion && newest && h.agentVersion !== newest);
+  // "behind" = this host is NOT running any build that is current for the
+  // deployed source tree.
+  //
+  // currentSet is [last host-touching commit .. HEAD] from deploy-bundle.sh:
+  // every commit after the last host-touching one ships byte-identical host
+  // binaries, so matching ANY of them means there is nothing to roll. Falls back
+  // to the single sourceVersion when an older CP doesn't publish the set.
+  //
+  // Two earlier versions of this were wrong in opposite directions: a MAJORITY
+  // VOTE of fleet versions (two stale hosts outvoted the one host on main, so the
+  // up-to-date machine was the one flagged), then an exact match against
+  // sourceVersion (which bumps on every CP-only deploy, flagging the whole fleet).
+  const set = Array.isArray(currentSet) ? currentSet : [];
+  const behind = !!h.agentVersion && (
+    set.length ? !set.includes(h.agentVersion.replace(/^git:/, '')) && !set.includes(h.agentVersion)
+               : !!newest && h.agentVersion !== newest);
   const realPct = h.metadata?.cpu_used_pct;
   const stealPct = h.metadata?.cpu_steal_pct ?? 0;
   const [rolling, setRolling] = useState(false);
@@ -1048,7 +1061,7 @@ const HostCard = ({ h, onAction, newest }) => {
     </div>`;
 };
 
-const HostsView = ({ hosts, onAction, sourceVersion }) => {
+const HostsView = ({ hosts, onAction, sourceVersion, hostSourceVersions }) => {
   if (!hosts?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">No hosts.</div>`;
   // "Current" = the agent build the CP actually serves (PT_SOURCE_VERSION), NOT
   // the fleet's most common version.
@@ -1059,6 +1072,12 @@ const HostsView = ({ hosts, onAction, sourceVersion }) => {
   // the two that genuinely needed rolling looked current. Popularity is not
   // recency. Fall back to the vote only if an older CP reports no source
   // version, so the badge degrades rather than disappearing mid-deploy.
+  // A host is CURRENT if its build is any of the shas that ship identical host
+  // binaries for this tree — [last host-touching commit .. HEAD], published by
+  // deploy-bundle.sh. Comparing to sourceVersion alone flagged the whole fleet
+  // after every CP-only deploy, which is the same cry-wolf failure as the
+  // majority vote this replaced.
+  const currentSet = Array.isArray(hostSourceVersions) ? hostSourceVersions.filter(Boolean) : [];
   let newest = sourceVersion || '';
   if (!newest) {
     const vc = {};
@@ -1068,7 +1087,7 @@ const HostsView = ({ hosts, onAction, sourceVersion }) => {
   if (hosts.length <= 12) {
     return html`
       <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 p-2">
-        ${hosts.map(h => html`<${HostCard} key=${h.id} h=${h} onAction=${onAction} newest=${newest} />`)}
+        ${hosts.map(h => html`<${HostCard} key=${h.id} h=${h} onAction=${onAction} newest=${newest} currentSet=${currentSet} />`)}
       </div>`;
   }
   // > 12 hosts: dense table, each row expands its storage panel inline.
@@ -1425,7 +1444,7 @@ const ScalewayProvisionModal = ({ token, onClose }) => {
 };
 
 // ── HOSTS TAB WRAPPER (adds the action buttons over HostsView) ──────────
-const HostsTab = ({ hosts, token, onAddHost, onScaleway, sourceVersion }) => {
+const HostsTab = ({ hosts, token, onAddHost, onScaleway, sourceVersion, hostSourceVersions }) => {
   const [toast, setToast] = useState(null);
   const [rebalancing, setRebalancing] = useState(false);
   useEffect(() => {
@@ -1492,7 +1511,7 @@ const HostsTab = ({ hosts, token, onAddHost, onScaleway, sourceVersion }) => {
         <${Btn} variant="primary" onClick=${onAddHost}>+ add host<//>
       </div>
       ${toast && html`<div class="border-b border-zinc-700/40 bg-zinc-900/40 px-3 py-1.5 text-[11px] text-zinc-100">${toast}</div>`}
-      <${HostsView} hosts=${hosts} onAction=${setToast} sourceVersion=${sourceVersion} />
+      <${HostsView} hosts=${hosts} onAction=${setToast} sourceVersion=${sourceVersion} hostSourceVersions=${hostSourceVersions} />
     </div>`;
 };
 
@@ -4637,7 +4656,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
       case 'fleet':
         return activeSub === 'templates'
           ? html`<${TopologyView} token=${token} onCreate=${() => setShowNewTpl(true)} navigate=${navigate} />`
-          : html`<${Card} title="hosts"><${HostsTab} hosts=${data?.hosts || []} sourceVersion=${data?.sourceVersion || ''} token=${token} onAddHost=${() => setShowAddHost(true)} onScaleway=${() => setShowScaleway(true)} /><//>`;
+          : html`<${Card} title="hosts"><${HostsTab} hosts=${data?.hosts || []} sourceVersion=${data?.sourceVersion || ''} hostSourceVersions=${data?.hostSourceVersions || []} token=${token} onAddHost=${() => setShowAddHost(true)} onScaleway=${() => setShowScaleway(true)} /><//>`;
       case 'workloads': return html`<${Card} title="compute units · all orgs"><${SandboxesTab} token=${token} onShell=${setShellTarget} onCreate=${() => setShowNewSbx(true)} /><//>`;
       case 'orgs':
         if (activeSub === 'invites') return html`<${Card} title="beta invites · admin"><${InvitesTab} token=${token} /><//>`;

@@ -31,7 +31,29 @@ SHA=$(git rev-parse --short=12 HEAD 2>/dev/null || echo "unknown")
 DIRTY=""
 if [ -n "$(git status --porcelain 2>/dev/null | head -1)" ]; then DIRTY="-dirty"; fi
 VERSION="git:${SHA}${DIRTY}"
+
+# Which agent builds are CURRENT for this source tree.
+#
+# The admin "update available" badge compares a host's agent_version against what
+# the CP serves. Comparing against PT_SOURCE_VERSION alone is wrong: that bumps on
+# EVERY CP deploy, including commits touching no host code, so the entire fleet
+# instantly looks stale and the badge cries wolf. (It previously took a MAJORITY
+# VOTE of fleet versions, which was worse — two stale hosts outvoted the one host
+# actually on main and the up-to-date machine got flagged.)
+#
+# Every commit after the last host-touching one produces byte-identical host
+# binaries, so "current" is the SET [last host-touching commit .. HEAD]. The last
+# sha is listed explicitly rather than using ${LAST}^..HEAD, because the ^ form
+# errors on a repo with no parent commit.
+HOST_SRC_LAST=$(git log -1 --format=%H -- hosts/ apps/edge/ 2>/dev/null || true)
+if [ -n "$HOST_SRC_LAST" ]; then
+  HOST_VERSIONS=$( { git rev-parse --short=12 "$HOST_SRC_LAST"; \
+                     git log --format=%h --abbrev=12 "${HOST_SRC_LAST}..HEAD"; } | paste -sd, - )
+else
+  HOST_VERSIONS=""
+fi
 log "deploying $VERSION → ${CP_HOSTS[*]}"
+log "host builds considered current: ${HOST_VERSIONS:-<none>}"
 
 # 1. Build binaries (skip with PT_NO_BUILD=1 if dist/ is already current).
 # Shared with the deploy-hosts GitHub Action via infra/build-host-binaries.sh
@@ -210,6 +232,9 @@ echo "✓ control-plane auth runtime dependencies load"
 # Patch /etc/platinum.env: set or update PT_SOURCE_VERSION.
 sed -i '/^PT_SOURCE_VERSION=/d' /etc/platinum.env
 echo "PT_SOURCE_VERSION=$VERSION" >> /etc/platinum.env
+# The set of agent shas that are current for this tree (see HOST_VERSIONS above).
+sed -i '/^PT_HOST_SOURCE_VERSIONS=/d' /etc/platinum.env
+echo "PT_HOST_SOURCE_VERSIONS=$HOST_VERSIONS" >> /etc/platinum.env
 
 # Zero-downtime blue-green deploy (SO_REUSEPORT). Install/refresh the templated
 # unit, cap the DB pool so two colors fit under PG max_connections during the
