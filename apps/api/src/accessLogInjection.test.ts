@@ -34,6 +34,44 @@ const NL = String.fromCharCode(10);   // LF - journald splits records on this
 const CR = String.fromCharCode(13);   // CR
 const ESC = String.fromCharCode(27);  // ESC - drives ANSI on a reader's terminal
 
+// THE GUARD THAT WOULD HAVE CAUGHT THIS.
+//
+// The first version of this file shipped with the tests GREEN while the fix
+// itself never made it into the commit — because the suite tested its own local
+// copy of scrub() and never looked at server.ts. A test that cannot fail when
+// the production code is missing is worse than no test: it converts an unshipped
+// security fix into a green check.
+//
+// So assert the real source actually carries the scrub, wired into the log line.
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+describe('the fix is actually present in server.ts', () => {
+  const SRC = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8');
+
+  test('server.ts defines a control-character scrub', () => {
+    expect(SRC).toMatch(/const scrub = .*replace\(/);
+    // The class must cover C0 and DEL, which is what journald and terminals react to.
+    expect(SRC).toMatch(/u0000-\\u001f/);
+    expect(SRC).toContain('u007f');
+  });
+
+  test('the log line uses the SCRUBBED path and method, not the raw ones', () => {
+    const line = SRC.split('\n').find((l) => l.includes('[req]') && l.includes('console.log'));
+    expect(line).toBeDefined();
+    expect(line!).toContain('${method}');
+    expect(line!).toContain('${path}');
+    expect(line!).not.toContain('c.req.method');   // raw method must not reach the log
+  });
+
+  test('scrubbing happens BEFORE the length cap', () => {
+    const iScrub = SRC.indexOf('const clean = scrub(');
+    const iCap = SRC.indexOf('clean.length > 120');
+    expect(iScrub).toBeGreaterThan(-1);
+    expect(iCap).toBeGreaterThan(iScrub);
+  });
+});
+
 describe('access-log injection', () => {
   test('THE ATTACK: a forged second record cannot be produced', () => {
     const attack = `/v1/ZZPROBE${NL}[req] POST /v1/sandboxes 201 42ms org:org_01KVDMYEB346WAG99JHYHHEP1T`;
