@@ -101,6 +101,22 @@ export async function pickHealthyBuildHost(
   // re-enqueue it elsewhere. The tolerance is deliberately BELOW the reconciler's
   // HOST_LOST_GRACE_MS (10 min) — see the invariant test — so this can never
   // hand a build to a host the CP has already written off.
+  // A CORDONED host is one we have already decided not to give new work to, and
+  // a build is the heaviest work there is. This query had no cordon filter at
+  // all, so builds went on placing there.
+  //
+  // PROD 2026-08-06: node-4 was cordoned at 13:35:39 for a decayed /dev, and a
+  // build was queued to it at 13:37:43 — two minutes later — while .121 and .125
+  // sat healthy. It stalled for 45 minutes and was terminalized. Same blind spot
+  // as scheduleOnHost(), which also ignored metadata.cordoned until it was fixed
+  // for sandbox placement earlier today.
+  //
+  // PREFERENCE, not exclusion. Ordering cordoned hosts last (rather than
+  // filtering them out) fixes the observed bug — never pick a sick host while a
+  // healthy one exists — without inventing a new failure mode where a
+  // fleet-wide cordon means builds 503 outright. The two-tier liveness below
+  // exists for exactly that reason: this path is deliberately reluctant to fail
+  // the caller.
   const pick = async (withinSeconds: number) => {
     const rows = await db.execute(sqlExpr`
       SELECT id, region FROM hosts
@@ -108,7 +124,8 @@ export async function pickHealthyBuildHost(
          AND last_heartbeat > NOW() - (${withinSeconds} || ' seconds')::INTERVAL
          ${excludeHostId ? sqlExpr`AND id <> ${excludeHostId}` : sqlExpr``}
          AND ${dcs ? sqlExpr`region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`}
-       ORDER BY last_heartbeat DESC LIMIT 1`);
+       ORDER BY (COALESCE(metadata->>'cordoned','') = 'true') ASC, last_heartbeat DESC
+       LIMIT 1`);
     return (rows as any[])[0] ?? null;
   };
   const fresh = await pick(BUILD_HOST_FRESH_S);
