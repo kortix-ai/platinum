@@ -906,27 +906,76 @@ func probeRuntimeReady() (ready *bool, reason string) {
 	// Cap the read so a misbehaving endpoint can't stream unbounded data into
 	// the agent (which forwards this reason all the way to the CP row).
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		t := true
-		return &t, ""
-	}
-	// Non-2xx: the runtime is up enough to answer but declares itself not ready.
-	// Prefer the machine-readable "reason" from the JSON body; fall back to a
-	// compact status-derived reason so the field is never empty on a false.
+	return interpretRuntimeHealth(resp.StatusCode, body)
+}
+
+// interpretRuntimeHealth turns one /kortix/health response into the tri-state
+// verdict. Split out as a pure function so the test drives the REAL decision
+// with the REAL bodies the daemon emits — a sibling guard in this codebase was
+// tested against a re-implementation and shipped a regression as a result.
+func interpretRuntimeHealth(statusCode int, body []byte) (ready *bool, reason string) {
+	// THE VERDICT IS IN THE BODY, NOT THE STATUS LINE.
+	//
+	// This used to return true for ANY 2xx — it read the body and then discarded
+	// it on the success path. But /kortix/health is the DAEMON's own liveness
+	// probe, and it answers 200 unconditionally by design; its source says so
+	// outright: "Always returns 200 even when opencode is down — this is the
+	// daemon's own liveness probe, not opencode's."
+	//
+	// So the check could only ever answer true. Measured on prod 2026-08-06:
+	// across 4286 sandboxes, runtimeReady=false had NEVER been recorded once and
+	// runtimeReason was null 4286/4286. Reproduced live by killing opencode in a
+	// real sandbox: 149 of 150 samples were
+	//     200 {"status":"starting","runtimeReady":false}
+	// — i.e. the runtime was telling us it was not ready, in the body, and we
+	// reported ready anyway. That is the exact wedged-runtime case this field was
+	// added for (a runtime whose initial session failed keeps its agent up and
+	// answering while every wake times out), and it was invisible the whole time.
+	//
+	// Note the daemon emits boot_error, NOT reason/error — so the old non-2xx
+	// parse below would have missed the explanation even when it did fire.
 	f := false
 	var parsed struct {
-		Reason string `json:"reason"`
-		Error  string `json:"error"`
+		RuntimeReady *bool  `json:"runtimeReady"`
+		Status       string `json:"status"`
+		BootError    string `json:"boot_error"`
+		Reason       string `json:"reason"`
+		Error        string `json:"error"`
 	}
-	if json.Unmarshal(body, &parsed) == nil {
-		if parsed.Reason != "" {
-			return &f, truncReason(parsed.Reason)
+	parsedOK := json.Unmarshal(body, &parsed) == nil
+
+	// firstReason picks the most specific explanation the runtime offered.
+	firstReason := func(fallback string) string {
+		for _, s := range []string{parsed.BootError, parsed.Reason, parsed.Error, parsed.Status} {
+			if strings.TrimSpace(s) != "" {
+				return truncReason(s)
+			}
 		}
-		if parsed.Error != "" {
-			return &f, truncReason(parsed.Error)
+		return fallback
+	}
+
+	if statusCode >= 200 && statusCode < 300 {
+		// No runtimeReady field → this is not a health surface we know how to
+		// read (a foreign image that merely happens to serve :8000). UNKNOWN,
+		// never false: turning "I can't tell" into "broken" would false-flag
+		// every non-Kortix template.
+		if !parsedOK || parsed.RuntimeReady == nil {
+			return nil, ""
+		}
+		if *parsed.RuntimeReady {
+			t := true
+			return &t, ""
+		}
+		return &f, firstReason("runtime_not_ready")
+	}
+
+	// Non-2xx: the runtime is up enough to answer but declares itself not ready.
+	if parsedOK {
+		if r := firstReason(""); r != "" {
+			return &f, r
 		}
 	}
-	return &f, fmt.Sprintf("runtime_http_%d", resp.StatusCode)
+	return &f, fmt.Sprintf("runtime_http_%d", statusCode)
 }
 
 // truncReason bounds the reason string so a hostile/buggy runtime can't bloat
