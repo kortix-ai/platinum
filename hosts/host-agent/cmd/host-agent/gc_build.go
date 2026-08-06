@@ -52,7 +52,14 @@ const buildScratchGrace = 6 * time.Hour
 // Best-effort and non-fatal — logs what it frees, never aborts the host-agent.
 func gcBuildStore() {
 	reapBuildScratch()
-	prunePodmanImages()
+	// Keep the layer cache unless the disk needs the space. A build that starts
+	// warm is worth hundreds of seconds; a build that ENOSPCs is worth nothing.
+	if free := dataDiskFreePct(); shouldEvictLayerCache(free) {
+		log.Printf("[build-gc] data disk %d%% free (<%d%%) — evicting the podman layer cache too", free, buildCacheEvictPct)
+		prunePodmanImagesAll()
+	} else {
+		prunePodmanImages()
+	}
 }
 
 // reapBuildScratch removes build-tmp/* entries older than the grace window. These
@@ -86,20 +93,58 @@ func reapBuildScratch() {
 	}
 }
 
-// prunePodmanImages runs `podman image prune -af` to drop every image not backing a
-// container. Our build images (`aec-build/*`) and pulled bases are only needed for
-// the duration of a single build (template-from-docker.sh materializes the ext4 and
-// no longer needs the image), so keeping any past the build is pure waste. Runs as
-// root (the host-agent already sudo-shells podman for builds); if we're not root we
-// prefix sudo. Bounded by a timeout so a wedged podman can't hang the GC loop.
-func prunePodmanImages() {
+// prunePodmanImages drops DANGLING images only — untagged intermediates left
+// behind by a build. Called after every build (templates.go).
+//
+// It used to run `podman image prune -af`, which drops every image not backing a
+// container, on the reasoning that "our build images are only needed for the
+// duration of a single build, so keeping any past the build is pure waste".
+// That reasoning misses the LAYER CACHE. `-af` also evicts the pulled base
+// images and every cached layer, so the NEXT build re-pulls its base and redoes
+// every step from scratch. Measured on prod: template.build_from_context p50
+// 352.5s, p90 644.6s, max 2701.4s, with `[build-gc] pruned 51 unused podman
+// image(s)` after each one — i.e. every build was a cold build, by construction.
+//
+// Dangling-only reclaims the genuine debris while leaving the cache that makes
+// the next build fast. The aggressive sweep still exists, but it now runs only
+// when the disk actually needs it (see gcBuildStore) — which is what the
+// 2026-07-07 ENOSPC work was really protecting against.
+func prunePodmanImages() { podmanImagePrune(false) }
+
+// prunePodmanImagesAll is the aggressive reclaim: every image not backing a
+// container, layer cache included. Disk space wins over build latency here, so
+// this is reserved for real disk pressure.
+func prunePodmanImagesAll() { podmanImagePrune(true) }
+
+// Runs as root (the host-agent already sudo-shells podman for builds); if we're
+// not root we prefix sudo. Bounded by a timeout so a wedged podman can't hang
+// the GC loop.
+// podmanPruneArgs builds the prune command. Split out so the -f vs -af choice is
+// unit-testable: the difference between them is the whole layer cache, and
+// getting it backwards silently turns every build into a cold build.
+func podmanPruneArgs(aggressive, isRoot bool) []string {
+	args := []string{"podman", "image", "prune", "-f"}
+	if aggressive {
+		args = []string{"podman", "image", "prune", "-af"}
+	}
+	if !isRoot {
+		args = append([]string{"sudo"}, args...)
+	}
+	return args
+}
+
+// shouldEvictLayerCache decides whether the periodic GC takes the aggressive
+// sweep. freePct < 0 means statfs failed — unknown is NOT pressure, so we keep
+// the cache rather than destroying it on a bad reading.
+func shouldEvictLayerCache(freePct int64) bool {
+	return freePct >= 0 && freePct < buildCacheEvictPct
+}
+
+func podmanImagePrune(aggressive bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
-	args := []string{"podman", "image", "prune", "-af"}
-	if os.Geteuid() != 0 {
-		args = append([]string{"sudo"}, args...)
-	}
+	args := podmanPruneArgs(aggressive, os.Geteuid() == 0)
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -114,7 +159,11 @@ func prunePodmanImages() {
 		}
 	}
 	if n > 0 {
-		log.Printf("[build-gc] pruned %d unused podman image(s)", n)
+		mode := "dangling"
+		if aggressive {
+			mode = "ALL (disk pressure)"
+		}
+		log.Printf("[build-gc] pruned %d unused podman image(s) [%s]", n, mode)
 	}
 }
 
@@ -125,6 +174,27 @@ func prunePodmanImages() {
 // an early smoke alarm, not a hard stop (the pre-build capacity guard in
 // template-from-docker.sh is the hard stop that fails a specific build cleanly).
 const buildDiskLowWaterPct = 10
+
+// dataDiskFreePct returns free space on the data disk as a percentage, or -1
+// when it cannot be determined (in which case callers must NOT act as if the
+// disk were full — an unreadable statfs is not evidence of pressure).
+func dataDiskFreePct() int64 {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dataRoot, &st); err != nil {
+		return -1
+	}
+	total := int64(st.Blocks) * int64(st.Bsize)
+	avail := int64(st.Bavail) * int64(st.Bsize)
+	if total <= 0 {
+		return -1
+	}
+	return avail * 100 / total
+}
+
+// buildCacheEvictPct is where keeping the podman layer cache stops being worth
+// it. Comfortably above buildDiskLowWaterPct (10%) so the cache is released
+// BEFORE the ENOSPC smoke alarm, not after it.
+const buildCacheEvictPct = 20
 
 // checkBuildDiskHeadroom logs a warning if the filesystem holding the build scratch
 // (== the data disk, since PT_BUILD_TMP lives under dataRoot) drops below the
