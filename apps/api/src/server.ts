@@ -113,12 +113,19 @@ app.use('*', async (c: any, next: any) => {
   try {
     await next();
   } finally {
-    const path = c.req.path as string;
-    if (!REQLOG_SKIP.test(path)) {
+    const raw = c.req.path as string;
+    if (!REQLOG_SKIP.test(raw)) {
       const ms = Math.round(performance.now() - started);
       const auth = c.get('auth') as { orgId?: string | null; hostId?: string | null; role?: string | null } | undefined;
       // Identify the CALLER, never the credential.
       const who = auth?.hostId ? `host:${auth.hostId}` : auth?.orgId ? `org:${auth.orgId}` : (auth?.role ?? 'anon');
+      // The path is ATTACKER-CONTROLLED and reaches here BEFORE auth: a 401 on a
+      // 400-character URL logged all 400 characters, and journald is configured
+      // ForwardToSyslog=yes so every line is written twice. Unbounded free
+      // amplification against the disk that also holds the CP. Truncate it —
+      // no real route is anywhere near this long, and a truncated path still
+      // identifies the endpoint.
+      const path = raw.length > 120 ? raw.slice(0, 120) + '…' : raw;
       console.log(`[req] ${c.req.method} ${path} ${c.res?.status ?? 0} ${ms}ms ${who}`);
     }
   }

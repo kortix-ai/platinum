@@ -48,10 +48,62 @@ let started = false;
 const UNREACHABLE_PROBES_TO_ALERT = 2;
 
 // Consecutive failed probes per host, and whether we have already announced the
-// outage. In-process on purpose: a CP restart resets them, which at worst
-// re-confirms an ongoing outage one cycle later — the same cost as N=2 itself.
+// outage. In-process, and therefore EMPTY after every CP restart — which is the
+// trap this code fell into once already (see decideProxySpeak).
 const consecProxyFail = new Map<string, number>();
 const announcedProxyDown = new Set<string>();
+
+/**
+ * Should this probe result be announced?
+ *
+ * Exported and pure so the test exercises THE REAL DECISION. The first version
+ * of this shipped with a test that re-implemented the logic locally; changing
+ * UNREACHABLE_PROBES_TO_ALERT from 2 to 5 left the suite green, which is how the
+ * regression below reached production.
+ *
+ * `prevReachable` is hosts.proxy_reachable, i.e. DURABLE state written by
+ * whichever CP process probed last.
+ *
+ * THE REGRESSION (prod 2026-08-06, caught 5 minutes after deploy): the counters
+ * above are in-process and wiped on every CP restart, while two hosts sit
+ * permanently in state='lost' with proxy_reachable=false. 'lost' is not 'gone'
+ * (so they are still probed) and not 'quarantined' (so they are not treated as
+ * planned) — so every fresh CP counted them from zero, hit N=2 on the second
+ * probe, and paged. Two error events 44s after the deploy, twice more on the
+ * blue-green swap. At 53 CP restarts in 7 days that is ~106 spurious error
+ * events per week to remove ~5 roll events: 20x worse than the problem.
+ *
+ * So a host whose DURABLE state is already "unreachable" is adopted as
+ * already-announced instead of being re-announced by every new process.
+ *
+ * The residual trade-off, stated plainly: if the CP restarts inside the ~33s
+ * window between probe 1 and probe 2 of a BRAND-NEW outage, prev is already
+ * false and that single alert is lost. host_silent (on last_heartbeat) and
+ * host_lost both cover the same condition independently. One missed alert in a
+ * narrow race beats a hundred spurious ones.
+ */
+export function decideProxySpeak(hostId: string, reachable: boolean, prevReachable: boolean): boolean {
+  if (!consecProxyFail.has(hostId) && !prevReachable) {
+    consecProxyFail.set(hostId, UNREACHABLE_PROBES_TO_ALERT);
+    announcedProxyDown.add(hostId);
+  }
+  const fails = reachable ? 0 : (consecProxyFail.get(hostId) ?? 0) + 1;
+  if (reachable) consecProxyFail.delete(hostId);
+  else consecProxyFail.set(hostId, fails);
+  const speak = reachable
+    // Recovery is only news if we announced the outage.
+    ? announcedProxyDown.delete(hostId)
+    // === not >=, so a long outage announces exactly once.
+    : fails === UNREACHABLE_PROBES_TO_ALERT;
+  if (!reachable && speak) announcedProxyDown.add(hostId);
+  return speak;
+}
+
+/** Test-only: clear the in-process debounce state. */
+export function __resetProxyDebounce(): void {
+  consecProxyFail.clear();
+  announcedProxyDown.clear();
+}
 
 export function startHostReachabilityProbe(): void {
   if (started) return;
@@ -201,17 +253,7 @@ async function probeAllHosts(): Promise<void> {
     // Loud on a CONFIRMED outage, and on its recovery — not on a single missed
     // probe, which is all a planned host roll ever produces. See
     // UNREACHABLE_PROBES_TO_ALERT above for the measurements behind N=2.
-    const fails = reachable ? 0 : (consecProxyFail.get(h.id) ?? 0) + 1;
-    if (reachable) consecProxyFail.delete(h.id);
-    else consecProxyFail.set(h.id, fails);
-    const speak = reachable
-      // Recovery is only news if we announced the outage. Without this, every
-      // roll would still emit a lone "reachable again" for an outage nobody was
-      // ever told about.
-      ? announcedProxyDown.delete(h.id)
-      // === not >=, so a long outage announces exactly once instead of every cycle.
-      : fails === UNREACHABLE_PROBES_TO_ALERT;
-    if (!reachable && speak) announcedProxyDown.add(h.id);
+    const speak = decideProxySpeak(h.id, reachable, h.prev);
     if (speak) {
       // A QUARANTINED host being unreachable is the operator's own instruction
       // taking effect, not a partition. Quarantine is what you set before the
