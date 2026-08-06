@@ -3,320 +3,156 @@
 <head>
 <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
 <meta http-equiv="Content-Script-Type" content="text/javascript">
-<meta name="viewport" content="width=1024">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
-<title>Platinum DevMo</title>
+<title>Platinum // demo</title>
 <!--
-  /osx - Platinum DevMo
-  ====================
-  One file. No framework, no build step, no external request.
-  Written to run in Firefox 1.5 (2005) and anything newer.
+  /osx - Platinum demo
+  ===================
+  Full-screen software-rendered animations. One file. No framework, no build
+  step, no image, no network request of any kind.
 
-  Rules this file keeps:
-    * ES3 only. var, function. No let/const, no arrows, no template
-      strings, no JSON, no Array extras, no trailing commas.
+  Written to run in Firefox 1.5 (2005) and everything after it. The rules:
+    * ES3 only. var, function. No let/const, no arrows, no template strings,
+      no JSON, no Array extras, no trailing commas in literals.
     * Feature detection, never UA sniffing.
-    * No CSS gradients, no flexbox, no grid, no rgba(), no transforms.
-      Every gradient is a data-URI PNG, stretched with an <img> because
-      background-size did not exist until Firefox 3.6.
-    * Two render tiers, picked at runtime:
-        canvas + getImageData   -> 160x100 per-pixel software renderer
-        neither of those        -> 48x30 grid of divs, background-color
-      No JavaScript at all still gets the <noscript> block at the end.
+    * No flexbox, no grid, no rgba(), no CSS gradients, no transforms.
+    * Two render tiers, chosen at runtime:
+        canvas + getImageData  -> 192x108 per-pixel framebuffer, stretched
+        neither of those       -> 48x27 grid of divs, background-color
+      No JavaScript at all falls through to the <noscript> block.
 -->
 <style type="text/css">
-/* ------------------------------------------------------------------ *
- * Aqua, rebuilt from primitives that shipped in 2002.                  *
- * ------------------------------------------------------------------ */
 html, body {
-  margin: 0; padding: 0; height: 100%;
-  background: #123a63;
-  font-family: "Lucida Grande", Geneva, Verdana, Arial, sans-serif;
-  font-size: 11px; color: #1a1a1a;
-  overflow: hidden;
+  margin: 0; padding: 0; height: 100%; overflow: hidden;
+  background: #07090c; color: #c9d2dc;
+  font-family: "JetBrains Mono", Monaco, "Courier New", monospace;
+  font-size: 11px;
 }
-#sky { position: absolute; left: 0; top: 0; width: 100%; height: 100%; border: 0; }
-#stripes {
+/* The framebuffer is 192x108 and CSS stretches it over the whole viewport,
+   which is how you get a full-screen effect out of 20k pixels of work. */
+#scr {
   position: absolute; left: 0; top: 0; width: 100%; height: 100%;
-  background-image: url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAAFElEQVR42mP4//+/FDJmIArwIGMA5nIMjdnNN8MAAAAASUVORK5CYII=); background-repeat: repeat;
+  display: block; background: #07090c;
+  image-rendering: -moz-crisp-edges; image-rendering: pixelated;
 }
-#desk { position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
-
-/* ---- menu bar ---- */
-#menubar {
-  position: absolute; left: 0; top: 0; width: 100%; height: 22px;
-  background-image: url(data:image/png;base64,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);
-  border-bottom: 1px solid #8a8a8a;
-  z-index: 9000; white-space: nowrap;
-}
-.mtitle {
-  float: left; height: 22px; line-height: 22px; padding: 0 9px;
-  cursor: default; color: #101010;
-}
-.mtitle.on { background: #3b6ea5; color: #fff; }
-#mlogo { font-weight: bold; }
-#clock {
-  float: right; height: 22px; line-height: 22px; padding: 0 12px 0 9px;
-  cursor: default;
-}
-.menu {
-  position: absolute; top: 22px; display: none; z-index: 9100;
-  background: #f2f2f2; border: 1px solid #7d7d7d;
-  padding: 3px 0; min-width: 168px;
-}
-.mi { padding: 3px 22px 3px 18px; cursor: default; white-space: nowrap; }
-.mi.on { background: #3b6ea5; color: #fff; }
-.mi.sep { padding: 0; margin: 3px 0; height: 1px; background: #cccccc; font-size: 0; }
-.mi.dis { color: #9a9a9a; }
-.chk { position: absolute; margin-left: -13px; }
-
-/* ---- windows ---- */
-.win { position: absolute; border: 1px solid #5d5d5d; background: #ededed; z-index: 100; }
-.wbar {
-  height: 22px; background-image: url(data:image/png;base64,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);
-  border-bottom: 1px solid #a9a9a9; position: relative; cursor: default;
-}
-.wbar.off { background: #dcdcdc; }
-.wtxt {
-  text-align: center; line-height: 22px; font-weight: bold;
-  color: #262626; overflow: hidden;
-}
-.wbar.off .wtxt { color: #8e8e8e; }
-.lights { position: absolute; left: 7px; top: 5px; }
-.lt {
-  width: 12px; height: 12px; float: left; margin-right: 6px;
-  border: 1px solid #6f6f6f; font-size: 0;
-  -moz-border-radius: 7px; -webkit-border-radius: 7px; border-radius: 7px;
-  overflow: hidden; cursor: default;
-}
-.lt img { width: 12px; height: 7px; border: 0; display: block; }
-.wbar.off .lt { background: #c8c8c8 !important; border-color: #a2a2a2; }
-.wbar.off .lt img { visibility: hidden; }
-.wbody { padding: 0; }
-.wfoot {
-  background-image: url(data:image/png;base64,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); border-top: 1px solid #b4b4b4;
-  height: 17px; line-height: 17px; padding: 0 8px; color: #3c3c3c;
-  overflow: hidden; white-space: nowrap;
-}
-
-/* ---- demo screen ---- */
-#stage { width: 640px; height: 400px; background: #000; position: relative; overflow: hidden; }
-#scr { display: block; width: 640px; height: 400px; image-rendering: -moz-crisp-edges; image-rendering: pixelated; }
-#chunky { position: absolute; left: 0; top: 0; width: 640px; height: 400px; display: none; }
+#chunky { position: absolute; left: 0; top: 0; width: 100%; height: 100%; display: none; }
 #chunky div { position: absolute; font-size: 0; overflow: hidden; }
-#bezel { position: absolute; left: 0; top: 0; width: 638px; height: 398px; border: 1px solid #2c2c2c; }
 
-/* ---- text windows ---- */
-.pane { padding: 12px 14px; width: 300px; line-height: 15px; }
-.pane h1 { font-size: 13px; margin: 0 0 7px 0; }
-.pane p { margin: 0 0 8px 0; }
-.pane a { color: #14508f; }
-.spec { border-collapse: collapse; width: 100%; }
-.spec td { padding: 2px 0; vertical-align: top; }
-.spec td.k { color: #5c5c5c; width: 134px; padding-right: 8px; }
-.ok { color: #1c7a30; font-weight: bold; }
-.no { color: #a12626; font-weight: bold; }
-.mono { font-family: Monaco, "Courier New", monospace; font-size: 10px; }
+/* hairline frame, sharp corners: the Platinum house style */
+#frame {
+  position: absolute; left: 18px; top: 18px; right: 18px; bottom: 18px;
+  border: 1px solid #46505c; z-index: 20;
+}
+.tick { position: absolute; width: 9px; height: 9px; z-index: 21; }
 
-/* ---- aqua button ---- */
-.btn {
-  display: inline-block; height: 19px; line-height: 19px; padding: 0 13px;
-  border: 1px solid #7b7b7b; background: #e6e6e6; color: #171717;
-  -moz-border-radius: 10px; -webkit-border-radius: 10px; border-radius: 10px;
-  position: relative; overflow: hidden; cursor: default; text-decoration: none;
-}
-.btn b { position: relative; z-index: 2; font-weight: normal; }
-.btn img { position: absolute; left: 0; top: 0; width: 100%; height: 9px; border: 0; z-index: 1; }
-.btn.go { background: #4a8ed4; color: #fff; border-color: #2f6ba8; }
+/* Flat dark panels, sharp corners, one hairline each. The effect behind them
+   swings from black to near-white, so the chrome carries its own ground
+   rather than hoping for contrast. */
+.pan { background: #07090c; border: 1px solid #46505c; padding: 13px 16px; }
 
-/* ---- scroller ---- */
-#scroll { position: absolute; left: 0; width: 100%; height: 46px; z-index: 90; overflow: hidden; }
-#scroll span {
-  position: absolute; font-family: Monaco, "Courier New", monospace;
-  font-size: 20px; font-weight: bold; color: #eaf4ff;
+#hud { position: absolute; left: 40px; top: 40px; z-index: 30; }
+#mark {
+  font-size: 19px; font-weight: bold; letter-spacing: 0.22em;
+  color: #eef3f8; margin: 0 0 7px 0;
 }
+#tag { color: #aab6c4; letter-spacing: 0.05em; margin: 0; line-height: 16px; }
+#tag b { color: #eef3f8; font-weight: normal; }
 
-/* ---- dock ---- */
-#dock {
-  position: absolute; bottom: 0; z-index: 8000; height: 84px;
-  border: 1px solid #8fa8be; border-bottom: 0;
-  -moz-border-radius: 9px; -webkit-border-radius: 9px; border-radius: 9px;
-  overflow: hidden;
+#panel { position: absolute; left: 40px; bottom: 40px; z-index: 30; }
+#bar { margin: 0 0 10px 0; }
+.b {
+  /* Firefox 2 has no inline-block; -moz-inline-box is the 2005 spelling and
+     newer engines take the standard value on the line after it. */
+  display: -moz-inline-box; display: inline-block;
+  padding: 5px 9px; margin: 0 5px 5px 0;
+  border: 1px solid #46505c; color: #93a1b1; cursor: default;
+  letter-spacing: 0.10em; background: #0b0f14;
 }
-#dockglass { position: absolute; left: 0; top: 0; width: 100%; height: 100%; border: 0; }
-.dicon {
-  position: absolute; bottom: 8px; overflow: hidden; cursor: default;
-  border: 1px solid #56585c;
-  -moz-border-radius: 8px; -webkit-border-radius: 8px; border-radius: 8px;
-}
-.dicon img { position: absolute; left: 0; top: 0; width: 100%; height: 46%; border: 0; }
-.dicon b {
-  position: absolute; left: 0; width: 100%; text-align: center;
-  font-family: Monaco, "Courier New", monospace; color: #ffffff; font-weight: bold;
-}
-.dot { position: absolute; bottom: 2px; width: 5px; height: 5px; background: #ffffff;
-  -moz-border-radius: 3px; border-radius: 3px; font-size: 0; }
-#dtip {
-  position: absolute; z-index: 8100; display: none; background: #fbfbe4;
-  border: 1px solid #8d8d6f; padding: 2px 7px; white-space: nowrap;
-}
+.b i { font-style: normal; color: #5c6875; margin-right: 6px; }
+.b.on { border-color: #a78bfa; color: #eef3f8; background: #14121d; }
+.b.on i { color: #a78bfa; }
+.b.hot { border-color: #7d8794; color: #dfe6ee; }
 
-/* ---- noscript ---- */
-#legacy { position: absolute; left: 0; top: 22px; width: 100%; z-index: 500; }
-.plasma td { width: 9px; height: 9px; font-size: 0; }
+#meta { color: #7d8794; letter-spacing: 0.08em; }
+#meta b { color: #eef3f8; font-weight: normal; }
+
+#out {
+  position: absolute; right: 40px; top: 40px; z-index: 30; text-align: right;
+  color: #7d8794; letter-spacing: 0.08em; line-height: 17px;
+}
+#out a { color: #c9d2dc; text-decoration: none; border-bottom: 1px solid #46505c; }
+#out a:hover { color: #a78bfa; border-bottom-color: #a78bfa; }
+
+/* DHTML sine scroller: one absolutely positioned span per character */
+#scroll {
+  position: absolute; left: 0; right: 0; height: 44px; z-index: 25; overflow: hidden;
+  background: #07090c; border-top: 1px solid #46505c; border-bottom: 1px solid #46505c;
+}
+#scroll span { position: absolute; font-size: 13px; color: #c9d2dc; letter-spacing: 0; }
+
+#legacy { display: none; }
+.plasma td { width: 11px; height: 11px; font-size: 0; }
 </style>
 </head>
 <body>
 
-<img id="sky" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAEACAIAAAD9XIvPAAAB9ElEQVR42lXDdVeTcRgG4PtvRDEAsRUENnKM7h6wEXbS3Tm6m5EWNnahGGChKIr6wTz379l70OucCw5eufh/nvTO/2cBHHRyi65Q6rlI+hSrjmoJHH21pXD04zJsZX8ulwFcgW0cWLnZUAUntRpOQdoaOBlrsN1YK4O5Tt0RUr85tEHdyWGNMrxJ3cURzfYtcI7UWuEcxa1wida2wSWmDa4x7XCN1XZgdxx3ynjuglsCd8vEHuzhJO5V9yb3yRTuxz5OHZCmAew3Dcq0IfVAOg/LjBEcZDOP4pCFx2TmOA5zFk+oR7JtMscG95xJuB/jKdXjOE/D4wTP4OhJnlU9T/EcPE/zJXid0V6G91m+Au9zUnf+qrxwDXp1HvqL8/Dh3Osy7wZ8tfk34ccFt1T/wtuyiO8goJjvqoElC7J0AYbSezCU8X0EldtXPFCNFQ9hrORHCK6yr36MEK55oobW8lM1rO6ZrH+OcG7gF4ho5EVENC0isuklIpvtW14hSl1ClHUJ0dbXiG6VMW1vZPtbxHIHv0NcJy8jrmsZ8V0riO9eQQL3vFcTez4gsZc/IqnPvv8Tknngs5oyuCqHVpE69AWpw/wVphFeg2l0DWk89k1NH/+uZkysS9s6zLYfME/yT1imeAOW6Q1k8swvNWv2t5o99+cvNuEKBkp23awAAAAASUVORK5CYII=" alt="">
-<div id="stripes"></div>
+<canvas id="scr" width="192" height="108"></canvas>
+<div id="chunky"></div>
 
-<div id="desk">
+<div id="frame"></div>
 
-  <!-- ============================ menu bar ============================ -->
-  <div id="menubar">
-    <div class="mtitle" id="mlogo">&#9670;&nbsp; Platinum</div>
-    <div class="mtitle" id="m1">Demo</div>
-    <div class="mtitle" id="m2">Window</div>
-    <div class="mtitle" id="m3">Help</div>
-    <div id="clock">--:--</div>
-  </div>
-
-  <div class="menu" id="menu0">
-    <div class="mi" id="a-about">About This Sandbox</div>
-    <div class="mi sep"></div>
-    <div class="mi" id="a-site">Open platinum.dev&#8230;</div>
-    <div class="mi" id="a-docs">Open the docs&#8230;</div>
-  </div>
-
-  <div class="menu" id="menu1"></div>
-
-  <div class="menu" id="menu2">
-    <div class="mi" id="a-w0">Platinum DevMo</div>
-    <div class="mi" id="a-w1">About This Sandbox</div>
-    <div class="mi" id="a-w2">Browser Report</div>
-    <div class="mi sep"></div>
-    <div class="mi" id="a-tidy">Clean Up Desktop</div>
-  </div>
-
-  <div class="menu" id="menu3">
-    <div class="mi" id="a-report">Browser Report</div>
-    <div class="mi" id="a-keys">Keyboard: 1-6, space, S</div>
-  </div>
-
-  <!-- ============================ the demo ============================ -->
-  <div class="win" id="win0" style="left:60px; top:64px; width:642px;">
-    <div class="wbar" id="bar0">
-      <div class="lights">
-        <div class="lt" id="c0" style="background:#f05a4f"><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAoCAYAAAA/tpB3AAAAaklEQVR42h3EERPCYAAA0O+63XXdDXYXBEkwSZLJJBpNoiyKsizKZuEsC8NZGIbT/ZxvvT14IcY4hH+9fvrqo05vvfRUq4ca3XXTVRedddJRB9WqtFepQjttlWujtVZaKlOqheZKNFOYGgFqEIT6uiXmfgAAAABJRU5ErkJggg==" alt=""></div>
-        <div class="lt" id="n0" style="background:#f5b93a"><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAoCAYAAAA/tpB3AAAAaklEQVR42h3EERPCYAAA0O+63XXdDXYXBEkwSZLJJBpNoiyKsizKZuEsC8NZGIbT/ZxvvT14IcY4hH+9fvrqo05vvfRUq4ca3XXTVRedddJRB9WqtFepQjttlWujtVZaKlOqheZKNFOYGgFqEIT6uiXmfgAAAABJRU5ErkJggg==" alt=""></div>
-        <div class="lt" id="z0" style="background:#4cc153"><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAoCAYAAAA/tpB3AAAAaklEQVR42h3EERPCYAAA0O+63XXdDXYXBEkwSZLJJBpNoiyKsizKZuEsC8NZGIbT/ZxvvT14IcY4hH+9fvrqo05vvfRUq4ca3XXTVRedddJRB9WqtFepQjttlWujtVZaKlOqheZKNFOYGgFqEIT6uiXmfgAAAABJRU5ErkJggg==" alt=""></div>
-      </div>
-      <div class="wtxt">Platinum DevMo</div>
-    </div>
-    <div class="wbody">
-      <div id="stage">
-        <canvas id="scr" width="160" height="100">
-          <div id="nocanvas" style="color:#9fd6ff;padding:20px;font-family:Monaco,monospace">
-            No canvas here. Switching to the div renderer.
-          </div>
-        </canvas>
-        <div id="chunky"></div>
-        <div id="bezel"></div>
-      </div>
-    </div>
-    <div class="wfoot" id="foot0">booting&#8230;</div>
-  </div>
-
-  <!-- ============================ about =============================== -->
-  <div class="win" id="win1" style="left:722px; top:64px; width:328px;">
-    <div class="wbar" id="bar1">
-      <div class="lights">
-        <div class="lt" id="c1" style="background:#f05a4f"><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAoCAYAAAA/tpB3AAAAaklEQVR42h3EERPCYAAA0O+63XXdDXYXBEkwSZLJJBpNoiyKsizKZuEsC8NZGIbT/ZxvvT14IcY4hH+9fvrqo05vvfRUq4ca3XXTVRedddJRB9WqtFepQjttlWujtVZaKlOqheZKNFOYGgFqEIT6uiXmfgAAAABJRU5ErkJggg==" alt=""></div>
-        <div class="lt" id="n1" style="background:#f5b93a"><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAoCAYAAAA/tpB3AAAAaklEQVR42h3EERPCYAAA0O+63XXdDXYXBEkwSZLJJBpNoiyKsizKZuEsC8NZGIbT/ZxvvT14IcY4hH+9fvrqo05vvfRUq4ca3XXTVRedddJRB9WqtFepQjttlWujtVZaKlOqheZKNFOYGgFqEIT6uiXmfgAAAABJRU5ErkJggg==" alt=""></div>
-        <div class="lt" id="z1" style="background:#4cc153"><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAoCAYAAAA/tpB3AAAAaklEQVR42h3EERPCYAAA0O+63XXdDXYXBEkwSZLJJBpNoiyKsizKZuEsC8NZGIbT/ZxvvT14IcY4hH+9fvrqo05vvfRUq4ca3XXTVRedddJRB9WqtFepQjttlWujtVZaKlOqheZKNFOYGgFqEIT6uiXmfgAAAABJRU5ErkJggg==" alt=""></div>
-      </div>
-      <div class="wtxt">About This Sandbox</div>
-    </div>
-    <div class="wbody">
-      <div class="pane">
-        <h1>Platinum</h1>
-        <p>Small, powerful computers. A sandbox boots in 400 ms. Stop it, resume it, fork it.</p>
-        <table class="spec">
-          <tr><td class="k">Cold boot</td><td>400 ms</td></tr>
-          <tr><td class="k">Resume</td><td>from snapshot, any host</td></tr>
-          <tr><td class="k">Runs</td><td>any Docker image</td></tr>
-          <tr><td class="k">Bill</td><td>&#8722;66% against the cheapest alternative</td></tr>
-          <tr><td class="k">This page</td><td>0 dependencies, 0 requests</td></tr>
-        </table>
-        <p style="margin-top:10px">
-          <a class="btn go" id="b-site" href="https://www.platinum.dev/"><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAoCAYAAAA/tpB3AAAAaklEQVR42h3EERPCYAAA0O+63XXdDXYXBEkwSZLJJBpNoiyKsizKZuEsC8NZGIbT/ZxvvT14IcY4hH+9fvrqo05vvfRUq4ca3XXTVRedddJRB9WqtFepQjttlWujtVZaKlOqheZKNFOYGgFqEIT6uiXmfgAAAABJRU5ErkJggg==" alt=""><b>platinum.dev</b></a>
-          &nbsp;
-          <a class="btn" id="b-docs" href="https://www.platinum.dev/docs"><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAoCAYAAAA/tpB3AAAAaklEQVR42h3EERPCYAAA0O+63XXdDXYXBEkwSZLJJBpNoiyKsizKZuEsC8NZGIbT/ZxvvT14IcY4hH+9fvrqo05vvfRUq4ca3XXTVRedddJRB9WqtFepQjttlWujtVZaKlOqheZKNFOYGgFqEIT6uiXmfgAAAABJRU5ErkJggg==" alt=""><b>Docs</b></a>
-        </p>
-      </div>
-    </div>
-    <div class="wfoot">Built by Kortix.</div>
-  </div>
-
-  <!-- ============================ report ============================== -->
-  <div class="win" id="win2" style="left:722px; top:330px; width:328px;">
-    <div class="wbar" id="bar2">
-      <div class="lights">
-        <div class="lt" id="c2" style="background:#f05a4f"><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAoCAYAAAA/tpB3AAAAaklEQVR42h3EERPCYAAA0O+63XXdDXYXBEkwSZLJJBpNoiyKsizKZuEsC8NZGIbT/ZxvvT14IcY4hH+9fvrqo05vvfRUq4ca3XXTVRedddJRB9WqtFepQjttlWujtVZaKlOqheZKNFOYGgFqEIT6uiXmfgAAAABJRU5ErkJggg==" alt=""></div>
-        <div class="lt" id="n2" style="background:#f5b93a"><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAoCAYAAAA/tpB3AAAAaklEQVR42h3EERPCYAAA0O+63XXdDXYXBEkwSZLJJBpNoiyKsizKZuEsC8NZGIbT/ZxvvT14IcY4hH+9fvrqo05vvfRUq4ca3XXTVRedddJRB9WqtFepQjttlWujtVZaKlOqheZKNFOYGgFqEIT6uiXmfgAAAABJRU5ErkJggg==" alt=""></div>
-        <div class="lt" id="z2" style="background:#4cc153"><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAoCAYAAAA/tpB3AAAAaklEQVR42h3EERPCYAAA0O+63XXdDXYXBEkwSZLJJBpNoiyKsizKZuEsC8NZGIbT/ZxvvT14IcY4hH+9fvrqo05vvfRUq4ca3XXTVRedddJRB9WqtFepQjttlWujtVZaKlOqheZKNFOYGgFqEIT6uiXmfgAAAABJRU5ErkJggg==" alt=""></div>
-      </div>
-      <div class="wtxt">Browser Report</div>
-    </div>
-    <div class="wbody">
-      <div class="pane" id="report">&#160;</div>
-    </div>
-    <div class="wfoot">Detected, never sniffed.</div>
-  </div>
-
-  <div id="scroll"></div>
-
-  <!-- ============================== dock ============================== -->
-  <div id="dock"><img id="dockglass" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAABACAYAAADbER1AAAABIUlEQVR42gXBaYsBAQCA4fdn733fa+/7HrMzO7PMsmMRESJCRIgIESEiROTTPg+LxWKJ+Xy+xGw2W2Y6na4wmUxWGY/Ha4xGo3WGw+EGg8Fgk36/v0Wv19um2+3u0Ol0dmm323u0Wq19ms3mAY1G45B6vX5ErVY7plqtnlCpVE4pl8sGSqWSgWKxeEahUDgnn89fkMvlLslms1dkMplr0un0DalU6pZkMnlHIpG4Jx6PPxCLxR6JRqNPRCKRZ8Lh8AuhUOiVYDD4RiAQeMfv93/g8/kEvF6vgMfjMeJ2u0VcLtcnTqdTwuFwyNjt9i9sNpuCrusqVqv1G4vFYkLTNDNms1nDZDL9oKqqBUVRrMiy/IskSTqiKNowGo1/CIJg/wfsEb7SR46vKQAAAABJRU5ErkJggg==" alt=""></div>
-  <div id="dtip"></div>
-
+<div id="hud" class="pan">
+  <p id="mark">PLATINUM</p>
+  <p id="tag">Small, powerful computers.<br><b>A sandbox boots in 400 ms.</b></p>
 </div>
 
+<div id="out" class="pan">
+  every pixel plotted in javascript<br>
+  no framework &#183; no build step &#183; no request<br>
+  <a href="https://www.platinum.dev/">platinum.dev</a> &#183;
+  <a href="https://www.platinum.dev/docs">docs</a>
+</div>
+
+<div id="panel" class="pan">
+  <div id="bar"></div>
+  <div id="meta">&#160;</div>
+</div>
+
+<div id="scroll"></div>
+
 <noscript>
-<div id="legacy">
-  <div style="width:660px;margin:40px auto;border:1px solid #5d5d5d;background:#ededed">
-    <div style="height:22px;line-height:22px;background:#d8d8d8;border-bottom:1px solid #a9a9a9;text-align:center;font-weight:bold">Platinum DevMo</div>
-    <div style="padding:14px">
-      <marquee scrollamount="6" style="background:#000;color:#7fe3ff;font-family:Monaco,monospace;padding:6px">
-        JAVASCRIPT IS OFF, SO THE DEMO IS OFF TOO. THE REST OF THE PAGE STILL WORKS. GREETZ ANYWAY. * * *
-      </marquee>
-      <table class="plasma" cellspacing="0" cellpadding="0" border="0" style="margin:12px auto">
-        <tr><td bgcolor="#0a2038"></td><td bgcolor="#0d2b4a"></td><td bgcolor="#12395f"></td><td bgcolor="#1a4a78"></td><td bgcolor="#245d90"></td><td bgcolor="#2f70a6"></td><td bgcolor="#3d84ba"></td><td bgcolor="#4d97cb"></td><td bgcolor="#5fa9d8"></td><td bgcolor="#73b9e2"></td><td bgcolor="#88c7e9"></td><td bgcolor="#9dd2ee"></td><td bgcolor="#b1dcf1"></td><td bgcolor="#9dd2ee"></td><td bgcolor="#88c7e9"></td><td bgcolor="#73b9e2"></td><td bgcolor="#5fa9d8"></td><td bgcolor="#4d97cb"></td><td bgcolor="#3d84ba"></td><td bgcolor="#2f70a6"></td></tr>
-        <tr><td bgcolor="#0d2b4a"></td><td bgcolor="#12395f"></td><td bgcolor="#1a4a78"></td><td bgcolor="#245d90"></td><td bgcolor="#2f70a6"></td><td bgcolor="#3d84ba"></td><td bgcolor="#4d97cb"></td><td bgcolor="#5fa9d8"></td><td bgcolor="#73b9e2"></td><td bgcolor="#88c7e9"></td><td bgcolor="#9dd2ee"></td><td bgcolor="#b1dcf1"></td><td bgcolor="#c3e4f4"></td><td bgcolor="#b1dcf1"></td><td bgcolor="#9dd2ee"></td><td bgcolor="#88c7e9"></td><td bgcolor="#73b9e2"></td><td bgcolor="#5fa9d8"></td><td bgcolor="#4d97cb"></td><td bgcolor="#3d84ba"></td></tr>
-        <tr><td bgcolor="#12395f"></td><td bgcolor="#1a4a78"></td><td bgcolor="#245d90"></td><td bgcolor="#2f70a6"></td><td bgcolor="#3d84ba"></td><td bgcolor="#4d97cb"></td><td bgcolor="#5fa9d8"></td><td bgcolor="#73b9e2"></td><td bgcolor="#88c7e9"></td><td bgcolor="#9dd2ee"></td><td bgcolor="#b1dcf1"></td><td bgcolor="#c3e4f4"></td><td bgcolor="#d6eef8"></td><td bgcolor="#c3e4f4"></td><td bgcolor="#b1dcf1"></td><td bgcolor="#9dd2ee"></td><td bgcolor="#88c7e9"></td><td bgcolor="#73b9e2"></td><td bgcolor="#5fa9d8"></td><td bgcolor="#4d97cb"></td></tr>
-        <tr><td bgcolor="#0d2b4a"></td><td bgcolor="#12395f"></td><td bgcolor="#1a4a78"></td><td bgcolor="#245d90"></td><td bgcolor="#2f70a6"></td><td bgcolor="#3d84ba"></td><td bgcolor="#4d97cb"></td><td bgcolor="#5fa9d8"></td><td bgcolor="#73b9e2"></td><td bgcolor="#88c7e9"></td><td bgcolor="#9dd2ee"></td><td bgcolor="#b1dcf1"></td><td bgcolor="#c3e4f4"></td><td bgcolor="#b1dcf1"></td><td bgcolor="#9dd2ee"></td><td bgcolor="#88c7e9"></td><td bgcolor="#73b9e2"></td><td bgcolor="#5fa9d8"></td><td bgcolor="#4d97cb"></td><td bgcolor="#3d84ba"></td></tr>
-        <tr><td bgcolor="#0a2038"></td><td bgcolor="#0d2b4a"></td><td bgcolor="#12395f"></td><td bgcolor="#1a4a78"></td><td bgcolor="#245d90"></td><td bgcolor="#2f70a6"></td><td bgcolor="#3d84ba"></td><td bgcolor="#4d97cb"></td><td bgcolor="#5fa9d8"></td><td bgcolor="#73b9e2"></td><td bgcolor="#88c7e9"></td><td bgcolor="#9dd2ee"></td><td bgcolor="#b1dcf1"></td><td bgcolor="#9dd2ee"></td><td bgcolor="#88c7e9"></td><td bgcolor="#73b9e2"></td><td bgcolor="#5fa9d8"></td><td bgcolor="#4d97cb"></td><td bgcolor="#3d84ba"></td><td bgcolor="#2f70a6"></td></tr>
-      </table>
-      <p style="text-align:center">
-        Platinum: small, powerful computers. A sandbox boots in 400&nbsp;ms.<br>
-        <a href="https://www.platinum.dev/">platinum.dev</a> &#183;
-        <a href="https://www.platinum.dev/docs">docs</a>
-      </p>
-    </div>
+<div id="legacy" style="display:block;position:absolute;left:0;top:0;width:100%;z-index:60;background:#07090c">
+  <div style="width:640px;margin:70px auto;border:1px solid #46505c;padding:26px">
+    <p style="font-size:19px;font-weight:bold;letter-spacing:0.22em;color:#eef3f8;margin:0 0 8px 0">PLATINUM</p>
+    <p style="color:#93a1b1;margin:0 0 18px 0">JavaScript is off, so the animations are off. Everything else still works.</p>
+    <marquee scrollamount="5" style="border:1px solid #46505c;color:#a78bfa;padding:7px">
+      SMALL POWERFUL COMPUTERS &#183; 400 MS COLD BOOT &#183; STOP RESUME FORK &#183; PLATINUM.DEV
+    </marquee>
+    <table class="plasma" cellspacing="0" cellpadding="0" border="0" style="margin:20px auto">
+      <tr><td bgcolor="#0a0e13"></td><td bgcolor="#101720"></td><td bgcolor="#18222e"></td><td bgcolor="#22303f"></td><td bgcolor="#2f4053"></td><td bgcolor="#3f5468"></td><td bgcolor="#526a80"></td><td bgcolor="#688298"></td><td bgcolor="#7f9aaf"></td><td bgcolor="#98b2c5"></td><td bgcolor="#b0c8d8"></td><td bgcolor="#c8dce8"></td><td bgcolor="#b0c8d8"></td><td bgcolor="#98b2c5"></td><td bgcolor="#7f9aaf"></td><td bgcolor="#688298"></td><td bgcolor="#526a80"></td><td bgcolor="#3f5468"></td></tr>
+      <tr><td bgcolor="#101720"></td><td bgcolor="#18222e"></td><td bgcolor="#22303f"></td><td bgcolor="#2f4053"></td><td bgcolor="#3f5468"></td><td bgcolor="#526a80"></td><td bgcolor="#688298"></td><td bgcolor="#7f9aaf"></td><td bgcolor="#98b2c5"></td><td bgcolor="#b0c8d8"></td><td bgcolor="#c8dce8"></td><td bgcolor="#dcebf3"></td><td bgcolor="#c8dce8"></td><td bgcolor="#b0c8d8"></td><td bgcolor="#98b2c5"></td><td bgcolor="#7f9aaf"></td><td bgcolor="#688298"></td><td bgcolor="#526a80"></td></tr>
+      <tr><td bgcolor="#18222e"></td><td bgcolor="#22303f"></td><td bgcolor="#2f4053"></td><td bgcolor="#3f5468"></td><td bgcolor="#526a80"></td><td bgcolor="#688298"></td><td bgcolor="#7f9aaf"></td><td bgcolor="#98b2c5"></td><td bgcolor="#b0c8d8"></td><td bgcolor="#c8dce8"></td><td bgcolor="#dcebf3"></td><td bgcolor="#eef6fa"></td><td bgcolor="#dcebf3"></td><td bgcolor="#c8dce8"></td><td bgcolor="#b0c8d8"></td><td bgcolor="#98b2c5"></td><td bgcolor="#7f9aaf"></td><td bgcolor="#688298"></td></tr>
+      <tr><td bgcolor="#101720"></td><td bgcolor="#18222e"></td><td bgcolor="#22303f"></td><td bgcolor="#2f4053"></td><td bgcolor="#3f5468"></td><td bgcolor="#526a80"></td><td bgcolor="#688298"></td><td bgcolor="#7f9aaf"></td><td bgcolor="#98b2c5"></td><td bgcolor="#b0c8d8"></td><td bgcolor="#c8dce8"></td><td bgcolor="#dcebf3"></td><td bgcolor="#c8dce8"></td><td bgcolor="#b0c8d8"></td><td bgcolor="#98b2c5"></td><td bgcolor="#7f9aaf"></td><td bgcolor="#688298"></td><td bgcolor="#526a80"></td></tr>
+      <tr><td bgcolor="#0a0e13"></td><td bgcolor="#101720"></td><td bgcolor="#18222e"></td><td bgcolor="#22303f"></td><td bgcolor="#2f4053"></td><td bgcolor="#3f5468"></td><td bgcolor="#526a80"></td><td bgcolor="#688298"></td><td bgcolor="#7f9aaf"></td><td bgcolor="#98b2c5"></td><td bgcolor="#b0c8d8"></td><td bgcolor="#c8dce8"></td><td bgcolor="#b0c8d8"></td><td bgcolor="#98b2c5"></td><td bgcolor="#7f9aaf"></td><td bgcolor="#688298"></td><td bgcolor="#526a80"></td><td bgcolor="#3f5468"></td></tr>
+    </table>
+    <p style="text-align:center;margin:0">
+      <a href="https://www.platinum.dev/" style="color:#c9d2dc">platinum.dev</a> &#183;
+      <a href="https://www.platinum.dev/docs" style="color:#c9d2dc">docs</a>
+    </p>
   </div>
 </div>
 </noscript>
 
 <script type="text/javascript">
 /* ==================================================================== *
- * Platinum DevMo. ES3 throughout: this whole file parses as ECMA-262   *
- * 3rd edition, which is what Firefox 1.5 through 3.6 actually ran.     *
+ * Platinum demo. The whole file parses as ECMA-262 3rd edition, which  *
+ * is what Firefox 1.5 through 3.6 actually ran.                        *
  * ==================================================================== */
 (function () {
 
 /* ---------------------------------------------------------------- *
- * 0. tiny DOM helpers (no querySelector: that is Firefox 3.5+)      *
+ * 0. helpers (no querySelector: that is Firefox 3.5+)               *
  * ---------------------------------------------------------------- */
 function $(id) { return document.getElementById(id); }
 
@@ -327,13 +163,6 @@ function on(el, type, fn) {
 }
 
 function ev(e) { return e || window.event; }
-
-function stop(e) {
-  if (e.preventDefault) { e.preventDefault(); } else { e.returnValue = false; }
-  if (e.stopPropagation) { e.stopPropagation(); } else { e.cancelBubble = true; }
-  return false;
-}
-
 function now() { return (new Date()).getTime(); }
 
 function hex2(n) {
@@ -341,37 +170,34 @@ function hex2(n) {
   return s.length < 2 ? '0' + s : s;
 }
 
-function pad2(n) { return n < 10 ? '0' + n : '' + n; }
+function vpW() {
+  return window.innerWidth || document.documentElement.clientWidth ||
+         document.body.clientWidth || 1024;
+}
+function vpH() {
+  return window.innerHeight || document.documentElement.clientHeight ||
+         document.body.clientHeight || 700;
+}
 
 /* ---------------------------------------------------------------- *
- * 1. capability probe. Everything downstream reads CAP, nothing     *
- *    anywhere reads navigator.userAgent to make a decision.         *
+ * 1. capability probe. Nothing downstream reads navigator.userAgent *
  * ---------------------------------------------------------------- */
-var CAP = { canvas: false, pixels: false, raf: false, audio: false, opacity: false };
-
-var cv = $('scr');
-var ctx = null;
+var cv = $('scr'), ctx = null, hasPixels = false;
 if (cv && cv.getContext) {
   try { ctx = cv.getContext('2d'); } catch (e0) { ctx = null; }
 }
-CAP.canvas = !!ctx;
 if (ctx && ctx.getImageData && ctx.putImageData) {
-  try { ctx.getImageData(0, 0, 1, 1); CAP.pixels = true; } catch (e1) { CAP.pixels = false; }
+  try { ctx.getImageData(0, 0, 1, 1); hasPixels = true; } catch (e1) { hasPixels = false; }
 }
-CAP.raf = !!(window.requestAnimationFrame || window.mozRequestAnimationFrame ||
-             window.webkitRequestAnimationFrame);
-CAP.audio = !!(window.AudioContext || window.webkitAudioContext);
-CAP.opacity = (typeof document.body.style.opacity === 'string') ||
-              (typeof document.body.style.MozOpacity === 'string');
+var hasAudio = !!(window.AudioContext || window.webkitAudioContext);
+var TIER = hasPixels ? 'canvas' : 'div';
 
-var TIER = CAP.pixels ? 'canvas' : 'div';
-
-/* Screen size follows the tier. The div renderer repaints 1440 element
-   backgrounds per frame, which is roughly what a 2006 machine can carry;
-   the canvas renderer gets the full 160x100 software framebuffer. */
-var W = (TIER === 'canvas') ? 160 : 48;
-var H = (TIER === 'canvas') ? 100 : 30;
+/* The div renderer repaints one element background per cell per frame, so it
+   gets a much coarser screen. Both keep 16:9. */
+var W = (TIER === 'canvas') ? 192 : 48;
+var H = (TIER === 'canvas') ? 108 : 27;
 var N = W * H;
+if (cv) { cv.width = W; cv.height = H; }
 
 /* ---------------------------------------------------------------- *
  * 2. framebuffer + palette                                          *
@@ -381,20 +207,18 @@ var i, x, y;
 for (i = 0; i < N; i++) { buf[i] = 0; }
 
 var palR = new Array(256), palG = new Array(256), palB = new Array(256);
-var palHex = new Array(256);   /* div renderer needs strings */
+var palHex = new Array(256);
 
-/* Indices 0..247 are the cycling ramp. 248..255 are RESERVED and identical
-   in every palette, which is how demos have always kept a logo readable on
-   top of a colour-cycling background: the overlay simply never uses an
-   index the cycle can reach. Effects wrap through WRAP[] instead of &255
-   so no fill can ever stray into the reserved band. */
+/* 0..247 is the cycling ramp. 248..255 are RESERVED and identical in every
+   palette: that is how a logo stays readable on top of a colour cycle. Fills
+   wrap through WRAP[] instead of &255 so nothing can stray into the band. */
 var CYC = 248;
 var WRAP = new Array(1024);
 for (i = 0; i < 1024; i++) { WRAP[i] = i % CYC; }
 
-var RESERVED = [[248, 6, 10, 16], [249, 26, 38, 52], [250, 62, 84, 104],
-                [251, 122, 146, 168], [252, 196, 214, 230], [253, 226, 238, 248],
-                [254, 255, 255, 255], [255, 156, 182, 204]];
+var RESERVED = [[248, 7, 9, 12], [249, 26, 31, 38], [250, 60, 68, 78],
+                [251, 116, 127, 140], [252, 190, 201, 213], [253, 224, 232, 240],
+                [254, 255, 255, 255], [255, 167, 139, 250]];
 
 function buildPal(stops) {
   var s, a, b, t, p, c;
@@ -417,34 +241,32 @@ function buildPal(stops) {
   }
 }
 
-var INK = 254;      /* overlay white  */
-var INK2 = 252;     /* overlay silver */
+var INK = 254, INK2 = 252, ACC = 255;
 
-/* Ramps run 0..247 and loop back to their first colour, so the cycle has no
-   seam. Platinum is a cold metal, so every one of them lands on silver. */
-var PAL_PLASMA = [[0, 4, 12, 26], [46, 12, 62, 112], [92, 44, 150, 196],
-                  [134, 168, 226, 244], [168, 232, 244, 252], [200, 128, 152, 172],
-                  [247, 4, 12, 26]];
-var PAL_STARS  = [[0, 0, 2, 8], [88, 20, 54, 92], [164, 122, 186, 220],
-                  [222, 226, 240, 252], [247, 255, 255, 255]];
-var PAL_COPPER = [[0, 2, 6, 14], [38, 10, 44, 84], [78, 56, 132, 186],
-                  [116, 178, 224, 246], [146, 246, 250, 254], [194, 96, 128, 154],
-                  [247, 2, 6, 14]];
-var PAL_FIRE   = [[0, 0, 0, 0], [38, 8, 22, 64], [92, 26, 104, 174],
-                  [154, 118, 200, 238], [202, 226, 244, 252], [247, 255, 255, 255]];
-var PAL_TUNNEL = [[0, 6, 14, 30], [62, 30, 92, 140], [124, 130, 194, 226],
-                  [184, 236, 246, 252], [247, 6, 14, 30]];
-var PAL_ROTO   = [[0, 8, 16, 32], [58, 46, 116, 160], [116, 156, 206, 232],
-                  [164, 240, 248, 254], [212, 96, 124, 148], [247, 8, 16, 32]];
+/* Platinum is a cold grey metal, so every ramp is neutral silver with a
+   blue bias, and the only colour anywhere is the purple accent. */
+var PAL_PLASMA = [[0, 7, 9, 12], [60, 26, 34, 44], [112, 74, 88, 106],
+                  [158, 140, 158, 178], [192, 216, 228, 240], [222, 86, 98, 116],
+                  [247, 7, 9, 12]];
+var PAL_STARS  = [[0, 5, 6, 9], [90, 42, 50, 62], [168, 130, 146, 166],
+                  [224, 226, 234, 244], [247, 255, 255, 255]];
+var PAL_COPPER = [[0, 6, 8, 11], [40, 26, 34, 46], [82, 88, 104, 124],
+                  [120, 186, 200, 216], [150, 244, 249, 254], [198, 80, 94, 112],
+                  [247, 6, 8, 11]];
+var PAL_FIRE   = [[0, 0, 0, 0], [40, 22, 26, 36], [96, 74, 88, 108],
+                  [158, 158, 176, 196], [206, 232, 240, 248], [247, 255, 255, 255]];
+var PAL_TUNNEL = [[0, 8, 10, 14], [62, 40, 50, 64], [124, 122, 138, 158],
+                  [186, 232, 240, 248], [247, 8, 10, 14]];
+var PAL_ROTO   = [[0, 9, 11, 15], [58, 52, 63, 78], [116, 140, 156, 176],
+                  [166, 240, 246, 252], [214, 88, 102, 120], [247, 9, 11, 15]];
 
 /* ---------------------------------------------------------------- *
- * 3. lookup tables. Trig once at load, integer adds forever after.  *
+ * 3. lookup tables: trig once at load, integer adds forever after   *
  * ---------------------------------------------------------------- */
-var SINSZ = 1024;
-var SIN = new Array(SINSZ);        /* 0..63, four of these sum inside a byte */
-var SINF = new Array(SINSZ);       /* -1..1 float, for the DOM scroller      */
-for (i = 0; i < SINSZ; i++) {
-  var ang = i * Math.PI * 2 / SINSZ;
+var SIN = new Array(1024);    /* 0..63, four of these still fit in a byte */
+var SINF = new Array(1024);   /* -1..1 float, for the DOM scroller        */
+for (i = 0; i < 1024; i++) {
+  var ang = i * Math.PI * 2 / 1024;
   SIN[i] = Math.round(32 + 31 * Math.sin(ang));
   SINF[i] = Math.sin(ang);
 }
@@ -458,24 +280,24 @@ var tunD = new Array(N), tunA = new Array(N);
       px = xx - cx; py = yy - cy;
       d = Math.sqrt(px * px + py * py);
       if (d < 0.7) { d = 0.7; }
-      tunD[idx] = Math.floor(W * 3.4 / d) & 31;
+      tunD[idx] = Math.floor(H * 5.2 / d) & 31;
       tunA[idx] = Math.floor(Math.atan2(py, px) / (Math.PI * 2) * 32 + 64) & 31;
       idx++;
     }
   }
 })();
 
-/* 32x32 texture: platinum checker with a hairline grid, shared by the
-   tunnel and the rotozoomer. TEXS is the same thing rolled through the
-   colour cycle: 1024 adds a frame instead of 16000. */
+/* 32x32 texture with a hairline grid, shared by tunnel and rotozoom. TEXS is
+   the same thing rolled through the colour cycle: 1024 adds a frame instead
+   of one add on every one of the 20736 pixels. */
 var TEX = new Array(1024), TEXS = new Array(1024);
 (function () {
   var xx, yy, v;
   for (yy = 0; yy < 32; yy++) {
     for (xx = 0; xx < 32; xx++) {
-      v = (((xx >> 3) + (yy >> 3)) & 1) ? 176 : 62;
-      if (xx === 0 || yy === 0) { v = 236; }
-      if (((xx - 16) * (xx - 16) + (yy - 16) * (yy - 16)) < 9) { v = 214; }
+      v = (((xx >> 3) + (yy >> 3)) & 1) ? 172 : 58;
+      if (xx === 0 || yy === 0) { v = 232; }
+      if (((xx - 16) * (xx - 16) + (yy - 16) * (yy - 16)) < 9) { v = 210; }
       TEX[(yy << 5) + xx] = v;
     }
   }
@@ -486,8 +308,8 @@ function rollTex(s) {
 }
 
 /* ---------------------------------------------------------------- *
- * 4. 5x7 bitmap font. Firefox 2 has no canvas fillText, so every    *
- *    letter on the screen is plotted by hand.                       *
+ * 4. 5x7 bitmap font. Canvas had no fillText until Firefox 3.5, so  *
+ *    every letter on the screen is plotted by hand.                 *
  * ---------------------------------------------------------------- */
 var FONT = {
   'A': '01110,10001,10001,11111,10001,10001,10001',
@@ -539,24 +361,18 @@ var FONT = {
   '=': '00000,00000,11111,00000,11111,00000,00000',
   '(': '00010,00100,01000,01000,01000,00100,00010',
   ')': '01000,00100,00010,00010,00010,00100,01000',
-  '<': '00010,00100,01000,10000,01000,00100,00010',
-  '>': '01000,00100,00010,00001,00010,00100,01000',
   '%': '11001,11010,00010,00100,01000,01011,10011'
 };
 
-/* Split the comma strings into row arrays once, so the hot loop does not
-   call String.split 60 times a second. */
+/* split once, so the hot loop never calls String.split */
 var GLYPH = {};
 (function () {
   for (var ch in FONT) {
     if (FONT.hasOwnProperty(ch)) { GLYPH[ch] = FONT[ch].split(','); }
   }
 })();
-
 var BLANK = GLYPH[' '];
 
-/* Plot one string into the framebuffer. sc = pixel scale, col = palette
-   index, or -1 to add a shimmer that follows the row. */
 function drawText(str, ox, oy, sc, col) {
   var ci, ch, g, r, c, px, py, sx, sy, base, row;
   str = str.toUpperCase();
@@ -570,7 +386,6 @@ function drawText(str, ox, oy, sc, col) {
     for (r = 0; r < 7; r++) {
       row = g[r];
       py = oy + r * sc;
-      if (py < 0 || py >= H) { continue; }
       for (c = 0; c < 5; c++) {
         if (row.charAt(c) !== '1') { continue; }
         px = base + c * sc;
@@ -588,15 +403,33 @@ function drawText(str, ox, oy, sc, col) {
 
 function textWidth(str, sc) { return str.length * 6 * sc; }
 
+/* Centre a word and give it a hard drop shadow. Two passes on purpose: the
+   whole shadow goes down first, then the whole word on top, otherwise the
+   shadow punches holes through the letter row underneath it. */
+function stamp(msg, oy, sc, col) {
+  /* Step the scale down until the word fits with a margin, and give up
+     rather than clip: the div tier is only 48 pixels wide. */
+  while (sc > 1 && textWidth(msg, sc) > W - 8) { sc--; }
+  if (textWidth(msg, sc) > W - 2) { return; }
+  var bx = Math.floor((W - textWidth(msg, sc)) / 2);
+  drawText(msg, bx + sc, oy + sc, sc, 248);
+  drawText(msg, bx, oy, sc, col);
+}
+
 /* ---------------------------------------------------------------- *
  * 5. the effects                                                    *
  * ---------------------------------------------------------------- */
-/* Spatial frequencies are derived from the screen size, so the div renderer
-   at 48x30 shows the same number of plasma lobes as canvas at 160x100. */
-var KX1 = Math.round(2560 / W), KX2 = Math.round(1600 / W);
-var KY1 = Math.round(2048 / H), KY2 = Math.round(1280 / H);
+/* Spatial frequencies come from the screen size, so the div renderer shows
+   the same number of plasma lobes as the canvas one. */
+var KX1 = Math.round(3072 / W), KX2 = Math.round(1920 / W);
+var KY1 = Math.round(2200 / H), KY2 = Math.round(1380 / H);
 var colv = new Array(W), rowv = new Array(H);
 var cyc = 0;
+var MED = (TIER === 'canvas') ? 2 : 1;
+var BIG = MED;
+/* The scroller strip and the button panel cover the bottom ~20% of the
+   screen, so nothing that has to be read is allowed below this row. */
+var FLOOR = H - Math.round(H * 0.20);
 
 function fxPlasma(t) {
   var o = 0, rv, xx, yy;
@@ -611,12 +444,13 @@ function fxPlasma(t) {
     rv = rowv[yy] + cyc;
     for (xx = 0; xx < W; xx++) { buf[o++] = WRAP[rv + colv[xx]]; }
   }
+  stamp('PLATINUM', Math.floor(H / 2 - 4 * BIG), BIG, INK);
   cyc = (cyc + 3) % CYC;
 }
 
 var stars = [];
 (function () {
-  var count = (TIER === 'canvas') ? 420 : 70;
+  var count = (TIER === 'canvas') ? 460 : 70;
   for (var s = 0; s < count; s++) {
     stars.push({ x: Math.random() * 2000 - 1000,
                  y: Math.random() * 2000 - 1000,
@@ -625,7 +459,7 @@ var stars = [];
 })();
 
 function fxStars(t) {
-  var s, p, sx, sy, b, idx, cxx = W >> 1, cyy = H >> 1, fl = W * 0.62;
+  var s, p, sx, sy, b, idx, cxx = W >> 1, cyy = H >> 1, fl = H * 0.95;
   for (idx = 0; idx < N; idx++) { buf[idx] = 0; }
   for (s = 0; s < stars.length; s++) {
     p = stars[s];
@@ -646,26 +480,18 @@ function fxStars(t) {
     if (p.z < 260 && sx + 1 < W) { if (buf[idx + 1] < b - 60) { buf[idx + 1] = b - 60; } }
     if (p.z < 260 && sy + 1 < H) { if (buf[idx + W] < b - 60) { buf[idx + W] = b - 60; } }
   }
-  var sc = (TIER === 'canvas') ? 2 : 1;
-  var word = 'PLATINUM';
-  var wobble = Math.floor(SINF[(t * 4) & 1023] * 3);
-  drawText(word, Math.floor((W - textWidth(word, sc)) / 2),
-           Math.floor(H / 2 - 4 * sc) + wobble, sc, INK);
+  stamp('400 MS', Math.floor(H / 2 - 4 * BIG), BIG, INK);
 }
 
 function fxCopper(t) {
   var o = 0, xx, yy, v;
-  var KC = Math.round(3072 / H);
+  var KC = Math.round(3300 / H);
   for (yy = 0; yy < H; yy++) {
     v = WRAP[SIN[(yy * KC + t * 6) & 1023] * 3 + SIN[(yy * KY2 - t * 4) & 1023] + cyc];
     for (xx = 0; xx < W; xx++) { buf[o++] = v; }
   }
-  var sc = (TIER === 'canvas') ? 3 : 1;
-  var msg = 'DEV MO';
-  var bx = Math.floor((W - textWidth(msg, sc)) / 2);
-  var by = Math.floor(H / 2 - 4 * sc + SINF[(t * 6) & 1023] * (H / 4));
-  drawText(msg, bx + sc, by + sc, sc, 248);   /* drop shadow first */
-  drawText(msg, bx, by, sc, INK);
+  var by = Math.floor(H * 0.42 - 4 * MED + SINF[(t * 6) & 1023] * (H / 5));
+  stamp('FORK IT', by, MED, INK);
   cyc = (cyc + 2) % CYC;
 }
 
@@ -674,39 +500,40 @@ for (i = 0; i < N; i++) { fire[i] = 0; }
 
 function fxFire(t) {
   var xx, yy, o, v;
-  var cool = Math.max(1, Math.round(760 / H));   /* flames die ~3/4 up */
-  /* seed the bottom two rows */
-  o = (H - 1) * W;
+  var cool = Math.max(1, Math.round(700 / FLOOR));  /* flames die ~3/4 up */
+  /* The fire burns off FLOOR, not off the bottom of the screen, so the
+     flames and the word both sit clear of the chrome. */
+  o = FLOOR * W;
   for (xx = 0; xx < W; xx++) {
     fire[o + xx] = (Math.random() < 0.72) ? 247 : 0;
   }
-  /* The word is a second heat source stamped into the fire buffer, so the
-     plume above it carries the shape of the letters. */
-  var sc = (TIER === 'canvas') ? 2 : 1;
+  /* the word is a second heat source stamped into the fire buffer, so the
+     plume above it carries the shape of the letters */
   var msg = 'PLATINUM';
-  var bx = Math.floor((W - textWidth(msg, sc)) / 2);
-  var by = H - 11 * sc;
+  var bx = Math.floor((W - textWidth(msg, MED)) / 2);
+  var by = FLOOR - 11 * MED;
   var save = buf;
   buf = fire;
-  drawText(msg, bx, by, sc, 247);
+  drawText(msg, bx, by, MED, 247);
   buf = save;
 
-  for (yy = 0; yy < H - 1; yy++) {
+  for (yy = 0; yy < FLOOR; yy++) {
     o = yy * W;
     for (xx = 0; xx < W; xx++) {
       v = (fire[o + W + ((xx - 1 + W) % W)] +
            fire[o + W + xx] +
            fire[o + W + ((xx + 1) % W)] +
-           fire[o + (yy < H - 2 ? W + W : W) + xx]) >> 2;
+           fire[o + (yy < FLOOR - 1 ? W + W : W) + xx]) >> 2;
       if (v > cool) { v -= cool; } else { v = 0; }
       fire[o + xx] = v;
       buf[o + xx] = v;
     }
   }
-  o = (H - 1) * W;
-  for (xx = 0; xx < W; xx++) { buf[o + xx] = fire[o + xx]; }
-  /* and the same word again, crisp, so it reads through the flames */
-  drawText(msg, bx, by, sc, INK);
+  for (yy = FLOOR; yy < H; yy++) {
+    o = yy * W;
+    for (xx = 0; xx < W; xx++) { buf[o + xx] = fire[o + xx]; }
+  }
+  drawText(msg, bx, by, MED, INK);   /* and again, crisp, through the flames */
 }
 
 function fxTunnel(t) {
@@ -715,7 +542,7 @@ function fxTunnel(t) {
   for (idx = 0; idx < N; idx++) {
     buf[idx] = TEXS[(((tunD[idx] + a) & 31) << 5) + ((tunA[idx] + b) & 31)];
   }
-  if (H >= 40) { drawText('400 MS COLD BOOT', 3, 4, 1, INK); }
+  stamp('DOCKER IMAGE', Math.round(H * 0.28), MED, INK);
   cyc = (cyc + 1) % CYC;
 }
 
@@ -736,58 +563,12 @@ function fxRoto(t) {
     }
     u0 -= sa; v0 += ca;
   }
+  stamp('SCALE OUT', Math.floor(H / 2 - 4 * MED), MED, INK);
   cyc = (cyc + 2) % CYC;
 }
 
 /* ---------------------------------------------------------------- *
- * 6. the in-screen scroller, drawn with the same 5x7 font           *
- * ---------------------------------------------------------------- */
-var SCROLLTXT = '   PLATINUM DEVMO   *   ONE HTML FILE, ZERO DEPENDENCIES, ZERO REQUESTS   *   ' +
-  'EVERY PIXEL ON THIS SCREEN IS PLOTTED IN JAVASCRIPT   *   A SANDBOX BOOTS IN 400 MS   *   ' +
-  'STOP IT, RESUME IT, FORK IT   *   KEYS 1 TO 6 PICK AN EFFECT, SPACE CYCLES, S IS SOUND   *   ' +
-  'GREETZ TO EVERY BROWSER STILL RUNNING   *   BUILT BY KORTIX   *   ';
-var scrollX = 0;
-
-/* Two passes on purpose: the whole shadow is laid down first, then the
-   whole glyph on top. Painting shadow-per-pixel as we go would punch a
-   hole through the letter row underneath it. */
-function drawScroller(t) {
-  if (H < 40) { return; }
-  var sc = 1, cw = 6 * sc;
-  var top = H - 7 * sc - 3;
-  var startChar = Math.floor(scrollX / cw);
-  var offs = -(scrollX % cw);
-  var cols = Math.ceil(W / cw) + 1;
-  var pass, ci, ch, g, r, c, px, py, bx, wob, dx, dy, col;
-
-  for (pass = 0; pass < 2; pass++) {
-    dx = pass === 0 ? 1 : 0;
-    dy = pass === 0 ? 1 : 0;
-    col = pass === 0 ? 248 : INK2;
-    for (ci = 0; ci < cols; ci++) {
-      ch = SCROLLTXT.charAt((startChar + ci) % SCROLLTXT.length);
-      g = GLYPH[ch];
-      if (!g) { g = BLANK; }
-      bx = offs + ci * cw + dx;
-      wob = Math.floor(SINF[((startChar + ci) * 60 + t * 9) & 1023] * 3);
-      for (r = 0; r < 7; r++) {
-        py = top + r * sc + wob + dy;
-        if (py < 0 || py >= H) { continue; }
-        for (c = 0; c < 5; c++) {
-          if (g[r].charAt(c) !== '1') { continue; }
-          px = bx + c * sc;
-          if (px < 0 || px >= W) { continue; }
-          buf[py * W + px] = col;
-        }
-      }
-    }
-  }
-  scrollX += 1;
-  if (scrollX > SCROLLTXT.length * cw) { scrollX = 0; }
-}
-
-/* ---------------------------------------------------------------- *
- * 7. renderers                                                      *
+ * 6. renderers                                                      *
  * ---------------------------------------------------------------- */
 var imgData = null, pix = null, render;
 
@@ -795,7 +576,7 @@ if (TIER === 'canvas') {
   imgData = ctx.getImageData(0, 0, W, H);
   pix = imgData.data;
   /* alpha is written once and never touched again: we reuse the same
-     ImageData every frame, so that is 16000 stores a frame saved. */
+     ImageData object every frame, so that is 20736 stores a frame saved */
   for (i = 3; i < N * 4; i += 4) { pix[i] = 255; }
   render = function () {
     var o = 0, p;
@@ -807,18 +588,18 @@ if (TIER === 'canvas') {
     ctx.putImageData(imgData, 0, 0);
   };
 } else {
-  /* Every cell is one absolutely positioned div whose background-color we
-     rewrite each frame. This is how it was done before canvas existed. */
+  /* One absolutely positioned div per cell, background-color rewritten every
+     frame. This is how it was done before canvas existed. Sizes are in
+     percent so the grid fills the viewport without a resize handler. */
   if (cv) { cv.style.display = 'none'; }
   var chunky = $('chunky');
   chunky.style.display = 'block';
-  var cellW = Math.floor(640 / W), cellH = Math.floor(400 / H);
-  var cells = new Array(N);
-  var frag = [];
+  var cw = 100 / W, chh = 100 / H;
+  var cells = new Array(N), frag = [];
   for (y = 0; y < H; y++) {
     for (x = 0; x < W; x++) {
-      frag.push('<div style="left:' + (x * cellW) + 'px;top:' + (y * cellH) +
-                'px;width:' + cellW + 'px;height:' + cellH + 'px"></div>');
+      frag.push('<div style="left:' + (x * cw) + '%;top:' + (y * chh) +
+                '%;width:' + (cw + 0.2) + '%;height:' + (chh + 0.2) + '%"></div>');
     }
   }
   chunky.innerHTML = frag.join('');
@@ -836,21 +617,56 @@ if (TIER === 'canvas') {
 }
 
 /* ---------------------------------------------------------------- *
- * 8. effect table + main loop                                       *
+ * 7. effect table, buttons, main loop                               *
  * ---------------------------------------------------------------- */
 var EFFECTS = [
-  { name: 'Plasma',     fn: fxPlasma, pal: PAL_PLASMA },
-  { name: 'Starfield',  fn: fxStars,  pal: PAL_STARS },
-  { name: 'Copper Bar', fn: fxCopper, pal: PAL_COPPER },
-  { name: 'Fire',       fn: fxFire,   pal: PAL_FIRE },
-  { name: 'Tunnel',     fn: fxTunnel, pal: PAL_TUNNEL },
-  { name: 'Rotozoom',   fn: fxRoto,   pal: PAL_ROTO }
+  { name: 'PLASMA',    fn: fxPlasma, pal: PAL_PLASMA },
+  { name: 'STARFIELD', fn: fxStars,  pal: PAL_STARS },
+  { name: 'COPPER',    fn: fxCopper, pal: PAL_COPPER },
+  { name: 'FIRE',      fn: fxFire,   pal: PAL_FIRE },
+  { name: 'TUNNEL',    fn: fxTunnel, pal: PAL_TUNNEL },
+  { name: 'ROTOZOOM',  fn: fxRoto,   pal: PAL_ROTO }
 ];
 
 var cur = -1, frame = 0, auto = true, autoAt = 0;
 var fps = 0, fpsCount = 0, fpsAt = now();
-var running = true;
-var foot = $('foot0');
+var meta = $('meta'), btns = [];
+
+function buildBar() {
+  var html = [], s;
+  for (s = 0; s < EFFECTS.length; s++) {
+    html.push('<span class="b" id="fx' + s + '"><i>' + (s + 1) + '</i>' + EFFECTS[s].name + '</span>');
+  }
+  html.push('<span class="b" id="fxauto"><i>A</i>AUTO</span>');
+  html.push('<span class="b" id="fxsnd"><i>S</i>SOUND</span>');
+  $('bar').innerHTML = html.join('');
+  for (s = 0; s < EFFECTS.length; s++) {
+    (function (idx) {
+      var el = $('fx' + idx);
+      btns.push(el);
+      on(el, 'mousedown', function () { setEffect(idx, true); });
+      hover(el);
+    })(s);
+  }
+  on($('fxauto'), 'mousedown', function () { auto = !auto; autoAt = now(); markBar(); });
+  on($('fxsnd'), 'mousedown', function () { toggleSound(); });
+  hover($('fxauto'));
+  hover($('fxsnd'));
+}
+
+/* :hover on a span was not reliable in 2005, so wire it by hand */
+function hover(el) {
+  on(el, 'mouseover', function () { if (el.className === 'b') { el.className = 'b hot'; } });
+  on(el, 'mouseout', function () { if (el.className === 'b hot') { el.className = 'b'; } });
+}
+
+function markBar() {
+  for (var s = 0; s < btns.length; s++) {
+    btns[s].className = (s === cur) ? 'b on' : 'b';
+  }
+  $('fxauto').className = auto ? 'b on' : 'b';
+  $('fxsnd').className = soundOn ? 'b on' : 'b';
+}
 
 function setEffect(nth, byHand) {
   if (nth === cur) { return; }
@@ -859,381 +675,89 @@ function setEffect(nth, byHand) {
   cyc = 0;
   autoAt = now();
   if (byHand) { auto = false; }
-  markEffectMenu();
+  markBar();
 }
 
 function frameStep() {
   frame++;
   EFFECTS[cur].fn(frame);
-  drawScroller(frame);
   render();
 
   fpsCount++;
   var t = now();
   if (t - fpsAt >= 1000) {
     fps = fpsCount; fpsCount = 0; fpsAt = t;
-    foot.innerHTML = EFFECTS[cur].name + ' &#183; ' + W + '&#215;' + H +
-      ' &#183; ' + fps + ' fps &#183; ' + (TIER === 'canvas' ? 'canvas' : 'div grid') +
-      (auto ? ' &#183; auto' : '');
+    meta.innerHTML = '<b>' + EFFECTS[cur].name + '</b> &#183; ' + W + '&#215;' + H +
+      ' framebuffer &#183; ' + fps + ' fps &#183; ' +
+      (TIER === 'canvas' ? 'canvas' : 'div grid') + ' renderer';
   }
-  if (auto && t - autoAt > 13000) { setEffect((cur + 1) % EFFECTS.length, false); }
+  if (auto && t - autoAt > 12000) { setEffect((cur + 1) % EFFECTS.length, false); }
 }
 
 var raf = window.requestAnimationFrame || window.mozRequestAnimationFrame ||
           window.webkitRequestAnimationFrame || null;
 
-/* The loop must UNSCHEDULE itself when the demo window closes. Bailing out
-   inside frameStep only would leave a live rAF chain spinning, and then
-   reopening the window would start a second one on top of it. */
 function loop() {
-  if (!running) { return; }
   frameStep();
   if (raf) { raf(loop); } else { window.setTimeout(loop, 33); }
 }
 
 /* ---------------------------------------------------------------- *
- * 9. desktop scroller (DOM, one span per character)                 *
+ * 8. DHTML sine scroller, one span per character                    *
  * ---------------------------------------------------------------- */
-var DESKTXT = 'PLATINUM DEVMO 2026 - SMALL POWERFUL COMPUTERS - 400 MS COLD BOOT - ' +
-              'STOP RESUME FORK - NO FRAMEWORK WAS HARMED IN THE MAKING OF THIS PAGE - ';
-var scrEl = $('scroll');
-var spans = [], spanChars = [], SPACING = 17, VISIBLE = 0, deskX = 0, headChar = 0;
+var TXT = 'PLATINUM  //  SMALL POWERFUL COMPUTERS  //  A SANDBOX BOOTS IN 400 MS  //  ' +
+          'STOP IT, RESUME IT, FORK IT  //  ANY DOCKER IMAGE IS A SANDBOX  //  ' +
+          'THIS PAGE IS ONE HTML FILE WITH NO DEPENDENCIES AND NO REQUESTS  //  ' +
+          'IT RUNS IN FIREFOX 1.5  //  BUILT BY KORTIX  //  ';
+var scrEl = $('scroll'), spans = [], chars = [], SP = 13, deskX = 0, head = 0;
 
-function buildDeskScroller() {
-  var wide = docWidth();
-  VISIBLE = Math.ceil(wide / SPACING) + 2;
-  var html = [];
-  for (var s = 0; s < VISIBLE; s++) { html.push('<span>&#160;</span>'); }
+function buildScroller() {
+  var n = Math.ceil(vpW() / SP) + 2, html = [], s;
+  for (s = 0; s < n; s++) { html.push('<span>&#160;</span>'); }
   scrEl.innerHTML = html.join('');
   var els = scrEl.getElementsByTagName('span');
-  spans = [];
-  spanChars = [];
-  for (s = 0; s < els.length; s++) { spans.push(els[s]); spanChars.push(''); }
+  spans = []; chars = [];
+  for (s = 0; s < els.length; s++) { spans.push(els[s]); chars.push(''); }
+  /* Sit the strip directly above the button panel, measured off the panel
+     rather than guessed: the panel grows when the buttons wrap on a narrow
+     window, and a fixed offset would let it cover the scroller. */
+  var pan = $('panel');
+  var top = (pan.offsetTop || (vpH() - 100)) - 46 - 24;
+  if (top < 60) { top = 60; }
+  scrEl.style.top = top + 'px';
 }
 
-function stepDeskScroller(t) {
+function stepScroller(t) {
   if (!spans.length) { return; }
   deskX += 2;
-  if (deskX >= SPACING) { deskX -= SPACING; headChar = (headChar + 1) % DESKTXT.length; }
+  if (deskX >= SP) { deskX -= SP; head = (head + 1) % TXT.length; }
   for (var s = 0; s < spans.length; s++) {
-    var ch = DESKTXT.charAt((headChar + s) % DESKTXT.length);
-    if (spanChars[s] !== ch) {
+    var ch = TXT.charAt((head + s) % TXT.length);
+    if (chars[s] !== ch) {
       spans[s].innerHTML = (ch === ' ') ? '&#160;' : ch;
-      spanChars[s] = ch;
+      chars[s] = ch;
     }
     var st = spans[s].style;
-    st.left = (s * SPACING - deskX) + 'px';
-    st.top = (14 + SINF[(s * 74 + t * 11) & 1023] * 13) + 'px';
+    st.left = (s * SP - deskX) + 'px';
+    st.top = (14 + SINF[(s * 74 + t * 11) & 1023] * 11) + 'px';
   }
 }
 
-function docWidth() {
-  return window.innerWidth || document.documentElement.clientWidth ||
-         document.body.clientWidth || 1024;
-}
-function docHeight() {
-  return window.innerHeight || document.documentElement.clientHeight ||
-         document.body.clientHeight || 768;
+/* corner ticks on the hairline frame */
+function buildTicks() {
+  var f = $('frame'), c = [['left:-1px;top:-1px', 'border-left:1px solid #a78bfa;border-top:1px solid #a78bfa'],
+                           ['right:-1px;top:-1px', 'border-right:1px solid #a78bfa;border-top:1px solid #a78bfa'],
+                           ['left:-1px;bottom:-1px', 'border-left:1px solid #a78bfa;border-bottom:1px solid #a78bfa'],
+                           ['right:-1px;bottom:-1px', 'border-right:1px solid #a78bfa;border-bottom:1px solid #a78bfa']];
+  var html = [];
+  for (var s = 0; s < c.length; s++) {
+    html.push('<span class="tick" style="' + c[s][0] + ';' + c[s][1] + '"></span>');
+  }
+  f.innerHTML = html.join('');
 }
 
 /* ---------------------------------------------------------------- *
- * 10. windows: drag, focus, traffic lights                          *
- * ---------------------------------------------------------------- */
-var zTop = 100;
-var WINS = [
-  { el: $('win0'), bar: $('bar0'), name: 'Platinum DevMo', open: true },
-  { el: $('win1'), bar: $('bar1'), name: 'About This Sandbox', open: true },
-  { el: $('win2'), bar: $('bar2'), name: 'Browser Report', open: true }
-];
-
-function focusWin(n) {
-  zTop++;
-  WINS[n].el.style.zIndex = zTop;
-  for (var s = 0; s < WINS.length; s++) {
-    WINS[s].bar.className = (s === n) ? 'wbar' : 'wbar off';
-  }
-}
-
-function openWin(n) {
-  WINS[n].open = true;
-  WINS[n].el.style.display = 'block';
-  focusWin(n);
-  paintDots();
-}
-
-function closeWin(n) {
-  WINS[n].open = false;
-  WINS[n].el.style.display = 'none';
-  paintDots();
-  if (n === 0) { running = false; }
-}
-
-/* Closing the demo window stops the render loop dead; reopening has to
-   restart it, and must not start a second one. */
-function resumeDemo() {
-  if (running) { return; }
-  running = true;
-  loop();
-}
-
-function toggleWin(n) {
-  if (WINS[n].open) { closeWin(n); }
-  else { if (n === 0) { resumeDemo(); } openWin(n); }
-}
-
-var drag = null;
-
-function startDrag(n, e) {
-  e = ev(e);
-  shutMenus();
-  focusWin(n);
-  var el = WINS[n].el;
-  drag = { el: el,
-           dx: e.clientX - parseInt(el.style.left, 10),
-           dy: e.clientY - parseInt(el.style.top, 10) };
-  return stop(e);
-}
-
-on(document, 'mousemove', function (e) {
-  e = ev(e);
-  if (drag) {
-    var nx = e.clientX - drag.dx, ny = e.clientY - drag.dy;
-    if (ny < 22) { ny = 22; }
-    if (nx < -200) { nx = -200; }
-    drag.el.style.left = nx + 'px';
-    drag.el.style.top = ny + 'px';
-    return stop(e);
-  }
-  dockMagnify(e);
-  return true;
-});
-
-on(document, 'mouseup', function () { drag = null; });
-
-(function () {
-  for (var n = 0; n < WINS.length; n++) {
-    (function (idx) {
-      on(WINS[idx].bar, 'mousedown', function (e) { return startDrag(idx, e); });
-      on(WINS[idx].el, 'mousedown', function () { focusWin(idx); });
-      on($('c' + idx), 'mousedown', function (e) { closeWin(idx); return stop(ev(e)); });
-      on($('n' + idx), 'mousedown', function (e) {
-        WINS[idx].el.style.top = (docHeight() - 96) + 'px';
-        return stop(ev(e));
-      });
-      on($('z' + idx), 'mousedown', function (e) {
-        tidy(); return stop(ev(e));
-      });
-    })(n);
-  }
-})();
-
-function tidy() {
-  var wide = docWidth();
-  var narrow = wide < 1080;
-  WINS[0].el.style.left = (narrow ? 12 : 60) + 'px';
-  WINS[0].el.style.top = '64px';
-  WINS[1].el.style.left = (narrow ? 12 : 722) + 'px';
-  WINS[1].el.style.top = (narrow ? 492 : 64) + 'px';
-  WINS[2].el.style.left = (narrow ? 356 : 722) + 'px';
-  WINS[2].el.style.top = (narrow ? 492 : 330) + 'px';
-}
-
-/* ---------------------------------------------------------------- *
- * 11. menus                                                         *
- * ---------------------------------------------------------------- */
-var MENUS = [
-  { t: $('mlogo'), m: $('menu0') },
-  { t: $('m1'), m: $('menu1') },
-  { t: $('m2'), m: $('menu2') },
-  { t: $('m3'), m: $('menu3') }
-];
-var openMenu = -1;
-
-function buildEffectMenu() {
-  var html = [], s;
-  for (s = 0; s < EFFECTS.length; s++) {
-    html.push('<div class="mi" id="fx' + s + '"><span class="chk" id="fxc' + s +
-              '">&#160;</span>' + EFFECTS[s].name + '&#160;&#160;&#160;' + (s + 1) + '</div>');
-  }
-  html.push('<div class="mi sep"></div>');
-  html.push('<div class="mi" id="fxauto"><span class="chk" id="fxautoc">&#160;</span>Auto Cycle</div>');
-  html.push('<div class="mi" id="fxsound"><span class="chk" id="fxsoundc">&#160;</span>Sound' +
-            (CAP.audio ? '' : ' (unavailable)') + '</div>');
-  $('menu1').innerHTML = html.join('');
-  for (s = 0; s < EFFECTS.length; s++) {
-    (function (idx) {
-      on($('fx' + idx), 'mousedown', function (e) {
-        setEffect(idx, true); shutMenus(); return stop(ev(e));
-      });
-    })(s);
-  }
-  on($('fxauto'), 'mousedown', function (e) {
-    auto = !auto; autoAt = now(); markEffectMenu(); shutMenus(); return stop(ev(e));
-  });
-  on($('fxsound'), 'mousedown', function (e) {
-    toggleSound(); shutMenus(); return stop(ev(e));
-  });
-  if (!CAP.audio) { $('fxsound').className = 'mi dis'; }
-}
-
-function markEffectMenu() {
-  for (var s = 0; s < EFFECTS.length; s++) {
-    var c = $('fxc' + s);
-    if (c) { c.innerHTML = (s === cur) ? '&#10003;' : '&#160;'; }
-  }
-  var a = $('fxautoc');
-  if (a) { a.innerHTML = auto ? '&#10003;' : '&#160;'; }
-  var sd = $('fxsoundc');
-  if (sd) { sd.innerHTML = soundOn ? '&#10003;' : '&#160;'; }
-}
-
-function shutMenus() {
-  for (var s = 0; s < MENUS.length; s++) {
-    MENUS[s].m.style.display = 'none';
-    MENUS[s].t.className = 'mtitle';
-  }
-  openMenu = -1;
-}
-
-function showMenu(n) {
-  shutMenus();
-  openMenu = n;
-  MENUS[n].t.className = 'mtitle on';
-  MENUS[n].m.style.display = 'block';
-  MENUS[n].m.style.left = MENUS[n].t.offsetLeft + 'px';
-}
-
-(function () {
-  for (var n = 0; n < MENUS.length; n++) {
-    (function (idx) {
-      on(MENUS[idx].t, 'mousedown', function (e) {
-        if (openMenu === idx) { shutMenus(); } else { showMenu(idx); }
-        return stop(ev(e));
-      });
-      on(MENUS[idx].t, 'mouseover', function () {
-        if (openMenu >= 0 && openMenu !== idx) { showMenu(idx); }
-      });
-    })(n);
-  }
-  on(document, 'mousedown', function () { shutMenus(); });
-})();
-
-/* hover highlight on menu items, because :hover on a div was not safe */
-function wireMenuHover(root) {
-  var items = root.getElementsByTagName('div'), s;
-  for (s = 0; s < items.length; s++) {
-    (function (el) {
-      if (el.className.indexOf('sep') >= 0 || el.className.indexOf('dis') >= 0) { return; }
-      on(el, 'mouseover', function () { el.className = 'mi on'; });
-      on(el, 'mouseout', function () { el.className = 'mi'; });
-    })(items[s]);
-  }
-}
-
-/* ---------------------------------------------------------------- *
- * 12. dock, with magnification                                      *
- * ---------------------------------------------------------------- */
-var DOCK = [
-  { label: 'Pt', tip: 'Platinum DevMo', bg: '#2f6fb0', act: function () { toggleWin(0); } },
-  { label: '?', tip: 'About This Sandbox', bg: '#4d9ad4', act: function () { toggleWin(1); } },
-  { label: 'i', tip: 'Browser Report', bg: '#6f7d8c', act: function () { toggleWin(2); } },
-  { label: '&#171;', tip: 'Previous effect', bg: '#3c8f6a', act: function () {
-      setEffect((cur + EFFECTS.length - 1) % EFFECTS.length, true); } },
-  { label: '&#187;', tip: 'Next effect', bg: '#3c8f6a', act: function () {
-      setEffect((cur + 1) % EFFECTS.length, true); } },
-  { label: '&#9835;', tip: 'Sound', bg: '#b0743a', act: function () { toggleSound(); } },
-  { label: '&#8599;', tip: 'platinum.dev', bg: '#8a5ba8', act: function () {
-      window.location.href = 'https://www.platinum.dev/'; } }
-];
-var BASE = 46, MAXI = 74, PAD = 8, GAP = 6;
-var dockEls = [], dockDots = [], dockEl = $('dock'), tip = $('dtip');
-
-function buildDock() {
-  var html = [], s;
-  for (s = 0; s < DOCK.length; s++) {
-    html.push('<div class="dicon" id="di' + s + '" style="background:' + DOCK[s].bg +
-              '"><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAoCAYAAAA/tpB3AAAAaklEQVR42h3EERPCYAAA0O+63XXdDXYXBEkwSZLJJBpNoiyKsizKZuEsC8NZGIbT/ZxvvT14IcY4hH+9fvrqo05vvfRUq4ca3XXTVRedddJRB9WqtFepQjttlWujtVZaKlOqheZKNFOYGgFqEIT6uiXmfgAAAABJRU5ErkJggg==" alt=""><b id="dl' + s + '">' + DOCK[s].label + '</b></div>');
-  }
-  for (s = 0; s < DOCK.length; s++) {
-    html.push('<div class="dot" id="dd' + s + '" style="display:none"></div>');
-  }
-  dockEl.innerHTML = '<img id="dockglass" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAABACAYAAADbER1AAAABIUlEQVR42gXBaYsBAQCA4fdn733fa+/7HrMzO7PMsmMRESJCRIgIESEiROTTPg+LxWKJ+Xy+xGw2W2Y6na4wmUxWGY/Ha4xGo3WGw+EGg8Fgk36/v0Wv19um2+3u0Ol0dmm323u0Wq19ms3mAY1G45B6vX5ErVY7plqtnlCpVE4pl8sGSqWSgWKxeEahUDgnn89fkMvlLslms1dkMplr0un0DalU6pZkMnlHIpG4Jx6PPxCLxR6JRqNPRCKRZ8Lh8AuhUOiVYDD4RiAQeMfv93/g8/kEvF6vgMfjMeJ2u0VcLtcnTqdTwuFwyNjt9i9sNpuCrusqVqv1G4vFYkLTNDNms1nDZDL9oKqqBUVRrMiy/IskSTqiKNowGo1/CIJg/wfsEb7SR46vKQAAAABJRU5ErkJggg==" alt="">' + html.join('');
-  dockEls = [];
-  dockDots = [];
-  for (s = 0; s < DOCK.length; s++) {
-    dockEls.push($('di' + s));
-    dockDots.push($('dd' + s));
-    (function (idx) {
-      on($('di' + idx), 'mousedown', function (e) { DOCK[idx].act(); return stop(ev(e)); });
-      on($('di' + idx), 'mouseover', function () {
-        tip.innerHTML = DOCK[idx].tip;
-        tip.style.display = 'block';
-        tip.style.left = (dockEl.offsetLeft + dockEls[idx].offsetLeft +
-                          dockEls[idx].offsetWidth / 2 - tip.offsetWidth / 2) + 'px';
-        tip.style.top = (dockEl.offsetTop - 24) + 'px';
-      });
-      on($('di' + idx), 'mouseout', function () { tip.style.display = 'none'; });
-    })(s);
-  }
-  layoutDock(-9999);
-  paintDots();
-}
-
-/* Distance-weighted magnification. The 2001 Dock used a cosine falloff;
-   a squared triangle is close enough and costs nothing. */
-function layoutDock(mouseX) {
-  var s, size = [], total = 0, run, d, f;
-  /* pass one: where would each slot sit if nothing were magnified */
-  var nominal = [];
-  run = 0;
-  for (s = 0; s < DOCK.length; s++) { nominal.push(run + BASE / 2); run += BASE + GAP; }
-  var flat = run - GAP;
-  var localX = mouseX - Math.floor((docWidth() - flat - PAD * 2) / 2) - PAD;
-
-  /* pass two: size each slot by its distance from the pointer */
-  for (s = 0; s < DOCK.length; s++) {
-    d = Math.abs(localX - nominal[s]);
-    f = 1 - d / 130;
-    if (f < 0) { f = 0; }
-    size[s] = Math.round(BASE + (MAXI - BASE) * f * f);
-    total += size[s] + GAP;
-  }
-  total -= GAP;
-
-  dockEl.style.width = (total + PAD * 2) + 'px';
-  dockEl.style.left = Math.floor((docWidth() - total - PAD * 2) / 2) + 'px';
-  dockEl.style.height = (MAXI + 10) + 'px';
-  run = PAD;
-  for (s = 0; s < DOCK.length; s++) {
-    var st = dockEls[s].style;
-    st.left = run + 'px';
-    st.width = size[s] + 'px';
-    st.height = size[s] + 'px';
-    var b = $('dl' + s).style;
-    b.top = Math.round(size[s] * 0.34) + 'px';
-    b.fontSize = Math.round(size[s] * 0.34) + 'px';
-    b.lineHeight = Math.round(size[s] * 0.34) + 'px';
-    dockDots[s].style.left = Math.round(run + size[s] / 2 - 2) + 'px';
-    run += size[s] + GAP;
-  }
-}
-
-function dockMagnify(e) {
-  var top = dockEl.offsetTop;
-  if (e.clientY > top - 30) { layoutDock(e.clientX); }
-  else { layoutDock(-9999); }
-}
-
-function paintDots() {
-  if (!dockDots.length) { return; }
-  for (var s = 0; s < 3; s++) {
-    dockDots[s].style.display = WINS[s].open ? 'block' : 'none';
-  }
-  for (s = 3; s < DOCK.length; s++) { dockDots[s].style.display = 'none'; }
-}
-
-/* ---------------------------------------------------------------- *
- * 13. sound: a 4-channel-ish chiptune, only where Web Audio exists   *
+ * 9. sound: a chiptune, only where Web Audio exists                 *
  * ---------------------------------------------------------------- */
 var soundOn = false, actx = null, tuneTimer = null, step = 0, nextAt = 0;
 var LEAD = [0, 4, 7, 12, 7, 4, 0, 4, 3, 7, 10, 15, 10, 7, 3, 7];
@@ -1260,17 +784,17 @@ function pump() {
   var t = actx.currentTime;
   while (nextAt < t + 0.4) {
     var s = step % 16;
-    blip(note(LEAD[s], 1), nextAt, 0.10, 'square', 0.055);
-    if ((s & 3) === 0) { blip(note(BASS[s], -1), nextAt, 0.22, 'triangle', 0.10); }
-    if ((s & 1) === 1) { blip(6000 + (s * 37), nextAt, 0.02, 'square', 0.012); }
+    blip(note(LEAD[s], 1), nextAt, 0.10, 'square', 0.05);
+    if ((s & 3) === 0) { blip(note(BASS[s], -1), nextAt, 0.22, 'triangle', 0.09); }
+    if ((s & 1) === 1) { blip(6000 + (s * 37), nextAt, 0.02, 'square', 0.011); }
     nextAt += 0.115;
     step++;
   }
 }
 
 function toggleSound() {
-  if (!CAP.audio) {
-    foot.innerHTML = 'No Web Audio in this browser. The demo runs silent.';
+  if (!hasAudio) {
+    meta.innerHTML = 'No Web Audio in this browser. The demo runs silent.';
     return;
   }
   if (soundOn) {
@@ -1287,100 +811,30 @@ function toggleSound() {
     nextAt = actx.currentTime + 0.05;
     tuneTimer = window.setInterval(pump, 120);
   }
-  markEffectMenu();
+  markBar();
 }
 
 /* ---------------------------------------------------------------- *
- * 14. browser report                                                *
+ * 10. keyboard, resize, boot                                        *
  * ---------------------------------------------------------------- */
-function yn(v) { return v ? '<span class="ok">yes</span>' : '<span class="no">no</span>'; }
-
-function buildReport() {
-  var s = [];
-  s.push('<h1>What this browser gave us</h1>');
-  s.push('<table class="spec">');
-  s.push('<tr><td class="k">canvas</td><td>' + yn(CAP.canvas) + '</td></tr>');
-  s.push('<tr><td class="k">getImageData</td><td>' + yn(CAP.pixels) + '</td></tr>');
-  s.push('<tr><td class="k">requestAnimationFrame</td><td>' + yn(CAP.raf) + '</td></tr>');
-  s.push('<tr><td class="k">Web Audio</td><td>' + yn(CAP.audio) + '</td></tr>');
-  s.push('<tr><td class="k">CSS opacity</td><td>' + yn(CAP.opacity) + '</td></tr>');
-  s.push('<tr><td class="k">renderer</td><td><b>' +
-         (TIER === 'canvas' ? '160&#215;100 framebuffer' : '48&#215;30 div grid') +
-         '</b></td></tr>');
-  s.push('<tr><td class="k">timer</td><td>' + (CAP.raf ? 'rAF' : 'setTimeout 33 ms') + '</td></tr>');
-  s.push('</table>');
-  s.push('<p style="margin-top:9px">Nothing here reads the user agent. The page ' +
-         'asks for a feature, and falls back when the answer is no.</p>');
-  s.push('<p class="mono" style="color:#5c5c5c;word-wrap:break-word">' +
-         navigator.userAgent.replace(/</g, '&lt;') + '</p>');
-  $('report').innerHTML = s.join('');
-}
-
-/* ---------------------------------------------------------------- *
- * 15. clock, keyboard, resize, boot                                 *
- * ---------------------------------------------------------------- */
-var DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-
-function tickClock() {
-  var d = new Date();
-  var h = d.getHours(), ap = h < 12 ? 'AM' : 'PM';
-  var hh = h % 12; if (hh === 0) { hh = 12; }
-  $('clock').innerHTML = DAYS[d.getDay()] + '&#160;' + hh + ':' + pad2(d.getMinutes()) + '&#160;' + ap;
-}
-
 on(document, 'keydown', function (e) {
   e = ev(e);
   var c = e.keyCode || e.which;
-  if (c >= 49 && c <= 48 + EFFECTS.length) { setEffect(c - 49, true); return stop(e); }
-  if (c === 32) { setEffect((cur + 1) % EFFECTS.length, true); return stop(e); }
-  if (c === 83) { toggleSound(); return stop(e); }
-  if (c === 65) { auto = !auto; autoAt = now(); markEffectMenu(); return stop(e); }
+  if (c >= 49 && c <= 48 + EFFECTS.length) { setEffect(c - 49, true); return false; }
+  if (c === 32) { setEffect((cur + 1) % EFFECTS.length, true); return false; }
+  if (c === 83) { toggleSound(); return false; }
+  if (c === 65) { auto = !auto; autoAt = now(); markBar(); return false; }
   return true;
 });
 
-function relayout() {
-  buildDeskScroller();
-  scrEl.style.top = (docHeight() - 132) + 'px';
-  layoutDock(-9999);
-  paintDots();
-}
+on(window, 'resize', buildScroller);
 
-on(window, 'resize', relayout);
-
-/* menu actions */
-on($('a-about'), 'mousedown', function (e) { openWin(1); return stop(ev(e)); });
-on($('a-site'), 'mousedown', function () { window.location.href = 'https://www.platinum.dev/'; });
-on($('a-docs'), 'mousedown', function () { window.location.href = 'https://www.platinum.dev/docs'; });
-on($('a-w0'), 'mousedown', function (e) { resumeDemo(); openWin(0); return stop(ev(e)); });
-on($('a-w1'), 'mousedown', function (e) { openWin(1); return stop(ev(e)); });
-on($('a-w2'), 'mousedown', function (e) { openWin(2); return stop(ev(e)); });
-on($('a-tidy'), 'mousedown', function (e) { tidy(); return stop(ev(e)); });
-on($('a-report'), 'mousedown', function (e) { openWin(2); return stop(ev(e)); });
-on($('a-keys'), 'mousedown', function (e) { return stop(ev(e)); });
-
-/* stop the browser from selecting text while a window is being dragged */
-document.onselectstart = function () { return drag ? false : true; };
-if (document.body.style.MozUserSelect !== undefined) {
-  document.body.style.MozUserSelect = 'none';
-}
-
-/* boot */
-buildEffectMenu();
-for (i = 0; i < MENUS.length; i++) { wireMenuHover(MENUS[i].m); }
-buildDock();
-buildReport();
-relayout();
-tidy();
+buildTicks();
+buildBar();
+buildScroller();
+if (!hasAudio) { $('fxsnd').innerHTML = '<i>S</i>NO AUDIO'; }
 setEffect(0, false);
-focusWin(0);
-tickClock();
-window.setInterval(tickClock, 10000);
-
-/* the desktop scroller runs on its own slower timer so it keeps moving at
-   a sane speed no matter what the demo's frame rate turns out to be */
-var deskT = 0;
-window.setInterval(function () { deskT++; stepDeskScroller(deskT); }, 40);
-
+window.setInterval(function () { stepScroller(frame); }, 40);
 loop();
 
 })();
