@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/minio/minio-go/v7"
@@ -166,6 +167,38 @@ func (c *Client) Download(ctx context.Context, key, localPath string) (size int6
 
 	dctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
+
+	// Big objects come down in parallel RANGES; small ones keep the single GET.
+	//
+	// One HTTP stream tops out around 170 MB/s against Scaleway regardless of how
+	// fat the host NIC is, and this path carries whole sandbox archives. Measured
+	// on prod 2026-08-06 against the same 2.4 GB object, same host, same disk:
+	// single-stream ~170 MB/s vs 16 concurrent ranges ~896 MB/s. Production
+	// unarchives were running 8.5 GB in 86.9s (98 MB/s), which is most of the
+	// 45–113s an unarchive costs a waiting user.
+	//
+	// Note this is NOT what the CAS materializer does — that fans out 64-wide over
+	// many SMALL objects (one GET per 1 MiB chunk). An archive is ONE large
+	// object, so ranged GET had to be added rather than reused.
+	//
+	// A Stat failure is not fatal: fall through to the single-stream path, which
+	// is exactly today's behaviour.
+	if n, _, ok, serr := c.Stat(ctx, key); serr == nil && ok && n > rangedMinBytes {
+		if terr := f.Truncate(n); terr != nil {
+			return 0, fmt.Errorf("s3.download truncate: %w", terr)
+		}
+		if rerr := c.downloadRanged(dctx, key, f, n); rerr != nil {
+			return 0, fmt.Errorf("s3.download ranged: %w", rerr)
+		}
+		if err = f.Close(); err != nil {
+			return n, fmt.Errorf("s3.download close: %w", err)
+		}
+		if err = os.Rename(tmp, localPath); err != nil {
+			return n, fmt.Errorf("s3.download rename: %w", err)
+		}
+		return n, nil
+	}
+
 	obj, err := c.mc.GetObject(dctx, c.cfg.Bucket, key, minio.GetObjectOptions{})
 	if err != nil {
 		return 0, fmt.Errorf("s3.download GET: %w", err)
@@ -183,6 +216,123 @@ func (c *Client) Download(ctx context.Context, key, localPath string) (size int6
 		return n, fmt.Errorf("s3.download rename: %w", err)
 	}
 	return n, nil
+}
+
+// rangedMinBytes is the size above which a download is worth splitting.
+//
+// Below this the 16 extra round-trips cost more than the parallelism buys, and
+// most objects on this path (manifests, small snapshots) are tiny. 64 MiB sits
+// well above them and well below any real archive.
+const rangedMinBytes = 64 << 20
+
+// rangedParallelism is how many concurrent range requests one download uses.
+//
+// 16, NOT 64 — deliberately, and this is the load-bearing decision here. 64-wide
+// measured faster still (~1537 MB/s vs ~896 MB/s), but unarchive already runs
+// behind heavyOpsGate=2, so 16-wide means up to 32 in-flight GETs per host while
+// the CAS materializer may separately be running 64-wide, plus edge traffic on
+// the same NIC. The 2026-07-21 archive storm was precisely uncapped archive
+// concurrency saturating the NIC and taking the fleet down with it. 896 MB/s is
+// already 5x the single-stream path; the extra 70% is not worth re-creating that
+// incident.
+const rangedParallelism = 16
+
+// downloadRanged fetches one object as N concurrent byte ranges, writing each
+// directly into its own offset of an already-truncated file. WriteAt is safe
+// from multiple goroutines on non-overlapping ranges, so no locking is needed.
+//
+// Any part failing cancels the rest and fails the whole download; the caller
+// removes the .tmp, so a partial file can never be renamed into place.
+func (c *Client) downloadRanged(ctx context.Context, key string, f *os.File, size int64) error {
+	spans := rangesFor(size, rangedParallelism)
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, len(spans))
+	for _, sp := range spans {
+		start, end := sp[0], sp[1]
+		wg.Add(1)
+		go func(start, end int64) {
+			defer wg.Done()
+			opts := minio.GetObjectOptions{}
+			if err := opts.SetRange(start, end); err != nil {
+				errCh <- fmt.Errorf("set range %d-%d: %w", start, end, err)
+				cancel()
+				return
+			}
+			obj, err := c.mc.GetObject(ctx, c.cfg.Bucket, key, opts)
+			if err != nil {
+				errCh <- fmt.Errorf("range %d-%d GET: %w", start, end, err)
+				cancel()
+				return
+			}
+			defer obj.Close()
+			// Copy straight into this part's offset. Each goroutine owns a
+			// disjoint span, so concurrent WriteAt needs no coordination.
+			n, err := io.Copy(&sectionWriter{f: f, off: start}, obj)
+			if err != nil {
+				errCh <- fmt.Errorf("range %d-%d stream: %w", start, end, err)
+				cancel()
+				return
+			}
+			if want := end - start + 1; n != want {
+				errCh <- fmt.Errorf("range %d-%d short read: got %d want %d", start, end, n, want)
+				cancel()
+			}
+		}(start, end)
+	}
+	wg.Wait()
+	close(errCh)
+	// Report the FIRST error; the rest are almost always just context.Canceled
+	// from the fan-out shutting itself down.
+	for err := range errCh {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// rangesFor splits [0,size) into at most `parts` contiguous, non-overlapping
+// inclusive byte ranges.
+//
+// Pure and separately tested because this is where a download silently CORRUPTS
+// data: an off-by-one in an offset does not fail loudly, it writes the wrong
+// bytes into the middle of a sandbox archive and the rename still succeeds. The
+// invariants the test enforces are that the spans start at 0, are contiguous
+// with no gap and no overlap, and end exactly at size-1.
+func rangesFor(size int64, parts int64) [][2]int64 {
+	if size <= 0 {
+		return nil
+	}
+	if parts < 1 {
+		parts = 1
+	}
+	chunk := (size + parts - 1) / parts
+	out := make([][2]int64, 0, parts)
+	for start := int64(0); start < size; start += chunk {
+		end := start + chunk - 1 // inclusive, as HTTP Range requires
+		if end > size-1 {
+			end = size - 1
+		}
+		out = append(out, [2]int64{start, end})
+	}
+	return out
+}
+
+// sectionWriter adapts WriteAt into an io.Writer anchored at a fixed offset, so
+// io.Copy can stream a range straight into the right place in the file.
+type sectionWriter struct {
+	f   *os.File
+	off int64
+}
+
+func (w *sectionWriter) Write(p []byte) (int, error) {
+	n, err := w.f.WriteAt(p, w.off)
+	w.off += int64(n)
+	return n, err
 }
 
 // Stat returns size + etag for a key. nil error + zero size if the object
