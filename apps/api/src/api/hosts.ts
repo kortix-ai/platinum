@@ -1038,6 +1038,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (body.installedVersion !== undefined && body.installedVersion !== md.installedVersion) {
         md.installedVersion = body.installedVersion;
       }
+      // Always record /dev population, not only when it crosses the floor.
+      // Otherwise the signal is invisible until it is already an incident, and
+      // there is no way to see decay coming or to confirm the plumbing works.
+      if (typeof body.devEntries === 'number') md.devEntries = body.devEntries;
       md.cpu_used_at = new Date().toISOString();
       upd.metadata = md;
     }
