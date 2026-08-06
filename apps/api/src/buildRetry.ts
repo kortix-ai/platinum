@@ -162,6 +162,24 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
     if (/no such file or directory/.test(msg) && /\/vms\/sbx_[a-z0-9]+/i.test(msg)) return true;
   }
 
+  // VERSION SKEW during a deploy: the CP asked an un-rolled host for an op it
+  // does not implement yet.
+  //
+  // The CP deploys automatically and hosts roll manually, so the CP legitimately
+  // LEADS the fleet ("CP↔host-agent are kept backward-compatible across a
+  // deploy, so the CP can lead the hosts safely" — deploy-cp.yml). A brand-new
+  // op is the one thing that breaks that: the old agent answers
+  // `unknown op: <name>` and any pass that re-enqueues turns a missing
+  // optimisation into a failure storm. PROD 2026-08-06: template.materialize
+  // shipped in the CP before the host roll and produced ~40 failed commands
+  // every 5 minutes, paging continuously, while nothing was actually wrong.
+  //
+  // Scoped to OPTIMISATION ops on purpose. template.materialize only pre-warms
+  // something the create path would otherwise do inline, so a host that cannot
+  // do it yet is slower, not broken — no user request failed. An unknown op on
+  // a user-facing path would still be a real error, and stays one.
+  if (op === 'template.materialize' && /unknown op/.test(msg)) return true;
+
   // Only the background-copy ops: a user never waits on these.
   if (op !== 'sandbox.backup') return false;
   return /not running on this host|no api\.sock|sandbox .* not running/.test(msg);

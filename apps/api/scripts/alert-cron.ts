@@ -224,8 +224,26 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
         WHERE state = 'ready' AND last_heartbeat < now() - make_interval(mins => ${cfg.hostSilentMin})`],
     ['queueBacklog', sql`SELECT count(*)::int AS n FROM host_commands
         WHERE status = 'pending' AND created_at < now() - make_interval(mins => ${cfg.queueBacklogMin})`],
-    ['failedCommands', sql`SELECT count(*)::int AS n FROM host_commands
-        WHERE status = 'failed' AND finished_at > now() - make_interval(mins => ${cfg.failedWindowMin})`],
+    // Only NON-benign failures may page.
+    //
+    // isBenignCommandFailure() already classifies expected races (a backup whose
+    // sandbox was deleted first; a create cancelled mid-build; an optimisation op
+    // an un-rolled host doesn't implement yet) and records them as
+    // 'cmd_failed_benign' at warn severity. But this metric counted raw
+    // status='failed', so every one of them paged anyway and the classification
+    // bought nothing. PROD 2026-08-06: ~40 "failed commands" every 5 minutes for
+    // half an hour, all of them a new op reaching hosts that had not been rolled
+    // yet — nothing broken, alerting continuously.
+    //
+    // Excluding via the recorded EVENT keeps one source of truth: the predicate
+    // lives in TypeScript and this query never has to re-implement it.
+    ['failedCommands', sql`SELECT count(*)::int AS n FROM host_commands c
+        WHERE c.status = 'failed' AND c.finished_at > now() - make_interval(mins => ${cfg.failedWindowMin})
+          AND NOT EXISTS (
+            SELECT 1 FROM host_events e
+             WHERE e.kind = 'cmd_failed_benign'
+               AND e.context->>'commandId' = c.id
+          )`],
     // REAL filesystem usage, not allocation. This read
     // `disk_allocated_gb / disk_total_gb`, which is wrong twice over:
     // allocation only counts RUNNING sandboxes (238 of prod's 269 live rows are

@@ -97,7 +97,26 @@ export async function prewarmTemplates(): Promise<void> {
          SELECT 1 FROM ${hostCommands} c
           WHERE c.host_id = h.id
             AND c.op = 'template.materialize'
-            AND c.status IN ('pending', 'running')
+            AND c.status IN ('pending', 'running', 'in_progress')
+       )
+       -- and this host actually UNDERSTANDS the op.
+       --
+       -- The CP deploys ahead of the hosts by design ("CP↔host-agent are kept
+       -- backward-compatible across a deploy, so the CP can lead the hosts
+       -- safely" — deploy-cp.yml). A brand-new op breaks that contract: an
+       -- un-rolled agent answers "unknown op: template.materialize", and a pass
+       -- that re-enqueues every cycle turns one missing feature into a failure
+       -- storm. PROD 2026-08-06: ~40 failed commands per 5 minutes, paging
+       -- continuously, purely because the CP shipped before the host roll.
+       --
+       -- So the pass disables itself per host on that exact answer, and re-enables
+       -- itself automatically once the host is rolled and stops saying it.
+       AND NOT EXISTS (
+         SELECT 1 FROM ${hostCommands} c
+          WHERE c.host_id = h.id
+            AND c.op = 'template.materialize'
+            AND c.error_message ILIKE '%unknown op%'
+            AND c.created_at > NOW() - INTERVAL '2 hours'
        )
      ORDER BY hot.total_size_bytes ASC NULLS LAST
      LIMIT ${MAX_PREWARMS_PER_CYCLE}
