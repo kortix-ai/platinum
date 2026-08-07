@@ -544,11 +544,19 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
       message: `${m.diskCritical} host(s) above 92% disk — placement refused and builds will ENOSPC` });
   // INVERTED metric (smaller = worse). A failed query leaves it at the Infinity
   // default rather than 0, so a broken check can never fire a false critical.
+  // count is the DEFICIT (how far below the warn line), not the slot count.
+  // The gate compares counts to decide whether a repeat is worse, and this is
+  // the one INVERTED metric — pushing the raw slot number made recovery look
+  // like deterioration (3 slots → 8 re-paged) and deterioration look like
+  // recovery. The human-readable message still carries the real slot number;
+  // only the machine-comparable field is normalised. Note this is also emitted
+  // as the Better Stack `count` extra and the webhook field.
+  const fleetDeficit = Math.max(0, cfg.fleetSlotsWarn - m.fleetSlots);
   if (cfg.fleetCheckEnabled && m.fleetSlots < cfg.fleetSlotsCrit && fleetStreak >= cfg.fleetBreachTicks)
-    alerts.push({ key: 'fleet_capacity_low', severity: 'critical', count: m.fleetSlots,
+    alerts.push({ key: 'fleet_capacity_low', severity: 'critical', count: fleetDeficit,
       message: `fleet can place only ${m.fleetSlots} more ${cfg.ramTightFreeMb} MiB sandbox(es) (ready+uncordoned hosts, ${cfg.ramAllocRatio} RAM reserve) — the next burst gets refused; add a host NOW (infra/host-install.sh)` });
   else if (cfg.fleetCheckEnabled && m.fleetSlots < cfg.fleetSlotsWarn && fleetStreak >= cfg.fleetBreachTicks)
-    alerts.push({ key: 'fleet_capacity_low', severity: 'warning', count: m.fleetSlots,
+    alerts.push({ key: 'fleet_capacity_low', severity: 'warning', count: fleetDeficit,
       message: `fleet placement headroom is down to ${m.fleetSlots} × ${cfg.ramTightFreeMb} MiB sandboxes (warn <${cfg.fleetSlotsWarn}) — capacity is thinning; plan a host add before the next burst` });
   if (m.failedBuilds >= cfg.buildFailThreshold)
     alerts.push({ key: 'build_failed', severity: 'critical', count: m.failedBuilds,
@@ -704,25 +712,43 @@ export async function markBuildFailuresAnnounced(sql: postgres.Sql, windowMin: n
  */
 const REMIND_AFTER_MS = 60 * 60_000;
 
+const SEVERITY_RANK: Record<string, number> = { warning: 1, critical: 2 };
+
 export function decideDeliveries(
   alerts: Alert[],
-  prev: Record<string, { at: number; count: number }>,
+  prev: Record<string, { at: number; count: number; severity?: string }>,
   nowMs: number,
-): { send: Alert[]; next: Record<string, { at: number; count: number }> } {
+): { send: Alert[]; next: Record<string, { at: number; count: number; severity?: string }> } {
   const send: Alert[] = [];
-  const next: Record<string, { at: number; count: number }> = {};
+  const next: Record<string, { at: number; count: number; severity?: string }> = {};
   for (const a of alerts) {
     const p = prev[a.key];
     const worse = p !== undefined && a.count > p.count;
+    // ESCALATION, independent of count. Without this the gate silences the one
+    // moment that matters most, because a key can get WORSE while its count
+    // goes DOWN. fleet_capacity_low is exactly that: the metric is inverted and
+    // fleetSlotsCrit(4) < fleetSlotsWarn(12), so EVERY warning→critical
+    // transition carries a strictly lower count. Traced through the real
+    // evaluate(): 11,10,9,8,6,3,2 slots delivered ONE warning at 9 — then 3, 1
+    // and 0 slots were all held for the full hour. The check exists to warn
+    // BEFORE customers are refused; holding the critical hands that job to
+    // user_denied, which only fires after they already have been.
+    //
+    // Counts are normalised below so "worse" means worse, but this stays as the
+    // backstop: any future inverted or non-monotonic metric is covered without
+    // its author having to know this rule exists.
+    const escalated = p !== undefined
+      && (SEVERITY_RANK[a.severity] ?? 0) > (SEVERITY_RANK[p.severity ?? ''] ?? 0);
     const stale = p !== undefined && nowMs - p.at >= REMIND_AFTER_MS;
-    if (p === undefined || worse || stale) {
+    if (p === undefined || worse || escalated || stale) {
       send.push(a);
-      next[a.key] = { at: nowMs, count: a.count };
+      next[a.key] = { at: nowMs, count: a.count, severity: a.severity };
     } else {
       // Still true, still known. Keep the ORIGINAL announcement time so the
       // hourly reminder is measured from when we first said it, not from the
-      // last tick — otherwise the reminder never arrives.
-      next[a.key] = p;
+      // last tick — otherwise the reminder never arrives. Carry the severity
+      // forward too, so a de-escalation cannot be replayed as an escalation.
+      next[a.key] = { ...p, severity: p.severity ?? a.severity };
     }
   }
   return { send, next };

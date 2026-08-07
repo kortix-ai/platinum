@@ -309,7 +309,7 @@ describe('re-notify gate — no alert may page twice for the same thing', () => 
   test('first sighting is delivered', () => {
     const { send, next } = decideDeliveries([A('build_failed', 3)], {}, T0);
     expect(send.map((a) => a.key)).toEqual(['build_failed']);
-    expect(next.build_failed).toEqual({ at: T0, count: 3 });
+    expect(next.build_failed).toMatchObject({ at: T0, count: 3, severity: 'critical' });
   });
 
   test('the SAME alert, unchanged, is never delivered again', () => {
@@ -341,6 +341,82 @@ describe('re-notify gate — no alert may page twice for the same thing', () => 
     let state = decideDeliveries([A('x')], {}, T0).next;
     for (let i = 1; i <= 20; i++) state = decideDeliveries([A('x')], state, T0 + i * 120_000).next;
     expect(state.x.at).toBe(T0);
+  });
+
+  test('ESCALATION always pages, even when the count goes DOWN', () => {
+    // The gate I shipped on 2026-08-07 compared counts only. fleet_capacity_low
+    // is INVERTED and fleetSlotsCrit(4) < fleetSlotsWarn(12), so every
+    // warning→critical transition carried a LOWER count and the critical was
+    // held for a full hour. The warning-before-refusal became a page after it.
+    const warn = { key: 'fleet_capacity_low', severity: 'warning', count: 3, message: 'w' } as any;
+    const crit = { key: 'fleet_capacity_low', severity: 'critical', count: 1, message: 'c' } as any;
+    const state = decideDeliveries([warn], {}, T0).next;
+    const r = decideDeliveries([crit], state, T0 + 120_000);
+    expect(r.send.map((a) => a.severity), 'a critical must never be held behind a warning').toEqual(['critical']);
+    expect(r.next.fleet_capacity_low.at, 'and the hourly clock restarts at the escalation').toBe(T0 + 120_000);
+  });
+
+  test('but a DE-escalation is not treated as news', () => {
+    const crit = { key: 'x', severity: 'critical', count: 5, message: 'c' } as any;
+    const warn = { key: 'x', severity: 'warning', count: 1, message: 'w' } as any;
+    const state = decideDeliveries([crit], {}, T0).next;
+    expect(decideDeliveries([warn], state, T0 + 120_000).send).toHaveLength(0);
+  });
+
+  test('a de-escalation cannot be replayed as an escalation on the next tick', () => {
+    // The held branch must carry the severity forward; dropping it would let
+    // critical → warning → warning read as an escalation and re-page.
+    const crit = { key: 'x', severity: 'critical', count: 5, message: 'c' } as any;
+    const warn = { key: 'x', severity: 'warning', count: 1, message: 'w' } as any;
+    let st = decideDeliveries([crit], {}, T0).next;
+    st = decideDeliveries([warn], st, T0 + 120_000).next;
+    expect(decideDeliveries([warn], st, T0 + 240_000).send).toHaveLength(0);
+  });
+
+  test('RECOVERING capacity does not re-page as though it were deteriorating', () => {
+    // The other half of the inverted-metric bug. With the raw slot number as
+    // `count`, 3 slots → 8 slots reads as "the count went UP, so it got worse"
+    // and re-delivers "headroom is down to 8" — and because the message embeds
+    // the slot number, Better Stack opens a DISTINCT issue per jog instead of
+    // grouping. Normalising to a deficit is what makes "worse" mean worse.
+    const zero: any = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0,
+      fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0,
+      userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, hostVmLoss: 0, ourDbConns: 0 };
+    const at = (slots: number) => evaluate({ ...zero, fleetSlots: slots }, cfg, Number.MAX_SAFE_INTEGER)
+      .filter((a) => a.key === 'fleet_capacity_low');
+
+    // Settle at 3 slots (critical), then recover to 8 and 10 — both still under
+    // the warn line, so the alert keeps firing, but nothing got worse.
+    let st = decideDeliveries(at(3), {}, T0).next;
+    const r8 = decideDeliveries(at(8), st, T0 + 120_000);
+    expect(r8.send, 'recovering 3 → 8 slots is not new information').toHaveLength(0);
+    st = r8.next;
+    const r10 = decideDeliveries(at(10), st, T0 + 240_000);
+    expect(r10.send, 'recovering 8 → 10 slots is not new information either').toHaveLength(0);
+  });
+
+  test('THE REAL TRACE: 11,10,9,8,6,3,2 slots must not go silent at the bottom', () => {
+    // Run the actual evaluate() so the count normalisation is exercised end to
+    // end, not just decideDeliveries in isolation.
+    const zero: any = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0,
+      fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0,
+      userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, hostVmLoss: 0, ourDbConns: 0 };
+    let state: any = {};
+    const delivered: Array<{ slots: number; severity: string }> = [];
+    let t = T0;
+    for (const slots of [11, 10, 9, 8, 6, 3, 2]) {
+      const alerts = evaluate({ ...zero, fleetSlots: slots }, cfg, Number.MAX_SAFE_INTEGER)
+        .filter((a) => a.key === 'fleet_capacity_low');
+      const r = decideDeliveries(alerts, state, t);
+      state = r.next;
+      for (const a of r.send) delivered.push({ slots, severity: a.severity });
+      t += 120_000;
+    }
+    // Deteriorating capacity must keep paging, and the crossing into critical
+    // must be among them — that is the whole purpose of the check.
+    expect(delivered.some((d) => d.severity === 'critical'),
+      'the fleet running out of capacity must page as critical').toBe(true);
+    expect(delivered.length, 'a monotonic slide must not deliver only its first tick').toBeGreaterThan(1);
   });
 
   test('a resolved-then-recurring problem is news again', () => {
