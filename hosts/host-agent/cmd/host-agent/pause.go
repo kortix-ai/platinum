@@ -634,6 +634,16 @@ func reclaimGuestIP(sandboxID, ip string) (int, error) {
 	defer ipMu.Unlock()
 	// The claim itself is the compare-and-set under ipMu: allocIP holds the same
 	// lock, so no concurrent create can slip between the check and the set.
+	// An address reserved FOR this sandbox from its own stop-snap is not an
+	// occupant to refuse — it is this box's address being held until it comes
+	// back. Anything else keeps the existing refusal: a duplicate guest IP is the
+	// 2026-08-05 outage, where DNS resolves, TCP dies, and the user reads it as
+	// "no internet".
+	if owner, ok := stoppedIPOwner[idx]; ok && owner == sandboxID {
+		delete(stoppedIPOwner, idx)
+		usedIPs[idx] = true
+		return idx, nil
+	}
 	if usedIPs[idx] && !self {
 		if holder != "" {
 			return -1, fmt.Errorf("resume %s: guest IP %s is now held by sandbox %s on this host — refusing to double-allocate", sandboxID, ip, holder)

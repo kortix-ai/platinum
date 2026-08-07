@@ -4431,6 +4431,16 @@ func reserveIPsFromLiveCH() {
 // Capacity is not a concern: the pool is a /24 (~254) per host and the
 // resumable set is the running plus stopped population, measured at 47-94 per
 // host in production.
+// stoppedIPOwner maps a reserved pool index to the sandbox that owns it, for
+// addresses reserved from stop-snap metadata rather than from a live
+// hypervisor. Guarded by ipMu, like usedIPs.
+//
+// Without it a reservation is anonymous, and reclaimGuestIP cannot tell "this
+// address is held by a DIFFERENT sandbox" (refuse — a duplicate guest IP is the
+// 2026-08-05 outage) from "this address is being held FOR this sandbox" (allow —
+// it is the whole point of holding it).
+var stoppedIPOwner = map[int]string{}
+
 func reserveIPsFromStoppedSnaps() {
 	entries, err := os.ReadDir(filepath.Join(dataRoot, "vms"))
 	if err != nil {
@@ -4469,6 +4479,13 @@ func reserveIPsFromStoppedSnaps() {
 			usedIPs[idx] = true
 			reserved++
 		}
+		// Record the OWNER. Reserving without it makes the address look occupied
+		// by nobody, and reclaimGuestIP then refuses to hand a stopped sandbox
+		// its OWN address on resume ("already reserved on this host (live
+		// hypervisor or in-flight allocation)") — which breaks the very resume
+		// this reservation exists to protect. Seen in prod within an hour of the
+		// first roll.
+		stoppedIPOwner[idx] = e.Name()
 		ipMu.Unlock()
 	}
 	log.Printf("[host-agent] reserved %d guest IP(s) held by stopped-but-resumable sandboxes (%d unparseable)", reserved, skipped)
