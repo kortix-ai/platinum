@@ -48,6 +48,8 @@
 // trigger (POST /internal/gc/cas-sweep?dryRun=1) and run dry-run-first before
 // the daily real loop is trusted.
 
+import { hostname } from 'node:os';
+import { randomBytes } from 'node:crypto';
 import { sql } from './db/client';
 import { isLeader } from './leader';
 import { myDatacenters } from './regions';
@@ -256,21 +258,85 @@ export async function runCasChunkGc(opts: { dryRun: boolean }): Promise<CasGcRes
   // trigger (POST /internal/gc/cas-sweep) is not, and two sweeps overlapping is
   // not the harmless duplicate it was when this only issued DELETEs: one run can
   // be moving a chunk to trash while the other reads chunks/ and concludes it is
-  // already gone. An advisory lock is enough — it needs no table and it is
-  // released automatically if the CP dies mid-sweep.
-  const LOCK_KEY = 4_178_231_907; // stable, arbitrary; scoped to this sweep
+  // already gone.
+  //
+  // A LEASE ROW, not pg_advisory_lock. A session-level advisory lock needs the
+  // connection pinned for the whole sweep, and it is pinned for neither hop:
+  // postgres-js hands each query whichever pooled connection is free, and prod
+  // sits behind a transaction pooler on top of that (db/client.ts). So the
+  // unlock runs on a backend that does not hold the lock, returns false, and the
+  // lock stays on the backend that took it — after which every later sweep that
+  // draws a different connection reports "already running" and the GC is off for
+  // good, silently, which is the exact failure this file's own abort logging was
+  // just added to catch. leader.ts spells the same reasoning out at line 3 and
+  // is why leader_lease exists; this is a second scope in that table.
+  const holder = `cas-sweep-${hostname()}-${process.pid}-${randomBytes(4).toString('hex')}`;
+  let renew: ReturnType<typeof setInterval> | undefined;
   if (!opts.dryRun) {
-    const [got] = (await sql`SELECT pg_try_advisory_lock(${LOCK_KEY}) AS ok`) as any[];
-    if (!got?.ok) {
+    if (!(await claimSweepLease(holder))) {
       return { ran: false, dryRun: false, liveManifests: 0, liveChunks: 0, scanned: 0, orphans: 0,
         skippedFresh: 0, freed: 0, bytesOrphan: 0, bytesFreed: 0, otherBuckets: [],
         reason: 'another cas sweep is already running', ms: Date.now() - t0 };
     }
+    // The sweep is O(objects in the bucket) and a quarantine is four requests
+    // where a delete was one, so its runtime has no useful upper bound to pick a
+    // TTL from. Renewing on a timer keeps the lease alive for exactly as long as
+    // this process is alive to renew it: a CP killed mid-sweep stops renewing
+    // and the next run takes over one TTL later, while a slow-but-healthy sweep
+    // is never stolen from. unref'd so it cannot hold the process open.
+    renew = setInterval(() => { void claimSweepLease(holder); }, SWEEP_LEASE_RENEW_MS);
+    renew.unref?.();
   }
   try {
     return await runCasChunkGcInner(opts, t0);
   } finally {
-    if (!opts.dryRun) await sql`SELECT pg_advisory_unlock(${LOCK_KEY})`.catch(() => {});
+    if (!opts.dryRun) {
+      if (renew) clearInterval(renew);
+      // Scoped to `holder`, so a run that already lost its lease to a takeover
+      // cannot delete the row belonging to the sweep that supplanted it.
+      await sql`DELETE FROM leader_lease WHERE scope = ${SWEEP_LEASE_SCOPE} AND holder = ${holder}`
+        .catch((e: any) => console.warn(`[cas-gc-s3] lease release failed (expires in ${
+          Math.round(SWEEP_LEASE_MS / 1000)}s regardless): ${e?.message ?? e}`));
+    }
+  }
+}
+
+// Scope key in leader_lease. Distinct from leader.ts's 'global' / 'region:<dc>'
+// rows, which is the whole reason that table keys on an opaque scope string.
+export const SWEEP_LEASE_SCOPE = 'cas-sweep';
+const SWEEP_LEASE_MS = 10 * 60 * 1000;
+const SWEEP_LEASE_RENEW_MS = 2 * 60 * 1000; // 5× headroom against the TTL
+
+/**
+ * Claim or renew the sweep lease. True iff we hold it afterwards.
+ *
+ * One atomic statement, the same shape leader.ts uses: the row is taken only
+ * when it is ours already (a renew) or the previous holder's lease has lapsed.
+ * `holder` is minted per RUN rather than per process, so two sweeps started in
+ * one CP contend with each other exactly as two CPs would.
+ */
+export async function claimSweepLease(holder: string): Promise<boolean> {
+  const ttl = `${Math.round(SWEEP_LEASE_MS / 1000)} seconds`;
+  try {
+    const rows = await sql<{ holder: string }[]>`
+      INSERT INTO leader_lease (scope, holder, acquired_at, renewed_at, expires_at)
+      VALUES (${SWEEP_LEASE_SCOPE}, ${holder}, now(), now(), now() + ${ttl}::interval)
+      ON CONFLICT (scope) DO UPDATE
+        SET holder      = ${holder},
+            acquired_at = CASE WHEN leader_lease.holder = ${holder}
+                               THEN leader_lease.acquired_at ELSE now() END,
+            renewed_at  = now(),
+            expires_at  = now() + ${ttl}::interval
+        WHERE leader_lease.holder = ${holder}
+           OR leader_lease.expires_at < now()
+      RETURNING holder
+    `;
+    return rows.length > 0 && rows[0]!.holder === holder;
+  } catch (e: any) {
+    // Fail CLOSED. Not knowing whether anyone else is sweeping is not a licence
+    // to sweep: the sweep moves objects, and it runs again tomorrow anyway.
+    console.warn(`[cas-gc-s3] lease claim failed (not sweeping this run): ${e?.message ?? e}`);
+    return false;
   }
 }
 
