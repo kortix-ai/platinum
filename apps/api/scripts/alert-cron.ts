@@ -129,7 +129,8 @@ export interface Metrics {
   ourDbConns: number;
   // Added after the 2026-07-21 archive storm (invisible for 90 min):
   hostErrorSpike: number;   // max error host_events on ANY single host in 5 min
-  cordonedOrDiskCrit: number; // hosts auto-cordoned or actually >92% disk-used
+  cordonedOrDiskCrit: number; // hosts CORDONED (disk is now its own metric below)
+  diskCritical: number;       // hosts actually >92% disk-used
   // Added 2026-07-25: the SLOW-BLEED shape the spike check structurally cannot
   // see. 684 identical "transfer: Permission denied (publickey)" failures ran
   // for two days at ~14/hour spread over both hosts — never 8-in-5-min on one
@@ -203,17 +204,29 @@ export function dbUnreachableAlert(detail: string): Alert {
   };
 }
 
+// cordonedDetail is context, not a metric: it is the human-readable 'ip (reason)'
+// list that makes the cordon page actionable at a glance. Metrics stays strictly
+// numeric so every value in it is threshold-comparable.
+type CheckKey = keyof Metrics | 'cordonedDetail';
+
 export interface GatherResult {
   metrics: Metrics;
-  failed: (keyof Metrics)[];
+  failed: CheckKey[];
   total: number;
+  cordonedDetail: string;
+  /** The check keys, in the exact order their queries were issued. The unit
+   *  suite scripts a fake `sql` whose Nth call is the Nth check, so it needs
+   *  this to bind scripted rows to metrics BY NAME. Without it, inserting a
+   *  check silently re-points every later value at the wrong metric and the
+   *  suite keeps passing while asserting nonsense. */
+  keys: CheckKey[];
 }
 
 export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResult> {
   // Each check runs independently (allSettled): a single failing query degrades
   // just THAT metric to 0 (logged) instead of silencing every alert for the run
   // — a broken query must never hide an unrelated host_silent critical.
-  const checks: [keyof Metrics, Promise<{ n: number }[]>][] = [
+  const checks: [CheckKey, Promise<{ n: number | string }[]>][] = [
     // Only 'provisioning': created_at is the state-entry time for a fresh spawn.
     // 'starting' (resume/resize/unarchive) carries the row's OLD created_at, so
     // keying on it would false-critical every routine resume — excluded.
@@ -311,13 +324,29 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     // limb is untouched; and a reset-cordoned host that has NOT been drained
     // (no healthy peer to evacuate to) still fires, because that one really is
     // unresolved.
+    // SPLIT, deliberately. This was one metric covering two unrelated
+    // conditions, and it alerted "auto-cordoned or >92% disk-used", so a
+    // deliberate maintenance cordon read as a disk emergency. 2026-08-06: a host
+    // cordoned by hand for a decayed /dev paged as a possible disk-full while
+    // every host sat at ~40% and 4 TB free. An alert you have to go and
+    // disambiguate is an alert that gets ignored.
     ['cordonedOrDiskCrit', sql`SELECT count(*)::int AS n FROM hosts
         WHERE state = 'ready'
-          AND ((((metadata->>'cordoned') = 'true')
-                AND NOT ((metadata->>'cordonReason') = 'host_reset'
-                         AND (metadata->>'autoDrainedAt') IS NOT NULL))
-               OR COALESCE((1 - (metadata->'diskUsage'->>'fsAvailBytes')::float
-                              / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) > 92)`],
+          AND ((metadata->>'cordoned') = 'true')
+          AND NOT ((metadata->>'cordonReason') = 'host_reset'
+                   AND (metadata->>'autoDrainedAt') IS NOT NULL)`],
+    ['diskCritical', sql`SELECT count(*)::int AS n FROM hosts
+        WHERE state = 'ready'
+          AND COALESCE((1 - (metadata->'diskUsage'->>'fsAvailBytes')::float
+                          / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) > 92`],
+    // WHICH hosts, and WHY — so the page carries its own diagnosis instead of
+    // sending someone to psql at 3am to find out what it meant.
+    ['cordonedDetail', sql`SELECT COALESCE(string_agg(public_ip || ' (' || COALESCE(metadata->>'cordonReason','?') || ')', ', '), '')::text AS n
+        FROM hosts
+       WHERE state = 'ready'
+         AND ((metadata->>'cordoned') = 'true')
+         AND NOT ((metadata->>'cordonReason') = 'host_reset'
+                  AND (metadata->>'autoDrainedAt') IS NOT NULL)`],
     // User-facing refusals. Deliberately keyed on the ACTION PREFIX, not an
     // enumerated list: every `*.no_capacity` / `*.denied` / `*.rejected` audit
     // action counts, so a refusal added later is covered on the day it ships
@@ -366,8 +395,9 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0 };
-  const failed: (keyof Metrics)[] = [];
+  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0 };
+  const failed: CheckKey[] = [];
+  let detail = '';
   const settled = await Promise.allSettled(checks.map(([, q]) => q));
   settled.forEach((r, i) => {
     const key = checks[i][0];
@@ -376,14 +406,19 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
       // rejected gather(), rejected main(), exited 1 and fired NO alert at all.
       // Count it as a failed check instead of killing the run.
       const n = (r.value as any)?.[0]?.n;
-      if (typeof n === 'number') m[key] = n;
+      // cordonedDetail is the one STRING check: it carries 'ip (reason), …' into
+      // the page body so the alert explains itself. It is kept OUT of Metrics —
+      // that type is strictly numeric and the suite guards it, which is correct:
+      // every other value must stay comparable against a threshold.
+      if (key === 'cordonedDetail') detail = typeof n === 'string' ? n : '';
+      else if (typeof n === 'number') m[key as keyof Metrics] = n;
       else { failed.push(key); console.error(`[alert-cron] check ${key} returned a malformed row`); }
     } else {
       failed.push(key);
       console.error(`[alert-cron] check ${key} failed:`, (r.reason as any)?.message ?? r.reason);
     }
   });
-  return { metrics: m, failed, total: checks.length };
+  return { metrics: m, failed, total: checks.length, cordonedDetail: detail, keys: checks.map((c) => c[0]) };
 }
 
 // The fleet-capacity breach streak, persisted in app_config so it survives the
@@ -411,7 +446,7 @@ export async function bumpFleetStreak(sql: postgres.Sql, breached: boolean, cfg:
 // Pure: metrics + config → the alerts that should fire. fleetStreak = how many
 // consecutive ticks the fleet-capacity breach has persisted (see bumpFleetStreak);
 // defaults to "long enough" so callers without state keep threshold semantics.
-export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.MAX_SAFE_INTEGER): Alert[] {
+export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.MAX_SAFE_INTEGER, cordonedDetail: string = ''): Alert[] {
   const alerts: Alert[] = [];
   if (m.stuckProvisioning > 0)
     alerts.push({ key: 'stuck_provisioning', severity: 'critical', count: m.stuckProvisioning,
@@ -462,7 +497,11 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
       message: `one error class repeated ${m.recurringFailure}× in the last hour fleet-wide — a slow bleed the 5m spike check cannot see; run: SELECT left(message,60), count(*) FROM host_events WHERE severity='error' AND ts > now() - interval '1 hour' GROUP BY 1 ORDER BY 2 DESC LIMIT 5` });
   if (m.cordonedOrDiskCrit > 0)
     alerts.push({ key: 'host_cordoned', severity: 'critical', count: m.cordonedOrDiskCrit,
-      message: `${m.cordonedOrDiskCrit} host(s) auto-cordoned or >92% disk-used — cannot safely take new work` });
+      message: `${m.cordonedOrDiskCrit} host(s) cordoned — not taking new work: ${cordonedDetail || 'reason unavailable'}`
+        + ` (a cordon self-heals for slow_boot/disk_pressure/edge_down; host_reset and probation need an operator)` });
+  if (m.diskCritical > 0)
+    alerts.push({ key: 'host_disk_critical', severity: 'critical', count: m.diskCritical,
+      message: `${m.diskCritical} host(s) above 92% disk — placement refused and builds will ENOSPC` });
   // INVERTED metric (smaller = worse). A failed query leaves it at the Infinity
   // default rather than 0, so a broken check can never fire a false critical.
   if (cfg.fleetCheckEnabled && m.fleetSlots < cfg.fleetSlotsCrit && fleetStreak >= cfg.fleetBreachTicks)
@@ -541,7 +580,7 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
   if (!(await probe())) {
     alerts = [dbUnreachableAlert('select 1 failed on 3 attempts over ~4s')];
   } else {
-    const { metrics, failed, total } = await gather(sql, cfg);
+    const { metrics, failed, total, cordonedDetail } = await gather(sql, cfg);
     console.log(`[alert-cron] metrics=${JSON.stringify(metrics)} failed=${failed.length}/${total}`);
     if (failed.length > 0 && !(await probe())) {
       // The DB died / failed over MID-RUN: max:1 serializes the 7 checks on one
@@ -550,7 +589,7 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
       alerts = [dbUnreachableAlert(`${failed.length}/${total} checks rejected and the DB is no longer answering`)];
     } else {
       const streak = await bumpFleetStreak(sql, metrics.fleetSlots < cfg.fleetSlotsWarn, cfg);
-      alerts = evaluate(metrics, cfg, streak);
+      alerts = evaluate(metrics, cfg, streak, cordonedDetail);
     }
   }
   if (alerts.length === 0) return alerts;

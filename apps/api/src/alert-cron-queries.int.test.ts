@@ -16,7 +16,7 @@
 import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
-import { gather, readConfig } from '../scripts/alert-cron';
+import { gather, readConfig, evaluate } from '../scripts/alert-cron';
 
 let pg: ReturnType<typeof postgres> | null = null;
 
@@ -176,9 +176,75 @@ dbTest('a TRANSIENT cordon still alerts — slow_boot and disk_pressure self-hea
   }
 });
 
-dbTest('the >92% disk limb is untouched by the suppression', async () => {
-  // A host at 94% used with a terminal cordon must STILL alert — the disk is a
-  // separate, live hazard.
+dbTest('the cordon page NAMES the host and the reason', async () => {
+  // The old page said "1 host(s) auto-cordoned or >92% disk-used" and stopped
+  // there — no host, no reason, so answering "is this urgent?" meant opening
+  // psql. The page must carry its own diagnosis.
+  const id = `host_detail_${Date.now()}`;
+  await pg!`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb,
+                               cpu_allocated, ram_allocated_mb, disk_allocated_gb, last_heartbeat, metadata)
+            VALUES (${id}, 'eu-west', 'nl-ams-2', '10.0.0.96', 'ready', 240, 386303, 3000, 0, 0, 0, now(),
+                    jsonb_build_object('cordoned','true','cordonReason','edge_down',
+                                       'autoDrainedAt', now()::text))`;
+  try {
+    const g = await gather(pg!, readConfig({}));
+    expect(g.cordonedDetail, 'the detail must name the host').toContain('10.0.0.96');
+    expect(g.cordonedDetail, 'the detail must give the reason').toContain('edge_down');
+
+    const msg = evaluate(g.metrics, readConfig({}), Number.MAX_SAFE_INTEGER, g.cordonedDetail)
+      .find((a) => a.key === 'host_cordoned')!.message;
+    expect(msg).toContain('10.0.0.96');
+    expect(msg).toContain('edge_down');
+    expect(msg, 'must not fall back when a reason exists').not.toContain('reason unavailable');
+    // The disk limb must stay out of the cordon wording entirely.
+    expect(msg).not.toContain('92%');
+  } finally {
+    await pg!`DELETE FROM hosts WHERE id = ${id}`;
+  }
+});
+
+dbTest('a full-but-UNCORDONED host pages on disk ONLY — never as a cordon', async () => {
+  // The mutation-killer for the split. The sibling test below uses a host_reset
+  // host, which the terminal-reason filter excludes no matter what the query
+  // says — so it cannot, on its own, detect a re-conflation. This host is at
+  // 94% and NOT cordoned at all: fold the disk clause back into the cordon
+  // query and cordonedOrDiskCrit goes to 1 and this fails immediately.
+  const id = `host_diskonly_${Date.now()}`;
+  const total = 7_000_000_000_000;
+  await pg!`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb,
+                               cpu_allocated, ram_allocated_mb, disk_allocated_gb, last_heartbeat, metadata)
+            VALUES (${id}, 'eu-west', 'nl-ams-2', '10.0.0.95', 'ready', 240, 386303, 3000, 0, 0, 0, now(),
+                    jsonb_build_object('diskUsage', jsonb_build_object(
+                                         'fsTotalBytes', ${total}::bigint,
+                                         'fsAvailBytes', ${Math.round(total * 0.06)}::bigint)))`;
+  try {
+    const g = await gather(pg!, readConfig({}));
+    expect(g.metrics.diskCritical, '94% full must page on disk').toBeGreaterThan(0);
+    expect(g.metrics.cordonedOrDiskCrit, 'a host nobody cordoned is NOT a cordon').toBe(0);
+
+    const alerts = evaluate(g.metrics, readConfig({}), Number.MAX_SAFE_INTEGER, g.cordonedDetail);
+    const disk = alerts.find((a) => a.key === 'host_disk_critical');
+    expect(disk, 'the disk page must fire').toBeDefined();
+    // The message must name the actual hazard, not "cordoned or >92%".
+    expect(disk!.message).toContain('92% disk');
+    expect(disk!.message.toLowerCase()).not.toContain('cordon');
+    expect(alerts.map((a) => a.key)).not.toContain('host_cordoned');
+  } finally {
+    await pg!`DELETE FROM hosts WHERE id = ${id}`;
+  }
+});
+
+dbTest('the >92% disk limb alerts SEPARATELY from the cordon limb', async () => {
+  // Until 2026-08-07 one metric drove one page reading "auto-cordoned OR >92%
+  // disk-used" — an operator woken at 06:00 could not tell which had happened,
+  // and a deliberate cordon read as a disk emergency. They are now two metrics
+  // and two messages.
+  //
+  // This host is the case that proves they are independent: 94% used AND a
+  // host_reset cordon, which is a TERMINAL reason the cordon page deliberately
+  // suppresses (it needs an operator, so it would otherwise page forever).
+  // The disk hazard must still fire on its own, and the suppressed cordon must
+  // stay silent — neither limb may borrow the other's trigger.
   const id = `host_diskcrit_${Date.now()}`;
   const total = 7_000_000_000_000;
   await pg!`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb,
@@ -191,7 +257,13 @@ dbTest('the >92% disk limb is untouched by the suppression', async () => {
                                          'fsAvailBytes', ${Math.round(total * 0.06)}::bigint)))`;
   try {
     const g = await gather(pg!, readConfig({}));
-    expect(g.metrics.cordonedOrDiskCrit).toBeGreaterThan(0);
+    expect(g.metrics.diskCritical, 'a 94%-full host must page on disk').toBeGreaterThan(0);
+    expect(g.metrics.cordonedOrDiskCrit, 'a suppressed host_reset cordon must NOT page').toBe(0);
+
+    // And the two produce distinct, self-explanatory messages.
+    const keys = evaluate(g.metrics, readConfig({}), Number.MAX_SAFE_INTEGER, g.cordonedDetail).map((x) => x.key);
+    expect(keys).toContain('host_disk_critical');
+    expect(keys).not.toContain('host_cordoned');
   } finally {
     await pg!`DELETE FROM hosts WHERE id = ${id}`;
   }

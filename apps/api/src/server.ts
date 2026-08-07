@@ -125,8 +125,29 @@ app.use('*', async (c: any, next: any) => {
       // amplification against the disk that also holds the CP. Truncate it —
       // no real route is anywhere near this long, and a truncated path still
       // identifies the endpoint.
-      const path = raw.length > 120 ? raw.slice(0, 120) + '…' : raw;
-      console.log(`[req] ${c.req.method} ${path} ${c.res?.status ?? 0} ${ms}ms ${who}`);
+      // CONTROL CHARACTERS, then length. Neither alone is enough.
+      //
+      // Hono returns c.req.path PERCENT-DECODED, so %0a arrives as a real
+      // newline, and journald splits stdout on newlines. This middleware runs
+      // BEFORE auth, so an unauthenticated request could write a SECOND, clean,
+      // entirely forged record into the CP access log. Proven on prod 2026-08-06:
+      //
+      //   curl '.../v1/ZZPROBE%0a%5breq%5d%20POST%20/v1/sandboxes%20201%2042ms%20org:<victim>'
+      //   -> 401, and the journal gains a standalone line crediting ANOTHER ORG
+      //      with a sandbox creation, indistinguishable from a real entry.
+      //
+      // %1b survived too, so a terminal reading the journal could be driven with
+      // ANSI. This is the log an operator greps during an incident; a forgeable
+      // one is worse than none.
+      //
+      // Scrub runs FIRST so a flood of control bytes cannot smuggle length past
+      // the cap. U+FFFD rather than deletion, so tampering stays VISIBLE.
+      // The method is attacker-controlled too - an arbitrary token off the wire.
+      const scrub = (v: string) => v.replace(/[\u0000-\u001f\u007f]/g, '\uFFFD');
+      const clean = scrub(raw);
+      const path = clean.length > 120 ? clean.slice(0, 120) + '…' : clean;
+      const method = scrub(String(c.req.method)).slice(0, 12);
+      console.log(`[req] ${method} ${path} ${c.res?.status ?? 0} ${ms}ms ${who}`);
     }
   }
 });

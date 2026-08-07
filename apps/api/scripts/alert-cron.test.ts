@@ -176,6 +176,14 @@ describe('formatPayload', () => {
 // next scripted outcome: 'ok' → [{n:0}], 'fail' → reject, 'empty' → [], or an
 // explicit row array.
 type Outcome = 'ok' | 'fail' | 'empty' | { rows: any[] };
+
+// The order gather() issues its checks in. Pinned by 'CHECK_KEYS matches
+// gather()' below, so this cannot rot without a test going red.
+const CHECK_KEYS = [
+  'stuckProvisioning', 'silentHosts', 'queueBacklog', 'failedCommands', 'fullHosts',
+  'fleetSlots', 'hostErrorSpike', 'recurringFailure', 'cordonedOrDiskCrit', 'diskCritical',
+  'cordonedDetail', 'failedBuilds', 'userFacingDenials', 'hostVmLoss', 'ourDbConns',
+] as const;
 function makeSql(script: Outcome[], fallback: Outcome = 'ok') {
   const calls: string[] = [];
   const fn: any = (strings: TemplateStringsArray, ..._v: any[]) => {
@@ -189,6 +197,41 @@ function makeSql(script: Outcome[], fallback: Outcome = 'ok') {
   fn.calls = calls;
   return fn;
 }
+
+// Scripting `sql` by POSITION was a live trap: gather()'s Nth call is its Nth
+// check, so inserting a check (as the 2026-08-07 cordon/disk split did) shifted
+// every later value onto the wrong metric. That fails loudly only if a total is
+// also asserted — otherwise the suite happily keeps passing while checking the
+// wrong things.
+//
+// This binds outcomes to check NAMES instead. `probes` serves the 'select 1'
+// calls (which are not checks and are order-sensitive by nature); everything
+// else is matched against the key of the check being issued, so checks may be
+// added or reordered freely.
+function makeKeyedSql(opts: { probes?: Outcome[]; checks?: Record<string, Outcome>; fallback?: Outcome }) {
+  const { probes = [], checks = {}, fallback = 'ok' } = opts;
+  const calls: string[] = [];
+  let probeN = 0, checkN = 0;
+  const serve = (o: Outcome) => {
+    if (o === 'fail') return Promise.reject(new Error('ECONNREFUSED'));
+    if (o === 'empty') return Promise.resolve([]);
+    if (o === 'ok') return Promise.resolve([{ n: 0 }]);
+    return Promise.resolve(o.rows);
+  };
+  const fn: any = (strings: TemplateStringsArray, ..._v: any[]) => {
+    const q = strings.join('?').replace(/\s+/g, ' ').trim();
+    calls.push(q);
+    if (q === 'select 1') return serve(probes[probeN++] ?? 'ok');
+    const key = CHECK_KEYS[checkN++];
+    // An unknown key means CHECK_KEYS drifted from gather() — fail loudly rather
+    // than silently serving the fallback for a check nobody scripted.
+    if (key === undefined) return Promise.reject(new Error(`unscripted check #${checkN}`));
+    return serve(checks[key] ?? fallback);
+  };
+  fn.calls = calls;
+  return fn;
+}
+
 const noSleep = async () => {};
 
 describe('probeDb / probeDbWithRetry', () => {
@@ -220,12 +263,21 @@ describe('probeDb / probeDbWithRetry', () => {
 });
 
 describe('gather', () => {
+  test('CHECK_KEYS matches gather() exactly — the keyed mock depends on it', async () => {
+    const g = await gather(makeSql([], 'ok'), cfg);
+    expect(g.keys).toEqual([...CHECK_KEYS]);
+  });
+
   test('reports which checks failed without killing the run', async () => {
-    // Order mirrors the checks array in gather(); userFacingDenials is last and
-    // failedBuilds sits immediately before it.
-    const sql = makeSql(['fail', 'ok', 'ok', 'ok', 'ok', { rows: [{ n: 2 }] }, 'ok', 'ok', { rows: [{ n: 4 }] }, { rows: [{ n: 3 }] }, { rows: [{ n: 7 }] }]);
+    const sql = makeKeyedSql({ checks: {
+      stuckProvisioning: 'fail',
+      fleetSlots: { rows: [{ n: 2 }] },
+      cordonedOrDiskCrit: { rows: [{ n: 4 }] },
+      failedBuilds: { rows: [{ n: 3 }] },
+      userFacingDenials: { rows: [{ n: 7 }] },
+    } });
     const g = await gather(sql, cfg);
-    expect(g.total).toBe(13);   // +dbConnPctUsed (appended LAST — the sql mock is positional)
+    expect(g.total).toBe(CHECK_KEYS.length);
     expect(g.failed).toEqual(['stuckProvisioning']);
     expect(g.metrics.stuckProvisioning).toBe(0);
     expect(g.metrics.cordonedOrDiskCrit).toBe(4);
@@ -266,10 +318,10 @@ describe('run', () => {
   });
 
   test('all-clear stays silent', async () => {
-    // call 0 is the probe; call 6 is fleetSlots, whose HEALTHY value is a big
-    // number (inverted metric) — the 'ok' fallback of n:0 would mean a fleet
-    // with zero placement capacity, which rightly fires.
-    const sql = makeSql(['ok', 'ok', 'ok', 'ok', 'ok', 'ok', { rows: [{ n: 39 }] }], 'ok');
+    // fleetSlots is INVERTED — its healthy value is a big number, so the 'ok'
+    // fallback of n:0 would mean a fleet with zero placement capacity and would
+    // rightly fire. Named, so it stays correct wherever the check sits.
+    const sql = makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] } } });
     const { posts, deps: d } = deps();
     expect(await run(sql, webhookCfg, d)).toHaveLength(0);
     expect(posts).toHaveLength(0);
@@ -287,9 +339,11 @@ describe('run', () => {
   });
 
   test('a partial check failure with a live DB still reports the real breaches', async () => {
-    // probe ok, first check fails, silentHosts returns 2, fleetSlots healthy,
-    // rest ok, re-probe ok.
-    const sql = makeSql(['ok', 'fail', { rows: [{ n: 2 }] }, 'ok', 'ok', 'ok', { rows: [{ n: 39 }] }], 'ok');
+    const sql = makeKeyedSql({ checks: {
+      stuckProvisioning: 'fail',
+      silentHosts: { rows: [{ n: 2 }] },
+      fleetSlots: { rows: [{ n: 39 }] },
+    } });
     const { posts, deps: d } = deps();
     const alerts = await run(sql, webhookCfg, d);
     expect(alerts.map(a => a.key)).toEqual(['host_silent']);
