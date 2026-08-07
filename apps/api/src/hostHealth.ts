@@ -159,7 +159,7 @@ async function reconcileEdgeHealth(
   if (ok && cordonedForEdge) {
     await db.execute(sql`
       UPDATE ${hosts}
-         SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'cordoned' - 'cordonReason' - 'cordonedAt')
+         SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'cordoned' - 'cordonReason' - 'cordonedAt' - 'cordonAlertedAt')
        WHERE id = ${h.id} AND COALESCE(metadata->>'cordonReason', '') = 'edge_down'
     `).catch((e: any) => console.warn(`[host-health] edge uncordon ${h.id}: ${e?.message ?? e}`));
   }

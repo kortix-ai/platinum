@@ -1581,7 +1581,7 @@ async function cycle(): Promise<void> {
            AND ${regionScope(sql`h.region`)}
       )
       UPDATE hosts h
-         SET metadata = (COALESCE(h.metadata, '{}'::jsonb) - 'cordoned' - 'cordonReason' - 'cordonedAt' - 'autoDrainedAt')
+         SET metadata = (COALESCE(h.metadata, '{}'::jsonb) - 'cordoned' - 'cordonReason' - 'cordonedAt' - 'autoDrainedAt' - 'cordonAlertedAt')
         FROM health
        WHERE h.id = health.id
          AND health.stuck_boots = 0

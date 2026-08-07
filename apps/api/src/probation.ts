@@ -110,7 +110,7 @@ async function passHost(hostId: string, probeId: string, ageMs: number): Promise
   const cleared = await db.execute(sql`
     UPDATE ${hosts}
        SET metadata = (COALESCE(metadata, '{}'::jsonb)
-                       - 'cordoned' - 'cordonReason' - 'cordonedAt'
+                       - 'cordoned' - 'cordonReason' - 'cordonedAt' - 'cordonAlertedAt'
                        - 'probationAttemptAt' - 'probationFailures')
      WHERE id = ${hostId}
        AND COALESCE(metadata->>'cordonReason', '') = 'probation'

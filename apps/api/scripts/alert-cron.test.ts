@@ -1,6 +1,7 @@
 import { test, expect, describe } from 'bun:test';
 import {
   readConfig, evaluate, formatPayload, gather, probeDb, probeDbWithRetry, dbUnreachableAlert, run,
+  markCordonsAnnounced,
   type Metrics, type Config,
 } from './alert-cron';
 
@@ -291,6 +292,43 @@ describe('gather', () => {
     const g = await gather(sql, cfg);
     expect(g.failed).toEqual(['stuckProvisioning']);
     expect(g.metrics.stuckProvisioning).toBe(0);
+  });
+});
+
+describe('cordon announce-once', () => {
+  // A cordon is latched: it persists until something clears it, and for
+  // host_reset/probation that something is a person. 51.159.221.6 re-paged
+  // every ~2 minutes for over a day. These pin the two halves of the rule:
+  // stamp after a delivered cordon page, and NEVER stamp otherwise.
+  const cordonAlert = { key: 'host_cordoned', severity: 'critical', count: 1, message: 'x' } as any;
+  const stamped = (sql: any) => sql.calls.filter((q: string) => q.includes('cordonAlertedAt') && q.startsWith('UPDATE'));
+
+  test('a DELIVERED cordon page stamps the marker exactly once', async () => {
+    const sql = makeKeyedSql({ checks: { cordonedOrDiskCrit: { rows: [{ n: 1 }] }, fleetSlots: { rows: [{ n: 39 }] } } });
+    const posts: any[] = [];
+    await run(sql, { ...cfg, webhookUrl: 'https://hook' },
+      { post: async (u: string, p: any) => { posts.push({ u, p }); }, now: () => new Date('2026-08-07T00:00:00Z'),
+        host: () => 'cp-1', sleep: noSleep });
+    expect(posts).toHaveLength(1);
+    expect(stamped(sql)).toHaveLength(1);
+  });
+
+  test('an UNDELIVERED cordon page stamps NOTHING — silence is never bought by a failure', async () => {
+    const sql = makeKeyedSql({ checks: { cordonedOrDiskCrit: { rows: [{ n: 1 }] }, fleetSlots: { rows: [{ n: 39 }] } } });
+    await expect(run(sql, { ...cfg, webhookUrl: 'https://hook' },
+      { post: async () => { throw new Error('webhook POST 404'); }, now: () => new Date('2026-08-07T00:00:00Z'),
+        host: () => 'cp-1', sleep: noSleep })).rejects.toThrow();
+    expect(stamped(sql)).toHaveLength(0);
+  });
+
+  test('a run with NO cordon alert never stamps', async () => {
+    const sql = makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] }, silentHosts: { rows: [{ n: 2 }] } } });
+    const posts: any[] = [];
+    await run(sql, { ...cfg, webhookUrl: 'https://hook' },
+      { post: async (u: string, p: any) => { posts.push({ u, p }); }, now: () => new Date('2026-08-07T00:00:00Z'),
+        host: () => 'cp-1', sleep: noSleep });
+    expect(posts).toHaveLength(1);                       // host_silent did fire
+    expect(stamped(sql)).toHaveLength(0);                // but nothing was cordoned
   });
 });
 

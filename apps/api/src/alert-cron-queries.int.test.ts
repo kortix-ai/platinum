@@ -13,10 +13,10 @@
 // naming it in `failed`, so the assertion that matters is simply: nothing is in
 // `failed`. That is only meaningful against a real database.
 
-import { expect, beforeAll, afterAll } from 'bun:test';
+import { test, expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
-import { gather, readConfig, evaluate } from '../scripts/alert-cron';
+import { gather, readConfig, evaluate, markCordonsAnnounced } from '../scripts/alert-cron';
 
 let pg: ReturnType<typeof postgres> | null = null;
 
@@ -120,12 +120,18 @@ dbTest('an isolated phantom reap is NOT a crash', async () => {
 
 // ── 2026-08-04: an alert that repeats after the system has already responded ──
 
-dbTest('a RESET-cordoned host that has already been drained stops alerting', async () => {
+dbTest('a RESET-cordoned host stops alerting once it has been announced', async () => {
   // node-2's CPU throws fatal cache errors. The reconciler cordoned it (sticky,
   // operator-clears-after-RMA) and drained it — and then this alert fired every
   // 2-minute tick, forever, with nothing left for anyone to do. An alert that
   // repeats after the response has happened trains people to ignore it, which
   // costs more than the signal it carries.
+  //
+  // The original fix keyed on the REASON (host_reset AND autoDrainedAt), which
+  // only covered the drained case. 2026-08-07 proved that too narrow: a
+  // host_reset cordon with NO autoDrainedAt — what the decayed-/dev guard
+  // writes — sailed straight past it and paged for a day and a half. The rule
+  // is now about ANNOUNCEMENT, not reason, so it holds for every cordon.
   const id = `host_terminal_${Date.now()}`;
   await pg!`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb,
                                cpu_allocated, ram_allocated_mb, disk_allocated_gb, last_heartbeat, metadata)
@@ -135,7 +141,11 @@ dbTest('a RESET-cordoned host that has already been drained stops alerting', asy
   try {
     const g = await gather(pg!, readConfig({}));
     expect(g.failed).toEqual([]);
-    expect(g.metrics.cordonedOrDiskCrit).toBe(0);
+    expect(g.metrics.cordonedOrDiskCrit, 'the first sighting is news').toBeGreaterThan(0);
+
+    await markCordonsAnnounced(pg!, new Date());
+    const g2 = await gather(pg!, readConfig({}));
+    expect(g2.metrics.cordonedOrDiskCrit, 'and then it stops, for ever').toBe(0);
   } finally {
     await pg!`DELETE FROM hosts WHERE id = ${id}`;
   }
@@ -173,6 +183,80 @@ dbTest('a TRANSIENT cordon still alerts — slow_boot and disk_pressure self-hea
     } finally {
       await pg!`DELETE FROM hosts WHERE id = ${id}`;
     }
+  }
+});
+
+// Every path that LIFTS a cordon must drop the announce marker with it, or the
+// host stays permanently silent the next time it is cordoned — a far worse
+// failure than a duplicate page. Source-guarded because each lives in a
+// different subsystem and the int suite cannot drive all three.
+test('every uncordon path clears cordonAlertedAt', async () => {
+  const files = ['src/reconciler.ts', 'src/hostHealth.ts', 'src/probation.ts'];
+  for (const f of files) {
+    const src = await Bun.file(f).text();
+    const lifts = src.split('\n').filter((l) => l.includes("- 'cordoned'"));
+    expect(lifts.length, `${f} must still lift cordons`).toBeGreaterThan(0);
+    for (const line of lifts) {
+      expect(line, `${f}: this uncordon drops 'cordoned' but keeps the announce marker`)
+        .toContain("- 'cordonAlertedAt'");
+    }
+  }
+});
+
+dbTest('a cordon pages ONCE, not every run until a person acts', async () => {
+  // 51.159.221.6 was cordoned 2026-08-06 13:46 for a decayed /dev and re-paged
+  // every ~2 minutes for over a day. The old suppression was
+  //   NOT (cordonReason = 'host_reset' AND autoDrainedAt IS NOT NULL)
+  // which only bites when autoDrainedAt is set — so a host_reset cordon
+  // WITHOUT it (exactly what the /dev guard writes) paged for ever.
+  const id = `host_once_${Date.now()}`;
+  await pg!`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb,
+                               cpu_allocated, ram_allocated_mb, disk_allocated_gb, last_heartbeat, metadata)
+            VALUES (${id}, 'eu-west', 'nl-ams-2', '10.0.0.97', 'ready', 240, 386303, 3000, 0, 0, 0, now(),
+                    jsonb_build_object('cordoned','true','cordonReason','host_reset'))`;
+  try {
+    // 1st run: it is news.
+    const g1 = await gather(pg!, readConfig({}));
+    expect(g1.metrics.cordonedOrDiskCrit, 'a fresh cordon must page').toBeGreaterThan(0);
+
+    // delivery succeeded → stamp
+    expect(await markCordonsAnnounced(pg!, new Date())).toBeGreaterThan(0);
+
+    // 2nd and 3rd runs: same latched state, no new information.
+    for (const label of ['2nd', '3rd']) {
+      const g = await gather(pg!, readConfig({}));
+      expect(g.metrics.cordonedOrDiskCrit, `${label} run must stay silent`).toBe(0);
+      expect(evaluate(g.metrics, readConfig({}), Number.MAX_SAFE_INTEGER, g.cordonedDetail)
+        .map((a) => a.key)).not.toContain('host_cordoned');
+    }
+
+    // Lifting the cordon drops the marker, so a NEW cordon is news again.
+    await pg!`UPDATE hosts SET metadata = (COALESCE(metadata,'{}'::jsonb)
+                - 'cordoned' - 'cordonReason' - 'cordonedAt' - 'cordonAlertedAt') WHERE id = ${id}`;
+    await pg!`UPDATE hosts SET metadata = COALESCE(metadata,'{}'::jsonb)
+                || jsonb_build_object('cordoned','true','cordonReason','edge_down') WHERE id = ${id}`;
+    const g4 = await gather(pg!, readConfig({}));
+    expect(g4.metrics.cordonedOrDiskCrit, 'a re-cordon is a NEW episode').toBeGreaterThan(0);
+  } finally {
+    await pg!`DELETE FROM hosts WHERE id = ${id}`;
+  }
+});
+
+dbTest('an UNANNOUNCED cordon is never silenced by a failed delivery', async () => {
+  // markCordonsAnnounced runs only after the post succeeds. If it never runs,
+  // the next cycle must still page — silence must not be bought by a failure.
+  const id = `host_undeliv_${Date.now()}`;
+  await pg!`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb,
+                               cpu_allocated, ram_allocated_mb, disk_allocated_gb, last_heartbeat, metadata)
+            VALUES (${id}, 'eu-west', 'nl-ams-2', '10.0.0.98', 'ready', 240, 386303, 3000, 0, 0, 0, now(),
+                    jsonb_build_object('cordoned','true','cordonReason','probation'))`;
+  try {
+    for (const label of ['1st', '2nd']) {
+      const g = await gather(pg!, readConfig({}));
+      expect(g.metrics.cordonedOrDiskCrit, `${label} run, undelivered → must still page`).toBeGreaterThan(0);
+    }
+  } finally {
+    await pg!`DELETE FROM hosts WHERE id = ${id}`;
   }
 });
 
@@ -241,10 +325,9 @@ dbTest('the >92% disk limb alerts SEPARATELY from the cordon limb', async () => 
   // and two messages.
   //
   // This host is the case that proves they are independent: 94% used AND a
-  // host_reset cordon, which is a TERMINAL reason the cordon page deliberately
-  // suppresses (it needs an operator, so it would otherwise page forever).
-  // The disk hazard must still fire on its own, and the suppressed cordon must
-  // stay silent — neither limb may borrow the other's trigger.
+  // host_reset cordon that has ALREADY been announced (cordonAlertedAt set), so
+  // the cordon limb is legitimately silent. The disk hazard must still fire on
+  // its own — neither limb may borrow the other's trigger.
   const id = `host_diskcrit_${Date.now()}`;
   const total = 7_000_000_000_000;
   await pg!`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb,
@@ -252,13 +335,14 @@ dbTest('the >92% disk limb alerts SEPARATELY from the cordon limb', async () => 
             VALUES (${id}, 'eu-west', 'nl-ams-2', '10.0.0.94', 'ready', 240, 386303, 3000, 0, 0, 0, now(),
                     jsonb_build_object('cordoned','true','cordonReason','host_reset',
                                        'autoDrainedAt', now()::text,
+                                       'cordonAlertedAt', now()::text,
                                        'diskUsage', jsonb_build_object(
                                          'fsTotalBytes', ${total}::bigint,
                                          'fsAvailBytes', ${Math.round(total * 0.06)}::bigint)))`;
   try {
     const g = await gather(pg!, readConfig({}));
     expect(g.metrics.diskCritical, 'a 94%-full host must page on disk').toBeGreaterThan(0);
-    expect(g.metrics.cordonedOrDiskCrit, 'a suppressed host_reset cordon must NOT page').toBe(0);
+    expect(g.metrics.cordonedOrDiskCrit, 'an ALREADY-ANNOUNCED cordon must NOT page again').toBe(0);
 
     // And the two produce distinct, self-explanatory messages.
     const keys = evaluate(g.metrics, readConfig({}), Number.MAX_SAFE_INTEGER, g.cordonedDetail).map((x) => x.key);

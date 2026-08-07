@@ -330,11 +330,27 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     // cordoned by hand for a decayed /dev paged as a possible disk-full while
     // every host sat at ~40% and 4 TB free. An alert you have to go and
     // disambiguate is an alert that gets ignored.
+    //
+    // ANNOUNCE-ONCE. A cordon is a LATCHED state: it persists until something
+    // clears it, and for host_reset/probation that something is a person. The
+    // old filter tried to suppress exactly that case with
+    //   NOT (cordonReason = 'host_reset' AND autoDrainedAt IS NOT NULL)
+    // which only fires when autoDrainedAt is set — so a host_reset cordon
+    // WITHOUT it paged every single run, for ever. 51.159.221.6 was cordoned
+    // 2026-08-06 13:46 for a decayed /dev and re-paged every ~2 minutes for
+    // over a day. Repeating a page adds no information once it has been read;
+    // it only teaches people to ignore the channel.
+    //
+    // So: count a cordon only until it has been announced, then stamp
+    // cordonAlertedAt (below, after DELIVERY succeeds). Lifting the cordon
+    // drops the stamp with it — see the three uncordon sites — so a host that
+    // is cordoned again is genuinely new and pages again. The marker lives in
+    // the DB, not in this process: an in-process map is wiped by every CP
+    // restart and re-pages everything it had already announced.
     ['cordonedOrDiskCrit', sql`SELECT count(*)::int AS n FROM hosts
         WHERE state = 'ready'
           AND ((metadata->>'cordoned') = 'true')
-          AND NOT ((metadata->>'cordonReason') = 'host_reset'
-                   AND (metadata->>'autoDrainedAt') IS NOT NULL)`],
+          AND (metadata->>'cordonAlertedAt') IS NULL`],
     ['diskCritical', sql`SELECT count(*)::int AS n FROM hosts
         WHERE state = 'ready'
           AND COALESCE((1 - (metadata->'diskUsage'->>'fsAvailBytes')::float
@@ -345,8 +361,7 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
         FROM hosts
        WHERE state = 'ready'
          AND ((metadata->>'cordoned') = 'true')
-         AND NOT ((metadata->>'cordonReason') = 'host_reset'
-                  AND (metadata->>'autoDrainedAt') IS NOT NULL)`],
+         AND (metadata->>'cordonAlertedAt') IS NULL`],
     // User-facing refusals. Deliberately keyed on the ACTION PREFIX, not an
     // enumerated list: every `*.no_capacity` / `*.denied` / `*.rejected` audit
     // action counts, so a refusal added later is covered on the day it ships
@@ -567,6 +582,42 @@ export interface RunDeps {
   sleep?: (ms: number) => Promise<void>;
 }
 
+/** Stamp cordonAlertedAt on every ready+cordoned host that has not been
+ *  announced yet, so the cordon page fires ONCE per episode instead of every
+ *  ~2 minutes until a person acts.
+ *
+ *  Called only AFTER delivery succeeds: if Better Stack or the webhook rejects
+ *  the post, nothing is stamped and the next run tries again. Silence must
+ *  never be bought by a failed delivery.
+ *
+ *  Never throws — a marker that fails to write costs a duplicate page, which is
+ *  strictly better than an exception killing the run after the alert was sent.
+ */
+export async function markCordonsAnnounced(sql: postgres.Sql, at: Date): Promise<number> {
+  try {
+    const rows = await sql`
+      UPDATE hosts
+         SET metadata = COALESCE(metadata, '{}'::jsonb)
+                        || jsonb_build_object('cordonAlertedAt', ${at.toISOString()}::text)
+       WHERE state = 'ready'
+         AND (metadata->>'cordoned') = 'true'
+         AND (metadata->>'cordonAlertedAt') IS NULL
+       RETURNING id`;
+    return rows.length;
+  } catch (e) {
+    console.error('[alert-cron] could not stamp cordonAlertedAt (will re-page):', (e as Error)?.message ?? e);
+    return 0;
+  }
+}
+
+/** Stamp only when a cordon page actually went out. */
+async function announceCordons(sql: postgres.Sql, alerts: Alert[], deps: RunDeps): Promise<void> {
+  if (!alerts.some((a) => a.key === 'host_cordoned')) return;
+  const at = (deps.now ?? (() => new Date()))();
+  const n = await markCordonsAnnounced(sql, at);
+  if (n > 0) console.log(`[alert-cron] cordon announced for ${n} host(s) — will not re-page until the cordon lifts`);
+}
+
 export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promise<Alert[]> {
   let alerts: Alert[];
   const probe = () => (deps.sleep ? probeDbWithRetry(sql, 3, 2000, deps.sleep) : probeDbWithRetry(sql));
@@ -608,6 +659,7 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
     // alert 404'd and, before #254, was destroyed by the throw.)
     if (deps.raise && await deps.raise(alerts)) {
       console.log(`[alert-cron] raised ${alerts.length} alert(s) in Better Stack`);
+      await announceCordons(sql, alerts, deps);
     } else {
       console.warn('[alert-cron] no webhook AND no PT_SENTRY_DSN — alerts are journal-only');
     }
@@ -625,6 +677,7 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
   try {
     await deps.post(cfg.webhookUrl, payload);
     console.log(`[alert-cron] delivered ${alerts.length} alert(s) (${payload.severity})`);
+    await announceCordons(sql, alerts, deps);
   } catch (e) {
     // Loud, and distinguishable from "no alerts": an operator grepping for
     // UNDELIVERED sees both the failure and the payload above it. Rethrow so
