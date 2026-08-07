@@ -1,0 +1,221 @@
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/recovery"
+)
+
+// PRODUCTION, 2026-08-07 16:09:
+//
+//   sandbox.start  FAILED  resume sbx_…PN9VK: guest IP 10.42.1.15 is now held by
+//                          sandbox sbx_…39KN1 on this host — refusing to double-allocate
+//   sandbox.start  FAILED  (again)
+//   sandbox.restore_from_backup  DONE (38s)
+//
+// The refusal is CORRECT — a duplicate guest IP is the 2026-08-05 outage, where
+// DNS resolves but TCP dies and the user reads it as "no internet". The damage
+// is what follows: the CP falls back to restoring the FILESYSTEM from a backup,
+// so the box returns cold, ~40s instead of ~2s, and the guest RAM sitting in
+// stop-snap is thrown away. The user silently loses everything in memory since
+// their last backup — the entire point of a stateful stop.
+//
+// The cause is a gap between the two reservation paths. reserveIPsFromLiveCH
+// scans /proc, so it only ever sees RUNNING VMs. A stopped sandbox has no
+// process, so after any host-agent restart its address looks free and allocIP
+// hands it to the next new sandbox. At the time this fired, 13 stopped
+// sandboxes across all three prod hosts were sitting on addresses already held
+// by running ones.
+
+func writeStopMeta(t *testing.T, root, sandboxID, ip string) {
+	t.Helper()
+	dir := filepath.Join(root, "vms", sandboxID, "stop-snap")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(stopSnapMeta{IP: ip, Mac: "02:00:00:00:00:01", Tap: "tap0", Rootfs: "/x/rootfs.ext4"})
+	if err := os.WriteFile(filepath.Join(dir, "stop-meta.json"), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// withPool isolates the global IP pool + dataRoot for one test.
+func withPool(t *testing.T, root string) {
+	t.Helper()
+	oldRoot := dataRoot
+	dataRoot = root
+	ipMu.Lock()
+	old := usedIPs
+	usedIPs = map[int]bool{}
+	ipMu.Unlock()
+	t.Cleanup(func() {
+		dataRoot = oldRoot
+		ipMu.Lock()
+		usedIPs = old
+		ipMu.Unlock()
+	})
+}
+
+func isReserved(ip string) bool {
+	oct, ok := recovery.IPOct(ip)
+	if !ok {
+		return false
+	}
+	ipMu.Lock()
+	defer ipMu.Unlock()
+	return usedIPs[oct]
+}
+
+func TestAStoppedSandboxKeepsItsAddressAcrossAnAgentRestart(t *testing.T) {
+	root := t.TempDir()
+	withPool(t, root)
+	writeStopMeta(t, root, "sbx_stopped_one", "10.42.1.15")
+
+	// Before: the pool has been rebuilt from live hypervisors only, so the
+	// address of a stopped box looks free — this is the state a host roll leaves.
+	if isReserved("10.42.1.15") {
+		t.Fatal("precondition: the address should start unreserved")
+	}
+
+	reserveIPsFromStoppedSnaps()
+
+	if !isReserved("10.42.1.15") {
+		t.Fatal("a stopped sandbox's address must survive an agent restart, or its next start " +
+			"silently downgrades to a cold restore-from-backup and the guest RAM is lost")
+	}
+}
+
+func TestTheNewSandboxCannotBeGivenAStoppedBoxesAddress(t *testing.T) {
+	// The end-to-end property, stated the way the user experiences it.
+	root := t.TempDir()
+	withPool(t, root)
+	for i, id := range []string{"sbx_a", "sbx_b", "sbx_c"} {
+		writeStopMeta(t, root, id, []string{"10.42.1.15", "10.42.1.16", "10.42.1.17"}[i])
+	}
+	reserveIPsFromStoppedSnaps()
+
+	// Every subsequent allocation must avoid all three.
+	taken := map[string]bool{}
+	for i := 0; i < 20; i++ {
+		_, ip, _, err := allocIP()
+		if err != nil {
+			break
+		}
+		taken[ip] = true
+	}
+	for _, held := range []string{"10.42.1.15", "10.42.1.16", "10.42.1.17"} {
+		if taken[held] {
+			t.Fatalf("allocIP handed out %s, which a stopped sandbox is still holding", held)
+		}
+	}
+}
+
+func TestAnArchivedOrDeletedBoxStopsHoldingItsAddress(t *testing.T) {
+	// The jaildir IS the ownership record: archive and delete both rm -rf it, so
+	// a box that can never resume releases its address automatically. Without
+	// this the /24 would fill with boxes that no longer exist.
+	root := t.TempDir()
+	withPool(t, root)
+	writeStopMeta(t, root, "sbx_gone", "10.42.1.15")
+	reserveIPsFromStoppedSnaps()
+	if !isReserved("10.42.1.15") {
+		t.Fatal("held while the jaildir exists")
+	}
+
+	// A SECOND box that stays. Reserving must be keyed to the directory actually
+	// walked: with only one box present, a hardcoded path would pass this test.
+	writeStopMeta(t, root, "sbx_stays", "10.42.1.16")
+
+	withPool(t, root) // fresh pool = the next agent restart
+	if err := os.RemoveAll(filepath.Join(root, "vms", "sbx_gone")); err != nil {
+		t.Fatal(err)
+	}
+	reserveIPsFromStoppedSnaps()
+	if isReserved("10.42.1.15") {
+		t.Fatal("an archived/deleted box must NOT keep holding its address — the pool would leak")
+	}
+	if !isReserved("10.42.1.16") {
+		t.Fatal("the box that REMAINS must still hold its address")
+	}
+}
+
+func TestMalformedOrMissingMetaIsSkippedNotFatal(t *testing.T) {
+	root := t.TempDir()
+	withPool(t, root)
+	writeStopMeta(t, root, "sbx_good", "10.42.1.20")
+
+	bad := filepath.Join(root, "vms", "sbx_bad", "stop-snap")
+	_ = os.MkdirAll(bad, 0o755)
+	_ = os.WriteFile(filepath.Join(bad, "stop-meta.json"), []byte("{not json"), 0o644)
+
+	noIP := filepath.Join(root, "vms", "sbx_noip", "stop-snap")
+	_ = os.MkdirAll(noIP, 0o755)
+	_ = os.WriteFile(filepath.Join(noIP, "stop-meta.json"), []byte(`{"mac":"02:00:00:00:00:09"}`), 0o644)
+
+	// A running VM has no stop-meta at all; it must be ignored here (the live-CH
+	// scan owns it) without derailing the walk.
+	_ = os.MkdirAll(filepath.Join(root, "vms", "sbx_running"), 0o755)
+
+	reserveIPsFromStoppedSnaps() // must not panic
+
+	if !isReserved("10.42.1.20") {
+		t.Fatal("one unparseable neighbour must not stop the others being reserved")
+	}
+}
+
+func TestMissingVmsDirIsNotFatal(t *testing.T) {
+	withPool(t, filepath.Join(t.TempDir(), "does-not-exist"))
+	reserveIPsFromStoppedSnaps() // a fresh host: no vms dir yet
+}
+
+func TestRecoveryReservesStoppedBoxesToo(t *testing.T) {
+	// Ordering is load-bearing: both reservations must happen BEFORE anything
+	// can call allocIP, exactly as the live-CH comment already demands.
+	src, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(src)
+	rec := s[indexOfOrFail(t, s, "func recoverRunningVMs() {"):]
+	live := indexOfOrFail(t, rec, "reserveIPsFromLiveCH()")
+	stopped := indexOfOrFail(t, rec, "reserveIPsFromStoppedSnaps()")
+	entries := indexOfOrFail(t, rec, "os.ReadDir(filepath.Join(dataRoot, \"vms\"))")
+	if !(live < entries && stopped < entries) {
+		t.Fatal("both IP reservations must run before recovery walks the vms dir")
+	}
+	// `defer reserveIPsFromStoppedSnaps()` at the top of the function READS as
+	// early but RUNS last — after everything that can call allocIP. It would
+	// satisfy a naive ordering check while restoring the bug exactly.
+	if indexOf(rec[:stopped], "defer ") >= 0 && indexOf(rec[max0(stopped-16):stopped], "defer ") >= 0 {
+		t.Fatal("the reservation must not be deferred — a deferred call runs AFTER allocIP could")
+	}
+}
+
+func max0(n int) int {
+	if n < 0 {
+		return 0
+	}
+	return n
+}
+
+func indexOfOrFail(t *testing.T, hay, needle string) int {
+	t.Helper()
+	i := len(hay)
+	if j := indexOf(hay, needle); j >= 0 {
+		return j
+	}
+	t.Fatalf("not found: %q", needle)
+	return i
+}
+
+func indexOf(hay, needle string) int {
+	for i := 0; i+len(needle) <= len(hay); i++ {
+		if hay[i:i+len(needle)] == needle {
+			return i
+		}
+	}
+	return -1
+}

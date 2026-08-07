@@ -4394,11 +4394,94 @@ func reserveIPsFromLiveCH() {
 	log.Printf("[host-agent] reserved %d in-use guest IP(s) from live hypervisors before recovery", reserved)
 }
 
+// reserveIPsFromStoppedSnaps reserves the guest address of every STOPPED but
+// still-resumable sandbox on this host.
+//
+// reserveIPsFromLiveCH above covers running VMs by scanning /proc for live
+// hypervisors. A stopped sandbox has no process, so it is invisible to that
+// scan — and its IP was deliberately released at pause time so the pool is not
+// pinned by boxes that may never come back. The consequence, which bit
+// production on 2026-08-07 after a routine host roll:
+//
+//  1. host-agent restarts (deploy, roll, crash). usedIPs is rebuilt from
+//     live hypervisors only.
+//  2. a NEW sandbox is created and allocIP hands out 10.42.1.15 — an address a
+//     stopped sandbox is still holding in its stop-meta.json.
+//  3. the user starts that stopped sandbox. reclaimGuestIP finds the address
+//     taken and correctly REFUSES to double-allocate (a duplicate guest IP is
+//     the 2026-08-05 outage: DNS resolves, TCP dies, and it reads to the user
+//     as "no internet").
+//  4. the CP falls back to sandbox.restore_from_backup. The box comes back —
+//     but COLD, from a filesystem backup, ~40s instead of ~2s, and the guest
+//     RAM in stop-snap is discarded. The user silently loses the entire point
+//     of a stateful stop: every process, every open file, everything in memory
+//     since their last backup.
+//
+// Step 4 is the damage, and nothing in the chain reports it as data loss.
+//
+// So: an address belongs to a stopped sandbox until that sandbox is gone. The
+// jaildir IS the ownership record — archive and delete both remove it (see
+// sandbox.archive, which rm -rf's the dir after uploading), so a box that can
+// never resume stops holding its address automatically. No CP round-trip, no
+// new state to keep in sync, and it runs at exactly the same point in recovery
+// as the live-hypervisor scan.
+//
+// Capacity is not a concern: the pool is a /24 (~254) per host and the
+// resumable set is the running plus stopped population, measured at 47-94 per
+// host in production.
+func reserveIPsFromStoppedSnaps() {
+	entries, err := os.ReadDir(filepath.Join(dataRoot, "vms"))
+	if err != nil {
+		// No vms dir yet (fresh host) is normal; anything else is worth saying
+		// out loud, because proceeding means the pool looks emptier than it is.
+		if !os.IsNotExist(err) {
+			log.Printf("[host-agent] WARNING: cannot list %s (%v) — stopped sandboxes' IPs are NOT reserved; "+
+				"a new sandbox may take one and that box will lose its memory snapshot on resume",
+				filepath.Join(dataRoot, "vms"), err)
+		}
+		return
+	}
+	reserved, skipped := 0, 0
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(dataRoot, "vms", e.Name(), "stop-snap", "stop-meta.json"))
+		if err != nil {
+			continue // running, or never stopped — the live-CH scan owns those
+		}
+		var m stopSnapMeta
+		if err := json.Unmarshal(b, &m); err != nil || m.IP == "" {
+			skipped++
+			continue
+		}
+		// Same conversion the live-hypervisor scan uses, so both paths index the
+		// pool identically.
+		idx, ok := recovery.IPOct(m.IP)
+		if !ok {
+			skipped++
+			continue
+		}
+		ipMu.Lock()
+		if !usedIPs[idx] {
+			usedIPs[idx] = true
+			reserved++
+		}
+		ipMu.Unlock()
+	}
+	log.Printf("[host-agent] reserved %d guest IP(s) held by stopped-but-resumable sandboxes (%d unparseable)", reserved, skipped)
+}
+
 func recoverRunningVMs() {
 	// FIRST: reserve every address a live hypervisor already holds. Must precede
 	// any path that can call allocIP(), or a restart can hand a running VM's IP
 	// to a new sandbox (see the function comment).
 	reserveIPsFromLiveCH()
+	// THEN: the same for stopped-but-resumable sandboxes, which have no process
+	// for the scan above to find. Without this a routine host roll silently
+	// downgrades a stateful resume to a cold restore-from-backup and the user
+	// loses their guest RAM (2026-08-07).
+	reserveIPsFromStoppedSnaps()
 
 	entries, err := os.ReadDir(filepath.Join(dataRoot, "vms"))
 	if err != nil {

@@ -42,6 +42,7 @@ package main
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"strconv"
@@ -339,6 +340,52 @@ func readIOBytes(pid int) (uint64, bool) {
 
 // sampleBuildTreeResources sums CPU jiffies + IO bytes over every live pid in
 // every process group registered for templateID.
+// The log streamer MUST NOT be freezable by anything it calls.
+//
+// 2026-08-07, twice: a build was picked at 15:03:23, its podman build logged at
+// 15:03:24, and then that build went completely silent while the SAME agent
+// happily serviced backups and warm_chunks throughout. Both
+// build_last_output_at and build_last_heartbeat_at froze at 15:03:40 — the
+// heartbeat, whose entire job (Phase-5 redesign) is to keep firing while a
+// build is quiet, stopped too. Twenty minutes later the CP's stall-detector
+// terminalized it and raised a production Error, and the cancel found
+// `killed=0 pgroup(s)` — the build process had already exited long before.
+// The tenant waited twenty minutes to be told about a failure that happened in
+// about fifteen seconds.
+//
+// Everything downstream of the sink is already bounded (postJSONTimeout is 5s).
+// What is NOT bounded is reading /proc: sampleBuildTreeResources walks the
+// build's process tree and reads /proc/<pid>/stat and /proc/<pid>/io for every
+// descendant. A task wedged in uninterruptible sleep (D state) — precisely what
+// a broken chroot mount produces, and that build died with repeated
+// `chroot: failed to run command '/bin/sh'` — can make those reads block
+// indefinitely inside the kernel. One D-state pid is then enough to freeze the
+// streamer goroutine, and with it the whole build.
+//
+// So the sampling runs with a hard ceiling. On timeout we return ok=false,
+// which buildMadeProgress already treats as "assume progress" — failing OPEN,
+// exactly as it does for an unsamplable tree. A slow sample can now cost at
+// most one tick of staleness; it can never cost the build.
+const buildResSampleTimeout = 2 * time.Second
+
+func sampleBuildTreeResourcesBounded(templateID string) buildResSample {
+	type res struct{ s buildResSample }
+	ch := make(chan res, 1) // buffered: the goroutine must never block on send if we have already given up
+	go func() { ch <- res{sampleBuildTreeResources(templateID)} }()
+	select {
+	case r := <-ch:
+		return r.s
+	case <-time.After(buildResSampleTimeout):
+		// The orphaned goroutine stays blocked in the kernel until the D-state
+		// task is reaped. That is acceptable and bounded in practice — one per
+		// wedged build, not one per tick, because the build itself ends. What
+		// matters is that the STREAMER is free.
+		log.Printf("[host-agent] build %s: /proc resource sample exceeded %s (D-state task?) — assuming progress",
+			templateID, buildResSampleTimeout)
+		return buildResSample{} // ok=false → buildMadeProgress fails open
+	}
+}
+
 func sampleBuildTreeResources(templateID string) buildResSample {
 	buildPGMu.Lock()
 	roots := make([]int, 0, len(buildTplPGs[templateID]))
@@ -374,7 +421,7 @@ func sampleBuildTreeResources(templateID string) buildResSample {
 // Linux) → true: fail OPEN, never fabricate a stall from a measurement gap. A
 // wedged child (0 cpu, 0 io between samples) is the ONLY case that returns false.
 func buildMadeProgress(templateID string) bool {
-	cur := sampleBuildTreeResources(templateID)
+	cur := sampleBuildTreeResourcesBounded(templateID)
 	if !cur.ok {
 		return true
 	}
