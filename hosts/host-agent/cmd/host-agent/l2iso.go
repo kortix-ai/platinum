@@ -58,6 +58,11 @@ var (
 	antispoofInstalled bool
 	l2ModeBadLogged    bool
 	l2LastUncovered    string
+	// managedTaps spans the lifecycle gap between TAP creation and vms map
+	// registration. It remains populated until teardown so reconciliation can
+	// distinguish an agent-created TAP from an unaccounted bridge port. l2Mu
+	// guards every access.
+	managedTaps = map[string]struct{}{}
 )
 
 // l2Mode reads the enforcement mode on every call, so host.env plus a restart
@@ -172,6 +177,34 @@ func addTapBindings(tap string, binds ...l2iso.Binding) {
 	}
 }
 
+// stageTapBindings declares the TAP before it can appear on the bridge and
+// installs its source bindings in the same l2Mu critical section. Without this
+// declaration, the periodic reconciler can delete the new elements before the
+// bridge join because the VM is not in vms yet. It can then observe the joined
+// TAP without an IP binding, disarm anti-spoof, and withdraw secretPolicyV2.
+func stageTapBindings(tap string, binds ...l2iso.Binding) {
+	if tap == "" {
+		return
+	}
+	l2Mu.Lock()
+	defer l2Mu.Unlock()
+	managedTaps[tap] = struct{}{}
+	addTapBindings(tap, binds...)
+}
+
+// releaseTapBindings removes the TAP declaration and nft elements atomically
+// with respect to reconciliation. The caller deletes the link first, so no
+// bridge port can become uncovered when this function removes the declaration.
+func releaseTapBindings(tap string) {
+	if tap == "" {
+		return
+	}
+	l2Mu.Lock()
+	defer l2Mu.Unlock()
+	delete(managedTaps, tap)
+	delTapElems(tap)
+}
+
 // delTapElems drops every element belonging to a TAP from both sets. Takes only
 // the TAP name because teardownTAP does (network.go), and most of its call
 // sites have no IP in scope. Reconcile is the real reaper; this just keeps the
@@ -219,6 +252,30 @@ func bridgePorts() ([]string, error) {
 	return ports, nil
 }
 
+// withManagedTaps adds agent-created TAPs that are not visible in brif yet.
+// reconcileL2Sets calls this while holding l2Mu. Treating these declarations as
+// ports preserves their just-installed elements before bridge attachment. A
+// declared TAP without an IP element still reports uncovered and disarms.
+func withManagedTaps(ports []string) []string {
+	seen := make(map[string]struct{}, len(ports)+len(managedTaps))
+	out := make([]string, 0, len(ports)+len(managedTaps))
+	for _, port := range ports {
+		if _, ok := seen[port]; ok {
+			continue
+		}
+		seen[port] = struct{}{}
+		out = append(out, port)
+	}
+	for tap := range managedTaps {
+		if _, ok := seen[tap]; ok {
+			continue
+		}
+		seen[tap] = struct{}{}
+		out = append(out, tap)
+	}
+	return out
+}
+
 // reconcileL2Sets makes the sets agree with the running VMs and reports whether
 // every pt-* bridge port is covered. Coverage false is the guard for the case
 // recoverRunningVMs cannot cover: it silently skips a VM whose ch-remote probe
@@ -237,6 +294,7 @@ func reconcileL2Sets() (covered bool, err error) {
 			return false, fmt.Errorf("read %s: %w", brifDir, err)
 		}
 	}
+	ports = withManagedTaps(ports)
 	doc := listTable("bridge", l2iso.BridgeTable)
 	plan := l2iso.Reconcile(desired, doc.Elements(l2iso.SetTapIP), doc.Elements(l2iso.SetTapMAC), ports)
 
@@ -294,6 +352,7 @@ func ensureAntispoof() {
 		// Recompute the uncovered list for the log; Reconcile already applied
 		// everything it could.
 		ports, _ := bridgePorts()
+		ports = withManagedTaps(ports)
 		doc := listTable("bridge", l2iso.BridgeTable)
 		plan := l2iso.Reconcile(desiredBindings(), doc.Elements(l2iso.SetTapIP), doc.Elements(l2iso.SetTapMAC), ports)
 		list := strings.Join(plan.Uncovered, ",")

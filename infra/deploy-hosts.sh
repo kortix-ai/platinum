@@ -347,6 +347,29 @@ for H in "${HOSTS[@]}"; do
         echo \"    GATE FAIL: control plane did not accept protected-secret capability secretsV=2\"; exit 21
       fi
       echo \"    secret capability gate: control plane accepted secretsV=2\"
+
+      # A startup-only success is insufficient. ensureAntispoof performs its
+      # authoritative TAP/set reconciliation every 60 seconds. A host can
+      # advertise secretsV=2 during boot, lose an uncovered TAP on the first
+      # reconciliation, and reject every protected binding seconds after this
+      # rollout reports success. Wait through one complete cycle and fail on
+      # any accepted downgrade. The override exists for the shell test harness;
+      # production rollouts use 65 seconds.
+      carrier_stability_epoch=\$(date +%s)
+      carrier_stability_seconds=\"\${PT_SECRET_CAPABILITY_STABILITY_SECONDS:-65}\"
+      sleep \"\$carrier_stability_seconds\"
+      carrier_stability_journal=\$(journalctl -u platinum-host-agent --since \"@\$carrier_stability_epoch\" --no-pager 2>/dev/null)
+      if printf '%s\n' \"\$carrier_stability_journal\" \
+          | grep -q '\[secrets\] capability heartbeat accepted: secretsV=0\$'; then
+        echo \"    capability stability diagnostics: bridge ports\"
+        sudo find /sys/class/net/pt-br0/brif -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | sort || true
+        echo \"    capability stability diagnostics: tap_ip set\"
+        sudo nft list set bridge pt_l2_v1 tap_ip 2>/dev/null || true
+        echo \"    capability stability diagnostics: recent secret and l2iso transitions\"
+        printf '%s\n' \"\$carrier_stability_journal\" | grep -E '\[secrets\]|l2iso:' | tail -40 || true
+        echo \"    GATE FAIL: protected-secret capability dropped during the first anti-spoof reconciliation\"; exit 22
+      fi
+      echo \"    secret capability stability gate: secretsV=2 survived a full anti-spoof reconciliation\"
       echo \"    secret carrier gate: anti-spoof enforcement read-back confirmed 3 drop rules; \$carrier_post_ch CH proc(s) intact\"
     fi
     echo \"    GATE PASS: host-agent active, recovery ran (re-adopted \$recovered session VM(s)), \$post_ch CH proc(s) intact\"

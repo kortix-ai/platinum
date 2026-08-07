@@ -41,6 +41,10 @@ grep -Fq 'initial capability heartbeat failed' "$DEPLOY"
 grep -Fq '[secrets\] capability heartbeat accepted: secretsV=' "$DEPLOY"
 grep -Fq 'control plane did not accept protected-secret capability secretsV=2' "$DEPLOY"
 grep -Fq 'secret capability gate: control plane accepted secretsV=2' "$DEPLOY"
+grep -Fq 'PT_SECRET_CAPABILITY_STABILITY_SECONDS:-65' "$DEPLOY"
+grep -Fq 'secret capability stability gate: secretsV=2 survived a full anti-spoof reconciliation' "$DEPLOY"
+grep -Fq 'capability stability diagnostics: bridge ports' "$DEPLOY"
+grep -Fq 'capability stability diagnostics: tap_ip set' "$DEPLOY"
 
 fixture="$(mktemp -d)"
 trap 'rm -rf "$fixture"' EXIT
