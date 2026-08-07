@@ -1267,16 +1267,31 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // apiKeyId ?? userId ?? 'org': keys are per-ACTOR, never org-wide. See the
     // sandboxIdempotencyKeys comment in db/schema.ts.
     const actorKey = auth.apiKeyId ?? auth.userId ?? 'org';
-    // Spawn bodies are small JSON (the CreateBody schema caps metadata at
-    // 16 KiB and the realistic upper bound for the entire body is well
-    // under 64 KiB). Reject anything claiming more before we parse — keeps
-    // a single malicious 100 MiB JSON payload from getting parsed into a
-    // JS object and forcing the GC to walk it. The global Bun cap is the
-    // outer safety net; this is the inner one specific to JSON endpoints.
-    const SPAWN_BODY_MAX = 256 * 1024;
+    // Reject an oversized body before parsing it, so a single 100 MiB JSON
+    // payload can never be turned into a JS object for the GC to walk. The
+    // global Bun cap is the outer safety net; this is the inner one.
+    //
+    // 1 MiB, not the original 256 KiB. That number came with a comment saying
+    // "the realistic upper bound for the entire body is well under 64 KiB",
+    // which real traffic disproved: on 2026-08-07 a customer's creates were
+    // refused three times in twelve seconds with 413, and those refusals also
+    // tripped the user_denied alert. metadata is capped at 16 KiB, but envVars
+    // and env are records of strings with no cap of their own, and passing a
+    // config blob or a key bundle through them clears 256 KiB easily. A create
+    // that a customer legitimately makes must not be refused at the door.
+    //
+    // Still bounded, and still far below anything that threatens the process.
+    const SPAWN_BODY_MAX = 1024 * 1024;
     const declaredLen = parseInt(c.req.header('content-length') ?? '0');
     if (Number.isFinite(declaredLen) && declaredLen > SPAWN_BODY_MAX) {
-      return c.json({ error: 'request body too large', max_bytes: SPAWN_BODY_MAX }, 413);
+      return c.json({
+        error: 'request body too large',
+        code: 'payload_too_large',
+        max_bytes: SPAWN_BODY_MAX,
+        // Say what to DO about it: a 413 with only a number leaves the caller
+        // guessing which field to shrink.
+        hint: 'metadata is capped at 16 KiB; upload bulk data with the /files API after the sandbox is running rather than passing it in env vars',
+      }, 413);
     }
     // Rate-limit before parsing body — cheaper than zod-validating a
     // spam request. Admins (ADMIN_TOKEN bearer) skip the limit entirely

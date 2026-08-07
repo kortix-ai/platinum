@@ -145,6 +145,30 @@ export const TERMINAL_BUILD_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; 
  * build_failed alert query (scripts/alert-cron.ts). They are asserted to agree
  * in buildRetry.test.ts — two copies of this rule would drift.
  */
+/**
+ * The host refused to resume a sandbox because its guest address is taken.
+ *
+ * The host is AUTHORITATIVE here and the control plane is not: the CP decides
+ * whether to re-place a box by looking for a live neighbour on the same host in
+ * its OWN rows, and those can disagree with the machine. On 2026-08-07 the CP
+ * believed 10.42.1.5 belonged to a sandbox on ams-1 while the VM actually
+ * holding it was running on ams-3 — so the CP saw no conflict, sent the resume
+ * to a host that could not serve it, and turned a recoverable placement problem
+ * into a hard failed-start plus a production Error page.
+ *
+ * The refusal itself is correct and must stay: a duplicate guest IP is the
+ * 2026-08-05 outage, where DNS resolves, TCP dies, and the user reads it as "no
+ * internet". What was wrong is the CP's reaction to it.
+ *
+ * Both refusal wordings are matched — "held by sandbox X" (a tracked VM) and
+ * "already reserved on this host" (an untracked occupant) — because the
+ * distinction is about what the HOST could name, not about what the CP should
+ * do. Either way this host cannot serve this box and another one can.
+ */
+export function isGuestIpConflict(errorMessage?: string | null): boolean {
+  return /refusing to double-allocate/.test(errorMessage ?? '');
+}
+
 export const TENANT_RUN_STEP_FAILURE = /while running runtime: exit status/;
 
 export function isTenantBuildFault(errorMessage?: string | null, buildLogs?: string | null): boolean {
