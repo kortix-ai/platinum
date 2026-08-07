@@ -302,6 +302,21 @@ for H in "${HOSTS[@]}"; do
       if [ \"\$carrier_pre_ch\" -gt 0 ] && [ \"\$carrier_post_ch\" -lt \"\$carrier_min_ch\" ]; then
         echo \"    GATE FAIL: secret-carrier restart collapsed VM count \$carrier_pre_ch→\$carrier_post_ch\"; exit 20
       fi
+      # Wait through one regular heartbeat after the synchronous startup beat.
+      # The nft read-back above proves kernel state. This line proves the host
+      # process combined that state with its hardening result, sent secretsV=2,
+      # and received a successful response from the authoritative CP writer.
+      sleep 6
+      carrier_cap_line=\$(journalctl -u platinum-host-agent --since \"@\$carrier_restart_epoch\" --no-pager 2>/dev/null \
+        | grep '\[secrets\] capability heartbeat accepted: secretsV=' | tail -1)
+      if ! printf '%s\n' \"\$carrier_cap_line\" | grep -q 'secretsV=2\$'; then
+        printf '%s\n' \"\$carrier_cap_line\"
+        echo \"    capability diagnostics: recent secret and l2iso transitions\"
+        journalctl -u platinum-host-agent --since \"@\$carrier_restart_epoch\" --no-pager 2>/dev/null \
+          | grep -E '\[secrets\]|l2iso:' | tail -30 || true
+        echo \"    GATE FAIL: control plane did not accept protected-secret capability secretsV=2\"; exit 21
+      fi
+      echo \"    secret capability gate: control plane accepted secretsV=2\"
       echo \"    secret carrier gate: anti-spoof enforcement read-back confirmed 3 drop rules; \$carrier_post_ch CH proc(s) intact\"
     fi
     echo \"    GATE PASS: host-agent active, recovery ran (re-adopted \$recovered session VM(s)), \$post_ch CH proc(s) intact\"

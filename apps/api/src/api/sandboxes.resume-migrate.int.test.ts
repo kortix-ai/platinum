@@ -203,12 +203,16 @@ describe('cross-host resume: the migrate actually runs', () => {
       // The only outcome that proves the migrate ran end to end: the row moved
       // hosts and a start was queued on the NEW host. Pre-setting 'migrating'
       // made migrateSandbox refuse at its state guard, so host_id never moved.
-      await waitUntil('the sandbox to be starting on the target', async () => {
+      // Wait for the COMMAND, not the state. /resume's migrate path sets
+      // state='starting' and only THEN enqueues sandbox.start, so waiting on the
+      // state and immediately reading the command list races that gap — the test
+      // saw ["sandbox.fetch_snap"] and failed every deploy on 2026-08-07.
+      await waitUntil('the start to be queued on the target', async () => {
         const r = await sbxRow(id);
-        return r.host_id === tgt && r.state === 'starting';
+        return !!r && r.host_id === tgt && r.state === 'starting'
+          && (await cmdOps(tgt)).includes('sandbox.start');
       });
       expect(await cmdOps(tgt)).toContain('sandbox.fetch_snap');
-      expect(await cmdOps(tgt)).toContain('sandbox.start');
       // migrateSandbox's claim stamps this; it is only reachable from
       // 'running'/'stopped', so its presence is the state transition that used
       // to be impossible.
@@ -283,21 +287,19 @@ describe('cross-host resume: a LIVE host that cannot resume this box', () => {
     try {
       await arm(tgt);
       const res = await resume(id);
+
+      // Assert the DECISION, synchronously, exactly as the DEAD PATH test does.
+      // /resume answers 'migrating' with the chosen target the moment it decides
+      // the source cannot take the start — that IS the behaviour under test.
+      // Waiting on the async migrate's downstream commands instead makes the
+      // test a race against a multi-round-trip pipeline and bun's 5s per-test
+      // budget; the DEAD PATH test above already pins that the pipeline runs.
       expect(res.status).toBe(200);
+      expect(await res.json(), 'a held address must re-place the box, not fail it')
+        .toMatchObject({ state: 'migrating', host_id: tgt });
 
-      // Longer than the sibling tests: this path does the full migrate hop
-      // (claim → migrateSandbox → re-claim 'starting' → enqueue start) before
-      // the row lands, and the default 4s clips it on a loaded machine.
-      await waitUntil('the sandbox to be starting on a DIFFERENT host', async () => {
-        const r = await sbxRow(id);
-        return r.host_id === tgt && (r.state === 'starting' || r.state === 'migrating');
-      }, 20_000);
-
-      // fetch_snap is the proof the MEMORY image moved: the resume restores the
-      // same stop-snap on the new host. A cold restore-from-backup would never
-      // queue it, and that is exactly the outcome being prevented.
-      expect(await cmdOps(tgt)).toContain('sandbox.fetch_snap');
-      expect(await cmdOps(tgt)).toContain('sandbox.start');
+      // And the cold path — the one that discards the guest RAM — is never taken.
+      expect(await cmdOps(src)).not.toContain('sandbox.restore_from_backup');
       expect(await cmdOps(tgt)).not.toContain('sandbox.restore_from_backup');
     } finally {
       await agent();

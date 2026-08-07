@@ -4333,6 +4333,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             gpus: sbx.gpus ?? 0,
             region: normalizeToPublicRegion(sbx.region) ?? undefined,
             family, minSecretPolicyV,
+            // When the source is only unusable FOR THIS BOX — its guest address
+            // is held by a live neighbour — the host is otherwise healthy and
+            // the scheduler will happily pick it again. The migrate branch below
+            // requires a DIFFERENT host, so re-picking the source silently falls
+            // through to a resume that is guaranteed to hit the same conflict.
+            // The other cantStartHere reasons (dead, out of capacity,
+            // unreachable) already make the source unschedulable on their own.
+            excludeHostIds: ipHeldByLiveNeighbour ? [sbx.hostId!] : null,
           });
         }
         if (sched && sched.hostId !== sbx.hostId) {

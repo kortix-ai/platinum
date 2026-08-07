@@ -1323,7 +1323,8 @@ func heartbeatLoop(ctx context.Context) {
 			// no longer describes it. One small int; sent unconditionally so
 			// that "the field is missing" only ever means "the agent predates
 			// it", never "this beat happened to omit it".
-			body["secretsV"] = secretsCapability()
+			advertisedSecretsV := secretsCapability()
+			body["secretsV"] = advertisedSecretsV
 			// Same idea for the OTHER cross-host path: whether this host can ssh
 			// to a peer, which is what the rsync transfer fallback needs. The
 			// agent has no peer list to probe unprompted, so this reports the
@@ -1560,6 +1561,7 @@ func heartbeatLoop(ctx context.Context) {
 			if err := postJSON(fmt.Sprintf("/internal/hosts/%s/heartbeat", hostID), body, &resp); err != nil {
 				continue
 			}
+			noteAcceptedSecretsCapability(advertisedSecretsV)
 			noteSecretsEpochFeed(resp.SecretsEpochs, resp.SecretsEpochsTruncated)
 			// Refresh the evictor's keep-list + manifest map. Only overwrite when
 			// the CP actually sent the field (nil = old CP / transient omission),
