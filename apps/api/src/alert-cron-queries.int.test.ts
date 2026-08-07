@@ -191,6 +191,58 @@ dbTest('a TRANSIENT cordon still alerts — slow_boot and disk_pressure self-hea
 // host stays permanently silent the next time it is cordoned — a far worse
 // failure than a duplicate page. Source-guarded because each lives in a
 // different subsystem and the int suite cannot drive all three.
+dbTest('THE 14:05 INCIDENT: a tenant\'s broken Dockerfile does NOT page us', async () => {
+  // Verbatim from prod. The tenant ran `pnpm install` on node:22-bookworm-slim,
+  // which has no pnpm. Their bug, their build, their fix — and it paged us as a
+  // production critical.
+  const RUN_STEP_FAILURE = [
+    '[1/2] STEP 1/5: FROM node:22-bookworm-slim AS build',
+    '[1/2] STEP 4/5: RUN ["sh","-lc","pnpm install --frozen-lockfile"]',
+    '/usr/bin/sh: 1: pnpm: not found',
+    'Error: building at STEP "RUN sh -lc pnpm install": while running runtime: exit status 127',
+  ].join('\n');
+  // ...whereas THIS is ours: podman could not create the build container at all,
+  // because the host was missing unqualified-search-registries.
+  const OUR_CONFIG_FAILURE = [
+    'STEP 1/7: FROM nginx:1.27-alpine',
+    'Error: creating build container: short-name "nginx:1.27-alpine" did not resolve to an alias',
+    '[build failed] podman build: exit status 125',
+  ].join('\n');
+
+  const theirs = await makeTemplate(pg!, { id: `tpl_theirs_${Date.now()}`, state: 'failed' });
+  const ours = await makeTemplate(pg!, { id: `tpl_ours_${Date.now()}`, state: 'failed' });
+  try {
+    await pg!`UPDATE templates SET build_logs = ${RUN_STEP_FAILURE} WHERE id = ${theirs}`;
+    const cfg = readConfig({});
+
+    await pg!`UPDATE templates SET build_logs = ${'x'} WHERE id = ${ours}`;   // not yet the real log
+    const onlyTheirs = await gather(pg!, cfg);
+    // `ours` currently has an unclassified log, so it still counts; the point of
+    // this first read is that THEIRS must never be the reason we page.
+    await pg!`DELETE FROM templates WHERE id = ${ours}`;
+    const g1 = await gather(pg!, cfg);
+    expect(g1.metrics.failedBuilds, 'a tenant RUN-step failure must not page').toBe(0);
+    expect(evaluate(g1.metrics, cfg, Number.MAX_SAFE_INTEGER, g1.cordonedDetail).map((a) => a.key))
+      .not.toContain('build_failed');
+    expect(onlyTheirs).toBeDefined();
+
+    // But OUR config failure must still page, loudly.
+    const ours2 = await makeTemplate(pg!, { id: `tpl_ours2_${Date.now()}`, state: 'failed' });
+    try {
+      await pg!`UPDATE templates SET build_logs = ${OUR_CONFIG_FAILURE} WHERE id = ${ours2}`;
+      const g2 = await gather(pg!, cfg);
+      expect(g2.metrics.failedBuilds, 'podman exit 125 is OUR host config — it must page').toBeGreaterThan(0);
+      expect(evaluate(g2.metrics, cfg, Number.MAX_SAFE_INTEGER, g2.cordonedDetail).map((a) => a.key))
+        .toContain('build_failed');
+    } finally {
+      await pg!`DELETE FROM templates WHERE id = ${ours2}`;
+    }
+  } finally {
+    await pg!`DELETE FROM templates WHERE id IN (${theirs}, ${ours})`;
+    await pg!`DELETE FROM app_config WHERE key = 'alert.build_failed_watermark'`;
+  }
+});
+
 dbTest('THE 14:01 INCIDENT: three failed builds page once, not every tick', async () => {
   // Real shape from 2026-08-07: three builds of one app failed inside a minute
   // (all `podman build: exit status 125`, a host missing

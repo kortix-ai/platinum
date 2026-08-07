@@ -391,3 +391,54 @@ describe('no denylist pattern can be tripped by echoed Dockerfile source', () =>
     }
   });
 });
+
+// ── the 2026-08-07 incident, verbatim ────────────────────────────────────────
+// A tenant's Dockerfile ran `pnpm install` on node:22-bookworm-slim, which has
+// no pnpm. Deterministic — yet it was retried, then sat in 'building' until the
+// 10-minute stall reaper terminalized it and raised a production Error. The
+// tenant waited 20 minutes to be told "command not found".
+describe('a RUN step that cannot start is the tenant\'s bug, and is terminal', () => {
+  const REAL_LOG = [
+    '[1/2] STEP 1/5: FROM node:22-bookworm-slim AS build',
+    '[1/2] STEP 2/5: WORKDIR /source',
+    '--> 05adfd4cc2ed',
+    '[1/2] STEP 3/5: COPY . /source',
+    '--> f94df2d60b74',
+    '[1/2] STEP 4/5: RUN ["sh","-lc","pnpm install --frozen-lockfile"]',
+    '/usr/bin/sh: 1: pnpm: not found',
+    'Error: building at STEP "RUN sh -lc pnpm install --frozen-lockfile": while running runtime: exit status 127',
+  ].join('\n');
+
+  test('the real log is terminal — it must fail fast, not retry three times', () => {
+    expect(isTerminalBuildFailure('podman build: exit status 127', REAL_LOG)).toBe(true);
+  });
+
+  test('126 (not executable) is terminal for the same reason', () => {
+    expect(isTerminalBuildFailure(null,
+      'Error: building at STEP "RUN ./configure": while running runtime: exit status 126')).toBe(true);
+  });
+
+  test('a bare "not found" in ordinary output is NOT terminal', () => {
+    // apt/npm say this constantly while a mirror is flaky — textbook transient,
+    // exactly what the retry exists for. Matching bare "not found" would kill it.
+    for (const log of [
+      'E: Unable to locate package foo\nErr:1 http://archive.ubuntu.com noble/main amd64 Packages\n  404  Not Found',
+      'npm warn tarball tarball data for foo@1.0.0 not found, retrying',
+      'Error: building at STEP "RUN apt-get install -y foo": while running runtime: exit status 100',
+    ]) {
+      expect(isTerminalBuildFailure(null, log), log.slice(0, 40)).toBe(false);
+    }
+  });
+
+  test('the tenant seeing 127 ECHOED in their own Dockerfile does not make it terminal', () => {
+    // Same trap as the 2026-08-05 "unsupported uv architecture" regression: the
+    // builder echoes each instruction before running it, and that text is the
+    // customer's, not ours.
+    const echoed = [
+      'STEP 3/9: RUN sh -c \'command -v pnpm || { echo "while running runtime: exit status 127"; exit 0; }\'',
+      '--> aabbccdd',
+      'STEP 4/9: RUN echo ok',
+    ].join('\n');
+    expect(isTerminalBuildFailure(null, echoed)).toBe(false);
+  });
+});

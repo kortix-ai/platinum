@@ -105,6 +105,17 @@ export const TERMINAL_BUILD_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; 
   { name: 'base_image_unusable', re: /did not resolve to an alias|unsupported image-specific operation on artifact/, sample: 'did not resolve to an alias' },
   { name: 'esm_missing_export', re: /does not provide an export named/, sample: "does not provide an export named 'getOAuthApiKey'" },
   { name: 'pip_no_record', re: /record file not found/, sample: 'record file not found' },
+  // A RUN step in the TENANT'S Dockerfile exiting 127/126 is command-not-found /
+  // not-executable: re-running the identical Dockerfile fails identically, so
+  // retrying only delays their feedback. 2026-08-07: `RUN pnpm install` on
+  // node:22-bookworm-slim (no pnpm) was classified transient, retried, and the
+  // template then sat in 'building' until the 10-minute stall reaper terminalized
+  // it — the tenant waited 20 minutes for "command not found", and it raised a
+  // production Error alert on the way out.
+  //
+  // Matched on the BUILDER'S OWN error line, never on bare "not found", which
+  // appears constantly in ordinary package-manager chatter.
+  { name: 'run_step_not_found', re: /while running runtime: exit status 12[67]\b/, sample: 'while running runtime: exit status 127' },
 ];
 
 export function isTerminalBuildFailure(errorMessage?: string | null, buildLogs?: string | null): boolean {

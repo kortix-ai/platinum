@@ -388,7 +388,17 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
           AND created_at > now() - (${cfg.buildWindowMin}::int * interval '1 minute')
           AND created_at > COALESCE(
                 (SELECT (value->>'ts')::timestamptz FROM app_config
-                  WHERE key = 'alert.build_failed_watermark'), '-infinity'::timestamptz)`],
+                  WHERE key = 'alert.build_failed_watermark'), '-infinity'::timestamptz)
+          -- A failure INSIDE a tenant RUN step is the tenant's own command
+          -- exiting non-zero. That is not an incident, it is Tuesday, and it
+          -- must never wake us: on 2026-08-07 a RUN pnpm install step on an image
+          -- without pnpm paged as a production critical.
+          --
+          -- Everything else still pages, including the case that matters most:
+          -- podman exiting 125 means it could not CREATE the build container at
+          -- all — our host config, not their Dockerfile — which is exactly how
+          -- the missing unqualified-search-registries surfaced the same day.
+          AND COALESCE(build_logs, '') !~ 'while running runtime: exit status'`],
     ['userFacingDenials', sql`SELECT count(*)::int AS n FROM audit_events
         WHERE created_at > now() - make_interval(mins => ${cfg.denialWindowMin})
           AND status IN ('error', 'denied')
