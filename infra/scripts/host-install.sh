@@ -83,6 +83,26 @@ ln -sf /usr/libexec/virtiofsd /usr/local/bin/virtiofsd 2>/dev/null || true
 go version
 virtiofsd --version | head -1
 
+# Ubuntu ships /etc/containers/registries.conf with unqualified-search-registries
+# COMMENTED OUT, so podman refuses to resolve short image names and a Dockerfile
+# beginning `FROM nginx:1.27-alpine` — i.e. most Dockerfiles anyone writes — dies
+# at STEP 1 with podman exit 125:
+#   short-name "nginx:1.27-alpine" did not resolve to an alias and no
+#   unqualified-search registries are defined
+# Every prod host was missing this on 2026-08-07, so short-name tenant builds had
+# NEVER worked; only fully-qualified Dockerfiles got through. A drop-in is used
+# rather than editing registries.conf so a podman package upgrade cannot revert
+# it. The host-agent asserts the same file before each build (registries.go).
+mkdir -p /etc/containers/registries.conf.d
+cat > /etc/containers/registries.conf.d/00-platinum-unqualified.conf <<'REGEOF'
+# Managed by platinum host-install/host-agent. Without this, every short-name
+# FROM (e.g. "FROM nginx:1.27-alpine") fails with podman exit 125.
+unqualified-search-registries = ["docker.io"]
+REGEOF
+chmod 0644 /etc/containers/registries.conf.d/00-platinum-unqualified.conf
+podman info --format '{{.Registries}}' | grep -q 'docker.io' \
+  || { echo "FATAL: podman still has no unqualified-search registry — short-name builds would fail" >&2; exit 1; }
+
 log "2/7 Cloud Hypervisor — Platinum FORK (kortix-ai/cloud-hypervisor @ v52.0-uffd-resnap-fix)"
 # We run OUR fork, NOT upstream: it carries the net.rs RX-stall fix (load-bearing
 # for snapshot-restore — without it ~35% of restored-VM connections hang) plus the

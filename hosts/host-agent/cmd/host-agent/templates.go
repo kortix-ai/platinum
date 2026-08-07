@@ -440,6 +440,7 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	// a transient host glitch that then sticks as a cached build_failed template.
 	// Idle-class I/O (see lowPrioBuildCommand): podman's layer extraction + overlay
 	// writes must not starve a co-resident guest boot's disk I/O.
+	ensurePodmanShortNames() // short-name FROM must resolve; see registries.go
 	args := maybeSudo(append([]string{"podman", "build", "--network=host"}, append(podmanCgroupParentArgs(), "-t", localTag, "--no-cache=false", work)...))
 	sink := buildLogSink(templateID)
 	bcmd := lowPrioBuildCommand(args...)
@@ -560,6 +561,7 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	log.Printf("[host-agent] context-build: podman build -t %s -f %s (ctx %s)", localTag, df, ctxDir)
 	// host net — see spec-build (avoids netavark chain race). idle I/O class via
 	// lowPrioBuildCommand → the build's disk I/O never starves a guest boot.
+	ensurePodmanShortNames() // short-name FROM must resolve; see registries.go
 	bargs := maybeSudo(append([]string{"podman", "build", "--network=host"}, append(podmanCgroupParentArgs(), "-t", localTag, "-f", filepath.Join(ctxDir, df), ctxDir)...))
 	bcmd := lowPrioBuildCommand(bargs...)
 	bout, berr := runLowPrioBuildTemplate(templateID, sink, bcmd)
@@ -727,6 +729,7 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 	// 3. podman build — context per the note above (repo root for a Dockerfile).
 	localTag := "aec-build/" + name + ":" + ulidShort()
 	log.Printf("[host-agent] git-build: podman build -t %s -f %s (ctx %s)", localTag, dfPath, buildCtx)
+	ensurePodmanShortNames() // short-name FROM must resolve; see registries.go
 	bargs := maybeSudo(append([]string{"podman", "build", "--network=host"}, append(podmanCgroupParentArgs(), "-t", localTag, "-f", dfPath, buildCtx)...))
 	bout, berr := runLowPrioBuildTemplate(templateID, sink, lowPrioBuildCommand(bargs...))
 	logs += "\n---- podman build ----\n" + redactSecrets(string(bout))
