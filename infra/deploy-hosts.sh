@@ -267,6 +267,13 @@ for H in "${HOSTS[@]}"; do
       fi
       if [ \"\$carrier_rule_count\" -ne 3 ]; then
         printf '%s\n' \"\$carrier_chain\"
+        echo \"    anti-spoof diagnostics: bridge ports\"
+        sudo find /sys/class/net/pt-br0/brif -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | sort || true
+        echo \"    anti-spoof diagnostics: tap_ip set\"
+        sudo nft list set bridge pt_l2_v1 tap_ip 2>/dev/null || true
+        echo \"    anti-spoof diagnostics: recent l2iso journal\"
+        journalctl -u platinum-host-agent --since \"@\$carrier_restart_epoch\" --no-pager 2>/dev/null \
+          | grep 'l2iso:' | tail -20 || true
         echo \"    GATE FAIL: anti-spoof enforcement read-back found \$carrier_rule_count drop rule(s), expected 3\"; exit 19
       fi
       carrier_min_ch=\$((carrier_pre_ch - 1))

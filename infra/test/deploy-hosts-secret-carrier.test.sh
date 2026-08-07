@@ -20,6 +20,9 @@ second_restart_line="$(grep -nF 'sudo systemctl restart platinum-host-agent' "$D
 [ "$(grep -cF 'sudo systemctl restart platinum-host-agent' "$DEPLOY")" -eq 2 ]
 grep -Fq 'carrier_rule_count' "$DEPLOY"
 grep -Fq 'anti-spoof enforcement read-back' "$DEPLOY"
+grep -Fq 'anti-spoof diagnostics: bridge ports' "$DEPLOY"
+grep -Fq 'anti-spoof diagnostics: tap_ip set' "$DEPLOY"
+grep -Fq 'anti-spoof diagnostics: recent l2iso journal' "$DEPLOY"
 if grep -Fq "grep 'anti-spoof armed (mode=enforce)'" "$DEPLOY"; then
   echo 'promotion gate must verify nft state instead of a transient log line' >&2
   exit 1
