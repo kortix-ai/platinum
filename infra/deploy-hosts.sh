@@ -260,19 +260,20 @@ for H in "${HOSTS[@]}"; do
       carrier_post_ch=\$(pgrep -cf cloud-hypervisor || echo 0)
       carrier_rec_line=\$(journalctl -u platinum-host-agent --since \"@\$carrier_restart_epoch\" --no-pager 2>/dev/null \
         | grep -oE 'recovered [0-9]+ in-flight VMs' | tail -1)
-      carrier_line=\$(journalctl -u platinum-host-agent --since \"@\$carrier_restart_epoch\" --no-pager 2>/dev/null \
-        | grep 'anti-spoof armed (mode=enforce)' | tail -1)
+      carrier_chain=\$(sudo nft list chain bridge pt_l2_v1 antispoof 2>/dev/null || true)
+      carrier_rule_count=\$(printf '%s\n' \"\$carrier_chain\" | grep -cE ' counter name .* drop$' || true)
       if [ -z \"\$carrier_rec_line\" ]; then
         echo \"    GATE FAIL: VM recovery did not complete after secret-carrier restart\"; exit 18
       fi
-      if [ -z \"\$carrier_line\" ]; then
-        echo \"    GATE FAIL: secret-carrier promotion did not arm anti-spoof in enforce mode\"; exit 19
+      if [ \"\$carrier_rule_count\" -ne 3 ]; then
+        printf '%s\n' \"\$carrier_chain\"
+        echo \"    GATE FAIL: anti-spoof enforcement read-back found \$carrier_rule_count drop rule(s), expected 3\"; exit 19
       fi
       carrier_min_ch=\$((carrier_pre_ch - 1))
       if [ \"\$carrier_pre_ch\" -gt 0 ] && [ \"\$carrier_post_ch\" -lt \"\$carrier_min_ch\" ]; then
         echo \"    GATE FAIL: secret-carrier restart collapsed VM count \$carrier_pre_ch→\$carrier_post_ch\"; exit 20
       fi
-      echo \"    secret carrier gate: anti-spoof armed in enforce mode; \$carrier_post_ch CH proc(s) intact\"
+      echo \"    secret carrier gate: anti-spoof enforcement read-back confirmed 3 drop rules; \$carrier_post_ch CH proc(s) intact\"
     fi
     echo \"    GATE PASS: host-agent active, recovery ran (re-adopted \$recovered session VM(s)), \$post_ch CH proc(s) intact\"
   " || abort "$H failed health gate (ssh/gate exit non-zero)"
