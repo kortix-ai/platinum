@@ -153,17 +153,21 @@ for H in "${HOSTS[@]}"; do
     # BEFORE the restart so the agent's next probe finds them loaded. Idempotent
     # (install overwrites; slices are inert until a systemd-run --slice references them).
     sudo install -m 0644 /opt/platinum/infra/systemd/pt-vms.slice /opt/platinum/infra/systemd/pt-builds.slice /etc/systemd/system/
-    # Re-install the edge-proxy systemd UNIT files too. host-install.sh drops these
+    # Re-install the host-agent and edge-proxy systemd unit files too.
+    # host-install.sh drops these
     # once at bring-up, but a roll only rsync'd source + swapped binaries — so unit
     # changes (StartLimit tripwire, OnFailure alert wiring) shipped in the repo but
     # NEVER reached /etc/systemd/system on existing hosts. That let the edge-proxy
     # crash-loop tripwire + alert (#26) sit in git while every rolled host kept the
     # old unit with systemd's 10s/5 default StartLimit and no OnFailure. Install +
     # daemon-reload here so a roll applies them; the edge restart below picks them up.
-    # Idempotent (install overwrites). The alert unit is referenced by OnFailure= and
-    # must exist or the alert silently no-ops. Scoped to edge-proxy on purpose — the
-    # host-agent unit (which bears live VMs) is left untouched by a roll.
+    # Idempotent (install overwrites). Each alert unit is referenced by OnFailure= and
+    # must exist or the alert silently no-ops. The host-agent unit must be refreshed
+    # before its gated restart. Otherwise new process hardening such as LimitCORE=0
+    # exists in git but never reaches an already-installed host.
     sudo install -m 0644 \
+      /opt/platinum/infra/systemd/platinum-host-agent.service \
+      /opt/platinum/infra/systemd/platinum-host-agent-alert.service \
       /opt/platinum/infra/systemd/platinum-edge-proxy.service \
       /opt/platinum/infra/systemd/platinum-edge-proxy-alert.service \
       /etc/systemd/system/
@@ -219,6 +223,24 @@ for H in "${HOSTS[@]}"; do
       echo \"    GATE FAIL: host-agent not active after restart\"; exit 11
     fi
     sleep 4   # let recoverRunningVMs() finish and log
+    core_limit=\$(sudo systemctl show platinum-host-agent --property=LimitCORE --value)
+    swap_limit=\$(sudo systemctl show platinum-host-agent --property=MemorySwapMax --value)
+    if [ \"\$core_limit\" != \"0\" ] || [ \"\$swap_limit\" != \"0\" ]; then
+      echo \"    GATE FAIL: host-agent secret hardening is not effective (LimitCORE=\$core_limit MemorySwapMax=\$swap_limit)\"; exit 17
+    fi
+    secrets_journal=\$(journalctl -u platinum-host-agent --since \"@\$restart_epoch\" --no-pager 2>/dev/null)
+    if echo \"\$secrets_journal\" | grep -Eq '\[secrets\] (DISABLED|process hardening incomplete)'; then
+      echo \"\$secrets_journal\" | grep -E '\[secrets\] (DISABLED|process hardening incomplete)' | tail -3
+      echo \"    GATE FAIL: host-agent cannot carry protected secrets\"; exit 18
+    fi
+    if ! echo \"\$secrets_journal\" | grep -q '\[secrets\] credential arena armed'; then
+      echo \"    GATE FAIL: host-agent did not arm its protected credential arena\"; exit 19
+    fi
+    if echo \"\$secrets_journal\" | grep -q '\[secrets\] initial capability heartbeat failed'; then
+      echo \"\$secrets_journal\" | grep '\[secrets\] initial capability heartbeat failed' | tail -1
+      echo \"    GATE FAIL: host-agent could not publish protected-secret capability\"; exit 20
+    fi
+    echo \"    secret carrier process gate: LimitCORE=0 MemorySwapMax=0; credential arena armed; initial capability heartbeat accepted\"
     post_ch=\$(pgrep -cf cloud-hypervisor || echo 0)
     # recoverRunningVMs() re-scans /var/platinum/data/vms/sbx_*/api.sock and re-adopts
     # every LIVE session VM; its count is authoritative. Detect that the recovery
