@@ -123,6 +123,8 @@ export function readConfig(env: Record<string, string | undefined> = process.env
 export interface Metrics {
   stuckProvisioning: number;
   silentHosts: number;
+  /** ready-host population, for the all-silent-at-once discrimination above */
+  readyHosts: number;
   queueBacklog: number;
   failedCommands: number;
   fullHosts: number;
@@ -235,6 +237,10 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
           AND created_at < now() - make_interval(mins => ${cfg.stuckProvisioningMin})`],
     ['silentHosts', sql`SELECT count(*)::int AS n FROM hosts
         WHERE state = 'ready' AND last_heartbeat < now() - make_interval(mins => ${cfg.hostSilentMin})`],
+    // How many ready hosts exist at all. Needed to tell "one host died" from
+    // "the control plane cannot see ANY of them", which are different incidents
+    // with different responders — see the host_silent branch in evaluate().
+    ['readyHosts', sql`SELECT count(*)::int AS n FROM hosts WHERE state = 'ready'`],
     ['queueBacklog', sql`SELECT count(*)::int AS n FROM host_commands
         WHERE status = 'pending' AND created_at < now() - make_interval(mins => ${cfg.queueBacklogMin})`],
     // Only NON-benign failures may page.
@@ -435,7 +441,7 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0 };
+  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0 };
   const failed: CheckKey[] = [];
   let detail = '';
   const settled = await Promise.allSettled(checks.map(([, q]) => q));
@@ -491,7 +497,24 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   if (m.stuckProvisioning > 0)
     alerts.push({ key: 'stuck_provisioning', severity: 'critical', count: m.stuckProvisioning,
       message: `${m.stuckProvisioning} sandbox(es) stuck in provisioning >${cfg.stuckProvisioningMin}m (host-agent not completing spawns?)` });
-  if (m.silentHosts > 0)
+  // EVERY ready host silent at once is not a fleet outage — it is us.
+  //
+  // 2026-08-07 21:15: all 3 hosts read as silent for exactly ONE tick and were
+  // back at 0 on the next, 2 minutes later. Their agents never stopped: every
+  // heartbeat was 3-4s old and 46 VMs were running throughout. What actually
+  // happened was a PostgresError ("canceling statement due to statement
+  // timeout") six minutes earlier — the shared component stalled, every
+  // last_heartbeat aged at once, and the page said "host down or not polling"
+  // about three healthy machines.
+  //
+  // Independent machines do not fail simultaneously. When the silent count IS
+  // the whole fleet, the evidence points at the control plane or its database,
+  // and the page must say so — sending someone to check three hosts that are
+  // fine is worse than not paging at all.
+  if (m.silentHosts > 0 && m.readyHosts > 1 && m.silentHosts >= m.readyHosts)
+    alerts.push({ key: 'cp_cannot_see_fleet', severity: 'critical', count: m.silentHosts,
+      message: `ALL ${m.readyHosts} ready host(s) went silent at once — that is a control-plane or database problem, not ${m.readyHosts} simultaneous host failures. Check the CP's DB connectivity first (statement timeouts, pooler saturation: SELECT count(*) FROM pg_stat_activity vs max_connections), THEN the hosts` });
+  else if (m.silentHosts > 0)
     alerts.push({ key: 'host_silent', severity: 'critical', count: m.silentHosts,
       message: `${m.silentHosts} ready host(s) silent >${cfg.hostSilentMin}m (no heartbeat — host down or not polling)` });
   if (m.queueBacklog > 0)

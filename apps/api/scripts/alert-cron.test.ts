@@ -12,7 +12,7 @@ const cfg: Config = {
   ramAllocRatio: 0.8, ramTightFreeMb: 4096, fleetSlotsWarn: 12, fleetSlotsCrit: 4, fleetBreachTicks: 3, fleetCheckEnabled: true, webhookUrl: '',
   buildWindowMin: 30, buildFailThreshold: 1,
 };
-const zero: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0 };
+const zero: Metrics = { stuckProvisioning: 0, silentHosts: 0, readyHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0 };
 
 describe('evaluate', () => {
   test('all-clear → no alerts', () => {
@@ -181,7 +181,7 @@ type Outcome = 'ok' | 'fail' | 'empty' | { rows: any[] };
 // The order gather() issues its checks in. Pinned by 'CHECK_KEYS matches
 // gather()' below, so this cannot rot without a test going red.
 const CHECK_KEYS = [
-  'stuckProvisioning', 'silentHosts', 'queueBacklog', 'failedCommands', 'fullHosts',
+  'stuckProvisioning', 'silentHosts', 'readyHosts', 'queueBacklog', 'failedCommands', 'fullHosts',
   'fleetSlots', 'hostErrorSpike', 'recurringFailure', 'cordonedOrDiskCrit', 'diskCritical',
   'cordonedDetail', 'failedBuilds', 'userFacingDenials', 'hostVmLoss', 'ourDbConns',
 ] as const;
@@ -292,6 +292,46 @@ describe('gather', () => {
     const g = await gather(sql, cfg);
     expect(g.failed).toEqual(['stuckProvisioning']);
     expect(g.metrics.stuckProvisioning).toBe(0);
+  });
+});
+
+describe('all hosts silent at once is the CP, not the fleet', () => {
+  // 2026-08-07 21:15: all 3 ready hosts read as silent for exactly ONE tick and
+  // were back at 0 two minutes later. Their agents never stopped — every
+  // heartbeat was 3-4s old with 46 VMs running. Six minutes earlier the CP had
+  // logged "canceling statement due to statement timeout". The shared component
+  // stalled, every last_heartbeat aged together, and the page said "host down or
+  // not polling" about three healthy machines.
+  const base: Metrics = { ...zero };
+
+  test('ALL ready hosts silent → blames the control plane, not the hosts', () => {
+    const a = evaluate({ ...base, silentHosts: 3, readyHosts: 3 }, cfg);
+    expect(a.map((x) => x.key)).toEqual(['cp_cannot_see_fleet']);
+    expect(a[0].message).toContain('control-plane or database');
+    // It must NOT tell someone three hosts are down.
+    expect(a[0].message).not.toContain('host down or not polling');
+  });
+
+  test('SOME hosts silent is still a real host alert', () => {
+    // The discrimination has to be narrow: one dead host in a fleet of three is
+    // exactly what this check exists to catch.
+    const a = evaluate({ ...base, silentHosts: 1, readyHosts: 3 }, cfg);
+    expect(a.map((x) => x.key)).toEqual(['host_silent']);
+    expect(a[0].message).toContain('host down or not polling');
+  });
+
+  test('a SINGLE-host fleet going silent is still that host', () => {
+    // With one host, "all of them" and "that one" are the same set, and the
+    // host is the likelier culprit. Guarded by readyHosts > 1.
+    const a = evaluate({ ...base, silentHosts: 1, readyHosts: 1 }, cfg);
+    expect(a.map((x) => x.key)).toEqual(['host_silent']);
+  });
+
+  test('a broken readyHosts check cannot suppress the host alert', () => {
+    // readyHosts defaults to 0 when its query fails. That must degrade to the
+    // ORIGINAL alert, never to silence.
+    const a = evaluate({ ...base, silentHosts: 2, readyHosts: 0 }, cfg);
+    expect(a.map((x) => x.key)).toEqual(['host_silent']);
   });
 });
 
