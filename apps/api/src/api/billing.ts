@@ -5,6 +5,8 @@
 //   GET  /v1/billing/credit-packs   purchasable packs (from admin config)
 //   POST /v1/billing/checkout       { pack_id } → Stripe hosted Checkout URL
 //   GET  /v1/billing/ledger         recent credit ledger rows
+//   GET  /v1/billing/invoices       Stripe invoices for this org (PDF + hosted links)
+//   GET  /v1/billing/charges        every payment attempt, including the failed ones
 //   POST /v1/billing/auto-topup     { enabled, threshold_usd, target_usd }
 //   GET  /v1/billing/usage          metered-usage roll-up (moved from server.ts)
 //   GET  /v1/billing/tier           automatic tier status (ladder, next rung, signals)
@@ -28,6 +30,8 @@ import { getOrgUsage, getOrgUsageBySandbox, getOrgUsageSeries } from '../billing
 import { getUsageLimits, setUsageLimits, refreshOrgOverLimit } from '../spendLimits';
 import { getUserLimit, getUserLimitsBulk, setUserLimit, refreshUserOverLimit, sumOtherUserLimitMicros, sumUserLimitMicros } from '../userSpendLimits';
 import { attachSession, createOrder, getOrderBySession, listOrders, validateQuote } from '../billingOrders';
+import { listInvoices, type InvoiceStatus } from '../billingInvoices';
+import { listOrgCharges } from '../orgCharges';
 import {
   cardPublic, claimCardFromSetupSession, detachPaymentMethod, getPaymentMethod, getPaymentMethodById,
   listPaymentMethods, listPaymentMethodsPage, setDefaultPaymentMethod, syncPaymentMethodsFromStripe,
@@ -99,6 +103,8 @@ export function finiteInt(
 }
 
 const LEDGER_LIMIT = { min: 1, max: 500 } as const;
+/** Stripe's invoice statuses — the only values ?status= may filter on. */
+const INVOICE_STATUSES = new Set(['draft', 'open', 'paid', 'void', 'uncollectible']);
 // A `since_ms` past now() would only ever select an empty window; clamping there
 // keeps every downstream `new Date(ms)` inside the valid Date range.
 const sinceBounds = () => ({ min: 0, max: Date.now() });
@@ -468,6 +474,79 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
   })
 
+  // ── invoices ───────────────────────────────────────────────────────────
+  // The org's Stripe invoices, newest first: number, amount, status, and the
+  // links to the hosted page + PDF. Served from our mirror (billing_invoices),
+  // never from Stripe — see billingInvoices.ts for why.
+  //
+  // Owner/admin only, like every other org-money surface here. A member's Billing
+  // tab is their own spend and nothing else, and an invoice names what the ORG
+  // paid.
+  .get('/invoices', async (c) => {
+    const auth = c.get('auth');
+    if (!canManageBilling(auth)) return err(c, 403, 'forbidden', 'owner/admin only');
+    const limit = finiteInt(c.req.query('limit'), { min: 1, max: 100, fallback: 10 })!;
+    const offset = finiteInt(c.req.query('offset'), { min: 0, max: 100_000, fallback: 0 })!;
+    const rawStatus = c.req.query('status');
+    const status = rawStatus && INVOICE_STATUSES.has(rawStatus) ? rawStatus as InvoiceStatus : null;
+    const { rows, total } = await listInvoices(auth.orgId, {
+      limit, offset, q: c.req.query('q') ?? null, status,
+    });
+    return c.json({
+      invoices: rows.map((i) => ({
+        id: i.id,
+        number: i.number,
+        status: i.status,
+        amount_due_usd: i.amount_due_cents / 100,
+        amount_paid_usd: i.amount_paid_cents / 100,
+        currency: i.currency,
+        // 'purchase' | 'topup' | 'other' — what the customer did to earn this
+        // document, which is the column Daytona calls TYPE.
+        type: i.source,
+        hosted_url: i.hosted_url,
+        pdf_url: i.pdf_url,
+        issued_at: i.issued_at,
+        due_at: i.due_at,
+        paid_at: i.paid_at,
+      })),
+      total, offset, limit, has_more: offset + rows.length < total,
+    });
+  })
+
+  // ── charges ────────────────────────────────────────────────────────────
+  // Every payment attempt on this org INCLUDING the failures — which is the half
+  // that did not exist anywhere in the product before. A declined auto top-up
+  // used to be visible only as a "top-up suspended" banner with no amount, no
+  // date and no decline reason; the reason was sitting in topup_attempts the
+  // whole time.
+  .get('/charges', async (c) => {
+    const auth = c.get('auth');
+    if (!canManageBilling(auth)) return err(c, 403, 'forbidden', 'owner/admin only');
+    const limit = finiteInt(c.req.query('limit'), { min: 1, max: 100, fallback: 10 })!;
+    const offset = finiteInt(c.req.query('offset'), { min: 0, max: 100_000, fallback: 0 })!;
+    const { rows, total } = await listOrgCharges(auth.orgId, { limit, offset });
+    return c.json({
+      charges: rows.map((r) => ({
+        id: r.id,
+        created_at: r.created_at,
+        kind: r.kind,
+        description: r.description,
+        amount_usd: r.amount_cents / 100,
+        refunded_usd: r.refunded_cents / 100,
+        status: r.status,
+        // The issuer's own words, already truncated at write time. Shown verbatim:
+        // "your card was declined" from the bank beats anything we could paraphrase.
+        failure_code: r.failure_code,
+        failure_message: r.failure_message,
+        invoice_id: r.invoice_id,
+        invoice_number: r.invoice_number,
+        invoice_hosted_url: r.invoice_hosted_url,
+        invoice_pdf_url: r.invoice_pdf_url,
+      })),
+      total, offset, limit, has_more: offset + rows.length < total,
+    });
+  })
+
   .get('/credit-packs', (c) =>
     c.json({
       packs: packs().map((p) => ({
@@ -594,6 +673,23 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           org_id: auth.orgId, pack_id: metaPackId,
           order_id: order.id, credit_micros: String(creditMicros),
         },
+        // Ask Stripe for a real, numbered invoice (PDF + hosted page) alongside the
+        // payment, so a purchase leaves the customer paperwork they can file.
+        // PURELY A DOCUMENT: the credit still comes from the frozen quote above,
+        // and the invoice.* webhook handlers are forbidden from touching credit.
+        // The metadata is what lets those handlers file the invoice against this
+        // org and this order without a lookup chain.
+        ...(cfgBool(K.PURCHASE_INVOICES) ? {
+          invoice_creation: {
+            enabled: true,
+            invoice_data: {
+              description: label,
+              metadata: {
+                org_id: auth.orgId, order_id: order.id, pack_id: metaPackId, source: 'purchase',
+              },
+            },
+          },
+        } : {}),
         // Propagate org_id to the PaymentIntent too — Stripe does NOT auto-copy
         // Session metadata onto the underlying PI, so the payment_intent.payment_failed
         // audit row would land with org_id=NULL and be unattributable.

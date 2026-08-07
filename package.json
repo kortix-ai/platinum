@@ -1,4 +1,9 @@
 {
+  "scripts": {
+    "test:flows": "bun tests/test.ts validate",
+    "test:flows:list": "bun tests/test.ts list",
+    "test:flows:offline": "bun tests/test.ts run offline"
+  },
   "dependencies": {
     "lucide-react": "^1.16.0"
   }

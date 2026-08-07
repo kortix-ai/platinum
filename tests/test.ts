@@ -1,0 +1,334 @@
+#!/usr/bin/env bun
+
+import { existsSync } from "node:fs";
+
+/**
+ * Platinum's executable user-flow map.
+ *
+ * This file is the source of truth for what users can do, which surfaces must
+ * agree, which edge cases matter, and which existing suites prove each claim.
+ * It does not replace focused tests. It makes omissions and drift visible.
+ *
+ * Commands:
+ *   bun tests/test.ts validate
+ *   bun tests/test.ts list [surface]
+ *   bun tests/test.ts run offline
+ *   bun tests/test.ts run <suite-id> [suite-id...]
+ *   bun tests/test.ts recorder <flow-id> > /tmp/flow.mjs
+ */
+
+type Surface = "rest" | "web" | "sdk-ts" | "sdk-py" | "cli" | "mcp" | "host" | "edge";
+type Tier = "offline" | "integration" | "development" | "manual";
+type RecorderStep =
+  | { action: "login"; caption: string }
+  | { action: "goto"; path: string; caption: string }
+  | { action: "click"; selector: string; caption: string }
+  | { action: "expect"; selector: string; caption: string };
+
+type Flow = {
+  id: string;
+  journey: string;
+  surfaces: Surface[];
+  suites: string[];
+  edgeCases: string[];
+  recorder?: RecorderStep[];
+  gap?: string;
+};
+
+type Suite = {
+  id: string;
+  tier: Tier;
+  command: string[];
+  cwd?: string;
+  description: string;
+};
+
+const suites: Suite[] = [
+  { id: "flow-contract", tier: "offline", command: ["bun", "tests/test.ts", "validate"], description: "Flow-map invariants and referenced-file checks" },
+  { id: "api-unit", tier: "offline", cwd: "apps/api", command: ["bash", "-lc", "find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | sort | xargs -n1 bun test"], description: "API route, policy, and failure-unit suites" },
+  { id: "edge", tier: "offline", cwd: "apps/edge", command: ["bun", "test"], description: "Preview token and proxy request contracts" },
+  { id: "web-contract", tier: "offline", cwd: "apps/web", command: ["bun", "test", "test"], description: "Web discovery and date contracts" },
+  { id: "sdk-ts", tier: "offline", cwd: "packages/sdk-ts", command: ["bun", "test", "test/unit.test.ts"], description: "TypeScript SDK transport and lifecycle contracts" },
+  { id: "sdk-py", tier: "offline", cwd: "packages/sdk-py", command: ["python3", "-m", "pytest", "tests/test_unit.py"], description: "Python SDK sync/async contracts" },
+  { id: "cli", tier: "offline", cwd: "packages/cli", command: ["bun", "test"], description: "Real CLI subprocess contracts" },
+  { id: "mcp", tier: "offline", cwd: "packages/mcp", command: ["bun", "test"], description: "MCP protocol, confinement, and tool contracts" },
+  { id: "api-integration", tier: "integration", cwd: "apps/api", command: ["bash", "-lc", "find src scripts -name '*.int.test.ts' | sort | xargs -n1 bun test"], description: "API behavior against migrated PostgreSQL" },
+  { id: "sdk-live", tier: "development", command: ["bash", "verify/sdk-parity.sh"], description: "Cross-SDK surface parity; live lifecycle remains env-gated" },
+  { id: "rest-live", tier: "development", command: ["bash", "verify/feature-matrix-e2e.sh"], description: "Development sandbox data-plane lifecycle" },
+  { id: "deep-live", tier: "development", command: ["bash", "verify/e2e-deep.sh"], description: "Development races, boundaries, and orphan checks" },
+  { id: "secrets-live", tier: "development", command: ["bash", "verify/secrets-live-e2e.sh"], description: "Secret projection and plaintext non-disclosure" },
+  { id: "compat-live", tier: "development", command: ["bash", "verify/compat/run.sh"], description: "Daytona and E2B compatibility lifecycle" },
+  { id: "fleet-chaos", tier: "manual", command: ["bash", "verify/stability-e2e.sh"], description: "Host and control-plane restart recovery" },
+];
+
+const flows: Flow[] = [
+  {
+    id: "auth-session",
+    journey: "Sign up, verify, sign in, recover a password, and sign out",
+    surfaces: ["rest", "web"], suites: ["api-unit", "api-integration", "web-contract"],
+    edgeCases: ["closed or allowlisted signup", "invalid and expired verification token", "expired or revoked session", "rate limiting", "OAuth callback rejection"],
+    recorder: dashboard("Account"), gap: "Recorder covers sign-in and account visibility; email delivery and OAuth require dedicated fixtures.",
+  },
+  {
+    id: "cli-auth",
+    journey: "Authorize the CLI in a browser and persist a scoped API key",
+    surfaces: ["rest", "web", "cli"], suites: ["api-unit", "cli"],
+    edgeCases: ["nonce mismatch", "loopback port race", "browser closed", "key mint failure", "revoked key"],
+    recorder: [{ action: "goto", path: "/cli-auth", caption: "open CLI authorization" }, { action: "expect", selector: "body", caption: "authorization result visible" }],
+    gap: "No automated loopback callback fixture yet.",
+  },
+  {
+    id: "organizations",
+    journey: "Create, switch, leave, and delete an organization",
+    surfaces: ["rest", "web", "cli"], suites: ["api-unit", "api-integration"],
+    edgeCases: ["last owner cannot leave", "concurrent owner removal", "active organization deletion", "tombstoned organization", "session cache lag"],
+    recorder: dashboard("Organization"),
+  },
+  {
+    id: "members-invites",
+    journey: "Invite, accept, decline, role-change, and remove organization members",
+    surfaces: ["rest", "web"], suites: ["api-unit", "api-integration"],
+    edgeCases: ["expired invite", "concurrent accept and revoke", "duplicate invite", "zero-owner race", "removed member session revocation"],
+    recorder: dashboard("Organization"), gap: "Email deep-link delivery is not exercised.",
+  },
+  {
+    id: "api-keys",
+    journey: "Create, scope, reveal once, use, and revoke an API key",
+    surfaces: ["rest", "web", "cli"], suites: ["api-unit", "api-integration", "cli"],
+    edgeCases: ["scope escalation", "sandbox subtree escape", "encoded path bypass", "revocation propagation", "secret absent from logs"],
+    recorder: dashboard("API Keys"),
+  },
+  {
+    id: "sandbox-create",
+    journey: "Create a sandbox from a ready template and wait until usable",
+    surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "mcp", "host"], suites: ["api-unit", "api-integration", "sdk-ts", "sdk-py", "mcp", "rest-live"],
+    edgeCases: ["idempotent retry", "name collision", "no capacity", "unhealthy host", "template not ready", "agent false-ready", "caller cancellation", "partial side effects"],
+    recorder: dashboard("Sandboxes"),
+  },
+  {
+    id: "sandbox-inline-image",
+    journey: "Build a missing image template and create a sandbox from it",
+    surfaces: ["rest", "sdk-ts", "sdk-py", "cli", "host"], suites: ["api-unit", "api-integration", "rest-live"],
+    edgeCases: ["concurrent identical image builds", "failed build retry", "client disconnect", "build timeout", "unsupported image"],
+  },
+  {
+    id: "sandbox-lifecycle",
+    journey: "Inspect, rename, stop, start, pause, resume, resize, and delete a sandbox",
+    surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "mcp", "host"], suites: ["api-unit", "api-integration", "sdk-ts", "sdk-py", "mcp", "rest-live", "deep-live"],
+    edgeCases: ["repeated transition", "transition race", "host loss", "failed resize rollback", "delete with live children", "physical teardown lag", "idle auto-stop"],
+    recorder: dashboard("Sandboxes"),
+  },
+  {
+    id: "exec-code-terminal",
+    journey: "Execute commands, run language snippets, and use an interactive terminal",
+    surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "mcp", "host"], suites: ["api-unit", "sdk-ts", "sdk-py", "mcp", "rest-live"],
+    edgeCases: ["timeout", "cancellation", "output truncation", "binary output", "descendant process cleanup", "detached process", "terminal reconnect", "shell missing"],
+    recorder: dashboard("Sandboxes"), gap: "Interactive PTY resize and reconnect lack a browser assertion.",
+  },
+  {
+    id: "files",
+    journey: "Read, write, list, stat, search, replace, watch, and delete guest files",
+    surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "mcp", "host"], suites: ["api-unit", "sdk-ts", "sdk-py", "mcp", "rest-live", "deep-live"],
+    edgeCases: ["path traversal", "missing path", "binary encoding", "range bounds", "write-size limit", "UTF-8 boundary", "watch reconnect", "critical-path deletion"],
+    recorder: dashboard("Sandboxes"),
+  },
+  {
+    id: "snapshots-forks",
+    journey: "Snapshot, restore, clone, fork, and remove snapshots",
+    surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "host"], suites: ["api-unit", "api-integration", "rest-live", "deep-live"],
+    edgeCases: ["snapshot lock contention", "restore race", "name collision", "fork cleanup after failure", "parent delete refusal", "secret inheritance", "crash consistency"],
+    recorder: dashboard("Sandboxes"), gap: "Secret inheritance behavior needs an explicit cross-surface contract.",
+  },
+  {
+    id: "backup-archive-migrate",
+    journey: "Back up, archive, unarchive, restore, and migrate a sandbox",
+    surfaces: ["rest", "sdk-ts", "sdk-py", "cli", "host"], suites: ["api-unit", "api-integration", "deep-live", "fleet-chaos"],
+    edgeCases: ["S3 interruption", "archive redelivery", "corrupt archive", "host loss", "cold target", "policy replay", "long-running 202 response"],
+  },
+  {
+    id: "templates",
+    journey: "Build, derive, inspect, cancel, qualify, and delete templates",
+    surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "host"], suites: ["api-unit", "api-integration", "sdk-ts", "sdk-py", "rest-live"],
+    edgeCases: ["name collision", "cancel race", "host cordoned mid-build", "build fencing", "oversized context", "global scope", "delete while in use"],
+    recorder: dashboard("Templates"),
+  },
+  {
+    id: "volumes",
+    journey: "Create, attach, persist, detach, and delete a volume",
+    surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "host"], suites: ["api-unit", "api-integration", "rest-live"],
+    edgeCases: ["feature disabled", "cross-organization access", "double attach", "delete while attached", "host mismatch", "sandbox teardown"],
+    recorder: dashboard("Volumes"), gap: "The dashboard surface is feature-gated.",
+  },
+  {
+    id: "network-egress",
+    journey: "Set and update allow, deny, proxy, and secret-transform egress rules",
+    surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "mcp", "host"], suites: ["api-unit", "api-integration", "mcp", "deep-live", "secrets-live"],
+    edgeCases: ["invalid CIDR", "DNS rebinding", "SNI mismatch", "update race", "host timeout", "migration replay", "stale nftables rule"],
+    recorder: dashboard("Sandboxes"),
+  },
+  {
+    id: "previews",
+    journey: "Expose a port publicly or privately, browse it, revoke it, and auto-resume",
+    surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "mcp", "edge", "host"], suites: ["api-unit", "edge", "sdk-ts", "sdk-py", "mcp", "rest-live"],
+    edgeCases: ["expired token", "revoked generation", "token carrier conflict", "subresource authentication", "WebSocket authentication", "stopped sandbox wake", "wrong region"],
+    recorder: dashboard("Sandboxes"), gap: "Private preview subresources and WebSockets are a known unimplemented cookie flow.",
+  },
+  {
+    id: "secrets",
+    journey: "Create, rotate, bind, project, unbind, and delete organization secrets",
+    surfaces: ["rest", "web", "sdk-ts", "sdk-py", "cli", "mcp", "host"], suites: ["api-unit", "api-integration", "sdk-ts", "sdk-py", "cli", "mcp", "secrets-live"],
+    edgeCases: ["plaintext in argv", "plaintext in response or logs", "version race", "binding allowlist", "lease expiry", "sandbox deletion", "cross-org access"],
+    recorder: dashboard("Secrets"),
+  },
+  {
+    id: "webhooks-audit",
+    journey: "Subscribe to lifecycle events, retry deliveries, and inspect the audit trail",
+    surfaces: ["rest", "web", "cli"], suites: ["api-unit", "api-integration", "rest-live"],
+    edgeCases: ["bad signature", "duplicate delivery", "retry exhaustion", "disabled endpoint", "SSRF destination", "pagination", "sensitive-field redaction"],
+    recorder: dashboard("Webhooks"),
+  },
+  {
+    id: "billing",
+    journey: "Inspect usage and credits, set spend limits, pay, refund, and auto-top-up",
+    surfaces: ["rest", "web", "cli"], suites: ["api-unit", "api-integration", "cli"],
+    edgeCases: ["zero limit", "concurrent top-up", "duplicate webhook", "negative credits", "refund and dispute", "probation", "hard-limit race"],
+    recorder: dashboard("Billing"), gap: "Recorder is read-only; payment provider mutation needs fixtures.",
+  },
+  {
+    id: "apps-git",
+    journey: "Connect Git, deploy, inspect, update, and remove an app",
+    surfaces: ["rest", "web", "cli"], suites: ["api-unit", "api-integration"],
+    edgeCases: ["feature disabled", "installation revoked", "cross-org repository", "deployment failure", "duplicate webhook", "secret redaction"],
+    recorder: dashboard("Apps"), gap: "No live Git-provider fixture exists.",
+  },
+  {
+    id: "mcp-agent",
+    journey: "Connect an MCP client and safely operate a default or selected sandbox",
+    surfaces: ["rest", "mcp", "sdk-ts"], suites: ["mcp", "sdk-ts", "compat-live"],
+    edgeCases: ["permission omitted", "sandbox confinement", "cancelled create", "default-sandbox single flight", "tool output bound", "path guard", "secret disclosure"],
+  },
+  {
+    id: "compatibility",
+    journey: "Run supported E2B and Daytona client lifecycles",
+    surfaces: ["rest", "sdk-ts", "host"], suites: ["api-unit", "api-integration", "compat-live"],
+    edgeCases: ["unsupported operation returns typed 501", "pagination drift", "timer conversion", "invalid mount", "binary file", "preview lifecycle"],
+  },
+  {
+    id: "admin-fleet",
+    journey: "Inspect hosts, cordon, drain, migrate, recover, and audit operator actions",
+    surfaces: ["rest", "web", "host"], suites: ["api-unit", "api-integration", "fleet-chaos"],
+    edgeCases: ["stale heartbeat", "cordoned build host", "drain cancellation", "host reset", "duplicate guest IP", "all-guests-dead circuit breaker", "operator scope"],
+    recorder: [{ action: "goto", path: "/_admin", caption: "open fleet administration" }, { action: "expect", selector: "body", caption: "fleet state visible" }],
+    gap: "Recorder must use a dedicated admin fixture and remain read-only.",
+  },
+  {
+    id: "docs-status-landing",
+    journey: "Browse landing, docs, status, discovery metadata, themes, and not-found routes",
+    surfaces: ["web", "rest"], suites: ["web-contract", "api-unit"],
+    edgeCases: ["API unavailable at build", "same-origin rewrite", "mobile viewport", "light and dark theme", "404 metadata", "agent discovery negotiation"],
+    recorder: [{ action: "goto", path: "/", caption: "open Platinum" }, { action: "expect", selector: "main", caption: "landing visible" }, { action: "goto", path: "/docs", caption: "open documentation" }, { action: "expect", selector: "body", caption: "documentation visible" }],
+    gap: "Accessibility and cross-browser visual baselines are not implemented.",
+  },
+];
+
+function dashboard(tab: string): RecorderStep[] {
+  return [
+    { action: "login", caption: "sign in" },
+    { action: "click", selector: `text=${tab}`, caption: `open ${tab}` },
+    { action: "expect", selector: `h1:has-text(\"${tab}\")`, caption: `${tab} visible` },
+  ];
+}
+
+function fail(message: string): never {
+  console.error(`flow contract: ${message}`);
+  process.exit(1);
+}
+
+async function validate() {
+  const suiteIds = new Set(suites.map((suite) => suite.id));
+  const flowIds = new Set<string>();
+  const errors: string[] = [];
+
+  for (const flow of flows) {
+    if (flowIds.has(flow.id)) errors.push(`duplicate flow id: ${flow.id}`);
+    flowIds.add(flow.id);
+    if (flow.surfaces.length === 0) errors.push(`${flow.id}: no surfaces`);
+    if (flow.suites.length === 0) errors.push(`${flow.id}: no proving suites`);
+    if (flow.edgeCases.length < 3) errors.push(`${flow.id}: fewer than three edge cases`);
+    for (const suite of flow.suites) if (!suiteIds.has(suite)) errors.push(`${flow.id}: unknown suite ${suite}`);
+    if (flow.surfaces.includes("web") && !flow.recorder) errors.push(`${flow.id}: web flow has no recorder map`);
+    if (flow.gap && !flow.gap.endsWith(".")) errors.push(`${flow.id}: gap must be a sentence`);
+  }
+
+  for (const suite of suites) {
+    if (suite.id === "flow-contract") continue;
+    const cwd = suite.cwd ? `${import.meta.dir}/../${suite.cwd}` : `${import.meta.dir}/..`;
+    if (!existsSync(cwd)) errors.push(`${suite.id}: cwd does not exist: ${suite.cwd ?? "."}`);
+  }
+
+  if (errors.length) fail(errors.join("\n"));
+  const gaps = flows.filter((flow) => flow.gap).length;
+  console.log(`flow contract: ${flows.length} journeys, ${suites.length} suites, ${gaps} explicit gaps`);
+}
+
+function list(surface?: string) {
+  if (surface && !["all", ...new Set(flows.flatMap((flow) => flow.surfaces))].includes(surface)) {
+    fail(`unknown surface ${surface}`);
+  }
+  const selected = !surface || surface === "all" ? flows : flows.filter((flow) => flow.surfaces.includes(surface as Surface));
+  for (const flow of selected) {
+    console.log(`${flow.id.padEnd(25)} ${flow.journey}`);
+    console.log(`  surfaces: ${flow.surfaces.join(", ")} | suites: ${flow.suites.join(", ")}`);
+    if (flow.gap) console.log(`  GAP: ${flow.gap}`);
+  }
+}
+
+async function run(ids: string[]) {
+  if (ids.length === 0) fail("run requires 'offline' or one or more suite ids");
+  const selected = ids[0] === "offline"
+    ? suites.filter((suite) => suite.tier === "offline" && suite.id !== "flow-contract")
+    : ids.map((id) => suites.find((suite) => suite.id === id) ?? fail(`unknown suite ${id}`));
+
+  if (selected.some((suite) => suite.tier === "development")) {
+    const url = process.env.PT_API_URL ?? "";
+    if (url !== "https://api-dev.platinum.dev") fail("development suites require PT_API_URL=https://api-dev.platinum.dev");
+    if (!process.env.PT_QA_API_KEY) fail("development suites require PT_QA_API_KEY; personal CLI profiles are forbidden");
+  }
+  if (selected.some((suite) => suite.tier === "manual") && process.env.PT_ALLOW_FLEET_CHAOS !== "1") {
+    fail("manual fleet suites require PT_ALLOW_FLEET_CHAOS=1");
+  }
+
+  for (const suite of selected) {
+    console.log(`\n==> ${suite.id}: ${suite.description}`);
+    const proc = Bun.spawn(suite.command, {
+      cwd: suite.cwd ? `${import.meta.dir}/../${suite.cwd}` : `${import.meta.dir}/..`,
+      env: { ...process.env, PT_API_URL: process.env.PT_API_URL },
+      stdin: "inherit", stdout: "inherit", stderr: "inherit",
+    });
+    const code = await proc.exited;
+    if (code !== 0) fail(`${suite.id} exited ${code}`);
+  }
+}
+
+function recorder(id: string) {
+  const flow = flows.find((candidate) => candidate.id === id) ?? fail(`unknown flow ${id}`);
+  if (!flow.recorder) fail(`${id} is not a browser flow`);
+  const steps = JSON.stringify(flow.recorder);
+  process.stdout.write(`// Generated from tests/test.ts. Drive only Platinum Development.\n`);
+  process.stdout.write(`export default async function run({ page, log }) {\n`);
+  process.stdout.write(`  const steps = ${steps};\n`);
+  process.stdout.write(`  for (const step of steps) {\n`);
+  process.stdout.write(`    log(step.caption);\n`);
+  process.stdout.write(`    if (step.action === "login") { await page.goto(process.env.DASH_URL + "/dashboard"); await page.waitForSelector('input[placeholder="you@example.com"]', { timeout: 20000 }); await page.fill('input[placeholder="you@example.com"]', process.env.QA_USER); await page.fill('input[type="password"]', process.env.QA_PASS); await page.click('button.btn-platinum'); await page.waitForSelector('text=Templates', { timeout: 30000 }); }\n`);
+  process.stdout.write(`    if (step.action === "goto") await page.goto(process.env.DASH_URL + step.path);\n`);
+  process.stdout.write(`    if (step.action === "click") { await page.waitForSelector(step.selector, { state: "visible", timeout: 30000 }); await page.click(step.selector); }\n`);
+  process.stdout.write(`    if (step.action === "expect") { await page.waitForSelector(step.selector, { state: "visible", timeout: 30000 }); await page.waitForTimeout(1200); }\n`);
+  process.stdout.write(`  }\n}\n`);
+}
+
+const [command = "validate", ...args] = process.argv.slice(2);
+if (command === "validate") await validate();
+else if (command === "list") list(args[0]);
+else if (command === "run") await run(args);
+else if (command === "recorder") recorder(args[0] ?? fail("recorder requires a flow id"));
+else fail(`unknown command ${command}`);

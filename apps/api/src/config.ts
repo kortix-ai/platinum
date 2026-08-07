@@ -593,6 +593,19 @@ export const REGISTRY: Record<string, CfgDef> = {
   // it is marked expired. Stripe sessions themselves expire at 24h; the extra
   // margin covers the async-settlement rails.
   'billing.order_ttl_hours': { type: 'number', default: 72, min: 1, max: 720, category: 'billing', description: 'Hours an unpaid purchase quote stays valid before being marked expired.' },
+  // ── invoices (billingInvoices.ts) ────────────────────────────────────────
+  // Ask Stripe to issue a real, numbered invoice (PDF + hosted page) for every
+  // credit purchase. Purely a document: the grant still comes from the frozen
+  // quote in billing_orders, and the invoice.* webhook events never move money.
+  // ON by default — a customer who paid is entitled to the paperwork.
+  'flags.purchase_invoices': { type: 'boolean', default: true, category: 'flags', description: 'Issue a Stripe invoice (numbered, PDF + hosted page) for each credit purchase. OFF = Checkout collects payment with no invoice document; grants are unaffected either way.' },
+  // Charge auto top-ups THROUGH an invoice (create → finalize → pay) instead of a
+  // bare off-session PaymentIntent, so an automatic recharge produces the same
+  // paperwork a manual purchase does. DEFAULT OFF: this is the live money path,
+  // and the invoice route is three Stripe calls where the PaymentIntent route is
+  // one. Each attempt records which route charged it (topup_attempts.charge_mode),
+  // so flipping this cannot confuse the reaper about an attempt already in flight.
+  'flags.topup_invoices': { type: 'boolean', default: false, category: 'flags', description: 'Charge auto top-ups via a Stripe invoice (create → finalize → pay) so each recharge gets a numbered PDF. OFF = the off-session PaymentIntent path. Only affects attempts started after the flip; in-flight attempts settle on the route that created them.' },
   // ── placement / regions ──────────────────────────────────────────────────
   // The public↔datacenter map used both for scheduling and for the region a user
   // picks. Users only ever see/select the PUBLIC region; a host self-reports a raw
@@ -674,6 +687,8 @@ export const K = {
   TOPUP_MIN_GAP_USD:     'billing.auto_topup_min_gap_usd',
   TOPUP_COOLDOWN_MIN:    'billing.auto_topup_cooldown_minutes',
   ORDER_TTL_HOURS:       'billing.order_ttl_hours',
+  PURCHASE_INVOICES:     'flags.purchase_invoices',
+  TOPUP_INVOICES:        'flags.topup_invoices',
   REGIONS:          'placement.regions',
 } as const;
 
