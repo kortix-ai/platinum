@@ -39,6 +39,10 @@ const state: any = {
   setupCaptureCalls: [] as any[],
   topupSucceeded: [] as any[],
   topupFailed: [] as any[],
+  // Does this PaymentIntent belong to a top-up? Default false — a purchase's PI.
+  isTopupPi: ((pi: any) => !!pi?.metadata?.topup_attempt_id) as (pi: any) => boolean,
+  invoiceUpserts: [] as any[],
+  invoiceRetrieve: (async (id: string) => ({ id, status: 'paid', amount_paid: 5000 })) as (id: string) => Promise<any>,
   refundCalls: [] as any[],
   refundImpl: (async () => {}) as (e: any) => Promise<void>,
   disputeCalls: [] as any[],
@@ -46,6 +50,12 @@ const state: any = {
 
 mock.module('../stripe', () => ({
   getStripe: () => ({
+    // The one upstream read the handler makes: resolving a completed session's
+    // invoice into the object we mirror. state.invoiceRetrieve can throw, which
+    // is how "paperwork must not break a settled grant" is asserted.
+    invoices: {
+      retrieve: async (id: string) => state.invoiceRetrieve(id),
+    },
     webhooks: {
       constructEventAsync: async (payload: any, _sig: string, _secret: string) => {
         state.verifiedPayload = payload;
@@ -86,8 +96,19 @@ mock.module('../paymentMethods', () => ({
 }));
 
 mock.module('../autoTopup', () => ({
-  reconcileTopupSucceeded: async (pi: any, ev: string) => { state.topupSucceeded.push([pi?.id, ev]); },
-  reconcileTopupFailed: async (pi: any, ev: string) => { state.topupFailed.push([pi?.id, ev]); },
+  // Both reconcilers decide for THEMSELVES whether a PaymentIntent belongs to a
+  // top-up (metadata, else the attempt row's stripe_payment_intent_id — an
+  // invoice-charged top-up has no metadata on its PI). The mock mirrors that: a
+  // PI the org has no attempt for is a no-op, exactly like the real function.
+  reconcileTopupSucceeded: async (pi: any, ev: string) => { if (state.isTopupPi(pi)) state.topupSucceeded.push([pi?.id, ev]); },
+  reconcileTopupFailed: async (pi: any, ev: string) => { if (state.isTopupPi(pi)) state.topupFailed.push([pi?.id, ev]); },
+  // The webhook asks whether a failed PaymentIntent belongs to a top-up before
+  // auditing it as a failed purchase. Driven per test via state.isTopupPi.
+  isTopupPaymentIntent: async (pi: any) => state.isTopupPi(pi),
+}));
+
+mock.module('../billingInvoices', () => ({
+  upsertInvoice: async (inv: any, hint: any) => { state.invoiceUpserts.push([inv?.id, hint?.source ?? null]); return 'org_a'; },
 }));
 
 mock.module('../refunds', () => ({
@@ -130,6 +151,9 @@ beforeEach(() => {
   state.setupCaptureCalls = [];
   state.topupSucceeded = [];
   state.topupFailed = [];
+  state.isTopupPi = (pi: any) => !!pi?.metadata?.topup_attempt_id;
+  state.invoiceUpserts = [];
+  state.invoiceRetrieve = async (id: string) => ({ id, status: 'paid', amount_paid: 5000 });
   state.refundCalls = [];
   state.refundImpl = async () => {};
   state.disputeCalls = [];
@@ -573,7 +597,7 @@ test('payment_intent.succeeded WITH topup_attempt_id reconciles the attempt', as
   expect(state.adjustCalls).toHaveLength(0);      // the grant happens inside autoTopup
 });
 
-test('payment_intent.succeeded WITHOUT topup_attempt_id is ignored (purchases grant via the session)', async () => {
+test('payment_intent.succeeded for a PaymentIntent that is not a top-up grants nothing (purchases grant via the session)', async () => {
   state.event = { id: 'evt_pi2', type: 'payment_intent.succeeded', data: { object: { id: 'pi_10', metadata: { org_id: 'org_a' } } } };
   await post(makeApp(), '{}');
   expect(state.topupSucceeded).toHaveLength(0);
@@ -592,6 +616,43 @@ test('payment_intent.payment_failed for a one-off purchase audits with the org a
   await post(makeApp(), '{}');
   expect(state.topupFailed).toHaveLength(0);
   expect(auditActions()).toContain('billing.payment_failed');
+});
+
+// ── invoices (paperwork, never money) ─────────────────────────────────────
+
+test('every invoice.* event records the invoice and grants NOTHING', async () => {
+  // The trap this guards: invoice.paid fires for the SAME money the checkout
+  // session already granted. Granting here too would double every purchase.
+  for (const type of ['invoice.created', 'invoice.finalized', 'invoice.paid',
+                      'invoice.payment_failed', 'invoice.voided', 'invoice.marked_uncollectible']) {
+    state.invoiceUpserts = [];
+    state.adjustCalls = [];
+    state.event = { id: `evt_${type}`, type, data: { object: { id: 'in_1', status: 'paid', amount_paid: 5000, metadata: { org_id: 'org_a' } } } };
+    const r = await post(makeApp(), '{}');
+    expect(r.status).toBe(200);
+    expect(state.invoiceUpserts).toEqual([['in_1', null]]);
+    expect(state.adjustCalls).toHaveLength(0);
+  }
+});
+
+test('a completed checkout records its invoice as a purchase, after the grant', async () => {
+  // Recorded directly off the session too, not only via invoice.* — those events
+  // only arrive if the Stripe endpoint subscribes to them, which is a dashboard
+  // setting. Without this, a correctly-working deploy could show an empty
+  // Invoices tab and no error anywhere.
+  state.order = ORDER;
+  state.event = sessionEvent({ invoice: 'in_9' }, 'evt_inv');
+  const r = await post(makeApp(), '{}');
+  expect(r.status).toBe(200);
+  expect(state.adjustCalls).toHaveLength(1);                  // the grant still happened
+  expect(state.invoiceUpserts).toEqual([['in_9', 'purchase']]);
+});
+
+test('a checkout with no invoice makes no invoice call at all', async () => {
+  state.order = ORDER;
+  state.event = sessionEvent({}, 'evt_noinv');
+  await post(makeApp(), '{}');
+  expect(state.invoiceUpserts).toHaveLength(0);
 });
 
 // ── refunds / disputes routing ────────────────────────────────────────────

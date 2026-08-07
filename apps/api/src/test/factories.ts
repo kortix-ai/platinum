@@ -139,6 +139,7 @@ export async function cleanupOrg(pg: PG, orgId: string): Promise<void> {
   await pg`DELETE FROM topup_attempts           WHERE org_id = ${orgId}`;
   await pg`DELETE FROM billing_payment_methods  WHERE org_id = ${orgId}`;
   await pg`DELETE FROM billing_refund_requests  WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM billing_invoices         WHERE org_id = ${orgId}`;
   await pg`DELETE FROM billing_orders           WHERE org_id = ${orgId}`;
   await pg`DELETE FROM billing_customers        WHERE org_id = ${orgId}`;
   await pg`DELETE FROM credit_accounts          WHERE org_id = ${orgId}`;
