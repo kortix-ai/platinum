@@ -220,11 +220,17 @@ dbTest('a tenant retrying a broken Dockerfile cannot fake a melting host', async
     expect(evaluate(g.metrics, cfg, Number.MAX_SAFE_INTEGER, g.cordonedDetail).map((a) => a.key))
       .not.toContain('host_error_spike');
 
-    // But OUR errors on the same host still spike, exactly as before.
+    // But a genuine HOST-HEALTH error on the same host still spikes.
+    //
+    // Deliberately a self_test_fail, not a build failure: build_failed_terminal
+    // is a per-sandbox WORKLOAD outcome and is now excluded from fleet health by
+    // HOST_HEALTH_KINDS — which is the whole point. The old version of this test
+    // used it and would have kept passing while a tenant's builds still counted
+    // as the host melting down.
     for (let i = 0; i < 12; i++) {
       await pg!`INSERT INTO host_events (id, host_id, kind, severity, message, ts)
-                VALUES (${`he_err_${Date.now()}_${i}`}, ${hostId}, 'build_failed_terminal', 'error',
-                        ${'template.build_from_context: podman build: exit status 125'}, now())`;
+                VALUES (${`he_err_${Date.now()}_${i}`}, ${hostId}, 'self_test_fail', 'error',
+                        ${'host self-test failed: TAP create returned EPERM'}, now())`;
     }
     const g2 = await gather(pg!, cfg);
     expect(g2.metrics.hostErrorSpike, 'our own errors must still spike')

@@ -188,6 +188,10 @@ const CHECK_KEYS = [
 function makeSql(script: Outcome[], fallback: Outcome = 'ok') {
   const calls: string[] = [];
   const fn: any = (strings: TemplateStringsArray, ..._v: any[]) => {
+    // See makeKeyedSql: `sql` is a tagged template AND a callable value-list
+    // builder. Not modelling the second form makes every query that uses it
+    // reject, which reads as a DB failure the test never intended.
+    if (!Array.isArray((strings as any)?.raw)) return { __fragment: strings } as any;
     calls.push(strings.join('?').replace(/\s+/g, ' ').trim());
     const o = calls.length <= script.length ? script[calls.length - 1] : fallback;
     if (o === 'fail') return Promise.reject(new Error('ECONNREFUSED'));
@@ -220,6 +224,11 @@ function makeKeyedSql(opts: { probes?: Outcome[]; checks?: Record<string, Outcom
     return Promise.resolve(o.rows);
   };
   const fn: any = (strings: TemplateStringsArray, ..._v: any[]) => {
+    // postgres.js `sql` is ALSO callable: sql(array) builds a value list, and
+    // gather() uses it for the host-health kind filter. Called that way there is
+    // no TemplateStringsArray — model it, or every query using it throws and the
+    // whole check array fails for a reason that has nothing to do with the test.
+    if (!Array.isArray((strings as any)?.raw)) return { __fragment: strings } as any;
     const q = strings.join('?').replace(/\s+/g, ' ').trim();
     calls.push(q);
     if (q === 'select 1') return serve(probes[probeN++] ?? 'ok');

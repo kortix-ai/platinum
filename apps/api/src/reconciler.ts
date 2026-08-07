@@ -1421,6 +1421,8 @@ async function cycle(): Promise<void> {
         SELECT host_id, count(*) AS n
           FROM host_events
          WHERE severity = 'error'
+           -- HOST_HEALTH_KINDS, kept literal here because this is a drizzle
+           -- template and pinned to the shared list by a test (hostHealthKinds.test.ts)
            AND kind IN ('self_test_fail', 'host_lost', 'proxy_unreachable')
            AND ts > NOW() - INTERVAL '5 minutes'
          GROUP BY host_id
@@ -1523,11 +1525,37 @@ async function cycle(): Promise<void> {
   //   UNCORDON: a cordoned host that recovered — no stuck boots AND disk < 82
   //             (hysteresis so it can't flap around the threshold).
   {
+    // Measured from THIS BOOT ATTEMPT, not from the row's age.
+    //
+    // s.created_at is when the sandbox was first created, which is not "how long
+    // this host has been trying to boot it", and the difference cordons healthy
+    // hosts:
+    //
+    //   - our own seed baker inserts builder rows as 'provisioning', host-pinned,
+    //     internal_ip NULL — and then waits 300s for them by design (a cold-boot
+    //     8 GiB image with a first-time CAS materialize from S3). The CP was
+    //     cordoning the host at 90s for work it is deliberately waiting 300s for.
+    //   - a re-homed boot retry sets state='provisioning', internal_ip=NULL on an
+    //     EXISTING row whose created_at is the original create time — already
+    //     older than 90s before the new host has done anything at all. Two of
+    //     those landing together cordoned a healthy receiving host instantly:
+    //     cordon contagion from a sick host to a good one.
+    //
+    // Anchored to the live host_command that is driving the boot, so the clock
+    // starts when THIS host picked the work up. A row with no live command is
+    // still counted on its own age — that is the genuinely orphaned case, and
+    // dropping it would blind the detector to the 2026-07-21 shape (boots slow,
+    // not failed; zero failed_start; every command inside its own window).
     const stuckBootsExpr = sql`(SELECT count(*) FROM ${sandboxes} s
              WHERE s.host_id = h.id AND s.deleted_at IS NULL
                AND s.state IN ('starting','provisioning')
                AND s.internal_ip IS NULL
-               AND s.created_at < NOW() - INTERVAL '90 seconds')::int`;
+               AND COALESCE(
+                     (SELECT MAX(COALESCE(hc.picked_at, hc.created_at))
+                        FROM ${hostCommands} hc
+                       WHERE hc.sandbox_id = s.id
+                         AND hc.status IN ('pending','in_progress')),
+                     s.created_at) < NOW() - INTERVAL '90 seconds')::int`;
     const cordoned = await db.execute(sql`
       WITH health AS (
         SELECT h.id, ${stuckBootsExpr} AS stuck_boots,

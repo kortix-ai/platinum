@@ -21,6 +21,7 @@
 import os from 'node:os';
 import postgres from 'postgres';
 import { initObservability, captureMessage, observabilityEnabled, flushSentry } from '../src/observability';
+import { HOST_HEALTH_KINDS } from '../src/hostHealthKinds';
 
 export type Severity = 'critical' | 'warning';
 
@@ -297,9 +298,17 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     // A per-host error-event spike is the fingerprint of a host melting down
     // (the 2026-07-21 storm emitted 362 cmd_failed on one host). max-over-hosts
     // so ONE bad host trips it regardless of how healthy the rest are.
+    // Scoped to HOST_HEALTH_KINDS, the same allow-list the reconciler's
+    // auto-drain uses. Without it this counted raw severity='error' and so
+    // counted the per-sandbox WORKLOAD kinds the drain deliberately excludes by
+    // name — a tenant retrying a broken Dockerfile eight times in five minutes
+    // read as "host melting down" and sent someone hunting archive storms for a
+    // missing pnpm. One list, two consumers, no drift: the next per-sandbox
+    // error kind anyone adds is excluded from both for free.
     ['hostErrorSpike', sql`SELECT COALESCE(max(cnt), 0)::int AS n FROM (
         SELECT count(*) AS cnt FROM host_events
          WHERE severity = 'error' AND ts > now() - make_interval(mins => 5)
+           AND kind IN ${sql(HOST_HEALTH_KINDS as unknown as string[])}
          GROUP BY host_id) x`],
     // ONE error class repeating fleet-wide for an hour. Grouped by the first 60
     // chars of the message so "transfer: … Permission denied" collapses into a
@@ -308,6 +317,7 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     ['recurringFailure', sql`SELECT COALESCE(max(cnt), 0)::int AS n FROM (
         SELECT count(*) AS cnt FROM host_events
          WHERE severity = 'error' AND ts > now() - make_interval(mins => 60)
+           AND kind IN ${sql(HOST_HEALTH_KINDS as unknown as string[])}
          GROUP BY left(message, 60)) x`],
     // A host the reconciler auto-cordoned, or one whose ACTUAL disk-used (not
     // just allocation) crossed the danger band — either means it can't safely
