@@ -4431,15 +4431,23 @@ func reserveIPsFromLiveCH() {
 // Capacity is not a concern: the pool is a /24 (~254) per host and the
 // resumable set is the running plus stopped population, measured at 47-94 per
 // host in production.
-// stoppedIPOwner maps a reserved pool index to the sandbox that owns it, for
-// addresses reserved from stop-snap metadata rather than from a live
-// hypervisor. Guarded by ipMu, like usedIPs.
+// stoppedIPOwner maps a reserved pool index to EVERY stopped sandbox whose own
+// stop-snap claims it. Guarded by ipMu, like usedIPs.
 //
 // Without it a reservation is anonymous, and reclaimGuestIP cannot tell "this
 // address is held by a DIFFERENT sandbox" (refuse — a duplicate guest IP is the
 // 2026-08-05 outage) from "this address is being held FOR this sandbox" (allow —
 // it is the whole point of holding it).
-var stoppedIPOwner = map[int]string{}
+//
+// A SET, not one owner: an address is reused over a host's lifetime, so many
+// stopped sandboxes legitimately carry the same one in their stop-meta. Prod
+// had NINE stopped boxes claiming 10.42.1.14 on one host. Keeping a single
+// owner meant the last directory walked won and the other eight were refused
+// their own address — the very regression this map was added to fix, just
+// narrower. Only one of them can ultimately have it; whichever resumes first
+// takes it and the rest are re-placed by the CP (see the ipHeldByLiveNeighbour
+// path in api/sandboxes.ts), which preserves their memory image on another host.
+var stoppedIPOwner = map[int]map[string]struct{}{}
 
 func reserveIPsFromStoppedSnaps() {
 	entries, err := os.ReadDir(filepath.Join(dataRoot, "vms"))
@@ -4485,7 +4493,10 @@ func reserveIPsFromStoppedSnaps() {
 		// hypervisor or in-flight allocation)") — which breaks the very resume
 		// this reservation exists to protect. Seen in prod within an hour of the
 		// first roll.
-		stoppedIPOwner[idx] = e.Name()
+		if stoppedIPOwner[idx] == nil {
+			stoppedIPOwner[idx] = map[string]struct{}{}
+		}
+		stoppedIPOwner[idx][e.Name()] = struct{}{}
 		ipMu.Unlock()
 	}
 	log.Printf("[host-agent] reserved %d guest IP(s) held by stopped-but-resumable sandboxes (%d unparseable)", reserved, skipped)

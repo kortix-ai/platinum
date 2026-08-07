@@ -639,10 +639,15 @@ func reclaimGuestIP(sandboxID, ip string) (int, error) {
 	// back. Anything else keeps the existing refusal: a duplicate guest IP is the
 	// 2026-08-05 outage, where DNS resolves, TCP dies, and the user reads it as
 	// "no internet".
-	if owner, ok := stoppedIPOwner[idx]; ok && owner == sandboxID {
-		delete(stoppedIPOwner, idx)
-		usedIPs[idx] = true
-		return idx, nil
+	if owners, ok := stoppedIPOwner[idx]; ok {
+		if _, mine := owners[sandboxID]; mine {
+			// Taken for real now: drop every claimant, so a sibling that also
+			// carries this address in its stop-meta hits the normal refusal and
+			// is re-placed rather than colliding with the VM now using it.
+			delete(stoppedIPOwner, idx)
+			usedIPs[idx] = true
+			return idx, nil
+		}
 	}
 	if usedIPs[idx] && !self {
 		if holder != "" {
