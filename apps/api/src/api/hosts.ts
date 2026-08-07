@@ -10,7 +10,7 @@ import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { isKnownDatacenter, isPublicRegion } from '../regions';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion, isBenignCommandFailure } from '../buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, buildLogsForCompletion, isBenignCommandFailure } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames } from '../seedBaker';
 import { sha256Hex, b32 } from '../crypto';
@@ -2382,7 +2382,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (!isDone && ratified.length && isBuildOp(origCmd?.op)) {
         const { recordHostEvent } = await import('../hostEvents');
         recordHostEvent({
-          hostId, sandboxId: origCmd?.sandboxId ?? null, kind: 'build_failed_terminal', severity: 'error',
+          hostId, sandboxId: origCmd?.sandboxId ?? null, kind: 'build_failed_terminal',
+          // A tenant's own RUN step exiting non-zero is normal traffic, not an
+          // incident: it must stay in the timeline but must NOT feed
+          // host_error_spike / recurring_failure, which exist to catch a host
+          // melting down. Ours (podman exit 125, ENOSPC, host lost) stays error.
+          severity: isTenantBuildFault(body.errorMessage, (body.result as any)?.buildLogs) ? 'warn' : 'error',
           message: `${origCmd?.op}: build failed after ${attemptsAfter} attempt(s)` +
             (buildTerminal ? ' (terminal — not retried)' : ' (retries exhausted)'),
           context: { commandId: origCmd?.id, op: origCmd?.op, attempts: attemptsAfter, terminal: buildTerminal, templateId: r.templateId },

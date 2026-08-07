@@ -118,6 +118,40 @@ export const TERMINAL_BUILD_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; 
   { name: 'run_step_not_found', re: /while running runtime: exit status 12[67]\b/, sample: 'while running runtime: exit status 127' },
 ];
 
+/**
+ * Did the build fail because the TENANT'S OWN command failed, rather than
+ * because our infrastructure could not run it?
+ *
+ * The builder prints exactly one line when a RUN step exits non-zero:
+ *
+ *   Error: building at STEP "RUN ...": while running runtime: exit status 127
+ *
+ * That is the tenant's command, in the tenant's Dockerfile, exiting non-zero.
+ * It is normal traffic, not an incident — and on 2026-08-07 it was recorded as
+ * severity='error', which feeds host_error_spike ("a host emitted 8 error
+ * events in 5m — host melting down") and recurring_failure. Eight retries of one
+ * broken Dockerfile would have paged us claiming a host was melting down.
+ *
+ * The complement matters just as much: podman exiting 125 means it could not
+ * CREATE the build container at all — our host config — and MUST stay an error.
+ * That is precisely how the missing unqualified-search-registries surfaced the
+ * same day (#499).
+ *
+ * Echoed Dockerfile instructions are stripped first, for the 2026-08-05 reason:
+ * the builder echoes each STEP before running it, so a customer's own guard
+ * clause containing this text is their source, not our output.
+ *
+ * ONE definition, used by both the host-event severity (api/hosts.ts) and the
+ * build_failed alert query (scripts/alert-cron.ts). They are asserted to agree
+ * in buildRetry.test.ts — two copies of this rule would drift.
+ */
+export const TENANT_RUN_STEP_FAILURE = /while running runtime: exit status/;
+
+export function isTenantBuildFault(errorMessage?: string | null, buildLogs?: string | null): boolean {
+  const logs = stripEchoedDockerfile(buildLogs ?? '');
+  return TENANT_RUN_STEP_FAILURE.test(logs) || TENANT_RUN_STEP_FAILURE.test(errorMessage ?? '');
+}
+
 export function isTerminalBuildFailure(errorMessage?: string | null, buildLogs?: string | null): boolean {
   const s = `${errorMessage ?? ''}\n${stripEchoedDockerfile(buildLogs ?? '')}`.toLowerCase();
   return TERMINAL_BUILD_PATTERNS.some((p) => p.re.test(s));

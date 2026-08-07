@@ -16,7 +16,7 @@
 import { test, expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
-import { makeTemplate } from './test/factories';
+import { makeTemplate, makeHost } from './test/factories';
 import { gather, readConfig, evaluate, markCordonsAnnounced, markBuildFailuresAnnounced } from '../scripts/alert-cron';
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -191,6 +191,51 @@ dbTest('a TRANSIENT cordon still alerts — slow_boot and disk_pressure self-hea
 // host stays permanently silent the next time it is cordoned — a far worse
 // failure than a duplicate page. Source-guarded because each lives in a
 // different subsystem and the int suite cannot drive all three.
+dbTest('a tenant retrying a broken Dockerfile cannot fake a melting host', async () => {
+  // host_error_spike fires at 8 error events from one host in 5 minutes and
+  // says "host melting down — e.g. an archive/backup storm". recurring_failure
+  // fires at 20/hour. Both count severity='error' host_events.
+  //
+  // build_failed_terminal used to be severity='error' unconditionally, so a
+  // tenant hammering deploy on a Dockerfile with a typo would have paged us
+  // claiming their host was melting down. Their failures are 'warn' now: still
+  // in the timeline, invisible to fleet-health alerting.
+  const hostId = await makeHost(pg!, { state: 'ready' });
+  // Measure the DELTA: this suite shares a database, so other fixtures may have
+  // left error events behind. What must hold is that OUR twelve add nothing.
+  const before = await gather(pg!, readConfig({}));
+  try {
+    for (let i = 0; i < 12; i++) {
+      await pg!`INSERT INTO host_events (id, host_id, kind, severity, message, ts)
+                VALUES (${`he_warn_${Date.now()}_${i}`}, ${hostId}, 'build_failed_terminal', 'warn',
+                        ${'template.build_from_context: build failed after 1 attempt(s) (terminal — not retried)'},
+                        now())`;
+    }
+    const cfg = readConfig({});
+    const g = await gather(pg!, cfg);
+    expect(g.metrics.hostErrorSpike, '12 tenant build failures must not read as a melting host')
+      .toBe(before.metrics.hostErrorSpike);
+    expect(g.metrics.recurringFailure, 'nor as a recurring fleet failure')
+      .toBe(before.metrics.recurringFailure);
+    expect(evaluate(g.metrics, cfg, Number.MAX_SAFE_INTEGER, g.cordonedDetail).map((a) => a.key))
+      .not.toContain('host_error_spike');
+
+    // But OUR errors on the same host still spike, exactly as before.
+    for (let i = 0; i < 12; i++) {
+      await pg!`INSERT INTO host_events (id, host_id, kind, severity, message, ts)
+                VALUES (${`he_err_${Date.now()}_${i}`}, ${hostId}, 'build_failed_terminal', 'error',
+                        ${'template.build_from_context: podman build: exit status 125'}, now())`;
+    }
+    const g2 = await gather(pg!, cfg);
+    expect(g2.metrics.hostErrorSpike, 'our own errors must still spike')
+      .toBeGreaterThan(before.metrics.hostErrorSpike);
+    expect(g2.metrics.hostErrorSpike).toBeGreaterThanOrEqual(8);
+  } finally {
+    await pg!`DELETE FROM host_events WHERE host_id = ${hostId}`;
+    await pg!`DELETE FROM hosts WHERE id = ${hostId}`;
+  }
+});
+
 dbTest('THE 14:05 INCIDENT: a tenant\'s broken Dockerfile does NOT page us', async () => {
   // Verbatim from prod. The tenant ran `pnpm install` on node:22-bookworm-slim,
   // which has no pnpm. Their bug, their build, their fix — and it paged us as a

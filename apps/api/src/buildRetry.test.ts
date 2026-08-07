@@ -6,7 +6,7 @@
 // customer-visible build-failure rate returns; these assertions catch that.
 
 import { test, expect, describe } from 'bun:test';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion, TERMINAL_BUILD_PATTERNS } from './buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion, TERMINAL_BUILD_PATTERNS, isTenantBuildFault, TENANT_RUN_STEP_FAILURE } from './buildRetry';
 
 test('build retry budget is >1 (never silently reverts to no-retry)', () => {
   expect(BUILD_MAX_ATTEMPTS).toBeGreaterThan(1);
@@ -440,5 +440,58 @@ describe('a RUN step that cannot start is the tenant\'s bug, and is terminal', (
       'STEP 4/9: RUN echo ok',
     ].join('\n');
     expect(isTerminalBuildFailure(null, echoed)).toBe(false);
+  });
+});
+
+// ── whose fault was it? ──────────────────────────────────────────────────────
+describe('isTenantBuildFault separates their broken Dockerfile from our broken host', () => {
+  const THEIRS = 'Error: building at STEP "RUN sh -lc pnpm install": while running runtime: exit status 127';
+  const OURS = [
+    'STEP 1/7: FROM nginx:1.27-alpine',
+    'Error: creating build container: short-name "nginx:1.27-alpine" did not resolve to an alias',
+    '[build failed] podman build: exit status 125',
+  ].join('\n');
+
+  test('a tenant RUN step exiting non-zero is theirs', () => {
+    expect(isTenantBuildFault(null, THEIRS)).toBe(true);
+    expect(isTenantBuildFault('podman build: exit status 127', null)).toBe(false); // the wrapper alone is not the signal
+  });
+
+  test('podman exit 125 is OURS and must never be downgraded', () => {
+    // This is the one that must keep paging: it means podman could not create
+    // the build container at all. Misfiling it as the tenant's fault would have
+    // silenced the 2026-08-07 registries outage entirely.
+    expect(isTenantBuildFault(null, OURS)).toBe(false);
+    expect(isTenantBuildFault('podman build: exit status 125', OURS)).toBe(false);
+  });
+
+  test('ENOSPC and a lost host stay ours', () => {
+    expect(isTenantBuildFault(null, 'write /var/lib/containers: no space left on device')).toBe(false);
+    expect(isTenantBuildFault('host went away mid-build', null)).toBe(false);
+  });
+
+  test('the echoed-Dockerfile trap does not misfile OUR failure as theirs', () => {
+    // A customer guard clause printing the marker must not make an infra
+    // failure look like the tenant's fault — that would silence a real page.
+    const echoedThenOurs = [
+      'STEP 2/9: RUN sh -c \'true || echo "while running runtime: exit status 1"\'',
+      'Error: creating build container: short-name "x" did not resolve to an alias',
+      '[build failed] podman build: exit status 125',
+    ].join('\n');
+    expect(isTenantBuildFault(null, echoedThenOurs)).toBe(false);
+  });
+
+  test('ONE definition — the alert query and the event severity use the same rule', () => {
+    // These live in two files and two languages; two copies would drift, and a
+    // drift means either a tenant's Dockerfile pages us or a real outage goes
+    // silent. The alert's SQL must embed this exact source of truth.
+    const alertSrc = require('fs').readFileSync('scripts/alert-cron.ts', 'utf8');
+    expect(alertSrc, 'alert-cron must filter on the same phrase as isTenantBuildFault')
+      .toContain('while running runtime: exit status');
+
+    const hostsSrc = require('fs').readFileSync('src/api/hosts.ts', 'utf8');
+    expect(hostsSrc, 'the host-event severity must be derived, not hardcoded to error')
+      .toContain('isTenantBuildFault(');
+    expect(TENANT_RUN_STEP_FAILURE.source).toContain('while running runtime: exit status');
   });
 });
