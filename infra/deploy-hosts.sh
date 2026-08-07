@@ -209,6 +209,36 @@ for H in "${HOSTS[@]}"; do
       sudo /opt/platinum/infra/scripts/ensure-host-netfilter.sh
     fi
 
+    # -- drain long ops BEFORE the restart --------------------------------
+    # Restarting the agent kills its child processes, and archive / backup /
+    # template-build run for MINUTES: a multi-GB tar + S3 upload three minutes
+    # in loses all of it. They are marked retryable and do re-run, so nothing is
+    # lost permanently -- but the tenant waits for the whole thing twice, which
+    # is a self-inflicted inconvenience. Rolling three hosts on 2026-08-07
+    # killed 5 archives and 1 backup mid-flight.
+    #
+    # Detected on the host itself, so no CP round-trip and no admin token: these
+    # ops are identifiable child processes. Wait for them, BOUNDED, then roll
+    # regardless -- a deploy must never be blocked forever by one slow archive,
+    # and the retry path is still the backstop.
+    for drain_i in \$(seq 1 30); do
+      # Bracketed first letters so the pattern cannot match the pgrep command
+      # line itself -- without this the probe always counts 1 and every roll
+      # waits the full window for a host that is completely idle.
+      busy=\$(pgrep -fc '[t]ar .*archive|[z]std .*archive|[t]emplate-from-docker|[p]odman build|[p]odman pull' 2>/dev/null || true)
+      [ -z "\$busy" ] && busy=0
+      if [ "\$busy" -eq 0 ]; then
+        [ "\$drain_i" -gt 1 ] && echo "    drain: long ops finished, rolling"
+        break
+      fi
+      if [ "\$drain_i" -eq 30 ]; then
+        echo "    drain: \$busy long op still running after 300s - rolling anyway, it retries"
+        break
+      fi
+      echo "    drain: waiting for \$busy long op to finish before the restart"
+      sleep 10
+    done
+
     # ── health-gated restart ──────────────────────────────────────────────
     pre_ch=\$(pgrep -cf cloud-hypervisor || echo 0)
     restart_epoch=\$(date +%s)
