@@ -1043,7 +1043,41 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // there is no way to see decay coming or to confirm the plumbing works.
       if (typeof body.devEntries === 'number') md.devEntries = body.devEntries;
       md.cpu_used_at = new Date().toISOString();
-      upd.metadata = md;
+
+      // Write ONLY WHAT THIS BEAT CHANGED, merged atomically. Never replace the
+      // whole blob.
+      //
+      // `md` was seeded from a read taken earlier in this handler, so assigning
+      // it back wholesale silently reverts every key any OTHER writer set in
+      // between — and thirteen code paths write hosts.metadata with an atomic
+      // `||` merge (cordons, edgeOk, proxyMisses, probation, devEntries…). With
+      // a heartbeat every ~15s, a cordon had seconds to live.
+      //
+      // PROD 2026-08-06: .124 was cordoned for a decayed /dev, and its cordon
+      // keys VANISHED — not set to false, gone — with no host_uncordoned event
+      // and no reconciler log line, because nothing "cleared" it: a heartbeat
+      // simply wrote back a blob that predated it. The quarantined box returned
+      // itself to the schedulable pool and took 24 of the next 125 placements.
+      // Every cordon-based containment shipped today rests on this being fixed.
+      //
+      // The same file already conceded this race for secretsV and moved that
+      // value out to its own column; the rest of the blob was left behind.
+      const before = (cur?.md ?? {}) as Record<string, unknown>;
+      const changed: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(md)) {
+        if (JSON.stringify(v) !== JSON.stringify(before[k])) changed[k] = v;
+      }
+      // Keys this beat deliberately REMOVED (the cgroup-isolation uncordon path
+      // above strips its own keys). Those must be subtracted, not merged.
+      const removed = Object.keys(before).filter((k) => !(k in md));
+      if (removed.length || Object.keys(changed).length) {
+        let expr = sql`COALESCE(metadata, '{}'::jsonb)`;
+        for (const k of removed) expr = sql`${expr} - ${k}::text`;
+        if (Object.keys(changed).length) {
+          expr = sql`${expr} || ${JSON.stringify(changed)}::jsonb`;
+        }
+        upd.metadata = expr;
+      }
     }
     await db.update(hosts).set(upd).where(eq(hosts.id, id));
 
