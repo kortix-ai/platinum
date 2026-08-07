@@ -41,7 +41,8 @@ import {
   billingAudit, getOrderById, getOrderBySession, markOrderState, type BillingOrder,
 } from '../billingOrders';
 import { captureCardFromCheckoutSession, captureCardFromSetupSession } from '../paymentMethods';
-import { reconcileTopupFailed, reconcileTopupSucceeded } from '../autoTopup';
+import { isTopupPaymentIntent, reconcileTopupFailed, reconcileTopupSucceeded } from '../autoTopup';
+import { upsertInvoice } from '../billingInvoices';
 import { maybeEvaluateOrg } from '../tierUpgrade';
 import {
   handleDisputeClosed, handleDisputeCreated, handleDisputeFundsReinstated,
@@ -381,6 +382,30 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
   });
 }
 
+/**
+ * Record the invoice Stripe raised for a completed Checkout session.
+ *
+ * Redundant with the invoice.* handlers ON PURPOSE. Those only fire if the webhook
+ * endpoint is subscribed to invoice events, which is a setting in the Stripe
+ * dashboard rather than something this deploy controls — and an endpoint listening
+ * for a hand-picked list of events would otherwise show every customer an empty
+ * Invoices tab with no error anywhere. One retrieve per purchase, best-effort:
+ * paperwork must never turn a settled grant into a Stripe retry.
+ */
+async function recordSessionInvoice(session: any): Promise<void> {
+  const invoiceId = typeof session?.invoice === 'string' ? session.invoice : (session?.invoice?.id ?? null);
+  if (!invoiceId) return;                                   // invoice_creation off, or an older session
+  try {
+    const inv: any = await getStripe().invoices.retrieve(invoiceId);
+    await upsertInvoice(inv, {
+      source: 'purchase',
+      orderId: typeof session?.metadata?.order_id === 'string' ? session.metadata.order_id : null,
+    });
+  } catch (e: any) {
+    console.warn(`[stripe] could not record invoice ${invoiceId} for session ${session?.id}: ${e?.message ?? e}`);
+  }
+}
+
 /** Card capture is best-effort AFTER the grant: a failure here must not turn a
  *  webhook whose credit already landed into an endless Stripe retry.
  *
@@ -446,6 +471,7 @@ export async function stripeWebhookHandler(c: Context): Promise<Response> {
           await grantFromCheckoutSession(event);
           // Legacy only: sessions created before purchases stopped saving cards.
           await captureCardBestEffort(s);
+          await recordSessionInvoice(s);
         }
         break;
       }
@@ -454,6 +480,7 @@ export async function stripeWebhookHandler(c: Context): Promise<Response> {
       case 'checkout.session.async_payment_succeeded': {
         await grantFromCheckoutSession(event);
         await captureCardBestEffort(event.data.object);
+        await recordSessionInvoice(event.data.object);
         break;
       }
       case 'checkout.session.async_payment_failed': {
@@ -480,14 +507,18 @@ export async function stripeWebhookHandler(c: Context): Promise<Response> {
       // ── auto top-up (off-session) ──────────────────────────────────────
       // These are PaymentIntent events, not Checkout Session events, so the grant
       // path above cannot see them at all.
+      // metadata.topup_attempt_id is checked INSIDE the reconciler now, together
+      // with a lookup by PaymentIntent id: an invoice-charged top-up gets its
+      // PaymentIntent from Stripe at finalization, and Stripe does not copy invoice
+      // metadata onto it. Gating on the metadata here meant such a charge could
+      // collect money and never settle a grant.
       case 'payment_intent.succeeded': {
-        const pi = event.data.object as any;
-        if (pi?.metadata?.topup_attempt_id) await reconcileTopupSucceeded(pi, event.id);
+        await reconcileTopupSucceeded(event.data.object as any, event.id);
         break;
       }
       case 'payment_intent.payment_failed': {
         const pi = event.data.object as any;
-        if (pi?.metadata?.topup_attempt_id) {
+        if (await isTopupPaymentIntent(pi)) {
           await reconcileTopupFailed(pi, event.id);
           break;
         }
@@ -502,6 +533,25 @@ export async function stripeWebhookHandler(c: Context): Promise<Response> {
           metadata: { last_payment_error: pi.last_payment_error?.message ?? null },
           status: 'error',
         });
+        break;
+      }
+
+      // ── invoices (paperwork only) ──────────────────────────────────────
+      // A mirror of the customer's Stripe invoices so the billing tab can list and
+      // link them without an upstream call per page load. These handlers MUST NOT
+      // touch credit: the money for a purchase is granted from the frozen quote on
+      // checkout.session.completed, and for a top-up from the attempt row — both
+      // keyed idempotently. An invoice.paid that also granted would double-credit
+      // every purchase.
+      case 'invoice.created':
+      case 'invoice.finalized':
+      case 'invoice.updated':
+      case 'invoice.paid':
+      case 'invoice.payment_succeeded':
+      case 'invoice.payment_failed':
+      case 'invoice.voided':
+      case 'invoice.marked_uncollectible': {
+        await upsertInvoice(event.data.object as any);
         break;
       }
 

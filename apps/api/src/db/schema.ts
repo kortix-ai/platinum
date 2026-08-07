@@ -1071,6 +1071,18 @@ export const topupAttempts = pgTable('topup_attempts', {
   creditMicros:          bigint('credit_micros', { mode: 'number' }).notNull(),
   stripePaymentIntentId: text('stripe_payment_intent_id').unique('topup_attempts_pi_key'),
   stripeIdempotencyKey:  text('stripe_idempotency_key').notNull().unique('topup_attempts_idem_key'),
+  // HOW this attempt was charged — 'payment_intent' (a bare off-session PI) or
+  // 'invoice' (invoice → finalize → pay, which yields a numbered PDF). Recorded on
+  // the ROW rather than read from flags.topup_invoices at recovery time, because
+  // the flag can flip while an attempt is in flight and the two routes have
+  // different "did my charge happen?" answers: the PI route replays its creation
+  // under stripe_idempotency_key, while the invoice route must re-read the invoice
+  // (replaying a PI create for an invoice-charged attempt would mint a SECOND
+  // charge Stripe has no way to collapse).
+  chargeMode:            text('charge_mode').notNull().default('payment_intent'),
+  // The invoice this attempt was charged through ('invoice' mode only). UNIQUE so
+  // a redelivered invoice.* event resolves to exactly one attempt.
+  stripeInvoiceId:       text('stripe_invoice_id').unique('topup_attempts_invoice_key'),
   paymentMethodId:       text('payment_method_id'),
   failureCode:           text('failure_code'),
   failureMessage:        text('failure_message'),
@@ -1083,6 +1095,63 @@ export const topupAttempts = pgTable('topup_attempts', {
 }, (t) => ({
   orgTimeIdx: index('topup_attempts_org_time_idx').on(t.orgId, t.createdAt.desc().nullsFirst()),
   stateIdx:   index('topup_attempts_state_idx').on(t.state),
+}));
+
+// ── Stripe invoices (the customer's paperwork) ────────────────────────────
+// A local MIRROR of the Stripe Invoice objects raised for this org, written only
+// by the invoice.* webhook handlers. Deliberately NOT a money record: nothing
+// here grants, revokes or reconciles credit — credit_ledger remains the single
+// accounting truth, and the invoice.* handlers are forbidden from touching it.
+//
+// WHY MIRROR AT ALL rather than proxying Stripe on every page load: the billing
+// tab has to list invoices for an org, and the Stripe list API is per-CUSTOMER
+// with no org concept, paginates by cursor (the UI pages by offset), and would
+// put an upstream call — and an upstream outage — on a read the dashboard makes
+// constantly. Every other list in the billing surface is served from Postgres for
+// the same reason (see paymentsAdmin's "pure DB, no Stripe call" note).
+//
+// hosted_url / pdf_url are stored, not re-derived: Stripe's hosted invoice links
+// are stable for the life of the invoice, so the row is self-sufficient and a
+// customer can still download last quarter's PDF while Stripe is unreachable.
+export const billingInvoices = pgTable('billing_invoices', {
+  // Stripe's own id (in_…). The natural key: every invoice.* redelivery for the
+  // same invoice upserts this row rather than appending a duplicate.
+  id:                 text('id').primaryKey(),
+  orgId:              text('org_id').notNull().references(() => bauthOrganization.id),
+  // Stripe's human-facing document number (e.g. "B1F4A2C3-0001"). NULL on a draft
+  // — Stripe assigns it at finalization.
+  number:             text('number'),
+  // 'draft' | 'open' | 'paid' | 'void' | 'uncollectible' — Stripe's own vocabulary,
+  // stored verbatim so the UI never has to reverse a translation.
+  status:             text('status').notNull(),
+  amountDueCents:     integer('amount_due_cents').notNull().default(0),
+  amountPaidCents:    integer('amount_paid_cents').notNull().default(0),
+  currency:           text('currency').notNull().default('usd'),
+  hostedUrl:          text('hosted_url'),
+  pdfUrl:             text('pdf_url'),
+  // What this invoice was raised FOR, so the list can label a row without a join
+  // that only sometimes resolves: 'purchase' (Checkout credit purchase),
+  // 'topup' (off-session auto top-up), 'other' (raised in the Stripe dashboard).
+  source:             text('source').notNull().default('other'),
+  // Cross-references. All nullable — an invoice raised by hand in the Stripe
+  // dashboard has none of them.
+  orderId:            text('order_id'),
+  topupAttemptId:     text('topup_attempt_id'),
+  paymentIntentId:    text('payment_intent_id'),
+  stripeCustomerId:   text('stripe_customer_id'),
+  // Stripe's own timestamps, NOT ours: the document is dated by the issuer, and a
+  // row written by a webhook that arrived late must still say when the invoice was
+  // actually raised. created_at below is when WE first saw it.
+  issuedAt:           timestamp('issued_at', { withTimezone: true }),
+  dueAt:              timestamp('due_at', { withTimezone: true }),
+  paidAt:             timestamp('paid_at', { withTimezone: true }),
+  createdAt:          timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt:          timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  // The list query: one org, newest first.
+  orgTimeIdx: index('billing_invoices_org_time_idx').on(t.orgId, t.issuedAt.desc().nullsFirst()),
+  orderIdx:   index('billing_invoices_order_idx').on(t.orderId),
+  attemptIdx: index('billing_invoices_attempt_idx').on(t.topupAttemptId),
 }));
 
 // ── Operator-issued refunds ───────────────────────────────────────────────

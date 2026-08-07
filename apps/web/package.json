@@ -7,6 +7,7 @@
     "dev:lite": "NODE_OPTIONS=\"--max-old-space-size=2560\" next dev",
     "build": "bun run sync:source && next build",
     "start": "next start",
+    "test": "bun test test",
     "lint": "eslint app components",
     "typecheck": "bun run sync:source && tsc --noEmit",
     "sync:docs": "node scripts/sync-docs.mjs",

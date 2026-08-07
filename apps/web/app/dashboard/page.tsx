@@ -6048,7 +6048,7 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
   // Sub-tabs — same look as the sandbox detail panel's right-pane tabs. Only one
   // section shows at a time so Billing isn't an overwhelming stack.
   const tabBar = h('div', { className: 'flex items-stretch border-b border-zinc-900 mb-5' },
-    [['overview', 'Overview'], ['usage', 'Usage'], ['limits', 'Limits']].map(([id, label]) =>
+    [['overview', 'Overview'], ['usage', 'Usage'], ['invoices', 'Invoices'], ['limits', 'Limits']].map(([id, label]) =>
       h('button', {
         key: id, onClick: () => setSub(id),
         className: 'px-3 py-2 text-[10.5px] uppercase tracking-[0.16em] transition-colors ' + (sub === id ? 'text-zinc-100' : 'text-zinc-500 hover:text-zinc-300'),
@@ -6059,6 +6059,10 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
   // read on every Billing sub-tab and never scroll away under a section.
   const banners = h(BillingBanners, { api, me, canManage, authedAt, reloadKey: cardSignal });
 
+  // Invoices + charges are self-contained (their own fetches) — like Limits, they
+  // must not queue behind the usage roll-up the Usage tab needs.
+  if (sub === 'invoices') return h(React.Fragment, null, banners, tabBar,
+    h(InvoicesPanel, { api, authedAt }));
   // Limits is self-contained (its own fetch) — don't gate it on billing usage.
   if (sub === 'limits') return h(React.Fragment, null, banners, tabBar,
     h(LimitsPanel, { api, authedAt, canManage }),
@@ -6258,6 +6262,236 @@ function BillingByEventTable({ byEvent }) {
       ),
     ),
     h(TablePager, { ...pg, noun: 'class', nounPlural: 'classes' }),
+  );
+}
+
+// ── invoices + charges (Billing → Invoices) ────────────────────────
+// Two tables, and they answer two different questions on purpose:
+//
+//   Invoices — the DOCUMENTS. What Stripe issued, what it is worth, and the two
+//   links a finance team actually wants (hosted page, PDF).
+//   Charges  — the ATTEMPTS, including the ones that FAILED. This is the half the
+//   product never had: a declined auto top-up used to surface as a "top-up
+//   suspended" banner with no amount, no date and no reason, while the issuer's
+//   own decline text sat unread in topup_attempts.
+//
+// Both are server-paged (GET /v1/billing/invoices, /v1/billing/charges) via the
+// shared Pager — these lists grow forever, so client-side slicing of a fetched
+// window would quietly stop showing older rows.
+
+const INVOICE_TONE = {
+  paid:          'border-emerald-700 text-emerald-400',
+  open:          'border-amber-700 text-amber-400',
+  draft:         'border-zinc-700 text-zinc-500',
+  void:          'border-zinc-700 text-zinc-500',
+  uncollectible: 'border-red-800 text-red-400',
+};
+const CHARGE_TONE = {
+  succeeded:          'border-emerald-700 text-emerald-400',
+  partially_refunded: 'border-amber-700 text-amber-400',
+  refunded:           'border-zinc-700 text-zinc-400',
+  disputed:           'border-red-800 text-red-400',
+  failed:             'border-red-800 text-red-400',
+  requires_action:    'border-amber-700 text-amber-400',
+  canceled:           'border-zinc-700 text-zinc-500',
+};
+const INVOICE_TYPE_LABEL = { purchase: 'Credit purchase', topup: 'Auto top-up', other: 'Other' };
+
+// Postgres renders timestamptz as "2026-08-01 20:16:49+05:30" — a space, not a
+// 'T'. Chrome tolerates it, Safari returns Invalid Date, so the separator is
+// normalised before parsing (the same thing the ledger rows above do). Anything
+// unparseable renders as an em dash rather than "Invalid Date".
+function invoiceDateOf(x) {
+  if (!x) return null;
+  const d = new Date(String(x).replace(' ', 'T'));
+  return isNaN(d.getTime()) ? null : d;
+}
+function fmtInvoiceDate(x) {
+  const d = invoiceDateOf(x);
+  return d ? d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) : '—';
+}
+
+function InvoicesPanel({ api, authedAt }) {
+  // Invoices — searchable + server-paged.
+  const [invoices, setInvoices] = useState(null);
+  const [invMeta, setInvMeta] = useState({ total: 0, has_more: false });
+  const [invOffset, setInvOffset] = useState(0);
+  const [invLimit, setInvLimit] = useState(10);
+  const [query, setQuery] = useState('');
+  const q = useDebounced(query, 300);
+  const [invErr, setInvErr] = useState('');
+
+  // Charges — server-paged, no search: the interesting rows are the recent ones
+  // and there is nothing stable to search a failed attempt by.
+  const [charges, setCharges] = useState(null);
+  const [chMeta, setChMeta] = useState({ total: 0, has_more: false });
+  const [chOffset, setChOffset] = useState(0);
+  const [chLimit, setChLimit] = useState(10);
+
+  // A new search starts at page 1 — otherwise a narrower result set leaves the
+  // pager parked past the end and the table reads as empty.
+  useEffect(() => { setInvOffset(0); }, [q]);
+
+  useEffect(() => {
+    let live = true;
+    setInvErr('');
+    api.get(`/v1/billing/invoices?limit=${invLimit}&offset=${invOffset}` + (q ? `&q=${encodeURIComponent(q)}` : ''))
+      .then(r => { if (!live) return; setInvoices(r.invoices || []); setInvMeta({ total: r.total || 0, has_more: !!r.has_more }); })
+      .catch(e => { if (!live) return; setInvoices([]); setInvErr(String(e?.message || e)); });
+    return () => { live = false; };
+  }, [api, authedAt, invLimit, invOffset, q]);
+
+  useEffect(() => {
+    let live = true;
+    api.get(`/v1/billing/charges?limit=${chLimit}&offset=${chOffset}`)
+      .then(r => { if (!live) return; setCharges(r.charges || []); setChMeta({ total: r.total || 0, has_more: !!r.has_more }); })
+      .catch(() => { if (live) setCharges([]); });
+    return () => { live = false; };
+  }, [api, authedAt, chLimit, chOffset]);
+
+  const invoiceRows = invoices || [];
+  const chargeRows = charges || [];
+
+  return h(React.Fragment, null,
+    // ── invoices ──
+    h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
+      h('div', { className: 'flex flex-wrap items-baseline gap-3 mb-1' },
+        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'invoices'),
+        h('div', { className: 'ml-auto w-full sm:w-64' },
+          h(SearchInput, { value: query, onChange: setQuery, placeholder: 'Search invoices…' })),
+      ),
+      h('div', { className: 'text-[12px] text-zinc-600 mb-3' },
+        'Issued by Stripe for every credit purchase. Download the PDF or open the hosted invoice.'),
+      invErr
+        ? h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, invErr)
+        : invoices == null
+          ? h('table', { className: 'w-full data-table text-[12px]' }, h('tbody', { className: 'divide-y divide-zinc-900' },
+              SkelRows([{ w: 150 }, { w: 90 }, { w: 90 }, { w: 70, num: true }, { w: 60 }, { w: 100 }], 5)))
+          : !invoiceRows.length
+            ? h('div', { className: 'py-8' }, h(EmptyState, {
+                art: EaArt.card(), delay: -2,
+                title: q ? 'No invoices match that search.' : 'No invoices yet.',
+                hint: q ? 'try the invoice number or a payment id' : 'one is issued each time you add credits',
+              }))
+            : h(React.Fragment, null,
+                h('div', { className: 'frame overflow-x-auto' },
+                  h('table', { className: 'w-full data-table' },
+                    h('thead', { className: 'bg-zinc-950 text-zinc-500' },
+                      h('tr', null,
+                        h('th', null, 'invoice'),
+                        h('th', null, 'date'),
+                        h('th', null, 'due'),
+                        h('th', { className: 'text-right' }, 'amount'),
+                        h('th', null, 'status'),
+                        h('th', null, 'type'),
+                        h('th', { className: 'text-right' }, ''),
+                      ),
+                    ),
+                    h('tbody', { className: 'divide-y divide-zinc-900' },
+                      invoiceRows.map(inv =>
+                        h('tr', { key: inv.id },
+                          // The number is the customer's handle on the document; the
+                          // in_… id is the one support asks for. Show the number, copy the id.
+                          h('td', { className: 'font-mono text-zinc-300 text-[12px]' },
+                            h(CopyButton, { value: inv.id, label: inv.number || inv.id })),
+                          h('td', { className: 'text-zinc-400 text-[12px] whitespace-nowrap' }, fmtInvoiceDate(inv.issued_at)),
+                          h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap' }, fmtInvoiceDate(inv.due_at)),
+                          h('td', { className: 'text-right tabular-nums text-zinc-300' },
+                            '$', fmtUsd(inv.status === 'paid' ? inv.amount_paid_usd : inv.amount_due_usd)),
+                          h('td', null, h('span', { className: 'badge ' + (INVOICE_TONE[inv.status] || 'border-zinc-700 text-zinc-500') }, inv.status)),
+                          h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap' }, INVOICE_TYPE_LABEL[inv.type] || inv.type),
+                          h('td', { className: 'text-right whitespace-nowrap' },
+                            // rel=noopener on both: these are third-party (Stripe) origins.
+                            inv.pdf_url && h('a', {
+                              href: inv.pdf_url, target: '_blank', rel: 'noopener noreferrer',
+                              className: 'text-[12px] text-zinc-400 hover:text-zinc-100 transition-colors',
+                            }, 'PDF'),
+                            inv.pdf_url && inv.hosted_url && h('span', { className: 'text-zinc-700 mx-2' }, '·'),
+                            inv.hosted_url && h('a', {
+                              href: inv.hosted_url, target: '_blank', rel: 'noopener noreferrer',
+                              className: 'text-[12px] text-zinc-400 hover:text-zinc-100 transition-colors',
+                            }, 'View'),
+                            !inv.pdf_url && !inv.hosted_url && h('span', { className: 'text-zinc-700 text-[12px]' }, '—'),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                h(Pager, {
+                  total: invMeta.total, offset: invOffset, limit: invLimit, has_more: invMeta.has_more,
+                  onOffset: setInvOffset, onLimit: (n) => { setInvLimit(n); setInvOffset(0); },
+                  sizes: [10, 25, 50, 100],
+                }),
+              ),
+    ),
+
+    // ── charges ──
+    h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
+      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'charges'),
+      h('div', { className: 'text-[12px] text-zinc-600 mb-3' },
+        'Every payment attempt on this organization, including the ones that failed.'),
+      charges == null
+        ? h('table', { className: 'w-full data-table text-[12px]' }, h('tbody', { className: 'divide-y divide-zinc-900' },
+            SkelRows([{ w: 90 }, { w: 140 }, { w: 70, num: true }, { w: 70 }], 4)))
+        : !chargeRows.length
+          ? h('div', { className: 'py-8' }, h(EmptyState, {
+              art: EaArt.card(), delay: -4,
+              title: 'No charges yet.',
+              hint: 'card payments appear here as they are attempted',
+            }))
+          : h(React.Fragment, null,
+              h('div', { className: 'frame overflow-x-auto' },
+                h('table', { className: 'w-full data-table' },
+                  h('thead', { className: 'bg-zinc-950 text-zinc-500' },
+                    h('tr', null,
+                      h('th', null, 'date'),
+                      h('th', null, 'description'),
+                      h('th', { className: 'text-right' }, 'amount'),
+                      h('th', null, 'status'),
+                      h('th', { className: 'text-right' }, ''),
+                    ),
+                  ),
+                  h('tbody', { className: 'divide-y divide-zinc-900' },
+                    chargeRows.map(ch =>
+                      h('tr', { key: ch.id },
+                        h('td', {
+                          className: 'text-zinc-400 text-[12px] whitespace-nowrap',
+                          title: invoiceDateOf(ch.created_at)?.toLocaleString() ?? undefined,
+                        }, fmtInvoiceDate(ch.created_at)),
+                        h('td', { className: 'text-zinc-300 text-[12px]' },
+                          ch.description,
+                          // The decline reason, in the issuer's words. This is the whole
+                          // point of the table: "card declined (insufficient_funds)" is
+                          // actionable, "top-up suspended" is not.
+                          ch.failure_message && h('div', { className: 'text-[11px] text-red-400/80 mt-0.5' },
+                            ch.failure_message + (ch.failure_code ? ` (${ch.failure_code})` : '')),
+                          ch.refunded_usd > 0 && h('div', { className: 'text-[11px] text-zinc-500 mt-0.5' },
+                            '$', fmtUsd(ch.refunded_usd), ' refunded'),
+                        ),
+                        h('td', { className: 'text-right tabular-nums text-zinc-300' }, '$', fmtUsd(ch.amount_usd)),
+                        h('td', null, h('span', { className: 'badge ' + (CHARGE_TONE[ch.status] || 'border-zinc-700 text-zinc-500') },
+                          String(ch.status).replace(/_/g, ' '))),
+                        h('td', { className: 'text-right whitespace-nowrap' },
+                          ch.invoice_pdf_url || ch.invoice_hosted_url
+                            ? h('a', {
+                                href: ch.invoice_pdf_url || ch.invoice_hosted_url, target: '_blank', rel: 'noopener noreferrer',
+                                className: 'text-[12px] text-zinc-400 hover:text-zinc-100 transition-colors',
+                              }, ch.invoice_number || 'invoice')
+                            : h('span', { className: 'text-zinc-700 text-[12px]' }, '—'),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              h(Pager, {
+                total: chMeta.total, offset: chOffset, limit: chLimit, has_more: chMeta.has_more,
+                onOffset: setChOffset, onLimit: (n) => { setChLimit(n); setChOffset(0); },
+                sizes: [10, 25, 50, 100],
+              }),
+            ),
+    ),
   );
 }
 
@@ -9097,6 +9331,9 @@ function App() {
   // one is a per-user signal, not an org one.
   else if (tab === 'billing')   body = h(Billing,   { api, me, authedAt, orgId: me?.orgId, canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin' });
   else if (tab === 'limits')    body = h(Billing,   { api, me, authedAt, orgId: me?.orgId, canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin', initialSub: 'limits' });   // Limits folded into Billing's sub-tabs; deep-link lands on it
+  // Same deal for #invoices — a "here is your invoice" email links straight to
+  // the table rather than to Billing's overview with a hunt for the sub-tab.
+  else if (tab === 'invoices')  body = h(Billing,   { api, me, authedAt, orgId: me?.orgId, canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin', initialSub: 'invoices' });
   else if (tab === 'apikeys')   body = h(ApiKeys,  { api, me, authedAt });
   // Not flag-gated. The feature switch is the control plane's secrets keyring,
   // which /v1/auth/me does not report, so the tab asks and renders the 503 as
