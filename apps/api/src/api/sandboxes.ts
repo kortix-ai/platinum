@@ -4333,6 +4333,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             gpus: sbx.gpus ?? 0,
             region: normalizeToPublicRegion(sbx.region) ?? undefined,
             family, minSecretPolicyV,
+            // `cantStartHere` means this source cannot satisfy this resume.
+            // Without an exclusion, the generic scheduler can immediately
+            // select the same healthy source again. That is deterministic for
+            // the live-IP-conflict path because the source still has capacity.
+            excludeHostIds: sbx.hostId ? [sbx.hostId] : null,
           });
         }
         if (sched && sched.hostId !== sbx.hostId) {

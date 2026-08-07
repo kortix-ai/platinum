@@ -203,9 +203,11 @@ describe('cross-host resume: the migrate actually runs', () => {
       // The only outcome that proves the migrate ran end to end: the row moved
       // hosts and a start was queued on the NEW host. Pre-setting 'migrating'
       // made migrateSandbox refuse at its state guard, so host_id never moved.
-      await waitUntil('the sandbox to be starting on the target', async () => {
+      await waitUntil('the sandbox start command on the target', async () => {
         const r = await sbxRow(id);
-        return r.host_id === tgt && r.state === 'starting';
+        return r.host_id === tgt
+          && r.state === 'starting'
+          && (await cmdOps(tgt)).includes('sandbox.start');
       });
       expect(await cmdOps(tgt)).toContain('sandbox.fetch_snap');
       expect(await cmdOps(tgt)).toContain('sandbox.start');
@@ -285,13 +287,10 @@ describe('cross-host resume: a LIVE host that cannot resume this box', () => {
       const res = await resume(id);
       expect(res.status).toBe(200);
 
-      // Longer than the sibling tests: this path does the full migrate hop
-      // (claim → migrateSandbox → re-claim 'starting' → enqueue start) before
-      // the row lands, and the default 4s clips it on a loaded machine.
       await waitUntil('the sandbox to be starting on a DIFFERENT host', async () => {
         const r = await sbxRow(id);
         return r.host_id === tgt && (r.state === 'starting' || r.state === 'migrating');
-      }, 20_000);
+      });
 
       // fetch_snap is the proof the MEMORY image moved: the resume restores the
       // same stop-snap on the new host. A cold restore-from-backup would never
