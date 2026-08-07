@@ -10,11 +10,18 @@ line_of() {
 }
 
 ensure_line="$(line_of 'sudo /opt/platinum/infra/scripts/ensure-host-netfilter.sh')"
+agent_unit_line="$(line_of '/opt/platinum/infra/systemd/platinum-host-agent.service')"
+alert_unit_line="$(line_of '/opt/platinum/infra/systemd/platinum-host-agent-alert.service')"
+reload_line="$(line_of 'sudo systemctl daemon-reload')"
 first_restart_line="$(grep -nF 'sudo systemctl restart platinum-host-agent' "$DEPLOY" | sed -n '1p' | cut -d: -f1)"
 promote_line="$(line_of 'sudo /opt/platinum/infra/scripts/promote-host-secret-carrier.sh')"
 second_restart_line="$(grep -nF 'sudo systemctl restart platinum-host-agent' "$DEPLOY" | sed -n '2p' | cut -d: -f1)"
 
 [ "$ensure_line" -lt "$first_restart_line" ]
+[ "$agent_unit_line" -lt "$reload_line" ]
+[ "$alert_unit_line" -lt "$reload_line" ]
+[ "$agent_unit_line" -lt "$first_restart_line" ]
+[ "$alert_unit_line" -lt "$first_restart_line" ]
 [ "$first_restart_line" -lt "$promote_line" ]
 [ "$promote_line" -lt "$second_restart_line" ]
 [ "$(grep -cF 'sudo systemctl restart platinum-host-agent' "$DEPLOY")" -eq 2 ]
@@ -28,6 +35,9 @@ if grep -Fq "grep 'anti-spoof armed (mode=enforce)'" "$DEPLOY"; then
   exit 1
 fi
 grep -Fq 'secret-carrier restart collapsed VM count' "$DEPLOY"
+grep -Fq 'host-agent secret hardening is not effective' "$DEPLOY"
+grep -Fq 'credential arena armed' "$DEPLOY"
+grep -Fq 'initial capability heartbeat failed' "$DEPLOY"
 
 fixture="$(mktemp -d)"
 trap 'rm -rf "$fixture"' EXIT

@@ -16,7 +16,7 @@ import { db } from '../db/client';
 import { sandboxes, templates, hosts, snapshots, volumes, sandboxIdempotencyKeys } from '../db/schema';
 import { canonicalJson, sha256hex, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { audit as writeAudit } from '../audit';
-import { desc, inArray, or } from 'drizzle-orm';
+import { desc, inArray, ne, or } from 'drizzle-orm';
 import { mintHmacToken } from '../hmac';
 import { execInvm, statFile, listDir, deletePath, mkdir, readFile, readFileRange, writeFile, shareRequest, probeReadinessInvm } from '../invmAgent';
 import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
@@ -3388,7 +3388,40 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         && Number(origHost.secretPolicyV ?? 0) >= minSecretPolicyV;
       const refsFresh = !!(sbx.snapRefsUploadedAt
         && (!sbx.stoppedAt || sbx.snapRefsUploadedAt >= sbx.stoppedAt));
-      if (!origAlive && refsFresh) {
+
+      // A LIVE host can still be unable to resume this box: another sandbox may
+      // now hold the guest address baked into its memory snapshot, and the host
+      // will correctly refuse to double-allocate (reclaimGuestIP, pause.go) —
+      // a duplicate guest IP is the 2026-08-05 outage where DNS resolves, TCP
+      // dies, and the user reads it as "no internet".
+      //
+      // reclaimGuestIP's own comment names the intended recovery: "a failed-start
+      // naming the conflict is recoverable in one /start (the scheduler can place
+      // it on another host)". It was not — the re-placement below was gated on
+      // the host being DEAD, so a conflict on a HEALTHY host just failed. On
+      // 2026-08-07 a tenant hit exactly that: start failed twice, and their client
+      // fell back to restore_from_backup, which brings the box back COLD from a
+      // filesystem backup and silently discards the guest RAM in stop-snap —
+      // every process and everything in memory since their last backup.
+      //
+      // Detected here rather than by parsing the host's error, so the doomed
+      // attempt is never made: the CP already knows both the address this box
+      // must come back on and who is holding it. On another host that address is
+      // free, and the S3 stop-snap restores the SAME memory image — the resume
+      // stays stateful.
+      const ipConflict = !!sbx.internalIp && !!sbx.hostId && (await db.select({ n: sandboxes.id })
+        .from(sandboxes)
+        .where(and(
+          eq(sandboxes.hostId, sbx.hostId),
+          eq(sandboxes.internalIp, sbx.internalIp),
+          ne(sandboxes.id, id),
+          inArray(sandboxes.state, ['running', 'starting', 'restoring']),
+        )).limit(1)).length > 0;
+      if (ipConflict) {
+        console.warn(`[start] ${id}: guest IP ${sbx.internalIp} on host ${sbx.hostId} is held by another live sandbox — `
+          + `re-placing to keep the resume STATEFUL (refsFresh=${refsFresh})`);
+      }
+      if ((!origAlive || ipConflict) && refsFresh) {
         try {
           const sched = await schedule({
             cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
@@ -3419,7 +3452,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             if (fetched?.status === 'done') {
               await db.update(sandboxes).set({ hostId: sched.hostId }).where(eq(sandboxes.id, id));
               invalidateSbx(id);
-              console.warn(`[start] ${id}: host ${sbx.hostId} is not ready — re-placed on ${sched.hostId} from its S3 stop-snap`);
+              console.warn(`[start] ${id}: re-placed on ${sched.hostId} from its S3 stop-snap `
+                + `(${origAlive ? 'guest IP held by another sandbox' : 'host not ready'}) — resume stays stateful`);
             } else {
               console.warn(`[start] ${id}: fetch_snap to ${sched.hostId} did not complete (cmd=${fetchCmd}); leaving on ${sbx.hostId}`);
             }
@@ -4211,7 +4245,28 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // 'running' is visible without polling /resume again.
       const [srcHost] = await db.select().from(hosts).where(eq(hosts.id, sbx.hostId!)).limit(1);
       const cpuPct = (srcHost?.metadata as any)?.cpu_used_pct ?? 100;
-      const cantStartHere = !srcHost || srcHost.state !== 'ready'
+      // A host can be perfectly healthy and still be unable to resume THIS box:
+      // another sandbox now holds the guest address baked into its memory
+      // snapshot, and the host will correctly refuse to double-allocate
+      // (reclaimGuestIP, pause.go) — a duplicate guest IP is the 2026-08-05
+      // outage where DNS resolves, TCP dies, and it reads as "no internet".
+      //
+      // 2026-08-07: start failed twice against a healthy host for exactly this,
+      // and the tenant's client fell back to restore_from_backup — which brings
+      // the box back COLD from a filesystem backup and silently discards the
+      // guest RAM in stop-snap. On another host the address is free and the S3
+      // stop-snap restores the SAME memory image, so the resume stays stateful.
+      //
+      // Only a LIVE holder can refuse it. Two STOPPED boxes sharing an address
+      // is the ordinary aftermath of address reuse and must not cause churn.
+      const ipHeldByLiveNeighbour = !!sbx.internalIp && !!sbx.hostId
+        && (await db.select({ id: sandboxes.id }).from(sandboxes).where(and(
+             eq(sandboxes.hostId, sbx.hostId),
+             eq(sandboxes.internalIp, sbx.internalIp),
+             ne(sandboxes.id, id),
+             inArray(sandboxes.state, ['running', 'starting', 'restoring']),
+           )).limit(1)).length > 0;
+      const cantStartHere = ipHeldByLiveNeighbour || !srcHost || srcHost.state !== 'ready'
         || Date.now() - srcHost.lastHeartbeat.getTime() > 30_000
         || (srcHost.cpuTotal    - srcHost.cpuAllocated)    < sbx.cpu
         || (srcHost.ramTotalMb  - srcHost.ramAllocatedMb)  < sbx.ramMb

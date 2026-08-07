@@ -224,12 +224,21 @@ func bridgePorts() ([]string, error) {
 // recoverRunningVMs cannot cover: it silently skips a VM whose ch-remote probe
 // failed, and that VM is alive, on the bridge, and absent from the vms map.
 func reconcileL2Sets() (covered bool, err error) {
+	desired := desiredBindings()
 	ports, err := bridgePorts()
 	if err != nil {
-		return false, fmt.Errorf("read %s: %w", brifDir, err)
+		// An idle host has no bridge until its first TAP is created. With no
+		// running VM, this is the same covered state as an empty bridge. Keep
+		// all other read failures fail-safe, including a missing bridge while
+		// the in-memory VM registry contains a guest.
+		if os.IsNotExist(err) && len(desired) == 0 {
+			ports = []string{}
+		} else {
+			return false, fmt.Errorf("read %s: %w", brifDir, err)
+		}
 	}
 	doc := listTable("bridge", l2iso.BridgeTable)
-	plan := l2iso.Reconcile(desiredBindings(), doc.Elements(l2iso.SetTapIP), doc.Elements(l2iso.SetTapMAC), ports)
+	plan := l2iso.Reconcile(desired, doc.Elements(l2iso.SetTapIP), doc.Elements(l2iso.SetTapMAC), ports)
 
 	// Coverage is computed from the PLAN, i.e. from what we INTEND to bind. If an
 	// element apply fails we therefore cannot claim the TAP is covered: arming

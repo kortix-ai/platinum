@@ -229,6 +229,52 @@ func TestEnsureAntispoofArmsWhenCovered(t *testing.T) {
 	}
 }
 
+func TestEnsureAntispoofArmsOnIdleHostWithoutBridge(t *testing.T) {
+	r := newRecorder()
+	r.install(t)
+	armedJSON := strings.Replace(bridgeTableJSON,
+		`{"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant"`,
+		`{"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},
+		 {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},
+		 {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},
+		 {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant"`, 1)
+	r.tables["bridge pt_l2_v1"] = armedJSON
+	brifDir = filepath.Join(t.TempDir(), "missing-brif")
+	setVMs(t)
+
+	ensureAntispoof()
+
+	if strings.Count(r.allScripts(), "add rule bridge pt_l2_v1 antispoof") != 3 {
+		t.Fatalf("idle host must install the three anti-spoof rules, got %q", r.allScripts())
+	}
+	l2Mu.Lock()
+	armed := antispoofInstalled
+	l2Mu.Unlock()
+	if !armed {
+		t.Fatal("idle host must report anti-spoof armed")
+	}
+}
+
+func TestEnsureAntispoofDoesNotArmWhenBridgeIsMissingWithRunningVM(t *testing.T) {
+	r := newRecorder()
+	r.install(t)
+	r.tables["bridge pt_l2_v1"] = bridgeTableJSON
+	brifDir = filepath.Join(t.TempDir(), "missing-brif")
+	setVMs(t, &vmEntry{tapName: "pt-tap-1", ip: "10.42.0.5", mac: "02:42:00:00:00:05"})
+
+	ensureAntispoof()
+
+	if strings.Contains(r.allScripts(), "add rule bridge pt_l2_v1 antispoof") {
+		t.Fatalf("missing bridge with a running VM must not arm anti-spoof: %q", r.allScripts())
+	}
+	l2Mu.Lock()
+	armed := antispoofInstalled
+	l2Mu.Unlock()
+	if armed {
+		t.Fatal("missing bridge with a running VM must remain unarmed")
+	}
+}
+
 // PT_L2_ISOLATION=audit downgrades ONLY the anti-spoof verdicts. The two
 // cross-tenant drops are unconditional in both modes.
 func TestAuditModeKeepsCrossTenantDrops(t *testing.T) {

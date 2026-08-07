@@ -239,6 +239,113 @@ describe('cross-host resume: the migrate actually runs', () => {
   });
 });
 
+describe('cross-host resume: a LIVE host that cannot resume this box', () => {
+  // PRODUCTION 2026-08-07 16:09. A stopped box's guest address had been handed
+  // to a new sandbox while it was stopped (the host-agent rebuilt its IP pool
+  // from live hypervisors only — fixed separately in reserveIPsFromStoppedSnaps).
+  // The host then correctly REFUSED to double-allocate, because a duplicate
+  // guest IP is the 2026-08-05 outage: DNS resolves, TCP dies, and the user
+  // reads it as "no internet".
+  //
+  //   sandbox.start                FAILED   guest IP 10.42.1.15 is now held by …
+  //   sandbox.start                FAILED   (again)
+  //   sandbox.restore_from_backup  DONE     (38s)
+  //
+  // reclaimGuestIP's comment names the intended recovery — "recoverable in one
+  // /start (the scheduler can place it on another host)" — but the re-placement
+  // was gated on the host being DEAD, so a conflict on a HEALTHY host just
+  // failed. The tenant's client then fell back to restoring the FILESYSTEM from
+  // a backup: the box came back cold and the guest RAM in stop-snap was
+  // silently discarded.
+  dbTest('its address held by a live neighbour → re-placed, and the resume stays STATEFUL', async () => {
+    const fam = uniqFamily();
+    const src = await readyHost(fam, { alive: true });   // ALIVE — the whole point
+    const tgt = await readyHost(fam, { alive: true });
+    const id = await stoppedSbx(src);
+
+    // The neighbour that took the address while this box was stopped.
+    const thief = await makeSandbox(pg!, { orgId: ORG, templateId: TPL, hostId: src }, { state: 'running' });
+    sbxIds.push(thief);
+    await pg!`UPDATE sandboxes SET internal_ip = '10.42.1.15' WHERE id = ${thief}`;
+    // The box under test keeps its S3 stop-snap refs — they are what makes the
+    // cross-host resume STATEFUL, and the migrate refuses without them. Set
+    // alongside the address so the fixture cannot drift apart.
+    await pg!`
+      UPDATE sandboxes SET
+        internal_ip           = '10.42.1.15',
+        snap_refs_bucket      = 'platinum-test',
+        snap_refs_rootfs_key  = ${`snaps/${id}/rootfs.manifest.json`},
+        snap_refs_mem_key     = ${`snaps/${id}/mem.manifest.json`},
+        snap_refs_uploaded_at = now()
+      WHERE id = ${id}`;
+
+    const agent = fakeAgent([src, tgt], 'done');
+    try {
+      await arm(tgt);
+      const res = await resume(id);
+      expect(res.status).toBe(200);
+
+      // Longer than the sibling tests: this path does the full migrate hop
+      // (claim → migrateSandbox → re-claim 'starting' → enqueue start) before
+      // the row lands, and the default 4s clips it on a loaded machine.
+      await waitUntil('the sandbox to be starting on a DIFFERENT host', async () => {
+        const r = await sbxRow(id);
+        return r.host_id === tgt && (r.state === 'starting' || r.state === 'migrating');
+      }, 20_000);
+
+      // fetch_snap is the proof the MEMORY image moved: the resume restores the
+      // same stop-snap on the new host. A cold restore-from-backup would never
+      // queue it, and that is exactly the outcome being prevented.
+      expect(await cmdOps(tgt)).toContain('sandbox.fetch_snap');
+      expect(await cmdOps(tgt)).toContain('sandbox.start');
+      expect(await cmdOps(tgt)).not.toContain('sandbox.restore_from_backup');
+    } finally {
+      await agent();
+    }
+  });
+
+  dbTest('a free address on a live host still resumes IN PLACE — no needless migration', async () => {
+    // The guard must be narrow. Re-placing every resume would move memory images
+    // across the network for no reason and burn capacity on the target.
+    const fam = uniqFamily();
+    const src = await readyHost(fam, { alive: true });
+    const tgt = await readyHost(fam, { alive: true });
+    const id = await stoppedSbx(src);
+    await pg!`UPDATE sandboxes SET internal_ip = '10.42.1.77' WHERE id = ${id}`;
+
+    const agent = fakeAgent([src, tgt], 'done');
+    try {
+      await arm(tgt);
+      const res = await resume(id);
+      expect(res.status).toBe(200);
+      const r = await sbxRow(id);
+      expect(r.host_id, 'nothing is holding its address — it must stay put').toBe(src);
+    } finally {
+      await agent();
+    }
+  });
+
+  dbTest('a STOPPED neighbour on the same address does not trigger a migration', async () => {
+    // Only a LIVE holder can refuse the address. Two stopped boxes sharing one
+    // is the ordinary aftermath of address reuse and must not cause churn.
+    const fam = uniqFamily();
+    const src = await readyHost(fam, { alive: true });
+    const tgt = await readyHost(fam, { alive: true });
+    const id = await stoppedSbx(src);
+    const other = await stoppedSbx(src);
+    await pg!`UPDATE sandboxes SET internal_ip = '10.42.1.31' WHERE id IN (${id}, ${other})`;
+
+    const agent = fakeAgent([src, tgt], 'done');
+    try {
+      await arm(tgt);
+      expect((await resume(id)).status).toBe(200);
+      expect((await sbxRow(id)).host_id).toBe(src);
+    } finally {
+      await agent();
+    }
+  });
+});
+
 describe('cross-host resume: a failed migrate must not eat the target', () => {
   dbTest('REFUSED (no cross-host snapshot): the booking goes back, exactly', async () => {
     // A box with no snap refs can never move between hosts — migrateSandbox
