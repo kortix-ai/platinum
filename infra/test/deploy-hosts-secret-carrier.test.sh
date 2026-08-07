@@ -38,6 +38,9 @@ grep -Fq 'secret-carrier restart collapsed VM count' "$DEPLOY"
 grep -Fq 'host-agent secret hardening is not effective' "$DEPLOY"
 grep -Fq 'credential arena armed' "$DEPLOY"
 grep -Fq 'initial capability heartbeat failed' "$DEPLOY"
+grep -Fq '[secrets\] capability heartbeat accepted: secretsV=' "$DEPLOY"
+grep -Fq 'control plane did not accept protected-secret capability secretsV=2' "$DEPLOY"
+grep -Fq 'secret capability gate: control plane accepted secretsV=2' "$DEPLOY"
 
 fixture="$(mktemp -d)"
 trap 'rm -rf "$fixture"' EXIT

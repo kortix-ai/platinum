@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -12,6 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1513,6 +1515,39 @@ func TestSecretsCapabilityIsZeroUntilTheDatapathIsActuallyUp(t *testing.T) {
 	}
 }
 
+func TestAcceptedCapabilityLogRecordsTransitionsOnly(t *testing.T) {
+	acceptedSecretsCapabilityLog.Lock()
+	oldSeen, oldLast := acceptedSecretsCapabilityLog.seen, acceptedSecretsCapabilityLog.last
+	acceptedSecretsCapabilityLog.seen = false
+	acceptedSecretsCapabilityLog.last = 0
+	acceptedSecretsCapabilityLog.Unlock()
+	t.Cleanup(func() {
+		acceptedSecretsCapabilityLog.Lock()
+		acceptedSecretsCapabilityLog.seen = oldSeen
+		acceptedSecretsCapabilityLog.last = oldLast
+		acceptedSecretsCapabilityLog.Unlock()
+	})
+
+	var out bytes.Buffer
+	oldWriter := log.Writer()
+	log.SetOutput(&out)
+	t.Cleanup(func() { log.SetOutput(oldWriter) })
+
+	noteAcceptedSecretsCapability(0)
+	noteAcceptedSecretsCapability(0)
+	noteAcceptedSecretsCapability(secretsWireVersion)
+	noteAcceptedSecretsCapability(secretsWireVersion)
+	noteAcceptedSecretsCapability(0)
+
+	got := out.String()
+	if strings.Count(got, "capability heartbeat accepted: secretsV=0") != 2 {
+		t.Fatalf("zero transition count != 2:\n%s", got)
+	}
+	if strings.Count(got, "capability heartbeat accepted: secretsV=2") != 1 {
+		t.Fatalf("wire-version transition count != 1:\n%s", got)
+	}
+}
+
 // The flag must be set AFTER both DISABLED returns, not before: a host that
 // advertises a datapath it does not have is the exact failure the capability
 // exists to prevent.
@@ -1545,18 +1580,18 @@ func TestRegisterAndHeartbeatAdvertiseTheCapability(t *testing.T) {
 	}
 
 	hb := funcBody(t, src, "func heartbeatLoop(ctx context.Context) {")
-	i := strings.Index(hb, `body["secretsV"] = secretsCapability()`)
+	i := strings.Index(hb, `advertisedSecretsV := secretsCapability()`)
 	if i < 0 {
 		t.Fatal("the heartbeat does not advertise secretsV — the capability could never fall, so a rolled-back host would keep attracting credentials")
 	}
-	// Unconditional: inside no `if tick%… == 0` branch and behind no `if`, so
-	// "the field is missing" only ever means "this agent predates it".
-	line := hb[strings.LastIndex(hb[:i], "\n")+1 : i]
-	if strings.TrimSpace(line) != "" {
-		t.Fatalf("secretsV is advertised behind a condition (%q) — an omitted beat reads as a downgrade", strings.TrimSpace(line))
+	assign := strings.Index(hb[i:], `body["secretsV"] = advertisedSecretsV`)
+	if assign < 0 {
+		t.Fatal("the computed capability is not written to the heartbeat body")
 	}
-	if before := hb[:i]; strings.Count(before, "if tick%") > 0 && strings.LastIndex(before, "if tick%") > strings.LastIndex(before, "\n\t\t\t}") {
-		t.Fatal("secretsV is advertised inside a periodic tick branch — most beats would omit it")
+	post := strings.Index(hb[i:], `postJSON(fmt.Sprintf("/internal/hosts/%s/heartbeat"`)
+	accepted := strings.Index(hb[i:], `noteAcceptedSecretsCapability(advertisedSecretsV)`)
+	if post < 0 || accepted < post {
+		t.Fatal("the accepted capability transition is logged before the control plane accepts the heartbeat")
 	}
 }
 

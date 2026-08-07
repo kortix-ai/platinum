@@ -363,6 +363,28 @@ const secretsWireVersion = 2
 // credentialed request then fails closed for the life of the box.
 var secretsDatapathUp atomic.Bool
 
+var acceptedSecretsCapabilityLog = struct {
+	sync.Mutex
+	seen bool
+	last int
+}{}
+
+// noteAcceptedSecretsCapability records only capability transitions that the
+// control plane accepted. The rollout gate consumes this line. Logging before
+// the request would prove local intent, not that the authoritative host row
+// received the value.
+func noteAcceptedSecretsCapability(v int) {
+	acceptedSecretsCapabilityLog.Lock()
+	if acceptedSecretsCapabilityLog.seen && acceptedSecretsCapabilityLog.last == v {
+		acceptedSecretsCapabilityLog.Unlock()
+		return
+	}
+	acceptedSecretsCapabilityLog.seen = true
+	acceptedSecretsCapabilityLog.last = v
+	acceptedSecretsCapabilityLog.Unlock()
+	log.Printf("[secrets] capability heartbeat accepted: secretsV=%d", v)
+}
+
 // secretsCapability is what /register and every heartbeat advertise as
 // `secretsV`.
 func secretsCapability() int {
@@ -2124,13 +2146,15 @@ func publishSecretsCapability() error {
 		SecretsEpochs          map[string]int64 `json:"secretsEpochs"`
 		SecretsEpochsTruncated bool             `json:"secretsEpochsTruncated"`
 	}
+	advertisedSecretsV := secretsCapability()
 	body := map[string]any{
 		"ownedSandboxes": owned,
-		"secretsV":       secretsCapability(),
+		"secretsV":       advertisedSecretsV,
 	}
 	if err := postJSON("/internal/hosts/"+hostID+"/heartbeat", body, &resp); err != nil {
 		return err
 	}
+	noteAcceptedSecretsCapability(advertisedSecretsV)
 	noteSecretsEpochFeed(resp.SecretsEpochs, resp.SecretsEpochsTruncated)
 	return nil
 }
