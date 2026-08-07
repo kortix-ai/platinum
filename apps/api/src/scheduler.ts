@@ -522,6 +522,22 @@ export async function reserveCapacity(
   req: {
     cpu: number; ramMb: number; diskGb: number; gpus?: number;
     minSecretPolicyV?: number;
+    // Set when this reservation puts a sandbox on the host that is NOT there
+    // yet: /clone and /fork mint a brand-new billed VM pinned to the parent's
+    // host. That is new work, and a cordon means exactly "this host must
+    // receive no new work" — the same rule schedule() (via hostHealthGate) and
+    // scheduleOnHost already enforce, so a cordoned host was still taking
+    // clones and forks through this one path.
+    //
+    // Left unset the reservation is treated as an operation on a sandbox
+    // ALREADY resident here (/start and /resize of a stopped box re-take the
+    // capacity /stop released), and the cordon deliberately does NOT apply:
+    // /start has no migrate fallback, so gating it would turn a reversible
+    // "stop sending work here" flag into "every stopped sandbox on this host
+    // is unstartable until an operator uncordons it". Disk-pressure and
+    // probation cordons come and go on their own; they must never strand the
+    // boxes already on the host.
+    newPlacement?: boolean;
   },
   tx?: DBOrTx,
 ): Promise<boolean> {
@@ -550,9 +566,29 @@ export async function reserveCapacity(
        AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
        AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
        AND COALESCE(proxy_reachable, true)
+       -- Cordon gate, NEW placement only (see req.newPlacement above). Reads the
+       -- same metadata flag the reconciler's disk-pressure / slow-boot cordon,
+       -- the hardware-reset containment and host probation all write, so a
+       -- clone or fork can no longer land on a host every other producer of
+       -- work has already been told to leave alone.
+       AND ${req.newPlacement ? sql`COALESCE(metadata->>'cordoned', '') <> 'true'` : sql`TRUE`}
      RETURNING id
   `);
-  return !!(upd as any[])[0];
+  const reserved = !!(upd as any[])[0];
+  // A refusal here surfaces to the user as "host saturated", which is a lie
+  // when the host was simply cordoned — and the cordon is a decision the
+  // reconciler (or an operator) made that somebody has to be able to see when
+  // every clone on a box starts 503ing. One extra read, refusal path only.
+  if (!reserved && req.newPlacement) {
+    const why = await dbOrTx.execute(sql`
+      SELECT COALESCE(metadata->>'cordonReason', 'unspecified') AS reason
+        FROM ${hosts}
+       WHERE id = ${hostId} AND COALESCE(metadata->>'cordoned', '') = 'true'
+    `).catch(() => []);
+    const row = (why as any[])[0];
+    if (row) console.warn(`[scheduler] refused new placement on ${hostId}: host is cordoned (${row.reason})`);
+  }
+  return reserved;
 }
 
 // Allocate a vsockCid that's free on the chosen host. Random pick + collision

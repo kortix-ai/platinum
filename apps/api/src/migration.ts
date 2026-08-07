@@ -52,6 +52,28 @@ export type CompatHost = { id: string; family: string | null; region: string | n
 // intel-haswell-fr-par ↔ intel-haswell-waw-3) and still REFUSES a real
 // vendor/microarch mismatch (intel↔amd) that CH's CPUID check would reject.
 //
+// An EMPTY family means "this host has not been classified", NOT "this host is
+// compatible with everything", and the two readings are not close: family exists
+// precisely because waw-3 Haswell → pt-h1 Epyc failed at first VCPU init with
+// CpuidCheckCompatibility (2026-05-28, schema.ts hosts.family), and BEFORE the
+// column existed both of those hosts were exactly this case. Treating '' as a
+// wildcard hands that restore back — after a 130 s S3 fetch, as a host_command
+// failure, which pages. So an unknown microarch on EITHER side is refused, and
+// unknown-vs-unknown is refused too: two unclassified hosts are no more provably
+// same-silicon than a Haswell and an Epyc are. The scheduler's placement filter
+// already reads '' the same way ("exclude rather than match every empty-family
+// host", scheduler.ts tryAllocateOnAnyHost), so the two gates now agree.
+//
+// This is fail-CLOSED and self-clearing, not a wedge: every caller degrades to
+// "wait" rather than "do something unsafe" (a drain with no compatible target
+// just waits — reconciler FMEA G7b; rebalance reports no move; /migrate refuses
+// up front with the reason below), and the host-agent stamps family on every
+// heartbeat, which the CP adopts whenever the stored value is empty
+// (api/hosts.ts). An un-upgraded fleet therefore classifies itself within one
+// beat of the agent rollout, with no operator action and no migration attempted
+// on silicon nobody has identified. A single-host fleet is unaffected: it has no
+// migration targets at all.
+//
 // NOTE: the EVC config (kvm-clock, max_phys_bits) is baked at COLD-BOOT, so a
 // VM booted before that rollout isn't portable. We don't gate on that here —
 // migrateSandbox's non-destructive rollback makes a failed attempt a no-op, and
@@ -104,13 +126,32 @@ export function crossHostTransferRefusal(opts: {
 
 export function migrationCompatReason(src: CompatHost, tgt: CompatHost): string | null {
   const microarch = (h: CompatHost): string => {
-    const fam = (h.family ?? '').toLowerCase();
-    const reg = (h.region ?? '').toLowerCase();
+    // trim() so a whitespace-only family lands in the UNKNOWN bucket below
+    // rather than becoming a label that happens to equal another host's
+    // whitespace — " " must not be a microarch that two hosts "share".
+    const fam = (h.family ?? '').trim().toLowerCase();
+    const reg = (h.region ?? '').trim().toLowerCase();
     return reg && fam.endsWith(`-${reg}`) ? fam.slice(0, -(reg.length + 1)) : fam;
   };
   const a = microarch(src);
   const b = microarch(tgt);
-  if (a && b && a !== b) {
+  // Unknown silicon on either side — see the block comment above for why this is
+  // a refusal and not a wildcard. Name WHICH side is unclassified: "upgrade the
+  // agent on the target" and "upgrade it on the source" are different actions,
+  // and the raw family values are quoted because the empty-after-strip case
+  // (family == its own region suffix) is otherwise invisible in a log.
+  if (!a || !b) {
+    const which = !a && !b
+      ? `neither source ${src.id} nor target ${tgt.id} has`
+      : !a ? `source ${src.id} has` : `target ${tgt.id} has`;
+    return `unclassified-host migration refused: ${which} a snapshot-compat family, so CH's CPUID ` +
+      `subset check cannot be cleared in advance (src family='${src.family ?? ''}' region='${src.region ?? ''}', ` +
+      `tgt family='${tgt.family ?? ''}' region='${tgt.region ?? ''}'). An empty family means "not yet ` +
+      `classified", not "compatible with everything" — read as a wildcard it re-permits the Haswell→Epyc ` +
+      `restore that fails at first VCPU init. A host-agent that computes family backfills it on its next ` +
+      `heartbeat, so upgrading the agent clears this without operator action.`;
+  }
+  if (a !== b) {
     return `cross-microarch migration refused: source ${src.id} microarch=${a} (family=${src.family}) ` +
       `but target ${tgt.id} microarch=${b} (family=${tgt.family}). CH /restore fails the CPUID subset ` +
       `check across microarchs/vendors — the EVC layer covers TSC + phys-bits WITHIN a microarch, not ` +

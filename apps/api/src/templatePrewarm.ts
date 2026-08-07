@@ -62,6 +62,7 @@ export async function prewarmTemplates(): Promise<void> {
   const missing = (await db.execute(sql`
     WITH hot AS (
       SELECT t.id, t.rootfs_path, t.manifest_s3_key, t.total_size_bytes,
+             t.org_id, t.name,
              (regexp_match(t.rootfs_path, '/templates/([^/]+)/'))[1] AS dir
         FROM ${templates} t
        WHERE t.state = 'ready'
@@ -82,6 +83,34 @@ export async function prewarmTemplates(): Promise<void> {
        AND extract(epoch from now() - h.last_heartbeat) < 60
        AND ${regionScope(sql`h.region`)}
        AND hot.dir IS NOT NULL
+       -- and the dir we would CREATE is the same one the reaper agrees to KEEP.
+       --
+       -- PROD 2026-08-06: this pass fought the host's template reaper ~465 times
+       -- per template per host for three hours -- 1078 real materializations of
+       -- disk and S3 I/O, competing with customer boots, achieving nothing.
+       --
+       --   19:36:24  prewarm materialize=5363ms (tpl_01KWH25GMN...)
+       --   19:36:39  heartbeat: reaped 1 orphaned template dir(s)
+       --   19:37:18  prewarm materialize=1737ms (tpl_01KWH25GMN...)
+       --   19:37:39  heartbeat: reaped 1 orphaned template dir(s)
+       --
+       -- The two disagree on the directory name. We materialize into
+       -- templates.rootfs_path; the reaper's keep-set (api/hosts.ts) derives
+       -- lower(org_id)||'__'||name. For templates whose org CHANGED after the
+       -- build, rootfs_path still carries the OLD org prefix:
+       --
+       --   rootfs_path dir : org_01kvjsrfeqqqk4g1xgxt9sxkpt__kortix-default-2d43c6bc5aed
+       --   keep-set dir    : org_01kve121txmt2h3jw4raetz3fv__kortix-default-2d43c6bc5aed
+       --
+       -- so every dir we created was, by the reaper's rule, an orphan. Warming
+       -- something that is about to be deleted is worse than not warming it: the
+       -- create still pays full cost AND the fleet burns I/O in a loop.
+       --
+       -- Skipping these leaves the underlying rootfs_path/org_id inconsistency
+       -- visible rather than papered over -- it is a real data bug worth fixing
+       -- separately, and a template in that state simply never gets prewarmed.
+       AND hot.dir = CASE WHEN hot.org_id IS NULL THEN hot.name
+                          ELSE lower(hot.org_id) || '__' || hot.name END
        -- the host does not already have this rootfs assembled
        AND NOT EXISTS (
          SELECT 1

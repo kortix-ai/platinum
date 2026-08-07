@@ -1,0 +1,376 @@
+// /resume's cross-host auto-migrate: it has to actually run, and it has to give
+// the target's capacity back when it doesn't.
+//
+// TWO DEFECTS, ONE CODE PATH
+//
+// 1. The path was deterministically dead. /resume claims the row ('stopped' →
+//    'starting'), then pre-set it to 'migrating', then called migrateSandbox —
+//    which accepts a sandbox in 'running' or 'stopped' ONLY and makes the
+//    'migrating' transition itself, under its own atomic claim. So every single
+//    cross-host resume threw "sandbox in migrating, can't migrate" before it
+//    moved a byte, and every stopped box on a saturated/lost host stayed put.
+//
+// 2. The target's capacity leaked on failure. schedule()/scheduleOnHost() BOOK
+//    cpu/ram/disk on the chosen host row as part of picking it. A migrate that
+//    is refused (no cross-host snapshot, incompatible target) or that dies
+//    mid-flight left that booking behind, so repeated failed resumes ate the
+//    target's schedulable capacity until the reconciler's next recompute.
+//
+// WHAT THESE TESTS DRIVE
+// The real route, mounted on a real Hono app, against real Postgres, with a
+// stand-in host agent completing (or failing) the host_commands migrateSandbox
+// enqueues. Nothing is mirrored or re-implemented: the assertions read the rows
+// the production code wrote — host_id, state, metadata.migratingSince (stamped
+// by migrateSandbox's claim, so its presence PROVES the migrate got past the
+// state guard that used to reject it), and hosts.*_allocated.
+
+import { expect, beforeAll, afterAll, describe } from 'bun:test';
+import { Hono } from 'hono';
+import type postgres from 'postgres';
+import { dbTest, intPg, DB_READY } from '../test/integration';
+import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from '../test/factories';
+import { sandboxesRoute } from './sandboxes';
+
+let pg: ReturnType<typeof postgres> | null = null;
+let ORG = '', TPL = '';
+const hostIds: string[] = [];
+const sbxIds: string[] = [];
+
+const app = new Hono<{ Variables: { auth: any } }>();
+app.use('*', async (c, next) => {
+  c.set('auth', { role: 'user', orgId: ORG, orgRole: 'owner', apiKeyId: null, userId: null });
+  await next();
+});
+app.route('/v1/sandboxes', sandboxesRoute);
+
+const resume = (id: string) => app.request(`/v1/sandboxes/${id}/resume`, { method: 'POST' });
+
+let seq = 0;
+/** A family nobody else shares, so schedule()'s family pin can only ever land on this test's target. */
+const uniqFamily = () => `famtest-${process.pid}-${Date.now().toString(36)}-${seq++}`;
+
+/**
+ * A ready host. `alive:false` gives it a stale heartbeat, which is what makes
+ * /resume decide the source can't take the start and reach for another host.
+ * Distinct public IPs matter: migrateSandbox treats equal IPs as a same-box move
+ * and skips the cross-host snapshot requirement entirely.
+ */
+async function readyHost(family: string, o: { alive?: boolean; s3?: boolean } = {}): Promise<string> {
+  const id = await makeHost(pg!, { state: 'ready' });
+  hostIds.push(id);
+  await pg!`
+    UPDATE hosts SET
+      cpu_total = 64, ram_total_mb = 262144, disk_total_gb = 2000, gpu_total = 0,
+      cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0,
+      family = ${family}, region = 'test-dc', secret_policy_v = 0, proxy_reachable = true,
+      public_ip = ${`198.51.100.${(hostIds.length % 200) + 10}`},
+      last_heartbeat = ${o.alive === false ? pg!`now() - interval '10 minutes'` : pg!`now()`},
+      metadata = jsonb_build_object('cpu_used_pct', 1, 'load1', 0.5,
+                                    's3Configured', ${o.s3 !== false}, 'dataRoot', '/var/platinum/data')
+    WHERE id = ${id}`;
+  return id;
+}
+
+/** A stopped sandbox on `hostId`, optionally carrying fresh S3 stop-snap refs. */
+async function stoppedSbx(
+  hostId: string,
+  o: { refs?: boolean; cpu?: number; ram?: number; disk?: number } = {},
+): Promise<string> {
+  const id = await makeSandbox(pg!, { orgId: ORG, templateId: TPL, hostId }, { state: 'stopped' });
+  sbxIds.push(id);
+  await pg!`
+    UPDATE sandboxes SET
+      state = 'stopped', stopped_at = now() - interval '1 hour',
+      cpu = ${o.cpu ?? 1}, ram_mb = ${o.ram ?? 512}, disk_gb = ${o.disk ?? 2},
+      snap_refs_bucket      = ${o.refs === false ? null : 'platinum-test'},
+      snap_refs_rootfs_key  = ${o.refs === false ? null : `snaps/${id}/rootfs.manifest.json`},
+      snap_refs_mem_key     = ${o.refs === false ? null : `snaps/${id}/mem.manifest.json`},
+      snap_refs_uploaded_at = ${o.refs === false ? null : pg!`now()`}
+    WHERE id = ${id}`;
+  return id;
+}
+
+/**
+ * Re-assert the target's schedulability as the LAST statement before the
+ * request. A control plane sharing this database probes every host row
+ * (hostHealth probeAllHosts, no exemption for fixtures) and writes
+ * proxy_reachable=false for an IP nothing answers on — schedule() then skips
+ * the target and the test fails for a reason that has nothing to do with the
+ * code under test. One statement, issued last, keeps that window sub-millisecond.
+ */
+const arm = (hostId: string) => pg!`
+  UPDATE hosts SET state = 'ready', proxy_reachable = true, last_heartbeat = now(),
+                   metadata = metadata - 'cordoned'
+   WHERE id = ${hostId}`;
+
+/**
+ * A neighbour already running on `hostId`, and the host allocation that backs
+ * it. Gives the release assertions a non-zero floor, so a release of the WRONG
+ * size can't hide behind releaseCapacity's GREATEST(x, 0) clamp.
+ *
+ * It is a real running row rather than a hand-set number on purpose: any
+ * capacity recompute (schedule() runs one inline when it can't place, and a
+ * control plane sharing this database runs one per cycle) rebuilds
+ * hosts.*_allocated from the live sandbox rows, and would erase a fictional
+ * floor mid-test.
+ */
+async function neighbour(hostId: string, cpu: number, ram: number, disk: number): Promise<void> {
+  const id = await makeSandbox(pg!, { orgId: ORG, templateId: TPL, hostId }, { state: 'running' });
+  sbxIds.push(id);
+  await pg!`UPDATE sandboxes SET cpu = ${cpu}, ram_mb = ${ram}, disk_gb = ${disk} WHERE id = ${id}`;
+  await pg!`UPDATE hosts SET cpu_allocated = cpu_allocated + ${cpu},
+                             ram_allocated_mb = ram_allocated_mb + ${ram},
+                             disk_allocated_gb = disk_allocated_gb + ${disk}
+             WHERE id = ${hostId}`;
+}
+
+/**
+ * Stand-in host agent: flips every pending command on `hosts` to `status`.
+ * migrateSandbox blocks on host_commands reaching a terminal status, so without
+ * one of these the migrate just sits on its 10-minute deadline.
+ */
+function fakeAgent(hosts: string[], status: 'done' | 'failed') {
+  let stop = false;
+  const loop = (async () => {
+    while (!stop) {
+      await pg!`UPDATE host_commands SET status = ${status}, finished_at = now()
+                 WHERE host_id = ANY(${hosts}) AND status IN ('pending', 'running')`;
+      await Bun.sleep(20);
+    }
+  })();
+  return async () => { stop = true; await loop; };
+}
+
+// Deadline sits just under bun's 5 s per-test timeout so a regression reports
+// WHICH transition never happened rather than an anonymous harness timeout.
+async function waitUntil(what: string, fn: () => Promise<boolean>, ms = 4000): Promise<void> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    if (await fn()) return;
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await Bun.sleep(25);
+  }
+}
+
+const sbxRow = async (id: string) =>
+  (await pg!`SELECT state, host_id, metadata FROM sandboxes WHERE id = ${id}`)[0] as any;
+
+const hostAlloc = async (id: string) =>
+  (await pg!`SELECT cpu_allocated AS cpu, ram_allocated_mb AS ram, disk_allocated_gb AS disk,
+                    gpu_allocated AS gpus
+               FROM hosts WHERE id = ${id}`)[0] as any;
+
+const cmdOps = async (hostId: string): Promise<string[]> =>
+  (await pg!`SELECT op FROM host_commands WHERE host_id = ${hostId} ORDER BY created_at`).map((r: any) => r.op);
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  pg = intPg(8);
+  ORG = await makeOrg(pg);
+  TPL = await makeTemplate(pg);
+});
+
+afterAll(async () => {
+  if (!pg) return;
+  for (const id of sbxIds) {
+    await pg`DELETE FROM host_commands WHERE sandbox_id = ${id}`;
+    await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`;
+    await pg`DELETE FROM sandboxes WHERE id = ${id}`;
+  }
+  for (const h of hostIds) {
+    await pg`DELETE FROM host_commands WHERE host_id = ${h}`;
+    await pg`DELETE FROM host_events WHERE host_id = ${h}`;
+    await pg`DELETE FROM hosts WHERE id = ${h}`;
+  }
+  if (TPL) await pg`DELETE FROM templates WHERE id = ${TPL}`;
+  if (ORG) await cleanupOrg(pg, ORG);
+  await pg.end();
+});
+
+describe('cross-host resume: the migrate actually runs', () => {
+  dbTest('THE DEAD PATH: a stopped box on a lost host lands on the target and is started there', async () => {
+    const fam = uniqFamily();
+    const src = await readyHost(fam, { alive: false });
+    const tgt = await readyHost(fam, { alive: true });
+    const id = await stoppedSbx(src);
+    const agent = fakeAgent([src, tgt], 'done');
+    try {
+      await arm(tgt);
+      const res = await resume(id);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ state: 'migrating', host_id: tgt });
+
+      // The only outcome that proves the migrate ran end to end: the row moved
+      // hosts and a start was queued on the NEW host. Pre-setting 'migrating'
+      // made migrateSandbox refuse at its state guard, so host_id never moved.
+      await waitUntil('the sandbox to be starting on the target', async () => {
+        const r = await sbxRow(id);
+        return r.host_id === tgt && r.state === 'starting';
+      });
+      expect(await cmdOps(tgt)).toContain('sandbox.fetch_snap');
+      expect(await cmdOps(tgt)).toContain('sandbox.start');
+      // migrateSandbox's claim stamps this; it is only reachable from
+      // 'running'/'stopped', so its presence is the state transition that used
+      // to be impossible.
+      expect((await sbxRow(id)).metadata?.migratingSince).toBeGreaterThan(0);
+    } finally {
+      await agent();
+    }
+  });
+
+  dbTest('a SUCCESSFUL migrate keeps the target booking — the capacity is genuinely in use', async () => {
+    const fam = uniqFamily();
+    const src = await readyHost(fam, { alive: false });
+    const tgt = await readyHost(fam, { alive: true });
+    await neighbour(tgt, 5, 4096, 30);
+    const id = await stoppedSbx(src, { cpu: 4, ram: 8192, disk: 20 });
+    const agent = fakeAgent([src, tgt], 'done');
+    try {
+      await arm(tgt);
+      expect((await resume(id)).status).toBe(200);
+      await waitUntil('the migrate to finish', async () => (await sbxRow(id)).state === 'starting');
+      await Bun.sleep(150);   // let any (wrong) release land before asserting
+      // Booked exactly once, on top of the neighbour already there, and NOT
+      // handed back: the VM is about to run on the target.
+      expect(await hostAlloc(tgt)).toMatchObject({ cpu: 9, ram: 12288, disk: 50 });
+    } finally {
+      await agent();
+    }
+  });
+});
+
+describe('cross-host resume: a failed migrate must not eat the target', () => {
+  dbTest('REFUSED (no cross-host snapshot): the booking goes back, exactly', async () => {
+    // A box with no snap refs can never move between hosts — migrateSandbox
+    // refuses at crossHostTransferRefusal, AFTER it has claimed the row. Before
+    // the fix that reservation stayed on the target forever, so a dashboard
+    // retrying /resume every few seconds drained a healthy host.
+    const fam = uniqFamily();
+    const src = await readyHost(fam, { alive: false, s3: false });
+    const tgt = await readyHost(fam, { alive: true, s3: false });
+    await neighbour(tgt, 7, 2048, 11);
+    const id = await stoppedSbx(src, { refs: false, cpu: 4, ram: 8192, disk: 20 });
+    const before = await hostAlloc(tgt);
+    await arm(tgt);
+    expect((await resume(id)).status).toBe(200);
+
+    await waitUntil('the resume to roll back', async () => (await sbxRow(id)).state === 'stopped');
+    await waitUntil('the target booking to be released', async () => {
+      const a = await hostAlloc(tgt);
+      return a.cpu === before.cpu && a.ram === before.ram && a.disk === before.disk;
+    });
+    // Released, not over-released: the neighbour's 7/2048/11 is someone else's
+    // running VM and must survive untouched.
+    expect(await hostAlloc(tgt)).toMatchObject(before);
+
+    const row = await sbxRow(id);
+    expect(row.host_id).toBe(src);              // non-destructive rollback to the source
+    expect(row.metadata?.migratingSince).toBeGreaterThan(0);   // the migrate DID run
+  });
+
+  dbTest('MID-FLIGHT failure (transfer never completes): the booking goes back', async () => {
+    // Refs are present and fresh, so the fast path is taken and the fetch is
+    // dispatched — then everything the agent touches fails. migrateSandbox gets
+    // as far as the rsync fallback and throws on the transfer deadline, which is
+    // a failure AFTER real work, not a refusal at the gate.
+    const fam = uniqFamily();
+    const src = await readyHost(fam, { alive: false });
+    const tgt = await readyHost(fam, { alive: true });
+    await neighbour(tgt, 1, 1024, 5);
+    const id = await stoppedSbx(src, { cpu: 2, ram: 4096, disk: 10 });
+    const before = await hostAlloc(tgt);
+    const agent = fakeAgent([src, tgt], 'failed');
+    try {
+      await arm(tgt);
+      expect((await resume(id)).status).toBe(200);
+      await waitUntil('the fetch + transfer to be attempted', async () =>
+        (await cmdOps(tgt)).includes('sandbox.fetch_snap') && (await cmdOps(src)).includes('sandbox.transfer'));
+      await waitUntil('the target booking to be released', async () => {
+        const a = await hostAlloc(tgt);
+        return a.cpu === before.cpu && a.ram === before.ram && a.disk === before.disk;
+      });
+      const row = await sbxRow(id);
+      expect(row.state).toBe('stopped');
+      expect(row.host_id).toBe(src);
+      expect(await cmdOps(tgt)).not.toContain('sandbox.start');   // never started on the target
+    } finally {
+      await agent();
+    }
+  });
+
+  dbTest('REFUSED BEFORE the claim (cross-region target): the booking still goes back', async () => {
+    // The other shape of refusal. crossHostTransferRefusal fires from inside
+    // migrateSandbox's claim; the region gate fires BEFORE it, so the sandbox
+    // never becomes 'migrating' at all. A release that only ran on the
+    // post-claim path would miss this one entirely.
+    const fam = uniqFamily();
+    const src = await readyHost(fam, { alive: false });
+    const tgt = await readyHost(fam, { alive: true });
+    await neighbour(tgt, 2, 256, 3);
+    await pg!`UPDATE hosts SET region = 'other-dc' WHERE id = ${tgt}`;
+    const id = await stoppedSbx(src, { cpu: 4, ram: 8192, disk: 20 });
+    const before = await hostAlloc(tgt);
+    await arm(tgt);
+    expect((await resume(id)).status).toBe(200);
+
+    await waitUntil('the resume to roll back', async () => (await sbxRow(id)).state === 'stopped');
+    await waitUntil('the target booking to be released', async () => {
+      const a = await hostAlloc(tgt);
+      return a.cpu === before.cpu && a.ram === before.ram && a.disk === before.disk;
+    });
+    const row = await sbxRow(id);
+    expect(row.host_id).toBe(src);
+    expect(row.metadata?.migratingSince).toBeUndefined();   // refused at the gate, before the claim
+    expect(await cmdOps(tgt)).toEqual([]);                  // not a byte was asked for
+  });
+
+  dbTest('nothing is booked when no candidate exists — the box just stays put', async () => {
+    // The empty case: the only family peer has no capacity at all, so schedule()
+    // returns null, nothing is reserved and /resume falls through to starting on
+    // the source. Note the source's allocation is REWRITTEN here rather than
+    // incremented: schedule() runs reconcileHostCapacity() inline before it gives
+    // up, which recomputes every host from the live sandbox rows (this box is
+    // 'starting' by then, so it counts). One footprint, booked once.
+    const fam = uniqFamily();
+    const src = await readyHost(fam, { alive: false });
+    const peer = await readyHost(fam, { alive: true });
+    await pg!`UPDATE hosts SET cpu_total = 0, ram_total_mb = 0, disk_total_gb = 0 WHERE id = ${peer}`;
+    const id = await stoppedSbx(src, { refs: false, cpu: 4, ram: 8192, disk: 20 });
+
+    const res = await resume(id);
+    expect((await res.json() as any).state).not.toBe('migrating');
+    await Bun.sleep(150);
+    expect((await sbxRow(id)).host_id).toBe(src);
+    expect(await cmdOps(peer)).toEqual([]);
+    expect(await hostAlloc(src)).toMatchObject({ cpu: 4, ram: 8192, disk: 20 });
+  });
+});
+
+describe('cross-host resume: concurrency', () => {
+  dbTest('two simultaneous resumes book the target ONCE, and one caller 409s', async () => {
+    // The claim at the top of /resume is the serializer. If both resumes got
+    // through, the target would carry two bookings and only one would ever be
+    // released — the leak, doubled.
+    const fam = uniqFamily();
+    const src = await readyHost(fam, { alive: false, s3: false });
+    const tgt = await readyHost(fam, { alive: true, s3: false });
+    await neighbour(tgt, 3, 512, 4);
+    const id = await stoppedSbx(src, { refs: false, cpu: 4, ram: 8192, disk: 20 });
+    const before = await hostAlloc(tgt);
+
+    await arm(tgt);
+    const [a, b] = await Promise.all([resume(id), resume(id)]);
+    const codes = [a.status, b.status].sort();
+    expect(codes).toEqual([200, 409]);
+    const loser = a.status === 409 ? a : b;
+    expect((await loser.json() as any).code).toBe('in_progress');
+
+    await waitUntil('the winner to roll back', async () => (await sbxRow(id)).state === 'stopped');
+    await waitUntil('the single booking to be released', async () => {
+      const alloc = await hostAlloc(tgt);
+      return alloc.cpu === before.cpu && alloc.ram === before.ram && alloc.disk === before.disk;
+    });
+    expect(await hostAlloc(tgt)).toMatchObject(before);
+    expect((await sbxRow(id)).host_id).toBe(src);
+  });
+});

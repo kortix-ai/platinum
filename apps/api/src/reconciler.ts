@@ -189,20 +189,31 @@ export function startReconciler(): void {
   })();
 }
 
-async function cycle(): Promise<void> {
-  // 0) Mark hosts as 'lost' when no heartbeat for >5 min. Lets the admin panel
-  // hide them and the scheduler skip them. We capture the transition as a
-  // host_event so the operator can see "host went down at 14:32" in the
-  // timeline — without this, host-loss is invisible until the failover step
-  // (1.5) actually moves a sandbox 10 minutes later.
-  // `prev.state` is the value BEFORE this UPDATE: a self-join in an UPDATE sees
-  // the pre-update snapshot, which is how we can tell a host that vanished
-  // unexpectedly from one an operator had already taken out of service.
+/**
+ * Step 0 of the cycle: demote hosts that have gone silent to 'lost'.
+ *
+ * Exported so the demotion window can be exercised against a real database
+ * rather than paraphrased — the install-state carve-out below is the kind of
+ * predicate that a unit test cannot see is wrong.
+ */
+export async function demoteSilentHosts(): Promise<{ id: string; prev_state: string }[]> {
   const justLost = await db.execute(sql`
     UPDATE hosts h SET state = 'lost'
       FROM hosts prev
      WHERE prev.id = h.id
        AND h.state != 'lost'
+       -- A host mid-install has, by definition, not heartbeated yet: install.sh
+       -- announces phase='installing' BEFORE apt + the cloud-hypervisor build +
+       -- GRUB + a reboot, which is 5-8 minutes of work and then a bare-metal
+       -- POST. Demoting it at the 5-minute mark destroys the ONLY two states
+       -- /internal/hosts/register will accept for a retry (hosts.ts:532,
+       -- midInstall), so the agent comes up, gets a 409 telling the operator
+       -- to delete the host by hand, and the box can never join. That made the
+       -- one-command bootstrap unusable for every host it has ever been run on.
+       -- Install states get a long deadline instead of an exemption, so an
+       -- ABANDONED install is still reaped rather than lingering forever.
+       AND (h.state NOT IN ('installing', 'verifying')
+            OR COALESCE(h.last_heartbeat, h.created_at) < NOW() - INTERVAL '2 hours')
        AND (h.last_heartbeat IS NULL OR h.last_heartbeat < NOW() - INTERVAL '5 minutes')
        AND ${regionScope(sql`h.region`)}
      RETURNING h.id, h.last_heartbeat, prev.state AS prev_state
@@ -231,6 +242,16 @@ async function cycle(): Promise<void> {
       });
     }
   }
+  return justLost as any[];
+}
+
+async function cycle(): Promise<void> {
+  // 0) Mark hosts as 'lost' when no heartbeat for >5 min. Lets the admin panel
+  // hide them and the scheduler skip them. We capture the transition as a
+  // host_event so the operator can see "host went down at 14:32" in the
+  // timeline — without this, host-loss is invisible until the failover step
+  // (1.5) actually moves a sandbox 10 minutes later.
+  await demoteSilentHosts();
 
   // 0.5) Safety-net for host_recovered. /heartbeat is supposed to emit the
   // recovered edge directly, but recordHostEvent is fire-and-forget — a
@@ -2162,6 +2183,31 @@ export async function reapSuspendedOrgs(): Promise<void> {
 // it, and a too-low value would stop live work).
 export const IDLE_HARD_CAP_DAYS = 7;
 
+// Region scope for a sweep that filters on SANDBOXES.region, fail-open on a row
+// that has none.
+//
+// sandboxes.region is denormalized from the chosen host at PLACEMENT time. Two
+// production paths never go through placement: POST /:id/clone and POST
+// /:id/fork insert their child row directly onto the parent's host, and neither
+// writes a region. Those rows carry region NULL for their whole life.
+//
+// `NULL = ANY(ARRAY['eu-west',...])` is NULL, not false, so a bare
+// regionScope() silently drops every cloned/forked sandbox from the sweep it
+// guards. For the two idle sweeps below that means a clone NEVER auto-stops and
+// never hits the 7-day hard cap: it runs, holds RAM, and bills until a human
+// notices. PT_REGION is set in both prod and dev, so this filter is live, not
+// dormant.
+//
+// Treating an unregioned row as OURS is the same fail-open casGC's
+// liveManifestKeys() already applies (it spells out `region IS NULL OR region =
+// ''`, and cites a real prod row with region ''). The asymmetry is what decides
+// it: over-inclusion means two CPs might both claim one unregioned box, and the
+// claim is a single `UPDATE ... WHERE state = 'running'` so the loser gets zero
+// rows and the stop is enqueued on the box's own host either way. Under-
+// inclusion means the sweep never runs at all.
+const sandboxRegionScope = () =>
+  sql`(region IS NULL OR region = '' OR ${regionScope(sql`region`)})`;
+
 // Auto-stop + hard-idle cap. Extracted from cycle() so the exact idle-clock
 // predicates are directly fence-testable — this pair is where a subtle
 // started_at / last_activity_at interaction (see below) let idle boxes run for
@@ -2203,7 +2249,7 @@ export async function enforceIdleStop(): Promise<void> {
        AND GREATEST(last_activity_at, created_at) < NOW() - (auto_stop_minutes || ' minutes')::INTERVAL
        AND COALESCE(started_at, created_at) < NOW() - (auto_stop_minutes || ' minutes')::INTERVAL
        AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
-       AND ${regionScope(sql`region`)}
+       AND ${sandboxRegionScope()}
      RETURNING id, host_id
   `);
   for (const row of (stopRows as any[])) {
@@ -2248,7 +2294,7 @@ export async function enforceIdleStop(): Promise<void> {
        AND GREATEST(last_activity_at, started_at, created_at) < NOW() - (${IDLE_HARD_CAP_DAYS} || ' days')::INTERVAL
        AND (metadata->>'persistent')::text IS DISTINCT FROM 'true'
        AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
-       AND ${regionScope(sql`region`)}
+       AND ${sandboxRegionScope()}
      RETURNING id, host_id, auto_stop_minutes
   `);
   if ((hardCapRows as any[]).length > 0) {
@@ -2388,7 +2434,10 @@ async function reconcileDuplicateGuestIps(): Promise<void> {
   }
 }
 
-async function reconcileDrainingHosts(): Promise<void> {
+// Exported so the target-selection rules (cordon, region, snapshot-compat) can be
+// driven against a real fleet fixture rather than reasoned about; cycle() is the
+// only production caller.
+export async function reconcileDrainingHosts(): Promise<void> {
   const draining = await db.execute(sql`SELECT id FROM hosts WHERE state = 'draining' AND ${regionScope(sql`region`)}`);
   if (!(draining as any[]).length) return;
   const { migrateSandbox, migrationCompatReason } = await import('./migration');
@@ -2402,6 +2451,16 @@ async function reconcileDrainingHosts(): Promise<void> {
   const ready = allHosts
     .filter((h) => h.state === 'ready' && Date.now() - new Date(h.lastHeartbeat as any).getTime() < 30_000)
     .filter((h) => !dcs || (h.region != null && dcs.includes(h.region)))
+    // A cordon means "this host must receive no new work", and an evacuation is
+    // new work. The reversible metadata.cordoned flag is what the disk-pressure,
+    // slow-boot, boot-health, probation and cgroup-isolation steps all raise, and
+    // what an operator raises by hand before touching a box — so a cordoned host
+    // is precisely the one this pass must not push a sandbox onto. rebalanceFleet
+    // and the /cluster fleet view already exclude it at both ends; the drain path
+    // did not, and the ORDER below made that maximally wrong: a cordoned host is
+    // given no work, so it drains to the LOWEST cpu_used_pct in the fleet and
+    // sorts FIRST — the drain would have preferred it over every healthy host.
+    .filter((h) => String((h.metadata as any)?.cordoned ?? '') !== 'true')
     .sort((a, b) => cpu(a) - cpu(b));
   const nowSec = Math.floor(Date.now() / 1000);
   for (const dh of (draining as any[])) {

@@ -1,0 +1,542 @@
+package cas
+
+import (
+	"context"
+	"crypto/md5"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/credentials"
+)
+
+// Freshness tests for the "already materialized" fast path.
+//
+// What is actually being defended here: on /resume, cmd/host-agent hands
+// Materialize the keys vms/<sbxID>/rootfs.manifest and
+// vms/<sbxID>/memory.manifest. Those keys are STABLE across snapshot
+// generations (uploadVMDirToS3 overwrites them on every pause) and the objects
+// behind them keep the same size generation to generation (same ext4 image,
+// same guest RAM). So on that path the manifest ETag is the ONLY signal that a
+// warm local replica is the CURRENT snapshot rather than the previous one, and
+// "HEAD failed, use the local copy" means resuming the guest from an older
+// snapshot with every byte written since then silently gone.
+//
+// The tests drive the real MaterializeFrom against a fake S3 endpoint and
+// assert on the BYTES that end up at rootfsPath, not on which branch ran.
+
+// fakeS3 is a minimal object store: GET and HEAD over an in-memory map, with
+// real ETags. Enough for minio-go to fetch a manifest and its chunks.
+type fakeS3 struct {
+	bucket string
+	mu     sync.Mutex
+	objs   map[string][]byte
+	gets   int
+}
+
+func (f *fakeS3) put(key string, body []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.objs[key] = body
+}
+
+func (f *fakeS3) del(key string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.objs, key)
+}
+
+func (f *fakeS3) getCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.gets
+}
+
+func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	key := strings.TrimPrefix(r.URL.Path, "/"+f.bucket+"/")
+	f.mu.Lock()
+	body, ok := f.objs[key]
+	if ok && r.Method == http.MethodGet {
+		f.gets++
+	}
+	f.mu.Unlock()
+	if !ok {
+		// A real 404 (NoSuchKey), which minio-go treats as final rather than
+		// retrying it the way it retries 5xx — keeps the tests fast.
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message><Key>`+key+`</Key></Error>`)
+		return
+	}
+	sum := md5.Sum(body)
+	w.Header().Set("ETag", `"`+hex.EncodeToString(sum[:])+`"`)
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+	w.Header().Set("Accept-Ranges", "bytes")
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	_, _ = w.Write(body)
+}
+
+// statStub stands in for the manifest HEAD. Installed on Materializer.statObject
+// because minio-go retries 5xx and connection errors inside a single StatObject
+// call, so a fake endpoint cannot express "attempt 1 failed, attempt 3
+// succeeded" — the exact sequence the bounded retry exists for.
+type statStub struct {
+	mu    sync.Mutex
+	calls int
+	fn    func(call int) (minio.ObjectInfo, error)
+}
+
+func (s *statStub) stat(_ context.Context, _, _ string) (minio.ObjectInfo, error) {
+	s.mu.Lock()
+	s.calls++
+	n := s.calls
+	fn := s.fn
+	s.mu.Unlock()
+	return fn(n)
+}
+
+func (s *statStub) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls
+}
+
+// alwaysETag answers every HEAD with the same ETag (S3 healthy, manifest whatever).
+func alwaysETag(etag string) func(int) (minio.ObjectInfo, error) {
+	return func(int) (minio.ObjectInfo, error) { return minio.ObjectInfo{ETag: etag}, nil }
+}
+
+// alwaysDown answers every HEAD with a transport failure (the throttle / 503 /
+// dropped-connection case).
+func alwaysDown() func(int) (minio.ObjectInfo, error) {
+	return func(int) (minio.ObjectInfo, error) {
+		return minio.ObjectInfo{}, errors.New("RequestError: dial tcp: connection reset by peer")
+	}
+}
+
+type rig struct {
+	t        *testing.T
+	fake     *fakeS3
+	stub     *statStub
+	m        *Materializer
+	prefix   string
+	bucket   string
+	dir      string
+	rootfs   string
+	sidecar  string
+	tplID    string
+	manifest string // manifest S3 key
+}
+
+func newRig(t *testing.T, tplID string) *rig {
+	t.Helper()
+	fake := &fakeS3{bucket: "cas-test", objs: map[string][]byte{}}
+	srv := httptest.NewServer(fake)
+	t.Cleanup(srv.Close)
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse test server url: %v", err)
+	}
+	mc, err := minio.New(u.Host, &minio.Options{
+		Creds:        credentials.NewStaticV4("test", "testtest", ""),
+		Secure:       false,
+		Region:       "us-east-1",
+		BucketLookup: minio.BucketLookupPath,
+	})
+	if err != nil {
+		t.Fatalf("minio new: %v", err)
+	}
+
+	dir := t.TempDir()
+	// Isolated chunk cache: forces the re-fetch cases to actually pull from
+	// the fake endpoint (and keeps the test off /var/platinum).
+	withChunkCache(t, filepath.Join(dir, "chunks"))
+
+	prefix := "test-prefix"
+	stub := &statStub{fn: alwaysETag("etag-current")}
+	m := NewMaterializer(mc, fake.bucket, prefix)
+	m.statObject = stub.stat
+
+	return &rig{
+		t:        t,
+		fake:     fake,
+		stub:     stub,
+		m:        m,
+		prefix:   prefix,
+		bucket:   fake.bucket,
+		dir:      dir,
+		rootfs:   filepath.Join(dir, "rootfs.ext4"),
+		sidecar:  filepath.Join(dir, "rootfs.ext4.manifest-etag"),
+		tplID:    tplID,
+		manifest: ManifestKey(prefix, tplID),
+	}
+}
+
+// publish chunks `content` into the fake store and writes the manifest at the
+// (stable) manifest key, exactly as ChunkAndUpload would. Calling it twice
+// models a second snapshot generation overwriting the first.
+func (r *rig) publish(content []byte) {
+	r.t.Helper()
+	man := &Manifest{
+		Version:   ManifestVersion,
+		ChunkSize: ChunkSize,
+		TotalSize: int64(len(content)),
+		HashAlgo:  "sha256",
+	}
+	for off := 0; off < len(content); off += ChunkSize {
+		end := off + ChunkSize
+		if end > len(content) {
+			end = len(content)
+		}
+		blob := content[off:end]
+		sum := sha256.Sum256(blob)
+		sha := hex.EncodeToString(sum[:])
+		man.Chunks = append(man.Chunks, sha)
+		r.fake.put(path.Join(r.prefix, ChunkKeyPrefix, sha[:2], sha), blob)
+	}
+	man.ChunkCount = len(man.Chunks)
+	if err := man.Validate(); err != nil {
+		r.t.Fatalf("test manifest invalid: %v", err)
+	}
+	body, _, err := man.Encode()
+	if err != nil {
+		r.t.Fatalf("encode manifest: %v", err)
+	}
+	r.fake.put(r.manifest, body)
+}
+
+// seedCache puts `content` on local disk as an already-materialized replica,
+// with a sidecar recording the ETag it was materialized from.
+func (r *rig) seedCache(content []byte, etag string) {
+	r.t.Helper()
+	if err := os.WriteFile(r.rootfs, content, 0o644); err != nil {
+		r.t.Fatalf("seed rootfs: %v", err)
+	}
+	if etag == "" {
+		_ = os.Remove(r.sidecar)
+		return
+	}
+	if err := os.WriteFile(r.sidecar, []byte(etag), 0o644); err != nil {
+		r.t.Fatalf("seed sidecar: %v", err)
+	}
+}
+
+func (r *rig) materialize(size int64) error {
+	r.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return r.m.MaterializeFrom(ctx, r.bucket, r.tplID, r.manifest, r.rootfs, size)
+}
+
+func (r *rig) rootfsBytes() []byte {
+	r.t.Helper()
+	b, err := os.ReadFile(r.rootfs)
+	if err != nil {
+		r.t.Fatalf("read rootfs: %v", err)
+	}
+	return b
+}
+
+func (r *rig) assertRootfs(want []byte, label string) {
+	r.t.Helper()
+	got := r.rootfsBytes()
+	if len(got) != len(want) {
+		r.t.Fatalf("%s: rootfs is %d bytes, want %d", label, len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			r.t.Fatalf("%s: rootfs differs from %s at byte %d (got %#x want %#x)", label, label, i, got[i], want[i])
+		}
+	}
+}
+
+// generation builds deterministic content of a fixed size, tagged by a byte so
+// two generations are the SAME LENGTH but share no bytes. Same length is the
+// point: on the resume path the size gate discriminates nothing.
+func generation(tag byte, size int) []byte {
+	b := make([]byte, size)
+	for i := range b {
+		b[i] = tag ^ byte(i*7) ^ byte(i>>8)
+	}
+	return b
+}
+
+// genSize spans two chunks (one full 1 MiB + a short tail) so the assembly
+// path, the tail-chunk math and the sidecar all run for real.
+const genSize = ChunkSize + 4096
+
+// Baseline: the manifest is provably unchanged, so the warm replica is used
+// and nothing is pulled from S3.
+func TestMaterializeFreshETagUsesLocalCache(t *testing.T) {
+	r := newRig(t, "tpl-fresh")
+	gen1 := generation(0x11, genSize)
+	r.publish(gen1)
+	r.seedCache(gen1, "etag-current")
+	r.stub.fn = alwaysETag("etag-current")
+
+	if err := r.materialize(genSize); err != nil {
+		t.Fatalf("materialize: %v", err)
+	}
+	r.assertRootfs(gen1, "gen1")
+	if n := r.fake.getCount(); n != 0 {
+		t.Errorf("matching ETag should not fetch anything, got %d GETs", n)
+	}
+	if n := r.stub.count(); n != 1 {
+		t.Errorf("a HEAD that succeeds first try should be the only HEAD, got %d", n)
+	}
+}
+
+// The manifest was overwritten (new snapshot generation): the cached bytes must
+// be replaced by the current ones.
+func TestMaterializeChangedETagRefetches(t *testing.T) {
+	r := newRig(t, "tpl-changed")
+	gen1 := generation(0x11, genSize)
+	gen2 := generation(0x22, genSize)
+	r.publish(gen2) // S3 now holds generation 2 under the same key
+	r.seedCache(gen1, "etag-gen1")
+	r.stub.fn = alwaysETag("etag-gen2")
+
+	if err := r.materialize(genSize); err != nil {
+		t.Fatalf("materialize: %v", err)
+	}
+	r.assertRootfs(gen2, "gen2")
+	if n := r.fake.getCount(); n == 0 {
+		t.Errorf("a changed ETag must actually re-fetch; no GETs were issued")
+	}
+	side, err := os.ReadFile(r.sidecar)
+	if err != nil {
+		t.Fatalf("sidecar after re-materialize: %v", err)
+	}
+	if string(side) != "etag-gen2" {
+		t.Errorf("sidecar = %q, want the ETag just materialized from", side)
+	}
+}
+
+// THE REGRESSION. Freshness could not be established, so the cached replica is
+// unverifiable and must not be trusted: re-fetch. Before the fix this returned
+// nil with generation 1 still on disk, i.e. a silent rollback of everything
+// written since the previous snapshot.
+func TestMaterializeUnresolvedHeadRefetchesInsteadOfTrustingCache(t *testing.T) {
+	r := newRig(t, "tpl-head-down")
+	gen1 := generation(0x11, genSize)
+	gen2 := generation(0x22, genSize)
+	r.publish(gen2)
+	r.seedCache(gen1, "etag-gen1")
+	r.stub.fn = alwaysDown()
+
+	if err := r.materialize(genSize); err != nil {
+		t.Fatalf("materialize: %v", err)
+	}
+	r.assertRootfs(gen2, "gen2")
+	if n := r.fake.getCount(); n == 0 {
+		t.Errorf("unresolved freshness must re-fetch; no GETs were issued")
+	}
+	if n := r.stub.count(); n < manifestHeadTries {
+		t.Errorf("HEAD attempted %d times, want at least manifestHeadTries=%d", n, manifestHeadTries)
+	}
+	// No ETag was ever readable, so no sidecar may survive claiming to
+	// describe the bytes now on disk.
+	if _, err := os.Stat(r.sidecar); !os.IsNotExist(err) {
+		b, _ := os.ReadFile(r.sidecar)
+		t.Errorf("sidecar survived with %q; a stale ETag next to fresh bytes is how a false 'fresh' gets manufactured", b)
+	}
+}
+
+// A blip, not an outage: the HEAD fails then succeeds within the retry budget
+// and proves the manifest unchanged. The cached replica is used and no
+// multi-GB re-download happens.
+func TestMaterializeHeadRetrySucceedsAndKeepsCache(t *testing.T) {
+	r := newRig(t, "tpl-head-blip")
+	gen1 := generation(0x11, genSize)
+	r.publish(gen1)
+	r.seedCache(gen1, "etag-current")
+	r.stub.fn = func(call int) (minio.ObjectInfo, error) {
+		if call < manifestHeadTries {
+			return minio.ObjectInfo{}, errors.New("SlowDown: please reduce your request rate")
+		}
+		return minio.ObjectInfo{ETag: "etag-current"}, nil
+	}
+
+	if err := r.materialize(genSize); err != nil {
+		t.Fatalf("materialize: %v", err)
+	}
+	r.assertRootfs(gen1, "gen1")
+	if n := r.fake.getCount(); n != 0 {
+		t.Errorf("a recovered HEAD proving the manifest unchanged must not re-fetch, got %d GETs", n)
+	}
+	if n := r.stub.count(); n != manifestHeadTries {
+		t.Errorf("HEAD called %d times, want exactly %d (retry, then stop)", n, manifestHeadTries)
+	}
+}
+
+// One attempt past the budget is still an outage: exhausting the retries must
+// not be mistaken for "unchanged".
+func TestMaterializeHeadRecoveryTooLateStillRefetches(t *testing.T) {
+	r := newRig(t, "tpl-head-late")
+	gen1 := generation(0x11, genSize)
+	gen2 := generation(0x22, genSize)
+	r.publish(gen2)
+	r.seedCache(gen1, "etag-gen1")
+	r.stub.fn = func(call int) (minio.ObjectInfo, error) {
+		if call <= manifestHeadTries {
+			return minio.ObjectInfo{}, errors.New("SlowDown: please reduce your request rate")
+		}
+		// Recovers only after the freshness check gave up, in time for the
+		// post-materialize sidecar write.
+		return minio.ObjectInfo{ETag: "etag-gen2"}, nil
+	}
+
+	if err := r.materialize(genSize); err != nil {
+		t.Fatalf("materialize: %v", err)
+	}
+	r.assertRootfs(gen2, "gen2")
+	side, err := os.ReadFile(r.sidecar)
+	if err != nil {
+		t.Fatalf("sidecar after re-materialize: %v", err)
+	}
+	if string(side) != "etag-gen2" {
+		t.Errorf("sidecar = %q, want etag-gen2", side)
+	}
+}
+
+// A 200 that carries no ETag identifies nothing, so it cannot prove the cached
+// copy current — same fail-closed treatment as a failed HEAD.
+func TestMaterializeEmptyETagIsNotFreshness(t *testing.T) {
+	r := newRig(t, "tpl-no-etag")
+	gen1 := generation(0x11, genSize)
+	gen2 := generation(0x22, genSize)
+	r.publish(gen2)
+	r.seedCache(gen1, "etag-gen1")
+	r.stub.fn = alwaysETag("")
+
+	if err := r.materialize(genSize); err != nil {
+		t.Fatalf("materialize: %v", err)
+	}
+	r.assertRootfs(gen2, "gen2")
+}
+
+// No sidecar at all (materialized by a build predating it, or dropped by the
+// branch above) cannot match anything, even against a perfectly healthy HEAD.
+func TestMaterializeMissingSidecarRefetches(t *testing.T) {
+	r := newRig(t, "tpl-no-sidecar")
+	gen1 := generation(0x11, genSize)
+	gen2 := generation(0x22, genSize)
+	r.publish(gen2)
+	r.seedCache(gen1, "")
+	r.stub.fn = alwaysETag("etag-gen2")
+
+	if err := r.materialize(genSize); err != nil {
+		t.Fatalf("materialize: %v", err)
+	}
+	r.assertRootfs(gen2, "gen2")
+}
+
+// Failing closed must not also destroy the cache: when the re-fetch fails too
+// (the same outage), the local copy is left intact for the next attempt, which
+// re-runs the freshness check rather than using it blind.
+func TestMaterializeUnresolvedHeadKeepsLocalCopyWhenRefetchFails(t *testing.T) {
+	r := newRig(t, "tpl-total-outage")
+	gen1 := generation(0x11, genSize)
+	r.publish(gen1)
+	r.fake.del(r.manifest) // manifest unreachable as well
+	r.seedCache(gen1, "etag-gen1")
+	r.stub.fn = alwaysDown()
+
+	err := r.materialize(genSize)
+	if err == nil {
+		t.Fatal("materialize must fail loudly when freshness is unknown and the re-fetch fails")
+	}
+	if !strings.Contains(err.Error(), "manifest") {
+		t.Errorf("error should name the manifest fetch, got: %v", err)
+	}
+	r.assertRootfs(gen1, "gen1")
+	side, rerr := os.ReadFile(r.sidecar)
+	if rerr != nil || string(side) != "etag-gen1" {
+		t.Errorf("sidecar should be untouched by a failed re-fetch, got %q (err %v)", side, rerr)
+	}
+	// And the .tmp scratch file must not be left behind.
+	if _, serr := os.Stat(r.rootfs + ".tmp"); serr == nil {
+		t.Error("a failed materialize left a .tmp file behind")
+	}
+}
+
+// Concurrent resumes of the same object collapse into one materialize, and the
+// follower must observe the SAME fail-closed outcome as the leader rather than
+// racing ahead on the stale replica it can still see on disk.
+func TestMaterializeConcurrentCallersShareTheFailClosedRefetch(t *testing.T) {
+	r := newRig(t, "tpl-concurrent")
+	gen1 := generation(0x11, genSize)
+	gen2 := generation(0x22, genSize)
+	r.publish(gen2)
+	r.seedCache(gen1, "etag-gen1")
+	r.stub.fn = alwaysDown()
+
+	const callers = 4
+	var wg sync.WaitGroup
+	errs := make([]error, callers)
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			errs[idx] = r.m.MaterializeFrom(ctx, r.bucket, r.tplID, r.manifest, r.rootfs, genSize)
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("caller %d: %v", i, err)
+		}
+	}
+	r.assertRootfs(gen2, "gen2")
+}
+
+// Guards the argument the fail-closed choice rests on: when the manifest really
+// is unchanged and this host already holds the chunks, the "expensive" re-fetch
+// costs one manifest GET and zero chunk GETs. That is what makes re-fetching an
+// acceptable response to a HEAD we could not complete.
+func TestMaterializeRefetchReusesLocalChunkCache(t *testing.T) {
+	r := newRig(t, "tpl-warm-chunks")
+	gen1 := generation(0x11, genSize)
+	r.publish(gen1)
+	r.seedCache(gen1, "etag-gen1")
+	// Prime the chunk cache the way a previous materialize on this host would
+	// have left it.
+	for off := 0; off < len(gen1); off += ChunkSize {
+		end := off + ChunkSize
+		if end > len(gen1) {
+			end = len(gen1)
+		}
+		blob := gen1[off:end]
+		sum := sha256.Sum256(blob)
+		primeLocalCache(hex.EncodeToString(sum[:]), blob)
+	}
+	r.stub.fn = alwaysDown()
+
+	if err := r.materialize(genSize); err != nil {
+		t.Fatalf("materialize: %v", err)
+	}
+	r.assertRootfs(gen1, "gen1")
+	if n := r.fake.getCount(); n != 1 {
+		t.Errorf("warm-chunk re-materialize issued %d GETs, want exactly 1 (the manifest)", n)
+	}
+}

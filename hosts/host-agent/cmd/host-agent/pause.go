@@ -577,6 +577,76 @@ func forceKillWedgedCHFromDisk(sandboxID string) {
 	log.Printf("[host-agent] sandbox %s force-terminated wedged CH (tap=%q ip=%q released, disk kept)", sandboxID, tap, ip)
 }
 
+// reclaimGuestIP re-reserves the guest address a stopped sandbox is resuming
+// onto, and REFUSES it when that slot now belongs to somebody else. Returns the
+// pool index to release on a later failure, or -1 when meta.IP is not a pool
+// address (pre-IP stop-meta, hand-edited value) — the resume then proceeds with
+// nothing to release, exactly as before.
+//
+// A stop frees the address back into the pool (stopVMKeepDisk → releaseIP), so
+// while the box sits stopped allocIP can and does hand 10.42.X.Y to a brand-new
+// sandbox. The startup reservation added after the 2026-08-04 node-4 collision
+// only covers hypervisors that are LIVE when the agent boots; a resume walking
+// back onto a re-issued address is the other half of the same bug, and the
+// symptom is identical: the two guests ARP-fight, DNS still answers (a short UDP
+// exchange with the gateway) while every TCP connection dies, both rows read
+// 'running' and health is green, so it reaches the user as a session that hangs
+// forever.
+//
+// WHY THIS FAILS THE RESUME INSTEAD OF ALLOCATING A DIFFERENT ADDRESS
+// A memory restore cannot be re-addressed here. The guest comes back holding
+// meta.IP in its restored kernel state; CH rebuilds the net device from the
+// snapshot's baked MAC; and that MAC *encodes* the address (allocIP writes
+// 02:42:00:00:HI:LO), which is how entryFromDisk recovers a VM's IP after a
+// host-agent restart. Moving this guest would take the clone path's whole
+// machinery — detached TAP, a patched MAC in the restore config, reconfigure_net
+// over vsock, verifyGuestOnIP — and whenever reconfigure_net did not land the
+// guest would sit on the OLD address anyway: the collision we are refusing, plus
+// a second slot burned. A failed-start naming the conflict is recoverable in one
+// /start (the scheduler can place it on another host); an invisible ARP fight
+// cost prod hours. The disk-only branch above is unaffected: it cold-boots
+// through startVM, which allocates a fresh address and boots the guest with it.
+//
+// Re-entrant on purpose: at-least-once command delivery makes a redelivered
+// sandbox.start normal, so a box already tracked at this address finds its OWN
+// reservation and proceeds rather than reporting a collision with itself.
+func reclaimGuestIP(sandboxID, ip string) (int, error) {
+	var hi, lo int
+	if n, _ := fmt.Sscanf(ip, "10.42.%d.%d", &hi, &lo); n != 2 {
+		return -1, nil
+	}
+	idx := (hi << 8) | lo
+
+	// Who holds it? A tracked VM names the thief in the error, which is what an
+	// operator needs to act (stop that box, or resume this one elsewhere).
+	vmsMu.Lock()
+	holder := ""
+	for id, v := range vms {
+		if v != nil && v.ip == ip && id != sandboxID {
+			holder = id
+			break
+		}
+	}
+	self := vms[sandboxID] != nil && vms[sandboxID].ip == ip
+	vmsMu.Unlock()
+
+	ipMu.Lock()
+	defer ipMu.Unlock()
+	// The claim itself is the compare-and-set under ipMu: allocIP holds the same
+	// lock, so no concurrent create can slip between the check and the set.
+	if usedIPs[idx] && !self {
+		if holder != "" {
+			return -1, fmt.Errorf("resume %s: guest IP %s is now held by sandbox %s on this host — refusing to double-allocate", sandboxID, ip, holder)
+		}
+		// Reserved with no tracked owner: either a live hypervisor recovery could
+		// not rebuild (reserveIPsFromLiveCH holds those) or an in-flight create is
+		// mid-launch. Both are real occupants; neither is ours to take.
+		return -1, fmt.Errorf("resume %s: guest IP %s is already reserved on this host (live hypervisor or in-flight allocation) — refusing to double-allocate", sandboxID, ip)
+	}
+	usedIPs[idx] = true
+	return idx, nil
+}
+
 // egress is the sandbox's stored network policy as the control plane replayed it
 // into the sandbox.start command, nil when it sent none. Passed down rather than
 // looked up: see the note above applyEgressPolicyToTap for the race a
@@ -652,16 +722,14 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (string, error) 
 		log.Printf("[host-agent] resume %s step=%s elapsed=%dms", sandboxID, name, time.Since(t).Milliseconds())
 	}
 
-	// Reserve the IP slot (it was released on stop). Keep the index so the
-	// error paths below can release it — otherwise a failed resume leaks the
-	// slot until host-agent restart (slow pool drain over many failures).
-	var hi, lo int
-	ipIdx := -1
-	if n, _ := fmt.Sscanf(meta.IP, "10.42.%d.%d", &hi, &lo); n == 2 {
-		ipIdx = (hi << 8) | lo
-		ipMu.Lock()
-		usedIPs[ipIdx] = true
-		ipMu.Unlock()
+	// Re-claim the IP slot (it was released on stop), refusing it if the pool
+	// handed the address to somebody else while this box was stopped. Keep the
+	// index so the error paths below can release it — otherwise a failed resume
+	// leaks the slot until host-agent restart (slow pool drain over many
+	// failures).
+	ipIdx, ipErr := reclaimGuestIP(sandboxID, meta.IP)
+	if ipErr != nil {
+		return "", ipErr
 	}
 	// Recreate TAP with the same name+MAC so the snapshot's net config matches.
 	teardownTAP(meta.Tap) // best-effort cleanup of any zombie

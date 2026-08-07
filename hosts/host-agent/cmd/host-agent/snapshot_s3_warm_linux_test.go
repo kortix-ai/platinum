@@ -18,9 +18,14 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
@@ -101,16 +106,46 @@ func TestS3ResumeLeavesGuestRAMImageResident(t *testing.T) {
 		t.Fatalf("write memory-ranges: %v", err)
 	}
 
-	// S3 is never reached. The endpoint is a closed port, and Materialize's
-	// already-materialized fast path treats a failed manifest HEAD as "use the
-	// local file" — which is exactly the cold-destination state this test is
-	// about. What is under test is the state the fetch leaves behind, not the
-	// fetch itself.
+	// The only S3 call this test permits is the freshness HEAD, and it answers
+	// with the ETag already recorded in the sidecar — so Materialize takes its
+	// already-materialized fast return and never writes a byte. That return is
+	// exactly the cold-destination state under test: the bytes are on disk and
+	// nothing put them in this inode's page cache.
+	//
+	// The HEAD has to succeed for that to happen. Materialize used to fall back
+	// to a size-only check when the HEAD failed, so a closed port reached the
+	// same fast return; the freshness gate now fails closed (an unresolved HEAD
+	// re-materializes rather than trusting a possibly stale replica), so a dead
+	// endpoint here would test the re-fetch path instead of the one described
+	// above. Anything other than a HEAD reaching the server means we are on that
+	// re-fetch path and the residency assertion below would be measuring the
+	// wrong thing — so it is a failure, not a detail.
+	const manifestETag = "b0ba1e7ec0ffee00b0ba1e7ec0ffee00"
+	var nonHead atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodHead {
+			nonHead.Add(1)
+			w.WriteHeader(500)
+			return
+		}
+		w.Header().Set("Content-Length", "4096")
+		w.Header().Set("ETag", `"`+manifestETag+`"`)
+		w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+		w.WriteHeader(200)
+	}))
+	t.Cleanup(srv.Close)
 	c, err := s3.New(s3.Config{
-		Endpoint: "127.0.0.1:1", Bucket: "test", AccessKey: "k", SecretKey: "s", UseSSL: false,
+		Endpoint: strings.TrimPrefix(srv.URL, "http://"),
+		Region:   "fr-par", // set, so minio skips the bucket-location round trip
+		Bucket:   "test", AccessKey: "k", SecretKey: "s", UseSSL: false,
 	})
 	if err != nil {
 		t.Fatalf("s3 client: %v", err)
+	}
+	// The sidecar Materialize compares the HEAD against. Written next to the
+	// image, as doMaterialize leaves it after a real fetch.
+	if err := os.WriteFile(memPath+".manifest-etag", []byte(manifestETag), 0o644); err != nil {
+		t.Fatalf("write etag sidecar: %v", err)
 	}
 	prevS3, prevMat := s3Client, casMat
 	t.Cleanup(func() { s3Client, casMat = prevS3, prevMat })
@@ -128,6 +163,11 @@ func TestS3ResumeLeavesGuestRAMImageResident(t *testing.T) {
 	}
 	if err := downloadVMDirFromS3(context.Background(), "sbx-warm", jailDir, refs); err != nil {
 		t.Fatalf("downloadVMDirFromS3: %v", err)
+	}
+	if n := nonHead.Load(); n > 0 {
+		t.Fatalf("%d non-HEAD request(s) reached S3: the fetch re-materialized instead of "+
+			"taking the already-materialized fast return, so page-cache residency here would "+
+			"prove nothing about the path that leaves the image cold", n)
 	}
 
 	if after := residentFraction(t, memPath); after < 0.95 {

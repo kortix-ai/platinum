@@ -770,6 +770,14 @@ CONTROL_PLANE_URL=$API_URL
 ADMIN_TOKEN=$TOKEN
 HOST_ID=$HOST_ID
 HOST_ID_FILE=/etc/platinum/host-id
+# Region/zone. The host-agent REFUSES TO START without both (it will not guess:
+# they set hosts.region/zone and the snapshot-compat family, and a wrong value
+# silently mis-places workloads). The installer parses them off the positional
+# args above into PT_REGION/PT_ZONE; this is where they have to land. Omitting
+# them is not a soft default — it is a boot loop that never registers, and the
+# host is invisible to the operator because the failure happens post-reboot.
+REGION=$PT_REGION
+ZONE=$PT_ZONE
 ${[
   // S3 credentials propagated FROM THE CP at install-time. Without these
   // the host-agent's cas materializer is off and the host can't fetch
@@ -832,7 +840,14 @@ if [ "\${PT_INSTALL_REBOOT:-1}" = "1" ]; then
   echo " ✅ Bundle installed, GRUB updated. Rebooting in 8 s to apply hardening."
   echo "    After reboot, platinum-host-agent will start automatically and"
   echo "    register with $API_URL."
-  echo "    Watch:  https://\${API_URL#https://api.}/admin → topology"
+  # Only the production api.<domain> form maps to a dashboard origin by stripping
+  # the api. host; anything else (an IP, a tunnel, a staging URL) is already the
+  # origin. Unconditionally prefixing https:// printed "https://http://127.0.0.1:3002/admin".
+  case "$API_URL" in
+    https://api.*) PT_DASH_URL="https://\${API_URL#https://api.}" ;;
+    *)             PT_DASH_URL="$API_URL" ;;
+  esac
+  echo "    Watch:  \$PT_DASH_URL/admin → topology"
   echo "═══════════════════════════════════════════════════════════════════════"
   sleep 8
   systemctl reboot

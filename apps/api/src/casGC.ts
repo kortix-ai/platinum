@@ -62,6 +62,9 @@ const SAFETY_WINDOW_MS = 48 * 60 * 60 * 1000;
 // large backlog in a couple of minutes. Steady-state daily runs delete only a
 // handful, so this is never the bottleneck.
 const DELETE_CONCURRENCY = 24;
+// A quarantine costs four requests where a delete cost one, so it gets its own,
+// lower bound against the same per-bucket throttle.
+const QUARANTINE_CONCURRENCY = 8;
 // Daily — the leak is slow; there is nothing to gain from running it hotter,
 // and a destructive global sweep should be infrequent + observable.
 const RUN_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -168,6 +171,65 @@ export async function liveManifestKeys(): Promise<LiveManifest[]> {
   return out;
 }
 
+const transientS3Err = (msg: string) =>
+  /rate limit|throttl|timeout|temporar|503|500|reset/i.test(msg);
+
+/** Where a chunk key's quarantined twin lives. */
+export function trashKeyFor(chunkKey: string, trashPrefix: string): string {
+  const sha = chunkKey.slice(chunkKey.lastIndexOf('/') + 1);
+  return `${trashPrefix}${sha.slice(0, 2)}/${sha}`;
+}
+
+/**
+ * Move one chunk out of the live namespace, reversibly.
+ *
+ * Copy first, PROVE the copy landed with the same byte count, and only then drop
+ * the original. The size check is the whole safety argument: if the read is
+ * short, the write fails, or the landed object is the wrong size, the source is
+ * left exactly where it was and the chunk is simply swept again next run. There
+ * is no ordering here that can end with zero copies.
+ *
+ * Idempotent: a trash object of the right size already present means a previous
+ * run got as far as the copy, so it goes straight to dropping the source.
+ *
+ * Exported so this can be exercised against a real bucket — it is the only part
+ * of the sweep that destroys anything.
+ */
+export async function quarantineChunk(
+  client: any, key: string, size: number, trashPrefix: string,
+): Promise<boolean> {
+  const trashKey = trashKeyFor(key, trashPrefix);
+  const expect = typeof size === 'number' && size > 0 ? size : null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const already = await client.file(trashKey).stat().catch(() => null);
+      if (!already || (expect !== null && already.size !== expect)) {
+        const bytes = await client.file(key).arrayBuffer();
+        if (expect !== null && bytes.byteLength !== expect) {
+          console.warn(`[cas-gc-s3] ${key}: read ${bytes.byteLength} bytes, LIST said ${expect} — not quarantining`);
+          return false;
+        }
+        await client.file(trashKey).write(bytes);
+        const landed = await client.file(trashKey).stat();
+        if (landed.size !== bytes.byteLength) {
+          console.warn(`[cas-gc-s3] ${trashKey}: copy landed ${landed.size} of ${bytes.byteLength} — not deleting source`);
+          return false;
+        }
+      }
+      await client.delete(key);
+      return true;
+    } catch (e: any) {
+      const msg = String(e?.message ?? e);
+      if (!transientS3Err(msg) || attempt === 2) {
+        console.warn(`[cas-gc-s3] quarantine ${key} (attempt ${attempt + 1}): ${msg}`);
+        if (!transientS3Err(msg)) return false;
+      }
+      await Bun.sleep(250 * (attempt + 1) ** 2); // 250ms, 1s
+    }
+  }
+  return false;
+}
+
 export type CasGcResult = {
   ran: boolean;
   reason?: string; // set when ran=false (aborted)
@@ -190,6 +252,29 @@ export type CasGcResult = {
  */
 export async function runCasChunkGc(opts: { dryRun: boolean }): Promise<CasGcResult> {
   const t0 = Date.now();
+  // Single holder, fleet-wide. The daily tick is leader-gated but the manual
+  // trigger (POST /internal/gc/cas-sweep) is not, and two sweeps overlapping is
+  // not the harmless duplicate it was when this only issued DELETEs: one run can
+  // be moving a chunk to trash while the other reads chunks/ and concludes it is
+  // already gone. An advisory lock is enough — it needs no table and it is
+  // released automatically if the CP dies mid-sweep.
+  const LOCK_KEY = 4_178_231_907; // stable, arbitrary; scoped to this sweep
+  if (!opts.dryRun) {
+    const [got] = (await sql`SELECT pg_try_advisory_lock(${LOCK_KEY}) AS ok`) as any[];
+    if (!got?.ok) {
+      return { ran: false, dryRun: false, liveManifests: 0, liveChunks: 0, scanned: 0, orphans: 0,
+        skippedFresh: 0, freed: 0, bytesOrphan: 0, bytesFreed: 0, otherBuckets: [],
+        reason: 'another cas sweep is already running', ms: Date.now() - t0 };
+    }
+  }
+  try {
+    return await runCasChunkGcInner(opts, t0);
+  } finally {
+    if (!opts.dryRun) await sql`SELECT pg_advisory_unlock(${LOCK_KEY})`.catch(() => {});
+  }
+}
+
+async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promise<CasGcResult> {
   const base: CasGcResult = {
     ran: false, dryRun: opts.dryRun, liveManifests: 0, liveChunks: 0, scanned: 0,
     orphans: 0, skippedFresh: 0, freed: 0, bytesOrphan: 0, bytesFreed: 0, otherBuckets: [], ms: 0,
@@ -250,8 +335,13 @@ export async function runCasChunkGc(opts: { dryRun: boolean }): Promise<CasGcRes
   //    writes to. The whitelist is SHA-keyed, so a chunk here referenced by a
   //    manifest in any OTHER bucket is still protected.
   const chunkPrefix = (cfg.prefix ? `${cfg.prefix}/chunks/` : 'chunks/');
+  // Sibling of chunks/, deliberately OUTSIDE the namespace a writer's dedup HEAD
+  // can see (cas/upload.go builds its key as <prefix>/chunks/<sha[:2]>/<sha>).
+  // That invisibility is what makes the quarantine unraceable.
+  const trashPrefix = (cfg.prefix ? `${cfg.prefix}/chunks-trash/` : 'chunks-trash/');
   const cutoff = Date.now() - SAFETY_WINDOW_MS;
   const orphanKeys: string[] = [];
+  const orphanSizes: number[] = [];
   let scanned = 0, skippedFresh = 0, bytesOrphan = 0;
   let token: string | undefined;
   try {
@@ -268,6 +358,7 @@ export async function runCasChunkGc(opts: { dryRun: boolean }): Promise<CasGcRes
         // missing metadata.
         if (!Number.isFinite(lm) || lm > cutoff) { skippedFresh++; continue; }
         orphanKeys.push(key);
+        orphanSizes.push(typeof obj.size === 'number' ? obj.size : 0);
         bytesOrphan += typeof obj.size === 'number' ? obj.size : 0;
       }
       token = page?.isTruncated ? page?.nextContinuationToken : undefined;
@@ -276,35 +367,46 @@ export async function runCasChunkGc(opts: { dryRun: boolean }): Promise<CasGcRes
     return { ...base, liveManifests: manifests.length, liveChunks: live.size, scanned, reason: `bucket LIST failed (abort, fail-closed): ${e?.message ?? e}`, ms: Date.now() - t0 };
   }
 
-  // 4) Delete (unless dry-run), bounded concurrency.
+  // 4) QUARANTINE (unless dry-run), bounded concurrency.
+  //
+  // Not a delete. The orphan set was computed BEFORE this phase, and it cannot
+  // be revalidated into correctness: a build or stop-snapshot running right now
+  // may DEDUP onto one of these chunks, and dedup is a HEAD
+  // (cas/upload.go ChunkAndUpload), which does not move LastModified. So the
+  // 48h window gives a re-referenced chunk exactly zero protection, and any
+  // amount of re-checking still loses to "classify, writer references, delete".
+  //
+  // What breaks the race is the NAMESPACE, not the timing. The writer's dedup
+  // gate only ever HEADs <prefix>/chunks/<sha[:2]>/<sha>; it never looks
+  // anywhere else, and on a miss it re-PUTs from its still-open local source.
+  // So moving a candidate to the sibling <prefix>/chunks-trash/ cannot be raced:
+  // a concurrent writer HEAD-misses and simply re-uploads, restoring a live copy
+  // under chunks/, and the manifest it publishes is correct. The move is
+  // reversible, which is the whole point — the irreversible step is deleting
+  // from chunks-trash/, and that is deliberately NOT done here.
+  //
+  // Reclaiming the trash needs one more thing to be true first: readers must
+  // fall back to chunks-trash/ on a miss, so that a chunk quarantined while
+  // still referenced is served rather than failing the materialize. That lands
+  // with the host-agent, and the fleet has to carry it BEFORE anything expires
+  // trash. Until then this sweep is monotonic: it moves bytes out of the way and
+  // never destroys them.
   let freed = 0, bytesFreed = 0;
   if (!opts.dryRun && orphanKeys.length) {
     let i = 0;
     // Retry transient failures (Scaleway throttle / 5xx) a couple of times with
     // backoff before giving up on a key; a dropped key just reappears next run,
     // but retrying keeps a single large cleanup from leaving a long tail.
-    const delWithRetry = async (key: string): Promise<boolean> => {
-      for (let attempt = 0; attempt < 3; attempt++) {
-        try { await defClient.delete(key); return true; }
-        catch (e: any) {
-          const msg = String(e?.message ?? e);
-          const transient = /rate limit|throttl|timeout|temporar|503|500|reset/i.test(msg);
-          if (!transient || attempt === 2) {
-            console.warn(`[cas-gc-s3] delete ${key} (attempt ${attempt + 1}): ${msg}`);
-            if (!transient) return false;
-          }
-          await Bun.sleep(250 * (attempt + 1) ** 2); // 250ms, 1s
-        }
-      }
-      return false;
-    };
     const worker = async () => {
       while (i < orphanKeys.length) {
         const idx = i++;
-        if (await delWithRetry(orphanKeys[idx]!)) freed++;
+        if (await quarantineChunk(defClient, orphanKeys[idx]!, orphanSizes[idx] ?? 0, trashPrefix)) freed++;
       }
     };
-    await Promise.all(Array.from({ length: Math.min(DELETE_CONCURRENCY, orphanKeys.length) }, worker));
+    // Lower than the delete concurrency: a quarantine is a GET + PUT + stat +
+    // DELETE rather than one DELETE, and 64-wide already tripped Scaleway's
+    // per-bucket throttle on the original cleanup.
+    await Promise.all(Array.from({ length: Math.min(QUARANTINE_CONCURRENCY, orphanKeys.length) }, worker));
     // Approximate freed bytes from orphan average (per-object size already summed).
     bytesFreed = orphanKeys.length ? Math.round((bytesOrphan * freed) / orphanKeys.length) : 0;
   }
@@ -348,8 +450,16 @@ export function startCasChunkGc(): void {
     // Re-check leadership at fire time: runAsLeader started us, but a long-lived
     // interval must not run on a CP that has since lost the lease.
     if (!isLeader()) return;
-    try { await runCasChunkGc({ dryRun: false }); }
-    catch (e: any) { console.warn(`[cas-gc-s3] periodic run errored (retries next cycle): ${e?.message ?? e}`); }
+    try {
+      const res = await runCasChunkGc({ dryRun: false });
+      // An aborted run used to return its reason to nobody: only the success
+      // path logged, so a sweep that fail-closed on every single execution —
+      // wrong credentials, one unreadable manifest, a LIST permission that was
+      // never granted — produced no output at all. The leak this exists to fix
+      // then grows forever and the first symptom is the bill. Observed on a live
+      // fleet: every run aborting on `Access Denied`, silently, indefinitely.
+      if (!res.ran) console.warn(`[cas-gc-s3] sweep did not run: ${res.reason}`);
+    } catch (e: any) { console.warn(`[cas-gc-s3] periodic run errored (retries next cycle): ${e?.message ?? e}`); }
   };
   setTimeout(() => { void tick(); setInterval(() => void tick(), RUN_INTERVAL_MS).unref(); }, FIRST_RUN_DELAY_MS).unref();
 }

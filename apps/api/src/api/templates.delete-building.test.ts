@@ -179,7 +179,14 @@ test('DELETE on a ready template never runs the in-flight probe (zero new querie
 
 const BUILD_CMD = {
   id: 'cmd_build1', hostId: 'host_test', op: 'template.build_from_image',
-  sandboxId: null, finishedAt: null, attempts: 0, maxAttempts: 1, payload: {},
+  sandboxId: null, finishedAt: null, attempts: 0, maxAttempts: 1,
+  // Every real build command carries the template it was issued for — the
+  // dispatch sites in api/templates.ts and api/admin.ts all set it, and the
+  // reconciler's build queries join on payload->>'templateId'. The completion
+  // handler binds its ratify to this value rather than to the host-supplied
+  // result, so a fixture without it is not a build command the fleet could
+  // actually produce.
+  payload: { templateId: 'tpl_building1' },
 };
 
 async function completeBuild() {

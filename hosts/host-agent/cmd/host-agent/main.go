@@ -2279,7 +2279,8 @@ func handle(ctx context.Context, c hostCommand) {
 			ctx3, cancel3 := context.WithTimeout(context.Background(), 30*time.Second)
 			size, etag, exists, herr := s3Client.Stat(ctx3, key)
 			cancel3()
-			if herr == nil && exists && size > 0 {
+			verdict := classifyArchiveStat(size, exists, herr)
+			if verdict == archivePresent {
 				log.Printf("[host-agent] sandbox %s archive already in s3://%s/%s (%d bytes) and source is gone — treating redelivery as done",
 					p.SandboxID, s3Client.Bucket(), key, size)
 				result = map[string]any{
@@ -2289,8 +2290,22 @@ func handle(ctx context.Context, c hostCommand) {
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "archived"}
 				break
 			}
-			// No object either → genuinely gone. Fall through so tar produces the
-			// "Cannot stat" the CP terminalizes on; that path is still correct.
+			if verdict == archiveUnknown {
+				// The HEAD did not answer (timeout, 5xx, throttle, DNS). Falling
+				// through would run tar against a source that is already gone,
+				// produce "Cannot stat", and the CP would terminalize the sandbox
+				// as data-lost — on the strength of a 10-second HTTP timeout,
+				// while the tarball sits intact in the bucket. An unanswered
+				// question is not a negative existence proof, so fail the command
+				// instead: a non-"cannot stat" error converges the row back to
+				// 'stopped' and the archive is retried.
+				errMsg = fmt.Sprintf("archive s3 head: could not determine whether s3://%s/%s exists: %s",
+					s3Client.Bucket(), key, scrubDataLostMarker(herr))
+				break
+			}
+			// archiveAbsent: object storage answered and holds nothing → genuinely
+			// gone. Fall through so tar produces the "Cannot stat" the CP
+			// terminalizes on; that path is still correct.
 		}
 		// nice + idle-ionice + bounded zstd threads so archiving a stopped box can't
 		// CPU-starve serving VMs co-resident on the host (see backup path / RC-4).
@@ -2483,22 +2498,29 @@ func handle(ctx context.Context, c hostCommand) {
 			"format":     "rootfs+meta-v1",
 		})
 		_ = os.WriteFile(metaPath, metaJSON, 0o644)
-		// Backup compression must NEVER starve co-resident serving VMs. Run under
-		// nice + idle ionice and cap zstd to 2 threads — was `zstd -T0` (all cores,
-		// ~600% CPU) which, with hourly full-rootfs backups on a busy single host,
-		// CPU-starved live sessions and made spawns/exec feel "stuck" (incident RC-4).
-		out, err := exec.Command("nice", "-n", "19", "ionice", "-c", "3",
-			"tar", "-I", "zstd -T2", "-cf", bkPath,
-			"-C", bkDir, filepath.Base(stagingRootfs), filepath.Base(metaPath)).CombinedOutput()
-		if err != nil {
-			errMsg = fmt.Sprintf("backup tar: %v: %s", err, string(out))
+		// Tars the staged rootfs + meta AND proves the result is readable before we
+		// report the backup taken — see stageBackupTarball.
+		if berr := stageBackupTarball(bkDir, bkPath, filepath.Base(stagingRootfs), filepath.Base(metaPath)); berr != nil {
+			errMsg = berr.Error()
+			// The sandbox is untouched and still running, so the next backup tick
+			// simply re-captures it; the deferred cleanup reclaims the staging bytes.
 			break
 		}
+		// Size of the archive we just proved readable, to compare against what the
+		// PUT below claims it stored.
+		bfi, _ := os.Stat(bkPath)
 
 		s3Key := s3Client.Key("backups", p.SandboxID+".tar.zst")
 		etag, n, uerr := s3Client.Upload(context.Background(), bkPath, s3Key)
 		if uerr != nil {
 			errMsg = fmt.Sprintf("backup s3 upload: %v", uerr)
+			break
+		}
+		// A short PUT that still returns 200 would leave object storage holding less
+		// than what was verified, which lands us right back on discovering the
+		// shortfall during a failover restore.
+		if bfi != nil && n != bfi.Size() {
+			errMsg = fmt.Sprintf("backup s3 upload: wrote %d bytes, local backup is %d", n, bfi.Size())
 			break
 		}
 		log.Printf("[host-agent] sandbox %s backup uploaded (pause=%dms total=%dms %d bytes → s3://%s/%s)",
@@ -4001,6 +4023,82 @@ func verifyArchiveReadable(archPath string) error {
 		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+// stageBackupTarball packs a paused sandbox's staged rootfs copy + meta.json into
+// bkPath and proves the result is readable before the caller ships it.
+//
+// Backup compression must NEVER starve co-resident serving VMs. Run under nice +
+// idle ionice and cap zstd to 2 threads — was `zstd -T0` (all cores, ~600% CPU)
+// which, with hourly full-rootfs backups on a busy single host, CPU-starved live
+// sessions and made spawns/exec feel "stuck" (incident RC-4).
+//
+// The verify is the same one sandbox.archive pays, for the same reason. A backup
+// exists for exactly one moment: the host it was taken from is gone and this
+// tarball is the only remaining copy of the rootfs. tar's exit code covers the
+// write and `zstd -t` only covers the COMPRESSED FRAME, so a short tar compressed
+// faithfully passes both and surfaces as
+//
+//	tar: Unexpected EOF in archive
+//
+// during the failover restore that was supposed to save the sandbox (that is how
+// a Kortix sandbox was lost on 2026-07-27, on the archive path). Reporting a
+// backup complete without reading the tar structure back is a promise we have not
+// checked, and the check costs ~one decompress pass at idle priority.
+func stageBackupTarball(bkDir, bkPath, rootfsName, metaName string) error {
+	out, err := exec.Command("nice", "-n", "19", "ionice", "-c", "3",
+		"tar", "-I", "zstd -T2", "-cf", bkPath,
+		"-C", bkDir, rootfsName, metaName).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("backup tar: %v: %s", err, string(out))
+	}
+	if verr := verifyArchiveReadable(bkPath); verr != nil {
+		return fmt.Errorf("backup verify: %v", verr)
+	}
+	return nil
+}
+
+// archiveExistence answers "does object storage already hold this sandbox's
+// archive?" — with "could not determine" kept SEPARATE from "no", because the
+// control plane treats a no as data loss.
+type archiveExistence int
+
+const (
+	archivePresent archiveExistence = iota // a non-empty object is there
+	archiveAbsent                          // storage answered, and holds nothing
+	archiveUnknown                         // the HEAD never got an answer
+)
+
+// classifyArchiveStat maps an s3.Client.Stat result onto that. Stat folds a
+// 404/NoSuchKey into (exists=false, err=nil), so a nil error IS a real answer;
+// every other error (timeout, 5xx, throttle, DNS, connection reset) leaves the
+// question open and must not be reported as absence.
+func classifyArchiveStat(size int64, exists bool, err error) archiveExistence {
+	if err != nil {
+		return archiveUnknown
+	}
+	if exists && size > 0 {
+		return archivePresent
+	}
+	// A zero-byte object is not an archive: nothing can be restored from it, so
+	// it counts as nothing being there.
+	return archiveAbsent
+}
+
+// dataLostMarker is the phrase reconcileStuckArchive matches (ILIKE '%cannot
+// stat%') to decide an archive failure means the sandbox's files are gone, and
+// to then terminalize the row with deleted_at. That makes the substring a
+// destructive control signal, so a RETRYABLE error must never carry it — and an
+// error text we forward from object storage is not ours to guarantee.
+var dataLostMarker = regexp.MustCompile(`(?i)cannot\s+stat`)
+
+// scrubDataLostMarker renders err for an error message the CP pattern-matches,
+// defusing the phrase without hiding what happened.
+func scrubDataLostMarker(err error) string {
+	if err == nil {
+		return ""
+	}
+	return dataLostMarker.ReplaceAllString(strings.TrimSpace(err.Error()), "could-not-stat")
 }
 
 // releaseDeadVM — shared cleanup when a CH dies unexpectedly (child OR recovered).

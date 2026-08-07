@@ -135,7 +135,7 @@ export function startBillingSampler(): void {
   })();
 }
 
-// Per-cycle host spend roll-up. Each ready host accumulates
+// Per-cycle host spend roll-up. Each ready host accrues
 // (elapsed_secs / 3600) * price_per_hour_cents into lifetime_cost_cents, where
 // elapsed is the real time since the previous roll-up (not a hard-coded 1/60 of
 // an hour, which drifted with the cycle's true period). The number surfaces in
@@ -143,25 +143,60 @@ export function startBillingSampler(): void {
 // since they were provisioned" without scraping AWS / Scaleway billing APIs.
 // Hosts with price=0 (on-prem / unknown) are skipped silently.
 //
+// The accrual is a DIFFERENCE OF TWO FLOORS on one absolute grid, never a floor
+// of the increment. lifetime_cost_cents is an integer column, so
+// `+= price_per_hour_cents * 60 / 3600` was integer division on a sub-cent
+// amount: any host under $0.60/h produced exactly 0 every single minute and its
+// lifetime cost stayed at $0.00 for ever, while every dearer host dropped the
+// sub-cent remainder 1440 times a day (a $1/h host accrued 24¢ of a $24 day —
+// 1¢ per minute where 1.67¢ was owed). Both floors here are anchored to the
+// Unix epoch, so consecutive samples telescope: after any number of cycles the
+// total is floor(price * total_seconds / 3600), off by at most one cent IN
+// TOTAL rather than by up to one cent per sample. The remainder therefore needs
+// neither a micro-cent column nor process memory to survive, and a restart or a
+// leader failover simply resumes on the same grid.
+//
+// It stays an increment rather than `SET = price * age(host)`: the meter is
+// resettable (PATCH /v1/admin/hosts/:id/pricing resetLifetime = "start fresh
+// from this point") and a corrected price must apply forward only, both of
+// which an absolute recompute from created_at would silently undo on the next
+// cycle.
+//
 // The watermark is process-local and deliberately so: this figure is
 // admin-informational, never charged to a customer. First cycle after boot
 // falls back to 60s, and the watermark only advances after the UPDATE lands, so
 // a failed cycle is rolled into the next one (bounded by MAX_SAMPLE_SECS).
-let lastHostSpendAt = 0;
-async function sampleHostSpend(): Promise<void> {
-  const now = Date.now();
-  const secs = lastHostSpendAt === 0
-    ? 60
-    : Math.min(Math.max(Math.floor((now - lastHostSpendAt) / 1000), 0), MAX_SAMPLE_SECS);
-  if (secs > 0) {
+export type HostSpendClock = { lastSec: number };
+const hostSpendClock: HostSpendClock = { lastSec: 0 };
+
+// `nowMs` and `clock` are injected for tests only — nothing else may pass them.
+// They let a test drive hours of accrual without sleeping, on its own watermark,
+// the same way the rest of this module injects its pool and its leader predicate
+// instead of reaching for module singletons.
+export async function sampleHostSpend(nowMs: number = Date.now(), clock: HostSpendClock = hostSpendClock): Promise<void> {
+  const nowSec = Math.floor(nowMs / 1000);
+  // Math.min pins a clock that stepped BACKWARDS (NTP correction) to the current
+  // instant, so the window is empty rather than negative; the GREATEST below is
+  // the second belt on the same trousers, since a lifetime meter must never run
+  // backwards.
+  const fromSec = clock.lastSec === 0
+    ? nowSec - 60
+    : Math.max(Math.min(clock.lastSec, nowSec), nowSec - MAX_SAMPLE_SECS);
+  if (nowSec > fromSec) {
+    // numeric, not bigint, for both products: price × epoch-seconds is ~1e13 for
+    // a $100/h host today and the quotient alone (~5e9) already overflows int4,
+    // so only the DIFFERENCE — bounded by price × MAX_SAMPLE_SECS / 3600 — may be
+    // cast back down to the column's type.
     await db.execute(sql`
       UPDATE hosts
-         SET lifetime_cost_cents = lifetime_cost_cents + (price_per_hour_cents * ${secs} / 3600)
+         SET lifetime_cost_cents = lifetime_cost_cents + GREATEST(0,
+                 floor(price_per_hour_cents::numeric * ${nowSec}::numeric  / 3600)
+               - floor(price_per_hour_cents::numeric * ${fromSec}::numeric / 3600))::int
        WHERE price_per_hour_cents > 0
          AND state NOT IN ('lost', 'gone')
     `);
   }
-  lastHostSpendAt = now;
+  clock.lastSec = nowSec;
 }
 
 // Called from POST /v1/sandboxes when a fresh sandbox is materialized

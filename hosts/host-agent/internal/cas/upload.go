@@ -45,6 +45,23 @@ func ChunkKey(prefix, sha string) string {
 	return path.Join(prefix, ChunkKeyPrefix, sha[:2], sha)
 }
 
+// TrashChunkKeyPrefix is where the control-plane sweep parks a chunk it believes
+// is unreferenced, instead of deleting it.
+//
+// It is a SIBLING of ChunkKeyPrefix, and that separation is load-bearing rather
+// than cosmetic. ChunkAndUpload's dedup gate only ever HEADs ChunkKey(), so a
+// writer cannot see this namespace: on a miss it re-uploads from its own local
+// source and a live copy reappears under chunks/ with no coordination. That is
+// what makes the sweep's move safe to race, where an outright delete was not.
+// Readers fall back to it (see Materializer.fetchChunk) so a chunk swept while
+// still referenced is served rather than lost.
+const TrashChunkKeyPrefix = "chunks-trash"
+
+// TrashChunkKey is ChunkKey's counterpart in the quarantine namespace.
+func TrashChunkKey(prefix, sha string) string {
+	return path.Join(prefix, TrashChunkKeyPrefix, sha[:2], sha)
+}
+
 // ManifestKey returns the S3 key for a template's manifest.
 func ManifestKey(prefix, templateID string) string {
 	return path.Join(prefix, ManifestKeyPrefix, templateID, "manifest.json")

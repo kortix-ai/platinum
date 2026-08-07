@@ -10,13 +10,14 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { ulid } from 'ulid';
-import { eq, sql, desc } from 'drizzle-orm';
+import { and, eq, isNull, or, sql, desc } from 'drizzle-orm';
 import { db } from '../db/client';
-import { hosts, hostBootstrapTokens, sandboxes } from '../db/schema';
+import { hosts, hostBootstrapTokens, sandboxes, apiKeys } from '../db/schema';
 import { sha256Hex } from '../crypto';
 import { migrationCompatReason } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import type { AuthCtx } from '../auth';
+import { evict, authCacheKey } from '../authCache';
 import { audit } from '../audit';
 
 // Bootstrap token TTLs. Default was 1h; bumped to 24h after a real user
@@ -368,6 +369,22 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // volume check we'd 500 on the FK (volumes.host_id has no cascade — the
   // backing files are host-local and shouldn't be orphaned by a host
   // removal).
+  //
+  // Removing the row also REVOKES the host's machine credential, in the same
+  // transaction. api_keys has no FK to hosts (deliberately — see the hostId
+  // column note in db/schema.ts), so deleting the registry row used to leave
+  // the `host:*` key on the decommissioned box fully live: the agent is still
+  // running, and its next POST /internal/hosts/register re-inserts the row it
+  // is bound to. The host reappears in the fleet minutes after an operator
+  // deleted it, schedulable, with no second action from anyone. A decommission
+  // that does not take the credential away is not a decommission.
+  //
+  // Both writes in one transaction, so a partial failure cannot leave the
+  // asymmetry that matters: a revoked key with the row still present is a host
+  // an operator can see and re-bootstrap, while a deleted row with a live key
+  // is the silent-resurrection bug above. The 409 guards run BEFORE the
+  // transaction, so refusing the delete never touches the credential — the
+  // host is still carrying sandboxes and must keep talking to the CP.
   .delete('/hosts/:id', async (c) => {
     const denied = requireAdmin(c); if (denied) return denied;
     const id = c.req.param('id');
@@ -386,11 +403,35 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: `host still has ${volN} volume(s); delete or migrate them first`, volume_count: Number(volN) }, 409);
     }
     try {
-      const r = await db.delete(hosts).where(eq(hosts.id, id)).returning({ id: hosts.id });
-      if (!r[0]) return c.json({ error: 'host not found' }, 404);
+      const outcome = await db.transaction(async (tx) => {
+        const r = await tx.delete(hosts).where(eq(hosts.id, id)).returning({ id: hosts.id });
+        if (!r[0]) return { missing: true as const };
+        // Match on the structural api_keys.host_id binding, with the legacy
+        // `host:<id>` name as a fallback for keys minted before that column
+        // existed — the same pair bootstrapClaimDenied (api/hosts.ts) matches
+        // on, and gated on the key actually carrying the host scope so an
+        // ordinary org key that happens to be NAMED "host:…" is left alone.
+        // RETURNING the PREFIX, not the id: the auth cache is keyed by prefix
+        // (it is what a bearer token carries), so an id is not something we can
+        // evict with.
+        const revoked = await tx.update(apiKeys).set({ revokedAt: new Date() }).where(and(
+          isNull(apiKeys.revokedAt),
+          or(
+            eq(apiKeys.hostId, id),
+            and(eq(apiKeys.name, `host:${id}`), sql`${apiKeys.scopes} @> '["host:*"]'::jsonb`),
+          ),
+        )).returning({ prefix: apiKeys.prefix });
+        return { missing: false as const, prefixes: revoked.map((k) => k.prefix) };
+      });
+      if (outcome.missing) return c.json({ error: 'host not found' }, 404);
+      // AFTER commit, never before: evicting inside the transaction lets a
+      // concurrent request re-populate the cache from the pre-commit row, which
+      // would keep the revoked key authenticating for the full 30s TTL — the
+      // exact window the agent's 1s command poll would land in.
+      for (const pfx of outcome.prefixes) evict(authCacheKey.apiKey(pfx));
       await audit(c, 'host.deleted', { resourceType: 'host', resourceId: id,
-        metadata: {} });
-      return c.json({ ok: true, id });
+        metadata: { revoked_api_keys: outcome.prefixes.length } });
+      return c.json({ ok: true, id, revoked_api_keys: outcome.prefixes.length });
     } catch (e: any) {
       // FK violation from a table we didn't account for — surface the
       // actual reason instead of a generic 500.

@@ -4281,26 +4281,64 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           });
         }
         if (sched && sched.hostId !== sbx.hostId) {
-          await db.update(sandboxes).set({ state: 'migrating' }).where(eq(sandboxes.id, id));
-          invalidateSbx(id);
+          const target = sched.hostId;
+          // schedule()/scheduleOnHost() did not merely PICK the target, they
+          // already booked this sandbox's cpu/ram/disk on its host row. That
+          // booking is only backed by anything if the box actually ends up
+          // running there, so every exit below that leaves it on the source has
+          // to give the capacity back. Without that, each refused cross-host
+          // resume shaves the target's schedulable capacity, and a box that can
+          // never move (incompatible snapshot, no S3 refs, unhealthy target)
+          // walks a healthy host down to "no capacity" one retry at a time. The
+          // reconciler's capacity recompute heals the drift on its next cycle,
+          // but only for hosts inside this CP's region scope and only after the
+          // target has already been refusing placements for up to a cycle.
+          const unbookTarget = () =>
+            releaseCapacity(target, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
           (async () => {
+            // Hand the resume claim over to migrateSandbox instead of pre-setting
+            // 'migrating' here. migrateSandbox accepts a row in 'running' or
+            // 'stopped' ONLY and makes the 'migrating' transition itself, in one
+            // conditional UPDATE — so pre-setting the state made the very next
+            // call throw "sandbox in migrating, can't migrate" and no cross-host
+            // resume could ever complete. Exclusivity is not what the pre-set was
+            // providing: the atomic claim at the top of this route is what makes
+            // a second /resume 409, and migrateSandbox's own claim is what makes
+            // a second migration of the same box refuse. This UPDATE releases
+            // only a claim we still hold — if the row moved on under us (a
+            // stuck-'starting' reap, a delete) we are not its owner any more and
+            // must not migrate on top of whoever is.
+            const handoff = await db.execute(sqlExpr`
+              UPDATE ${sandboxes} SET state = 'stopped'
+               WHERE id = ${id} AND state = 'starting' AND deleted_at IS NULL
+               RETURNING id`);
+            if (!(handoff as any[]).length) {
+              console.warn(`[resume] ${id}: resume claim lost before migrate, releasing capacity on ${target}`);
+              await unbookTarget();
+              return;
+            }
+            invalidateSbx(id);
             try {
-              await migrateSandbox(id, { targetHostId: sched.hostId, keepStopped: true });
+              await migrateSandbox(id, { targetHostId: target, keepStopped: true });
               await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, id));
               invalidateSbx(id);
               // No egress payload spread here: `sandbox.start` is classified
               // fresh-TAP, so enqueueHostCommand replays the policy itself. The
               // branch this merged with still spread it by hand, which is now
               // the one way to get a policy that is one read out of date.
-              await enqueueHostCommand({ hostId: sched.hostId, sandboxId: id, op: 'sandbox.start', payload: { sandboxId: id } });
+              await enqueueHostCommand({ hostId: target, sandboxId: id, op: 'sandbox.start', payload: { sandboxId: id } });
             } catch (e: any) {
               console.warn(`[resume] async migrate+start ${id}: ${e?.message ?? e}`);
+              // migrateSandbox's rollback is non-destructive — the box is back on
+              // (or never left) the source, stopped and startable there — so the
+              // target is holding a reservation for a VM it will never run.
               await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id)).catch(() => {});
               invalidateSbx(id);
+              await unbookTarget();
             }
           })();
           await audit(auth, 'sandbox.resume', id, c);
-          return c.json({ id, state: 'migrating', host_id: sched.hostId });
+          return c.json({ id, state: 'migrating', host_id: target });
         }
         if (minSecretPolicyV && Number(srcHost?.secretPolicyV ?? 0) < minSecretPolicyV) {
           await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));

@@ -123,6 +123,53 @@ describe('does this host already have the rootfs?', () => {
   });
 });
 
+// A template whose rootfs_path disagrees with the reaper's keep-set must NEVER
+// be prewarmed — warming it starts an infinite fight.
+//
+// PROD 2026-08-06: this pass warmed two templates ~465 times each per host over
+// three hours (1078 real materializations of disk + S3 I/O) because the host
+// deleted each one ~15s after it was created:
+//
+//   19:36:24  prewarm materialize=5363ms (tpl_01KWH25GMN...)
+//   19:36:39  heartbeat: reaped 1 orphaned template dir(s)
+//
+// We materialize into templates.rootfs_path. The reaper's keep-set derives
+// lower(org_id)||'__'||name. For a template whose ORG CHANGED after the build,
+// rootfs_path still carries the OLD org prefix, so every directory we created
+// was — by the reaper's own rule — an orphan.
+describe('never warm what the reaper will delete', () => {
+  const derivedDir = (rootfsPath: string) => (rootfsPath.match(/\/templates\/([^/]+)\//) ?? [])[1];
+  const keepDir = (orgId: string | null, name: string) =>
+    orgId === null ? name : `${orgId.toLowerCase()}__${name}`;
+  const agrees = (rootfsPath: string, orgId: string | null, name: string) =>
+    derivedDir(rootfsPath) === keepDir(orgId, name);
+
+  dbTest('THE LOOP: a template whose org changed after build is skipped', async () => {
+    // The exact prod values.
+    const path = '/var/platinum/data/templates/org_01kvjsrfeqqqk4g1xgxt9sxkpt__kortix-default-2d43c6bc5aed/rootfs.ext4';
+    expect(agrees(path, 'org_01KVE121TXMT2H3JW4RAETZ3FV', 'kortix-default-2d43c6bc5aed')).toBe(false);
+  });
+
+  dbTest('a normal template still qualifies', async () => {
+    const path = '/var/platinum/data/templates/org_01kvjsrfeqqqk4g1xgxt9sxkpt__kortix-default-0e6b991361dc/rootfs.ext4';
+    expect(agrees(path, 'org_01KVJSRFEQQQK4G1XGXT9SXKPT', 'kortix-default-0e6b991361dc')).toBe(true);
+  });
+
+  dbTest('an org-less (global) template qualifies on bare name', async () => {
+    expect(agrees('/var/platinum/data/templates/base-debian/rootfs.ext4', null, 'base-debian')).toBe(true);
+  });
+
+  dbTest('the org comparison is case-insensitive, as the keep-set is', async () => {
+    // hosts.ts lowercases org_id; rootfs_path is already lowercase on disk.
+    const path = '/var/platinum/data/templates/org_01kvjsrfeqqqk4g1xgxt9sxkpt__x/rootfs.ext4';
+    expect(agrees(path, 'ORG_01KVJSRFEQQQK4G1XGXT9SXKPT', 'x')).toBe(true);
+  });
+
+  dbTest('a malformed rootfs_path never qualifies', async () => {
+    expect(agrees('/no/templates/here', 'org_a', 'x')).toBe(false);
+  });
+});
+
 describe('which hosts are eligible at all', () => {
   dbTest('a CORDONED host is never prewarmed', async () => {
     // It is taking no work, so warming it spends disk I/O for nothing — and a
