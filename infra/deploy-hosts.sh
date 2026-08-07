@@ -225,7 +225,11 @@ for H in "${HOSTS[@]}"; do
       # Bracketed first letters so the pattern cannot match the pgrep command
       # line itself -- without this the probe always counts 1 and every roll
       # waits the full window for a host that is completely idle.
-      busy=\$(pgrep -fc '[t]ar .*archive|[z]std .*archive|[t]emplate-from-docker|[p]odman build|[p]odman pull' 2>/dev/null || true)
+      # Matched on the ARTIFACT (.tar.zst), not the directory. The first version
+      # keyed on the word "archive" and therefore missed every BACKUP, which
+      # writes to data/backups/<id>.tar.zst — verified against a live prod
+      # backup that the old pattern scored 0 on and this one scores 3.
+      busy=\$(pgrep -fc '[t]ar .*\.tar\.zst|[t]emplate-from-docker|[p]odman build|[p]odman pull' 2>/dev/null || true)
       [ -z "\$busy" ] && busy=0
       if [ "\$busy" -eq 0 ]; then
         [ "\$drain_i" -gt 1 ] && echo "    drain: long ops finished, rolling"
