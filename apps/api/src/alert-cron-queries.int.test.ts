@@ -16,7 +16,8 @@
 import { test, expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
-import { gather, readConfig, evaluate, markCordonsAnnounced } from '../scripts/alert-cron';
+import { makeTemplate } from './test/factories';
+import { gather, readConfig, evaluate, markCordonsAnnounced, markBuildFailuresAnnounced } from '../scripts/alert-cron';
 
 let pg: ReturnType<typeof postgres> | null = null;
 
@@ -190,6 +191,60 @@ dbTest('a TRANSIENT cordon still alerts — slow_boot and disk_pressure self-hea
 // host stays permanently silent the next time it is cordoned — a far worse
 // failure than a duplicate page. Source-guarded because each lives in a
 // different subsystem and the int suite cannot drive all three.
+dbTest('THE 14:01 INCIDENT: three failed builds page once, not every tick', async () => {
+  // Real shape from 2026-08-07: three builds of one app failed inside a minute
+  // (all `podman build: exit status 125`, a host missing
+  // unqualified-search-registries). The 30-minute window then re-delivered the
+  // identical critical every 2-minute tick until it rolled off.
+  const tpls: string[] = [];
+  try {
+    for (let i = 0; i < 3; i++) {
+      tpls.push(await makeTemplate(pg!, { id: `tpl_failwm_${Date.now()}_${i}`, state: 'failed' }));
+    }
+    const cfg = readConfig({});
+
+    const g1 = await gather(pg!, cfg);
+    expect(g1.metrics.failedBuilds, 'the first sighting must page').toBeGreaterThanOrEqual(3);
+    expect(evaluate(g1.metrics, cfg, Number.MAX_SAFE_INTEGER, g1.cordonedDetail).map((a) => a.key))
+      .toContain('build_failed');
+
+    // delivery succeeded → watermark advances
+    expect(await markBuildFailuresAnnounced(pg!, cfg.buildWindowMin)).toBe(true);
+
+    // the next 15 ticks — the window has NOT rolled off, but nothing is new
+    for (let tick = 1; tick <= 15; tick++) {
+      const g = await gather(pg!, cfg);
+      expect(g.metrics.failedBuilds, `tick ${tick} must count nothing new`).toBe(0);
+      expect(evaluate(g.metrics, cfg, Number.MAX_SAFE_INTEGER, g.cordonedDetail).map((a) => a.key))
+        .not.toContain('build_failed');
+    }
+
+    // a genuinely NEW failure still pages immediately
+    tpls.push(await makeTemplate(pg!, { id: `tpl_failwm_${Date.now()}_new`, state: 'failed' }));
+    const g2 = await gather(pg!, cfg);
+    expect(g2.metrics.failedBuilds, 'a new failure is new information').toBeGreaterThan(0);
+  } finally {
+    for (const id of tpls) await pg!`DELETE FROM templates WHERE id = ${id}`;
+    await pg!`DELETE FROM app_config WHERE key = 'alert.build_failed_watermark'`;
+  }
+});
+
+dbTest('an UNDELIVERED build alert does not advance the watermark', async () => {
+  let id = '';
+  try {
+    id = await makeTemplate(pg!, { id: `tpl_undeliv_${Date.now()}`, state: 'failed' });
+    const cfg = readConfig({});
+    // markBuildFailuresAnnounced is never called (delivery failed), so every
+    // cycle must keep reporting it.
+    for (const label of ['1st', '2nd']) {
+      const g = await gather(pg!, cfg);
+      expect(g.metrics.failedBuilds, `${label} cycle, undelivered → still counted`).toBeGreaterThan(0);
+    }
+  } finally {
+    await pg!`DELETE FROM templates WHERE id = ${id}`;
+  }
+});
+
 test('every uncordon path clears cordonAlertedAt', async () => {
   const files = ['src/reconciler.ts', 'src/hostHealth.ts', 'src/probation.ts'];
   for (const f of files) {

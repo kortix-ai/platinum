@@ -1,7 +1,7 @@
 import { test, expect, describe } from 'bun:test';
 import {
   readConfig, evaluate, formatPayload, gather, probeDb, probeDbWithRetry, dbUnreachableAlert, run,
-  markCordonsAnnounced,
+  markCordonsAnnounced, decideDeliveries,
   type Metrics, type Config,
 } from './alert-cron';
 
@@ -292,6 +292,99 @@ describe('gather', () => {
     const g = await gather(sql, cfg);
     expect(g.failed).toEqual(['stuckProvisioning']);
     expect(g.metrics.stuckProvisioning).toBe(0);
+  });
+});
+
+describe('re-notify gate — no alert may page twice for the same thing', () => {
+  // 2026-08-07, twice in one day:
+  //   - a cordon on 51.159.221.6 re-paged every ~2 min for over a DAY
+  //   - three builds failed at 14:01 and the identical critical was delivered
+  //     every tick until the 30m window rolled off
+  // Both were true. Neither repeat carried information the first did not. This
+  // gate is the backstop that makes it structurally impossible, for every alert
+  // key including ones that do not exist yet.
+  const A = (key: string, count = 1) => ({ key, severity: 'critical', count, message: key } as any);
+  const T0 = 1_000_000;
+
+  test('first sighting is delivered', () => {
+    const { send, next } = decideDeliveries([A('build_failed', 3)], {}, T0);
+    expect(send.map((a) => a.key)).toEqual(['build_failed']);
+    expect(next.build_failed).toEqual({ at: T0, count: 3 });
+  });
+
+  test('the SAME alert, unchanged, is never delivered again', () => {
+    let state = decideDeliveries([A('build_failed', 3)], {}, T0).next;
+    // 15 ticks across the 30-minute window — the exact shape of today's noise.
+    for (let i = 1; i <= 15; i++) {
+      const r = decideDeliveries([A('build_failed', 3)], state, T0 + i * 120_000);
+      expect(r.send, `tick ${i} must be silent`).toHaveLength(0);
+      state = r.next;
+    }
+  });
+
+  test('but ESCALATION always pages — 3 failures becoming 40 is new information', () => {
+    const state = decideDeliveries([A('build_failed', 3)], {}, T0).next;
+    const r = decideDeliveries([A('build_failed', 40)], state, T0 + 120_000);
+    expect(r.send.map((a) => a.count)).toEqual([40]);
+  });
+
+  test('a problem nobody fixed still nags, hourly rather than every 2 minutes', () => {
+    const state = decideDeliveries([A('host_cordoned')], {}, T0).next;
+    expect(decideDeliveries([A('host_cordoned')], state, T0 + 59 * 60_000).send).toHaveLength(0);
+    expect(decideDeliveries([A('host_cordoned')], state, T0 + 60 * 60_000).send).toHaveLength(1);
+  });
+
+  test('the reminder clock runs from the ANNOUNCEMENT, not the last tick', () => {
+    // Carrying the previous record forward unchanged is load-bearing: stamping
+    // `at` on every quiet tick would push the deadline forward for ever and the
+    // hourly reminder would never arrive.
+    let state = decideDeliveries([A('x')], {}, T0).next;
+    for (let i = 1; i <= 20; i++) state = decideDeliveries([A('x')], state, T0 + i * 120_000).next;
+    expect(state.x.at).toBe(T0);
+  });
+
+  test('a resolved-then-recurring problem is news again', () => {
+    const state = decideDeliveries([A('host_silent')], {}, T0).next;
+    const cleared = decideDeliveries([], state, T0 + 120_000).next;   // stopped firing → record dropped
+    expect(cleared.host_silent).toBeUndefined();
+    expect(decideDeliveries([A('host_silent')], cleared, T0 + 240_000).send).toHaveLength(1);
+  });
+
+  test('keys are independent — a held alert never masks a different one', () => {
+    const state = decideDeliveries([A('build_failed')], {}, T0).next;
+    const r = decideDeliveries([A('build_failed'), A('stuck_provisioning')], state, T0 + 120_000);
+    expect(r.send.map((a) => a.key)).toEqual(['stuck_provisioning']);
+  });
+
+  test('db_unreachable is NEVER gated — its state store is the thing that is down', async () => {
+    const posts: any[] = [];
+    for (let i = 0; i < 3; i++) {
+      // A fresh client per cycle: the scripted probe outcomes are consumed, and
+      // the real cron is a new process every 2 minutes anyway.
+      const sql = makeKeyedSql({ probes: ['fail', 'fail', 'fail'], fallback: 'fail' });
+      await run(sql, { ...cfg, webhookUrl: 'https://hook' },
+        { post: async (u: string, p: any) => { posts.push(p); }, now: () => new Date('2026-08-07T00:00:00Z'),
+          host: () => 'cp-1', sleep: noSleep });
+    }
+    expect(posts).toHaveLength(3);
+    expect(posts.every((p) => p.alerts[0].key === 'db_unreachable')).toBe(true);
+  });
+
+  test('EVERY alert key evaluate() can emit is covered by the gate', () => {
+    // A new check added later gets this for free — the gate sits at the single
+    // delivery choke point, so there is no path around it. This test fails if
+    // someone reintroduces one.
+    const src = require('fs').readFileSync('scripts/alert-cron.ts', 'utf8');
+    const body = src.slice(src.indexOf('export async function run('));
+    const deliveries = body.split('\n').filter((l: string) =>
+      l.includes('deps.post(') || l.includes('deps.raise('));
+    expect(deliveries.length, 'delivery sites found').toBeGreaterThan(0);
+    // The gate must run before any of them.
+    expect(body.indexOf('decideDeliveries(')).toBeGreaterThan(-1);
+    for (const site of deliveries) {
+      expect(body.indexOf('decideDeliveries('), `gate must precede: ${site.trim()}`)
+        .toBeLessThan(body.indexOf(site));
+    }
   });
 });
 

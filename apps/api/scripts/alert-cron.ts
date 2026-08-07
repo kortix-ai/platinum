@@ -371,9 +371,24 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     // is a customer holding a broken template, not a blip. 2026-07-29: three
     // ~9-minute attempts died on a Dockerfile heredoc buildah cannot parse and
     // nothing paged — we found out when the customer said "why.. all fails".
+    // Windowed, and ONLY counting failures newer than the last announcement.
+    // Without the watermark this re-pages every 2-minute tick for the whole
+    // window: on 2026-08-07 three builds of one app failed at 14:01 (all with
+    // the same deterministic `podman build: exit status 125` — a host missing
+    // unqualified-search-registries) and the identical critical was delivered
+    // every tick until 14:32. Fifteen pages, one problem, already fixed by the
+    // second one. A repeat carries no information the first did not.
+    //
+    // The watermark advances only after DELIVERY succeeds, and to the newest
+    // failure that was actually counted — never to now() — so a build that
+    // fails between the count and the update is still newer than the watermark
+    // and pages on the next tick.
     ['failedBuilds', sql`SELECT count(*)::int AS n FROM templates
         WHERE state = 'failed'
-          AND created_at > now() - (${cfg.buildWindowMin}::int * interval '1 minute')`],
+          AND created_at > now() - (${cfg.buildWindowMin}::int * interval '1 minute')
+          AND created_at > COALESCE(
+                (SELECT (value->>'ts')::timestamptz FROM app_config
+                  WHERE key = 'alert.build_failed_watermark'), '-infinity'::timestamptz)`],
     ['userFacingDenials', sql`SELECT count(*)::int AS n FROM audit_events
         WHERE created_at > now() - make_interval(mins => ${cfg.denialWindowMin})
           AND status IN ('error', 'denied')
@@ -618,6 +633,112 @@ async function announceCordons(sql: postgres.Sql, alerts: Alert[], deps: RunDeps
   if (n > 0) console.log(`[alert-cron] cordon announced for ${n} host(s) — will not re-page until the cordon lifts`);
 }
 
+/** Same rule for build failures: announce the batch once, not every tick for
+ *  the whole window. */
+async function announceBuildFailures(sql: postgres.Sql, alerts: Alert[], cfg: Config): Promise<void> {
+  if (!alerts.some((a) => a.key === 'build_failed')) return;
+  if (await markBuildFailuresAnnounced(sql, cfg.buildWindowMin)) {
+    console.log('[alert-cron] build failures announced — the same failures will not re-page');
+  }
+}
+
+/** Advance the build-failure watermark to the newest failure inside the alert
+ *  window, so the SAME failures are never paged twice.
+ *
+ *  Called only AFTER delivery succeeds. Deliberately set from the data
+ *  (max(created_at) of failures in-window) rather than now(): a build that
+ *  fails between the count and this update is still newer than the watermark
+ *  and pages on the next tick, so nothing can slip through the gap.
+ *
+ *  Never throws — a watermark that fails to advance costs a duplicate page,
+ *  which is strictly better than an exception after the alert was sent.
+ */
+export async function markBuildFailuresAnnounced(sql: postgres.Sql, windowMin: number): Promise<boolean> {
+  try {
+    const rows = await sql`
+      INSERT INTO app_config (key, value, updated_by)
+      SELECT 'alert.build_failed_watermark', jsonb_build_object('ts', max(created_at)), 'alert-cron'
+        FROM templates
+       WHERE state = 'failed'
+         AND created_at > now() - (${windowMin}::int * interval '1 minute')
+      HAVING max(created_at) IS NOT NULL
+      ON CONFLICT (key) DO UPDATE
+        SET value = EXCLUDED.value, updated_at = now(), updated_by = 'alert-cron'
+      RETURNING 1 AS n`;
+    return rows.length > 0;
+  } catch (e) {
+    console.error('[alert-cron] could not advance the build watermark (will re-page):', (e as Error)?.message ?? e);
+    return false;
+  }
+}
+
+/** The re-notify gate. EVERY alert passes through here before delivery.
+ *
+ *  The per-check watermarks (cordonAlertedAt, the build-failure watermark) stop
+ *  a stale condition being COUNTED. This is the backstop that stops any alert —
+ *  including checks added years from now, by someone who never read this file —
+ *  from paging the same thing over and over. Two independent layers, because a
+ *  new check will inevitably forget the first.
+ *
+ *  An alert is delivered when it is genuinely new information:
+ *    - its key is not currently firing (first sighting of this episode), or
+ *    - it got WORSE (count increased — 3 failed builds becoming 40 matters), or
+ *    - REMIND_AFTER_MS has passed, so a problem nobody fixed still nags, at
+ *      roughly hourly rather than every 2 minutes.
+ *
+ *  When a key stops firing its record is dropped, so the next occurrence pages
+ *  immediately — a resolved-then-recurring problem is always news.
+ *
+ *  Fails OPEN: any error here delivers everything. Alerting must never go quiet
+ *  because its own bookkeeping broke.
+ */
+const REMIND_AFTER_MS = 60 * 60_000;
+
+export function decideDeliveries(
+  alerts: Alert[],
+  prev: Record<string, { at: number; count: number }>,
+  nowMs: number,
+): { send: Alert[]; next: Record<string, { at: number; count: number }> } {
+  const send: Alert[] = [];
+  const next: Record<string, { at: number; count: number }> = {};
+  for (const a of alerts) {
+    const p = prev[a.key];
+    const worse = p !== undefined && a.count > p.count;
+    const stale = p !== undefined && nowMs - p.at >= REMIND_AFTER_MS;
+    if (p === undefined || worse || stale) {
+      send.push(a);
+      next[a.key] = { at: nowMs, count: a.count };
+    } else {
+      // Still true, still known. Keep the ORIGINAL announcement time so the
+      // hourly reminder is measured from when we first said it, not from the
+      // last tick — otherwise the reminder never arrives.
+      next[a.key] = p;
+    }
+  }
+  return { send, next };
+}
+
+async function loadDeliveryState(sql: postgres.Sql): Promise<Record<string, { at: number; count: number }>> {
+  try {
+    const rows = await sql`SELECT value FROM app_config WHERE key = 'alert.last_delivered'`;
+    const v = (rows as any)?.[0]?.value;
+    return v && typeof v === 'object' ? v : {};
+  } catch (e) {
+    console.error('[alert-cron] delivery state unreadable — delivering everything:', (e as Error)?.message ?? e);
+    return {};
+  }
+}
+
+async function saveDeliveryState(sql: postgres.Sql, state: Record<string, { at: number; count: number }>): Promise<void> {
+  try {
+    await sql`INSERT INTO app_config (key, value, updated_by)
+      VALUES ('alert.last_delivered', ${sql.json(state as any)}, 'alert-cron')
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now(), updated_by = 'alert-cron'`;
+  } catch (e) {
+    console.error('[alert-cron] could not persist delivery state (may re-page):', (e as Error)?.message ?? e);
+  }
+}
+
 export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promise<Alert[]> {
   let alerts: Alert[];
   const probe = () => (deps.sleep ? probeDbWithRetry(sql, 3, 2000, deps.sleep) : probeDbWithRetry(sql));
@@ -644,6 +765,25 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
     }
   }
   if (alerts.length === 0) return alerts;
+
+  // The re-notify gate. db_unreachable bypasses it deliberately: if the DB is
+  // unreachable the state cannot be read or written anyway, and that alert must
+  // never be suppressed by bookkeeping that depends on the thing that is down.
+  const nowMs = (deps.now ?? (() => new Date()))().getTime();
+  const bypass = alerts.filter((a) => a.key === 'db_unreachable');
+  if (bypass.length === 0) {
+    const prev = await loadDeliveryState(sql);
+    const { send, next } = decideDeliveries(alerts, prev, nowMs);
+    await saveDeliveryState(sql, next);
+    const held = alerts.length - send.length;
+    if (held > 0) {
+      console.log(`[alert-cron] ${held} alert(s) already announced and unchanged — not re-paging `
+        + `(${alerts.filter((a) => !send.includes(a)).map((a) => a.key).join(', ')})`);
+    }
+    if (send.length === 0) return [];
+    alerts = send;
+  }
+
   const payload = formatPayload(
     alerts,
     (deps.host ?? (() => os.hostname()))(),
@@ -660,6 +800,7 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
     if (deps.raise && await deps.raise(alerts)) {
       console.log(`[alert-cron] raised ${alerts.length} alert(s) in Better Stack`);
       await announceCordons(sql, alerts, deps);
+      await announceBuildFailures(sql, alerts, cfg);
     } else {
       console.warn('[alert-cron] no webhook AND no PT_SENTRY_DSN — alerts are journal-only');
     }
@@ -678,6 +819,7 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
     await deps.post(cfg.webhookUrl, payload);
     console.log(`[alert-cron] delivered ${alerts.length} alert(s) (${payload.severity})`);
     await announceCordons(sql, alerts, deps);
+    await announceBuildFailures(sql, alerts, cfg);
   } catch (e) {
     // Loud, and distinguishable from "no alerts": an operator grepping for
     // UNDELIVERED sees both the failure and the payload above it. Rethrow so
