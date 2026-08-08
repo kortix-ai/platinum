@@ -23,6 +23,30 @@ ExecStart=/root/.bun/bin/bun run src/server.ts
 # Both instances of the blue-green pair get this; each color is its own cgroup.
 LimitCORE=0
 MemorySwapMax=0
+# ── The CP must never be able to take the whole node down ───────────────────
+# Without a ceiling this process is the only thing on the box big enough to
+# exhaust it, and it did — EIGHT times between 2026-08-07 and 2026-08-08, each
+# time growing to ~15.8 GB of a 16 GB node before the kernel's global OOM
+# killer reaped it. Twice the node became unusable BEFORE that: sshd could not
+# fork a session ("Connection timed out during banner exchange") while the box
+# still answered ping, so recovery needed a Scaleway API power-cycle. A 13-min
+# control-plane outage, every prod sandbox unmanageable, and on 2026-08-08 the
+# restart's failover storm deleted two customer sandboxes.
+#
+# The growth is not a leak in steady state — measured working set is ~283 MB.
+# It happens when the DATABASE stalls: every request, timer and reconciler tick
+# queues waiting for a connection and nothing bounds that queue. Fixing the
+# queue is the cure; this is the containment that must hold even when the cure
+# has a hole in it.
+#
+# MemoryHigh throttles the cgroup and forces reclaim — a CP briefly over budget
+# is slowed, not killed. MemoryMax is the hard wall: the cgroup OOM killer takes
+# THIS unit, systemd restarts it in RestartSec, and sshd/caddy/journald never
+# feel it. Blast radius goes from "node lost, manual power-cycle" to "one CP
+# restart". 6 GB is >20x the working set, and leaves room for both colors of a
+# blue-green swap (2x6=12 GB) on a 16 GB node.
+MemoryHigh=4G
+MemoryMax=6G
 # Graceful drain: server.ts traps SIGTERM (503 + Retry-After, finish in-flight,
 # close WS with 1012, exit). Give it room beyond the 30s drain before SIGKILL.
 KillSignal=SIGTERM

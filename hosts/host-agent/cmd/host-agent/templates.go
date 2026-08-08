@@ -393,6 +393,22 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 		return "", err
 	}
 
+	dockerfile, err := specToDockerfile(baseImage, steps, entrypoint, work)
+	if err != nil {
+		return dockerfile, err
+	}
+	return finishSpecBuild(templateID, name, dockerfile, work, entrypoint, sizeMb, maxSizeMb, rootfsPath)
+}
+
+// specToDockerfile renders a build spec into a Containerfile, writing any
+// inline `copy` payloads into ctxDir.
+//
+// Split out from buildTemplateFromSpec so the rendering can be tested without
+// podman, a build slot, or a disk image. The bug it exists to prevent
+// (2026-08-08, multi-line RUN → podman exit 125) was invisible to every test
+// because the only way to reach this code was to run a real build.
+func specToDockerfile(baseImage string, steps []map[string]any, entrypoint, ctxDir string) (string, error) {
+	work := ctxDir
 	var df strings.Builder
 	df.WriteString("FROM " + baseImage + "\n")
 	for i, st := range steps {
@@ -405,7 +421,34 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 		case "user":
 			df.WriteString("USER " + str(st["user"]) + "\n")
 		case "run":
-			df.WriteString("RUN " + str(st["cmd"]) + "\n")
+			// A multi-line cmd is ONE shell script, not N Dockerfile lines.
+			//
+			// Written verbatim, podman reads lines 2..N as INSTRUCTIONS. A step
+			// as ordinary as
+			//     set -eux
+			//     export DEBIAN_FRONTEND=noninteractive
+			//     apt-get update
+			// failed Kortix's CI template on 2026-08-08 with
+			//     Error: building at STEP "EXPORT ": Unknown instruction: "EXPORT"
+			// i.e. podman exit 125 — a deterministic parse failure, not retried,
+			// and paged as OUR fault because 125 means podman could not create
+			// the container at all. Single-line cmds are unaffected.
+			//
+			// Emitted as a heredoc so the SAME expander that gives context
+			// builds their multi-line RUN semantics (heredoc.go — body becomes a
+			// COPY'd script, shebang honoured) applies here too. buildah 1.33
+			// cannot parse heredocs itself; expandHeredocs below runs before
+			// podman ever sees the file.
+			if cmd := str(st["cmd"]); strings.Contains(cmd, "\n") {
+				tag := fmt.Sprintf("PT_SPEC_RUN_%d", i)
+				// The terminator must not occur in the body it terminates.
+				for strings.Contains(cmd, tag) {
+					tag += "_X"
+				}
+				df.WriteString("RUN <<'" + tag + "'\n" + cmd + "\n" + tag + "\n")
+			} else {
+				df.WriteString("RUN " + cmd + "\n")
+			}
 		case "pip":
 			pkgs := asStringSlice(st["packages"])
 			if len(pkgs) > 0 {
@@ -452,7 +495,24 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	if err := os.WriteFile(filepath.Join(work, "Dockerfile"), []byte(dockerfile), 0644); err != nil {
 		return dockerfile, err
 	}
+	// Materialise any heredoc the loop above emitted (multi-line RUN). buildah
+	// 1.33.7 — the newest podman on noble — takes `<<TAG` literally and fails
+	// the build, so the file must contain no heredocs by the time podman runs.
+	// A no-op for specs whose run steps are all single-line.
+	if _, err := expandHeredocs(filepath.Join(work, "Dockerfile"), work); err != nil {
+		return dockerfile, fmt.Errorf("expand multi-line run steps: %w", err)
+	}
+	// Report what podman actually built, not what we generated before expansion
+	// — the build log is the only artefact an operator gets after a failure.
+	if expanded, err := os.ReadFile(filepath.Join(work, "Dockerfile")); err == nil {
+		dockerfile = string(expanded)
+	}
+	return dockerfile, nil
+}
 
+// finishSpecBuild runs podman against the rendered context and hands the image
+// to template-from-docker.sh.
+func finishSpecBuild(templateID, name, dockerfile, work, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	localTag := "aec-build/" + name + ":" + ulidShort()
 	log.Printf("[host-agent] spec-build: podman build -t %s (workdir %s)", localTag, work)
 	// --network=host: a build only needs outbound internet (apt/pip/npm), never an
