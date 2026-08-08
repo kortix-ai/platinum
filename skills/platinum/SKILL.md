@@ -84,6 +84,11 @@ const built = await Template
 console.log(built.state);   // "ready" or "failed"
 ```
 
+Add `.containerRuntime()` in TypeScript or `.container_runtime()` in Python
+before `.build()` when the sandbox must run dockerd or Podman. This opt-in
+includes the full guest kernel module tree. Normal templates keep the smaller
+runtime-only module set.
+
 ## MCP integration
 
 Wire Platinum into Claude Code / Cursor / Windsurf with the CLI: `pt mcp init <claude|cursor|windsurf>`. It writes a token-less config — the server reads your key from the OS keychain (`pt login`):

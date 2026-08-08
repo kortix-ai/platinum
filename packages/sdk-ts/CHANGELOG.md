@@ -22,6 +22,8 @@
   caller abort cuts the in-flight request and is surfaced as an abort/
   `PlatinumConnectionError` (never mislabeled as a timeout); aborting `files.watch`
   ends the async generator cleanly.
+- `Template.containerRuntime()` adds the complete guest kernel module tree for
+  templates that run dockerd or Podman inside a sandbox.
 
 ### Removed
 - The virtio-fs `share.*` surface (disabled 2026-07-15): dead `ShareEntry` /

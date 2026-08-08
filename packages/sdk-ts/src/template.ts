@@ -26,6 +26,7 @@ export type BuildStep =
   | { op: 'pip';      packages: string[] }
   | { op: 'npm';      packages: string[] }
   | { op: 'apt';      packages: string[] }
+  | { op: 'kernel_modules'; profile: 'container' }
   | { op: 'copy';     content_b64: string; dst: string; mode?: string };
 
 export interface BuildOpts {
@@ -93,6 +94,9 @@ export class Template {
   pipInstall(packages: string[]): this   { this.steps.push({ op: 'pip',  packages }); return this; }
   npmInstall(packages: string[]): this   { this.steps.push({ op: 'npm',  packages }); return this; }
   aptInstall(packages: string[]): this   { this.steps.push({ op: 'apt',  packages }); return this; }
+  /** Include the guest kernel's complete module tree so dockerd or Podman can
+   * run inside sandboxes built from this template. */
+  containerRuntime(): this { this.steps.push({ op: 'kernel_modules', profile: 'container' }); return this; }
   /** Inline copy. For small files only (<256 KiB). Pass a path to read it from disk. */
   copy(src: string | Uint8Array, dst: string, mode?: string): this {
     const raw: Uint8Array = typeof src === 'string' ? readFileSync(src) : src;

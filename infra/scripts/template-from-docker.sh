@@ -14,6 +14,10 @@
 #                           (current behaviour pre-this-flag).
 #   --entrypoint "<cmd>"    explicit override. The string is wrapped in
 #                           `sh -c '<cmd>'` and runs as PID-2.
+#   --kernel-modules runtime|container
+#                           `runtime` copies the minimal Platinum transport
+#                           set. `container` also copies the complete guest
+#                           module tree for dockerd/Podman inside the VM.
 #
 # Examples:
 #   sudo template-from-docker.sh python:3.13-slim    aec-python --size-mb 768
@@ -32,15 +36,21 @@ SIZE_MB=1024          # numeric, or "auto" to size from the built image
 MAX_SIZE_MB=0         # 0 = unlimited; else hard ceiling (e.g. per-org cap)
 ENTRYPOINT_MODE="auto"
 SKIP_PULL=0
+KERNEL_MODULES="runtime"
 while [ $# -gt 0 ]; do
   case "$1" in
     --size-mb)     SIZE_MB="$2"; shift 2;;
     --max-size-mb) MAX_SIZE_MB="$2"; shift 2;;
     --entrypoint)  ENTRYPOINT_MODE="$2"; shift 2;;
+    --kernel-modules) KERNEL_MODULES="$2"; shift 2;;
     --skip-pull)   SKIP_PULL=1;   shift;;
     *)             echo "unknown flag: $1"; exit 1;;
   esac
 done
+case "$KERNEL_MODULES" in
+  runtime|container) ;;
+  *) echo "invalid --kernel-modules profile: $KERNEL_MODULES (expected runtime or container)"; exit 1;;
+esac
 # A caller passing 0 (or a negative) means "size it for me" — same as "auto".
 [ "$SIZE_MB" -eq 0 ] 2>/dev/null && SIZE_MB="auto"
 
@@ -548,6 +558,20 @@ elif command -v zstd >/dev/null 2>&1; then
   done
 else
   echo "WARN: no zstd/unzstd on build host — modules will stay .ko.zst and invm-agent won't be able to load them"
+fi
+
+# Nested container engines need the guest kernel's complete module dependency
+# graph. Copying only top-level files is invalid: modprobe then resolves entries
+# such as overlay.ko but fails on absent dependencies such as x_tables,
+# nfnetlink, stp, and llc. The opt-in profile keeps ordinary templates small.
+# Keep the source's compressed tree and modules.* indexes intact. The minimal
+# transport modules above also remain as plain .ko files for pt-init's direct
+# init_module path.
+if [ "$KERNEL_MODULES" = "container" ]; then
+  log "Embedding complete guest kernel module tree for nested containers"
+  cp -a "$HOST_MOD_DIR/." "$GUEST_MOD_DIR/"
+  find "$GUEST_MODROOT" -maxdepth 1 -type f -name 'modules.*' -exec \
+    cp -a '{}' "$WORK/rfs/lib/modules/$GUEST_KVER/" ';'
 fi
 
 # Inject our PID-1 init (works for any distro — replaces image's CMD/ENTRYPOINT)

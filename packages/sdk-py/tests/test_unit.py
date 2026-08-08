@@ -286,6 +286,13 @@ def test_template_specs_never_emit_none():
     assert "ready_cmd" not in with_ep.to_image_spec()
 
 
+def test_template_container_runtime_emits_kernel_module_capability():
+    spec = (Template.from_node_image("22-bookworm")
+            .container_runtime()
+            .to_spec("ci-worker"))
+    assert {"op": "kernel_modules", "profile": "container"} in spec["steps"]
+
+
 def test_template_dataclass_compat():
     """0.1.0 shipped Template as a dataclass — construction patterns, equality
     and asdict from that release must keep working."""

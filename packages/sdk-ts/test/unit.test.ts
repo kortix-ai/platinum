@@ -403,6 +403,13 @@ describe('Template builder', () => {
     expect('ready_cmd' in withEp.toImageSpec()).toBe(false);
   });
 
+  test('containerRuntime emits the explicit guest kernel module capability', () => {
+    const spec = Template.fromNodeImage('22-bookworm')
+      .containerRuntime()
+      .toSpec({ name: 'ci-worker' });
+    expect(spec.steps).toContainEqual({ op: 'kernel_modules', profile: 'container' });
+  });
+
   test('build() works with a real Platinum instance (routes through request)', async () => {
     const { dn, calls } = client((c) =>
       c.method === 'POST'

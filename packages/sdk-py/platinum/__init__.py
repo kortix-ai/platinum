@@ -1513,6 +1513,11 @@ class Template:
         self.steps.append({"op": "apt", "packages": packages})
         return self
 
+    def container_runtime(self) -> "Template":
+        """Include the complete guest kernel module tree for nested containers."""
+        self.steps.append({"op": "kernel_modules", "profile": "container"})
+        return self
+
     def copy(self, src: Union[str, bytes], dst: str, mode: Optional[str] = None) -> "Template":
         """Inline copy. Small files only (<256 KiB). ``src`` is a local path
         (read from disk) or raw ``bytes``."""

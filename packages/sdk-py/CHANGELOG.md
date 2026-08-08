@@ -2,6 +2,10 @@
 
 ## 0.3.0
 
+### Added
+- `Template.container_runtime()` includes the complete guest kernel module tree
+  for templates that run dockerd or Podman inside a sandbox.
+
 ### Fixed
 - `expose()` now keeps the local exposed-port cache in sync, so `exposed_url(port)`
   returns the URL for a port exposed **after** create (and `unexpose()` clears it).

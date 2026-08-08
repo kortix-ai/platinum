@@ -355,8 +355,24 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 // `podman build`, then hands the resulting local image to template-from-docker.sh
 // (with --skip-pull so it uses our just-built tag instead of trying to pull).
 //
-// Step ops: env / workdir / user / run / pip / npm / apt / copy.
+// Step ops: env / workdir / user / run / pip / npm / apt / copy /
+// kernel_modules. kernel_modules is a host-side rootfs capability.
 // Anything unknown is silently skipped — callers should send valid ops.
+func kernelModuleProfileFromSteps(steps []map[string]any) (string, error) {
+	profile := "runtime"
+	for i, step := range steps {
+		if str(step["op"]) != "kernel_modules" {
+			continue
+		}
+		requested := str(step["profile"])
+		if requested != "container" {
+			return "", fmt.Errorf("step %d kernel_modules: unsupported profile %q", i, requested)
+		}
+		profile = requested
+	}
+	return profile, nil
+}
+
 func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[string]any, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	if err := ensureGuestModulesForBuild(); err != nil {
 		return err.Error(), err
@@ -372,6 +388,10 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 		return "", err
 	}
 	defer os.RemoveAll(work)
+	kernelModuleProfile, err := kernelModuleProfileFromSteps(steps)
+	if err != nil {
+		return "", err
+	}
 
 	var df strings.Builder
 	df.WriteString("FROM " + baseImage + "\n")
@@ -420,6 +440,8 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 			if mode, ok := st["mode"].(string); ok && mode != "" {
 				df.WriteString(fmt.Sprintf("RUN chmod %s %s\n", mode, dst))
 			}
+		case "kernel_modules":
+			// Host-side rootfs capability. It does not produce a Dockerfile line.
 		}
 	}
 	if entrypoint != "" {
@@ -474,6 +496,7 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 		return logs, fmt.Errorf("template-from-docker.sh not found (set PT_TEMPLATE_BUILDER)")
 	}
 	sargs := append([]string{"bash", script, localTag, name}, append(sizeFlags(sizeMb, maxSizeMb), "--skip-pull")...)
+	sargs = append(sargs, "--kernel-modules", kernelModuleProfile)
 	if entrypoint != "" {
 		sargs = append(sargs, "--entrypoint", entrypoint)
 	}
