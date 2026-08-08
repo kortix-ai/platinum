@@ -39,13 +39,22 @@ const stateOf = async (id: string): Promise<string> => {
   return r?.state as string;
 };
 
+// Every demotion writes a severity='error' host_lost event, and those are what
+// the alert suite counts (host_error_spike = 8 errors from one host in 5 min).
+// Leaving them behind fails alert-cron-queries.int in whichever process runs
+// after this one — a cross-suite break that looks nothing like its cause.
+const clean = async () => {
+  await pg!`DELETE FROM host_events WHERE host_id LIKE ${PREFIX + '%'}`;
+  await pg!`DELETE FROM hosts WHERE id LIKE ${PREFIX + '%'}`;
+};
+
 beforeAll(async () => { if (DB_READY) pg = intPg(); });
 afterAll(async () => {
-  if (pg) { await pg`DELETE FROM hosts WHERE id LIKE ${PREFIX + '%'}`; await pg.end(); }
+  if (pg) { await clean(); await pg.end(); }
 });
 beforeEach(async () => {
   if (!pg) return;
-  await pg`DELETE FROM hosts WHERE id LIKE ${PREFIX + '%'}`;
+  await clean();
   // demoteSilentHosts() is now fleet-wide aware: it refuses to demote when
   // EVERY in-service host is silent at once (reconciler.fleetblackout.*). That
   // makes these per-host assertions sensitive to rows this suite did not
