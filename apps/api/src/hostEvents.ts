@@ -26,6 +26,7 @@ export type HostEventKind =
                               // queueing and execution. Recorded at 'warn' so the timeline
                               // keeps it but it never pages (25 of 26 in 7 days were this).
   | 'failed_start'            // sandbox.create/restore_clone → failed-start
+  | 'start_replace_needed' // a resume was refused because its guest address is taken on that host — NOT a defect: the box is left 'stopped' so the next start re-places it, with its memory image, on a host where the address is free
   | 'ch_died'                 // CH process exited unexpectedly
   | 'self_test_fail'          // host-agent's 11-check self-test refused state=ready
   | 'phantom_reaped'          // heartbeat ownedSandboxes diff → sandbox marked failed-start

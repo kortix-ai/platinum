@@ -46,6 +46,7 @@ import { sweepFailedSandboxes } from '../sweepFailed';
 import { BUILDER_ORG_ID } from '../seedBaker';
 import { withRetry } from '../db/retry';
 import { enqueueHostCommand } from '../hostCommandPolicy';
+import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
 import { wakeHost } from '../commandWake';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
@@ -452,6 +453,12 @@ async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Pr
   { ok: true; wire: NetworkPolicy; warning?: string } | { ok: false; response: Response }
 > {
   const auth = c.get('auth');
+  // Capped concurrency, wrapping the WHOLE entry. This transaction stays open
+  // across a host round trip AND asks the pool for a second connection from
+  // inside itself (the enqueue below), so enough concurrent applies deadlock the
+  // request pool outright. See policyApplyGate.ts.
+  try {
+    return await withPolicyApplySlot(async () => {
   // A lost race for the per-sandbox serializer is a 409, not a 500: the caller
   // did nothing wrong and the operation is safe to repeat.
   return db.transaction(async (tx): Promise<
@@ -537,6 +544,16 @@ async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Pr
     }
     throw e;
   });
+    });
+  } catch (e: any) {
+    // Shed, with the same shape and status the per-sandbox lock already uses, so
+    // a caller needs no new branch: both mean "busy, retry", and the operation
+    // is safe to repeat.
+    if (e instanceof PolicyApplyBusyError) {
+      return { ok: false as const, response: c.json({ error: e.message, code: e.code }, 409) };
+    }
+    throw e;
+  }
 }
 
 // Shell-escape a string into single-quoted bash form. Used by /files/find,
@@ -1267,16 +1284,31 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // apiKeyId ?? userId ?? 'org': keys are per-ACTOR, never org-wide. See the
     // sandboxIdempotencyKeys comment in db/schema.ts.
     const actorKey = auth.apiKeyId ?? auth.userId ?? 'org';
-    // Spawn bodies are small JSON (the CreateBody schema caps metadata at
-    // 16 KiB and the realistic upper bound for the entire body is well
-    // under 64 KiB). Reject anything claiming more before we parse — keeps
-    // a single malicious 100 MiB JSON payload from getting parsed into a
-    // JS object and forcing the GC to walk it. The global Bun cap is the
-    // outer safety net; this is the inner one specific to JSON endpoints.
-    const SPAWN_BODY_MAX = 256 * 1024;
+    // Reject an oversized body before parsing it, so a single 100 MiB JSON
+    // payload can never be turned into a JS object for the GC to walk. The
+    // global Bun cap is the outer safety net; this is the inner one.
+    //
+    // 1 MiB, not the original 256 KiB. That number came with a comment saying
+    // "the realistic upper bound for the entire body is well under 64 KiB",
+    // which real traffic disproved: on 2026-08-07 a customer's creates were
+    // refused three times in twelve seconds with 413, and those refusals also
+    // tripped the user_denied alert. metadata is capped at 16 KiB, but envVars
+    // and env are records of strings with no cap of their own, and passing a
+    // config blob or a key bundle through them clears 256 KiB easily. A create
+    // that a customer legitimately makes must not be refused at the door.
+    //
+    // Still bounded, and still far below anything that threatens the process.
+    const SPAWN_BODY_MAX = 1024 * 1024;
     const declaredLen = parseInt(c.req.header('content-length') ?? '0');
     if (Number.isFinite(declaredLen) && declaredLen > SPAWN_BODY_MAX) {
-      return c.json({ error: 'request body too large', max_bytes: SPAWN_BODY_MAX }, 413);
+      return c.json({
+        error: 'request body too large',
+        code: 'payload_too_large',
+        max_bytes: SPAWN_BODY_MAX,
+        // Say what to DO about it: a 413 with only a number leaves the caller
+        // guessing which field to shrink.
+        hint: 'metadata is capped at 16 KiB; upload bulk data with the /files API after the sandbox is running rather than passing it in env vars',
+      }, 413);
     }
     // Rate-limit before parsing body — cheaper than zod-validating a
     // spam request. Admins (ADMIN_TOKEN bearer) skip the limit entirely
@@ -3920,7 +3952,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const newId = `sbx_${ulid()}`;
     // Reserve capacity atomically BEFORE inserting the row — fail-closed so a
     // clone (or a fork loop) can't overcommit the source host into OOM.
-    const ok = await reserveCapacity(sbx.hostId!, { cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb });
+    const ok = await reserveCapacity(sbx.hostId!, {
+      cpu: sbx.cpu,
+      ramMb: sbx.ramMb,
+      diskGb: sbx.diskGb,
+      newPlacement: true,
+    });
     if (!ok) return c.json({ error: 'host saturated — cannot place clone', code: 'capacity' }, 503);
     // Re-roll the vsock cid if a concurrent same-host placement grabbed it
     // between allocVsockCid's probe and this insert (else a 23505 → 500).
@@ -4028,7 +4065,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Reserve capacity fail-closed before placing the fork. Snapshot above is
     // already taken; a 503 here leaves the user a usable snapshot to clone later
     // rather than overcommitting the host into OOM.
-    const ok = await reserveCapacity(sbx.hostId!, { cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb });
+    const ok = await reserveCapacity(sbx.hostId!, {
+      cpu: sbx.cpu,
+      ramMb: sbx.ramMb,
+      diskGb: sbx.diskGb,
+      newPlacement: true,
+    });
     if (!ok) return c.json({ error: 'host saturated — cannot place fork', code: 'capacity', snapshot_id: snapId }, 503);
     // Re-roll the vsock cid on a concurrent same-host collision (else 23505 → 500).
     const newCid = await writeWithVsockCid(sbx.hostId!, (cid) => db.insert(sandboxes).values({

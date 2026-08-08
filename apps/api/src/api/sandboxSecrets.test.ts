@@ -1056,6 +1056,8 @@ test('binding is REFUSED on a host that has no credential substitution layer', a
   const body = await r.json() as any;
   expect(body.code).toBe('secrets_unsupported_host');
   expect(body.host_id).toBe('host_1');
+  expect(body.observed_secrets_v).toBe(0);
+  expect(body.required_secrets_v).toBe(2);
 
   // and nothing was written: no binding, no epoch bump
   expect(bindings()).toHaveLength(0);

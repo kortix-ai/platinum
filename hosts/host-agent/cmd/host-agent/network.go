@@ -98,13 +98,14 @@ func setupTAP(tapName, mac, ip string) error {
 	if out, err := exec.Command("ip", "tuntap", "add", "dev", tapName, "mode", "tap").CombinedOutput(); err != nil {
 		return fmt.Errorf("ip tuntap add %s: %w: %s", tapName, err, out)
 	}
-	addTapBindings(tapName, l2iso.Binding{IP: ip, MAC: mac})
+	stageTapBindings(tapName, l2iso.Binding{IP: ip, MAC: mac})
 	cmds := [][]string{
 		{"ip", "link", "set", "dev", tapName, "master", bridgeName},
 		{"ip", "link", "set", "dev", tapName, "up"},
 	}
 	for _, c := range cmds {
 		if out, err := exec.Command(c[0], c[1:]...).CombinedOutput(); err != nil {
+			teardownTAP(tapName)
 			return fmt.Errorf("%v: %w: %s", c, err, out)
 		}
 	}
@@ -146,8 +147,9 @@ func setupTAPDetached(tapName, mac string) error {
 // would drop the guest's ARP and fail the clone. The baked entry is dropped by
 // the next reconcile pass, which is authoritative per TAP.
 func attachTAPBridge(tapName string, binds ...l2iso.Binding) error {
-	addTapBindings(tapName, binds...)
+	stageTapBindings(tapName, binds...)
 	if out, err := exec.Command("ip", "link", "set", "dev", tapName, "master", bridgeName).CombinedOutput(); err != nil {
+		teardownTAP(tapName)
 		return fmt.Errorf("attach %s to %s: %w: %s", tapName, bridgeName, err, out)
 	}
 	return nil
@@ -157,7 +159,7 @@ func teardownTAP(tapName string) {
 	exec.Command("ip", "link", "del", "dev", tapName).Run()
 	// Drop the anti-spoof bindings with the interface. Best effort; the 60s
 	// reconcile is the real reaper.
-	delTapElems(tapName)
+	releaseTapBindings(tapName)
 	// Clean any per-TAP egress chain on the way out. Remove the forward jump(s)
 	// pointing at the chain FIRST — nft won't delete a referenced chain (it
 	// fails silently), which would leak both the jump and the chain and let a

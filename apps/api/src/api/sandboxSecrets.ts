@@ -53,7 +53,12 @@ import { sandboxes, hosts } from '../db/schema';
 import { orgSecrets, sandboxSecretBindings } from '../orgSecrets/schema';
 import { keyringConfigured } from '../orgSecrets/crypto';
 import { mint } from '../orgSecrets/placeholder';
-import { LEASEABLE_SANDBOX_STATES, hostSupportsSecrets } from '../orgSecrets/lease';
+import {
+  LEASEABLE_SANDBOX_STATES,
+  SECRETS_WIRE_VERSION,
+  hostSecretsWireV,
+  hostSupportsSecrets,
+} from '../orgSecrets/lease';
 import {
   ALL_TRAFFIC, boundSecretHosts, derivedForSandbox, lockSandboxPolicy,
   secretTrustEnvConflicts, storedPolicy, unplacedBindings, withDerivedRules,
@@ -588,7 +593,13 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (specs.length > 0 && row.hostId) {
         const [h] = await tx.select({ secretPolicyV: hosts.secretPolicyV })
           .from(hosts).where(eq(hosts.id, row.hostId)).limit(1);
-        if (!hostSupportsSecrets(h)) return { kind: 'host_unsupported' as const, hostId: row.hostId };
+        if (!hostSupportsSecrets(h)) {
+          return {
+            kind: 'host_unsupported' as const,
+            hostId: row.hostId,
+            observedSecretsV: hostSecretsWireV(h),
+          };
+        }
       }
 
       const { bindings: live } = await liveSet(tx, id);
@@ -684,6 +695,8 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           + 'upgrade its host agent, then bind again',
         code: 'secrets_unsupported_host',
         host_id: out.hostId,
+        observed_secrets_v: out.observedSecretsV,
+        required_secrets_v: SECRETS_WIRE_VERSION,
       }, 409);
     }
     if (out.kind === 'trust_env') {

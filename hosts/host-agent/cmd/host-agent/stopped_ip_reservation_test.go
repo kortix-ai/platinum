@@ -219,3 +219,102 @@ func indexOf(hay, needle string) int {
 	}
 	return -1
 }
+
+// PRODUCTION REGRESSION, 2026-08-07 20:38 — introduced by the reservation above,
+// within an hour of the first roll that carried it:
+//
+//	[failed_start] resume sbx_01KZE9S47S19PKY677V4RT9R8G: guest IP 10.42.1.26 is
+//	already reserved on this host (live hypervisor or in-flight allocation)
+//	— refusing to double-allocate
+//
+// Reserving the address made it look occupied by NOBODY: a stopped sandbox is
+// not in the `vms` map, so reclaimGuestIP's `self` check could not recognise it,
+// and the box was refused its OWN address. That breaks the exact resume the
+// reservation exists to protect — strictly worse than the bug it fixed, and it
+// would have hit every stopped sandbox on the fleet.
+func TestTheOwnerCanReclaimItsOwnReservedAddress(t *testing.T) {
+	root := t.TempDir()
+	withPool(t, root)
+	writeStopMeta(t, root, "sbx_owner", "10.42.1.26")
+	reserveIPsFromStoppedSnaps()
+	if !isReserved("10.42.1.26") {
+		t.Fatal("precondition: the address must be held for it")
+	}
+
+	idx, err := reclaimGuestIP("sbx_owner", "10.42.1.26")
+	if err != nil {
+		t.Fatalf("the owner must be able to reclaim its own address, got: %v", err)
+	}
+	if idx < 0 {
+		t.Fatal("reclaim returned no index")
+	}
+	if !isReserved("10.42.1.26") {
+		t.Fatal("and it stays reserved — now by the running VM")
+	}
+}
+
+func TestAStrangerStillCannotTakeIt(t *testing.T) {
+	// The refusal must survive: a duplicate guest IP is the 2026-08-05 outage.
+	root := t.TempDir()
+	withPool(t, root)
+	writeStopMeta(t, root, "sbx_owner", "10.42.1.26")
+	reserveIPsFromStoppedSnaps()
+
+	if _, err := reclaimGuestIP("sbx_someone_else", "10.42.1.26"); err == nil {
+		t.Fatal("a different sandbox must NOT be able to claim a held address")
+	}
+}
+
+func TestReclaimIsSingleUse(t *testing.T) {
+	// Once the owner has it, the ownership record is gone: a second sandbox
+	// arriving later must hit the normal refusal, not inherit the exemption.
+	root := t.TempDir()
+	withPool(t, root)
+	writeStopMeta(t, root, "sbx_owner", "10.42.1.26")
+	reserveIPsFromStoppedSnaps()
+
+	if _, err := reclaimGuestIP("sbx_owner", "10.42.1.26"); err != nil {
+		t.Fatalf("owner reclaim failed: %v", err)
+	}
+	if _, err := reclaimGuestIP("sbx_other", "10.42.1.26"); err == nil {
+		t.Fatal("the exemption must not outlive the reclaim")
+	}
+}
+
+// PROD, 2026-08-07: NINE stopped sandboxes on one host carried 10.42.1.14 in
+// their stop-meta. An address is reused over a host's lifetime, so that is
+// ordinary — but the first version of stoppedIPOwner kept ONE owner per
+// address, so the last directory walked won and the other eight were refused
+// their own address. Same regression as the anonymous reservation, just
+// narrower, and it kept sbx_01KZE85GET7ZH4HT6HWN4NS6Z2 stuck in failed-start.
+func TestEveryClaimantOfAReusedAddressCanReclaimIt(t *testing.T) {
+	root := t.TempDir()
+	withPool(t, root)
+	for _, id := range []string{"sbx_first", "sbx_second", "sbx_third"} {
+		writeStopMeta(t, root, id, "10.42.1.14")
+	}
+	reserveIPsFromStoppedSnaps()
+
+	// Whichever resumes first gets it — not merely whichever was walked last.
+	if _, err := reclaimGuestIP("sbx_first", "10.42.1.14"); err != nil {
+		t.Fatalf("a claimant that is not the last-walked must still reclaim: %v", err)
+	}
+}
+
+func TestOnceTakenTheSiblingsAreRefused(t *testing.T) {
+	// Only one of them can have it. After the winner takes it the address is
+	// genuinely in use, so the rest must hit the normal refusal — the CP then
+	// re-places them, which preserves their memory image on another host.
+	root := t.TempDir()
+	withPool(t, root)
+	writeStopMeta(t, root, "sbx_winner", "10.42.1.14")
+	writeStopMeta(t, root, "sbx_loser", "10.42.1.14")
+	reserveIPsFromStoppedSnaps()
+
+	if _, err := reclaimGuestIP("sbx_winner", "10.42.1.14"); err != nil {
+		t.Fatalf("winner: %v", err)
+	}
+	if _, err := reclaimGuestIP("sbx_loser", "10.42.1.14"); err == nil {
+		t.Fatal("a sibling must NOT collide with the VM now using the address")
+	}
+}

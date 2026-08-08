@@ -10,7 +10,7 @@ import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { isKnownDatacenter, isPublicRegion } from '../regions';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, buildLogsForCompletion, isBenignCommandFailure } from '../buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames } from '../seedBaker';
 import { sha256Hex, b32 } from '../crypto';
@@ -2125,7 +2125,20 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // it never pages. Only 'error' reaches Better Stack (hostEvents.shouldCapture).
       // 25 of 26 such failures in 7 days were this race; alerting on healthy
       // behaviour is how a channel gets ignored. See isBenignCommandFailure.
-      const benign = isBenignCommandFailure(origCmd.op, body.errorMessage);
+      // A guest-address conflict is the same shape: recoverable placement, not a
+      // defect. It is written TWICE per failed completion — here and as the
+      // failed_start twin below — so classifying only one of them still pages.
+      // A TENANT's own RUN step exiting non-zero is their Dockerfile, not our
+      // incident. #502 downgraded the build_failed_terminal row for exactly this
+      // — but /commands/complete writes TWO rows per failed completion (this one
+      // and the failed_start twin below), so classifying only the third one
+      // still paged. isBenignCommandFailure has no build branch and is never
+      // handed buildLogs, so it cannot see `while running runtime: exit status
+      // 127` on its own.
+      const buildLogs = (body.result as any)?.buildLogs as string | undefined;
+      const benign = isBenignCommandFailure(origCmd.op, body.errorMessage)
+        || isGuestIpConflict(body.errorMessage)
+        || (isBuildOp(origCmd.op) && isTenantBuildFault(body.errorMessage, buildLogs));
       recordHostEvent({
         hostId,
         sandboxId: origCmd.sandboxId,
@@ -2143,11 +2156,33 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const [fs] = origCmd?.sandboxId
         ? await db.select({ templateId: sandboxes.templateId }).from(sandboxes).where(eq(sandboxes.id, origCmd.sandboxId)).limit(1)
         : [undefined as any];
+      // A guest-address conflict is a PLACEMENT problem, not a defect: this host
+      // cannot serve this box, another one can, and the S3 stop-snap restores
+      // the same memory image there. The CP cannot reliably predict it — its
+      // rows disagreed with the machine on 2026-08-07 — so the host's refusal is
+      // the signal, and the sandbox is left 'stopped' (not 'failed-start') so
+      // the very next start re-places it with its RAM intact.
+      //
+      // Recorded as a warn: it feeds the timeline, never host_error_spike or
+      // recurring_failure, and never pages. A page here is a false positive by
+      // construction — nobody woken by it can do anything a retry does not.
+      const ipConflict = isGuestIpConflict(body.sandboxStateUpdate.errorMessage);
+      // Same rule for the twin: a tenant build failure must not reach Better
+      // Stack as a production Error from EITHER row.
+      const tenantFault = isBuildOp(origCmd?.op)
+        && isTenantBuildFault(body.sandboxStateUpdate.errorMessage, (body.result as any)?.buildLogs);
+      if (ipConflict && origCmd?.sandboxId) {
+        await db.update(sandboxes)
+          .set({ state: 'stopped', internalIp: null })
+          .where(and(eq(sandboxes.id, origCmd.sandboxId), eq(sandboxes.state, 'failed-start')));
+        const { invalidateSbx } = await import('./sandboxes');
+        invalidateSbx(origCmd.sandboxId);
+      }
       recordHostEvent({
         hostId,
         sandboxId: body.sandboxStateUpdate.sandboxId,
-        kind: 'failed_start',
-        severity: 'error',
+        kind: ipConflict ? 'start_replace_needed' : 'failed_start',
+        severity: (ipConflict || tenantFault) ? 'warn' : 'error',
         message: body.sandboxStateUpdate.errorMessage ?? 'sandbox failed to start (no detail)',
         context: { op: origCmd?.op, commandId: origCmd?.id, templateId: fs?.templateId ?? null, errorMessage: body.sandboxStateUpdate.errorMessage },
       });

@@ -72,6 +72,46 @@ async function probeServerConnLimit(): Promise<{ maxConn: number; usable: number
 }
 
 /**
+ * Are we talking to a transaction pooler rather than Postgres directly?
+ *
+ * Port is the signal, because it is the one thing that is true of every
+ * deployment we run: PgBouncer/PlanetScale sit on 6432, direct Postgres on
+ * 5432. Deliberately NOT a feature probe — this decision is made at boot before
+ * the pool exists, and a probe that fails must not silently downgrade us into
+ * the starved path.
+ *
+ * Wrong in the safe direction: if this ever returns false for a pooled URL, we
+ * simply get the old conservative clamp back.
+ */
+/**
+ * The pool-size decision, as a pure function.
+ *
+ * It lived inline in a module-level block that runs at import, so the only way
+ * to "test" it was to assert on the SHAPE OF THE SOURCE — and a source
+ * assertion cannot tell you whether a branch is TAKEN. That is exactly how the
+ * starvation shipped: the code read correctly and ran wrongly.
+ */
+export function decidePoolSize(args: {
+  requested: number; controlRequested: number;
+  usable: number; others: number; pooled: boolean; headroom?: number;
+}): number {
+  const { requested, controlRequested, usable, others, pooled, headroom = 4 } = args;
+  // Behind a transaction pooler a client connection is not a server backend, so
+  // the backend budget does not bound the client pool.
+  if (pooled) return requested;
+  const free = usable - others - headroom;
+  return Math.min(requested, Math.max(2, free - controlRequested));
+}
+
+export function isTransactionPooler(u: string): boolean {
+  try { return new URL(u).port === '6432'; } catch { return false; }
+}
+
+function poolerHost(u: string): string {
+  try { const x = new URL(u); return `${x.hostname}:${x.port}`; } catch { return 'unknown'; }
+}
+
+/**
  * CLAMP the pool to what the server can actually take.
  *
  * A warning was not enough. On 2026-08-04 PT_DB_POOL_MAX=40 against a PS-10
@@ -110,7 +150,48 @@ if (_limit) {
   const HEADROOM = 4;
   const free = _limit.usable - _limit.others - HEADROOM;
   const budget = Math.max(2, free - controlMaxRequested);
-  if (poolRequested > budget) {
+
+  // THROUGH A TRANSACTION POOLER, A CLIENT CONNECTION IS NOT A SERVER BACKEND.
+  //
+  // The clamp above counts server backends in pg_stat_activity and spends that
+  // budget on our CLIENT pool. That is the right model for a DIRECT connection
+  // (5432), where the two are the same thing — which is what the 2026-08-04
+  // incident was: PT_DB_POOL_MAX=40 against a 25-connection server.
+  //
+  // We do not connect directly. DATABASE_URL points at PgBouncer on 6432 in
+  // TRANSACTION mode, which multiplexes: a backend is held only for the length
+  // of a transaction, so N client connections consume far fewer than N backends.
+  // Applying the backend budget to the client pool therefore starves us for a
+  // shortage that pooling has already solved.
+  //
+  // It did, catastrophically. PlanetScale's own processes hold ~15 of the 25
+  // (their unnamed pool, Patroni, two replication streams, the exporter,
+  // PgBouncer itself), so free was 22-15-4 = 3 and the main pool clamped to
+  //
+  //     [db] CLAMPING request pool 8 -> 2
+  //
+  // The entire control plane — every API request, the reconciler, and
+  // sandboxProxy.lookupRoute — ran on TWO client slots. 2026-08-08 produced
+  // "write CONNECT_TIMEOUT eu-central-1.pg.psdb.cloud:6432" from lookupRoute,
+  // statement timeouts, and heartbeat reads stalling long enough that all three
+  // hosts read as silent at once. Worse, an operator's own psql session counts
+  // toward `others`, so investigating the outage tightened the clamp further.
+  //
+  // So: behind a pooler, keep the requested client pool and let the pooler do
+  // its job. The clamp stays exactly as it was for a direct connection.
+  const pooled = isTransactionPooler(url);
+  poolMax = decidePoolSize({
+    requested: poolRequested, controlRequested: controlMaxRequested,
+    usable: _limit.usable, others: _limit.others, pooled, headroom: HEADROOM,
+  });
+  if (pooled) {
+    console.log(
+      `[db] pool ${poolRequested}+${controlMaxRequested}ctl kept: connected via a TRANSACTION POOLER ` +
+      `(${poolerHost(url)}), where client connections are multiplexed onto server backends. ` +
+      `The backend-based budget (${budget}) does not bound the client pool; clamping to it starved ` +
+      `the CP to 2 slots on 2026-08-08. server max_connections=${_limit.maxConn}, ` +
+      `${_limit.others} backends held by others.`);
+  } else if (poolRequested > budget) {
     console.error(
       `[db] CLAMPING request pool ${poolRequested} -> ${budget}. The server allows ` +
       `${_limit.maxConn} connections (${_limit.usable} non-superuser), ${_limit.others} are already ` +
@@ -146,6 +227,36 @@ const baseOpts = {
 // recur: db-client-guards.test.ts (CI) rejects any non-tracked key in EVERY
 // connection{} block, and preflightDB() (below) crashes the CP loud at boot if
 // a connection can't be made.
+// A STARVED POOL MUST NEVER BE SURVIVABLE IN SILENCE.
+//
+// The clamp above is a safety backstop, and on 2026-08-08 it did its job so
+// quietly that nobody noticed the control plane had been running all night on
+// TWO client connections. What that looks like from outside is not "the pool is
+// small" — it is `write CONNECT_TIMEOUT …:6432` from sandboxProxy.lookupRoute,
+// statement timeouts, and every host heartbeat aging at once until the fleet
+// reads as down. Hours of user-visible failure whose true cause was one log line
+// at boot.
+//
+// So the floor is announced through the same channel every other production
+// error uses, not just stdout. A CP that cannot get a workable pool is a CP that
+// will time out real requests, and that must page BEFORE the symptoms do.
+const POOL_FLOOR = 4;
+if (poolMax < POOL_FLOOR) {
+  const msg =
+    `[db] STARVED POOL: the main pool is ${poolMax} (floor ${POOL_FLOOR}). The control plane serves ` +
+    `every API request, the reconciler and sandboxProxy.lookupRoute from this pool — at this size it ` +
+    `WILL time out user requests and stall host heartbeats until the fleet reads as silent. ` +
+    `Either the server is out of connections or the clamp is mis-measuring: if DATABASE_URL points at ` +
+    `a transaction pooler (:6432) the backend count does not bound the client pool. ` +
+    `(prod incident 2026-08-08)`;
+  console.error(msg);
+  // Fire-and-forget: observability is initialised by the server, and a boot-time
+  // import cycle here would be worse than a late alert.
+  void import('../observability')
+    .then((o) => o.observabilityEnabled?.() && o.captureMessage?.(msg, 'error', { poolMax, floor: POOL_FLOOR }))
+    .catch(() => { /* the console line above is the floor */ });
+}
+
 export const sql = postgres(url, {
   ...baseOpts,
   max: poolMax,
@@ -307,24 +418,58 @@ export async function preflightDB(): Promise<void> {
   }
 }
 
-// Pool saturation alarm — fires once per minute when the pool is queueing
-// or near saturation, so operators see it in journal before users hit 504s.
-// `sql.parameters` is active connections; `sql.queue` is the in-process wait
-// queue (postgres-js queues requests when max is reached).
+// POOL SATURATION, MEASURED BY WHAT ACTUALLY HURTS: how long it takes to get a
+// connection.
+//
+// The previous version read `client.parameters?.length` and `client.queue?.length`.
+// Neither exists in postgres.js 3.4.9 — `parameters` is the SERVER-parameter
+// object (application_name, server_version, TimeZone), and the wait queue is a
+// closure-local `const queries = Queue()` never attached to the handle. Verified
+// against a real pool: with 20 queries outstanding on max:4 it computed
+// `active=0 queued=0`. Both branches were unreachable, so it never printed a
+// line — while OPS.md told operators to grep for `[pool:` during an incident.
+// An instrument that always reads zero is worse than none: on 2026-08-08 the CP
+// ran all night on two connections with every request queueing, this timer fired
+// ~500 times, and it said nothing.
+//
+// Acquisition latency needs no library internals and cannot silently become
+// wrong: a trivial SELECT that normally returns in single-digit milliseconds
+// takes as long as the queue is deep. That IS the user-visible symptom — it is
+// the same wait sandboxProxy.lookupRoute was paying when it timed out.
 if (process.env.PT_DB_POOL_MONITOR !== '0') {
-  const report = (label: string, client: any, max: number) => {
-    const active = client.parameters?.length ?? 0;
-    const queued = client.queue?.length ?? 0;
-    if (queued > 5) {
-      console.warn(`[pool:${label}] WARN queued=${queued} active=${active}/${max} — pool saturated`);
-    } else if (active >= max * 0.9) {
-      console.warn(`[pool:${label}] high-water active=${active}/${max} queued=${queued}`);
+  const SLOW_MS = 1_000;   // a healthy pool answers SELECT 1 in single digits
+  const consecutive: Record<string, number> = { req: 0, ctl: 0 };
+
+  const probe = async (label: string, client: postgres.Sql, max: number) => {
+    const t0 = Date.now();
+    try {
+      await client`SELECT 1`;
+    } catch (e) {
+      console.warn(`[pool:${label}] probe failed: ${(e as Error)?.message ?? e}`);
+      return;
+    }
+    const waited = Date.now() - t0;
+    if (waited < SLOW_MS) { consecutive[label] = 0; return; }
+    consecutive[label]++;
+    const msg =
+      `[pool:${label}] SATURATED: acquiring a connection took ${waited}ms (pool max ${max}), ` +
+      `${consecutive[label]} consecutive probe(s). Requests are queueing — this is what a starved ` +
+      `pool looks like from the inside, and it surfaces to users as proxy CONNECT_TIMEOUTs, ` +
+      `statement timeouts and hosts reading as silent. (prod incident 2026-08-08)`;
+    console.error(msg);
+    // Two in a row before paging: one slow probe can be a checkpoint or a
+    // failover blip, and this must not become the noise it was written to end.
+    if (consecutive[label] === 2) {
+      void import('../capabilityLoss')
+        .then((m) => m.capabilityLost(`db.pool.${label}.saturated`, msg, { waitedMs: waited, max }))
+        .catch(() => { /* the console line above is the floor */ });
     }
   };
+
   setInterval(() => {
-    report('req', sql, poolMax);
-    // The control pool queueing is the alarm that matters most: it means the
-    // reserved lane itself is the bottleneck, so heartbeat processing is late.
-    report('ctl', sqlControl, controlMax);
+    void probe('req', sql, poolMax);
+    // The control lane matters most: when IT queues, heartbeat processing is
+    // late and the fleet starts reading as silent.
+    void probe('ctl', sqlControl, controlMax);
   }, 60_000).unref();
 }

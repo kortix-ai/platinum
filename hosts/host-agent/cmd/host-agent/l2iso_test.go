@@ -48,6 +48,7 @@ func (r *nftRecorder) install(t *testing.T) {
 		l2Mu.Lock()
 		antispoofInstalled = false
 		l2LastUncovered = ""
+		managedTaps = map[string]struct{}{}
 		l2Mu.Unlock()
 	})
 }
@@ -275,6 +276,51 @@ func TestEnsureAntispoofDoesNotArmWhenBridgeIsMissingWithRunningVM(t *testing.T)
 	}
 }
 
+func TestEnsureAntispoofKeepsManagedTapCoveredBeforeVMRegistration(t *testing.T) {
+	r := newRecorder()
+	r.install(t)
+	armedJSON := strings.Replace(bridgeTableJSON,
+		`"elem":[]`, `"elem":[{"concat":["pt-tap-1","10.42.0.5"]}]`, 1)
+	armedJSON = strings.Replace(armedJSON,
+		`{"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant"`,
+		`{"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},
+		 {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},
+		 {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},
+		 {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant"`, 1)
+	r.tables["bridge pt_l2_v1"] = armedJSON
+	setBrif(t)
+	setVMs(t)
+	l2Mu.Lock()
+	managedTaps["pt-tap-1"] = struct{}{}
+	l2Mu.Unlock()
+
+	ensureAntispoof()
+
+	l2Mu.Lock()
+	armed := antispoofInstalled
+	l2Mu.Unlock()
+	if !armed {
+		t.Fatal("a managed TAP with an IP binding must keep anti-spoof armed")
+	}
+}
+
+func TestEnsureAntispoofDisarmsWhenManagedTapHasNoIPBinding(t *testing.T) {
+	r := newRecorder()
+	r.install(t)
+	r.tables["bridge pt_l2_v1"] = bridgeTableJSON
+	setBrif(t)
+	setVMs(t)
+	l2Mu.Lock()
+	managedTaps["pt-tap-1"] = struct{}{}
+	l2Mu.Unlock()
+
+	ensureAntispoof()
+
+	if !strings.Contains(r.allScripts(), "flush chain bridge pt_l2_v1 antispoof") {
+		t.Fatalf("a managed TAP without an IP binding must disarm anti-spoof: %q", r.allScripts())
+	}
+}
+
 // PT_L2_ISOLATION=audit downgrades ONLY the anti-spoof verdicts. The two
 // cross-tenant drops are unconditional in both modes.
 func TestAuditModeKeepsCrossTenantDrops(t *testing.T) {
@@ -363,7 +409,7 @@ func TestSetupTAPBindsBeforeBridgeJoin(t *testing.T) {
 	src := srcOf(t, "network.go")
 	fn := src[strings.Index(src, "func setupTAP("):]
 	fn = fn[:strings.Index(fn, "\n}\n")]
-	bind := strings.Index(fn, "addTapBindings(")
+	bind := strings.Index(fn, "stageTapBindings(")
 	master := strings.Index(fn, `"master", bridgeName`)
 	up := strings.Index(fn, `"up"`)
 	if bind < 0 || master < 0 || up < 0 {
@@ -375,8 +421,8 @@ func TestSetupTAPBindsBeforeBridgeJoin(t *testing.T) {
 	if master > up {
 		t.Fatal("setupTAP must keep the master-before-up order (EBUSY history on the burst spawn path)")
 	}
-	if !strings.Contains(src, "delTapElems(tapName)") {
-		t.Fatal("teardownTAP must drop the TAP's bindings")
+	if !strings.Contains(src, "releaseTapBindings(tapName)") {
+		t.Fatal("teardownTAP must release the TAP registry entry and nft bindings")
 	}
 }
 
