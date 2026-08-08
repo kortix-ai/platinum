@@ -68,6 +68,7 @@ import { loadConfig, startConfigRefresh, cfgBool, K } from './config';
 import { guardBillingEnforcement, assertLedgerDedupIndex } from './billingGuard';
 import { ensureErrorCode } from './apiError';
 import { startHostReachabilityProbe } from './hostHealth';
+import { startMemoryWatch } from './memoryWatch';
 import { listRuntimes } from './runtimes';
 import { listRegions } from './regions';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
@@ -2088,6 +2089,11 @@ regionLeader.runAsLeader(() => {
   startReconciler();
   startHostReachabilityProbe();
 });
+// Memory self-watch. Deliberately NOT a leader singleton: every colour has its
+// own cgroup and its own way to die, and the eight OOM kills of 2026-08-07/08
+// hit whichever process happened to be serving. A leader-only watch would have
+// been blind on exactly the process that was killed.
+startMemoryWatch();
 // NOT a leader singleton, deliberately. The spend-limit gate is read from an
 // in-process cache, so every process that serves requests has to maintain its
 // own copy or it fails open on limits the leader is enforcing. This pass writes

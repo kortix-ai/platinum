@@ -60,8 +60,19 @@ fi
 echo "✓ $next healthy on :$hp and serving :3000 (reusePort). Draining ${cur:-legacy}."
 
 # Drain the previous colored instance (if any).
+#
+# DISABLE as well as stop. `stop` ends the process now; `enable` is what decides
+# what comes back at BOOT, and every swap here enables the incoming color
+# without ever disabling the outgoing one. On a box that never reboots that is
+# invisible — and this one had not rebooted since 2026-06-18. When it finally
+# did (2026-08-08, a power-cycle to recover from an OOM-wedged node), BOTH
+# colors started: two CPs racing on the same :3000 via SO_REUSEPORT, holding two
+# full DB pools (2x16 client connections) against a database that had just been
+# raised off a 25-connection ceiling for exactly that reason, and two memory
+# footprints on a node that had just been killed for using too much.
 if [ -n "$cur" ]; then
   systemctl stop "${UNIT}@${cur}" || true
+  systemctl disable "${UNIT}@${cur}" >/dev/null 2>&1 || true
 fi
 # First-cutover: retire the legacy single-instance unit if it's still running.
 if systemctl is-active --quiet "${UNIT}.service" 2>/dev/null; then

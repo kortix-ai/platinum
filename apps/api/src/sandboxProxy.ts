@@ -146,17 +146,24 @@ async function lookupAppRoute(slug: string): Promise<RouteRow | null> {
   // collision can form. Making `slug` globally unique is the real fix, but that
   // is an index change that has to be reconciled against any rows already
   // colliding, so it belongs in its own expand-only migration.
-  const rows = await sql`
-    SELECT s.id AS sbx_id, h.public_ip AS public_ip, s.state AS state,
-           s.internal_ip AS internal_ip, s.org_id AS org_id,
-           s.exposed_ports AS exposed_ports, s.metadata AS metadata,
-           s.deleted_at AS deleted_at, a.port AS app_port, a.org_id AS app_org_id
-      FROM apps a
-      JOIN sandboxes s ON s.id = a.current_sandbox_id AND s.deleted_at IS NULL
-      LEFT JOIN hosts h ON h.id = s.host_id
-     WHERE a.slug = lower(${slug}) AND a.deleted_at IS NULL
-     LIMIT 2
-  `;
+  let rows: any;
+  try {
+    rows = await sql`
+      SELECT s.id AS sbx_id, h.public_ip AS public_ip, s.state AS state,
+             s.internal_ip AS internal_ip, s.org_id AS org_id,
+             s.exposed_ports AS exposed_ports, s.metadata AS metadata,
+             s.deleted_at AS deleted_at, a.port AS app_port, a.org_id AS app_org_id
+        FROM apps a
+        JOIN sandboxes s ON s.id = a.current_sandbox_id AND s.deleted_at IS NULL
+        LEFT JOIN hosts h ON h.id = s.host_id
+       WHERE a.slug = lower(${slug}) AND a.deleted_at IS NULL
+       LIMIT 2
+    `;
+  } catch (e) {
+    // Same last-known-good fallback as sandbox routes: an app URL is the
+    // public face of a customer's deployment, and a DB stall must not 500 it.
+    return serveStaleRoute(key, c, e);
+  }
   // `s.deleted_at IS NULL` is part of the JOIN, not an afterthought: only a
   // claimant that can actually SERVE counts as a claimant. Without it, an org
   // whose sandbox was deleted still holds a row here — its app row outlives the
@@ -204,7 +211,76 @@ type RouteRow = {
   deleted: boolean;
 };
 const routeCache = new Map<string, { row: RouteRow | null; until: number }>();
-const ROUTE_CACHE_TTL_MS = 1000;
+export const ROUTE_CACHE_TTL_MS = 1000;
+
+/**
+ * How long a route stays usable AFTER its TTL when the database cannot answer.
+ *
+ * 2026-08-08: the CP's DB pool starved, and this lookup — which stands in front
+ * of every byte of proxied sandbox traffic — threw the raw driver error:
+ *
+ *     write CONNECT_TIMEOUT undefined:undefined   (lookupRoute, sandboxProxy.ts)
+ *
+ * Kortix's ingress resolution runs through here, so a database that could not
+ * answer for 13 minutes took the DATA path down with the control path. Traffic
+ * to a healthy, running VM stopped at 19:03:20; the session was reported as
+ * "whole session bricked, doesn't heal". The VM was fine the entire time.
+ *
+ * A route is (sandbox → host IP): it changes only when a sandbox is created,
+ * moved or deleted. Serving a minutes-old one during an outage is almost always
+ * correct, and is unambiguously better than serving nothing. Ten minutes covers
+ * every stall we have measured (longest 13 min, and the last 3 of those the CP
+ * was already dead) while staying far short of any plausible re-placement.
+ *
+ * Deliberately NOT unbounded: a stale route for a sandbox that has since been
+ * deleted would keep proxying to whatever now owns that IP.
+ */
+export const ROUTE_STALE_MAX_MS = 10 * 60_000;
+
+/** Raised only when the DB is unreachable AND nothing usable is cached. */
+export class RouteUnavailableError extends Error {}
+
+/**
+ * Last-known-good fallback for a failed route lookup.
+ *
+ * Fails CLOSED on the one case that matters: a cached `null` ("no such
+ * sandbox") is never resurrected into a route, and an entry older than
+ * ROUTE_STALE_MAX_MS is refused outright.
+ */
+export function serveStaleRoute(
+  key: string,
+  cached: { row: RouteRow | null; until: number } | undefined,
+  err: unknown,
+): RouteRow | null {
+  const ageMs = cached ? Date.now() - (cached.until - ROUTE_CACHE_TTL_MS) : Infinity;
+  if (cached && ageMs <= ROUTE_STALE_MAX_MS) {
+    // Loud but not per-request: this is a degraded mode, and the operator needs
+    // to know the data path is running on cache while the DB is down.
+    console.warn(`[proxy] route ${key}: DB unreachable (${(err as any)?.message ?? err}) — serving ` +
+      `last-known route from ${Math.round(ageMs / 1000)}s ago. Sandbox traffic continues; ` +
+      `placement changes will not be seen until the database answers.`);
+    return cached.row;
+  }
+  throw new RouteUnavailableError(String((err as any)?.message ?? err));
+}
+
+/**
+ * 503 for "we cannot resolve this route right now", as distinct from the 404
+ * that means "this sandbox does not exist". Conflating them is what told users
+ * their working sandbox was gone.
+ */
+function routeUnavailable(err: unknown): Response {
+  console.error(`[proxy] route lookup unavailable: ${(err as any)?.message ?? err}`);
+  return new Response(`<!doctype html><meta charset=utf-8><title>503</title>
+<body style="font-family:ui-monospace,monospace;background:#0a0a0a;color:#999;padding:40px">
+  <h1 style="color:#fff">503</h1>
+  <p>This sandbox is temporarily unreachable. It has not been stopped or deleted.</p>
+  <p style="color:#666;font-size:12px">route-lookup-unavailable — retrying shortly should work</p>
+</body>`, {
+    status: 503,
+    headers: { 'content-type': 'text/html; charset=utf-8', 'retry-after': '2' },
+  });
+}
 
 async function lookupRoute(shortId: string): Promise<RouteRow | null> {
   const now = Date.now();
@@ -215,16 +291,21 @@ async function lookupRoute(shortId: string): Promise<RouteRow | null> {
   // add noise. Pull everything the host edge needs so we can hint-forward
   // and skip the host-side Postgres roundtrip.
   const full = 'sbx_' + shortId;
-  const rows = await sql`
-    SELECT s.id AS sbx_id, h.public_ip AS public_ip, s.state AS state,
-           s.internal_ip AS internal_ip, s.org_id AS org_id,
-           s.exposed_ports AS exposed_ports, s.metadata AS metadata,
-           s.deleted_at AS deleted_at
-      FROM sandboxes s
-      LEFT JOIN hosts h ON h.id = s.host_id
-     WHERE lower(s.id) = lower(${full})
-     LIMIT 1
-  `;
+  let rows: any;
+  try {
+    rows = await sql`
+      SELECT s.id AS sbx_id, h.public_ip AS public_ip, s.state AS state,
+             s.internal_ip AS internal_ip, s.org_id AS org_id,
+             s.exposed_ports AS exposed_ports, s.metadata AS metadata,
+             s.deleted_at AS deleted_at
+        FROM sandboxes s
+        LEFT JOIN hosts h ON h.id = s.host_id
+       WHERE lower(s.id) = lower(${full})
+       LIMIT 1
+    `;
+  } catch (e) {
+    return serveStaleRoute(shortId, c, e);
+  }
   const r = rows[0] as any;
   const row: RouteRow | null = r ? {
     sbxId: r.sbx_id,
@@ -367,7 +448,13 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   const parsed = appHost ? null : matchSandboxHost(incomingHost);
   if (!appHost && !parsed) return { kind: 'response', response: notFound('host-format') };
 
-  const route = appHost ? await lookupAppRoute(appHost.slug) : await lookupRoute(parsed!.shortId);
+  let route: RouteRow | null;
+  try {
+    route = appHost ? await lookupAppRoute(appHost.slug) : await lookupRoute(parsed!.shortId);
+  } catch (e) {
+    if (!(e instanceof RouteUnavailableError)) throw e;
+    return { kind: 'response', response: routeUnavailable(e) };
+  }
   if (!route)          return { kind: 'response', response: notFound(appHost ? 'no-such-app' : 'no-such-sandbox') };
   if (!route.publicIp) return { kind: 'response', response: notFound('sandbox-not-placed-on-a-host-yet', 503) };
 
@@ -514,7 +601,13 @@ export async function proxySandboxRequest(req: Request, signal?: AbortSignal): P
   const parsed = appHost ? null : matchSandboxHost(incomingHost);
   if (!appHost && !parsed) return notFound('host-format');
 
-  const route = appHost ? await lookupAppRoute(appHost.slug) : await lookupRoute(parsed!.shortId);
+  let route: RouteRow | null;
+  try {
+    route = appHost ? await lookupAppRoute(appHost.slug) : await lookupRoute(parsed!.shortId);
+  } catch (e) {
+    if (!(e instanceof RouteUnavailableError)) throw e;
+    return routeUnavailable(e);
+  }
   if (!route)             return notFound(appHost ? 'no-such-app' : 'no-such-sandbox');
   if (!route.publicIp)    return notFound('sandbox-not-placed-on-a-host-yet', 503);
   // The route lookups above hit Postgres before we dial. A client that gave

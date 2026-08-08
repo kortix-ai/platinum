@@ -397,7 +397,7 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	if err != nil {
 		return dockerfile, err
 	}
-	return finishSpecBuild(templateID, name, dockerfile, work, entrypoint, sizeMb, maxSizeMb, rootfsPath)
+	return finishSpecBuild(templateID, name, dockerfile, work, entrypoint, kernelModuleProfile, sizeMb, maxSizeMb, rootfsPath)
 }
 
 // specToDockerfile renders a build spec into a Containerfile, writing any
@@ -512,7 +512,7 @@ func specToDockerfile(baseImage string, steps []map[string]any, entrypoint, ctxD
 
 // finishSpecBuild runs podman against the rendered context and hands the image
 // to template-from-docker.sh.
-func finishSpecBuild(templateID, name, dockerfile, work, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+func finishSpecBuild(templateID, name, dockerfile, work, entrypoint, kernelModuleProfile string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	localTag := "aec-build/" + name + ":" + ulidShort()
 	log.Printf("[host-agent] spec-build: podman build -t %s (workdir %s)", localTag, work)
 	// --network=host: a build only needs outbound internet (apt/pip/npm), never an
