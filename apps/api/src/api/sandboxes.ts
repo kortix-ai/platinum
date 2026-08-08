@@ -3952,7 +3952,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const newId = `sbx_${ulid()}`;
     // Reserve capacity atomically BEFORE inserting the row — fail-closed so a
     // clone (or a fork loop) can't overcommit the source host into OOM.
-    const ok = await reserveCapacity(sbx.hostId!, { cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb });
+    const ok = await reserveCapacity(sbx.hostId!, {
+      cpu: sbx.cpu,
+      ramMb: sbx.ramMb,
+      diskGb: sbx.diskGb,
+      newPlacement: true,
+    });
     if (!ok) return c.json({ error: 'host saturated — cannot place clone', code: 'capacity' }, 503);
     // Re-roll the vsock cid if a concurrent same-host placement grabbed it
     // between allocVsockCid's probe and this insert (else a 23505 → 500).
@@ -4060,7 +4065,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Reserve capacity fail-closed before placing the fork. Snapshot above is
     // already taken; a 503 here leaves the user a usable snapshot to clone later
     // rather than overcommitting the host into OOM.
-    const ok = await reserveCapacity(sbx.hostId!, { cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb });
+    const ok = await reserveCapacity(sbx.hostId!, {
+      cpu: sbx.cpu,
+      ramMb: sbx.ramMb,
+      diskGb: sbx.diskGb,
+      newPlacement: true,
+    });
     if (!ok) return c.json({ error: 'host saturated — cannot place fork', code: 'capacity', snapshot_id: snapId }, 503);
     // Re-roll the vsock cid on a concurrent same-host collision (else 23505 → 500).
     const newCid = await writeWithVsockCid(sbx.hostId!, (cid) => db.insert(sandboxes).values({
