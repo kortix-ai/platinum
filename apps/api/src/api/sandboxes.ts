@@ -46,6 +46,7 @@ import { sweepFailedSandboxes } from '../sweepFailed';
 import { BUILDER_ORG_ID } from '../seedBaker';
 import { withRetry } from '../db/retry';
 import { enqueueHostCommand } from '../hostCommandPolicy';
+import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
 import { wakeHost } from '../commandWake';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
@@ -452,6 +453,12 @@ async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Pr
   { ok: true; wire: NetworkPolicy; warning?: string } | { ok: false; response: Response }
 > {
   const auth = c.get('auth');
+  // Capped concurrency, wrapping the WHOLE entry. This transaction stays open
+  // across a host round trip AND asks the pool for a second connection from
+  // inside itself (the enqueue below), so enough concurrent applies deadlock the
+  // request pool outright. See policyApplyGate.ts.
+  try {
+    return await withPolicyApplySlot(async () => {
   // A lost race for the per-sandbox serializer is a 409, not a 500: the caller
   // did nothing wrong and the operation is safe to repeat.
   return db.transaction(async (tx): Promise<
@@ -537,6 +544,16 @@ async function applyNetworkPolicy(c: any, id: string, policy: NetworkPolicy): Pr
     }
     throw e;
   });
+    });
+  } catch (e: any) {
+    // Shed, with the same shape and status the per-sandbox lock already uses, so
+    // a caller needs no new branch: both mean "busy, retry", and the operation
+    // is safe to repeat.
+    if (e instanceof PolicyApplyBusyError) {
+      return { ok: false as const, response: c.json({ error: e.message, code: e.code }, 409) };
+    }
+    throw e;
+  }
 }
 
 // Shell-escape a string into single-quoted bash form. Used by /files/find,

@@ -87,6 +87,7 @@
 // are never returned to anyone anyway. Resolution is always
 // `eq(table.orgId, auth.orgId)`.
 
+import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
 import { Hono } from 'hono';
 import { ulid } from 'ulid';
 import { and, asc, desc, eq, isNull, inArray, lt, sql as sqlExpr } from 'drizzle-orm';
@@ -586,6 +587,17 @@ function capRefusal(e: PolicyCapError): SecretInputError {
  * one's command has reached a terminal state.
  */
 export async function pushEffectivePolicy(sandboxId: string, waitMs: number): Promise<boolean> {
+  // Capped concurrency around the WHOLE entry — this transaction stays open
+  // across a host round trip and asks the pool for a second connection from
+  // inside itself (the enqueue below). armWhenRunning fires this per sandbox
+  // with no cap of its own, so one org secret bound to eight booting boxes opens
+  // eight of these at once. See policyApplyGate.ts.
+  //
+  // Shed returns FALSE rather than throwing: every caller here is a background
+  // arm/refresh that already treats false as "not pushed", and they retry. A
+  // throw would surface as an unhandled rejection in a fire-and-forget path.
+  try {
+    return await withPolicyApplySlot(async () => {
   return db.transaction(async (tx): Promise<boolean> => {
     await lockSandboxPolicy(tx, sandboxId);
     const t = await policyTarget(tx, sandboxId);
@@ -618,6 +630,14 @@ export async function pushEffectivePolicy(sandboxId: string, waitMs: number): Pr
     const applied = !!cmd && cmd.status !== 'failed';
     return applied;
   });
+    });
+  } catch (e: any) {
+    if (e instanceof PolicyApplyBusyError) {
+      console.warn(`[secrets] policy push for ${sandboxId} shed (apply gate busy) — will retry`);
+      return false;
+    }
+    throw e;
+  }
 }
 
 /** Fetch just enough of a sandbox row to push its policy. Runs on the CALLER's
