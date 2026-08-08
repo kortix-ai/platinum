@@ -48,6 +48,7 @@
 // trigger (POST /internal/gc/cas-sweep?dryRun=1) and run dry-run-first before
 // the daily real loop is trusted.
 
+import { capabilityLost } from './capabilityLoss';
 import { hostname } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { sql } from './db/client';
@@ -508,7 +509,13 @@ export function startCasChunkGc(): void {
   if (started) return;
   started = true;
   if (!s3Cfg()) {
-    console.log('[cas-gc-s3] S3 not configured — periodic chunk GC disabled');
+    // Chunk GC is what keeps hosts from filling. Disabled, nothing reclaims, and
+    // the first symptom is ENOSPC in a build or a boot — hours or days later,
+    // looking like a host fault. See the 2026-07-21 disk-pressure incident.
+    capabilityLost('cas.gc.disabled',
+      'S3 is not configured, so periodic CAS chunk GC will not run. Nothing reclaims dead chunks: '
+      + 'host disks fill until builds and boots fail with ENOSPC, which presents as a host fault rather '
+      + 'than as missing configuration.');
     return;
   }
   console.log(`[cas-gc-s3] periodic S3 chunk GC armed (first run in ${FIRST_RUN_DELAY_MS / 60000}m, then daily)`);

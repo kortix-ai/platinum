@@ -1,5 +1,6 @@
 // Platinum control plane — Bun + Hono entry.
 
+import { capabilityLost } from './capabilityLoss';
 import { Hono } from 'hono';
 import { db, dbControl, sql, preflightDB, sqlControl } from './db/client';
 import { denyUnlessBootstrapped } from './hostBootstrapAuth';
@@ -495,7 +496,14 @@ app.get('/install.sh', async (c) => {
   // to "installs + registers, unschedulable until vsock is wired".
   const vsockEnabled = !!vsockToken && /^\d+\.\d+\.\d+\.\d+$/.test(cpIp);
   if (vsockToken && !vsockEnabled) {
-    console.warn('[install.sh] PT_VSOCK_PROXY_TOKEN set but CP public IP undetermined — skipping :18048 wiring; host will register but stay unschedulable until vsock is configured');
+    // A host that installs, registers, heartbeats and is then NEVER scheduled is
+    // indistinguishable from a healthy idle host on every dashboard we have. The
+    // only evidence was this line, in the installer's output, on the CP.
+    capabilityLost('host.vsock.unwired',
+      'PT_VSOCK_PROXY_TOKEN is set but the CP public IP could not be determined, so :18048 wiring was skipped. '
+      + 'Any host installed from this script will register and heartbeat but stay UNSCHEDULABLE — the scheduler '
+      + 'gates on the vsock control channel — so the fleet silently loses that capacity.',
+      { cpIp: cpIp || '(undetermined)' });
   }
   const vsockStage = vsockEnabled ? `# vsock-rpc :18048 — the CP↔host control channel the scheduler gates on. The CP
 # probes every host here; no :18048 → registers-but-unschedulable. Shared
@@ -2028,7 +2036,14 @@ if (import.meta.main) await reconcileAdminEmails();
 // config — must be correct or the process refuses to start.
 if (import.meta.main) {
   if (keyringAbsent()) {
-    console.log('[secrets] no org-secret keyring configured (PT_SECRETS_ACTIVE_KID unset) — /v1/secrets/* and sealed host leases are disabled.');
+    // A whole customer-facing feature off, announced only to stdout. A tenant
+    // calling /v1/secrets/* gets a refusal they cannot explain, and a sandbox
+    // that expects a sealed lease simply never receives its credential — which
+    // presents as the application misbehaving, not as our configuration.
+    capabilityLost('secrets.keyring.absent',
+      'PT_SECRETS_ACTIVE_KID is unset, so /v1/secrets/* and sealed host leases are DISABLED. '
+      + 'Tenants using org secrets will see refusals, and sandboxes expecting a sealed credential '
+      + 'will run without one.');
   } else {
     try {
       assertKeyringValid();
