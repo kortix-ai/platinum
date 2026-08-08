@@ -83,6 +83,26 @@ async function probeServerConnLimit(): Promise<{ maxConn: number; usable: number
  * Wrong in the safe direction: if this ever returns false for a pooled URL, we
  * simply get the old conservative clamp back.
  */
+/**
+ * The pool-size decision, as a pure function.
+ *
+ * It lived inline in a module-level block that runs at import, so the only way
+ * to "test" it was to assert on the SHAPE OF THE SOURCE — and a source
+ * assertion cannot tell you whether a branch is TAKEN. That is exactly how the
+ * starvation shipped: the code read correctly and ran wrongly.
+ */
+export function decidePoolSize(args: {
+  requested: number; controlRequested: number;
+  usable: number; others: number; pooled: boolean; headroom?: number;
+}): number {
+  const { requested, controlRequested, usable, others, pooled, headroom = 4 } = args;
+  // Behind a transaction pooler a client connection is not a server backend, so
+  // the backend budget does not bound the client pool.
+  if (pooled) return requested;
+  const free = usable - others - headroom;
+  return Math.min(requested, Math.max(2, free - controlRequested));
+}
+
 export function isTransactionPooler(u: string): boolean {
   try { return new URL(u).port === '6432'; } catch { return false; }
 }
@@ -160,6 +180,10 @@ if (_limit) {
   // So: behind a pooler, keep the requested client pool and let the pooler do
   // its job. The clamp stays exactly as it was for a direct connection.
   const pooled = isTransactionPooler(url);
+  poolMax = decidePoolSize({
+    requested: poolRequested, controlRequested: controlMaxRequested,
+    usable: _limit.usable, others: _limit.others, pooled, headroom: HEADROOM,
+  });
   if (pooled) {
     console.log(
       `[db] pool ${poolRequested}+${controlMaxRequested}ctl kept: connected via a TRANSACTION POOLER ` +
@@ -394,24 +418,58 @@ export async function preflightDB(): Promise<void> {
   }
 }
 
-// Pool saturation alarm — fires once per minute when the pool is queueing
-// or near saturation, so operators see it in journal before users hit 504s.
-// `sql.parameters` is active connections; `sql.queue` is the in-process wait
-// queue (postgres-js queues requests when max is reached).
+// POOL SATURATION, MEASURED BY WHAT ACTUALLY HURTS: how long it takes to get a
+// connection.
+//
+// The previous version read `client.parameters?.length` and `client.queue?.length`.
+// Neither exists in postgres.js 3.4.9 — `parameters` is the SERVER-parameter
+// object (application_name, server_version, TimeZone), and the wait queue is a
+// closure-local `const queries = Queue()` never attached to the handle. Verified
+// against a real pool: with 20 queries outstanding on max:4 it computed
+// `active=0 queued=0`. Both branches were unreachable, so it never printed a
+// line — while OPS.md told operators to grep for `[pool:` during an incident.
+// An instrument that always reads zero is worse than none: on 2026-08-08 the CP
+// ran all night on two connections with every request queueing, this timer fired
+// ~500 times, and it said nothing.
+//
+// Acquisition latency needs no library internals and cannot silently become
+// wrong: a trivial SELECT that normally returns in single-digit milliseconds
+// takes as long as the queue is deep. That IS the user-visible symptom — it is
+// the same wait sandboxProxy.lookupRoute was paying when it timed out.
 if (process.env.PT_DB_POOL_MONITOR !== '0') {
-  const report = (label: string, client: any, max: number) => {
-    const active = client.parameters?.length ?? 0;
-    const queued = client.queue?.length ?? 0;
-    if (queued > 5) {
-      console.warn(`[pool:${label}] WARN queued=${queued} active=${active}/${max} — pool saturated`);
-    } else if (active >= max * 0.9) {
-      console.warn(`[pool:${label}] high-water active=${active}/${max} queued=${queued}`);
+  const SLOW_MS = 1_000;   // a healthy pool answers SELECT 1 in single digits
+  const consecutive: Record<string, number> = { req: 0, ctl: 0 };
+
+  const probe = async (label: string, client: postgres.Sql, max: number) => {
+    const t0 = Date.now();
+    try {
+      await client`SELECT 1`;
+    } catch (e) {
+      console.warn(`[pool:${label}] probe failed: ${(e as Error)?.message ?? e}`);
+      return;
+    }
+    const waited = Date.now() - t0;
+    if (waited < SLOW_MS) { consecutive[label] = 0; return; }
+    consecutive[label]++;
+    const msg =
+      `[pool:${label}] SATURATED: acquiring a connection took ${waited}ms (pool max ${max}), ` +
+      `${consecutive[label]} consecutive probe(s). Requests are queueing — this is what a starved ` +
+      `pool looks like from the inside, and it surfaces to users as proxy CONNECT_TIMEOUTs, ` +
+      `statement timeouts and hosts reading as silent. (prod incident 2026-08-08)`;
+    console.error(msg);
+    // Two in a row before paging: one slow probe can be a checkpoint or a
+    // failover blip, and this must not become the noise it was written to end.
+    if (consecutive[label] === 2) {
+      void import('../capabilityLoss')
+        .then((m) => m.capabilityLost(`db.pool.${label}.saturated`, msg, { waitedMs: waited, max }))
+        .catch(() => { /* the console line above is the floor */ });
     }
   };
+
   setInterval(() => {
-    report('req', sql, poolMax);
-    // The control pool queueing is the alarm that matters most: it means the
-    // reserved lane itself is the bottleneck, so heartbeat processing is late.
-    report('ctl', sqlControl, controlMax);
+    void probe('req', sql, poolMax);
+    // The control lane matters most: when IT queues, heartbeat processing is
+    // late and the fleet starts reading as silent.
+    void probe('ctl', sqlControl, controlMax);
   }, 60_000).unref();
 }

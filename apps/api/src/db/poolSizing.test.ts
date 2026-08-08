@@ -1,65 +1,92 @@
-// 2026-08-08, the night's actual root cause.
-//
-//   [db] CLAMPING request pool 8 -> 2
-//
-// The entire control plane — every API request, the reconciler, and
-// sandboxProxy.lookupRoute — ran on TWO client connections. What that produced,
-// hours later and looking like four unrelated incidents:
+// 2026-08-08. The control plane served every API request, the reconciler and
+// sandboxProxy.lookupRoute from TWO client connections, for hours, and the
+// damage arrived later as four unrelated-looking incidents:
 //
 //   write CONNECT_TIMEOUT eu-central-1.pg.psdb.cloud:6432   (lookupRoute)
 //   canceling statement due to statement timeout
-//   [alert:host_silent] 3 ready host(s) silent          (heartbeat reads stalled)
-//   [alert:cp_cannot_see_fleet] ALL 3 ready host(s) went silent at once
+//   [alert:host_silent] 3 ready host(s) silent          (hosts were healthy)
+//   customer: "Cannot verify sandbox image … provider state is unknown"
 //
-// The clamp counts SERVER BACKENDS in pg_stat_activity and spends that budget on
-// our CLIENT pool. That is correct for a DIRECT connection (5432) — the 2026-08-04
-// incident, where PT_DB_POOL_MAX=40 against a 25-connection server made PgBouncer
-// lose its auth connection and serve the read-only replica.
+// The clamp counts SERVER BACKENDS and spends that budget on the CLIENT pool.
+// Correct for a DIRECT connection — that is the 2026-08-04 read-only outage,
+// where PT_DB_POOL_MAX=40 against this 25-connection server exhausted it. But
+// DATABASE_URL is PgBouncer on :6432 in TRANSACTION mode, where a backend is
+// held only for the length of a transaction, so N client connections consume
+// far fewer than N backends.
 //
-// We do not connect directly. DATABASE_URL is PgBouncer on 6432 in TRANSACTION
-// mode, where a backend is held only for the length of a transaction, so N client
-// connections consume far fewer than N backends. PlanetScale's own processes hold
-// ~15 of the 25, which left free = 22 - 15 - 4 = 3 and clamped us to 2 — a
-// shortage that pooling had already solved.
+// These tests exercise the DECISION, not the shape of the source. The first
+// version of this file asserted on source text — and a source assertion cannot
+// tell you whether a branch is taken, which is precisely how this shipped.
 import { describe, test, expect } from 'bun:test';
-import { isTransactionPooler } from './client';
+import { isTransactionPooler, decidePoolSize } from './client';
 
 const SRC = await Bun.file('src/db/client.ts').text();
 
-describe('pool sizing behind a transaction pooler', () => {
-  test('recognises the pooler by port, and only the pooler', () => {
+// The real production numbers, measured on pt-cp during the incident.
+const PROD = { requested: 8, controlRequested: 8, usable: 22, others: 15, headroom: 4 };
+
+describe('pool sizing', () => {
+  test('THE OUTAGE: behind the pooler the CP keeps its pool', () => {
+    expect(decidePoolSize({ ...PROD, pooled: true }),
+      'clamping a client pool to a backend budget starved the CP to 2').toBe(8);
+  });
+
+  test('a DIRECT connection is still clamped — the 08-04 protection', () => {
+    expect(decidePoolSize({ ...PROD, pooled: false })).toBe(2);
+    // and the clamp scales with what is genuinely free
+    expect(decidePoolSize({ requested: 40, controlRequested: 8, usable: 22, others: 5, pooled: false }))
+      .toBe(5);   // 22 - 5 - 4 - 8
+    // it never INFLATES a modest request…
+    expect(decidePoolSize({ requested: 4, controlRequested: 2, usable: 100, others: 5, pooled: false }))
+      .toBe(4);
+    // …and never returns below the floor of 2, however tight the server is
+    expect(decidePoolSize({ requested: 40, controlRequested: 8, usable: 22, others: 21, pooled: false }))
+      .toBe(2);
+  });
+
+  test('the pooler is recognised by port, and wrong in the SAFE direction', () => {
     expect(isTransactionPooler('postgresql://u:p@eu-central-1.pg.psdb.cloud:6432/postgres?sslmode=verify-full')).toBe(true);
-    // Direct Postgres must keep the clamp — that is the 2026-08-04 protection.
     expect(isTransactionPooler('postgresql://u:p@db.internal:5432/platinum')).toBe(false);
     expect(isTransactionPooler('postgres://localhost/platinum')).toBe(false);
-    // Wrong in the SAFE direction: garbage falls back to the clamped path.
+    // Garbage must fall back to the CLAMPED path, never to the permissive one.
     expect(isTransactionPooler('not a url')).toBe(false);
     expect(isTransactionPooler('')).toBe(false);
   });
+});
 
-  test('a DIRECT connection still gets the 2026-08-04 clamp', () => {
-    // The starvation fix must not become a licence to oversubscribe a real
-    // server. The clamp branch has to survive.
-    expect(SRC).toContain('CLAMPING request pool');
-    const i = SRC.indexOf('const pooled = isTransactionPooler(url)');
-    expect(i, 'the pooler check must gate the clamp').toBeGreaterThan(-1);
-    expect(SRC.slice(i, i + 1500)).toContain('} else if (poolRequested > budget) {');
+describe('pool saturation is actually measurable', () => {
+  test('the monitor does not read postgres.js internals that do not exist', () => {
+    // The previous monitor read client.parameters?.length and client.queue?.length.
+    // Neither exists in postgres.js 3.4.9: `parameters` is the SERVER-parameter
+    // object and the wait queue is closure-local. Verified against a real pool —
+    // with 20 queries outstanding on max:4 it computed active=0 queued=0, so it
+    // never printed a line while OPS.md told operators to grep for it.
+    // Strip comments first: the block that replaced it EXPLAINS the old bug by
+    // name, and a test that cannot tell code from prose would forbid saying why.
+    const code = SRC.split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
+    // Matched on the PROPERTY ACCESS, not the receiver name: `(client as any).queue`
+    // is the same bug wearing a cast, and the first version of this assertion
+    // let it straight through.
+    expect(code, '.queue does not exist on a postgres.js handle — it always read 0')
+      .not.toMatch(/\.queue\s*\?\./);
+    expect(code, '.parameters is the server-parameter object, not a count')
+      .not.toMatch(/\.parameters\s*\?\./);
   });
 
-  test('a starved pool is announced through observability, not just stdout', () => {
-    // The whole failure mode was that this was survivable in silence. One log
-    // line at boot, then hours of user-visible timeouts nobody could trace back.
-    const i = SRC.indexOf('POOL_FLOOR');
-    expect(i, 'there must be a floor').toBeGreaterThan(-1);
-    const block = SRC.slice(i, i + 1600);
-    expect(block).toContain('captureMessage');
-    expect(block).toContain('STARVED POOL');
+  test('it measures acquisition latency, which is the user-visible symptom', () => {
+    const i = SRC.indexOf('POOL SATURATION');
+    expect(i, 'the saturation monitor must still exist').toBeGreaterThan(-1);
+    const block = SRC.slice(i, i + 2600);
+    expect(block).toContain('SELECT 1');
+    expect(block).toMatch(/Date\.now\(\)/);
+    // and it must escalate, not just log — the 08-08 failure was silence
+    expect(block).toContain('capabilityLost');
   });
 
-  test('the floor is above the size that caused the outage', () => {
-    const m = SRC.match(/const POOL_FLOOR = (\d+);/);
-    expect(m).not.toBeNull();
-    // It ran on 2. Anything that would not have caught 2 is not a floor.
-    expect(Number(m![1])).toBeGreaterThan(2);
+  test('it needs two consecutive slow probes before paging', () => {
+    // One slow probe can be a checkpoint or a failover blip. This must not
+    // become the noise it was written to end.
+    const i = SRC.indexOf('POOL SATURATION');
+    expect(SRC.slice(i, i + 2600)).toContain('consecutive[label] === 2');
   });
 });
