@@ -21,10 +21,24 @@ import { capabilityLost } from './capabilityLoss';
 
 const CGROUP_ROOT = '/sys/fs/cgroup';
 
-/** Warn well before the wall: the climb takes minutes, so 70% is actionable. */
-const WARN_FRACTION = 0.70;
+/**
+ * Thresholds are calibrated against MEASURED steady state, not a guess.
+ *
+ * The first cut of this file used 0.70/0.85 on the belief that the CP's working
+ * set was ~283 MB. That number came from a freshly-booted process. Measured on
+ * prod after ~40 minutes of serving, with a healthy database, it settles at
+ * 4.2-4.3 GB and then goes FLAT (4338 → 4329 → 4316 → 4340 MB over a minute).
+ * So 0.70 of a 6 GB limit sat directly on normal operation and paged for it.
+ *
+ * An alert that fires on healthy steady state is worse than no alert: it trains
+ * people to ignore the one channel that carries real outages. Thresholds are
+ * now set as a multiple of observed steady state, so the gap between "normal"
+ * and "someone should look" is real. 15.8 GB — the eight OOM kills — is ~4x
+ * steady state and still trips both.
+ */
+const WARN_FRACTION = 0.85;
 /** By here it is going to be killed unless something changes. */
-const CRITICAL_FRACTION = 0.85;
+const CRITICAL_FRACTION = 0.93;
 
 export type MemoryLevel = 'ok' | 'warn' | 'critical';
 
@@ -143,10 +157,11 @@ export function startMemoryWatch(): void {
         capabilityLost(
           'cp.memory.pressure',
           `control plane memory at ${gb(m.usedBytes)} of its ${gb(m.limitBytes)} cgroup limit ` +
-            `(${Math.round((m.usedBytes / m.limitBytes) * 100)}%). This process is killed at the ` +
-            `limit and restarted. The known cause is work queueing behind a STALLED DATABASE — ` +
-            `check the DB pool ([pool:req]/[pool:ctl] SATURATED) before suspecting a leak; steady-` +
-            `state working set is ~283 MB.`,
+            `(${Math.round((m.usedBytes / m.limitBytes) * 100)}%). At the limit this process — and ` +
+            `only this process — is killed and restarted in ~2s; the node is not at risk. Measured ` +
+            `steady state is 4.2-4.3 GB and FLAT, so this is genuinely above normal. First check the ` +
+            `DB pool ([pool:req]/[pool:ctl] SATURATED): every OOM of 2026-08-07/08 was work queueing ` +
+            `behind a stalled database, and the growth there ran to ~15.8 GB.`,
           { usedBytes: m.usedBytes, limitBytes: m.limitBytes, level },
         );
       }

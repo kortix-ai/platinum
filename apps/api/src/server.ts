@@ -159,6 +159,10 @@ app.use('*', async (c: any, next: any) => {
 // handler + the gracefulShutdown() function live at the bottom of this file
 // next to server creation.
 let shuttingDown = false;
+// While draining we keep SERVING (see the gate below); this is the point past
+// which we can no longer promise to finish work, so requests are refused.
+// Infinity until SIGTERM, so the comparison is a no-op in normal operation.
+let drainDeadline = Infinity;
 let inFlight = 0;
 // Open WebSockets (terminals, preview tunnels, file-watch). Tracked so graceful
 // shutdown can close them cleanly (1012 Service Restart) → clients reconnect,
@@ -189,8 +193,33 @@ app.use('*', async (c: any, next: any) => {
   // draining).
   const drainExempt = path === '/health' || /^\/internal\/hosts\/[^/]+\/heartbeat$/.test(path);
   if (shuttingDown && !drainExempt) {
-    c.header('Retry-After', '5');
-    return c.json({ error: 'shutting down', code: 'shutting_down' }, 503);
+    // A draining CP that can still serve MUST still serve.
+    //
+    // The 503 here was unconditional, and it is why sandboxes fail to start
+    // during a deploy. Caddy proxies to 127.0.0.1:3000 over KEEP-ALIVE, so its
+    // connections are pinned to whichever colour accepted them — SO_REUSEPORT
+    // balances new connections, never established ones. For the whole drain,
+    // every request on a pinned connection reached the dying colour and got
+    // 503 shutting_down, and Caddy does not retry a 503, so it went to the
+    // user. The 2026-07-27 fix exempted heartbeats for exactly this reason but
+    // left POST /v1/sandboxes and /start on the failing path.
+    //
+    // This process is alive and fully functional right up to exit — the only
+    // thing it must not do is accept work it cannot finish before the deadline.
+    // So: serve normally, and set `Connection: close` so the client uses this
+    // connection once more and then reconnects, landing on the new colour via
+    // SO_REUSEPORT. That drains the keep-alive pool by attrition instead of by
+    // failing a request on every socket.
+    //
+    // Only past the drain deadline do we refuse, because then we genuinely
+    // cannot promise to finish. server.stop() has already closed the listener
+    // by this point, so nothing NEW can arrive here anyway.
+    if (Date.now() >= drainDeadline) {
+      c.header('Retry-After', '5');
+      c.header('Connection', 'close');
+      return c.json({ error: 'shutting down', code: 'shutting_down' }, 503);
+    }
+    c.header('Connection', 'close');
   }
   inFlight++;
   try { await next(); } finally { inFlight--; }
@@ -2565,7 +2594,18 @@ if (healthPort > 0) {
 const DRAIN_TIMEOUT_MS = parseInt(process.env.PT_DRAIN_TIMEOUT_MS ?? '30000');
 async function gracefulShutdown(signal: string) {
   if (shuttingDown) return;
+  // STOP LISTENING FIRST, before anything else can observe `shuttingDown`.
+  //
+  // Ordering is load-bearing: while the listener is still bound, the kernel
+  // keeps handing this dying colour a share of every NEW connection via
+  // SO_REUSEPORT. Flipping the drain flag before closing it meant we accepted
+  // fresh connections purely to fail them. Closing first makes the new colour
+  // the only acceptor, so the only traffic left here is what is already on an
+  // established keep-alive socket — which the gate above now serves rather
+  // than rejecting.
+  try { (server as any).stop?.(); } catch {}
   shuttingDown = true;
+  drainDeadline = Date.now() + DRAIN_TIMEOUT_MS;
   // Release held-open command polls immediately, or the swap sits behind up to
   // MAX_POLL_WAIT_MS of long-polling requests per host. Agents fall back to their own
   // poll interval for the few seconds the drain takes.
@@ -2576,8 +2616,8 @@ async function gracefulShutdown(signal: string) {
   // instance, so a terminal/preview session blips for <1s instead of being
   // abruptly reset and waiting on a cold start.
   for (const ws of liveWS) { try { ws.close(1012, 'server restarting'); } catch {} }
-  try { (server as any).stop?.(); } catch {}
-  const deadline = Date.now() + DRAIN_TIMEOUT_MS;
+  // (the listener was already closed at the top of this function — ordering note there)
+  const deadline = drainDeadline;
   while (Date.now() < deadline && inFlight > 0) {
     await Bun.sleep(100);
   }
