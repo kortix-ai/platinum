@@ -190,31 +190,99 @@ export function startReconciler(): void {
 }
 
 /**
+ * "This host owes us a heartbeat and has not sent one."
+ *
+ * Defined once because the blackout guard below MUST count exactly the
+ * population the demotion acts on. Two hand-written copies of this predicate
+ * would drift, and the guard would then be protecting a different set of hosts
+ * than the one being evacuated — which is the failure it exists to prevent.
+ */
+const SILENT_HOST = sql`
+  h.state != 'lost'
+  -- A host mid-install has, by definition, not heartbeated yet: install.sh
+  -- announces phase='installing' BEFORE apt + the cloud-hypervisor build +
+  -- GRUB + a reboot, which is 5-8 minutes of work and then a bare-metal
+  -- POST. Demoting it at the 5-minute mark destroys the ONLY two states
+  -- /internal/hosts/register will accept for a retry (hosts.ts:532,
+  -- midInstall), so the agent comes up, gets a 409 telling the operator
+  -- to delete the host by hand, and the box can never join. That made the
+  -- one-command bootstrap unusable for every host it has ever been run on.
+  -- Install states get a long deadline instead of an exemption, so an
+  -- ABANDONED install is still reaped rather than lingering forever.
+  AND (h.state NOT IN ('installing', 'verifying')
+       OR COALESCE(h.last_heartbeat, h.created_at) < NOW() - INTERVAL '2 hours')
+  AND (h.last_heartbeat IS NULL OR h.last_heartbeat < NOW() - INTERVAL '5 minutes')
+`;
+
+/** A host that is in service and therefore expected to be heartbeating now. */
+const EXPECTS_HEARTBEAT = sql`h.state NOT IN ('lost', 'installing', 'verifying')`;
+
+/**
+ * Is the fleet-wide silence more likely to be OUR blindness than THEIR death?
+ *
+ * On 2026-08-08 the database ran out of connections. Heartbeat writes could
+ * not land, so every host in the fleet crossed the 5-minute line inside the
+ * same second, all three were marked 'lost', and the reconciler began
+ * restoring every running sandbox from backup onto a fleet that was entirely
+ * healthy. Those restores then queued on the same exhausted pool that was
+ * blocking the heartbeats — the recovery action fed the fault that triggered
+ * it. A customer's /start failed in the middle of it.
+ *
+ * Independent machines do not fail in the same second. Simultaneous total
+ * silence is a statement about the observer, not the observed, so the correct
+ * response is to do nothing and look again next cycle. A real total outage
+ * (rack, switch, DC) loses nothing by waiting: the hosts stay down, the
+ * silence persists, and a human is already being paged by host_silent.
+ *
+ * Requires at least two in-service hosts. With one host, "all hosts are
+ * silent" and "the host died" are the same observation, and refusing to act
+ * would break single-host failover — which is when failover matters most.
+ */
+export function isFleetWideBlackout(args: { silent: number; expected: number }): boolean {
+  return args.expected >= 2 && args.silent >= args.expected;
+}
+
+/**
  * Step 0 of the cycle: demote hosts that have gone silent to 'lost'.
  *
  * Exported so the demotion window can be exercised against a real database
- * rather than paraphrased — the install-state carve-out below is the kind of
+ * rather than paraphrased — the install-state carve-out above is the kind of
  * predicate that a unit test cannot see is wrong.
  */
 export async function demoteSilentHosts(): Promise<{ id: string; prev_state: string }[]> {
+  // Survey before acting. The guard needs the whole in-region picture, and a
+  // count taken in a second statement could disagree with the UPDATE.
+  const survey = await db.execute(sql`
+    SELECT (${SILENT_HOST}) AS silent, (${EXPECTS_HEARTBEAT}) AS expected
+      FROM hosts h
+     WHERE h.state != 'lost'
+       AND ${regionScope(sql`h.region`)}
+  `);
+  const expected = (survey as any[]).filter((r) => r.expected).length;
+  const silent = (survey as any[]).filter((r) => r.silent && r.expected).length;
+
+  if (isFleetWideBlackout({ silent, expected })) {
+    // Deliberately not a throw: the rest of the cycle is still useful and the
+    // next cycle re-evaluates in CYCLE_MS. This pages because a control plane
+    // that cannot see its fleet is an incident even when it correctly does
+    // nothing about it.
+    const { capabilityLost } = await import('./capabilityLoss');
+    capabilityLost(
+      'reconciler.fleet.blackout',
+      `all ${expected} in-service host(s) went silent simultaneously — refusing to mark them lost or fail over ` +
+        `their sandboxes. Independent hosts do not fail in the same second; this is far more likely to be the ` +
+        `control plane's view of the fleet (database, network) than the fleet itself. Check the CP's DB pool and ` +
+        `connectivity before assuming host loss.`,
+      { silent, expected },
+    );
+    return [];
+  }
+
   const justLost = await db.execute(sql`
     UPDATE hosts h SET state = 'lost'
       FROM hosts prev
      WHERE prev.id = h.id
-       AND h.state != 'lost'
-       -- A host mid-install has, by definition, not heartbeated yet: install.sh
-       -- announces phase='installing' BEFORE apt + the cloud-hypervisor build +
-       -- GRUB + a reboot, which is 5-8 minutes of work and then a bare-metal
-       -- POST. Demoting it at the 5-minute mark destroys the ONLY two states
-       -- /internal/hosts/register will accept for a retry (hosts.ts:532,
-       -- midInstall), so the agent comes up, gets a 409 telling the operator
-       -- to delete the host by hand, and the box can never join. That made the
-       -- one-command bootstrap unusable for every host it has ever been run on.
-       -- Install states get a long deadline instead of an exemption, so an
-       -- ABANDONED install is still reaped rather than lingering forever.
-       AND (h.state NOT IN ('installing', 'verifying')
-            OR COALESCE(h.last_heartbeat, h.created_at) < NOW() - INTERVAL '2 hours')
-       AND (h.last_heartbeat IS NULL OR h.last_heartbeat < NOW() - INTERVAL '5 minutes')
+       AND ${SILENT_HOST}
        AND ${regionScope(sql`h.region`)}
      RETURNING h.id, h.last_heartbeat, prev.state AS prev_state
   `);

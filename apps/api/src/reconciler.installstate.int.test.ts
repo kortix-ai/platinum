@@ -43,7 +43,15 @@ beforeAll(async () => { if (DB_READY) pg = intPg(); });
 afterAll(async () => {
   if (pg) { await pg`DELETE FROM hosts WHERE id LIKE ${PREFIX + '%'}`; await pg.end(); }
 });
-beforeEach(async () => { if (pg) await pg`DELETE FROM hosts WHERE id LIKE ${PREFIX + '%'}`; });
+beforeEach(async () => {
+  if (!pg) return;
+  await pg`DELETE FROM hosts WHERE id LIKE ${PREFIX + '%'}`;
+  // demoteSilentHosts() is now fleet-wide aware: it refuses to demote when
+  // EVERY in-service host is silent at once (reconciler.fleetblackout.*). That
+  // makes these per-host assertions sensitive to rows this suite did not
+  // create, so park them outside the ratio — 'lost' counts for neither side.
+  await pg`UPDATE hosts SET state = 'lost' WHERE id NOT LIKE ${PREFIX + '%'} AND state != 'lost'`;
+});
 
 dbTest('a host installing for 30 minutes is left alone', async () => {
   const id = `${PREFIX}slow`;
