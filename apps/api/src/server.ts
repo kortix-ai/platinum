@@ -68,7 +68,7 @@ import { loadConfig, startConfigRefresh, cfgBool, K } from './config';
 import { guardBillingEnforcement, assertLedgerDedupIndex } from './billingGuard';
 import { ensureErrorCode } from './apiError';
 import { startHostReachabilityProbe } from './hostHealth';
-import { startMemoryWatch } from './memoryWatch';
+import { startMemoryWatch, registerInFlightProbe } from './memoryWatch';
 import { listRuntimes } from './runtimes';
 import { listRegions } from './regions';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
@@ -164,6 +164,35 @@ let shuttingDown = false;
 // Infinity until SIGTERM, so the comparison is a no-op in normal operation.
 let drainDeadline = Infinity;
 let inFlight = 0;
+/** High-water mark, so the ceiling below can be tightened from evidence. */
+let inFlightPeak = 0;
+
+/**
+ * Admission control: refuse work we are already too far behind to do.
+ *
+ * This is the CURE for the eight OOM kills of 2026-08-07/08, of which the
+ * cgroup ceiling is only the containment. When the database stalls, every
+ * request, timer and reconciler tick parks waiting for a connection and NOTHING
+ * bounded that queue — the process grew to ~15.8 GB of a 16 GB node and the
+ * kernel's global OOM killer took the whole box, sshd included.
+ *
+ * A request waiting on a connection is not free: it holds its parsed body,
+ * headers and closure graph. Measured on prod the CP costs ~0.7 MB per request,
+ * so an unbounded queue converts a slow database directly into node death.
+ *
+ * Set high on purpose. Normal operation is single-digit in-flight (the drain on
+ * 2026-08-08 logged inFlight=1), and a legitimate burst is tens. 1000 is far
+ * above anything healthy and still bounds the queue to well under a gigabyte,
+ * so this can only fire in genuine pathology — never on a busy afternoon. The
+ * peak is logged so it can be tightened against real numbers rather than my
+ * estimate; guessing a threshold from a fresh-boot measurement is exactly how
+ * the memory watch got miscalibrated.
+ *
+ * Sheds rather than queues, the same choice policyApplyGate.ts makes: 503 with
+ * Retry-After is a client's cue to back off, whereas a queued request that
+ * eventually times out costs the memory anyway and returns nothing.
+ */
+const MAX_INFLIGHT = 1000;
 // Open WebSockets (terminals, preview tunnels, file-watch). Tracked so graceful
 // shutdown can close them cleanly (1012 Service Restart) → clients reconnect,
 // instead of seeing an abrupt RST when the process exits.
@@ -221,7 +250,19 @@ app.use('*', async (c: any, next: any) => {
     }
     c.header('Connection', 'close');
   }
+  // Admission control — see MAX_INFLIGHT. Deliberately AFTER the drain gate (a
+  // draining CP is finishing work, not taking more) and BEFORE the counter is
+  // incremented, so a shed request never occupies a slot it was refused.
+  //
+  // Heartbeats keep their exemption here too: shedding them would make the
+  // fleet read as dead and turn a slow database into `no capacity` on top of
+  // it — the 2026-07-27 failure, arriving by a different road.
+  if (inFlight >= MAX_INFLIGHT && !drainExempt) {
+    c.header('Retry-After', '2');
+    return c.json({ error: 'server overloaded, retry shortly', code: 'overloaded' }, 503);
+  }
   inFlight++;
+  if (inFlight > inFlightPeak) inFlightPeak = inFlight;
   try { await next(); } finally { inFlight--; }
 });
 
@@ -2122,6 +2163,9 @@ regionLeader.runAsLeader(() => {
 // own cgroup and its own way to die, and the eight OOM kills of 2026-08-07/08
 // hit whichever process happened to be serving. A leader-only watch would have
 // been blind on exactly the process that was killed.
+// Report queue depth on the same line as the memory sample — the growth and
+// its cause belong in one place (see MAX_INFLIGHT).
+registerInFlightProbe(() => ({ now: inFlight, peak: inFlightPeak }));
 startMemoryWatch();
 // NOT a leader singleton, deliberately. The spend-limit gate is read from an
 // in-process cache, so every process that serves requests has to maintain its
