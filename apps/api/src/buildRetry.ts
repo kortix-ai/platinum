@@ -171,9 +171,30 @@ export function isGuestIpConflict(errorMessage?: string | null): boolean {
 
 export const TENANT_RUN_STEP_FAILURE = /while running runtime: exit status/;
 
+/**
+ * The tenant's INPUTS were unusable: an image we are not allowed to pull, a tag
+ * that does not exist, a git repo we cannot read.
+ *
+ * 2026-08-08: two builds referencing docker.io/kortix/kortix-sandbox:selfhost-local
+ * failed with "requested access to the resource is denied" — a private or absent
+ * tag — and paged us. Nothing on our side was wrong: the registries fix from
+ * #499 worked, the short name resolved, and Docker Hub answered. We simply are
+ * not entitled to that image, and no amount of operator attention changes that.
+ *
+ * Deliberately NOT the whole bad_image_ref pattern. "did not resolve to an alias"
+ * lives in base_image_unusable and means OUR host is missing
+ * unqualified-search-registries — that is the #499 outage and it must keep
+ * paging loudly. The distinction is who can fix it: the tenant owns their image
+ * reference and their credentials; we own the host's registry configuration.
+ */
+const TENANT_INPUT_UNUSABLE =
+  /requested access to the resource is denied|unauthorized: authentication required|manifest unknown|name unknown|invalid reference format|repository name must be lowercase|repository .{0,200}?not found|could not read username|invalid username or password|permission denied \(publickey\)/i;
+
 export function isTenantBuildFault(errorMessage?: string | null, buildLogs?: string | null): boolean {
   const logs = stripEchoedDockerfile(buildLogs ?? '');
-  return TENANT_RUN_STEP_FAILURE.test(logs) || TENANT_RUN_STEP_FAILURE.test(errorMessage ?? '');
+  const both = `${errorMessage ?? ''}\n${logs}`;
+  // Their RUN step exited non-zero, or their image/repo reference was unusable.
+  return TENANT_RUN_STEP_FAILURE.test(both) || TENANT_INPUT_UNUSABLE.test(both);
 }
 
 export function isTerminalBuildFailure(errorMessage?: string | null, buildLogs?: string | null): boolean {

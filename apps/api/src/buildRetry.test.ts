@@ -495,3 +495,75 @@ describe('isTenantBuildFault separates their broken Dockerfile from our broken h
     expect(TENANT_RUN_STEP_FAILURE.source).toContain('while running runtime: exit status');
   });
 });
+
+// ── whose INPUTS were unusable? ──────────────────────────────────────────────
+// 2026-08-08, verbatim from prod. Two builds referencing a private/absent tag
+// paged us:
+//
+//   using unqualified-search registries (…/00-platinum-unqualified.conf)
+//   Trying to pull docker.io/kortix/kortix-sandbox:selfhost-local...
+//   Error: creating build container: initializing source
+//   docker://kortix/kortix-sandbox:selfhost-local: reading manifest
+//   selfhost-local in docker.io/kortix/kortix-sandbox: requested access to the
+//   resource is denied
+//   [build failed] podman build: exit status 125
+//
+// Nothing on our side was wrong — the #499 registries fix worked, the short name
+// resolved, Docker Hub answered. We are simply not entitled to that image, and
+// no operator attention changes that.
+describe("a tenant's unusable image or repo is their problem, not a page", () => {
+  const DENIED = [
+    'using unqualified-search registries (/etc/containers/registries.conf.d/00-platinum-unqualified.conf)',
+    'Trying to pull docker.io/kortix/kortix-sandbox:selfhost-local...',
+    'Error: creating build container: initializing source docker://kortix/kortix-sandbox:selfhost-local: reading manifest selfhost-local in docker.io/kortix/kortix-sandbox: requested access to the resource is denied',
+    '[build failed] podman build: exit status 125',
+  ].join('\n');
+
+  test('the real log is the tenant\'s fault', () => {
+    expect(isTenantBuildFault('podman build: exit status 125', DENIED)).toBe(true);
+  });
+
+  test('and it is terminal — retrying a denied pull just wastes their time', () => {
+    expect(isTerminalBuildFailure('podman build: exit status 125', DENIED)).toBe(true);
+  });
+
+  test('a missing tag, a private repo and bad git creds are all theirs', () => {
+    for (const log of [
+      'Error: reading manifest v99 in docker.io/acme/app: manifest unknown',
+      'Error: initializing source: unauthorized: authentication required',
+      'Error: invalid reference format',
+      "fatal: repository 'https://github.com/acme/private.git/' not found",
+    ]) {
+      expect(isTenantBuildFault(null, log), log.slice(0, 40)).toBe(true);
+    }
+  });
+
+  test('but OUR missing registry config is still OURS and must page', () => {
+    // #499: the host lacked unqualified-search-registries. Same exit 125, same
+    // "creating build container" prefix — and entirely our fault. Misfiling this
+    // as the tenant's would have silenced that outage completely.
+    const ours = [
+      'STEP 1/7: FROM nginx:1.27-alpine',
+      'Error: creating build container: short-name "nginx:1.27-alpine" did not resolve to an alias and no unqualified-search registries are defined in "/etc/containers/registries.conf"',
+      '[build failed] podman build: exit status 125',
+    ].join('\n');
+    expect(isTenantBuildFault('podman build: exit status 125', ours)).toBe(false);
+  });
+
+  test('ENOSPC and a lost host stay ours', () => {
+    expect(isTenantBuildFault(null, 'write /var/lib/containers: no space left on device')).toBe(false);
+    expect(isTenantBuildFault('host went away mid-build', null)).toBe(false);
+  });
+
+  test('the alert query excludes the same class, and keeps ours', () => {
+    const alert = require('fs').readFileSync('scripts/alert-cron.ts', 'utf8');
+    const i = alert.indexOf("['failedBuilds'");
+    // Strip comments: the block EXPLAINS why 'did not resolve to an alias' is
+    // excluded, and a test that cannot tell code from prose would forbid saying so.
+    const q = alert.slice(i, i + 2600).split('\n').filter((l: string) => !l.trim().startsWith('--')).join('\n');
+    expect(q).toContain('requested access to the resource is denied');
+    // The one that must still page.
+    expect(q, 'a host missing unqualified-search-registries is OURS — it must not be filtered')
+      .not.toContain('did not resolve to an alias');
+  });
+});

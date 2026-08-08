@@ -414,7 +414,17 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
           -- podman exiting 125 means it could not CREATE the build container at
           -- all — our host config, not their Dockerfile — which is exactly how
           -- the missing unqualified-search-registries surfaced the same day.
-          AND COALESCE(build_logs, '') !~ 'while running runtime: exit status'`],
+          AND COALESCE(build_logs, '') !~ 'while running runtime: exit status'
+          -- …and the tenant's INPUTS being unusable is theirs too: an image we
+          -- are not allowed to pull, a tag that does not exist, a git repo we
+          -- cannot read. 2026-08-08 paged on
+          -- docker.io/kortix/kortix-sandbox:selfhost-local — "requested access
+          -- to the resource is denied" — where nothing on our side was wrong.
+          --
+          -- "did not resolve to an alias" is deliberately NOT here: that means
+          -- OUR host is missing unqualified-search-registries (#499) and must
+          -- keep paging. The line is who can fix it.
+          AND COALESCE(build_logs, '') !~ 'requested access to the resource is denied|unauthorized: authentication required|manifest unknown|name unknown|invalid reference format|repository not found'`],
     ['userFacingDenials', sql`SELECT count(*)::int AS n FROM audit_events
         WHERE created_at > now() - make_interval(mins => ${cfg.denialWindowMin})
           AND status IN ('error', 'denied')
