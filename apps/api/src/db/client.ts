@@ -72,6 +72,26 @@ async function probeServerConnLimit(): Promise<{ maxConn: number; usable: number
 }
 
 /**
+ * Are we talking to a transaction pooler rather than Postgres directly?
+ *
+ * Port is the signal, because it is the one thing that is true of every
+ * deployment we run: PgBouncer/PlanetScale sit on 6432, direct Postgres on
+ * 5432. Deliberately NOT a feature probe — this decision is made at boot before
+ * the pool exists, and a probe that fails must not silently downgrade us into
+ * the starved path.
+ *
+ * Wrong in the safe direction: if this ever returns false for a pooled URL, we
+ * simply get the old conservative clamp back.
+ */
+export function isTransactionPooler(u: string): boolean {
+  try { return new URL(u).port === '6432'; } catch { return false; }
+}
+
+function poolerHost(u: string): string {
+  try { const x = new URL(u); return `${x.hostname}:${x.port}`; } catch { return 'unknown'; }
+}
+
+/**
  * CLAMP the pool to what the server can actually take.
  *
  * A warning was not enough. On 2026-08-04 PT_DB_POOL_MAX=40 against a PS-10
@@ -110,7 +130,44 @@ if (_limit) {
   const HEADROOM = 4;
   const free = _limit.usable - _limit.others - HEADROOM;
   const budget = Math.max(2, free - controlMaxRequested);
-  if (poolRequested > budget) {
+
+  // THROUGH A TRANSACTION POOLER, A CLIENT CONNECTION IS NOT A SERVER BACKEND.
+  //
+  // The clamp above counts server backends in pg_stat_activity and spends that
+  // budget on our CLIENT pool. That is the right model for a DIRECT connection
+  // (5432), where the two are the same thing — which is what the 2026-08-04
+  // incident was: PT_DB_POOL_MAX=40 against a 25-connection server.
+  //
+  // We do not connect directly. DATABASE_URL points at PgBouncer on 6432 in
+  // TRANSACTION mode, which multiplexes: a backend is held only for the length
+  // of a transaction, so N client connections consume far fewer than N backends.
+  // Applying the backend budget to the client pool therefore starves us for a
+  // shortage that pooling has already solved.
+  //
+  // It did, catastrophically. PlanetScale's own processes hold ~15 of the 25
+  // (their unnamed pool, Patroni, two replication streams, the exporter,
+  // PgBouncer itself), so free was 22-15-4 = 3 and the main pool clamped to
+  //
+  //     [db] CLAMPING request pool 8 -> 2
+  //
+  // The entire control plane — every API request, the reconciler, and
+  // sandboxProxy.lookupRoute — ran on TWO client slots. 2026-08-08 produced
+  // "write CONNECT_TIMEOUT eu-central-1.pg.psdb.cloud:6432" from lookupRoute,
+  // statement timeouts, and heartbeat reads stalling long enough that all three
+  // hosts read as silent at once. Worse, an operator's own psql session counts
+  // toward `others`, so investigating the outage tightened the clamp further.
+  //
+  // So: behind a pooler, keep the requested client pool and let the pooler do
+  // its job. The clamp stays exactly as it was for a direct connection.
+  const pooled = isTransactionPooler(url);
+  if (pooled) {
+    console.log(
+      `[db] pool ${poolRequested}+${controlMaxRequested}ctl kept: connected via a TRANSACTION POOLER ` +
+      `(${poolerHost(url)}), where client connections are multiplexed onto server backends. ` +
+      `The backend-based budget (${budget}) does not bound the client pool; clamping to it starved ` +
+      `the CP to 2 slots on 2026-08-08. server max_connections=${_limit.maxConn}, ` +
+      `${_limit.others} backends held by others.`);
+  } else if (poolRequested > budget) {
     console.error(
       `[db] CLAMPING request pool ${poolRequested} -> ${budget}. The server allows ` +
       `${_limit.maxConn} connections (${_limit.usable} non-superuser), ${_limit.others} are already ` +
@@ -146,6 +203,36 @@ const baseOpts = {
 // recur: db-client-guards.test.ts (CI) rejects any non-tracked key in EVERY
 // connection{} block, and preflightDB() (below) crashes the CP loud at boot if
 // a connection can't be made.
+// A STARVED POOL MUST NEVER BE SURVIVABLE IN SILENCE.
+//
+// The clamp above is a safety backstop, and on 2026-08-08 it did its job so
+// quietly that nobody noticed the control plane had been running all night on
+// TWO client connections. What that looks like from outside is not "the pool is
+// small" — it is `write CONNECT_TIMEOUT …:6432` from sandboxProxy.lookupRoute,
+// statement timeouts, and every host heartbeat aging at once until the fleet
+// reads as down. Hours of user-visible failure whose true cause was one log line
+// at boot.
+//
+// So the floor is announced through the same channel every other production
+// error uses, not just stdout. A CP that cannot get a workable pool is a CP that
+// will time out real requests, and that must page BEFORE the symptoms do.
+const POOL_FLOOR = 4;
+if (poolMax < POOL_FLOOR) {
+  const msg =
+    `[db] STARVED POOL: the main pool is ${poolMax} (floor ${POOL_FLOOR}). The control plane serves ` +
+    `every API request, the reconciler and sandboxProxy.lookupRoute from this pool — at this size it ` +
+    `WILL time out user requests and stall host heartbeats until the fleet reads as silent. ` +
+    `Either the server is out of connections or the clamp is mis-measuring: if DATABASE_URL points at ` +
+    `a transaction pooler (:6432) the backend count does not bound the client pool. ` +
+    `(prod incident 2026-08-08)`;
+  console.error(msg);
+  // Fire-and-forget: observability is initialised by the server, and a boot-time
+  // import cycle here would be worse than a late alert.
+  void import('../observability')
+    .then((o) => o.observabilityEnabled?.() && o.captureMessage?.(msg, 'error', { poolMax, floor: POOL_FLOOR }))
+    .catch(() => { /* the console line above is the floor */ });
+}
+
 export const sql = postgres(url, {
   ...baseOpts,
   max: poolMax,
