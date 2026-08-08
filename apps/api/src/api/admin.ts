@@ -22,6 +22,41 @@ import { appBaseUrl } from '../email/client';
 import { applyCreditAdjustment, getAccount, getLedger, grantLegacyTrialCredits } from '../credits';
 import { billingEnforcedFor } from '../billingGate';
 import { invalidateOrgSuspension } from '../orgSuspension';
+import { cachedAnalytics } from '../analyticsCache';
+
+// How long an admin analytics aggregate stays servable. These endpoints read
+// billing_events (999 MB on prod, 72% of the database) and audit_events, and
+// their callers are polling dashboards — a finance figure that is up to a minute
+// old is correct for every decision anyone makes from this panel, and the
+// alternative is recomputing a multi-hundred-thousand-row aggregate per poll.
+const ANALYTICS_TTL_MS = 60_000;
+
+// Upper bound on rows a pagination total is allowed to touch.
+//
+// Every .json list endpoint here paired its page query with an exact
+// `count(*) … WHERE <same filters>`. On audit_events (222k rows, 226 MB) that
+// count was the expensive half of the request — and the dashboard polled it
+// every 5 seconds with the tab open, which is how a 226 MB table accumulated
+// 60,290,806 block reads. Nobody paginates past a few hundred rows; the exact
+// total beyond that is decoration, not information. So the count scans at most
+// CAP+1 rows and reports whether it saturated, and the UI renders "10,000+".
+const COUNT_CAP = 10_000;
+
+/**
+ * Pagination total, bounded.
+ *
+ * Takes the ROW-PRODUCING query (`SELECT 1 FROM … WHERE …`) rather than a table
+ * name so the caller cannot accidentally count a different predicate than it
+ * displayed — the two would drift the first time someone edited one filter.
+ *
+ * Returns `exact:false` when the cap was hit, which callers must fold into
+ * `has_more`: a saturated count means there IS more, regardless of offset.
+ */
+async function boundedCount(rowsQuery: any): Promise<{ total: number; exact: boolean }> {
+  const r = await db.execute(sql`SELECT count(*)::int AS count FROM (${rowsQuery} LIMIT ${COUNT_CAP + 1}) t`);
+  const n = Number((r as any[])[0]?.count ?? 0);
+  return n > COUNT_CAP ? { total: COUNT_CAP, exact: false } : { total: n, exact: true };
+}
 
 // db.execute(sql`SELECT *`) returns rows with raw snake_case column names. The
 // React panel expects camelCase (matches drizzle's .select() shape). camelize
@@ -110,9 +145,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                                              default_cpu, default_ram_mb, default_disk_gb, state, content_hash,
                                              image, entrypoint, ready_cmd, build_spec, created_at
                                         FROM templates WHERE ${filters} ORDER BY created_at DESC LIMIT ${limit} OFFSET ${offset}`);
-    const cnt  = await db.execute(sql`SELECT count(*)::int AS count FROM templates WHERE ${filters}`);
-    const total = Number((cnt as any[])[0]?.count ?? 0);
-    return c.json({ rows: camelizeAll(rows as any[]), total, offset, limit, has_more: offset + (rows as any[]).length < total });
+    const { total, exact } = await boundedCount(sql`SELECT 1 FROM templates WHERE ${filters}`);
+    return c.json({ rows: camelizeAll(rows as any[]), total, total_exact: exact, offset, limit,
+                    has_more: !exact || offset + (rows as any[]).length < total });
   })
 
   .get('/audit.json', async (c) => {
@@ -121,9 +156,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const q = (c.req.query('q') ?? '').trim().toLowerCase();
     const filters = sql`true ${q ? sql`AND (lower(action) LIKE ${'%' + q + '%'} OR lower(coalesce(resource_id,'')) LIKE ${'%' + q + '%'} OR lower(coalesce(org_id,'')) LIKE ${'%' + q + '%'} OR lower(coalesce(ip,'')) LIKE ${'%' + q + '%'})` : sql``}`;
     const rows = await db.execute(sql`SELECT * FROM audit_events WHERE ${filters} ORDER BY created_at DESC LIMIT ${limit} OFFSET ${offset}`);
-    const cnt  = await db.execute(sql`SELECT count(*)::int AS count FROM audit_events WHERE ${filters}`);
-    const total = Number((cnt as any[])[0]?.count ?? 0);
-    return c.json({ rows: camelizeAll(rows as any[]), total, offset, limit, has_more: offset + (rows as any[]).length < total });
+    const { total, exact } = await boundedCount(sql`SELECT 1 FROM audit_events WHERE ${filters}`);
+    return c.json({ rows: camelizeAll(rows as any[]), total, total_exact: exact, offset, limit,
+                    has_more: !exact || offset + (rows as any[]).length < total });
   })
 
   .get('/commands.json', async (c) => {
@@ -152,9 +187,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         LEFT JOIN templates t
           ON c.op LIKE 'template.build%' AND t.id = c.payload->>'templateId'
        WHERE ${filters} ORDER BY c.created_at DESC LIMIT ${limit} OFFSET ${offset}`);
-    const cnt  = await db.execute(sql`SELECT count(*)::int AS count FROM host_commands c WHERE ${filters}`);
-    const total = Number((cnt as any[])[0]?.count ?? 0);
-    return c.json({ rows: camelizeAll(rows as any[]), total, offset, limit, has_more: offset + (rows as any[]).length < total });
+    const { total, exact } = await boundedCount(sql`SELECT 1 FROM host_commands c WHERE ${filters}`);
+    return c.json({ rows: camelizeAll(rows as any[]), total, total_exact: exact, offset, limit,
+                    has_more: !exact || offset + (rows as any[]).length < total });
   })
 
   .get('/billing.json', async (c) => {
@@ -174,7 +209,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     //     every other reader (getOrgUsage, getUserSpendMicros, the finance
     //     series) divides by 3600. Without it this overstates storage revenue
     //     by 3600x the moment flags.bill_storage is on.
-    const r = await db.execute(sql`
+    // CACHED + SINGLE-FLIGHT. The dashboard polls this every few minutes with an
+    // open tab, and several admins may hold that tab at once. Recomputing a
+    // GROUP BY over a day of billing_events per poll, per tab, is the read
+    // amplification that evicted the working set on 2026-08-08 — see
+    // analyticsCache.ts. Keyed on `hours` because that is the only input.
+    const r = await cachedAnalytics(`admin:billing.json:${hours}`, ANALYTICS_TTL_MS, () => db.execute(sql`
       SELECT org_id,
              SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'cpu'    THEN quantity ELSE 0 END)::bigint AS cpu_seconds,
              SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'ram_mb'  THEN quantity * 10
@@ -185,7 +225,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       FROM billing_events
       WHERE ts > NOW() - (${hours} || ' hours')::INTERVAL
       GROUP BY org_id ORDER BY micros_total DESC NULLS LAST
-    `);
+    `));
     return c.json(camelizeAll(r as any[]));
   })
 
@@ -544,7 +584,18 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // competitor reference × pricing.platinum_target_factor (default ⅓). ?hours
   // window (default 30d).
   .get('/profitability.json', async (c) => {
-    const hours = Math.max(1, Math.min(24 * 90, parseInt(c.req.query('hours') ?? '720') || 720));
+    // WINDOW CAP. This handler runs FOUR separate aggregations over
+    // billing_events (external usage, internal usage, per-org internal, and the
+    // revenue series). The default was 720 h and the ceiling 2160 h — against a
+    // table holding ~30 days of rows, a 30-day window IS the whole table, so one
+    // page load scanned all of it four times. `event_type='sandbox.uptime'`
+    // does not help: 99% of rows are that type, so the predicate selects
+    // everything and no index can rescue the shape.
+    //
+    // 24 h by default, 7 days maximum. Anything longer is a finance question,
+    // and finance questions belong on a pre-aggregated rollup, not on the raw
+    // event table on a request path. (prod incident 2026-08-08)
+    const hours = Math.max(1, Math.min(24 * 7, parseInt(c.req.query('hours') ?? '24') || 24));
     // pricing model (µ$ units, same as pricing.*)
     const cur = { cpu: cfgNumber(K.CPU_PRICE), ram: cfgNumber(K.RAM_PRICE), storage: cfgNumber(K.STORAGE_PRICE) };
     const cref: any = cfgJson(K.COMPETITOR_REF) ?? {};

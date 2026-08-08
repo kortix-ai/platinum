@@ -563,15 +563,21 @@ const useFetch = (path, token, ms) => {
 };
 
 // ── shared pager + paginated fetch hook ──────────────────────────────────
-const Pager = ({ total, offset, limit, has_more, onOffset, onLimit, sizes = [25, 50, 100, 200] }) => {
+// `totalExact` defaults true so every existing caller is unchanged. The list
+// endpoints that count against a large table now cap that count (COUNT_CAP in
+// api/admin.ts) and report total_exact=false when they saturate — rendering a
+// capped 10,000 as if it were the real total would be a quiet lie, so it shows
+// "10,000+" and the page arithmetic stops pretending it knows the last page.
+const Pager = ({ total, offset, limit, has_more, totalExact = true, onOffset, onLimit, sizes = [25, 50, 100, 200] }) => {
   const start = total === 0 ? 0 : offset + 1;
-  const end   = Math.min(offset + limit, total);
+  const end   = totalExact ? Math.min(offset + limit, total) : offset + limit;
   const page  = Math.floor(offset / limit) + 1;
   const pages = Math.max(1, Math.ceil(total / limit));
+  const totalLabel = `${total.toLocaleString()}${totalExact ? '' : '+'}`;
   return html`
     <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3 py-2 border-t border-zinc-800 text-[11px]">
       <div class="text-zinc-500 tabular-nums">
-        ${total === 0 ? 'no rows' : `${start.toLocaleString()}–${end.toLocaleString()} of ${total.toLocaleString()}`}
+        ${total === 0 ? 'no rows' : `${start.toLocaleString()}–${end.toLocaleString()} of ${totalLabel}`}
       </div>
       <div class="flex items-center gap-2 sm:gap-3 ml-auto">
         <span class="text-zinc-600 hidden sm:inline">size</span>
@@ -1585,6 +1591,7 @@ const CommandsTab = ({ token }) => {
             </tr>`)}</tbody>
         </table></div>`}
       ${!stuckOnly && html`<${Pager} total=${data.total} offset=${offset} limit=${limit}
+                totalExact=${data.total_exact !== false}
                 has_more=${data.has_more} onOffset=${setOffset} onLimit=${setLimit} />`}
     </div>`;
 };
@@ -1625,8 +1632,12 @@ const AuditView = ({ token }) => {
   const [limit, setLimit] = useState(50);
   const [offset, setOffset] = useState(0);
   useEffect(() => { setOffset(0); }, [dq, limit]);
+  // 30s, not 5s. Each poll re-runs the page query AND its pagination total over
+  // audit_events (222k rows / 226 MB on prod). At 5s an open tab was issuing
+  // ~17k of those an hour — the biggest single contributor to that table's
+  // 60,290,806 block reads. Audit rows are a forensic record, not a live feed.
   const { data, err, loading } = usePaginated('/internal/admin/audit.json', token,
-    { limit, offset, q: dq }, 5000);
+    { limit, offset, q: dq }, 30000);
   return html`
     <div>
       <div class="p-3 border-b border-zinc-800 flex flex-wrap items-center gap-3">
@@ -1654,6 +1665,7 @@ const AuditView = ({ token }) => {
             </tr>`)}</tbody>
         </table></div>`}
       <${Pager} total=${data.total} offset=${offset} limit=${limit}
+                totalExact=${data.total_exact !== false}
                 has_more=${data.has_more} onOffset=${setOffset} onLimit=${setLimit} />
     </div>`;
 };
@@ -1725,7 +1737,12 @@ const EventsView = ({ token }) => {
 };
 
 const BillingView = ({ token }) => {
-  const { data, err, loading } = useFetch('/internal/admin/billing.json?hours=24', token, 30000);
+  // 5 min, not 30 s. This is a 24-hour revenue aggregate over billing_events
+  // (999 MB on prod) — it does not meaningfully change inside a 30-second
+  // window, and polling it at that rate from an open tab was recomputing the
+  // whole day's GROUP BY 120 times an hour. The server also caches and
+  // single-flights it now (analyticsCache.ts); this halves the work again.
+  const { data, err, loading } = useFetch('/internal/admin/billing.json?hours=24', token, 300000);
   if (loading && !data) return html`<${SkelTable} heads=${['org', 'cpu·s', 'ram·mb·s', 'usd']} cols=${[{ w: 180, cls: 'font-mono' }, { w: 80, num: true }, { w: 100, num: true }, { w: 60, num: true }]} n=${12} />`;
   if (err) return html`<div class="p-4 text-red-400 text-xs">${err}</div>`;
   const rows = data || [];
