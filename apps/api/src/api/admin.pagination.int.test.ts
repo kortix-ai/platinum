@@ -88,3 +88,34 @@ test('the cap is a real bound, not a formality', () => {
   expect(COUNT_CAP).toBeGreaterThan(0);
   expect(COUNT_CAP).toBeLessThanOrEqual(50_000);
 });
+
+// Pagination over a NON-TOTAL order is not stable: rows sharing the ORDER BY key
+// can land on either side of a page boundary between queries, so a walk both
+// duplicates and silently SKIPS rows. Found by a 42k-row walk against a 227k-row
+// audit table at ~4.9 rows per distinct timestamp: 52 duplicates, and therefore
+// 52 rows that a reader paging through an audit log would never have seen.
+// Every paginated admin query now carries `id` as a tiebreaker.
+dbTest('ties in the sort key do not duplicate or drop rows across pages', async () => {
+  const TT = 'pt_tiebreak_probe';
+  await db.execute(sql.raw(`DROP TABLE IF EXISTS ${TT}`));
+  await db.execute(sql.raw(`CREATE TABLE ${TT} (id text primary key, created_at timestamptz)`));
+  // 120 rows over just 3 timestamps — 40-way ties, far denser than production.
+  await db.execute(sql.raw(
+    `INSERT INTO ${TT} SELECT 'r'||lpad(g::text,4,'0'), now() - ((g % 3) || ' hours')::interval
+       FROM generate_series(1, 120) g`));
+  try {
+    const seen: string[] = [];
+    let offset = 0;
+    for (;;) {
+      const { rows, hasMore } = await pageRows(
+        sql.raw(`SELECT id FROM ${TT} ORDER BY created_at DESC, id DESC`), 7, offset);
+      seen.push(...rows.map((r: any) => r.id));
+      if (!hasMore) break;
+      offset += 7;
+    }
+    expect(seen.length).toBe(120);
+    expect(new Set(seen).size).toBe(120);   // no duplicates AND nothing skipped
+  } finally {
+    await db.execute(sql.raw(`DROP TABLE IF EXISTS ${TT}`));
+  }
+});

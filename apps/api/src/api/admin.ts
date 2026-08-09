@@ -152,7 +152,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
        ${includePool ? sql`` : sql`AND org_id != 'org_pool_warm_internal'`}
        ${stateFilter ? sql`AND state = ${stateFilter}` : sql``}
        ${q ? sql`AND (lower(id) LIKE ${'%' + q + '%'} OR lower(coalesce(template_id, '')) LIKE ${'%' + q + '%'} OR lower(coalesce(internal_ip, '')) LIKE ${'%' + q + '%'} OR lower(coalesce(org_id, '')) LIKE ${'%' + q + '%'})` : sql``}`;
-    const rows = await db.execute(sql`SELECT * FROM sandboxes WHERE ${filters} ORDER BY created_at DESC LIMIT ${limit} OFFSET ${offset}`);
+    // `id` tiebreaks for the same reason as audit.json — see the note there.
+    const rows = await db.execute(sql`SELECT * FROM sandboxes WHERE ${filters} ORDER BY created_at DESC, id DESC LIMIT ${limit} OFFSET ${offset}`);
     const cnt  = await db.execute(sql`SELECT count(*)::int AS count FROM sandboxes WHERE ${filters}`);
     const total = Number((cnt as any[])[0]?.count ?? 0);
     return c.json({ rows: camelizeAll(rows as any[]), total, offset, limit, has_more: offset + (rows as any[]).length < total });
@@ -168,7 +169,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       sql`SELECT id, org_id, name, version, region, kernel_path, rootfs_path,
                  default_cpu, default_ram_mb, default_disk_gb, state, content_hash,
                  image, entrypoint, ready_cmd, build_spec, created_at
-            FROM templates WHERE ${filters} ORDER BY created_at DESC`, limit, offset);
+            FROM templates WHERE ${filters} ORDER BY created_at DESC, id DESC`, limit, offset);
     const { total, exact } = await boundedCount(q ? null : sql`SELECT 1 FROM templates`);
     return c.json({ rows: camelizeAll(rows), total, total_exact: exact, offset, limit, has_more: hasMore });
   })
@@ -178,8 +179,15 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
     const q = (c.req.query('q') ?? '').trim().toLowerCase();
     const filters = sql`true ${q ? sql`AND (lower(action) LIKE ${'%' + q + '%'} OR lower(coalesce(resource_id,'')) LIKE ${'%' + q + '%'} OR lower(coalesce(org_id,'')) LIKE ${'%' + q + '%'} OR lower(coalesce(ip,'')) LIKE ${'%' + q + '%'})` : sql``}`;
+    // `id` breaks ties. ORDER BY created_at alone is not a TOTAL order, and
+    // LIMIT/OFFSET pagination over a non-total order is not stable: rows that
+    // share a timestamp may land on either side of a page boundary from one
+    // query to the next, so a walk both duplicates and SKIPS rows. Measured on
+    // a 227k-row audit table at ~4.9 rows per distinct timestamp: 52 duplicates
+    // in a 42k-row walk, and by implication 52 rows never shown at all. In an
+    // audit log that is a forensic record silently losing entries.
     const { rows, hasMore } = await pageRows(
-      sql`SELECT * FROM audit_events WHERE ${filters} ORDER BY created_at DESC`, limit, offset);
+      sql`SELECT * FROM audit_events WHERE ${filters} ORDER BY created_at DESC, id DESC`, limit, offset);
     const { total, exact } = await boundedCount(q ? null : sql`SELECT 1 FROM audit_events`);
     return c.json({ rows: camelizeAll(rows), total, total_exact: exact, offset, limit, has_more: hasMore });
   })
@@ -209,7 +217,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         FROM host_commands c
         LEFT JOIN templates t
           ON c.op LIKE 'template.build%' AND t.id = c.payload->>'templateId'
-       WHERE ${filters} ORDER BY c.created_at DESC`, limit, offset);
+       WHERE ${filters} ORDER BY c.created_at DESC, c.id DESC`, limit, offset);
     // Any user-supplied predicate ⇒ no count. `status` is an equality and would
     // be cheaper than the LIKE, but "unfiltered only" is a rule that cannot rot
     // as filters are added; a per-predicate exemption list would.
