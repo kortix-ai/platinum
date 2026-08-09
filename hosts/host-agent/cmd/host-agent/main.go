@@ -498,6 +498,27 @@ func writeEnvIntoOverlay(overlayPath string, env map[string]string, jailDir stri
 	// from a host path into the ext4 image. Live in jailDir so cleanup tracks
 	// the sandbox lifecycle.
 	stagedPath := filepath.Join(jailDir, "env")
+	// Ensure the jail dir exists rather than assuming it. It IS created earlier
+	// in the create path (MkdirAll at the top of spawnVM), ~78 lines up — but on
+	// 2026-08-09 prod produced a run of
+	//
+	//   [failed_start] inject boot environment: stage env file:
+	//   open /var/platinum/data/vms/sbx_…/env: no such file or directory
+	//
+	// which means it was gone by the time we got here. The host was churning
+	// through failed creates at load 29 with sandboxes stuck in provisioning, so
+	// the likely author is a cleanup from a PREVIOUS attempt on the same sandbox
+	// removing the directory out from under the current one — the same shape as
+	// the CAS temp-file race fixed today.
+	//
+	// Re-creating is unconditionally safe: MkdirAll on an existing directory is
+	// a no-op, and the alternative is that a whole sandbox create dies because a
+	// directory we are about to write into went missing. This does not fix the
+	// race — the concurrent RemoveAll is still wrong and worth hunting — it
+	// stops that race from costing a customer their sandbox.
+	if err := os.MkdirAll(jailDir, 0o755); err != nil {
+		return fmt.Errorf("stage env file: recreate jail dir: %w", err)
+	}
 	if err := os.WriteFile(stagedPath, []byte(b.String()), 0644); err != nil {
 		return fmt.Errorf("stage env file: %w", err)
 	}
