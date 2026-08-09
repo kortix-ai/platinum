@@ -299,8 +299,27 @@ for H in "${HOSTS[@]}"; do
     # the live cloud-hypervisor procs were transient builders/forks — pre_ch
     # counts ALL cloud-hypervisor procs, which is why the old 'recovered>=1'
     # check false-failed an idle/builder-only host).
-    rec_line=\$(journalctl -u platinum-host-agent --since \"@\$restart_epoch\" --no-pager 2>/dev/null \
-      | grep -oE 'recovered [0-9]+ in-flight VMs' | tail -1)
+    # WAIT for the line — do not sample once.
+    #
+    # 2026-08-08: this aborted a completely healthy roll of pt-host-ams-3. The
+    # agent restarted at 22:32:45 and logged recovery at 22:32:58 — thirteen
+    # seconds later, because recovery runs AFTER the self-test (kvm, tap, data,
+    # cloud-hypervisor, virtiofsd, invm-agent, kernel, builder, podman, zstd,
+    # host modules). The single-shot grep ran in the gap, saw nothing, printed
+    # `recovered=?` and exited 13. All 31 VMs had in fact been re-adopted, and
+    # the abort left the fleet half-rolled needing a human to confirm.
+    #
+    # A false abort here is expensive twice over: it stops the roll AND it
+    # teaches the operator that this gate cries wolf. Poll for up to 90 s (the
+    # measured gap is ~13 s; the self-test itself can take tens of seconds on a
+    # loaded box) and fail only when it genuinely never appears.
+    rec_line=""
+    for _ in \$(seq 1 45); do
+      rec_line=\$(journalctl -u platinum-host-agent --since \"@\$restart_epoch\" --no-pager 2>/dev/null \
+        | grep -oE 'recovered [0-9]+ in-flight VMs' | tail -1)
+      [ -n \"\$rec_line\" ] && break
+      sleep 2
+    done
     recovered=\$(echo \"\$rec_line\" | grep -oE '[0-9]+' | head -1); recovered=\${recovered:-?}
     echo \"    health: pre_ch=\$pre_ch post_ch=\$post_ch recovered=\$recovered\"
     # HARD: recovery must have COMPLETED (a crash mid-recovery = broken agent).

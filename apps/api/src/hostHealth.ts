@@ -105,6 +105,43 @@ export function __resetProxyDebounce(): void {
   announcedProxyDown.clear();
 }
 
+/**
+ * How long a host stays worth probing after it goes 'lost'.
+ *
+ * Prod carries two permanently dead rows — .119 (retired node-2) and .122 (a
+ * Scaleway box that never completed its install). Both were probed every 30 s
+ * for DAYS: an edge probe, a proxy dial with a 4 s timeout, and a DB write per
+ * host per cycle, forever. ~5,760 pointless writes a day against a database
+ * that spent 2026-08-08 at its connection ceiling, and 4 s of dial timeout in a
+ * loop that also probes the hosts that matter.
+ *
+ * Safe to stop, because probing is NOT how a host comes back. Recovery is
+ * heartbeat-driven: POST /internal/hosts/:id/heartbeat writes
+ *   state = CASE WHEN state = 'lost' THEN 'ready' ELSE state END
+ * (api/hosts.ts), so a machine that returns from the dead re-registers itself
+ * and lands back in this query on the very next cycle. An hour is far longer
+ * than any real blip — the demotion threshold is five minutes — so this only
+ * ever skips hosts that are genuinely gone.
+ */
+const PROBE_GIVE_UP_AFTER_MS = 60 * 60_000;
+
+/**
+ * Is this host still worth spending a probe on?
+ *
+ * Pure and exported: the cost of getting it wrong is a host that is never
+ * probed again, which would look exactly like a healthy fleet.
+ */
+export function shouldProbeHost(args: {
+  state: string; lastHeartbeatMs: number | null; nowMs: number;
+}): boolean {
+  const { state, lastHeartbeatMs, nowMs } = args;
+  if (state !== 'lost') return true;
+  // A 'lost' host with NO heartbeat at all has never been up; treat unknown as
+  // recent so a freshly-registered row is not skipped on a technicality.
+  if (lastHeartbeatMs === null) return true;
+  return nowMs - lastHeartbeatMs < PROBE_GIVE_UP_AFTER_MS;
+}
+
 export function startHostReachabilityProbe(): void {
   if (started) return;
   started = true;
@@ -216,12 +253,27 @@ async function probeAllHosts(): Promise<void> {
   // dials the host's internal_ip (region-local, private-network) — a US CP probing
   // an EU host would mark it proxy_reachable=false and the scheduler would drop
   // the whole remote region. Single-region CP → regionScope=sql`true` → probe all.
-  const rows = (await db.execute(sql`
-    SELECT id, public_ip, internal_ip, region, state, COALESCE(proxy_reachable, true) AS prev
+  const all = (await db.execute(sql`
+    SELECT id, public_ip, internal_ip, region, state, last_heartbeat,
+           COALESCE(proxy_reachable, true) AS prev
       FROM ${hosts}
      WHERE state <> 'gone'
        AND ${regionScope(sql`region`)}
-  `)) as Array<{ id: string; public_ip: string; internal_ip: string | null; region: string; state: string; prev: boolean }>;
+  `)) as Array<{ id: string; public_ip: string; internal_ip: string | null; region: string; state: string; last_heartbeat: any; prev: boolean }>;
+  // Drop hosts that have been dead for an hour — see shouldProbeHost. The row
+  // stays (the admin panel and history need it); we just stop spending a 4 s
+  // dial and a DB write on it every 30 s, for ever.
+  const now = Date.now();
+  const rows = all.filter((h) => shouldProbeHost({
+    state: h.state,
+    lastHeartbeatMs: h.last_heartbeat ? new Date(h.last_heartbeat).getTime() : null,
+    nowMs: now,
+  }));
+  if (rows.length !== all.length) {
+    const skipped = all.length - rows.length;
+    // Once per cycle at most, and only when it actually skips something.
+    console.log(`[host-health] skipping ${skipped} long-dead host(s); they return via /heartbeat, not via this probe`);
+  }
 
   for (const h of rows) {
     if (h.region && !isKnownDatacenter(h.region) && !_warnedUnmappedDcs.has(h.region)) {

@@ -68,7 +68,7 @@ import { loadConfig, startConfigRefresh, cfgBool, K } from './config';
 import { guardBillingEnforcement, assertLedgerDedupIndex } from './billingGuard';
 import { ensureErrorCode } from './apiError';
 import { startHostReachabilityProbe } from './hostHealth';
-import { startMemoryWatch } from './memoryWatch';
+import { startMemoryWatch, registerInFlightProbe } from './memoryWatch';
 import { listRuntimes } from './runtimes';
 import { listRegions } from './regions';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
@@ -159,7 +159,40 @@ app.use('*', async (c: any, next: any) => {
 // handler + the gracefulShutdown() function live at the bottom of this file
 // next to server creation.
 let shuttingDown = false;
+// While draining we keep SERVING (see the gate below); this is the point past
+// which we can no longer promise to finish work, so requests are refused.
+// Infinity until SIGTERM, so the comparison is a no-op in normal operation.
+let drainDeadline = Infinity;
 let inFlight = 0;
+/** High-water mark, so the ceiling below can be tightened from evidence. */
+let inFlightPeak = 0;
+
+/**
+ * Admission control: refuse work we are already too far behind to do.
+ *
+ * This is the CURE for the eight OOM kills of 2026-08-07/08, of which the
+ * cgroup ceiling is only the containment. When the database stalls, every
+ * request, timer and reconciler tick parks waiting for a connection and NOTHING
+ * bounded that queue — the process grew to ~15.8 GB of a 16 GB node and the
+ * kernel's global OOM killer took the whole box, sshd included.
+ *
+ * A request waiting on a connection is not free: it holds its parsed body,
+ * headers and closure graph. Measured on prod the CP costs ~0.7 MB per request,
+ * so an unbounded queue converts a slow database directly into node death.
+ *
+ * Set high on purpose. Normal operation is single-digit in-flight (the drain on
+ * 2026-08-08 logged inFlight=1), and a legitimate burst is tens. 1000 is far
+ * above anything healthy and still bounds the queue to well under a gigabyte,
+ * so this can only fire in genuine pathology — never on a busy afternoon. The
+ * peak is logged so it can be tightened against real numbers rather than my
+ * estimate; guessing a threshold from a fresh-boot measurement is exactly how
+ * the memory watch got miscalibrated.
+ *
+ * Sheds rather than queues, the same choice policyApplyGate.ts makes: 503 with
+ * Retry-After is a client's cue to back off, whereas a queued request that
+ * eventually times out costs the memory anyway and returns nothing.
+ */
+const MAX_INFLIGHT = 1000;
 // Open WebSockets (terminals, preview tunnels, file-watch). Tracked so graceful
 // shutdown can close them cleanly (1012 Service Restart) → clients reconnect,
 // instead of seeing an abrupt RST when the process exits.
@@ -189,10 +222,47 @@ app.use('*', async (c: any, next: any) => {
   // draining).
   const drainExempt = path === '/health' || /^\/internal\/hosts\/[^/]+\/heartbeat$/.test(path);
   if (shuttingDown && !drainExempt) {
-    c.header('Retry-After', '5');
-    return c.json({ error: 'shutting down', code: 'shutting_down' }, 503);
+    // A draining CP that can still serve MUST still serve.
+    //
+    // The 503 here was unconditional, and it is why sandboxes fail to start
+    // during a deploy. Caddy proxies to 127.0.0.1:3000 over KEEP-ALIVE, so its
+    // connections are pinned to whichever colour accepted them — SO_REUSEPORT
+    // balances new connections, never established ones. For the whole drain,
+    // every request on a pinned connection reached the dying colour and got
+    // 503 shutting_down, and Caddy does not retry a 503, so it went to the
+    // user. The 2026-07-27 fix exempted heartbeats for exactly this reason but
+    // left POST /v1/sandboxes and /start on the failing path.
+    //
+    // This process is alive and fully functional right up to exit — the only
+    // thing it must not do is accept work it cannot finish before the deadline.
+    // So: serve normally, and set `Connection: close` so the client uses this
+    // connection once more and then reconnects, landing on the new colour via
+    // SO_REUSEPORT. That drains the keep-alive pool by attrition instead of by
+    // failing a request on every socket.
+    //
+    // Only past the drain deadline do we refuse, because then we genuinely
+    // cannot promise to finish. server.stop() has already closed the listener
+    // by this point, so nothing NEW can arrive here anyway.
+    if (Date.now() >= drainDeadline) {
+      c.header('Retry-After', '5');
+      c.header('Connection', 'close');
+      return c.json({ error: 'shutting down', code: 'shutting_down' }, 503);
+    }
+    c.header('Connection', 'close');
+  }
+  // Admission control — see MAX_INFLIGHT. Deliberately AFTER the drain gate (a
+  // draining CP is finishing work, not taking more) and BEFORE the counter is
+  // incremented, so a shed request never occupies a slot it was refused.
+  //
+  // Heartbeats keep their exemption here too: shedding them would make the
+  // fleet read as dead and turn a slow database into `no capacity` on top of
+  // it — the 2026-07-27 failure, arriving by a different road.
+  if (inFlight >= MAX_INFLIGHT && !drainExempt) {
+    c.header('Retry-After', '2');
+    return c.json({ error: 'server overloaded, retry shortly', code: 'overloaded' }, 503);
   }
   inFlight++;
+  if (inFlight > inFlightPeak) inFlightPeak = inFlight;
   try { await next(); } finally { inFlight--; }
 });
 
@@ -2093,6 +2163,9 @@ regionLeader.runAsLeader(() => {
 // own cgroup and its own way to die, and the eight OOM kills of 2026-08-07/08
 // hit whichever process happened to be serving. A leader-only watch would have
 // been blind on exactly the process that was killed.
+// Report queue depth on the same line as the memory sample — the growth and
+// its cause belong in one place (see MAX_INFLIGHT).
+registerInFlightProbe(() => ({ now: inFlight, peak: inFlightPeak }));
 startMemoryWatch();
 // NOT a leader singleton, deliberately. The spend-limit gate is read from an
 // in-process cache, so every process that serves requests has to maintain its
@@ -2565,7 +2638,18 @@ if (healthPort > 0) {
 const DRAIN_TIMEOUT_MS = parseInt(process.env.PT_DRAIN_TIMEOUT_MS ?? '30000');
 async function gracefulShutdown(signal: string) {
   if (shuttingDown) return;
+  // STOP LISTENING FIRST, before anything else can observe `shuttingDown`.
+  //
+  // Ordering is load-bearing: while the listener is still bound, the kernel
+  // keeps handing this dying colour a share of every NEW connection via
+  // SO_REUSEPORT. Flipping the drain flag before closing it meant we accepted
+  // fresh connections purely to fail them. Closing first makes the new colour
+  // the only acceptor, so the only traffic left here is what is already on an
+  // established keep-alive socket — which the gate above now serves rather
+  // than rejecting.
+  try { (server as any).stop?.(); } catch {}
   shuttingDown = true;
+  drainDeadline = Date.now() + DRAIN_TIMEOUT_MS;
   // Release held-open command polls immediately, or the swap sits behind up to
   // MAX_POLL_WAIT_MS of long-polling requests per host. Agents fall back to their own
   // poll interval for the few seconds the drain takes.
@@ -2576,8 +2660,8 @@ async function gracefulShutdown(signal: string) {
   // instance, so a terminal/preview session blips for <1s instead of being
   // abruptly reset and waiting on a cold start.
   for (const ws of liveWS) { try { ws.close(1012, 'server restarting'); } catch {} }
-  try { (server as any).stop?.(); } catch {}
-  const deadline = Date.now() + DRAIN_TIMEOUT_MS;
+  // (the listener was already closed at the top of this function — ordering note there)
+  const deadline = drainDeadline;
   while (Date.now() < deadline && inFlight > 0) {
     await Bun.sleep(100);
   }
