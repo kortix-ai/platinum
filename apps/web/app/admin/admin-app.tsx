@@ -568,7 +568,7 @@ const useFetch = (path, token, ms) => {
 //
 //   exact           → "1–50 of 1,573",  page 1 / 32
 //   capped          → "1–50 of 10,000+", page 1        — last page unknowable
-//   null (filtered) → "1–50",            page 1        — no count was computed
+//   lower bound     → "1–50 of 51+",     page 1        — no count was computed
 //
 // `has_more` is authoritative for the next button in every state: it comes from
 // an over-fetch, not from the total, so it stays correct past the cap. Deriving
@@ -579,10 +579,11 @@ const useFetch = (path, token, ms) => {
 const Pager = ({ total, offset, limit, has_more, rows = null, totalExact = true, onOffset, onLimit, sizes = [25, 50, 100, 200] }) => {
   const known = total !== null && total !== undefined;
   const onPage = rows === null || rows === undefined ? limit : rows;
-  // Empty either way it can be known: this page returned nothing, or the total
-  // says so. The second clause matters for callers that do not pass `rows` —
-  // without it an empty list reads "1–50 of 0" instead of "no rows".
-  const empty = (onPage === 0 && offset === 0) || (known && total === 0);
+  // A zero-row page is empty at every offset. This matters after records are
+  // deleted between page requests, and for a manually entered stale offset:
+  // offset 40,000 with zero rows must not render the inverted "40,001–40,000".
+  // The total clause preserves the fallback for callers that omit `rows`.
+  const empty = onPage === 0 || (known && total === 0);
   const start = empty ? 0 : offset + 1;
   const end   = offset + onPage;
   const page  = Math.floor(offset / limit) + 1;
@@ -1552,7 +1553,8 @@ const CommandsTab = ({ token }) => {
   const [offset, setOffset]     = useState(0);
   useEffect(() => { setOffset(0); }, [dq, status, limit, stuckOnly]);
   const { data, err, loading } = usePaginated('/internal/admin/commands.json', token,
-    { limit, offset, q: dq, extra: { status: status === 'all' ? '' : status } }, 5000);
+    { limit, offset, q: dq, extra: { status: status === 'all' ? '' : status } },
+    dq ? 0 : 5000);
   // 'stuck >2m' quick-filter = the dedicated stuck.json (pending/in_progress
   // host-commands older than 2 min) — what the old standalone 'stuck' tab showed.
   const stuck = useFetch('/internal/admin/stuck.json', token, 15000);
@@ -1652,11 +1654,12 @@ const AuditView = ({ token }) => {
   const [limit, setLimit] = useState(50);
   const [offset, setOffset] = useState(0);
   useEffect(() => { setOffset(0); }, [dq, limit]);
-  // 30s, not 5s. Each poll re-runs the page query over audit_events (222k rows
-  // on prod). At 5s an open tab issued 720 requests an hour; at 30s it issues
-  // 120. Audit rows are a forensic record, not a live feed.
+  // 30s, not 5s. Each unfiltered poll re-runs the page query over audit_events
+  // (222k rows on prod). At 5s an open tab issued 720 requests an hour; at 30s
+  // it issues 120. A substring search cannot use the current B-tree indexes, so
+  // filtered results load once and never repeat that scan on a timer.
   const { data, err, loading } = usePaginated('/internal/admin/audit.json', token,
-    { limit, offset, q: dq }, 30000);
+    { limit, offset, q: dq }, dq ? 0 : 30000);
   return html`
     <div>
       <div class="p-3 border-b border-zinc-800 flex flex-wrap items-center gap-3">

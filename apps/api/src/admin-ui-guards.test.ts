@@ -109,3 +109,15 @@ test('every Pager call site passes rows', () => {
     `${missing.length} Pager call site(s) omit rows= — an empty list will render "1-50 of 0" ` +
     `instead of "no rows". First: ${missing[0]?.slice(0, 90)}`).toBe(0);
 });
+
+test('expensive substring searches never poll automatically', () => {
+  expect(webNext.includes("{ limit, offset, q: dq }, dq ? 0 : 30000"),
+    'audit substring searches must load once instead of rescanning on a timer').toBe(true);
+  expect(webNext.includes('dq ? 0 : 5000'),
+    'filtered command searches must load once instead of rescanning on a timer').toBe(true);
+});
+
+test('pager renders a zero-row page as empty at every offset', () => {
+  expect(webNext.includes('const empty = onPage === 0 ||'),
+    'a stale nonzero offset with zero rows must not render an inverted range').toBe(true);
+});

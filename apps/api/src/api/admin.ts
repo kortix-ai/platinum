@@ -63,9 +63,9 @@ export async function pageRows(rowsQuery: any, limit: number, offset: number): P
  * `LIMIT cap` only bounds work when the predicate MATCHES often enough to reach
  * it. A selective filter never trips the limit, so the server scans the whole
  * table to find the few rows that match and the cap buys nothing. These search
- * filters are `lower(col) LIKE '%q%'` — a leading wildcard, unindexable by
- * construction — so a filtered count is a guaranteed full scan of the table it
- * counts. Filtered requests therefore run no count at all.
+ * filters are `lower(col) LIKE '%q%'` — a leading wildcard that the current
+ * B-tree indexes cannot serve — so a filtered count scans the table it counts.
+ * Filtered requests therefore run no count at all.
  *
  * `total` IS NEVER NULL ON THE WIRE, and that is a deploy-safety requirement
  * rather than a style choice. The admin panel ships on a different pipeline
@@ -178,7 +178,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                  default_cpu, default_ram_mb, default_disk_gb, state, content_hash,
                  image, entrypoint, ready_cmd, build_spec, created_at
             FROM templates WHERE ${filters} ORDER BY created_at DESC, id DESC`, limit, offset);
-    const { total, exact } = await boundedCount(q ? null : sql`SELECT 1 FROM templates`, offset + rows.length);
+    const { total, exact } = await boundedCount(
+      q ? null : sql`SELECT 1 FROM templates`,
+      offset + rows.length + (hasMore ? 1 : 0),
+    );
     return c.json({ rows: camelizeAll(rows), total, total_exact: exact, offset, limit, has_more: hasMore });
   })
 
@@ -196,7 +199,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // audit log that is a forensic record silently losing entries.
     const { rows, hasMore } = await pageRows(
       sql`SELECT * FROM audit_events WHERE ${filters} ORDER BY created_at DESC, id DESC`, limit, offset);
-    const { total, exact } = await boundedCount(q ? null : sql`SELECT 1 FROM audit_events`, offset + rows.length);
+    const { total, exact } = await boundedCount(
+      q ? null : sql`SELECT 1 FROM audit_events`,
+      offset + rows.length + (hasMore ? 1 : 0),
+    );
     return c.json({ rows: camelizeAll(rows), total, total_exact: exact, offset, limit, has_more: hasMore });
   })
 
@@ -229,7 +235,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Any user-supplied predicate ⇒ no count. `status` is an equality and would
     // be cheaper than the LIKE, but "unfiltered only" is a rule that cannot rot
     // as filters are added; a per-predicate exemption list would.
-    const { total, exact } = await boundedCount(q || statusFilter ? null : sql`SELECT 1 FROM host_commands c`, offset + rows.length);
+    const { total, exact } = await boundedCount(
+      q || statusFilter ? null : sql`SELECT 1 FROM host_commands c`,
+      offset + rows.length + (hasMore ? 1 : 0),
+    );
     return c.json({ rows: camelizeAll(rows), total, total_exact: exact, offset, limit, has_more: hasMore });
   })
 

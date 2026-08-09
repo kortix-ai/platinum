@@ -76,8 +76,8 @@ dbTest('an unfiltered count is exact below the cap, ignoring the floor', async (
 });
 
 // A filtered request must not pay for a count at all: the search predicate is
-// `lower(col) LIKE '%q%'`, which no index can serve, so counting it is a
-// guaranteed full scan of the table — the exact cost this change removes.
+// `lower(col) LIKE '%q%'`, which the current B-tree indexes cannot serve, so
+// counting it scans the table — the exact cost this change removes.
 dbTest('a filtered request declines to count rather than scanning', async () => {
   const { total, exact } = await boundedCount(null, 50);
   expect(total).toBe(50);          // what this page proves exists
@@ -97,6 +97,17 @@ dbTest('a declined count still returns a NUMBER, never null', async () => {
     expect(total).toBe(atLeast);
     expect(exact).toBe(false);
   }
+});
+
+dbTest('a declined count can report the over-fetched next row in its lower bound', async () => {
+  const { rows, hasMore } = await pageRows(all(), 10, 0);
+  const { total, exact } = await boundedCount(
+    null,
+    rows.length + (hasMore ? 1 : 0),
+  );
+  expect(hasMore).toBe(true);
+  expect(total).toBe(11);          // ten returned rows plus the proven next row
+  expect(exact).toBe(false);
 });
 
 test('the cap is a real bound, not a formality', () => {
