@@ -605,6 +605,13 @@ async function cycle(): Promise<void> {
     }
   }
 
+  // 1.51) A stop that could not snapshot leaves the sandbox unresumable while
+  // reporting success (pause.go:427 and :443 both return nil). Recover from the
+  // BACKUP — never from the stale stop-snap, and never past the freshness
+  // window. See restoreLostStopSnap().
+  try { await restoreLostStopSnap(); }
+  catch (e: any) { console.warn(`[reconciler] lost-stop-snap restore err: ${e.message}`); }
+
   // 1.52) The other half of §1.5: a host that hard-resets and comes BACK never
   // becomes 'lost', so its sandboxes are phantom-reaped rather than failed over.
   // See restorePhantomReaped().
@@ -4149,5 +4156,129 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
         template_id: row.template_id, state: 'failed', reason: 'build_stalled',
       });
     } catch {}
+  }
+}
+
+/**
+ * A sandbox whose stop-snapshot is gone, but whose S3 backup is intact.
+ *
+ * THE FAILURE (prod 2026-08-09, two customer sandboxes bricked):
+ *
+ *   [failed_start] read stop-meta: open …/stop-snap/stop-meta.json:
+ *   no such file or directory
+ *
+ * pauseAndSave has two paths that tear the VM down and report the stop as
+ * SUCCESSFUL while knowingly leaving no snapshot — `pause` failing on a wedged
+ * VMM (pause.go:427) and snapshot-then-resume both failing (pause.go:443). Both
+ * `return nil`, so the CP records 'stopped', and every /start from then on
+ * hard-fails. The comment there calls it failing "cleanly"; for the customer it
+ * is a sandbox that can never start again.
+ *
+ * The stop-snap CANNOT simply be preserved across a failed stop. It holds the
+ * guest's RAM, and the disk keeps advancing after it — resuming an old snapshot
+ * against a newer rootfs restores pre-stop memory over post-stop disk, the same
+ * corruption class postSnapRefsCleared() exists to prevent. Deleting it up front
+ * is deliberate and correct. So recovery has to come from the BACKUP, which is
+ * disk-consistent by construction.
+ *
+ * THE GATE IS THE WHOLE POINT. A backup is a point in time; restoring one
+ * silently discards everything the user did since. Measured on the two real
+ * sandboxes this was written for:
+ *
+ *   sbx_01KZKG767…  interval 60m, last backup 4h16m before the failure
+ *   sbx_01KZKTH94…  interval 60m, last backup 1h22m before the failure
+ *
+ * Restoring the first unprompted would have destroyed four hours of work. So we
+ * restore only inside the same freshness window §1.5 uses, and otherwise leave
+ * the sandbox failed with an error that states the trade-off in plain terms and
+ * lets a human decide. Doing nothing is recoverable; a silent rollback is not.
+ */
+export async function restoreLostStopSnap(): Promise<void> {
+  const STALE_MULTIPLIER = parseFloat(process.env.PT_BACKUP_STALE_MULTIPLIER ?? '1.5');
+  const rows = await db.execute(sql`
+    SELECT s.id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus,
+           s.region, s.backup_s3_key, s.last_backup_at, s.backup_interval_min
+      FROM ${sandboxes} s
+     WHERE s.state = 'failed-start'
+       AND s.deleted_at IS NULL
+       AND s.backup_s3_key IS NOT NULL
+       -- Anchored on the host-agent's own wording. Narrow on purpose: this
+       -- restores from a backup, so it must never fire on a failure it does not
+       -- specifically understand.
+       AND s.error_message LIKE '%stop-meta%'
+       AND ${regionScope(sql`s.region`)}
+     LIMIT 20
+  `);
+  if (!(rows as any[]).length) return;
+
+  const { schedule } = await import('./scheduler');
+  const { templates: tpl } = await import('./db/schema');
+  const { recordHostEvent } = await import('./hostEvents');
+
+  for (const row of (rows as any[])) {
+    const sbxId = row.id as string;
+    const intervalMin = Number(row.backup_interval_min ?? 0);
+    const lastBackup = row.last_backup_at ? new Date(row.last_backup_at).getTime() : 0;
+    const ageMs = Date.now() - lastBackup;
+
+    // Freshness gate. A one-shot backup (interval 0) has no staleness concept —
+    // it was taken once, deliberately — so it is never auto-restored either: the
+    // user chose when that point in time was, and only they know if it is still
+    // the right one.
+    const restorable = intervalMin > 0 && lastBackup > 0 &&
+      ageMs <= intervalMin * 60_000 * STALE_MULTIPLIER;
+    if (!restorable) {
+      const age = lastBackup ? `${Math.floor(ageMs / 60_000)} min old` : 'never taken';
+      await db.update(sandboxes).set({
+        errorMessage:
+          `stop snapshot was lost (the stop could not snapshot this VM), so this sandbox cannot resume ` +
+          `where it left off. A backup exists but is ${age} — restoring it would discard everything since. ` +
+          `Not done automatically: restore explicitly if that trade-off is acceptable.`,
+      }).where(and(eq(sandboxes.id, sbxId), eq(sandboxes.state, 'failed-start')));
+      console.warn(`[reconciler] lost stop-snap ${sbxId}: backup ${age} — refusing to auto-restore`);
+      continue;
+    }
+
+    const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
+    const sched = await schedule({
+      cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      region: normalizeToPublicRegion(row.region) ?? undefined,
+      minSecretPolicyV,
+    });
+    if (!sched) {
+      console.warn(`[reconciler] lost stop-snap ${sbxId}: no capacity — will retry`);
+      continue;
+    }
+    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
+    if (!tplRow) {
+      console.warn(`[reconciler] lost stop-snap ${sbxId}: template ${row.template_id} missing — skipping`);
+      continue;
+    }
+    // Guarded on state so a concurrent user action (a delete, or a manual
+    // restore that already ran) is never overwritten by this sweep.
+    const upd = await db.execute(sql`
+      UPDATE ${sandboxes}
+         SET state = 'restoring', error_message = NULL,
+             prev_host_id = host_id, host_id = ${sched.hostId},
+             vsock_cid = ${sched.vsockCid}, internal_ip = NULL
+       WHERE id = ${sbxId} AND state = 'failed-start' AND deleted_at IS NULL
+      RETURNING id
+    `);
+    if (!(upd as any[]).length) continue;
+
+    await enqueueHostCommand({
+      hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
+      payload: {
+        sandboxId: sbxId, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
+        cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
+        kernelPath: (tplRow as any).kernelPath,
+      },
+    });
+    recordHostEvent({
+      hostId: sched.hostId, sandboxId: sbxId, kind: 'restore_retry', severity: 'warn',
+      message: `stop snapshot was lost; restored from a ${Math.floor(ageMs / 60_000)}-min-old backup`,
+      context: { previousHost: row.host_id, backupAgeMin: Math.floor(ageMs / 60_000) },
+    });
+    console.log(`[reconciler] lost stop-snap ${sbxId}: restoring from backup (${Math.floor(ageMs / 60_000)} min old)`);
   }
 }
