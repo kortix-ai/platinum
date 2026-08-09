@@ -426,9 +426,26 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	if err := os.MkdirAll(filepath.Dir(rootfsPath), 0o755); err != nil {
 		return fmt.Errorf("cas.materialize mkdir: %w", err)
 	}
-	tmpPath := rootfsPath + ".tmp"
-	// Remove any stale .tmp from a previous interrupted run.
-	_ = os.Remove(tmpPath)
+	// UNIQUE per attempt. A fixed "<rootfs>.tmp" is shared by every materialize
+	// of the same PATH, and the singleflight above keys on templateID — which is
+	// not the same thing. Prod 2026-08-09 carried four template IDs mapping to
+	// one rootfs_path (a base plus its renamed/deprecated descendants), so two
+	// IDs materialized concurrently, and whichever ran the stale-tmp cleanup or
+	// hit an error path deleted the OTHER attempt's file out from under it. The
+	// loser's write, Sync and Close all succeed on the unlinked fd — only the
+	// rename fails, with an ENOENT that reads like a vanished directory:
+	//
+	//   cas.materialize rename: rename …/rootfs.ext4.tmp …/rootfs.ext4:
+	//   no such file or directory
+	//
+	// A per-attempt name means no attempt can ever touch another's file, whether
+	// the collision comes from a shared path, a retry, or a second process.
+	tmpPath := fmt.Sprintf("%s.tmp.%d.%d", rootfsPath, os.Getpid(), time.Now().UnixNano())
+	// Orphan sweep, replacing the old blanket Remove of the fixed name. Bounded
+	// by AGE so it can only ever reap a genuinely abandoned file: a live
+	// materialize is bounded by the follower timeout (10 min default), so
+	// anything older than twice that belongs to a process that is gone.
+	sweepStaleTmp(rootfsPath, 2*followerWaitTimeout())
 	out, err := os.Create(tmpPath)
 	if err != nil {
 		return fmt.Errorf("cas.materialize create tmp: %w", err)
@@ -749,4 +766,38 @@ func (m *Materializer) s3GetChunkBlob(ctx context.Context, key string) ([]byte, 
 	}
 	defer obj.Close()
 	return io.ReadAll(obj)
+}
+
+// sweepStaleTmp removes abandoned per-attempt temp files next to rootfsPath.
+//
+// The old code deleted a FIXED "<rootfs>.tmp" unconditionally before writing,
+// which is what let one attempt destroy another's in-flight file. Temp names
+// are now unique per attempt, so nothing needs clearing to make room — but a
+// crashed or killed process still leaves its file behind, and without a sweep
+// those accumulate on a disk that has hit ENOSPC before (2026-07-21).
+//
+// Age-bounded on purpose: a live materialize is bounded by the follower
+// timeout, so only files older than `olderThan` can belong to a process that is
+// no longer running. Never touches a file young enough to still be in use, so
+// it cannot reintroduce the race it exists because of.
+//
+// Best-effort throughout: a failed sweep must never fail a materialize.
+func sweepStaleTmp(rootfsPath string, olderThan time.Duration) {
+	dir := filepath.Dir(rootfsPath)
+	prefix := filepath.Base(rootfsPath) + ".tmp"
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-olderThan)
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), prefix) {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || info.ModTime().After(cutoff) {
+			continue
+		}
+		_ = os.Remove(filepath.Join(dir, e.Name()))
+	}
 }
