@@ -75,3 +75,37 @@ test('pager treats a missing/capped total as unknown rather than as zero pages',
   expect(/pages\s*=\s*known && totalExact/.test(webNext),
     'Pager must only claim a page count when the total is known AND exact').toBe(true);
 });
+
+// Class 6 (deploy-safety, 2026-08-09): the admin panel ships on a different
+// pipeline from the API, so a tab held open across a control-plane roll runs the
+// OLD bundle against the NEW API. Two invariants keep that survivable.
+//
+// (a) The server must never put `null` in `total`. The deployed bundle renders
+//     `total.toLocaleString()` guarded only by `total === 0`, and apps/web has
+//     NO error boundary — no error.tsx, no global-error.tsx, no
+//     componentDidCatch — so one null throws during render and Next's root
+//     handler replaces the whole document. Typing one character into the audit
+//     search box would white-screen the panel.
+test('boundedCount never returns a null total (old admin bundles throw on it)', () => {
+  const api = readFileSync(join(import.meta.dir, 'api/admin.ts'), 'utf8');
+  const fn = api.slice(api.indexOf('export async function boundedCount'));
+  const body = fn.slice(0, fn.indexOf('\n}\n') + 3);
+  expect(body.length, 'boundedCount not found').toBeGreaterThan(0);
+  expect(/total:\s*null/.test(body),
+    'boundedCount must not return total:null — an admin bundle from before this change ' +
+    'renders total.toLocaleString() and apps/web has no error boundary').toBe(false);
+  expect(body.includes('atLeast'),
+    'boundedCount must fall back to an `atLeast` floor instead of null').toBe(true);
+});
+
+// (b) Every Pager call site must pass `rows`, or an empty list reads
+//     "1–50 of 0" instead of "no rows". The component defends against this too,
+//     but the prop is what makes the range end honest on a short final page.
+test('every Pager call site passes rows', () => {
+  const sites = [...webNext.matchAll(/<\$\{Pager\}[\s\S]{0,400}?\/>/g)].map((m) => m[0]);
+  expect(sites.length, 'expected several Pager call sites').toBeGreaterThan(3);
+  const missing = sites.filter((s) => !/\brows=/.test(s));
+  expect(missing.length,
+    `${missing.length} Pager call site(s) omit rows= — an empty list will render "1-50 of 0" ` +
+    `instead of "no rows". First: ${missing[0]?.slice(0, 90)}`).toBe(0);
+});

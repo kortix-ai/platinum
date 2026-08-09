@@ -69,19 +69,34 @@ dbTest('offsets walk the whole table exactly once, then terminate', async () => 
   expect(seen).toEqual(Array.from({ length: 25 }, (_, i) => i + 1));
 });
 
-dbTest('an unfiltered count is exact below the cap', async () => {
-  const { total, exact } = await boundedCount(sql.raw(`SELECT 1 FROM ${T}`));
-  expect(total).toBe(25);
+dbTest('an unfiltered count is exact below the cap, ignoring the floor', async () => {
+  const { total, exact } = await boundedCount(sql.raw(`SELECT 1 FROM ${T}`), 7);
+  expect(total).toBe(25);          // the real count wins over `atLeast`
   expect(exact).toBe(true);
 });
 
 // A filtered request must not pay for a count at all: the search predicate is
 // `lower(col) LIKE '%q%'`, which no index can serve, so counting it is a
 // guaranteed full scan of the table — the exact cost this change removes.
-dbTest('a filtered request refuses to count rather than scanning', async () => {
-  const { total, exact } = await boundedCount(null);
-  expect(total).toBeNull();
+dbTest('a filtered request declines to count rather than scanning', async () => {
+  const { total, exact } = await boundedCount(null, 50);
+  expect(total).toBe(50);          // what this page proves exists
   expect(exact).toBe(false);
+});
+
+// DEPLOY-SAFETY INVARIANT. `total` must never be null on the wire: the admin
+// panel deploys on a separate pipeline, and the bundle currently in production
+// renders `total.toLocaleString()` guarded only by `total === 0`, with no error
+// boundary anywhere in apps/web. A null would white-screen the whole panel the
+// moment anyone typed into the audit search box. A number is always safe — the
+// old bundle understates, the new one renders "50+".
+dbTest('a declined count still returns a NUMBER, never null', async () => {
+  for (const atLeast of [0, 1, 50, 12345]) {
+    const { total, exact } = await boundedCount(null, atLeast);
+    expect(typeof total).toBe('number');
+    expect(total).toBe(atLeast);
+    expect(exact).toBe(false);
+  }
 });
 
 test('the cap is a real bound, not a formality', () => {

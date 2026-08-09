@@ -10,7 +10,7 @@
 //     moment flags.bill_storage is flipped on.
 //
 // Run: `bun test src/api/admin.billing.test.ts`
-import { test, expect, beforeAll, afterAll } from 'bun:test';
+import { test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Hono } from 'hono';
@@ -18,6 +18,7 @@ import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, cleanupOrg } from '../test/factories';
 import { adminRoute } from './admin';
+import { _resetAnalyticsCache } from '../analyticsCache';
 
 const ADMIN_TS = readFileSync(join(import.meta.dir, 'admin.ts'), 'utf8');
 
@@ -46,6 +47,14 @@ beforeAll(async () => {
   await event('ram_mb', 100, 4);     // legacy, ÷10  →    400 µ$ ; 100×10   =   1,000 MB-s
   await event('storage', 3600, 90);  // 3600 GiB-s at 90 µ$/GiB-HOUR → 90 µ$ (NOT 324,000)
 });
+
+// billing.json is served from a 60s TTL cache (analyticsCache.ts), and these
+// tests seed rows and immediately re-request the SAME window — which is a cache
+// HIT computed before the insert. Without this reset the window assertion below
+// is vacuous: delete the `WHERE ts > NOW() - …` clause from the endpoint and it
+// still passes. Clear between tests so each one measures the query, not a
+// snapshot taken by the test before it.
+beforeEach(() => _resetAnalyticsCache());
 
 afterAll(async () => {
   if (!pg) return;

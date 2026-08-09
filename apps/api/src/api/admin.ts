@@ -58,24 +58,32 @@ export async function pageRows(rowsQuery: any, limit: number, offset: number): P
 }
 
 /**
- * Pagination total — bounded, or refused.
+ * Pagination total — bounded, or declined.
  *
  * `LIMIT cap` only bounds work when the predicate MATCHES often enough to reach
  * it. A selective filter never trips the limit, so the server scans the whole
  * table to find the few rows that match and the cap buys nothing. These search
  * filters are `lower(col) LIKE '%q%'` — a leading wildcard, unindexable by
  * construction — so a filtered count is a guaranteed full scan of the table it
- * counts.
+ * counts. Filtered requests therefore run no count at all.
  *
- * So a filtered request gets NO total (`null`) rather than an expensive one.
- * The UI renders the range without a denominator, and `has_more` from pageRows
- * still drives the pager correctly. Only the unfiltered case gets a count,
- * where LIMIT genuinely stops the scan at cap+1 rows.
+ * `total` IS NEVER NULL ON THE WIRE, and that is a deploy-safety requirement
+ * rather than a style choice. The admin panel ships on a different pipeline
+ * from this API (Vercel vs deploy-cp.yml), and a tab left open across a control
+ * plane roll keeps running the OLD bundle against the NEW API. That bundle
+ * renders `total.toLocaleString()` guarded only by `total === 0`, and apps/web
+ * has no error boundary of any kind — no error.tsx, no global-error.tsx, no
+ * componentDidCatch. A single null would therefore throw during render and
+ * Next's root handler would replace the whole document: typing one character
+ * into the audit search box would white-screen the panel until a manual reload.
  *
- * Pass `countable: null` whenever a user-supplied predicate is in play.
+ * So a declined count reports `atLeast` — what THIS page proves exists — with
+ * `exact:false`. The old bundle renders an understated but harmless "of 50",
+ * and its next button is driven by has_more, so an understated total cannot
+ * strand it. The new bundle renders "50+" and suppresses the page count.
  */
-export async function boundedCount(countable: any | null): Promise<{ total: number | null; exact: boolean }> {
-  if (!countable) return { total: null, exact: false };
+export async function boundedCount(countable: any | null, atLeast: number): Promise<{ total: number; exact: boolean }> {
+  if (!countable) return { total: atLeast, exact: false };
   const r = await db.execute(sql`SELECT count(*)::int AS count FROM (${countable} LIMIT ${COUNT_CAP + 1}) t`);
   const n = Number((r as any[])[0]?.count ?? 0);
   return n > COUNT_CAP ? { total: COUNT_CAP, exact: false } : { total: n, exact: true };
@@ -170,7 +178,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                  default_cpu, default_ram_mb, default_disk_gb, state, content_hash,
                  image, entrypoint, ready_cmd, build_spec, created_at
             FROM templates WHERE ${filters} ORDER BY created_at DESC, id DESC`, limit, offset);
-    const { total, exact } = await boundedCount(q ? null : sql`SELECT 1 FROM templates`);
+    const { total, exact } = await boundedCount(q ? null : sql`SELECT 1 FROM templates`, offset + rows.length);
     return c.json({ rows: camelizeAll(rows), total, total_exact: exact, offset, limit, has_more: hasMore });
   })
 
@@ -188,7 +196,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // audit log that is a forensic record silently losing entries.
     const { rows, hasMore } = await pageRows(
       sql`SELECT * FROM audit_events WHERE ${filters} ORDER BY created_at DESC, id DESC`, limit, offset);
-    const { total, exact } = await boundedCount(q ? null : sql`SELECT 1 FROM audit_events`);
+    const { total, exact } = await boundedCount(q ? null : sql`SELECT 1 FROM audit_events`, offset + rows.length);
     return c.json({ rows: camelizeAll(rows), total, total_exact: exact, offset, limit, has_more: hasMore });
   })
 
@@ -221,7 +229,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Any user-supplied predicate ⇒ no count. `status` is an equality and would
     // be cheaper than the LIKE, but "unfiltered only" is a rule that cannot rot
     // as filters are added; a per-predicate exemption list would.
-    const { total, exact } = await boundedCount(q || statusFilter ? null : sql`SELECT 1 FROM host_commands c`);
+    const { total, exact } = await boundedCount(q || statusFilter ? null : sql`SELECT 1 FROM host_commands c`, offset + rows.length);
     return c.json({ rows: camelizeAll(rows), total, total_exact: exact, offset, limit, has_more: hasMore });
   })
 

@@ -579,7 +579,10 @@ const useFetch = (path, token, ms) => {
 const Pager = ({ total, offset, limit, has_more, rows = null, totalExact = true, onOffset, onLimit, sizes = [25, 50, 100, 200] }) => {
   const known = total !== null && total !== undefined;
   const onPage = rows === null || rows === undefined ? limit : rows;
-  const empty = onPage === 0 && offset === 0;
+  // Empty either way it can be known: this page returned nothing, or the total
+  // says so. The second clause matters for callers that do not pass `rows` —
+  // without it an empty list reads "1–50 of 0" instead of "no rows".
+  const empty = (onPage === 0 && offset === 0) || (known && total === 0);
   const start = empty ? 0 : offset + 1;
   const end   = offset + onPage;
   const page  = Math.floor(offset / limit) + 1;
@@ -1638,6 +1641,7 @@ const SandboxesTab = ({ token, onShell, onCreate }) => {
       </div>
       <${SandboxesView} data=${{ sandboxes: data.rows }} token=${token} onAction=${reload} onShell=${onShell} onCreate=${onCreate} />
       <${Pager} total=${data.total} offset=${offset} limit=${limit}
+                totalExact=${data.total_exact !== false} rows=${data.rows?.length}
                 has_more=${data.has_more} onOffset=${setOffset} onLimit=${setLimit} />
     </div>`;
 };
@@ -3777,6 +3781,7 @@ const PaymentsView = ({ token }) => {
               </div>`}
 
       <${Pager} total=${data?.total || 0} offset=${offset} limit=${limit} has_more=${data?.has_more}
+        rows=${data?.rows?.length}
         onOffset=${setOffset} onLimit=${(n) => { setLimit(n); setOffset(0); }} />
 
       ${open && html`<${PaymentDetail} id=${open} token=${token}
@@ -4606,6 +4611,7 @@ const InvitesTab = ({ token }) => {
           })}</tbody>
         </table></div>`}
       ${statusFilter !== 'expired' && html`<${Pager} total=${totalForPager} offset=${offset} limit=${limit}
+        rows=${data.rows?.length}
         has_more=${data.has_more} onOffset=${setOffset} onLimit=${setLimit} />`}
       ${creating ? html`<${InviteCreateModal} token=${token} onClose=${() => setCreating(false)}
         onCreated=${() => { setCreating(false); reload(); }} />` : null}
