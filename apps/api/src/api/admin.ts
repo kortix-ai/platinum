@@ -34,26 +34,49 @@ const ANALYTICS_TTL_MS = 60_000;
 // Upper bound on rows a pagination total is allowed to touch.
 //
 // Every .json list endpoint here paired its page query with an exact
-// `count(*) … WHERE <same filters>`. On audit_events (222k rows, 226 MB) that
-// count was the expensive half of the request — and the dashboard polled it
-// every 5 seconds with the tab open, which is how a 226 MB table accumulated
-// 60,290,806 block reads. Nobody paginates past a few hundred rows; the exact
-// total beyond that is decoration, not information. So the count scans at most
-// CAP+1 rows and reports whether it saturated, and the UI renders "10,000+".
-const COUNT_CAP = 10_000;
+// `count(*) … WHERE <same filters>`. On audit_events (222k rows) that count is
+// the expensive half of the request, and the dashboard polled it every 5
+// seconds — 720 requests an hour per open tab. Nobody paginates past a few
+// hundred rows, so the exact total beyond the cap is decoration.
+export const COUNT_CAP = 10_000;
 
 /**
- * Pagination total, bounded.
+ * One page of rows, plus an EXACT `has_more`.
  *
- * Takes the ROW-PRODUCING query (`SELECT 1 FROM … WHERE …`) rather than a table
- * name so the caller cannot accidentally count a different predicate than it
- * displayed — the two would drift the first time someone edited one filter.
+ * has_more is derived by asking for one row more than the page needs, not from
+ * the total. That distinction is the whole point: a capped total cannot answer
+ * "is there another page" — folding a saturated count into has_more makes the
+ * next button live forever, so a user paging past the cap gets empty pages and
+ * a still-enabled control. The over-fetch costs one row and is always right.
  *
- * Returns `exact:false` when the cap was hit, which callers must fold into
- * `has_more`: a saturated count means there IS more, regardless of offset.
+ * `rowsQuery` must carry its own ORDER BY and must NOT carry LIMIT/OFFSET.
  */
-async function boundedCount(rowsQuery: any): Promise<{ total: number; exact: boolean }> {
-  const r = await db.execute(sql`SELECT count(*)::int AS count FROM (${rowsQuery} LIMIT ${COUNT_CAP + 1}) t`);
+export async function pageRows(rowsQuery: any, limit: number, offset: number): Promise<{ rows: any[]; hasMore: boolean }> {
+  const got = (await db.execute(sql`${rowsQuery} LIMIT ${limit + 1} OFFSET ${offset}`)) as any[];
+  const hasMore = got.length > limit;
+  return { rows: hasMore ? got.slice(0, limit) : got, hasMore };
+}
+
+/**
+ * Pagination total — bounded, or refused.
+ *
+ * `LIMIT cap` only bounds work when the predicate MATCHES often enough to reach
+ * it. A selective filter never trips the limit, so the server scans the whole
+ * table to find the few rows that match and the cap buys nothing. These search
+ * filters are `lower(col) LIKE '%q%'` — a leading wildcard, unindexable by
+ * construction — so a filtered count is a guaranteed full scan of the table it
+ * counts.
+ *
+ * So a filtered request gets NO total (`null`) rather than an expensive one.
+ * The UI renders the range without a denominator, and `has_more` from pageRows
+ * still drives the pager correctly. Only the unfiltered case gets a count,
+ * where LIMIT genuinely stops the scan at cap+1 rows.
+ *
+ * Pass `countable: null` whenever a user-supplied predicate is in play.
+ */
+export async function boundedCount(countable: any | null): Promise<{ total: number | null; exact: boolean }> {
+  if (!countable) return { total: null, exact: false };
+  const r = await db.execute(sql`SELECT count(*)::int AS count FROM (${countable} LIMIT ${COUNT_CAP + 1}) t`);
   const n = Number((r as any[])[0]?.count ?? 0);
   return n > COUNT_CAP ? { total: COUNT_CAP, exact: false } : { total: n, exact: true };
 }
@@ -141,13 +164,13 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const q = (c.req.query('q') ?? '').trim().toLowerCase();
     const filters = sql`true ${q ? sql`AND (lower(name) LIKE ${'%' + q + '%'} OR lower(coalesce(base_image,'')) LIKE ${'%' + q + '%'})` : sql``}`;
     // Excludes build_logs (multi-KB blob, list view doesn't render it).
-    const rows = await db.execute(sql`SELECT id, org_id, name, version, region, kernel_path, rootfs_path,
-                                             default_cpu, default_ram_mb, default_disk_gb, state, content_hash,
-                                             image, entrypoint, ready_cmd, build_spec, created_at
-                                        FROM templates WHERE ${filters} ORDER BY created_at DESC LIMIT ${limit} OFFSET ${offset}`);
-    const { total, exact } = await boundedCount(sql`SELECT 1 FROM templates WHERE ${filters}`);
-    return c.json({ rows: camelizeAll(rows as any[]), total, total_exact: exact, offset, limit,
-                    has_more: !exact || offset + (rows as any[]).length < total });
+    const { rows, hasMore } = await pageRows(
+      sql`SELECT id, org_id, name, version, region, kernel_path, rootfs_path,
+                 default_cpu, default_ram_mb, default_disk_gb, state, content_hash,
+                 image, entrypoint, ready_cmd, build_spec, created_at
+            FROM templates WHERE ${filters} ORDER BY created_at DESC`, limit, offset);
+    const { total, exact } = await boundedCount(q ? null : sql`SELECT 1 FROM templates`);
+    return c.json({ rows: camelizeAll(rows), total, total_exact: exact, offset, limit, has_more: hasMore });
   })
 
   .get('/audit.json', async (c) => {
@@ -155,10 +178,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
     const q = (c.req.query('q') ?? '').trim().toLowerCase();
     const filters = sql`true ${q ? sql`AND (lower(action) LIKE ${'%' + q + '%'} OR lower(coalesce(resource_id,'')) LIKE ${'%' + q + '%'} OR lower(coalesce(org_id,'')) LIKE ${'%' + q + '%'} OR lower(coalesce(ip,'')) LIKE ${'%' + q + '%'})` : sql``}`;
-    const rows = await db.execute(sql`SELECT * FROM audit_events WHERE ${filters} ORDER BY created_at DESC LIMIT ${limit} OFFSET ${offset}`);
-    const { total, exact } = await boundedCount(sql`SELECT 1 FROM audit_events WHERE ${filters}`);
-    return c.json({ rows: camelizeAll(rows as any[]), total, total_exact: exact, offset, limit,
-                    has_more: !exact || offset + (rows as any[]).length < total });
+    const { rows, hasMore } = await pageRows(
+      sql`SELECT * FROM audit_events WHERE ${filters} ORDER BY created_at DESC`, limit, offset);
+    const { total, exact } = await boundedCount(q ? null : sql`SELECT 1 FROM audit_events`);
+    return c.json({ rows: camelizeAll(rows), total, total_exact: exact, offset, limit, has_more: hasMore });
   })
 
   .get('/commands.json', async (c) => {
@@ -177,7 +200,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // detector watches). Surface it so "working" and "stuck" are distinguishable
     // at a glance: a live build's idle counter sits near zero, a wedged one climbs.
     // LEFT JOIN, so every non-build command is unaffected and both columns are null.
-    const rows = await db.execute(sql`
+    const { rows, hasMore } = await pageRows(sql`
       SELECT c.*,
              t.build_phase AS progress_phase,
              CASE WHEN t.build_last_output_at IS NOT NULL
@@ -186,10 +209,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         FROM host_commands c
         LEFT JOIN templates t
           ON c.op LIKE 'template.build%' AND t.id = c.payload->>'templateId'
-       WHERE ${filters} ORDER BY c.created_at DESC LIMIT ${limit} OFFSET ${offset}`);
-    const { total, exact } = await boundedCount(sql`SELECT 1 FROM host_commands c WHERE ${filters}`);
-    return c.json({ rows: camelizeAll(rows as any[]), total, total_exact: exact, offset, limit,
-                    has_more: !exact || offset + (rows as any[]).length < total });
+       WHERE ${filters} ORDER BY c.created_at DESC`, limit, offset);
+    // Any user-supplied predicate ⇒ no count. `status` is an equality and would
+    // be cheaper than the LIKE, but "unfiltered only" is a rule that cannot rot
+    // as filters are added; a per-predicate exemption list would.
+    const { total, exact } = await boundedCount(q || statusFilter ? null : sql`SELECT 1 FROM host_commands c`);
+    return c.json({ rows: camelizeAll(rows), total, total_exact: exact, offset, limit, has_more: hasMore });
   })
 
   .get('/billing.json', async (c) => {
@@ -209,11 +234,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     //     every other reader (getOrgUsage, getUserSpendMicros, the finance
     //     series) divides by 3600. Without it this overstates storage revenue
     //     by 3600x the moment flags.bill_storage is on.
-    // CACHED + SINGLE-FLIGHT. The dashboard polls this every few minutes with an
-    // open tab, and several admins may hold that tab at once. Recomputing a
-    // GROUP BY over a day of billing_events per poll, per tab, is the read
-    // amplification that evicted the working set on 2026-08-08 — see
-    // analyticsCache.ts. Keyed on `hours` because that is the only input.
+    // CACHED + SINGLE-FLIGHT. The dashboard polls this with an open tab, and
+    // several admins may hold that tab at once. Recomputing a GROUP BY over a
+    // day of billing_events per poll, per tab, is work the product never asked
+    // for — see analyticsCache.ts. Keyed on `hours`, its only input.
     const r = await cachedAnalytics(`admin:billing.json:${hours}`, ANALYTICS_TTL_MS, () => db.execute(sql`
       SELECT org_id,
              SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'cpu'    THEN quantity ELSE 0 END)::bigint AS cpu_seconds,

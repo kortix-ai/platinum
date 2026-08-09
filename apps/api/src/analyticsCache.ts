@@ -6,8 +6,13 @@
  * `/admin/profitability.json` ran four full-window aggregations per request with a
  * 720-hour default (effectively the whole table, four times), and
  * `/admin/billing.json?hours=24` was polled every 30 s by an open admin tab.
- * Between them `billing_ts_idx` had served 4,449,777,570 tuples across 12,438
+ * Cumulatively `billing_ts_idx` had served 4,449,777,570 tuples across 12,438
  * scans — ~358k rows per scan, roughly 13% of the table each time.
+ *
+ * Those counters are cumulative and cannot be attributed to a moment, so this is
+ * NOT offered as the cause of any particular incident — only as evidence that
+ * the read path was doing far more work than the product needed. That is worth
+ * removing on its own terms.
  *
  * Two distinct problems, and a plain cache only fixes one:
  *
