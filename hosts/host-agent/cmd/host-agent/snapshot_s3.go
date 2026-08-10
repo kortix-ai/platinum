@@ -427,7 +427,7 @@ func postReplicaArrived(sandboxID string, snapVersion int64) error {
 // clean 'stopped', and the user only discovered it minutes or hours later when
 // /start failed with
 //
-//   read stop-meta: open …/stop-snap/stop-meta.json: no such file or directory
+//	read stop-meta: open …/stop-snap/stop-meta.json: no such file or directory
 //
 // Telling the CP at STOP time is what makes recovery possible while it is still
 // cheap: restoreLostStopSnap() can restore from a FRESH backup before the user
