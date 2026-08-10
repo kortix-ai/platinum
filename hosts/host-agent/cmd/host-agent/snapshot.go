@@ -799,8 +799,31 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	}
 
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
+	// Only clean up a jail dir THIS call created.
+	//
+	// The error paths below used to os.RemoveAll(jailDir) unconditionally, and
+	// MkdirAll is a no-op on a directory that already exists — so a restore for
+	// a sandbox that already has a jail (a retry, or anything running
+	// concurrently) would adopt the LIVE directory and then delete it on the way
+	// out: rootfs, the sandbox's egress CA key, and any file another path was
+	// mid-write on. That is where
+	//
+	//   [failed_start] inject boot environment: stage env file:
+	//   open /var/platinum/data/vms/sbx_…/env: no such file or directory
+	//
+	// came from on 2026-08-09 — writeEnvIntoOverlay staged into a directory this
+	// function had removed underneath it. Cleanup that deletes something it did
+	// not create is not cleanup.
+	_, jailStatErr := os.Stat(jailDir)
+	createdJail := os.IsNotExist(jailStatErr)
 	if err := os.MkdirAll(jailDir, 0755); err != nil {
 		return "", err
+	}
+	// Named so the intent survives: "undo what we made", not "wipe the path".
+	cleanupJailIfOurs := func() {
+		if createdJail {
+			_ = os.RemoveAll(jailDir)
+		}
 	}
 	// A warm restore cannot modify the mounted rootfs offline, but it can mint
 	// the host-only key before CH starts and overlap the public trust import
@@ -810,13 +833,13 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	if egress != nil {
 		pol, parseErr := egresspolicy.Parse(*egress)
 		if parseErr != nil {
-			_ = os.RemoveAll(jailDir)
+			cleanupJailIfOurs()
 			return "", fmt.Errorf("parse create-time network policy: %w", parseErr)
 		}
 		if pol.NeedsCA() {
 			guestCA, err = loadOrCreateSandboxCA(sandboxID, jailDir)
 			if err != nil {
-				_ = os.RemoveAll(jailDir)
+				cleanupJailIfOurs()
 				return "", fmt.Errorf("egress CA: %w", err)
 			}
 		}
