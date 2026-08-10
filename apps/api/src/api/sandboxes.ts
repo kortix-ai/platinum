@@ -4299,14 +4299,32 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // guest RAM in stop-snap. On another host the address is free and the S3
       // stop-snap restores the SAME memory image, so the resume stays stateful.
       //
-      // Only a LIVE holder can refuse it. Two STOPPED boxes sharing an address
-      // is the ordinary aftermath of address reuse and must not cause churn.
+      // 'stopped' BELONGS IN THIS LIST, and leaving it out cost 39 retries.
+      //
+      // The original reasoning was "only a LIVE holder can refuse it; two
+      // STOPPED boxes sharing an address is the ordinary aftermath of address
+      // reuse and must not cause churn". That is true of the CP's own model and
+      // false of the HOST's. Since the 2026-08-05 duplicate-IP fix the agent
+      // reserves addresses out of stopped snapshots too
+      // (reserveIPsFromStoppedSnaps), because a stopped box must get its own
+      // address back when it resumes.
+      //
+      // So a stopped neighbour DOES refuse the resume, and excluding it here
+      // made the CP re-pick the very host that would reject it. Measured on
+      // prod 2026-08-10: 39 start_replace_needed events for one sandbox, all on
+      // 51.158.248.124, inside 50 seconds — a hot loop, not the "next start
+      // re-places it" the event's own doc comment promises.
+      //
+      // The churn the old comment feared does not follow: excluding a host that
+      // is guaranteed to refuse is not churn, it is the placement working. If
+      // no other host is free the scheduler returns nothing and the box stays
+      // stopped, which is exactly what it did anyway — minus the retry storm.
       const ipHeldByLiveNeighbour = !!sbx.internalIp && !!sbx.hostId
         && (await db.select({ id: sandboxes.id }).from(sandboxes).where(and(
              eq(sandboxes.hostId, sbx.hostId),
              eq(sandboxes.internalIp, sbx.internalIp),
              ne(sandboxes.id, id),
-             inArray(sandboxes.state, ['running', 'starting', 'restoring']),
+             inArray(sandboxes.state, ['running', 'starting', 'restoring', 'stopped']),
            )).limit(1)).length > 0;
       const cantStartHere = ipHeldByLiveNeighbour || !srcHost || srcHost.state !== 'ready'
         || Date.now() - srcHost.lastHeartbeat.getTime() > 30_000
