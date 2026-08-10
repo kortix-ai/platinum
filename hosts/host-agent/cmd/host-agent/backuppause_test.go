@@ -83,14 +83,18 @@ func TestBackupPauseIsReported(t *testing.T) {
 }
 
 func TestPauseThresholdIsTightEnoughToCatchTheIncident(t *testing.T) {
-	// Median pause was 1,942 ms and p95 was 54,621 ms. A threshold above a
-	// couple of seconds would have stayed silent through 84 pauses over 60s.
+	// Calibrated against MEASUREMENT, not intuition: a strict reflink of a real
+	// 60 GiB prod rootfs takes ~6s (5,981ms ams-1, 6,106ms ams-2), because XFS
+	// reflink is O(extents). My first guess of 2s would have paged on every
+	// backup of a large sandbox — the alert-spam failure that mutes a channel.
+	// 15s is ~2.5x legitimate cost and still catches the 345,753ms incident 20x
+	// over, plus all 84 pauses over 60s in the 24h window.
 	b, err := os.ReadFile("main.go")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(b), "pausedMs > 2000") {
-		t.Fatal("pause threshold changed — it must stay near the observed median so real freezes alert")
+	if !strings.Contains(string(b), "pausedMs > 15000") {
+		t.Fatal("pause threshold changed — it must stay above the ~6s measured reflink cost and far below the 345s incident")
 	}
 }
 

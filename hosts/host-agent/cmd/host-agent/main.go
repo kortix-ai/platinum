@@ -2593,9 +2593,18 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 		pausedMs := time.Since(t0).Milliseconds()
 		// A pause is a live VM frozen — every millisecond is customer downtime.
-		// Reflink should make this single-digit ms; anything near a second means
-		// the copy is not O(1) any more and the next step is an outage.
-		if pausedMs > 2000 {
+		//
+		// MEASURED, not assumed. A strict reflink of a real 60 GiB prod rootfs
+		// takes ~6s (5,981ms on ams-1, 6,106ms on ams-2): XFS reflink is
+		// O(extents), not O(1), so the original "keeps the pause window O(1)"
+		// comment was wrong about that too. A 2s threshold — my first guess —
+		// would have paged on EVERY backup of a large sandbox, which is how a
+		// channel gets muted, and this one now carries a customer-visible outage.
+		//
+		// 15s sits ~2.5x above the measured legitimate cost and still catches the
+		// incident that prompted this by more than twenty times over (345,753ms),
+		// along with every one of the 84 pauses over 60s in Kortix's 24h window.
+		if pausedMs > 15000 {
 			captureErr(fmt.Errorf("backup paused a live VM for %dms", pausedMs),
 				"backup.pause.excessive", map[string]string{
 					"sandboxId": p.SandboxID,
