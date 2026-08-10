@@ -1640,14 +1640,35 @@ func heartbeatLoop(ctx context.Context) {
 				log.Printf("[host-agent] heartbeat: control plane says %s is stale — reaping", sid)
 				reapStaleVM(sid)
 			}
+			reaped := 0
 			for _, sid := range resp.ReapDisk {
+				// NEVER delete a jail dir we are actively working in.
+				//
+				// The CP decides what is orphaned from ITS view, and a
+				// restore_clone in flight looks exactly like an orphan to it:
+				// the jail dir exists, config.json is written, but no VM is
+				// live yet. Deleting it mid-restore produced
+				//
+				//   sandbox.restore_clone failed: open …/snap/config.json:
+				//   no such file or directory
+				//
+				// on prod 2026-08-10. The host is the only party that knows
+				// what it is doing right now, so the check belongs here. Skipped
+				// dirs are not lost — the CP re-sends ReapDisk on the next
+				// heartbeat, by which time the command has finished.
+				if sandboxBusy(sid) {
+					log.Printf("[host-agent] heartbeat: NOT reaping %s — a command is in flight on it", sid)
+					continue
+				}
 				dir := filepath.Join(dataRoot, "vms", sid)
 				if err := os.RemoveAll(dir); err != nil {
 					log.Printf("[host-agent] heartbeat: reap-disk %s failed: %v", sid, err)
+					continue
 				}
+				reaped++
 			}
-			if n := len(resp.ReapDisk); n > 0 {
-				log.Printf("[host-agent] heartbeat: reaped %d orphan jaildirs", n)
+			if reaped > 0 {
+				log.Printf("[host-agent] heartbeat: reaped %d orphan jaildirs", reaped)
 			}
 			for _, name := range resp.ReapTemplates {
 				if name == "" || name == "_kernel" || name == "." || name == ".." || strings.ContainsAny(name, "/") || strings.Contains(name, "..") {
@@ -1962,6 +1983,14 @@ func handle(ctx context.Context, c hostCommand) {
 		sbxLabel = *c.SandboxID
 	}
 	log.Printf("[host-agent] cmd %s op=%s sbx=%s", c.ID, c.Op, sbxLabel)
+	// Hold this sandbox against the disk reaper for as long as we are acting on
+	// it. Marked HERE, at the single dispatch choke point, rather than inside
+	// each spawn path: a registry that guards some entry points and not others
+	// looks correct and silently fails on the one that was missed.
+	if sbxLabel != "" {
+		markSandboxBusy(sbxLabel)
+		defer clearSandboxBusy(sbxLabel)
+	}
 	// Record a disk marker for long-running reconcilable ops (template.build*,
 	// sandbox.archive/backup) so that if THIS agent is killed mid-op by a restart,
 	// startup recovery finds the marker and terminalizes the command 'failed' at once

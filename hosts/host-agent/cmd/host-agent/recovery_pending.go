@@ -339,3 +339,61 @@ func pendingRetryOnce() {
 		}
 	}
 }
+
+// ── Sandboxes with a command in flight ──────────────────────────────────────
+//
+// The CP's disk reaper decides what is orphaned from its own view, and a spawn
+// in progress looks exactly like an orphan to it: the jail dir exists and its
+// files are written, but no VM is live yet. Deleting it mid-flight produced
+//
+//	sandbox.restore_clone failed: open …/snap/config.json:
+//	no such file or directory
+//
+// on prod 2026-08-10, and it is the same shape as the CAS temp-file race, the
+// restoreClone jail cleanup and the stale-binary roll found the same day: two
+// components with different ideas of what "in use" means, and the destructive
+// one acting on its own.
+//
+// The host is the only party that knows what it is doing right now, so it holds
+// the answer. Marked at the single command-dispatch choke point (handle()), not
+// inside each spawn path — a registry that guards some entry points and not
+// others looks correct and silently fails on the one that was missed.
+var (
+	sbxBusyMu sync.Mutex
+	sbxBusy   = map[string]int{} // sandboxID → in-flight command count
+)
+
+// markSandboxBusy holds a sandbox against the reaper. Refcounted: two commands
+// for one sandbox must not have the first to finish clear the second's hold.
+func markSandboxBusy(id string) {
+	if id == "" {
+		return
+	}
+	sbxBusyMu.Lock()
+	sbxBusy[id]++
+	sbxBusyMu.Unlock()
+}
+
+// clearSandboxBusy releases one hold, deleting the entry at zero so the map
+// cannot grow without bound across the agent's lifetime.
+func clearSandboxBusy(id string) {
+	if id == "" {
+		return
+	}
+	sbxBusyMu.Lock()
+	if n := sbxBusy[id] - 1; n > 0 {
+		sbxBusy[id] = n
+	} else {
+		delete(sbxBusy, id)
+	}
+	sbxBusyMu.Unlock()
+}
+
+// sandboxBusy reports whether any command is currently executing on this
+// sandbox. Fail-safe direction: an unknown id reads false, so this can only ever
+// DELAY a reap by one heartbeat, never suppress one for ever.
+func sandboxBusy(id string) bool {
+	sbxBusyMu.Lock()
+	defer sbxBusyMu.Unlock()
+	return sbxBusy[id] > 0
+}
