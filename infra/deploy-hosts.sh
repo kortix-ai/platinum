@@ -98,7 +98,16 @@ for H in "${HOSTS[@]}"; do
     --exclude 'verify/' \
     "$REPO_ROOT/" "$H:/tmp/pt-staging/" \
     || abort "$H rsync FAILED"
-  ssh "$H" "
+  # Keepalives are load-bearing, not hygiene. This one SSH session stays open
+  # across the WHOLE roll, including the drain that waits up to 300s for
+  # archives/backups/builds to finish — 300s of total silence on the channel.
+  # On 2026-08-09 pt-host-ams-2's session dropped ~100s into that wait and the
+  # roll reported "failed health gate (ssh/gate exit non-zero)" for a host that
+  # was completely healthy: the agent had rolled fine (agent_version confirmed
+  # it) and 18 VMs were intact. A false abort is expensive twice — it leaves the
+  # fleet HALF-ROLLED needing a human, and it teaches the operator that the gate
+  # lies, which is how a real failure gets waved through later.
+  ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=40 -o TCPKeepAlive=yes "$H" "
     set -e
     expected_cp='${PT_EXPECT_CONTROL_PLANE_URL:-}'
     if [ -n \"\$expected_cp\" ]; then
