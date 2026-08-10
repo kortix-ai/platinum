@@ -246,3 +246,98 @@ func noteCPReachable() {
 	cpDownSince = time.Time{}
 	cpDownFired = false
 }
+
+// ── RAID health ─────────────────────────────────────────────────────────────
+//
+// mdmonitor, the daemon whose entire job is to notice a failing disk, has been
+// FAILED on every prod host since 2026-07-07:
+//
+//	mdadm: No mail address or alert command - not monitoring.
+//
+// It wants a MAILADDR or a PROGRAM in mdadm.conf and has neither, so it exits 1
+// at boot. That left the fleet with NO disk-failure alerting at all: a dying
+// drive would have announced itself as sandboxes failing, not as a disk alert —
+// the same shape as the control plane being the only thing able to report that
+// the control plane was down.
+//
+// Fixing mdadm's mail config would put the signal on a path nothing else uses.
+// The agent already reports to the error backend, so it reads the array state
+// itself and reports through the pipeline that is actually watched.
+//
+// Worth being precise about what this can and cannot save: /boot and / are
+// RAID1 and genuinely recoverable, but the DATA array carrying every sandbox is
+// RAID0 — one NVMe failure loses the host's disks outright and no monitor
+// prevents that. Backups are the mitigation. What this buys is KNOWING, at the
+// moment it happens, instead of inferring it from failing customer workloads.
+const mdCheckInterval = 5 * time.Minute
+
+var mdDegradedFired = map[string]bool{}
+
+// parseMdstat returns array name → true when that array is DEGRADED.
+//
+// The status line looks like "      104791040 blocks super 1.2 [2/2] [UU]" and a
+// failed member shows as an underscore: [U_]. Arrays with no [Ux] block at all
+// (RAID0 has no redundancy to report) are reported as healthy here, because
+// there is no degraded STATE for them — they either work or the host has lost
+// its disks, which surfaces everywhere else at once.
+//
+// Pure and exported for test: the parsing is the part that must be right, and a
+// monitor that silently reads nothing is indistinguishable from a healthy fleet.
+func parseMdstat(contents string) map[string]bool {
+	out := map[string]bool{}
+	var current string
+	for _, line := range strings.Split(contents, "\n") {
+		if !strings.HasPrefix(line, " ") && strings.Contains(line, " : ") {
+			current = strings.TrimSpace(strings.SplitN(line, " : ", 2)[0])
+			continue
+		}
+		if current == "" {
+			continue
+		}
+		// Trim FIRST, then index. Taking LastIndex on the raw line and slicing
+		// the trimmed one offsets by the leading whitespace and reads the wrong
+		// substring — which reported every healthy array as degraded.
+		trimmed := strings.TrimSpace(line)
+		if i := strings.LastIndex(trimmed, "["); i >= 0 && strings.HasSuffix(trimmed, "]") {
+			state := trimmed[i:]
+			if strings.ContainsAny(state, "U_") && strings.Contains(state, "_") {
+				out[current] = true
+			} else if strings.Contains(state, "U") {
+				out[current] = false
+			}
+			current = ""
+		}
+	}
+	return out
+}
+
+// startRaidWatch reports a degraded array once per degradation, re-arming when
+// it recovers so a later failure is news again.
+func startRaidWatch() {
+	go func() {
+		defer guard("raidwatch")
+		for {
+			b, err := os.ReadFile("/proc/mdstat")
+			if err == nil {
+				for name, degraded := range parseMdstat(string(b)) {
+					if degraded && !mdDegradedFired[name] {
+						mdDegradedFired[name] = true
+						captureErr(fmt.Errorf("RAID array %s is DEGRADED on this host", name),
+							"raid.degraded", map[string]string{
+								"array": name,
+								"detail": "a member disk has failed. mdmonitor does not run on these hosts " +
+									"(no MAILADDR/PROGRAM in mdadm.conf), so this is the only disk-failure signal. " +
+									"Check /proc/mdstat and mdadm --detail. If this is the RAID0 data array the " +
+									"host's sandboxes are gone and recovery is from S3 backups.",
+							})
+						log.Printf("[raidwatch] ARRAY %s DEGRADED — see /proc/mdstat", name)
+					} else if !degraded && mdDegradedFired[name] {
+						mdDegradedFired[name] = false
+						log.Printf("[raidwatch] array %s recovered", name)
+					}
+				}
+			}
+			time.Sleep(mdCheckInterval)
+		}
+	}()
+}

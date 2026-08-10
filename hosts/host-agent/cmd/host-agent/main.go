@@ -631,6 +631,8 @@ func main() {
 	// Error tracking. No-op until PT_SENTRY_DSN is set. guard("main") reports a
 	// panic on the main goroutine before it crashes; flush drains on shutdown.
 	initObservability(agentVersion, hostID, region)
+	// Disk-failure alerting: mdmonitor is dead fleet-wide (see startRaidWatch).
+	startRaidWatch()
 	defer flushObservability()
 	defer guard("main")
 	// Let the CAS layer reach the same channel. It cannot import captureErr
