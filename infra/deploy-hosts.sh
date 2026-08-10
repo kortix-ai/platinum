@@ -86,7 +86,11 @@ file dist/host-agent | grep -q "ELF.*x86-64" \
 # as reporting lag. It was not: it was the only thing telling the truth.
 #
 # agentVersion is compiled in via -ldflags, so the binary can be asked directly.
-want="git:$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+# Only enforceable from a real checkout: without a HEAD there is nothing to
+# compare against, and the deploy-hosts fixture tests run this script from a
+# temp dir with a stub binary. Skip rather than invent a comparison.
+if head_sha="$(git rev-parse --short=12 HEAD 2>/dev/null)"; then
+want="git:${head_sha}"
 [ -n "$(git status --porcelain 2>/dev/null | head -1)" ] && want="${want}-dirty"
 got="$(strings dist/host-agent 2>/dev/null | grep -oE 'git:[0-9a-f]{12}(-dirty)?' | head -1)"
 if [ "${PT_ALLOW_STALE_DIST:-0}" != 1 ] && [ "$got" != "$want" ]; then
@@ -96,6 +100,7 @@ if [ "${PT_ALLOW_STALE_DIST:-0}" != 1 ] && [ "$got" != "$want" ]; then
   exit 2
 fi
 echo "▶ dist/host-agent matches HEAD (${want})"
+fi
 
 # Roll one host at a time, HEALTH-GATED and ABORT-ON-FAILURE. The invariant a
 # host-agent restart must preserve: it does NOT kill running VMs (KillMode=process
