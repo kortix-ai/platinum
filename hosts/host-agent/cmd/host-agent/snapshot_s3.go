@@ -415,3 +415,29 @@ func postReplicaArrived(sandboxID string, snapVersion int64) error {
 	body := map[string]any{"snapVersion": snapVersion}
 	return postJSON(path, body, nil)
 }
+
+// postStoppedWithoutSnapshot tells the CP that this sandbox was torn down with
+// NO stop-snapshot, so it cannot resume where it left off.
+//
+// pauseAndSave has two paths that force a VM down and then `return nil` —
+// `pause` failing on a wedged VMM, and snapshot-then-resume both failing. Both
+// are correct to bring the VM down and correct not to keep the old snapshot
+// (stale RAM against a newer disk is the corruption postSnapRefsCleared exists
+// to prevent). What was wrong is that they said NOTHING: the CP recorded a
+// clean 'stopped', and the user only discovered it minutes or hours later when
+// /start failed with
+//
+//   read stop-meta: open …/stop-snap/stop-meta.json: no such file or directory
+//
+// Telling the CP at STOP time is what makes recovery possible while it is still
+// cheap: restoreLostStopSnap() can restore from a FRESH backup before the user
+// ever touches the sandbox, and when the backup is too old to be safe the
+// sandbox carries an honest explanation instead of a filesystem error.
+//
+// Best-effort by design: a failed report must never turn a completed teardown
+// into a failed stop. The /start path still detects the missing snapshot on its
+// own, so this is an early warning, not the only line of defence.
+func postStoppedWithoutSnapshot(sandboxID, reason string) error {
+	path := fmt.Sprintf("/internal/hosts/%s/sandboxes/%s/no-stop-snapshot", hostID, sandboxID)
+	return postJSON(path, map[string]any{"reason": reason}, nil)
+}

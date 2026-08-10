@@ -200,3 +200,28 @@ dbTest('a sandbox already running is not touched', async () => {
   await restoreLostStopSnap();
   expect((await stateOf(id)).state).toBe('running');
 });
+
+dbTest('THE HANDOFF: the message the host writes at stop time is one this sweep picks up', async () => {
+  // The two halves are wired by a STRING. api/hosts.ts (no-stop-snapshot) writes
+  // the explanation, restoreLostStopSnap selects on LIKE '%stop-meta%'. If either
+  // side is reworded independently the sandbox is silently never recovered —
+  // no error, no log, just a box that stays broken. So assert the exact text the
+  // endpoint produces flows through this sweep.
+  const id = `${PREFIX}handoff`;
+  const hostWritten =
+    'read stop-meta: no stop snapshot was taken — the VM could not be paused (VMM wedged), so no snapshot could be taken';
+  await seedSandbox(id, { err: hostWritten, intervalMin: 60, backupAgeMin: 10 });
+  await restoreLostStopSnap();
+  expect((await stateOf(id)).state).toBe('restoring');
+});
+
+dbTest('the same message with a STALE backup is refused, not restored', async () => {
+  const id = `${PREFIX}handoffstale`;
+  const hostWritten =
+    'read stop-meta: no stop snapshot was taken — the snapshot failed and the VM could not be resumed, so it was torn down without one';
+  await seedSandbox(id, { err: hostWritten, intervalMin: 60, backupAgeMin: 600 });
+  await restoreLostStopSnap();
+  const st = await stateOf(id);
+  expect(st.state).toBe('failed-start');
+  expect(st.error_message).toContain('would discard everything since');
+});

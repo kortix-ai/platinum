@@ -2595,6 +2595,47 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // verify the sandbox actually belongs to that host before writing —
   // otherwise a compromised host could overwrite snap pointers for
   // sandboxes hosted elsewhere.
+  // The host tore a VM down with NO stop-snapshot, so it cannot resume where it
+  // left off. Reported at STOP time rather than discovered at start time.
+  //
+  // pauseAndSave force-tears-down in two situations — a VMM too wedged to pause,
+  // and a snapshot that fails when the VM also cannot be resumed. Both are right
+  // to bring the VM down, and right NOT to keep the previous snapshot (stale RAM
+  // against a newer disk is the corruption snap-refs clearing exists to prevent).
+  // What was wrong is that both said nothing: the CP recorded a clean 'stopped'
+  // and the user found out only when /start failed with a raw
+  // "read stop-meta: … no such file or directory", sometimes hours later.
+  //
+  // Recording it here makes recovery possible while it is still cheap.
+  // restoreLostStopSnap() keys on this message, so a sandbox with a FRESH backup
+  // is restored before the user ever touches it, and one whose backup is too old
+  // to be safe carries an honest explanation instead of a filesystem error.
+  //
+  // Deliberately does NOT change state: the sandbox IS stopped, and that is the
+  // truth. Only the explanation is added.
+  .post('/:id/sandboxes/:sbxId/no-stop-snapshot', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin' && auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
+    const hostId = c.req.param('id');
+    const guard = hostSelfGuard(c, hostId); if (guard) return guard;
+    const sbxId = c.req.param('sbxId');
+    const body = (await c.req.json().catch(() => null)) as null | { reason?: string };
+    const reason = String(body?.reason ?? 'the stop could not snapshot this VM').slice(0, 200);
+    // Scoped to THIS host's own sandbox, so one host cannot annotate another's.
+    await db.execute(sql`
+      UPDATE ${sandboxes}
+         SET error_message = ${'read stop-meta: no stop snapshot was taken — ' + reason}
+       WHERE id = ${sbxId} AND host_id = ${hostId} AND deleted_at IS NULL
+    `);
+    const { recordHostEvent } = await import('../hostEvents');
+    recordHostEvent({
+      hostId, sandboxId: sbxId, kind: 'stop_without_snapshot', severity: 'warn',
+      message: `sandbox stopped WITHOUT a snapshot — cannot resume: ${reason}`,
+      context: { reason },
+    });
+    return c.json({ ok: true });
+  })
+
   .post('/:id/sandboxes/:sbxId/snap-refs', async (c) => {
     const auth = c.get('auth');
     // 'host' too — this is a host-agent call; hostSelfGuard pins it to its own id.
