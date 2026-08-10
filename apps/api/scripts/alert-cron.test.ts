@@ -181,7 +181,7 @@ type Outcome = 'ok' | 'fail' | 'empty' | { rows: any[] };
 // The order gather() issues its checks in. Pinned by 'CHECK_KEYS matches
 // gather()' below, so this cannot rot without a test going red.
 const CHECK_KEYS = [
-  'stuckProvisioning', 'silentHosts', 'readyHosts', 'queueBacklog', 'failedCommands', 'fullHosts',
+  'stuckProvisioning', 'silentHosts', 'readyHosts', 'cpSamplerStaleSec', 'queueBacklog', 'failedCommands', 'fullHosts',
   'fleetSlots', 'hostErrorSpike', 'recurringFailure', 'cordonedOrDiskCrit', 'diskCritical',
   'cordonedDetail', 'failedBuilds', 'userFacingDenials', 'hostVmLoss', 'ourDbConns',
 ] as const;
@@ -784,4 +784,67 @@ describe('failed builds', () => {
 test('the test config covers every key readConfig produces', () => {
   const missing = Object.keys(readConfig({})).filter(k => !(k in cfg));
   expect(missing).toEqual([]);
+});
+
+// ── The CP-froze fingerprint ────────────────────────────────────────────────
+// On 2026-08-08 the control plane wedged at 19:02:34 and NOTHING paged for
+// thirteen minutes — a customer found it. Every host-side check stayed green,
+// correctly: the hosts were fine. The thing that was broken was the CP, and
+// nothing watched that. status_samples is written by the CP's own 1-minute
+// sampler, so its age is a direct liveness signal for the process.
+import { evaluate as evalCp } from './alert-cron';
+
+const cpBase = (over: Partial<Record<string, number>> = {}) => ({
+  stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0,
+  ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0,
+  recurringFailure: 0, readyHosts: 3, hostVmLoss: 0, userFacingDenials: 0,
+  fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, cpSamplerStaleSec: 0, ...over,
+}) as any;
+
+test('THE INCIDENT: a wedged CP pages even though every host is healthy', () => {
+  // 19:02:34 → 19:15:25 was 771s of silence with all three hosts fine.
+  const keys = evalCp(cpBase({ cpSamplerStaleSec: 771 }), readConfig({}), Number.MAX_SAFE_INTEGER, [])
+    .map((a: any) => a.key);
+  expect(keys).toContain('cp_sampler_stale');
+});
+
+test('a normal sample cadence is silent', () => {
+  for (const age of [0, 30, 61, 120]) {
+    const keys = evalCp(cpBase({ cpSamplerStaleSec: age }), readConfig({}), Number.MAX_SAFE_INTEGER, [])
+      .map((a: any) => a.key);
+    expect(keys).not.toContain('cp_sampler_stale');
+  }
+});
+
+test('one missed sample or a blue-green swap does NOT page', () => {
+  // The sampler runs every 60s and a swap blips it. Paging on a single miss is
+  // how a channel gets muted — 179s is still under the three-sample threshold.
+  const keys = evalCp(cpBase({ cpSamplerStaleSec: 179 }), readConfig({}), Number.MAX_SAFE_INTEGER, [])
+    .map((a: any) => a.key);
+  expect(keys).not.toContain('cp_sampler_stale');
+});
+
+test('the boundary is three missed samples', () => {
+  const at = (n: number) => evalCp(cpBase({ cpSamplerStaleSec: n }), readConfig({}), Number.MAX_SAFE_INTEGER, [])
+    .map((a: any) => a.key).includes('cp_sampler_stale');
+  expect(at(179)).toBe(false);
+  expect(at(180)).toBe(true);
+});
+
+test('a fresh install with no samples is not an incident', () => {
+  // The query returns 0 for an empty table; that must read as healthy, not as
+  // "infinitely stale".
+  const keys = evalCp(cpBase({ cpSamplerStaleSec: 0 }), readConfig({}), Number.MAX_SAFE_INTEGER, [])
+    .map((a: any) => a.key);
+  expect(keys).not.toContain('cp_sampler_stale');
+});
+
+test('it names the CP, not the fleet — the 2026-08-08 misdiagnosis', () => {
+  // A night was lost reading host_silent as "the hosts died". The message has
+  // to say the hosts are fine and point at the CP.
+  const a = evalCp(cpBase({ cpSamplerStaleSec: 771 }), readConfig({}), Number.MAX_SAFE_INTEGER, [])
+    .find((x: any) => x.key === 'cp_sampler_stale')!;
+  expect(a.message).toMatch(/NOT the fleet/);
+  expect(a.message).toMatch(/pool|mem/);
+  expect(a.severity).toBe('critical');
 });
