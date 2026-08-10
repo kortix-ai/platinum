@@ -1852,9 +1852,11 @@ func pollLoop(ctx context.Context) {
 		url := fmt.Sprintf("/internal/hosts/%s/commands/poll?max=4&wait_ms=%d", hostID, pollWaitMs)
 		if err := postJSONClient(pollClient, url, nil, &cmds); err != nil {
 			log.Printf("[host-agent] poll error: %v", err)
+			noteCPUnreachable(err)
 			time.Sleep(500 * time.Millisecond)
 			continue
 		}
+		noteCPReachable()
 		elapsed := time.Since(start)
 		// Healthy poll cycle (agent alive + CP reachable) → ping the uptime
 		// heartbeat, throttled. Absence of this is the "host went quiet" alarm.

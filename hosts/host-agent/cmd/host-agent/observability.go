@@ -25,9 +25,11 @@ package main
 //     operator drops the DSN into host.env.
 
 import (
+	"fmt"
 	"log"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	sentry "github.com/getsentry/sentry-go"
@@ -170,4 +172,77 @@ func flushObservability() {
 		return
 	}
 	sentry.Flush(2 * time.Second)
+}
+
+// ── The CP is dead and the CP cannot say so ─────────────────────────────────
+//
+// Every alerting path Platinum has runs ON the control-plane node: alert-cron
+// is a timer there, and #584's cp_sampler_stale reads a table the CP writes. So
+// a WEDGED CP is now covered — but a node that is gone entirely takes its own
+// alarm with it. On 2026-08-08 the CP was unreachable for thirteen minutes and
+// the first report came from a customer.
+//
+// A host is a different machine that already discovers this every few seconds:
+// its command poll fails. Reporting from here is genuinely off-box — the alert
+// originates on hardware that is still alive. It needs only the vendor-neutral
+// ingest DSN the agent already supports (PT_SENTRY_DSN), NOT an API token.
+//
+// Three hosts observe independently, so a single host's own network fault
+// produces one report rather than a fleet-wide claim; the operator can tell
+// "one host is isolated" from "the CP is gone" by how many arrive.
+const cpUnreachableAlertAfter = 3 * time.Minute
+
+var (
+	cpDownMu    sync.Mutex
+	cpDownSince time.Time
+	cpDownFired bool
+)
+
+// noteCPUnreachable records a failed poll and alerts once the CP has been
+// unreachable for longer than a deploy could explain.
+//
+// The threshold is deliberately well past a blue-green swap (seconds) and past
+// the ~33s a host roll takes, because an alert that fires on every deploy is
+// how a channel gets muted — and this one carries the outage nobody else can
+// see. Fires ONCE per outage; the flag resets on recovery so a recurrence is
+// news again.
+func noteCPUnreachable(err error) {
+	cpDownMu.Lock()
+	defer cpDownMu.Unlock()
+	if cpDownSince.IsZero() {
+		cpDownSince = time.Now()
+		return
+	}
+	down := time.Since(cpDownSince)
+	if cpDownFired || down < cpUnreachableAlertAfter {
+		return
+	}
+	cpDownFired = true
+	// SYNTHESIZE the reported error; do NOT pass the raw poll error through.
+	//
+	// obsFilterNoise drops any exception whose value contains "connection
+	// refused" or "context deadline exceeded" — which is EXACTLY what a poll
+	// against a dead control plane returns. Reporting the raw error would have
+	// been filtered out silently: an alert that looks wired up, ships, and never
+	// fires, for the one outage nothing else can see. The cause is preserved as
+	// a tag, where the filter does not reach.
+	captureErr(fmt.Errorf("control plane unreachable from this host for %.0fs", down.Seconds()),
+		"cp.unreachable.from.host", map[string]string{
+			"downSeconds": fmt.Sprintf("%.0f", down.Seconds()),
+			"cause":       err.Error(),
+			"detail": "this HOST cannot reach the control plane. Reported from the host because a CP that is " +
+				"down cannot report itself — alert-cron and cp_sampler_stale both live on the CP node. If reports " +
+				"arrive from EVERY host the control plane is gone; from ONE, that host is isolated.",
+		})
+}
+
+// noteCPReachable clears the outage so the next one alerts again.
+func noteCPReachable() {
+	cpDownMu.Lock()
+	defer cpDownMu.Unlock()
+	if !cpDownSince.IsZero() && cpDownFired {
+		log.Printf("[host-agent] control plane reachable again after %s", time.Since(cpDownSince).Round(time.Second))
+	}
+	cpDownSince = time.Time{}
+	cpDownFired = false
 }
