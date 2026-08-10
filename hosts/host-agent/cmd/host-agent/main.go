@@ -2564,14 +2564,46 @@ func handle(ctx context.Context, c hostCommand) {
 			break
 		}
 		_ = os.Remove(stagingRootfs)
-		cpErr := exec.Command("cp", "--reflink=auto", liveRootfs, stagingRootfs).Run()
+		// STRICT reflink. `auto` is permission for GNU cp to silently fall back to
+		// a full byte copy, and this copy happens with the VM PAUSED — so the
+		// fallback turns an O(1) metadata operation into an O(size) outage while
+		// the comment above still claims the window is short.
+		//
+		// Kortix incident 2026-08-10: a backup held sbx_01KZPQZQADT50VDZ9N98WYAAVS
+		// paused for 345,753 ms and their App served Cloudflare 502s for the whole
+		// window. Across 24h: 1,725 backups, 603.7 sandbox-minutes of pause, 84
+		// pauses over 60s, worst 1,071,752 ms — 17m52s of a live VM frozen. Backups
+		// begin 3 minutes after create and repeat hourly, so any long-lived sandbox
+		// could take this outage every hour.
+		//
+		// Failing the backup is strictly better than freezing a customer's VM for
+		// minutes: a missed backup is recoverable and retried, an outage is not.
+		// The error names the cause because "backup failed" alone would send the
+		// next person hunting S3 or disk space rather than filesystem support.
+		cpOut, cpErr := exec.Command("cp", "--reflink=always", liveRootfs, stagingRootfs).CombinedOutput()
 		// Resume immediately — we want the pause window short even on cp failure.
 		_, _ = chRemoteCtx(v.apiSock, 30*time.Second, "resume")
+		// Everything below runs with the VM RUNNING again. Nothing — not even
+		// formatting an error string — belongs between the copy and the resume.
 		if cpErr != nil {
-			errMsg = fmt.Sprintf("backup reflink copy: %v", cpErr)
+			errMsg = fmt.Sprintf("backup reflink copy: reflink unavailable for %s (%v: %s) — refusing to "+
+				"hold the VM paused for a full byte copy; the data root must be on a reflink-capable "+
+				"filesystem (XFS reflink=1)", liveRootfs, cpErr, strings.TrimSpace(string(cpOut)))
 			break
 		}
 		pausedMs := time.Since(t0).Milliseconds()
+		// A pause is a live VM frozen — every millisecond is customer downtime.
+		// Reflink should make this single-digit ms; anything near a second means
+		// the copy is not O(1) any more and the next step is an outage.
+		if pausedMs > 2000 {
+			captureErr(fmt.Errorf("backup paused a live VM for %dms", pausedMs),
+				"backup.pause.excessive", map[string]string{
+					"sandboxId": p.SandboxID,
+					"pausedMs":  fmt.Sprintf("%d", pausedMs),
+					"detail": "a reflink copy should be O(1). A pause this long means the VM was frozen " +
+						"and unreachable for that entire window — the shape of the 2026-08-10 Kortix App 502s.",
+				})
+		}
 
 		// Tar+zstd the staged rootfs alongside a tiny meta.json so the
 		// restore knows which template to fresh-boot against.
