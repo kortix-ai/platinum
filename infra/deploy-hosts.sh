@@ -73,6 +73,30 @@ log "rolling ${#HOSTS[@]} host(s): ${HOSTS[*]}"
 file dist/host-agent | grep -q "ELF.*x86-64" \
   || { echo "dist/host-agent is not linux/amd64 — run infra/deploy-bundle.sh first"; exit 2; }
 
+# ...and that it is the binary for the code we are ACTUALLY rolling.
+#
+# The two checks above verify the binary EXISTS and is the right architecture.
+# Neither verifies it matches HEAD, and this script never rebuilds — it installs
+# whatever deploy-bundle.sh last left in dist/. On 2026-08-10 that shipped a
+# host-agent built at e19e6433 to all three prod hosts during a roll of
+# 5b54f1b1, so the fix being rolled (#581) was simply not in the binary. The
+# roll reported success on every host and the gate passed, because everything it
+# checks WAS true — the agent restarted, recovery ran, VMs were intact. Only
+# hosts.agent_version disagreed, and a stale-looking version is easy to dismiss
+# as reporting lag. It was not: it was the only thing telling the truth.
+#
+# agentVersion is compiled in via -ldflags, so the binary can be asked directly.
+want="git:$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+[ -n "$(git status --porcelain 2>/dev/null | head -1)" ] && want="${want}-dirty"
+got="$(strings dist/host-agent 2>/dev/null | grep -oE 'git:[0-9a-f]{12}(-dirty)?' | head -1)"
+if [ "${PT_ALLOW_STALE_DIST:-0}" != 1 ] && [ "$got" != "$want" ]; then
+  echo "dist/host-agent is STALE: built at ${got:-unknown}, rolling ${want}."
+  echo "  Rebuild with: infra/build-host-binaries.sh"
+  echo "  (this script does NOT rebuild; it installs whatever is in dist/)"
+  exit 2
+fi
+echo "▶ dist/host-agent matches HEAD (${want})"
+
 # Roll one host at a time, HEALTH-GATED and ABORT-ON-FAILURE. The invariant a
 # host-agent restart must preserve: it does NOT kill running VMs (KillMode=process
 # + cloud-hypervisor in its own systemd-run scope) and the agent re-adopts them
