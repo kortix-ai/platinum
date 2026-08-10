@@ -3662,6 +3662,31 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		// is guaranteed reflink-capable (see feat/reflink-capability-provisioning),
 		// and a spawn that works slowly must not become a spawn that fails. So we
 		// keep the old behaviour exactly and only make the degradation LOUD.
+		// Bound concurrent clones. MEASURED on prod 2026-08-10 by creating six
+		// sandboxes at once and reading the per-op split: on the host that took
+		// four of them, clone cost rose monotonically with concurrency —
+		//
+		//   cp=1612ms → 2971ms → 4253ms → 5218ms   (3.2x by the fourth)
+		//
+		// while hosts that took a single clone each came in at ~1650ms. So the
+		// cost is driven by CONCURRENT I/O, not by the host and not by template
+		// fragmentation (an extent-count model was proposed and falsified — see
+		// the comment above the perf log line). Unbounded, this is what produced
+		// cp=22499ms next to a running sandbox.backup, and the 782804ms clone
+		// that cordoned two hosts for slow_boot and pushed them past the
+		// heartbeat deadline into host_lost.
+		//
+		// 4, not buildGate's 2: a clone is ~1.6s where a build is minutes, so a
+		// tighter cap would throttle ordinary spawn bursts for no reason. At 4
+		// the worst in-flight clone is ~5s — slower than solo, still far inside
+		// the 90s slow-boot cordon — and beyond that they queue at ~1.6s each
+		// instead of degrading without limit.
+		// Released via defer, NOT after the timer: the fallback below can return
+		// on a failed copy, and a slot leaked on that path ratchets the cap down
+		// until every spawn on this host blocks for ever — strictly worse than
+		// having no gate at all.
+		cloneGate <- struct{}{}
+		defer func() { <-cloneGate }()
 		clone := exec.Command("cp", "--reflink=always", rootfsPath, overlayPath)
 		if out, err := clone.CombinedOutput(); err != nil {
 			_ = os.Remove(overlayPath) // a partial dst would break the retry

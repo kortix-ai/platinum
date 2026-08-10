@@ -1308,3 +1308,15 @@ func maybeSudo(argv []string) []string {
 	}
 	return argv
 }
+
+// cloneGate bounds how many rootfs clones run concurrently on this host.
+//
+// Same counting-semaphore shape as buildGate, sized from measurement rather
+// than analogy: see the comment at the clone site in main.go for the six-sandbox
+// experiment that produced 1612 → 2971 → 4253 → 5218 ms as concurrency rose.
+//
+// A clone is ~1.6s solo where a build is minutes, so this cap is 4 rather than
+// buildGate's 2 — tight enough that the pathological cases (22s next to a
+// backup, 782s under a storm) cannot recur, loose enough that an ordinary burst
+// of spawns is not serialised for no reason.
+var cloneGate = make(chan struct{}, 4)
