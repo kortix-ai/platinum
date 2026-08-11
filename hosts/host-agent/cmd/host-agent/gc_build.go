@@ -54,7 +54,7 @@ func gcBuildStore() {
 	reapBuildScratch()
 	// Keep the layer cache unless the disk needs the space. A build that starts
 	// warm is worth hundreds of seconds; a build that ENOSPCs is worth nothing.
-	if free := dataDiskFreePct(); shouldEvictLayerCache(free) {
+	if free := layerCacheFreePct(); shouldEvictLayerCache(free) {
 		log.Printf("[build-gc] data disk %d%% free (<%d%%) — evicting the podman layer cache too", free, buildCacheEvictPct)
 		prunePodmanImagesAll()
 	} else {
@@ -179,8 +179,56 @@ const buildDiskLowWaterPct = 10
 // when it cannot be determined (in which case callers must NOT act as if the
 // disk were full — an unreadable statfs is not evidence of pressure).
 func dataDiskFreePct() int64 {
+	return freePctOf(dataRoot)
+}
+
+// layerCacheFreePct measures the filesystem that actually holds podman's image
+// store, which is NOT necessarily the data root.
+//
+// PROD 2026-08-11. ams-1 was provisioned with
+// graphroot=/var/platinum/data/podman-storage on the 6.8 TB XFS data volume.
+// ams-2 and ams-3 kept podman's DEFAULT /var/lib/containers/storage — on the
+// 98 GB ext4 OS root. Nobody noticed, because the guard that is supposed to
+// release the layer cache measured dataRoot:
+//
+//	ams-2   /            99% USED, 1.7 GB free, 1401 images, 85 GB reclaimable
+//	        dataRoot     64% FREE  ->  shouldEvictLayerCache() said "plenty"
+//
+// So the aggressive sweep had never once run, on either host, ever. The
+// scheduler's own disk gate reads the same data-root metric and believed ams-2
+// had 4,424 GB free. A full OS root is how a node is lost outright: systemd
+// cannot write, sshd cannot fork. The next Kortix image (5.47 GB) would not
+// have fit in 1.7 GB.
+//
+// A guard must measure the thing it is protecting. Statfs the graphroot, so a
+// host with this drift defends itself regardless of how it was provisioned —
+// and so does any future host whose storage lands somewhere unexpected.
+//
+// Falls back to dataRoot when the graphroot cannot be resolved: on a correctly
+// provisioned host they are the same filesystem, so the behaviour is unchanged.
+func layerCacheFreePct() int64 {
+	if root := podmanGraphRoot(); root != "" {
+		if pct := freePctOf(root); pct >= 0 {
+			return pct
+		}
+	}
+	return freePctOf(dataRoot)
+}
+
+// podmanGraphRoot resolves podman's image store. Prefers the running config
+// over any assumption about where it "should" be — the whole point is that the
+// assumption was wrong on two of three prod hosts.
+func podmanGraphRoot() string {
+	out, err := exec.Command("podman", "info", "--format", "{{.Store.GraphRoot}}").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func freePctOf(path string) int64 {
 	var st syscall.Statfs_t
-	if err := syscall.Statfs(dataRoot, &st); err != nil {
+	if err := syscall.Statfs(path, &st); err != nil {
 		return -1
 	}
 	total := int64(st.Blocks) * int64(st.Bsize)
