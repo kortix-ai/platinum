@@ -273,7 +273,7 @@ short runs hiding leaks, stale-platform comparisons.
 ## 8. Layout
 
 ```
-agentenv/bench/
+agent1/bench/
   BENCHMARK.md      this spec (source of truth)
   hdr.ts            HDR latency recorder — tails, lossless merge, CO-aware
   provider.ts       fixed provider interface + Platinum driver (competitor drivers slot in)

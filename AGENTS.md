@@ -37,15 +37,15 @@ feature branch -> pull request -> main -> staging -> prod
 | Production | `prod` | `Production` | `https://api.platinum.dev` | `https://platinum.dev` | `apps/api/.env.prod` |
 | Agent-1 | `agent1` | `Agent-1` | `https://api-agent1.platinum.dev` | — | `apps/api/.env.agent1` |
 
-Agent-1 is the **agent-env lane**: a production-parallel cell operated 24/7 by
-the continual-harness agent (`agentenv/README.md`, `docs/agent-env.md`). It sits
+Agent-1 is the **agent1 lane**: a production-parallel cell operated 24/7 by
+the continual-harness agent (`agent1/README.md`, `docs/agent1.md`). It sits
 OUTSIDE the promotion chain — nothing promotes into or out of it automatically.
 The harness holds agent1 credentials only; fixes proven on the lane reach `main`
 through ordinary reviewed PRs, then flow dev → staging → prod as usual.
 
-The agent-env's persistent brain — its goal, architecture, build log, and every
-human directive — lives in **`agentenv/memory/`** (episodic/semantic/procedural +
-intent). The benchmark that measures the one goal is **`agentenv/bench/BENCHMARK.md`**
+The agent1's persistent brain — its goal, architecture, build log, and every
+human directive — lives in **`agent1/memory/`** (episodic/semantic/procedural +
+intent). The benchmark that measures the one goal is **`agent1/bench/BENCHMARK.md`**
 (§4 = the exhaustive flow catalog). Agents on the agent1 lane read and append to
 that memory every cycle.
 

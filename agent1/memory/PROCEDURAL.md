@@ -6,11 +6,11 @@ How to do the recurring things. Update when a procedure changes or a gotcha is l
 
 ```sh
 export PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN)   # lane admin token
-bun agentenv/bench/run.ts --lane agent1 --layer liveness                 # 30s create→exec→delete gate
-bun agentenv/bench/run.ts --lane agent1 --layer l1 --samples 8 --hold 12 # L1 perf + scale ramp → knee
-bun agentenv/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rate 2 --duration 120
+bun agent1/bench/run.ts --lane agent1 --layer liveness                 # 30s create→exec→delete gate
+bun agent1/bench/run.ts --lane agent1 --layer l1 --samples 8 --hold 12 # L1 perf + scale ramp → knee
+bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rate 2 --duration 120
 ```
-- Output is a **capacity profile** (tails + knee + RTO), never a score → `reports/agent-env/bench/*.json`.
+- Output is a **capacity profile** (tails + knee + RTO), never a score → `reports/agent1/bench/*.json`.
 - Chaos cases: `host-agent-kill`, `vsock-partition`, `cp-restart`, `disk-pressure`,
   `node-reboot`, `host-agent-restart`. Chaos is **agent1-only by construction** (injects
   real host faults). Add new cases in `bench/chaos.ts` `FAULTS`.
@@ -23,12 +23,12 @@ bun agentenv/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --r
 - Env: `bash infra/env.sh get|set|render agent1 …` (dotenvx; commit ciphertext).
 - SSH: `ssh agent1-cp` (root), `ssh agent1-host` (ubuntu+sudo). Key `~/.ssh/platinum_agent1_ed25519`.
 - Health: `curl -fsS https://agent1-api.platinum.dev/health`. Logs: `journalctl -u platinum-control-plane@*` on the CP.
-- Full runbook + split-box gotchas: `docs/agent-env.md` (esp. §4b).
+- Full runbook + split-box gotchas: `docs/agent1.md` (esp. §4b).
 
 ## The loop protocol (what a cycle does)
 
 1. Read memory: `INTENT.md` → `SEMANTIC.md` → tail of `EPISODIC.md` → this file.
-2. Read the ranked backlog: `.kortix/memory/agent-env/objectives.md`.
+2. Read the ranked backlog: `.kortix/memory/agent1/objectives.md`.
 3. Pick ONE objective (highest-leverage toward the top-mark of the current metric).
 4. Run the champion/challenger experiment (`METHOD.md`): change → deploy agent1 →
    benchmark → keep or revert. Adversary-verify before it counts.
@@ -45,7 +45,7 @@ bun agentenv/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --r
 
 ## Gotchas learned (don't relearn these)
 
-- `api-agent1.platinum.dev` is **poisoned** in the Cloudflare zone (resolves empty on the
+- `agent1-api.platinum.dev` is **poisoned** in the Cloudflare zone (resolves empty on the
   authoritative NS). The API host is `agent1-api.platinum.dev`. Don't switch back.
 - Cross-subdomain cookies need `PT_COOKIE_DOMAIN=.platinum.dev` (parent), not a sibling host.
 - The sandbox host talks to the CP **directly** (`/etc/hosts` pin), never through

@@ -5,7 +5,7 @@
 #   apps/api/.env.staging  encrypted profile for the STAGING control plane
 #   apps/api/.env.prod     encrypted profile for the PRODUCTION control plane
 #   apps/api/.env.agent1   encrypted profile for the AGENT-ENV control plane
-#                          (the 24/7 continual-harness lane — docs/agent-env.md)
+#                          (the 24/7 continual-harness lane — docs/agent1.md)
 #   apps/api/.env.local  plaintext, gitignored, YOUR machine only
 #   apps/api/.env.keys   private decryption keys, gitignored, NEVER commit
 #

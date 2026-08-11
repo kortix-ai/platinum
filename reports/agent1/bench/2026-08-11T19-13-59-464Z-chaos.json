@@ -1,0 +1,31 @@
+{
+  "layer": "L3-chaos",
+  "case": "host-agent-kill",
+  "lane": "agent1",
+  "startedAt": "1970-01-01T00:00:00.086Z",
+  "loadRate": 2,
+  "durationSec": 90,
+  "faultAt": 23,
+  "recoverySec": 3.7,
+  "failedDuring": 0,
+  "liveBefore": 0,
+  "liveAfterRecovery": 0,
+  "phantom": 0,
+  "invariantHeld": true,
+  "notes": [
+    "case: SIGKILL the host-agent (VMs must survive — KillMode=process); it restarts + re-registers"
+  ],
+  "lat": {
+    "n": 180,
+    "errors": 0,
+    "error_rate": 0,
+    "p50": 630.78,
+    "p90": 667.65,
+    "p99": 2932.74,
+    "p999": 3424.26,
+    "p9999": 3424.26,
+    "max": 3424.29,
+    "mean": 698.27,
+    "min": 590.56
+  }
+}

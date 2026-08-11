@@ -1,10 +1,10 @@
 #!/usr/bin/env bun
 // Coverage matrix — every flow that matters to Platinum, and what probes it.
 //
-//   bun agentenv/bench/coverage.ts        # print coverage report + missing list
+//   bun agent1/bench/coverage.ts        # print coverage report + missing list
 //
 // Statuses:
-//   bench     — measured by bench.ts (scored)
+//   bench     — measured by run.ts (scored)
 //   verify    — covered by a verify/ or infra/ script (pass/fail, lane-runnable)
 //   partial   — some cases covered, known gaps in the notes
 //   missing   — no automated probe exists; harness backlog

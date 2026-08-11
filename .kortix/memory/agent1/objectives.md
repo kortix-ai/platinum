@@ -1,4 +1,4 @@
-# agent-env objective backlog
+# agent1 objective backlog
 
 Owned by the harness; re-ranked by `harness-reflector` from cycle evidence.
 One goal above all of it: **an e2b/Daytona-worthy sandbox cloud — deterministic,
@@ -6,14 +6,14 @@ reliable in prod, scales without babysitting.** Every objective cites its
 evidence; close an objective only with linked proof (verify JSON, incident doc,
 merged CR).
 
-## THE BENCHMARK is now `agentenv/bench/` (read `BENCHMARK.md` FIRST)
+## THE BENCHMARK is now `agent1/bench/` (read `BENCHMARK.md` FIRST)
 
 The old 100/100 scorecard is deleted. The measure is a **capacity profile**
 (tails + knees + RTO/RPO), three layers (L1 perf / L2 adversarial / L3 chaos),
 run open-loop against the real public edge. `BENCHMARK.md` §4 is the exhaustive
 flow catalog (~70 cases: datacenter loss, node death, warm migration, flaky
 node, disk fill, region loss, …) — every one is a benchmark case AND a work item.
-Run: `PT_TOKEN=… bun agentenv/bench/run.ts --lane agent1 --layer {liveness|l1|chaos --case …}`.
+Run: `PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer {liveness|l1|chaos --case …}`.
 
 **First honest L1 baseline (agent1, 2026-08-11):** cold_spawn p50 602ms/p99 762ms
 (vs e2b measured ~717ms / Daytona ~742ms), exec_rtt p50 67ms (beats Runloop 100ms),
@@ -75,7 +75,7 @@ for `main`:
 
 ## THE COLONY is live in kortix.yaml (harness=fix, adversary=break, reflector=refine)
 
-- **adversary** (`.kortix/opencode/agents/adversary.md`, hourly `agent-env-adversary`
+- **adversary** (`.kortix/opencode/agents/adversary.md`, hourly `agent1-adversary`
   trigger): its ONLY job is to break agent1 across L1/L2/L3 + the §4 catalog and write
   reproducible findings here — it never fixes. Should run the smartest available model.
   The harness/fixer turns its findings into guarded fixes. Constant pressure = the fuel.
@@ -84,17 +84,17 @@ for `main`:
 
 -1. **FINDING (2026-08-11, dev): `stop(waitForStopped)` drops the held POST
    socket** — surfaced by PlatinumBench's first live run
-   (`reports/agent-env/bench/2026-08-11T13-43-*.json`). The long-held
+   (`reports/agent1/bench/2026-08-11T13-43-*.json`). The long-held
    response path (`waitForStopped`/`waitTimeoutMs`) dies with
    "socket connection was closed unexpectedly" — suspect idle-timeout in the
    edge path (Vercel rewrite / Cloudflare / Caddy `flush_interval`) or CP
    drain. Reproduce, root-cause, fix on the lane, prove via bench
    `stop_start_ms` going green. This is a customer-visible API contract
    breach on a shared code path — it outranks everything below.
-0. **PlatinumBench green and baselined on the lane.** `agentenv/bench/`
-   (spec.ts = the bar) run on agent1, `--save-baseline` committed, `--gate`
-   wired into every cycle. Bench score delta IS the cycle's progress metric;
-   every other objective justifies itself by which bench metric it moves.
+0. **PlatinumBench green and baselined on the lane.** `agent1/bench/`
+   run every cycle; progress = frontier movement in the capacity profile
+   (tails / knee / RTO-RPO), never a 0-100 score. Every objective justifies
+   itself by which frontier it moves. See agent1/bench/BENCHMARK.md.
 1. **Eliminate flakiness in the verification corpus.** Run each suite with
    `--repeat 5` on agent1; every script in the runner's flake table becomes a
    root-caused fix (race, ordering, timing assumption) — never a retry wrapper.
@@ -124,10 +124,10 @@ for `main`:
    enforced; a full host still accepts spawns. Design + prove on agent1.
 9. **Alert independence.** alert-cron runs on the box it monitors (shared
    fate — proven blind in the 2026-08-08 incident). Move lane alerting off-box.
-10. **Coverage to 100%.** `bun agentenv/bench/coverage.ts` is the matrix —
+10. **Coverage to 100%.** `bun agent1/bench/coverage.ts` is the matrix —
     56% probed at seeding (8 bench + 21 verify of 52 flows), 11 missing,
     12 partial. Every cycle that adds a probe moves a flow up; every limits
-    run that finds a new failure mode adds a flow. Method: `agentenv/METHOD.md`
+    run that finds a new failure mode adds a flow. Method: `agent1/METHOD.md`
     (autoresearch loop — one change, fixed measure, keep or revert).
 11. **Codify Caddy/DNS.** Prod Caddyfile is hand-maintained and drifts; the
     lane's Caddyfile + DNS records live in-repo from day one — make that the

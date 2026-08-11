@@ -4,7 +4,7 @@ name: Deploy Control Plane
 #   main           → DEVELOPMENT
 #   staging        → STAGING
 #   prod           → PRODUCTION
-#   agent1 → AGENT-1 (the 24/7 continual-harness lane, docs/agent-env.md)
+#   agent1 → AGENT-1 (the 24/7 continual-harness lane, docs/agent1.md)
 #
 # Reuses the proven infra/deploy-bundle.sh, which now rolls EACH node in the
 # target list sequentially. Every node's swap is itself zero-downtime

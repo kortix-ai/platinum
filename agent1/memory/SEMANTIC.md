@@ -109,4 +109,4 @@ Separate Scaleway org `7813896c…` / project `platinum-agent1` `6a1011c6…`. C
 51.159.202.234 (KVM + CH fork). FE `agent1.platinum.dev` (Vercel), API
 `agent1-api.platinum.dev` (NOT api-agent1 — that label is poisoned in the CF zone).
 Sandboxes `*.sbx-agent1.platinum.dev`. Own S3 bucket, DNS, dotenvx keypair. Branch
-`agent1`, PR #605. Admin login: marko@kortix.ai. Full detail: `../../docs/agent-env.md`.
+`agent1`, PR #605. Admin login: marko@kortix.ai. Full detail: `../../docs/agent1.md`.

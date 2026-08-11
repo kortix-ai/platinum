@@ -1,5 +1,5 @@
 node_modules
 .git
-agentenv/state
+agent1/state
 **/*.png
 dist

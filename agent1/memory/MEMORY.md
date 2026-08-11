@@ -1,6 +1,6 @@
-# agent-env core memory — root index
+# agent1 core memory — root index
 
-This directory is the **persistent brain** of the agent-env: everything built,
+This directory is the **persistent brain** of the agent1: everything built,
 everything decided, everything the human directed, and everything the 24/7 loop
 learns. It exists so no context is ever lost between sessions, agents, or humans.
 Read it on start; append to it as you go. Keep it a few simple markdown files.
@@ -37,8 +37,8 @@ Read it on start; append to it as you go. Keep it a few simple markdown files.
 
 - The benchmark spec + engine: [`../bench/BENCHMARK.md`](../bench/BENCHMARK.md) (§4 = the
   exhaustive flow catalog of every case we could encounter).
-- The lane runbook: [`../../docs/agent-env.md`](../../docs/agent-env.md).
+- The lane runbook: [`../../docs/agent1.md`](../../docs/agent1.md).
 - The harness (agents/skills/triggers): `../../.kortix/` + [`../README.md`](../README.md).
 - The method: [`../METHOD.md`](../METHOD.md) (autoresearch: one change → fixed measure → keep or revert).
-- The ranked work backlog: `../../.kortix/memory/agent-env/objectives.md`.
+- The ranked work backlog: `../../.kortix/memory/agent1/objectives.md`.
 - The paper: Continual Harness, arXiv:2605.09998.

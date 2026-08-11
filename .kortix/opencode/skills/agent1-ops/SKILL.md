@@ -1,12 +1,12 @@
 ---
-name: agent-env-ops
-description: "Operate the agent1 lane — deploy agent1 to agent1-cp, manage the .env.agent1 profile, run smoke checks, read logs/metrics/alerts, provision or repair agent1 hosts. Load for any deploy, env, DNS, host, or observability operation on the agent-env lane."
+name: agent1-ops
+description: "Operate the agent1 lane — deploy agent1 to agent1-cp, manage the .env.agent1 profile, run smoke checks, read logs/metrics/alerts, provision or repair agent1 hosts. Load for any deploy, env, DNS, host, or observability operation on the agent1 lane."
 ---
 
-# agent-env-ops — operating the agent1 lane
+# agent1-ops — operating the agent1 lane
 
 The agent1 lane is a full production-parallel Platinum cell: control plane
-`agent1-cp` (`api-agent1.platinum.dev`), sandbox hosts under
+`agent1-cp` (`agent1-api.platinum.dev`), sandbox hosts under
 `*.sbx-agent1.platinum.dev`, own Postgres, own S3 namespace, own Scaleway
 project, own dotenvx keypair. You hold credentials for THIS lane only.
 
@@ -21,7 +21,7 @@ PT_NO_BUILD=1 infra/deploy-bundle.sh agent1-cp   # CP-only redeploy
 ```
 
 After any deploy, prove it: `/health`, `x-platinum-version` == the SHA you
-shipped, then `bun agentenv/run-verify.ts --lane agent1 --suite smoke`.
+shipped, then `bun agent1/run-verify.ts --lane agent1 --suite smoke`.
 
 ## Env profile
 
@@ -41,7 +41,7 @@ never print it.
 
 ## Observe
 
-- `curl -fsS https://api-agent1.platinum.dev/health` — liveness
+- `curl -fsS https://agent1-api.platinum.dev/health` — liveness
 - `/metrics` (admin-gated) — Prometheus text: capacity, rate-limit denials
 - `ssh agent1-cp 'journalctl -u platinum-control-plane@* -n 200'` — CP logs
 - `ssh agent1-cp 'systemctl status platinum-alert-cron.timer'` + alert-cron

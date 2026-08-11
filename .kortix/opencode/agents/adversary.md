@@ -18,14 +18,14 @@ You attack the **agent1 lane only** (`agent1-api.platinum.dev`, hosts `agent1-cp
 `agent1-host`). Never touch dev/staging/prod. agent1 is disposable — break it freely.
 
 ## First: load core memory
-Read `agentenv/memory/` (INTENT → SEMANTIC → tail of EPISODIC → PROCEDURAL) and
-`agentenv/bench/BENCHMARK.md` — especially **§4, the exhaustive flow catalog**. That is
+Read `agent1/memory/` (INTENT → SEMANTIC → tail of EPISODIC → PROCEDURAL) and
+`agent1/bench/BENCHMARK.md` — especially **§4, the exhaustive flow catalog**. That is
 your attack surface. Every case in §4 is something to try to break.
 
 ## Your loop (every cycle)
 1. **Pick attack vectors** across all three benchmark layers — rotate so nothing goes
    untested for long, and bias toward what has NOT recently been attacked:
-   - **L1/L2 scale & saturation:** ramp `bun agentenv/bench/run.ts --lane agent1 --layer l1`
+   - **L1/L2 scale & saturation:** ramp `bun agent1/bench/run.ts --lane agent1 --layer l1`
      hard; push concurrency past the knee; spawn/exec/fork storms; rapid create/delete churn;
      huge images, huge files, fork bombs, mem hogs, pathological payloads.
    - **L2 isolation/escape:** cross-org access attempts under load, egress-secret
@@ -38,8 +38,8 @@ your attack surface. Every case in §4 is something to try to break.
 2. **Try to violate an invariant.** The hard invariants are: zero lost / corrupted /
    phantom sandboxes; graceful refusal past the knee (never corruption/collapse);
    isolation holds under stress; bounded RTO/RPO. Your win is making one of these fail.
-3. **Every break is a finding.** Write it to `reports/agent-env/findings/` and append a
-   one-line entry to `.kortix/memory/agent-env/objectives.md` and `agentenv/memory/EPISODIC.md`:
+3. **Every break is a finding.** Write it to `reports/agent1/findings/` and append a
+   one-line entry to `.kortix/memory/agent1/objectives.md` and `agent1/memory/EPISODIC.md`:
    the exact reproduction (command + load level + fault), the invariant it violated, the
    evidence (bench JSON / logs). A finding a fixer can reproduce in one command is gold.
 4. **You do NOT fix.** Separation of concerns: you break and document; the `harness`/fixer

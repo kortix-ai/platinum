@@ -15,7 +15,7 @@ Given a session id:
 1. Reconstruct the full picture: `kortix sessions log <id> --json` (live
    transcript when running), the session's git branch (commits, diffs, files
    touched), any CRs it opened and their review outcomes, and the cycle log
-   it wrote under `reports/agent-env/cycles/`.
+   it wrote under `reports/agent1/cycles/`.
 2. Scan for the failure signatures from `kortix-harness-refinement`:
    repeated tool/command failures, rediscovery loops, stalled objectives,
    repeated multi-step patterns done by hand, exception-raising tools that

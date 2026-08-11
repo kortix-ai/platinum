@@ -60,7 +60,7 @@ env:
     - QA_USER
     - QA_PASS
     - QA_SLACK_CHANNEL
-    # agent-env harness — agent1-lane-scoped material ONLY (see agents.harness)
+    # agent1 harness — agent1-lane-scoped material ONLY (see agents.harness)
     - DOTENV_PRIVATE_KEY_AGENT1
     - AGENT1_CP_SSH_KEY_B64
     - AGENT1_HOST_SSH_KEY_B64
@@ -96,9 +96,9 @@ agents:
     secrets: all
     kortix_cli: all
     skills: all
-  # ── agent-env continual harness ─────────────────────────────────────────
-  # 24/7 self-improving loop against the agent1 lane (docs/agent-env.md,
-  # agentenv/README.md). Deliberately NOT `secrets: all`: its grant stops at
+  # ── agent1 continual harness ─────────────────────────────────────────
+  # 24/7 self-improving loop against the agent1 lane (docs/agent1.md,
+  # agent1/README.md). Deliberately NOT `secrets: all`: its grant stops at
   # the agent1 lane's own material, so it can never decrypt or reach
   # dev/staging/prod. It may open CRs but never merge them.
   harness:
@@ -168,12 +168,12 @@ agents:
       - project.gitops.read
       - project.gitops.push
 
-# ── agent-env triggers: the 24/7 loop ─────────────────────────────────────
+# ── agent1 triggers: the 24/7 loop ─────────────────────────────────────
 # The scheduler reads these from the default branch. Pause everything with
 # `triggers_paused: true`, or disable an entry individually.
 triggers:
-  - slug: agent-env-cycle
-    name: "agent-env: improvement cycle"
+  - slug: agent1-cycle
+    name: "agent1: improvement cycle"
     type: cron
     agent: harness
     enabled: true
@@ -183,27 +183,27 @@ triggers:
       Run one continual-harness improvement cycle on the agent1 lane.
       Follow your cycle protocol: orient (objectives + memory + prior
       sessions since {{ cron.last_fired_at }} — do not redo landed work),
-      pick ONE objective, execute via the platinum-verify and agent-env-ops
+      pick ONE objective, execute via the platinum-verify and agent1-ops
       skills, turn every failure into a fix-CR or a written finding, score
-      the cycle honestly, write reports/agent-env/cycles/, land via CR.
+      the cycle honestly, write reports/agent1/cycles/, land via CR.
       Refine your harness the moment a failure signature has cost you twice.
-  - slug: agent-env-adversary
-    name: "agent-env: adversary (break it)"
+  - slug: agent1-adversary
+    name: "agent1: adversary (break it)"
     type: cron
     agent: adversary
     enabled: true
     cron: "0 0 * * * *" # hourly — constant pressure
     timezone: Etc/UTC
     prompt: |
-      Run one adversary cycle against agent1. Load agentenv/memory + BENCHMARK.md
+      Run one adversary cycle against agent1. Load agent1/memory + BENCHMARK.md
       §4. Pick attack vectors across L1/L2/L3 you have NOT recently tried, bias to
       what's untested. Try to violate an invariant (zero-lost/corrupted/phantom,
       graceful-refuse-past-knee, isolation-under-stress, bounded RTO/RPO). Every
-      break → a reproducible finding in reports/agent-env/findings/ + one line in
+      break → a reproducible finding in reports/agent1/findings/ + one line in
       objectives.md + EPISODIC.md. Do NOT fix. If nothing breaks, go harder next
       time (raise load, combine faults, new vector). Keep agent1 usable.
-  - slug: agent-env-reflect
-    name: "agent-env: nightly cross-session reflection"
+  - slug: agent1-reflect
+    name: "agent1: nightly cross-session reflection"
     type: cron
     agent: harness-reflector
     enabled: true
@@ -213,6 +213,6 @@ triggers:
       Run project-level reflection over all sessions since
       {{ cron.last_fired_at }}: fan out one session-reviewer per session,
       aggregate and rank failure signatures, run the four-pass refinement,
-      re-rank .kortix/memory/agent-env/objectives.md from cycle evidence,
+      re-rank .kortix/memory/agent1/objectives.md from cycle evidence,
       and land everything as ONE `harness:` change request. No-op is a
       valid outcome.

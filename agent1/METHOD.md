@@ -9,10 +9,10 @@ vibes.
 | autoresearch | here |
 | --- | --- |
 | `train.py` (the one editable surface) | the product on the `agent1` branch — `apps/`, `hosts/`, `infra/` |
-| `val_bpb` (one deterministic metric) | PlatinumBench total (`agentenv/bench/`), determinism weighted so ANY flake costs up to 20 points |
-| fixed 5-min budget | fixed bench workloads (spec.ts) + fixed cycle turn budget |
+| `val_bpb` (one deterministic metric) | PlatinumBench total (`agent1/bench/`), determinism weighted so ANY flake costs up to 20 points |
+| fixed 5-min budget | fixed bench workloads (BENCHMARK.md) + fixed cycle turn budget |
 | keep or discard by the metric | champion/challenger via the lane deploy (below) |
-| `prepare.py` + `program.md` (fixed, human-owned) | `agentenv/bench/spec.ts`, this file, and the harness guardrails — editable ONLY via a reviewed `harness:` CR with a `BENCH_VERSION` bump. The agent never moves its own goalposts silently. |
+| `prepare.py` + `program.md` (fixed, human-owned) | `agent1/bench/BENCHMARK.md`, this file, and the harness guardrails — editable ONLY via a reviewed `harness:` CR with a `BENCH_VERSION` bump. The agent never moves its own goalposts silently. |
 
 ## The loop (one experiment = one cycle)
 
@@ -24,11 +24,11 @@ vibes.
 3. **Deploy the challenger** to the lane (blue-green; a challenger that can't
    even pass the health gate auto-rolls back and scores as a failed
    experiment).
-4. **Measure**: `bench.ts --lane agent1 --gate`, plus the verify suites the
+4. **Measure**: `run.ts --lane agent1 --layer l1`, plus the verify suites the
    change touches (`run-verify.ts`), each with `--repeat` where flakiness is
    suspected.
 5. **Keep or revert**: score improved (or equal with a real robustness win,
-   proven by a limits/fault suite) → merge the CR, `--save-baseline`.
+   proven by a limits/fault suite) → merge the CR and record the new capacity profile.
    Regressed → revert the commit, and the failed experiment gets a one-line
    entry in the cycle log — negative results are data.
 6. Every F cycles: harness refinement (the continual-harness outer loop) and

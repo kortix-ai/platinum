@@ -5,11 +5,11 @@
 // still assume a hardcoded environment (those are marked needs-lane-param and
 // SKIPPED, never silently run against the wrong lane).
 //
-//   bun agentenv/run-verify.ts --lane agent1 --suite smoke
-//   bun agentenv/run-verify.ts --lane agent1 --suite stress --repeat 5 --json out.json
+//   bun agent1/run-verify.ts --lane agent1 --suite smoke
+//   bun agent1/run-verify.ts --lane agent1 --suite stress --repeat 5 --json out.json
 //
 // Exit code: 0 = every script passed in every repeat, 1 = failures, 2 = usage/
-// guardrail refusal. JSON always lands in reports/agent-env/verify/.
+// guardrail refusal. JSON always lands in reports/agent1/verify/.
 
 import { mkdirSync, writeFileSync, existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -17,12 +17,12 @@ import { join } from "node:path";
 const ROOT = new URL("..", import.meta.url).pathname.replace(/\/$/, "");
 
 // ── Lanes ────────────────────────────────────────────────────────────────────
-// The agent-env harness holds credentials for agent1 ONLY. Other lanes are
+// The agent1 harness holds credentials for agent1 ONLY. Other lanes are
 // listed so a human operator can use this runner too; the guardrail below
 // still health-probes the exact expected host before anything runs.
 type Lane = { api: string; cpSsh: string; sbxDomain: string };
 const LANES: Record<string, Lane> = {
-  agent1: { api: "https://api-agent1.platinum.dev", cpSsh: "agent1-cp", sbxDomain: "sbx-agent1.platinum.dev" },
+  agent1: { api: "https://agent1-api.platinum.dev", cpSsh: "agent1-cp", sbxDomain: "sbx-agent1.platinum.dev" },
   dev: { api: "https://api-dev.platinum.dev", cpSsh: "dev-cp", sbxDomain: "sbx-dev.platinum.dev" },
   staging: { api: "https://api-staging.platinum.dev", cpSsh: "staging-cp", sbxDomain: "sbx-staging.platinum.dev" },
 };
@@ -73,7 +73,7 @@ const repeat = Math.max(1, Number(opt("repeat") ?? 1) || 1);
 const jsonOut = opt("json");
 
 const usage = () => {
-  console.error(`usage: bun agentenv/run-verify.ts --lane <${Object.keys(LANES).join("|")}> --suite <${Object.keys(SUITES).join("|")}> [--repeat N] [--json out.json]`);
+  console.error(`usage: bun agent1/run-verify.ts --lane <${Object.keys(LANES).join("|")}> --suite <${Object.keys(SUITES).join("|")}> [--repeat N] [--json out.json]`);
   process.exit(2);
 };
 if (!laneName || !suiteName) usage();
@@ -90,7 +90,7 @@ if (!health || !health.ok) {
 }
 // 2. One suite at a time per checkout: destructive suites racing each other
 // produce phantom "failures" that poison the flake table.
-const reportsDir = join(ROOT, "reports", "agent-env");
+const reportsDir = join(ROOT, "reports", "agent1");
 const lockPath = join(reportsDir, ".verify.lock");
 mkdirSync(join(reportsDir, "verify"), { recursive: true });
 if (existsSync(lockPath)) {

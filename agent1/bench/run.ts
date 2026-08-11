@@ -2,9 +2,9 @@
 // PlatinumBench runner. Output is a capacity profile (tails + knee + recovery),
 // never a 0–100 score. See BENCHMARK.md.
 //
-//   PT_TOKEN=… bun agentenv/bench/run.ts --lane agent1 --layer liveness
-//   PT_TOKEN=… bun agentenv/bench/run.ts --lane agent1 --layer l1 [--samples 8] [--hold 12]
-//   PT_TOKEN=… bun agentenv/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill
+//   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer liveness
+//   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer l1 [--samples 8] [--hold 12]
+//   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill
 //
 // PT_TOKEN is a lane API token (admin token works). PT_API_URL overrides the lane URL.
 
@@ -29,7 +29,7 @@ if (!api) { console.error(`unknown lane ${lane}`); process.exit(2); }
 if (!process.env.PT_TOKEN) { console.error("PT_TOKEN required (lane API token)"); process.exit(2); }
 
 const p = new PlatinumProvider(api, process.env.PT_TOKEN);
-const outDir = join(ROOT, "reports", "agent-env", "bench");
+const outDir = join(ROOT, "reports", "agent1", "bench");
 mkdirSync(outDir, { recursive: true });
 const stamp = new Date().toISOString().replace(/[:.]/g, "-");
 const write = (name: string, obj: unknown) => { const f = join(outDir, `${stamp}-${name}.json`); writeFileSync(f, JSON.stringify(obj, null, 2)); console.error(`\n→ ${f}`); return f; };

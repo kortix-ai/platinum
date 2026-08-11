@@ -1,4 +1,4 @@
-# agent-env — the self-improving agent lane
+# agent1 — the self-improving agent lane
 
 A fourth Platinum lane, `agent1`, that exists for one purpose: a 24/7
 continual-harness agent ([arXiv:2605.09998](https://arxiv.org/abs/2605.09998))
@@ -10,12 +10,12 @@ sandbox cloud: no flakiness, reliable in prod, scales on measured evidence.
 
 | Lane | Branch | API | Sandboxes | Profile | Consumer |
 | --- | --- | --- | --- | --- | --- |
-| Agent-1 | `agent1` | `api-agent1.platinum.dev` | `*.sbx-agent1.platinum.dev` | `apps/api/.env.agent1` | the harness, not humans |
+| Agent-1 | `agent1` | `agent1-api.platinum.dev` | `*.sbx-agent1.platinum.dev` | `apps/api/.env.agent1` | the harness, not humans |
 
 Own Scaleway project, control plane (`agent1-cp`), sandbox hosts, Postgres,
 S3 namespace, dotenvx keypair — the same isolation `infra/env.sh check`
 already enforces between the human lanes. Bring-up runbook:
-`docs/agent-env.md`. `agent2..N` are copies of this pattern.
+`docs/agent1.md`. `agent2..N` are copies of this pattern.
 
 ## The harness (Kortix-native)
 
@@ -27,16 +27,16 @@ maps onto the platform's own continual-harness protocol
 | --- | --- |
 | `p` prompt | `.kortix/opencode/agents/harness.md` |
 | `𝒢` sub-agents | `.kortix/opencode/agents/` (`session-reviewer`, `harness-reflector`, + whatever the harness authors) |
-| `𝒦` skills/tools | `.kortix/opencode/skills/{platinum-verify,agent-env-ops}/`, `.kortix/opencode/tools/` |
-| `ℳ` memory | `.kortix/memory/` (backlog: `agent-env/objectives.md`) |
-| `τ` trajectory | Kortix session transcripts + branches + `reports/agent-env/cycles/` |
+| `𝒦` skills/tools | `.kortix/opencode/skills/{platinum-verify,agent1-ops}/`, `.kortix/opencode/tools/` |
+| `ℳ` memory | `.kortix/memory/` (backlog: `agent1/objectives.md`) |
+| `τ` trajectory | Kortix session transcripts + branches + `reports/agent1/cycles/` |
 | Refiner (every F steps) | in-session four-pass refinement + the nightly `harness-reflector` cron fanning out per-session reviewers |
 | `ℋ_{t+1} = ℋ_t ⊕ Δ` | harness commits on the session branch (immediate), promoted via a reviewed `harness:` CR — versioned, auditable, revertible (the paper has no rollback; git gives us one) |
 | process reward `R ∈ [0,1]` | cycle scores with the paper's weights (progress .4, correctness .3, reasoning .2, format .1), logged per cycle, aggregated by the reflector |
 
-24/7 operation is declared in `kortix.yaml` `triggers:` — `agent-env-cycle`
+24/7 operation is declared in `kortix.yaml` `triggers:` — `agent1-cycle`
 (fresh session every 2 h, idempotent, checks prior sessions' work first) and
-`agent-env-reflect` (nightly cross-session reflection). The kill switch is
+`agent1-reflect` (nightly cross-session reflection). The kill switch is
 the project-wide `triggers_paused`, or disabling either trigger.
 
 ## What's in this directory
@@ -46,8 +46,8 @@ the project-wide `triggers_paused`, or disabling either trigger.
   identical runs). The harness's primary instrument. Refuses to run against
   a lane whose `/health` doesn't answer, takes a lockfile so destructive
   suites can't race.
-- Results land in `reports/agent-env/verify/`; cycle logs in
-  `reports/agent-env/cycles/`.
+- Results land in `reports/agent1/verify/`; cycle logs in
+  `reports/agent1/cycles/`.
 
 ## Trust boundaries
 

@@ -32,10 +32,10 @@
 # runs without the gate, so you can stage the account and inspect before buying.
 #
 # Usage:
-#   agentenv/bootstrap/provision-agent1.sh                 # run all ready phases
-#   agentenv/bootstrap/provision-agent1.sh --dry-run       # print the plan, touch nothing
-#   agentenv/bootstrap/provision-agent1.sh --only network  # one phase
-#   agentenv/bootstrap/provision-agent1.sh --from cp        # resume from a phase
+#   agent1/bootstrap/provision-agent1.sh                 # run all ready phases
+#   agent1/bootstrap/provision-agent1.sh --dry-run       # print the plan, touch nothing
+#   agent1/bootstrap/provision-agent1.sh --only network  # one phase
+#   agent1/bootstrap/provision-agent1.sh --from cp        # resume from a phase
 #
 # Phases, in order:
 #   project → iam → sshkey → network → bucket → cp → host → dns → env → deploy → verify
@@ -44,7 +44,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$REPO_ROOT"
-STATE_DIR="$REPO_ROOT/agentenv/state/provision"
+STATE_DIR="$REPO_ROOT/agent1/state/provision"
 mkdir -p "$STATE_DIR"
 
 REGION="${PT_AGENT1_REGION:-fr-par}"
@@ -101,7 +101,7 @@ banner() {
 ─────────────────────────────────────────────────────────────
  agent1 cell provisioner  (org ${SCW_DEFAULT_ORGANIZATION_ID})
    region=$REGION zone=$ZONE  cp=$CP_TYPE  host=$HOST_OFFER
-   project=$PROJECT_NAME  bucket=$BUCKET  domain=api-agent1.$DOMAIN
+   project=$PROJECT_NAME  bucket=$BUCKET  domain=agent1-api.$DOMAIN
    dry-run=$DRY  spend-confirmed=${PT_AGENT1_CONFIRM_SPEND:-no}
 ─────────────────────────────────────────────────────────────
 EOF
@@ -254,10 +254,10 @@ print(u[0]['id'] if u else '')")
 # ── dns ──────────────────────────────────────────────────────────────────────
 do_dns() {
   local cpip; cpip=$(load cp_ip)
-  c "dns: api-agent1.$DOMAIN → $cpip ; *.sbx-agent1.$DOMAIN → host (DNS-only)"
+  c "dns: agent1-api.$DOMAIN → $cpip ; *.sbx-agent1.$DOMAIN → host (DNS-only)"
   cat >&2 <<EOF
   Required Cloudflare records (zone $DOMAIN):
-    A     api-agent1              $cpip                 (proxied)
+    A     agent1-api              $cpip                 (proxied)
     A     agent1                  $cpip                 (proxied)
     A     *.sbx-agent1            $(load host_ip)       (DNS-ONLY — Caddy terminates TLS)
 EOF
@@ -279,7 +279,7 @@ EOF
       fi
       ok "dns $name.$DOMAIN → $ip"
     }
-    [ -n "$cpip" ] && { cf_upsert api-agent1 "$cpip" true; cf_upsert agent1 "$cpip" true; }
+    [ -n "$cpip" ] && { cf_upsert agent1-api "$cpip" true; cf_upsert agent1 "$cpip" true; }
     [ -n "$(load host_ip)" ] && cf_upsert '*.sbx-agent1' "$(load host_ip)" false
   else
     warn "CLOUDFLARE_API_TOKEN not set — records printed above, add them manually"
@@ -315,7 +315,7 @@ do_deploy() {
   if [ "$DRY" = 1 ]; then
     echo "  DRY: ssh root@$cpip bash infra/01-bootstrap.sh (PT_HOST_ROLE=cp) + PG create" >&2
     echo "  DRY: PT_AGENT1_CP_SSH=$cpip infra/deploy-bundle.sh $CP_NAME" >&2
-    echo "  DRY: host-install.sh on $hostip pointed at https://api-agent1.$DOMAIN" >&2
+    echo "  DRY: host-install.sh on $hostip pointed at https://agent1-api.$DOMAIN" >&2
     return
   fi
   local S="ssh -i $SSH_KEY -o StrictHostKeyChecking=accept-new root@$cpip"
@@ -337,7 +337,7 @@ EOF
   PT_AGENT1_CP_SSH="$CP_NAME" infra/deploy-bundle.sh "$CP_NAME" 2>&1 | tail -12 >&2
   if [ -n "$hostip" ]; then
     c "deploy: join sandbox host $hostip to the lane"
-    warn "run the host-install one-liner from api-agent1.$DOMAIN once DNS + a bootstrap token exist (docs/agent-env.md §host)"
+    warn "run the host-install one-liner from agent1-api.$DOMAIN once DNS + a bootstrap token exist (docs/agent1.md §host)"
   fi
   ok "deploy done"
 }
@@ -346,9 +346,9 @@ EOF
 do_verify() {
   c "verify: health + smoke + first bench"
   if [ "$DRY" = 1 ]; then echo "  DRY: curl /health ; run-verify smoke ; bench --lane agent1" >&2; return; fi
-  curl -fsS "https://api-agent1.$DOMAIN/health" >&2 && ok "health OK" || warn "health not answering yet (DNS/TLS propagation)"
-  bun agentenv/run-verify.ts --lane agent1 --suite smoke 2>&1 | tail -4 >&2 || warn "smoke needs the lane fully up"
-  ok "verify attempted — see reports/agent-env/"
+  curl -fsS "https://agent1-api.$DOMAIN/health" >&2 && ok "health OK" || warn "health not answering yet (DNS/TLS propagation)"
+  bun agent1/run-verify.ts --lane agent1 --suite smoke 2>&1 | tail -4 >&2 || warn "smoke needs the lane fully up"
+  ok "verify attempted — see reports/agent1/"
 }
 
 banner

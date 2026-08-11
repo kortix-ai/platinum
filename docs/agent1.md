@@ -1,8 +1,8 @@
-# agent-env — bring-up and operations runbook (agent1 lane)
+# agent1 — bring-up and operations runbook (agent1 lane)
 
-The agent-env lane is a fourth, production-parallel Platinum cell operated
+The agent1 lane is a fourth, production-parallel Platinum cell operated
 around the clock by the continual-harness agent (architecture:
-`agentenv/README.md`; harness definition: `kortix.yaml` + `.kortix/opencode/`).
+`agent1/README.md`; harness definition: `kortix.yaml` + `.kortix/opencode/`).
 This runbook stands the lane up from zero. Pattern is copy-paste for
 `agent2..N`: replace `agent1` throughout.
 
@@ -15,7 +15,7 @@ Everything repo-side is already wired on the `agent1` branch:
 
 ## 1. Scaleway cell — one command
 
-The entire cell is code: `agentenv/bootstrap/provision-agent1.sh` creates the
+The entire cell is code: `agent1/bootstrap/provision-agent1.sh` creates the
 project → IAM app + scoped key → SSH key → VPC → bucket → CP instance →
 bare-metal sandbox host → DNS → folds the real values into `.env.agent1` →
 bootstraps + blue-green deploys → verifies. Idempotent (found-by-name), with a
@@ -27,10 +27,10 @@ export SCW_DEFAULT_ORGANIZATION_ID=7b698f3e-1ddd-4336-8fb8-526dc1931d9a
 export SCW_ORG_SECRET_KEY=…            # org key with IAM (create project + keys)
 export CLOUDFLARE_API_TOKEN=…          # optional; else DNS records are printed
 
-agentenv/bootstrap/provision-agent1.sh --dry-run      # inspect the full plan
-agentenv/bootstrap/provision-agent1.sh                # free/cheap phases (project→bucket)
+agent1/bootstrap/provision-agent1.sh --dry-run      # inspect the full plan
+agent1/bootstrap/provision-agent1.sh                # free/cheap phases (project→bucket)
 PT_AGENT1_CONFIRM_SPEND=yes \
-  agentenv/bootstrap/provision-agent1.sh              # buy the CP + bare-metal host too
+  agent1/bootstrap/provision-agent1.sh              # buy the CP + bare-metal host too
 ```
 
 Why an org key: the dev/staging/prod Scaleway keys are project-scoped and are
@@ -67,7 +67,7 @@ bash infra/env.sh check
 
 ## 2. DNS + TLS (Cloudflare)
 
-- `api-agent1.platinum.dev` → A record to `agent1-cp` (proxied like the other
+- `agent1-api.platinum.dev` → A record to `agent1-cp` (proxied like the other
   API hosts).
 - `*.sbx-agent1.platinum.dev` → sandbox host, **DNS-only** (Caddy on the host
   terminates TLS, DNS-01 via Cloudflare — same as staging's wildcard).
@@ -111,13 +111,13 @@ live only when that merge lands. The lane's deploy branch stays
 
 The 24/7 loop is two triggers (`kortix.yaml`):
 
-- `agent-env-cycle` — every 2 h, fresh session of the `harness` agent: one
+- `agent1-cycle` — every 2 h, fresh session of the `harness` agent: one
   improvement cycle (orient → one objective → execute → score → land CRs).
-- `agent-env-reflect` — nightly, `harness-reflector`: per-session reviewer
+- `agent1-reflect` — nightly, `harness-reflector`: per-session reviewer
   fan-out, four-pass refinement, one `harness:` CR.
 
-Objectives backlog: `.kortix/memory/agent-env/objectives.md`. Cycle logs and
-verify JSON: `reports/agent-env/`.
+Objectives backlog: `.kortix/memory/agent1/objectives.md`. Cycle logs and
+verify JSON: `reports/agent1/`.
 
 ## 4b. Split-box gotchas (learned bringing agent1 up e2e — read before host join)
 
@@ -149,13 +149,13 @@ the first bring-up hit. Provision the sandbox host with these in mind:
 6. **Forward `PT_S3_*` to the host** or template chunk-upload is skipped (no CAS
    dedup, templates stay host-pinned).
 
-All six are open harness objectives in `.kortix/memory/agent-env/objectives.md`
+All six are open harness objectives in `.kortix/memory/agent1/objectives.md`
 — the fix belongs in `host-install.sh`/the provisioner, not hand-steps.
 
 ## 5. Kill switches and blast radius
 
-- Pause the loop: `kortix triggers disable agent-env-cycle` (and
-  `agent-env-reflect`), or set `triggers_paused: true` in `kortix.yaml`.
+- Pause the loop: `kortix triggers disable agent1-cycle` (and
+  `agent1-reflect`), or set `triggers_paused: true` in `kortix.yaml`.
 - The harness agent's grant (`kortix.yaml`) names agent1 secrets only —
   deny-by-default means it cannot read prod/staging/dev keys, and
   `infra/env.sh check` enforces the lanes share no secret values.
@@ -166,14 +166,14 @@ All six are open harness objectives in `.kortix/memory/agent-env/objectives.md`
 ## 6. Verification loop reference
 
 ```sh
-bun agentenv/run-verify.ts --lane agent1 --suite smoke        # golden path
-bun agentenv/run-verify.ts --lane agent1 --suite deep         # adversarial
-bun agentenv/run-verify.ts --lane agent1 --suite stress
-bun agentenv/run-verify.ts --lane agent1 --suite scale
-bun agentenv/run-verify.ts --lane agent1 --suite compat       # real e2b/Daytona SDKs
-bun agentenv/run-verify.ts --lane agent1 --suite smoke --repeat 5   # flake hunt
+bun agent1/run-verify.ts --lane agent1 --suite smoke        # golden path
+bun agent1/run-verify.ts --lane agent1 --suite deep         # adversarial
+bun agent1/run-verify.ts --lane agent1 --suite stress
+bun agent1/run-verify.ts --lane agent1 --suite scale
+bun agent1/run-verify.ts --lane agent1 --suite compat       # real e2b/Daytona SDKs
+bun agent1/run-verify.ts --lane agent1 --suite smoke --repeat 5   # flake hunt
 ```
 
-Results are JSON under `reports/agent-env/verify/`; scripts the runner marks
+Results are JSON under `reports/agent1/verify/`; scripts the runner marks
 `needs-lane-param` still hardcode prod hosts — porting them is objective #2
 in the backlog.
