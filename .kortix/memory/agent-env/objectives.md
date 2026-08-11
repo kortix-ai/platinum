@@ -6,6 +6,26 @@ reliable in prod, scales without babysitting.** Every objective cites its
 evidence; close an objective only with linked proof (verify JSON, incident doc,
 merged CR).
 
+## THE BENCHMARK is now `agentenv/bench/` (read `BENCHMARK.md` FIRST)
+
+The old 100/100 scorecard is deleted. The measure is a **capacity profile**
+(tails + knees + RTO/RPO), three layers (L1 perf / L2 adversarial / L3 chaos),
+run open-loop against the real public edge. `BENCHMARK.md` §4 is the exhaustive
+flow catalog (~70 cases: datacenter loss, node death, warm migration, flaky
+node, disk fill, region loss, …) — every one is a benchmark case AND a work item.
+Run: `PT_TOKEN=… bun agentenv/bench/run.ts --lane agent1 --layer {liveness|l1|chaos --case …}`.
+
+**First honest L1 baseline (agent1, 2026-08-11):** cold_spawn p50 602ms/p99 762ms
+(vs e2b measured ~717ms / Daytona ~742ms), exec_rtt p50 67ms (beats Runloop 100ms),
+fork p50 125ms, **scale knee 16 creates/sec** on one EM-B130E, collapse past it.
+Bars to beat (measured): Northflank 100k-in-24s / P99 alloc 566ms; Cloudflare's
+p95 24s tail is the opening. Green-field wedge: exec-RTT, fork-under-load, **RTO/RPO**.
+
+Loop's job: drive every §4 flow, push each frontier out, guard every fix, and
+close the platform↔public gap (the 525). Bench findings become objectives:
+- **stop_start errors 3/3** in the L1 run (held-stop socket drop) — real bug.
+- **reflink-full-copy caps the knee** (data dir not XFS reflink) — efficiency frontier.
+
 ## TOP FINDING — intermittent Cloudflare→origin 525 under load
 
 The public API (agent1-api.platinum.dev) intermittently returns **525 (SSL
