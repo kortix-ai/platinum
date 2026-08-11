@@ -7,9 +7,9 @@ fails=0
 ok()   { printf '  ok   %s\n' "$1"; }
 bad()  { printf '  FAIL %s\n' "$1"; fails=$((fails+1)); }
 
-# $1 name  $2 expected-exit  $3 targets  $4 live  [$5 substring the output must contain]
+# $1 name  $2 expected-exit  $3 targets  $4 live  [$5 substring] [$6 mode]
 check() {
-  out=$("$S" "$3" "$4" 2>&1); got=$?
+  out=$("$S" "$3" "$4" ${6:-} 2>&1); got=$?
   if [ "$got" -ne "$2" ]; then bad "$1 (exit $got, wanted $2)"; echo "$out" | sed 's/^/       /'; return; fi
   if [ -n "${5:-}" ] && ! printf '%s' "$out" | grep -q -- "$5"; then
     bad "$1 (output missing '$5')"; echo "$out" | sed 's/^/       /'; return
@@ -69,6 +69,32 @@ check "non-IP junk in targets is ignored, not treated as a host" 1 \
 check "junk in the live list does not invent a missing host" 0 \
   "10.0.0.1 10.0.0.2" "$(printf '10.0.0.1\n10.0.0.2\n(2 rows)\n\npsql: NOTICE')" \
   "covers all 2 live host(s)"
+
+# THE ROLL BUTTON. The first version of this guard shipped with only the fleet
+# rule and broke one-click host rolls the same day: POST /v1/cluster/hosts/:id/roll
+# dispatches inputs.hosts with a SINGLE ip (api/cluster.ts), which "omits" every
+# other live host — so every deliberate targeted roll aborted before touching
+# anything, while the control plane still answered ok:true. A guard against a
+# stale variable must not remove the tool you need most during an incident.
+check "a deliberate SINGLE-host roll is allowed" 0 \
+  "51.158.248.121" "51.158.248.121 51.158.248.124 51.158.248.125" \
+  "deliberate subset" "subset"
+
+check "subset mode still SAYS which hosts it is skipping" 0 \
+  "10.0.0.1" "10.0.0.1 10.0.0.2" "::warning::live host 10.0.0.2" "subset"
+
+# The stale-variable case must keep failing — that is the whole point, and it is
+# the mode a fleet roll uses (no explicit list).
+check "a stale FLEET list still fails in the default mode" 1 \
+  "51.158.248.121 51.158.248.119" "51.158.248.121 51.158.248.124 51.158.248.125" \
+  "51.158.248.124 is NOT"
+
+check "explicit fleet mode is identical to the default" 1 \
+  "10.0.0.1" "10.0.0.1 10.0.0.2" "10.0.0.2 is NOT" "fleet"
+
+# An unknown mode must not silently behave like "subset" and disable the guard.
+check "an unrecognised mode does not disable the check" 1 \
+  "10.0.0.1" "10.0.0.1 10.0.0.2" "10.0.0.2 is NOT" "banana"
 
 [ "$fails" -eq 0 ] && { echo "verify-fleet-list: all passed"; exit 0; }
 echo "verify-fleet-list: $fails failed"; exit 1

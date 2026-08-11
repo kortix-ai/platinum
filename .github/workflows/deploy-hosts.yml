@@ -167,12 +167,15 @@ jobs:
             echo "::warning::could not read the live fleet from the control plane — proceeding unverified"
             exit 0
           fi
-          if ! bash infra/scripts/verify-fleet-list.sh "$TARGETS" "$live"; then
-            if [ -n "$(printf %s "${EXPLICIT_HOSTS:-}" | tr -d ' ')" ]; then
-              echo "::error::the explicit host list omits live hosts — roll them too, or roll them separately on purpose"
-            else
-              echo "::error::the HOSTS variable for this environment is stale — update it to the live fleet above and re-run"
-            fi
+          # An EXPLICIT list is a deliberate subset — the admin dashboard's Roll
+          # button dispatches exactly one ip (api/cluster.ts) — so coverage is
+          # not the question there and must not block it. Only the environment
+          # HOSTS variable claims to describe the whole fleet, so only that can
+          # be stale.
+          mode=fleet
+          [ -n "$(printf %s "${EXPLICIT_HOSTS:-}" | tr -d ' ')" ] && mode=subset
+          if ! bash infra/scripts/verify-fleet-list.sh "$TARGETS" "$live" "$mode"; then
+            echo "::error::the HOSTS variable for this environment is stale — update it to the live fleet above and re-run"
             exit 1
           fi
 
