@@ -47,8 +47,21 @@ async function placeableCount(): Promise<number> {
   return Number((rows[0] as any).n);
 }
 
+// pg.json(), NOT `${JSON.stringify(meta)}::jsonb` — that form writes a jsonb
+// STRING, not an object. postgres.js infers type 0 (unspecified) for a JS
+// string, the server's ParameterDescription then resolves $1 to jsonb because
+// of the explicit cast (connection.js ParameterDescription backfills the OID),
+// and Bind consequently runs the jsonb serializer — JSON.stringify — over the
+// already-stringified JSON. The column ends up holding "{\"cpu_used_pct\":5,…}",
+// jsonb_typeof = 'string', and every metadata->>'key' is NULL.
+//
+// That silently INVERTED this suite: COALESCE(metadata->>'cpu_used_pct', 100)
+// fell back to 100, failing the < 90 gate, so the host was never placeable —
+// the two "expect 1" cases failed and all five "expect 0" cases passed for the
+// wrong reason (unreadable cpu%, not cordon/disk/load/RAM). Same bug class the
+// file is about: a test that passes because its fixture isn't real.
 async function setMeta(meta: Record<string, unknown>) {
-  await pg!`UPDATE hosts SET metadata = ${JSON.stringify(meta)}::jsonb WHERE id = ${H}`;
+  await pg!`UPDATE hosts SET metadata = ${pg!.json(meta as any)} WHERE id = ${H}`;
 }
 
 const HEALTHY = {
