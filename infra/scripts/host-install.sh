@@ -293,7 +293,13 @@ obs_emit() {  # $1=KEY  $2=plain value  $3=base64 value
   [ -n "$3" ] && _v=$(printf %s "$3" | base64 -d 2>/dev/null)
   [ -z "$_v" ] && _v=$2
   _v=$(printf %s "$_v" | tr -d '\r\n')   # single line only — never inject env lines
+  # `&& …` as the LAST statement makes the function RETURN 1 whenever $_v is
+  # empty (the normal case when an obs var is unset). Under the script's `set
+  # -e`, that aborted the whole install right here — but only on hosts where
+  # NONE of the observability vars were forwarded, so lanes that happen to set
+  # PT_SENTRY_DSN never hit it. `return 0` makes an empty value a clean no-op.
   [ -n "$_v" ] && printf '%s=%s\n' "$1" "$_v" >> /etc/platinum/host.env
+  return 0
 }
 obs_emit PT_SENTRY_DSN           "${PT_SENTRY_DSN:-}"           "${PT_SENTRY_DSN_B64:-}"
 obs_emit PT_SENTRY_ENV           "${PT_SENTRY_ENV:-}"           "${PT_SENTRY_ENV_B64:-}"
