@@ -16,7 +16,8 @@ export interface Layer1Report {
   lane: string;
   startedAt: string;
   profiles: Record<string, ReturnType<Hist["summary"]>>;
-  scale: { rates: number[]; kneeRate: number | null; stages: Array<{ rate: number; goodput: number; p50: number; p99: number; p999: number; max: number; errors: number; maxInflight: number }> };
+  scale: { rates: number[]; kneeRate: number | null; stages: Array<{ rate: number; goodput: number; p50: number; p99: number; p999: number; max: number; errors: number; errorKinds: Record<string, number>; maxInflight: number }> };
+  requestFailures: Record<string, number>;
   leaked: number;
 }
 
@@ -75,7 +76,10 @@ export async function runLayer1(p: Provider, lane: string, opts: { samples?: num
   const o = ops(fleet);
   const { stages, kneeRate } = await ramp({
     rates, holdSec: opts.holdSec ?? 12, op: o.createReady(), sloP99Ms: sloP99, maxErrorRate: 0.1,
-    onStage: (s) => log(`  ${String(s.rate).padStart(3)}/s → goodput=${String(s.goodput).padStart(6)}/s p50=${String(s.lat.p50).padStart(7)}ms p99=${String(s.lat.p99).padStart(8)}ms max=${String(s.lat.max).padStart(8)}ms err=${s.errors} inflight=${s.maxInflight}`),
+    onStage: (s) => {
+      const kinds = Object.entries(s.errorKinds).map(([kind, count]) => `${kind}:${count}`).join(",") || "none";
+      log(`  ${String(s.rate).padStart(3)}/s → goodput=${String(s.goodput).padStart(6)}/s p50=${String(s.lat.p50).padStart(7)}ms p99=${String(s.lat.p99).padStart(8)}ms max=${String(s.lat.max).padStart(8)}ms err=${s.errors} [${kinds}] inflight=${s.maxInflight}`);
+    },
   });
 
   const leaked = await fleet.reap();
@@ -84,8 +88,9 @@ export async function runLayer1(p: Provider, lane: string, opts: { samples?: num
     profiles,
     scale: {
       rates, kneeRate,
-      stages: stages.map((s) => ({ rate: s.rate, goodput: s.goodput, p50: s.lat.p50, p99: s.lat.p99, p999: s.lat.p999, max: s.lat.max, errors: s.errors, maxInflight: s.maxInflight })),
+      stages: stages.map((s) => ({ rate: s.rate, goodput: s.goodput, p50: s.lat.p50, p99: s.lat.p99, p999: s.lat.p999, max: s.lat.max, errors: s.errors, errorKinds: s.errorKinds, maxInflight: s.maxInflight })),
     },
+    requestFailures: p.failureCensus?.() ?? {},
     leaked,
   };
 }

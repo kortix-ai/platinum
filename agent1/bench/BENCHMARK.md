@@ -57,6 +57,9 @@ Gunther, Gregg). A number that violates any of these is inadmissible.
 5. **Everything under load, edge included.** Measure from the client edge (CF → Caddy →
    CP → host → vsock), not an internal shortcut. Overcommit under a memory-*touching*
    workload; isolation & fault-recovery while *saturated*, not idle.
+   Retain every failed open-loop operation without retry and classify it in the raw
+   report (`http_<status>`, `timeout`, `network`, `unknown`) so edge failures cannot be
+   confused with graceful capacity refusal or silently disappear behind retries.
 6. **Cold vs warm reported separately; errors counted; losses published.** An op slower
    than SLO counts as failed. State where we lose.
 7. **Reproducible substrate.** Pin & disclose: bare-metal SKU, CPU+microcode, host+guest

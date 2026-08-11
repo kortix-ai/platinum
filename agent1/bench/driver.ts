@@ -19,10 +19,27 @@ export interface StageResult {
   launched: number;
   completed: number;
   errors: number;
+  errorKinds: Record<string, number>; // exact failure census: http_525, timeout, network, unknown
   goodput: number;         // successful ops/sec actually achieved
   maxInflight: number;
   lat: ReturnType<Hist["summary"]>;
   hist: Hist;
+}
+
+/** Stable, low-cardinality failure taxonomy for raw benchmark evidence.
+ * Never retry here: edge and overload failures are part of the measured result. */
+export function errorKind(error: unknown): string {
+  const e = error as { status?: unknown; name?: unknown; message?: unknown; cause?: { code?: unknown; message?: unknown } } | null;
+  const status = Number(e?.status);
+  if (Number.isInteger(status) && status >= 100 && status <= 599) return `http_${status}`;
+
+  const detail = [e?.name, e?.message, e?.cause?.code, e?.cause?.message]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+  if (/timeout|timed out|aborterror/.test(detail)) return "timeout";
+  if (/econnreset|econnrefused|socket|network|tls|handshake|closed unexpectedly/.test(detail)) return "network";
+  return "unknown";
 }
 
 /** Run one open-loop stage at a fixed offered rate for durationSec. `op` throws on failure. */
@@ -33,6 +50,7 @@ export async function stage(rate: number, durationSec: number, op: () => Promise
   const end = start + durationSec * 1000;
   let scheduled = start;
   let launched = 0, completed = 0, errors = 0, inflight = 0, maxInflight = 0;
+  const errorKinds: Record<string, number> = {};
   const inflightPromises = new Set<Promise<void>>();
 
   while (scheduled < end) {
@@ -43,7 +61,11 @@ export async function stage(rate: number, durationSec: number, op: () => Promise
     inflight++; if (inflight > maxInflight) maxInflight = inflight;
     const p = op().then(
       () => { hist.record(performance.now() - sched); completed++; },
-      () => { hist.recordError(); errors++; },
+      (error) => {
+        hist.recordError(); errors++;
+        const kind = errorKind(error);
+        errorKinds[kind] = (errorKinds[kind] ?? 0) + 1;
+      },
     ).finally(() => { inflight--; inflightPromises.delete(p); });
     inflightPromises.add(p);
     scheduled += interval;
@@ -55,7 +77,7 @@ export async function stage(rate: number, durationSec: number, op: () => Promise
   await Promise.allSettled([...inflightPromises]);
   const actualSec = (performance.now() - start) / 1000;
   return {
-    rate, durationSec, launched, completed, errors,
+    rate, durationSec, launched, completed, errors, errorKinds,
     goodput: Math.round((completed / actualSec) * 100) / 100,
     maxInflight, lat: hist.summary(), hist,
   };

@@ -6,6 +6,8 @@
 // Raw fetch, not the SDK — a benchmark must own its own timing and add zero
 // client-side overhead into the measured path.
 
+import { errorKind } from "./driver.ts";
+
 export interface SandboxSpec {
   cpu?: number;
   ram_mb?: number;
@@ -34,23 +36,44 @@ export interface Provider {
   list(): Promise<string[]>;
   /** Cluster health snapshot — hosts + capacity (for chaos invariants; null if not exposed). */
   hosts?(): Promise<Array<{ id: string; state: string; cpu_total?: number; hb_age_s?: number }>>;
+  /** Raw failed HTTP/transport requests observed by the driver, never retried. */
+  failureCensus?(): Record<string, number>;
 }
 
 const DEBIAN = { base_image: "docker.io/library/debian:bookworm-slim", default_cpu: 1, default_ram_mb: 1024, default_disk_gb: 5 };
 
 export class PlatinumProvider implements Provider {
   readonly name = "platinum";
+  private requestFailureKinds: Record<string, number> = {};
   constructor(private api: string, private token: string) {}
 
+  failureCensus(): Record<string, number> { return { ...this.requestFailureKinds }; }
+  private recordFailure(kind: string): void {
+    this.requestFailureKinds[kind] = (this.requestFailureKinds[kind] ?? 0) + 1;
+  }
+  private responseFailureKind(status: number, body: any): string {
+    const code = typeof body?.code === "string" ? body.code :
+      body?.error === "no capacity" ? "no_capacity" : undefined;
+    const safeCode = code?.toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 48);
+    return safeCode ? `http_${status}_${safeCode}` : `http_${status}`;
+  }
+
   private async j(method: string, path: string, body?: unknown, timeoutMs = 30_000): Promise<{ status: number; d: any }> {
-    const r = await fetch(this.api + path, {
-      method,
-      headers: { authorization: `Bearer ${this.token}`, "content-type": "application/json" },
-      body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    let r: Response;
+    try {
+      r = await fetch(this.api + path, {
+        method,
+        headers: { authorization: `Bearer ${this.token}`, "content-type": "application/json" },
+        body: body ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (error) {
+      this.recordFailure(errorKind(error));
+      throw error;
+    }
     const t = await r.text();
     let d: any; try { d = JSON.parse(t); } catch { d = t; }
+    if (r.status >= 400) this.recordFailure(this.responseFailureKind(r.status, d));
     return { status: r.status, d };
   }
 

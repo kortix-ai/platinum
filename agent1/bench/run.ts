@@ -50,6 +50,7 @@ if (layer === "liveness") {
   console.log(`  exec_rtt   p50/p99/max: ${rep.profiles.exec_rtt_ms.p50}/${rep.profiles.exec_rtt_ms.p99}/${rep.profiles.exec_rtt_ms.max} ms`);
   console.log(`  fork       p50/p99/max: ${rep.profiles.fork_ms.p50}/${rep.profiles.fork_ms.p99}/${rep.profiles.fork_ms.max} ms`);
   console.log(`  SCALE KNEE: ${rep.scale.kneeRate ? rep.scale.kneeRate + " creates/sec" : "not reached in ramp"}`);
+  console.log(`  request failures: ${Object.entries(rep.requestFailures).map(([kind, count]) => `${kind}:${count}`).join(", ") || "none"}`);
   console.log(`  leaked sandboxes: ${rep.leaked === 0 ? "0 (clean)" : rep.leaked + " reaped"}`);
 } else if (layer === "chaos") {
   const { runChaos } = await import("./chaos.ts");
