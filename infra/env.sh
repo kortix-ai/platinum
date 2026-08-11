@@ -232,8 +232,13 @@ const expected = {
     PT_SENTRY_ENV: 'production',
   },
   agent1: {
-    PT_PUBLIC_API_URL: 'https://api-agent1.platinum.dev',
-    PT_AUTH_BASE_URL: 'https://api-agent1.platinum.dev',
+    // API is agent1-api.platinum.dev, NOT api-agent1: the api-agent1 label is
+    // poisoned in the Cloudflare zone (resolves empty on the authoritative NS
+    // while every sibling resolves — a stuck negative/DNSSEC-pending state).
+    // agent1-api is the drop-in that actually resolves. Frontend stays on the
+    // bare agent1.platinum.dev (Vercel), exactly like staging.platinum.dev.
+    PT_PUBLIC_API_URL: 'https://agent1-api.platinum.dev',
+    PT_AUTH_BASE_URL: 'https://agent1-api.platinum.dev',
     PT_PUBLIC_APP_ORIGIN: 'https://agent1.platinum.dev',
     PT_SBX_DOMAIN: 'sbx-agent1.platinum.dev',
     PT_SENTRY_ENV: 'agent1',
@@ -371,7 +376,12 @@ cmd_diff() {
   host="$(profile_host "$p")"; sudo_="$(remote_sudo "$p")"
   need_key "$p"
   tmp_live="$(mktmp)"; tmp_new="$(mktmp)"
-  ssh "$host" "${sudo_}cat /etc/platinum.env" > "$tmp_live"
+  # First deploy to a fresh box has no /etc/platinum.env yet — cat fails and,
+  # under `set -e`, would abort the whole render (this is exactly what broke the
+  # agent1 lane's first bring-up). Tolerate a missing live file: an empty
+  # tmp_live means every key reads as "profile only", which is correct for a
+  # box that has never been configured.
+  ssh "$host" "${sudo_}cat /etc/platinum.env 2>/dev/null" > "$tmp_live" || true
   render_body "$p" > "$tmp_new"
   # Names + a changed/added/removed verdict. Values NEVER printed: a drift
   # report that leaks the secret it is reporting on is worse than no report.
@@ -413,7 +423,9 @@ cmd_render() {
   ssh "$host" "${sudo_}bash -s" <<REMOTE
 set -euo pipefail
 missing=""
-for k in \$(${sudo_}grep -oE '^[A-Z_0-9]+' /etc/platinum.env | sort -u); do
+# 2>/dev/null: a fresh box has no /etc/platinum.env yet — grep on it errors and,
+# under set -e, would abort the first-ever deploy (agent1 lane bring-up bug).
+for k in \$(${sudo_}grep -oE '^[A-Z_0-9]+' /etc/platinum.env 2>/dev/null | sort -u); do
   case " $keys_new ${PRESERVE[*]} " in *" \$k "*) ;; *) missing="\$missing \$k" ;; esac
 done
 # Unescaped on purpose: the LOCAL value is interpolated into the remote script.
@@ -428,7 +440,7 @@ REMOTE
   local preserved; preserved="$(ssh "$host" "${sudo_}grep -hE '^($(IFS='|'; echo "${PRESERVE[*]}"))=' /etc/platinum.env || true")"
   { cat "$tmp"; [ -n "$preserved" ] && { echo; echo "# machine-managed — preserved from the box"; echo "$preserved"; }; } \
     | ssh "$host" "${sudo_}bash -c 'umask 077; cat > /etc/platinum.env.new
-      ${sudo_}cp -a /etc/platinum.env /etc/platinum.env.bak.\$(date +%Y%m%d-%H%M%S)
+      [ -f /etc/platinum.env ] && ${sudo_}cp -a /etc/platinum.env /etc/platinum.env.bak.\$(date +%Y%m%d-%H%M%S)
       ${sudo_}chmod 600 /etc/platinum.env.new && ${sudo_}mv /etc/platinum.env.new /etc/platinum.env'"
   echo "installed. restart the CP to pick it up (deploy does this for you)."
 }
