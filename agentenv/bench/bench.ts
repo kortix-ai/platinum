@@ -61,14 +61,36 @@ const attempt = async (ids: string[], fn: () => Promise<void>) => {
   }
 };
 const imageOrTemplate = TEMPLATE ? { template: TEMPLATE } : { image: BENCH_IMAGE };
+// Transient edge failures (Cloudflare 5xx like 502/520/525, or a dropped
+// socket) are NOT platform latency — retrying the create a few times keeps one
+// flaky handshake from zeroing an entire bench run. The retry is logged and
+// counted as a `edge_retry` sample so the flakiness stays visible, not hidden.
+let edgeRetries = 0;
+const isTransient = (e: any) => {
+  const s = e?.status ?? 0;
+  return s === 502 || s === 503 || s === 520 || s === 521 || s === 522 || s === 525 ||
+    /socket|ECONNRESET|handshake|closed unexpectedly/i.test(String(e?.message ?? ""));
+};
 const createOne = async (label: string, waitTimeoutMs = 120_000) => {
   const t0 = performance.now();
-  const sbx = await pt.sandboxes.create(
-    { ...imageOrTemplate, type: "ephemeral", name: `${runId}-${label}`, ...(REGION ? { region: REGION } : {}) } as any,
-    { waitForRunning: true, waitTimeoutMs },
-  );
-  created.push(sbx);
-  return { sbx, ms: performance.now() - t0 };
+  let lastErr: any;
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    try {
+      const sbx = await pt.sandboxes.create(
+        { ...imageOrTemplate, type: "ephemeral", name: `${runId}-${label}`, ...(REGION ? { region: REGION } : {}) } as any,
+        { waitForRunning: true, waitTimeoutMs },
+      );
+      created.push(sbx);
+      return { sbx, ms: performance.now() - t0 };
+    } catch (e) {
+      lastErr = e;
+      if (!isTransient(e) || attempt === 4) throw e;
+      edgeRetries++;
+      console.error(`  edge retry ${attempt} on ${label}: ${e?.status ?? ""} ${String(e?.message ?? "").slice(0, 60)}`);
+      await new Promise((r) => setTimeout(r, 1500 * attempt));
+    }
+  }
+  throw lastErr;
 };
 
 // Unmeasured warmup: the first-ever run on a lane builds the inline template
@@ -232,6 +254,7 @@ const scorecard = {
   finishedAt: new Date().toISOString(),
   total, // 0–100
   fatal,
+  edgeRetries, // transient CF/edge 5xx retried during the run — a reliability signal, not latency
   metrics: metrics.map(({ samples, ...m }) => ({ ...m, n: samples.length })),
   detail: Object.fromEntries(metrics.map((m) => [m.id, m.samples])),
 };

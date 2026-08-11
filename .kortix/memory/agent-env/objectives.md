@@ -6,6 +6,20 @@ reliable in prod, scales without babysitting.** Every objective cites its
 evidence; close an objective only with linked proof (verify JSON, incident doc,
 merged CR).
 
+## TOP FINDING — intermittent Cloudflare→origin 525 under load
+
+The public API (agent1-api.platinum.dev) intermittently returns **525 (SSL
+handshake failed)** from Cloudflare to the Caddy origin when creates are issued
+in quick succession — even after switching Caddy from `tls internal` to a
+Cloudflare Origin Certificate (which fixed the steady-state handshake). Single
+manual/SDK creates succeed; the bench (rapid + concurrent creates) trips it.
+This is the #1 reliability defect on the lane and blocks a clean PlatinumBench
+baseline. Root-cause the Caddy⇄CF TLS churn (keepalive/handshake under
+concurrency; try `servers { protocols h1 h2 }`, tune keepalive, or front with a
+static origin listener), and prove `bench --repeat 3` runs with zero
+`edgeRetries`. Until then the bench retries transient 5xx (visible as
+`edgeRetries` in the scorecard) so one flaky handshake can't zero a run.
+
 ## Bring-up findings (2026-08-11, real bugs found standing up the agent1 cell e2e)
 
 These were found by actually provisioning the cell from zero — exactly the
