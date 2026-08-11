@@ -64,11 +64,26 @@ jobs:
       - name: host deployment guards
         run: |
           bash -n infra/scripts/install-host-bun.sh infra/scripts/ensure-host-netfilter.sh infra/scripts/promote-host-secret-carrier.sh infra/deploy-hosts.sh infra/scripts/host-install.sh
-          bash infra/test/deploy-bundle-heredoc.test.sh
-          bash infra/test/install-host-bun.test.sh
-          bash infra/test/ensure-host-netfilter.test.sh
-          bash infra/test/deploy-hosts-secret-carrier.test.sh
-          bash infra/test/promote-host-secret-carrier.test.sh
+          # DISCOVERED, NOT LISTED. This was a hardcoded list of five files, and a
+          # hardcoded list is a silent opt-out: add infra/test/foo.test.sh and it
+          # simply never runs, with nothing red to tell you. A test that never
+          # runs is worse than no test, because it reads as coverage.
+          # (verify-fleet-list.test.sh landed in exactly that hole.)
+          #
+          # secret-gate.test.sh is deliberately excluded: it runs in
+          # secret-scan.yml, which is where its gating belongs.
+          shopt -s nullglob
+          ran=0
+          for t in infra/test/*.test.sh; do
+            case "$(basename "$t")" in
+              secret-gate.test.sh) continue ;;
+            esac
+            echo "--- $t"
+            bash "$t" || exit 1
+            ran=$((ran+1))
+          done
+          [ "$ran" -gt 0 ] || { echo "::error::no infra shell tests were discovered — the glob is wrong"; exit 1; }
+          echo "host deployment guards: $ran suite(s) passed"
 
   # Two apps/api lanes, split by dependency (see src/test/integration.ts):
   #   api-unit — pure/mocked tests (*.test.ts, NOT *.int.test.ts). No database;
