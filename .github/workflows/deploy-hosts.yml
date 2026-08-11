@@ -36,6 +36,8 @@ on:
       - 'infra/deploy-hosts.sh'
       - 'infra/restart-edge-proxy.sh'
       - 'infra/scripts/host-install.sh'
+      - 'infra/scripts/verify-fleet-list.sh'
+      - 'infra/test/verify-fleet-list.test.sh'
       - 'infra/scripts/ensure-host-netfilter.sh'
       - 'infra/test/ensure-host-netfilter.test.sh'
       - 'infra/test/deploy-hosts-secret-carrier.test.sh'
@@ -97,6 +99,7 @@ jobs:
             echo "::error::CP_DEPLOY_SSH_KEY is empty"; exit 1;
           }
           echo "hosts=$hosts" >> "$GITHUB_OUTPUT"
+          echo "targets: $hosts"
           mkdir -p ~/.ssh && chmod 700 ~/.ssh
           printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/deploy
           chmod 600 ~/.ssh/deploy
@@ -132,6 +135,46 @@ jobs:
               exit 1
             fi
           done
+
+      - name: Reconcile the target list against the live fleet
+        # A host list in a GitHub variable rots, and the dangerous rot is SILENT:
+        # a roll that succeeds having touched 1 of 3 hosts still prints "all
+        # hosts rolled and passed the health gate". See infra/scripts/
+        # verify-fleet-list.sh for the 2026-08-11 Production drift this exists
+        # to catch, and infra/test/verify-fleet-list.test.sh for its cases.
+        #
+        # The control plane's `hosts` table is the only list that cannot go
+        # stale — a host writes to it on every heartbeat.
+        if: ${{ inputs.edge_only != 'true' }}
+        env:
+          CP_HOSTS: ${{ vars.CP_HOSTS }}
+          CP_KNOWN_HOSTS: ${{ vars.CP_KNOWN_HOSTS }}
+          TARGETS: ${{ steps.target.outputs.hosts }}
+          EXPLICIT_HOSTS: ${{ inputs.hosts }}
+        run: |
+          set -u
+          live=""
+          if [ -n "$(printf %s "${CP_HOSTS:-}" | tr -d '[:space:]')" ]; then
+            # First CP entry is enough — they share one database.
+            cp_target=$(printf '%s\n' $CP_HOSTS | head -1 | cut -d= -f2)
+            printf '%s\n' "${CP_KNOWN_HOSTS:-}" >> ~/.ssh/known_hosts 2>/dev/null || true
+            live=$(ssh -o BatchMode=yes -o ConnectTimeout=15 -i ~/.ssh/deploy "$cp_target" \
+                   "psql \"\$(grep -oP '(?<=^DATABASE_URL=).*' /etc/platinum.env | tr -d '\"')\" -At \
+                    -c \"select public_ip from hosts where state = 'ready' and last_heartbeat > now() - interval '5 min'\"" \
+                   2>/dev/null | tr -d '\r' || true)
+          fi
+          if [ -z "$(printf %s "$live" | tr -d '[:space:]')" ]; then
+            echo "::warning::could not read the live fleet from the control plane — proceeding unverified"
+            exit 0
+          fi
+          if ! bash infra/scripts/verify-fleet-list.sh "$TARGETS" "$live"; then
+            if [ -n "$(printf %s "${EXPLICIT_HOSTS:-}" | tr -d ' ')" ]; then
+              echo "::error::the explicit host list omits live hosts — roll them too, or roll them separately on purpose"
+            else
+              echo "::error::the HOSTS variable for this environment is stale — update it to the live fleet above and re-run"
+            fi
+            exit 1
+          fi
 
       - name: Build host binaries (linux/amd64, version-stamped)
         if: ${{ github.event.inputs.edge_only != 'true' }}
