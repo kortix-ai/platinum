@@ -397,3 +397,21 @@ func sandboxBusy(id string) bool {
 	defer sbxBusyMu.Unlock()
 	return sbxBusy[id] > 0
 }
+
+// sandboxBusyElsewhere reports whether a command OTHER THAN THE CALLER is
+// executing on this sandbox. handle() marks the caller busy at the dispatch
+// choke point, so the caller always owns one hold and sandboxBusy() is useless
+// from inside a handler — it can never read false.
+//
+// This exists for sandbox.delete, which destroys the sandbox's on-disk homes.
+// See the note at that call site: the CP stamps deleted_at when a command times
+// out, NOT only when work has stopped, so a delete can legitimately arrive
+// while a restore_clone is still running on this host.
+func sandboxBusyElsewhere(id string) bool {
+	if id == "" {
+		return false
+	}
+	sbxBusyMu.Lock()
+	defer sbxBusyMu.Unlock()
+	return sbxBusy[id] > 1
+}

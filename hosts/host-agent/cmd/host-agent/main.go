@@ -2234,6 +2234,30 @@ func handle(ctx context.Context, c hostCommand) {
 		// redelivery is safe, and both paths are ID-scoped so a live sandbox's
 		// dirs are never touched — the CP only enqueues sandbox.delete for a row
 		// it has already stamped deleted_at.
+		//
+		// ...EXCEPT the last sentence above was FALSE, and it cost a customer's
+		// clone. The CP stamps deleted_at when a command times out, not only when
+		// work has stopped — reconcileProvisioningRows fires on
+		// "in_progress past visibility_timeout" — so a delete legitimately
+		// arrives while this host is STILL EXECUTING an earlier command for the
+		// same sandbox. Prod 2026-08-11, ams-1:
+		//
+		//   12:21:16  restore_clone starts
+		//   12:24:41  CP times it out -> stamps deleted_at -> enqueues sandbox.delete
+		//             -> this line removes vms/<id>/ underneath the running clone
+		//   12:29:17  the live clone reads vms/<id>/snap/config.json -> gone
+		//
+		// Refuse while another command holds the sandbox. Redelivery is
+		// at-least-once so the CP simply retries, and if every attempt is
+		// exhausted the jaildir reaper collects it anyway (a row with deleted_at
+		// older than 30 min is in reapDisk). Leaving a directory behind for a
+		// few minutes is recoverable; deleting one out from under a live
+		// operation is not.
+		if sandboxBusyElsewhere(p.SandboxID) {
+			errMsg = fmt.Sprintf("sandbox.delete deferred: another command is still executing on %s "+
+				"— refusing to remove its on-disk state underneath a live operation", p.SandboxID)
+			break
+		}
 		if p.SandboxID != "" && !strings.ContainsAny(p.SandboxID, "/\\") {
 			removeSandboxLocalArtifacts(p.SandboxID)
 		}
