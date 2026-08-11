@@ -90,3 +90,15 @@ next builds (Better Stack ingestion, adversary swarm, remaining §4 chaos cases,
 competitor drivers + SWE-bench anchor).
 
 <!-- APPEND NEW ENTRIES BELOW THIS LINE -->
+
+### 2026-08-11 · Built the core memory structure + the adversary
+what: created `agentenv/memory/` (MEMORY/INTENT/SEMANTIC/EPISODIC/PROCEDURAL), wired the
+harness + `.kortix/memory` + AGENTS.md to read/append it every cycle. Added the
+**`adversary`** agent (`.kortix/opencode/agents/adversary.md`) + hourly trigger
+`agent-env-adversary` — its only job is to break agent1 (L1/L2/L3, §4 catalog) and turn
+every break into a reproducible finding; it never fixes.
+why: Marko — persist everything to memory + run an autonomous adversarial loop with the
+smartest models to attack the system in every aspect for absolute robustness/stability.
+outcome: `kortix validate` green; loop now has harness (fix) + adversary (break) +
+reflector (refine) — the colony from SEMANTIC.md §2. Goes live on merge to `main`.
+evidence: kortix.yaml agents.adversary + triggers.agent-env-adversary; this commit.

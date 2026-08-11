@@ -127,6 +127,27 @@ agents:
       - project.secret.read
       - project.file.read
       - project.file.write
+  # The adversary — breaks agent1 in every way, turns every break into a finding.
+  # Never fixes, never merges. Same agent1-only credential envelope as the harness.
+  adversary:
+    sandbox: suna-dev
+    secrets:
+      - AGENT_KORTIX_GITHUB_TOKEN
+      - DOTENV_PRIVATE_KEY_AGENT1
+      - AGENT1_CP_SSH_KEY_B64
+      - AGENT1_HOST_SSH_KEY_B64
+      - PT_QA_API_KEY_AGENT1
+      - SCW_AGENT1_ACCESS_KEY
+      - SCW_AGENT1_SECRET_KEY
+      - SCW_AGENT1_PROJECT_ID
+    skills: all
+    kortix_cli:
+      - project.read
+      - project.session.read
+      - project.gitops.read
+      - project.gitops.push
+      - project.file.read
+      - project.file.write
   session-reviewer:
     sandbox: suna-dev
     workspace: read
@@ -166,6 +187,21 @@ triggers:
       skills, turn every failure into a fix-CR or a written finding, score
       the cycle honestly, write reports/agent-env/cycles/, land via CR.
       Refine your harness the moment a failure signature has cost you twice.
+  - slug: agent-env-adversary
+    name: "agent-env: adversary (break it)"
+    type: cron
+    agent: adversary
+    enabled: true
+    cron: "0 0 * * * *" # hourly — constant pressure
+    timezone: Etc/UTC
+    prompt: |
+      Run one adversary cycle against agent1. Load agentenv/memory + BENCHMARK.md
+      §4. Pick attack vectors across L1/L2/L3 you have NOT recently tried, bias to
+      what's untested. Try to violate an invariant (zero-lost/corrupted/phantom,
+      graceful-refuse-past-knee, isolation-under-stress, bounded RTO/RPO). Every
+      break → a reproducible finding in reports/agent-env/findings/ + one line in
+      objectives.md + EPISODIC.md. Do NOT fix. If nothing breaks, go harder next
+      time (raise load, combine faults, new vector). Keep agent1 usable.
   - slug: agent-env-reflect
     name: "agent-env: nightly cross-session reflection"
     type: cron

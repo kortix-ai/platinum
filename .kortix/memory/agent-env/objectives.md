@@ -73,6 +73,13 @@ for `main`:
   templates stay host-pinned (no CAS dedup, no cross-host). Forward PT_S3_* to
   the host.
 
+## THE COLONY is live in kortix.yaml (harness=fix, adversary=break, reflector=refine)
+
+- **adversary** (`.kortix/opencode/agents/adversary.md`, hourly `agent-env-adversary`
+  trigger): its ONLY job is to break agent1 across L1/L2/L3 + the §4 catalog and write
+  reproducible findings here — it never fixes. Should run the smartest available model.
+  The harness/fixer turns its findings into guarded fixes. Constant pressure = the fuel.
+
 ## Ranked
 
 -1. **FINDING (2026-08-11, dev): `stop(waitForStopped)` drops the held POST
