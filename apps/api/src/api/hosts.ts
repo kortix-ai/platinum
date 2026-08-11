@@ -1423,6 +1423,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // (state in deleted/failed-start AND deleted_at > 30 min ago). Stopped/
     // archived sandboxes are LEFT (the host needs the jaildir to resume).
     let reapDisk: string[] = [];
+    // Always an array (never undefined) so the host can distinguish "CP computed
+    // an empty reap-set" from "CP is too old to send this" and fail closed.
+    let reapSnapshots: string[] = [];
     if (body.diskJailDirs && body.diskJailDirs.length) {
       const dirs = body.diskJailDirs.slice(0, 5000)
         .filter(s => /^sbx_[A-Z0-9]+$/.test(s));
@@ -1494,6 +1497,29 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         `);
         const keep = new Set((keepRows as any[]).map(r => r.id));
         reapDisk = dirs.filter(d => !keep.has(d));
+
+        // SNAPSHOTS ARE A DIFFERENT QUESTION, and answering it with reapDisk
+        // destroyed customer data. reapDisk deliberately does not keep an
+        // archived sandbox (see the clause above), because its jaildir is
+        // reconstructible: "a later /start re-fetches from S3". An explicit
+        // snapshot is NOT reconstructible — sandbox.archive tars and removes
+        // only vms/<id>, never snapshots/<id>, and a snapshot's manifest key is
+        // a local:// path, so the host disk is the ONLY copy. Verified on prod
+        // 2026-08-11: every archived sandbox with snapshot rows on .121 had its
+        // snapshot dir already deleted while the rows survived — the API kept
+        // listing them as restorable.
+        //
+        // The authority here is the snapshots TABLE, not sandbox state: a
+        // snapshot dir is owned by its rows. Keep the dir while any row points
+        // at it, whatever the sandbox is doing; reap only once the rows are
+        // gone AND the jaildir verdict also says reap.
+        const { snapshots: snapshotsTbl } = await import('../db/schema');
+        const snapRows = await db.execute(sql`
+          SELECT DISTINCT sandbox_id AS id FROM ${snapshotsTbl}
+           WHERE sandbox_id = ANY(${arrLit}::text[])
+        `);
+        const hasSnapshotRows = new Set((snapRows as any[]).map(r => r.id));
+        reapSnapshots = reapDisk.filter(d => !hasSnapshotRows.has(d));
       }
     }
     // Chunk-warmer feed: which chunked templates should this host pre-fetch?
@@ -1752,7 +1778,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
 
     return c.json({
-      ok: true, stale, reapDisk, reapTemplates, warm, keepSnapshots, templateManifests,
+      ok: true, stale, reapDisk, reapSnapshots, reapTemplates, warm, keepSnapshots, templateManifests,
       // Omitted entirely (not `{}`) when we could not compute it: an empty map
       // is a POSITIVE assertion that nothing on this host has a binding, and
       // the host narrows its reconcile on it. Absent means "no opinion".

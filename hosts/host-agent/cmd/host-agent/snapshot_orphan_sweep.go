@@ -23,11 +23,26 @@ import (
 //      are safe to reap?" via the SAME heartbeat contract the jaildir reaper
 //      already trusts in prod: we send the candidate ids under `diskJailDirs`
 //      and delete ONLY the ids the CP echoes back under `reapDisk`. The CP's
-//      keep-query (hosts.ts) returns an id in reapDisk ONLY when its sandbox row
-//      is absent OR is deleted/failed-start with deleted_at older than 30 min;
-//      it KEEPS anything running/stopped/archived/migrating/replica/warming.
-//      A snapshots/<id> dir shares the sandbox id with vms/<id>, so the exact
-//      same keep-set applies — no CP change needed.
+//      keep-query answers a DIFFERENT question for this namespace, so it gets
+//      its own field: reapSnapshots.
+//
+//      THIS COMMENT USED TO SAY the jaildir keep-set applied unchanged — "no CP
+//      change needed". IT WAS WRONG, AND IT DESTROYED CUSTOMER DATA. reapDisk
+//      deliberately does NOT keep an archived sandbox:
+//
+//        hosts.ts: AND NOT (state = 'archived' AND archive_s3_key IS NOT NULL)
+//
+//      justified there by "a later /start re-fetches from S3". True of vms/<id>,
+//      which archive uploads. VACUOUS for snapshots/<id>, which archive NEVER
+//      uploads (main.go tars and removes only vms/<id>) and which lives nowhere
+//      else — an explicit snapshot's manifest key is a local:// path.
+//
+//      So archiving a sandbox — the DEFAULT, automatic after 7 idle days, and
+//      escalated under disk pressure — made every explicit snapshot of it
+//      eligible for deletion. Verified on prod 2026-08-11: all three archived
+//      sandboxes with snapshot rows on .121 had their snapshot dirs GONE while
+//      the rows survived, so the API still listed them as restorable and the
+//      loss only surfaces when a restore/clone/fork finally fails.
 //   2. Fail-CLOSED on every ambiguity. A network error, a non-200, or a missing
 //      reapDisk field yields an empty reap-set → we delete NOTHING this cycle.
 //      A transient CP outage or an old CP therefore leaves every dir untouched.
@@ -93,7 +108,10 @@ func snapshotOrphanSweep() {
 	// real 5 s heartbeat loop keeps last_heartbeat fresh; this extra call just
 	// re-stamps it, which is harmless.
 	var resp struct {
-		ReapDisk []string `json:"reapDisk"`
+		// reapSnapshots, NOT reapDisk. See the note above about why the jaildir
+		// verdict is wrong for this namespace. Absent (older CP) => reap nothing.
+		ReapSnapshots []string `json:"reapSnapshots"`
+		ReapDisk      []string `json:"reapDisk"`
 	}
 	body := map[string]any{
 		"diskJailDirs": candidates,
@@ -103,7 +121,15 @@ func snapshotOrphanSweep() {
 		log.Printf("[snapshot-orphan-sweep] CP probe failed (%d candidates, reaping none): %v", len(candidates), err)
 		return
 	}
-	if len(resp.ReapDisk) == 0 {
+	// FAIL CLOSED against a CP that does not send reapSnapshots yet. Leaving an
+	// orphan snapshot dir costs disk; deleting a live one costs the customer
+	// their only copy. During a rollout the CP leads the hosts, but never assume
+	// the ordering held.
+	if resp.ReapSnapshots == nil {
+		log.Printf("[snapshot-orphan-sweep] CP sent no reapSnapshots (%d candidates, reaping none)", len(candidates))
+		return
+	}
+	if len(resp.ReapSnapshots) == 0 {
 		return // CP kept everything (or returned no verdict) → nothing to do
 	}
 	// Only the ids the CP AUTHORITATIVELY marked reapable. Intersect with our
@@ -115,7 +141,7 @@ func snapshotOrphanSweep() {
 	}
 	reaped := 0
 	var freedNote string
-	for _, id := range resp.ReapDisk {
+	for _, id := range resp.ReapSnapshots {
 		if !sbxDirRe.MatchString(id) {
 			continue
 		}
