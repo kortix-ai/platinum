@@ -55,7 +55,37 @@ type fakeS3 struct {
 	delay         time.Duration
 	chunkInflight int64
 	chunkPeak     int64
+
+	// shared, when set, is a counter every fake in a test increments, so a test
+	// can observe TRUE cross-endpoint concurrency. Per-fake chunkPeak cannot:
+	// each endpoint sees only its own requests, so three of them each peaking at
+	// the budget looks identical to all three sharing it. Summing the per-fake
+	// peaks does not fix that either — peaks need not coincide, so the sum
+	// over-states the real instantaneous total and fails correct code.
+	shared *sharedConcurrency
 }
+
+// sharedConcurrency is one instantaneous in-flight count across every fakeS3
+// wired to it — the thing a PROCESS-WIDE budget actually bounds.
+type sharedConcurrency struct {
+	inflight int64
+	peak     int64
+}
+
+func (s *sharedConcurrency) enter() {
+	n := atomic.AddInt64(&s.inflight, 1)
+	for {
+		peak := atomic.LoadInt64(&s.peak)
+		if n <= peak || atomic.CompareAndSwapInt64(&s.peak, peak, n) {
+			break
+		}
+	}
+}
+
+func (s *sharedConcurrency) leave() { atomic.AddInt64(&s.inflight, -1) }
+
+// Peak is the high-water mark of simultaneous chunk GETs across all endpoints.
+func (s *sharedConcurrency) Peak() int64 { return atomic.LoadInt64(&s.peak) }
 
 func (f *fakeS3) put(key string, body []byte) {
 	f.mu.Lock()
@@ -93,6 +123,10 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if n <= peak || atomic.CompareAndSwapInt64(&f.chunkPeak, peak, n) {
 				break
 			}
+		}
+		if f.shared != nil {
+			f.shared.enter()
+			defer f.shared.leave()
 		}
 		if f.delay > 0 {
 			time.Sleep(f.delay)

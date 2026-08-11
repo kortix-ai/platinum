@@ -68,6 +68,51 @@ func sleepBackoff(ctx context.Context, attempt int) error {
 	}
 }
 
+// globalFetchInflight sizes fetchInflight below. PT_CAS_GLOBAL_INFLIGHT
+// overrides; out-of-range values are ignored rather than clamped, because a
+// typo'd budget that silently becomes 1 would look exactly like a hung host.
+func globalFetchInflight() int {
+	if v := os.Getenv("PT_CAS_GLOBAL_INFLIGHT"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 4*maxParallelism {
+			log.Printf("[cas] global fetch budget = %d (from PT_CAS_GLOBAL_INFLIGHT)", n)
+			return n
+		}
+		log.Printf("[cas] ignoring PT_CAS_GLOBAL_INFLIGHT=%q (want 1..%d) — using %d", v, 4*maxParallelism, maxParallelism)
+	}
+	return maxParallelism
+}
+
+// fetchInflight bounds chunk fetches IN FLIGHT ACROSS THE WHOLE PROCESS, not per
+// materialize. It is the read-side twin of upload.go's hostInflight and exists
+// for the same reason: the per-call knob bounds ONE call, and nothing bounds the
+// number of calls.
+//
+// defaultFetchParallelism (256) is a per-materialize number. Concurrent
+// materializes would multiply it — four spawns across distinct templates would
+// ask for 1024 simultaneous GETs, each holding a connection and a 1 MiB buffer.
+// That is the 2026-07-29 upload storm (nine x 64 = ~576 PUTs, every one starving
+// into its 60 s per-try deadline) with the arrow reversed.
+//
+// Note what this does NOT preserve: below ~4 concurrent materializes a host now
+// gets MORE in-flight than before, and above it, LESS (old: N x 64, unbounded;
+// new: min(N x 256, 256)). A host taking a burst across many distinct templates
+// is therefore more throttled in aggregate than it used to be. That is the
+// deliberate trade — 256 is already at the disk-write limit, so the extra
+// in-flight was queueing rather than working — but it is a behaviour change on
+// the spawn path under exactly the load that matters most, which is why this
+// wants a canary rather than a fleet-wide flip.
+//
+// WORST-CASE RESIDENT BYTES: a slot is taken only by a goroutine about to hold
+// chunk bytes and released once those bytes are placed, so the ceiling is
+// cap(fetchInflight) x per-chunk bytes:
+//
+//	v1 (raw, what the fleet runs): one 1 MiB allocation -> 256 MiB.
+//	v2 (zstd): compressed blob plus raw chunk, <= ~2 MiB -> ~512 MiB.
+//
+// Goroutines blocked WAITING hold nothing: the buffer is allocated after the
+// slot is granted.
+var fetchInflight = make(chan struct{}, globalFetchInflight())
+
 // LocalChunkDir is where chunks live on each host's disk. Multiple
 // templates referencing the same SHA share one file here — that's the
 // per-host dedup win. The directory is created by infra/01-bootstrap.sh
@@ -248,13 +293,16 @@ type materializeJob struct {
 
 // NewMaterializer wires the fetch side to an S3 client. The returned
 // Materializer is safe for concurrent use across many spawn goroutines.
-// Parallelism comes from PT_CAS_PARALLELISM (default 64, see manifest.go).
+// Per-call parallelism is defaultFetchParallelism (256, or PT_CAS_PARALLELISM
+// when the operator has pinned one); the sum across concurrent calls is bounded
+// separately by fetchInflight, so building several Materializers does not
+// multiply the host's budget.
 func NewMaterializer(mc *minio.Client, bucket, prefix string) *Materializer {
 	return &Materializer{
 		mc:       mc,
 		bucket:   bucket,
 		prefix:   prefix,
-		parallel: defaultParallelism,
+		parallel: defaultFetchParallelism,
 		inflight: make(map[string]*materializeJob),
 	}
 }
@@ -568,6 +616,22 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 				cloned.Add(1)
 				return
 			}
+
+			// Past the clone fast path this chunk needs a full-size buffer and, on a
+			// cache miss, an S3 connection — so it takes a slot in the process-wide
+			// budget and holds it until the bytes are placed. That span is what makes
+			// the memory bound real.
+			//
+			// The clone path deliberately does NOT take a slot: it moves extents, not
+			// bytes. Gating it would make a warm materialize queue behind a cold one
+			// for a resource it never consumes.
+			select {
+			case fetchInflight <- struct{}{}:
+			case <-ctx.Done():
+				firstErr.CompareAndSwap(nil, fmt.Errorf("chunk %d (%s): cancelled waiting on the host fetch budget: %w", idx, sha, ctx.Err()))
+				return
+			}
+			defer func() { <-fetchInflight }()
 
 			data, fromS3, err := m.fetchChunk(ctx, sha, expectedLen, chunkPrefix)
 			if err != nil {
