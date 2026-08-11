@@ -1320,3 +1320,15 @@ func maybeSudo(argv []string) []string {
 // backup, 782s under a storm) cannot recur, loose enough that an ordinary burst
 // of spawns is not serialised for no reason.
 var cloneGate = make(chan struct{}, 4)
+
+// backupPauseGate serializes the PAUSE window of sandbox backups on this host.
+//
+// Sized from measurement, like cloneGate: one reflink of a 60 GiB rootfs costs
+// ~6s in isolation, but four concurrent backups produced 28-51s pauses on prod
+// 2026-08-11 — and unlike a clone, that time is a live customer VM frozen and
+// answering nothing. Serial, because backups are hourly background maintenance
+// whose queueing costs nobody anything.
+//
+// Covers pause→reflink→resume only. The tar+zstd+S3 upload that follows runs
+// for minutes with the VM running and must NOT hold this slot.
+var backupPauseGate = make(chan struct{}, 1)

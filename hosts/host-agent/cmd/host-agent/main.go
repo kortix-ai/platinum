@@ -2557,9 +2557,29 @@ func handle(ctx context.Context, c hostCommand) {
 		// guestSendRaw is short-deadline so a flaky agent doesn't block backup.
 		_ = guestSendRaw(p.SandboxID, map[string]any{"op": "prep_snapshot"}, 5*time.Second)
 
-		// Pause → reflink copy → resume. Reflink keeps the pause window O(1).
+		// SERIALIZE the pause window. Strict reflink (#593) removed the silent
+		// full copy, but prod still froze VMs for 26-51s because FOUR backups ran
+		// concurrently: measured 4 starts/minute against pauses of 51,040ms,
+		// 37,922ms, 35,096ms, 32,081ms, 28,467ms — while ONE reflink of the same
+		// 60 GiB rootfs, timed in isolation on the same host, costs ~6s.
+		//
+		// Identical to the concurrency scaling measured on the CLONE path the
+		// same day (1612 → 2971 → 4253 → 5218 ms as concurrency rose 1→4), which
+		// cloneGate now bounds. Backups were never gated, and they are the worse
+		// case: a clone delays a spawn, a backup FREEZES A LIVE CUSTOMER VM.
+		//
+		// Held around the pause window ONLY — not the tar+zstd+S3 upload that
+		// follows, which runs for minutes with the VM happily running. Gating the
+		// whole backup would collapse throughput to no benefit; gating the freeze
+		// is the entire point. Serial rather than capped at 2, because backups are
+		// hourly background maintenance whose queueing costs nobody anything,
+		// while every extra second of overlap is customer downtime.
+		backupPauseGate <- struct{}{}
 		t0 := time.Now()
 		if out, err := chRemoteCtx(v.apiSock, 30*time.Second, "pause"); err != nil {
+			// A failed pause never resumes below, so release here or the slot is
+			// lost for the agent's lifetime and every later backup blocks for ever.
+			<-backupPauseGate
 			errMsg = fmt.Sprintf("backup pause: %v: %s", err, out)
 			break
 		}
@@ -2583,6 +2603,10 @@ func handle(ctx context.Context, c hostCommand) {
 		cpOut, cpErr := exec.Command("cp", "--reflink=always", liveRootfs, stagingRootfs).CombinedOutput()
 		// Resume immediately — we want the pause window short even on cp failure.
 		_, _ = chRemoteCtx(v.apiSock, 30*time.Second, "resume")
+		// Release the moment the VM is running again: the next backup's pause can
+		// start now, and holding through the upload would serialize minutes of
+		// work that never touches the freeze window.
+		<-backupPauseGate
 		// Everything below runs with the VM RUNNING again. Nothing — not even
 		// formatting an error string — belongs between the copy and the resume.
 		if cpErr != nil {
