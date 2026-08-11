@@ -1,0 +1,292 @@
+# PlatinumBench — capacity, resilience & competitive proof
+
+The old fixed-threshold scorecard that maxed at 100/100 is **deleted**. It measured
+one sandbox at a time on an idle box against soft targets — a smoke test wearing a
+benchmark's clothes. It told us nothing about scale, load, failure, or how we stack
+up against e2b/Daytona/Modal.
+
+This is the replacement: a benchmark that measures **frontiers and failure behaviour**,
+runs the real public edge under real load, is reproducible by a skeptic, and never
+saturates — so the 24/7 loop always has real work.
+
+> **The one honesty rule everything hangs off:** every headline number a competitor
+> publishes (Daytona "sub-90ms", e2b "~150ms", Blaxel "25ms") is a *pre-warmed
+> snapshot-restore of the VM core, best-case, in-region*. Independently measured,
+> real end-to-end create-and-run is **~700ms–2.4s** — 5–10× the marketing. We win by
+> publishing the honest number nobody else does: **end-to-end p99 time-to-first-exec
+> under sustained churn**, plus the things the whole market leaves blank (fork-under-load,
+> isolation-under-load, and **failover RTO/RPO**).
+
+---
+
+## 1. The three layers
+
+| Layer | Question it answers | What it does |
+| --- | --- | --- |
+| **L1 — Performance** | "Are we as fast, at scale?" | Latency profiles as full distributions; the ComputeSDK-style 100k simultaneous-fire scale test; the throughput-vs-latency knee. Head-to-head vs competitors through one harness. |
+| **L2 — Adversarial (tenant-side)** | "Does isolation hold when stressed and someone's hostile?" | Saturate past the knee (graceful refuse vs collapse); escape / cross-org / noisy-neighbour attempts **while saturated**. |
+| **L3 — Operational chaos (host-side)** | "Does it survive us — and reality — breaking the infra?" | *We* drain / migrate / retire / kill nodes, fill disks, sever the network, lose a region — **under load**, with the hard invariant: **zero lost / corrupted / phantom sandboxes**. Publishes RTO/RPO. |
+
+L1 = "as fast." L2+L3 = "and it doesn't lie, leak, or fall over." L2, L3, RTO/RPO and
+fork-under-load are **green-field — the market publishes none of them** — so they are
+both the credible differentiator and the loop's inexhaustible fuel.
+
+---
+
+## 2. Measurement rigor (non-negotiable — or the numbers are lies)
+
+From the systems-benchmarking canon (Tene, Dean & Barroso, Schroeder/Harchol-Balter,
+Gunther, Gregg). A number that violates any of these is inadmissible.
+
+1. **Open-loop load, always.** Fire requests on a *scheduled* arrival rate, decoupled
+   from completions. A closed-loop driver (send next when last returns) self-throttles
+   exactly when the system stalls → **coordinated omission** → p99.99 under-reported by
+   up to 4–5 orders of magnitude. Latency is timed from when a request *should* have
+   been sent, not when it went out.
+2. **Tails, never means.** Distributions are multi-modal (warm / page-fault / queue-stall).
+   Report **p50 / p90 / p99 / p99.9 / p99.99 / max**, each tagged with the concurrent
+   load it was measured at. Max is signal, not noise. Merge histograms losslessly; never
+   average percentiles.
+3. **The tail dominates at scale.** An agent step fans out to N ops and waits for the
+   slowest. Per-op p99=10ms → a 100-op step has ~63% chance of hitting it → p99 becomes
+   the *median* end-to-end. Optimize tails, not medians.
+4. **Find the knee, report the curve.** Ramp arrival rate through saturation and *past*
+   it; plot throughput / goodput / p99 vs offered load. The knee is where p99 goes
+   non-linear. Fit the Universal Scalability Law for the ceiling + retrograde region.
+   Peak throughput past the knee is a lie.
+5. **Everything under load, edge included.** Measure from the client edge (CF → Caddy →
+   CP → host → vsock), not an internal shortcut. Overcommit under a memory-*touching*
+   workload; isolation & fault-recovery while *saturated*, not idle.
+6. **Cold vs warm reported separately; errors counted; losses published.** An op slower
+   than SLO counts as failed. State where we lose.
+7. **Reproducible substrate.** Pin & disclose: bare-metal SKU, CPU+microcode, host+guest
+   kernel, hypervisor version, image size+contents, region, storage backend, network.
+   ≥3 runs on fresh hosts; ≥10⁴ samples for p99.9; ≤5% run-to-run variance or **fail loud**.
+
+---
+
+## 3. Metric taxonomy
+
+**Latency** (each: p50/p99/p99.9/max @ stated concurrency): cold spawn (no pool/snapshot,
+API→first-exec), warm spawn (pool hit), snapshot restore (eager vs lazy; first vs steady),
+snapshot create, boot-to-ready decomposition (VMM fork → kernel → init → agent → first exec),
+exec round-trip, fork/clone, file I/O (fio matrix), teardown-to-reclaim, in-sandbox net RTT.
+
+**Throughput/scale:** max sustained spawn rate @ SLO, concurrent sandbox ceiling, density
+per host/core @ stated size, requests/sec @ SLO, **goodput** vs offered load, time-to-100k.
+
+**Efficiency:** memory overhead per sandbox (pmap), CPU overhead of isolation, CoW/reflink
+page-share ratio, achievable overcommit under touch, sandboxes/GB-RAM, **$/sandbox-hour AND
+$/agent-task**.
+
+**Reliability:** recovery-time distribution per fault, requests-lost during failover,
+data-integrity under chaos, error rate under saturation, availability (nines vs SLO),
+pool-hit ratio, **RTO / RPO**.
+
+**Correctness-under-load:** isolation holds under stress, noisy-neighbour victim-p99
+inflation, graceful-degrade vs collapse, tail under contention.
+
+---
+
+## 4. THE EXHAUSTIVE FLOW CATALOG — every case we could encounter
+
+Every flow below is a benchmark case: **trigger → expected behaviour → the hard invariant →
+what we measure.** Each runs **under a representative workload mix** (§5), never idle. The
+loop's job is to drive every one, harden it, and add a permanent regression guard. This is
+the master list — "all the flows across that we could potentially encounter."
+
+### A. Sandbox lifecycle
+- A1 Cold create (no pool/snapshot) → running → first exec. *Invariant:* reaches running or clean error; never stuck-provisioning. *Measure:* end-to-end p99.
+- A2 Warm create (pool/seed-baker hit). *Measure:* pool-hit ratio, warm p99.
+- A3 Create from named template vs inline image (build path). *Measure:* build-once, cache-hit on repeat.
+- A4 Exec (single + streaming + long-running + concurrent execs on one sandbox).
+- A5 Fork / clone (CoW branch of a running sandbox) — the agent tree-search primitive. *Measure:* fork p99, page-share ratio.
+- A6 Snapshot create → restore (eager + lazy). *Invariant:* restored state byte-identical, signature verifies.
+- A7 Pause/resume, stop/start (waited + unwaited).
+- A8 Resize (cpu/ram/disk up & down) on a live sandbox.
+- A9 Auto-stop (idle TTL) → auto-archive → auto-delete (clock-driven lifecycle). *Invariant:* TTLs fire, resources reclaimed.
+- A10 Delete → full reclaim. *Invariant:* teardown-to-reclaim gap = 0; no leaked rootfs/TAP/IP/cgroup.
+- A11 Rapid create/delete churn (thousands, short-lived). *Measure:* churn creates/sec sustained.
+- A12 Concurrent operations racing on the same sandbox (delete-while-exec, resize-while-fork).
+
+### B. Host / node — planned operations
+- B1 **Drain / graceful retire** (`/admin/hosts/:id/drain`) → reconciler cold-migrates stopped sandboxes off, ephemeral auto-stop empties the rest. *Invariant:* zero running sandbox dropped. *Measure:* evacuation time, per-sandbox migration latency.
+- B2 **Warm stateful migration node→node** (rootfs rsync to peer, reboot there). *Invariant:* state fidelity (files + memory where applicable) intact. *Measure:* migration latency, downtime per sandbox.
+- B3 **Add a node** mid-load (`host-install` join). *Invariant:* scheduler spreads onto it. *Measure:* does the knee move linearly (horizontal-scale proof) or does CP/scheduler bottleneck.
+- B4 **Host-agent restart** (KillMode=process) — VMs must survive the agent bouncing. *Invariant:* zero VM interruption (zdt-probe 6997/6997).
+- B5 **Host kernel / hypervisor upgrade** (drain-reboot-cycle).
+- B6 **Rolling fleet upgrade** (deploy-hosts one-at-a-time, health-gated).
+- B7 **Planned datacenter/rack maintenance** (drain a whole rack/AZ ahead of a maintenance window).
+
+### C. Host / node — failures (unplanned)
+- C1 **Node death — hard** (power pulled / kernel panic / "machine catches fire"). Reconciler detects host-loss → auto-failover from S3 continuous backup. *Invariant:* running sandboxes restored or cleanly marked lost — never phantom-running. *Measure:* **detection time, restore time, RPO (data lost), RTO (time to serve).**
+- C2 **Node flaky / grey failure** — intermittent: high latency, packet loss, disk slow, heartbeat jitter. *Invariant:* CP detects degradation and stops scheduling to it before it fully dies. *Measure:* time-to-quarantine.
+- C3 **Node partial** — one subsystem dies: KVM/CH crash, virtiofsd crash, TAP/bridge down, nft flush. *Invariant:* affected sandboxes recover or fail cleanly; host self-heals or de-registers.
+- C4 **Node reboot** (unplanned, then comes back). *Invariant:* re-registers under same host-id; recovers/rehydrates live VMs; no double-scheduling.
+- C5 **Node comes back after being declared dead** (split-brain avoidance). *Invariant:* no two hosts claim the same sandbox; fencing holds.
+- C6 **Disk fill** on the data dir during spawns. *Invariant:* refuse new spawns cleanly (no corruption of existing); alert. *(documented gap — no enforcement yet.)*
+- C7 **Disk failure / RAID degrade** on the data RAID0. *Measure:* blast radius, restore from backup.
+- C8 **Clock skew / NTP drift** on a host (breaks TLS, tokens, snapshot timestamps).
+- C9 **Resource exhaustion** — fd/PID/inode/memory exhaustion on the host itself (not a sandbox).
+
+### D. Control plane
+- D1 **Blue-green deploy under load** (SO_REUSEPORT swap). *Invariant:* zero dropped request (zdt-probe).
+- D2 **CP wedge / freeze** (alive but not serving — the 2026-08-08 SEV-1 class). *Invariant:* watchdog/sd_notify fires and restarts. *(gap — no WatchdogSec yet.)*
+- D3 **CP crash / OOM / restart.** *Invariant:* recovers, no in-flight corruption, host-agents reconnect.
+- D4 **CP failover** (multi-node, leader re-election under load). *Measure:* RTO, requests-lost.
+- D5 **Bad deploy → auto-rollback** (health gate fails the new colour). *Invariant:* old colour keeps serving; no traffic to broken build.
+- D6 **Migration applied on deploy** (expand-only) races an old colour. *Invariant:* both colours tolerate the schema during the window.
+- D7 **Config/env drift or bad render** (`env.sh`). *Invariant:* refuses to drop keys; bad env fails only the incoming colour.
+- D8 **CP overload** — API flooded (spawn storm, poll storm). *Invariant:* rate-limits hold, CP stays responsive, degrades gracefully.
+
+### E. Database
+- E1 **DB unreachable** (network / down). *Invariant:* honest alerts (db_unreachable), no phantom scheduling, bounded recovery.
+- E2 **DB failover** (primary → standby). *Measure:* RTO, requests-lost, connection-pool behaviour.
+- E3 **DB point-in-time restore** from WAL after data loss/corruption. *Measure:* RPO/RTO. *(gap — no WAL archive yet.)*
+- E4 **Pooler quirks** (transaction pooler: no prepared stmts / LISTEN across checkouts).
+- E5 **DB slow / lock contention / connection exhaustion** under load. *Invariant:* graceful, no cascade.
+- E6 **Migration failure / half-applied** mid-deploy. *Invariant:* aborts before swap, batch rolled back.
+
+### F. Storage / data / backup
+- F1 **S3 outage / stall** during archive / restore / CAS fetch. *Invariant:* local-pinned templates still work; retries; no data loss.
+- F2 **Continuous backup → host-loss restore** (the C1 recovery path). *Measure:* backup lag (RPO), restore fidelity.
+- F3 **Snapshot signature tamper** (Ed25519). *Invariant:* tampered snapshot refused.
+- F4 **CAS GC under churn** (GC chunks while forks/snapshots race). *Invariant:* no live chunk GC'd; no dedup corruption.
+- F5 **Volume create / attach / mount / detach**; single-attach contention; volume host-loss. *Invariant:* single-attach enforced; data survives host restart.
+- F6 **Backup corruption / restore-from-corrupt** — detect and fail, don't restore garbage.
+- F7 **Cross-region backup replication** (for region-loss recovery, §I).
+
+### G. Network / edge
+- G1 **Cloudflare ↔ origin churn** (our live 525-class cold-handshake). *Invariant:* transient, self-heals; loop drives it to zero.
+- G2 **Edge-proxy (Bun :80) restart / crash** on a host. *Invariant:* preview traffic recovers.
+- G3 **vsock RPC partition** (CP ↔ host :18048 severed mid-exec). *Invariant:* exec fails cleanly, reconnects, no zombie.
+- G4 **Host network flap** (interface down/up, packet loss, latency injection). *Invariant:* heartbeat gap tolerated within threshold, then quarantine.
+- G5 **DNS failure / propagation** (Cloudflare records, cert issuance).
+- G6 **Cross-region routing / region-pinning** under partition.
+- G7 **Egress proxy** — per-sandbox nft policy + org-secret injection under load. *Invariant:* secret never reaches the guest; one tenant's secret never leaks to another.
+- G8 **Preview-URL HMAC** token forgery/expiry under load.
+
+### H. Capacity / saturation / fairness (L2)
+- H1 **Push to the knee and past it.** *Invariant:* clean refusal (503/queue), no corruption, full recovery after. *Measure:* graceful-degrade vs collapse curve.
+- H2 **CPU overcommit ceiling** (ticket cap) + **real-CPU failsafe** (refuse-pct). *Measure:* achievable overcommit under touch.
+- H3 **RAM pressure / OOM** (1× cgroup cap, KSM dedup). *Invariant:* OOM kills the offending sandbox, not neighbours/host.
+- H4 **Noisy neighbour** — fork bomb / IO storm / mem hog in one sandbox. *Measure:* victim p99 inflation vs neighbour aggression (fairness bound).
+- H5 **Spawn storm / thundering herd** (100k simultaneous creates). *Measure:* time-to-N, failure count, tails (the ComputeSDK Scale Invitational).
+- H6 **Rate-limit correctness** under concurrent hammering (preauth/spawn/org-mut).
+
+### I. Region / datacenter / catastrophic
+- I1 **Whole region / datacenter loss** ("datacenter burning") — every host + CP + DB in one region gone. *Invariant:* another region takes over (or clean, bounded, communicated outage). *Measure:* region-failover RTO/RPO.
+- I2 **Multi-region failover** + failback. *Invariant:* no split-brain, no double-scheduling across regions.
+- I3 **Cross-region latency / partition** (region A can't see region B).
+- I4 **Provider/account-level failure** (Scaleway project/API outage, quota hit). *Invariant:* can't provision new hosts → graceful, alert, no data loss on existing.
+- I5 **Correlated failure** (a bad deploy or a shared dependency takes out many hosts at once).
+
+### J. Isolation / security under load (L2)
+- J1 **Cross-org access attempt** while saturated. *Invariant:* denied.
+- J2 **Guest escape attempt** (kernel/CH surface) under load. *Invariant:* contained.
+- J3 **L2 anti-spoof** (spoofed MAC/IP during a storm). *Invariant:* enforce-mode drops; audit counts.
+- J4 **Path traversal / API abuse** under load.
+- J5 **Secret exfiltration** — one tenant tries to read another's injected egress secret under concurrency. *Invariant:* never.
+- J6 **Resource-based side channels** between co-tenants.
+
+### K. Identity / quota / billing
+- K1 **Credit exhaustion → billing gate** (402) mid-workload. *Invariant:* enforced without corrupting running state; idempotent under retry.
+- K2 **Org tombstone / deletion** with live sandboxes. *Invariant:* clean teardown, no orphans.
+- K3 **API key / token revocation** mid-session. *Invariant:* immediate effect, no stuck sessions.
+- K4 **Signup/auth surge** (auth-DB load).
+
+### L. Observability / self-healing (the health story)
+- L1 **Heartbeat gap → host quarantine → recovery.** *Measure:* detection latency.
+- L2 **Alert fires on real incident** (stuck_provisioning / host_silent / queue_backlog / failed_commands / db_unreachable) — and **doesn't** on non-incidents (no false pages).
+- L3 **Alert independence** — alerting must survive the thing it monitors dying (off-box). *(gap — alert-cron colocated.)*
+- L4 **Reconciler drift healing** — phantom-running reap, orphan cleanup, causal state propagation under load.
+- L5 **Status-page SLI honesty** — induced incident must show red (anti sea-of-green).
+- L6 **Self-heal loops** — do they converge, or oscillate/thrash under sustained fault.
+
+---
+
+## 5. Workload profiles (what runs *inside* sandboxes)
+
+The driver assigns these to sandboxes and mixes them at ratios to model real traffic.
+The **canonical agent trace** is the headline workload: `create → exec×k → fork×n →
+snapshot → restore → destroy` with realistic sizes (2–4 vCPU, 2–8 GiB, a real repo).
+
+| Profile | Exercises |
+| --- | --- |
+| idle/ping | lifecycle churn, TTL paths |
+| cpu-bound (compile/bench) | overcommit ceiling, fairness |
+| mem-bound | 1× RAM cap, OOM, KSM |
+| io-bound (git clone / installs / big files) | reflink CoW, disk pressure |
+| net/egress | egress proxy + secret injection |
+| exec-chatty (1000s small execs) | vsock RPC throughput |
+| **fork-heavy (boot→fork N→discard)** | **the AI-agent pattern; CoW fork fast path** |
+| snapshot/restore churn | CAS + signed snapshots |
+| preview-serving (HTTP under load) | edge-proxy `*.sbx` path + HMAC |
+| long-running stateful + volumes | soak leaks, volume stability |
+| **SWE-bench Verified task** | **the buyer-trusted anchor: tasks/hour + $/task + success%** |
+| pathological (fork storm, huge image, malformed) | edge cases |
+
+---
+
+## 6. Competitor anchors (what to beat)
+
+**Marketing bar:** Daytona sub-90ms cold · Blaxel 25ms resume · CodeSandbox <1s clone /
+500ms resume (userfaultfd CoW) · Runloop 100ms exec RTT · Firecracker <5MiB/VM + 150
+microVMs/s/host.
+
+**Measured bar (independent):** Northflank **100k concurrent in 24s, 0 failures, P99
+allocate 566ms / readiness 733ms** (ComputeSDK Scale Invitational — the one to beat) ·
+Modal **1M in <60s, 50k/customer** · Cloudflare Containers **p50 1.7s / p95 23.9s**
+(Alchemy — the blown tail is the opening).
+
+**Green-field (market publishes nothing — our wedge):** end-to-end exec RTT, fork-under-load,
+per-sandbox isolation overhead, **failover RTO/RPO**, and honest end-to-end-under-churn cold start.
+
+---
+
+## 7. Credibility — the proof artifacts (or it's benchmarketing)
+
+A benchmark nobody else can rerun is advertising. To claim we compete on scale, publish:
+
+1. **Open, one-command, multi-provider harness** (public repo, MIT). Neutral spec (agent
+   trace + SWE-bench anchor) + one **vendor-tunable driver per provider** (us, e2b, Daytona,
+   Modal) behind a fixed interface — competitors can PR their own driver (defeats "you
+   sandbagged our config").
+2. **Head-to-head on identical workloads + cost-matched hardware.**
+3. **Full tail distributions** (HDR, CO-corrected), engine-restore vs end-to-end separately.
+4. **Capacity curves + breaking points** — show where we break, honestly.
+5. **Cost-normalized:** `$/1000 sandbox-min` AND `$/SWE-bench-task`, two competitor
+   denominators (on-demand list + committed), each vendor's real billing model.
+6. **Raw data published** (per-run JSON in the repo), not screenshots.
+7. **Public dashboard, continuously re-run in CI.**
+8. **Written methodology + Limitations + where we lose.**
+9. **Path to third-party reproduction** (the Benchmark Paradox: a self-run sweep is
+   inherently suspect → invite reproduction, accept competitor driver PRs).
+
+**Anti-patterns that get benchmarks dismissed:** asymmetric tuning, cherry-picked
+workloads, apples-to-oranges hardware, hidden config, means-not-tails, testing idle,
+non-reproducible setup, peak-throughput-past-the-knee, closed-loop capacity claims,
+short runs hiding leaks, stale-platform comparisons.
+
+---
+
+## 8. Layout
+
+```
+agentenv/bench/
+  BENCHMARK.md      this spec (source of truth)
+  hdr.ts            HDR latency recorder — tails, lossless merge, CO-aware
+  provider.ts       fixed provider interface + Platinum driver (competitor drivers slot in)
+  workload.ts       agent-trace sessions + profiles + the §4 case catalog as data
+  driver.ts         open-loop arrival-rate load generator (CO-corrected), ramp-to-knee
+  layer1.ts         L1 perf: latency profiles + scale ramp + knee → capacity profile
+  chaos.ts          L3 chaos: §4 B/C/D/E/F/G/I flows injected under load; RTO/RPO + invariants
+  liveness.ts       30s liveness gate (replaces the old bench as the cheap CI check)
+  run.ts            CLI: --lane --layer --workload --rate --duration --json
+  coverage.ts       the §4 flow catalog as a machine-checkable coverage matrix
+  reports/          (gitignored) raw per-run JSON — the published evidence
+```
+
+Output is never a 0–100 score. It's a **capacity profile**: knees, tails, recovery
+times, RTO/RPO, cost-per-task — frontier vectors the loop pushes outward, with a gate
+that fails on any frontier moving *inward*.

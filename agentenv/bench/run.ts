@@ -1,0 +1,62 @@
+#!/usr/bin/env bun
+// PlatinumBench runner. Output is a capacity profile (tails + knee + recovery),
+// never a 0–100 score. See BENCHMARK.md.
+//
+//   PT_TOKEN=… bun agentenv/bench/run.ts --lane agent1 --layer liveness
+//   PT_TOKEN=… bun agentenv/bench/run.ts --lane agent1 --layer l1 [--samples 8] [--hold 12]
+//   PT_TOKEN=… bun agentenv/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill
+//
+// PT_TOKEN is a lane API token (admin token works). PT_API_URL overrides the lane URL.
+
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { PlatinumProvider } from "./provider.ts";
+import { liveness } from "./liveness.ts";
+import { runLayer1 } from "./layer1.ts";
+
+const ROOT = new URL("../..", import.meta.url).pathname.replace(/\/$/, "");
+const LANES: Record<string, string> = {
+  agent1: "https://agent1-api.platinum.dev",
+  dev: "https://api-dev.platinum.dev",
+  local: process.env.PT_API_URL ?? "http://127.0.0.1:3000",
+};
+
+const arg = (n: string) => { const i = process.argv.indexOf(`--${n}`); return i >= 0 ? process.argv[i + 1] : undefined; };
+const lane = arg("lane") ?? "agent1";
+const layer = arg("layer") ?? "liveness";
+const api = process.env.PT_API_URL ?? LANES[lane];
+if (!api) { console.error(`unknown lane ${lane}`); process.exit(2); }
+if (!process.env.PT_TOKEN) { console.error("PT_TOKEN required (lane API token)"); process.exit(2); }
+
+const p = new PlatinumProvider(api, process.env.PT_TOKEN);
+const outDir = join(ROOT, "reports", "agent-env", "bench");
+mkdirSync(outDir, { recursive: true });
+const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+const write = (name: string, obj: unknown) => { const f = join(outDir, `${stamp}-${name}.json`); writeFileSync(f, JSON.stringify(obj, null, 2)); console.error(`\n→ ${f}`); return f; };
+
+if (layer === "liveness") {
+  const r = await liveness(p);
+  console.log(`liveness: ${r.ok ? "PASS" : "FAIL"} — ${r.detail}`);
+  process.exit(r.ok ? 0 : 1);
+} else if (layer === "l1" || layer === "l1-performance") {
+  const rep = await runLayer1(p, lane, {
+    samples: Number(arg("samples") ?? 8),
+    holdSec: Number(arg("hold") ?? 12),
+    sloP99Ms: Number(arg("slo") ?? 5000),
+  });
+  write("l1", rep);
+  console.log(`\nL1 capacity profile — ${lane}`);
+  console.log(`  cold_spawn p50/p99/max: ${rep.profiles.cold_spawn_ms.p50}/${rep.profiles.cold_spawn_ms.p99}/${rep.profiles.cold_spawn_ms.max} ms`);
+  console.log(`  exec_rtt   p50/p99/max: ${rep.profiles.exec_rtt_ms.p50}/${rep.profiles.exec_rtt_ms.p99}/${rep.profiles.exec_rtt_ms.max} ms`);
+  console.log(`  fork       p50/p99/max: ${rep.profiles.fork_ms.p50}/${rep.profiles.fork_ms.p99}/${rep.profiles.fork_ms.max} ms`);
+  console.log(`  SCALE KNEE: ${rep.scale.kneeRate ? rep.scale.kneeRate + " creates/sec" : "not reached in ramp"}`);
+  console.log(`  leaked sandboxes: ${rep.leaked === 0 ? "0 (clean)" : rep.leaked + " reaped"}`);
+} else if (layer === "chaos") {
+  const { runChaos } = await import("./chaos.ts");
+  const rep = await runChaos(p, lane, { case: arg("case") ?? "host-agent-kill", rate: Number(arg("rate") ?? 2), durationSec: Number(arg("duration") ?? 120) });
+  write("chaos", rep);
+  console.log(`\nL3 chaos — ${rep.case}: recovery=${rep.recoverySec}s requests_failed_during=${rep.failedDuring} invariant(zero-lost)=${rep.invariantHeld ? "HELD" : "VIOLATED"}`);
+  process.exit(rep.invariantHeld ? 0 : 1);
+} else {
+  console.error(`unknown layer ${layer} (liveness|l1|chaos)`); process.exit(2);
+}

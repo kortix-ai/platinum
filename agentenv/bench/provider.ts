@@ -1,0 +1,116 @@
+// Provider driver interface — the fixed contract every sandbox cloud implements
+// so the SAME workload runs against us AND e2b/Daytona/Modal through one harness.
+// This is the structural defense against "you sandbagged our config": a
+// competitor can PR their own driver behind this interface.
+//
+// Raw fetch, not the SDK — a benchmark must own its own timing and add zero
+// client-side overhead into the measured path.
+
+export interface SandboxSpec {
+  cpu?: number;
+  ram_mb?: number;
+  disk_gb?: number;
+  image?: { base_image: string; default_cpu?: number; default_ram_mb?: number; default_disk_gb?: number };
+  template?: string;
+}
+
+export interface Provider {
+  readonly name: string;
+  /** Create a sandbox and (optionally) wait until it can accept a command. Returns a handle id. */
+  create(spec: SandboxSpec, opts?: { waitReady?: boolean; timeoutMs?: number }): Promise<string>;
+  /** Poll a sandbox's state. */
+  state(id: string): Promise<string>;
+  /** Run a command; returns exit code + stdout. */
+  exec(id: string, cmd: string[]): Promise<{ code: number; stdout: string }>;
+  /** Fork/clone a running sandbox → new handle id (or null if unsupported). */
+  fork(id: string): Promise<string | null>;
+  /** Snapshot → opaque snapshot id (or null). */
+  snapshot(id: string): Promise<string | null>;
+  /** Stop then start (pause/resume round-trip). */
+  stopStart(id: string): Promise<void>;
+  /** Destroy + reclaim. */
+  destroy(id: string): Promise<void>;
+  /** List live sandbox ids (for leak/invariant checks). */
+  list(): Promise<string[]>;
+  /** Cluster health snapshot — hosts + capacity (for chaos invariants; null if not exposed). */
+  hosts?(): Promise<Array<{ id: string; state: string; cpu_total?: number; hb_age_s?: number }>>;
+}
+
+const DEBIAN = { base_image: "docker.io/library/debian:bookworm-slim", default_cpu: 1, default_ram_mb: 1024, default_disk_gb: 5 };
+
+export class PlatinumProvider implements Provider {
+  readonly name = "platinum";
+  constructor(private api: string, private token: string) {}
+
+  private async j(method: string, path: string, body?: unknown, timeoutMs = 30_000): Promise<{ status: number; d: any }> {
+    const r = await fetch(this.api + path, {
+      method,
+      headers: { authorization: `Bearer ${this.token}`, "content-type": "application/json" },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const t = await r.text();
+    let d: any; try { d = JSON.parse(t); } catch { d = t; }
+    return { status: r.status, d };
+  }
+
+  async create(spec: SandboxSpec, opts?: { waitReady?: boolean; timeoutMs?: number }): Promise<string> {
+    const image = spec.image ?? { ...DEBIAN, default_cpu: spec.cpu ?? 1, default_ram_mb: spec.ram_mb ?? 1024, default_disk_gb: spec.disk_gb ?? 5 };
+    const body: any = spec.template ? { template: spec.template, type: "ephemeral" } : { image, type: "ephemeral" };
+    const c = await this.j("POST", "/v1/sandboxes", body, opts?.timeoutMs ?? 60_000);
+    if (c.status !== 201 && c.status !== 200) {
+      const e: any = new Error(`create ${c.status}: ${JSON.stringify(c.d).slice(0, 120)}`); e.status = c.status; throw e;
+    }
+    const id = c.d?.id;
+    if (!id) { const e: any = new Error(`create no id: ${JSON.stringify(c.d).slice(0, 120)}`); e.status = c.status; throw e; }
+    if (opts?.waitReady) await this.waitRunning(id, opts?.timeoutMs ?? 120_000);
+    return id;
+  }
+  private async waitRunning(id: string, timeoutMs: number): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const s = await this.state(id);
+      if (s === "running") return;
+      if (s === "failed") throw Object.assign(new Error("sandbox failed"), { status: 599 });
+      await new Promise((r) => setTimeout(r, 400));
+    }
+    throw Object.assign(new Error("waitRunning timeout"), { status: 598 });
+  }
+  async state(id: string): Promise<string> {
+    const s = await this.j("GET", `/v1/sandboxes/${id}`, undefined, 15_000);
+    return s.d?.state ?? "unknown";
+  }
+  async exec(id: string, cmd: string[]): Promise<{ code: number; stdout: string }> {
+    const e = await this.j("POST", `/v1/sandboxes/${id}/exec`, { cmd }, 30_000);
+    if (e.status !== 200) throw Object.assign(new Error(`exec ${e.status}`), { status: e.status });
+    const r = e.d?.result ?? e.d;
+    return { code: r?.exit_code ?? 0, stdout: r?.stdout ?? "" };
+  }
+  async fork(id: string): Promise<string | null> {
+    const f = await this.j("POST", `/v1/sandboxes/${id}/fork`, {}, 60_000);
+    if (f.status !== 200 && f.status !== 201) throw Object.assign(new Error(`fork ${f.status}`), { status: f.status });
+    return f.d?.id ?? f.d?.sandbox_id ?? null;
+  }
+  async snapshot(id: string): Promise<string | null> {
+    const s = await this.j("POST", `/v1/sandboxes/${id}/snapshot`, {}, 60_000);
+    if (s.status !== 200 && s.status !== 202) throw Object.assign(new Error(`snapshot ${s.status}`), { status: s.status });
+    return s.d?.snapshot_id ?? s.d?.id ?? null;
+  }
+  async stopStart(id: string): Promise<void> {
+    const st = await this.j("POST", `/v1/sandboxes/${id}/stop`, { waitForStopped: true, waitTimeoutMs: 120_000 }, 130_000);
+    if (st.status >= 400) throw Object.assign(new Error(`stop ${st.status}`), { status: st.status });
+    const sr = await this.j("POST", `/v1/sandboxes/${id}/start`, { waitForRunning: true, waitTimeoutMs: 120_000 }, 130_000);
+    if (sr.status >= 400) throw Object.assign(new Error(`start ${sr.status}`), { status: sr.status });
+  }
+  async destroy(id: string): Promise<void> { await this.j("DELETE", `/v1/sandboxes/${id}`, undefined, 30_000); }
+  async list(): Promise<string[]> {
+    const l = await this.j("GET", "/v1/sandboxes?limit=1000", undefined, 20_000);
+    const items = Array.isArray(l.d) ? l.d : l.d?.sandboxes ?? l.d?.items ?? [];
+    return items.map((x: any) => x.id).filter(Boolean);
+  }
+  async hosts(): Promise<Array<{ id: string; state: string; cpu_total?: number; hb_age_s?: number }>> {
+    const h = await this.j("GET", "/v1/admin/hosts", undefined, 15_000);
+    const items = Array.isArray(h.d) ? h.d : h.d?.hosts ?? [];
+    return items.map((x: any) => ({ id: x.id, state: x.state, cpu_total: x.cpu_total }));
+  }
+}
