@@ -1,21 +1,35 @@
 package main
 
-// A backup must never freeze a live VM for a full byte copy.
+// A backup must never freeze a live VM. Not for a full copy, not for a reflink,
+// not at all.
 //
 // KORTIX INCIDENT 2026-08-10. The backup path paused the VM, copied the live
-// rootfs with `cp --reflink=auto`, then resumed. `auto` is permission for GNU cp
-// to fall back SILENTLY to a full copy — so the pause became O(size) while the
-// code comment still claimed "Reflink keeps the pause window O(1)".
+// rootfs, then resumed:
 //
 //   sbx_01KZPQZQADT50VDZ9N98WYAAVS  paused 345,753 ms
 //   → the App served Cloudflare 502s for the entire window
 //
 // Across 24h: 1,725 backups, 603.7 sandbox-minutes paused, 84 pauses over 60s,
 // worst 1,071,752 ms (17m52s). Backups start 3 minutes after create and repeat
-// hourly, so every long-lived sandbox could take this outage every hour.
+// hourly, so every long-lived sandbox took this outage every hour.
 //
-// Failing a backup is strictly better than freezing a customer's VM: a missed
-// backup is retried, an outage is not.
+// Two fixes narrowed it and neither reached zero, because both accepted the
+// premise that a pause was needed at all:
+//   #593  --reflink=auto → =always     killed the silent full copy
+//   #595  serialized the pause window  killed the 4-way contention
+//   post-#595 ams-1 still: 14,316ms · 22,624ms · 25,397ms
+//
+// THE PREMISE WAS WRONG. The pause existed to stop the guest writing mid-copy
+// and tearing the image. It never had to: cp --reflink=always issues FICLONE,
+// which XFS performs under the inode lock, so the clone is atomic — a
+// concurrent guest write lands wholly before or wholly after it. The freeze was
+// guarding against something the ioctl already prevents. Removing it takes
+// customer downtime per backup from 6-345s to ZERO.
+//
+// What the backup still guarantees is unchanged: the guest is flushed
+// (prep_snapshot) before the clone, so the image is crash-consistent — what a
+// power cut produces, which is what ext4's journal replays. The pause never
+// upgraded that, because the guest could hold dirty pages either way.
 
 import (
 	"os"
@@ -23,6 +37,10 @@ import (
 	"testing"
 )
 
+// backupSrc returns the backup path's CODE with comments stripped — the guards
+// below must read what executes, not the prose that explains it. (Matching
+// prose has burned this suite three times: a fix's own comment names the very
+// thing it removed, so an un-stripped guard passes on the explanation.)
 func backupSrc(t *testing.T) string {
 	t.Helper()
 	b, err := os.ReadFile("main.go")
@@ -30,12 +48,10 @@ func backupSrc(t *testing.T) string {
 		t.Fatal(err)
 	}
 	s := string(b)
-	i := strings.Index(s, "backup pause:")
+	i := strings.Index(s, `"op": "prep_snapshot"`)
 	if i < 0 {
-		t.Fatal("backup pause path not found")
+		t.Fatal("backup path not found — the prep_snapshot anchor is gone")
 	}
-	// Bound the window to the pause→resume block and drop comments, so the
-	// guard reads CODE — the fix's own comment names the flag it replaced.
 	seg := s[i:min2(i+3000, len(s))]
 	var out strings.Builder
 	for _, line := range strings.Split(seg, "\n") {
@@ -48,53 +64,89 @@ func backupSrc(t *testing.T) string {
 	return out.String()
 }
 
-func TestBackupUsesStrictReflink(t *testing.T) {
-	// THE DEFECT. --reflink=auto lets cp do a full copy with the VM paused.
+func TestBackupNeverPausesTheVM(t *testing.T) {
+	// THE FIX. A live customer VM must keep answering through its own backup.
+	src := backupSrc(t)
+	if strings.Contains(src, `"pause"`) {
+		t.Fatal("the backup pauses the VM again — this is the 2026-08-10 Kortix outage, " +
+			"where a live sandbox froze for 345s and the App served 502s throughout")
+	}
+	if strings.Contains(src, `"resume"`) {
+		t.Fatal("a resume is back in the backup path, so something must have paused first")
+	}
+}
+
+func TestBackupStillUsesStrictReflink(t *testing.T) {
+	// Load-bearing for the fix above, not just for speed. FICLONE's atomicity is
+	// the ENTIRE reason it is safe to copy while the guest writes. --reflink=auto
+	// lets GNU cp fall back silently to a byte copy, which has no such guarantee:
+	// it would read a moving target and produce a genuinely torn image. Strict
+	// reflink or fail — a missed backup is retried, a corrupt one is trusted.
 	src := backupSrc(t)
 	if strings.Contains(src, `"--reflink=auto"`) {
-		t.Fatal("backup copies with --reflink=auto again — a silent full copy freezes the live VM for minutes")
+		t.Fatal("backup copies with --reflink=auto — a silent full copy of a LIVE rootfs is torn, " +
+			"and nothing pauses the guest now")
 	}
 	if !strings.Contains(src, `"--reflink=always"`) {
-		t.Fatal("backup no longer demands a strict reflink")
+		t.Fatal("backup no longer demands a strict reflink — atomicity is what makes the no-pause copy safe")
 	}
 }
 
-func TestBackupResumesBeforeCheckingCopyError(t *testing.T) {
-	// The resume must not be gated on the copy succeeding, or a failed copy
-	// leaves the VM paused for ever — far worse than the bug being fixed.
+func TestGuestIsFlushedBeforeTheClone(t *testing.T) {
+	// prep_snapshot IS the consistency point now that no pause follows it. If it
+	// moves after the clone, or goes away, the backup silently degrades from
+	// crash-consistent to arbitrary — and nothing about the backup looks broken
+	// until someone restores one.
 	src := backupSrc(t)
-	resume := strings.Index(src, `"resume"`)
+	flush := strings.Index(src, "prep_snapshot")
+	clone := strings.Index(src, `"--reflink=always"`)
+	if flush < 0 || clone < 0 {
+		t.Fatal("could not locate the guest flush and the clone")
+	}
+	if flush > clone {
+		t.Fatal("the guest flush no longer precedes the clone — the backup is no longer crash-consistent")
+	}
+}
+
+func TestCloneIsStillSerialized(t *testing.T) {
+	// The gate outlives the pause it was built for. A reflink is O(extents), and
+	// four concurrent ones measurably contend on the same disk (the clone path
+	// scaled 1612 → 5218 ms as concurrency rose 1→4). It no longer bounds
+	// downtime; it bounds an I/O storm that lands on spawn latency instead.
+	src := backupSrc(t)
+	if !strings.Contains(src, "backupPauseGate <- struct{}{}") {
+		t.Fatal("the clone is no longer serialized — concurrent reflinks will contend on the disk")
+	}
+}
+
+func TestGateIsReleasedBeforeTheErrorCheck(t *testing.T) {
+	// A gate released only on the success path deadlocks every later backup on
+	// the host the first time a clone fails. This exact leak existed in the
+	// paused version (the failed-pause branch returned before the release) and
+	// was caught by mutation testing, not by review.
+	src := backupSrc(t)
+	release := strings.Index(src, "<-backupPauseGate")
 	check := strings.Index(src, "if cpErr != nil {")
-	if resume < 0 || check < 0 {
-		t.Fatal("could not locate resume and the copy-error check")
+	if release < 0 || check < 0 {
+		t.Fatal("could not locate the gate release and the copy-error check")
 	}
-	if resume > check {
-		t.Fatal("resume happens AFTER the error check — a failed copy would strand the VM paused")
+	if release > check {
+		t.Fatal("the gate is released AFTER the error check — a failed clone strands it and " +
+			"every subsequent backup on this host blocks for ever")
 	}
 }
 
-func TestBackupPauseIsReported(t *testing.T) {
-	// The 24h data existed all along; nobody was told. A pause is customer
-	// downtime and has to reach the alerting path, not just a log line.
+func TestASlowCloneIsStillReported(t *testing.T) {
+	// It stopped being downtime, it did not stop being a signal: a clone this
+	// slow means a degenerate extent map on a disk that also serves spawns.
 	src := backupSrc(t)
-	if !strings.Contains(src, "backup.pause.excessive") {
-		t.Fatal("an excessive pause is not reported — the outage stays invisible until a customer notices")
+	if !strings.Contains(src, "backup.reflink.slow") {
+		t.Fatal("a pathologically slow clone is no longer reported")
 	}
-}
-
-func TestPauseThresholdIsTightEnoughToCatchTheIncident(t *testing.T) {
-	// Calibrated against MEASUREMENT, not intuition: a strict reflink of a real
-	// 60 GiB prod rootfs takes ~6s (5,981ms ams-1, 6,106ms ams-2), because XFS
-	// reflink is O(extents). My first guess of 2s would have paged on every
-	// backup of a large sandbox — the alert-spam failure that mutes a channel.
-	// 15s is ~2.5x legitimate cost and still catches the 345,753ms incident 20x
-	// over, plus all 84 pauses over 60s in the 24h window.
-	b, err := os.ReadFile("main.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(b), "pausedMs > 15000") {
-		t.Fatal("pause threshold changed — it must stay above the ~6s measured reflink cost and far below the 345s incident")
+	b, _ := os.ReadFile("main.go")
+	if !strings.Contains(string(b), "cloneMs > 60000") {
+		t.Fatal("slow-clone threshold changed — it must stay above the 25-51s of measured " +
+			"legitimate contention, or it pages on healthy backups and the channel gets muted")
 	}
 }
 

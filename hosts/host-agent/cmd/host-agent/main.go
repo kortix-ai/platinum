@@ -2553,88 +2553,68 @@ func handle(ctx context.Context, c hostCommand) {
 		// filling disk — always clean it up on exit.
 		defer func() { os.Remove(stagingRootfs); os.Remove(metaPath); os.Remove(bkPath) }()
 
-		// Pre-pause: best-effort sync inside the guest to flush dirty pages.
-		// guestSendRaw is short-deadline so a flaky agent doesn't block backup.
+		// THE CONSISTENCY POINT. Best-effort sync inside the guest to flush dirty
+		// pages, so the clone taken below lands on a settled filesystem. This is
+		// what makes the backup crash-consistent; the pause that used to follow
+		// never added to it. guestSendRaw is short-deadline so a flaky agent
+		// doesn't block backup.
 		_ = guestSendRaw(p.SandboxID, map[string]any{"op": "prep_snapshot"}, 5*time.Second)
 
-		// SERIALIZE the pause window. Strict reflink (#593) removed the silent
-		// full copy, but prod still froze VMs for 26-51s because FOUR backups ran
-		// concurrently: measured 4 starts/minute against pauses of 51,040ms,
-		// 37,922ms, 35,096ms, 32,081ms, 28,467ms — while ONE reflink of the same
-		// 60 GiB rootfs, timed in isolation on the same host, costs ~6s.
+		// NO PAUSE. The VM keeps running through the whole backup.
 		//
-		// Identical to the concurrency scaling measured on the CLONE path the
-		// same day (1612 → 2971 → 4253 → 5218 ms as concurrency rose 1→4), which
-		// cloneGate now bounds. Backups were never gated, and they are the worse
-		// case: a clone delays a spawn, a backup FREEZES A LIVE CUSTOMER VM.
+		// The pause existed to stop the guest writing MID-COPY and producing a
+		// torn image. It never had to: cp --reflink=always issues the FICLONE
+		// ioctl, which XFS performs under the inode lock, so the clone is atomic
+		// — a concurrent guest write lands wholly before or wholly after it, and
+		// cannot tear it. The freeze was protecting against something the ioctl
+		// already prevents.
 		//
-		// Held around the pause window ONLY — not the tar+zstd+S3 upload that
-		// follows, which runs for minutes with the VM happily running. Gating the
-		// whole backup would collapse throughput to no benefit; gating the freeze
-		// is the entire point. Serial rather than capped at 2, because backups are
-		// hourly background maintenance whose queueing costs nobody anything,
-		// while every extra second of overlap is customer downtime.
+		// What it cost: reflink is O(extents), not O(1), so on a fragmented
+		// 60 GiB rootfs the "instant" operation ran 6s idle and 25-51s under
+		// load — and every millisecond was a live customer VM frozen and
+		// answering nothing. Kortix 2026-08-10: 345,753ms on one sandbox, App
+		// serving Cloudflare 502s throughout; 603.7 sandbox-minutes across 24h.
+		//
+		// The guest is still flushed first (prep_snapshot above), so the image is
+		// crash-consistent: exactly what a power cut produces, which is what
+		// ext4's journal replays on mount. That is the standard guarantee for VM
+		// backups, and it is what this backup already provided — the pause never
+		// upgraded it, because the guest could have dirty pages either way.
+		//
+		// backupPauseGate is KEPT: reflink is still O(extents) and four at once
+		// still contend for the same disk. It no longer bounds downtime, it
+		// bounds I/O storms.
 		backupPauseGate <- struct{}{}
 		t0 := time.Now()
-		if out, err := chRemoteCtx(v.apiSock, 30*time.Second, "pause"); err != nil {
-			// A failed pause never resumes below, so release here or the slot is
-			// lost for the agent's lifetime and every later backup blocks for ever.
-			<-backupPauseGate
-			errMsg = fmt.Sprintf("backup pause: %v: %s", err, out)
-			break
-		}
-		_ = os.Remove(stagingRootfs)
-		// STRICT reflink. `auto` is permission for GNU cp to silently fall back to
-		// a full byte copy, and this copy happens with the VM PAUSED — so the
-		// fallback turns an O(1) metadata operation into an O(size) outage while
-		// the comment above still claims the window is short.
-		//
-		// Kortix incident 2026-08-10: a backup held sbx_01KZPQZQADT50VDZ9N98WYAAVS
-		// paused for 345,753 ms and their App served Cloudflare 502s for the whole
-		// window. Across 24h: 1,725 backups, 603.7 sandbox-minutes of pause, 84
-		// pauses over 60s, worst 1,071,752 ms — 17m52s of a live VM frozen. Backups
-		// begin 3 minutes after create and repeat hourly, so any long-lived sandbox
-		// could take this outage every hour.
-		//
-		// Failing the backup is strictly better than freezing a customer's VM for
-		// minutes: a missed backup is recoverable and retried, an outage is not.
-		// The error names the cause because "backup failed" alone would send the
-		// next person hunting S3 or disk space rather than filesystem support.
 		cpOut, cpErr := exec.Command("cp", "--reflink=always", liveRootfs, stagingRootfs).CombinedOutput()
-		// Resume immediately — we want the pause window short even on cp failure.
-		_, _ = chRemoteCtx(v.apiSock, 30*time.Second, "resume")
-		// Release the moment the VM is running again: the next backup's pause can
-		// start now, and holding through the upload would serialize minutes of
-		// work that never touches the freeze window.
 		<-backupPauseGate
-		// Everything below runs with the VM RUNNING again. Nothing — not even
-		// formatting an error string — belongs between the copy and the resume.
 		if cpErr != nil {
-			errMsg = fmt.Sprintf("backup reflink copy: reflink unavailable for %s (%v: %s) — refusing to "+
-				"hold the VM paused for a full byte copy; the data root must be on a reflink-capable "+
-				"filesystem (XFS reflink=1)", liveRootfs, cpErr, strings.TrimSpace(string(cpOut)))
+			errMsg = fmt.Sprintf("backup reflink copy: reflink unavailable for %s (%v: %s) — refusing a "+
+				"full byte copy of a live rootfs, which would read a moving target; the data root must be "+
+				"on a reflink-capable filesystem (XFS reflink=1)", liveRootfs, cpErr, strings.TrimSpace(string(cpOut)))
 			break
 		}
-		pausedMs := time.Since(t0).Milliseconds()
-		// A pause is a live VM frozen — every millisecond is customer downtime.
+		cloneMs := time.Since(t0).Milliseconds()
+		// NOT downtime any more — the VM ran throughout this. Still watched,
+		// because a clone this slow means the rootfs extent map is degenerate,
+		// and the next thing that hurts is spawn latency on the same disk (the
+		// clone path measured 1612 → 5218 ms as concurrency rose 1→4).
 		//
 		// MEASURED, not assumed. A strict reflink of a real 60 GiB prod rootfs
-		// takes ~6s (5,981ms on ams-1, 6,106ms on ams-2): XFS reflink is
-		// O(extents), not O(1), so the original "keeps the pause window O(1)"
-		// comment was wrong about that too. A 2s threshold — my first guess —
-		// would have paged on EVERY backup of a large sandbox, which is how a
-		// channel gets muted, and this one now carries a customer-visible outage.
-		//
-		// 15s sits ~2.5x above the measured legitimate cost and still catches the
-		// incident that prompted this by more than twenty times over (345,753ms),
-		// along with every one of the 84 pauses over 60s in Kortix's 24h window.
-		if pausedMs > 15000 {
-			captureErr(fmt.Errorf("backup paused a live VM for %dms", pausedMs),
-				"backup.pause.excessive", map[string]string{
+		// takes ~6s idle (5,981ms ams-1, 6,106ms ams-2) and 25-51s under load:
+		// XFS reflink is O(extents), not O(1), so the original "keeps the pause
+		// window O(1)" comment was wrong about that too. 60s sits above the worst
+		// legitimate contention we have measured, so this fires on a genuinely
+		// degenerate disk rather than on every backup of a large sandbox — which
+		// is how a channel gets muted.
+		if cloneMs > 60000 {
+			captureErr(fmt.Errorf("backup reflink took %dms (VM was NOT paused)", cloneMs),
+				"backup.reflink.slow", map[string]string{
 					"sandboxId": p.SandboxID,
-					"pausedMs":  fmt.Sprintf("%d", pausedMs),
-					"detail": "a reflink copy should be O(1). A pause this long means the VM was frozen " +
-						"and unreachable for that entire window — the shape of the 2026-08-10 Kortix App 502s.",
+					"cloneMs":   fmt.Sprintf("%d", cloneMs),
+					"detail": "a reflink is O(extents); this one is far past even the worst measured " +
+						"contention. The VM stayed live, so this is not customer downtime — but the " +
+						"same disk serves spawns, and it will show up there next.",
 				})
 		}
 
@@ -2672,8 +2652,8 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = fmt.Sprintf("backup s3 upload: wrote %d bytes, local backup is %d", n, bfi.Size())
 			break
 		}
-		log.Printf("[host-agent] sandbox %s backup uploaded (pause=%dms total=%dms %d bytes → s3://%s/%s)",
-			p.SandboxID, pausedMs, time.Since(t0).Milliseconds(), n, s3Client.Bucket(), s3Key)
+		log.Printf("[host-agent] sandbox %s backup uploaded (clone=%dms live total=%dms %d bytes → s3://%s/%s)",
+			p.SandboxID, cloneMs, time.Since(t0).Milliseconds(), n, s3Client.Bucket(), s3Key)
 		// Drop local staging — S3 is the master.
 		_ = os.Remove(stagingRootfs)
 		_ = os.Remove(metaPath)
@@ -2684,7 +2664,8 @@ func handle(ctx context.Context, c hostCommand) {
 			"s3Key":     s3Key,
 			"s3ETag":    etag,
 			"sizeBytes": n,
-			"pausedMs":  pausedMs,
+			"cloneMs":   cloneMs,
+			"pausedMs":  0, // kept, and always 0: the VM is never paused for a backup now
 			"tookMs":    time.Since(t0).Milliseconds(),
 		}
 

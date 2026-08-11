@@ -1,17 +1,22 @@
 package main
 
-// The backup pause window must be serialized.
+// The backup clone must stay serialized.
 //
-// Strict reflink (#593) removed the silent full copy, but prod STILL froze live
-// VMs for 26-51s because four backups ran concurrently:
+// This gate was built to bound a FREEZE. Strict reflink (#593) removed the
+// silent full copy, but prod still froze live VMs for 26-51s because four
+// backups ran concurrently:
 //
 //   4 backup starts/minute → pauses 51,040 / 37,922 / 35,096 / 32,081 / 28,467 ms
 //   ONE reflink of the same 60 GiB rootfs, timed in isolation: ~6,000 ms
 //
-// Identical to the concurrency scaling measured on the CLONE path the same day
-// (1612 → 2971 → 4253 → 5218 ms as concurrency rose 1→4). Clones are gated;
-// backups were not — and backups are the worse case, because a clone delays a
-// spawn while a backup FREEZES A LIVE CUSTOMER VM.
+// The pause is now gone entirely (see backuppause_test.go: FICLONE is atomic,
+// so the guest can keep writing through its own backup). THE GATE STAYS ANYWAY,
+// for the half of the measurement that was never about pausing: a reflink is
+// O(extents), and four at once contend on the same spindle. The clone path
+// scaled 1612 → 2971 → 4253 → 5218 ms as concurrency rose 1→4 on the same day.
+//
+// So the cost it bounds moved rather than vanished — it is no longer customer
+// downtime, it is an I/O storm on a disk that also serves spawns.
 
 import (
 	"os"
@@ -23,9 +28,9 @@ import (
 )
 
 func TestBackupPauseIsSerial(t *testing.T) {
-	// Any overlap re-admits the contention this exists to remove.
+	// Any overlap re-admits the disk contention this exists to remove.
 	if c := cap(backupPauseGate); c != 1 {
-		t.Fatalf("backup pause gate capacity is %d — concurrent pauses re-admit the 28-51s freezes", c)
+		t.Fatalf("backup clone gate capacity is %d — concurrent reflinks re-admit the 28-51s copies", c)
 	}
 	var inFlight, peak int64
 	var wg sync.WaitGroup
@@ -48,7 +53,7 @@ func TestBackupPauseIsSerial(t *testing.T) {
 	}
 	wg.Wait()
 	if peak > 1 {
-		t.Fatalf("%d pauses overlapped — the freeze window must be exclusive", peak)
+		t.Fatalf("%d clones overlapped — the reflink window must be exclusive", peak)
 	}
 	if len(backupPauseGate) != 0 {
 		t.Fatalf("gate leaked %d slot(s) — every later backup would block for ever", len(backupPauseGate))
@@ -64,7 +69,7 @@ func backupGateSrc(t *testing.T) string {
 	s := string(b)
 	i := strings.Index(s, "backupPauseGate <- struct{}{}")
 	if i < 0 {
-		t.Fatal("backup pause gate is not acquired at all")
+		t.Fatal("backup clone gate is not acquired at all")
 	}
 	var out strings.Builder
 	for _, line := range strings.Split(s[i:minInt(i+2600, len(s))], "\n") {
@@ -77,25 +82,32 @@ func backupGateSrc(t *testing.T) string {
 	return out.String()
 }
 
-func TestGateIsReleasedOnEveryPauseExit(t *testing.T) {
-	// THREE exits from the window: pause fails, copy fails, success. Every one
-	// must release — a slot lost on any path blocks all later backups for the
-	// agent's lifetime, which is worse than the freezes being fixed.
+func TestGateIsReleasedOnEveryExit(t *testing.T) {
+	// The paused version had THREE exits (pause fails, copy fails, success) and
+	// leaked the slot on one of them — mutation testing caught it, review did
+	// not. Removing the pause collapsed that to ONE exit: the release now sits
+	// unconditionally after the copy, before the error is even examined, so
+	// there is no path out that skips it. A slot lost on any path blocks every
+	// later backup on the host for the agent's lifetime.
 	src := backupGateSrc(t)
-	if n := strings.Count(src, "<-backupPauseGate"); n < 2 {
-		t.Fatalf("only %d release site(s): the failed-pause path leaks the slot", n)
+	acquire := strings.Count(src, "backupPauseGate <- struct{}{}")
+	release := strings.Count(src, "<-backupPauseGate")
+	if acquire != release {
+		t.Fatalf("%d acquire(s) but %d release(s) — the gate leaks on some path", acquire, release)
 	}
-	// The success release must come immediately after resume, not later.
-	resume := strings.Index(src, `"resume"`)
-	rel := strings.Index(src[resume:], "<-backupPauseGate")
-	if resume < 0 || rel < 0 || rel > 300 {
-		t.Fatal("the slot is not released right after resume — it would be held through the S3 upload")
+	// Nothing may return or break between acquire and release.
+	held := src[strings.Index(src, "backupPauseGate <- struct{}{}"):strings.Index(src, "<-backupPauseGate")]
+	for _, esc := range []string{"break", "return", "continue"} {
+		if strings.Contains(held, esc) {
+			t.Fatalf("a %q escapes the held window — that path leaks the slot", esc)
+		}
 	}
 }
 
 func TestGateDoesNotCoverTheUpload(t *testing.T) {
-	// tar+zstd+S3 runs for MINUTES with the VM running. Holding the gate across
-	// it would serialize all backups on the host for no availability benefit.
+	// tar+zstd+S3 runs for MINUTES. Holding the gate across it would serialize
+	// every backup on the host end-to-end, for no benefit — the contention being
+	// bounded is the reflink's, and by then the reflink is long done.
 	src := backupGateSrc(t)
 	rel := strings.Index(src, "<-backupPauseGate")
 	tar := strings.Index(src, "tar")
