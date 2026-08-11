@@ -80,8 +80,7 @@ beforeEach(async () => {
        SET cpu_total = 240, ram_total_mb = 386303, disk_total_gb = 6000,
            cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0,
            gpu_total = 0, gpu_allocated = 0,
-           proxy_reachable = true, last_heartbeat = now(), state = 'ready',
-           deleted_at = NULL
+           proxy_reachable = true, last_heartbeat = now(), state = 'ready'
      WHERE id = ${H} RETURNING id`;
   if (n.length !== 1) throw new Error(`seed failed: host ${H} not present (${n.length} rows)`);
   await setMeta(HEALTHY);
@@ -90,7 +89,7 @@ beforeEach(async () => {
 dbTest('a healthy host is placeable — the baseline', async () => {
   // LOAD-BEARING. Every other case asserts 0, so all of them pass if the row
   // simply isn't there. This is the only test that proves the fixture is real.
-  const rows = await pg!`SELECT state, deleted_at FROM hosts WHERE id = ${H}`;
+  const rows = await pg!`SELECT state FROM hosts WHERE id = ${H}`;
   expect(rows.length).toBe(1);
   expect(await placeableCount()).toBe(1);
 });
