@@ -11,6 +11,10 @@ bun agent1/bench/run.ts --lane agent1 --layer l1 --samples 8 --hold 12 # L1 perf
 bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rate 2 --duration 120
 ```
 - Output is a **capacity profile** (tails + knee + RTO), never a score → `reports/agent1/bench/*.json`.
+- L1 reports retain failures without retry at two levels: stage `errorKinds` (failed
+  operations) and `requestFailures` (raw HTTP/transport failures). Treat `http_525`,
+  `network`, and `timeout` as edge-path findings; semantic 503 capacity refusal remains
+  a measured saturation result, never a reason to hide or rerun a sample.
 - Chaos cases: `host-agent-kill`, `vsock-partition`, `cp-restart`, `disk-pressure`,
   `node-reboot`, `host-agent-restart`. Chaos is **agent1-only by construction** (injects
   real host faults). Add new cases in `bench/chaos.ts` `FAULTS`.
@@ -60,3 +64,6 @@ bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rat
   transitional state immediately and can make the next lifecycle operation race into 409.
 - `bun build <multiple files>` needs `--outdir`; compile-check files one at a time.
 - Long SSH-launched jobs die on channel close despite `nohup` → use `systemd-run --unit=… --collect`.
+- Consecutive no-cooldown saturation ramps can expose recovery decay that an isolated
+  run misses. Preserve the sequence and report the knee/tails of every run; do not
+  average them or insert an undocumented cooldown.

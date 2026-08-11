@@ -22,25 +22,25 @@ Bars to beat (measured): Northflank 100k-in-24s / P99 alloc 566ms; Cloudflare's
 p95 24s tail is the opening. Green-field wedge: exec-RTT, fork-under-load, **RTO/RPO**.
 
 Loop's job: drive every §4 flow, push each frontier out, guard every fix, and
-close the platform↔public gap (the 525). Bench findings become objectives:
+publish every loss with an exact failure class. Bench findings become objectives:
 - **stop_start false failure retired:** the driver sent SDK-style wait fields in the
   JSON body although the public REST contract takes query parameters. Corrected L1 is
   4/4 green at p50 1.057s / p99 1.352s (commit `70426ef9`).
 - **reflink-full-copy caps the knee** (data dir not XFS reflink) — efficiency frontier.
 
-## TOP FINDING — intermittent Cloudflare→origin 525 under load
+## TOP FINDING — incomplete recovery after consecutive saturation ramps
 
-The public API (agent1-api.platinum.dev) intermittently returns **525 (SSL
-handshake failed)** from Cloudflare to the Caddy origin when creates are issued
-in quick succession — even after switching Caddy from `tls internal` to a
-Cloudflare Origin Certificate (which fixed the steady-state handshake). Single
-manual/SDK creates succeed; the bench (rapid + concurrent creates) trips it.
-This is the #1 reliability defect on the lane and blocks a clean PlatinumBench
-baseline. Root-cause the Caddy⇄CF TLS churn (keepalive/handshake under
-concurrency; try `servers { protocols h1 h2 }`, tune keepalive, or front with a
-static origin listener), and prove `bench --repeat 3` runs with zero
-`edgeRetries`. Until then the bench retries transient 5xx (visible as
-`edgeRetries` in the scorecard) so one flaky handshake can't zero a run.
+Three identical public-edge L1 runs, deliberately back-to-back, degraded from a
+12/s knee to 12/s and then 8/s. At 8/s, p99 rose 2.392s → 2.867s → 7.111s;
+cold-spawn p50 rose 569ms → 569ms → 1.049s; runs 2–3 each needed one final
+reap. Every saturation failure was a fast HTTP 503 capacity refusal (750 total),
+with zero 525, TLS, socket, or timeout failures, and post-run liveness passed.
+This violates the H1 requirement for full recovery after saturation even though
+the lane remains usable. Add an explicit recovery-to-baseline RTO probe after the
+past-knee stage, then trace capacity-ticket release, async teardown/rootfs copies,
+and host queue depth until the knee and tails recover deterministically.
+Evidence: `reports/agent1/bench/2026-08-11T23-26-19-283Z-l1.json`,
+`2026-08-11T23-28-30-565Z-l1.json`, `2026-08-11T23-30-47-236Z-l1.json`.
 
 ## Bring-up findings (2026-08-11, real bugs found standing up the agent1 cell e2e)
 
@@ -128,6 +128,14 @@ for `main`:
 
 ## Done
 
+- **2026-08-12 — Cloudflare 525 finding retired with classified evidence.** The
+  benchmark rewrite had removed the old `edgeRetries` field, making the objective
+  impossible to prove or refute. Commit `7c963405` now retains every failed raw
+  request without retry and publishes bounded HTTP status/semantic-code, timeout,
+  network, or unknown censuses. Three identical live L1 runs produced 750 HTTP 503
+  capacity refusals and zero edge/TLS failures; Caddy stayed up on the Origin
+  Certificate and post-run create→exec→delete passed. The 525 is no longer an
+  active finding; any recurrence will be explicit as `http_525`.
 - **2026-08-12 — waited stop/start probe corrected and locked.** Root cause was
   benchmark-side: `provider.ts` sent `waitForStopped`/`waitTimeoutMs` in a JSON body,
   so `/stop` returned `stopping` immediately and `/start` raced it into 409. The driver

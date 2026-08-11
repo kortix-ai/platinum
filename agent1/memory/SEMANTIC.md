@@ -83,6 +83,10 @@ start. Every competitor headline is a warm/snapshot best-case; measured reality 
 exec_rtt p50 67ms, fork p50 125ms, waited stop/start p50 1.057s/p99 1.352s,
 scale knee 16 creates/sec, host-agent-kill RTO 3.7s / 0 lost / invariant held. Scale
 story = horizontal (add hosts) + efficiency (reflink fix).
+**Repeated-saturation baseline (2026-08-12):** three consecutive identical public-edge
+L1 runs produced knees 12/s, 12/s, then 8/s and 8/s p99 2.392s, 2.867s, then 7.111s.
+All 750 failed requests were graceful HTTP 503 capacity refusals; zero 525/network/
+timeout failures; liveness recovered. Saturation-recovery RTO is now the active gap.
 
 ## 7. Credibility — the proof (or it's benchmarketing)
 

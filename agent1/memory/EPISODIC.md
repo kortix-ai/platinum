@@ -85,7 +85,7 @@ mechanics). → `SEMANTIC.md §1–§8`.
 **Built this memory structure** (`agent1/memory/`: MEMORY/INTENT/SEMANTIC/EPISODIC/PROCEDURAL).
 
 Open threads carried forward → `../../.kortix/memory/agent1/objectives.md`:
-the 525 edge flakiness, stop_start bug, reflink data dir, CP watchdog, DB PITR, and the
+the saturation-recovery RTO, reflink data dir, CP watchdog, DB PITR, and the
 next builds (Better Stack ingestion, adversary swarm, remaining §4 chaos cases,
 competitor drivers + SWE-bench anchor).
 
@@ -123,3 +123,23 @@ agent1/bench/run.ts --lane agent1 --layer l1`; before
 `reports/agent1/bench/2026-08-11T23-08-22-815Z-l1.json`; after
 `reports/agent1/bench/2026-08-11T23-12-21-893Z-l1.json`; `bun test
 agent1/bench/provider.test.ts` = 2 pass / 0 fail; commit `70426ef9`.
+
+### 2026-08-12 · Made public-edge failures provable; retired 525 and exposed recovery decay
+what: the live baseline reached a 12/s knee but the rewritten benchmark only counted
+anonymous errors; it could not prove whether the ranked 525 finding still existed.
+Added a no-retry, low-cardinality failure census to every open-loop stage and every raw
+provider request: exact HTTP status plus bounded semantic code, timeout, network, or
+unknown. Added seven regression assertions and documented the anti-retry rigor rule.
+Ran three identical full L1 profiles back-to-back through `agent1-api.platinum.dev`.
+why: an anonymous error count cannot distinguish an edge TLS defect from honest
+capacity refusal, so it cannot support a reliability claim or point the fixer at the
+right layer.
+outcome: kept. The 525 did not reproduce: all 750 failed requests were HTTP 503
+capacity refusals; no 525/network/timeout occurred. Runs 1–3 had knees 12/12/8 creates/s,
+8/s p99 2.392/2.867/7.111s, and leaked/reaped counts 0/1/1. This retired the stale 525
+objective and promoted incomplete post-saturation recovery as the top finding. A final
+create→exec→delete liveness check passed, so agent1 remained usable.
+evidence: pre-hardening `reports/agent1/bench/2026-08-11T23-21-06-042Z-l1.json`;
+classified runs `2026-08-11T23-26-19-283Z-l1.json`,
+`2026-08-11T23-28-30-565Z-l1.json`, `2026-08-11T23-30-47-236Z-l1.json`;
+`bun test agent1/bench` = 7 pass / 0 fail; commit `7c963405`.
