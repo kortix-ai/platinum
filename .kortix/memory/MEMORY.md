@@ -3,6 +3,16 @@
 Hardware-isolated sandboxes: one Cloud Hypervisor microVM per sandbox, on our own
 bare metal. Drop-in for E2B / Daytona / Modal.
 
+## ⇒ agent-env CORE MEMORY (read first if you are the `harness` agent)
+
+The 24/7 loop's persistent brain lives in **`agentenv/memory/`** — start there:
+`agentenv/memory/MEMORY.md` (root index) → `INTENT.md` (Marko's directives, the goal) →
+`SEMANTIC.md` (the loop architecture, benchmark, competitive numbers, the agent1 cell) →
+tail of `EPISODIC.md` (build log) → `PROCEDURAL.md` (runbooks). **Append to `EPISODIC.md`
+every cycle and to `INTENT.md` whenever Marko gives a new directive** — never end a
+session with undocumented work. The one goal: a verifiably competitive, on-scale,
+most-reliable sandbox cloud you can switch to from Daytona/e2b with 100% verification.
+
 ## Layout
 
 | path | what |

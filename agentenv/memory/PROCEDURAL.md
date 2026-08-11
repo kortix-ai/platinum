@@ -1,0 +1,59 @@
+# PROCEDURAL — how-to (runbooks + gotchas)
+
+How to do the recurring things. Update when a procedure changes or a gotcha is learned.
+
+## Run the benchmark (against agent1)
+
+```sh
+export PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN)   # lane admin token
+bun agentenv/bench/run.ts --lane agent1 --layer liveness                 # 30s create→exec→delete gate
+bun agentenv/bench/run.ts --lane agent1 --layer l1 --samples 8 --hold 12 # L1 perf + scale ramp → knee
+bun agentenv/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rate 2 --duration 120
+```
+- Output is a **capacity profile** (tails + knee + RTO), never a score → `reports/agent-env/bench/*.json`.
+- Chaos cases: `host-agent-kill`, `vsock-partition`, `cp-restart`, `disk-pressure`,
+  `node-reboot`, `host-agent-restart`. Chaos is **agent1-only by construction** (injects
+  real host faults). Add new cases in `bench/chaos.ts` `FAULTS`.
+- Rigor is enforced in code: driver is open-loop + coordinated-omission corrected; hdr
+  reports tails. Never add a mean-based metric.
+
+## Operate the lane
+
+- Deploy: push `agent1` branch (CI blue-green) or `infra/deploy-bundle.sh agent1-cp`.
+- Env: `bash infra/env.sh get|set|render agent1 …` (dotenvx; commit ciphertext).
+- SSH: `ssh agent1-cp` (root), `ssh agent1-host` (ubuntu+sudo). Key `~/.ssh/platinum_agent1_ed25519`.
+- Health: `curl -fsS https://agent1-api.platinum.dev/health`. Logs: `journalctl -u platinum-control-plane@*` on the CP.
+- Full runbook + split-box gotchas: `docs/agent-env.md` (esp. §4b).
+
+## The loop protocol (what a cycle does)
+
+1. Read memory: `INTENT.md` → `SEMANTIC.md` → tail of `EPISODIC.md` → this file.
+2. Read the ranked backlog: `.kortix/memory/agent-env/objectives.md`.
+3. Pick ONE objective (highest-leverage toward the top-mark of the current metric).
+4. Run the champion/challenger experiment (`METHOD.md`): change → deploy agent1 →
+   benchmark → keep or revert. Adversary-verify before it counts.
+5. Land via CR (never merge your own). Append an `EPISODIC.md` entry with evidence.
+6. Refine the harness the moment a failure signature costs you twice (`kortix-harness-refinement`).
+
+## Memory hygiene (do this every session)
+
+- **New human directive** → append to `INTENT.md` (digest + verbatim key line).
+- **State changed** (build/run/finding/fix/revert/incident) → append to `EPISODIC.md`.
+- **Durable fact / decision** → update `SEMANTIC.md`.
+- **New procedure / gotcha** → update this file.
+- Never end a session with undocumented work.
+
+## Gotchas learned (don't relearn these)
+
+- `api-agent1.platinum.dev` is **poisoned** in the Cloudflare zone (resolves empty on the
+  authoritative NS). The API host is `agent1-api.platinum.dev`. Don't switch back.
+- Cross-subdomain cookies need `PT_COOKIE_DOMAIN=.platinum.dev` (parent), not a sibling host.
+- The sandbox host talks to the CP **directly** (`/etc/hosts` pin), never through
+  Cloudflare — CF resets long-poll/heartbeat.
+- `PT_VSOCK_PROXY_CA` is a **file path**, not the PEM content.
+- Provision hosts in **secure mode** (no `PT_ADMIN_TOKEN`) — shared admin token is refused for host auth.
+- Caddy origin must use a **Cloudflare Origin Certificate**, not `tls internal` (525 under load).
+- `/var/platinum/data` on ext4 = reflink-refused full-copy on every clone → caps the knee.
+  Put it on XFS reflink.
+- `bun build <multiple files>` needs `--outdir`; compile-check files one at a time.
+- Long SSH-launched jobs die on channel close despite `nohup` → use `systemd-run --unit=… --collect`.

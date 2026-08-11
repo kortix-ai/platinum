@@ -1,0 +1,112 @@
+# SEMANTIC — durable knowledge (what is true)
+
+Facts, architecture, and decisions that persist. Update when a fact changes.
+
+## 1. The objective function (the goal as a number)
+
+The loop maximizes an **objective vector**, reliability-dominant:
+
+```
+maximize   Σ frontier_metrics  (capacity: knee, p99 tails, RTO/RPO, density, $/task)
+subject to ZERO regression on any locked metric
+           ZERO unresolved prod errors older than T
+           every invariant (zero-lost / corrupted / phantom) HELD under chaos
+weighted   reliability >> speed   (a speed win that breaks an invariant = NEGATIVE reward)
+```
+
+The forever-question every cycle asks: *does this change move a frontier toward its
+competitor-beating top-mark, verifiably, without regressing anything or breaking an
+invariant?* That is the reward. Nothing else counts.
+
+## 2. The 24/7 loop is a COLONY, not one agent
+
+Substrate = RLM + Continual Harness (prime-agent pattern: persistent REPL, context as
+variables, subagents as function calls, durable refinable harness state, daemon
+persistence, autonomous mode with budgets, persistent goal, heartbeats). We run this on
+Kortix. Roles (subagents-as-function-calls):
+
+- **Goal-keeper (orchestrator)** — holds the objective vector, ranks work, spawns others, never exits.
+- **Adversary swarm** — N agents (smartest models) whose ONLY job is to break it: ramp
+  past the knee, chaos-inject the §4 catalog, attempt escape/cross-org, pathological
+  inputs. They manufacture the hard cases = the reward signal's source.
+- **Error-ingestion responder** — one long-lived session fed by Better Stack webhooks;
+  every prod error → reproduce on agent1 → root-cause → fix → gate → CR.
+- **Fixer/implementer** — one finding → champion/challenger experiment (change → deploy
+  agent1 → benchmark → keep or revert) → CR.
+- **Benchmark-maintainer** — expands the eval so it never saturates (new cases, harder
+  loads, tighter targets). The benchmark is a mutable component the loop improves.
+- **Verifier (anti-gaming)** — independently confirms every fix + metric claim
+  (adversarially tries to refute) before it counts. The scored entity never certifies itself.
+
+## 3. Saturate-then-advance (metric ladder)
+
+Each quantifiable metric has a competitor-beating **top-mark**. The loop drives one
+metric family to its top-mark, verifiably (≥3 runs, tails, no regression,
+adversary-confirmed), **locks it with a regression gate**, then advances. Locked metrics
+are continuously re-attacked; a regression re-opens the metric. This gives "hit the top
+mark before moving on" while nothing won can silently rot.
+
+## 4. Three renewable fuel sources (the loop never idles)
+
+1. **Adversary findings** (swarm breaks it).
+2. **Benchmark-frontier gaps** (metrics not yet at top-mark; §4 flows without a guard).
+3. **Live prod error stream** (Better Stack webhooks). *Every prod error is also a
+   benchmark case → becomes a permanent regression guard.*
+When all three are quiet, the benchmark-maintainer RAISES difficulty. It never idles.
+
+## 5. The benchmark (the measure) — `../bench/BENCHMARK.md`
+
+Not a 0–100 score. A **capacity profile**: knees, tails (p50→p99.99→max), recovery
+times, RTO/RPO, cost-per-task. Three layers:
+- **L1 Performance** — latency profiles + scale ramp to the knee (ComputeSDK/Alchemy method).
+- **L2 Adversarial (tenant-side)** — saturate past the knee; escape/cross-org/noisy-neighbour under load.
+- **L3 Chaos (host-side)** — WE drain/migrate/retire/kill nodes, fill disks, lose regions,
+  under load, with the zero-lost invariant. Publishes RTO/RPO (nobody else does).
+Rigor rules (non-negotiable): open-loop load, coordinated-omission correction, tails not
+means, find-the-knee, everything-under-load-edge-included, reproducible substrate,
+publish-your-losses. `BENCHMARK.md §4` = the exhaustive ~70-flow catalog.
+
+## 6. Competitive landscape — the numbers to beat
+
+**Marketing bar:** Daytona sub-90ms cold · Blaxel 25ms resume · CodeSandbox <1s clone /
+500ms resume (userfaultfd CoW) · Runloop 100ms exec RTT · Firecracker <5MiB/VM + 150
+microVMs/s/host.
+**Measured bar (independent):** Northflank **100k concurrent in 24s, 0 failures, P99
+alloc 566ms** (ComputeSDK Scale Invitational — the one to beat) · Modal **1M in <60s,
+50k/customer** · Cloudflare Containers **p50 1.7s / p95 23.9s** (Alchemy — the blown tail
+is the opening).
+**The honesty wedge (market publishes NOTHING):** end-to-end exec RTT, fork-under-load,
+per-sandbox isolation overhead, **failover RTO/RPO**, honest end-to-end-under-churn cold
+start. Every competitor headline is a warm/snapshot best-case; measured reality is 5–10×
+(e2b ~717ms, Daytona ~742ms measured). We win by publishing the honest number.
+**Our first honest baseline (agent1, 1 EM-B130E):** cold_spawn p50 602ms/p99 762ms,
+exec_rtt p50 67ms, fork p50 125ms, scale knee 16 creates/sec, host-agent-kill RTO 3.7s /
+0 lost / invariant held. Scale story = horizontal (add hosts) + efficiency (reflink fix).
+
+## 7. Credibility — the proof (or it's benchmarketing)
+
+Open, one-command, multi-provider harness (competitors PR their own driver) · head-to-head
+on cost-matched hardware · full tails, CO-corrected · capacity curves + breaking points ·
+cost-normalized ($/1000 sandbox-min AND $/SWE-bench-task, two competitor denominators) ·
+raw data published · public dashboard re-run in CI · methodology + Limitations + where we
+lose · third-party reproduction (a self-run sweep is inherently suspect — the Benchmark
+Paradox). Anchor "scale" to SWE-bench Verified (tasks/hour + $/task + success%).
+
+## 8. Never-stop mechanics + safety envelope
+
+Kortix triggers = heartbeat re-firing the goal loop; a webhook trigger wakes the error
+responder on every prod error. Supervisor keeps ≥1 goal-keeper alive; the reflector fixes
+the harness's own crashes. Rails: per-turn/token/day budgets, `triggers_paused` kill
+switch, **agent1-only for anything destructive**, **prod read-mostly + human-gated** (the
+responder proposes, never self-merges). Reliability-weighted reward means it can't "win"
+by cutting a corner.
+
+## 9. The agent1 cell (live infrastructure)
+
+Separate Scaleway org `7813896c…` / project `platinum-agent1` `6a1011c6…`. CP
+`agent1-cp` STANDARD3-X4C-16G @ 51.159.141.137 (Bun CP + on-box Postgres `platinum_agent1`
++ Caddy w/ Cloudflare Origin cert). Sandbox host `agent1-host` EM-B130E-NVMe-64G @
+51.159.202.234 (KVM + CH fork). FE `agent1.platinum.dev` (Vercel), API
+`agent1-api.platinum.dev` (NOT api-agent1 — that label is poisoned in the CF zone).
+Sandboxes `*.sbx-agent1.platinum.dev`. Own S3 bucket, DNS, dotenvx keypair. Branch
+`agent1`, PR #605. Admin login: marko@kortix.ai. Full detail: `../../docs/agent-env.md`.

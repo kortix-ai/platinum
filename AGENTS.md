@@ -43,6 +43,12 @@ OUTSIDE the promotion chain — nothing promotes into or out of it automatically
 The harness holds agent1 credentials only; fixes proven on the lane reach `main`
 through ordinary reviewed PRs, then flow dev → staging → prod as usual.
 
+The agent-env's persistent brain — its goal, architecture, build log, and every
+human directive — lives in **`agentenv/memory/`** (episodic/semantic/procedural +
+intent). The benchmark that measures the one goal is **`agentenv/bench/BENCHMARK.md`**
+(§4 = the exhaustive flow catalog). Agents on the agent1 lane read and append to
+that memory every cycle.
+
 ## Secrets and local development
 
 - The named profiles above contain committed ciphertext. Plaintext never belongs
