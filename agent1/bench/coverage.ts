@@ -47,7 +47,7 @@ export const FLOWS: Flow[] = [
   { area: "templates", flow: "seed-baker warm snapshots per host", status: "partial", notes: "no direct warm-hit-rate probe" },
   // ── scale & scheduling (make it fail) ──
   { area: "scale", flow: "burst spawn (10x concurrent)", status: "bench", probe: "bench:burst_success/burst_p95_ms" },
-  { area: "scale", flow: "saturation to first refusal + graceful 503", status: "verify", probe: "verify/perf-saturate.sh", notes: "refusal-correctness assertions thin" },
+  { area: "scale", flow: "saturation to first refusal + graceful 503 + sustained recovery", status: "bench", probe: "bench:L1 scale ramp + recovery RTO", notes: "BENCH_VERSION 2; 2026-08-12 agent1 did not recover within 120s at the pre-knee 8/s rate" },
   { area: "scale", flow: "CPU overcommit ceiling + real-CPU failsafe", status: "verify", probe: "verify/perf-overcommit.sh" },
   { area: "scale", flow: "noisy-neighbor fairness", status: "verify", probe: "verify/perf-fairness.sh, stress-and-isolation.sh" },
   { area: "scale", flow: "disk-fill during spawn (guardrail)", status: "missing", notes: "documented gap — no enforcement, no probe" },

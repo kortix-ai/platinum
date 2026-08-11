@@ -43,6 +43,7 @@ if (layer === "liveness") {
     samples: Number(arg("samples") ?? 8),
     holdSec: Number(arg("hold") ?? 12),
     sloP99Ms: Number(arg("slo") ?? 5000),
+    recoveryTimeoutSec: Number(arg("recovery-timeout") ?? 120),
   });
   write("l1", rep);
   console.log(`\nL1 capacity profile — ${lane}`);
@@ -50,6 +51,7 @@ if (layer === "liveness") {
   console.log(`  exec_rtt   p50/p99/max: ${rep.profiles.exec_rtt_ms.p50}/${rep.profiles.exec_rtt_ms.p99}/${rep.profiles.exec_rtt_ms.max} ms`);
   console.log(`  fork       p50/p99/max: ${rep.profiles.fork_ms.p50}/${rep.profiles.fork_ms.p99}/${rep.profiles.fork_ms.max} ms`);
   console.log(`  SCALE KNEE: ${rep.scale.kneeRate ? rep.scale.kneeRate + " creates/sec" : "not reached in ramp"}`);
+  console.log(`  RECOVERY: ${rep.recovery.recovered ? `${rep.recovery.rtoSec}s to sustained baseline` : `NOT PROVEN${"reason" in rep.recovery ? ` (${rep.recovery.reason})` : ` within ${rep.recovery.timeoutSec}s`}`}`);
   console.log(`  request failures: ${Object.entries(rep.requestFailures).map(([kind, count]) => `${kind}:${count}`).join(", ") || "none"}`);
   console.log(`  leaked sandboxes: ${rep.leaked === 0 ? "0 (clean)" : rep.leaked + " reaped"}`);
 } else if (layer === "chaos") {

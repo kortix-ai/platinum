@@ -26,6 +26,40 @@ export interface StageResult {
   hist: Hist;
 }
 
+export interface RecoveryAssessment {
+  recovered: boolean;
+  failures: Array<"p99" | "goodput" | "error_rate">;
+  limits: {
+    maxP99Ms: number;
+    minGoodput: number;
+    maxErrorRate: number;
+  };
+}
+
+export interface RecoveryAttempt {
+  elapsedSec: number;
+  rate: number;
+  goodput: number;
+  p50: number;
+  p99: number;
+  p999: number;
+  max: number;
+  errors: number;
+  errorKinds: Record<string, number>;
+  maxInflight: number;
+  recovered: boolean;
+  failures: RecoveryAssessment["failures"];
+}
+
+export interface RecoveryResult {
+  recovered: boolean;
+  rtoSec: number | null;
+  timeoutSec: number;
+  toleranceRatio: number;
+  baseline: RecoveryAttempt;
+  attempts: RecoveryAttempt[];
+}
+
 /** Stable, low-cardinality failure taxonomy for raw benchmark evidence.
  * Never retry here: edge and overload failures are part of the measured result. */
 export function errorKind(error: unknown): string {
@@ -40,6 +74,88 @@ export function errorKind(error: unknown): string {
   if (/timeout|timed out|aborterror/.test(detail)) return "timeout";
   if (/econnreset|econnrefused|socket|network|tls|handshake|closed unexpectedly/.test(detail)) return "network";
   return "unknown";
+}
+
+/** Full H1 recovery means the system sustains the same pre-knee offered load
+ * with tail latency, goodput, and error rate all back within a fixed tolerance.
+ * Liveness alone is intentionally insufficient: a degraded knee can still serve
+ * one request at a time. */
+export function assessRecovery(baseline: StageResult, candidate: StageResult, toleranceRatio: number): RecoveryAssessment {
+  const baselineErrorRate = baseline.launched ? baseline.errors / baseline.launched : 0;
+  const candidateErrorRate = candidate.launched ? candidate.errors / candidate.launched : 1;
+  const limits = {
+    maxP99Ms: baseline.lat.p99 * (1 + toleranceRatio),
+    minGoodput: baseline.goodput * (1 - toleranceRatio),
+    maxErrorRate: baselineErrorRate,
+  };
+  const failures: RecoveryAssessment["failures"] = [];
+  if (candidate.lat.p99 > limits.maxP99Ms || candidate.completed === 0) failures.push("p99");
+  if (candidate.goodput < limits.minGoodput) failures.push("goodput");
+  if (candidateErrorRate > limits.maxErrorRate) failures.push("error_rate");
+  return { recovered: failures.length === 0, failures, limits };
+}
+
+function recoveryAttempt(stageResult: StageResult, elapsedSec: number, assessment: RecoveryAssessment): RecoveryAttempt {
+  return {
+    elapsedSec,
+    rate: stageResult.rate,
+    goodput: stageResult.goodput,
+    p50: stageResult.lat.p50,
+    p99: stageResult.lat.p99,
+    p999: stageResult.lat.p999,
+    max: stageResult.lat.max,
+    errors: stageResult.errors,
+    errorKinds: stageResult.errorKinds,
+    maxInflight: stageResult.maxInflight,
+    recovered: assessment.recovered,
+    failures: assessment.failures,
+  };
+}
+
+/** Repeatedly sustain the last healthy pre-knee rate after saturation. RTO is
+ * the end of the first complete window whose p99, goodput, and error rate have
+ * all returned to baseline. Back-to-back windows are deliberate: recovery must
+ * hold under customer load, not only after an undocumented idle cooldown. */
+export async function probeRecovery(opts: {
+  baseline: StageResult;
+  windowSec: number;
+  timeoutSec: number;
+  toleranceRatio: number;
+  op: () => Promise<void>;
+  onAttempt?: (attempt: RecoveryAttempt) => void;
+}): Promise<RecoveryResult> {
+  const started = performance.now();
+  const baselineAssessment = assessRecovery(opts.baseline, opts.baseline, opts.toleranceRatio);
+  const baseline = recoveryAttempt(opts.baseline, 0, baselineAssessment);
+  const attempts: RecoveryAttempt[] = [];
+
+  while ((performance.now() - started) / 1000 < opts.timeoutSec) {
+    const candidate = await stage(opts.baseline.rate, opts.windowSec, opts.op);
+    const elapsedSec = Math.round(((performance.now() - started) / 1000) * 10) / 10;
+    const assessment = assessRecovery(opts.baseline, candidate, opts.toleranceRatio);
+    const attempt = recoveryAttempt(candidate, elapsedSec, assessment);
+    attempts.push(attempt);
+    opts.onAttempt?.(attempt);
+    if (assessment.recovered) {
+      return {
+        recovered: true,
+        rtoSec: elapsedSec,
+        timeoutSec: opts.timeoutSec,
+        toleranceRatio: opts.toleranceRatio,
+        baseline,
+        attempts,
+      };
+    }
+  }
+
+  return {
+    recovered: false,
+    rtoSec: null,
+    timeoutSec: opts.timeoutSec,
+    toleranceRatio: opts.toleranceRatio,
+    baseline,
+    attempts,
+  };
 }
 
 /** Run one open-loop stage at a fixed offered rate for durationSec. `op` throws on failure. */

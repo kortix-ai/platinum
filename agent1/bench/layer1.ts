@@ -8,15 +8,19 @@
 import { Hist, line } from "./hdr.ts";
 import type { Provider } from "./provider.ts";
 import { Fleet, ops } from "./workload.ts";
-import { ramp } from "./driver.ts";
+import { probeRecovery, ramp, type RecoveryResult } from "./driver.ts";
+
+const BENCH_VERSION = 2;
 
 export interface Layer1Report {
+  benchVersion: number;
   layer: "L1-performance";
   provider: string;
   lane: string;
   startedAt: string;
   profiles: Record<string, ReturnType<Hist["summary"]>>;
   scale: { rates: number[]; kneeRate: number | null; stages: Array<{ rate: number; goodput: number; p50: number; p99: number; p999: number; max: number; errors: number; errorKinds: Record<string, number>; maxInflight: number }> };
+  recovery: RecoveryResult | { recovered: false; rtoSec: null; reason: "knee_not_reached" | "no_healthy_stage_before_knee" };
   requestFailures: Record<string, number>;
   leaked: number;
 }
@@ -30,7 +34,7 @@ async function measure(n: number, fn: () => Promise<number>): Promise<Hist> {
 }
 const now = () => performance.now();
 
-export async function runLayer1(p: Provider, lane: string, opts: { samples?: number; rampRates?: number[]; holdSec?: number; sloP99Ms?: number }): Promise<Layer1Report> {
+export async function runLayer1(p: Provider, lane: string, opts: { samples?: number; rampRates?: number[]; holdSec?: number; sloP99Ms?: number; recoveryTimeoutSec?: number; recoveryToleranceRatio?: number }): Promise<Layer1Report> {
   const fleet = new Fleet(p);
   const N = opts.samples ?? 8;
   const profiles: Record<string, ReturnType<Hist["summary"]>> = {};
@@ -82,14 +86,41 @@ export async function runLayer1(p: Provider, lane: string, opts: { samples?: num
     },
   });
 
+  const kneeIndex = kneeRate === null ? -1 : stages.findIndex((s) => s.rate === kneeRate);
+  let recovery: Layer1Report["recovery"];
+  if (kneeIndex < 0) {
+    recovery = { recovered: false, rtoSec: null, reason: "knee_not_reached" };
+    log("\nsaturation recovery: not measured (knee not reached)");
+  } else if (kneeIndex === 0) {
+    recovery = { recovered: false, rtoSec: null, reason: "no_healthy_stage_before_knee" };
+    log("\nsaturation recovery: not measurable (no healthy stage before knee)");
+  } else {
+    const baseline = stages[kneeIndex - 1]!;
+    const toleranceRatio = opts.recoveryToleranceRatio ?? 0.25;
+    log(`\nsaturation recovery (sustain ${baseline.rate}/s until p99/goodput/errors return within ${Math.round(toleranceRatio * 100)}% of pre-knee baseline):`);
+    recovery = await probeRecovery({
+      baseline,
+      windowSec: opts.holdSec ?? 12,
+      timeoutSec: opts.recoveryTimeoutSec ?? 120,
+      toleranceRatio,
+      op: o.createReady(),
+      onAttempt: (a) => {
+        const kinds = Object.entries(a.errorKinds).map(([kind, count]) => `${kind}:${count}`).join(",") || "none";
+        log(`  t+${String(a.elapsedSec).padStart(5)}s @ ${a.rate}/s → goodput=${String(a.goodput).padStart(6)}/s p99=${String(a.p99).padStart(8)}ms err=${a.errors} [${kinds}] ${a.recovered ? "RECOVERED" : `waiting(${a.failures.join("+")})`}`);
+      },
+    });
+  }
+
   const leaked = await fleet.reap();
   return {
+    benchVersion: BENCH_VERSION,
     layer: "L1-performance", provider: p.name, lane, startedAt: new Date().toISOString(),
     profiles,
     scale: {
       rates, kneeRate,
       stages: stages.map((s) => ({ rate: s.rate, goodput: s.goodput, p50: s.lat.p50, p99: s.lat.p99, p999: s.lat.p999, max: s.lat.max, errors: s.errors, errorKinds: s.errorKinds, maxInflight: s.maxInflight })),
     },
+    recovery,
     requestFailures: p.failureCensus?.() ?? {},
     leaked,
   };

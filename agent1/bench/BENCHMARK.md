@@ -1,5 +1,8 @@
 # PlatinumBench — capacity, resilience & competitive proof
 
+**BENCH_VERSION: 2** — adds sustained post-saturation recovery-to-baseline RTO
+to the L1 capacity profile.
+
 The old fixed-threshold scorecard that maxed at 100/100 is **deleted**. It measured
 one sandbox at a time on an idle box against soft targets — a smoke test wearing a
 benchmark's clothes. It told us nothing about scale, load, failure, or how we stack
@@ -170,7 +173,7 @@ the master list — "all the flows across that we could potentially encounter."
 - G8 **Preview-URL HMAC** token forgery/expiry under load.
 
 ### H. Capacity / saturation / fairness (L2)
-- H1 **Push to the knee and past it.** *Invariant:* clean refusal (503/queue), no corruption, full recovery after. *Measure:* graceful-degrade vs collapse curve.
+- H1 **Push to the knee and past it.** *Invariant:* clean refusal (503/queue), no corruption, full recovery after. *Measure:* graceful-degrade vs collapse curve, then sustain the last healthy pre-knee rate until p99, goodput, and error rate all return within the fixed baseline tolerance; publish recovery RTO or an explicit timeout.
 - H2 **CPU overcommit ceiling** (ticket cap) + **real-CPU failsafe** (refuse-pct). *Measure:* achievable overcommit under touch.
 - H3 **RAM pressure / OOM** (1× cgroup cap, KSM dedup). *Invariant:* OOM kills the offending sandbox, not neighbours/host.
 - H4 **Noisy neighbour** — fork bomb / IO storm / mem hog in one sandbox. *Measure:* victim p99 inflation vs neighbour aggression (fairness bound).

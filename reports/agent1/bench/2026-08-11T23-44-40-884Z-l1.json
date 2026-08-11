@@ -1,0 +1,300 @@
+{
+  "benchVersion": 2,
+  "layer": "L1-performance",
+  "provider": "platinum",
+  "lane": "agent1",
+  "startedAt": "2026-08-11T23:48:35.920Z",
+  "profiles": {
+    "cold_spawn_ms": {
+      "n": 8,
+      "errors": 0,
+      "error_rate": 0,
+      "p50": 585.73,
+      "p90": 712.7,
+      "p99": 712.7,
+      "p999": 712.7,
+      "p9999": 712.7,
+      "max": 713.08,
+      "mean": 603.64,
+      "min": 575.52
+    },
+    "exec_rtt_ms": {
+      "n": 32,
+      "errors": 0,
+      "error_rate": 0,
+      "p50": 58.88,
+      "p90": 70.14,
+      "p99": 134.14,
+      "p999": 134.14,
+      "p9999": 134.14,
+      "max": 135.15,
+      "mean": 63.04,
+      "min": 57.23
+    },
+    "fork_ms": {
+      "n": 8,
+      "errors": 0,
+      "error_rate": 0,
+      "p50": 116.22,
+      "p90": 160.77,
+      "p99": 160.77,
+      "p999": 160.77,
+      "p9999": 160.77,
+      "max": 161.57,
+      "mean": 126.39,
+      "min": 112.45
+    },
+    "snapshot_ms": {
+      "n": 4,
+      "errors": 0,
+      "error_rate": 0,
+      "p50": 111.62,
+      "p90": 112.64,
+      "p99": 112.64,
+      "p999": 112.64,
+      "p9999": 112.64,
+      "max": 112.65,
+      "mean": 111,
+      "min": 107.44
+    },
+    "file_read_1mb_ms": {
+      "n": 8,
+      "errors": 0,
+      "error_rate": 0,
+      "p50": 60.42,
+      "p90": 68.61,
+      "p99": 68.61,
+      "p999": 68.61,
+      "p9999": 68.61,
+      "max": 69.09,
+      "mean": 61.57,
+      "min": 57.36
+    },
+    "stop_start_ms": {
+      "n": 4,
+      "errors": 0,
+      "error_rate": 0,
+      "p50": 987.14,
+      "p90": 2195.46,
+      "p99": 2195.46,
+      "p999": 2195.46,
+      "p9999": 2195.46,
+      "max": 2210.21,
+      "mean": 1157.74,
+      "min": 429.89
+    }
+  },
+  "scale": {
+    "rates": [
+      1,
+      2,
+      4,
+      8,
+      12,
+      16,
+      24,
+      32
+    ],
+    "kneeRate": 12,
+    "stages": [
+      {
+        "rate": 1,
+        "goodput": 1.03,
+        "p50": 581.63,
+        "p99": 2195.46,
+        "p999": 2195.46,
+        "max": 2207.85,
+        "errors": 0,
+        "errorKinds": {},
+        "maxInflight": 3
+      },
+      {
+        "rate": 2,
+        "goodput": 1.99,
+        "p50": 581.63,
+        "p99": 839.68,
+        "p999": 839.68,
+        "max": 839.7,
+        "errors": 0,
+        "errorKinds": {},
+        "maxInflight": 2
+      },
+      {
+        "rate": 4,
+        "goodput": 3.76,
+        "p50": 577.54,
+        "p99": 1359.87,
+        "p999": 1359.87,
+        "max": 1363.06,
+        "errors": 0,
+        "errorKinds": {},
+        "maxInflight": 4
+      },
+      {
+        "rate": 8,
+        "goodput": 6.2,
+        "p50": 1925.12,
+        "p99": 3768.32,
+        "p999": 3768.32,
+        "max": 3773.99,
+        "errors": 0,
+        "errorKinds": {},
+        "maxInflight": 25
+      },
+      {
+        "rate": 12,
+        "goodput": 5.21,
+        "p50": 6586.37,
+        "p99": 11599.87,
+        "p999": 11796.48,
+        "max": 11811.65,
+        "errors": 25,
+        "errorKinds": {
+          "http_503": 25
+        },
+        "maxInflight": 62
+      },
+      {
+        "rate": 16,
+        "goodput": 3.87,
+        "p50": 11993.09,
+        "p99": 14745.6,
+        "p999": 14745.6,
+        "max": 14750.47,
+        "errors": 100,
+        "errorKinds": {
+          "http_503": 100
+        },
+        "maxInflight": 63
+      }
+    ]
+  },
+  "recovery": {
+    "recovered": false,
+    "rtoSec": null,
+    "timeoutSec": 120,
+    "toleranceRatio": 0.25,
+    "baseline": {
+      "elapsedSec": 0,
+      "rate": 8,
+      "goodput": 6.2,
+      "p50": 1925.12,
+      "p99": 3768.32,
+      "p999": 3768.32,
+      "max": 3773.99,
+      "errors": 0,
+      "errorKinds": {},
+      "maxInflight": 25,
+      "recovered": true,
+      "failures": []
+    },
+    "attempts": [
+      {
+        "elapsedSec": 18.1,
+        "rate": 8,
+        "goodput": 5.29,
+        "p50": 6062.08,
+        "p99": 6979.58,
+        "p999": 6979.58,
+        "max": 6987.65,
+        "errors": 0,
+        "errorKinds": {},
+        "maxInflight": 53,
+        "recovered": false,
+        "failures": [
+          "p99"
+        ]
+      },
+      {
+        "elapsedSec": 41.1,
+        "rate": 8,
+        "goodput": 4.17,
+        "p50": 5111.81,
+        "p99": 11534.34,
+        "p999": 11534.34,
+        "max": 11554.76,
+        "errors": 0,
+        "errorKinds": {},
+        "maxInflight": 44,
+        "recovered": false,
+        "failures": [
+          "p99",
+          "goodput"
+        ]
+      },
+      {
+        "elapsedSec": 59.7,
+        "rate": 8,
+        "goodput": 5.17,
+        "p50": 2883.58,
+        "p99": 6946.82,
+        "p999": 6946.82,
+        "max": 6966.24,
+        "errors": 0,
+        "errorKinds": {},
+        "maxInflight": 36,
+        "recovered": false,
+        "failures": [
+          "p99"
+        ]
+      },
+      {
+        "elapsedSec": 77.5,
+        "rate": 8,
+        "goodput": 5.39,
+        "p50": 3768.32,
+        "p99": 6062.08,
+        "p999": 6062.08,
+        "max": 6064.11,
+        "errors": 0,
+        "errorKinds": {},
+        "maxInflight": 36,
+        "recovered": false,
+        "failures": [
+          "p99"
+        ]
+      },
+      {
+        "elapsedSec": 105.1,
+        "rate": 8,
+        "goodput": 3.26,
+        "p50": 10223.62,
+        "p99": 16515.07,
+        "p999": 16515.07,
+        "max": 16538.47,
+        "errors": 6,
+        "errorKinds": {
+          "http_503": 6
+        },
+        "maxInflight": 61,
+        "recovered": false,
+        "failures": [
+          "p99",
+          "goodput",
+          "error_rate"
+        ]
+      },
+      {
+        "elapsedSec": 121.7,
+        "rate": 8,
+        "goodput": 5.78,
+        "p50": 3735.55,
+        "p99": 5079.04,
+        "p999": 5079.04,
+        "max": 5101.19,
+        "errors": 0,
+        "errorKinds": {},
+        "maxInflight": 31,
+        "recovered": false,
+        "failures": [
+          "p99"
+        ]
+      }
+    ]
+  },
+  "requestFailures": {
+    "http_503_unavailable": 131,
+    "http_404_sandbox_not_found": 1
+  },
+  "leaked": 1
+}
