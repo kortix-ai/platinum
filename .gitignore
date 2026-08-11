@@ -89,3 +89,6 @@ hosts/pt-ka/pt-ka
 
 # auto-generated at deploy by server.ts boot writer
 apps/api/openapi.json
+
+**/state/**
+agentenv/state/

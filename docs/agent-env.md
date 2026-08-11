@@ -13,11 +13,34 @@ Everything repo-side is already wired on the `agent1` branch:
 `apps/api/.env.agent1` (ciphertext) carries the lane config with
 `REPLACE_AT_PROVISION` markers for the values created below.
 
-## 1. Scaleway cell (own project, small twin of prod)
+## 1. Scaleway cell — one command
 
-Follow `docs/prod-rollout-scaleway.md` with these substitutions — a separate
-Scaleway **Project** (`platinum-agent1`) with its own API keypair so the
-lane's credentials cannot touch other lanes' resources:
+The entire cell is code: `agentenv/bootstrap/provision-agent1.sh` creates the
+project → IAM app + scoped key → SSH key → VPC → bucket → CP instance →
+bare-metal sandbox host → DNS → folds the real values into `.env.agent1` →
+bootstraps + blue-green deploys → verifies. Idempotent (found-by-name), with a
+hard spend gate on the billable phases.
+
+```sh
+# The ONE credential the script can't mint for itself: an org-level IAM key.
+export SCW_DEFAULT_ORGANIZATION_ID=7b698f3e-1ddd-4336-8fb8-526dc1931d9a
+export SCW_ORG_SECRET_KEY=…            # org key with IAM (create project + keys)
+export CLOUDFLARE_API_TOKEN=…          # optional; else DNS records are printed
+
+agentenv/bootstrap/provision-agent1.sh --dry-run      # inspect the full plan
+agentenv/bootstrap/provision-agent1.sh                # free/cheap phases (project→bucket)
+PT_AGENT1_CONFIRM_SPEND=yes \
+  agentenv/bootstrap/provision-agent1.sh              # buy the CP + bare-metal host too
+```
+
+Why an org key: the dev/staging/prod Scaleway keys are project-scoped and are
+refused `read project` / `create application` — they cannot create the
+isolated `platinum-agent1` project. That refusal is the isolation working.
+
+The rest of this section is the manual equivalent, if you prefer to click
+through the console. A separate Scaleway **Project** (`platinum-agent1`) with
+its own API keypair so the lane's credentials cannot touch other lanes'
+resources:
 
 - 1× PRO2-S control plane (`agent1-cp`) — single node is fine; the harness's
   job includes killing it and proving recovery.
