@@ -60,6 +60,15 @@ env:
     - QA_USER
     - QA_PASS
     - QA_SLACK_CHANNEL
+    # agent-env harness — agent1-lane-scoped material ONLY (see agents.harness)
+    - DOTENV_PRIVATE_KEY_AGENT1
+    - AGENT1_CP_SSH_KEY_B64
+    - AGENT1_HOST_SSH_KEY_B64
+    - PT_SMOKE_TOKEN_AGENT1
+    - PT_QA_API_KEY_AGENT1
+    - SCW_AGENT1_ACCESS_KEY
+    - SCW_AGENT1_SECRET_KEY
+    - SCW_AGENT1_PROJECT_ID
 sandbox:
   default: suna-dev
   templates:
@@ -87,3 +96,87 @@ agents:
     secrets: all
     kortix_cli: all
     skills: all
+  # ── agent-env continual harness ─────────────────────────────────────────
+  # 24/7 self-improving loop against the agent1 lane (docs/agent-env.md,
+  # agentenv/README.md). Deliberately NOT `secrets: all`: its grant stops at
+  # the agent1 lane's own material, so it can never decrypt or reach
+  # dev/staging/prod. It may open CRs but never merge them.
+  harness:
+    sandbox: suna-dev
+    secrets:
+      - AGENT_KORTIX_GITHUB_TOKEN
+      - DOTENV_PRIVATE_KEY_AGENT1
+      - AGENT1_CP_SSH_KEY_B64
+      - AGENT1_HOST_SSH_KEY_B64
+      - PT_SMOKE_TOKEN_AGENT1
+      - PT_QA_API_KEY_AGENT1
+      - SCW_AGENT1_ACCESS_KEY
+      - SCW_AGENT1_SECRET_KEY
+      - SCW_AGENT1_PROJECT_ID
+    skills: all
+    kortix_cli:
+      - project.read
+      - project.write
+      - project.cr.open
+      - project.session.read
+      - project.session.start
+      - project.session.stop
+      - project.gitops.read
+      - project.gitops.push
+      - project.trigger.read
+      - project.secret.read
+      - project.file.read
+      - project.file.write
+  session-reviewer:
+    sandbox: suna-dev
+    workspace: read
+    skills: all
+    kortix_cli:
+      - project.read
+      - project.session.read
+  harness-reflector:
+    sandbox: suna-dev
+    secrets:
+      - AGENT_KORTIX_GITHUB_TOKEN
+    skills: all
+    kortix_cli:
+      - project.read
+      - project.session.read
+      - project.session.start
+      - project.cr.open
+      - project.gitops.read
+      - project.gitops.push
+
+# ── agent-env triggers: the 24/7 loop ─────────────────────────────────────
+# The scheduler reads these from the default branch. Pause everything with
+# `triggers_paused: true`, or disable an entry individually.
+triggers:
+  - slug: agent-env-cycle
+    name: "agent-env: improvement cycle"
+    type: cron
+    agent: harness
+    enabled: true
+    cron: "0 0 */2 * * *" # every 2 hours, around the clock
+    timezone: Etc/UTC
+    prompt: |
+      Run one continual-harness improvement cycle on the agent1 lane.
+      Follow your cycle protocol: orient (objectives + memory + prior
+      sessions since {{ cron.last_fired_at }} — do not redo landed work),
+      pick ONE objective, execute via the platinum-verify and agent-env-ops
+      skills, turn every failure into a fix-CR or a written finding, score
+      the cycle honestly, write reports/agent-env/cycles/, land via CR.
+      Refine your harness the moment a failure signature has cost you twice.
+  - slug: agent-env-reflect
+    name: "agent-env: nightly cross-session reflection"
+    type: cron
+    agent: harness-reflector
+    enabled: true
+    cron: "0 30 4 * * *" # 04:30 UTC nightly
+    timezone: Etc/UTC
+    prompt: |
+      Run project-level reflection over all sessions since
+      {{ cron.last_fired_at }}: fan out one session-reviewer per session,
+      aggregate and rank failure signatures, run the four-pass refinement,
+      re-rank .kortix/memory/agent-env/objectives.md from cycle evidence,
+      and land everything as ONE `harness:` change request. No-op is a
+      valid outcome.

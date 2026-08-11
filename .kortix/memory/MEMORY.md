@@ -16,7 +16,11 @@ bare metal. Drop-in for E2B / Daytona / Modal.
 
 ## Agents
 
-`engineer` (default — codes, tests, opens PRs) · `kortix` (admin) · `qa` (verification).
+`engineer` (default — codes, tests, opens PRs) · `kortix` (admin) · `qa` (verification) ·
+`harness` (24/7 continual-harness loop on the **agent1 lane only** — objectives in
+`agent-env/objectives.md`, architecture in `agentenv/README.md`; agent1 creds only,
+never dev/staging/prod) · `harness-reflector` + `session-reviewer` (its nightly
+cross-session refinement pair).
 
 ## Deploy
 
