@@ -2595,27 +2595,28 @@ func handle(ctx context.Context, c hostCommand) {
 			break
 		}
 		cloneMs := time.Since(t0).Milliseconds()
-		// NOT downtime any more — the VM ran throughout this. Still watched,
-		// because a clone this slow means the rootfs extent map is degenerate,
-		// and the next thing that hurts is spawn latency on the same disk (the
-		// clone path measured 1612 → 5218 ms as concurrency rose 1→4).
+		// A SLOW CLONE IS NOT AN INCIDENT ANY MORE, so this LOGS and does not page.
 		//
-		// MEASURED, not assumed. A strict reflink of a real 60 GiB prod rootfs
-		// takes ~6s idle (5,981ms ams-1, 6,106ms ams-2) and 25-51s under load:
-		// XFS reflink is O(extents), not O(1), so the original "keeps the pause
-		// window O(1)" comment was wrong about that too. 60s sits above the worst
-		// legitimate contention we have measured, so this fires on a genuinely
-		// degenerate disk rather than on every backup of a large sandbox — which
-		// is how a channel gets muted.
+		// It paged when the clone held the VM paused: every millisecond was a
+		// customer frozen, so 60s was an outage. #596 removed the pause. Now the
+		// guest runs throughout, the backup still completes and uploads, and the
+		// only cost is that the next backup on this host waits for the gate.
+		//
+		// Leaving it as captureErr paged repeatedly on healthy behaviour —
+		// 107,082ms and 154,027ms and 158,389ms on 2026-08-11, every one of them
+		// a backup that SUCCEEDED with zero customer impact, most of them during
+		// a host roll (an agent restart re-adopts 20-30 VMs and triggers catch-up
+		// backups plus CAS traffic on the same disk). That is precisely the
+		// alert-spam that gets a channel muted, and a muted channel is how the
+		// next real outage goes unnoticed.
+		//
+		// The customer-meaningful failure is a backup that does not COMPLETE, and
+		// that already reports through errMsg on every failure path below. Clone
+		// duration is a disk-contention diagnostic, so it is logged at a level
+		// that keeps it greppable and stops it waking anyone.
 		if cloneMs > 60000 {
-			captureErr(fmt.Errorf("backup reflink took %dms (VM was NOT paused)", cloneMs),
-				"backup.reflink.slow", map[string]string{
-					"sandboxId": p.SandboxID,
-					"cloneMs":   fmt.Sprintf("%d", cloneMs),
-					"detail": "a reflink is O(extents); this one is far past even the worst measured " +
-						"contention. The VM stayed live, so this is not customer downtime — but the " +
-						"same disk serves spawns, and it will show up there next.",
-				})
+			log.Printf("[host-agent] sandbox %s slow backup reflink: %dms (VM was NOT paused; "+
+				"disk contention, not downtime — the backup still completes)", p.SandboxID, cloneMs)
 		}
 
 		// Tar+zstd the staged rootfs alongside a tiny meta.json so the

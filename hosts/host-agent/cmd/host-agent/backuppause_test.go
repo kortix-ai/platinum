@@ -52,7 +52,7 @@ func backupSrc(t *testing.T) string {
 	if i < 0 {
 		t.Fatal("backup path not found — the prep_snapshot anchor is gone")
 	}
-	seg := s[i:min2(i+3000, len(s))]
+	seg := s[i:min2(i+5000, len(s))]
 	var out strings.Builder
 	for _, line := range strings.Split(seg, "\n") {
 		if strings.HasPrefix(strings.TrimSpace(line), "//") {
@@ -136,17 +136,25 @@ func TestGateIsReleasedBeforeTheErrorCheck(t *testing.T) {
 	}
 }
 
-func TestASlowCloneIsStillReported(t *testing.T) {
-	// It stopped being downtime, it did not stop being a signal: a clone this
-	// slow means a degenerate extent map on a disk that also serves spawns.
+func TestASlowCloneDoesNotPage(t *testing.T) {
+	// IT PAGED ON HEALTHY BACKUPS. When the clone held the VM paused, 60s was an
+	// outage and captureErr was right. #596 removed the pause, so the same event
+	// is now a backup that SUCCEEDS with the guest running — and it paged three
+	// times on 2026-08-11 (107,082ms / 154,027ms / 158,389ms), mostly during a
+	// host roll, when an agent restart re-adopts 20-30 VMs and triggers catch-up
+	// backups plus CAS traffic on one disk.
+	//
+	// That is the alert-spam this suite already warns about elsewhere, and a
+	// muted channel is how the next real outage goes unnoticed. The
+	// customer-meaningful failure is a backup that does not COMPLETE, which
+	// reports through errMsg on every failure path.
 	src := backupSrc(t)
-	if !strings.Contains(src, "backup.reflink.slow") {
-		t.Fatal("a pathologically slow clone is no longer reported")
+	if strings.Contains(src, "captureErr") {
+		t.Fatal("a slow clone pages again — with the VM live this is disk contention, not downtime, " +
+			"and it fires on backups that succeed")
 	}
-	b, _ := os.ReadFile("main.go")
-	if !strings.Contains(string(b), "cloneMs > 60000") {
-		t.Fatal("slow-clone threshold changed — it must stay above the 25-51s of measured " +
-			"legitimate contention, or it pages on healthy backups and the channel gets muted")
+	if !strings.Contains(src, "slow backup reflink") {
+		t.Fatal("the slow-clone diagnostic is gone entirely — contention must stay greppable on the host")
 	}
 }
 
