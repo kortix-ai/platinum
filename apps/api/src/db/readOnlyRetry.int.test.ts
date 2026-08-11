@@ -15,7 +15,7 @@ import { drizzle } from 'drizzle-orm/postgres-js';
 import { sql as dsql, eq } from 'drizzle-orm';
 import { pgTable, integer } from 'drizzle-orm/pg-core';
 import { dbTest, DB_READY, intPg } from '../test/integration';
-import { withReadOnlyRetry, readOnlyRetryStats } from './readOnlyRetry';
+import { withReadOnlyRetry, readOnlyRetryStats , ATTEMPTS } from './readOnlyRetry';
 
 const pg = intPg(1);
 const sql: any = withReadOnlyRetry(pg);
@@ -94,7 +94,7 @@ dbTest('a backend that never recovers exhausts with the distinguishing message',
   let caught: any;
   try { await sql.unsafe(`UPDATE ${T} SET n = n + 1 WHERE id = 1`); } catch (e) { caught = e; }
   await readOnly(false);
-  expect(caught.message).toContain('EXHAUSTED after 4 attempts');
+  expect(caught.message).toContain('EXHAUSTED after ' + ATTEMPTS + ' attempts');
   expect(caught.message).toContain('NOT CONNECTION SATURATION');
   expect(caught.poolerReadOnlyExhausted).toBe(true);
   expect(caught.cause.code).toBe('25006');
