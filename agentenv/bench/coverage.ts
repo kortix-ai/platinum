@@ -1,0 +1,93 @@
+#!/usr/bin/env bun
+// Coverage matrix — every flow that matters to Platinum, and what probes it.
+//
+//   bun agentenv/bench/coverage.ts        # print coverage report + missing list
+//
+// Statuses:
+//   bench     — measured by bench.ts (scored)
+//   verify    — covered by a verify/ or infra/ script (pass/fail, lane-runnable)
+//   partial   — some cases covered, known gaps in the notes
+//   missing   — no automated probe exists; harness backlog
+//
+// The bar is 100% at `bench`/`verify` with limits ("make it fail") cases per
+// area. The harness expands probes cycle by cycle; entries move up only with
+// a merged CR that adds the probe, never by editing the status alone.
+
+export type Status = "bench" | "verify" | "partial" | "missing";
+export interface Flow { area: string; flow: string; status: Status; probe?: string; notes?: string }
+
+export const FLOWS: Flow[] = [
+  // ── sandbox lifecycle ──
+  { area: "lifecycle", flow: "create → running (cold)", status: "bench", probe: "bench:spawn_cold_ms" },
+  { area: "lifecycle", flow: "exec roundtrip", status: "bench", probe: "bench:exec_roundtrip_ms" },
+  { area: "lifecycle", flow: "runCode python/node/bash", status: "partial", probe: "verify/e2e-30.sh", notes: "per-lang determinism not scored" },
+  { area: "lifecycle", flow: "stop/start (waited)", status: "bench", probe: "bench:stop_start_ms", notes: "2026-08-11: found dropped socket on held stop POST (dev)" },
+  { area: "lifecycle", flow: "pause/resume aliases", status: "missing" },
+  { area: "lifecycle", flow: "delete + capacity release", status: "verify", probe: "verify/e2e-deep.sh", notes: "capacity-leak checks" },
+  { area: "lifecycle", flow: "auto-stop/auto-archive/auto-delete (ephemeral TTLs)", status: "missing", notes: "needs clock-driven probe" },
+  { area: "lifecycle", flow: "resize cpu/ram/disk", status: "missing" },
+  // ── state & storage ──
+  { area: "state", flow: "fork (warm CoW)", status: "bench", probe: "bench:fork_warm_ms" },
+  { area: "state", flow: "snapshot", status: "bench", probe: "bench:snapshot_ms" },
+  { area: "state", flow: "clone from snapshot", status: "missing" },
+  { area: "state", flow: "backup → host-loss restore", status: "verify", probe: "verify/p1-wave: continuous backup", notes: "host-loss failover drill not automated per-lane" },
+  { area: "state", flow: "snapshot signature verification", status: "partial", probe: "apps/api snapshotSig tests", notes: "no live tamper probe" },
+  { area: "state", flow: "volumes create/attach/mount/detach", status: "partial", probe: "verify/p1 waves", notes: "single-attach contract; no failure-mode probe" },
+  { area: "state", flow: "CAS archive/restore + GC", status: "verify", probe: "verify/cas-stress.sh" },
+  // ── files ──
+  { area: "files", flow: "read (whole)", status: "bench", probe: "bench:file_read_1mb_ms" },
+  { area: "files", flow: "readRange paging", status: "missing" },
+  { area: "files", flow: "write/upload", status: "verify", probe: "verify/e2e-30.sh" },
+  { area: "files", flow: "watch (SSE) ready/change", status: "missing" },
+  { area: "files", flow: "path traversal defense", status: "verify", probe: "verify/e2e-deep.sh" },
+  // ── templates ──
+  { area: "templates", flow: "named template create", status: "verify", probe: "verify/e2e-30.sh" },
+  { area: "templates", flow: "inline declarative image (dedupe to inline-<hash>)", status: "bench", probe: "bench warmup + all creates" },
+  { area: "templates", flow: "template-from-docker build", status: "verify", probe: "infra/_loadtest_templates.sh" },
+  { area: "templates", flow: "seed-baker warm snapshots per host", status: "partial", notes: "no direct warm-hit-rate probe" },
+  // ── scale & scheduling (make it fail) ──
+  { area: "scale", flow: "burst spawn (10x concurrent)", status: "bench", probe: "bench:burst_success/burst_p95_ms" },
+  { area: "scale", flow: "saturation to first refusal + graceful 503", status: "verify", probe: "verify/perf-saturate.sh", notes: "refusal-correctness assertions thin" },
+  { area: "scale", flow: "CPU overcommit ceiling + real-CPU failsafe", status: "verify", probe: "verify/perf-overcommit.sh" },
+  { area: "scale", flow: "noisy-neighbor fairness", status: "verify", probe: "verify/perf-fairness.sh, stress-and-isolation.sh" },
+  { area: "scale", flow: "disk-fill during spawn (guardrail)", status: "missing", notes: "documented gap — no enforcement, no probe" },
+  { area: "scale", flow: "scheduler region routing", status: "partial", probe: "regions tests", notes: "no live cross-region probe" },
+  // ── reliability (make it fail) ──
+  { area: "reliability", flow: "zero-downtime blue-green deploy", status: "verify", probe: "infra/zdt-probe + cp-swap gate" },
+  { area: "reliability", flow: "host drain → cold-migrate", status: "verify", probe: "infra/drain-seamless-test.sh" },
+  { area: "reliability", flow: "CP wedge → watchdog restart", status: "missing", notes: "2026-08-08 SEV-1; no WatchdogSec yet — objective #3" },
+  { area: "reliability", flow: "host-agent crash → VMs survive (KillMode=process)", status: "verify", probe: "zdt-probe 6997/6997 evidence" },
+  { area: "reliability", flow: "reconciler drift healing (phantom-running reap)", status: "verify", probe: "verify/e2e-deep.sh orphan invariants" },
+  { area: "reliability", flow: "DB unreachable → honest alerts + recovery", status: "partial", probe: "alert-cron db_unreachable", notes: "no injected-outage drill" },
+  { area: "reliability", flow: "S3 outage during archive/restore", status: "missing" },
+  { area: "reliability", flow: "PG point-in-time restore", status: "missing", notes: "objective #4 — no WAL archive yet" },
+  // ── isolation & security ──
+  { area: "isolation", flow: "cross-org access denial", status: "verify", probe: "verify/e2e-deep.sh, qa-adversarial" },
+  { area: "isolation", flow: "L2 anti-spoof enforce", status: "verify", probe: "infra/verify-l2-isolation.sh" },
+  { area: "isolation", flow: "egress policy + org-secret injection (guest never holds secret)", status: "verify", probe: "verify/secrets-live-e2e.sh" },
+  { area: "isolation", flow: "preview URL HMAC tokens", status: "verify", probe: "edge previewToken tests" },
+  { area: "isolation", flow: "rate limits (preauth/spawn/org-mut)", status: "partial", notes: "unit-tested; no live sweep" },
+  // ── compat (the competitor bar) ──
+  { area: "compat", flow: "e2b SDK real-client suite", status: "verify", probe: "verify/compat/run.sh" },
+  { area: "compat", flow: "Daytona SDK real-client suite", status: "verify", probe: "verify/compat/run.sh" },
+  { area: "compat", flow: "SDK parity ts/py", status: "verify", probe: "verify/sdk-parity.sh" },
+  { area: "compat", flow: "MCP over HTTP + OAuth provider", status: "partial", probe: "unit tests", notes: "no live agent-flow probe" },
+  // ── product surface ──
+  { area: "surface", flow: "auth (passkey/oauth) + signup modes", status: "partial", probe: "qa agent flowcheck", notes: "not lane-parameterized" },
+  { area: "surface", flow: "billing/credits idempotency under retry", status: "partial", probe: "int tests + idempotency index", notes: "no live double-apply probe" },
+  { area: "surface", flow: "webhooks delivery + retry", status: "missing" },
+  { area: "surface", flow: "admin/provider provision-host endpoint", status: "partial", notes: "501 dashboard path; script path exercised manually" },
+  { area: "surface", flow: "status page SLI honesty (anti sea-of-green)", status: "partial", probe: "status_samples", notes: "no induced-incident assertion" },
+];
+
+if (import.meta.main) {
+  const by = (s: Status) => FLOWS.filter((f) => f.status === s);
+  const covered = by("bench").length + by("verify").length;
+  const pct = Math.round((covered / FLOWS.length) * 100);
+  console.log(`PlatinumBench coverage: ${covered}/${FLOWS.length} flows probed (${pct}%) — bench ${by("bench").length}, verify ${by("verify").length}, partial ${by("partial").length}, missing ${by("missing").length}\n`);
+  for (const s of ["missing", "partial"] as const) {
+    console.log(`${s.toUpperCase()}:`);
+    for (const f of by(s)) console.log(`  - [${f.area}] ${f.flow}${f.notes ? ` — ${f.notes}` : ""}`);
+    console.log();
+  }
+}

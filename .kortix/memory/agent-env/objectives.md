@@ -8,6 +8,15 @@ merged CR).
 
 ## Ranked
 
+-1. **FINDING (2026-08-11, dev): `stop(waitForStopped)` drops the held POST
+   socket** — surfaced by PlatinumBench's first live run
+   (`reports/agent-env/bench/2026-08-11T13-43-*.json`). The long-held
+   response path (`waitForStopped`/`waitTimeoutMs`) dies with
+   "socket connection was closed unexpectedly" — suspect idle-timeout in the
+   edge path (Vercel rewrite / Cloudflare / Caddy `flush_interval`) or CP
+   drain. Reproduce, root-cause, fix on the lane, prove via bench
+   `stop_start_ms` going green. This is a customer-visible API contract
+   breach on a shared code path — it outranks everything below.
 0. **PlatinumBench green and baselined on the lane.** `agentenv/bench/`
    (spec.ts = the bar) run on agent1, `--save-baseline` committed, `--gate`
    wired into every cycle. Bench score delta IS the cycle's progress metric;
@@ -41,7 +50,12 @@ merged CR).
    enforced; a full host still accepts spawns. Design + prove on agent1.
 9. **Alert independence.** alert-cron runs on the box it monitors (shared
    fate — proven blind in the 2026-08-08 incident). Move lane alerting off-box.
-10. **Codify Caddy/DNS.** Prod Caddyfile is hand-maintained and drifts; the
+10. **Coverage to 100%.** `bun agentenv/bench/coverage.ts` is the matrix —
+    56% probed at seeding (8 bench + 21 verify of 52 flows), 11 missing,
+    12 partial. Every cycle that adds a probe moves a flow up; every limits
+    run that finds a new failure mode adds a flow. Method: `agentenv/METHOD.md`
+    (autoresearch loop — one change, fixed measure, keep or revert).
+11. **Codify Caddy/DNS.** Prod Caddyfile is hand-maintained and drifts; the
     lane's Caddyfile + DNS records live in-repo from day one — make that the
     template for every lane.
 

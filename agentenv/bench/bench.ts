@@ -47,6 +47,19 @@ const values: Record<string, { value: number; samples: Sample[] }> = {};
 const created: Array<{ delete(): Promise<void> }> = [];
 
 const spec = (id: string): MetricSpec => METRICS.find((m) => m.id === id)!;
+// Metric isolation: one failing workload must not shadow the metrics after it
+// (a v1.0.0 run lost burst entirely because stop/start threw first). The
+// failure is recorded as that metric's own zero-scored sample and the run
+// continues; `fatal` is reserved for failures outside any metric.
+const attempt = async (ids: string[], fn: () => Promise<void>) => {
+  try {
+    await fn();
+  } catch (e: any) {
+    const note = String(e?.code ?? e?.message ?? e);
+    for (const id of ids) if (!values[id]) values[id] = { value: Number.POSITIVE_INFINITY, samples: [{ ok: false, note }] };
+    console.error(`  ✗ ${ids.join("+")} failed: ${note}`);
+  }
+};
 const imageOrTemplate = TEMPLATE ? { template: TEMPLATE } : { image: BENCH_IMAGE };
 const createOne = async (label: string, waitTimeoutMs = 120_000) => {
   const t0 = performance.now();
@@ -106,54 +119,59 @@ async function runSpawnAndFriends() {
   }
   values.spawn_cold_ms = { value: median(spawnSamples.map((s) => s.ms!)), samples: spawnSamples };
 
-  // exec_roundtrip on the warm sandbox
-  const execSamples: Sample[] = [];
-  for (let i = 0; i < spec("exec_roundtrip_ms").samples; i++) {
-    const t0 = performance.now();
-    await warm.exec(["true"]);
-    execSamples.push({ ms: performance.now() - t0, ok: true });
-  }
-  values.exec_roundtrip_ms = { value: median(execSamples.map((s) => s.ms!)), samples: execSamples };
+  await attempt(["exec_roundtrip_ms"], async () => {
+    const execSamples: Sample[] = [];
+    for (let i = 0; i < spec("exec_roundtrip_ms").samples; i++) {
+      const t0 = performance.now();
+      await warm.exec(["true"]);
+      execSamples.push({ ms: performance.now() - t0, ok: true });
+    }
+    values.exec_roundtrip_ms = { value: median(execSamples.map((s) => s.ms!)), samples: execSamples };
+  });
 
-  // file_read_1mb: write 1 MiB in-VM once, read via API N times
-  await warm.exec(["sh", "-c", "dd if=/dev/zero of=/tmp/1mb.bin bs=1024 count=1024 2>/dev/null"]);
-  const readSamples: Sample[] = [];
-  for (let i = 0; i < spec("file_read_1mb_ms").samples; i++) {
-    const t0 = performance.now();
-    const b = await warm.files.read("/tmp/1mb.bin");
-    readSamples.push({ ms: performance.now() - t0, ok: b.byteLength === 1024 * 1024 });
-  }
-  values.file_read_1mb_ms = { value: median(readSamples.map((s) => s.ms!)), samples: readSamples };
+  await attempt(["file_read_1mb_ms"], async () => {
+    await warm.exec(["sh", "-c", "dd if=/dev/zero of=/tmp/1mb.bin bs=1024 count=1024 2>/dev/null"]);
+    const readSamples: Sample[] = [];
+    for (let i = 0; i < spec("file_read_1mb_ms").samples; i++) {
+      const t0 = performance.now();
+      const b = await warm.files.read("/tmp/1mb.bin");
+      readSamples.push({ ms: performance.now() - t0, ok: b.byteLength === 1024 * 1024 });
+    }
+    values.file_read_1mb_ms = { value: median(readSamples.map((s) => s.ms!)), samples: readSamples };
+  });
 
-  // fork_warm from the warm sandbox
-  const forkSamples: Sample[] = [];
-  for (let i = 0; i < spec("fork_warm_ms").samples; i++) {
-    const t0 = performance.now();
-    const fork: any = await warm.fork();
-    forkSamples.push({ ms: performance.now() - t0, ok: true });
-    const twin = pt.sandboxes.get ? await pt.sandboxes.get(fork.id ?? fork.sandbox_id) : null;
-    if (twin) await (twin as any).delete?.().catch(() => {});
-  }
-  values.fork_warm_ms = { value: median(forkSamples.map((s) => s.ms!)), samples: forkSamples };
+  await attempt(["fork_warm_ms"], async () => {
+    const forkSamples: Sample[] = [];
+    for (let i = 0; i < spec("fork_warm_ms").samples; i++) {
+      const t0 = performance.now();
+      const fork: any = await warm.fork();
+      forkSamples.push({ ms: performance.now() - t0, ok: true });
+      const twin = pt.sandboxes.get ? await pt.sandboxes.get(fork.id ?? fork.sandbox_id) : null;
+      if (twin) await (twin as any).delete?.().catch(() => {});
+    }
+    values.fork_warm_ms = { value: median(forkSamples.map((s) => s.ms!)), samples: forkSamples };
+  });
 
-  // snapshot
-  const snapSamples: Sample[] = [];
-  for (let i = 0; i < spec("snapshot_ms").samples; i++) {
-    const t0 = performance.now();
-    await warm.snapshot();
-    snapSamples.push({ ms: performance.now() - t0, ok: true });
-  }
-  values.snapshot_ms = { value: median(snapSamples.map((s) => s.ms!)), samples: snapSamples };
+  await attempt(["snapshot_ms"], async () => {
+    const snapSamples: Sample[] = [];
+    for (let i = 0; i < spec("snapshot_ms").samples; i++) {
+      const t0 = performance.now();
+      await warm.snapshot();
+      snapSamples.push({ ms: performance.now() - t0, ok: true });
+    }
+    values.snapshot_ms = { value: median(snapSamples.map((s) => s.ms!)), samples: snapSamples };
+  });
 
-  // stop/start round trip
-  const ssSamples: Sample[] = [];
-  for (let i = 0; i < spec("stop_start_ms").samples; i++) {
-    const t0 = performance.now();
-    await warm.stop({ waitForStopped: true, waitTimeoutMs: 120_000 });
-    await warm.start({ waitForRunning: true, waitTimeoutMs: 120_000 });
-    ssSamples.push({ ms: performance.now() - t0, ok: true });
-  }
-  values.stop_start_ms = { value: median(ssSamples.map((s) => s.ms!)), samples: ssSamples };
+  await attempt(["stop_start_ms"], async () => {
+    const ssSamples: Sample[] = [];
+    for (let i = 0; i < spec("stop_start_ms").samples; i++) {
+      const t0 = performance.now();
+      await warm.stop({ waitForStopped: true, waitTimeoutMs: 120_000 });
+      await warm.start({ waitForRunning: true, waitTimeoutMs: 120_000 });
+      ssSamples.push({ ms: performance.now() - t0, ok: true });
+    }
+    values.stop_start_ms = { value: median(ssSamples.map((s) => s.ms!)), samples: ssSamples };
+  });
 
   await warm.delete().catch(() => {});
 }
@@ -187,9 +205,9 @@ const startedAt = new Date().toISOString();
 let fatal: string | null = null;
 try {
   await warmup();
-  await runDeterminism();
-  await runSpawnAndFriends();
-  await runBurst();
+  await attempt(["determinism"], runDeterminism);
+  await attempt(["spawn_cold_ms"], runSpawnAndFriends);
+  await attempt(["burst_success", "burst_p95_ms"], runBurst);
 } catch (e: any) {
   fatal = String(e?.stack ?? e);
 } finally {

@@ -19,8 +19,10 @@ that is a harness improvement, not an obstacle.
 
 ## Every cycle (inner loop)
 
-1. **Orient.** Read `.kortix/memory/agent-env/objectives.md` (the ranked
-   backlog) and `.kortix/memory/MEMORY.md`. Check the lane is alive:
+1. **Orient.** Read `agentenv/METHOD.md` (the experiment loop you run —
+   one change, fixed measure, keep or revert), then
+   `.kortix/memory/agent-env/objectives.md` (the ranked backlog) and
+   `.kortix/memory/MEMORY.md`. Check the lane is alive:
    `curl -fsS https://api-agent1.platinum.dev/health`.
 2. **Pick ONE objective** — the highest-leverage item you can move this
    cycle. Do not shotgun the backlog.
