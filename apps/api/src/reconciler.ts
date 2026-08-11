@@ -595,10 +595,30 @@ async function cycle(): Promise<void> {
       });
       console.log(`[reconciler] auto-failover ${sbxId}: ${row.host_id} → ${sched.hostId} via S3 backup`);
     } else {
+      // NO deletedAt. Marking it failed-start releases the capacity, which is
+      // the point; TOMBSTONING it schedules the destruction of data that is very
+      // probably still fine.
+      //
+      // "Unreachable for 10 minutes" is not "gone". A rack switch, a wedged
+      // host-agent (the D-state pileup class), or a partition all produce it
+      // while the machine and its Cloud Hypervisor processes keep running the
+      // customer's VM with the disk intact. deletedAt is what makes a row
+      // eligible for sandbox.delete AND puts it in reapDisk once it is 30 min
+      // old — so the moment the host came back, the one surviving copy of that
+      // customer's work was removed.
+      //
+      // And nothing walked it back: restorePhantomReaped() only matches
+      // 'reaped: VM not in host ownedSandboxes%', which this path never writes.
+      // A tombstone here was terminal.
+      //
+      // Leaving the row un-tombstoned costs an orphan jaildir IF the host is
+      // truly dead — and if it is truly dead, that disk is gone with it anyway.
+      // The asymmetry is the whole argument: unnecessary disk on a corpse, or a
+      // live customer's only copy.
       await db.update(sandboxes).set({
         state: 'failed-start',
-        errorMessage: 'host hardware unreachable > 10 min; no backup configured to restore',
-        deletedAt: new Date(),
+        errorMessage: 'host hardware unreachable > 10 min; no backup configured to restore '
+          + '(disk left INTACT on that host — recoverable if it returns)',
       }).where(eq(sandboxes.id, sbxId));
       await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
       console.log(`[reconciler] auto-failover ${sbxId}: NO BACKUP — flipped to failed-start`);
