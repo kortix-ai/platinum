@@ -4,7 +4,7 @@ name: Deploy Control Plane
 #   main           → DEVELOPMENT
 #   staging        → STAGING
 #   prod           → PRODUCTION
-#   agent-env/main → AGENT-1 (the 24/7 continual-harness lane, docs/agent-env.md)
+#   agent1 → AGENT-1 (the 24/7 continual-harness lane, docs/agent-env.md)
 #
 # Reuses the proven infra/deploy-bundle.sh, which now rolls EACH node in the
 # target list sequentially. Every node's swap is itself zero-downtime
@@ -39,7 +39,7 @@ name: Deploy Control Plane
 
 on:
   push:
-    branches: [main, staging, prod, agent-env/main]
+    branches: [main, staging, prod, agent1]
     paths:
       - 'apps/api/**'
       - 'packages/**'
@@ -64,7 +64,7 @@ jobs:
   deploy:
     needs: tests
     runs-on: ubuntu-latest
-    environment: ${{ github.ref_name == 'prod' && 'Production' || github.ref_name == 'staging' && 'Staging' || github.ref_name == 'agent-env/main' && 'Agent-1' || 'Development' }}
+    environment: ${{ github.ref_name == 'prod' && 'Production' || github.ref_name == 'staging' && 'Staging' || github.ref_name == 'agent1' && 'Agent-1' || 'Development' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -78,7 +78,7 @@ jobs:
             main)           env=development; profile=dev ;;
             staging)        env=staging;     profile=staging ;;
             prod)           env=production;  profile=prod ;;
-            agent-env/main) env=agent1;      profile=agent1 ;;
+            agent1) env=agent1;      profile=agent1 ;;
             *) echo "::error::unsupported deployment branch ${{ github.ref_name }}"; exit 1 ;;
           esac
           hosts="${{ vars.CP_HOSTS }}"
@@ -187,6 +187,6 @@ jobs:
     needs: deploy
     uses: ./.github/workflows/smoke.yml
     with:
-      environment: ${{ github.ref_name == 'prod' && 'production' || github.ref_name == 'staging' && 'staging' || github.ref_name == 'agent-env/main' && 'agent1' || 'development' }}
+      environment: ${{ github.ref_name == 'prod' && 'production' || github.ref_name == 'staging' && 'staging' || github.ref_name == 'agent1' && 'agent1' || 'development' }}
       want_version: ${{ github.sha }}
     secrets: inherit

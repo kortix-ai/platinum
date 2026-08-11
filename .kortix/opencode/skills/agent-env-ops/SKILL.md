@@ -1,6 +1,6 @@
 ---
 name: agent-env-ops
-description: "Operate the agent1 lane — deploy agent-env/main to agent1-cp, manage the .env.agent1 profile, run smoke checks, read logs/metrics/alerts, provision or repair agent1 hosts. Load for any deploy, env, DNS, host, or observability operation on the agent-env lane."
+description: "Operate the agent1 lane — deploy agent1 to agent1-cp, manage the .env.agent1 profile, run smoke checks, read logs/metrics/alerts, provision or repair agent1 hosts. Load for any deploy, env, DNS, host, or observability operation on the agent-env lane."
 ---
 
 # agent-env-ops — operating the agent1 lane
@@ -12,7 +12,7 @@ project, own dotenvx keypair. You hold credentials for THIS lane only.
 
 ## Deploy
 
-Branch `agent-env/main` deploys to the lane (same machinery as the other
+Branch `agent1` deploys to the lane (same machinery as the other
 lanes — blue-green, health-gated, auto-rollback):
 
 ```sh
@@ -70,4 +70,4 @@ re-register via `host-install.sh` — all pointed at agent1 hosts only.
   (`docs/env-management.md`, `apps/api/src/db/migrate.ts`); the lane exists
   to prove migrations safe, not to skip the rules.
 - Promotion of lane-proven fixes to `main` happens by humans from your
-  cycle-log proposals; the lane itself only ever consumes `agent-env/main`.
+  cycle-log proposals; the lane itself only ever consumes `agent1`.

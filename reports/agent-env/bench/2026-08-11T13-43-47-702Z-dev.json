@@ -1,0 +1,126 @@
+{
+  "bench_version": "1.0.0",
+  "lane": "dev",
+  "api": "https://api-dev.platinum.dev",
+  "template": "kortix-computer",
+  "git": "1cf6e7cfdb47",
+  "startedAt": "2026-08-11T13:43:47.702Z",
+  "finishedAt": "2026-08-11T13:43:48.419Z",
+  "total": 0,
+  "fatal": "NotFoundError: POST /v1/sandboxes → 404 [not_found]: template not found\n    at errorFromResponse (/Users/markokraemer/Projects/kortix/platinum-agentenv/packages/sdk-ts/src/errors.ts:129:34)\n    at request (/Users/markokraemer/Projects/kortix/platinum-agentenv/packages/sdk-ts/src/index.ts:860:15)\n    at async <anonymous> (/Users/markokraemer/Projects/kortix/platinum-agentenv/packages/sdk-ts/src/index.ts:910:34)\n    at async <anonymous> (/Users/markokraemer/Projects/kortix/platinum-agentenv/agentenv/bench/bench.ts:52:34)\n    at async runSpawnAndFriends (/Users/markokraemer/Projects/kortix/platinum-agentenv/agentenv/bench/bench.ts:93:31)",
+  "metrics": [
+    {
+      "id": "determinism",
+      "kind": "rate",
+      "value": 0,
+      "target": 1,
+      "weight": 0.2,
+      "score": 0,
+      "n": 5
+    },
+    {
+      "id": "spawn_cold_ms",
+      "kind": "latency_ms",
+      "value": null,
+      "target": 2000,
+      "weight": 0.15,
+      "score": 0,
+      "n": 0
+    },
+    {
+      "id": "fork_warm_ms",
+      "kind": "latency_ms",
+      "value": null,
+      "target": 1000,
+      "weight": 0.1,
+      "score": 0,
+      "n": 0
+    },
+    {
+      "id": "exec_roundtrip_ms",
+      "kind": "latency_ms",
+      "value": null,
+      "target": 150,
+      "weight": 0.1,
+      "score": 0,
+      "n": 0
+    },
+    {
+      "id": "file_read_1mb_ms",
+      "kind": "latency_ms",
+      "value": null,
+      "target": 500,
+      "weight": 0.05,
+      "score": 0,
+      "n": 0
+    },
+    {
+      "id": "snapshot_ms",
+      "kind": "latency_ms",
+      "value": null,
+      "target": 5000,
+      "weight": 0.05,
+      "score": 0,
+      "n": 0
+    },
+    {
+      "id": "stop_start_ms",
+      "kind": "latency_ms",
+      "value": null,
+      "target": 4000,
+      "weight": 0.1,
+      "score": 0,
+      "n": 0
+    },
+    {
+      "id": "burst_success",
+      "kind": "rate",
+      "value": null,
+      "target": 1,
+      "weight": 0.15,
+      "score": 0,
+      "n": 0
+    },
+    {
+      "id": "burst_p95_ms",
+      "kind": "latency_ms",
+      "value": null,
+      "target": 6000,
+      "weight": 0.1,
+      "score": 0,
+      "n": 0
+    }
+  ],
+  "detail": {
+    "determinism": [
+      {
+        "ok": false,
+        "note": "error:not_found"
+      },
+      {
+        "ok": false,
+        "note": "error:not_found"
+      },
+      {
+        "ok": false,
+        "note": "error:not_found"
+      },
+      {
+        "ok": false,
+        "note": "error:not_found"
+      },
+      {
+        "ok": false,
+        "note": "error:not_found"
+      }
+    ],
+    "spawn_cold_ms": [],
+    "fork_warm_ms": [],
+    "exec_roundtrip_ms": [],
+    "file_read_1mb_ms": [],
+    "snapshot_ms": [],
+    "stop_start_ms": [],
+    "burst_success": [],
+    "burst_p95_ms": []
+  }
+}

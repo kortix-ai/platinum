@@ -10,7 +10,7 @@ sandbox cloud: no flakiness, reliable in prod, scales on measured evidence.
 
 | Lane | Branch | API | Sandboxes | Profile | Consumer |
 | --- | --- | --- | --- | --- | --- |
-| Agent-1 | `agent-env/main` | `api-agent1.platinum.dev` | `*.sbx-agent1.platinum.dev` | `apps/api/.env.agent1` | the harness, not humans |
+| Agent-1 | `agent1` | `api-agent1.platinum.dev` | `*.sbx-agent1.platinum.dev` | `apps/api/.env.agent1` | the harness, not humans |
 
 Own Scaleway project, control plane (`agent1-cp`), sandbox hosts, Postgres,
 S3 namespace, dotenvx keypair — the same isolation `infra/env.sh check`
@@ -54,7 +54,7 @@ the project-wide `triggers_paused`, or disabling either trigger.
 - The harness holds **agent1 credentials only** (`kortix.yaml` v2 grants are
   deny-by-default; its `secrets:` list names only agent1 material). It
   cannot decrypt or reach dev/staging/prod.
-- Work lands on `agent-env/main` via change requests. Lane-proven fixes are
+- Work lands on `agent1` via change requests. Lane-proven fixes are
   *proposed* for `main` in cycle logs; a human carries them upstream. The
   harness never pushes to `main`/`staging`/`prod`.
 - Harness self-edits follow the platform guardrails: separate `harness:`

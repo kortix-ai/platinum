@@ -6,9 +6,9 @@ around the clock by the continual-harness agent (architecture:
 This runbook stands the lane up from zero. Pattern is copy-paste for
 `agent2..N`: replace `agent1` throughout.
 
-Everything repo-side is already wired on the `agent-env/main` branch:
+Everything repo-side is already wired on the `agent1` branch:
 `infra/env.sh` knows the `agent1` profile, `deploy-bundle.sh` maps
-`agent1-cp*`, `deploy-cp.yml` deploys pushes to `agent-env/main` into the
+`agent1-cp*`, `deploy-cp.yml` deploys pushes to `agent1` into the
 `Agent-1` GitHub Environment, `smoke.yml` accepts `agent1`, and
 `apps/api/.env.agent1` (ciphertext) carries the lane config with
 `REPLACE_AT_PROVISION` markers for the values created below.
@@ -62,7 +62,7 @@ Create environment `Agent-1` with:
 - secret `PT_SMOKE_TOKEN` — a lane API token for the authenticated smoke check
 - optional secret `CP_DEPLOY_SSH_KEY` — if not using the repo-wide deploy key
 
-Push to `agent-env/main` → tests → blue-green deploy → smoke, identical to
+Push to `agent1` → tests → blue-green deploy → smoke, identical to
 the other lanes.
 
 ## 4. Kortix Cloud (the harness itself)
@@ -84,7 +84,7 @@ kortix secrets set SCW_AGENT1_PROJECT_ID=<value>
 Then merge the `kortix.yaml` + `.kortix/` changes to the repo's default
 branch — **triggers and sessions are read from `main`**, so the harness goes
 live only when that merge lands. The lane's deploy branch stays
-`agent-env/main`; harness sessions check it out to operate the lane.
+`agent1`; harness sessions check it out to operate the lane.
 
 The 24/7 loop is two triggers (`kortix.yaml`):
 

@@ -35,7 +35,7 @@ feature branch -> pull request -> main -> staging -> prod
 | Development | `main` | `Development` | `https://api-dev.platinum.dev` | `https://dev.platinum.dev` | `apps/api/.env.dev` |
 | Staging | `staging` | `Staging` | `https://api-staging.platinum.dev` | `https://staging.platinum.dev` | `apps/api/.env.staging` |
 | Production | `prod` | `Production` | `https://api.platinum.dev` | `https://platinum.dev` | `apps/api/.env.prod` |
-| Agent-1 | `agent-env/main` | `Agent-1` | `https://api-agent1.platinum.dev` | — | `apps/api/.env.agent1` |
+| Agent-1 | `agent1` | `Agent-1` | `https://api-agent1.platinum.dev` | — | `apps/api/.env.agent1` |
 
 Agent-1 is the **agent-env lane**: a production-parallel cell operated 24/7 by
 the continual-harness agent (`agentenv/README.md`, `docs/agent-env.md`). It sits
