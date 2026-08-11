@@ -9,6 +9,20 @@ The repo ships ~50 reproducible live-verification scripts under `verify/`
 plus fault/load tooling under `infra/`. This skill is how you drive them
 **against a lane, with evidence**.
 
+## PlatinumBench first (the eval)
+
+```sh
+PT_TOKEN=… bun agentenv/bench/bench.ts --lane agent1 --gate
+```
+
+The bench (`agentenv/bench/README.md`) is the scorecard the whole loop
+optimizes: 0–100 against the versioned bar in `spec.ts`, determinism scored
+as all-or-nothing, baseline committed at `agentenv/bench/baseline.json`.
+Run it at the START and END of any cycle that touches performance,
+scheduling, or reliability — the delta is your progress number and belongs
+in the cycle log. A `--gate` failure at cycle start means the previous
+change regressed the lane: that finding outranks whatever you planned.
+
 ## The runner
 
 ```sh

@@ -8,6 +8,10 @@ merged CR).
 
 ## Ranked
 
+0. **PlatinumBench green and baselined on the lane.** `agentenv/bench/`
+   (spec.ts = the bar) run on agent1, `--save-baseline` committed, `--gate`
+   wired into every cycle. Bench score delta IS the cycle's progress metric;
+   every other objective justifies itself by which bench metric it moves.
 1. **Eliminate flakiness in the verification corpus.** Run each suite with
    `--repeat 5` on agent1; every script in the runner's flake table becomes a
    root-caused fix (race, ordering, timing assumption) — never a retry wrapper.

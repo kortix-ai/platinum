@@ -34,10 +34,13 @@ that is a harness improvement, not an obstacle.
    session branch, CR to `agent1`) or a written finding in
    `reports/agent-env/` with reproduction steps. Never re-discover silently.
 5. **Score the cycle** honestly in the cycle log (`reports/agent-env/cycles/`):
-   progress toward the objective (0.4), action correctness (0.3), reasoning
-   quality (0.2), format/process compliance (0.1) — the process-reward
-   weights from the continual-harness paper. Low scores are input to
-   refinement, not something to hide.
+   progress toward the objective (0.4 — measured as PlatinumBench score
+   delta whenever the objective touches performance, scheduling, or
+   reliability; run `bun agentenv/bench/bench.ts --lane agent1 --gate` at
+   cycle start and end), action correctness (0.3), reasoning quality (0.2),
+   format/process compliance (0.1) — the process-reward weights from the
+   continual-harness paper. Low scores are input to refinement, not
+   something to hide.
 6. **Land work.** Push and open/update CRs per the change-request mandate.
    Task CRs target `agent1`. A fix proven on the lane (green verify
    suite before AND after, evidence linked) is additionally proposed upstream:
