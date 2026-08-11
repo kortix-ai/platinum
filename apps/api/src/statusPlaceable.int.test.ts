@@ -70,16 +70,28 @@ afterAll(async () => {
 });
 beforeEach(async () => {
   if (!pg) return;
-  await pg`UPDATE hosts
-              SET cpu_total = 240, ram_total_mb = 386303, disk_total_gb = 6000,
-                  cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0,
-                  proxy_reachable = true, last_heartbeat = now(), state = 'ready'
-            WHERE id = ${H}`;
+  // Seed EXPLICITLY rather than leaning on the factory's defaults. An earlier
+  // version relied on makeHost + UPDATE and every "expect 0" case passed
+  // trivially because the row wasn't matching at all — the baseline was the
+  // only thing that caught it. A test that passes because nothing exists is
+  // exactly the failure mode this suite is about.
+  const n = await pg`
+    UPDATE hosts
+       SET cpu_total = 240, ram_total_mb = 386303, disk_total_gb = 6000,
+           cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0,
+           gpu_total = 0, gpu_allocated = 0,
+           proxy_reachable = true, last_heartbeat = now(), state = 'ready',
+           deleted_at = NULL
+     WHERE id = ${H} RETURNING id`;
+  if (n.length !== 1) throw new Error(`seed failed: host ${H} not present (${n.length} rows)`);
   await setMeta(HEALTHY);
 });
 
 dbTest('a healthy host is placeable — the baseline', async () => {
-  // Without this the rest could pass because nothing is ever placeable.
+  // LOAD-BEARING. Every other case asserts 0, so all of them pass if the row
+  // simply isn't there. This is the only test that proves the fixture is real.
+  const rows = await pg!`SELECT state, deleted_at FROM hosts WHERE id = ${H}`;
+  expect(rows.length).toBe(1);
   expect(await placeableCount()).toBe(1);
 });
 
