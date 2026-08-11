@@ -3629,8 +3629,30 @@ func handle(ctx context.Context, c hostCommand) {
 		// disk-full — never reached the error tracker and festered invisibly (the
 		// 2026-07-21 archive-storm went unseen for exactly this reason). Tagged by
 		// op so Better Stack groups them; obsFilterNoise drops the known-benign.
-		captureErr(fmt.Errorf("host-command %s failed: %s", c.Op, errMsg), "host-command",
-			map[string]string{"op": c.Op, "commandId": c.ID})
+		// ...but a TENANT's broken input is not an infra failure and must not page
+		// us. 2026-08-11: Kortix's template did FROM kortix/kortix-sandbox:selfhost-local,
+		// a tag that is not published, so every build died pulling THEIR base image:
+		//
+		//   Error: creating build container: initializing source
+		//   docker://kortix/kortix-sandbox:selfhost-local: reading manifest
+		//   selfhost-local in docker.io/kortix/kortix-sandbox:
+		//   requested access to the resource is denied
+		//
+		// 11 of these paged on-call in 70 minutes. The control plane already knew
+		// better — api/hosts.ts classifies it via isTenantBuildFault(errorMessage,
+		// buildLogs) and files it 'warn', unretried. But that judgement lived ONLY
+		// on the CP, while the page is raised HERE, so the two disagreed about the
+		// same failure and the noisy one won.
+		//
+		// The host holds the build output, so it can tell the difference itself.
+		// Keep the mirror narrow and keep it honest: only the tenant-input shapes,
+		// and only for build ops. Everything else — s3 deadlines, disk-full, podman
+		// broken on this host — still pages, which is why this call site exists
+		// (the 2026-07-21 archive storm festered invisibly without it).
+		if !isTenantBuildInputFault(c.Op, errMsg, result) {
+			captureErr(fmt.Errorf("host-command %s failed: %s", c.Op, errMsg), "host-command",
+				map[string]string{"op": c.Op, "commandId": c.ID})
+		}
 	}
 	body := map[string]any{
 		"commandId":    c.ID,
