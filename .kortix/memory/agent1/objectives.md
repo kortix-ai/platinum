@@ -28,19 +28,26 @@ publish every loss with an exact failure class. Bench findings become objectives
   4/4 green at p50 1.057s / p99 1.352s (commit `70426ef9`).
 - **reflink-full-copy caps the knee** (data dir not XFS reflink) — efficiency frontier.
 
-## TOP FINDING — incomplete recovery after consecutive saturation ramps
+## TOP FINDING — H1 recovery RTO exceeds the 120s bound under continued load
 
-Three identical public-edge L1 runs, deliberately back-to-back, degraded from a
-12/s knee to 12/s and then 8/s. At 8/s, p99 rose 2.392s → 2.867s → 7.111s;
-cold-spawn p50 rose 569ms → 569ms → 1.049s; runs 2–3 each needed one final
-reap. Every saturation failure was a fast HTTP 503 capacity refusal (750 total),
-with zero 525, TLS, socket, or timeout failures, and post-run liveness passed.
-This violates the H1 requirement for full recovery after saturation even though
-the lane remains usable. Add an explicit recovery-to-baseline RTO probe after the
-past-knee stage, then trace capacity-ticket release, async teardown/rootfs copies,
-and host queue depth until the knee and tails recover deterministically.
-Evidence: `reports/agent1/bench/2026-08-11T23-26-19-283Z-l1.json`,
-`2026-08-11T23-28-30-565Z-l1.json`, `2026-08-11T23-30-47-236Z-l1.json`.
+BENCH_VERSION 2 now measures recovery inside every saturated L1 run instead of
+inferring it from a later liveness request. The first live public-edge run reached a
+12/s knee. Its last healthy pre-knee stage sustained 8/s with p99 3.768s, goodput
+6.20/s, and zero errors. After the 12/s and 16/s saturation stages, six consecutive
+windows continued offering 8/s for the full recovery interval. None returned p99 and
+goodput within the fixed 25% tolerance with error rate no worse than baseline before
+120s. The last
+window ended at 121.7s with p99 5.079s versus the 4.710s limit; the worst reached p99
+16.515s, goodput 3.26/s, and six graceful HTTP 503 refusals. One teardown item was
+reaped and an independent create→exec→delete liveness check passed, so the lane is
+usable but full capacity recovery remains unproven.
+
+Next: instrument one identical run with capacity-ticket counts, sandbox state and
+delete completion age, rootfs copy/teardown queue depth, and host CPU/disk pressure.
+Root-cause the retained capacity or asynchronous teardown work, fix one mechanism, then
+rerun BENCH_VERSION 2; only close when recovery is sustained within the bound without
+regressing the knee or latency profiles.
+Evidence: `reports/agent1/bench/2026-08-11T23-44-40-884Z-l1.json`; commit `dd20e0a8`.
 
 ## Bring-up findings (2026-08-11, real bugs found standing up the agent1 cell e2e)
 
@@ -118,7 +125,7 @@ for `main`:
 9. **Alert independence.** alert-cron runs on the box it monitors (shared
    fate — proven blind in the 2026-08-08 incident). Move lane alerting off-box.
 10. **Coverage to 100%.** `bun agent1/bench/coverage.ts` is the matrix —
-    56% probed at seeding (8 bench + 21 verify of 52 flows), 11 missing,
+    56% probed (9 bench + 20 verify of 52 flows), 11 missing,
     12 partial. Every cycle that adds a probe moves a flow up; every limits
     run that finds a new failure mode adds a flow. Method: `agent1/METHOD.md`
     (autoresearch loop — one change, fixed measure, keep or revert).
@@ -127,6 +134,14 @@ for `main`:
     template for every lane.
 
 ## Done
+
+- **2026-08-12 — H1 saturation recovery became an explicit RTO guard.**
+  BENCH_VERSION 2 sustains the last healthy pre-knee offered rate after the ramp and
+  requires p99 and goodput to return within the fixed 25% baseline tolerance with error
+  rate no worse than baseline. It publishes every recovery window and either an RTO or explicit timeout;
+  passing low-rate liveness can no longer hide degraded capacity. Unit invariant tests:
+  9/9 benchmark tests green. First live result exposed the active >120s recovery gap in
+  `reports/agent1/bench/2026-08-11T23-44-40-884Z-l1.json`. Commit: `dd20e0a8`.
 
 - **2026-08-12 — Cloudflare 525 finding retired with classified evidence.** The
   benchmark rewrite had removed the old `edgeRetries` field, making the objective

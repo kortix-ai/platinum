@@ -86,7 +86,15 @@ story = horizontal (add hosts) + efficiency (reflink fix).
 **Repeated-saturation baseline (2026-08-12):** three consecutive identical public-edge
 L1 runs produced knees 12/s, 12/s, then 8/s and 8/s p99 2.392s, 2.867s, then 7.111s.
 All 750 failed requests were graceful HTTP 503 capacity refusals; zero 525/network/
-timeout failures; liveness recovered. Saturation-recovery RTO is now the active gap.
+timeout failures; liveness recovered.
+**Saturation-recovery bound (BENCH_VERSION 2, 2026-08-12):** one L1 run reached a
+12/s knee with an error-free 8/s pre-knee baseline (p99 3.768s, goodput 6.20/s), then
+sustained that same 8/s load after saturation. None of six consecutive recovery windows
+returned p99/goodput within the fixed 25% baseline tolerance with error rate no worse
+than baseline before the
+120s bound; the last window ended at 121.7s with p99 5.079s versus a 4.710s limit, and
+the worst window reached p99 16.515s plus six graceful 503s. Post-run create→exec→delete
+liveness passed. Saturation-recovery RTO under continued customer load is the active gap.
 
 ## 7. Credibility — the proof (or it's benchmarketing)
 

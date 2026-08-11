@@ -74,6 +74,11 @@ conflict with anything else, his words win. **Append here every time he speaks.*
     episodic/semantic/procedural. AND build the stress + adversarial autonomous loop
     using the smartest models to attack the system in every aspect for absolute
     robustness/stability.
+23. **Run one bounded autonomous goal cycle per supervisor invocation.** Load the
+    persistent brain first, do exactly one highest-leverage measure/break/fix/benchmark
+    action end-to-end on the isolated agent1 lane, document all evidence, commit only
+    to `agent1`, then exit so the supervisor can invoke the next cycle. *"You run one
+    cycle now, autonomously, then exit (a supervisor re-invokes you forever)."*
 
 ## Constraints he's set (safety envelope)
 

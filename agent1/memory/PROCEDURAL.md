@@ -8,6 +8,7 @@ How to do the recurring things. Update when a procedure changes or a gotcha is l
 export PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN)   # lane admin token
 bun agent1/bench/run.ts --lane agent1 --layer liveness                 # 30s create→exec→delete gate
 bun agent1/bench/run.ts --lane agent1 --layer l1 --samples 8 --hold 12 # L1 perf + scale ramp → knee
+bun agent1/bench/run.ts --lane agent1 --layer l1 --recovery-timeout 120 # includes H1 recovery RTO
 bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rate 2 --duration 120
 ```
 - Output is a **capacity profile** (tails + knee + RTO), never a score → `reports/agent1/bench/*.json`.
@@ -15,6 +16,11 @@ bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rat
   operations) and `requestFailures` (raw HTTP/transport failures). Treat `http_525`,
   `network`, and `timeout` as edge-path findings; semantic 503 capacity refusal remains
   a measured saturation result, never a reason to hide or rerun a sample.
+- BENCH_VERSION 2 measures H1 recovery after the past-knee ramp by repeatedly sustaining
+  the last healthy pre-knee rate. Recovery requires p99 and goodput within 25% of their
+  pre-knee values and an error rate no worse than baseline. `recovery.rtoSec=null` means
+  the invariant was not proven before `recovery.timeoutSec`; a passing liveness probe
+  afterward proves usability, not full capacity recovery.
 - Chaos cases: `host-agent-kill`, `vsock-partition`, `cp-restart`, `disk-pressure`,
   `node-reboot`, `host-agent-restart`. Chaos is **agent1-only by construction** (injects
   real host faults). Add new cases in `bench/chaos.ts` `FAULTS`.
@@ -67,3 +73,6 @@ bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rat
 - Consecutive no-cooldown saturation ramps can expose recovery decay that an isolated
   run misses. Preserve the sequence and report the knee/tails of every run; do not
   average them or insert an undocumented cooldown.
+- Do not substitute a single low-rate liveness request for H1 recovery. A lane can pass
+  create→exec→delete while its supported pre-knee load still has degraded tails or
+  capacity refusals; use the L1 `recovery` windows and their explicit RTO bound.

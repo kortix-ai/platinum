@@ -143,3 +143,25 @@ evidence: pre-hardening `reports/agent1/bench/2026-08-11T23-21-06-042Z-l1.json`;
 classified runs `2026-08-11T23-26-19-283Z-l1.json`,
 `2026-08-11T23-28-30-565Z-l1.json`, `2026-08-11T23-30-47-236Z-l1.json`;
 `bun test agent1/bench` = 7 pass / 0 fail; commit `7c963405`.
+
+### 2026-08-12 01:49 · Turned saturation recovery into a measured RTO and proved the 120s bound fails
+what: bumped PlatinumBench to BENCH_VERSION 2 and added an H1 recovery phase after the
+past-knee ramp. It repeatedly sustains the last healthy pre-knee rate without an idle
+cooldown and only declares recovery when p99 and goodput return within 25% of baseline
+and error rate is no worse than baseline. The raw report records every window, failure reason, and either
+RTO or an explicit timeout. Added invariant tests and upgraded the H1 coverage entry
+from a thin verify probe to a benchmark measurement.
+why: three earlier back-to-back runs showed a degrading knee, but a later low-rate
+liveness pass could not quantify full capacity recovery or bound the failure. Reliability
+claims need an RTO under continued customer load, not merely proof that one request works.
+outcome: benchmark hardening kept; platform finding remains open. The live public-edge
+run reached a 12/s knee with an error-free 8/s baseline (p99 3.768s, goodput 6.20/s).
+All six 8/s recovery windows failed the fixed envelope through the 120s bound; the last
+ended at 121.7s with p99 5.079s versus a 4.710s limit, while the worst hit p99 16.515s,
+goodput 3.26/s, and six graceful 503s. The run reaped one teardown item. Independent
+create→exec→delete liveness passed and public `/health` returned 200, so agent1 remained
+usable. `bun test agent1/bench` passed 9/9 and the runner compiled.
+evidence: command `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun
+agent1/bench/run.ts --lane agent1 --layer l1`; report
+`reports/agent1/bench/2026-08-11T23-44-40-884Z-l1.json`; liveness command with
+`--layer liveness` = PASS; commit `dd20e0a8`.
