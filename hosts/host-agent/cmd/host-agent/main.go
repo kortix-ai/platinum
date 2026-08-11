@@ -652,6 +652,14 @@ func main() {
 	// Init S3 client for cross-host archive offload. Optional — if env vars
 	// aren't set we keep the local-only behaviour. Logged either way so
 	// the operator can see whether offload is on without grepping config.
+	// Prove the data root can FICLONE before anything asks it to. Since #596 the
+	// backup path clones a LIVE rootfs with no pause, so reflink is the only safe
+	// way to copy it and there is deliberately no fallback — which means a host on
+	// the wrong filesystem has no backups at all while looking entirely healthy.
+	// Boot is the one moment that fact can be stated once instead of rediscovered
+	// hourly, one failed customer backup at a time.
+	probeReflinkCapable(dataRoot)
+
 	if cfg := s3.FromEnv(); cfg.Enabled() {
 		c, err := s3.New(cfg)
 		if err != nil {
@@ -1225,6 +1233,16 @@ func register() (string, error) {
 			// Caught by a real cross-host e2e, where the second dev host had not
 			// been rolled yet.
 			"netPolicyV": netPolicyVersion,
+			// Whether sandbox.backup can work here at all, proven at boot by
+			// cloning a file the same way the backup does (reflinkprobe.go).
+			//
+			// Inside `metadata` rather than top-level, unlike secretsV/casTrashV:
+			// those are REPLACED by the control plane so a rolled-back agent can
+			// lose a capability it no longer has, whereas this one describes the
+			// FILESYSTEM, not the binary. A rolled-back agent is still sitting on
+			// the same disk, so a merged key that cannot fall is correct — and an
+			// older agent that never sends it must not read as "cannot reflink".
+			"reflinkCapable": reflinkCapable.Load(),
 		},
 	}
 	// Provider provenance — populated by host-install.sh from the cloud
