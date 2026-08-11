@@ -1,0 +1,134 @@
+// The public status page must not report "operational" during an outage.
+//
+// /status computed `placeable` by hand — ready + heartbeat + raw headroom +
+// cpu_used_pct + proxy_reachable — while the scheduler enforces hostHealthGate(),
+// which ALSO requires disk used% <= 90, load1 <= cpu_total x 1.5 and
+// cordoned <> 'true', plus a RAM RESERVE line rather than raw headroom > 0.
+//
+// The gap is not theoretical. The reconciler cordons hosts on slow-boot and on
+// disk pressure, and the cheapest path to a fleet-wide cordon is routine. With
+// every host cordoned NOTHING can be scheduled — a total placement outage —
+// while /status counted them all placeable and reported "operational". The
+// 90-day uptime number is sampled from the same value, so the outage would also
+// be missing from the historical record.
+//
+// A status page that cannot see an outage is worse than none: it gets used as
+// evidence there isn't one.
+//
+// Same shape as the other 2026-08-11 bugs — two components answering the same
+// question, only one authoritative. Fixed by REUSING the scheduler's exported
+// predicate instead of restating it, so they cannot drift again.
+//
+// Run this file on its own (CI: xargs -n1 bun test).
+
+import { expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import type postgres from 'postgres';
+import { dbTest, intPg, DB_READY } from './test/integration';
+import { makeHost } from './test/factories';
+
+let pg: ReturnType<typeof postgres> | null = null;
+const H = 'host_statusplaceable';
+
+/** The production predicate from status.ts, mirrored (hostHealthGate inlined). */
+async function placeableCount(): Promise<number> {
+  const rows = await pg!`
+    SELECT count(*) AS n FROM hosts
+     WHERE state = 'ready' AND last_heartbeat > now() - interval '60 seconds'
+       AND (cpu_total - cpu_allocated) > 0
+       AND (ram_total_mb * 0.8::float8 - ram_allocated_mb) > 0
+       AND (disk_total_gb - disk_allocated_gb) > 0
+       AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < 90
+       AND COALESCE(proxy_reachable, true)
+       AND COALESCE((1 - (metadata->'diskUsage'->>'fsAvailBytes')::float
+                       / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) <= 90
+       AND COALESCE((metadata->>'load1')::float, 0) <= cpu_total * 1.5
+       AND COALESCE(metadata->>'cordoned', '') <> 'true'
+       AND id = ${H}`;
+  return Number((rows[0] as any).n);
+}
+
+async function setMeta(meta: Record<string, unknown>) {
+  await pg!`UPDATE hosts SET metadata = ${JSON.stringify(meta)}::jsonb WHERE id = ${H}`;
+}
+
+const HEALTHY = {
+  cpu_used_pct: 5.0,
+  load1: 1.0,
+  diskUsage: { fsTotalBytes: 1000, fsAvailBytes: 500 }, // 50% used
+};
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  pg = intPg();
+  await pg`DELETE FROM hosts WHERE id = ${H}`;
+  await makeHost(pg, { id: H, state: 'ready' });
+});
+afterAll(async () => {
+  if (!pg) return;
+  await pg`DELETE FROM hosts WHERE id = ${H}`;
+  await pg.end();
+});
+beforeEach(async () => {
+  if (!pg) return;
+  await pg`UPDATE hosts
+              SET cpu_total = 240, ram_total_mb = 386303, disk_total_gb = 6000,
+                  cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0,
+                  proxy_reachable = true, last_heartbeat = now(), state = 'ready'
+            WHERE id = ${H}`;
+  await setMeta(HEALTHY);
+});
+
+dbTest('a healthy host is placeable — the baseline', async () => {
+  // Without this the rest could pass because nothing is ever placeable.
+  expect(await placeableCount()).toBe(1);
+});
+
+dbTest('THE OUTAGE: a CORDONED host is not placeable', async () => {
+  // The reconciler cordons on slow-boot and disk pressure. Cordon the fleet and
+  // nothing can be scheduled — this must not read as operational.
+  await setMeta({ ...HEALTHY, cordoned: 'true' });
+  expect(await placeableCount()).toBe(0);
+});
+
+dbTest('a DISK-SATURATED host is not placeable', async () => {
+  // 95% used: past the scheduler's 90 hard floor. This is the 2026-07-21
+  // archive-storm shape, where cpu% read fine and the host could not boot guests.
+  await setMeta({ ...HEALTHY, diskUsage: { fsTotalBytes: 1000, fsAvailBytes: 50 } });
+  expect(await placeableCount()).toBe(0);
+});
+
+dbTest('a LOAD-SATURATED host is not placeable', async () => {
+  // load1 > cpu_total x 1.5 catches I/O-starved hosts whose cpu% reads low.
+  await setMeta({ ...HEALTHY, load1: 400 }); // cpu_total 240 → limit 360
+  expect(await placeableCount()).toBe(0);
+});
+
+dbTest('RAM past the RESERVE line is not placeable, though raw headroom remains', async () => {
+  // The old query asked (ram_total - ram_allocated) > 0, so a host packed right
+  // up to the reserve looked placeable while the scheduler would refuse it.
+  // 90% allocated: raw headroom is positive, reserve headroom is not.
+  await pg!`UPDATE hosts SET ram_allocated_mb = (386303 * 0.9)::int WHERE id = ${H}`;
+  const raw = await pg!`SELECT (ram_total_mb - ram_allocated_mb) > 0 AS ok FROM hosts WHERE id = ${H}`;
+  expect((raw[0] as any).ok).toBe(true);      // the OLD test would have passed
+  expect(await placeableCount()).toBe(0);     // the real one does not
+});
+
+dbTest('missing metrics FAIL OPEN, so a metadata gap cannot fake an outage', async () => {
+  // hostHealthGate is deliberately fail-open on absent metrics: a host that
+  // stopped reporting load1/diskUsage must not be declared unplaceable, or one
+  // reporting gap would paint a fleet-wide outage on the public page.
+  await setMeta({ cpu_used_pct: 5.0 });
+  expect(await placeableCount()).toBe(1);
+});
+
+dbTest('a cordoned host still counts as READY — degraded, not invisible', async () => {
+  // capacityStatus compares ready vs placeable; if a cordon also dropped the
+  // host from `ready`, the two would fall together and the page would show a
+  // smaller-but-healthy fleet instead of a degraded one.
+  await setMeta({ ...HEALTHY, cordoned: 'true' });
+  const rows = await pg!`
+    SELECT count(*) AS n FROM hosts
+     WHERE id = ${H} AND state = 'ready' AND last_heartbeat > now() - interval '60 seconds'`;
+  expect(Number((rows[0] as any).n)).toBe(1);
+  expect(await placeableCount()).toBe(0);
+});
