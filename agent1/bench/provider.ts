@@ -97,10 +97,18 @@ export class PlatinumProvider implements Provider {
     return s.d?.snapshot_id ?? s.d?.id ?? null;
   }
   async stopStart(id: string): Promise<void> {
-    const st = await this.j("POST", `/v1/sandboxes/${id}/stop`, { waitForStopped: true, waitTimeoutMs: 120_000 }, 130_000);
+    // The public REST contract takes wait controls as query parameters. Sending
+    // SDK-style camelCase fields in the JSON body makes /stop return as soon as
+    // it has claimed `stopping`; the immediate /start then races that transition
+    // and deterministically returns 409. That measured a client bug, not the
+    // platform's waited stop/start path.
+    const wait = "wait_timeout_ms=60000";
+    const st = await this.j("POST", `/v1/sandboxes/${id}/stop?wait_for_state=stopped&${wait}`, {}, 70_000);
     if (st.status >= 400) throw Object.assign(new Error(`stop ${st.status}`), { status: st.status });
-    const sr = await this.j("POST", `/v1/sandboxes/${id}/start`, { waitForRunning: true, waitTimeoutMs: 120_000 }, 130_000);
+    if (st.d?.state !== "stopped") throw Object.assign(new Error(`stop ended in ${st.d?.state ?? "unknown"}`), { status: 598 });
+    const sr = await this.j("POST", `/v1/sandboxes/${id}/start?wait_for_state=running&${wait}`, {}, 70_000);
     if (sr.status >= 400) throw Object.assign(new Error(`start ${sr.status}`), { status: sr.status });
+    if (sr.d?.state !== "running") throw Object.assign(new Error(`start ended in ${sr.d?.state ?? "unknown"}`), { status: 598 });
   }
   async destroy(id: string): Promise<void> { await this.j("DELETE", `/v1/sandboxes/${id}`, undefined, 30_000); }
   async list(): Promise<string[]> {
