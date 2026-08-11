@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -126,8 +127,39 @@ func obsIsNoise(s string) bool {
 
 // captureErr reports a non-fatal error with a "where" label and optional tags.
 // No-op when disabled or err is nil, so call sites stay clean.
+//
+// IT ALSO LOGS LOCALLY, and that is not redundant. An alert with no trace on the
+// host is an alert nobody can act on: Better Stack shows the message and the
+// "where" tag, and the operator then has to reconstruct what the host was doing
+// from a journal that never mentions the event. Every investigation on
+// 2026-08-11 hit this — an alert reported a 107,082 ms reflink and the exact
+// value appeared in NO journal on ANY host, because this function reported it
+// and said nothing where it happened.
+//
+// Logged BEFORE the report, so a Sentry transport that blocks, drops, or is
+// disabled still leaves the trace. When obs is disabled the log is the only
+// record there will ever be, which is precisely when it matters most — so the
+// obsEnabled check below deliberately does not gate it.
 func captureErr(err error, where string, kv map[string]string) {
-	if !obsEnabled || err == nil {
+	if err == nil {
+		return
+	}
+	// Sorted so the same event always prints its tags in the same order —
+	// greppable across hosts, and diffable between two occurrences.
+	keys := make([]string, 0, len(kv))
+	for k := range kv {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var tags strings.Builder
+	for _, k := range keys {
+		tags.WriteString(" ")
+		tags.WriteString(k)
+		tags.WriteString("=")
+		tags.WriteString(kv[k])
+	}
+	log.Printf("[host-agent] ALERT where=%s err=%v%s", where, err, tags.String())
+	if !obsEnabled {
 		return
 	}
 	hub := sentry.CurrentHub().Clone()
