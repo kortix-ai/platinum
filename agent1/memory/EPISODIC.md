@@ -102,3 +102,24 @@ smartest models to attack the system in every aspect for absolute robustness/sta
 outcome: `kortix validate` green; loop now has harness (fix) + adversary (break) +
 reflector (refine) — the colony from SEMANTIC.md §2. Goes live on merge to `main`.
 evidence: kortix.yaml agents.adversary + triggers.agent1-adversary; this commit.
+
+### 2026-08-12 · Corrected and locked the waited stop/start benchmark probe
+what: ran the full live L1 profile on agent1, reproduced `stop_start` at 0/4, then
+traced the provider against the REST route. The benchmark sent SDK-style
+`waitForStopped`/`waitTimeoutMs` JSON fields, while the API only accepts
+`wait_for_state`/`wait_timeout_ms` query parameters. `/stop` therefore returned
+`stopping` immediately and the next `/start` deterministically raced into 409. Changed
+the provider to use the REST query contract, require the exact terminal states, and
+added two regression tests. No service deploy was needed because the defect was wholly
+in the local benchmark driver.
+why: this was the ranked top finding and a false platform failure corrupts the capacity
+profile, sends the goal loop toward the wrong fix, and weakens every reliability claim.
+outcome: kept. Before L1: stop/start 0/4, error rate 1.0. After identical L1: 4/4,
+p50 1056.77ms, p99 1351.68ms; scale knee remained 16 creates/sec. The saturation ramp
+left one teardown item which the benchmark reaped; a post-run live create→exec→delete
+liveness check passed. Lane remained usable.
+evidence: command `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun
+agent1/bench/run.ts --lane agent1 --layer l1`; before
+`reports/agent1/bench/2026-08-11T23-08-22-815Z-l1.json`; after
+`reports/agent1/bench/2026-08-11T23-12-21-893Z-l1.json`; `bun test
+agent1/bench/provider.test.ts` = 2 pass / 0 fail; commit `70426ef9`.

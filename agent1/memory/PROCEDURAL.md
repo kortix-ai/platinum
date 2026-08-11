@@ -55,5 +55,8 @@ bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rat
 - Caddy origin must use a **Cloudflare Origin Certificate**, not `tls internal` (525 under load).
 - `/var/platinum/data` on ext4 = reflink-refused full-copy on every clone → caps the knee.
   Put it on XFS reflink.
+- Public REST lifecycle waits are query parameters (`wait_for_state` and
+  `wait_timeout_ms`), not SDK-style camelCase JSON fields. A body-only wait returns the
+  transitional state immediately and can make the next lifecycle operation race into 409.
 - `bun build <multiple files>` needs `--outdir`; compile-check files one at a time.
 - Long SSH-launched jobs die on channel close despite `nohup` → use `systemd-run --unit=… --collect`.

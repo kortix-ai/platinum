@@ -21,7 +21,7 @@ export const FLOWS: Flow[] = [
   { area: "lifecycle", flow: "create → running (cold)", status: "bench", probe: "bench:spawn_cold_ms" },
   { area: "lifecycle", flow: "exec roundtrip", status: "bench", probe: "bench:exec_roundtrip_ms" },
   { area: "lifecycle", flow: "runCode python/node/bash", status: "partial", probe: "verify/e2e-30.sh", notes: "per-lang determinism not scored" },
-  { area: "lifecycle", flow: "stop/start (waited)", status: "bench", probe: "bench:stop_start_ms", notes: "2026-08-11: found dropped socket on held stop POST (dev)" },
+  { area: "lifecycle", flow: "stop/start (waited)", status: "bench", probe: "bench:stop_start_ms", notes: "2026-08-12: REST query wait contract locked; live L1 4/4 green" },
   { area: "lifecycle", flow: "pause/resume aliases", status: "missing" },
   { area: "lifecycle", flow: "delete + capacity release", status: "verify", probe: "verify/e2e-deep.sh", notes: "capacity-leak checks" },
   { area: "lifecycle", flow: "auto-stop/auto-archive/auto-delete (ephemeral TTLs)", status: "missing", notes: "needs clock-driven probe" },

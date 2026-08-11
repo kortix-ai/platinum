@@ -80,8 +80,9 @@ per-sandbox isolation overhead, **failover RTO/RPO**, honest end-to-end-under-ch
 start. Every competitor headline is a warm/snapshot best-case; measured reality is 5–10×
 (e2b ~717ms, Daytona ~742ms measured). We win by publishing the honest number.
 **Our first honest baseline (agent1, 1 EM-B130E):** cold_spawn p50 602ms/p99 762ms,
-exec_rtt p50 67ms, fork p50 125ms, scale knee 16 creates/sec, host-agent-kill RTO 3.7s /
-0 lost / invariant held. Scale story = horizontal (add hosts) + efficiency (reflink fix).
+exec_rtt p50 67ms, fork p50 125ms, waited stop/start p50 1.057s/p99 1.352s,
+scale knee 16 creates/sec, host-agent-kill RTO 3.7s / 0 lost / invariant held. Scale
+story = horizontal (add hosts) + efficiency (reflink fix).
 
 ## 7. Credibility — the proof (or it's benchmarketing)
 

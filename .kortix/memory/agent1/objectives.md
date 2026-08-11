@@ -23,7 +23,9 @@ p95 24s tail is the opening. Green-field wedge: exec-RTT, fork-under-load, **RTO
 
 Loop's job: drive every §4 flow, push each frontier out, guard every fix, and
 close the platform↔public gap (the 525). Bench findings become objectives:
-- **stop_start errors 3/3** in the L1 run (held-stop socket drop) — real bug.
+- **stop_start false failure retired:** the driver sent SDK-style wait fields in the
+  JSON body although the public REST contract takes query parameters. Corrected L1 is
+  4/4 green at p50 1.057s / p99 1.352s (commit `70426ef9`).
 - **reflink-full-copy caps the knee** (data dir not XFS reflink) — efficiency frontier.
 
 ## TOP FINDING — intermittent Cloudflare→origin 525 under load
@@ -82,15 +84,6 @@ for `main`:
 
 ## Ranked
 
--1. **FINDING (2026-08-11, dev): `stop(waitForStopped)` drops the held POST
-   socket** — surfaced by PlatinumBench's first live run
-   (`reports/agent1/bench/2026-08-11T13-43-*.json`). The long-held
-   response path (`waitForStopped`/`waitTimeoutMs`) dies with
-   "socket connection was closed unexpectedly" — suspect idle-timeout in the
-   edge path (Vercel rewrite / Cloudflare / Caddy `flush_interval`) or CP
-   drain. Reproduce, root-cause, fix on the lane, prove via bench
-   `stop_start_ms` going green. This is a customer-visible API contract
-   breach on a shared code path — it outranks everything below.
 0. **PlatinumBench green and baselined on the lane.** `agent1/bench/`
    run every cycle; progress = frontier movement in the capacity profile
    (tails / knee / RTO-RPO), never a 0-100 score. Every objective justifies
@@ -135,4 +128,12 @@ for `main`:
 
 ## Done
 
-(nothing yet — entries move here with proof links)
+- **2026-08-12 — waited stop/start probe corrected and locked.** Root cause was
+  benchmark-side: `provider.ts` sent `waitForStopped`/`waitTimeoutMs` in a JSON body,
+  so `/stop` returned `stopping` immediately and `/start` raced it into 409. The driver
+  now uses `wait_for_state`/`wait_timeout_ms` query parameters and rejects a 200 that
+  misses the requested terminal state. Before: 0/4, error rate 1.0
+  (`reports/agent1/bench/2026-08-11T23-08-22-815Z-l1.json`). After: 4/4, p50
+  1056.77ms, p99 1351.68ms, scale knee unchanged at 16/s
+  (`reports/agent1/bench/2026-08-11T23-12-21-893Z-l1.json`). Regression tests: 2/2.
+  Commit: `70426ef9`.
