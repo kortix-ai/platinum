@@ -66,9 +66,11 @@ async function seed(id: string, o: { state: string; archived?: boolean; snapshot
             ${archived ? 'prod/archives/x.tar.zst' : null}, NOW())`;
   for (let i = 0; i < snapshots; i++) {
     await pg!`
-      INSERT INTO snapshots (id, sandbox_id, org_id, manifest_key, created_at)
-      VALUES (${`snap_${id}_${i}`}, ${id}, ${ORG},
-              ${`local:///var/platinum/data/snapshots/${id}/snap_${i}`}, NOW())`;
+      INSERT INTO snapshots (id, sandbox_id, manifest_key, manifest_signature,
+                             size_bytes, unique_bytes, created_at)
+      VALUES (${`snap_${id}_${i}`}, ${id},
+              ${`local:///var/platinum/data/snapshots/${id}/snap_${i}`},
+              'sig', 1024, 1024, NOW())`;
   }
 }
 
@@ -132,13 +134,18 @@ dbTest('a RUNNING sandbox is never reaped, with or without snapshots', async () 
   expect(await reapSnapshotsFor([a, b])).toEqual([]);
 });
 
-dbTest('snapshot rows protect the dir even when the sandbox row is GONE', async () => {
-  // Ownership lives in the snapshots table. A sandbox row can be hard-deleted
-  // while its snapshots remain addressable, and the dir is still the only copy.
-  const id = `${PREFIX}orphan_rows`;
+dbTest('a hard-deleted sandbox takes its snapshot rows with it, and the dir IS reaped', async () => {
+  // snapshots.sandbox_id is ON DELETE CASCADE, so a hard-deleted sandbox cannot
+  // leave orphan rows behind. That makes the reap correct here — there is
+  // nothing left that could reference the dir — and it is worth pinning,
+  // because it is exactly the case where "protect anything with rows" would
+  // otherwise look like it leaks disk forever.
+  const id = `${PREFIX}hard_deleted`;
   await seed(id, { state: 'archived', archived: true, snapshots: 1 });
   await pg!`DELETE FROM sandboxes WHERE id = ${id}`;
-  expect(await reapSnapshotsFor([id])).toEqual([]);
+  const left = await pg!`SELECT id FROM snapshots WHERE sandbox_id = ${id}`;
+  expect(left.length).toBe(0);              // cascaded
+  expect(await reapSnapshotsFor([id])).toEqual([id]);
 });
 
 dbTest('mixed batch: only the genuinely orphaned dirs come back', async () => {
