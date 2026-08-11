@@ -34,8 +34,25 @@ import { isReadOnlyDbError } from '../dbErrors';
 // Hardcoded on purpose (no new env knobs). 4 attempts over ~230ms: long enough
 // for the pooler to route us somewhere else several times, short enough that the
 // 10s reconciler tick and an inbound HTTP request both still finish inside it.
-const ATTEMPTS = 4;
-const BACKOFF_MS = [20, 60, 150];
+// MEASURED, not guessed. Within an hour of shipping the 4-attempt version, prod
+// logged 40 recovered / 25 exhausted in three minutes. Each attempt is routed
+// independently, so an exhaustion is p^ATTEMPTS: 25/65 = 0.38 = p^4 puts p, the
+// share of pooler backends refusing writes, at ~0.78. FOUR attempts is simply
+// too few against a majority-bad pool — it left ~8 hard failures a minute
+// reaching callers (heartbeats, command polls, the reconciler).
+//
+// At p=0.78: 4 attempts -> 38% fail, 8 -> 14%, 12 -> 5%. Eight is where the
+// curve stops paying: the added tail latency (~1.3s worst case) is still under
+// the callers' own timeouts, and doubling again would buy 9 points for another
+// two seconds.
+//
+// This is TOLERANCE, NOT A CURE. p=0.78 means most of PlanetScale's pooler
+// backends are serving a read-only node on a healthy primary — their bug, and
+// the exhaustion message says so, so nobody reads a raised attempt count as
+// "handled". If exhaustions persist at these depths the answer is an incident
+// with the provider, not more retries.
+export const ATTEMPTS = 8;
+const BACKOFF_MS = [20, 60, 150, 200, 200, 250, 300];
 
 /** Retry counters, so pooler misrouting is a NUMBER instead of a log grep. */
 export const readOnlyRetryStats = { retries: 0, recovered: 0, exhausted: 0 };

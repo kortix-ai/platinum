@@ -6,7 +6,7 @@
 // cannot be re-executed), which is why the retry must rebuild per attempt.
 
 import { test, expect, describe, beforeEach } from 'bun:test';
-import { withReadOnlyRetry, readOnlyRetryStats } from './readOnlyRetry';
+import { withReadOnlyRetry, readOnlyRetryStats , ATTEMPTS } from './readOnlyRetry';
 
 /** SQLSTATE 25006 exactly as postgres.js surfaces it — verified against a real
  *  PostgreSQL 16: PostgresError, code is the STRING '25006', message from
@@ -94,7 +94,7 @@ describe('retries a read-only backend', () => {
   test('drizzle path: unsafe() failing 3x still succeeds on the 4th', async () => {
     const { sql, calls } = wrap([roErr('INSERT'), roErr('INSERT'), roErr('INSERT'), 'ok']);
     expect((await sql.unsafe('INSERT INTO t VALUES (1)', [])).value).toBe('ok');
-    expect(calls.executed).toBe(4);
+    expect(calls.executed).toBe(4); // fails 3x, succeeds on the 4th — independent of ATTEMPTS
   });
 
   test('the .values() chain drizzle uses is replayed onto each fresh attempt', async () => {
@@ -144,15 +144,17 @@ describe('does NOT retry anything else', () => {
 });
 
 describe('exhaustion fails loudly and differently', () => {
-  test('after 4 attempts it throws a message that redirects the operator', async () => {
-    const { sql, calls } = wrap([roErr(), roErr(), roErr(), roErr(), 'ok']);
+  test('after ATTEMPTS attempts it throws a message that redirects the operator', async () => {
+    // Every attempt refused, sized to ATTEMPTS so raising the depth can never
+    // silently turn this into a success case (it did, at 4 -> 8).
+    const { sql, calls } = wrap([...Array(ATTEMPTS).fill(null).map(() => roErr()), 'ok']);
     const caught = await rejection(sql`UPDATE t SET n = 1`);
-    expect(calls.executed).toBe(4);
+    expect(calls.executed).toBe(ATTEMPTS);
 
     // It must NOT read like the ordinary error — that wording sent us to
     // pg_stat_activity for 15 minutes while the pool was healthy.
     expect(caught.message).not.toBe('cannot execute UPDATE in a read-only transaction');
-    expect(caught.message).toContain('EXHAUSTED after 4 attempts');
+    expect(caught.message).toContain('EXHAUSTED after ' + ATTEMPTS + ' attempts');
     expect(caught.message).toContain('NOT CONNECTION SATURATION');
     expect(caught.message).toContain('pg_is_in_recovery');
     expect(caught.poolerReadOnlyExhausted).toBe(true);
@@ -165,7 +167,7 @@ describe('exhaustion fails loudly and differently', () => {
   test('it terminates — a whole-cluster failover cannot loop forever', async () => {
     const { sql, calls } = wrap(Array.from({ length: 50 }, () => roErr()));
     expect((await rejection(sql`UPDATE t SET n = 1`)).message).toContain('EXHAUSTED');
-    expect(calls.executed).toBe(4);
+    expect(calls.executed).toBe(ATTEMPTS);
   });
 });
 
