@@ -4598,6 +4598,12 @@ func reserveIPsFromLiveCH() {
 			usedIPs[oct] = true
 			reserved++
 		}
+		// Remember that a LIVE VM holds this one, not merely that it is taken.
+		// reserveIPsFromStoppedSnaps runs next and needs to tell the two apart:
+		// a stopped box may name this address in its stale stop-meta, and
+		// recording it as an owner would license its resume to evict the running
+		// VM. See liveHeldIP.
+		liveHeldIP[oct] = struct{}{}
 		ipMu.Unlock()
 	}
 	log.Printf("[host-agent] reserved %d in-use guest IP(s) from live hypervisors before recovery", reserved)
@@ -4656,6 +4662,17 @@ func reserveIPsFromLiveCH() {
 // path in api/sandboxes.ts), which preserves their memory image on another host.
 var stoppedIPOwner = map[int]map[string]struct{}{}
 
+// liveHeldIP is the set of pool indices a RUNNING hypervisor held at recovery,
+// filled by reserveIPsFromLiveCH (which runs first) and read by
+// reserveIPsFromStoppedSnaps (which runs second). Guarded by ipMu.
+//
+// usedIPs alone cannot answer the question that matters here. It says "taken";
+// it does not say "taken by something that is running right now". Both
+// reservation passes set it, so by the time the stopped pass looks, a live VM's
+// address and an address a previous stopped sibling just reserved are
+// indistinguishable — and treating them alike is the 2026-08-11 duplicate.
+var liveHeldIP = map[int]struct{}{}
+
 func reserveIPsFromStoppedSnaps() {
 	entries, err := os.ReadDir(filepath.Join(dataRoot, "vms"))
 	if err != nil {
@@ -4668,7 +4685,7 @@ func reserveIPsFromStoppedSnaps() {
 		}
 		return
 	}
-	reserved, skipped := 0, 0
+	reserved, skipped, conflicted := 0, 0, 0
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
@@ -4700,13 +4717,31 @@ func reserveIPsFromStoppedSnaps() {
 		// hypervisor or in-flight allocation)") — which breaks the very resume
 		// this reservation exists to protect. Seen in prod within an hour of the
 		// first roll.
+		// NOT IF A LIVE VM IS ON IT. A stop-meta records the address the box had
+		// when it stopped, and that address is reused: while it sat stopped, the
+		// pool can legitimately have handed it to a sandbox that is now RUNNING.
+		// Recording ownership anyway is what minted the 2026-08-11 duplicate —
+		// reclaimGuestIP saw "this address is being held FOR me", took it, and
+		// two live VMs shared 10.42.1.188 until the control plane stopped one of
+		// them. The stale claim loses; the running VM keeps its address and this
+		// box is re-placed by the CP on resume, memory image intact.
+		//
+		// Deliberately NOT keyed on usedIPs: a sibling stopped box that named
+		// this address a moment ago in this same loop also sets usedIPs, and
+		// those siblings are exactly the multi-claimant case stoppedIPOwner is a
+		// SET to support (prod had NINE claiming 10.42.1.14).
+		if _, live := liveHeldIP[idx]; live {
+			conflicted++
+			ipMu.Unlock()
+			continue
+		}
 		if stoppedIPOwner[idx] == nil {
 			stoppedIPOwner[idx] = map[string]struct{}{}
 		}
 		stoppedIPOwner[idx][e.Name()] = struct{}{}
 		ipMu.Unlock()
 	}
-	log.Printf("[host-agent] reserved %d guest IP(s) held by stopped-but-resumable sandboxes (%d unparseable)", reserved, skipped)
+	log.Printf("[host-agent] reserved %d guest IP(s) held by stopped-but-resumable sandboxes (%d unparseable, %d stale claims on live addresses ignored)", reserved, skipped, conflicted)
 }
 
 func recoverRunningVMs() {
