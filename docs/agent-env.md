@@ -119,6 +119,39 @@ The 24/7 loop is two triggers (`kortix.yaml`):
 Objectives backlog: `.kortix/memory/agent-env/objectives.md`. Cycle logs and
 verify JSON: `reports/agent-env/`.
 
+## 4b. Split-box gotchas (learned bringing agent1 up e2e — read before host join)
+
+The CP-instance + bare-metal-host split (matching staging/prod) has sharp edges
+the first bring-up hit. Provision the sandbox host with these in mind:
+
+1. **Register in SECURE mode — do NOT pass `PT_ADMIN_TOKEN`.** This CP rejects
+   the shared admin token for host ops ("host credential not authorized for
+   this host id"); the host must adopt a per-host key minted at register.
+2. **The host talks to the CP DIRECTLY, not through Cloudflare.** CF resets the
+   long-poll/heartbeat connections, so a CF-proxied `CONTROL_PLANE_URL` leaves
+   the host registered but silent (no polls, no heartbeat → builds never
+   dispatch → create hangs). On the host: pin `agent1-api.platinum.dev` → the
+   CP's IP in `/etc/hosts` and trust the CP's Caddy internal CA
+   (`/var/lib/caddy/.../authorities/local/root.crt` → the host's
+   `/usr/local/share/ca-certificates` + `update-ca-certificates`).
+3. **`PT_VSOCK_PROXY_CA` on the CP is a FILE PATH**, not cert content. Point it
+   at a file (e.g. `/etc/platinum/vsock-proxy-ca.pem`) seeded with the host's
+   vsock cert; the CP's `POST /vsock-cert` appends new hosts to it. Setting the
+   PEM string inline gives `ENAMETOOLONG` and no vsock trust → no exec/secrets.
+4. **The edge-proxy on the host reads the CP's Postgres directly**, so it needs
+   `PT_EDGE_HMAC_SECRET` (= CP's `EDGE_HMAC_SECRET`) and `PT_DATABASE_URL`
+   pointing at the CP's PG over the network. Open PG on the CP
+   (`listen_addresses='*'` + a `pg_hba` line for the host, firewalled to the
+   host IP).
+5. **Data dir must be XFS reflink=1.** On plain ext4 every rootfs clone is a
+   full byte-copy ("reflink REFUSED") — works but spawn latency scales with
+   template size. Put `/var/platinum/data` on XFS with reflink.
+6. **Forward `PT_S3_*` to the host** or template chunk-upload is skipped (no CAS
+   dedup, templates stay host-pinned).
+
+All six are open harness objectives in `.kortix/memory/agent-env/objectives.md`
+— the fix belongs in `host-install.sh`/the provisioner, not hand-steps.
+
 ## 5. Kill switches and blast radius
 
 - Pause the loop: `kortix triggers disable agent-env-cycle` (and

@@ -6,6 +6,39 @@ reliable in prod, scales without babysitting.** Every objective cites its
 evidence; close an objective only with linked proof (verify JSON, incident doc,
 merged CR).
 
+## Bring-up findings (2026-08-11, real bugs found standing up the agent1 cell e2e)
+
+These were found by actually provisioning the cell from zero — exactly the
+"make it fail" evidence the harness exists to generate. Each is a fix candidate
+for `main`:
+
+- **`host-install.sh` obs_emit aborted the whole install** under `set -e` when
+  no observability env was set (returned 1 on empty value). FIXED + committed
+  (`return 0`). Latent on every lane that doesn't forward PT_SENTRY_DSN.
+- **`env.sh` aborted on first-ever deploy** — `cat`/`cp` of a nonexistent
+  `/etc/platinum.env` under `set -e`. FIXED + committed (guards).
+- **host↔CP through Cloudflare doesn't work** for long-poll/heartbeat — CF
+  resets the held connections; the host registered but never polled/heartbeat.
+  Fix applied on agent1: host `/etc/hosts` pins `agent1-api.platinum.dev` →
+  CP IP (direct, bypassing CF) + trusts Caddy's internal CA. **host-install.sh
+  should do this automatically for split-box** (objective below).
+- **Shared ADMIN_TOKEN is refused for host auth** ("host credential not
+  authorized for this host id") — this CP requires SECURE mode (per-host key);
+  passing PT_ADMIN_TOKEN produced a registered-but-unusable host. Provision
+  hosts WITHOUT PT_ADMIN_TOKEN.
+- **`PT_VSOCK_PROXY_CA` is a FILE PATH, not cert content** — setting it to the
+  PEM string gave the CP `ENAMETOOLONG` on cert republish → no vsock trust →
+  no secrets. Must point at a file the /vsock-cert endpoint appends to.
+- **`/var/platinum/data` not reflink-capable** on the EM box (ext4) — every
+  rootfs clone falls back to full byte-copy ("reflink REFUSED"). Spawn latency
+  scales with template size instead of metadata. Set up XFS reflink=1 data dir.
+- **CP secrets keyring disabled** — `PT_SECRETS_ACTIVE_KID`/`PT_SECRETS_KEY_K1`
+  unset in `.env.agent1`, so `/v1/secrets/*` + sealed host leases are OFF. dev
+  profile has them; add to agent1.
+- **Host has no S3 config** — `chunk-upload skipped: S3 not configured`;
+  templates stay host-pinned (no CAS dedup, no cross-host). Forward PT_S3_* to
+  the host.
+
 ## Ranked
 
 -1. **FINDING (2026-08-11, dev): `stop(waitForStopped)` drops the held POST

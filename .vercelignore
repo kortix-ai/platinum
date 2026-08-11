@@ -1,0 +1,5 @@
+node_modules
+.git
+agentenv/state
+**/*.png
+dist
