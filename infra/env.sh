@@ -4,6 +4,8 @@
 #   apps/api/.env.dev      encrypted profile for the DEVELOPMENT control plane
 #   apps/api/.env.staging  encrypted profile for the STAGING control plane
 #   apps/api/.env.prod     encrypted profile for the PRODUCTION control plane
+#   apps/api/.env.agent1   encrypted profile for the AGENT-ENV control plane
+#                          (the 24/7 continual-harness lane — docs/agent-env.md)
 #   apps/api/.env.local  plaintext, gitignored, YOUR machine only
 #   apps/api/.env.keys   private decryption keys, gitignored, NEVER commit
 #
@@ -87,7 +89,8 @@ profile_file() {
     dev)     echo "$API/.env.dev" ;;
     staging) echo "$API/.env.staging" ;;
     prod)    echo "$API/.env.prod" ;;
-    *)       die "unknown profile '$1' (dev|staging|prod)" ;;
+    agent1)  echo "$API/.env.agent1" ;;
+    *)       die "unknown profile '$1' (dev|staging|prod|agent1)" ;;
   esac
 }
 profile_host() {
@@ -95,7 +98,8 @@ profile_host() {
     dev)     echo "${PT_DEV_CP_SSH:-dev-cp}" ;;
     staging) echo "${PT_STAGING_CP_SSH:-staging-cp}" ;;
     prod)    echo "${PT_PROD_CP_SSH:-pt-cp}" ;;
-    *)       die "unknown profile '$1' (dev|staging|prod)" ;;
+    agent1)  echo "${PT_AGENT1_CP_SSH:-agent1-cp}" ;;
+    *)       die "unknown profile '$1' (dev|staging|prod|agent1)" ;;
   esac
 }
 # Probe rather than assume: dnah-cp logs in as a sudo user, pt-cp as root, and
@@ -126,26 +130,34 @@ need_key() {
 # them on every PR and prove nothing plaintext was committed. The DECRYPT
 # checks need a key and are skipped where there isn't one.
 cmd_check() {
-  local profiles=(dev staging prod) pub=() have_keys=1
+  local profiles=(dev staging prod agent1) pub=() have_keys=1
   for p in "${profiles[@]}"; do
     local f; f="$(profile_file "$p")"
     [ -f "$f" ] || die "$f is missing"
     grep -q '^[A-Z_0-9]*="\?encrypted:' "$f" || die "$f has no encrypted values — run: bunx dotenvx encrypt -f $f"
     # No ${pub[-1]}: macOS ships bash 3.2, which has no negative subscripts.
-    local this_pub; this_pub="$(grep -oE 'DOTENV_PUBLIC_KEY_[A-Z]+="[0-9a-f]+"' "$f" | head -1)"
+    # [A-Z0-9] — profile names can carry digits (AGENT1); [A-Z]+ alone made the
+    # match fail and set -e killed the whole check with no message at all.
+    local this_pub; this_pub="$(grep -oE 'DOTENV_PUBLIC_KEY_[A-Z0-9]+="[0-9a-f]+"' "$f" | head -1)"
     [ -n "$this_pub" ] || die "$f has no DOTENV_PUBLIC_KEY — it was never encrypted"
     pub+=("$this_pub")
   done
-  [ "${pub[0]#*=}" != "${pub[1]#*=}" ] || die "dev and staging share a keypair — they must be distinct"
-  [ "${pub[0]#*=}" != "${pub[2]#*=}" ] || die "dev and prod share a keypair — they must be distinct"
-  [ "${pub[1]#*=}" != "${pub[2]#*=}" ] || die "staging and prod share a keypair — they must be distinct"
+  # Pairwise, not hardcoded: four lanes today (agent2..N tomorrow) and every
+  # pair must have a distinct keypair or the isolation story is fiction.
+  local i j
+  for ((i = 0; i < ${#profiles[@]}; i++)); do
+    for ((j = i + 1; j < ${#profiles[@]}; j++)); do
+      [ "${pub[$i]#*=}" != "${pub[$j]#*=}" ] \
+        || die "${profiles[$i]} and ${profiles[$j]} share a keypair — they must be distinct"
+    done
+  done
   echo "ok   keypairs are present and distinct"
   # A plaintext value in a committed profile is the failure this whole scheme
   # exists to prevent — fail loud, not quietly. The public key is the one line
   # that is meant to be readable.
   for p in "${profiles[@]}"; do
     local bad; bad="$(grep -E '^[A-Z_0-9]+=' "$(profile_file "$p")" \
-      | grep -vE '^DOTENV_PUBLIC_KEY_[A-Z]+=' | grep -vE '^[A-Z_0-9]+="?encrypted:' | cut -d= -f1 || true)"
+      | grep -vE '^DOTENV_PUBLIC_KEY_[A-Z0-9]+=' | grep -vE '^[A-Z_0-9]+="?encrypted:' | cut -d= -f1 || true)"
     [ -z "$bad" ] || die "$p profile has UNENCRYPTED values: $(echo "$bad" | tr '\n' ' ')— run: bunx dotenvx encrypt -f $(profile_file "$p")"
   done
   echo "ok   no plaintext values committed"
@@ -158,7 +170,7 @@ cmd_check() {
   # the allow-listed ciphertext/example files, it fails. Deterministic, and it
   # runs in CI with no key.
   local tracked_env allowed bad_files=""
-  allowed=" apps/api/.env.dev apps/api/.env.staging apps/api/.env.prod apps/api/.env.example .env.example "
+  allowed=" apps/api/.env.dev apps/api/.env.staging apps/api/.env.prod apps/api/.env.agent1 apps/api/.env.example .env.example "
   tracked_env="$(git -C "$ROOT" ls-files 2>/dev/null | grep -E '(^|/)\.env($|\.)' || true)"
   for f in $tracked_env; do
     case "$allowed" in *" $f "*) continue ;; esac
@@ -195,7 +207,7 @@ cmd_check() {
   if [ "$have_keys" = 1 ]; then
     node - "${decrypted[@]}" <<'NODE'
 const fs = require('fs');
-const names = ['dev', 'staging', 'prod'];
+const names = ['dev', 'staging', 'prod', 'agent1'];
 const envs = process.argv.slice(2).map((path) => JSON.parse(fs.readFileSync(path, 'utf8')));
 const expected = {
   dev: {
@@ -219,6 +231,13 @@ const expected = {
     PT_SBX_DOMAIN: 'sbx.platinum.dev',
     PT_SENTRY_ENV: 'production',
   },
+  agent1: {
+    PT_PUBLIC_API_URL: 'https://api-agent1.platinum.dev',
+    PT_AUTH_BASE_URL: 'https://api-agent1.platinum.dev',
+    PT_PUBLIC_APP_ORIGIN: 'https://agent1.platinum.dev',
+    PT_SBX_DOMAIN: 'sbx-agent1.platinum.dev',
+    PT_SENTRY_ENV: 'agent1',
+  },
 };
 const errors = [];
 for (let i = 0; i < envs.length; i++) {
@@ -239,12 +258,12 @@ const distinctKeys = [
 for (const key of distinctKeys) {
   const values = envs.map((env) => env[key]).filter(Boolean);
   if (values.length !== envs.length || new Set(values).size !== envs.length) {
-    errors.push(`${key} must be present and distinct in dev, staging, and prod`);
+    errors.push(`${key} must be present and distinct in every lane (dev, staging, prod, agent1)`);
   }
 }
 const storageNamespaces = envs.map((env) => `${env.PT_S3_ENDPOINT}/${env.PT_S3_BUCKET}/${env.PT_S3_PREFIX}`);
 if (new Set(storageNamespaces).size !== envs.length) {
-  errors.push('PT_S3 endpoint/bucket/prefix namespace must be distinct in dev, staging, and prod');
+  errors.push('PT_S3 endpoint/bucket/prefix namespace must be distinct in every lane (dev, staging, prod, agent1)');
 }
 if (errors.length) {
   for (const error of errors) console.error(`error: ${error}`);
@@ -279,7 +298,7 @@ cmd_keys() {
   local which="${1:-}" mode="${2:-}" vars=()
   case "$which" in
     push|pull)
-      local verb="$which" p profiles=(dev staging prod)
+      local verb="$which" p profiles=(dev staging prod agent1)
       [ -n "$mode" ] && profiles=("$mode")
       # NOT through dx(): it injects -fk, which `armor` has no option for and
       # answers by printing its help instead of doing anything.
@@ -294,9 +313,10 @@ cmd_keys() {
     dev)  vars=(DOTENV_PRIVATE_KEY_DEV) ;;
     staging) vars=(DOTENV_PRIVATE_KEY_STAGING) ;;
     prod) vars=(DOTENV_PRIVATE_KEY_PROD) ;;
-    all)  vars=(DOTENV_PRIVATE_KEY_DEV DOTENV_PRIVATE_KEY_STAGING DOTENV_PRIVATE_KEY_PROD) ;;
+    agent1) vars=(DOTENV_PRIVATE_KEY_AGENT1) ;;
+    all)  vars=(DOTENV_PRIVATE_KEY_DEV DOTENV_PRIVATE_KEY_STAGING DOTENV_PRIVATE_KEY_PROD DOTENV_PRIVATE_KEY_AGENT1) ;;
     *)    die "usage: env.sh keys push|pull [profile]   (team vault — the normal way)
-              env.sh keys <dev|staging|prod|all> [--print]  (raw key, no vault available)" ;;
+              env.sh keys <dev|staging|prod|agent1|all> [--print]  (raw key, no vault available)" ;;
   esac
   [ -f "$API/.env.keys" ] || die "no apps/api/.env.keys on this machine — ask a teammate to send you one"
   local out="" v

@@ -1,0 +1,123 @@
+# agent-env — bring-up and operations runbook (agent1 lane)
+
+The agent-env lane is a fourth, production-parallel Platinum cell operated
+around the clock by the continual-harness agent (architecture:
+`agentenv/README.md`; harness definition: `kortix.yaml` + `.kortix/opencode/`).
+This runbook stands the lane up from zero. Pattern is copy-paste for
+`agent2..N`: replace `agent1` throughout.
+
+Everything repo-side is already wired on the `agent-env/main` branch:
+`infra/env.sh` knows the `agent1` profile, `deploy-bundle.sh` maps
+`agent1-cp*`, `deploy-cp.yml` deploys pushes to `agent-env/main` into the
+`Agent-1` GitHub Environment, `smoke.yml` accepts `agent1`, and
+`apps/api/.env.agent1` (ciphertext) carries the lane config with
+`REPLACE_AT_PROVISION` markers for the values created below.
+
+## 1. Scaleway cell (own project, small twin of prod)
+
+Follow `docs/prod-rollout-scaleway.md` with these substitutions — a separate
+Scaleway **Project** (`platinum-agent1`) with its own API keypair so the
+lane's credentials cannot touch other lanes' resources:
+
+- 1× PRO2-S control plane (`agent1-cp`) — single node is fine; the harness's
+  job includes killing it and proving recovery.
+- 1× (to start) bare-metal/KVM-capable sandbox host — must have KVM; the CH
+  fork build needs it (`infra/01-bootstrap.sh` → `host-install.sh` flow).
+- Managed PG (or on-box Postgres to start — the durability objective will
+  make the harness earn the managed setup with evidence).
+- Object Storage bucket `platinum-agent1` (fr-par), an API key scoped to it.
+
+After provisioning, replace the placeholders (each: commit ciphertext):
+
+```sh
+bash infra/env.sh set agent1 DATABASE_URL '<real url>'
+bash infra/env.sh set agent1 PT_S3_ACCESS_KEY '<key>'
+bash infra/env.sh set agent1 PT_S3_SECRET_KEY '<secret>'
+bash infra/env.sh set agent1 SCW_ACCESS_KEY '<key>'      # lane-scoped project key
+bash infra/env.sh set agent1 SCW_SECRET_KEY '<secret>'
+bash infra/env.sh set agent1 SCW_PROJECT_ID '<id>'
+bash infra/env.sh set agent1 SCW_ORG_ID '<id>'
+# regenerate the snapshot signing key properly (openssl rand placeholder shipped):
+bash infra/env.sh set agent1 PT_SIG_PRIVATE_KEY '<ed25519 seed per docs/snapshots.md>'
+bash infra/env.sh check
+```
+
+## 2. DNS + TLS (Cloudflare)
+
+- `api-agent1.platinum.dev` → A record to `agent1-cp` (proxied like the other
+  API hosts).
+- `*.sbx-agent1.platinum.dev` → sandbox host, **DNS-only** (Caddy on the host
+  terminates TLS, DNS-01 via Cloudflare — same as staging's wildcard).
+- No web app for this lane (the harness talks to the API; humans use the
+  dashboard of other lanes).
+
+## 3. GitHub Environment `Agent-1`
+
+Create environment `Agent-1` with:
+
+- var `CP_HOSTS` — `agent1-cp=<user>@<ip>`
+- var `CP_KNOWN_HOSTS` — `ssh-keyscan` output for that node
+- secret `DOTENV_PRIVATE_KEY` — the **agent1** private key only
+  (`bash infra/env.sh keys agent1` to copy it)
+- secret `PT_SMOKE_TOKEN` — a lane API token for the authenticated smoke check
+- optional secret `CP_DEPLOY_SSH_KEY` — if not using the repo-wide deploy key
+
+Push to `agent-env/main` → tests → blue-green deploy → smoke, identical to
+the other lanes.
+
+## 4. Kortix Cloud (the harness itself)
+
+Store the harness's lane-scoped material in the Kortix Secrets Manager —
+names must match the `agents.harness.secrets` grant in `kortix.yaml`:
+
+```sh
+kortix secrets set DOTENV_PRIVATE_KEY_AGENT1=<value>
+kortix secrets set AGENT1_CP_SSH_KEY_B64=<base64 private key for agent1-cp>
+kortix secrets set AGENT1_HOST_SSH_KEY_B64=<base64 private key for agent1 hosts>
+kortix secrets set PT_SMOKE_TOKEN_AGENT1=<value>
+kortix secrets set PT_QA_API_KEY_AGENT1=<lane tenant API key>
+kortix secrets set SCW_AGENT1_ACCESS_KEY=<value>
+kortix secrets set SCW_AGENT1_SECRET_KEY=<value>
+kortix secrets set SCW_AGENT1_PROJECT_ID=<value>
+```
+
+Then merge the `kortix.yaml` + `.kortix/` changes to the repo's default
+branch — **triggers and sessions are read from `main`**, so the harness goes
+live only when that merge lands. The lane's deploy branch stays
+`agent-env/main`; harness sessions check it out to operate the lane.
+
+The 24/7 loop is two triggers (`kortix.yaml`):
+
+- `agent-env-cycle` — every 2 h, fresh session of the `harness` agent: one
+  improvement cycle (orient → one objective → execute → score → land CRs).
+- `agent-env-reflect` — nightly, `harness-reflector`: per-session reviewer
+  fan-out, four-pass refinement, one `harness:` CR.
+
+Objectives backlog: `.kortix/memory/agent-env/objectives.md`. Cycle logs and
+verify JSON: `reports/agent-env/`.
+
+## 5. Kill switches and blast radius
+
+- Pause the loop: `kortix triggers disable agent-env-cycle` (and
+  `agent-env-reflect`), or set `triggers_paused: true` in `kortix.yaml`.
+- The harness agent's grant (`kortix.yaml`) names agent1 secrets only —
+  deny-by-default means it cannot read prod/staging/dev keys, and
+  `infra/env.sh check` enforces the lanes share no secret values.
+- It may open CRs, never merge them (`project.cr.merge` not granted).
+- Worst case, the lane is disposable: it holds no customer data; tear the
+  Scaleway project down and re-run this runbook.
+
+## 6. Verification loop reference
+
+```sh
+bun agentenv/run-verify.ts --lane agent1 --suite smoke        # golden path
+bun agentenv/run-verify.ts --lane agent1 --suite deep         # adversarial
+bun agentenv/run-verify.ts --lane agent1 --suite stress
+bun agentenv/run-verify.ts --lane agent1 --suite scale
+bun agentenv/run-verify.ts --lane agent1 --suite compat       # real e2b/Daytona SDKs
+bun agentenv/run-verify.ts --lane agent1 --suite smoke --repeat 5   # flake hunt
+```
+
+Results are JSON under `reports/agent-env/verify/`; scripts the runner marks
+`needs-lane-param` still hardcode prod hosts — porting them is objective #2
+in the backlog.
