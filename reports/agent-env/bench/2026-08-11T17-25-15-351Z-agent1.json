@@ -1,0 +1,106 @@
+{
+  "bench_version": "1.0.0",
+  "lane": "agent1",
+  "api": "https://api-agent1.platinum.dev",
+  "template": "inline:docker.io/library/debian:bookworm-slim",
+  "git": "f7ab7e7b24e8",
+  "startedAt": "2026-08-11T17:25:15.351Z",
+  "finishedAt": "2026-08-11T17:25:29.895Z",
+  "total": 0,
+  "fatal": "ServerError: POST /v1/sandboxes → 525: <!DOCTYPE html>\n<!--[if lt IE 7]> <html class=\"no-js ie6 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 7]>    <html class=\"no-js ie7 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 8]>    <html class=\"no-js ie8 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if gt IE 8]><!--> <html class=\"no-js\" lang=\"en-US\"> <!\n    at errorFromResponse (/Users/markokraemer/Projects/kortix/platinum-agentenv/packages/sdk-ts/src/errors.ts:132:33)\n    at request (/Users/markokraemer/Projects/kortix/platinum-agentenv/packages/sdk-ts/src/index.ts:860:15)\n    at async <anonymous> (/Users/markokraemer/Projects/kortix/platinum-agentenv/packages/sdk-ts/src/index.ts:910:34)\n    at async <anonymous> (/Users/markokraemer/Projects/kortix/platinum-agentenv/agentenv/bench/bench.ts:79:38)\n    at async warmup (/Users/markokraemer/Projects/kortix/platinum-agentenv/agentenv/bench/bench.ts:99:29)",
+  "edgeRetries": 3,
+  "metrics": [
+    {
+      "id": "determinism",
+      "kind": "rate",
+      "value": null,
+      "target": 1,
+      "weight": 0.2,
+      "score": 0,
+      "n": 0
+    },
+    {
+      "id": "spawn_cold_ms",
+      "kind": "latency_ms",
+      "value": null,
+      "target": 2000,
+      "weight": 0.15,
+      "score": 0,
+      "n": 0
+    },
+    {
+      "id": "fork_warm_ms",
+      "kind": "latency_ms",
+      "value": null,
+      "target": 1000,
+      "weight": 0.1,
+      "score": 0,
+      "n": 0
+    },
+    {
+      "id": "exec_roundtrip_ms",
+      "kind": "latency_ms",
+      "value": null,
+      "target": 150,
+      "weight": 0.1,
+      "score": 0,
+      "n": 0
+    },
+    {
+      "id": "file_read_1mb_ms",
+      "kind": "latency_ms",
+      "value": null,
+      "target": 500,
+      "weight": 0.05,
+      "score": 0,
+      "n": 0
+    },
+    {
+      "id": "snapshot_ms",
+      "kind": "latency_ms",
+      "value": null,
+      "target": 5000,
+      "weight": 0.05,
+      "score": 0,
+      "n": 0
+    },
+    {
+      "id": "stop_start_ms",
+      "kind": "latency_ms",
+      "value": null,
+      "target": 4000,
+      "weight": 0.1,
+      "score": 0,
+      "n": 0
+    },
+    {
+      "id": "burst_success",
+      "kind": "rate",
+      "value": null,
+      "target": 1,
+      "weight": 0.15,
+      "score": 0,
+      "n": 0
+    },
+    {
+      "id": "burst_p95_ms",
+      "kind": "latency_ms",
+      "value": null,
+      "target": 6000,
+      "weight": 0.1,
+      "score": 0,
+      "n": 0
+    }
+  ],
+  "detail": {
+    "determinism": [],
+    "spawn_cold_ms": [],
+    "fork_warm_ms": [],
+    "exec_roundtrip_ms": [],
+    "file_read_1mb_ms": [],
+    "snapshot_ms": [],
+    "stop_start_ms": [],
+    "burst_success": [],
+    "burst_p95_ms": []
+  }
+}
