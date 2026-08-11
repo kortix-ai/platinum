@@ -1,0 +1,247 @@
+// Pins the driver-level read-only retry (incident 2026-08-11).
+//
+// These tests inject a fake postgres.js client, so they need no database. The
+// fake reproduces the two properties of the real driver that make this hard:
+// a query is LAZY (nothing runs until it is awaited) and SINGLE-SHOT (a Query
+// cannot be re-executed), which is why the retry must rebuild per attempt.
+
+import { test, expect, describe, beforeEach } from 'bun:test';
+import { withReadOnlyRetry, readOnlyRetryStats } from './readOnlyRetry';
+
+/** SQLSTATE 25006 exactly as postgres.js surfaces it — verified against a real
+ *  PostgreSQL 16: PostgresError, code is the STRING '25006', message from
+ *  PreventCommandIfReadOnly. */
+const roErr = (verb = 'UPDATE') =>
+  Object.assign(new Error(`cannot execute ${verb} in a read-only transaction`), {
+    code: '25006', severity: 'ERROR', routine: 'PreventCommandIfReadOnly',
+  });
+
+/**
+ * Minimal stand-in for postgres.js. `plan` is consumed one entry per ATTEMPT:
+ * an Error is thrown, anything else resolves. Records how many attempts ran.
+ */
+function fakeClient(plan: unknown[]) {
+  const calls = { built: 0, executed: 0, begins: 0 };
+  const makeQuery = () => {
+    calls.built++;
+    let mode: string[] = [];
+    const q: any = {
+      values() { mode.push('values'); return q; },
+      raw() { mode.push('raw'); return q; },
+      simple() { mode.push('simple'); return q; },
+      describe() { mode.push('describe'); return q; },
+      then(res: any, rej: any) {
+        // LAZY: work happens here, not at construction.
+        calls.executed++;
+        const next = plan.shift();
+        return next instanceof Error
+          ? Promise.resolve().then(() => { throw next; }).then(res, rej)
+          : Promise.resolve({ value: next, mode }).then(res, rej);
+      },
+    };
+    return q;
+  };
+  const client: any = (strings: any, ..._a: any[]) =>
+    strings && Array.isArray(strings.raw) ? makeQuery() : { fragment: strings };
+  client.unsafe = () => makeQuery();
+  client.begin = async (fn: any) => {
+    calls.begins++;
+    const next = plan.shift();
+    if (next instanceof Error) throw next;
+    return fn({ tx: true });
+  };
+  client.options = { parsers: {}, serializers: {} };
+  client.end = () => Promise.resolve();
+  return { client, calls };
+}
+
+const wrap = (plan: unknown[]) => {
+  const { client, calls } = fakeClient(plan);
+  return { sql: withReadOnlyRetry(client) as any, calls };
+};
+
+/**
+ * Await something that must reject, and hand back the error.
+ *
+ * NOT expect().rejects, which HANGS FOREVER here. bun 1.3.9's rejects matcher
+ * cannot consume a lazy Promise subclass — one whose then() triggers the work.
+ * That is exactly what postgres.js's own Query is, and it hangs identically on a
+ * real `sql\`SELEC bad\`` with no wrapper involved, so this is a pre-existing
+ * runner limitation rather than anything readOnlyRetry introduced. The explicit
+ * "did not throw" arm keeps this as strong as the matcher it replaces: a passing
+ * call fails the test rather than slipping through.
+ */
+async function rejection(p: PromiseLike<unknown>): Promise<any> {
+  try { await p; } catch (e) { return e; }
+  throw new Error('expected a rejection, but the query resolved');
+}
+
+beforeEach(() => {
+  readOnlyRetryStats.retries = 0;
+  readOnlyRetryStats.recovered = 0;
+  readOnlyRetryStats.exhausted = 0;
+});
+
+describe('retries a read-only backend', () => {
+  test('a tagged-template write that fails once returns the value on retry', async () => {
+    const { sql, calls } = wrap([roErr(), 'ok']);
+    expect((await sql`UPDATE t SET n = 1`).value).toBe('ok');
+    expect(calls.executed).toBe(2);
+    // Rebuilt, not re-awaited: a postgres.js Query is single-shot.
+    expect(calls.built).toBe(2);
+  });
+
+  test('drizzle path: unsafe() failing 3x still succeeds on the 4th', async () => {
+    const { sql, calls } = wrap([roErr('INSERT'), roErr('INSERT'), roErr('INSERT'), 'ok']);
+    expect((await sql.unsafe('INSERT INTO t VALUES (1)', [])).value).toBe('ok');
+    expect(calls.executed).toBe(4);
+  });
+
+  test('the .values() chain drizzle uses is replayed onto each fresh attempt', async () => {
+    // Regression guard: drizzle calls client.unsafe(q, p).values() for every
+    // mapped select. If the retry rebuilt the query without replaying .values(),
+    // rows would silently come back as objects instead of arrays.
+    const { sql } = wrap([roErr(), 'ok']);
+    expect((await sql.unsafe('UPDATE t SET n=1 RETURNING n', []).values()).mode).toEqual(['values']);
+  });
+
+  test('a transaction is retried as a whole', async () => {
+    const { sql, calls } = wrap([roErr(), undefined]);
+    let bodies = 0;
+    const out = await sql.begin(async () => { bodies++; return 'committed'; });
+    expect(out).toBe('committed');
+    expect(calls.begins).toBe(2);
+    expect(bodies).toBe(1); // first begin threw before the body ran
+  });
+});
+
+describe('does NOT retry anything else', () => {
+  test('a constraint violation surfaces immediately', async () => {
+    const dup = Object.assign(new Error('duplicate key value violates unique constraint'), { code: '23505' });
+    const { sql, calls } = wrap([dup, 'ok']);
+    expect((await rejection(sql`INSERT INTO t VALUES (1)`)).message).toContain('duplicate key');
+    expect(calls.executed).toBe(1);
+    expect(readOnlyRetryStats.retries).toBe(0);
+  });
+
+  test('a dropped connection surfaces immediately', async () => {
+    const conn = Object.assign(new Error('CONNECTION_ENDED'), { code: 'CONNECTION_ENDED' });
+    const { sql, calls } = wrap([conn, 'ok']);
+    expect((await rejection(sql`UPDATE t SET n = 1`)).code).toBe('CONNECTION_ENDED');
+    expect(calls.executed).toBe(1);
+  });
+
+  test('a bug that merely QUOTES the read-only phrase is not retried', async () => {
+    // The anchor in dbErrors.isReadOnlyDbError exists for exactly this.
+    const bug = Object.assign(
+      new Error('invalid input syntax for type json: "cannot execute INSERT in a read-only transaction"'),
+      { code: '22P02' },
+    );
+    const { sql, calls } = wrap([bug, 'ok']);
+    expect((await rejection(sql`INSERT INTO t VALUES (1)`)).code).toBe('22P02');
+    expect(calls.executed).toBe(1);
+  });
+});
+
+describe('exhaustion fails loudly and differently', () => {
+  test('after 4 attempts it throws a message that redirects the operator', async () => {
+    const { sql, calls } = wrap([roErr(), roErr(), roErr(), roErr(), 'ok']);
+    const caught = await rejection(sql`UPDATE t SET n = 1`);
+    expect(calls.executed).toBe(4);
+
+    // It must NOT read like the ordinary error — that wording sent us to
+    // pg_stat_activity for 15 minutes while the pool was healthy.
+    expect(caught.message).not.toBe('cannot execute UPDATE in a read-only transaction');
+    expect(caught.message).toContain('EXHAUSTED after 4 attempts');
+    expect(caught.message).toContain('NOT CONNECTION SATURATION');
+    expect(caught.message).toContain('pg_is_in_recovery');
+    expect(caught.poolerReadOnlyExhausted).toBe(true);
+    // Still classified as infrastructure so alert grouping is unchanged.
+    expect(caught.code).toBe('25006');
+    expect(caught.cause?.message).toBe('cannot execute UPDATE in a read-only transaction');
+    expect(readOnlyRetryStats.exhausted).toBe(1);
+  });
+
+  test('it terminates — a whole-cluster failover cannot loop forever', async () => {
+    const { sql, calls } = wrap(Array.from({ length: 50 }, () => roErr()));
+    expect((await rejection(sql`UPDATE t SET n = 1`)).message).toContain('EXHAUSTED');
+    expect(calls.executed).toBe(4);
+  });
+});
+
+describe('reads are not penalised', () => {
+  test('a successful SELECT runs exactly once with no backoff', async () => {
+    const { sql, calls } = wrap(['rows']);
+    const t0 = performance.now();
+    expect((await sql`SELECT 1`).value).toBe('rows');
+    expect(calls.executed).toBe(1);
+    expect(performance.now() - t0).toBeLessThan(20); // no sleep on the happy path
+    expect(readOnlyRetryStats.retries).toBe(0);
+  });
+
+  test('a failing read is not retried, because reads never draw 25006', async () => {
+    // Verified against a real PostgreSQL 16: with
+    // default_transaction_read_only=on, SELECT still returns rows. So the retry
+    // is scoped to writes BY THE ERROR, with no need to parse SQL for a verb.
+    const boom = Object.assign(new Error('syntax error at or near "SELEC"'), { code: '42601' });
+    const { sql, calls } = wrap([boom]);
+    expect((await rejection(sql`SELEC 1`)).code).toBe('42601');
+    expect(calls.executed).toBe(1);
+  });
+});
+
+describe('the wrapper stays transparent', () => {
+  test('sql() fragments (identifier/builder) are passed through, not wrapped', async () => {
+    // sql('col') and sql({...}) are interpolated into a parent query and never
+    // executed. Wrapping them would break every dynamic column list.
+    const { sql } = wrap([]);
+    expect(sql('some_column')).toEqual({ fragment: 'some_column' });
+  });
+
+  test('client properties still reach the real client', () => {
+    // drizzle mutates client.options.parsers/serializers at construction; if the
+    // proxy shadowed `options`, custom type handling would silently break.
+    const { client } = fakeClient([]);
+    const sql = withReadOnlyRetry(client as any) as any;
+    sql.options.parsers['114'] = 'x';
+    expect(client.options.parsers['114']).toBe('x');
+    expect(typeof sql.end).toBe('function');
+  });
+
+  test('a property that is not part of the query surface does not execute anything', async () => {
+    // Guard against an accidental console.log/inspection running a query.
+    const { sql, calls } = wrap(['rows']);
+    const q = sql`SELECT 1`;
+    expect(q.somethingRandom).toBeUndefined();
+    expect(calls.built).toBe(0);
+    expect(calls.executed).toBe(0);
+  });
+
+  test('a wrapped query is a real Promise, like postgres.js Query itself', async () => {
+    // Not cosmetic. Callers and libraries treat a query AS a promise; a bare
+    // thenable survives `await` and then fails instanceof and Promise.all,
+    // which would only show up somewhere nobody tested.
+    const { sql } = wrap(['a', 'b']);
+    const q = sql`SELECT 1`;
+    expect(q instanceof Promise).toBe(true);
+    const both = await Promise.all([q, sql`SELECT 2`]);
+    expect(both.map((r: any) => r.value)).toEqual(['a', 'b']);
+  });
+
+  test('an un-awaited query executes nothing (no eager work, no stray rejection)', async () => {
+    const { sql, calls } = wrap([roErr()]);
+    sql`UPDATE t SET n = 1`; // deliberately not awaited
+    await new Promise((r) => setTimeout(r, 10));
+    expect(calls.executed).toBe(0);
+  });
+
+  test('counters make the true misrouting rate visible', async () => {
+    const a = wrap([roErr(), 'ok']);
+    await a.sql`UPDATE t SET n = 1`;
+    const b = wrap([roErr(), roErr(), 'ok']);
+    await b.sql`UPDATE t SET n = 2`;
+    expect(readOnlyRetryStats.retries).toBe(3);
+    expect(readOnlyRetryStats.recovered).toBe(2);
+    expect(readOnlyRetryStats.exhausted).toBe(0);
+  });
+});

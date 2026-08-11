@@ -1,0 +1,231 @@
+// Survive a pooler that hands us a READ-ONLY backend, at the driver level.
+//
+// PROD INCIDENT 2026-08-11 17:30-17:45 UTC. 500+ of
+//   PostgresError: cannot execute UPDATE in a read-only transaction
+// plus [alert:cp_sampler_stale] after the status sampler stopped writing for
+// 186s. The database was HEALTHY throughout: on a fresh connection using the
+// CP's own DATABASE_URL, pg_is_in_recovery=false, default_transaction_read_only
+// =off, 22/100 connections, and 10 of 10 fresh psql connections were writable.
+//
+// The cause is the transaction pooler. DATABASE_URL points at PlanetScale on
+// :6432, which multiplexes every transaction onto whichever server backend is
+// free, and it was intermittently routing transactions to a read-only/standby
+// backend while still advertising a writable primary. So the fault is
+// PER-TRANSACTION, not per-connection — which is why restarting the CP only
+// dented the rate (18/15s -> 3/15s) and never cleared it, and why
+// max_lifetime:120 in client.ts (aimed at evicting a poisoned CONNECTION) could
+// not help either.
+//
+// A read-only refusal is therefore transient and safe to retry: Postgres aborts
+// the statement server-side so nothing partial was written, and the next attempt
+// goes through the pooler again and very likely lands on a writable backend.
+//
+// WHY AT THE DRIVER AND NOT AT CALL SITES
+// We already had the retry — client.ts exported withWriteRetry() after the
+// 2026-08-04 window. Fifteen months of writes later it guarded exactly ONE of
+// the 306 write statements in this codebase (leader.ts). That is the whole
+// lesson: a helper callers must remember to wrap is a helper that is absent
+// wherever it matters, and it reads as protection in review. So the retry lives
+// on the client every query already goes through, and no call site opts in.
+
+import type { Sql } from 'postgres';
+import { isReadOnlyDbError } from '../dbErrors';
+
+// Hardcoded on purpose (no new env knobs). 4 attempts over ~230ms: long enough
+// for the pooler to route us somewhere else several times, short enough that the
+// 10s reconciler tick and an inbound HTTP request both still finish inside it.
+const ATTEMPTS = 4;
+const BACKOFF_MS = [20, 60, 150];
+
+/** Retry counters, so pooler misrouting is a NUMBER instead of a log grep. */
+export const readOnlyRetryStats = { retries: 0, recovered: 0, exhausted: 0 };
+
+/** One line, bounded — enough to identify the statement without dumping a query. */
+function brief(text: string): string {
+  const s = text.replace(/\s+/g, ' ').trim();
+  return s.length > 120 ? `${s.slice(0, 117)}...` : s;
+}
+
+/**
+ * The loud, DIFFERENT error for "every attempt hit a read-only backend".
+ *
+ * Requirement born from this incident: the page we got said `cannot execute
+ * UPDATE in a read-only transaction`, which reads like the 2026-08-04 event
+ * whose cause WAS pool exhaustion — so the first 15 minutes went into
+ * pg_stat_activity and connection counts while the pool was completely healthy.
+ * Exhaustion means something categorically different from a single retryable
+ * blip, so it must not be worded the same.
+ *
+ * Keeps code '25006' so the existing classifiers (dbErrors.infraFingerprint,
+ * server.ts onError) still group it as infrastructure rather than a 500.
+ */
+function exhausted(last: unknown, what: string): Error {
+  const original = (last as { message?: string })?.message ?? String(last);
+  const spent = BACKOFF_MS.reduce((a, b) => a + b, 0);
+  return Object.assign(
+    new Error(
+      `[db.readonly] EXHAUSTED after ${ATTEMPTS} attempts over ~${spent}ms: every attempt was refused ` +
+      `by a read-only backend (SQLSTATE 25006). Statement: ${what}. Original: ${original}. ` +
+      `THIS IS NOT CONNECTION SATURATION AND NOT POOL SIZING — do not start in pg_stat_activity; ` +
+      `that misread cost the first 15 minutes of the 2026-08-11 incident. Behind a transaction pooler ` +
+      `each attempt is routed independently, so ${ATTEMPTS} refusals in a row means it is no longer one ` +
+      `misrouted backend: either the pooler is sending ALL traffic to a standby, or the cluster really ` +
+      `failed over. Check "SELECT pg_is_in_recovery(), current_setting('default_transaction_read_only')" ` +
+      `on a FRESH connection with the CP's own DATABASE_URL before touching anything else.`,
+    ),
+    { code: '25006', cause: last, poolerReadOnlyExhausted: true },
+  );
+}
+
+/**
+ * Run one attempt-producing thunk until it stops hitting a read-only backend.
+ *
+ * ONLY SQLSTATE 25006 is retried. Everything else — a constraint violation, a
+ * dropped connection, a bug — rethrows on the first attempt, because retrying
+ * those hides real problems and doubles the damage of a non-idempotent write.
+ */
+async function retrying<T>(run: () => PromiseLike<T>, what: string): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const out = await run();
+      if (attempt > 1) {
+        readOnlyRetryStats.recovered++;
+        // The success line is the point of the whole exercise: before this, a
+        // misrouted transaction was either a 503 or nothing at all, so the true
+        // rate of pooler misrouting was invisible.
+        console.warn(
+          `[db.readonly] recovered on attempt ${attempt}/${ATTEMPTS} — the pooler had handed us a ` +
+          `read-only backend for ${what} (total retries=${readOnlyRetryStats.retries}, ` +
+          `recovered=${readOnlyRetryStats.recovered})`,
+        );
+      }
+      return out;
+    } catch (e) {
+      if (!isReadOnlyDbError(e)) throw e;
+      if (attempt >= ATTEMPTS) {
+        readOnlyRetryStats.exhausted++;
+        const err = exhausted(e, what);
+        console.error(err.message);
+        throw err;
+      }
+      readOnlyRetryStats.retries++;
+      await new Promise((r) => setTimeout(r, BACKOFF_MS[attempt - 1]));
+    }
+  }
+}
+
+// postgres.js Query methods that only set a flag and return the query, so they
+// can be replayed onto the fresh Query each attempt builds. Drizzle uses
+// .values() on every mapped select, which is why this list cannot be empty.
+const REPLAYABLE = ['values', 'raw', 'simple', 'describe'] as const;
+
+// Streaming members we deliberately do NOT retry: a cursor/forEach delivers rows
+// as they arrive, so replaying mid-stream would hand the caller duplicates.
+// These bind to ONE real query and behave exactly as the driver intends.
+const STREAMING = ['cursor', 'forEach', 'readable', 'writable'] as const;
+
+/**
+ * A lazy stand-in for a postgres.js Query that rebuilds the Query per attempt.
+ *
+ * It cannot simply wrap one Query: Query is single-shot (`executed` latches in
+ * handle()), so a retry MUST construct a new one — hence the thunk plus a
+ * replayed chain of .values()/.raw()/... calls.
+ *
+ * It extends Promise for the same reason postgres.js's own Query does: callers
+ * and tooling treat a query AS a promise (Promise.all, `instanceof Promise`,
+ * bun's expect().rejects). A bare thenable passes `await` and then fails those,
+ * which is the kind of difference that shows up only in the one place nobody
+ * tested. Execution still starts on then/catch/finally, never at construction,
+ * so an un-awaited query runs nothing and cannot raise an unhandled rejection.
+ */
+class RetryingQuery extends Promise<any> {
+  // Chained .then() must produce plain Promises, not more RetryingQuerys.
+  static get [Symbol.species]() { return Promise; }
+  start?: () => void;
+  then(...a: any[]) { this.start?.(); return super.then(...(a as [any, any])); }
+  catch(...a: any[]) { this.start?.(); return super.catch(...(a as [any])); }
+  finally(...a: any[]) { this.start?.(); return super.finally(...(a as [any])); }
+}
+
+function retryingQuery(make: () => any, what: string): any {
+  const chain: string[] = [];
+  const build = () => chain.reduce((q: any, m) => q[m](), make());
+  let live: any;
+  let resolve!: (v: any) => void;
+  let reject!: (e: any) => void;
+
+  const q: any = new RetryingQuery((res, rej) => { resolve = res; reject = rej; });
+  let started = false;
+  q.start = () => {
+    if (started) return;
+    started = true;
+    retrying(() => build(), what).then(resolve, reject);
+  };
+  for (const m of REPLAYABLE) q[m] = () => (chain.push(m), q);
+  for (const m of STREAMING) q[m] = (...a: any[]) => (live ??= build())[m](...a);
+  // .execute() means "start now, await later" — it must drive the SAME retrying
+  // path, not a second query alongside it.
+  q.execute = () => (q.start(), q);
+  q.cancel = () => live?.cancel?.();
+  return q;
+}
+
+/**
+ * Wrap a postgres.js client so every statement it issues survives a read-only
+ * backend. Returns a proxy; the original is untouched, so postgres.js internals
+ * (begin's own `begin`/`commit`, savepoints) never re-enter this logic.
+ *
+ * Three entry points, which together are every way a query reaches the server:
+ *   sql`...`      raw tagged templates (67 files import the client directly)
+ *   sql.unsafe()  EVERY drizzle query — select/insert/update/delete/execute all
+ *                 funnel through client.unsafe() in drizzle-orm/postgres-js
+ *   sql.begin()   transactions, including drizzle's db.transaction()
+ *
+ * begin() is retried AS A WHOLE and its body is not retried statement-by-
+ * statement. That is forced by postgres.js and verified against a real server:
+ * begin() calls Sql(handler) to build a FRESH client for the callback, so this
+ * proxy provably does not reach inside (an interception counter recorded 0 calls
+ * during a transaction body). It is also the only correct shape — 25006 aborts
+ * the whole transaction, so re-running one statement inside it would just draw
+ * 25P02 current_transaction_is_aborted. Postgres has already rolled the
+ * transaction back, so replaying the callback cannot double-write.
+ *
+ * CAVEAT, deliberate: a retried transaction callback re-runs any NON-database
+ * side effect it performs (an HTTP call, a queue publish). Same contract as the
+ * existing db/retry.ts withRetry() for 40001/40P01, and no transaction body here
+ * does that today.
+ */
+export function withReadOnlyRetry<T extends Sql<any>>(client: T): T {
+  return new Proxy(client, {
+    // sql`...` — tagged template only. sql('ident') and sql({...}) build
+    // Identifier/Builder FRAGMENTS that get embedded into a parent query and are
+    // never executed on their own; wrapping those would break interpolation.
+    // Same discrimination postgres.js itself uses (index.js: strings.raw check).
+    apply(target, thisArg, args) {
+      const [strings] = args;
+      if (!strings || !Array.isArray((strings as any).raw)) {
+        return Reflect.apply(target as any, thisArg, args);
+      }
+      return retryingQuery(
+        () => Reflect.apply(target as any, thisArg, args),
+        brief((strings as any).raw.join('?')),
+      );
+    },
+    get(target, prop, recv) {
+      if (prop === 'unsafe') {
+        return (...args: any[]) =>
+          retryingQuery(() => (target as any).unsafe(...args), brief(String(args[0] ?? '')));
+      }
+      if (prop === 'begin') {
+        return (...args: any[]) => {
+          const call = () => (target as any).begin(...args);
+          // begin(fn) / begin(options, fn). Anything else isn't a transaction.
+          return typeof args[args.length - 1] === 'function'
+            ? retrying(call, 'transaction')
+            : call();
+        };
+      }
+      return Reflect.get(target, prop, recv);
+    },
+  }) as T;
+}

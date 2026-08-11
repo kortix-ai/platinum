@@ -1,7 +1,7 @@
 import { drizzle } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import * as schema from './schema';
-import { isReadOnlyDbError } from '../dbErrors';
+import { withReadOnlyRetry } from './readOnlyRetry';
 
 const DEFAULT_URL = 'postgres://platinum_admin:devpass_change_me@127.0.0.1:5432/platinum';
 export const url = process.env.DATABASE_URL ?? DEFAULT_URL;
@@ -28,11 +28,13 @@ if (process.env.PT_PRODUCTION === '1' && url === DEFAULT_URL) {
 //                       purpose) and bounds a repeat to ~2 minutes instead of
 //                       ~30. At a ~15-connection pool that is ~7 reconnects a
 //                       minute, which the pooler absorbs.
-//                       This is a MITIGATION, not the fix: the real fix is to
-//                       detect SQLSTATE 25006 and evict that connection
-//                       immediately (research/multiregion/01-two-region-
-//                       architecture.md, Phase 0.1), which also stops a second
-//                       CP from split-braining on leader.ts:115-121.
+//                       This is a MITIGATION, and it only ever addressed the
+//                       per-CONNECTION shape. 2026-08-11 was per-TRANSACTION:
+//                       the pooler routed individual transactions to a read-only
+//                       backend, so no connection lifetime could help. The fix
+//                       for that is db/readOnlyRetry.ts, which retries SQLSTATE
+//                       25006 onto a different backend. max_lifetime stays at
+//                       120 for its original plan-cache purpose.
 //   connect_timeout:5  — fail fast on DB unreachable; CP returns 503 instead
 //                        of hanging Bun's event loop.
 //   statement_timeout  — per-session runaway-query cap. Set SERVER-SIDE
@@ -257,50 +259,25 @@ if (poolMax < POOL_FLOOR) {
     .catch(() => { /* the console line above is the floor */ });
 }
 
-export const sql = postgres(url, {
+// EVERY query — raw tagged template, drizzle statement, or transaction — leaves
+// through withReadOnlyRetry, so a pooler that hands us a read-only backend is
+// retried onto a different one instead of surfacing as a 503 (incident
+// 2026-08-11; see db/readOnlyRetry.ts). Wrapped BEFORE drizzle() is built on it
+// so the ORM inherits it rather than needing its own pass.
+export const sql = withReadOnlyRetry(postgres(url, {
   ...baseOpts,
   max: poolMax,
   connection: {
     application_name: `platinum-cp-${process.pid}`,
   } as any,
-});
+}));
 export const db = drizzle(sql, { schema });
 
-/**
- * Run a WRITE that must survive a read-only pooler backend.
- *
- * WHY THIS EXISTS — measured on prod 2026-08-04. PlanetScale put part of the
- * pooler into a read-only state. Direct writes succeeded 40/40 and user-facing
- * creates worked throughout, yet a fraction of pooled backends stayed pinned to
- * a node refusing writes and produced ~31 failures per minute across the
- * reconciler, seed-baker, leader lease, billing, host-health and secrets — for
- * fifteen minutes, across a CP restart, because the poison is per-BACKEND and a
- * client reconnect does not move it.
- *
- * The asymmetry is the whole point: retrying works. A read-only error aborts the
- * transaction server-side, so nothing partial was written and the operation is
- * safe to run again; the next attempt is very likely handed a different backend,
- * which writes fine. Without this, each caller either dies or skips a cycle and
- * the fleet limps until the provider finishes moving.
- *
- * Only for read-only failures. A connection drop, a constraint violation or a
- * bug must surface immediately — retrying those hides real problems.
- */
-export async function withWriteRetry<T>(fn: () => Promise<T>, attempts = 4): Promise<T> {
-  let last: unknown;
-  for (let i = 0; i < attempts; i++) {
-    try {
-      return await fn();
-    } catch (e) {
-      last = e;
-      if (!isReadOnlyDbError(e)) throw e;
-      // Small backoff: long enough for the pool to hand out a different backend,
-      // short enough that a 10s reconcile cycle still completes inside its tick.
-      if (i < attempts - 1) await new Promise((r) => setTimeout(r, 50 * (i + 1)));
-    }
-  }
-  throw last;
-}
+// withWriteRetry() USED TO LIVE HERE. It did exactly what readOnlyRetry.ts now
+// does, but callers had to remember to wrap — and by 2026-08-11 it guarded ONE
+// of the 306 write statements in this codebase. The retry is now unconditional
+// at the client, so there is nothing left to opt into and no second, weaker path
+// for a future write to pick by accident.
 
 // Dedicated pool for the timer-driven control loops (reconciler, leader lease,
 // host reachability probe). Request handlers must NEVER use it.
@@ -317,13 +294,17 @@ export async function withWriteRetry<T>(fn: () => Promise<T>, attempts = 4): Pro
 // set as the request pool (shared baseOpts so the two cannot drift) with a
 // distinct application_name so pg_stat_activity shows the split.
 const controlMax = controlMaxRequested;
-export const sqlControl = postgres(url, {
+// Same read-only retry as the request pool. The control loops are where a
+// misrouted write hurts most and shows least: on 2026-08-11 the status sampler
+// stopped writing for 186s and the only symptom anyone saw was the
+// cp_sampler_stale page, with no indication a write had been refused.
+export const sqlControl = withReadOnlyRetry(postgres(url, {
   ...baseOpts,
   max: controlMax,
   connection: {
     application_name: `platinum-cp-ctl-${process.pid}`,
   } as any,
-});
+}));
 export const dbControl = drizzle(sqlControl, { schema });
 
 // FAA boot gate. A CP that cannot reach Postgres must fail LOUD — crash-loop under

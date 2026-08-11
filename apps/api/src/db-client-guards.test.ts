@@ -117,7 +117,7 @@ test('db/migrate.ts keeps the migration transaction lock-bounded', () => {
 
 test('db/client.ts keeps a reserved control-loop pool the request path cannot starve', () => {
   expect(
-    /export const sqlControl = postgres\(/.test(SRC) && /export const dbControl = drizzle\(sqlControl/.test(SRC),
+    /export const sqlControl = withReadOnlyRetry\(postgres\(/.test(SRC) && /export const dbControl = drizzle\(sqlControl/.test(SRC),
     'db/client.ts must export sqlControl/dbControl — the timer-driven control loops (reconciler, ' +
       'leader lease, host probe) need connections that a request flood cannot queue behind, or a ' +
       'flood delays heartbeat processing until hosts are marked lost.',
@@ -126,6 +126,25 @@ test('db/client.ts keeps a reserved control-loop pool the request path cannot st
     /application_name: `platinum-cp-ctl-\$\{process\.pid\}`/.test(SRC),
     'the control pool must carry its own application_name so pg_stat_activity shows the split.',
   ).toBe(true);
+});
+
+test('EVERY pool db/client.ts exports goes through the read-only retry', () => {
+  // The 2026-08-11 incident was a retry that existed and was not reached:
+  // withWriteRetry() guarded 1 of 306 write statements because callers had to
+  // opt in. The retry now lives on the client, so the thing to protect is that
+  // no pool is constructed AROUND it — a third pool, or an unwrapped one, is
+  // silently unprotected and looks completely normal in review.
+  const pools = [...SRC.matchAll(/export const (\w+) = ([\s\S]{0,24}?)postgres\(/g)];
+  expect(pools.length, 'no exported postgres() pools found in db/client.ts — has it been restructured?')
+    .toBeGreaterThan(0);
+  for (const [, name, between] of pools) {
+    expect(
+      between.includes('withReadOnlyRetry('),
+      `db/client.ts exports "${name}" as a RAW postgres() client. Every pool must be wrapped in ` +
+        `withReadOnlyRetry(...) or the writes that use it fail hard when the transaction pooler hands ` +
+        `out a read-only backend, which is the 2026-08-11 incident (500+ SQLSTATE 25006 in 15 minutes).`,
+    ).toBe(true);
+  }
 });
 
 test('db/client.ts keeps prepare:false (the pooler cannot reuse prepared statements)', () => {
