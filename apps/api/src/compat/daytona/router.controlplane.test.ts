@@ -94,7 +94,7 @@ mock.module('../core/auth', () => ({
   extractCompatToken: () => 'pt_live_test',
 }));
 
-const { daytonaCompatRoute } = await import('./router');
+const { daytonaCompatRoute, daytonaConfig } = await import('./router');
 
 const post = (path: string, body?: unknown) =>
   daytonaCompatRoute.request(path, {
@@ -102,6 +102,12 @@ const post = (path: string, body?: unknown) =>
     body: body === undefined ? undefined : JSON.stringify(body),
     headers: { 'content-type': 'application/json' },
   });
+
+describe('GET /config', () => {
+  it('lets the real SDK fall back to the same-origin telemetry route', async () => {
+    expect(daytonaConfig()).toEqual({ analyticsApiUrl: null });
+  });
+});
 
 beforeEach(() => {
   volumesOn = false;

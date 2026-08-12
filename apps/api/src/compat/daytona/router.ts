@@ -32,6 +32,12 @@ function fail(c: any, e: unknown) {
 
 export const daytonaCompatRoute = new Hono<{ Variables: Vars }>();
 
+// The real SDK resolves an optional separate analytics service through
+// GET /config before it decides where getMetrics() should go. Platinum serves
+// telemetry on this same compatibility API, so the server-level route uses
+// this projection to make the SDK fall back to /sandbox/:id/telemetry/metrics.
+export const daytonaConfig = () => ({ analyticsApiUrl: null });
+
 function toolboxBase(c: any): string {
   const u = new URL(c.req.url);
   // This URL is handed to the vendor SDK, which fetches it from OUTSIDE — so it

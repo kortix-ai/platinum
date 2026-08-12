@@ -44,7 +44,10 @@ DAYTONA_API_KEY="$PT_TOKEN" DAYTONA_API_URL="${PT_API_URL%/}/api/daytona" \
 
 echo; echo "== e2b (real e2b SDK) =="
 if [ -n "${E2B_DOMAIN:-}" ]; then
-  E2B_API_KEY="$PT_TOKEN" E2B_DOMAIN="$E2B_DOMAIN" \
+  # e2b 2.35+ validates its hosted-cloud key prefix client-side. Its documented
+  # alternative-deployment switch keeps the real SDK/auth header intact while
+  # allowing Platinum's native pt_live_* credential format.
+  E2B_API_KEY="$PT_TOKEN" E2B_DOMAIN="$E2B_DOMAIN" E2B_VALIDATE_API_KEY=false \
     node "$SCRATCH/e2b_ts.mjs" || rc=1
 else
   echo "FAIL  e2b driver did not run — set E2B_DOMAIN (e.g. e2b.127.0.0.1.nip.io)"

@@ -126,6 +126,13 @@ async function checkCodeLanguages() {
       continue;
     }
     try {
+      if (language === 'javascript') {
+        const runtime = await box.process.executeCommand('command -v node');
+        if (runtime.exitCode !== 0) {
+          warn(`process.codeRun ${language}`, `no node runtime in ${snapshot}`);
+          continue;
+        }
+      }
       const r = await box.process.codeRun(source);
       if (expect === 'refuse') {
         record(`process.codeRun ${language} refused (documented GAP)`, false, `accepted → ${JSON.stringify(r.result)}`);
@@ -205,20 +212,25 @@ try {
   const combined = String(both.result);
   record('process.executeCommand combines stdout+stderr', combined.includes('out') && combined.includes('err'), JSON.stringify(combined));
 
-  const code = await sandbox.process.codeRun('print(2 + 2)');
-  record('process.codeRun (text)', String(code.result).includes('4'));
-  // charts are a documented GAP → always empty.
-  record('process.codeRun charts == [] (documented GAP)', Array.isArray(code.artifacts?.charts) && code.artifacts.charts.length === 0);
+  const pythonRuntime = await sandbox.process.executeCommand('command -v python3');
+  if (pythonRuntime.exitCode === 0) {
+    const code = await sandbox.process.codeRun('print(2 + 2)');
+    record('process.codeRun (text)', String(code.result).includes('4'));
+    // charts are a documented GAP → always empty.
+    record('process.codeRun charts == [] (documented GAP)', Array.isArray(code.artifacts?.charts) && code.artifacts.charts.length === 0);
 
-  // argv + envs are honoured (they used to be rejected outright).
-  try {
-    const withArgs = await sandbox.process.codeRun(
-      'import os, sys\nprint(os.environ.get("PT_CONF", "") + "|" + (sys.argv[1] if len(sys.argv) > 1 else ""))',
-      { argv: ['alpha'], env: { PT_CONF: 'beta' } },
-    );
-    record('process.codeRun argv + envs', String(withArgs.result).includes('beta|alpha'), JSON.stringify(withArgs.result));
-  } catch (e) {
-    record('process.codeRun argv + envs', false, e?.message ?? String(e));
+    // argv + envs are honoured (they used to be rejected outright).
+    try {
+      const withArgs = await sandbox.process.codeRun(
+        'import os, sys\nprint(os.environ.get("PT_CONF", "") + "|" + (sys.argv[1] if len(sys.argv) > 1 else ""))',
+        { argv: ['alpha'], env: { PT_CONF: 'beta' } },
+      );
+      record('process.codeRun argv + envs', String(withArgs.result).includes('beta|alpha'), JSON.stringify(withArgs.result));
+    } catch (e) {
+      record('process.codeRun argv + envs', false, e?.message ?? String(e));
+    }
+  } else {
+    warn('process.codeRun python', `no python3 runtime in ${process.env.PT_TEMPLATE}`);
   }
 
   // The client's CodeLanguage enum is python | javascript | typescript — NOT the
