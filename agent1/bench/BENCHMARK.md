@@ -1,5 +1,13 @@
 # PlatinumBench — capacity, resilience & competitive proof
 
+**BENCH_VERSION: 24** — adds the B2 stateful cross-host migration guard. It
+requires two ready, proxy-reachable, S3-capable hosts with the same non-empty
+snapshot family and exact CPU-model key, forces source placement, and migrates
+a running guest through the public admin path while probing it and a colocated
+control guest. Exact target placement, persistent byte fidelity, zero neighbour
+probe failures, cleanup, and customer-path recovery within 60 seconds are hard
+invariants. Both source directions must be covered.
+
 **BENCH_VERSION: 23** — adds a lane-aware public-edge guard for two previously
 missing file flows. Five identical runs must prove byte-exact ranged reads across
 the first page, a page boundary, and a short EOF page with authoritative total/EOF
@@ -237,7 +245,7 @@ the master list — "all the flows across that we could potentially encounter."
 
 ### B. Host / node — planned operations
 - B1 **Drain / graceful retire** (`/admin/hosts/:id/drain`) → reconciler cold-migrates stopped sandboxes off, ephemeral auto-stop empties the rest. *Invariant:* zero running sandbox dropped. *Measure:* evacuation time, per-sandbox migration latency.
-- B2 **Warm stateful migration node→node** (rootfs rsync to peer, reboot there). *Invariant:* state fidelity (files + memory where applicable) intact. *Measure:* migration latency, downtime per sandbox.
+- B2 **Warm stateful migration node→node** (stop-snapshot + CAS fetch to peer, reboot there). *Invariant:* exact target placement, persistent state fidelity, zero colocated-neighbour loss, and public exec-path recovery within 60s. *Measure:* migration latency and downtime per sandbox. `warm-migration` covers both directions on agent1 and fails closed on unclassified or CPU-incompatible hosts.
 - B3 **Add a node** mid-load (`host-install` join). *Invariant:* scheduler spreads onto it. *Measure:* does the knee move linearly (horizontal-scale proof) or does CP/scheduler bottleneck.
 - B4 **Host-agent restart** (KillMode=process) — VMs must survive the agent bouncing. *Invariant:* zero VM interruption (zdt-probe 6997/6997).
 - B5 **Host kernel / hypervisor upgrade** (drain-reboot-cycle).

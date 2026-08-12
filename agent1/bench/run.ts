@@ -123,7 +123,7 @@ if (layer === "liveness") {
   const { runWarmMigration } = await import("./warmMigration.ts");
   const rep = await runWarmMigration(p, lane, api, process.env.PT_TOKEN, Number(arg("source-index") ?? 0));
   write("warm-migration", rep);
-  console.log(`\nL3 planned operation — ${rep.case}: source=${rep.sourceHostId ?? "unproven"} target=${rep.targetHostId ?? "unproven"} migration=${rep.migrationSec ?? "unbounded"}s exec-downtime=${rep.execDowntimeSec ?? "unbounded"}s probes=${rep.probeFailures}/${rep.probeAttempts} neighbour=${rep.neighbourProbeFailures}/${rep.neighbourProbeAttempts} marker=${rep.markerHeld ? "HELD" : "FAILED"} invariant=${rep.invariantHeld ? "HELD" : "VIOLATED"}`);
+  console.log(`\nL3 planned operation — ${rep.case}: source=${rep.sourceHostId ?? "unproven"} target=${rep.targetHostId ?? "unproven"} migration=${rep.migrationSec ?? "unbounded"}s exec-downtime=${rep.execDowntimeSec ?? "unbounded"}s/${rep.execDowntimeBoundSec}s probes=${rep.probeFailures}/${rep.probeAttempts} neighbour=${rep.neighbourProbeFailures}/${rep.neighbourProbeAttempts} marker=${rep.markerHeld ? "HELD" : "FAILED"} invariant=${rep.invariantHeld ? "HELD" : "VIOLATED"}`);
   process.exit(rep.invariantHeld ? 0 : 1);
 } else {
   console.error(`unknown layer ${layer} (liveness|l1|chaos|durability|physical-host-loss|watchdog|postgres-pitr|warm-migration)`); process.exit(2);

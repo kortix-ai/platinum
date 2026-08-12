@@ -56,6 +56,7 @@ export const FLOWS: Flow[] = [
   // ── reliability (make it fail) ──
   { area: "reliability", flow: "zero-downtime blue-green deploy", status: "verify", probe: "infra/zdt-probe + cp-swap gate" },
   { area: "reliability", flow: "host drain → cold-migrate", status: "verify", probe: "infra/drain-seamless-test.sh" },
+  { area: "reliability", flow: "warm stateful cross-host migration", status: "bench", probe: "bench:warm-migration", notes: "BENCH_VERSION 24 requires exact target placement, persistent bytes, zero neighbour loss, cleanup, and public exec recovery within 60s in both directions" },
   { area: "reliability", flow: "CP wedge → watchdog restart", status: "bench", probe: "bench:watchdog SIGSTOP → application-supervised replacement + public liveness RTO", notes: "BENCH_VERSION 7; independent delayed rescue fails closed and prevents a wedged lane" },
   { area: "reliability", flow: "host-agent crash → VMs survive (KillMode=process)", status: "verify", probe: "zdt-probe + verify/cas-stress.sh + verify/stability-e2e.sh", notes: "BENCH_VERSION 14 routes restarts to every actual placement host and concurrently requires all guests to recover within 30s measured from fault initiation" },
   { area: "reliability", flow: "reconciler drift healing (phantom-running reap)", status: "verify", probe: "verify/e2e-deep.sh orphan invariants" },

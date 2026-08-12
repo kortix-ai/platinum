@@ -34,6 +34,11 @@ export function compatibleMigrationTargets(hosts: MigrationHost[]): MigrationHos
   return ready;
 }
 
+export const WARM_MIGRATION_DOWNTIME_BOUND_SEC = 60;
+export function migrationDowntimeHeld(value: number | null, bound = WARM_MIGRATION_DOWNTIME_BOUND_SEC): boolean {
+  return value !== null && Number.isFinite(value) && value >= 0 && value <= bound;
+}
+
 export interface WarmMigrationReport {
   benchVersion: 24;
   layer: "L3-chaos";
@@ -47,6 +52,8 @@ export interface WarmMigrationReport {
   neighbourId: string | null;
   migrationSec: number | null;
   execDowntimeSec: number | null;
+  execDowntimeBoundSec: number;
+  execDowntimeBoundHeld: boolean;
   probeAttempts: number;
   probeFailures: number;
   neighbourProbeAttempts: number;
@@ -82,6 +89,8 @@ export async function runWarmMigration(
     neighbourId: null,
     migrationSec: null,
     execDowntimeSec: null,
+    execDowntimeBoundSec: WARM_MIGRATION_DOWNTIME_BOUND_SEC,
+    execDowntimeBoundHeld: false,
     probeAttempts: 0,
     probeFailures: 0,
     neighbourProbeAttempts: 0,
@@ -136,6 +145,8 @@ export async function runWarmMigration(
 
   let originalHosts: MigrationHost[] = [];
   const owned = new Set<string>();
+  let probing = false;
+  let probePromises: Array<Promise<void>> = [];
   const restoreStates = async () => {
     for (const host of originalHosts) {
       if (["ready", "draining", "quarantined"].includes(host.state)) {
@@ -192,7 +203,7 @@ export async function runWarmMigration(
     const neighbourSeed = await p.exec(neighbourId, ["sh", "-c", `printf %s '${neighbourMarker}' > /root/.pt-b2-neighbour; sync; cat /root/.pt-b2-neighbour`]);
     if (neighbourSeed.code !== 0 || neighbourSeed.stdout.trim() !== neighbourMarker) throw new Error("failed to seed neighbour marker");
 
-    let probing = true;
+    probing = true;
     let lastSuccessAt = Date.now();
     let longestGapMs = 0;
     const probeLoop = async () => {
@@ -219,6 +230,7 @@ export async function runWarmMigration(
     };
     const sourceProbe = probeLoop();
     const neighbourProbe = neighbourLoop();
+    probePromises = [sourceProbe, neighbourProbe];
     await sleep(500);
     const migrationStarted = Date.now();
     const migrated = await request("POST", `/v1/sandboxes/${sandboxId}/migrate`, { target_host_id: target.id }, 360_000);
@@ -237,6 +249,7 @@ export async function runWarmMigration(
     probing = false;
     await Promise.all([sourceProbe, neighbourProbe]);
     report.execDowntimeSec = Math.round(Math.max(longestGapMs, Date.now() - lastSuccessAt) / 100) / 10;
+    report.execDowntimeBoundHeld = migrationDowntimeHeld(report.execDowntimeSec, report.execDowntimeBoundSec);
     if (!recovered) throw new Error("migrated guest did not recover on the target with exact bytes");
     report.targetPlacementHeld = true;
     report.markerHeld = true;
@@ -244,6 +257,8 @@ export async function runWarmMigration(
   } catch (error: any) {
     report.notes.push(`failure: ${error?.message ?? error}`);
   } finally {
+    probing = false;
+    await Promise.allSettled(probePromises);
     await restoreStates();
     for (const id of owned) await p.destroy(id).catch((error) => report.notes.push(`cleanup ${id}: ${error.message}`));
     const remaining = await p.list().catch(() => []);
@@ -251,6 +266,6 @@ export async function runWarmMigration(
   }
 
   report.invariantHeld = report.targetPlacementHeld && report.markerHeld && report.neighbourHeld &&
-    report.cleanupHeld && report.migrationSec !== null && report.execDowntimeSec !== null;
+    report.cleanupHeld && report.migrationSec !== null && report.execDowntimeBoundHeld;
   return report;
 }
