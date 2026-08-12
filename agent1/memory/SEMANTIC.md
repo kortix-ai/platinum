@@ -293,6 +293,17 @@ full 300-second bounds, and took 11m13s. An executable-aware classifier retained
 archive/backup tar and template/podman detection without matching wrappers. Exact-SHA
 workflow `31601961043` rolled both hosts with all gates green in 1m48s (44s roll step),
 and independent public liveness held at `git:bae7a31fdadc`.
+**Host-roll heartbeat-gate finding (2026-08-12):** service active, registration,
+self-test, and one readiness transition do not prove schedulability. Two successive
+current-source rolls passed those checks, then both agents stopped advancing
+`hosts.last_heartbeat` after roughly six 5s ticks; after 30s the scheduler correctly
+excluded them and public create returned 503 no-capacity. The behavior survived a full
+source revert and Go 1.22.12→1.22.2 rebuild, while a preserved old binary heartbeats
+indefinitely but disables S3/CAS because it predates URL endpoint normalization. Therefore
+agent1 is temporarily usable in explicit local-only archive/CAS degraded mode. Release
+truth for hosts now requires recurring DB heartbeat advancement beyond the scheduler
+freshness cutoff plus authenticated create→exec→delete; fixing the tick-six telemetry/
+CP-response interaction is the lane's P0 before H3 work resumes.
 
 ## 7. Credibility — the proof (or it's benchmarketing)
 

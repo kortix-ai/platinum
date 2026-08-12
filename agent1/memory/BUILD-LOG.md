@@ -768,3 +768,43 @@ live host inventory, zero-sandbox audit, public health, and exact command
 `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun agent1/bench/run.ts --lane
 agent1 --layer liveness` = PASS. No main/staging/prod branch, host, API, or environment
 was touched.
+
+### 2026-08-12 16:19 · Rejected VM-OOM challenger; found heartbeat-blind host roll gate
+what: added and ran a deterministic agent1-only H3 probe that colocated a victim and
+neighbour, joined a bounded allocator to the victim's real `pt-vm-*` cgroup, and required
+an OOM kill, victim convergence, uninterrupted neighbour markers, unchanged host-agent
+PID, cleanup, and same-host recovery. The live champion sample had
+`memory.oom.group=0`; it happened to contain one OOM without collateral damage, but did
+not prove atomic cgroup containment. Challenged that gap with systemd `OOMPolicy=kill`
+on VM scopes, deployed commit `1245dae2`, then reverted the full change in `9c43d873`.
+Both exact host workflows passed their release gate yet, after about six five-second
+heartbeat ticks, both hosts stopped advancing `last_heartbeat` and the scheduler returned
+public HTTP 503 no-capacity. The failure reproduced after the source revert and with
+current-source binaries built under Go 1.22.12 and 1.22.2, so it is not attributed to the
+OOM diff or Go patch level. SIGQUIT showed `heartbeatLoop` waiting at its ticker; the
+remaining causal boundary is the tick-six telemetry/S3-CAS-enabled path or its CP response.
+why: H3 was the remaining unproved stress invariant, but keeping a challenger without a
+recurring-heartbeat-safe rollout would make the cell less reliable. A release gate that
+accepts initial registration/readiness while every host becomes scheduler-stale is a P0
+reliability flaw and supersedes H3 until resolved.
+outcome: challenger rejected and reverted; H3 remains open. Emergency lane recovery copied
+the known-heartbeating pre-endpoint-normalization backup binary (SHA-256
+`54dbd5f8359adabd7ce8b3211b271b9a292d766df7293f814b88c9ed67166771`) from host-1 to
+both hosts and restarted sequentially. Both then advanced `last_heartbeat` every ~5s for
+more than 45s, remained ready with unchanged service PIDs/restart counts, and authenticated
+create→exec→delete passed. This is usable but degraded recovery, not a platform fix: the
+old binary rejects the current URL-form S3 endpoint, so host archive/CAS materialization
+is local-only until the heartbeat P0 is repaired and a current binary passes a >30s gate.
+Zero live sandboxes remained. Coverage does not move because the H3 harness and challenger
+were reverted; the benchmark report is retained as negative/baseline evidence only.
+evidence: baseline report
+`reports/agent1/bench/2026-08-12T13-51-13-945Z-vm-cgroup-oom.json`
+(`oom_kill=1`, victim 13.1s, neighbour 0/42 failures, same PID, recovery 0.8s,
+`memory.oom.group=0`); no-capacity report
+`reports/agent1/bench/2026-08-12T13-55-56-630Z-vm-cgroup-oom.json`; challenger/revert
+commits `1245dae2`/`9c43d873`; successful-but-insufficient workflows `31603749286` and
+`31604127001`; CP heartbeat rows sampled beyond 45s after recovery; public `/health` =
+ok; exact final command `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun
+agent1/bench/run.ts --lane agent1 --layer liveness` = PASS. Local HEAD and
+`origin/agent1` were both `9c43d873` before this memory-only closeout. No
+main/staging/prod branch, host, API, or environment was touched.

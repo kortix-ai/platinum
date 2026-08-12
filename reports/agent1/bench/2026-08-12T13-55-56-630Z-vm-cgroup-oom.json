@@ -1,0 +1,32 @@
+{
+  "benchVersion": 17,
+  "layer": "L3-chaos",
+  "case": "h3-vm-cgroup-oom",
+  "lane": "agent1",
+  "startedAt": "2026-08-12T13:55:56.631Z",
+  "targetHostId": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+  "victimId": null,
+  "neighbourId": null,
+  "scopeMemoryMaxBytes": null,
+  "scopeOomGroup": null,
+  "oomKillBefore": null,
+  "oomKillAfter": null,
+  "oomKillDelta": null,
+  "victimTerminalState": null,
+  "victimConvergenceSec": null,
+  "neighbourProbeAttempts": 0,
+  "neighbourProbeFailures": 0,
+  "neighbourMarkerHeld": false,
+  "hostAgentPidBefore": null,
+  "hostAgentPidAfter": null,
+  "hostAgentSurvived": false,
+  "recoverySec": null,
+  "recoveryPlacedOnTarget": false,
+  "cleanupHeld": true,
+  "invariantHeld": false,
+  "notes": [
+    "the injector joins one existing pt-vm scope and allocates beyond that scope's real memory.max",
+    "success requires a positive memory.events oom_kill delta, victim terminalization, uninterrupted colocated neighbour exec, the same host-agent PID, and same-host recovery",
+    "failure: target create returned 503 code=unavailable message="
+  ]
+}

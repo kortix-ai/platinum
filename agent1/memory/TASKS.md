@@ -82,6 +82,16 @@ Source of truth for everything Marko asked + build status. Update continuously.
   executable-aware classifier plus fixture. Exact-SHA Agent-1 workflow `31601961043`
   rolled both hosts with all gates green in 1m48s (44s roll step), versus 11m13s
   (10m14s roll step) and two phantom 300s drains in `31600116539`.
+- 🔨 P0 recurring-heartbeat-safe host release: both exact workflows `31603749286` and
+  `31604127001` passed registration/readiness gates although both current-source agents
+  froze `last_heartbeat` after about six ticks and public creates became clean 503
+  no-capacity. Agent1 is temporarily recovered on the old heartbeating binary on both
+  hosts, but S3/CAS is disabled there. Instrument tick-six telemetry/CP response, repair
+  the cause, and require heartbeat advancement for >30s plus liveness before a roll passes.
+- ⏳ H3 deterministic VM OOM containment: the new cgroup injector proved the champion's
+  `memory.oom.group=0` and one held sample (victim 13.1s, neighbour 0/42 failures), but
+  `OOMPolicy=kill` was rejected/reverted when its roll encountered the independent P0.
+  Restore the benchmark from `1245dae2` only after current host binaries heartbeat safely.
 - ✅ Repair the watchdog's current Bun FFI type contract (`Library`, not removed
   `DynamicLibrary`); API typecheck and watchdog unit tests pass without runtime changes.
 - ⏳ Add a process-scoped S3 outage injector that cannot sever host CP traffic, then

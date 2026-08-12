@@ -241,7 +241,14 @@ bun agent1/run-verify.ts --lane agent1 --suite stability --repeat 5         # D3
   `ensureEgressGuard`, including when the metadata guard kill switch is off.
 - Agent-1 host rolls use the `Agent-1` GitHub Environment. It owns `HOSTS` as
   `51.159.202.234 51.159.202.237`; a watched roll must finish green and the live host rows
-  must report the dispatched SHA before benchmarking.
+  must report the dispatched SHA before benchmarking. Registration/readiness is not a
+  sufficient health gate: sample each target's authoritative `hosts.last_heartbeat` for
+  longer than the scheduler's 30s freshness cutoff and require multiple advances, then
+  run authenticated create→exec→delete. The 2026-08-12 current-source agents froze after
+  roughly six ticks despite a green workflow. If emergency recovery uses the preserved
+  old binary, record its checksum/version and verify journal S3 state; that build cannot
+  parse the current URL endpoint and is archive/CAS local-only, so it is degraded recovery,
+  never a completed fix.
 - An empty public-IP discovery result is a transient observation, not authority to erase a
   known host route. Verify both the live `public_ip` and `proxy_reachable` after every host
   restart; BENCH_VERSION 13 guards this on agent1.

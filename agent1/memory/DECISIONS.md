@@ -142,3 +142,12 @@ it. Amend status in place when a decision changes; keep the trail.
   cannot exclude its wrapper. The dedicated classifier counts only real backup/archive tar
   and template/podman executables. Exact-SHA two-host rollout time fell from 11m13s to 1m48s
   while every health and VM-preservation gate held. ✅
+- **2026-08-12 · Reject the VM-scope OOM challenger until host rolls prove recurring
+  scheduler heartbeats** — `OOMPolicy=kill` is directionally stronger than the observed
+  champion's `memory.oom.group=0`, but both its rollout and the full source revert passed
+  a gate that watched only initial registration/readiness while recurring heartbeats later
+  froze. Keeping any challenger under an invalid availability gate would violate the
+  reliability goal. The source change and benchmark are reverted; agent1 temporarily runs
+  the known-heartbeating old binary with S3/CAS explicitly degraded. A current build may
+  return only after repeated `last_heartbeat` advancement beyond 30s and authenticated
+  create→exec→delete pass. H3 remains open. ⏳
