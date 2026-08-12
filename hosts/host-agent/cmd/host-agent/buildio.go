@@ -1338,12 +1338,26 @@ func maybeSudo(argv []string) []string {
 // WHICH SIDE PAYS, deliberately. Classifying the stop's clone background means
 // it can queue behind a burst of creates, and that queueing is inside the stop
 // command's visibility deadline (apps/api/src/hostCommandPolicy.ts). Blowing
-// that deadline is survivable and bounded: the command is marked 'failed', the
-// host's real completion is dropped as a duplicate, and the row converges to
-// 'stopped' — no failed-start, no delete (reconciler.ts:3049 restricts the
-// failed-start reap to starting/resuming precisely because a stop can leave a
-// live guest). Starving creates is a 20x median regression on a user who is
-// sitting there waiting. Nobody is waiting on a stop's upload clone.
+// that deadline is survivable and bounded IN THE CONTROL PLANE: the command is
+// marked 'failed', the host's real completion is dropped as a duplicate, and the
+// row converges to 'stopped' — no failed-start, no delete (reconciler.ts:3049
+// restricts the failed-start reap to starting/resuming precisely because a stop
+// can leave a live guest).
+//
+// THAT IS NOT THE WHOLE CONSEQUENCE, and stating only the CP half is what this
+// comment used to do. 'stopped' makes a /start legal, so the reconciler
+// converging an overrun stop hands the user a start while the clone is still
+// QUEUED right here. The clone would then take a post-restart disk and the
+// uploader would pair it with pause-time RAM — the torn image again, reached
+// through the gate instead of through the upload. The ordering is therefore not
+// left to a timing budget at all: loadAndResume fences on the sandbox's staging
+// lock (awaitSnapStaging, pause.go) and waits this queue out. A missed stop
+// deadline now costs a spurious 'failed' command and a start that waits, not a
+// snapshot nobody can trust.
+//
+// Starving creates is a 20x median regression on every user sitting in front of
+// a spawn. A queued stop clone makes at most that one sandbox's own next start
+// wait, and only when one arrives mid-capture.
 var cloneGate = newHeavyGate(4, 3)
 
 // backupPauseGate serializes the PAUSE window of sandbox backups on this host.

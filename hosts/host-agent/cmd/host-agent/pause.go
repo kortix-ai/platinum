@@ -68,7 +68,7 @@ var errAlreadyStopped = fmt.Errorf("sandbox not running on this host (already st
 // hibernation cycles (minutes-to-hours between stops) never
 // contend on this mutex.
 //
-// IT NEVER COVERED /start, AND CANNOT. A stop and a start are
+// IT NEVER COVERED /start, AND MUST NOT. A stop and a start are
 // different commands running in different goroutines, and only
 // pause takes this lock; that is the hole that let a restarted
 // guest write underneath the uploader. The uploader now reads a
@@ -81,11 +81,80 @@ var errAlreadyStopped = fmt.Errorf("sandbox not running on this host (already st
 //     from pause N would leave the CP pointing at the older
 //     memory+rootfs pair — self-consistent bytes that silently
 //     resume the box a session behind.
+//
+// Making /start take THIS lock is the obvious-looking fix and is
+// the wrong one: it is held for the whole S3 push (30-minute
+// deadline), so a start would wait on the network for a box the
+// user is sitting in front of. The start fence is a SECOND,
+// much shorter lock — snapStagingLocks, below.
 var snapUploadLocks sync.Map // sandboxID -> *sync.Mutex
 
 func getSnapUploadLock(sandboxID string) *sync.Mutex {
 	mu, _ := snapUploadLocks.LoadOrStore(sandboxID, &sync.Mutex{})
 	return mu.(*sync.Mutex)
+}
+
+// snapStagingLocks: the /start fence, and the other half of the
+// stop-snapshot fix. Held ONLY while a staging clone for this
+// sandbox is being taken — never across its upload.
+//
+// WHY A CLONE ALONE IS NOT ENOUGH. Once the uploader reads an
+// immutable clone, a /start during the UPLOAD is harmless, which
+// is what buys the 30-minute push its freedom. But cp is reading
+// the LIVE inode for the seconds it runs, and it can sit queued
+// behind cloneGate for much longer than that. A /start that lands
+// in that window re-attaches the same rootfs read-write and the
+// clone then captures a post-restart disk paired with pause-time
+// RAM: the same torn image, through a smaller hole. That hole is
+// reachable in practice — a stop that blows its visibility
+// deadline (a starved background clone does exactly that) has its
+// row converged to 'stopped' by the reconciler while the clone is
+// still queued, and the CP then dispatches the /start itself.
+// "Small window" is the argument that produced the torn manifests
+// operators have already quarantined, so it is closed rather than
+// argued about.
+//
+// SCOPE IS THE WHOLE POINT. stageSnapForUpload takes this before
+// it queues for cloneGate and releases it the moment the clone is
+// on disk; the upload runs outside it. So a start waits for a
+// clone (seconds, plus whatever queue a create burst imposes) and
+// never for S3.
+//
+// LOCK ORDER, for anyone adding a third: pause takes
+// snapUploadLocks then snapStagingLocks, and loadAndResume takes
+// snapStagingLocks alone. Nothing takes them the other way round.
+var snapStagingLocks sync.Map // sandboxID -> *sync.Mutex
+
+func getSnapStagingLock(sandboxID string) *sync.Mutex {
+	mu, _ := snapStagingLocks.LoadOrStore(sandboxID, &sync.Mutex{})
+	return mu.(*sync.Mutex)
+}
+
+// awaitSnapStaging blocks until no stop-snapshot staging clone is in flight for
+// this sandbox, then returns. A BARRIER, not a hold: it unlocks immediately,
+// because the guarantee needed is only that the clone happens-before the guest
+// runs again. Holding it across the resume would make the next stop's staging
+// wait out a boot, and a failed resume can take minutes.
+//
+// The wait is logged when it is real. A start that waits here means the CP
+// dispatched it while this host was still capturing the stop — the pathological
+// ordering this fence exists for — and that is worth a line in the journal
+// rather than an unexplained second on the start path.
+//
+// NO TIMEOUT, deliberately. A cp wedged in D-state on a degraded mount would
+// wedge this start with it (the CP then reaps it as failed-start), and that is
+// the right outcome: the file cp cannot read is the rootfs the start would boot
+// from. A bounded wait would just hand the guest that same disk and mint the
+// torn snapshot anyway.
+func awaitSnapStaging(sandboxID string) {
+	mu := getSnapStagingLock(sandboxID)
+	t0 := time.Now()
+	mu.Lock()
+	mu.Unlock()
+	if d := time.Since(t0); d > time.Second {
+		log.Printf("[host-agent] resume %s waited %dms for this sandbox's stop-snapshot clone to finish "+
+			"(a /start arrived while the stop was still capturing) — it did NOT wait for the S3 upload", sandboxID, d.Milliseconds())
+	}
 }
 
 // ondemandMarkerPath is the on-disk restore-provenance marker. loadAndResume
@@ -939,6 +1008,16 @@ func reclaimGuestIP(sandboxID, ip string) (int, error) {
 // looked up: see the note above applyEgressPolicyToTap for the race a
 // sandbox-keyed side channel loses to a concurrent restore of the same sandbox.
 func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (string, error) {
+	// FENCE FIRST, before this function reads or moves anything. A stop that is
+	// still taking its upload clone is reading the live rootfs and the live
+	// stop-snap dir; everything below either rewrites those (config.json), moves
+	// them (the disk-only rename) or hands them to a guest that will. Waiting here
+	// is bounded by that clone, never by its S3 upload — see snapStagingLocks.
+	//
+	// The barrier is the FIRST statement deliberately: a fence with statements
+	// above it is one edit away from being useless, and the next thing added to a
+	// resume is as likely to go at the top as anywhere else.
+	awaitSnapStaging(sandboxID)
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	snapDir := filepath.Join(jailDir, "stop-snap")
 	mb, err := os.ReadFile(filepath.Join(snapDir, "stop-meta.json"))

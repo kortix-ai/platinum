@@ -22,7 +22,23 @@ package main
 // the VM is down; it never opens a live file again. cp --reflink=always issues
 // FICLONE, which XFS performs under the inode locks after flushing dirty pages,
 // so the clone is atomic and the live rootfs is free the instant it returns.
-// /start never waits for S3, and there is nothing left for a writer to tear.
+// /start never waits for S3, and there is nothing left for the UPLOAD to tear.
+//
+// THE CLONE ITSELF STILL HAS TO BE FENCED, which the clone alone does not give
+// you and which the first two rounds of this fix asserted away. cp reads the
+// LIVE inode for the seconds it runs, and it can sit queued behind cloneGate for
+// much longer than that. A /start in that window re-attaches the same rootfs
+// read-write, and the clone then captures a post-restart disk paired with
+// pause-time RAM — the same torn image, through a smaller hole. Nothing about
+// that hole is theoretical: a stop whose clone is starved blows its visibility
+// deadline, the reconciler converges the row to 'stopped' while the clone is
+// still queued, and the CP dispatches the /start itself. "Small window" is the
+// reasoning that minted the manifests operators have already quarantined.
+//
+// So stageSnapForUpload holds a per-sandbox staging lock from before it queues
+// until the clone is on disk, and loadAndResume waits on it (awaitSnapStaging,
+// pause.go) before it touches anything. That lock is NOT the upload lock and is
+// never held across the upload: a start waits for a clone, never for S3.
 //
 // --reflink=always, NEVER =auto. A silent full byte copy would itself read a
 // moving target and reintroduce the tearing this exists to prevent. Same
@@ -74,6 +90,15 @@ import (
 // sandbox.delete is different and IS handled: removeSandboxLocalArtifacts (main.go)
 // unlinks snap-upload/<id> too, and the upload's open FDs finish reading what
 // they had.
+//
+// archive and reapDisk are NOT, and the difference is deliberate rather than
+// forgotten. Both RemoveAll only vms/<id>, so between them and the end of the
+// upload this clone is the sole owner of up to disk_gb of blocks it was sharing.
+// That is an over-hold bounded by the goroutine's `defer cleanup()` and its
+// 30-minute context, not a leak. Teaching reapDisk to drop snap-upload/<id> as
+// well would trade it for something worse: reapDisk cannot see an upload in
+// flight (the sandbox-busy hold is already released by then), so it would unlink
+// a clone that is being read and turn a working upload into partial refs.
 func snapUploadStagingDir(sandboxID string) string {
 	return filepath.Join(dataRoot, "snap-upload", sandboxID)
 }
@@ -101,6 +126,20 @@ func snapUploadStagingDir(sandboxID string) string {
 // that budget has to move with it; hostCommandPolicy.stopVisibility.test.ts
 // reads this file and fails if the clone stops being taken inside the stop.
 func stageSnapForUpload(sandboxID, jailDir string) (string, func(), error) {
+	// THE /start FENCE, held across the whole of this function and nothing else.
+	//
+	// It covers the cloneGate wait BELOW as well as the cp itself, and that is the
+	// point rather than sloppiness: the guarantee is not "nobody writes while cp
+	// runs", it is "this clone is taken before the guest runs again". A start let
+	// through while the clone is merely QUEUED would boot the guest, and the clone
+	// would then capture a post-restart disk to pair with pause-time RAM — the
+	// torn image, reached through the gate instead of through the upload.
+	//
+	// Released by defer, so the upload the caller starts afterwards runs OUTSIDE
+	// it. A start waits for a clone; it must never wait for S3.
+	mu := getSnapStagingLock(sandboxID)
+	mu.Lock()
+	defer mu.Unlock()
 	staging := snapUploadStagingDir(sandboxID)
 	cleanup := func() {
 		if err := os.RemoveAll(staging); err != nil {
@@ -137,6 +176,13 @@ func stageSnapForUpload(sandboxID, jailDir string) (string, func(), error) {
 	// is the cheaper side of the trade — see cloneGate in buildio.go for what
 	// blowing that deadline actually does (a spurious 'failed' command and a row
 	// that converges to 'stopped', not a failed-start and not a delete).
+	//
+	// AND THE QUEUE IS NOW ON THE START PATH TOO, which is the honest cost of the
+	// fence above: this sandbox's own next /start waits out whatever queue this
+	// clone waits out. Bounded by the clone, never by the upload, and only for a
+	// start that arrives while its own stop is still capturing — which the CP only
+	// dispatches after that stop has already overrun its deadline. The alternative
+	// is letting it through, and letting it through is the corruption.
 	//
 	// Released by DEFER, not after the timing line: #585 nearly shipped a version
 	// that leaked a slot on the failure path, and four such failures throttle
