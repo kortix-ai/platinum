@@ -6,7 +6,7 @@ package main
 // WHAT THIS COSTS TODAY, measured on prod and split at the 2026-08-12 13:20-13:31
 // roll that made stageSnapForUpload synchronous inside pauseAndSave:
 //
-//   sandbox.stop   p50 1,514 ms → 28,959 ms (19x), max 66,122 ms
+//   sandbox.stop   p50 1,514 ms → 28,959 ms (19x), max 104,223 ms
 //   sandbox.start  p50 1,471 ms →    978 ms (unchanged)
 //
 // reproduced independently on all three hosts (1.6→23.1 s, 1.6→16.8 s,
@@ -465,5 +465,83 @@ func TestTheStagerReleasesTheFenceItWasHanded(t *testing.T) {
 		t.Fatal("stageSnapUnderFence does not release the handed-over fence FIRST THING by defer. " +
 			"Every early return below (stale-staging wipe, mkdir, cp failure) then leaks it, and this " +
 			"sandbox can never be started on this host again")
+	}
+}
+
+// THE THIRD DOOR — sandbox.restore and sandbox.restore_from_backup.
+//
+// Moving staging off the stop path is what makes these dangerous. Under #617 the
+// clone completed before the stop returned, so reaching restoreVM mid-clone
+// required a client that ignored the state machine. With staging in the
+// background, "stop, then restore" is the NORMAL sequence.
+//
+// The residual audit that preceded this change called sandbox.restore safe
+// because restoreVM opens with stopVM(sandboxID) "safe even if not running",
+// assumed to RemoveAll the jaildir. It does not. teardownVM does
+// `v, ok := vms[id]; delete(vms, id); if !ok { return }` — and a STOPPED sandbox
+// is already out of vms[] (stopVMKeepDisk removed it), so stopVM returns having
+// touched nothing and the restore overwrites the rootfs under the live clone.
+
+func fencedCaseBody(t *testing.T, caseLabel string) string {
+	t.Helper()
+	raw, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var code strings.Builder
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "//") {
+			continue
+		}
+		code.WriteString(line)
+		code.WriteByte('\n')
+	}
+	src := code.String()
+	i := strings.Index(src, caseLabel)
+	if i < 0 {
+		t.Fatalf("handler %s not found", caseLabel)
+	}
+	seg := src[i:]
+	// Bound to THIS case, so a fence in a neighbouring handler cannot satisfy it.
+	if j := strings.Index(seg[len(caseLabel):], "\n\tcase \""); j >= 0 {
+		seg = seg[:j+len(caseLabel)]
+	}
+	return seg
+}
+
+func TestRestoreIsFencedAgainstTheStagingClone(t *testing.T) {
+	seg := fencedCaseBody(t, `case "sandbox.restore":`)
+	fence := strings.Index(seg, "awaitSnapStaging(p.SandboxID)")
+	work := strings.Index(seg, "restoreVM(p.SandboxID")
+	if fence < 0 {
+		t.Fatal("sandbox.restore does not wait for an in-flight staging clone — restoreVM " +
+			"overwrites the rootfs the background clone is still reading")
+	}
+	if work < 0 {
+		t.Fatal("could not locate restoreVM in the handler")
+	}
+	if fence > work {
+		t.Fatal("the fence happens AFTER restoreVM — the rootfs is already overwritten")
+	}
+}
+
+func TestRestoreFromBackupIsFencedAgainstTheStagingClone(t *testing.T) {
+	seg := fencedCaseBody(t, `case "sandbox.restore_from_backup":`)
+	if !strings.Contains(seg, "awaitSnapStaging(p.SandboxID)") {
+		t.Fatal("sandbox.restore_from_backup does not wait for an in-flight staging clone")
+	}
+}
+
+func TestEveryDoorIntoAStoppedRootfsIsFenced(t *testing.T) {
+	// The fence set is a LIST, and a list is how one gets forgotten. #617 fenced
+	// two doors; the third was found only by adversarial review. Assert the whole
+	// set together so adding a fourth entry point without a fence fails here.
+	raw, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(raw), "awaitSnapStaging(p.SandboxID)"); n < 3 {
+		t.Fatalf("only %d fenced door(s) in main.go, want at least 3 "+
+			"(resize_boot, restore, restore_from_backup); loadAndResume fences separately", n)
 	}
 }

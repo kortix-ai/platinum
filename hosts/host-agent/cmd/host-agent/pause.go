@@ -773,7 +773,7 @@ func pauseAndSave(sandboxID string) error {
 	//
 	// THE CLONE USED TO BE SYNCHRONOUS AND IT COST THE WHOLE STOP. Prod, split at
 	// the 2026-08-12 13:20-13:31 roll that shipped it: sandbox.stop p50 1,514 ms →
-	// 28,959 ms (max 66,122 ms), the step change reproduced on all three hosts,
+	// 28,959 ms (max 104,223 ms), the step change reproduced on all three hosts,
 	// while sandbox.start was unchanged. No stop FAILED — the per-row deadline had
 	// ~5x headroom — it was pure latency handed to whoever called /stop.
 	//

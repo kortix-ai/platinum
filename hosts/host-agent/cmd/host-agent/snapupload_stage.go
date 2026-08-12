@@ -42,7 +42,7 @@ package main
 //
 // AND THAT LOCK IS WHY THE CLONE NO LONGER RUNS INSIDE THE STOP. Taking it
 // synchronously inside pauseAndSave made every /stop wait out a reflink it had no
-// reason to wait for: prod p50 stop went 1,514 ms → 28,959 ms (max 66,122 ms) at
+// reason to wait for: prod p50 stop went 1,514 ms → 28,959 ms (max 104,223 ms) at
 // the 2026-08-12 13:20-13:31 roll that shipped it, reproduced on all three hosts,
 // while start was unchanged. The clone does not have to happen before the STOP
 // RETURNS; it has to happen before the GUEST RUNS AGAIN, and the fence above is
@@ -202,7 +202,7 @@ func stageSnapUnderFence(sandboxID, jailDir string, mu *sync.Mutex) (string, fun
 	// line the three prod hosts logged over this feature's whole production life
 	// (2026-08-12 13:39→17:19, every stop that staged, n=55):
 	//
-	//   p50 26,354 ms   p90 57,032 ms   p95 65,735 ms   max 102,277 ms
+	//   p50 26,354 ms   p90 57,032 ms   p95 66,878 ms   max 102,277 ms
 	//
 	// The p50 alone is 5.0x the TOP of that quoted range (5,218 ms) and 16x its
 	// solo figure; the max is 19.6x the top of it. Joined to

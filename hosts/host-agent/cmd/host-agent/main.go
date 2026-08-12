@@ -2306,6 +2306,27 @@ func handle(ctx context.Context, c hostCommand) {
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		// THE THIRD DOOR. restoreVM overwrites the live rootfs, so it must not run
+		// while the stop's staging clone is still reading it.
+		//
+		// The audit that preceded this fix called this path safe because restoreVM
+		// begins with stopVM(sandboxID) "safe even if not running", and stopVM was
+		// assumed to RemoveAll the jaildir. It does not: teardownVM does
+		// `v, ok := vms[id]; delete(vms, id); if !ok { return }`, and a STOPPED
+		// sandbox is already out of vms[] — its own stopVMKeepDisk removed it. So
+		// stopVM returns having touched nothing, and the restore overwrites the
+		// rootfs underneath the in-flight clone.
+		//
+		// #617 made this need a client that ignored the state machine, because the
+		// clone finished before the stop returned. Moving staging to the background
+		// makes "stop, then restore" the NORMAL sequence, so the same latency win
+		// that motivated this change is what turns this into a live hazard.
+		//
+		// Deliberately NOT added to STAGE_FENCED_OPS: sandbox.restore already
+		// carries 900s and restore_from_backup falls through to the 1800s default,
+		// both far above the 104s worst measured clone. Adding them would SHORTEN
+		// their deadlines — the trap this file's resize_boot note already describes.
+		awaitSnapStaging(p.SandboxID)
 		ip, err := restoreVM(p.SandboxID, p.SnapshotID, p.VsockCid, false, "", p.KernelPath, p.RootfsPath, p.Egress)
 		if err != nil {
 			errMsg = err.Error()
@@ -2718,6 +2739,12 @@ func handle(ctx context.Context, c hostCommand) {
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		// Same third door as sandbox.restore above: this tears down and cold-boots
+		// against the sandbox's own rootfs, so it must not run while the stop's
+		// staging clone is still reading it. Not added to STAGE_FENCED_OPS — this op
+		// falls through to the 1800s default, far above the 104s worst measured
+		// clone, and adding it would SHORTEN that.
+		awaitSnapStaging(p.SandboxID)
 		if s3Client == nil || p.S3Key == "" {
 			errMsg = "restore_from_backup needs PT_S3_* configured AND a backup s3Key on the sandbox"
 			break
