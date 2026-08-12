@@ -68,3 +68,9 @@ it. Amend status in place when a decision changes; keep the trail.
   snapshot/restore and one-shot fork cold-boot from a captured rootfs; guest `/tmp` is
   intentionally tmpfs and cannot prove disk fidelity. A5/A6 now require byte identity
   and CoW divergence on persistent `/root`. Five identical live runs held both guards. ✅
+- **2026-08-12 · CP watchdog health is application-backed and customer RTO ends at exec** —
+  a timer can still pulse while handlers or the DB path are wedged, and shallow `/health`
+  returned before placement reconverged in the first live run. Each pulse therefore
+  requires the active color's private DB-backed HTTP probe; BENCH_VERSION 7 measures from
+  SIGSTOP through public create→exec→delete and fails if its independent rescue fires.
+  Three identical live runs held at 30.3–37.8s end-to-end RTO. ✅

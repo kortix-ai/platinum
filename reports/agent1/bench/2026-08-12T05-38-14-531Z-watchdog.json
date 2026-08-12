@@ -1,0 +1,24 @@
+{
+  "benchVersion": 7,
+  "layer": "L3-chaos",
+  "case": "cp-watchdog",
+  "lane": "agent1",
+  "startedAt": "2026-08-12T05:38:14.531Z",
+  "unit": "platinum-control-plane@blue.service",
+  "watchdogConfiguredSec": 30,
+  "oldPid": 85042,
+  "newPid": 86307,
+  "processReplaced": true,
+  "rescueFired": false,
+  "selfHealed": true,
+  "publicHealthRtoSec": 31.4,
+  "rtoSec": 33.8,
+  "publicHealthRestored": true,
+  "livenessHeld": true,
+  "livenessDetail": "sandbox sbx_01KZT7NZM76GGGW58BR8VY1S4V exec ok: live x86_64",
+  "invariantHeld": true,
+  "notes": [
+    "SIGSTOP leaves the CP process alive but unable to serve, matching the observed wedge class",
+    "an independent 45s systemd rescue bounds a failed challenger and is excluded from self-heal"
+  ]
+}

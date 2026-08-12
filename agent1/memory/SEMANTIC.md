@@ -170,6 +170,17 @@ the signed `?t=` query, so it is not a malformed-URL false positive. An earlier 
 challenger reproduced the CP wedge at 51 in-flight requests; a controlled
 restart recovered it, proving the watchdog gap again while showing why correctness-corpus
 load shape and bounded client calls are safety requirements.
+**Application-backed CP watchdog baseline (BENCH_VERSION 7, 2026-08-12):** the active
+blue/green CP color now uses systemd `Type=notify`, `WatchdogSec=30s`, and pulses only
+after its own private DB-backed HTTP health endpoint succeeds. A timer-only heartbeat is
+deliberately insufficient for the alive-but-unserving incident class. Three identical
+agent1 SIGSTOP experiments replaced the stopped PID without the independent 45s safety
+rescue, restored public health in 27.9–33.2s, and completed public
+create→exec→delete in 30.3–37.8s. D2 now holds for a deterministic event-loop freeze;
+real historical request/pool wedges remain continuously attackable by the same guard.
+The exact-SHA GitHub deployment run stopped before SSH because the Agent-1 Environment's
+`CP_HOSTS` variable was empty; direct lane-only deployment proved `git:061d55a31131`
+live, so CI environment repair remains open and is not conflated with deployment proof.
 
 ## 7. Credibility — the proof (or it's benchmarketing)
 

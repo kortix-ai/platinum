@@ -387,3 +387,33 @@ agent1/run-verify.ts --lane agent1 --suite deep --repeat 5`, report
 agent1 --layer liveness` = PASS; implementation/evidence commit `6fcd60a1` pushed to
 `origin/agent1`. Exact-SHA PR checks were queued/running at cycle close; no deployment
 claim is made because this benchmark-only change did not require a lane application roll.
+
+### 2026-08-12 07:40 · Made alive-but-unserving CPs self-heal and locked customer-path RTO
+what: changed the blue/green systemd unit to `Type=notify` with `WatchdogSec=30s` and
+added native `sd_notify` integration. Readiness and every watchdog pulse require this
+exact color to answer its private DB-backed HTTP health endpoint, so an alive process
+cannot remain supervised merely because a timer callback exists. Added BENCH_VERSION 7
+`watchdog`: SIGSTOP the active agent1 CP PID, independently schedule a PID-specific 45s
+rescue, require systemd to replace the process before rescue, and measure through public
+create→exec→delete. Coverage moved 29/52 (56%) to 30/52 (58%).
+why: two independent live workloads had wedged an active/listening CP at 68 and 51
+in-flight requests until manual restart. `Restart=always` covers exit/OOM, not the
+alive-but-unserving SEV-1 class, and shallow health alone proved too early for customer RTO.
+outcome: kept. Direct lane-only deployment serves exact application SHA
+`git:061d55a31131`. Three identical live SIGSTOP runs all replaced the PID without the
+45s rescue, restored public health in 27.9/33.2/31.4s, and completed public
+create→exec→delete in 30.3/37.8/33.8s. Final public health and an independent liveness
+run passed; the active unit is ready with `WatchdogUSec=30s`. One pre-fault verifier run
+failed because it assumed `systemctl --value` property ordering; no SIGSTOP was issued.
+The first valid run self-healed at 32.6s but correctly stayed red because immediate
+create saw one graceful 503 before host-placement reconvergence; this caused the guard
+to define RTO by customer exec rather than `/health`. The exact-SHA GitHub workflow
+31566760046 passed all code tests but stopped before SSH because the selected Agent-1
+Environment exposed empty `CP_HOSTS`; it did not deploy. Direct agent1 deployment was
+used and the CI environment gap is newly ranked.
+evidence: command `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun
+agent1/bench/run.ts --lane agent1 --layer watchdog`; held reports
+`reports/agent1/bench/2026-08-12T05-36-31-434Z-watchdog.json`,
+`05-37-18-716Z-watchdog.json`, `05-38-14-531Z-watchdog.json`; partial negative
+`05-34-14-979Z-watchdog.json`; focused tests 15/15, server/runner compile passed;
+implementation commit `061d55a3`, guard fixes `5fa18cbc` and `89129363`.

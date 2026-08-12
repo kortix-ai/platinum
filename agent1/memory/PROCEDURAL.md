@@ -66,6 +66,14 @@ bun agent1/run-verify.ts --lane agent1 --suite smoke --repeat 5             # re
   least 120 output lines in JSON because cleanup can otherwise push the failure summary
   out of the log tail. A red deep verdict currently means the stable G2 preview platform
   finding, not fixture, cleanup, or `/tmp` persistence drift.
+- D2 watchdog pulses must depend on the active color's private DB-backed HTTP endpoint,
+  not a bare timer: the known incident class leaves the process alive while the request
+  path is unserving. The live guard uses SIGSTOP plus an independent 45s PID-specific
+  rescue; any rescue use fails the run. Measure recovery through public
+  create→exec→delete because `/health` returned before placement reconverged on the first run.
+- GitHub Environment names are exact. If the agent1 deployment job selects an environment
+  whose `CP_HOSTS`/`CP_KNOWN_HOSTS` are absent, it stops before SSH and is not deployment
+  evidence. Use the lane-only direct deploy path only with exact-SHA and final smoke proof.
 
 ## Operate the lane
 

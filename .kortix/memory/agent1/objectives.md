@@ -120,13 +120,14 @@ for `main`:
    Smoke ✅ (5/5, 22 supported flows/run, no flake). Deep harness ✅ (five bounded
    complete runs; stable red platform findings below). Continue with stress, perf,
    scale, compat, adversarial, stability, and parity.
-2. **CP watchdog.** Both the old smoke cleanup and the old 8 GiB deep races wedged an
-   active/listening CP (68 and 51 in-flight respectively) until controlled restart.
-   Add `WatchdogSec` + sd_notify and prove the alive-but-unserving process self-heals.
-3. **Fix G2 preview URL reachability.** Deep reproduced 10/10 across both retained
+2. **Fix G2 preview URL reachability.** Deep reproduced 10/10 across both retained
    repeat-five reports that `/expose` mints a
    signed URL but external TLS/HTTP returns no marker. Trace DNS/TLS/edge-proxy/guest
    server ordering and lock the public marker round-trip.
+3. **Repair Agent-1 CI deployment configuration.** Exact-SHA run 31566760046 passed all
+   code-test jobs but stopped before SSH because the selected GitHub Environment yielded
+   empty `CP_HOSTS`; direct agent1-only deployment remains functional. Restore exact-SHA CI
+   deploy proof without touching dev/staging/prod.
 4. **Port hardcoded scripts to lane parameters.** `infra/fault-inject.sh`,
    `infra/evidence.sh` and others pin prod host ids/aliases (`pt-h1`,
    `host_01KRH0M…`); the runner skips them as `needs-lane-param`. Ported =
@@ -149,7 +150,7 @@ for `main`:
 10. **Alert independence.** alert-cron runs on the box it monitors (shared
    fate — proven blind in the 2026-08-08 incident). Move lane alerting off-box.
 11. **Coverage to 100%.** `bun agent1/bench/coverage.ts` is the matrix —
-    56% probed (10 bench + 19 verify of 52 flows), 11 missing,
+    58% probed (11 bench + 19 verify of 52 flows), 10 missing,
     12 partial. Every cycle that adds a probe moves a flow up; every limits
     run that finds a new failure mode adds a flow. Method: `agent1/METHOD.md`
     (autoresearch loop — one change, fixed measure, keep or revert).
@@ -158,6 +159,14 @@ for `main`:
     template for every lane.
 
 ## Done
+
+- **2026-08-12 — D2 alive-but-unserving CP recovery benchmark-locked.** The active
+  blue/green color now uses `Type=notify`, `WatchdogSec=30s`, and withholds pulses unless
+  its private DB-backed HTTP path succeeds. BENCH_VERSION 7 SIGSTOPs the live process and
+  requires PID replacement plus public create→exec→delete before its independent 45s
+  rescue. Three identical live runs self-healed with no rescue: public health RTO
+  27.9–33.2s; full customer-path RTO 30.3–37.8s. Reports:
+  `2026-08-12T05-36-31-434Z`, `05-37-18-716Z`, `05-38-14-531Z-watchdog.json`.
 
 - **2026-08-12 — Retired false A5/A6 state-fidelity findings with contract-correct
   guards.** The deep verifier had placed both persistence markers under guest `/tmp`,

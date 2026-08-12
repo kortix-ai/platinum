@@ -51,13 +51,15 @@ Source of truth for everything Marko asked + build status. Update continuously.
 - ⏳ Preview URL reachability: deep reproduced 5/5 that `/expose` mints a URL whose
   external TLS/HTTP request returns no body even with the marker path inserted before
   the signed query token (G2 finding).
-- ⏳ CP watchdog now has two fresh live reproductions: smoke cleanup wedged at 68
-  in-flight and the old 8 GiB deep races wedged at 51 until controlled restart; port fault
-  injection and add WatchdogSec/sd_notify rather than relying on `Restart=always`.
+- ✅ CP watchdog: systemd `Type=notify` + 30s application-backed pulses now replace an
+  alive-but-unserving SIGSTOPped CP. Three identical live guards self-healed without the
+  45s rescue; public health RTO 27.9–33.2s and create→exec→delete RTO 30.3–37.8s.
 - ✅ stop_start "bug" was a benchmark measurement error (REST wants query params) — fixed + guarded (cycle 1)
 - ✅ Post-saturation recovery failure → root-caused to ext4 full-copy → fixed with XFS reflink; knee 12→24/s (cycles 2–5)
 - ✅ C1/F2 physical-host loss: second protected host + CAS-portable template; real metal power-off restored signed bytes on survivor (RTO 620.1s / RPO 5.5s)
 - ✅ Tighten C1 RTO safely: provider-terminal `stopped` fast path reduced real-metal RTO 620.1s → 38.3–40.9s while ambiguous silence remains conservative; source bridge readiness guarded
-- ⏳ CP watchdog (WatchdogSec/sd_notify) — 2026-08-08 SEV-1 class
+- ⏳ Repair the Agent-1 GitHub Environment selection/variables: exact-SHA deploy run
+  31566760046 stopped before SSH because `CP_HOSTS` resolved empty, while direct
+  agent1-only deployment succeeded. Restore CI deployment proof without touching other lanes.
 - ⏳ DB PITR / WAL archive; disk-fill spawn guardrail; alert independence; codify Caddy/DNS
 - ⏳ Close the platform↔public gap (the CF→origin 525 under bursty concurrency)
