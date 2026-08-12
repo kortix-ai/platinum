@@ -808,3 +808,11 @@ ok; exact final command `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bu
 agent1/bench/run.ts --lane agent1 --layer liveness` = PASS. Local HEAD and
 `origin/agent1` were both `9c43d873` before this memory-only closeout. No
 main/staging/prod branch, host, API, or environment was touched.
+
+closeout: committed and pushed only `agent1` as `e0368ebc`. Local HEAD and
+`origin/agent1` matched exactly; the worktree was clean. Push-triggered Quality
+`31606447010`, Tests `31606446869`, Secret Scan `31606446941`, and DB Migrations
+`31606446997` were queued, so their eventual result is not claimed. The change contains
+only memory and retained benchmark reports and did not trigger a host/control-plane
+deployment. Both emergency-recovery agents still had fresh heartbeat ages (2.7s/1.1s),
+public health was green, and zero live sandboxes remained after the push.
