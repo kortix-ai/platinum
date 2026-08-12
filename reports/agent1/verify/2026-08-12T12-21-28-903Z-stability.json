@@ -1,0 +1,56 @@
+{
+  "lane": "agent1",
+  "suite": "stability",
+  "repeat": 1,
+  "startedAt": "2026-08-12T12:20:42.903Z",
+  "finishedAt": "2026-08-12T12:21:28.903Z",
+  "pass": 1,
+  "fail": 0,
+  "skipped": 0,
+  "flakes": {},
+  "results": [
+    {
+      "script": "verify/stability-e2e.sh",
+      "run": 1,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 46,
+      "tally": {
+        "pass": 10,
+        "fail": 0
+      },
+      "logTail": [
+        "═══ stability-e2e (lane=agent1) ═══",
+        "N=3 DURATION=15s PROBE_EVERY=5s",
+        "  PASS  lane fixture discovered                              inline-2ef57858e5ddb904 cpu=1 ram=1024MiB disk=5GiB hosts=2",
+        "",
+        "── 1. boot and fixed-window liveness ──",
+        "  PASS  all sandboxes accepted                               3/3",
+        "  PASS  all sandboxes exec-ready                             3/3 RTO=1815ms",
+        "  PASS  fixed-window exec liveness                           3/3 windows, 3 guests",
+        "",
+        "── 2. control-plane process restart ──",
+        "  PASS  control plane returned healthy                       platinum-control-plane@green.service",
+        "  PASS  guests recover after control-plane restart           RTO=1596ms, 3/3",
+        "",
+        "── 3. placement-aware host-agent restart ──",
+        "  PASS  guests recover after placement-agent restarts        1 host(s), RTO=20841ms, 3 guests",
+        "",
+        "── 4. single-VM process death isolation and convergence ──",
+        "  PASS  dead VM converges to failed-start                    4464ms",
+        "  PASS  dead VM releases exact CPU allocation                3 → 2",
+        "  PASS  neighbours survive VM process death                  2/2",
+        "",
+        "PASS: 10  FAIL: 0",
+        "",
+        "    unreachable: sbx_01KZTYNWWPRWJ23Q5YHAPFEB4V during initial-ready",
+        "    unreachable: sbx_01KZTYNX1Y9KCPB1B1E12E6KHJ during initial-ready",
+        "    unreachable: sbx_01KZTYNWWPRWJ23Q5YHAPFEB4V during initial-ready",
+        "    unreachable: sbx_01KZTYNX1Y9KCPB1B1E12E6KHJ during initial-ready",
+        "    unreachable: sbx_01KZTYNWHBQBBEB8V25MW0MZFJ during host-agent-51.159.202.234",
+        "    unreachable: sbx_01KZTYNWWPRWJ23Q5YHAPFEB4V during host-agent-51.159.202.234",
+        "    unreachable: sbx_01KZTYNX1Y9KCPB1B1E12E6KHJ during host-agent-51.159.202.234"
+      ]
+    }
+  ]
+}

@@ -1,6 +1,12 @@
 # PlatinumBench — capacity, resilience & competitive proof
 
-**BENCH_VERSION: 13** — locks the lane-aware stability corpus: five identical
+**BENCH_VERSION: 14** — makes the stability RTO oracle wall-clock honest. Guest
+exec probes fan out concurrently, each request is bounded by the remaining
+deadline, and CP/host recovery is timed from fault initiation rather than after
+`systemctl restart` returns. Five identical five-guest runs must hold the
+30-second CP and placement-agent recovery bounds with no flake.
+
+**BENCH_VERSION: 13** — introduced the lane-aware stability corpus: five identical
 public-edge runs must keep five guests exec-reachable for the fixed observation
 window, preserve all guests across the active control-plane process restart and
 bound public exec-path recovery to 30 seconds after each actual placement host-agent restart, then isolate one Cloud Hypervisor death,

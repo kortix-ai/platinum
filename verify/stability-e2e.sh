@@ -71,51 +71,55 @@ trap cleanup EXIT
 exec_ok() {
   local id=$1
   local marker=${2:-stability-ok}
+  local timeout=${3:-5}
   local result
-  result=$(api_post "/v1/sandboxes/$id/exec" "{\"cmd\":[\"printf\",\"$marker\"]}" 10 2>/dev/null) || return 1
+  result=$(api_post "/v1/sandboxes/$id/exec" "{\"cmd\":[\"printf\",\"$marker\"]}" "$timeout" 2>/dev/null) || return 1
   printf '%s' "$result" | jq -e --arg marker "$marker" \
     '((.result.ok // .ok) == true) and ((.result.stdout // .stdout // "") | contains($marker))' \
     >/dev/null 2>&1
 }
 
-wait_exec() {
-  local id=$1 timeout=${2:-90}
-  local deadline=$(( $(date +%s) + timeout ))
-  while [ "$(date +%s)" -lt "$deadline" ]; do
-    exec_ok "$id" && return 0
-    sleep 0.5
-  done
-  return 1
-}
-
 probe_all() {
-  local phase=$1 id
+  local phase=$1 timeout=${2:-5} id pid i
   local dead=0
+  local -a pids=()
+  # Fan out one bounded request per guest. Serial probing made a nominal 30s
+  # recovery window take N*10s per attempt and coordinatedly omitted every
+  # guest behind the first slow one. The invariant is fleet-wide at one point
+  # in time, so its oracle must be concurrent too.
   for id in "${IDS[@]}"; do
-    if exec_ok "$id" "stable-$phase"; then
-      :
-    else
+    exec_ok "$id" "stable-$phase" "$timeout" &
+    pids+=("$!")
+  done
+  for i in "${!pids[@]}"; do
+    pid=${pids[$i]}
+    if ! wait "$pid"; then
       dead=$((dead + 1))
-      printf '    unreachable: %s during %s\n' "$id" "$phase" >&2
+      printf '    unreachable: %s during %s\n' "${IDS[$i]}" "$phase" >&2
     fi
   done
   [ "$dead" -eq 0 ]
 }
 
 wait_all_exec() {
-  local phase=$1 timeout=${2:-30}
-  local started_ms deadline now_ms
-  started_ms=$(date +%s%3N)
-  deadline=$(( $(date +%s) + timeout ))
-  while [ "$(date +%s)" -lt "$deadline" ]; do
-    if probe_all "$phase"; then
+  local phase=$1 timeout=${2:-30} started_ms=${3:-}
+  local deadline_ms now_ms remaining_ms request_timeout
+  [ -n "$started_ms" ] || started_ms=$(date +%s%3N)
+  deadline_ms=$((started_ms + timeout * 1000))
+  while :; do
+    now_ms=$(date +%s%3N)
+    remaining_ms=$((deadline_ms - now_ms))
+    [ "$remaining_ms" -gt 0 ] || return 1
+    request_timeout=$(((remaining_ms + 999) / 1000))
+    [ "$request_timeout" -gt 3 ] && request_timeout=3
+    if probe_all "$phase" "$request_timeout"; then
       now_ms=$(date +%s%3N)
+      [ "$now_ms" -le "$deadline_ms" ] || return 1
       printf '%s' "$((now_ms - started_ms))"
       return 0
     fi
     sleep 0.5
   done
-  return 1
 }
 
 sandbox_detail() {
@@ -180,14 +184,12 @@ else
   fail "all sandboxes accepted" "${#IDS[@]}/$N"
 fi
 
-ready=0
-for id in "${IDS[@]}"; do
-  wait_exec "$id" 90 && ready=$((ready + 1))
-done
-if [ "$ready" -eq "$N" ]; then
-  pass "all sandboxes exec-ready" "$ready/$N"
+if initial_ready_ms=$(wait_all_exec initial-ready 90); then
+  ready=${#IDS[@]}
+  pass "all sandboxes exec-ready" "$ready/$N RTO=${initial_ready_ms}ms"
 else
-  fail "all sandboxes exec-ready" "$ready/$N"
+  ready=0
+  fail "all sandboxes exec-ready" "fleet did not converge within 90s"
 fi
 [ "$ready" -gt 0 ] || { echo "PASS: $PASS  FAIL: $FAIL"; exit 1; }
 
@@ -225,6 +227,7 @@ active_unit=$(ssh -o BatchMode=yes -o ConnectTimeout=8 "$CP_SSH" \
   "systemctl list-units --type=service --state=running 'platinum-control-plane@*.service' --no-legend | awk 'NR==1{print \$1}'" \
   2>/dev/null | tr -d '\r')
 if [[ "$active_unit" =~ ^platinum-control-plane@(blue|green)\.service$ ]]; then
+  cp_restart_started_ms=$(date +%s%3N)
   if ssh -o BatchMode=yes -o ConnectTimeout=8 "$CP_SSH" "sudo -n systemctl restart '$active_unit'" >/dev/null 2>&1; then
     cp_health=false
     for _ in $(seq 1 45); do
@@ -232,7 +235,11 @@ if [[ "$active_unit" =~ ^platinum-control-plane@(blue|green)\.service$ ]]; then
       sleep 1
     done
     [ "$cp_health" = true ] && pass "control plane returned healthy" "$active_unit" || fail "control plane returned healthy" "45s timeout"
-    probe_all cp-restart && pass "guests survive control-plane restart" "${#IDS[@]}/${#IDS[@]}" || fail "guests survive control-plane restart"
+    if cp_rto_ms=$(wait_all_exec cp-restart 30 "$cp_restart_started_ms"); then
+      pass "guests recover after control-plane restart" "RTO=${cp_rto_ms}ms, ${#IDS[@]}/${#IDS[@]}"
+    else
+      fail "guests recover after control-plane restart" "fleet exceeded 30s from restart initiation"
+    fi
   else
     fail "restart active control plane" "$active_unit"
   fi
@@ -257,8 +264,9 @@ else
   host_restart_fail=0
   host_restart_rtos=()
   for host_ip in "${PLACEMENT_IPS[@]}"; do
+    host_restart_started_ms=$(date +%s%3N)
     if ssh_host_ip "$host_ip" "sudo -n systemctl restart platinum-host-agent && sudo -n systemctl is-active platinum-host-agent" >/dev/null 2>&1; then
-      if rto_ms=$(wait_all_exec "host-agent-$host_ip" 30); then
+      if rto_ms=$(wait_all_exec "host-agent-$host_ip" 30 "$host_restart_started_ms"); then
         host_restart_rtos+=("${rto_ms}ms")
       else
         host_restart_fail=$((host_restart_fail + 1))
