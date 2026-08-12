@@ -3046,6 +3046,23 @@ func handle(ctx context.Context, c hostCommand) {
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		// THE SECOND DOOR into the stop-snap tear. loadAndResume fences against
+		// the staging clone because a /start makes the guest run again; a RESIZE
+		// does exactly the same thing, and worse — resize2fs REWRITES the rootfs.
+		//
+		// The sequence, which the fence on /start alone does not close: a stop's
+		// clone is queued behind cloneGate, the stop blows its visibility
+		// deadline, the reconciler settles the row to 'stopped', and the user
+		// resizes instead of starting. resize2fs rewrites the rootfs while the
+		// clone is still queued; cp then clones the rewritten disk against the
+		// pause-time memory image, HasRootfs && HasMemory are both true, and
+		// postSnapRefs publishes the pairing. Nothing clears snap_refs on a
+		// resize — only stopDiskOnly calls postSnapRefsCleared — so that torn
+		// manifest is what a cross-host resume gets, days later, silently.
+		//
+		// Same barrier as loadAndResume: wait for the clone (seconds), never for
+		// the upload (up to 30 minutes).
+		awaitSnapStaging(p.SandboxID)
 		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
 		overlay := filepath.Join(jailDir, "rootfs.ext4")
 		if _, statErr := os.Stat(overlay); statErr != nil {

@@ -384,3 +384,57 @@ func TestTheStagingClonesFenceCoversItsQueueWait(t *testing.T) {
 			"while this clone sits in the gate's queue, which is where the wait actually is")
 	}
 }
+
+// THE SECOND DOOR: a resize must wait for the staging clone too.
+//
+// The fourth review of this fix found it. loadAndResume fences because a /start
+// makes the guest run again — but sandbox.resize_boot does the same thing and
+// worse: resize2fs REWRITES the rootfs. If a stop's clone is still queued behind
+// cloneGate when the resize runs, cp clones the rewritten disk against the
+// pause-time memory image, both HasRootfs and HasMemory are true, and
+// postSnapRefs publishes the pairing. Nothing clears snap_refs on a resize —
+// only stopDiskOnly calls postSnapRefsCleared — so that torn manifest is what a
+// cross-host resume gets days later, silently. Same corruption class as the
+// /start door, same window.
+
+func TestResizeIsFencedAgainstTheStagingClone(t *testing.T) {
+	// Source guard: the behavioural fence tests drive loadAndResume, so they
+	// would all pass while resize_boot remained open. Comments stripped — the
+	// fix's own comment names the call it adds.
+	raw, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var code strings.Builder
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "//") {
+			continue
+		}
+		code.WriteString(line)
+		code.WriteByte('\n')
+	}
+	src := code.String()
+	i := strings.Index(src, `case "sandbox.resize_boot":`)
+	if i < 0 {
+		t.Fatal("resize_boot handler not found")
+	}
+	// Bound to this case only, so a fence in a NEIGHBOURING handler cannot
+	// satisfy the assertion.
+	seg := src[i:]
+	if j := strings.Index(seg[10:], "\tcase \""); j >= 0 {
+		seg = seg[:j+10]
+	}
+	fence := strings.Index(seg, "awaitSnapStaging(p.SandboxID)")
+	overlay := strings.Index(seg, `overlay := filepath.Join(jailDir, "rootfs.ext4")`)
+	if fence < 0 {
+		t.Fatal("sandbox.resize_boot does not wait for an in-flight staging clone — " +
+			"resize2fs can rewrite the rootfs while the stop's clone is queued, and the " +
+			"published snap_refs pair a rewritten disk with a pause-time memory image")
+	}
+	if overlay < 0 {
+		t.Fatal("could not locate the overlay path in resize_boot")
+	}
+	if fence > overlay {
+		t.Fatal("the fence happens AFTER the rootfs is addressed — it must precede any use of the disk")
+	}
+}
