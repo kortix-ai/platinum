@@ -167,6 +167,9 @@ export async function runDiskPressure(
     await restorePeers();
 
     const faultAt = Date.now();
+    // From this point cleanup must assume the file may exist even if the remote
+    // command fails after fallocate (for example while printing diagnostics).
+    fillCreated = true;
     const fillOutput = await ssh(target.public_ip!, `set -euo pipefail
 rm -f ${FILL_PATH}
 read -r total avail < <(df --output=size,avail -B1 /var/platinum/data | tail -1)
@@ -175,9 +178,8 @@ bytes=$((avail - reserve))
 test "$bytes" -gt 0
 fallocate -l "$bytes" ${FILL_PATH}
 sync
-df --output=pcent -P /var/platinum/data | tail -1
+df --output=pcent /var/platinum/data | tail -1
 `);
-    fillCreated = true;
     report.notes.push(`host fill command reported ${fillOutput.replace(/\s+/g, " ").trim()}`);
 
     const pressure = await waitFor(30_000, async () => {
