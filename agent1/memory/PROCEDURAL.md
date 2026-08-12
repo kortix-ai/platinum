@@ -14,6 +14,7 @@ bun agent1/bench/run.ts --lane agent1 --layer physical-host-loss        # C1 rea
 bun agent1/bench/run.ts --lane agent1 --layer watchdog                  # D2 SIGSTOP → CP self-replacement + liveness RTO
 bun agent1/bench/run.ts --lane agent1 --layer postgres-pitr             # E3 named-target WAL restore in disposable cluster
 bun agent1/bench/run.ts --lane agent1 --layer chaos --case disk-pressure # C6 one-host pressure/refusal/survival/recovery
+bun agent1/bench/run.ts --lane agent1 --layer chaos --case vm-cgroup-oom --target-index 0 # H3 exact-host memcg OOM containment
 bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rate 2 --duration 120
 bun agent1/run-verify.ts --lane agent1 --suite smoke --repeat 5             # requires PT_TOKEN
 bun agent1/run-verify.ts --lane agent1 --suite stressIsolation --repeat 5   # bounded H4/G8 + auth corpus
@@ -47,6 +48,15 @@ bun agent1/run-verify.ts --lane agent1 --suite stability --repeat 5         # D3
   503 `error=no capacity` / `code=unavailable`, and verifies an existing persistent marker
   before removal and same-host recovery. Set cleanup authority before `fallocate`: any
   later diagnostic failure must still delete the fill. Never infer recovery from a peer.
+- H3 `vm-cgroup-oom` is agent1-only and destructive only to its verifier-owned victim.
+  Run `--target-index 0` and `1` to cover both ready hosts. It joins a bounded allocator
+  to the victim's actual `pt-vm-*` scope and requires atomic `memory.oom.group=1`, a
+  positive `oom_kill` delta, terminal victim state within 30s measured concurrently from
+  fault initiation, zero colocated-neighbour marker failures, the same host-agent PID,
+  same-host create/exec recovery, and cleanup. Do not infer prompt death from an inactive
+  systemd scope: `launchCH` returns the `systemd-run --scope` wrapper process, and
+  `watchCHExit` currently blocks on that wrapper's `cmd.Wait()`. A wrapper can linger after
+  its Cloud Hypervisor child is gone and delay the CP's synthetic `failed-start` publish.
 - The `durability` layer is agent1-only and destructive to its own sandbox. It
   proves remote backup/restore byte fidelity with an Ed25519 marker and publishes
   backup time, VM-loss detection, restore-to-exec RTO, and a conservative RPO

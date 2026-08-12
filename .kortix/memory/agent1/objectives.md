@@ -157,8 +157,10 @@ for `main`:
 8. **Alert independence.** alert-cron runs on the box it monitors (shared
    fate — proven blind in the 2026-08-08 incident). Move lane alerting off-box.
 9. **Coverage to 100%.** `bun agent1/bench/coverage.ts` is the matrix —
-    62% probed (13 bench + 19 verify of 52 flows), 8 missing,
-    12 partial. Every cycle that adds a probe moves a flow up; every limits
+    60% probed (13 bench + 19 verify of 53 flows), 8 missing,
+    13 partial. H3 is now explicit partial coverage rather than hidden inside H4:
+    BENCH_VERSION 20 deterministically exposes the current atomicity/convergence gap.
+    Every cycle that adds a probe moves a flow up; every limits
     run that finds a new failure mode adds a flow. Method: `agent1/METHOD.md`
     (autoresearch loop — one change, fixed measure, keep or revert).
 10. **Codify Caddy/DNS.** Prod Caddyfile is hand-maintained and drifts; the
@@ -174,13 +176,16 @@ for `main`:
     traffic and stranded its own cleanup, so it was rejected and recovered. Build an
     injector scoped to the host-agent's object-storage connection only; require uncached
     create to fail cleanly within a bound, preserve CP connectivity, and prove recovery.
-13. **Deterministic H3 VM-cgroup OOM containment.** A temporary BENCH_VERSION 17 probe
-    forced a bounded allocator into a real victim scope and observed
-    `memory.oom.group=0`, one OOM kill, victim convergence at 13.1s, 0/42 neighbour
-    failures, unchanged host-agent PID, and 0.8s same-host recovery. That single held
-    sample is not atomic-containment proof. The `OOMPolicy=kill` challenger and harness
-    were fully reverted when the independent heartbeat P0 appeared; recover the harness
-   from `1245dae2` and resume champion/challenger only after safe current-binary rolls.
+13. **Deterministic H3 VM-cgroup OOM containment.** BENCH_VERSION 20 is restored and
+    fail-closed across explicit host indices. Champion: `memory.oom.group=0`, one OOM,
+    victim 6.9s, neighbour 0/22 failures, agent survived, recovery 0.8s — observed
+    isolation but no atomic guarantee. `OOMPolicy=kill` set group=1 and held neighbour/
+    agent/recovery on both hosts; host-2 nevertheless missed the 30s state bound because
+    `watchCHExit` waited for a `systemd-run --scope` wrapper until 62s after launch even
+    though the scope was inactive. The challenger was reverted and exact recovery roll
+    `31610483799` passed. Next challenger: watch the underlying Cloud Hypervisor identity
+    directly without reintroducing stale-epoch teardown, then require repeated both-host
+    convergence under 30s before moving H3 from partial to probed.
 ## Done
 
 - **2026-08-12 — Placement-aware VM-process-loss durability locked.** The prior guard

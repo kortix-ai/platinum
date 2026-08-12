@@ -130,6 +130,17 @@ host-1 once and host-2 twice; backup was 2.9–4.1s, detection 3.9–4.2s,
 restore-to-exec RTO 10.3–14.0s, RPO 3.5–4.7s, and every Ed25519 marker verified.
 Cleanup and independent public liveness held. This locks VM-process-loss F2 across the
 current cell; real physical-host C1 remains the separate provider-fenced guard.
+**VM-cgroup OOM finding (BENCH_VERSION 20, 2026-08-12):** the placement-selectable
+agent1-only guard joins a bounded allocator to a real `pt-vm-*` cgroup while probing a
+colocated marker guest and victim state concurrently from fault initiation. The unchanged
+champion reproduced `memory.oom.group=0`: one OOM kill, victim convergence 6.9s, zero of
+22 neighbour probes failed, the host agent survived, and same-host recovery took 0.8s,
+but atomic containment was unproved. `OOMPolicy=kill` made `memory.oom.group=1` and held
+neighbour/agent/recovery isolation on both hosts, yet host-2 missed the fixed 30s state
+convergence bound. Retained journals showed `systemd-run --scope`'s watched wrapper did
+not return until 62s after launch, delaying `cmd.Wait()` and the synthetic `failed-start`
+publish even though the scope was already inactive. The product challenger was reverted;
+H3 remains partial and requires direct underlying-CH death detection plus cross-host proof.
 **Physical-host-loss baseline (BENCH_VERSION 4, 2026-08-12):** agent1 now has a
 second protected EM-B130E-NVMe-64G recovery host with the same kernel/family,
 XFS reflink data dir, S3 namespace, secure host key, trusted vsock/sealing path,

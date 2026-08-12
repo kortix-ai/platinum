@@ -93,10 +93,13 @@ Source of truth for everything Marko asked + build status. Update continuously.
   Cloud Hypervisor process. Three identical final runs covered both hosts and held signed
   restore fidelity: backup 2.9–4.1s, detection 3.9–4.2s, RTO 10.3–14.0s, RPO 3.5–4.7s;
   zero verifier guests leaked and independent public liveness passed.
-- ⏳ H3 deterministic VM OOM containment: the new cgroup injector proved the champion's
-  `memory.oom.group=0` and one held sample (victim 13.1s, neighbour 0/42 failures), but
-  `OOMPolicy=kill` was rejected/reverted when its roll encountered the independent P0.
-  Restore the benchmark from `1245dae2` only after current host binaries heartbeat safely.
+- 🔨 H3 deterministic VM OOM containment: BENCH_VERSION 20 is restored, placement-
+  selectable, and wall-clock honest. Champion baseline reproduced `memory.oom.group=0`
+  despite victim-only observed failure. `OOMPolicy=kill` proved atomic group OOM and
+  neighbour/agent/recovery isolation on both hosts, but host-2 missed the 30s terminal-
+  state bound because `watchCHExit` waits on a lingering `systemd-run --scope` wrapper.
+  Challenger reverted and both hosts recovery-gated at `git:4809f66d1886`; next fix is
+  direct underlying-CH death detection, then repeat cross-host proof.
 - ✅ Repair the watchdog's current Bun FFI type contract (`Library`, not removed
   `DynamicLibrary`); API typecheck and watchdog unit tests pass without runtime changes.
 - ⏳ Add a process-scoped S3 outage injector that cannot sever host CP traffic, then

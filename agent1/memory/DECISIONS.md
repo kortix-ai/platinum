@@ -164,3 +164,11 @@ it. Amend status in place when a decision changes; keep the trail.
   18 resolves `host_id` through authenticated inventory, requires that host ready and
   proxy-reachable with a safe IP, then selects an exact Cloud Hypervisor executable whose
   cmdline contains the sandbox ID. Three cross-host signed restores held. ✅
+- **2026-08-12 · Reject atomic VM-scope OOM policy until death publication is bounded on
+  every host** — `OOMPolicy=kill` correctly changed `memory.oom.group` from 0 to 1 and
+  preserved every colocated neighbour plus the host agent, but host-2 did not publish
+  terminal victim state inside the fixed 30s RTO. Journals attributed the delay to
+  `watchCHExit` blocking on a lingering `systemd-run --scope` wrapper rather than the
+  underlying Cloud Hypervisor identity. Keep BENCH_VERSION 20 as the fail-closed guard,
+  revert the product policy, and require a direct death-detection challenger to pass
+  repeated explicit runs on both hosts before atomic OOM containment can ship. ⏳

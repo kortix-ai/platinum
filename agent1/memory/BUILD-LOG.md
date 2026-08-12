@@ -889,3 +889,41 @@ and `origin/agent1` matched exactly and the worktree was clean. Push-triggered Q
 agent1 health remained green after the push; both hosts remained ready/proxy-reachable
 at zero allocation. No runtime deployment was required because the kept change is a
 benchmark/verifier guard, tests, retained evidence, and memory only.
+### 2026-08-12 18:05 · Hardened H3 OOM proof and rejected unbounded atomic-containment challenger
+what: restored the deterministic agent1-only VM-cgroup OOM guard as BENCH_VERSION 19,
+added explicit ready-host index selection, and made `memory.oom.group=1` mandatory alongside
+a real `oom_kill`, terminal victim state, continuously byte-correct colocated neighbour,
+unchanged host-agent PID, same-host recovery, and cleanup. The live champion reproduced
+`memory.oom.group=0`. Added only `OOMPolicy=kill` to the single-source systemd VM scope
+and deployed exact `f5088bf7` to both agent1 hosts. A preliminary host-2 pass exposed that
+the verifier measured terminal state only after its observer returned, so BENCH_VERSION 20
+made victim-state and neighbour probes concurrent from fault initiation under a fixed 30s
+wall-clock deadline. The corrected guard then found host-2's victim still non-terminal at
+the deadline despite an inactive scope and atomic OOM. Retained journals attributed this
+to `watchCHExit` blocking on the `systemd-run --scope` wrapper's `cmd.Wait()` until 62s
+after VM launch. Reverted the product policy in `4809f66d`, retained the benchmark and all
+evidence, and explicitly classified H3 as partial coverage.
+why: the previous H3 attempt was fully reverted when host rolls could become scheduler-
+stale. That independent P0 is now locked by recurring `seq>=7` heartbeat gates, so H3 was
+safe to resume. Atomic memcg policy is a reliability improvement only if control-plane
+state and capacity converge within a bounded RTO on every host; observed neighbour safety
+cannot excuse a phantom-running victim.
+outcome: benchmark hardening kept; product challenger rejected and reverted. Champion
+baseline: group=0, OOM delta 1, victim 6.9s, neighbour 0/22 failures, same agent PID,
+recovery 0.8s. Challenger host-1 held twice at 13.1s and 20.9s with group=1 and zero of
+25/42 neighbour failures. Host-2 held group=1, OOM delta 3, zero of 64 neighbour failures,
+same agent PID and 0.8s recovery, but violated the 30s terminal-state bound; its journal
+published `failed-start` only at 62s after launch. Exact recovery workflow `31610483799`
+rolled both hosts at `git:4809f66d1886`, required accepted regular heartbeat seq 7 on
+each, and passed public liveness. Independent public create→exec→delete and `/health`
+passed. Coverage is now honestly 32/53 (60%): the H3 gap is visible as partial rather
+than hidden inside the already-held H4 fairness row.
+evidence: champion report
+`reports/agent1/bench/2026-08-12T14-53-54-184Z-vm-cgroup-oom.json`; preliminary
+challenger reports `14-59-20-515Z` and `14-59-42-229Z`; corrected reports
+`15-01-59-209Z`, red host-2 `15-02-26-809Z`, and final host-1
+`15-03-38-375Z`; challenger workflow `31609479195`; recovery workflow
+`31610483799`; commits `f5088bf7`, `09a91945`, `4809f66d`; Linux/amd64 host package
+cross-compile, runner bundle, diff check, exact journal correlation, coverage command,
+public health, and independent liveness. No main/staging/prod branch, host, API, or
+environment was touched.
