@@ -1,0 +1,43 @@
+{
+  "lane": "agent1",
+  "suite": "webhookRetry",
+  "repeat": 1,
+  "startedAt": "2026-08-12T19:26:57.975Z",
+  "finishedAt": "2026-08-12T19:28:11.975Z",
+  "pass": 0,
+  "fail": 1,
+  "skipped": 0,
+  "flakes": {},
+  "results": [
+    {
+      "script": "verify/webhook-retry-e2e.sh",
+      "run": 1,
+      "status": "fail",
+      "exitCode": 1,
+      "durationSec": 74,
+      "tally": {
+        "pass": 9,
+        "fail": 6
+      },
+      "logTail": [
+        "  ✓ ready lane template and legal shape discovered             inline-2ef57858e5ddb904 1/1024MiB/5GiB",
+        "  ✓ webhook receiver reached running                           sbx_01KZVQ2CCPYB3E3X6G90XGBENT",
+        "  ✓ receiver process started                                   port=9993",
+        "  ✓ browser-trusted public receiver URL minted                 https + signed token",
+        "  ✓ public preview path reached receiver                       http=204",
+        "  ✓ webhook subscription registered                            wh_01KZVQ2ERS0B0M5WA8DPAMVDK5 event=sandbox.created",
+        "  ✓ real lifecycle event triggered once                        sbx_01KZVQ2F3TSWGQGABYDZ2V835Z",
+        "  ✗ first 503 persisted as retryable failure                   status=failed delivery=whd_01KZVQ2F3ZQBH577BQX9MZXV9Z code=missing body=  error=timeout after 5000ms",
+        "  ✗ receiver survived deliberate first failure                 alive|0",
+        "  ✗ automatic retry recovered within fixed bound               status=failed attempt=1 rto=51512ms error=timeout after 5000ms",
+        "  ✗ receiver observed exactly initial plus one retry           lines=0 events=/ hooks=/",
+        "  ✗ both attempt bodies carried valid HMAC-SHA256              signature mismatch",
+        "  ✗ retry preserved event and payload fidelity                 envelope or payload drift",
+        "  ✓ delivery history retained one stable row                   whd_01KZVQ2F3ZQBH577BQX9MZXV9Z failed-to-success",
+        "  ✓ webhook, delivery history, and verifier guests cleaned     0|0|0",
+        "",
+        "PASS: 9  FAIL: 6"
+      ]
+    }
+  ]
+}

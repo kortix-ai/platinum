@@ -5,7 +5,7 @@
 // cloud metadata service / internal admin API". Pure + table-driven, no network.
 // Run: `bun test src/webhookEmitter.test.ts`.
 import { test, expect } from 'bun:test';
-import { isBlockedIp, assertDeliverableUrl } from './webhookEmitter';
+import { isBlockedIp, assertDeliverableUrl, deliveryDialPlan } from './webhookEmitter';
 
 // Every range an attacker would pivot to must be blocked.
 const BLOCKED: [string, string][] = [
@@ -73,4 +73,16 @@ test('assertDeliverableUrl rejects a literal internal target', async () => {
 });
 test('assertDeliverableUrl accepts a literal public target and returns the vetted addr', async () => {
   await expect(assertDeliverableUrl('https://8.8.8.8/hook')).resolves.toEqual(['8.8.8.8']);
+});
+
+test('delivery dial plan preserves an HTTPS hostname for certificate SNI', () => {
+  expect(deliveryDialPlan('https://hooks.example.com/events', ['203.0.113.7'], false)).toEqual({
+    url: 'https://hooks.example.com/events', headers: {},
+  });
+});
+
+test('delivery dial plan still pins plain HTTP to the vetted public address', () => {
+  expect(deliveryDialPlan('http://hooks.example.com:8080/events', ['203.0.113.7'], false)).toEqual({
+    url: 'http://203.0.113.7:8080/events', headers: { host: 'hooks.example.com:8080' },
+  });
 });
