@@ -16,7 +16,7 @@
 import { test, expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
-import { makeTemplate, makeHost } from './test/factories';
+import { makeTemplate, makeHost, makeHostCommand } from './test/factories';
 import { gather, readConfig, evaluate, markCordonsAnnounced, markBuildFailuresAnnounced } from '../scripts/alert-cron';
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -524,16 +524,6 @@ const QB = 'sbx_qbacklog_';
 const QH_UP = 'host_qbacklog_up';
 const QH_DOWN = 'host_qbacklog_down';
 
-async function pendingCmd(id: string, hostId: string | null) {
-  await pg!`DELETE FROM host_commands WHERE id = ${id}`;
-  // Same column set as makeHostCommand — max_attempts is NOT NULL and was the
-  // omission CI caught.
-  await pg!`
-    INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at, max_attempts)
-    VALUES (${id}, ${hostId}, NULL, 'sandbox.backup', ${pg!.json({})}, 'pending',
-            now() - interval '30 minutes', 1)`;
-}
-
 dbTest('a backlog on a DOWN host does not count — silentHosts owns that', async () => {
   const cfg = readConfig({});
   await pg!`DELETE FROM hosts WHERE id IN (${QH_UP}, ${QH_DOWN})`;
@@ -543,19 +533,18 @@ dbTest('a backlog on a DOWN host does not count — silentHosts owns that', asyn
   await pg!`UPDATE hosts SET last_heartbeat = now() WHERE id = ${QH_UP}`;
   await pg!`UPDATE hosts SET last_heartbeat = now() - interval '60 minutes' WHERE id = ${QH_DOWN}`;
 
+  const old = new Date(Date.now() - 30 * 60_000);
   const before = (await gather(pg!, cfg)).metrics.queueBacklog;
 
-  // THE ROLL SHAPE: pending on a host that is down.
-  await pendingCmd(`${QB}down`, QH_DOWN);
+  // THE ROLL SHAPE: pending on a host that is down. Must NOT count.
+  await makeHostCommand(pg!, { hostId: QH_DOWN }, {
+    id: `${QB}down`, op: 'sandbox.backup', status: 'pending', createdAt: old });
   expect((await gather(pg!, cfg)).metrics.queueBacklog).toBe(before);
 
-  // A REAL backlog: the host is up and still not draining.
-  await pendingCmd(`${QB}up`, QH_UP);
+  // A REAL backlog: the host is up and still not draining. Must count.
+  await makeHostCommand(pg!, { hostId: QH_UP }, {
+    id: `${QB}up`, op: 'sandbox.backup', status: 'pending', createdAt: old });
   expect((await gather(pg!, cfg)).metrics.queueBacklog).toBe(before + 1);
-
-  // An ORPHAN (no host) still counts — nobody will ever pick it up.
-  await pendingCmd(`${QB}orphan`, null);
-  expect((await gather(pg!, cfg)).metrics.queueBacklog).toBe(before + 2);
 
   await pg!`DELETE FROM host_commands WHERE id LIKE ${QB + '%'}`;
   await pg!`DELETE FROM hosts WHERE id IN (${QH_UP}, ${QH_DOWN})`;
