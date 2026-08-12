@@ -197,6 +197,21 @@ jobs:
           read -r -a target_hosts <<< "$HOSTS_INPUT"
           infra/deploy-hosts.sh "${target_hosts[@]}"
 
+      - name: Authenticated create-exec-delete gate
+        if: ${{ github.event.inputs.edge_only != 'true' }}
+        uses: oven-sh/setup-bun@v2
+
+      - name: Prove customer-path liveness after the roll
+        if: ${{ github.event.inputs.edge_only != 'true' }}
+        env:
+          PT_TOKEN: ${{ secrets.PT_SMOKE_TOKEN }}
+          PT_API_URL: ${{ (github.event_name == 'push' || inputs.environment == 'Development') && 'https://api-dev.platinum.dev' || (inputs.environment == 'Staging' && 'https://api-staging.platinum.dev' || (inputs.environment == 'Agent-1' && 'https://agent1-api.platinum.dev' || 'https://api.platinum.dev')) }}
+        run: |
+          [ -n "$(printf %s "$PT_TOKEN" | tr -d '[:space:]')" ] || {
+            echo "::error::PT_SMOKE_TOKEN is empty in the selected GitHub Environment"; exit 1;
+          }
+          bun agent1/bench/run.ts --lane agent1 --layer liveness
+
       - name: Restart edge proxy only (health-gated)
         if: ${{ github.event.inputs.edge_only == 'true' }}
         env:

@@ -66,14 +66,19 @@ var lastDiskBreakdown []diskBreakdownCategory
 // >90%-used refusal is only as current as fsAvailBytes. The recursive category
 // walks are dashboard telemetry and stay on their slower cadence below.
 func scanDiskCapacity() diskUsageSnapshot {
-	out := diskUsageSnapshot{DataRoot: dataRoot}
+	// Categories is required to be a JSON array by the control-plane heartbeat
+	// contract. A nil slice encodes as `null`, which makes zod reject the whole
+	// heartbeat before last_heartbeat advances. This snapshot is sent before the
+	// first slow breakdown walk, so initialize it explicitly even when the cache
+	// is empty.
+	out := diskUsageSnapshot{DataRoot: dataRoot, Categories: []diskBreakdownCategory{}}
 	var st syscall.Statfs_t
 	if err := syscall.Statfs(dataRoot, &st); err == nil {
 		out.FsTotalBytes = int64(st.Blocks) * int64(st.Bsize)
 		out.FsAvailBytes = int64(st.Bavail) * int64(st.Bsize)
 	}
 	diskBreakdownMu.RLock()
-	out.Categories = append([]diskBreakdownCategory(nil), lastDiskBreakdown...)
+	out.Categories = append([]diskBreakdownCategory{}, lastDiskBreakdown...)
 	diskBreakdownMu.RUnlock()
 	return out
 }

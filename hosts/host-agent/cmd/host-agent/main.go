@@ -1614,7 +1614,20 @@ func heartbeatLoop(ctx context.Context) {
 				SecretsEpochsTruncated bool `json:"secretsEpochsTruncated"`
 			}
 			if err := postJSON(fmt.Sprintf("/internal/hosts/%s/heartbeat", hostID), body, &resp); err != nil {
+				// Keep sustained failures visible without writing one line every 5s.
+				// The rollout gate consumes the accepted sequence below; this line is
+				// the causal evidence when that gate times out.
+				if tick == 1 || tick%6 == 0 {
+					log.Printf("[host-agent] heartbeat rejected: seq=%d: %v", tick, err)
+				}
 				continue
+			}
+			// An accepted regular heartbeat is stronger than startup readiness: it
+			// proves the full telemetry body passed the authoritative CP writer.
+			// Log at 5s and then every 30s so deploys can require seq>=7, beyond
+			// the scheduler's 30-second freshness cutoff, without journal noise.
+			if tick == 1 || tick%6 == 1 {
+				log.Printf("[host-agent] heartbeat accepted: seq=%d", tick)
 			}
 			noteAcceptedSecretsCapability(advertisedSecretsV)
 			noteSecretsEpochFeed(resp.SecretsEpochs, resp.SecretsEpochsTruncated)

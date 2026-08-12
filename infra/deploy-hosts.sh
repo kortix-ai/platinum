@@ -292,6 +292,7 @@ for H in "${HOSTS[@]}"; do
     # ── health-gated restart ──────────────────────────────────────────────
     pre_ch=\$(pgrep -cf cloud-hypervisor || echo 0)
     restart_epoch=\$(date +%s)
+    heartbeat_gate_epoch=\$restart_epoch
     sudo systemctl restart platinum-host-agent
     # Wait up to 20s for the unit to come back active (Bun-free Go binary is
     # fast, but recovery probes each VM's api.sock with a 2s timeout).
@@ -375,6 +376,7 @@ for H in "${HOSTS[@]}"; do
 
       carrier_pre_ch=\$post_ch
       carrier_restart_epoch=\$(date +%s)
+      heartbeat_gate_epoch=\$carrier_restart_epoch
       sudo systemctl restart platinum-host-agent
       for i in \$(seq 1 20); do
         sudo systemctl is-active --quiet platinum-host-agent && break
@@ -447,6 +449,27 @@ for H in "${HOSTS[@]}"; do
       echo \"    secret capability stability gate: secretsV=2 survived a full anti-spoof reconciliation\"
       echo \"    secret carrier gate: anti-spoof enforcement read-back confirmed 3 drop rules; \$carrier_post_ch CH proc(s) intact\"
     fi
+
+    # Startup registration and the synchronous minimal secret-capability beat
+    # do not exercise the regular telemetry body. A malformed field once made
+    # every regular heartbeat fail validation while this rollout still passed;
+    # both hosts aged beyond the scheduler's 30s cutoff and create returned 503.
+    # Require an accepted regular sequence beyond that cutoff. The agent logs
+    # this line only AFTER the authoritative CP heartbeat response succeeds.
+    heartbeat_line=\"\"
+    for _ in \$(seq 1 45); do
+      heartbeat_line=\$(journalctl -u platinum-host-agent --since \"@\$heartbeat_gate_epoch\" --no-pager 2>/dev/null \
+        | grep -E '\[host-agent\] heartbeat accepted: seq=([7-9]|[1-9][0-9]+)$' | tail -1)
+      [ -n \"\$heartbeat_line\" ] && break
+      sleep 2
+    done
+    if [ -z \"\$heartbeat_line\" ]; then
+      echo \"    heartbeat diagnostics: recent accepted/rejected regular beats\"
+      journalctl -u platinum-host-agent --since \"@\$heartbeat_gate_epoch\" --no-pager 2>/dev/null \
+        | grep -E '\[host-agent\] heartbeat (accepted|rejected):' | tail -20 || true
+      echo \"    GATE FAIL: no authoritative regular heartbeat advanced beyond the 30s scheduler cutoff\"; exit 25
+    fi
+    echo \"    recurring heartbeat gate: \$heartbeat_line\"
     echo \"    GATE PASS: host-agent active, recovery ran (re-adopted \$recovered session VM(s)), \$post_ch CH proc(s) intact\"
   " || abort "$H failed health gate (ssh/gate exit non-zero)"
   ok "$H rolled and gated healthy"

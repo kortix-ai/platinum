@@ -2,10 +2,38 @@ package main
 
 import (
 	"crypto/rand"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+func TestScanDiskCapacityEncodesEmptyCategoriesAsArray(t *testing.T) {
+	original := dataRoot
+	t.Cleanup(func() { dataRoot = original })
+	dataRoot = t.TempDir()
+
+	diskBreakdownMu.Lock()
+	lastDiskBreakdown = nil
+	diskBreakdownMu.Unlock()
+
+	b, err := json.Marshal(scanDiskCapacity())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b) == "" || !json.Valid(b) {
+		t.Fatalf("invalid JSON: %q", b)
+	}
+	var wire struct {
+		Categories []diskBreakdownCategory `json:"categories"`
+	}
+	if err := json.Unmarshal(b, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if wire.Categories == nil {
+		t.Fatalf("categories encoded as null instead of []: %s", b)
+	}
+}
 
 func TestScanDiskCapacityRefreshesStatfsWithoutWalkingCategories(t *testing.T) {
 	original := dataRoot
