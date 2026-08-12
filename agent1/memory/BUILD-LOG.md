@@ -1361,3 +1361,42 @@ commit contains benchmark classification, retained reports, and synchronized mem
 The local pre-commit hook reported that `gitleaks` is not installed, so the push-triggered
 CI Secret Scan remains authoritative. No main/staging/prod branch, host, API, environment,
 secret, or deployment was touched.
+
+### 2026-08-12 23:00 · Opened and reproduced E1 PostgreSQL-outage reliability frontier
+what: added BENCH_VERSION 31 `chaos --case postgres-outage`, a bounded agent1-only live
+guard. It verifies the exact CP identity and local PostgreSQL 16 topology, creates a
+persistent guest marker, arms an independent transient 90-second systemd rollback timer,
+stops only `postgresql@16-main.service`, starts the installed alert immediately, and
+probes public health, authenticated reads, existing-guest exec, and 12 idempotent creates.
+It inspects only sanitized alert-journal facts, restores PostgreSQL, measures public
+recovery, identifies create rows that materialized without a successful client response,
+requires marker fidelity plus fresh create→exec→delete liveness, and rescans cleanup
+through a five-second quiet window so delayed commits cannot become benchmark residue.
+why: E1 DB-unreachable was one of 12 partial §4 flows and had only static alert code; E2
+automatic failover was ranked but there was no live fault contract measuring what a
+customer actually sees. H3 remained parked as directed after three rejected approaches.
+outcome: benchmark hardening kept and the unchanged live champion is reproducibly red.
+Run 1 detected `db_unreachable` plus the explicit blindness message in 4.149s and restored
+public DB service in 2.948s, but its 12 creates returned 6 HTTP 500/internal plus 6 client
+timeouts; four later existed despite no successful response. The first cleanup pass found
+and deleted four, then an independent audit found one still-later running fixture and
+deleted it. Cleanup was strengthened without changing the platform oracle. Run 2 repeated
+the same product failure: alert 4.152s, recovery 3.119s, 8 HTTP 500/internal plus 4
+timeouts, zero successful responses, and one delayed materialization. The strengthened
+quiet-window cleanup held. Existing marker bytes and post-recovery liveness held in both.
+CP journals attribute the generic failures to unclassified `ECONNREFUSED 127.0.0.1:5432`;
+the server's transient-DB branch covers pooler reset/timeout codes but not connection
+refusal. Journals also show timed-out creates returning HTTP 201 6.7–15.7s later after
+PostgreSQL recovered, proving outcome ambiguity rather than a verifier census error.
+Coverage moved 42/54 (78%) to 43/54 (80%), with 11 partial and zero missing flows. E1 is
+now a real red regression guard; it is not claimed fixed and E2 standby failover remains
+open.
+evidence: exact command `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun
+agent1/bench/run.ts --lane agent1 --layer chaos --case postgres-outage`; reports
+`reports/agent1/bench/2026-08-12T20-52-11-954Z-postgres-outage.json` and
+`reports/agent1/bench/2026-08-12T20-53-45-515Z-postgres-outage.json`. All 22 benchmark
+unit tests passed, the runner bundled, and the coverage calculation reported 43/54.
+After the final run, PostgreSQL was active and accepting, the CP and alert timer were
+active, zero rollback timers or `dbout-*` guests remained, both hosts were ready and
+proxy-reachable, and an independent public create→exec→delete liveness run passed. No
+dev/staging/prod branch, host, API, environment, secret, or deployment was touched.

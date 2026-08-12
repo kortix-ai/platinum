@@ -247,3 +247,10 @@ it. Amend status in place when a decision changes; keep the trail.
   `31637619757`, unchanged rate-limit repeat-five (45/45), smoke repeat-five
   (110/110), independent liveness, and a fresh two-host zero-allocation audit all held.
   The log-only baseline stays retained as the before evidence. ✅
+- **2026-08-12 · E1 certification requires graceful refusal and unambiguous mutation
+  outcome, not merely fast database restart** — BENCH_VERSION 31 fixes the outage oracle
+  at HTTP 503 `database_unavailable`, zero successful or later-materialized creates,
+  honest `db_unreachable` alerting, preserved existing bytes, bounded recovery, and clean
+  post-recovery liveness. Two live runs recovered PostgreSQL in about three seconds but
+  violated both refusal and outcome semantics, so E1 stays red. The guard is retained;
+  E2 standby failover cannot substitute for fixing these customer-visible semantics. 🔨

@@ -26,7 +26,7 @@ Source of truth for everything Marko asked + build status. Update continuously.
 - ✅ Engine: hdr (tails) · driver (open-loop, CO-corrected) · provider (fixed interface) · workload · layer1 (perf→knee) · chaos (host-side, RTO/RPO) · liveness · run
 - ✅ First honest baselines + live chaos (host-agent-kill RTO 3.7s / 0 lost)
 - 🔨 L2 adversarial layer (saturate→escape under load) — driven by the adversary agent
-- 🔨 L3 chaos: remaining §4 cases (add-node-linearity, region loss); F1 scoped S3 archive outage and B2 warm migration are cross-host locked
+- 🔨 L3 chaos: remaining §4 cases (add-node-linearity, region loss); F1 scoped S3 archive outage and B2 warm migration are cross-host locked; E1 PostgreSQL outage now has a reproducible red live guard
 - ⏳ Competitor drivers (e2b/Modal/Daytona) + SWE-bench anchor + cost-per-task → publishable head-to-head
 - ⏳ Public reproducible harness + dashboard (credibility artifacts)
 - ✅ A7/A8 lifecycle topology guard: pause/resume aliases plus CPU/RAM/disk grow,
@@ -43,6 +43,10 @@ Source of truth for everything Marko asked + build status. Update continuously.
   `PT_PREAUTH_MODE=enforce`; exact-SHA workflow `31637619757` deployed
   `a51b11da0454`, BENCH_VERSION 30 passed 5/5 (45/45 assertions), smoke passed
   5/5 (110/110 supported flows), and independent liveness/fleet cleanup held.
+- ✅ E1 live fault guard: BENCH_VERSION 31 stops only agent1 PostgreSQL behind an
+  independently armed rollback timer and scores alert honesty, public failure taxonomy,
+  ambiguous/phantom create outcomes, persistent guest bytes, recovery RTO, liveness, and
+  delayed cleanup. Coverage is 43/54 (80%), 11 partial, zero missing.
 
 ## Memory / documentation
 - ✅ agent1/memory: MEMORY (hub) · SEMANTIC · BUILD-LOG · PROCEDURAL
@@ -53,6 +57,13 @@ Source of truth for everything Marko asked + build status. Update continuously.
   then use an audited history/baseline remedy without weakening current-diff scanning.
 
 ## Open findings (from the loop, ranked) — mirror of .kortix/memory/agent1/objectives.md
+- 🔨 P0 E1 DB outage semantics and ambiguous writes: two live agent1 runs detected the
+  honest alert at 4.149/4.152s and recovered in 2.948/3.119s, but every create returned
+  HTTP 500/internal or timed out instead of `503 database_unavailable`; 4 then 1 rows
+  materialized without a successful client response. Classify direct PostgreSQL
+  `ECONNREFUSED` as retryable 503 and make mutation outcome deterministic/idempotently
+  discoverable under recovery, then hold the unchanged guard repeat-five. E2 standby,
+  fenced promotion, and under-load connection-pool failover remain a separate next step.
 - ✅ Pre-auth rate limiting actively enforces on agent1. Before:
   `reports/agent1/verify/2026-08-12T20-17-37-009Z-rateLimits.json` was red 3/3
   with zero pre-auth 429s. After:
@@ -200,5 +211,6 @@ Source of truth for everything Marko asked + build status. Update continuously.
   BENCH_VERSION 16 held three identical placement-aware runs with disk-pressure detection
   10.6–15.6s, exact clean 503 refusal, existing-guest byte/exec fidelity, same-host
   recovery 9.2–10.5s, and no fill/sandbox/capacity leak.
-- ⏳ DB automatic failover/standby; alert independence; codify Caddy/DNS
+- 🔨 DB outage contract is reproducibly red; automatic failover/standby remains queued after
+  graceful refusal and ambiguous-write containment. Alert independence and Caddy/DNS remain queued.
 - ⏳ Close the platform↔public gap (the CF→origin 525 under bursty concurrency)

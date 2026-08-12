@@ -138,34 +138,47 @@ for `main`:
    500-request storm, exact counter agreement, all concurrent health probes,
    quiet-org isolation, and clean teardown. The broader smoke corpus then passed
    5/5 with 110/110 supported flows and independent liveness/fleet audit held.
-2. **Port hardcoded scripts to lane parameters.** `infra/fault-inject.sh`,
+2. **P0: make DB outage refusal and mutation outcomes deterministic.** BENCH_VERSION 31
+   now faults only the agent1 PostgreSQL service behind an independent rollback timer.
+   Two unchanged live runs raised the honest `db_unreachable` alert in 4.149/4.152s and
+   recovered in 2.948/3.119s, while existing bytes and post-recovery liveness held. But
+   all 24 creates returned HTTP 500/internal or timed out rather than a structured
+   retryable 503, and 4 then 1 sandbox rows materialized after clients had no successful
+   response. CP journals show direct `ECONNREFUSED 127.0.0.1:5432` misses the server's
+   transient-DB classifier and timed-out create handlers later return 201 after recovery.
+   First classify the outage as `503 database_unavailable`; then prevent or make safely
+   discoverable any mutation that commits after response abandonment. Keep only after the
+   unchanged guard holds repeat-five with zero ambiguous/phantom rows. Reports:
+   `reports/agent1/bench/2026-08-12T20-52-11-954Z-postgres-outage.json` and
+   `2026-08-12T20-53-45-515Z-postgres-outage.json`.
+3. **Port hardcoded scripts to lane parameters.** `infra/fault-inject.sh`,
    `infra/evidence.sh` and others pin prod host ids/aliases (`pt-h1`,
    `host_01KRH0M…`); the runner skips them as `needs-lane-param`. Ported =
    runs green on agent1 with `PT_VERIFY_LANE` set.
-3. **Postgres automatic failover on the lane.** E3 PITR is now locked: continuous
+4. **Postgres automatic failover on the lane.** E3 PITR is now locked: continuous
    lane-isolated S3 WAL, daily retained base backups, and three disposable named-target
    restores held at 3.558–3.824s RTO / zero benchmark-stream RPO. The remaining database
    frontier is E2: a second failure-domain standby, fenced promotion, connection-pool
    recovery, and an under-load failover drill without requests lost or phantom state.
-4. **72h soak with zero downtime.** `infra/zdt-probe` running continuously
+5. **72h soak with zero downtime.** `infra/zdt-probe` running continuously
    against agent1 through deploys, host drains, fault injection; any blip is
    a finding.
-5. **Scale envelope.** `scale` suite: find the saturation knee, tune
+6. **Scale envelope.** `scale` suite: find the saturation knee, tune
    `PT_CPU_OVERCOMMIT` / `PT_HOST_CPU_REFUSE_PCT` with data, document
    sandboxes-per-host at p95 targets. The claim "scales infinitely" becomes
    a measured curve plus a host-add procedure proven on the lane.
-6. **Compat parity expansion.** The pinned real e2b + Daytona corpus is green and
+7. **Compat parity expansion.** The pinned real e2b + Daytona corpus is green and
    BENCH_VERSION 12 locked. Expand documented gaps into supported flows one at a time,
    with each addition held repeat-five before proposing it for `main`.
-7. **Disk-fill spawn guardrail — DONE.** BENCH_VERSION 16 refreshes statfs every
+8. **Disk-fill spawn guardrail — DONE.** BENCH_VERSION 16 refreshes statfs every
    heartbeat and proves one-host 92% pressure → explicit disk cordon → exact clean 503
    while an existing guest survives → automatic uncordon/same-host recovery. Three final
    runs held at 10.6–15.6s detection and 9.2–10.5s recovery; see Done.
-8. **Alert independence.** alert-cron runs on the box it monitors (shared
+9. **Alert independence.** alert-cron runs on the box it monitors (shared
    fate — proven blind in the 2026-08-08 incident). Move lane alerting off-box.
-9. **Coverage to 100%.** `bun agent1/bench/coverage.ts` is the matrix —
-    78% probed (15 bench + 27 verify of 54 flows), 0 missing,
-    12 partial. H3 is now explicit partial coverage rather than hidden inside H4:
+10. **Coverage to 100%.** `bun agent1/bench/coverage.ts` is the matrix —
+    80% probed (16 bench + 27 verify of 54 flows), 0 missing,
+    11 partial. H3 is now explicit partial coverage rather than hidden inside H4:
     BENCH_VERSION 20 deterministically exposes the current atomicity/convergence gap.
     Every cycle that adds a probe moves a flow up; every limits
     run that finds a new failure mode adds a flow. Method: `agent1/METHOD.md`
@@ -173,15 +186,17 @@ for `main`:
    H6/D8 rate limits are locked by BENCH_VERSION 30: deployed active pre-auth,
    spawn/org-mut containment, quiet-org isolation, concurrent health, and cleanup
    all held repeat-five.
-10. **Codify Caddy/DNS.** Prod Caddyfile is hand-maintained and drifts; the
+   E1 DB-unreachable is now a real BENCH_VERSION 31 live guard and remains red on
+   failure taxonomy plus ambiguous mutation outcome; it is covered, not retired.
+11. **Codify Caddy/DNS.** Prod Caddyfile is hand-maintained and drifts; the
     lane's Caddyfile + DNS records live in-repo from day one — make that the
     template for every lane.
-11. **Repair the Agent-1 Secret Scan baseline without suppressing new leaks.** Exact-cycle
+12. **Repair the Agent-1 Secret Scan baseline without suppressing new leaks.** Exact-cycle
     scans currently fail on generic-key findings from historical commit `aaf8c3a5` in
     `PROMPTS.md`, not on the current diff. Confirm the provider values were rotated, then
     adopt an audited history/baseline fix that keeps working-tree and new-commit scans
     fail-closed.
-12. **KNOWN-HARD / PARKED: deterministic H3 VM-cgroup OOM containment.** BENCH_VERSION 21 is fail-closed
+13. **KNOWN-HARD / PARKED: deterministic H3 VM-cgroup OOM containment.** BENCH_VERSION 21 is fail-closed
     across explicit host indices. Champion: `memory.oom.group=0`, one OOM,
     victim 6.9s, neighbour 0/22 failures, agent survived, recovery 0.8s — observed
     isolation but no atomic guarantee. `OOMPolicy=kill` set group=1 and held neighbour/

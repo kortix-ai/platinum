@@ -7,6 +7,7 @@
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer chaos --case vm-cgroup-oom [--target-index 0]
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer chaos --case s3-outage [--target-index 0]
+//   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer chaos --case postgres-outage
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer durability
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer physical-host-loss
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer watchdog
@@ -88,6 +89,13 @@ if (layer === "liveness") {
     const rep = await runS3Outage(p, lane, api, process.env.PT_TOKEN, Number(arg("target-index") ?? 0));
     write("s3-outage", rep);
     console.log(`\nL3 chaos — ${rep.case}: detection=${rep.faultDetectedSec ?? "unbounded"}s archive-failure=${rep.archiveFailureSec ?? "unbounded"}s/${rep.archiveFailureClass ?? "unknown"} retries=${rep.archiveAttemptsObserved ?? "unproven"}/${rep.archiveMaxAttempts ?? "unknown"} retry-execution=${rep.retryExecutionHeld ? "HELD" : "FAILED"} heartbeat=${rep.hostHeartbeatHeld ? "HELD" : "FAILED"} neighbour-failures=${rep.neighbourProbeFailures}/${rep.neighbourProbeAttempts} local-data=${rep.localDataHeldDuringOutage ? "HELD" : "FAILED"} recovery=${rep.recoverySec ?? "unbounded"}s restored-marker=${rep.restoredMarkerHeld ? "HELD" : "FAILED"} invariant=${rep.invariantHeld ? "HELD" : "VIOLATED"}`);
+    process.exit(rep.invariantHeld ? 0 : 1);
+  }
+  if (chaosCase === "postgres-outage") {
+    const { runPostgresOutage } = await import("./postgresOutage.ts");
+    const rep = await runPostgresOutage(p, lane, api, process.env.PT_TOKEN);
+    write("postgres-outage", rep);
+    console.log(`\nL3 chaos — ${rep.case}: alert=${rep.alertDbUnreachableHeld ? "HELD" : "FAILED"}/${rep.alertDetectionSec ?? "unbounded"}s create-refusal=${rep.gracefulCreateRefusalHeld ? "HELD" : "FAILED"} successful=${rep.successfulCreatesDuringFault} phantom=${rep.phantomSandboxesAfterRecovery} recovery=${rep.recoverySec ?? "unbounded"}s marker=${rep.existingGuestMarkerHeld ? "HELD" : "FAILED"} liveness=${rep.postRecoveryLivenessHeld ? "HELD" : "FAILED"} invariant=${rep.invariantHeld ? "HELD" : "VIOLATED"}`);
     process.exit(rep.invariantHeld ? 0 : 1);
   }
   const { runChaos } = await import("./chaos.ts");

@@ -476,3 +476,15 @@ smoke corpus passed 110/110 supported flows across five runs, independent public
 create→exec→delete passed, and both hosts ended ready/proxy-reachable at zero
 allocation. H6/D8 is locked on the current public lane; new ingress tiers or rate
 defaults must rerun both guards.
+**PostgreSQL-outage finding (BENCH_VERSION 31, 2026-08-12):** two bounded live E1
+faults stopped only agent1's local PostgreSQL after arming independent 90-second rollback
+timers. The installed alert named `db_unreachable` and its all-zero blindness in
+4.149/4.152s; public DB service recovered in 2.948/3.119s; persistent guest bytes and
+fresh post-recovery create→exec→delete held. The customer contract did not: all 24 create
+calls returned HTTP 500/internal or timed out, and 4 then 1 sandbox rows materialized
+after clients received no successful response. CP journals show raw `ECONNREFUSED
+127.0.0.1:5432` misses the transient-DB classifier, while queued handlers later returned
+201 after recovery. The benchmark's delayed quiet-window cleanup leaves the lane clean,
+but the platform invariant is red until direct DB refusal is structured as retryable 503
+and mutation outcomes are deterministic or safely discoverable. This is E1 single-primary
+outage behavior; E2 standby promotion remains separately unproven.

@@ -317,7 +317,7 @@ the master list — "all the flows across that we could potentially encounter."
 - D8 **CP overload** — API flooded (spawn storm, poll storm). *Invariant:* rate-limits hold, CP stays responsive, degrades gracefully.
 
 ### E. Database
-- E1 **DB unreachable** (network / down). *Invariant:* honest alerts (db_unreachable), no phantom scheduling, bounded recovery.
+- E1 **DB unreachable** (network / down). *Invariant:* honest alerts (db_unreachable), graceful HTTP 503 `database_unavailable` refusal, no successful or phantom scheduling, existing-guest byte fidelity, and bounded recovery. `chaos --case postgres-outage` stops only the agent1 CP's local PostgreSQL cluster after arming an independent 90-second rollback timer, probes public health/auth/create/exec through the fault, inspects sanitized installed-alert evidence, restores the service, and requires post-recovery create→exec→delete liveness.
 - E2 **DB failover** (primary → standby). *Measure:* RTO, requests-lost, connection-pool behaviour.
 - E3 **DB point-in-time restore** from WAL after data loss/corruption. *Invariant:* a named restore point retains the last committed good transaction and excludes later corruption; validation restores into an isolated second cluster, never over live state. *Measure:* base-backup time, archive lag, RPO/RTO. `postgres-pitr` is the agent1-only live guard.
 - E4 **Pooler quirks** (transaction pooler: no prepared stmts / LISTEN across checkouts).

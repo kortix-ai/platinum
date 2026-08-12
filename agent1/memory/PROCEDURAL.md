@@ -374,3 +374,11 @@ bun agent1/run-verify.ts --lane agent1 --suite cloneSnapshot --repeat 5     # A5
   encrypted `PT_PREAUTH_MODE=enforce` only to `.env.agent1`, deploys that exact commit,
   and keeps it only after unchanged `rateLimits --repeat 5`, `smoke --repeat 5`, public
   liveness, exact-version, and fresh zero-allocation host-inventory proof all pass.
+- A live PostgreSQL outage drill must arm an independent host-local rollback timer before
+  stopping the service, prove the exact agent1 CP/domain/service identity, and inspect only
+  sanitized journal facts. Client timeout is not cancellation: postgres-js requests can
+  remain queued and commit after service recovery. Name and idempotency-tag every mutation,
+  count rows that appear without a successful response as ambiguous/phantom outcomes, and
+  cleanup by repeated prefix scans through a quiet window; one eager post-recovery list is
+  insufficient. Always prove PostgreSQL readiness, zero rollback timers, zero owned rows,
+  both-host readiness, and public create→exec→delete before closing the cycle.
