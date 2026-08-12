@@ -264,8 +264,27 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     ['cpSamplerStaleSec', sql`SELECT COALESCE(EXTRACT(EPOCH FROM (now() - max(ts)))::int, 0) AS n
         FROM status_samples`],
 
-    ['queueBacklog', sql`SELECT count(*)::int AS n FROM host_commands
-        WHERE status = 'pending' AND created_at < now() - make_interval(mins => ${cfg.queueBacklogMin})`],
+    // A command waiting on a host that is DOWN is not "the queue backing up" —
+    // it is that host being down, which silentHosts already alerts on. Counting
+    // it here double-pages one incident under two names, and pages for a
+    // DELIBERATE maintenance action.
+    //
+    // 2026-08-12, measured: a host roll restarted the three agents at 13:25:46 /
+    // 13:31:09 / 13:36:18. A sandbox.backup enqueued for 51.158.248.121 at
+    // 13:22:05 sat unpicked while that agent was down and was picked at
+    // 13:25:52 — SIX SECONDS after it came back, having waited 227s. Exactly one
+    // command in 90 minutes waited over 60s, and it waited precisely as long as
+    // its host was absent. Nothing was backing up; an operator had asked for the
+    // restart.
+    //
+    // Joined to hosts and gated on a fresh heartbeat, this now means what its
+    // message says: hosts are UP and still not draining the queue. A missing
+    // host_id (or a host row that is gone) keeps counting — an orphaned command
+    // is a real backlog with nobody to pick it up.
+    ['queueBacklog', sql`SELECT count(*)::int AS n FROM host_commands c
+        LEFT JOIN hosts h ON h.id = c.host_id
+        WHERE c.status = 'pending' AND c.created_at < now() - make_interval(mins => ${cfg.queueBacklogMin})
+          AND (h.id IS NULL OR h.last_heartbeat > now() - make_interval(mins => ${cfg.hostSilentMin}))`],
     // Only NON-benign failures may page.
     //
     // isBenignCommandFailure() already classifies expected races (a backup whose

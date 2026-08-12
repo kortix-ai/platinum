@@ -510,3 +510,51 @@ dbTest('the >92% disk limb alerts SEPARATELY from the cordon limb', async () => 
     await pg!`DELETE FROM hosts WHERE id = ${id}`;
   }
 });
+
+// A command waiting on a DOWN host is not "the queue backing up".
+//
+// 2026-08-12, measured: a host roll restarted the three agents at 13:25:46 /
+// 13:31:09 / 13:36:18. A sandbox.backup enqueued for 51.158.248.121 at 13:22:05
+// sat unpicked while that agent was down, and was picked at 13:25:52 — SIX
+// SECONDS after it returned, having waited 227s. Exactly one command in 90
+// minutes waited over 60s, and it waited precisely as long as its host was
+// absent. queue_backlog paged for a DELIBERATE maintenance action, and for an
+// incident silentHosts already owns.
+const QB = 'sbx_qbacklog_';
+const QH_UP = 'host_qbacklog_up';
+const QH_DOWN = 'host_qbacklog_down';
+
+async function pendingCmd(id: string, hostId: string | null) {
+  await pg!`DELETE FROM host_commands WHERE id = ${id}`;
+  await pg!`
+    INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at)
+    VALUES (${id}, ${hostId}, NULL, 'sandbox.backup', '{}'::jsonb, 'pending',
+            now() - interval '30 minutes')`;
+}
+
+dbTest('a backlog on a DOWN host does not count — silentHosts owns that', async () => {
+  const cfg = readConfig({});
+  await pg!`DELETE FROM hosts WHERE id IN (${QH_UP}, ${QH_DOWN})`;
+  await makeHost(pg!, { id: QH_UP, state: 'ready' });
+  await makeHost(pg!, { id: QH_DOWN, state: 'ready' });
+  // One host heartbeating, one silent well past the threshold.
+  await pg!`UPDATE hosts SET last_heartbeat = now() WHERE id = ${QH_UP}`;
+  await pg!`UPDATE hosts SET last_heartbeat = now() - interval '60 minutes' WHERE id = ${QH_DOWN}`;
+
+  const before = (await gather(pg!, cfg)).metrics.queueBacklog;
+
+  // THE ROLL SHAPE: pending on a host that is down.
+  await pendingCmd(`${QB}down`, QH_DOWN);
+  expect((await gather(pg!, cfg)).metrics.queueBacklog).toBe(before);
+
+  // A REAL backlog: the host is up and still not draining.
+  await pendingCmd(`${QB}up`, QH_UP);
+  expect((await gather(pg!, cfg)).metrics.queueBacklog).toBe(before + 1);
+
+  // An ORPHAN (no host) still counts — nobody will ever pick it up.
+  await pendingCmd(`${QB}orphan`, null);
+  expect((await gather(pg!, cfg)).metrics.queueBacklog).toBe(before + 2);
+
+  await pg!`DELETE FROM host_commands WHERE id LIKE ${QB + '%'}`;
+  await pg!`DELETE FROM hosts WHERE id IN (${QH_UP}, ${QH_DOWN})`;
+});
