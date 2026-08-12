@@ -16,7 +16,7 @@ type Host = {
 };
 
 export interface OomContainmentReport {
-  benchVersion: 19;
+  benchVersion: 20;
   layer: "L3-chaos";
   case: "h3-vm-cgroup-oom";
   lane: string;
@@ -55,7 +55,7 @@ export async function runOomContainment(
   if (lane !== "agent1") throw new Error(`OOM containment harness is agent1-only (got lane=${lane})`);
   if (!Number.isInteger(targetIndex) || targetIndex < 0) throw new Error("target-index must be a non-negative integer");
   const report: OomContainmentReport = {
-    benchVersion: 19,
+    benchVersion: 20,
     layer: "L3-chaos",
     case: "h3-vm-cgroup-oom",
     lane,
@@ -263,11 +263,20 @@ rm -f "$obs"
 `, 120_000, true);
 
     let injectionDone = false;
+    let terminal: string | null = null;
     injection.then(() => { injectionDone = true; });
-    while (!injectionDone && Date.now() - faultAt < 120_000) {
+    const convergenceDeadline = faultAt + 30_000;
+    while (!injectionDone && Date.now() < convergenceDeadline) {
       report.neighbourProbeAttempts++;
-      const result = await p.exec(neighbour, ["sh", "-c", "cat /root/.h3-neighbour"]).catch(() => null);
+      const [result, victimState] = await Promise.all([
+        p.exec(neighbour, ["sh", "-c", "cat /root/.h3-neighbour"]).catch(() => null),
+        p.state(victim).catch(() => null),
+      ]);
       if (!result || result.code !== 0 || result.stdout.trim() !== "h3-neighbour") report.neighbourProbeFailures++;
+      if (!terminal && victimState && ["failed-start", "failed"].includes(victimState)) {
+        terminal = victimState;
+        report.victimConvergenceSec = Math.round((Date.now() - faultAt) / 100) / 10;
+      }
       await sleep(250);
     }
     const injected = await injection;
@@ -276,12 +285,14 @@ rm -f "$obs"
     report.oomKillDelta = report.oomKillAfter - report.oomKillBefore;
     report.notes.push(`injector exit=${injected.code} trigger_rc=${evidence.TRIGGER_RC ?? "unknown"} unit_active=${evidence.UNIT_ACTIVE ?? "unknown"}`);
 
-    const terminal = await waitFor(30_000, async () => {
-      const state = await p.state(victim);
-      return ["failed-start", "failed"].includes(state) ? state : null;
-    });
+    if (!terminal && Date.now() < convergenceDeadline) {
+      terminal = await waitFor(convergenceDeadline - Date.now(), async () => {
+        const state = await p.state(victim);
+        return ["failed-start", "failed"].includes(state) ? state : null;
+      });
+      if (terminal) report.victimConvergenceSec = Math.round((Date.now() - faultAt) / 100) / 10;
+    }
     report.victimTerminalState = terminal;
-    if (terminal) report.victimConvergenceSec = Math.round((Date.now() - faultAt) / 100) / 10;
 
     const finalNeighbour = await p.exec(neighbour, ["sh", "-c", "cat /root/.h3-neighbour"]).catch(() => null);
     report.neighbourMarkerHeld = report.neighbourProbeAttempts > 0 && report.neighbourProbeFailures === 0 &&

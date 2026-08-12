@@ -1,5 +1,11 @@
 # PlatinumBench — capacity, resilience & competitive proof
 
+**BENCH_VERSION: 20** — makes the H3 victim-convergence clock honest: victim
+state and neighbour health are sampled concurrently from fault initiation under
+one fixed 30-second deadline, rather than beginning the terminal-state wait only
+after the allocator/observer command returns. The preliminary second-host run's
+55.1-second value was observer delay, not admissible RTO evidence.
+
 **BENCH_VERSION: 19** — adds the deterministic H3 VM-cgroup OOM containment
 guard. The old stress verifier could finish without causing an OOM. This
 agent1-only case places a victim and continuously probed neighbour on one
