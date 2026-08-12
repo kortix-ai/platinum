@@ -453,3 +453,15 @@ stable failed-to-success row, automatic attempt-1 recovery in 48.473–60.733s, 
 HMACs, semantic payload fidelity, and zero webhook/delivery/guest leak. Coverage is
 41/54 (76%), with zero missing and 13 partial flows. HTTPS has a documented residual DNS
 validation-to-connect race until a custom hostname-SNI-capable pinned connector exists.
+**Live rate-limit finding (BENCH_VERSION 29, 2026-08-12):** three identical
+public-edge sweeps used two disposable non-admin orgs and a 500-request concurrent
+login-tier burst per run. Spawn admission emitted structured 429s (29/29/29 per
+run), created zero sandbox rows, and per-org mutation admission emitted 30/14/30
+structured 429s while a quiet org still reached its route-level 404. Every one of
+120 health probes per run set remained HTTP 200 and teardown left zero keys, audit
+rows, orgs, or guests. Pre-auth itself emitted zero 429s across 1,500 requests even
+though its would-block counter rose 91/109/93; the downstream auth semaphore shed
+100/84/73 requests as truthful Retry-After 503s. The current lane therefore degrades
+gracefully and keeps liveness, but H6/D8 remains partial: ingress pre-auth is log-only,
+so expensive auth work is reached before overload refusal. Active enforcement needs a
+separate champion/challenger cycle and repeat-five no-regression proof.

@@ -1,5 +1,13 @@
 # PlatinumBench — capacity, resilience & competitive proof
 
+**BENCH_VERSION: 29** — adds a bounded live H6/D8 rate-limit sweep. Two
+disposable non-admin org buckets independently hammer sandbox spawn and a
+generic mutation route; the guard requires structured HTTP 429 with
+`Retry-After`, no unexpected status, per-org isolation, and 40/40 public health
+samples during every storm. A final unauthenticated flood distinguishes active
+pre-auth refusal from log-only would-block telemetry and fails closed on the
+latter. No real sandbox is created by the malformed/unknown-route workload.
+
 **BENCH_VERSION: 28** — adds the live webhook delivery/retry guard. Five
 identical public-edge runs must emit one real `sandbox.created` event to a
 public HTTPS receiver, persist the deliberate first HTTP 503, and recover by

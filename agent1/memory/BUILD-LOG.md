@@ -1234,6 +1234,40 @@ The local pre-commit hook reported that `gitleaks` is not installed, so secret s
 depends on the still-running CI gate. No main/staging/prod branch, host, API, environment,
 secret, or deployment was touched.
 
+### 2026-08-12 22:18 · Hardened H6/D8 live rate-limit coverage and found log-only pre-auth
+what: added BENCH_VERSION 29 `rateLimits`, a bounded agent1-only public-edge sweep.
+It mints two disposable non-admin org keys without putting bearer values in command
+arguments, hammers malformed spawn and an unknown mutation route, concurrently probes
+public health, proves quiet-org independence, and asserts zero sandbox/fixture leakage.
+A single multiplexed Bun client sends 500 concurrent unauthenticated login-tier requests
+so TLS process startup cannot smear the burst below the limiter knee; the guard compares
+the pre-auth Prometheus counter before/after and distinguishes active 429 enforcement,
+log-only would-blocks, downstream graceful 503 shedding, and transport failures.
+why: rate-limit correctness was one of 13 partial catalog flows and had only unit tests.
+It directly protects graceful refusal, CP liveness, and tenant isolation under runaway
+client load. H3 was deliberately not retried because it is the documented known-hard
+parked case after three rejected challengers across cycles 20-22.
+outcome: retained the guard and a reproducible open finding. Three identical final runs
+each passed 8 assertions and failed only active pre-auth refusal, with no verdict flake.
+Spawn produced 29 structured 429s per run and zero sandboxes. Org mutation produced
+30/14/30 structured 429s; a separate org remained unthrottled. All 360 concurrent health
+samples were HTTP 200. Across 1,500 pre-auth requests, the lane produced zero 429s while
+the would-block counter rose 91/109/93; 100/84/73 requests were gracefully shed later as
+Retry-After 503 by the auth semaphore. Every run removed all verifier keys, audit rows,
+orgs, and guests. This proves the current lane is live and degrades gracefully, but its
+pre-auth gate is observability-only and H6/D8 remains partial. No environment change was
+made; `PT_PREAUTH_MODE=enforce` is the next measured challenger, not a claimed fix.
+evidence: exact command `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun
+agent1/run-verify.ts --lane agent1 --suite rateLimits --repeat 3`; report
+`reports/agent1/verify/2026-08-12T20-17-37-009Z-rateLimits.json`. Preliminary retained
+reports `20-10-51-654Z`, `20-13-24-278Z`, and `20-15-01-053Z` document verifier cleanup,
+load-shape, and evidence-classification corrections. Independent exact command
+`PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun agent1/bench/run.ts --lane
+agent1 --layer liveness` passed create→exec→delete. Public `/health` was ok; both agent1
+hosts were ready/proxy-reachable with fresh heartbeats and zero CPU/RAM/disk allocation;
+database audit was `0|0|0` for verifier keys/audits/orgs. No dev/staging/prod branch,
+host, API, environment, secret, or deployment was touched.
+
 ### 2026-08-12 21:58 · Repaired and locked public HTTPS webhook retry repeat-five
 what: added BENCH_VERSION 28 `webhookRetry`, a lane-aware live guard for the catalog's
 sole remaining missing flow. It exposes a bounded local receiver through a disposable

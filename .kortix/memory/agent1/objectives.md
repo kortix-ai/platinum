@@ -131,6 +131,17 @@ for `main`:
    1.512–1.560s, placement-agent RTO 19.856–21.091s across both hosts, and CH-death
    convergence 4.439–8.109s, with no leak. Report:
    `reports/agent1/verify/2026-08-12T12-33-57-273Z-stability.json`.
+   Rate-limit sweep 🔨: BENCH_VERSION 29 is reproducibly red 3/3 on one exact
+   invariant, not flaky. Spawn and org-mutation buckets emitted structured 429s,
+   isolated the quiet org, created zero sandboxes, preserved 120/120 health
+   probes, and removed every fixture. Pre-auth remained `log`: across 1,500
+   concurrent login-tier requests it emitted zero 429s despite 293 would-block
+   counter increments; 257 reached the downstream auth semaphore and were
+   gracefully shed as 503. Report:
+   `reports/agent1/verify/2026-08-12T20-17-37-009Z-rateLimits.json`.
+   Highest-priority fix candidate: champion/challenger `PT_PREAUTH_MODE=enforce`
+   on agent1, then require repeat-five with no health, host, or supported-flow
+   regression before keeping it.
 2. **Port hardcoded scripts to lane parameters.** `infra/fault-inject.sh`,
    `infra/evidence.sh` and others pin prod host ids/aliases (`pt-h1`,
    `host_01KRH0M…`); the runner skips them as `needs-lane-param`. Ported =
@@ -163,6 +174,9 @@ for `main`:
     Every cycle that adds a probe moves a flow up; every limits
     run that finds a new failure mode adds a flow. Method: `agent1/METHOD.md`
     (autoresearch loop — one change, fixed measure, keep or revert).
+   H6/D8 rate limits now have a live BENCH_VERSION 29 sweep, but remain partial
+   because pre-auth is observability-only on the deployed lane. Spawn/org-mut
+   containment holds; active ingress refusal is the exact open invariant.
 10. **Codify Caddy/DNS.** Prod Caddyfile is hand-maintained and drifts; the
     lane's Caddyfile + DNS records live in-repo from day one — make that the
     template for every lane.

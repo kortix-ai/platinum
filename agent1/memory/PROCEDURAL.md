@@ -360,3 +360,12 @@ bun agent1/run-verify.ts --lane agent1 --suite cloneSnapshot --repeat 5     # A5
   valid certificate/SNI, while all DNS answers are rejected if any is internal, DNS is
   rechecked per attempt, and redirects stay disabled. Full HTTPS DNS TOCTOU closure needs
   a custom connector that dials a vetted IP while preserving hostname SNI.
+- `rateLimits` must use disposable non-admin org/API-key fixtures because the admin token
+  bypasses both spawn and org-mutation buckets. Hammer spawn with an invalid body so
+  admission runs but no guest can be created; assert zero sandbox rows anyway. A curl
+  process fan-out can smear the pre-auth burst below the token-bucket knee due to TLS
+  setup, so use one multiplexed Bun client for that tier. Read the matching Prometheus
+  counter before/after: zero 429 plus a positive counter delta means `log`, not `off`.
+  Downstream auth-semaphore 503 with integer `Retry-After` is graceful shedding but does
+  not satisfy active pre-auth refusal. Delete verifier audit rows before deleting their
+  orgs or the audit foreign key makes cleanup fail.

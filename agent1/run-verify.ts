@@ -65,6 +65,7 @@ const SUITES: Record<string, Script[]> = {
   lifecycleResize: [{ path: "verify/lifecycle-resize-e2e.sh", destructive: true, timeoutMin: 20 }],
   cloneSnapshot: [{ path: "verify/clone-snapshot-e2e.sh", destructive: true, timeoutMin: 20 }],
   webhookRetry: [{ path: "verify/webhook-retry-e2e.sh", destructive: true, timeoutMin: 10 }],
+  rateLimits: [{ path: "verify/rate-limit-e2e.sh", destructive: true, timeoutMin: 10 }],
 };
 
 // ── Args ─────────────────────────────────────────────────────────────────────

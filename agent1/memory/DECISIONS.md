@@ -234,3 +234,11 @@ it. Amend status in place when a decision changes; keep the trail.
   certificate-verified delivery, while the residual validation-to-connect DNS race stays
   explicit until a custom pinned connector can preserve hostname SNI. BENCH_VERSION 28
   held 5/5 after exact-SHA Agent-1 workflow `31633212571`. ✅
+- **2026-08-12 · Do not count downstream 503 shedding as pre-auth rate-limit
+  enforcement** — H6/D8 requires the earliest configured ingress tier to emit
+  structured 429 plus `Retry-After`; a later auth semaphore can preserve health but
+  still admits expensive auth work. BENCH_VERSION 29 therefore scores spawn, org-mut,
+  quiet-org isolation, public health, and teardown independently, and remains red when
+  the pre-auth would-block counter rises without a 429. The current `log` champion is
+  documented; an `enforce` configuration is a future measured challenger, not an
+  unverified cycle-end flip. 🔨
