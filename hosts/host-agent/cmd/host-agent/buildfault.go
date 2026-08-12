@@ -25,6 +25,24 @@ var tenantInputUnusable = regexp.MustCompile(
 		`not found: manifest unknown|could not read username|invalid username or password|` +
 		`permission denied \(publickey\)`)
 
+// isDeferredNotFailed reports whether a "failure" is really a guard doing its
+// job and asking to be retried.
+//
+// sandbox.delete refuses while another command is executing on that sandbox
+// (#604) — the fix that stopped a delete from removing vms/<id> underneath a
+// live restore_clone and producing
+// "open .../snap/config.json: no such file or directory". Measured over 12h on
+// prod 2026-08-12: 3 deferrals, 1 completed on the CP's retry, 1 exhausted its
+// attempts and the disk reaper collected the jaildir once deleted_at passed 30
+// minutes. Zero disk leaked, zero customer impact — and 3 pages.
+//
+// A guard that works is not an incident. It is still returned to the CP as a
+// failed command (the retry and the reaper both depend on that), and it is still
+// logged locally; it just stops waking someone.
+func isDeferredNotFailed(op, errMsg string) bool {
+	return op == "sandbox.delete" && strings.Contains(errMsg, "deferred: another command is still executing")
+}
+
 func isTenantBuildInputFault(op, errMsg string, result any) bool {
 	if !strings.HasPrefix(op, "template.build") {
 		return false
