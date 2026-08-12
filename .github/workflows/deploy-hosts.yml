@@ -53,7 +53,7 @@ on:
       environment:
         description: 'Fleet environment'
         type: choice
-        options: [Development, Staging, Production]
+        options: [Development, Staging, Production, Agent-1]
         default: Development
         required: true
       hosts:
@@ -187,7 +187,7 @@ jobs:
         if: ${{ github.event.inputs.edge_only != 'true' }}
         env:
           HOSTS_INPUT: ${{ steps.target.outputs.hosts }}
-          PT_EXPECT_CONTROL_PLANE_URL: ${{ (github.event_name == 'push' || inputs.environment == 'Development') && 'https://api-dev.platinum.dev' || (inputs.environment == 'Staging' && 'https://api-staging.platinum.dev' || 'https://api.platinum.dev') }}
+          PT_EXPECT_CONTROL_PLANE_URL: ${{ (github.event_name == 'push' || inputs.environment == 'Development') && 'https://api-dev.platinum.dev' || (inputs.environment == 'Staging' && 'https://api-staging.platinum.dev' || (inputs.environment == 'Agent-1' && 'https://agent1-api.platinum.dev' || 'https://api.platinum.dev')) }}
           # Development enables the protected datapath automatically. Staging
           # and Production require an explicit watched dispatch.
           PT_PROMOTE_SECRET_CARRIER: ${{ (github.event_name == 'push' || inputs.promote_secret_carrier) && '1' || '0' }}
