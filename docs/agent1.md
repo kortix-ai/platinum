@@ -178,8 +178,32 @@ bun agent1/run-verify.ts --lane agent1 --suite stress
 bun agent1/run-verify.ts --lane agent1 --suite scale
 bun agent1/run-verify.ts --lane agent1 --suite compat       # real e2b/Daytona SDKs
 bun agent1/run-verify.ts --lane agent1 --suite smoke --repeat 5   # flake hunt
+PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer postgres-pitr # E3 WAL/PITR drill
 ```
 
 Results are JSON under `reports/agent1/verify/`; scripts the runner marks
 `needs-lane-param` still hardcode prod hosts — porting them is objective #2
 in the backlog.
+
+## 7. PostgreSQL WAL archive and PITR
+
+The agent1 control plane keeps continuous PostgreSQL WAL plus daily physical
+base backups under the lane's existing Scaleway S3 namespace. Install or repair
+the policy only on `agent1-cp`:
+
+```sh
+scp infra/postgres-pitr.sh agent1-cp:/opt/platinum/infra/postgres-pitr.sh
+ssh agent1-cp 'bash /opt/platinum/infra/postgres-pitr.sh install'
+```
+
+The install performs the one PostgreSQL restart required by `archive_mode=on`,
+forces and confirms an archived WAL segment, takes an initial base backup, and
+enables `platinum-postgres-basebackup.timer`. Credentials are derived on-box
+from root-only `/etc/platinum.env` into a root-owned, `postgres`-readable file;
+they are never command arguments or benchmark output.
+
+The benchmark restore is non-destructive: it fetches the latest base backup
+into a temporary data directory, replays WAL to a named restore point through a
+private Unix socket, verifies the before/after markers, then removes the entire
+recovery cluster. A failure must leave the live cluster untouched and the trap
+stops/removes the temporary cluster.

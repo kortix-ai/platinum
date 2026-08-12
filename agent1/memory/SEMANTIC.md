@@ -266,6 +266,17 @@ two placement-host restart RTO 19.856–21.091s, and CH-death convergence 4.439�
 Zero verifier guests leaked, both hosts ended ready/proxy-reachable at zero allocation,
 and independent public create→exec→delete passed. D3/B4 stability is locked at this load;
 the separate workstation DNS failures remain transport evidence, not silently retried.
+**PostgreSQL PITR baseline (BENCH_VERSION 15, 2026-08-12):** agent1's on-box PostgreSQL
+16 now continuously archives WAL to the lane-isolated Scaleway S3 namespace and takes a
+daily physical base backup retained for seven full backups. Three consecutive named-target
+restore drills fetched into disposable second clusters and held the E3 invariant: the
+committed pre-target transaction existed and the later corruption surrogate did not.
+Base backups took 3.276–8.523s, forced-WAL archive lag was 1.108–1.121s, restore RTO was
+3.558–3.824s, and benchmark-stream RPO was zero. The primary remained live, archiver
+failure count stayed zero, temporary clusters/markers were removed, and public
+create→exec→delete passed. This proves recoverability from retained base+WAL on S3; it
+does not provide automatic DB failover or protect against loss of the lane's single S3
+region/account, which remain E2/F7 gaps.
 
 ## 7. Credibility — the proof (or it's benchmarketing)
 

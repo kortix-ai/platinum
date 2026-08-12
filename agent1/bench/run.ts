@@ -8,6 +8,7 @@
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer durability
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer physical-host-loss
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer watchdog
+//   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer postgres-pitr
 //
 // PT_TOKEN is a lane API token (admin token works). PT_API_URL overrides the lane URL.
 
@@ -81,6 +82,12 @@ if (layer === "liveness") {
   write("watchdog", rep);
   console.log(`\nL3 chaos — ${rep.case}: configured=${rep.watchdogConfiguredSec}s self-healed=${rep.selfHealed ? "YES" : "NO"} RTO=${rep.rtoSec ?? "unbounded"}s liveness=${rep.livenessHeld ? "HELD" : "FAILED"} invariant=${rep.invariantHeld ? "HELD" : "VIOLATED"}`);
   process.exit(rep.invariantHeld ? 0 : 1);
+} else if (layer === "postgres-pitr") {
+  const { runPostgresPitr } = await import("./postgresPitr.ts");
+  const rep = await runPostgresPitr(lane);
+  write("postgres-pitr", rep);
+  console.log(`\nL3 durability — ${rep.case}: base-backup=${rep.baseBackupSec}s archive-lag=${rep.archiveLagSec}s RTO=${rep.rtoSec}s RPO=${rep.rpoSec}s pre-target=${rep.preTargetMarkerVerified ? "VERIFIED" : "FAILED"} post-target=${rep.postTargetMarkerExcluded ? "EXCLUDED" : "PRESENT"} invariant=${rep.invariantHeld ? "HELD" : "VIOLATED"}`);
+  process.exit(rep.invariantHeld ? 0 : 1);
 } else {
-  console.error(`unknown layer ${layer} (liveness|l1|chaos|durability|physical-host-loss|watchdog)`); process.exit(2);
+  console.error(`unknown layer ${layer} (liveness|l1|chaos|durability|physical-host-loss|watchdog|postgres-pitr)`); process.exit(2);
 }

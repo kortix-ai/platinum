@@ -12,6 +12,7 @@ bun agent1/bench/run.ts --lane agent1 --layer l1 --recovery-timeout 120 # includ
 bun agent1/bench/run.ts --lane agent1 --layer durability                # C1/F2 S3 backup → VM loss → signed restore
 bun agent1/bench/run.ts --lane agent1 --layer physical-host-loss        # C1 real metal power-off → survivor restore
 bun agent1/bench/run.ts --lane agent1 --layer watchdog                  # D2 SIGSTOP → CP self-replacement + liveness RTO
+bun agent1/bench/run.ts --lane agent1 --layer postgres-pitr             # E3 named-target WAL restore in disposable cluster
 bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rate 2 --duration 120
 bun agent1/run-verify.ts --lane agent1 --suite smoke --repeat 5             # requires PT_TOKEN
 bun agent1/run-verify.ts --lane agent1 --suite stressIsolation --repeat 5   # bounded H4/G8 + auth corpus
@@ -51,6 +52,14 @@ bun agent1/run-verify.ts --lane agent1 --suite stability --repeat 5         # D3
   verifies signed bytes on the survivor, then powers the source back on. The
   current measured policy RTO is about 620s; do not shorten safety grace periods
   inside a benchmark run.
+- `postgres-pitr` is agent1-only and non-destructive to the live primary: the remote
+  guard takes a physical base backup, creates pre/post transactions around a named
+  restore point, forces WAL archival, then restores into a temporary data directory on
+  port 55432 over a private Unix socket. A green run requires the pre-target row and
+  excludes the post-target row. The EXIT trap must use script-global cleanup paths;
+  Bash function-local variables are unset before an EXIT trap runs under `set -u`.
+  `pg_ctl -w` can return at recovery consistency before a `hot_standby=off` cluster
+  accepts clients, so separately wait on `pg_isready` through target promotion.
 - Rigor is enforced in code: driver is open-loop + coordinated-omission corrected; hdr
   reports tails. Never add a mean-based metric.
 - `verify/e2e-30.sh` must discover a ready lane template and honor its minimum
@@ -242,3 +251,8 @@ bun agent1/run-verify.ts --lane agent1 --suite stability --repeat 5         # D3
 - Provider host-bootstrap secrets must travel on stdin into a mode-0600 `/run` env
   file, never as `ssh host "KEY=value ..."`; command arguments are visible to process
   inspection and shell telemetry. Base64 is framing, not secrecy.
+- WAL-G reads S3 credentials from root-owned `/etc/platinum/wal-g.env` through the
+  fixed wrapper; never place them in `archive_command`, systemd arguments, benchmark
+  output, or retained logs. `archive_mode=on` needs one PostgreSQL restart; afterward
+  verify public create→exec→delete, `pg_stat_archiver.failed_count=0`, the daily timer,
+  and the absence of temporary PITR clusters/marker rows.

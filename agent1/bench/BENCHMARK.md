@@ -1,5 +1,12 @@
 # PlatinumBench — capacity, resilience & competitive proof
 
+**BENCH_VERSION: 15** — adds the E3 PostgreSQL durability guard. The agent1
+control plane continuously archives WAL to its lane-isolated S3 namespace and
+takes daily physical base backups. The live drill creates a named restore point,
+restores into a disposable second cluster, and requires the committed pre-target
+marker to survive while a later corruption surrogate is absent. It publishes
+base-backup time, archive lag, restore RTO, and benchmark-stream RPO.
+
 **BENCH_VERSION: 14** — makes the stability RTO oracle wall-clock honest. Guest
 exec probes fan out concurrently, each request is bounded by the remaining
 deadline, and CP/host recovery is timed from fault initiation rather than after
@@ -201,7 +208,7 @@ the master list — "all the flows across that we could potentially encounter."
 ### E. Database
 - E1 **DB unreachable** (network / down). *Invariant:* honest alerts (db_unreachable), no phantom scheduling, bounded recovery.
 - E2 **DB failover** (primary → standby). *Measure:* RTO, requests-lost, connection-pool behaviour.
-- E3 **DB point-in-time restore** from WAL after data loss/corruption. *Measure:* RPO/RTO. *(gap — no WAL archive yet.)*
+- E3 **DB point-in-time restore** from WAL after data loss/corruption. *Invariant:* a named restore point retains the last committed good transaction and excludes later corruption; validation restores into an isolated second cluster, never over live state. *Measure:* base-backup time, archive lag, RPO/RTO. `postgres-pitr` is the agent1-only live guard.
 - E4 **Pooler quirks** (transaction pooler: no prepared stmts / LISTEN across checkouts).
 - E5 **DB slow / lock contention / connection exhaustion** under load. *Invariant:* graceful, no cascade.
 - E6 **Migration failure / half-applied** mid-deploy. *Invariant:* aborts before swap, batch rolled back.

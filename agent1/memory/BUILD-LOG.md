@@ -662,3 +662,34 @@ closeout: pushed only `agent1` through memory commit `e1fa6e54`; local HEAD and
 `31597279669`, DB Migrations `31597279687`, Tests `31597279677`, and Secret Scan
 `31597279713`; their eventual result is not claimed by this cycle. Public agent1 health
 remained green after the push. No main/staging/prod branch or environment was touched.
+
+### 2026-08-12 14:49 · Locked PostgreSQL WAL/PITR durability on agent1
+what: baseline live PostgreSQL 16 at `agent1-cp` as `archive_mode=off`, then added a
+fail-closed agent1-only WAL-G installer and BENCH_VERSION 15 E3 guard. The kept policy
+derives lane S3 values on-box into root-owned configuration, continuously archives WAL,
+takes daily physical base backups retained seven-deep, and is wired into one-shot cell
+provisioning. The live benchmark takes a fresh base, commits a pre-target marker, creates
+a named restore point, commits a post-target corruption surrogate, then restores into a
+temporary second cluster/socket and requires pre present/post absent. No live row or data
+directory is replaced. The first restore reached the correct target but the verifier
+connected before a `hot_standby=off` recovery promoted and its EXIT trap lost function-
+local cleanup paths; recovered the temporary cluster, fixed both benchmark races, and
+retained that negative result as implementation evidence.
+why: VM S3 backups cannot make the service reliable if the sole control-plane database
+has no remote WAL or proven restore. Backup existence alone is not recovery evidence;
+transaction-exact point-in-time restoration with bounded RTO/RPO is the frontier.
+outcome: kept. Three consecutive final drills held the invariant. Base backups were
+7.081s/8.523s/3.276s, forced-WAL archive lag 1.121s/1.112s/1.108s, restore RTO
+3.824s/3.791s/3.558s, and benchmark-stream RPO 0 in every run. The primary remained
+active and out of recovery; `pg_stat_archiver` ended at 19 archived segments / 0 failures;
+the timer was active/enabled; zero temporary recovery directory or benchmark marker
+remained. Public health/auth-gate and independent create→exec→delete passed after the
+one required PostgreSQL restart. Coverage moved from 30/52 (58%) to 31/52 (60%). E2
+automatic failover and F7 cross-region backup remain open and are not conflated with E3.
+evidence: baseline command `ssh agent1-cp 'sudo -u postgres psql -Atqc "show archive_mode"'`
+= `off`; final command `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun
+agent1/bench/run.ts --lane agent1 --layer postgres-pitr`; reports
+`reports/agent1/bench/2026-08-12T12-47-08-035Z-postgres-pitr.json`,
+`12-47-46-328Z`, `12-48-02-266Z`; `bun test` 12/12, runner compile, `bash -n`,
+`git diff --check`, public health/auth gate, archiver/timer/cleanup audits, and final
+liveness passed; implementation/evidence commit this cycle.

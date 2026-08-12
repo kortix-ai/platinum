@@ -102,5 +102,8 @@ Source of truth for everything Marko asked + build status. Update continuously.
   keys, lane deploy key and smoke token; smoke uses canonical `agent1-api`. Exact-SHA
   workflow 31570356505 passed tests, blue-green deploy, version proof, public/auth smoke;
   independent create→exec→delete liveness passed.
-- ⏳ DB PITR / WAL archive; disk-fill spawn guardrail; alert independence; codify Caddy/DNS
+- ✅ DB PITR / WAL archive: BENCH_VERSION 15 keeps continuous agent1-only S3 WAL plus
+  daily base backups and passed three named-target restores (RTO 3.558–3.824s, RPO 0
+  for the benchmark stream, pre-target retained/post-target excluded, no cleanup leak).
+- ⏳ DB automatic failover/standby; disk-fill spawn guardrail; alert independence; codify Caddy/DNS
 - ⏳ Close the platform↔public gap (the CF→origin 525 under bursty concurrency)

@@ -135,10 +135,11 @@ for `main`:
    `infra/evidence.sh` and others pin prod host ids/aliases (`pt-h1`,
    `host_01KRH0M…`); the runner skips them as `needs-lane-param`. Ported =
    runs green on agent1 with `PT_VERIFY_LANE` set.
-3. **Postgres durability on the lane.** Unreplicated PG, no WAL archive
-   (RPO hours — prod-readiness B3). Stand up WAL archiving to the lane's S3
-   namespace on agent1, prove point-in-time restore end-to-end, write the
-   runbook.
+3. **Postgres automatic failover on the lane.** E3 PITR is now locked: continuous
+   lane-isolated S3 WAL, daily retained base backups, and three disposable named-target
+   restores held at 3.558–3.824s RTO / zero benchmark-stream RPO. The remaining database
+   frontier is E2: a second failure-domain standby, fenced promotion, connection-pool
+   recovery, and an under-load failover drill without requests lost or phantom state.
 4. **72h soak with zero downtime.** `infra/zdt-probe` running continuously
    against agent1 through deploys, host drains, fault injection; any blip is
    a finding.
@@ -173,6 +174,20 @@ for `main`:
     create to fail cleanly within a bound, preserve CP connectivity, and prove recovery.
 
 ## Done
+
+- **2026-08-12 — PostgreSQL WAL archive and named-target PITR benchmark-locked.** Before,
+  live PostgreSQL 16 reported `archive_mode=off` and agent1 had no remote DB recovery
+  chain. BENCH_VERSION 15 pins WAL-G, archives continuously into the lane's existing S3
+  namespace, schedules daily physical backups retained seven-deep, and restores only into
+  a disposable second cluster. The first drill correctly reached the restore point but
+  exposed two verifier races (`pg_ctl -w` before client readiness and an EXIT trap losing
+  function-local paths); both were fixed without touching the primary. Three consecutive
+  final runs retained the pre-target transaction and excluded the post-target corruption
+  surrogate: base backup 3.276–8.523s, archive lag 1.108–1.121s, restore RTO
+  3.558–3.824s, RPO 0 for the measured stream. `pg_stat_archiver.failed_count=0`, no
+  temporary cluster/marker leaked, public liveness passed, and coverage moved 31/52 (60%).
+  Reports: `reports/agent1/bench/2026-08-12T12-47-08-035Z-postgres-pitr.json`,
+  `12-47-46-328Z`, `12-48-02-266Z`.
 
 - **2026-08-12 — Real-vendor compatibility corpus benchmark-locked.** The initial live
   verifier could not resolve its temporary Daytona install and silently skipped e2b.

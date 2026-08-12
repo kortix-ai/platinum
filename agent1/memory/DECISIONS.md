@@ -122,3 +122,10 @@ it. Amend status in place when a decision changes; keep the trail.
   **AMENDED:** host journals refuted the backup attribution; BENCH_VERSION 14 corrected the
   serial/deadline oracle and a clean five-guest repeat-five locked D3/B4 at CP RTO
   1.512–1.560s and host-agent RTO 19.856–21.091s. ✅
+- **2026-08-12 · Make E3 recovery proof non-destructive and transaction-exact** — keep
+  continuous WAL plus retained physical backups in the agent1-only S3 namespace, then
+  validate recovery in a disposable second PostgreSQL cluster at a named restore point.
+  The benchmark must retain a committed pre-target row and exclude the later corruption
+  surrogate; restoring over the live primary or treating backup upload as recovery proof
+  is forbidden. Three consecutive BENCH_VERSION 15 drills held; automatic failover and
+  cross-region/object-account durability remain explicitly separate gaps. ✅

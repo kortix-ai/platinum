@@ -343,6 +343,8 @@ Host $CP_NAME
   StrictHostKeyChecking accept-new
 EOF
   PT_AGENT1_CP_SSH="$CP_NAME" infra/deploy-bundle.sh "$CP_NAME" 2>&1 | tail -12 >&2
+  c "deploy: enable agent1 PostgreSQL WAL archive + PITR base backups"
+  $S 'bash /opt/platinum/infra/postgres-pitr.sh install' 2>&1 | tail -12 >&2
   if [ -n "$hostip" ]; then
     c "deploy: join sandbox host $hostip to the lane"
     warn "run the host-install one-liner from agent1-api.$DOMAIN once DNS + a bootstrap token exist (docs/agent1.md §host)"
