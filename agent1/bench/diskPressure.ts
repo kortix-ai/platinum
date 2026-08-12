@@ -31,6 +31,7 @@ export interface DiskPressureReport {
   refusalSec: number | null;
   refusalStatus: number | null;
   refusalCode: string | null;
+  refusalError: string | null;
   existingGuestReachable: boolean;
   hostCordoned: boolean;
   recoverySec: number | null;
@@ -51,7 +52,7 @@ export async function runDiskPressure(
     benchVersion: 16, layer: "L3-chaos", case: "c6-disk-pressure", lane,
     startedAt: new Date().toISOString(), targetHostId: null,
     targetUsedPct: TARGET_USED_PCT, observedUsedPct: null, detectionSec: null,
-    refusalSec: null, refusalStatus: null, refusalCode: null,
+    refusalSec: null, refusalStatus: null, refusalCode: null, refusalError: null,
     existingGuestReachable: false, hostCordoned: false, recoverySec: null,
     recoveryPlacedOnTarget: false, cleanupHeld: false, invariantHeld: false,
     notes: [
@@ -187,8 +188,10 @@ df --output=pcent /var/platinum/data | tail -1
       if (!current) return null;
       const pct = usedPct(current);
       if (pct !== null) report.observedUsedPct = Math.round(pct * 10) / 10;
-      if (current.metadata?.cordoned === "true") report.hostCordoned = true;
-      return pct !== null && pct > 90 ? current : null;
+      if (current.metadata?.cordoned === "true" && current.metadata?.cordonReason === "disk_pressure") {
+        report.hostCordoned = true;
+      }
+      return pct !== null && pct > 90 && report.hostCordoned ? current : null;
     });
     if (!pressure) throw new Error("control plane did not observe >90% disk use within 30s");
     report.detectionSec = Math.round((Date.now() - faultAt) / 100) / 10;
@@ -203,6 +206,7 @@ df --output=pcent /var/platinum/data | tail -1
     report.refusalStatus = refused.status;
     report.refusalCode = typeof refused.data?.code === "string" ? refused.data.code
       : typeof refused.data?.error === "string" ? refused.data.error : null;
+    report.refusalError = typeof refused.data?.error === "string" ? refused.data.error : null;
     if (refused.data?.id) owned.add(refused.data.id);
     await restorePeers();
 
@@ -224,7 +228,8 @@ df --output=pcent /var/platinum/data | tail -1
     await restorePeers();
 
     const cleanRefusal = report.refusalStatus === 503 && !refused.data?.id &&
-      ["no_capacity", "no capacity"].includes(String(report.refusalCode ?? "").toLowerCase());
+      String(report.refusalError ?? "").toLowerCase() === "no capacity" &&
+      ["unavailable", "no_capacity"].includes(String(report.refusalCode ?? "").toLowerCase());
     report.invariantHeld = cleanRefusal && report.existingGuestReachable && report.hostCordoned &&
       report.recoveryPlacedOnTarget && report.recoverySec !== null;
   } catch (error: any) {

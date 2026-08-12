@@ -1,0 +1,25 @@
+{
+  "benchVersion": 16,
+  "layer": "L3-chaos",
+  "case": "c6-disk-pressure",
+  "lane": "agent1",
+  "startedAt": "2026-08-12T13:23:36.504Z",
+  "targetHostId": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+  "targetUsedPct": 92,
+  "observedUsedPct": 92,
+  "detectionSec": 4.3,
+  "refusalSec": 0.1,
+  "refusalStatus": 503,
+  "refusalCode": "unavailable",
+  "existingGuestReachable": true,
+  "hostCordoned": false,
+  "recoverySec": 12.4,
+  "recoveryPlacedOnTarget": true,
+  "cleanupHeld": true,
+  "invariantHeld": false,
+  "notes": [
+    "one host is pressured; peers are temporarily quarantined only during target-placement assertions",
+    "success requires clean capacity refusal, uninterrupted existing-guest exec, automatic uncordon, and same-host recovery",
+    "host fill command reported 92%"
+  ]
+}
