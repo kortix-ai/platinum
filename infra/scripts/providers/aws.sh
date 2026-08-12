@@ -119,21 +119,28 @@ rsync -az --delete -e "ssh -i $PEM -o StrictHostKeyChecking=accept-new -o UserKn
   --exclude=node_modules --exclude=bun.lock --exclude=dist --exclude=.git --exclude=.claude --exclude='*.png' \
   "$SCRIPT_REPO/apps" "$SCRIPT_REPO/packages" "$SCRIPT_REPO/hosts" "$SCRIPT_REPO/infra" "$SCRIPT_REPO/scripts" \
   ubuntu@"$PUBLIC_IP":/tmp/aec-repo/ >&2
-# Base64-encode the observability values so arbitrary characters can't break out
-# of the remote command string / inject. host-install.sh decodes them.
-OBS_DSN_B64=$(printf %s "${PT_SENTRY_DSN:-}"           | base64 | tr -d '\n')
-OBS_ENV_B64=$(printf %s "${PT_SENTRY_ENV:-}"           | base64 | tr -d '\n')
-OBS_HB_B64=$(printf %s "${PT_HEARTBEAT_URL:-}"         | base64 | tr -d '\n')
-OBS_HBI_B64=$(printf %s "${PT_HEARTBEAT_INTERVAL_S:-}" | base64 | tr -d '\n')
-OBS_ONFAIL_B64=$(printf %s "${PT_ONFAILURE_URL:-}"     | base64 | tr -d '\n')
+# Credentials never belong in an SSH command line (visible in local/remote ps
+# and shell telemetry). Send a base64 envelope on stdin and materialize a
+# root-only shell file in /run; the install shell sources it before backgrounding.
+emit_install_env() {
+  while [ "$#" -gt 0 ]; do
+    printf '%s=%s\n' "$1" "$(printf %s "$2" | base64 | tr -d '\n')"
+    shift 2
+  done
+}
+emit_install_env \
+  PROVIDER aws PROVIDER_INSTANCE_ID "$INSTANCE_ID" PROVIDER_REGION "$REGION" PROVIDER_ID "${PROVIDER_ID:-}" \
+  PT_API_URL "$PT_API_URL" PT_BOOTSTRAP_TOKEN "$PT_BOOTSTRAP_TOKEN" PT_ADMIN_TOKEN "${PT_ADMIN_TOKEN:-}" \
+  PT_EDGE_HMAC_SECRET "${PT_EDGE_HMAC_SECRET:-}" PT_EDGE_HINT_SECRET "${PT_EDGE_HINT_SECRET:-}" PT_DATABASE_URL "${PT_DATABASE_URL:-}" \
+  PT_SENTRY_DSN_B64 "$(printf %s "${PT_SENTRY_DSN:-}" | base64 | tr -d '\n')" \
+  PT_SENTRY_ENV_B64 "$(printf %s "${PT_SENTRY_ENV:-}" | base64 | tr -d '\n')" \
+  PT_HEARTBEAT_URL_B64 "$(printf %s "${PT_HEARTBEAT_URL:-}" | base64 | tr -d '\n')" \
+  PT_HEARTBEAT_INTERVAL_S_B64 "$(printf %s "${PT_HEARTBEAT_INTERVAL_S:-}" | base64 | tr -d '\n')" \
+  PT_ONFAILURE_URL_B64 "$(printf %s "${PT_ONFAILURE_URL:-}" | base64 | tr -d '\n')" |
 ssh -i "$PEM" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/tmp/aec_aws_known_hosts ubuntu@"$PUBLIC_IP" \
-  "sudo rm -rf /opt/platinum && sudo mv /tmp/aec-repo /opt/platinum && \
-   sudo PROVIDER=aws PROVIDER_INSTANCE_ID=$INSTANCE_ID PROVIDER_REGION=$REGION PROVIDER_ID=${PROVIDER_ID:-} \
-        PT_API_URL=$PT_API_URL PT_BOOTSTRAP_TOKEN=$PT_BOOTSTRAP_TOKEN PT_ADMIN_TOKEN=${PT_ADMIN_TOKEN:-} \
-        PT_EDGE_HMAC_SECRET=${PT_EDGE_HMAC_SECRET:-} PT_EDGE_HINT_SECRET=${PT_EDGE_HINT_SECRET:-} PT_DATABASE_URL='${PT_DATABASE_URL:-}' \
-        PT_SENTRY_DSN_B64=$OBS_DSN_B64 PT_SENTRY_ENV_B64=$OBS_ENV_B64 PT_HEARTBEAT_URL_B64=$OBS_HB_B64 PT_HEARTBEAT_INTERVAL_S_B64=$OBS_HBI_B64 PT_ONFAILURE_URL_B64=$OBS_ONFAIL_B64 \
-        bash /opt/platinum/infra/scripts/host-install.sh > /tmp/install.log 2>&1 &
-   echo install started" >&2
+  'sudo bash -c '\''umask 077; : > /run/platinum-host-install.env; while IFS="=" read -r k v; do printf "%s=%q\n" "$k" "$(printf %s "$v" | base64 -d)" >> /run/platinum-host-install.env; done'\'''
+ssh -i "$PEM" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/tmp/aec_aws_known_hosts ubuntu@"$PUBLIC_IP" \
+  'sudo bash -c '\''rm -rf /opt/platinum && mv /tmp/aec-repo /opt/platinum; set -a; . /run/platinum-host-install.env; set +a; bash /opt/platinum/infra/scripts/host-install.sh > /tmp/install.log 2>&1 & echo install started'\''' >&2
 
 # Final JSON envelope — last line of stdout. providers.ts parses this.
 printf '{"instance_id":"%s","public_ip":"%s","region":"%s","provider":"aws","ami":"%s","sku":"%s"}\n' \
