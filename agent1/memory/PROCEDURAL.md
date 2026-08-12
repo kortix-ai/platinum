@@ -92,6 +92,11 @@ bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rat
   `infra/03-network.sh` and enable `platinum-network` before advertising it;
   otherwise the post-reboot host can heartbeat ready while creates fail with
   `setupTAP ... Device does not exist`.
+- `03-network.sh` itself used to assume `inet platinum_filter forward` existed.
+  On hosts with only the newer `pt_xtenant` + `guard` base chains, it created
+  the bridge/NAT then aborted before writing `platinum-network`. It now creates
+  the missing priority-0 forward chain before populating it; after any physical
+  reboot prove both bridge presence and unit enabled/active, not heartbeat alone.
 - Provision hosts in **secure mode** (no `PT_ADMIN_TOKEN`) — shared admin token is refused for host auth.
 - Caddy origin must use a **Cloudflare Origin Certificate**, not `tls internal` (525 under load).
 - `/var/platinum/data` on ext4 = reflink-refused full-copy on every clone and failed H1

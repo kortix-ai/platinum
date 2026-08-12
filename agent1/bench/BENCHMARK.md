@@ -1,6 +1,7 @@
 # PlatinumBench — capacity, resilience & competitive proof
 
-**BENCH_VERSION: 4** — adds an agent1-only C1 physical-host-loss guard:
+**BENCH_VERSION: 5** — locks provider-fenced fast failover plus recovered-source
+network readiness. Version 4 added the agent1-only C1 physical-host-loss guard:
 running guest → S3 backup → real Scaleway Elastic Metal power-off → automatic
 placement and signed restore on a second host, with detection time, RTO, RPO,
 and source-host power-on cleanup. Version 3 added VM-process-loss durability;
@@ -128,7 +129,7 @@ the master list — "all the flows across that we could potentially encounter."
 - B7 **Planned datacenter/rack maintenance** (drain a whole rack/AZ ahead of a maintenance window).
 
 ### C. Host / node — failures (unplanned)
-- C1 **Node death — hard** (power pulled / kernel panic / "machine catches fire"). Reconciler detects host-loss → auto-failover from S3 continuous backup. *Invariant:* running sandboxes restored or cleanly marked lost — never phantom-running. *Measure:* **detection time, restore time, RPO (data lost), RTO (time to serve).** `physical-host-loss` automates the real Elastic Metal power-off and survivor restore on agent1.
+- C1 **Node death — hard** (power pulled / kernel panic / "machine catches fire"). Reconciler detects host-loss → auto-failover from S3 continuous backup. *Invariant:* running sandboxes restored or cleanly marked lost — never phantom-running. *Measure:* **detection time, restore time, RPO (data lost), RTO (time to serve).** `physical-host-loss` automates the real Elastic Metal power-off and survivor restore on agent1, then requires the returned source's persistent `pt-br0` network unit before declaring recovery.
 - C2 **Node flaky / grey failure** — intermittent: high latency, packet loss, disk slow, heartbeat jitter. *Invariant:* CP detects degradation and stops scheduling to it before it fully dies. *Measure:* time-to-quarantine.
 - C3 **Node partial** — one subsystem dies: KVM/CH crash, virtiofsd crash, TAP/bridge down, nft flush. *Invariant:* affected sandboxes recover or fail cleanly; host self-heals or de-registers.
 - C4 **Node reboot** (unplanned, then comes back). *Invariant:* re-registers under same host-id; recovers/rehydrates live VMs; no double-scheduling.

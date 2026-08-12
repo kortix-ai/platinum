@@ -131,6 +131,17 @@ guest on the survivor automatically: backup 5.4s, host-loss detection 318s,
 restore-to-exec RTO 620.1s, RPO 5.5s, signed marker verified. C1/F2 now holds on
 this two-host cell; the ~10-minute RTO is dominated by the intentional five-minute
 loss detector plus host-loss grace policy and is the next frontier to tighten safely.
+**Provider-fenced C1 champion (BENCH_VERSION 5, 2026-08-12):** the control plane
+now asks Scaleway only after 20s heartbeat silence and takes the fast path only
+when the provider reports terminal `stopped`; `ready`, `stopping`, malformed
+identity, provider errors, and unconfirmed fleet-wide blindness all retain the
+conservative path. Three initial real-metal runs reduced detection from 318s to
+27.9–35.7s and RTO from 620.1s to 38.3–40.9s, with RPO 3.4–5.5s and signed-byte
+fidelity held. The final recovery audit then exposed that host-1 returned
+heartbeat-ready without `pt-br0`; `03-network.sh` was repaired to create a
+missing forward chain and install the persistent unit, and BENCH_VERSION 5 now
+requires the recovered source bridge/unit. The post-fix real-metal guard held at
+35.6s detection / 40.8s RTO / 3.4s RPO with source readiness verified.
 
 ## 7. Credibility — the proof (or it's benchmarketing)
 

@@ -10,7 +10,7 @@ Source of truth for everything Marko asked + build status. Update continuously.
 - ✅ e2e verified: real microVM spawn + exec via public SDK; admin login (marko@kortix.ai)
 - ✅ FE at agent1.platinum.dev (Vercel), API at agent1-api.platinum.dev (CF Origin cert)
 - ✅ Secrets keyring enabled; signup opened for the team domain
-- 🔨 Fold bring-up fixes back into the provisioner (DNS host, secure-mode auth, split-box) for true one-shot replication
+- 🔨 Fold bring-up fixes back into the provisioner (DNS host, secure-mode auth, split-box) for true one-shot replication; network persistence path fixed, full one-shot replay remains
 - ⏳ agent2..N cell replication (per-cell cost + org key)
 
 ## The loop (colony + goal agent)
@@ -39,7 +39,7 @@ Source of truth for everything Marko asked + build status. Update continuously.
 - ✅ stop_start "bug" was a benchmark measurement error (REST wants query params) — fixed + guarded (cycle 1)
 - ✅ Post-saturation recovery failure → root-caused to ext4 full-copy → fixed with XFS reflink; knee 12→24/s (cycles 2–5)
 - ✅ C1/F2 physical-host loss: second protected host + CAS-portable template; real metal power-off restored signed bytes on survivor (RTO 620.1s / RPO 5.5s)
-- ⏳ Tighten C1 RTO safely: current ~620s is dominated by the 5m lost detector + host-loss grace; preserve false-kill protection
+- ✅ Tighten C1 RTO safely: provider-terminal `stopped` fast path reduced real-metal RTO 620.1s → 38.3–40.9s while ambiguous silence remains conservative; source bridge readiness guarded
 - ⏳ CP watchdog (WatchdogSec/sd_notify) — 2026-08-08 SEV-1 class
 - ⏳ DB PITR / WAL archive; disk-fill spawn guardrail; alert independence; codify Caddy/DNS
 - ⏳ Close the platform↔public gap (the CF→origin 525 under bursty concurrency)

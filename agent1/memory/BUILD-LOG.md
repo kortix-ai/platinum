@@ -272,3 +272,31 @@ agent1/bench/run.ts --lane agent1 --layer physical-host-loss`; held report
 `reports/agent1/bench/2026-08-12T01-33-25-904Z-physical-host-loss.json`; failed
 injection-transport guard `2026-08-12T01-32-56-897Z-physical-host-loss.json` (no fault
 issued); `bun test agent1/bench` = 10 pass / 0 fail; final liveness PASS; commit this cycle.
+
+### 2026-08-12 05:16 · Cut real-metal C1 RTO to ~40s and made source network recovery honest
+what: added a fail-closed provider-fencing fast path: after 20s heartbeat silence the CP
+asks Scaleway, but demotes/fails over early only on terminal `stopped`. Provider `ready`,
+`stopping`, malformed/missing identity, API failures, and unconfirmed fleet-wide blindness
+retain the conservative path. Backfilled the two agent1 hosts' provider identities, deployed
+CP commit `dc23fca1`, and ran three identical real-metal power-off experiments. The final
+usability gate then found host-1 heartbeat-ready without `pt-br0`; fixed `03-network.sh` to
+create a missing forward chain before installing the persistent unit, repaired host-1, and
+hardened BENCH_VERSION 5 to reject source recovery unless `pt-br0` and `platinum-network`
+are present/enabled/active. A post-fix fourth real-metal run held.
+why: the 620.1s baseline was policy-dominated, but simply shortening heartbeat timers would
+risk split-brain during network/DB blindness. Provider terminal state is independent fencing.
+Also, heartbeat/proxy readiness is not enough when a host cannot start VMs after reboot.
+outcome: kept. The three initial held runs measured detection 35.6/35.7/27.9s, RTO
+40.8/40.9/38.3s, RPO 4.4/5.5/3.4s, and verified signed guest bytes. One intentionally
+retained BENCH_VERSION 5 negative report caught a benchmark scoping bug (`beforeHosts is
+not defined`), not a platform failure; fixed immediately. The post-fix run measured 35.6s
+detection, 40.8s RTO, 3.4s RPO, signed bytes, survivor placement, and persistent source
+network readiness. Two final create→exec liveness probes passed after a forced network-unit
+restart; both hosts are ready/proxy-reachable with zero sandboxes; public health is 200.
+Focused provider/reconciler + bench tests passed 27/27; TypeScript compiled. The broad local
+API suite was not green (2131 pass / 411 fail / 57 errors) due an unmigrated ambient DB and
+unrelated stale mocks/exports, so no broad-suite claim is made and corpus drift is ranked next.
+evidence: before `reports/agent1/bench/2026-08-12T01-33-25-904Z-physical-host-loss.json`;
+after `2026-08-12T02-36-04-511Z`, `02-41-13-384Z`, `02-46-32-674Z`, and post-fix
+`03-07-33-174Z-physical-host-loss.json`; negative guard `02-58-10-841Z`; commits
+`dc23fca1`, `3db3b62f`, `32b917d4`; deployed exact CP SHA `git:dc23fca1bdc8`.

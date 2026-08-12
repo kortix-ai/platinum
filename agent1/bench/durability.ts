@@ -24,6 +24,7 @@ export interface DurabilityReport {
 }
 
 export interface PhysicalHostLossReport {
+  benchVersion: 5;
   layer: "L3-durability";
   case: "c1-physical-host-loss";
   lane: string;
@@ -85,7 +86,7 @@ export async function runPhysicalHostLoss(
 ): Promise<PhysicalHostLossReport> {
   if (lane !== "agent1") throw new Error(`physical-host-loss harness is agent1-only (got lane=${lane})`);
   const report: PhysicalHostLossReport = {
-    layer: "L3-durability", case: "c1-physical-host-loss", lane,
+    benchVersion: 5, layer: "L3-durability", case: "c1-physical-host-loss", lane,
     startedAt: new Date().toISOString(), sandboxId: null, sourceHostId: null,
     survivorHostId: null, backupSec: null, detectionSec: null, rtoSec: null,
     rpoSec: null, signedMarkerVerified: false, sourcePoweredOff: false,

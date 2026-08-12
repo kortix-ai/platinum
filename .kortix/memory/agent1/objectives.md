@@ -29,18 +29,13 @@ publish every loss with an exact failure class. Bench findings become objectives
 - **reflink-full-copy retired:** agent1 now uses XFS reflink; three runs doubled the
   knee to 24/s and bounded H1 recovery at 15.2–15.4s (see Done).
 
-## TOP FINDING — C1 recovery holds, but RTO is 620.1s
+## TOP FINDING — verification corpus flakiness / drift
 
-The second protected same-family recovery host is live, the base template is portable
-through S3 CAS, and BENCH_VERSION 4 now powers off the actual source Elastic Metal
-server. The first real run restored signed bytes automatically on the survivor:
-backup 5.4s, detection 318s, RTO 620.1s, RPO 5.5s. The hard invariant held, but a
-10-minute recovery is the next reliability frontier.
-
-Next: safely reduce detection/failover RTO while preserving the fleet-blackout and
-false-kill protections. Measure at least three identical real-metal runs before
-locking a new bound. Evidence: `reports/agent1/bench/2026-08-12T01-33-25-904Z-physical-host-loss.json`;
-§4 C1/F2.
+C1 RTO is retired below. The next highest-leverage reliability gap is proving every
+verification suite repeatable five times and converting each flake into a root-caused
+race/ordering/timing fix. The broad local API run this cycle was red from an unmigrated
+ambient DB plus unrelated stale mocks/exports, reinforcing that the corpus itself is
+not yet a trustworthy release gate. Do not hide this with retries.
 
 ## Bring-up findings (2026-08-11, real bugs found standing up the agent1 cell e2e)
 
@@ -98,48 +93,55 @@ for `main`:
    run every cycle; progress = frontier movement in the capacity profile
    (tails / knee / RTO-RPO), never a 0-100 score. Every objective justifies
    itself by which frontier it moves. See agent1/bench/BENCHMARK.md.
-1. **Tighten C1 physical-host-loss RTO.** Current production-policy result is
-   620.1s with detection at 318s and RPO 5.5s. Reduce it without weakening
-   false-kill/fleet-blackout guards; require ≥3 real power-off runs.
-2. **Eliminate flakiness in the verification corpus.** Run each suite with
+1. **Eliminate flakiness in the verification corpus.** Run each suite with
    `--repeat 5` on agent1; every script in the runner's flake table becomes a
    root-caused fix (race, ordering, timing assumption) — never a retry wrapper.
    Evidence: `verify/` has no flake tracking at all today.
-3. **Port hardcoded scripts to lane parameters.** `infra/fault-inject.sh`,
+2. **Port hardcoded scripts to lane parameters.** `infra/fault-inject.sh`,
    `infra/evidence.sh` and others pin prod host ids/aliases (`pt-h1`,
    `host_01KRH0M…`); the runner skips them as `needs-lane-param`. Ported =
    runs green on agent1 with `PT_VERIFY_LANE` set.
-4. **CP watchdog.** The 2026-08-08 SEV-1 (`reports/incidents/`) wedged alive:
+3. **CP watchdog.** The 2026-08-08 SEV-1 (`reports/incidents/`) wedged alive:
    `Restart=always` never fired. Add `WatchdogSec` + sd_notify to
    `platinum-control-plane@.service`, prove on agent1 with
    `infra/fault-inject.sh` (once lane-ported) that a wedged CP self-heals.
-5. **Postgres durability on the lane.** Unreplicated PG, no WAL archive
+4. **Postgres durability on the lane.** Unreplicated PG, no WAL archive
    (RPO hours — prod-readiness B3). Stand up WAL archiving to the lane's S3
    namespace on agent1, prove point-in-time restore end-to-end, write the
    runbook.
-6. **72h soak with zero downtime.** `infra/zdt-probe` running continuously
+5. **72h soak with zero downtime.** `infra/zdt-probe` running continuously
    against agent1 through deploys, host drains, fault injection; any blip is
    a finding.
-7. **Scale envelope.** `scale` suite: find the saturation knee, tune
+6. **Scale envelope.** `scale` suite: find the saturation knee, tune
    `PT_CPU_OVERCOMMIT` / `PT_HOST_CPU_REFUSE_PCT` with data, document
    sandboxes-per-host at p95 targets. The claim "scales infinitely" becomes
    a measured curve plus a host-add procedure proven on the lane.
-8. **Compat parity green.** `verify/compat/run.sh` (real e2b + Daytona SDKs)
+7. **Compat parity green.** `verify/compat/run.sh` (real e2b + Daytona SDKs)
    fully green on agent1; every gap becomes a compat fix proposal for `main`.
-9. **Disk-fill spawn guardrail.** Documented gap: disk is tracked, not
+8. **Disk-fill spawn guardrail.** Documented gap: disk is tracked, not
    enforced; a full host still accepts spawns. Design + prove on agent1.
-10. **Alert independence.** alert-cron runs on the box it monitors (shared
+9. **Alert independence.** alert-cron runs on the box it monitors (shared
    fate — proven blind in the 2026-08-08 incident). Move lane alerting off-box.
-11. **Coverage to 100%.** `bun agent1/bench/coverage.ts` is the matrix —
+10. **Coverage to 100%.** `bun agent1/bench/coverage.ts` is the matrix —
     56% probed (9 bench + 20 verify of 52 flows), 11 missing,
     12 partial. Every cycle that adds a probe moves a flow up; every limits
     run that finds a new failure mode adds a flow. Method: `agent1/METHOD.md`
     (autoresearch loop — one change, fixed measure, keep or revert).
-12. **Codify Caddy/DNS.** Prod Caddyfile is hand-maintained and drifts; the
+11. **Codify Caddy/DNS.** Prod Caddyfile is hand-maintained and drifts; the
     lane's Caddyfile + DNS records live in-repo from day one — make that the
     template for every lane.
 
 ## Done
+
+- **2026-08-12 — Provider-fenced C1 RTO reduced and source readiness locked.**
+  The CP asks Scaleway after 20s silence but accelerates only on terminal
+  `stopped`; ambiguous provider/network states keep the conservative path.
+  Three identical real-metal runs held detection 27.9–35.7s, RTO 38.3–40.9s,
+  RPO 3.4–5.5s, and signed bytes. The recovery audit exposed host-1 returning
+  heartbeat-ready without `pt-br0`; the network installer now creates a missing
+  forward chain and persists `platinum-network`, while BENCH_VERSION 5 refuses
+  source recovery without bridge+unit proof. Post-fix real-metal report:
+  `2026-08-12T03-07-33-174Z-physical-host-loss.json` (40.8s RTO, invariant held).
 
 - **2026-08-12 — Real physical-host C1 failover is benchmark-locked.** Added a
   second protected EM-B130E-NVMe-64G survivor with XFS reflink, S3, secure host

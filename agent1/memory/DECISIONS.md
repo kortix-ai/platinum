@@ -45,3 +45,9 @@ it. Amend status in place when a decision changes; keep the trail.
   while the only base template remained pinned to the builder. Chunkifying the template
   made survivor placement work; real source-metal power-off then restored signed bytes
   automatically at RTO 620.1s / RPO 5.5s. ✅
+- **2026-08-12 · Accelerate C1 only with independent provider fencing, and count a
+  source recovered only when its VM network is persistent** — heartbeat silence is
+  ambiguous, while Scaleway terminal `stopped` proves the old hardware cannot run a
+  duplicate guest. Provider uncertainty fails closed to the 10-minute path. A host
+  that heartbeats without `pt-br0` is not usable recovery. Four held real-metal runs
+  now bound RTO at 38.3–40.9s; signed state and source network readiness held. ✅
