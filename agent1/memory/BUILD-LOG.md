@@ -587,3 +587,37 @@ agent1/run-verify.ts --lane agent1 --suite compat --repeat 5`; final report
 commands created by the rejected verifier remained inside their declared 1800-second
 visibility window before the post-fix proof; no row was edited. They later converged
 naturally, and the final audit found zero pending/in-progress or newly failed commands.
+
+### 2026-08-12 14:10 · Preserved host routing identity and opened the restart/backup frontier
+what: replaced the host-local stability script with an agent1-only, lane/template/placement-
+aware D3/B4 guard; added bounded multi-source public-IP discovery in the host agent; and
+made authenticated host re-registration preserve the database's last non-empty public IP
+when transient discovery returns empty. Bumped the verification contract to BENCH_VERSION
+13. Deployed exact SHA `d1f3c489e15174008ff063fef4b1cf8a44420b0b` through the Agent-1
+control-plane and host workflows.
+why: the unchanged stability suite could not run from the verifier workstation and assumed
+production fixtures. Corrected repeats then caught host-1 re-registering as ready with
+`public_ip=""`, which erased the only CP-to-host routing address and broke vsock certificate
+republish. A transient external discovery failure must not destroy previously authenticated
+host identity.
+outcome: kept the narrow routing fix, but did not mark stability locked. API bootstrap tests
+passed 33/33 and Linux host-agent build/tests passed. CP workflow `31590704673` passed all
+tests, exact-SHA blue-green deployment, public TLS/health/manifest/auth, and authenticated
+smoke. Host workflow `31590725668` health-gated both hosts; both subsequently reported
+`git:d1f3c489e151`, ready/proxy-reachable, and their correct non-empty public IPs through
+multiple agent restarts. The definitive unchanged repeat-five was 1 pass / 4 fail: run 2
+had one guest exceed the serial 90s initial-ready bound; run 3 exposed three immediate
+post-CP exec misses and host-agent restarts colliding with automatic backups, taking about
+10 minutes across two hosts and preventing bounded recovery/fault injection; runs 4-5 saw
+a transient workstation DNS resolution failure. This is a new P0 stability finding, not a
+pass. Five leaked run-owned guests were recovered and explicitly deleted; zero remained.
+Both hosts ended ready/proxy-reachable with zero allocated CPU, and independent public
+create-to-exec liveness passed.
+evidence: baseline `reports/agent1/verify/2026-08-12T10-21-09-112Z-stability.json`;
+causal reports `10-36-43-332Z` and `11-07-51-760Z`; final command `PT_TOKEN=$(bash
+infra/env.sh get agent1 ADMIN_TOKEN) bun agent1/run-verify.ts --lane agent1 --suite
+stability --repeat 5`, report
+`reports/agent1/verify/2026-08-12T11-52-07-902Z-stability.json`; workflows
+`31590704673` and `31590725668`; independent command `PT_TOKEN=$(bash infra/env.sh get
+agent1 ADMIN_TOKEN) bun agent1/bench/run.ts --lane agent1 --layer liveness` = PASS;
+implementation commit `d1f3c489`.

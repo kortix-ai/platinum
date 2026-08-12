@@ -68,6 +68,17 @@ Source of truth for everything Marko asked + build status. Update continuously.
 - ✅ Agent-1 host release path: `deploy-hosts.yml` can select the Agent-1 environment,
   the environment owns its two-host `HOSTS` inventory, and watched exact-SHA workflow
   `31584416393` rolled and health-gated both hosts at `git:b6427e80d328`.
+- ✅ Host routing identity survives transient discovery failure: an authenticated empty
+  re-registration no longer erases the last non-empty `public_ip`; both agent1 hosts stayed
+  ready/proxy-reachable with correct IPs through repeated restarts at `git:d1f3c489e151`.
+- 🔨 P0 stability: make host-agent restart bounded while automatic backup children are
+  active, then prove all guests remain exec-reachable. BENCH_VERSION 13 repeat 3 blocked for
+  about 10 minutes across two hosts and could not complete recovery/fault injection.
+- ⏳ Tighten the stability verifier's post-CP oracle to measure bounded exec RTO rather than
+  fail a single immediate probe, and distinguish public DNS transport failure from a lane
+  failure without retrying away either class.
+- ⏳ Repair the host-roll long-op detector: its `pgrep -f` matches the remote rollout shell's
+  embedded pattern and forces the full 300-second drain even when no archive/build is active.
 - ⏳ Add a process-scoped S3 outage injector that cannot sever host CP traffic, then
   require uncached create to fail cleanly and recover after object storage returns.
 - ✅ Snapshot/fork persistent state fidelity: the original `/tmp` oracle contradicted the

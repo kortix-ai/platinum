@@ -226,6 +226,17 @@ bun agent1/run-verify.ts --lane agent1 --suite stability --repeat 5         # D3
 - Agent-1 host rolls use the `Agent-1` GitHub Environment. It owns `HOSTS` as
   `51.159.202.234 51.159.202.237`; a watched roll must finish green and the live host rows
   must report the dispatched SHA before benchmarking.
+- An empty public-IP discovery result is a transient observation, not authority to erase a
+  known host route. Verify both the live `public_ip` and `proxy_reachable` after every host
+  restart; BENCH_VERSION 13 guards this on agent1.
+- A stability repeat can cross the three-minute continuous-backup boundary. Restarting the
+  host agent while those backup children are active can block for minutes, so retain the
+  full per-repeat duration and host journals; a later healthy heartbeat does not prove the
+  bounded restart invariant. Also measure post-CP exec recovery with an explicit RTO window
+  rather than a single immediate request.
+- The host deploy long-op `pgrep -f` currently sees the remote rollout shell containing its
+  own embedded match expression and can impose the full 300-second drain. Treat long watched
+  rolls as evidence and fix the detector rather than canceling an in-flight health-gated roll.
 - Provider host-bootstrap secrets must travel on stdin into a mode-0600 `/run` env
   file, never as `ssh host "KEY=value ..."`; command arguments are visible to process
   inspection and shell telemetry. Base64 is framing, not secrecy.

@@ -109,3 +109,13 @@ it. Amend status in place when a decision changes; keep the trail.
   priority-0 base chain before guard/policy work. An archive HTTP acceptance only proves a
   command was queued, so compatibility evidence waits for `archived` before cleanup.
   BENCH_VERSION 12 locks both rules with five live vendor runs. ✅
+- **2026-08-12 · Preserve the last authenticated host routing address when transient
+  public-IP discovery returns empty** — host identity is durable control-plane state; one
+  failed external discovery request must not erase a previously authenticated address and
+  strand CP-to-host routing. The agent still tries three bounded discovery sources, while
+  an explicit new non-empty address remains authoritative. Live on agent1 at
+  `git:d1f3c489e151`; the routing invariant held across repeated restarts. ✅
+- **2026-08-12 · Do not certify BENCH_VERSION 13 stability from routing recovery alone** —
+  the final repeat-five opened an independent host-agent restart/automatic-backup failure
+  and a post-CP recovery-oracle race. Keep the causal routing repair, rank the new failures
+  P0, and require a clean unchanged repeat-five before calling the stability slice locked. 🔨

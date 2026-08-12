@@ -242,6 +242,18 @@ contract produced five green runs at 36/36 Daytona and 9/9 e2b assertions per it
 with no flake, leak, or new failed host command. Both hosts were exact
 `git:b6427e80d328`, ready and proxy-reachable; independent create/exec liveness passed.
 
+**Stability frontier (BENCH_VERSION 13, 2026-08-12):** a ready host may not replace its
+last authenticated non-empty `public_ip` with an empty transient discovery result. The
+host agent now uses three bounded HTTPS discovery sources and the CP preserves the prior
+address on empty re-registration; both agent1 hosts retained correct routing addresses and
+`proxy_reachable=true` through repeated restarts at `git:d1f3c489e151`. The stability
+slice is not locked: the unchanged repeat-five was 1/5. Its highest-signal failure was a
+roughly 10-minute two-host restart collision with automatic live backups, after which
+bounded exec recovery and CH-death injection were not proven. Immediate post-CP probing
+also produced three transient exec misses, while two later runs retained a workstation
+DNS failure. The lane recovered, all verifier-owned guests were deleted, and independent
+public create-to-exec liveness passed.
+
 ## 7. Credibility — the proof (or it's benchmarketing)
 
 Open, one-command, multi-provider harness (competitors PR their own driver) · head-to-head
