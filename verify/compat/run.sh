@@ -17,7 +17,19 @@ SCRATCH="$(mktemp -d)"
 trap 'rm -rf "$SCRATCH"' EXIT
 echo "== installing real vendor SDKs into $SCRATCH =="
 ( cd "$SCRATCH" && npm init -y >/dev/null 2>&1 && npm install --silent e2b@2.35.0 @daytona/sdk@0.199.0 >/dev/null 2>&1 )
-export NODE_PATH="$SCRATCH/node_modules"
+# Node's ESM resolver deliberately ignores NODE_PATH. Run temporary copies of
+# the drivers beside the freshly installed packages so the real ESM SDKs are
+# resolved from this isolated install instead of a checkout-global dependency.
+cp "$HERE/daytona_ts.mjs" "$HERE/e2b_ts.mjs" "$SCRATCH/"
+
+if [ -z "${PT_TEMPLATE:-}" ]; then
+  PT_TEMPLATE=$(curl --max-time 15 -fsSL -H "Authorization: Bearer $PT_TOKEN" \
+    "${PT_API_URL%/}/v1/templates" \
+    | jq -r '[.[] | select(.state == "ready")][0].name // empty')
+  [ -n "$PT_TEMPLATE" ] || { echo "no ready template on ${PT_API_URL}" >&2; exit 2; }
+fi
+export PT_TEMPLATE
+echo "== live template: $PT_TEMPLATE =="
 
 rc=0
 
@@ -28,14 +40,15 @@ echo; echo "== Daytona (real @daytona/sdk) =="
 # quietly turns those assertions into skips.
 DAYTONA_API_KEY="$PT_TOKEN" DAYTONA_API_URL="${PT_API_URL%/}/api/daytona" \
   PT_NATIVE_API_URL="${PT_API_URL%/}" \
-  node "$HERE/daytona_ts.mjs" || rc=1
+  node "$SCRATCH/daytona_ts.mjs" || rc=1
 
 echo; echo "== e2b (real e2b SDK) =="
 if [ -n "${E2B_DOMAIN:-}" ]; then
   E2B_API_KEY="$PT_TOKEN" E2B_DOMAIN="$E2B_DOMAIN" \
-    node "$HERE/e2b_ts.mjs" || rc=1
+    node "$SCRATCH/e2b_ts.mjs" || rc=1
 else
-  echo "skipped — set E2B_DOMAIN (e.g. e2b.127.0.0.1.nip.io) to run the e2b driver"
+  echo "FAIL  e2b driver did not run — set E2B_DOMAIN (e.g. e2b.127.0.0.1.nip.io)"
+  rc=1
 fi
 
 echo; echo "== matrix source: packages/compat-matrix.json =="

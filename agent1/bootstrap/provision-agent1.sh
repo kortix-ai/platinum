@@ -307,6 +307,10 @@ do_env() {
   bash infra/env.sh set agent1 SCW_ORG_ID "$SCW_DEFAULT_ORGANIZATION_ID"
   bash infra/env.sh set agent1 PT_S3_ACCESS_KEY "$ak"
   bash infra/env.sh set agent1 PT_S3_SECRET_KEY "$sk"
+  # Reuse the browser-trusted CP wildcard for the e2b-compatible API/envd
+  # hosts. Both host shapes are one label below this domain and therefore fit
+  # the same DNS/TLS boundary as native previews.
+  bash infra/env.sh set agent1 PT_E2B_DOMAIN "sbx-agent1.$DOMAIN"
   bash infra/env.sh check
   ok "env folded + isolation check passed — commit the ciphertext"
 }

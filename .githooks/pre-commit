@@ -17,12 +17,12 @@ set -uo pipefail
 fail=0
 root="$(git rev-parse --show-toplevel)"
 
-# The ONLY env files that may be committed. The three profiles are dotenvx
+# The ONLY env files that may be committed. The four profiles are dotenvx
 # ciphertext; the .example files carry key names and placeholders, never values.
 # Keep in sync with .gitignore's negations and infra/env.sh check.
 is_allowed_env() {
   case "$1" in
-    apps/api/.env.dev|apps/api/.env.staging|apps/api/.env.prod|apps/api/.env.example|.env.example) return 0 ;;
+    apps/api/.env.dev|apps/api/.env.staging|apps/api/.env.prod|apps/api/.env.agent1|apps/api/.env.example|.env.example) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -52,7 +52,7 @@ for f in $staged; do
     *.example) ;;
     *)
       plain="$(git show ":$f" 2>/dev/null | grep -E '^[A-Za-z_][A-Za-z0-9_]*=' \
-               | grep -vE '^DOTENV_PUBLIC_KEY[A-Z_]*=' \
+               | grep -vE '^DOTENV_PUBLIC_KEY[A-Z0-9_]*=' \
                | grep -vcE '^[A-Za-z_][A-Za-z0-9_]*="?encrypted:' || true)"
       if [ "${plain:-0}" -gt 0 ]; then
         echo "✗ pre-commit: $f has $plain PLAINTEXT value(s) staged — it must be ciphertext." >&2
