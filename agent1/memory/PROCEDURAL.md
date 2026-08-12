@@ -382,3 +382,10 @@ bun agent1/run-verify.ts --lane agent1 --suite cloneSnapshot --repeat 5     # A5
   cleanup by repeated prefix scans through a quiet window; one eager post-recovery list is
   insufficient. Always prove PostgreSQL readiness, zero rollback timers, zero owned rows,
   both-host readiness, and public create→exec→delete before closing the cycle.
+- PostgreSQL fault drills must be globally exclusive on the CP, not merely unique by
+  timer name. Acquire `/run/pt-bench-db-outage.lock` before arming the rollback timer,
+  refuse preflight when any prior rollback timer exists, and score removal of both lock
+  and timer after every run. A second process can otherwise stop PostgreSQL while the
+  first process's final recovery call starts it, producing a false post-recovery failure
+  and briefly leaving the lane down. Do not launch shell repeat loops until the prior
+  benchmark process is confirmed gone.

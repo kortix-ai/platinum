@@ -141,7 +141,7 @@ export async function runPostgresOutage(
     }
   };
 
-  const ssh = async (action: "preflight" | "arm" | "fault" | "inspect" | "recover", epochMs = 0) => {
+  const ssh = async (action: "preflight" | "arm" | "fault" | "inspect" | "recover" | "release", epochMs = 0) => {
     if (!/^[A-Za-z0-9.-]+$/.test(rollbackUnit) || !/^\/run\/[A-Za-z0-9.-]+\.sh$/.test(rollbackScript))
       throw new Error("unsafe rollback identity");
     const script = `set -euo pipefail
@@ -150,6 +150,7 @@ unit="$2"
 rollback="$3"
 epoch_ms="$4"
 pg_unit=postgresql@16-main.service
+fault_lock=/run/pt-bench-db-outage.lock
 
 identity() {
   test "$(hostname)" = agent1-cp
@@ -162,9 +163,16 @@ case "$action" in
   preflight)
     systemctl is-active --quiet "$pg_unit"
     systemctl is-active --quiet platinum-alert-cron.timer
+    test ! -e "$fault_lock"
+    test -z "$(systemctl list-timers --all 'pt-bench-db-rollback-*' --no-legend 2>/dev/null || true)"
     printf 'PREFLIGHT=ok\\n'
     ;;
   arm)
+    if ! mkdir "$fault_lock"; then
+      printf 'another postgres-outage guard owns %s\\n' "$fault_lock" >&2
+      exit 65
+    fi
+    printf '%s\\n' "$unit" >"$fault_lock/owner"
     cat >"$rollback" <<'ROLLBACK'
 #!/bin/bash
 set -u
@@ -173,10 +181,15 @@ for _ in $(seq 1 30); do
   pg_isready -q && break
   sleep 1
 done
+rm -rf /run/pt-bench-db-outage.lock
 rm -f "$0"
 ROLLBACK
     chmod 0700 "$rollback"
-    systemd-run --quiet --unit="$unit" --on-active=90s --timer-property=AccuracySec=1s /bin/bash "$rollback"
+    if ! systemd-run --quiet --unit="$unit" --on-active=90s --timer-property=AccuracySec=1s /bin/bash "$rollback"; then
+      rm -f "$rollback"
+      rm -rf "$fault_lock"
+      exit 66
+    fi
     systemctl is-active --quiet "$unit.timer"
     printf 'ARMED=1\\n'
     ;;
@@ -211,6 +224,13 @@ ROLLBACK
       sleep 1
     done
     exit 40
+    ;;
+  release)
+    systemctl stop "$unit.timer" >/dev/null 2>&1 || true
+    systemctl reset-failed "$unit.service" >/dev/null 2>&1 || true
+    rm -f "$rollback"
+    rm -rf "$fault_lock"
+    printf 'RELEASED=1\\n'
     ;;
   *) exit 64 ;;
 esac
@@ -384,6 +404,7 @@ esac
       await ssh("recover").catch((error) => report.notes.push(`recovery fallback: ${error.message}`));
     }
     await cleanup().catch((error) => report.notes.push(`cleanup: ${error.message}`));
+    await ssh("release").catch((error) => report.notes.push(`fault-lock release: ${error.message}`));
   }
 
   report.invariantHeld =

@@ -254,3 +254,10 @@ it. Amend status in place when a decision changes; keep the trail.
   post-recovery liveness. Two live runs recovered PostgreSQL in about three seconds but
   violated both refusal and outcome semantics, so E1 stays red. The guard is retained;
   E2 standby failover cannot substitute for fixing these customer-visible semantics. 🔨
+- **2026-08-12 · Refuse unsafe mutations at a hard database-outage circuit** — direct
+  endpoint reachability errors open a short process-local rolling circuit before
+  subsequent POST/PUT/PATCH/DELETE requests enter postgres-js. GET/HEAD remain recovery
+  probes; pooler `CONNECTION_ENDED`/`CONNECT_TIMEOUT` events retain per-request retryable
+  503 classification without globally blocking mutations. This removes the measured
+  post-timeout commit ambiguity without conflating one stale pooled connection with a
+  dead database. Unchanged E1 repeat-five held; keep. ✅

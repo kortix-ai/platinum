@@ -488,3 +488,16 @@ after clients received no successful response. CP journals show raw `ECONNREFUSE
 but the platform invariant is red until direct DB refusal is structured as retryable 503
 and mutation outcomes are deterministic or safely discoverable. This is E1 single-primary
 outage behavior; E2 standby promotion remains separately unproven.
+**PostgreSQL-outage refusal lock (BENCH_VERSION 31, 2026-08-12):** agent1 now
+classifies direct `ECONNREFUSED`/unreachable network errors as transient database
+unavailability and returns HTTP 503 `database_unavailable`. A process-local rolling
+hard-outage circuit refuses unsafe HTTP mutations before they can enter postgres-js's
+reconnect queue; ordinary pooler idle-connection resets do not open the circuit. The
+unchanged live E1 guard passed five clean sequential runs: all 60 creates returned the
+exact 503 contract, zero succeeded or materialized later, alert detection was
+4.148–4.152s, recovery was 2.884–7.430s, and existing-marker, post-recovery liveness,
+and cleanup invariants held. The guard itself also gained an exclusive host-side fault
+lock and scored timer/lock teardown after an accidentally overlapping verifier process
+caused a transient PostgreSQL stop/start collision; that red evidence is retained.
+E1 graceful single-primary outage behavior is locked, while E2 automatic standby
+promotion and stronger request cancellation remain separate frontiers.

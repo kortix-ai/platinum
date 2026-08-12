@@ -1409,3 +1409,42 @@ claimed. The pre-commit hook reported that local `gitleaks` is not installed; CI
 the authoritative secret gate. This commit adds a benchmark guard, retained red evidence,
 and synchronized memory only; no runtime deployment was required or claimed. No
 main/staging/prod branch, host, API, environment, secret, or deployment was touched.
+
+### 2026-08-12 23:25 · Locked E1 graceful PostgreSQL-outage refusal and zero-ambiguity repeat-five
+what: challenged the BENCH_VERSION 31 red champion with one product change. Direct
+PostgreSQL endpoint reachability errors (`ECONNREFUSED`, host/network unreachable,
+timeout) now use the existing transient database classifier and return HTTP 503
+`database_unavailable`. The first hard endpoint failure also opens a short rolling,
+process-local mutation circuit: POST/PUT/PATCH/DELETE are refused before entering
+postgres-js while GET/HEAD remain recovery probes. Pooler idle-connection errors remain
+per-request 503s and do not open the global circuit. Added focused classification and
+gate tests. During repetition, a mistakenly still-running shell loop overlapped a fresh
+manual run and its older final recovery call raced the new fault stop. The lane was
+immediately restored; the red liveness report is retained. The verifier was hardened
+with a CP-global `/run/pt-bench-db-outage.lock`, refusal when any old rollback timer
+exists, and scored release of timer/script/lock so concurrent database faults fail closed.
+why: the before guard proved every outage-time create either returned generic 500/timed
+out or could materialize later without a successful response. Client timeout is not query
+cancellation; refusing unsafe mutations at admission after the first hard failure removes
+the reconnect queue that caused unknown outcomes while preserving recovery visibility.
+outcome: kept. Agent1 product commit `d40ce2f22559` deployed through exact-SHA workflow
+`31640732647`; every blocking test, blue-green deployment, exact-version, public/auth,
+and authenticated smoke gate passed. Five clean sequential unchanged E1 runs passed:
+60/60 creates were exact HTTP 503 `database_unavailable`, zero succeeded or materialized
+later, alert detection was 4.148–4.152s, recovery was 2.884–7.430s, and every existing
+marker, post-recovery create→exec→delete, cleanup, rollback-timer, and fault-lock invariant
+held. A final smoke run passed 22/22 supported assertions in 61s and independent liveness
+passed. An earlier interrupted repeat-five had pass/red/red before interruption; the red
+runs were contaminated by the overlapping fault process and the retained journals prove
+the collision. No dev/staging/prod branch, host, API, environment, secret, or deployment
+was touched.
+evidence: before reports `reports/agent1/bench/2026-08-12T20-52-11-954Z-postgres-outage.json`
+and `2026-08-12T20-53-45-515Z-postgres-outage.json`; clean after reports
+`2026-08-12T21-12-02-031Z`, `21-12-39-150Z`, `21-13-16-185Z`, `21-13-48-259Z`, and
+`21-14-18-202Z-postgres-outage.json`; contaminated retained report
+`21-09-36-411Z-postgres-outage.json`; smoke
+`reports/agent1/verify/2026-08-12T21-23-56-701Z-smoke.json`; exact chaos command
+`PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun agent1/bench/run.ts --lane
+agent1 --layer chaos --case postgres-outage`; focused tests 43/43, server bundle, chaos
+unit tests 2/2, benchmark bundle, diff check, public health, PostgreSQL active, zero
+rollback timers/lock, and public liveness passed.

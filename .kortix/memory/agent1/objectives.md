@@ -138,7 +138,7 @@ for `main`:
    500-request storm, exact counter agreement, all concurrent health probes,
    quiet-org isolation, and clean teardown. The broader smoke corpus then passed
    5/5 with 110/110 supported flows and independent liveness/fleet audit held.
-2. **P0: make DB outage refusal and mutation outcomes deterministic.** BENCH_VERSION 31
+2. **DONE: make DB outage refusal and mutation outcomes deterministic.** BENCH_VERSION 31
    now faults only the agent1 PostgreSQL service behind an independent rollback timer.
    Two unchanged live runs raised the honest `db_unreachable` alert in 4.149/4.152s and
    recovered in 2.948/3.119s, while existing bytes and post-recovery liveness held. But
@@ -146,9 +146,13 @@ for `main`:
    retryable 503, and 4 then 1 sandbox rows materialized after clients had no successful
    response. CP journals show direct `ECONNREFUSED 127.0.0.1:5432` misses the server's
    transient-DB classifier and timed-out create handlers later return 201 after recovery.
-   First classify the outage as `503 database_unavailable`; then prevent or make safely
-   discoverable any mutation that commits after response abandonment. Keep only after the
-   unchanged guard holds repeat-five with zero ambiguous/phantom rows. Reports:
+   Agent1 commit `d40ce2f2` classifies direct reachability failure as
+   `503 database_unavailable` and opens a rolling hard-outage mutation circuit before
+   unsafe requests can queue past the caller timeout. Exact-SHA workflow `31640732647`
+   deployed green. Five clean unchanged runs returned 60/60 exact 503s, zero successful
+   or phantom creates, 4.148–4.152s alerts, and 2.884–7.430s recovery with marker,
+   liveness, and cleanup held. E2 automatic standby failover is now the ranked DB frontier.
+   Before reports:
    `reports/agent1/bench/2026-08-12T20-52-11-954Z-postgres-outage.json` and
    `2026-08-12T20-53-45-515Z-postgres-outage.json`.
 3. **Port hardcoded scripts to lane parameters.** `infra/fault-inject.sh`,
@@ -186,8 +190,9 @@ for `main`:
    H6/D8 rate limits are locked by BENCH_VERSION 30: deployed active pre-auth,
    spawn/org-mut containment, quiet-org isolation, concurrent health, and cleanup
    all held repeat-five.
-   E1 DB-unreachable is now a real BENCH_VERSION 31 live guard and remains red on
-   failure taxonomy plus ambiguous mutation outcome; it is covered, not retired.
+   E1 DB-unreachable is locked by BENCH_VERSION 31 plus deployed hard-outage refusal:
+   exact 503 taxonomy, zero ambiguous mutations, alerting, marker fidelity, bounded
+   recovery, liveness, and cleanup held repeat-five.
 11. **Codify Caddy/DNS.** Prod Caddyfile is hand-maintained and drifts; the
     lane's Caddyfile + DNS records live in-repo from day one — make that the
     template for every lane.
