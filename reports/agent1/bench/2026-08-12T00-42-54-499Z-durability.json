@@ -1,0 +1,19 @@
+{
+  "layer": "L3-durability",
+  "case": "c1-f2-backup-restore",
+  "lane": "agent1",
+  "startedAt": "2026-08-12T00:42:54.500Z",
+  "sandboxId": "sbx_01KZSPR5AE58DGMS2FNSXGWCSZ",
+  "backupSec": 2.9,
+  "detectionSec": 3.9,
+  "rtoSec": null,
+  "rpoSec": null,
+  "restoredState": "running",
+  "signedMarkerVerified": false,
+  "invariantHeld": false,
+  "notes": [
+    "fault scope: Cloud Hypervisor process kill on the single agent1 host; remote-backup recovery is proven, whole-physical-host failover remains a separate C1 step",
+    "control plane observed VM loss as failed-start",
+    "failure: restored sandbox could not read durability evidence"
+  ]
+}

@@ -1,9 +1,10 @@
 # PlatinumBench — capacity, resilience & competitive proof
 
-**BENCH_VERSION: 2** — adds sustained post-saturation recovery-to-baseline RTO
-to the L1 capacity profile. L1 also records non-scoring, phase-tagged operator
-telemetry (capacity tickets, sandbox/command states, and real host CPU/load) so
-a failed frontier can be attributed without changing its pass/fail rule.
+**BENCH_VERSION: 3** — adds an agent1-only C1/F2 remote-durability guard:
+running guest → S3 backup → VM loss → restore → Ed25519 byte-fidelity, with
+backup time, detection time, RTO, and a conservative RPO upper bound. Version 2
+added sustained post-saturation recovery-to-baseline RTO and phase-tagged L1
+operator telemetry.
 
 The old fixed-threshold scorecard that maxed at 100/100 is **deleted**. It measured
 one sandbox at a time on an idle box against soft targets — a smoke test wearing a
@@ -157,7 +158,7 @@ the master list — "all the flows across that we could potentially encounter."
 
 ### F. Storage / data / backup
 - F1 **S3 outage / stall** during archive / restore / CAS fetch. *Invariant:* local-pinned templates still work; retries; no data loss.
-- F2 **Continuous backup → host-loss restore** (the C1 recovery path). *Measure:* backup lag (RPO), restore fidelity.
+- F2 **Continuous backup → host-loss restore** (the C1 recovery path). *Measure:* backup lag (RPO), restore fidelity. The `durability` layer automates backup → VM-process loss → signed restore on agent1; whole-physical-host loss still requires a second recovery target.
 - F3 **Snapshot signature tamper** (Ed25519). *Invariant:* tampered snapshot refused.
 - F4 **CAS GC under churn** (GC chunks while forks/snapshots race). *Invariant:* no live chunk GC'd; no dedup corruption.
 - F5 **Volume create / attach / mount / detach**; single-attach contention; volume host-loss. *Invariant:* single-attach enforced; data survives host restart.
@@ -289,6 +290,7 @@ agent1/bench/
   driver.ts         open-loop arrival-rate load generator (CO-corrected), ramp-to-knee
   layer1.ts         L1 perf: latency profiles + scale ramp + knee → capacity profile
   chaos.ts          L3 chaos: §4 B/C/D/E/F/G/I flows injected under load; RTO/RPO + invariants
+  durability.ts     C1/F2: remote backup → VM loss → signed restore + RTO/RPO
   liveness.ts       30s liveness gate (replaces the old bench as the cheap CI check)
   run.ts            CLI: --lane --layer --workload --rate --duration --json
   coverage.ts       the §4 flow catalog as a machine-checkable coverage matrix

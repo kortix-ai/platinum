@@ -9,6 +9,7 @@ export PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN)   # lane admin token
 bun agent1/bench/run.ts --lane agent1 --layer liveness                 # 30s create→exec→delete gate
 bun agent1/bench/run.ts --lane agent1 --layer l1 --samples 8 --hold 12 # L1 perf + scale ramp → knee
 bun agent1/bench/run.ts --lane agent1 --layer l1 --recovery-timeout 120 # includes H1 recovery RTO
+bun agent1/bench/run.ts --lane agent1 --layer durability                # C1/F2 S3 backup → VM loss → signed restore
 bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rate 2 --duration 120
 ```
 - Output is a **capacity profile** (tails + knee + RTO), never a score → `reports/agent1/bench/*.json`.
@@ -31,6 +32,11 @@ bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rat
 - Chaos cases: `host-agent-kill`, `vsock-partition`, `cp-restart`, `disk-pressure`,
   `node-reboot`, `host-agent-restart`. Chaos is **agent1-only by construction** (injects
   real host faults). Add new cases in `bench/chaos.ts` `FAULTS`.
+- The `durability` layer is agent1-only and destructive to its own sandbox. It
+  proves remote backup/restore byte fidelity with an Ed25519 marker and publishes
+  backup time, VM-loss detection, restore-to-exec RTO, and a conservative RPO
+  upper bound. It kills one Cloud Hypervisor process, not the physical host; do
+  not promote that result to whole-node C1 failover proof.
 - Rigor is enforced in code: driver is open-loop + coordinated-omission corrected; hdr
   reports tails. Never add a mean-based metric.
 
@@ -76,6 +82,10 @@ bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rat
   mounting over it; preserve the underlying tree and fstab backup until later cleanup.
   `01-bootstrap.sh` now refuses this migration while host workloads are active or when
   both data roots are populated. Current agent1 mount: 840 GiB XFS loop, `reflink=1`.
+- The documented `PT_S3_ENDPOINT` is an HTTP(S) URL, while MinIO's Go client
+  accepts only `host[:port]`. Normalize the URL inside the host-agent and let an
+  explicit `http`/`https` scheme control TLS; reject paths/queries rather than
+  silently redirecting object namespaces.
 - Public REST lifecycle waits are query parameters (`wait_for_state` and
   `wait_timeout_ms`), not SDK-style camelCase JSON fields. A body-only wait returns the
   transitional state immediately and can make the next lifecycle operation race into 409.

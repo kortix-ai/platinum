@@ -30,7 +30,7 @@ export const FLOWS: Flow[] = [
   { area: "state", flow: "fork (warm CoW)", status: "bench", probe: "bench:fork_warm_ms" },
   { area: "state", flow: "snapshot", status: "bench", probe: "bench:snapshot_ms" },
   { area: "state", flow: "clone from snapshot", status: "missing" },
-  { area: "state", flow: "backup → host-loss restore", status: "verify", probe: "verify/p1-wave: continuous backup", notes: "host-loss failover drill not automated per-lane" },
+  { area: "state", flow: "backup → host-loss restore", status: "bench", probe: "bench:durability c1-f2-backup-restore", notes: "signed byte-fidelity + RTO/RPO automated on agent1; physical-host loss remains partial until a second recovery target exists" },
   { area: "state", flow: "snapshot signature verification", status: "partial", probe: "apps/api snapshotSig tests", notes: "no live tamper probe" },
   { area: "state", flow: "volumes create/attach/mount/detach", status: "partial", probe: "verify/p1 waves", notes: "single-attach contract; no failure-mode probe" },
   { area: "state", flow: "CAS archive/restore + GC", status: "verify", probe: "verify/cas-stress.sh" },
@@ -47,7 +47,7 @@ export const FLOWS: Flow[] = [
   { area: "templates", flow: "seed-baker warm snapshots per host", status: "partial", notes: "no direct warm-hit-rate probe" },
   // ── scale & scheduling (make it fail) ──
   { area: "scale", flow: "burst spawn (10x concurrent)", status: "bench", probe: "bench:burst_success/burst_p95_ms" },
-  { area: "scale", flow: "saturation to first refusal + graceful 503 + sustained recovery", status: "bench", probe: "bench:L1 scale ramp + recovery RTO", notes: "BENCH_VERSION 2; 2026-08-12 agent1 did not recover within 120s at the pre-knee 8/s rate" },
+  { area: "scale", flow: "saturation to first refusal + graceful 503 + sustained recovery", status: "bench", probe: "bench:L1 scale ramp + recovery RTO", notes: "BENCH_VERSION 3; XFS champion recovered sustained 16/s in 15.2–15.4s across three runs" },
   { area: "scale", flow: "CPU overcommit ceiling + real-CPU failsafe", status: "verify", probe: "verify/perf-overcommit.sh" },
   { area: "scale", flow: "noisy-neighbor fairness", status: "verify", probe: "verify/perf-fairness.sh, stress-and-isolation.sh" },
   { area: "scale", flow: "disk-fill during spawn (guardrail)", status: "missing", notes: "documented gap — no enforcement, no probe" },

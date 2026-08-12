@@ -114,6 +114,13 @@ and zero reflink refusals, versus ext4 p50 4.406s / p95 14.922s / max 17.855s. C
 exec, fork, snapshot, file-read, and waited stop/start profiles retained correctness
 and showed no consistent latency regression. H1 recovery is now held on this one-host
 substrate; native XFS remains the preferred no-loop layout for future hosts.
+**Remote-durability baseline (BENCH_VERSION 3, 2026-08-12):** the agent1 host now
+uses the lane-isolated Scaleway S3 namespace. Three identical public-edge
+backup→VM-loss→restore runs all verified an Ed25519-signed guest marker. Backup
+took 2.9–5.2s, loss detection 3.7–3.9s, restore-to-exec RTO 7.9–9.1s, and the
+conservative pre-backup-marker RPO upper bound was 3.5–5.8s. This proves F2 remote
+backup fidelity and the recovery code path; it does not prove whole-physical-host
+C1 failover because the one-host cell has no second recovery target.
 
 ## 7. Credibility — the proof (or it's benchmarketing)
 

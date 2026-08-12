@@ -10,7 +10,7 @@ import type { DiagnosticSnapshot, Provider } from "./provider.ts";
 import { Fleet, ops } from "./workload.ts";
 import { probeRecovery, ramp, type RecoveryResult } from "./driver.ts";
 
-const BENCH_VERSION = 2;
+const BENCH_VERSION = 3;
 
 export interface Layer1Report {
   benchVersion: number;

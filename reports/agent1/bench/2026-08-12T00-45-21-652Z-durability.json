@@ -1,0 +1,18 @@
+{
+  "layer": "L3-durability",
+  "case": "c1-f2-backup-restore",
+  "lane": "agent1",
+  "startedAt": "2026-08-12T00:45:21.653Z",
+  "sandboxId": "sbx_01KZSPWMYSCHVPQW7P0PEWRSVN",
+  "backupSec": null,
+  "detectionSec": null,
+  "rtoSec": null,
+  "rpoSec": null,
+  "restoredState": null,
+  "signedMarkerVerified": false,
+  "invariantHeld": false,
+  "notes": [
+    "fault scope: Cloud Hypervisor process kill on the single agent1 host; remote-backup recovery is proven, whole-physical-host failover remains a separate C1 step",
+    "failure: signed marker or RPO clock was not durable before backup"
+  ]
+}

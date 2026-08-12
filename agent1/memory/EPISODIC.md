@@ -209,3 +209,31 @@ evidence: before `reports/agent1/bench/2026-08-11T23-58-58-233Z-l1.json`; after
 `reports/agent1/bench/2026-08-12T00-11-43-600Z-l1.json`,
 `2026-08-12T00-15-10-433Z-l1.json`, and `2026-08-12T00-18-25-389Z-l1.json`;
 mount `/dev/loop0 xfs reflink=1`; commit this cycle.
+
+### 2026-08-12 02:47 · Enabled remote durability and locked signed backup→loss→restore RTO/RPO
+what: proved the control plane had all six lane-scoped `PT_S3_*` values while the
+agent1 host had none, then forwarded only those entries through an SSH stdin pipe
+without printing values. The unchanged host-agent still rejected the documented
+HTTP(S) endpoint because MinIO accepts only `host[:port]`; added strict endpoint
+normalization plus eight regression cases, built/tested on the Linux host, and
+deployed the challenger to agent1. Added a BENCH_VERSION 3 `durability` layer that
+backs up a running guest to S3, kills its Cloud Hypervisor process, restores it,
+and verifies Ed25519-signed rootfs bytes while measuring backup, detection, RTO,
+and a conservative pre-backup-marker RPO upper bound.
+why: local XFS reflinks protect performance, not data. Before this cycle a physical
+host failure destroyed the only copy, so C1/F2 reliability could not be claimed.
+outcome: kept. Before, live `POST /backup` ended in `backup_state=error` and the
+host logged `needs PT_S3_* configured`. After, the boot probe proved S3 readable.
+Three identical public-edge runs all held the signed-byte invariant: backup
+5.2/4.6/2.9s, detection 3.7/3.8/3.9s, RTO 9.0/7.9/9.1s, conservative RPO
+≤5.8/5.2/3.5s. Two earlier guard runs correctly failed on benchmark mistakes
+(camelCase detail response; ephemeral `/tmp` marker) and remain as negative
+evidence. Whole-physical-host C1 remains open because the cell has one host.
+Final liveness passed; public health, host-agent, and S3 probe were healthy; zero
+VMs remained.
+evidence: command `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun
+agent1/bench/run.ts --lane agent1 --layer durability`; held reports
+`reports/agent1/bench/2026-08-12T00-45-51-300Z-durability.json`,
+`2026-08-12T00-46-21-631Z-durability.json`,
+`2026-08-12T00-46-36-151Z-durability.json`; failed guard reports
+`2026-08-12T00-42-54-499Z`, `00-44-05-232Z`, `00-45-21-652Z`; commit this cycle.

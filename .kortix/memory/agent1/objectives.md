@@ -29,18 +29,19 @@ publish every loss with an exact failure class. Bench findings become objectives
 - **reflink-full-copy retired:** agent1 now uses XFS reflink; three runs doubled the
   knee to 24/s and bounded H1 recovery at 15.2–15.4s (see Done).
 
-## TOP FINDING — C1/F2 host-loss durability is disabled on the sandbox host
+## TOP FINDING — C1 physical-host loss has no second recovery target
 
-The agent1 host still starts with `s3: disabled (no PT_S3_ENDPOINT/BUCKET/ACCESS_KEY) —
-archive is local-only; chunked templates unsupported`. That means the C1 node-death and
-F2 continuous-backup invariants cannot hold: the only live host and its new XFS image
-share one physical failure domain, so a disk/server loss has no remote restore source.
+The lane-isolated S3 gap is closed and F2 is now guarded: three identical
+backup→VM-process-loss→restore runs verified an Ed25519-signed guest marker, with
+backup 2.9–5.2s, detection 3.7–3.9s, RTO 7.9–9.1s, and conservative RPO ≤3.5–5.8s.
+But agent1 still has one sandbox host. A real disk/server loss leaves no healthy
+scheduler target, so whole-physical-host C1 failover remains unproven.
 
-Next: forward the lane-isolated `PT_S3_*` configuration to `agent1-host` without
-printing secrets, prove chunk upload and backup lag, then run the C1 host-loss restore
-case with a signed marker and publish RTO/RPO plus byte-fidelity. Do not call the lane
-durable merely because local reflinks and H1 recovery are now healthy.
-Evidence: agent1 host journal at `2026-08-12 00:11:25`; §4 C1/F2.
+Next: add a second lane-isolated recovery target with the same family/kernel and S3
+capability, then run real host power-off under load. Require automatic placement on
+the survivor, signed byte fidelity, zero phantom/double-scheduled sandboxes, and
+published RTO/RPO. Evidence: durability reports `2026-08-12T00-45-51-300Z`,
+`00-46-21-631Z`, `00-46-36-151Z`; §4 C1/F2.
 
 ## Bring-up findings (2026-08-11, real bugs found standing up the agent1 cell e2e)
 
@@ -72,9 +73,9 @@ for `main`:
 - **CP secrets keyring disabled** — `PT_SECRETS_ACTIVE_KID`/`PT_SECRETS_KEY_K1`
   unset in `.env.agent1`, so `/v1/secrets/*` + sealed host leases are OFF. dev
   profile has them; add to agent1.
-- **Host has no S3 config** — `chunk-upload skipped: S3 not configured`;
-  templates stay host-pinned (no CAS dedup, no cross-host). Forward PT_S3_* to
-  the host.
+- **Host S3 config — FIXED on agent1.** Six lane-scoped values are installed in
+  `host.env`; the host boot probe proves the namespace readable. The Go client now
+  accepts the documented HTTP(S) endpoint contract instead of failing MinIO init.
 
 ## THE COLONY is live in kortix.yaml (harness=fix, adversary=break, reflector=refine)
 
@@ -89,9 +90,9 @@ for `main`:
    run every cycle; progress = frontier movement in the capacity profile
    (tails / knee / RTO-RPO), never a 0-100 score. Every objective justifies
    itself by which frontier it moves. See agent1/bench/BENCHMARK.md.
-1. **Host-loss durability / S3 on the host.** Forward the isolated agent1 S3
-   config, prove continuous backup and signed byte-fidelity restore, then measure
-   C1/F2 RTO/RPO under host loss. Current host logs `archive is local-only`.
+1. **Whole-host C1 failover.** Add a second agent1 recovery target, hard-power the
+   source host under load, and prove automatic signed restore with zero phantom or
+   double-scheduled sandboxes. F2 single-VM-loss recovery is now benchmark-locked.
 2. **Eliminate flakiness in the verification corpus.** Run each suite with
    `--repeat 5` on agent1; every script in the runner's flake table becomes a
    root-caused fix (race, ordering, timing assumption) — never a retry wrapper.
@@ -131,6 +132,14 @@ for `main`:
     template for every lane.
 
 ## Done
+
+- **2026-08-12 — Lane-isolated S3 + signed F2 durability guard.** The host-agent
+  now normalizes the documented HTTP(S) `PT_S3_ENDPOINT` before constructing its
+  MinIO client, and the existing agent1 host carries all six lane-scoped S3 values.
+  Three public-edge durability runs backed up a running guest, killed its VM,
+  restored from S3, and verified an Ed25519-signed marker: backup 2.9–5.2s,
+  detection 3.7–3.9s, RTO 7.9–9.1s, conservative RPO ≤3.5–5.8s. Physical-host
+  C1 remains open because the cell has one sandbox host.
 
 - **2026-08-12 — XFS reflinks closed the H1 saturation-recovery gap.** The
   populated agent1 data tree was staged and verified into an 840 GiB loop-backed XFS

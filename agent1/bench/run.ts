@@ -5,6 +5,7 @@
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer liveness
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer l1 [--samples 8] [--hold 12]
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill
+//   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer durability
 //
 // PT_TOKEN is a lane API token (admin token works). PT_API_URL overrides the lane URL.
 
@@ -60,6 +61,12 @@ if (layer === "liveness") {
   write("chaos", rep);
   console.log(`\nL3 chaos — ${rep.case}: recovery=${rep.recoverySec}s requests_failed_during=${rep.failedDuring} invariant(zero-lost)=${rep.invariantHeld ? "HELD" : "VIOLATED"}`);
   process.exit(rep.invariantHeld ? 0 : 1);
+} else if (layer === "durability") {
+  const { runDurability } = await import("./durability.ts");
+  const rep = await runDurability(p, lane, api, process.env.PT_TOKEN);
+  write("durability", rep);
+  console.log(`\nL3 durability — ${rep.case}: backup=${rep.backupSec}s detection=${rep.detectionSec}s RTO=${rep.rtoSec}s RPO=${rep.rpoSec}s signed-marker=${rep.signedMarkerVerified ? "VERIFIED" : "FAILED"} invariant=${rep.invariantHeld ? "HELD" : "VIOLATED"}`);
+  process.exit(rep.invariantHeld ? 0 : 1);
 } else {
-  console.error(`unknown layer ${layer} (liveness|l1|chaos)`); process.exit(2);
+  console.error(`unknown layer ${layer} (liveness|l1|chaos|durability)`); process.exit(2);
 }
