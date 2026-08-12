@@ -102,8 +102,18 @@ full with up to 62 create commands in progress while only 0–4 sandboxes were r
 real CPU peaked at just 43.2%. The host's data directory is ext4, so all 968 observed
 1 GiB clone attempts fell back to full copies: p50 4.406s, p95 14.922s, max 17.855s.
 This attributes the recovery failure to concurrent full-copy storage amplification,
-not CPU saturation or unreconciled ticket leakage. The next champion/challenger is a
-reflink-capable XFS data directory, followed by the same BENCH_VERSION 2 run.
+not CPU saturation or unreconciled ticket leakage.
+**Saturation-recovery champion (2026-08-12):** migrated the stock RAID1/ext4 host's
+populated data tree to an 840 GiB loop-backed XFS filesystem with `reflink=1`, retaining
+the 435 MiB underlying ext4 tree and prior fstab as rollback state. Three identical
+public-edge BENCH_VERSION 2 runs each moved the knee from 12/s to 24/s and recovered
+the sustained 16/s pre-knee load in 15.4s, 15.2s, and 15.2s. All pre-knee stages were
+error-free; all 776 saturation failures were graceful HTTP 503 capacity refusals.
+Across the experiment, 3,420 clone samples had p50 1.242s / p95 3.913s / max 4.341s
+and zero reflink refusals, versus ext4 p50 4.406s / p95 14.922s / max 17.855s. Cold,
+exec, fork, snapshot, file-read, and waited stop/start profiles retained correctness
+and showed no consistent latency regression. H1 recovery is now held on this one-host
+substrate; native XFS remains the preferred no-loop layout for future hosts.
 
 ## 7. Credibility — the proof (or it's benchmarketing)
 

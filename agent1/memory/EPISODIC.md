@@ -188,3 +188,24 @@ evidence: command `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun
 agent1/bench/run.ts --lane agent1 --layer l1`; report
 `reports/agent1/bench/2026-08-11T23-58-58-233Z-l1.json`; `bun test agent1/bench` =
 10 pass / 0 fail; host `findmnt -T /var/platinum/data` = `/dev/md1 ext4`; commit this cycle.
+
+### 2026-08-12 02:22 · Replaced ext4 full copies with XFS reflinks and closed H1 recovery
+what: quiesced the zero-VM agent1 host, created an 840 GiB loop-backed XFS filesystem
+with `reflink=1` on its stock RAID1/ext4 root, staged and verified the existing data,
+installed the durable fstab mount, and restarted the host-agent. Kept the original
+435 MiB ext4 tree hidden beneath the mount plus an fstab backup for immediate rollback.
+Added the same fail-closed populated-tree migration to `infra/01-bootstrap.sh` so an
+older host cannot silently hide its data when adopting the fallback.
+why: the instrumented champion proved every 1 GiB clone fell back to a full copy and
+kept all 60 capacity tickets occupied for longer than the 120s recovery bound. H1's
+zero-corruption plus bounded-recovery invariant could not be claimed on ext4.
+outcome: kept after three identical public-edge BENCH_VERSION 2 runs. All three moved
+the knee from 12/s to 24/s and recovered sustained 16/s load in 15.4s / 15.2s / 15.2s;
+all 776 overload failures were graceful HTTP 503s. Across 3,420 host clone samples,
+p50/p95/max fell from 4.406s/14.922s/17.855s to 1.242s/3.913s/4.341s with zero reflink
+refusals. The final liveness probe passed; public health was 200; host-agent was active;
+zero VM dirs and zero hypervisors remained. `bun test agent1/bench` passed 10/10.
+evidence: before `reports/agent1/bench/2026-08-11T23-58-58-233Z-l1.json`; after
+`reports/agent1/bench/2026-08-12T00-11-43-600Z-l1.json`,
+`2026-08-12T00-15-10-433Z-l1.json`, and `2026-08-12T00-18-25-389Z-l1.json`;
+mount `/dev/loop0 xfs reflink=1`; commit this cycle.

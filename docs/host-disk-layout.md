@@ -79,6 +79,11 @@ placement once `disk_allocated` hit the sliver); a bootstrap re-run grows it onl
 This uses everything the install exposes — but RAID1 mirrors the disk, so that's only ~half
 the raw capacity. **Reclaiming the mirrored half = reinstall with layout (A).**
 
+On an older host that already has data directly in `/var/platinum/data`, bootstrap migrates
+the tree through a temporary XFS mount and byte-verifies it before installing the final mount.
+It fails closed if the host-agent/Cloud Hypervisor is still active or if both the old tree and
+the loop image contain data: drain and stop the host first; never merge two live data roots.
+
 ### Growing an existing layout-(B) host online (non-destructive)
 ```
 truncate -s <N>G /var/platinum/data.xfs

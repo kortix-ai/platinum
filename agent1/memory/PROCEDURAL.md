@@ -70,8 +70,12 @@ bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rat
 - `PT_VSOCK_PROXY_CA` is a **file path**, not the PEM content.
 - Provision hosts in **secure mode** (no `PT_ADMIN_TOKEN`) — shared admin token is refused for host auth.
 - Caddy origin must use a **Cloudflare Origin Certificate**, not `tls internal` (525 under load).
-- `/var/platinum/data` on ext4 = reflink-refused full-copy on every clone → caps the knee.
-  Put it on XFS reflink.
+- `/var/platinum/data` on ext4 = reflink-refused full-copy on every clone and failed H1
+  recovery. On a stock whole-disk Scaleway install, drain/stop the host-agent and use
+  the loop-backed XFS fallback. Stage-copy and verify any populated ext4 tree before
+  mounting over it; preserve the underlying tree and fstab backup until later cleanup.
+  `01-bootstrap.sh` now refuses this migration while host workloads are active or when
+  both data roots are populated. Current agent1 mount: 840 GiB XFS loop, `reflink=1`.
 - Public REST lifecycle waits are query parameters (`wait_for_state` and
   `wait_timeout_ms`), not SDK-style camelCase JSON fields. A body-only wait returns the
   transitional state immediately and can make the next lifecycle operation race into 409.

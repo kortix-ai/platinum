@@ -205,6 +205,40 @@ else
       mkfs.xfs -m reflink=1 -f "$DATA_IMG" >/dev/null
       ok "Created ${DATA_SIZE_GB} GB xfs loop image (reflink=1; no native data vol present)"
     fi
+
+    # A re-run on an older host can find real templates/CAS state directly on the
+    # ext4 root at /var/platinum/data. Mounting the loop image over that directory
+    # without copying it first makes the state disappear. Stage the XFS image at a
+    # sibling mount, copy and byte-verify the old tree, then make the final mount.
+    # Refuse a live migration: sockets and changing VM disks cannot be copied safely.
+    if find /var/platinum/data -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
+      if systemctl is-active --quiet platinum-host-agent 2>/dev/null || \
+         pgrep -f '[/]cloud-hypervisor' >/dev/null 2>&1; then
+        echo "Refusing to migrate populated /var/platinum/data while sandbox workloads are active." >&2
+        echo "Drain the host, stop platinum-host-agent, and re-run bootstrap." >&2
+        exit 1
+      fi
+
+      data_stage=$(mktemp -d /var/platinum/.data-xfs-migrate.XXXXXX)
+      cleanup_data_stage() {
+        mountpoint -q "$data_stage" && umount "$data_stage"
+        rmdir "$data_stage" 2>/dev/null || true
+      }
+      trap cleanup_data_stage EXIT
+      mount -o loop,noatime,nodiratime "$DATA_IMG" "$data_stage"
+
+      if find "$data_stage" -mindepth 1 -maxdepth 1 ! -name lost+found -print -quit | grep -q .; then
+        echo "Refusing to merge populated ext4 and XFS data trees; inspect $DATA_IMG manually." >&2
+        exit 1
+      fi
+      cp -a /var/platinum/data/. "$data_stage"/
+      diff -qr --exclude=lost+found /var/platinum/data "$data_stage" >/dev/null
+      sync
+      cleanup_data_stage
+      trap - EXIT
+      ok "Migrated existing /var/platinum/data into the XFS loop image (verified)"
+    fi
+
     grep -q "$DATA_IMG /var/platinum/data " /etc/fstab || \
       echo "$DATA_IMG /var/platinum/data xfs loop,defaults,noatime,nodiratime 0 0" >> /etc/fstab
     mount /var/platinum/data || mount -o loop "$DATA_IMG" /var/platinum/data

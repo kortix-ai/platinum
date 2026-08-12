@@ -26,39 +26,21 @@ publish every loss with an exact failure class. Bench findings become objectives
 - **stop_start false failure retired:** the driver sent SDK-style wait fields in the
   JSON body although the public REST contract takes query parameters. Corrected L1 is
   4/4 green at p50 1.057s / p99 1.352s (commit `70426ef9`).
-- **reflink-full-copy caps the knee** (data dir not XFS reflink) — efficiency frontier.
+- **reflink-full-copy retired:** agent1 now uses XFS reflink; three runs doubled the
+  knee to 24/s and bounded H1 recovery at 15.2–15.4s (see Done).
 
-## TOP FINDING — H1 recovery RTO exceeds the 120s bound under continued load
+## TOP FINDING — C1/F2 host-loss durability is disabled on the sandbox host
 
-BENCH_VERSION 2 now measures recovery inside every saturated L1 run instead of
-inferring it from a later liveness request. The first live public-edge run reached a
-12/s knee. Its last healthy pre-knee stage sustained 8/s with p99 3.768s, goodput
-6.20/s, and zero errors. After the 12/s and 16/s saturation stages, six consecutive
-windows continued offering 8/s for the full recovery interval. None returned p99 and
-goodput within the fixed 25% tolerance with error rate no worse than baseline before
-120s. The last
-window ended at 121.7s with p99 5.079s versus the 4.710s limit; the worst reached p99
-16.515s, goodput 3.26/s, and six graceful HTTP 503 refusals. One teardown item was
-reaped and an independent create→exec→delete liveness check passed, so the lane is
-usable but full capacity recovery remains unproven.
+The agent1 host still starts with `s3: disabled (no PT_S3_ENDPOINT/BUCKET/ACCESS_KEY) —
+archive is local-only; chunked templates unsupported`. That means the C1 node-death and
+F2 continuous-backup invariants cannot hold: the only live host and its new XFS image
+share one physical failure domain, so a disk/server loss has no remote restore source.
 
-Instrumented reproduction has now isolated the mechanism. The second live run again
-reached a 12/s knee, then failed all five continued-load recovery windows through
-133.1s (last p99 20.185s). Phase-tagged telemetry showed all 60 tickets repeatedly
-allocated with up to 62 create commands in progress but only 0–4 running sandboxes;
-real host CPU peaked at 43.2%, so this was neither real-CPU exhaustion nor a retained
-ticket after completion. The agent1 host is ext4 and its journal recorded 968 failed
-reflink attempts: every 1 GiB rootfs clone became a full copy, with p50 4.406s, p95
-14.922s, and max 17.855s. Copy latency grew under concurrency and kept provisioning
-occupying every ticket during each recovery window.
-
-Next: make `/var/platinum/data` a durable reflink-capable XFS mount on agent1 without
-losing template or sandbox state, prove reflink behavior directly, then rerun the exact
-BENCH_VERSION 2 command. Keep only if recovery returns within 120s and the knee/tails do
-not regress; otherwise restore the prior mount and record the failed experiment.
-Evidence: baseline `reports/agent1/bench/2026-08-11T23-44-40-884Z-l1.json`;
-instrumented `reports/agent1/bench/2026-08-11T23-58-58-233Z-l1.json`; commits
-`dd20e0a8` and this cycle's commit.
+Next: forward the lane-isolated `PT_S3_*` configuration to `agent1-host` without
+printing secrets, prove chunk upload and backup lag, then run the C1 host-loss restore
+case with a signed marker and publish RTO/RPO plus byte-fidelity. Do not call the lane
+durable merely because local reflinks and H1 recovery are now healthy.
+Evidence: agent1 host journal at `2026-08-12 00:11:25`; §4 C1/F2.
 
 ## Bring-up findings (2026-08-11, real bugs found standing up the agent1 cell e2e)
 
@@ -83,10 +65,10 @@ for `main`:
 - **`PT_VSOCK_PROXY_CA` is a FILE PATH, not cert content** — setting it to the
   PEM string gave the CP `ENAMETOOLONG` on cert republish → no vsock trust →
   no secrets. Must point at a file the /vsock-cert endpoint appends to.
-- **`/var/platinum/data` not reflink-capable** on the EM box (ext4) — now proven
-  as the H1 recovery root cause above. Every rootfs clone falls back to full
-  byte-copy; the instrumented run measured p95 14.922s for a 1 GiB copy while
-  all 60 tickets filled. Set up XFS reflink=1 data dir and rerun BENCH_VERSION 2.
+- **`/var/platinum/data` not reflink-capable — FIXED on agent1.** The stock ext4
+  tree now lives on an 840 GiB loop-backed XFS mount with `reflink=1`; three live
+  runs doubled the knee to 24/s and recovered in 15.2–15.4s. Native XFS remains
+  preferred for future hosts; see Done.
 - **CP secrets keyring disabled** — `PT_SECRETS_ACTIVE_KID`/`PT_SECRETS_KEY_K1`
   unset in `.env.agent1`, so `/v1/secrets/*` + sealed host leases are OFF. dev
   profile has them; add to agent1.
@@ -107,45 +89,58 @@ for `main`:
    run every cycle; progress = frontier movement in the capacity profile
    (tails / knee / RTO-RPO), never a 0-100 score. Every objective justifies
    itself by which frontier it moves. See agent1/bench/BENCHMARK.md.
-1. **Eliminate flakiness in the verification corpus.** Run each suite with
+1. **Host-loss durability / S3 on the host.** Forward the isolated agent1 S3
+   config, prove continuous backup and signed byte-fidelity restore, then measure
+   C1/F2 RTO/RPO under host loss. Current host logs `archive is local-only`.
+2. **Eliminate flakiness in the verification corpus.** Run each suite with
    `--repeat 5` on agent1; every script in the runner's flake table becomes a
    root-caused fix (race, ordering, timing assumption) — never a retry wrapper.
    Evidence: `verify/` has no flake tracking at all today.
-2. **Port hardcoded scripts to lane parameters.** `infra/fault-inject.sh`,
+3. **Port hardcoded scripts to lane parameters.** `infra/fault-inject.sh`,
    `infra/evidence.sh` and others pin prod host ids/aliases (`pt-h1`,
    `host_01KRH0M…`); the runner skips them as `needs-lane-param`. Ported =
    runs green on agent1 with `PT_VERIFY_LANE` set.
-3. **CP watchdog.** The 2026-08-08 SEV-1 (`reports/incidents/`) wedged alive:
+4. **CP watchdog.** The 2026-08-08 SEV-1 (`reports/incidents/`) wedged alive:
    `Restart=always` never fired. Add `WatchdogSec` + sd_notify to
    `platinum-control-plane@.service`, prove on agent1 with
    `infra/fault-inject.sh` (once lane-ported) that a wedged CP self-heals.
-4. **Postgres durability on the lane.** Unreplicated PG, no WAL archive
+5. **Postgres durability on the lane.** Unreplicated PG, no WAL archive
    (RPO hours — prod-readiness B3). Stand up WAL archiving to the lane's S3
    namespace on agent1, prove point-in-time restore end-to-end, write the
    runbook.
-5. **72h soak with zero downtime.** `infra/zdt-probe` running continuously
+6. **72h soak with zero downtime.** `infra/zdt-probe` running continuously
    against agent1 through deploys, host drains, fault injection; any blip is
    a finding.
-6. **Scale envelope.** `scale` suite: find the saturation knee, tune
+7. **Scale envelope.** `scale` suite: find the saturation knee, tune
    `PT_CPU_OVERCOMMIT` / `PT_HOST_CPU_REFUSE_PCT` with data, document
    sandboxes-per-host at p95 targets. The claim "scales infinitely" becomes
    a measured curve plus a host-add procedure proven on the lane.
-7. **Compat parity green.** `verify/compat/run.sh` (real e2b + Daytona SDKs)
+8. **Compat parity green.** `verify/compat/run.sh` (real e2b + Daytona SDKs)
    fully green on agent1; every gap becomes a compat fix proposal for `main`.
-8. **Disk-fill spawn guardrail.** Documented gap: disk is tracked, not
+9. **Disk-fill spawn guardrail.** Documented gap: disk is tracked, not
    enforced; a full host still accepts spawns. Design + prove on agent1.
-9. **Alert independence.** alert-cron runs on the box it monitors (shared
+10. **Alert independence.** alert-cron runs on the box it monitors (shared
    fate — proven blind in the 2026-08-08 incident). Move lane alerting off-box.
-10. **Coverage to 100%.** `bun agent1/bench/coverage.ts` is the matrix —
+11. **Coverage to 100%.** `bun agent1/bench/coverage.ts` is the matrix —
     56% probed (9 bench + 20 verify of 52 flows), 11 missing,
     12 partial. Every cycle that adds a probe moves a flow up; every limits
     run that finds a new failure mode adds a flow. Method: `agent1/METHOD.md`
     (autoresearch loop — one change, fixed measure, keep or revert).
-11. **Codify Caddy/DNS.** Prod Caddyfile is hand-maintained and drifts; the
+12. **Codify Caddy/DNS.** Prod Caddyfile is hand-maintained and drifts; the
     lane's Caddyfile + DNS records live in-repo from day one — make that the
     template for every lane.
 
 ## Done
+
+- **2026-08-12 — XFS reflinks closed the H1 saturation-recovery gap.** The
+  populated agent1 data tree was staged and verified into an 840 GiB loop-backed XFS
+  mount with `reflink=1`; the underlying 435 MiB ext4 tree and prior fstab remain as
+  rollback state. Three identical public-edge BENCH_VERSION 2 runs all moved the knee
+  from 12/s to 24/s and recovered sustained 16/s load in 15.4s / 15.2s / 15.2s.
+  All 776 past-knee failures were graceful HTTP 503s. Across 3,420 clone samples,
+  p50/p95/max improved from 4.406s/14.922s/17.855s to 1.242s/3.913s/4.341s with
+  zero reflink refusals. Reports: `2026-08-12T00-11-43-600Z-l1.json`,
+  `2026-08-12T00-15-10-433Z-l1.json`, `2026-08-12T00-18-25-389Z-l1.json`.
 
 - **2026-08-12 — H1 saturation recovery became an explicit RTO guard.**
   BENCH_VERSION 2 sustains the last healthy pre-knee offered rate after the ramp and
