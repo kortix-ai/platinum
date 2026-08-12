@@ -1354,3 +1354,10 @@ after `reports/agent1/verify/2026-08-12T20-32-37-349Z-rateLimits.json`; regressi
 agent1 --suite rateLimits --repeat 5`, the same with `--suite smoke --repeat 5`, and
 `bun agent1/bench/run.ts --lane agent1 --layer liveness`. No dev/staging/prod branch,
 host, API, environment, secret, or deployment was touched.
+
+closeout: committed and pushed only `agent1` through `7a439cdb`. The product-bearing
+environment commit remains exact-SHA deployed and proven as `a51b11da`; the closeout
+commit contains benchmark classification, retained reports, and synchronized memory.
+The local pre-commit hook reported that `gitleaks` is not installed, so the push-triggered
+CI Secret Scan remains authoritative. No main/staging/prod branch, host, API, environment,
+secret, or deployment was touched.
