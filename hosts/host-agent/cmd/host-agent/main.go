@@ -3802,8 +3802,17 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		// --reflink=ALWAYS first, then fall back. `auto` silently degrades to a
 		// full byte copy when reflink is unavailable, with no error and no log —
 		// so a 20 GiB template becomes a multi-minute read+write that looks
-		// identical to a slow reflink. A 767-second cloneRootfs was observed on
-		// prod 2026-08-09 and this is the only path that explains it.
+		// identical to a slow reflink.
+		//
+		// THE 767-SECOND CLAIM THAT USED TO SIT HERE IS WITHDRAWN. It said a
+		// 767s cloneRootfs on 2026-08-09 was "the only path that explains it".
+		// 2026-08-12 measurement contradicts that: all three data roots are XFS
+		// reflink=1, `reflink REFUSED` has never fired since it began emitting
+		// (2026-08-10), and a real warm fork's rootfs measures 354 of 401 extents
+		// SHARED — a byte copy shares none. The max cp= actually in the journals
+		// is 296,392ms, not 767s. Long clones here are CONTENTION, which the
+		// gate below now bounds; the fallback stays for the reason in the next
+		// paragraph, not for that one.
 		//
 		// The fallback is DELIBERATE, not defensive theatre: not every data root
 		// is guaranteed reflink-capable (see feat/reflink-capability-provisioning),

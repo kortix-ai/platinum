@@ -792,8 +792,14 @@ func verifyGuestOnIP(sandboxID, newIP, newMac string, deadline time.Duration) er
 // The cold arm keeps a loud FALLBACK where this refuses, and the asymmetry is
 // deliberate rather than inconsistent: cold boot is its own last resort, so a
 // spawn that works slowly must not become a spawn that fails. This path has a
-// better last resort that the control plane already takes — a host that does not
-// carry the snapshot spawns COLD instead (api/sandboxes.ts), and the cold arm
+// better last resort — but be precise about WHO takes it and WHEN, because the
+// two halves of this paragraph used to disagree. hostHasSnapshot
+// (api/sandboxes.ts) is a PLACEMENT-time check: a host that does not carry the
+// snapshot is never sent the warm fork and spawns COLD instead. There is NO
+// failure-time cold retry — sandbox.restore_clone is maxAttempts:1 and a
+// failure sets failed-start. So on a data root that cannot reflink, the
+// customer eats hard failed-starts until an operator drops the snapshot; that
+// is the intended outcome of failing loudly, not an automatic recovery. The cold arm
 // clones the smaller file: hostCommandPolicy records 20 GiB CAS / 50 GiB rootfs
 // for tpl_01KZQFF8GS…, and node-1 has that snapshot's rootfs-template.ext4 at
 // 53,687,091,200 bytes. A host that cannot reflink cannot serve the warm fork in
@@ -824,9 +830,15 @@ func verifyGuestOnIP(sandboxID, newIP, newMac string, deadline time.Duration) er
 // clone ratchets the cap down until every spawn on this host blocks for ever,
 // which is strictly worse than having no gate.
 func cloneForkRootfs(src, dst string) (int64, error) {
+	// t0 BEFORE the acquire, deliberately. main.go's cp= starts its clock before
+	// its own acquire, so timing only the copy here would make the two numbers
+	// mean different things in one journal — and would make the gate this change
+	// just added INVISIBLE, hiding queue wait inside ch= next to jail setup and
+	// the CH spawn. That ambiguity is exactly what splitting clone= out of ch=
+	// was meant to remove.
+	t0 := time.Now()
 	cloneGate.acquire(false)
 	defer cloneGate.release(false)
-	t0 := time.Now()
 	out, err := exec.Command("cp", "--reflink=always", src, dst).CombinedOutput()
 	if err != nil {
 		return 0, fmt.Errorf("fork reflink rootfs: reflink unavailable for %s (%w: %s) — refusing a "+
