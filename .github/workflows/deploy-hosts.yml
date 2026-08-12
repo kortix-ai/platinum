@@ -36,6 +36,8 @@ on:
       - 'infra/deploy-hosts.sh'
       - 'infra/restart-edge-proxy.sh'
       - 'infra/scripts/host-install.sh'
+      - 'infra/scripts/count-host-long-ops.sh'
+      - 'infra/test/count-host-long-ops.test.sh'
       - 'infra/scripts/verify-fleet-list.sh'
       - 'infra/test/verify-fleet-list.test.sh'
       - 'infra/scripts/ensure-host-netfilter.sh'
