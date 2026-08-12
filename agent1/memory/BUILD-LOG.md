@@ -585,4 +585,5 @@ agent1/run-verify.ts --lane agent1 --suite compat --repeat 5`; final report
 `fb511814`, `244ba9f7`, `e4bc26d7`, `b6427e80`; CP workflows `31580360824`,
 `31581307174`, `31581995770`; host workflow `31584416393`. Three historical archive
 commands created by the rejected verifier remained inside their declared 1800-second
-visibility window at the final audit; no row was edited, and no new stale row was created.
+visibility window before the post-fix proof; no row was edited. They later converged
+naturally, and the final audit found zero pending/in-progress or newly failed commands.
