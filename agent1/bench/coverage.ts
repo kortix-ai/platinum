@@ -30,7 +30,7 @@ export const FLOWS: Flow[] = [
   { area: "state", flow: "fork (warm CoW)", status: "bench", probe: "bench:fork_warm_ms" },
   { area: "state", flow: "snapshot", status: "bench", probe: "bench:snapshot_ms" },
   { area: "state", flow: "clone from snapshot", status: "missing" },
-  { area: "state", flow: "backup → host-loss restore", status: "bench", probe: "bench:durability c1-f2-backup-restore", notes: "signed byte-fidelity + RTO/RPO automated on agent1; physical-host loss remains partial until a second recovery target exists" },
+  { area: "state", flow: "backup → host-loss restore", status: "bench", probe: "bench:physical-host-loss c1-physical-host-loss", notes: "real Elastic Metal power-off → automatic survivor restore with signed byte-fidelity + RTO/RPO" },
   { area: "state", flow: "snapshot signature verification", status: "partial", probe: "apps/api snapshotSig tests", notes: "no live tamper probe" },
   { area: "state", flow: "volumes create/attach/mount/detach", status: "partial", probe: "verify/p1 waves", notes: "single-attach contract; no failure-mode probe" },
   { area: "state", flow: "CAS archive/restore + GC", status: "verify", probe: "verify/cas-stress.sh" },

@@ -237,3 +237,38 @@ agent1/bench/run.ts --lane agent1 --layer durability`; held reports
 `2026-08-12T00-46-21-631Z-durability.json`,
 `2026-08-12T00-46-36-151Z-durability.json`; failed guard reports
 `2026-08-12T00-42-54-499Z`, `00-44-05-232Z`, `00-45-21-652Z`; commit this cycle.
+
+### 2026-08-12 03:56 · Added a second recovery host and proved real physical-host C1 failover
+what: provisioned and protected `agent1-host-2`, an identical lane-isolated
+EM-B130E-NVMe-64G survivor, then installed the current host agent, Cloud Hypervisor
+fork, XFS reflink data dir, S3 credentials, secure per-host identity, direct CP route,
+trusted vsock/sealing channel, and edge proxy. The first survivor liveness attempt
+found a legacy base template pinned to `agent1-host`; chunkified that template into
+the lane S3 CAS and proved create→exec with the source host agent stopped. Added
+BENCH_VERSION 4 `physical-host-loss`: signed guest backup → real Scaleway source
+server stop → production loss detector/reconciler → automatic restore on survivor →
+signed-byte verification → source power-on cleanup.
+why: VM-process loss proved the restore code but not loss of a disk/server. A real C1
+claim required a separate physical target and provider-level source power removal.
+outcome: kept. The real power-off run held the hard invariant: backup 5.4s, host-loss
+detection 318s, automatic restore-to-exec RTO 620.1s, RPO 5.5s, signed marker verified,
+and placement moved from `host_01KZSS3M…` to `host_01KZRWCBE…`. The source server was
+powered on; after one provider reboot cycle it reconverged `ready`, and both hosts were
+active with zero sandboxes. Final public create→exec and `/health` passed. The next
+frontier is safely reducing the policy-dominated ~10-minute RTO. A preflight negative
+result is retained: before chunkify, stopping the source agent yielded an honest 503
+with `pinned_host`; after chunkify the identical probe passed on the survivor.
+Fresh-host verification also reproduced an installer-ordering gotcha: bootstrap's
+nftables reload replaced the earlier iptables-nft :18048 allow rule, leaving host-2
+heartbeat-ready but `proxy_reachable=false` after reboot. Persisting a CP-IP allow rule
+in `inet platinum_filter input` restored the control channel; this remains a ranked
+one-shot-provisioner fix rather than being hidden as a successful bring-up.
+The same post-power-cycle audit caught `pt-br0` absent while the agent still reported
+ready; the selected create failed cleanly at `setupTAP`. Running `03-network.sh` and
+enabling `platinum-network` restored the persistent bridge, and an identical public
+create→exec liveness probe passed. This installer gap is documented and ranked.
+evidence: command `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun
+agent1/bench/run.ts --lane agent1 --layer physical-host-loss`; held report
+`reports/agent1/bench/2026-08-12T01-33-25-904Z-physical-host-loss.json`; failed
+injection-transport guard `2026-08-12T01-32-56-897Z-physical-host-loss.json` (no fault
+issued); `bun test agent1/bench` = 10 pass / 0 fail; final liveness PASS; commit this cycle.

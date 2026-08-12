@@ -38,7 +38,8 @@ Source of truth for everything Marko asked + build status. Update continuously.
 ## Open findings (from the loop, ranked) — mirror of .kortix/memory/agent1/objectives.md
 - ✅ stop_start "bug" was a benchmark measurement error (REST wants query params) — fixed + guarded (cycle 1)
 - ✅ Post-saturation recovery failure → root-caused to ext4 full-copy → fixed with XFS reflink; knee 12→24/s (cycles 2–5)
-- 🔨 C1/F2 host-loss durability: agent1-host has no remote S3 backup → node death = data loss (next, cycle 6+)
+- ✅ C1/F2 physical-host loss: second protected host + CAS-portable template; real metal power-off restored signed bytes on survivor (RTO 620.1s / RPO 5.5s)
+- ⏳ Tighten C1 RTO safely: current ~620s is dominated by the 5m lost detector + host-loss grace; preserve false-kill protection
 - ⏳ CP watchdog (WatchdogSec/sd_notify) — 2026-08-08 SEV-1 class
 - ⏳ DB PITR / WAL archive; disk-fill spawn guardrail; alert independence; codify Caddy/DNS
 - ⏳ Close the platform↔public gap (the CF→origin 525 under bursty concurrency)

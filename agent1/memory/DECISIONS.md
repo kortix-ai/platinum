@@ -40,3 +40,8 @@ it. Amend status in place when a decision changes; keep the trail.
 - **2026-08-12 · Adopt sessionboard's memory rules for agent1** — repo-as-source-of-truth,
   numbered-amendable RULES, DECISIONS log, TASKS tracker, HISTORY + verbatim PROMPTS,
   document-everything-immediately. 🔨 (this change)
+- **2026-08-12 · Keep a second protected, same-family agent1 recovery host and require
+  CAS-portable templates before C1 tests** — a healthy second host provided no failover
+  while the only base template remained pinned to the builder. Chunkifying the template
+  made survivor placement work; real source-metal power-off then restored signed bytes
+  automatically at RTO 620.1s / RPO 5.5s. ✅

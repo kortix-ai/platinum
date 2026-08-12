@@ -29,19 +29,18 @@ publish every loss with an exact failure class. Bench findings become objectives
 - **reflink-full-copy retired:** agent1 now uses XFS reflink; three runs doubled the
   knee to 24/s and bounded H1 recovery at 15.2–15.4s (see Done).
 
-## TOP FINDING — C1 physical-host loss has no second recovery target
+## TOP FINDING — C1 recovery holds, but RTO is 620.1s
 
-The lane-isolated S3 gap is closed and F2 is now guarded: three identical
-backup→VM-process-loss→restore runs verified an Ed25519-signed guest marker, with
-backup 2.9–5.2s, detection 3.7–3.9s, RTO 7.9–9.1s, and conservative RPO ≤3.5–5.8s.
-But agent1 still has one sandbox host. A real disk/server loss leaves no healthy
-scheduler target, so whole-physical-host C1 failover remains unproven.
+The second protected same-family recovery host is live, the base template is portable
+through S3 CAS, and BENCH_VERSION 4 now powers off the actual source Elastic Metal
+server. The first real run restored signed bytes automatically on the survivor:
+backup 5.4s, detection 318s, RTO 620.1s, RPO 5.5s. The hard invariant held, but a
+10-minute recovery is the next reliability frontier.
 
-Next: add a second lane-isolated recovery target with the same family/kernel and S3
-capability, then run real host power-off under load. Require automatic placement on
-the survivor, signed byte fidelity, zero phantom/double-scheduled sandboxes, and
-published RTO/RPO. Evidence: durability reports `2026-08-12T00-45-51-300Z`,
-`00-46-21-631Z`, `00-46-36-151Z`; §4 C1/F2.
+Next: safely reduce detection/failover RTO while preserving the fleet-blackout and
+false-kill protections. Measure at least three identical real-metal runs before
+locking a new bound. Evidence: `reports/agent1/bench/2026-08-12T01-33-25-904Z-physical-host-loss.json`;
+§4 C1/F2.
 
 ## Bring-up findings (2026-08-11, real bugs found standing up the agent1 cell e2e)
 
@@ -76,6 +75,15 @@ for `main`:
 - **Host S3 config — FIXED on agent1.** Six lane-scoped values are installed in
   `host.env`; the host boot probe proves the namespace readable. The Go client now
   accepts the documented HTTP(S) endpoint contract instead of failing MinIO init.
+- **Fresh-host vsock firewall ordering — reproduced and contained on host-2.**
+  `setup-vsock-rpc.sh` opened :18048, then the bootstrap nftables reload replaced
+  the iptables-nft rule and the host remained heartbeat-ready but
+  `proxy_reachable=false`. A CP-IP allow rule in `inet platinum_filter input`
+  restored reachability. Fold the ordering/persistence fix into the installer.
+- **Fresh-host network bridge persistence — reproduced and contained on host-2.**
+  After the C1 power cycle the host heartbeated ready, but `pt-br0` was absent and
+  create failed cleanly in `setupTAP`. Running `03-network.sh` and enabling
+  `platinum-network` restored reboot-persistent networking; fold this into install.
 
 ## THE COLONY is live in kortix.yaml (harness=fix, adversary=break, reflector=refine)
 
@@ -90,9 +98,9 @@ for `main`:
    run every cycle; progress = frontier movement in the capacity profile
    (tails / knee / RTO-RPO), never a 0-100 score. Every objective justifies
    itself by which frontier it moves. See agent1/bench/BENCHMARK.md.
-1. **Whole-host C1 failover.** Add a second agent1 recovery target, hard-power the
-   source host under load, and prove automatic signed restore with zero phantom or
-   double-scheduled sandboxes. F2 single-VM-loss recovery is now benchmark-locked.
+1. **Tighten C1 physical-host-loss RTO.** Current production-policy result is
+   620.1s with detection at 318s and RPO 5.5s. Reduce it without weakening
+   false-kill/fleet-blackout guards; require ≥3 real power-off runs.
 2. **Eliminate flakiness in the verification corpus.** Run each suite with
    `--repeat 5` on agent1; every script in the runner's flake table becomes a
    root-caused fix (race, ordering, timing assumption) — never a retry wrapper.
@@ -132,6 +140,15 @@ for `main`:
     template for every lane.
 
 ## Done
+
+- **2026-08-12 — Real physical-host C1 failover is benchmark-locked.** Added a
+  second protected EM-B130E-NVMe-64G survivor with XFS reflink, S3, secure host
+  identity, trusted vsock/sealing, and edge proxy. The existing base template was
+  legacy host-pinned; chunkifying it into CAS cleared the pin, after which
+  create→exec passed with the source host agent stopped. BENCH_VERSION 4 powered
+  off the real source server and automatically restored the guest on the survivor:
+  backup 5.4s, detection 318s, RTO 620.1s, RPO 5.5s, signed marker verified.
+  Report: `2026-08-12T01-33-25-904Z-physical-host-loss.json`.
 
 - **2026-08-12 — Lane-isolated S3 + signed F2 durability guard.** The host-agent
   now normalizes the documented HTTP(S) `PT_S3_ENDPOINT` before constructing its

@@ -23,6 +23,185 @@ export interface DurabilityReport {
   notes: string[];
 }
 
+export interface PhysicalHostLossReport {
+  layer: "L3-durability";
+  case: "c1-physical-host-loss";
+  lane: string;
+  startedAt: string;
+  sandboxId: string | null;
+  sourceHostId: string | null;
+  survivorHostId: string | null;
+  backupSec: number | null;
+  detectionSec: number | null;
+  rtoSec: number | null;
+  rpoSec: number | null;
+  signedMarkerVerified: boolean;
+  sourcePoweredOff: boolean;
+  restoredOnSurvivor: boolean;
+  invariantHeld: boolean;
+  sourceRecovered: boolean;
+  notes: string[];
+}
+
+const AGENT1_PHYSICAL_HOSTS: Record<string, string> = {
+  host_01KZRWCBE59HRWFZ2YQ6DCGS52: "08128ad1-cf5e-4e3c-a581-994beacefbcf",
+  host_01KZSS3M1RRAT1K0E2XDVDE0GE: "4560ffb2-f731-4073-960a-ed2a38d76e10",
+};
+
+async function scalewayHostAction(serverId: string, action: "start" | "stop"): Promise<void> {
+  if (!/^[0-9a-f-]{36}$/.test(serverId)) throw new Error("unsafe Scaleway server id");
+  const proc = Bun.spawn(["bash", "-c",
+    `set -euo pipefail; ` +
+    `export SCW_ACCESS_KEY="$(bash infra/env.sh get agent1 SCW_ACCESS_KEY)"; ` +
+    `export SCW_SECRET_KEY="$(bash infra/env.sh get agent1 SCW_SECRET_KEY)"; ` +
+    `export SCW_DEFAULT_PROJECT_ID="$(bash infra/env.sh get agent1 SCW_PROJECT_ID)"; ` +
+    `export SCW_DEFAULT_ORGANIZATION_ID="$(bash infra/env.sh get agent1 SCW_ORG_ID)"; ` +
+    `scw baremetal server ${action} ${serverId} zone=fr-par-2 >/dev/null`,
+  ], { stdout: "pipe", stderr: "pipe" });
+  const output = (await new Response(proc.stdout).text()) + (await new Response(proc.stderr).text());
+  if (await proc.exited !== 0) throw new Error(`Scaleway ${action} failed: ${output.trim().slice(0, 200)}`);
+}
+
+export async function runPhysicalHostLoss(
+  p: Provider,
+  lane: string,
+  api: string,
+  token: string,
+): Promise<PhysicalHostLossReport> {
+  if (lane !== "agent1") throw new Error(`physical-host-loss harness is agent1-only (got lane=${lane})`);
+  const report: PhysicalHostLossReport = {
+    layer: "L3-durability", case: "c1-physical-host-loss", lane,
+    startedAt: new Date().toISOString(), sandboxId: null, sourceHostId: null,
+    survivorHostId: null, backupSec: null, detectionSec: null, rtoSec: null,
+    rpoSec: null, signedMarkerVerified: false, sourcePoweredOff: false,
+    restoredOnSurvivor: false, invariantHeld: false,
+    sourceRecovered: false,
+    notes: [
+      "fault scope: real Scaleway Elastic Metal power-off; recovery target is the second agent1 host",
+      "RPO is the age at power-off of a timestamp synchronously persisted immediately before backup submission",
+    ],
+  };
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const request = async (method: string, path: string, body?: unknown): Promise<any> => {
+    const response = await fetch(api + path, {
+      method,
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(60_000),
+    });
+    const text = await response.text();
+    let data: any;
+    try { data = JSON.parse(text); } catch { data = text; }
+    if (!response.ok) throw new Error(`${method} ${path} returned ${response.status}: ${JSON.stringify(data).slice(0, 180)}`);
+    return data;
+  };
+  const hosts = async (): Promise<any[]> => request("GET", "/v1/admin/hosts");
+  let poweredOffServerId: string | null = null;
+  try {
+    const beforeHosts = await hosts();
+    if (beforeHosts.filter((h) => h.state === "ready" && h.proxy_reachable).length < 2) {
+      throw new Error("physical-host-loss requires two ready, proxy-reachable agent1 hosts");
+    }
+    report.sandboxId = await p.create({ cpu: 1, ram_mb: 1024, disk_gb: 5 }, { waitReady: true, timeoutMs: 180_000 });
+    const afterCreate = await hosts();
+    const source = afterCreate.find((h) =>
+      (h.sandbox_count ?? 0) > (beforeHosts.find((b) => b.id === h.id)?.sandbox_count ?? 0));
+    if (!source || !AGENT1_PHYSICAL_HOSTS[source.id]) throw new Error("could not identify the physical source host");
+    const survivor = afterCreate.find((h) => h.id !== source.id && h.state === "ready" && h.proxy_reachable);
+    if (!survivor) throw new Error("no ready survivor host after source placement");
+    report.sourceHostId = source.id;
+    report.survivorHostId = survivor.id;
+
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+    const marker = Buffer.from(JSON.stringify({ run: report.startedAt, nonce: randomUUID() }));
+    const signature = sign(null, marker, privateKey);
+    const seed = await p.exec(report.sandboxId, ["sh", "-c",
+      `printf %s '${marker.toString("base64")}' | base64 -d > /root/.pt-c1-marker; ` +
+      `printf %s '${signature.toString("base64")}' | base64 -d > /root/.pt-c1-marker.sig; ` +
+      "date +%s%3N > /root/.pt-c1-clock; sync",
+    ]);
+    if (seed.code !== 0) throw new Error("failed to persist C1 signed marker");
+    const backupStarted = Date.now();
+    await request("POST", `/v1/sandboxes/${report.sandboxId}/backup`);
+    const backupDeadline = Date.now() + 180_000;
+    let backupState = "";
+    while (Date.now() < backupDeadline) {
+      const detail = await request("GET", `/v1/sandboxes/${report.sandboxId}`);
+      backupState = detail?.backupState ?? detail?.backup_state ?? "";
+      if (backupState === "completed" || backupState === "error") break;
+      await sleep(1_000);
+    }
+    if (backupState !== "completed") throw new Error(`backup ended in ${backupState || "timeout"}`);
+    report.backupSec = Math.round((Date.now() - backupStarted) / 100) / 10;
+
+    const faultAt = Date.now();
+    poweredOffServerId = AGENT1_PHYSICAL_HOSTS[source.id];
+    await scalewayHostAction(poweredOffServerId, "stop");
+    report.sourcePoweredOff = true;
+    const deadline = faultAt + 15 * 60_000;
+    let detectedAt: number | null = null;
+    while (Date.now() < deadline) {
+      const fleet = await hosts();
+      const src = fleet.find((h) => h.id === source.id);
+      if (!detectedAt && src?.state === "lost") detectedAt = Date.now();
+      const detail = await request("GET", `/v1/sandboxes/${report.sandboxId}`);
+      const dst = fleet.find((h) => h.id === survivor.id);
+      if (detail?.state === "running" && (dst?.sandbox_count ?? 0) > (beforeHosts.find((h) => h.id === survivor.id)?.sandbox_count ?? 0)) {
+        report.restoredOnSurvivor = true;
+        break;
+      }
+      await sleep(5_000);
+    }
+    if (detectedAt) report.detectionSec = Math.round((detectedAt - faultAt) / 100) / 10;
+    if (!report.restoredOnSurvivor) throw new Error("automatic restore did not reach running on survivor within 15 minutes");
+
+    const read = await p.exec(report.sandboxId, ["sh", "-c",
+      "base64 /root/.pt-c1-marker | tr -d '\\n'; echo; " +
+      "base64 /root/.pt-c1-marker.sig | tr -d '\\n'; echo; cat /root/.pt-c1-clock",
+    ]);
+    if (read.code !== 0) throw new Error("restored sandbox could not read C1 evidence");
+    const [markerB64, sigB64, clockRaw] = read.stdout.trim().split("\n");
+    const restoredMarker = Buffer.from(markerB64 ?? "", "base64");
+    report.signedMarkerVerified = restoredMarker.equals(marker) &&
+      verify(null, restoredMarker, publicKey, Buffer.from(sigB64 ?? "", "base64"));
+    const clock = Number(clockRaw);
+    if (Number.isFinite(clock) && clock > 0 && clock <= faultAt) report.rpoSec = Math.round((faultAt - clock) / 100) / 10;
+    report.rtoSec = Math.round((Date.now() - faultAt) / 100) / 10;
+    report.invariantHeld = report.sourcePoweredOff && report.restoredOnSurvivor &&
+      report.signedMarkerVerified && report.rpoSec !== null;
+  } catch (error: any) {
+    report.notes.push(`failure: ${error?.message ?? String(error)}`);
+  } finally {
+    if (poweredOffServerId) {
+      try {
+        await scalewayHostAction(poweredOffServerId, "start");
+        const recoverDeadline = Date.now() + 8 * 60_000;
+        while (Date.now() < recoverDeadline) {
+          const fleet = await hosts().catch(() => []);
+          const source = fleet.find((h) => h.id === report.sourceHostId);
+          if (source?.state === "ready" && source?.proxy_reachable) {
+            report.sourceRecovered = true;
+            break;
+          }
+          await sleep(5_000);
+        }
+        if (!report.sourceRecovered) {
+          report.notes.push("source did not reconverge ready/proxy-reachable within 8 minutes after power-on");
+          report.invariantHeld = false;
+        }
+      } catch (error: any) {
+        report.notes.push(`source power-on failed: ${error?.message ?? String(error)}`);
+        report.invariantHeld = false;
+      }
+    }
+    if (report.sandboxId) await p.destroy(report.sandboxId).catch((error) => {
+      report.notes.push(`cleanup failed: ${error?.message ?? String(error)}`);
+      report.invariantHeld = false;
+    });
+  }
+  return report;
+}
+
 export async function runDurability(
   p: Provider,
   lane: string,

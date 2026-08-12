@@ -121,6 +121,16 @@ took 2.9–5.2s, loss detection 3.7–3.9s, restore-to-exec RTO 7.9–9.1s, and 
 conservative pre-backup-marker RPO upper bound was 3.5–5.8s. This proves F2 remote
 backup fidelity and the recovery code path; it does not prove whole-physical-host
 C1 failover because the one-host cell has no second recovery target.
+**Physical-host-loss baseline (BENCH_VERSION 4, 2026-08-12):** agent1 now has a
+second protected EM-B130E-NVMe-64G recovery host with the same kernel/family,
+XFS reflink data dir, S3 namespace, secure host key, trusted vsock/sealing path,
+and edge proxy. The only active base template was legacy host-pinned; chunkifying
+it into S3 CAS cleared the pin and create→exec passed with the source agent
+stopped. A real Scaleway power-off of the physical source restored the signed
+guest on the survivor automatically: backup 5.4s, host-loss detection 318s,
+restore-to-exec RTO 620.1s, RPO 5.5s, signed marker verified. C1/F2 now holds on
+this two-host cell; the ~10-minute RTO is dominated by the intentional five-minute
+loss detector plus host-loss grace policy and is the next frontier to tighten safely.
 
 ## 7. Credibility — the proof (or it's benchmarketing)
 
@@ -144,8 +154,9 @@ by cutting a corner.
 
 Separate Scaleway org `7813896c…` / project `platinum-agent1` `6a1011c6…`. CP
 `agent1-cp` STANDARD3-X4C-16G @ 51.159.141.137 (Bun CP + on-box Postgres `platinum_agent1`
-+ Caddy w/ Cloudflare Origin cert). Sandbox host `agent1-host` EM-B130E-NVMe-64G @
-51.159.202.234 (KVM + CH fork). FE `agent1.platinum.dev` (Vercel), API
++ Caddy w/ Cloudflare Origin cert). Sandbox hosts `agent1-host` @ 51.159.202.234
+and `agent1-host-2` @ 51.159.202.237 are protected EM-B130E-NVMe-64G recovery
+peers (KVM + CH fork + XFS reflink + S3). FE `agent1.platinum.dev` (Vercel), API
 `agent1-api.platinum.dev` (NOT api-agent1 — that label is poisoned in the CF zone).
 Sandboxes `*.sbx-agent1.platinum.dev`. Own S3 bucket, DNS, dotenvx keypair. Branch
 `agent1`, PR #605. Admin login: marko@kortix.ai. Full detail: `../../docs/agent1.md`.

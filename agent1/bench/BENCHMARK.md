@@ -1,10 +1,10 @@
 # PlatinumBench — capacity, resilience & competitive proof
 
-**BENCH_VERSION: 3** — adds an agent1-only C1/F2 remote-durability guard:
-running guest → S3 backup → VM loss → restore → Ed25519 byte-fidelity, with
-backup time, detection time, RTO, and a conservative RPO upper bound. Version 2
-added sustained post-saturation recovery-to-baseline RTO and phase-tagged L1
-operator telemetry.
+**BENCH_VERSION: 4** — adds an agent1-only C1 physical-host-loss guard:
+running guest → S3 backup → real Scaleway Elastic Metal power-off → automatic
+placement and signed restore on a second host, with detection time, RTO, RPO,
+and source-host power-on cleanup. Version 3 added VM-process-loss durability;
+version 2 added sustained post-saturation recovery-to-baseline RTO.
 
 The old fixed-threshold scorecard that maxed at 100/100 is **deleted**. It measured
 one sandbox at a time on an idle box against soft targets — a smoke test wearing a
@@ -128,7 +128,7 @@ the master list — "all the flows across that we could potentially encounter."
 - B7 **Planned datacenter/rack maintenance** (drain a whole rack/AZ ahead of a maintenance window).
 
 ### C. Host / node — failures (unplanned)
-- C1 **Node death — hard** (power pulled / kernel panic / "machine catches fire"). Reconciler detects host-loss → auto-failover from S3 continuous backup. *Invariant:* running sandboxes restored or cleanly marked lost — never phantom-running. *Measure:* **detection time, restore time, RPO (data lost), RTO (time to serve).**
+- C1 **Node death — hard** (power pulled / kernel panic / "machine catches fire"). Reconciler detects host-loss → auto-failover from S3 continuous backup. *Invariant:* running sandboxes restored or cleanly marked lost — never phantom-running. *Measure:* **detection time, restore time, RPO (data lost), RTO (time to serve).** `physical-host-loss` automates the real Elastic Metal power-off and survivor restore on agent1.
 - C2 **Node flaky / grey failure** — intermittent: high latency, packet loss, disk slow, heartbeat jitter. *Invariant:* CP detects degradation and stops scheduling to it before it fully dies. *Measure:* time-to-quarantine.
 - C3 **Node partial** — one subsystem dies: KVM/CH crash, virtiofsd crash, TAP/bridge down, nft flush. *Invariant:* affected sandboxes recover or fail cleanly; host self-heals or de-registers.
 - C4 **Node reboot** (unplanned, then comes back). *Invariant:* re-registers under same host-id; recovers/rehydrates live VMs; no double-scheduling.
@@ -158,7 +158,7 @@ the master list — "all the flows across that we could potentially encounter."
 
 ### F. Storage / data / backup
 - F1 **S3 outage / stall** during archive / restore / CAS fetch. *Invariant:* local-pinned templates still work; retries; no data loss.
-- F2 **Continuous backup → host-loss restore** (the C1 recovery path). *Measure:* backup lag (RPO), restore fidelity. The `durability` layer automates backup → VM-process loss → signed restore on agent1; whole-physical-host loss still requires a second recovery target.
+- F2 **Continuous backup → host-loss restore** (the C1 recovery path). *Measure:* backup lag (RPO), restore fidelity. `durability` guards VM-process loss; `physical-host-loss` guards a real source-server power-off and signed restore on the survivor.
 - F3 **Snapshot signature tamper** (Ed25519). *Invariant:* tampered snapshot refused.
 - F4 **CAS GC under churn** (GC chunks while forks/snapshots race). *Invariant:* no live chunk GC'd; no dedup corruption.
 - F5 **Volume create / attach / mount / detach**; single-attach contention; volume host-loss. *Invariant:* single-attach enforced; data survives host restart.
@@ -291,6 +291,7 @@ agent1/bench/
   layer1.ts         L1 perf: latency profiles + scale ramp + knee → capacity profile
   chaos.ts          L3 chaos: §4 B/C/D/E/F/G/I flows injected under load; RTO/RPO + invariants
   durability.ts     C1/F2: remote backup → VM loss → signed restore + RTO/RPO
+                    plus real physical-host power-off → survivor restore
   liveness.ts       30s liveness gate (replaces the old bench as the cheap CI check)
   run.ts            CLI: --lane --layer --workload --rate --duration --json
   coverage.ts       the §4 flow catalog as a machine-checkable coverage matrix

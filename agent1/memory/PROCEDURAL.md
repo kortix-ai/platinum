@@ -10,6 +10,7 @@ bun agent1/bench/run.ts --lane agent1 --layer liveness                 # 30s cre
 bun agent1/bench/run.ts --lane agent1 --layer l1 --samples 8 --hold 12 # L1 perf + scale ramp → knee
 bun agent1/bench/run.ts --lane agent1 --layer l1 --recovery-timeout 120 # includes H1 recovery RTO
 bun agent1/bench/run.ts --lane agent1 --layer durability                # C1/F2 S3 backup → VM loss → signed restore
+bun agent1/bench/run.ts --lane agent1 --layer physical-host-loss        # C1 real metal power-off → survivor restore
 bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rate 2 --duration 120
 ```
 - Output is a **capacity profile** (tails + knee + RTO), never a score → `reports/agent1/bench/*.json`.
@@ -37,6 +38,13 @@ bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rat
   backup time, VM-loss detection, restore-to-exec RTO, and a conservative RPO
   upper bound. It kills one Cloud Hypervisor process, not the physical host; do
   not promote that result to whole-node C1 failover proof.
+- The `physical-host-loss` layer is agent1-only and controls only the two
+  protected Elastic Metal servers in `platinum-agent1`. It requires both hosts
+  ready/proxy-reachable, takes a signed backup, powers off the actual source,
+  waits through the production 5-minute loss detector and host-loss reaper,
+  verifies signed bytes on the survivor, then powers the source back on. The
+  current measured policy RTO is about 620s; do not shorten safety grace periods
+  inside a benchmark run.
 - Rigor is enforced in code: driver is open-loop + coordinated-omission corrected; hdr
   reports tails. Never add a mean-based metric.
 
@@ -74,6 +82,16 @@ bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rat
 - The sandbox host talks to the CP **directly** (`/etc/hosts` pin), never through
   Cloudflare — CF resets long-poll/heartbeat.
 - `PT_VSOCK_PROXY_CA` is a **file path**, not the PEM content.
+- `setup-vsock-rpc.sh` adds its :18048 allowlist through iptables-nft, but a
+  later `01-bootstrap.sh` nftables reload can replace that table and its generic
+  input chain drops :18048. On a freshly bootstrapped split-box host, verify from
+  the CP that TCP/18048 is open and persist an `inet platinum_filter input`
+  allow rule for the CP IP before treating `proxy_reachable=true` as durable.
+- `host-install.sh` creates `pt-br0` imperatively but does not install the
+  reboot-persistent `platinum-network` unit. On a fresh host, run
+  `infra/03-network.sh` and enable `platinum-network` before advertising it;
+  otherwise the post-reboot host can heartbeat ready while creates fail with
+  `setupTAP ... Device does not exist`.
 - Provision hosts in **secure mode** (no `PT_ADMIN_TOKEN`) — shared admin token is refused for host auth.
 - Caddy origin must use a **Cloudflare Origin Certificate**, not `tls internal` (525 under load).
 - `/var/platinum/data` on ext4 = reflink-refused full-copy on every clone and failed H1
@@ -82,6 +100,11 @@ bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rat
   mounting over it; preserve the underlying tree and fstab backup until later cleanup.
   `01-bootstrap.sh` now refuses this migration while host workloads are active or when
   both data roots are populated. Current agent1 mount: 840 GiB XFS loop, `reflink=1`.
+- A second host is not useful until every active template is CAS-chunked. A
+  legacy `templates.host_id` with null `manifest_s3_key` pins every create to
+  the builder, making the healthy survivor return a clean `pinned_host` 503.
+  Use `/internal/admin/templates/:id/chunkify`; confirm `manifest_s3_key` is set
+  and `host_id` cleared, then prove create→exec with the source agent stopped.
 - The documented `PT_S3_ENDPOINT` is an HTTP(S) URL, while MinIO's Go client
   accepts only `host[:port]`. Normalize the URL inside the host-agent and let an
   explicit `http`/`https` scheme control TLS; reject paths/queries rather than
