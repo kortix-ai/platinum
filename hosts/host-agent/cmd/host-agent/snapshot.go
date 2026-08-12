@@ -510,7 +510,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		cpu: snapCpu, ramMb: snapRamMb, epoch: epoch,
 	}
 	vmsMu.Unlock()
-	go watchCHExit(sandboxID, cmd, apiSock, epoch)
+	go watchCHExit(sandboxID, cmd, epoch)
 
 	// Wait for apiSock so we can talk to CH.
 	for i := 0; i < 200; i++ {
@@ -937,7 +937,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 		cpu: cpu, ramMb: ramMb, epoch: epoch,
 	}
 	vmsMu.Unlock()
-	go watchCHExit(sandboxID, cmd, apiSock, epoch)
+	go watchCHExit(sandboxID, cmd, epoch)
 	tCh := time.Now()
 
 	// Wait for api.sock to exist (CH writes it once it's ready).

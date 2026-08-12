@@ -895,7 +895,7 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (string, error) 
 	vmsMu.Lock()
 	vms[sandboxID] = &vmEntry{cmd: cmd, jailDir: jailDir, apiSock: apiSock, tapName: meta.Tap, ip: meta.IP, mac: meta.Mac, cpu: meta.Cpu, ramMb: meta.RamMb, resumedOndemand: true, wantShare: true, epoch: epoch}
 	vmsMu.Unlock()
-	go watchCHExit(sandboxID, cmd, apiSock, epoch)
+	go watchCHExit(sandboxID, cmd, epoch)
 	// CH v52 binds api.sock several hundred ms before the HTTP server is
 	// ready to handle requests. A simple file-existence poll lets ch-remote
 	// connect into a half-initialized server and the client returns
