@@ -95,6 +95,15 @@ than baseline before the
 120s bound; the last window ended at 121.7s with p99 5.079s versus a 4.710s limit, and
 the worst window reached p99 16.515s plus six graceful 503s. Post-run create→exec→delete
 liveness passed. Saturation-recovery RTO under continued customer load is the active gap.
+**Saturation-recovery root cause (instrumented 2026-08-12):** an identical L1 run
+again reached a 12/s knee and failed the 120s recovery bound (last window ended at
+133.1s, p99 20.185s). Non-scoring 2s telemetry showed the 60-ticket host repeatedly
+full with up to 62 create commands in progress while only 0–4 sandboxes were running;
+real CPU peaked at just 43.2%. The host's data directory is ext4, so all 968 observed
+1 GiB clone attempts fell back to full copies: p50 4.406s, p95 14.922s, max 17.855s.
+This attributes the recovery failure to concurrent full-copy storage amplification,
+not CPU saturation or unreconciled ticket leakage. The next champion/challenger is a
+reflink-capable XFS data directory, followed by the same BENCH_VERSION 2 run.
 
 ## 7. Credibility — the proof (or it's benchmarketing)
 

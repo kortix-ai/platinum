@@ -6,7 +6,7 @@
 // Output is a capacity profile — tails + knee — never a 0–100 score.
 
 import { Hist, line } from "./hdr.ts";
-import type { Provider } from "./provider.ts";
+import type { DiagnosticSnapshot, Provider } from "./provider.ts";
 import { Fleet, ops } from "./workload.ts";
 import { probeRecovery, ramp, type RecoveryResult } from "./driver.ts";
 
@@ -21,6 +21,7 @@ export interface Layer1Report {
   profiles: Record<string, ReturnType<Hist["summary"]>>;
   scale: { rates: number[]; kneeRate: number | null; stages: Array<{ rate: number; goodput: number; p50: number; p99: number; p999: number; max: number; errors: number; errorKinds: Record<string, number>; maxInflight: number }> };
   recovery: RecoveryResult | { recovered: false; rtoSec: null; reason: "knee_not_reached" | "no_healthy_stage_before_knee" };
+  diagnostics: { intervalSec: number; errors: number; samples: Array<DiagnosticSnapshot & { phase: string }> };
   requestFailures: Record<string, number>;
   leaked: number;
 }
@@ -33,6 +34,7 @@ async function measure(n: number, fn: () => Promise<number>): Promise<Hist> {
   return h;
 }
 const now = () => performance.now();
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export async function runLayer1(p: Provider, lane: string, opts: { samples?: number; rampRates?: number[]; holdSec?: number; sloP99Ms?: number; recoveryTimeoutSec?: number; recoveryToleranceRatio?: number }): Promise<Layer1Report> {
   const fleet = new Fleet(p);
@@ -78,8 +80,27 @@ export async function runLayer1(p: Provider, lane: string, opts: { samples?: num
   const sloP99 = opts.sloP99Ms ?? 5000;
   log(`\nscale ramp (create→ready, open-loop, SLO p99<${sloP99}ms):`);
   const o = ops(fleet);
+  const diagnosticIntervalSec = 2;
+  const diagnosticSamples: Array<DiagnosticSnapshot & { phase: string }> = [];
+  let diagnosticErrors = 0;
+  let diagnosticPhase = "scale:preflight";
+  let diagnosticStop = false;
+  const sampleDiagnostic = async () => {
+    if (!p.diagnostics) return;
+    try { diagnosticSamples.push({ ...(await p.diagnostics()), phase: diagnosticPhase }); }
+    catch { diagnosticErrors++; }
+  };
+  const diagnosticLoop = (async () => {
+    while (!diagnosticStop) {
+      const started = performance.now();
+      await sampleDiagnostic();
+      const waitMs = Math.max(0, diagnosticIntervalSec * 1000 - (performance.now() - started));
+      if (!diagnosticStop && waitMs > 0) await sleep(waitMs);
+    }
+  })();
   const { stages, kneeRate } = await ramp({
     rates, holdSec: opts.holdSec ?? 12, op: o.createReady(), sloP99Ms: sloP99, maxErrorRate: 0.1,
+    onStageStart: (rate) => { diagnosticPhase = `scale:${rate}/s`; },
     onStage: (s) => {
       const kinds = Object.entries(s.errorKinds).map(([kind, count]) => `${kind}:${count}`).join(",") || "none";
       log(`  ${String(s.rate).padStart(3)}/s → goodput=${String(s.goodput).padStart(6)}/s p50=${String(s.lat.p50).padStart(7)}ms p99=${String(s.lat.p99).padStart(8)}ms max=${String(s.lat.max).padStart(8)}ms err=${s.errors} [${kinds}] inflight=${s.maxInflight}`);
@@ -104,6 +125,7 @@ export async function runLayer1(p: Provider, lane: string, opts: { samples?: num
       timeoutSec: opts.recoveryTimeoutSec ?? 120,
       toleranceRatio,
       op: o.createReady(),
+      onAttemptStart: (attempt) => { diagnosticPhase = `recovery:${attempt}`; },
       onAttempt: (a) => {
         const kinds = Object.entries(a.errorKinds).map(([kind, count]) => `${kind}:${count}`).join(",") || "none";
         log(`  t+${String(a.elapsedSec).padStart(5)}s @ ${a.rate}/s → goodput=${String(a.goodput).padStart(6)}/s p99=${String(a.p99).padStart(8)}ms err=${a.errors} [${kinds}] ${a.recovered ? "RECOVERED" : `waiting(${a.failures.join("+")})`}`);
@@ -111,7 +133,11 @@ export async function runLayer1(p: Provider, lane: string, opts: { samples?: num
     });
   }
 
+  diagnosticPhase = "cleanup";
   const leaked = await fleet.reap();
+  await sampleDiagnostic();
+  diagnosticStop = true;
+  await diagnosticLoop;
   return {
     benchVersion: BENCH_VERSION,
     layer: "L1-performance", provider: p.name, lane, startedAt: new Date().toISOString(),
@@ -121,6 +147,7 @@ export async function runLayer1(p: Provider, lane: string, opts: { samples?: num
       stages: stages.map((s) => ({ rate: s.rate, goodput: s.goodput, p50: s.lat.p50, p99: s.lat.p99, p999: s.lat.p999, max: s.lat.max, errors: s.errors, errorKinds: s.errorKinds, maxInflight: s.maxInflight })),
     },
     recovery,
+    diagnostics: { intervalSec: p.diagnostics ? diagnosticIntervalSec : 0, errors: diagnosticErrors, samples: diagnosticSamples },
     requestFailures: p.failureCensus?.() ?? {},
     leaked,
   };

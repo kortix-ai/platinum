@@ -1,7 +1,9 @@
 # PlatinumBench — capacity, resilience & competitive proof
 
 **BENCH_VERSION: 2** — adds sustained post-saturation recovery-to-baseline RTO
-to the L1 capacity profile.
+to the L1 capacity profile. L1 also records non-scoring, phase-tagged operator
+telemetry (capacity tickets, sandbox/command states, and real host CPU/load) so
+a failed frontier can be attributed without changing its pass/fail rule.
 
 The old fixed-threshold scorecard that maxed at 100/100 is **deleted**. It measured
 one sandbox at a time on an idle box against soft targets — a smoke test wearing a

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { PlatinumProvider } from "./provider.ts";
+import { diagnosticSnapshot, PlatinumProvider } from "./provider.ts";
 
 const realFetch = globalThis.fetch;
 
@@ -80,5 +80,40 @@ describe("PlatinumProvider failure census", () => {
     await expect(provider.create({ cpu: 1 })).rejects.toThrow("create 503");
 
     expect(provider.failureCensus()).toEqual({ http_503_no_capacity: 1 });
+  });
+});
+
+describe("PlatinumProvider diagnostics", () => {
+  test("retains root-cause signals while discarding public IPs and audit details", () => {
+    const snapshot = diagnosticSnapshot({
+      now: "2026-08-12T00:00:00.000Z",
+      cluster: { cpu_allocated: 12, ram_allocated_mb: 12288, disk_allocated_gb: 60, running_sbx: 12 },
+      hosts: [{
+        id: "host_agent1", state: "ready", publicIp: "192.0.2.1", cpuTotal: 60,
+        cpuAllocated: 12, ramAllocatedMb: 12288, diskAllocatedGb: 60,
+        cpuUsedPct: 87.5, load1: 54.2,
+      }],
+      recent_no_capacity: [{ orgId: "must-not-survive" }],
+    }, [
+      'aec_sandboxes{state="running"} 12',
+      'aec_sandboxes{state="stopped"} 1',
+      'aec_sandboxes{state="archived"} 2',
+      'aec_sandboxes{state="failed-start"} 3',
+      'aec_commands{status="pending"} 19',
+      'aec_commands{status="in_progress"} 4',
+      'aec_commands{status="failed"} 62',
+      'aec_commands_oldest_in_progress_age_s 7',
+      'aec_host_heartbeat_age_s{host_id="host_agent1",ip="192.0.2.1"} 2',
+    ].join("\n"));
+
+    expect(snapshot).toMatchObject({
+      observedAt: "2026-08-12T00:00:00.000Z",
+      cluster: { cpuAllocated: 12, runningSandboxes: 12, recentNoCapacity: 1 },
+      sandboxStates: { running: 12, stopped: 1, archived: 2, failedStart: 3 },
+      commands: { pending: 19, inProgress: 4, failed: 62, oldestInProgressAgeSec: 7 },
+      hosts: [{ id: "host_agent1", cpuUsedPct: 87.5, load1: 54.2, heartbeatAgeSec: 2 }],
+    });
+    expect(JSON.stringify(snapshot)).not.toContain("192.0.2.1");
+    expect(JSON.stringify(snapshot)).not.toContain("must-not-survive");
   });
 });

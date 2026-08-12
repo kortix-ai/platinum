@@ -21,6 +21,13 @@ bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rat
   pre-knee values and an error rate no worse than baseline. `recovery.rtoSec=null` means
   the invariant was not proven before `recovery.timeoutSec`; a passing liveness probe
   afterward proves usability, not full capacity recovery.
+- L1 raw JSON includes `diagnostics.samples` every 2s during the scale/recovery
+  phases. These samples are non-scoring and deliberately omit public IPs, tenant IDs,
+  and audit details; use ticket allocation + sandbox state + host-command concurrency
+  + real CPU/load to distinguish admission leakage from slow in-flight provisioning.
+  Correlate storage hypotheses with the agent1 host journal's `rootfs reflink REFUSED`
+  durations and `findmnt -T /var/platinum/data`; never infer the bottleneck from CPU
+  tickets alone.
 - Chaos cases: `host-agent-kill`, `vsock-partition`, `cp-restart`, `disk-pressure`,
   `node-reboot`, `host-agent-restart`. Chaos is **agent1-only by construction** (injects
   real host faults). Add new cases in `bench/chaos.ts` `FAULTS`.
@@ -76,3 +83,7 @@ bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rat
 - Do not substitute a single low-rate liveness request for H1 recovery. A lane can pass
   create→exec→delete while its supported pre-knee load still has degraded tails or
   capacity refusals; use the L1 `recovery` windows and their explicit RTO bound.
+- `aec_commands{status="in_progress"}` includes concurrently executing host commands,
+  not only one active worker. Under ext4 full-copy saturation it closely tracks reserved
+  CPU tickets while `aec_sandboxes{state="running"}` stays low; that pattern is a slow
+  provisioning queue, not evidence that 60 guests are consuming CPU.

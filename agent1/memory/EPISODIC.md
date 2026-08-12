@@ -165,3 +165,26 @@ evidence: command `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun
 agent1/bench/run.ts --lane agent1 --layer l1`; report
 `reports/agent1/bench/2026-08-11T23-44-40-884Z-l1.json`; liveness command with
 `--layer liveness` = PASS; commit `dd20e0a8`.
+
+### 2026-08-12 02:10 · Instrumented H1 and attributed the failed recovery to ext4 full-copy amplification
+what: added non-scoring 2s diagnostics to every L1 scale/recovery report: capacity
+tickets, sandbox states, host-command concurrency, and real host CPU/load, phase-tagged
+and stripped of public IPs, tenant IDs, and audit details. Ran the exact live L1 command
+on agent1 and correlated the report with the agent1 host journal and filesystem.
+why: the prior run proved recovery exceeded 120s but could not distinguish leaked
+capacity from slow create/delete work or real host pressure. Fixing without that
+attribution would be guesswork and could move the wrong mechanism.
+outcome: instrumentation kept; platform finding remains open with a concrete challenger.
+The run again reached a 12/s knee from an error-free 8/s baseline (p99 4.358s,
+goodput 6.22/s), then failed five continued-load windows; the last ended at 133.1s
+with p99 20.185s. Telemetry recorded up to 60/60 tickets and 62 create commands in
+progress with only 0–4 sandboxes running, while real CPU peaked at 43.2%. The host is
+ext4 and logged 968 failed reflinks/full 1 GiB copies (p50 4.406s, p95 14.922s, max
+17.855s). This rules out CPU saturation and post-completion ticket leakage: concurrent
+full-copy provisioning occupies the ticket pool and amplifies its own storage tail.
+Post-run create→exec→delete liveness passed; metrics returned zero pending/in-progress
+commands and zero running sandboxes; public health returned 200, so agent1 is usable.
+evidence: command `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun
+agent1/bench/run.ts --lane agent1 --layer l1`; report
+`reports/agent1/bench/2026-08-11T23-58-58-233Z-l1.json`; `bun test agent1/bench` =
+10 pass / 0 fail; host `findmnt -T /var/platinum/data` = `/dev/md1 ext4`; commit this cycle.

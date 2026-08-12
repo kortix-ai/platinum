@@ -122,6 +122,7 @@ export async function probeRecovery(opts: {
   timeoutSec: number;
   toleranceRatio: number;
   op: () => Promise<void>;
+  onAttemptStart?: (attemptNumber: number) => void;
   onAttempt?: (attempt: RecoveryAttempt) => void;
 }): Promise<RecoveryResult> {
   const started = performance.now();
@@ -130,6 +131,7 @@ export async function probeRecovery(opts: {
   const attempts: RecoveryAttempt[] = [];
 
   while ((performance.now() - started) / 1000 < opts.timeoutSec) {
+    opts.onAttemptStart?.(attempts.length + 1);
     const candidate = await stage(opts.baseline.rate, opts.windowSec, opts.op);
     const elapsedSec = Math.round(((performance.now() - started) / 1000) * 10) / 10;
     const assessment = assessRecovery(opts.baseline, candidate, opts.toleranceRatio);
@@ -206,11 +208,13 @@ export async function ramp(opts: {
   op: () => Promise<void>;
   sloP99Ms: number;         // knee = first stage p99 exceeds this ...
   maxErrorRate: number;     // ... OR error rate exceeds this
+  onStageStart?: (rate: number) => void;
   onStage?: (s: StageResult) => void;
 }): Promise<{ stages: StageResult[]; kneeRate: number | null }> {
   const stages: StageResult[] = [];
   let kneeRate: number | null = null;
   for (const rate of opts.rates) {
+    opts.onStageStart?.(rate);
     const s = await stage(rate, opts.holdSec, opts.op);
     stages.push(s);
     opts.onStage?.(s);

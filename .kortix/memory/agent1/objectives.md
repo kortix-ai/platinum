@@ -42,12 +42,23 @@ window ended at 121.7s with p99 5.079s versus the 4.710s limit; the worst reache
 reaped and an independent create→exec→delete liveness check passed, so the lane is
 usable but full capacity recovery remains unproven.
 
-Next: instrument one identical run with capacity-ticket counts, sandbox state and
-delete completion age, rootfs copy/teardown queue depth, and host CPU/disk pressure.
-Root-cause the retained capacity or asynchronous teardown work, fix one mechanism, then
-rerun BENCH_VERSION 2; only close when recovery is sustained within the bound without
-regressing the knee or latency profiles.
-Evidence: `reports/agent1/bench/2026-08-11T23-44-40-884Z-l1.json`; commit `dd20e0a8`.
+Instrumented reproduction has now isolated the mechanism. The second live run again
+reached a 12/s knee, then failed all five continued-load recovery windows through
+133.1s (last p99 20.185s). Phase-tagged telemetry showed all 60 tickets repeatedly
+allocated with up to 62 create commands in progress but only 0–4 running sandboxes;
+real host CPU peaked at 43.2%, so this was neither real-CPU exhaustion nor a retained
+ticket after completion. The agent1 host is ext4 and its journal recorded 968 failed
+reflink attempts: every 1 GiB rootfs clone became a full copy, with p50 4.406s, p95
+14.922s, and max 17.855s. Copy latency grew under concurrency and kept provisioning
+occupying every ticket during each recovery window.
+
+Next: make `/var/platinum/data` a durable reflink-capable XFS mount on agent1 without
+losing template or sandbox state, prove reflink behavior directly, then rerun the exact
+BENCH_VERSION 2 command. Keep only if recovery returns within 120s and the knee/tails do
+not regress; otherwise restore the prior mount and record the failed experiment.
+Evidence: baseline `reports/agent1/bench/2026-08-11T23-44-40-884Z-l1.json`;
+instrumented `reports/agent1/bench/2026-08-11T23-58-58-233Z-l1.json`; commits
+`dd20e0a8` and this cycle's commit.
 
 ## Bring-up findings (2026-08-11, real bugs found standing up the agent1 cell e2e)
 
@@ -72,9 +83,10 @@ for `main`:
 - **`PT_VSOCK_PROXY_CA` is a FILE PATH, not cert content** — setting it to the
   PEM string gave the CP `ENAMETOOLONG` on cert republish → no vsock trust →
   no secrets. Must point at a file the /vsock-cert endpoint appends to.
-- **`/var/platinum/data` not reflink-capable** on the EM box (ext4) — every
-  rootfs clone falls back to full byte-copy ("reflink REFUSED"). Spawn latency
-  scales with template size instead of metadata. Set up XFS reflink=1 data dir.
+- **`/var/platinum/data` not reflink-capable** on the EM box (ext4) — now proven
+  as the H1 recovery root cause above. Every rootfs clone falls back to full
+  byte-copy; the instrumented run measured p95 14.922s for a 1 GiB copy while
+  all 60 tickets filled. Set up XFS reflink=1 data dir and rerun BENCH_VERSION 2.
 - **CP secrets keyring disabled** — `PT_SECRETS_ACTIVE_KID`/`PT_SECRETS_KEY_K1`
   unset in `.env.agent1`, so `/v1/secrets/*` + sealed host leases are OFF. dev
   profile has them; add to agent1.

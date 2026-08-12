@@ -16,6 +16,30 @@ export interface SandboxSpec {
   template?: string;
 }
 
+export interface DiagnosticSnapshot {
+  observedAt: string;
+  cluster: {
+    cpuAllocated: number;
+    ramAllocatedMb: number;
+    diskAllocatedGb: number;
+    runningSandboxes: number;
+    recentNoCapacity: number;
+  };
+  sandboxStates: Record<string, number>;
+  commands: { pending: number; inProgress: number; failed: number; oldestInProgressAgeSec: number };
+  hosts: Array<{
+    id: string;
+    state: string;
+    cpuTotal: number;
+    cpuAllocated: number;
+    ramAllocatedMb: number;
+    diskAllocatedGb: number;
+    cpuUsedPct: number | null;
+    load1: number | null;
+    heartbeatAgeSec: number | null;
+  }>;
+}
+
 export interface Provider {
   readonly name: string;
   /** Create a sandbox and (optionally) wait until it can accept a command. Returns a handle id. */
@@ -38,6 +62,8 @@ export interface Provider {
   hosts?(): Promise<Array<{ id: string; state: string; cpu_total?: number; hb_age_s?: number }>>;
   /** Raw failed HTTP/transport requests observed by the driver, never retried. */
   failureCensus?(): Record<string, number>;
+  /** Non-scoring operator telemetry used to root-cause a frontier failure. */
+  diagnostics?(): Promise<DiagnosticSnapshot>;
 }
 
 const DEBIAN = { base_image: "docker.io/library/debian:bookworm-slim", default_cpu: 1, default_ram_mb: 1024, default_disk_gb: 5 };
@@ -144,4 +170,60 @@ export class PlatinumProvider implements Provider {
     const items = Array.isArray(h.d) ? h.d : h.d?.hosts ?? [];
     return items.map((x: any) => ({ id: x.id, state: x.state, cpu_total: x.cpu_total }));
   }
+
+  async diagnostics(): Promise<DiagnosticSnapshot> {
+    const [capacity, metrics] = await Promise.all([
+      this.j("GET", "/internal/admin/capacity.json", undefined, 15_000),
+      this.j("GET", "/metrics", undefined, 15_000),
+    ]);
+    if (capacity.status !== 200) throw Object.assign(new Error(`capacity diagnostics ${capacity.status}`), { status: capacity.status });
+    if (metrics.status !== 200) throw Object.assign(new Error(`metrics diagnostics ${metrics.status}`), { status: metrics.status });
+    return diagnosticSnapshot(capacity.d, String(metrics.d ?? ""));
+  }
+}
+
+function metricValue(metrics: string, name: string, labels = ""): number {
+  const escaped = `${name}${labels}`.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = metrics.match(new RegExp(`^${escaped}\\s+(-?[0-9]+(?:\\.[0-9]+)?)$`, "m"));
+  return match ? Number(match[1]) : 0;
+}
+
+/** Reduce the operator endpoints to stable, secret-free benchmark evidence.
+ * Public IPs, tenant IDs, and audit-event details are deliberately discarded. */
+export function diagnosticSnapshot(capacity: any, metrics: string): DiagnosticSnapshot {
+  const cluster = capacity?.cluster ?? {};
+  const hosts = Array.isArray(capacity?.hosts) ? capacity.hosts : [];
+  return {
+    observedAt: typeof capacity?.now === "string" ? capacity.now : new Date().toISOString(),
+    cluster: {
+      cpuAllocated: Number(cluster.cpu_allocated ?? 0),
+      ramAllocatedMb: Number(cluster.ram_allocated_mb ?? 0),
+      diskAllocatedGb: Number(cluster.disk_allocated_gb ?? 0),
+      runningSandboxes: Number(cluster.running_sbx ?? 0),
+      recentNoCapacity: Array.isArray(capacity?.recent_no_capacity) ? capacity.recent_no_capacity.length : 0,
+    },
+    sandboxStates: {
+      running: metricValue(metrics, "aec_sandboxes", '{state="running"}'),
+      stopped: metricValue(metrics, "aec_sandboxes", '{state="stopped"}'),
+      archived: metricValue(metrics, "aec_sandboxes", '{state="archived"}'),
+      failedStart: metricValue(metrics, "aec_sandboxes", '{state="failed-start"}'),
+    },
+    commands: {
+      pending: metricValue(metrics, "aec_commands", '{status="pending"}'),
+      inProgress: metricValue(metrics, "aec_commands", '{status="in_progress"}'),
+      failed: metricValue(metrics, "aec_commands", '{status="failed"}'),
+      oldestInProgressAgeSec: metricValue(metrics, "aec_commands_oldest_in_progress_age_s"),
+    },
+    hosts: hosts.map((host: any) => ({
+      id: String(host.id ?? "unknown"),
+      state: String(host.state ?? "unknown"),
+      cpuTotal: Number(host.cpuTotal ?? 0),
+      cpuAllocated: Number(host.cpuAllocated ?? 0),
+      ramAllocatedMb: Number(host.ramAllocatedMb ?? 0),
+      diskAllocatedGb: Number(host.diskAllocatedGb ?? 0),
+      cpuUsedPct: Number.isFinite(Number(host.cpuUsedPct)) ? Number(host.cpuUsedPct) : null,
+      load1: Number.isFinite(Number(host.load1)) ? Number(host.load1) : null,
+      heartbeatAgeSec: metricValue(metrics, "aec_host_heartbeat_age_s", `{host_id="${String(host.id ?? "unknown")}",ip="${String(host.publicIp ?? "")}"}`) || null,
+    })),
+  };
 }
