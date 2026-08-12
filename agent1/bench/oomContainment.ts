@@ -16,7 +16,7 @@ type Host = {
 };
 
 export interface OomContainmentReport {
-  benchVersion: 20;
+  benchVersion: 21;
   layer: "L3-chaos";
   case: "h3-vm-cgroup-oom";
   lane: string;
@@ -30,8 +30,13 @@ export interface OomContainmentReport {
   oomKillBefore: number | null;
   oomKillAfter: number | null;
   oomKillDelta: number | null;
+  faultToAllocatorSec: number | null;
+  allocatorToOomSec: number | null;
+  oomToTerminalStateSec: number | null;
   victimTerminalState: string | null;
   victimConvergenceSec: number | null;
+  victimConvergenceBoundSec: 30;
+  victimConvergenceBoundHeld: boolean;
   neighbourProbeAttempts: number;
   neighbourProbeFailures: number;
   neighbourMarkerHeld: boolean;
@@ -45,6 +50,25 @@ export interface OomContainmentReport {
   notes: string[];
 }
 
+const elapsedSec = (from: number | null, to: number | null): number | null => {
+  if (from === null || to === null || to < from) return null;
+  return Math.round((to - from) / 100) / 10;
+};
+
+export function causalOomTimings(
+  faultAt: number,
+  allocatorAt: number | null,
+  oomAt: number | null,
+  terminalAt: number | null,
+) {
+  return {
+    faultToAllocatorSec: elapsedSec(faultAt, allocatorAt),
+    allocatorToOomSec: elapsedSec(allocatorAt, oomAt),
+    oomToTerminalStateSec: elapsedSec(oomAt, terminalAt),
+    victimConvergenceSec: elapsedSec(faultAt, terminalAt),
+  };
+}
+
 export async function runOomContainment(
   p: Provider,
   lane: string,
@@ -55,7 +79,7 @@ export async function runOomContainment(
   if (lane !== "agent1") throw new Error(`OOM containment harness is agent1-only (got lane=${lane})`);
   if (!Number.isInteger(targetIndex) || targetIndex < 0) throw new Error("target-index must be a non-negative integer");
   const report: OomContainmentReport = {
-    benchVersion: 20,
+    benchVersion: 21,
     layer: "L3-chaos",
     case: "h3-vm-cgroup-oom",
     lane,
@@ -69,8 +93,13 @@ export async function runOomContainment(
     oomKillBefore: null,
     oomKillAfter: null,
     oomKillDelta: null,
+    faultToAllocatorSec: null,
+    allocatorToOomSec: null,
+    oomToTerminalStateSec: null,
     victimTerminalState: null,
     victimConvergenceSec: null,
+    victimConvergenceBoundSec: 30,
+    victimConvergenceBoundHeld: false,
     neighbourProbeAttempts: 0,
     neighbourProbeFailures: 0,
     neighbourMarkerHeld: false,
@@ -108,7 +137,13 @@ export async function runOomContainment(
     const response = await request("POST", `/v1/admin/hosts/${id}/state`, { state });
     if (!response.ok) throw new Error(`set host ${id} state=${state} returned ${response.status}`);
   };
-  const ssh = async (ip: string, script: string, timeoutMs = 60_000, allowFailure = false) => {
+  const ssh = async (
+    ip: string,
+    script: string,
+    timeoutMs = 60_000,
+    allowFailure = false,
+    onStdoutLine?: (line: string) => void,
+  ) => {
     if (!/^([0-9]{1,3}\.){3}[0-9]{1,3}$/.test(ip)) throw new Error("unsafe agent1 host IP");
     const proc = Bun.spawn([
       "ssh", "-i", `${process.env.HOME}/.ssh/platinum_agent1_ed25519`,
@@ -117,10 +152,35 @@ export async function runOomContainment(
     ], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
     proc.stdin.write(script);
     proc.stdin.end();
+    const readStdout = async () => {
+      const reader = proc.stdout.getReader();
+      const decoder = new TextDecoder();
+      let output = "";
+      let pending = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const chunk = decoder.decode(value, { stream: true });
+        output += chunk;
+        pending += chunk;
+        const lines = pending.split("\n");
+        pending = lines.pop() ?? "";
+        for (const line of lines) onStdoutLine?.(line.trim());
+      }
+      const tail = decoder.decode();
+      output += tail;
+      pending += tail;
+      if (pending) onStdoutLine?.(pending.trim());
+      return output;
+    };
     const timer = setTimeout(() => proc.kill("SIGKILL"), timeoutMs);
-    const output = (await new Response(proc.stdout).text()) + (await new Response(proc.stderr).text());
-    const code = await proc.exited;
+    const [stdout, stderr, code] = await Promise.all([
+      readStdout(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
     clearTimeout(timer);
+    const output = stdout + stderr;
     if (code !== 0 && !allowFailure) throw new Error(`host command failed (${code}): ${output.trim().slice(0, 300)}`);
     return { code, output: output.trim() };
   };
@@ -216,6 +276,9 @@ printf 'AGENT_PID=%s\n' "$(systemctl show platinum-host-agent -p MainPID --value
     if (!Number.isFinite(report.scopeMemoryMaxBytes) || report.scopeMemoryMaxBytes <= 0) throw new Error("victim scope has no finite memory.max");
 
     const faultAt = Date.now();
+    let allocatorObservedAt: number | null = null;
+    let oomObservedAt: number | null = null;
+    let terminalObservedAt: number | null = null;
     const injection = ssh(target.public_ip!, `set -uo pipefail
 unit=$(systemctl list-units --type=scope --state=running --no-legend 'pt-vm-${victim}-*' | awk 'NR==1{print $1}')
 test -n "$unit" || { echo 'ERROR=victim scope missing'; exit 20; }
@@ -230,13 +293,17 @@ rm -f "$obs"
   for _ in $(seq 1 1200); do
     if [ -r "$dir/memory.events" ]; then
       current=$(awk '$1=="oom_kill"{print $2}' "$dir/memory.events")
-      if [ "$current" -gt "$before" ]; then printf 'OOM_KILL_AFTER=%s\n' "$current" > "$obs"; exit 0; fi
+      if [ "$current" -gt "$before" ]; then
+        printf 'OOM_KILL_AFTER=%s\n' "$current" | tee "$obs"
+        exit 0
+      fi
     fi
     sleep 0.05
   done
   printf 'OOM_KILL_AFTER=%s\n' "$before" > "$obs"
 ) & observer=$!
 set +e
+printf 'ALLOCATOR_STARTED=1\n'
 python3 - "$dir" "$limit" <<'PY'
 import os, sys, time
 directory, limit = sys.argv[1], int(sys.argv[2])
@@ -260,7 +327,10 @@ cat "$obs" 2>/dev/null || printf 'OOM_KILL_AFTER=%s\n' "$before"
 printf 'TRIGGER_RC=%s\n' "$trigger_rc"
 printf 'UNIT_ACTIVE=%s\n' "$(systemctl is-active "$unit" 2>/dev/null || true)"
 rm -f "$obs"
-`, 120_000, true);
+`, 120_000, true, (line) => {
+      if (line === "ALLOCATOR_STARTED=1" && allocatorObservedAt === null) allocatorObservedAt = Date.now();
+      if (/^OOM_KILL_AFTER=\d+$/.test(line) && oomObservedAt === null) oomObservedAt = Date.now();
+    });
 
     let injectionDone = false;
     let terminal: string | null = null;
@@ -275,7 +345,7 @@ rm -f "$obs"
       if (!result || result.code !== 0 || result.stdout.trim() !== "h3-neighbour") report.neighbourProbeFailures++;
       if (!terminal && victimState && ["failed-start", "failed"].includes(victimState)) {
         terminal = victimState;
-        report.victimConvergenceSec = Math.round((Date.now() - faultAt) / 100) / 10;
+        terminalObservedAt = Date.now();
       }
       await sleep(250);
     }
@@ -290,9 +360,25 @@ rm -f "$obs"
         const state = await p.state(victim);
         return ["failed-start", "failed"].includes(state) ? state : null;
       });
-      if (terminal) report.victimConvergenceSec = Math.round((Date.now() - faultAt) / 100) / 10;
+      if (terminal) terminalObservedAt = Date.now();
+    }
+    // Preserve a late terminal observation as diagnostic evidence after the
+    // bound, but never turn it into a pass: victimConvergenceBoundHeld below
+    // still compares the end-to-end clock with the unchanged 30-second gate.
+    if (!terminal) {
+      const lateState = await p.state(victim).catch(() => null);
+      if (lateState && ["failed-start", "failed"].includes(lateState)) {
+        terminal = lateState;
+        terminalObservedAt = Date.now();
+      }
     }
     report.victimTerminalState = terminal;
+    Object.assign(report, causalOomTimings(faultAt, allocatorObservedAt, oomObservedAt, terminalObservedAt));
+    report.victimConvergenceBoundHeld = report.victimConvergenceSec !== null &&
+      report.victimConvergenceSec <= report.victimConvergenceBoundSec;
+    if (oomObservedAt !== null && terminalObservedAt !== null && report.oomToTerminalStateSec === null) {
+      report.notes.push("terminal state was observed before the streamed host OOM marker; transport ordering prevents a causal split");
+    }
 
     const finalNeighbour = await p.exec(neighbour, ["sh", "-c", "cat /root/.h3-neighbour"]).catch(() => null);
     report.neighbourMarkerHeld = report.neighbourProbeAttempts > 0 && report.neighbourProbeFailures === 0 &&
@@ -313,7 +399,7 @@ printf 'AGENT_ACTIVE=%s\n' "$(systemctl is-active platinum-host-agent)"
     await restorePeers();
 
     report.invariantHeld = report.scopeOomGroup === 1 && (report.oomKillDelta ?? 0) > 0 &&
-      report.victimTerminalState !== null && report.neighbourMarkerHeld &&
+      report.victimTerminalState !== null && report.victimConvergenceBoundHeld && report.neighbourMarkerHeld &&
       report.hostAgentSurvived && report.recoveryPlacedOnTarget;
   } catch (error: any) {
     report.notes.push(`failure: ${error?.message ?? String(error)}`);

@@ -1,5 +1,11 @@
 # PlatinumBench — capacity, resilience & competitive proof
 
+**BENCH_VERSION: 21** — decomposes H3's unchanged 30-second end-to-end gate into
+fault-to-allocator, allocator-to-kernel-OOM, and kernel-OOM-to-terminal-state
+observations. Streamed host markers preserve causal evidence even when the
+injector or state transition crosses the deadline; missing or out-of-order
+observations remain unproven rather than manufacturing a timing.
+
 **BENCH_VERSION: 20** — makes the H3 victim-convergence clock honest: victim
 state and neighbour health are sampled concurrently from fault initiation under
 one fixed 30-second deadline, rather than beginning the terminal-state wait only

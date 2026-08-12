@@ -63,6 +63,12 @@ bun agent1/run-verify.ts --lane agent1 --suite stability --repeat 5         # D3
   also failed to trigger OOM in the fixed window. Future instrumentation should retain
   allocator-start, kernel OOM/CH death, host publication, and CP state timestamps as
   separate diagnostics while leaving the end-to-end 30s pass condition unchanged.
+  BENCH_VERSION 21 does this by streaming `ALLOCATOR_STARTED` and the cgroup
+  `OOM_KILL_AFTER` edge over the existing SSH channel while public victim/neighbour probes
+  continue concurrently. Keep late terminal observations as diagnostics, but calculate
+  `victimConvergenceBoundHeld` only from fault initiation against the fixed 30s bound;
+  missing or out-of-order causal timestamps stay null. The first cross-host samples show
+  allocator→OOM dominates (12.6s/23.5s) while OOM→state is sub-second (0.7s/0.2s).
 - The `durability` layer is agent1-only and destructive to its own sandbox. It
   proves remote backup/restore byte fidelity with an Ed25519 marker and publishes
   backup time, VM-loss detection, restore-to-exec RTO, and a conservative RPO

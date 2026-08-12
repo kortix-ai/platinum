@@ -93,7 +93,7 @@ Source of truth for everything Marko asked + build status. Update continuously.
   Cloud Hypervisor process. Three identical final runs covered both hosts and held signed
   restore fidelity: backup 2.9–4.1s, detection 3.9–4.2s, RTO 10.3–14.0s, RPO 3.5–4.7s;
   zero verifier guests leaked and independent public liveness passed.
-- 🔨 H3 deterministic VM OOM containment: BENCH_VERSION 20 is restored, placement-
+- 🔨 H3 deterministic VM OOM containment: BENCH_VERSION 21 is placement-
   selectable, and wall-clock honest. Champion baseline reproduced `memory.oom.group=0`
   despite victim-only observed failure. `OOMPolicy=kill` proved atomic group OOM and
   neighbour/agent/recovery isolation on both hosts, but host-2 missed the 30s terminal-
@@ -103,8 +103,13 @@ Source of truth for everything Marko asked + build status. Update continuously.
   challenger cut death-to-publication to 57ms and held 3/4 runs (12.3–28.7s), but one
   host-2 run crossed 30s because the OOM itself occurred at 30.995s; it was reverted.
   A cold 1x-cap challenger produced zero OOM in the fixed guard and was also reverted.
-  Next: publish allocator→OOM and OOM→state timings separately, then make the trigger
-  deterministic without weakening the end-to-end bound; repeat-five on both hosts.
+  BENCH_VERSION 21 now publishes fault→allocator, allocator→OOM, and OOM→state while
+  preserving the unchanged 30s end-to-end gate. One live run per host measured
+  allocator→OOM at 12.6s/23.5s and OOM→state at 0.7s/0.2s, with zero neighbour failures,
+  host-agent survival, same-host recovery, and clean teardown. Both correctly remained
+  red because group=0. Next: make allocator→OOM deterministic without weakening the
+  end-to-end oracle, restore atomic group policy plus direct VMM death detection, and
+  require repeat-five on both hosts.
 - ✅ Repair the watchdog's current Bun FFI type contract (`Library`, not removed
   `DynamicLibrary`); API typecheck and watchdog unit tests pass without runtime changes.
 - ⏳ Add a process-scoped S3 outage injector that cannot sever host CP traffic, then

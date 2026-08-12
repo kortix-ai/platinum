@@ -179,3 +179,9 @@ it. Amend status in place when a decision changes; keep the trail.
   reject the cold 1x-cap variant that produced no OOM inside the guard window. Preserve
   both negative reports; next separate trigger, death, and publish timestamps without
   changing the end-to-end pass condition. ⏳
+- **2026-08-12 · Decompose H3 causally but keep one unchanged end-to-end pass gate** —
+  streamed allocator and cgroup-OOM markers distinguish memory-pressure delay from VMM
+  death publication, while the scored invariant remains terminal state within 30s from
+  fault initiation. BENCH_VERSION 21 measured allocator→OOM at 12.6s/23.5s and
+  OOM→state at 0.7s/0.2s across the two hosts; this ranks deterministic pressure as the
+  next subproblem without certifying the non-atomic `memory.oom.group=0` champion. ✅

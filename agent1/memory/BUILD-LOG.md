@@ -956,3 +956,31 @@ and cold-cap red `16-27-13-203Z`; commits `0a791948`, `1d1f0edb`, `bba5816f`,
 `c8c6319c`; workflows `31616633101`, `31617358669`, `31617753954`, `31618069610`;
 Linux container host-agent tests passed twice in 27.215s/26.980s. No main/staging/prod
 branch, host, API, or environment was touched.
+
+### 2026-08-12 18:46 · Split H3 trigger and publication latency without weakening its gate
+what: hardened the placement-selectable VM-cgroup OOM guard as BENCH_VERSION 21. It now
+streams an allocator-start marker and the exact cgroup `oom_kill` edge while continuing
+concurrent public victim-state and neighbour probes. Reports retain fault→allocator,
+allocator→OOM, OOM→terminal-state, complete victim RTO, and an explicit fixed 30s bound
+verdict. Late or out-of-order observations remain diagnostic/null and cannot turn a run
+green. Added focused causal-timing tests and exposed the split in runner output.
+why: the rejected direct-VMM challenger proved OOM-to-publication can be 57ms, yet one
+run still crossed 30s because OOM itself arrived at 30.995s. The next product experiment
+needs to optimize the causal bottleneck rather than conflating kernel pressure time with
+state publication or weakening the end-to-end reliability oracle.
+outcome: benchmark hardening kept; no product/runtime change was made. One unchanged live
+fault per agent1 host measured fault→allocator 0.7s/0.7s, allocator→OOM 12.6s/23.5s,
+OOM→state 0.7s/0.2s, and complete victim RTO 14.0s/24.3s. Both had one real OOM kill,
+zero of 35/50 neighbour probes fail, unchanged host-agent PIDs, same-host recovery in
+0.8s/1.4s, and clean teardown. Both correctly remained red because the current champion
+has `memory.oom.group=0`; H3 stays partial at 32/53. Independent public liveness passed,
+public health was ok, both hosts ended ready/proxy-reachable and uncordoned at zero CPU
+allocation, and zero H3-owned sandboxes remained.
+evidence: exact commands `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun
+agent1/bench/run.ts --lane agent1 --layer chaos --case vm-cgroup-oom --target-index 0`
+and `--target-index 1`; reports
+`reports/agent1/bench/2026-08-12T16-44-32-355Z-vm-cgroup-oom.json` and
+`reports/agent1/bench/2026-08-12T16-44-59-016Z-vm-cgroup-oom.json`; causal tests 2/2,
+runner bundle, diff check, authenticated fleet/zero-leak audit, public `/health`, and
+exact final liveness command all passed. No main/staging/prod branch, host, API, or
+environment was touched.

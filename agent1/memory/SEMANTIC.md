@@ -150,6 +150,16 @@ the red sample's OOM itself occurred 30.995s after fault initiation. A cold
 Both challengers were reverted and recovery roll `31618069610` held. H3 remains partial;
 the next guard revision must publish allocator→OOM and OOM→state components while
 retaining the unchanged 30s end-to-end gate.
+**H3 causal-timing baseline (BENCH_VERSION 21, 2026-08-12):** the guard now streams an
+allocator-start marker and the real cgroup `oom_kill` edge while continuing concurrent
+public state/neighbour probes. One current-champion run on each host measured
+fault→allocator 0.7s/0.7s, allocator→OOM 12.6s/23.5s, and OOM→terminal-state 0.7s/0.2s;
+the complete victim RTOs were 14.0s/24.3s. Both hosts had zero neighbour probe failures,
+unchanged host-agent PIDs, same-host recovery in 0.8s/1.4s, and clean teardown. Both
+correctly remained red because `memory.oom.group=0`. This confirms the current variable
+is memory-pressure time before the kernel OOM, not state publication after it; H3 remains
+partial until atomic policy plus deterministic allocator-to-OOM hold repeat-five on both
+hosts under the unchanged 30s gate.
 **Physical-host-loss baseline (BENCH_VERSION 4, 2026-08-12):** agent1 now has a
 second protected EM-B130E-NVMe-64G recovery host with the same kernel/family,
 XFS reflink data dir, S3 namespace, secure host key, trusted vsock/sealing path,

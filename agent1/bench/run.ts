@@ -78,7 +78,7 @@ if (layer === "liveness") {
       Number(arg("target-index") ?? 0),
     );
     write("vm-cgroup-oom", rep);
-    console.log(`\nL3 chaos — ${rep.case}: oom-group=${rep.scopeOomGroup ?? "unproven"} oom-kill-delta=${rep.oomKillDelta ?? "unproven"} victim-RTO=${rep.victimConvergenceSec ?? "unbounded"}s neighbour-failures=${rep.neighbourProbeFailures}/${rep.neighbourProbeAttempts} agent=${rep.hostAgentSurvived ? "SURVIVED" : "FAILED"} recovery=${rep.recoverySec ?? "unbounded"}s invariant=${rep.invariantHeld ? "HELD" : "VIOLATED"}`);
+    console.log(`\nL3 chaos — ${rep.case}: oom-group=${rep.scopeOomGroup ?? "unproven"} oom-kill-delta=${rep.oomKillDelta ?? "unproven"} allocator→OOM=${rep.allocatorToOomSec ?? "unbounded"}s OOM→state=${rep.oomToTerminalStateSec ?? "unbounded"}s victim-RTO=${rep.victimConvergenceSec ?? "unbounded"}s/${rep.victimConvergenceBoundSec}s neighbour-failures=${rep.neighbourProbeFailures}/${rep.neighbourProbeAttempts} agent=${rep.hostAgentSurvived ? "SURVIVED" : "FAILED"} recovery=${rep.recoverySec ?? "unbounded"}s invariant=${rep.invariantHeld ? "HELD" : "VIOLATED"}`);
     process.exit(rep.invariantHeld ? 0 : 1);
   }
   const { runChaos } = await import("./chaos.ts");

@@ -176,8 +176,8 @@ for `main`:
     traffic and stranded its own cleanup, so it was rejected and recovered. Build an
     injector scoped to the host-agent's object-storage connection only; require uncached
     create to fail cleanly within a bound, preserve CP connectivity, and prove recovery.
-13. **Deterministic H3 VM-cgroup OOM containment.** BENCH_VERSION 20 is restored and
-    fail-closed across explicit host indices. Champion: `memory.oom.group=0`, one OOM,
+13. **Deterministic H3 VM-cgroup OOM containment.** BENCH_VERSION 21 is fail-closed
+    across explicit host indices. Champion: `memory.oom.group=0`, one OOM,
     victim 6.9s, neighbour 0/22 failures, agent survived, recovery 0.8s — observed
     isolation but no atomic guarantee. `OOMPolicy=kill` set group=1 and held neighbour/
     agent/recovery on both hosts; host-2 nevertheless missed the 30s state bound because
@@ -186,9 +186,13 @@ for `main`:
     VMM-death publication and held 3/4 explicit runs at 12.3–28.7s, but one host-2 run
     missed 30s because kernel OOM itself landed at 30.995s. A cold 1x-cap attempt then
     produced no OOM kill in the guard window. Both challengers were reverted; recovery
-    workflow `31618069610` passed. Next: add split trigger/death/publication timings,
-    make the trigger deterministic without weakening the fixed oracle, and require
-    repeat-five on each host before moving H3 from partial to probed.
+    workflow `31618069610` passed. The guard now emits fault→allocator,
+    allocator→kernel-OOM, and kernel-OOM→terminal-state components without weakening the
+    fixed 30s oracle. One current-champion run per host measured 12.6s/23.5s to OOM and
+    only 0.7s/0.2s from OOM to state; both had zero neighbour failures, agent survival,
+    same-host recovery, clean teardown, and remained red on group=0. Next: make the
+    allocator trigger deterministic, then restore atomic policy plus direct death
+    detection and require repeat-five on each host before moving H3 to probed.
 ## Done
 
 - **2026-08-12 — Placement-aware VM-process-loss durability locked.** The prior guard
