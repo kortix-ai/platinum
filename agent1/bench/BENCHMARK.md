@@ -1,5 +1,13 @@
 # PlatinumBench — capacity, resilience & competitive proof
 
+**BENCH_VERSION: 17** — locks recurring-heartbeat-safe host releases. The host
+agent emits bounded accepted/rejected sequence evidence for the full regular
+telemetry body, and a rollout cannot pass until each target has an authoritative
+accepted `seq>=7` beyond the scheduler's 30-second freshness cutoff. The workflow
+then requires authenticated public create→exec→delete. This permanently guards
+the `diskUsage.categories=null` incident where register/readiness passed but every
+regular heartbeat was schema-rejected and the fleet became unschedulable.
+
 **BENCH_VERSION: 16** — replaces the old false-green C6 chaos case with a
 placement-aware disk-pressure guard. It deterministically fills one agent1
 host beyond the scheduler's 90% hard floor, requires the control plane to

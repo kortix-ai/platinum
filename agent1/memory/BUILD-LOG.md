@@ -816,3 +816,39 @@ closeout: committed and pushed only `agent1` as `e0368ebc`. Local HEAD and
 only memory and retained benchmark reports and did not trigger a host/control-plane
 deployment. Both emergency-recovery agents still had fresh heartbeat ages (2.7s/1.1s),
 public health was green, and zero live sandboxes remained after the push.
+
+### 2026-08-12 16:39 · Repaired recurring host heartbeats and made the release gate prove them
+what: traced the P0 from retained host/CP journals and the exact tick-six code boundary.
+The new per-heartbeat disk-capacity snapshot carried a nil Go slice before any slow
+breakdown scan; JSON encoded `diskUsage.categories=null`, while the control plane's zod
+schema requires an array. Registration and the synchronous minimal secret capability
+heartbeat omitted that field and passed, but every regular heartbeat was rejected before
+the authoritative timestamp write. Changed the wire value to `[]`, added bounded regular
+heartbeat accepted/rejected sequence evidence, and made every host roll require an
+accepted `seq>=7` beyond the scheduler's 30-second cutoff. Added an environment-scoped
+authenticated public create→exec→delete step to the host workflow.
+why: systemd-active, register, self-test, readiness, and a reduced-body heartbeat can all
+be green while the scheduler has no fresh host. Host release truth must include the exact
+recurring request body and customer path that determine schedulability.
+outcome: kept. Linux/amd64 static host binaries built; shell fixture, YAML parse, bash
+syntax, and diff checks passed. Exact-SHA Agent-1 workflow `31607419872` rolled both hosts
+at `git:8405b2103474` in 3m05s. Host-1 and host-2 each passed the new gate at accepted
+sequence 7; subsequent independent journals showed host-1 through seq 19 and host-2
+through seq 13, zero service restarts, and S3 enabled. Both authoritative rows remained
+ready/fresh with `s3Configured=true` and `diskUsage.categories=[]`. Workflow public
+liveness passed on `sbx_01KZV6ENFDP114HYCCPF2CF3QX`; an independent identical command
+passed on `sbx_01KZV6FDD3DPXD9ZYP99XPTCTB`. The degraded old binary is retired.
+
+follow-up finding: a post-fix `durability` run proved the backup half (36,085,179 bytes
+uploaded to the lane S3 namespace in 4.1s) but failed before VM loss because the verifier
+always SSHes to `agent1-host` and placement selected host-2. It cleaned the sandbox and
+public liveness remained green. This is retained as a red verifier portability finding,
+not a restore regression; placement-aware fault routing is newly ranked.
+evidence: root-cause CP log had no regular `/heartbeat` requests after the minimal startup
+beat; source contract `HeartbeatBody.diskUsage.categories` requires an array; regression
+test `TestScanDiskCapacityEncodesEmptyCategoriesAsArray`; implementation commit
+`8405b210`; workflow `31607419872`; exact final command `PT_TOKEN=$(bash infra/env.sh get
+agent1 ADMIN_TOKEN) bun agent1/bench/run.ts --lane agent1 --layer liveness` = PASS; failed
+verifier report `reports/agent1/bench/2026-08-12T14-37-11-358Z-durability.json`; public
+`/health` = ok; zero live run-owned sandboxes remained. No main/staging/prod branch, host,
+API, or environment was touched.

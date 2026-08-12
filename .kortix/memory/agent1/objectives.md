@@ -112,16 +112,6 @@ for `main`:
 
 ## Ranked
 
-P0. **Repair recurring host heartbeats and make the release gate prove scheduler
-freshness.** Exact Agent-1 workflows `31603749286` (challenger) and `31604127001`
-(full source revert) both passed while each current-source agent advanced roughly six
-five-second ticks, froze, aged beyond the scheduler's 30s window, and made public create
-return HTTP 503 no-capacity. Go 1.22.12 and 1.22.2 reproduced it; SIGQUIT found the loop
-parked at its ticker. The lane is temporarily usable on an older heartbeating binary,
-but that build cannot parse the current S3 endpoint and runs archive/CAS local-only.
-Instrument tick-six telemetry and the CP response, fix the cause, then gate every host
-roll on repeated `last_heartbeat` advancement for >30s and authenticated liveness.
-
 0. **PlatinumBench green and baselined on the lane.** `agent1/bench/`
    run every cycle; progress = frontier movement in the capacity profile
    (tails / knee / RTO-RPO), never a 0-100 score. Every objective justifies
@@ -190,9 +180,24 @@ roll on repeated `last_heartbeat` advancement for >30s and authenticated livenes
     failures, unchanged host-agent PID, and 0.8s same-host recovery. That single held
     sample is not atomic-containment proof. The `OOMPolicy=kill` challenger and harness
     were fully reverted when the independent heartbeat P0 appeared; recover the harness
-    from `1245dae2` and resume champion/challenger only after safe current-binary rolls.
+   from `1245dae2` and resume champion/challenger only after safe current-binary rolls.
+14. **Make VM-process-loss durability placement-aware.** The current F2 probe always SSHes
+   to `agent1-host`; after the recurring-heartbeat fix it successfully uploaded a 36 MB
+   backup in 4.1s but could not inject VM loss because placement selected host-2. Resolve
+   the owning host from live lane inventory, inject only there, then repeat the signed
+   backup→loss→restore guard without weakening cleanup.
 
 ## Done
+
+- **2026-08-12 — Recurring-heartbeat-safe host release locked.** The apparent tick-six
+  freeze was a wire rejection: BENCH_VERSION 16's fresh capacity snapshot serialized a
+  nil `diskUsage.categories` slice as JSON null, while the CP required an array. Startup
+  registration and the minimal capability heartbeat passed, hiding that every regular
+  heartbeat failed before `last_heartbeat` updated. Commit `8405b210` sends `[]`, records
+  bounded accepted/rejected sequence evidence, and requires an accepted regular `seq>=7`
+  beyond the 30-second scheduler cutoff plus authenticated public create→exec→delete.
+  Exact workflow `31607419872` passed both hosts in 3m05s; each held seq 7, later sequences
+  continued with zero restart, S3/CAS returned on both, and independent liveness passed.
 
 - **2026-08-12 — Host-roll phantom long-op drain retired.** Baseline workflow
   `31600116539` saw two idle long ops on each host because `pgrep -f` searched the entire

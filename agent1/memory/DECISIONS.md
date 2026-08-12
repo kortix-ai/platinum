@@ -151,3 +151,10 @@ it. Amend status in place when a decision changes; keep the trail.
   the known-heartbeating old binary with S3/CAS explicitly degraded. A current build may
   return only after repeated `last_heartbeat` advancement beyond 30s and authenticated
   create→exec→delete pass. H3 remains open. ⏳
+- **2026-08-12 · Host releases require an authoritative regular heartbeat beyond the
+  scheduler freshness cutoff, then a customer-path lifecycle** — startup registration,
+  readiness, and the minimal capability heartbeat exercise a smaller wire body and can
+  all pass while regular telemetry is schema-invalid. The agent therefore logs accepted
+  sequences only after the CP response, the rollout requires `seq>=7` after 30 seconds,
+  and CI finishes with public create→exec→delete. Exact Agent-1 workflow `31607419872`
+  held this contract on both hosts. ✅

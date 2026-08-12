@@ -242,13 +242,21 @@ bun agent1/run-verify.ts --lane agent1 --suite stability --repeat 5         # D3
 - Agent-1 host rolls use the `Agent-1` GitHub Environment. It owns `HOSTS` as
   `51.159.202.234 51.159.202.237`; a watched roll must finish green and the live host rows
   must report the dispatched SHA before benchmarking. Registration/readiness is not a
-  sufficient health gate: sample each target's authoritative `hosts.last_heartbeat` for
-  longer than the scheduler's 30s freshness cutoff and require multiple advances, then
-  run authenticated create→exec→delete. The 2026-08-12 current-source agents froze after
-  roughly six ticks despite a green workflow. If emergency recovery uses the preserved
-  old binary, record its checksum/version and verify journal S3 state; that build cannot
-  parse the current URL endpoint and is archive/CAS local-only, so it is degraded recovery,
+  sufficient health gate: the agent now logs regular full-body heartbeat acceptance only
+  after the CP response succeeds, and the rollout requires `seq>=7` beyond the scheduler's
+  30s freshness cutoff before it runs authenticated create→exec→delete. Keep heartbeat
+  collection fields wire-valid from the first tick: Go nil slices encode as JSON `null`,
+  not `[]`, and the CP schema can reject the entire beat before `last_heartbeat` advances.
+  The 2026-08-12 incident was exactly `diskUsage.categories=null`; registration and the
+  minimal secret-capability beat hid it. If emergency recovery ever uses the preserved old
+  binary, record its checksum/version and verify journal S3 state; that build cannot parse
+  the current URL endpoint and is archive/CAS local-only, so it is degraded recovery,
   never a completed fix.
+- `durability` currently injects VM loss through the fixed `agent1-host` SSH alias even
+  though placement spans two hosts. A backup can complete correctly and the verifier can
+  then fail with an empty SSH error when the guest lives on host-2. Until the probe resolves
+  placement to the owning host's public IP/key (as `disk-pressure` does), retain such a run
+  as a red verifier finding and do not interpret it as an S3 restore regression.
 - An empty public-IP discovery result is a transient observation, not authority to erase a
   known host route. Verify both the live `public_ip` and `proxy_reachable` after every host
   restart; BENCH_VERSION 13 guards this on agent1.

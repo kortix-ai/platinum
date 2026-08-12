@@ -293,17 +293,24 @@ full 300-second bounds, and took 11m13s. An executable-aware classifier retained
 archive/backup tar and template/podman detection without matching wrappers. Exact-SHA
 workflow `31601961043` rolled both hosts with all gates green in 1m48s (44s roll step),
 and independent public liveness held at `git:bae7a31fdadc`.
-**Host-roll heartbeat-gate finding (2026-08-12):** service active, registration,
-self-test, and one readiness transition do not prove schedulability. Two successive
+**Host-roll recurring-heartbeat lock (2026-08-12):** service active, registration,
+self-test, and one readiness transition did not prove schedulability. Two successive
 current-source rolls passed those checks, then both agents stopped advancing
-`hosts.last_heartbeat` after roughly six 5s ticks; after 30s the scheduler correctly
-excluded them and public create returned 503 no-capacity. The behavior survived a full
-source revert and Go 1.22.12→1.22.2 rebuild, while a preserved old binary heartbeats
-indefinitely but disables S3/CAS because it predates URL endpoint normalization. Therefore
-agent1 is temporarily usable in explicit local-only archive/CAS degraded mode. Release
-truth for hosts now requires recurring DB heartbeat advancement beyond the scheduler
-freshness cutoff plus authenticated create→exec→delete; fixing the tick-six telemetry/
-CP-response interaction is the lane's P0 before H3 work resumes.
+`hosts.last_heartbeat`; after 30s the scheduler correctly excluded them and public create
+returned 503 no-capacity. The root cause was a host/CP wire-contract violation introduced
+by BENCH_VERSION 16: before the first slow disk-breakdown scan,
+`scanDiskCapacity()` encoded its nil `categories` slice as JSON `null`, while the CP's
+heartbeat schema requires an array. The synchronous minimal startup heartbeat therefore
+succeeded, but every regular full-body heartbeat was rejected before its authoritative
+timestamp write. Commit `8405b210` initializes the field as `[]`, logs bounded accepted/
+rejected regular sequences, and makes host rolls require an accepted `seq>=7` beyond the
+scheduler's 30s freshness cutoff plus public create→exec→delete. Exact-SHA workflow
+`31607419872` held on both hosts at seq 7 and the agents continued through seq 19/13 with
+zero restarts; both again advertised `s3Configured=true`, and two independent public
+liveness runs passed. The old-binary local-only degraded recovery is retired. A follow-up
+durability probe uploaded a 36 MB S3 backup in 4.1s but exposed an unrelated verifier gap:
+VM fault injection still pins SSH alias `agent1-host`, so a guest placed on host-2 cannot
+be killed by that guard. The failed report is retained and is not a platform regression.
 
 ## 7. Credibility — the proof (or it's benchmarketing)
 
