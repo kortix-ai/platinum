@@ -411,3 +411,12 @@ unchanged stateful public-admin migrations alternated both directions and all he
 target placement and persistent marker fidelity, 0/340 colocated-neighbour failures,
 and clean teardown. Coverage is 36/54 (67%). The 47.6s tail is retained as the current
 B2 frontier, not averaged away.
+**Ephemeral-lifecycle lock (BENCH_VERSION 25, 2026-08-12):** the lane-aware A9 guard
+creates a real public sandbox, commits a persistent marker, and advances only that row's
+idle/retention clocks. Five corrected identical runs held all 60 assertions: auto-stop
+5.7–7.0s, auto-archive 11.7–73.7s, and auto-delete 3.3–7.0s. Every run reconciled host
+capacity, proved an S3 archive key plus completed archive command, returned public 404
+only after an authoritative `deleted`/`deleted_at` state, quiesced all lifecycle commands,
+and left zero live verifier rows. The initial 0/5 report was a fail-closed oracle spelling
+error (`true` versus `t`), not a platform failure, and remains retained. Coverage is
+37/54 (69%).

@@ -323,3 +323,10 @@ bun agent1/run-verify.ts --lane agent1 --suite filesStreaming --repeat 5    # ra
   output, or retained logs. `archive_mode=on` needs one PostgreSQL restart; afterward
   verify public create→exec→delete, `pg_stat_archiver.failed_count=0`, the daily timer,
   and the absence of temporary PITR clusters/marker rows.
+- `autoLifecycle` must create a real public sandbox and backdate only that row's
+  lifecycle clocks in the selected lane DB; do not change the system clock or certify
+  fake-row transitions. Wait for terminal `stopped` and `archived`, require an S3 key
+  plus a done archive command, then require public 404, authoritative soft-delete,
+  command quiescence, capacity reconciliation, and zero live leak. `psql` in unaligned
+  text mode renders PostgreSQL booleans as `true`/`false`, not `t`/`f`; retain a red
+  report if a fail-closed oracle gets that representation wrong.

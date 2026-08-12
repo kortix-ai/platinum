@@ -1,5 +1,12 @@
 # PlatinumBench — capacity, resilience & competitive proof
 
+**BENCH_VERSION: 25** — adds the A9 clock-driven ephemeral-lifecycle guard. It
+creates a real sandbox through the selected public edge, advances only that
+verifier row's idle/retention clocks, and requires bounded auto-stop,
+auto-archive, and auto-delete convergence, remote archive completion, capacity
+reconciliation, command quiescence, and zero live leak. Five identical runs
+must hold before the flow is counted.
+
 **BENCH_VERSION: 24** — adds the B2 stateful cross-host migration guard. It
 requires two ready, proxy-reachable, S3-capable hosts with the same non-empty
 snapshot family and exact CPU-model key, forces source placement, and migrates

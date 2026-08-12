@@ -26,7 +26,7 @@ Source of truth for everything Marko asked + build status. Update continuously.
 - ✅ Engine: hdr (tails) · driver (open-loop, CO-corrected) · provider (fixed interface) · workload · layer1 (perf→knee) · chaos (host-side, RTO/RPO) · liveness · run
 - ✅ First honest baselines + live chaos (host-agent-kill RTO 3.7s / 0 lost)
 - 🔨 L2 adversarial layer (saturate→escape under load) — driven by the adversary agent
-- 🔨 L3 chaos: remaining §4 cases (warm migration, add-node-linearity, region loss); F1 scoped S3 archive outage is now cross-host locked
+- 🔨 L3 chaos: remaining §4 cases (add-node-linearity, region loss); F1 scoped S3 archive outage and B2 warm migration are cross-host locked
 - ⏳ Competitor drivers (e2b/Modal/Daytona) + SWE-bench anchor + cost-per-task → publishable head-to-head
 - ⏳ Public reproducible harness + dashboard (credibility artifacts)
 
@@ -71,6 +71,13 @@ Source of truth for everything Marko asked + build status. Update continuously.
   alternated directions and held migration 9.8–46.5s, public exec downtime 10.6–47.6s
   under the fixed 60s gate, exact target/marker/cleanup, and 0/340 neighbour failures.
   Coverage is 36/54 (67%).
+- ✅ A9 ephemeral lifecycle locked: BENCH_VERSION 25 advances only one real verifier
+  sandbox's policy clocks, then requires the normal reconciler/host path to stop it,
+  archive it to S3, and soft-delete it with capacity convergence, quiesced commands,
+  public 404, and zero live leak. The initial 0/5 was a fail-closed PostgreSQL boolean
+  spelling oracle (`true` versus `t`), while every platform proof was affirmative.
+  Corrected repeat-five passed 60/60 assertions: stop 5.7–7.0s, archive 11.7–73.7s,
+  delete 3.3–7.0s. Coverage is 37/54 (69%).
 - ✅ Compat slice hardened and green: real pinned Daytona/e2b SDKs now run live rather
   than being unresolved/skipped. The first repeat-five was 0/5 and exposed a missing
   host `forward` base chain plus a verifier archive/delete race. Runtime self-heal,

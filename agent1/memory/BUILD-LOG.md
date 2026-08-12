@@ -1109,3 +1109,34 @@ Push-triggered closeout Quality `31625375867` and Tests `31625375909` were queue
 their eventual result is not claimed. The exact product SHA already passed the watched
 Agent-1 host deployment and all five fixed benchmark repetitions. No main/staging/prod
 branch, host, API, environment, secret, or deployment was touched.
+
+### 2026-08-12 20:15 · Locked A9 abandoned-sandbox lifecycle repeat-five
+what: added BENCH_VERSION 25 `autoLifecycle`, a lane-aware clock-driven guard for the
+missing A9 flow. It creates one legal real sandbox through the public agent1 edge,
+commits a persistent marker, and backdates only that row's idle/retention timestamps.
+The unchanged reconciler and host-agent must then auto-stop it, release capacity,
+auto-archive it to S3, and auto-delete it. The guard requires bounded terminal states,
+an S3 archive key plus a completed archive command, authoritative capacity equality,
+public 404 plus final soft-delete state, zero pending/in-progress commands, and zero live
+verifier leak. The first repeat-five was 0/5 because three fail-closed shell oracles
+expected PostgreSQL's boolean shorthand `t`; the lane returned affirmative `true`,
+`true|true`, and `deleted|true` on every run. Corrected only that representation oracle
+and retained the red report.
+why: an abandoned workload that fails to stop/archive/delete silently consumes compute
+or storage and eventually becomes a reliability incident. Waiting the public 1-minute/
+1-day/30-day policy horizon in a release gate is impractical, while fake rows do not
+exercise real guest stop snapshots, remote durability, or host cleanup.
+outcome: benchmark hardening kept; no runtime/product change or deployment. The corrected
+fixed guard passed five identical runs with 60/60 assertions and no flake. Auto-stop was
+5.7–7.0s, auto-archive 11.7/12.8/12.9/25.9/73.7s, and auto-delete 3.3–7.0s. Every
+capacity, S3, finality, command-quiescence, and leak invariant held. Coverage moved
+36/54 (67%) to 37/54 (69%), leaving four missing flows. Independent public
+create→exec→delete passed; public health was ok; both hosts ended ready,
+proxy-reachable, freshly heartbeating, and at zero allocation.
+evidence: exact command `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun
+agent1/run-verify.ts --lane agent1 --suite autoLifecycle --repeat 5`; retained oracle-red
+report `reports/agent1/verify/2026-08-12T18-10-51-340Z-autoLifecycle.json`; final report
+`reports/agent1/verify/2026-08-12T18-15-02-650Z-autoLifecycle.json`; `bash -n`, runner
+production bundle, coverage calculation, diff check, authenticated live fleet audit,
+public `/health`, and exact final liveness command passed. No main/staging/prod branch,
+host, API, environment, secret, or deployment was touched.

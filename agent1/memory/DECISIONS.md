@@ -204,3 +204,10 @@ it. Amend status in place when a decision changes; keep the trail.
   as a second gate, and certify stateful migration only when both directions preserve
   exact bytes/neighbours/cleanup and restore public exec within 60s. Five BENCH_VERSION
   24 runs held; the 47.6s tail remains the frontier. ✅
+- **2026-08-12 · Clock-drive only the verifier row, never the lane clock, for A9** —
+  public lifecycle units are minutes/days, so a useful release guard creates a real
+  sandbox through the public edge and backdates only its authoritative activity and
+  retention timestamps. The normal reconciler and host-agent remain the scored system;
+  direct fake-row state transitions do not count. A9 certification additionally requires
+  remote archive completion, capacity reconciliation, final public invisibility,
+  quiesced commands, and zero live leak. Five BENCH_VERSION 25 runs held. ✅

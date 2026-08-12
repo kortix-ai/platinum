@@ -157,7 +157,7 @@ for `main`:
 8. **Alert independence.** alert-cron runs on the box it monitors (shared
    fate — proven blind in the 2026-08-08 incident). Move lane alerting off-box.
 9. **Coverage to 100%.** `bun agent1/bench/coverage.ts` is the matrix —
-    67% probed (15 bench + 21 verify of 54 flows), 5 missing,
+    69% probed (15 bench + 22 verify of 54 flows), 4 missing,
     13 partial. H3 is now explicit partial coverage rather than hidden inside H4:
     BENCH_VERSION 20 deterministically exposes the current atomicity/convergence gap.
     Every cycle that adds a probe moves a flow up; every limits
@@ -192,6 +192,20 @@ for `main`:
     repeat-five on both hosts, with zero neighbour loss. Do not retry another variant;
     return only with a genuinely new trigger architecture.
 ## Done
+
+- **2026-08-12 — A9 auto-stop/archive/delete lifecycle benchmark-locked.**
+  BENCH_VERSION 25 creates one real sandbox through the public agent1 edge and advances
+  only that row's policy clocks; the unchanged reconciler and host-agent must perform
+  stop, remote S3 archive, and delete. An initial 0/5 report retained 9/12 assertions per
+  run but was a verifier-only boolean spelling error: PostgreSQL returned affirmative
+  `true`, `true|true`, and `deleted|true` while the script expected `t`. The corrected
+  fixed guard passed five identical runs with 60/60 assertions and no flake: stop
+  5.7–7.0s, archive 11.7–73.7s, delete 3.3–7.0s, exact capacity reconciliation,
+  S3 key plus completed archive command, public 404/final deleted row, zero active
+  lifecycle commands, and zero live leak. Independent liveness and fleet readiness
+  held. Coverage moved 36/54 (67%) to 37/54 (69%). Reports:
+  `reports/agent1/verify/2026-08-12T18-10-51-340Z-autoLifecycle.json` (oracle red) and
+  `reports/agent1/verify/2026-08-12T18-15-02-650Z-autoLifecycle.json` (final green).
 
 - **2026-08-12 — B2 stateful warm migration benchmark-locked.** The first live guard
   failed closed without touching a guest because both identical EPYC 4245P agent1 hosts

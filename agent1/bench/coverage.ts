@@ -24,7 +24,7 @@ export const FLOWS: Flow[] = [
   { area: "lifecycle", flow: "stop/start (waited)", status: "bench", probe: "bench:stop_start_ms", notes: "2026-08-12: REST query wait contract locked; live L1 4/4 green" },
   { area: "lifecycle", flow: "pause/resume aliases", status: "missing" },
   { area: "lifecycle", flow: "delete + capacity release", status: "verify", probe: "verify/e2e-deep.sh", notes: "capacity-leak checks" },
-  { area: "lifecycle", flow: "auto-stop/auto-archive/auto-delete (ephemeral TTLs)", status: "missing", notes: "needs clock-driven probe" },
+  { area: "lifecycle", flow: "auto-stop/auto-archive/auto-delete (ephemeral TTLs)", status: "verify", probe: "verify/auto-lifecycle-e2e.sh", notes: "BENCH_VERSION 25 advances only a real verifier sandbox's policy clocks and requires stop/archive/delete convergence, S3 archive completion, capacity reconciliation, command quiescence, and zero live leak" },
   { area: "lifecycle", flow: "resize cpu/ram/disk", status: "missing" },
   // ── state & storage ──
   { area: "state", flow: "fork (warm CoW)", status: "bench", probe: "bench:fork_warm_ms + verify/e2e-deep.sh persistent-byte/isolation guard", notes: "disk-only one-shot fork excludes guest tmpfs" },
