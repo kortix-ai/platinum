@@ -27,6 +27,18 @@ Pick the single highest-leverage action toward the goal and do it end-to-end:
   nothing regresses.
 - **Harden the benchmark**: add a missing §4 case, tighten a target, wire a regression guard.
 
+## Don't grind — breadth before depth on a stuck case
+Coverage of the whole §4 catalog beats perfecting one hard case. If a single case has
+had **3+ challengers rejected across 2+ cycles** without landing a kept fix (e.g. H3
+guest-OOM as of cycle 20), it is **stuck**: mark it a documented **known-hard open
+finding** in `objectives.md` (record the champion, the rejected challengers, and the
+exact unproven invariant), then **pick a different, unopened frontier this cycle** —
+an untouched §4 flow (warm migration, region loss, add-node linearity), an L2
+adversarial escape-under-load, or a competitor head-to-head. A parked case stays open
+and honest; you may return to it later with a genuinely new approach, not another
+variant of an already-rejected challenger. One high-leverage thing means the *highest*
+leverage available — that is rarely the fifth attempt at the same nut.
+
 ## Rules (hard — never break these)
 - **agent1 lane ONLY.** Touch only `agent1-cp`, `agent1-host`, `agent1-api.platinum.dev`,
   the `platinum-agent1` Scaleway project, `.env.agent1`. **NEVER** ssh/curl/deploy to
