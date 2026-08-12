@@ -1448,3 +1448,13 @@ and `2026-08-12T20-53-45-515Z-postgres-outage.json`; clean after reports
 agent1 --layer chaos --case postgres-outage`; focused tests 43/43, server bundle, chaos
 unit tests 2/2, benchmark bundle, diff check, public health, PostgreSQL active, zero
 rollback timers/lock, and public liveness passed.
+
+closeout: product commit `d40ce2f2` remains the exact deployed SHA. Benchmark/report/
+memory closeout commit `9f147d54` was pushed only to `agent1`; local HEAD,
+`origin/agent1`, and `ls-remote` matched, and the worktree was clean before this final
+append. Push-triggered Quality `31642528106`, Tests `31642528082`, DB Migrations
+`31642528068`, and Secret Scan `31642528065` were queued and are not claimed. The
+product commit's separate Quality, Tests, and DB Migrations checks passed; its Secret
+Scan failed on the already-ranked historical baseline, not a newly accepted clean scan.
+The local pre-commit hook also reports gitleaks is not installed. No main/staging/prod
+branch, host, API, environment, secret, or deployment was touched.
