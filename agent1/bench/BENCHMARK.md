@@ -1,6 +1,11 @@
 # PlatinumBench — capacity, resilience & competitive proof
 
-**BENCH_VERSION: 7** — locks D2 alive-but-unserving control-plane recovery:
+**BENCH_VERSION: 8** — locks G2 public preview reachability: both flat and
+public-region wildcard DNS terminate a browser-trusted certificate on the
+control-plane gateway, the CP signs a resolved route for whichever sandbox host
+owns the guest, and the deep guard requires an exact marker from a real in-guest
+HTTP service without disabling certificate verification. It retains the D2
+alive-but-unserving control-plane recovery guard:
 SIGSTOP the active process, require the application-backed systemd watchdog to replace it,
 publish public create→exec→delete RTO, and fail if the independent 45-second safety rescue
 fires. It retains persistent-rootfs state-fidelity oracles for disk-only snapshot/fork flows
@@ -172,7 +177,7 @@ the master list — "all the flows across that we could potentially encounter."
 
 ### G. Network / edge
 - G1 **Cloudflare ↔ origin churn** (our live 525-class cold-handshake). *Invariant:* transient, self-heals; loop drives it to zero.
-- G2 **Edge-proxy (Bun :80) restart / crash** on a host. *Invariant:* preview traffic recovers.
+- G2 **Public preview gateway / host edge-proxy (Bun :80) restart or routing drift.** *Invariant:* a private signed URL traverses trusted wildcard TLS → CP owner lookup → signed route hint → owning host → guest and returns the exact marker; multi-host placement and certificate renewal cannot turn it into TLS failure or `no-such-sandbox`.
 - G3 **vsock RPC partition** (CP ↔ host :18048 severed mid-exec). *Invariant:* exec fails cleanly, reconnects, no zombie.
 - G4 **Host network flap** (interface down/up, packet loss, latency injection). *Invariant:* heartbeat gap tolerated within threshold, then quarantine.
 - G5 **DNS failure / propagation** (Cloudflare records, cert issuance).

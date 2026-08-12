@@ -69,8 +69,14 @@ bash infra/env.sh check
 
 - `agent1-api.platinum.dev` → A record to `agent1-cp` (proxied like the other
   API hosts).
-- `*.sbx-agent1.platinum.dev` → sandbox host, **DNS-only** (Caddy on the host
-  terminates TLS, DNS-01 via Cloudflare — same as staging's wildcard).
+- `*.sbx-agent1.platinum.dev` and `*.eu-west.sbx-agent1.platinum.dev` →
+  `agent1-cp`, **DNS-only**. Caddy on the CP terminates a publicly trusted
+  DNS-01 certificate, then the Bun preview gateway resolves the owning host and
+  forwards to that host's private edge proxy. Never pin preview DNS to one
+  sandbox host: the two-host recovery cell can place or restore on either one.
+  Provision with `infra/configure-preview-gateway.sh`; pass the scoped Cloudflare
+  token on stdin. The credential stays root-only and Certbot's deploy hook refreshes
+  Caddy after renewal.
 - No web app for this lane (the harness talks to the API; humans use the
   dashboard of other lanes).
 

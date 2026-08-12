@@ -381,6 +381,7 @@ fi
 
 log "6/7 edge-proxy (Bun) on :80 — REQUIRED for sandbox preview/agent traffic"
 : "${PT_EDGE_HMAC_SECRET:?edge-proxy needs PT_EDGE_HMAC_SECRET (MUST equal the CP's EDGE_HMAC_SECRET, else every signed CP hint is rejected -> 502)}"
+: "${PT_EDGE_HINT_SECRET:?edge-proxy needs PT_EDGE_HINT_SECRET matching EDGE_HINT_SECRET on the control plane}"
 : "${PT_DATABASE_URL:?edge-proxy needs PT_DATABASE_URL (Platinum DB — the edge's sandbox->internal_ip resolve)}"
 id platinum >/dev/null 2>&1 || useradd --system --shell /bin/bash --home /var/platinum --create-home platinum
 # Host CPUs are not uniformly AVX2-capable. Install Bun's x64 baseline build so
@@ -394,6 +395,7 @@ install -d -m 0755 /etc/platinum
 cat > /etc/platinum/edge-proxy.env <<EDGEENV
 DATABASE_URL=$PT_DATABASE_URL
 EDGE_HMAC_SECRET=$PT_EDGE_HMAC_SECRET
+EDGE_HINT_SECRET=$PT_EDGE_HINT_SECRET
 EDGE_PORT=80
 EDGEENV
 chmod 0600 /etc/platinum/edge-proxy.env

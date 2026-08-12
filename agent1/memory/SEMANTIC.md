@@ -181,6 +181,15 @@ real historical request/pool wedges remain continuously attackable by the same g
 The exact-SHA GitHub deployment run stopped before SSH because the Agent-1 Environment's
 `CP_HOSTS` variable was empty; direct lane-only deployment proved `git:061d55a31131`
 live, so CI environment repair remains open and is not conflated with deployment proof.
+**Public-preview reliability baseline (BENCH_VERSION 8, 2026-08-12):** the two-host
+agent1 cell had never served a valid preview URL. Flat and region-labelled DNS pointed
+at host-1, which exposed only plain HTTP :80, so every HTTPS URL failed before token or
+guest routing. After moving both wildcard records to the CP, installing a publicly
+trusted DNS-01 certificate for both shapes, and distributing the CP's `EDGE_HINT_SECRET`
+to both host edges, the fixed deep corpus passed 5/5 twice. The final no-`-k` guard
+returned the exact in-guest marker in all five runs (43–44 supported passes, zero
+failures); unknown flat/regional hosts reach a clean application 404 with TLS verify=0.
+The certificate renews using a zone-scoped Cloudflare token; a dry-run succeeded.
 
 ## 7. Credibility — the proof (or it's benchmarketing)
 
@@ -208,6 +217,8 @@ Separate Scaleway org `7813896c…` / project `platinum-agent1` `6a1011c6…`. C
 and `agent1-host-2` @ 51.159.202.237 are protected EM-B130E-NVMe-64G recovery
 peers (KVM + CH fork + XFS reflink + S3). FE `agent1.platinum.dev` (Vercel), API
 `agent1-api.platinum.dev` (NOT api-agent1 — that label is poisoned in the CF zone).
-Sandboxes `*.sbx-agent1.platinum.dev`. Own S3 bucket, DNS, dotenvx keypair. Branch
+Sandboxes `*.sbx-agent1.platinum.dev` and `*.eu-west.sbx-agent1.platinum.dev` route to
+the CP preview gateway, which resolves the owning host and sends an HMAC-signed route
+hint to its edge proxy. Own S3 bucket, DNS, dotenvx keypair. Branch
 `agent1`, PR #605. Admin login: marko@kortix.ai. Full detail: `../../docs/agent1.md`.
 all completed in 54–102s without wedging or leaking a sandbox. Each run reproduced the

@@ -417,3 +417,31 @@ agent1/bench/run.ts --lane agent1 --layer watchdog`; held reports
 `05-37-18-716Z-watchdog.json`, `05-38-14-531Z-watchdog.json`; partial negative
 `05-34-14-979Z-watchdog.json`; focused tests 15/15, server/runner compile passed;
 implementation commit `061d55a3`, guard fixes `5fa18cbc` and `89129363`.
+
+### 2026-08-12 08:22 · Made public previews trustworthy across the two-host cell
+what: traced the stable G2 deep-suite failure through DNS, TLS, the CP gateway, both
+host edges, and the guest fixture. Moved flat and `eu-west` preview wildcards from
+host-1 to the CP, installed a public DNS-01 certificate plus renewal hook, required and
+distributed `EDGE_HINT_SECRET` to both edges, and codified the entire path in the agent1
+provisioner. Replaced the verifier's nonexistent `busybox httpd` with a process-checked
+core-Perl service and removed `curl -k`; bumped the contract to BENCH_VERSION 8.
+why: the recovery cell can place a sandbox on either host, so host-pinned DNS is both a
+single point of failure and an invalid owner route. A minted URL that needs disabled TLS
+verification or whose signed CP hint is rejected by the host is not customer-reachable.
+outcome: kept. Before, two retained repeat-five reports failed G2 10/10 at TLS. After TLS
+was added but before the hint secret was fixed, `05-56-45-137Z` failed 5/5 with explicit
+`no-such-sandbox`, proving the next boundary. The first full post-fix guard
+`06-07-25-535Z` passed 5/5 with the historical `-k`; the final no-`-k` report passed 5/5 with the
+exact guest marker in every run, 43–44 supported passes/run, zero failures and no flakes;
+durations were 76/66/56/65/80s. Independent liveness passed, public API health was 200,
+both wildcard shapes verified TLS and returned application 404 for an unknown sandbox,
+18 focused tests passed, coverage held 30/52 (58%), no run-owned sandboxes or commands
+remained, and the scoped-token Certbot renewal dry-run passed. The legacy global key is
+absent from agent1.
+evidence: before `reports/agent1/verify/2026-08-12T05-15-15-090Z-deep.json`; intermediate
+`reports/agent1/verify/2026-08-12T05-56-45-137Z-deep.json`; final command
+`PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun agent1/run-verify.ts --lane
+agent1 --suite deep --repeat 5`, report
+`reports/agent1/verify/2026-08-12T06-16-17-145Z-deep.json`; independent command
+`PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun agent1/bench/run.ts --lane
+agent1 --layer liveness` = PASS; commit this cycle.

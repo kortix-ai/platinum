@@ -170,3 +170,12 @@ bun agent1/run-verify.ts --lane agent1 --suite smoke --repeat 5             # re
   so it is an invalid byte-fidelity oracle: a cold restore/fork correctly starts with a
   fresh `/tmp`. Put persistence markers on `/root` (or another rootfs path), then assert
   rollback/inheritance and parent-child CoW divergence there.
+- Multi-host preview DNS belongs on the CP gateway, not a sandbox host. Cover both
+  `*.sbx-<lane>` and `*.<public-region>.sbx-<lane>` with browser-trusted DNS-01 TLS;
+  host edges remain plain HTTP :80 behind the CP. Every edge must carry the same
+  `EDGE_HINT_SECRET` as the CP or it rejects the signed owner route and falls back to a
+  DB lookup that cannot see CP-local Postgres (`no-such-sandbox`). With Caddy `admin off`,
+  activation/renewal hooks must restart Caddy: `systemctl reload` cannot reach :2019.
+- Preview verification must not use `curl -k`, and its guest fixture must prove the
+  server process stayed alive. The lane template has core Perl but no BusyBox; an
+  unconditional `echo READY` after `busybox httpd` manufactures a routing failure.

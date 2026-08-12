@@ -47,7 +47,7 @@ requests rose to 68 and direct/public health timed out. A controlled restart rec
 the lane and final liveness passed. This strengthens CP watchdog objective #3 and gives
 it a current reproduction signature.
 
-The deep slice is now trustworthy but intentionally red. Before hardening, five identical
+The deep slice is now trustworthy and green. Before hardening, five identical
 runs all stopped in ~2s on the prod-only `kortix-computer` fixture. Its first 8 GiB
 challenger then reproduced the CP wedge at 51 in-flight requests. After lane discovery,
 default legal sizing, bounded calls/cleanup, feature-aware share skips, and diagnostic
@@ -55,8 +55,10 @@ report retention, five identical final runs all completed in 54–102s with no l
 or health loss. Its apparent A5/A6 failures were verifier errors: markers lived under guest
 `/tmp`, which is tmpfs and explicitly excluded from the disk-only snapshot/fork contract.
 Moving those oracles to persistent `/root` made snapshot rollback and fork inheritance/
-isolation hold 5/5; each run reported 43 passes and only the independently reproduced G2
-preview failure. Report: `reports/agent1/verify/2026-08-12T05-15-15-090Z-deep.json`.
+isolation hold 5/5. G2 then traced to host-pinned DNS without TLS plus missing host-edge
+`EDGE_HINT_SECRET`; after CP-routed public TLS and a live guest fixture, the final no-`-k`
+repeat-five passed with 43–44 supported checks and zero failures. Report:
+`reports/agent1/verify/2026-08-12T06-16-17-145Z-deep.json`.
 
 ## Bring-up findings (2026-08-11, real bugs found standing up the agent1 cell e2e)
 
@@ -117,48 +119,53 @@ for `main`:
 1. **Eliminate flakiness in the verification corpus.** Run each suite with
    `--repeat 5` on agent1; every script in the runner's flake table becomes a
    root-caused fix (race, ordering, timing assumption) — never a retry wrapper.
-   Smoke ✅ (5/5, 22 supported flows/run, no flake). Deep harness ✅ (five bounded
-   complete runs; stable red platform findings below). Continue with stress, perf,
+   Smoke ✅ (5/5, 22 supported flows/run, no flake). Deep ✅ (5/5, 43–44 supported
+   flows/run, no failure or flake). Continue with stress, perf,
    scale, compat, adversarial, stability, and parity.
-2. **Fix G2 preview URL reachability.** Deep reproduced 10/10 across both retained
-   repeat-five reports that `/expose` mints a
-   signed URL but external TLS/HTTP returns no marker. Trace DNS/TLS/edge-proxy/guest
-   server ordering and lock the public marker round-trip.
-3. **Repair Agent-1 CI deployment configuration.** Exact-SHA run 31566760046 passed all
+2. **Repair Agent-1 CI deployment configuration.** Exact-SHA run 31566760046 passed all
    code-test jobs but stopped before SSH because the selected GitHub Environment yielded
    empty `CP_HOSTS`; direct agent1-only deployment remains functional. Restore exact-SHA CI
    deploy proof without touching dev/staging/prod.
-4. **Port hardcoded scripts to lane parameters.** `infra/fault-inject.sh`,
+3. **Port hardcoded scripts to lane parameters.** `infra/fault-inject.sh`,
    `infra/evidence.sh` and others pin prod host ids/aliases (`pt-h1`,
    `host_01KRH0M…`); the runner skips them as `needs-lane-param`. Ported =
    runs green on agent1 with `PT_VERIFY_LANE` set.
-5. **Postgres durability on the lane.** Unreplicated PG, no WAL archive
+4. **Postgres durability on the lane.** Unreplicated PG, no WAL archive
    (RPO hours — prod-readiness B3). Stand up WAL archiving to the lane's S3
    namespace on agent1, prove point-in-time restore end-to-end, write the
    runbook.
-6. **72h soak with zero downtime.** `infra/zdt-probe` running continuously
+5. **72h soak with zero downtime.** `infra/zdt-probe` running continuously
    against agent1 through deploys, host drains, fault injection; any blip is
    a finding.
-7. **Scale envelope.** `scale` suite: find the saturation knee, tune
+6. **Scale envelope.** `scale` suite: find the saturation knee, tune
    `PT_CPU_OVERCOMMIT` / `PT_HOST_CPU_REFUSE_PCT` with data, document
    sandboxes-per-host at p95 targets. The claim "scales infinitely" becomes
    a measured curve plus a host-add procedure proven on the lane.
-8. **Compat parity green.** `verify/compat/run.sh` (real e2b + Daytona SDKs)
+7. **Compat parity green.** `verify/compat/run.sh` (real e2b + Daytona SDKs)
    fully green on agent1; every gap becomes a compat fix proposal for `main`.
-9. **Disk-fill spawn guardrail.** Documented gap: disk is tracked, not
+8. **Disk-fill spawn guardrail.** Documented gap: disk is tracked, not
    enforced; a full host still accepts spawns. Design + prove on agent1.
-10. **Alert independence.** alert-cron runs on the box it monitors (shared
+9. **Alert independence.** alert-cron runs on the box it monitors (shared
    fate — proven blind in the 2026-08-08 incident). Move lane alerting off-box.
-11. **Coverage to 100%.** `bun agent1/bench/coverage.ts` is the matrix —
+10. **Coverage to 100%.** `bun agent1/bench/coverage.ts` is the matrix —
     58% probed (11 bench + 19 verify of 52 flows), 10 missing,
     12 partial. Every cycle that adds a probe moves a flow up; every limits
     run that finds a new failure mode adds a flow. Method: `agent1/METHOD.md`
     (autoresearch loop — one change, fixed measure, keep or revert).
-12. **Codify Caddy/DNS.** Prod Caddyfile is hand-maintained and drifts; the
+11. **Codify Caddy/DNS.** Prod Caddyfile is hand-maintained and drifts; the
     lane's Caddyfile + DNS records live in-repo from day one — make that the
     template for every lane.
 
 ## Done
+
+- **2026-08-12 — G2 public preview reachability benchmark-locked.** Both flat and
+  `eu-west` wildcard DNS now target the CP gateway, which terminates a browser-trusted
+  DNS-01 certificate and signs the owning-host route for either edge proxy. The installer
+  now requires/distributes `EDGE_HINT_SECRET`; the verifier runs a real guest service and
+  refuses untrusted TLS. Before: 10/10 preview failures, first as TLS handshake failure
+  and then deterministic `no-such-sandbox`. After: final repeat-five passed 43–44
+  supported checks/run with zero failures; marker 5/5. Report:
+  `reports/agent1/verify/2026-08-12T06-16-17-145Z-deep.json`.
 
 - **2026-08-12 — D2 alive-but-unserving CP recovery benchmark-locked.** The active
   blue/green color now uses `Type=notify`, `WatchdogSec=30s`, and withholds pulses unless

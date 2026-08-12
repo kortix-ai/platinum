@@ -727,17 +727,19 @@ fi
 
 # 41. exposed port — the URL minted should ACTUALLY 200/3xx (most other test
 #     suites just check that a URL string is returned; this hits it).
-#     Use a simple HTTP server inside the guest if /kortix/health isn't up.
+#     Use a core-Perl HTTP server inside the guest. The old probe printed READY
+#     after `busybox httpd` failed (`busybox` is absent from the lane template),
+#     so even a correctly routed preview had no upstream service to answer.
 sleep 1
 ex=$(curl -sS -X POST -H "$H" -H "$JSON" \
-  -d '{"cmd":["sh","-c","pkill -f e2e-http; (busybox httpd -p 9991 -f -h /tmp &) >/dev/null 2>&1; echo READY"],"timeout_ms":5000}' \
+  -d '{"cmd":["sh","-c","test ! -f /tmp/e2e-http.pid || kill $(cat /tmp/e2e-http.pid) 2>/dev/null || true; setsid perl -MIO::Socket::INET -e '\''$s=IO::Socket::INET->new(LocalPort=>9991,Listen=>5,ReuseAddr=>1) or die $!; while($c=$s->accept){<$c>; while(<$c>){last if /^\\r?$/} print $c \"HTTP/1.1 200 OK\\r\\nContent-Length: 18\\r\\nConnection: close\\r\\n\\r\\nhello-from-exposed\"; close $c}'\'' >/tmp/e2e-http.log 2>&1 </dev/null & echo $! >/tmp/e2e-http.pid; sleep 1; kill -0 $(cat /tmp/e2e-http.pid) && echo READY"],"timeout_ms":5000}' \
   "$API/v1/sandboxes/$SBX/exec")
-sleep 1
+if ! printf '%s' "$ex" | grep -q 'READY'; then
+  nope "41. exposed URL externally reachable" "guest HTTP fixture failed: $(echo "$ex" | head -c120)"
+fi
 exp=$(curl -sS -X POST -H "$H" -H "$JSON" -d '{"port":9991}' "$API/v1/sandboxes/$SBX/expose")
 URL=$(printf '%s' "$exp" | grep -oE '"url":"[^"]+"' | cut -d'"' -f4)
 if [ -n "$URL" ]; then
-  # Make a guest file the http server will serve
-  http_code -X PUT -H "$H" --data-binary "hello-from-exposed" "$API/v1/sandboxes/$SBX/files?path=/tmp/index.html" >/dev/null
   # Hit it externally
   sleep 1
   # `/expose` returns a signed URL with `?t=...`. Appending a path after the
@@ -750,7 +752,9 @@ if [ -n "$URL" ]; then
   else
     marker_url="${url_base%/}/index.html?$url_query"
   fi
-  ext=$(curl -sSk --max-time 10 "$marker_url")
+  # No `-k`: G2 includes the browser-facing TLS chain. A marker reachable only
+  # with certificate verification disabled is still a customer outage.
+  ext=$(curl -sS --max-time 10 "$marker_url")
   if [ "$ext" = "hello-from-exposed" ]; then
     ok "41. exposed URL externally reachable" "got expected body"
   elif printf '%s' "$ext" | grep -q "hello-from-exposed"; then

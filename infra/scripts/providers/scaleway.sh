@@ -94,7 +94,7 @@ ssh -i "$KEY" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/tmp/aec
   "rm -rf /opt/platinum && mv /tmp/aec-repo /opt/platinum && \
    PROVIDER=scaleway PROVIDER_INSTANCE_ID=$SRV PROVIDER_REGION=$ZONE PROVIDER_ID=${PROVIDER_ID:-} \
    PT_API_URL=$PT_API_URL PT_BOOTSTRAP_TOKEN=$PT_BOOTSTRAP_TOKEN PT_ADMIN_TOKEN=${PT_ADMIN_TOKEN:-} \
-   PT_EDGE_HMAC_SECRET=${PT_EDGE_HMAC_SECRET:-} PT_DATABASE_URL='${PT_DATABASE_URL:-}' \
+   PT_EDGE_HMAC_SECRET=${PT_EDGE_HMAC_SECRET:-} PT_EDGE_HINT_SECRET=${PT_EDGE_HINT_SECRET:-} PT_DATABASE_URL='${PT_DATABASE_URL:-}' \
    PT_SENTRY_DSN_B64=$OBS_DSN_B64 PT_SENTRY_ENV_B64=$OBS_ENV_B64 PT_HEARTBEAT_URL_B64=$OBS_HB_B64 PT_HEARTBEAT_INTERVAL_S_B64=$OBS_HBI_B64 PT_ONFAILURE_URL_B64=$OBS_ONFAIL_B64 \
    bash /opt/platinum/infra/scripts/host-install.sh > /tmp/install.log 2>&1 &
    echo install started" >&2

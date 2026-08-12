@@ -38,7 +38,7 @@
 #   agent1/bootstrap/provision-agent1.sh --from cp        # resume from a phase
 #
 # Phases, in order:
-#   project → iam → sshkey → network → bucket → cp → host → dns → env → deploy → verify
+#   project → iam → sshkey → network → bucket → cp → host → dns → env → deploy → preview → verify
 # ─────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
@@ -88,7 +88,7 @@ phase_enabled() {
   local p="$1"
   [ -n "$ONLY" ] && { [ "$ONLY" = "$p" ] && return 0 || return 1; }
   if [ -n "$FROM" ]; then
-    local order="project iam sshkey network bucket cp host dns env deploy verify"
+    local order="project iam sshkey network bucket cp host dns env deploy preview verify"
     [[ " ${order#*$FROM} " == *" $p "* || "$FROM" == "$p" ]] && return 0 || return 1
   fi
   return 0
@@ -254,12 +254,13 @@ print(u[0]['id'] if u else '')")
 # ── dns ──────────────────────────────────────────────────────────────────────
 do_dns() {
   local cpip; cpip=$(load cp_ip)
-  c "dns: agent1-api.$DOMAIN → $cpip ; *.sbx-agent1.$DOMAIN → host (DNS-only)"
+  c "dns: API + preview gateway → $cpip"
   cat >&2 <<EOF
   Required Cloudflare records (zone $DOMAIN):
     A     agent1-api              $cpip                 (proxied)
     A     agent1                  $cpip                 (proxied)
-    A     *.sbx-agent1            $(load host_ip)       (DNS-ONLY — Caddy terminates TLS)
+    A     *.sbx-agent1            $cpip                 (DNS-ONLY — CP Caddy terminates TLS)
+    A     *.eu-west.sbx-agent1    $cpip                 (DNS-ONLY — regional preview URLs)
 EOF
   if [ -n "${CLOUDFLARE_API_TOKEN:-}" ] && [ "$DRY" != 1 ]; then
     c "dns: applying via Cloudflare API"
@@ -280,7 +281,10 @@ EOF
       ok "dns $name.$DOMAIN → $ip"
     }
     [ -n "$cpip" ] && { cf_upsert agent1-api "$cpip" true; cf_upsert agent1 "$cpip" true; }
-    [ -n "$(load host_ip)" ] && cf_upsert '*.sbx-agent1' "$(load host_ip)" false
+    [ -n "$cpip" ] && {
+      cf_upsert '*.sbx-agent1' "$cpip" false
+      cf_upsert '*.eu-west.sbx-agent1' "$cpip" false
+    }
   else
     warn "CLOUDFLARE_API_TOKEN not set — records printed above, add them manually"
   fi
@@ -342,6 +346,23 @@ EOF
   ok "deploy done"
 }
 
+# ── preview: public TLS + stable multi-host routing through the CP ─────────────────
+do_preview() {
+  local cpip; cpip=$(load cp_ip)
+  [ -n "$cpip" ] || [ "$DRY" = 1 ] || die "no cp_ip — run cp phase first"
+  c "preview: public wildcard TLS + CP-routed multi-host gateway"
+  if [ "$DRY" = 1 ]; then
+    echo "  DRY: pipe CLOUDFLARE_API_TOKEN over stdin to configure-preview-gateway.sh on $CP_NAME" >&2
+    return
+  fi
+  : "${CLOUDFLARE_API_TOKEN:?preview phase needs a scoped platinum.dev DNS Edit token}"
+  rsync -az -e "ssh -i $SSH_KEY -o StrictHostKeyChecking=accept-new" \
+    infra/configure-preview-gateway.sh root@"$cpip":/opt/platinum/infra/
+  printf '%s\n' "$CLOUDFLARE_API_TOKEN" | ssh -i "$SSH_KEY" -o StrictHostKeyChecking=accept-new root@"$cpip" \
+    "PT_PREVIEW_API_DOMAIN=agent1-api.$DOMAIN PT_PREVIEW_SBX_DOMAIN=sbx-agent1.$DOMAIN PT_PREVIEW_REGION=eu-west PT_PREVIEW_ACME_EMAIL=marko@kortix.ai bash /opt/platinum/infra/configure-preview-gateway.sh"
+  ok "preview gateway configured"
+}
+
 # ── verify ───────────────────────────────────────────────────────────────────
 do_verify() {
   c "verify: health + smoke + first bench"
@@ -352,7 +373,7 @@ do_verify() {
 }
 
 banner
-for p in project iam sshkey network bucket cp host dns env deploy verify; do
+for p in project iam sshkey network bucket cp host dns env deploy preview verify; do
   phase_enabled "$p" || continue
   "do_$p"
 done

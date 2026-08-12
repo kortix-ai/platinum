@@ -40,17 +40,16 @@ Source of truth for everything Marko asked + build status. Update continuously.
   identical agent1 runs (22 supported flows/run, 0 failures, no flakes); deterministic
   fixture drift, duplicate mutations, unbounded cleanup, and the 30s S3-stop timing
   assumption fixed. Remaining suites still need the same repeat-5 treatment.
-- 🔨 Deep verification slice hardened: old fixture-drift baseline was 0/5; the corrected
-  bounded suite completed 5/5 identically without leaks/wedges. Its false `/tmp`-based
-  A5/A6 reds are retired; G2 preview reachability is now the only stable supported-flow
-  failure. Deep stays red until G2 is fixed; remaining suites need repeat-five treatment.
+- ✅ Deep verification slice hardened and green: old fixture-drift baseline was 0/5;
+  corrected state oracles and G2 routing/TLS now produce 5/5 runs with 43–44 supported
+  passes, zero failures, no flakes or leaks. Remaining suites need repeat-five treatment.
 - ✅ Snapshot/fork persistent state fidelity: the original `/tmp` oracle contradicted the
   documented disk-only contract because guest `/tmp` is tmpfs. With both assertions on
   `/root`, snapshot rollback and fork inheritance/isolation held 5/5 live runs (43/1 each;
   the sole failure was independent G2 preview reachability).
-- ⏳ Preview URL reachability: deep reproduced 5/5 that `/expose` mints a URL whose
-  external TLS/HTTP request returns no body even with the marker path inserted before
-  the signed query token (G2 finding).
+- ✅ G2 preview URL reachability: flat + regional DNS now terminate trusted TLS on the
+  CP and forward a signed owner route to either host edge. The no-`-k` marker guard passed
+  5/5 in `reports/agent1/verify/2026-08-12T06-16-17-145Z-deep.json`.
 - ✅ CP watchdog: systemd `Type=notify` + 30s application-backed pulses now replace an
   alive-but-unserving SIGSTOPped CP. Three identical live guards self-healed without the
   45s rescue; public health RTO 27.9–33.2s and create→exec→delete RTO 30.3–37.8s.

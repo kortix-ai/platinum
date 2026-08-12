@@ -74,3 +74,9 @@ it. Amend status in place when a decision changes; keep the trail.
   requires the active color's private DB-backed HTTP probe; BENCH_VERSION 7 measures from
   SIGSTOP through public create→exec→delete and fails if its independent rescue fires.
   Three identical live runs held at 30.3–37.8s end-to-end RTO. ✅
+- **2026-08-12 · Public previews terminate TLS on the stable CP gateway and route to
+  hosts with signed hints** — host-pinned wildcard DNS made preview availability depend
+  on one machine and could not serve HTTPS; a two-host recovery cell also needs owner
+  resolution after placement/failover. Both flat and region-labelled DNS now target the
+  CP, Caddy uses public DNS-01 TLS, and every host edge fails closed unless it shares
+  `EDGE_HINT_SECRET`. BENCH_VERSION 8 requires a verified-TLS guest marker round-trip. ✅
