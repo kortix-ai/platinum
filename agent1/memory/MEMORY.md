@@ -1,44 +1,45 @@
 # agent1 core memory — root index
 
-This directory is the **persistent brain** of the agent1: everything built,
-everything decided, everything the human directed, and everything the 24/7 loop
-learns. It exists so no context is ever lost between sessions, agents, or humans.
-Read it on start; append to it as you go. Keep it a few simple markdown files.
+The persistent brain of the agent1 system: everything built, decided, directed, and
+learned. It exists so no context is ever lost between sessions, agents, or humans.
+**The git repo is THE source of truth** — read this on start; keep it in constant sync as
+you go. A few simple markdown files, the sessionboard pattern.
 
 ## The one goal (never changes)
 
 > **Make Platinum a verifiably competitive, on-scale, most-reliable-possible AI-agent
 > sandbox cloud — such that anyone can switch from Daytona/e2b/Modal and have 100%
-> verification it is the most reliable thing possible.** Stability and robustness are
-> the core. Everything else is a subgoal.
+> verification it is the most reliable thing possible.** Stability and robustness are the
+> core. Everything else is a subgoal.
 
-## The memory model (classic cognitive taxonomy — keep it exactly this shape)
+## The memory model (read FIRST, keep updated)
 
-| File | Type | Holds | Write cadence |
+| Doc | Memory type | Holds | Write cadence |
 | --- | --- | --- | --- |
-| [`INTENT.md`](INTENT.md) | **directive** | Every human (Marko) input, digested + key verbatim quotes. The north star + standing orders. | Append **every** time the human gives a new directive. Never delete; supersede in place. |
-| [`SEMANTIC.md`](SEMANTIC.md) | **knowledge** | Durable facts that stay true: the goal, the 24/7-loop architecture, the benchmark design, the competitive landscape (numbers to beat), the agent1 cell, the anti-gaming rails. | Update when a fact changes or a decision is made. |
-| [`EPISODIC.md`](EPISODIC.md) | **build log** | Chronological entries of what happened — every build, run, finding, incident, fix. Timestamped. | Append an entry **every cycle / every notable action**. Append-only. |
-| [`PROCEDURAL.md`](PROCEDURAL.md) | **how-to** | Runbooks: how to run the benchmark, operate the lane, the loop protocol, where things live, gotchas. | Update when a procedure changes or a new gotcha is learned. |
+| [`RULES.md`](RULES.md) | **procedural** | Marko's standing directives, numbered + amendable | append the moment he says something that matters; amend inline (strikethrough + AMENDED) |
+| [`HISTORY.md`](HISTORY.md) | **narrative** | every ask, in order (the distilled story) | append per directive |
+| [`PROMPTS.md`](PROMPTS.md) | **raw** | every human message, VERBATIM (regen: `node agent1/scripts/extract-prompts.mjs`) | regenerate from [`SESSIONS.md`](SESSIONS.md) |
+| [`DECISIONS.md`](DECISIONS.md) | **semantic** | every decision · why · status | on each decision; amend status in place |
+| [`SEMANTIC.md`](SEMANTIC.md) | **semantic** | durable knowledge: the loop architecture, benchmark, competitor numbers, the cell | on a durable fact/decision |
+| [`BUILD-LOG.md`](BUILD-LOG.md) | **episodic** | what actually happened — every cycle/build/finding/fix/revert, dated | append **every** cycle; append-only |
+| [`PROCEDURAL.md`](PROCEDURAL.md) | **how-to** | runbooks + gotchas learned | on a new procedure/gotcha |
+| [`TASKS.md`](TASKS.md) | **tracker** | everything asked + build status (✅🔨⏳💤) | continuously |
 
-## How agents use this (the protocol — non-negotiable)
+## The protocol (non-negotiable — RULES §7/§8)
 
-1. **On start:** read `INTENT.md` (why) → `SEMANTIC.md` (what's true) → the tail of
-   `EPISODIC.md` (what just happened) → `PROCEDURAL.md` (how). Then act.
-2. **As you work:** append an `EPISODIC.md` entry for anything that changes state —
-   a build, a benchmark run, a finding, a fix, a revert, an incident. One entry, dated.
-3. **When the human speaks:** append their directive to `INTENT.md` immediately, digested,
-   with the load-bearing sentence quoted verbatim. Their words are the goal.
-4. **When you learn a durable fact or make a decision:** update `SEMANTIC.md`.
-5. **When you find a repeatable procedure or a gotcha:** update `PROCEDURAL.md`.
-6. **Never let a session end with undocumented work.** If it happened, it's in memory.
+1. **On start:** read `RULES.md` (how he wants it) → `HISTORY.md`/`PROMPTS.md` (what he asked)
+   → `SEMANTIC.md` + `DECISIONS.md` (what's true) → tail of `BUILD-LOG.md` (what just happened)
+   → `PROCEDURAL.md` (how) → `TASKS.md` (what's open). Then `bench/BENCHMARK.md` (the measure)
+   and `.kortix/memory/agent1/objectives.md` (the ranked backlog).
+2. **As you work:** append a `BUILD-LOG.md` entry for anything that changes state; update
+   `TASKS.md` status; update `DECISIONS.md`/`SEMANTIC.md`/`PROCEDURAL.md` on a durable fact.
+3. **When Marko speaks:** append to `RULES.md` (if a directive) + `HISTORY.md` immediately,
+   and regenerate `PROMPTS.md`. His words are the goal.
+4. **Never end a cycle/session with undocumented work.** If it happened, it's in memory.
 
-## Where the rest lives (this memory points outward)
+## Where the rest lives
 
-- The benchmark spec + engine: [`../bench/BENCHMARK.md`](../bench/BENCHMARK.md) (§4 = the
-  exhaustive flow catalog of every case we could encounter).
-- The lane runbook: [`../../docs/agent1.md`](../../docs/agent1.md).
-- The harness (agents/skills/triggers): `../../.kortix/` + [`../README.md`](../README.md).
-- The method: [`../METHOD.md`](../METHOD.md) (autoresearch: one change → fixed measure → keep or revert).
-- The ranked work backlog: `../../.kortix/memory/agent1/objectives.md`.
-- The paper: Continual Harness, arXiv:2605.09998.
+- Benchmark spec + engine: [`../bench/BENCHMARK.md`](../bench/BENCHMARK.md) (§4 = every case).
+- Lane runbook: [`../../docs/agent1.md`](../../docs/agent1.md). Method: [`../METHOD.md`](../METHOD.md).
+- The colony + goal loop: `../../.kortix/opencode/agents/`, `../bootstrap/goal-loop.sh`.
+- Ranked work backlog: `../../.kortix/memory/agent1/objectives.md`.

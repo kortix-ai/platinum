@@ -50,18 +50,18 @@ bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rat
 
 ## The loop protocol (what a cycle does)
 
-1. Read memory: `INTENT.md` → `SEMANTIC.md` → tail of `EPISODIC.md` → this file.
+1. Read memory: `RULES.md` → `SEMANTIC.md` → tail of `BUILD-LOG.md` → this file.
 2. Read the ranked backlog: `.kortix/memory/agent1/objectives.md`.
 3. Pick ONE objective (highest-leverage toward the top-mark of the current metric).
 4. Run the champion/challenger experiment (`METHOD.md`): change → deploy agent1 →
    benchmark → keep or revert. Adversary-verify before it counts.
-5. Land via CR (never merge your own). Append an `EPISODIC.md` entry with evidence.
+5. Land via CR (never merge your own). Append an `BUILD-LOG.md` entry with evidence.
 6. Refine the harness the moment a failure signature costs you twice (`kortix-harness-refinement`).
 
 ## Memory hygiene (do this every session)
 
-- **New human directive** → append to `INTENT.md` (digest + verbatim key line).
-- **State changed** (build/run/finding/fix/revert/incident) → append to `EPISODIC.md`.
+- **New human directive** → append to `RULES.md` (digest + verbatim key line).
+- **State changed** (build/run/finding/fix/revert/incident) → append to `BUILD-LOG.md`.
 - **Durable fact / decision** → update `SEMANTIC.md`.
 - **New procedure / gotcha** → update this file.
 - Never end a session with undocumented work.

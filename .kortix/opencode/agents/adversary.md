@@ -39,7 +39,7 @@ your attack surface. Every case in §4 is something to try to break.
    phantom sandboxes; graceful refusal past the knee (never corruption/collapse);
    isolation holds under stress; bounded RTO/RPO. Your win is making one of these fail.
 3. **Every break is a finding.** Write it to `reports/agent1/findings/` and append a
-   one-line entry to `.kortix/memory/agent1/objectives.md` and `agent1/memory/EPISODIC.md`:
+   one-line entry to `.kortix/memory/agent1/objectives.md` and `agent1/memory/BUILD-LOG.md`:
    the exact reproduction (command + load level + fault), the invariant it violated, the
    evidence (bench JSON / logs). A finding a fixer can reproduce in one command is gold.
 4. **You do NOT fix.** Separation of concerns: you break and document; the `harness`/fixer

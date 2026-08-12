@@ -1,0 +1,42 @@
+# DECISIONS — decision log (semantic memory)
+
+Format: `date · decision · why · status` (✅ kept · ↩️ reversed · 🔨 provisional).
+Every architectural / engineering / product decision + the reasoning, so nobody re-litigates
+it. Amend status in place when a decision changes; keep the trail.
+
+- **2026-08-11 · Run the harness Kortix-native, not a bespoke runtime** — Kortix already ships
+  the exact continual-harness protocol (agents + skills + triggers + CR flow); reuse it. ✅
+- **2026-08-11 · `agent1` is a 4th lane like dev/staging/prod, fully isolated** — own Scaleway
+  org/project/CP/host/DB/S3/domain/dotenvx keypair; `env.sh check` enforces pairwise isolation.
+  Blast radius is its own; the harness holds agent1 creds only. ✅
+- **2026-08-11 · Split-box topology (CP instance + bare-metal host), matching staging/prod** —
+  Scaleway VMs don't expose KVM for Cloud Hypervisor, so the sandbox host must be bare-metal;
+  the CP can be a cheap instance. ✅
+- **2026-08-11 · API host is `agent1-api.platinum.dev`, NOT `api-agent1`** — the `api-agent1`
+  label is poisoned in the Cloudflare zone (resolves empty on the authoritative NS). ✅
+- **2026-08-11 · Caddy uses a Cloudflare Origin Certificate, not `tls internal`** — `tls
+  internal` caused intermittent CF→origin 525 under concurrency. ✅
+- **2026-08-11 · Host talks to the CP directly (/etc/hosts pin), bypassing Cloudflare** — CF
+  resets long-poll/heartbeat; the host registered but went silent. ✅
+- **2026-08-11 · `PT_COOKIE_DOMAIN=.platinum.dev` (parent)** — a sibling API host can't set a
+  cookie for the FE host, so login silently dropped the session ("nothing happens"). ✅
+- **2026-08-11 · DELETE the 100/100 scorecard; benchmark = capacity profile** — the fixed-
+  threshold single-op idle bench measured nothing about scale/load/failure. Replace with a
+  3-layer (perf/adversarial/chaos) open-loop, coordinated-omission-corrected, tails-not-means
+  benchmark that reports frontiers (knees, tails, RTO/RPO), not a score. ✅
+- **2026-08-11 · Adopt the ComputeSDK Scale-Invitational + Alchemy methodologies; the honesty
+  wedge is end-to-end-under-churn cold start + fork-under-load + RTO/RPO** — the whole market
+  publishes warm best-case numbers; measured reality is 5–10× worse. We win on the honest,
+  reproducible, adversarially-verified numbers nobody else publishes. ✅
+- **2026-08-11 · The loop is a colony (harness=fix, adversary=break, reflector=refine) +
+  local Codex goal-loop** — one goal, three renewable fuel sources (adversary findings,
+  benchmark frontiers, prod error stream). ✅
+- **2026-08-11 · Unify all naming under `agent1`** — branch/lane/env/hosts/workshop/memory/
+  triggers share one name. ✅
+- **2026-08-12 · Migrate agent1-host data dir to XFS reflink=1 (loop-backed, fail-closed
+  migration in `infra/01-bootstrap.sh`)** — root cause of post-saturation recovery failure was
+  ext4 full-copy amplification (968 clone attempts → full 1 GiB copies, not CPU/ticket
+  saturation). Result: knee 12→24/s, recovery >133s→~15s, clone p50 4.4s→1.2s. ✅ (goal-loop cycle 5)
+- **2026-08-12 · Adopt sessionboard's memory rules for agent1** — repo-as-source-of-truth,
+  numbered-amendable RULES, DECISIONS log, TASKS tracker, HISTORY + verbatim PROMPTS,
+  document-everything-immediately. 🔨 (this change)

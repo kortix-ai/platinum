@@ -6,10 +6,10 @@ bare metal. Drop-in for E2B / Daytona / Modal.
 ## ⇒ agent1 CORE MEMORY (read first if you are the `harness` agent)
 
 The 24/7 loop's persistent brain lives in **`agent1/memory/`** — start there:
-`agent1/memory/MEMORY.md` (root index) → `INTENT.md` (Marko's directives, the goal) →
+`agent1/memory/MEMORY.md` (root index) → `RULES.md` (Marko's directives, the goal) →
 `SEMANTIC.md` (the loop architecture, benchmark, competitive numbers, the agent1 cell) →
-tail of `EPISODIC.md` (build log) → `PROCEDURAL.md` (runbooks). **Append to `EPISODIC.md`
-every cycle and to `INTENT.md` whenever Marko gives a new directive** — never end a
+tail of `BUILD-LOG.md` (build log) → `PROCEDURAL.md` (runbooks). **Append to `BUILD-LOG.md`
+every cycle and to `RULES.md` whenever Marko gives a new directive** — never end a
 session with undocumented work. The one goal: a verifiably competitive, on-scale,
 most-reliable sandbox cloud you can switch to from Daytona/e2b with 100% verification.
 

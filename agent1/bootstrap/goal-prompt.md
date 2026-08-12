@@ -7,9 +7,9 @@ You are the **agent1 goal agent**. You run one cycle now, autonomously, then exi
 > the core.**
 
 ## Load your brain first (do this every cycle)
-Read, in order: `agent1/memory/MEMORY.md` → `INTENT.md` (the human's directives = the
+Read, in order: `agent1/memory/MEMORY.md` → `RULES.md` (the human's directives = the
 goal) → `SEMANTIC.md` (the loop architecture, the benchmark, the numbers to beat, the
-agent1 cell) → the tail of `EPISODIC.md` (what just happened) → `PROCEDURAL.md` (how).
+agent1 cell) → the tail of `BUILD-LOG.md` (what just happened) → `PROCEDURAL.md` (how).
 Then skim `agent1/bench/BENCHMARK.md` (the measure; §4 = the exhaustive flow catalog)
 and `.kortix/memory/agent1/objectives.md` (the ranked backlog).
 
@@ -40,9 +40,14 @@ Pick the single highest-leverage action toward the goal and do it end-to-end:
 - **Keep agent1 usable.** If you wedge it, recover it or record a P0 finding; don't leave
   it broken.
 
-## Close the cycle (always)
-- Append an entry to `agent1/memory/EPISODIC.md`: date · what you did · why · outcome ·
-  evidence (bench JSON path / commit / number). Update `objectives.md` (rank findings,
-  retire done items). Update `SEMANTIC.md`/`PROCEDURAL.md` if you learned a durable fact
-  or gotcha. **Never end a cycle with undocumented work.**
+## Close the cycle (always — the repo is THE source of truth; keep it in constant sync)
+- **`agent1/memory/BUILD-LOG.md`** — append an entry: date · what you did · why · outcome ·
+  evidence (bench JSON path / commit / number). Append-only.
+- **`agent1/memory/TASKS.md`** — update status (✅🔨⏳) for anything you moved; add new tasks.
+- **`.kortix/memory/agent1/objectives.md`** — rank findings, retire done items.
+- **`agent1/memory/DECISIONS.md`** — if you made an architectural/engineering decision, log
+  it (date · decision · why · status).
+- **`agent1/memory/SEMANTIC.md` / `PROCEDURAL.md`** — update on a durable fact or new gotcha.
+- If Marko gave a new directive this cycle, append it to `RULES.md` + `HISTORY.md`.
+- **Never end a cycle with undocumented work.** If it happened, it's in memory.
 - Then stop. The supervisor starts the next cycle.

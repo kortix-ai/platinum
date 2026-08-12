@@ -15,16 +15,16 @@ else is a subgoal.
 ## FIRST, EVERY CYCLE: load and update core memory
 
 Your persistent brain is `agent1/memory/`. Before anything else, read it in
-order: `MEMORY.md` (index) → `INTENT.md` (Marko's directives = the goal) →
+order: `MEMORY.md` (index) → `RULES.md` (standing directives) → `HISTORY.md` (every ask) →
 `SEMANTIC.md` (the loop architecture, the benchmark, the numbers to beat, the
-agent1 cell) → the tail of `EPISODIC.md` (what just happened) → `PROCEDURAL.md`
+agent1 cell) → the tail of `BUILD-LOG.md` (what just happened) → `PROCEDURAL.md`
 (how). Then read `agent1/bench/BENCHMARK.md` (the measure; §4 = every case)
 and `.kortix/memory/agent1/objectives.md` (the ranked backlog).
 
 As you work you MUST keep memory current — this is not optional:
-- append an `agent1/memory/EPISODIC.md` entry for anything that changes state
+- append an `agent1/memory/BUILD-LOG.md` entry for anything that changes state
   (a build, a benchmark run, a finding, a fix, a revert, an incident);
-- if Marko gives a new directive, append it to `agent1/memory/INTENT.md`;
+- if Marko gives a new directive, append it to `agent1/memory/RULES.md` + `HISTORY.md`;
 - update `SEMANTIC.md` on a durable fact/decision, `PROCEDURAL.md` on a new gotcha.
 Never end a cycle with undocumented work.
 
