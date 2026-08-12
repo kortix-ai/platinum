@@ -62,6 +62,21 @@ async function scalewayHostAction(serverId: string, action: "start" | "stop"): P
   if (await proc.exited !== 0) throw new Error(`Scaleway ${action} failed: ${output.trim().slice(0, 200)}`);
 }
 
+async function verifyRecoveredHostNetwork(hostIp: string): Promise<void> {
+  // Physical power-on is not recovery if the host advertises `ready` without
+  // its persistent VM bridge. The 2026-08-12 third C1 repetition exposed that
+  // exact false-green: C1 restored on the survivor, but the returned source
+  // accepted the next create and failed setupTAP because pt-br0 was absent.
+  if (!/^([0-9]{1,3}\.){3}[0-9]{1,3}$/.test(hostIp)) throw new Error("unsafe recovered host IP");
+  const proc = Bun.spawn([
+    "ssh", "-i", `${process.env.HOME}/.ssh/platinum_agent1_ed25519`,
+    "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+    `ubuntu@${hostIp}`, "ip link show pt-br0 >/dev/null && systemctl is-enabled --quiet platinum-network && systemctl is-active --quiet platinum-network",
+  ], { stdout: "pipe", stderr: "pipe" });
+  const output = (await new Response(proc.stdout).text()) + (await new Response(proc.stderr).text());
+  if (await proc.exited !== 0) throw new Error(`recovered source networking is not persistent: ${output.trim().slice(0, 200)}`);
+}
+
 export async function runPhysicalHostLoss(
   p: Provider,
   lane: string,
@@ -180,8 +195,14 @@ export async function runPhysicalHostLoss(
           const fleet = await hosts().catch(() => []);
           const source = fleet.find((h) => h.id === report.sourceHostId);
           if (source?.state === "ready" && source?.proxy_reachable) {
-            report.sourceRecovered = true;
-            break;
+            try {
+              const sourceBefore = beforeHosts.find((h) => h.id === report.sourceHostId);
+              await verifyRecoveredHostNetwork(sourceBefore?.public_ip ?? "");
+              report.sourceRecovered = true;
+            } catch (error: any) {
+              report.notes.push(`source readiness rejected: ${error?.message ?? String(error)}`);
+            }
+            if (report.sourceRecovered) break;
           }
           await sleep(5_000);
         }
