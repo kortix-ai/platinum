@@ -122,8 +122,9 @@ for `main`:
    Smoke ✅ (5/5, 22 supported flows/run, no flake). Deep ✅ (5/5, 43–44 supported
    flows/run, no failure or flake). Stress/isolation ✅ (5/5, 17 supported checks/run,
    no failure/flake/leak; CPU-victim inflation 0.94–1.07x, bursts 10/10). CAS stress ✅
-   (5/5, 191 supported assertions, every 20-create wave 20/20, p95 20s). Continue with perf,
-   scale, compat, adversarial, stability, and parity.
+   (5/5, 191 supported assertions, every 20-create wave 20/20, p95 20s). Perf ✅ (5/5,
+   50/50 create-to-exec checks and 100/100 exact execs, no flake/leak). Continue with scale,
+   compat, adversarial, stability, and parity.
 2. **Port hardcoded scripts to lane parameters.** `infra/fault-inject.sh`,
    `infra/evidence.sh` and others pin prod host ids/aliases (`pt-h1`,
    `host_01KRH0M…`); the runner skips them as `needs-lane-param`. Ported =
@@ -165,6 +166,16 @@ for `main`:
     create to fail cleanly within a bound, preserve CP connectivity, and prove recovery.
 
 ## Done
+
+- **2026-08-12 — Public-edge perf verification slice benchmark-locked.** The unchanged
+  live script hardcoded `pt-base` and exited 0 after 20/20 creates failed; its suite also
+  included a local-only script that rewrites DB sandbox rows and host capacity. BENCH_VERSION
+  11 discovers a ready lane template/legal shape, requires 10/10 create-to-exec success plus
+  20/20 exact exec markers per run, and cleans concurrently with bounded clients. Five
+  consecutive runs passed all 20 aggregate assertions: 50/50 creates became exec-ready and
+  100/100 execs returned the marker, with create p95 281–301ms, readiness p95 278–300ms,
+  exec p95 279–311ms, and no leak. Report:
+  `reports/agent1/verify/2026-08-12T08-42-55-692Z-perf.json`.
 
 - **2026-08-12 — CAS verification slice benchmark-locked.** The old script failed 7
   assertions on agent1 before reaching its invariants because it read the wrong token,

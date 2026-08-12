@@ -16,6 +16,7 @@ bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rat
 bun agent1/run-verify.ts --lane agent1 --suite smoke --repeat 5             # requires PT_TOKEN
 bun agent1/run-verify.ts --lane agent1 --suite stressIsolation --repeat 5   # bounded H4/G8 + auth corpus
 bun agent1/run-verify.ts --lane agent1 --suite casStress --repeat 5         # bounded two-host CAS corpus
+bun agent1/run-verify.ts --lane agent1 --suite perf --repeat 5              # bounded public-edge create/exec corpus
 ```
 - Output is a **capacity profile** (tails + knee + RTO), never a score → `reports/agent1/bench/*.json`.
 - L1 reports retain failures without retry at two levels: stage `errorKinds` (failed
@@ -83,6 +84,11 @@ bun agent1/run-verify.ts --lane agent1 --suite casStress --repeat 5         # bo
 - Verification JSON must redact bearer material before retention. In particular,
   `/expose` query `t=` values and JSON `token` fields are credentials even when their
   TTL is short; keep the route/assertion, replace the value with `[REDACTED]`.
+- Live `/exec` wraps the guest result as `{result:{ok,stdout,...}}`; verifier oracles must
+  inspect `result.ok`/`result.stdout` (optionally accepting the older top-level shape).
+  A live perf verifier must never share a suite with `perf-quick.sh`: that script is a
+  local development utility that rewrites DB sandbox/host capacity state and is not a
+  valid production-parallel lane probe.
 
 ## Operate the lane
 

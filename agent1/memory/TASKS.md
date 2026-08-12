@@ -55,6 +55,11 @@ Source of truth for everything Marko asked + build status. Update continuously.
   corrected; five no-cooldown two-host runs passed 191 supported assertions with no
   flake or leak, every 20-create wave was 20/20 at p95 20s, and live agent restarts
   recovered 9-12 VMs. T12 S3 outage remains explicitly skipped pending a safe injector.
+- ✅ Perf slice hardened and green: the old `pt-base` probe reported exit 0 after 0/20
+  creates and the suite included a local DB-capacity rewrite. BENCH_VERSION 11 is API-only,
+  lane-discovered, fail-closed, and bounded; five consecutive runs held 50/50 create-to-exec
+  checks plus 100/100 exact execs with no flake or leak (create p95 281–301ms, exec p95
+  279–311ms).
 - ⏳ Add a process-scoped S3 outage injector that cannot sever host CP traffic, then
   require uncached create to fail cleanly and recover after object storage returns.
 - ✅ Snapshot/fork persistent state fidelity: the original `/tmp` oracle contradicted the

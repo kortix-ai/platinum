@@ -1,5 +1,10 @@
 # PlatinumBench — capacity, resilience & competitive proof
 
+**BENCH_VERSION: 11** — locks the lane-aware public-edge perf corpus: API-only,
+legal live-template sizing, bounded create-to-exec readiness, exact exec results,
+bounded cleanup, and five identical runs. The legacy local-only perf script is
+excluded because its database capacity rewrite is not a valid live-lane probe.
+
 **BENCH_VERSION: 10** — locks the lane-aware two-host CAS corpus: five
 back-to-back public-edge runs must build and chunkify four templates, prove an
 authoritative rootfs re-materializes after removal, bound concurrent same- and

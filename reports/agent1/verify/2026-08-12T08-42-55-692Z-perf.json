@@ -1,0 +1,133 @@
+{
+  "lane": "agent1",
+  "suite": "perf",
+  "repeat": 5,
+  "startedAt": "2026-08-12T08:41:34.692Z",
+  "finishedAt": "2026-08-12T08:42:55.692Z",
+  "pass": 5,
+  "fail": 0,
+  "skipped": 0,
+  "flakes": {},
+  "results": [
+    {
+      "script": "verify/perf-prod.sh",
+      "run": 1,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 16,
+      "tally": {
+        "pass": 4,
+        "fail": 0
+      },
+      "logTail": [
+        "  ✓ ready lane template discovered                   inline-2ef57858e5ddb904 cpu=1 ram=1024MiB disk=5GiB",
+        "═══ public create acceptance (inline-2ef57858e5ddb904, n=10) ═══",
+        "  ✓ all creates accepted                             n=10 p50=270ms p95=286ms p99=286ms max=291ms",
+        "",
+        "═══ create-to-exec readiness (n=10) ═══",
+        "  ✓ all sandboxes exec-ready                         n=10 p50=275ms p95=281ms p99=281ms max=291ms",
+        "",
+        "═══ /exec public roundtrip (n=20) ═══",
+        "  ✓ all exec roundtrips succeeded                    n=20 p50=265ms p95=293ms p99=293ms max=293ms",
+        "",
+        "PASS: 4  FAIL: 0"
+      ]
+    },
+    {
+      "script": "verify/perf-prod.sh",
+      "run": 2,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 17,
+      "tally": {
+        "pass": 4,
+        "fail": 0
+      },
+      "logTail": [
+        "  ✓ ready lane template discovered                   inline-2ef57858e5ddb904 cpu=1 ram=1024MiB disk=5GiB",
+        "═══ public create acceptance (inline-2ef57858e5ddb904, n=10) ═══",
+        "  ✓ all creates accepted                             n=10 p50=284ms p95=291ms p99=291ms max=300ms",
+        "",
+        "═══ create-to-exec readiness (n=10) ═══",
+        "  ✓ all sandboxes exec-ready                         n=10 p50=269ms p95=282ms p99=282ms max=286ms",
+        "",
+        "═══ /exec public roundtrip (n=20) ═══",
+        "  ✓ all exec roundtrips succeeded                    n=20 p50=281ms p95=297ms p99=297ms max=300ms",
+        "",
+        "PASS: 4  FAIL: 0"
+      ]
+    },
+    {
+      "script": "verify/perf-prod.sh",
+      "run": 3,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 16,
+      "tally": {
+        "pass": 4,
+        "fail": 0
+      },
+      "logTail": [
+        "  ✓ ready lane template discovered                   inline-2ef57858e5ddb904 cpu=1 ram=1024MiB disk=5GiB",
+        "═══ public create acceptance (inline-2ef57858e5ddb904, n=10) ═══",
+        "  ✓ all creates accepted                             n=10 p50=269ms p95=290ms p99=290ms max=293ms",
+        "",
+        "═══ create-to-exec readiness (n=10) ═══",
+        "  ✓ all sandboxes exec-ready                         n=10 p50=273ms p95=300ms p99=300ms max=533ms",
+        "",
+        "═══ /exec public roundtrip (n=20) ═══",
+        "  ✓ all exec roundtrips succeeded                    n=20 p50=268ms p95=290ms p99=290ms max=339ms",
+        "",
+        "PASS: 4  FAIL: 0"
+      ]
+    },
+    {
+      "script": "verify/perf-prod.sh",
+      "run": 4,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 16,
+      "tally": {
+        "pass": 4,
+        "fail": 0
+      },
+      "logTail": [
+        "  ✓ ready lane template discovered                   inline-2ef57858e5ddb904 cpu=1 ram=1024MiB disk=5GiB",
+        "═══ public create acceptance (inline-2ef57858e5ddb904, n=10) ═══",
+        "  ✓ all creates accepted                             n=10 p50=265ms p95=281ms p99=281ms max=300ms",
+        "",
+        "═══ create-to-exec readiness (n=10) ═══",
+        "  ✓ all sandboxes exec-ready                         n=10 p50=275ms p95=283ms p99=283ms max=311ms",
+        "",
+        "═══ /exec public roundtrip (n=20) ═══",
+        "  ✓ all exec roundtrips succeeded                    n=20 p50=260ms p95=311ms p99=311ms max=344ms",
+        "",
+        "PASS: 4  FAIL: 0"
+      ]
+    },
+    {
+      "script": "verify/perf-prod.sh",
+      "run": 5,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 16,
+      "tally": {
+        "pass": 4,
+        "fail": 0
+      },
+      "logTail": [
+        "  ✓ ready lane template discovered                   inline-2ef57858e5ddb904 cpu=1 ram=1024MiB disk=5GiB",
+        "═══ public create acceptance (inline-2ef57858e5ddb904, n=10) ═══",
+        "  ✓ all creates accepted                             n=10 p50=266ms p95=301ms p99=301ms max=313ms",
+        "",
+        "═══ create-to-exec readiness (n=10) ═══",
+        "  ✓ all sandboxes exec-ready                         n=10 p50=272ms p95=278ms p99=278ms max=291ms",
+        "",
+        "═══ /exec public roundtrip (n=20) ═══",
+        "  ✓ all exec roundtrips succeeded                    n=20 p50=263ms p95=279ms p99=279ms max=283ms",
+        "",
+        "PASS: 4  FAIL: 0"
+      ]
+    }
+  ]
+}

@@ -222,6 +222,16 @@ Five no-cooldown runs passed 191 supported assertions with no verdict flake; all
 recovered 9-12 in-flight VMs. T12 S3 outage remains explicitly unproven: a rejected broad
 OUTPUT-443 challenger severed the CP command path and stranded its run, and was recovered
 without keeping the fault rule. Safe process-scoped object-storage injection is ranked work.
+**Public-edge perf corpus baseline (BENCH_VERSION 11, 2026-08-12):** the historical
+live script hardcoded `pt-base`, accepted zero successful creates as exit 0, and shared a
+suite with a local-only script that rewrites sandbox rows and host capacity using embedded
+development DB credentials. The lane-aware guard now discovers a ready template and legal
+shape, requires 10/10 creates to become exec-ready, verifies 20/20 exact exec results, and
+uses bounded concurrent cleanup. Five consecutive agent1 runs passed 20/20 aggregate
+assertions: 50/50 creates and readiness checks plus 100/100 execs succeeded. Across runs,
+create p95 was 281–301ms, create-to-exec p95 278–300ms, and exec p95 279–311ms; no run
+leaked a sandbox or degraded either ready host. This is a fixed-workload corpus lock, not
+a replacement for open-loop L1 knee/tail measurement.
 
 ## 7. Credibility — the proof (or it's benchmarketing)
 

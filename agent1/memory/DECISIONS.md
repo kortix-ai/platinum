@@ -98,3 +98,8 @@ it. Amend status in place when a decision changes; keep the trail.
   DB rootfs paths, actual placement, fleet-wide warmer evidence, and policy timeouts.
   The broad OUTPUT-443 S3 challenger was rejected because it also severed CP traffic;
   no outage pass is awarded until a process-scoped injector exists. ✅
+- **2026-08-12 · Keep live perf verification API-only and separate from local capacity
+  manipulation** — fixed-workload corpus checks must discover lane fixtures, fail when any
+  operation fails, and clean boundedly. Open-loop L1 owns competitive tails/knees;
+  `perf-quick.sh` remains a local utility because its direct DB rewrites cannot safely or
+  honestly measure a production-parallel lane. BENCH_VERSION 11 locks repeat-five. ✅

@@ -529,3 +529,30 @@ infra/env.sh get agent1 ADMIN_TOKEN) bun agent1/run-verify.ts --lane agent1 --su
 casStress --repeat 5`, report `reports/agent1/verify/2026-08-12T08-29-19-881Z-casStress.json`;
 `bash -n`, runner compile, `git diff --check`, zero-run-sandbox audit, both host agents,
 fault-rule audit, public health, and independent liveness passed; commit this cycle.
+
+### 2026-08-12 10:44 · Locked the lane-aware public-edge perf corpus
+what: replaced `verify/perf-prod.sh`'s hardcoded `pt-base`/false-green behavior with a
+lane-discovered API-only guard that uses the live template's legal shape, requires every
+create to reach exec-ready, validates exact exec output, publishes fixed-workload tails,
+and cleans unique ids concurrently with bounded clients. Removed the local-only
+`perf-quick.sh` from the live runner because it directly rewrites sandbox rows and host
+capacity using development DB credentials. Corrected the first challenger oracle to read
+the live nested `/exec` result contract, bumped the verification contract to BENCH_VERSION
+11, and retained the distinction between this corpus slice and open-loop L1 measurement.
+why: the unchanged script failed 20/20 creates on the missing production fixture yet exited
+0, while the next suite member was unsafe on a production-parallel lane. That combination
+could certify no work and mutate scheduler authority.
+outcome: kept. The exact before command `PT_ADMIN_TOK=$(bash infra/env.sh get agent1
+ADMIN_TOKEN) API=https://agent1-api.platinum.dev bash verify/perf-prod.sh` printed 20 create
+failures, deleted zero sandboxes, and returned 0. The first corrected run passed 4/4, then
+five consecutive fixed-workload runs passed 20/20 aggregate assertions: 50/50 creates became
+exec-ready and 100/100 execs returned the exact marker. Create p95 ranged 281–301ms,
+readiness p95 278–300ms, and exec p95 279–311ms. Cleanup left zero live sandboxes; both
+hosts were ready/proxy-reachable with zero allocations, and public health passed.
+evidence: first corrected report
+`reports/agent1/verify/2026-08-12T08-41-21-110Z-perf.json`; final command
+`PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun agent1/run-verify.ts --lane
+agent1 --suite perf --repeat 5`, report
+`reports/agent1/verify/2026-08-12T08-42-55-692Z-perf.json`; `bash -n`, runner compile,
+`git diff --check`, public health, host inventory, and zero-leak audits passed; commit this
+cycle.

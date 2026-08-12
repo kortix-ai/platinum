@@ -47,7 +47,6 @@ const SUITES: Record<string, Script[]> = {
   ],
   perf: [
     { path: "verify/perf-prod.sh", timeoutMin: 30 },
-    { path: "verify/perf-quick.sh", destructive: true, timeoutMin: 30 },
   ],
   scale: [
     { path: "verify/perf-saturate.sh", destructive: true, timeoutMin: 90 },
