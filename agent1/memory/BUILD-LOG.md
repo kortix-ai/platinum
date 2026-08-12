@@ -693,3 +693,17 @@ agent1/bench/run.ts --lane agent1 --layer postgres-pitr`; reports
 `12-47-46-328Z`, `12-48-02-266Z`; `bun test` 12/12, runner compile, `bash -n`,
 `git diff --check`, public health/auth gate, archiver/timer/cleanup audits, and final
 liveness passed; implementation/evidence commit this cycle.
+
+closeout: committed/pushed only `agent1` as `4b5c33a8`. Because the deployment workflow's
+push path filter does not include benchmark/infra PITR files, explicitly dispatched the
+canonical Agent-1 workflow at that exact branch head. Workflow `31598542079` passed all
+ten test jobs, blue-green deploy, private exact-version proof, canonical public TLS/
+health/manifest/auth gate, and authenticated smoke for full SHA
+`4b5c33a87db31fbc6355fb53e7cba3405e77e086`. The post-deploy E3 drill held again at
+base backup 4.416s / archive lag 1.117s / RTO 6.949s / RPO 0, report
+`reports/agent1/bench/2026-08-12T12-56-34-061Z-postgres-pitr.json`; independent public
+create→exec→delete passed, and the live archiver reported 27 segments / 0 failures with
+no temporary cluster. Push-triggered Quality, DB Migrations, and Tests were green. Secret
+Scan `31598470670` failed only on the already-ranked historical commit `aaf8c3a5` /
+`PROMPTS.md` generic-key findings; it attributed nothing to this cycle's commit or files.
+No main/staging/prod branch, host, API, or environment was touched.
