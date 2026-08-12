@@ -4,7 +4,7 @@ name: Smoke
 #   development → https://api-dev.platinum.dev
 #   staging     → https://api-staging.platinum.dev
 #   production  → https://api.platinum.dev
-#   agent1      → https://api-agent1.platinum.dev (continual-harness lane)
+#   agent1      → https://agent1-api.platinum.dev (continual-harness lane)
 #
 # Public checks prove TLS, health, the API manifest, and the unauthenticated
 # auth gate. SSH checks prove the exact git version on every configured node's
@@ -54,7 +54,7 @@ jobs:
             development) base=https://api-dev.platinum.dev ;;
             staging)     base=https://api-staging.platinum.dev ;;
             production)  base=https://api.platinum.dev ;;
-            agent1)      base=https://api-agent1.platinum.dev ;;
+            agent1)      base=https://agent1-api.platinum.dev ;;
             *) echo "::error::invalid environment '${{ inputs.environment }}'"; exit 1 ;;
           esac
           hosts="${{ vars.CP_HOSTS }}"
