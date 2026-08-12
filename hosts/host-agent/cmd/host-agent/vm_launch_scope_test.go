@@ -44,6 +44,9 @@ func TestVMScopeArgsNoRejectedProperties(t *testing.T) {
 	if !strings.Contains(joined, "MemoryMax=") {
 		t.Fatal("MemoryMax backstop must remain for ramMb>0 VMs")
 	}
+	if !strings.Contains(joined, "OOMPolicy=kill") {
+		t.Fatal("OOMPolicy=kill must make one VM scope an atomic OOM failure domain")
+	}
 }
 
 func TestVMScopeArgsIsSingleSourceForLaunchAndSelfTest(t *testing.T) {
@@ -55,6 +58,22 @@ func TestVMScopeArgsIsSingleSourceForLaunchAndSelfTest(t *testing.T) {
 	}
 	if !strings.Contains(src, "append(vmScopeArgs(unit, 1, 512)") {
 		t.Fatal("verifyLaunchScopeAccepted must validate the SAME vmScopeArgs the launch uses")
+	}
+}
+
+func TestCHDeathWatcherUsesUnderlyingVMMIdentity(t *testing.T) {
+	src := readSrc(t, "main.go")
+	if !strings.Contains(src, "waitForCHProcess(apiSock, launcherPID") {
+		t.Fatal("CH death watcher must resolve the underlying VMM, not wait only on systemd-run")
+	}
+	if !strings.Contains(src, "releaseDeadVM(sandboxID, fmt.Sprintf(\"ch pid=") {
+		t.Fatal("underlying VMM death must release authoritative state before launcher reap")
+	}
+	for _, file := range []string{"main.go", "snapshot.go", "pause.go"} {
+		body := readSrc(t, file)
+		if strings.Contains(body, "watchCHExit(sandboxID, cmd, epoch)") {
+			t.Fatalf("%s still launches a wrapper-only CH watcher", file)
+		}
 	}
 }
 

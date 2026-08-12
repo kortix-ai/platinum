@@ -4152,7 +4152,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 
 	// Watch for CH death (kill -9, panic, OOM) and publish failed-start so the
 	// control plane releases capacity + the user sees the truth on /sandboxes/:id.
-	go watchCHExit(sandboxID, cmd, epoch)
+	go watchCHExit(sandboxID, cmd, apiSock, epoch)
 
 	// The virtio-fs share is attached AFTER the guest reaches ready, via
 	// attachShareHotplug (called by the create/resize caller once waitForGuestReady
@@ -4180,21 +4180,36 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 // Called at startup, after recoverRunningVMs has populated vms[].
 // sweepOrphanCH + sweepOrphanTaps moved to reaper.go
 
-// watchCHExit blocks on cmd.Wait() and notifies the control plane when CH exits
-// unexpectedly. If the vm has been intentionally removed from `vms` (normal stop /
-// delete path), we skip the notification — the deliberate cleanup already handled state.
+// watchCHExit follows the underlying Cloud Hypervisor, not the systemd-run wrapper.
+// `systemd-run --scope` can remain alive long after its payload was OOM-killed (62s was
+// observed on agent1), so cmd.Wait() is not an admissible VM-death signal. Waiting on the
+// exact CH pidfd makes authoritative state/capacity converge when the VMM dies; cmd.Wait
+// is retained afterward only to reap the launcher. If the VM has been intentionally
+// removed from `vms`, releaseDeadVM is an epoch-guarded no-op.
 //
 // On unexpected death we MUST also free the per-VM resources that the stopVM /
 // stopVMKeepDisk paths would normally release: the TAP device, the IP slot,
 // and any VFIO GPUs. Before this code released only the in-memory vms[] entry;
 // the actual TAP got swept by sweepOrphanTaps within 5 min, but the IP slot
 // (usedIPs map) and the GPU assignments leaked until host-agent restart.
-func watchCHExit(sandboxID string, cmd *exec.Cmd, epoch uint64) {
+func watchCHExit(sandboxID string, cmd *exec.Cmd, apiSock string, epoch uint64) {
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
+	launcherPID := cmd.Process.Pid
+	if pid, ok := waitForCHProcess(apiSock, launcherPID, 10*time.Second); ok {
+		waitForProcessExit(pid)
+		releaseDeadVM(sandboxID, fmt.Sprintf("ch pid=%d launcher pid=%d", pid, launcherPID), epoch)
+		// systemd-run may deliberately outlive CH. Reap it without delaying the
+		// user-visible state transition or capacity release above.
+		_ = cmd.Wait()
+		return
+	}
+
+	// Launch failed before an exact CH identity appeared. The launcher is the
+	// only remaining signal and must still be reaped.
 	_ = cmd.Wait()
-	releaseDeadVM(sandboxID, fmt.Sprintf("pid=%d", cmd.Process.Pid), epoch)
+	releaseDeadVM(sandboxID, fmt.Sprintf("launcher pid=%d (CH identity unavailable)", launcherPID), epoch)
 }
 
 // watchCHByPid watches a RE-ADOPTED CH — one recovered from disk after a
