@@ -751,6 +751,40 @@ describe('Better Stack delivery', () => {
 // green and nothing paged. We learned about it when the customer wrote
 // "why.. all fails users complain wtf". That is the gap this closes.
 
+describe('the connection-leak threshold tracks the connection ARCHITECTURE', () => {
+  // 2026-08-12: prod moved from PlanetScale's transaction pooler (:6432) to a
+  // DIRECT connection (:5432), because the pooler was routing a majority of
+  // write transactions to a read-only backend — 2,000 SQLSTATE 25006 errors.
+  //
+  // Pooled, our 8+8 pool multiplexed onto ~5 server backends. Direct, every
+  // client connection IS a backend, so the same healthy pool shows as 16 — and
+  // the old `>= 16` threshold fired on the new steady state within two hours.
+  // Measured at the time: 16 ours / 28 total / 100 max, and ZERO idle
+  // connections older than 5 minutes, which is what an actual leak looks like.
+  const zero: any = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0,
+    fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0,
+    userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, hostVmLoss: 0, ourDbConns: 0 };
+  const leakAt = (n: number) => evaluate({ ...zero, ourDbConns: n }, cfg, Number.MAX_SAFE_INTEGER)
+    .filter((a) => a.key === 'db_conn_leak');
+
+  test('THE FALSE POSITIVE: a healthy direct pool (16) does not page', () => {
+    expect(leakAt(16).length).toBe(0);
+  });
+
+  test('a blue-green swap (~32) does not page', () => {
+    expect(leakAt(32).length).toBe(0);
+  });
+
+  test('a genuinely leaked colour still pages', () => {
+    expect(leakAt(34).length).toBe(1);
+    expect(leakAt(60).length).toBe(1);
+  });
+
+  test('it stays critical, and fires well before the server is exhausted at 100', () => {
+    expect(leakAt(34)[0].severity).toBe('critical');
+  });
+});
+
 describe('failed builds', () => {
   const m = (over: Partial<Metrics> = {}): Metrics => ({
     stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0,
