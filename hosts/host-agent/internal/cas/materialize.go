@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"math/rand"
 	"os"
@@ -47,6 +49,23 @@ const chunkFetchTries = 3
 // re-materialize, so one cheap extra round-trip is much cheaper than the
 // fallback it avoids.
 const manifestHeadTries = 3
+
+// defaultEncodedChunkCacheTimeout is deliberately much shorter than the S3
+// timeout below. The regional cache is an optional latency optimization: a
+// slow or partitioned cache must be skipped quickly enough that it cannot make
+// the authoritative S3 path slower than it was before the cache existed.
+const defaultEncodedChunkCacheTimeout = time.Second
+
+// encodedChunkCacheFallbackLogInterval prevents a regional-cache outage from
+// producing one log line per chunk. A single cold rootfs can contain tens of
+// thousands of chunks; the fallback itself is expected and S3 remains healthy.
+const encodedChunkCacheFallbackLogInterval = time.Minute
+
+// ErrEncodedChunkCacheMiss is returned by EncodedChunkCache.Get when the cache
+// does not own a chunk. Materializer treats misses and failures identically for
+// correctness (both fall through to S3), but the sentinel lets cache clients
+// classify their own metrics without string matching.
+var ErrEncodedChunkCacheMiss = fs.ErrNotExist
 
 // sleepBackoff waits before retry attempt n (n >= 1): ~100ms, ~300ms, with up
 // to 50% jitter subtracted so concurrent fetchers spread out instead of
@@ -207,7 +226,22 @@ func primeLocalCache(sha string, data []byte) {
 	_ = publishChunkFile(dst, data)
 }
 
-// MaterializeOptions tweaks materialize behaviour. Zero values give defaults.
+// EncodedChunkCache is an optional regional cache for immutable CAS transport
+// blobs. Values are the exact bytes stored in S3 (legacy raw v1 or zstd-wrapped
+// v2), not decoded L1 bytes. Materializer always decodes and SHA-verifies a Get
+// before publishing it to L1. Put is best-effort and receives only a blob that
+// has already passed that verification.
+//
+// Implementations should return ErrEncodedChunkCacheMiss for a clean miss.
+// They must honor ctx: both methods are placed behind a short deadline because
+// this cache may never become a dependency of the authoritative S3 path.
+type EncodedChunkCache interface {
+	Get(ctx context.Context, sha string) ([]byte, error)
+	Put(ctx context.Context, sha string, encoded []byte) error
+}
+
+// MaterializeOptions tweaks a materialize operation. Kept exactly for API
+// compatibility with existing external callers.
 type MaterializeOptions struct {
 	// Parallelism is the max in-flight S3 GETs. Same trade-off as the
 	// uploader: higher fills the pipe faster but each GET holds a minio
@@ -215,16 +249,47 @@ type MaterializeOptions struct {
 	Parallelism int
 }
 
+// MaterializerOptions configures a Materializer. Zero values preserve the
+// pre-L2 local-cache -> S3/trash path exactly.
+type MaterializerOptions struct {
+	// Parallelism is the max number of in-flight chunk fetches. Zero keeps the
+	// existing defaultParallelism.
+	Parallelism int
+
+	// EncodedChunkCache inserts an optional regional cache between L1 and S3.
+	EncodedChunkCache EncodedChunkCache
+
+	// EncodedChunkCacheTimeout bounds each cache Get and best-effort Put. Zero
+	// uses defaultEncodedChunkCacheTimeout.
+	EncodedChunkCacheTimeout time.Duration
+}
+
+// ChunkSource identifies the tier that supplied verified raw chunk bytes.
+// It is returned internally instead of the old fromS3 bool so metrics can
+// distinguish L2 hits without collapsing S3 and quarantine reads together.
+type ChunkSource uint8
+
+const (
+	ChunkSourceL1 ChunkSource = iota
+	ChunkSourceL2
+	ChunkSourceS3
+	ChunkSourceTrash
+)
+
 // Materializer fetches templates from S3 to local disk. One instance per
 // host-agent process. The internal singleflight collapses concurrent
 // materialize calls for the same templateID into a single S3 fetch
 // sequence — without it a 200-sandbox burst on a fresh host would issue
 // 200 redundant GET storms for every chunk.
 type Materializer struct {
-	mc       *minio.Client
-	bucket   string
-	prefix   string
-	parallel int
+	mc                       *minio.Client
+	bucket                   string
+	prefix                   string
+	parallel                 int
+	encodedChunkCache        EncodedChunkCache
+	encodedChunkCacheTimeout time.Duration
+	l2FallbackLastLog        atomic.Int64
+	l2FallbackSuppressed     atomic.Int64
 
 	// Singleflight: per-templateID in-flight materialize. The second
 	// caller blocks on the first's WaitGroup and reads the shared error.
@@ -239,6 +304,11 @@ type Materializer struct {
 	// transient case manifestHeadTries exists for. nil means production
 	// (go straight to minio) — see statManifest.
 	statObject func(ctx context.Context, bucket, key string) (minio.ObjectInfo, error)
+
+	// getChunkBlob is the chunk GET, overridable by focused tests. Keeping the
+	// bucket in this seam guards the cross-region invariant: chunks must be read
+	// from the resolved manifest bucket, not silently from m.bucket.
+	getChunkBlob func(ctx context.Context, bucket, key string) ([]byte, error)
 }
 
 type materializeJob struct {
@@ -250,12 +320,28 @@ type materializeJob struct {
 // Materializer is safe for concurrent use across many spawn goroutines.
 // Parallelism comes from PT_CAS_PARALLELISM (default 64, see manifest.go).
 func NewMaterializer(mc *minio.Client, bucket, prefix string) *Materializer {
+	return NewMaterializerWithOptions(mc, bucket, prefix, MaterializerOptions{})
+}
+
+// NewMaterializerWithOptions adds optional behaviour while keeping
+// NewMaterializer and all existing callers unchanged.
+func NewMaterializerWithOptions(mc *minio.Client, bucket, prefix string, opts MaterializerOptions) *Materializer {
+	parallel := opts.Parallelism
+	if parallel <= 0 {
+		parallel = defaultParallelism
+	}
+	cacheTimeout := opts.EncodedChunkCacheTimeout
+	if cacheTimeout <= 0 {
+		cacheTimeout = defaultEncodedChunkCacheTimeout
+	}
 	return &Materializer{
-		mc:       mc,
-		bucket:   bucket,
-		prefix:   prefix,
-		parallel: defaultParallelism,
-		inflight: make(map[string]*materializeJob),
+		mc:                       mc,
+		bucket:                   bucket,
+		prefix:                   prefix,
+		parallel:                 parallel,
+		encodedChunkCache:        opts.EncodedChunkCache,
+		encodedChunkCacheTimeout: cacheTimeout,
+		inflight:                 make(map[string]*materializeJob),
 	}
 }
 
@@ -588,7 +674,7 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	// CompareAndSwap cannot panic for any error whatsoever and the invariant
 	// stops being something each new store site has to remember.
 	var firstErr atomic.Pointer[error]
-	var localHits, s3Hits atomic.Int64
+	var localHits, l2Hits, s3Hits, trashHits atomic.Int64
 	var bytesFetched atomic.Int64
 	// cloned vs copied is how an operator sees whether reflink is actually
 	// engaging on this host — a filesystem without reflink reports cloned=0
@@ -680,16 +766,23 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 				return
 			}
 
-			data, fromS3, err := m.fetchChunk(ctx, sha, expectedLen, chunkPrefix)
+			data, source, err := m.fetchChunk(ctx, bucket, sha, expectedLen, chunkPrefix)
 			if err != nil {
 				e := fmt.Errorf("chunk %d (%s): %w", idx, sha, err)
 				firstErr.CompareAndSwap(nil, &e)
 				return
 			}
-			if fromS3 {
+			switch source {
+			case ChunkSourceL2:
+				l2Hits.Add(1)
+				bytesFetched.Add(int64(len(data)))
+			case ChunkSourceS3:
 				s3Hits.Add(1)
 				bytesFetched.Add(int64(len(data)))
-			} else {
+			case ChunkSourceTrash:
+				trashHits.Add(1)
+				bytesFetched.Add(int64(len(data)))
+			default:
 				localHits.Add(1)
 			}
 
@@ -750,8 +843,8 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	}
 
 	dur := time.Since(tStart)
-	log.Printf("[cas] materialized template=%s chunks=%d local_hit=%d s3_hit=%d bytes_fetched=%d cloned=%d copied=%d zeroed=%d elapsed=%s path=%s",
-		templateID, manifest.ChunkCount, localHits.Load(), s3Hits.Load(),
+	log.Printf("[cas] materialized template=%s chunks=%d local_hit=%d l2_hit=%d s3_hit=%d trash_hit=%d bytes_fetched=%d cloned=%d copied=%d zeroed=%d elapsed=%s path=%s",
+		templateID, manifest.ChunkCount, localHits.Load(), l2Hits.Load(), s3Hits.Load(), trashHits.Load(),
 		bytesFetched.Load(), cloned.Load(), copied.Load(), zeroed.Load(), dur, rootfsPath)
 	return nil
 }
@@ -777,13 +870,10 @@ func chunkKeyPrefixFromManifest(manifestKey string) string {
 	return d3
 }
 
-// fetchChunk returns the chunk's bytes. Tries local cache first, falls
-// back to S3 with one retry on sha mismatch. Caches successful S3 fetches
+// fetchChunk returns the chunk's raw bytes. It tries L1, then the optional
+// encoded regional cache, then S3 with retries. Caches successful remote reads
 // to /var/platinum/data/cas-chunks/<2>/<sha> via atomic write-then-rename.
-//
-// Returned `fromS3` is true when we hit S3 (for metrics); false when local
-// cache served the bytes.
-func (m *Materializer) fetchChunk(ctx context.Context, sha string, expectedLen int, chunkPrefix string) ([]byte, bool, error) {
+func (m *Materializer) fetchChunk(ctx context.Context, bucket, sha string, expectedLen int, chunkPrefix string) ([]byte, ChunkSource, error) {
 	localPath := LocalChunkPath(sha)
 
 	// Local cache hit. We trust the local file — it was sha-verified the
@@ -792,12 +882,31 @@ func (m *Materializer) fetchChunk(ctx context.Context, sha string, expectedLen i
 	// concern not specific to chunked CAS.)
 	if data, err := os.ReadFile(localPath); err == nil {
 		if len(data) == expectedLen {
-			return data, false, nil
+			return data, ChunkSourceL1, nil
 		}
 		// Length mismatch — local cache is corrupt. Fall through to S3
 		// and rewrite.
 		log.Printf("[cas] local chunk %s has wrong length (%d, want %d) — refetching", sha, len(data), expectedLen)
 		_ = os.Remove(localPath)
+	}
+
+	// Optional regional L2. Any miss, timeout, transport error, malformed
+	// envelope, length mismatch, or hash mismatch fails open to S3. The shared
+	// verifier publishes to L1 only after the bytes prove they match `sha`, so a
+	// compromised or corrupt cache cannot poison the compute host's local cache.
+	if m.encodedChunkCache != nil {
+		l2ctx, cancel := context.WithTimeout(ctx, m.encodedChunkCacheTimeout)
+		blob, err := m.encodedChunkCache.Get(l2ctx, sha)
+		cancel()
+		if err == nil {
+			if data, derr := m.decodeVerifyCache(blob, sha, expectedLen, localPath); derr == nil {
+				return data, ChunkSourceL2, nil
+			} else {
+				m.logEncodedChunkCacheFallback("verification", sha, derr)
+			}
+		} else if !errors.Is(err, ErrEncodedChunkCacheMiss) {
+			m.logEncodedChunkCacheFallback("unavailable", sha, err)
+		}
 	}
 
 	// S3 fetch with retry. Prefix comes from the manifest key (not the local
@@ -820,10 +929,10 @@ func (m *Materializer) fetchChunk(ctx context.Context, sha string, expectedLen i
 	for attempt := 0; attempt < chunkFetchTries; attempt++ {
 		if attempt > 0 {
 			if err := sleepBackoff(ctx, attempt); err != nil {
-				return nil, false, fmt.Errorf("chunk fetch (key=%s) cancelled during backoff: %w", key, err)
+				return nil, ChunkSourceS3, fmt.Errorf("chunk fetch (key=%s) cancelled during backoff: %w", key, err)
 			}
 		}
-		blob, err := m.s3GetChunkBlob(ctx, key)
+		blob, err := m.s3GetChunkBlob(ctx, bucket, key)
 		if err != nil {
 			lastErr = err
 			continue
@@ -833,7 +942,8 @@ func (m *Materializer) fetchChunk(ctx context.Context, sha string, expectedLen i
 			lastErr = derr
 			continue
 		}
-		return data, true, nil
+		m.fillEncodedChunkCache(ctx, sha, blob)
+		return data, ChunkSourceS3, nil
 	}
 
 	// Quarantine fallback. The control-plane sweep no longer deletes an orphaned
@@ -851,7 +961,7 @@ func (m *Materializer) fetchChunk(ctx context.Context, sha string, expectedLen i
 	// object is fine. Logged loudly because reaching here means the sweep took
 	// something that was still referenced, which an operator wants to know.
 	trashKey := TrashChunkKey(chunkPrefix, sha)
-	if blob, terr := m.s3GetChunkBlob(ctx, trashKey); terr == nil {
+	if blob, terr := m.s3GetChunkBlob(ctx, bucket, trashKey); terr == nil {
 		if data, derr := m.decodeVerifyCache(blob, sha, expectedLen, localPath); derr == nil {
 			log.Printf("[cas] chunk %s served from quarantine (%s) — it was swept while still referenced", sha, trashKey)
 			// Reported, not just logged. Reaching here proves the sweep's live
@@ -863,7 +973,8 @@ func (m *Materializer) fetchChunk(ctx context.Context, sha string, expectedLen i
 			// misclassifying BEFORE the trash is ever reclaimed.
 			Report(fmt.Errorf("cas chunk %s served from quarantine — swept while still referenced", sha),
 				"cas-quarantine-hit", map[string]string{"sha": sha, "key": trashKey})
-			return data, true, nil
+			m.fillEncodedChunkCache(ctx, sha, blob)
+			return data, ChunkSourceTrash, nil
 		} else {
 			log.Printf("[cas] quarantined chunk %s failed verification: %v", sha, derr)
 			// Worse than the branch above: the chunk was found and is not
@@ -872,7 +983,43 @@ func (m *Materializer) fetchChunk(ctx context.Context, sha string, expectedLen i
 				"cas-quarantine-corrupt", map[string]string{"sha": sha, "key": trashKey})
 		}
 	}
-	return nil, false, fmt.Errorf("chunk fetch (key=%s) after retry: %w", key, lastErr)
+	return nil, ChunkSourceS3, fmt.Errorf("chunk fetch (key=%s) after retry: %w", key, lastErr)
+}
+
+// logEncodedChunkCacheFallback reports at most once per interval per
+// Materializer. Normal misses are intentionally not passed here. Cache
+// availability is an aggregate metric, not a per-chunk error condition.
+func (m *Materializer) logEncodedChunkCacheFallback(kind, sha string, err error) {
+	now := time.Now().UnixNano()
+	last := m.l2FallbackLastLog.Load()
+	if last != 0 && now-last < int64(encodedChunkCacheFallbackLogInterval) {
+		m.l2FallbackSuppressed.Add(1)
+		return
+	}
+	if !m.l2FallbackLastLog.CompareAndSwap(last, now) {
+		m.l2FallbackSuppressed.Add(1)
+		return
+	}
+	suppressed := m.l2FallbackSuppressed.Swap(0)
+	log.Printf("[cas] regional cache %s for chunk %s (%v) — falling back to S3 (suppressed_since_last=%d)",
+		kind, sha, err, suppressed)
+}
+
+// fillEncodedChunkCache is best-effort. Concrete caches should enqueue Put
+// quickly; the deadline is a final guard so a broken implementation can delay
+// a miss by at most the configured cache budget, never fail materialization.
+func (m *Materializer) fillEncodedChunkCache(ctx context.Context, sha string, blob []byte) {
+	if m.encodedChunkCache == nil {
+		return
+	}
+	putCtx, cancel := context.WithTimeout(ctx, m.encodedChunkCacheTimeout)
+	defer cancel()
+	if err := m.encodedChunkCache.Put(putCtx, sha, blob); err != nil && !errors.Is(err, context.Canceled) {
+		// Reuse the outage limiter: a bounded client can reject thousands of
+		// fills during a burst, but that must remain one aggregate operational
+		// signal rather than one line per chunk.
+		m.logEncodedChunkCacheFallback("fill failed", sha, err)
+	}
 }
 
 // decodeVerifyCache turns transport bytes into verified chunk data and populates
@@ -918,10 +1065,13 @@ func (m *Materializer) decodeVerifyCache(blob []byte, sha string, expectedLen in
 // and SHA-verifying. The length isn't validated here because for v2
 // blobs the transport length is the compressed size, which doesn't have
 // a tight a priori bound; only the post-decode raw size is meaningful.
-func (m *Materializer) s3GetChunkBlob(ctx context.Context, key string) ([]byte, error) {
+func (m *Materializer) s3GetChunkBlob(ctx context.Context, bucket, key string) ([]byte, error) {
+	if m.getChunkBlob != nil {
+		return m.getChunkBlob(ctx, bucket, key)
+	}
 	gctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	obj, err := m.mc.GetObject(gctx, m.bucket, key, minio.GetObjectOptions{})
+	obj, err := m.mc.GetObject(gctx, bucket, key, minio.GetObjectOptions{})
 	if err != nil {
 		return nil, err
 	}

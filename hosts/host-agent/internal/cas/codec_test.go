@@ -120,3 +120,10 @@ func TestDecodeCorruptedV2(t *testing.T) {
 		t.Fatalf("decodeChunk returned no error on truncated v2 blob")
 	}
 }
+
+func TestDecodeV2RejectsOutputLargerThanChunk(t *testing.T) {
+	oversized := bytes.Repeat([]byte{0xAB}, ChunkSize+1)
+	if _, err := decodeChunk(encodeChunk(oversized)); err == nil {
+		t.Fatal("decodeChunk accepted a v2 blob larger than the CAS chunk protocol limit")
+	}
+}
