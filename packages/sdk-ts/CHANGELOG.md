@@ -1,5 +1,42 @@
 # @platinum-dev/sdk changelog
 
+## Unreleased
+
+### Added
+- **Managed processes** — `sbx.process.*`, a process that outlives the call that started
+  it. `start()` returns a `ProcessHandle` in milliseconds; `list()` includes exited
+  records still inside the guest's retention window; `get(handle)` reconnects to a
+  process started by an earlier run of your program.
+  Per handle: `logs({stdoutOffset})` · `stream()` · `stdin`/`closeStdin` · `signal` ·
+  `kill` · `resize` · `wait` · `info`.
+- `stream()` is an async iterator over the server's SSE tail that **resumes from the
+  last offset it saw** when the connection drops or the server hits its per-connection
+  cap. Each resume is announced (`reconnect`), and bytes the ring buffer evicted before
+  the reader reached them are emitted as a `gap` event in the position the hole occupies
+  — never silently concatenated across.
+- Output is byte-exact: the SDK asks the API for base64 and decodes it, so `Uint8Array`
+  payloads survive output that is not valid UTF-8, with a lossy `*_text` view alongside
+  for the common case of printing a log.
+- **`signal` on a process record** — the number of the signal that killed the process,
+  present only for a signal death (0 is not a killable signal, so absent and 0 would
+  mean the same thing). It exists because `exit_code` alone is ambiguous: a SIGTERMed
+  process and one that calls `exit(143)` both report 143, and only `signal` separates
+  them. On `ManagedProcess`, `ProcessLogs` and the stream's `exit` event. Not to be
+  confused with the `AbortSignal` in the option bags.
+- `isManagedProcessesUnsupported(err)` — a guest whose in-VM agent predates the feature
+  answers 409 `managed_procs_unsupported` on every verb; this identifies it so callers
+  can rebuild the template or fall back to `exec()`.
+- New exported types: `ManagedProcess`, `ProcessLogs`, `ProcessStreamEvent`,
+  `ProcessSignal`, `ProcessSignalName`, `ProcessStartSpec`, `ProcessStartOptions`,
+  `ProcessCallOptions`, `ProcessLogsOptions`, `ProcessStreamOptions`,
+  `ProcessWaitOptions`, `ProcessStdinResult`, plus the `SandboxProcesses` and
+  `ProcessHandle` classes. Nothing existing changed shape.
+
+### Fixed
+- The `.d.cts` twins are now discovered from `dist/` instead of a hardcoded list, so a
+  new module ships its CJS declaration automatically. A missing twin only ever surfaced
+  in a consumer's `require()` build (TS1479), never in this package's own tests.
+
 ## 0.4.0
 
 ### Fixed

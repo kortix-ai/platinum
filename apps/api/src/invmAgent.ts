@@ -287,6 +287,315 @@ export async function freeTempSpaceInvm(sandboxId: string): Promise<{ ok: boolea
   );
 }
 
+// ─────────────────────── managed processes (proc_* verbs) ───────────────────────
+//
+// `exec` above SIGKILLs its process group the moment the RPC returns, so nothing
+// it starts can outlive the call — that is why `setsid nohup … &` is the only way
+// to daemonize through it, and why a long build has to hold an HTTP request open
+// for its entire duration. A MANAGED process is the opposite: it is owned by the
+// in-VM agent's registry, not by a socket, so the RPC that started it returns
+// immediately and the process keeps running until it exits, is signalled, or the
+// VM stops. Output lands in a bounded per-stream ring buffer the caller reads by
+// ABSOLUTE offset, which is what makes a dropped connection recoverable.
+//
+// Wire contract: docs/internal/guest-proc-protocol.md. These helpers are a
+// 1:1 mirror of the verbs there — same field names, same defaults — so the doc
+// stays the single source of truth and this layer adds nothing but types and
+// base64 decoding. rpcJSON is a generic forwarder (the host-agent proxies the
+// frame verbatim and never parses `op`), so none of this needs a host-agent change.
+//
+// COMPATIBILITY: there is no handshake. An agent that predates these verbs
+// answers `{"ok":false,"error":"unknown op: proc_start"}`, and that negative
+// answer IS the version signal. Callers MUST route it to a 409 ("this template's
+// guest is too old") via isUnknownOpError below — never a 500, because nothing
+// is broken: the request reached a healthy guest that simply does not implement
+// the verb, and a 500 would page someone for a template that needs rebuilding.
+
+/** One registry record as `proc_list` reports it. `exit_code` is meaningless
+ *  while `running` is true — the guest sends 0 for a live process, not null. */
+export type ManagedProc = {
+  handle: string;
+  pid: number;
+  cmd: string[];
+  started_at: number;
+  running: boolean;
+  exit_code: number;
+  exited_at: number;
+  pty: boolean;
+  timed_out: boolean;
+  stdout_len: number;
+  stderr_len: number;
+};
+
+/** `proc_logs` with the two base64 payloads already decoded. Every other field
+ *  keeps its wire name so a reader can diff this against the protocol doc
+ *  line-for-line. Offsets are ABSOLUTE byte counts since process start: pass
+ *  the ones you got back as the next call's offsets and you continue exactly
+ *  where you stopped. `*_dropped` is a HOLE, not a count of what you missed
+ *  reading — bytes evicted from the ring before you asked for them — so the
+ *  returned data starts at `offset + dropped`, and a caller that concatenates
+ *  across it without saying so is silently corrupting the log it shows a human. */
+export type ProcLogs = {
+  ok: boolean;
+  stdout: Buffer;
+  stderr: Buffer;
+  stdout_offset: number;
+  stderr_offset: number;
+  stdout_dropped: number;
+  stderr_dropped: number;
+  running: boolean;
+  /** True only after both output pumps reached EOF. */
+  drained?: boolean;
+  exit_code: number;
+  timed_out?: boolean;
+  /** The signal that killed the process, present ONLY for a signal death — 0 is
+   *  not a signal anything can be killed by, so absent and 0 would say the same
+   *  thing. It is what separates a SIGTERM from a program that genuinely called
+   *  exit(143), which `exit_code` alone cannot do because both are 143. */
+  signal?: number;
+  error?: string;
+};
+
+/** Did the guest answer "I have never heard of this verb"?
+ *
+ *  Matched on the `unknown op:` prefix the agent's default case emits, NOT on
+ *  the verb name, so one predicate covers every proc_* / agent_* call. Anchored
+ *  at the start so a process whose own stderr contains the phrase cannot be
+ *  mistaken for an old agent (proc output never reaches this field, but the
+ *  anchor costs nothing and removes the question). */
+export function isUnknownOpError(r: { ok?: boolean; error?: string } | null | undefined): boolean {
+  return !!r && r.ok === false && /^unknown op:/i.test((r.error ?? '').trim());
+}
+
+// Every proc_* RPC is a registry operation, not a workload: the guest forks (or
+// looks up) and answers immediately. 15s is generous enough to absorb a cold
+// guest still finishing first boot, and short enough that a wedged agent fails
+// the request instead of pinning a CP request slot.
+const PROC_RPC_TIMEOUT_MS = 15_000;
+
+/** proc_start — fork a process the agent owns. Returns as soon as the fork
+ *  succeeds; the process is NOT waited for.
+ *
+ *  Fields are sent only when the caller set them, so the guest applies its own
+ *  documented defaults (cwd "/", no timeout, no PTY) rather than us re-encoding
+ *  them here where they would drift the day the guest's default changes. */
+export async function procStart(
+  sandboxId: string,
+  opts: { cmd: string[]; cwd?: string; env?: string[]; pty?: boolean; cols?: number; rows?: number; timeoutMs?: number },
+  timeoutMs = PROC_RPC_TIMEOUT_MS,
+): Promise<{ ok: boolean; handle?: string; pid?: number; error?: string }> {
+  return await rpcJSON(sandboxId, {
+    op: 'proc_start',
+    cmd: opts.cmd,
+    ...(opts.cwd !== undefined ? { cwd: opts.cwd } : {}),
+    ...(opts.env !== undefined ? { env: opts.env } : {}),
+    ...(opts.pty !== undefined ? { pty: opts.pty } : {}),
+    ...(opts.cols !== undefined ? { cols: opts.cols } : {}),
+    ...(opts.rows !== undefined ? { rows: opts.rows } : {}),
+    ...(opts.timeoutMs !== undefined ? { timeout_ms: opts.timeoutMs } : {}),
+  }, timeoutMs);
+}
+
+/** proc_list — every record in the registry, INCLUDING exited-but-retained ones
+ *  (`PT_PROC_RETAIN_SEC`, default 600s). A caller that missed the exit still
+ *  finds the status and the final logs here, which is the whole point of the
+ *  retention window. */
+export async function procList(
+  sandboxId: string,
+  timeoutMs = PROC_RPC_TIMEOUT_MS,
+): Promise<{ ok: boolean; procs?: ManagedProc[]; error?: string }> {
+  return await rpcJSON(sandboxId, { op: 'proc_list' }, timeoutMs);
+}
+
+/** proc_logs — offset-addressed read of both ring buffers.
+ *
+ *  The payloads come back base64 because process output is arbitrary bytes: the
+ *  legacy `exec` verb returns stdout as a JSON string, which silently replaces
+ *  every invalid sequence with U+FFFD, so a caller downloading a tarball or a
+ *  UTF-16 log through it gets mangled data and no error. We decode to Buffers
+ *  here so the byte-exactness survives all the way to the route, which is the
+ *  last place that can decide how to present it. */
+export async function procLogs(
+  sandboxId: string,
+  handle: string,
+  opts: { offset?: number; stderrOffset?: number; limit?: number } = {},
+  timeoutMs = PROC_RPC_TIMEOUT_MS,
+): Promise<ProcLogs> {
+  const r = await rpcJSON<{
+    ok: boolean; stdout?: string; stderr?: string;
+    stdout_offset?: number; stderr_offset?: number;
+    stdout_dropped?: number; stderr_dropped?: number;
+    running?: boolean; drained?: boolean; exit_code?: number; timed_out?: boolean; signal?: number; error?: string;
+  }>(sandboxId, {
+    op: 'proc_logs',
+    handle,
+    ...(opts.offset !== undefined ? { offset: opts.offset } : {}),
+    ...(opts.stderrOffset !== undefined ? { stderr_offset: opts.stderrOffset } : {}),
+    ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+  }, timeoutMs);
+  // A failed read has no payload and no offsets. Return the caller's own
+  // offsets back rather than 0, so a transient error in a polling loop cannot
+  // rewind the reader to the start of the ring and replay the whole log.
+  if (!r.ok) {
+    return {
+      ok: false,
+      stdout: Buffer.alloc(0), stderr: Buffer.alloc(0),
+      stdout_offset: opts.offset ?? 0, stderr_offset: opts.stderrOffset ?? 0,
+      stdout_dropped: 0, stderr_dropped: 0,
+      running: false, exit_code: 0,
+      error: r.error,
+    };
+  }
+  return {
+    ok: true,
+    stdout: Buffer.from(r.stdout ?? '', 'base64'),
+    stderr: Buffer.from(r.stderr ?? '', 'base64'),
+    stdout_offset: r.stdout_offset ?? opts.offset ?? 0,
+    stderr_offset: r.stderr_offset ?? opts.stderrOffset ?? 0,
+    stdout_dropped: r.stdout_dropped ?? 0,
+    stderr_dropped: r.stderr_dropped ?? 0,
+    running: r.running ?? false,
+    ...(r.drained !== undefined ? { drained: r.drained } : {}),
+    exit_code: r.exit_code ?? 0,
+    ...(r.timed_out !== undefined ? { timed_out: r.timed_out } : {}),
+    ...(r.signal !== undefined ? { signal: r.signal } : {}),
+  };
+}
+
+/** proc_stdin — write to the child's stdin (or, in PTY mode, to the PTY master,
+ *  which is how keystrokes and control characters are delivered).
+ *
+ *  `closeStdin` closes the pipe AFTER writing, which is the only way to finish
+ *  an EOF-terminated reader (`sort`, `cat`, a REPL fed a script). Data may be
+ *  empty, so "just close it" is one call. Writing after the close is ok:false. */
+export async function procStdin(
+  sandboxId: string,
+  handle: string,
+  data: Uint8Array,
+  closeStdin = false,
+  timeoutMs = PROC_RPC_TIMEOUT_MS,
+): Promise<{ ok: boolean; written?: number; error?: string }> {
+  return await rpcJSON(sandboxId, {
+    op: 'proc_stdin',
+    handle,
+    data: Buffer.from(data).toString('base64'),
+    close_stdin: closeStdin,
+  }, timeoutMs);
+}
+
+/** proc_signal — numeric signal to the process group (default) or the direct
+ *  child.
+ *
+ *  `group` is only sent when the caller has an opinion: the guest defaults it to
+ *  TRUE through a *bool, and group-true is what actually stops a shell that
+ *  spawned children — signalling only the shell leaves the real work running
+ *  and reparented. Encoding a default here would mean two places to change. */
+export async function procSignal(
+  sandboxId: string,
+  handle: string,
+  signal: number,
+  group?: boolean,
+  timeoutMs = PROC_RPC_TIMEOUT_MS,
+): Promise<{ ok: boolean; error?: string }> {
+  return await rpcJSON(sandboxId, {
+    op: 'proc_signal',
+    handle,
+    signal,
+    ...(group !== undefined ? { group } : {}),
+  }, timeoutMs);
+}
+
+/** proc_kill — SIGKILL the group. The record is RETAINED, not deleted, so the
+ *  final logs and exit code stay readable for the retention window; killing is
+ *  therefore idempotent and a second call is still ok:true. */
+export async function procKill(
+  sandboxId: string,
+  handle: string,
+  timeoutMs = PROC_RPC_TIMEOUT_MS,
+): Promise<{ ok: boolean; error?: string }> {
+  return await rpcJSON(sandboxId, { op: 'proc_kill', handle }, timeoutMs);
+}
+
+/** proc_resize — window size for a PTY-mode process. ok:false on a non-PTY one.
+ *  The legacy `pty` op hardcodes 80x24 with no resize path, which is why a
+ *  browser terminal on that path renders every full-screen program wrong. */
+export async function procResize(
+  sandboxId: string,
+  handle: string,
+  cols: number,
+  rows: number,
+  timeoutMs = PROC_RPC_TIMEOUT_MS,
+): Promise<{ ok: boolean; error?: string }> {
+  return await rpcJSON(sandboxId, { op: 'proc_resize', handle, cols, rows }, timeoutMs);
+}
+
+/** proc_wait — block until the process exits or the wait times out.
+ *
+ *  `timed_out:true` means the WAIT timed out, NOT that the process did: the
+ *  process is left running and a later call still collects its exit code. The
+ *  The guest can wait longer, but the control-plane HTTP edge cannot: Bun
+ *  aborts idle requests at 60s. A 55s slice leaves transport slack and SDKs
+ *  spend longer budgets as consecutive waits. */
+const PROC_WAIT_MAX_MS = 55_000;
+export async function procWait(
+  sandboxId: string,
+  handle: string,
+  waitMs: number,
+): Promise<{ ok: boolean; running?: boolean; exit_code?: number; timed_out?: boolean; error?: string }> {
+  const capped = Math.max(0, Math.min(Math.floor(waitMs), PROC_WAIT_MAX_MS));
+  return await rpcJSON(sandboxId, { op: 'proc_wait', handle, timeout_ms: capped }, capped + 2000);
+}
+
+/** agent_info — the capability probe. Cheap and side-effect free.
+ *
+ *  `caps` is an unordered set of coarse feature tags, never a version number:
+ *  branch on a tag being present, never on `agent_version` comparisons. An old
+ *  agent 404s the verb itself (isUnknownOpError), and THAT is the signal that
+ *  there are no proc_* verbs either. */
+export async function agentInfo(
+  sandboxId: string,
+  timeoutMs = 5000,
+): Promise<{ ok: boolean; agent_version?: string; image_sha256?: string; caps?: string[]; pid?: number; uptime_sec?: number; proc_count?: number; error?: string }> {
+  return await rpcJSON(sandboxId, { op: 'agent_info' }, timeoutMs);
+}
+
+/** The upgrade is not a registry operation like the proc_* verbs: the guest
+ *  hashes the staged file, runs it once to read its `--version`, copies it next
+ *  to the installed agent when the two are on different filesystems, and
+ *  fsyncs the directory — all before it answers. 30s covers that on a cold,
+ *  busy 512 MiB box with room to spare, and still fails the request rather than
+ *  pinning a CP request slot against an agent that has stopped answering. */
+const AGENT_UPGRADE_TIMEOUT_MS = 30_000;
+
+/** agent_upgrade — replace the running agent binary in place, keeping the vsock
+ *  listener and every managed process alive across the handover.
+ *
+ *  `path` is sent VERBATIM. The staging location is the caller's business: the
+ *  guest copies the staged file into the install directory itself when the two
+ *  are on different filesystems, so there is no filesystem-layout knowledge for
+ *  the control plane to encode here — and encoding one (a hard-coded /tmp) would
+ *  be wrong for the first template that mounts /tmp somewhere else.
+ *
+ *  `agent_version` in the OK reply is the version of the STAGED binary, read
+ *  from its own `--version` before installing: what the box is about to run, not
+ *  what it is running as it answers.
+ *
+ *  THE FAILURE MODE THIS SIGNATURE CANNOT HIDE: the guest writes this reply and
+ *  then execve()s itself, which closes the connection the reply just travelled
+ *  on. A caller that sees the transport fail therefore knows NOTHING — a
+ *  successful upgrade and a crashed agent look identical from here, and the only
+ *  honest way to tell them apart is to ask the (new) agent afterwards with
+ *  agentInfo. So treat a throw from this function as UNKNOWN, never as failure;
+ *  POST /v1/sandboxes/:id/agent/upgrade does exactly that. */
+export async function agentUpgrade(
+  sandboxId: string,
+  path: string,
+  sha256: string,
+  timeoutMs = AGENT_UPGRADE_TIMEOUT_MS,
+): Promise<{ ok: boolean; agent_version?: string; error?: string }> {
+  return await rpcJSON(sandboxId, { op: 'agent_upgrade', path, sha256 }, timeoutMs);
+}
+
 // readFile reads the file from the guest and returns its bytes as a single Uint8Array.
 // Caps at MAX_BUFFERED_FILE_BYTES — for larger files, callers should add a streaming
 // path (see GAPS.md).

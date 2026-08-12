@@ -84,7 +84,11 @@ func TestExec_TimeoutWithDetachedHolderStillReturns(t *testing.T) {
 	if !ok {
 		t.Fatal("doExec HUNG on the timeout path")
 	}
-	if !r.TimedOut {
+	// isTrue, not wireBool: exec's timed_out is absent-when-false by contract —
+	// it has never appeared on a command that finished, and adding it would
+	// change a reply shape that host agents and CP builds older than this binary
+	// parse.
+	if !isTrue(r.TimedOut) {
 		t.Fatalf("want timed_out, got %+v", r)
 	}
 	if r.ExitCode != -1 {
@@ -130,12 +134,31 @@ func TestExec_NonZeroExitIsReported(t *testing.T) {
 	}
 }
 
+// exec's exit_code semantics are frozen, including for a signalled command.
+// Managed processes now report 128+N there; exec does NOT, because its replies
+// are parsed by host agents and CP builds that predate this binary (a guest is
+// upgraded independently of everything that talks to it) and -1 is the value
+// they have always seen. The divergence is deliberate and documented, so it is
+// pinned here rather than left to be "fixed" by a later reader.
+func TestExec_SignalledCommandKeepsTheLegacyMinusOne(t *testing.T) {
+	r, ok := execWithin(t, 10*time.Second, []string{"sh", "-c", "kill -TERM $$"}, 5000)
+	if !ok {
+		t.Fatal("hung")
+	}
+	if r.ExitCode != -1 {
+		t.Fatalf("exec exit=%d for a signalled command, want the legacy -1", r.ExitCode)
+	}
+	if r.Signal != 0 {
+		t.Fatalf("exec grew a signal field (%d) — that is a proc_* field only", r.Signal)
+	}
+}
+
 func TestExec_PlainTimeoutStillTimesOut(t *testing.T) {
 	r, ok := execWithin(t, 10*time.Second, []string{"sleep", "30"}, 1000)
 	if !ok {
 		t.Fatal("hung")
 	}
-	if !r.TimedOut || r.OK {
+	if !isTrue(r.TimedOut) || r.OK {
 		t.Fatalf("want a clean timeout, got %+v", r)
 	}
 }

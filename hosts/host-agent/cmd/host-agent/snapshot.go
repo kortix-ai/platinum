@@ -778,6 +778,77 @@ func verifyGuestOnIP(sandboxID, newIP, newMac string, deadline time.Duration) er
 	return fmt.Errorf("guest never reachable at %s (mac %s) on %s after %s — last neigh: %q", newIP, newMac, bridgeName, deadline, last)
 }
 
+// cloneForkRootfs reflinks a snapshot template's rootfs into a warm fork's jail
+// — restoreClone's equivalent of the overlay clone startVM takes on the cold arm.
+//
+// STRICT REFLINK, AND IT REFUSES. `--reflink=auto` is permission for GNU cp to
+// fall back SILENTLY to a full byte copy (#593), and on this path that
+// degradation is invisible twice over: the only timing restoreClone publishes
+// used to be `ch=`, which lumped the clone in with jail setup and the CH spawn,
+// so an O(size) copy and a slow reflink of the same file read identically in the
+// journal — which is why the cold arm had to be made loud (startVM, main.go),
+// and why the clone is timed separately here now.
+//
+// The cold arm keeps a loud FALLBACK where this refuses, and the asymmetry is
+// deliberate rather than inconsistent: cold boot is its own last resort, so a
+// spawn that works slowly must not become a spawn that fails. This path has a
+// better last resort — but be precise about WHO takes it and WHEN, because the
+// two halves of this paragraph used to disagree. hostHasSnapshot
+// (api/sandboxes.ts) is a PLACEMENT-time check: a host that does not carry the
+// snapshot is never sent the warm fork and spawns COLD instead. There is NO
+// failure-time cold retry — sandbox.restore_clone is maxAttempts:1 and a
+// failure sets failed-start. So on a data root that cannot reflink, the
+// customer eats hard failed-starts until an operator drops the snapshot; that
+// is the intended outcome of failing loudly, not an automatic recovery. The cold arm
+// clones the smaller file: hostCommandPolicy records 20 GiB CAS / 50 GiB rootfs
+// for tpl_01KZQFF8GS…, and node-1 has that snapshot's rootfs-template.ext4 at
+// 53,687,091,200 bytes. A host that cannot reflink cannot serve the warm fork in
+// any sense worth having; failing it loudly is what gets the snapshot dropped
+// from that host so spawns fall back to the boot they were meant to.
+//
+// FOREGROUND on cloneGate. The single enqueue site for sandbox.restore_clone is
+// the user's POST /v1/sandboxes — the same ternary that picks sandbox.create
+// (api/sandboxes.ts) — so somebody is waiting on it, and hostCommandPolicy sizes
+// both arms from one spawn deadline. Until now this was the ONE rootfs clone on
+// the host outside the gate, and the biggest: node-1's ch= phase, which is this
+// cp plus a few sub-ms syscalls, ran 111,891-512,091 ms on the 50 GiB templates
+// (2026-08-09 and 08-12) against ~30 ms on a 20 GiB one, while every host
+// command runs in its own goroutine (main.go dispatch — only
+// sandbox.egress_policy is serialized), so nothing bounded two of them at once.
+// Not hypothetical: inside host_commands' 7-day retention, 4 same-host pairs of
+// restore_clone overlapped on distinct sandboxes, and 7 overlapped a gated
+// sandbox.create/sandbox.stop on the same host.
+//
+// The slot covers the cp and nothing after it. The rest of restoreClone is the
+// CH restore and the guest's network move, not clone I/O; holding a clone slot
+// across an 8 s verifyGuestOnIP would throttle other spawns for no disk reason.
+// The restore's own I/O (ondemand UFFD prefault of memory-ranges) is left
+// UNGATED on purpose — bounding it is a separate decision and there is no
+// measurement behind it yet.
+//
+// Released by defer, never after the timing line: a slot leaked on a failed
+// clone ratchets the cap down until every spawn on this host blocks for ever,
+// which is strictly worse than having no gate.
+func cloneForkRootfs(src, dst string) (int64, error) {
+	// t0 BEFORE the acquire, deliberately. main.go's cp= starts its clock before
+	// its own acquire, so timing only the copy here would make the two numbers
+	// mean different things in one journal — and would make the gate this change
+	// just added INVISIBLE, hiding queue wait inside ch= next to jail setup and
+	// the CH spawn. That ambiguity is exactly what splitting clone= out of ch=
+	// was meant to remove.
+	t0 := time.Now()
+	cloneGate.acquire(false)
+	defer cloneGate.release(false)
+	out, err := exec.Command("cp", "--reflink=always", src, dst).CombinedOutput()
+	if err != nil {
+		return 0, fmt.Errorf("fork reflink rootfs: reflink unavailable for %s (%w: %s) — refusing a "+
+			"full byte copy of a snapshot rootfs, which moves more bytes than the cold boot this fork "+
+			"was chosen over; the data root must be on a reflink-capable filesystem (XFS reflink=1)",
+			src, err, strings.TrimSpace(string(out)))
+	}
+	return time.Since(t0).Milliseconds(), nil
+}
+
 // egress is the create-time network policy from the sandbox.restore_clone
 // command, nil when the control plane sent none. Applied while the TAP is still
 // off the bridge. A parameter, not a lookup: see the note above
@@ -852,9 +923,9 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	}
 
 	// reflink the template rootfs (CoW — instant on XFS reflink=1)
-	if out, err := exec.Command("cp", "--reflink=auto",
-		filepath.Join(snapDir, "rootfs-template.ext4"), cloneRootfs).CombinedOutput(); err != nil {
-		return "", fmt.Errorf("reflink rootfs: %w: %s", err, out)
+	msClone, err := cloneForkRootfs(filepath.Join(snapDir, "rootfs-template.ext4"), cloneRootfs)
+	if err != nil {
+		return "", err
 	}
 
 	// Allocate fresh IP/TAP/MAC for this clone.
@@ -1089,10 +1160,15 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 		startGuestNetKeepalive(sandboxID)
 	}()
 
-	log.Printf("[perf] %s restoreClone TOTAL=%dms ch=%dms resume=%dms ready=%dms reconf=%dms (oldIp=%s newIp=%s tap=%s)",
+	// clone= is broken out of ch= because the two cannot be told apart from the
+	// outside and one of them is the whole cost: ch=507791ms on node-1
+	// 2026-08-12 was the 50 GiB reflink, not the CH spawn, and every diagnosis of
+	// those commands had to assume which.
+	log.Printf("[perf] %s restoreClone TOTAL=%dms ch=%dms clone=%dms resume=%dms ready=%dms reconf=%dms (oldIp=%s newIp=%s tap=%s)",
 		sandboxID,
 		time.Since(tStart).Milliseconds(),
 		tCh.Sub(tStart).Milliseconds(),
+		msClone,
 		tResume.Sub(tCh).Milliseconds(),
 		tReady.Sub(tResume).Milliseconds(),
 		tReconf.Sub(tReady).Milliseconds(),

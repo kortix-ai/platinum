@@ -22,7 +22,7 @@ Upgrade: websocket
 Before you connect, note:
 
 - The sandbox must be `running`.
-- The terminal opens at 80×24. It cannot resize.
+- The terminal opens at 80×24. It cannot resize, and the shell dies with the connection. For a PTY that resizes, survives a reconnect, and reports an exit code, start a [managed process](processes.md) with `pty: true`.
 - The SDKs have no terminal wrapper. Connect any WebSocket client.
 - Authenticate with `Authorization: Bearer $PT_TOKEN`. Browsers cannot set headers on a WebSocket upgrade. Pass `?token=$PT_TOKEN` instead — only this endpoint accepts it. The dashboard uses your session cookie.
 
@@ -124,6 +124,7 @@ The default template does not run an SSH server. To use these keys, your [templa
 ## See also
 
 - **[Exec](exec.md)** — programmatic command execution
+- **[Managed processes](processes.md)** — a resizable, reconnectable PTY that outlives the connection
 - **[Filesystem](filesystem.md)** — file transfer without scp
 - **[Networking](networking.md)** — expose ports, preview URLs, egress policy
 - [API reference](/docs/api)

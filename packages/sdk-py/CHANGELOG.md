@@ -1,5 +1,38 @@
 # platinum-sdk changelog
 
+## Unreleased
+
+### Added
+- **Managed processes** — `sandbox.process`, sync and async. A process started here is
+  owned by the in-VM agent's registry instead of the call that started it, so it keeps
+  running after the request returns (`exec` SIGKILLs its process group on return).
+  `start(cmd, cwd=, env=, pty=, cols=, rows=, timeout_ms=)` → a `Process` handle with
+  `logs()`, `stream()`, `stdin()`, `close_stdin()`, `signal()`, `kill()`, `resize()`,
+  `wait()`, `refresh()`; plus `process.list()` and `process.get(handle)`.
+  - Reads are addressed by **absolute byte offset**, so `stream()` resumes at the exact
+    byte it stopped at when a connection drops, and `ProcessLogs`/`ProcessEvent` expose
+    `*_dropped` when the guest's ring buffer evicted bytes before the reader got there.
+  - `encoding="base64"` returns `bytes` instead of `str` — binary output survives
+    intact rather than being mangled into U+FFFD.
+  - **Text is decoded client-side.** `logs()` and `stream()` always ask the API for
+    base64 and decode here, incrementally, with the decoder carried across chunk
+    boundaries and reconnects — so a multi-byte character split by a poll boundary
+    (or by the server's per-poll limit) arrives whole instead of as two U+FFFD. The
+    default still hands back `str`; only the transport changed.
+  - **`stream()` survives the server's 30-minute cap.** The connection cap is a
+    `reconnect` event (`reason="max_duration"`) and the loop reopens at the offsets
+    the server sent, spending no retry budget — tailing a multi-hour build is one
+    `for` loop. `exit` is the only terminal event; the server's `end` frame no longer
+    reaches the caller.
+  - **`exit_signal`** — which signal killed the process, on `Process`/`AsyncProcess`,
+    `ProcessLogs` and the stream's `exit` frame. `None` unless the process was
+    signal-terminated (0 is not a killable signal, so `None` and 0 would mean the same
+    thing). It exists because `exit_code` alone is ambiguous: a SIGTERMed process and
+    one that calls `exit(143)` both report 143, and only `exit_signal` separates them.
+    Named apart from the `signal()` method, which sends one.
+  - A guest whose agent predates the feature answers 409 `managed_procs_unsupported`;
+    `exec` is unaffected on such a sandbox.
+
 ## 0.3.0
 
 ### Added

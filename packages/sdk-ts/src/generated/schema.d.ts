@@ -36,6 +36,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sandboxes/{id}/processes/{handle}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1SandboxesIdProcessesHandle"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1SandboxesIdProcessesHandle"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sandboxes/{id}/secrets/{alias}": {
         parameters: {
             query?: never;
@@ -212,6 +228,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sandboxes/{id}/processes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1SandboxesIdProcesses"];
+        put?: never;
+        post: operations["postV1SandboxesIdProcesses"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes/{id}/processes/{handle}/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1SandboxesIdProcessesHandleLogs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes/{id}/processes/{handle}/stream": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1SandboxesIdProcessesHandleStream"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sandboxes/{id}/secrets": {
         parameters: {
             query?: never;
@@ -308,6 +372,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sandboxes/{id}/processes/{handle}/resize": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1SandboxesIdProcessesHandleResize"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes/{id}/processes/{handle}/signal": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1SandboxesIdProcessesHandleSignal"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sandboxes/{id}/processes/{handle}/stdin": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1SandboxesIdProcessesHandleStdin"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sandboxes/{id}/resume": {
         parameters: {
             query?: never;
@@ -393,6 +505,45 @@ export interface components {
             size: number;
             mode: number;
             is_dir: boolean;
+        };
+        ManagedProc: {
+            /** @description Opaque id (p_…), unique per agent boot and stable across an in-place agent upgrade. */
+            handle: string;
+            pid: number;
+            cmd: string[];
+            /** @description Unix seconds. */
+            started_at?: number;
+            running: boolean;
+            /** @description Meaningless while `running` is true — the guest sends 0, not null. */
+            exit_code: number;
+            /** @description Unix seconds; 0 while running. */
+            exited_at?: number;
+            pty?: boolean;
+            /** @description The PROCESS hit its own timeout_ms and was killed. Not the same as a wait that timed out. */
+            timed_out?: boolean;
+            stdout_len?: number;
+            stderr_len?: number;
+        };
+        ProcLogs: {
+            handle?: string;
+            stdout: string;
+            stderr: string;
+            /**
+             * @description How to read stdout/stderr. utf8 replaces invalid byte sequences with U+FFFD; ask for base64 when the bytes matter.
+             * @enum {string}
+             */
+            encoding?: "utf8" | "base64";
+            /** @description ABSOLUTE byte count since process start. Send it back as ?stdout_offset= to continue at the next byte. */
+            stdout_offset: number;
+            stderr_offset: number;
+            /** @description Bytes evicted from the ring before this read reached them — a HOLE. Non-zero means the returned data starts at offset + dropped; surface it rather than concatenating across the gap. */
+            stdout_dropped: number;
+            stderr_dropped: number;
+            running: boolean;
+            /** @description Both output streams reached EOF. When false, final bytes may still arrive even if running is false. */
+            drained?: boolean;
+            exit_code: number;
+            timed_out?: boolean;
         };
         SandboxState: {
             id: string;
@@ -738,6 +889,74 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1SandboxesIdProcessesHandle: {
+        parameters: {
+            query?: {
+                wait_ms?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+                handle: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ManagedProc"] & {
+                        /** @description Only with ?wait_ms=. The WAIT elapsed; the process is still running. */
+                        wait_timed_out?: boolean;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    deleteV1SandboxesIdProcessesHandle: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                handle: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ok: boolean;
+                        handle: string;
+                    };
+                };
             };
             /** @description Unauthorized */
             401: {
@@ -1246,6 +1465,160 @@ export interface operations {
             };
         };
     };
+    getV1SandboxesIdProcesses: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        procs: components["schemas"]["ManagedProc"][];
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1SandboxesIdProcesses: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Command as argv array, or a string run via sh -c. */
+                    cmd: string | string[];
+                    /** @description Defaults to "/". Must exist. */
+                    cwd?: string;
+                    /** @description Merged over the sandbox's own envVars, which are injected automatically. */
+                    env?: {
+                        [key: string]: string;
+                    };
+                    /** @description Allocate a PTY. stdout and stderr are then inherently merged: everything arrives on stdout and stderr stays empty. */
+                    pty?: boolean;
+                    cols?: number;
+                    rows?: number;
+                    /**
+                     * @description 0 = no timeout. Above 0 the guest SIGKILLs the group at the deadline and marks the record timed_out.
+                     * @default 0
+                     */
+                    timeout_ms?: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        handle: string;
+                        pid: number;
+                        pty?: boolean;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1SandboxesIdProcessesHandleLogs: {
+        parameters: {
+            query?: {
+                stdout_offset?: number;
+                stderr_offset?: number;
+                limit?: number;
+                encoding?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+                handle: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProcLogs"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    getV1SandboxesIdProcessesHandleStream: {
+        parameters: {
+            query?: {
+                stdout_offset?: number;
+                stderr_offset?: number;
+                encoding?: string;
+                max_seconds?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+                handle: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getV1SandboxesIdSecrets: {
         parameters: {
             query?: never;
@@ -1509,6 +1882,141 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1SandboxesIdProcessesHandleResize: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                handle: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    cols: number;
+                    rows: number;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ok: boolean;
+                        cols?: number;
+                        rows?: number;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1SandboxesIdProcessesHandleSignal: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                handle: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Number, or a name like "SIGTERM"/"TERM". */
+                    signal: number | string;
+                    /** @description Defaults to true in the guest: signal the whole process group, which is what actually stops a shell that spawned children. */
+                    group?: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ok: boolean;
+                        /** @description The resolved numeric signal, even when a name was sent. */
+                        signal?: number;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1SandboxesIdProcessesHandleStdin: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                handle: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @default  */
+                    data?: string;
+                    /**
+                     * @description How `data` should be read. Use base64 for bytes that are not valid UTF-8.
+                     * @default utf8
+                     * @enum {string}
+                     */
+                    encoding?: "utf8" | "base64";
+                    /**
+                     * @description Close stdin AFTER writing — the only way to finish an EOF-terminated reader. `data` may be empty.
+                     * @default false
+                     */
+                    close?: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        written: number;
+                        closed?: boolean;
+                    };
+                };
             };
             /** @description Unauthorized */
             401: {

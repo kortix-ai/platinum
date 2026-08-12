@@ -30,6 +30,43 @@ class FsEntry(BaseModel):
     is_dir: bool
 
 
+class ManagedProc(BaseModel):
+    handle: str = Field(..., description='Opaque id (p_…), unique per agent boot and stable across an in-place agent upgrade.')
+    pid: int
+    cmd: list[str]
+    started_at: int | None = Field(None, description='Unix seconds.')
+    running: bool
+    exit_code: int = Field(..., description='Meaningless while `running` is true — the guest sends 0, not null.')
+    exited_at: int | None = Field(None, description='Unix seconds; 0 while running.')
+    pty: bool | None = None
+    timed_out: bool | None = Field(None, description='The PROCESS hit its own timeout_ms and was killed. Not the same as a wait that timed out.')
+    stdout_len: int | None = None
+    stderr_len: int | None = None
+
+
+class Encoding(Enum):
+    """
+    How to read stdout/stderr. utf8 replaces invalid byte sequences with U+FFFD; ask for base64 when the bytes matter.
+    """
+    utf8 = 'utf8'
+    base64 = 'base64'
+
+
+class ProcLogs(BaseModel):
+    handle: str | None = None
+    stdout: str
+    stderr: str
+    encoding: Encoding | None = Field(None, description='How to read stdout/stderr. utf8 replaces invalid byte sequences with U+FFFD; ask for base64 when the bytes matter.')
+    stdout_offset: int = Field(..., description='ABSOLUTE byte count since process start. Send it back as ?stdout_offset= to continue at the next byte.')
+    stderr_offset: int
+    stdout_dropped: int = Field(..., description='Bytes evicted from the ring before this read reached them — a HOLE. Non-zero means the returned data starts at offset + dropped; surface it rather than concatenating across the gap.')
+    stderr_dropped: int
+    running: bool
+    drained: bool | None = Field(None, description='Both output streams reached EOF. When false, final bytes may still arrive even if running is false.')
+    exit_code: int
+    timed_out: bool | None = None
+
+
 class State(Enum):
     pending = 'pending'
     provisioning = 'provisioning'

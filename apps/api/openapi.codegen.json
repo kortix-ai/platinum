@@ -84,6 +84,118 @@
           "is_dir"
         ]
       },
+      "ManagedProc": {
+        "type": "object",
+        "properties": {
+          "handle": {
+            "type": "string",
+            "description": "Opaque id (p_…), unique per agent boot and stable across an in-place agent upgrade."
+          },
+          "pid": {
+            "type": "integer"
+          },
+          "cmd": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "started_at": {
+            "type": "integer",
+            "description": "Unix seconds."
+          },
+          "running": {
+            "type": "boolean"
+          },
+          "exit_code": {
+            "type": "integer",
+            "description": "Meaningless while `running` is true — the guest sends 0, not null."
+          },
+          "exited_at": {
+            "type": "integer",
+            "description": "Unix seconds; 0 while running."
+          },
+          "pty": {
+            "type": "boolean"
+          },
+          "timed_out": {
+            "type": "boolean",
+            "description": "The PROCESS hit its own timeout_ms and was killed. Not the same as a wait that timed out."
+          },
+          "stdout_len": {
+            "type": "integer"
+          },
+          "stderr_len": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "handle",
+          "pid",
+          "cmd",
+          "running",
+          "exit_code"
+        ]
+      },
+      "ProcLogs": {
+        "type": "object",
+        "properties": {
+          "handle": {
+            "type": "string"
+          },
+          "stdout": {
+            "type": "string"
+          },
+          "stderr": {
+            "type": "string"
+          },
+          "encoding": {
+            "type": "string",
+            "enum": [
+              "utf8",
+              "base64"
+            ],
+            "description": "How to read stdout/stderr. utf8 replaces invalid byte sequences with U+FFFD; ask for base64 when the bytes matter."
+          },
+          "stdout_offset": {
+            "type": "integer",
+            "description": "ABSOLUTE byte count since process start. Send it back as ?stdout_offset= to continue at the next byte."
+          },
+          "stderr_offset": {
+            "type": "integer"
+          },
+          "stdout_dropped": {
+            "type": "integer",
+            "description": "Bytes evicted from the ring before this read reached them — a HOLE. Non-zero means the returned data starts at offset + dropped; surface it rather than concatenating across the gap."
+          },
+          "stderr_dropped": {
+            "type": "integer"
+          },
+          "running": {
+            "type": "boolean"
+          },
+          "drained": {
+            "type": "boolean",
+            "description": "Both output streams reached EOF. When false, final bytes may still arrive even if running is false."
+          },
+          "exit_code": {
+            "type": "integer"
+          },
+          "timed_out": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "stdout",
+          "stderr",
+          "stdout_offset",
+          "stderr_offset",
+          "stdout_dropped",
+          "stderr_dropped",
+          "running",
+          "exit_code"
+        ]
+      },
       "SandboxState": {
         "type": "object",
         "properties": {
@@ -938,6 +1050,123 @@
         "responses": {
           "200": {
             "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/processes/{handle}": {
+      "delete": {
+        "operationId": "deleteV1SandboxesIdProcessesHandle",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "handle",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "handle": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "handle"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "get": {
+        "operationId": "getV1SandboxesIdProcessesHandle",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "handle",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "wait_ms",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ManagedProc"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "wait_timed_out": {
+                          "type": "boolean",
+                          "description": "Only with ?wait_ms=. The WAIT elapsed; the process is still running."
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
           },
           "401": {
             "description": "Unauthorized"
@@ -1831,6 +2060,304 @@
         }
       }
     },
+    "/v1/sandboxes/{id}/processes": {
+      "get": {
+        "operationId": "getV1SandboxesIdProcesses",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "procs": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ManagedProc"
+                      }
+                    }
+                  },
+                  "required": [
+                    "procs"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "post": {
+        "operationId": "postV1SandboxesIdProcesses",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Start a process the guest agent owns. Returns as soon as the fork succeeds — the process outlives this request, unlike /exec, which SIGKILLs its process group on return.",
+                "properties": {
+                  "cmd": {
+                    "description": "Command as argv array, or a string run via sh -c.",
+                    "oneOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      }
+                    ]
+                  },
+                  "cwd": {
+                    "type": "string",
+                    "description": "Defaults to \"/\". Must exist."
+                  },
+                  "env": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "description": "Merged over the sandbox's own envVars, which are injected automatically."
+                  },
+                  "pty": {
+                    "type": "boolean",
+                    "description": "Allocate a PTY. stdout and stderr are then inherently merged: everything arrives on stdout and stderr stays empty."
+                  },
+                  "cols": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 1000
+                  },
+                  "rows": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 1000
+                  },
+                  "timeout_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 86400000,
+                    "default": 0,
+                    "description": "0 = no timeout. Above 0 the guest SIGKILLs the group at the deadline and marks the record timed_out."
+                  }
+                },
+                "required": [
+                  "cmd"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "handle": {
+                      "type": "string"
+                    },
+                    "pid": {
+                      "type": "integer"
+                    },
+                    "pty": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "handle",
+                    "pid"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/processes/{handle}/logs": {
+      "get": {
+        "operationId": "getV1SandboxesIdProcessesHandleLogs",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "handle",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "stdout_offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "stderr_offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "encoding",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProcLogs"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/processes/{handle}/stream": {
+      "get": {
+        "operationId": "getV1SandboxesIdProcessesHandleStream",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "handle",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "stdout_offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "stderr_offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "encoding",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "max_seconds",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/sandboxes/{id}/secrets": {
       "get": {
         "operationId": "getV1SandboxesIdSecrets",
@@ -2252,6 +2779,258 @@
         "responses": {
           "200": {
             "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/processes/{handle}/resize": {
+      "post": {
+        "operationId": "postV1SandboxesIdProcessesHandleResize",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "handle",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "PTY-mode processes only; 409 not_a_pty otherwise.",
+                "properties": {
+                  "cols": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 1000
+                  },
+                  "rows": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 1000
+                  }
+                },
+                "required": [
+                  "cols",
+                  "rows"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "cols": {
+                      "type": "integer"
+                    },
+                    "rows": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "ok"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/processes/{handle}/signal": {
+      "post": {
+        "operationId": "postV1SandboxesIdProcessesHandleSignal",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "handle",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "signal": {
+                    "oneOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 64
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ],
+                    "description": "Number, or a name like \"SIGTERM\"/\"TERM\"."
+                  },
+                  "group": {
+                    "type": "boolean",
+                    "description": "Defaults to true in the guest: signal the whole process group, which is what actually stops a shell that spawned children."
+                  }
+                },
+                "required": [
+                  "signal"
+                ]
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "signal": {
+                      "type": "integer",
+                      "description": "The resolved numeric signal, even when a name was sent."
+                    }
+                  },
+                  "required": [
+                    "ok"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/sandboxes/{id}/processes/{handle}/stdin": {
+      "post": {
+        "operationId": "postV1SandboxesIdProcessesHandleStdin",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "handle",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "data": {
+                    "type": "string",
+                    "default": ""
+                  },
+                  "encoding": {
+                    "type": "string",
+                    "enum": [
+                      "utf8",
+                      "base64"
+                    ],
+                    "default": "utf8",
+                    "description": "How `data` should be read. Use base64 for bytes that are not valid UTF-8."
+                  },
+                  "close": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Close stdin AFTER writing — the only way to finish an EOF-terminated reader. `data` may be empty."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "written": {
+                      "type": "integer"
+                    },
+                    "closed": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "written"
+                  ]
+                }
+              }
+            }
           },
           "401": {
             "description": "Unauthorized"

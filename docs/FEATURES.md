@@ -55,6 +55,7 @@ with `failed-start` / `lost` / `migrating` / `resuming` branches. (`apps/api/src
 | **files** | `GET/PUT/DELETE /:id/files`, `/files/{list,stat,mkdir,find,grep,replace,watch}` | small file ops (`?path=`). watch = SSE; find/grep server-side. |
 | **expose / unexpose / revoke** | `POST /:id/expose`, `DELETE /:id/expose/:port`, `POST /:id/expose/revoke` | Mints HMAC URL; revoke bumps a per-port generation counter. Returns `{url,port,sandbox_id,token,public}`. |
 | **ssh-keys / egress-policy** | `POST /:id/ssh-keys`, `/:id/egress-policy` | Inject keys; per-sandbox nft egress rules. |
+| **managed processes** | `POST/GET /:id/processes`, `GET/DELETE /:id/processes/:handle`, `/logs`, `/stdin`, `/signal`, `/resize`, `/stream` | Processes that outlive the request, owned by the guest agent's registry. Offset-addressed logs (base64 on the wire), SSE tail, PTY + resize, `?wait_ms=` server-side wait. 409 `managed_procs_unsupported` on a pre-`proc_*` guest. |
 | **terminal** | `GET /:id/terminal` (WS) | PTY over the guest RPC PTY upgrade. |
 | **metrics / state / heartbeat** | `GET /:id/metrics`, `/:id/state`, host-only heartbeat | Per-sandbox CPU/RAM/disk; host capacity. |
 
@@ -177,6 +178,8 @@ State: `running → migrating → starting → running` (migration.ts).
 
 - **Host-channel-only** `:18047` (no TCP — off the L2 bridge by design); loads the guest transport modules via `init_module(2)` (no guest modprobe needed); runs as PID 1.
 - **Ops**: `exec` (+PTY), `read/write/list/stat/mkdir/delete` files, `disk_stats` (statfs), `free_temp_space` (conservative `/tmp` cleanup >24 h, never touches `/workspace`), `prep_snapshot` (scrub + sync + drop_caches + MADV_DONTNEED for memory-dedup), `reconfigure_net` (post-restore IP swap — **replies before** flushing the iface, since the flush kills the connection).
+- **Managed processes**: `proc_start/list/logs/stdin/signal/kill/resize/wait` — a registry of processes owned by the agent rather than by a socket, so they outlive the RPC (unlike `exec`, which SIGKILLs its process group on return). Per-stream 256 KiB ring buffers (`PT_PROC_BUF_BYTES`), 64 live procs (`PT_PROC_MAX`), exited records retained 600 s (`PT_PROC_RETAIN_SEC`). Logs are base64 and offset-addressed by ABSOLUTE byte count, with an explicit `*_dropped` hole count — no U+FFFD mangling, and a reconnect resumes exactly. Survives pause/resume for free (the registry is guest memory, which the memory snapshot captures).
+- **Live upgrade**: `agent_upgrade` verifies SHA-256 + ELF + `--version`, `rename(2)`s into place and `execve`s itself — same PID, same children, same fds, so it is safe at PID 1 and managed processes (and their buffers) survive the handover. In-flight RPCs on other connections are lost. `agent_info` reports `agent_version` + `caps` and doubles as the capability probe (an old agent answers `unknown op: agent_info`). See `docs/internal/guest-proc-protocol.md`.
 
 ---
 

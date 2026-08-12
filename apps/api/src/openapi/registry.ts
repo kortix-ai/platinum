@@ -60,6 +60,44 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['name', 'size', 'mode', 'is_dir'],
   },
+  // One managed process, as the guest agent's registry reports it. Exited
+  // records are INCLUDED for a retention window (default 600s) so a client that
+  // was offline when the process finished still gets the exit code and the tail.
+  ManagedProc: {
+    type: 'object',
+    properties: {
+      handle: { type: 'string', description: 'Opaque id (p_…), unique per agent boot and stable across an in-place agent upgrade.' },
+      pid: { type: 'integer' },
+      cmd: { type: 'array', items: { type: 'string' } },
+      started_at: { type: 'integer', description: 'Unix seconds.' },
+      running: { type: 'boolean' },
+      exit_code: { type: 'integer', description: 'Meaningless while `running` is true — the guest sends 0, not null.' },
+      exited_at: { type: 'integer', description: 'Unix seconds; 0 while running.' },
+      pty: { type: 'boolean' },
+      timed_out: { type: 'boolean', description: 'The PROCESS hit its own timeout_ms and was killed. Not the same as a wait that timed out.' },
+      stdout_len: { type: 'integer' },
+      stderr_len: { type: 'integer' },
+    },
+    required: ['handle', 'pid', 'cmd', 'running', 'exit_code'],
+  },
+  ProcLogs: {
+    type: 'object',
+    properties: {
+      handle: { type: 'string' },
+      stdout: { type: 'string' },
+      stderr: { type: 'string' },
+      encoding: { type: 'string', enum: ['utf8', 'base64'], description: 'How to read stdout/stderr. utf8 replaces invalid byte sequences with U+FFFD; ask for base64 when the bytes matter.' },
+      stdout_offset: { type: 'integer', description: 'ABSOLUTE byte count since process start. Send it back as ?stdout_offset= to continue at the next byte.' },
+      stderr_offset: { type: 'integer' },
+      stdout_dropped: { type: 'integer', description: 'Bytes evicted from the ring before this read reached them — a HOLE. Non-zero means the returned data starts at offset + dropped; surface it rather than concatenating across the gap.' },
+      stderr_dropped: { type: 'integer' },
+      running: { type: 'boolean' },
+      drained: { type: 'boolean', description: 'Both output streams reached EOF. When false, final bytes may still arrive even if running is false.' },
+      exit_code: { type: 'integer' },
+      timed_out: { type: 'boolean' },
+    },
+    required: ['stdout', 'stderr', 'stdout_offset', 'stderr_offset', 'stdout_dropped', 'stderr_dropped', 'running', 'exit_code'],
+  },
   SandboxState: {
     type: 'object',
     properties: {
@@ -326,6 +364,50 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     },
     required: ['cmd'],
   },
+  // Managed processes. `timeout_ms` defaults to 0 = NO timeout, the opposite of
+  // /exec's 30s: a process you asked the guest to own must not vanish at 30s.
+  'POST /v1/sandboxes/{id}/processes': {
+    type: 'object',
+    description: 'Start a process the guest agent owns. Returns as soon as the fork succeeds — the process outlives this request, unlike /exec, which SIGKILLs its process group on return.',
+    properties: {
+      cmd: {
+        description: 'Command as argv array, or a string run via sh -c.',
+        oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
+      },
+      cwd: { type: 'string', description: 'Defaults to "/". Must exist.' },
+      env: { type: 'object', additionalProperties: { type: 'string' }, description: 'Merged over the sandbox\'s own envVars, which are injected automatically.' },
+      pty: { type: 'boolean', description: 'Allocate a PTY. stdout and stderr are then inherently merged: everything arrives on stdout and stderr stays empty.' },
+      cols: { type: 'integer', minimum: 1, maximum: 1000 },
+      rows: { type: 'integer', minimum: 1, maximum: 1000 },
+      timeout_ms: { type: 'integer', minimum: 0, maximum: 86400000, default: 0, description: '0 = no timeout. Above 0 the guest SIGKILLs the group at the deadline and marks the record timed_out.' },
+    },
+    required: ['cmd'],
+  },
+  'POST /v1/sandboxes/{id}/processes/{handle}/stdin': {
+    type: 'object',
+    properties: {
+      data: { type: 'string', default: '' },
+      encoding: { type: 'string', enum: ['utf8', 'base64'], default: 'utf8', description: 'How `data` should be read. Use base64 for bytes that are not valid UTF-8.' },
+      close: { type: 'boolean', default: false, description: 'Close stdin AFTER writing — the only way to finish an EOF-terminated reader. `data` may be empty.' },
+    },
+  },
+  'POST /v1/sandboxes/{id}/processes/{handle}/signal': {
+    type: 'object',
+    properties: {
+      signal: { oneOf: [{ type: 'integer', minimum: 1, maximum: 64 }, { type: 'string' }], description: 'Number, or a name like "SIGTERM"/"TERM".' },
+      group: { type: 'boolean', description: 'Defaults to true in the guest: signal the whole process group, which is what actually stops a shell that spawned children.' },
+    },
+    required: ['signal'],
+  },
+  'POST /v1/sandboxes/{id}/processes/{handle}/resize': {
+    type: 'object',
+    description: 'PTY-mode processes only; 409 not_a_pty otherwise.',
+    properties: {
+      cols: { type: 'integer', minimum: 1, maximum: 1000 },
+      rows: { type: 'integer', minimum: 1, maximum: 1000 },
+    },
+    required: ['cols', 'rows'],
+  },
   'PATCH /v1/sandboxes/{id}': {
     type: 'object',
     properties: { name: { type: ['string', 'null'], description: 'Display label; null/blank clears it.' } },
@@ -441,6 +523,66 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   },
   'POST /v1/sandboxes/{id}/exec': { '200': ref('ExecResponse') },
   'POST /v1/sandboxes/{id}/run-code': { '200': ref('ExecResult') },
+  'POST /v1/sandboxes/{id}/processes': {
+    '201': {
+      type: 'object',
+      properties: {
+        handle: { type: 'string' }, pid: { type: 'integer' }, pty: { type: 'boolean' },
+      },
+      required: ['handle', 'pid'],
+    },
+  },
+  'GET /v1/sandboxes/{id}/processes': {
+    '200': {
+      type: 'object',
+      properties: { procs: { type: 'array', items: ref('ManagedProc') } },
+      required: ['procs'],
+    },
+  },
+  // The record, plus `wait_timed_out` when ?wait_ms= was used. Deliberately NOT
+  // folded into the record's own `timed_out`: that one means the process was
+  // killed at its deadline, this one means the WAIT gave up and the process is
+  // still running. A client that conflates them reports a healthy long build as
+  // killed.
+  'GET /v1/sandboxes/{id}/processes/{handle}': {
+    '200': {
+      allOf: [
+        ref('ManagedProc'),
+        { type: 'object', properties: { wait_timed_out: { type: 'boolean', description: 'Only with ?wait_ms=. The WAIT elapsed; the process is still running.' } } },
+      ],
+    },
+  },
+  'GET /v1/sandboxes/{id}/processes/{handle}/logs': { '200': ref('ProcLogs') },
+  'POST /v1/sandboxes/{id}/processes/{handle}/stdin': {
+    '200': {
+      type: 'object',
+      properties: { written: { type: 'integer' }, closed: { type: 'boolean' } },
+      required: ['written'],
+    },
+  },
+  'POST /v1/sandboxes/{id}/processes/{handle}/signal': {
+    '200': {
+      type: 'object',
+      properties: { ok: { type: 'boolean' }, signal: { type: 'integer', description: 'The resolved numeric signal, even when a name was sent.' } },
+      required: ['ok'],
+    },
+  },
+  'POST /v1/sandboxes/{id}/processes/{handle}/resize': {
+    '200': {
+      type: 'object',
+      properties: { ok: { type: 'boolean' }, cols: { type: 'integer' }, rows: { type: 'integer' } },
+      required: ['ok'],
+    },
+  },
+  // Idempotent: the record is retained, not deleted, so a second kill is still
+  // 200 and the final logs stay readable through the retention window.
+  'DELETE /v1/sandboxes/{id}/processes/{handle}': {
+    '200': {
+      type: 'object',
+      properties: { ok: { type: 'boolean' }, handle: { type: 'string' } },
+      required: ['ok', 'handle'],
+    },
+  },
   'POST /v1/sandboxes/{id}/expose': { '200': ref('ExposedPort') },
   'DELETE /v1/sandboxes/{id}': {
     '200': {
@@ -595,5 +737,16 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'POST /v1/sandboxes/{id}/files/mkdir': [q('path', 'string', true), q('mode')],
   'GET /v1/sandboxes/{id}/files/find': [q('path'), q('pattern'), q('max', 'integer')],
   'GET /v1/sandboxes/{id}/files/grep': [q('path'), q('pattern'), q('max', 'integer')],
+  'GET /v1/sandboxes/{id}/processes/{handle}': [q('wait_ms', 'integer')],
+  'GET /v1/sandboxes/{id}/processes/{handle}/logs': [
+    q('stdout_offset', 'integer'), q('stderr_offset', 'integer'),
+    q('limit', 'integer'), q('encoding'),
+  ],
+  // SSE. The offsets are where the tail STARTS, so a reconnecting client resumes
+  // exactly where its last chunk ended instead of replaying the ring.
+  'GET /v1/sandboxes/{id}/processes/{handle}/stream': [
+    q('stdout_offset', 'integer'), q('stderr_offset', 'integer'),
+    q('encoding'), q('max_seconds', 'integer'),
+  ],
   'GET /v1/secrets': [q('limit', 'integer'), q('cursor')],
 };

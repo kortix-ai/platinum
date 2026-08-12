@@ -14,6 +14,7 @@
     "snapshots",
     "---Work inside---",
     "exec",
+    "processes",
     "filesystem",
     "terminal",
     "---Platform---",

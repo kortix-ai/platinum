@@ -207,13 +207,27 @@ jobs:
           bun run db:migrate
           PORT=3112 bun src/server.ts > "$RUNNER_TEMP/route-cov-boot.log" 2>&1 &
           CP_PID=$!
-          for i in $(seq 1 60); do
-            [ "$(curl -s -o /dev/null -w '%{http_code}' localhost:3112/health || true)" = 200 ] && break
+          cleanup() {
+            status=$?
+            kill "$CP_PID" 2>/dev/null || true
+            wait "$CP_PID" 2>/dev/null || true
+            if [ "$status" -ne 0 ]; then
+              cat "$RUNNER_TEMP/route-cov-boot.log"
+            fi
+            exit "$status"
+          }
+          trap cleanup EXIT
+          ready=0
+          for i in $(seq 1 120); do
+            if [ "$(curl -s -o /dev/null -w '%{http_code}' localhost:3112/health || true)" = 200 ]; then
+              ready=1
+              break
+            fi
             kill -0 "$CP_PID" 2>/dev/null || { echo "CP exited before ready"; cat "$RUNNER_TEMP/route-cov-boot.log"; exit 1; }
             sleep 1
           done
+          [ "$ready" = 1 ] || { echo "CP did not become healthy within 120 seconds"; exit 1; }
           curl -sf localhost:3112/openapi.json -o openapi.json
-          kill "$CP_PID" 2>/dev/null || true
       - name: route coverage (apps/api)
         working-directory: apps/api
         run: bun scripts/route-coverage.ts --out route-coverage.json

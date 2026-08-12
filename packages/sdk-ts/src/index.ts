@@ -744,6 +744,18 @@ export {
   PlatinumTimeoutError, PlatinumConnectionError,
 } from './errors.js';
 
+// Managed processes (`sbx.process.*`) — a process that outlives the call that
+// started it, with offset-addressed output that survives a dropped connection.
+// The value import is one-way: process.ts imports Platinum as a TYPE only, so
+// there is no runtime cycle to unwind here.
+import { SandboxProcesses } from './process.js';
+export { SandboxProcesses, ProcessHandle, isManagedProcessesUnsupported } from './process.js';
+export type {
+  ManagedProcess, ProcessLogs, ProcessStreamEvent, ProcessSignal, ProcessSignalName,
+  ProcessStartSpec, ProcessStartOptions, ProcessCallOptions, ProcessLogsOptions,
+  ProcessStreamOptions, ProcessWaitOptions, ProcessStdinResult,
+} from './process.js';
+
 // ───────────────────────── client ─────────────────────────
 
 export class Platinum {
@@ -1194,11 +1206,26 @@ export class Sandbox {
   private _exposed: Array<{ port: number; url: string; token?: string; public: boolean }>;
   get exposed(): ReadonlyArray<{ port: number; url: string; token?: string; public: boolean }> { return this._exposed; }
 
+  /** Managed processes on this sandbox — start something that keeps running
+   *  after the call returns, then read its output by absolute offset:
+   *
+   *      const p = await sbx.process.start({ cmd: ['npm','run','dev'], cwd: '/app' });
+   *      for await (const ev of p.stream()) …
+   *      await sbx.process.list();
+   *      const again = await sbx.process.get(p.handle);   // reconnect later
+   *
+   *  Unlike `exec()`, nothing is killed when the RPC returns. Assigned in the
+   *  constructor body rather than as a field initializer: parameter properties
+   *  (`client`, `id`) are not assigned until the body runs, so an initializer
+   *  would capture undefined for both. */
+  readonly process: SandboxProcesses;
+
   constructor(public readonly client: Platinum, public readonly id: string, init: SandboxInit = {}) {
     this.warm = !!init.warm;
     this.name = init.name ?? null;
     this.hostId = init.hostId ?? null;
     this._exposed = init.exposed ? [...init.exposed] : [];
+    this.process = new SandboxProcesses(client, id);
   }
 
   /** Convenience: URL of an exposed port — whether from the inline `expose:` at

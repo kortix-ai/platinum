@@ -105,11 +105,59 @@ surface 1:1 (enforced by `tests/test_unit.py::test_async_mirrors_sync_surface`).
 | Sandboxes | `sandboxes.create(...)` · `get` · `connect` · `list` · `iter` (auto-pagination) · `rename` · `delete` |
 | Lifecycle | `stop`/`start` (optional server-side wait) · `pause`/`resume` · `kill` · `resize` · `fork` · `clone` · `snapshot` · `list_snapshots` · `delete_snapshot` · `restore` · `restore_from_backup` · `archive` · `backup` · `wait_running` · `wait_state` · `refresh` |
 | Run | `exec(argv \| str)` · `sh(script)` · `run_code(code, lang=None)` — defaults to the sandbox's create-time `language` |
+| Processes | `process.start(cmd, cwd=, env=, pty=, cols=, rows=, timeout_ms=)` · `process.list()` · `process.get(handle)` — the handle has `logs` · `stream` · `stdin`/`close_stdin` · `signal` · `kill` · `resize` · `wait` · `refresh` |
 | Files (vsock) | `files.read/write/delete/list/stat/mkdir/exists` · `find` (glob) · `grep` (content) · `replace` (bulk sed) · `watch` (generator of change events) |
 | Networking | `expose(port, public=, ttl_seconds=)` · `unexpose` · `exposed_url` · `revoke_expose_token` · `set_egress_policy` · `add_ssh_keys` |
 | Observability | `metrics()` (live cpu/mem/disk) · `usage()` (billed usage) |
 | Platform | `templates.list/get/delete` · `Template` builder · `webhooks.*` · `volumes.*` · `regions.list()` · `me()` · `health.check()` |
 | Results | `ExecResult(stdout, stderr, exit_code, duration_ms, lang)` with `.check()` |
+
+Run something that outlives the call — `exec` kills its process group the moment it
+returns, `process.start` does not:
+
+```python
+p = sbx.process.start(["python", "-m", "http.server", "8000"], cwd="/workspace")
+print(p.handle, p.pid)
+
+for chunk in p.stream():            # resumes at the last byte if the socket drops
+    if chunk.type in ("stdout", "stderr"):
+        if chunk.dropped:           # the ring buffer evicted bytes — a HOLE, not a stat
+            print(f"[{chunk.dropped} bytes lost]")
+        print(chunk.data, end="")   # str, decoded here — a split emoji arrives whole
+    elif chunk.type == "reconnect":  # incl. the server's 30-min cap: it keeps going
+        print(f"[resumed at {chunk.stdout_offset}: {chunk.reason}]")
+    elif chunk.type == "exit":      # the only terminal event — the loop ends here
+        print("exit", chunk.exit_code)
+
+p.signal("SIGTERM")                 # or p.kill() — the record (logs + exit code) is kept
+```
+
+Reconnect to it later from anywhere — reads are by absolute byte offset, so nothing is
+replayed and nothing is lost:
+
+```python
+p = sbx.process.get(handle)
+out = p.logs(stdout_offset=my_last_offset)
+print(out.stdout, out.stdout_offset, out.running, out.exit_code)
+
+raw = p.logs(encoding="base64").stdout       # bytes, not str — binary-safe
+```
+
+Interactive PTY (`stdin` also delivers control characters), and a server-side wait:
+
+```python
+sh = sbx.process.start("bash -i", pty=True, cols=120, rows=40)
+sh.stdin("ls -la\n")
+sh.resize(100, 30)
+sh.stdin(b"\x03")                   # ^C
+
+done = sbx.process.start(["make", "build"]).wait(timeout_ms=600_000)
+print(done.exit_code)
+```
+
+Async is the same surface with `await` / `async for` (`await sbx.process.start(...)`,
+`async for chunk in p.stream()`). Managed processes need an in-VM agent that implements
+them; an older guest answers 409 `managed_procs_unsupported` and `exec` still works.
 
 Watch for file changes:
 
@@ -133,9 +181,11 @@ API-key management, audit-log queries, billing.
   git/pip/node/`httpd` inside; `nc`/`wget` available) exists on default installs; hosted
   deployments may only offer other templates with higher cpu/ram minimums. Call
   `templates.list()` first; a below-minimum create fails with a clear 400.
-- **Background processes are reaped when their `exec` call returns.** To leave a server
-  running, daemonize it: `setsid sh -c '<server loop>' >/dev/null 2>&1 < /dev/null &`
-  — see `examples/02_expose_service.py`.
+- **Background processes are reaped when their `exec` call returns.** Use
+  `sbx.process.start(...)` for anything that has to keep running — it is owned by the
+  guest agent, not by the request, and its output and exit code stay readable. The old
+  workaround (`setsid sh -c '<server loop>' >/dev/null 2>&1 < /dev/null &`, see
+  `examples/02_expose_service.py`) still works but loses both.
 
 ## Testing
 
