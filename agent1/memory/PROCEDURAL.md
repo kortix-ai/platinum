@@ -209,6 +209,22 @@ bun agent1/run-verify.ts --lane agent1 --suite perf --repeat 5              # bo
 - Preview verification must not use `curl -k`, and its guest fixture must prove the
   server process stayed alive. The lane template has core Perl but no BusyBox; an
   unconditional `echo READY` after `busybox httpd` manufactures a routing failure.
+- Real vendor SDKs installed in a scratch directory must run from drivers copied beside
+  that installation; Node ESM ignores `NODE_PATH`. e2b 2.35 returns a paginator from
+  `Sandbox.list()` (`nextItems()` yields the page) and alternative deployments need
+  `E2B_VALIDATE_API_KEY=false` while retaining the real auth header. Never count e2b as
+  green when `E2B_DOMAIN` is absent.
+- Daytona archive returns the sandbox in `archiving` before the host tar/upload completes.
+  A verifier that deletes immediately races mutable jail files and can both corrupt its
+  own measurement and accumulate retrying commands. Poll to terminal `archived` before
+  cleanup; accepted/queued is not completion evidence.
+- A ready host can still lack `inet platinum_filter forward`: guard and cross-tenant
+  chains use separate hooks and do not prove the tenant-policy attachment point exists.
+  Verify all three after nft drift or reboot. The host agent now repairs `forward` through
+  `ensureEgressGuard`, including when the metadata guard kill switch is off.
+- Agent-1 host rolls use the `Agent-1` GitHub Environment. It owns `HOSTS` as
+  `51.159.202.234 51.159.202.237`; a watched roll must finish green and the live host rows
+  must report the dispatched SHA before benchmarking.
 - Provider host-bootstrap secrets must travel on stdin into a mode-0600 `/run` env
   file, never as `ssh host "KEY=value ..."`; command arguments are visible to process
   inspection and shell telemetry. Base64 is framing, not secrecy.

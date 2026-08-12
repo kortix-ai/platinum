@@ -103,3 +103,9 @@ it. Amend status in place when a decision changes; keep the trail.
   operation fails, and clean boundedly. Open-loop L1 owns competitive tails/knees;
   `perf-quick.sh` remains a local utility because its direct DB rewrites cannot safely or
   honestly measure a production-parallel lane. BENCH_VERSION 11 locks repeat-five. ✅
+- **2026-08-12 · Runtime owns the complete nft attachment skeleton, and async archive is
+  proven only at terminal convergence** — an installer-owned `forward` chain can disappear
+  while the host remains heartbeat-ready; the host agent therefore self-heals the table and
+  priority-0 base chain before guard/policy work. An archive HTTP acceptance only proves a
+  command was queued, so compatibility evidence waits for `archived` before cleanup.
+  BENCH_VERSION 12 locks both rules with five live vendor runs. ✅

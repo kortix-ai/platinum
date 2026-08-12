@@ -1,5 +1,12 @@
 # PlatinumBench — capacity, resilience & competitive proof
 
+**BENCH_VERSION: 12** — locks the real-vendor compatibility corpus: the pinned
+Daytona and e2b SDKs must both run against the live agent1 edge for five
+identical iterations with no verdict flake. Every run requires 36/36 supported
+Daytona assertions, 9/9 e2b assertions, and terminal archive convergence; an
+accepted asynchronous archive is not a pass. The guard also requires a live
+template, actual list membership through e2b's paginator, and bounded cleanup.
+
 **BENCH_VERSION: 11** — locks the lane-aware public-edge perf corpus: API-only,
 legal live-template sizing, bounded create-to-exec readiness, exact exec results,
 bounded cleanup, and five identical runs. The legacy local-only perf script is

@@ -556,3 +556,33 @@ agent1 --suite perf --repeat 5`, report
 `reports/agent1/verify/2026-08-12T08-42-55-692Z-perf.json`; `bash -n`, runner compile,
 `git diff --check`, public health, host inventory, and zero-leak audits passed; commit this
 cycle.
+
+### 2026-08-12 12:15 · Locked real Daytona/e2b compatibility and repaired nft self-heal
+what: made the compatibility orchestrator resolve its pinned scratch-installed SDKs,
+required both vendors to run live, wired the agent1 e2b wildcard and secure envd token,
+added Daytona's config bootstrap, followed e2b 2.35's paginator, and made archive wait for
+terminal `archived`. The first repeat-five exposed that host `51.159.202.234` had lost
+`inet platinum_filter forward` while remaining ready; added runtime self-heal plus a Linux
+regression guard. Enabled watched Agent-1 host workflows and stored the two-host inventory
+in the GitHub Environment.
+why: compatibility must be proven through the real vendor clients, and a ready host that
+cannot attach tenant egress policy deterministically fails placement. The verifier also
+manufactured archive failures by deleting after asynchronous acceptance, so its previous
+PASS was false evidence.
+outcome: kept. Before, the complete identical repeat-five was 0/5: three Daytona policy
+applies failed, four e2b create/exec paths hit the broken host with HTTP 409, and seven
+archive commands reported tar files changing/removal. Watched workflow `31584416393`
+health-gated both hosts at exact `git:b6427e80d328`; the damaged host logged that it
+restored the missing base chain. Afterward, five identical live runs were 5/5 with no
+flake: Daytona 36/36 and e2b 9/9 in every run, archive reached terminal state, no test
+sandbox leaked, and no new failed command appeared. Independent command
+`PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun agent1/bench/run.ts --lane
+agent1 --layer liveness` passed create/exec on `sbx_01KZTQFBAC90QDGVKXQ44P23M3`.
+evidence: baseline `reports/agent1/verify/2026-08-12T09-37-50-832Z-compat.json`;
+final command `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun
+agent1/run-verify.ts --lane agent1 --suite compat --repeat 5`; final report
+`reports/agent1/verify/2026-08-12T10-14-41-159Z-compat.json`; commits `95e881d2`,
+`fb511814`, `244ba9f7`, `e4bc26d7`, `b6427e80`; CP workflows `31580360824`,
+`31581307174`, `31581995770`; host workflow `31584416393`. Three historical archive
+commands created by the rejected verifier remained inside their declared 1800-second
+visibility window at the final audit; no row was edited, and no new stale row was created.

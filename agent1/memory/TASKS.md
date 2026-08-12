@@ -60,6 +60,14 @@ Source of truth for everything Marko asked + build status. Update continuously.
   lane-discovered, fail-closed, and bounded; five consecutive runs held 50/50 create-to-exec
   checks plus 100/100 exact execs with no flake or leak (create p95 281–301ms, exec p95
   279–311ms).
+- ✅ Compat slice hardened and green: real pinned Daytona/e2b SDKs now run live rather
+  than being unresolved/skipped. The first repeat-five was 0/5 and exposed a missing
+  host `forward` base chain plus a verifier archive/delete race. Runtime self-heal,
+  terminal archive convergence, and the e2b paginator contract produced 5/5 green runs
+  (36/36 Daytona + 9/9 e2b per run), no flake, no leak, and independent liveness.
+- ✅ Agent-1 host release path: `deploy-hosts.yml` can select the Agent-1 environment,
+  the environment owns its two-host `HOSTS` inventory, and watched exact-SHA workflow
+  `31584416393` rolled and health-gated both hosts at `git:b6427e80d328`.
 - ⏳ Add a process-scoped S3 outage injector that cannot sever host CP traffic, then
   require uncached create to fail cleanly and recover after object storage returns.
 - ✅ Snapshot/fork persistent state fidelity: the original `/tmp` oracle contradicted the

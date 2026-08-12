@@ -232,6 +232,15 @@ assertions: 50/50 creates and readiness checks plus 100/100 execs succeeded. Acr
 create p95 was 281–301ms, create-to-exec p95 278–300ms, and exec p95 279–311ms; no run
 leaked a sandbox or degraded either ready host. This is a fixed-workload corpus lock, not
 a replacement for open-loop L1 knee/tail measurement.
+**Real-vendor compatibility baseline (BENCH_VERSION 12, 2026-08-12):** pinned
+`@daytona/sdk@0.199.0` and `e2b@2.35.0` now execute against the public agent1 lane rather
+than resolving from an invalid ESM `NODE_PATH` or silently skipping e2b. The first full
+repeat-five was 0/5: host `51.159.202.234` was ready but lacked the priority-0
+`inet platinum_filter forward` base chain, and the verifier raced accepted archive with
+fixture deletion. Runtime chain repair plus terminal archive polling and the e2b paginator
+contract produced five green runs at 36/36 Daytona and 9/9 e2b assertions per iteration,
+with no flake, leak, or new failed host command. Both hosts were exact
+`git:b6427e80d328`, ready and proxy-reachable; independent create/exec liveness passed.
 
 ## 7. Credibility — the proof (or it's benchmarketing)
 

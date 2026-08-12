@@ -123,8 +123,9 @@ for `main`:
    flows/run, no failure or flake). Stress/isolation ✅ (5/5, 17 supported checks/run,
    no failure/flake/leak; CPU-victim inflation 0.94–1.07x, bursts 10/10). CAS stress ✅
    (5/5, 191 supported assertions, every 20-create wave 20/20, p95 20s). Perf ✅ (5/5,
-   50/50 create-to-exec checks and 100/100 exact execs, no flake/leak). Continue with scale,
-   compat, adversarial, stability, and parity.
+   50/50 create-to-exec checks and 100/100 exact execs, no flake/leak). Compat ✅
+   (5/5, real Daytona 36/36 plus e2b 9/9 per run, terminal archive convergence,
+   no failure/flake/leak). Continue with scale, adversarial, stability, and parity.
 2. **Port hardcoded scripts to lane parameters.** `infra/fault-inject.sh`,
    `infra/evidence.sh` and others pin prod host ids/aliases (`pt-h1`,
    `host_01KRH0M…`); the runner skips them as `needs-lane-param`. Ported =
@@ -140,8 +141,9 @@ for `main`:
    `PT_CPU_OVERCOMMIT` / `PT_HOST_CPU_REFUSE_PCT` with data, document
    sandboxes-per-host at p95 targets. The claim "scales infinitely" becomes
    a measured curve plus a host-add procedure proven on the lane.
-6. **Compat parity green.** `verify/compat/run.sh` (real e2b + Daytona SDKs)
-   fully green on agent1; every gap becomes a compat fix proposal for `main`.
+6. **Compat parity expansion.** The pinned real e2b + Daytona corpus is green and
+   BENCH_VERSION 12 locked. Expand documented gaps into supported flows one at a time,
+   with each addition held repeat-five before proposing it for `main`.
 7. **Disk-fill spawn guardrail.** Documented gap: disk is tracked, not
    enforced; a full host still accepts spawns. Design + prove on agent1.
 8. **Alert independence.** alert-cron runs on the box it monitors (shared
@@ -166,6 +168,19 @@ for `main`:
     create to fail cleanly within a bound, preserve CP connectivity, and prove recovery.
 
 ## Done
+
+- **2026-08-12 — Real-vendor compatibility corpus benchmark-locked.** The initial live
+  verifier could not resolve its temporary Daytona install and silently skipped e2b.
+  After wiring the real SDKs, the first complete repeat-five was 0/5: one agent1 host
+  had lost `inet platinum_filter forward`, causing deterministic create/policy failures,
+  and the verifier accepted `archiving` then deleted the source under the host tar.
+  BENCH_VERSION 12 self-heals the runtime attachment chain, requires archive to converge
+  to `archived`, follows e2b 2.35's paginator, and fails closed if either vendor does not
+  run. Watched host workflow `31584416393` rolled both hosts at `git:b6427e80d328`.
+  Five identical post-fix runs passed with no flake: Daytona 36/36 and e2b 9/9 each time,
+  no leaked sandbox or new failed command, followed by independent public liveness.
+  Before: `reports/agent1/verify/2026-08-12T09-37-50-832Z-compat.json`; after:
+  `reports/agent1/verify/2026-08-12T10-14-41-159Z-compat.json`.
 
 - **2026-08-12 — Public-edge perf verification slice benchmark-locked.** The unchanged
   live script hardcoded `pt-base` and exited 0 after 20/20 creates failed; its suite also
