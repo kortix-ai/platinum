@@ -182,10 +182,13 @@ for `main`:
     isolation but no atomic guarantee. `OOMPolicy=kill` set group=1 and held neighbour/
     agent/recovery on both hosts; host-2 nevertheless missed the 30s state bound because
     `watchCHExit` waited for a `systemd-run --scope` wrapper until 62s after launch even
-    though the scope was inactive. The challenger was reverted and exact recovery roll
-    `31610483799` passed. Next challenger: watch the underlying Cloud Hypervisor identity
-    directly without reintroducing stale-epoch teardown, then require repeated both-host
-    convergence under 30s before moving H3 from partial to probed.
+    though the scope was inactive. A follow-up exact-VMM/pidfd challenger proved 57ms
+    VMM-death publication and held 3/4 explicit runs at 12.3–28.7s, but one host-2 run
+    missed 30s because kernel OOM itself landed at 30.995s. A cold 1x-cap attempt then
+    produced no OOM kill in the guard window. Both challengers were reverted; recovery
+    workflow `31618069610` passed. Next: add split trigger/death/publication timings,
+    make the trigger deterministic without weakening the fixed oracle, and require
+    repeat-five on each host before moving H3 from partial to probed.
 ## Done
 
 - **2026-08-12 — Placement-aware VM-process-loss durability locked.** The prior guard

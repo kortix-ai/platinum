@@ -172,3 +172,10 @@ it. Amend status in place when a decision changes; keep the trail.
   underlying Cloud Hypervisor identity. Keep BENCH_VERSION 20 as the fail-closed guard,
   revert the product policy, and require a direct death-detection challenger to pass
   repeated explicit runs on both hosts before atomic OOM containment can ship. ⏳
+- **2026-08-12 · Reject direct VMM death detection until the complete H3 clock is
+  deterministic** — exact API-socket identity plus pidfd reduced OOM-killed VMM
+  death-to-publication to 57ms, but the scored clock begins at fault initiation and one
+  repeated host-2 run still crossed 30s because kernel OOM occurred at 30.995s. Also
+  reject the cold 1x-cap variant that produced no OOM inside the guard window. Preserve
+  both negative reports; next separate trigger, death, and publish timestamps without
+  changing the end-to-end pass condition. ⏳

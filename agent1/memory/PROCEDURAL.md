@@ -57,6 +57,12 @@ bun agent1/run-verify.ts --lane agent1 --suite stability --repeat 5         # D3
   systemd scope: `launchCH` returns the `systemd-run --scope` wrapper process, and
   `watchCHExit` currently blocks on that wrapper's `cmd.Wait()`. A wrapper can linger after
   its Cloud Hypervisor child is gone and delay the CP's synthetic `failed-start` publish.
+  An exact API-socket/pidfd watcher proved that subproblem can fall to 57ms, but do not
+  keep it on that fact alone: the scored clock starts at allocator fault initiation, and
+  a repeated run still missed 30s because kernel OOM began at 30.995s. A cold 1x-RAM cap
+  also failed to trigger OOM in the fixed window. Future instrumentation should retain
+  allocator-start, kernel OOM/CH death, host publication, and CP state timestamps as
+  separate diagnostics while leaving the end-to-end 30s pass condition unchanged.
 - The `durability` layer is agent1-only and destructive to its own sandbox. It
   proves remote backup/restore byte fidelity with an Ed25519 marker and publishes
   backup time, VM-loss detection, restore-to-exec RTO, and a conservative RPO

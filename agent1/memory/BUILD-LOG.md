@@ -927,3 +927,32 @@ challenger reports `14-59-20-515Z` and `14-59-42-229Z`; corrected reports
 cross-compile, runner bundle, diff check, exact journal correlation, coverage command,
 public health, and independent liveness. No main/staging/prod branch, host, API, or
 environment was touched.
+
+### 2026-08-12 18:36 · Rejected direct-VMM H3 challenger after a repeated bound miss
+what: challenged BENCH_VERSION 20 with `OOMPolicy=kill` plus exact Cloud Hypervisor
+death detection by VM API socket and Linux pidfd, publishing `failed-start` before
+reaping a lingering `systemd-run --scope` launcher. Workflow `31616633101` rolled both
+agent1 hosts at `git:0a7919481deb`. The first cross-host pair held at 12.8s/28.7s and
+host-1 held again at 12.3s, but the second host-2 run missed the fixed 30s bound.
+Kernel/agent timestamps proved the new watcher published 57ms after the OOM-killed VMM,
+versus about 38s after VMM death in the old wrapper-waiting baseline. A follow-up cold
+1x-RAM-plus-overhead challenger (`1d1f0edb`) retained restore headroom separately but
+produced zero OOM kills in the unchanged guard window, so it was rejected too.
+why: direct identity removes wrapper-induced phantom time, but H3 counts only if repeated
+explicit runs on both hosts hold the unchanged end-to-end invariant. A causal sub-fix
+cannot certify a still-flaky bound, and a memory change that stops the deterministic
+guard triggering is not evidence.
+outcome: no product change kept. Reverted the cold cap in `bba5816f`, then reverted the
+direct watcher/policy in `c8c6319c`. Recovery workflow `31618069610` rolled the pre-cycle
+product behaviour to both hosts and passed recurring heartbeat plus customer-path gates;
+independent public create→exec→delete and `/health` passed. H3 remains partial at 32/53.
+Next work must measure allocator→OOM separately from OOM→publication without weakening
+the fixed end-to-end oracle.
+evidence: exact command `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun
+agent1/bench/run.ts --lane agent1 --layer chaos --case vm-cgroup-oom --target-index N`;
+reports `reports/agent1/bench/2026-08-12T16-18-11-006Z-vm-cgroup-oom.json` (held 12.8s),
+`16-18-38-435Z` (held 28.7s), `16-19-19-887Z` (held 12.3s), `16-19-41-936Z` (red),
+and cold-cap red `16-27-13-203Z`; commits `0a791948`, `1d1f0edb`, `bba5816f`,
+`c8c6319c`; workflows `31616633101`, `31617358669`, `31617753954`, `31618069610`;
+Linux container host-agent tests passed twice in 27.215s/26.980s. No main/staging/prod
+branch, host, API, or environment was touched.

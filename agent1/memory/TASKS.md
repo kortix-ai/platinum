@@ -99,7 +99,12 @@ Source of truth for everything Marko asked + build status. Update continuously.
   neighbour/agent/recovery isolation on both hosts, but host-2 missed the 30s terminal-
   state bound because `watchCHExit` waits on a lingering `systemd-run --scope` wrapper.
   Challenger reverted and both hosts recovery-gated at `git:4809f66d1886`; next fix is
-  direct underlying-CH death detection, then repeat cross-host proof.
+  direct underlying-CH death detection, then repeat cross-host proof. A pidfd/exact-VMM
+  challenger cut death-to-publication to 57ms and held 3/4 runs (12.3–28.7s), but one
+  host-2 run crossed 30s because the OOM itself occurred at 30.995s; it was reverted.
+  A cold 1x-cap challenger produced zero OOM in the fixed guard and was also reverted.
+  Next: publish allocator→OOM and OOM→state timings separately, then make the trigger
+  deterministic without weakening the end-to-end bound; repeat-five on both hosts.
 - ✅ Repair the watchdog's current Bun FFI type contract (`Library`, not removed
   `DynamicLibrary`); API typecheck and watchdog unit tests pass without runtime changes.
 - ⏳ Add a process-scoped S3 outage injector that cannot sever host CP traffic, then

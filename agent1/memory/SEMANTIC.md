@@ -141,6 +141,15 @@ convergence bound. Retained journals showed `systemd-run --scope`'s watched wrap
 not return until 62s after launch, delaying `cmd.Wait()` and the synthetic `failed-start`
 publish even though the scope was already inactive. The product challenger was reverted;
 H3 remains partial and requires direct underlying-CH death detection plus cross-host proof.
+**VM-cgroup OOM follow-up (2026-08-12):** exact API-socket VMM identity plus pidfd made
+death publication prompt: kernel OOM killed CH at 16:20:12.936 and the host published at
+16:20:12.994 (57ms), versus roughly 38s after VMM death in the wrapper-waiting baseline.
+Even so, four explicit runs were only 3/4 green (12.8s, 28.7s, 12.3s, then unbounded):
+the red sample's OOM itself occurred 30.995s after fault initiation. A cold
+1x-RAM-plus-256MiB cap then yielded zero OOM kills inside the fixed verifier window.
+Both challengers were reverted and recovery roll `31618069610` held. H3 remains partial;
+the next guard revision must publish allocator→OOM and OOM→state components while
+retaining the unchanged 30s end-to-end gate.
 **Physical-host-loss baseline (BENCH_VERSION 4, 2026-08-12):** agent1 now has a
 second protected EM-B130E-NVMe-64G recovery host with the same kernel/family,
 XFS reflink data dir, S3 namespace, secure host key, trusted vsock/sealing path,
