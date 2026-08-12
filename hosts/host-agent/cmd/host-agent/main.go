@@ -5498,16 +5498,30 @@ func hostCapacity() (cpu, ramMb, diskGb int) {
 // detectGPUs, gpuPoolMu/gpuPool/gpuInUse/vmGpuAssignments*).
 
 func detectPublicIP() string {
-	// Plain-text IP endpoint
-	resp, err := (&http.Client{Timeout: 5 * time.Second}).Get("https://api.ipify.org")
-	if err != nil {
-		return ""
-	}
-	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
-	ip := strings.TrimSpace(string(b))
-	if net.ParseIP(ip) != nil {
-		return ip
+	// A transient failure in one external echo service must never make a
+	// post-reboot register overwrite hosts.public_ip with the empty string.
+	// Try independent HTTPS endpoints within the same small boot budget. Host
+	// install should still pin PUBLIC_IP, but runtime self-discovery is the
+	// compatibility fallback for older hosts.
+	client := &http.Client{Timeout: 4 * time.Second}
+	for _, endpoint := range []string{
+		"https://api.ipify.org",
+		"https://checkip.amazonaws.com",
+		"https://ifconfig.me/ip",
+	} {
+		resp, err := client.Get(endpoint)
+		if err != nil {
+			continue
+		}
+		b, readErr := io.ReadAll(io.LimitReader(resp.Body, 128))
+		resp.Body.Close()
+		if readErr != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			continue
+		}
+		ip := strings.TrimSpace(string(b))
+		if net.ParseIP(ip) != nil {
+			return ip
+		}
 	}
 	return ""
 }

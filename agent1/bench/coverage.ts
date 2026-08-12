@@ -56,7 +56,7 @@ export const FLOWS: Flow[] = [
   { area: "reliability", flow: "zero-downtime blue-green deploy", status: "verify", probe: "infra/zdt-probe + cp-swap gate" },
   { area: "reliability", flow: "host drain → cold-migrate", status: "verify", probe: "infra/drain-seamless-test.sh" },
   { area: "reliability", flow: "CP wedge → watchdog restart", status: "bench", probe: "bench:watchdog SIGSTOP → application-supervised replacement + public liveness RTO", notes: "BENCH_VERSION 7; independent delayed rescue fails closed and prevents a wedged lane" },
-  { area: "reliability", flow: "host-agent crash → VMs survive (KillMode=process)", status: "verify", probe: "zdt-probe + verify/cas-stress.sh", notes: "BENCH_VERSION 10 repeat-five recovered 9-12 live VMs per restart with no jail loss" },
+  { area: "reliability", flow: "host-agent crash → VMs survive (KillMode=process)", status: "verify", probe: "zdt-probe + verify/cas-stress.sh + verify/stability-e2e.sh", notes: "BENCH_VERSION 13 routes restarts to every actual placement host and requires all guests to remain exec-reachable" },
   { area: "reliability", flow: "reconciler drift healing (phantom-running reap)", status: "verify", probe: "verify/e2e-deep.sh orphan invariants" },
   { area: "reliability", flow: "DB unreachable → honest alerts + recovery", status: "partial", probe: "alert-cron db_unreachable", notes: "no injected-outage drill" },
   { area: "reliability", flow: "S3 outage during archive/restore", status: "missing" },

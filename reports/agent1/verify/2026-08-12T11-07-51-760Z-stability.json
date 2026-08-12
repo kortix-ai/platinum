@@ -1,0 +1,118 @@
+{
+  "lane": "agent1",
+  "suite": "stability",
+  "repeat": 3,
+  "startedAt": "2026-08-12T11:05:59.760Z",
+  "finishedAt": "2026-08-12T11:07:51.760Z",
+  "pass": 2,
+  "fail": 1,
+  "skipped": 0,
+  "flakes": {
+    "verify/stability-e2e.sh": [
+      "fail",
+      "pass",
+      "pass"
+    ]
+  },
+  "results": [
+    {
+      "script": "verify/stability-e2e.sh",
+      "run": 1,
+      "status": "fail",
+      "exitCode": 1,
+      "durationSec": 19,
+      "tally": {
+        "pass": 4,
+        "fail": 1
+      },
+      "logTail": [
+        "═══ stability-e2e (lane=agent1) ═══",
+        "N=3 DURATION=15s PROBE_EVERY=5s",
+        "  PASS  lane fixture discovered                              inline-2ef57858e5ddb904 cpu=1 ram=1024MiB disk=5GiB hosts=2",
+        "",
+        "── 1. boot and fixed-window liveness ──",
+        "  PASS  all sandboxes accepted                               3/3",
+        "  PASS  all sandboxes exec-ready                             3/3",
+        "  PASS  fixed-window exec liveness                           3/3 windows, 3 guests",
+        "  FAIL  cache victim placement before faults                 sbx_01KZTTD27VRQNWH4P3GSWCXXGV host=host_01KZRWCBE59HRWFZ2YQ6DCGS52 known=host_01KZRWCBE59HRWFZ2YQ6DCGS52,host_01KZSS3M1RRAT1K0E2XDVDE0GE",
+        "PASS: 4  FAIL: 1"
+      ]
+    },
+    {
+      "script": "verify/stability-e2e.sh",
+      "run": 2,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 46,
+      "tally": {
+        "pass": 10,
+        "fail": 0
+      },
+      "logTail": [
+        "═══ stability-e2e (lane=agent1) ═══",
+        "N=3 DURATION=15s PROBE_EVERY=5s",
+        "  PASS  lane fixture discovered                              inline-2ef57858e5ddb904 cpu=1 ram=1024MiB disk=5GiB hosts=2",
+        "",
+        "── 1. boot and fixed-window liveness ──",
+        "  PASS  all sandboxes accepted                               3/3",
+        "  PASS  all sandboxes exec-ready                             3/3",
+        "  PASS  fixed-window exec liveness                           3/3 windows, 3 guests",
+        "",
+        "── 2. control-plane process restart ──",
+        "  PASS  control plane returned healthy                       platinum-control-plane@green.service",
+        "  PASS  guests survive control-plane restart                 3/3",
+        "",
+        "── 3. placement-aware host-agent restart ──",
+        "  PASS  guests recover after placement-agent restarts        1 host(s), RTO=1489ms, 3 guests",
+        "",
+        "── 4. single-VM process death isolation and convergence ──",
+        "  PASS  dead VM converges to failed-start                    4474ms",
+        "  PASS  dead VM releases exact CPU allocation                2 → 1",
+        "  PASS  neighbours survive VM process death                  2/2",
+        "",
+        "PASS: 10  FAIL: 0",
+        "",
+        "    unreachable: sbx_01KZTTDMB14RWS2RP77H1M5GKA during host-agent-51.159.202.237",
+        "    unreachable: sbx_01KZTTDMMT4TR9QKH152SNEHSA during host-agent-51.159.202.237"
+      ]
+    },
+    {
+      "script": "verify/stability-e2e.sh",
+      "run": 3,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 47,
+      "tally": {
+        "pass": 10,
+        "fail": 0
+      },
+      "logTail": [
+        "═══ stability-e2e (lane=agent1) ═══",
+        "N=3 DURATION=15s PROBE_EVERY=5s",
+        "  PASS  lane fixture discovered                              inline-2ef57858e5ddb904 cpu=1 ram=1024MiB disk=5GiB hosts=2",
+        "",
+        "── 1. boot and fixed-window liveness ──",
+        "  PASS  all sandboxes accepted                               3/3",
+        "  PASS  all sandboxes exec-ready                             3/3",
+        "  PASS  fixed-window exec liveness                           3/3 windows, 3 guests",
+        "",
+        "── 2. control-plane process restart ──",
+        "  PASS  control plane returned healthy                       platinum-control-plane@green.service",
+        "  PASS  guests survive control-plane restart                 3/3",
+        "",
+        "── 3. placement-aware host-agent restart ──",
+        "  PASS  guests recover after placement-agent restarts        1 host(s), RTO=1454ms, 3 guests",
+        "",
+        "── 4. single-VM process death isolation and convergence ──",
+        "  PASS  dead VM converges to failed-start                    4685ms",
+        "  PASS  dead VM releases exact CPU allocation                2 → 1",
+        "  PASS  neighbours survive VM process death                  2/2",
+        "",
+        "PASS: 10  FAIL: 0",
+        "",
+        "    unreachable: sbx_01KZTTF1QARV204BAC8CEKFPC2 during host-agent-51.159.202.237",
+        "    unreachable: sbx_01KZTTF227H3EP0RD7B7FW5P4P during host-agent-51.159.202.237"
+      ]
+    }
+  ]
+}

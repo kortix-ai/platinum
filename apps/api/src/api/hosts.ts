@@ -671,6 +671,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // itself to 'ready' via /state. ADMIN_TOKEN registers (CP-local
     // host-agent, manual provisioning) land 'ready' as before.
     const initialState = bs ? 'verifying' : 'ready';
+    // Older hosts may rely on runtime public-IP discovery. A transient outage
+    // at that external echo endpoint used to make a normal agent restart send
+    // publicIp="", and this upsert erased the authoritative route while the
+    // host stayed ready/proxy_reachable. Preserve the existing address on an
+    // authenticated re-register when discovery returns empty; first-time rows
+    // remain fail-closed on the schema/installer contract.
+    const publicIpOnConflict = body.publicIp || sql`public_ip`;
     await db.insert(hosts).values({
       id,
       region: body.region, zone: body.zone,
@@ -691,7 +698,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }).onConflictDoUpdate({
       target: hosts.id,
       set: {
-        publicIp: body.publicIp, internalIp: body.internalIp,
+        publicIp: publicIpOnConflict, internalIp: body.internalIp,
         cpuTotal: body.cpuTotal, ramTotalMb: body.ramTotalMb, diskTotalGb: body.diskTotalGb,
         gpuTotal: body.gpuTotal,
         // Transition installing → verifying when host-agent finally

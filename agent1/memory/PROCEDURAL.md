@@ -17,6 +17,7 @@ bun agent1/run-verify.ts --lane agent1 --suite smoke --repeat 5             # re
 bun agent1/run-verify.ts --lane agent1 --suite stressIsolation --repeat 5   # bounded H4/G8 + auth corpus
 bun agent1/run-verify.ts --lane agent1 --suite casStress --repeat 5         # bounded two-host CAS corpus
 bun agent1/run-verify.ts --lane agent1 --suite perf --repeat 5              # bounded public-edge create/exec corpus
+bun agent1/run-verify.ts --lane agent1 --suite stability --repeat 5         # D3/B4/single-CH death stability corpus
 ```
 - Output is a **capacity profile** (tails + knee + RTO), never a score → `reports/agent1/bench/*.json`.
 - L1 reports retain failures without retry at two levels: stage `errorKinds` (failed

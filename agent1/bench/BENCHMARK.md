@@ -1,5 +1,13 @@
 # PlatinumBench — capacity, resilience & competitive proof
 
+**BENCH_VERSION: 13** — locks the lane-aware stability corpus: five identical
+public-edge runs must keep five guests exec-reachable for the fixed observation
+window, preserve all guests across the active control-plane process restart and
+bound public exec-path recovery to 30 seconds after each actual placement host-agent restart, then isolate one Cloud Hypervisor death,
+converge it to `failed-start`, release its exact CPU allocation, and keep every
+neighbour reachable. Faults are routed by live placement; the verifier must not
+assume it runs on a host or restart a local service.
+
 **BENCH_VERSION: 12** — locks the real-vendor compatibility corpus: the pinned
 Daytona and e2b SDKs must both run against the live agent1 edge for five
 identical iterations with no verdict flake. Every run requires 36/36 supported
