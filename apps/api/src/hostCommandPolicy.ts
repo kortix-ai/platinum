@@ -332,6 +332,57 @@ export function stopVisibilityTimeoutS(
   return hostPrefaultBudgetS(ramMb) + STOP_WORK_SLACK_S + stopStageCloneBudgetS(diskGb);
 }
 
+// ── Spawn deadline (sandbox.create AND sandbox.restore_clone) ───────────────
+//
+// Both arms of the spawn enqueue in api/sandboxes.ts pull a chunked template
+// through the CAS pipeline and then reflink a rootfs, so both are sized from the
+// template's CAS bytes at a conservative 5 MiB/s with 60 s of startup headroom
+// and the op table's 180 s as a floor.
+//
+// IT IS ONE FUNCTION BECAUSE IT WAS ONCE ONE BRANCH, and the branch is the bug.
+// The sizing was written for the cold arm and gated on `!useRestore`, so
+// restore_clone kept the flat 180 s from POLICIES above. Prod 2026-08-09 →
+// 2026-08-12: 35 consecutive restore_clone commands, 0 done, every one reaped at
+// 180-203 s with "[reconcile: in_progress past visibility_timeout, host-agent
+// crash?]" — while sandbox.create for the SAME template (tpl_01KZQFF8GS…,
+// 20 GiB CAS / 50 GiB rootfs) ran 249/254 on a 4156 s deadline from this exact
+// formula. The host had not crashed: node-1's journal shows those clones
+// finishing at 112-512 s and reporting `running`, by which time the reconciler
+// had already stamped deleted_at and enqueued sandbox.delete.
+//
+// WHY NOT disk_gb, which is the rootfs the warm arm actually reflinks (50 GiB
+// vs the 20 GiB it materializes): the same 5 MiB/s rate over 50 GiB mints a
+// 2.9-hour deadline, and the clone this has to cover is O(concurrent I/O) rather
+// than O(size) — buildio.go's cloneGate comment makes that argument from
+// measurement, and hostCommandPolicy's own STOP_STAGE_S_PER_GIB derivation
+// records an extent-count model of the same cost being proposed and FALSIFIED
+// by its own data. So this is a budget keyed to the one per-row quantity that
+// bounds how much data a spawn can be asked to move, not a prediction of the
+// clone. At 20 GiB it returns 4156 s, ~8x the worst clone yet observed.
+//
+// The direction of the remaining error is chosen: sandbox.create and
+// sandbox.restore_clone are both absent from reconcilableOps (host-agent
+// command_recover.go), so an agent that genuinely dies mid-spawn strands the row
+// in 'provisioning' until this deadline. That is the price already paid by the
+// cold arm at this same number for this same template. Being late to call a dead
+// agent dead costs minutes in 'provisioning'; being early costs a healthy,
+// running VM that the CP deletes out from under the customer.
+export const SPAWN_MATERIALIZE_BYTES_PER_S = 5 * 1024 * 1024;
+export const SPAWN_STARTUP_HEADROOM_S = 60;
+
+/** Visibility timeout for a spawn command whose template carries CAS metadata.
+ *  `undefined` when the template has none — the caller then leaves the op
+ *  table's flat value in place, which is what legacy host-pinned templates
+ *  (no manifest, no size) have always had. */
+export function spawnVisibilityTimeoutS(
+  totalSizeBytes: number | null | undefined,
+): number | undefined {
+  const sizeBytes = Number(totalSizeBytes);
+  if (!Number.isFinite(sizeBytes) || sizeBytes <= 0) return undefined;
+  const estS = SPAWN_STARTUP_HEADROOM_S + Math.ceil(sizeBytes / SPAWN_MATERIALIZE_BYTES_PER_S);
+  return Math.max(POLICIES['sandbox.create'].visibilityTimeoutS, estS);
+}
+
 /** Ops whose host-side handler can block on the UFFD prefault gate, and which
  *  therefore get the RAM-derived deadline instead of the flat table value.
  *

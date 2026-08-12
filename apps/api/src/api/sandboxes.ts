@@ -45,7 +45,7 @@ import { sweepFailedSandboxes } from '../sweepFailed';
 // part — an OOM cascade is a worse availability outcome than a predictable 503.
 import { BUILDER_ORG_ID } from '../seedBaker';
 import { withRetry } from '../db/retry';
-import { enqueueHostCommand } from '../hostCommandPolicy';
+import { enqueueHostCommand, spawnVisibilityTimeoutS } from '../hostCommandPolicy';
 import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
 import { wakeHost } from '../commandWake';
 import { creditGateBlockReason } from '../billingGate';
@@ -2121,24 +2121,33 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // l. ~666 is a separate belt-and-braces for templates still on the
       // legacy pt-init that's about to be retired.
       //
-      // Visibility timeout: chunked templates whose rootfs has to be
-      // materialized from S3 on a cold host can take minutes for the big
-      // ones — kortix-computer 8 GiB ≈ 3 min at the default 16-way
-      // parallel S3 fetch. The op's default 180 s visibility timeout
-      // (hostCommandPolicy.ts) then reaps the in-flight command as if
-      // the host-agent had crashed, and we enqueue sandbox.delete on a
-      // VM that's about to come up. Override the timeout when we KNOW
-      // the request might take that long: scale linearly with size at
-      // a conservative 5 MiB/s effective rate, with a 60 s startup
-      // headroom + 180 s floor. For a 16 GiB template that lands at
-      // ~3380 s ≈ 56 min, which is the right order of magnitude for
-      // worst-case cross-region or very-slow-link scenarios.
-      let createVisTimeoutS: number | undefined;
-      if (!useRestore && tpl.manifestS3Key && (tpl.totalSizeBytes ?? 0) > 0) {
-        const sizeBytes = Number(tpl.totalSizeBytes);
-        const estS = 60 + Math.ceil(sizeBytes / (5 * 1024 * 1024));
-        createVisTimeoutS = Math.max(180, estS);
-      }
+      // Visibility timeout: a chunked template has to be pulled through the CAS
+      // pipeline and then reflink-cloned, which for the big ones takes minutes.
+      // The op table's flat 180 s (hostCommandPolicy.ts) then reaps the in-flight
+      // command as if the host-agent had crashed, and we enqueue sandbox.delete
+      // on a VM that is about to come up. The size-derived budget that replaces
+      // it, and the measurements behind its rate, live with the other per-row
+      // deadlines in spawnVisibilityTimeoutS — ONE definition, because the four
+      // days below are what a second copy of it costs.
+      //
+      // IT COVERS BOTH ARMS OF THIS ENQUEUE. A `!useRestore` in this condition
+      // gave restore_clone a 100% failure rate from 2026-08-09 to 2026-08-12 —
+      // 35 consecutive commands, ZERO successes — while sandbox.create for the
+      // SAME template ran 249/254 on the size-derived 4156 s. Same call site,
+      // same customer spawn, same pipeline; only the cold arm was budgeted.
+      //
+      // The warm arm is not the cheap one: it reflinks the SNAPSHOT's 50 GiB
+      // rootfs, larger than the 20 GiB CAS template the cold arm materializes.
+      // node-1 logged restoreClone TOTAL of 352-512 s for clones that then
+      // SUCCEEDED and reported `running` — by which point the reconciler had
+      // stamped deleted_at, enqueued sandbox.delete, and the host's real
+      // completion was dropped by the origCmd.finishedAt duplicate guard
+      // (hosts.ts). A healthy VM, built and then destroyed. Not a slow-host bug
+      // to fix on the host: the same clone cost shows up on the create path,
+      // which survives it purely because it was budgeted for it.
+      const createVisTimeoutS = tpl.manifestS3Key
+        ? spawnVisibilityTimeoutS(tpl.totalSizeBytes)
+        : undefined;
       // The `egress` bytes the host applies to the TAP before the VM starts.
       //
       // The EFFECTIVE policy, not the tenant's: the transform rules and domains
