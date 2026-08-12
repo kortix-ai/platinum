@@ -68,7 +68,7 @@ export const FLOWS: Flow[] = [
   { area: "isolation", flow: "L2 anti-spoof enforce", status: "verify", probe: "infra/verify-l2-isolation.sh" },
   { area: "isolation", flow: "egress policy + org-secret injection (guest never holds secret)", status: "verify", probe: "verify/secrets-live-e2e.sh" },
   { area: "isolation", flow: "preview URL HMAC tokens", status: "verify", probe: "edge previewToken tests, stress-and-isolation.sh", notes: "BENCH_VERSION 9 repeat-five held bad-token and post-unexpose rejection" },
-  { area: "isolation", flow: "rate limits (preauth/spawn/org-mut)", status: "partial", notes: "BENCH_VERSION 29 live sweep; remains partial until the deployed pre-auth tier actively refuses rather than only counting would-block traffic" },
+  { area: "isolation", flow: "rate limits (preauth/spawn/org-mut)", status: "verify", probe: "verify/rate-limit-e2e.sh", notes: "BENCH_VERSION 30 locks active pre-auth refusal plus spawn/org-mut isolation, concurrent health, and cleanup repeat-five on the deployed agent1 lane" },
   // ── compat (the competitor bar) ──
   { area: "compat", flow: "e2b SDK real-client suite", status: "verify", probe: "verify/compat/run.sh" },
   { area: "compat", flow: "Daytona SDK real-client suite", status: "verify", probe: "verify/compat/run.sh" },

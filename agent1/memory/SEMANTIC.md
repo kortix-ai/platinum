@@ -465,3 +465,14 @@ though its would-block counter rose 91/109/93; the downstream auth semaphore she
 gracefully and keeps liveness, but H6/D8 remains partial: ingress pre-auth is log-only,
 so expensive auth work is reached before overload refusal. Active enforcement needs a
 separate champion/challenger cycle and repeat-five no-regression proof.
+**Active rate-limit lock (BENCH_VERSION 30, 2026-08-12):** agent1 now explicitly
+sets `PT_PREAUTH_MODE=enforce`. Exact-SHA workflow `31637619757` deployed
+`git:a51b11da0454` through every code, blue-green, version, public, auth, and smoke
+gate. Five unchanged rate-limit sweeps passed 45/45 assertions: their 500-request
+pre-auth storms produced 101/94/117/108/87 structured 429s with exact counter
+agreement, while spawn/org mutation remained bounded, quiet-org isolation held,
+all 600 concurrent health probes returned 200, and cleanup was exact. The broader
+smoke corpus passed 110/110 supported flows across five runs, independent public
+create→exec→delete passed, and both hosts ended ready/proxy-reachable at zero
+allocation. H6/D8 is locked on the current public lane; new ingress tiers or rate
+defaults must rerun both guards.

@@ -1,5 +1,12 @@
 # PlatinumBench — capacity, resilience & competitive proof
 
+**BENCH_VERSION: 30** — locks the H6/D8 rate-limit sweep against an actively
+enforcing public lane. Five unchanged runs must retain structured pre-auth,
+spawn, and org-mutation 429s with `Retry-After`, quiet-org independence, 40/40
+health probes during every storm, exact counter agreement, and complete fixture
+cleanup. A separate smoke repeat-five and create→exec→delete liveness gate must
+remain green before the configuration challenger is kept.
+
 **BENCH_VERSION: 29** — adds a bounded live H6/D8 rate-limit sweep. Two
 disposable non-admin org buckets independently hammer sandbox spawn and a
 generic mutation route; the guard requires structured HTTP 429 with

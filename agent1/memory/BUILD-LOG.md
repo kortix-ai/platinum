@@ -1326,3 +1326,31 @@ The product-bearing commit remains the independently deployed and exact-SHA-prov
 The local pre-commit hook reported that `gitleaks` is not installed, so secret scanning
 depends on the still-running CI gate. No main/staging/prod branch, host, API, environment,
 secret, or deployment was touched.
+
+### 2026-08-12 22:40 · Locked H6/D8 active pre-auth refusal on agent1
+what: challenged the deployed log-only champion by adding encrypted
+`PT_PREAUTH_MODE=enforce` only to `.env.agent1` and pushing agent1 commit `a51b11da`.
+The fixed BENCH_VERSION 29 before report stayed the measure; after the exact deployment,
+the unchanged guard ran five times. BENCH_VERSION 30 records the held configuration and
+promotes the coverage row from partial to verified. No rate threshold, workload, or
+pass condition changed during the experiment.
+why: the prior three-run live baseline proved spawn/org-mutation containment and health,
+but all 1,500 login-tier requests passed the earliest ingress gate despite 293 would-block
+events. Downstream 503 shedding protected liveness but still admitted expensive auth work.
+outcome: kept. Agent-1 workflow `31637619757` passed all blocking tests, blue-green
+deployment, private exact-version proof, public TLS/health/manifest/auth gate, and
+authenticated smoke for `git:a51b11da0454`. The unchanged rate-limit repeat-five passed
+45/45 assertions: per-run pre-auth 429s were 101/94/117/108/87 out of 500 and matched
+their counters exactly; spawn and org-mutation 429s, quiet-org isolation, all 600
+concurrent health probes, and `0|0|0` teardown held. The separate smoke repeat-five
+passed 110/110 supported flows in 60–84s. Independent create→exec→delete passed; both
+hosts were ready/proxy-reachable with 2s-old heartbeats, zero sandboxes and zero CPU/RAM/
+disk allocation; the active CP had zero restarts and reported the exact deployed SHA.
+Coverage moved 41/54 (76%) to 42/54 (78%), with 12 partial and zero missing flows.
+evidence: before `reports/agent1/verify/2026-08-12T20-17-37-009Z-rateLimits.json`;
+after `reports/agent1/verify/2026-08-12T20-32-37-349Z-rateLimits.json`; regression
+`reports/agent1/verify/2026-08-12T20-39-08-992Z-smoke.json`; exact commands
+`PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun agent1/run-verify.ts --lane
+agent1 --suite rateLimits --repeat 5`, the same with `--suite smoke --repeat 5`, and
+`bun agent1/bench/run.ts --lane agent1 --layer liveness`. No dev/staging/prod branch,
+host, API, environment, secret, or deployment was touched.

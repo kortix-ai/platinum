@@ -131,17 +131,13 @@ for `main`:
    1.512–1.560s, placement-agent RTO 19.856–21.091s across both hosts, and CH-death
    convergence 4.439–8.109s, with no leak. Report:
    `reports/agent1/verify/2026-08-12T12-33-57-273Z-stability.json`.
-   Rate-limit sweep 🔨: BENCH_VERSION 29 is reproducibly red 3/3 on one exact
-   invariant, not flaky. Spawn and org-mutation buckets emitted structured 429s,
-   isolated the quiet org, created zero sandboxes, preserved 120/120 health
-   probes, and removed every fixture. Pre-auth remained `log`: across 1,500
-   concurrent login-tier requests it emitted zero 429s despite 293 would-block
-   counter increments; 257 reached the downstream auth semaphore and were
-   gracefully shed as 503. Report:
-   `reports/agent1/verify/2026-08-12T20-17-37-009Z-rateLimits.json`.
-   Highest-priority fix candidate: champion/challenger `PT_PREAUTH_MODE=enforce`
-   on agent1, then require repeat-five with no health, host, or supported-flow
-   regression before keeping it.
+   Rate-limit sweep ✅: the BENCH_VERSION 29 log-only baseline was reproducibly
+   red 3/3 only on active pre-auth refusal. Agent1 commit `a51b11da` enabled
+   enforcement; exact-SHA workflow `31637619757` deployed green. BENCH_VERSION
+   30 passed 5/5 with 45/45 assertions, 87–117 structured pre-auth 429s per
+   500-request storm, exact counter agreement, all concurrent health probes,
+   quiet-org isolation, and clean teardown. The broader smoke corpus then passed
+   5/5 with 110/110 supported flows and independent liveness/fleet audit held.
 2. **Port hardcoded scripts to lane parameters.** `infra/fault-inject.sh`,
    `infra/evidence.sh` and others pin prod host ids/aliases (`pt-h1`,
    `host_01KRH0M…`); the runner skips them as `needs-lane-param`. Ported =
@@ -168,15 +164,15 @@ for `main`:
 8. **Alert independence.** alert-cron runs on the box it monitors (shared
    fate — proven blind in the 2026-08-08 incident). Move lane alerting off-box.
 9. **Coverage to 100%.** `bun agent1/bench/coverage.ts` is the matrix —
-    76% probed (15 bench + 26 verify of 54 flows), 0 missing,
-    13 partial. H3 is now explicit partial coverage rather than hidden inside H4:
+    78% probed (15 bench + 27 verify of 54 flows), 0 missing,
+    12 partial. H3 is now explicit partial coverage rather than hidden inside H4:
     BENCH_VERSION 20 deterministically exposes the current atomicity/convergence gap.
     Every cycle that adds a probe moves a flow up; every limits
     run that finds a new failure mode adds a flow. Method: `agent1/METHOD.md`
     (autoresearch loop — one change, fixed measure, keep or revert).
-   H6/D8 rate limits now have a live BENCH_VERSION 29 sweep, but remain partial
-   because pre-auth is observability-only on the deployed lane. Spawn/org-mut
-   containment holds; active ingress refusal is the exact open invariant.
+   H6/D8 rate limits are locked by BENCH_VERSION 30: deployed active pre-auth,
+   spawn/org-mut containment, quiet-org isolation, concurrent health, and cleanup
+   all held repeat-five.
 10. **Codify Caddy/DNS.** Prod Caddyfile is hand-maintained and drifts; the
     lane's Caddyfile + DNS records live in-repo from day one — make that the
     template for every lane.
@@ -206,6 +202,23 @@ for `main`:
     repeat-five on both hosts, with zero neighbour loss. Do not retry another variant;
     return only with a genuinely new trigger architecture.
 ## Done
+
+- **2026-08-12 — H6/D8 active ingress rate limits benchmark-locked.** The fixed
+  BENCH_VERSION 29 before report was red 3/3: 1,500 concurrent login-tier
+  requests produced zero pre-auth 429s despite 293 would-block counter increments,
+  so expensive auth work reached the downstream semaphore. Agent1 commit
+  `a51b11da` set only the encrypted agent1 profile to `PT_PREAUTH_MODE=enforce`;
+  exact-SHA workflow `31637619757` passed all tests, blue-green deployment,
+  private/public version proof, TLS/manifest/auth gates, and authenticated smoke.
+  The unchanged live sweep then passed five runs and 45/45 assertions: each
+  500-request pre-auth storm emitted 87–117 structured 429s with matching counters,
+  spawn and org mutation remained independently bounded, quiet-org traffic reached
+  the route layer, all 600 concurrent health probes were HTTP 200, and every fixture
+  was removed. Smoke passed another 110/110 supported assertions across five runs;
+  create→exec→delete and a zero-allocation two-host audit held. Before:
+  `reports/agent1/verify/2026-08-12T20-17-37-009Z-rateLimits.json`; after:
+  `reports/agent1/verify/2026-08-12T20-32-37-349Z-rateLimits.json`; regression:
+  `reports/agent1/verify/2026-08-12T20-39-08-992Z-smoke.json`.
 
 - **2026-08-12 — Webhook delivery/retry benchmark-locked after HTTPS repair.**
   The first live public-HTTPS probes consistently timed out before reaching valid

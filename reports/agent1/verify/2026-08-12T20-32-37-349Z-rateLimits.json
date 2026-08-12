@@ -1,0 +1,158 @@
+{
+  "lane": "agent1",
+  "suite": "rateLimits",
+  "repeat": 5,
+  "startedAt": "2026-08-12T20:29:32.349Z",
+  "finishedAt": "2026-08-12T20:32:37.349Z",
+  "pass": 5,
+  "fail": 0,
+  "skipped": 0,
+  "flakes": {},
+  "results": [
+    {
+      "script": "verify/rate-limit-e2e.sh",
+      "run": 1,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 38,
+      "tally": {
+        "pass": 9,
+        "fail": 0
+      },
+      "logTail": [
+        "  ✓ disposable non-admin limiter fixtures created                two isolated org buckets",
+        "═══ spawn admission storm ═══",
+        "  ✓ spawn storm preserves public health                          40/40 HTTP 200",
+        "  ✓ spawn flood refuses gracefully before body parsing           429=27 statuses=404=23 429=27 ",
+        "",
+        "═══ per-org mutation storm ═══",
+        "  ✓ orgmut storm preserves public health                         40/40 HTTP 200",
+        "  ✓ authenticated mutation flood is org-throttled                429=30 statuses=404=70 429=30 ",
+        "  ✓ quiet org remains independent after noisy-org storm          HTTP 404 reached route layer",
+        "",
+        "═══ pre-auth admission storm ═══",
+        "  ✓ preauth storm preserves public health                        40/40 HTTP 200",
+        "  ✓ pre-auth flood is actively refused                           429=101 downstream_503=71 admitted=399 counter_delta=101",
+        "  ✓ rate-limit fixtures removed                                  0|0|0",
+        "",
+        "PASS: 9  FAIL: 0"
+      ]
+    },
+    {
+      "script": "verify/rate-limit-e2e.sh",
+      "run": 2,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 35,
+      "tally": {
+        "pass": 9,
+        "fail": 0
+      },
+      "logTail": [
+        "  ✓ disposable non-admin limiter fixtures created                two isolated org buckets",
+        "═══ spawn admission storm ═══",
+        "  ✓ spawn storm preserves public health                          40/40 HTTP 200",
+        "  ✓ spawn flood refuses gracefully before body parsing           429=29 statuses=404=21 429=29 ",
+        "",
+        "═══ per-org mutation storm ═══",
+        "  ✓ orgmut storm preserves public health                         40/40 HTTP 200",
+        "  ✓ authenticated mutation flood is org-throttled                429=31 statuses=404=69 429=31 ",
+        "  ✓ quiet org remains independent after noisy-org storm          HTTP 404 reached route layer",
+        "",
+        "═══ pre-auth admission storm ═══",
+        "  ✓ preauth storm preserves public health                        40/40 HTTP 200",
+        "  ✓ pre-auth flood is actively refused                           429=94 downstream_503=29 admitted=406 counter_delta=94",
+        "  ✓ rate-limit fixtures removed                                  0|0|0",
+        "",
+        "PASS: 9  FAIL: 0"
+      ]
+    },
+    {
+      "script": "verify/rate-limit-e2e.sh",
+      "run": 3,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 36,
+      "tally": {
+        "pass": 9,
+        "fail": 0
+      },
+      "logTail": [
+        "  ✓ disposable non-admin limiter fixtures created                two isolated org buckets",
+        "═══ spawn admission storm ═══",
+        "  ✓ spawn storm preserves public health                          40/40 HTTP 200",
+        "  ✓ spawn flood refuses gracefully before body parsing           429=29 statuses=404=21 429=29 ",
+        "",
+        "═══ per-org mutation storm ═══",
+        "  ✓ orgmut storm preserves public health                         40/40 HTTP 200",
+        "  ✓ authenticated mutation flood is org-throttled                429=31 statuses=404=69 429=31 ",
+        "  ✓ quiet org remains independent after noisy-org storm          HTTP 404 reached route layer",
+        "",
+        "═══ pre-auth admission storm ═══",
+        "  ✓ preauth storm preserves public health                        40/40 HTTP 200",
+        "  ✓ pre-auth flood is actively refused                           429=117 downstream_503=10 admitted=383 counter_delta=117",
+        "  ✓ rate-limit fixtures removed                                  0|0|0",
+        "",
+        "PASS: 9  FAIL: 0"
+      ]
+    },
+    {
+      "script": "verify/rate-limit-e2e.sh",
+      "run": 4,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 38,
+      "tally": {
+        "pass": 9,
+        "fail": 0
+      },
+      "logTail": [
+        "  ✓ disposable non-admin limiter fixtures created                two isolated org buckets",
+        "═══ spawn admission storm ═══",
+        "  ✓ spawn storm preserves public health                          40/40 HTTP 200",
+        "  ✓ spawn flood refuses gracefully before body parsing           429=28 statuses=404=22 429=28 ",
+        "",
+        "═══ per-org mutation storm ═══",
+        "  ✓ orgmut storm preserves public health                         40/40 HTTP 200",
+        "  ✓ authenticated mutation flood is org-throttled                429=31 statuses=404=69 429=31 ",
+        "  ✓ quiet org remains independent after noisy-org storm          HTTP 404 reached route layer",
+        "",
+        "═══ pre-auth admission storm ═══",
+        "  ✓ preauth storm preserves public health                        40/40 HTTP 200",
+        "  ✓ pre-auth flood is actively refused                           429=108 downstream_503=26 admitted=392 counter_delta=108",
+        "  ✓ rate-limit fixtures removed                                  0|0|0",
+        "",
+        "PASS: 9  FAIL: 0"
+      ]
+    },
+    {
+      "script": "verify/rate-limit-e2e.sh",
+      "run": 5,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 38,
+      "tally": {
+        "pass": 9,
+        "fail": 0
+      },
+      "logTail": [
+        "  ✓ disposable non-admin limiter fixtures created                two isolated org buckets",
+        "═══ spawn admission storm ═══",
+        "  ✓ spawn storm preserves public health                          40/40 HTTP 200",
+        "  ✓ spawn flood refuses gracefully before body parsing           429=30 statuses=404=20 429=30 ",
+        "",
+        "═══ per-org mutation storm ═══",
+        "  ✓ orgmut storm preserves public health                         40/40 HTTP 200",
+        "  ✓ authenticated mutation flood is org-throttled                429=27 statuses=404=73 429=27 ",
+        "  ✓ quiet org remains independent after noisy-org storm          HTTP 404 reached route layer",
+        "",
+        "═══ pre-auth admission storm ═══",
+        "  ✓ preauth storm preserves public health                        40/40 HTTP 200",
+        "  ✓ pre-auth flood is actively refused                           429=87 downstream_503=8 admitted=413 counter_delta=87",
+        "  ✓ rate-limit fixtures removed                                  0|0|0",
+        "",
+        "PASS: 9  FAIL: 0"
+      ]
+    }
+  ]
+}

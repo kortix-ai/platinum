@@ -242,3 +242,8 @@ it. Amend status in place when a decision changes; keep the trail.
   the pre-auth would-block counter rises without a 429. The current `log` champion is
   documented; an `enforce` configuration is a future measured challenger, not an
   unverified cycle-end flip. 🔨
+- **2026-08-12 · Keep active pre-auth enforcement on agent1 after fixed-guard proof** —
+  encrypted `PT_PREAUTH_MODE=enforce` is now the agent1 champion. Exact-SHA workflow
+  `31637619757`, unchanged rate-limit repeat-five (45/45), smoke repeat-five
+  (110/110), independent liveness, and a fresh two-host zero-allocation audit all held.
+  The log-only baseline stays retained as the before evidence. ✅

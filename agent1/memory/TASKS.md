@@ -38,12 +38,11 @@ Source of truth for everything Marko asked + build status. Update continuously.
   deliberate 503 persistence, bounded automatic retry, stable row, 2/2 HMAC and
   payload fidelity, and self-asserted cleanup passed repeat-five; HTTPS hostname
   delivery repaired and exact-SHA deployed on agent1
-- 🔨 H6/D8 live rate-limit guard: BENCH_VERSION 29 repeat-three proved spawn and
-  org-mutation 429 correctness, quiet-org isolation, zero sandbox creation,
-  120/120 health, and clean teardown. Pre-auth is reproducibly log-only: 0/1500
-  429s despite 293 would-blocks, with 257 downstream graceful 503s. Next cycle
-  should challenge `PT_PREAUTH_MODE=enforce` and keep it only after repeat-five
-  plus no-regression liveness/host proof.
+- ✅ H6/D8 live rate-limit guard: the BENCH_VERSION 29 log-only baseline emitted
+  0/1500 pre-auth 429s despite 293 would-blocks. Agent1 now sets
+  `PT_PREAUTH_MODE=enforce`; exact-SHA workflow `31637619757` deployed
+  `a51b11da0454`, BENCH_VERSION 30 passed 5/5 (45/45 assertions), smoke passed
+  5/5 (110/110 supported flows), and independent liveness/fleet cleanup held.
 
 ## Memory / documentation
 - ✅ agent1/memory: MEMORY (hub) · SEMANTIC · BUILD-LOG · PROCEDURAL
@@ -54,12 +53,12 @@ Source of truth for everything Marko asked + build status. Update continuously.
   then use an audited history/baseline remedy without weakening current-diff scanning.
 
 ## Open findings (from the loop, ranked) — mirror of .kortix/memory/agent1/objectives.md
-- 🔨 Pre-auth rate limiting is observability-only on agent1. BENCH_VERSION 29
-  passed every spawn/org-mut/isolation/health/cleanup assertion in three
-  identical runs but failed active pre-auth refusal each time: 0 HTTP 429,
-  would-block counter deltas 91/109/93, and downstream auth-semaphore 503s
-  100/84/73. Evidence:
-  `reports/agent1/verify/2026-08-12T20-17-37-009Z-rateLimits.json`.
+- ✅ Pre-auth rate limiting actively enforces on agent1. Before:
+  `reports/agent1/verify/2026-08-12T20-17-37-009Z-rateLimits.json` was red 3/3
+  with zero pre-auth 429s. After:
+  `reports/agent1/verify/2026-08-12T20-32-37-349Z-rateLimits.json` passed 5/5;
+  each 500-request storm produced 87–117 structured pre-auth 429s with exact
+  counter agreement while every concurrent health probe and cleanup invariant held.
 - ✅ First verification-corpus target hardened: lane-aware smoke now passes 5/5
   identical agent1 runs (22 supported flows/run, 0 failures, no flakes); deterministic
   fixture drift, duplicate mutations, unbounded cleanup, and the 30s S3-stop timing

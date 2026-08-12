@@ -369,3 +369,8 @@ bun agent1/run-verify.ts --lane agent1 --suite cloneSnapshot --repeat 5     # A5
   Downstream auth-semaphore 503 with integer `Retry-After` is graceful shedding but does
   not satisfy active pre-auth refusal. Delete verifier audit rows before deleting their
   orgs or the audit foreign key makes cleanup fail.
+- `PT_PREAUTH_MODE` is intentionally default-log when absent; `env.sh get` reports a
+  missing key rather than the runtime default. An enforcement experiment therefore adds
+  encrypted `PT_PREAUTH_MODE=enforce` only to `.env.agent1`, deploys that exact commit,
+  and keeps it only after unchanged `rateLimits --repeat 5`, `smoke --repeat 5`, public
+  liveness, exact-version, and fresh zero-allocation host-inventory proof all pass.
