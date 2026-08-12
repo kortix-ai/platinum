@@ -125,12 +125,12 @@ for `main`:
    (5/5, 191 supported assertions, every 20-create wave 20/20, p95 20s). Perf ✅ (5/5,
    50/50 create-to-exec checks and 100/100 exact execs, no flake/leak). Compat ✅
    (5/5, real Daytona 36/36 plus e2b 9/9 per run, terminal archive convergence,
-   no failure/flake/leak). Stability is now the top open slice: BENCH_VERSION 13 fixed
-   the host-routing erasure but the definitive report was 1/5. Run 3 reproduced a roughly
-   10-minute two-host restart/automatic-backup collision, three immediate post-CP exec
-   misses, and failed fault injection; runs 4-5 retained workstation DNS failures. Report:
-   `reports/agent1/verify/2026-08-12T11-52-07-902Z-stability.json`.
-   Root-cause and fix the restart/backup interaction before expanding to scale/adversarial.
+   no failure/flake/leak). Stability ✅: BENCH_VERSION 14 refuted the suspected backup
+   collision with retained journals, corrected the serial/multiplicative RTO oracle, and
+   passed five identical five-guest runs (50/50 assertions). CP restart RTO was
+   1.512–1.560s, placement-agent RTO 19.856–21.091s across both hosts, and CH-death
+   convergence 4.439–8.109s, with no leak. Report:
+   `reports/agent1/verify/2026-08-12T12-33-57-273Z-stability.json`.
 2. **Port hardcoded scripts to lane parameters.** `infra/fault-inject.sh`,
    `infra/evidence.sh` and others pin prod host ids/aliases (`pt-h1`,
    `host_01KRH0M…`); the runner skips them as `needs-lane-param`. Ported =

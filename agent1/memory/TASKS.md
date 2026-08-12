@@ -71,12 +71,13 @@ Source of truth for everything Marko asked + build status. Update continuously.
 - ✅ Host routing identity survives transient discovery failure: an authenticated empty
   re-registration no longer erases the last non-empty `public_ip`; both agent1 hosts stayed
   ready/proxy-reachable with correct IPs through repeated restarts at `git:d1f3c489e151`.
-- 🔨 P0 stability: make host-agent restart bounded while automatic backup children are
-  active, then prove all guests remain exec-reachable. BENCH_VERSION 13 repeat 3 blocked for
-  about 10 minutes across two hosts and could not complete recovery/fault injection.
-- ⏳ Tighten the stability verifier's post-CP oracle to measure bounded exec RTO rather than
-  fail a single immediate probe, and distinguish public DNS transport failure from a lane
-  failure without retrying away either class.
+- ✅ D3/B4 stability corpus locked: host journals refuted the suspected backup collision
+  (actual restarts were 17–18s); BENCH_VERSION 14 replaced serial/multiplicative waits with
+  concurrent wall-clock-bounded probes measured from fault initiation. Five identical
+  five-guest runs passed 50/50 assertions with CP RTO 1.512–1.560s, two-host agent RTO
+  19.856–21.091s, CH-death convergence 4.439–8.109s, and no leak.
+- ⏳ Add first-class request failure classification to stability reports so workstation DNS
+  transport failures remain distinct from lane HTTP/vsock failures without retries.
 - ⏳ Repair the host-roll long-op detector: its `pgrep -f` matches the remote rollout shell's
   embedded pattern and forces the full 300-second drain even when no archive/build is active.
 - ✅ Repair the watchdog's current Bun FFI type contract (`Library`, not removed

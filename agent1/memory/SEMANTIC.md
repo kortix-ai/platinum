@@ -254,6 +254,19 @@ also produced three transient exec misses, while two later runs retained a works
 DNS failure. The lane recovered, all verifier-owned guests were deleted, and independent
 public create-to-exec liveness passed.
 
+**Stability corpus lock (BENCH_VERSION 14, 2026-08-12):** retained host journals
+refuted the earlier backup-collision attribution: the implicated agent restarts actually
+completed in 17–18s, while the automatic backups began several minutes later. The
+verifier's serial five-by-10s exec loop made a nominal 30s window exceed its own bound,
+and its per-guest 90s startup loop could expand to 450s. BENCH_VERSION 14 probes the
+fleet concurrently, caps each request by the remaining wall-clock deadline, and measures
+CP/host recovery from fault initiation. Five identical five-guest live runs passed 50/50
+assertions without flake: initial readiness 1.473–2.211s, CP restart RTO 1.512–1.560s,
+two placement-host restart RTO 19.856–21.091s, and CH-death convergence 4.439–8.109s.
+Zero verifier guests leaked, both hosts ended ready/proxy-reachable at zero allocation,
+and independent public create→exec→delete passed. D3/B4 stability is locked at this load;
+the separate workstation DNS failures remain transport evidence, not silently retried.
+
 ## 7. Credibility — the proof (or it's benchmarketing)
 
 Open, one-command, multi-provider harness (competitors PR their own driver) · head-to-head

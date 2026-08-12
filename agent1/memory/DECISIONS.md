@@ -116,6 +116,9 @@ it. Amend status in place when a decision changes; keep the trail.
   an explicit new non-empty address remains authoritative. Live on agent1 at
   `git:d1f3c489e151`; the routing invariant held across repeated restarts. ✅
 - **2026-08-12 · Do not certify BENCH_VERSION 13 stability from routing recovery alone** —
-  the final repeat-five opened an independent host-agent restart/automatic-backup failure
+  the final repeat-five opened a suspected host-agent restart/automatic-backup failure
   and a post-CP recovery-oracle race. Keep the causal routing repair, rank the new failures
-  P0, and require a clean unchanged repeat-five before calling the stability slice locked. 🔨
+  P0, and require a clean unchanged repeat-five before calling the stability slice locked.
+  **AMENDED:** host journals refuted the backup attribution; BENCH_VERSION 14 corrected the
+  serial/deadline oracle and a clean five-guest repeat-five locked D3/B4 at CP RTO
+  1.512–1.560s and host-agent RTO 19.856–21.091s. ✅

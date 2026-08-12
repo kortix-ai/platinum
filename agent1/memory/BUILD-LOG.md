@@ -628,3 +628,31 @@ watchdog compile-contract error: current `bun:ffi` exports `Library`, not
 watchdog unit suite (4/4); it does not change runtime behavior or the live benchmark
 result. The Secret Scan remains red only on the already-ranked historical
 `aaf8c3a5`/`PROMPTS.md` findings.
+
+### 2026-08-12 14:36 · Made stability RTO wall-clock honest and locked D3/B4
+what: investigated the BENCH_VERSION 13 1/5 report against retained host journals, then
+changed only the stability verifier: all guest exec probes now run concurrently, each
+request is capped by the remaining deadline, initial readiness is one fleet-wide 90s
+bound, and CP/host recovery is timed from fault initiation rather than after the blocking
+restart command returns. Bumped the verification contract to BENCH_VERSION 14.
+why: the prior five-by-10s serial loop coordinated omission and could turn a stated 30s
+RTO window into more than 50s per attempt; its per-guest startup loop could take 450s.
+The retained journals also refuted the suspected backup collision: both implicated agent
+restarts completed in 17–18s and automatic backups began minutes later.
+outcome: kept. A short three-guest challenger passed at CP RTO 1.596s and host-agent RTO
+20.841s. The final unchanged five-guest repeat-five passed 50/50 assertions with no flake:
+initial readiness 1.473–2.211s, CP RTO 1.512–1.560s, both placement-host restart RTO
+19.856–21.091s, and CH-death convergence 4.439–8.109s. Every death released exact CPU and
+all neighbours survived. Cleanup left zero verifier guests; both hosts ended ready,
+proxy-reachable, and zero-allocated; public health and independent create→exec→delete
+passed. D3/B4 is locked at this load. Workstation DNS failures remain an explicitly ranked
+transport-classification gap, not retried evidence.
+evidence: before `reports/agent1/verify/2026-08-12T11-52-07-902Z-stability.json` (1/5,
+serial false bounds); causal host journals for 11:40 UTC (17–18s restarts; backups from
+11:44 UTC); short challenger `reports/agent1/verify/2026-08-12T12-21-28-903Z-stability.json`;
+final command `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun
+agent1/run-verify.ts --lane agent1 --suite stability --repeat 5`, report
+`reports/agent1/verify/2026-08-12T12-33-57-273Z-stability.json`; `bash -n`,
+`git diff --check`, zero-leak/host inventory/public health audits, and independent
+`bun agent1/bench/run.ts --lane agent1 --layer liveness` passed; implementation/evidence
+commit `4fb19b3c`.
