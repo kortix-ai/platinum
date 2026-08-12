@@ -14,6 +14,7 @@ bun agent1/bench/run.ts --lane agent1 --layer physical-host-loss        # C1 rea
 bun agent1/bench/run.ts --lane agent1 --layer watchdog                  # D2 SIGSTOP → CP self-replacement + liveness RTO
 bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rate 2 --duration 120
 bun agent1/run-verify.ts --lane agent1 --suite smoke --repeat 5             # requires PT_TOKEN
+bun agent1/run-verify.ts --lane agent1 --suite stressIsolation --repeat 5   # bounded H4/G8 + auth corpus
 ```
 - Output is a **capacity profile** (tails + knee + RTO), never a score → `reports/agent1/bench/*.json`.
 - L1 reports retain failures without retry at two levels: stage `errorKinds` (failed
@@ -170,6 +171,13 @@ bun agent1/run-verify.ts --lane agent1 --suite smoke --repeat 5             # re
   script's parallel create/stop/delete races at 8 GiB drove in-flight requests from 13
   to 51 while health stopped answering; the same assertions at the discovered template's
   1 vCPU/1 GiB/5 GiB default completed repeat-five in 56–66s and left health green.
+- `verify/stress-and-isolation.sh` must discover the lane template/default shape,
+  feature-gate disabled share/signup surfaces, use the REST waited-stop query contract,
+  and clean up unique non-empty sandbox ids concurrently with a 15s client deadline.
+  Its guest memory-pressure attempt is best-effort: if it cannot provoke an OOM, record
+  H3 as unproven; only neighbour survival is a held assertion. Use the dedicated
+  `stressIsolation` repeat-five suite when hardening this slice so the much larger CAS
+  stress script cannot blur its verdict.
 - Snapshot and one-shot fork are disk-only contracts. Guest `/tmp` is mounted as tmpfs,
   so it is an invalid byte-fidelity oracle: a cold restore/fork correctly starts with a
   fresh `/tmp`. Put persistence markers on `/root` (or another rootfs path), then assert

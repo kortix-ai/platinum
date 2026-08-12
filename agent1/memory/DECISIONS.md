@@ -86,3 +86,8 @@ it. Amend status in place when a decision changes; keep the trail.
   used a poisoned DNS label. Agent-1 now owns its verified target/host keys/deploy key/token,
   while `agent1-api.platinum.dev` is the sole CI smoke endpoint. Exact-SHA workflow
   `31570356505` proved the full release path without touching another lane. ✅
+- **2026-08-12 · Treat stress/isolation as a lane-discovered bounded correctness slice,
+  and do not award H3 when the injector cannot trigger OOM** — prod-only fixtures and
+  serial unbounded cleanup measure verifier drift and risk lane health, while a skipped
+  injector is not proof of memory isolation. Five identical supported-flow runs held;
+  H3 stays open for a deterministic cgroup-pressure guard. ✅

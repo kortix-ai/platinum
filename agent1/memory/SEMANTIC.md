@@ -198,6 +198,18 @@ retained causal probe. Exact-SHA workflow `31570356505` passed every code gate, 
 deployment, private exact-version proof, canonical public TLS/health/manifest/auth gate,
 and authenticated list smoke for `git:6c7fa56d8ce7`. Independent public
 create→exec→delete liveness also passed.
+**Stress/isolation corpus baseline (BENCH_VERSION 9, 2026-08-12):** the historical
+script failed immediately on agent1 because it required prod-only `pt-base`. It now
+discovers a ready lane template and legal resource floor, feature-gates disabled
+virtio-fs/signup surfaces, uses the waited stop query contract, and bounds parallel
+cleanup. Five back-to-back public-edge runs each passed all 17 supported assertions
+(85/85 total) with no verdict flake: CPU-victim inflation was 0.94–1.07x, post-burn
+recovery 0.93–1.02x, memory-neighbour survival 0.92–1.12x, and every 10-create burst
+was 10/10 in 186–214ms. Zero live sandboxes remained, both hosts stayed ready and
+proxy-reachable, public health passed, and independent create→exec→delete liveness held.
+This hardens H4/G8 plus unauthenticated rejection evidence; signup was disabled, so the
+cross-org/key-revocation assertions were explicit skips. The attempted guest-memory OOM did not fire
+and remains an explicit H3 coverage gap rather than a claimed pass.
 
 ## 7. Credibility — the proof (or it's benchmarketing)
 

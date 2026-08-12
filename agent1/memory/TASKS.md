@@ -43,6 +43,11 @@ Source of truth for everything Marko asked + build status. Update continuously.
 - ✅ Deep verification slice hardened and green: old fixture-drift baseline was 0/5;
   corrected state oracles and G2 routing/TLS now produce 5/5 runs with 43–44 supported
   passes, zero failures, no flakes or leaks. Remaining suites need repeat-five treatment.
+- ✅ Stress/isolation slice hardened and green: old prod-only `pt-base` fixture failed
+  immediately; lane discovery, legal sizing, feature-aware skips, waited stop, and bounded
+  cleanup produced 5/5 back-to-back runs (85/85 supported assertions, no flakes/leaks).
+  CPU noisy-neighbour inflation held at 0.94–1.07x and all bursts were 10/10; H3 OOM
+  injection remains unproven rather than silently counted green.
 - ✅ Snapshot/fork persistent state fidelity: the original `/tmp` oracle contradicted the
   documented disk-only contract because guest `/tmp` is tmpfs. With both assertions on
   `/root`, snapshot rollback and fork inheritance/isolation held 5/5 live runs (43/1 each;

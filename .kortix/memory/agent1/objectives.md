@@ -120,7 +120,8 @@ for `main`:
    `--repeat 5` on agent1; every script in the runner's flake table becomes a
    root-caused fix (race, ordering, timing assumption) — never a retry wrapper.
    Smoke ✅ (5/5, 22 supported flows/run, no flake). Deep ✅ (5/5, 43–44 supported
-   flows/run, no failure or flake). Continue with stress, perf,
+   flows/run, no failure or flake). Stress/isolation ✅ (5/5, 17 supported checks/run,
+   no failure/flake/leak; CPU-victim inflation 0.94–1.07x, bursts 10/10). Continue with CAS stress, perf,
    scale, compat, adversarial, stability, and parity.
 2. **Port hardcoded scripts to lane parameters.** `infra/fault-inject.sh`,
    `infra/evidence.sh` and others pin prod host ids/aliases (`pt-h1`,
@@ -153,6 +154,16 @@ for `main`:
     template for every lane.
 
 ## Done
+
+- **2026-08-12 — Stress/isolation verification slice benchmark-locked.** Before,
+  `stress-and-isolation.sh` failed immediately because agent1 does not carry prod's
+  historical `pt-base`. BENCH_VERSION 9 discovers the ready lane template/legal shape,
+  feature-gates disabled share/signup paths, uses the waited REST stop contract, and
+  bounds concurrent cleanup. Five back-to-back runs passed 85/85 supported assertions
+  with no flake or leak: CPU-victim inflation 0.94–1.07x, recovery 0.93–1.02x,
+  memory-neighbour survival 0.92–1.12x, and every 10-create burst 10/10 in 186–214ms.
+  Report: `reports/agent1/verify/2026-08-12T06-53-06-555Z-stressIsolation.json`.
+  H3 guest OOM remains unproven and explicitly open.
 
 - **2026-08-12 — Agent-1 exact-SHA CI deployment proof restored.** The Agent-1
   Environment now owns its verified CP target, pinned SSH keys, deploy identity, dotenvx

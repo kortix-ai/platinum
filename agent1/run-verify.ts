@@ -39,6 +39,7 @@ type Script = {
 const SUITES: Record<string, Script[]> = {
   smoke: [{ path: "verify/e2e-30.sh", timeoutMin: 15 }],
   deep: [{ path: "verify/e2e-deep.sh", timeoutMin: 45 }],
+  stressIsolation: [{ path: "verify/stress-and-isolation.sh", destructive: true, timeoutMin: 30 }],
   stress: [
     { path: "verify/stress-and-isolation.sh", destructive: true, timeoutMin: 60 },
     { path: "verify/cas-stress.sh", destructive: true, timeoutMin: 60 },

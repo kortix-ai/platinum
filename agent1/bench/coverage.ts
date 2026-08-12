@@ -49,7 +49,7 @@ export const FLOWS: Flow[] = [
   { area: "scale", flow: "burst spawn (10x concurrent)", status: "bench", probe: "bench:burst_success/burst_p95_ms" },
   { area: "scale", flow: "saturation to first refusal + graceful 503 + sustained recovery", status: "bench", probe: "bench:L1 scale ramp + recovery RTO", notes: "BENCH_VERSION 3; XFS champion recovered sustained 16/s in 15.2–15.4s across three runs" },
   { area: "scale", flow: "CPU overcommit ceiling + real-CPU failsafe", status: "verify", probe: "verify/perf-overcommit.sh" },
-  { area: "scale", flow: "noisy-neighbor fairness", status: "verify", probe: "verify/perf-fairness.sh, stress-and-isolation.sh" },
+  { area: "scale", flow: "noisy-neighbor fairness", status: "verify", probe: "verify/perf-fairness.sh, stress-and-isolation.sh", notes: "BENCH_VERSION 9 repeat-five held CPU-victim inflation 0.94–1.07x; deterministic guest OOM injection remains unproven" },
   { area: "scale", flow: "disk-fill during spawn (guardrail)", status: "missing", notes: "documented gap — no enforcement, no probe" },
   { area: "scale", flow: "scheduler region routing", status: "partial", probe: "regions tests", notes: "no live cross-region probe" },
   // ── reliability (make it fail) ──
@@ -65,7 +65,7 @@ export const FLOWS: Flow[] = [
   { area: "isolation", flow: "cross-org access denial", status: "verify", probe: "verify/e2e-deep.sh, qa-adversarial" },
   { area: "isolation", flow: "L2 anti-spoof enforce", status: "verify", probe: "infra/verify-l2-isolation.sh" },
   { area: "isolation", flow: "egress policy + org-secret injection (guest never holds secret)", status: "verify", probe: "verify/secrets-live-e2e.sh" },
-  { area: "isolation", flow: "preview URL HMAC tokens", status: "verify", probe: "edge previewToken tests" },
+  { area: "isolation", flow: "preview URL HMAC tokens", status: "verify", probe: "edge previewToken tests, stress-and-isolation.sh", notes: "BENCH_VERSION 9 repeat-five held bad-token and post-unexpose rejection" },
   { area: "isolation", flow: "rate limits (preauth/spawn/org-mut)", status: "partial", notes: "unit-tested; no live sweep" },
   // ── compat (the competitor bar) ──
   { area: "compat", flow: "e2b SDK real-client suite", status: "verify", probe: "verify/compat/run.sh" },

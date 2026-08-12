@@ -472,3 +472,29 @@ evidence: before workflow `31566760046` (empty `CP_HOSTS`, no deploy); causal pr
 `https://github.com/kortix-ai/platinum/actions/runs/31570356505`; command
 `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun agent1/bench/run.ts --lane
 agent1 --layer liveness` = PASS; implementation commit `6c7fa56d`.
+
+### 2026-08-12 08:55 · Hardened the stress/isolation corpus without hiding the H3 gap
+what: added a dedicated `stressIsolation` runner slice and made
+`verify/stress-and-isolation.sh` discover a ready lane template plus its legal shape,
+feature-gate disabled virtio-fs/signup surfaces, use the waited REST stop contract, and
+clean unique sandbox ids concurrently with bounded clients. Bumped the verification
+contract to BENCH_VERSION 9 and kept the best-effort memory OOM injection explicitly
+unproven when the guest workload did not trigger it.
+why: the highest-ranked open corpus slice failed immediately on prod-only `pt-base`, so
+it measured fixture drift rather than H4/G8 plus auth rejection. It also inherited serial unbounded
+cleanup that had already wedged the lane in older suites. Treating a non-triggered OOM
+as green would manufacture H3 evidence.
+outcome: kept. The before run failed 0/1 in 0s with `no id returned`. The first challenger
+passed 17/17, then five back-to-back fixed-workload runs passed 85/85 supported assertions
+with no flake or leak. CPU-victim inflation was 0.94–1.07x, post-burn recovery
+0.93–1.02x, memory-neighbour survival 0.92–1.12x, and all five 10-create bursts were
+10/10 in 186–214ms. Both hosts ended ready/proxy-reachable with zero sandboxes; public
+health and independent create→exec→delete liveness passed. H3 deterministic OOM remains
+ranked work.
+evidence: before report
+`reports/agent1/verify/2026-08-12T06-43-31-393Z-stressIsolation.json`; first pass
+`06-46-11-880Z-stressIsolation.json`; final command `PT_TOKEN=$(bash infra/env.sh get
+agent1 ADMIN_TOKEN) bun agent1/run-verify.ts --lane agent1 --suite stressIsolation
+--repeat 5`, report `06-53-06-555Z-stressIsolation.json`; `bash -n`, runner compile,
+`git diff --check`, public health, zero-live-sandbox audit, and liveness all passed;
+commit this cycle.

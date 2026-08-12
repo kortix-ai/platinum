@@ -1,6 +1,11 @@
 # PlatinumBench — capacity, resilience & competitive proof
 
-**BENCH_VERSION: 8** — locks G2 public preview reachability: both flat and
+**BENCH_VERSION: 9** — locks the lane-discovered stress/isolation corpus: five
+back-to-back public-edge runs must hold the supported lifecycle, CPU noisy-neighbour,
+memory-neighbour-survival, 10-create burst, auth-gate, and preview-token assertions
+without a verdict flake or leaked sandbox. Disabled share/signup surfaces remain
+explicit skips, not manufactured failures. It retains G2 public preview reachability:
+both flat and
 public-region wildcard DNS terminate a browser-trusted certificate on the
 control-plane gateway, the CP signs a resolved route for whichever sandbox host
 owns the guest, and the deep guard requires an exact marker from a real in-guest
