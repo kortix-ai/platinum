@@ -740,3 +740,31 @@ runner compiled, public health passed, both hosts ended ready/proxy-reachable/un
 public create→exec→delete passed. The watched roll took 11m13s, reaffirming the separately
 ranked self-matching long-op detector. No main/staging/prod branch, host, API, or environment
 was touched.
+
+### 2026-08-12 15:37 · Removed phantom 300-second drains from host rolls
+what: replaced `deploy-hosts.sh`'s broad `pgrep -f` long-operation search with an
+executable-aware process classifier and added a fixture for both sides of the contract:
+the multiline remote rollout parent must count zero, while backup tar, template bake,
+`podman build`, and `podman pull` must count as interruptible work. Added both classifier
+and test to the watched host-workflow paths.
+why: the old bracketed regex avoided matching only the `pgrep` child itself. Because the
+whole rollout program is embedded in the parent SSH shell's command line, its broad
+`tar .*\.tar\.zst` alternative spanned the embedded script and scored two phantom long
+operations on every idle host. The immediately preceding exact workflow therefore waited
+the full 300-second bound twice and took 11m13s despite no archive or build being active.
+outcome: kept. Local classifier and existing deployment-contract tests passed. Exact-SHA
+Agent-1 workflow `31601961043` rolled both protected hosts at
+`git:bae7a31fdadc` with every recovery/CH/secret/edge gate green. The full job took 1m48s
+and its two-host roll step took 44s, versus 11m13s and 10m14s in baseline workflow
+`31600116539`; neither challenger host printed a drain wait. Both live host rows then
+reported ready, proxy-reachable, and the exact SHA; zero live sandboxes remained, public
+health passed, and independent create→exec→delete liveness passed on
+`sbx_01KZV2XYHDNTTFT0ZX62G1PHX1`.
+evidence: baseline workflow `31600116539` (two `busy=2` 300-second drains; 11m13s job),
+implementation commit `bae7a31f`, challenger workflow `31601961043` (1m48s job / 44s
+roll step), `bash infra/test/count-host-long-ops.test.sh`,
+`bash infra/test/deploy-hosts-secret-carrier.test.sh`, `bash -n`, `git diff --check`,
+live host inventory, zero-sandbox audit, public health, and exact command
+`PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun agent1/bench/run.ts --lane
+agent1 --layer liveness` = PASS. No main/staging/prod branch, host, API, or environment
+was touched.

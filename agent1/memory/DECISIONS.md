@@ -136,3 +136,9 @@ it. Amend status in place when a decision changes; keep the trail.
   require its explicit disk-pressure cordon and exact public capacity-refusal envelope,
   preserve an existing guest, then prove automatic uncordon and same-host recovery. Three
   consecutive BENCH_VERSION 16 runs held; the generic multi-host false-green case is retired. ✅
+- **2026-08-12 · Detect deploy-blocking host work by executable plus argv, never a broad
+  full-command regex** — the remote SSH parent contains the entire rollout program, including
+  any embedded `pgrep -f` expression, so bracket tricks only exclude the observer child and
+  cannot exclude its wrapper. The dedicated classifier counts only real backup/archive tar
+  and template/podman executables. Exact-SHA two-host rollout time fell from 11m13s to 1m48s
+  while every health and VM-preservation gate held. ✅

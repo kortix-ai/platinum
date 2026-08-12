@@ -286,6 +286,13 @@ host to 92%, observed the explicit disk-pressure cordon in 10.6–15.6s, receive
 HTTP 503 `{error:"no capacity",code:"unavailable"}` refusal in 0.1s, kept a persistent
 marker byte-correct and exec-reachable, then auto-uncordoned and placed/execed on the same
 host in 9.2–10.5s after removal. Cleanup held in every run. Coverage is now 32/52 (62%).
+**Host-roll drain reliability (2026-08-12):** broad `pgrep -f` is invalid inside a remote
+multiline rollout because the parent SSH shell contains the detector expression itself.
+Baseline workflow `31600116539` therefore invented two long ops per idle host, waited two
+full 300-second bounds, and took 11m13s. An executable-aware classifier retained real
+archive/backup tar and template/podman detection without matching wrappers. Exact-SHA
+workflow `31601961043` rolled both hosts with all gates green in 1m48s (44s roll step),
+and independent public liveness held at `git:bae7a31fdadc`.
 
 ## 7. Credibility — the proof (or it's benchmarketing)
 

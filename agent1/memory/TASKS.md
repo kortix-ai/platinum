@@ -78,8 +78,10 @@ Source of truth for everything Marko asked + build status. Update continuously.
   19.856–21.091s, CH-death convergence 4.439–8.109s, and no leak.
 - ⏳ Add first-class request failure classification to stability reports so workstation DNS
   transport failures remain distinct from lane HTTP/vsock failures without retries.
-- ⏳ Repair the host-roll long-op detector: its `pgrep -f` matches the remote rollout shell's
-  embedded pattern and forces the full 300-second drain even when no archive/build is active.
+- ✅ Host-roll long-op detector: replaced parent-command-matching `pgrep -f` with an
+  executable-aware classifier plus fixture. Exact-SHA Agent-1 workflow `31601961043`
+  rolled both hosts with all gates green in 1m48s (44s roll step), versus 11m13s
+  (10m14s roll step) and two phantom 300s drains in `31600116539`.
 - ✅ Repair the watchdog's current Bun FFI type contract (`Library`, not removed
   `DynamicLibrary`); API typecheck and watchdog unit tests pass without runtime changes.
 - ⏳ Add a process-scoped S3 outage injector that cannot sever host CP traffic, then

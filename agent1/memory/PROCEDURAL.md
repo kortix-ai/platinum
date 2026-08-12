@@ -252,9 +252,12 @@ bun agent1/run-verify.ts --lane agent1 --suite stability --repeat 5         # D3
   suspected collision was refuted when both restarts proved 17–18s and backups began
   minutes later. Workstation DNS failures remain classified transport findings and are not
   retried away.
-- The host deploy long-op `pgrep -f` currently sees the remote rollout shell containing its
-  own embedded match expression and can impose the full 300-second drain. Treat long watched
-  rolls as evidence and fix the detector rather than canceling an in-flight health-gated roll.
+- Host deploy long-op detection must use
+  `infra/scripts/count-host-long-ops.sh`, which classifies `ps` executable and argv fields.
+  Never replace it with broad `pgrep -f`: the parent SSH shell contains the full embedded
+  rollout program and detector expression. Validate both idle-wrapper exclusion and real
+  tar/template/podman inclusion with `bash infra/test/count-host-long-ops.test.sh`; retain
+  workflow timestamps as rollout-RTO evidence and never cancel an in-flight gated roll.
 - Provider host-bootstrap secrets must travel on stdin into a mode-0600 `/run` env
   file, never as `ssh host "KEY=value ..."`; command arguments are visible to process
   inspection and shell telemetry. Base64 is framing, not secrecy.

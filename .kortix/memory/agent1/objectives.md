@@ -177,6 +177,15 @@ for `main`:
 
 ## Done
 
+- **2026-08-12 — Host-roll phantom long-op drain retired.** Baseline workflow
+  `31600116539` saw two idle long ops on each host because `pgrep -f` searched the entire
+  multiline parent SSH command containing its own embedded detector; it waited the full
+  300-second bound twice and took 11m13s. The kept executable-aware classifier excludes
+  wrappers/observers while retaining backup tar, template bake, `podman build`, and
+  `podman pull`. Exact-SHA workflow `31601961043` rolled both hosts at
+  `git:bae7a31fdadc` with all gates green in 1m48s (44s roll step), no drain wait, exact
+  live host-version parity, zero leaked sandboxes, and independent public liveness.
+
 - **2026-08-12 — C6 disk-pressure admission and recovery benchmark-locked.** The old
   generic case false-greened at `recovery=-17.6s`: a healthy peer satisfied its watcher
   before the hardcoded host finished injection, and it checked neither pressure nor an
