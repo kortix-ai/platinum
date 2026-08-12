@@ -1272,3 +1272,13 @@ PASS. Public `/health` was ok; both hosts were ready/proxy-reachable with fresh 
 webhook-retry guests/ngrok webhooks/deliveries; the verifier lock was absent and no
 receiver/ngrok process remained. No main/staging/prod branch, host, API, environment,
 secret, or deployment was touched.
+
+closeout: committed and pushed only `agent1` as `e0b487a7`. Local HEAD and
+`origin/agent1` matched exactly and the worktree was clean. Push-triggered Quality
+`31635594293`, DB Migrations `31635594305`, Tests `31635594313`, and Secret Scan
+`31635594319` were in progress at audit time, so their eventual results are not claimed.
+The product-bearing commit remains the independently deployed and exact-SHA-proven
+`a16b127e`; this closeout commit contains verifier/report/benchmark/memory changes only.
+The local pre-commit hook reported that `gitleaks` is not installed, so secret scanning
+depends on the still-running CI gate. No main/staging/prod branch, host, API, environment,
+secret, or deployment was touched.
