@@ -69,8 +69,9 @@ export async function runWatchdog(p: Provider, lane: string, api: string): Promi
   const initial = JSON.parse(await (async () => {
     const active = await ssh('cat /etc/platinum/cp-active');
     const unit = `platinum-control-plane@${active}.service`;
-    const values = (await ssh(`systemctl show ${unit} -p MainPID -p WatchdogUSec -p NRestarts --value`)).split('\n');
-    return JSON.stringify({ unit, pid: Number(values[0]), watchdogUsec: Number(values[1]), restarts: Number(values[2]) });
+    const values = Object.fromEntries((await ssh(`systemctl show ${unit} -p MainPID -p WatchdogUSec -p NRestarts`))
+      .split('\n').map((line) => line.split('=', 2) as [string, string]));
+    return JSON.stringify({ unit, pid: Number(values.MainPID), watchdogUsec: Number(values.WatchdogUSec), restarts: Number(values.NRestarts) });
   })()) as { unit: string; pid: number; watchdogUsec: number; restarts: number };
   if (!initial.pid) throw new Error(`active agent1 CP has no MainPID (${initial.unit})`);
   if (!(await publicHealthy(api))) throw new Error('agent1 public health was not green before fault injection');
