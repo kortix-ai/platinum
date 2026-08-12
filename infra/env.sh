@@ -18,6 +18,7 @@
 #   ls      <profile>      key names in a profile (never values)
 #   get     <profile> KEY  print one value (the only command that prints one)
 #   set     <profile> KEY VALUE   encrypt a new value into the profile
+#   set     <profile> KEY         read the value from stdin (secret-safe)
 #   pull    <profile>      write apps/api/.env.local from a profile (plaintext)
 #   diff    <profile>      compare the profile against the LIVE box (names only)
 #   render  <profile> [--apply]   install the profile as /etc/platinum.env
@@ -284,8 +285,14 @@ NODE
 cmd_ls()  { dx get -f "$(profile_file "$1")" --format json | grep -oE '"[A-Z_0-9]+":' | tr -d '":' | sort; }
 cmd_get() { dx get "$2" -f "$(profile_file "$1")"; }
 cmd_set() {
-  local f; f="$(profile_file "$1")"
-  dx set "$2" "$3" -f "$f" >/dev/null
+  local f value; f="$(profile_file "$1")"
+  if [ "$#" -ge 3 ]; then
+    value="$3"
+  else
+    value="$(dd bs=4096 count=1 2>/dev/null)"
+    [ -n "$value" ] || die "set requires VALUE or stdin"
+  fi
+  dx set "$2" "$value" -f "$f" >/dev/null
   echo "set $2 in $(basename "$f") — commit the ciphertext, then deploy to apply"
 }
 
@@ -449,7 +456,7 @@ case "${1:-}" in
   check)  cmd_check ;;
   ls)     cmd_ls "${2:?profile}" ;;
   get)    cmd_get "${2:?profile}" "${3:?KEY}" ;;
-  set)    cmd_set "${2:?profile}" "${3:?KEY}" "${4:?VALUE}" ;;
+  set)    shift; cmd_set "$@" ;;
   pull)   cmd_pull "${2:?profile}" ;;
   keys)   cmd_keys "${2:-}" ;;
   diff)   cmd_diff "${2:?profile}" ;;
