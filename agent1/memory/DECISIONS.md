@@ -261,3 +261,10 @@ it. Amend status in place when a decision changes; keep the trail.
   503 classification without globally blocking mutations. This removes the measured
   post-timeout commit ambiguity without conflating one stale pooled connection with a
   dead database. Unchanged E1 repeat-five held; keep. ✅
+- **2026-08-12 · E2 must fail closed before faulting a sole PostgreSQL primary** — a
+  failover benchmark may inject a database fault only after proving a distinct
+  synchronous streaming standby, replication slot, and active supported HA controller
+  on the exact agent1 cell. Those prerequisites reduce accidental outage risk but are
+  not certification: green still requires architecture-specific fenced promotion under
+  load, bounded RTO/RPO, pool recovery, and zero lost or ambiguous mutations. The first
+  BENCH_VERSION 32 live preflight found none and correctly performed no fault. 🔨

@@ -164,6 +164,12 @@ for `main`:
    restores held at 3.558–3.824s RTO / zero benchmark-stream RPO. The remaining database
    frontier is E2: a second failure-domain standby, fenced promotion, connection-pool
    recovery, and an under-load failover drill without requests lost or phantom state.
+   BENCH_VERSION 32 now makes the gap fail-closed and executable: its exact agent1 live
+   baseline found a local primary with zero streaming/synchronous standbys, zero slots,
+   and no Patroni/repmgr, then correctly refused to fault it. Retained report:
+   `reports/agent1/bench/2026-08-12T21-34-15-993Z-postgres-failover.json`. Next is an
+   isolated second failure-domain DB plus fencing/controller architecture, not a weaker
+   sole-primary fault variant.
 5. **72h soak with zero downtime.** `infra/zdt-probe` running continuously
    against agent1 through deploys, host drains, fault injection; any blip is
    a finding.
@@ -181,8 +187,9 @@ for `main`:
 9. **Alert independence.** alert-cron runs on the box it monitors (shared
    fate — proven blind in the 2026-08-08 incident). Move lane alerting off-box.
 10. **Coverage to 100%.** `bun agent1/bench/coverage.ts` is the matrix —
-    80% probed (16 bench + 27 verify of 54 flows), 0 missing,
-    11 partial. H3 is now explicit partial coverage rather than hidden inside H4:
+    78% fully covered (16 bench + 27 verify of 55 flows), 0 missing,
+    12 partial. E2 is now an explicit fail-closed partial rather than an absent row;
+    H3 is explicit partial coverage rather than hidden inside H4:
     BENCH_VERSION 20 deterministically exposes the current atomicity/convergence gap.
     Every cycle that adds a probe moves a flow up; every limits
     run that finds a new failure mode adds a flow. Method: `agent1/METHOD.md`

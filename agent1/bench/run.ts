@@ -8,6 +8,7 @@
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer chaos --case vm-cgroup-oom [--target-index 0]
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer chaos --case s3-outage [--target-index 0]
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer chaos --case postgres-outage
+//   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer chaos --case postgres-failover
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer durability
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer physical-host-loss
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer watchdog
@@ -96,6 +97,13 @@ if (layer === "liveness") {
     const rep = await runPostgresOutage(p, lane, api, process.env.PT_TOKEN);
     write("postgres-outage", rep);
     console.log(`\nL3 chaos — ${rep.case}: alert=${rep.alertDbUnreachableHeld ? "HELD" : "FAILED"}/${rep.alertDetectionSec ?? "unbounded"}s create-refusal=${rep.gracefulCreateRefusalHeld ? "HELD" : "FAILED"} successful=${rep.successfulCreatesDuringFault} phantom=${rep.phantomSandboxesAfterRecovery} recovery=${rep.recoverySec ?? "unbounded"}s marker=${rep.existingGuestMarkerHeld ? "HELD" : "FAILED"} liveness=${rep.postRecoveryLivenessHeld ? "HELD" : "FAILED"} invariant=${rep.invariantHeld ? "HELD" : "VIOLATED"}`);
+    process.exit(rep.invariantHeld ? 0 : 1);
+  }
+  if (chaosCase === "postgres-failover") {
+    const { runPostgresFailover } = await import("./postgresFailover.ts");
+    const rep = await runPostgresFailover(lane);
+    write("postgres-failover", rep);
+    console.log(`\nL3 chaos — ${rep.case}: standby=${rep.streamingStandbys ?? "unproven"} remote=${rep.remoteStreamingStandbys ?? "unproven"} synchronous=${rep.synchronousStandbys ?? "unproven"} slots=${rep.replicationSlots ?? "unproven"} HA-controller=${rep.haControllerPresent ? "PRESENT" : "ABSENT"} fault=${rep.faultInjected ? "INJECTED" : "REFUSED"} RTO=${rep.rtoSec ?? "unproven"}s RPO=${rep.rpoSec ?? "unproven"}s invariant=${rep.invariantHeld ? "HELD" : "UNPROVEN"}`);
     process.exit(rep.invariantHeld ? 0 : 1);
   }
   const { runChaos } = await import("./chaos.ts");

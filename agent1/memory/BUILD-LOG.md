@@ -1458,3 +1458,32 @@ product commit's separate Quality, Tests, and DB Migrations checks passed; its S
 Scan failed on the already-ranked historical baseline, not a newly accepted clean scan.
 The local pre-commit hook also reports gitleaks is not installed. No main/staging/prod
 branch, host, API, environment, secret, or deployment was touched.
+
+### 2026-08-12 23:34 · Opened E2 PostgreSQL failover frontier without risking the sole primary
+what: added BENCH_VERSION 32 `chaos --case postgres-failover`, a fail-closed agent1-only
+live topology and future failover guard. It verifies the exact CP identity and inspects
+only sanitized PostgreSQL/HA facts. Before any destructive action it requires a distinct
+synchronous streaming standby, replication slot, and active Patroni or repmgr controller.
+The retained report reserves explicit fields for fault injection, under-load requests,
+lost/ambiguous mutations, fenced promotion, pool recovery, and RTO/RPO; it cannot green
+from topology presence alone. Added focused precondition tests and an explicit coverage
+row.
+why: E2 was the highest-ranked database reliability frontier after E1 was locked, but it
+was absent from the machine-checkable 54-flow matrix and no safe command could distinguish
+real failover from restarting the sole primary. H3 remained parked as known-hard after
+three rejected challengers, so no fourth variant was attempted.
+outcome: benchmark hardening kept and E2 is honestly red. The exact live preflight proved
+PostgreSQL 16.14 is a primary with zero streaming standbys, zero synchronous standbys,
+zero replication slots, and no Patroni/repmgr. The guard correctly set
+`faultInjected=false`; RTO/RPO, request loss, mutation fidelity, fenced promotion, and
+pool recovery remain unproven. Coverage is now 43/55 fully covered (78%), 12 partial,
+zero missing; E2 is explicit partial coverage. No service, configuration, or infrastructure
+was changed. Public health and independent create→exec→delete passed afterward, proving
+the lane remained usable.
+evidence: exact command `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun
+agent1/bench/run.ts --lane agent1 --layer chaos --case postgres-failover`; retained report
+`reports/agent1/bench/2026-08-12T21-34-15-993Z-postgres-failover.json`; all benchmark
+tests 24/24 across nine files, runner bundle, coverage calculation, and `git diff --check`
+passed. Exact independent liveness command with the same agent1 token passed; public
+`https://agent1-api.platinum.dev/health` returned `status=ok`. No main/staging/prod
+branch, host, API, environment, secret, or deployment was touched.

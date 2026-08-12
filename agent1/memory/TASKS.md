@@ -52,6 +52,12 @@ Source of truth for everything Marko asked + build status. Update continuously.
   exact `503 database_unavailable`, zero successful/phantom creates, alert detection
   4.148–4.152s, recovery 2.884–7.430s, marker/liveness/cleanup held. The verifier now
   excludes overlapping DB faults and scores rollback timer/lock teardown.
+- 🔨 E2 automatic PostgreSQL failover: BENCH_VERSION 32 now inspects the exact live
+  agent1 topology and fails closed before destructive action. The retained baseline
+  proved one primary, zero streaming/synchronous standbys, zero replication slots, and
+  no Patroni/repmgr; `faultInjected=false`, so RTO/RPO, fenced promotion, under-load
+  request fidelity, and pool recovery remain explicitly unproven. Coverage is now
+  43/55 (78%), 12 partial, zero missing.
 
 ## Memory / documentation
 - ✅ agent1/memory: MEMORY (hub) · SEMANTIC · BUILD-LOG · PROCEDURAL

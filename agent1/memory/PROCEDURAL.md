@@ -15,6 +15,7 @@ bun agent1/bench/run.ts --lane agent1 --layer watchdog                  # D2 SIG
 bun agent1/bench/run.ts --lane agent1 --layer postgres-pitr             # E3 named-target WAL restore in disposable cluster
 bun agent1/bench/run.ts --lane agent1 --layer warm-migration --source-index 0 # B2 stateful migration; run 0+1
 bun agent1/bench/run.ts --lane agent1 --layer chaos --case disk-pressure # C6 one-host pressure/refusal/survival/recovery
+bun agent1/bench/run.ts --lane agent1 --layer chaos --case postgres-failover # E2 fail-closed HA topology + failover proof
 bun agent1/bench/run.ts --lane agent1 --layer chaos --case vm-cgroup-oom --target-index 0 # H3 exact-host memcg OOM containment
 bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rate 2 --duration 120
 bun agent1/run-verify.ts --lane agent1 --suite smoke --repeat 5             # requires PT_TOKEN
@@ -93,6 +94,12 @@ bun agent1/run-verify.ts --lane agent1 --suite cloneSnapshot --repeat 5     # A5
   Bash function-local variables are unset before an EXIT trap runs under `set -u`.
   `pg_ctl -w` can return at recovery consistency before a `hot_standby=off` cluster
   accepts clients, so separately wait on `pg_isready` through target promotion.
+- E2 `postgres-failover` must never turn a missing standby into a database outage. Its
+  preflight requires the exact agent1 CP, a distinct synchronous streaming standby, at
+  least one replication slot, and an active supported HA controller. If any prerequisite
+  is absent, retain the red JSON with `faultInjected=false` and stop. Adding HA later
+  still does not make the case green: extend the adapter to prove fenced promotion under
+  load, request/ambiguous-mutation counts, pool recovery, and RTO/RPO first.
 - Rigor is enforced in code: driver is open-loop + coordinated-omission corrected; hdr
   reports tails. Never add a mean-based metric.
 - `warm-migration` is agent1-only. It requires two ready/proxy/S3-capable hosts with the

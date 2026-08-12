@@ -1,5 +1,13 @@
 # PlatinumBench — capacity, resilience & competitive proof
 
+**BENCH_VERSION: 32** — adds a fail-closed live E2 PostgreSQL failover guard.
+Before any destructive action it proves the exact agent1 CP identity, a distinct
+synchronous streaming standby, replication slot, and supported HA controller.
+Absent any prerequisite it retains a red topology report and refuses to stop the
+sole primary. E2 cannot turn green until an architecture-specific fenced fault
+adapter measures under-load request loss, ambiguous mutations, connection-pool
+recovery, and RTO/RPO.
+
 **BENCH_VERSION: 30** — locks the H6/D8 rate-limit sweep against an actively
 enforcing public lane. Five unchanged runs must retain structured pre-auth,
 spawn, and org-mutation 429s with `Retry-After`, quiet-org independence, 40/40
@@ -318,7 +326,7 @@ the master list — "all the flows across that we could potentially encounter."
 
 ### E. Database
 - E1 **DB unreachable** (network / down). *Invariant:* honest alerts (db_unreachable), graceful HTTP 503 `database_unavailable` refusal, no successful or phantom scheduling, existing-guest byte fidelity, and bounded recovery. `chaos --case postgres-outage` stops only the agent1 CP's local PostgreSQL cluster after arming an independent 90-second rollback timer, probes public health/auth/create/exec through the fault, inspects sanitized installed-alert evidence, restores the service, and requires post-recovery create→exec→delete liveness.
-- E2 **DB failover** (primary → standby). *Measure:* RTO, requests-lost, connection-pool behaviour.
+- E2 **DB failover** (primary → standby). *Invariant:* a distinct synchronous standby and supported HA controller exist before fault injection; promotion is fenced, committed state is not lost or duplicated, and the connection pool recovers. *Measure:* RTO/RPO, requests lost, ambiguous mutations, connection-pool behaviour. `chaos --case postgres-failover` currently fails closed at topology preflight and will not stop a sole primary.
 - E3 **DB point-in-time restore** from WAL after data loss/corruption. *Invariant:* a named restore point retains the last committed good transaction and excludes later corruption; validation restores into an isolated second cluster, never over live state. *Measure:* base-backup time, archive lag, RPO/RTO. `postgres-pitr` is the agent1-only live guard.
 - E4 **Pooler quirks** (transaction pooler: no prepared stmts / LISTEN across checkouts).
 - E5 **DB slow / lock contention / connection exhaustion** under load. *Invariant:* graceful, no cascade.

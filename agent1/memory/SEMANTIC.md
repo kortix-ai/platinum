@@ -501,3 +501,11 @@ lock and scored timer/lock teardown after an accidentally overlapping verifier p
 caused a transient PostgreSQL stop/start collision; that red evidence is retained.
 E1 graceful single-primary outage behavior is locked, while E2 automatic standby
 promotion and stronger request cancellation remain separate frontiers.
+**PostgreSQL failover preflight (BENCH_VERSION 32, 2026-08-12):** the exact live
+agent1 database is PostgreSQL 16.14, primary (`pg_is_in_recovery=false`), with zero
+streaming or synchronous standbys, zero replication slots, and neither Patroni nor
+repmgr active. The new E2 guard therefore refused fault injection and retained null
+RTO/RPO rather than manufacturing a failover claim from a sole-primary restart. E2
+remains partial until a distinct failure-domain standby plus fencing/controller exists
+and an under-load drill proves request and mutation fidelity, pool recovery, and bounded
+RTO/RPO.
