@@ -225,3 +225,12 @@ it. Amend status in place when a decision changes; keep the trail.
   named-snapshot child to restore only the earlier bytes, diverge independently, carry
   truthful lineage with a fresh guest identity, reconcile capacity, and clean every row
   before green. Five identical public-edge runs held. ✅
+- **2026-08-12 · Preserve HTTPS webhook hostnames for TLS SNI; retain fail-closed DNS
+  validation per attempt** — Bun `fetch` does not use `tls.serverName` to override SNI
+  after an HTTPS hostname is rewritten to a vetted IP, so the former pinning scheme broke
+  ordinary hostname certificates and every valid HTTPS delivery timed out. Keep plain
+  HTTP pinned to a vetted public IP; for HTTPS retain the original hostname, reject the
+  target when any fresh DNS answer is internal, and disable redirects. This restores
+  certificate-verified delivery, while the residual validation-to-connect DNS race stays
+  explicit until a custom pinned connector can preserve hostname SNI. BENCH_VERSION 28
+  held 5/5 after exact-SHA Agent-1 workflow `31633212571`. ✅

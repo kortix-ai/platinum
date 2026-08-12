@@ -442,3 +442,14 @@ fresh vsock identity, shape, lineage, and capacity. Each run removed both guests
 snapshot before tallying green; independent liveness and both-host zero-allocation held.
 Coverage moved to 40/54 (74%), leaving webhook delivery/retry as the sole completely
 missing flow.
+**Webhook delivery/retry lock (BENCH_VERSION 28, 2026-08-12):** normal public HTTPS
+webhooks were broken because the emitter rewrote hostname URLs to a vetted IP while Bun
+`fetch` could not override TLS SNI with `tls.serverName`. Agent1 commit `a16b127e` keeps
+the HTTPS hostname for certificate/SNI correctness, still resolves and rejects every
+blocked DNS answer before every attempt, and never follows redirects; plain HTTP remains
+IP-pinned. Exact-SHA workflow `31633212571` deployed green. Five fixed live runs each
+passed 14/14 assertions against one real `sandbox.created` event: deliberate first 503,
+stable failed-to-success row, automatic attempt-1 recovery in 48.473–60.733s, 2/2 valid
+HMACs, semantic payload fidelity, and zero webhook/delivery/guest leak. Coverage is
+41/54 (76%), with zero missing and 13 partial flows. HTTPS has a documented residual DNS
+validation-to-connect race until a custom hostname-SNI-capable pinned connector exists.

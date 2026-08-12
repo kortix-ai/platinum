@@ -157,7 +157,7 @@ for `main`:
 8. **Alert independence.** alert-cron runs on the box it monitors (shared
    fate — proven blind in the 2026-08-08 incident). Move lane alerting off-box.
 9. **Coverage to 100%.** `bun agent1/bench/coverage.ts` is the matrix —
-    74% probed (15 bench + 25 verify of 54 flows), 1 missing,
+    76% probed (15 bench + 26 verify of 54 flows), 0 missing,
     13 partial. H3 is now explicit partial coverage rather than hidden inside H4:
     BENCH_VERSION 20 deterministically exposes the current atomicity/convergence gap.
     Every cycle that adds a probe moves a flow up; every limits
@@ -192,6 +192,24 @@ for `main`:
     repeat-five on both hosts, with zero neighbour loss. Do not retry another variant;
     return only with a genuinely new trigger architecture.
 ## Done
+
+- **2026-08-12 — Webhook delivery/retry benchmark-locked after HTTPS repair.**
+  The first live public-HTTPS probes consistently timed out before reaching valid
+  receivers. The product rewrote HTTPS hostnames to a resolved IP and relied on Bun
+  `fetch` `tls.serverName` as an SNI override, which Bun does not provide; commit
+  `a16b127e` now keeps HTTPS hostnames for certificate/SNI correctness while rechecking
+  every DNS answer before each redirect-disabled attempt. Agent-1 workflow `31633212571`
+  deployed and proved that exact SHA. BENCH_VERSION 28 then emitted real
+  `sandbox.created` events to a disposable authenticated ngrok receiver. Five unchanged
+  final runs passed 70/70 assertions: the first HTTP 503 was retained, attempt 1
+  automatically recovered in 48.473–60.733s, both bodies carried valid HMAC-SHA256,
+  semantic payload and delivery identity stayed stable, and every webhook, delivery row,
+  and trigger guest was removed. Coverage moved 40/54 (74%) → 41/54 (76%), leaving
+  zero completely missing flows and 13 explicit partial frontiers. Red product reports:
+  `reports/agent1/verify/2026-08-12T19-16-03-962Z-webhookRetry.json` through
+  `2026-08-12T19-30-47-388Z-webhookRetry.json`; final verifier-only ordering red:
+  `2026-08-12T19-48-54-924Z-webhookRetry.json`; final repeat-five:
+  `2026-08-12T19-56-24-199Z-webhookRetry.json`.
 
 - **2026-08-12 — A5 explicit clone-from-snapshot benchmark-locked.** BENCH_VERSION
   27 creates a persistent public-edge source, snapshots one rootfs version, advances the

@@ -77,7 +77,7 @@ export const FLOWS: Flow[] = [
   // ── product surface ──
   { area: "surface", flow: "auth (passkey/oauth) + signup modes", status: "partial", probe: "qa agent flowcheck", notes: "not lane-parameterized" },
   { area: "surface", flow: "billing/credits idempotency under retry", status: "partial", probe: "int tests + idempotency index", notes: "no live double-apply probe" },
-  { area: "surface", flow: "webhooks delivery + retry", status: "missing" },
+  { area: "surface", flow: "webhooks delivery + retry", status: "verify", probe: "verify/webhook-retry-e2e.sh", notes: "BENCH_VERSION 28 repeat-five requires a real lifecycle event, public HTTPS delivery, persisted first 503, bounded automatic retry, stable delivery identity, valid HMAC and payload fidelity, and clean teardown" },
   { area: "surface", flow: "admin/provider provision-host endpoint", status: "partial", notes: "501 dashboard path; script path exercised manually" },
   { area: "surface", flow: "status page SLI honesty (anti sea-of-green)", status: "partial", probe: "status_samples", notes: "no induced-incident assertion" },
 ];

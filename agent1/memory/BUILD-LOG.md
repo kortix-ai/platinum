@@ -1233,3 +1233,42 @@ proxy-reachable at zero allocation, and no clone-verifier guest or snapshot rema
 The local pre-commit hook reported that `gitleaks` is not installed, so secret scanning
 depends on the still-running CI gate. No main/staging/prod branch, host, API, environment,
 secret, or deployment was touched.
+
+### 2026-08-12 21:58 · Repaired and locked public HTTPS webhook retry repeat-five
+what: added BENCH_VERSION 28 `webhookRetry`, a lane-aware live guard for the catalog's
+sole remaining missing flow. It exposes a bounded local receiver through a disposable
+authenticated ngrok HTTPS tunnel, registers `sandbox.created`, creates one real agent1
+guest, returns deliberate HTTP 503 to the initial attempt, and requires automatic retry
+to HTTP 204. The scored contract includes persisted first-failure evidence, one stable
+delivery identity, retry attempt 1 within 100s, exactly two receiver attempts, HMAC-SHA256
+validation over both raw bodies, semantic event/payload fidelity, and teardown of the
+subscription, delivery history, and trigger guest. The final verifier correction sorts
+JSON object keys before comparing `.data`; the retained 13/14 report proves the raw retry
+bodies were semantically equal but serialized in different key order.
+why: webhook delivery/retry was the only completely unprobed §4 coverage flow after
+BENCH_VERSION 27. Initial real HTTPS probes also found a product defect: the emitter
+rewrote hostname URLs to their resolved IP and expected Bun `fetch` `tls.serverName` to
+override SNI, so valid hostname certificates failed before the receiver was reached.
+The kept product fix resolves and rejects blocked DNS answers on every attempt, keeps
+redirects disabled, pins plain HTTP to the vetted IP, and retains HTTPS hostnames for
+certificate/SNI correctness. The remaining DNS validation-to-connect race is explicitly
+open until a custom connector can combine IP pinning with hostname SNI.
+outcome: product fix kept as agent1 commit `a16b127e8d5c9ba34379b4cc3b2ac10084d778ed`.
+Canonical Agent-1 workflow `31633212571` passed every blocking test, blue-green rollout,
+exact-version proof, public TLS/health/manifest/auth gate, and authenticated smoke for
+that SHA. The fixed final verifier passed five identical runs, 70/70 assertions without
+flake: retry RTO 48.473–60.733s, attempt 1 HTTP 204, 2/2 valid HMACs each run, stable
+failed-to-success identity/payload, and `0|0|0` cleanup. Coverage moved 40/54 (74%) to
+41/54 (76%): zero missing and 13 partial flows.
+evidence: exact command `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun
+agent1/run-verify.ts --lane agent1 --suite webhookRetry --repeat 5`; final report
+`reports/agent1/verify/2026-08-12T19-56-24-199Z-webhookRetry.json`; green diagnostic
+`2026-08-12T19-50-55-565Z`; verifier-ordering red `19-48-54-924Z`; product-red reports
+from `19-16-03-962Z` through `19-30-47-388Z`; focused Bun tests 41/41, API build,
+runner bundle, shell syntax, diff check, and coverage calculation passed. Independent
+`bun agent1/bench/run.ts --lane agent1 --layer liveness` returned create→exec→delete
+PASS. Public `/health` was ok; both hosts were ready/proxy-reachable with fresh 20:00:49Z/
+20:00:50Z heartbeats and zero CPU/RAM/disk allocation; database audit was `0|0|0` for
+webhook-retry guests/ngrok webhooks/deliveries; the verifier lock was absent and no
+receiver/ngrok process remained. No main/staging/prod branch, host, API, environment,
+secret, or deployment was touched.

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Lane-aware public-edge guard for outbound webhook delivery and automatic retry.
 #
-# A real receiver runs inside a Platinum sandbox and is reached through the
-# browser-trusted preview edge. It returns 503 for the first sandbox.created
+# A bounded local receiver is exposed through a disposable authenticated ngrok
+# tunnel. It returns 503 for the first sandbox.created
 # delivery and 204 for the retry. The guard requires truthful delivery history,
 # valid body HMACs on both attempts, one stable delivery row, bounded automatic
 # recovery, and complete teardown.
@@ -22,12 +22,14 @@ H="Authorization: Bearer $TOK"
 J="Content-Type: application/json"
 PASS=0
 FAIL=0
-RECEIVER=""
 TRIGGER=""
 WEBHOOK=""
 RUN="webhook-retry-$(date +%s)-$$"
-LOG_PATH="/root/$RUN.log"
-PORT=9993
+TMP_DIR=$(mktemp -d)
+LOG_PATH="$TMP_DIR/receiver.log"
+PORT=0
+RECEIVER_PID=""
+TUNNEL_PID=""
 
 pass() { printf '  ✓ %-58s %s\n' "$1" "${2:-}"; PASS=$((PASS + 1)); }
 fail() { printf '  ✗ %-58s %s\n' "$1" "${2:-}"; FAIL=$((FAIL + 1)); }
@@ -49,24 +51,20 @@ cleanup() {
     curl --max-time 15 -fsSL -X DELETE "$API/v1/webhooks/$WEBHOOK" \
       -H "$H" -o /dev/null 2>/dev/null || true
   fi
-  delete_sandbox "$TRIGGER" &
-  local trigger_pid=$!
-  delete_sandbox "$RECEIVER" &
-  local receiver_pid=$!
-  wait "$trigger_pid" 2>/dev/null || true
-  wait "$receiver_pid" 2>/dev/null || true
+  delete_sandbox "$TRIGGER"
+  [ -n "$TUNNEL_PID" ] && kill "$TUNNEL_PID" 2>/dev/null || true
+  [ -n "$RECEIVER_PID" ] && kill "$RECEIVER_PID" 2>/dev/null || true
+  [ -n "$TUNNEL_PID" ] && wait "$TUNNEL_PID" 2>/dev/null || true
+  [ -n "$RECEIVER_PID" ] && wait "$RECEIVER_PID" 2>/dev/null || true
 }
-trap cleanup EXIT INT TERM
+cleanup_all() {
+  cleanup
+  rm -rf -- "$TMP_DIR"
+}
+trap cleanup_all EXIT INT TERM
 
 api_json() {
   curl --max-time 15 -fsSL -H "$H" "$1" 2>/dev/null
-}
-
-exec_shell() {
-  local id="$1" command="$2"
-  printf '%s' "$command" | jq -Rs '{cmd:["sh","-c",.]}' \
-    | curl --max-time 20 -fsSL -X POST "$API/v1/sandboxes/$id/exec" \
-        -H "$H" -H "$J" --data-binary @-
 }
 
 TEMPLATES=$(api_json "$API/v1/templates") || {
@@ -93,15 +91,6 @@ create_sandbox() {
     -d "{\"template\":\"$TPL\",\"type\":\"persistent\",\"cpu\":$CPU,\"ram_mb\":$RAM,\"disk_gb\":$DISK,\"metadata\":{\"verify\":\"webhook-retry\",\"run\":\"$RUN\",\"role\":\"$role\"}}"
 }
 
-RECEIVER_JSON=$(create_sandbox receiver) || { echo "receiver create failed" >&2; exit 1; }
-RECEIVER=$(printf '%s' "$RECEIVER_JSON" | jq -r '.id // empty')
-if [[ "$RECEIVER" == sbx_* ]] && [ "$(printf '%s' "$RECEIVER_JSON" | jq -r '.state // empty')" = "running" ]; then
-  pass "webhook receiver reached running" "$RECEIVER"
-else
-  fail "webhook receiver reached running" "invalid create response"
-  exit 1
-fi
-
 # The receiver records only real sandbox.created webhook attempts. Readiness
 # probes return 204 without consuming the deliberate first-attempt failure.
 RECEIVER_SRC=$(cat <<'PERL'
@@ -110,11 +99,18 @@ use warnings;
 use IO::Socket::INET;
 $| = 1;
 $SIG{PIPE} = 'IGNORE';
-my ($port, $log) = @ARGV;
+my ($port, $log, $port_file) = @ARGV;
 unlink $log;
+unlink "$log.connections";
 my $server = IO::Socket::INET->new(LocalPort=>$port, Listen=>16, ReuseAddr=>1) or die $!;
+open my $pfh, '>', $port_file or die $!;
+print $pfh $server->sockport;
+close $pfh;
 my $attempt = 0;
 while (my $client = $server->accept) {
+  open my $cfh, '>>', "$log.connections";
+  print $cfh time(), "\n";
+  close $cfh;
   eval {
   my $raw = '';
   while (index($raw, "\r\n\r\n") < 0 && length($raw) < 65536) {
@@ -164,36 +160,37 @@ while (my $client = $server->accept) {
 PERL
 )
 
-if printf '%s' "$RECEIVER_SRC" | curl --max-time 20 -fsSL -X PUT \
-  "$API/v1/sandboxes/$RECEIVER/files?path=/root/$RUN.pl" -H "$H" --data-binary @- -o /dev/null; then
-  START=$(exec_shell "$RECEIVER" "setsid perl /root/$RUN.pl $PORT $LOG_PATH >/root/$RUN.out 2>&1 </dev/null & pid=\$!; echo \$pid >/root/$RUN.pid; sleep 1; kill -0 \$pid && echo READY || { cat /root/$RUN.out; exit 1; }")
-  if printf '%s' "$START" | jq -e '((.result // .).ok == true) and (((.result // .).stdout // "") | contains("READY"))' >/dev/null 2>&1; then
-    pass "receiver process started" "port=$PORT"
-  else
-    fail "receiver process started" "exec failed"
-    exit 1
-  fi
+printf '%s' "$RECEIVER_SRC" >"$TMP_DIR/receiver.pl"
+perl "$TMP_DIR/receiver.pl" 0 "$LOG_PATH" "$TMP_DIR/port" >"$TMP_DIR/receiver.out" 2>&1 &
+RECEIVER_PID=$!
+for _ in $(seq 1 20); do [ -s "$TMP_DIR/port" ] && break; sleep 0.1; done
+PORT=$(cat "$TMP_DIR/port" 2>/dev/null || true)
+if [ -n "$PORT" ] && kill -0 "$RECEIVER_PID" 2>/dev/null; then
+  pass "bounded local receiver started" "port=$PORT"
 else
-  fail "receiver fixture uploaded" "file PUT failed"
+  fail "bounded local receiver started" "$(head -c 160 "$TMP_DIR/receiver.out")"
   exit 1
 fi
 
-EXPOSE=$(curl --max-time 20 -fsSL -X POST "$API/v1/sandboxes/$RECEIVER/expose" \
-  -H "$H" -H "$J" -d "{\"port\":$PORT,\"ttl_seconds\":600}") || {
-  echo "receiver expose failed" >&2
-  exit 1
-}
-EXPOSE_URL=$(printf '%s' "$EXPOSE" | jq -r '.url // empty')
-if [[ "$EXPOSE_URL" == https://* ]] && [[ "$EXPOSE_URL" == *"?t="* ]]; then
-  pass "browser-trusted public receiver URL minted" "https + signed token"
+ngrok http "$PORT" --log stdout --log-format json >"$TMP_DIR/tunnel.out" 2>&1 &
+TUNNEL_PID=$!
+EXPOSE_URL=""
+for _ in $(seq 1 30); do
+  EXPOSE_URL=$(jq -r 'select(.url? | type == "string") | .url' "$TMP_DIR/tunnel.out" 2>/dev/null \
+    | sed -n 's#.*\(https://[^ ]*\.ngrok\.app\).*#\1#p' | head -1)
+  [ -n "$EXPOSE_URL" ] && break
+  sleep 1
+done
+if [[ "$EXPOSE_URL" == https://*.ngrok.app ]]; then
+  pass "disposable public HTTPS receiver URL minted" "ngrok tunnel"
 else
-  fail "browser-trusted public receiver URL minted" "missing signed https URL"
+  fail "disposable public HTTPS receiver URL minted" "$(tail -c 160 "$TMP_DIR/tunnel.out")"
   exit 1
 fi
 
 READY=false
-for _ in $(seq 1 15); do
-  CODE=$(curl --max-time 3 -sS -o /dev/null -w '%{http_code}' "$EXPOSE_URL" \
+for _ in $(seq 1 30); do
+  CODE=$(curl --max-time 10 -sS -o /dev/null -w '%{http_code}' "$EXPOSE_URL" \
     -H 'x-pt-event: readiness' 2>/dev/null || true)
   if [ "$CODE" = "204" ]; then READY=true; break; fi
   sleep 1
@@ -201,7 +198,7 @@ done
 if [ "$READY" = true ]; then
   pass "public preview path reached receiver" "http=204"
 else
-  fail "public preview path reached receiver" "last_http=${CODE:-missing}"
+  fail "public preview path reached receiver" "last_http=${CODE:-missing} tunnel=$(tail -c 200 "$TMP_DIR/tunnel.out" | tr '\r\n' ' ')"
   exit 1
 fi
 
@@ -265,9 +262,9 @@ else
   fail "first 503 persisted as retryable failure" "status=${STATUS:-missing} delivery=${DELIVERY:-missing} code=${FAILED_CODE:-missing} body=${FAILED_BODY:-missing} error=${FAILED_ERROR:-missing}"
 fi
 
-RECEIVER_STATE_RESP=$(exec_shell "$RECEIVER" "pid=\$(cat /root/$RUN.pid 2>/dev/null || true); if [ -n \"\$pid\" ] && kill -0 \$pid 2>/dev/null; then printf 'alive|'; else printf 'dead|'; fi; wc -l < $LOG_PATH 2>/dev/null || printf '0'; if [ -s $LOG_PATH.errors ]; then printf '|'; head -c 160 $LOG_PATH.errors; fi" 2>/dev/null || printf '{}')
-RECEIVER_STATE=$(printf '%s' "$RECEIVER_STATE_RESP" | jq -r '(.result // .).stdout // "missing"' 2>/dev/null | tr -d '\r\n')
-if [[ "$RECEIVER_STATE" == alive\|1* ]]; then
+if kill -0 "$RECEIVER_PID" 2>/dev/null; then RECEIVER_LIVE=alive; else RECEIVER_LIVE=dead; fi
+RECEIVER_STATE="$RECEIVER_LIVE|$(wc -l < "$LOG_PATH" 2>/dev/null || printf '0')|connections=$(wc -l < "$LOG_PATH.connections" 2>/dev/null || printf '0')"
+if [[ "$RECEIVER_STATE" == alive\|1\|connections=* ]]; then
   pass "receiver survived deliberate first failure" "$RECEIVER_STATE"
 else
   fail "receiver survived deliberate first failure" "$RECEIVER_STATE"
@@ -300,8 +297,7 @@ fi
 
 LOG=""
 for _ in $(seq 1 15); do
-  LOG=$(curl --max-time 15 -fsSL -G -H "$H" \
-    --data-urlencode "path=$LOG_PATH" "$API/v1/sandboxes/$RECEIVER/files" 2>/dev/null || true)
+  LOG=$(cat "$LOG_PATH" 2>/dev/null || true)
   [ "$(printf '%s\n' "$LOG" | sed '/^$/d' | wc -l | tr -d ' ')" -ge 2 ] && break
   sleep 1
 done
@@ -338,7 +334,7 @@ if printf '%s' "$F_BODY" | jq -e --arg id "$TRIGGER" \
   '.event == "sandbox.created" and .data.sandbox_id == $id and .org_id != null and .ts != null' >/dev/null 2>&1 \
   && printf '%s' "$S_BODY" | jq -e --arg id "$TRIGGER" \
   '.event == "sandbox.created" and .data.sandbox_id == $id and .org_id != null and .ts != null' >/dev/null 2>&1 \
-  && [ "$(printf '%s' "$F_BODY" | jq -c '.data')" = "$(printf '%s' "$S_BODY" | jq -c '.data')" ]; then
+  && [ "$(printf '%s' "$F_BODY" | jq -cS '.data')" = "$(printf '%s' "$S_BODY" | jq -cS '.data')" ]; then
   pass "retry preserved event and payload fidelity" "sandbox_id=$TRIGGER"
 else
   fail "retry preserved event and payload fidelity" "envelope or payload drift"
@@ -364,7 +360,7 @@ for _ in $(seq 1 30); do
 done
 if [ "$CLEAN_PROOF" = "0|0|0" ]; then
   pass "webhook, delivery history, and verifier guests cleaned" "$CLEAN_PROOF"
-  WEBHOOK=""; TRIGGER=""; RECEIVER=""
+  WEBHOOK=""; TRIGGER=""
 else
   fail "webhook, delivery history, and verifier guests cleaned" "proof=${CLEAN_PROOF:-missing}"
 fi

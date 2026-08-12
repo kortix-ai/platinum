@@ -34,6 +34,10 @@ Source of truth for everything Marko asked + build status. Update continuously.
 - ✅ A5 explicit clone-from-snapshot guard: named-snapshot time fidelity, later-parent
   exclusion, parent/child divergence, authoritative lineage/identity/capacity, bounded
   clone readiness, and self-asserted cleanup passed repeat-five
+- ✅ Webhook delivery/retry guard: real `sandbox.created`, public HTTPS delivery,
+  deliberate 503 persistence, bounded automatic retry, stable row, 2/2 HMAC and
+  payload fidelity, and self-asserted cleanup passed repeat-five; HTTPS hostname
+  delivery repaired and exact-SHA deployed on agent1
 
 ## Memory / documentation
 - ✅ agent1/memory: MEMORY (hub) · SEMANTIC · BUILD-LOG · PROCEDURAL
@@ -94,6 +98,11 @@ Source of truth for everything Marko asked + build status. Update continuously.
   post-snapshot exclusion, child/parent divergence, authoritative lineage/fresh vsock/
   shape/placement, fleet capacity, snapshot deletion, and zero guest leak all held.
   Coverage is 40/54 (74%); webhook delivery/retry is the only missing flow.
+- ✅ Webhook delivery/retry locked: BENCH_VERSION 28 passed five identical live runs
+  at 70/70 assertions. Each real `sandbox.created` delivery persisted the deliberate
+  first HTTP 503, recovered automatically at attempt 1 in 48.473–60.733s, retained one
+  stable delivery row, verified 2/2 HMAC signatures and semantic payload fidelity, and
+  cleaned its webhook/history/guest. Coverage is 41/54 (76%) with zero missing flows.
 - ✅ Compat slice hardened and green: real pinned Daytona/e2b SDKs now run live rather
   than being unresolved/skipped. The first repeat-five was 0/5 and exposed a missing
   host `forward` base chain plus a verifier archive/delete race. Runtime self-heal,

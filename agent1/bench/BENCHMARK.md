@@ -1,5 +1,12 @@
 # PlatinumBench — capacity, resilience & competitive proof
 
+**BENCH_VERSION: 28** — adds the live webhook delivery/retry guard. Five
+identical public-edge runs must emit one real `sandbox.created` event to a
+public HTTPS receiver, persist the deliberate first HTTP 503, and recover by
+automatic retry within a fixed bound. Both attempts must carry valid HMACs and
+the same semantic payload; one stable delivery row and complete teardown are
+mandatory.
+
 **BENCH_VERSION: 27** — adds the A5 explicit clone-from-snapshot guard. Five
 identical public-edge runs must create a named snapshot, mutate the parent after
 that point, and clone from the explicit snapshot ID. The child must contain the

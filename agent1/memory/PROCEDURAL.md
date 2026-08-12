@@ -348,3 +348,15 @@ bun agent1/run-verify.ts --lane agent1 --suite cloneSnapshot --repeat 5     # A5
   vsock identity, shape, placement, and fleet capacity. Run cleanup before printing the
   final tally and require zero live run rows, zero retained snapshots, and reconciled
   fleet counters; an EXIT trap alone is recovery, not a clean-teardown assertion.
+- `webhookRetry` uses a bounded local receiver behind a disposable authenticated ngrok
+  HTTPS tunnel; it requires the local `ngrok` CLI/session. Cloudflare quick-tunnel names
+  did not resolve reliably from the verifier workstation, and the Platinum preview proxy
+  is not a neutral raw webhook receiver. Readiness requests use a non-production event so
+  they do not consume the deliberate first 503. Compare JSON payloads semantically with
+  sorted keys (`jq -cS`), not byte order. Always require one stable failed-to-success row,
+  attempt 1 within the fixed bound, valid signatures on both raw bodies, and scored
+  cleanup of webhook, delivery history, and trigger guest. For product delivery, plain
+  HTTP can be pinned to the vetted IP; HTTPS must retain the hostname in Bun fetch for
+  valid certificate/SNI, while all DNS answers are rejected if any is internal, DNS is
+  rechecked per attempt, and redirects stay disabled. Full HTTPS DNS TOCTOU closure needs
+  a custom connector that dials a vetted IP while preserving hostname SNI.
