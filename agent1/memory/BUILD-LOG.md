@@ -438,6 +438,9 @@ both wildcard shapes verified TLS and returned application 404 for an unknown sa
 18 focused tests passed, coverage held 30/52 (58%), no run-owned sandboxes or commands
 remained, and the scoped-token Certbot renewal dry-run passed. The legacy global key is
 absent from agent1.
+During the final secret audit, the AWS/Scaleway host wrappers were also corrected to
+transport bootstrap, database, edge, and observability values through an stdin-fed
+root-only `/run` file rather than exposing them in SSH/local/remote process arguments.
 evidence: before `reports/agent1/verify/2026-08-12T05-15-15-090Z-deep.json`; intermediate
 `reports/agent1/verify/2026-08-12T05-56-45-137Z-deep.json`; final command
 `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun agent1/run-verify.ts --lane

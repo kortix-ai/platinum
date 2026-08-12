@@ -179,3 +179,6 @@ bun agent1/run-verify.ts --lane agent1 --suite smoke --repeat 5             # re
 - Preview verification must not use `curl -k`, and its guest fixture must prove the
   server process stayed alive. The lane template has core Perl but no BusyBox; an
   unconditional `echo READY` after `busybox httpd` manufactures a routing failure.
+- Provider host-bootstrap secrets must travel on stdin into a mode-0600 `/run` env
+  file, never as `ssh host "KEY=value ..."`; command arguments are visible to process
+  inspection and shell telemetry. Base64 is framing, not secrecy.
