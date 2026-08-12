@@ -469,12 +469,13 @@ systemctl restart platinum-host-agent
     report.archiveMaxAttempts = Number(
       failedCommand.maxAttempts ?? failedCommand.max_attempts ?? 0,
     );
-    // attempts counts re-enqueues, so max_attempts=3 terminalizes with attempts=2.
+    // attempts counts executions when completion is recorded, so max_attempts=3
+    // terminalizes with attempts=3. The first two failures are re-enqueued.
     // The pre-fix host ACKed the first retry but suppressed its execution, leaving
     // the row in_progress at attempts=1 for the 1,800-second visibility timeout.
     report.retryExecutionHeld =
       report.archiveMaxAttempts >= 2 &&
-      report.archiveAttemptsObserved === report.archiveMaxAttempts - 1;
+      report.archiveAttemptsObserved === report.archiveMaxAttempts;
     const failure =
       failedCommand.errorMessage ?? failedCommand.error_message ?? "";
     report.archiveFailureClass = /archive s3 upload/i.test(failure)
