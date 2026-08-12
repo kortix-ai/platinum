@@ -36,9 +36,9 @@ export const FLOWS: Flow[] = [
   { area: "state", flow: "CAS archive/restore + GC", status: "verify", probe: "verify/cas-stress.sh", notes: "BENCH_VERSION 10 repeat-five held 191 supported assertions; S3 outage remains a missing process-scoped fault" },
   // ── files ──
   { area: "files", flow: "read (whole)", status: "bench", probe: "bench:file_read_1mb_ms" },
-  { area: "files", flow: "readRange paging", status: "missing" },
+  { area: "files", flow: "readRange paging", status: "verify", probe: "verify/files-streaming-e2e.sh", notes: "BENCH_VERSION 23 repeat-five requires exact first/cross-boundary/short-EOF pages and authoritative range headers" },
   { area: "files", flow: "write/upload", status: "verify", probe: "verify/e2e-30.sh" },
-  { area: "files", flow: "watch (SSE) ready/change", status: "missing" },
+  { area: "files", flow: "watch (SSE) ready/change", status: "verify", probe: "verify/files-streaming-e2e.sh", notes: "BENCH_VERSION 23 repeat-five requires ready-before-mutation, heartbeat, and exact change path" },
   { area: "files", flow: "path traversal defense", status: "verify", probe: "verify/e2e-deep.sh" },
   // ── templates ──
   { area: "templates", flow: "named template create", status: "verify", probe: "verify/e2e-30.sh" },

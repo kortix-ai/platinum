@@ -1,5 +1,12 @@
 # PlatinumBench — capacity, resilience & competitive proof
 
+**BENCH_VERSION: 23** — adds a lane-aware public-edge guard for two previously
+missing file flows. Five identical runs must prove byte-exact ranged reads across
+the first page, a page boundary, and a short EOF page with authoritative total/EOF
+headers, plus an SSE watch that establishes its ready baseline before mutation and
+then emits heartbeat and the exact changed path. Every run uses a discovered legal
+template and bounded cleanup.
+
 **BENCH_VERSION: 22** — adds the F1 process-scoped S3 outage guard. It redirects
 only one selected agent1 host-agent's object-storage endpoint through a transient
 runtime systemd drop-in, while an independently scheduled rollback guarantees

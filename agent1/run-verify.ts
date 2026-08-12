@@ -60,6 +60,7 @@ const SUITES: Record<string, Script[]> = {
   ],
   stability: [{ path: "verify/stability-e2e.sh", timeoutMin: 90 }],
   parity: [{ path: "verify/sdk-parity.sh", timeoutMin: 30 }],
+  filesStreaming: [{ path: "verify/files-streaming-e2e.sh", timeoutMin: 10 }],
 };
 
 // ── Args ─────────────────────────────────────────────────────────────────────

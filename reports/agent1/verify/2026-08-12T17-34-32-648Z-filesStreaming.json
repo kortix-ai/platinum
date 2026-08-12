@@ -1,0 +1,148 @@
+{
+  "lane": "agent1",
+  "suite": "filesStreaming",
+  "repeat": 5,
+  "startedAt": "2026-08-12T17:33:43.648Z",
+  "finishedAt": "2026-08-12T17:34:32.648Z",
+  "pass": 5,
+  "fail": 0,
+  "skipped": 0,
+  "flakes": {},
+  "results": [
+    {
+      "script": "verify/files-streaming-e2e.sh",
+      "run": 1,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 10,
+      "tally": {
+        "pass": 9,
+        "fail": 0
+      },
+      "logTail": [
+        "  ✓ ready lane template discovered                   inline-2ef57858e5ddb904 cpu=1 ram=1024MiB disk=5GiB",
+        "  ✓ sandbox reached running                          sbx_01KZVGK1NV42Q0XS76BDHZKQ60",
+        "═══ ranged read paging ═══",
+        "  ✓ first page is byte-exact                         65536/196608 eof=false",
+        "  ✓ cross-boundary page is byte-exact                offset=65520 length=64",
+        "  ✓ short final page reports EOF                     65536 bytes eof=true",
+        "",
+        "═══ SSE file watch ═══",
+        "  ✓ watch emitted ready                              baseline established before mutation",
+        "  ✓ watch mutation executed                          /root/watch-25346-54756/marker-18284.txt",
+        "  ✓ watch emitted heartbeat                          stream stayed live",
+        "  ✓ watch emitted exact change                       /root/watch-25346-54756/marker-18284.txt",
+        "",
+        "PASS: 9  FAIL: 0"
+      ]
+    },
+    {
+      "script": "verify/files-streaming-e2e.sh",
+      "run": 2,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 10,
+      "tally": {
+        "pass": 9,
+        "fail": 0
+      },
+      "logTail": [
+        "  ✓ ready lane template discovered                   inline-2ef57858e5ddb904 cpu=1 ram=1024MiB disk=5GiB",
+        "  ✓ sandbox reached running                          sbx_01KZVGKBDFH60GFZGZPWCECVJM",
+        "═══ ranged read paging ═══",
+        "  ✓ first page is byte-exact                         65536/196608 eof=false",
+        "  ✓ cross-boundary page is byte-exact                offset=65520 length=64",
+        "  ✓ short final page reports EOF                     65536 bytes eof=true",
+        "",
+        "═══ SSE file watch ═══",
+        "  ✓ watch emitted ready                              baseline established before mutation",
+        "  ✓ watch mutation executed                          /root/watch-5639-54847/marker-9536.txt",
+        "  ✓ watch emitted heartbeat                          stream stayed live",
+        "  ✓ watch emitted exact change                       /root/watch-5639-54847/marker-9536.txt",
+        "",
+        "PASS: 9  FAIL: 0"
+      ]
+    },
+    {
+      "script": "verify/files-streaming-e2e.sh",
+      "run": 3,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 10,
+      "tally": {
+        "pass": 9,
+        "fail": 0
+      },
+      "logTail": [
+        "  ✓ ready lane template discovered                   inline-2ef57858e5ddb904 cpu=1 ram=1024MiB disk=5GiB",
+        "  ✓ sandbox reached running                          sbx_01KZVGKN0X7CZF6GQBK1M7FE0Z",
+        "═══ ranged read paging ═══",
+        "  ✓ first page is byte-exact                         65536/196608 eof=false",
+        "  ✓ cross-boundary page is byte-exact                offset=65520 length=64",
+        "  ✓ short final page reports EOF                     65536 bytes eof=true",
+        "",
+        "═══ SSE file watch ═══",
+        "  ✓ watch emitted ready                              baseline established before mutation",
+        "  ✓ watch mutation executed                          /root/watch-29510-54944/marker-17495.txt",
+        "  ✓ watch emitted heartbeat                          stream stayed live",
+        "  ✓ watch emitted exact change                       /root/watch-29510-54944/marker-17495.txt",
+        "",
+        "PASS: 9  FAIL: 0"
+      ]
+    },
+    {
+      "script": "verify/files-streaming-e2e.sh",
+      "run": 4,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 9,
+      "tally": {
+        "pass": 9,
+        "fail": 0
+      },
+      "logTail": [
+        "  ✓ ready lane template discovered                   inline-2ef57858e5ddb904 cpu=1 ram=1024MiB disk=5GiB",
+        "  ✓ sandbox reached running                          sbx_01KZVGKY8N2J3JEZ5KVJH64YKE",
+        "═══ ranged read paging ═══",
+        "  ✓ first page is byte-exact                         65536/196608 eof=false",
+        "  ✓ cross-boundary page is byte-exact                offset=65520 length=64",
+        "  ✓ short final page reports EOF                     65536 bytes eof=true",
+        "",
+        "═══ SSE file watch ═══",
+        "  ✓ watch emitted ready                              baseline established before mutation",
+        "  ✓ watch mutation executed                          /root/watch-21306-55028/marker-25741.txt",
+        "  ✓ watch emitted heartbeat                          stream stayed live",
+        "  ✓ watch emitted exact change                       /root/watch-21306-55028/marker-25741.txt",
+        "",
+        "PASS: 9  FAIL: 0"
+      ]
+    },
+    {
+      "script": "verify/files-streaming-e2e.sh",
+      "run": 5,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 10,
+      "tally": {
+        "pass": 9,
+        "fail": 0
+      },
+      "logTail": [
+        "  ✓ ready lane template discovered                   inline-2ef57858e5ddb904 cpu=1 ram=1024MiB disk=5GiB",
+        "  ✓ sandbox reached running                          sbx_01KZVGM7NGMYN3CA6SPHTX6NWJ",
+        "═══ ranged read paging ═══",
+        "  ✓ first page is byte-exact                         65536/196608 eof=false",
+        "  ✓ cross-boundary page is byte-exact                offset=65520 length=64",
+        "  ✓ short final page reports EOF                     65536 bytes eof=true",
+        "",
+        "═══ SSE file watch ═══",
+        "  ✓ watch emitted ready                              baseline established before mutation",
+        "  ✓ watch mutation executed                          /root/watch-18163-55116/marker-32594.txt",
+        "  ✓ watch emitted heartbeat                          stream stayed live",
+        "  ✓ watch emitted exact change                       /root/watch-18163-55116/marker-32594.txt",
+        "",
+        "PASS: 9  FAIL: 0"
+      ]
+    }
+  ]
+}
