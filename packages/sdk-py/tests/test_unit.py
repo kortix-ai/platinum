@@ -5,6 +5,7 @@ Run:  pip install -e '.[test]' && pytest
 """
 
 import asyncio
+import base64
 import inspect
 import json
 import os
@@ -15,6 +16,7 @@ import pytest
 import platinum
 from platinum import (
     AsyncPlatinum,
+    AsyncProcess,
     AsyncSandbox,
     AuthenticationError,
     ConflictError,
@@ -25,6 +27,9 @@ from platinum import (
     PlatinumConnectionError,
     PlatinumError,
     PlatinumTimeoutError,
+    Process,
+    ProcessEvent,
+    ProcessLogs,
     RateLimitError,
     Sandbox,
     ServerError,
@@ -932,6 +937,722 @@ def test_async_secrets_mirror_the_sync_bodies():
     run(main())
 
     assert sync_seen == async_seen
+
+
+# ── managed processes ──────────────────────────────────────────────────────
+
+HANDLE = "p_00112233aabbccdd"
+PROC_ROUTE = f"/v1/sandboxes/sbx_1/processes/{HANDLE}"
+
+# One registry record, as GET /processes returns it.
+RECORD = {"handle": HANDLE, "pid": 142, "cmd": ["python", "-m", "http.server"],
+          "started_at": 1754650000, "running": True, "exit_code": 0, "exited_at": 0,
+          "pty": False, "timed_out": False, "stdout_len": 4096, "stderr_len": 0}
+
+
+def sse(*frames):
+    """Encode (event, payload) pairs the way the control plane emits them."""
+    return b"".join(f"event: {e}\ndata: {json.dumps(p)}\n\n".encode() for e, p in frames)
+
+
+def proc_client(handler):
+    return Sandbox(make_client(handler), "sbx_1").process
+
+
+def test_process_start_never_sends_a_none():
+    """The null-serialization trap: an unset optional must be ABSENT, not null.
+    The API validates these with schemas that reject an explicit null, so a
+    stray None here 400s a call the caller made correctly."""
+    bodies = []
+
+    def handler(req):
+        bodies.append(json.loads(req.content))
+        return httpx.Response(201, json={"handle": HANDLE, "pid": 142, "pty": False})
+
+    proc = proc_client(handler)
+    proc.start(["sleep", "60"])
+    assert bodies[0] == {"cmd": ["sleep", "60"]}
+
+    proc.start("sleep 60", cwd="/workspace", env={"FOO": "bar"}, pty=True,
+               cols=120, rows=40, timeout_ms=0)
+    assert bodies[1] == {"cmd": "sleep 60", "cwd": "/workspace", "env": {"FOO": "bar"},
+                         "pty": True, "cols": 120, "rows": 40, "timeout_ms": 0}
+    assert all(None not in b.values() for b in bodies)
+
+
+def test_process_start_returns_a_live_handle():
+    """The create reply carries only handle/pid/pty. A fresh process must still
+    read as running (`if not p.running` was true for every process ever started
+    before that default), and `cmd` must be the argv the GUEST will run — the
+    API wraps a plain string in `sh -c`, so the handle says so too."""
+    dn = make_client(lambda req: httpx.Response(
+        201, json={"handle": HANDLE, "pid": 142, "pty": True}))
+    p = Sandbox(dn, "sbx_1").process.start("echo hi && ls", pty=True)
+    assert isinstance(p, Process)
+    assert (p.handle, p.pid, p.pty, p.running) == (HANDLE, 142, True, True)
+    assert p.cmd == ["sh", "-c", "echo hi && ls"]
+    # exit_code is meaningless while running — None, not the guest's placeholder 0.
+    assert p.exit_code is None
+
+
+def test_process_list_and_get_routes_and_exit_code():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path))
+        if req.url.path.endswith(HANDLE):
+            return httpx.Response(200, json={**RECORD, "running": False, "exit_code": 3,
+                                             "exited_at": 1754650009})
+        return httpx.Response(200, json={"procs": [RECORD]})
+
+    proc = proc_client(handler)
+    procs = proc.list()
+    assert [p.handle for p in procs] == [HANDLE]
+    assert procs[0].running and procs[0].exit_code is None
+    assert procs[0].cmd == ["python", "-m", "http.server"]
+
+    one = proc.get(HANDLE)
+    assert (one.running, one.exit_code, one.exited_at) == (False, 3, 1754650009)
+    assert seen == [("GET", "/v1/sandboxes/sbx_1/processes"), ("GET", PROC_ROUTE)]
+
+
+def test_process_logs_offsets_and_binary():
+    """Offsets are passed through untouched and base64 comes back as exact
+    bytes — the legacy exec path mangles non-UTF-8 into U+FFFD, which is the
+    whole reason this encoding exists."""
+    seen = []
+    raw = b"\xff\xfe\x00binary"
+
+    def handler(req):
+        seen.append(dict(req.url.params))
+        return httpx.Response(200, json={
+            "handle": HANDLE, "stdout": base64.b64encode(raw).decode(), "stderr": "",
+            "encoding": "base64", "stdout_offset": 4096, "stderr_offset": 0,
+            "stdout_dropped": 7, "stderr_dropped": 0, "running": True, "exit_code": 0})
+
+    p = Process(make_client(handler), "sbx_1", RECORD)
+    logs = p.logs(stdout_offset=100, stderr_offset=5, limit=1024, encoding="base64")
+    assert isinstance(logs, ProcessLogs)
+    assert seen[0] == {"stdout_offset": "100", "stderr_offset": "5",
+                       "limit": "1024", "encoding": "base64"}
+    assert logs.stdout == raw and logs.stderr == b""
+    assert logs.stdout_offset == 4096
+    # a HOLE, not a statistic: the caller has to be able to see it
+    assert logs.stdout_dropped == 7
+    assert logs.running and logs.exit_code is None
+
+
+def test_process_logs_text_is_str_and_limit_is_omitted_when_unset():
+    seen = []
+
+    def handler(req):
+        seen.append(dict(req.url.params))
+        return httpx.Response(200, json={
+            "stdout": "hello\n", "stderr": "warn\n", "encoding": "utf8",
+            "stdout_offset": 6, "stderr_offset": 5, "stdout_dropped": 0,
+            "stderr_dropped": 0, "running": False, "drained": True,
+            "exit_code": 0, "timed_out": True})
+
+    logs = Process(make_client(handler), "sbx_1", RECORD).logs()
+    assert "limit" not in seen[0]
+    assert logs.stdout == "hello\n" and logs.stderr == "warn\n"
+    assert logs.exit_code == 0 and logs.timed_out is True and logs.drained is True
+
+
+def test_process_stdin_text_vs_bytes_and_close():
+    bodies = []
+
+    def handler(req):
+        bodies.append(json.loads(req.content))
+        return httpx.Response(200, json={"written": 4, "closed": False})
+
+    p = Process(make_client(handler), "sbx_1", RECORD)
+    assert p.stdin("yes\n") == 4
+    assert bodies[0] == {"data": "yes\n", "encoding": "utf8", "close": False}
+    # bytes go base64 — a tarball or a PTY control byte is not valid UTF-8 and
+    # the text path would corrupt it
+    p.stdin(b"\x03", close=True)
+    assert bodies[1] == {"data": base64.b64encode(b"\x03").decode(),
+                         "encoding": "base64", "close": True}
+    p.close_stdin()
+    assert bodies[2] == {"data": "", "encoding": "base64", "close": True}
+
+
+def test_process_signal_group_is_omitted_unless_asked():
+    """group defaults to true IN THE GUEST — sending nothing keeps that single
+    source of truth, and signalling only the direct child would leave a shell's
+    real work running and reparented to PID 1."""
+    bodies = []
+
+    def handler(req):
+        bodies.append(json.loads(req.content))
+        return httpx.Response(200, json={"ok": True, "signal": 15})
+
+    p = Process(make_client(handler), "sbx_1", RECORD)
+    p.signal("SIGTERM")
+    assert bodies[0] == {"signal": "SIGTERM"}
+    p.signal(9, group=False)
+    assert bodies[1] == {"signal": 9, "group": False}
+
+
+def test_process_kill_and_resize_routes():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, json.loads(req.content) if req.content else None))
+        return httpx.Response(200, json={"ok": True})
+
+    p = Process(make_client(handler), "sbx_1", RECORD)
+    p.resize(120, 40)
+    p.kill()
+    assert seen == [("POST", f"{PROC_ROUTE}/resize", {"cols": 120, "rows": 40}),
+                    ("DELETE", PROC_ROUTE, None)]
+
+
+def test_process_wait_slices_the_server_side_wait():
+    """A single HTTP wait is capped at 55s; a longer budget is spent as
+    consecutive waits rather than dying at the 60s edge."""
+    waits = []
+
+    def handler(req):
+        waits.append(req.url.params["wait_ms"])
+        if len(waits) < 2:
+            return httpx.Response(200, json={**RECORD, "wait_timed_out": True})
+        return httpx.Response(200, json={**RECORD, "running": False, "exit_code": 0,
+                                         "wait_timed_out": False})
+
+    p = Process(make_client(handler), "sbx_1", RECORD).wait(timeout_ms=600_000)
+    assert waits[0] == "55000"
+    assert p.running is False and p.exit_code == 0 and p.wait_timed_out is False
+
+
+def test_process_wait_timeout_leaves_it_running():
+    dn = make_client(lambda req: httpx.Response(200, json={**RECORD, "wait_timed_out": True}))
+    p = Process(dn, "sbx_1", RECORD)
+    with pytest.raises(PlatinumTimeoutError) as ei:
+        p.wait(timeout_ms=0)
+    assert ei.value.code == "process_wait_timeout"
+    assert "NOT killed" in str(ei.value)
+    assert p.running is True
+
+
+# ── a signal death vs a deliberate exit(143) ───────────────────────────────
+#
+# The guest reports a signal death as BOTH exit_code 128+N and an explicit
+# `signal: N`, and the SDK used to drop the second half — the half that carries
+# the answer, because 128+N is ambiguous: a SIGTERMed process and one that
+# called exit(143) report the identical code.
+
+SIGTERMED = {**RECORD, "running": False, "exit_code": 143, "signal": 15,
+             "exited_at": 1754650009}
+CHOSE_143 = {**RECORD, "running": False, "exit_code": 143, "exited_at": 1754650009}
+
+
+def test_process_record_surfaces_the_signal_that_killed_it():
+    p = Process(make_client(lambda req: httpx.Response(200, json=SIGTERMED)),
+                "sbx_1", RECORD).refresh()
+    assert p.exit_code == 143 and p.exit_signal == 15
+    # the repr says "killed", because "exited(143)" is the ambiguous half
+    assert "signal 15" in repr(p)
+
+
+def test_process_normal_exit_carries_no_signal():
+    p = Process(make_client(lambda req: httpx.Response(
+        200, json={**RECORD, "running": False, "exit_code": 0})), "sbx_1", RECORD).refresh()
+    # None, not 0: nothing can be killed by signal 0, so a zero here would make
+    # `exit_signal is not None` true for every clean exit there has ever been.
+    assert p.exit_code == 0 and p.exit_signal is None
+
+
+def test_process_exit_143_is_distinguishable_from_a_sigterm():
+    killed = Process(make_client(lambda req: httpx.Response(200, json=SIGTERMED)),
+                     "sbx_1", RECORD).refresh()
+    chose = Process(make_client(lambda req: httpx.Response(200, json=CHOSE_143)),
+                    "sbx_1", RECORD).refresh()
+    # identical codes — only exit_signal separates the two deaths
+    assert killed.exit_code == chose.exit_code == 143
+    assert killed.exit_signal == 15 and chose.exit_signal is None
+
+
+def test_process_refresh_clears_a_stale_signal():
+    """A handle that was killed and is then looked at again after a record that
+    says otherwise must not keep reporting the kill."""
+    records = [SIGTERMED, {**RECORD, "running": False, "exit_code": 0}]
+    p = Process(make_client(lambda req: httpx.Response(200, json=records.pop(0))),
+                "sbx_1", RECORD)
+    assert p.refresh().exit_signal == 15
+    assert p.refresh().exit_signal is None
+
+
+def test_process_logs_carry_the_signal():
+    logs = Process(make_client(lambda req: httpx.Response(200, json={
+        "stdout": "bye\n", "stderr": "", "encoding": "utf8", "stdout_offset": 4,
+        "stderr_offset": 0, "stdout_dropped": 0, "stderr_dropped": 0,
+        "running": False, "exit_code": 143, "signal": 15})), "sbx_1", RECORD).logs()
+    assert logs.exit_code == 143 and logs.exit_signal == 15
+
+
+def test_process_stream_exit_event_carries_the_signal():
+    def killed(req):
+        return httpx.Response(200, content=sse(
+            ("exit", {"type": "exit", "exit_code": 143, "signal": 15,
+                      "stdout_offset": 0, "stderr_offset": 0})))
+
+    def chose(req):
+        return httpx.Response(200, content=sse(
+            ("exit", {"type": "exit", "exit_code": 143,
+                      "stdout_offset": 0, "stderr_offset": 0})))
+
+    ev = list(Process(make_client(killed), "sbx_1", RECORD).stream())[-1]
+    assert (ev.type, ev.exit_code, ev.exit_signal) == ("exit", 143, 15)
+    ev2 = list(Process(make_client(chose), "sbx_1", RECORD).stream())[-1]
+    assert (ev2.type, ev2.exit_code, ev2.exit_signal) == ("exit", 143, None)
+
+
+def test_async_process_reports_the_signal_identically():
+    """aio is a mirror, not a re-implementation — the record projection and the
+    stream decision table are shared, and this is the assertion that says so."""
+    async def main():
+        def handler(req):
+            if req.url.path.endswith("/stream"):
+                return httpx.Response(200, content=sse(
+                    ("exit", {"type": "exit", "exit_code": 143, "signal": 15,
+                              "stdout_offset": 0, "stderr_offset": 0})))
+            return httpx.Response(200, json=SIGTERMED)
+
+        async with make_async_client(handler) as adn:
+            p = await AsyncProcess(adn, "sbx_1", RECORD).refresh()
+            evs = [e async for e in p.stream()]
+        return p, evs
+
+    p, evs = run(main())
+    assert (p.exit_code, p.exit_signal) == (143, 15)
+    assert "signal 15" in repr(p)
+    assert (evs[-1].exit_code, evs[-1].exit_signal) == (143, 15)
+
+
+def test_process_stream_yields_chunks_then_exit():
+    body = sse(("stdout", {"type": "stdout", "data": "hi\n", "encoding": "utf8", "offset": 3}),
+               ("stderr", {"type": "stderr", "data": "e\n", "encoding": "utf8", "offset": 2}),
+               ("exit", {"type": "exit", "exit_code": 0, "stdout_offset": 3, "stderr_offset": 2}))
+    dn = make_client(lambda req: httpx.Response(200, content=b": keepalive\n\n" + body))
+    evs = list(Process(dn, "sbx_1", RECORD).stream())
+    assert [e.type for e in evs] == ["stdout", "stderr", "exit"]
+    assert isinstance(evs[0], ProcessEvent) and evs[0].data == "hi\n" and evs[0].offset == 3
+    assert evs[2].exit_code == 0
+    # the keepalive comment is not an event the caller has to filter out
+    assert all(e.type != "message" for e in evs)
+
+
+def test_process_stream_resumes_from_the_last_offset():
+    """A dropped connection must cost nothing: the next request starts at the
+    last absolute offset seen, so no byte is replayed and none is lost."""
+    params = []
+
+    def handler(req):
+        params.append(dict(req.url.params))
+        if len(params) == 1:
+            # output, then the connection ends WITHOUT a terminal event
+            return httpx.Response(200, content=sse(
+                ("stdout", {"type": "stdout", "data": "part1", "encoding": "utf8", "offset": 5})))
+        return httpx.Response(200, content=sse(
+            ("stdout", {"type": "stdout", "data": "part2", "encoding": "utf8", "offset": 10}),
+            ("exit", {"type": "exit", "exit_code": 0})))
+
+    evs = list(Process(make_client(handler), "sbx_1", RECORD).stream(stderr_offset=2))
+    assert [e.data for e in evs if e.type == "stdout"] == ["part1", "part2"]
+    assert params[0]["stdout_offset"] == "0" and params[0]["stderr_offset"] == "2"
+    assert params[1]["stdout_offset"] == "5" and params[1]["stderr_offset"] == "2"
+
+
+def test_process_stream_surfaces_dropped_bytes():
+    body = sse(("stdout", {"type": "stdout", "data": "tail", "encoding": "utf8",
+                           "offset": 900, "dropped": 42}),
+               ("exit", {"type": "exit", "exit_code": 0}))
+    dn = make_client(lambda req: httpx.Response(200, content=body))
+    evs = list(Process(dn, "sbx_1", RECORD).stream())
+    assert evs[0].dropped == 42
+
+
+def test_process_stream_binary_chunks_are_bytes():
+    body = sse(("stdout", {"type": "stdout", "data": base64.b64encode(b"\xff\x00").decode(),
+                           "encoding": "base64", "offset": 2}),
+               ("exit", {"type": "exit", "exit_code": 0}))
+    dn = make_client(lambda req: httpx.Response(200, content=body))
+    evs = list(Process(dn, "sbx_1", RECORD).stream(encoding="base64"))
+    assert evs[0].data == b"\xff\x00"
+
+
+# ── stream()/logs(): text is decoded HERE, never on the wire ───────────────
+#
+# "ab😀cd" with the emoji's four bytes cut down the middle. The control plane
+# calls Buffer.toString('utf8') on whatever it holds at that instant — one
+# ~100ms poll, or one 64 KiB window — so a character straddling that boundary
+# used to be decoded in halves and delivered as U+FFFD, with the bytes gone
+# before the JSON was written. Nothing downstream could undo it.
+SPLIT_WHOLE = "ab😀cd"
+SPLIT_A = SPLIT_WHOLE.encode()[:4]   # b'ab\xf0\x9f' — ends mid-character
+SPLIT_B = SPLIT_WHOLE.encode()[4:]   # b'\x98\x80cd' — begins mid-character
+
+
+def out_frame(data: bytes, offset: int, dropped: int = 0):
+    """One stdout SSE frame as the API sends it now: base64, absolute offset."""
+    return ("stdout", {"type": "stdout", "data": base64.b64encode(data).decode(),
+                       "encoding": "base64", "offset": offset, "dropped": dropped})
+
+
+def cap_frame(stdout_offset: int, stderr_offset: int = 0):
+    """The server's per-connection duration cap. NOT the end of the process."""
+    return ("end", {"type": "end", "reason": "max_duration",
+                    "stdout_offset": stdout_offset, "stderr_offset": stderr_offset})
+
+
+def test_process_stream_and_logs_always_ask_for_base64():
+    """Asking the API for text hands the UTF-8 decode to the layer that cuts the
+    buffer, which is the whole defect. The wire is base64 whatever the caller
+    asked to be HANDED — the default is still `str`."""
+    seen = []
+
+    def handler(req):
+        seen.append(dict(req.url.params))
+        if req.url.path.endswith("/stream"):
+            return httpx.Response(200, content=sse(("exit", {"type": "exit", "exit_code": 0})))
+        return httpx.Response(200, json={
+            "stdout": base64.b64encode("héllo".encode()).decode(), "stderr": "",
+            "encoding": "base64", "stdout_offset": 6, "stderr_offset": 0,
+            "stdout_dropped": 0, "stderr_dropped": 0, "running": False, "exit_code": 0})
+
+    p = Process(make_client(handler), "sbx_1", RECORD)
+    logs = p.logs()          # default encoding="utf8"
+    list(p.stream())         # default encoding="utf8"
+    assert [s["encoding"] for s in seen] == ["base64", "base64"]
+    assert logs.stdout == "héllo" and isinstance(logs.stdout, str)
+    # `encoding` describes what the CALLER is holding, not what crossed the wire
+    assert logs.encoding == "utf8"
+    assert p.logs(encoding="base64").stdout == "héllo".encode()
+
+
+def test_process_stream_reassembles_a_character_split_across_chunks():
+    """The defect, and the fix. Chunk one ends mid-emoji: its trailing bytes are
+    HELD until chunk two completes them, instead of each half being decoded on
+    its own into replacement characters."""
+    body = sse(out_frame(SPLIT_A, 4), out_frame(SPLIT_B, 8),
+               ("exit", {"type": "exit", "exit_code": 0, "stdout_offset": 8, "stderr_offset": 0}))
+    dn = make_client(lambda req: httpx.Response(200, content=body))
+    evs = [e for e in Process(dn, "sbx_1", RECORD).stream() if e.type == "stdout"]
+    assert all(isinstance(e.data, str) for e in evs)
+    assert "".join(e.data for e in evs) == SPLIT_WHOLE
+    # the partial is held, not guessed at: the emoji lands in the chunk that
+    # finished it, and the offsets are untouched either way
+    assert [e.data for e in evs] == ["ab", "😀cd"]
+    assert [e.offset for e in evs] == [4, 8]
+    # …and what the old per-chunk decode produced, for contrast — irrecoverably
+    old = SPLIT_A.decode("utf-8", "replace") + SPLIT_B.decode("utf-8", "replace")
+    assert "�" in old and old != SPLIT_WHOLE
+
+
+def test_process_stream_carries_the_decoder_across_a_reconnect():
+    """A resume asks for exactly the next byte, so a character split over the
+    SEAM of a dropped connection reassembles too — the decoder is per stream and
+    outlives the connection."""
+    params = []
+
+    def handler(req):
+        params.append(dict(req.url.params))
+        if len(params) == 1:
+            # ends mid-character AND without a terminal event (a proxy hang-up)
+            return httpx.Response(200, content=sse(out_frame(SPLIT_A, 4)))
+        return httpx.Response(200, content=sse(
+            out_frame(SPLIT_B, 8), ("exit", {"type": "exit", "exit_code": 0})))
+
+    evs = list(Process(make_client(handler), "sbx_1", RECORD).stream())
+    assert [e.type for e in evs] == ["stdout", "reconnect", "stdout", "exit"]
+    assert "".join(e.data for e in evs if e.type == "stdout") == SPLIT_WHOLE
+    assert params[1]["stdout_offset"] == "4"      # no rewind, no duplicate
+
+
+def test_process_stream_resets_the_decoder_across_a_hole():
+    """`dropped` means the bytes that would have completed the held character
+    were evicted. Gluing the far side of a hole onto them would invent a
+    character that never existed, so the decoder starts over."""
+    body = sse(out_frame(SPLIT_A, 4),
+               out_frame("x😀".encode(), 900, dropped=42),
+               ("exit", {"type": "exit", "exit_code": 0}))
+    dn = make_client(lambda req: httpx.Response(200, content=body))
+    evs = [e for e in Process(dn, "sbx_1", RECORD).stream() if e.type == "stdout"]
+    assert evs[0].data == "ab"
+    assert evs[1].data == "x😀" and evs[1].dropped == 42
+
+
+# ── stream(): the server's duration cap is a CONNECTION ending ─────────────
+
+
+def test_process_stream_continues_past_the_servers_duration_cap():
+    """The defect: the CP closes every stream at its ~30 min cap with an `end`
+    frame, and yielding it and returning truncated any longer tail — silently,
+    with no error anywhere and a `running` process still writing. The cap is a
+    connection ending, so the loop reopens at the offsets the frame carries."""
+    params = []
+
+    def handler(req):
+        params.append(dict(req.url.params))
+        if len(params) == 1:
+            return httpx.Response(200, content=sse(out_frame(b"first", 5), cap_frame(5, 2)))
+        return httpx.Response(200, content=sse(
+            out_frame(b"second", 11),
+            ("exit", {"type": "exit", "exit_code": 0, "stdout_offset": 11, "stderr_offset": 2})))
+
+    evs = list(Process(make_client(handler), "sbx_1", RECORD).stream(stderr_offset=2))
+    assert [e.type for e in evs] == ["stdout", "reconnect", "stdout", "exit"]
+    assert "".join(e.data for e in evs if e.type == "stdout") == "firstsecond"
+    # announced rather than silent — an invisible reconnect makes a hole in a
+    # log indistinguishable from a quiet process — and it cost no budget
+    assert evs[1].reason == "max_duration" and evs[1].attempt == 0
+    assert (evs[1].stdout_offset, evs[1].stderr_offset) == (5, 2)
+    # resumed from the `end` frame's own offsets: nothing replayed, nothing lost
+    assert params[1]["stdout_offset"] == "5" and params[1]["stderr_offset"] == "2"
+    assert evs[-1].exit_code == 0
+
+
+def test_process_stream_cap_never_spends_the_reconnect_budget():
+    """A stream that lives for hours crosses the cap dozens of times. If a
+    crossing cost an attempt, the budget would end the tail long before the
+    build did — proven here with NO budget at all."""
+    seen = []
+
+    def handler(req):
+        seen.append(dict(req.url.params))
+        if len(seen) <= 3:
+            return httpx.Response(200, content=sse(out_frame(b"x", len(seen)),
+                                                   cap_frame(len(seen))))
+        return httpx.Response(200, content=sse(("exit", {"type": "exit", "exit_code": 7})))
+
+    evs = list(Process(make_client(handler), "sbx_1", RECORD).stream(max_reconnects=0))
+    assert [e.type for e in evs].count("reconnect") == 3
+    assert all(e.attempt == 0 for e in evs if e.type == "reconnect")
+    assert evs[-1].type == "exit" and evs[-1].exit_code == 7
+    # every reconnect starts at the byte after the last one delivered
+    assert [s["stdout_offset"] for s in seen] == ["0", "1", "2", "3"]
+
+
+def test_process_stream_does_not_spin_on_an_instant_empty_cap():
+    """A continuation that costs no budget is only safe because a real cap
+    arrives after minutes. An `end` that comes back instantly and empty is
+    something upstream closing us, and trusting it would be an unthrottled
+    request loop that never gives up — so that one IS charged."""
+    calls = []
+
+    def handler(req):
+        calls.append(1)
+        return httpx.Response(200, content=sse(cap_frame(0)))
+
+    with pytest.raises(PlatinumConnectionError):
+        list(Process(make_client(handler), "sbx_1", RECORD).stream(max_reconnects=0))
+    assert len(calls) == 1
+
+
+def test_process_stream_exit_ends_the_iterator_at_once():
+    """`exit` is the only terminal event: the process is gone and its buffers
+    were drained. Nothing after it is read and no connection is reopened."""
+    calls = []
+
+    def handler(req):
+        calls.append(1)
+        return httpx.Response(200, content=sse(
+            ("exit", {"type": "exit", "exit_code": 3, "stdout_offset": 9, "stderr_offset": 0}),
+            out_frame(b"never", 14)))
+
+    evs = list(Process(make_client(handler), "sbx_1", RECORD).stream())
+    assert [e.type for e in evs] == ["exit"] and evs[0].exit_code == 3
+    assert len(calls) == 1
+
+
+def test_process_stream_stops_when_the_caller_stops():
+    """Breaking out of the loop closes the connection on the way out. An
+    abandoned stream is a poll against the guest every 100ms for as long as the
+    process lives, and a cap-driven reconnect must not outlive its reader."""
+    calls = []
+
+    def handler(req):
+        calls.append(1)
+        return httpx.Response(200, content=sse(out_frame(b"hi", 2), cap_frame(2)))
+
+    it = Process(make_client(handler), "sbx_1", RECORD).stream()
+    assert next(it).type == "stdout"
+    it.close()                       # exactly what `break` does to a generator
+    assert len(calls) == 1
+    with pytest.raises(StopIteration):
+        next(it)
+
+
+def test_async_process_stream_mirrors_the_decoder_and_the_cap():
+    """Both fixes, on the async client — which is a separate loop and could
+    quietly have kept either defect. The character here is split across the CAP
+    seam, so this pins both at once."""
+    params = []
+
+    def handler(req):
+        params.append(dict(req.url.params))
+        if len(params) == 1:
+            return httpx.Response(200, content=sse(out_frame(SPLIT_A, 4), cap_frame(4)))
+        return httpx.Response(200, content=sse(
+            out_frame(SPLIT_B, 8), ("exit", {"type": "exit", "exit_code": 0})))
+
+    async def main():
+        async with make_async_client(handler) as dn:
+            return [e async for e in AsyncProcess(dn, "sbx_1", RECORD).stream()]
+
+    evs = run(main())
+    assert [e.type for e in evs] == ["stdout", "reconnect", "stdout", "exit"]
+    assert "".join(e.data for e in evs if e.type == "stdout") == SPLIT_WHOLE
+    assert [s["encoding"] for s in params] == ["base64", "base64"]
+    assert params[1]["stdout_offset"] == "4"
+    assert evs[1].reason == "max_duration" and evs[1].attempt == 0
+
+
+def test_async_process_stream_stops_when_the_caller_stops():
+    """`aclose()` — what `break` inside `async for` does — ends it there."""
+    calls = []
+
+    def handler(req):
+        calls.append(1)
+        return httpx.Response(200, content=sse(out_frame(b"hi", 2), cap_frame(2)))
+
+    async def main():
+        async with make_async_client(handler) as dn:
+            it = AsyncProcess(dn, "sbx_1", RECORD).stream()
+            first = await it.__anext__()
+            await it.aclose()
+            return first
+
+    assert run(main()).type == "stdout"
+    assert len(calls) == 1
+
+
+def test_process_stream_gives_up_after_the_reconnect_budget():
+    """The control plane's `error` frame is a lost-contact report, so it is
+    retried like a dropped socket — but not forever."""
+    calls = []
+
+    def handler(req):
+        calls.append(1)
+        return httpx.Response(200, content=sse(
+            ("error", {"type": "error", "error": "lost contact with the in-VM agent"})))
+
+    with pytest.raises(PlatinumConnectionError) as ei:
+        list(Process(make_client(handler), "sbx_1", RECORD).stream(max_reconnects=0))
+    assert "lost contact" in str(ei.value)
+    assert len(calls) == 1
+
+
+def test_process_stream_does_not_retry_a_4xx():
+    """An agent too old for managed processes (409) or a stopped sandbox is a
+    verdict, not a blip — retrying it just multiplies the same error."""
+    calls = []
+
+    def handler(req):
+        calls.append(1)
+        return httpx.Response(409, json={"error": "in-VM agent predates managed processes",
+                                         "code": "managed_procs_unsupported"})
+
+    with pytest.raises(ConflictError) as ei:
+        list(Process(make_client(handler), "sbx_1", RECORD).stream())
+    assert ei.value.code == "managed_procs_unsupported"
+    assert len(calls) == 1
+
+
+def test_async_processes_mirror_the_sync_routes_and_bodies():
+    """Same routes, same bodies, awaited — checked, not assumed."""
+    sync_seen, async_seen = [], []
+
+    def rec(sink):
+        def handler(req):
+            params = dict(req.url.params)
+            # wait() spends its budget as slices of the REMAINING time, so the
+            # exact value counts wall-clock microseconds and would differ
+            # between the two runs for reasons that have nothing to do with
+            # mirroring. Its slicing is pinned by its own test above.
+            if "wait_ms" in params:
+                params["wait_ms"] = "<remaining>"
+            sink.append((req.method, req.url.path, params,
+                         json.loads(req.content) if req.content else None))
+            if req.url.path.endswith("/stream"):
+                return httpx.Response(200, content=sse(
+                    ("stdout", {"type": "stdout", "data": "x", "encoding": "utf8", "offset": 1}),
+                    ("exit", {"type": "exit", "exit_code": 0})))
+            if req.method == "POST" and req.url.path.endswith("/processes"):
+                return httpx.Response(201, json={"handle": HANDLE, "pid": 142, "pty": False})
+            if req.url.path.endswith("/processes"):
+                return httpx.Response(200, json={"procs": [RECORD]})
+            if req.url.path.endswith("/logs"):
+                return httpx.Response(200, json={
+                    "stdout": "o", "stderr": "", "encoding": "utf8", "stdout_offset": 1,
+                    "stderr_offset": 0, "stdout_dropped": 0, "stderr_dropped": 0,
+                    "running": False, "exit_code": 0})
+            if req.url.path.endswith("/stdin"):
+                return httpx.Response(200, json={"written": 1, "closed": False})
+            return httpx.Response(200, json={**RECORD, "running": False, "exit_code": 0})
+        return handler
+
+    def drive_sync():
+        sbx = Sandbox(make_client(rec(sync_seen)), "sbx_1")
+        p = sbx.process.start(["sleep", "60"], cwd="/workspace", timeout_ms=1000)
+        sbx.process.list()
+        sbx.process.get(HANDLE)
+        p.logs(stdout_offset=1)
+        list(p.stream())
+        p.stdin("y")
+        p.signal("SIGTERM")
+        p.resize(80, 24)
+        p.refresh()
+        p.wait(timeout_ms=1000)
+        p.kill()
+
+    async def drive_async():
+        async with make_async_client(rec(async_seen)) as adn:
+            sbx = AsyncSandbox(adn, "sbx_1")
+            p = await sbx.process.start(["sleep", "60"], cwd="/workspace", timeout_ms=1000)
+            await sbx.process.list()
+            await sbx.process.get(HANDLE)
+            await p.logs(stdout_offset=1)
+            [e async for e in p.stream()]
+            await p.stdin("y")
+            await p.signal("SIGTERM")
+            await p.resize(80, 24)
+            await p.refresh()
+            await p.wait(timeout_ms=1000)
+            await p.kill()
+
+    drive_sync()
+    run(drive_async())
+    assert sync_seen == async_seen
+
+
+def test_async_process_handle_mirrors_the_sync_one():
+    """The two Process handles are not reachable from the client without a live
+    API, so the reflection gates below never walk them. This is their mirror
+    check: same public members, same signatures, and awaitable on the async
+    side — a plain `def` twin would break every caller that awaits it."""
+    sync_p = Process(Platinum(token="x", api_url="http://127.0.0.1:1"), "sbx_1", RECORD)
+    async_p = AsyncProcess(AsyncPlatinum(token="x", api_url="http://127.0.0.1:1"), "sbx_1", RECORD)
+    gaps = []
+    for name in _public_members(sync_p):
+        sync_value = getattr(sync_p, name)
+        if not hasattr(async_p, name):
+            gaps.append(f"missing: Process.{name}")
+            continue
+        async_value = getattr(async_p, name)
+        if not callable(sync_value):
+            continue
+        if not (inspect.iscoroutinefunction(async_value) or inspect.isasyncgenfunction(async_value)):
+            gaps.append(f"AsyncProcess.{name} cannot be awaited")
+            continue
+        if inspect.signature(sync_value).parameters != inspect.signature(async_value).parameters:
+            gaps.append(f"AsyncProcess.{name} signature differs")
+    assert not gaps, gaps
+    # generator on one side, async generator on the other — same op, both usable
+    assert inspect.isgeneratorfunction(sync_p.stream)
+    assert inspect.isasyncgenfunction(async_p.stream)
 
 
 # Sync members whose async twin is spelled differently. Mapped rather than

@@ -19,6 +19,10 @@ import { audit as writeAudit } from '../audit';
 import { desc, inArray, ne, or } from 'drizzle-orm';
 import { mintHmacToken } from '../hmac';
 import { execInvm, statFile, listDir, deletePath, mkdir, readFile, readFileRange, writeFile, shareRequest, probeReadinessInvm } from '../invmAgent';
+import {
+  procStart, procList, procLogs, procStdin, procSignal, procKill, procResize, procWait,
+  isUnknownOpError, type ManagedProc, type ProcLogs,
+} from '../invmAgent';
 import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
@@ -57,6 +61,7 @@ import {
   sandboxSecretsRoute, parseAttachSpecs, resolveAttachSet, sandboxSecretsState,
   denySecretsMutation, type AttachSpec, type ResolvedAttach,
 } from './sandboxSecrets';
+import { sandboxAgentRoute } from './sandboxAgent';
 import { SecretInputError, bumpSecretsEpoch } from './secrets';
 import { mint as mintPlaceholder } from '../orgSecrets/placeholder';
 import { hostSupportsSecrets, SECRETS_WIRE_VERSION } from '../orgSecrets/lease';
@@ -380,6 +385,90 @@ const ExecBody = z.object({
     (v) => Array.isArray(v) ? v : ['sh', '-c', v],
   ),
   timeout_ms: z.number().int().min(100).max(300000).default(30000),
+});
+
+// ── managed processes: request bodies ───────────────────────────────────────
+//
+// Same `cmd` union as ExecBody on purpose — a caller moving a command from
+// /exec to /processes should not have to reshape it — but every other field
+// differs, because the two verbs mean different things. /exec runs a command
+// and holds the HTTP request open for its whole lifetime, SIGKILLing the
+// process group the instant it returns. /processes hands the process to the
+// guest agent's registry and returns immediately; the process then outlives
+// this request, this connection, and any number of client restarts.
+//
+// timeout_ms therefore defaults to 0 = NO timeout, which is the exact opposite
+// of ExecBody's 30s default and is deliberate: a managed process that silently
+// died at 30s would defeat the only reason to start one. A caller that wants a
+// deadline asks for one; the guest then SIGKILLs the group and marks the record
+// timed_out, which stays readable for the retention window.
+const ProcStartBody = z.object({
+  cmd: z.union([z.string().min(1), z.array(z.string()).min(1)]).transform(
+    (v) => Array.isArray(v) ? v : ['sh', '-c', v],
+  ),
+  cwd: z.string().min(1).max(4096).optional(),
+  // Object form, not the guest's KEY=VALUE array: it is the shape `envVars`
+  // already uses on create, and an object cannot express the one malformed
+  // entry ("FOO", no '=') that an array can. Converted at the call site.
+  env: z.record(z.string()).optional(),
+  pty: z.boolean().optional(),
+  // 1000 is not a terminal size anyone has, it is the point past which the
+  // number is certainly a bug; the guest's ioctl takes uint16 either way.
+  cols: z.number().int().min(1).max(1000).optional(),
+  rows: z.number().int().min(1).max(1000).optional(),
+  // Ceiling is 24h rather than /exec's 300s: this deadline is enforced inside
+  // the guest by the agent, not by an HTTP request anyone has to hold open, so
+  // the vsock deadline that caps /exec does not apply.
+  timeout_ms: z.number().int().min(0).max(86_400_000).default(0),
+});
+
+// 1 MiB per write. proc_stdin blocks in the guest until the child drains the
+// pipe, so an unbounded body is a request that parks for as long as the child
+// feels like not reading. A cap turns "the API hung" into "send it in chunks",
+// and 1 MiB is ~16× the default pipe buffer, so a cooperating reader is never
+// the one that hits it.
+const PROC_STDIN_MAX_BYTES = 1024 * 1024;
+const ProcStdinBody = z.object({
+  data: z.string().default(''),
+  // Text by default because that is what stdin is 99% of the time and base64ing
+  // "yes\n" is a papercut. base64 exists for the other 1%: a tarball being piped
+  // in, or a PTY control sequence that is not valid UTF-8. The wire to the guest
+  // is base64 either way — this only says how WE should read `data`.
+  encoding: z.enum(['utf8', 'base64']).default('utf8'),
+  // Closes the pipe AFTER the write, which is the only way to make an
+  // EOF-terminated reader (sort, cat, a REPL fed a script) finish. `data` may be
+  // empty, so "just close it" is one call.
+  close: z.boolean().default(false),
+});
+
+// Signals by number (what the guest takes) or by name (what a human writes).
+// Linux amd64/arm64 share these numbers; the guest is Linux-only, so there is
+// no architecture where this table is wrong for the platform it runs on.
+const SIGNALS: Record<string, number> = {
+  SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGABRT: 6, SIGFPE: 8, SIGKILL: 9,
+  SIGUSR1: 10, SIGSEGV: 11, SIGUSR2: 12, SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15,
+  SIGCHLD: 17, SIGCONT: 18, SIGSTOP: 19, SIGTSTP: 20, SIGWINCH: 28,
+};
+const ProcSignalBody = z.object({
+  signal: z.union([z.number().int().min(1).max(64), z.string().min(1).max(16)]).transform((v, ctx) => {
+    if (typeof v === 'number') return v;
+    const n = SIGNALS[v.toUpperCase().startsWith('SIG') ? v.toUpperCase() : `SIG${v.toUpperCase()}`];
+    if (!n) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: `unknown signal '${v}' — use a number or one of ${Object.keys(SIGNALS).join(', ')}` });
+      return z.NEVER;
+    }
+    return n;
+  }),
+  // Left OPTIONAL rather than defaulted to true, so the guest's own default
+  // (true, via a *bool) stays the single source of truth. group:true is what
+  // actually stops a shell that spawned children — signalling only the shell
+  // leaves the real work running and reparented to PID 1.
+  group: z.boolean().optional(),
+});
+
+const ProcResizeBody = z.object({
+  cols: z.number().int().min(1).max(1000),
+  rows: z.number().int().min(1).max(1000),
 });
 
 /**
@@ -1098,6 +1187,122 @@ async function loadRunning(c: any): Promise<any> {
   if (!sbx.internalIp) return c.json({ error: 'sandbox has no internal ip' }, 409);
   bumpActivity(sbx.id);
   return sbx;
+}
+
+// ── managed-process plumbing (the /processes/* family) ─────────────────────
+//
+// Every /processes route needs the same four answers before it may speak to the
+// guest, and they are the SAME four /exec needs: does this caller own the row,
+// is it alive, is it flooding, and has the user just proved they are here. So
+// this mirrors /exec's guards exactly rather than loadRunning's — same
+// loadSbxCached read (a process stream polls; a DB round trip per poll would be
+// silly), same execFlood bucket (`exec:<id>`, shared on purpose: proc_* and exec
+// are the same vsock channel through the same host-agent, and splitting the
+// buckets would let a caller draw double the RPC budget by alternating verbs),
+// same bumpActivity.
+//
+// Returns the loaded row, or the Response the caller must return unchanged.
+async function loadProcTarget(c: any): Promise<{ sbx: any; auth: AuthCtx; id: string } | Response> {
+  const { sbx, auth, id } = await loadSbxCached(c);
+  if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+  if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
+  if (execFlood(id, auth)) return c.json({ error: 'exec rate limit exceeded for this sandbox' }, 429);
+  bumpActivity(id);
+  return { sbx, auth, id };
+}
+
+// Handles are opaque to the control plane — the guest mints them (`p_<16 hex>`,
+// unique per agent boot) and is the only thing that interprets them. We still
+// shape-check before spending a vsock round trip, so a typo is an instant 400
+// rather than a 404 the guest had to be woken up to produce, and so nothing that
+// is not a handle ever reaches the RPC frame. Deliberately LOOSER than the exact
+// 16 hex the guest emits today: a future widening of the id space must not need
+// a control-plane deploy before it is usable.
+const PROC_HANDLE_RE = /^p_[0-9a-fA-F]{8,64}$/;
+function procHandleOr400(c: any): string | Response {
+  const h = c.req.param('handle') ?? '';
+  if (!PROC_HANDLE_RE.test(h)) {
+    return err(c, 400, 'bad_request', `invalid process handle — expected the p_… value returned by POST /processes, got '${h.slice(0, 64)}'`);
+  }
+  return h;
+}
+
+// SSE tail tuning. The floor is 100ms because that is where a scrolling build
+// log stops reading as "polled" to a human; the ceiling is 1s because an idle
+// process must not cost ten RPCs a second for hours. 1.5× decay reaches the
+// ceiling in ~6 quiet polls (~2s), so the first silence after a burst is still
+// covered at near-full rate.
+const PROC_STREAM_MIN_MS = 100;
+const PROC_STREAM_MAX_MS = 1000;
+// Matches the guest's default per-stream cap. A larger window would just move
+// the same bytes in fewer, lumpier frames.
+const PROC_STREAM_LIMIT = 64 * 1024;
+// Well under the 30-60s idle timeout of every proxy in the path (Bun, nginx,
+// Cloudflare), and far enough apart that it is invisible in the RPC budget.
+const PROC_STREAM_KEEPALIVE_MS = 15_000;
+// One transient RPC failure is a resume rebinding a vsock listener; five in a
+// row is a guest that is not coming back.
+const PROC_STREAM_MAX_FAILURES = 5;
+// Bun aborts an otherwise-idle request at 60s. Keep one blocking wait slice
+// below that edge; SDKs spend longer caller budgets as consecutive slices.
+const PROC_HTTP_WAIT_MAX_MS = 55_000;
+
+// Guest env is a KEY=VALUE array. NUL is rejected rather than truncated because
+// execve's environ is NUL-terminated: a value containing one would silently
+// deliver a PREFIX of what the caller asked for, which is the kind of bug that
+// is found months later in a credential that "sometimes" doesn't work.
+const GUEST_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/** The guest said `ok:false`. Turn its error string into the right status.
+ *
+ *  The mapping is by MESSAGE because the wire has no error codes — the strings
+ *  come from hosts/invm-agent/cmd/invm-agent/procmgr.go and are matched on a
+ *  distinctive fragment, so a reworded message degrades to the generic default
+ *  (a 502) instead of being mapped to something wrong. The one case that must
+ *  never be a 500 is `unknown op:`: nothing is broken there, the request reached
+ *  a healthy guest that predates the verb, and answering 500 would page an
+ *  operator for a template that just needs rebuilding.
+ *
+ *  `fallback` lets proc_start report a failed fork as the client error it
+ *  usually is (`no such file or directory`) instead of a bad-gateway. */
+function procError(
+  c: any,
+  r: { ok?: boolean; error?: string },
+  fallback: { status: 400 | 502; code: string } = { status: 502, code: 'guest_error' },
+): Response {
+  const msg = (r.error ?? 'the guest agent rejected the request').trim();
+  if (isUnknownOpError(r)) {
+    return err(c, 409, 'managed_procs_unsupported',
+      "this sandbox's in-VM agent predates managed processes, so /processes is not available on it — "
+      + 'rebuild the template (or upgrade the agent in this guest) to use it. /exec is unaffected.',
+      { agent_error: msg });
+  }
+  if (msg.includes('unknown handle'))        return err(c, 404, 'process_not_found', 'no such process in this sandbox — it may have been garbage-collected after the retention window, or started before the last VM stop');
+  if (msg.includes('process not running'))   return err(c, 409, 'process_not_running', msg);
+  if (msg.includes('registry full'))         return err(c, 409, 'process_limit_reached', `${msg} — kill or wait out a running process first`);
+  if (msg.includes('not a pty'))             return err(c, 409, 'not_a_pty', 'this process was not started with pty:true, so it has no window size to resize');
+  if (msg.includes('stdin closed'))          return err(c, 409, 'stdin_closed', msg);
+  if (msg.includes('cwd not a directory') || msg.includes('empty cmd')
+      || msg.includes('invalid signal') || msg.includes('invalid size')
+      || msg.includes('must be base64')) {
+    return err(c, 400, 'bad_request', msg);
+  }
+  return err(c, fallback.status, fallback.code, msg);
+}
+
+/** The RPC never got an answer. Distinguished from procError above because the
+ *  two mean opposite things to a caller: procError is "the guest considered your
+ *  request and refused it", this is "we do not know whether the guest saw it".
+ *  A timeout in particular must not read as a failure to start — a proc_start
+ *  that timed out on the reply may have forked anyway, and GET /processes is how
+ *  the caller finds out. */
+function guestTransportError(c: any, e: any): Response {
+  const msg = String(e?.message ?? e);
+  if (/timeout|timed out|deadline|abort/i.test(msg)) {
+    return err(c, 504, 'guest_timeout',
+      `the in-VM agent did not answer in time — the operation may still have taken effect; list the sandbox's processes to check (${msg})`);
+  }
+  return err(c, 502, 'guest_unreachable', `could not reach the in-VM agent: ${msg}`);
 }
 
 // Wraps the 6 /share/* endpoints: loadSbx → 404 → (bump on writes) →
@@ -2657,6 +2862,485 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!cmd) return c.json({ error: 'exec timed out (host agent not responding)' }, 504);
     await audit(auth, 'sandbox.exec', id, c);
     return c.json({ result: cmd.result, error: cmd.errorMessage });
+  })
+
+  // ── managed processes ──────────────────────────────────────────────────
+  //
+  //   POST   /:id/processes                  start one, return immediately
+  //   GET    /:id/processes                  list (incl. exited-but-retained)
+  //   GET    /:id/processes/:handle          one record (?wait_ms= to block)
+  //   GET    /:id/processes/:handle/logs     offset-addressed read
+  //   POST   /:id/processes/:handle/stdin    write, optionally close
+  //   POST   /:id/processes/:handle/signal   signal the group or the child
+  //   POST   /:id/processes/:handle/resize   PTY window size
+  //   DELETE /:id/processes/:handle          SIGKILL; the record is retained
+  //   GET    /:id/processes/:handle/stream   SSE tail
+  //
+  // The gap this closes: /exec is the only way to run anything, and it kills the
+  // process group when the RPC returns. So `npm run dev`, a training run, or any
+  // server the caller wants to keep has to be daemonized by hand (`setsid nohup
+  // … &`), after which its output goes nowhere the API can reach and its exit
+  // code is lost. Managed processes are owned by the guest agent's registry
+  // instead of by a socket: start returns in milliseconds, the process keeps
+  // running, output accumulates in a bounded ring buffer, and every read is by
+  // ABSOLUTE offset — so a client that crashes, redeploys or roams networks
+  // resumes exactly where it stopped instead of re-reading or losing a window.
+  //
+  // Wire contract: docs/internal/guest-proc-protocol.md. Every route here is a
+  // thin, typed pass-through to one verb; the guest owns the semantics.
+  .post('/:id/processes', async (c) => {
+    const t = await loadProcTarget(c);
+    if (t instanceof Response) return t;
+    const { sbx, auth, id } = t;
+    let body: z.infer<typeof ProcStartBody>;
+    try { body = ProcStartBody.parse(await c.req.json()); }
+    catch (e: any) { return err(c, 400, 'bad_request', e?.errors?.[0]?.message ?? 'invalid body'); }
+
+    // cwd goes through the same sanitiser as the file routes: `..` is refused
+    // rather than resolved. The guest is jailed to the VM either way, so this is
+    // least-privilege inside the box (don't let /workspace reach /root by
+    // accident), not a host-escape defence.
+    let cwd: string | undefined;
+    if (body.cwd !== undefined) {
+      try { cwd = sanitiseGuestPath(body.cwd, '/'); }
+      catch (e: any) { return err(c, 400, 'bad_request', `cwd: ${e.message}`); }
+    }
+
+    // Sandbox envVars are injected the same way /exec injects them, and for the
+    // same reason: env set at create time silently not reaching a command is a
+    // surprising, hard-to-debug DX bug. The difference is that proc_start takes
+    // env natively, so this is a field rather than /exec's `env --` argv prefix
+    // — the caller's argv is untouched and `cmd[0]` stays what they asked for.
+    // Request env wins over the sandbox's, so a caller can override per process.
+    const merged: Record<string, string> = { ...((sbx as any).envVars ?? {}), ...(body.env ?? {}) };
+    const env: string[] = [];
+    for (const [k, v] of Object.entries(merged)) {
+      if (!GUEST_ENV_KEY_RE.test(k)) return err(c, 400, 'bad_request', `invalid env var key: ${k}`);
+      if (typeof v !== 'string')     return err(c, 400, 'bad_request', `invalid env var value for ${k}`);
+      if (k.includes('\0') || v.includes('\0')) return err(c, 400, 'bad_request', `env var ${k} contains a NUL byte`);
+      env.push(`${k}=${v}`);
+    }
+
+    let r: Awaited<ReturnType<typeof procStart>>;
+    try {
+      r = await procStart(sbx.id, {
+        cmd: body.cmd,
+        ...(cwd !== undefined ? { cwd } : {}),
+        ...(env.length ? { env } : {}),
+        ...(body.pty !== undefined ? { pty: body.pty } : {}),
+        ...(body.cols !== undefined ? { cols: body.cols } : {}),
+        ...(body.rows !== undefined ? { rows: body.rows } : {}),
+        // 0 is the guest's own "no timeout"; send it explicitly so the value in
+        // the frame always matches the value the API validated.
+        timeoutMs: body.timeout_ms,
+      });
+    } catch (e: any) { return guestTransportError(c, e); }
+    // A fork that failed (`no such file or directory`, exit 127) is the caller's
+    // mistake, not a bad gateway — hence the 400 fallback.
+    if (!r.ok) return procError(c, r, { status: 400, code: 'process_start_failed' });
+
+    fireForget('audit', audit(auth, 'sandbox.proc_start', id, c));
+    // 201: this created a server-side resource with its own URL, and every other
+    // create in this file (sandbox, clone, snapshot) answers 201 too.
+    return c.json({ handle: r.handle, pid: r.pid, pty: body.pty === true }, 201);
+  })
+
+  // GET /:id/processes — every record the registry holds, INCLUDING exited ones
+  // still inside the retention window (PT_PROC_RETAIN_SEC, default 600s). That
+  // inclusion is the feature: a client that was offline when a process finished
+  // still finds its exit code and its final logs here instead of learning only
+  // that the process is gone.
+  .get('/:id/processes', async (c) => {
+    const t = await loadProcTarget(c);
+    if (t instanceof Response) return t;
+    let r: Awaited<ReturnType<typeof procList>>;
+    try { r = await procList(t.sbx.id); }
+    catch (e: any) { return guestTransportError(c, e); }
+    if (!r.ok) return procError(c, r);
+    return c.json({ procs: r.procs ?? [] });
+  })
+
+  // GET /:id/processes/:handle — one record.
+  //
+  // ?wait_ms=N blocks server-side until the process exits or N ms elapse (the
+  // route caps the wait below the 60s HTTP edge). It exists so "run this and tell me when it is
+  // done" is one request instead of a client-side poll loop, which at any sane
+  // interval is both slower to notice the exit AND more vsock traffic.
+  //
+  // The reply carries `wait_timed_out`, deliberately NOT named `timed_out`: the
+  // record's own `timed_out` means the PROCESS hit its deadline and was killed,
+  // while this means the WAIT gave up and the process is still running. Fusing
+  // the two would let a caller conclude a healthy long build had been killed.
+  .get('/:id/processes/:handle', async (c) => {
+    const t = await loadProcTarget(c);
+    if (t instanceof Response) return t;
+    const handle = procHandleOr400(c);
+    if (typeof handle !== 'string') return handle;
+
+    const waitRaw = c.req.query('wait_ms');
+    let waitTimedOut: boolean | undefined;
+    if (waitRaw !== undefined) {
+      const waitMs = Number(waitRaw);
+      if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > PROC_HTTP_WAIT_MAX_MS) {
+        return err(c, 400, 'bad_request', `wait_ms must be an integer between 0 and ${PROC_HTTP_WAIT_MAX_MS}`);
+      }
+      let w: Awaited<ReturnType<typeof procWait>>;
+      try { w = await procWait(t.sbx.id, handle, waitMs); }
+      catch (e: any) { return guestTransportError(c, e); }
+      if (!w.ok) return procError(c, w);
+      waitTimedOut = w.timed_out === true;
+    }
+
+    let r: Awaited<ReturnType<typeof procList>>;
+    try { r = await procList(t.sbx.id); }
+    catch (e: any) { return guestTransportError(c, e); }
+    if (!r.ok) return procError(c, r);
+    const found = (r.procs ?? []).find((p: ManagedProc) => p.handle === handle);
+    if (!found) {
+      return err(c, 404, 'process_not_found',
+        'no such process in this sandbox — it may have been garbage-collected after the retention window, or started before the last VM stop');
+    }
+    return c.json(waitTimedOut === undefined ? found : { ...found, wait_timed_out: waitTimedOut });
+  })
+
+  // GET /:id/processes/:handle/logs?stdout_offset=&stderr_offset=&limit=
+  //
+  // Offsets are ABSOLUTE byte counts since the process started, not positions in
+  // a buffer: send back the `stdout_offset`/`stderr_offset` you were given and
+  // you continue at exactly the next byte. Starting from 0 replays whatever the
+  // ring still holds.
+  //
+  // `*_dropped` is a HOLE, not a statistic. Non-zero means the ring evicted that
+  // many bytes before this read reached them (the reader fell behind, or the
+  // process out-wrote the 256 KiB default buffer), so the returned data begins
+  // at offset + dropped and a UI that concatenates without saying so is quietly
+  // showing a log that never existed. Surface it.
+  //
+  // Payloads are UTF-8 text by default because that is what a caller wants to
+  // put on a screen. ?encoding=base64 returns the exact bytes: process output is
+  // arbitrary, and text decoding replaces every invalid sequence with U+FFFD —
+  // fine for a log line, silently destructive for a tarball or a UTF-16 file.
+  .get('/:id/processes/:handle/logs', async (c) => {
+    const t = await loadProcTarget(c);
+    if (t instanceof Response) return t;
+    const handle = procHandleOr400(c);
+    if (typeof handle !== 'string') return handle;
+
+    const num = (name: string, dflt: number, max: number): number | Response => {
+      const raw = c.req.query(name);
+      if (raw === undefined) return dflt;
+      const v = Number(raw);
+      if (!Number.isInteger(v) || v < 0 || v > max) return err(c, 400, 'bad_request', `${name} must be an integer between 0 and ${max}`);
+      return v;
+    };
+    // Number.MAX_SAFE_INTEGER as the offset ceiling: these are lifetime byte
+    // counts, so any real value fits, and the bound exists only to keep a
+    // garbage query out of the RPC frame.
+    const stdoutOffset = num('stdout_offset', 0, Number.MAX_SAFE_INTEGER);
+    if (typeof stdoutOffset !== 'number') return stdoutOffset;
+    const stderrOffset = num('stderr_offset', 0, Number.MAX_SAFE_INTEGER);
+    if (typeof stderrOffset !== 'number') return stderrOffset;
+    // 4 MiB is the guest's own hard cap; asking for more is clamped there, so we
+    // reject above it rather than let the caller believe they got everything.
+    const limit = num('limit', 65536, 4 * 1024 * 1024);
+    if (typeof limit !== 'number') return limit;
+    const encoding = c.req.query('encoding') ?? 'utf8';
+    if (encoding !== 'utf8' && encoding !== 'base64') return err(c, 400, 'bad_request', "encoding must be 'utf8' or 'base64'");
+
+    let r: ProcLogs;
+    try { r = await procLogs(t.sbx.id, handle, { offset: stdoutOffset, stderrOffset, limit }); }
+    catch (e: any) { return guestTransportError(c, e); }
+    if (!r.ok) return procError(c, r);
+    return c.json({
+      handle,
+      stdout: r.stdout.toString(encoding),
+      stderr: r.stderr.toString(encoding),
+      encoding,
+      stdout_offset: r.stdout_offset,
+      stderr_offset: r.stderr_offset,
+      stdout_dropped: r.stdout_dropped,
+      stderr_dropped: r.stderr_dropped,
+      running: r.running,
+      ...(r.drained !== undefined ? { drained: r.drained } : {}),
+      exit_code: r.exit_code,
+      ...(r.timed_out !== undefined ? { timed_out: r.timed_out } : {}),
+      // Only on a signal death. The record routes already carry this; omitting
+      // it here made the same process look like a plain exit(143) depending on
+      // which endpoint you asked, which is exactly the ambiguity the guest
+      // added the field to remove.
+      ...(r.signal !== undefined ? { signal: r.signal } : {}),
+    });
+  })
+
+  // POST /:id/processes/:handle/stdin  {data, encoding?, close?}
+  // In PTY mode the bytes go to the PTY master, so this is also how keystrokes
+  // and control characters (^C, ^D) are delivered.
+  .post('/:id/processes/:handle/stdin', async (c) => {
+    const t = await loadProcTarget(c);
+    if (t instanceof Response) return t;
+    const handle = procHandleOr400(c);
+    if (typeof handle !== 'string') return handle;
+    let body: z.infer<typeof ProcStdinBody>;
+    try { body = ProcStdinBody.parse(await c.req.json()); }
+    catch (e: any) { return err(c, 400, 'bad_request', e?.errors?.[0]?.message ?? 'invalid body'); }
+
+    // Decode BEFORE the size check so the cap is on the bytes that actually
+    // reach the pipe, not on their base64 inflation (which would let a 1 MiB
+    // write through as ~750 KiB and reject a legal one at ~1.33 MiB).
+    const data = Buffer.from(body.data, body.encoding === 'base64' ? 'base64' : 'utf8');
+    if (data.length > PROC_STDIN_MAX_BYTES) {
+      return err(c, 413, 'payload_too_large',
+        `stdin write is ${data.length} bytes, over the ${PROC_STDIN_MAX_BYTES}-byte per-call limit — send it in chunks`);
+    }
+    if (data.length === 0 && !body.close) {
+      return err(c, 400, 'bad_request', 'nothing to do: send `data`, or `close: true` to close stdin');
+    }
+
+    let r: Awaited<ReturnType<typeof procStdin>>;
+    try { r = await procStdin(t.sbx.id, handle, data, body.close); }
+    catch (e: any) { return guestTransportError(c, e); }
+    if (!r.ok) return procError(c, r);
+    fireForget('audit', audit(t.auth, 'sandbox.proc_stdin', t.id, c));
+    return c.json({ written: r.written ?? 0, closed: body.close });
+  })
+
+  // POST /:id/processes/:handle/signal  {signal, group?}
+  // Numeric or by name ("SIGTERM"/"TERM"). group defaults to true IN THE GUEST
+  // and is only forwarded when the caller says otherwise.
+  .post('/:id/processes/:handle/signal', async (c) => {
+    const t = await loadProcTarget(c);
+    if (t instanceof Response) return t;
+    const handle = procHandleOr400(c);
+    if (typeof handle !== 'string') return handle;
+    let body: z.infer<typeof ProcSignalBody>;
+    try { body = ProcSignalBody.parse(await c.req.json()); }
+    catch (e: any) { return err(c, 400, 'bad_request', e?.errors?.[0]?.message ?? 'invalid body'); }
+
+    let r: Awaited<ReturnType<typeof procSignal>>;
+    try { r = await procSignal(t.sbx.id, handle, body.signal, body.group); }
+    catch (e: any) { return guestTransportError(c, e); }
+    if (!r.ok) return procError(c, r);
+    fireForget('audit', audit(t.auth, 'sandbox.proc_signal', t.id, c));
+    return c.json({ ok: true, signal: body.signal });
+  })
+
+  // POST /:id/processes/:handle/resize  {cols, rows}  — PTY processes only.
+  .post('/:id/processes/:handle/resize', async (c) => {
+    const t = await loadProcTarget(c);
+    if (t instanceof Response) return t;
+    const handle = procHandleOr400(c);
+    if (typeof handle !== 'string') return handle;
+    let body: z.infer<typeof ProcResizeBody>;
+    try { body = ProcResizeBody.parse(await c.req.json()); }
+    catch (e: any) { return err(c, 400, 'bad_request', e?.errors?.[0]?.message ?? 'invalid body'); }
+
+    let r: Awaited<ReturnType<typeof procResize>>;
+    try { r = await procResize(t.sbx.id, handle, body.cols, body.rows); }
+    catch (e: any) { return guestTransportError(c, e); }
+    if (!r.ok) return procError(c, r);
+    fireForget('audit', audit(t.auth, 'sandbox.proc_resize', t.id, c));
+    return c.json({ ok: true, cols: body.cols, rows: body.rows });
+  })
+
+  // DELETE /:id/processes/:handle — SIGKILL the group.
+  //
+  // The record is RETAINED, not deleted: the caller can still read the final
+  // logs and the exit code afterwards, which is what makes this safe to call
+  // when you are not sure whether the process already finished. Idempotent — a
+  // second delete is still 200.
+  .delete('/:id/processes/:handle', async (c) => {
+    const t = await loadProcTarget(c);
+    if (t instanceof Response) return t;
+    const handle = procHandleOr400(c);
+    if (typeof handle !== 'string') return handle;
+    let r: Awaited<ReturnType<typeof procKill>>;
+    try { r = await procKill(t.sbx.id, handle); }
+    catch (e: any) { return guestTransportError(c, e); }
+    if (!r.ok) return procError(c, r);
+    await audit(t.auth, 'sandbox.proc_kill', t.id, c);
+    return c.json({ ok: true, handle });
+  })
+
+  // GET /:id/processes/:handle/stream — Server-Sent Events tail.
+  //
+  // The control plane polls proc_logs on this side of the vsock and pushes what
+  // it finds, so the client holds ONE connection instead of running its own
+  // poll loop across the internet. Events:
+  //
+  //     event: stdout | stderr   data: {"type":…,"data":…,"offset":…,"dropped":…}
+  //     event: exit              data: {"type":"exit","exit_code":0,…}
+  //     event: error             data: {"type":"error","error":…}
+  //     : keepalive              (comment, ~15s while idle)
+  //
+  // `offset` on each chunk is the ABSOLUTE offset of the byte AFTER it, i.e.
+  // exactly the value to hand to /logs?stdout_offset= to resume — so a dropped
+  // connection is recovered with a single request and no duplicated bytes.
+  //
+  // The poll interval starts fast and backs off: ~100ms while output is flowing
+  // (a build's log feels live), decaying by 1.5× to 1s when the process is
+  // quiet, so an idle overnight process costs one RPC a second instead of ten.
+  //
+  // TERMINATION is the part that has to be exactly right, because a leaked loop
+  // here is an RPC every 100ms against a guest for as long as the process lives:
+  //   1. the process exits AND both streams have been drained → `exit`, return;
+  //   2. the client disconnects → the abort listener wakes the sleep and returns
+  //      on the next check (never up to a full interval late);
+  //   3. a write fails (the client vanished without a clean abort) → return;
+  //   4. consecutive RPC failures → `error`, return, rather than hammering a
+  //      guest that is gone;
+  //   5. a hard cap (30 min default, ?max_seconds=) → `end`, return.
+  // There is no path that continues the loop without passing one of those.
+  .get('/:id/processes/:handle/stream', async (c) => {
+    const t = await loadProcTarget(c);
+    if (t instanceof Response) return t;
+    const handle = procHandleOr400(c);
+    if (typeof handle !== 'string') return handle;
+    const encoding = c.req.query('encoding') ?? 'utf8';
+    if (encoding !== 'utf8' && encoding !== 'base64') return err(c, 400, 'bad_request', "encoding must be 'utf8' or 'base64'");
+    const maxSeconds = Math.max(5, Math.min(parseInt(c.req.query('max_seconds') ?? '1800') || 1800, 1800));
+    const startOffset = (name: string): number => {
+      const v = Number(c.req.query(name) ?? '0');
+      return Number.isInteger(v) && v >= 0 ? v : 0;
+    };
+    let stdoutOffset = startOffset('stdout_offset');
+    let stderrOffset = startOffset('stderr_offset');
+
+    // The FIRST poll happens before the stream opens, so an old guest and a bad
+    // handle come back as a real 409/404 with a body. Once streamSSE has
+    // answered 200 the status is spent, and the only way left to report "your
+    // template is too old" is an error event inside a stream the client has
+    // already been told is fine.
+    let first: ProcLogs;
+    try { first = await procLogs(t.sbx.id, handle, { offset: stdoutOffset, stderrOffset, limit: PROC_STREAM_LIMIT }); }
+    catch (e: any) { return guestTransportError(c, e); }
+    if (!first.ok) return procError(c, first);
+
+    const { streamSSE } = await import('hono/streaming');
+    return streamSSE(c, async (stream) => {
+      let seq = 0;
+      let aborted = false;
+      // ONE abort subscriber for the whole stream, which then wakes whatever
+      // sleep is in flight. Registering a listener per nap would accumulate
+      // ~1800 of them over a 30-minute stream — a slow leak in the code whose
+      // entire job is not to leak.
+      let wake: (() => void) | null = null;
+      stream.onAbort(() => { aborted = true; wake?.(); });
+      const nap = (ms: number) => new Promise<void>((resolve) => {
+        const timer = setTimeout(() => { wake = null; resolve(); }, ms);
+        wake = () => { clearTimeout(timer); wake = null; resolve(); };
+      });
+      // Returns false when the write failed, which means the client is gone by
+      // a route that never fired onAbort (a killed curl, a proxy hang-up). The
+      // caller must stop the loop on false.
+      const emit = async (event: string, payload: Record<string, unknown>): Promise<boolean> => {
+        try { await stream.writeSSE({ event, id: String(++seq), data: JSON.stringify(payload) }); return true; }
+        catch { aborted = true; return false; }
+      };
+
+      const deadline = Date.now() + maxSeconds * 1000;
+      let interval = PROC_STREAM_MIN_MS;
+      let failures = 0;
+      let lastKeepalive = Date.now();
+      let poll: ProcLogs | null = first;
+
+      while (true) {
+        if (aborted || stream.aborted || stream.closed) return;
+        if (Date.now() >= deadline) {
+          await emit('end', { type: 'end', reason: 'max_duration', stdout_offset: stdoutOffset, stderr_offset: stderrOffset });
+          return;
+        }
+        if (!poll) {
+          // Opening the SSE response was one admission, not a lifetime pass.
+          // Every subsequent guest read consumes the same per-sandbox bucket as
+          // /exec and /logs. A busy stream backs off instead of multiplying
+          // unmetered vsock traffic per viewer.
+          if (execFlood(t.id, t.auth)) {
+            interval = PROC_STREAM_MAX_MS;
+            await nap(interval);
+            continue;
+          }
+          bumpActivity(t.id);
+          try {
+            poll = await procLogs(t.sbx.id, handle, { offset: stdoutOffset, stderrOffset, limit: PROC_STREAM_LIMIT });
+            failures = 0;
+          } catch (e: any) {
+            // A single blip (agent rebinding its listener after a resume, a
+            // host-agent restart) must not end a stream the caller expects to
+            // survive one. Several in a row means it is not coming back.
+            if (++failures >= PROC_STREAM_MAX_FAILURES) {
+              await emit('error', { type: 'error', error: `lost contact with the in-VM agent: ${String(e?.message ?? e)}` });
+              return;
+            }
+            await nap(interval);
+            continue;
+          }
+        }
+        if (!poll.ok) {
+          await emit('error', { type: 'error', error: poll.error ?? 'the guest agent rejected the read' });
+          return;
+        }
+
+        let produced = 0;
+        if (poll.stdout.length) {
+          produced += poll.stdout.length;
+          if (!await emit('stdout', {
+            type: 'stdout', data: poll.stdout.toString(encoding), encoding,
+            offset: poll.stdout_offset,
+            ...(poll.stdout_dropped ? { dropped: poll.stdout_dropped } : {}),
+          })) return;
+        }
+        if (poll.stderr.length) {
+          produced += poll.stderr.length;
+          if (!await emit('stderr', {
+            type: 'stderr', data: poll.stderr.toString(encoding), encoding,
+            offset: poll.stderr_offset,
+            ...(poll.stderr_dropped ? { dropped: poll.stderr_dropped } : {}),
+          })) return;
+        }
+        stdoutOffset = poll.stdout_offset;
+        stderrOffset = poll.stderr_offset;
+        const running = poll.running;
+        const drained = poll.drained;
+        const exitCode = poll.exit_code;
+        const procTimedOut = poll.timed_out;
+        const procSignal = poll.signal;
+        poll = null;
+
+        // Exit only once the buffers are drained. Checking `running` alone would
+        // cut the last chunk of a process that wrote and exited between polls —
+        // which is most short processes, and precisely the output that matters.
+        if (!running && (drained === true || (drained === undefined && produced === 0))) {
+          await emit('exit', {
+            type: 'exit', exit_code: exitCode,
+            ...(procTimedOut !== undefined ? { timed_out: procTimedOut } : {}),
+            // A streaming caller sees only this frame, so leaving the signal out
+            // meant the one client that never polls the record routes was the
+            // one client that could not tell a kill from an exit(143).
+            ...(procSignal !== undefined ? { signal: procSignal } : {}),
+            stdout_offset: stdoutOffset, stderr_offset: stderrOffset,
+          });
+          return;
+        }
+
+        if (produced > 0) {
+          interval = PROC_STREAM_MIN_MS;
+        } else {
+          interval = Math.min(Math.round(interval * 1.5), PROC_STREAM_MAX_MS);
+          // Comment frame, not an event: it keeps proxies and load balancers
+          // from reaping an idle connection without the client having to filter
+          // synthetic messages out of its own event handler.
+          if (Date.now() - lastKeepalive >= PROC_STREAM_KEEPALIVE_MS) {
+            try { await stream.write(': keepalive\n\n'); } catch { return; }
+            lastKeepalive = Date.now();
+          }
+        }
+        // Cheap (throttled to one write per 10s per sandbox) and important: a
+        // caller watching a 20-minute build IS present, and without this the
+        // idle reaper judges the box by its last exec.
+        bumpActivity(t.id);
+        await nap(interval);
+      }
+    });
   })
 
   // ── file ops (streaming via invm-agent) ──
@@ -4940,7 +5624,16 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // to the routes it protects is the only way it stays reviewable. Mounted at
   // '/' so the paths are relative to /v1/sandboxes exactly like every route
   // above.
-  .route('/', sandboxSecretsRoute);
+  .route('/', sandboxSecretsRoute)
+
+  // GET /:id/agent and POST /:id/agent/upgrade. Defined in ./sandboxAgent.ts for
+  // the same reason the secrets routes are defined elsewhere: they are OPERATOR
+  // routes living inside a tenant router, so they re-run their own admin check
+  // in the handler — two of this router's four mounts run no scope gate at all,
+  // and requiredScope() grades this whole subtree as `sandboxes:*`, which a
+  // `sandbox:<id>` key (the credential inside the box) satisfies. Mounted at '/'
+  // so the paths stay relative to /v1/sandboxes like every route above.
+  .route('/', sandboxAgentRoute);
 
 // Thin shim over the central helper so ~28 call-sites keep their shape.
 // Hot-path events (exec/run_code/rename — the ones already fireForget'd
@@ -4948,6 +5641,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 // everything else commits before the response, as it did pre-helper.
 const BUFFERED_ACTIONS = new Set([
   'sandbox.exec', 'sandbox.run_code', 'sandbox.rename', 'sandbox.create.no_capacity',
+  // Managed-process I/O arrives at keystroke rate (an interactive PTY sends one
+  // stdin write per key, and a terminal resize fires on every drag frame), so
+  // these ride the lossy buffer for the same reason exec does: a synchronous
+  // INSERT per keypress would make the endpoint's latency the audit log's
+  // problem. proc_start / proc_signal / proc_kill stay SYNC — they are the ones
+  // an operator asks "who started this / who killed it" about.
+  'sandbox.proc_stdin', 'sandbox.proc_resize',
 ]);
 async function audit(_auth: AuthCtx, action: string, resourceId: string, c: any) {
   const failed = action.endsWith('.failed') || action.endsWith('.no_capacity');

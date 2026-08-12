@@ -90,6 +90,59 @@ await sbx.runCode("print(2+2)", { lang: "python" });   // python | bash | node |
 
 `exec` and `runCode` default to a 30 second timeout. Raise it with `{ timeoutMs }`. When `lang` is omitted, `runCode` uses the sandbox's create-time `language`. Output is buffered. See [exec](../exec.md).
 
+## Run something that outlives the call
+
+`exec` SIGKILLs its process group the instant the call returns, so a dev server started that way is already dead when you read the reply. `sbx.process` starts a process the in-VM agent owns instead: `start()` comes back as soon as the guest has forked, and the process keeps running with its output accumulating in a bounded ring buffer.
+
+```ts
+const p = await sbx.process.start({ cmd: ["npm", "run", "dev"], cwd: "/app" });
+
+for await (const ev of p.stream()) {
+  if (ev.type === "stdout") process.stdout.write(ev.text);
+  if (ev.type === "exit") break;
+}
+
+await p.signal("SIGTERM");
+```
+
+| `sbx.process` | |
+|---|---|
+| `start(cmd, opts?)` / `start(spec)` | Fork and return a `ProcessHandle`; `cmd` is argv or a string (`sh -c`). Options: `cwd`, `env`, `pty`, `cols`, `rows`, `timeoutMs` (a guest-side deadline) |
+| `list()` | Every record the registry holds, including processes that already exited but are still inside the retention window |
+| `get(handle)` | Reconnect to a process started earlier, by this client or any other; `NotFoundError` once the handle is gone |
+
+| `ProcessHandle` | |
+|---|---|
+| `info({ waitMs? })` | The registry record; `waitMs` holds the request server-side until the process exits |
+| `wait({ timeoutMs? })` | Block until exit and return the final record. A `timeoutMs` that expires throws and leaves the process **running** |
+| `logs({ stdoutOffset?, stderrOffset?, limit? })` | One offset-addressed read; `stdout`/`stderr` are byte-exact, `stdout_text`/`stderr_text` are the printable view |
+| `stream({ stdoutOffset?, stderrOffset?, maxSeconds?, reconnect?, maxReconnects? })` | Async iterator of `stdout` / `stderr` / `gap` / `exit` / `reconnect` / `end` events; a dropped connection resumes from the last offset it saw and announces it as `reconnect`, and evicted bytes become a `gap` in the position the hole occupies |
+| `stdin(data, { close? })` | Write text or bytes (1 MiB per call). Under a PTY these are keystrokes, so `p.stdin("\x03")` is ^C |
+| `closeStdin()` | Send EOF — the only way an EOF-terminated reader (`sort`, a REPL fed a script) ever finishes |
+| `signal(sig, { group? })` | Signal by number (`15`) or name (`"SIGTERM"`); the guest defaults to the whole process group |
+| `kill()` | SIGKILL the group. The record is retained, so the final logs and the exit code stay readable — safe to call when you are not sure it already finished |
+| `resize(cols, rows)` | Resize the terminal. PTY processes only (`not_a_pty` otherwise) |
+
+Handles (`p_<hex>`) are minted per agent boot. They survive pause/resume for free, because the registry lives in guest memory and that is exactly what a memory snapshot captures — they do **not** survive a stop/start or a cold boot. Persist the handle and reconnect later with `sbx.process.get(handle)`.
+
+Offsets never advance implicitly: pass back the `stdout_offset` you were given, or two readers tailing one process steal each other's bytes. A non-zero `stdout_dropped` means the ring evicted output before your read reached it.
+
+### How the process died
+
+A record (`info()`, `wait()`, `list()`, `get()`) carries `exit_code`, and a signal death additionally carries `signal` — the number of the signal that ended it.
+
+```ts
+const rec = await p.wait();
+if (rec.signal !== undefined) console.log(`killed by signal ${rec.signal}`);
+else console.log(`exited ${rec.exit_code}`);
+```
+
+`signal` is present **only** for a signal death and absent otherwise. That is deliberate: 0 is not a signal a process can be killed by, so absent and `0` would mean the same thing, and omitting it keeps `signal !== undefined` an honest test for "killed". It saves you reversing the 128+N arithmetic in `exit_code` — but the reason it exists is that the arithmetic is ambiguous. A process killed by SIGTERM and one that calls `exit(143)` both report `exit_code: 143`, and only `signal` tells them apart. Do not confuse it with the `signal` in this SDK's option bags, which is an `AbortSignal` for cancelling the request.
+
+`ProcessLogs` and the stream's `exit` event declare the same field and pass it through, but the API does not populate it on those two paths today — after a stream ends, `info()` is where you find out how the process died.
+
+A guest too old for the managed-process verbs answers 409 `managed_procs_unsupported`. That is a template to rebuild rather than an outage, and `exec` is unaffected on the same box — `isManagedProcessesUnsupported(e)` is the check. See [managed processes](../processes.md).
+
 ## Work with files
 
 Keep `write` bodies under 16 MiB. For bulk data, attach a [volume](../volumes.md) or fetch it inside the guest with `exec`.

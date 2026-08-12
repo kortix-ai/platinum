@@ -28,11 +28,27 @@ from . import (
     PlatinumConnectionError,
     PlatinumError,
     PlatinumTimeoutError,
+    ProcessEvent,
+    ProcessLogs,
     Template,
     _compact,
     serialize_network,
     _error_from_response,
     _DEFAULT_TIMEOUT,
+    # managed processes — one definition of the wire shapes (body builders, the
+    # SSE reassembler, the record projection) AND of the stream loop's decision
+    # table (_ProcStreamer), shared with the sync client so the two halves
+    # cannot drift on what an offset, an exit code, or the server's duration cap
+    # means.
+    _PROC_STREAM_RECONNECTS,
+    _PROC_WIRE_ENCODING,
+    _ProcStreamer,
+    _SSEFrames,
+    _apply_proc_record,
+    _normalize_proc_cmd,
+    _proc_start_body,
+    _proc_stdin_body,
+    _to_process_logs,
     # org secrets — one definition of the projections, shared with the sync
     # client, so the two can never disagree about what is (never) returned.
     _check_allow,
@@ -45,7 +61,7 @@ from . import (
     _to_secret_page,
 )
 
-__all__ = ["AsyncPlatinum", "AsyncSandbox"]
+__all__ = ["AsyncPlatinum", "AsyncSandbox", "AsyncProcess"]
 
 _Bytes = Union[bytes, bytearray, str]
 
@@ -492,6 +508,8 @@ class AsyncSandbox:
         self.exposed: list[dict[str, Any]] = exposed or []
         self.files = _AsyncSandboxFiles(self)
         self.secrets = _AsyncSandboxSecrets(self)
+        # Managed processes — async twin of Sandbox.process.
+        self.process = _AsyncSandboxProcesses(self)
         # share (virtio-fs) disabled 2026-07-15 — see sync _SandboxShare in __init__.py
 
     def exposed_url(self, port: int) -> Optional[str]:
@@ -799,3 +817,220 @@ class _AsyncSandboxSecrets:
         CHECK ``["warning"]`` ON THE RESULT — see ``Sandbox.secrets.detach``."""
         return _to_sandbox_secrets(await self._c.request(
             "DELETE", f"/v1/sandboxes/{self._id}/secrets/{_secret_path(alias)}"))
+
+
+# ───────────────────────── managed processes ─────────────────────────
+#
+# Async twin of the sync ``Process`` / ``_SandboxProcesses``. Same routes, same
+# bodies, same offset semantics — the only differences are ``await`` and
+# ``async for``. Every wire-shape decision (what an offset means, when
+# ``exit_code`` is None, when ``exit_signal`` is set, how bytes vs text are
+# encoded) lives in the shared helpers imported at the top of this module, so
+# the two clients cannot drift.
+
+
+class AsyncProcess:
+    """Handle on one managed process — async twin of :class:`platinum.Process`.
+    Obtained from ``sandbox.process.start()``, ``.get()`` or ``.list()``."""
+
+    def __init__(self, client: "AsyncPlatinum", sandbox_id: str, raw: Any, *,
+                 cmd: Optional[List[str]] = None):
+        self._c = client
+        self._sbx = sandbox_id
+        self.handle: str = ""
+        self.pid: int = 0
+        self.cmd: List[str] = cmd or []
+        self.pty: bool = False
+        self.running: bool = True
+        self.exit_code: Optional[int] = None
+        #: WHICH signal killed it, None unless one did — named apart from the
+        #: ``signal()`` method, which sends one. See ``platinum.Process``.
+        self.exit_signal: Optional[int] = None
+        self.started_at: Optional[int] = None
+        self.exited_at: Optional[int] = None
+        self.timed_out: bool = False
+        self.stdout_len: int = 0
+        self.stderr_len: int = 0
+        self.wait_timed_out: Optional[bool] = None
+        _apply_proc_record(self, raw)
+
+    def __repr__(self) -> str:
+        # Same shape as the sync handle: a signalled process is reported as
+        # killed, because `exited(143)` cannot say whether it chose to.
+        state = ("running" if self.running
+                 else f"killed(signal {self.exit_signal})" if self.exit_signal is not None
+                 else f"exited({self.exit_code})")
+        return f"<AsyncProcess {self.handle} pid={self.pid} {state}>"
+
+    @property
+    def _route(self) -> str:
+        return f"/v1/sandboxes/{self._sbx}/processes/{self.handle}"
+
+    async def refresh(self) -> "AsyncProcess":
+        """GET the record and update this handle in place. Works for the whole
+        retention window after exit — see ``Process.refresh``."""
+        _apply_proc_record(self, await self._c.request("GET", self._route))
+        return self
+
+    async def wait(self, timeout_ms: int = 300_000) -> "AsyncProcess":
+        """Block until the process exits, then return this handle (updated).
+
+        Server-side wait, spent as consecutive 55s slices below the control
+        plane's HTTP edge — see ``Process.wait`` for the full contract.
+        Raises ``PlatinumTimeoutError`` on expiry; the process is left running.
+        """
+        deadline = time.time() + timeout_ms / 1000.0
+        while True:
+            slice_ms = max(0, min(int((deadline - time.time()) * 1000), 55_000))
+            _apply_proc_record(self, await self._c.request(
+                "GET", self._route, query={"wait_ms": slice_ms},
+                timeout=slice_ms / 1000.0 + 10.0))
+            if not self.running:
+                return self
+            if time.time() >= deadline:
+                raise PlatinumTimeoutError(
+                    None, f"process {self.handle} still running after {timeout_ms}ms "
+                          f"(it was NOT killed — signal() or kill() to stop it)",
+                    "process_wait_timeout")
+
+    async def logs(self, stdout_offset: int = 0, stderr_offset: int = 0,
+                   limit: Optional[int] = None, encoding: str = "utf8") -> ProcessLogs:
+        """Read output from an absolute byte offset — see ``Process.logs``.
+        ``encoding="base64"`` returns ``bytes``; check ``*_dropped`` for holes."""
+        return _to_process_logs(await self._c.request(
+            "GET", f"{self._route}/logs",
+            # base64 on the wire whatever the caller asked for — see
+            # _PROC_WIRE_ENCODING for the U+FFFD this avoids.
+            query=_compact({"stdout_offset": stdout_offset, "stderr_offset": stderr_offset,
+                            "limit": limit, "encoding": _PROC_WIRE_ENCODING})),
+            text=encoding != "base64")
+
+    async def stream(self, stdout_offset: int = 0, stderr_offset: int = 0,
+                     encoding: str = "utf8", max_seconds: int = 1800,
+                     max_reconnects: int = _PROC_STREAM_RECONNECTS) -> AsyncIterator[ProcessEvent]:
+        """Follow the output live::
+
+            async for chunk in p.stream():
+                if chunk.type in ("stdout", "stderr"):
+                    print(chunk.data, end="")
+
+        Identical semantics to the sync ``Process.stream``, decided by the same
+        shared ``_ProcStreamer``: the server's 30-minute per-connection cap is a
+        ``reconnect`` event and a continuation, NOT the end of the stream; a
+        transport error, a stream that ends without a terminal event, or the
+        control plane's ``error`` frame all reopen at the last offset seen, so
+        no byte is replayed or lost; only those genuine failures spend
+        ``max_reconnects``; ``exit`` is the one terminal event; and a 4xx is
+        raised immediately rather than retried. Text chunks are decoded here
+        from base64 by a decoder carried across reconnects, so a multi-byte
+        character split at a chunk boundary survives.
+        """
+        route = f"{self._route}/stream"
+        st = _ProcStreamer(encoding, max_seconds, max_reconnects, stdout_offset, stderr_offset)
+        while True:
+            st.opened()
+            try:
+                async with self._c._http.stream("GET", self._c.api_url + route, params=st.params,
+                                                timeout=max_seconds + 30.0) as r:
+                    if r.status_code >= 400:
+                        await r.aread()
+                        try:
+                            body: Any = r.json()
+                        except Exception:
+                            body = r.text
+                        raise _error_from_response("GET", route, r.status_code, body)
+                    frames = _SSEFrames()
+                    stop = False
+                    async for line in r.aiter_lines():
+                        frame = frames.feed(line)
+                        if frame is None:
+                            continue
+                        action, ev = st.on_frame(frame)
+                        if action == "skip":
+                            continue
+                        if action == "break":
+                            break
+                        yield cast(ProcessEvent, ev)
+                        if action == "final":
+                            stop = True
+                            break
+                    if stop:
+                        return
+            # Every transport failure is one class here (TimeoutException is
+            # itself an HTTPError) because they all mean the same thing to this
+            # loop: the socket is gone, reopen it at the offset we reached.
+            except httpx.HTTPError as e:
+                st.transport_error(e)
+            resume, delay = st.closed(route)
+            yield resume
+            # Only an empty connection is backed off — see Process.stream.
+            if delay:
+                await asyncio.sleep(delay)
+
+    async def stdin(self, data: _Bytes, close: bool = False) -> int:
+        """Write to stdin; returns bytes written. ``str`` goes as text, ``bytes``
+        as base64 (exact) — see ``Process.stdin``. ``close=True`` sends EOF after
+        the write."""
+        r = await self._c.request("POST", f"{self._route}/stdin",
+                                  json=_proc_stdin_body(data, close))
+        return int((r or {}).get("written") or 0)
+
+    async def close_stdin(self) -> None:
+        """Send EOF without writing anything — ``stdin(b"", close=True)``."""
+        await self.stdin(b"", close=True)
+
+    async def signal(self, signal: Union[int, str], group: Optional[bool] = None) -> None:
+        """Signal by number (``15``) or name (``"SIGTERM"``). ``group`` unset
+        leaves the guest's default (the whole process group) in charge."""
+        await self._c.request("POST", f"{self._route}/signal",
+                              json=_compact({"signal": signal, "group": group}))
+
+    async def kill(self) -> None:
+        """SIGKILL the group; the record (final logs + exit code) is retained.
+        Idempotent."""
+        await self._c.request("DELETE", self._route)
+
+    async def resize(self, cols: int, rows: int) -> None:
+        """Resize the PTY — PTY-mode processes only."""
+        await self._c.request("POST", f"{self._route}/resize",
+                              json={"cols": cols, "rows": rows})
+
+
+class _AsyncSandboxProcesses:
+    """``sandbox.process`` — async twin of the sync ``_SandboxProcesses``.
+
+        p = await sbx.process.start(["python", "-m", "http.server", "8000"])
+        async for chunk in p.stream():
+            ...
+        await p.signal("SIGTERM")
+
+    An in-VM agent that predates managed processes answers 409
+    ``managed_procs_unsupported``; ``exec`` still works on such a box.
+    """
+
+    def __init__(self, sbx: "AsyncSandbox"):
+        self._c = sbx._c
+        self._id = sbx.id
+
+    async def start(self, cmd: Union[str, List[str]], cwd: Optional[str] = None,
+                    env: Optional[Dict[str, str]] = None, pty: Optional[bool] = None,
+                    cols: Optional[int] = None, rows: Optional[int] = None,
+                    timeout_ms: Optional[int] = None) -> AsyncProcess:
+        """Start a process and return immediately with a handle — see
+        ``Sandbox.process.start`` for the env-merge, PTY and timeout contracts."""
+        r = await self._c.request("POST", f"/v1/sandboxes/{self._id}/processes",
+                                  json=_proc_start_body(cmd, cwd, env, pty, cols, rows, timeout_ms))
+        return AsyncProcess(self._c, self._id, r, cmd=_normalize_proc_cmd(cmd))
+
+    # typing.List, not the builtin: `list` is shadowed by the method below.
+    async def list(self) -> List[AsyncProcess]:
+        """Every record the registry holds, including exited ones still inside
+        the retention window (default 600s)."""
+        r = await self._c.request("GET", f"/v1/sandboxes/{self._id}/processes")
+        procs = (r or {}).get("procs") or []
+        return [AsyncProcess(self._c, self._id, p) for p in procs]
+
+    async def get(self, handle: str) -> AsyncProcess:
+        """One record by handle; ``NotFoundError`` once it has been GC'd."""
+        return AsyncProcess(self._c, self._id, await self._c.request(
+            "GET", f"/v1/sandboxes/{self._id}/processes/{handle}"))

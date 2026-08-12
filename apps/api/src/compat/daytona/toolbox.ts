@@ -9,6 +9,7 @@ import { CompatError, resolveFullId } from '../core/sandboxService';
 import { internalRequest } from '../core/dispatch';
 import { exec, runCode } from '../core/execService';
 import * as fs from '../core/fileService';
+import { registerSessionRoutes } from './sessions';
 import type { AuthCtx, NeutralFileEntry } from '../core/types';
 
 type Vars = { auth: AuthCtx };
@@ -664,7 +665,16 @@ daytonaToolboxRoute.post('/:id/files/permissions', async (c) => {
   } catch (e) { return fail(c, e); }
 });
 
-// Sessions (background/streaming) + computerUse are GAPs handled in later phases.
+// ── sessions ────────────────────────────────────────────────────────────
+// Persistent shells (`/process/session*`), served on top of managed processes.
+// Registered here rather than in this file so the framing that makes one shell
+// behave like a series of commands stays in one place — see sessions.ts. It has
+// to come BEFORE the catch-all below, which would otherwise 501 every one of
+// them; it is given this module's own `fail` so session errors come back in the
+// same envelope, with the same vendor code translation, as everything above.
+registerSessionRoutes(daytonaToolboxRoute, fail);
+
+// computerUse is a GAP handled in a later phase.
 daytonaToolboxRoute.all('*', (c) =>
   c.json(err(501, `Daytona-compat toolbox: ${c.req.method} ${c.req.path} not implemented yet`, 'not_implemented'), 501),
 );

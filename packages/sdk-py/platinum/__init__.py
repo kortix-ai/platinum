@@ -24,16 +24,19 @@ a 429 or a failed create is surfaced to the caller, never silently retried.
 from __future__ import annotations
 
 import base64
+import codecs
 import json as _json
 import os
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterator, List, Optional, Union, cast
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union, cast
 
 import httpx
 
 __all__ = [
     "Platinum", "Sandbox", "Template", "ExecResult",
+    # managed processes
+    "Process", "ProcessLogs", "ProcessEvent",
     # errors
     "PlatinumError", "ValidationError", "AuthenticationError", "ForbiddenError",
     "NotFoundError", "ConflictError", "RateLimitError", "ServerError",
@@ -906,6 +909,9 @@ class Sandbox:
         self.exposed: list[dict[str, Any]] = exposed or []
         self.files = _SandboxFiles(self)
         self.secrets = _SandboxSecrets(self)
+        # Managed processes — the only way to run something that outlives the
+        # call that started it. `exec` SIGKILLs its process group on return.
+        self.process = _SandboxProcesses(self)
         # virtio-fs share DISABLED 2026-07-15 — `sbx.share` removed from the SDK
         # surface: nothing uses /mnt/pt-share (clients use exec + the files API),
         # it caused repeated boot/resume incidents, so the platform no longer
@@ -1279,6 +1285,872 @@ class _SandboxFiles:
         self._c.request("POST", f"/v1/sandboxes/{self._id}/files/mkdir", query={"path": path})
 
 
+# ───────────────────────── managed processes ─────────────────────────
+#
+# ``exec`` SIGKILLs its process group the instant the RPC returns, so a dev
+# server started that way is dead before the reply lands, and the usual dodge
+# (``setsid nohup … &``) only trades that for output nobody can read and an exit
+# code nobody can collect. A MANAGED process is owned by the in-VM agent's
+# registry rather than by the socket that started it: start returns in
+# milliseconds, the process keeps running, its output accumulates in a bounded
+# ring buffer, and every read is addressed by ABSOLUTE byte offset — which is
+# what makes a dropped connection recoverable instead of a hole in the log.
+#
+# Wire contract: docs/internal/guest-proc-protocol.md. Everything here is a thin
+# typed wrapper over one REST route; the guest owns the semantics.
+
+
+@dataclass
+class ProcessLogs:
+    """One offset-addressed read of a managed process's output.
+
+    ``stdout``/``stderr`` are ``str`` under the default ``encoding="utf8"`` and
+    ``bytes`` under ``encoding="base64"`` — the SDK decodes the transport base64
+    for you, so binary output (a tarball, a UTF-16 file, a PTY control stream)
+    survives byte-for-byte instead of being mangled into U+FFFD. That mangling
+    is exactly what the legacy ``exec`` path does, and why this option exists.
+
+    The WIRE is base64 either way (see ``_PROC_WIRE_ENCODING``): asking the API
+    for text hands the UTF-8 decode to the control plane, which does it per
+    read over a window it cut at 64 KiB — and a character straddling that cut
+    comes back as two U+FFFD that no client can undo. Decoding here means the
+    SDK is never the layer that mangled it, and ``encoding="base64"`` plus the
+    returned offsets lets a caller stitch a cut character back together.
+
+    ``stdout_offset``/``stderr_offset`` are the absolute byte counts to hand
+    back on the next call to continue at precisely the next byte.
+
+    ``*_dropped`` IS A HOLE, not a statistic: non-zero means the guest's ring
+    buffer evicted that many bytes before this read reached them, so the data
+    below starts at ``offset + dropped``. Surface it rather than concatenating
+    across the gap — a log that silently omits a window never existed.
+    """
+
+    stdout: Union[str, bytes]
+    stderr: Union[str, bytes]
+    stdout_offset: int
+    stderr_offset: int
+    stdout_dropped: int
+    stderr_dropped: int
+    running: bool
+    # True only after the process exited and both output pumps reached EOF.
+    drained: Optional[bool] = None
+    exit_code: Optional[int] = None
+    # WHICH signal killed the process — the wire's ``signal``, renamed here
+    # because ``Process.signal()`` is the method that SENDS one and this is the
+    # one that came back. None unless the process was signal-terminated: see
+    # _exit_signal for why absent and 0 are the same answer, and why
+    # ``exit_signal is not None`` is the only way to tell a SIGTERM apart from a
+    # program that deliberately called ``exit(143)``.
+    exit_signal: Optional[int] = None
+    encoding: str = "utf8"
+    # The PROCESS hit its own deadline and was killed. Distinct from a wait that
+    # timed out (``Process.wait``), which says nothing about the process.
+    timed_out: Optional[bool] = None
+
+
+@dataclass
+class ProcessEvent:
+    """One frame from :meth:`Process.stream`.
+
+    ``type`` is ``stdout`` | ``stderr`` | ``exit`` | ``reconnect``. For the two
+    output types, ``data`` carries the chunk (``str``, or ``bytes`` when the
+    stream was opened with ``encoding="base64"``), ``offset`` is the absolute
+    offset of the byte AFTER it — hand it to ``logs(stdout_offset=…)`` to resume
+    with no gap and no duplicate — and ``dropped`` is non-zero when the ring
+    buffer evicted bytes before this chunk, i.e. the chunk does NOT continue the
+    previous one.
+
+    ``exit`` is the ONLY terminal event: the process finished and its buffers
+    were drained, and the iterator returns after it.
+
+    ``reconnect`` is the SDK announcing that it lost the connection (or that the
+    server hit its per-connection duration cap, ``reason="max_duration"``) and
+    is resuming from ``stdout_offset``/``stderr_offset``. No byte is lost or
+    repeated across it — the resume asks for exactly the next byte — and it is
+    surfaced rather than silent because an invisible reconnect makes a hole in a
+    log indistinguishable from a quiet process. ``attempt`` is 0 for a
+    continuation that cost no retry budget (the duration cap) and 1, 2, 3… for
+    consecutive genuine failures.
+
+    On an ``exit`` frame, ``exit_signal`` is the signal that killed the process
+    and is set ONLY for a signal death. It is what lets a tail report "SIGTERM"
+    instead of "143" — and, more to the point, tell that death apart from a
+    program that deliberately called ``exit(143)``, which reports the identical
+    ``exit_code``. (The API's ``exit`` frame does not carry it yet, so a stream
+    that ends is still one ``refresh()`` away from knowing how — the field is
+    read here so that stops being true without an SDK release.)
+
+    The server's own ``end`` frame never reaches the caller: it means "this
+    CONNECTION is over", not "this process is over", and treating it as terminal
+    is what used to stop a tail dead every 30 minutes.
+    """
+
+    type: str
+    data: Union[str, bytes] = ""
+    encoding: str = "utf8"
+    offset: int = 0
+    dropped: int = 0
+    exit_code: Optional[int] = None
+    #: ``exit`` only: WHICH signal ended it, None when nothing did — see
+    #: _exit_signal for why absent and 0 are one answer.
+    exit_signal: Optional[int] = None
+    timed_out: Optional[bool] = None
+    reason: Optional[str] = None
+    stdout_offset: Optional[int] = None
+    stderr_offset: Optional[int] = None
+    #: ``reconnect`` only: consecutive failed resumes so far (0 = a continuation).
+    attempt: int = 0
+
+
+def _proc_start_body(cmd: Union[str, List[str]], cwd: Optional[str],
+                     env: Optional[Dict[str, str]], pty: Optional[bool],
+                     cols: Optional[int], rows: Optional[int],
+                     timeout_ms: Optional[int]) -> Dict[str, Any]:
+    """Body for POST /processes, with every unset option ABSENT.
+
+    _compact rather than a dict literal on purpose: the API validates these with
+    schemas that reject an explicit null, and this SDK has shipped that bug
+    before (a None serialized into the body 400'd the whole call). An omitted
+    key also leaves the guest's own documented default in charge — cwd ``/``,
+    group-signalling on, no timeout — instead of the SDK quietly re-declaring
+    it here and drifting from the guest on the next protocol revision.
+    """
+    return _compact({"cmd": cmd, "cwd": cwd, "env": env, "pty": pty,
+                     "cols": cols, "rows": rows, "timeout_ms": timeout_ms})
+
+
+def _proc_stdin_body(data: _Bytes, close: bool) -> Dict[str, Any]:
+    """Body for POST /processes/:handle/stdin.
+
+    ``str`` goes as text and ``bytes`` as base64, because stdin is text 99% of
+    the time and base64ing ``"yes\\n"`` is a papercut — while the other 1% (a
+    tarball piped in, a ^C in a PTY) is not valid UTF-8 and would be corrupted
+    by the text path. The caller's Python type picks the right one, so neither
+    case needs a flag.
+    """
+    if isinstance(data, (bytes, bytearray)):
+        return {"data": base64.b64encode(bytes(data)).decode(), "encoding": "base64",
+                "close": close}
+    return {"data": data, "encoding": "utf8", "close": close}
+
+
+def _decode_proc_payload(data: Any, encoding: str) -> Union[str, bytes]:
+    """base64 → exact bytes; anything else stays the string the API sent."""
+    if not isinstance(data, str):
+        return ""
+    if encoding == "base64":
+        return base64.b64decode(data)
+    return data
+
+
+# What ``logs()`` and ``stream()`` ask the API for, ALWAYS — regardless of what
+# the caller asked to be handed back.
+#
+# The alternative (``encoding=utf8``) makes the control plane run
+# ``Buffer.toString('utf8')`` over whatever it happens to hold at that instant:
+# one 100ms stream poll, or one 64 KiB ``/logs`` window. A multi-byte character
+# whose bytes straddle that boundary is decoded in halves and arrives as TWO
+# U+FFFD — the bytes are gone by the time the JSON is written, so no amount of
+# care on this side can put the character back. Every non-ASCII log (a Chinese
+# build log, an emoji in a test runner's output, a box-drawing progress bar)
+# hits it eventually, and it looks like a random corruption rather than a
+# boundary bug.
+#
+# Base64 moves the decode to this side of the wire, where the bytes are exact
+# and an incremental decoder can HOLD a split character's leading bytes until
+# the chunk that completes it arrives. The user-facing default is still ``str``;
+# only the transport changed.
+_PROC_WIRE_ENCODING = "base64"
+
+
+def _proc_text(data: Union[str, bytes]) -> str:
+    """Whole-payload UTF-8 decode for a one-shot read (``logs()``).
+
+    ``errors="replace"`` because process output is arbitrary: a genuinely
+    invalid byte has no character to become. A character cut by the read's own
+    ``limit`` lands on the same path — there is no "next chunk" in a one-shot
+    read to complete it — which is why ``logs(encoding="base64")`` exists and
+    why ``stream()`` uses the incremental decoder below instead.
+    """
+    return data if isinstance(data, str) else data.decode("utf-8", "replace")
+
+
+def _proc_bytes(data: Union[str, bytes]) -> bytes:
+    """The other direction: a control plane that answered in text (old, or a
+    proxy that rewrote the query) still owes a ``bytes`` caller bytes."""
+    return data.encode("utf-8", "surrogatepass") if isinstance(data, str) else data
+
+
+class _ProcChunkDecoder:
+    """Turns ``stream()``'s wire chunks into what the CALLER asked for.
+
+    One incremental decoder per stream, carried ACROSS reconnects on purpose: a
+    resume asks for exactly the next byte, so a character split over the seam of
+    a dropped connection or the server's 30-minute cap still reassembles. The
+    decoders are reset only where bytes are genuinely GONE (``dropped``),
+    because feeding a decoder the far side of a hole corrupts the first
+    character after it — the held bytes there belong to a character whose tail
+    the ring buffer evicted, and they are dropped with it.
+
+    In ``bytes`` mode (``encoding="base64"``) nothing is held: the caller wanted
+    the exact bytes and gets each chunk as it lands.
+    """
+
+    def __init__(self, text: bool = True):
+        self._text = text
+        self._dec: Dict[str, Any] = {}
+
+    def _decoder(self, stream: str) -> Any:
+        dec = self._dec.get(stream)
+        if dec is None:
+            dec = codecs.getincrementaldecoder("utf-8")("replace")
+            self._dec[stream] = dec
+        return dec
+
+    def chunk(self, stream: str, data: Union[str, bytes], dropped: int) -> Union[str, bytes]:
+        if not self._text:
+            return _proc_bytes(data)
+        if dropped:
+            self._dec.pop(stream, None)
+        # A frame that came back as text (an old control plane, a proxy that
+        # dropped our encoding= query) is already decoded — and already mangled
+        # if it was cut. Passing it through is the best that is left; feeding a
+        # str to the byte decoder would be a TypeError on a path that only ever
+        # runs against something unusual.
+        if isinstance(data, str):
+            return data
+        return cast(str, self._decoder(stream).decode(data))
+
+
+def _exit_signal(raw: Any) -> Optional[int]:
+    """The wire's ``signal`` — which signal ended the process — or None.
+
+    Renamed to ``exit_signal`` everywhere it lands, because ``Process.signal()``
+    is the method that SENDS a signal and an attribute of that name would shadow
+    it on every handle. This one is an outcome, never a request.
+
+    A MISSING field and a literal 0 both become None. The guest omits ``signal``
+    unless the process was signal-terminated, and 0 is not a signal a process can
+    be killed by, so absent and 0 are the same answer — folding them into one
+    value is what makes ``exit_signal is not None`` an honest "was it killed?".
+
+    It exists so a caller need not reverse the 128+N arithmetic in ``exit_code``
+    — but the reason it has to exist is that the arithmetic is AMBIGUOUS: a
+    process killed by SIGTERM and one that called ``exit(143)`` both report
+    ``exit_code == 143``, and only this field separates them.
+    """
+    # bool first: True is an int in Python, and a proxy that coerced the field
+    # would otherwise be read as "killed by signal 1" (SIGHUP).
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    return raw or None
+
+
+def _to_process_logs(raw: Any, text: bool = True) -> ProcessLogs:
+    r = raw if isinstance(raw, dict) else {}
+    # Trust the reply's own `encoding` rather than what we asked for: it is what
+    # the payload was actually encoded with, and an old/proxied control plane
+    # that answered in text must not have its bytes run through b64decode.
+    wire = "base64" if r.get("encoding") == "base64" else "utf8"
+    # …and `encoding` on the dataclass describes what the CALLER is holding,
+    # which is now a different question from what came over the wire.
+    encoding = "utf8" if text else "base64"
+    out = _decode_proc_payload(r.get("stdout"), wire)
+    err = _decode_proc_payload(r.get("stderr"), wire)
+    return ProcessLogs(
+        stdout=_proc_text(out) if text else _proc_bytes(out),
+        stderr=_proc_text(err) if text else _proc_bytes(err),
+        stdout_offset=int(r.get("stdout_offset") or 0),
+        stderr_offset=int(r.get("stderr_offset") or 0),
+        stdout_dropped=int(r.get("stdout_dropped") or 0),
+        stderr_dropped=int(r.get("stderr_dropped") or 0),
+        running=r.get("running") is True,
+        drained=r.get("drained") if isinstance(r.get("drained"), bool) else None,
+        # exit_code is meaningless while the process runs (the guest sends 0),
+        # so it is None there rather than a zero a caller would read as success.
+        exit_code=None if r.get("running") is True else int(r.get("exit_code") or 0),
+        exit_signal=None if r.get("running") is True else _exit_signal(r.get("signal")),
+        encoding=encoding,
+        timed_out=r.get("timed_out") if isinstance(r.get("timed_out"), bool) else None,
+    )
+
+
+class _SSEFrames:
+    """Line-at-a-time SSE reassembler, shared by the sync and async streams.
+
+    Kept as a fed object rather than a generator because the two clients read
+    their lines through different call shapes (``iter_lines`` vs
+    ``aiter_lines``) and duplicating the framing is how the two halves start
+    disagreeing about, say, whether a keepalive comment is an event.
+    """
+
+    def __init__(self) -> None:
+        self.event = "message"
+        self.data: List[str] = []
+
+    def feed(self, line: str) -> Optional[Tuple[str, str]]:
+        """Returns a complete ``(event, data)`` frame, or None for a line that
+        did not finish one. ``: keepalive`` comments dissolve into None: they
+        exist to keep proxies from reaping an idle connection, and a caller must
+        never have to filter them out of its own loop."""
+        if line == "":
+            frame = (self.event, "\n".join(self.data))
+            self.event, self.data = "message", []
+            return frame if frame[0] != "message" or frame[1] else None
+        if line.startswith("event:"):
+            self.event = line[6:].strip()
+        elif line.startswith("data:"):
+            self.data.append(line[5:].strip())
+        return None
+
+
+def _to_process_event(event: str, data: str) -> Optional[ProcessEvent]:
+    """Turn one SSE frame into a ProcessEvent, or None for a frame with nothing
+    for the caller in it (a keepalive, a malformed payload).
+
+    ``error`` is deliberately NOT mapped here: the stream loops treat it as a
+    broken connection and reconnect from the last offset, which is the whole
+    point of an offset-addressed protocol — the control plane emits it when it
+    loses contact with the guest, and a guest that comes back mid-build should
+    not cost the caller the rest of the log."""
+    if event not in ("stdout", "stderr", "exit", "end"):
+        return None
+    try:
+        payload = _json.loads(data)
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if event in ("stdout", "stderr"):
+        # Same rule as _to_process_logs: the frame states its own encoding.
+        encoding = "base64" if payload.get("encoding") == "base64" else "utf8"
+        return ProcessEvent(
+            type=event, data=_decode_proc_payload(payload.get("data"), encoding),
+            encoding=encoding, offset=int(payload.get("offset") or 0),
+            dropped=int(payload.get("dropped") or 0))
+    return ProcessEvent(
+        type=event,
+        exit_code=payload.get("exit_code") if isinstance(payload.get("exit_code"), int) else None,
+        exit_signal=_exit_signal(payload.get("signal")),
+        timed_out=payload.get("timed_out") if isinstance(payload.get("timed_out"), bool) else None,
+        reason=payload.get("reason") if isinstance(payload.get("reason"), str) else None,
+        stdout_offset=payload.get("stdout_offset") if isinstance(payload.get("stdout_offset"), int) else None,
+        stderr_offset=payload.get("stderr_offset") if isinstance(payload.get("stderr_offset"), int) else None,
+    )
+
+
+def _sse_error_frame(event: str, data: str) -> Optional[str]:
+    """The control plane's ``error`` frame, as a message — None for every other
+    frame. Split out from _to_process_event because the two stream loops need to
+    act on it (reconnect) rather than hand it to the caller."""
+    if event != "error":
+        return None
+    try:
+        payload = _json.loads(data)
+    except ValueError:
+        return data or "the process stream failed"
+    if isinstance(payload, dict) and isinstance(payload.get("error"), str):
+        return cast(str, payload["error"])
+    return data or "the process stream failed"
+
+
+def _apply_proc_record(proc: Any, raw: Any) -> None:
+    """Copy one ManagedProc record onto a Process handle.
+
+    Shared by the sync and async handles so the two can never disagree about
+    what a record means — in particular about ``exit_code``, which the guest
+    always sends and which is MEANINGLESS while ``running`` is true. Handing
+    back the guest's placeholder 0 there would read as "finished, success" to
+    every caller that checks the code without checking ``running`` first, so it
+    is None until the process has actually exited.
+    """
+    r = raw if isinstance(raw, dict) else {}
+    if isinstance(r.get("handle"), str):
+        proc.handle = r["handle"]
+    if isinstance(r.get("pid"), int):
+        proc.pid = r["pid"]
+    if isinstance(r.get("cmd"), list):
+        proc.cmd = _str_list(r["cmd"])
+    if isinstance(r.get("pty"), bool):
+        proc.pty = r["pty"]
+    if isinstance(r.get("running"), bool):
+        proc.running = r["running"]
+        proc.exit_code = None if r["running"] else int(r.get("exit_code") or 0)
+        # Assigned in the same breath as exit_code, and always — a record that
+        # says the process is running, or one for a normal exit, has to CLEAR a
+        # signal an earlier record left on the handle, or a refreshed handle
+        # would keep reporting a kill that is no longer what happened.
+        proc.exit_signal = None if r["running"] else _exit_signal(r.get("signal"))
+    if isinstance(r.get("started_at"), int):
+        proc.started_at = r["started_at"]
+    if isinstance(r.get("exited_at"), int):
+        proc.exited_at = r["exited_at"] or None
+    if isinstance(r.get("timed_out"), bool):
+        proc.timed_out = r["timed_out"]
+    if isinstance(r.get("stdout_len"), int):
+        proc.stdout_len = r["stdout_len"]
+    if isinstance(r.get("stderr_len"), int):
+        proc.stderr_len = r["stderr_len"]
+    # Present only on a GET that carried ?wait_ms=. Named apart from the
+    # record's own `timed_out` on purpose: this one says the WAIT gave up and
+    # the process is still running, and fusing the two would let a caller
+    # conclude a healthy long build had been killed.
+    if isinstance(r.get("wait_timed_out"), bool):
+        proc.wait_timed_out = r["wait_timed_out"]
+
+
+def _normalize_proc_cmd(cmd: Union[str, List[str]]) -> List[str]:
+    """The argv the guest will actually run — a plain string is wrapped in
+    ``sh -c`` by the API, so mirror that here rather than letting the handle
+    report a ``cmd`` that differs from what ``process.list()`` comes back with."""
+    return ["sh", "-c", cmd] if isinstance(cmd, str) else list(cmd)
+
+
+# Client-side reconnect budget for stream(). Five is enough to ride out a
+# resume rebinding the guest's vsock listener or a proxy dropping an idle
+# connection, and small enough that a genuinely dead guest surfaces in seconds
+# instead of retrying forever. The budget RESETS whenever a connection produced
+# at least one event, so a long build is never capped at five reconnects total.
+_PROC_STREAM_RECONNECTS = 5
+_PROC_STREAM_BACKOFF_MAX = 2.0
+# How long a connection has to have lived for its `end` frame to be believable
+# as the server's 30-minute duration cap. An `end` that comes back INSTANTLY is
+# not a capped connection, it is something upstream closing us (a misconfigured
+# cap, a proxy synthesizing the frame) — and since a real cap is a continuation
+# that costs no retry budget, believing that one would turn a tail into an
+# unthrottled request loop that never gives up. Below this, it is charged to the
+# budget like any other failed connection.
+_PROC_STREAM_MIN_CAP_SECONDS = 1.0
+
+
+class _ProcStreamer:
+    """Every decision ``stream()`` makes, with none of the I/O.
+
+    The sync and async loops differ only in ``with`` vs ``async with``,
+    ``iter_lines`` vs ``aiter_lines`` and which sleep they call. Everything that
+    is a RULE — what the wire encoding is, which events are terminal, when a
+    reconnect costs retry budget, where the offsets come from — lives here, so
+    the two halves cannot drift on the question this class exists to answer: the
+    server's ``end`` frame means "this CONNECTION is over", never "this process
+    is over".
+    """
+
+    def __init__(self, encoding: str = "utf8", max_seconds: int = 1800,
+                 max_reconnects: int = _PROC_STREAM_RECONNECTS,
+                 stdout_offset: int = 0, stderr_offset: int = 0):
+        self.stdout_offset = max(0, int(stdout_offset))
+        self.stderr_offset = max(0, int(stderr_offset))
+        self.max_seconds = max_seconds
+        self.max_reconnects = max_reconnects
+        self._decoder = _ProcChunkDecoder(text=encoding != "base64")
+        self._attempts = 0
+        self._progressed = False
+        self._capped = False
+        self._error: Optional[str] = None
+        self._opened_at = 0.0
+
+    @property
+    def params(self) -> Dict[str, Any]:
+        """Query for the next connection — always at the offsets already seen,
+        so a resume asks for exactly the next byte."""
+        return {"encoding": _PROC_WIRE_ENCODING, "max_seconds": self.max_seconds,
+                "stdout_offset": self.stdout_offset, "stderr_offset": self.stderr_offset}
+
+    def opened(self) -> None:
+        """A connection just opened; per-connection state starts over."""
+        self._progressed = False
+        self._capped = False
+        self._error = None
+        self._opened_at = time.monotonic()
+
+    def on_frame(self, frame: Tuple[str, str]) -> Tuple[str, Optional[ProcessEvent]]:
+        """One SSE frame → what the loop should do with it:
+
+        ``skip``   nothing for the caller (a keepalive, a malformed payload);
+        ``yield``  hand this event over and keep reading;
+        ``final``  hand this event over and RETURN — the process exited;
+        ``break``  this connection is finished (capped, or the control plane
+                   reported it lost contact); the loop resumes from the offsets.
+        """
+        err = _sse_error_frame(*frame)
+        if err is not None:
+            self._error = err
+            return ("break", None)
+        ev = _to_process_event(*frame)
+        if ev is None:
+            return ("skip", None)
+        if ev.type in ("stdout", "stderr"):
+            # `progressed` is "this connection DELIVERED something", which is
+            # what clears the retry budget and what makes a duration cap
+            # believable. An `end` frame is not delivery — counting it would let
+            # a server that caps instantly and empty loop here forever, since a
+            # cap costs no budget.
+            self._progressed = True
+            ev.data = self._decoder.chunk(ev.type, ev.data, ev.dropped)
+            ev.encoding = "base64" if isinstance(ev.data, bytes) else "utf8"
+            if ev.type == "stdout":
+                self.stdout_offset = ev.offset or self.stdout_offset
+            else:
+                self.stderr_offset = ev.offset or self.stderr_offset
+            return ("yield", ev)
+        self._take_offsets(ev)
+        if ev.type == "exit":
+            self._progressed = True
+            return ("final", ev)
+        # `end`: the server's per-connection duration cap. Swallowed here — the
+        # caller sees the `reconnect` this turns into, not a terminal event.
+        self._capped = True
+        return ("break", None)
+
+    def transport_error(self, e: BaseException) -> None:
+        """The socket died. Same meaning as an `error` frame to this loop:
+        reopen at the offsets already reached."""
+        self._error = f"{e.__class__.__name__}: {e}"
+
+    def closed(self, route: str) -> Tuple[ProcessEvent, float]:
+        """The connection is gone. Returns the ``reconnect`` event to yield and
+        how long to wait first — or raises once the budget is spent.
+
+        A capped connection is a CONTINUATION, not a failure, and spends no
+        budget: a stream that runs for days crosses the 30-minute cap dozens of
+        times and must not be abandoned for it. Only genuine drops count, and
+        any connection that delivered events clears the count, so a stream that
+        flaps for hours while still producing output is never given up on.
+        """
+        elapsed = time.monotonic() - self._opened_at
+        capped_ok = self._capped and (self._progressed or elapsed >= _PROC_STREAM_MIN_CAP_SECONDS)
+        if self._progressed or capped_ok:
+            self._attempts = 0
+        else:
+            self._attempts += 1
+        if self._attempts > self.max_reconnects:
+            # `_error` is None when the socket simply ended with no terminal
+            # event and no error frame — say that, rather than printing "None"
+            # at the one moment the caller is trying to find out what happened.
+            why = self._error or ("the server capped the connection with no output"
+                                  if self._capped else
+                                  "the stream ended without an exit event")
+            raise PlatinumConnectionError(
+                None, f"GET {route} kept dropping ({self.max_reconnects} reconnects from "
+                      f"stdout_offset={self.stdout_offset}): {why}")
+        # Back off ONLY after a connection that produced nothing. A stream that
+        # delivered output and then dropped is resumed immediately — the caller
+        # is mid-build and a fixed nap there is latency for nothing — while a
+        # connection that fails empty is exponentially spaced, capped: a guest
+        # rebinding its vsock listener is back within a second, and a guest that
+        # is gone must not be hammered.
+        if self._attempts:
+            delay = min(0.25 * (2 ** self._attempts), _PROC_STREAM_BACKOFF_MAX)
+        else:
+            # The one case where a no-budget continuation still naps: a cap that
+            # came back too fast to be real, on a connection that did produce
+            # output (so it is not charged above). Throttled rather than trusted.
+            delay = 0.25 if self._capped and elapsed < _PROC_STREAM_MIN_CAP_SECONDS else 0.0
+        return (ProcessEvent(
+            type="reconnect", attempt=self._attempts,
+            reason="max_duration" if self._capped else (self._error or "disconnected"),
+            stdout_offset=self.stdout_offset, stderr_offset=self.stderr_offset), delay)
+
+    def _take_offsets(self, ev: ProcessEvent) -> None:
+        """`exit` and `end` both carry the authoritative offsets — take them
+        before resuming, since they account for bytes the chunk events never
+        covered (a stream the caller opened at a non-zero offset, a drain)."""
+        if ev.stdout_offset is not None:
+            self.stdout_offset = ev.stdout_offset
+        if ev.stderr_offset is not None:
+            self.stderr_offset = ev.stderr_offset
+
+
+class Process:
+    """Handle on one managed process. Obtained from ``sandbox.process.start()``,
+    ``.get(handle)`` or ``.list()`` — never constructed directly.
+
+    The fields are a snapshot taken when the handle was built; ``refresh()`` and
+    ``wait()`` update them in place, the other methods do not.
+    """
+
+    def __init__(self, client: "Platinum", sandbox_id: str, raw: Any, *,
+                 cmd: Optional[List[str]] = None):
+        self._c = client
+        self._sbx = sandbox_id
+        self.handle: str = ""
+        self.pid: int = 0
+        #: argv as the guest runs it (a string command shows up ``sh -c``-wrapped).
+        self.cmd: List[str] = cmd or []
+        self.pty: bool = False
+        #: A freshly started process is running until told otherwise — the create
+        #: reply carries only handle/pid/pty, and reporting `running=False` there
+        #: would make `if not p.running` true for every process ever started.
+        self.running: bool = True
+        #: None while running: the guest's record carries a placeholder 0 there.
+        self.exit_code: Optional[int] = None
+        #: WHICH signal killed it, None unless one did. Named apart from the
+        #: ``signal()`` METHOD below, which sends one — this is the answer, not
+        #: the request. It is the only way to tell a SIGTERM (``exit_code`` 143,
+        #: ``exit_signal`` 15) from a program that called ``exit(143)`` itself
+        #: (``exit_code`` 143, ``exit_signal`` None).
+        self.exit_signal: Optional[int] = None
+        self.started_at: Optional[int] = None
+        self.exited_at: Optional[int] = None
+        #: The PROCESS hit its own ``timeout_ms`` deadline and was SIGKILLed.
+        self.timed_out: bool = False
+        self.stdout_len: int = 0
+        self.stderr_len: int = 0
+        #: Set by ``wait()`` — the WAIT expired, the process is still running.
+        self.wait_timed_out: Optional[bool] = None
+        _apply_proc_record(self, raw)
+
+    def __repr__(self) -> str:
+        # A signalled process reads as `killed(SIGTERM)` rather than
+        # `exited(143)`: the code alone is the ambiguous half of the answer.
+        state = ("running" if self.running
+                 else f"killed(signal {self.exit_signal})" if self.exit_signal is not None
+                 else f"exited({self.exit_code})")
+        return f"<Process {self.handle} pid={self.pid} {state}>"
+
+    @property
+    def _route(self) -> str:
+        return f"/v1/sandboxes/{self._sbx}/processes/{self.handle}"
+
+    def refresh(self) -> "Process":
+        """GET the record and update this handle in place.
+
+        Works for the whole retention window after exit (default 600s), so a
+        client that was offline when the process finished still collects the
+        exit code here instead of a 404.
+        """
+        _apply_proc_record(self, self._c.request("GET", self._route))
+        return self
+
+    def wait(self, timeout_ms: int = 300_000) -> "Process":
+        """Block until the process exits, then return this handle (updated).
+
+        The wait happens SERVER-side — one held request rather than a client
+        poll loop, which at any sane interval is both slower to notice the exit
+        and more vsock traffic. One wait is capped at 55s to stay below the
+        control plane's 60s HTTP edge, so a longer ``timeout_ms`` is spent as
+        consecutive 55s waits here; that is invisible to the caller except
+        that ``wait(timeout_ms=3_600_000)`` works.
+
+        Raises ``PlatinumTimeoutError`` when the budget expires — the process is
+        left running, exactly as it was.
+        """
+        deadline = time.time() + timeout_ms / 1000.0
+        while True:
+            slice_ms = max(0, min(int((deadline - time.time()) * 1000), 55_000))
+            _apply_proc_record(self, self._c.request(
+                "GET", self._route, query={"wait_ms": slice_ms},
+                timeout=slice_ms / 1000.0 + 10.0))
+            if not self.running:
+                return self
+            if time.time() >= deadline:
+                raise PlatinumTimeoutError(
+                    None, f"process {self.handle} still running after {timeout_ms}ms "
+                          f"(it was NOT killed — signal() or kill() to stop it)",
+                    "process_wait_timeout")
+
+    def logs(self, stdout_offset: int = 0, stderr_offset: int = 0,
+             limit: Optional[int] = None, encoding: str = "utf8") -> ProcessLogs:
+        """Read output from an absolute byte offset.
+
+        Offsets are byte counts since the process started, NOT positions in a
+        buffer: pass back the ``stdout_offset``/``stderr_offset`` you were given
+        and the next read continues at exactly the next byte. ``0`` replays
+        whatever the ring buffer still holds.
+
+        ``encoding="base64"`` returns ``bytes`` decoded from the wire instead of
+        ``str`` — use it for anything that is not text, since UTF-8 decoding
+        replaces every invalid sequence with U+FFFD. It is also the only way to
+        recover a character the read's own ``limit`` cut in half: the bytes are
+        exact here, so the next read at ``stdout_offset`` completes it.
+
+        Check ``stdout_dropped``/``stderr_dropped``: non-zero means the ring
+        evicted bytes before this read reached them.
+        """
+        return _to_process_logs(self._c.request(
+            "GET", f"{self._route}/logs",
+            # base64 on the wire whatever the caller asked for — see
+            # _PROC_WIRE_ENCODING for the U+FFFD this avoids.
+            query=_compact({"stdout_offset": stdout_offset, "stderr_offset": stderr_offset,
+                            "limit": limit, "encoding": _PROC_WIRE_ENCODING})),
+            text=encoding != "base64")
+
+    def stream(self, stdout_offset: int = 0, stderr_offset: int = 0,
+               encoding: str = "utf8", max_seconds: int = 1800,
+               max_reconnects: int = _PROC_STREAM_RECONNECTS) -> Iterator[ProcessEvent]:
+        """Follow the output live, yielding :class:`ProcessEvent` frames::
+
+            for chunk in p.stream():
+                if chunk.type in ("stdout", "stderr"):
+                    print(chunk.data, end="")
+
+        The generator ends on ``exit`` — the process finished and its buffers
+        were drained — and on nothing else. In particular the server's own
+        30-minute per-connection cap is NOT the end of the stream: it arrives as
+        a ``reconnect`` event with ``reason="max_duration"`` and the loop opens
+        the next connection at the offsets it already has, so tailing a build
+        that runs for four hours is one ``for`` loop, not the caller's own
+        restart logic.
+
+        A DROPPED CONNECTION IS NOT A LOST LOG. Because every chunk carries its
+        absolute end offset, the loop reconnects at the last offset it saw, so
+        the caller gets each byte exactly once across the break instead of a
+        replayed or missing window. That covers a transport error, a stream
+        that ends without a terminal event (a proxy hang-up), and the control
+        plane's own ``error`` frame — which it emits when it loses contact with
+        the guest, e.g. while a resume rebinds the vsock listener. Only those
+        genuine failures spend ``max_reconnects``; the budget resets after any
+        connection that produced events, and a 4xx (a sandbox that stopped, an
+        agent too old for managed processes) is raised immediately rather than
+        retried.
+
+        Text chunks are decoded HERE, from base64, by a decoder carried across
+        reconnects — a multi-byte character split by a poll boundary, a chunk
+        boundary or a reconnect arrives whole rather than as two U+FFFD. Pass
+        ``encoding="base64"`` for exact ``bytes`` instead.
+
+        Breaking out of the loop closes the connection on the way out, which
+        matters: an abandoned stream is a poll against the guest every 100ms for
+        as long as the process lives.
+        """
+        route = f"{self._route}/stream"
+        st = _ProcStreamer(encoding, max_seconds, max_reconnects, stdout_offset, stderr_offset)
+        while True:
+            st.opened()
+            try:
+                with self._c._http.stream("GET", self._c.api_url + route, params=st.params,
+                                          timeout=max_seconds + 30.0) as r:
+                    if r.status_code >= 400:
+                        r.read()
+                        try:
+                            body: Any = r.json()
+                        except Exception:
+                            body = r.text
+                        raise _error_from_response("GET", route, r.status_code, body)
+                    frames = _SSEFrames()
+                    stop = False
+                    for line in r.iter_lines():
+                        frame = frames.feed(line)
+                        if frame is None:
+                            continue
+                        action, ev = st.on_frame(frame)
+                        if action == "skip":
+                            continue
+                        if action == "break":
+                            break
+                        yield cast(ProcessEvent, ev)
+                        if action == "final":
+                            stop = True
+                            break
+                    if stop:
+                        return
+            # Every transport failure is one class here (TimeoutException is
+            # itself an HTTPError) because they all mean the same thing to this
+            # loop: the socket is gone, reopen it at the offset we reached.
+            except httpx.HTTPError as e:
+                st.transport_error(e)
+            resume, delay = st.closed(route)
+            yield resume
+            if delay:
+                time.sleep(delay)
+
+    def stdin(self, data: _Bytes, close: bool = False) -> int:
+        """Write to the process's stdin; returns the number of bytes written.
+
+        ``str`` is sent as text, ``bytes`` as base64 (exact). In PTY mode the
+        bytes reach the PTY master, so this is also how keystrokes and control
+        characters are delivered. ``close=True`` closes the pipe AFTER the
+        write, which is the only way an EOF-terminated reader (``sort``, a REPL
+        fed a script) ever finishes.
+        """
+        r = self._c.request("POST", f"{self._route}/stdin", json=_proc_stdin_body(data, close))
+        return int((r or {}).get("written") or 0)
+
+    def close_stdin(self) -> None:
+        """Send EOF without writing anything — ``stdin(b"", close=True)``."""
+        self.stdin(b"", close=True)
+
+    def signal(self, signal: Union[int, str], group: Optional[bool] = None) -> None:
+        """Signal the process by number (``15``) or name (``"SIGTERM"``/``"TERM"``).
+
+        ``group`` is left unset by default so the guest's own default (the whole
+        process group) applies — signalling only the direct child leaves a
+        shell's real work running and reparented to PID 1. Pass ``group=False``
+        to target just the child.
+        """
+        self._c.request("POST", f"{self._route}/signal",
+                        json=_compact({"signal": signal, "group": group}))
+
+    def kill(self) -> None:
+        """SIGKILL the process group. The RECORD is retained, so the final logs
+        and the exit code are still readable afterwards — which is what makes
+        this safe to call when you are not sure it already finished. Idempotent.
+        """
+        self._c.request("DELETE", self._route)
+
+    def resize(self, cols: int, rows: int) -> None:
+        """Resize the PTY. PTY-mode processes only (409 ``not_a_pty`` otherwise)."""
+        self._c.request("POST", f"{self._route}/resize", json={"cols": cols, "rows": rows})
+
+
+class _SandboxProcesses:
+    """Long-running processes that outlive the call that started them —
+    ``sandbox.process``.
+
+        p = sbx.process.start(["python", "-m", "http.server", "8000"])
+        for chunk in p.stream():
+            ...
+        p.signal("SIGTERM")
+
+    Requires an in-VM agent that implements the managed-process verbs; an older
+    guest answers 409 ``managed_procs_unsupported`` (rebuild the template).
+    ``exec`` is unaffected on such a box.
+    """
+
+    def __init__(self, sbx: "Sandbox"):
+        self._c = sbx._c
+        self._id = sbx.id
+
+    def start(self, cmd: Union[str, List[str]], cwd: Optional[str] = None,
+              env: Optional[Dict[str, str]] = None, pty: Optional[bool] = None,
+              cols: Optional[int] = None, rows: Optional[int] = None,
+              timeout_ms: Optional[int] = None) -> Process:
+        """Start a process and return immediately with a handle on it.
+
+        ``cmd`` is argv (``["python", "-m", "http.server"]``, direct execve) or
+        a plain string (wrapped in ``sh -c`` by the API). ``env`` is merged over
+        the sandbox's own create-time env vars, so a value set here wins.
+
+        ``pty=True`` allocates a PTY, which inherently MERGES the streams: all
+        output then arrives on stdout and stderr stays empty. ``timeout_ms``
+        arms a guest-side deadline (0/omitted = none), after which the process
+        group is SIGKILLed and the record is marked ``timed_out`` — it stays
+        readable, so the kill is never silent.
+        """
+        r = self._c.request("POST", f"/v1/sandboxes/{self._id}/processes",
+                            json=_proc_start_body(cmd, cwd, env, pty, cols, rows, timeout_ms))
+        return Process(self._c, self._id, r, cmd=_normalize_proc_cmd(cmd))
+
+    # Annotated with typing.List, not the builtin: `list` is shadowed by the
+    # list() method below in this class body (same reason as _Sandboxes.children).
+    def list(self) -> List[Process]:
+        """Every record the guest's registry holds, INCLUDING processes that
+        already exited but are still inside the retention window (default 600s).
+        That inclusion is the point: a client that was offline when a process
+        finished still finds its exit code and final logs here."""
+        r = self._c.request("GET", f"/v1/sandboxes/{self._id}/processes")
+        procs = (r or {}).get("procs") or []
+        return [Process(self._c, self._id, p) for p in procs]
+
+    def get(self, handle: str) -> Process:
+        """One record by handle. Raises ``NotFoundError`` once the retention
+        window has passed (or if the VM was stopped after it started — handles
+        are unique per agent boot)."""
+        return Process(self._c, self._id, self._c.request(
+            "GET", f"/v1/sandboxes/{self._id}/processes/{handle}"))
+
+
 class _SandboxSecrets:
     """Org secrets attached to THIS sandbox — the wiring on one box, as opposed
     to ``client.secrets`` (the org's credential inventory). Both are live and
@@ -1623,6 +2495,6 @@ class Template:
 # ── async client ──────────────────────────────────────────────────────────
 # Imported last so platinum.aio can reference every name defined above (this
 # module is already in sys.modules and fully populated at this point).
-from .aio import AsyncPlatinum, AsyncSandbox  # noqa: E402
+from .aio import AsyncPlatinum, AsyncProcess, AsyncSandbox  # noqa: E402
 
-__all__ += ["AsyncPlatinum", "AsyncSandbox"]
+__all__ += ["AsyncPlatinum", "AsyncSandbox", "AsyncProcess"]

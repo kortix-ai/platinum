@@ -4,7 +4,7 @@ title: Processes & code execution
 description: Run one-shot commands and code snippets inside a sandbox.
 ---
 
-Run one-shot commands and code snippets inside a sandbox. Use `exec` for commands and `run-code` for snippets. For an interactive shell that stays alive, use the [terminal](terminal.md).
+Run one-shot commands and code snippets inside a sandbox. Use `exec` for commands and `run-code` for snippets. For anything that has to outlive the request, use [managed processes](processes.md). For an interactive shell that stays alive, use the [terminal](terminal.md).
 
 ## Run a command
 
@@ -17,13 +17,10 @@ Run one-shot commands and code snippets inside a sandbox. Use `exec` for command
 > `{"code":"exec_timeout"}` — even though the request was accepted. The command
 > itself keeps running in the sandbox; only the result is lost.
 >
-> For anything that may run past ~90 s, don't hold the request open. Detach with
-> `setsid` and poll for completion:
->
-> ```ts
-> await sbx.sh("setsid sh -c 'long-job > /tmp/job.log 2>&1; echo $? > /tmp/job.rc' &");
-> // then poll /tmp/job.rc with short execs
-> ```
+> For anything that may run past ~90 s, don't hold the request open. Start it as a
+> [managed process](processes.md) and poll or stream it: the start call returns in
+> milliseconds, so no proxy timeout applies, and the exit code and output are still
+> yours afterwards.
 >
 > Self-hosted deployments can raise `response_header_timeout` in
 > `infra/caddy/Caddyfile` to the full 300 s. Behind a CDN, check its origin
@@ -64,7 +61,18 @@ For a working directory, use a shell string: `"cd /workspace && make"`.
 
 ### Background processes
 
-The sandbox kills a process backgrounded with `&` when the call returns. To keep a server running past the call, detach it with `setsid`:
+`exec` kills the whole process group when the call returns, so a process backgrounded with `&` does not survive it.
+
+To keep a server, build, or watcher running past the call, start it as a [managed process](processes.md) instead. It returns a handle in milliseconds, keeps running, buffers its output, and can be reconnected to, streamed, signalled, and waited on:
+
+```curl
+curl -X POST "$PT_API_URL/v1/sandboxes/$ID/processes" \
+  -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"cmd": ["myserver"], "cwd": "/workspace"}'
+```
+
+The old `setsid` workaround still works, and is worth knowing for a sandbox whose in-VM agent predates managed processes (those answer `409 managed_procs_unsupported`). Its cost is that the output goes nowhere the API can reach and the exit code is lost, so you have to redirect to a file and poll it:
 
 ```bash
 setsid myserver >/tmp/server.log 2>&1 </dev/null &
@@ -101,6 +109,7 @@ Output is text only (`stdout`/`stderr`). For plots, images, or other files, writ
 
 ## See also
 
+- **[Managed processes](processes.md)** — start a process that outlives the call, then reconnect by handle
 - **[Filesystem](filesystem.md)** — read, write, and search files; watch for changes
 - **[Terminal](terminal.md)** — interactive PTY over WebSocket
 - **[Python SDK](sdk/python.md)** — async client `AsyncPlatinum` mirrors these methods 1:1

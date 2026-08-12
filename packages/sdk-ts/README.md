@@ -93,6 +93,7 @@ Subclasses: `ValidationError` (400) · `AuthenticationError` (401) · `Forbidden
 | Sandboxes | `create` (inline image, inline expose, server-side wait) · `get` · `connect` · `list` · `iterate` (auto-pagination) · `delete` · `rename` |
 | Lifecycle | `stop`/`start` (optional server-side wait) · `pause`/`resume` · `kill` · `resize` · `fork` · `clone` · `snapshot` · `listSnapshots` · `deleteSnapshot` · `restore` · `restoreFromBackup` · `archive` · `backup` · `waitRunning` · `waitState` · `refresh` |
 | Execution | `exec(argv \| string)` · `sh(script)` · `runCode(code, {lang})` — defaults to the sandbox's create-time `language` |
+| Processes | `process.start({cmd, cwd, env, pty, timeoutMs})` · `process.list()` · `process.get(handle)` (reconnect) — then per handle: `logs({stdoutOffset})` · `stream()` (async iterator, resumes on drop) · `stdin` / `closeStdin` · `signal` · `kill` · `resize` · `wait` · `info` |
 | Files (vsock) | `files.read/write/delete/list/stat/mkdir/exists` · `find` (glob) · `grep` (content) · `replace` (bulk sed) · `watch` (async iterator of change events) |
 | Networking | `expose(port, {public, ttlSeconds})` · `unexpose` · `exposedUrl` · `revokeExposeToken` · `setEgressPolicy` · `addSshKeys` |
 | Observability | `metrics()` (live cpu/mem/disk) · `usage()` (billed usage) |
@@ -105,6 +106,29 @@ for await (const ev of sbx.files.watch('/workspace', { maxSeconds: 60 })) {
   if (ev.event === 'change') console.log(ev.data.type, ev.data.path);
 }
 ```
+
+Run something that outlives the call, and tail it:
+
+```ts
+const p = await sbx.process.start({ cmd: ['npm', 'run', 'dev'], cwd: '/app' });
+
+for await (const ev of p.stream()) {
+  if (ev.type === 'stdout')    process.stdout.write(ev.text);
+  if (ev.type === 'gap')       console.warn(`… ${ev.dropped} bytes dropped …`);   // a hole, not a statistic
+  if (ev.type === 'reconnect') console.warn(`… resuming at ${ev.stdout_offset} …`);
+  if (ev.type === 'exit')      console.log('exit', ev.exit_code);
+}
+```
+
+Unlike `exec()`, nothing is killed when the request returns. Output is read by
+**absolute byte offset**, so `stream()` resumes a dropped connection exactly where it
+stopped, and `sbx.process.get(handle)` reconnects to a process started by a previous
+run of your program. Reads are byte-exact (`ev.data` / `logs().stdout` are `Uint8Array`;
+`ev.text` / `logs().stdout_text` are the lossy printable view). A sandbox whose in-VM
+agent predates this feature answers 409 — `isManagedProcessesUnsupported(err)` tells you
+to rebuild the template or fall back to `exec()`.
+
+Runnable process example: [`examples/04-managed-process.ts`](./examples/04-managed-process.ts).
 
 Not wrapped yet: interactive terminal (WebSocket), cross-host `migrate` (admin-only),
 API-key management, audit-log queries, billing.
@@ -121,10 +145,16 @@ API-key management, audit-log queries, billing.
   node or `httpd` inside; `nc`/`wget` available) exists on default installs; hosted
   deployments may only offer other templates with higher cpu/ram minimums. Call
   `templates.list()` first; a below-minimum create fails with a clear 400.
-- **Background processes are reaped when their `exec` call returns.** To leave a server
-  running (e.g. before hitting an exposed port), daemonize it:
-  `setsid sh -c '<server loop>' >/dev/null 2>&1 < /dev/null &` — see
-  [`examples/03-expose-service.ts`](./examples/03-expose-service.ts).
+- **Background processes are reaped when their `exec` call returns.** Use
+  `sbx.process.start()` for anything that must outlive the call — it keeps the output
+  and the exit code, which daemonizing does not. The `exec` workaround still works
+  (`setsid sh -c '<server loop>' >/dev/null 2>&1 < /dev/null &`, see
+  [`examples/03-expose-service.ts`](./examples/03-expose-service.ts)) and is the only
+  option against a guest whose agent predates managed processes.
+- **Managed processes do not survive a stop/start.** Handles are unique per agent boot,
+  so a handle from before a stop, a cold boot or a snapshot restore reads as
+  `process_not_found`. They DO survive pause/resume: the registry lives in guest memory,
+  which is what the memory snapshot captures.
 
 ## Testing
 
