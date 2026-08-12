@@ -9,7 +9,8 @@ package main
 // Now each CH spawn becomes a transient .scope under pt-vms.slice,
 // carrying:
 //   CPUWeight = max(cpu * 100, 100)             proportional fair share
-//   MemoryMax = ram_mb * 2 + 256 MiB           hard OOM ceiling (UFFD page-cache slack)
+//   MemoryMax = ram_mb + 256 MiB               cold-boot hard OOM ceiling
+//             = ram_mb * 2 + 256 MiB           restore ceiling (UFFD page-cache slack)
 //   MemoryHigh = MemoryMax - 64 MiB             kernel throttles before OOM
 //   OOMPolicy = kill                            kill the whole VM scope atomically
 //   IOWeight  = 100                              disk fair share
@@ -258,7 +259,14 @@ func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
 	// systemd-run banner for forensics. Names are unique per process so
 	// systemd never tries to reuse one in its deactivation window.
 	unitName := fmt.Sprintf("pt-vm-%s-%d", sandboxID, time.Now().UnixNano())
-	wrap := append(vmScopeArgs(unitName, cpu, ramMb), "--", chBinary)
+	restore := false
+	for _, arg := range chArgs {
+		if arg == "--restore" {
+			restore = true
+			break
+		}
+	}
+	wrap := append(vmScopeArgs(unitName, cpu, ramMb, restore), "--", chBinary)
 	args := append(wrap, chArgs...)
 	return exec.Command("systemd-run", args...)
 }
@@ -276,7 +284,7 @@ func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
 // systemd-run requires --property=KEY=VAL (the -p form needs a space-separated arg
 // exec.Command can't express); the long form also avoids the "Unknown assignment:
 // =CPUWeight=400" error the -p=KEY=VAL form threw.
-func vmScopeArgs(unitName string, cpu, ramMb int) []string {
+func vmScopeArgs(unitName string, cpu, ramMb int, restore bool) []string {
 	weight := cpu * 100
 	if weight < 100 {
 		weight = 100
@@ -300,15 +308,19 @@ func vmScopeArgs(unitName string, cpu, ramMb int) []string {
 		"--property=OOMPolicy=kill",
 	}
 	if ramMb > 0 {
-		// MemoryMax = ramMb×2 + 256 MiB. Slack absorbs CH RSS, page tables, kernel
-		// slab, snapshot-write buffers, AND (UFFD ondemand restore) the source
-		// memory-ranges file's page cache charged to the VM memcg (~2× guest RAM
-		// peak during prefault; observed 2026-05-28 on kortix-8GB). Caps, not
-		// reservations — non-UFFD VMs never reach the upper half, so zero steady cost.
+		// Cold boots get advertised RAM plus fixed VMM/kernel overhead. Giving
+		// them the restore path's 2× allowance defeats the 1× containment
+		// contract. Restores retain 2× because UFFD demand paging charges the
+		// source memory-ranges page cache to this memcg during prefault (observed
+		// ~2× guest RAM peak on 8 GiB restores). Caps are not reservations.
 		slack := 256
+		limitMb := ramMb + slack
+		if restore {
+			limitMb = ramMb*2 + slack
+		}
 		args = append(args,
-			fmt.Sprintf("--property=MemoryHigh=%dM", ramMb*2+slack-64),
-			fmt.Sprintf("--property=MemoryMax=%dM", ramMb*2+slack),
+			fmt.Sprintf("--property=MemoryHigh=%dM", limitMb-64),
+			fmt.Sprintf("--property=MemoryMax=%dM", limitMb),
 			// DO NOT add properties here without confirming `systemd-run --scope
 			// -p <prop>` accepts them on the prod systemd — MemoryOOMGroup=yes did
 			// not (systemd 255, "Unknown assignment", exit 1) and broke EVERY VM
@@ -334,7 +346,7 @@ func verifyLaunchScopeAccepted() error {
 	// A representative 1 vCPU / 512 MiB spec exercises every property NAME/format the
 	// real path uses (incl. the ramMb>0 Memory* branch) — and the names/format are
 	// exactly what systemd validates, independent of the numeric values.
-	args := append(vmScopeArgs(unit, 1, 512), "--", "/bin/true")
+	args := append(vmScopeArgs(unit, 1, 512, false), "--", "/bin/true")
 	out, err := exec.Command("systemd-run", args...).CombinedOutput()
 	msg := strings.TrimSpace(string(out))
 	if err != nil {
