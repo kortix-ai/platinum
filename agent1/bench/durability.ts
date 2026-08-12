@@ -8,11 +8,13 @@ import type { Provider } from "./provider.ts";
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export interface DurabilityReport {
+  benchVersion: 18;
   layer: "L3-durability";
   case: "c1-f2-backup-restore";
   lane: string;
   startedAt: string;
   sandboxId: string | null;
+  sourceHostId: string | null;
   backupSec: number | null;
   detectionSec: number | null;
   rtoSec: number | null;
@@ -42,6 +44,56 @@ export interface PhysicalHostLossReport {
   invariantHeld: boolean;
   sourceRecovered: boolean;
   notes: string[];
+}
+
+type DurabilityHost = {
+  id: string;
+  state?: string;
+  public_ip?: string;
+  proxy_reachable?: boolean;
+};
+
+export function resolveDurabilityFaultHost(detail: any, hosts: DurabilityHost[]): DurabilityHost {
+  const hostId = detail?.host_id ?? detail?.hostId;
+  if (typeof hostId !== "string" || !/^host_[A-Za-z0-9]+$/.test(hostId)) {
+    throw new Error(`sandbox detail has no safe placement host id (got ${String(hostId ?? "missing")})`);
+  }
+  const host = hosts.find((candidate) => candidate.id === hostId);
+  if (!host) throw new Error(`placement host ${hostId} is absent from authenticated agent1 inventory`);
+  if (host.state !== "ready" || host.proxy_reachable !== true) {
+    throw new Error(`placement host ${hostId} is not ready and proxy-reachable`);
+  }
+  if (!host.public_ip || !/^([0-9]{1,3}\.){3}[0-9]{1,3}$/.test(host.public_ip)) {
+    throw new Error(`placement host ${hostId} has no safe public IP`);
+  }
+  return host;
+}
+
+async function killPlacedVm(host: DurabilityHost, sandboxId: string): Promise<void> {
+  const proc = Bun.spawn([
+    "ssh", "-i", `${process.env.HOME}/.ssh/platinum_agent1_ed25519`,
+    "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+    `ubuntu@${host.public_ip}`, "sudo", "bash", "-s", "--", sandboxId,
+  ], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  proc.stdin.write(`set -euo pipefail
+sandbox_id="$1"
+pid=""
+for exe in /proc/[0-9]*/exe; do
+  test "$(basename "$(readlink "$exe" 2>/dev/null || true)")" = cloud-hypervisor || continue
+  candidate="\${exe#/proc/}"
+  candidate="\${candidate%/exe}"
+  if tr '\\0' ' ' < "/proc/$candidate/cmdline" | grep -F -- "$sandbox_id" >/dev/null; then
+    pid="$candidate"
+    break
+  fi
+done
+test -n "$pid"
+kill -9 "$pid"
+`);
+  proc.stdin.end();
+  const output = (await new Response(proc.stdout).text()) + (await new Response(proc.stderr).text());
+  const code = await proc.exited;
+  if (code !== 0) throw new Error(`VM fault injection on ${host.id} failed (${code}): ${output.trim().slice(0, 160)}`);
 }
 
 const AGENT1_PHYSICAL_HOSTS: Record<string, string> = {
@@ -234,11 +286,13 @@ export async function runDurability(
   if (lane !== "agent1") throw new Error(`durability harness is agent1-only (got lane=${lane})`);
 
   const report: DurabilityReport = {
+    benchVersion: 18,
     layer: "L3-durability",
     case: "c1-f2-backup-restore",
     lane,
     startedAt: new Date().toISOString(),
     sandboxId: null,
+    sourceHostId: null,
     backupSec: null,
     detectionSec: null,
     rtoSec: null,
@@ -247,7 +301,7 @@ export async function runDurability(
     signedMarkerVerified: false,
     invariantHeld: false,
     notes: [
-      "fault scope: Cloud Hypervisor process kill on the single agent1 host; remote-backup recovery is proven, whole-physical-host failover remains a separate C1 step",
+      "fault scope: Cloud Hypervisor process kill on the sandbox's authenticated live placement host; remote-backup recovery is proven, whole-physical-host failover remains a separate C1 step",
       "RPO is a conservative upper bound: age at fault time of a timestamp synchronously persisted immediately before backup submission",
     ],
   };
@@ -280,6 +334,11 @@ export async function runDurability(
   try {
     report.sandboxId = await p.create({ cpu: 1, ram_mb: 1024, disk_gb: 5 }, { waitReady: true, timeoutMs: 120_000 });
     if (!/^sbx_[A-Za-z0-9]+$/.test(report.sandboxId)) throw new Error("provider returned an unsafe sandbox id");
+    const placementDetail = await request("GET", `/v1/sandboxes/${report.sandboxId}`);
+    const hostInventory = await request("GET", "/v1/admin/hosts");
+    if (!Array.isArray(hostInventory)) throw new Error("authenticated agent1 host inventory is not an array");
+    const sourceHost = resolveDurabilityFaultHost(placementDetail, hostInventory);
+    report.sourceHostId = sourceHost.id;
 
     const { publicKey, privateKey } = generateKeyPairSync("ed25519");
     const marker = Buffer.from(JSON.stringify({ run: report.startedAt, nonce: randomUUID() }));
@@ -316,12 +375,7 @@ export async function runDurability(
     report.backupSec = Math.round((Date.now() - backupStarted) / 100) / 10;
 
     const faultAt = Date.now();
-    const proc = Bun.spawn(["ssh", "agent1-host",
-      `set -e; pid=$(pgrep -f 'cloud-hypervisor.*${report.sandboxId}' | head -1); ` +
-      `[ -n "$pid" ]; sudo kill -9 "$pid"`,
-    ], { stdout: "pipe", stderr: "pipe" });
-    const faultOutput = (await new Response(proc.stdout).text()) + (await new Response(proc.stderr).text());
-    if (await proc.exited !== 0) throw new Error(`VM fault injection failed: ${faultOutput.trim().slice(0, 160)}`);
+    await killPlacedVm(sourceHost, report.sandboxId);
 
     const failed = await waitFor(["failed-start", "stopped"], 30_000);
     report.detectionSec = Math.round((Date.now() - faultAt) / 100) / 10;

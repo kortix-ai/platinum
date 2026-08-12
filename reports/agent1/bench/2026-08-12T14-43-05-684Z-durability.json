@@ -1,0 +1,21 @@
+{
+  "benchVersion": 18,
+  "layer": "L3-durability",
+  "case": "c1-f2-backup-restore",
+  "lane": "agent1",
+  "startedAt": "2026-08-12T14:43:05.686Z",
+  "sandboxId": "sbx_01KZV6TJYHBKBKH3STSKKGR0R1",
+  "sourceHostId": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+  "backupSec": 2.9,
+  "detectionSec": null,
+  "rtoSec": null,
+  "rpoSec": null,
+  "restoredState": null,
+  "signedMarkerVerified": false,
+  "invariantHeld": false,
+  "notes": [
+    "fault scope: Cloud Hypervisor process kill on the sandbox's authenticated live placement host; remote-backup recovery is proven, whole-physical-host failover remains a separate C1 step",
+    "RPO is a conservative upper bound: age at fault time of a timestamp synchronously persisted immediately before backup submission",
+    "failure: VM fault injection on host_01KZRWCBE59HRWFZ2YQ6DCGS52 failed (1): pgrep: pattern that searches for process name longer than 15 characters will result in zero matches\nTry `pgrep -f' option to match against the complete command "
+  ]
+}

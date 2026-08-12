@@ -1,5 +1,13 @@
 # PlatinumBench — capacity, resilience & competitive proof
 
+**BENCH_VERSION: 18** — makes the C1/F2 VM-process-loss durability guard
+placement-aware in the two-host agent1 cell. The verifier resolves the sandbox's
+authoritative `host_id` against authenticated live host inventory, injects the
+Cloud Hypervisor loss only on that ready/proxy-reachable host, and selects the
+guest process by exact executable plus sandbox ID so an SSH wrapper cannot
+self-match. Signed backup bytes, bounded detection/RTO/RPO, and cleanup remain
+mandatory.
+
 **BENCH_VERSION: 17** — locks recurring-heartbeat-safe host releases. The host
 agent emits bounded accepted/rejected sequence evidence for the full regular
 telemetry body, and a rollout cannot pass until each target has an authoritative
