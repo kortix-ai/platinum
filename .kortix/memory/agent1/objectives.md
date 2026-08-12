@@ -157,7 +157,7 @@ for `main`:
 8. **Alert independence.** alert-cron runs on the box it monitors (shared
    fate — proven blind in the 2026-08-08 incident). Move lane alerting off-box.
 9. **Coverage to 100%.** `bun agent1/bench/coverage.ts` is the matrix —
-    66% probed (14 bench + 21 verify of 53 flows), 5 missing,
+    67% probed (15 bench + 21 verify of 54 flows), 5 missing,
     13 partial. H3 is now explicit partial coverage rather than hidden inside H4:
     BENCH_VERSION 20 deterministically exposes the current atomicity/convergence gap.
     Every cycle that adds a probe moves a flow up; every limits
@@ -192,6 +192,17 @@ for `main`:
     repeat-five on both hosts, with zero neighbour loss. Do not retry another variant;
     return only with a genuinely new trigger architecture.
 ## Done
+
+- **2026-08-12 — B2 stateful warm migration benchmark-locked.** The first live guard
+  failed closed without touching a guest because both identical EPYC 4245P agent1 hosts
+  advertised an empty snapshot family. EPYC 4005 now classifies as Grado/Zen 5, distinct
+  from 4004 Raphael and 8xxx Siena; exact-SHA workflow `31624527023` rolled both hosts and
+  passed its heartbeat/resident-VM/customer gates. Five BENCH_VERSION 24 runs alternated
+  both directions and held the fixed 60s public exec recovery invariant: migration
+  9.8–46.5s, downtime 10.6–47.6s, exact target placement and persistent bytes, 0/340
+  neighbour failures, and clean teardown. Coverage moved 35/53 (66%) → 36/54 (67%).
+  Final reports: `reports/agent1/bench/2026-08-12T17-54-34-266Z-warm-migration.json`
+  through `reports/agent1/bench/2026-08-12T17-56-05-098Z-warm-migration.json`.
 
 - **2026-08-12 — Ranged-read and SSE file-watch flows benchmark-locked.** BENCH_VERSION
   23 adds a bounded lane-aware public-edge suite. Five identical runs passed 45/45

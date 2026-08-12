@@ -13,6 +13,7 @@ bun agent1/bench/run.ts --lane agent1 --layer durability                # C1/F2 
 bun agent1/bench/run.ts --lane agent1 --layer physical-host-loss        # C1 real metal power-off → survivor restore
 bun agent1/bench/run.ts --lane agent1 --layer watchdog                  # D2 SIGSTOP → CP self-replacement + liveness RTO
 bun agent1/bench/run.ts --lane agent1 --layer postgres-pitr             # E3 named-target WAL restore in disposable cluster
+bun agent1/bench/run.ts --lane agent1 --layer warm-migration --source-index 0 # B2 stateful migration; run 0+1
 bun agent1/bench/run.ts --lane agent1 --layer chaos --case disk-pressure # C6 one-host pressure/refusal/survival/recovery
 bun agent1/bench/run.ts --lane agent1 --layer chaos --case vm-cgroup-oom --target-index 0 # H3 exact-host memcg OOM containment
 bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rate 2 --duration 120
@@ -92,6 +93,14 @@ bun agent1/run-verify.ts --lane agent1 --suite filesStreaming --repeat 5    # ra
   accepts clients, so separately wait on `pg_isready` through target promotion.
 - Rigor is enforced in code: driver is open-loop + coordinated-omission corrected; hdr
   reports tails. Never add a mean-based metric.
+- `warm-migration` is agent1-only. It requires two ready/proxy/S3-capable hosts with the
+  same non-empty family and exact CPU-model key, quarantines only the target while placing
+  two verifier guests on the source, then restores the target before invoking public
+  admin migration. Run source indices 0 and 1. The migrated guest's persistent marker,
+  exact target placement, zero neighbour failures, cleanup, and public exec recovery
+  within 60s are mandatory. Always stop/await background probe loops in `finally`; a red
+  migration must not leave the runner alive or hosts quarantined. EPYC 4245P is 4005
+  Grado/Zen 5 (`amd-grado-<region>`), not 4004 Raphael or 8xxx Siena.
 - `filesStreaming` must discover a legal live template and use one bounded sandbox per
   iteration. Ranged-read proof includes a page boundary and short EOF page; body equality
   alone is insufficient without `x-total-bytes` and `x-pt-eof`. Start the SSE stream and

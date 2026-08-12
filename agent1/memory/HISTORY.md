@@ -54,3 +54,8 @@ things circled as important; PROMPTS.md holds the raw verbatim inputs. Newest la
 30. **Study sessionboard's AGENTS.md + memory; implement the same rules** so it keeps
     documenting everything + tasks + maintains complete context; come back to the core goal
     (e2b/Daytona level, 100% scalable, scale without problems). → this memory upgrade.
+31. **Run one autonomous agent1 goal cycle, then exit; avoid grinding stuck cases.** Load
+    memory in the prescribed order, do the single highest-leverage agent1-only action, and
+    close every required repo memory surface. A case with 3+ rejected challengers across
+    2+ cycles is parked as known-hard; breadth across untouched §4 flows beats a fifth
+    variation. This cycle therefore left H3 parked and opened B2 warm migration.

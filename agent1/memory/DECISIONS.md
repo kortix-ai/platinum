@@ -197,3 +197,10 @@ it. Amend status in place when a decision changes; keep the trail.
   oracles. BENCH_VERSION 23 keeps them in one bounded live suite: byte equality plus
   total/EOF headers for paging, and ready-before-mutation plus heartbeat/exact path for
   watches. Five identical runs held and moved both missing coverage rows to verified. ✅
+- **2026-08-12 · Snapshot families follow exact EPYC generations and B2 counts only
+  under a fixed customer-path bound** — empty family is a safe refusal, but it made two
+  identical EPYC 4245P agent1 hosts permanently non-migratable. Classify EPYC 4005 as
+  Grado/Zen 5, distinct from 4004 Raphael and 8xxx Siena, retain the raw CPU-model match
+  as a second gate, and certify stateful migration only when both directions preserve
+  exact bytes/neighbours/cleanup and restore public exec within 60s. Five BENCH_VERSION
+  24 runs held; the 47.6s tail remains the frontier. ✅

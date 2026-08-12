@@ -1063,3 +1063,40 @@ eventual result is not claimed. The kept change is verifier/benchmark code, reta
 evidence, and memory only; it required no control-plane or host deployment. Public agent1
 health remained green after the push. No main/staging/prod branch, host, API, environment,
 secret, or deployment was touched.
+
+### 2026-08-12 19:58 · Opened and locked B2 stateful warm migration
+what: followed the breadth-before-depth directive and left known-hard H3 parked. Added
+BENCH_VERSION 24 `warm-migration`, an agent1-only public-edge guard that requires two
+ready/proxy/S3-capable hosts with one non-empty snapshot family and the same raw CPU-model
+key. It forces source placement, continuously probes the moving guest plus a colocated
+control guest, invokes the public admin migration path, and requires exact target
+placement, persistent marker fidelity, clean teardown, zero neighbour failures, and
+public exec recovery inside a fixed 60-second bound. The first live run failed closed
+before guest creation because both identical AMD EPYC 4245P hosts advertised `family=""`.
+Added exact 4004 Raphael/Zen 4 and 4005 Grado/Zen 5 generation classification, keeping
+them separate from each other and from 8xxx Siena/Zen 4c.
+why: B2 was an explicitly unopened §4 frontier and the only historical drain/migration
+script was production-pinned. A two-host recovery cell that cannot prove planned stateful
+moves is not a reliable scale-out platform. Empty family was safe but unnecessarily
+disabled the feature on known-identical agent1 silicon.
+outcome: kept. The fail-closed baseline is
+`reports/agent1/bench/2026-08-12T17-48-23-121Z-warm-migration.json`. Commits `9f5b8ef0`
+and `2a9add0f` were pushed only to `agent1`; watched Agent-1 workflow `31624527023` rolled
+both hosts at exact product SHA `9f5b8ef0`, preserved resident VMs, required recurring
+heartbeat and authenticated liveness, and finished green. Both hosts then reported
+`amd-grado-fr-par`, identical `AMD EPYC 4245P 6-Core Processor`, fresh heartbeats, and S3
+capability. Five unchanged BENCH_VERSION 24 runs alternated source directions and all held:
+migration 14.8/16.3/14.3/9.8/46.5s, public exec downtime
+15.6/16.8/15.6/10.6/47.6s under the fixed 60s gate, exact target and marker every time,
+0/340 neighbour failures, and clean teardown. Coverage moved 35/53 (66%) to 36/54 (67%).
+Final independent public create→exec→delete passed; both hosts ended ready,
+proxy-reachable, unallocated, and freshly heartbeating. Quality, Tests, and DB Migrations
+for `2a9add0f` are green; the already-ranked historical Secret Scan baseline remains red.
+evidence: exact commands `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun
+agent1/bench/run.ts --lane agent1 --layer warm-migration --source-index 0|1`; final reports
+`reports/agent1/bench/2026-08-12T17-54-34-266Z-warm-migration.json`, `17-54-53-611Z`,
+`17-55-14-542Z`, `17-55-51-205Z`, and `17-56-05-098Z`; Go family tests, 12 focused Bun
+tests, runner production bundle, coverage calculation, diff check, live fleet/zero-leak
+audit, workflow `https://github.com/kortix-ai/platinum/actions/runs/31624527023`, and exact
+final liveness command. No main/staging/prod branch, host, API, environment, secret, or
+deployment was touched.

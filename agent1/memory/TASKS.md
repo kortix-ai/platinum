@@ -65,6 +65,12 @@ Source of truth for everything Marko asked + build status. Update continuously.
   repeat-five passed 45/45 assertions with no flake or leak. Exact first-page,
   cross-boundary, and short-EOF ranged reads held with authoritative headers; SSE emitted
   ready before mutation, heartbeat, and the exact changed path. Coverage is 35/53 (66%).
+- ✅ B2 stateful warm migration locked: the initial live guard failed closed because both
+  identical EPYC 4245P hosts advertised `family=""`. EPYC 4005 now maps to the distinct
+  Grado/Zen 5 family; exact-SHA workflow `31624527023` rolled both hosts. Five final runs
+  alternated directions and held migration 9.8–46.5s, public exec downtime 10.6–47.6s
+  under the fixed 60s gate, exact target/marker/cleanup, and 0/340 neighbour failures.
+  Coverage is 36/54 (67%).
 - ✅ Compat slice hardened and green: real pinned Daytona/e2b SDKs now run live rather
   than being unresolved/skipped. The first repeat-five was 0/5 and exposed a missing
   host `forward` base chain plus a verifier archive/delete race. Runtime self-heal,

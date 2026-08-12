@@ -400,4 +400,14 @@ short final page with truthful 196,608-byte total and EOF headers, then SSE read
 mutation, heartbeat, and the exact changed path. All five verifier guests were deleted,
 independent create→exec→delete and public health passed, and coverage moved from
 33/53 (62%) to 35/53 (66%).
-all completed in 54–102s without wedging or leaking a sandbox. Each run reproduced the
+**Warm-migration lock (BENCH_VERSION 24, 2026-08-12):** both agent1 EM-B130E hosts
+were identical AMD EPYC 4245P but advertised empty snapshot families, so the B2 gate
+correctly refused all cross-host moves. EPYC 4005 is now classified as Grado/Zen 5,
+distinct from 4004 Raphael and 8xxx Siena. Exact-SHA host workflow `31624527023`
+rolled both hosts and passed recurring-heartbeat, resident-VM, and customer-path gates;
+both then advertised `amd-grado-fr-par` plus the identical raw CPU-model key. Five
+unchanged stateful public-admin migrations alternated both directions and all held the
+60s public exec-path recovery bound: migration 9.8–46.5s, downtime 10.6–47.6s, exact
+target placement and persistent marker fidelity, 0/340 colocated-neighbour failures,
+and clean teardown. Coverage is 36/54 (67%). The 47.6s tail is retained as the current
+B2 frontier, not averaged away.

@@ -52,3 +52,7 @@ he changes his mind — keep the trail visible (strikethrough + AMENDED note), n
     non-obvious breaks is the edge.
 16. **One name — `agent1`** — for the branch, lane, env, hosts, workshop folder, memory, and
     triggers. Keep the naming unified.
+17. **Breadth before depth on a stuck case.** After 3+ rejected challengers across 2+
+    cycles without a kept fix, park the case as a known-hard open finding with its
+    champion, rejected approaches, and exact unproven invariant. Open a different §4
+    frontier; return only with a genuinely new architecture, not a fifth variant.
