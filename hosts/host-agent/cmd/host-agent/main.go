@@ -1450,8 +1450,12 @@ func heartbeatLoop(ctx context.Context) {
 				// isn't there. Cheap: stat + readdir of one shallow dir.
 				body["snapshotTemplates"] = scanSnapshotTemplates()
 			}
+			// Current filesystem capacity is admission-control telemetry, so it
+			// rides every heartbeat. Without this, the scheduler's >90%-used
+			// refusal can remain blind for the old five-minute dashboard cadence.
+			body["diskUsage"] = scanDiskCapacity()
 			// Per-host storage breakdown (macOS-style storage panel).
-			// Decoupled from the 30 s tick above because the recursive
+			// Decoupled from the capacity snapshot because the recursive
 			// walk is the dominant cost on a busy host (cas-chunks can
 			// be 50k+ files). Default cadence is every 60th tick = 5 min;
 			// scanDiskUsage's per-category mtime cache makes most of

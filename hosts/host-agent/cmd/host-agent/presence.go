@@ -58,6 +58,26 @@ type diskUsageSnapshot struct {
 	Categories   []diskBreakdownCategory `json:"categories"`   // templates / cas-chunks / vms / snapshots / volumes / builds / logs
 }
 
+var diskBreakdownMu sync.RWMutex
+var lastDiskBreakdown []diskBreakdownCategory
+
+// scanDiskCapacity is the admission-safety half of scanDiskUsage. statfs is a
+// microsecond-scale syscall and must ride EVERY heartbeat: the scheduler's
+// >90%-used refusal is only as current as fsAvailBytes. The recursive category
+// walks are dashboard telemetry and stay on their slower cadence below.
+func scanDiskCapacity() diskUsageSnapshot {
+	out := diskUsageSnapshot{DataRoot: dataRoot}
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dataRoot, &st); err == nil {
+		out.FsTotalBytes = int64(st.Blocks) * int64(st.Bsize)
+		out.FsAvailBytes = int64(st.Bavail) * int64(st.Bsize)
+	}
+	diskBreakdownMu.RLock()
+	out.Categories = append([]diskBreakdownCategory(nil), lastDiskBreakdown...)
+	diskBreakdownMu.RUnlock()
+	return out
+}
+
 // walkSize sums file sizes under root, recursive. Returns (bytes, file count).
 // Best-effort: any I/O error in a single entry skips that entry but keeps
 // walking — better an under-report than a missing category entirely.
@@ -106,13 +126,8 @@ var diskCategoryCache sync.Map // string (category name) → diskCategoryCacheEn
 // invocation additionally checks per-category mtimes + entry counts and
 // returns cached numbers when nothing's changed.
 func scanDiskUsage() diskUsageSnapshot {
-	out := diskUsageSnapshot{DataRoot: dataRoot}
-
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(dataRoot, &st); err == nil {
-		out.FsTotalBytes = int64(st.Blocks) * int64(st.Bsize)
-		out.FsAvailBytes = int64(st.Bavail) * int64(st.Bsize)
-	}
+	out := scanDiskCapacity()
+	out.Categories = nil
 
 	now := time.Now().Unix()
 	// Stable order — dashboard relies on this for colour assignment.
@@ -148,6 +163,9 @@ func scanDiskUsage() diskUsageSnapshot {
 		})
 		out.Categories = append(out.Categories, diskBreakdownCategory{Name: name, Bytes: b, Count: c})
 	}
+	diskBreakdownMu.Lock()
+	lastDiskBreakdown = append([]diskBreakdownCategory(nil), out.Categories...)
+	diskBreakdownMu.Unlock()
 	return out
 }
 

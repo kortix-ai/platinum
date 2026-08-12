@@ -84,15 +84,6 @@ const FAULTS: Record<string, { desc: string; inject: () => Promise<void>; recove
     inject: async () => { await sh(`ssh ${CP} 'a=$(cat /etc/platinum/cp-active); systemctl restart platinum-control-plane@$a'`, 60_000); },
     recoverHint: "CP comes back on the same colour",
   },
-  "disk-pressure": {
-    desc: "Fill the host data dir to ~95% during spawns — must refuse cleanly, not corrupt existing",
-    inject: async () => {
-      await sh(`ssh ${HOST} 'sudo fallocate -l $(df --output=avail -B1 /var/platinum/data | tail -1 | awk "{print int(\\$1*0.9)}") /var/platinum/data/.chaosfill 2>/dev/null || true'`, 60_000);
-      await sleep(20_000);
-      await sh(`ssh ${HOST} 'sudo rm -f /var/platinum/data/.chaosfill'`, 30_000);
-    },
-    recoverHint: "space freed; spawns resume",
-  },
   "node-reboot": {
     desc: "Hard reboot the sandbox host (node death → comes back → re-registers + rehydrates)",
     inject: async () => { await sh(`ssh ${HOST} 'sudo systemctl reboot' &`, 15_000); },

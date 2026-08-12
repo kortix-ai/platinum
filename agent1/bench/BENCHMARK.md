@@ -1,5 +1,12 @@
 # PlatinumBench — capacity, resilience & competitive proof
 
+**BENCH_VERSION: 16** — replaces the old false-green C6 chaos case with a
+placement-aware disk-pressure guard. It deterministically fills one agent1
+host beyond the scheduler's 90% hard floor, requires the control plane to
+observe fresh statfs telemetry, cleanly refuse new work on that host while an
+existing guest remains byte-correct and exec-reachable, then requires automatic
+uncordon plus same-host create/exec recovery after the fault is removed.
+
 **BENCH_VERSION: 15** — adds the E3 PostgreSQL durability guard. The agent1
 control plane continuously archives WAL to its lane-isolated S3 namespace and
 takes daily physical base backups. The live drill creates a named restore point,

@@ -59,8 +59,16 @@ if (layer === "liveness") {
   console.log(`  request failures: ${Object.entries(rep.requestFailures).map(([kind, count]) => `${kind}:${count}`).join(", ") || "none"}`);
   console.log(`  leaked sandboxes: ${rep.leaked === 0 ? "0 (clean)" : rep.leaked + " reaped"}`);
 } else if (layer === "chaos") {
+  const chaosCase = arg("case") ?? "host-agent-kill";
+  if (chaosCase === "disk-pressure") {
+    const { runDiskPressure } = await import("./diskPressure.ts");
+    const rep = await runDiskPressure(p, lane, api, process.env.PT_TOKEN);
+    write("disk-pressure", rep);
+    console.log(`\nL3 chaos — ${rep.case}: detection=${rep.detectionSec ?? "unbounded"}s refusal=${rep.refusalStatus ?? "none"}/${rep.refusalCode ?? "unknown"} existing-guest=${rep.existingGuestReachable ? "HELD" : "FAILED"} recovery=${rep.recoverySec ?? "unbounded"}s invariant=${rep.invariantHeld ? "HELD" : "VIOLATED"}`);
+    process.exit(rep.invariantHeld ? 0 : 1);
+  }
   const { runChaos } = await import("./chaos.ts");
-  const rep = await runChaos(p, lane, { case: arg("case") ?? "host-agent-kill", rate: Number(arg("rate") ?? 2), durationSec: Number(arg("duration") ?? 120) });
+  const rep = await runChaos(p, lane, { case: chaosCase, rate: Number(arg("rate") ?? 2), durationSec: Number(arg("duration") ?? 120) });
   write("chaos", rep);
   console.log(`\nL3 chaos — ${rep.case}: recovery=${rep.recoverySec}s requests_failed_during=${rep.failedDuring} invariant(zero-lost)=${rep.invariantHeld ? "HELD" : "VIOLATED"}`);
   process.exit(rep.invariantHeld ? 0 : 1);
