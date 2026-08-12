@@ -34,6 +34,9 @@ Source of truth for everything Marko asked + build status. Update continuously.
 - ✅ agent1/memory: MEMORY (hub) · SEMANTIC · BUILD-LOG · PROCEDURAL
 - ✅ Adopt sessionboard rules: RULES · DECISIONS · TASKS · HISTORY · PROMPTS/SESSIONS (this change)
 - 🔨 Wire harness/adversary/goal prompts to the full document-everything protocol
+- ⏳ Repair the Agent-1 PR Secret Scan baseline: current scans include historical commit
+  `aaf8c3a5` and fail on old `PROMPTS.md` generic-key findings; confirm provider rotation,
+  then use an audited history/baseline remedy without weakening current-diff scanning.
 
 ## Open findings (from the loop, ranked) — mirror of .kortix/memory/agent1/objectives.md
 - ✅ First verification-corpus target hardened: lane-aware smoke now passes 5/5

@@ -50,7 +50,7 @@
         "  ~ 5.x signup-based tests skipped (signup mode likely 'closed': resp=)",
         "",
         "── §6 preview URL HMAC ──",
-        "  ✓ 6.1 expose mints HMAC URL                          https://9091-01kztbey3p9g93q92rhgeqn69n.eu-west.sbx-agent1.platinum.dev/?t=eyJzI...",
+      "  ✓ 6.1 expose mints HMAC URL                          https://9091-01kztbey3p9g93q92rhgeqn69n.eu-west.sbx-agent1.platinum.dev/?t=[REDACTED]",
         "  ✓ 6.2 bad HMAC → 404                               code=404",
         "  ✓ 6.3 unexposed port → 404                         code=404",
         "",

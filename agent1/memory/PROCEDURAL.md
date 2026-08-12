@@ -79,6 +79,9 @@ bun agent1/run-verify.ts --lane agent1 --suite stressIsolation --repeat 5   # bo
   counts after tests, deploy, private exact-version proof, public/auth smoke, and an
   independent liveness check all pass for the same SHA. Workflow `31570356505` is the first
   full held proof.
+- Verification JSON must redact bearer material before retention. In particular,
+  `/expose` query `t=` values and JSON `token` fields are credentials even when their
+  TTL is short; keep the route/assertion, replace the value with `[REDACTED]`.
 
 ## Operate the lane
 

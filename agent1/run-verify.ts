@@ -143,6 +143,12 @@ const parseTally = (out: string) => {
   return m ? { pass: Number(m[1]), fail: Number(m[2]) } : null;
 };
 
+const sanitizeLog = (out: string) => out
+  // Preview URLs are bearer capabilities until their short TTL expires. Raw
+  // evidence keeps the route and assertion result, never the credential.
+  .replace(/([?&]t=)[^\s"']+/g, "$1[REDACTED]")
+  .replace(/("token"\s*:\s*")[^"]+("?)/g, "$1[REDACTED]$2");
+
 for (let run = 1; run <= repeat; run++) {
   for (const s of suite!) {
     if (s.needsLaneParam) {
@@ -164,6 +170,7 @@ for (let run = 1; run <= repeat; run++) {
     clearTimeout(timer);
     const durationSec = Math.round((Date.now() - started) / 1000);
     const combined = out + "\n" + err;
+    const retainedLog = sanitizeLog(combined);
     const timedOut = durationSec >= timeoutMs / 1000 - 1 && exitCode !== 0;
     results.push({
       script: s.path,
@@ -175,7 +182,7 @@ for (let run = 1; run <= repeat; run++) {
       // Deep suites often print a long bounded cleanup after their summary.
       // Retain enough output that the actual failing assertions survive in the
       // report instead of leaving only cleanup ids and a final curl warning.
-      logTail: combined.trimEnd().split("\n").slice(-120),
+      logTail: retainedLog.trimEnd().split("\n").slice(-120),
     });
     console.log(`  ${exitCode === 0 ? "✓" : "✗"} exit ${exitCode} in ${durationSec}s`);
   }

@@ -479,7 +479,8 @@ what: added a dedicated `stressIsolation` runner slice and made
 feature-gate disabled virtio-fs/signup surfaces, use the waited REST stop contract, and
 clean unique sandbox ids concurrently with bounded clients. Bumped the verification
 contract to BENCH_VERSION 9 and kept the best-effort memory OOM injection explicitly
-unproven when the guest workload did not trigger it.
+unproven when the guest workload did not trigger it. The runner now redacts preview
+bearer query tokens from retained log tails; the three cycle reports were sanitized.
 why: the highest-ranked open corpus slice failed immediately on prod-only `pt-base`, so
 it measured fixture drift rather than H4/G8 plus auth rejection. It also inherited serial unbounded
 cleanup that had already wedged the lane in older suites. Treating a non-triggered OOM
@@ -498,3 +499,7 @@ agent1 ADMIN_TOKEN) bun agent1/run-verify.ts --lane agent1 --suite stressIsolati
 --repeat 5`, report `06-53-06-555Z-stressIsolation.json`; `bash -n`, runner compile,
 `git diff --check`, public health, zero-live-sandbox audit, and liveness all passed;
 implementation/evidence commit `731a2995`.
+Post-push CI note: Secret Scan failed on the exact cycle SHAs because its PR range includes
+pre-existing generic-key findings in historical commit `aaf8c3a5`/`PROMPTS.md`; the
+scanner did not attribute a finding to the cycle files. This is retained as an open CI/
+secret-history finding, not misreported as a green cycle gate.

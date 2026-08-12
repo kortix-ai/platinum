@@ -152,6 +152,11 @@ for `main`:
 10. **Codify Caddy/DNS.** Prod Caddyfile is hand-maintained and drifts; the
     lane's Caddyfile + DNS records live in-repo from day one — make that the
     template for every lane.
+11. **Repair the Agent-1 Secret Scan baseline without suppressing new leaks.** Exact-cycle
+    scans currently fail on generic-key findings from historical commit `aaf8c3a5` in
+    `PROMPTS.md`, not on the current diff. Confirm the provider values were rotated, then
+    adopt an audited history/baseline fix that keeps working-tree and new-commit scans
+    fail-closed.
 
 ## Done
 
