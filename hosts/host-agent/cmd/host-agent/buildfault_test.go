@@ -118,7 +118,71 @@ func TestSourceGuardTheAlertIsActuallyGated(t *testing.T) {
 		code.WriteString(line)
 		code.WriteByte('\n')
 	}
-	if !strings.Contains(code.String(), "if !isTenantBuildInputFault(c.Op, errMsg, result) {") {
+	// Match the CALL, not the whole line: the gate legitimately grew a second
+	// clause (the #604 deferral, below) and an exact-line match broke on it.
+	// TestSourceGuardBothSuppressionsAreWired pins that both are present.
+	if !strings.Contains(code.String(), "!isTenantBuildInputFault(c.Op, errMsg, result)") {
 		t.Fatal("the host-command alert is no longer gated — a tenant's broken Dockerfile pages on-call again")
+	}
+}
+
+// A guard that works is not an incident.
+//
+// #604 made sandbox.delete refuse while another command is executing on that
+// sandbox — the fix that stopped a delete removing vms/<id> underneath a live
+// restore_clone. It then paged every time it worked. Measured over 12h on prod
+// 2026-08-12: 3 deferrals, 1 completed on the CP's retry, 1 exhausted its
+// attempts and the reaper collected the jaildir. Zero disk leaked, 3 pages.
+
+func TestTheDeleteGuardWorkingIsNotAnIncident(t *testing.T) {
+	msg := "sandbox.delete deferred: another command is still executing on sbx_01KZSNQDN6007VNPH2FZ74SBK3 — " +
+		"refusing to remove its on-disk state underneath a live operation"
+	if !isDeferredNotFailed("sandbox.delete", msg) {
+		t.Fatal("the #604 guard still pages when it succeeds")
+	}
+}
+
+func TestARealDeleteFailureStillPages(t *testing.T) {
+	// Only the deferral is silent. A delete that genuinely could not remove the
+	// state is ours and must stay loud.
+	for _, m := range []string{
+		"sandbox.delete: remove /var/platinum/data/vms/sbx_x: device or resource busy",
+		"sandbox.delete: teardownVM: ch-remote shutdown failed",
+		"sandbox.delete: permission denied",
+	} {
+		if isDeferredNotFailed("sandbox.delete", m) {
+			t.Fatalf("a real delete failure was suppressed: %q", m)
+		}
+	}
+}
+
+func TestDeferralSuppressionIsScopedToDelete(t *testing.T) {
+	// The wording could appear elsewhere; only sandbox.delete may be silenced.
+	msg := "deferred: another command is still executing on sbx_x"
+	for _, op := range []string{"sandbox.create", "sandbox.backup", "sandbox.archive", "template.build_from_context"} {
+		if isDeferredNotFailed(op, msg) {
+			t.Fatalf("%s was suppressed — only sandbox.delete may be", op)
+		}
+	}
+}
+
+func TestSourceGuardBothSuppressionsAreWired(t *testing.T) {
+	raw, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var code strings.Builder
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "//") {
+			continue
+		}
+		code.WriteString(line)
+		code.WriteByte('\n')
+	}
+	if !strings.Contains(code.String(), "!isDeferredNotFailed(c.Op, errMsg)") {
+		t.Fatal("the deferral suppression is not wired into the alert path")
+	}
+	if !strings.Contains(code.String(), "!isTenantBuildInputFault(c.Op, errMsg, result)") {
+		t.Fatal("the tenant-build suppression was lost")
 	}
 }

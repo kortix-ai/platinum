@@ -572,18 +572,35 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   if (m.failedCommands >= cfg.failedCountThreshold)
     alerts.push({ key: 'failed_commands', severity: 'warning', count: m.failedCommands,
       message: `${m.failedCommands} host command(s) failed in the last ${cfg.failedWindowMin}m` });
-  // 16, not a percentage. Our steady state is 5; a blue-green swap briefly
-  // doubles the CP's pools, so ~12 is the legitimate peak. 16 means a colour
-  // leaked its pools and never drained — the precise failure that exhausted the
-  // server on 2026-08-04 and put the whole fleet on the read-only replica.
+  // 34, not 16, and not a percentage.
   //
-  // Hardcoded, and deliberately NOT a percentage of max_connections: that version
-  // paged continuously because the provider holds 16 of 25 connections at rest,
-  // making ~84% the healthy baseline. An alert that fires on the steady state is
-  // the noise that trains people to ignore the channel.
-  if (m.ourDbConns >= 16)
+  // The old 16 was correct for a POOLED connection: behind the transaction
+  // pooler our 8+8 client connections multiplexed onto ~5 server backends, so
+  // steady state was 5 and ~12 was a blue-green swap. 16 meant a colour had
+  // leaked its pools — the failure that exhausted the server on 2026-08-04 and
+  // put the fleet on the read-only replica.
+  //
+  // 2026-08-12 changed the premise. Prod now connects DIRECT (:5432) instead of
+  // through PlanetScale's pooler, because that pooler was routing a majority of
+  // write transactions to a read-only backend and cost us 2,000 SQLSTATE 25006
+  // errors. With a direct connection every client connection IS a backend, so
+  // the same healthy 8+8 pool now shows as 16 — and the old threshold fired on
+  // the new steady state within two hours.
+  //
+  // Measured after the switch: 16 ours / 28 total / 100 max, with ZERO idle
+  // connections older than 5 minutes — a leak strands old idle backends, and
+  // there were none. 34 keeps the original intent (one leaked colour's worth of
+  // headroom above the real steady state: 16 healthy, ~32 during a blue-green
+  // swap) while still firing long before the server is exhausted at 100.
+  //
+  // Deliberately NOT a percentage of max_connections: that version paged
+  // continuously because the provider holds connections at rest, making the
+  // healthy baseline ~84%. An alert that fires on the steady state is the noise
+  // that trains people to ignore the channel — which is exactly what the stale
+  // 16 became the moment the architecture moved beneath it.
+  if (m.ourDbConns >= 34)
     alerts.push({ key: 'db_conn_leak', severity: 'critical', count: m.ourDbConns,
-      message: `${m.ourDbConns} database connections held by OUR processes (normal is ~5, ~12 mid-deploy). `
+      message: `${m.ourDbConns} database connections held by OUR processes (direct :5432, so normal is ~16, ~32 mid-deploy). `
         + `A colour that leaked its pools exhausts the server, and exhaustion is silent: PgBouncer loses its `
         + `auth connection and serves the READ-ONLY REPLICA, so every write fails with SQLSTATE 25006 while `
         + `pg_is_in_recovery() still says primary and /health stays green. `
