@@ -1,5 +1,14 @@
 # PlatinumBench — capacity, resilience & competitive proof
 
+**BENCH_VERSION: 19** — adds the deterministic H3 VM-cgroup OOM containment
+guard. The old stress verifier could finish without causing an OOM. This
+agent1-only case places a victim and continuously probed neighbour on one
+authoritative host, joins a bounded allocator to the victim's real `pt-vm-*`
+cgroup, and requires `memory.oom.group=1`, a positive `oom_kill` delta, victim
+terminalization, zero neighbour marker failures, an unchanged host-agent PID,
+same-host create/exec recovery, and clean teardown. Target selection is explicit
+so repeated proof covers both hosts instead of depending on scheduler luck.
+
 **BENCH_VERSION: 18** — makes the C1/F2 VM-process-loss durability guard
 placement-aware in the two-host agent1 cell. The verifier resolves the sandbox's
 authoritative `host_id` against authenticated live host inventory, injects the
