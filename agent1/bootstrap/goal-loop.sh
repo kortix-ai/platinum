@@ -52,12 +52,16 @@ while :; do
   rc=$?
   dur=$(( $(date +%s) - t0 ))
 
-  # classify the cycle
+  # classify the cycle. A cycle that exits 0 after real work is SUCCESS even if a
+  # transient disconnect blip appears mid-run and Codex recovered from it — the
+  # disconnect signature only means failure when it actually killed the run (exit≠0).
   upstream=""; fail=0
-  [ "$rc" != 0 ] && fail=1
-  [ "$dur" -lt "$MIN_CYCLE_SEC" ] && fail=1
-  if grep -qiE 'stream disconnected|Reconnecting\.\.\.|channel closed|error sending request for url' "$CY_LOG" 2>/dev/null; then
-    fail=1; upstream=" (UPSTREAM: OpenAI stream disconnect)"
+  if [ "$rc" != 0 ]; then
+    fail=1
+    grep -qiE 'stream disconnected|Reconnecting\.\.\.|channel closed|error sending request for url' "$CY_LOG" 2>/dev/null \
+      && upstream=" (UPSTREAM: OpenAI stream disconnect)"
+  elif [ "$dur" -lt "$MIN_CYCLE_SEC" ]; then
+    fail=1  # exited 0 but too fast to have done real work
   fi
 
   if [ "$fail" = 1 ]; then
