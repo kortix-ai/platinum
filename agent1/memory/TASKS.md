@@ -31,6 +31,9 @@ Source of truth for everything Marko asked + build status. Update continuously.
 - ⏳ Public reproducible harness + dashboard (credibility artifacts)
 - ✅ A7/A8 lifecycle topology guard: pause/resume aliases plus CPU/RAM/disk grow,
   CPU/RAM shrink, disk-shrink refusal, persistent bytes, capacity truth, repeat-five
+- ✅ A5 explicit clone-from-snapshot guard: named-snapshot time fidelity, later-parent
+  exclusion, parent/child divergence, authoritative lineage/identity/capacity, bounded
+  clone readiness, and self-asserted cleanup passed repeat-five
 
 ## Memory / documentation
 - ✅ agent1/memory: MEMORY (hub) · SEMANTIC · BUILD-LOG · PROCEDURAL
@@ -85,6 +88,12 @@ Source of truth for everything Marko asked + build status. Update continuously.
   1.612–1.650s, CPU/RAM shrink with grown disk retained was 0.640–0.689s, final resume
   was 0.435–0.510s, persistent bytes and guest/row/capacity truth held, disk shrink
   refused without mutation, and no sandbox leaked. Coverage is 39/54 (72%).
+- ✅ A5 explicit clone-from-snapshot locked: BENCH_VERSION 27 passed five identical
+  public-edge runs at 70/70 assertions. Snapshot readiness was 707–720ms, clone
+  acceptance 301–320ms, and clone-to-running 1.786–1.808s. Snapshot-time bytes,
+  post-snapshot exclusion, child/parent divergence, authoritative lineage/fresh vsock/
+  shape/placement, fleet capacity, snapshot deletion, and zero guest leak all held.
+  Coverage is 40/54 (74%); webhook delivery/retry is the only missing flow.
 - ✅ Compat slice hardened and green: real pinned Daytona/e2b SDKs now run live rather
   than being unresolved/skipped. The first repeat-five was 0/5 and exposed a missing
   host `forward` base chain plus a verifier archive/delete race. Runtime self-heal,

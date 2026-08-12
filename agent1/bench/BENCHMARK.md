@@ -1,5 +1,12 @@
 # PlatinumBench — capacity, resilience & competitive proof
 
+**BENCH_VERSION: 27** — adds the A5 explicit clone-from-snapshot guard. Five
+identical public-edge runs must create a named snapshot, mutate the parent after
+that point, and clone from the explicit snapshot ID. The child must contain the
+snapshot-time persistent bytes, exclude later parent bytes, diverge independently,
+and reach running within a fixed bound. API lineage, authoritative placement,
+fresh guest identity, shape, capacity accounting, and clean teardown are mandatory.
+
 **BENCH_VERSION: 26** — adds the A7/A8 live lifecycle-topology guard. Five
 identical public-edge runs must preserve persistent bytes across the pause/resume
 aliases, grow CPU/RAM/disk, shrink CPU/RAM while retaining the grown disk, and

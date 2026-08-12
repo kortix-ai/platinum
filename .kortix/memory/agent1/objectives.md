@@ -157,7 +157,7 @@ for `main`:
 8. **Alert independence.** alert-cron runs on the box it monitors (shared
    fate — proven blind in the 2026-08-08 incident). Move lane alerting off-box.
 9. **Coverage to 100%.** `bun agent1/bench/coverage.ts` is the matrix —
-    72% probed (15 bench + 24 verify of 54 flows), 2 missing,
+    74% probed (15 bench + 25 verify of 54 flows), 1 missing,
     13 partial. H3 is now explicit partial coverage rather than hidden inside H4:
     BENCH_VERSION 20 deterministically exposes the current atomicity/convergence gap.
     Every cycle that adds a probe moves a flow up; every limits
@@ -192,6 +192,19 @@ for `main`:
     repeat-five on both hosts, with zero neighbour loss. Do not retry another variant;
     return only with a genuinely new trigger architecture.
 ## Done
+
+- **2026-08-12 — A5 explicit clone-from-snapshot benchmark-locked.** BENCH_VERSION
+  27 creates a persistent public-edge source, snapshots one rootfs version, advances the
+  parent, and clones from the explicit snapshot ID. Five final identical runs passed
+  70/70 assertions with no flake: snapshot readiness 707–720ms, clone acceptance
+  301–320ms, and clone-to-running 1.786–1.808s. Every child retained only snapshot-time
+  bytes, excluded the later parent file, diverged independently, and matched authoritative
+  placement, fresh vsock identity, shape, lineage, and capacity. Cleanup was promoted
+  into the scored guard: every iteration removed both guests and the snapshot and required
+  fleet counters reconciled before green. Coverage moved 39/54 (72%) → 40/54 (74%),
+  leaving webhook delivery/retry as the sole missing flow. Preliminary green report:
+  `reports/agent1/verify/2026-08-12T18-41-01-068Z-cloneSnapshot.json`; final strengthened
+  report: `reports/agent1/verify/2026-08-12T18-42-38-128Z-cloneSnapshot.json`.
 
 - **2026-08-12 — A7/A8 pause/resume aliases and resize topology benchmark-locked.**
   BENCH_VERSION 26 uses one real public-edge sandbox per run and requires persistent

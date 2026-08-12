@@ -29,7 +29,7 @@ export const FLOWS: Flow[] = [
   // ── state & storage ──
   { area: "state", flow: "fork (warm CoW)", status: "bench", probe: "bench:fork_warm_ms + verify/e2e-deep.sh persistent-byte/isolation guard", notes: "disk-only one-shot fork excludes guest tmpfs" },
   { area: "state", flow: "snapshot", status: "bench", probe: "bench:snapshot_ms + verify/e2e-deep.sh persistent rollback guard", notes: "disk-only snapshot excludes guest tmpfs" },
-  { area: "state", flow: "clone from snapshot", status: "missing" },
+  { area: "state", flow: "clone from snapshot", status: "verify", probe: "verify/clone-snapshot-e2e.sh", notes: "BENCH_VERSION 27 repeat-five requires explicit snapshot lineage, snapshot-time persistent bytes, post-snapshot exclusion, parent/child divergence, authoritative placement/identity/shape, capacity truth, bounded readiness, and clean teardown" },
   { area: "state", flow: "backup → host-loss restore", status: "bench", probe: "bench:physical-host-loss c1-physical-host-loss", notes: "real Elastic Metal power-off → automatic survivor restore with signed byte-fidelity + RTO/RPO" },
   { area: "state", flow: "snapshot signature verification", status: "partial", probe: "apps/api snapshotSig tests", notes: "no live tamper probe" },
   { area: "state", flow: "volumes create/attach/mount/detach", status: "partial", probe: "verify/p1 waves", notes: "single-attach contract; no failure-mode probe" },

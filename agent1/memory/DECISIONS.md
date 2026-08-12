@@ -218,3 +218,10 @@ it. Amend status in place when a decision changes; keep the trail.
   the authoritative row, reconciles every host allocation counter, requires immutable
   HTTP 400 disk-shrink refusal, and finishes through the resume alias. Five repeat runs
   held across both agent1 hosts. ✅
+- **2026-08-12 · Explicit snapshot clone is a separate state-branch contract from
+  one-shot fork** — snapshot/restore and `/fork` coverage does not prove that a caller-
+  selected snapshot remains cloneable after the parent advances. BENCH_VERSION 27
+  therefore snapshots one rootfs version, commits later parent state, and requires the
+  named-snapshot child to restore only the earlier bytes, diverge independently, carry
+  truthful lineage with a fresh guest identity, reconcile capacity, and clean every row
+  before green. Five identical public-edge runs held. ✅

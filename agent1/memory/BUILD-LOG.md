@@ -1190,3 +1190,35 @@ Secret Scan `31628388165` was in progress, so their eventual results are not cla
 The kept change is benchmark/verifier code, reports, and memory only; no runtime
 deployment was required. No main/staging/prod branch, host, API, environment, secret,
 or deployment was touched.
+
+### 2026-08-12 20:43 · Locked A5 explicit clone-from-snapshot repeat-five
+what: added BENCH_VERSION 27 `cloneSnapshot`, a bounded lane-aware public-edge guard for
+the last missing state flow. Each run creates one legal persistent source, commits a
+rootfs marker, takes and awaits a named snapshot, advances the parent state, and invokes
+`/clone` with that explicit snapshot ID. It requires truthful API lineage, bounded child
+readiness, exact snapshot-time bytes, exclusion of post-snapshot parent state, independent
+child/parent writes, authoritative same-host placement with a fresh vsock identity and
+identical shape, exact host capacity accounting, snapshot deletion, zero live verifier
+rows, and reconciled fleet counters. The preliminary green repeat-five relied on EXIT-
+trap cleanup that was only audited externally; the final fixed guard promotes teardown
+into its own pass/fail assertion before tallying green.
+why: `/fork` proves a one-shot snapshot+branch, but does not prove that an earlier named
+snapshot remains a truthful selectable branch after the parent advances. Explicit clone
+is a core agent tree-search primitive and was one of only two completely missing catalog
+flows; known-hard H3 remains correctly parked after three rejected approaches.
+outcome: benchmark hardening kept; no product/runtime change or deployment. The final
+unchanged repeat-five passed 70/70 assertions without flake. Snapshot readiness was
+707–720ms, clone acceptance 301–320ms, and clone-to-running 1.786–1.808s. Every state,
+identity, lineage, capacity, and self-cleanup invariant held. Coverage moved 39/54 (72%)
+to 40/54 (74%); webhook delivery/retry is now the sole completely missing flow. Final
+public health and independent create→exec→delete passed; both hosts were ready,
+proxy-reachable, freshly heartbeating, and at zero CPU/RAM/disk allocation, with zero
+clone-verifier guests or snapshots retained.
+evidence: exact command `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun
+agent1/run-verify.ts --lane agent1 --suite cloneSnapshot --repeat 5`; preliminary report
+`reports/agent1/verify/2026-08-12T18-41-01-068Z-cloneSnapshot.json`; final strengthened
+report `reports/agent1/verify/2026-08-12T18-42-38-128Z-cloneSnapshot.json`; `bash -n`,
+runner production bundle, focused Bun tests 6/6, coverage calculation, diff check,
+authenticated fleet/zero-leak audit, public `/health`, and exact final liveness command
+all passed. No main/staging/prod branch, host, API, environment, secret, or deployment
+was touched.

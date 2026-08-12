@@ -24,6 +24,7 @@ bun agent1/run-verify.ts --lane agent1 --suite perf --repeat 5              # bo
 bun agent1/run-verify.ts --lane agent1 --suite stability --repeat 5         # D3/B4/single-CH death stability corpus
 bun agent1/run-verify.ts --lane agent1 --suite filesStreaming --repeat 5    # ranged reads + SSE ready/change corpus
 bun agent1/run-verify.ts --lane agent1 --suite lifecycleResize --repeat 5   # A7/A8 aliases + resize topology/fidelity
+bun agent1/run-verify.ts --lane agent1 --suite cloneSnapshot --repeat 5     # A5 explicit named-snapshot clone fidelity
 ```
 - Output is a **capacity profile** (tails + knee + RTO), never a score → `reports/agent1/bench/*.json`.
 - L1 reports retain failures without retry at two levels: stage `errorKinds` (failed
@@ -339,3 +340,11 @@ bun agent1/run-verify.ts --lane agent1 --suite lifecycleResize --repeat 5   # A7
   shrink is unsupported by design: issue it once, require HTTP 400
   `disk_shrink_unsupported`, prove the stopped row was unchanged, then resume and
   verify bytes/topology again before cleanup.
+- `cloneSnapshot` is destructive only to its two verifier-owned sandboxes and named
+  snapshot. Write the rootfs oracle before snapshot, wait for the snapshot row, then
+  mutate the parent before calling `/clone` with the explicit snapshot ID. Certification
+  requires the child to retain snapshot-time bytes, exclude the later parent file,
+  diverge without modifying the parent, and agree with authoritative lineage, fresh
+  vsock identity, shape, placement, and fleet capacity. Run cleanup before printing the
+  final tally and require zero live run rows, zero retained snapshots, and reconciled
+  fleet counters; an EXIT trap alone is recovery, not a clean-teardown assertion.

@@ -432,3 +432,13 @@ counters agreed throughout; disk shrink returned exact HTTP 400
 stdout that already ended in newline, and `tail -1` selected the blank record despite
 truthful guest bytes. Coverage moved to 39/54 (72%), leaving two completely missing
 flows: clone-from-snapshot and webhook delivery/retry.
+**Explicit snapshot-clone lock (BENCH_VERSION 27, 2026-08-12):** the dedicated
+public-edge guard snapshots a persistent rootfs marker, mutates the parent afterward,
+then clones from that exact snapshot ID. Five final identical runs passed 70/70
+assertions: snapshot readiness 707–720ms, clone acceptance 301–320ms, and clone-to-
+running 1.786–1.808s. Every child contained the snapshot-time bytes, excluded the later
+parent file, diverged without mutating its parent, and matched authoritative placement,
+fresh vsock identity, shape, lineage, and capacity. Each run removed both guests and the
+snapshot before tallying green; independent liveness and both-host zero-allocation held.
+Coverage moved to 40/54 (74%), leaving webhook delivery/retry as the sole completely
+missing flow.

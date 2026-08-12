@@ -1,0 +1,163 @@
+{
+  "lane": "agent1",
+  "suite": "cloneSnapshot",
+  "repeat": 5,
+  "startedAt": "2026-08-12T18:41:58.128Z",
+  "finishedAt": "2026-08-12T18:42:38.128Z",
+  "pass": 5,
+  "fail": 0,
+  "skipped": 0,
+  "flakes": {},
+  "results": [
+    {
+      "script": "verify/clone-snapshot-e2e.sh",
+      "run": 1,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 8,
+      "tally": {
+        "pass": 14,
+        "fail": 0
+      },
+      "logTail": [
+        "  ✓ ready lane template and legal shape discovered             inline-2ef57858e5ddb904 1/1024MiB/5GiB",
+        "  ✓ source reached running                                     sbx_01KZVMFZC9KZYS9PBDRD587ZHY",
+        "  ✓ snapshot-time persistent marker committed                  snapshot-clone-snapshot-1786560117-89959",
+        "  ✓ named snapshot accepted                                    snap_01KZVMG0D1PRJ7M7ZZPKTBY8AY http=200 accept=416ms",
+        "  ✓ snapshot became clone-readable                             ready=710ms",
+        "  ✓ post-snapshot parent bytes committed                       parent-after-clone-snapshot-1786560117-89959",
+        "  ✓ explicit clone accepted with truthful lineage              sbx_01KZVMG1JBR4MVYSX8XCFBWYRJ accept=303ms",
+        "  ✓ clone reached running within fixed bound                   rto=1794ms",
+        "  ✓ clone restored exact snapshot-time bytes                   child=snapshot-clone-snapshot-1786560117-89959 parent=parent-after-clone-snapshot-1786560117-89959",
+        "  ✓ clone excluded post-snapshot parent file                   http=404",
+        "  ✓ child write diverged without mutating parent               child=child-write-clone-snapshot-1786560117-89959 parent=parent-after-clone-snapshot-1786560117-89959",
+        "  ✓ authoritative placement, identity, shape, lineage agree    true|true|true|true|true",
+        "  ✓ source-host capacity reconciled with both guests           true|true|true",
+        "  ✓ snapshot, guests, and fleet capacity cleaned               0|0|true",
+        "",
+        "METRICS snapshot_ready_ms=710 clone_accept_ms=303 clone_ready_ms=1794",
+        "PASS: 14  FAIL: 0"
+      ]
+    },
+    {
+      "script": "verify/clone-snapshot-e2e.sh",
+      "run": 2,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 8,
+      "tally": {
+        "pass": 14,
+        "fail": 0
+      },
+      "logTail": [
+        "  ✓ ready lane template and legal shape discovered             inline-2ef57858e5ddb904 1/1024MiB/5GiB",
+        "  ✓ source reached running                                     sbx_01KZVMG7F2YDT7XWXKH6BGW1K0",
+        "  ✓ snapshot-time persistent marker committed                  snapshot-clone-snapshot-1786560126-90394",
+        "  ✓ named snapshot accepted                                    snap_01KZVMG8DJ17AH0R2H5ZEJM8GM http=200 accept=419ms",
+        "  ✓ snapshot became clone-readable                             ready=712ms",
+        "  ✓ post-snapshot parent bytes committed                       parent-after-clone-snapshot-1786560126-90394",
+        "  ✓ explicit clone accepted with truthful lineage              sbx_01KZVMG9JNZQYAJCM9R0V298ET accept=320ms",
+        "  ✓ clone reached running within fixed bound                   rto=1808ms",
+        "  ✓ clone restored exact snapshot-time bytes                   child=snapshot-clone-snapshot-1786560126-90394 parent=parent-after-clone-snapshot-1786560126-90394",
+        "  ✓ clone excluded post-snapshot parent file                   http=404",
+        "  ✓ child write diverged without mutating parent               child=child-write-clone-snapshot-1786560126-90394 parent=parent-after-clone-snapshot-1786560126-90394",
+        "  ✓ authoritative placement, identity, shape, lineage agree    true|true|true|true|true",
+        "  ✓ source-host capacity reconciled with both guests           true|true|true",
+        "  ✓ snapshot, guests, and fleet capacity cleaned               0|0|true",
+        "",
+        "METRICS snapshot_ready_ms=712 clone_accept_ms=320 clone_ready_ms=1808",
+        "PASS: 14  FAIL: 0"
+      ]
+    },
+    {
+      "script": "verify/clone-snapshot-e2e.sh",
+      "run": 3,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 8,
+      "tally": {
+        "pass": 14,
+        "fail": 0
+      },
+      "logTail": [
+        "  ✓ ready lane template and legal shape discovered             inline-2ef57858e5ddb904 1/1024MiB/5GiB",
+        "  ✓ source reached running                                     sbx_01KZVMGF5YD2J0321WS386ZZ7Q",
+        "  ✓ snapshot-time persistent marker committed                  snapshot-clone-snapshot-1786560134-90816",
+        "  ✓ named snapshot accepted                                    snap_01KZVMGG36JQ5B1EZ50ZHMY0P8 http=200 accept=422ms",
+        "  ✓ snapshot became clone-readable                             ready=718ms",
+        "  ✓ post-snapshot parent bytes committed                       parent-after-clone-snapshot-1786560134-90816",
+        "  ✓ explicit clone accepted with truthful lineage              sbx_01KZVMGH7EBMNGA2KFTY2KJNWQ accept=301ms",
+        "  ✓ clone reached running within fixed bound                   rto=1786ms",
+        "  ✓ clone restored exact snapshot-time bytes                   child=snapshot-clone-snapshot-1786560134-90816 parent=parent-after-clone-snapshot-1786560134-90816",
+        "  ✓ clone excluded post-snapshot parent file                   http=404",
+        "  ✓ child write diverged without mutating parent               child=child-write-clone-snapshot-1786560134-90816 parent=parent-after-clone-snapshot-1786560134-90816",
+        "  ✓ authoritative placement, identity, shape, lineage agree    true|true|true|true|true",
+        "  ✓ source-host capacity reconciled with both guests           true|true|true",
+        "  ✓ snapshot, guests, and fleet capacity cleaned               0|0|true",
+        "",
+        "METRICS snapshot_ready_ms=718 clone_accept_ms=301 clone_ready_ms=1786",
+        "PASS: 14  FAIL: 0"
+      ]
+    },
+    {
+      "script": "verify/clone-snapshot-e2e.sh",
+      "run": 4,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 8,
+      "tally": {
+        "pass": 14,
+        "fail": 0
+      },
+      "logTail": [
+        "  ✓ ready lane template and legal shape discovered             inline-2ef57858e5ddb904 1/1024MiB/5GiB",
+        "  ✓ source reached running                                     sbx_01KZVMGQ19BT2AMZJ57WTTX0VB",
+        "  ✓ snapshot-time persistent marker committed                  snapshot-clone-snapshot-1786560142-91240",
+        "  ✓ named snapshot accepted                                    snap_01KZVMGR3EDSM1SARSY31F9XFP http=200 accept=418ms",
+        "  ✓ snapshot became clone-readable                             ready=720ms",
+        "  ✓ post-snapshot parent bytes committed                       parent-after-clone-snapshot-1786560142-91240",
+        "  ✓ explicit clone accepted with truthful lineage              sbx_01KZVMGS7NNA4NRM49KTNBB125 accept=318ms",
+        "  ✓ clone reached running within fixed bound                   rto=1794ms",
+        "  ✓ clone restored exact snapshot-time bytes                   child=snapshot-clone-snapshot-1786560142-91240 parent=parent-after-clone-snapshot-1786560142-91240",
+        "  ✓ clone excluded post-snapshot parent file                   http=404",
+        "  ✓ child write diverged without mutating parent               child=child-write-clone-snapshot-1786560142-91240 parent=parent-after-clone-snapshot-1786560142-91240",
+        "  ✓ authoritative placement, identity, shape, lineage agree    true|true|true|true|true",
+        "  ✓ source-host capacity reconciled with both guests           true|true|true",
+        "  ✓ snapshot, guests, and fleet capacity cleaned               0|0|true",
+        "",
+        "METRICS snapshot_ready_ms=720 clone_accept_ms=318 clone_ready_ms=1794",
+        "PASS: 14  FAIL: 0"
+      ]
+    },
+    {
+      "script": "verify/clone-snapshot-e2e.sh",
+      "run": 5,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 8,
+      "tally": {
+        "pass": 14,
+        "fail": 0
+      },
+      "logTail": [
+        "  ✓ ready lane template and legal shape discovered             inline-2ef57858e5ddb904 1/1024MiB/5GiB",
+        "  ✓ source reached running                                     sbx_01KZVMGYX57GSPPA6TZ7NYP9K6",
+        "  ✓ snapshot-time persistent marker committed                  snapshot-clone-snapshot-1786560150-91665",
+        "  ✓ named snapshot accepted                                    snap_01KZVMGZZTE9W55ZMAF7YKJAN8 http=200 accept=415ms",
+        "  ✓ snapshot became clone-readable                             ready=707ms",
+        "  ✓ post-snapshot parent bytes committed                       parent-after-clone-snapshot-1786560150-91665",
+        "  ✓ explicit clone accepted with truthful lineage              sbx_01KZVMH14JZSPYY8W0ASW6Q58E accept=308ms",
+        "  ✓ clone reached running within fixed bound                   rto=1807ms",
+        "  ✓ clone restored exact snapshot-time bytes                   child=snapshot-clone-snapshot-1786560150-91665 parent=parent-after-clone-snapshot-1786560150-91665",
+        "  ✓ clone excluded post-snapshot parent file                   http=404",
+        "  ✓ child write diverged without mutating parent               child=child-write-clone-snapshot-1786560150-91665 parent=parent-after-clone-snapshot-1786560150-91665",
+        "  ✓ authoritative placement, identity, shape, lineage agree    true|true|true|true|true",
+        "  ✓ source-host capacity reconciled with both guests           true|true|true",
+        "  ✓ snapshot, guests, and fleet capacity cleaned               0|0|true",
+        "",
+        "METRICS snapshot_ready_ms=707 clone_accept_ms=308 clone_ready_ms=1807",
+        "PASS: 14  FAIL: 0"
+      ]
+    }
+  ]
+}

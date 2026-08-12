@@ -63,6 +63,7 @@ const SUITES: Record<string, Script[]> = {
   filesStreaming: [{ path: "verify/files-streaming-e2e.sh", timeoutMin: 10 }],
   autoLifecycle: [{ path: "verify/auto-lifecycle-e2e.sh", destructive: true, timeoutMin: 10 }],
   lifecycleResize: [{ path: "verify/lifecycle-resize-e2e.sh", destructive: true, timeoutMin: 20 }],
+  cloneSnapshot: [{ path: "verify/clone-snapshot-e2e.sh", destructive: true, timeoutMin: 20 }],
 };
 
 // ── Args ─────────────────────────────────────────────────────────────────────
