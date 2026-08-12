@@ -852,3 +852,32 @@ agent1 ADMIN_TOKEN) bun agent1/bench/run.ts --lane agent1 --layer liveness` = PA
 verifier report `reports/agent1/bench/2026-08-12T14-37-11-358Z-durability.json`; public
 `/health` = ok; zero live run-owned sandboxes remained. No main/staging/prod branch, host,
 API, or environment was touched.
+
+### 2026-08-12 16:45 · Locked placement-aware F2 durability across both hosts
+what: replaced the C1/F2 verifier's fixed `agent1-host` VM-loss injection with
+BENCH_VERSION 18. It reads the sandbox's authoritative `host_id`, resolves it only through
+authenticated ready/proxy-reachable agent1 inventory, and SSHes to that exact public IP.
+The remote selector requires an exact `cloud-hypervisor` executable plus the sandbox ID;
+the first challenger exposed that `pgrep -x cloud-hypervisor` cannot match Linux's 15-byte
+comm field, so the final selector walks exact `/proc/*/exe` identities without broad
+self-matching. Added three fail-closed placement resolution tests.
+why: the prior run successfully uploaded 36 MB in 4.1s but faulted host-1 while its guest
+lived on host-2, making F2 proof dependent on scheduler luck in the production-parallel
+two-host cell.
+outcome: kept. The first BENCH_VERSION 18 run is retained red because of the portable
+process-name finding; cleanup and lane health held. Three identical final public-edge runs
+then covered host-1 once and host-2 twice. Backup was 2.9/4.1/2.9s, detection
+3.9/4.2/4.0s, restore-to-exec RTO 10.9/14.0/10.3s, and conservative RPO
+3.6/4.7/3.5s. Every Ed25519 marker verified and every invariant held. Zero benchmark
+sandboxes remained, both hosts ended fresh/ready/proxy-reachable and uncordoned, and
+independent public create→exec→delete passed. Coverage remains 32/52 (62%): this hardens
+an existing F2 probe rather than claiming a new flow.
+evidence: before `reports/agent1/bench/2026-08-12T14-37-11-358Z-durability.json`;
+retained negative challenger `reports/agent1/bench/2026-08-12T14-43-05-684Z-durability.json`;
+final command `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun
+agent1/bench/run.ts --lane agent1 --layer durability`; final reports
+`reports/agent1/bench/2026-08-12T14-43-52-382Z-durability.json`,
+`14-44-21-159Z`, and `14-44-41-887Z`; placement tests 3/3, combined benchmark tests 9/9,
+runner compile, diff check, live host/zero-leak audit, and independent liveness passed;
+implementation/evidence commit `36eb6e26`. No main/staging/prod branch, host, API, or
+environment was touched.

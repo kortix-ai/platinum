@@ -158,3 +158,9 @@ it. Amend status in place when a decision changes; keep the trail.
   sequences only after the CP response, the rollout requires `seq>=7` after 30 seconds,
   and CI finishes with public create→exec→delete. Exact Agent-1 workflow `31607419872`
   held this contract on both hosts. ✅
+- **2026-08-12 · Destructive VM fault probes follow authoritative placement and exact
+  process identity** — a fixed SSH alias makes a multi-host durability guard topology-
+  dependent, while broad process matching can select its own remote wrapper. BENCH_VERSION
+  18 resolves `host_id` through authenticated inventory, requires that host ready and
+  proxy-reachable with a safe IP, then selects an exact Cloud Hypervisor executable whose
+  cmdline contains the sandbox ID. Three cross-host signed restores held. ✅

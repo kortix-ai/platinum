@@ -121,6 +121,15 @@ took 2.9–5.2s, loss detection 3.7–3.9s, restore-to-exec RTO 7.9–9.1s, and 
 conservative pre-backup-marker RPO upper bound was 3.5–5.8s. This proves F2 remote
 backup fidelity and the recovery code path; it does not prove whole-physical-host
 C1 failover because the one-host cell has no second recovery target.
+**Placement-aware remote-durability lock (BENCH_VERSION 18, 2026-08-12):** after the
+cell expanded to two hosts, the old F2 verifier still faulted the fixed host-1 alias and
+failed whenever placement selected host-2. The guard now resolves authoritative sandbox
+`host_id` against authenticated ready/proxy-reachable inventory and selects only an exact
+Cloud Hypervisor executable carrying that sandbox ID. Three identical final runs covered
+host-1 once and host-2 twice; backup was 2.9–4.1s, detection 3.9–4.2s,
+restore-to-exec RTO 10.3–14.0s, RPO 3.5–4.7s, and every Ed25519 marker verified.
+Cleanup and independent public liveness held. This locks VM-process-loss F2 across the
+current cell; real physical-host C1 remains the separate provider-fenced guard.
 **Physical-host-loss baseline (BENCH_VERSION 4, 2026-08-12):** agent1 now has a
 second protected EM-B130E-NVMe-64G recovery host with the same kernel/family,
 XFS reflink data dir, S3 namespace, secure host key, trusted vsock/sealing path,

@@ -252,11 +252,12 @@ bun agent1/run-verify.ts --lane agent1 --suite stability --repeat 5         # D3
   binary, record its checksum/version and verify journal S3 state; that build cannot parse
   the current URL endpoint and is archive/CAS local-only, so it is degraded recovery,
   never a completed fix.
-- `durability` currently injects VM loss through the fixed `agent1-host` SSH alias even
-  though placement spans two hosts. A backup can complete correctly and the verifier can
-  then fail with an empty SSH error when the guest lives on host-2. Until the probe resolves
-  placement to the owning host's public IP/key (as `disk-pressure` does), retain such a run
-  as a red verifier finding and do not interpret it as an S3 restore regression.
+- `durability` must resolve the sandbox detail's authoritative `host_id` against the
+  authenticated `/v1/admin/hosts` inventory and fault only that ready/proxy-reachable
+  host. Select the guest by exact `/proc/*/exe` basename `cloud-hypervisor` plus sandbox ID
+  in its cmdline; `pgrep -x cloud-hypervisor` is not portable because Linux comm names are
+  capped at 15 bytes, while broad `pgrep -f` can self-match an SSH wrapper. BENCH_VERSION
+  18 locks both agent1 hosts with signed restore evidence.
 - An empty public-IP discovery result is a transient observation, not authority to erase a
   known host route. Verify both the live `public_ip` and `proxy_reachable` after every host
   restart; BENCH_VERSION 13 guards this on agent1.

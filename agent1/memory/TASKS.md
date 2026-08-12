@@ -88,10 +88,11 @@ Source of truth for everything Marko asked + build status. Update continuously.
   authoritative accepted/rejected sequences, and gates host rolls on `seq>=7` beyond 30s
   plus public create→exec→delete. Exact workflow `31607419872` passed both hosts; later
   sequences advanced, both hosts restored S3/CAS capability, and independent liveness held.
-- ⏳ Make the C1/F2 VM-process-loss durability probe placement-aware. The post-heartbeat
-  run uploaded 36 MB to S3 in 4.1s, then failed fault injection because its fixed
-  `agent1-host` SSH alias cannot kill a guest placed on host-2. Retain report
-  `reports/agent1/bench/2026-08-12T14-37-11-358Z-durability.json` as verifier evidence.
+- ✅ C1/F2 VM-process-loss durability is placement-aware. BENCH_VERSION 18 resolves the
+  sandbox's authoritative host against authenticated inventory and kills only its exact
+  Cloud Hypervisor process. Three identical final runs covered both hosts and held signed
+  restore fidelity: backup 2.9–4.1s, detection 3.9–4.2s, RTO 10.3–14.0s, RPO 3.5–4.7s;
+  zero verifier guests leaked and independent public liveness passed.
 - ⏳ H3 deterministic VM OOM containment: the new cgroup injector proved the champion's
   `memory.oom.group=0` and one held sample (victim 13.1s, neighbour 0/42 failures), but
   `OOMPolicy=kill` was rejected/reverted when its roll encountered the independent P0.

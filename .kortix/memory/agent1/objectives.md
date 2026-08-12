@@ -157,7 +157,7 @@ for `main`:
 8. **Alert independence.** alert-cron runs on the box it monitors (shared
    fate — proven blind in the 2026-08-08 incident). Move lane alerting off-box.
 9. **Coverage to 100%.** `bun agent1/bench/coverage.ts` is the matrix —
-    58% probed (11 bench + 19 verify of 52 flows), 10 missing,
+    62% probed (13 bench + 19 verify of 52 flows), 8 missing,
     12 partial. Every cycle that adds a probe moves a flow up; every limits
     run that finds a new failure mode adds a flow. Method: `agent1/METHOD.md`
     (autoresearch loop — one change, fixed measure, keep or revert).
@@ -181,13 +181,15 @@ for `main`:
     sample is not atomic-containment proof. The `OOMPolicy=kill` challenger and harness
     were fully reverted when the independent heartbeat P0 appeared; recover the harness
    from `1245dae2` and resume champion/challenger only after safe current-binary rolls.
-14. **Make VM-process-loss durability placement-aware.** The current F2 probe always SSHes
-   to `agent1-host`; after the recurring-heartbeat fix it successfully uploaded a 36 MB
-   backup in 4.1s but could not inject VM loss because placement selected host-2. Resolve
-   the owning host from live lane inventory, inject only there, then repeat the signed
-   backup→loss→restore guard without weakening cleanup.
-
 ## Done
+
+- **2026-08-12 — Placement-aware VM-process-loss durability locked.** The prior guard
+  uploaded a 36 MB S3 backup in 4.1s but faulted only the `agent1-host` alias, so host-2
+  placement produced a red verifier result. BENCH_VERSION 18 resolves authenticated live
+  placement and selects the exact Cloud Hypervisor executable plus sandbox ID. Three final
+  runs covered host-1 once and host-2 twice, all verifying signed bytes at backup
+  2.9–4.1s, detection 3.9–4.2s, RTO 10.3–14.0s, and RPO 3.5–4.7s, with clean teardown
+  and independent public liveness.
 
 - **2026-08-12 — Recurring-heartbeat-safe host release locked.** The apparent tick-six
   freeze was a wire rejection: BENCH_VERSION 16's fresh capacity snapshot serialized a
