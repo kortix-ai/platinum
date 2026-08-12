@@ -16,7 +16,7 @@
 import { db } from './db/client';
 import { sandboxes, hosts, hostCommands, volumes } from './db/schema';
 import { eq, sql, and, isNull } from 'drizzle-orm';
-import { enqueueHostCommand } from './hostCommandPolicy';
+import { enqueueHostCommand, stageCloneBudgetS } from './hostCommandPolicy';
 import { publicRegionForDatacenter } from './regions';
 import { requiredSecretPolicyVForSandbox } from './scheduler';
 
@@ -339,10 +339,22 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // grace for an upload still in flight from a very recent stop. Cross-DC rsync
   // is NOT a usable fallback (no host↔host ssh between DCs), so on this fleet
   // the fast path has to win: the deadline must comfortably cover the upload.
+  //
+  // AND, ON A RUNNING-MIGRATE, THE CLONE THAT NOW PRECEDES THAT UPLOAD. The host
+  // takes the uploader's reflink behind the stop rather than inside it
+  // (snapupload_stage.go), so the stop we just awaited returns before the clone
+  // starts and this window has to cover both. Without the extra grace the change
+  // silently ate 26 s of the 240 s at p50 — and up to 102 s at the worst measured
+  // clone — off the budget for the upload itself, whose only fallback here is
+  // crossHostTransferRefusal throwing. Same per-row rate the CP budgets a start's
+  // fence wait with, from the same measurement. A stopped-migrate is untouched: no
+  // stop was kicked, so there is no clone of ours in flight, and lengthening its
+  // grace would only slow every drain of a box that has no refs at all.
   const srcS3Capable = !!(src.metadata as any)?.s3Configured;
   let cur = sbx;
   {
-    const deadline = Date.now() + (!srcS3Capable ? 0 : startedRunning ? 240000 : 30000);
+    const cloneGraceMs = startedRunning ? stageCloneBudgetS(sbx.diskGb) * 1000 : 0;
+    const deadline = Date.now() + (!srcS3Capable ? 0 : (startedRunning ? 240000 : 30000) + cloneGraceMs);
     for (;;) {
       const [r] = await db.select().from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
       if (r) cur = r;

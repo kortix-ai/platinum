@@ -1335,25 +1335,23 @@ func maybeSudo(argv []string) []string {
 // [alert:stuck_provisioning]. Rule 1 there is stated as an invariant, not a
 // preference: BACKGROUND WORK MAY NEVER HOLD EVERY SLOT.
 //
-// WHICH SIDE PAYS, deliberately. Classifying the stop's clone background means
-// it can queue behind a burst of creates, and that queueing is inside the stop
-// command's visibility deadline (apps/api/src/hostCommandPolicy.ts). Blowing
-// that deadline is survivable and bounded IN THE CONTROL PLANE: the command is
-// marked 'failed', the host's real completion is dropped as a duplicate, and the
-// row converges to 'stopped' — no failed-start, no delete (reconciler.ts:3049
-// restricts the failed-start reap to starting/resuming precisely because a stop
-// can leave a live guest).
+// WHICH SIDE PAYS, deliberately, and it is no longer the stop. The staging clone
+// runs BEHIND sandbox.stop now (the stop acquires the fence and hands the clone
+// to a background goroutine — pause.go), because paying for it inside the command
+// took prod's stop p50 from 1,514 ms to 28,959 ms. So queueing here is not spent
+// inside anybody's deadline by default: an idle-stop sweep's clones can sit in
+// this queue for as long as the host needs and no command is waiting on them.
 //
-// THAT IS NOT THE WHOLE CONSEQUENCE, and stating only the CP half is what this
-// comment used to do. 'stopped' makes a /start legal, so the reconciler
-// converging an overrun stop hands the user a start while the clone is still
-// QUEUED right here. The clone would then take a post-restart disk and the
-// uploader would pair it with pause-time RAM — the torn image again, reached
-// through the gate instead of through the upload. The ordering is therefore not
-// left to a timing budget at all: loadAndResume fences on the sandbox's staging
-// lock (awaitSnapStaging, pause.go) and waits this queue out. A missed stop
-// deadline now costs a spurious 'failed' command and a start that waits, not a
-// snapshot nobody can trust.
+// THE ONE WAITER IS A START ON THE SAME SANDBOX. 'stopped' makes a /start legal
+// while the clone is still QUEUED right here, and an unfenced start would boot the
+// guest, leaving the clone to capture a post-restart disk the uploader pairs with
+// pause-time RAM — the torn image, reached through the gate instead of through the
+// upload. So the ordering is not left to a timing budget at all: loadAndResume and
+// sandbox.resize_boot fence on the sandbox's staging lock (awaitSnapStaging,
+// pause.go) and wait this queue out. What that costs is priced where it lands —
+// apps/api/src/hostCommandPolicy.ts sizes sandbox.start per row from disk_gb, so a
+// start that waits out a queued clone is not reaped as a crashed host-agent (which
+// on the START path, unlike the stop path, ends in failed-start + sandbox.delete).
 //
 // Starving creates is a 20x median regression on every user sitting in front of
 // a spawn. A queued stop clone makes at most that one sandbox's own next start

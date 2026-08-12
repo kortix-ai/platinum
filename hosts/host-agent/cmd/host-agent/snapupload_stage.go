@@ -40,6 +40,23 @@ package main
 // pause.go) before it touches anything. That lock is NOT the upload lock and is
 // never held across the upload: a start waits for a clone, never for S3.
 //
+// AND THAT LOCK IS WHY THE CLONE NO LONGER RUNS INSIDE THE STOP. Taking it
+// synchronously inside pauseAndSave made every /stop wait out a reflink it had no
+// reason to wait for: prod p50 stop went 1,514 ms → 28,959 ms (max 66,122 ms) at
+// the 2026-08-12 13:20-13:31 roll that shipped it, reproduced on all three hosts,
+// while start was unchanged. The clone does not have to happen before the STOP
+// RETURNS; it has to happen before the GUEST RUNS AGAIN, and the fence above is
+// exactly that guarantee, already fencing loadAndResume and sandbox.resize_boot.
+// So pauseAndSave now ACQUIRES the fence on its own goroutine and hands the clone
+// — and the unlock — to the upload goroutine (stageSnapUnderFence).
+//
+// THE ACQUIRE MUST STAY ON THE STOP'S GOROUTINE. If the background goroutine took
+// the fence itself there would be a window between the stop returning and that
+// goroutine being scheduled in which the row is 'stopped', the CP dispatches a
+// /start, and awaitSnapStaging finds the lock FREE — the guest runs on the live
+// rootfs while cp is about to read it, which is precisely the tear this file
+// exists to prevent. Acquire on the caller, release on the worker.
+//
 // --reflink=always, NEVER =auto. A silent full byte copy would itself read a
 // moving target and reintroduce the tearing this exists to prevent. Same
 // refusal, same reason, as sandbox.backup (main.go).
@@ -65,6 +82,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -119,26 +137,43 @@ func snapUploadStagingDir(sandboxID string) string {
 // left behind is a slow, invisible ratchet on a host whose ENOSPC hardening we
 // have already paid for twice.
 //
-// THIS RUNS INSIDE sandbox.stop's DEADLINE, which is why the control plane sizes
-// that deadline per row: apps/api/src/hostCommandPolicy.ts adds a clone budget
-// derived from sandboxes.disk_gb on top of the prefault budget and the work
-// slack. Change what is cloned here — or clone something outside a stop — and
-// that budget has to move with it; hostCommandPolicy.stopVisibility.test.ts
-// reads this file and fails if the clone stops being taken inside the stop.
+// THIS NO LONGER RUNS INSIDE sandbox.stop's DEADLINE. It runs behind the stop,
+// under a fence the stop acquired before it returned, so the deadline it has to
+// fit inside is the one on whatever WAITS for that fence — sandbox.start, which
+// apps/api/src/hostCommandPolicy.ts now sizes per row from sandboxes.disk_gb
+// (startVisibilityTimeoutS). Change what is cloned here, or move the clone back
+// onto a command's own path, and that budget has to move with it;
+// hostCommandPolicy.stopVisibility.test.ts reads this file and pause.go and fails
+// if the pairing drifts.
+//
+// TWO ENTRY POINTS, and the split is deliberate. stageSnapUnderFence is what
+// production calls: pauseAndSave takes the fence itself, before it returns, and
+// hands it over. stageSnapForUpload is the self-fencing form, and its callers are
+// the staging tests — the ones that assert this function's own behaviour (whole
+// read set cloned, real FICLONE, background gate class, nothing left behind on
+// failure) and have no stop to hold anything for. Keeping it means those tests
+// keep testing the shipped code path rather than a rearrangement of it.
 func stageSnapForUpload(sandboxID, jailDir string) (string, func(), error) {
-	// THE /start FENCE, held across the whole of this function and nothing else.
-	//
-	// It covers the cloneGate wait BELOW as well as the cp itself, and that is the
-	// point rather than sloppiness: the guarantee is not "nobody writes while cp
-	// runs", it is "this clone is taken before the guest runs again". A start let
-	// through while the clone is merely QUEUED would boot the guest, and the clone
-	// would then capture a post-restart disk to pair with pause-time RAM — the
-	// torn image, reached through the gate instead of through the upload.
-	//
-	// Released by defer, so the upload the caller starts afterwards runs OUTSIDE
-	// it. A start waits for a clone; it must never wait for S3.
 	mu := getSnapStagingLock(sandboxID)
 	mu.Lock()
+	return stageSnapUnderFence(sandboxID, jailDir, mu)
+}
+
+// stageSnapUnderFence is the clone itself, with the /start fence ALREADY HELD by
+// the caller and released here the instant the clone is on disk (or has failed).
+//
+// The fence covers the cloneGate wait BELOW as well as the cp, and that is the
+// point rather than sloppiness: the guarantee is not "nobody writes while cp
+// runs", it is "this clone is taken before the guest runs again". A start let
+// through while the clone is merely QUEUED would boot the guest, and the clone
+// would then capture a post-restart disk to pair with pause-time RAM — the torn
+// image, reached through the gate instead of through the upload.
+//
+// Released by defer, so the upload the caller starts afterwards runs OUTSIDE it.
+// A start waits for a clone; it must never wait for S3. And released on EVERY
+// exit path including the error ones — the caller is a background goroutine, so a
+// fence leaked here is a sandbox that can never be started again on this host.
+func stageSnapUnderFence(sandboxID, jailDir string, mu *sync.Mutex) (string, func(), error) {
 	defer mu.Unlock()
 	staging := snapUploadStagingDir(sandboxID)
 	cleanup := func() {
@@ -158,9 +193,30 @@ func stageSnapForUpload(sandboxID, jailDir string) (string, func(), error) {
 	}
 	// cloneGate rather than a gate of its own: this is the same O(extents) rootfs
 	// reflink the spawn path already bounds at 4 concurrent, and clone cost is
-	// driven by CONCURRENT I/O (1612→5218 ms as concurrency rose 1→4 on prod
-	// 2026-08-10 — an extent-count model was proposed for the variance and
-	// falsified by its own data).
+	// driven by CONCURRENT I/O rather than by size.
+	//
+	// SIZED FROM THIS CLONE NOW, NOT FROM THE SPAWN'S. The previous version of
+	// this comment cited main.go's six-sandbox spawn experiment — 1612→5218 ms as
+	// concurrency rose 1→4, prod 2026-08-10 — as if it described what happens
+	// here. It does not, and the gap is not small. Every `snap staged for upload`
+	// line the three prod hosts logged over this feature's whole production life
+	// (2026-08-12 13:39→17:19, every stop that staged, n=55):
+	//
+	//   p50 26,354 ms   p90 57,032 ms   p95 65,735 ms   max 102,277 ms
+	//
+	// The p50 alone is 5.0x the TOP of that quoted range (5,218 ms) and 16x its
+	// solo figure; the max is 19.6x the top of it. Joined to
+	// sandboxes.disk_gb it is also plainly not a size curve, which is why the
+	// budget derived from it is a per-row CEILING and not a prediction:
+	//
+	//    8 GiB  n= 1        73,097 ms         40 GiB  n= 1        27,663 ms
+	//   10 GiB  n= 7  p50    3,471  max  9,840
+	//   20 GiB  n=34  p50   25,372  max 66,878
+	//   60 GiB  n=12  p50   36,027  max 102,277
+	//
+	// Those are the cp ALONE: t0 below is taken after the acquire, so not one of
+	// them includes queue time. The log line reports both halves for that reason —
+	// the queue is the other thing a waiting /start pays, and it was invisible.
 	//
 	// BACKGROUND, and that word is load-bearing. Stops fan out with no per-cycle
 	// cap (enforceIdleStop's UPDATE ... RETURNING has no LIMIT), so four of them
@@ -170,25 +226,23 @@ func stageSnapForUpload(sandboxID, jailDir string) (string, func(), error) {
 	// background warms took creates from p50 12.1 s to p50 248.7 s — and states
 	// the rule as an invariant: BACKGROUND WORK MAY NEVER HOLD EVERY SLOT.
 	//
-	// The cost of that choice is real and is accepted: queueing here is spent
-	// inside sandbox.stop's visibility deadline, and queue depth is not a
-	// property of the row being stopped, so no per-row budget can price it. It
-	// is the cheaper side of the trade — see cloneGate in buildio.go for what
-	// blowing that deadline actually does (a spurious 'failed' command and a row
-	// that converges to 'stopped', not a failed-start and not a delete).
-	//
-	// AND THE QUEUE IS NOW ON THE START PATH TOO, which is the honest cost of the
-	// fence above: this sandbox's own next /start waits out whatever queue this
-	// clone waits out. Bounded by the clone, never by the upload, and only for a
-	// start that arrives while its own stop is still capturing — which the CP only
-	// dispatches after that stop has already overrun its deadline. The alternative
-	// is letting it through, and letting it through is the corruption.
+	// WHO PAYS FOR THE QUEUE, restated because the stop no longer does. Time spent
+	// here used to be spent inside sandbox.stop's visibility deadline; the stop now
+	// returns before this runs, so an idle stop's clone can queue for as long as
+	// the host needs and NOBODY waits. The only waiter left is a /start (or a
+	// resize) on this same sandbox arriving before the clone lands — it waits out
+	// this queue and this cp through awaitSnapStaging, and the control plane
+	// budgets exactly that on sandbox.start (startVisibilityTimeoutS,
+	// apps/api/src/hostCommandPolicy.ts). That deadline is the one that must move
+	// if this gate's shape does.
 	//
 	// Released by DEFER, not after the timing line: #585 nearly shipped a version
 	// that leaked a slot on the failure path, and four such failures throttle
 	// every clone on the host to zero — strictly worse than having no gate.
+	tq := time.Now()
 	cloneGate.acquire(true)
 	defer cloneGate.release(true)
+	queuedMs := time.Since(tq).Milliseconds()
 	t0 := time.Now()
 	out, err := exec.Command("cp", "--reflink=always", "-r",
 		filepath.Join(jailDir, "rootfs.ext4"),
@@ -199,7 +253,8 @@ func stageSnapForUpload(sandboxID, jailDir string) (string, func(), error) {
 		return "", nil, fmt.Errorf("reflink snap for upload (data root must be reflink-capable, XFS reflink=1): %w: %s",
 			err, strings.TrimSpace(string(out)))
 	}
-	log.Printf("[host-agent] sandbox %s snap staged for upload in %dms (clone=%s)", sandboxID, time.Since(t0).Milliseconds(), staging)
+	log.Printf("[host-agent] sandbox %s snap staged for upload in %dms (queued %dms, clone=%s)",
+		sandboxID, time.Since(t0).Milliseconds(), queuedMs, staging)
 	return staging, cleanup, nil
 }
 

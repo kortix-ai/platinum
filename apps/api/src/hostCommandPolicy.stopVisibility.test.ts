@@ -1,5 +1,5 @@
-// The stop deadline must outlive the host's own prefault budget AND the staging
-// clone the stop now takes.
+// The stop deadline must outlive the host's own prefault budget, and the START
+// deadline must outlive the staging clone a start can be made to wait for.
 //
 // THE BUG THIS FENCES: stopping a sandbox that was resumed from a stop-snap makes
 // the host-agent wait for cloud-hypervisor's UFFD background prefault to confirm
@@ -26,24 +26,34 @@
 // source guard below holds that restriction in place, because it is the load-bearing
 // half of this correction.
 //
-// SECOND THING INSIDE THE SAME WINDOW (added with the stop-snap staging clone).
-// pauseAndSave now reflink-clones the rootfs + stop-snap SYNCHRONOUSLY, before the
-// stop returns, so the uploader reads an immutable tree instead of the live jaildir
-// a concurrent /start can rewrite. That clone is `cp --reflink=always` on the same
-// data root as sandbox.backup's, and 30-70 s of the old 120 s slack was already
-// committed to the memory snapshot. The clone budget is therefore per-row on
-// sandboxes.disk_gb, for the same reason the prefault budget is per-row on ram_mb:
-// a blanket constant would buy the 100 GiB box its headroom by taking a 512 MiB
-// box's fail-loud-in-3-minutes away.
-//
 // So the property under test is a strict inequality, checked against an INDEPENDENT
 // transcription of the host's formula (not by calling the CP's own helper twice):
 //
-//     cpVisibilityTimeout(ramMb, diskGb)  >  hostPrefaultBudget(ramMb)
+//     cpVisibilityTimeout(ramMb)  >  hostPrefaultBudget(ramMb)
 //
 // plus a drift guard that reads pause.go and fails if the constants this test
 // mirrors have moved — the forcing function that makes a change to one end notice
 // the other.
+//
+// THE CLONE BUDGET MOVED TO sandbox.start, AND THE ASSERTIONS THAT SAID OTHERWISE
+// ARE GONE ON PURPOSE. This file used to assert that pauseAndSave takes the staging
+// reflink INSIDE the stop, because it did, and the stop's deadline was sized for it.
+// Taking it there cost every stop the whole clone — prod p50 1,514 ms → 28,959 ms,
+// max 66,122 ms, reproduced on all three hosts at the roll that shipped it — for a
+// guarantee that never needed it: the clone must precede the GUEST RUNNING AGAIN,
+// not the stop returning, and the /start fence (awaitSnapStaging) is that guarantee.
+// The host now acquires the fence inside the stop and clones behind it. So:
+//
+//   - sandbox.stop's deadline goes back to prefault + slack, which is what its work
+//     is again. Nothing disk-sized happens inside that command any more.
+//   - sandbox.start's deadline grows the disk term, because a start racing its own
+//     stop's clone is what waits now — and under-budgeting THAT side is far worse
+//     than under-budgeting the stop: reconciler.ts:3064 turns a reaped 'starting'
+//     row into failed-start + releaseCapacity + sandbox.delete, which destroys the
+//     disk of a sandbox whose host was healthy all along.
+//
+// The guards below therefore pin the NEW pairing (fence taken before the stop
+// returns, clone taken behind it) with the same source-reading discipline.
 //
 // Run: cd apps/api && bun test src/hostCommandPolicy.stopVisibility.test.ts
 import { test, expect, describe, mock, beforeEach } from 'bun:test';
@@ -79,14 +89,16 @@ mock.module('./db/client', () => ({ db: stubDb }));
 const {
   enqueueHostCommand,
   stopVisibilityTimeoutS,
+  startVisibilityTimeoutS,
   hostPrefaultBudgetS,
-  stopStageCloneBudgetS,
+  stageCloneBudgetS,
   policyFor,
   PREFAULT_GATED_OPS,
+  STAGE_FENCED_OPS,
   PREFAULT_HOST_CEILING_S,
   STOP_WORK_SLACK_S,
-  STOP_STAGE_S_PER_GIB,
-  STOP_STAGE_CEILING_S,
+  STAGE_CLONE_S_PER_GIB,
+  STAGE_CLONE_CEILING_S,
   SANDBOX_MAX_DISK_GB,
 } = await import('./hostCommandPolicy');
 
@@ -134,13 +146,12 @@ describe('CP stop deadline is strictly later than the host prefault budget', () 
   for (const ramMb of SIZES) {
     test(`ramMb=${ramMb}`, () => {
       const host = hostBudgetS(ramMb);
-      const cp = stopVisibilityTimeoutS(ramMb, 2);
+      const cp = stopVisibilityTimeoutS(ramMb);
       expect(cp, `CP deadline ${cp}s must exceed host budget ${host}s at ramMb=${ramMb}`)
         .toBeGreaterThan(host);
       // Not merely greater — greater by the slack that has to cover the snapshot
-      // write happening AFTER the wait, poll-to-execute lag, and clock skew, PLUS
-      // the staging clone that now runs after both of those.
-      expect(cp - host).toBeGreaterThanOrEqual(STOP_WORK_SLACK_S + stopStageCloneBudgetS(2));
+      // write happening AFTER the wait, poll-to-execute lag, and clock skew.
+      expect(cp - host).toBeGreaterThanOrEqual(STOP_WORK_SLACK_S);
     });
   }
 
@@ -148,63 +159,97 @@ describe('CP stop deadline is strictly later than the host prefault budget', () 
     // ramMb is validated to <= 32768 in POST /v1/sandboxes; sweep past it anyway,
     // since raising that ceiling must not silently reopen this bug.
     for (let ramMb = 0; ramMb <= 40960; ramMb += 7) {
-      expect(stopVisibilityTimeoutS(ramMb, 2)).toBeGreaterThan(hostBudgetS(ramMb));
+      expect(stopVisibilityTimeoutS(ramMb)).toBeGreaterThan(hostBudgetS(ramMb));
+    }
+  });
+
+  test('the stop deadline is a function of RAM ALONE', () => {
+    // The disk term moved to sandbox.start with the clone that justified it. A
+    // deadline that still varies with the rootfs means the host put the clone back
+    // inside the stop — which is the 19x stop-latency regression, not a rounding
+    // detail — or that this side kept paying for work it no longer does.
+    for (const ramMb of [512, 4096, 8192, 32768]) {
+      const base = stopVisibilityTimeoutS(ramMb);
+      for (const diskGb of [1, 20, 100, 100_000]) {
+        expect((stopVisibilityTimeoutS as any)(ramMb, diskGb),
+          `the stop deadline changed with disk_gb=${diskGb} at ramMb=${ramMb}`).toBe(base);
+      }
+      expect(base).toBe(hostPrefaultBudgetS(ramMb) + STOP_WORK_SLACK_S);
     }
   });
 
   test('an unknown size gets the MOST generous deadline, never the floor', () => {
     // Guessing small is the guess that reaps a live host. null/undefined/NaN/0 and
     // a negative all mean "we do not know", and all resolve to the cap-based value —
-    // for the disk half as well as the RAM half.
-    const unknown = PREFAULT_HOST_CEILING_S + STOP_WORK_SLACK_S + STOP_STAGE_CEILING_S;
+    // on the start side as well as the stop side.
+    const unknownStop = PREFAULT_HOST_CEILING_S + STOP_WORK_SLACK_S;
+    const unknownStart = policyFor('sandbox.start').visibilityTimeoutS + STAGE_CLONE_CEILING_S;
     for (const v of [null, undefined, NaN, 0, -1, 'nonsense' as any]) {
-      expect(stopVisibilityTimeoutS(v, v)).toBe(unknown);
+      expect(stopVisibilityTimeoutS(v)).toBe(unknownStop);
+      expect(startVisibilityTimeoutS(v)).toBe(unknownStart);
       expect(hostPrefaultBudgetS(v)).toBe(PREFAULT_HOST_CEILING_S);
-      expect(stopStageCloneBudgetS(v)).toBe(STOP_STAGE_CEILING_S);
+      expect(stageCloneBudgetS(v)).toBe(STAGE_CLONE_CEILING_S);
     }
-    expect(unknown).toBe(1420);
+    expect(unknownStop).toBe(1020);
+    expect(unknownStart).toBe(580);
   });
 
   test('a small guest still fails loud fast — the point of a short timeout', () => {
-    // The property the flat 120 s existed to provide must survive, and so must the
-    // reason the clone budget is per-row: a pt-base-class box (512 MiB RAM, the
-    // 2 GiB template default disk) still fails loud in ~3 minutes.
-    expect(stopVisibilityTimeoutS(512, 2)).toBe(188);
-    expect(stopVisibilityTimeoutS(768, 2)).toBeLessThan(300);
+    // The property the flat 120 s existed to provide must survive: a pt-base-class
+    // box (512 MiB RAM) still fails loud in ~3 minutes.
+    expect(stopVisibilityTimeoutS(512)).toBe(180);
+    expect(stopVisibilityTimeoutS(768)).toBeLessThan(300);
     // …while the guests that can justify it get the long ones.
-    expect(stopVisibilityTimeoutS(4096, 20)).toBe(365);     // the modal prod box
-    expect(stopVisibilityTimeoutS(8192, 10)).toBe(445);
-    expect(stopVisibilityTimeoutS(16384, 50)).toBe(845);
-    expect(stopVisibilityTimeoutS(32768, 100)).toBe(1420);
+    expect(stopVisibilityTimeoutS(4096)).toBe(285);     // the modal prod box
+    expect(stopVisibilityTimeoutS(8192)).toBe(405);
+    expect(stopVisibilityTimeoutS(16384)).toBe(645);
+    expect(stopVisibilityTimeoutS(32768)).toBe(1020);
+    // Same shape on the start side, keyed to disk instead of RAM.
+    expect(startVisibilityTimeoutS(2)).toBe(188);
+    expect(startVisibilityTimeoutS(20)).toBe(260);      // the modal prod box
+    expect(startVisibilityTimeoutS(50)).toBe(380);
+    expect(startVisibilityTimeoutS(100)).toBe(580);
   });
 
-  test('the deadline never DROPS below the old flat value', () => {
-    // A regression that made some size shorter than 120 s would be a new bug wearing
-    // the fix's clothes.
-    const flat = policyFor('sandbox.stop').visibilityTimeoutS;
-    expect(flat).toBe(120);
+  test('neither deadline DROPS below the flat table value it replaces', () => {
+    // A regression that made some size shorter would be a new bug wearing the fix's
+    // clothes — and on the start side a short deadline is the one that deletes a
+    // customer's disk.
+    const flatStop = policyFor('sandbox.stop').visibilityTimeoutS;
+    const flatStart = policyFor('sandbox.start').visibilityTimeoutS;
+    expect(flatStop).toBe(120);
+    expect(flatStart).toBe(180);
     for (let ramMb = 0; ramMb <= 32768; ramMb += 13) {
-      expect(stopVisibilityTimeoutS(ramMb, 1)).toBeGreaterThanOrEqual(flat);
+      expect(stopVisibilityTimeoutS(ramMb)).toBeGreaterThanOrEqual(flatStop);
+    }
+    for (let diskGb = 0; diskGb <= SANDBOX_MAX_DISK_GB; diskGb++) {
+      expect(startVisibilityTimeoutS(diskGb)).toBeGreaterThan(flatStart);
     }
   });
 });
 
-// ── 1b. THE STAGING CLONE FITS INSIDE THE SAME DEADLINE ─────────────────────
+// ── 1b. THE STAGING CLONE FITS INSIDE THE START'S DEADLINE ──────────────────
 //
 // Sized from PAIRED data, not from a quoted outlier. main.go:2684 logs
 // `backup uploaded (clone=%dms …)` for EVERY successful backup — the same
-// `cp --reflink=always` of a sandbox rootfs on the same data root that pauseAndSave
-// now runs — and sandboxes.disk_gb says how big each one was. 533 such clones from
+// `cp --reflink=always` of a sandbox rootfs on the same data root the staging clone
+// runs on — and sandboxes.disk_gb says how big each one was. 533 such clones from
 // node-1's journal over the 7 days to 2026-08-12, joined on sandbox id, give a worst
-// case per size. Those are the numbers below.
+// case per size. Those are the first table below.
 //
 // The `slow backup reflink` line (main.go, `if cloneMs > 60000`) is NOT the source,
 // and must not become it: at 60,000 ms it is exactly 3 s/GiB for a 20 GiB box, so
 // every sample it shows is a violation of a 3 s/GiB budget by construction. Sizing a
 // rate off a sample censored at that rate is how the previous draft got 3.
+//
+// THE SECOND TABLE IS THE REAL THING, measured since. Every `snap staged for upload`
+// line the three prod hosts logged over the staging clone's whole production life
+// (2026-08-12 13:39→17:19, n=55) — the clone this budget actually pays for, rather
+// than its backup-shaped proxy. Both tables are asserted, because the proxy is the
+// larger sample and the real one is the one that counts.
 
-/** Worst measured clone per disk size, milliseconds. Excludes ONE sample — the
- *  460,796 ms clone of a 20 GiB box at 2026-08-12 00:23:44, which overlapped a
+/** Worst measured backup clone per disk size, milliseconds. Excludes ONE sample —
+ *  the 460,796 ms clone of a 20 GiB box at 2026-08-12 00:23:44, which overlapped a
  *  restoreClone reporting TOTAL=471,004 ms on the same host. That is a host-wide
  *  I/O stall with louder symptoms of its own, and no per-row rate can price it. */
 const WORST_CLONE_MS_BY_DISK_GB: Record<number, number> = {
@@ -213,122 +258,171 @@ const WORST_CLONE_MS_BY_DISK_GB: Record<number, number> = {
   40: 110_623,
   60: 30_930,
 };
-/** "30-70 s on prod NVMe for an 8 GiB guest" — hostCommandPolicy.ts's own account
- *  of what the 120 s slack was already spent on before any clone existed. */
-const MEM_SNAPSHOT_WORST_S = 70;
+/** Worst measured STAGING clone per disk size, milliseconds (n=55, all three prod
+ *  hosts, 2026-08-12). Nothing excluded. The 8 GiB row is the single 8 GiB sample
+ *  and the only one above 4 s/GiB — 9.1 s/GiB — which is why this budget is
+ *  additive on top of the start's flat 180 s rather than the whole answer. */
+const WORST_STAGING_CLONE_MS_BY_DISK_GB: Record<number, number> = {
+  8: 73_097,
+  10: 9_840,
+  20: 66_878,
+  40: 27_663,
+  60: 102_277,
+};
+/** "30-70 s on prod NVMe for an 8 GiB guest" — the POLICIES comment's own account
+ *  of what a lifecycle command's own work costs, before any clone wait. */
+const RESUME_WORST_S = 70;
 
-describe('the deadline covers the staging clone the stop now takes', () => {
-  test('the per-GiB budget is a CEILING over every measured clone, at every size', () => {
-    // This is the whole of the re-derivation in one assertion. At 3 s/GiB the 20 GiB
-    // row fails — 60 s of budget against a 75.8 s observation — and 20 GiB is 223 of
-    // the fleet's 335 live boxes, so that is not a corner.
+describe("the start deadline covers the clone it may have to wait out", () => {
+  test('the per-GiB budget is a CEILING over every measured backup clone', () => {
+    // The re-derivation of the RATE in one assertion. At 3 s/GiB the 20 GiB row
+    // fails — 60 s of budget against a 75.8 s observation — and 20 GiB is 223 of the
+    // fleet's 335 live boxes, so that is not a corner.
     for (const [gb, ms] of Object.entries(WORST_CLONE_MS_BY_DISK_GB)) {
       const disk = Number(gb);
-      expect(stopStageCloneBudgetS(disk),
-        `${disk} GiB is budgeted ${stopStageCloneBudgetS(disk)}s against a measured ${ms / 1000}s clone — `
+      expect(stageCloneBudgetS(disk),
+        `${disk} GiB is budgeted ${stageCloneBudgetS(disk)}s against a measured ${ms / 1000}s clone — `
         + 'the budget is a coin-flip rather than a ceiling at this size')
         .toBeGreaterThanOrEqual(ms / 1000);
     }
-    // …and the rate itself covers the worst per-GiB rate in the sample, so a size
-    // nobody has measured yet is covered too.
     const worstRate = Math.max(...Object.entries(WORST_CLONE_MS_BY_DISK_GB)
       .map(([gb, ms]) => ms / 1000 / Number(gb)));
     expect(worstRate).toBeCloseTo(3.79, 2);              // the 20 GiB box, 75,831 ms
-    expect(STOP_STAGE_S_PER_GIB).toBeGreaterThanOrEqual(worstRate);
+    expect(STAGE_CLONE_S_PER_GIB).toBeGreaterThanOrEqual(worstRate);
   });
 
-  test('the TOTAL deadline still absorbs it once the memory snapshot is paid for', () => {
-    // What is left for the clone AFTER the host's prefault wait and the memory
-    // snapshot both spend their share. The prefault term drops out — it is the same
-    // on both sides — so this is a property of the slack plus the clone budget.
-    for (const ramMb of [512, 4096, 8192, 16384, 32768]) {
-      for (const [gb, ms] of Object.entries(WORST_CLONE_MS_BY_DISK_GB)) {
-        const disk = Number(gb);
-        const spare = stopVisibilityTimeoutS(ramMb, disk) - hostPrefaultBudgetS(ramMb) - MEM_SNAPSHOT_WORST_S;
-        expect(spare, `only ${spare}s left for a clone prod has measured at ${ms / 1000}s `
-          + `(ramMb=${ramMb} diskGb=${disk}) — past the deadline the command is marked failed, `
-          + "the host's real completion is dropped by the origCmd.finishedAt guard, and the row "
-          + "sits in 'stopping' until a reaper converges it").toBeGreaterThanOrEqual(ms / 1000);
-      }
+  test('a start racing the WORST measured staging clone still has room to resume', () => {
+    // The property that matters on this side, asserted against the clone that is
+    // actually being waited for. loadAndResume fences first (awaitSnapStaging) and
+    // only then does its own 30-70 s of work, so the deadline has to hold both.
+    //
+    // Past it the command is marked failed and reconciler.ts:3064 turns the
+    // 'starting' row into failed-start + releaseCapacity + sandbox.delete — a
+    // healthy sandbox's disk destroyed while its host was working correctly.
+    for (const [gb, ms] of Object.entries(WORST_STAGING_CLONE_MS_BY_DISK_GB)) {
+      const disk = Number(gb);
+      const spare = startVisibilityTimeoutS(disk) - ms / 1000;
+      expect(spare, `a ${disk} GiB start that waits out prod's worst measured staging clone `
+        + `(${ms / 1000}s) has only ${spare}s left to actually resume the guest — past the `
+        + 'deadline the row is reaped to failed-start AND sandbox.delete is enqueued')
+        .toBeGreaterThanOrEqual(RESUME_WORST_S);
+    }
+    // The backup-clone table is the bigger sample; hold the same property there.
+    for (const [gb, ms] of Object.entries(WORST_CLONE_MS_BY_DISK_GB)) {
+      expect(startVisibilityTimeoutS(Number(gb)) - ms / 1000).toBeGreaterThanOrEqual(RESUME_WORST_S);
     }
   });
 
-  test('it is a per-ROW budget, not a blanket bump of the slack constant', () => {
-    // The thing a raised STOP_WORK_SLACK_S would destroy. Raising the constant to
-    // cover a 100 GiB clone hands the same 400 s to a 2 GiB box, whose whole stop
-    // used to be judged in 3 minutes.
-    expect(STOP_WORK_SLACK_S).toBe(120);
-    const small = stopVisibilityTimeoutS(512, 2);
-    const large = stopVisibilityTimeoutS(512, 100);
-    expect(large - small).toBe(stopStageCloneBudgetS(100) - stopStageCloneBudgetS(2));
-    expect(small, 'a 512 MiB / 2 GiB box no longer fails loud in ~3 minutes').toBeLessThan(200);
+  test('it is a per-ROW budget, not a blanket bump of the flat start timeout', () => {
+    // What a raised flat value would destroy. Handing every start the 100 GiB box's
+    // headroom gives a 2 GiB box a deadline four times longer than anything it can
+    // legitimately spend.
+    const small = startVisibilityTimeoutS(2);
+    const large = startVisibilityTimeoutS(100);
+    expect(large - small).toBe(stageCloneBudgetS(100) - stageCloneBudgetS(2));
+    expect(small, 'a 2 GiB box no longer fails loud in ~3 minutes').toBeLessThan(200);
     expect(large).toBeGreaterThan(small + 250);
   });
 
   test('the clone budget is bounded by the largest disk the API will accept', () => {
     // Same shape as hostPrefaultBudgetS's cap: linear, then flat. Without a cap a
     // corrupt disk_gb would mint a deadline no reconciler would ever reap, leaving
-    // the sandbox stuck in 'stopping' instead of failing loud.
-    expect(stopStageCloneBudgetS(SANDBOX_MAX_DISK_GB)).toBe(STOP_STAGE_CEILING_S);
-    expect(stopStageCloneBudgetS(SANDBOX_MAX_DISK_GB * 100)).toBe(STOP_STAGE_CEILING_S);
+    // the sandbox stuck in 'starting' instead of failing loud.
+    expect(stageCloneBudgetS(SANDBOX_MAX_DISK_GB)).toBe(STAGE_CLONE_CEILING_S);
+    expect(stageCloneBudgetS(SANDBOX_MAX_DISK_GB * 100)).toBe(STAGE_CLONE_CEILING_S);
     // …and it rounds UP, never down: a fractional GiB must not be budgeted at zero.
-    expect(stopStageCloneBudgetS(0.5)).toBe(STOP_STAGE_S_PER_GIB * 1);
+    expect(stageCloneBudgetS(0.5)).toBe(STAGE_CLONE_S_PER_GIB * 1);
+  });
+
+  test('the stop is NOT charged for a clone it no longer takes', () => {
+    // The regression this change exists to undo, from the CP side: while the clone
+    // was inside the stop, the modal box's stop deadline was 365 s and its stop p50
+    // was 28,959 ms. Both halves have to go together — a stop deadline that still
+    // carries the clone is a stop that is probably still taking it.
+    expect(stopVisibilityTimeoutS(4096)).toBe(285);
+    expect(stopVisibilityTimeoutS(4096)).toBeLessThan(365);
   });
 });
 
 // ── 2. the enqueue path actually writes it ──────────────────────────────────
 
 describe('enqueueHostCommand applies the per-row deadline', () => {
-  test('sandbox.stop looks the guest up and queues the RAM+DISK-derived deadline', async () => {
+  test('sandbox.stop looks the guest up and queues the RAM-derived deadline', async () => {
     sbxRow = { ramMb: 16384, diskGb: 50 };
     await enqueueHostCommand({ hostId: 'h1', sandboxId: 'sbx_1', op: 'sandbox.stop', payload: { sandboxId: 'sbx_1' } });
-    // ONE query for both columns — this runs on every stop, from ~10 call sites.
+    // ONE query — this runs on every stop, from ~10 call sites.
     expect(executes).toBe(1);
-    expect(enqueued.visibilityTimeoutS).toBe(845);
+    expect(enqueued.visibilityTimeoutS).toBe(645);
     expect(enqueued.visibilityTimeoutS).toBeGreaterThan(hostBudgetS(16384));
   });
 
-  test('the disk column is really read — two rows differing only in disk_gb differ', async () => {
-    // Guards the half of the lookup that is easiest to drop: selecting ram_mb and
-    // then computing the clone budget from a constant would pass every test above.
-    sbxRow = { ramMb: 8192, diskGb: 2 };
-    await enqueueHostCommand({ hostId: 'h1', sandboxId: 'sbx_1', op: 'sandbox.stop', payload: { sandboxId: 'sbx_1' } });
-    expect(lastQuery, 'the lookup does not SELECT disk_gb — the clone budget would be computed from '
-      + 'a column nobody read, which no arithmetic assertion in this file can detect').toContain('disk_gb');
-    const small = enqueued.visibilityTimeoutS;
-    sbxRow = { ramMb: 8192, diskGb: 100 };
-    await enqueueHostCommand({ hostId: 'h1', sandboxId: 'sbx_1', op: 'sandbox.stop', payload: { sandboxId: 'sbx_1' } });
-    expect(enqueued.visibilityTimeoutS - small).toBe(stopStageCloneBudgetS(100) - stopStageCloneBudgetS(2));
+  // sandbox.start is a FRESH-TAP op, so its enqueue also runs the egress replay.
+  // Handing it an explicit policy short-circuits that (the replay leaves an explicit
+  // caller alone) and keeps these tests about the deadline; the extra `execute` it
+  // still makes is the replay's own lookup, counted below.
+  const startCmd = { hostId: 'h1', sandboxId: 'sbx_1', op: 'sandbox.start', payload: { sandboxId: 'sbx_1', egress: { mode: 'allow_all' } } };
+
+  test('sandbox.start looks the sandbox up and queues the DISK-derived deadline', async () => {
+    sbxRow = { ramMb: 16384, diskGb: 50 };
+    await enqueueHostCommand(startCmd);
+    expect(executes).toBe(2);            // egress replay + the size lookup
+    expect(lastQuery, 'the lookup does not SELECT disk_gb — the start would be budgeted from a '
+      + 'column nobody read, which no arithmetic assertion in this file can detect').toContain('disk_gb');
+    expect(enqueued.visibilityTimeoutS).toBe(380);
+    // …and it really is the DISK that moves it, not the RAM.
+    sbxRow = { ramMb: 512, diskGb: 50 };
+    await enqueueHostCommand(startCmd);
+    expect(enqueued.visibilityTimeoutS).toBe(380);
+    sbxRow = { ramMb: 16384, diskGb: 2 };
+    await enqueueHostCommand(startCmd);
+    expect(enqueued.visibilityTimeoutS).toBe(188);
+  });
+
+  test('a start whose row has vanished gets the unknown-size deadline, not the flat one', async () => {
+    // The failure direction that costs a customer their disk: 180 s flat next to a
+    // clone prod has measured at 102 s.
+    sbxRow = null;
+    await enqueueHostCommand(startCmd);
+    expect(enqueued.visibilityTimeoutS).toBe(580);
   });
 
   test('sandbox.pause too — it has no host handler yet, and must be sized when it grows one', async () => {
     sbxRow = { ramMb: 32768, diskGb: 100 };
     await enqueueHostCommand({ hostId: 'h1', sandboxId: 'sbx_1', op: 'sandbox.pause', payload: { sandboxId: 'sbx_1' } });
-    expect(enqueued.visibilityTimeoutS).toBe(1420);
+    expect(enqueued.visibilityTimeoutS).toBe(1020);
   });
 
   test('a sandbox row that has vanished mid-flight gets the unknown-size deadline', async () => {
     sbxRow = null;
     await enqueueHostCommand({ hostId: 'h1', sandboxId: 'sbx_1', op: 'sandbox.stop', payload: { sandboxId: 'sbx_1' } });
-    expect(enqueued.visibilityTimeoutS).toBe(1420);
+    expect(enqueued.visibilityTimeoutS).toBe(1020);
   });
 
   test('a row with ram_mb but a NULL disk_gb still gets the generous clone budget', async () => {
     // disk_gb is NOT NULL today, but a partial read (a projection that drops it, a
     // legacy row) must degrade the same way an unreadable row does — generously.
+    // The stop does not care; the START is the side that would be reaped short.
     sbxRow = { ramMb: 8192 };
     await enqueueHostCommand({ hostId: 'h1', sandboxId: 'sbx_1', op: 'sandbox.stop', payload: { sandboxId: 'sbx_1' } });
-    expect(enqueued.visibilityTimeoutS).toBe(405 + STOP_STAGE_CEILING_S);
+    expect(enqueued.visibilityTimeoutS).toBe(405);
+    await enqueueHostCommand(startCmd);
+    expect(enqueued.visibilityTimeoutS).toBe(policyFor('sandbox.start').visibilityTimeoutS + STAGE_CLONE_CEILING_S);
   });
 
   test('a DB failure DEGRADES to the generous deadline — it does not fail the stop', async () => {
     // Opposite of the egress replay's fail-closed rule, on purpose: not knowing the
     // size costs crash-detection latency, whereas refusing to enqueue would fail a
     // user's stop (or strand a reaper's) on a transient blip.
+    //
+    // sandbox.start is NOT symmetric here and must not be made so: it is a fresh-TAP
+    // op, so the egress replay reads first and PROPAGATES — a start that cannot
+    // prove what policy to re-apply must not run at all. Its size lookup never gets
+    // the chance to degrade.
     executeThrows = true;
     await enqueueHostCommand({ hostId: 'h1', sandboxId: 'sbx_1', op: 'sandbox.stop', payload: { sandboxId: 'sbx_1' } });
     expect(enqueued).not.toBeNull();
-    expect(enqueued.visibilityTimeoutS).toBe(1420);
+    expect(enqueued.visibilityTimeoutS).toBe(1020);
+    expect(enqueueHostCommand(startCmd)).rejects.toThrow('connection reset');
   });
 
   test('an explicit caller override still wins, and skips the lookup', async () => {
@@ -404,18 +498,55 @@ describe('the host formula this test mirrors has not moved', () => {
     expect(src).toContain('apps/api/src/hostCommandPolicy.ts');
   });
 
-  test('pauseAndSave still takes the staging clone INSIDE the stop', () => {
-    // The clone budget's entire premise. If the staging ever moves off the stop
-    // path (into the upload goroutine, or a separate command), this budget is
-    // paying for something that no longer happens there — and if it moves the other
-    // way, onto a path with no budget, the reap-as-crash bug reopens on that path.
+  test('pauseAndSave takes the FENCE inside the stop and the clone behind it', () => {
+    // The pairing this file now budgets, in the only order that is correct.
+    //
+    // The fence acquire must be INSIDE the stop: once pauseAndSave returns, the CP
+    // marks the row 'stopped' and may dispatch a /start, and a fence acquired later
+    // (in the goroutine) would be found FREE by awaitSnapStaging — guest running,
+    // clone about to read the live rootfs, torn manifest.
+    //
+    // The clone must be BEHIND it: taking it inside the stop is the 19x stop-latency
+    // regression this budget split exists to undo, and if it ever moves back the
+    // stop's own deadline has to grow the disk term again.
     const src = strippedSrc(PAUSE_GO);
-    const stage = src.indexOf('stageSnapForUpload(sandboxID, jailDirSnap)');
     const spawn = src.indexOf('go func() {\n\t\t\tdefer mu.Unlock()');
-    expect(stage, 'pauseAndSave no longer stages the upload clone').toBeGreaterThan(-1);
-    expect(spawn).toBeGreaterThan(-1);
-    expect(stage, 'the clone moved into the async upload goroutine — this deadline now over-budgets '
-      + 'the stop, and the clone no longer pairs the disk image with the memory image').toBeLessThan(spawn);
+    const fence = src.indexOf('fence := getSnapStagingLock(sandboxID)');
+    const lock = src.indexOf('fence.Lock()');
+    const stage = src.indexOf('stageSnapUnderFence(sandboxID, jailDirSnap, fence)');
+    expect(spawn, 'could not find the upload goroutine').toBeGreaterThan(-1);
+    expect(fence, 'pauseAndSave no longer acquires this sandbox\'s staging fence').toBeGreaterThan(-1);
+    expect(lock).toBeGreaterThan(-1);
+    expect(lock, 'the staging fence is acquired AFTER the upload goroutine is spawned — between the '
+      + "stop returning and that goroutine running, the row is 'stopped', a /start is legal, and "
+      + 'awaitSnapStaging finds the fence free').toBeLessThan(spawn);
+    expect(stage, 'the upload goroutine no longer clones under the fence the stop acquired')
+      .toBeGreaterThan(spawn);
+    expect(src.indexOf('stageSnapForUpload(sandboxID, jailDirSnap)'),
+      'the clone is taken inside the stop again — sandbox.stop pays for it and its deadline no '
+      + 'longer covers it').toBe(-1);
+  });
+
+  test('loadAndResume is what waits for the clone — the reason start carries the budget', () => {
+    // A budget on sandbox.start only makes sense while the start is the thing that
+    // blocks. If the fence ever leaves loadAndResume, this term belongs somewhere
+    // else (and the corruption #617 closed is back).
+    const src = strippedSrc(PAUSE_GO);
+    const fn = src.slice(src.indexOf('func loadAndResume('));
+    expect(fn.length, 'loadAndResume not found in pause.go').toBeGreaterThan(100);
+    expect(fn.slice(0, fn.indexOf('\n\tjailDir')),
+      'loadAndResume no longer fences on the staging clone before it touches the jaildir')
+      .toContain('awaitSnapStaging(sandboxID)');
+  });
+
+  test('the migration poll waits out the clone too, on a running-migrate', () => {
+    // Second place the clone moved into. migrateSandbox stops the sandbox and then
+    // polls for THIS stop's refs; the clone now runs inside that window, so the
+    // window has to cover it or the fast path loses to a timer and
+    // crossHostTransferRefusal throws (there is no rsync on this fleet).
+    const src = strippedSrc(join(import.meta.dir, 'migration.ts'));
+    expect(src, 'the running-migrate refs poll no longer budgets the staging clone')
+      .toContain('stageCloneBudgetS(sbx.diskGb)');
   });
 
   test('the UNCENSORED clone measurement this budget is derived from still exists', () => {
@@ -429,8 +560,15 @@ describe('the host formula this test mirrors has not moved', () => {
       .toContain('backup uploaded (clone=%dms');
     // The censored line, kept named so nobody sizes a rate off it again.
     expect(src, 'the 60,000 ms slow-clone threshold moved; if it is now the only clone '
-      + 'log left, re-read the note above STOP_STAGE_S_PER_GIB before trusting it')
+      + 'log left, re-read the note above STAGE_CLONE_S_PER_GIB before trusting it')
       .toContain('if cloneMs > 60000 {');
+    // The staging clone's OWN measurement, which is what the second table in this
+    // file is read off. Without this line nobody can check the budget against the
+    // thing it budgets — which is how a spawn-clone figure ended up standing in for
+    // it, 5x low at the median and 19.6x low at the tail.
+    expect(strippedSrc(join(HOST_AGENT_DIR, 'snapupload_stage.go')),
+      'the staging clone no longer logs its own duration')
+      .toContain('snap staged for upload in %dms');
   });
 
   test('the largest disk the API accepts is still what the ceiling assumes', () => {
@@ -448,6 +586,16 @@ describe('the host formula this test mirrors has not moved', () => {
     for (const op of PREFAULT_GATED_OPS) {
       expect(policyFor(op).visibilityTimeoutS, `${op} must still have a table fallback`).toBe(120);
     }
+    // Same rule for the fence. sandbox.resize_boot fences too and is deliberately
+    // ABSENT: it has no POLICIES entry, so it takes the 1800 s DB default, and
+    // listing it here would SHORTEN its deadline to 580 s at the ceiling.
+    expect([...STAGE_FENCED_OPS]).toEqual(['sandbox.start']);
+    expect(policyFor('sandbox.start').visibilityTimeoutS).toBe(180);
+    expect(policyFor('sandbox.resize_boot').visibilityTimeoutS,
+      'resize_boot grew a POLICIES entry — check it still outlives a staging clone, it fences too')
+      .toBe(1800);
+    // The two families must not overlap: one row read, one answer.
+    for (const op of STAGE_FENCED_OPS) expect(PREFAULT_GATED_OPS.has(op)).toBe(false);
   });
 });
 

@@ -570,21 +570,37 @@ func TestUploaderIsHandedTheCloneNotTheJaildir(t *testing.T) {
 	}
 }
 
-func TestCloneIsTakenBeforeTheStopReturns(t *testing.T) {
-	// ORDER IS THE GUARANTEE. The disk image has to be captured at the same
-	// instant as the memory image; once this stop returns, the CP is free to
-	// dispatch a /start. A clone taken from inside the goroutine would still be
-	// atomic — and still wrong, pairing pause-time RAM with a disk the guest has
-	// since moved on.
+// TestTheFenceIsTakenBeforeTheStopReturns replaces this file's
+// TestCloneIsTakenBeforeTheStopReturns, and the replacement is deliberate rather
+// than a weakened assertion — say so out loud, because "I edited the guard" is
+// normally the sound of a broken fix.
+//
+// The old test asserted that the CLONE is taken before pauseAndSave returns. That
+// is a stronger statement than the guarantee needs and it cost prod 19x on stop
+// latency (p50 1,514 ms → 28,959 ms, max 66,122 ms, all three hosts). What the
+// published manifest actually requires is that the clone precede the GUEST RUNNING
+// AGAIN — and #617's own fence is what enforces that, on both doors into the
+// rootfs (loadAndResume, sandbox.resize_boot).
+//
+// So the invariant moves down one level: THE FENCE, not the clone, must be held
+// before the stop returns. Everything the old test protected is still protected —
+// by awaitSnapStaging, by the behavioural tests in snapupload_async_test.go, and
+// by the ordering asserted here — and the clone runs where nobody is waiting on it.
+func TestTheFenceIsTakenBeforeTheStopReturns(t *testing.T) {
 	src := strippedSrc(t, "pause.go")
-	stage := strings.Index(src, "stageSnapForUpload(sandboxID, jailDirSnap)")
+	lock := strings.Index(src, "fence.Lock()")
 	spawn := strings.Index(src, "go func() {\n\t\t\tdefer mu.Unlock()")
-	if stage < 0 || spawn < 0 {
-		t.Fatal("could not locate the staging call and the upload goroutine")
+	if lock < 0 || spawn < 0 {
+		t.Fatal("could not locate the fence acquire and the upload goroutine")
 	}
-	if stage > spawn {
-		t.Fatal("the clone is taken inside the upload goroutine — a /start can run the guest first, " +
-			"so the uploaded rootfs no longer matches the uploaded RAM")
+	if lock > spawn {
+		t.Fatal("the fence is acquired inside the upload goroutine — a /start dispatched between the " +
+			"stop returning and that goroutine running finds it FREE, boots the guest, and the clone " +
+			"then pairs a post-restart disk with pause-time RAM")
+	}
+	if strings.Contains(src, "stageSnapForUpload(sandboxID, jailDirSnap)") {
+		t.Fatal("the clone is taken inside the stop again — that is the 19x stop-latency regression, " +
+			"and the control plane no longer budgets sandbox.stop for it")
 	}
 }
 

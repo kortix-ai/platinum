@@ -114,11 +114,21 @@ func getSnapUploadLock(sandboxID string) *sync.Mutex {
 // operators have already quarantined, so it is closed rather than
 // argued about.
 //
-// SCOPE IS THE WHOLE POINT. stageSnapForUpload takes this before
-// it queues for cloneGate and releases it the moment the clone is
-// on disk; the upload runs outside it. So a start waits for a
-// clone (seconds, plus whatever queue a create burst imposes) and
-// never for S3.
+// SCOPE IS THE WHOLE POINT. Staging takes this before it queues
+// for cloneGate and releases it the moment the clone is on disk;
+// the upload runs outside it. So a start waits for a clone
+// (seconds, plus whatever queue a create burst imposes) and never
+// for S3.
+//
+// OWNERSHIP IS TRANSFERRED, exactly like snapUploadLocks above and
+// for a sharper reason. pauseAndSave LOCKS this on its own
+// goroutine and the background stager UNLOCKS it, because the
+// clone is what the stop no longer waits for. Any arrangement
+// where the goroutine also takes the lock leaves a window — stop
+// returns, row goes 'stopped', CP dispatches /start, fence still
+// free — and that window is the corruption, not a race that
+// merely makes it likelier. Go permits the hand-off; the tests
+// pin it.
 //
 // LOCK ORDER, for anyone adding a third: pause takes
 // snapUploadLocks then snapStagingLocks, and loadAndResume takes
@@ -136,10 +146,12 @@ func getSnapStagingLock(sandboxID string) *sync.Mutex {
 // runs again. Holding it across the resume would make the next stop's staging
 // wait out a boot, and a failed resume can take minutes.
 //
-// The wait is logged when it is real. A start that waits here means the CP
-// dispatched it while this host was still capturing the stop — the pathological
-// ordering this fence exists for — and that is worth a line in the journal
-// rather than an unexplained second on the start path.
+// The wait is logged when it is real, and it is no longer an anomaly: since the
+// staging clone moved off the stop path, a start dispatched shortly after its own
+// stop legitimately arrives mid-capture and pays here what the stop used to pay
+// for everyone. That is the whole trade — one waiting start instead of every stop
+// — so the line has to be in the journal, or the latency has simply moved
+// somewhere nobody can see it.
 //
 // NO TIMEOUT, deliberately. A cp wedged in D-state on a degraded mount would
 // wedge this start with it (the CP then reaps it as failed-start), and that is
@@ -755,51 +767,72 @@ func pauseAndSave(sandboxID string) error {
 	log.Printf("[host-agent] sandbox %s paused+saved in %dms (snap=%s)", sandboxID, time.Since(t).Milliseconds(), snapDir)
 
 	// Best-effort: ship rootfs + stop-snap to S3 via CAS so any host can
-	// cross-host /resume. The UPLOAD stays async — the /stop API must not
-	// wait on S3 (multi-second for 8 GiB at the host's S3 link speed; user
-	// expects /stop ≈ 1 s). The CLONE it uploads from does NOT: a stop also
-	// pays one reflink of the rootfs, spent with the VM already down, which
-	// is what buys /start the right never to wait for S3 at all.
+	// cross-host /resume. The UPLOAD is async — the /stop API must not wait on S3
+	// (multi-second for 8 GiB at the host's S3 link speed; user expects
+	// /stop ≈ 1 s) — and SO IS THE CLONE IT UPLOADS FROM.
 	//
-	// That clone is inside this command's visibility deadline, so the control
-	// plane sizes the deadline per row from sandboxes.disk_gb — see
-	// apps/api/src/hostCommandPolicy.ts (stopStageCloneBudgetS). Both ends of
-	// that pair have to move together.
+	// THE CLONE USED TO BE SYNCHRONOUS AND IT COST THE WHOLE STOP. Prod, split at
+	// the 2026-08-12 13:20-13:31 roll that shipped it: sandbox.stop p50 1,514 ms →
+	// 28,959 ms (max 66,122 ms), the step change reproduced on all three hosts,
+	// while sandbox.start was unchanged. No stop FAILED — the per-row deadline had
+	// ~5x headroom — it was pure latency handed to whoever called /stop.
 	//
-	// If upload fails the local stop-snap stays canonical and same-host
-	// /resume works, but there is no rsync fallback on this fleet: with no
-	// fresh snap_refs the CP REFUSES a cross-host move outright
-	// (crossHostTransferRefusal, apps/api/src/migration.ts), so the sandbox
-	// cannot be live-migrated off this host until its next stop uploads, and
-	// evacuating it degrades to sandbox.archive. Refs only land in the DB on
-	// full upload success.
+	// What the guarantee actually requires is narrower than "before the stop
+	// returns": the clone must be taken before the GUEST RUNS AGAIN. #617 shipped
+	// exactly that fence (awaitSnapStaging, above) and both doors into the rootfs
+	// — loadAndResume and sandbox.resize_boot — already wait on it. So the fence is
+	// ACQUIRED HERE, on this goroutine, before the stop returns, and the clone runs
+	// behind it. The cost moves off every stop and onto the rare start that really
+	// does race its own stop's clone; the control plane budgets that start
+	// (startVisibilityTimeoutS, apps/api/src/hostCommandPolicy.ts).
+	//
+	// If the clone or the upload fails the local stop-snap stays canonical and
+	// same-host /resume works, but there is no rsync fallback on this fleet: with
+	// no fresh snap_refs the CP REFUSES a cross-host move outright
+	// (crossHostTransferRefusal, apps/api/src/migration.ts), so the sandbox cannot
+	// be live-migrated off this host until its next stop uploads, and evacuating it
+	// degrades to sandbox.archive. Refs only land in the DB on full upload success.
 	//
 	// Feature-gated. Set PT_STOP_SNAP_S3=0 (or unset and ship no S3 env
 	// at all) to opt out per-host while the feature rolls out.
+	if startSnapUploadInBackground(sandboxID, jailDirSnap, mu) {
+		holdsMu = false // ownership of mu is the upload goroutine's now
+	}
+	return nil
+}
+
+// startSnapUploadInBackground takes this sandbox's /start fence, hands the clone
+// and the upload to a goroutine, and reports whether it took ownership of the
+// caller's snapUploadLock (false = S3 is not configured and the caller keeps it).
+//
+// A FUNCTION RATHER THAN AN INLINE BLOCK because the ordering it implements is the
+// whole correctness of this change and pauseAndSave cannot be driven by a test —
+// it needs a live cloud-hypervisor. Here the tests run the REAL sequence: fence
+// acquired on the caller, released by the worker, refs cleared on every path that
+// publishes nothing.
+func startSnapUploadInBackground(sandboxID, jailDirSnap string, mu *sync.Mutex) bool {
 	if s3Client != nil && os.Getenv("PT_STOP_SNAP_S3") != "0" {
-		// Clone what we are about to upload, HERE — synchronously, before this
-		// stop returns and the control plane is free to dispatch the /start that
-		// reboots the guest onto this same rootfs. The uploader used to read the
-		// live jaildir for up to 30 minutes while nothing on the start path
-		// waited for it, so a restarted guest wrote underneath the chunk reader
-		// and the published manifest was a torn image (see snapupload_stage.go).
-		//
-		// The order is the whole guarantee, not a detail: the disk image must be
-		// captured at the same instant as the memory image above. Deferring the
-		// clone into the goroutine would let a /start run the guest first and
-		// pair pause-time RAM with a later disk — self-consistent bytes, wrong
-		// point in time, which is the corruption class postSnapRefsCleared was
-		// added to prevent.
-		uploadDir, cleanup, cerr := stageSnapForUpload(sandboxID, jailDirSnap)
-		if cerr != nil {
-			log.Printf("[host-agent] sandbox %s: snap→S3 skipped, could not stage an immutable clone "+
-				"(this sandbox cannot be live-migrated off this host until its next stop uploads; "+
-				"evacuation degrades to archive): %v", sandboxID, cerr)
-			return nil
-		}
-		holdsMu = false // transfer ownership of mu to the upload goroutine
+		// TAKE THE FENCE ON THIS GOROUTINE, BEFORE THE STOP RETURNS. Not inside the
+		// goroutine below: between this stop returning and that goroutine being
+		// scheduled, the CP is free to mark the row 'stopped' and dispatch a /start,
+		// and awaitSnapStaging would find the lock FREE. The guest would then run on
+		// the live rootfs cp is about to read, and the manifest published from that
+		// clone pairs a post-restart disk with pause-time RAM — the exact tear the
+		// fence exists to prevent, just reached through a scheduling window instead
+		// of through the upload. Acquire on the caller; the worker owns the unlock
+		// (stageSnapUnderFence releases it the moment the clone is on disk).
+		fence := getSnapStagingLock(sandboxID)
+		fence.Lock()
 		go func() {
 			defer mu.Unlock()
+			uploadDir, cleanup, cerr := stageSnapUnderFence(sandboxID, jailDirSnap, fence)
+			if cerr != nil {
+				log.Printf("[host-agent] sandbox %s: snap→S3 skipped, could not stage an immutable clone "+
+					"(this sandbox cannot be live-migrated off this host until its next stop uploads; "+
+					"evacuation degrades to archive): %v", sandboxID, cerr)
+				clearStaleSnapRefs(sandboxID, "the staging clone failed")
+				return
+			}
 			defer cleanup()
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 			defer cancel()
@@ -807,6 +840,7 @@ func pauseAndSave(sandboxID string) error {
 			if err != nil {
 				log.Printf("[host-agent] sandbox %s snap→S3 failed (no cross-host migration for this "+
 					"sandbox until its next stop uploads; evacuation degrades to archive): %v", sandboxID, err)
+				clearStaleSnapRefs(sandboxID, "the upload failed")
 				return
 			}
 			// Only persist refs once BOTH the rootfs + memory manifests
@@ -816,14 +850,48 @@ func pauseAndSave(sandboxID string) error {
 			if !refs.HasRootfs() || !refs.HasMemory() {
 				log.Printf("[host-agent] sandbox %s snap→S3 partial (rootfs=%v mem=%v), not persisting refs",
 					sandboxID, refs.HasRootfs(), refs.HasMemory())
+				clearStaleSnapRefs(sandboxID, "the upload was partial")
 				return
 			}
 			if perr := postSnapRefs(sandboxID, refs); perr != nil {
 				log.Printf("[host-agent] sandbox %s snap→S3 uploaded OK but CP POST failed: %v", sandboxID, perr)
 			}
 		}()
+		return true
 	}
-	return nil
+	return false
+}
+
+// clearStaleSnapRefs nulls the CP's snap-ref pointers for a stop that captured a
+// new image and then failed to publish it.
+//
+// THIS IS THE HALF THAT MOVING THE CLONE OFF THE STOP PATH MAKES MANDATORY.
+// While the clone was synchronous, a staging failure was at least knowable inside
+// the command that caused it. Now the stop has already returned 'stopped', the CP
+// has recorded stopped_at, and every later failure happens where nothing is
+// listening. What is left behind is the dangerous part: the snap_refs columns
+// still point at the PREVIOUS stop's rootfs+memory pair. Those bytes are
+// self-consistent — and they are a whole session out of date. A cross-host resume
+// that trusted them would silently hand the user an older machine, which is the
+// same corruption class (right bytes, wrong point in time) that postSnapRefsCleared
+// was added to stopDiskOnly for.
+//
+// So every path in the upload goroutine that does NOT publish fresh refs clears
+// the old ones instead. Strictly a DB column clear on the CP; no S3 object is ever
+// deleted (chunks are content-addressed and shared).
+//
+// Best-effort, and the fallback is real rather than hopeful: migration.ts only
+// trusts refs whose snap_refs_uploaded_at is >= the row's stopped_at, and it calls
+// itself "defense in depth behind the host's snap-refs clear" — this is the half
+// it is defending. No captureErr: the log line above every call site already names
+// the sandbox and the consequence, and the realistic cause (ENOSPC) pages on its
+// own.
+func clearStaleSnapRefs(sandboxID, why string) {
+	if err := postSnapRefsCleared(sandboxID); err != nil {
+		log.Printf("[host-agent] sandbox %s: snap-refs clear POST failed after %s — the CP may still hold "+
+			"the PREVIOUS stop's pointers (its uploaded_at < stopped_at freshness guard is what stops a "+
+			"cross-host resume trusting them): %v", sandboxID, why, err)
+	}
 }
 
 // forceKillWedgedCHFromDisk is the last-resort teardown for a sandbox whose CH

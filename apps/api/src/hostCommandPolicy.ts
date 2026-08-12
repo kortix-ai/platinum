@@ -42,11 +42,16 @@ const POLICIES: Record<string, OpPolicy> = {
   // crash" and the user saw spurious failed/failed-start transitions.
   'sandbox.create':               { visibilityTimeoutS: 180, maxAttempts: 1 },
   'sandbox.restore_clone':        { visibilityTimeoutS: 180, maxAttempts: 1 },
+  // 180 s is the BASE for start, not the whole answer: enqueueHostCommand adds a
+  // per-row allowance for the stop-snapshot clone this start may have to wait out
+  // (loadAndResume fences on it — awaitSnapStaging, pause.go). See
+  // startVisibilityTimeoutS below, and note which way this one fails: a reaped
+  // start becomes failed-start + sandbox.delete, not a row that converges.
   'sandbox.start':                { visibilityTimeoutS: 180, maxAttempts: 1 },
   // 120 s is the FLOOR for stop/pause, not the whole answer: enqueueHostCommand
-  // replaces it per row with a deadline computed from the guest's RAM and its
-  // rootfs size. See stopVisibilityTimeoutS below for why, and for the invariant
-  // it holds against the host-agent's prefault budget.
+  // replaces it per row with a deadline computed from the guest's RAM. See
+  // stopVisibilityTimeoutS below for why, and for the invariant it holds against
+  // the host-agent's prefault budget.
   'sandbox.stop':                 { visibilityTimeoutS: 120, maxAttempts: 1 },
   'sandbox.pause':                { visibilityTimeoutS: 120, maxAttempts: 1 },
   'sandbox.resume':               { visibilityTimeoutS: 180, maxAttempts: 1 },
@@ -134,12 +139,19 @@ export function policyFor(op: string): OpPolicy {
   return POLICIES[op] ?? { visibilityTimeoutS: 1800, maxAttempts: 1 };
 }
 
-// ── stop/pause: a deadline that is a function of the guest's RAM AND disk ────
+// ── stop/pause: a deadline that is a function of the guest's RAM ─────────────
 //
-// COUPLED FILES: hosts/host-agent/cmd/host-agent/pause.go, prefaultWaitBudget()
-// (the RAM half) and snapupload_stage.go, stageSnapForUpload() (the disk half).
+// COUPLED FILE: hosts/host-agent/cmd/host-agent/pause.go, prefaultWaitBudget().
 // Change one end of this and you must change the other. The invariant is stated
 // and enforced below; hostCommandPolicy.stopVisibility.test.ts fails if it breaks.
+//
+// IT USED TO HAVE A DISK TERM TOO, and that term has MOVED to sandbox.start
+// rather than being deleted — see startVisibilityTimeoutS below. pauseAndSave
+// took the upload's reflink clone synchronously, so the stop's deadline had to
+// cover it; the clone now runs behind the stop under the /start fence, so the
+// stop's own work is exactly what it was before that change and its deadline is
+// exactly what it was too. Anything disk-sized appearing on this side again means
+// the host moved the clone back inside the command.
 //
 // THE FAILURE MODE. A sandbox that was resumed from a stop-snap is restored with
 // UFFD on-demand paging: cloud-hypervisor faults the guest's memory back in from
@@ -193,13 +205,42 @@ export function policyFor(op: string): OpPolicy {
 // work (memory snapshot + disk write, 30-70 s on prod NVMe for an 8 GiB guest)
 // happening AFTER the wait, plus poll-to-execute lag and CP/host clock skew.
 //
-// …PLUS THE STAGING CLONE, which is a third thing inside the same window and the
-// reason this file grew a second per-row term. pauseAndSave reflink-clones the
-// rootfs + stop-snap SYNCHRONOUSLY — before the stop returns — so the async S3
-// uploader reads an immutable tree instead of the live jaildir that a concurrent
-// /start is free to rewrite underneath it (snapupload_stage.go). The 120 s above
-// cannot absorb it on its own: 30-70 s of that is already spoken for by the
-// memory snapshot.
+//   ramMb unknown → 1020 s   512 MiB → 180 s   4 GiB → 285 s
+//   8 GiB → 405 s            16 GiB  → 645 s   32 GiB → 1020 s
+//
+// Note what this preserves: a 512 MiB box still fails loud in ~3 minutes. The long
+// deadlines are bought only by the guests that can actually justify them, which is
+// the entire reason this is per-row rather than one raised constant.
+//
+// THE ONE WAY TO BREAK THIS FROM OUTSIDE THE REPO: the host's ceiling is an
+// operator knob, PT_PREFAULT_WAIT_MAX_S. Lowering it is safe (the CP deadline only
+// gets more generous relative to it). RAISING it above PREFAULT_HOST_CEILING_S
+// re-opens exactly the bug described above, because the CP has no way to learn the
+// new value. If that knob is ever raised in production, this constant has to move
+// with it.
+//
+// ── start: a deadline that is a function of the sandbox's DISK ───────────────
+//
+// COUPLED FILES: hosts/host-agent/cmd/host-agent/snapupload_stage.go
+// (stageSnapUnderFence) and pause.go (awaitSnapStaging, loadAndResume).
+//
+// WHY A START HAS A DISK TERM AT ALL. A stop hands its upload an immutable reflink
+// clone of the rootfs + stop-snap, and that clone must be taken before the guest
+// runs again or the published manifest pairs a post-restart disk with pause-time
+// RAM — silent until a cross-host resume days later. The clone used to be taken
+// inside sandbox.stop, which cost every stop the whole of it (prod p50 1,514 ms →
+// 28,959 ms at the roll that shipped it). It now runs behind the stop, under a
+// per-sandbox fence the stop acquires before it returns, and the ONLY caller that
+// ever waits on that fence is a /start (or a resize) on the same sandbox arriving
+// before the clone lands. So the wait did not disappear — it moved from every stop
+// to the rare racing start, and this is where it has to be budgeted.
+//
+// AND THIS SIDE IS THE DANGEROUS SIDE TO UNDER-BUDGET. A stop reaped as
+// "host-agent crash?" converges to 'stopped' (see above). A START reaped that way
+// does not: reconciler.ts:3064 flips 'starting' to 'failed-start', releases
+// capacity AND enqueues sandbox.delete, which destroys the sandbox's disk on the
+// host — while the host was in fact healthy and about to report success. That
+// asymmetry is the reason this term followed the clone instead of being dropped.
 //
 // THE RATE IS DERIVED FROM PAIRED DATA, NOT FROM A QUOTED OUTLIER. An earlier
 // draft sized this at 3 s/GiB from main.go's three 2026-08-11 figures (107,082 /
@@ -224,7 +265,7 @@ export function policyFor(op: string): OpPolicy {
 // was proposed and falsified by its own data. (c) The tail is what matters, and it
 // is a 20 GiB tail — 223 of the fleet's 335 live boxes are 20 GiB.
 //
-// Sized at STOP_STAGE_S_PER_GIB = 4 by counting exceedances over those 533:
+// Sized at STAGE_CLONE_S_PER_GIB = 4 by counting exceedances over those 533:
 //
 //   2 s/GiB → 18 clones over budget (3.38%)
 //   3 s/GiB →  4 (0.75%) — 62,031 / 67,633 / 75,831 / 460,796 ms, all one 20 GiB box
@@ -236,6 +277,27 @@ export function policyFor(op: string): OpPolicy {
 // (2026-08-12 00:23:44) overlapped a restoreClone that reported TOTAL=471,004 ms on
 // the same host in the same minutes. That is a host-wide I/O stall, it already has
 // louder symptoms than a stop deadline, and no per-row rate can price it.
+//
+// THE STAGING CLONE ITSELF HAS NOW BEEN MEASURED, and it is checked against the
+// rate rather than assumed to match its proxy. Every `snap staged for upload` line
+// the three prod hosts logged over the feature's whole production life
+// (2026-08-12 13:39→17:19, n=55) — cp only, queue excluded:
+//
+//   disk_gb   n     p50 ms      max ms
+//         8   1     73,097      73,097
+//        10   7      3,471       9,840
+//        20  34     25,372      66,878
+//        40   1     27,663      27,663
+//        60  12     36,027     102,277
+//
+// Against 4 s/GiB one sample is over: the 8 GiB box at 73,097 ms (9.1 s/GiB, and
+// the ONLY 8 GiB sample). That does not move the rate, because on this side the
+// budget is ADDITIVE on top of sandbox.start's flat 180 s rather than the whole
+// answer — 180 + 32 = 212 s against a 73 s clone leaves 139 s for the start's own
+// work, and every other measured clone clears its own budget with more room than
+// that. What it does confirm is the shape: cost does not track size (the 8 GiB box
+// is 15x slower per GiB than the 60 GiB one), so this stays a per-row CEILING keyed
+// to the only quantity that bounds how much data a clone can be asked to map.
 //
 // WHY THE OLD SAMPLE LOOKED SO MUCH WORSE: main.go:2641 only logs `slow backup
 // reflink` above 60,000 ms, which for a 20 GiB box IS 3 s/GiB. Reading the rate off
@@ -251,47 +313,31 @@ export function policyFor(op: string): OpPolicy {
 // the first half cannot recur under --reflink=always — which is exactly what the
 // staging clone demands — and #595 bounded the second.
 //
-//   ramMb/diskGb unknown → 1420 s   512 MiB + 2 GiB → 188 s   8 GiB + 10 GiB → 445 s
-//   4 GiB + 20 GiB       →  365 s   16 GiB + 50 GiB → 845 s   32 GiB + 100 GiB → 1420 s
+//   diskGb unknown → 580 s   2 GiB → 188 s   10 GiB → 220 s
+//   20 GiB         → 260 s  50 GiB → 380 s  100 GiB → 580 s
 //
-// Note what this preserves: a 512 MiB box still fails loud in ~3 minutes. The long
-// deadlines are bought only by the guests that can actually justify them, which is
-// the entire reason this is per-row instead of one raised constant — raising
-// STOP_WORK_SLACK_S to cover a 100 GiB clone would hand the same 400 s to a box
-// whose whole stop is 8 s of clone.
+// WHAT IT COSTS, since it is not free: a start that genuinely dies on the host is
+// diagnosed 4 s/GiB later than before — 80 s later for the modal 20 GiB box.
+// sandbox.start is not in reconcilableOps (command_recover.go), so that backstop
+// does not apply. Accepted in this direction on purpose: a late diagnosis leaves a
+// row in 'starting' for another minute, an early one deletes a customer's disk.
 //
-// WHAT IT COSTS, since it is not free: the modal box (4 GiB RAM / 20 GiB disk)
-// goes from a 285 s deadline to 365 s, so a host-agent that genuinely dies mid-stop
-// is diagnosed 80 s later than before. sandbox.stop is not in reconcilableOps
-// (command_recover.go), so that backstop does not apply to it. Accepted, because
-// the consequence of the late diagnosis is bounded (see above — a few minutes in
-// 'stopping', then 'stopped') while the consequence of the early one is calling a
-// stop that SUCCEEDED a crash.
-//
-// WHAT THIS DOES NOT COVER, stated rather than implied: time spent QUEUED behind
-// cloneGate on a host stopping many sandboxes at once. The fan-out case is the
-// auto-stop sweep, whose UPDATE has no LIMIT (enforceIdleStop, reconciler.ts) — a
-// drain is rate-limited to DRAIN_MIGRATIONS_PER_CYCLE=3 and migrates already-stopped
-// rows. Queue depth is not a property of the row being stopped, so it cannot be
-// priced here, and it got WORSE on purpose: the staging clone takes cloneGate as
-// BACKGROUND (cap 4 / bgCap 3) so a burst of stops can never hold every slot from a
-// user's create. That trade is argued at the gate itself; the summary is that a
-// late stop costs minutes in 'stopping' while a starved create is a 20x median
-// regression on someone who is waiting.
-//
-// THE ONE WAY TO BREAK THIS FROM OUTSIDE THE REPO: the host's ceiling is an
-// operator knob, PT_PREFAULT_WAIT_MAX_S. Lowering it is safe (the CP deadline only
-// gets more generous relative to it). RAISING it above PREFAULT_HOST_CEILING_S
-// re-opens exactly the bug described above, because the CP has no way to learn the
-// new value. If that knob is ever raised in production, this constant has to move
-// with it.
+// WHAT THIS DOES NOT COVER, stated rather than implied: time the clone spends
+// QUEUED behind cloneGate on a host stopping many sandboxes at once. The fan-out
+// case is the auto-stop sweep, whose UPDATE has no LIMIT (enforceIdleStop,
+// reconciler.ts). Queue depth is not a property of the row being started, so it
+// cannot be priced here, and the clone takes cloneGate as BACKGROUND (cap 4 /
+// bgCap 3) so a burst of stops can never hold every slot from a user's create.
+// That trade is argued at the gate itself; the summary is that a starved create is
+// a 20x median regression on someone who is waiting, while a queued clone is only
+// ever waited on by its own sandbox's next start.
 export const PREFAULT_HOST_FLOOR_S = 45;      // pause.go: the 45s floor
 export const PREFAULT_HOST_S_PER_GIB = 30;    // pause.go: 30s per GiB of guest RAM
 export const PREFAULT_HOST_CEILING_S = 900;   // pause.go: the cap, AND the unknown-size answer
 export const STOP_WORK_SLACK_S = 120;         // margin the CP holds on top of the host's budget
-export const STOP_STAGE_S_PER_GIB = 4;        // 1 of 533 measured clones exceeds it; 5 and 6 exclude no more
+export const STAGE_CLONE_S_PER_GIB = 4;       // 1 of 533 measured clones exceeds it; 5 and 6 exclude no more
 export const SANDBOX_MAX_DISK_GB = 100;       // api/sandboxes.ts: disk_gb is validated to <= 100
-export const STOP_STAGE_CEILING_S = STOP_STAGE_S_PER_GIB * SANDBOX_MAX_DISK_GB;
+export const STAGE_CLONE_CEILING_S = STAGE_CLONE_S_PER_GIB * SANDBOX_MAX_DISK_GB;
 
 /** The host-agent's own prefault wait budget for a guest of `ramMb`, mirrored
  *  from prefaultWaitBudget() in hosts/host-agent/cmd/host-agent/pause.go.
@@ -307,29 +353,33 @@ export function hostPrefaultBudgetS(ramMb: number | null | undefined): number {
   return Math.min(budget, PREFAULT_HOST_CEILING_S);
 }
 
-/** The staging reflink pauseAndSave takes before the stop returns, budgeted from
- *  the sandbox's rootfs size. Rounds the disk UP to whole GiB and clamps at the
- *  largest disk the API accepts, so a garbage disk_gb cannot mint a deadline no
- *  reconciler would ever reach — a stop stuck in 'stopping' for ever is the same
- *  class of bug as one reaped too early, just quieter. */
-export function stopStageCloneBudgetS(diskGb: number | null | undefined): number {
+/** The staging reflink the host takes behind a stop, budgeted from the sandbox's
+ *  rootfs size. Rounds the disk UP to whole GiB and clamps at the largest disk the
+ *  API accepts, so a garbage disk_gb cannot mint a deadline no reconciler would
+ *  ever reach — a start stuck in 'starting' for ever is the same class of bug as
+ *  one reaped too early, just quieter. */
+export function stageCloneBudgetS(diskGb: number | null | undefined): number {
   const disk = Number(diskGb);
   // Unknown/absent/garbage size gets the ceiling, exactly as the RAM half does:
-  // guessing small here is guessing that a stop which is still cloning has
-  // crashed, and that verdict costs a lost completion and a duplicate stop.
-  if (!Number.isFinite(disk) || disk <= 0) return STOP_STAGE_CEILING_S;
-  return Math.min(STOP_STAGE_S_PER_GIB * Math.ceil(disk), STOP_STAGE_CEILING_S);
+  // guessing small here is guessing that a start which is waiting on a live clone
+  // has crashed, and THAT verdict deletes the sandbox (reconciler.ts:3064).
+  if (!Number.isFinite(disk) || disk <= 0) return STAGE_CLONE_CEILING_S;
+  return Math.min(STAGE_CLONE_S_PER_GIB * Math.ceil(disk), STAGE_CLONE_CEILING_S);
 }
 
-/** Visibility timeout for sandbox.stop / sandbox.pause on a guest of `ramMb` with
- *  a `diskGb` rootfs. Strictly greater than hostPrefaultBudgetS(ramMb) by
- *  construction, and greater again by the clone the host takes inside the same
- *  command. */
-export function stopVisibilityTimeoutS(
-  ramMb: number | null | undefined,
-  diskGb: number | null | undefined,
-): number {
-  return hostPrefaultBudgetS(ramMb) + STOP_WORK_SLACK_S + stopStageCloneBudgetS(diskGb);
+/** Visibility timeout for sandbox.stop / sandbox.pause on a guest of `ramMb`.
+ *  Strictly greater than hostPrefaultBudgetS(ramMb) by construction. No disk term:
+ *  the stop-snap clone runs BEHIND the stop now (pause.go), so nothing inside this
+ *  command is sized by the rootfs. */
+export function stopVisibilityTimeoutS(ramMb: number | null | undefined): number {
+  return hostPrefaultBudgetS(ramMb) + STOP_WORK_SLACK_S;
+}
+
+/** Visibility timeout for sandbox.start on a sandbox with a `diskGb` rootfs: the
+ *  op table's value for the resume itself, plus the staging clone this start may
+ *  have to wait out (awaitSnapStaging, pause.go) when it races its own stop. */
+export function startVisibilityTimeoutS(diskGb: number | null | undefined): number {
+  return POLICIES['sandbox.start'].visibilityTimeoutS + stageCloneBudgetS(diskGb);
 }
 
 // ── Spawn deadline (sandbox.create AND sandbox.restore_clone) ───────────────
@@ -356,7 +406,7 @@ export function stopVisibilityTimeoutS(
 // vs the 20 GiB it materializes): the same 5 MiB/s rate over 50 GiB mints a
 // 2.9-hour deadline, and the clone this has to cover is O(concurrent I/O) rather
 // than O(size) — buildio.go's cloneGate comment makes that argument from
-// measurement, and hostCommandPolicy's own STOP_STAGE_S_PER_GIB derivation
+// measurement, and hostCommandPolicy's own STAGE_CLONE_S_PER_GIB derivation
 // records an extent-count model of the same cost being proposed and FALSIFIED
 // by its own data. So this is a budget keyed to the one per-row quantity that
 // bounds how much data a spawn can be asked to move, not a prediction of the
@@ -393,6 +443,16 @@ export function spawnVisibilityTimeoutS(
  *  /:id/pause enqueues sandbox.stop), and is listed so that the day it grows one
  *  it is already sized correctly rather than reaped at 120 s. */
 export const PREFAULT_GATED_OPS = new Set(['sandbox.stop', 'sandbox.pause']);
+
+/** Ops whose host-side handler can block on the stop-snapshot staging fence, and
+ *  which therefore get the DISK-derived deadline instead of the flat table value.
+ *
+ *  sandbox.start is the one that needs it: loadAndResume's first statement is
+ *  awaitSnapStaging, and 180 s flat is not a lot of room next to a clone prod has
+ *  measured at 102 s. sandbox.resize_boot fences too and is deliberately NOT here —
+ *  it has no POLICIES entry, so it already gets the 1800 s table default, which is
+ *  ~5x any measured clone. Adding it here would SHORTEN its deadline. */
+export const STAGE_FENCED_OPS = new Set(['sandbox.start']);
 
 // ── Fresh-TAP classification ────────────────────────────────────────────────
 //
@@ -595,7 +655,9 @@ async function withEgressReplay(dbOrTx: any, args: EnqueueArgs): Promise<unknown
 }
 
 /**
- * Per-row visibility timeout for the prefault-gated ops (stop/pause).
+ * Per-row visibility timeout for the two op families whose host-side handler can
+ * block on something sized by the sandbox: the prefault-gated ops (stop/pause,
+ * sized by ram_mb) and the staging-fenced ops (start, sized by disk_gb).
  *
  * Centralised here for the same reason the egress replay is: sandbox.stop is
  * enqueued from ~10 places — POST /:id/stop, POST /:id/pause, migrateSandbox's
@@ -604,8 +666,11 @@ async function withEgressReplay(dbOrTx: any, args: EnqueueArgs): Promise<unknown
  * had to remember is a fix that the eleventh call site silently won't have.
  *
  * The read is a primary-key lookup on the sandbox we are already queueing a
- * command for, and it happens only for these two ops, so no hot path (exec,
- * files, run-code) grows a query.
+ * command for, and it happens only for these ops, so no hot path (exec, files,
+ * run-code) grows a query. ONE read serves both families: they need different
+ * columns of the same row, and branching after the query costs nothing while
+ * branching before it would cost a second round trip on some future op that
+ * needs both.
  *
  * Failure DEGRADES, it does not propagate — the opposite of withEgressReplay,
  * deliberately. There, not knowing the policy means booting a sandbox open, so
@@ -615,23 +680,22 @@ async function withEgressReplay(dbOrTx: any, args: EnqueueArgs): Promise<unknown
  * the unknown-size deadline, which is the most generous one — never a short one
  * that could reap a live host.
  */
-async function prefaultAwareVisibilityS(dbOrTx: any, sandboxId: string): Promise<number> {
+async function sizeAwareVisibilityS(dbOrTx: any, sandboxId: string, op: string): Promise<number> {
+  const forStart = STAGE_FENCED_OPS.has(op);
   try {
-    // Both sizes in ONE read: the deadline covers the prefault wait (ram_mb) and
-    // the staging clone (disk_gb), and a second round trip per stop would buy
-    // nothing on a primary-key lookup we are already making.
     const rows = await dbOrTx.execute(sql`
       SELECT ram_mb AS "ramMb", disk_gb AS "diskGb" FROM sandboxes WHERE id = ${sandboxId} LIMIT 1
     `);
     const row = (rows as any[])[0];
-    return stopVisibilityTimeoutS(row?.ramMb, row?.diskGb);
+    return forStart ? startVisibilityTimeoutS(row?.diskGb) : stopVisibilityTimeoutS(row?.ramMb);
   } catch (e: any) {
     // Say so. A degrade that is silent is a degrade nobody fixes: if this query
     // ever breaks outright (renamed column, permissions) every stop would quietly
-    // take the 1420 s deadline and crash detection on stop would be dead without
+    // take the 1020 s deadline and crash detection on stop would be dead without
     // a single symptom.
-    console.warn(`[enqueue] ram_mb/disk_gb lookup failed for ${sandboxId}, using the unknown-size stop deadline: ${e?.message ?? e}`);
-    return stopVisibilityTimeoutS(null, null);   // unknown size → the ceiling-based deadline
+    console.warn(`[enqueue] ram_mb/disk_gb lookup failed for ${sandboxId}, using the unknown-size ${op} deadline: ${e?.message ?? e}`);
+    // Unknown size → the ceiling-based deadline on whichever side we are on.
+    return forStart ? startVisibilityTimeoutS(null) : stopVisibilityTimeoutS(null);
   }
 }
 
@@ -642,8 +706,9 @@ export async function enqueueHostCommand(args: EnqueueArgs, tx?: any): Promise<s
   const payload = await withEgressReplay(dbOrTx, args);
   // An explicit caller value always wins; only the table default is superseded.
   let visibilityTimeoutS = args.visibilityTimeoutS ?? policy.visibilityTimeoutS;
-  if (args.visibilityTimeoutS === undefined && args.sandboxId && PREFAULT_GATED_OPS.has(args.op)) {
-    visibilityTimeoutS = await prefaultAwareVisibilityS(dbOrTx, args.sandboxId);
+  if (args.visibilityTimeoutS === undefined && args.sandboxId
+      && (PREFAULT_GATED_OPS.has(args.op) || STAGE_FENCED_OPS.has(args.op))) {
+    visibilityTimeoutS = await sizeAwareVisibilityS(dbOrTx, args.sandboxId, args.op);
   }
   await dbOrTx.insert(hostCommands).values({
     id,
