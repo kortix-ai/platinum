@@ -1029,3 +1029,29 @@ agent1/bench/run.ts --lane agent1 --layer chaos --case s3-outage --target-index 
 `reports/agent1/bench/2026-08-12T17-23-25-324Z-s3-outage.json`; workflow
 `https://github.com/kortix-ai/platinum/actions/runs/31621573296`. No dev/staging/prod
 branch, host, API, environment, secret, or deployment was touched.
+
+### 2026-08-12 19:35 · Locked ranged reads and SSE file watches repeat-five
+what: added BENCH_VERSION 23 `filesStreaming`, a lane-aware bounded public-edge suite
+covering two previously missing flows. Each iteration discovers the ready template and
+legal resource floor, creates one waited-running sandbox, uploads a deterministic 192 KiB
+fixture, and verifies a 64 KiB first page, a 64-byte read crossing the 64 KiB boundary,
+and a deliberately oversized final request that must return only the last 64 KiB with
+truthful total-size/EOF headers. The same sandbox then starts an SSE watch, waits for the
+server's ready watermark before mutation, and requires heartbeat plus the exact changed
+path. Added the suite to the lane runner and moved only those two coverage rows.
+why: file paging and change streaming were two of seven completely unprobed customer
+flows. H3 had already accumulated three rejected challenger approaches across multiple
+cycles, so it was marked known-hard/parked with its champion, rejected challengers, and
+exact unproven invariant instead of attempting another variant.
+outcome: kept as benchmark hardening; no runtime change or deployment. Five identical
+agent1 public-edge runs passed 5/5 with 45/45 assertions, no differing verdict and 9–10s
+duration per run. All range bytes and headers held; all watches emitted ready, heartbeat,
+and the exact path. Zero `metadata.verify=files-streaming` sandboxes remained. Independent
+public create→exec→delete and `/health` passed. Coverage moved 33/53 (62%) to 35/53
+(66%); missing flows fell from seven to five.
+evidence: exact command `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun
+agent1/run-verify.ts --lane agent1 --suite filesStreaming --repeat 5`; report
+`reports/agent1/verify/2026-08-12T17-34-32-648Z-filesStreaming.json`; 45/45 assertions,
+commit `bbec7358`; `bash -n`, runner production bundle, coverage calculation, diff check,
+zero-leak API audit, public health, and exact final liveness command passed. No
+main/staging/prod branch, host, API, environment, secret, or deployment was touched.

@@ -21,6 +21,7 @@ bun agent1/run-verify.ts --lane agent1 --suite stressIsolation --repeat 5   # bo
 bun agent1/run-verify.ts --lane agent1 --suite casStress --repeat 5         # bounded two-host CAS corpus
 bun agent1/run-verify.ts --lane agent1 --suite perf --repeat 5              # bounded public-edge create/exec corpus
 bun agent1/run-verify.ts --lane agent1 --suite stability --repeat 5         # D3/B4/single-CH death stability corpus
+bun agent1/run-verify.ts --lane agent1 --suite filesStreaming --repeat 5    # ranged reads + SSE ready/change corpus
 ```
 - Output is a **capacity profile** (tails + knee + RTO), never a score → `reports/agent1/bench/*.json`.
 - L1 reports retain failures without retry at two levels: stage `errorKinds` (failed
@@ -91,6 +92,11 @@ bun agent1/run-verify.ts --lane agent1 --suite stability --repeat 5         # D3
   accepts clients, so separately wait on `pg_isready` through target promotion.
 - Rigor is enforced in code: driver is open-loop + coordinated-omission corrected; hdr
   reports tails. Never add a mean-based metric.
+- `filesStreaming` must discover a legal live template and use one bounded sandbox per
+  iteration. Ranged-read proof includes a page boundary and short EOF page; body equality
+  alone is insufficient without `x-total-bytes` and `x-pt-eof`. Start the SSE stream and
+  wait for its `ready` baseline before mutating, otherwise a cold initial touch can make
+  the test file older than the watch watermark and manufacture a missed change.
 - `verify/e2e-30.sh` must discover a ready lane template and honor its minimum
   CPU/RAM/disk shape; agent1 does not carry prod's historical `pt-base` or
   `kortix-computer` names. Feature-gated 404 namespaces (currently volumes and

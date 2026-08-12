@@ -392,4 +392,12 @@ stranding archive for its 1,800-second visibility timeout. Delivery identity is 
 terminal 3/3 archive failures in 48.3s/50.1s with fresh heartbeats and 0/11 neighbour
 failures, preserved local bytes, recovered S3 capability in 25.1s/24.8s, and completed
 archive→restore marker fidelity. Coverage moved to 33/53 (62%).
+**File-streaming corpus lock (BENCH_VERSION 23, 2026-08-12):** a new lane-aware
+public-edge guard closes two previously missing customer flows without changing runtime
+behaviour. Five identical runs each passed all nine assertions: discovered legal template,
+waited running create, byte-exact 64 KiB first page, exact cross-64-KiB-boundary window,
+short final page with truthful 196,608-byte total and EOF headers, then SSE ready before
+mutation, heartbeat, and the exact changed path. All five verifier guests were deleted,
+independent create→exec→delete and public health passed, and coverage moved from
+33/53 (62%) to 35/53 (66%).
 all completed in 54–102s without wedging or leaking a sandbox. Each run reproduced the

@@ -192,3 +192,8 @@ it. Amend status in place when a decision changes; keep the trail.
   BENCH_VERSION 22 reproduced the old ACK-without-execution hang, exact-SHA Agent-1 roll
   `31621573296` deployed the fix, and both hosts then exhausted 3/3 scoped S3-failing
   archive executions before recovering with byte fidelity. ✅
+- **2026-08-12 · File streaming is one ordered public contract, guarded end-to-end** —
+  ranged paging and SSE watches share the same guest file path but have distinct failure
+  oracles. BENCH_VERSION 23 keeps them in one bounded live suite: byte equality plus
+  total/EOF headers for paging, and ready-before-mutation plus heartbeat/exact path for
+  watches. Five identical runs held and moved both missing coverage rows to verified. ✅

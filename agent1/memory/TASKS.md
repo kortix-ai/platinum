@@ -61,6 +61,10 @@ Source of truth for everything Marko asked + build status. Update continuously.
   lane-discovered, fail-closed, and bounded; five consecutive runs held 50/50 create-to-exec
   checks plus 100/100 exact execs with no flake or leak (create p95 281–301ms, exec p95
   279–311ms).
+- ✅ File-streaming slice locked: BENCH_VERSION 23 discovers a legal lane template and
+  repeat-five passed 45/45 assertions with no flake or leak. Exact first-page,
+  cross-boundary, and short-EOF ranged reads held with authoritative headers; SSE emitted
+  ready before mutation, heartbeat, and the exact changed path. Coverage is 35/53 (66%).
 - ✅ Compat slice hardened and green: real pinned Daytona/e2b SDKs now run live rather
   than being unresolved/skipped. The first repeat-five was 0/5 and exposed a missing
   host `forward` base chain plus a verifier archive/delete race. Runtime self-heal,
@@ -94,7 +98,8 @@ Source of truth for everything Marko asked + build status. Update continuously.
   Cloud Hypervisor process. Three identical final runs covered both hosts and held signed
   restore fidelity: backup 2.9–4.1s, detection 3.9–4.2s, RTO 10.3–14.0s, RPO 3.5–4.7s;
   zero verifier guests leaked and independent public liveness passed.
-- 🔨 H3 deterministic VM OOM containment: BENCH_VERSION 21 is placement-
+- 💤 H3 deterministic VM OOM containment is a known-hard parked finding:
+  BENCH_VERSION 21 is placement-
   selectable, and wall-clock honest. Champion baseline reproduced `memory.oom.group=0`
   despite victim-only observed failure. `OOMPolicy=kill` proved atomic group OOM and
   neighbour/agent/recovery isolation on both hosts, but host-2 missed the 30s terminal-
@@ -108,9 +113,11 @@ Source of truth for everything Marko asked + build status. Update continuously.
   preserving the unchanged 30s end-to-end gate. One live run per host measured
   allocator→OOM at 12.6s/23.5s and OOM→state at 0.7s/0.2s, with zero neighbour failures,
   host-agent survival, same-host recovery, and clean teardown. Both correctly remained
-  red because group=0. Next: make allocator→OOM deterministic without weakening the
-  end-to-end oracle, restore atomic group policy plus direct VMM death detection, and
-  require repeat-five on both hosts.
+  red because group=0. Champion is non-atomic `memory.oom.group=0`; rejected challengers
+  are `OOMPolicy=kill`, exact-VMM/pidfd death detection, and the cold 1x-RAM cap across
+  cycles 20–22. Exact unproven invariant: deterministic allocator→OOM plus atomic group
+  death and terminal victim state within 30s repeat-five on both hosts, with zero neighbour
+  loss. Return only with a genuinely new trigger approach, not another rejected variant.
 - ✅ Repair the watchdog's current Bun FFI type contract (`Library`, not removed
   `DynamicLibrary`); API typecheck and watchdog unit tests pass without runtime changes.
 - ✅ F1 process-scoped S3 outage and retry delivery: BENCH_VERSION 22 faults only one

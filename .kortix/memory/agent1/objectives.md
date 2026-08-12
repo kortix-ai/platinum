@@ -157,7 +157,7 @@ for `main`:
 8. **Alert independence.** alert-cron runs on the box it monitors (shared
    fate — proven blind in the 2026-08-08 incident). Move lane alerting off-box.
 9. **Coverage to 100%.** `bun agent1/bench/coverage.ts` is the matrix —
-    62% probed (14 bench + 19 verify of 53 flows), 7 missing,
+    66% probed (14 bench + 21 verify of 53 flows), 5 missing,
     13 partial. H3 is now explicit partial coverage rather than hidden inside H4:
     BENCH_VERSION 20 deterministically exposes the current atomicity/convergence gap.
     Every cycle that adds a probe moves a flow up; every limits
@@ -171,7 +171,7 @@ for `main`:
     `PROMPTS.md`, not on the current diff. Confirm the provider values were rotated, then
     adopt an audited history/baseline fix that keeps working-tree and new-commit scans
     fail-closed.
-12. **Deterministic H3 VM-cgroup OOM containment.** BENCH_VERSION 21 is fail-closed
+12. **KNOWN-HARD / PARKED: deterministic H3 VM-cgroup OOM containment.** BENCH_VERSION 21 is fail-closed
     across explicit host indices. Champion: `memory.oom.group=0`, one OOM,
     victim 6.9s, neighbour 0/22 failures, agent survived, recovery 0.8s — observed
     isolation but no atomic guarantee. `OOMPolicy=kill` set group=1 and held neighbour/
@@ -185,10 +185,21 @@ for `main`:
     allocator→kernel-OOM, and kernel-OOM→terminal-state components without weakening the
     fixed 30s oracle. One current-champion run per host measured 12.6s/23.5s to OOM and
     only 0.7s/0.2s from OOM to state; both had zero neighbour failures, agent survival,
-    same-host recovery, clean teardown, and remained red on group=0. Next: make the
-    allocator trigger deterministic, then restore atomic policy plus direct death
-    detection and require repeat-five on each host before moving H3 to probed.
+    same-host recovery, clean teardown, and remained red on group=0. Champion:
+    non-atomic `memory.oom.group=0`. Rejected across cycles 20–22: `OOMPolicy=kill`,
+    exact-VMM/pidfd death detection, and cold 1x-RAM cap. Exact unproven invariant:
+    deterministic allocator→OOM plus atomic group death and terminal state within 30s
+    repeat-five on both hosts, with zero neighbour loss. Do not retry another variant;
+    return only with a genuinely new trigger architecture.
 ## Done
+
+- **2026-08-12 — Ranged-read and SSE file-watch flows benchmark-locked.** BENCH_VERSION
+  23 adds a bounded lane-aware public-edge suite. Five identical runs passed 45/45
+  assertions with no flake: byte-exact first, cross-boundary, and short-EOF pages retained
+  truthful total/EOF headers; every watch emitted ready before mutation, heartbeat, and
+  the exact changed path. Zero owned sandboxes leaked, independent liveness and health
+  passed, and coverage moved 33/53 (62%) → 35/53 (66%). Report:
+  `reports/agent1/verify/2026-08-12T17-34-32-648Z-filesStreaming.json`.
 
 - **2026-08-12 — F1 process-scoped S3 outage and archive retry delivery locked.** A
   transient `/run` systemd drop-in now redirects only one selected agent1 host-agent's
