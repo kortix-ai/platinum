@@ -80,3 +80,9 @@ it. Amend status in place when a decision changes; keep the trail.
   resolution after placement/failover. Both flat and region-labelled DNS now target the
   CP, Caddy uses public DNS-01 TLS, and every host edge fails closed unless it shares
   `EDGE_HINT_SECRET`. BENCH_VERSION 8 requires a verified-TLS guest marker round-trip. ✅
+- **2026-08-12 · Agent-1 owns complete GitHub Environment deployment inputs and smoke
+  targets only its canonical API name** — repository-level SSH material and branch state
+  were insufficient proof: the selected environment had no hosts, and the smoke workflow
+  used a poisoned DNS label. Agent-1 now owns its verified target/host keys/deploy key/token,
+  while `agent1-api.platinum.dev` is the sole CI smoke endpoint. Exact-SHA workflow
+  `31570356505` proved the full release path without touching another lane. ✅

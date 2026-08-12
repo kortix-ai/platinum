@@ -190,6 +190,14 @@ to both host edges, the fixed deep corpus passed 5/5 twice. The final no-`-k` gu
 returned the exact in-guest marker in all five runs (43–44 supported passes, zero
 failures); unknown flat/regional hosts reach a clean application 404 with TLS verify=0.
 The certificate renews using a zone-scoped Cloudflare token; a dry-run succeeded.
+**Agent-1 deployment-proof baseline (2026-08-12):** the Agent-1 GitHub Environment now
+owns a verified `agent1-cp` target, pinned SSH host keys, lane-specific deploy identity,
+dotenvx key, and authenticated smoke token. The shared smoke workflow uses the canonical
+`agent1-api.platinum.dev` endpoint; the legacy `api-agent1` label returned HTTP 525 in the
+retained causal probe. Exact-SHA workflow `31570356505` passed every code gate, blue-green
+deployment, private exact-version proof, canonical public TLS/health/manifest/auth gate,
+and authenticated list smoke for `git:6c7fa56d8ce7`. Independent public
+create→exec→delete liveness also passed.
 
 ## 7. Credibility — the proof (or it's benchmarketing)
 

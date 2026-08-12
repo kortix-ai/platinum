@@ -122,41 +122,46 @@ for `main`:
    Smoke ✅ (5/5, 22 supported flows/run, no flake). Deep ✅ (5/5, 43–44 supported
    flows/run, no failure or flake). Continue with stress, perf,
    scale, compat, adversarial, stability, and parity.
-2. **Repair Agent-1 CI deployment configuration.** Exact-SHA run 31566760046 passed all
-   code-test jobs but stopped before SSH because the selected GitHub Environment yielded
-   empty `CP_HOSTS`; direct agent1-only deployment remains functional. Restore exact-SHA CI
-   deploy proof without touching dev/staging/prod.
-3. **Port hardcoded scripts to lane parameters.** `infra/fault-inject.sh`,
+2. **Port hardcoded scripts to lane parameters.** `infra/fault-inject.sh`,
    `infra/evidence.sh` and others pin prod host ids/aliases (`pt-h1`,
    `host_01KRH0M…`); the runner skips them as `needs-lane-param`. Ported =
    runs green on agent1 with `PT_VERIFY_LANE` set.
-4. **Postgres durability on the lane.** Unreplicated PG, no WAL archive
+3. **Postgres durability on the lane.** Unreplicated PG, no WAL archive
    (RPO hours — prod-readiness B3). Stand up WAL archiving to the lane's S3
    namespace on agent1, prove point-in-time restore end-to-end, write the
    runbook.
-5. **72h soak with zero downtime.** `infra/zdt-probe` running continuously
+4. **72h soak with zero downtime.** `infra/zdt-probe` running continuously
    against agent1 through deploys, host drains, fault injection; any blip is
    a finding.
-6. **Scale envelope.** `scale` suite: find the saturation knee, tune
+5. **Scale envelope.** `scale` suite: find the saturation knee, tune
    `PT_CPU_OVERCOMMIT` / `PT_HOST_CPU_REFUSE_PCT` with data, document
    sandboxes-per-host at p95 targets. The claim "scales infinitely" becomes
    a measured curve plus a host-add procedure proven on the lane.
-7. **Compat parity green.** `verify/compat/run.sh` (real e2b + Daytona SDKs)
+6. **Compat parity green.** `verify/compat/run.sh` (real e2b + Daytona SDKs)
    fully green on agent1; every gap becomes a compat fix proposal for `main`.
-8. **Disk-fill spawn guardrail.** Documented gap: disk is tracked, not
+7. **Disk-fill spawn guardrail.** Documented gap: disk is tracked, not
    enforced; a full host still accepts spawns. Design + prove on agent1.
-9. **Alert independence.** alert-cron runs on the box it monitors (shared
+8. **Alert independence.** alert-cron runs on the box it monitors (shared
    fate — proven blind in the 2026-08-08 incident). Move lane alerting off-box.
-10. **Coverage to 100%.** `bun agent1/bench/coverage.ts` is the matrix —
+9. **Coverage to 100%.** `bun agent1/bench/coverage.ts` is the matrix —
     58% probed (11 bench + 19 verify of 52 flows), 10 missing,
     12 partial. Every cycle that adds a probe moves a flow up; every limits
     run that finds a new failure mode adds a flow. Method: `agent1/METHOD.md`
     (autoresearch loop — one change, fixed measure, keep or revert).
-11. **Codify Caddy/DNS.** Prod Caddyfile is hand-maintained and drifts; the
+10. **Codify Caddy/DNS.** Prod Caddyfile is hand-maintained and drifts; the
     lane's Caddyfile + DNS records live in-repo from day one — make that the
     template for every lane.
 
 ## Done
+
+- **2026-08-12 — Agent-1 exact-SHA CI deployment proof restored.** The Agent-1
+  Environment now owns its verified CP target, pinned SSH keys, deploy identity, dotenvx
+  key, and authenticated smoke token. The first repaired-environment probe deployed but
+  retained the old workflow's deterministic 525 on poisoned `api-agent1`. Commit
+  `6c7fa56d` moved only agent1 smoke to canonical `agent1-api`; workflow `31570356505`
+  then passed all ten test jobs, blue-green deploy, exact-version proof, public TLS/health/
+  manifest/auth gate, and authenticated smoke for full SHA
+  `6c7fa56d8ce78f5ca65b4f66452985f00c9d975e`. Independent liveness passed.
 
 - **2026-08-12 — G2 public preview reachability benchmark-locked.** Both flat and
   `eu-west` wildcard DNS now target the CP gateway, which terminates a browser-trusted

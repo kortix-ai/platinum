@@ -57,8 +57,9 @@ Source of truth for everything Marko asked + build status. Update continuously.
 - ✅ Post-saturation recovery failure → root-caused to ext4 full-copy → fixed with XFS reflink; knee 12→24/s (cycles 2–5)
 - ✅ C1/F2 physical-host loss: second protected host + CAS-portable template; real metal power-off restored signed bytes on survivor (RTO 620.1s / RPO 5.5s)
 - ✅ Tighten C1 RTO safely: provider-terminal `stopped` fast path reduced real-metal RTO 620.1s → 38.3–40.9s while ambiguous silence remains conservative; source bridge readiness guarded
-- ⏳ Repair the Agent-1 GitHub Environment selection/variables: exact-SHA deploy run
-  31566760046 stopped before SSH because `CP_HOSTS` resolved empty, while direct
-  agent1-only deployment succeeded. Restore CI deployment proof without touching other lanes.
+- ✅ Agent-1 CI deployment proof: Environment now owns verified `CP_HOSTS`, pinned host
+  keys, lane deploy key and smoke token; smoke uses canonical `agent1-api`. Exact-SHA
+  workflow 31570356505 passed tests, blue-green deploy, version proof, public/auth smoke;
+  independent create→exec→delete liveness passed.
 - ⏳ DB PITR / WAL archive; disk-fill spawn guardrail; alert independence; codify Caddy/DNS
 - ⏳ Close the platform↔public gap (the CF→origin 525 under bursty concurrency)

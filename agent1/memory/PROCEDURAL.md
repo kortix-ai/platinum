@@ -71,9 +71,13 @@ bun agent1/run-verify.ts --lane agent1 --suite smoke --repeat 5             # re
   path is unserving. The live guard uses SIGSTOP plus an independent 45s PID-specific
   rescue; any rescue use fails the run. Measure recovery through public
   create→exec→delete because `/health` returned before placement reconverged on the first run.
-- GitHub Environment names are exact. If the agent1 deployment job selects an environment
-  whose `CP_HOSTS`/`CP_KNOWN_HOSTS` are absent, it stops before SSH and is not deployment
-  evidence. Use the lane-only direct deploy path only with exact-SHA and final smoke proof.
+- GitHub Environment names are exact. Agent-1 must own non-empty `CP_HOSTS`,
+  `CP_KNOWN_HOSTS`, `CP_DEPLOY_SSH_KEY`, `DOTENV_PRIVATE_KEY`, and `PT_SMOKE_TOKEN`; inspect
+  names/metadata without printing values. The smoke workflow must use
+  `agent1-api.platinum.dev`: the `api-agent1` label is poisoned and returns 525. A run only
+  counts after tests, deploy, private exact-version proof, public/auth smoke, and an
+  independent liveness check all pass for the same SHA. Workflow `31570356505` is the first
+  full held proof.
 
 ## Operate the lane
 
@@ -103,7 +107,7 @@ bun agent1/run-verify.ts --lane agent1 --suite smoke --repeat 5             # re
 
 ## Gotchas learned (don't relearn these)
 
-- `agent1-api.platinum.dev` is **poisoned** in the Cloudflare zone (resolves empty on the
+- `api-agent1.platinum.dev` is **poisoned** in the Cloudflare zone (resolves empty on the
   authoritative NS). The API host is `agent1-api.platinum.dev`. Don't switch back.
 - Cross-subdomain cookies need `PT_COOKIE_DOMAIN=.platinum.dev` (parent), not a sibling host.
 - The sandbox host talks to the CP **directly** (`/etc/hosts` pin), never through

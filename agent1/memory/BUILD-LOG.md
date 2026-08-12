@@ -448,3 +448,27 @@ agent1 --suite deep --repeat 5`, report
 `reports/agent1/verify/2026-08-12T06-16-17-145Z-deep.json`; independent command
 `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun agent1/bench/run.ts --lane
 agent1 --layer liveness` = PASS; commit this cycle.
+
+### 2026-08-12 08:39 · Restored exact-SHA Agent-1 CI deployment proof
+what: repaired only the Agent-1 GitHub Environment by adding its verified control-plane
+target, pinned live SSH host keys, lane deploy-key override, and authenticated smoke token.
+The first environment-repair probe crossed the former empty-`CP_HOSTS` blocker and deployed
+exact SHA `b973d308121b`, then failed public smoke exactly as expected because the workflow at
+that SHA still used poisoned `api-agent1.platinum.dev` (HTTP 525). Changed the shared smoke
+workflow's agent1 case to the canonical `agent1-api.platinum.dev`, committed/pushed
+`6c7fa56d`, and dispatched the exact-SHA workflow again.
+why: direct deployment proved the application but bypassed the canonical release gate, so
+the lane had no trustworthy push→tests→blue-green→exact-version→public/authenticated
+deployment proof. A green deploy against a dead hostname would also be false evidence.
+outcome: kept. Workflow `31570356505` completed green for full SHA
+`6c7fa56d8ce78f5ca65b4f66452985f00c9d975e`: all ten test jobs, deploy, per-node exact
+version, canonical public TLS/health/manifest/auth gate, and authenticated list smoke passed.
+Independent audit found active blue healthy on its private port with
+`git:6c7fa56d8ce7`; public health returned 200 and public create→exec→delete liveness
+passed. Probe workflow `31570301662` is retained red: its deploy/version jobs passed, while
+the old hostname returned 525. No dev/staging/prod configuration or host was touched.
+evidence: before workflow `31566760046` (empty `CP_HOSTS`, no deploy); causal probe
+`31570301662` (deploy green, old-host smoke 525); after workflow
+`https://github.com/kortix-ai/platinum/actions/runs/31570356505`; command
+`PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun agent1/bench/run.ts --lane
+agent1 --layer liveness` = PASS; implementation commit `6c7fa56d`.
