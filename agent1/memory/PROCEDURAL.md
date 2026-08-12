@@ -15,6 +15,7 @@ bun agent1/bench/run.ts --lane agent1 --layer watchdog                  # D2 SIG
 bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rate 2 --duration 120
 bun agent1/run-verify.ts --lane agent1 --suite smoke --repeat 5             # requires PT_TOKEN
 bun agent1/run-verify.ts --lane agent1 --suite stressIsolation --repeat 5   # bounded H4/G8 + auth corpus
+bun agent1/run-verify.ts --lane agent1 --suite casStress --repeat 5         # bounded two-host CAS corpus
 ```
 - Output is a **capacity profile** (tails + knee + RTO), never a score → `reports/agent1/bench/*.json`.
 - L1 reports retain failures without retry at two levels: stage `errorKinds` (failed
@@ -181,6 +182,14 @@ bun agent1/run-verify.ts --lane agent1 --suite stressIsolation --repeat 5   # bo
   H3 as unproven; only neighbour survival is a held assertion. Use the dedicated
   `stressIsolation` repeat-five suite when hardening this slice so the much larger CAS
   stress script cannot blur its verdict.
+- `verify/cas-stress.sh` must receive `ADMIN_TOKEN` plus the lane CP/host aliases from
+  the runner, discover all ready hosts from the authenticated API, and use the lane DB's
+  authoritative org-prefixed rootfs directory. Placement observations follow the sandbox's
+  actual host, while warmer/singleflight evidence is fleet-wide. A command is stuck only
+  after its `visibility_timeout_s`, not a fixed five minutes. Do not inject S3 failure with
+  a broad OUTPUT :443 reject: host-agent heartbeat/command traffic also uses :443 and the
+  fault can strand its own cleanup. T12 remains an explicit skip until a process-scoped
+  object-storage fault exists.
 - Snapshot and one-shot fork are disk-only contracts. Guest `/tmp` is mounted as tmpfs,
   so it is an invalid byte-fidelity oracle: a cold restore/fork correctly starts with a
   fresh `/tmp`. Put persistence markers on `/root` (or another rootfs path), then assert

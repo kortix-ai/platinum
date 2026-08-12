@@ -1,6 +1,15 @@
 # PlatinumBench — capacity, resilience & competitive proof
 
-**BENCH_VERSION: 9** — locks the lane-discovered stress/isolation corpus: five
+**BENCH_VERSION: 10** — locks the lane-aware two-host CAS corpus: five
+back-to-back public-edge runs must build and chunkify four templates, prove an
+authoritative rootfs re-materializes after removal, bound concurrent same- and
+different-template spawns, converge the hot template on every ready host while
+leaving the cold template unwarmed, recover from a corrupted chunk, preserve
+live VMs across a host-agent restart, and complete every 20-create wave with
+p95 below 60s, no leak, and no command beyond its declared visibility timeout.
+The S3-outage assertion stays an explicit gap until a process-scoped injector
+can sever object storage without severing host command/heartbeat traffic. It
+retains the lane-discovered stress/isolation corpus: five
 back-to-back public-edge runs must hold the supported lifecycle, CPU noisy-neighbour,
 memory-neighbour-survival, 10-create burst, auth-gate, and preview-token assertions
 without a verdict flake or leaked sandbox. Disabled share/signup surfaces remain

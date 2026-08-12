@@ -121,7 +121,8 @@ for `main`:
    root-caused fix (race, ordering, timing assumption) — never a retry wrapper.
    Smoke ✅ (5/5, 22 supported flows/run, no flake). Deep ✅ (5/5, 43–44 supported
    flows/run, no failure or flake). Stress/isolation ✅ (5/5, 17 supported checks/run,
-   no failure/flake/leak; CPU-victim inflation 0.94–1.07x, bursts 10/10). Continue with CAS stress, perf,
+   no failure/flake/leak; CPU-victim inflation 0.94–1.07x, bursts 10/10). CAS stress ✅
+   (5/5, 191 supported assertions, every 20-create wave 20/20, p95 20s). Continue with perf,
    scale, compat, adversarial, stability, and parity.
 2. **Port hardcoded scripts to lane parameters.** `infra/fault-inject.sh`,
    `infra/evidence.sh` and others pin prod host ids/aliases (`pt-h1`,
@@ -157,8 +158,23 @@ for `main`:
     `PROMPTS.md`, not on the current diff. Confirm the provider values were rotated, then
     adopt an audited history/baseline fix that keeps working-tree and new-commit scans
     fail-closed.
+12. **Safe process-scoped S3 outage injection.** The old one-IP rule never guaranteed an
+    uncached fault. A fleet-wide OUTPUT-443 challenger severed host heartbeat/command
+    traffic and stranded its own cleanup, so it was rejected and recovered. Build an
+    injector scoped to the host-agent's object-storage connection only; require uncached
+    create to fail cleanly within a bound, preserve CP connectivity, and prove recovery.
 
 ## Done
+
+- **2026-08-12 — CAS verification slice benchmark-locked.** The old script failed 7
+  assertions on agent1 before reaching its invariants because it read the wrong token,
+  production-only SSH mappings, guessed non-org-prefixed paths, and single-host observers.
+  BENCH_VERSION 10 uses lane inventory, authoritative DB paths, actual placement,
+  fleet-wide warmer evidence, live-VM restart targets, and per-command visibility
+  timeouts. Five no-cooldown runs passed 191 supported assertions with no flake or leak;
+  every 20-create wave was 20/20 at p50 14s/p95 20s/p99 20-21s, and restarts recovered
+  9-12 live VMs. Report: `reports/agent1/verify/2026-08-12T08-29-19-881Z-casStress.json`.
+  T12 S3 outage remains explicitly open rather than counted green.
 
 - **2026-08-12 — Stress/isolation verification slice benchmark-locked.** Before,
   `stress-and-isolation.sh` failed immediately because agent1 does not carry prod's

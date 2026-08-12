@@ -503,3 +503,29 @@ Post-push CI note: Secret Scan failed on the exact cycle SHAs because its PR ran
 pre-existing generic-key findings in historical commit `aaf8c3a5`/`PROMPTS.md`; the
 scanner did not attribute a finding to the cycle files. This is retained as an open CI/
 secret-history finding, not misreported as a green cycle gate.
+
+### 2026-08-12 10:30 · Locked the two-host CAS corpus and rejected an unsafe S3 challenger
+what: added a dedicated `casStress` runner slice and made `verify/cas-stress.sh` accept the
+runner token, discover the full ready-host inventory, reuse the lane SSH identity for each
+host, resolve org-prefixed rootfs directories from the lane DB, follow actual sandbox
+placement, observe fleet-wide warmer/materializer state, restart a host that actually owns
+live VMs, and judge commands by `visibility_timeout_s`. Bumped the verification contract
+to BENCH_VERSION 10. T12 is explicitly skipped until a safe process-scoped S3 injector exists.
+why: the unchanged baseline failed 7 assertions from verifier drift before exercising CAS:
+unauthorized template builds, prod-only host mappings, guessed paths, single-host evidence,
+and a fixed five-minute stuck threshold. Later corrected probes exposed that the old S3
+rule did not guarantee a fault. A broad fleet OUTPUT-443 challenger did create a real
+outage but also severed host CP traffic, stranded cleanup, and was rejected; the rules and
+20 run-owned sandboxes were removed and both hosts/liveness recovered.
+outcome: kept the lane-aware corpus, rejected the unsafe fault mechanism. One corrected
+run passed 39/39, then five no-cooldown runs passed 191 supported assertions with no verdict
+flake or leak in 169/185/181/179/181s. Every 20-create wave was 20/20; cold-spawn p50 was
+14s, p95 20s, p99 20-21s, and host-agent restarts recovered 9-12 live VMs. Both hosts ended
+active with no residual fault rules or test sandboxes; independent public liveness passed.
+evidence: before `reports/agent1/verify/2026-08-12T07-11-10-113Z-stress.json` (CAS 9 pass/
+7 fail/7 skip); rejected challenger evidence `07-35-49-628Z` and aborted broad-fault cycle;
+first corrected green `08-14-08-772Z-casStress.json`; final command `PT_TOKEN=$(bash
+infra/env.sh get agent1 ADMIN_TOKEN) bun agent1/run-verify.ts --lane agent1 --suite
+casStress --repeat 5`, report `reports/agent1/verify/2026-08-12T08-29-19-881Z-casStress.json`;
+`bash -n`, runner compile, `git diff --check`, zero-run-sandbox audit, both host agents,
+fault-rule audit, public health, and independent liveness passed; commit this cycle.

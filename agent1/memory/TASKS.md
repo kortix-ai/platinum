@@ -51,6 +51,12 @@ Source of truth for everything Marko asked + build status. Update continuously.
   cleanup produced 5/5 back-to-back runs (85/85 supported assertions, no flakes/leaks).
   CPU noisy-neighbour inflation held at 0.94–1.07x and all bursts were 10/10; H3 OOM
   injection remains unproven rather than silently counted green.
+- ✅ CAS slice hardened and green: token/host/path/placement/timeout assumptions were
+  corrected; five no-cooldown two-host runs passed 191 supported assertions with no
+  flake or leak, every 20-create wave was 20/20 at p95 20s, and live agent restarts
+  recovered 9-12 VMs. T12 S3 outage remains explicitly skipped pending a safe injector.
+- ⏳ Add a process-scoped S3 outage injector that cannot sever host CP traffic, then
+  require uncached create to fail cleanly and recover after object storage returns.
 - ✅ Snapshot/fork persistent state fidelity: the original `/tmp` oracle contradicted the
   documented disk-only contract because guest `/tmp` is tmpfs. With both assertions on
   `/root`, snapshot rollback and fork inheritance/isolation held 5/5 live runs (43/1 each;

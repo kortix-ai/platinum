@@ -91,3 +91,10 @@ it. Amend status in place when a decision changes; keep the trail.
   serial unbounded cleanup measure verifier drift and risk lane health, while a skipped
   injector is not proof of memory isolation. Five identical supported-flow runs held;
   H3 stays open for a deterministic cgroup-pressure guard. ✅
+- **2026-08-12 · CAS verification follows authoritative placement/storage state and
+  preserves unproven S3 outage as a gap** — public names are not on-disk directories,
+  one preselected host cannot observe two-host scheduling, and fixed five-minute ages do
+  not override per-command visibility policies. BENCH_VERSION 10 uses lane inventory,
+  DB rootfs paths, actual placement, fleet-wide warmer evidence, and policy timeouts.
+  The broad OUTPUT-443 S3 challenger was rejected because it also severed CP traffic;
+  no outage pass is awarded until a process-scoped injector exists. ✅

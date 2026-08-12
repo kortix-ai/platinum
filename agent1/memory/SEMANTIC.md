@@ -210,6 +210,18 @@ proxy-reachable, public health passed, and independent create→exec→delete li
 This hardens H4/G8 plus unauthenticated rejection evidence; signup was disabled, so the
 cross-org/key-revocation assertions were explicit skips. The attempted guest-memory OOM did not fire
 and remains an explicit H3 coverage gap rather than a claimed pass.
+**CAS verification corpus baseline (BENCH_VERSION 10, 2026-08-12):** the historical
+script exported the wrong token name, mapped only two production IPs to SSH aliases,
+guessed unprefixed rootfs paths, observed one preselected host despite two-host placement,
+and declared every command stuck at five minutes despite per-op visibility policies.
+The lane-aware guard now discovers both hosts, resolves authoritative template paths,
+proves assembly on the actual placement host, observes fleet-wide materialization and
+warmer state, restarts the host carrying live VMs, and checks each command's own timeout.
+Five no-cooldown runs passed 191 supported assertions with no verdict flake; all five
+20-create waves were 20/20 with p50 14s, p95 20s, p99 20-21s, and each agent restart
+recovered 9-12 in-flight VMs. T12 S3 outage remains explicitly unproven: a rejected broad
+OUTPUT-443 challenger severed the CP command path and stranded its run, and was recovered
+without keeping the fault rule. Safe process-scoped object-storage injection is ranked work.
 
 ## 7. Credibility — the proof (or it's benchmarketing)
 
