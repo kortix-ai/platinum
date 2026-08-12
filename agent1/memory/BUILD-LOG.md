@@ -1100,3 +1100,12 @@ tests, runner production bundle, coverage calculation, diff check, live fleet/ze
 audit, workflow `https://github.com/kortix-ai/platinum/actions/runs/31624527023`, and exact
 final liveness command. No main/staging/prod branch, host, API, environment, secret, or
 deployment was touched.
+
+closeout: committed and pushed only `agent1` through `06cf675d`. Local HEAD and
+`origin/agent1` matched exactly and the worktree was clean. The final public
+create→exec→delete gate passed again; both hosts remained ready/proxy-reachable,
+S3-capable, freshly heartbeating, correctly classified, and at zero allocation.
+Push-triggered closeout Quality `31625375867` and Tests `31625375909` were queued, so
+their eventual result is not claimed. The exact product SHA already passed the watched
+Agent-1 host deployment and all five fixed benchmark repetitions. No main/staging/prod
+branch, host, API, environment, secret, or deployment was touched.
