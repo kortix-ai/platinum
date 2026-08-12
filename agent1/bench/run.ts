@@ -5,6 +5,7 @@
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer liveness
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer l1 [--samples 8] [--hold 12]
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill
+//   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer chaos --case vm-cgroup-oom
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer durability
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer physical-host-loss
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer watchdog
@@ -65,6 +66,13 @@ if (layer === "liveness") {
     const rep = await runDiskPressure(p, lane, api, process.env.PT_TOKEN);
     write("disk-pressure", rep);
     console.log(`\nL3 chaos — ${rep.case}: detection=${rep.detectionSec ?? "unbounded"}s refusal=${rep.refusalStatus ?? "none"}/${rep.refusalCode ?? "unknown"} existing-guest=${rep.existingGuestReachable ? "HELD" : "FAILED"} recovery=${rep.recoverySec ?? "unbounded"}s invariant=${rep.invariantHeld ? "HELD" : "VIOLATED"}`);
+    process.exit(rep.invariantHeld ? 0 : 1);
+  }
+  if (chaosCase === "vm-cgroup-oom") {
+    const { runOomContainment } = await import("./oomContainment.ts");
+    const rep = await runOomContainment(p, lane, api, process.env.PT_TOKEN);
+    write("vm-cgroup-oom", rep);
+    console.log(`\nL3 chaos — ${rep.case}: oom-kill-delta=${rep.oomKillDelta ?? "unproven"} victim-RTO=${rep.victimConvergenceSec ?? "unbounded"}s neighbour-failures=${rep.neighbourProbeFailures}/${rep.neighbourProbeAttempts} agent=${rep.hostAgentSurvived ? "SURVIVED" : "FAILED"} recovery=${rep.recoverySec ?? "unbounded"}s invariant=${rep.invariantHeld ? "HELD" : "VIOLATED"}`);
     process.exit(rep.invariantHeld ? 0 : 1);
   }
   const { runChaos } = await import("./chaos.ts");

@@ -44,6 +44,9 @@ func TestVMScopeArgsNoRejectedProperties(t *testing.T) {
 	if !strings.Contains(joined, "MemoryMax=") {
 		t.Fatal("MemoryMax backstop must remain for ramMb>0 VMs")
 	}
+	if !strings.Contains(joined, "OOMPolicy=kill") {
+		t.Fatal("OOMPolicy=kill must make one VM scope an atomic OOM failure domain")
+	}
 }
 
 func TestVMScopeArgsIsSingleSourceForLaunchAndSelfTest(t *testing.T) {

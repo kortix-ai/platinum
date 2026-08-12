@@ -1,0 +1,296 @@
+// H3 deterministic host-cgroup OOM containment. A guest cannot naturally drive
+// the host-side VM scope past memory.max: the guest kernel normally OOMs first,
+// while the scope includes Cloud Hypervisor, page tables and restore cache. This
+// guard therefore injects a bounded anonymous allocator into one *existing VM
+// scope*, observes memory.events, and proves the blast radius ends at that
+// sandbox while a colocated neighbour and the host agent remain healthy.
+
+import type { Provider } from "./provider.ts";
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+type Host = {
+  id: string;
+  state: string;
+  public_ip?: string;
+  proxy_reachable?: boolean;
+  metadata?: Record<string, any>;
+};
+
+export interface OomContainmentReport {
+  benchVersion: 17;
+  layer: "L3-chaos";
+  case: "h3-vm-cgroup-oom";
+  lane: string;
+  startedAt: string;
+  targetHostId: string | null;
+  victimId: string | null;
+  neighbourId: string | null;
+  scopeMemoryMaxBytes: number | null;
+  scopeOomGroup: number | null;
+  oomKillBefore: number | null;
+  oomKillAfter: number | null;
+  oomKillDelta: number | null;
+  victimTerminalState: string | null;
+  victimConvergenceSec: number | null;
+  neighbourProbeAttempts: number;
+  neighbourProbeFailures: number;
+  neighbourMarkerHeld: boolean;
+  hostAgentPidBefore: number | null;
+  hostAgentPidAfter: number | null;
+  hostAgentSurvived: boolean;
+  recoverySec: number | null;
+  recoveryPlacedOnTarget: boolean;
+  cleanupHeld: boolean;
+  invariantHeld: boolean;
+  notes: string[];
+}
+
+export async function runOomContainment(
+  p: Provider,
+  lane: string,
+  api: string,
+  token: string,
+): Promise<OomContainmentReport> {
+  if (lane !== "agent1") throw new Error(`OOM containment harness is agent1-only (got lane=${lane})`);
+  const report: OomContainmentReport = {
+    benchVersion: 17, layer: "L3-chaos", case: "h3-vm-cgroup-oom", lane,
+    startedAt: new Date().toISOString(), targetHostId: null, victimId: null,
+    neighbourId: null, scopeMemoryMaxBytes: null, scopeOomGroup: null,
+    oomKillBefore: null, oomKillAfter: null, oomKillDelta: null,
+    victimTerminalState: null, victimConvergenceSec: null,
+    neighbourProbeAttempts: 0, neighbourProbeFailures: 0, neighbourMarkerHeld: false,
+    hostAgentPidBefore: null, hostAgentPidAfter: null, hostAgentSurvived: false,
+    recoverySec: null, recoveryPlacedOnTarget: false, cleanupHeld: false,
+    invariantHeld: false,
+    notes: [
+      "the injector joins one existing pt-vm scope and allocates beyond that scope's real memory.max",
+      "success requires a positive memory.events oom_kill delta, victim terminalization, uninterrupted colocated neighbour exec, the same host-agent PID, and same-host recovery",
+    ],
+  };
+
+  const request = async (method: string, path: string, body?: unknown, timeoutMs = 60_000) => {
+    const response = await fetch(api + path, {
+      method,
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const text = await response.text();
+    let data: any;
+    try { data = JSON.parse(text); } catch { data = text; }
+    return { status: response.status, ok: response.ok, data };
+  };
+  const hosts = async (): Promise<Host[]> => {
+    const response = await request("GET", "/v1/admin/hosts");
+    if (!response.ok || !Array.isArray(response.data)) throw new Error(`host inventory returned ${response.status}`);
+    return response.data;
+  };
+  const setHostState = async (id: string, state: string) => {
+    const response = await request("POST", `/v1/admin/hosts/${id}/state`, { state });
+    if (!response.ok) throw new Error(`set host ${id} state=${state} returned ${response.status}`);
+  };
+  const ssh = async (ip: string, script: string, timeoutMs = 60_000, allowFailure = false) => {
+    if (!/^([0-9]{1,3}\.){3}[0-9]{1,3}$/.test(ip)) throw new Error("unsafe agent1 host IP");
+    const proc = Bun.spawn([
+      "ssh", "-i", `${process.env.HOME}/.ssh/platinum_agent1_ed25519`,
+      "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+      `ubuntu@${ip}`, "sudo", "bash", "-s",
+    ], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    proc.stdin.write(script);
+    proc.stdin.end();
+    const timer = setTimeout(() => proc.kill("SIGKILL"), timeoutMs);
+    const output = (await new Response(proc.stdout).text()) + (await new Response(proc.stderr).text());
+    const code = await proc.exited;
+    clearTimeout(timer);
+    if (code !== 0 && !allowFailure) throw new Error(`host command failed (${code}): ${output.trim().slice(0, 300)}`);
+    return { code, output: output.trim() };
+  };
+  const waitFor = async <T>(timeoutMs: number, probe: () => Promise<T | null>): Promise<T | null> => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const value = await probe().catch(() => null);
+      if (value !== null) return value;
+      await sleep(500);
+    }
+    return null;
+  };
+  const parseKv = (output: string) => Object.fromEntries(output.split("\n")
+    .map((line) => line.match(/^([A-Z_]+)=(.*)$/)).filter(Boolean)
+    .map((match: any) => [match[1], match[2]]));
+
+  let originalHosts: Host[] = [];
+  let target: Host | null = null;
+  const owned = new Set<string>();
+  const restoreStates = async () => {
+    for (const host of originalHosts) {
+      if (["ready", "draining", "quarantined"].includes(host.state)) {
+        await setHostState(host.id, host.state).catch((error) => report.notes.push(`state restore ${host.id}: ${error.message}`));
+      }
+    }
+  };
+
+  try {
+    originalHosts = await hosts();
+    const ready = originalHosts.filter((host) => host.state === "ready" && host.proxy_reachable && host.public_ip);
+    if (ready.length < 2) throw new Error("H3 guard requires two ready, proxy-reachable agent1 hosts");
+    target = ready[0];
+    report.targetHostId = target.id;
+    if (target.metadata?.cordoned === "true") throw new Error("target host is already cordoned");
+    if (target.metadata?.cgroupIsolation?.vmSlice !== true || Number(target.metadata?.cgroupIsolation?.uncappedVMs ?? -1) !== 0) {
+      throw new Error("target does not report healthy per-VM cgroup isolation with zero uncapped VMs");
+    }
+
+    const templates = await request("GET", "/v1/templates");
+    const template = Array.isArray(templates.data) ? templates.data.find((item: any) => item.state === "ready") : null;
+    if (!template?.name) throw new Error("no ready lane template");
+    const createBody = {
+      template: template.name, type: "ephemeral",
+      cpu: Math.max(1, Number(template.defaultCpu ?? 1)),
+      ram_mb: Math.max(256, Number(template.defaultRamMb ?? 1024)),
+      disk_gb: Math.max(2, Number(template.defaultDiskGb ?? 5)),
+      metadata: { bench: "h3-vm-cgroup-oom", run: report.startedAt },
+    };
+    const quarantinePeers = async () => {
+      for (const host of originalHosts) if (host.id !== target!.id && host.state === "ready") await setHostState(host.id, "quarantined");
+    };
+    const restorePeers = async () => {
+      for (const host of originalHosts) if (host.id !== target!.id && host.state === "ready") await setHostState(host.id, "ready");
+    };
+    const createOnTarget = async (): Promise<string> => {
+      const created = await request("POST", "/v1/sandboxes", createBody);
+      if (!created.ok || !created.data?.id) throw new Error(`target create returned ${created.status}`);
+      owned.add(created.data.id);
+      const placed = created.data.host_id ?? created.data.hostId;
+      if (placed !== target!.id) throw new Error(`expected placement on ${target!.id}, got ${placed ?? "unknown"}`);
+      const running = await waitFor(120_000, async () => (await p.state(created.data.id)) === "running" ? true : null);
+      if (!running) throw new Error(`sandbox ${created.data.id} did not reach running`);
+      return created.data.id;
+    };
+
+    await quarantinePeers();
+    const victim = await createOnTarget();
+    const neighbour = await createOnTarget();
+    report.victimId = victim;
+    report.neighbourId = neighbour;
+    await restorePeers();
+    const seeded = await p.exec(neighbour, ["sh", "-c", "printf h3-neighbour > /root/.h3-neighbour; sync; cat /root/.h3-neighbour"]);
+    if (seeded.code !== 0 || seeded.stdout.trim() !== "h3-neighbour") throw new Error("failed to seed neighbour marker");
+
+    const identity = parseKv((await ssh(target.public_ip!, `set -euo pipefail
+unit=$(systemctl list-units --type=scope --state=running --no-legend 'pt-vm-${victim}-*' | awk 'NR==1{print $1}')
+test -n "$unit"
+cg=$(systemctl show "$unit" -p ControlGroup --value)
+test -n "$cg" && test -d "/sys/fs/cgroup$cg"
+printf 'UNIT=%s\n' "$unit"
+printf 'MEMORY_MAX=%s\n' "$(cat "/sys/fs/cgroup$cg/memory.max")"
+printf 'OOM_GROUP=%s\n' "$(cat "/sys/fs/cgroup$cg/memory.oom.group")"
+printf 'OOM_KILL=%s\n' "$(awk '$1=="oom_kill"{print $2}' "/sys/fs/cgroup$cg/memory.events")"
+printf 'AGENT_PID=%s\n' "$(systemctl show platinum-host-agent -p MainPID --value)"
+`)).output);
+    report.scopeMemoryMaxBytes = Number(identity.MEMORY_MAX);
+    report.scopeOomGroup = Number(identity.OOM_GROUP);
+    report.oomKillBefore = Number(identity.OOM_KILL);
+    report.hostAgentPidBefore = Number(identity.AGENT_PID);
+    if (!Number.isFinite(report.scopeMemoryMaxBytes) || report.scopeMemoryMaxBytes <= 0) throw new Error("victim scope has no finite memory.max");
+
+    const faultAt = Date.now();
+    const injection = ssh(target.public_ip!, `set -uo pipefail
+unit=$(systemctl list-units --type=scope --state=running --no-legend 'pt-vm-${victim}-*' | awk 'NR==1{print $1}')
+test -n "$unit" || { echo 'ERROR=victim scope missing'; exit 20; }
+cg=$(systemctl show "$unit" -p ControlGroup --value)
+dir="/sys/fs/cgroup$cg"
+test -d "$dir" || { echo 'ERROR=victim cgroup missing'; exit 21; }
+before=$(awk '$1=="oom_kill"{print $2}' "$dir/memory.events")
+limit=$(cat "$dir/memory.max")
+obs="/run/pt-bench-h3-${victim}"
+rm -f "$obs"
+(
+  for _ in $(seq 1 1200); do
+    if [ -r "$dir/memory.events" ]; then
+      current=$(awk '$1=="oom_kill"{print $2}' "$dir/memory.events")
+      if [ "$current" -gt "$before" ]; then printf 'OOM_KILL_AFTER=%s\n' "$current" > "$obs"; exit 0; fi
+    fi
+    sleep 0.05
+  done
+  printf 'OOM_KILL_AFTER=%s\n' "$before" > "$obs"
+) & observer=$!
+set +e
+python3 - "$dir" "$limit" <<'PY'
+import os, sys, time
+directory, limit = sys.argv[1], int(sys.argv[2])
+with open(directory + "/cgroup.procs", "w") as handle:
+    handle.write(str(os.getpid()))
+chunks = []
+target = limit + 536870912
+allocated = 0
+while allocated < target:
+    block = bytearray(16777216)
+    for offset in range(0, len(block), 4096):
+        block[offset] = 1
+    chunks.append(block)
+    allocated += len(block)
+time.sleep(30)
+PY
+trigger_rc=$?
+set -e
+wait "$observer" || true
+cat "$obs" 2>/dev/null || printf 'OOM_KILL_AFTER=%s\n' "$before"
+printf 'TRIGGER_RC=%s\n' "$trigger_rc"
+printf 'UNIT_ACTIVE=%s\n' "$(systemctl is-active "$unit" 2>/dev/null || true)"
+rm -f "$obs"
+`, 120_000, true);
+
+    let injectionDone = false;
+    injection.then(() => { injectionDone = true; });
+    while (!injectionDone && Date.now() - faultAt < 120_000) {
+      report.neighbourProbeAttempts++;
+      const result = await p.exec(neighbour, ["sh", "-c", "cat /root/.h3-neighbour"]).catch(() => null);
+      if (!result || result.code !== 0 || result.stdout.trim() !== "h3-neighbour") report.neighbourProbeFailures++;
+      await sleep(250);
+    }
+    const injected = await injection;
+    const evidence = parseKv(injected.output);
+    report.oomKillAfter = Number(evidence.OOM_KILL_AFTER);
+    report.oomKillDelta = report.oomKillAfter - report.oomKillBefore;
+    report.notes.push(`injector exit=${injected.code} trigger_rc=${evidence.TRIGGER_RC ?? "unknown"} unit_active=${evidence.UNIT_ACTIVE ?? "unknown"}`);
+    if (injected.code !== 0 && !evidence.OOM_KILL_AFTER) report.notes.push(`injector output: ${injected.output.replace(/\s+/g, " ").slice(0, 240)}`);
+
+    const terminal = await waitFor(30_000, async () => {
+      const state = await p.state(victim);
+      return ["failed-start", "failed"].includes(state) ? state : null;
+    });
+    report.victimTerminalState = terminal;
+    if (terminal) report.victimConvergenceSec = Math.round((Date.now() - faultAt) / 100) / 10;
+
+    const finalNeighbour = await p.exec(neighbour, ["sh", "-c", "cat /root/.h3-neighbour"]).catch(() => null);
+    report.neighbourMarkerHeld = report.neighbourProbeAttempts > 0 && report.neighbourProbeFailures === 0 &&
+      finalNeighbour?.code === 0 && finalNeighbour.stdout.trim() === "h3-neighbour";
+    const agentAfter = parseKv((await ssh(target.public_ip!, `set -e
+printf 'AGENT_PID=%s\n' "$(systemctl show platinum-host-agent -p MainPID --value)"
+printf 'AGENT_ACTIVE=%s\n' "$(systemctl is-active platinum-host-agent)"
+`)).output);
+    report.hostAgentPidAfter = Number(agentAfter.AGENT_PID);
+    report.hostAgentSurvived = agentAfter.AGENT_ACTIVE === "active" && report.hostAgentPidAfter === report.hostAgentPidBefore;
+
+    const recoveryAt = Date.now();
+    await quarantinePeers();
+    const recovered = await createOnTarget();
+    const recoveredExec = await p.exec(recovered, ["sh", "-c", "printf h3-recovered"]);
+    report.recoveryPlacedOnTarget = recoveredExec.code === 0 && recoveredExec.stdout === "h3-recovered";
+    report.recoverySec = Math.round((Date.now() - recoveryAt) / 100) / 10;
+    await restorePeers();
+
+    report.invariantHeld = (report.oomKillDelta ?? 0) > 0 && report.victimTerminalState !== null &&
+      report.neighbourMarkerHeld && report.hostAgentSurvived && report.recoveryPlacedOnTarget;
+  } catch (error: any) {
+    report.notes.push(`failure: ${error?.message ?? String(error)}`);
+  } finally {
+    await restoreStates();
+    await Promise.allSettled([...owned].map((id) => p.destroy(id)));
+    const live = await p.list().catch(() => []);
+    report.cleanupHeld = ![...owned].some((id) => live.includes(id));
+    if (!report.cleanupHeld) report.invariantHeld = false;
+  }
+  return report;
+}

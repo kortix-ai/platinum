@@ -11,6 +11,7 @@ package main
 //   CPUWeight = max(cpu * 100, 100)             proportional fair share
 //   MemoryMax = ram_mb * 2 + 256 MiB           hard OOM ceiling (UFFD page-cache slack)
 //   MemoryHigh = MemoryMax - 64 MiB             kernel throttles before OOM
+//   OOMPolicy = kill                            kill the whole VM scope atomically
 //   IOWeight  = 100                              disk fair share
 //   TasksMax  = 1024                             vmexit-storm guard
 //
@@ -292,6 +293,13 @@ func vmScopeArgs(unitName string, cpu, ramMb int) []string {
 		fmt.Sprintf("--property=CPUQuota=%d%%", cpuQuotaPct),
 		"--property=IOWeight=100",
 		"--property=TasksMax=1024",
+		// A memcg OOM must kill the VM as one failure domain. Without OOMPolicy=kill,
+		// memory.oom.group stays 0 and the kernel may kill only the triggering CH
+		// thread/process while leaving virtiofsd or another scope member alive.
+		// The death watcher then sees a partial process group instead of one clean
+		// sandbox failure. systemd-run --scope accepts OOMPolicy on the live agent1
+		// systemd 255; verifyLaunchScopeAccepted fences every target host at boot.
+		"--property=OOMPolicy=kill",
 	}
 	if ramMb > 0 {
 		// MemoryMax = ramMb×2 + 256 MiB. Slack absorbs CH RSS, page tables, kernel
