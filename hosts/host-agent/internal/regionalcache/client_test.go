@@ -1,0 +1,148 @@
+package regionalcache
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const testSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+func newTestClient(t *testing.T, cfg Config) *Client {
+	t.Helper()
+	c, err := NewClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Close)
+	return c
+}
+
+func TestClientGetHitUsesBearerAndReadsBoundedBlob(t *testing.T) {
+	blob := []byte("encoded-cas")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chunks/"+testSHA {
+			t.Fatalf("path=%s", r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer secret" {
+			t.Fatalf("authorization missing")
+		}
+		_, _ = w.Write(blob)
+	}))
+	defer srv.Close()
+	c := newTestClient(t, Config{Endpoints: []Endpoint{{URL: srv.URL}}, BearerToken: "secret"})
+	got, err := c.Get(context.Background(), testSHA)
+	if err != nil || string(got) != string(blob) {
+		t.Fatalf("got=%q err=%v", got, err)
+	}
+	if m := c.Snapshot(); m.Hits != 1 || m.BytesRead != uint64(len(blob)) {
+		t.Fatalf("metrics=%+v", m)
+	}
+}
+
+func TestClientGetFallsThroughOwnerMissToAlternate(t *testing.T) {
+	miss := httptest.NewServer(http.NotFoundHandler())
+	defer miss.Close()
+	hit := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok") }))
+	defer hit.Close()
+	c := newTestClient(t, Config{
+		Endpoints: []Endpoint{{URL: miss.URL}, {URL: hit.URL}}, BearerToken: "secret", MaxReadNodes: 2,
+	})
+	got, err := c.Get(context.Background(), testSHA)
+	if err != nil || string(got) != "ok" {
+		t.Fatalf("got=%q err=%v", got, err)
+	}
+}
+
+func TestClientRejectsOversizeAndTimesOut(t *testing.T) {
+	oversize := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, strings.Repeat("x", 9))
+	}))
+	defer oversize.Close()
+	c := newTestClient(t, Config{
+		Endpoints: []Endpoint{{URL: oversize.URL}}, BearerToken: "secret", MaxBlobBytes: 8,
+	})
+	if _, err := c.Get(context.Background(), testSHA); err == nil {
+		t.Fatal("expected oversize error")
+	}
+
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(100 * time.Millisecond)
+		_, _ = io.WriteString(w, "late")
+	}))
+	defer slow.Close()
+	c2 := newTestClient(t, Config{
+		Endpoints: []Endpoint{{URL: slow.URL}}, BearerToken: "secret", RequestTimeout: 10 * time.Millisecond,
+	})
+	if _, err := c2.Get(context.Background(), testSHA); err == nil {
+		t.Fatal("expected timeout")
+	}
+}
+
+func TestCircuitBreakerSkipsAfterFailures(t *testing.T) {
+	var calls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		http.Error(w, "down", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	c := newTestClient(t, Config{
+		Endpoints: []Endpoint{{URL: srv.URL}}, BearerToken: "secret", OpenAfter: 1, OpenFor: time.Minute,
+	})
+	_, _ = c.Get(context.Background(), testSHA)
+	_, _ = c.Get(context.Background(), testSHA)
+	if calls.Load() != 1 {
+		t.Fatalf("calls=%d", calls.Load())
+	}
+	if c.Snapshot().CircuitSkips != 1 {
+		t.Fatalf("metrics=%+v", c.Snapshot())
+	}
+}
+
+func TestPutIsAsyncAndQueueBounded(t *testing.T) {
+	release := make(chan struct{})
+	stored := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut {
+			t.Fatalf("method=%s", r.Method)
+		}
+		<-release
+		stored <- struct{}{}
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer srv.Close()
+	c := newTestClient(t, Config{
+		Endpoints: []Endpoint{{URL: srv.URL}}, BearerToken: "secret", FillQueue: 1, FillWorkers: 1,
+	})
+	start := time.Now()
+	if err := c.Put(context.Background(), testSHA, []byte("blob")); err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(start) > 25*time.Millisecond {
+		t.Fatal("Put blocked on network")
+	}
+	close(release)
+	select {
+	case <-stored:
+	case <-time.After(time.Second):
+		t.Fatal("fill was not stored")
+	}
+}
+
+func TestValidationAndEndpointSafety(t *testing.T) {
+	if _, err := NewClient(Config{}); err != ErrDisabled {
+		t.Fatalf("empty endpoints err=%v", err)
+	}
+	if _, err := NewClient(Config{Endpoints: []Endpoint{{URL: "https://user:pass@example.test"}}, BearerToken: "x"}); err == nil {
+		t.Fatal("expected endpoint credential rejection")
+	}
+	c := newTestClient(t, Config{Endpoints: []Endpoint{{URL: "https://example.test"}}, BearerToken: "x"})
+	if _, err := c.Get(context.Background(), strings.ToUpper(testSHA)); err == nil {
+		t.Fatal("uppercase sha accepted")
+	}
+}
