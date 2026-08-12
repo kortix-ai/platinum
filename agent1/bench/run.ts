@@ -101,9 +101,9 @@ if (layer === "liveness") {
   }
   if (chaosCase === "postgres-failover") {
     const { runPostgresFailover } = await import("./postgresFailover.ts");
-    const rep = await runPostgresFailover(lane);
+    const rep = await runPostgresFailover(p, lane, api, process.env.PT_TOKEN);
     write("postgres-failover", rep);
-    console.log(`\nL3 chaos — ${rep.case}: standby=${rep.streamingStandbys ?? "unproven"} remote=${rep.remoteStreamingStandbys ?? "unproven"} synchronous=${rep.synchronousStandbys ?? "unproven"} slots=${rep.replicationSlots ?? "unproven"} HA-controller=${rep.haControllerPresent ? "PRESENT" : "ABSENT"} fault=${rep.faultInjected ? "INJECTED" : "REFUSED"} RTO=${rep.rtoSec ?? "unproven"}s RPO=${rep.rpoSec ?? "unproven"}s invariant=${rep.invariantHeld ? "HELD" : "UNPROVEN"}`);
+    console.log(`\nL3 chaos — ${rep.case}: managed-HA=${rep.managedHa ? "PRESENT" : "ABSENT"} fault=${rep.faultInjected ? "INJECTED" : "REFUSED"} backend-change=${rep.backendChanged ? "HELD" : "UNPROVEN"} RTO=${rep.rtoSec ?? "unproven"}s RPO=${rep.rpoSec ?? "unproven"}s lost=${rep.lostSuccessfulMutations ?? "unproven"} ambiguous=${rep.ambiguousMutations ?? "unproven"} pool=${rep.connectionPoolRecovered ? "RECOVERED" : "FAILED"} invariant=${rep.invariantHeld ? "HELD" : "UNPROVEN"}`);
     process.exit(rep.invariantHeld ? 0 : 1);
   }
   const { runChaos } = await import("./chaos.ts");

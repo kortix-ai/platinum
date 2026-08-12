@@ -108,7 +108,7 @@ http_body_code() {
   cat "$f"; echo "|||CODE=$code"; rm -f "$f"
 }
 psql_q() {
-  ssh "$CP_SSH" "sudo -u postgres psql -d '$DB_NAME' -A -t -F '|' -c \"$1\""
+  printf '%s\n' "$1" | ssh "$CP_SSH" 'bash /opt/platinum/infra/psql-profile-query.sh'
 }
 
 # ════════════════════════════════════════════════════════════════════
@@ -258,6 +258,7 @@ code=$(http_code -H "$H" "$API/v1/sandboxes/sbx_doesnotexist_zzzz")
 hr "D. capacity accounting (DB side-checks)"
 
 HOST_ID=$(curl -sS -H "$H" "$API/v1/sandboxes/$SBX" | grep -oE '"hostId":"[^"]+"|"host_id":"[^"]+"' | head -1 | cut -d'"' -f4)
+ACTIVE_STATES="('running','starting','provisioning','stopping','unarchiving','resuming','snapshotting','archiving')"
 [ -z "$HOST_ID" ] && skip "  host_id resolved" "no host" || echo "  pinned host = $HOST_ID"
 
 # 17. spawn → host.cpu_allocated INCREASES by cpu
@@ -289,22 +290,25 @@ else
   skip "17. spawn bumps host.cpu_allocated" "no host_id"
 fi
 
-# 18. delete → host.cpu_allocated DECREASES back. Use the SANDBOX's actual
-#     host (sbx_host from flow 17), not $HOST_ID (fixture's host).
+# 18. delete → target row becomes terminal and the owning host reconciles exactly.
+# A raw before/after decrease is not invariant under a live warm pool: the pool
+# may claim the released ticket before the next sample. Compare authoritative
+# allocation with every active sandbox instead, while requiring this exact row
+# to reach deleted so a replenishment cannot hide a leaked target.
 if [ -n "${SBX_CAP:-}" ] && [ -n "${sbx_host:-}" ]; then
-  before=$(psql_q "SELECT cpu_allocated FROM hosts WHERE id='$sbx_host'")
   curl -sS -X DELETE -H "$H" "$API/v1/sandboxes/$SBX_CAP" >/dev/null
   SBX_TO_DEL=("${SBX_TO_DEL[@]/$SBX_CAP}")
   for i in $(seq 1 30); do
     sleep 2
-    after=$(psql_q "SELECT cpu_allocated FROM hosts WHERE id='$sbx_host'")
-    [ "$after" -lt "$before" ] && break
+    deleted_state=$(psql_q "SELECT state FROM sandboxes WHERE id='$SBX_CAP'")
+    cap_after=$(psql_q "SELECT cpu_allocated FROM hosts WHERE id='$sbx_host'")
+    sum_after=$(psql_q "SELECT COALESCE(SUM(cpu),0) FROM sandboxes WHERE host_id='$sbx_host' AND state IN $ACTIVE_STATES AND deleted_at IS NULL")
+    [ "$deleted_state" = deleted ] && [ "$cap_after" = "$sum_after" ] && break
   done
-  delta=$((before - after))
-  if [ "$delta" -ge "$TPL_CPU" ]; then
-    ok "18. delete drops host.cpu_allocated" "Δ=$delta cpu (${i}s) on $sbx_host"
+  if [ "$deleted_state" = deleted ] && [ "$cap_after" = "$sum_after" ]; then
+    ok "18. delete reconciles host capacity" "target=deleted cap=$cap_after sum=$sum_after (${i}s)"
   else
-    nope "18. delete drops host.cpu_allocated" "Δ=$delta (after $((i*2))s) — capacity LEAK"
+    nope "18. delete reconciles host capacity" "target=$deleted_state cap=$cap_after sum=$sum_after (after $((i*2))s)"
   fi
 fi
 

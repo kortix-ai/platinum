@@ -76,6 +76,16 @@ describe('transient connection loss', () => {
     expect(isHardDbUnavailableError(new Error('connect ECONNREFUSED 127.0.0.1:5432'))).toBe(true);
   });
 
+  test('managed PostgreSQL restart and promotion states are hard outages', () => {
+    for (const c of ['57P01', '57P02', '57P03']) {
+      const error = pgErr(c, 'terminating connection due to administrator command');
+      expect(isTransientDbConnectionError(error)).toBe(true);
+      expect(isHardDbUnavailableError(error)).toBe(true);
+    }
+    expect(isTransientDbConnectionError(pgErr('57014', 'canceling statement due to user request'))).toBe(false);
+    expect(isHardDbUnavailableError(pgErr('57014', 'canceling statement due to user request'))).toBe(false);
+  });
+
   test('a stale pooler connection does not claim the whole endpoint is down', () => {
     expect(isTransientDbConnectionError(pgErr('CONNECTION_ENDED', 'x'))).toBe(true);
     expect(isHardDbUnavailableError(pgErr('CONNECTION_ENDED', 'x'))).toBe(false);

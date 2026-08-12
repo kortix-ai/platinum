@@ -42,6 +42,12 @@ export function isTransientDbConnectionError(err: unknown): boolean {
     // socket errors rather than postgres-js' pooler-specific CONNECTION_* names.
     // These are infrastructure availability failures, never application bugs.
     'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'ETIMEDOUT',
+    // PostgreSQL operator-intervention states emitted by managed HA restart /
+    // promotion. 57P01 was observed live from Scaleway as "terminating
+    // connection due to administrator command" after the provider restart.
+    // Keep this explicit: class 57 also contains 57014 query_canceled, which is
+    // request-specific and must not open a database-wide outage circuit.
+    '57P01', '57P02', '57P03',
   ];
   if (e?.code && codes.includes(e.code)) return true;
   return new RegExp(`\\b(${codes.join('|')})\\b`).test(String(e?.message ?? err ?? ''));
@@ -55,7 +61,10 @@ export function isTransientDbConnectionError(err: unknown): boolean {
  */
 export function isHardDbUnavailableError(err: unknown): boolean {
   const e = err as { code?: string; message?: string } | null | undefined;
-  const codes = ['ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'ETIMEDOUT'];
+  const codes = [
+    'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'ETIMEDOUT',
+    '57P01', '57P02', '57P03',
+  ];
   if (e?.code && codes.includes(e.code)) return true;
   return new RegExp(`\\b(${codes.join('|')})\\b`).test(String(e?.message ?? err ?? ''));
 }
