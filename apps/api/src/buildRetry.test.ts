@@ -6,7 +6,7 @@
 // customer-visible build-failure rate returns; these assertions catch that.
 
 import { test, expect, describe } from 'bun:test';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion, TERMINAL_BUILD_PATTERNS, isTenantBuildFault, TENANT_RUN_STEP_FAILURE } from './buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion, TERMINAL_BUILD_PATTERNS, isTenantBuildFault, TENANT_RUN_STEP_FAILURE , isBenignCommandFailure } from './buildRetry';
 
 test('build retry budget is >1 (never silently reverts to no-retry)', () => {
   expect(BUILD_MAX_ATTEMPTS).toBeGreaterThan(1);
@@ -444,6 +444,33 @@ describe('a RUN step that cannot start is the tenant\'s bug, and is terminal', (
 });
 
 // ── whose fault was it? ──────────────────────────────────────────────────────
+describe('the egress-policy race is benign, exactly like backup', () => {
+  // 2026-08-12: a single stopped sandbox raised a captureErr page AND a
+  // cmd_failed event. The CP enqueues egress_policy against a box it just saw
+  // running; the host runs it moments later and the box has stopped. The policy
+  // is re-applied from stored metadata on the next start, so nothing is lost.
+  const GONE = 'sandbox sbx_01KZTK2FP36VX5D1Y55PK6422F not running on this host';
+
+  test('THE ALERT: egress_policy on a stopped sandbox does not page', () => {
+    expect(isBenignCommandFailure('sandbox.egress_policy', GONE)).toBe(true);
+  });
+
+  test('backup keeps the behaviour it always had', () => {
+    expect(isBenignCommandFailure('sandbox.backup', GONE)).toBe(true);
+  });
+
+  test('a REAL egress failure still pages', () => {
+    // Only the lost-race message is benign. An nft/tap failure is ours.
+    expect(isBenignCommandFailure('sandbox.egress_policy', 'nft: applying ruleset failed: permission denied')).toBe(false);
+    expect(isBenignCommandFailure('sandbox.egress_policy', 'setupTAP pt-tap-9: file exists')).toBe(false);
+  });
+
+  test('the message alone is not the signal — an unrelated op still pages', () => {
+    expect(isBenignCommandFailure('sandbox.start', GONE)).toBe(false);
+    expect(isBenignCommandFailure('sandbox.exec', GONE)).toBe(false);
+  });
+});
+
 describe('isTenantBuildFault separates their broken Dockerfile from our broken host', () => {
   const THEIRS = 'Error: building at STEP "RUN sh -lc pnpm install": while running runtime: exit status 127';
   const OURS = [

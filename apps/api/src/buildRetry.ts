@@ -271,7 +271,20 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   if (op === 'template.materialize' && /unknown op/.test(msg)) return true;
 
   // Only the background-copy ops: a user never waits on these.
-  if (op !== 'sandbox.backup') return false;
+  // EGRESS POLICY loses the same race as backup, for the same reason.
+  //
+  // The CP enqueues sandbox.egress_policy against a box it just saw running; the
+  // host executes moments later and the box has stopped, moved, or been deleted
+  // in between. The host answers correctly — "not running on this host" — and
+  // nothing is broken: the policy is re-applied from the stored metadata on the
+  // next start (see the note above applyEgressPolicyToTap, which exists because
+  // teardownTAP drops the per-sandbox nft chain).
+  //
+  // 2026-08-12: this raised BOTH a captureErr page and a cmd_failed host event
+  // for a single stopped sandbox. The backup arm of this predicate had covered
+  // the identical message since it was written; egress_policy simply was not in
+  // the list, so the same race paged on one op and was silent on the other.
+  if (op !== 'sandbox.backup' && op !== 'sandbox.egress_policy') return false;
   return /not running on this host|no api\.sock|sandbox .* not running/.test(msg);
 }
 
