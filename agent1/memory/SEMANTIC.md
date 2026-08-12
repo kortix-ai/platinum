@@ -258,9 +258,10 @@ proves assembly on the actual placement host, observes fleet-wide materializatio
 warmer state, restarts the host carrying live VMs, and checks each command's own timeout.
 Five no-cooldown runs passed 191 supported assertions with no verdict flake; all five
 20-create waves were 20/20 with p50 14s, p95 20s, p99 20-21s, and each agent restart
-recovered 9-12 in-flight VMs. T12 S3 outage remains explicitly unproven: a rejected broad
-OUTPUT-443 challenger severed the CP command path and stranded its run, and was recovered
-without keeping the fault rule. Safe process-scoped object-storage injection is ranked work.
+recovered 9-12 in-flight VMs. At BENCH_VERSION 10, T12 S3 outage remained explicitly
+unproven: a rejected broad OUTPUT-443 challenger severed the CP command path and stranded
+its run, and was recovered without keeping the fault rule. BENCH_VERSION 22 later retired
+that gap with the process-scoped F1 guard recorded below.
 **Public-edge perf corpus baseline (BENCH_VERSION 11, 2026-08-12):** the historical
 live script hardcoded `pt-base`, accepted zero successful creates as exit 0, and shared a
 suite with a local-only script that rewrites sandbox rows and host capacity using embedded
@@ -381,4 +382,14 @@ Sandboxes `*.sbx-agent1.platinum.dev` and `*.eu-west.sbx-agent1.platinum.dev` ro
 the CP preview gateway, which resolves the owning host and sends an HMAC-signed route
 hint to its edge proxy. Own S3 bucket, DNS, dotenvx keypair. Branch
 `agent1`, PR #605. Admin login: marko@kortix.ai. Full detail: `../../docs/agent1.md`.
+
+**F1 scoped object-storage outage baseline (BENCH_VERSION 22, 2026-08-12):** a transient
+process-level S3 endpoint override can degrade one host-agent without severing its CP
+heartbeat or guest dataplane. The first genuine run found that CP retries reuse a command
+ID and increment `attempts`; host ID-only dedupe ACKed but suppressed the new attempt,
+stranding archive for its 1,800-second visibility timeout. Delivery identity is now
+`command_id:attempts`. After exact-SHA host roll `31621573296`, both agent1 hosts reached
+terminal 3/3 archive failures in 48.3s/50.1s with fresh heartbeats and 0/11 neighbour
+failures, preserved local bytes, recovered S3 capability in 25.1s/24.8s, and completed
+archive→restore marker fidelity. Coverage moved to 33/53 (62%).
 all completed in 54–102s without wedging or leaking a sandbox. Each run reproduced the

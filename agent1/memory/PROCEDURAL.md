@@ -233,8 +233,12 @@ bun agent1/run-verify.ts --lane agent1 --suite stability --repeat 5         # D3
   actual host, while warmer/singleflight evidence is fleet-wide. A command is stuck only
   after its `visibility_timeout_s`, not a fixed five minutes. Do not inject S3 failure with
   a broad OUTPUT :443 reject: host-agent heartbeat/command traffic also uses :443 and the
-  fault can strand its own cleanup. T12 remains an explicit skip until a process-scoped
-  object-storage fault exists.
+  fault can strand its own cleanup. Use BENCH_VERSION 22 `chaos --case s3-outage`: it
+  replaces only the selected host-agent `ExecStart` with a transient process-level
+  `PT_S3_ENDPOINT`, arms an independent rollback timer first, and requires recurring
+  heartbeat, neighbour/local-byte survival, all configured retry executions, capability
+  recovery, and archive→restore fidelity. CP retries reuse the command ID while incrementing
+  `attempts`; host dedupe must key on both fields or an ACKed retry can wait 1,800 seconds.
 - Snapshot and one-shot fork are disk-only contracts. Guest `/tmp` is mounted as tmpfs,
   so it is an invalid byte-fidelity oracle: a cold restore/fork correctly starts with a
   fresh `/tmp`. Put persistence markers on `/root` (or another rootfs path), then assert

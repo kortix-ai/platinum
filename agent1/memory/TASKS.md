@@ -26,7 +26,7 @@ Source of truth for everything Marko asked + build status. Update continuously.
 - ✅ Engine: hdr (tails) · driver (open-loop, CO-corrected) · provider (fixed interface) · workload · layer1 (perf→knee) · chaos (host-side, RTO/RPO) · liveness · run
 - ✅ First honest baselines + live chaos (host-agent-kill RTO 3.7s / 0 lost)
 - 🔨 L2 adversarial layer (saturate→escape under load) — driven by the adversary agent
-- 🔨 L3 chaos: remaining §4 cases (node-death→S3-failover, warm migration, add-node-linearity, region loss)
+- 🔨 L3 chaos: remaining §4 cases (warm migration, add-node-linearity, region loss); F1 scoped S3 archive outage is now cross-host locked
 - ⏳ Competitor drivers (e2b/Modal/Daytona) + SWE-bench anchor + cost-per-task → publishable head-to-head
 - ⏳ Public reproducible harness + dashboard (credibility artifacts)
 
@@ -54,7 +54,8 @@ Source of truth for everything Marko asked + build status. Update continuously.
 - ✅ CAS slice hardened and green: token/host/path/placement/timeout assumptions were
   corrected; five no-cooldown two-host runs passed 191 supported assertions with no
   flake or leak, every 20-create wave was 20/20 at p95 20s, and live agent restarts
-  recovered 9-12 VMs. T12 S3 outage remains explicitly skipped pending a safe injector.
+  recovered 9-12 VMs. The former T12 gap is now covered by the BENCH_VERSION 22
+  process-scoped F1 guard below.
 - ✅ Perf slice hardened and green: the old `pt-base` probe reported exit 0 after 0/20
   creates and the suite included a local DB-capacity rewrite. BENCH_VERSION 11 is API-only,
   lane-discovered, fail-closed, and bounded; five consecutive runs held 50/50 create-to-exec
@@ -112,8 +113,12 @@ Source of truth for everything Marko asked + build status. Update continuously.
   require repeat-five on both hosts.
 - ✅ Repair the watchdog's current Bun FFI type contract (`Library`, not removed
   `DynamicLibrary`); API typecheck and watchdog unit tests pass without runtime changes.
-- ⏳ Add a process-scoped S3 outage injector that cannot sever host CP traffic, then
-  require uncached create to fail cleanly and recover after object storage returns.
+- ✅ F1 process-scoped S3 outage and retry delivery: BENCH_VERSION 22 faults only one
+  host-agent endpoint and keeps CP/guest traffic intact. The first real outage exposed
+  same-command retries being ACKed but deduped by command id; `git:04157e8572ff` keys
+  delivery by `command_id:attempts`. Exact-SHA workflow `31621573296` rolled both hosts.
+  Cross-host reports held all 3/3 archive executions, fresh heartbeat, 0/11 neighbour
+  failures, local and restored byte fidelity, 24.8–25.1s S3 recovery, and clean teardown.
 - ✅ Snapshot/fork persistent state fidelity: the original `/tmp` oracle contradicted the
   documented disk-only contract because guest `/tmp` is tmpfs. With both assertions on
   `/root`, snapshot rollback and fork inheritance/isolation held 5/5 live runs (43/1 each;

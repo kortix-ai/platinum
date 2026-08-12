@@ -60,7 +60,7 @@ export const FLOWS: Flow[] = [
   { area: "reliability", flow: "host-agent crash → VMs survive (KillMode=process)", status: "verify", probe: "zdt-probe + verify/cas-stress.sh + verify/stability-e2e.sh", notes: "BENCH_VERSION 14 routes restarts to every actual placement host and concurrently requires all guests to recover within 30s measured from fault initiation" },
   { area: "reliability", flow: "reconciler drift healing (phantom-running reap)", status: "verify", probe: "verify/e2e-deep.sh orphan invariants" },
   { area: "reliability", flow: "DB unreachable → honest alerts + recovery", status: "partial", probe: "alert-cron db_unreachable", notes: "no injected-outage drill" },
-  { area: "reliability", flow: "S3 outage during archive/restore", status: "bench", probe: "bench:chaos s3-outage", notes: "BENCH_VERSION 22 process-scopes the fault to one host-agent endpoint; CP heartbeat, neighbour service, local-byte survival, capability recovery, and archive→restore fidelity are required" },
+  { area: "reliability", flow: "S3 outage during archive/restore", status: "bench", probe: "bench:chaos s3-outage", notes: "BENCH_VERSION 22 process-scopes the fault to one host-agent endpoint; every configured archive retry, CP heartbeat, neighbour service, local-byte survival, capability recovery, and archive→restore fidelity are required" },
   { area: "reliability", flow: "PG point-in-time restore", status: "bench", probe: "bench:postgres-pitr named restore point", notes: "BENCH_VERSION 15 restores into a disposable second cluster and requires pre-target retention plus post-target exclusion" },
   // ── isolation & security ──
   { area: "isolation", flow: "cross-org access denial", status: "verify", probe: "verify/e2e-deep.sh, qa-adversarial" },

@@ -185,3 +185,10 @@ it. Amend status in place when a decision changes; keep the trail.
   fault initiation. BENCH_VERSION 21 measured allocator→OOM at 12.6s/23.5s and
   OOM→state at 0.7s/0.2s across the two hosts; this ranks deterministic pressure as the
   next subproblem without certifying the non-atomic `memory.oom.group=0` champion. ✅
+- **2026-08-12 · Host-command dedupe identity includes the control-plane attempt** —
+  at-least-once redelivery of one attempt must remain deduped, but an intentional retry
+  of the same command row is a new execution. The CP increments `attempts` before
+  re-enqueue; therefore the host key is `command_id:attempts`, not command ID alone.
+  BENCH_VERSION 22 reproduced the old ACK-without-execution hang, exact-SHA Agent-1 roll
+  `31621573296` deployed the fix, and both hosts then exhausted 3/3 scoped S3-failing
+  archive executions before recovering with byte fidelity. ✅

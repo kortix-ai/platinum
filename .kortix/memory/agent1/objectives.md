@@ -157,7 +157,7 @@ for `main`:
 8. **Alert independence.** alert-cron runs on the box it monitors (shared
    fate — proven blind in the 2026-08-08 incident). Move lane alerting off-box.
 9. **Coverage to 100%.** `bun agent1/bench/coverage.ts` is the matrix —
-    60% probed (13 bench + 19 verify of 53 flows), 8 missing,
+    62% probed (14 bench + 19 verify of 53 flows), 7 missing,
     13 partial. H3 is now explicit partial coverage rather than hidden inside H4:
     BENCH_VERSION 20 deterministically exposes the current atomicity/convergence gap.
     Every cycle that adds a probe moves a flow up; every limits
@@ -171,12 +171,7 @@ for `main`:
     `PROMPTS.md`, not on the current diff. Confirm the provider values were rotated, then
     adopt an audited history/baseline fix that keeps working-tree and new-commit scans
     fail-closed.
-12. **Safe process-scoped S3 outage injection.** The old one-IP rule never guaranteed an
-    uncached fault. A fleet-wide OUTPUT-443 challenger severed host heartbeat/command
-    traffic and stranded its own cleanup, so it was rejected and recovered. Build an
-    injector scoped to the host-agent's object-storage connection only; require uncached
-    create to fail cleanly within a bound, preserve CP connectivity, and prove recovery.
-13. **Deterministic H3 VM-cgroup OOM containment.** BENCH_VERSION 21 is fail-closed
+12. **Deterministic H3 VM-cgroup OOM containment.** BENCH_VERSION 21 is fail-closed
     across explicit host indices. Champion: `memory.oom.group=0`, one OOM,
     victim 6.9s, neighbour 0/22 failures, agent survived, recovery 0.8s — observed
     isolation but no atomic guarantee. `OOMPolicy=kill` set group=1 and held neighbour/
@@ -194,6 +189,22 @@ for `main`:
     allocator trigger deterministic, then restore atomic policy plus direct death
     detection and require repeat-five on each host before moving H3 to probed.
 ## Done
+
+- **2026-08-12 — F1 process-scoped S3 outage and archive retry delivery locked.** A
+  transient `/run` systemd drop-in now redirects only one selected agent1 host-agent's
+  S3 endpoint, with an independent 180-second rollback timer; host networking and CP
+  traffic remain untouched. The first genuine outage exposed a product defect: the CP
+  deliberately re-enqueued an idempotent archive under the same command ID with an
+  incremented `attempts`, while the host deduped only by ID, ACKed the retry, and left it
+  `in_progress` for the 1,800-second visibility timeout. `git:04157e8572ff` keys host
+  delivery by `command_id:attempts`, preserving same-attempt redelivery dedupe while
+  executing intentional retries. Watched workflow `31621573296` rolled both Agent-1
+  hosts and passed recurring heartbeat, resident-VM, and customer liveness gates.
+  Unchanged cross-host BENCH_VERSION 22 runs then exhausted 3/3 archive attempts in
+  48.3s/50.1s, retained fresh heartbeats and 0/11 neighbour failures, preserved local
+  bytes, recovered S3 in 25.1s/24.8s, and restored exact bytes with clean teardown.
+  Reports: `reports/agent1/bench/2026-08-12T17-21-18-989Z-s3-outage.json` and
+  `reports/agent1/bench/2026-08-12T17-23-25-324Z-s3-outage.json`.
 
 - **2026-08-12 — Placement-aware VM-process-loss durability locked.** The prior guard
   uploaded a 36 MB S3 backup in 4.1s but faulted only the `agent1-host` alias, so host-2
@@ -278,7 +289,8 @@ for `main`:
   timeouts. Five no-cooldown runs passed 191 supported assertions with no flake or leak;
   every 20-create wave was 20/20 at p50 14s/p95 20s/p99 20-21s, and restarts recovered
   9-12 live VMs. Report: `reports/agent1/verify/2026-08-12T08-29-19-881Z-casStress.json`.
-  T12 S3 outage remains explicitly open rather than counted green.
+  At BENCH_VERSION 10, T12 S3 outage remained explicitly open rather than counted green;
+  BENCH_VERSION 22 has since retired it in the F1 entry above.
 
 - **2026-08-12 — Stress/isolation verification slice benchmark-locked.** Before,
   `stress-and-isolation.sh` failed immediately because agent1 does not carry prod's

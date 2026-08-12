@@ -991,3 +991,41 @@ closeout: committed and pushed only `agent1` as `1d98ebb1`. Local HEAD and
 `31619400568` were queued/in progress, so their eventual result is not claimed. The kept
 change is benchmark instrumentation, tests, evidence, and memory only; it required no
 runtime deployment. No main/staging/prod branch, host, API, or environment was touched.
+
+### 2026-08-12 19:26 · Locked F1 scoped S3 outage and repaired retry delivery
+what: added BENCH_VERSION 22 `chaos --case s3-outage`, which redirects only one selected
+agent1 host-agent's S3 endpoint through a transient `/run` systemd drop-in and arms an
+independent 180-second rollback timer before faulting. It requires fresh CP heartbeat,
+colocated guest survival, local marker survival, every configured archive attempt to
+execute, clean terminal S3 failure without a data-loss marker, S3 capability recovery,
+and archive→restore byte fidelity. The first genuine outage exposed that CP retries reuse
+the command ID with incremented `attempts`, while host dedupe used ID alone; the host ACKed
+the retry but suppressed execution, leaving it `in_progress` until the 1,800-second archive
+visibility timeout. Changed delivery identity to `command_id:attempts` and added a focused
+Linux regression test.
+why: F1 was missing, and the prior fleet-wide OUTPUT-443 injector could cut the host's CP
+channel and strand its own cleanup. A process-scoped outage both closes the coverage gap
+and tests the actual archive retry/no-loss invariant without risking the lane network.
+outcome: retained four injector-development reports and the real pre-fix finding
+`2026-08-12T17-02-59-033Z-s3-outage.json`. Local benchmark tests passed 17/17, the runner
+production build passed, the focused Linux Go test passed, and host binaries built. Commit
+`04157e85` was pushed only to `agent1`; watched Agent-1 workflow `31621573296` built that
+exact SHA, rolled both hosts while preserving two resident CH processes each, and passed
+authenticated liveness. A first post-fix run proved terminal 3/3 execution but exposed a
+benchmark counter-oracle error; it is retained as `17-17-52-391Z` and the oracle-only fix
+is commit `2c5369f0`. Unchanged final runs on host indices 0 and 1 held the invariant:
+outage detection 28.3s/31.0s, terminal archive failure 48.3s/50.1s with 3/3 executions,
+zero of 11 neighbour probes failed per host, heartbeat/local data held, S3 recovered in
+25.1s/24.8s, restored markers matched, and cleanup held. Final public health, exact live
+host version `git:04157e8572ff`, both hosts ready/proxy/S3-capable with fresh heartbeats,
+zero F1 sandboxes, zero active F1 commands, and independent create→exec→delete all passed.
+Coverage moved from 32/53 to 33/53 (62%). The unrelated historical Secret Scan baseline
+remains red on run `31621569333`; Tests, Quality, DB Migrations, and the Agent-1 deploy
+were green for the challenger SHA.
+evidence: exact commands `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun
+agent1/bench/run.ts --lane agent1 --layer chaos --case s3-outage --target-index 0` and
+`--target-index 1`; reports
+`reports/agent1/bench/2026-08-12T17-21-18-989Z-s3-outage.json` and
+`reports/agent1/bench/2026-08-12T17-23-25-324Z-s3-outage.json`; workflow
+`https://github.com/kortix-ai/platinum/actions/runs/31621573296`. No dev/staging/prod
+branch, host, API, environment, secret, or deployment was touched.
