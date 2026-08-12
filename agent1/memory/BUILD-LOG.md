@@ -384,4 +384,6 @@ red 5/5); after command `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bu
 agent1/run-verify.ts --lane agent1 --suite deep --repeat 5`, report
 `reports/agent1/verify/2026-08-12T05-15-15-090Z-deep.json`; independent command
 `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun agent1/bench/run.ts --lane
-agent1 --layer liveness` = PASS; commit this cycle.
+agent1 --layer liveness` = PASS; implementation/evidence commit `6fcd60a1` pushed to
+`origin/agent1`. Exact-SHA PR checks were queued/running at cycle close; no deployment
+claim is made because this benchmark-only change did not require a lane application roll.
