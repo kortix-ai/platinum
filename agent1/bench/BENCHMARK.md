@@ -1,16 +1,5 @@
 # PlatinumBench — capacity, resilience & competitive proof
 
-**BENCH_VERSION: 17** — adds the deterministic H3 VM-cgroup OOM containment
-guard. The old stress verifier wrote only 600 MiB inside a 1 GiB guest while
-the real host scope allowed 2.25 GiB, then skipped when no OOM occurred. The
-new agent1-only case joins a bounded allocator to one actual VM scope, records
-that scope's `memory.max`, `memory.oom.group`, and `memory.events`, and requires
-a positive `oom_kill` delta plus victim terminalization while a colocated
-marker guest remains continuously exec-reachable and the host-agent PID does
-not change. It then requires same-host placement and exec recovery. VM scopes
-use `OOMPolicy=kill`, making the sandbox an atomic memcg failure domain instead
-of relying on the kernel to choose the intended process.
-
 **BENCH_VERSION: 16** — replaces the old false-green C6 chaos case with a
 placement-aware disk-pressure guard. It deterministically fills one agent1
 host beyond the scheduler's 90% hard floor, requires the control plane to
