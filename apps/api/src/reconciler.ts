@@ -50,6 +50,7 @@ import { auditRaw } from './audit';
 import { finalizeInterval, isComputeState } from './billingFinalize';
 import type { GateFlags } from './billingGate';
 import { sweepTierUpgrades } from './tierUpgrade';
+import { providerConfirmsHostFenced } from './providerHostState';
 
 const CYCLE_MS = 10_000;   // 10s cycle. Capacity recompute needs to be fast under churn —
                             // 30s left a 503 window between bursts in the burst-e2e test.
@@ -63,6 +64,14 @@ const ORPHAN_CMD_AGE_MS = 10 * 60 * 1000;
 // and reconcileWedgedTemplateBuilds (§1.55, the template.build_* analogue) —
 // one named constant, one grace period, no drift between the two.
 const HOST_LOST_GRACE_MS = 10 * 60 * 1000;
+// Fast path for independently fenced physical hardware. Three missed ~5s
+// heartbeats are enough to ask the provider, but never enough to act alone.
+// Recovery accelerates only after the provider reports terminal `stopped`;
+// ambiguous network silence, provider errors, and `stopping` retain the
+// conservative HOST_LOST_GRACE_MS path below.
+const PROVIDER_FENCE_CONFIRM_AFTER_MS = safeIntEnv(
+  'PT_PROVIDER_FENCE_CONFIRM_AFTER_MS', 20_000, { min: 15_000, max: 120_000 },
+);
 // How long after creation a running sandbox waits for its FIRST off-host backup.
 //
 // THE INCIDENT (node-2, hard reset): 10 running sandboxes died with the host and
@@ -253,15 +262,30 @@ export async function demoteSilentHosts(): Promise<{ id: string; prev_state: str
   // Survey before acting. The guard needs the whole in-region picture, and a
   // count taken in a second statement could disagree with the UPDATE.
   const survey = await db.execute(sql`
-    SELECT (${SILENT_HOST}) AS silent, (${EXPECTS_HEARTBEAT}) AS expected
+    SELECT h.id, h.last_heartbeat, h.provider,
+           h.provider_instance_id, h.provider_region,
+           (${SILENT_HOST}) AS silent, (${EXPECTS_HEARTBEAT}) AS expected
       FROM hosts h
      WHERE h.state != 'lost'
        AND ${regionScope(sql`h.region`)}
   `);
   const expected = (survey as any[]).filter((r) => r.expected).length;
   const silent = (survey as any[]).filter((r) => r.silent && r.expected).length;
+  const providerCandidates = (survey as any[]).filter((r) =>
+    r.expected && r.provider && r.provider_instance_id && r.provider_region &&
+    Date.now() - new Date(r.last_heartbeat).getTime() >= PROVIDER_FENCE_CONFIRM_AFTER_MS,
+  );
+  const confirmed = (await Promise.all(providerCandidates.map(async (h) => ({
+    id: h.id as string,
+    fenced: await providerConfirmsHostFenced({
+      provider: h.provider,
+      providerInstanceId: h.provider_instance_id,
+      providerRegion: h.provider_region,
+    }),
+  })))).filter((h) => h.fenced).map((h) => h.id);
 
-  if (isFleetWideBlackout({ silent, expected })) {
+  const blackout = isFleetWideBlackout({ silent, expected });
+  if (blackout) {
     // Deliberately not a throw: the rest of the cycle is still useful and the
     // next cycle re-evaluates in CYCLE_MS. This pages because a control plane
     // that cannot see its fleet is an incident even when it correctly does
@@ -275,14 +299,33 @@ export async function demoteSilentHosts(): Promise<{ id: string; prev_state: str
         `connectivity before assuming host loss.`,
       { silent, expected },
     );
-    return [];
+    // Do not return yet: an independently provider-fenced host is safe to
+    // demote even during total heartbeat blindness. In the 2026-08-08 DB-pool
+    // incident every provider still reported `ready`, so this remains inert.
   }
 
+  const providerFence = confirmed.length
+    ? sql`h.id IN (${sql.join(confirmed.map((id) => sql`${id}`), sql`, `)})`
+    : sql`FALSE`;
+  const providerFencedAt = new Date().toISOString();
   const justLost = await db.execute(sql`
-    UPDATE hosts h SET state = 'lost'
+    UPDATE hosts h
+       SET state = 'lost',
+           metadata = CASE WHEN ${providerFence}
+             THEN COALESCE(h.metadata, '{}'::jsonb) || jsonb_build_object('providerFencedAt', ${providerFencedAt}::text)
+             ELSE h.metadata
+           END
       FROM hosts prev
      WHERE prev.id = h.id
-       AND ${SILENT_HOST}
+       AND h.state != 'lost'
+       AND (
+         (${!blackout} AND ${SILENT_HOST})
+         OR (
+           ${providerFence}
+           AND h.state NOT IN ('installing', 'verifying')
+           AND h.last_heartbeat < NOW() - (${PROVIDER_FENCE_CONFIRM_AFTER_MS / 1000} || ' seconds')::INTERVAL
+         )
+       )
        AND ${regionScope(sql`h.region`)}
      RETURNING h.id, h.last_heartbeat, prev.state AS prev_state
   `);
@@ -299,14 +342,17 @@ export async function demoteSilentHosts(): Promise<{ id: string; prev_state: str
       // The state still becomes 'lost' (that is accurate, and the scheduler must
       // skip it either way); only the severity reflects that we knew.
       const planned = h.prev_state === 'quarantined';
+      const providerFenced = confirmed.includes(h.id);
       recordHostEvent({
         hostId: h.id,
         kind: 'host_lost',
         severity: planned ? 'info' : 'error',
         message: planned
           ? `quarantined host went silent — expected (operator took it out of service; rescue boot / maintenance / RMA)`
-          : `host went silent — no heartbeat for >5 min`,
-        context: { lastHeartbeat: h.last_heartbeat, prevState: h.prev_state, planned },
+          : providerFenced
+            ? `host stopped at provider and heartbeat ceased — hardware independently fenced`
+            : `host went silent — no heartbeat for >5 min`,
+        context: { lastHeartbeat: h.last_heartbeat, prevState: h.prev_state, planned, providerFenced },
       });
     }
   }
@@ -500,7 +546,13 @@ async function cycle(): Promise<void> {
        AND s.org_id <> ${BUILDER_ORG_ID}
        AND h.state = 'lost'
        AND ${regionScope(sql`h.region`)}
-       AND h.last_heartbeat < NOW() - (${HOST_LOST_GRACE_MS / 1000} || ' seconds')::INTERVAL
+       AND (
+         h.last_heartbeat < NOW() - (${HOST_LOST_GRACE_MS / 1000} || ' seconds')::INTERVAL
+         OR (
+           (h.metadata->>'providerFencedAt') ~ '^20[0-9]{2}-'
+           AND (h.metadata->>'providerFencedAt')::timestamptz >= h.last_heartbeat
+         )
+       )
      LIMIT 50
   `);
   for (const row of (lostSbx as any[])) {
