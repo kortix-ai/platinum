@@ -22,10 +22,10 @@ export const FLOWS: Flow[] = [
   { area: "lifecycle", flow: "exec roundtrip", status: "bench", probe: "bench:exec_roundtrip_ms" },
   { area: "lifecycle", flow: "runCode python/node/bash", status: "partial", probe: "verify/e2e-30.sh", notes: "per-lang determinism not scored" },
   { area: "lifecycle", flow: "stop/start (waited)", status: "bench", probe: "bench:stop_start_ms", notes: "2026-08-12: REST query wait contract locked; live L1 4/4 green" },
-  { area: "lifecycle", flow: "pause/resume aliases", status: "missing" },
+  { area: "lifecycle", flow: "pause/resume aliases", status: "verify", probe: "verify/lifecycle-resize-e2e.sh", notes: "BENCH_VERSION 26 repeat-five requires bounded alias transitions, persistent-byte fidelity, authoritative topology, and capacity reconciliation" },
   { area: "lifecycle", flow: "delete + capacity release", status: "verify", probe: "verify/e2e-deep.sh", notes: "capacity-leak checks" },
   { area: "lifecycle", flow: "auto-stop/auto-archive/auto-delete (ephemeral TTLs)", status: "verify", probe: "verify/auto-lifecycle-e2e.sh", notes: "BENCH_VERSION 25 advances only a real verifier sandbox's policy clocks and requires stop/archive/delete convergence, S3 archive completion, capacity reconciliation, command quiescence, and zero live leak" },
-  { area: "lifecycle", flow: "resize cpu/ram/disk", status: "missing" },
+  { area: "lifecycle", flow: "resize cpu/ram/disk", status: "verify", probe: "verify/lifecycle-resize-e2e.sh", notes: "BENCH_VERSION 26 grows cpu/ram/disk, shrinks cpu/ram, cleanly refuses disk shrink, and checks guest/row/capacity truth" },
   // ── state & storage ──
   { area: "state", flow: "fork (warm CoW)", status: "bench", probe: "bench:fork_warm_ms + verify/e2e-deep.sh persistent-byte/isolation guard", notes: "disk-only one-shot fork excludes guest tmpfs" },
   { area: "state", flow: "snapshot", status: "bench", probe: "bench:snapshot_ms + verify/e2e-deep.sh persistent rollback guard", notes: "disk-only snapshot excludes guest tmpfs" },

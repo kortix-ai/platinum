@@ -1149,3 +1149,36 @@ benchmark/verifier guard, retained reports, and memory only; no runtime deployme
 required. Public agent1 health and a fresh create→exec→delete liveness run passed after
 the push. No main/staging/prod branch, host, API, environment, secret, or deployment was
 touched.
+
+### 2026-08-12 20:32 · Locked A7/A8 pause/resume and resize topology repeat-five
+what: added BENCH_VERSION 26 `lifecycleResize`, a bounded lane-aware public-edge guard
+covering the two missing lifecycle flows together. Each iteration creates one real
+persistent sandbox, commits a rootfs marker, pauses it, grows CPU/RAM/disk, pauses again,
+shrinks CPU/RAM while retaining the grown disk, requires a disk-shrink request to fail
+without mutation, and resumes through the alias. Every step checks guest-visible CPU,
+RAM, rootfs size and marker bytes, authoritative row shape/placement, exact host CPU/RAM/
+disk accounting, transition bounds, and cleanup. The first two repeat-five reports and
+one single diagnostic were red only because `jq -r` appended a newline to stdout that
+already had one and `tail -1` selected the resulting blank record; the retained raw
+responses held exact evidence. Corrected only that parser and kept all thresholds.
+why: H3 is parked after three rejected challenger approaches, while pause/resume and
+resize were two of only four completely unopened catalog flows. Resize reliability is
+not proven by an accepted response: guest topology, persistent data, CP state, and host
+capacity must all agree, including on unsupported disk shrink.
+outcome: benchmark hardening kept; no product/runtime change or deployment. Five fixed
+runs passed 135/135 assertions with no flake across both hosts. CPU/RAM/disk growth was
+1.612–1.650s, CPU/RAM shrink with grown disk retained was 0.640–0.689s, and final resume
+was 0.435–0.510s. Exact marker/topology, row/placement, capacity reconciliation, HTTP 400
+`disk_shrink_unsupported` immutability, cleanup, and zero leak held. Coverage moved
+37/54 (69%) to 39/54 (72%), leaving clone-from-snapshot and webhook delivery/retry as
+the only completely missing flows.
+evidence: exact command `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun
+agent1/run-verify.ts --lane agent1 --suite lifecycleResize --repeat 5`; retained oracle-
+red reports `reports/agent1/verify/2026-08-12T18-26-02-950Z-lifecycleResize.json` and
+`18-29-23-458Z`, diagnostic `18-30-03-583Z`, final green
+`reports/agent1/verify/2026-08-12T18-32-04-057Z-lifecycleResize.json`; `bash -n`, runner
+production bundle, coverage calculation, diff check, and both-host placement evidence.
+Independent public create→exec→delete and `/health` passed; authenticated fleet audit
+showed both hosts proxy-reachable at zero CPU/RAM/disk allocation with fresh heartbeats,
+and the database leak audit returned zero. No main/staging/prod branch, host, API,
+environment, secret, or deployment was touched.

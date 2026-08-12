@@ -1,0 +1,58 @@
+{
+  "lane": "agent1",
+  "suite": "lifecycleResize",
+  "repeat": 1,
+  "startedAt": "2026-08-12T18:29:41.583Z",
+  "finishedAt": "2026-08-12T18:30:03.583Z",
+  "pass": 0,
+  "fail": 1,
+  "skipped": 0,
+  "flakes": {},
+  "results": [
+    {
+      "script": "verify/lifecycle-resize-e2e.sh",
+      "run": 1,
+      "status": "fail",
+      "exitCode": 4,
+      "durationSec": 22,
+      "tally": {
+        "pass": 23,
+        "fail": 4
+      },
+      "logTail": [
+        "  ✓ ready template and resize shapes discovered              inline-2ef57858e5ddb904 1/1024MiB/5GiB -> 2/1280MiB/6GiB",
+        "  ✓ sandbox reached running                                  sbx_01KZVKSGBN5ZA3QBVSMBZMYCR2",
+        "  ✓ authoritative placement resolved                         host_01KZSS3M1RRAT1K0E2XDVDE0GE",
+        "  ✓ persistent marker committed before lifecycle changes     resize-lifecycle-resize-1786559381-80775",
+        "  ✗ initial guest topology is authoritative                  stdout=missing expected=1/1024MiB/5GiB response={\"result\":{\"ok\":true,\"stdout\":\"resize-lifecycle-resize-1786559381-80775|1|984736|5280268288\\n\",\"exit_code\":0}}",
+        "  ✓ initial host capacity reconciled                         cpu/ram/disk match live-state sum",
+        "═══ pause + grow cpu/ram/disk ═══",
+        "  ✓ pause alias converged to stopped                         rto=458ms",
+        "  ✓ pause released host capacity                             cpu/ram/disk match live-state sum",
+        "  ✓ cpu/ram/disk growth converged to running                 rto=1634ms",
+        "  ✓ grown authoritative shape and placement match            running|2|1280|6|host_01KZSS3M1RRAT1K0E2XDVDE0GE",
+        "  ✗ grown guest topology and bytes match                     stdout=missing expected=2/1280MiB/6GiB response={\"result\":{\"ok\":true,\"stdout\":\"resize-lifecycle-resize-1786559381-80775|2|1240892|6337167360\\n\",\"exit_code\":0}}",
+        "  ✓ grown host capacity reconciled                           cpu/ram/disk match live-state sum",
+        "═══ pause + shrink cpu/ram only ═══",
+        "  ✓ second pause converged to stopped                        rto=1608ms",
+        "  ✓ second pause released host capacity                      cpu/ram/disk match live-state sum",
+        "  ✓ cpu/ram shrink converged with grown disk retained        rto=648ms",
+        "  ✓ downsized authoritative shape and placement match        running|1|1024|6|host_01KZSS3M1RRAT1K0E2XDVDE0GE",
+        "  ✗ downsized guest topology and bytes match                 stdout=missing expected=1/1024MiB/6GiB response={\"result\":{\"ok\":true,\"stdout\":\"resize-lifecycle-resize-1786559381-80775|1|984736|6337167360\\n\",\"exit_code\":0}}",
+        "  ✓ downsized host capacity reconciled                       cpu/ram/disk match live-state sum",
+        "═══ disk shrink refusal + resume alias ═══",
+        "  ✓ pre-refusal pause converged to stopped                   ",
+        "  ✓ pre-refusal pause released host capacity                 cpu/ram/disk match live-state sum",
+        "  ✓ disk shrink refused cleanly                              http=400 code=disk_shrink_unsupported",
+        "  ✓ refused shrink left state and topology unchanged         stopped|1|1024|6|host_01KZSS3M1RRAT1K0E2XDVDE0GE",
+        "  ✓ resume alias converged to running                        rto=463ms",
+        "  ✗ resume preserved bytes and final topology                stdout=missing expected=1/1024MiB/6GiB response={\"result\":{\"ok\":true,\"stdout\":\"resize-lifecycle-resize-1786559381-80775|1|984736|6337167360\\n\",\"exit_code\":0}}",
+        "  ✓ resumed host capacity reconciled                         cpu/ram/disk match live-state sum",
+        "  ✓ verifier sandbox deletion accepted                       http=200",
+        "  ✓ no live verifier sandbox remains                         run=lifecycle-resize-1786559381-80775",
+        "",
+        "PASS: 23  FAIL: 4"
+      ]
+    }
+  ]
+}

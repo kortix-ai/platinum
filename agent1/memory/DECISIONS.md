@@ -211,3 +211,10 @@ it. Amend status in place when a decision changes; keep the trail.
   direct fake-row state transitions do not count. A9 certification additionally requires
   remote archive completion, capacity reconciliation, final public invisibility,
   quiesced commands, and zero live leak. Five BENCH_VERSION 25 runs held. ✅
+- **2026-08-12 · Resize truth spans guest topology, control-plane state, and host
+  accounting** — a successful `/resize` response or `state=running` alone cannot prove
+  that CPU/RAM/disk changed without data loss or capacity drift. BENCH_VERSION 26 pauses
+  before each cold resize, verifies persistent bytes and guest-visible topology against
+  the authoritative row, reconciles every host allocation counter, requires immutable
+  HTTP 400 disk-shrink refusal, and finishes through the resume alias. Five repeat runs
+  held across both agent1 hosts. ✅

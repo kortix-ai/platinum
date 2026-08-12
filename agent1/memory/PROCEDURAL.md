@@ -23,6 +23,7 @@ bun agent1/run-verify.ts --lane agent1 --suite casStress --repeat 5         # bo
 bun agent1/run-verify.ts --lane agent1 --suite perf --repeat 5              # bounded public-edge create/exec corpus
 bun agent1/run-verify.ts --lane agent1 --suite stability --repeat 5         # D3/B4/single-CH death stability corpus
 bun agent1/run-verify.ts --lane agent1 --suite filesStreaming --repeat 5    # ranged reads + SSE ready/change corpus
+bun agent1/run-verify.ts --lane agent1 --suite lifecycleResize --repeat 5   # A7/A8 aliases + resize topology/fidelity
 ```
 - Output is a **capacity profile** (tails + knee + RTO), never a score → `reports/agent1/bench/*.json`.
 - L1 reports retain failures without retry at two levels: stage `errorKinds` (failed
@@ -330,3 +331,11 @@ bun agent1/run-verify.ts --lane agent1 --suite filesStreaming --repeat 5    # ra
   command quiescence, capacity reconciliation, and zero live leak. `psql` in unaligned
   text mode renders PostgreSQL booleans as `true`/`false`, not `t`/`f`; retain a red
   report if a fail-closed oracle gets that representation wrong.
+- `lifecycleResize` is a destructive-only-to-its-own-sandbox public-edge guard. It
+  pauses before each cold resize, grows CPU/RAM/disk, then shrinks CPU/RAM while
+  retaining the grown disk. Require persistent bytes, exact guest CPU count,
+  bounded guest RAM/disk truth, authoritative row shape/placement, and all host
+  allocation counters equal the live-sandbox sums after every transition. Disk
+  shrink is unsupported by design: issue it once, require HTTP 400
+  `disk_shrink_unsupported`, prove the stopped row was unchanged, then resume and
+  verify bytes/topology again before cleanup.

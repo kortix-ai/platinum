@@ -29,6 +29,8 @@ Source of truth for everything Marko asked + build status. Update continuously.
 - 🔨 L3 chaos: remaining §4 cases (add-node-linearity, region loss); F1 scoped S3 archive outage and B2 warm migration are cross-host locked
 - ⏳ Competitor drivers (e2b/Modal/Daytona) + SWE-bench anchor + cost-per-task → publishable head-to-head
 - ⏳ Public reproducible harness + dashboard (credibility artifacts)
+- ✅ A7/A8 lifecycle topology guard: pause/resume aliases plus CPU/RAM/disk grow,
+  CPU/RAM shrink, disk-shrink refusal, persistent bytes, capacity truth, repeat-five
 
 ## Memory / documentation
 - ✅ agent1/memory: MEMORY (hub) · SEMANTIC · BUILD-LOG · PROCEDURAL
@@ -78,6 +80,11 @@ Source of truth for everything Marko asked + build status. Update continuously.
   spelling oracle (`true` versus `t`), while every platform proof was affirmative.
   Corrected repeat-five passed 60/60 assertions: stop 5.7–7.0s, archive 11.7–73.7s,
   delete 3.3–7.0s. Coverage is 37/54 (69%).
+- ✅ A7/A8 pause/resume + resize locked: BENCH_VERSION 26 passed five identical
+  public-edge runs across both hosts at 135/135 assertions. CPU/RAM/disk growth was
+  1.612–1.650s, CPU/RAM shrink with grown disk retained was 0.640–0.689s, final resume
+  was 0.435–0.510s, persistent bytes and guest/row/capacity truth held, disk shrink
+  refused without mutation, and no sandbox leaked. Coverage is 39/54 (72%).
 - ✅ Compat slice hardened and green: real pinned Daytona/e2b SDKs now run live rather
   than being unresolved/skipped. The first repeat-five was 0/5 and exposed a missing
   host `forward` base chain plus a verifier archive/delete race. Runtime self-heal,

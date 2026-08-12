@@ -1,5 +1,12 @@
 # PlatinumBench — capacity, resilience & competitive proof
 
+**BENCH_VERSION: 26** — adds the A7/A8 live lifecycle-topology guard. Five
+identical public-edge runs must preserve persistent bytes across the pause/resume
+aliases, grow CPU/RAM/disk, shrink CPU/RAM while retaining the grown disk, and
+reject disk shrink without mutating state. Guest-visible topology, authoritative
+row shape/placement, exact host capacity accounting, bounded transitions, and
+clean teardown are all mandatory.
+
 **BENCH_VERSION: 25** — adds the A9 clock-driven ephemeral-lifecycle guard. It
 creates a real sandbox through the selected public edge, advances only that
 verifier row's idle/retention clocks, and requires bounded auto-stop,

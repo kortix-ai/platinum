@@ -420,3 +420,15 @@ only after an authoritative `deleted`/`deleted_at` state, quiesced all lifecycle
 and left zero live verifier rows. The initial 0/5 report was a fail-closed oracle spelling
 error (`true` versus `t`), not a platform failure, and remains retained. Coverage is
 37/54 (69%).
+**Lifecycle-topology lock (BENCH_VERSION 26, 2026-08-12):** a new bounded public-edge
+guard closes A7 pause/resume aliases and A8 resize. Five identical runs covered both
+hosts and each passed 27/27 assertions: persistent bytes survived every transition,
+CPU/RAM/disk growth converged in 1.612–1.650s, CPU/RAM shrink with the grown disk
+retained converged in 0.640–0.689s, and final resume converged in 0.435–0.510s.
+Guest-visible CPU/RAM/rootfs, authoritative row shape/placement, and all host allocation
+counters agreed throughout; disk shrink returned exact HTTP 400
+`disk_shrink_unsupported` without mutation, and no verifier guest leaked. The first two
+0/5 reports and one single red diagnostic were oracle-only: `jq -r` added a newline to
+stdout that already ended in newline, and `tail -1` selected the blank record despite
+truthful guest bytes. Coverage moved to 39/54 (72%), leaving two completely missing
+flows: clone-from-snapshot and webhook delivery/retry.

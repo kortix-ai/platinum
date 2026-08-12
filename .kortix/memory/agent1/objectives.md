@@ -157,7 +157,7 @@ for `main`:
 8. **Alert independence.** alert-cron runs on the box it monitors (shared
    fate — proven blind in the 2026-08-08 incident). Move lane alerting off-box.
 9. **Coverage to 100%.** `bun agent1/bench/coverage.ts` is the matrix —
-    69% probed (15 bench + 22 verify of 54 flows), 4 missing,
+    72% probed (15 bench + 24 verify of 54 flows), 2 missing,
     13 partial. H3 is now explicit partial coverage rather than hidden inside H4:
     BENCH_VERSION 20 deterministically exposes the current atomicity/convergence gap.
     Every cycle that adds a probe moves a flow up; every limits
@@ -192,6 +192,21 @@ for `main`:
     repeat-five on both hosts, with zero neighbour loss. Do not retry another variant;
     return only with a genuinely new trigger architecture.
 ## Done
+
+- **2026-08-12 — A7/A8 pause/resume aliases and resize topology benchmark-locked.**
+  BENCH_VERSION 26 uses one real public-edge sandbox per run and requires persistent
+  bytes, exact guest CPU plus bounded RAM/rootfs truth, authoritative row
+  shape/placement, and host CPU/RAM/disk allocation reconciliation across pause,
+  CPU/RAM/disk growth, CPU/RAM shrink with the grown disk retained, immutable disk-
+  shrink refusal, and final resume. Two initial 0/5 reports plus one single red
+  diagnostic were a fail-closed stdout parser error: `tail -1` selected jq's extra
+  blank line while every guest response contained the exact evidence. The corrected
+  fixed guard passed five identical runs across both hosts with 135/135 assertions:
+  grow 1.612–1.650s, downsize 0.640–0.689s, final resume 0.435–0.510s, exact HTTP 400
+  `disk_shrink_unsupported`, and zero leak. Coverage moved 37/54 (69%) → 39/54 (72%).
+  Reports: `reports/agent1/verify/2026-08-12T18-26-02-950Z-lifecycleResize.json`,
+  `2026-08-12T18-29-23-458Z-lifecycleResize.json`, `2026-08-12T18-30-03-583Z-lifecycleResize.json`,
+  and final `2026-08-12T18-32-04-057Z-lifecycleResize.json`.
 
 - **2026-08-12 — A9 auto-stop/archive/delete lifecycle benchmark-locked.**
   BENCH_VERSION 25 creates one real sandbox through the public agent1 edge and advances

@@ -62,6 +62,7 @@ const SUITES: Record<string, Script[]> = {
   parity: [{ path: "verify/sdk-parity.sh", timeoutMin: 30 }],
   filesStreaming: [{ path: "verify/files-streaming-e2e.sh", timeoutMin: 10 }],
   autoLifecycle: [{ path: "verify/auto-lifecycle-e2e.sh", destructive: true, timeoutMin: 10 }],
+  lifecycleResize: [{ path: "verify/lifecycle-resize-e2e.sh", destructive: true, timeoutMin: 20 }],
 };
 
 // ── Args ─────────────────────────────────────────────────────────────────────
