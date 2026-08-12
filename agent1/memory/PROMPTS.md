@@ -32,14 +32,14 @@ e2e setup the full env with own scaleway & eerything its going to be full standa
 ### 6 <sub>2026-08-11T14:13:14.136Z</sub>
 
 6a1011c6-2601-4385-ae30-c78f0e7ce38f platinum-agent1 project Access Key ID:
-SCWBBFEENNBDC4WAA2H2
+[REDACTED-SCW-ACCESS-KEY]
 
 Secret Key:
-80946e5f-b201-4b92-b75a-b9a1db5f1089
+[REDACTED-SECRET-KEY]
 
   scw init -p newprofile \
-  access-key=SCWBBFEENNBDC4WAA2H2\
-  secret-key=80946e5f-b201-4b92-b75a-b9a1db5f1089\
+  access-key=[REDACTED-SCW-ACCESS-KEY]\
+  secret-key=[REDACTED-SECRET-KEY]\
   organization-id=7813896c-acac-415f-9c6a-0eabe9388530\
   project-id=6a1011c6-2601-4385-ae30-c78f0e7ce38f # main.tf
 variable "access_key" {
@@ -70,11 +70,11 @@ provider "scaleway" {
 }
 
 # scaleway.auto.tfvars
-access_key = "SCWBBFEENNBDC4WAA2H2"
-secret_key = "80946e5f-b201-4b92-b75a-b9a1db5f1089"
+access_key = "[REDACTED-SCW-ACCESS-KEY]"
+secret_key = "[REDACTED-SECRET-KEY]"
 organization_id = "7813896c-acac-415f-9c6a-0eabe9388530"
-project_id = "6a1011c6-2601-4385-ae30-c78f0e7ce38f" SCW_ACCESS_KEY=SCWBBFEENNBDC4WAA2H2
-SCW_SECRET_KEY=80946e5f-b201-4b92-b75a-b9a1db5f1089
+project_id = "6a1011c6-2601-4385-ae30-c78f0e7ce38f" SCW_ACCESS_KEY=[REDACTED-SCW-ACCESS-KEY]
+SCW_SECRET_KEY=[REDACTED-SECRET-KEY]
 SCW_DEFAULT_ORGANIZATION_ID=7813896c-acac-415f-9c6a-0eabe9388530
 SCW_DEFAULT_PROJECT_ID=6a1011c6-2601-4385-ae30-c78f0e7ce38f / save it all in .env dotenvx stuff etc. yk yk
 

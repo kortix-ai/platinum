@@ -20,6 +20,19 @@ const rows = readFileSync(SESSIONS, "utf8").split("\n")
   .map((m) => ({ tool: m[1], id: m[2], path: expand(m[3]), note: m[4] }))
   .filter((r) => r.tool === "claude-code");
 
+// Mask live credentials so verbatim capture never commits a usable secret.
+// High-confidence secret shapes only — plain UUIDs (project/org IDs) are left intact.
+const redactSecrets = (t) => t
+  .replace(/SCW[A-Z0-9]{17,}/g, "[REDACTED-SCW-ACCESS-KEY]")
+  .replace(/AKIA[0-9A-Z]{16}/g, "[REDACTED-AWS-ACCESS-KEY]")
+  .replace(/-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----/g, "[REDACTED-PEM-BLOCK]")
+  // secret-key = <uuid>  → mask only the value (keeps the assignment readable)
+  .replace(/(secret[-_ ]?key\s*[=:]\s*["']?)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, "$1[REDACTED-SECRET-KEY]")
+  // (api key | password | token | secret) = <opaque value>
+  .replace(/((?:api[-_ ]?key|password|token|secret)\s*[=:]\s*["']?)[^\s"'`]{12,}/gi, "$1[REDACTED]")
+  // standalone 32-char lowercase hex (e.g. a Cloudflare Global API key); git SHAs are 7–40, so 32 exact is a key
+  .replace(/\b[0-9a-f]{32}\b/g, "[REDACTED-HEX-SECRET]");
+
 const isNoise = (t) =>
   !t.trim() ||
   t.startsWith("<") ||                       // system-reminder / meta blocks
@@ -57,7 +70,7 @@ for (const r of rows) {
   }
   out += `\n## claude-code \`${r.id}\` — ${r.note}\n${prompts.length} prompts.\n\n---\n`;
   prompts.forEach((p, i) => {
-    out += `\n### ${i + 1} <sub>${p.ts}</sub>\n\n${p.text}\n`;
+    out += `\n### ${i + 1} <sub>${p.ts}</sub>\n\n${redactSecrets(p.text)}\n`;
   });
 }
 
