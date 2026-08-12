@@ -1,6 +1,6 @@
-import { dlopen, FFIType, ptr, type DynamicLibrary } from 'bun:ffi';
+import { dlopen, FFIType, ptr, type Library } from 'bun:ffi';
 
-type NotifyLibrary = DynamicLibrary<{
+type NotifyLibrary = Library<{
   sd_notify: { args: [typeof FFIType.int, typeof FFIType.ptr]; returns: typeof FFIType.int };
 }>;
 

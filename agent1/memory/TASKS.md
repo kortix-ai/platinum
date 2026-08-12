@@ -79,6 +79,8 @@ Source of truth for everything Marko asked + build status. Update continuously.
   failure without retrying away either class.
 - ⏳ Repair the host-roll long-op detector: its `pgrep -f` matches the remote rollout shell's
   embedded pattern and forces the full 300-second drain even when no archive/build is active.
+- ✅ Repair the watchdog's current Bun FFI type contract (`Library`, not removed
+  `DynamicLibrary`); API typecheck and watchdog unit tests pass without runtime changes.
 - ⏳ Add a process-scoped S3 outage injector that cannot sever host CP traffic, then
   require uncached create to fail cleanly and recover after object storage returns.
 - ✅ Snapshot/fork persistent state fidelity: the original `/tmp` oracle contradicted the

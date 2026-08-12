@@ -621,3 +621,10 @@ stability --repeat 5`, report
 `31590704673` and `31590725668`; independent command `PT_TOKEN=$(bash infra/env.sh get
 agent1 ADMIN_TOKEN) bun agent1/bench/run.ts --lane agent1 --layer liveness` = PASS;
 implementation commit `d1f3c489`.
+
+follow-up gate hygiene: the exact routing commit's PR Quality run exposed an older
+watchdog compile-contract error: current `bun:ffi` exports `Library`, not
+`DynamicLibrary`. The type-only import correction passed `bunx tsc --noEmit` and the
+watchdog unit suite (4/4); it does not change runtime behavior or the live benchmark
+result. The Secret Scan remains red only on the already-ranked historical
+`aaf8c3a5`/`PROMPTS.md` findings.
