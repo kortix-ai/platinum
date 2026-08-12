@@ -191,22 +191,23 @@ export async function runPhysicalHostLoss(
       try {
         await scalewayHostAction(poweredOffServerId, "start");
         const recoverDeadline = Date.now() + 8 * 60_000;
+        let lastReadinessFailure: string | null = null;
         while (Date.now() < recoverDeadline) {
           const fleet = await hosts().catch(() => []);
           const source = fleet.find((h) => h.id === report.sourceHostId);
           if (source?.state === "ready" && source?.proxy_reachable) {
             try {
-              const sourceBefore = beforeHosts.find((h) => h.id === report.sourceHostId);
-              await verifyRecoveredHostNetwork(sourceBefore?.public_ip ?? "");
+              await verifyRecoveredHostNetwork(source.public_ip ?? "");
               report.sourceRecovered = true;
             } catch (error: any) {
-              report.notes.push(`source readiness rejected: ${error?.message ?? String(error)}`);
+              lastReadinessFailure = error?.message ?? String(error);
             }
             if (report.sourceRecovered) break;
           }
           await sleep(5_000);
         }
         if (!report.sourceRecovered) {
+          if (lastReadinessFailure) report.notes.push(`source readiness rejected: ${lastReadinessFailure}`);
           report.notes.push("source did not reconverge ready/proxy-reachable within 8 minutes after power-on");
           report.invariantHeld = false;
         }
