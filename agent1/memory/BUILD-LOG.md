@@ -707,3 +707,36 @@ no temporary cluster. Push-triggered Quality, DB Migrations, and Tests were gree
 Scan `31598470670` failed only on the already-ranked historical commit `aaf8c3a5` /
 `PROMPTS.md` generic-key findings; it attributed nothing to this cycle's commit or files.
 No main/staging/prod branch, host, API, or environment was touched.
+
+### 2026-08-12 15:27 · Locked C6 disk-pressure admission and same-host recovery
+what: ran the unchanged generic `disk-pressure` chaos case, which returned an impossible
+`recovery=-17.6s` false green because its multi-host health watcher succeeded on a peer
+before the hardcoded host's 20-second fault completed. Replaced it with BENCH_VERSION 16:
+one placement target, peer quarantine only around placement assertions, deterministic 92%
+fill, explicit fresh-statfs/disk-cordon wait, exact public refusal envelope, persistent
+existing-guest marker, unconditional fault cleanup, automatic uncordon, and same-target
+create/exec recovery. Split cheap statfs capacity onto every host heartbeat while retaining
+the expensive recursive category scan cadence.
+why: C6 was documented as accepting spawns under full-disk risk, but source already held a
+90% scheduler gate whose input could be five minutes stale. The benchmark certified neither
+that gate nor guest safety and could report recovery before fault completion.
+outcome: kept. The false-green baseline report is
+`reports/agent1/bench/2026-08-12T13-00-10-364Z-chaos.json`. A first corrected run exposed
+a verifier cleanup bug after `fallocate` succeeded but invalid `df -P --output` diagnostics
+failed; the fill was removed immediately and automatic uncordon held. A second run proved
+the platform path but exposed the established middleware code `unavailable`; the final
+oracle now requires both `error=no capacity` and `code=unavailable`. Three identical final
+runs held: disk-pressure detection 10.6/12.5/15.6s, refusal HTTP 503 in 0.1s each, existing
+guest byte/exec fidelity held, and same-host recovery 10.5/9.3/9.2s. Cleanup held each time.
+Coverage moved 31/52 (60%) → 32/52 (62%).
+evidence: implementation commits `cdd85d5f`, `1510a007`, `713bdf71`; watched Agent-1
+host workflow `31600116539` rolled both hosts at exact `git:cdd85d5fb8bf`; final command
+`PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun agent1/bench/run.ts --lane
+agent1 --layer chaos --case disk-pressure`; reports
+`reports/agent1/bench/2026-08-12T13-24-43-085Z-disk-pressure.json`,
+`13-25-22-418Z`, `13-25-49-182Z`. Linux host test passed, scheduler/provider tests 12/12,
+runner compiled, public health passed, both hosts ended ready/proxy-reachable/uncordoned at
+2.0%/3.4% used and zero allocation, zero sandboxes/fill file remained, and independent
+public create→exec→delete passed. The watched roll took 11m13s, reaffirming the separately
+ranked self-matching long-op detector. No main/staging/prod branch, host, API, or environment
+was touched.

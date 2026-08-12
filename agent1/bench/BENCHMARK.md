@@ -197,7 +197,7 @@ the master list — "all the flows across that we could potentially encounter."
 - C3 **Node partial** — one subsystem dies: KVM/CH crash, virtiofsd crash, TAP/bridge down, nft flush. *Invariant:* affected sandboxes recover or fail cleanly; host self-heals or de-registers.
 - C4 **Node reboot** (unplanned, then comes back). *Invariant:* re-registers under same host-id; recovers/rehydrates live VMs; no double-scheduling.
 - C5 **Node comes back after being declared dead** (split-brain avoidance). *Invariant:* no two hosts claim the same sandbox; fencing holds.
-- C6 **Disk fill** on the data dir during spawns. *Invariant:* refuse new spawns cleanly (no corruption of existing); alert. *(documented gap — no enforcement yet.)*
+- C6 **Disk fill** on the data dir during spawns. *Invariant:* refuse new spawns cleanly (no corruption of existing); alert. `chaos --case disk-pressure` pressures one placement host beyond 90%, requires its explicit cordon plus exact public 503 capacity envelope, keeps an existing guest byte-correct/exec-reachable, and proves same-host recovery after cleanup.
 - C7 **Disk failure / RAID degrade** on the data RAID0. *Measure:* blast radius, restore from backup.
 - C8 **Clock skew / NTP drift** on a host (breaks TLS, tokens, snapshot timestamps).
 - C9 **Resource exhaustion** — fd/PID/inode/memory exhaustion on the host itself (not a sandbox).

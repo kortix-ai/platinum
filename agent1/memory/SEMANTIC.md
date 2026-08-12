@@ -277,6 +277,15 @@ failure count stayed zero, temporary clusters/markers were removed, and public
 create→exec→delete passed. This proves recoverability from retained base+WAL on S3; it
 does not provide automatic DB failover or protect against loss of the lane's single S3
 region/account, which remain E2/F7 gaps.
+**Disk-pressure admission lock (BENCH_VERSION 16, 2026-08-12):** the old generic chaos
+case reported `recovery=-17.6s` and zero lost because a healthy peer satisfied its watcher
+before the hardcoded host's fault finished; it never proved pressure, refusal, or existing-
+guest survival. The host now sends cheap statfs capacity on every ~5s heartbeat while
+recursive category telemetry stays slow. Three identical placement-aware runs forced one
+host to 92%, observed the explicit disk-pressure cordon in 10.6–15.6s, received exact
+HTTP 503 `{error:"no capacity",code:"unavailable"}` refusal in 0.1s, kept a persistent
+marker byte-correct and exec-reachable, then auto-uncordoned and placed/execed on the same
+host in 9.2–10.5s after removal. Cleanup held in every run. Coverage is now 32/52 (62%).
 
 ## 7. Credibility — the proof (or it's benchmarketing)
 

@@ -105,5 +105,9 @@ Source of truth for everything Marko asked + build status. Update continuously.
 - ✅ DB PITR / WAL archive: BENCH_VERSION 15 keeps continuous agent1-only S3 WAL plus
   daily base backups and passed three named-target restores (RTO 3.558–3.824s, RPO 0
   for the benchmark stream, pre-target retained/post-target excluded, no cleanup leak).
-- ⏳ DB automatic failover/standby; disk-fill spawn guardrail; alert independence; codify Caddy/DNS
+- ✅ C6 disk-fill spawn guardrail: fresh statfs now reaches the scheduler every heartbeat;
+  BENCH_VERSION 16 held three identical placement-aware runs with disk-pressure detection
+  10.6–15.6s, exact clean 503 refusal, existing-guest byte/exec fidelity, same-host
+  recovery 9.2–10.5s, and no fill/sandbox/capacity leak.
+- ⏳ DB automatic failover/standby; alert independence; codify Caddy/DNS
 - ⏳ Close the platform↔public gap (the CF→origin 525 under bursty concurrency)

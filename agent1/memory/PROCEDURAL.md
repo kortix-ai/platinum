@@ -13,6 +13,7 @@ bun agent1/bench/run.ts --lane agent1 --layer durability                # C1/F2 
 bun agent1/bench/run.ts --lane agent1 --layer physical-host-loss        # C1 real metal power-off → survivor restore
 bun agent1/bench/run.ts --lane agent1 --layer watchdog                  # D2 SIGSTOP → CP self-replacement + liveness RTO
 bun agent1/bench/run.ts --lane agent1 --layer postgres-pitr             # E3 named-target WAL restore in disposable cluster
+bun agent1/bench/run.ts --lane agent1 --layer chaos --case disk-pressure # C6 one-host pressure/refusal/survival/recovery
 bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rate 2 --duration 120
 bun agent1/run-verify.ts --lane agent1 --suite smoke --repeat 5             # requires PT_TOKEN
 bun agent1/run-verify.ts --lane agent1 --suite stressIsolation --repeat 5   # bounded H4/G8 + auth corpus
@@ -40,6 +41,12 @@ bun agent1/run-verify.ts --lane agent1 --suite stability --repeat 5         # D3
 - Chaos cases: `host-agent-kill`, `vsock-partition`, `cp-restart`, `disk-pressure`,
   `node-reboot`, `host-agent-restart`. Chaos is **agent1-only by construction** (injects
   real host faults). Add new cases in `bench/chaos.ts` `FAULTS`.
+- C6 disk-pressure is a dedicated placement-aware guard, not a generic load fault. It
+  temporarily quarantines only peer hosts to force target placement, fills a fixed file
+  to 92%, waits for fresh statfs plus `cordonReason=disk_pressure`, requires exact HTTP
+  503 `error=no capacity` / `code=unavailable`, and verifies an existing persistent marker
+  before removal and same-host recovery. Set cleanup authority before `fallocate`: any
+  later diagnostic failure must still delete the fill. Never infer recovery from a peer.
 - The `durability` layer is agent1-only and destructive to its own sandbox. It
   proves remote backup/restore byte fidelity with an Ed25519 marker and publishes
   backup time, VM-loss detection, restore-to-exec RTO, and a conservative RPO

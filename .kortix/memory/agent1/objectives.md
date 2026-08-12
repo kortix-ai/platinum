@@ -150,8 +150,10 @@ for `main`:
 6. **Compat parity expansion.** The pinned real e2b + Daytona corpus is green and
    BENCH_VERSION 12 locked. Expand documented gaps into supported flows one at a time,
    with each addition held repeat-five before proposing it for `main`.
-7. **Disk-fill spawn guardrail.** Documented gap: disk is tracked, not
-   enforced; a full host still accepts spawns. Design + prove on agent1.
+7. **Disk-fill spawn guardrail — DONE.** BENCH_VERSION 16 refreshes statfs every
+   heartbeat and proves one-host 92% pressure → explicit disk cordon → exact clean 503
+   while an existing guest survives → automatic uncordon/same-host recovery. Three final
+   runs held at 10.6–15.6s detection and 9.2–10.5s recovery; see Done.
 8. **Alert independence.** alert-cron runs on the box it monitors (shared
    fate — proven blind in the 2026-08-08 incident). Move lane alerting off-box.
 9. **Coverage to 100%.** `bun agent1/bench/coverage.ts` is the matrix —
@@ -174,6 +176,17 @@ for `main`:
     create to fail cleanly within a bound, preserve CP connectivity, and prove recovery.
 
 ## Done
+
+- **2026-08-12 — C6 disk-pressure admission and recovery benchmark-locked.** The old
+  generic case false-greened at `recovery=-17.6s`: a healthy peer satisfied its watcher
+  before the hardcoded host finished injection, and it checked neither pressure nor an
+  existing guest. The scheduler already had a >90% gate, but host statfs rode a five-minute
+  dashboard cadence. BENCH_VERSION 16 splits cheap per-heartbeat capacity from recursive
+  category walks and isolates one actual host. Three identical final runs forced 92%,
+  observed its disk-pressure cordon in 10.6–15.6s, got exact HTTP 503 no-capacity refusal,
+  retained byte-correct existing-guest exec, and recovered same-host placement/exec in
+  9.2–10.5s after cleanup. Reports: `reports/agent1/bench/2026-08-12T13-24-43-085Z-disk-pressure.json`,
+  `13-25-22-418Z`, `13-25-49-182Z`.
 
 - **2026-08-12 — PostgreSQL WAL archive and named-target PITR benchmark-locked.** Before,
   live PostgreSQL 16 reported `archive_mode=off` and agent1 had no remote DB recovery

@@ -50,7 +50,7 @@ export const FLOWS: Flow[] = [
   { area: "scale", flow: "saturation to first refusal + graceful 503 + sustained recovery", status: "bench", probe: "bench:L1 scale ramp + recovery RTO", notes: "BENCH_VERSION 3; XFS champion recovered sustained 16/s in 15.2–15.4s across three runs" },
   { area: "scale", flow: "CPU overcommit ceiling + real-CPU failsafe", status: "verify", probe: "verify/perf-overcommit.sh" },
   { area: "scale", flow: "noisy-neighbor fairness", status: "verify", probe: "verify/perf-fairness.sh, stress-and-isolation.sh", notes: "BENCH_VERSION 9 repeat-five held CPU-victim inflation 0.94–1.07x; deterministic guest OOM injection remains unproven" },
-  { area: "scale", flow: "disk-fill during spawn (guardrail)", status: "missing", notes: "documented gap — no enforcement, no probe" },
+  { area: "scale", flow: "disk-fill during spawn (guardrail)", status: "bench", probe: "bench:chaos disk-pressure", notes: "BENCH_VERSION 16 deterministically pressures one host, requires explicit disk-pressure cordon + clean 503, preserves an existing guest, and proves same-host recovery" },
   { area: "scale", flow: "scheduler region routing", status: "partial", probe: "regions tests", notes: "no live cross-region probe" },
   // ── reliability (make it fail) ──
   { area: "reliability", flow: "zero-downtime blue-green deploy", status: "verify", probe: "infra/zdt-probe + cp-swap gate" },

@@ -129,3 +129,10 @@ it. Amend status in place when a decision changes; keep the trail.
   surrogate; restoring over the live primary or treating backup upload as recovery proof
   is forbidden. Three consecutive BENCH_VERSION 15 drills held; automatic failover and
   cross-region/object-account durability remain explicitly separate gaps. ✅
+- **2026-08-12 · Treat filesystem capacity as admission telemetry, not dashboard telemetry** —
+  the scheduler's 90% hard floor is ineffective if `fsAvailBytes` is refreshed only with a
+  five-minute recursive storage walk. A cheap statfs snapshot now rides every heartbeat,
+  while category walks keep their slow cadence. C6 proof must isolate one actual host,
+  require its explicit disk-pressure cordon and exact public capacity-refusal envelope,
+  preserve an existing guest, then prove automatic uncordon and same-host recovery. Three
+  consecutive BENCH_VERSION 16 runs held; the generic multi-host false-green case is retired. ✅
