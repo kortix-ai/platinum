@@ -77,6 +77,7 @@ import { startCasChunkGc, runCasChunkGc, liveManifestKeys } from './casGC';
 import { initObservability, captureException, flushSentry } from './observability';
 import { isReadOnlyDbError } from './dbErrors';
 import { handleMcpHttp } from './mcpHttp';
+import { startSystemdWatchdog, stopSystemdWatchdog } from './systemdWatchdog';
 import {
   matchSandboxHost, matchProxyHost, proxySandboxRequest, sandboxDomainConfigured,
   resolveSandboxWebSocketUpgrade, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream,
@@ -2623,6 +2624,12 @@ if (healthPort > 0) {
   console.log(`[control-plane] per-instance health on 127.0.0.1:${healthPort}`);
 }
 
+// Type=notify does not consider this color started until the same private,
+// DB-backed endpoint used by the blue-green gate answers through its own event
+// loop. Subsequent pulses use that probe too, so alive-but-unserving is a
+// bounded failure instead of an operator-only recovery path.
+await startSystemdWatchdog(healthPort);
+
 // Graceful shutdown. Without this a `systemctl restart platinum-control-plane`
 // SIGKILLs every in-flight request after the systemd grace period; clients see
 // 502s for ops the host-agent actually completed (snapshot/restore/backup all
@@ -2638,6 +2645,7 @@ if (healthPort > 0) {
 const DRAIN_TIMEOUT_MS = parseInt(process.env.PT_DRAIN_TIMEOUT_MS ?? '30000');
 async function gracefulShutdown(signal: string) {
   if (shuttingDown) return;
+  stopSystemdWatchdog();
   // STOP LISTENING FIRST, before anything else can observe `shuttingDown`.
   //
   // Ordering is load-bearing: while the listener is still bound, the kernel

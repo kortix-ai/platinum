@@ -55,7 +55,7 @@ export const FLOWS: Flow[] = [
   // ── reliability (make it fail) ──
   { area: "reliability", flow: "zero-downtime blue-green deploy", status: "verify", probe: "infra/zdt-probe + cp-swap gate" },
   { area: "reliability", flow: "host drain → cold-migrate", status: "verify", probe: "infra/drain-seamless-test.sh" },
-  { area: "reliability", flow: "CP wedge → watchdog restart", status: "missing", notes: "2026-08-08 SEV-1; no WatchdogSec yet — ranked objective" },
+  { area: "reliability", flow: "CP wedge → watchdog restart", status: "bench", probe: "bench:watchdog SIGSTOP → application-supervised replacement + public liveness RTO", notes: "BENCH_VERSION 7; independent delayed rescue fails closed and prevents a wedged lane" },
   { area: "reliability", flow: "host-agent crash → VMs survive (KillMode=process)", status: "verify", probe: "zdt-probe 6997/6997 evidence" },
   { area: "reliability", flow: "reconciler drift healing (phantom-running reap)", status: "verify", probe: "verify/e2e-deep.sh orphan invariants" },
   { area: "reliability", flow: "DB unreachable → honest alerts + recovery", status: "partial", probe: "alert-cron db_unreachable", notes: "no injected-outage drill" },

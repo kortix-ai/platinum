@@ -1,8 +1,10 @@
 # PlatinumBench — capacity, resilience & competitive proof
 
-**BENCH_VERSION: 6** — locks persistent-rootfs state-fidelity oracles for disk-only
-snapshot/fork flows (guest tmpfs such as `/tmp` is explicitly outside that contract),
-in addition to provider-fenced fast failover plus recovered-source
+**BENCH_VERSION: 7** — locks D2 alive-but-unserving control-plane recovery:
+SIGSTOP the active process, require the application-backed systemd watchdog to replace it,
+publish public create→exec→delete RTO, and fail if the independent 45-second safety rescue
+fires. It retains persistent-rootfs state-fidelity oracles for disk-only snapshot/fork flows
+(guest tmpfs such as `/tmp` is explicitly outside that contract), provider-fenced fast failover, and recovered-source
 network readiness. Version 4 added the agent1-only C1 physical-host-loss guard:
 running guest → S3 backup → real Scaleway Elastic Metal power-off → automatic
 placement and signed restore on a second host, with detection time, RTO, RPO,
@@ -143,7 +145,7 @@ the master list — "all the flows across that we could potentially encounter."
 
 ### D. Control plane
 - D1 **Blue-green deploy under load** (SO_REUSEPORT swap). *Invariant:* zero dropped request (zdt-probe).
-- D2 **CP wedge / freeze** (alive but not serving — the 2026-08-08 SEV-1 class). *Invariant:* watchdog/sd_notify fires and restarts. *(gap — no WatchdogSec yet.)*
+- D2 **CP wedge / freeze** (alive but not serving — the 2026-08-08 SEV-1 class). *Invariant:* application-backed watchdog fires, replaces the stuck process, and restores public create→exec→delete before the independent rescue bound. *Measure:* detection plus end-to-end RTO; rescue use is a failure.
 - D3 **CP crash / OOM / restart.** *Invariant:* recovers, no in-flight corruption, host-agents reconnect.
 - D4 **CP failover** (multi-node, leader re-election under load). *Measure:* RTO, requests-lost.
 - D5 **Bad deploy → auto-rollback** (health gate fails the new colour). *Invariant:* old colour keeps serving; no traffic to broken build.

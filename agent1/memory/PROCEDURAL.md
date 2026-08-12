@@ -11,6 +11,7 @@ bun agent1/bench/run.ts --lane agent1 --layer l1 --samples 8 --hold 12 # L1 perf
 bun agent1/bench/run.ts --lane agent1 --layer l1 --recovery-timeout 120 # includes H1 recovery RTO
 bun agent1/bench/run.ts --lane agent1 --layer durability                # C1/F2 S3 backup → VM loss → signed restore
 bun agent1/bench/run.ts --lane agent1 --layer physical-host-loss        # C1 real metal power-off → survivor restore
+bun agent1/bench/run.ts --lane agent1 --layer watchdog                  # D2 SIGSTOP → CP self-replacement + liveness RTO
 bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rate 2 --duration 120
 bun agent1/run-verify.ts --lane agent1 --suite smoke --repeat 5             # requires PT_TOKEN
 ```

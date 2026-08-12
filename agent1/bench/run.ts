@@ -7,6 +7,7 @@
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer durability
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer physical-host-loss
+//   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer watchdog
 //
 // PT_TOKEN is a lane API token (admin token works). PT_API_URL overrides the lane URL.
 
@@ -74,6 +75,12 @@ if (layer === "liveness") {
   write("physical-host-loss", rep);
   console.log(`\nL3 durability — ${rep.case}: backup=${rep.backupSec}s detection=${rep.detectionSec}s RTO=${rep.rtoSec}s RPO=${rep.rpoSec}s survivor=${rep.restoredOnSurvivor ? "YES" : "NO"} signed-marker=${rep.signedMarkerVerified ? "VERIFIED" : "FAILED"} invariant=${rep.invariantHeld ? "HELD" : "VIOLATED"}`);
   process.exit(rep.invariantHeld ? 0 : 1);
+} else if (layer === "watchdog") {
+  const { runWatchdog } = await import("./watchdog.ts");
+  const rep = await runWatchdog(p, lane, api);
+  write("watchdog", rep);
+  console.log(`\nL3 chaos — ${rep.case}: configured=${rep.watchdogConfiguredSec}s self-healed=${rep.selfHealed ? "YES" : "NO"} RTO=${rep.rtoSec ?? "unbounded"}s liveness=${rep.livenessHeld ? "HELD" : "FAILED"} invariant=${rep.invariantHeld ? "HELD" : "VIOLATED"}`);
+  process.exit(rep.invariantHeld ? 0 : 1);
 } else {
-  console.error(`unknown layer ${layer} (liveness|l1|chaos|durability|physical-host-loss)`); process.exit(2);
+  console.error(`unknown layer ${layer} (liveness|l1|chaos|durability|physical-host-loss|watchdog)`); process.exit(2);
 }
