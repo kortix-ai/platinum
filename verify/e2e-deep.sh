@@ -559,7 +559,11 @@ wait_for_state "$SBX" running 60 || true
 
 # 34. snapshot → modify file → restore → file at snapshot version
 MARKER_A="marker-A-${RUN}-snap"; MARKER_B="marker-B-${RUN}-after"
-http_code -X PUT -H "$H" --data-binary "$MARKER_A" "$API/v1/sandboxes/$SBX/files?path=/tmp/persist-$RUN.txt" >/dev/null
+# User snapshots are explicitly disk-only. /tmp is a guest tmpfs by contract,
+# so using it here tested volatile-memory loss on a cold boot rather than disk
+# fidelity and falsely reported A5 data loss. Keep the oracle on the rootfs.
+SNAPSHOT_FILE="/root/persist-$RUN.txt"
+http_code -X PUT -H "$H" --data-binary "$MARKER_A" "$API/v1/sandboxes/$SBX/files?path=$SNAPSHOT_FILE" >/dev/null
 snap_resp=$(curl -sS -X POST -H "$H" -H "$JSON" -d '{}' "$API/v1/sandboxes/$SBX/snapshot")
 SNAP=$(printf '%s' "$snap_resp" | grep -oE 'snap_[A-Z0-9]+' | head -1)
 if [ -n "$SNAP" ]; then
@@ -576,7 +580,7 @@ if [ -n "$SNAP" ]; then
     printf '%s' "$snaps" | grep -q "\"$SNAP\"" && break
     sleep 2
   done
-  http_code -X PUT -H "$H" --data-binary "$MARKER_B" "$API/v1/sandboxes/$SBX/files?path=/tmp/persist-$RUN.txt" >/dev/null
+  http_code -X PUT -H "$H" --data-binary "$MARKER_B" "$API/v1/sandboxes/$SBX/files?path=$SNAPSHOT_FILE" >/dev/null
   # restore brings the snapshot's FS back
   http_code -X POST -H "$H" -H "$JSON" -d "{\"snapshot_id\":\"$SNAP\"}" "$API/v1/sandboxes/$SBX/restore" >/dev/null
   # 8 GiB CH --restore (memory image read + reload) clocks 30-60 s on a
@@ -586,7 +590,7 @@ if [ -n "$SNAP" ]; then
   # picking 600 s here keeps the test within the host's max-attempt
   # window while covering observed worst-case durations.
   wait_for_state "$SBX" running 600 || true
-  back=$(curl -sS -H "$H" "$API/v1/sandboxes/$SBX/files?path=/tmp/persist-$RUN.txt" 2>/dev/null)
+  back=$(curl -sS -H "$H" "$API/v1/sandboxes/$SBX/files?path=$SNAPSHOT_FILE" 2>/dev/null)
   if [ "$back" = "$MARKER_A" ]; then
     ok "34. snapshot+restore reverts file to snapshot version" "got '$back'"
   else
@@ -696,7 +700,9 @@ wait_for_state "$SBX" running 60 || true
 
 # 40. fork FS isolation — parent writes A, fork writes B, parent NOT
 #     modified by child's write.
-PARENT_FILE="/tmp/fork-isolation-$RUN.txt"
+# /fork is also disk-only and cold-boots the child. Assert inherited bytes and
+# CoW isolation on the persistent rootfs, not the deliberately ephemeral /tmp.
+PARENT_FILE="/root/fork-isolation-$RUN.txt"
 http_code -X PUT -H "$H" --data-binary "parent-version" "$API/v1/sandboxes/$SBX/files?path=$PARENT_FILE" >/dev/null
 fork_resp=$(curl -sS -X POST -H "$H" -H "$JSON" -d '{}' "$API/v1/sandboxes/$SBX/fork")
 FORK=$(printf '%s' "$fork_resp" | grep -oE 'sbx_[A-Z0-9]+' | head -1)

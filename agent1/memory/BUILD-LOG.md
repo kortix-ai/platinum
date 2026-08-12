@@ -362,3 +362,26 @@ pre-query-fix repeat-five `04-56-45-803Z`; final command `PT_TOKEN=$(bash infra/
 get agent1 ADMIN_TOKEN) bun agent1/run-verify.ts --lane agent1 --suite deep --repeat 5`,
 report `reports/agent1/verify/2026-08-12T05-04-28-105Z-deep.json`; independent command
 with `bun agent1/bench/run.ts --lane agent1 --layer liveness` = PASS; commit this cycle.
+
+### 2026-08-12 07:19 · Retired false A5/A6 findings with contract-correct state guards
+what: traced the deep suite's two apparent data-loss failures through the live report,
+host snapshot code, product docs, and guest image mounts. Both markers were under `/tmp`,
+but user snapshot/restore and one-shot fork are explicitly disk-only and the guest mounts
+`/tmp` as tmpfs. Changed only the A5/A6 oracles to persistent `/root`, bumped the benchmark
+contract to BENCH_VERSION 6, and repeated the identical live deep suite five times.
+why: a verifier that asks a disk-only cold boot to retain tmpfs bytes manufactures a false
+reliability incident and directs fixes at working platform code. The invariant must measure
+promised persistent state while still failing closed on any missing or shared bytes.
+outcome: kept. Snapshot rollback and fork inheritance plus parent/child CoW isolation held
+5/5. Every run reported 43 passes and one failure; the only red was the independently known
+G2 preview URL, again reproduced 5/5. Durations were 59/62/56/56/70s. The suite cleaned all
+run-owned sandboxes, public and direct health returned 200, host commands had zero pending/
+in-progress rows, and independent create→exec→delete liveness passed. Coverage remained
+29/52 (56%); benchmark unit tests passed 10/10. Direct :3000 health was 200 and the live
+blue-green `platinum-control-plane@green` unit was active.
+evidence: before `reports/agent1/verify/2026-08-12T05-04-28-105Z-deep.json` (A5/A6/G2
+red 5/5); after command `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun
+agent1/run-verify.ts --lane agent1 --suite deep --repeat 5`, report
+`reports/agent1/verify/2026-08-12T05-15-15-090Z-deep.json`; independent command
+`PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun agent1/bench/run.ts --lane
+agent1 --layer liveness` = PASS; commit this cycle.

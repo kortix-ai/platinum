@@ -63,8 +63,8 @@ bun agent1/run-verify.ts --lane agent1 --suite smoke --repeat 5             # re
   the lane DB name and optional host alias, disabled share flows are explicit skips,
   mutation calls are bounded, and cleanup is concurrent with a 15s deadline. Retain at
   least 120 output lines in JSON because cleanup can otherwise push the failure summary
-  out of the log tail. A red deep verdict currently means the stable A5/A6/G2 platform
-  findings, not fixture or cleanup drift.
+  out of the log tail. A red deep verdict currently means the stable G2 preview platform
+  finding, not fixture, cleanup, or `/tmp` persistence drift.
 
 ## Operate the lane
 
@@ -157,3 +157,7 @@ bun agent1/run-verify.ts --lane agent1 --suite smoke --repeat 5             # re
   script's parallel create/stop/delete races at 8 GiB drove in-flight requests from 13
   to 51 while health stopped answering; the same assertions at the discovered template's
   1 vCPU/1 GiB/5 GiB default completed repeat-five in 56–66s and left health green.
+- Snapshot and one-shot fork are disk-only contracts. Guest `/tmp` is mounted as tmpfs,
+  so it is an invalid byte-fidelity oracle: a cold restore/fork correctly starts with a
+  fresh `/tmp`. Put persistence markers on `/root` (or another rootfs path), then assert
+  rollback/inheritance and parent-child CoW divergence there.

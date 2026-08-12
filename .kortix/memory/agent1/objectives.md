@@ -52,10 +52,11 @@ runs all stopped in ~2s on the prod-only `kortix-computer` fixture. Its first 8 
 challenger then reproduced the CP wedge at 51 in-flight requests. After lane discovery,
 default legal sizing, bounded calls/cleanup, feature-aware share skips, and diagnostic
 report retention, five identical final runs all completed in 54–102s with no leaked sandboxes
-or health loss. The exact same three supported-flow failures reproduced 5/5: snapshot
-restore lost a pre-snapshot file, fork lacked a pre-fork file, and the minted preview URL
-was unreachable after correcting the marker path placement relative to its signed query.
-Report: `reports/agent1/verify/2026-08-12T05-04-28-105Z-deep.json`.
+or health loss. Its apparent A5/A6 failures were verifier errors: markers lived under guest
+`/tmp`, which is tmpfs and explicitly excluded from the disk-only snapshot/fork contract.
+Moving those oracles to persistent `/root` made snapshot rollback and fork inheritance/
+isolation hold 5/5; each run reported 43 passes and only the independently reproduced G2
+preview failure. Report: `reports/agent1/verify/2026-08-12T05-15-15-090Z-deep.json`.
 
 ## Bring-up findings (2026-08-11, real bugs found standing up the agent1 cell e2e)
 
@@ -119,47 +120,52 @@ for `main`:
    Smoke ✅ (5/5, 22 supported flows/run, no flake). Deep harness ✅ (five bounded
    complete runs; stable red platform findings below). Continue with stress, perf,
    scale, compat, adversarial, stability, and parity.
-2. **Fix A5/A6 snapshot and fork state fidelity.** Deep reproduced 5/5 that a file
-   written before snapshot/fork is absent after restore/in the child. Determine whether
-   the API promises live-state capture or requires an explicit sync/quiesce contract;
-   fix the platform or make that contract explicit, then require byte fidelity 5/5.
-3. **CP watchdog.** Both the old smoke cleanup and the old 8 GiB deep races wedged an
+2. **CP watchdog.** Both the old smoke cleanup and the old 8 GiB deep races wedged an
    active/listening CP (68 and 51 in-flight respectively) until controlled restart.
    Add `WatchdogSec` + sd_notify and prove the alive-but-unserving process self-heals.
-4. **Fix G2 preview URL reachability.** Deep reproduced 5/5 that `/expose` mints a
+3. **Fix G2 preview URL reachability.** Deep reproduced 10/10 across both retained
+   repeat-five reports that `/expose` mints a
    signed URL but external TLS/HTTP returns no marker. Trace DNS/TLS/edge-proxy/guest
    server ordering and lock the public marker round-trip.
-5. **Port hardcoded scripts to lane parameters.** `infra/fault-inject.sh`,
+4. **Port hardcoded scripts to lane parameters.** `infra/fault-inject.sh`,
    `infra/evidence.sh` and others pin prod host ids/aliases (`pt-h1`,
    `host_01KRH0M…`); the runner skips them as `needs-lane-param`. Ported =
    runs green on agent1 with `PT_VERIFY_LANE` set.
-6. **Postgres durability on the lane.** Unreplicated PG, no WAL archive
+5. **Postgres durability on the lane.** Unreplicated PG, no WAL archive
    (RPO hours — prod-readiness B3). Stand up WAL archiving to the lane's S3
    namespace on agent1, prove point-in-time restore end-to-end, write the
    runbook.
-7. **72h soak with zero downtime.** `infra/zdt-probe` running continuously
+6. **72h soak with zero downtime.** `infra/zdt-probe` running continuously
    against agent1 through deploys, host drains, fault injection; any blip is
    a finding.
-8. **Scale envelope.** `scale` suite: find the saturation knee, tune
+7. **Scale envelope.** `scale` suite: find the saturation knee, tune
    `PT_CPU_OVERCOMMIT` / `PT_HOST_CPU_REFUSE_PCT` with data, document
    sandboxes-per-host at p95 targets. The claim "scales infinitely" becomes
    a measured curve plus a host-add procedure proven on the lane.
-9. **Compat parity green.** `verify/compat/run.sh` (real e2b + Daytona SDKs)
+8. **Compat parity green.** `verify/compat/run.sh` (real e2b + Daytona SDKs)
    fully green on agent1; every gap becomes a compat fix proposal for `main`.
-10. **Disk-fill spawn guardrail.** Documented gap: disk is tracked, not
+9. **Disk-fill spawn guardrail.** Documented gap: disk is tracked, not
    enforced; a full host still accepts spawns. Design + prove on agent1.
-11. **Alert independence.** alert-cron runs on the box it monitors (shared
+10. **Alert independence.** alert-cron runs on the box it monitors (shared
    fate — proven blind in the 2026-08-08 incident). Move lane alerting off-box.
-12. **Coverage to 100%.** `bun agent1/bench/coverage.ts` is the matrix —
-    56% probed (9 bench + 20 verify of 52 flows), 11 missing,
+11. **Coverage to 100%.** `bun agent1/bench/coverage.ts` is the matrix —
+    56% probed (10 bench + 19 verify of 52 flows), 11 missing,
     12 partial. Every cycle that adds a probe moves a flow up; every limits
     run that finds a new failure mode adds a flow. Method: `agent1/METHOD.md`
     (autoresearch loop — one change, fixed measure, keep or revert).
-13. **Codify Caddy/DNS.** Prod Caddyfile is hand-maintained and drifts; the
+12. **Codify Caddy/DNS.** Prod Caddyfile is hand-maintained and drifts; the
     lane's Caddyfile + DNS records live in-repo from day one — make that the
     template for every lane.
 
 ## Done
+
+- **2026-08-12 — Retired false A5/A6 state-fidelity findings with contract-correct
+  guards.** The deep verifier had placed both persistence markers under guest `/tmp`,
+  but Platinum's documented snapshot/fork semantics are disk-only and `/tmp` is tmpfs.
+  BENCH_VERSION 6 requires persistent-rootfs bytes instead. After moving the markers to
+  `/root`, five identical live runs each held snapshot rollback plus fork inheritance and
+  parent/child isolation (43 passes / 1 failure per run); only G2 preview remained red.
+  Report: `reports/agent1/verify/2026-08-12T05-15-15-090Z-deep.json`.
 
 - **2026-08-12 — Provider-fenced C1 RTO reduced and source readiness locked.**
   The CP asks Scaleway after 20s silence but accelerates only on terminal

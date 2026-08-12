@@ -64,3 +64,7 @@ it. Amend status in place when a decision changes; keep the trail.
   shape reproduced the known CP wedge at 51 in-flight requests before completing, while
   the bounded default-shape suite completed repeat-five and exposed three stable platform
   failures without sacrificing lane health. Supported assertions remain fail-closed. ✅
+- **2026-08-12 · State-fidelity guards must follow the disk-only contract** — user
+  snapshot/restore and one-shot fork cold-boot from a captured rootfs; guest `/tmp` is
+  intentionally tmpfs and cannot prove disk fidelity. A5/A6 now require byte identity
+  and CoW divergence on persistent `/root`. Five identical live runs held both guards. ✅

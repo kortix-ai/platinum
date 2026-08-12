@@ -41,11 +41,13 @@ Source of truth for everything Marko asked + build status. Update continuously.
   fixture drift, duplicate mutations, unbounded cleanup, and the 30s S3-stop timing
   assumption fixed. Remaining suites still need the same repeat-5 treatment.
 - 🔨 Deep verification slice hardened: old fixture-drift baseline was 0/5; the corrected
-  bounded suite completed 5/5 identically without leaks/wedges and now reports three
-  stable platform failures instead of false fixture failures. Deep stays red until they
-  are fixed; remaining suites still need repeat-five treatment.
-- ⏳ Snapshot/fork state fidelity: deep reproduced 5/5 that snapshot restore and fork
-  omit files written immediately before the operation (A5/A6 hard invariant failures).
+  bounded suite completed 5/5 identically without leaks/wedges. Its false `/tmp`-based
+  A5/A6 reds are retired; G2 preview reachability is now the only stable supported-flow
+  failure. Deep stays red until G2 is fixed; remaining suites need repeat-five treatment.
+- ✅ Snapshot/fork persistent state fidelity: the original `/tmp` oracle contradicted the
+  documented disk-only contract because guest `/tmp` is tmpfs. With both assertions on
+  `/root`, snapshot rollback and fork inheritance/isolation held 5/5 live runs (43/1 each;
+  the sole failure was independent G2 preview reachability).
 - ⏳ Preview URL reachability: deep reproduced 5/5 that `/expose` mints a URL whose
   external TLS/HTTP request returns no body even with the marker path inserted before
   the signed query token (G2 finding).

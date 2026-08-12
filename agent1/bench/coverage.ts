@@ -27,8 +27,8 @@ export const FLOWS: Flow[] = [
   { area: "lifecycle", flow: "auto-stop/auto-archive/auto-delete (ephemeral TTLs)", status: "missing", notes: "needs clock-driven probe" },
   { area: "lifecycle", flow: "resize cpu/ram/disk", status: "missing" },
   // ── state & storage ──
-  { area: "state", flow: "fork (warm CoW)", status: "bench", probe: "bench:fork_warm_ms" },
-  { area: "state", flow: "snapshot", status: "bench", probe: "bench:snapshot_ms" },
+  { area: "state", flow: "fork (warm CoW)", status: "bench", probe: "bench:fork_warm_ms + verify/e2e-deep.sh persistent-byte/isolation guard", notes: "disk-only one-shot fork excludes guest tmpfs" },
+  { area: "state", flow: "snapshot", status: "bench", probe: "bench:snapshot_ms + verify/e2e-deep.sh persistent rollback guard", notes: "disk-only snapshot excludes guest tmpfs" },
   { area: "state", flow: "clone from snapshot", status: "missing" },
   { area: "state", flow: "backup → host-loss restore", status: "bench", probe: "bench:physical-host-loss c1-physical-host-loss", notes: "real Elastic Metal power-off → automatic survivor restore with signed byte-fidelity + RTO/RPO" },
   { area: "state", flow: "snapshot signature verification", status: "partial", probe: "apps/api snapshotSig tests", notes: "no live tamper probe" },
@@ -55,12 +55,12 @@ export const FLOWS: Flow[] = [
   // ── reliability (make it fail) ──
   { area: "reliability", flow: "zero-downtime blue-green deploy", status: "verify", probe: "infra/zdt-probe + cp-swap gate" },
   { area: "reliability", flow: "host drain → cold-migrate", status: "verify", probe: "infra/drain-seamless-test.sh" },
-  { area: "reliability", flow: "CP wedge → watchdog restart", status: "missing", notes: "2026-08-08 SEV-1; no WatchdogSec yet — objective #3" },
+  { area: "reliability", flow: "CP wedge → watchdog restart", status: "missing", notes: "2026-08-08 SEV-1; no WatchdogSec yet — ranked objective" },
   { area: "reliability", flow: "host-agent crash → VMs survive (KillMode=process)", status: "verify", probe: "zdt-probe 6997/6997 evidence" },
   { area: "reliability", flow: "reconciler drift healing (phantom-running reap)", status: "verify", probe: "verify/e2e-deep.sh orphan invariants" },
   { area: "reliability", flow: "DB unreachable → honest alerts + recovery", status: "partial", probe: "alert-cron db_unreachable", notes: "no injected-outage drill" },
   { area: "reliability", flow: "S3 outage during archive/restore", status: "missing" },
-  { area: "reliability", flow: "PG point-in-time restore", status: "missing", notes: "objective #4 — no WAL archive yet" },
+  { area: "reliability", flow: "PG point-in-time restore", status: "missing", notes: "ranked objective — no WAL archive yet" },
   // ── isolation & security ──
   { area: "isolation", flow: "cross-org access denial", status: "verify", probe: "verify/e2e-deep.sh, qa-adversarial" },
   { area: "isolation", flow: "L2 anti-spoof enforce", status: "verify", probe: "infra/verify-l2-isolation.sh" },

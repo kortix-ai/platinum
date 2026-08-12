@@ -1,6 +1,8 @@
 # PlatinumBench — capacity, resilience & competitive proof
 
-**BENCH_VERSION: 5** — locks provider-fenced fast failover plus recovered-source
+**BENCH_VERSION: 6** — locks persistent-rootfs state-fidelity oracles for disk-only
+snapshot/fork flows (guest tmpfs such as `/tmp` is explicitly outside that contract),
+in addition to provider-fenced fast failover plus recovered-source
 network readiness. Version 4 added the agent1-only C1 physical-host-loss guard:
 running guest → S3 backup → real Scaleway Elastic Metal power-off → automatic
 placement and signed restore on a second host, with detection time, RTO, RPO,
@@ -110,8 +112,8 @@ the master list — "all the flows across that we could potentially encounter."
 - A2 Warm create (pool/seed-baker hit). *Measure:* pool-hit ratio, warm p99.
 - A3 Create from named template vs inline image (build path). *Measure:* build-once, cache-hit on repeat.
 - A4 Exec (single + streaming + long-running + concurrent execs on one sandbox).
-- A5 Fork / clone (CoW branch of a running sandbox) — the agent tree-search primitive. *Measure:* fork p99, page-share ratio.
-- A6 Snapshot create → restore (eager + lazy). *Invariant:* restored state byte-identical, signature verifies.
+- A5 Fork / clone (CoW branch of a running sandbox) — the agent tree-search primitive. *Invariant:* persistent rootfs bytes at fork time appear in the child and parent/child writes diverge; volatile tmpfs state is not promised by the disk-only API. *Measure:* fork p99, page-share ratio.
+- A6 Snapshot create → restore (eager + lazy). *Invariant:* persistent rootfs bytes are restored byte-identically and the signature verifies; volatile tmpfs state is not promised by the disk-only API.
 - A7 Pause/resume, stop/start (waited + unwaited).
 - A8 Resize (cpu/ram/disk up & down) on a live sandbox.
 - A9 Auto-stop (idle TTL) → auto-archive → auto-delete (clock-driven lifecycle). *Invariant:* TTLs fire, resources reclaimed.

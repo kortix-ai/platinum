@@ -158,12 +158,13 @@ corpus hardening, not a new L1 capacity frontier.
 5/5 in ~2s on the production-only `kortix-computer` fixture. After lane template/
 database/host discovery, minimum legal template sizing, feature-aware share skips,
 bounded requests/cleanup, and expanded report retention, five identical final agent1 runs
-all completed in 54–102s without wedging or leaking a sandbox. Each run reproduced the
-same three honest platform failures: snapshot restore omitted a pre-snapshot guest file,
-fork omitted a pre-fork guest file, and the minted preview URL was unreachable. Runs
-reported 40–41 passes and four explicit disabled-share skips; the one-pass variation is
-a documented same-host placement skip, not a verdict flake. This turns deterministic
-fixture drift into a stable A5/A6/G2 finding set; the deep suite remains red by design.
+all completed in 54–102s without wedging or leaking a sandbox. The initial probe reported
+three failures: snapshot restore and fork omitted files placed under `/tmp`, and the minted
+preview URL was unreachable. The first two were verifier contract errors: user snapshot/
+fork is disk-only while guest `/tmp` is deliberately tmpfs. After moving both byte-fidelity
+oracles to persistent `/root`, five identical live runs each held snapshot rollback plus
+parent/child fork isolation; every run reported 43 passes and only the preview failure.
+This retires the false A5/A6 finding and leaves a stable G2 finding; deep remains red.
 The preview failure remained after correcting the verifier to insert `/index.html` before
 the signed `?t=` query, so it is not a malformed-URL false positive. An earlier 8 GiB
 challenger reproduced the CP wedge at 51 in-flight requests; a controlled
