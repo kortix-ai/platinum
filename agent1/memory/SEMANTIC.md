@@ -154,6 +154,21 @@ double-mutation/unbounded-cleanup version wedged the active CP at 68 in-flight
 requests despite low CPU/RSS; controlled restart recovered it, final public liveness
 passed, and six stranded run-owned sandboxes were deleted. This is verification
 corpus hardening, not a new L1 capacity frontier.
+**Verification-corpus deep baseline (2026-08-12):** the old deep suite failed
+5/5 in ~2s on the production-only `kortix-computer` fixture. After lane template/
+database/host discovery, minimum legal template sizing, feature-aware share skips,
+bounded requests/cleanup, and expanded report retention, five identical final agent1 runs
+all completed in 54–102s without wedging or leaking a sandbox. Each run reproduced the
+same three honest platform failures: snapshot restore omitted a pre-snapshot guest file,
+fork omitted a pre-fork guest file, and the minted preview URL was unreachable. Runs
+reported 40–41 passes and four explicit disabled-share skips; the one-pass variation is
+a documented same-host placement skip, not a verdict flake. This turns deterministic
+fixture drift into a stable A5/A6/G2 finding set; the deep suite remains red by design.
+The preview failure remained after correcting the verifier to insert `/index.html` before
+the signed `?t=` query, so it is not a malformed-URL false positive. An earlier 8 GiB
+challenger reproduced the CP wedge at 51 in-flight requests; a controlled
+restart recovered it, proving the watchdog gap again while showing why correctness-corpus
+load shape and bounded client calls are safety requirements.
 
 ## 7. Credibility — the proof (or it's benchmarketing)
 
@@ -183,3 +198,4 @@ peers (KVM + CH fork + XFS reflink + S3). FE `agent1.platinum.dev` (Vercel), API
 `agent1-api.platinum.dev` (NOT api-agent1 — that label is poisoned in the CF zone).
 Sandboxes `*.sbx-agent1.platinum.dev`. Own S3 bucket, DNS, dotenvx keypair. Branch
 `agent1`, PR #605. Admin login: marko@kortix.ai. Full detail: `../../docs/agent1.md`.
+all completed in 54–102s without wedging or leaking a sandbox. Each run reproduced the

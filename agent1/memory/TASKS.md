@@ -40,8 +40,17 @@ Source of truth for everything Marko asked + build status. Update continuously.
   identical agent1 runs (22 supported flows/run, 0 failures, no flakes); deterministic
   fixture drift, duplicate mutations, unbounded cleanup, and the 30s S3-stop timing
   assumption fixed. Remaining suites still need the same repeat-5 treatment.
-- ⏳ CP watchdog now has fresh live evidence: the pre-fix smoke cleanup wedged an
-  active/listening CP at 68 in-flight requests until controlled restart; port fault
+- 🔨 Deep verification slice hardened: old fixture-drift baseline was 0/5; the corrected
+  bounded suite completed 5/5 identically without leaks/wedges and now reports three
+  stable platform failures instead of false fixture failures. Deep stays red until they
+  are fixed; remaining suites still need repeat-five treatment.
+- ⏳ Snapshot/fork state fidelity: deep reproduced 5/5 that snapshot restore and fork
+  omit files written immediately before the operation (A5/A6 hard invariant failures).
+- ⏳ Preview URL reachability: deep reproduced 5/5 that `/expose` mints a URL whose
+  external TLS/HTTP request returns no body even with the marker path inserted before
+  the signed query token (G2 finding).
+- ⏳ CP watchdog now has two fresh live reproductions: smoke cleanup wedged at 68
+  in-flight and the old 8 GiB deep races wedged at 51 until controlled restart; port fault
   injection and add WatchdogSec/sd_notify rather than relying on `Restart=always`.
 - ✅ stop_start "bug" was a benchmark measurement error (REST wants query params) — fixed + guarded (cycle 1)
 - ✅ Post-saturation recovery failure → root-caused to ext4 full-copy → fixed with XFS reflink; knee 12→24/s (cycles 2–5)

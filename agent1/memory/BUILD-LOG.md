@@ -333,3 +333,32 @@ script passes; every run 2/24); first corrected green
 `PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun agent1/run-verify.ts --lane
 agent1 --suite smoke --repeat 5` and the same token with
 `bun agent1/bench/run.ts --lane agent1 --layer liveness`; commit this cycle.
+
+### 2026-08-12 07:18 · Hardened deep verification and exposed three stable platform failures
+what: ran the unchanged deep suite five times, proving a deterministic prod-fixture
+failure (`kortix-computer` missing). Ported the suite to discover the lane's ready
+template/default legal shape, use the agent1 database and host alias, skip only disabled
+share surfaces, bound mutation clients, parallelize/limit cleanup, and retain enough JSON
+output to preserve assertion failures. The first hardcoded 8 GiB challenger reproduced
+the alive-but-unserving CP wedge at 51 in-flight requests; stopped the run, performed a
+controlled agent1 CP restart, and deleted only its 12 metadata-owned sandboxes. Corrected
+the preview probe's signed-query path construction after adversarial review, then ran the
+identical final repeat-five measure and an independent liveness gate.
+why: objective #1 requires repeatable verification that cannot confuse fixture drift or
+its own unsafe load shape with platform reliability. Once the verifier is trustworthy,
+supported-flow reds must remain visible rather than being skipped or weakened.
+outcome: verifier hardening kept; deep remains honestly red. All five final runs completed
+without health loss or leaked sandboxes in 54/102/64/62/71s. Each reproduced the same
+three supported-flow failures: snapshot restore omitted a file written before snapshot,
+fork omitted a file written before fork, and the signed preview URL returned no marker
+even with the path correctly placed before `?t=`. Runs reported 40–41 passes, 3 failures,
+and 4 disabled-share skips; the pass-count variation is the documented same-host placement
+skip, not verdict flakiness. Final public/direct health were 200, zero run-owned sandboxes
+remained, and create→exec→delete liveness passed. `bash -n`, runner compile, and diff checks
+passed. The CP watchdog, A5/A6 fidelity, and G2 preview findings are ranked next.
+evidence: before `reports/agent1/verify/2026-08-12T04-32-57-168Z-deep.json` (0/5,
+fixture failure); bounded diagnostic canaries `04-49-57-125Z` and `04-51-29-856Z`;
+pre-query-fix repeat-five `04-56-45-803Z`; final command `PT_TOKEN=$(bash infra/env.sh
+get agent1 ADMIN_TOKEN) bun agent1/run-verify.ts --lane agent1 --suite deep --repeat 5`,
+report `reports/agent1/verify/2026-08-12T05-04-28-105Z-deep.json`; independent command
+with `bun agent1/bench/run.ts --lane agent1 --layer liveness` = PASS; commit this cycle.

@@ -58,3 +58,9 @@ it. Amend status in place when a decision changes; keep the trail.
   volume surfaces, but requires every supported mutation and all ten below-knee creates.
   Each mutation is issued once and cleanup is bounded so the verifier cannot become an
   availability fault. Five identical agent1 runs held with zero supported-flow failures. ✅
+- **2026-08-12 · Separate correctness-corpus load shape from capacity benchmarking** —
+  deep verification should exercise races and state invariants at the discovered
+  template's minimum legal/default shape; L1/L2 own saturation. The old hardcoded 8 GiB
+  shape reproduced the known CP wedge at 51 in-flight requests before completing, while
+  the bounded default-shape suite completed repeat-five and exposed three stable platform
+  failures without sacrificing lane health. Supported assertions remain fail-closed. ✅

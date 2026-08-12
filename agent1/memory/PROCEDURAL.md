@@ -57,6 +57,14 @@ bun agent1/run-verify.ts --lane agent1 --suite smoke --repeat 5             # re
   taken ~44s, so use the fixed 120s bound. Cleanup uses unique non-empty IDs,
   concurrent deletes, and a 15s client deadline; an unbounded serial cleanup can
   turn a corpus failure into a CP availability incident.
+- `verify/e2e-deep.sh` is a correctness corpus, not a capacity test. Discover a ready
+  lane template and use its legal default shape; repeating its races at a hardcoded
+  8 GiB shape reproduced the CP wedge at 51 in-flight requests. The runner must provide
+  the lane DB name and optional host alias, disabled share flows are explicit skips,
+  mutation calls are bounded, and cleanup is concurrent with a 15s deadline. Retain at
+  least 120 output lines in JSON because cleanup can otherwise push the failure summary
+  out of the log tail. A red deep verdict currently means the stable A5/A6/G2 platform
+  findings, not fixture or cleanup drift.
 
 ## Operate the lane
 
@@ -145,3 +153,7 @@ bun agent1/run-verify.ts --lane agent1 --suite smoke --repeat 5             # re
   `127.0.0.1:3000/health`, not systemd state alone. A graceful restart may itself
   wait for the 30s drain deadline; after recovery, prove public health plus a full
   create→exec→delete liveness and audit run-owned sandboxes by metadata.
+- Do not use a heavy fixed VM shape to make a correctness suite "deep". The live deep
+  script's parallel create/stop/delete races at 8 GiB drove in-flight requests from 13
+  to 51 while health stopped answering; the same assertions at the discovered template's
+  1 vCPU/1 GiB/5 GiB default completed repeat-five in 56–66s and left health green.

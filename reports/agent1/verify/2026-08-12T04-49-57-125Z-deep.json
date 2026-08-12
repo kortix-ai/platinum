@@ -1,0 +1,51 @@
+{
+  "lane": "agent1",
+  "suite": "deep",
+  "repeat": 1,
+  "startedAt": "2026-08-12T04:48:49.125Z",
+  "finishedAt": "2026-08-12T04:49:57.125Z",
+  "pass": 0,
+  "fail": 1,
+  "skipped": 0,
+  "flakes": {},
+  "results": [
+    {
+      "script": "verify/e2e-deep.sh",
+      "run": 1,
+      "status": "fail",
+      "exitCode": 1,
+      "durationSec": 68,
+      "tally": {
+        "pass": 40,
+        "fail": 4
+      },
+      "logTail": [
+        "  rm sbx sbx_01KZT4TXW8AFHFH5N3PKPK3TS7",
+        "  rm sbx sbx_01KZT4TXWKVRKSZZ4SAF087M6H",
+        "  rm sbx sbx_01KZT4TXZDBV9NA2BA6N6BJWBY",
+        "  rm sbx sbx_01KZT4TXZKCHW893H9PABB64VQ",
+        "  rm sbx sbx_01KZT4TY0CB8GME38JCVADJ2K4",
+        "  rm sbx sbx_01KZT4WEJQ7YMZM5QRXKBD130G",
+        "  rm sbx sbx_01KZT4TY12C7D2Z73SVX2JAN8Z",
+        "  rm sbx sbx_01KZT4TXYT47P355KE7HVJF6BM",
+        "  rm sbx sbx_01KZT4TY0JDS88DVG6PN5PKC8A",
+        "  rm sbx sbx_01KZT4WED7APYSSMFHEW8QG1AD",
+        "  rm sbx sbx_01KZT4WEDFSYGA6DVQ4DGV3EHW",
+        "  rm sbx sbx_01KZT4TY0PFVJN264ZY8M1WG77",
+        "  rm sbx sbx_01KZT4WED1F54SA3M140WKBJTH",
+        "  rm sbx sbx_01KZT4TXZCNCFP2APJ53WWF1VB",
+        "  rm sbx sbx_01KZT4TY0XVV2B1H357688Z6JR",
+        "  rm sbx sbx_01KZT4WEDMS99F5K81EQACF34M",
+        "  rm sbx sbx_01KZT4TXZNRHDYVE57D50YGGX7",
+        "  rm sbx sbx_01KZT4TXYSWKXAQ0NAE7HKP7T4",
+        "  rm sbx sbx_01KZT4TXZZF3FN5CY2EJYKD61K",
+        "  rm sbx sbx_01KZT4TY00JF0VQN58PV72QTD9",
+        "  rm sbx sbx_01KZT4WEDRHRJDGYDE53KMTX7Q",
+        "  rm sbx sbx_01KZT4TXZ3RVZNBXA813H7S36E",
+        "  rm sbx sbx_01KZT4TXW3RKQM2C7MHEPM4DAR",
+        "",
+        "curl: (35) LibreSSL SSL_connect: SSL_ERROR_SYSCALL in connection to 9991-01kzt4tfgrnnnf7e2qtn6srznp.eu-west.sbx-agent1.platinum.dev:443"
+      ]
+    }
+  ]
+}

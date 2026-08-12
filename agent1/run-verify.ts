@@ -20,9 +20,9 @@ const ROOT = new URL("..", import.meta.url).pathname.replace(/\/$/, "");
 // The agent1 harness holds credentials for agent1 ONLY. Other lanes are
 // listed so a human operator can use this runner too; the guardrail below
 // still health-probes the exact expected host before anything runs.
-type Lane = { api: string; cpSsh: string; sbxDomain: string };
+type Lane = { api: string; cpSsh: string; hostSsh?: string; dbName?: string; sbxDomain: string };
 const LANES: Record<string, Lane> = {
-  agent1: { api: "https://agent1-api.platinum.dev", cpSsh: "agent1-cp", sbxDomain: "sbx-agent1.platinum.dev" },
+  agent1: { api: "https://agent1-api.platinum.dev", cpSsh: "agent1-cp", hostSsh: "agent1-host", dbName: "platinum_agent1", sbxDomain: "sbx-agent1.platinum.dev" },
   dev: { api: "https://api-dev.platinum.dev", cpSsh: "dev-cp", sbxDomain: "sbx-dev.platinum.dev" },
   staging: { api: "https://api-staging.platinum.dev", cpSsh: "staging-cp", sbxDomain: "sbx-staging.platinum.dev" },
 };
@@ -114,6 +114,8 @@ const laneEnv = {
   PT_API_URL: lane.api,
   PT_CP_SSH: lane.cpSsh,
   CP_SSH: lane.cpSsh,
+  PT_HOST_SSH: lane.hostSsh,
+  PT_DB_NAME: lane.dbName ?? process.env.PT_DB_NAME,
   PT_SBX_DOMAIN: lane.sbxDomain,
   // The runner's documented token is enough for every lane-aware suite. Keep
   // accepting the older PT_ADMIN_TOK spelling inside scripts during migration.
@@ -169,7 +171,10 @@ for (let run = 1; run <= repeat; run++) {
       exitCode,
       durationSec,
       tally: parseTally(combined),
-      logTail: combined.trimEnd().split("\n").slice(-25),
+      // Deep suites often print a long bounded cleanup after their summary.
+      // Retain enough output that the actual failing assertions survive in the
+      // report instead of leaving only cleanup ids and a final curl warning.
+      logTail: combined.trimEnd().split("\n").slice(-120),
     });
     console.log(`  ${exitCode === 0 ? "✓" : "✗"} exit ${exitCode} in ${durationSec}s`);
   }

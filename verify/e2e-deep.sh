@@ -11,7 +11,7 @@
 #   - input validation (cpu=0, oversize metadata)
 #   - cleanup invariants (no orphan host_commands, no orphan volumes)
 #
-# We side-check via SSH to prod (CP box + a sandbox host) for the things
+# We side-check via SSH to the selected lane (CP box + a sandbox host) for the things
 # the API alone can't tell us.
 #
 # Required env:
@@ -21,8 +21,9 @@
 #   PT_API_URL     — default https://api.platinum.dev
 #   PT_CP_SSH      — default platinum-cp
 #   PT_HOST_SSH    — default pt-h1
-#   PT_TEMPLATE    — default kortix-computer
-#   PT_SMALL_TPL   — default pt-base
+#   PT_TEMPLATE    — explicit ready template name (otherwise discovered live)
+#   PT_DB_NAME     — selected lane's local Postgres database
+#   PT_HOST_SSH    — optional host alias for TAP side-checks
 #
 # Each finding prints ✓ (pass), ✗ (fail = bug), or ~ (skip).
 
@@ -31,12 +32,35 @@ set -uo pipefail
 API="${PT_API_URL:-https://api.platinum.dev}"
 TOK="${PT_ADMIN_TOK:?set PT_ADMIN_TOK}"
 CP_SSH="${PT_CP_SSH:-platinum-cp}"
-HOST_SSH="${PT_HOST_SSH:-pt-h1}"
-TPL="${PT_TEMPLATE:-kortix-computer}"
-SMALL_TPL="${PT_SMALL_TPL:-pt-base}"
+HOST_SSH="${PT_HOST_SSH:-}"
+DB_NAME="${PT_DB_NAME:?set PT_DB_NAME for the selected lane}"
 H="Authorization: Bearer $TOK"
 JSON="Content-Type: application/json"
 RUN="deep-$(date +%s)-$$"
+
+# Production-parallel cells need not carry production's historical fixtures.
+# Discover a ready template and use a shape that satisfies its declared minima.
+TEMPLATES=$(curl -fsSL -H "$H" "$API/v1/templates") || {
+  echo "cannot list ready templates from $API" >&2
+  exit 2
+}
+TPL="${PT_TEMPLATE:-$(printf '%s' "$TEMPLATES" | jq -r '[.[] | select(.state == "ready")][0].name // empty')}"
+[ -n "$TPL" ] || { echo "no ready template on $API (set PT_TEMPLATE explicitly)" >&2; exit 2; }
+template_field() {
+  local field="$1" fallback="$2"
+  printf '%s' "$TEMPLATES" | jq -r --arg name "$TPL" --arg field "$field" --argjson fallback "$fallback" \
+    '[.[] | select(.name == $name)][0][$field] // $fallback'
+}
+at_least() { [ "$1" -gt "$2" ] && printf '%s' "$1" || printf '%s' "$2"; }
+# This is a correctness corpus, not the capacity benchmark. Use the template's
+# legal default shape so repeated races do not manufacture 8 GiB durability
+# work per sandbox and wedge the CP before assertions can complete.
+TPL_CPU=$(at_least 1 "$(template_field defaultCpu 1)")
+TPL_RAM=$(at_least 128 "$(template_field defaultRamMb 1024)")
+TPL_DISK=$(at_least 2 "$(template_field defaultDiskGb 5)")
+
+SHARE_ENABLED=true
+[ "$(curl -sS -o /dev/null -w '%{http_code}' -H "$H" "$API/v1/sandboxes/nonexistent/share/get?path=x")" = 404 ] && SHARE_ENABLED=false
 
 PASS=0; FAIL=0; SKIPPED=0; declare -a FAILS=()
 ok()   { PASS=$((PASS+1));    printf "  \033[32m✓\033[0m %-60s  %s\n" "$1" "${2:-}"; }
@@ -48,8 +72,19 @@ declare -a SBX_TO_DEL=()
 declare -a VOL_TO_DEL=()
 cleanup() {
   hr "cleanup"
-  for s in "${SBX_TO_DEL[@]}"; do curl -fsSL -X DELETE -H "$H" "$API/v1/sandboxes/$s" >/dev/null 2>&1 && echo "  rm sbx $s" || true; done
-  for v in "${VOL_TO_DEL[@]}"; do curl -fsSL -X DELETE -H "$H" "$API/v1/volumes/$v"   >/dev/null 2>&1 && echo "  rm vol $v" || true; done
+  local -a pids=()
+  local id
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    (curl --max-time 15 -fsSL -X DELETE -H "$H" "$API/v1/sandboxes/$id" >/dev/null 2>&1 && echo "  rm sbx $id") &
+    pids+=("$!")
+  done < <(printf '%s\n' "${SBX_TO_DEL[@]}" | sed '/^$/d' | sort -u)
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    (curl --max-time 15 -fsSL -X DELETE -H "$H" "$API/v1/volumes/$id" >/dev/null 2>&1 && echo "  rm vol $id") &
+    pids+=("$!")
+  done < <(printf '%s\n' "${VOL_TO_DEL[@]}" | sed '/^$/d' | sort -u)
+  for id in "${pids[@]}"; do wait "$id" || true; done
 }
 trap cleanup EXIT
 
@@ -72,12 +107,8 @@ http_body_code() {
   local code; code=$(curl -sSL -o "$f" -w '%{http_code}' "$@")
   cat "$f"; echo "|||CODE=$code"; rm -f "$f"
 }
-PGPW="${PT_DB_PW:-}"
 psql_q() {
-  if [ -z "$PGPW" ]; then
-    PGPW=$(ssh "$CP_SSH" "sudo grep -oP 'DATABASE_URL=postgres://[^:]+:\K[^@]+' /etc/platinum.env" 2>/dev/null)
-  fi
-  ssh "$CP_SSH" "PGPASSWORD=$PGPW psql -U platinum_admin -d platinum -h 127.0.0.1 -A -t -F '|' -c \"$1\""
+  ssh "$CP_SSH" "sudo -u postgres psql -d '$DB_NAME' -A -t -F '|' -c \"$1\""
 }
 
 # ════════════════════════════════════════════════════════════════════
@@ -139,7 +170,7 @@ code=$(http_code -X POST -H "$H" -H "$JSON" -d '{not json at all' "$API/v1/sandb
 # ════════════════════════════════════════════════════════════════════
 hr "fixture: spawn one warm sandbox"
 resp=$(curl -sS -X POST -H "$H" -H "$JSON" \
-  -d "{\"template\":\"$TPL\",\"type\":\"persistent\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"metadata\":{\"e2e\":\"$RUN\"}}" \
+  -d "{\"template\":\"$TPL\",\"type\":\"persistent\",\"cpu\":$TPL_CPU,\"ram_mb\":$TPL_RAM,\"disk_gb\":$TPL_DISK,\"metadata\":{\"e2e\":\"$RUN\"}}" \
   "$API/v1/sandboxes")
 SBX=$(printf '%s' "$resp" | grep -oE 'sbx_[A-Z0-9]+' | head -1)
 [ -n "$SBX" ] || { echo "  spawn failed: $resp"; exit 1; }
@@ -233,7 +264,7 @@ HOST_ID=$(curl -sS -H "$H" "$API/v1/sandboxes/$SBX" | grep -oE '"hostId":"[^"]+"
 if [ -n "$HOST_ID" ]; then
   before=$(psql_q "SELECT cpu_allocated FROM hosts WHERE id='$HOST_ID'")
   resp=$(curl -sS -X POST -H "$H" -H "$JSON" \
-    -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"metadata\":{\"e2e\":\"cap-$RUN\"}}" \
+    -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":$TPL_CPU,\"ram_mb\":$TPL_RAM,\"disk_gb\":$TPL_DISK,\"metadata\":{\"e2e\":\"cap-$RUN\"}}" \
     "$API/v1/sandboxes")
   SBX_CAP=$(printf '%s' "$resp" | grep -oE 'sbx_[A-Z0-9]+' | head -1)
   if [ -n "$SBX_CAP" ]; then
@@ -243,10 +274,10 @@ if [ -n "$HOST_ID" ]; then
     sbx_host=$(psql_q "SELECT host_id FROM sandboxes WHERE id='$SBX_CAP'")
     if [ "$sbx_host" = "$HOST_ID" ]; then
       delta=$((after - before))
-      if [ "$delta" -ge 4 ] && [ "$delta" -le 80 ]; then  # 4 raw * overcommit (1..20)
+      if [ "$delta" -ge "$TPL_CPU" ] && [ "$delta" -le $((TPL_CPU * 20)) ]; then
         ok "17. spawn bumps host.cpu_allocated" "Δ=$delta cpu"
       else
-        nope "17. spawn bumps host.cpu_allocated" "Δ=$delta (expected 4-80)"
+        nope "17. spawn bumps host.cpu_allocated" "Δ=$delta (expected $TPL_CPU-$((TPL_CPU * 20)))"
       fi
     else
       skip "17. spawn bumps host.cpu_allocated (same host)" "landed elsewhere"
@@ -270,7 +301,7 @@ if [ -n "${SBX_CAP:-}" ] && [ -n "${sbx_host:-}" ]; then
     [ "$after" -lt "$before" ] && break
   done
   delta=$((before - after))
-  if [ "$delta" -ge 4 ]; then
+  if [ "$delta" -ge "$TPL_CPU" ]; then
     ok "18. delete drops host.cpu_allocated" "Δ=$delta cpu (${i}s) on $sbx_host"
   else
     nope "18. delete drops host.cpu_allocated" "Δ=$delta (after $((i*2))s) — capacity LEAK"
@@ -282,7 +313,7 @@ if [ -n "$HOST_ID" ]; then
   baseline=$(psql_q "SELECT cpu_allocated FROM hosts WHERE id='$HOST_ID'")
   declare -a burst=()
   for i in 1 2 3 4 5; do
-    s=$(curl -sS -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"metadata\":{\"e2e\":\"leak-$RUN-$i\"}}" "$API/v1/sandboxes" | grep -oE 'sbx_[A-Z0-9]+' | head -1)
+    s=$(curl -sS -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":$TPL_CPU,\"ram_mb\":$TPL_RAM,\"disk_gb\":$TPL_DISK,\"metadata\":{\"e2e\":\"leak-$RUN-$i\"}}" "$API/v1/sandboxes" | grep -oE 'sbx_[A-Z0-9]+' | head -1)
     [ -n "$s" ] && burst+=("$s") && SBX_TO_DEL+=("$s")
   done
   for s in "${burst[@]}"; do curl -sS -X DELETE -H "$H" "$API/v1/sandboxes/$s" >/dev/null; SBX_TO_DEL=("${SBX_TO_DEL[@]/$s}"); done
@@ -306,7 +337,7 @@ hr "E. race conditions"
 
 # 20. 5 parallel /delete on the SAME sandbox → at most one 200, others 4xx
 resp=$(curl -sS -X POST -H "$H" -H "$JSON" \
-  -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"metadata\":{\"e2e\":\"raceA-$RUN\"}}" \
+  -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":$TPL_CPU,\"ram_mb\":$TPL_RAM,\"disk_gb\":$TPL_DISK,\"metadata\":{\"e2e\":\"raceA-$RUN\"}}" \
   "$API/v1/sandboxes")
 RA=$(printf '%s' "$resp" | grep -oE 'sbx_[A-Z0-9]+' | head -1)
 if [ -n "$RA" ]; then
@@ -314,7 +345,7 @@ if [ -n "$RA" ]; then
   declare -a CODES=()
   for i in 1 2 3 4 5; do
     f=$(mktemp); echo "$f" >> /tmp/.race-$RUN.tmp
-    ( http_code -X DELETE -H "$H" "$API/v1/sandboxes/$RA" > "$f" ) &
+  ( http_code --max-time 120 -X DELETE -H "$H" "$API/v1/sandboxes/$RA" > "$f" ) &
   done
   wait
   total_200=0; total_4xx=0; total_other=0
@@ -338,7 +369,7 @@ fi
 
 # 21. 5 parallel /stop on the same RUNNING sandbox → at most one wins gracefully
 resp=$(curl -sS -X POST -H "$H" -H "$JSON" \
-  -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"metadata\":{\"e2e\":\"raceB-$RUN\"}}" \
+  -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":$TPL_CPU,\"ram_mb\":$TPL_RAM,\"disk_gb\":$TPL_DISK,\"metadata\":{\"e2e\":\"raceB-$RUN\"}}" \
   "$API/v1/sandboxes")
 RB=$(printf '%s' "$resp" | grep -oE 'sbx_[A-Z0-9]+' | head -1)
 if [ -n "$RB" ]; then
@@ -346,7 +377,7 @@ if [ -n "$RB" ]; then
   wait_for_state "$RB" running 60
   for i in 1 2 3 4 5; do
     f=$(mktemp); echo "$f" >> /tmp/.stop-$RUN.tmp
-    ( http_code -X POST -H "$H" "$API/v1/sandboxes/$RB/stop" > "$f" ) &
+    ( http_code --max-time 120 -X POST -H "$H" "$API/v1/sandboxes/$RB/stop" > "$f" ) &
   done
   wait
   s_200=0; s_409=0; s_other=0
@@ -371,7 +402,7 @@ fi
 declare -a burst_files=()
 for i in $(seq 1 20); do
   f=$(mktemp); burst_files+=("$f")
-  ( curl -sS -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"metadata\":{\"e2e\":\"b20-$RUN-$i\"}}" "$API/v1/sandboxes" > "$f" ) &
+  ( curl --max-time 120 -sS -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":$TPL_CPU,\"ram_mb\":$TPL_RAM,\"disk_gb\":$TPL_DISK,\"metadata\":{\"e2e\":\"b20-$RUN-$i\"}}" "$API/v1/sandboxes" > "$f" ) &
 done
 wait
 b_ok=0; b_429=0; b_503=0; b_other=0
@@ -412,18 +443,21 @@ fi
 rm -f /tmp/big-$RUN.bin /tmp/back-$RUN.bin
 
 # 24. share PUT 10 MB to virtio-fs, GET back, bytewise equal
-dd if=/dev/urandom of=/tmp/share-$RUN.bin bs=1M count=$SIZE_MB 2>/dev/null
-orig_hash=$(shasum -a 256 /tmp/share-$RUN.bin | awk '{print $1}')
-http_code -X POST -H "$H" --data-binary @/tmp/share-$RUN.bin "$API/v1/sandboxes/$SBX/share/put?path=big-$RUN.bin" > /tmp/scode.tmp
-scode=$(cat /tmp/scode.tmp); rm /tmp/scode.tmp
-curl -sS -H "$H" "$API/v1/sandboxes/$SBX/share/get?path=big-$RUN.bin" -o /tmp/share-back-$RUN.bin
-back_hash=$(shasum -a 256 /tmp/share-back-$RUN.bin 2>/dev/null | awk '{print $1}')
-if [ "$scode" = "200" ] && [ "$orig_hash" = "$back_hash" ]; then
-  ok "24. share PUT/GET ${SIZE_MB}MB roundtrip" "sha256 match"
+if [ "$SHARE_ENABLED" = false ]; then
+  skip "24. share PUT/GET ${SIZE_MB}MB roundtrip" "share feature disabled"
 else
-  nope "24. share PUT/GET ${SIZE_MB}MB roundtrip" "s=$scode orig=${orig_hash:0:12} back=${back_hash:0:12}"
+  dd if=/dev/urandom of=/tmp/share-$RUN.bin bs=1M count=$SIZE_MB 2>/dev/null
+  orig_hash=$(shasum -a 256 /tmp/share-$RUN.bin | awk '{print $1}')
+  scode=$(http_code -X POST -H "$H" --data-binary @/tmp/share-$RUN.bin "$API/v1/sandboxes/$SBX/share/put?path=big-$RUN.bin")
+  curl -sS -H "$H" "$API/v1/sandboxes/$SBX/share/get?path=big-$RUN.bin" -o /tmp/share-back-$RUN.bin
+  back_hash=$(shasum -a 256 /tmp/share-back-$RUN.bin 2>/dev/null | awk '{print $1}')
+  if [ "$scode" = "200" ] && [ "$orig_hash" = "$back_hash" ]; then
+    ok "24. share PUT/GET ${SIZE_MB}MB roundtrip" "sha256 match"
+  else
+    nope "24. share PUT/GET ${SIZE_MB}MB roundtrip" "s=$scode orig=${orig_hash:0:12} back=${back_hash:0:12}"
+  fi
+  rm -f /tmp/share-$RUN.bin /tmp/share-back-$RUN.bin
 fi
-rm -f /tmp/share-$RUN.bin /tmp/share-back-$RUN.bin
 
 # 25. NUL in files path → 400 (real injection vector unlike `..` which just
 #     resolves to a guest absolute path; the guest IS the security boundary).
@@ -436,11 +470,15 @@ fi
 
 # 26. share path traversal: `..` escapes share root (HIGHER stakes — share
 #     root is host-mirrored). Either 400 or 404-after-sanitisation is OK.
-code=$(http_code -H "$H" "$API/v1/sandboxes/$SBX/share/get?path=../etc/passwd")
-if [ "$code" = "400" ] || [ "$code" = "404" ]; then
-  ok "26. share '..' traversal rejected/sanitised" "code=$code"
+if [ "$SHARE_ENABLED" = false ]; then
+  skip "26. share '..' traversal rejected/sanitised" "share feature disabled"
 else
-  nope "26. share '..' traversal" "got $code (escaped share root?)"
+  code=$(http_code -H "$H" "$API/v1/sandboxes/$SBX/share/get?path=../etc/passwd")
+  if [ "$code" = "400" ] || [ "$code" = "404" ]; then
+  ok "26. share '..' traversal rejected/sanitised" "code=$code"
+  else
+    nope "26. share '..' traversal" "got $code (escaped share root?)"
+  fi
 fi
 
 # 27. read non-existent file → 404
@@ -454,7 +492,7 @@ hr "G. network cleanup"
 
 # 28. spawn → IP+TAP exist on host. Then delete → IP+TAP gone within 30s.
 resp=$(curl -sS -X POST -H "$H" -H "$JSON" \
-  -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"metadata\":{\"e2e\":\"net-$RUN\"}}" \
+  -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":$TPL_CPU,\"ram_mb\":$TPL_RAM,\"disk_gb\":$TPL_DISK,\"metadata\":{\"e2e\":\"net-$RUN\"}}" \
   "$API/v1/sandboxes")
 NET_SBX=$(printf '%s' "$resp" | grep -oE 'sbx_[A-Z0-9]+' | head -1)
 if [ -n "$NET_SBX" ]; then
@@ -462,22 +500,24 @@ if [ -n "$NET_SBX" ]; then
   wait_for_state "$NET_SBX" running 60
   ip=$(curl -sS -H "$H" "$API/v1/sandboxes/$NET_SBX" | grep -oE '"internal[Ii]p":"[^"]+"|"internal_ip":"[^"]+"' | head -1 | cut -d'"' -f4)
   hid=$(curl -sS -H "$H" "$API/v1/sandboxes/$NET_SBX" | grep -oE '"hostId":"[^"]+"|"host_id":"[^"]+"' | head -1 | cut -d'"' -f4)
-  # pick the host ssh alias based on host_id (heuristic via region or just try both)
-  for H_TRY in pt-h1 pt-h2; do
-    found=$(ssh "$H_TRY" "sudo ip -br addr | grep -c '$ip' 2>/dev/null" 2>/dev/null || echo 0)
-    [ "$found" -gt 0 ] && break
-  done
-  # actually the IP lives inside the guest; on host the TAP exists. Check tuntap.
-  tap_count_before=$(ssh "$H_TRY" "sudo ip tuntap show 2>/dev/null | grep -c 'pt-'" 2>/dev/null || echo 0)
-  echo "  baseline tuntap on $H_TRY: $tap_count_before  guest_ip=$ip"
+  # The runner provides a lane-scoped host alias. In a multi-host cell the
+  # sandbox may land elsewhere, so this remains a safe aggregate leak check.
+  if [ -n "$HOST_SSH" ]; then
+    tap_count_before=$(ssh "$HOST_SSH" "sudo ip tuntap show 2>/dev/null | grep -c 'pt-'" 2>/dev/null || echo 0)
+    echo "  baseline tuntap on $HOST_SSH: $tap_count_before  guest_ip=$ip"
+  fi
   curl -sS -X DELETE -H "$H" "$API/v1/sandboxes/$NET_SBX" >/dev/null
   SBX_TO_DEL=("${SBX_TO_DEL[@]/$NET_SBX}")
   sleep 5
-  tap_count_after=$(ssh "$H_TRY" "sudo ip tuntap show 2>/dev/null | grep -c 'pt-'" 2>/dev/null || echo 0)
-  if [ "$tap_count_after" -le "$tap_count_before" ]; then
-    ok "28. delete → TAP count not growing" "before=$tap_count_before after=$tap_count_after"
+  if [ -z "$HOST_SSH" ]; then
+    skip "28. delete → TAP count not growing" "no lane host SSH alias"
   else
-    nope "28. delete → TAP count not growing" "before=$tap_count_before after=$tap_count_after (TAP LEAK)"
+    tap_count_after=$(ssh "$HOST_SSH" "sudo ip tuntap show 2>/dev/null | grep -c 'pt-'" 2>/dev/null || echo 0)
+    if [ "$tap_count_after" -le "$tap_count_before" ]; then
+      ok "28. delete → TAP count not growing" "before=$tap_count_before after=$tap_count_after"
+    else
+      nope "28. delete → TAP count not growing" "before=$tap_count_before after=$tap_count_after (TAP LEAK)"
+    fi
   fi
 fi
 
@@ -694,7 +734,17 @@ if [ -n "$URL" ]; then
   http_code -X PUT -H "$H" --data-binary "hello-from-exposed" "$API/v1/sandboxes/$SBX/files?path=/tmp/index.html" >/dev/null
   # Hit it externally
   sleep 1
-  ext=$(curl -sSk --max-time 10 "$URL/index.html")
+  # `/expose` returns a signed URL with `?t=...`. Appending a path after the
+  # query corrupts the token (`?t=token/index.html`) and manufactures a TLS/
+  # reachability failure. Insert the path before the existing query.
+  url_base=${URL%%\?*}
+  url_query=${URL#*\?}
+  if [ "$url_query" = "$URL" ]; then
+    marker_url="${url_base%/}/index.html"
+  else
+    marker_url="${url_base%/}/index.html?$url_query"
+  fi
+  ext=$(curl -sSk --max-time 10 "$marker_url")
   if [ "$ext" = "hello-from-exposed" ]; then
     ok "41. exposed URL externally reachable" "got expected body"
   elif printf '%s' "$ext" | grep -q "hello-from-exposed"; then
@@ -710,7 +760,7 @@ fi
 declare -a CLAIM_FILES=()
 for i in 1 2 3 4 5; do
   f=$(mktemp); CLAIM_FILES+=("$f")
-  ( curl -sS -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"metadata\":{\"e2e\":\"claim-$RUN-$i\"}}" "$API/v1/sandboxes" > "$f" ) &
+  ( curl -sS -X POST -H "$H" -H "$JSON" -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":$TPL_CPU,\"ram_mb\":$TPL_RAM,\"disk_gb\":$TPL_DISK,\"metadata\":{\"e2e\":\"claim-$RUN-$i\"}}" "$API/v1/sandboxes" > "$f" ) &
 done
 wait
 declare -a CLAIM_IDS=()
@@ -729,34 +779,42 @@ fi
 
 # 43. share — host PUT immediately visible inside guest via exec
 SH_KEY="visible-from-guest-$RUN"
-http_code -X POST -H "$H" --data-binary "$SH_KEY" "$API/v1/sandboxes/$SBX/share/put?path=visibility-test.txt" >/dev/null
-sleep 1
-guest_read=$(curl -sS -X POST -H "$H" -H "$JSON" \
-  -d '{"cmd":["cat","/mnt/pt-share/visibility-test.txt"],"timeout_ms":5000}' \
-  "$API/v1/sandboxes/$SBX/exec")
-if printf '%s' "$guest_read" | grep -q "$SH_KEY"; then
-  ok "43. share host→guest visibility (virtio-fs)" "guest reads what host wrote"
+if [ "$SHARE_ENABLED" = false ]; then
+  skip "43. share host→guest visibility (virtio-fs)" "share feature disabled"
 else
-  nope "43. share host→guest visibility" "guest=$(echo $guest_read | head -c100)"
+  http_code -X POST -H "$H" --data-binary "$SH_KEY" "$API/v1/sandboxes/$SBX/share/put?path=visibility-test.txt" >/dev/null
+  sleep 1
+  guest_read=$(curl -sS -X POST -H "$H" -H "$JSON" \
+    -d '{"cmd":["cat","/mnt/pt-share/visibility-test.txt"],"timeout_ms":5000}' \
+    "$API/v1/sandboxes/$SBX/exec")
+  if printf '%s' "$guest_read" | grep -q "$SH_KEY"; then
+  ok "43. share host→guest visibility (virtio-fs)" "guest reads what host wrote"
+  else
+    nope "43. share host→guest visibility" "guest=$(echo $guest_read | head -c100)"
+  fi
 fi
 
 # 44. share — guest writes via exec, host reads via /share/get
 GUEST_KEY="written-by-guest-$RUN"
-curl -sS -X POST -H "$H" -H "$JSON" \
-  -d "{\"cmd\":[\"sh\",\"-c\",\"echo -n '$GUEST_KEY' > /mnt/pt-share/from-guest.txt\"],\"timeout_ms\":5000}" \
-  "$API/v1/sandboxes/$SBX/exec" >/dev/null
-sleep 1
-host_read=$(curl -sS -H "$H" "$API/v1/sandboxes/$SBX/share/get?path=from-guest.txt")
-if [ "$host_read" = "$GUEST_KEY" ]; then
-  ok "44. share guest→host visibility (virtio-fs)" "host reads what guest wrote"
+if [ "$SHARE_ENABLED" = false ]; then
+  skip "44. share guest→host visibility (virtio-fs)" "share feature disabled"
 else
-  nope "44. share guest→host visibility" "host=$host_read"
+  curl -sS -X POST -H "$H" -H "$JSON" \
+    -d "{\"cmd\":[\"sh\",\"-c\",\"echo -n '$GUEST_KEY' > /mnt/pt-share/from-guest.txt\"],\"timeout_ms\":5000}" \
+    "$API/v1/sandboxes/$SBX/exec" >/dev/null
+  sleep 1
+  host_read=$(curl -sS -H "$H" "$API/v1/sandboxes/$SBX/share/get?path=from-guest.txt")
+  if [ "$host_read" = "$GUEST_KEY" ]; then
+  ok "44. share guest→host visibility (virtio-fs)" "host reads what guest wrote"
+  else
+    nope "44. share guest→host visibility" "host=$host_read"
+  fi
 fi
 
 # 45. metadata round-trip with special chars (emoji, quotes, slashes)
 META='{"name":"e2e-special","emoji":"🚀","quote":"she said \"hi\"","path":"/a/b/c"}'
 sr=$(curl -sS -X POST -H "$H" -H "$JSON" \
-  -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"metadata\":$META}" \
+  -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":$TPL_CPU,\"ram_mb\":$TPL_RAM,\"disk_gb\":$TPL_DISK,\"metadata\":$META}" \
   "$API/v1/sandboxes")
 MS=$(printf '%s' "$sr" | grep -oE 'sbx_[A-Z0-9]+' | head -1)
 if [ -n "$MS" ]; then
