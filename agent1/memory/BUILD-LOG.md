@@ -300,3 +300,36 @@ evidence: before `reports/agent1/bench/2026-08-12T01-33-25-904Z-physical-host-lo
 after `2026-08-12T02-36-04-511Z`, `02-41-13-384Z`, `02-46-32-674Z`, and post-fix
 `03-07-33-174Z-physical-host-loss.json`; negative guard `02-58-10-841Z`; commits
 `dc23fca1`, `3db3b62f`, `32b917d4`; deployed exact CP SHA `git:dc23fca1bdc8`.
+
+### 2026-08-12 06:25 · Hardened the first repeat-five verification slice and reproduced the CP wedge class
+what: ran the lane-aware smoke suite five times unchanged. All five were identically
+red (2 pass / 24 fail) because the script assumed prod-only `kortix-computer`/`pt-base`
+fixtures, fixed resource shapes, and enabled signup/share/volume routes, then cascaded
+empty sandbox ids into false 404s. Made the suite discover a ready lane template and its
+minimum shape, use portable shell run-code, skip only explicitly disabled surfaces,
+issue restore/archive mutations exactly once, require all ten below-knee creates, and
+bound/parallelize cleanup. The first corrected run was 22/0 but its old duplicate
+restore/unbounded cleanup wedged the active CP: health timed out with 68 in-flight while
+RSS stayed ~0.21 GiB and CPU low. Recovered agent1 with a controlled service restart and
+proved public liveness. The first repeat-five challenger then flaked once at pause; host
+logs showed the remote S3 stop snapshot took ~44s, exceeding the corpus's 30s assumption,
+so both stop waits now use the existing 120s operation bound. Repeated the full fixed
+sequence and deleted six exact run-owned sandboxes stranded by the earlier wedge.
+why: objective #1 requires a release corpus that distinguishes actual platform failures
+from stale fixtures and timing guesses, without retries. The verifier itself must also
+be unable to cause or conceal an availability incident.
+outcome: kept. Final five verdicts were pass/pass/pass/pass/pass; every run passed all
+22 supported flows with zero failures and explicitly skipped the same 9 disabled flows.
+Durations were 60/87/76/63/71s; every below-knee burst created 10/10. Public `/health`,
+direct CP health, and independent create→exec→delete liveness passed; both hosts were
+ready and the post-cleanup audit found zero active sandboxes. Objective #1 remains open
+for the other suites. The live active/listening-but-wedged reproduction raises the CP
+watchdog objective with a current signature.
+evidence: before `reports/agent1/verify/2026-08-12T03-35-10-716Z-smoke.json` (0/5
+script passes; every run 2/24); first corrected green
+`2026-08-12T04-00-33-203Z-smoke.json`; retained flake
+`2026-08-12T04-11-49-629Z-smoke.json` (pass/fail/pass/pass/pass); final
+`2026-08-12T04-24-55-656Z-smoke.json` (5/5, no flakes). Commands:
+`PT_TOKEN=$(bash infra/env.sh get agent1 ADMIN_TOKEN) bun agent1/run-verify.ts --lane
+agent1 --suite smoke --repeat 5` and the same token with
+`bun agent1/bench/run.ts --lane agent1 --layer liveness`; commit this cycle.

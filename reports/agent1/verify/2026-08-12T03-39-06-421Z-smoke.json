@@ -1,0 +1,51 @@
+{
+  "lane": "agent1",
+  "suite": "smoke",
+  "repeat": 1,
+  "startedAt": "2026-08-12T03:35:58.421Z",
+  "finishedAt": "2026-08-12T03:39:06.421Z",
+  "pass": 0,
+  "fail": 1,
+  "skipped": 0,
+  "flakes": {},
+  "results": [
+    {
+      "script": "verify/e2e-30.sh",
+      "run": 1,
+      "status": "fail",
+      "exitCode": 1,
+      "durationSec": 188,
+      "tally": {
+        "pass": 2,
+        "fail": 24
+      },
+      "logTail": [
+        "    - 5. cold-boot spawn (inline-2ef57858e5ddb904): {\"error\":\"ram_mb=256 is below the template minimum (1024)\",\"template\":\"inline-2ef57858e5ddb904\",\"requested\":256,\"minimum\":1024,\"code\":\"bad_request\"}",
+        "    - 6. spawn with volume cold-attach: volume create failed: {\"error\":\"no such route\",\"code\":\"not_found\"}",
+        "    - 8. spawn invalid region → 503: got 400",
+        "    - 10. get sandbox by id: {\"error\":\"no such route\",\"code\":\"not_found\"}",
+        "    - 11. list state=running (cross-org): no running rows in: []",
+        "    - 12. exec command: {\"error\":\"no such route\",\"code\":\"not_found\"}",
+        "    - 13. run-code python: {\"error\":\"no such route\",\"code\":\"not_found\"}",
+        "    - 14. files write/read/list/delete: w=404 r='{\"error\":\"no such route\",\"code' d=404",
+        "    - 15. share put/get/list (virtio-fs): p=404 g='{\"error\":\"no such route\",\"code'",
+        "    - 16. ssh key inject + verify: sk=404 verify={\"error\":\"no such route\",\"code\":\"not_found\"}",
+        "    - 17. expose port → URL minted: {\"error\":\"no such route\",\"code\":\"not_found\"}",
+        "    -   fixture: lifecycle sbx running: spawn failed: {\"error\":\"ram_mb=256 is below the template minimum (1024)\",\"template\":\"inline-2ef57858e5ddb904\",\"requested\":256,\"minimum\":1024,\"code\":\"bad_request\"}",
+        "    - 18. stop → stopped: {\"error\":\"no such route\",\"code\":\"not_found\"}",
+        "    - 19. start → running: {\"error\":\"no such route\",\"code\":\"not_found\"}",
+        "    - 20. pause/resume cycle: paused= resume={\"error\":\"no such route\",\"code\":\"not_found\"}",
+        "    - 21. fork → new sandbox: {\"error\":\"no such route\",\"code\":\"not_found\"}",
+        "    - 22. delete sandbox: code=404 resp={\"error\":\"no such route\",\"code\":\"not_found\"}",
+        "    - 23. snapshot + restore: {\"error\":\"no such route\",\"code\":\"not_found\"}",
+        "    - 24. archive → archived: {\"error\":\"ram_mb=256 is below the template minimum (1024)\",\"template\":\"inline-2ef57858e5ddb904\",\"requested\":256,\"minimum\":1024,\"code\":\"bad_request\"}",
+        "    - 26. create volume (no sandbox): {\"error\":\"no such route\",\"code\":\"not_found\"}",
+        "    - 27. create + auto-attach: spawn failed: {\"error\":\"disk_gb=4 is below the template minimum (5)\",\"template\":\"inline-2ef57858e5ddb904\",\"requested\":4,\"minimum\":5,\"code\":\"bad_request\"}",
+        "    - 30. concurrent 10-spawn burst: ok=0 cap429=0 other=10",
+        "",
+        "",
+        "\u001b[1m── cleanup ──\u001b[0m"
+      ]
+    }
+  ]
+}

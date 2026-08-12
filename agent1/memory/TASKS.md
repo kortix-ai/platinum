@@ -36,6 +36,13 @@ Source of truth for everything Marko asked + build status. Update continuously.
 - 🔨 Wire harness/adversary/goal prompts to the full document-everything protocol
 
 ## Open findings (from the loop, ranked) — mirror of .kortix/memory/agent1/objectives.md
+- ✅ First verification-corpus target hardened: lane-aware smoke now passes 5/5
+  identical agent1 runs (22 supported flows/run, 0 failures, no flakes); deterministic
+  fixture drift, duplicate mutations, unbounded cleanup, and the 30s S3-stop timing
+  assumption fixed. Remaining suites still need the same repeat-5 treatment.
+- ⏳ CP watchdog now has fresh live evidence: the pre-fix smoke cleanup wedged an
+  active/listening CP at 68 in-flight requests until controlled restart; port fault
+  injection and add WatchdogSec/sd_notify rather than relying on `Restart=always`.
 - ✅ stop_start "bug" was a benchmark measurement error (REST wants query params) — fixed + guarded (cycle 1)
 - ✅ Post-saturation recovery failure → root-caused to ext4 full-copy → fixed with XFS reflink; knee 12→24/s (cycles 2–5)
 - ✅ C1/F2 physical-host loss: second protected host + CAS-portable template; real metal power-off restored signed bytes on survivor (RTO 620.1s / RPO 5.5s)

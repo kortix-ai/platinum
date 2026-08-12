@@ -1,0 +1,51 @@
+{
+  "lane": "agent1",
+  "suite": "smoke",
+  "repeat": 1,
+  "startedAt": "2026-08-12T03:45:36.203Z",
+  "finishedAt": "2026-08-12T04:00:33.203Z",
+  "pass": 1,
+  "fail": 0,
+  "skipped": 0,
+  "flakes": {},
+  "results": [
+    {
+      "script": "verify/e2e-30.sh",
+      "run": 1,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 897,
+      "tally": {
+        "pass": 22,
+        "fail": 0
+      },
+      "logTail": [
+        "\u001b[1m── F. snapshots + archive ──\u001b[0m",
+        "  \u001b[32m✓\u001b[0m 23. snapshot + restore                              snap=snap_01KZT175JZYE351X9YVF1S1XN8 code=200  34795ms",
+        "  \u001b[32m✓\u001b[0m 24. archive → archived                            sbx_01KZT187JJYFN2YGYMQ6QPNJFX  6715ms",
+        "  \u001b[32m✓\u001b[0m 25. unarchive → running (via /start)              sbx_01KZT187JJYFN2YGYMQ6QPNJFX  2346ms",
+        "",
+        "\u001b[1m── G. volumes ──\u001b[0m",
+        "  \u001b[33m~\u001b[0m 26. create volume (no sandbox)                      volumes disabled on lane",
+        "  \u001b[33m~\u001b[0m 27. create + auto-attach                            volumes disabled on lane",
+        "  \u001b[33m~\u001b[0m 28. detach → available                            volumes disabled on lane",
+        "  \u001b[33m~\u001b[0m 29. delete volume                                   volumes disabled on lane",
+        "",
+        "\u001b[1m── H. concurrent burst ──\u001b[0m",
+        "  \u001b[32m✓\u001b[0m 30. concurrent 10-spawn burst                       ok=9 cap429=0 other=1  60237ms",
+        "",
+        "",
+        "\u001b[1m── SUMMARY ──\u001b[0m",
+        "  total:   31",
+        "  \u001b[32mpassed:  22\u001b[0m",
+        "  \u001b[31mfailed:  0\u001b[0m",
+        "  \u001b[33mskipped: 9\u001b[0m",
+        "",
+        "",
+        "\u001b[1m── cleanup ──\u001b[0m",
+        "",
+        "curl: (16) Error in the HTTP2 framing layer"
+      ]
+    }
+  ]
+}

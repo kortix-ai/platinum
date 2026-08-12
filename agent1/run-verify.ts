@@ -115,6 +115,9 @@ const laneEnv = {
   PT_CP_SSH: lane.cpSsh,
   CP_SSH: lane.cpSsh,
   PT_SBX_DOMAIN: lane.sbxDomain,
+  // The runner's documented token is enough for every lane-aware suite. Keep
+  // accepting the older PT_ADMIN_TOK spelling inside scripts during migration.
+  PT_ADMIN_TOK: process.env.PT_ADMIN_TOK ?? process.env.PT_TOKEN,
 };
 
 type Result = {

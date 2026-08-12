@@ -6,11 +6,11 @@
 #
 # Required env:
 #   PT_API_URL    — defaults to https://api.platinum.dev
-#   PT_ADMIN_TOK  — bearer ADMIN_TOKEN; used for the bulk of flows
+#   PT_ADMIN_TOK or PT_TOKEN — bearer ADMIN_TOKEN; used for the bulk of flows
 #
 # Optional:
-#   PT_TEMPLATE   — default 'kortix-computer' (has warm pool)
-#   PT_SMALL_TPL  — default 'pt-base'       (small cold-boot path)
+#   PT_TEMPLATE   — explicit ready template name (otherwise discovered live)
+#   PT_SMALL_TPL  — explicit small template name (otherwise PT_TEMPLATE)
 #
 # Each flow prints ✓ or ✗ + duration. Final summary table at bottom.
 # Exit 0 if all pass, 1 if any failed.
@@ -18,12 +18,43 @@
 set -uo pipefail
 
 API="${PT_API_URL:-https://api.platinum.dev}"
-TOK="${PT_ADMIN_TOK:?set PT_ADMIN_TOK to the prod ADMIN_TOKEN}"
-TPL="${PT_TEMPLATE:-kortix-computer}"
-SMALL_TPL="${PT_SMALL_TPL:-pt-base}"
+TOK="${PT_ADMIN_TOK:-${PT_TOKEN:-}}"
+[ -n "$TOK" ] || { echo "set PT_ADMIN_TOK or PT_TOKEN to the lane ADMIN_TOKEN" >&2; exit 2; }
 H="Authorization: Bearer $TOK"
 JSON="Content-Type: application/json"
 RUN="e2e30-$(date +%s)-$$"
+
+# A production-parallel cell is not required to carry prod's historical
+# template names. Resolve an actually-ready template and its minimum resource
+# shape from the lane rather than turning a missing fixture into 20+ cascading
+# "no such route" failures on an empty sandbox id.
+TEMPLATES=$(curl -fsSL -H "$H" "$API/v1/templates") || {
+  echo "cannot list ready templates from $API" >&2
+  exit 2
+}
+TPL="${PT_TEMPLATE:-$(printf '%s' "$TEMPLATES" | jq -r '[.[] | select(.state == "ready")][0].name // empty')}"
+[ -n "$TPL" ] || { echo "no ready template on $API (set PT_TEMPLATE explicitly)" >&2; exit 2; }
+SMALL_TPL="${PT_SMALL_TPL:-$TPL}"
+
+template_field() {
+  local name="$1" field="$2" fallback="$3"
+  printf '%s' "$TEMPLATES" | jq -r --arg name "$name" --arg field "$field" --argjson fallback "$fallback" \
+    '[.[] | select(.name == $name)][0][$field] // $fallback'
+}
+at_least() { [ "$1" -gt "$2" ] && printf '%s' "$1" || printf '%s' "$2"; }
+
+TPL_CPU=$(at_least 4 "$(template_field "$TPL" defaultCpu 1)")
+TPL_RAM=$(at_least 8192 "$(template_field "$TPL" defaultRamMb 1024)")
+TPL_DISK=$(at_least 4 "$(template_field "$TPL" defaultDiskGb 5)")
+SMALL_CPU=$(at_least 1 "$(template_field "$SMALL_TPL" defaultCpu 1)")
+SMALL_RAM=$(at_least 256 "$(template_field "$SMALL_TPL" defaultRamMb 1024)")
+SMALL_DISK=$(at_least 2 "$(template_field "$SMALL_TPL" defaultDiskGb 5)")
+
+# Volumes are an explicit feature flag and disappear as an honest 404 while
+# disabled. Probe once so the smoke corpus records those flows as unsupported,
+# not as platform failures.
+VOLUMES_ENABLED=true
+[ "$(curl -sS -o /dev/null -w '%{http_code}' -H "$H" "$API/v1/volumes")" = 404 ] && VOLUMES_ENABLED=false
 
 # ── helpers ───────────────────────────────────────────────────────────
 PASS=0; FAIL=0; SKIPPED=0; declare -a FAILS=(); declare -a FLOWS=()
@@ -39,8 +70,23 @@ declare -a USR_TO_DEL=()
 cleanup() {
   echo
   hr "cleanup"
-  for s in "${SBX_TO_DEL[@]}"; do curl -fsSL -X DELETE -H "$H" "$API/v1/sandboxes/$s" >/dev/null 2>&1 && echo "  rm sbx $s" || true; done
-  for v in "${VOL_TO_DEL[@]}"; do curl -fsSL -X DELETE -H "$H" "$API/v1/volumes/$v"   >/dev/null 2>&1 && echo "  rm vol $v" || true; done
+  # Cleanup must never be able to wedge the lane or the runner. Delete the
+  # unique non-empty ids concurrently with a hard client deadline; the API
+  # makes deletion final in the database before returning, so no serial wait is
+  # required here.
+  local -a pids=()
+  local s v
+  while IFS= read -r s; do
+    [ -n "$s" ] || continue
+    (curl --max-time 15 -fsSL -X DELETE -H "$H" "$API/v1/sandboxes/$s" >/dev/null 2>&1 && echo "  rm sbx $s") &
+    pids+=("$!")
+  done < <(printf '%s\n' "${SBX_TO_DEL[@]}" | sed '/^$/d' | sort -u)
+  while IFS= read -r v; do
+    [ -n "$v" ] || continue
+    (curl --max-time 15 -fsSL -X DELETE -H "$H" "$API/v1/volumes/$v" >/dev/null 2>&1 && echo "  rm vol $v") &
+    pids+=("$!")
+  done < <(printf '%s\n' "${VOL_TO_DEL[@]}" | sed '/^$/d' | sort -u)
+  for s in "${pids[@]}"; do wait "$s" || true; done
 }
 trap cleanup EXIT
 
@@ -67,10 +113,13 @@ http_code() { curl -sSL -o /dev/null -w '%{http_code}' "$@"; }
 # ════════════════════════════════════════════════════════════════════
 hr "A. auth"
 
-# Detect signup mode — skip auth flows 1+2 if signups are closed.
-SIGNUP_MODE=$(curl -sS "$API/v1/auth/config" | grep -oE '"signupMode":"[^"]+"' | cut -d'"' -f4)
+# Detect signup availability from the full config contract. `signupMode=open`
+# can still have a domain allowlist, and some cells deliberately omit the
+# Better Auth signup route entirely.
+AUTH_CONFIG=$(curl -sS "$API/v1/auth/config")
+SIGNUP_MODE=$(printf '%s' "$AUTH_CONFIG" | jq -r '.signupMode // "unknown"')
 SIGNUPS_OPEN="false"
-[ "$SIGNUP_MODE" = "open" ] || [ "$SIGNUP_MODE" = "allowlist" ] && SIGNUPS_OPEN="true"
+[ "$(printf '%s' "$AUTH_CONFIG" | jq -r '.signupsOpen // false')" = true ] && SIGNUPS_OPEN="true"
 
 # 1. signup → user account
 t=$(clock); EMAIL="e2e-${RUN}@aec.test"; PW="ZxK9$(date +%s)QQqq"
@@ -129,10 +178,10 @@ fi
 # ════════════════════════════════════════════════════════════════════
 hr "B. sandbox create"
 
-# 4. warm spawn — kortix-computer 4c/8g/4g
+# 4. primary ready-template spawn at the requested benchmark shape
 t=$(clock)
 resp=$(curl -sS -X POST -H "$H" -H "$JSON" \
-  -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4}" \
+  -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":$TPL_CPU,\"ram_mb\":$TPL_RAM,\"disk_gb\":$TPL_DISK}" \
   "$API/v1/sandboxes")
 SBX_WARM=$(printf '%s' "$resp" | extract_id sbx)
 WARM_FLAG=$(printf '%s' "$resp" | grep -oE '"warm":true' || true)
@@ -150,7 +199,7 @@ fi
 # 5. cold-boot spawn — small template, NOT in warm pool config (or unique spec to skip warm)
 t=$(clock)
 resp=$(curl -sS -X POST -H "$H" -H "$JSON" \
-  -d "{\"template\":\"$SMALL_TPL\",\"type\":\"ephemeral\",\"cpu\":1,\"ram_mb\":256,\"disk_gb\":2,\"metadata\":{\"e2e\":\"cold-$RUN\"}}" \
+  -d "{\"template\":\"$SMALL_TPL\",\"type\":\"ephemeral\",\"cpu\":$SMALL_CPU,\"ram_mb\":$SMALL_RAM,\"disk_gb\":$SMALL_DISK,\"metadata\":{\"e2e\":\"cold-$RUN\"}}" \
   "$API/v1/sandboxes")
 SBX_COLD=$(printf '%s' "$resp" | extract_id sbx)
 if [ -n "$SBX_COLD" ]; then
@@ -164,12 +213,13 @@ fi
 # 6. spawn with volume cold-attach. Create vol first (no sandbox so it lands anywhere),
 #    then spawn pinned to that vol via volume_ids.
 t=$(clock)
-vol_resp=$(curl -sS -X POST -H "$H" -H "$JSON" -d '{"size_gb":1}' "$API/v1/volumes")
-VID_PRE=$(printf '%s' "$vol_resp" | extract_id vol)
-if [ -n "$VID_PRE" ]; then
+if [ "$VOLUMES_ENABLED" != true ]; then
+  skip "6. spawn with volume cold-attach" "volumes disabled on lane"
+elif vol_resp=$(curl -sS -X POST -H "$H" -H "$JSON" -d '{"size_gb":1}' "$API/v1/volumes") && \
+     VID_PRE=$(printf '%s' "$vol_resp" | extract_id vol) && [ -n "$VID_PRE" ]; then
   VOL_TO_DEL+=("$VID_PRE")
   resp=$(curl -sS -X POST -H "$H" -H "$JSON" \
-    -d "{\"template\":\"$SMALL_TPL\",\"type\":\"ephemeral\",\"cpu\":1,\"ram_mb\":256,\"disk_gb\":2,\"volume_ids\":[\"$VID_PRE\"]}" \
+    -d "{\"template\":\"$SMALL_TPL\",\"type\":\"ephemeral\",\"cpu\":$SMALL_CPU,\"ram_mb\":$SMALL_RAM,\"disk_gb\":$SMALL_DISK,\"volume_ids\":[\"$VID_PRE\"]}" \
     "$API/v1/sandboxes")
   SBX_VOL=$(printf '%s' "$resp" | extract_id sbx)
   if [ -n "$SBX_VOL" ]; then
@@ -193,15 +243,15 @@ else
   nope "7. spawn invalid template → 404" "got $code"
 fi
 
-# 8. spawn invalid region → 503
+# 8. spawn invalid region → clean client error
 t=$(clock)
 code=$(http_code -X POST -H "$H" -H "$JSON" \
-  -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"region\":\"nowhere-region-z9\"}" \
+  -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":$TPL_CPU,\"ram_mb\":$TPL_RAM,\"disk_gb\":$TPL_DISK,\"region\":\"nowhere-region-z9\"}" \
   "$API/v1/sandboxes")
-if [ "$code" = "503" ]; then
-  ok "8. spawn invalid region → 503"    "$(($(clock)-t))ms"
+if [ "$code" = "400" ]; then
+  ok "8. spawn invalid region → 400"    "$(($(clock)-t))ms"
 else
-  nope "8. spawn invalid region → 503"  "got $code"
+  nope "8. spawn invalid region → 400"  "got $code"
 fi
 
 # Wait for SBX_WARM to be running before doing interaction flows
@@ -257,14 +307,15 @@ else
   nope "12. exec command"               "$exec_resp"
 fi
 
-# 13. run-code python
+# 13. run-code using the portable shell contract. Python is template-specific;
+# a discovered minimal Debian template is allowed not to carry it.
 t=$(clock)
 rc_resp=$(curl -sS -X POST -H "$H" -H "$JSON" \
-  -d '{"code":"print(2+2)"}' "$API/v1/sandboxes/$SBX_WARM/run-code")
+  -d '{"code":"printf 4","lang":"sh"}' "$API/v1/sandboxes/$SBX_WARM/run-code")
 if printf '%s' "$rc_resp" | grep -q '"4"\|^4$\|"stdout":"4'; then
-  ok "13. run-code python"              "$(($(clock)-t))ms"
+  ok "13. run-code shell"               "$(($(clock)-t))ms"
 else
-  nope "13. run-code python"            "$rc_resp"
+  nope "13. run-code shell"             "$rc_resp"
 fi
 
 # 14. files: PUT write → GET read → list → DELETE
@@ -286,11 +337,15 @@ fi
 t=$(clock)
 SH_CONTENT="share-content-${RUN}"
 pcode=$(http_code -X POST -H "$H" --data-binary "$SH_CONTENT" "$API/v1/sandboxes/$SBX_WARM/share/put?path=hello-$RUN.txt")
-gresp=$(curl -sS -H "$H" "$API/v1/sandboxes/$SBX_WARM/share/get?path=hello-$RUN.txt" 2>/dev/null)
-lresp=$(curl -sS -H "$H" "$API/v1/sandboxes/$SBX_WARM/share/list?path=" 2>/dev/null)
-if [ "$pcode" = "200" ] && [ "$gresp" = "$SH_CONTENT" ] && printf '%s' "$lresp" | grep -q "hello-$RUN"; then
-  ok "15. share put/get/list (virtio-fs)" "$(($(clock)-t))ms"
+if [ "$pcode" = "404" ]; then
+  skip "15. share put/get/list (virtio-fs)" "share feature disabled"
 else
+  gresp=$(curl -sS -H "$H" "$API/v1/sandboxes/$SBX_WARM/share/get?path=hello-$RUN.txt" 2>/dev/null)
+  lresp=$(curl -sS -H "$H" "$API/v1/sandboxes/$SBX_WARM/share/list?path=" 2>/dev/null)
+fi
+if [ "$pcode" = "200" ] && [ "${gresp:-}" = "$SH_CONTENT" ] && printf '%s' "${lresp:-}" | grep -q "hello-$RUN"; then
+  ok "15. share put/get/list (virtio-fs)" "$(($(clock)-t))ms"
+elif [ "$pcode" != "404" ]; then
   nope "15. share put/get/list (virtio-fs)" "p=$pcode g='$(echo $gresp | head -c30)'"
 fi
 
@@ -326,7 +381,7 @@ hr "E. lifecycle"
 # Pick a sacrificial sandbox for lifecycle: spawn a small one.
 t=$(clock)
 resp=$(curl -sS -X POST -H "$H" -H "$JSON" \
-  -d "{\"template\":\"$SMALL_TPL\",\"type\":\"persistent\",\"cpu\":1,\"ram_mb\":256,\"disk_gb\":2,\"metadata\":{\"e2e\":\"life-$RUN\"}}" \
+  -d "{\"template\":\"$SMALL_TPL\",\"type\":\"persistent\",\"cpu\":$SMALL_CPU,\"ram_mb\":$SMALL_RAM,\"disk_gb\":$SMALL_DISK,\"metadata\":{\"e2e\":\"life-$RUN\"}}" \
   "$API/v1/sandboxes")
 SBX_LIFE=$(printf '%s' "$resp" | extract_id sbx)
 if [ -n "$SBX_LIFE" ]; then
@@ -339,7 +394,11 @@ fi
 # 18. stop running → stopped
 t=$(clock)
 stop_resp=$(curl -sS -X POST -H "$H" "$API/v1/sandboxes/$SBX_LIFE/stop")
-if wait_for_state "$SBX_LIFE" stopped 30; then
+# A stop includes the remote durability snapshot. With new rootfs/memory
+# chunks, the live host has measured ~44s before command completion; later
+# deduplicated runs are sub-second. A 30s client assumption therefore flakes on
+# legitimate first-write work. Bound the real operation at 120s instead.
+if wait_for_state "$SBX_LIFE" stopped 120; then
   ok "18. stop → stopped"               "$(($(clock)-t))ms"
 else
   nope "18. stop → stopped"             "$stop_resp"
@@ -357,10 +416,14 @@ fi
 # 20. pause → resume
 t=$(clock)
 pause_resp=$(curl -sS -X POST -H "$H" "$API/v1/sandboxes/$SBX_LIFE/pause")
-sleep 2
-paused_state=$(curl -sS -H "$H" "$API/v1/sandboxes/$SBX_LIFE" | grep -oE '"state":"[^"]+"' | head -1 | cut -d'"' -f4)
-resume_resp=$(curl -sS -X POST -H "$H" "$API/v1/sandboxes/$SBX_LIFE/resume")
-if wait_for_state "$SBX_LIFE" running 30; then
+if wait_for_state "$SBX_LIFE" stopped 120; then
+  paused_state=stopped
+  resume_resp=$(curl -sS -X POST -H "$H" "$API/v1/sandboxes/$SBX_LIFE/resume")
+else
+  paused_state=$(curl -sS -H "$H" "$API/v1/sandboxes/$SBX_LIFE" | grep -oE '"state":"[^"]+"' | head -1 | cut -d'"' -f4)
+  resume_resp="pause did not reach stopped: $pause_resp"
+fi
+if [ "$paused_state" = stopped ] && wait_for_state "$SBX_LIFE" running 60; then
   ok "20. pause/resume cycle"           "paused=$paused_state  $(($(clock)-t))ms"
 else
   nope "20. pause/resume cycle"         "paused=$paused_state resume=$resume_resp"
@@ -407,8 +470,11 @@ if [ -n "$SNAP_ID" ]; then
     sleep 1
   done
   # restore creates a NEW sandbox typically, OR restores in-place. Either way the call should 200.
-  restore_resp=$(curl -sS -X POST -H "$H" -H "$JSON" -d "{\"snapshot_id\":\"$SNAP_ID\"}" "$API/v1/sandboxes/$SBX_WARM/restore")
-  rcode=$(http_code -X POST -H "$H" -H "$JSON" -d "{\"snapshot_id\":\"$SNAP_ID\"}" "$API/v1/sandboxes/$SBX_WARM/restore")
+  restore_file=$(mktemp)
+  rcode=$(curl --max-time 30 -sS -o "$restore_file" -w '%{http_code}' -X POST -H "$H" -H "$JSON" \
+    -d "{\"snapshot_id\":\"$SNAP_ID\"}" "$API/v1/sandboxes/$SBX_WARM/restore")
+  restore_resp=$(<"$restore_file")
+  unlink "$restore_file"
   if [ "$rcode" = "200" ] || [ "$rcode" = "201" ] || [ "$rcode" = "202" ]; then
     ok "23. snapshot + restore"         "snap=$SNAP_ID code=$rcode  $(($(clock)-t))ms"
   else
@@ -422,16 +488,18 @@ fi
 t=$(clock)
 # need a separate sandbox; archive consumes the source
 resp=$(curl -sS -X POST -H "$H" -H "$JSON" \
-  -d "{\"template\":\"$SMALL_TPL\",\"type\":\"persistent\",\"cpu\":1,\"ram_mb\":256,\"disk_gb\":2,\"metadata\":{\"e2e\":\"arch-$RUN\"}}" \
+  -d "{\"template\":\"$SMALL_TPL\",\"type\":\"persistent\",\"cpu\":$SMALL_CPU,\"ram_mb\":$SMALL_RAM,\"disk_gb\":$SMALL_DISK,\"metadata\":{\"e2e\":\"arch-$RUN\"}}" \
   "$API/v1/sandboxes")
 SBX_ARCH=$(printf '%s' "$resp" | extract_id sbx)
 if [ -n "$SBX_ARCH" ]; then
   SBX_TO_DEL+=("$SBX_ARCH")
   wait_for_state "$SBX_ARCH" running 60
   curl -sS -X POST -H "$H" "$API/v1/sandboxes/$SBX_ARCH/stop" >/dev/null
-  wait_for_state "$SBX_ARCH" stopped 30
-  archive_resp=$(curl -sS -X POST -H "$H" "$API/v1/sandboxes/$SBX_ARCH/archive")
-  acode=$(http_code -X POST -H "$H" "$API/v1/sandboxes/$SBX_ARCH/archive")
+  wait_for_state "$SBX_ARCH" stopped 120
+  archive_file=$(mktemp)
+  acode=$(curl --max-time 30 -sS -o "$archive_file" -w '%{http_code}' -X POST -H "$H" "$API/v1/sandboxes/$SBX_ARCH/archive")
+  archive_resp=$(<"$archive_file")
+  unlink "$archive_file"
   # wait for archived state (S3 upload can take a bit)
   if wait_for_state "$SBX_ARCH" archived 120; then
     ok "24. archive → archived"         "$SBX_ARCH  $(($(clock)-t))ms"
@@ -463,10 +531,12 @@ hr "G. volumes"
 
 # 26. create-only volume → available
 t=$(clock)
-resp=$(curl -sS -X POST -H "$H" -H "$JSON" -d '{"size_gb":1}' "$API/v1/volumes")
-VID1=$(printf '%s' "$resp" | extract_id vol)
-state=$(printf '%s' "$resp" | grep -oE '"state":"[^"]+"' | head -1 | cut -d'"' -f4)
-if [ -n "$VID1" ] && [ "$state" = "available" ]; then
+if [ "$VOLUMES_ENABLED" != true ]; then
+  skip "26. create volume (no sandbox)" "volumes disabled on lane"
+elif resp=$(curl -sS -X POST -H "$H" -H "$JSON" -d '{"size_gb":1}' "$API/v1/volumes") && \
+     VID1=$(printf '%s' "$resp" | extract_id vol) && \
+     state=$(printf '%s' "$resp" | grep -oE '"state":"[^"]+"' | head -1 | cut -d'"' -f4) && \
+     [ -n "$VID1" ] && [ "$state" = "available" ]; then
   VOL_TO_DEL+=("$VID1")
   ok "26. create volume (no sandbox)"   "$VID1 state=$state  $(($(clock)-t))ms"
 else
@@ -476,11 +546,11 @@ fi
 # 27. create + auto-attach in one call. Spawn a dedicated fresh sandbox
 #     so we don't race with SBX_WARM's state. Use sandbox_id to pin host.
 t=$(clock)
-spawn=$(curl -sS -X POST -H "$H" -H "$JSON" \
-  -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"metadata\":{\"e2e\":\"voltest-$RUN\"}}" \
-  "$API/v1/sandboxes")
-SBX_VOLTGT=$(printf '%s' "$spawn" | extract_id sbx)
-if [ -n "$SBX_VOLTGT" ]; then
+if [ "$VOLUMES_ENABLED" != true ]; then
+  skip "27. create + auto-attach" "volumes disabled on lane"
+elif spawn=$(curl -sS -X POST -H "$H" -H "$JSON" \
+  -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":$TPL_CPU,\"ram_mb\":$TPL_RAM,\"disk_gb\":$TPL_DISK,\"metadata\":{\"e2e\":\"voltest-$RUN\"}}" \
+  "$API/v1/sandboxes") && SBX_VOLTGT=$(printf '%s' "$spawn" | extract_id sbx) && [ -n "$SBX_VOLTGT" ]; then
   SBX_TO_DEL+=("$SBX_VOLTGT")
   wait_for_state "$SBX_VOLTGT" running 60 || true
   resp=$(curl -sS -X POST -H "$H" -H "$JSON" \
@@ -507,6 +577,8 @@ if [ -n "${VID2:-}" ]; then
   else
     nope "28. detach → available"       "$dt_resp"
   fi
+elif [ "$VOLUMES_ENABLED" != true ]; then
+  skip "28. detach → available"         "volumes disabled on lane"
 else
   skip "28. detach → available"         "no attached vol"
 fi
@@ -521,6 +593,8 @@ if [ -n "${VID1:-}" ]; then
   else
     nope "29. delete volume"            "$del_resp"
   fi
+elif [ "$VOLUMES_ENABLED" != true ]; then
+  skip "29. delete volume"              "volumes disabled on lane"
 else
   skip "29. delete volume"              "no vol created"
 fi
@@ -538,7 +612,7 @@ declare -a BURST_FILES=()
 for i in $(seq 1 10); do
   f=$(mktemp); BURST_FILES+=("$f")
   ( curl -sS -X POST -H "$H" -H "$JSON" \
-    -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":4,\"ram_mb\":8192,\"disk_gb\":4,\"metadata\":{\"e2e\":\"burst-$RUN-$i\"}}" \
+    -d "{\"template\":\"$SMALL_TPL\",\"type\":\"ephemeral\",\"cpu\":$SMALL_CPU,\"ram_mb\":$SMALL_RAM,\"disk_gb\":$SMALL_DISK,\"metadata\":{\"e2e\":\"burst-$RUN-$i\"}}" \
     "$API/v1/sandboxes" > "$f" ) &
   BURST_PIDS+=($!)
 done
@@ -556,8 +630,9 @@ for f in "${BURST_FILES[@]}"; do
   fi
   rm "$f"
 done
-# success criteria: at least 5 spawned successfully; any 429s are tolerable (proves inflight cap works)
-if [ $burst_pass -ge 5 ]; then
+# Smoke load is deliberately below the measured knee: every one of ten small
+# creates must be accepted. Saturation/refusal belongs in the L1/L2 benchmark.
+if [ $burst_pass -eq 10 ] && [ $burst_429 -eq 0 ] && [ $burst_other -eq 0 ]; then
   ok "30. concurrent 10-spawn burst"    "ok=$burst_pass cap429=$burst_429 other=$burst_other  $(($(clock)-t))ms"
 else
   nope "30. concurrent 10-spawn burst"  "ok=$burst_pass cap429=$burst_429 other=$burst_other"

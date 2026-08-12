@@ -1,0 +1,51 @@
+{
+  "lane": "agent1",
+  "suite": "smoke",
+  "repeat": 1,
+  "startedAt": "2026-08-12T03:43:00.857Z",
+  "finishedAt": "2026-08-12T03:44:36.857Z",
+  "pass": 0,
+  "fail": 1,
+  "skipped": 0,
+  "flakes": {},
+  "results": [
+    {
+      "script": "verify/e2e-30.sh",
+      "run": 1,
+      "status": "fail",
+      "exitCode": 1,
+      "durationSec": 96,
+      "tally": {
+        "pass": 19,
+        "fail": 5
+      },
+      "logTail": [
+        "  \u001b[32mpassed:  19\u001b[0m",
+        "  \u001b[31mfailed:  5\u001b[0m",
+        "  \u001b[33mskipped: 7\u001b[0m",
+        "",
+        "  failures:",
+        "    - 1. signup creates user: no user_id in resp: {\"error\":\"no such route\",\"code\":\"not_found\"}",
+        "    - 13. run-code python: {\"stdout\":\"\",\"stderr\":\"\",\"exit_code\":127,\"duration_ms\":2,\"lang\":\"python\"}",
+        "    - 15. share put/get/list (virtio-fs): p=404 g='{\"error\":\"no such route\",\"code'",
+        "    - 20. pause/resume cycle: paused=stopping resume={\"error\":\"sandbox not paused/archived\",\"state\":\"stopping\",\"code\":\"conflict\"}",
+        "    - 21. fork → new sandbox: {\"error\":\"sandbox not running\",\"code\":\"sandbox_not_running\",\"state\":\"stopped\"}",
+        "",
+        "",
+        "\u001b[1m── cleanup ──\u001b[0m",
+        "  rm sbx sbx_01KZT11YQV9DEMS82D80H7K3NC",
+        "  rm sbx sbx_01KZT11YW78WNK4HJ7WAK39J7M",
+        "  rm sbx sbx_01KZT149WH7SQN7T2N4JFXSAQ4",
+        "  rm sbx sbx_01KZT14SR2NE22PCSE3R390G3G",
+        "  rm sbx sbx_01KZT14SS2YYPZ0FD35BC5XZ36",
+        "  rm sbx sbx_01KZT14SRSXH1ZQ2MAQ6DVZ9X4",
+        "  rm sbx sbx_01KZT14SQCNBB8AZZZGB5EJEW3",
+        "  rm sbx sbx_01KZT14SRJFPV1RZVSFPN8W39P",
+        "  rm sbx sbx_01KZT14SRC1ZRV61ZCQ6MBJBYV",
+        "  rm sbx sbx_01KZT14SS95P7ZRQFCACXY5EKB",
+        "  rm sbx sbx_01KZT14SRYRSBYQWVGR7RT0VRX",
+        "  rm sbx sbx_01KZT14SR6MFYW5DBJPGYEJRZ5"
+      ]
+    }
+  ]
+}

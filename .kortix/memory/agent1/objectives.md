@@ -31,11 +31,21 @@ publish every loss with an exact failure class. Bench findings become objectives
 
 ## TOP FINDING — verification corpus flakiness / drift
 
-C1 RTO is retired below. The next highest-leverage reliability gap is proving every
-verification suite repeatable five times and converting each flake into a root-caused
-race/ordering/timing fix. The broad local API run this cycle was red from an unmigrated
-ambient DB plus unrelated stale mocks/exports, reinforcing that the corpus itself is
-not yet a trustworthy release gate. Do not hide this with retries.
+C1 RTO is retired below. The smoke suite is the first hardened corpus slice: before,
+five identical runs were deterministically 2-pass/24-fail from prod-only template names,
+disabled routes, and cascaded empty ids; after lane discovery, feature-aware skips,
+single mutations, bounded cleanup, and a root-caused 30s→120s S3-stop bound, five
+consecutive runs each passed 22 supported flows with zero failures and no flake
+(`reports/agent1/verify/2026-08-12T04-24-55-656Z-smoke.json`). The intermediate
+`pass,fail,pass,pass,pass` report is retained: host logs proved the failed pause was a
+first-write S3 snapshot taking ~44s, not random noise. Remaining suites still need the
+same repeat-five treatment before the corpus is a trustworthy release gate.
+
+The pre-fix duplicate restore/archive plus unbounded serial cleanup also reproduced the
+CP-wedge class locally on agent1: systemd remained active and RSS/CPU low while in-flight
+requests rose to 68 and direct/public health timed out. A controlled restart recovered
+the lane and final liveness passed. This strengthens CP watchdog objective #3 and gives
+it a current reproduction signature.
 
 ## Bring-up findings (2026-08-11, real bugs found standing up the agent1 cell e2e)
 
@@ -96,7 +106,8 @@ for `main`:
 1. **Eliminate flakiness in the verification corpus.** Run each suite with
    `--repeat 5` on agent1; every script in the runner's flake table becomes a
    root-caused fix (race, ordering, timing assumption) — never a retry wrapper.
-   Evidence: `verify/` has no flake tracking at all today.
+   Smoke ✅ (5/5, 22 supported flows/run, no flake); continue with deep, stress,
+   perf, scale, compat, adversarial, stability, and parity.
 2. **Port hardcoded scripts to lane parameters.** `infra/fault-inject.sh`,
    `infra/evidence.sh` and others pin prod host ids/aliases (`pt-h1`,
    `host_01KRH0M…`); the runner skips them as `needs-lane-param`. Ported =

@@ -12,6 +12,7 @@ bun agent1/bench/run.ts --lane agent1 --layer l1 --recovery-timeout 120 # includ
 bun agent1/bench/run.ts --lane agent1 --layer durability                # C1/F2 S3 backup → VM loss → signed restore
 bun agent1/bench/run.ts --lane agent1 --layer physical-host-loss        # C1 real metal power-off → survivor restore
 bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rate 2 --duration 120
+bun agent1/run-verify.ts --lane agent1 --suite smoke --repeat 5             # requires PT_TOKEN
 ```
 - Output is a **capacity profile** (tails + knee + RTO), never a score → `reports/agent1/bench/*.json`.
 - L1 reports retain failures without retry at two levels: stage `errorKinds` (failed
@@ -47,6 +48,15 @@ bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rat
   inside a benchmark run.
 - Rigor is enforced in code: driver is open-loop + coordinated-omission corrected; hdr
   reports tails. Never add a mean-based metric.
+- `verify/e2e-30.sh` must discover a ready lane template and honor its minimum
+  CPU/RAM/disk shape; agent1 does not carry prod's historical `pt-base` or
+  `kortix-computer` names. Feature-gated 404 namespaces (currently volumes and
+  virtio-fs share) are explicit skips, not failures. Never issue a mutation once
+  for its response body and again for its HTTP code: capture both from one curl.
+  Stop/pause includes remote S3 durability work; the live first-write path has
+  taken ~44s, so use the fixed 120s bound. Cleanup uses unique non-empty IDs,
+  concurrent deletes, and a 15s client deadline; an unbounded serial cleanup can
+  turn a corpus failure into a CP availability incident.
 
 ## Operate the lane
 
@@ -129,3 +139,9 @@ bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill --rat
   not only one active worker. Under ext4 full-copy saturation it closely tracks reserved
   CPU tickets while `aec_sandboxes{state="running"}` stays low; that pattern is a slow
   provisioning queue, not evidence that 60 guests are consuming CPU.
+- A CP can be active/listening with low RSS/CPU and still be wedged: this cycle
+  accumulated 68 in-flight requests while `/health` timed out because the old smoke
+  cleanup held DELETEs open. Check the memory log's `inFlight` counter and direct
+  `127.0.0.1:3000/health`, not systemd state alone. A graceful restart may itself
+  wait for the 30s drain deadline; after recovery, prove public health plus a full
+  create→exec→delete liveness and audit run-owned sandboxes by metadata.

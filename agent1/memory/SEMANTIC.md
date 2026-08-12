@@ -142,6 +142,18 @@ heartbeat-ready without `pt-br0`; `03-network.sh` was repaired to create a
 missing forward chain and install the persistent unit, and BENCH_VERSION 5 now
 requires the recovered source bridge/unit. The post-fix real-metal guard held at
 35.6s detection / 40.8s RTO / 3.4s RPO with source readiness verified.
+**Verification-corpus smoke baseline (2026-08-12):** the lane-aware smoke suite
+now discovers a ready live template and its minimum resource shape, treats disabled
+signup/share/volume surfaces as explicit skips, uses portable shell run-code, issues
+each mutation once, bounds/parallelizes cleanup, and allows 120s for stop's remote
+durability snapshot. Five consecutive identical live runs each passed all 22 supported
+flows with zero failures (9 explicitly disabled flows skipped); durations were
+60/87/76/63/71s and all five 10-create below-knee bursts were 10/10. The prior
+30s pause wait flaked 1/5 because a first-write S3 snapshot took ~44s. An earlier
+double-mutation/unbounded-cleanup version wedged the active CP at 68 in-flight
+requests despite low CPU/RSS; controlled restart recovered it, final public liveness
+passed, and six stranded run-owned sandboxes were deleted. This is verification
+corpus hardening, not a new L1 capacity frontier.
 
 ## 7. Credibility — the proof (or it's benchmarketing)
 

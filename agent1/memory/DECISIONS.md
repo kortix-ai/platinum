@@ -51,3 +51,10 @@ it. Amend status in place when a decision changes; keep the trail.
   duplicate guest. Provider uncertainty fails closed to the 10-minute path. A host
   that heartbeats without `pt-br0` is not usable recovery. Four held real-metal runs
   now bound RTO at 38.3–40.9s; signed state and source network readiness held. ✅
+- **2026-08-12 · Make verification lane-discovered and feature-aware, while keeping
+  supported flows fail-closed** — production-parallel cells need not share prod's
+  historical template names or optional flags. The smoke suite now selects a ready
+  template and its declared minimum shape, explicitly skips disabled signup/share/
+  volume surfaces, but requires every supported mutation and all ten below-knee creates.
+  Each mutation is issued once and cleanup is bounded so the verifier cannot become an
+  availability fault. Five identical agent1 runs held with zero supported-flow failures. ✅
