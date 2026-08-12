@@ -47,6 +47,7 @@ export interface WatchdogReport {
   processReplaced: boolean;
   rescueFired: boolean;
   selfHealed: boolean;
+  publicHealthRtoSec: number | null;
   rtoSec: number | null;
   publicHealthRestored: boolean;
   livenessHeld: boolean;
@@ -71,8 +72,9 @@ export async function runWatchdog(p: Provider, lane: string, api: string): Promi
     const unit = `platinum-control-plane@${active}.service`;
     const values = Object.fromEntries((await ssh(`systemctl show ${unit} -p MainPID -p WatchdogUSec -p NRestarts`))
       .split('\n').map((line) => line.split('=', 2) as [string, string]));
-    return JSON.stringify({ unit, pid: Number(values.MainPID), watchdogUsec: Number(values.WatchdogUSec), restarts: Number(values.NRestarts) });
-  })()) as { unit: string; pid: number; watchdogUsec: number; restarts: number };
+    const watchdogSec = parseSystemdDurationSec(values.WatchdogUSec);
+    return JSON.stringify({ unit, pid: Number(values.MainPID), watchdogSec, restarts: Number(values.NRestarts) });
+  })()) as { unit: string; pid: number; watchdogSec: number; restarts: number };
   if (!initial.pid) throw new Error(`active agent1 CP has no MainPID (${initial.unit})`);
   if (!(await publicHealthy(api))) throw new Error('agent1 public health was not green before fault injection');
 
@@ -99,6 +101,7 @@ export async function runWatchdog(p: Provider, lane: string, api: string): Promi
 
   let newPid: number | null = null;
   let publicHealthRestored = false;
+  let publicHealthRtoSec: number | null = null;
   const deadline = faultAt + 70_000;
   try {
     while (performance.now() < deadline) {
@@ -107,6 +110,7 @@ export async function runWatchdog(p: Provider, lane: string, api: string): Promi
       if (pid && pid !== initial.pid && await publicHealthy(api)) {
         newPid = pid;
         publicHealthRestored = true;
+        publicHealthRtoSec = Math.round((performance.now() - faultAt) / 100) / 10;
         break;
       }
     }
@@ -125,8 +129,16 @@ export async function runWatchdog(p: Provider, lane: string, api: string): Promi
 
   const rescueFired = (await ssh(`test -e ${rescueMark} && echo yes || echo no`)) === 'yes';
   await ssh(`systemctl stop ${rescueUnit}.timer ${rescueUnit}.service 2>/dev/null || true; rm -f ${rescueMark}`);
-  const rtoSec = publicHealthRestored ? Math.round((performance.now() - faultAt) / 100) / 10 : null;
-  const live = publicHealthRestored ? await liveness(p) : { ok: false, detail: 'public health never restored' };
+  let live = { ok: false, detail: 'public health never restored' };
+  if (publicHealthRestored) {
+    // /health can return before host heartbeats and placement have reconverged.
+    // Recovery ends only when the customer path creates, execs, and deletes.
+    while (performance.now() < deadline && !live.ok) {
+      live = await liveness(p);
+      if (!live.ok) await sleep(2_000);
+    }
+  }
+  const rtoSec = live.ok ? Math.round((performance.now() - faultAt) / 100) / 10 : null;
   const processReplaced = newPid !== null && newPid !== initial.pid;
   const selfHealed = processReplaced && !rescueFired;
   const invariantHeld = selfHealed && publicHealthRestored && live.ok;
@@ -140,12 +152,13 @@ export async function runWatchdog(p: Provider, lane: string, api: string): Promi
     lane: 'agent1',
     startedAt,
     unit: initial.unit,
-    watchdogConfiguredSec: initial.watchdogUsec / 1_000_000,
+    watchdogConfiguredSec: initial.watchdogSec,
     oldPid: initial.pid,
     newPid,
     processReplaced,
     rescueFired,
     selfHealed,
+    publicHealthRtoSec,
     rtoSec,
     publicHealthRestored,
     livenessHeld: live.ok,
@@ -153,4 +166,11 @@ export async function runWatchdog(p: Provider, lane: string, api: string): Promi
     invariantHeld,
     notes,
   };
+}
+
+export function parseSystemdDurationSec(value: string | undefined): number {
+  const match = String(value ?? '').trim().match(/^([0-9]+(?:\.[0-9]+)?)(us|ms|s|min)?$/);
+  if (!match) return 0;
+  const amount = Number(match[1]);
+  return amount * ({ us: 0.000001, ms: 0.001, s: 1, min: 60 }[match[2] ?? 'us'] ?? 0);
 }
