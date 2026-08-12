@@ -199,6 +199,8 @@ func microarchFor(vendor, model string) string {
 //	7xx1 Naples (Zen 1)    7251, 7351P, 7401P, 7551
 //	7xx2 Rome   (Zen 2)    7232P, 7302, 7402P, 7452, 7702      — no AVX-512
 //	7xx3 Milan  (Zen 3)    7313, 7443P, 7543, 7713             — no AVX-512
+//	4xx4 Raphael (Zen 4)   4244P, 4344P, 4464P, 4564P          — AVX-512
+//	4xx5 Grado   (Zen 5)   4245P, 4345P, 4465P, 4565P          — AVX-512
 //	8xxx Siena  (Zen 4c)   8024P, 8224P, 8324P, 8434P          — AVX-512
 //	9xx4 Genoa  (Zen 4)    9124, 9354, 9654                    — AVX-512
 //	9xx5 Turin  (Zen 5)    9135, 9355, 9755                    — AVX-512
@@ -215,6 +217,17 @@ func epycMicroarch(model string) string {
 	}
 	sku := m[1]
 	switch sku[0] {
+	case '4':
+		// EPYC 4004/4005 are single-socket Raphael/Grado generations. Keep
+		// them distinct from each other and Siena/Zen 4c: a broad bucket would let the
+		// scheduler attempt a snapshot restore across different CPUID sets.
+		// Unknown 4xxN generations remain conservatively unclassified.
+		switch sku[3] {
+		case '4':
+			return "raphael"
+		case '5':
+			return "grado"
+		}
 	case '8':
 		return "siena"
 	case '7':

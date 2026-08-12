@@ -1,0 +1,29 @@
+{
+  "benchVersion": 24,
+  "layer": "L3-chaos",
+  "case": "b2-warm-stateful-migration",
+  "lane": "agent1",
+  "startedAt": "2026-08-12T17:48:23.123Z",
+  "sourceIndex": 0,
+  "sourceHostId": null,
+  "targetHostId": null,
+  "sandboxId": null,
+  "neighbourId": null,
+  "migrationSec": null,
+  "execDowntimeSec": null,
+  "probeAttempts": 0,
+  "probeFailures": 0,
+  "neighbourProbeAttempts": 0,
+  "neighbourProbeFailures": 0,
+  "targetPlacementHeld": false,
+  "markerHeld": false,
+  "neighbourHeld": false,
+  "cleanupHeld": true,
+  "invariantHeld": false,
+  "notes": [
+    "fault scope is an explicit public admin migration between the two agent1 hosts",
+    "the source guest is probed continuously; the colocated control guest must remain byte-correct",
+    "success requires exact target placement, persistent marker fidelity, bounded customer-path downtime, and cleanup",
+    "failure: host host_01KZRWCBE59HRWFZ2YQ6DCGS52 is unclassified (family is empty)"
+  ]
+}

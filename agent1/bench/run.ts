@@ -11,6 +11,7 @@
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer physical-host-loss
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer watchdog
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer postgres-pitr
+//   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer warm-migration [--source-index 0]
 //
 // PT_TOKEN is a lane API token (admin token works). PT_API_URL overrides the lane URL.
 
@@ -118,6 +119,12 @@ if (layer === "liveness") {
   write("postgres-pitr", rep);
   console.log(`\nL3 durability — ${rep.case}: base-backup=${rep.baseBackupSec}s archive-lag=${rep.archiveLagSec}s RTO=${rep.rtoSec}s RPO=${rep.rpoSec}s pre-target=${rep.preTargetMarkerVerified ? "VERIFIED" : "FAILED"} post-target=${rep.postTargetMarkerExcluded ? "EXCLUDED" : "PRESENT"} invariant=${rep.invariantHeld ? "HELD" : "VIOLATED"}`);
   process.exit(rep.invariantHeld ? 0 : 1);
+} else if (layer === "warm-migration") {
+  const { runWarmMigration } = await import("./warmMigration.ts");
+  const rep = await runWarmMigration(p, lane, api, process.env.PT_TOKEN, Number(arg("source-index") ?? 0));
+  write("warm-migration", rep);
+  console.log(`\nL3 planned operation — ${rep.case}: source=${rep.sourceHostId ?? "unproven"} target=${rep.targetHostId ?? "unproven"} migration=${rep.migrationSec ?? "unbounded"}s exec-downtime=${rep.execDowntimeSec ?? "unbounded"}s probes=${rep.probeFailures}/${rep.probeAttempts} neighbour=${rep.neighbourProbeFailures}/${rep.neighbourProbeAttempts} marker=${rep.markerHeld ? "HELD" : "FAILED"} invariant=${rep.invariantHeld ? "HELD" : "VIOLATED"}`);
+  process.exit(rep.invariantHeld ? 0 : 1);
 } else {
-  console.error(`unknown layer ${layer} (liveness|l1|chaos|durability|physical-host-loss|watchdog|postgres-pitr)`); process.exit(2);
+  console.error(`unknown layer ${layer} (liveness|l1|chaos|durability|physical-host-loss|watchdog|postgres-pitr|warm-migration)`); process.exit(2);
 }

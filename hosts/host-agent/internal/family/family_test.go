@@ -40,6 +40,7 @@ func TestDetectFamily_RealFleet(t *testing.T) {
 		{"pt-h2 fr-par-2", "GenuineIntel", "Intel(R) Xeon(R) CPU E5-2620 v3 @ 2.40GHz", "fr-par", "intel-haswell-fr-par"},
 		{"waw-3", "GenuineIntel", "Intel(R) Xeon(R) CPU E3-1231 v3 @ 3.40GHz", "waw-3", "intel-haswell-waw-3"},
 		{"pt-h1 fr-par-2", "AuthenticAMD", "AMD EPYC 7232P 8-Core Processor", "fr-par", "amd-rome-fr-par"},
+		{"agent1 EM-B130E", "AuthenticAMD", "AMD EPYC 4245P 6-Core Processor", "fr-par", "amd-grado-fr-par"},
 		// EPYC SKUs classify by GENERATION now, not by the first two digits.
 		// 7232P and 7402P are both 7xx2 = Rome (Zen 2), so they share a family —
 		// which is correct: they have the same CPUID feature set. The old
