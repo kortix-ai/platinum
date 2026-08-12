@@ -132,6 +132,13 @@ func ensureEgressGuard() error {
 	egressGuardMu.Lock()
 	defer egressGuardMu.Unlock()
 
+	// The table and forward base chain are required by tenant egress policies,
+	// independent of whether the always-on metadata guard is enabled.
+	exec.Command("nft", "add", "table", "inet", "platinum_filter").Run()
+	if err := ensureEgressForwardChain(); err != nil {
+		return err
+	}
+
 	// Kill switch, read on EVERY call so host.env plus a restart is a 30-second
 	// mitigation. Without it, backing out a bad rule would need a fleet-wide
 	// binary rollback, because the 60s loop re-applies it.
@@ -142,11 +149,6 @@ func ensureEgressGuard() error {
 		}
 		return nil
 	}
-
-	// The table is created by 01-bootstrap.sh's /etc/nftables.conf, not by us.
-	// After an operator's `nft flush ruleset` it is gone and every `add chain`
-	// would fail forever, so re-create it first. Idempotent.
-	exec.Command("nft", "add", "table", "inet", "platinum_filter").Run()
 
 	exists, specOK := guardChainSpecOK()
 	if exists && !specOK {
@@ -192,6 +194,27 @@ func ensureEgressGuard() error {
 		guardLastSpec = spec
 		log.Printf("[host-agent] egress guard installed: mode=%s rules=%d", mode, len(want))
 	}
+	return nil
+}
+
+func ensureEgressForwardChain() error {
+	// This used to be owned only by the installer, while the runtime self-healed
+	// `guard` and `pt_xtenant`. A host that lost `forward` therefore remained
+	// heartbeat-ready and accepted work, but every create/update carrying an
+	// egress policy failed at the final jump with "No such file or directory".
+	if err := exec.Command("nft", "list", "chain", "inet", "platinum_filter", "forward").Run(); err == nil {
+		return nil
+	}
+	spec := "{ type filter hook forward priority 0 ; policy accept ; }"
+	if out, err := exec.Command("nft", "add", "chain", "inet", "platinum_filter", "forward", spec).CombinedOutput(); err != nil {
+		// Another process may have repaired it between list and add. Read back
+		// before calling that harmless race a failure.
+		if checkErr := exec.Command("nft", "list", "chain", "inet", "platinum_filter", "forward").Run(); checkErr == nil {
+			return nil
+		}
+		return fmt.Errorf("add egress forward chain: %w: %s", err, bytes.TrimSpace(out))
+	}
+	log.Printf("[host-agent] egress: restored missing inet platinum_filter forward base chain")
 	return nil
 }
 

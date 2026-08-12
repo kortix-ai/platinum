@@ -388,7 +388,16 @@ try {
   if (await waitForState(sandbox.id, 'stopped')) {
     const archived = await api('POST', `/sandbox/${sandbox.id}/archive`, { body: {} });
     if (archived.status === 501) warn('sandbox.archive', '→ 501 (route absent)');
-    else record('sandbox.archive', archived.status < 300, `${archived.status} ${JSON.stringify(archived.body)}`);
+    else if (archived.status >= 300) record('sandbox.archive', false, `${archived.status} ${JSON.stringify(archived.body)}`);
+    else {
+      // Native archive is asynchronous: 200 means accepted/archiving, not that
+      // the tar reached object storage. Deleting in finally at this point races
+      // the host tar and produces "File removed before we read it", while the
+      // verifier falsely prints PASS. Require terminal convergence before the
+      // ordinary cleanup is allowed to remove the archived fixture.
+      const converged = await waitForState(sandbox.id, 'archived', 180_000);
+      record('sandbox.archive converges', converged, `${archived.status} ${JSON.stringify(archived.body)}`);
+    }
   }
 } catch (e) {
   record('driver', false, e?.message ?? String(e));

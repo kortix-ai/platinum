@@ -42,8 +42,10 @@ try {
       `skipped — fetch threw (network/DNS in CI): ${e?.message ?? String(e)}`);
   }
 
-  const list = await Sandbox.list();
-  record('Sandbox.list', Array.isArray(list));
+  const paginator = Sandbox.list();
+  const list = await paginator.nextItems();
+  record('Sandbox.list', Array.isArray(list) && list.some((entry) => entry.sandboxId === sbx.sandboxId),
+    `items=${list.length} contains-created=${list.some((entry) => entry.sandboxId === sbx.sandboxId)}`);
 
   const command = await sbx.commands.run('printf compat-ok');
   record('commands.run', command.exitCode === 0 && command.stdout === 'compat-ok');
