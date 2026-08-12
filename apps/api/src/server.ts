@@ -75,7 +75,12 @@ import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
 import { startCasChunkGc, runCasChunkGc, liveManifestKeys } from './casGC';
 import { initObservability, captureException, flushSentry } from './observability';
-import { isReadOnlyDbError } from './dbErrors';
+import {
+  databaseOutageGate,
+  isHardDbUnavailableError,
+  isReadOnlyDbError,
+  isTransientDbConnectionError,
+} from './dbErrors';
 import { handleMcpHttp } from './mcpHttp';
 import { startSystemdWatchdog, stopSystemdWatchdog } from './systemdWatchdog';
 import {
@@ -153,6 +158,19 @@ app.use('*', async (c: any, next: any) => {
       console.log(`[req] ${method} ${path} ${c.res?.status ?? 0} ${ms}ms ${who}`);
     }
   }
+});
+
+// Hard DB-outage mutation circuit. The first connection refusal is handled by
+// onError below; subsequent unsafe requests must not enter postgres-js' queue.
+// A queued create can outlive the caller's HTTP timeout and commit after the DB
+// returns, leaving the caller with an unknown/phantom outcome. Reads stay open
+// as recovery probes and keep extending the circuit while the endpoint is down.
+app.use('*', async (c: any, next: any) => {
+  if (databaseOutageGate.blocks(c.req.method)) {
+    c.header('Retry-After', '1');
+    return c.json({ error: 'database unavailable, retry', code: 'database_unavailable' }, 503);
+  }
+  await next();
 });
 
 // Graceful-shutdown gate. Registered FIRST so it short-circuits before any
@@ -327,10 +345,11 @@ app.onError((err: any, c: any) => {
   // (Jul 28 18:44–00:10) surfaced 7 unhandled 500s on the host poll route as
   // `write CONNECT_TIMEOUT eu-central-1.pg.psdb.cloud:6432` — same transient
   // class (fresh connection succeeds on retry), same correct answer: 503.
-  if (['CONNECTION_ENDED', 'CONNECTION_CLOSED', 'CONNECTION_DESTROYED', 'CONNECT_TIMEOUT'].includes(err?.code)
-      || /\b(CONNECTION_ENDED|CONNECTION_CLOSED|CONNECTION_DESTROYED|CONNECT_TIMEOUT)\b/.test(m)) {
+  if (isTransientDbConnectionError(err)) {
+    if (isHardDbUnavailableError(err)) databaseOutageGate.trip();
     console.warn(`[server] ${c.req.method} ${path} transient DB connection drop (${err?.code ?? m.slice(0, 48)}) → 503`);
-    return c.json({ error: 'database connection reset, retry', code: 'unavailable' }, 503);
+    c.header('Retry-After', '1');
+    return c.json({ error: 'database unavailable, retry', code: 'database_unavailable' }, 503);
   }
   // Read-only database. Server-side Postgres error (SQLSTATE 25006), returned
   // when the connected node is a standby in recovery or has

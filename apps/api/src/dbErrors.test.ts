@@ -7,7 +7,13 @@
 // is why the message fallback is anchored rather than a substring search.
 
 import { test, expect, describe } from 'bun:test';
-import { isReadOnlyDbError, isTransientDbConnectionError, infraFingerprint } from './dbErrors';
+import {
+  DatabaseOutageGate,
+  infraFingerprint,
+  isHardDbUnavailableError,
+  isReadOnlyDbError,
+  isTransientDbConnectionError,
+} from './dbErrors';
 
 const pgErr = (code: string, message: string) => Object.assign(new Error(message), { code });
 
@@ -62,10 +68,44 @@ describe('transient connection loss', () => {
       new Error('write CONNECT_TIMEOUT eu-central-1.pg.psdb.cloud:6432'))).toBe(true);
   });
 
+  test('direct endpoint reachability errors are recognised', () => {
+    for (const c of ['ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'ETIMEDOUT']) {
+      expect(isTransientDbConnectionError(pgErr(c, 'x'))).toBe(true);
+      expect(isHardDbUnavailableError(pgErr(c, 'x'))).toBe(true);
+    }
+    expect(isHardDbUnavailableError(new Error('connect ECONNREFUSED 127.0.0.1:5432'))).toBe(true);
+  });
+
+  test('a stale pooler connection does not claim the whole endpoint is down', () => {
+    expect(isTransientDbConnectionError(pgErr('CONNECTION_ENDED', 'x'))).toBe(true);
+    expect(isHardDbUnavailableError(pgErr('CONNECTION_ENDED', 'x'))).toBe(false);
+    expect(isHardDbUnavailableError(pgErr('CONNECT_TIMEOUT', 'x'))).toBe(false);
+  });
+
   test('a read-only error is not a connection drop', () => {
     // They get different HTTP answers and different runbooks; conflating them
     // would send someone hunting a network fault during a failover.
     expect(isTransientDbConnectionError(pgErr('25006', 'cannot execute INSERT in a read-only transaction'))).toBe(false);
+  });
+});
+
+describe('hard-outage mutation gate', () => {
+  test('blocks unsafe methods only for the rolling outage window', () => {
+    const gate = new DatabaseOutageGate(3_000);
+    gate.trip(10_000);
+    expect(gate.blocks('POST', 10_001)).toBe(true);
+    expect(gate.blocks('PATCH', 12_999)).toBe(true);
+    expect(gate.blocks('GET', 10_001)).toBe(false);
+    expect(gate.blocks('HEAD', 10_001)).toBe(false);
+    expect(gate.blocks('POST', 13_000)).toBe(false);
+  });
+
+  test('a later refusal rolls the window forward', () => {
+    const gate = new DatabaseOutageGate(3_000);
+    gate.trip(10_000);
+    gate.trip(12_000);
+    expect(gate.blocks('DELETE', 14_999)).toBe(true);
+    expect(gate.blocks('DELETE', 15_000)).toBe(false);
   });
 });
 
