@@ -497,4 +497,4 @@ evidence: before report
 agent1 ADMIN_TOKEN) bun agent1/run-verify.ts --lane agent1 --suite stressIsolation
 --repeat 5`, report `06-53-06-555Z-stressIsolation.json`; `bash -n`, runner compile,
 `git diff --check`, public health, zero-live-sandbox audit, and liveness all passed;
-commit this cycle.
+implementation/evidence commit `731a2995`.
