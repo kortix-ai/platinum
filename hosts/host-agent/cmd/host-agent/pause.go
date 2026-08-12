@@ -158,6 +158,17 @@ func getSnapStagingLock(sandboxID string) *sync.Mutex {
 // the right outcome: the file cp cannot read is the rootfs the start would boot
 // from. A bounded wait would just hand the guest that same disk and mint the
 // torn snapshot anyway.
+//
+// AND THERE IS NO PARTIAL-PROGRESS POINT TO WAIT ON INSTEAD, which is the fast
+// path anyone measuring this will reach for. `cp --reflink=always` issues ONE
+// ioctl(FICLONE) for the whole rootfs; it is not a streaming copy with a byte
+// position a start could chase. Confirmed on prod 2026-08-12 rather than assumed:
+// sampled through /proc across a 40 s clone, the process sat in state R with
+// rchar pinned at 10,849 bytes, syscr 16, read_bytes 0 and write_bytes 0 from
+// first sample to last — it never leaves the syscall and never moves a byte, so
+// there is no moment before "done" at which the rootfs is safe to hand over.
+// What the wait costs is therefore fixed by the file's extent count, not by
+// anything this process schedules (see stageSnapUnderFence for the budget).
 func awaitSnapStaging(sandboxID string) {
 	mu := getSnapStagingLock(sandboxID)
 	t0 := time.Now()
@@ -782,9 +793,17 @@ func pauseAndSave(sandboxID string) error {
 	// exactly that fence (awaitSnapStaging, above) and both doors into the rootfs
 	// — loadAndResume and sandbox.resize_boot — already wait on it. So the fence is
 	// ACQUIRED HERE, on this goroutine, before the stop returns, and the clone runs
-	// behind it. The cost moves off every stop and onto the rare start that really
-	// does race its own stop's clone; the control plane budgets that start
+	// behind it. The cost moves off every stop and onto the start that races its
+	// own stop's clone; the control plane budgets that start
 	// (startVisibilityTimeoutS, apps/api/src/hostCommandPolicy.ts).
+	//
+	// "RARE" IS THE ONE WORD THIS PARAGRAPH GOT WRONG. Prod over the 72 h to
+	// 2026-08-12 22:45: 84 of 364 starts (23.1%), across 20 distinct sandboxes,
+	// were picked within 60 s of that same sandbox's own stop finishing — and the
+	// clone runs 20-45 s, so most of that window is inside it. It is a 1-in-4 tail,
+	// not an anomaly, and the trade is still the right one: it is ONE start waiting
+	// instead of EVERY stop waiting (p50 1,514 → 28,959 ms, above). What it is not
+	// is rare, and anyone sizing startVisibilityTimeoutS should plan for the tail.
 	//
 	// If the clone or the upload fails the local stop-snap stays canonical and
 	// same-host /resume works, but there is no rsync fallback on this fleet: with

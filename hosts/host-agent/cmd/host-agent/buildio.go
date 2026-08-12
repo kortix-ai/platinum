@@ -1356,6 +1356,14 @@ func maybeSudo(argv []string) []string {
 // Starving creates is a 20x median regression on every user sitting in front of
 // a spawn. A queued stop clone makes at most that one sandbox's own next start
 // wait, and only when one arrives mid-capture.
+//
+// AND THAT QUEUE HAS NEVER HAPPENED, so do not reach for priority here. Prod
+// 2026-08-12, every `snap staged for upload` line on all three hosts since the
+// #621 roll: `queued 0ms`, n=91, no exceptions. A start fenced behind a staging
+// clone is waiting on the cp, not on this gate — and the cp is one core of
+// in-kernel XFS btree work that no scheduling decision can shorten (measured in
+// snapupload_stage.go). Promoting the staging clone to foreground would buy 0 ms
+// and would put background stop work back in a position to hold every slot.
 var cloneGate = newHeavyGate(4, 3)
 
 // backupPauseGate serializes the PAUSE window of sandbox backups on this host.

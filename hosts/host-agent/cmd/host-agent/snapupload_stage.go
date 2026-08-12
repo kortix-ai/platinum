@@ -192,8 +192,31 @@ func stageSnapUnderFence(sandboxID, jailDir string, mu *sync.Mutex) (string, fun
 		return "", nil, fmt.Errorf("mkdir staging: %w", err)
 	}
 	// cloneGate rather than a gate of its own: this is the same O(extents) rootfs
-	// reflink the spawn path already bounds at 4 concurrent, and clone cost is
-	// driven by CONCURRENT I/O rather than by size.
+	// reflink the spawn path already bounds at 4 concurrent.
+	//
+	// IT IS NOT I/O, AND IT HAS NEVER QUEUED HERE. Both halves were measured on
+	// prod 2026-08-12 22:30-22:44 while working out why post-#621 sandbox.start had
+	// a p50 of 10.3 s, and together they kill the two changes this gate invites:
+	//
+	//   - EVERY `snap staged for upload` line on all three hosts since the #621
+	//     roll reports `queued 0ms` — node-4 n=55, node-1 n=23, node-3 n=13, no
+	//     exceptions. cloneGate has not delayed this clone once. So promoting it to
+	//     the foreground when a /start is fenced behind it — the obvious fix, and
+	//     the first one proposed — is worth exactly 0 ms. Leave it background: that
+	//     is what keeps BACKGROUND WORK MAY NEVER HOLD EVERY SLOT true below.
+	//   - Sampling the live cp through /proc across a 40 s clone of a 20 GiB
+	//     rootfs: state R at every sample, utime 0, and stime 512 → 2,357 ticks
+	//     over 20 s of wall clock — 18.5 s of kernel CPU, ~92% of ONE core, with no
+	//     user time at all — while rchar stayed frozen at 10,849 bytes and syscr at
+	//     16, read_bytes 0, write_bytes 0. FICLONE moves no
+	//     data whatsoever. The entire cost is XFS refcount+rmap btree work under
+	//     the inode lock, O(extents), on a filesystem built rmapbt=1 (xfs_info,
+	//     2026-08-12). The host was at load 3.71 across 48 cores with no CPUQuota
+	//     and cgroup nr_throttled=0, so it is not contended for CPU either.
+	//
+	// That is also why it is not a size curve. The sandbox that pays worst carries
+	// 21,028 extents on a 20 GiB rootfs (filefrag), while the 4 GiB memory-ranges
+	// cloned in the same cp is ONE extent and costs nothing. Extents, not bytes.
 	//
 	// SIZED FROM THIS CLONE NOW, NOT FROM THE SPAWN'S. The previous version of
 	// this comment cited main.go's six-sandbox spawn experiment — 1612→5218 ms as
