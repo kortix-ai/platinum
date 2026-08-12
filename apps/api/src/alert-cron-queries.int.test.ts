@@ -526,10 +526,12 @@ const QH_DOWN = 'host_qbacklog_down';
 
 async function pendingCmd(id: string, hostId: string | null) {
   await pg!`DELETE FROM host_commands WHERE id = ${id}`;
+  // Same column set as makeHostCommand — max_attempts is NOT NULL and was the
+  // omission CI caught.
   await pg!`
-    INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at)
-    VALUES (${id}, ${hostId}, NULL, 'sandbox.backup', '{}'::jsonb, 'pending',
-            now() - interval '30 minutes')`;
+    INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, created_at, max_attempts)
+    VALUES (${id}, ${hostId}, NULL, 'sandbox.backup', ${pg!.json({})}, 'pending',
+            now() - interval '30 minutes', 1)`;
 }
 
 dbTest('a backlog on a DOWN host does not count — silentHosts owns that', async () => {
