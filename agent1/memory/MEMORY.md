@@ -37,6 +37,12 @@ you go. A few simple markdown files, the sessionboard pattern.
    and regenerate `PROMPTS.md`. His words are the goal.
 4. **Never end a cycle/session with undocumented work.** If it happened, it's in memory.
 
+## Taking over? Start here
+
+- **[`../HANDOFF.md`](../HANDOFF.md)** — the full handoff / entry point: quickstart, the cell,
+  the loop, the benchmark, what's proven, what's open, the session narrative, the runbook, and
+  the decisions waiting on a human. Read it first if you're new to agent1.
+
 ## Where the rest lives
 
 - Benchmark spec + engine: [`../bench/BENCHMARK.md`](../bench/BENCHMARK.md) (§4 = every case).
