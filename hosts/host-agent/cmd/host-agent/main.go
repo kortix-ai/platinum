@@ -1923,7 +1923,7 @@ func pollLoop(ctx context.Context) {
 		fresh := cmds[:0]
 		for _, c := range cmds {
 			ids = append(ids, c.ID)
-			if _, dup := inflightCmds.LoadOrStore(c.ID, struct{}{}); dup {
+			if _, dup := inflightCmds.LoadOrStore(commandDeliveryKey(c), struct{}{}); dup {
 				continue
 			}
 			fresh = append(fresh, c)
@@ -1965,8 +1965,19 @@ func executeHostCommand(ctx context.Context, c hostCommand) {
 	// Keep the id in the dedupe map for a grace period after the completion
 	// lands — a redelivery already in flight when we completed must still be
 	// recognized as a duplicate.
-	defer time.AfterFunc(30*time.Second, func() { inflightCmds.Delete(c.ID) })
+	defer time.AfterFunc(30*time.Second, func() { inflightCmds.Delete(commandDeliveryKey(c)) })
 	handle(ctx, c)
+}
+
+// commandDeliveryKey distinguishes at-least-once redelivery of one queue
+// attempt from an intentional control-plane retry of the same command row.
+// The CP increments attempts before putting a failed idempotent operation back
+// to pending. Dedupe by id alone suppressed that retry for 30 seconds; because
+// the host ACKed the suppressed delivery, the row then stayed in_progress until
+// its visibility timeout (30 minutes for archive/backup). Same id + same attempt
+// remains protected against a lost ACK executing twice.
+func commandDeliveryKey(c hostCommand) string {
+	return fmt.Sprintf("%s:%d", c.ID, c.Attempts)
 }
 
 // serialHostCommandLoop is split from the production handler so ordering is a
@@ -1993,6 +2004,7 @@ type hostCommand struct {
 	SandboxID *string         `json:"sandbox_id"`
 	Op        string          `json:"op"`
 	Payload   json.RawMessage `json:"payload"`
+	Attempts  int             `json:"attempts"`
 }
 
 func handle(ctx context.Context, c hostCommand) {

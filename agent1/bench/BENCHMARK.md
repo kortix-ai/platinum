@@ -1,5 +1,14 @@
 # PlatinumBench — capacity, resilience & competitive proof
 
+**BENCH_VERSION: 22** — adds the F1 process-scoped S3 outage guard. It redirects
+only one selected agent1 host-agent's object-storage endpoint through a transient
+runtime systemd drop-in, while an independently scheduled rollback guarantees
+fault removal. The guard requires every configured archive retry to execute, a
+clean terminal archive failure with no destructive
+data-loss marker, fresh control-plane heartbeat, uninterrupted colocated guest,
+local byte survival, automatic S3 capability recovery, and successful remote
+archive→restore byte fidelity after recovery.
+
 **BENCH_VERSION: 21** — decomposes H3's unchanged 30-second end-to-end gate into
 fault-to-allocator, allocator-to-kernel-OOM, and kernel-OOM-to-terminal-state
 observations. Streamed host markers preserve causal evidence even when the
@@ -258,7 +267,7 @@ the master list — "all the flows across that we could potentially encounter."
 - E6 **Migration failure / half-applied** mid-deploy. *Invariant:* aborts before swap, batch rolled back.
 
 ### F. Storage / data / backup
-- F1 **S3 outage / stall** during archive / restore / CAS fetch. *Invariant:* local-pinned templates still work; retries; no data loss.
+- F1 **S3 outage / stall** during archive / restore / CAS fetch. *Invariant:* local-pinned templates still work; retries; no data loss. `chaos --case s3-outage` faults only one host-agent's S3 endpoint, proves the CP channel and a colocated guest remain live, requires all configured archive attempts to execute and fail without a destructive marker while local bytes survive, then proves S3 capability and archive→restore fidelity recover.
 - F2 **Continuous backup → host-loss restore** (the C1 recovery path). *Measure:* backup lag (RPO), restore fidelity. `durability` guards VM-process loss; `physical-host-loss` guards a real source-server power-off and signed restore on the survivor.
 - F3 **Snapshot signature tamper** (Ed25519). *Invariant:* tampered snapshot refused.
 - F4 **CAS GC under churn** (GC chunks while forks/snapshots race). *Invariant:* no live chunk GC'd; no dedup corruption.

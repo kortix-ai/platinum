@@ -6,6 +6,7 @@
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer l1 [--samples 8] [--hold 12]
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer chaos --case host-agent-kill
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer chaos --case vm-cgroup-oom [--target-index 0]
+//   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer chaos --case s3-outage [--target-index 0]
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer durability
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer physical-host-loss
 //   PT_TOKEN=… bun agent1/bench/run.ts --lane agent1 --layer watchdog
@@ -79,6 +80,13 @@ if (layer === "liveness") {
     );
     write("vm-cgroup-oom", rep);
     console.log(`\nL3 chaos — ${rep.case}: oom-group=${rep.scopeOomGroup ?? "unproven"} oom-kill-delta=${rep.oomKillDelta ?? "unproven"} allocator→OOM=${rep.allocatorToOomSec ?? "unbounded"}s OOM→state=${rep.oomToTerminalStateSec ?? "unbounded"}s victim-RTO=${rep.victimConvergenceSec ?? "unbounded"}s/${rep.victimConvergenceBoundSec}s neighbour-failures=${rep.neighbourProbeFailures}/${rep.neighbourProbeAttempts} agent=${rep.hostAgentSurvived ? "SURVIVED" : "FAILED"} recovery=${rep.recoverySec ?? "unbounded"}s invariant=${rep.invariantHeld ? "HELD" : "VIOLATED"}`);
+    process.exit(rep.invariantHeld ? 0 : 1);
+  }
+  if (chaosCase === "s3-outage") {
+    const { runS3Outage } = await import("./s3Outage.ts");
+    const rep = await runS3Outage(p, lane, api, process.env.PT_TOKEN, Number(arg("target-index") ?? 0));
+    write("s3-outage", rep);
+    console.log(`\nL3 chaos — ${rep.case}: detection=${rep.faultDetectedSec ?? "unbounded"}s archive-failure=${rep.archiveFailureSec ?? "unbounded"}s/${rep.archiveFailureClass ?? "unknown"} retries=${rep.archiveAttemptsObserved ?? "unproven"}/${rep.archiveMaxAttempts ?? "unknown"} retry-execution=${rep.retryExecutionHeld ? "HELD" : "FAILED"} heartbeat=${rep.hostHeartbeatHeld ? "HELD" : "FAILED"} neighbour-failures=${rep.neighbourProbeFailures}/${rep.neighbourProbeAttempts} local-data=${rep.localDataHeldDuringOutage ? "HELD" : "FAILED"} recovery=${rep.recoverySec ?? "unbounded"}s restored-marker=${rep.restoredMarkerHeld ? "HELD" : "FAILED"} invariant=${rep.invariantHeld ? "HELD" : "VIOLATED"}`);
     process.exit(rep.invariantHeld ? 0 : 1);
   }
   const { runChaos } = await import("./chaos.ts");
