@@ -2132,8 +2132,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       //
       // IT COVERS BOTH ARMS OF THIS ENQUEUE. A `!useRestore` in this condition
       // gave restore_clone a 100% failure rate from 2026-08-09 to 2026-08-12 —
-      // 35 consecutive commands, ZERO successes — while sandbox.create for the
-      // SAME template ran 249/254 on the size-derived 4156 s. Same call site,
+      // 31 consecutive commands, ZERO successes — while sandbox.create for the
+      // SAME template ran 5/7, and the size-derived deadline ran 293/298
+      // fleet-wide since 08-09. Same call site,
       // same customer spawn, same pipeline; only the cold arm was budgeted.
       //
       // The warm arm is not the cheap one: it reflinks the SNAPSHOT's 50 GiB

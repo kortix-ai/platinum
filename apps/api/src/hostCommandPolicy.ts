@@ -342,10 +342,12 @@ export function stopVisibilityTimeoutS(
 // IT IS ONE FUNCTION BECAUSE IT WAS ONCE ONE BRANCH, and the branch is the bug.
 // The sizing was written for the cold arm and gated on `!useRestore`, so
 // restore_clone kept the flat 180 s from POLICIES above. Prod 2026-08-09 →
-// 2026-08-12: 35 consecutive restore_clone commands, 0 done, every one reaped at
+// 2026-08-12: 31 CONSECUTIVE restore_clone commands, 0 done (35 failures in all since
+// 08-09; four of them predate the last successes at 13:59 and 14:06 that day), every one reaped at
 // 180-203 s with "[reconcile: in_progress past visibility_timeout, host-agent
 // crash?]" — while sandbox.create for the SAME template (tpl_01KZQFF8GS…,
-// 20 GiB CAS / 50 GiB rootfs) ran 249/254 on a 4156 s deadline from this exact
+// 20 GiB CAS / 50 GiB rootfs) ran 5/7 on this template — and fleet-wide, every op given the
+// size-derived deadline ran 293/298 since 08-09 — from this exact
 // formula. The host had not crashed: node-1's journal shows those clones
 // finishing at 112-512 s and reporting `running`, by which time the reconciler
 // had already stamped deleted_at and enqueued sandbox.delete.

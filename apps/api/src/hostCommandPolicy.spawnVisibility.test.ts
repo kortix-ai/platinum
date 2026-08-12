@@ -11,7 +11,8 @@
 // deleted_at and enqueued sandbox.delete, and the late completion was dropped by
 // the origCmd.finishedAt duplicate guard — so a healthy VM was built and binned.
 //
-// sandbox.create for the SAME template ran 249/254 in the same window on a 4156 s
+// sandbox.create for the SAME template ran 5/7 in the same window (and 293/298
+// fleet-wide for every size-derived deadline) on a 4156 s
 // deadline from the same formula. The asymmetry WAS the bug, so the tests assert
 // the symmetry rather than a magic number: same template ⇒ same deadline, on both
 // ops, and the source guard fails if the branch that split them ever comes back.
@@ -151,7 +152,7 @@ describe('the call site wires it to BOTH arms', () => {
 
   test('the visibility timeout is NOT gated on useRestore', () => {
     // THE REGRESSION GUARD. `if (!useRestore && tpl.manifestS3Key …)` is the
-    // exact line that produced 35 consecutive failures.
+    // exact line that produced 31 consecutive failures.
     //
     // It is asserted STRUCTURALLY, and the first draft of this guard is why.
     // That draft sliced from `createVisTimeoutS` to the next `;` and asserted no
