@@ -14,6 +14,12 @@ package main
 // Unbounded, that is what produced cp=22499ms alongside a running
 // sandbox.backup, and the 782804ms clone that cordoned two hosts for slow_boot
 // and pushed them past the heartbeat deadline into host_lost.
+//
+// …AND BOUNDED IS NOT ENOUGH once a background taker exists. The stop-snapshot
+// staging clone (snapupload_stage.go) takes this same gate, and stops fan out
+// with no per-cycle cap. A cap alone would let four of them hold every slot
+// while a user's create waited — the failure heavyOpsGate was reshaped for two
+// days earlier (creates p50 12.1 s → 248.7 s). Hence cap 4 / bgCap 3.
 
 import (
 	"os"
@@ -27,17 +33,17 @@ import (
 func TestCloneGateBoundsConcurrency(t *testing.T) {
 	// The property that matters: no more than cap clones in flight at once,
 	// however many spawns arrive together.
-	cap := cap(cloneGate)
-	if cap <= 0 {
+	capacity := cloneGate.cap
+	if capacity <= 0 {
 		t.Fatal("cloneGate has no capacity — clones are unbounded")
 	}
 	var inFlight, peak int64
 	var wg sync.WaitGroup
-	for i := 0; i < cap*5; i++ {
+	for i := 0; i < capacity*5; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			cloneGate <- struct{}{}
+			cloneGate.acquire(false)
 			n := atomic.AddInt64(&inFlight, 1)
 			for {
 				p := atomic.LoadInt64(&peak)
@@ -47,15 +53,15 @@ func TestCloneGateBoundsConcurrency(t *testing.T) {
 			}
 			time.Sleep(2 * time.Millisecond)
 			atomic.AddInt64(&inFlight, -1)
-			<-cloneGate
+			cloneGate.release(false)
 		}()
 	}
 	wg.Wait()
-	if peak > int64(cap) {
-		t.Fatalf("peak concurrent clones %d exceeded the cap %d", peak, cap)
+	if peak > int64(capacity) {
+		t.Fatalf("peak concurrent clones %d exceeded the cap %d", peak, capacity)
 	}
-	if len(cloneGate) != 0 {
-		t.Fatalf("gate leaked %d slot(s) — a leak throttles every later spawn to zero", len(cloneGate))
+	if inUse, _, _ := cloneGate.stats(); inUse != 0 {
+		t.Fatalf("gate leaked %d slot(s) — a leak throttles every later spawn to zero", inUse)
 	}
 }
 
@@ -64,12 +70,26 @@ func TestCloneGateIsSizedForSpawnsNotBuilds(t *testing.T) {
 	// serialise ordinary spawn bursts for no reason. And a cap this side of the
 	// measured degradation keeps the worst in-flight clone (~5s at 4) far inside
 	// the 90s slow-boot cordon.
-	if cap(cloneGate) < cap(buildGate) {
+	if cloneGate.cap < cap(buildGate) {
 		t.Fatalf("clone cap %d is tighter than the build cap %d — clones are far shorter and should not be throttled harder",
-			cap(cloneGate), cap(buildGate))
+			cloneGate.cap, cap(buildGate))
 	}
-	if cap(cloneGate) > 8 {
-		t.Fatalf("clone cap %d is high enough to re-admit the degradation this bounds (3.2x was already reached at 4)", cap(cloneGate))
+	if cloneGate.cap > 8 {
+		t.Fatalf("clone cap %d is high enough to re-admit the degradation this bounds (3.2x was already reached at 4)", cloneGate.cap)
+	}
+}
+
+func TestBackgroundClonesCanNeverHoldEverySlot(t *testing.T) {
+	// buildio.go states this as an invariant rather than a preference, because
+	// the alternative is measured: background warms holding every heavyOpsGate
+	// slot took creates from p50 12.1 s to p50 248.7 s (max 900 s) and became the
+	// dominant source of [alert:stuck_provisioning]. The stop-snapshot staging
+	// clone is the background taker on THIS gate, and stops fan out with no
+	// per-cycle cap, so the same arithmetic applies.
+	if cloneGate.bgCap >= cloneGate.cap {
+		t.Fatalf("background clones may hold %d of %d slots — a burst of stops can hold every one, "+
+			"and a user's sandbox.create then queues behind clones nobody is waiting on",
+			cloneGate.bgCap, cloneGate.cap)
 	}
 }
 
@@ -88,12 +108,12 @@ func TestSourceGuardCloneSlotIsReleasedByDefer(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := string(raw)
-	i := strings.Index(src, "cloneGate <- struct{}{}")
+	i := strings.Index(src, "cloneGate.acquire(false)")
 	if i < 0 {
 		t.Fatal("clone gate acquire not found")
 	}
 	after := src[i : i+400]
-	if !strings.Contains(after, "defer func() { <-cloneGate }()") {
+	if !strings.Contains(after, "defer cloneGate.release(false)") {
 		t.Fatal("the clone slot is not released by defer — a failed copy leaks it and throttles the host to zero")
 	}
 }

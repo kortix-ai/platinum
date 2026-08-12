@@ -810,6 +810,10 @@ func main() {
 	// builds). Every marker still on disk is such an orphan → mark it 'failed' now so
 	// the CP terminalizes it in seconds and the caller can retry. See command_recover.go.
 	reconcileOrphanedCommands()
+	// 1.56. Reclaim stop-snap upload clones stranded by whatever killed the last
+	// agent. Must run BEFORE pollLoop (1.9) — that is what makes a blanket
+	// RemoveAll provably safe, since no upload of ours can be in flight yet.
+	sweepSnapUploadStaging()
 	// 1.6. Sweep orphaned CH processes — any cloud-hypervisor not matching a
 	// vmEntry we recovered above is leftover from prior runs and would slowly
 	// OOM the host. Run at startup AND every 60 s so a slow leak doesn't pile
@@ -3811,8 +3815,11 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		// on a failed copy, and a slot leaked on that path ratchets the cap down
 		// until every spawn on this host blocks for ever — strictly worse than
 		// having no gate at all.
-		cloneGate <- struct{}{}
-		defer func() { <-cloneGate }()
+		// FOREGROUND: a user is waiting on this clone. That classification is
+		// what stops the stop-snapshot staging clone (background, same gate)
+		// from ever holding all four slots — see cloneGate in buildio.go.
+		cloneGate.acquire(false)
+		defer cloneGate.release(false)
 		clone := exec.Command("cp", "--reflink=always", rootfsPath, overlayPath)
 		if out, err := clone.CombinedOutput(); err != nil {
 			_ = os.Remove(overlayPath) // a partial dst would break the retry
@@ -4957,7 +4964,14 @@ func removeSandboxLocalArtifacts(sandboxID string) {
 	if sandboxID == "" || strings.ContainsAny(sandboxID, "/\\") {
 		return
 	}
-	for _, dir := range []string{"vms", "snapshots"} {
+	// snap-upload: the reflink clone a stop-snapshot upload reads from. It lives
+	// outside the jaildir on purpose (see snapUploadStagingDir), so reaping vms/
+	// cannot reach it. Unlinking it under an upload that is still running is safe
+	// and correct — the goroutine's open FDs keep reading the bytes it already
+	// had, and uploadVMDirToS3 opens rootfs, then memory, then the sidecars in
+	// sequence, so a later open that fails just yields partial refs, which the
+	// HasRootfs && HasMemory guard refuses to publish.
+	for _, dir := range []string{"vms", "snapshots", "snap-upload"} {
 		if err := os.RemoveAll(filepath.Join(dataRoot, dir, sandboxID)); err != nil {
 			log.Printf("[host-agent] sandbox.delete %s: remove %s/ failed: %v", sandboxID, dir, err)
 		}
