@@ -881,3 +881,11 @@ agent1/bench/run.ts --lane agent1 --layer durability`; final reports
 runner compile, diff check, live host/zero-leak audit, and independent liveness passed;
 implementation/evidence commit `36eb6e26`. No main/staging/prod branch, host, API, or
 environment was touched.
+
+closeout: committed/pushed only `agent1` through memory commit `35829b05`. Local HEAD
+and `origin/agent1` matched exactly and the worktree was clean. Push-triggered Quality
+`31608749211`, DB Migrations `31608749385`, Tests `31608750459`, and Secret Scan
+`31608749318` were queued/running, so their eventual results are not claimed. Public
+agent1 health remained green after the push; both hosts remained ready/proxy-reachable
+at zero allocation. No runtime deployment was required because the kept change is a
+benchmark/verifier guard, tests, retained evidence, and memory only.
