@@ -49,7 +49,7 @@ import { sweepFailedSandboxes } from '../sweepFailed';
 // part — an OOM cascade is a worse availability outcome than a predictable 503.
 import { BUILDER_ORG_ID } from '../seedBaker';
 import { withRetry } from '../db/retry';
-import { enqueueHostCommand, spawnVisibilityTimeoutS } from '../hostCommandPolicy';
+import { enqueueHostCommand, spawnVisibilityTimeoutS, LIVE_BACKUP_CMDS } from '../hostCommandPolicy';
 import { withPolicyApplySlot, PolicyApplyBusyError } from '../policyApplyGate';
 import { wakeHost } from '../commandWake';
 import { creditGateBlockReason } from '../billingGate';
@@ -3904,29 +3904,49 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox must be running to back up', state: sbx.state }, 409);
-    if ((sbx as any).backupState === 'in_progress' || (sbx as any).backupState === 'pending') {
-      return c.json({ error: 'backup already in flight', backup_state: (sbx as any).backupState }, 409);
-    }
     // Atomic claim — the previous "read-then-write" was a race: two clients
     // POSTing /backup at the same time could both see backupState=null on
     // their read, both write 'pending', and both queue a hostCommand. The
     // RETURNING clause tells us whether THIS request was the one that won
     // the claim; if rows is empty, someone beat us to it.
-    const claim = await db.execute(sqlExpr`
-      UPDATE ${sandboxes}
-         SET backup_state = 'pending'
-       WHERE id = ${id}
-         AND state = 'running'
-         AND (backup_state IS NULL OR backup_state NOT IN ('pending','in_progress'))
-       RETURNING id
-    `);
-    if ((claim as any[]).length === 0) {
-      return c.json({ error: 'backup already in flight (lost race)', backup_state: 'pending' }, 409);
-    }
-    await enqueueHostCommand({
-      hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.backup',
-      payload: { sandboxId: id },
+    //
+    // "Already in flight" is LIVE_BACKUP_CMDS, not backup_state. A row whose
+    // completion callback was lost keeps backup_state='pending' for ever, and
+    // this endpoint used to answer 409 "backup already in flight" to every
+    // subsequent request — so the operator's manual escape hatch was wedged shut
+    // by exactly the bug they were trying to work around. Measured on prod
+    // 2026-08-13: 12 running sandboxes in that state, worst 4.81 days without a
+    // backup. See LIVE_BACKUP_CMDS (hostCommandPolicy.ts).
+    //
+    // ONE TRANSACTION, deliberately. The reconciler's claim reads the same
+    // liveness test, so 'pending' must never be observable without the command
+    // that justifies it: committing the flag first and enqueuing after leaves a
+    // window in which the reconciler sees a claimed-but-command-less row, treats
+    // it as wedged (correctly, by its own rule) and queues a second backup of
+    // the same sandbox. enqueueHostCommand stays silent inside a tx, so the
+    // wake fires below, after COMMIT. (The reconciler's own claim→enqueue gap is
+    // a few ms inside a leader singleton and costs at worst a duplicate backup
+    // command, never a wedge — see the note there.)
+    let cmdId: string | null = null;
+    await db.transaction(async (tx) => {
+      const claim = await tx.execute(sqlExpr`
+        UPDATE ${sandboxes}
+           SET backup_state = 'pending'
+         WHERE id = ${id}
+           AND state = 'running'
+           AND NOT EXISTS (SELECT 1 FROM (${LIVE_BACKUP_CMDS}) live WHERE live.sandbox_id = ${id})
+         RETURNING id
+      `);
+      if ((claim as any[]).length === 0) return;
+      cmdId = await enqueueHostCommand({
+        hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.backup',
+        payload: { sandboxId: id },
+      }, tx);
     });
+    if (!cmdId) {
+      return c.json({ error: 'backup already in flight', backup_state: (sbx as any).backupState ?? 'pending' }, 409);
+    }
+    wakeHost(sbx.hostId!);
     await audit(auth, 'sandbox.backup', id, c);
     return c.json({ id, backup_state: 'pending' });
   })

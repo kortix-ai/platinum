@@ -16,7 +16,7 @@
 import { test, expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
-import { makeTemplate, makeHost, makeHostCommand } from './test/factories';
+import { makeTemplate, makeHost, makeHostCommand, makeOrg, makeSandbox, cleanupOrg } from './test/factories';
 import { gather, readConfig, evaluate, markCordonsAnnounced, markBuildFailuresAnnounced } from '../scripts/alert-cron';
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -548,4 +548,125 @@ dbTest('a backlog on a DOWN host does not count — silentHosts owns that', asyn
 
   await pg!`DELETE FROM host_commands WHERE id LIKE ${QB + '%'}`;
   await pg!`DELETE FROM hosts WHERE id IN (${QH_UP}, ${QH_DOWN})`;
+});
+
+// ── 2026-08-13: nothing watched whether backups were actually HAPPENING ──────
+//
+// Every check above watches the MACHINERY — hosts, queues, commands, builds.
+// None watched the outcome the machinery exists for. So 12 running customer
+// sandboxes sat excluded from backup (worst: 4.81 days) with every check green
+// and correct throughout, and it took a hand-written query to find them.
+//
+// The hard part is the threshold, because a host legitimately runs a backup
+// DEFICIT: measured on prod, demand is 27-37 backups/h per host against
+// 14.6-33.7/h achieved, so "older than backup_interval_min" is true of much of
+// the fleet much of the time and would page continuously. See BACKUP_STALE_MIN
+// for the derivation of 6 h — achieved round trip (1.85 h) plus the longest
+// observed drain stall (1.15 h), doubled.
+
+/** A running sandbox whose newest off-host copy is `ageMin` minutes old. */
+async function staleSbx(
+  rel: { orgId: string; templateId: string; hostId: string },
+  o: { ageMin: number; never?: boolean; set?: string },
+): Promise<string> {
+  const id = await makeSandbox(pg!, rel, { state: 'running' });
+  await pg!`UPDATE sandboxes
+               SET created_at          = now() - make_interval(mins => ${o.ageMin + 60}),
+                   last_backup_at      = ${o.never ? null : pg!`now() - make_interval(mins => ${o.ageMin})`},
+                   backup_interval_min = 60,
+                   backup_state        = 'pending'
+             WHERE id = ${id}`;
+  if (o.set) await pg!.unsafe(`UPDATE sandboxes SET ${o.set} WHERE id = '${id}'`);
+  return id;
+}
+
+async function backupFixture(): Promise<{ orgId: string; templateId: string; hostId: string }> {
+  return {
+    orgId: await makeOrg(pg!),
+    templateId: await makeTemplate(pg!),
+    hostId: await makeHost(pg!, { state: 'ready' }),
+  };
+}
+
+async function dropFixture(f: { orgId: string; templateId: string; hostId: string }): Promise<void> {
+  await pg!`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN
+              (SELECT id FROM sandboxes WHERE org_id = ${f.orgId})`;
+  await pg!`DELETE FROM sandboxes WHERE org_id = ${f.orgId}`;
+  await pg!`DELETE FROM templates WHERE id = ${f.templateId}`;
+  await pg!`DELETE FROM hosts WHERE id = ${f.hostId}`;
+  await cleanupOrg(pg!, f.orgId);
+}
+
+dbTest('normal per-host lag does NOT page, a truly stale sandbox does', async () => {
+  const f = await backupFixture();
+  try {
+    const before = (await gather(pg!, readConfig({}))).metrics.staleBackups;
+
+    // 111 min: the worst round trip measured on prod (27 running sandboxes on
+    // ams-2 ÷ 14.6 achieved backups/h). This is the deficit the alert must
+    // tolerate — an "older than backup_interval_min" check pages on it.
+    await staleSbx(f, { ageMin: 111 });
+    expect((await gather(pg!, readConfig({}))).metrics.staleBackups).toBe(before);
+
+    // 4.81 days: the worst of the 12 wedged prod rows.
+    await staleSbx(f, { ageMin: Math.round(4.81 * 24 * 60) });
+    const g = await gather(pg!, readConfig({}));
+    expect(g.failed).toEqual([]);
+    expect(g.metrics.staleBackups).toBe(before + 1);
+    expect(evaluate(g.metrics, readConfig({})).find((a) => a.key === 'backup_stale')?.severity)
+      .toBe('critical');
+  } finally {
+    await dropFixture(f);
+  }
+});
+
+dbTest('a sandbox that has NEVER been backed up counts, measured from created_at', async () => {
+  // The worst case, and the one a `last_backup_at IS NOT NULL` filter drops: no
+  // copy of this sandbox exists anywhere in the world.
+  const f = await backupFixture();
+  try {
+    const before = (await gather(pg!, readConfig({}))).metrics.staleBackups;
+    await staleSbx(f, { ageMin: 3000, never: true });
+    expect((await gather(pg!, readConfig({}))).metrics.staleBackups).toBe(before + 1);
+  } finally {
+    await dropFixture(f);
+  }
+});
+
+dbTest('sandboxes the platform never backs up are not counted as unprotected', async () => {
+  // interval 0 is an explicit opt-out and pool boxes are disposable — both are
+  // excluded from claimDueBackups, so paging about them would page about a
+  // decision we made on purpose. Stopped and deleted rows have no live guest.
+  const f = await backupFixture();
+  const old = Math.round(4.81 * 24 * 60);
+  try {
+    const before = (await gather(pg!, readConfig({}))).metrics.staleBackups;
+    await staleSbx(f, { ageMin: old, set: 'backup_interval_min = 0' });
+    await staleSbx(f, { ageMin: old, set: `metadata = '{"pool":"true"}'::jsonb` });
+    await staleSbx(f, { ageMin: old, set: `state = 'stopped'` });
+    await staleSbx(f, { ageMin: old, set: 'deleted_at = now()' });
+    expect((await gather(pg!, readConfig({}))).metrics.staleBackups).toBe(before);
+  } finally {
+    await dropFixture(f);
+  }
+});
+
+dbTest('a longer backup_interval_min scales the threshold instead of paging hourly', async () => {
+  // 6 h is the FLOOR (throughput-bound, so it must not shrink for a short
+  // interval); above a 60-min interval the 6× multiple takes over. A sandbox
+  // deliberately backed up every 4 h is judged against 24 h.
+  const f = await backupFixture();
+  try {
+    const before = (await gather(pg!, readConfig({}))).metrics.staleBackups;
+    await staleSbx(f, { ageMin: 20 * 60, set: 'backup_interval_min = 240' });   // 20 h < 24 h
+    expect((await gather(pg!, readConfig({}))).metrics.staleBackups).toBe(before);
+    await staleSbx(f, { ageMin: 26 * 60, set: 'backup_interval_min = 240' });   // 26 h > 24 h
+    expect((await gather(pg!, readConfig({}))).metrics.staleBackups).toBe(before + 1);
+    // ...and a 5-minute interval is still judged against the 6 h floor: the
+    // fleet cannot beat its round trip just because someone asked it to.
+    await staleSbx(f, { ageMin: 120, set: 'backup_interval_min = 5' });
+    expect((await gather(pg!, readConfig({}))).metrics.staleBackups).toBe(before + 1);
+  } finally {
+    await dropFixture(f);
+  }
 });

@@ -596,6 +596,87 @@ import { wakeHost } from './commandWake';
 import { egressPayload } from './api/network';
 import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
 
+/**
+ * The sandbox.backup commands that are IN FLIGHT right now, as (sandbox_id,
+ * host_id). "In flight" means an unfinished command still inside its OWN
+ * visibility window — nothing else counts, and in particular NOT
+ * sandboxes.backup_state.
+ *
+ * WHY THIS EXISTS, measured on prod 2026-08-13. backup_state is set to 'pending'
+ * when the CP claims a backup (reconciler.claimDueBackups, POST /:id/backup) and
+ * cleared ONLY by the host's completion callback (POST /commands/complete,
+ * api/hosts.ts). Every other way a backup can end leaves it set: the visibility
+ * reaper marks the COMMAND failed and never touches the sandbox row, a host roll
+ * restarts the agent and drops its in-flight work, a CP restart loses the
+ * callback mid-request. Both claim sites then excluded 'pending' for ever, so
+ * ONE lost completion removed a running customer sandbox from backup
+ * PERMANENTLY — and the 7-day host_commands purge then erased the evidence that
+ * a backup had ever been attempted. Measured on prod:
+ *
+ *   12 running, non-deleted customer sandboxes sat at backup_state='pending'
+ *   with no live sandbox.backup command. The worst had gone 4.81 DAYS without a
+ *   backup. 17 of the 90 running rows read 'pending' at that moment.
+ *
+ * That is not a cosmetic wedge. The reconciler's destructive paths are
+ * survivable only where a completed backup exists, so a sandbox wedged out of
+ * backup is a deletion that cannot be walked back.
+ *
+ * The fix is deliberately NOT another place that clears backup_state. A state
+ * that stays wrong until someone remembers to clear it IS the defect, and the
+ * next clearer can be forgotten just as easily as this one was. Instead the
+ * claim reads the fact directly, and the fact EXPIRES BY ITSELF: past
+ * visibility_timeout_s a command stops counting whatever happened to it, so no
+ * lost callback, no crashed reaper and no path added years from now can wedge a
+ * sandbox out of backups. Self-healing by construction, not by remembering.
+ *
+ * Deliberately NOT `status IN ('pending','in_progress')`: a command nothing ever
+ * picks up stays status='pending' with no clock on it at all, which is the same
+ * permanent-exclusion bug moved one table over. finished_at plus the window is
+ * the only formulation with no wedge left in it.
+ *
+ * The clock is COALESCE(picked_at, created_at) — character for character the one
+ * the visibility reaper uses (reconciler.ts §3.1), so "live" means exactly "the
+ * reaper has not reaped it yet" and the two cannot drift into disagreeing about
+ * the same command. It matters: sandbox.backup has max_attempts=3, and a
+ * re-enqueued command legitimately runs past its FIRST window. Measured over 7
+ * days of prod (10,415 completed backups), the fraction that outlived the window
+ * and would have been claimed a second time — a wasted full tar+upload of a
+ * whole rootfs:
+ *
+ *   from created_at                  42 / 10,415  (0.40 %, ~6 duplicates/day)
+ *   from COALESCE(picked_at, …)       8 / 10,415  (0.077 %)
+ *
+ * Still bounded, so still wedge-free: picked_at only advances when a host picks
+ * the command up (it IS working on it), the reaper NULLs it on every re-enqueue
+ * so the fallback is the fixed created_at, and at max_attempts the command is
+ * marked failed with finished_at set. Nothing here can be refreshed for ever.
+ *
+ * backup_state is still written — the dashboard and /v1/sandboxes render it —
+ * it just no longer GATES anything.
+ *
+ * ONE definition, THREE questions. Both claim sites ask "is THIS sandbox's
+ * backup in flight" (matched on sandbox_id), and claimDueBackups also asks "how
+ * many are in flight on THIS host" for the BACKUP_INFLIGHT_PER_HOST cap (#627,
+ * grouped by host_id). They are the same rows read two ways on purpose: two
+ * hand-written copies of this window would eventually disagree about whether one
+ * command is live, and every way they can disagree ends in something that never
+ * expires — a sandbox, or a whole host, wedged out of backups for good. host_id
+ * is selected here rather than re-derived by the caller for the same reason.
+ *
+ * Callers must use NOT EXISTS, never `id NOT IN (…)`: sandbox_id is nullable, and
+ * a single NULL makes NOT IN answer NULL for every row — the claim would match
+ * nothing at all, which is the wedge again, fleet-wide. NOT EXISTS simply never
+ * matches a NULL, so the rows stay countable for the per-host cap (a backup
+ * command occupies the host's archiveGate slot whether or not we can attribute
+ * it to a sandbox row) while being harmless to the per-sandbox test.
+ */
+export const LIVE_BACKUP_CMDS = sql`
+  SELECT sandbox_id, host_id
+    FROM ${hostCommands}
+   WHERE op = 'sandbox.backup'
+     AND finished_at IS NULL
+     AND COALESCE(picked_at, created_at) > NOW() - make_interval(secs => visibility_timeout_s)`;
+
 // Centralised host_command enqueuer. Use this instead of direct
 // db.insert(hostCommands).values({...}) so the per-op visibility/retry
 // policy is applied consistently. Accepts an optional `tx` (Drizzle

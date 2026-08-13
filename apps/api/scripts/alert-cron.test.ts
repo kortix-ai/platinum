@@ -1,7 +1,9 @@
 import { test, expect, describe } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   readConfig, evaluate, formatPayload, gather, probeDb, probeDbWithRetry, dbUnreachableAlert, run,
-  markCordonsAnnounced, decideDeliveries,
+  markCordonsAnnounced, decideDeliveries, BACKUP_STALE_MIN,
   type Metrics, type Config,
 } from './alert-cron';
 
@@ -12,7 +14,7 @@ const cfg: Config = {
   ramAllocRatio: 0.8, ramTightFreeMb: 4096, fleetSlotsWarn: 12, fleetSlotsCrit: 4, fleetBreachTicks: 3, fleetCheckEnabled: true, webhookUrl: '',
   buildWindowMin: 30, buildFailThreshold: 1,
 };
-const zero: Metrics = { stuckProvisioning: 0, silentHosts: 0, readyHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0 };
+const zero: Metrics = { stuckProvisioning: 0, silentHosts: 0, readyHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0 };
 
 describe('evaluate', () => {
   test('all-clear → no alerts', () => {
@@ -184,6 +186,7 @@ const CHECK_KEYS = [
   'stuckProvisioning', 'silentHosts', 'readyHosts', 'cpSamplerStaleSec', 'queueBacklog', 'failedCommands', 'fullHosts',
   'fleetSlots', 'hostErrorSpike', 'recurringFailure', 'cordonedOrDiskCrit', 'diskCritical',
   'cordonedDetail', 'failedBuilds', 'userFacingDenials', 'hostVmLoss', 'ourDbConns',
+  'staleBackups',
 ] as const;
 function makeSql(script: Outcome[], fallback: Outcome = 'ok') {
   const calls: string[] = [];
@@ -881,4 +884,38 @@ test('it names the CP, not the fleet — the 2026-08-08 misdiagnosis', () => {
   expect(a.message).toMatch(/NOT the fleet/);
   expect(a.message).toMatch(/pool|mem/);
   expect(a.severity).toBe('critical');
+});
+
+// ── running sandboxes with no recent off-host copy (2026-08-13) ─────────────
+
+describe('backup_stale', () => {
+  test('ONE unprotected sandbox pages, and pages critical', () => {
+    // Not a threshold-of-N check. The count is how many customers lose their
+    // work the next time a host hard-resets, and the fleet does that every 7-10
+    // days. Everything else on this page is recoverable; this is not.
+    expect(evaluate({ ...zero, staleBackups: 0 }, cfg).map(a => a.key)).not.toContain('backup_stale');
+    const a = evaluate({ ...zero, staleBackups: 1 }, cfg).find(x => x.key === 'backup_stale')!;
+    expect(a.severity).toBe('critical');
+    expect(a.count).toBe(1);
+  });
+
+  test('the page distinguishes itself from the backup deficit and carries its own query', () => {
+    // A responder who reads "backups are behind" will close it: backups ARE
+    // behind, permanently and by design (measured demand 27-37/h per host vs
+    // 14.6-33.7/h achieved). The message has to say this is not that, and hand
+    // over the query that names the rows.
+    const a = evaluate({ ...zero, staleBackups: 12 }, cfg).find(x => x.key === 'backup_stale')!;
+    expect(a.message).toMatch(/not the backup deficit/i);
+    expect(a.message).toMatch(/SELECT id, host_id, backup_state, last_backup_at/);
+  });
+
+  test('MUTANT: the threshold is not an env knob', () => {
+    // Every other number here is readConfig()-tunable. This one is derived from
+    // measured achieved throughput, and a threshold you can tune from the
+    // environment is a threshold that gets tuned until it stops firing.
+    const src = readFileSync(join(import.meta.dir, 'alert-cron.ts'), 'utf8');
+    expect(src).not.toMatch(/PT_ALERT_BACKUP_STALE/);
+    expect(Object.keys(readConfig({}))).not.toContain('backupStaleMin');
+    expect(BACKUP_STALE_MIN).toBe(360);
+  });
 });

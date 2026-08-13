@@ -83,7 +83,13 @@ beforeAll(async () => {
   pg = intPg();
   // Ambient rows in a dev DB would be claimed alongside the fixtures and make
   // "only my sandbox came back" unprovable. Park every other sandbox.
-  await pg`UPDATE sandboxes SET backup_state = 'in_progress' WHERE backup_state IS DISTINCT FROM 'in_progress'`;
+  //
+  // Parking used to be `backup_state = 'in_progress'`, and that stopped working
+  // on 2026-08-13: backup_state no longer excludes anything, because a row whose
+  // completion callback was lost kept it set for ever and was never backed up
+  // again (12 running prod sandboxes, worst 4.81 days). Opting the ambient rows
+  // OUT of continuous backup is the exclusion that is actually load-bearing.
+  await pg`UPDATE sandboxes SET backup_interval_min = 0 WHERE backup_interval_min > 0`;
   orgId = await makeOrg(pg);
   tplId = await makeTemplate(pg);
 });
@@ -192,7 +198,13 @@ describe('priority: the sandbox with NO copy goes first', () => {
 });
 
 describe('the per-host IN-FLIGHT cap (not just one claim per cycle)', () => {
-  /** An unfinished sandbox.backup command on `hostId`, created `ageS` ago. */
+  /** An unfinished sandbox.backup command on `hostId`, created `ageS` ago.
+   *  Deliberately not attached to a sandbox row: these exist to occupy the
+   *  HOST's slots, and giving them real sandboxes would put fixtures with the
+   *  same age and the same NULL last_backup_at into the ORDER BY, where
+   *  DISTINCT ON breaks the tie arbitrarily and the assertion below turns
+   *  flaky. LIVE_BACKUP_CMDS counts them for exactly that reason — a backup
+   *  command holds an archiveGate slot whether or not we can attribute it. */
   const inflight = (hostId: string, ageS = 60) =>
     makeHostCommand(pg!, { hostId }, {
       op: 'sandbox.backup', status: 'in_progress',
@@ -285,8 +297,12 @@ describe('the per-host IN-FLIGHT cap (not just one claim per cycle)', () => {
 
 describe('every pre-existing exclusion survives the change', () => {
   dbTest('a backup already in flight is not claimed again', async () => {
+    // "In flight" is a LIVE sandbox.backup command, not backup_state — the flag
+    // alone excluded for ever once a completion was lost. Both are set here so
+    // this asserts the exclusion still holds for a genuinely running backup.
     const h = await host();
     const id = await sbx(h, { createdMinAgo: 30, lastBackupMin: null, backupState: 'in_progress' });
+    await makeHostCommand(pg!, { hostId: h, sandboxId: id }, { op: 'sandbox.backup', status: 'in_progress' });
     expect(await claim()).not.toContain(id);
   });
 
@@ -316,13 +332,17 @@ describe('every pre-existing exclusion survives the change', () => {
     expect(await claim()).not.toContain(id);
   });
 
-  dbTest('claiming flips backup_state to pending, so the next cycle skips it', async () => {
+  dbTest('claiming flips backup_state to pending, and the COMMAND is what skips it next cycle', async () => {
     const h = await host();
     const id = await sbx(h, { createdMinAgo: 30, lastBackupMin: null });
     const rows = await claimDueBackups();               // real claim, NOT undone
     expect(rows.map((r) => r.id)).toContain(id);
     const [row] = await pg!`SELECT backup_state FROM sandboxes WHERE id = ${id}`;
     expect(row.backup_state).toBe('pending');
+    // The flag is display state. The reason the next cycle skips it is the
+    // command cycle() enqueues immediately after the claim — modelled here,
+    // because claimDueBackups() alone does not enqueue.
+    await makeHostCommand(pg!, { hostId: h, sandboxId: id }, { op: 'sandbox.backup', status: 'pending' });
     expect(await claim()).not.toContain(id);            // idempotent across cycles
   });
 });
@@ -348,21 +368,32 @@ dbTest('the due-predicate does not regress to the bare COALESCE form', () => {
 // dropped. Backups keep being enqueued, the host quietly queues them behind
 // archiveGate, and the only symptom is 9 'pending' rows on one machine and
 // in-flight counts that mislead every consumer of them.
-dbTest('the in-flight cap is counted from COMMANDS, never from backup_state', () => {
+dbTest('the in-flight cap counts the SHARED live-command definition, never backup_state', () => {
   const src = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8');
   const claimFn = src.slice(src.indexOf('export async function claimDueBackups'));
   const body = claimFn.slice(0, claimFn.indexOf('\n}\n') + 3);
 
   expect(body).toContain('BACKUP_INFLIGHT_PER_HOST');
-  // Self-expiring window: without it a lost completion callback wedges the host
-  // out of backups for ever.
-  expect(body).toMatch(/finished_at IS NULL/);
-  expect(body).toMatch(/make_interval\(secs => visibility_timeout_s\)/);
-  // The in-flight source must be the command queue. A future "simplification"
-  // to COUNT(*) over sandboxes.backup_state re-introduces the permanent wedge.
-  // (drizzle interpolates the table object, so this is the identifier as
-  // written in the source, not the rendered SQL.)
+  // The per-host count and the per-sandbox exclusion must be the SAME rows.
+  // (drizzle interpolates the tag, so this is the identifier as written in the
+  // source, not the rendered SQL.)
+  expect(body).toContain('WITH live AS (${LIVE_BACKUP_CMDS})');
   const inflightCte = body.slice(body.indexOf('inflight AS'), body.indexOf('due AS'));
-  expect(inflightCte).toContain('${hostCommands}');
+  expect(inflightCte).toContain('FROM live');
+  // A future "simplification" to COUNT(*) over sandboxes.backup_state
+  // re-introduces the permanent wedge, one host at a time instead of one
+  // sandbox at a time. A second hand-written window over host_commands is the
+  // same defect more slowly: two definitions of "live" eventually disagree.
   expect(inflightCte).not.toContain('backup_state');
+  expect(inflightCte).not.toContain('${hostCommands}');
+
+  // And that shared definition has to stay self-expiring, or two stuck commands
+  // pin the count at the cap and stop every backup on the host for ever.
+  const pol = readFileSync(join(import.meta.dir, 'hostCommandPolicy.ts'), 'utf8');
+  const def = pol.slice(pol.indexOf('export const LIVE_BACKUP_CMDS'));
+  const defBody = def.slice(0, def.indexOf('`;') + 2);
+  expect(defBody).toContain('finished_at IS NULL');
+  expect(defBody).toContain('make_interval(secs => visibility_timeout_s)');
+  // host_id is what makes the count possible without a second query.
+  expect(defBody).toContain('host_id');
 });

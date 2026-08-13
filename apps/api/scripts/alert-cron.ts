@@ -172,7 +172,61 @@ export interface Metrics {
   // template build can fail every attempt and no check would notice, because no
   // host is unhealthy and no command is stuck.
   failedBuilds: number;
+  // Added 2026-08-13. NOTHING here watched whether running sandboxes are
+  // actually being BACKED UP — every check above watches the machinery (hosts,
+  // queues, commands, builds) and none watched the outcome that machinery
+  // exists for. So 12 running customer sandboxes were silently excluded from
+  // backup, the worst for 4.81 days, and the only reason anyone found out was a
+  // hand-written query. No host was unhealthy, no command was stuck, no build
+  // failed: every existing check was green and correct, and the data was
+  // unprotected anyway.
+  staleBackups: number;
 }
+
+// How old the newest off-host copy of a RUNNING sandbox may get before it is an
+// incident, expressed as a multiple of that sandbox's own backup_interval_min
+// with a floor — and derived from what the fleet actually achieves, not from
+// what the interval promises, because a host legitimately runs a backup deficit.
+//
+// Measured on prod 2026-08-13 (read-only; host_commands picked_at→finished_at,
+// and sandboxes.last_backup_at):
+//
+//   host        running sbx   achieved/h (6 h)   achieved/h (7 d)   round trip
+//   ams-1 .121       29            24.2               23.2            1.25 h
+//   ams-3 .125       37            33.7               23.9            1.55 h
+//   ams-2 .124       27            24.7               14.6            1.85 h
+//
+// Round trip = running sandboxes ÷ achieved rate: with oldest-copy-first
+// ordering that IS the age the oldest copy on a host reaches in steady state.
+// Every sandbox on prod runs backup_interval_min = 60, so demand is 27-37/h
+// against 14.6-33.7/h achieved — the deficit is real and the alert must not
+// fire on it. Worst round trip: 1.85 h.
+//
+// Add the longest a host legitimately stops draining backups at all. Measured
+// over 7 days, the largest gap between consecutive completions on one host was
+// 68.8 min = 1.15 h (a host roll restarts the agent; 2026-08-12's roll parked
+// one backup for 227 s).
+//
+//   1.85 h round trip + 1.15 h drain stall = 3.0 h ceiling on legitimate lag
+//   × 2 safety                             = 6 h
+//
+// Cross-checked against the fleet as it stands: excluding the 12 wedged rows,
+// the oldest last_backup_at among running sandboxes was 81 min on any host, so
+// 6 h clears the real distribution by 4.4×. And it catches what it exists to
+// catch by 19×: the wedged rows were at 47-115 h.
+//
+// The multiple (6 × interval, floored at 6 h) rather than a flat 6 h: the floor
+// is what the measurement above supports, and it is throughput-bound, so it must
+// NOT shrink when someone sets a 5-minute interval — the fleet still cannot beat
+// its round trip. Above a 60-min interval the multiple takes over, so a sandbox
+// deliberately backed up every 4 h is judged against 24 h, not paged hourly.
+// prod's 60-min interval lands exactly on the derived 6 h.
+//
+// Not a knob. A threshold you can tune from the environment is a threshold that
+// gets tuned until it stops firing; this one is re-derived by re-running the
+// two queries above.
+export const BACKUP_STALE_MIN = 360;
+export const BACKUP_STALE_INTERVAL_MULTIPLE = 6;
 
 // A DB-liveness probe that is deliberately NOT one of the 7 checks: it is the
 // only thing that can tell "Postgres is unreachable" apart from "Postgres is
@@ -499,10 +553,27 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     ['ourDbConns', sql`
       SELECT count(*)::int AS n FROM pg_stat_activity
        WHERE application_name LIKE 'platinum%'`],
+    // RUNNING sandboxes with no recent off-host copy. The one check here that
+    // measures an OUTCOME instead of a mechanism — see BACKUP_STALE_MIN for the
+    // threshold and its arithmetic.
+    //
+    // COALESCE(last_backup_at, created_at): a sandbox that has NEVER been backed
+    // up is the worst case, not an excluded one, and its created_at is the right
+    // clock for how long it has been unprotected. Exclusions mirror
+    // claimDueBackups exactly — interval 0 is an explicit opt-out and pool boxes
+    // are disposable — so this can never page about a sandbox the platform was
+    // never going to back up.
+    ['staleBackups', sql`SELECT count(*)::int AS n FROM sandboxes
+        WHERE state = 'running' AND deleted_at IS NULL
+          AND backup_interval_min > 0
+          AND (metadata->>'pool') IS DISTINCT FROM 'true'
+          AND COALESCE(last_backup_at, created_at) < now() - make_interval(mins =>
+                GREATEST(${BACKUP_STALE_MIN}::int,
+                         backup_interval_min * ${BACKUP_STALE_INTERVAL_MULTIPLE}::int))`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0 };
+  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0 };
   const failed: CheckKey[] = [];
   let detail = '';
   const settled = await Promise.allSettled(checks.map(([, q]) => q));
@@ -669,6 +740,17 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   if (m.failedBuilds >= cfg.buildFailThreshold)
     alerts.push({ key: 'build_failed', severity: 'critical', count: m.failedBuilds,
       message: `${m.failedBuilds} template build(s) FAILED in the last ${cfg.buildWindowMin}m — check templates.build_logs for the reason` });
+  // ONE is enough. This counts running sandboxes whose only copy is the local
+  // disk of one machine, and the fleet loses a host to a hard reset every 7-10
+  // days — so the count is how many customers lose their work when it happens
+  // next. Everything else on this page is recoverable; this one is not.
+  if (m.staleBackups > 0)
+    alerts.push({ key: 'backup_stale', severity: 'critical', count: m.staleBackups,
+      message: `${m.staleBackups} RUNNING sandbox(es) have no off-host backup newer than ${BACKUP_STALE_MIN / 60}h `
+        + `(or ${BACKUP_STALE_INTERVAL_MULTIPLE}× their own backup_interval_min, whichever is longer) — they survive a host loss only as far as their last copy. `
+        + `Normal per-host lag is ~1.9h, so this is not the backup deficit. `
+        + `Run: SELECT id, host_id, backup_state, last_backup_at FROM sandboxes WHERE state='running' AND deleted_at IS NULL `
+        + `AND backup_interval_min > 0 AND COALESCE(last_backup_at, created_at) < now() - interval '${BACKUP_STALE_MIN} minutes' ORDER BY 4 NULLS FIRST` });
   if (m.userFacingDenials >= cfg.denialCountThreshold)
     alerts.push({ key: 'user_denied', severity: 'critical', count: m.userFacingDenials,
       message: `${m.userFacingDenials} user request(s) REFUSED in the last ${cfg.denialWindowMin}m (capacity / limits / denials) — customers are seeing failures; run: SELECT action, count(*) FROM audit_events WHERE status IN ('error','denied') AND created_at > now() - interval '${cfg.denialWindowMin} minutes' GROUP BY 1 ORDER BY 2 DESC` });

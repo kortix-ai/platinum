@@ -37,7 +37,7 @@ import { myDatacenters, normalizeToPublicRegion } from './regions';
 import { pingInvm, hasInFlightExec, type PingResult } from './invmAgent';
 import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
 import { releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
-import { enqueueHostCommand } from './hostCommandPolicy';
+import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
 import {
   BUILD_PRODUCING_OPS_SQL,
@@ -102,6 +102,13 @@ export const FIRST_BACKUP_AFTER_MIN = 3;
 // The guard was named for a bound it never enforced — the whole class of defect
 // this repo keeps finding.
 //
+// WHERE THE COUNT COMES FROM. LIVE_BACKUP_CMDS (hostCommandPolicy.ts), the same
+// definition that answers "is THIS sandbox's backup in flight", grouped by host
+// instead of matched by sandbox. Not from sandboxes.backup_state: that column is
+// cleared only by the host's completion callback, so two lost callbacks would
+// pin a host at the cap and stop every backup on it permanently and silently —
+// the per-host form of the wedge LIVE_BACKUP_CMDS exists to kill.
+//
 // WHY 2 AND NOT 1. The host runs 2 concurrently regardless (archiveGate), so
 // capping the CP at 2 costs ZERO throughput — it only stops queueing work the
 // host cannot start. Capping at 1 WOULD cost throughput, and prod cannot pay it.
@@ -127,18 +134,26 @@ export const BACKUP_INFLIGHT_PER_HOST = 2;
  * Claim the sandboxes due for a backup this cycle, flipping them to
  * backup_state='pending' so the next cycle can't claim them twice.
  *
- * Three rules beyond "is it due":
+ * Four rules beyond "is it due", two of which are ONE fact asked twice:
  *   • at most ONE NEW claim per host per cycle (DISTINCT ON (host_id)) — backups
  *     are tar+S3 and starting 25 at once saturates the NIC (2026-07-21 storm).
- *   • at most BACKUP_INFLIGHT_PER_HOST in flight per host, counted from the
- *     COMMANDS rather than from sandboxes.backup_state. backup_state is only
- *     cleared by the host's completion callback (api/hosts.ts), so a lost
- *     callback pins a row at 'pending' FOREVER; counting those would let two
- *     stuck rows stop every backup on that host permanently. A command's window
- *     is self-expiring — past its own visibility_timeout_s it stops counting,
- *     whatever happened to it — so a host cannot be wedged out of backups by
- *     anything that goes missing. Starvation is impossible by construction, not
- *     by a reaper that also has to work.
+ *   • this SANDBOX has no backup in flight. That exclusion used to read
+ *     backup_state, which is cleared only by the host's completion callback, so
+ *     one lost completion removed a running customer sandbox from backup FOR
+ *     EVER — 12 of them on prod, worst 4.81 days.
+ *   • this HOST has fewer than BACKUP_INFLIGHT_PER_HOST in flight, because that
+ *     is what the host can actually run at once (archiveGate); beyond it the CP
+ *     is only growing a queue it then reads back as load.
+ *
+ *     Both are LIVE_BACKUP_CMDS (hostCommandPolicy.ts) — the same rows grouped
+ *     two ways, not two hand-written windows that can drift apart. It matters
+ *     that it is one definition: the per-host count and the per-sandbox test
+ *     disagreeing about whether a command is live is exactly how one of them
+ *     starts counting something that never expires, and BOTH failure modes are
+ *     permanent-wedge failure modes. The window self-expires, so neither a lost
+ *     callback nor a stuck command can wedge a sandbox, or a whole host, out of
+ *     backups. Starvation is impossible by construction, not by a reaper that
+ *     also has to work.
  *   • never-backed-up sandboxes are claimed FIRST. The old ordering sorted on
  *     COALESCE(last_backup_at, created_at), which ranks a sandbox that has NO
  *     copy anywhere (recent created_at) BELOW one that already has an hour-old
@@ -156,25 +171,26 @@ export const BACKUP_INFLIGHT_PER_HOST = 2;
  * smaller sandboxes per host, a longer backup_interval_min, or a cheaper capture
  * than reflink+tar+upload of a whole rootfs), and it is tracked separately.
  *
+ * THE HEALER. There is no separate remediation for the 12 wedged rows and no
+ * migration: this query IS the healer. A wedged row is exactly a row this
+ * predicate now claims, it is claimed oldest-copy-first, and re-running it is
+ * harmless because a row that got its command is excluded by that command. An
+ * UPDATE that reset backup_state would be a one-shot clean-up of a bug that
+ * would recur on the next lost completion.
+ *
  * Exported so the integration test drives the real query rather than a copy of
  * it that can silently drift back to the broken predicate.
  */
 export async function claimDueBackups(): Promise<{ id: string; host_id: string }[]> {
   const rows = await db.execute(sql`
-    WITH inflight AS (
-      SELECT host_id, count(*) AS n
-        FROM ${hostCommands}
-       WHERE op = 'sandbox.backup'
-         AND finished_at IS NULL
-         AND created_at > NOW() - make_interval(secs => visibility_timeout_s)
-       GROUP BY host_id
-    ),
+    WITH live AS (${LIVE_BACKUP_CMDS}),
+    inflight AS (SELECT host_id, count(*) AS n FROM live GROUP BY host_id),
     due AS (
       SELECT DISTINCT ON (host_id) id, host_id
         FROM ${sandboxes} s
        WHERE state = 'running'
          AND backup_interval_min > 0
-         AND COALESCE(backup_state, 'none') NOT IN ('pending','in_progress')
+         AND NOT EXISTS (SELECT 1 FROM live l WHERE l.sandbox_id = s.id)
          AND host_id IS NOT NULL
          AND COALESCE((SELECT n FROM inflight i WHERE i.host_id = s.host_id), 0)
              < ${BACKUP_INFLIGHT_PER_HOST}
@@ -2194,11 +2210,33 @@ async function cycle(): Promise<void> {
   // 3.6) Continuous backup of running sandboxes. See claimDueBackups().
   const backupRows = await claimDueBackups();
   for (const row of (backupRows as any[])) {
-    await enqueueHostCommand({
-      hostId: row.host_id, sandboxId: row.id, op: 'sandbox.backup',
-      payload: { sandboxId: row.id },
-    });
-    console.log(`[reconciler] backup queued: ${row.id} on ${row.host_id}`);
+    // Per-row isolation, and it is the wedge fix that makes it necessary.
+    // enqueueHostCommand THROWS on a sandbox whose host cannot carry its live
+    // secrets (withEgressReplay). Under the old backup_state gate that throw
+    // silenced itself — the row stayed 'pending' for ever and was never claimed
+    // again, the very bug being fixed here paying for the missing catch. Now
+    // that a claim without a command self-heals, the same throw would abort the
+    // REST of cycle() (capacity reconciliation, drains, GC) every 30 s. Log and
+    // keep going; the row is re-claimed next cycle, and if it never succeeds the
+    // staleBackups alert says so within BACKUP_STALE_MIN (alert-cron.ts).
+    //
+    // Not transactional with the claim above, and it does not need to be: the
+    // reconciler is a region-LEADER singleton whose cycle is awaited end to end,
+    // so nothing else in this process can observe the gap, and a CP death inside
+    // it now heals on the next cycle instead of wedging the row for ever. The
+    // one concurrent claimer is POST /:id/backup, which does claim+enqueue in a
+    // single transaction; a request landing inside these few milliseconds costs
+    // at worst one duplicate backup command (the host serialises them on
+    // archiveGate and both write the same S3 key), never a wedge.
+    try {
+      await enqueueHostCommand({
+        hostId: row.host_id, sandboxId: row.id, op: 'sandbox.backup',
+        payload: { sandboxId: row.id },
+      });
+      console.log(`[reconciler] backup queued: ${row.id} on ${row.host_id}`);
+    } catch (e: any) {
+      console.warn(`[reconciler] backup enqueue failed for ${row.id} on ${row.host_id}: ${e?.message ?? e}`);
+    }
   }
 
   // 4) Capacity reconciliation — recompute hosts.cpu_allocated/ram_allocated/disk_allocated
