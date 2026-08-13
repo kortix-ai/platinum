@@ -152,24 +152,25 @@ Example shape:
 {
   "version": 2,
   "sandboxId": "sbx_...",
-  "generation": "01...",
+  "generation": "1786663000123-0123456789abcdef0123456789abcdef",
   "createdAt": "2026-08-13T00:00:00Z",
+  "s3Bucket": "platinum-development",
   "rootfs": {
-    "manifestKey": "resume/<sandbox>/<generation>/rootfs.manifest",
-    "manifestETag": "...",
+    "manifestKey": "<prefix>/vms/<sandbox>/generations/<generation>/rootfs.manifest",
+    "manifestSHA256": "...",
     "logicalSize": 21474836480,
     "chunkSize": 1048576
   },
   "memory": {
-    "manifestKey": "resume/<sandbox>/<generation>/memory.manifest",
-    "manifestETag": "...",
+    "manifestKey": "<prefix>/vms/<sandbox>/generations/<generation>/memory.manifest",
+    "manifestSHA256": "...",
     "logicalSize": 4294967296,
-    "chunkSize": 1048576,
-    "criticalSetKey": "resume/<sandbox>/<generation>/memory.critical"
+    "chunkSize": 1048576
   },
   "sidecar": {
-    "key": "resume/<sandbox>/<generation>/sidecar.tar",
-    "etag": "..."
+    "key": "<prefix>/vms/<sandbox>/generations/<generation>/sidecar.tar",
+    "sha256": "...",
+    "size": 4096
   }
 }
 ```
@@ -182,6 +183,13 @@ Publish in this order:
 4. Upload the descriptor last.
 5. Atomically compare-and-swap the database pointer to the new descriptor.
 6. Best-effort warm the predicted peer and L2 only after step 5 succeeds.
+
+Implemented in the regional-cache stack: steps 1 through 5, descriptor ETag
+verification, bounded sidecar SHA verification, manifest-body SHA pinning, and a
+database compare-and-swap fence bound to the exact `sandbox.stop` command id. Legacy
+snapshot references remain readable during rollout. Critical-set traces and safe-age
+orphan-generation collection remain follow-up work; neither is on the current resume
+critical path.
 
 Never acknowledge durable stop or archive completion from L1, L2, or a full peer
 replica. Object Storage and the database pointer remain the durability boundary.
@@ -427,7 +435,8 @@ Each PR merges disabled and backward-compatible.
 - Add generation-scoped immutable manifests and descriptor.
 - Publish descriptor last and compare-and-swap the database pointer.
 - Keep readers compatible with current snapshot references.
-- Add orphan-generation collection after a safe age.
+- Add orphan-generation collection after a safe age (follow-up after publication
+  telemetry proves the retention window).
 
 ### PR 4: add regional L2
 

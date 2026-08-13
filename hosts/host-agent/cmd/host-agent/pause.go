@@ -432,7 +432,7 @@ func chRemoteCtx(apiSock string, timeout time.Duration, args ...string) ([]byte,
 // prefault completion can't be confirmed). Caller must hold the sandbox's
 // snapUploadLock; we return before any S3 upload so the caller's deferred
 // unlock applies.
-func stopDiskOnly(sandboxID string, v *vmEntry, reason string) error {
+func stopDiskOnly(sandboxID string, v *vmEntry, reason string, _ ...string) error {
 	_, _ = guestExec(sandboxID, []string{"sh", "-c", "sync"}, 10*time.Second)
 	snapDir := filepath.Join(v.jailDir, "stop-snap")
 	// Defensive spec fallback: a vmEntry rebuilt by recovery can carry
@@ -475,6 +475,9 @@ func stopDiskOnly(sandboxID string, v *vmEntry, reason string) error {
 	// templates/orgs, so deleting any is never safe from a per-sandbox path.
 	// Best-effort: migration.ts also distrusts refs older than stopped_at
 	// (defense in depth for the case this POST never lands).
+	// This executes before sandbox.stop completion registers its capture token.
+	// Host ownership plus the live-VM teardown above is the fence for this
+	// synchronous invalidation; the token fence is for later async publishers.
 	if err := postSnapRefsCleared(sandboxID); err != nil {
 		log.Printf("[host-agent] sandbox %s: snap-refs clear POST failed (CP freshness guard still protects cross-host resume): %v", sandboxID, err)
 	}
@@ -531,7 +534,11 @@ func guestWedged(sandboxID string) (bool, error) {
 	return false, nil
 }
 
-func pauseAndSave(sandboxID string) error {
+func pauseAndSave(sandboxID string, captureToken ...string) error {
+	token := ""
+	if len(captureToken) > 0 {
+		token = captureToken[0]
+	}
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	vmsMu.Unlock()
@@ -625,7 +632,7 @@ func pauseAndSave(sandboxID string) error {
 	// fs, keep the rootfs, skip the memory snapshot entirely; /start cold-
 	// boots the kept disk.
 	if _, ferr := os.Stat(filepath.Join(v.jailDir, "snap")); ferr == nil {
-		return stopDiskOnly(sandboxID, v, "warm-fork origin; memory snap skipped, resume = cold boot of kept rootfs")
+		return stopDiskOnly(sandboxID, v, "warm-fork origin; memory snap skipped, resume = cold boot of kept rootfs", token)
 	}
 
 	// SNAPSHOT-SAFETY GATE for stop-snap resumes. A VM that was itself
@@ -676,11 +683,11 @@ func pauseAndSave(sandboxID string) error {
 			reportPrefaultRAMLoss(sandboxID, ramMb, budget, waited, capable)
 			if !capable {
 				return stopDiskOnly(sandboxID, v, fmt.Sprintf(
-					"ondemand restore but %s has no background-prefault marker; completion is unconfirmable — GUEST RAM DISCARDED, next start cold-boots", chBinary))
+					"ondemand restore but %s has no background-prefault marker; completion is unconfirmable — GUEST RAM DISCARDED, next start cold-boots", chBinary), token)
 			}
 			return stopDiskOnly(sandboxID, v, fmt.Sprintf(
 				"ondemand restore, prefault unconfirmed after %s of a %s budget (ram=%d MB); memory snap would be incomplete — GUEST RAM DISCARDED, next start cold-boots",
-				waited.Round(time.Second), budget, ramMb))
+				waited.Round(time.Second), budget, ramMb), token)
 		}
 	}
 
@@ -695,7 +702,7 @@ func pauseAndSave(sandboxID string) error {
 	// so a transient probe hiccup never needlessly cold-boots a healthy box — a
 	// clean guest is D≈0, far below the threshold).
 	if wedged, derr := guestWedged(sandboxID); derr == nil && wedged {
-		return stopDiskOnly(sandboxID, v, "wedged guest (mountpoint/D-state pileup or FD exhaustion); memory snap would poison the resume — cold-boot on next start")
+		return stopDiskOnly(sandboxID, v, "wedged guest (mountpoint/D-state pileup or FD exhaustion); memory snap would poison the resume — cold-boot on next start", token)
 	}
 
 	snapDir := filepath.Join(v.jailDir, "stop-snap")
@@ -814,7 +821,7 @@ func pauseAndSave(sandboxID string) error {
 	//
 	// Feature-gated. Set PT_STOP_SNAP_S3=0 (or unset and ship no S3 env
 	// at all) to opt out per-host while the feature rolls out.
-	if startSnapUploadInBackground(sandboxID, jailDirSnap, mu) {
+	if startSnapUploadInBackground(sandboxID, jailDirSnap, mu, token) {
 		holdsMu = false // ownership of mu is the upload goroutine's now
 	}
 	return nil
@@ -829,7 +836,11 @@ func pauseAndSave(sandboxID string) error {
 // it needs a live cloud-hypervisor. Here the tests run the REAL sequence: fence
 // acquired on the caller, released by the worker, refs cleared on every path that
 // publishes nothing.
-func startSnapUploadInBackground(sandboxID, jailDirSnap string, mu *sync.Mutex) bool {
+func startSnapUploadInBackground(sandboxID, jailDirSnap string, mu *sync.Mutex, captureToken ...string) bool {
+	token := ""
+	if len(captureToken) > 0 {
+		token = captureToken[0]
+	}
 	if s3Client != nil && os.Getenv("PT_STOP_SNAP_S3") != "0" {
 		// TAKE THE FENCE ON THIS GOROUTINE, BEFORE THE STOP RETURNS. Not inside the
 		// goroutine below: between this stop returning and that goroutine being
@@ -849,7 +860,7 @@ func startSnapUploadInBackground(sandboxID, jailDirSnap string, mu *sync.Mutex) 
 				log.Printf("[host-agent] sandbox %s: snap→S3 skipped, could not stage an immutable clone "+
 					"(this sandbox cannot be live-migrated off this host until its next stop uploads; "+
 					"evacuation degrades to archive): %v", sandboxID, cerr)
-				clearStaleSnapRefs(sandboxID, "the staging clone failed")
+				clearStaleSnapRefs(sandboxID, "the staging clone failed", token)
 				return
 			}
 			defer cleanup()
@@ -859,7 +870,7 @@ func startSnapUploadInBackground(sandboxID, jailDirSnap string, mu *sync.Mutex) 
 			if err != nil {
 				log.Printf("[host-agent] sandbox %s snap→S3 failed (no cross-host migration for this "+
 					"sandbox until its next stop uploads; evacuation degrades to archive): %v", sandboxID, err)
-				clearStaleSnapRefs(sandboxID, "the upload failed")
+				clearStaleSnapRefs(sandboxID, "the upload failed", token)
 				return
 			}
 			// Only persist refs once BOTH the rootfs + memory manifests
@@ -869,10 +880,10 @@ func startSnapUploadInBackground(sandboxID, jailDirSnap string, mu *sync.Mutex) 
 			if !refs.HasRootfs() || !refs.HasMemory() {
 				log.Printf("[host-agent] sandbox %s snap→S3 partial (rootfs=%v mem=%v), not persisting refs",
 					sandboxID, refs.HasRootfs(), refs.HasMemory())
-				clearStaleSnapRefs(sandboxID, "the upload was partial")
+				clearStaleSnapRefs(sandboxID, "the upload was partial", token)
 				return
 			}
-			if perr := postSnapRefs(sandboxID, refs); perr != nil {
+			if perr := postSnapRefs(sandboxID, refs, token); perr != nil {
 				log.Printf("[host-agent] sandbox %s snap→S3 uploaded OK but CP POST failed: %v", sandboxID, perr)
 			}
 		}()
@@ -905,8 +916,8 @@ func startSnapUploadInBackground(sandboxID, jailDirSnap string, mu *sync.Mutex) 
 // it is defending. No captureErr: the log line above every call site already names
 // the sandbox and the consequence, and the realistic cause (ENOSPC) pages on its
 // own.
-func clearStaleSnapRefs(sandboxID, why string) {
-	if err := postSnapRefsCleared(sandboxID); err != nil {
+func clearStaleSnapRefs(sandboxID, why string, captureToken ...string) {
+	if err := postSnapRefsCleared(sandboxID, captureToken...); err != nil {
 		log.Printf("[host-agent] sandbox %s: snap-refs clear POST failed after %s — the CP may still hold "+
 			"the PREVIOUS stop's pointers (its uploaded_at < stopped_at freshness guard is what stops a "+
 			"cross-host resume trusting them): %v", sandboxID, why, err)

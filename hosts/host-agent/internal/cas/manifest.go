@@ -23,6 +23,7 @@ import (
 	"log"
 	"os"
 	"strconv"
+	"strings"
 )
 
 // defaultParallelism is the in-flight S3 request count used by both the
@@ -111,8 +112,11 @@ func (m *Manifest) Validate() error {
 		return fmt.Errorf("chunks length %d doesn't match chunkCount %d", len(m.Chunks), m.ChunkCount)
 	}
 	for i, sha := range m.Chunks {
-		if len(sha) != 64 {
-			return fmt.Errorf("chunk %d has invalid sha length %d", i, len(sha))
+		if len(sha) != sha256.Size*2 || strings.ToLower(sha) != sha {
+			return fmt.Errorf("chunk %d has invalid sha256 encoding", i)
+		}
+		if _, err := hex.DecodeString(sha); err != nil {
+			return fmt.Errorf("chunk %d has invalid sha256 encoding: %w", i, err)
 		}
 	}
 	return nil

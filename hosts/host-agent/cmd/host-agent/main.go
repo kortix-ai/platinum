@@ -3085,7 +3085,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// and a failed stop that leaves the box running just gets its lease back
 		// on the next reconcile tick (≤15 s) — the fail-closed direction.
 		zeroizeSandbox(p.SandboxID, "sandbox.stop")
-		if err := pauseAndSave(p.SandboxID); err != nil {
+		if err := pauseAndSave(p.SandboxID, c.ID); err != nil {
 			if errors.Is(err, errAlreadyStopped) {
 				// Already stopped / deleted / never on this host → idempotent no-op
 				// success. Report 'stopped' (the desired end state) and DON'T fail the
@@ -3099,7 +3099,7 @@ func handle(ctx context.Context, c hostCommand) {
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "errorMessage": errMsg}
 			}
 		} else {
-			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "stopped"}
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "stopped", "snapCaptureToken": c.ID}
 		}
 
 	case "sandbox.start":
@@ -3259,7 +3259,11 @@ func handle(ctx context.Context, c hostCommand) {
 				MemManifestKey    string `json:"memManifestKey,omitempty"`
 				MemSizeBytes      int64  `json:"memSizeBytes,omitempty"`
 				SidecarS3Key      string `json:"sidecarS3Key,omitempty"`
+				SidecarSizeBytes  int64  `json:"sidecarSizeBytes,omitempty"`
 				S3Bucket          string `json:"s3Bucket,omitempty"`
+				DescriptorKey     string `json:"descriptorKey,omitempty"`
+				DescriptorETag    string `json:"descriptorETag,omitempty"`
+				Generation        string `json:"generation,omitempty"`
 			} `json:"refs"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
@@ -3277,7 +3281,11 @@ func handle(ctx context.Context, c hostCommand) {
 			MemManifestKey:    p.Refs.MemManifestKey,
 			MemSizeBytes:      p.Refs.MemSizeBytes,
 			SidecarS3Key:      p.Refs.SidecarS3Key,
+			SidecarSizeBytes:  p.Refs.SidecarSizeBytes,
 			S3Bucket:          p.Refs.S3Bucket,
+			DescriptorKey:     p.Refs.DescriptorKey,
+			DescriptorETag:    p.Refs.DescriptorETag,
+			Generation:        p.Refs.Generation,
 		}
 		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
 		// Generous timeout — 24 GiB cold fetch at our prior measured

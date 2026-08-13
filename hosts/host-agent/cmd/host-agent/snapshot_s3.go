@@ -36,11 +36,18 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
@@ -62,6 +69,46 @@ type SnapRefs struct {
 	SidecarSizeBytes  int64  `json:"sidecarSizeBytes,omitempty"`
 	S3Bucket          string `json:"s3Bucket,omitempty"`
 	UploadedAtUnix    int64  `json:"uploadedAtUnix,omitempty"`
+	DescriptorKey     string `json:"descriptorKey,omitempty"`
+	DescriptorETag    string `json:"descriptorETag,omitempty"`
+	Generation        string `json:"generation,omitempty"`
+	CaptureToken      string `json:"captureToken,omitempty"`
+}
+
+const resumeDescriptorVersion = 2
+
+const maxResumeSidecarBytes int64 = 16 << 20
+
+var resumeGenerationPattern = regexp.MustCompile(`^\d{10,16}-[0-9a-f]{32}$`)
+
+type resumeDescriptorObject struct {
+	ManifestKey    string `json:"manifestKey"`
+	ManifestSHA256 string `json:"manifestSHA256"`
+	LogicalSize    int64  `json:"logicalSize"`
+	ChunkSize      int    `json:"chunkSize"`
+}
+
+type ResumeDescriptorV2 struct {
+	Version    int                    `json:"version"`
+	SandboxID  string                 `json:"sandboxId"`
+	Generation string                 `json:"generation"`
+	CreatedAt  time.Time              `json:"createdAt"`
+	S3Bucket   string                 `json:"s3Bucket"`
+	Rootfs     resumeDescriptorObject `json:"rootfs"`
+	Memory     resumeDescriptorObject `json:"memory"`
+	Sidecar    struct {
+		Key    string `json:"key"`
+		SHA256 string `json:"sha256"`
+		Size   int64  `json:"size"`
+	} `json:"sidecar"`
+}
+
+func newResumeGeneration() (string, error) {
+	random := make([]byte, 16)
+	if _, err := rand.Read(random); err != nil {
+		return "", fmt.Errorf("resume generation entropy: %w", err)
+	}
+	return fmt.Sprintf("%d-%s", time.Now().UTC().UnixMilli(), hex.EncodeToString(random)), nil
 }
 
 // HasMemory returns true when a non-empty memory manifest pointer is
@@ -98,8 +145,15 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 		return refs, fmt.Errorf("s3 not configured")
 	}
 	refs.S3Bucket = s3Client.Bucket()
+	generation, err := newResumeGeneration()
+	if err != nil {
+		return refs, err
+	}
+	refs.Generation = generation
+	generationPrefix := s3Client.Key("vms", sandboxID, "generations", generation)
 
 	t0 := time.Now()
+	var rootManifest, memManifest *cas.Manifest
 
 	// 1. Per-sandbox rootfs.ext4 → CAS at vms/<sbxID>/rootfs.manifest.
 	// Skipped silently if the file doesn't exist (some lifecycle paths
@@ -107,7 +161,7 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 	// is zero-size — CAS rejects empty inputs.
 	rootfsPath := filepath.Join(jailDir, "rootfs.ext4")
 	if fi, err := os.Stat(rootfsPath); err == nil && fi.Size() > 0 {
-		mkey := s3Client.Key("vms", sandboxID, "rootfs.manifest")
+		mkey := generationPrefix + "/rootfs.manifest"
 		m, uerr := cas.ChunkAndUpload(ctx, s3Client, rootfsPath, sandboxID, cas.UploadOptions{
 			ManifestKey: mkey,
 		})
@@ -116,6 +170,7 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 		}
 		refs.RootfsManifestKey = mkey
 		refs.RootfsSizeBytes = m.TotalSize
+		rootManifest = m
 	}
 
 	// 2. Per-sandbox stop-snap/memory-ranges → CAS at vms/<sbxID>/memory.manifest.
@@ -125,7 +180,7 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 	// content-addressing.
 	memPath := filepath.Join(jailDir, "stop-snap", "memory-ranges")
 	if fi, err := os.Stat(memPath); err == nil && fi.Size() > 0 {
-		mkey := s3Client.Key("vms", sandboxID, "memory.manifest")
+		mkey := generationPrefix + "/memory.manifest"
 		m, uerr := cas.ChunkAndUpload(ctx, s3Client, memPath, sandboxID, cas.UploadOptions{
 			ManifestKey: mkey,
 		})
@@ -134,6 +189,7 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 		}
 		refs.MemManifestKey = mkey
 		refs.MemSizeBytes = m.TotalSize
+		memManifest = m
 	}
 
 	// 3. Sidecar files → one in-memory tar, single S3 PUT.
@@ -170,7 +226,7 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 		return refs, fmt.Errorf("sidecar tar close: %w", err)
 	}
 	if nIncluded > 0 {
-		skey := s3Client.Key("vms", sandboxID, "sidecar.tar")
+		skey := generationPrefix + "/sidecar.tar"
 		body := sidecarBuf.Bytes()
 		pctx, pcancel := context.WithTimeout(ctx, 30*time.Second)
 		_, perr := s3Client.Mc().PutObject(pctx, s3Client.Bucket(), skey,
@@ -182,6 +238,54 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 		}
 		refs.SidecarS3Key = skey
 		refs.SidecarSizeBytes = int64(len(body))
+	}
+	if rootManifest != nil && memManifest != nil && nIncluded != len(sidecarFileNames) {
+		return refs, fmt.Errorf("resume sidecar incomplete: included %d of %d required files", nIncluded, len(sidecarFileNames))
+	}
+
+	// The immutable descriptor is the commit record for one stop generation.
+	// Chunks, manifests, and the sidecar are durable before this object appears;
+	// the control plane never points readers at a half-published generation.
+	if rootManifest != nil && memManifest != nil {
+		rootBody, rootSHA, err := rootManifest.Encode()
+		if err != nil {
+			return refs, fmt.Errorf("rootfs manifest identity: %w", err)
+		}
+		if len(rootBody) == 0 {
+			return refs, errors.New("rootfs manifest identity: empty canonical body")
+		}
+		memBody, memSHA, err := memManifest.Encode()
+		if err != nil {
+			return refs, fmt.Errorf("memory manifest identity: %w", err)
+		}
+		if len(memBody) == 0 {
+			return refs, errors.New("memory manifest identity: empty canonical body")
+		}
+		descriptor := ResumeDescriptorV2{
+			Version: resumeDescriptorVersion, SandboxID: sandboxID, Generation: generation,
+			CreatedAt: time.Now().UTC(), S3Bucket: refs.S3Bucket,
+			Rootfs: resumeDescriptorObject{ManifestKey: refs.RootfsManifestKey, ManifestSHA256: rootSHA, LogicalSize: refs.RootfsSizeBytes, ChunkSize: rootManifest.ChunkSize},
+			Memory: resumeDescriptorObject{ManifestKey: refs.MemManifestKey, ManifestSHA256: memSHA, LogicalSize: refs.MemSizeBytes, ChunkSize: memManifest.ChunkSize},
+		}
+		descriptor.Sidecar.Key = refs.SidecarS3Key
+		descriptor.Sidecar.Size = refs.SidecarSizeBytes
+		if refs.SidecarS3Key != "" {
+			sum := sha256.Sum256(sidecarBuf.Bytes())
+			descriptor.Sidecar.SHA256 = hex.EncodeToString(sum[:])
+		}
+		body, err := json.Marshal(descriptor)
+		if err != nil {
+			return refs, fmt.Errorf("resume descriptor encode: %w", err)
+		}
+		dkey := generationPrefix + "/resume-v2.json"
+		pctx, pcancel := context.WithTimeout(ctx, 30*time.Second)
+		info, perr := s3Client.Mc().PutObject(pctx, refs.S3Bucket, dkey, bytes.NewReader(body), int64(len(body)), minio.PutObjectOptions{ContentType: "application/json"})
+		pcancel()
+		if perr != nil {
+			return refs, fmt.Errorf("resume descriptor PUT: %w", perr)
+		}
+		refs.DescriptorKey = dkey
+		refs.DescriptorETag = info.ETag
 	}
 
 	refs.UploadedAtUnix = time.Now().Unix()
@@ -202,6 +306,19 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs SnapRefs) (retErr error) {
 	timing := newResumePhaseRecorder("stop_snapshot_fetch", sandboxID, "preflight")
 	timing.mode = "cas_tiered"
+	var rootfsManifestSHA, memoryManifestSHA string
+	var sidecarSHA string
+	if refs.DescriptorKey != "" {
+		timing.begin("descriptor_fetch")
+		descriptor, err := fetchAndValidateResumeDescriptor(ctx, sandboxID, refs)
+		if err != nil {
+			timing.markFailurePhase("descriptor_fetch")
+			return err
+		}
+		rootfsManifestSHA = descriptor.Rootfs.ManifestSHA256
+		memoryManifestSHA = descriptor.Memory.ManifestSHA256
+		sidecarSHA = descriptor.Sidecar.SHA256
+	}
 	timing.setLogicalBytes("rootfs", refs.RootfsSizeBytes)
 	timing.setLogicalBytes("memory", refs.MemSizeBytes)
 	timing.setLogicalBytes("sidecar", refs.SidecarSizeBytes)
@@ -234,11 +351,23 @@ func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs Sn
 			gcancel()
 			return fmt.Errorf("sidecar GET: %w", gerr)
 		}
-		body, rerr := io.ReadAll(obj)
+		body, rerr := io.ReadAll(io.LimitReader(obj, maxResumeSidecarBytes+1))
 		_ = obj.Close()
 		gcancel()
 		if rerr != nil {
 			return fmt.Errorf("sidecar read: %w", rerr)
+		}
+		if int64(len(body)) > maxResumeSidecarBytes {
+			return fmt.Errorf("sidecar exceeds %d bytes", maxResumeSidecarBytes)
+		}
+		if refs.SidecarSizeBytes > 0 && int64(len(body)) != refs.SidecarSizeBytes {
+			return fmt.Errorf("sidecar size mismatch: got %d want %d", len(body), refs.SidecarSizeBytes)
+		}
+		if sidecarSHA != "" {
+			sum := sha256.Sum256(body)
+			if hex.EncodeToString(sum[:]) != sidecarSHA {
+				return errors.New("sidecar sha256 mismatch")
+			}
 		}
 		if err := untarBytesInto(body, snapDir); err != nil {
 			return fmt.Errorf("sidecar untar: %w", err)
@@ -262,8 +391,8 @@ func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs Sn
 		pending++
 		go func() {
 			phaseAt := time.Now()
-			err := casMat.Materialize(ctx, sandboxID+":rootfs", refs.RootfsManifestKey,
-				filepath.Join(jailDir, "rootfs.ext4"), refs.RootfsSizeBytes)
+			err := casMat.MaterializePinnedFrom(ctx, refsBucket(refs), sandboxID+":rootfs", refs.RootfsManifestKey,
+				filepath.Join(jailDir, "rootfs.ext4"), refs.RootfsSizeBytes, rootfsManifestSHA)
 			errs <- ferr{name: "rootfs", err: err, materializeMS: time.Since(phaseAt).Milliseconds()}
 		}()
 	}
@@ -271,8 +400,8 @@ func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs Sn
 		pending++
 		go func() {
 			phaseAt := time.Now()
-			err := casMat.Materialize(ctx, sandboxID+":memory", refs.MemManifestKey,
-				filepath.Join(snapDir, "memory-ranges"), refs.MemSizeBytes)
+			err := casMat.MaterializePinnedFrom(ctx, refsBucket(refs), sandboxID+":memory", refs.MemManifestKey,
+				filepath.Join(snapDir, "memory-ranges"), refs.MemSizeBytes, memoryManifestSHA)
 			materializeMS := time.Since(phaseAt).Milliseconds()
 			var prefaultMS int64
 			if err == nil {
@@ -319,6 +448,91 @@ func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs Sn
 	return nil
 }
 
+func fetchAndValidateResumeDescriptor(ctx context.Context, sandboxID string, refs SnapRefs) (ResumeDescriptorV2, error) {
+	var descriptor ResumeDescriptorV2
+	if s3Client == nil {
+		return descriptor, errors.New("resume descriptor: s3 is not configured")
+	}
+	gctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	obj, err := s3Client.Mc().GetObject(gctx, refsBucket(refs), refs.DescriptorKey, minio.GetObjectOptions{})
+	if err != nil {
+		return descriptor, fmt.Errorf("resume descriptor GET: %w", err)
+	}
+	defer obj.Close()
+	info, err := obj.Stat()
+	if err != nil {
+		return descriptor, fmt.Errorf("resume descriptor stat: %w", err)
+	}
+	if refs.DescriptorETag != "" && strings.Trim(info.ETag, "\"") != strings.Trim(refs.DescriptorETag, "\"") {
+		return descriptor, fmt.Errorf("resume descriptor ETag mismatch: got %q want %q", info.ETag, refs.DescriptorETag)
+	}
+	body, err := io.ReadAll(io.LimitReader(obj, (1<<20)+1))
+	if err != nil {
+		return descriptor, fmt.Errorf("resume descriptor read: %w", err)
+	}
+	if len(body) > 1<<20 {
+		return descriptor, errors.New("resume descriptor exceeds 1 MiB")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&descriptor); err != nil {
+		return descriptor, fmt.Errorf("resume descriptor decode: %w", err)
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return descriptor, errors.New("resume descriptor contains trailing data")
+	}
+	if err := validateResumeDescriptor(sandboxID, refs, descriptor); err != nil {
+		return descriptor, err
+	}
+	return descriptor, nil
+}
+
+func validateResumeDescriptor(sandboxID string, refs SnapRefs, descriptor ResumeDescriptorV2) error {
+	validSHA := func(value string) bool {
+		if len(value) != sha256.Size*2 || strings.ToLower(value) != value {
+			return false
+		}
+		_, err := hex.DecodeString(value)
+		return err == nil
+	}
+	if descriptor.Version != resumeDescriptorVersion || descriptor.SandboxID != sandboxID || descriptor.Generation == "" || descriptor.Generation != refs.Generation {
+		return errors.New("resume descriptor identity mismatch")
+	}
+	generationPath := "/generations/" + refs.Generation + "/"
+	sandboxPath := "/vms/" + sandboxID + "/"
+	if !resumeGenerationPattern.MatchString(refs.Generation) || refs.DescriptorETag == "" ||
+		!strings.Contains(refs.DescriptorKey, sandboxPath) || !strings.Contains(refs.DescriptorKey, generationPath) || !strings.HasSuffix(refs.DescriptorKey, "/resume-v2.json") ||
+		!strings.Contains(refs.RootfsManifestKey, sandboxPath) || !strings.Contains(refs.RootfsManifestKey, generationPath) ||
+		!strings.Contains(refs.MemManifestKey, sandboxPath) || !strings.Contains(refs.MemManifestKey, generationPath) ||
+		!strings.Contains(refs.SidecarS3Key, sandboxPath) || !strings.Contains(refs.SidecarS3Key, generationPath) {
+		return errors.New("resume descriptor storage identity mismatch")
+	}
+	if descriptor.CreatedAt.IsZero() || descriptor.CreatedAt.After(time.Now().UTC().Add(5*time.Minute)) {
+		return errors.New("resume descriptor creation time is invalid")
+	}
+	if descriptor.S3Bucket != refsBucket(refs) {
+		return errors.New("resume descriptor bucket mismatch")
+	}
+	if descriptor.Rootfs.ManifestKey != refs.RootfsManifestKey || descriptor.Rootfs.LogicalSize != refs.RootfsSizeBytes ||
+		descriptor.Memory.ManifestKey != refs.MemManifestKey || descriptor.Memory.LogicalSize != refs.MemSizeBytes ||
+		descriptor.Sidecar.Key != refs.SidecarS3Key || descriptor.Sidecar.Size != refs.SidecarSizeBytes {
+		return errors.New("resume descriptor object pointer mismatch")
+	}
+	if descriptor.Rootfs.ChunkSize <= 0 || descriptor.Rootfs.ChunkSize > 16<<20 || descriptor.Memory.ChunkSize <= 0 || descriptor.Memory.ChunkSize > 16<<20 ||
+		!validSHA(descriptor.Rootfs.ManifestSHA256) || !validSHA(descriptor.Memory.ManifestSHA256) {
+		return errors.New("resume descriptor manifest identity is invalid")
+	}
+	if descriptor.Rootfs.LogicalSize <= 0 || descriptor.Rootfs.LogicalSize > 256<<30 ||
+		descriptor.Memory.LogicalSize <= 0 || descriptor.Memory.LogicalSize > 64<<30 {
+		return errors.New("resume descriptor logical size is invalid")
+	}
+	if descriptor.Sidecar.Key == "" || descriptor.Sidecar.Size <= 0 || descriptor.Sidecar.Size > maxResumeSidecarBytes || !validSHA(descriptor.Sidecar.SHA256) {
+		return errors.New("resume descriptor sidecar identity is invalid")
+	}
+	return nil
+}
+
 // refsBucket prefers an explicit bucket from the refs payload (in case
 // the operator moved buckets between pause and resume), falling back to
 // the host's configured bucket. Two-tier so a misconfigured target can
@@ -342,6 +556,11 @@ func untarBytesInto(body []byte, destDir string) error {
 	if err != nil {
 		return fmt.Errorf("abs dest: %w", err)
 	}
+	allowed := make(map[string]struct{}, len(sidecarFileNames))
+	for _, name := range sidecarFileNames {
+		allowed[name] = struct{}{}
+	}
+	seen := make(map[string]struct{}, len(sidecarFileNames))
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -351,14 +570,19 @@ func untarBytesInto(body []byte, destDir string) error {
 			return fmt.Errorf("tar next: %w", err)
 		}
 		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
-			// Skip non-regular entries. Defense-in-depth: a poisoned
-			// bucket can't slip a symlink past us.
-			continue
+			return fmt.Errorf("sidecar tar contains non-regular entry %q", hdr.Name)
 		}
-		// Defend against "../" path traversal. filepath.Join with a
-		// crafted "../" leaves the join inside cleanDest only if the
-		// joined-and-cleaned result stays under cleanDest.
-		out := filepath.Join(cleanDest, filepath.Clean("/"+hdr.Name))
+		if _, ok := allowed[hdr.Name]; !ok {
+			return fmt.Errorf("sidecar tar contains unexpected entry %q", hdr.Name)
+		}
+		if _, duplicate := seen[hdr.Name]; duplicate {
+			return fmt.Errorf("sidecar tar contains duplicate entry %q", hdr.Name)
+		}
+		if hdr.Size < 0 || hdr.Size > maxResumeSidecarBytes {
+			return fmt.Errorf("sidecar tar entry %q has invalid size %d", hdr.Name, hdr.Size)
+		}
+		seen[hdr.Name] = struct{}{}
+		out := filepath.Join(cleanDest, hdr.Name)
 		if !isUnder(cleanDest, out) {
 			return fmt.Errorf("tar entry escapes dest: %s", hdr.Name)
 		}
@@ -404,9 +628,12 @@ func isUnder(parent, child string) bool {
 // for this sandbox. Uses the existing internal /sandboxes/:id/snap-refs
 // endpoint (registered in api/hosts.ts). Idempotent on the CP — multiple
 // pauses on the same sandbox simply overwrite the columns.
-func postSnapRefs(sandboxID string, refs SnapRefs) error {
+func postSnapRefs(sandboxID string, refs SnapRefs, captureToken ...string) error {
+	if len(captureToken) > 0 {
+		refs.CaptureToken = captureToken[0]
+	}
 	path := fmt.Sprintf("/internal/hosts/%s/sandboxes/%s/snap-refs", hostID, sandboxID)
-	return postJSON(path, refs, nil)
+	return postSnapRefsBody(path, refs, refs.CaptureToken)
 }
 
 // postSnapRefsCleared nulls the CP's snap-ref POINTERS for this sandbox.
@@ -416,9 +643,32 @@ func postSnapRefs(sandboxID string, refs SnapRefs) error {
 // column clear on the CP; no S3 object (manifest or CAS chunk) is ever
 // deleted — chunks are content-addressed and shared across sandboxes/
 // templates/orgs, so deletion is never safe from a per-sandbox path.
-func postSnapRefsCleared(sandboxID string) error {
+func postSnapRefsCleared(sandboxID string, captureToken ...string) error {
 	path := fmt.Sprintf("/internal/hosts/%s/sandboxes/%s/snap-refs", hostID, sandboxID)
-	return postJSON(path, map[string]any{"cleared": true}, nil)
+	token := ""
+	if len(captureToken) > 0 {
+		token = captureToken[0]
+	}
+	return postSnapRefsBody(path, map[string]any{"cleared": true, "captureToken": token}, token)
+}
+
+// The snapshot uploader starts before the sandbox.stop completion is posted, so
+// a tiny snapshot can reach this endpoint before its command id has been recorded
+// as the row's capture token. Retry that narrow registration race. A genuinely
+// stale upload keeps receiving 409 and is abandoned after a bounded 1.5 seconds.
+func postSnapRefsBody(path string, body any, captureToken string) error {
+	var err error
+	for attempt, backoff := 0, 100*time.Millisecond; attempt < 5; attempt, backoff = attempt+1, backoff*2 {
+		err = postJSON(path, body, nil)
+		if err == nil || captureToken == "" || !strings.Contains(err.Error(), "status=409") {
+			return err
+		}
+		if attempt == 4 {
+			break
+		}
+		time.Sleep(backoff)
+	}
+	return err
 }
 
 // postReplicaArrived notifies the CP that this host now holds a warm-cache

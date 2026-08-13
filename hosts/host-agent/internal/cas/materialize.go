@@ -50,6 +50,11 @@ const chunkFetchTries = 3
 // fallback it avoids.
 const manifestHeadTries = 3
 
+// A valid 256 GiB resume image at the current 1 MiB chunk size produces a
+// manifest well below this. The cap prevents a poisoned S3 object from being
+// read unboundedly before DecodeManifest gets a chance to reject it.
+const maxManifestBytes int64 = 64 << 20
+
 // defaultEncodedChunkCacheTimeout is deliberately much shorter than the S3
 // timeout below. The regional cache is an optional latency optimization: a
 // slow or partitioned cache must be skipped quickly enough that it cannot make
@@ -326,8 +331,9 @@ type Materializer struct {
 }
 
 type materializeJob struct {
-	wg  sync.WaitGroup
-	err error
+	wg       sync.WaitGroup
+	identity string
+	err      error
 }
 
 type chunkFetchJob struct {
@@ -418,7 +424,22 @@ func (m *Materializer) headManifestETag(ctx context.Context, bucket, key string)
 // Materialize fetches a template from THIS host's configured bucket. Unchanged
 // entry point for every caller whose object lives in the local bucket.
 func (m *Materializer) Materialize(ctx context.Context, templateID, manifestS3Key, rootfsPath string, expectedSize int64) error {
-	return m.MaterializeFrom(ctx, "", templateID, manifestS3Key, rootfsPath, expectedSize)
+	return m.materializeFrom(ctx, "", templateID, manifestS3Key, rootfsPath, expectedSize, "")
+}
+
+// MaterializePinned is the immutable-snapshot variant of Materialize. The
+// descriptor commits to the canonical manifest body's SHA-256, so a mutable or
+// accidentally overwritten object at the right S3 key is rejected before any
+// of its chunk pointers are trusted.
+func (m *Materializer) MaterializePinned(ctx context.Context, templateID, manifestS3Key, rootfsPath string, expectedSize int64, manifestSHA256 string) error {
+	return m.materializeFrom(ctx, "", templateID, manifestS3Key, rootfsPath, expectedSize, manifestSHA256)
+}
+
+// MaterializePinnedFrom combines an immutable manifest commitment with an
+// explicit source bucket. Stop snapshots can outlive a regional bucket change,
+// so resolving them against the target host's current bucket is incorrect.
+func (m *Materializer) MaterializePinnedFrom(ctx context.Context, bucket, templateID, manifestS3Key, rootfsPath string, expectedSize int64, manifestSHA256 string) error {
+	return m.materializeFrom(ctx, bucket, templateID, manifestS3Key, rootfsPath, expectedSize, manifestSHA256)
 }
 
 // MaterializeFrom is Materialize against an EXPLICIT bucket.
@@ -437,8 +458,20 @@ func (m *Materializer) Materialize(ctx context.Context, templateID, manifestS3Ke
 // same foreign bucket, which is why the bucket is threaded through rather than
 // applied only to the manifest GET.
 func (m *Materializer) MaterializeFrom(ctx context.Context, bucket, templateID, manifestS3Key, rootfsPath string, expectedSize int64) error {
+	return m.materializeFrom(ctx, bucket, templateID, manifestS3Key, rootfsPath, expectedSize, "")
+}
+
+func (m *Materializer) materializeFrom(ctx context.Context, bucket, templateID, manifestS3Key, rootfsPath string, expectedSize int64, expectedManifestSHA string) error {
 	if bucket == "" {
 		bucket = m.bucket
+	}
+	if expectedManifestSHA != "" {
+		if len(expectedManifestSHA) != sha256.Size*2 || strings.ToLower(expectedManifestSHA) != expectedManifestSHA {
+			return fmt.Errorf("cas.materialize invalid pinned manifest sha256 %q", expectedManifestSHA)
+		}
+		if _, err := hex.DecodeString(expectedManifestSHA); err != nil {
+			return fmt.Errorf("cas.materialize invalid pinned manifest sha256 %q: %w", expectedManifestSHA, err)
+		}
 	}
 	// Fast path: already materialized AND the manifest hasn't changed since.
 	// Size alone isn't enough — re-chunkify of a same-size rootfs (common
@@ -465,23 +498,38 @@ func (m *Materializer) MaterializeFrom(ctx context.Context, bucket, templateID, 
 	// last pause is gone, silently, with the sandbox reporting a clean resume.
 	// A failed spawn is loud and recoverable; a silent rollback is neither.
 	sidecarPath := rootfsPath + ".manifest-etag"
+	manifestSHAPath := rootfsPath + ".manifest-sha256"
 	if fi, err := os.Stat(rootfsPath); err == nil {
 		if expectedSize == 0 || fi.Size() == expectedSize {
 			cached, _ := os.ReadFile(sidecarPath)
 			cachedEtag := strings.TrimSpace(string(cached))
+			cachedManifestSHA, _ := os.ReadFile(manifestSHAPath)
+			pinnedFresh := expectedManifestSHA == "" || strings.TrimSpace(string(cachedManifestSHA)) == expectedManifestSHA
 			// HEAD the current manifest object — cheap (~80 ms) round-trip;
 			// runs once per spawn placement, not per chunk. Retried
 			// (manifestHeadTries) so a single throttle or dropped connection
 			// costs one more round-trip instead of a whole re-materialize.
 			curEtag, herr := m.headManifestETag(ctx, bucket, manifestS3Key)
 			switch {
-			case herr == nil && cachedEtag != "" && curEtag == cachedEtag:
+			case herr == nil && cachedEtag != "" && curEtag == cachedEtag && pinnedFresh:
 				return nil
+			case herr == nil && cachedEtag != "" && curEtag == cachedEtag && !pinnedFresh:
+				// Keep the existing bytes until the pinned re-fetch succeeds. They are
+				// not trusted for this call, but deleting first would turn a transient
+				// S3 outage into avoidable local data loss.
+				log.Printf("[cas] template=%s cached manifest sha does not match immutable descriptor — re-materializing", templateID)
 			case herr == nil:
 				log.Printf("[cas] template=%s manifest changed (etag %q → %q) — re-materializing",
 					templateID, cachedEtag, curEtag)
-				_ = os.Remove(rootfsPath)
-				_ = os.Remove(sidecarPath)
+				if expectedManifestSHA == "" {
+					_ = os.Remove(rootfsPath)
+					_ = os.Remove(sidecarPath)
+				} else {
+					// Descriptor-pinned restores validate the remote manifest before
+					// creating their replacement. Preserve the last complete local
+					// generation until that proof succeeds.
+					log.Printf("[cas] template=%s preserving prior local generation until pinned manifest verifies", templateID)
+				}
 			default:
 				// Freshness unknown. Re-materialize, and do NOT delete the
 				// local copy first: if the re-fetch fails too (the same
@@ -504,6 +552,7 @@ func (m *Materializer) MaterializeFrom(ctx context.Context, bucket, templateID, 
 				templateID, rootfsPath, fi.Size(), expectedSize)
 			_ = os.Remove(rootfsPath)
 			_ = os.Remove(sidecarPath)
+			_ = os.Remove(manifestSHAPath)
 		}
 	}
 
@@ -517,8 +566,16 @@ func (m *Materializer) MaterializeFrom(ctx context.Context, bucket, templateID, 
 	// 600 s = comfortably above an 8 GiB chunked pull) before bailing
 	// with an error. The first caller is unaffected — it owns the slot
 	// and either completes or its own ctx eventually trips.
+	// Publication is serialized by destination path, not only logical id. Two
+	// different immutable generations can legitimately race for one sandbox's
+	// rootfs.ext4; allowing both temp-file renames concurrently makes the last
+	// scheduler wakeup win, which can roll the local copy backwards. Equal
+	// identities share the work. Different identities wait, then re-evaluate the
+	// local sidecars and publish their own generation in order.
+	flightKey := rootfsPath
+	identity := bucket + "\x00" + manifestS3Key + "\x00" + expectedManifestSHA + "\x00" + strconv.FormatInt(expectedSize, 10)
 	m.mu.Lock()
-	if existing := m.inflight[templateID]; existing != nil {
+	if existing := m.inflight[flightKey]; existing != nil {
 		m.mu.Unlock()
 		done := make(chan struct{})
 		go func() { existing.wg.Wait(); close(done) }()
@@ -527,26 +584,29 @@ func (m *Materializer) MaterializeFrom(ctx context.Context, bucket, templateID, 
 		defer t.Stop()
 		select {
 		case <-done:
-			return existing.err
+			if existing.identity == identity {
+				return existing.err
+			}
+			return m.materializeFrom(ctx, bucket, templateID, manifestS3Key, rootfsPath, expectedSize, expectedManifestSHA)
 		case <-ctx.Done():
 			return fmt.Errorf("cas.materialize template=%s: follower ctx cancelled while waiting on first caller: %w", templateID, ctx.Err())
 		case <-t.C:
 			return fmt.Errorf("cas.materialize template=%s: follower wait timed out after %s (first caller still in flight)", templateID, followerTimeout)
 		}
 	}
-	job := &materializeJob{}
+	job := &materializeJob{identity: identity}
 	job.wg.Add(1)
-	m.inflight[templateID] = job
+	m.inflight[flightKey] = job
 	m.mu.Unlock()
 
 	defer func() {
 		m.mu.Lock()
-		delete(m.inflight, templateID)
+		delete(m.inflight, flightKey)
 		m.mu.Unlock()
 		job.wg.Done()
 	}()
 
-	job.err = m.doMaterialize(ctx, bucket, templateID, manifestS3Key, rootfsPath)
+	job.err = m.doMaterialize(ctx, bucket, templateID, manifestS3Key, rootfsPath, expectedManifestSHA)
 	return job.err
 }
 
@@ -595,7 +655,7 @@ func (m *Materializer) MaterializeFrom(ctx context.Context, bucket, templateID, 
 var materializeInflight = make(chan struct{}, defaultParallelism)
 
 // bucket is already resolved by MaterializeFrom (empty => this host's own).
-func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, manifestS3Key, rootfsPath string) error {
+func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, manifestS3Key, rootfsPath, expectedManifestSHA string) error {
 	tStart := time.Now()
 
 	// 1. Fetch + validate manifest.
@@ -606,9 +666,17 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 		return fmt.Errorf("cas.materialize manifest GET: %w", err)
 	}
 	defer mObj.Close()
-	body, err := io.ReadAll(mObj)
+	body, err := io.ReadAll(io.LimitReader(mObj, maxManifestBytes+1))
 	if err != nil {
 		return fmt.Errorf("cas.materialize manifest read: %w", err)
+	}
+	if int64(len(body)) > maxManifestBytes {
+		return fmt.Errorf("cas.materialize manifest exceeds %d bytes", maxManifestBytes)
+	}
+	manifestSum := sha256.Sum256(body)
+	manifestSHA := hex.EncodeToString(manifestSum[:])
+	if expectedManifestSHA != "" && manifestSHA != expectedManifestSHA {
+		return fmt.Errorf("cas.materialize manifest sha256 mismatch (key=%s got=%s want=%s)", manifestS3Key, manifestSHA, expectedManifestSHA)
 	}
 	manifest, err := DecodeManifest(body)
 	if err != nil {
@@ -838,6 +906,12 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	if err := os.Rename(tmpPath, rootfsPath); err != nil {
 		return fmt.Errorf("cas.materialize rename: %w", err)
 	}
+	if err := writeIdentitySidecar(rootfsPath+".manifest-sha256", []byte(manifestSHA)); err != nil {
+		// Without the sidecar a descriptor-pinned caller cannot take the local
+		// fast path safely. The bytes are still complete and usable; the next call
+		// will re-verify rather than silently trust them.
+		log.Printf("[cas] template=%s could not persist manifest sha sidecar: %v", templateID, err)
+	}
 	// The deferred os.Remove(tmpPath) above is now a no-op (path moved).
 	// We can't unset the defer, but Remove on a non-existent file is
 	// harmless (logs nothing, returns ENOENT we ignore).
@@ -849,7 +923,9 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	{
 		sidecarPath := rootfsPath + ".manifest-etag"
 		if curEtag, herr := m.headManifestETag(ctx, bucket, manifestS3Key); herr == nil {
-			_ = os.WriteFile(sidecarPath, []byte(curEtag), 0o644)
+			if err := writeIdentitySidecar(sidecarPath, []byte(curEtag)); err != nil {
+				log.Printf("[cas] template=%s could not persist manifest ETag sidecar: %v", templateID, err)
+			}
 		} else {
 			// No ETag to record. Drop any sidecar left by an earlier
 			// generation instead of leaving it next to bytes it no longer
@@ -871,6 +947,38 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	return nil
 }
 
+func writeIdentitySidecar(filename string, data []byte) (retErr error) {
+	tmp, err := os.CreateTemp(filepath.Dir(filename), "."+filepath.Base(filename)+".tmp-*")
+	if err != nil {
+		_ = os.Remove(filename)
+		return err
+	}
+	tmpName := tmp.Name()
+	defer func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		if retErr != nil {
+			// A previous generation's identity must never survive beside new
+			// bytes. Missing metadata costs a re-verification; stale metadata can
+			// create a false local-cache hit.
+			_ = os.Remove(filename)
+		}
+	}()
+	if err := tmp.Chmod(0o644); err != nil {
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, filename)
+}
+
 // chunkKeyPrefixFromManifest extracts the bucket-internal prefix from a
 // manifest's S3 key. The key shape is "<prefix>/templates/<tplID>/manifest.json"
 // (possibly with empty prefix); chunks live at "<prefix>/chunks/<sha[:2]>/<sha>".
@@ -881,6 +989,24 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 // value to build chunk keys would 404 every chunk. Deriving from the
 // manifest key guarantees chunk lookups match whatever the builder used.
 func chunkKeyPrefixFromManifest(manifestKey string) string {
+	// Generation-scoped VM manifests are nested several levels below vms/;
+	// chunks are not. Both the template and VM uploader always write chunks at
+	// <global-prefix>/chunks, so anchor on the namespace instead of counting
+	// path components from the filename.
+	leadingSlash := strings.HasPrefix(path.Clean(manifestKey), "/")
+	clean := strings.TrimPrefix(path.Clean(manifestKey), "/")
+	for _, namespace := range []string{"templates", "vms"} {
+		if strings.HasPrefix(clean, namespace+"/") {
+			return ""
+		}
+		if idx := strings.Index(clean, "/"+namespace+"/"); idx >= 0 {
+			prefix := clean[:idx]
+			if leadingSlash {
+				return "/" + prefix
+			}
+			return prefix
+		}
+	}
 	// Expect ".../templates/<id>/manifest.json" — strip the last 3
 	// components and we have the prefix (possibly empty).
 	d1 := path.Dir(manifestKey) // .../templates/<id>

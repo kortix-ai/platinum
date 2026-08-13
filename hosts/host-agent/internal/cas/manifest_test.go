@@ -2,6 +2,7 @@ package cas
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 )
 
@@ -63,6 +64,19 @@ func TestManifestValidateRejectsShortHash(t *testing.T) {
 	}
 }
 
+func TestManifestValidateRejectsNonHexAndUppercaseHashes(t *testing.T) {
+	for _, digest := range []string{
+		strings.Repeat("g", 64),
+		strings.Repeat("A", 64),
+		"../" + strings.Repeat("a", 61),
+	} {
+		m := &Manifest{Version: 1, ChunkSize: 1024, HashAlgo: "sha256", TotalSize: 1024, ChunkCount: 1, Chunks: []string{digest}}
+		if err := m.Validate(); err == nil {
+			t.Fatalf("expected invalid digest %q to be rejected", digest)
+		}
+	}
+}
+
 func TestChunkSizeForTailChunk(t *testing.T) {
 	// 3.5 chunks: last chunk should be exactly ChunkSize/2
 	m := &Manifest{
@@ -118,6 +132,8 @@ func TestChunkKeyPrefixFromManifest(t *testing.T) {
 		{"templates/tpl_01H8/manifest.json", ""},
 		{"prefix/inner/templates/tpl_01H8/manifest.json", "prefix/inner"},
 		{"/leading-slash/templates/tpl_01H8/manifest.json", "/leading-slash"},
+		{"prod/vms/sbx_1/generations/1234-abcd/rootfs.manifest", "prod"},
+		{"vms/sbx_1/generations/1234-abcd/memory.manifest", ""},
 	}
 	for _, c := range cases {
 		got := chunkKeyPrefixFromManifest(c.in)

@@ -604,7 +604,12 @@ export const sandboxes = pgTable('sandboxes', {
   snapRefsRootfsSize:    bigint('snap_refs_rootfs_size', { mode: 'number' }),
   snapRefsMemKey:        text('snap_refs_mem_key'),         // vms/<sbx>/memory.manifest
   snapRefsMemSize:       bigint('snap_refs_mem_size', { mode: 'number' }),
-  snapRefsSidecarKey:    text('snap_refs_sidecar_key'),     // vms/<sbx>/sidecar.tar
+  snapRefsSidecarKey:    text('snap_refs_sidecar_key'),     // immutable generation sidecar
+  snapRefsSidecarSize:   bigint('snap_refs_sidecar_size', { mode: 'number' }),
+  snapRefsDescriptorKey: text('snap_refs_descriptor_key'),  // immutable generation commit record
+  snapRefsDescriptorEtag:text('snap_refs_descriptor_etag'),
+  snapRefsGeneration:    text('snap_refs_generation'),
+  snapCaptureToken:      text('snap_capture_token'),         // host command id for the latest completed stop
   snapRefsUploadedAt:    timestamp('snap_refs_uploaded_at', { withTimezone: true }),
   // Monotonic version number bumped on every /stop. The /internal/hosts/:hostId
   // /sandboxes/:sbxId/snap-refs endpoint bumps this atomically when the source

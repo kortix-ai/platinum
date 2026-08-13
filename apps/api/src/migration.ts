@@ -378,7 +378,11 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
           memManifestKey:    cur.snapRefsMemKey,
           memSizeBytes:      cur.snapRefsMemSize ?? 0,
           sidecarS3Key:      cur.snapRefsSidecarKey ?? '',
+		  sidecarSizeBytes:  cur.snapRefsSidecarSize ?? 0,
           s3Bucket:          cur.snapRefsBucket ?? '',
+          descriptorKey:     cur.snapRefsDescriptorKey ?? '',
+          descriptorETag:    cur.snapRefsDescriptorEtag ?? '',
+          generation:        cur.snapRefsGeneration ?? '',
         },
       },
     });

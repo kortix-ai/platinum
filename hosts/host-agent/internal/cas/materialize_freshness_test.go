@@ -220,6 +220,10 @@ func newRig(t *testing.T, tplID string) *rig {
 // (stable) manifest key, exactly as ChunkAndUpload would. Calling it twice
 // models a second snapshot generation overwriting the first.
 func (r *rig) publish(content []byte) {
+	r.publishAt(r.manifest, content)
+}
+
+func (r *rig) publishAt(manifestKey string, content []byte) string {
 	r.t.Helper()
 	man := &Manifest{
 		Version:   ManifestVersion,
@@ -246,7 +250,9 @@ func (r *rig) publish(content []byte) {
 	if err != nil {
 		r.t.Fatalf("encode manifest: %v", err)
 	}
-	r.fake.put(r.manifest, body)
+	r.fake.put(manifestKey, body)
+	sum := sha256.Sum256(body)
+	return hex.EncodeToString(sum[:])
 }
 
 // seedCache puts `content` on local disk as an already-materialized replica,
@@ -270,6 +276,22 @@ func (r *rig) materialize(size int64) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	return r.m.MaterializeFrom(ctx, r.bucket, r.tplID, r.manifest, r.rootfs, size)
+}
+
+func (r *rig) manifestSHA() string {
+	r.t.Helper()
+	r.fake.mu.Lock()
+	body := append([]byte(nil), r.fake.objs[r.manifest]...)
+	r.fake.mu.Unlock()
+	sum := sha256.Sum256(body)
+	return hex.EncodeToString(sum[:])
+}
+
+func (r *rig) materializePinned(size int64, manifestSHA string) error {
+	r.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return r.m.MaterializePinnedFrom(ctx, r.bucket, r.tplID, r.manifest, r.rootfs, size, manifestSHA)
 }
 
 func (r *rig) rootfsBytes() []byte {
@@ -354,6 +376,91 @@ func TestMaterializeChangedETagRefetches(t *testing.T) {
 	if string(side) != "etag-gen2" {
 		t.Errorf("sidecar = %q, want the ETag just materialized from", side)
 	}
+}
+
+func TestMaterializePinnedRejectsSameETagCacheWithoutMatchingManifestIdentity(t *testing.T) {
+	r := newRig(t, "tpl-pinned-cache")
+	gen1 := generation(0x11, genSize)
+	gen2 := generation(0x22, genSize)
+	r.publish(gen2)
+	wantManifestSHA := r.manifestSHA()
+	r.seedCache(gen1, "etag-current")
+	r.stub.fn = alwaysETag("etag-current")
+	if err := os.WriteFile(r.rootfs+".manifest-sha256", []byte(strings.Repeat("0", 64)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.materializePinned(genSize, wantManifestSHA); err != nil {
+		t.Fatalf("materialize pinned: %v", err)
+	}
+	r.assertRootfs(gen2, "descriptor generation")
+	if n := r.fake.getCount(); n == 0 {
+		t.Fatal("matching ETag with the wrong manifest SHA sidecar was incorrectly trusted")
+	}
+	identity, err := os.ReadFile(r.rootfs + ".manifest-sha256")
+	if err != nil || string(identity) != wantManifestSHA {
+		t.Fatalf("manifest identity sidecar = %q err=%v, want %s", identity, err, wantManifestSHA)
+	}
+}
+
+func TestMaterializePinnedRejectsOverwrittenManifestAndPreservesLocalBytes(t *testing.T) {
+	r := newRig(t, "tpl-pinned-overwrite")
+	local := generation(0x11, genSize)
+	remote := generation(0x22, genSize)
+	r.publish(remote)
+	r.seedCache(local, "etag-old")
+	r.stub.fn = alwaysETag("etag-new")
+
+	err := r.materializePinned(genSize, strings.Repeat("a", 64))
+	if err == nil || !strings.Contains(err.Error(), "manifest sha256 mismatch") {
+		t.Fatalf("expected pinned manifest mismatch, got %v", err)
+	}
+	r.assertRootfs(local, "preserved local generation")
+}
+
+func TestMaterializePinnedSerializesDifferentGenerationsByDestination(t *testing.T) {
+	r := newRig(t, "sbx-generation-race")
+	gen1 := generation(0x31, genSize)
+	gen2 := generation(0x42, genSize)
+	key1 := "test-prefix/vms/sbx-generation-race/generations/one/rootfs.manifest"
+	key2 := "test-prefix/vms/sbx-generation-race/generations/two/rootfs.manifest"
+	sha1 := r.publishAt(key1, gen1)
+	sha2 := r.publishAt(key2, gen2)
+	r.fake.delay = 200 * time.Millisecond
+
+	errCh := make(chan error, 2)
+	go func() {
+		errCh <- r.m.MaterializePinnedFrom(context.Background(), r.bucket, "generation-one", key1, r.rootfs, genSize, sha1)
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		r.m.mu.Lock()
+		_, active := r.m.inflight[r.rootfs]
+		r.m.mu.Unlock()
+		if active {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("first generation never entered publication flight")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	go func() {
+		errCh <- r.m.MaterializePinnedFrom(context.Background(), r.bucket, "generation-two", key2, r.rootfs, genSize, sha2)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	r.m.mu.Lock()
+	inflight := len(r.m.inflight)
+	r.m.mu.Unlock()
+	if inflight != 1 {
+		t.Fatalf("different generations created %d concurrent publishers for one destination, want 1", inflight)
+	}
+	for i := 0; i < 2; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("generation materialize %d: %v", i, err)
+		}
+	}
+	r.assertRootfs(gen2, "second queued generation")
 }
 
 // THE REGRESSION. Freshness could not be established, so the cached replica is

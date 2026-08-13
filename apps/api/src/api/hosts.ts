@@ -459,6 +459,7 @@ const CompleteBody = z.object({
     state: z.string(),
     internalIp: z.string().optional(),
     errorMessage: z.string().optional(),
+    snapCaptureToken: z.string().min(1).max(80).optional(),
   }).optional(),
 });
 
@@ -2022,6 +2023,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (origCmd?.finishedAt) {
       return c.json({ ok: true, duplicate: true });
     }
+	if (origCmd?.op === 'sandbox.stop' && body.sandboxStateUpdate?.snapCaptureToken
+	  && (body.sandboxStateUpdate.snapCaptureToken !== body.commandId
+	    || body.sandboxStateUpdate.sandboxId !== origCmd.sandboxId)) {
+	  return c.json({ error: 'snapshot capture token must match its sandbox.stop command' }, 400);
+	}
 
     // Synthetic completions. watchCHExit (host-agent) posts commandId
     // 'synthetic-death-<sbx>' when a CH process dies UNEXPECTEDLY — there is
@@ -2167,6 +2173,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // retaining that marker would cause a later stop/start to migrate for a
         // conflict that no longer exists. host_events remains the audit history.
         if (u.state === 'running') upd.errorMessage = null;
+        if (u.state === 'stopped' && origCmd?.op === 'sandbox.stop' && u.snapCaptureToken) {
+          // The async S3 publisher presents this exact command id. It is the
+          // stop epoch: a late upload from an earlier stop cannot replace the
+          // immutable generation pointer created by the current one.
+          upd.snapCaptureToken = u.snapCaptureToken;
+        }
         // Any terminal state must release capacity. Missing 'failed-start' here was the
         // root cause of the 503 "no capacity" errors under burst load — failed creates
         // kept their cpu/ram allocation forever.
@@ -2249,6 +2261,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // host; if it moved, the stale completion is dropped (0 rows updated).
         const runGuarded = u.state === 'running' &&
           (origCmd?.op === 'sandbox.start' || origCmd?.op === 'sandbox.resume');
+        const stopGuarded = u.state === 'stopped' && origCmd?.op === 'sandbox.stop';
         // Deleted-clobber guard: once deleted_at is stamped the row is a tombstone
         // (DELETE sets deleted_at NOW, before the host's async completions land).
         // A late NON-'deleted' completion — e.g. a 'stopped' from a stop cmd that
@@ -2260,7 +2273,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // 'deleted' itself is always allowed (it's the terminal the tombstone wants).
         const deletedClobberGuard = u.state !== 'deleted';
         const conds = [eq(sandboxes.id, u.sandboxId)];
-        if (runGuarded) conds.push(eq(sandboxes.hostId, hostId));
+        if (runGuarded || stopGuarded) conds.push(eq(sandboxes.hostId, hostId));
         if (deletedClobberGuard) conds.push(sql`${sandboxes.deletedAt} IS NULL`);
         const updWhere = conds.length === 1 ? conds[0] : and(...conds);
         await tx.update(sandboxes).set(upd).where(updWhere);
@@ -2835,6 +2848,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       sidecarS3Key?: string;
       sidecarSizeBytes?: number;
       s3Bucket?: string;
+      descriptorKey?: string;
+      descriptorETag?: string;
+      generation?: string;
+      captureToken?: string;
       // cleared: the host took a DISK-ONLY stop (no memory image), so any
       // pointers from a prior full stop now reference STALE RAM. Null the
       // pointer columns so migration's S3 fast path can't restore pre-stop
@@ -2844,6 +2861,40 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       cleared?: boolean;
     };
     if (!body) return c.json({ error: 'invalid json' }, 400);
+    if (body.captureToken && !/^cmd_[0-9A-HJKMNP-TV-Z]{26}$/.test(body.captureToken)) {
+      return c.json({ error: 'invalid snapshot capture token' }, 400);
+    }
+    if (!body.cleared) {
+      const descriptorFields = [body.descriptorKey, body.descriptorETag, body.generation]
+        .filter((value) => typeof value === 'string' && value.length > 0).length;
+      if (descriptorFields !== 0 && descriptorFields !== 3) {
+        return c.json({ error: 'descriptorKey, descriptorETag, and generation must be supplied together' }, 400);
+      }
+      if (descriptorFields === 3) {
+        const generationPrefix = `/generations/${body.generation}/`;
+        if (!/^\d{10,16}-[0-9a-f]{32}$/.test(body.generation!)
+          || !body.captureToken || !/^cmd_[0-9A-HJKMNP-TV-Z]{26}$/.test(body.captureToken)
+          || !body.s3Bucket || body.s3Bucket.length > 255
+          || body.descriptorETag!.length > 200
+          || !body.rootfsManifestKey?.includes(generationPrefix)
+          || !body.memManifestKey?.includes(generationPrefix)
+          || !body.sidecarS3Key?.includes(generationPrefix)
+          || !body.descriptorKey!.includes(generationPrefix)
+          || !body.descriptorKey!.endsWith('/resume-v2.json')) {
+          return c.json({ error: 'invalid immutable resume descriptor identity' }, 400);
+        }
+        for (const size of [body.rootfsSizeBytes, body.memSizeBytes, body.sidecarSizeBytes]) {
+          if (!Number.isSafeInteger(size) || Number(size) <= 0) {
+            return c.json({ error: 'immutable resume descriptor requires positive safe object sizes' }, 400);
+          }
+        }
+        if (Number(body.rootfsSizeBytes) > 256 * 1024 ** 3
+          || Number(body.memSizeBytes) > 64 * 1024 ** 3
+          || Number(body.sidecarSizeBytes) > 16 * 1024 ** 2) {
+          return c.json({ error: 'immutable resume descriptor object size exceeds platform limit' }, 400);
+        }
+      }
+    }
     // Verify host ownership. Cross-host write would corrupt the pointer:
     // imagine host-A's bad heartbeat sneaking a snap-ref claim onto a
     // sandbox that's actively running on host-B. The sandbox's hostId
@@ -2865,7 +2916,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // supplied key to contain this sandbox's id.
     if (!body.cleared) {
       const owns = (k?: string) => !k || k.includes(`/${sbxId}/`);
-      if (!owns(body.rootfsManifestKey) || !owns(body.memManifestKey) || !owns(body.sidecarS3Key)) {
+      if (!owns(body.rootfsManifestKey) || !owns(body.memManifestKey) || !owns(body.sidecarS3Key) || !owns(body.descriptorKey)) {
         console.warn(`[snap-refs] REJECT cross-sandbox manifest: host ${hostId} sbx ${sbxId} rootfs=${body.rootfsManifestKey} mem=${body.memManifestKey}`);
         return c.json({ error: 'snap-ref manifest key does not belong to this sandbox' }, 403);
       }
@@ -2876,7 +2927,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // out of the /resume scheduler's join, skip the H2H warm dispatch
       // (there is nothing to warm), and leave snap_refs_uploaded_at NULL
       // so the migration freshness guard also rejects the refs.
-      await db.execute(sql`
+      const clearWhere = body.captureToken
+        ? sql`id = ${sbxId} AND host_id = ${hostId} AND snap_capture_token = ${body.captureToken}`
+        : sql`id = ${sbxId} AND host_id = ${hostId}`;
+      const cleared = await db.execute(sql`
         UPDATE ${sandboxes}
            SET snap_refs_bucket      = NULL,
                snap_refs_rootfs_key  = NULL,
@@ -2884,10 +2938,18 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                snap_refs_mem_key     = NULL,
                snap_refs_mem_size    = NULL,
                snap_refs_sidecar_key = NULL,
+		       snap_refs_sidecar_size = NULL,
+               snap_refs_descriptor_key = NULL,
+               snap_refs_descriptor_etag = NULL,
+               snap_refs_generation = NULL,
                snap_refs_uploaded_at = NULL,
                snap_version          = snap_version + 1
-         WHERE id = ${sbxId}
+		 WHERE ${clearWhere}
+		 RETURNING id
       `);
+      if (!(cleared as any[]).length) {
+        return c.json({ error: 'stale snapshot capture token' }, 409);
+      }
       return c.json({ ok: true, cleared: true });
     }
     // Snap upload completed → bump snap_version atomically. Any prior
@@ -2896,6 +2958,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // We intentionally do not delete their files here: replica selection and
     // heartbeat reaping can race, and safe reclamation needs its own fenced
     // lifecycle PR. This is why replica creation defaults to disabled below.
+    const publishWhere = body.captureToken
+      ? sql`id = ${sbxId} AND host_id = ${hostId} AND snap_capture_token = ${body.captureToken}`
+      : sql`id = ${sbxId} AND host_id = ${hostId}`;
     const [updated] = await db.execute(sql`
       UPDATE ${sandboxes}
          SET snap_refs_bucket       = ${body.s3Bucket ?? null},
@@ -2904,12 +2969,16 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              snap_refs_mem_key      = ${body.memManifestKey ?? null},
              snap_refs_mem_size     = ${body.memSizeBytes ?? null},
              snap_refs_sidecar_key  = ${body.sidecarS3Key ?? null},
+		     snap_refs_sidecar_size = ${body.sidecarSizeBytes ?? null},
+             snap_refs_descriptor_key = ${body.descriptorKey ?? null},
+             snap_refs_descriptor_etag = ${body.descriptorETag ?? null},
+             snap_refs_generation = ${body.generation ?? null},
              snap_refs_uploaded_at  = NOW(),
              snap_version           = snap_version + 1
-       WHERE id = ${sbxId}
+	   WHERE ${publishWhere}
        RETURNING snap_version, host_id, snap_refs_bucket, snap_refs_rootfs_key, snap_refs_mem_key
     `) as any[];
-    if (!updated) return c.json({ ok: true });
+    if (!updated) return c.json({ error: 'stale snapshot capture token' }, 409);
     const snapVersion = Number(updated.snap_version);
 
     // Phase 2 H2H dispatch: optionally pre-materialize a full stop-snapshot
@@ -2983,7 +3052,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                 memManifestKey:    body.memManifestKey    ?? '',
                 memSizeBytes:      body.memSizeBytes      ?? 0,
                 sidecarS3Key:      body.sidecarS3Key      ?? '',
+                sidecarSizeBytes:  body.sidecarSizeBytes  ?? 0,
                 s3Bucket:          body.s3Bucket          ?? '',
+                descriptorKey:     body.descriptorKey     ?? '',
+                descriptorETag:    body.descriptorETag    ?? '',
+                generation:        body.generation        ?? '',
               },
             },
           });

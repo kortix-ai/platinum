@@ -4456,7 +4456,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                 memManifestKey:    sbx.snapRefsMemKey,
                 memSizeBytes:      sbx.snapRefsMemSize ?? 0,
                 sidecarS3Key:      sbx.snapRefsSidecarKey ?? '',
+				sidecarSizeBytes:  sbx.snapRefsSidecarSize ?? 0,
                 s3Bucket:          sbx.snapRefsBucket ?? '',
+                descriptorKey:     sbx.snapRefsDescriptorKey ?? '',
+                descriptorETag:    sbx.snapRefsDescriptorEtag ?? '',
+                generation:        sbx.snapRefsGeneration ?? '',
               },
             },
           });
@@ -4549,7 +4553,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       memManifestKey:    fresh!.snapRefsMemKey,
       memSizeBytes:      fresh!.snapRefsMemSize ?? 0,
       sidecarS3Key:      fresh!.snapRefsSidecarKey ?? '',
+	  sidecarSizeBytes:  fresh!.snapRefsSidecarSize ?? 0,
       s3Bucket:          fresh!.snapRefsBucket ?? '',
+      descriptorKey:     fresh!.snapRefsDescriptorKey ?? '',
+      descriptorETag:    fresh!.snapRefsDescriptorEtag ?? '',
+      generation:        fresh!.snapRefsGeneration ?? '',
     } : null;
     // The stored egress policy is spliced in by enqueueHostCommand — sandbox.start
     // is classified fresh-TAP (hostCommandPolicy.ts). The host rebuilds the TAP
@@ -5548,7 +5556,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       memManifestKey:    fresh!.snapRefsMemKey,
       memSizeBytes:      fresh!.snapRefsMemSize ?? 0,
       sidecarS3Key:      fresh!.snapRefsSidecarKey ?? '',
+	  sidecarSizeBytes:  fresh!.snapRefsSidecarSize ?? 0,
       s3Bucket:          fresh!.snapRefsBucket ?? '',
+      descriptorKey:     fresh!.snapRefsDescriptorKey ?? '',
+      descriptorETag:    fresh!.snapRefsDescriptorEtag ?? '',
+      generation:        fresh!.snapRefsGeneration ?? '',
     } : null;
     // Egress policy replay: spliced in by enqueueHostCommand (fresh-TAP op).
     await enqueueHostCommand({
