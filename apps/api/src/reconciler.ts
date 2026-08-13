@@ -397,7 +397,22 @@ export async function cordonUnhealthyHosts(): Promise<void> {
   // boot in the last 10 minutes is demonstrably able to boot guests and is
   // merely busy; cordoning it takes capacity away from a fleet that is already
   // behind. Zero completions with ≥2 wedged is the 2026-07-21 shape, and that
-  // still cordons at 90s — exactly as fast as before.
+  // still cordons at 90s.
+  //
+  // THE COST, stated because the first draft of this comment denied it: that
+  // 90s only holds when boot_progress is ALREADY zero. A host that is serving
+  // traffic and THEN wedges cannot be cordoned until its pre-sickness
+  // completions age out of the 10-minute window — up to ~10 min, ~6.7x slower
+  // than before this gate. Inside that window "busy with a queue" and "was
+  // busy, just died" are indistinguishable by construction, and this trades the
+  // second for the first deliberately.
+  //
+  // Why that trade is defensible, measured rather than assumed: prod averages
+  // 2.2 boot-ops per 10 min fleet-wide (21.5 in the peak hour), so the window
+  // is usually empty and 90s is the common case. And the motivating 2026-07-21
+  // host was at 92% disk — the disk limb below is UNGATED by both guards, so it
+  // still catches that host at 90s regardless of this window. The slow-boot
+  // limb is not the only detector, which is what makes deferring it safe.
   //
   // Only ops that make a guest LIVE count. sandbox.backup/stop/delete keep
   // running on a host that cannot boot (10077 backups in 7 days on prod), so
