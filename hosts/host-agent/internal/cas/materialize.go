@@ -973,7 +973,6 @@ func (m *Materializer) fetchChunk(ctx context.Context, bucket, sha string, expec
 			// misclassifying BEFORE the trash is ever reclaimed.
 			Report(fmt.Errorf("cas chunk %s served from quarantine — swept while still referenced", sha),
 				"cas-quarantine-hit", map[string]string{"sha": sha, "key": trashKey})
-			m.fillEncodedChunkCache(ctx, sha, blob)
 			return data, ChunkSourceTrash, nil
 		} else {
 			log.Printf("[cas] quarantined chunk %s failed verification: %v", sha, derr)
