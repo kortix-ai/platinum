@@ -208,6 +208,52 @@ func TestFetchChunkUsesResolvedForeignBucketWithoutL2(t *testing.T) {
 	}
 }
 
+func TestFetchChunkQuarantineRecoveryDoesNotFillL2(t *testing.T) {
+	withChunkCache(t, t.TempDir())
+	raw := bytes.Repeat([]byte("quarantine recovery stays diagnostic"), 512)
+	sha := testChunk(raw)
+	encoded := encodeChunk(raw)
+	cache := &fakeEncodedChunkCache{getErr: ErrEncodedChunkCacheMiss}
+	m := newL2TestMaterializer(cache, 50*time.Millisecond)
+	liveKey := path.Join("foreign-prefix", ChunkKeyPrefix, sha[:2], sha)
+	trashKey := TrashChunkKey("foreign-prefix", sha)
+	var liveCalls, trashCalls int
+	m.getChunkBlob = func(_ context.Context, bucket, key string) ([]byte, error) {
+		if bucket != "resolved-bucket" {
+			t.Fatalf("S3 bucket=%q, want resolved-bucket", bucket)
+		}
+		switch key {
+		case liveKey:
+			liveCalls++
+			return nil, errors.New("live authoritative key missing")
+		case trashKey:
+			trashCalls++
+			return encoded, nil
+		default:
+			t.Fatalf("unexpected S3 key %q", key)
+			return nil, nil
+		}
+	}
+
+	got, source, err := m.fetchChunk(context.Background(), "resolved-bucket", sha, len(raw), "foreign-prefix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if source != ChunkSourceTrash || !bytes.Equal(got, raw) {
+		t.Fatalf("got source=%v len=%d, want verified quarantine recovery", source, len(got))
+	}
+	if liveCalls != chunkFetchTries || trashCalls != 1 {
+		t.Fatalf("S3 calls live=%d trash=%d", liveCalls, trashCalls)
+	}
+	if gets, puts := cache.counts(); gets != 1 || puts != 0 {
+		t.Fatalf("quarantine recovery touched L2: gets=%d puts=%d", gets, puts)
+	}
+	local, err := os.ReadFile(LocalChunkPath(sha))
+	if err != nil || !bytes.Equal(local, raw) {
+		t.Fatalf("verified quarantine bytes were not restored to L1: err=%v", err)
+	}
+}
+
 func TestEncodedChunkCacheMissAliasesFilesystemNotExist(t *testing.T) {
 	if !errors.Is(ErrEncodedChunkCacheMiss, os.ErrNotExist) {
 		t.Fatal("cache miss sentinel must interoperate with dependency-neutral filesystem not-exist errors")
