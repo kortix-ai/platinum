@@ -376,7 +376,50 @@ export const REGISTRY: Record<string, CfgDef> = {
   // Applied to NEW placement only; do NOT add a second host-side discount, two
   // discounts multiply silently (0.8 × 0.8 = 0.64) with no single place showing
   // the effective number.
-  'overcommit.ram_alloc_ratio': { type: 'number', default: 0.8, min: 0.5, max: 1.0, category: 'overcommit', description: 'RAM allocation reserve ratio: a host is only offered NEW sandboxes while ram_allocated_mb ≤ ram_total_mb × this. Reserves headroom for the kernel, host-agent, virtiofsd, CH RSS and page tables that pt-vms.slice charges but ram_allocated_mb does not count. 1.0 = no reserve (pre-fix behaviour).' },
+  //
+  // The max is 1.5, not 1.0: only above 1.0 can this knob express OVERCOMMIT
+  // (sell more guest RAM than the host physically has) instead of only a
+  // reserve. The fleet's own numbers ask for it — measured 2026-08-13/14 by
+  // reading /proc on all three prod hosts, 83 live guests: 238 GiB sold against
+  // 1132 GiB physical, of which only 67 GiB of sold RAM is actually RESIDENT.
+  //
+  // The ceiling comes from residency, and residency has exactly two populations:
+  //     cold-booted  76 guests   35,821 MB resident / 215,040 MB declared = 16.7%
+  //     RESTORED      7 guests   32,800 MB resident /  32,768 MB declared = 100.1%
+  // (A restored CH carries no `--memory size=` on its cmdline — the memory config
+  // comes out of the snapshot — which is how the two are told apart on the host.)
+  // Restored guests sit at full residency, so the safe ratio is a function of the
+  // MIX, and the mix is measured too: 7 days of host-agent journals give 1232
+  // create + 107 restore_from_backup (both cold-boot) against 854 start + 48
+  // restore_clone (memory restore) = 40.2% of boots come back 100% resident.
+  //
+  // Non-guest host memory is measured, not assumed: (MemTotal − MemAvailable) −
+  // guest RSS = 27.4 / 17.9 / 17.1 GiB on the three hosts, so 7.1% of MemTotal at
+  // worst. Projected gate-measured usage is therefore 7.1% + R × residency, and
+  // the largest R that keeps the 40%-restore mix (residency 50.0%) under
+  // host_ram_refuse_pct (90) is 1.66. 1.5 is that rounded down for margin:
+  // 7.1 + 1.5 × 50.0 = 82.1%, still placeable.
+  //
+  // RAISING THIS IS ONLY DEFENSIBLE BECAUSE host_ram_refuse_pct EXISTS. Until it
+  // shipped, RAM was the one resource with an accounting ceiling and nothing
+  // watching the real number; past the ratio, no observation existed at all. The
+  // two must ship together forever — fenced by a test in hostHealthGate.test.ts
+  // that fails if this max exceeds 1.0 while the measured clause is absent.
+  //
+  // WHAT MAKES 1.5 WRONG: a fleet that shifts past ~55% restored. At 100%
+  // restored the safe ratio is 0.83 (below today's 0.8 default by a hair), and
+  // past 0.93 an all-restored fleet no longer fits in host RAM at all. Note what
+  // does NOT save you there: the measured gate refuses NEW PLACEMENT, while
+  // residency rises on /start and /resume — pinned-host paths that bypass it by
+  // design. The gate makes the ratio observable; it cannot claw back memory from
+  // guests already placed. pt-vms.slice MemoryMax = 90% of MemTotal (measured on
+  // both loaded hosts) is the last line: it kills a CH inside the slice rather
+  // than letting the global OOM killer take the node, as it did 2026-08-08.
+  // Default stays 0.8 — this raises the CEILING, it does not move the fleet.
+  // cpu_alloc_ratio's max is 16 for comparison: 10× looser because CPU pressure
+  // self-relieves as work completes and memory pressure does not (SwapTotal=0
+  // fleet-wide, and shared=on guest RAM is Shmem, which the kernel cannot reclaim).
+  'overcommit.ram_alloc_ratio': { type: 'number', default: 0.8, min: 0.5, max: 1.5, category: 'overcommit', description: 'RAM allocation ratio: a host is only offered NEW sandboxes while ram_allocated_mb ≤ ram_total_mb × this. Below 1.0 it RESERVES headroom for the kernel, host-agent, virtiofsd, CH RSS and page tables that pt-vms.slice charges but ram_allocated_mb does not count; above 1.0 it OVERCOMMITS (measured: cold guests are 16.7% resident, restored guests 100.1%, so the safe value is a function of the cold/restore mix). Only safe because host_ram_refuse_pct measures real pressure and refuses placement.' },
   // Warm-pool spare multiplier. effective target spares = floor(cfg.size × this).
   // 0 = keep NO idle running spares (the snapshot template is still built on every
   // host, so spawns restore-clone on-demand from it in ~0.1-1s — "snapshot AS
