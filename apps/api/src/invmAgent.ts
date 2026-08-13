@@ -17,6 +17,11 @@ import { db } from "./db/client";
 import { sandboxes, hosts } from "./db/schema";
 import { myDatacenters } from "./regions";
 import { sql as sqlExpr } from "drizzle-orm";
+import {
+  retryWhileHostAgentRestarts,
+  RESTART_RETRY_BUDGET_MS,
+  RESTART_RETRY_DELAY_MS,
+} from "./hostAgentRestartRetry";
 
 const GUEST_PORT = 18047;
 // Override with PT_VM_DATA_ROOT in deployments where the host-agent jails
@@ -39,19 +44,25 @@ export class CrossRegionDialError extends Error {
 }
 
 const PROXY_PORT = parseInt(process.env.PT_VSOCK_PROXY_PORT ?? "18048");
-const _proxyCache = new Map<string, { url: string; until: number }>();
+const _proxyCache = new Map<string, { url: string; hostHeartbeating: boolean; until: number }>();
 const PROXY_CACHE_TTL_MS = 5000;
 async function vsockProxyURLFor(sandboxId: string): Promise<string> {
   const now = Date.now();
   const cached = _proxyCache.get(sandboxId);
   if (cached && cached.until > now) return cached.url;
+  // host_alive rides along on the lookup the dial already does — no extra query,
+  // no extra round-trip — and is what lets a refused connection be told apart
+  // from a dead box (see hostHeartbeating below). 60s matches the freshness
+  // window the scheduler, /status and probation already use, and is ~2x the
+  // longest agent-down window measured on prod (27.3s) against a 5s ticker.
   const rows = await db.execute(sqlExpr`
-    SELECT h.public_ip, h.internal_ip, h.region
+    SELECT h.public_ip, h.internal_ip, h.region,
+           (h.last_heartbeat > now() - interval '60 seconds') AS host_alive
       FROM ${sandboxes} s
       JOIN ${hosts} h ON h.id = s.host_id
      WHERE s.id = ${sandboxId}
      LIMIT 1
-  `) as Array<{ public_ip: string; internal_ip: string | null; region: string | null }>;
+  `) as Array<{ public_ip: string; internal_ip: string | null; region: string | null; host_alive: boolean }>;
   // A CP dials ONLY hosts in its own region. Refuse loudly rather than build a
   // URL we should never open.
   //
@@ -85,9 +96,19 @@ async function vsockProxyURLFor(sandboxId: string): Promise<string> {
     throw new Error(`vsock proxy URL: no host for sandbox ${sandboxId}`);
   }
   const url = `https://${hostIp}:${PROXY_PORT}`;
-  _proxyCache.set(sandboxId, { url, until: now + PROXY_CACHE_TTL_MS });
+  // Fail OPEN: only a definite false disables the restart retry. An absent or
+  // unexpected value means we did not learn anything about the host, and the
+  // retry — which is safe on this error by construction — is the right default.
+  _proxyCache.set(sandboxId, { url, hostHeartbeating: rows[0].host_alive !== false, until: now + PROXY_CACHE_TTL_MS });
   return url;
 }
+
+/** Was this sandbox's host heartbeating as of the lookup vsockProxyURLFor just
+ *  did? Unknown (legacy PT_VSOCK_PROXY_URL path, no host row) reads as yes. */
+function hostHeartbeating(sandboxId: string): boolean {
+  return _proxyCache.get(sandboxId)?.hostHeartbeating ?? true;
+}
+
 // shareRequest forwards an HTTP request to the per-host-agent /v1/share/<sbx>/<op>
 // endpoint. It bypasses vsock — the file ops operate directly on the host-side
 // virtio-fs share directory (<jailDir>/share), which is mirrored into the guest
@@ -978,32 +999,51 @@ async function rpcJSONViaProxy<T>(sandboxId: string, body: any, timeoutMs: numbe
   const buf = jsonHeader(body);
   const tlsOpts = await vsockProxyTLSOpts();
   const proxyURL = await vsockProxyURLFor(sandboxId);
-  const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), timeoutMs);
-  try {
-    const r = await fetch(`${proxyURL}/v1/vsock-rpc/${encodeURIComponent(sandboxId)}`, {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${VSOCK_PROXY_TOKEN}`,
-        'content-type': 'application/octet-stream',
-      },
-      body: buf,
-      signal: ctl.signal,
-      // @ts-ignore Bun-specific: pin the host-agent's self-signed cert + optional client cert
-      tls: tlsOpts,
-    });
-    if (!r.ok) {
-      const text = await r.text().catch(() => '');
-      throw new Error(`vsock-rpc proxy ${r.status}: ${text}`);
+  // Resolved ONCE, outside the retry, on purpose: the loop must be able to prove
+  // that the ConnectionRefused it matches came from dialling the host agent. If
+  // the DB lookup were inside it, a refused Postgres connection would wear the
+  // same shape and get 12s of retries it has no business receiving.
+  const once = async (): Promise<T> => {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), timeoutMs);
+    try {
+      const r = await fetch(`${proxyURL}/v1/vsock-rpc/${encodeURIComponent(sandboxId)}`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${VSOCK_PROXY_TOKEN}`,
+          'content-type': 'application/octet-stream',
+        },
+        body: buf,
+        signal: ctl.signal,
+        // @ts-ignore Bun-specific: pin the host-agent's self-signed cert + optional client cert
+        tls: tlsOpts,
+      });
+      if (!r.ok) {
+        const text = await r.text().catch(() => '');
+        throw new Error(`vsock-rpc proxy ${r.status}: ${text}`);
+      }
+      const raw = new Uint8Array(await r.arrayBuffer());
+      if (raw.length < 4) throw new Error(`short proxy reply (${raw.length}B)`);
+      const n = new DataView(raw.buffer, raw.byteOffset, 4).getUint32(0, false);
+      if (raw.length < 4 + n) throw new Error(`truncated proxy reply ${raw.length} < 4+${n}`);
+      return JSON.parse(new TextDecoder().decode(raw.subarray(4, 4 + n))) as T;
+    } finally {
+      clearTimeout(timer);
     }
-    const raw = new Uint8Array(await r.arrayBuffer());
-    if (raw.length < 4) throw new Error(`short proxy reply (${raw.length}B)`);
-    const n = new DataView(raw.buffer, raw.byteOffset, 4).getUint32(0, false);
-    if (raw.length < 4 + n) throw new Error(`truncated proxy reply ${raw.length} < 4+${n}`);
-    return JSON.parse(new TextDecoder().decode(raw.subarray(4, 4 + n))) as T;
-  } finally {
-    clearTimeout(timer);
-  }
+  };
+  // A ping is a liveness QUESTION and "I could not reach the host agent" is one
+  // of its valid answers — pingInvm classifies it 'host-unreachable' and
+  // probeReadinessInvm returns null ("no opinion"), neither of which destroys
+  // anything. Riding out the restart here would not improve either answer and
+  // would cost the reconciler dearly: it pings in batches and AWAITS each batch,
+  // so 12s per silent sandbox would stall the tick that keeps the fleet honest.
+  if (body?.op === 'ping') return await once();
+  return await retryWhileHostAgentRestarts(once, {
+    what: `${body?.op ?? 'rpc'} ${sandboxId}`,
+    hostHeartbeating: hostHeartbeating(sandboxId),
+    budgetMs: RESTART_RETRY_BUDGET_MS,
+    delayMs: RESTART_RETRY_DELAY_MS,
+  });
 }
 
 // Host-level reachability probe of the EXACT path exec/files use: an HTTPS POST
