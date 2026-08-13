@@ -319,6 +319,35 @@ func TestMaterializeInflight_RealConcurrentMaterializesDoNotMultiplyTheFanout(t 
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
+
+	// Sample the SEMAPHORE for the "budget is used" half of this test, not the
+	// fake server. Handler occupancy is a one-way proxy: a worker holds its slot
+	// across the local-cache probe, the sha verify, the chunk-cache write and the
+	// pwrite as well as the GET, so slots-held >= requests-in-handler always, and
+	// the gap is whatever fraction of a chunk operation happens outside the
+	// handler. minio-go's transport pools 16 idle conns per host against a budget
+	// of 64, so at least 48 of every 64 concurrent ops also pay a fresh dial while
+	// holding a slot. On a fast box that gap is invisible (peak 64); on a
+	// core-starved CI runner it swallowed half the budget and this assertion
+	// failed at 31 of 64 on a tree whose fan-out was entirely correct.
+	var slotPeak atomic.Int64
+	stopSampler, samplerDone := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(samplerDone)
+		tick := time.NewTicker(100 * time.Microsecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stopSampler:
+				return
+			case <-tick.C:
+				if n := int64(len(materializeInflight)); n > slotPeak.Load() {
+					slotPeak.Store(n)
+				}
+			}
+		}
+	}()
+
 	var wg sync.WaitGroup
 	errs := make(chan error, materializes)
 	for _, j := range jobs {
@@ -329,6 +358,8 @@ func TestMaterializeInflight_RealConcurrentMaterializesDoNotMultiplyTheFanout(t 
 		}(j)
 	}
 	wg.Wait()
+	close(stopSampler)
+	<-samplerDone
 	close(errs)
 	for e := range errs {
 		if e != nil {
@@ -336,16 +367,23 @@ func TestMaterializeInflight_RealConcurrentMaterializesDoNotMultiplyTheFanout(t 
 		}
 	}
 
-	peak := fake.chunkPeakConcurrency()
-	t.Logf("peak concurrent chunk requests across %d materializes = %d (budget %d)", materializes, peak, defaultParallelism)
+	peak, slots := fake.chunkPeakConcurrency(), slotPeak.Load()
+	t.Logf("peak concurrent chunk requests across %d materializes = %d, peak budget slots held = %d (budget %d)",
+		materializes, peak, slots, defaultParallelism)
+	// THE REGRESSION GUARD. Requests-in-handler can never exceed slots held, so
+	// exceeding the budget here proves the fan-out multiplied — no proxy involved.
 	if peak > int64(defaultParallelism) {
 		t.Fatalf("peak concurrent chunk requests = %d across %d materializes, exceeds the host budget %d — "+
 			"the fan-out is multiplying (prod node-1 2026-08-13: 256 chunk workers, a 12m48s materialize)",
 			peak, materializes, defaultParallelism)
 	}
-	// Must still be USED, or this "passes" by throttling everything to a trickle.
-	if peak < int64(defaultParallelism)/2 {
-		t.Fatalf("peak concurrent chunk requests = %d — the budget is barely used; materializes are throttled, not sharing", peak)
+	// The budget must still be USED, or the above "passes" by throttling
+	// everything to a trickle — a serialized budget is the opposite regression
+	// and just as bad. 256 workers queue for 64 slots here, so anything short of
+	// a nearly full channel means they are not sharing it.
+	if slots < int64(defaultParallelism)/2 {
+		t.Fatalf("peak budget slots held = %d of %d — the budget is barely used; materializes are throttled, not sharing",
+			slots, defaultParallelism)
 	}
 	if len(materializeInflight) != 0 {
 		t.Fatalf("%d slot(s) leaked after %d materializes completed", len(materializeInflight), materializes)
