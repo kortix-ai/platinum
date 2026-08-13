@@ -1554,6 +1554,253 @@ const HostsTab = ({ hosts, token, onAddHost, onScaleway, sourceVersion, hostSour
     </div>`;
 };
 
+// ── REGIONAL L2 CACHE NODES ─────────────────────────────────────────────
+// Cache nodes are deliberately separate from compute hosts: they serve only
+// immutable CAS chunks and are never scheduler candidates. S3 remains the
+// durable origin, so a disabled, stale, or failed node is a cache miss rather
+// than a data-loss event.
+const cachePct = (used, capacity) => {
+  const u = Number(used || 0), c = Number(capacity || 0);
+  return c > 0 && Number.isFinite(u) && Number.isFinite(c)
+    ? Math.max(0, Math.min(100, Math.round(u / c * 100)))
+    : null;
+};
+const copyToClipboard = (value) => navigator.clipboard?.writeText(value);
+const CACHE_NODE_MAX_GIB = Math.floor(32_000_000_000_000 / 1024 ** 3);
+
+const CacheNodeActions = ({ node, token, onChanged, onEdit }) => {
+  const [busy, setBusy] = useState('');
+  const mutate = async (path, opts, success) => {
+    setBusy(success);
+    try {
+      const r = await apiFetch(path, token, opts);
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        await uiAlert({ title: 'Cache node action failed', subtitle: node.label, body: j?.error || `${r.status}`, tone: 'danger' });
+        return;
+      }
+      onChanged?.();
+    } catch (e) {
+      await uiAlert({ title: 'Cache node action failed', subtitle: node.label, body: String(e?.message || e), tone: 'danger' });
+    } finally { setBusy(''); }
+  };
+  const drain = async () => {
+    if (!(await uiConfirm({
+      title: 'Drain this cache node?', subtitle: node.endpoint,
+      body: 'New cache placement will stop using this node. Existing entries remain disposable; compute hosts fall through to another cache node or S3.',
+      confirmLabel: 'Drain cache node', tone: 'warn',
+    }))) return;
+    await mutate(`/v1/admin/cache-nodes/${encodeURIComponent(node.id)}`, {
+      method: 'PATCH', body: JSON.stringify({ state: 'draining' }),
+    }, 'draining');
+  };
+  const enable = async () => {
+    if (!(await uiConfirm({
+      title: 'Return this cache node to service?', subtitle: node.endpoint,
+      body: 'Only do this after its storage and network checks pass.', confirmLabel: 'Mark ready',
+    }))) return;
+    await mutate(`/v1/admin/cache-nodes/${encodeURIComponent(node.id)}`, {
+      method: 'PATCH', body: JSON.stringify({ state: 'ready' }),
+    }, 'ready');
+  };
+  const disable = async () => {
+    if (!(await uiConfirm({
+      title: 'Disable this cache node?', subtitle: node.endpoint,
+      body: 'This revokes the node control-plane credential and removes it from service. Cache data is disposable; durable CAS objects stay in S3.',
+      confirmLabel: 'Disable node', tone: 'danger', requireType: 'disable',
+    }))) return;
+    await mutate(`/v1/admin/cache-nodes/${encodeURIComponent(node.id)}/disable`, {
+      method: 'POST', body: JSON.stringify({}),
+    }, 'disabled');
+  };
+  const remove = async () => {
+    if (!(await uiConfirm({
+      title: 'Delete this cache-node record?', subtitle: node.endpoint,
+      body: 'This removes the registry record and revokes its control-plane credential. It does not erase disks on the remote server.',
+      confirmLabel: 'Delete record', tone: 'danger', requireType: 'delete',
+    }))) return;
+    await mutate(`/v1/admin/cache-nodes/${encodeURIComponent(node.id)}`, { method: 'DELETE' }, 'deleted');
+  };
+  return html`
+    <span class="inline-flex items-center justify-end whitespace-nowrap">
+      ${node.state !== 'disabled' && html`<${IconBtn} icon=${SlidersHorizontal} label="edit cache-node label and placement weight" onClick=${() => onEdit?.(node)} disabled=${!!busy} />`}
+      ${node.state === 'draining' && html`<${IconBtn} icon=${Play} label="return cache node to service" tone="success" onClick=${enable} disabled=${!!busy} loading=${busy === 'ready'} />`}
+      ${node.state === 'ready' && html`<${IconBtn} icon=${Pause} label="drain cache node" onClick=${drain} disabled=${!!busy} loading=${busy === 'draining'} />`}
+      ${node.state !== 'disabled' && html`<${IconBtn} icon=${ShieldOff} label="disable cache node" tone="danger" onClick=${disable} disabled=${!!busy} loading=${busy === 'disabled'} />`}
+      <${IconBtn} icon=${Trash2} label="delete cache-node record" tone="danger" onClick=${remove} disabled=${!!busy} loading=${busy === 'deleted'} />
+    </span>`;
+};
+
+const EditCacheNodeModal = ({ node, token, onClose, onSaved }) => {
+  const [label, setLabel] = useState(node.label);
+  const [weight, setWeight] = useState(node.weight);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const submit = async (e) => {
+    e.preventDefault(); setBusy(true); setErr('');
+    try {
+      const r = await apiFetch(`/v1/admin/cache-nodes/${encodeURIComponent(node.id)}`, token, {
+        method: 'PATCH', body: JSON.stringify({ label: label.trim(), weight: Number(weight) }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { setErr(j?.error || `${r.status}`); return; }
+      onSaved?.();
+    } catch (e) {
+      setErr(String(e?.message || e));
+    } finally { setBusy(false); }
+  };
+  return html`
+    <${Modal} title="edit cache-node placement" onClose=${onClose}>
+      <form onSubmit=${submit}>
+        <${Field} label="label"><${Input} required value=${label} onInput=${(e) => setLabel(e.target.value)} /><//>
+        <${Field} label="placement weight" hint="relative capacity/throughput weight; topology changes on the next compute-host discovery refresh">
+          <${Input} required type="number" min="1" max="10000" value=${weight} onChange=${(e) => setWeight(+e.target.value)} />
+        <//>
+        <p class="text-[10px] text-zinc-600 mb-3">Region, endpoint, and capacity are enrollment attestations and cannot be edited. Disable this node and enroll a replacement to change them.</p>
+        ${err && html`<p class="text-red-400 text-[11px] mb-3">${err}</p>`}
+        <div class="flex gap-2 justify-end"><${Btn} variant="ghost" type="button" onClick=${onClose}>cancel<//><${Btn} variant="primary" type="submit" disabled=${busy}>${busy ? 'saving…' : 'save'}<//></div>
+      </form>
+    <//>`;
+};
+
+const NewCacheNodeModal = ({ token, onClose, onMinted }) => {
+  const [label, setLabel] = useState('');
+  const [region, setRegion] = useState('fr-par');
+  const [endpoint, setEndpoint] = useState('');
+  const [capacityGiB, setCapacityGiB] = useState(1800);
+  const [weight, setWeight] = useState(100);
+  const [ttl, setTtl] = useState(3600);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const [minted, setMinted] = useState(null);
+  const submit = async (e) => {
+    e.preventDefault(); setBusy(true); setErr('');
+    try {
+      const capacityBytes = Math.floor(Number(capacityGiB) * 1024 ** 3);
+      const r = await apiFetch('/v1/admin/cache-nodes/bootstrap-tokens', token, {
+        method: 'POST',
+        body: JSON.stringify({
+          label: label.trim(), region: region.trim(), endpoint: endpoint.trim(),
+          capacity_bytes: capacityBytes, weight: Number(weight), ttl_seconds: Number(ttl),
+        }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { setErr(j?.error || `${r.status}`); return; }
+      setMinted(j);
+    } catch (e) {
+      setErr(String(e?.message || e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const stdinPattern = `read -rsp 'Paste enrollment token: ' PT_CACHE_ENROLLMENT_TOKEN; echo\nprintf '%s\\n' "$PT_CACHE_ENROLLMENT_TOKEN" | sudo ./infra/scripts/install-cache-node.sh \\\n  <non-secret node flags> --token-stdin\nunset PT_CACHE_ENROLLMENT_TOKEN`;
+  if (minted) return html`
+    <${Modal} title="cache-node enrollment · token shown once" onClose=${() => onMinted?.()} wide=${true}>
+      <div class="text-[11px] text-amber-300/80 bg-amber-950/30 border border-amber-900/60 p-2 mb-3">
+        Copy this credential now. It is single-use and the control plane stores only its hash.
+      </div>
+      <${Field} label="one-time enrollment token">
+        <div class="relative">
+          <textarea readonly spellcheck=${false} class="w-full bg-zinc-950 border border-zinc-800 text-zinc-200 text-[11px] font-mono p-2 pr-16 h-16 resize-none" onClick=${(e) => e.target.select()}>${minted.token_returned_once}</textarea>
+          <button type="button" onClick=${() => copyToClipboard(minted.token_returned_once)} class="absolute top-1 right-1 text-[10px] text-zinc-400 hover:text-zinc-100 bg-zinc-900 px-2 py-0.5 border border-zinc-800">copy</button>
+        </div>
+      <//>
+      <${Field} label="safe stdin pattern" hint="Do not paste the token into a URL, command argument, environment file, shell history, ticket, or chat.">
+        <div class="relative">
+          <textarea readonly spellcheck=${false} class="w-full bg-zinc-950 border border-zinc-800 text-zinc-300 text-[11px] font-mono p-2 pr-16 h-28 resize-none" onClick=${(e) => e.target.select()}>${stdinPattern}</textarea>
+          <button type="button" onClick=${() => copyToClipboard(stdinPattern)} class="absolute top-1 right-1 text-[10px] text-zinc-400 hover:text-zinc-100 bg-zinc-900 px-2 py-0.5 border border-zinc-800">copy</button>
+        </div>
+      <//>
+      <div class="text-[10px] text-zinc-500 mb-3">
+        node <span class="font-mono text-zinc-300">${minted.node_id}</span> · expires ${new Date(minted.expires_at).toLocaleString()} ·
+        the installer must receive the token through stdin and replace <span class="font-mono text-zinc-300">&lt;non-secret node flags&gt;</span> with the data-root, capacity, and private listen address for this server.
+      </div>
+      <div class="flex justify-end"><${Btn} variant="primary" onClick=${() => onMinted?.()}>done<//></div>
+    <//>`;
+  return html`
+    <${Modal} title="add regional cache node" onClose=${onClose} wide=${true}>
+      <form onSubmit=${submit}>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-3">
+          <${Field} label="label" hint="operator-facing name">
+            <${Input} required value=${label} onInput=${(e) => setLabel(e.target.value)} placeholder="par2-sata-cache-01" />
+          <//>
+          <${Field} label="region group" hint="cache lookup stays within this region">
+            <${Input} required value=${region} onInput=${(e) => setRegion(e.target.value)} placeholder="fr-par" />
+          <//>
+        </div>
+        <${Field} label="private cache endpoint" hint="Use HTTPS for private or remote nodes; plain HTTP is accepted only on loopback. No credentials, path, query, or fragment.">
+          <${Input} required value=${endpoint} onInput=${(e) => setEndpoint(e.target.value)} placeholder="https://10.24.0.12:8082" />
+        <//>
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-x-3">
+          <${Field} label="cache budget (GiB)" hint="disposable byte limit, not raw disk size">
+            <${Input} required type="number" min="1" max=${CACHE_NODE_MAX_GIB} step="1" value=${capacityGiB} onChange=${(e) => setCapacityGiB(+e.target.value)} />
+          <//>
+          <${Field} label="placement weight" hint="relative capacity/throughput weight">
+            <${Input} required type="number" min="1" max="10000" value=${weight} onChange=${(e) => setWeight(+e.target.value)} />
+          <//>
+          <${Field} label="token lifetime (seconds)" hint="60–604800; single-use">
+            <${Input} required type="number" min="60" max="604800" value=${ttl} onChange=${(e) => setTtl(+e.target.value)} />
+          <//>
+        </div>
+        <p class="text-[10px] text-zinc-600 mt-1 mb-3">
+          This creates a cache-only machine identity. It does not provision infrastructure and cannot schedule compute units.
+        </p>
+        ${err && html`<p class="text-red-400 text-[11px] mb-3">${err}</p>`}
+        <div class="flex gap-2 justify-end">
+          <${Btn} variant="ghost" onClick=${onClose} type="button">cancel<//>
+          <${Btn} variant="primary" type="submit" disabled=${busy}>${busy ? html`<${Spinner} /><span class="ml-2">minting…</span>` : 'mint enrollment token'}<//>
+        </div>
+      </form>
+    <//>`;
+};
+
+const CacheNodesTab = ({ token, onAdd }) => {
+  const { data, err, loading, reload } = useFetch('/v1/admin/cache-nodes', token, 5000);
+  const nodes = data?.nodes || [];
+  const [editing, setEditing] = useState(null);
+  return html`
+    <div>
+      <div class="flex flex-wrap items-center gap-2 px-3 py-2 border-b border-zinc-800">
+        <div class="text-[11px] text-zinc-500 sm:mr-auto">
+          ${nodes.length} registered · immutable CAS only · disposable L2 · S3 remains authoritative
+          <div class="text-[9px] text-zinc-600 mt-0.5">region, endpoint, and capacity are fixed at enrollment; disable and enroll a replacement to change them</div>
+        </div>
+        <${Btn} variant="ghost" onClick=${reload} disabled=${loading}><${RefreshCw} className="w-3 h-3 inline-block mr-1" strokeWidth=${1.5} />refresh<//>
+        <${Btn} variant="primary" onClick=${onAdd}><${Plus} className="w-3 h-3 inline-block mr-1" strokeWidth=${1.5} />add cache node<//>
+      </div>
+      ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
+        loading && nodes.length === 0 ? html`<${SkelTable} heads=${['label', 'region', 'endpoint', 'state', 'weight', 'capacity', 'used', 'hit rate', 'errors', 'heartbeat', 'agent', 'actions']} cols=${[{ w: 110 }, { w: 60 }, { w: 180, cls: 'font-mono' }, { type: 'badge' }, { w: 45, num: true }, { w: 70, num: true }, { w: 80, num: true }, { w: 55, num: true }, { w: 45, num: true }, { w: 60 }, { w: 70 }, { type: 'btns', n: 4 }]} n=${6} />` :
+        nodes.length === 0 ? html`<div class="p-8 text-center text-zinc-500 text-xs">no regional cache nodes registered. add one after its private endpoint and data disk are ready.</div>` : html`
+        <div class="table-scroll"><table class="w-full text-xs data-table">
+          <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+            <th>label</th><th>region</th><th>endpoint</th><th>state</th><th class="text-right">weight</th><th class="text-right">capacity</th><th class="text-right">used</th><th class="text-right">hit rate</th><th class="text-right">errors</th><th>heartbeat</th><th>agent</th><th class="text-right pr-3">actions</th>
+          </tr></thead>
+          <tbody class="divide-y divide-zinc-900">${nodes.map((node) => {
+            const pct = cachePct(node.used_bytes, node.capacity_bytes);
+            const displayState = node.state === 'ready' && !node.healthy ? 'stale' : node.state;
+            const hits = Number(node.metadata?.hit_count || 0), misses = Number(node.metadata?.miss_count || 0);
+            const requests = hits + misses;
+            const hitRate = requests > 0 ? `${(hits / requests * 100).toFixed(1)}%` : '—';
+            return html`<tr key=${node.id}>
+              <td><div class="text-zinc-200 truncate max-w-[170px]" title=${node.label}>${node.label}</div><div class="text-[9px] text-zinc-600 font-mono truncate max-w-[170px]" title=${node.id}>${node.id}</div></td>
+              <td class="text-zinc-400 font-mono">${node.region}</td>
+              <td class="text-zinc-400 font-mono"><div class="truncate max-w-[260px]" title=${node.endpoint}>${node.endpoint}</div></td>
+              <td><${Badge} state=${node.healthy ? node.state : (node.state === 'ready' ? 'failed' : node.state)}>${displayState}<//></td>
+              <td class="text-right text-zinc-400 tabular-nums">${node.weight}</td>
+              <td class="text-right text-zinc-400 tabular-nums">${fmtBytes(Number(node.capacity_bytes))}</td>
+              <td class="text-right text-zinc-400 tabular-nums" title=${`${Number(node.metadata?.object_count || 0).toLocaleString()} objects · ${Number(node.metadata?.eviction_count || 0).toLocaleString()} evictions`}>${fmtBytes(Number(node.used_bytes))}${pct === null ? '' : ` · ${pct}%`}</td>
+              <td class="text-right text-zinc-400 tabular-nums" title=${`${hits.toLocaleString()} hits · ${misses.toLocaleString()} misses`}>${hitRate}</td>
+              <td class=${`text-right tabular-nums ${Number(node.metadata?.error_count || 0) > 0 ? 'text-amber-400' : 'text-zinc-500'}`}>${Number(node.metadata?.error_count || 0).toLocaleString()}</td>
+              <td class=${`tabular-nums ${node.healthy ? 'text-emerald-400' : 'text-zinc-500'}`} title=${node.last_heartbeat || ''}>${node.last_heartbeat ? `${ageStr(node.last_heartbeat)} ago` : 'never'}</td>
+              <td class="text-zinc-500 font-mono">${node.agent_version || '—'}</td>
+              <td class="text-right pr-2"><${CacheNodeActions} node=${node} token=${token} onChanged=${reload} onEdit=${setEditing} /></td>
+            </tr>`;
+          })}</tbody>
+        </table></div>`}
+      ${editing && html`<${EditCacheNodeModal} node=${editing} token=${token} onClose=${() => setEditing(null)} onSaved=${() => { setEditing(null); reload(); }} />`}
+    </div>`;
+};
+
 // ── COMMANDS / AUDIT / BILLING ───────────────────────────────────────────
 // CommandsTab — full host-command log: search + status filter + a "stuck >2m"
 // quick-filter (the old standalone 'stuck' tab) + pagination.
@@ -4664,6 +4911,7 @@ const NAV = [
   { id: 'overview',      label: 'overview',      icon: Gauge },
   { id: 'fleet',         label: 'fleet',         icon: Server, subs: [
     { id: 'hosts',     label: 'hosts' },
+    { id: 'cache-nodes', label: 'cache nodes' },
     { id: 'templates', label: 'templates' },
   ] },
   { id: 'workloads',     label: 'compute units', icon: Box },
@@ -4698,6 +4946,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
   const [showNewSbx, setShowNewSbx] = useState(false);
   const [showNewTpl, setShowNewTpl] = useState(false);
   const [showAddHost,  setShowAddHost]  = useState(false);
+  const [showAddCache, setShowAddCache] = useState(false);
   const [showScaleway, setShowScaleway] = useState(false);
   const { data, err, loading, reload } = useFetch('/internal/admin/overview.json', token, 3000);
   useEffect(() => { if (err === '401') onLogout(); }, [err, onLogout]);
@@ -4743,9 +4992,9 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
     switch (tab) {
       case 'overview':  return html`<${CapacityView} token=${token} overview=${data} />`;
       case 'fleet':
-        return activeSub === 'templates'
-          ? html`<${TopologyView} token=${token} onCreate=${() => setShowNewTpl(true)} navigate=${navigate} />`
-          : html`<${Card} title="hosts"><${HostsTab} hosts=${data?.hosts || []} sourceVersion=${data?.sourceVersion || ''} hostSourceVersions=${data?.hostSourceVersions || []} token=${token} onAddHost=${() => setShowAddHost(true)} onScaleway=${() => setShowScaleway(true)} /><//>`;
+        if (activeSub === 'templates') return html`<${TopologyView} token=${token} onCreate=${() => setShowNewTpl(true)} navigate=${navigate} />`;
+        if (activeSub === 'cache-nodes') return html`<${Card} title="regional L2 cache nodes"><${CacheNodesTab} token=${token} onAdd=${() => setShowAddCache(true)} /><//>`;
+        return html`<${Card} title="hosts"><${HostsTab} hosts=${data?.hosts || []} sourceVersion=${data?.sourceVersion || ''} hostSourceVersions=${data?.hostSourceVersions || []} token=${token} onAddHost=${() => setShowAddHost(true)} onScaleway=${() => setShowScaleway(true)} /><//>`;
       case 'workloads': return html`<${Card} title="compute units · all orgs"><${SandboxesTab} token=${token} onShell=${setShellTarget} onCreate=${() => setShowNewSbx(true)} /><//>`;
       case 'orgs':
         if (activeSub === 'invites') return html`<${Card} title="beta invites · admin"><${InvitesTab} token=${token} /><//>`;
@@ -4899,6 +5148,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
       ${showNewSbx && html`<${NewSandboxModal} token=${token} templates=${data?.templates} onClose=${() => setShowNewSbx(false)} onCreated=${reload} />`}
       ${showNewTpl && html`<${NewTemplateModal} token=${token} onClose=${() => setShowNewTpl(false)} onCreated=${reload} />`}
       ${showAddHost && html`<${NewHostModal} token=${token} onClose=${() => setShowAddHost(false)} onMinted=${() => { setShowAddHost(false); reload(); }} />`}
+      ${showAddCache && html`<${NewCacheNodeModal} token=${token} onClose=${() => setShowAddCache(false)} onMinted=${() => { setShowAddCache(false); reload(); }} />`}
       ${showScaleway && html`<${ScalewayProvisionModal} token=${token} onClose=${() => setShowScaleway(false)} />`}
     </div>`;
 };
