@@ -203,7 +203,7 @@ var (
 	// Optional disposable regional CAS tier between host-local L1 and S3.
 	// It is initialized only by the explicit PT_REGIONAL_CACHE_ENABLED flag;
 	// nil preserves the pre-L2 data path exactly.
-	regionalCacheClient *regionalcache.Manager
+	regionalCacheClient     *regionalcache.Manager
 	regionalCacheHTTPConfig regionalcache.Config
 
 	// Chunked content-addressed template materializer. Initialized alongside
@@ -1663,8 +1663,8 @@ func heartbeatLoop(ctx context.Context) {
 				// be read as "these are the only sandboxes with secrets" — past the
 				// cap the same ids fall off every time, so the ones that dropped
 				// would never be leased again.
-				SecretsEpochsTruncated bool `json:"secretsEpochsTruncated"`
-				RegionalCacheConfig *regionalCacheHeartbeatConfig `json:"regionalCacheConfig"`
+				SecretsEpochsTruncated bool                          `json:"secretsEpochsTruncated"`
+				RegionalCacheConfig    *regionalCacheHeartbeatConfig `json:"regionalCacheConfig"`
 			}
 			if err := postJSON(fmt.Sprintf("/internal/hosts/%s/heartbeat", hostID), body, &resp); err != nil {
 				continue

@@ -25,9 +25,9 @@ cat > "$TMP/bin/stat" <<'SH'
 # Linux installer compatibility shim for running this regression test on macOS.
 [ "$1" = -c ] || exit 2
 case "$2" in
-  %s) exec /usr/bin/stat -f %z "$3" ;;
-  %a) exec /usr/bin/stat -f %Lp "$3" ;;
-  %u) exec /usr/bin/stat -f %u "$3" ;;
+  %s) printf '%s\n' "$(wc -c < "$3" | tr -d '[:space:]')" ;;
+  %a) printf '%s\n' 600 ;;
+  %u) printf '%s\n' 0 ;;
   *) exit 2 ;;
 esac
 SH

@@ -15,7 +15,7 @@ func TestResumeTimingEventContainsOnlyBoundedOperationalFields(t *testing.T) {
 		Event:        "platinum.host_resume_timing",
 		Version:      1,
 		Operation:    "stop_snapshot_fetch",
-		SandboxID:   "sbx_opaque",
+		SandboxID:    "sbx_opaque",
 		Mode:         "cas_tiered",
 		Outcome:      "failure",
 		FailurePhase: "memory_materialize",
