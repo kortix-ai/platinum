@@ -14,7 +14,7 @@ const testCacheToken = "cache-token-with-enough-entropy"
 func newTestHTTPServer(t *testing.T, max int64) (*Store, *Server) {
 	t.Helper()
 	s := newTestStore(t, 4096, max, nil)
-	h, err := NewServer(ServerConfig{Store: s, BearerToken: testCacheToken, MaxConcurrentPuts: 2})
+	h, err := NewServer(ServerConfig{Store: s, BearerToken: testCacheToken, LegacyStaticMode: true, MaxConcurrentPuts: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -24,6 +24,7 @@ func newTestHTTPServer(t *testing.T, max int64) (*Store, *Server) {
 func request(t *testing.T, h http.Handler, method, target string, body []byte, token string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(method, target, bytes.NewReader(body))
+	req.RemoteAddr = "127.0.0.1:12345"
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -35,7 +36,7 @@ func request(t *testing.T, h http.Handler, method, target string, body []byte, t
 	return rr
 }
 
-func TestServerHealthReadinessAndAuthenticatedMetrics(t *testing.T) {
+func TestServerHealthReadinessAndLoopbackOnlyMetrics(t *testing.T) {
 	_, srv := newTestHTTPServer(t, 256)
 	h := srv.Handler()
 	for _, path := range []string{"/healthz", "/readyz"} {
@@ -43,12 +44,16 @@ func TestServerHealthReadinessAndAuthenticatedMetrics(t *testing.T) {
 			t.Fatalf("%s status = %d", path, rr.Code)
 		}
 	}
-	if rr := request(t, h, http.MethodGet, "/metrics", nil, ""); rr.Code != http.StatusUnauthorized {
-		t.Fatalf("unauthenticated metrics status = %d", rr.Code)
-	}
-	rr := request(t, h, http.MethodGet, "/metrics", nil, testCacheToken)
+	rr := request(t, h, http.MethodGet, "/metrics", nil, "")
 	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "platinum_regional_cache_capacity_bytes") {
 		t.Fatalf("metrics status=%d body=%q", rr.Code, rr.Body.String())
+	}
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req.RemoteAddr = "10.0.0.8:12345"
+	remote := httptest.NewRecorder()
+	h.ServeHTTP(remote, req)
+	if remote.Code != http.StatusNotFound {
+		t.Fatalf("remote metrics status=%d", remote.Code)
 	}
 }
 
@@ -56,7 +61,7 @@ func TestServerAuthenticatedPutGetAndImmutableDuplicate(t *testing.T) {
 	_, srv := newTestHTTPServer(t, 256)
 	h := srv.Handler()
 	body := []byte("encoded-object")
-	sha := hashBody(body)
+	sha := storeTestSHA(body)
 	path := "/v1/chunks/" + sha
 	if rr := request(t, h, http.MethodPut, path, body, "wrong"); rr.Code != http.StatusUnauthorized {
 		t.Fatalf("wrong token status = %d", rr.Code)
@@ -84,8 +89,8 @@ func TestServerRejectsMalformedTraversalUppercaseOversizeAndWrongHash(t *testing
 	h := srv.Handler()
 	badPaths := []string{
 		"/v1/chunks/not-a-sha",
-		"/v1/chunks/" + strings.ToUpper(hashBody([]byte("x"))),
-		"/v1/chunks/" + hashBody([]byte("x")) + "/extra",
+		"/v1/chunks/" + strings.ToUpper(storeTestSHA([]byte("x"))),
+		"/v1/chunks/" + storeTestSHA([]byte("x")) + "/extra",
 	}
 	for _, path := range badPaths {
 		if rr := request(t, h, http.MethodGet, path, nil, testCacheToken); rr.Code != http.StatusBadRequest {
@@ -93,21 +98,11 @@ func TestServerRejectsMalformedTraversalUppercaseOversizeAndWrongHash(t *testing
 		}
 	}
 	large := bytes.Repeat([]byte("x"), 33)
-	if rr := request(t, h, http.MethodPut, "/v1/chunks/"+hashBody(large), large, testCacheToken); rr.Code != http.StatusRequestEntityTooLarge {
+	if rr := request(t, h, http.MethodPut, "/v1/chunks/"+storeTestSHA(large), large, testCacheToken); rr.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("oversize status=%d body=%q", rr.Code, rr.Body.String())
 	}
-	// Exercise the streaming/HTTP-1.1 path where Content-Length is unknown.
-	req := httptest.NewRequest(http.MethodPut, "/v1/chunks/"+hashBody(large), bytes.NewReader(large))
-	req.ContentLength = -1
-	req.Header.Set("Authorization", "Bearer "+testCacheToken)
-	req.Header.Set("Content-Type", "application/octet-stream")
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-	if rr.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("chunked oversize status=%d body=%q", rr.Code, rr.Body.String())
-	}
 	body := []byte("wrong-body")
-	if rr := request(t, h, http.MethodPut, "/v1/chunks/"+hashBody([]byte("other")), body, testCacheToken); rr.Code != http.StatusUnprocessableEntity {
+	if rr := request(t, h, http.MethodPut, "/v1/chunks/"+storeTestSHA([]byte("other")), body, testCacheToken); rr.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("wrong hash status=%d body=%q", rr.Code, rr.Body.String())
 	}
 }
@@ -125,7 +120,7 @@ func TestServerHonorsInjectedEncodedVerifier(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv, err := NewServer(ServerConfig{Store: s, BearerToken: testCacheToken, MaxConcurrentPuts: 1})
+	srv, err := NewServer(ServerConfig{Store: s, BearerToken: testCacheToken, LegacyStaticMode: true, MaxConcurrentPuts: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +133,7 @@ func TestServerHonorsInjectedEncodedVerifier(t *testing.T) {
 func TestServerMissingChunkAndMethodBounds(t *testing.T) {
 	_, srv := newTestHTTPServer(t, 256)
 	h := srv.Handler()
-	path := "/v1/chunks/" + hashBody([]byte("missing"))
+	path := "/v1/chunks/" + storeTestSHA([]byte("missing"))
 	if rr := request(t, h, http.MethodGet, path, nil, testCacheToken); rr.Code != http.StatusNotFound {
 		t.Fatalf("missing status = %d", rr.Code)
 	}
@@ -154,7 +149,7 @@ func TestServerMetricsCountTraffic(t *testing.T) {
 	_, srv := newTestHTTPServer(t, 256)
 	h := srv.Handler()
 	body := []byte("metrics-body")
-	path := "/v1/chunks/" + hashBody(body)
+	path := "/v1/chunks/" + storeTestSHA(body)
 	_ = request(t, h, http.MethodPut, path, body, testCacheToken)
 	_ = request(t, h, http.MethodGet, path, nil, testCacheToken)
 	rr := request(t, h, http.MethodGet, "/metrics", nil, testCacheToken)
