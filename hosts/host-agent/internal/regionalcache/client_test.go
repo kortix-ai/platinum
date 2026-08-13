@@ -45,6 +45,23 @@ func TestClientGetHitUsesBearerAndReadsBoundedBlob(t *testing.T) {
 	}
 }
 
+func TestClientSendsSignedGrantHostBindingHeader(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer signed-grant" {
+			t.Fatalf("authorization=%q", got)
+		}
+		if got := r.Header.Get("X-Platinum-Host-ID"); got != "host_123" {
+			t.Fatalf("host id=%q", got)
+		}
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+	c := newTestClient(t, Config{Endpoints: []Endpoint{{URL: srv.URL}}, BearerToken: "signed-grant", HostID: "host_123"})
+	if _, err := c.Get(context.Background(), testSHA); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestClientGetFallsThroughOwnerMissToAlternate(t *testing.T) {
 	miss := httptest.NewServer(http.NotFoundHandler())
 	defer miss.Close()

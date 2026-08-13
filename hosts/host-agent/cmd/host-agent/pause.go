@@ -1094,7 +1094,8 @@ func reclaimGuestIP(sandboxID, ip string) (int, error) {
 // into the sandbox.start command, nil when it sent none. Passed down rather than
 // looked up: see the note above applyEgressPolicyToTap for the race a
 // sandbox-keyed side channel loses to a concurrent restore of the same sandbox.
-func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (string, error) {
+func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (resumeIP string, retErr error) {
+	resumeStartedAt := time.Now()
 	// FENCE FIRST, before this function reads or moves anything. A stop that is
 	// still taking its upload clone is reading the live rootfs and the live
 	// stop-snap dir; everything below either rewrites those (config.json), moves
@@ -1105,6 +1106,10 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (string, error) 
 	// above it is one edit away from being useless, and the next thing added to a
 	// resume is as likely to go at the top as anywhere else.
 	awaitSnapStaging(sandboxID)
+	timing := newResumePhaseRecorder("stop_snapshot_resume", sandboxID, "metadata_read")
+	timing.startedAt = resumeStartedAt
+	timing.setPhaseMS("snapshot_fence", time.Since(resumeStartedAt))
+	defer func() { timing.emit(retErr) }()
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	snapDir := filepath.Join(jailDir, "stop-snap")
 	mb, err := os.ReadFile(filepath.Join(snapDir, "stop-meta.json"))
@@ -1131,6 +1136,8 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (string, error) 
 	// rootfsPath into jailDir/rootfs.ext4, so move the kept disk aside first
 	// (instant CoW; restored on failure so a retry is possible).
 	if meta.DiskOnly {
+		timing.mode = "disk_only"
+		timing.begin("disk_only_stage")
 		src := filepath.Join(jailDir, "rootfs-resume-src.ext4")
 		live := filepath.Join(jailDir, "rootfs.ext4")
 		if _, err := os.Stat(live); err == nil {
@@ -1150,11 +1157,13 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (string, error) 
 		if cid < 3 || cid > 99999999 {
 			cid = uint32(100 + rand.Int31n(1000000))
 		}
+		timing.begin("disk_only_boot")
 		ip, err := startVM(sandboxID, meta.Cpu, meta.RamMb, 0, 0, kernel, src, cid, nil, egress)
 		if err != nil {
 			_ = os.Rename(src, live) // restore the disk for a retry
 			return "", fmt.Errorf("disk-only resume boot: %w", err)
 		}
+		timing.begin("guest_ready")
 		if !waitForGuestReady(sandboxID, guestReadyTimeout()) {
 			stopVMKeepDisk(sandboxID)
 			return "", fmt.Errorf("guest not ready post-resume (disk-only boot)")
@@ -1163,9 +1172,11 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (string, error) 
 		// Cold boot = fully-resident memory; clear any stale ondemand
 		// provenance so the NEXT stop takes a normal full snapshot.
 		_ = os.Remove(ondemandMarkerPath(jailDir))
+		timing.begin("post_ready")
 		log.Printf("[host-agent] sandbox %s resumed DISK-ONLY (cold boot of kept rootfs, ip=%s)", sandboxID, ip)
 		return ip, nil
 	}
+	timing.mode = "memory_snapshot"
 
 	t := time.Now()
 	// Per-step breadcrumb: each step logs elapsed-from-t0 so the next
@@ -1183,6 +1194,7 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (string, error) 
 	// address is still its own; simply releasing it re-opens the create-steals-it
 	// window this fix closes, for the sandbox that has already proven it is
 	// having trouble starting.
+	timing.begin("network_setup")
 	ipIdx, ipErr := reclaimGuestIP(sandboxID, meta.IP)
 	if ipErr != nil {
 		return "", ipErr
@@ -1239,6 +1251,7 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (string, error) 
 	// path: hot-plugged post-ready via attachShareHotplug (below, after
 	// waitForGuestReady). rewriteSnapConfigForRestore also clears mergeable so
 	// legacy v51 stop-snaps restore.
+	timing.begin("snapshot_config")
 	if err := rewriteSnapConfigForRestore(filepath.Join(snapDir, "config.json")); err != nil {
 		log.Printf("[host-agent] resume %s: rewrite snap config: %v", sandboxID, err)
 	}
@@ -1276,6 +1289,7 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (string, error) 
 		"--restore", "source_url=file://" + snapDir + ",resume=true,memory_restore_mode=ondemand",
 		"--seccomp", "true",
 	}
+	timing.begin("hypervisor_spawn")
 	cmd := launchCH(sandboxID, meta.Cpu, meta.RamMb, args)
 	chLog := openLogShared(jailDir, "ch.log")
 	cmd.Stdout, cmd.Stderr = chLog, chLog
@@ -1311,6 +1325,7 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (string, error) 
 	// ready to handle requests. A simple file-existence poll lets ch-remote
 	// connect into a half-initialized server and the client returns
 	// HttpApiClient(MissingProtocol). Poll with ping until 2xx, capped at 10 s.
+	timing.begin("hypervisor_api_ready")
 	{
 		deadline := time.Now().Add(10 * time.Second)
 		for {
@@ -1325,6 +1340,7 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (string, error) 
 		}
 	}
 	step("api-pingable")
+	timing.begin("hypervisor_resume")
 	if out, err := chRemoteCtx(apiSock, 30*time.Second, "resume"); err != nil {
 		// A timeout means the VMM is wedged — fail fast (kill the half-resumed VM)
 		// instead of falling through to a 30s waitForGuestReady that can't succeed
@@ -1339,6 +1355,7 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (string, error) 
 		}
 	}
 	step("ch-resumed")
+	timing.begin("guest_ready")
 	if !waitForGuestReady(sandboxID, 30*time.Second) {
 		// Kill the half-resumed VM. Otherwise CH keeps running headless —
 		// faulting in the full RAM image + running guest services, burning
@@ -1369,6 +1386,7 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (string, error) 
 	if rok && rv != nil && rv.wantShare {
 		go attachShareHotplug(sandboxID, jailDir, meta.Cpu, meta.RamMb, epoch)
 	}
+	timing.begin("post_ready")
 	log.Printf("[host-agent] sandbox %s resumed from stop-snap in %dms (ip=%s)", sandboxID, time.Since(t).Milliseconds(), meta.IP)
 	return meta.IP, nil
 }

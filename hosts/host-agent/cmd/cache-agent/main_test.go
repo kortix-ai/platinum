@@ -1,15 +1,32 @@
 package main
 
 import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/regionalcache"
 )
 
 func TestReadTokenFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "token")
-	if err := os.WriteFile(path, []byte(" secret-token\n"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte("secret-token\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	got, err := readTokenFile(path)
@@ -18,6 +35,443 @@ func TestReadTokenFile(t *testing.T) {
 	}
 	if got != "secret-token" {
 		t.Fatalf("token = %q", got)
+	}
+}
+
+func TestControlPlaneRunPreservesLastGoodKeyringDuringTransientFailure(t *testing.T) {
+	store, cacheServer, keyringFile, public := testControlStoreAndServer(t)
+	var calls atomic.Int64
+	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			_, _ = w.Write([]byte(testHeartbeatKeyring(true, "active-1", public, nil)))
+			return
+		}
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer cp.Close()
+	base, _ := url.Parse(cp.URL)
+	control := &controlPlaneConfig{
+		base: base, nodeID: "cache_12345678", key: "node-key", client: cp.Client(), grantKeyringFile: keyringFile, now: time.Now,
+		interval: 5 * time.Millisecond, failClosedAfter: time.Hour,
+	}
+	cacheServer.SetServeData(false)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go control.run(ctx, cacheServer, store)
+
+	deadline := time.Now().Add(time.Second)
+	for calls.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if calls.Load() < 2 {
+		t.Fatal("transient heartbeat was not attempted")
+	}
+	rr := httptest.NewRecorder()
+	cacheServer.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("transient heartbeat discarded last-known-good serve decision: status=%d", rr.Code)
+	}
+	keys, active, err := regionalcache.DecodeGrantPublicKeyRing(strings.TrimSuffix(mustReadFile(t, keyringFile), "\n"))
+	if err != nil || active != "active-1" || len(keys) != 1 {
+		t.Fatalf("transient heartbeat replaced last-known-good keyring: active=%q keys=%v err=%v", active, keys, err)
+	}
+}
+
+func TestControlPlaneRunImmediatelyFailsClosedWhenNodeCredentialIsRejected(t *testing.T) {
+	for _, rejectedStatus := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(http.StatusText(rejectedStatus), func(t *testing.T) {
+			store, cacheServer, keyringFile, public := testControlStoreAndServer(t)
+			var calls atomic.Int64
+			cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if calls.Add(1) == 1 {
+					_, _ = w.Write([]byte(testHeartbeatKeyring(true, "active-1", public, nil)))
+					return
+				}
+				http.Error(w, "node credential rejected", rejectedStatus)
+			}))
+			defer cp.Close()
+			base, _ := url.Parse(cp.URL)
+			control := &controlPlaneConfig{
+				base: base, nodeID: "cache_12345678", key: "revoked-node-key", client: cp.Client(),
+				grantKeyringFile: keyringFile, now: time.Now, interval: 5 * time.Millisecond,
+				// Prove authorization rejection does not wait for the ordinary
+				// transient-outage grace period.
+				failClosedAfter: time.Hour,
+			}
+			cacheServer.SetServeData(false)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go control.run(ctx, cacheServer, store)
+
+			status := func() int {
+				rr := httptest.NewRecorder()
+				cacheServer.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+				return rr.Code
+			}
+			deadline := time.Now().Add(time.Second)
+			for calls.Load() < 2 && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			for status() != http.StatusServiceUnavailable && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			if calls.Load() < 2 || status() != http.StatusServiceUnavailable {
+				t.Fatalf("status=%d calls=%d; credential rejection retained serving", status(), calls.Load())
+			}
+			if got := mustReadFile(t, keyringFile); got != testPersistedKeyring("active-1", public, nil) {
+				t.Fatal("credential rejection corrupted the last-known-good public keyring")
+			}
+		})
+	}
+}
+
+func mustReadFile(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func TestValidateControlPlaneURL(t *testing.T) {
+	for _, valid := range []string{"https://api.example.test", "https://api.example.test:8443", "http://127.0.0.1:3000"} {
+		if _, err := validateControlPlaneURL(valid); err != nil {
+			t.Fatalf("valid URL %q: %v", valid, err)
+		}
+	}
+	for _, invalid := range []string{"http://localhost:3000", "http://example.test", "http://10.0.0.5", "https://user:pass@example.test", "https://example.test/path", "https://example.test?x=1", "file:///tmp/cp"} {
+		if _, err := validateControlPlaneURL(invalid); err == nil {
+			t.Fatalf("invalid URL %q accepted", invalid)
+		}
+	}
+}
+
+func TestControlPlaneHTTPClientPinsCustomCAAndRejectsRedirects(t *testing.T) {
+	srv := httptest.NewTLSServer(http.NotFoundHandler())
+	defer srv.Close()
+
+	caPath := filepath.Join(t.TempDir(), "control-plane-ca.pem")
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	if err := os.WriteFile(caPath, certPEM, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PT_CACHE_CONTROL_PLANE_CA_FILE", caPath)
+	t.Setenv("PT_CACHE_CONTROL_PLANE_CLIENT_CERT_FILE", "")
+	t.Setenv("PT_CACHE_CONTROL_PLANE_CLIENT_KEY_FILE", "")
+
+	client, err := controlPlaneHTTPClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport, ok := client.Transport.(*http.Transport)
+	if !ok || transport.TLSClientConfig == nil || transport.TLSClientConfig.RootCAs == nil {
+		t.Fatal("custom CA was not installed on the control-plane transport")
+	}
+	if got := len(transport.TLSClientConfig.RootCAs.Subjects()); got != 1 {
+		t.Fatalf("custom CA pool has %d subjects, want exactly the pinned certificate", got)
+	}
+	if client.CheckRedirect == nil {
+		t.Fatal("control-plane client must reject redirects")
+	}
+	if err := client.CheckRedirect(&http.Request{}, nil); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatalf("redirect error = %v, want http.ErrUseLastResponse", err)
+	}
+}
+
+func TestLoopbackListenerRequiresAnIPLiteral(t *testing.T) {
+	for _, valid := range []string{"127.0.0.1:8082", "[::1]:8082"} {
+		if !isLoopbackListen(valid) {
+			t.Fatalf("literal loopback listener %q rejected", valid)
+		}
+	}
+	for _, invalid := range []string{"localhost:8082", "0.0.0.0:8082", "10.0.0.8:8082"} {
+		if isLoopbackListen(invalid) {
+			t.Fatalf("non-literal/non-loopback listener %q accepted", invalid)
+		}
+	}
+}
+
+func testControlStoreAndServer(t *testing.T) (*regionalcache.Store, *regionalcache.Server, string, ed25519.PublicKey) {
+	t.Helper()
+	store, err := regionalcache.NewStore(regionalcache.StoreConfig{
+		Root: t.TempDir(), CapacityBytes: 4096, MaxObjectBytes: 256,
+		HighWatermark: 0.8, LowWatermark: 0.5,
+	}, func(context.Context, string, []byte) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	public, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := regionalcache.NewGrantVerifier(map[string][]byte{"active-1": public}, "fr-par")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := regionalcache.NewServer(regionalcache.ServerConfig{Store: store, GrantVerifier: verifier, MaxConcurrentPuts: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "grant-public-keys.json")
+	if err := os.WriteFile(path, []byte(testPersistedKeyring("active-1", public, nil)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return store, server, path, public
+}
+
+func testGrantPublicKeys(activeKid string, active ed25519.PublicKey, previous map[string]ed25519.PublicKey) []regionalcache.GrantPublicKey {
+	keys := []regionalcache.GrantPublicKey{{KeyID: activeKid, PublicKey: base64.RawURLEncoding.EncodeToString(active)}}
+	for kid, key := range previous {
+		keys = append(keys, regionalcache.GrantPublicKey{KeyID: kid, PublicKey: base64.RawURLEncoding.EncodeToString(key)})
+	}
+	return keys
+}
+
+func testPersistedKeyring(activeKid string, active ed25519.PublicKey, previous map[string]ed25519.PublicKey) string {
+	ring, _ := json.Marshal(regionalcache.GrantPublicKeyRing{
+		ActiveKeyID: activeKid,
+		Keys:        testGrantPublicKeys(activeKid, active, previous),
+	})
+	return string(ring) + "\n"
+}
+
+func testHeartbeatKeyring(allow bool, activeKid string, active ed25519.PublicKey, previous map[string]ed25519.PublicKey) string {
+	ring, _ := json.Marshal(map[string]any{
+		"serve_data": allow,
+		"grant_keyring": map[string]any{
+			"purpose":    regionalcache.CacheGrantPurpose,
+			"active_kid": activeKid,
+			"keys":       testGrantPublicKeys(activeKid, active, previous),
+		},
+	})
+	return string(ring)
+}
+
+func TestControlPlaneHeartbeatUsesNodeKeyAndReturnsServeDecision(t *testing.T) {
+	store, cacheServer, keyringFile, public := testControlStoreAndServer(t)
+	var gotBody map[string]any
+	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/internal/cache-nodes/cache_12345678/heartbeat" {
+			t.Fatalf("request=%s %s", r.Method, r.URL.Path)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer node-heartbeat-key" {
+			t.Fatalf("authorization=%q", got)
+		}
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = w.Write([]byte(testHeartbeatKeyring(true, "active-1", public, nil)))
+	}))
+	defer cp.Close()
+	base, _ := url.Parse(cp.URL)
+	control := &controlPlaneConfig{base: base, nodeID: "cache_12345678", key: "node-heartbeat-key", client: cp.Client(), grantKeyringFile: keyringFile, now: time.Now}
+	allow, err := control.heartbeat(context.Background(), cacheServer, store)
+	if err != nil || !allow {
+		t.Fatalf("allow=%t err=%v", allow, err)
+	}
+	for _, key := range []string{"used_bytes", "object_count", "hit_count", "miss_count", "eviction_count", "error_count", "agent_version"} {
+		if _, ok := gotBody[key]; !ok {
+			t.Fatalf("heartbeat omitted %s: %+v", key, gotBody)
+		}
+	}
+	encoded, _ := json.Marshal(gotBody)
+	if strings.Contains(string(encoded), "node-heartbeat-key") {
+		t.Fatal("heartbeat body exposed control key")
+	}
+}
+
+func TestControlPlaneRunFailsClosedAfterHeartbeatStaleness(t *testing.T) {
+	store, cacheServer, keyringFile, public := testControlStoreAndServer(t)
+	var calls atomic.Int64
+	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			_, _ = w.Write([]byte(testHeartbeatKeyring(true, "active-1", public, nil)))
+			return
+		}
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer cp.Close()
+	base, _ := url.Parse(cp.URL)
+	control := &controlPlaneConfig{
+		base: base, nodeID: "cache_12345678", key: "node-key", client: cp.Client(), grantKeyringFile: keyringFile, now: time.Now,
+		interval: 5 * time.Millisecond, failClosedAfter: 20 * time.Millisecond,
+	}
+	cacheServer.SetServeData(false)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go control.run(ctx, cacheServer, store)
+
+	status := func() int {
+		rr := httptest.NewRecorder()
+		cacheServer.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+		return rr.Code
+	}
+	deadline := time.Now().Add(time.Second)
+	for status() != http.StatusOK && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if status() != http.StatusOK {
+		t.Fatal("successful heartbeat did not enable data")
+	}
+	for status() != http.StatusServiceUnavailable && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if status() != http.StatusServiceUnavailable {
+		t.Fatal("stale heartbeat did not fail closed")
+	}
+}
+
+func signControlGrant(t *testing.T, kid string, private ed25519.PrivateKey) string {
+	t.Helper()
+	now := time.Now()
+	payload, err := json.Marshal(regionalcache.GrantPayload{
+		Version: 1,
+		Purpose: regionalcache.CacheGrantPurpose,
+		HostID:  "host_rotation",
+		Region:  "fr-par",
+		Issued:  now.Unix(),
+		Expires: now.Add(45 * time.Second).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded := base64.RawURLEncoding.EncodeToString(payload)
+	sig := ed25519.Sign(private, []byte(regionalcache.CacheGrantPurpose+"\x00"+kid+"\x00"+encoded))
+	return "v1." + kid + "." + encoded + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func signedPutStatus(server *regionalcache.Server, token string, body []byte) int {
+	sum := sha256.Sum256(body)
+	req := httptest.NewRequest(http.MethodPut, "/v1/chunks/"+fmt.Sprintf("%x", sum[:]), strings.NewReader(string(body)))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-Platinum-Host-ID", "host_rotation")
+	req.Header.Set("Content-Type", "application/octet-stream")
+	rr := httptest.NewRecorder()
+	server.Handler().ServeHTTP(rr, req)
+	return rr.Code
+}
+
+func TestControlPlaneHeartbeatAdoptsRotationOverlapAndPersistsPublicKeys(t *testing.T) {
+	oldPublic, oldPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newPublic, newPrivate, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := regionalcache.NewStore(regionalcache.StoreConfig{
+		Root: t.TempDir(), CapacityBytes: 4096, MaxObjectBytes: 256,
+		HighWatermark: 0.8, LowWatermark: 0.5,
+	}, func(context.Context, string, []byte) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := regionalcache.NewGrantVerifier(map[string][]byte{"old-1": oldPublic}, "fr-par")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheServer, err := regionalcache.NewServer(regionalcache.ServerConfig{Store: store, GrantVerifier: verifier, MaxConcurrentPuts: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyringFile := filepath.Join(t.TempDir(), "grant-public-keys.json")
+	oldRing, _ := json.Marshal(regionalcache.GrantPublicKeyRing{ActiveKeyID: "old-1", Keys: []regionalcache.GrantPublicKey{{KeyID: "old-1", PublicKey: base64.RawURLEncoding.EncodeToString(oldPublic)}}})
+	if err := os.WriteFile(keyringFile, append(oldRing, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(testHeartbeatKeyring(true, "new-2", newPublic, map[string]ed25519.PublicKey{"old-1": oldPublic})))
+	}))
+	defer cp.Close()
+	base, _ := url.Parse(cp.URL)
+	control := &controlPlaneConfig{base: base, nodeID: "cache_12345678", key: "node-key", client: cp.Client(), grantKeyringFile: keyringFile, now: time.Now}
+	allow, err := control.heartbeat(context.Background(), cacheServer, store)
+	if err != nil || !allow {
+		t.Fatalf("allow=%t err=%v", allow, err)
+	}
+
+	for i, token := range []string{signControlGrant(t, "old-1", oldPrivate), signControlGrant(t, "new-2", newPrivate)} {
+		if status := signedPutStatus(cacheServer, token, []byte(fmt.Sprintf("rotation-%d", i))); status != http.StatusCreated {
+			t.Fatalf("rotation token %d status=%d", i, status)
+		}
+	}
+	persisted, err := os.ReadFile(keyringFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys, active, err := regionalcache.DecodeGrantPublicKeyRing(strings.TrimSuffix(string(persisted), "\n"))
+	if err != nil || active != "new-2" || len(keys) != 2 {
+		t.Fatalf("active=%q keys=%v err=%v", active, keys, err)
+	}
+	if strings.Contains(string(persisted), base64.RawURLEncoding.EncodeToString(newPrivate.Seed())) {
+		t.Fatal("persisted keyring exposed private signing seed")
+	}
+}
+
+func TestControlPlaneRunRejectsMalformedAuthenticatedRotationAndKeepsLastGood(t *testing.T) {
+	store, cacheServer, keyringFile, public := testControlStoreAndServer(t)
+	var calls atomic.Int64
+	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			_, _ = w.Write([]byte(testHeartbeatKeyring(true, "active-1", public, nil)))
+			return
+		}
+		_, _ = w.Write([]byte(`{"serve_data":true,"grant_keyring":{"purpose":"platinum.regional-cache.data.v1","active_kid":"broken","keys":[]}}`))
+	}))
+	defer cp.Close()
+	base, _ := url.Parse(cp.URL)
+	control := &controlPlaneConfig{
+		base: base, nodeID: "cache_12345678", key: "node-key", client: cp.Client(), grantKeyringFile: keyringFile, now: time.Now,
+		interval: 5 * time.Millisecond, failClosedAfter: time.Hour,
+	}
+	cacheServer.SetServeData(false)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go control.run(ctx, cacheServer, store)
+	status := func() int {
+		rr := httptest.NewRecorder()
+		cacheServer.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+		return rr.Code
+	}
+	deadline := time.Now().Add(time.Second)
+	for calls.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	for calls.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	for status() != http.StatusServiceUnavailable && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if status() != http.StatusServiceUnavailable {
+		t.Fatal("malformed authenticated keyring did not fail closed immediately")
+	}
+	persisted, err := os.ReadFile(keyringFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys, active, err := regionalcache.DecodeGrantPublicKeyRing(strings.TrimSuffix(string(persisted), "\n"))
+	if err != nil || active != "active-1" || len(keys) != 1 {
+		t.Fatalf("last-known-good keyring was not preserved: active=%q keys=%v err=%v", active, keys, err)
+	}
+}
+
+func TestGrantVerifierFromPinnedFile(t *testing.T) {
+	public, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "grant-public-keys.json")
+	if err := os.WriteFile(path, []byte(testPersistedKeyring("active-1", public, nil)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PT_CACHE_GRANT_PUBLIC_KEYRING_FILE", path)
+	t.Setenv("PT_CACHE_REGION", "fr-par")
+	if _, err := grantVerifierFromEnv(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -50,17 +504,31 @@ func TestReadTokenFileRejectsUnsafeFiles(t *testing.T) {
 			t.Fatal("oversized token accepted")
 		}
 	})
-	t.Run("symbolic_link", func(t *testing.T) {
-		target := filepath.Join(dir, "target")
-		if err := os.WriteFile(target, []byte("token"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		path := filepath.Join(dir, "link")
-		if err := os.Symlink(target, path); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := readTokenFile(path); err == nil {
-			t.Fatal("symbolic link token file accepted")
-		}
-	})
+}
+
+func TestMaxIndexEntriesEnvironmentBoundary(t *testing.T) {
+	t.Setenv("PT_CACHE_MAX_INDEX_ENTRIES", strconv.Itoa(regionalcache.FileStoreV1MaxIndexEntries))
+	got, err := intEnv("PT_CACHE_MAX_INDEX_ENTRIES", defaultMaxIndex)
+	if err != nil || got != regionalcache.FileStoreV1MaxIndexEntries {
+		t.Fatalf("maximum index entries = %d err=%v", got, err)
+	}
+
+	// Parsing succeeds because this helper is generic; Store is the authoritative
+	// bound and rejects the value before creating or scanning the cache root.
+	t.Setenv("PT_CACHE_MAX_INDEX_ENTRIES", strconv.Itoa(regionalcache.FileStoreV1MaxIndexEntries+1))
+	got, err = intEnv("PT_CACHE_MAX_INDEX_ENTRIES", defaultMaxIndex)
+	if err != nil || got != regionalcache.FileStoreV1MaxIndexEntries+1 {
+		t.Fatalf("above-limit index entries parse = %d err=%v", got, err)
+	}
+	root := filepath.Join(t.TempDir(), "must-not-be-created")
+	_, err = regionalcache.NewStore(regionalcache.StoreConfig{
+		Root: root, CapacityBytes: 1024, MaxObjectBytes: 64,
+		HighWatermark: .8, LowWatermark: .7, MaxIndexEntries: got,
+	}, func(context.Context, string, []byte) error { return nil })
+	if err == nil {
+		t.Fatal("index limit above the hard maximum was accepted")
+	}
+	if _, statErr := os.Stat(root); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("rejected index limit created cache root: %v", statErr)
+	}
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -15,13 +16,18 @@ import (
 type ServerConfig struct {
 	Store             *Store
 	BearerToken       string
+	LegacyStaticMode  bool
+	GrantVerifier     *GrantVerifier
 	MaxConcurrentPuts int
 }
 
 type Server struct {
-	store       *Store
-	tokenDigest [sha256.Size]byte
-	putSlots    chan struct{}
+	store          *Store
+	tokenDigest    [sha256.Size]byte
+	hasStaticToken bool
+	grantVerifier  *GrantVerifier
+	putSlots       chan struct{}
+	serveData      atomic.Bool
 
 	gets         atomic.Uint64
 	puts         atomic.Uint64
@@ -34,29 +40,59 @@ type Server struct {
 	bytesStored  atomic.Uint64
 }
 
+type ServerMetrics struct {
+	Hits, Misses, Errors uint64
+}
+
 func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.Store == nil {
 		return nil, errors.New("regional cache: store is required")
 	}
-	if cfg.BearerToken == "" {
-		return nil, errors.New("regional cache: bearer token is required")
+	if cfg.BearerToken == "" && cfg.GrantVerifier == nil {
+		return nil, errors.New("regional cache: static bearer or grant verifier is required")
+	}
+	if cfg.BearerToken != "" && !cfg.LegacyStaticMode {
+		return nil, errors.New("regional cache: static bearer requires explicit legacy static mode")
+	}
+	if cfg.BearerToken != "" && cfg.GrantVerifier != nil {
+		return nil, errors.New("regional cache: legacy static mode cannot be combined with signed grants")
+	}
+	if cfg.LegacyStaticMode && cfg.BearerToken == "" {
+		return nil, errors.New("regional cache: legacy static mode requires a bearer token")
 	}
 	if cfg.MaxConcurrentPuts <= 0 {
 		return nil, errors.New("regional cache: max concurrent puts must be positive")
 	}
-	return &Server{
-		store:       cfg.Store,
-		tokenDigest: sha256.Sum256([]byte(cfg.BearerToken)),
-		putSlots:    make(chan struct{}, cfg.MaxConcurrentPuts),
-	}, nil
+	s := &Server{
+		store:          cfg.Store,
+		tokenDigest:    sha256.Sum256([]byte(cfg.BearerToken)),
+		hasStaticToken: cfg.BearerToken != "",
+		grantVerifier:  cfg.GrantVerifier,
+		putSlots:       make(chan struct{}, cfg.MaxConcurrentPuts),
+	}
+	s.serveData.Store(true)
+	return s, nil
+}
+
+func (s *Server) SetServeData(allow bool) { s.serveData.Store(allow) }
+
+func (s *Server) ReplaceGrantVerifierKeys(publicKeys map[string][]byte) error {
+	if s.grantVerifier == nil {
+		return errors.New("regional cache: grant verifier is not configured")
+	}
+	return s.grantVerifier.ReplacePublicKeys(publicKeys)
+}
+
+func (s *Server) Metrics() ServerMetrics {
+	return ServerMetrics{Hits: s.hits.Load(), Misses: s.misses.Load(), Errors: s.errors.Load()}
 }
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.health)
 	mux.HandleFunc("/readyz", s.ready)
-	mux.HandleFunc("/metrics", s.requireAuth(s.metrics))
-	mux.HandleFunc("/v1/chunks/", s.requireAuth(s.chunk))
+	mux.HandleFunc("/metrics", loopbackOnly(s.metrics))
+	mux.HandleFunc("/v1/chunks/", s.requireDataAuth(s.chunk))
 	return securityHeaders(mux)
 }
 
@@ -68,22 +104,62 @@ func securityHeaders(next http.Handler) http.Handler {
 	})
 }
 
-func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
+func loopbackOnly(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		const prefix = "Bearer "
-		header := r.Header.Get("Authorization")
-		candidate := ""
-		if strings.HasPrefix(header, prefix) && len(header) > len(prefix) {
-			candidate = header[len(prefix):]
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			host = r.RemoteAddr
 		}
-		// Compare fixed-size digests so malformed and wrong-length tokens do
-		// not create a length-dependent comparison path.
-		digest := sha256.Sum256([]byte(candidate))
-		if subtle.ConstantTimeCompare(digest[:], s.tokenDigest[:]) != 1 {
-			s.authFailures.Add(1)
-			w.Header().Set("WWW-Authenticate", `Bearer realm="regional-cache"`)
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		ip := net.ParseIP(strings.TrimSpace(host))
+		if ip == nil || !ip.IsLoopback() {
+			http.Error(w, "not found", http.StatusNotFound)
 			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) bearer(r *http.Request) string {
+	const prefix = "Bearer "
+	values := r.Header.Values("Authorization")
+	if len(values) != 1 || !strings.HasPrefix(values[0], prefix) || len(values[0]) <= len(prefix) {
+		return ""
+	}
+	return values[0][len(prefix):]
+}
+
+func (s *Server) staticAuthorized(candidate string) bool {
+	if !s.hasStaticToken {
+		return false
+	}
+	digest := sha256.Sum256([]byte(candidate))
+	return subtle.ConstantTimeCompare(digest[:], s.tokenDigest[:]) == 1
+}
+
+func (s *Server) unauthorized(w http.ResponseWriter) {
+	s.authFailures.Add(1)
+	w.Header().Set("WWW-Authenticate", `Bearer realm="regional-cache"`)
+	http.Error(w, "unauthorized", http.StatusUnauthorized)
+}
+
+func (s *Server) requireDataAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.serveData.Load() {
+			http.Error(w, "cache node disabled", http.StatusServiceUnavailable)
+			return
+		}
+		candidate := s.bearer(r)
+		if !s.staticAuthorized(candidate) {
+			if s.grantVerifier == nil {
+				s.unauthorized(w)
+				return
+			}
+			claims, err := s.grantVerifier.Verify(candidate)
+			hostIDs := r.Header.Values("X-Platinum-Host-ID")
+			if err != nil || len(hostIDs) != 1 || hostIDs[0] != claims.HostID {
+				s.unauthorized(w)
+				return
+			}
 		}
 		next(w, r)
 	}
@@ -111,7 +187,7 @@ func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 	if !methodOnly(w, r, http.MethodGet) {
 		return
 	}
-	if !s.store.Ready() {
+	if !s.serveData.Load() || !s.store.Ready() {
 		http.Error(w, "not ready", http.StatusServiceUnavailable)
 		return
 	}

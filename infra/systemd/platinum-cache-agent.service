@@ -1,0 +1,49 @@
+[Unit]
+Description=Platinum regional CAS cache agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# The installer creates this locked service account and makes only its
+# node-scoped control credential, pinned grant key, and cache directory
+# readable/writable by it. It owns no login shell or home.
+User=platinum-cache
+Group=platinum-cache
+EnvironmentFile=/etc/platinum/cache-agent.env
+ExecStart=/usr/local/bin/platinum-cache-agent
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=15
+UMask=0077
+StateDirectory=platinum-cache-agent
+StateDirectoryMode=0700
+
+# The installer adds a validated, mount-specific ReadWritePaths directive. The
+# base unit can therefore make the remainder of the machine read-only.
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LimitCORE=0
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

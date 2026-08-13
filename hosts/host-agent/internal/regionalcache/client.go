@@ -51,6 +51,7 @@ type Endpoint struct {
 type Config struct {
 	Endpoints      []Endpoint
 	BearerToken    string
+	HostID         string
 	RequestTimeout time.Duration
 	FillTimeout    time.Duration
 	MaxBlobBytes   int64
@@ -126,6 +127,7 @@ type counters struct {
 type Client struct {
 	endpoints      []*endpointState
 	token          string
+	hostID         string
 	http           *http.Client
 	requestTimeout time.Duration
 	fillTimeout    time.Duration
@@ -164,7 +166,11 @@ func NewClient(cfg Config) (*Client, error) {
 		cfg.FillWorkers = defaultFillWorkers
 	}
 	if cfg.MaxReadNodes <= 0 {
-		cfg.MaxReadNodes = 2
+		// One weighted-rendezvous owner per chunk. A miss or failure falls
+		// directly through to authoritative S3 instead of probing the region and
+		// multiplying latency/load across cache nodes. Tests and future measured
+		// hot-key policy can opt into more explicitly.
+		cfg.MaxReadNodes = 1
 	}
 	if cfg.OpenAfter <= 0 {
 		cfg.OpenAfter = defaultOpenAfter
@@ -202,6 +208,7 @@ func NewClient(cfg Config) (*Client, error) {
 	c := &Client{
 		endpoints:      states,
 		token:          cfg.BearerToken,
+		hostID:         strings.TrimSpace(cfg.HostID),
 		http:           cfg.HTTPClient,
 		requestTimeout: cfg.RequestTimeout,
 		fillTimeout:    cfg.FillTimeout,
@@ -286,6 +293,9 @@ func (c *Client) getOne(parent context.Context, ep *endpointState, sha string) (
 		return nil, 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
+	if c.hostID != "" {
+		req.Header.Set("X-Platinum-Host-ID", c.hostID)
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, 0, err
@@ -365,6 +375,9 @@ func (c *Client) putOne(fill fillRequest) error {
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
+	if c.hostID != "" {
+		req.Header.Set("X-Platinum-Host-ID", c.hostID)
+	}
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.ContentLength = int64(len(fill.blob))
 	resp, err := c.http.Do(req)

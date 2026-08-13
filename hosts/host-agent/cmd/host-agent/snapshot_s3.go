@@ -199,7 +199,14 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 //
 // Idempotent. Safe to retry. Concurrent calls on the same sandbox are
 // serialized inside casMat via singleflight on the id parameter.
-func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs SnapRefs) error {
+func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs SnapRefs) (retErr error) {
+	timing := newResumePhaseRecorder("stop_snapshot_fetch", sandboxID, "preflight")
+	timing.mode = "cas_tiered"
+	timing.setLogicalBytes("rootfs", refs.RootfsSizeBytes)
+	timing.setLogicalBytes("memory", refs.MemSizeBytes)
+	timing.setLogicalBytes("sidecar", refs.SidecarSizeBytes)
+	defer func() { timing.emit(retErr) }()
+
 	if casMat == nil || s3Client == nil {
 		return fmt.Errorf("s3/cas not configured on this host")
 	}
@@ -219,6 +226,7 @@ func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs Sn
 	// 1. Sidecar first — it's tiny and contains stop-meta.json which the
 	// rest of the resume path reads. Failure here is fatal (no metadata
 	// = no resume).
+	timing.begin("sidecar_fetch")
 	if refs.SidecarS3Key != "" {
 		gctx, gcancel := context.WithTimeout(ctx, 60*time.Second)
 		obj, gerr := s3Client.Mc().GetObject(gctx, refsBucket(refs), refs.SidecarS3Key, minio.GetObjectOptions{})
@@ -236,13 +244,16 @@ func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs Sn
 			return fmt.Errorf("sidecar untar: %w", err)
 		}
 	}
+	timing.begin("") // rootfs and memory phases below overlap.
 
 	// 2. Rootfs + memory in parallel (independent CAS objects; the
 	// materializer's internal parallelism already saturates its share
 	// of the pipe, but the two objects can stream concurrently).
 	type ferr struct {
-		name string
-		err  error
+		name          string
+		err           error
+		materializeMS int64
+		prefaultMS    int64
 	}
 	errs := make(chan ferr, 2)
 	pending := 0
@@ -250,16 +261,20 @@ func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs Sn
 	if refs.HasRootfs() {
 		pending++
 		go func() {
+			phaseAt := time.Now()
 			err := casMat.Materialize(ctx, sandboxID+":rootfs", refs.RootfsManifestKey,
 				filepath.Join(jailDir, "rootfs.ext4"), refs.RootfsSizeBytes)
-			errs <- ferr{"rootfs", err}
+			errs <- ferr{name: "rootfs", err: err, materializeMS: time.Since(phaseAt).Milliseconds()}
 		}()
 	}
 	if refs.HasMemory() {
 		pending++
 		go func() {
+			phaseAt := time.Now()
 			err := casMat.Materialize(ctx, sandboxID+":memory", refs.MemManifestKey,
 				filepath.Join(snapDir, "memory-ranges"), refs.MemSizeBytes)
+			materializeMS := time.Since(phaseAt).Milliseconds()
+			var prefaultMS int64
 			if err == nil {
 				// loadAndResume hands CH this exact file with
 				// memory_restore_mode=ondemand, so its UFFD handler faults guest
@@ -273,21 +288,30 @@ func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs Sn
 				// residency the old unconditional pwrite used to provide for free.
 				// Runs inside this goroutine so it overlaps with the rootfs
 				// materialize alongside it.
+				prefaultAt := time.Now()
 				warmOneSnapshot(snapDir)
+				prefaultMS = time.Since(prefaultAt).Milliseconds()
 			}
-			errs <- ferr{"memory", err}
+			errs <- ferr{name: "memory", err: err, materializeMS: materializeMS, prefaultMS: prefaultMS}
 		}()
 	}
+	var firstErr *ferr
 	for i := 0; i < pending; i++ {
 		fe := <-errs
-		if fe.err != nil {
-			// Drain remaining workers so we don't leak goroutines, then return.
-			for j := i + 1; j < pending; j++ {
-				<-errs
-			}
-			return fmt.Errorf("%s materialize: %w", fe.name, fe.err)
+		timing.setPhaseMS(fe.name+"_materialize", time.Duration(fe.materializeMS)*time.Millisecond)
+		if fe.name == "memory" {
+			timing.setPhaseMS("memory_pagecache_warm", time.Duration(fe.prefaultMS)*time.Millisecond)
+		}
+		if fe.err != nil && firstErr == nil {
+			copy := fe
+			firstErr = &copy
 		}
 	}
+	if firstErr != nil {
+		timing.markFailurePhase(firstErr.name + "_materialize")
+		return fmt.Errorf("%s materialize: %w", firstErr.name, firstErr.err)
+	}
+	timing.activePhase = ""
 
 	log.Printf("[host-agent] sandbox %s snap ← S3 elapsed=%dms rootfs=%dB mem=%dB",
 		sandboxID, time.Since(t0).Milliseconds(),

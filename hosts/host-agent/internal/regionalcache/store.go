@@ -5,6 +5,7 @@
 package regionalcache
 
 import (
+	"container/heap"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -13,7 +14,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,11 +21,23 @@ import (
 )
 
 var (
-	ErrNotFound  = errors.New("regional cache: chunk not found")
-	ErrTooLarge  = errors.New("regional cache: chunk exceeds maximum encoded size")
-	ErrCapacity  = errors.New("regional cache: insufficient cache capacity")
-	ErrVerify    = errors.New("regional cache: chunk verification failed")
-	ErrInvalidID = errors.New("regional cache: invalid chunk sha256")
+	ErrNotFound          = errors.New("regional cache: chunk not found")
+	ErrTooLarge          = errors.New("regional cache: chunk exceeds maximum encoded size")
+	ErrCapacity          = errors.New("regional cache: insufficient cache capacity")
+	ErrIndexCapacity     = fmt.Errorf("%w: object index limit reached", ErrCapacity)
+	ErrVerify            = errors.New("regional cache: chunk verification failed")
+	ErrInvalidID         = errors.New("regional cache: invalid chunk sha256")
+	ErrStartupCapacity   = errors.New("regional cache: configured capacity exceeds supported node limit")
+	ErrStartupIndexLimit = errors.New("regional cache: startup object index limit reached")
+)
+
+const (
+	// File-store v1 keeps one file and one in-memory heap entry per CAS object.
+	// Keep both limits explicit so unsupported configurations fail before the
+	// cache node enrolls and starts serving traffic.
+	MaxSupportedCapacityBytes  = int64(32_000_000_000_000)
+	FileStoreV1MaxIndexEntries = 32_000_000
+	DefaultScanProgressEvery   = 100_000
 )
 
 // VerifyFunc verifies that encoded is a valid CAS wire object whose decoded
@@ -34,17 +46,71 @@ var (
 type VerifyFunc func(ctx context.Context, sha string, encoded []byte) error
 
 type StoreConfig struct {
-	Root           string
-	CapacityBytes  int64
-	MaxObjectBytes int64
-	HighWatermark  float64
-	LowWatermark   float64
-	Now            func() time.Time
+	Root              string
+	CapacityBytes     int64
+	MaxObjectBytes    int64
+	HighWatermark     float64
+	LowWatermark      float64
+	MaxIndexEntries   int
+	ScanProgressEvery int
+	OnStartupProgress func(StartupProgress)
+	Now               func() time.Time
+}
+
+type StartupProgress struct {
+	Phase          string
+	FilesSeen      int
+	EntriesIndexed int
+	BytesIndexed   int64
+	EntriesEvicted int
+	Elapsed        time.Duration
+	Complete       bool
+	Error          string
 }
 
 type entry struct {
 	size       int64
 	lastAccess time.Time
+	generation uint64
+	heapItem   *evictionItem
+}
+
+// evictionHeap keeps exactly one item per indexed object. Open uses heap.Fix,
+// so selecting the next victim is O(log N) without rebuilding and sorting the
+// full multi-TB index under the store mutex.
+type evictionHeap []*evictionItem
+
+type evictionItem struct {
+	sha        string
+	lastAccess time.Time
+	index      int
+}
+
+func (h evictionHeap) Len() int { return len(h) }
+func (h evictionHeap) Less(i, j int) bool {
+	if h[i].lastAccess.Equal(h[j].lastAccess) {
+		return h[i].sha < h[j].sha
+	}
+	return h[i].lastAccess.Before(h[j].lastAccess)
+}
+func (h evictionHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index = i
+	h[j].index = j
+}
+func (h *evictionHeap) Push(value any) {
+	item := value.(*evictionItem)
+	item.index = len(*h)
+	*h = append(*h, item)
+}
+func (h *evictionHeap) Pop() any {
+	old := *h
+	n := len(old)
+	value := old[n-1]
+	old[n-1] = nil
+	*h = old[:n-1]
+	value.index = -1
+	return value
 }
 
 type putCall struct {
@@ -53,32 +119,54 @@ type putCall struct {
 	err  error
 }
 
-type Store struct {
-	root           string
-	capacityBytes  int64
-	maxObjectBytes int64
-	highBytes      int64
-	lowBytes       int64
-	verify         VerifyFunc
-	now            func() time.Time
+type evictionRun struct {
+	done          chan struct{}
+	targetBytes   int64
+	targetEntries int
+	err           error
+}
 
-	mu       sync.Mutex
-	entries  map[string]entry
-	inflight map[string]*putCall
-	used     int64
-	reserved int64
-	ready    atomic.Bool
-	evicted  atomic.Uint64
+type Store struct {
+	root            string
+	capacityBytes   int64
+	maxObjectBytes  int64
+	maxIndexEntries int
+	highBytes       int64
+	lowBytes        int64
+	verify          VerifyFunc
+	now             func() time.Time
+
+	mu              sync.Mutex
+	entries         map[string]entry
+	lru             evictionHeap
+	inflight        map[string]*putCall
+	evicting        map[string]chan struct{}
+	used            int64
+	reserved        int64
+	reservedEntries int
+	nextGen         uint64
+	eviction        *evictionRun
+	remove          func(string) error
+	ready           atomic.Bool
+	evicted         atomic.Uint64
+
+	startupStarted        time.Time
+	startupFilesSeen      int
+	startupEntriesEvicted int
+	scanProgressEvery     int
+	onStartupProgress     func(StartupProgress)
 }
 
 type StoreStats struct {
-	CapacityBytes int64
-	HighBytes     int64
-	LowBytes      int64
-	UsedBytes     int64
-	ReservedBytes int64
-	Entries       int
-	Evictions     uint64
+	CapacityBytes   int64
+	HighBytes       int64
+	LowBytes        int64
+	UsedBytes       int64
+	ReservedBytes   int64
+	MaxIndexEntries int
+	ReservedEntries int
+	Entries         int
+	Evictions       uint64
 }
 
 func NewStore(cfg StoreConfig, verify VerifyFunc) (*Store, error) {
@@ -88,6 +176,9 @@ func NewStore(cfg StoreConfig, verify VerifyFunc) (*Store, error) {
 	if cfg.CapacityBytes <= 0 {
 		return nil, errors.New("regional cache: capacity must be positive")
 	}
+	if cfg.CapacityBytes > MaxSupportedCapacityBytes {
+		return nil, fmt.Errorf("%w: capacity_bytes=%d max=%d", ErrStartupCapacity, cfg.CapacityBytes, MaxSupportedCapacityBytes)
+	}
 	if cfg.MaxObjectBytes <= 0 || cfg.MaxObjectBytes > cfg.CapacityBytes {
 		return nil, errors.New("regional cache: max object size must be positive and no larger than capacity")
 	}
@@ -96,6 +187,20 @@ func NewStore(cfg StoreConfig, verify VerifyFunc) (*Store, error) {
 	}
 	if verify == nil {
 		return nil, errors.New("regional cache: verifier is required")
+	}
+	maxIndexEntries := cfg.MaxIndexEntries
+	if maxIndexEntries == 0 {
+		maxIndexEntries = FileStoreV1MaxIndexEntries
+	}
+	if maxIndexEntries < 1 || maxIndexEntries > FileStoreV1MaxIndexEntries {
+		return nil, fmt.Errorf("regional cache: max index entries must be within 1..%d", FileStoreV1MaxIndexEntries)
+	}
+	scanProgressEvery := cfg.ScanProgressEvery
+	if scanProgressEvery == 0 {
+		scanProgressEvery = DefaultScanProgressEvery
+	}
+	if scanProgressEvery < 1 {
+		return nil, errors.New("regional cache: scan progress interval must be positive")
 	}
 	root, err := filepath.Abs(cfg.Root)
 	if err != nil {
@@ -109,23 +214,31 @@ func NewStore(cfg StoreConfig, verify VerifyFunc) (*Store, error) {
 		now = time.Now
 	}
 	s := &Store{
-		root:           root,
-		capacityBytes:  cfg.CapacityBytes,
-		maxObjectBytes: cfg.MaxObjectBytes,
-		highBytes:      int64(float64(cfg.CapacityBytes) * cfg.HighWatermark),
-		lowBytes:       int64(float64(cfg.CapacityBytes) * cfg.LowWatermark),
-		verify:         verify,
-		now:            now,
-		entries:        make(map[string]entry),
-		inflight:       make(map[string]*putCall),
+		root:              root,
+		capacityBytes:     cfg.CapacityBytes,
+		maxObjectBytes:    cfg.MaxObjectBytes,
+		maxIndexEntries:   maxIndexEntries,
+		highBytes:         int64(float64(cfg.CapacityBytes) * cfg.HighWatermark),
+		lowBytes:          int64(float64(cfg.CapacityBytes) * cfg.LowWatermark),
+		verify:            verify,
+		now:               now,
+		entries:           make(map[string]entry),
+		inflight:          make(map[string]*putCall),
+		evicting:          make(map[string]chan struct{}),
+		remove:            os.Remove,
+		startupStarted:    time.Now(),
+		scanProgressEvery: scanProgressEvery,
+		onStartupProgress: cfg.OnStartupProgress,
 	}
 	if s.highBytes < cfg.MaxObjectBytes {
 		return nil, errors.New("regional cache: high watermark must fit one maximum-sized object")
 	}
 	if err := s.load(); err != nil {
+		s.reportStartup("failed", false, err)
 		return nil, err
 	}
 	s.ready.Store(true)
+	s.reportStartup("ready", true, nil)
 	return s, nil
 }
 
@@ -147,6 +260,10 @@ func (s *Store) load() error {
 		if d.IsDir() {
 			return nil
 		}
+		s.startupFilesSeen++
+		if s.startupFilesSeen%s.scanProgressEvery == 0 {
+			s.reportStartup("scanning", false, nil)
+		}
 		if strings.HasPrefix(d.Name(), ".tmp-") {
 			return os.Remove(path)
 		}
@@ -160,18 +277,54 @@ func (s *Store) load() error {
 		if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > s.maxObjectBytes {
 			return nil
 		}
-		s.entries[d.Name()] = entry{size: info.Size(), lastAccess: info.ModTime()}
+		// Check before allocating the next map/heap item. A hostile or stale
+		// filesystem cannot push startup beyond the configured memory bound.
+		if len(s.entries) >= s.maxIndexEntries {
+			return fmt.Errorf("%w: indexed=%d max=%d", ErrStartupIndexLimit, len(s.entries), s.maxIndexEntries)
+		}
+		s.addEntryForLoad(d.Name(), info.Size(), info.ModTime())
 		s.used += info.Size()
 		return nil
 	}); err != nil {
 		return fmt.Errorf("regional cache: scan root: %w", err)
 	}
+	// WalkDir already visits every accepted file. Append heap items during the
+	// scan and establish heap order once in O(N), rather than paying O(log N)
+	// for each of millions of startup entries.
+	heap.Init(&s.lru)
+	s.reportStartup("scanned", false, nil)
 	if s.used > s.highBytes {
-		if err := s.evictLocked(s.lowBytes); err != nil {
+		s.reportStartup("trimming", false, nil)
+		before := len(s.entries)
+		s.mu.Lock()
+		err := s.evictAndWaitLocked(s.lowBytes, s.maxIndexEntries)
+		s.mu.Unlock()
+		s.startupEntriesEvicted += before - len(s.entries)
+		if err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (s *Store) reportStartup(phase string, complete bool, err error) {
+	if s.onStartupProgress == nil {
+		return
+	}
+	errText := ""
+	if err != nil {
+		errText = err.Error()
+	}
+	s.onStartupProgress(StartupProgress{
+		Phase:          phase,
+		FilesSeen:      s.startupFilesSeen,
+		EntriesIndexed: len(s.entries),
+		BytesIndexed:   s.used,
+		EntriesEvicted: s.startupEntriesEvicted,
+		Elapsed:        time.Since(s.startupStarted),
+		Complete:       complete,
+		Error:          errText,
+	})
 }
 
 func (s *Store) chunkPath(sha string) (string, error) {
@@ -193,6 +346,8 @@ func (s *Store) Open(sha string) (*os.File, int64, error) {
 	if ok {
 		e.lastAccess = s.now()
 		s.entries[sha] = e
+		e.heapItem.lastAccess = e.lastAccess
+		heap.Fix(&s.lru, e.heapItem.index)
 	}
 	s.mu.Unlock()
 	if !ok {
@@ -200,12 +355,27 @@ func (s *Store) Open(sha string) (*os.File, int64, error) {
 	}
 	f, err := os.Open(path)
 	if err == nil {
-		return f, e.size, nil
+		// Stat the opened file rather than trusting the index. A concurrent
+		// verified repair may atomically replace the path after the index lookup;
+		// the descriptor still names one complete old-or-new publication and its
+		// own size is the only safe Content-Length for that snapshot.
+		info, statErr := f.Stat()
+		if statErr != nil {
+			_ = f.Close()
+			return nil, 0, fmt.Errorf("regional cache: stat open chunk: %w", statErr)
+		}
+		if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > s.maxObjectBytes {
+			_ = f.Close()
+			return nil, 0, ErrNotFound
+		}
+		return f, info.Size(), nil
 	}
 	if errors.Is(err, os.ErrNotExist) {
 		s.mu.Lock()
-		if current, exists := s.entries[sha]; exists {
-			delete(s.entries, sha)
+		// Do not erase a replacement that was published after os.Open observed
+		// the old path missing.
+		if current, exists := s.entries[sha]; exists && current.generation == e.generation {
+			s.removeEntryLocked(sha, current)
 			s.used -= current.size
 		}
 		s.mu.Unlock()
@@ -214,9 +384,11 @@ func (s *Store) Open(sha string) (*os.File, int64, error) {
 	return nil, 0, fmt.Errorf("regional cache: open chunk: %w", err)
 }
 
-// Put verifies and atomically publishes an encoded CAS object. It never
-// overwrites an existing hash. Concurrent, equivalent PUTs therefore converge
-// on exactly one publication without making a partial file visible.
+// Put verifies and atomically publishes an encoded CAS object. A valid existing
+// object is left untouched. An indexed object that no longer verifies (for
+// example, after latent disk corruption and a process restart) is atomically
+// replaced by the verified repair body. Concurrent equivalent PUTs converge on
+// one publication, and readers can observe only a complete old or new file.
 func (s *Store) Put(ctx context.Context, sha string, r io.Reader) (created bool, size int64, err error) {
 	path, err := s.chunkPath(sha)
 	if err != nil {
@@ -228,10 +400,6 @@ func (s *Store) Put(ctx context.Context, sha string, r io.Reader) (created bool,
 	// reuse its outcome. This matters when the cache has room for one object but
 	// receives a burst of identical misses.
 	s.mu.Lock()
-	if existing, ok := s.entries[sha]; ok {
-		s.mu.Unlock()
-		return false, existing.size, nil
-	}
 	if call, ok := s.inflight[sha]; ok {
 		s.mu.Unlock()
 		select {
@@ -246,10 +414,14 @@ func (s *Store) Put(ctx context.Context, sha string, r io.Reader) (created bool,
 	s.mu.Unlock()
 
 	var reservedBytes int64
+	var reservedIndexEntries int
 	defer func() {
 		s.mu.Lock()
 		if reservedBytes != 0 {
 			s.reserved -= reservedBytes
+		}
+		if reservedIndexEntries != 0 {
+			s.reservedEntries -= reservedIndexEntries
 		}
 		call.size = size
 		call.err = err
@@ -273,12 +445,46 @@ func (s *Store) Put(ctx context.Context, sha string, r io.Reader) (created bool,
 	}
 	size = int64(len(encoded))
 
+	// If eviction already claimed this SHA, wait for its unlink decision before
+	// inspecting the path. Conversely, inflight was installed above, so an
+	// eviction that has not claimed it yet will skip it. This closes the race in
+	// which a duplicate PUT could re-index an inode that eviction then unlinks.
+	if err := s.waitForEviction(ctx, sha); err != nil {
+		return false, 0, err
+	}
+
+	// The index is deliberately not proof of integrity: load() can rebuild it
+	// from path and size only. Re-read and verify an existing publication before
+	// treating this PUT as a duplicate. The hash is present in inflight while we
+	// do this, so eviction will not unlink the candidate under inspection.
+	existingSize, exists, valid, err := s.inspectExisting(ctx, sha, path)
+	if err != nil {
+		return false, 0, err
+	}
+	if exists && valid {
+		if err := s.reconcileExisting(sha, existingSize); err != nil {
+			return false, 0, err
+		}
+		return false, existingSize, nil
+	}
+
 	s.mu.Lock()
-	if err := s.reserveLocked(size); err != nil {
+	indexedSize := int64(0)
+	incomingIndexEntries := 1
+	if indexed, ok := s.entries[sha]; ok {
+		indexedSize = indexed.size
+		incomingIndexEntries = 0
+	}
+	additional := size - indexedSize
+	if additional < 0 {
+		additional = 0
+	}
+	if err := s.reserveLocked(additional, incomingIndexEntries); err != nil {
 		s.mu.Unlock()
 		return false, 0, err
 	}
-	reservedBytes = size
+	reservedBytes = additional
+	reservedIndexEntries = incomingIndexEntries
 	s.mu.Unlock()
 
 	dir := filepath.Dir(path)
@@ -307,84 +513,276 @@ func (s *Store) Put(ctx context.Context, sha string, r io.Reader) (created bool,
 		return false, 0, fmt.Errorf("regional cache: close temporary chunk: %w", err)
 	}
 
-	// link(2) is an atomic publish-if-absent operation. os.Rename would be
-	// atomic but could replace a previously published immutable object.
-	if err := os.Link(tmpPath, path); err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return false, size, nil
-		}
+	// rename(2) atomically replaces a corrupt publication. Existing readers
+	// retain a descriptor to the complete old inode; later readers open the
+	// complete verified replacement. No partial repair is ever addressable.
+	s.mu.Lock()
+	if err := os.Rename(tmpPath, path); err != nil {
+		s.mu.Unlock()
 		return false, 0, fmt.Errorf("regional cache: publish chunk: %w", err)
 	}
+	if old, ok := s.entries[sha]; ok {
+		s.removeEntryLocked(sha, old)
+		s.used -= old.size
+	}
+	s.reserved -= reservedBytes
+	reservedBytes = 0
+	s.reservedEntries -= reservedIndexEntries
+	reservedIndexEntries = 0
+	s.addEntryLocked(sha, size, s.now())
+	s.used += size
+	created = true
+	s.mu.Unlock()
 	if d, err := os.Open(dir); err == nil {
 		_ = d.Sync()
 		_ = d.Close()
 	}
-
-	s.mu.Lock()
-	if _, exists := s.entries[sha]; !exists {
-		s.entries[sha] = entry{size: size, lastAccess: s.now()}
-		s.used += size
-		created = true
-	}
-	s.mu.Unlock()
 	return created, size, nil
 }
 
-func (s *Store) reserveLocked(incoming int64) error {
-	if incoming > s.highBytes {
-		return ErrCapacity
+// inspectExisting reads one stable inode snapshot. Atomic replacement or
+// unlink after os.Open cannot turn the returned bytes into a partial object.
+func (s *Store) inspectExisting(ctx context.Context, sha, path string) (size int64, exists, valid bool, err error) {
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, false, false, nil
 	}
-	projected := s.used + s.reserved + incoming
-	if projected > s.highBytes {
-		target := s.lowBytes
-		if fitTarget := s.highBytes - s.reserved - incoming; fitTarget < target {
-			target = fitTarget
-		}
-		if target < 0 {
-			return ErrCapacity
-		}
-		if err := s.evictLocked(target); err != nil {
-			return err
+	if err != nil {
+		return 0, false, false, fmt.Errorf("regional cache: inspect existing chunk: %w", err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return 0, true, false, fmt.Errorf("regional cache: stat existing chunk: %w", err)
+	}
+	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > s.maxObjectBytes {
+		return info.Size(), true, false, nil
+	}
+	encoded, err := io.ReadAll(io.LimitReader(f, s.maxObjectBytes+1))
+	if err != nil {
+		return 0, true, false, fmt.Errorf("regional cache: read existing chunk: %w", err)
+	}
+	if int64(len(encoded)) != info.Size() || int64(len(encoded)) > s.maxObjectBytes {
+		return int64(len(encoded)), true, false, nil
+	}
+	if err := s.verify(ctx, sha, encoded); err != nil {
+		return int64(len(encoded)), true, false, nil
+	}
+	return int64(len(encoded)), true, true, nil
+}
+
+func (s *Store) waitForEviction(ctx context.Context, sha string) error {
+	s.mu.Lock()
+	done := s.evicting[sha]
+	s.mu.Unlock()
+	if done == nil {
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *Store) reconcileExisting(sha string, size int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	old, ok := s.entries[sha]
+	if ok && old.size == size {
+		return nil
+	}
+	additional := size
+	incomingIndexEntries := 1
+	if ok {
+		incomingIndexEntries = 0
+		additional -= old.size
+		if additional < 0 {
+			additional = 0
 		}
 	}
-	if s.used+s.reserved+incoming > s.highBytes {
-		return ErrCapacity
+	if err := s.reserveLocked(additional, incomingIndexEntries); err != nil {
+		return err
 	}
-	s.reserved += incoming
+	s.reserved -= additional
+	s.reservedEntries -= incomingIndexEntries
+	if ok {
+		s.removeEntryLocked(sha, old)
+		s.used -= old.size
+	}
+	s.addEntryLocked(sha, size, s.now())
+	s.used += size
 	return nil
 }
 
-func (s *Store) evictLocked(target int64) error {
-	type candidate struct {
-		sha string
-		entry
+func (s *Store) nextGenerationLocked() uint64 {
+	s.nextGen++
+	return s.nextGen
+}
+
+func (s *Store) addEntryLocked(sha string, size int64, lastAccess time.Time) {
+	item := &evictionItem{sha: sha, lastAccess: lastAccess}
+	heap.Push(&s.lru, item)
+	s.entries[sha] = entry{
+		size:       size,
+		lastAccess: lastAccess,
+		generation: s.nextGenerationLocked(),
+		heapItem:   item,
 	}
-	candidates := make([]candidate, 0, len(s.entries))
-	for sha, e := range s.entries {
-		candidates = append(candidates, candidate{sha: sha, entry: e})
+}
+
+// addEntryForLoad is valid only before the Store is published. heap.Init is
+// called once after the filesystem walk finishes.
+func (s *Store) addEntryForLoad(sha string, size int64, lastAccess time.Time) {
+	item := &evictionItem{sha: sha, lastAccess: lastAccess, index: len(s.lru)}
+	s.lru = append(s.lru, item)
+	s.entries[sha] = entry{
+		size:       size,
+		lastAccess: lastAccess,
+		generation: s.nextGenerationLocked(),
+		heapItem:   item,
 	}
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].lastAccess.Equal(candidates[j].lastAccess) {
-			return candidates[i].sha < candidates[j].sha
-		}
-		return candidates[i].lastAccess.Before(candidates[j].lastAccess)
-	})
-	for _, c := range candidates {
-		if s.used <= target {
-			break
-		}
-		path, _ := s.chunkPath(c.sha)
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		delete(s.entries, c.sha)
-		s.used -= c.size
-		s.evicted.Add(1)
-	}
-	if s.used > target {
+}
+
+func (s *Store) removeEntryLocked(sha string, e entry) {
+	heap.Remove(&s.lru, e.heapItem.index)
+	delete(s.entries, sha)
+}
+
+func (s *Store) reserveLocked(incomingBytes int64, incomingEntries int) error {
+	if incomingBytes > s.highBytes {
 		return ErrCapacity
 	}
+	if incomingEntries < 0 || incomingEntries > s.maxIndexEntries {
+		return ErrIndexCapacity
+	}
+	projectedBytes := s.used + s.reserved + incomingBytes
+	projectedEntries := len(s.entries) + s.reservedEntries + incomingEntries
+	if projectedBytes > s.highBytes || projectedEntries > s.maxIndexEntries {
+		targetBytes := s.highBytes
+		if projectedBytes > s.highBytes {
+			targetBytes = s.lowBytes
+			if fitTarget := s.highBytes - s.reserved - incomingBytes; fitTarget < targetBytes {
+				targetBytes = fitTarget
+			}
+		}
+		targetEntries := s.maxIndexEntries - s.reservedEntries - incomingEntries
+		if targetBytes < 0 {
+			return ErrCapacity
+		}
+		if targetEntries < 0 {
+			return ErrIndexCapacity
+		}
+		if err := s.evictAndWaitLocked(targetBytes, targetEntries); err != nil &&
+			(s.used+s.reserved+incomingBytes > s.highBytes || len(s.entries)+s.reservedEntries+incomingEntries > s.maxIndexEntries) {
+			return err
+		}
+	}
+	if s.used+s.reserved+incomingBytes > s.highBytes {
+		return ErrCapacity
+	}
+	if len(s.entries)+s.reservedEntries+incomingEntries > s.maxIndexEntries {
+		return ErrIndexCapacity
+	}
+	s.reserved += incomingBytes
+	s.reservedEntries += incomingEntries
 	return nil
+}
+
+// evictAndWaitLocked joins (or starts) the one on-demand background eviction
+// run. It may temporarily release s.mu while waiting and always returns with it
+// held. Concurrent writers share the run and can only lower its target.
+func (s *Store) evictAndWaitLocked(targetBytes int64, targetEntries int) error {
+	run := s.eviction
+	if run == nil {
+		run = &evictionRun{
+			done:          make(chan struct{}),
+			targetBytes:   targetBytes,
+			targetEntries: targetEntries,
+		}
+		s.eviction = run
+		go s.runEviction(run)
+	} else {
+		if targetBytes < run.targetBytes {
+			run.targetBytes = targetBytes
+		}
+		if targetEntries < run.targetEntries {
+			run.targetEntries = targetEntries
+		}
+	}
+	s.mu.Unlock()
+	<-run.done
+	s.mu.Lock()
+	return run.err
+}
+
+func (s *Store) runEviction(run *evictionRun) {
+	s.mu.Lock()
+	// One run attempts each entry at most once. Failed unlinks are moved to the
+	// newest end, so an unhealthy disk cannot create an infinite retry loop.
+	attempts, limit := 0, len(s.entries)
+	for (s.used > run.targetBytes || len(s.entries) > run.targetEntries) && attempts < limit {
+		item, e, ok := s.popVictimLocked()
+		if !ok {
+			break
+		}
+		attempts++
+		done := make(chan struct{})
+		s.evicting[item.sha] = done
+		delete(s.entries, item.sha)
+		path, _ := s.chunkPath(item.sha)
+
+		// Disk I/O is outside the global mutex. Opens, stats, and unrelated PUTs
+		// remain responsive while a slow multi-TB cache is being trimmed.
+		s.mu.Unlock()
+		err := s.remove(path)
+		s.mu.Lock()
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			e.lastAccess = s.now()
+			item.lastAccess = e.lastAccess
+			e.heapItem = item
+			s.entries[item.sha] = e
+			heap.Push(&s.lru, item)
+			delete(s.evicting, item.sha)
+			close(done)
+			continue
+		}
+		s.used -= e.size
+		s.evicted.Add(1)
+		delete(s.evicting, item.sha)
+		close(done)
+	}
+	if s.used > run.targetBytes || len(s.entries) > run.targetEntries {
+		run.err = ErrCapacity
+	}
+	if s.eviction == run {
+		s.eviction = nil
+	}
+	close(run.done)
+	s.mu.Unlock()
+}
+
+func (s *Store) popVictimLocked() (*evictionItem, entry, bool) {
+	pinned := make([]*evictionItem, 0)
+	defer func() {
+		for _, item := range pinned {
+			heap.Push(&s.lru, item)
+		}
+	}()
+	for len(s.lru) > 0 {
+		item := heap.Pop(&s.lru).(*evictionItem)
+		e, ok := s.entries[item.sha]
+		if !ok {
+			continue
+		}
+		if _, busy := s.inflight[item.sha]; busy {
+			pinned = append(pinned, item)
+			continue
+		}
+		return item, e, true
+	}
+	return nil, entry{}, false
 }
 
 func (s *Store) Ready() bool {
@@ -399,12 +797,14 @@ func (s *Store) Stats() StoreStats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return StoreStats{
-		CapacityBytes: s.capacityBytes,
-		HighBytes:     s.highBytes,
-		LowBytes:      s.lowBytes,
-		UsedBytes:     s.used,
-		ReservedBytes: s.reserved,
-		Entries:       len(s.entries),
-		Evictions:     s.evicted.Load(),
+		CapacityBytes:   s.capacityBytes,
+		HighBytes:       s.highBytes,
+		LowBytes:        s.lowBytes,
+		UsedBytes:       s.used,
+		ReservedBytes:   s.reserved,
+		MaxIndexEntries: s.maxIndexEntries,
+		ReservedEntries: s.reservedEntries,
+		Entries:         len(s.entries),
+		Evictions:       s.evicted.Load(),
 	}
 }

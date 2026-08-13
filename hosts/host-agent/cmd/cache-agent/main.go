@@ -1,20 +1,29 @@
 // cache-agent serves a disposable regional cache for immutable encoded CAS
-// chunks. It is deliberately provider and disk neutral: any local filesystem
-// (SATA SSD, NVMe, or HDD) can back PT_CACHE_ROOT.
+// chunks. It is provider and disk neutral: any local filesystem can back it.
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/regionalcache"
@@ -23,12 +32,16 @@ import (
 const (
 	defaultListen        = "127.0.0.1:8082"
 	defaultRoot          = "/var/lib/platinum-cache/chunks"
-	defaultTokenFile     = "/etc/platinum/cache-agent.token"
+	defaultNodeKeyFile   = "/etc/platinum/cache-node-api-key"
+	defaultGrantKeysFile = "/var/lib/platinum-cache-agent/cache-grant-public-keys.json"
 	defaultMaxObject     = int64(2 << 20)
 	defaultHighWatermark = 0.80
 	defaultLowWatermark  = 0.70
 	defaultPutWorkers    = 32
+	defaultMaxIndex      = regionalcache.FileStoreV1MaxIndexEntries
 )
+
+var agentVersion = "dev"
 
 func main() {
 	if err := run(); err != nil {
@@ -37,7 +50,24 @@ func main() {
 }
 
 func run() error {
-	token, err := readTokenFile(envOr("PT_CACHE_BEARER_TOKEN_FILE", defaultTokenFile))
+	legacyStatic, err := booleanEnv("PT_CACHE_LEGACY_STATIC")
+	if err != nil {
+		return err
+	}
+	var token string
+	if tokenPath := strings.TrimSpace(os.Getenv("PT_CACHE_BEARER_TOKEN_FILE")); tokenPath != "" {
+		if !legacyStatic {
+			return errors.New("PT_CACHE_BEARER_TOKEN_FILE requires PT_CACHE_LEGACY_STATIC=1")
+		}
+		token, err = readTokenFile(tokenPath)
+		if err != nil {
+			return err
+		}
+	} else if legacyStatic {
+		return errors.New("PT_CACHE_LEGACY_STATIC=1 requires PT_CACHE_BEARER_TOKEN_FILE")
+	}
+
+	grantVerifier, grantKeyringFile, err := grantVerifierAndPathFromEnv()
 	if err != nil {
 		return err
 	}
@@ -61,12 +91,22 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	maxIndexEntries, err := intEnv("PT_CACHE_MAX_INDEX_ENTRIES", defaultMaxIndex)
+	if err != nil {
+		return err
+	}
 	store, err := regionalcache.NewStore(regionalcache.StoreConfig{
-		Root:           envOr("PT_CACHE_ROOT", defaultRoot),
-		CapacityBytes:  capacity,
-		MaxObjectBytes: maxObject,
-		HighWatermark:  high,
-		LowWatermark:   low,
+		Root:            envOr("PT_CACHE_ROOT", defaultRoot),
+		CapacityBytes:   capacity,
+		MaxObjectBytes:  maxObject,
+		HighWatermark:   high,
+		LowWatermark:    low,
+		MaxIndexEntries: maxIndexEntries,
+		OnStartupProgress: func(progress regionalcache.StartupProgress) {
+			log.Printf("cache-agent store startup phase=%s files_seen=%d entries=%d bytes=%d entries_evicted=%d elapsed=%s complete=%t error=%q",
+				progress.Phase, progress.FilesSeen, progress.EntriesIndexed, progress.BytesIndexed,
+				progress.EntriesEvicted, progress.Elapsed.Round(time.Millisecond), progress.Complete, progress.Error)
+		},
 	}, func(_ context.Context, sha string, encoded []byte) error {
 		return cas.VerifyEncodedChunk(sha, encoded)
 	})
@@ -74,27 +114,65 @@ func run() error {
 		return err
 	}
 	cacheServer, err := regionalcache.NewServer(regionalcache.ServerConfig{
-		Store: store, BearerToken: token, MaxConcurrentPuts: workers,
+		Store: store, BearerToken: token, LegacyStaticMode: legacyStatic,
+		GrantVerifier: grantVerifier, MaxConcurrentPuts: workers,
 	})
 	if err != nil {
 		return err
 	}
-	httpServer := &http.Server{
-		Addr:              envOr("PT_CACHE_LISTEN", defaultListen),
-		Handler:           cacheServer.Handler(),
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       60 * time.Second,
-		MaxHeaderBytes:    16 << 10,
+	control, err := controlPlaneConfigFromEnv()
+	if err != nil {
+		return err
 	}
-	errCh := make(chan error, 1)
-	go func() {
-		log.Printf("cache-agent listening addr=%s capacity_bytes=%d", httpServer.Addr, capacity)
-		errCh <- httpServer.ListenAndServe()
-	}()
+	if control != nil {
+		control.grantKeyringFile = grantKeyringFile
+	}
+	if legacyStatic && (grantVerifier != nil || control != nil) {
+		return errors.New("legacy static bearer mode cannot be combined with signed grants or control-plane supervision")
+	}
+	if !legacyStatic && (grantVerifier == nil || control == nil) {
+		return errors.New("signed mode requires both a grant verifier and control-plane supervision")
+	}
+
+	listenAddr := envOr("PT_CACHE_LISTEN", defaultListen)
+	tlsConfig, certFile, keyFile, err := dataPlaneTLSConfig(listenAddr)
+	if err != nil {
+		return err
+	}
+	metricsAddr := envOr("PT_CACHE_METRICS_LISTEN", "127.0.0.1:9092")
+	if !isLoopbackListen(metricsAddr) {
+		return errors.New("PT_CACHE_METRICS_LISTEN must use a concrete loopback address")
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	if control != nil {
+		cacheServer.SetServeData(false)
+		go control.run(ctx, cacheServer, store)
+	}
+	httpServer := &http.Server{
+		Addr: listenAddr, Handler: cacheServer.Handler(), TLSConfig: tlsConfig,
+		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
+		WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10,
+	}
+	metricsServer := &http.Server{
+		Addr: metricsAddr, Handler: cacheServer.Handler(), ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second,
+		IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
+	}
+	errCh := make(chan error, 2)
+	go func() {
+		log.Printf("cache-agent listening addr=%s tls=%t capacity_bytes=%d", httpServer.Addr, certFile != "", capacity)
+		if certFile != "" {
+			errCh <- httpServer.ListenAndServeTLS(certFile, keyFile)
+			return
+		}
+		errCh <- httpServer.ListenAndServe()
+	}()
+	go func() {
+		log.Printf("cache-agent local metrics listening addr=%s", metricsServer.Addr)
+		errCh <- metricsServer.ListenAndServe()
+	}()
 	select {
 	case err := <-errCh:
 		if errors.Is(err, http.ErrServerClosed) {
@@ -104,36 +182,462 @@ func run() error {
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
+		_ = metricsServer.Shutdown(shutdownCtx)
 		return httpServer.Shutdown(shutdownCtx)
 	}
 }
 
-func readTokenFile(path string) (string, error) {
+func dataPlaneTLSConfig(listenAddr string) (*tls.Config, string, string, error) {
+	certFile := strings.TrimSpace(os.Getenv("PT_CACHE_TLS_CERT_FILE"))
+	keyFile := strings.TrimSpace(os.Getenv("PT_CACHE_TLS_KEY_FILE"))
+	clientCAFile := strings.TrimSpace(os.Getenv("PT_CACHE_TLS_CLIENT_CA_FILE"))
+	if (certFile == "") != (keyFile == "") {
+		return nil, "", "", errors.New("PT_CACHE_TLS_CERT_FILE and PT_CACHE_TLS_KEY_FILE must be set together")
+	}
+	if !isLoopbackListen(listenAddr) && certFile == "" {
+		return nil, "", "", errors.New("a non-loopback PT_CACHE_LISTEN requires PT_CACHE_TLS_CERT_FILE and PT_CACHE_TLS_KEY_FILE")
+	}
+	if clientCAFile != "" && certFile == "" {
+		return nil, "", "", errors.New("PT_CACHE_TLS_CLIENT_CA_FILE requires server TLS")
+	}
+	if certFile == "" {
+		return nil, "", "", nil
+	}
+	if err := validateSecretFile(certFile, 1<<20, false); err != nil {
+		return nil, "", "", fmt.Errorf("PT_CACHE_TLS_CERT_FILE: %w", err)
+	}
+	if err := validateSecretFile(keyFile, 1<<20, true); err != nil {
+		return nil, "", "", fmt.Errorf("PT_CACHE_TLS_KEY_FILE: %w", err)
+	}
+	if _, err := tls.LoadX509KeyPair(certFile, keyFile); err != nil {
+		return nil, "", "", fmt.Errorf("cache TLS key pair: %w", err)
+	}
+	config := &tls.Config{MinVersion: tls.VersionTLS12}
+	if clientCAFile != "" {
+		pool, err := certPoolFromFile(clientCAFile)
+		if err != nil {
+			return nil, "", "", fmt.Errorf("PT_CACHE_TLS_CLIENT_CA_FILE: %w", err)
+		}
+		config.ClientCAs = pool
+		config.ClientAuth = tls.RequireAndVerifyClientCert
+	}
+	return config, certFile, keyFile, nil
+}
+
+func isLoopbackListen(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	host = strings.Trim(strings.ToLower(host), "[]")
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func grantVerifierFromEnv() (*regionalcache.GrantVerifier, error) {
+	verifier, _, err := grantVerifierAndPathFromEnv()
+	return verifier, err
+}
+
+func grantVerifierAndPathFromEnv() (*regionalcache.GrantVerifier, string, error) {
+	path := strings.TrimSpace(os.Getenv("PT_CACHE_GRANT_PUBLIC_KEYRING_FILE"))
+	region := strings.TrimSpace(os.Getenv("PT_CACHE_REGION"))
+	if path == "" {
+		if _, err := os.Lstat(defaultGrantKeysFile); err == nil {
+			path = defaultGrantKeysFile
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, "", fmt.Errorf("inspect cache grant public keyring: %w", err)
+		}
+	}
+	if path == "" && region == "" {
+		return nil, "", nil
+	}
+	if path == "" || region == "" {
+		return nil, "", errors.New("PT_CACHE_GRANT_PUBLIC_KEYRING_FILE and PT_CACHE_REGION must be set together")
+	}
+	raw, err := readTokenFile(path)
+	if err != nil {
+		return nil, "", fmt.Errorf("read cache grant public keyring: %w", err)
+	}
+	keys, _, err := regionalcache.DecodeGrantPublicKeyRing(raw)
+	if err != nil {
+		return nil, "", err
+	}
+	verifier, err := regionalcache.NewGrantVerifier(keys, region)
+	if err != nil {
+		return nil, "", err
+	}
+	return verifier, path, nil
+}
+
+type controlPlaneConfig struct {
+	base                      *url.URL
+	nodeID, key               string
+	client                    *http.Client
+	grantKeyringFile          string
+	now                       func() time.Time
+	interval, failClosedAfter time.Duration
+}
+
+var cacheNodeIDPattern = regexp.MustCompile(`^cache_[A-Za-z0-9_-]{8,80}$`)
+
+var (
+	errAuthenticatedHeartbeatInvalid  = errors.New("authenticated control-plane heartbeat is invalid")
+	errControlPlaneCredentialRejected = errors.New("control-plane rejected cache-node credential")
+)
+
+func controlPlaneConfigFromEnv() (*controlPlaneConfig, error) {
+	rawURL := strings.TrimSpace(os.Getenv("PT_CACHE_CONTROL_PLANE_URL"))
+	nodeID := strings.TrimSpace(os.Getenv("PT_CACHE_NODE_ID"))
+	keyFile := strings.TrimSpace(os.Getenv("PT_CACHE_CONTROL_PLANE_API_KEY_FILE"))
+	if keyFile == "" && (rawURL != "" || nodeID != "") {
+		keyFile = defaultNodeKeyFile
+	}
+	if rawURL == "" && nodeID == "" && keyFile == "" {
+		return nil, nil
+	}
+	if rawURL == "" || nodeID == "" || keyFile == "" {
+		return nil, errors.New("PT_CACHE_CONTROL_PLANE_URL, PT_CACHE_NODE_ID, and PT_CACHE_CONTROL_PLANE_API_KEY_FILE must be set together")
+	}
+	base, err := validateControlPlaneURL(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	if !cacheNodeIDPattern.MatchString(nodeID) {
+		return nil, errors.New("PT_CACHE_NODE_ID has invalid format")
+	}
+	key, err := readTokenFile(keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("read cache control-plane API key: %w", err)
+	}
+	client, err := controlPlaneHTTPClient()
+	if err != nil {
+		return nil, err
+	}
+	return &controlPlaneConfig{
+		base: base, nodeID: nodeID, key: key, client: client, now: time.Now,
+		interval: 5 * time.Second, failClosedAfter: 30 * time.Second,
+	}, nil
+}
+
+func validateControlPlaneURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimRight(raw, "/"))
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return nil, errors.New("PT_CACHE_CONTROL_PLANE_URL must be an http(s) origin without credentials, path, query, or fragment")
+	}
+	if u.Scheme == "http" {
+		host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+		ip := net.ParseIP(host)
+		if ip == nil || !ip.IsLoopback() {
+			return nil, errors.New("plain HTTP control plane must use a literal loopback IP; use HTTPS for every remote control plane")
+		}
+	}
+	return u, nil
+}
+
+func controlPlaneHTTPClient() (*http.Client, error) {
+	caFile := strings.TrimSpace(os.Getenv("PT_CACHE_CONTROL_PLANE_CA_FILE"))
+	certFile := strings.TrimSpace(os.Getenv("PT_CACHE_CONTROL_PLANE_CLIENT_CERT_FILE"))
+	keyFile := strings.TrimSpace(os.Getenv("PT_CACHE_CONTROL_PLANE_CLIENT_KEY_FILE"))
+	if (certFile == "") != (keyFile == "") {
+		return nil, errors.New("PT_CACHE_CONTROL_PLANE_CLIENT_CERT_FILE and PT_CACHE_CONTROL_PLANE_CLIENT_KEY_FILE must be set together")
+	}
+	config := &tls.Config{MinVersion: tls.VersionTLS12}
+	if caFile != "" {
+		pool, err := certPoolFromFile(caFile)
+		if err != nil {
+			return nil, fmt.Errorf("PT_CACHE_CONTROL_PLANE_CA_FILE: %w", err)
+		}
+		config.RootCAs = pool
+	}
+	if certFile != "" {
+		if err := validateSecretFile(certFile, 1<<20, false); err != nil {
+			return nil, fmt.Errorf("PT_CACHE_CONTROL_PLANE_CLIENT_CERT_FILE: %w", err)
+		}
+		if err := validateSecretFile(keyFile, 1<<20, true); err != nil {
+			return nil, fmt.Errorf("PT_CACHE_CONTROL_PLANE_CLIENT_KEY_FILE: %w", err)
+		}
+		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+		if err != nil {
+			return nil, fmt.Errorf("control-plane TLS key pair: %w", err)
+		}
+		config.Certificates = []tls.Certificate{cert}
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = config
+	return &http.Client{Transport: transport, Timeout: 5 * time.Second, CheckRedirect: rejectControlPlaneRedirect}, nil
+}
+
+func rejectControlPlaneRedirect(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+func certPoolFromFile(path string) (*x509.CertPool, error) {
+	if err := validateSecretFile(path, 1<<20, false); err != nil {
+		return nil, err
+	}
+	pemBytes, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	// A configured CA file is an explicit trust pin. Inheriting system roots
+	// here would let a publicly trusted certificate bypass that enrollment pin.
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pemBytes) {
+		return nil, errors.New("file does not contain a valid certificate")
+	}
+	return pool, nil
+}
+
+func (c *controlPlaneConfig) run(ctx context.Context, server *regionalcache.Server, store *regionalcache.Store) {
+	ticker := time.NewTicker(c.interval)
+	defer ticker.Stop()
+	lastSuccess := time.Time{}
+	lastDecision := false
+	beat := func() {
+		allow, err := c.heartbeat(ctx, server, store)
+		if err == nil {
+			lastSuccess = c.now()
+			if allow != lastDecision {
+				log.Printf("cache-agent control plane serve_data=%t", allow)
+			}
+			lastDecision = allow
+			server.SetServeData(allow)
+			return
+		}
+		if errors.Is(err, errAuthenticatedHeartbeatInvalid) || errors.Is(err, errControlPlaneCredentialRejected) {
+			if lastDecision {
+				log.Printf("cache-agent control-plane authorization or policy rejected; serve_data=false")
+			}
+			lastDecision = false
+			server.SetServeData(false)
+			log.Printf("cache-agent control-plane heartbeat failed: %v", err)
+			return
+		}
+		if lastSuccess.IsZero() || c.now().Sub(lastSuccess) >= c.failClosedAfter {
+			if lastDecision {
+				log.Printf("cache-agent control plane stale; serve_data=false")
+			}
+			lastDecision = false
+			server.SetServeData(false)
+		}
+		log.Printf("cache-agent control-plane heartbeat failed: %v", err)
+	}
+	beat()
+	for {
+		select {
+		case <-ctx.Done():
+			server.SetServeData(false)
+			return
+		case <-ticker.C:
+			beat()
+		}
+	}
+}
+
+func (c *controlPlaneConfig) heartbeat(ctx context.Context, server *regionalcache.Server, store *regionalcache.Store) (bool, error) {
+	st, sm := store.Stats(), server.Metrics()
+	body, err := json.Marshal(map[string]any{
+		"used_bytes": st.UsedBytes, "object_count": st.Entries, "hit_count": sm.Hits,
+		"miss_count": sm.Misses, "eviction_count": st.Evictions,
+		"error_count": sm.Errors, "agent_version": agentVersion,
+	})
+	if err != nil {
+		return false, err
+	}
+	endpoint := strings.TrimRight(c.base.String(), "/") + "/internal/cache-nodes/" + url.PathEscape(c.nodeID) + "/heartbeat"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.key)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return false, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return false, fmt.Errorf("%w: status=%d", errControlPlaneCredentialRejected, resp.StatusCode)
+		}
+		return false, fmt.Errorf("control plane returned %d", resp.StatusCode)
+	}
+	var decoded struct {
+		ServeData    *bool           `json:"serve_data"`
+		GrantKeyring json.RawMessage `json:"grant_keyring"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil || decoded.ServeData == nil || len(decoded.GrantKeyring) == 0 {
+		return false, fmt.Errorf("%w: response omitted serve_data or grant_keyring", errAuthenticatedHeartbeatInvalid)
+	}
+	if err := c.adoptGrantKeyring(decoded.GrantKeyring, server); err != nil {
+		return false, fmt.Errorf("%w: %v", errAuthenticatedHeartbeatInvalid, err)
+	}
+	return *decoded.ServeData, nil
+}
+
+type heartbeatGrantKeyring struct {
+	Purpose     string                         `json:"purpose"`
+	ActiveKeyID string                         `json:"active_kid"`
+	Keys        []regionalcache.GrantPublicKey `json:"keys"`
+}
+
+func (c *controlPlaneConfig) adoptGrantKeyring(raw json.RawMessage, server *regionalcache.Server) error {
+	if strings.TrimSpace(c.grantKeyringFile) == "" {
+		return errors.New("grant keyring file is not configured")
+	}
+	var incoming heartbeatGrantKeyring
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&incoming); err != nil {
+		return fmt.Errorf("decode grant keyring: %w", err)
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return errors.New("decode grant keyring: trailing data")
+	}
+	if incoming.Purpose != regionalcache.CacheGrantPurpose {
+		return errors.New("grant keyring purpose mismatch")
+	}
+	canonical, err := json.Marshal(regionalcache.GrantPublicKeyRing{
+		ActiveKeyID: incoming.ActiveKeyID,
+		Keys:        incoming.Keys,
+	})
+	if err != nil {
+		return fmt.Errorf("encode grant keyring: %w", err)
+	}
+	keys, _, err := regionalcache.DecodeGrantPublicKeyRing(string(canonical))
+	if err != nil {
+		return err
+	}
+	existing, err := readTokenFile(c.grantKeyringFile)
+	if err != nil {
+		return fmt.Errorf("read current grant keyring: %w", err)
+	}
+	if existing != string(canonical) {
+		if err := persistGrantKeyring(c.grantKeyringFile, append(canonical, '\n')); err != nil {
+			return err
+		}
+	}
+	return server.ReplaceGrantVerifierKeys(keys)
+}
+
+func persistGrantKeyring(path string, contents []byte) error {
 	info, err := os.Lstat(path)
 	if err != nil {
-		return "", fmt.Errorf("read cache bearer token file: %w", err)
+		return fmt.Errorf("inspect grant keyring file: %w", err)
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return "", errors.New("cache bearer token file must not be a symbolic link")
+	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0o077 != 0 {
+		return errors.New("grant keyring file must be a private regular file")
 	}
-	if !info.Mode().IsRegular() {
-		return "", errors.New("cache bearer token file must be a regular file")
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".cache-grant-public-keys-*")
+	if err != nil {
+		return fmt.Errorf("create grant keyring replacement: %w", err)
 	}
-	if info.Mode().Perm()&0o077 != 0 {
-		return "", errors.New("cache bearer token file must not be accessible by group or other users")
+	tmpPath := tmp.Name()
+	committed := false
+	defer func() {
+		_ = tmp.Close()
+		if !committed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		return fmt.Errorf("protect grant keyring replacement: %w", err)
 	}
-	if info.Size() > 4096 {
-		return "", errors.New("cache bearer token file is too large")
+	if _, err := tmp.Write(contents); err != nil {
+		return fmt.Errorf("write grant keyring replacement: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fmt.Errorf("sync grant keyring replacement: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close grant keyring replacement: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("install grant keyring replacement: %w", err)
+	}
+	committed = true
+	d, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("open grant keyring directory: %w", err)
+	}
+	defer d.Close()
+	if err := d.Sync(); err != nil {
+		return fmt.Errorf("sync grant keyring directory: %w", err)
+	}
+	return nil
+}
+
+func readOptionalTokenFile(path string) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	return readTokenFile(path)
+}
+
+func readTokenFile(path string) (string, error) {
+	if err := validateSecretFile(path, 4096, true); err != nil {
+		return "", fmt.Errorf("read cache secret file: %w", err)
 	}
 	contents, err := os.ReadFile(path)
 	if err != nil {
-		return "", fmt.Errorf("read cache bearer token file: %w", err)
+		return "", fmt.Errorf("read cache secret file: %w", err)
 	}
-	token := strings.TrimSpace(string(contents))
-	if token == "" {
-		return "", errors.New("cache bearer token file is empty")
+	raw := string(contents)
+	if strings.ContainsRune(raw, '\x00') {
+		return "", errors.New("cache secret file contains NUL")
 	}
-	return token, nil
+	raw = strings.TrimSuffix(raw, "\n")
+	raw = strings.TrimSuffix(raw, "\r")
+	if strings.ContainsAny(raw, "\r\n") {
+		return "", errors.New("cache secret file must contain exactly one line")
+	}
+	if strings.TrimSpace(raw) != raw {
+		return "", errors.New("cache secret file must not contain surrounding whitespace")
+	}
+	if strings.IndexFunc(raw, unicode.IsSpace) >= 0 {
+		return "", errors.New("cache secret file must contain one whitespace-free token")
+	}
+	if raw == "" {
+		return "", errors.New("cache secret file is empty")
+	}
+	return raw, nil
+}
+
+func validateSecretFile(path string, maxBytes int64, private bool) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("must not be a symbolic link")
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("must be a regular file")
+	}
+	if private && info.Mode().Perm()&0o077 != 0 {
+		return errors.New("must not be accessible by group or other users")
+	}
+	if info.Size() <= 0 || info.Size() > maxBytes {
+		return fmt.Errorf("size must be between 1 and %d bytes", maxBytes)
+	}
+	return nil
+}
+
+func booleanEnv(name string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
+	case "", "0", "false":
+		return false, nil
+	case "1", "true":
+		return true, nil
+	default:
+		return false, fmt.Errorf("%s must be one of 1, true, 0, or false", name)
+	}
 }
 
 func envOr(name, fallback string) string {
