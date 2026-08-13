@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { managedFailoverPreconditions, runPostgresFailover } from "./postgresFailover.ts";
+import {
+  FAILOVER_SETTLEMENT_OBSERVE_MS,
+  FAILOVER_SETTLEMENT_QUIET_MS,
+  FAILOVER_SETTLEMENT_TIMEOUT_MS,
+  managedFailoverPreconditions,
+  runPostgresFailover,
+} from "./postgresFailover.ts";
 
 describe("E2 PostgreSQL failover guard", () => {
   test("is agent1-only", async () => {
@@ -21,5 +27,11 @@ describe("E2 PostgreSQL failover guard", () => {
     expect(managedFailoverPreconditions({ ...ready, encryptedAtRest: false })).toBe(false);
     expect(managedFailoverPreconditions({ ...ready, backupsEnabled: false })).toBe(false);
     expect(managedFailoverPreconditions({ ...ready, stableEndpointCount: 2 })).toBe(false);
+  });
+
+  test("observes beyond the delayed rolling-node phase before releasing the lane", () => {
+    expect(FAILOVER_SETTLEMENT_OBSERVE_MS).toBeGreaterThanOrEqual(6 * 60_000);
+    expect(FAILOVER_SETTLEMENT_QUIET_MS).toBeGreaterThanOrEqual(30_000);
+    expect(FAILOVER_SETTLEMENT_TIMEOUT_MS).toBeGreaterThan(FAILOVER_SETTLEMENT_OBSERVE_MS);
   });
 });

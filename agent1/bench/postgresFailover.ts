@@ -18,7 +18,7 @@ type ManagedTopology = {
 };
 
 export interface PostgresFailoverReport {
-  benchVersion: 32;
+  benchVersion: 33;
   layer: "L3-chaos";
   case: "e2-postgres-failover";
   lane: "agent1";
@@ -36,6 +36,10 @@ export interface PostgresFailoverReport {
   backendChanged: boolean;
   faultInjected: boolean;
   providerReadySec: number | null;
+  settlementObservationSec: number | null;
+  settlementQuietSec: number | null;
+  settlementHeld: boolean;
+  publicOutageWindows: number;
   publicReads: Counts;
   existingGuestExec: Counts;
   createAttempts: Counts;
@@ -44,6 +48,7 @@ export interface PostgresFailoverReport {
   ambiguousMutations: number | null;
   requestsAttemptedDuringFailover: number;
   requestsLostDuringFailover: number | null;
+  initialRecoverySec: number | null;
   rtoSec: number | null;
   rpoSec: number | null;
   committedMarkerHeld: boolean;
@@ -54,6 +59,10 @@ export interface PostgresFailoverReport {
   invariantHeld: boolean;
   notes: string[];
 }
+
+export const FAILOVER_SETTLEMENT_OBSERVE_MS = 360_000;
+export const FAILOVER_SETTLEMENT_QUIET_MS = 30_000;
+export const FAILOVER_SETTLEMENT_TIMEOUT_MS = 480_000;
 
 export function managedFailoverPreconditions(topology: ManagedTopology): boolean {
   return topology.status === "ready"
@@ -162,21 +171,25 @@ export async function runPostgresFailover(
   if (api !== "https://agent1-api.platinum.dev") throw new Error(`PostgreSQL failover harness refuses non-agent1 API ${api}`);
 
   const report: PostgresFailoverReport = {
-    benchVersion: 32, layer: "L3-chaos", case: "e2-postgres-failover", lane: "agent1",
+    benchVersion: 33, layer: "L3-chaos", case: "e2-postgres-failover", lane: "agent1",
     startedAt: new Date().toISOString(), managedHa: false, encryptedAtRest: false,
     backupsEnabled: false, stableEndpointCount: 0, providerControllerPresent: false,
     preconditionsHeld: false, preBackendIdentity: null, postBackendIdentity: null,
     prePostmasterStartedAt: null, postPostmasterStartedAt: null,
     backendChanged: false, faultInjected: false, providerReadySec: null,
+    settlementObservationSec: null, settlementQuietSec: null, settlementHeld: false,
+    publicOutageWindows: 0,
     publicReads: blankCounts(), existingGuestExec: blankCounts(), createAttempts: blankCounts(),
     successfulCreateResponses: 0, lostSuccessfulMutations: null, ambiguousMutations: null,
     requestsAttemptedDuringFailover: 0, requestsLostDuringFailover: null,
-    rtoSec: null, rpoSec: null, committedMarkerHeld: false, existingGuestMarkerHeld: false,
+    initialRecoverySec: null, rtoSec: null, rpoSec: null,
+    committedMarkerHeld: false, existingGuestMarkerHeld: false,
     fencedPromotionHeld: false, connectionPoolRecovered: false, cleanupHeld: false,
     invariantHeld: false,
     notes: [
       "the fault is a provider-controlled restart of the isolated agent1 managed PostgreSQL HA instance",
       "backend identity must change before this guard calls the event a fenced promotion",
+      "provider ready is advisory; the guard observes public read and existing-guest exec for six minutes to cover delayed rolling-node disruption",
       "RPO is the committed pre-fault marker; mutation outcomes compare idempotent client responses with authoritative rows",
     ],
   };
@@ -201,7 +214,10 @@ export async function runPostgresFailover(
   let markerId: string | null = null;
   let probing = true;
   let firstPublicRecoveryMs: number | null = null;
+  let lastPublicRecoveryMs: number | null = null;
+  let lastPublicFailureMs: number | null = null;
   let observedPublicFailure = false;
+  let previousProbeHealthy = true;
   let faultAt = 0;
 
   const request = async (method: string, path: string, body?: unknown, timeoutMs = 2_000, headers: Record<string, string> = {}) => {
@@ -245,9 +261,17 @@ export async function runPostgresFailover(
         ]);
         bump(report.publicReads, read.status, read.code);
         bump(report.existingGuestExec, exec.status, exec.code);
-        if (read.status !== 200) observedPublicFailure = true;
-        if (read.status === 200 && firstPublicRecoveryMs === null && (observedPublicFailure || Date.now() - faultAt > 1_000))
-          firstPublicRecoveryMs = Date.now();
+        const now = Date.now();
+        const healthy = read.status === 200 && exec.status === 200;
+        if (!healthy) {
+          observedPublicFailure = true;
+          lastPublicFailureMs = now;
+          if (previousProbeHealthy) report.publicOutageWindows++;
+        } else if (observedPublicFailure && !previousProbeHealthy) {
+          if (firstPublicRecoveryMs === null) firstPublicRecoveryMs = now;
+          lastPublicRecoveryMs = now;
+        }
+        previousProbeHealthy = healthy;
         await sleep(200);
       }
     })();
@@ -292,9 +316,29 @@ export async function runPostgresFailover(
         break;
       } catch { await sleep(500); }
     }
+
+    // Scaleway can report the HA instance ready after the first backend is
+    // serving, then restart another node roughly five minutes later. The first
+    // live BENCH_VERSION 32 repeats exposed SQLSTATE 57P01 in a following smoke
+    // suite even though both failover reports had already exited green on pool
+    // recovery. Keep customer probes active through that delayed phase and only
+    // release the fault lock after a final quiet interval.
+    const settlementDeadline = faultAt + FAILOVER_SETTLEMENT_TIMEOUT_MS;
+    while (Date.now() < settlementDeadline) {
+      const observedFor = Date.now() - faultAt;
+      const quietFor = Date.now() - (lastPublicFailureMs ?? faultAt);
+      if (observedFor >= FAILOVER_SETTLEMENT_OBSERVE_MS && quietFor >= FAILOVER_SETTLEMENT_QUIET_MS) {
+        report.settlementHeld = true;
+        break;
+      }
+      await sleep(500);
+    }
+    report.settlementObservationSec = (Date.now() - faultAt) / 1000;
+    report.settlementQuietSec = (Date.now() - (lastPublicFailureMs ?? faultAt)) / 1000;
     probing = false;
     await publicProbe;
-    report.rtoSec = firstPublicRecoveryMs === null ? null : (firstPublicRecoveryMs - faultAt) / 1000;
+    report.initialRecoverySec = firstPublicRecoveryMs === null ? null : (firstPublicRecoveryMs - faultAt) / 1000;
+    report.rtoSec = lastPublicRecoveryMs === null ? null : (lastPublicRecoveryMs - faultAt) / 1000;
     report.backendChanged = report.preBackendIdentity !== null && report.postBackendIdentity !== null && report.preBackendIdentity !== report.postBackendIdentity;
     report.fencedPromotionHeld = report.managedHa && report.backendChanged && topo.stableEndpointCount === 1;
 
@@ -333,6 +377,7 @@ export async function runPostgresFailover(
   report.invariantHeld = report.preconditionsHeld
     && report.faultInjected
     && report.providerReadySec !== null && report.providerReadySec <= 120
+    && report.settlementHeld
     && report.rtoSec !== null && report.rtoSec <= 60
     && report.rpoSec === 0
     && report.committedMarkerHeld
