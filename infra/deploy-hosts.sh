@@ -269,7 +269,49 @@ for H in "${HOSTS[@]}"; do
     # ops are identifiable child processes. Wait for them, BOUNDED, then roll
     # regardless -- a deploy must never be blocked forever by one slow archive,
     # and the retry path is still the backstop.
-    for drain_i in \$(seq 1 30); do
+    # A SECOND class of long op, which the pattern below cannot see and the roll
+    # must not proceed through. On 2026-08-13 the ams-3 drain scored 0 and the
+    # roll restarted the agent mid-reflink. A thread inside ioctl(FICLONERANGE)
+    # is in UNINTERRUPTIBLE sleep, so the kernel cannot deliver a signal to it
+    # until the ioctl returns: systemd SIGKILLed pid 1854753 at 19:23:35, gave
+    # up at 19:28:06 -- Processes still around after final SIGKILL, entering
+    # failed mode -- and then started a fresh agent while the old one still held
+    # the .host-agent.lock singleton flock under the data root. Every start
+    # refused that lock for the next 10m22s, 19:28:27 to 19:38:49, and the
+    # control plane carried the host as lost throughout. No KillMode setting
+    # shortens this: SIGKILL was sent and was ignored, because D state ignores
+    # signals. The only thing that helps is not starting the stop.
+    #
+    # pgrep cannot see it either -- internal/cas/materialize.go issues the ioctl
+    # IN-PROCESS, so there is no command line to match. Ask instead the question
+    # that actually decides whether the restart can succeed: is any thread in
+    # the cgroup of this unit unkillable right now. That covers the threads of
+    # the agent AND its cp --reflink children, which is what pid 1853772 was.
+    # cgroup.procs is mode 0644, so this needs no sudo.
+    agent_cg=\$(systemctl show platinum-host-agent -p ControlGroup --value)
+    # An inactive unit -- and a unit that is not installed yet -- reports
+    # ControlGroup= EMPTY, which makes /sys/fs/cgroup\$agent_cg/cgroup.procs the
+    # ROOT cgroup: 885 pids on live pt-host-ams-1. The probe would silently widen
+    # from one service to the whole machine, and any unrelated D anywhere on the
+    # box would hold the roll for 30 min and then abort it -- on exactly the host
+    # you roll to REPAIR a dead agent. If the agent is not running there is
+    # nothing to drain and nothing holding the singleton lock, so score 0.
+    unkillable() { [ -n \"\$agent_cg\" ] || { echo 0; return; }; ps -L -o stat= -p \"\$(paste -sd, /sys/fs/cgroup\$agent_cg/cgroup.procs)\" 2>/dev/null | grep -c '^D' || true; }
+    # A probe that cannot read anything reports 0 and looks exactly like a host
+    # with nothing stuck -- which is the failure this whole block exists to stop
+    # being invisible. A RUNNING agent is always in its own cgroup, so at least
+    # one thread state must come back; zero lines means the path or the
+    # permissions moved, and we must say so rather than roll on a probe that
+    # measures air.
+    if [ -n \"\$agent_cg\" ] && [ \"\$(ps -L -o stat= -p \"\$(paste -sd, /sys/fs/cgroup\$agent_cg/cgroup.procs)\" 2>/dev/null | wc -l)\" -eq 0 ]; then
+      echo "    GATE FAIL: no thread states readable for host-agent cgroup \$agent_cg - the unkillable-thread drain would silently score 0"; exit 26
+    fi
+    [ -n \"\$agent_cg\" ] || echo "    drain: host-agent is not running - nothing to drain"
+    # 180 iterations, not 30. The tar/podman escape still fires at 300s, but an
+    # unkillable thread is given the full 30 min, because rolling through one is
+    # not a degraded roll -- it is a guaranteed orphaned agent and a guaranteed
+    # multi-minute outage. Waiting costs strictly less than that.
+    for drain_i in \$(seq 1 180); do
       # Bracketed first letters so the pattern cannot match the pgrep command
       # line itself -- without this the probe always counts 1 and every roll
       # waits the full window for a host that is completely idle.
@@ -279,15 +321,24 @@ for H in "${HOSTS[@]}"; do
       # backup that the old pattern scored 0 on and this one scores 3.
       busy=\$(pgrep -fc '[t]ar .*\.tar\.zst|[t]emplate-from-docker|[p]odman build|[p]odman pull' 2>/dev/null || true)
       [ -z "\$busy" ] && busy=0
-      if [ "\$busy" -eq 0 ]; then
+      # Sampled twice, 1s apart: ordinary disk I/O also parks a thread in D for
+      # an instant. 12 one-second samples on live pt-host-ams-1 scored 0 every
+      # time; pt-host-ams-2 scored 1 once. A clone holds D for minutes, so a
+      # second look separates the two with no threshold to tune.
+      stuck=\$(unkillable)
+      if [ "\$stuck" -gt 0 ]; then sleep 1; stuck=\$(unkillable); fi
+      if [ "\$busy" -eq 0 ] && [ "\$stuck" -eq 0 ]; then
         [ "\$drain_i" -gt 1 ] && echo "    drain: long ops finished, rolling"
         break
       fi
-      if [ "\$drain_i" -eq 30 ]; then
+      if [ "\$drain_i" -ge 30 ] && [ "\$stuck" -eq 0 ]; then
         echo "    drain: \$busy long op still running after 300s - rolling anyway, it retries"
         break
       fi
-      echo "    drain: waiting for \$busy long op to finish before the restart"
+      if [ "\$drain_i" -eq 180 ]; then
+        echo "    GATE FAIL: \$stuck threads in the host-agent cgroup uninterruptible for 30min - a restart cannot stop this agent and rolling would strand the host"; exit 25
+      fi
+      echo "    drain: waiting for \$busy long op / \$stuck unkillable thread before the restart"
       sleep 10
     done
 
