@@ -270,7 +270,9 @@ test('the test predicate matches the reconciler, exactly', async () => {
   // Two copies of a rule drift. This fails if reconciler.ts stops anchoring the
   // clock to the driving command.
   const src = await Bun.file('src/reconciler.ts').text();
-  const i = src.indexOf('const stuckBootsExpr');
+  // `stuckBootsFor(alias)` since the peer guard has to ask the same question of
+  // a host's neighbours; this is still the one and only definition of "stuck".
+  const i = src.indexOf('const stuckBootsFor');
   expect(i).toBeGreaterThan(-1);
   const expr = src.slice(i, src.indexOf('`;', i));
   expect(expr, 'must anchor to the driving command, not the row age')

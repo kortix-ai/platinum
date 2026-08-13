@@ -31,7 +31,7 @@
 // request flood into 'hosts lost'. It must never queue behind request traffic.
 import { dbControl as db } from './db/client';
 import { sandboxes, hostCommands, volumes, hosts, auditEvents } from './db/schema';
-import { sql, eq, and } from 'drizzle-orm';
+import { sql, eq, and, type SQL } from 'drizzle-orm';
 import { regionScope } from './regionSql';
 import { myDatacenters, normalizeToPublicRegion } from './regions';
 import { pingInvm, hasInFlightExec, type PingResult } from './invmAgent';
@@ -311,6 +311,244 @@ export async function demoteSilentHosts(): Promise<{ id: string; prev_state: str
     }
   }
   return justLost as any[];
+}
+
+/**
+ * §3.9 Host CORDON / UNCORDON — the universal, symptom-based containment added
+ * after the 2026-07-21 archive storm. Every prior guardrail keyed on FAILURE
+ * events, but that host's boots were SLOW not FAILED (0 failed_start) and the
+ * cpu-refuse read 66.8% while it was disk-saturated (92%) + load-30 and could
+ * no longer boot guests — so nothing stopped new sessions landing on it. Cordon
+ * is a metadata flag the scheduler excludes (hostHealthGate), NOT
+ * state='draining' (which triggers cold-migration → MORE S3/NIC load mid-storm).
+ * It only stops NEW placement, and it self-heals.
+ *
+ *   CORDON:   disk usedPct > 90; OR a ready host with ≥2 sandboxes stuck
+ *             starting/provisioning (no internal_ip) past 90s that has ALSO
+ *             completed no boot in 10 min and has a healthy peer to fall back
+ *             on — see the two guards below for why both are required.
+ *   UNCORDON: a cordoned host that recovered — no stuck boots AND disk < 82
+ *             (hysteresis so it can't flap around the threshold).
+ *
+ * Exported so the predicate is driven against a real database rather than
+ * paraphrased: this decides where customer sandboxes are placed, and a cordon
+ * that fires wrongly withdraws the fleet from placement.
+ */
+export async function cordonUnhealthyHosts(): Promise<void> {
+  // Measured from THIS BOOT ATTEMPT, not from the row's age.
+  //
+  // s.created_at is when the sandbox was first created, which is not "how long
+  // this host has been trying to boot it", and the difference cordons healthy
+  // hosts:
+  //
+  //   - our own seed baker inserts builder rows as 'provisioning', host-pinned,
+  //     internal_ip NULL — and then waits 300s for them by design (a cold-boot
+  //     8 GiB image with a first-time CAS materialize from S3). The CP was
+  //     cordoning the host at 90s for work it is deliberately waiting 300s for.
+  //   - a re-homed boot retry sets state='provisioning', internal_ip=NULL on an
+  //     EXISTING row whose created_at is the original create time — already
+  //     older than 90s before the new host has done anything at all. Two of
+  //     those landing together cordoned a healthy receiving host instantly:
+  //     cordon contagion from a sick host to a good one.
+  //
+  // Anchored to the live host_command that is driving the boot, so the clock
+  // starts when THIS host picked the work up. A row with no live command is
+  // still counted on its own age — that is the genuinely orphaned case, and
+  // dropping it would blind the detector to the 2026-07-21 shape (boots slow,
+  // not failed; zero failed_start; every command inside its own window).
+  //
+  // Parameterised by host alias because the peer guard below has to ask the
+  // same question about a host's NEIGHBOURS, and two copies of this predicate
+  // would drift.
+  const stuckBootsFor = (host: SQL) => sql`(SELECT count(*) FROM ${sandboxes} s
+           WHERE s.host_id = ${host} AND s.deleted_at IS NULL
+             AND s.state IN ('starting','provisioning')
+             AND s.internal_ip IS NULL
+             AND COALESCE(
+                   (SELECT MAX(COALESCE(hc.picked_at, hc.created_at))
+                      FROM ${hostCommands} hc
+                     WHERE hc.sandbox_id = s.id
+                       AND hc.status IN ('pending','in_progress')),
+                   s.created_at) < NOW() - INTERVAL '90 seconds')::int`;
+  const stuckBootsExpr = stuckBootsFor(sql`h.id`);
+
+  // GUARD 1 — "can't boot guests" has to MEAN can't boot guests.
+  //
+  // stuck_boots is spawn QUEUE DEPTH, not host health. The host's own gates
+  // manufacture it by design (heavyOpsGate 2, cloneGate 4), so it rises with
+  // OFFERED LOAD: a create burst, a disk rebalance or a neighbouring backup
+  // storm produces it on a perfectly healthy machine. Measured on prod, 30
+  // days to 2026-08-13:
+  //
+  //   - 18 of the 21 slow_boot_cordon events had ZERO failed_start on that
+  //     host within ±15 minutes. The median cordon lasted 3m51s and the
+  //     reconciler cleared every one of them itself.
+  //   - overnight 2026-08-13 a disk rebalance (9 of the day's 12
+  //     rebalance_migrate landed in the 03:00 hour) slowed boots and cordoned
+  //     ALL THREE hosts — 03:02:23, 03:02:49, 03:04:24. All 90 sandbox.create
+  //     commands picked up in 02:55–03:15 finished status='done'; not one
+  //     failed. The three hosts had COMPLETED 11, 14 and 18 boots respectively
+  //     in the ten minutes before each was told it could not boot guests.
+  //   - the CP's own cgroup OOM kill at 2026-08-09 02:58:19 was followed at
+  //     03:01:48 by two hosts cordoned in the same statement, 67µs apart. The
+  //     control plane's death paged as a host fault.
+  //
+  // So require the host to be making NO progress. A machine that completed a
+  // boot in the last 10 minutes is demonstrably able to boot guests and is
+  // merely busy; cordoning it takes capacity away from a fleet that is already
+  // behind. Zero completions with ≥2 wedged is the 2026-07-21 shape, and that
+  // still cordons at 90s — exactly as fast as before.
+  //
+  // Only ops that make a guest LIVE count. sandbox.backup/stop/delete keep
+  // running on a host that cannot boot (10077 backups in 7 days on prod), so
+  // counting them would re-admit the very false positive this removes. An op
+  // missing from this list reads as less progress, i.e. it fails TOWARD
+  // cordoning — never toward missing a real fault.
+  const bootProgressExpr = sql`(SELECT count(*) FROM ${hostCommands} hc
+           WHERE hc.host_id = h.id
+             AND hc.op IN ('sandbox.create','sandbox.start','sandbox.restore_clone',
+                           'sandbox.restore_from_backup','sandbox.unarchive')
+             AND hc.status = 'done'
+             AND hc.finished_at > NOW() - INTERVAL '10 minutes')::int`;
+
+  // GUARD 2 — a cordon must never take the last placeable host.
+  //
+  // This is what makes a fleet-wide trip impossible rather than merely
+  // unlikely: a host is cordoned for slow boots only if some OTHER ready host
+  // is uncordoned, heartbeating, and NOT showing the same symptom. Read it
+  // backwards — if every host shows it at once, no host has such a peer and
+  // NONE are cordoned. A symptom the whole fleet shows simultaneously is
+  // evidence about the workload, the CAS/S3 path or the control plane, not
+  // about any one machine; it is evidence AGAINST a host defect. Same
+  // reasoning as isFleetWideBlackout above, which exists for this exact shape
+  // and which this path never consulted.
+  //
+  // It also closes the SEQUENTIAL drain, which is how the fleet actually
+  // reached zero on 2026-08-13. The cordon query skips already-cordoned hosts,
+  // so each host it cordoned vanished from its neighbours' view and the fleet
+  // emptied one host per cycle over two minutes. An already-cordoned host is
+  // not a healthy peer, so the last one always sees zero and is refused.
+  //
+  // Unlike isFleetWideBlackout this refuses on a ONE-host fleet too, and the
+  // asymmetry is deliberate: marking a lone host lost still moves its
+  // sandboxes somewhere (they restore from backup), whereas cordoning a lone
+  // host moves nothing — it converts slow boots into 503 "no capacity" and
+  // removes the only machine that could ever drain the queue.
+  const healthyPeersExpr = sql`(SELECT count(*) FROM ${hosts} p
+           WHERE p.id <> h.id
+             AND p.state = 'ready'
+             AND COALESCE(p.metadata->>'cordoned', '') <> 'true'
+             AND p.last_heartbeat > NOW() - INTERVAL '90 seconds'
+             AND ${stuckBootsFor(sql`p.id`)} < 2
+             AND ${regionScope(sql`p.region`)})::int`;
+
+  const cordoned = await db.execute(sql`
+    WITH health AS (
+      SELECT h.id, ${stuckBootsExpr} AS stuck_boots,
+             ${bootProgressExpr} AS boot_progress,
+             ${healthyPeersExpr} AS healthy_peers,
+             COALESCE((1 - (h.metadata->'diskUsage'->>'fsAvailBytes')::float
+                          / NULLIF((h.metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) AS disk_pct
+        FROM hosts h
+       WHERE h.state = 'ready'
+         AND (h.metadata->>'cordoned') IS DISTINCT FROM 'true'
+         AND ${regionScope(sql`h.region`)}
+    ), verdict AS (
+      SELECT *, (stuck_boots >= 2 AND boot_progress = 0 AND healthy_peers >= 1) AS slow_boot
+        FROM health
+    )
+    UPDATE hosts h
+       SET metadata = COALESCE(h.metadata, '{}'::jsonb) || jsonb_build_object(
+             'cordoned', 'true',
+             'cordonReason', CASE WHEN verdict.slow_boot THEN 'slow_boot' ELSE 'disk_pressure' END,
+             'cordonedAt', now()::text)
+      FROM verdict
+     WHERE h.id = verdict.id
+       -- The disk limb is untouched by the two guards above: >90% used is a
+       -- direct local resource fact, not a proxy for one, and hostHealthGate
+       -- already refuses placement at the same number independently.
+       AND (verdict.slow_boot OR verdict.disk_pct > 90)
+    RETURNING h.id, verdict.slow_boot, verdict.stuck_boots, verdict.disk_pct,
+              verdict.boot_progress, verdict.healthy_peers
+  `);
+  if ((cordoned as any[]).length) {
+    const { recordHostEvent } = await import('./hostEvents');
+    const { captureException } = await import('./observability');
+    for (const r of (cordoned as any[])) {
+      // Read back the limb the QUERY decided on. Recomputing it here is how
+      // the message and the action drift apart, which is the whole defect
+      // being fixed: the old text said "can't boot guests" for what was only
+      // ever a queue.
+      const slow = r.slow_boot === true;
+      const msg = slow
+        ? `host cordoned: ${r.stuck_boots} sandboxes wedged in starting/provisioning >90s and 0 boots completed here in 10 min — can't boot guests (${r.healthy_peers} healthy peer(s) still placeable)`
+        : `host cordoned: disk ${Math.round(Number(r.disk_pct))}% ≥ 90% hard-floor`;
+      console.warn(`[reconciler] CORDON host ${r.id} — ${msg} → excluded from new placement (self-heals)`);
+      recordHostEvent({
+        hostId: r.id,
+        kind: slow ? 'slow_boot_cordon' : 'disk_pressure_cordon',
+        severity: 'error',
+        message: msg,
+        context: {
+          stuckBoots: Number(r.stuck_boots),
+          diskPct: Number(r.disk_pct),
+          bootProgress: Number(r.boot_progress),
+          healthyPeers: Number(r.healthy_peers),
+        },
+      });
+      captureException(new Error(msg), { hostId: r.id, kind: slow ? 'slow_boot_cordon' : 'disk_pressure_cordon' } as any);
+    }
+  }
+  const uncordoned = await db.execute(sql`
+    WITH health AS (
+      SELECT h.id, ${stuckBootsExpr} AS stuck_boots,
+             COALESCE((1 - (h.metadata->'diskUsage'->>'fsAvailBytes')::float
+                          / NULLIF((h.metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) AS disk_pct,
+             (SELECT count(*) FROM host_events e
+               WHERE e.host_id = h.id AND e.kind = 'failed_start' AND e.severity = 'error'
+                 AND e.ts > NOW() - INTERVAL '10 minutes')::int AS recent_fails
+        FROM hosts h
+       WHERE h.state = 'ready'
+         AND (h.metadata->>'cordoned') = 'true'
+         -- A cgroup-isolation cordon is NOT ours to clear: disk and boot
+         -- health say nothing about whether pt-vms.slice is loaded. It is
+         -- lifted only by the host reporting vmSlice=true on a heartbeat
+         -- (see cgroupIsolationCordon in api/hosts.ts).
+         AND COALESCE(h.metadata->>'cordonReason', '') <> 'cgroup_isolation'
+         -- Nor is a hardware-reset cordon ours to clear. Disk and boot health
+         -- say nothing about a CPU throwing uncorrected cache errors, and
+         -- silicon does not heal. Cleared by an operator, after an RMA.
+         AND COALESCE(h.metadata->>'cordonReason', '') <> 'host_reset'
+         -- Nor a probation cordon, and for a subtle reason: this step clears
+         -- on the ABSENCE of failures, but a cordoned host is given no work,
+         -- so absence is guaranteed. It would lift probation having proven
+         -- nothing — precisely the false confidence that let the scheduler
+         -- load .125 seven seconds after it came back on 2026-08-05.
+         -- Probation is lifted only by verifyProbationHosts(), which boots a
+         -- real sandbox on the host and requires it to succeed.
+         AND COALESCE(h.metadata->>'cordonReason', '') <> 'probation'
+         -- Nor an edge cordon: boot health and disk say nothing about whether
+         -- the host's edge proxy answers on :80. It is lifted by the edge
+         -- probe in hostHealth.ts the moment the proxy responds again.
+         AND COALESCE(h.metadata->>'cordonReason', '') <> 'edge_down'
+         AND ${regionScope(sql`h.region`)}
+    )
+    UPDATE hosts h
+       SET metadata = (COALESCE(h.metadata, '{}'::jsonb) - 'cordoned' - 'cordonReason' - 'cordonedAt' - 'autoDrainedAt' - 'cordonAlertedAt')
+      FROM health
+     WHERE h.id = health.id
+       AND health.stuck_boots = 0
+       AND health.disk_pct < 82
+       AND health.recent_fails = 0
+    RETURNING h.id
+  `);
+  if ((uncordoned as any[]).length) {
+    const { recordHostEvent } = await import('./hostEvents');
+    for (const r of (uncordoned as any[])) {
+      console.log(`[reconciler] UNCORDON host ${r.id} — recovered (no stuck boots, disk < 82%) → back in scheduling`);
+      recordHostEvent({ hostId: r.id, kind: 'host_uncordoned', severity: 'info', message: 'cordoned host recovered → returned to scheduling' });
+    }
+  }
 }
 
 async function cycle(): Promise<void> {
@@ -1607,140 +1845,10 @@ async function cycle(): Promise<void> {
     }
   }
 
-  // 3.9) Host CORDON — the universal, symptom-based containment added after the
-  // 2026-07-21 archive storm. Every prior guardrail keyed on FAILURE events, but
-  // that host's boots were SLOW not FAILED (0 failed_start) and the cpu-refuse
-  // read 66.8% while it was disk-saturated (92%) + load-30 and could no longer
-  // boot guests — so nothing stopped new sessions landing on it. Cordon is a
-  // metadata flag the scheduler excludes (hostHealthGate), NOT state='draining'
-  // (which triggers cold-migration → MORE S3/NIC load mid-storm). It just stops
-  // NEW placement and self-heals.
-  //   CORDON:   a ready host with ≥2 sandboxes stuck starting/provisioning (no
-  //             internal_ip) past 90s → can't boot guests; OR disk usedPct > 90.
-  //   UNCORDON: a cordoned host that recovered — no stuck boots AND disk < 82
-  //             (hysteresis so it can't flap around the threshold).
-  {
-    // Measured from THIS BOOT ATTEMPT, not from the row's age.
-    //
-    // s.created_at is when the sandbox was first created, which is not "how long
-    // this host has been trying to boot it", and the difference cordons healthy
-    // hosts:
-    //
-    //   - our own seed baker inserts builder rows as 'provisioning', host-pinned,
-    //     internal_ip NULL — and then waits 300s for them by design (a cold-boot
-    //     8 GiB image with a first-time CAS materialize from S3). The CP was
-    //     cordoning the host at 90s for work it is deliberately waiting 300s for.
-    //   - a re-homed boot retry sets state='provisioning', internal_ip=NULL on an
-    //     EXISTING row whose created_at is the original create time — already
-    //     older than 90s before the new host has done anything at all. Two of
-    //     those landing together cordoned a healthy receiving host instantly:
-    //     cordon contagion from a sick host to a good one.
-    //
-    // Anchored to the live host_command that is driving the boot, so the clock
-    // starts when THIS host picked the work up. A row with no live command is
-    // still counted on its own age — that is the genuinely orphaned case, and
-    // dropping it would blind the detector to the 2026-07-21 shape (boots slow,
-    // not failed; zero failed_start; every command inside its own window).
-    const stuckBootsExpr = sql`(SELECT count(*) FROM ${sandboxes} s
-             WHERE s.host_id = h.id AND s.deleted_at IS NULL
-               AND s.state IN ('starting','provisioning')
-               AND s.internal_ip IS NULL
-               AND COALESCE(
-                     (SELECT MAX(COALESCE(hc.picked_at, hc.created_at))
-                        FROM ${hostCommands} hc
-                       WHERE hc.sandbox_id = s.id
-                         AND hc.status IN ('pending','in_progress')),
-                     s.created_at) < NOW() - INTERVAL '90 seconds')::int`;
-    const cordoned = await db.execute(sql`
-      WITH health AS (
-        SELECT h.id, ${stuckBootsExpr} AS stuck_boots,
-               COALESCE((1 - (h.metadata->'diskUsage'->>'fsAvailBytes')::float
-                            / NULLIF((h.metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) AS disk_pct
-          FROM hosts h
-         WHERE h.state = 'ready'
-           AND (h.metadata->>'cordoned') IS DISTINCT FROM 'true'
-           AND ${regionScope(sql`h.region`)}
-      )
-      UPDATE hosts h
-         SET metadata = COALESCE(h.metadata, '{}'::jsonb) || jsonb_build_object(
-               'cordoned', 'true',
-               'cordonReason', CASE WHEN health.stuck_boots >= 2 THEN 'slow_boot' ELSE 'disk_pressure' END,
-               'cordonedAt', now()::text)
-        FROM health
-       WHERE h.id = health.id
-         AND (health.stuck_boots >= 2 OR health.disk_pct > 90)
-      RETURNING h.id, health.stuck_boots, health.disk_pct
-    `);
-    if ((cordoned as any[]).length) {
-      const { recordHostEvent } = await import('./hostEvents');
-      const { captureException } = await import('./observability');
-      for (const r of (cordoned as any[])) {
-        const slow = Number(r.stuck_boots) >= 2;
-        const msg = slow
-          ? `host cordoned: ${r.stuck_boots} sandboxes stuck starting/provisioning >90s — can't boot guests`
-          : `host cordoned: disk ${Math.round(Number(r.disk_pct))}% ≥ 90% hard-floor`;
-        console.warn(`[reconciler] CORDON host ${r.id} — ${msg} → excluded from new placement (self-heals)`);
-        recordHostEvent({
-          hostId: r.id,
-          kind: slow ? 'slow_boot_cordon' : 'disk_pressure_cordon',
-          severity: 'error',
-          message: msg,
-          context: { stuckBoots: Number(r.stuck_boots), diskPct: Number(r.disk_pct) },
-        });
-        captureException(new Error(msg), { hostId: r.id, kind: slow ? 'slow_boot_cordon' : 'disk_pressure_cordon' } as any);
-      }
-    }
-    const uncordoned = await db.execute(sql`
-      WITH health AS (
-        SELECT h.id, ${stuckBootsExpr} AS stuck_boots,
-               COALESCE((1 - (h.metadata->'diskUsage'->>'fsAvailBytes')::float
-                            / NULLIF((h.metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) AS disk_pct,
-               (SELECT count(*) FROM host_events e
-                 WHERE e.host_id = h.id AND e.kind = 'failed_start' AND e.severity = 'error'
-                   AND e.ts > NOW() - INTERVAL '10 minutes')::int AS recent_fails
-          FROM hosts h
-         WHERE h.state = 'ready'
-           AND (h.metadata->>'cordoned') = 'true'
-           -- A cgroup-isolation cordon is NOT ours to clear: disk and boot
-           -- health say nothing about whether pt-vms.slice is loaded. It is
-           -- lifted only by the host reporting vmSlice=true on a heartbeat
-           -- (see cgroupIsolationCordon in api/hosts.ts).
-           AND COALESCE(h.metadata->>'cordonReason', '') <> 'cgroup_isolation'
-           -- Nor is a hardware-reset cordon ours to clear. Disk and boot health
-           -- say nothing about a CPU throwing uncorrected cache errors, and
-           -- silicon does not heal. Cleared by an operator, after an RMA.
-           AND COALESCE(h.metadata->>'cordonReason', '') <> 'host_reset'
-           -- Nor a probation cordon, and for a subtle reason: this step clears
-           -- on the ABSENCE of failures, but a cordoned host is given no work,
-           -- so absence is guaranteed. It would lift probation having proven
-           -- nothing — precisely the false confidence that let the scheduler
-           -- load .125 seven seconds after it came back on 2026-08-05.
-           -- Probation is lifted only by verifyProbationHosts(), which boots a
-           -- real sandbox on the host and requires it to succeed.
-           AND COALESCE(h.metadata->>'cordonReason', '') <> 'probation'
-           -- Nor an edge cordon: boot health and disk say nothing about whether
-           -- the host's edge proxy answers on :80. It is lifted by the edge
-           -- probe in hostHealth.ts the moment the proxy responds again.
-           AND COALESCE(h.metadata->>'cordonReason', '') <> 'edge_down'
-           AND ${regionScope(sql`h.region`)}
-      )
-      UPDATE hosts h
-         SET metadata = (COALESCE(h.metadata, '{}'::jsonb) - 'cordoned' - 'cordonReason' - 'cordonedAt' - 'autoDrainedAt' - 'cordonAlertedAt')
-        FROM health
-       WHERE h.id = health.id
-         AND health.stuck_boots = 0
-         AND health.disk_pct < 82
-         AND health.recent_fails = 0
-      RETURNING h.id
-    `);
-    if ((uncordoned as any[]).length) {
-      const { recordHostEvent } = await import('./hostEvents');
-      for (const r of (uncordoned as any[])) {
-        console.log(`[reconciler] UNCORDON host ${r.id} — recovered (no stuck boots, disk < 82%) → back in scheduling`);
-        recordHostEvent({ hostId: r.id, kind: 'host_uncordoned', severity: 'info', message: 'cordoned host recovered → returned to scheduling' });
-      }
-    }
-  }
+  // 3.9) Host CORDON / UNCORDON. Exported and driven from here so the predicate
+  // can be exercised against a real database rather than paraphrased.
+  await cordonUnhealthyHosts();
+
 
     // 1.6b) HARDWARE-RESET CONTAINMENT — cordon, then self-offload.
     //

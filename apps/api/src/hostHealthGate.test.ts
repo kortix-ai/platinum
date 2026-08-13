@@ -104,19 +104,29 @@ test('scheduler wires the over-provision guard into NEW placement only, not resu
 
 test('reconciler cordon: symptom-based, metadata-flag (not drain), self-healing', () => {
   const SRC = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8');
-  const i = SRC.indexOf('Host CORDON');
-  expect(i, 'cordon step present in cycle()').toBeGreaterThan(-1);
-  // Bound the slice to exactly the SYMPTOM-BASED cordon step. It ends where the
-  // hardware-reset containment (§1.6b) begins — that step deliberately DOES
-  // drain, and conflating the two is the whole point of this boundary.
-  const hwReset = SRC.indexOf('1.6b) HARDWARE-RESET CONTAINMENT', i);
-  const backup = SRC.indexOf('3.6) Continuous backup', i);
-  const end = [hwReset, backup].filter((x) => x > i).sort((a, b) => a - b)[0] ?? i + 3800;
-  const seg = SRC.slice(i, end);
+  const i = SRC.indexOf('§3.9 Host CORDON');
+  expect(i, 'cordon step present').toBeGreaterThan(-1);
+  // Bound the slice to exactly the SYMPTOM-BASED cordon step, which is now its
+  // own exported function ending where cycle() begins. The hardware-reset
+  // containment (§1.6b) stays outside it — that step deliberately DOES drain,
+  // and conflating the two is the whole point of this boundary.
+  const end = SRC.indexOf('async function cycle(', i);
+  expect(end, 'cordon step precedes cycle()').toBeGreaterThan(i);
+  // Comments are prose, not behaviour: a claim in a WHY block must never be
+  // able to satisfy a source guard. This step's comments quote its own SQL.
+  const seg = SRC.slice(i, end).split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
   // slow-boot symptom: ≥2 sandboxes stuck starting/provisioning with no ip past 90s
   expect(seg).toContain("s.state IN ('starting','provisioning')");
   expect(seg).toContain('internal_ip IS NULL');
-  expect(/stuck_boots >= 2 OR[\s\S]*disk_pct > 90/.test(seg)).toBe(true);
+  // Both limbs still cordon…
+  expect(seg).toContain('verdict.slow_boot OR verdict.disk_pct > 90');
+  // …but the slow-boot limb may no longer fire on queue depth alone. It is
+  // spawn QUEUE DEPTH, which the host's own gates manufacture, so on prod it
+  // cordoned hosts that had just completed 11/14/18 boots and — being
+  // fleet-correlated — took all three hosts out of placement on 2026-08-13.
+  // "Can't boot guests" now requires the host to be completing NO boots, and a
+  // placeable peer must remain or the cordon is refused.
+  expect(/stuck_boots >= 2 AND boot_progress = 0 AND healthy_peers >= 1/.test(seg)).toBe(true);
   // A SYMPTOM cordon is a metadata flag, NOT a drain: slow boots and disk
   // pressure mean the host is already struggling, and cold-migrating off it
   // would add MORE load to the thing that is failing. It also self-heals, so
