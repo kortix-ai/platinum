@@ -22,7 +22,16 @@ import { gather, readConfig, evaluate, markCordonsAnnounced, markBuildFailuresAn
 let pg: ReturnType<typeof postgres> | null = null;
 
 beforeAll(async () => { if (DB_READY) pg = intPg(); });
-afterAll(async () => { if (pg) await pg.end(); });
+afterAll(async () => {
+  if (!pg) return;
+  // The restorable-destroyed fixtures below own an org + template; drop them so
+  // the shared dev DB does not accumulate a fixture the next suite treats as live.
+  await pg`DELETE FROM sandbox_deletions WHERE sandbox_id LIKE ${'sbx_rdestroyed_%'}`;
+  await pg`DELETE FROM sandboxes WHERE id LIKE ${'sbx_rdestroyed_%'}`;
+  if (rdTpl) await pg`DELETE FROM templates WHERE id = ${rdTpl}`;
+  if (rdOrg) await cleanupOrg(pg, rdOrg);
+  await pg.end();
+});
 
 dbTest('every check executes against real Postgres', async () => {
   const g = await gather(pg!, readConfig({}));
@@ -668,5 +677,120 @@ dbTest('a longer backup_interval_min scales the threshold instead of paging hour
     expect((await gather(pg!, readConfig({}))).metrics.staleBackups).toBe(before + 1);
   } finally {
     await dropFixture(f);
+  }
+});
+
+// ── 2026-08-12: the platform destroyed recoverable customer data and nothing ──
+// ── paged. The alert that closes that, and the trap it had to step around.  ──
+//
+// sbx_01KZP370WDB8DGYNAQM1B875VR — a live customer sandbox, 14 clean start/stop
+// cycles, 9 completed backups over two days, parked by its owner at 08:03:51 —
+// was deleted by the reconciler at 09:31:34 with cause 'reconcile: stuck
+// starting, guest dead', while holding a COMPLETED 4.87 GB backup that was still
+// in S3 the next day. Every check above stayed green, because nothing was
+// unhealthy. A customer asked us about it thirty hours later.
+//
+// These fixtures write the tombstone as a real UPDATE of deleted_at, because
+// sandbox_deletions is written by a TRIGGER on the NULL → NOT NULL edge
+// (migration 0038). An INSERT of a pre-deleted row would leave no ledger row and
+// would test the query against data production never produces.
+const RD = 'sbx_rdestroyed_';
+let rdOrg = '', rdTpl = '';
+
+async function rdSandbox(o: { suffix: string; cause: string | null; backup: boolean; state?: string }): Promise<string> {
+  if (!rdOrg) { rdOrg = await makeOrg(pg!); rdTpl = await makeTemplate(pg!); }
+  const id = `${RD}${o.suffix}_${Date.now()}`;
+  await pg!`INSERT INTO sandboxes (id, org_id, template_id, state, cpu, ram_mb, disk_gb, created_at)
+            VALUES (${id}, ${rdOrg}, ${rdTpl}, ${o.state ?? 'failed-start'}, 1, 512, 2, now())`;
+  await pg!`UPDATE sandboxes
+               SET backup_state  = ${o.backup ? 'completed' : null},
+                   backup_s3_key = ${o.backup ? `prod/backups/${id}.tar.zst` : null},
+                   error_message = ${o.cause}
+             WHERE id = ${id}`;
+  await pg!`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE id = ${id}`;
+  return id;
+}
+
+async function rdCleanup() {
+  await pg!`DELETE FROM sandbox_deletions WHERE sandbox_id LIKE ${RD + '%'}`;
+  await pg!`DELETE FROM sandbox_billing_watermark WHERE sandbox_id LIKE ${RD + '%'}`;
+  await pg!`DELETE FROM sandboxes WHERE id LIKE ${RD + '%'}`;
+}
+
+dbTest('ONE sandbox destroyed with a live backup pages — and names itself', async () => {
+  await rdCleanup();
+  const before = (await gather(pg!, readConfig({}))).metrics.restorableDestroyed;
+  const id = await rdSandbox({ suffix: 'incident', cause: 'reconcile: stuck starting, guest dead', backup: true });
+  try {
+    const g = await gather(pg!, readConfig({}));
+    expect(g.failed, 'the query must type-check against the real schema').toEqual([]);
+    expect(g.metrics.restorableDestroyed, 'one destruction is one incident').toBe(before + 1);
+    expect(g.destroyedDetail, 'the page must name the sandbox').toContain(id);
+    expect(g.destroyedDetail, 'and the recorded cause').toContain('stuck starting, guest dead');
+
+    const a = evaluate(g.metrics, readConfig({}), Number.MAX_SAFE_INTEGER, g.cordonedDetail, g.destroyedDetail);
+    expect(a.map((x) => x.key)).toContain('restorable_destroyed');
+    expect(a.find((x) => x.key === 'restorable_destroyed')!.severity).toBe('critical');
+  } finally {
+    await rdCleanup();
+  }
+});
+
+dbTest('an ordinary USER delete of a backed-up sandbox does NOT page', async () => {
+  // 743 user deletes in the ledger, 162 of them holding a completed backup.
+  // Paging on those is paging on people using the product.
+  await rdCleanup();
+  const before = (await gather(pg!, readConfig({}))).metrics.restorableDestroyed;
+  const id = await rdSandbox({ suffix: 'userdel', cause: null, backup: true, state: 'stopped' });
+  try {
+    const g = await gather(pg!, readConfig({}));
+    // The DELTA, not the absolute: this suite shares a database and other
+    // fixtures may legitimately be in the window. What must hold is that OUR
+    // user delete adds nothing — neither to the count nor to the page body.
+    expect(g.metrics.restorableDestroyed, 'a user deleting their own sandbox is not an incident').toBe(before);
+    expect(g.destroyedDetail, 'and it is never named in the page').not.toContain(id);
+  } finally {
+    await rdCleanup();
+  }
+});
+
+dbTest('the auto_delete_days RETENTION sweep does NOT page — the trap this check had to avoid', async () => {
+  // THE ADJACENT-ALERT TRAP, caught with data before it shipped. The obvious
+  // predicate — had_backup AND a non-empty error_message — matches 18 rows over
+  // the ledger's whole life (2026-08-01 22:05 → 2026-08-13), and TWELVE of them
+  // are this: an archived sandbox whose customer-configured auto_delete_days
+  // expired, still carrying a stale error_message from some earlier failure. In
+  // the last 24 hours the naive predicate matched 6 and the true one matched 0.
+  // It would have paged six times on its first day for a retention policy
+  // working correctly, and been muted inside a week.
+  //
+  // prev_state='archived' is exactly that sweep and nothing else: all 54 ledger
+  // rows carrying it were written by that one statement, which has never written
+  // any other prev_state.
+  await rdCleanup();
+  const before = (await gather(pg!, readConfig({}))).metrics.restorableDestroyed;
+  await rdSandbox({
+    suffix: 'retention', backup: true, state: 'archived',
+    cause: 'read stop-meta: open /var/platinum/data/vms/…/stop.json: no such file or directory' });
+  try {
+    const g = await gather(pg!, readConfig({}));
+    expect(g.metrics.restorableDestroyed, 'a customer-configured retention expiring is not us destroying data')
+      .toBe(before);
+  } finally {
+    await rdCleanup();
+  }
+});
+
+dbTest('a system-destroyed sandbox with NO backup does not page — there was nothing to keep', async () => {
+  // 76 of the 78 system-destroyed rows on prod hold nothing recoverable, mostly
+  // creates that never booted. That is a reliability problem, not a data-loss
+  // one, and other checks in this file already own it.
+  await rdCleanup();
+  const before = (await gather(pg!, readConfig({}))).metrics.restorableDestroyed;
+  await rdSandbox({ suffix: 'nobackup', cause: 'reconcile: creating cmd terminal', backup: false });
+  try {
+    expect((await gather(pg!, readConfig({}))).metrics.restorableDestroyed).toBe(before);
+  } finally {
+    await rdCleanup();
   }
 });

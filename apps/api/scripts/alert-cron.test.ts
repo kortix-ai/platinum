@@ -154,6 +154,70 @@ describe('evaluate', () => {
     expect(a.map(x => x.key)).toEqual(['user_denied']);
     expect(a[0].message).toContain('REFUSED');
   });
+
+  // ── 2026-08-12: the platform destroyed recoverable customer data, silently ──
+  //
+  // The reconciler deleted sbx_01KZP370WDB8DGYNAQM1B875VR at 09:31:34 while it
+  // held a completed 4.87 GB backup. Every check in this file stayed green,
+  // because nothing was unhealthy — the platform was working exactly as written.
+  // A customer told us thirty hours later.
+  describe('restorable data destroyed by the platform', () => {
+    test('ONE occurrence pages — this is not a threshold situation', () => {
+      // Six occurrences in the twelve days the ledger has existed, and the
+      // incident that prompted this was a single sandbox. Any "2 or more"
+      // version of this check would have stayed silent for it.
+      expect(evaluate({ ...zero, restorableDestroyed: 0 }, cfg)).toHaveLength(0);
+      const a = evaluate({ ...zero, restorableDestroyed: 1 }, cfg);
+      expect(a.map(x => x.key)).toEqual(['restorable_destroyed']);
+      expect(a[0].severity).toBe('critical');
+      expect(a[0].count).toBe(1);
+    });
+
+    test('the message states exactly what was measured, and the deadline', () => {
+      // This repo's recurring alert defect is a page that measures something
+      // ADJACENT to what it names, leaving the reader to go and find out what
+      // actually happened. Everything needed to act is in the text: how many,
+      // which sandbox and org, the recorded cause, that a completed backup
+      // existed, how to put it back, and when that stops being possible.
+      const detail = 'sbx_01KZP370WDB8DGYNAQM1B875VR (org_01KVE121TXMT2H3JW4RAETZ3FV, reconcile: stuck starting, guest dead)';
+      const m = evaluate({ ...zero, restorableDestroyed: 1 }, cfg, Number.MAX_SAFE_INTEGER, '', detail)[0].message;
+      expect(m, 'how many').toContain('1 sandbox(es)');
+      expect(m, 'that WE did it, not a user').toContain('DESTROYED BY THE PLATFORM');
+      expect(m, 'that a completed backup existed').toContain('COMPLETED backup');
+      expect(m, 'which sandbox').toContain('sbx_01KZP370WDB8DGYNAQM1B875VR');
+      expect(m, 'which org').toContain('org_01KVE121TXMT2H3JW4RAETZ3FV');
+      expect(m, 'the recorded cause').toContain('reconcile: stuck starting, guest dead');
+      expect(m, 'how to undo it').toContain('/restore-from-backup');
+      expect(m, 'that recovery expires').toContain('90 days');
+    });
+
+    test('with no detail the page still says what happened', () => {
+      // The detail query is a separate check and can degrade on its own; the
+      // count must never page as a bare number with no explanation.
+      const m = evaluate({ ...zero, restorableDestroyed: 2 }, cfg)[0].message;
+      expect(m).toContain('2 sandbox(es)');
+      expect(m).toContain('detail unavailable');
+    });
+
+    test('it fires with every other metric healthy', () => {
+      // The reason it exists. Hosts fine, queues empty, disk fine — and we just
+      // deleted a customer's restorable sandbox.
+      expect(evaluate({ ...zero, restorableDestroyed: 1 }, cfg).map(x => x.key))
+        .toEqual(['restorable_destroyed']);
+    });
+
+    test('a second occurrence is WORSE and re-pages; the same one does not', () => {
+      // The re-notify gate is what keeps a one-per-hour reminder from becoming a
+      // two-minute drumbeat, and what makes a NEW destruction news immediately.
+      const first = evaluate({ ...zero, restorableDestroyed: 1 }, cfg);
+      const s1 = decideDeliveries(first, {}, 1_000_000);
+      expect(s1.send.map(a => a.key)).toEqual(['restorable_destroyed']);
+      const same = decideDeliveries(first, s1.next, 1_060_000);
+      expect(same.send, 'the same destruction is not new information').toEqual([]);
+      const more = decideDeliveries(evaluate({ ...zero, restorableDestroyed: 2 }, cfg), s1.next, 1_120_000);
+      expect(more.send.map(a => a.key), 'a second sandbox destroyed IS').toEqual(['restorable_destroyed']);
+    });
+  });
 });
 
 describe('formatPayload', () => {
@@ -186,7 +250,7 @@ const CHECK_KEYS = [
   'stuckProvisioning', 'silentHosts', 'readyHosts', 'cpSamplerStaleSec', 'queueBacklog', 'failedCommands', 'fullHosts',
   'fleetSlots', 'hostErrorSpike', 'recurringFailure', 'cordonedOrDiskCrit', 'diskCritical',
   'cordonedDetail', 'failedBuilds', 'userFacingDenials', 'hostVmLoss', 'ourDbConns',
-  'staleBackups',
+  'staleBackups', 'restorableDestroyed', 'destroyedDetail',
 ] as const;
 function makeSql(script: Outcome[], fallback: Outcome = 'ok') {
   const calls: string[] = [];

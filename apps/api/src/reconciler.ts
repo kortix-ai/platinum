@@ -50,6 +50,7 @@ import { auditRaw } from './audit';
 import { finalizeInterval, isComputeState } from './billingFinalize';
 import type { GateFlags } from './billingGate';
 import { sweepTierUpgrades } from './tierUpgrade';
+import { RESTORABLE } from './destruction';
 
 const CYCLE_MS = 10_000;   // 10s cycle. Capacity recompute needs to be fast under churn —
                             // 30s left a 503 window between bursts in the burst-e2e test.
@@ -317,6 +318,141 @@ async function reapS3Keys(keys: string[]): Promise<void> {
     catch (e: any) { fail++; console.warn(`[reconciler] s3-reap ${key}: ${e?.message ?? e}`); }
   }
   if (ok || fail) console.log(`[reconciler] s3-reap: ${ok} ok, ${fail} failed`);
+}
+
+// ── The purge must not outrun recovery ───────────────────────────────────────
+//
+// On 2026-08-12 09:31:34 the stuck-starting reaper tombstoned
+// sbx_01KZP370WDB8DGYNAQM1B875VR while it held a COMPLETED 4.87 GB backup
+// (prod/backups/…, taken 07:48:13, still in S3 on 08-13). The row is fully
+// recoverable — POST /v1/sandboxes/:id/restore-from-backup puts it back — but
+// only until purgeSoftDeletedSandboxes() below reaps the object at 30 days. At
+// that moment a recoverable incident becomes a permanent one, and NOTHING in
+// the purge ever looked at backup_s3_key.
+//
+// So a tombstone the PLATFORM wrote keeps its S3 objects for 90 days instead of
+// 30. Deliberately not "exempt everything": that is an unbounded storage leak.
+// The exemption is bounded three ways, all measured read-only on prod
+// 2026-08-13 16:45 UTC:
+//
+//   1. 3× the normal window, not forever. 90 days, then the row purges exactly
+//      as it does today.
+//   2. Only SYSTEM-destroyed rows (below), never a user delete or a
+//      customer-configured retention: 78 of 2 698 soft-deleted rows.
+//   3. Only rows that still hold something a restore could use: 2 of those 78.
+//      The other 76 carry no completed backup and no archive — creates that
+//      never booted. Retaining those buys nothing and costs storage.
+//
+// Retained set at that moment: 2 rows, 1 923 MB, against the 2 421 GB held by
+// all soft-deleted rows. The stable figure is the ledger's, because it is
+// append-only and does not move while a recovery is in flight: 6 qualifying
+// tombstones in the twelve days sandbox_deletions has existed, 0.60/day, so a
+// 90-day window steady-states around 54 rows — ≤265 GB at the size of the
+// incident's own backup, and that rate is the PRE-FIX one. Counted and logged
+// every pass so the number stays visible instead of becoming a slow leak.
+
+/** Objects a restore could still use: a completed backup, or an archive — the
+ *  archived rootfs lives ONLY in S3, so reaping it is the same permanent loss.
+ *  RESTORABLE is imported from destruction.ts, not re-written: the sweep learned
+ *  this guard on 2026-08-01, a second copy here is exactly how the two drift
+ *  apart, and #628 made that one definition the thing every destroying path
+ *  must reach for. */
+const RECOVERABLE = sql`(${RESTORABLE} OR archive_s3_key IS NOT NULL)`;
+
+/** The tombstone was written by the platform, not asked for by a user.
+ *
+ *  sandbox_deletions (migration 0038) is a TRIGGER-written ledger on the
+ *  deleted_at NULL→NOT NULL edge, so it sees every writer — request handlers,
+ *  reconciler sweeps, hand-run psql. Verified before relying on it: of the 953
+ *  sandboxes soft-deleted since the trigger shipped (2026-08-01 22:05:28 UTC),
+ *  953 have a ledger row and 0 do not. An exemption keyed on a ledger with
+ *  holes would silently fail to protect the paths that fall through them.
+ *
+ *  error_message is the system tell — a user delete leaves it empty.
+ *
+ *  prev_state='archived' is EXCLUDED, and that exclusion is the whole reason
+ *  this predicate is not the one-liner it looks like it should be. The
+ *  auto_delete_days retention sweep tombstones archived rows, and those rows
+ *  carry whatever error_message was last written to them — stale, from an old
+ *  failure, nothing to do with why they were deleted. Measured: all 54 ledger
+ *  rows with prev_state='archived' were written by that ONE statement, and that
+ *  statement has never produced any other prev_state. A customer-configured
+ *  retention expiring is not the platform destroying data. Folding it in would
+ *  retain 12 rows / 87 GB instead of 2 rows / 1 923 MB — 45× the storage for
+ *  zero recovery value — and would have paged 6 times in 24 hours for a policy
+ *  working correctly. */
+const SYSTEM_DESTROYED = sql`EXISTS (
+  SELECT 1 FROM sandbox_deletions d
+   WHERE d.sandbox_id = sandboxes.id
+     AND COALESCE(d.error_message, '') <> ''
+     AND d.prev_state IS DISTINCT FROM 'archived')`;
+
+/** Rows whose objects the exemption is holding past the ordinary 30 days, so
+ *  the retained set is countable in one query from anywhere. */
+export const HELD_FROM_PURGE = sql`(
+  deleted_at IS NOT NULL
+  AND deleted_at < NOW() - INTERVAL '30 days'
+  AND ${RECOVERABLE} AND ${SYSTEM_DESTROYED})`;
+
+/** The ordinary retention, and the bounded extension. Hardcoded, not knobs: a
+ *  tunable here is a tunable that gets set to 0 during an incident. */
+export const PURGE_DAYS = 30;
+export const PURGE_DAYS_SYSTEM_DESTROYED = 90;
+
+/**
+ * Hard-delete sandbox rows past their retention and reap the S3 objects they
+ * were the last pointer to. billing_events keeps the per-sandbox usage row
+ * independently. Keys are captured in the RETURNING clause because once the row
+ * is gone we have no way to find the objects, and S3 reaps nothing on its own.
+ *
+ * Retention is 30 days, except for a tombstone the PLATFORM wrote on a row that
+ * still holds recoverable data (RECOVERABLE / SYSTEM_DESTROYED above) — those
+ * get 90, so an incident a customer reports thirty hours later (2026-08-12) is
+ * still recoverable when someone gets to it.
+ */
+export async function purgeSoftDeletedSandboxes(): Promise<{ purged: number; held: number }> {
+  const reapedSbxs = await db.execute(sql`
+    DELETE FROM ${sandboxes}
+     WHERE deleted_at IS NOT NULL
+       AND deleted_at < NOW() - (CASE WHEN ${RECOVERABLE} AND ${SYSTEM_DESTROYED}
+                                      THEN make_interval(days => ${PURGE_DAYS_SYSTEM_DESTROYED})
+                                      ELSE make_interval(days => ${PURGE_DAYS}) END)
+     RETURNING id,
+               archive_s3_key, backup_s3_key,
+               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key
+  `);
+  if ((reapedSbxs as any[]).length > 100) {
+    console.log(`[reconciler] purged ${(reapedSbxs as any[]).length} soft-deleted sandboxes (>${PURGE_DAYS}d)`);
+  }
+  // The retained set, COUNTED. An exemption nobody can see the size of is how a
+  // storage leak starts; this makes it one grep. Bytes are the sandbox's own
+  // recorded object sizes, not an estimate.
+  const heldRows = await db.execute(sql`
+    SELECT count(*)::int AS n,
+           COALESCE(SUM(COALESCE(backup_size_bytes, 0) + COALESCE(archived_size_bytes, 0)), 0)::bigint AS bytes
+      FROM ${sandboxes} WHERE ${HELD_FROM_PURGE}`);
+  const heldN = Number((heldRows as any[])[0]?.n ?? 0);
+  if (heldN > 0) {
+    const gb = (Number((heldRows as any[])[0]?.bytes ?? 0) / 1e9).toFixed(1);
+    console.log(`[reconciler] purge: holding back ${heldN} system-destroyed sandbox(es) past ${PURGE_DAYS}d (${gb} GB) — `
+      + `restorable via POST /v1/sandboxes/:id/restore-from-backup until ${PURGE_DAYS_SYSTEM_DESTROYED}d, then purged for good`);
+  }
+  const s3Keys: string[] = [];
+  for (const r of (reapedSbxs as any[])) {
+    if (r.archive_s3_key) s3Keys.push(r.archive_s3_key as string);
+    if (r.backup_s3_key)  s3Keys.push(r.backup_s3_key as string);
+    // Cross-host fast-resume snap pointers. The MANIFESTS are per-sandbox and
+    // orphan immediately when the sandbox row is hard-deleted. The CHUNKS they
+    // reference are shared across sandboxes (CAS keyed by content hash), so
+    // deleting them here would silently break other sandboxes' snap restores —
+    // that's why we only reap the manifests + sidecar. Chunk-level GC is a
+    // separate sweeper (refcount walk).
+    if (r.snap_refs_rootfs_key)  s3Keys.push(r.snap_refs_rootfs_key  as string);
+    if (r.snap_refs_mem_key)     s3Keys.push(r.snap_refs_mem_key     as string);
+    if (r.snap_refs_sidecar_key) s3Keys.push(r.snap_refs_sidecar_key as string);
+  }
+  if (s3Keys.length) void reapS3Keys(s3Keys);
+  return { purged: (reapedSbxs as any[]).length, held: heldN };
 }
 
 export function startReconciler(): void {
@@ -1561,39 +1697,7 @@ async function cycle(): Promise<void> {
       console.warn(`[reconciler] audit retention err: ${e?.message ?? e}`);
     }
 
-    // sandboxes: hard-delete rows soft-deleted > 30 days. billing_events
-    // keeps the per-sandbox usage row independently. Capture S3 keys before
-    // DELETE so we can reap the corresponding archive/backup objects — once
-    // the row is gone we have no way to find them, and S3 doesn't reap
-    // anything on its own.
-    const reapedSbxs = await db.execute(sql`
-      DELETE FROM ${sandboxes}
-       WHERE deleted_at IS NOT NULL
-         AND deleted_at < NOW() - INTERVAL '30 days'
-       RETURNING id,
-                 archive_s3_key, backup_s3_key,
-                 snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key
-    `);
-    if ((reapedSbxs as any[]).length > 100) {
-      console.log(`[reconciler] purged ${(reapedSbxs as any[]).length} soft-deleted sandboxes (>30d)`);
-    }
-    const s3Keys: string[] = [];
-    for (const r of (reapedSbxs as any[])) {
-      if (r.archive_s3_key) s3Keys.push(r.archive_s3_key as string);
-      if (r.backup_s3_key)  s3Keys.push(r.backup_s3_key as string);
-      // Cross-host fast-resume snap pointers. The MANIFESTS are
-      // per-sandbox and orphan immediately when the sandbox row is
-      // hard-deleted. The CHUNKS they reference are shared across
-      // sandboxes (CAS keyed by content hash), so deleting them here
-      // would silently break other sandboxes' snap restores — that's
-      // why we only reap the manifests + sidecar. Chunk-level GC is
-      // a separate sweeper (refcount walk) — out of scope for the
-      // per-sandbox reaper below.
-      if (r.snap_refs_rootfs_key)  s3Keys.push(r.snap_refs_rootfs_key  as string);
-      if (r.snap_refs_mem_key)     s3Keys.push(r.snap_refs_mem_key     as string);
-      if (r.snap_refs_sidecar_key) s3Keys.push(r.snap_refs_sidecar_key as string);
-    }
-    if (s3Keys.length) void reapS3Keys(s3Keys);
+    await purgeSoftDeletedSandboxes();
 
     // failed-start: a tighter TTL on terminal-failure rows. The general 30 d
     // sweep above still applies, but failed-start rows have no UX value past

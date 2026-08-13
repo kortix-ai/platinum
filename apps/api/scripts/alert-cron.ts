@@ -181,6 +181,16 @@ export interface Metrics {
   // failed: every existing check was green and correct, and the data was
   // unprotected anyway.
   staleBackups: number;
+  // Added 2026-08-13. Every check above watches whether the platform is HEALTHY.
+  // None watched whether the platform DESTROYED CUSTOMER DATA — and on
+  // 2026-08-12 09:31:34 it did: the reconciler's stuck-starting reaper deleted
+  // sbx_01KZP370WDB8DGYNAQM1B875VR while it held a completed 4.87 GB backup, and
+  // every other check stayed green because nothing was unhealthy. We found out
+  // when the customer asked, thirty hours later.
+  //
+  // Counts sandboxes the platform tombstoned while a completed backup existed
+  // for them. Not a threshold metric: one is an incident.
+  restorableDestroyed: number;
 }
 
 // How old the newest off-host copy of a RUNNING sandbox may get before it is an
@@ -265,13 +275,16 @@ export function dbUnreachableAlert(detail: string): Alert {
 // cordonedDetail is context, not a metric: it is the human-readable 'ip (reason)'
 // list that makes the cordon page actionable at a glance. Metrics stays strictly
 // numeric so every value in it is threshold-comparable.
-type CheckKey = keyof Metrics | 'cordonedDetail';
+type CheckKey = keyof Metrics | 'cordonedDetail' | 'destroyedDetail';
 
 export interface GatherResult {
   metrics: Metrics;
   failed: CheckKey[];
   total: number;
   cordonedDetail: string;
+  /** 'sbx_… (org_…, cause)' for each sandbox in restorableDestroyed. Same role
+   *  as cordonedDetail: the page must name what it is talking about. */
+  destroyedDetail: string;
   /** The check keys, in the exact order their queries were issued. The unit
    *  suite scripts a fake `sql` whose Nth call is the Nth check, so it needs
    *  this to bind scripted rows to metrics BY NAME. Without it, inserting a
@@ -570,12 +583,67 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
           AND COALESCE(last_backup_at, created_at) < now() - make_interval(mins =>
                 GREATEST(${BACKUP_STALE_MIN}::int,
                          backup_interval_min * ${BACKUP_STALE_INTERVAL_MULTIPLE}::int))`],
+
+    // ── WE DESTROYED RECOVERABLE CUSTOMER DATA ───────────────────────────────
+    //
+    // The exact condition, not a proxy for it: a sandbox_deletions row whose
+    // had_backup is true (the trigger froze "a completed backup existed" at the
+    // instant of the tombstone, so it stays answerable after the S3 object is
+    // gone) written by a path that was NOT a user asking.
+    //
+    // Nothing paged on 2026-08-12 when the reconciler deleted
+    // sbx_01KZP370WDB8DGYNAQM1B875VR — 4.87 GB backup, 14 clean start/stop
+    // cycles, parked by the customer 88 minutes earlier. A customer told us,
+    // thirty hours later.
+    //
+    // THE PREDICATE IS NARROWER THAN IT LOOKS, AND HAD TO BE. "had_backup AND a
+    // non-empty error_message" is the obvious formulation and it is ADJACENT to
+    // what it names — this repo's recurring alert defect. Measured over the
+    // ledger's whole life (2026-08-01 22:05 → 2026-08-13): that predicate
+    // matches 18 rows, and 12 of them are the auto_delete_days RETENTION sweep
+    // tombstoning archived rows that happen to still carry a stale
+    // error_message from some earlier failure. A customer-configured retention
+    // expiring on schedule is not us destroying anything. In the last 24 hours
+    // the naive predicate matched 6 and the true one matched 0 — it would have
+    // paged six times on its first day, for a policy working correctly, and
+    // been muted within the week.
+    //
+    // prev_state='archived' is the exclusion because it is EXACTLY that sweep:
+    // all 54 ledger rows with prev_state='archived' were written by that one
+    // statement, and that statement has never written any other prev_state.
+    //
+    // What remains — 6 events over the ledger's whole life, 0.60/day — is the
+    // real thing: rows in failed-start / starting / stopped that the platform
+    // deleted out from under a live backup. Four of the six have already been
+    // un-deleted by the recovery this incident started, which is exactly the
+    // window this alert exists to open. Threshold 1, no watermark, no smoothing:
+    // one is an incident, and the re-notify gate already stops it repeating.
+    //
+    // 60-minute window: the cron ticks every 2 min, so a burst is still reported
+    // on the next runs rather than vanishing between ticks, and the gate holds
+    // the repeat unless the count grows.
+    ['restorableDestroyed', sql`SELECT count(*)::int AS n FROM sandbox_deletions
+        WHERE had_backup
+          AND COALESCE(error_message, '') <> ''
+          AND prev_state IS DISTINCT FROM 'archived'
+          AND deleted_at > now() - make_interval(mins => 60)`],
+    // WHICH sandbox, WHICH org, and WHY — so the page carries everything needed
+    // to run the restore, instead of sending someone to psql to find out whether
+    // customer data is on a clock.
+    ['destroyedDetail', sql`SELECT COALESCE(string_agg(
+            sandbox_id || ' (' || COALESCE(org_id, 'org?') || ', ' || left(COALESCE(error_message, '?'), 60) || ')', ', '
+            ORDER BY deleted_at), '')::text AS n
+        FROM sandbox_deletions
+       WHERE had_backup
+         AND COALESCE(error_message, '') <> ''
+         AND prev_state IS DISTINCT FROM 'archived'
+         AND deleted_at > now() - make_interval(mins => 60)`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0 };
+  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0 };
   const failed: CheckKey[] = [];
-  let detail = '';
+  let detail = '', destroyed = '';
   const settled = await Promise.allSettled(checks.map(([, q]) => q));
   settled.forEach((r, i) => {
     const key = checks[i][0];
@@ -589,6 +657,7 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
       // that type is strictly numeric and the suite guards it, which is correct:
       // every other value must stay comparable against a threshold.
       if (key === 'cordonedDetail') detail = typeof n === 'string' ? n : '';
+      else if (key === 'destroyedDetail') destroyed = typeof n === 'string' ? n : '';
       else if (typeof n === 'number') m[key as keyof Metrics] = n;
       else { failed.push(key); console.error(`[alert-cron] check ${key} returned a malformed row`); }
     } else {
@@ -596,7 +665,7 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
       console.error(`[alert-cron] check ${key} failed:`, (r.reason as any)?.message ?? r.reason);
     }
   });
-  return { metrics: m, failed, total: checks.length, cordonedDetail: detail, keys: checks.map((c) => c[0]) };
+  return { metrics: m, failed, total: checks.length, cordonedDetail: detail, destroyedDetail: destroyed, keys: checks.map((c) => c[0]) };
 }
 
 // The fleet-capacity breach streak, persisted in app_config so it survives the
@@ -624,7 +693,7 @@ export async function bumpFleetStreak(sql: postgres.Sql, breached: boolean, cfg:
 // Pure: metrics + config → the alerts that should fire. fleetStreak = how many
 // consecutive ticks the fleet-capacity breach has persisted (see bumpFleetStreak);
 // defaults to "long enough" so callers without state keep threshold semantics.
-export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.MAX_SAFE_INTEGER, cordonedDetail: string = ''): Alert[] {
+export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.MAX_SAFE_INTEGER, cordonedDetail: string = '', destroyedDetail: string = ''): Alert[] {
   const alerts: Alert[] = [];
   if (m.stuckProvisioning > 0)
     alerts.push({ key: 'stuck_provisioning', severity: 'critical', count: m.stuckProvisioning,
@@ -751,6 +820,23 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
         + `Normal per-host lag is ~1.9h, so this is not the backup deficit. `
         + `Run: SELECT id, host_id, backup_state, last_backup_at FROM sandboxes WHERE state='running' AND deleted_at IS NULL `
         + `AND backup_interval_min > 0 AND COALESCE(last_backup_at, created_at) < now() - interval '${BACKUP_STALE_MIN} minutes' ORDER BY 4 NULLS FIRST` });
+  // ONE is the threshold, and it is not a judgement call: this counts sandboxes
+  // whose data the platform destroyed while a restore would have worked. Six in
+  // the twelve days the ledger has existed, none in the last 24 hours — this is
+  // not a noisy signal that needs smoothing, and a "2 or more" version of it
+  // would have stayed silent for the 2026-08-12 incident, which was one.
+  //
+  // The message states exactly what was measured and nothing wider: the count,
+  // which sandbox and org, the recorded cause, that a COMPLETED backup existed
+  // at the moment of deletion, the command that undoes it, and the deadline
+  // after which it cannot be undone. An operator should never have to open psql
+  // to find out whether this page is urgent.
+  if (m.restorableDestroyed > 0)
+    alerts.push({ key: 'restorable_destroyed', severity: 'critical', count: m.restorableDestroyed,
+      message: `${m.restorableDestroyed} sandbox(es) DESTROYED BY THE PLATFORM in the last 60m while a COMPLETED backup existed`
+        + ` — recoverable customer data we deleted, not a user delete: ${destroyedDetail || 'detail unavailable'}.`
+        + ` Restore each NOW with POST /v1/sandboxes/:id/restore-from-backup.`
+        + ` RECOVERY IS TIME-LIMITED: the reconciler purge reaps the S3 objects 90 days after the tombstone, and then it is permanent.` });
   if (m.userFacingDenials >= cfg.denialCountThreshold)
     alerts.push({ key: 'user_denied', severity: 'critical', count: m.userFacingDenials,
       message: `${m.userFacingDenials} user request(s) REFUSED in the last ${cfg.denialWindowMin}m (capacity / limits / denials) — customers are seeing failures; run: SELECT action, count(*) FROM audit_events WHERE status IN ('error','denied') AND created_at > now() - interval '${cfg.denialWindowMin} minutes' GROUP BY 1 ORDER BY 2 DESC` });
@@ -978,7 +1064,7 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
   if (!(await probe())) {
     alerts = [dbUnreachableAlert('select 1 failed on 3 attempts over ~4s')];
   } else {
-    const { metrics, failed, total, cordonedDetail } = await gather(sql, cfg);
+    const { metrics, failed, total, cordonedDetail, destroyedDetail } = await gather(sql, cfg);
     console.log(`[alert-cron] metrics=${JSON.stringify(metrics)} failed=${failed.length}/${total}`);
     if (failed.length > 0 && !(await probe())) {
       // The DB died / failed over MID-RUN: max:1 serializes the 7 checks on one
@@ -987,7 +1073,7 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
       alerts = [dbUnreachableAlert(`${failed.length}/${total} checks rejected and the DB is no longer answering`)];
     } else {
       const streak = await bumpFleetStreak(sql, metrics.fleetSlots < cfg.fleetSlotsWarn, cfg);
-      alerts = evaluate(metrics, cfg, streak, cordonedDetail);
+      alerts = evaluate(metrics, cfg, streak, cordonedDetail, destroyedDetail);
     }
   }
   if (alerts.length === 0) return alerts;

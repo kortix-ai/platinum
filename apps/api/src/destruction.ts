@@ -160,9 +160,19 @@ export const DESTROY_SITES = {
   },
   'reconciler-auto-delete-days': {
     file: 'reconciler.ts', sites: 2, safety: 'UNSAFE',
-    why: 'UNFIXED. auto_delete_days retention: archived for N days → deleted_at + sandbox.delete. The org '
-       + 'configured the policy, but the policy was written about the ARCHIVE, and it purges a live S3 '
-       + 'BACKUP with it. Tracked on fix/purge-and-alert-restorable.',
+    why: 'UNFIXED and UNOWNED. auto_delete_days retention: archived for N days → deleted_at + sandbox.delete. '
+       + 'The org configured the policy, but the policy was written about the ARCHIVE, and it purges a live '
+       + 'S3 BACKUP with it. Tracked on fix/purge-and-alert-restorable, which MERGED as #633 on '
+       + '2026-08-13 WITHOUT covering this site, and did not merely miss it — #633 EXCLUDES '
+       + "prev_state='archived' from both its 90-day purge exemption and its restorable_destroyed alert, on "
+       + 'the measured grounds that all 54 such ledger rows come from this one statement and treating a '
+       + 'customer-configured retention as platform destruction would have paged 6 times in 24 hours for a '
+       + 'policy working correctly. That reasoning is about the ALERT, and it is right about the alert. It '
+       + 'leaves the DESTRUCTION here untouched: this statement still tombstones rows holding a completed '
+       + 'backup, nothing pages when it does, and the 30-day hard purge then reaps the object on the '
+       + 'ordinary schedule because the exemption cannot see it either. Needs a new branch that separates '
+       + '"the org asked for the archive to expire" from "the archive expiring also destroyed a live backup '
+       + 'the org never asked about" — not a reader who assumes #633 handled it.',
   },
   'reconciler-archive-source-gone': {
     file: 'reconciler.ts', sites: 1, safety: 'UNSAFE',
