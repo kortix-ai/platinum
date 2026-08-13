@@ -37,6 +37,11 @@ export const apiKeys = pgTable('api_keys', {
   // to keep resolving to a host id (so the confinement checks still bind it)
   // rather than blocking the delete or nulling the binding out.
   hostId: text('host_id'),
+  // Structural binding for a regional cache-node credential. Cache nodes are
+  // deliberately NOT rows in `hosts`: they cannot run sandboxes and must
+  // never become scheduler candidates. A cache credential therefore has its
+  // own binding and role instead of borrowing `host_id`/`host:*`.
+  cacheNodeId: text('cache_node_id'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
   revokedAt: timestamp('revoked_at', { withTimezone: true }),
@@ -47,6 +52,8 @@ export const apiKeys = pgTable('api_keys', {
   // minted credential?" on a cold path. Partial: only host keys are ever
   // looked up this way, and they are a rounding error of the table.
   hostIdIdx: index('api_keys_host_id_idx').on(t.hostId).where(sql`${t.hostId} is not null`),
+  cacheNodeIdIdx: index('api_keys_cache_node_id_idx').on(t.cacheNodeId).where(sql`${t.cacheNodeId} is not null`),
+  machineBindingCk: check('api_keys_one_machine_binding_ck', sql`not (${t.hostId} is not null and ${t.cacheNodeId} is not null)`),
 }));
 
 // One-time bootstrap tokens minted by a super-admin to authorise a new
@@ -69,6 +76,62 @@ export const hostBootstrapTokens = pgTable('host_bootstrap_tokens', {
   // Reaper scans unused, not-yet-expired tokens. Back-ported from prod
   // (migrations/*.sql); kept here so schema.ts stays the source of truth.
   unusedIdx: index('host_bootstrap_tokens_unused_idx').on(t.expiresAt).where(sql`${t.usedAt} is null`),
+}));
+
+// Storage-only L2 cache nodes. This table has no relationship to `hosts` on
+// purpose: nothing that queries hosts for placement can accidentally schedule
+// a sandbox on a cache box. S3 remains authoritative; these rows describe only
+// disposable regional cache capacity.
+export const cacheNodes = pgTable('cache_nodes', {
+  id:             text('id').primaryKey(),
+  label:          text('label').notNull(),
+  region:         text('region').notNull(),
+  endpoint:       text('endpoint').notNull(),
+  state:          text('state').notNull().default('registering'), // registering | ready | draining | disabled
+  capacityBytes:  bigint('capacity_bytes', { mode: 'number' }).notNull(),
+  usedBytes:      bigint('used_bytes', { mode: 'number' }).notNull().default(0),
+  weight:         integer('weight').notNull().default(100),
+  lastHeartbeat:  timestamp('last_heartbeat', { withTimezone: true }),
+  agentVersion:   text('agent_version'),
+  metadata:       jsonb('metadata').$type<Record<string, unknown>>().notNull().default({}),
+  createdAt:      timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt:      timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  regionStateIdx: index('cache_nodes_region_state_idx').on(t.region, t.state),
+  endpointUq: uniqueIndex('cache_nodes_endpoint_key').on(t.endpoint),
+  capacityCk: check('cache_nodes_capacity_range_ck', sql`${t.capacityBytes} between 1 and 32000000000000`),
+  usedCk: check('cache_nodes_used_nonnegative_ck', sql`${t.usedBytes} >= 0`),
+  usedCapacityCk: check('cache_nodes_used_within_capacity_ck', sql`${t.usedBytes} <= ${t.capacityBytes}`),
+  weightCk: check('cache_nodes_weight_range_ck', sql`${t.weight} between 1 and 10000`),
+  stateCk: check('cache_nodes_state_ck', sql`${t.state} in ('registering','ready','draining','disabled')`),
+}));
+
+// One-time cache enrollment credentials. The CP pre-allocates node identity
+// and configuration before returning the plaintext `ctok_…` once. Only its
+// SHA-256 hash is persisted. Registration atomically consumes the token and
+// replaces it with a node-scoped `pt_live_…` credential.
+export const cacheNodeBootstrapTokens = pgTable('cache_node_bootstrap_tokens', {
+  id:                text('id').primaryKey(),
+  tokenHash:         text('token_hash').notNull().unique('cache_node_bootstrap_tokens_token_hash_key'),
+  // Not unique: a disabled node may be deliberately re-enrolled by an
+  // operator after all of its old node credentials have been revoked. Only
+  // one UNUSED token is allowed by the route; used rows remain as history.
+  nodeId:            text('node_id').notNull(),
+  label:             text('label').notNull(),
+  region:            text('region').notNull(),
+  endpoint:          text('endpoint').notNull(),
+  capacityBytes:     bigint('capacity_bytes', { mode: 'number' }).notNull(),
+  weight:            integer('weight').notNull().default(100),
+  createdBy:         text('created_by').notNull(),
+  expiresAt:         timestamp('expires_at', { withTimezone: true }).notNull(),
+  usedAt:            timestamp('used_at', { withTimezone: true }),
+  usedByCacheNodeId: text('used_by_cache_node_id'),
+  createdAt:         timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  unusedIdx: index('cache_node_bootstrap_tokens_unused_idx').on(t.expiresAt).where(sql`${t.usedAt} is null`),
+  nodeIdx: index('cache_node_bootstrap_tokens_node_id_idx').on(t.nodeId),
+  capacityCk: check('cache_node_bootstrap_capacity_range_ck', sql`${t.capacityBytes} between 1 and 32000000000000`),
+  weightCk: check('cache_node_bootstrap_weight_range_ck', sql`${t.weight} between 1 and 10000`),
 }));
 
 export const hosts = pgTable('hosts', {

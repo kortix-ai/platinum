@@ -10,6 +10,7 @@ import { requiredScope, scopeAllows, suspiciousScopePath, terminalScopeAllowed }
 import { scopedSandboxIds, inScope, sandboxIdFromPath } from './sandboxScope';
 import { drainWaiters } from './commandWake';
 import { hostConfinementDenial } from './hostConfinement';
+import { cacheConfinementDenial } from './cacheConfinement';
 import { preAuthGate, rateLimitCounters, rateAllow } from './rateLimit';
 import { verifyEmailSendGate } from './verifyEmailGate';
 import { AuthOverloadedError, authSemaphoreCounters, withAuthSlot } from './authSemaphore';
@@ -48,6 +49,7 @@ import { handleEnvdRequest } from './compat/e2b/envd';
 import { e2bDomainConfigured, matchE2bApiHost, matchE2bServiceHost, matchEnvdHost } from './compat/e2b/host';
 import { webhooksRoute } from './api/webhooks';
 import { clusterRoute } from './api/cluster';
+import { cacheNodesAdminRoute, cacheNodesInternalRoute } from './api/cacheNodes';
 import { billingRoute } from './api/billing';
 import { auditRoute } from './api/audit';
 import { contactRoute } from './api/contact';
@@ -1262,6 +1264,11 @@ const authMiddleware = async (c: any, next: any) => {
     console.warn(`[host-confinement] ${denial}`);
     return c.json({ error: 'forbidden', code: 'host_credential_confined' }, 403);
   }
+  const cacheDenial = cacheConfinementDenial(auth, c.req.method, path);
+  if (cacheDenial) {
+    console.warn(`[cache-confinement] ${cacheDenial}`);
+    return c.json({ error: 'forbidden', code: 'cache_credential_confined' }, 403);
+  }
   c.set('auth', auth);
   await next();
 };
@@ -1520,7 +1527,9 @@ app.use('/v1/*', async (c: any, next: any) => {
 });
 
 app.use('/internal/*', authMiddleware);
-// /internal/* must additionally be admin-role (host-agent uses ADMIN_TOKEN).
+// /internal/* must additionally be an operator or a positively confined
+// machine role. Host and cache credentials have disjoint allow-lists enforced
+// in authMiddleware above, before this coarse admission gate.
 // Any authed org user reaching here is a finding from the security audit:
 // the routes (admin panel data + host-agent commands) trust the caller to
 // only ever be an operator. Forgery → cluster takeover.
@@ -1531,7 +1540,9 @@ app.use('/internal/*', async (c: any, next: any) => {
   // authMiddleware, above) and each of those re-pins it to its own host id via
   // hostSelfGuard. Real admin surfaces under /internal/admin/* stay 'admin'-only
   // because confinement never lets a host credential get this far for them.
-  if (auth?.role !== 'admin' && auth?.role !== 'host') return c.json({ error: 'admin only' }, 403);
+  if (auth?.role !== 'admin' && auth?.role !== 'host' && auth?.role !== 'cache') {
+    return c.json({ error: 'admin or confined machine credential required' }, 403);
+  }
   await next();
 });
 
@@ -1615,6 +1626,7 @@ app.route('/v1/apps', appsRoute);
 app.route('/v1/webhooks', webhooksRoute);
 app.route('/v1/billing', billingRoute);  // prepaid credits + Stripe checkout + usage roll-up
 app.route('/v1/admin', clusterRoute);   // super-admin only — host fleet management
+app.route('/v1/admin', cacheNodesAdminRoute); // super-admin only — cache fleet enrollment/lifecycle
 app.route('/v1/audit', auditRoute);     // org-facing audit log (owner/admin)
 
 // SDK compatibility endpoints carry their own header-aware authentication and
@@ -1980,6 +1992,7 @@ app.post('/internal/gc/cas-sweep', async (c) => {
   return c.json(res, res.ran ? 200 : 409);
 });
 app.route('/internal/hosts', hostsRoute);
+app.route('/internal/cache-nodes', cacheNodesInternalRoute);
 app.route('/internal/admin', adminRoute);
 app.route('/internal/admin', providersRoute);
 app.route('/internal/admin/promotions', promotionsAdminRoute);

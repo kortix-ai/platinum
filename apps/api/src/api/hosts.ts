@@ -37,6 +37,9 @@ import { egressPayload } from './network';
 import { waitForWork, waitsDisabled } from '../commandWake';
 
 import { keyringConfigured, openSecret } from '../orgSecrets/crypto';
+import { regionalCacheConfigForHost } from '../cacheTopology';
+import { cfgNumber, K } from '../config';
+import { selectPeerReplicaTargets, type PeerReplicaCandidate } from '../peerReplicaPolicy';
 
 // Ceiling on how long the CP will hold a command poll open. 25 s sits under the common
 // 30 s proxy/idle timeouts in front of us (Caddy, the host agent's own client) so a wait
@@ -985,7 +988,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Detect the lost → ready transition BEFORE the UPDATE so we can record
     // a host_recovered event with the precise duration we were down. Read
     // before mutate; the timestamp comparison is on the freshly-updated row.
-    const [prevStateRow] = await db.select({ state: hosts.state, lastHeartbeat: hosts.lastHeartbeat })
+    const [prevStateRow] = await db.select({ state: hosts.state, lastHeartbeat: hosts.lastHeartbeat, region: hosts.region })
       .from(hosts).where(eq(hosts.id, id)).limit(1);
     // Auto-revert from 'lost' on a fresh heartbeat. Reconciler step 0 flips
     // hosts.state → 'lost' after 5 min of silence; without this the operator
@@ -1829,12 +1832,24 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
 
+    // Topology is regional and cached for five seconds; the capability is not.
+    // Every heartbeat gets a fresh, short-lived, host-and-region-bound grant.
+    // Any failure yields an empty topology so S3 remains the authoritative and
+    // immediately available fallback.
+    let regionalCacheConfig: Awaited<ReturnType<typeof regionalCacheConfigForHost>> | undefined;
+    try {
+      if (prevStateRow?.region) regionalCacheConfig = await regionalCacheConfigForHost(id, prevStateRow.region);
+    } catch (e: any) {
+      console.warn(`[regional-cache] topology unavailable for host ${id}: ${e?.message ?? e}`);
+    }
+
     return c.json({
       ok: true, stale, reapDisk, reapSnapshots, reapTemplates, warm, keepSnapshots, templateManifests,
       // Omitted entirely (not `{}`) when we could not compute it: an empty map
       // is a POSITIVE assertion that nothing on this host has a binding, and
       // the host narrows its reconcile on it. Absent means "no opinion".
       ...(secretsEpochs === undefined ? {} : { secretsEpochs, secretsEpochsTruncated }),
+      ...(regionalCacheConfig === undefined ? {} : { regionalCacheConfig }),
     });
   })
 
@@ -2853,13 +2868,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ ok: true, cleared: true });
     }
     // Snap upload completed → bump snap_version atomically. Any prior
-    // sandbox_replicas rows for THIS sandbox at the prior snap_version
-    // remain (we don't delete them — they represent disk state that's
-    // still useful for de-duped chunks against future versions) but
-    // are filtered out by the /resume scheduler's `WHERE snap_version =
-    // sandboxes.snap_version` join, so they don't get picked as
-    // fast-resume targets. New replicas get registered against the
-    // newly-bumped version by the warm_chunks dispatch below.
+    // sandbox_replicas rows for THIS sandbox at the prior snap_version remain
+    // but are filtered out by the /resume scheduler's current-version join.
+    // We intentionally do not delete their files here: replica selection and
+    // heartbeat reaping can race, and safe reclamation needs its own fenced
+    // lifecycle PR. This is why replica creation defaults to disabled below.
     const [updated] = await db.execute(sql`
       UPDATE ${sandboxes}
          SET snap_refs_bucket       = ${body.s3Bucket ?? null},
@@ -2876,11 +2889,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!updated) return c.json({ ok: true });
     const snapVersion = Number(updated.snap_version);
 
-    // Phase 2 H2H dispatch: warm chunks on family peers. After the
-    // source host finishes its S3 upload, family peers download the
-    // chunks into their local CAS cache so a future /resume that
-    // re-homes the sandbox onto a peer hits warm disk instead of
-    // pulling 1+ GB through S3. Best-effort: a failed enqueue here
+    // Phase 2 H2H dispatch: optionally pre-materialize a full stop-snapshot
+    // replica on explicitly configured healthy family peers. This is rootfs +
+    // memory + sidecar under the peer's vms/ tree, NOT only CAS chunks. It is
+    // disabled by default because accumulated full replicas do not yet have a
+    // lifecycle-safe byte ledger or automatic eviction. A future /resume can
+    // avoid both the S3 fetch and the local assembly tail when operators opt in.
+    // Best-effort: a failed enqueue here
     // doesn't fail the snap-refs write — the source-host /resume path
     // still works regardless of replicas. Fire-and-forget on the
     // request thread to keep the host-agent's post snappy.
@@ -2889,25 +2904,45 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // Source host family — peers in the same family are the ones
         // whose CPUID can satisfy CH /restore on this snap. Anything
         // else is wasted bytes.
-        const [src] = await db.select({ family: hostsTable.family })
+        const [src] = await db.select({ family: hostsTable.family, region: hostsTable.region })
           .from(hostsTable).where(eq(hostsTable.id, hostId)).limit(1);
         if (!src || !src.family) return;
-        const peers = await db.select({ id: hostsTable.id })
+        const fanout = Math.max(0, Math.floor(cfgNumber(K.PEER_REPLICA_FANOUT)));
+        if (fanout === 0) {
+          console.log(
+            `[snap-refs] ${sbxId} v${snapVersion}: peer full replicas disabled`
+            + ` fanout=0 region=${src.region} family=${src.family}`,
+          );
+          return;
+        }
+        const peers = await db.select({
+          id: hostsTable.id,
+          region: hostsTable.region,
+          lastHeartbeat: hostsTable.lastHeartbeat,
+          metadata: hostsTable.metadata,
+        })
           .from(hostsTable)
           .where(and(
             eq(hostsTable.family, src.family),
+            eq(hostsTable.region, src.region),
             ne(hostsTable.id, hostId),
             eq(hostsTable.state, 'ready'),
           ));
         if (peers.length === 0) return; // single-host family; nothing to warm
-        // Cap fanout. N=2 is the sweet spot for a 3-5 box family: enough
-        // redundancy that one peer can serve fast-resume even if another
-        // is busy or rebooting, without amplifying S3 GET cost by the
-        // whole-family-count. Bigger fleets can lift this later — keep
-        // the default low so a 50-host family doesn't accidentally
-        // 50x the egress on every /stop.
-        const FAN = 2;
-        const targets = peers.slice(0, FAN);
+        let expectedReplicaBytes = 0;
+        for (const raw of [body.rootfsSizeBytes, body.memSizeBytes, body.sidecarSizeBytes]) {
+          const n = Number(raw);
+          if (Number.isSafeInteger(n) && n >= 0) expectedReplicaBytes += n;
+        }
+        const decision = selectPeerReplicaTargets({
+          sandboxId: sbxId,
+          snapVersion,
+          sourceRegion: src.region,
+          expectedBytes: expectedReplicaBytes,
+          fanout,
+          candidates: peers as PeerReplicaCandidate[],
+        });
+        const targets = decision.targets;
         for (const peer of targets) {
           await enqueueHostCommand({
             hostId: peer.id, sandboxId: sbxId, op: 'sandbox.warm_chunks',
@@ -2930,7 +2965,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             },
           });
         }
-        console.log(`[snap-refs] ${sbxId} v${snapVersion}: enqueued warm_chunks to ${targets.length} peer(s) in family=${src.family}`);
+        console.log(
+          `[snap-refs] ${sbxId} v${snapVersion}: full_replica_bytes=${decision.expectedBytes}`
+          + ` candidates=${peers.length} eligible=${decision.eligibleCount}`
+          + ` selected=${targets.length} fanout=${fanout} region=${src.region}`
+          + ` family=${src.family} rejected=${JSON.stringify(decision.rejected)}`,
+        );
       } catch (e: any) {
         console.warn(`[snap-refs] ${sbxId}: warm dispatch failed (best-effort): ${e?.message ?? e}`);
       }
@@ -2939,8 +2979,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ ok: true, snapVersion });
   })
 
-  // Host-agent reports it has warmed a sandbox's chunks into local
-  // cache. UPSERT into sandbox_replicas keyed by (sandboxId, hostId).
+  // Host-agent reports that it has fully materialized a sandbox's rootfs,
+  // memory and sidecar on local disk. UPSERT into sandbox_replicas keyed by
+  // (sandboxId, hostId). Despite the historical warm_chunks command name,
+  // this row represents a full stop-snapshot replica, not only CAS chunks.
   // Idempotent: repeated arrivals just bump warmed_at; an older
   // snap_version arrival is ignored (peer finished warming v3 after
   // the sandbox already moved to v4 — that peer is no longer a

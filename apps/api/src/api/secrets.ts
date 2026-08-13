@@ -391,7 +391,7 @@ function parseDescription(raw: unknown): string | null {
  * avoids turning every legacy `*` key into a credential manager.
  */
 export function canManageSecrets(auth: AuthCtx): boolean {
-  if (auth.role === 'host') return false;   // machine credential, never an operator
+  if (auth.role === 'host' || auth.role === 'cache') return false;   // machine credential, never an operator
   if (auth.role === 'admin') return true;
   if (auth.orgRole === 'owner' || auth.orgRole === 'admin') return true;
   if (!auth.apiKeyId || auth.userId || auth.role !== 'org') return false;
@@ -415,7 +415,7 @@ export function canManageSecrets(auth: AuthCtx): boolean {
  * by definition and pass here — they are gated by canManageSecrets instead.
  */
 export function hasSecretsUse(auth: AuthCtx): boolean {
-  if (auth.role === 'host') return false;
+  if (auth.role === 'host' || auth.role === 'cache') return false;
   if (!Array.isArray(auth.scopes)) return true;   // unscoped ⇒ full access
   return scopeAllows(auth.scopes, 'secrets', 'use');
 }

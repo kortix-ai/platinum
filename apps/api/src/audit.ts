@@ -170,8 +170,8 @@ export async function auditRaw(row: AuditRow, opts?: { sync?: boolean }): Promis
 
 export function actorTypeOf(auth: AuthCtx): ActorType {
   if (auth.sessionId) return 'user';
-  if (auth.apiKeyId?.startsWith('bootstrap:')) return 'system';
-  if (auth.hostId) return 'system';
+  if (auth.apiKeyId?.startsWith('bootstrap:') || auth.apiKeyId?.startsWith('bootstrap-cache:')) return 'system';
+  if (auth.hostId || auth.cacheNodeId) return 'system';
   if (auth.apiKeyId) return 'api_key';
   if (auth.role === 'admin') return 'admin_token';
   return 'system';
