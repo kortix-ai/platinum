@@ -100,7 +100,7 @@ func TestStaticManagerRejectsSignedDiscovery(t *testing.T) {
 	defer manager.Close()
 	err := manager.Update(DynamicConfig{
 		Endpoints: []Endpoint{{URL: "http://127.0.0.1:8082"}},
-		Grant: "signed-grant", GrantExpiresAt: time.Now().Add(time.Minute), HostID: "host_123",
+		Grant:     "signed-grant", GrantExpiresAt: time.Now().Add(time.Minute), HostID: "host_123",
 	})
 	if err == nil || !strings.Contains(err.Error(), "legacy static mode") {
 		t.Fatalf("signed update in static mode error = %v", err)

@@ -15,35 +15,35 @@ import (
 // stable surface used to compare cold fetch and resume phases across storage
 // tiers without changing the restore path itself.
 type resumePhaseRecorder struct {
-	operation   string
-	sandboxID  string
-	mode        string
-	startedAt   time.Time
-	phaseAt     time.Time
-	activePhase string
+	operation    string
+	sandboxID    string
+	mode         string
+	startedAt    time.Time
+	phaseAt      time.Time
+	activePhase  string
 	failurePhase string
-	phaseMS     map[string]int64
-	logicalB    map[string]int64
+	phaseMS      map[string]int64
+	logicalB     map[string]int64
 }
 
 type resumeTimingEvent struct {
 	Event        string           `json:"event"`
 	Version      int              `json:"version"`
 	Operation    string           `json:"operation"`
-	SandboxID   string           `json:"sandbox_id"`
+	SandboxID    string           `json:"sandbox_id"`
 	Mode         string           `json:"mode,omitempty"`
 	Outcome      string           `json:"outcome"`
 	FailurePhase string           `json:"failure_phase,omitempty"`
 	TotalMS      int64            `json:"total_ms"`
-	PhaseMS      map[string]int64  `json:"phase_ms"`
-	LogicalBytes map[string]int64  `json:"logical_bytes,omitempty"`
+	PhaseMS      map[string]int64 `json:"phase_ms"`
+	LogicalBytes map[string]int64 `json:"logical_bytes,omitempty"`
 }
 
 func newResumePhaseRecorder(operation, sandboxID, firstPhase string) *resumePhaseRecorder {
 	now := time.Now()
 	return &resumePhaseRecorder{
 		operation:   operation,
-		sandboxID:  sandboxID,
+		sandboxID:   sandboxID,
 		startedAt:   now,
 		phaseAt:     now,
 		activePhase: firstPhase,
@@ -100,7 +100,7 @@ func (r *resumePhaseRecorder) emit(err error) {
 		Event:        "platinum.host_resume_timing",
 		Version:      1,
 		Operation:    r.operation,
-		SandboxID:   r.sandboxID,
+		SandboxID:    r.sandboxID,
 		Mode:         r.mode,
 		Outcome:      outcome,
 		FailurePhase: failurePhase,
