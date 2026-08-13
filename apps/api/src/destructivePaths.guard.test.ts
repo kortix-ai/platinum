@@ -70,7 +70,7 @@ function tsFiles(dir: string, out: string[] = []): string[] {
   return out;
 }
 
-type Found = { file: string; line: number; kind: string; text: string; key: string | null };
+type Found = { file: string; line: number; kind: string; text: string; key: string | null; proof: string };
 
 // `//` and `--` are the house rule; `/*` and its `*` continuations are here
 // because this guard's own doc comment quotes op:'sandbox.delete' and would
@@ -106,7 +106,11 @@ function scan(): Found[] {
       const near = markers
         .filter((m) => m.line >= i - MARKER_WINDOW_ABOVE && m.line <= i + MARKER_WINDOW_BELOW)
         .sort((a, b) => Math.abs(a.line - i) - Math.abs(b.line - i));
-      found.push({ file, line: i + 1, kind, text: l.trim().slice(0, 90), key: near[0]?.key ?? null });
+      // The CODE around this destructive line — the same window a marker may sit
+      // in, comment-stripped. A safety label is a claim about the STATEMENT, so
+      // it is checked against the statement's own neighbourhood, never the file.
+      const proof = code.slice(Math.max(0, i - MARKER_WINDOW_ABOVE), i + MARKER_WINDOW_BELOW + 1).join('\n');
+      found.push({ file, line: i + 1, kind, text: l.trim().slice(0, 90), key: near[0]?.key ?? null, proof });
     });
   }
   return found;
@@ -169,19 +173,49 @@ test('DESTROY_SITES matches the source exactly — file and line count', () => {
   }
 });
 
-test("every 'restorable-checked' site actually consults the shared predicate", () => {
-  // The mutant this kills: relabel an UNSAFE path 'restorable-checked' to quiet
-  // the guard without touching the query. sweepFailed.ts is the 08-01 fix; if it
-  // stops importing RESTORABLE, the claim in its registry entry is a lie.
+// A safe label is a claim that THIS statement performs a proof. Checking it
+// file-wide is not a check: reconciler.ts holds 8 registered sites, three of
+// which legitimately call neverHeldData(), so a file-scoped test passes for the
+// other five no matter what they do. Measured 2026-08-13 on the merged #628:
+// flipping 'reconciler-drifted-tombstone' from UNSAFE to 'never-held-data' —
+// editing one string, touching no SQL — left all six tests GREEN, and the
+// ratchet accepted it because the UNSAFE count only fell. That is a false
+// justification the next reader would trust, which is the whole failure mode
+// this file exists to prevent. So the proof must appear in the destructive
+// statement's own window, and PROOFS is the one place a label maps to it.
+const PROOFS: Partial<Record<string, { token: string; what: string }>> = {
+  'restorable-checked': { token: 'RESTORABLE', what: 'filter on RESTORABLE' },
+  'never-held-data': { token: 'neverHeldData(', what: 'call neverHeldData()' },
+};
+
+test('a safe label is backed by the proof at that site, not merely in that file', () => {
+  // Kills the relabel-without-a-code-change mutant, per site.
+  const byKey = new Map<string, Found[]>();
+  for (const f of scan()) if (f.key && f.key in DESTROY_SITES) byKey.set(f.key, [...(byKey.get(f.key) ?? []), f]);
+
+  for (const [key, entry] of Object.entries(DESTROY_SITES)) {
+    const proof = PROOFS[entry.safety];
+    if (!proof) continue;
+    for (const site of byKey.get(key) ?? []) {
+      expect(site.proof.includes(proof.token),
+        `DESTROY_SITES['${key}'] is labelled '${entry.safety}', but ${site.file}:${site.line} does not ` +
+        `${proof.what} anywhere in its statement:\n    ${site.text}\n` +
+        `  Either gate the statement or label it 'UNSAFE' — an honest UNSAFE gets fixed, ` +
+        `a false safe label does not.` + HISTORY).toBe(true);
+    }
+  }
+});
+
+test("'restorable-checked' reaches the shared predicate instead of re-deriving it", () => {
+  // Provenance, which is file-scoped by nature: the 08-01 → 08-12 drift was a
+  // LOCAL copy of the predicate, so importing it is what the label promises.
   for (const [key, entry] of Object.entries(DESTROY_SITES)) {
     if (entry.safety !== 'restorable-checked') continue;
     const src = readFileSync(join(SRC_ROOT, entry.file), 'utf8');
     expect(/from '\.{1,2}\/?.*destruction'/.test(src) || src.includes("from './destruction'"),
-      `${entry.file} is registered 'restorable-checked' but does not import from destruction.ts — ` +
-      `either it re-derived the predicate (the 08-01 → 08-12 drift) or the label is wrong.` + HISTORY).toBe(true);
-    expect(src.includes('RESTORABLE') || src.includes('restorable('),
-      `DESTROY_SITES['${key}']: ${entry.file} is registered 'restorable-checked' but never ` +
-      `references RESTORABLE.` + HISTORY).toBe(true);
+      `DESTROY_SITES['${key}']: ${entry.file} is registered 'restorable-checked' but does not import from ` +
+      `destruction.ts — either it re-derived the predicate (the 08-01 → 08-12 drift) or the label is wrong.` +
+      HISTORY).toBe(true);
   }
 });
 
@@ -203,17 +237,28 @@ test('the RESTORABLE predicate is defined exactly once', () => {
     .toEqual(['destruction.ts']);
 });
 
-test("every 'never-held-data' site actually consults neverHeldData", () => {
-  // The same mutant as the 'restorable-checked' check above, for the label #634
-  // made true: relabel an UNSAFE path 'never-held-data' without gating the
-  // query. The proof lives in reconciler.ts's neverHeldData(), so a file
-  // claiming this label must call it.
-  for (const [key, entry] of Object.entries(DESTROY_SITES)) {
-    if (entry.safety !== 'never-held-data') continue;
-    const src = stripComments(readFileSync(join(SRC_ROOT, entry.file), 'utf8'));
-    expect(src.includes('neverHeldData('),
-      `DESTROY_SITES['${key}']: ${entry.file} is registered 'never-held-data' but never calls ` +
-      `neverHeldData() — the label claims a proof the code does not perform.` + HISTORY).toBe(true);
+test('neverHeldData reads columns the destroying query actually selected', () => {
+  // The silent way a real 'never-held-data' gate becomes a lie. neverHeldData
+  // tests `row.backup_s3_key == null`, and an absent column is undefined, which
+  // == null — so a query that forgets to SELECT backup_s3_key reports "this row
+  // never held anything" for every row, including the one holding the 4.87 GB
+  // backup. The gate would read as applied and delete exactly what it guards.
+  const cols = ['started_at', 'backup_s3_key', 'archive_s3_key', 'snap_refs_rootfs_key'];
+  for (const site of scan().filter((f) => f.key && DESTROY_SITES[f.key as keyof typeof DESTROY_SITES]?.safety === 'never-held-data')) {
+    // Read the SITE's own file, not a fixed one: the label is not reserved to
+    // reconciler.ts, and a check that looks in the wrong file is not a check.
+    const src = stripComments(readFileSync(join(SRC_ROOT, site.file), 'utf8'));
+    // The row is built by the SELECT/RETURNING above the statement; widen to the
+    // enclosing function rather than the marker window, which a long query outruns.
+    const upto = src.split('\n').slice(0, site.line).join('\n');
+    const fnStart = Math.max(upto.lastIndexOf('\nasync function '), upto.lastIndexOf('\nexport async function '));
+    const body = upto.slice(fnStart < 0 ? 0 : fnStart);
+    for (const col of cols) {
+      expect(body.includes(col),
+        `${site.file}:${site.line} is gated on neverHeldData(), but its query never selects ${col}. ` +
+        `An unselected column is undefined, undefined == null, so the gate would call EVERY row ` +
+        `"never held data" and destroy the rows it exists to protect.` + HISTORY).toBe(true);
+    }
   }
 });
 
