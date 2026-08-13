@@ -1,0 +1,290 @@
+Subject: [PATCH] vmm: make the background prefault hole-aware
+
+0003 (upstream 6ef9b586158e) prefaults every page index of every range with
+an unconditional read_exact_at + UFFDIO_COPY. The snapshot memory file is
+written SPARSELY by write_region_sparse, so a page the guest never touched
+is a hole; reading it back returns zeros and UFFDIO_COPY installs those
+zeros as a REAL RESIDENT PAGE. A restored VM therefore ends at 100%
+residency while its cold-booted twin sits at ~10%, and the next snapshot of
+it is dense, so the waste is baked into the image on disk too.
+
+Measured on production (node-1, 2026-08-14, lseek(SEEK_DATA) over the live
+guest-RAM memfds of 44 customer VMs): every cold-booted guest's memfd is
+87-97% hole; every ondemand-restored guest's memfd is 0% hole - exactly
+100% data - and every stop-snap/memory-ranges on the host is 100%
+allocated.
+
+Upstream is already hole-aware in both of its own paths - write_region_sparse
+on the way out and fill_saved_regions on the way back in - via the
+next_data_extent() helper that lives in this same file. This adds the same
+walk to the prefault cursor: skip holes instead of copying zeros into them.
+
+fill_saved_regions is the structural model. It copies data extents only and
+leaves hole-backed guest pages at the zero value their fresh mapping already
+has. The prefault cursor now does the same and still exits when it reaches
+the end of the last range: closing the uffd makes the kernel serve the first
+touch of a skipped page with a fresh zero page - the same zeros a read of the
+hole would have supplied - so the guest sees identical memory and pays a
+plain shmem fault instead of a round trip through the handler thread.
+
+On a fd without SEEK_HOLE (hugetlbfs) next_data_extent errors and the cursor
+falls back to the dense prefault, the same fallback write_region_sparse and
+fill_saved_regions already take. A snapshot written densely (the MAP_PRIVATE
+/ set_len-refused fallback) has no holes, so the walk finds one extent and
+behaves exactly as before.
+
+The "prefault done" substring is preserved verbatim: hosts/host-agent greps
+the binary and ch.log for it (chHasPrefaultLog / waitForUFFDPrefault) to gate
+whether a resumed sandbox may be memory-snapshotted at all.
+
+diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
+index dce9013..66bc1da 100644
+--- a/vmm/src/memory_manager.rs
++++ b/vmm/src/memory_manager.rs
+@@ -129,6 +129,41 @@ impl UffdRange {
+     }
+ }
+ 
++/// First page index at or after `page_idx` that holds snapshot data, or
++/// `None` when the rest of `range` is hole.
++///
++/// The snapshot is written by `write_region_sparse`, which copies only the
++/// source memfd's `SEEK_DATA` extents, so a page the guest never touched is
++/// a hole. `fill_saved_regions` (the eager restore path) already relies on
++/// that: it copies data extents only and leaves hole-backed guest pages at
++/// their freshly-mapped zero value. This is the same walk, page-indexed for
++/// the prefault cursor.
++///
++/// `extent_end` caches the end (file offset) of the last extent found so the
++/// common in-extent case costs no syscall; callers reset it to 0 when moving
++/// to another range. Errors mean the fd has no `SEEK_HOLE` (hugetlbfs) and
++/// the caller falls back to prefaulting densely.
++fn next_data_page(
++    fd: BorrowedFd<'_>,
++    range: &UffdRange,
++    page_idx: u64,
++    extent_end: &mut u64,
++) -> io::Result<Option<u64>> {
++    let pos = range.file_pos(page_idx);
++    if pos < *extent_end {
++        return Ok(Some(page_idx));
++    }
++    let Some((data_off, ext_len)) = next_data_extent(fd, pos, range.file_offset + range.length)?
++    else {
++        return Ok(None);
++    };
++    *extent_end = data_off + ext_len;
++    // Round DOWN: an extent that starts part-way into a page still makes that
++    // whole page data. Rounding up would skip a page holding real bytes, which
++    // is silent guest memory corruption.
++    Ok(Some((data_off - range.file_offset) / range.page_size))
++}
++
+ pub const MEMORY_MANAGER_ACPI_SIZE: usize = 0x18;
+ 
+ const DEFAULT_MEMORY_ZONE: &str = "mem0";
+@@ -1166,6 +1201,17 @@ impl MemoryManager {
+         let mut prefault_cursor: Option<(usize, u64)> = (!ranges.is_empty()).then_some((0, 0));
+         let prefault_start = std::time::Instant::now();
+ 
++        // Hole state for the prefault cursor. Reading a hole returns zeros and
++        // UFFDIO_COPYing those zeros MATERIALISES a resident page, so a dense
++        // prefault inflates a restored VM to 100% residency: measured on prod
++        // (node-1, 2026-08-14) every ondemand-restored guest's RAM memfd is 0%
++        // hole while its cold-booted peers are 87-97% hole. `hole_aware` goes
++        // false if the fd has no SEEK_HOLE (hugetlbfs), matching the dense
++        // fallbacks in write_region_sparse and fill_saved_regions.
++        let mut extent_end: u64 = 0;
++        let mut hole_aware = true;
++        let mut pages_skipped: u64 = 0;
++
+         const EVENT_STOP: u64 = 0;
+         const EVENT_UFFD: u64 = 1;
+ 
+@@ -1322,16 +1368,23 @@ impl MemoryManager {
+                 };
+                 if page_idx >= ranges[range_idx].num_pages() {
+                     if range_idx + 1 < ranges.len() {
++                        extent_end = 0;
+                         prefault_cursor = Some((range_idx + 1, 0));
+                         continue;
+                     }
+-                    // Reached the end of the last range — every page is
+-                    // mapped, so no future faults can occur. Exit.
++                    // Reached the end of the last range. Every page that HAS
++                    // snapshot data is mapped; the skipped ones are holes, and
++                    // closing the uffd (this return drops it) makes the kernel
++                    // serve their first touch with a fresh zero page — the same
++                    // zeros a read of the hole would have supplied, and the same
++                    // state fill_saved_regions leaves them in. So exiting stays
++                    // correct, and the guest's later faults cost a plain shmem
++                    // fault instead of a round trip through this thread.
+                     let elapsed = prefault_start.elapsed();
+                     info!(
+                         "UFFD handler: prefault done in {elapsed:.3?} — \
+                          prefaulted={pages_prefaulted} served={pages_served} \
+-                         total={total_pages}"
++                         skipped={pages_skipped} total={total_pages}"
+                     );
+                     return Ok(());
+                 }
+@@ -1339,6 +1392,28 @@ impl MemoryManager {
+                     prefault_cursor = Some((range_idx, page_idx + 1));
+                     continue;
+                 }
++                if hole_aware {
++                    let range = &ranges[range_idx];
++                    match next_data_page(snapshot_file.as_fd(), range, page_idx, &mut extent_end) {
++                        Ok(Some(data_page)) => {
++                            if data_page > page_idx {
++                                pages_skipped += data_page - page_idx;
++                                prefault_cursor = Some((range_idx, data_page));
++                                continue;
++                            }
++                        }
++                        Ok(None) => {
++                            // Tail of the range is all hole.
++                            pages_skipped += range.num_pages() - page_idx;
++                            prefault_cursor = Some((range_idx, range.num_pages()));
++                            continue;
++                        }
++                        Err(e) => {
++                            info!("UFFD prefault: no SEEK_HOLE ({e}); prefaulting densely");
++                            hole_aware = false;
++                        }
++                    }
++                }
+                 break Some((range_idx, page_idx));
+             };
+ 
+@@ -3446,7 +3521,37 @@ mod unit_tests {
+     use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd};
+     use std::os::unix::fs::FileExt;
+ 
+-    use super::{next_data_extent, write_region_sparse};
++    use super::{UffdRange, next_data_extent, next_data_page, write_region_sparse};
++
++    fn uffd_range(file_offset: u64, length: u64, page_size: u64) -> UffdRange {
++        UffdRange {
++            host_addr: 0,
++            length,
++            file_offset,
++            page_size,
++        }
++    }
++
++    /// Replay the prefault cursor exactly as `uffd_handler_loop` drives it and
++    /// return the page indices it would UFFDIO_COPY. Before the hole-aware
++    /// change the cursor was `0..num_pages()` with no skips, so every
++    /// assertion below that omits a hole page fails against that walk.
++    fn prefault_walk(f: &std::fs::File, range: &UffdRange) -> Vec<u64> {
++        let mut copied = Vec::new();
++        let mut extent_end = 0u64;
++        let mut page = 0u64;
++        while page < range.num_pages() {
++            match next_data_page(f.as_fd(), range, page, &mut extent_end).unwrap() {
++                Some(data_page) if data_page > page => page = data_page,
++                Some(_) => {
++                    copied.push(page);
++                    page += 1;
++                }
++                None => break,
++            }
++        }
++        copied
++    }
+ 
+     fn make_memfd(size: u64) -> std::fs::File {
+         // SAFETY: memfd_create is a self-contained syscall; we own the
+@@ -3524,6 +3629,91 @@ mod unit_tests {
+         }
+     }
+ 
++    /// The prefault cursor must copy the data pages and NOTHING else: copying
++    /// a hole reads zeros and UFFDIO_COPY turns them into resident pages, which
++    /// is the 100%-residency bug this walk exists to avoid.
++    #[test]
++    fn prefault_cursor_copies_data_pages_only() {
++        let f = make_memfd(0);
++        sparse_layout(
++            &f,
++            4096 * 16,
++            &[(4096 * 2, 4096 * 3, 0xAA), (4096 * 10, 4096 * 2, 0xBB)],
++        );
++        let range = uffd_range(0, 4096 * 16, 4096);
++        assert_eq!(prefault_walk(&f, &range), vec![2, 3, 4, 10, 11]);
++    }
++
++    /// The one that matters: EVERY byte of data must live in a page the cursor
++    /// copies. A page wrongly classified as hole is silent guest memory
++    /// corruption, so this asserts coverage rather than an index list.
++    #[test]
++    fn prefault_cursor_covers_every_data_byte() {
++        let f = make_memfd(0);
++        let data = [(4096 * 2, 4096 * 3, 0xAAu8), (4096 * 10, 4096 * 2, 0xBB)];
++        sparse_layout(&f, 4096 * 16, &data);
++        let range = uffd_range(0, 4096 * 16, 4096);
++        let copied = prefault_walk(&f, &range);
++        for &(off, len, _) in &data {
++            for page in (off / 4096)..((off + len).div_ceil(4096)) {
++                assert!(copied.contains(&page), "data page {page} not prefaulted");
++            }
++        }
++    }
++
++    /// A data extent that starts part-way into a page makes the WHOLE page
++    /// data. Rounding the extent offset up to the next page boundary would
++    /// drop real bytes; kills the ceil mutant. 2 MiB pages over 4 KiB extents
++    /// is the hugepage-zone shape where the two differ.
++    #[test]
++    fn prefault_page_containing_a_partial_extent_is_data() {
++        let two_mib = 2 * 1024 * 1024;
++        let f = make_memfd(0);
++        sparse_layout(&f, 4 * two_mib, &[(4096, 4096, 0xCC)]);
++        let range = uffd_range(0, 4 * two_mib, two_mib);
++        let mut extent_end = 0;
++        assert_eq!(
++            next_data_page(f.as_fd(), &range, 0, &mut extent_end).unwrap(),
++            Some(0)
++        );
++        assert_eq!(prefault_walk(&f, &range), vec![0]);
++    }
++
++    /// Page indices are relative to the range, file offsets are absolute. A
++    /// range that does not start at file offset 0 (every range after the
++    /// first) must still map extents onto the right pages, and must not walk
++    /// past its own end into the next range's data.
++    #[test]
++    fn prefault_honours_range_file_offset() {
++        let f = make_memfd(0);
++        sparse_layout(
++            &f,
++            4096 * 32,
++            &[(4096 * 18, 4096 * 2, 0xDD), (4096 * 24, 4096, 0xEE)],
++        );
++        let range = uffd_range(4096 * 16, 4096 * 8, 4096);
++        assert_eq!(prefault_walk(&f, &range), vec![2, 3]);
++    }
++
++    /// A range whose tail is all hole ends the walk instead of copying zeros
++    /// to the end, and the cached extent end must not make the first page of
++    /// the next extent look like it is still inside the previous one.
++    #[test]
++    fn prefault_stops_at_trailing_hole_and_reprobes_after_extent_end() {
++        let f = make_memfd(0);
++        sparse_layout(&f, 4096 * 16, &[(0, 4096 * 2, 0x11)]);
++        let range = uffd_range(0, 4096 * 16, 4096);
++        assert_eq!(prefault_walk(&f, &range), vec![0, 1]);
++
++        // Page 2 sits exactly at the cached extent end: it is a hole, so the
++        // cache must be re-probed rather than trusted (kills `pos <= extent_end`).
++        let mut extent_end = 4096 * 2;
++        assert_eq!(
++            next_data_page(f.as_fd(), &range, 2, &mut extent_end).unwrap(),
++            None
++        );
++    }
++
+     #[test]
+     fn empty_memfd_has_no_data_extents() {
+         let f = make_memfd(4096 * 16);
