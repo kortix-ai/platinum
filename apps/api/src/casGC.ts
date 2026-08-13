@@ -55,6 +55,7 @@ import { sql } from './db/client';
 import { isLeader } from './leader';
 import { readOwnMemory } from './memoryWatch';
 import { myDatacenters } from './regions';
+import { s3Cfg, makeClient, type S3Cfg } from './s3';
 
 // Mirror the host GC's 24h, doubled for the S3 path because the stakes are
 // permanent loss rather than a re-fetch. No env knob — this is a safety floor,
@@ -273,33 +274,6 @@ export function memAbortPolicy(
 
 let memAbort = { streak: 0, alert: false };
 
-type S3Cfg = { bucket: string; endpoint: string; access: string; secret: string; region: string; prefix: string };
-
-function s3Cfg(): S3Cfg | null {
-  const bucket = process.env.PT_S3_BUCKET;
-  const endpoint = process.env.PT_S3_ENDPOINT;
-  const access = process.env.PT_S3_ACCESS_KEY;
-  const secret = process.env.PT_S3_SECRET_KEY;
-  if (!bucket || !endpoint || !access || !secret) return null;
-  return {
-    bucket,
-    endpoint: endpoint.startsWith('http') ? endpoint : `https://${endpoint}`,
-    access,
-    secret,
-    region: process.env.PT_S3_REGION ?? 'us-east-1',
-    prefix: (process.env.PT_S3_PREFIX ?? '').replace(/\/+$/, ''),
-  };
-}
-
-function makeClient(cfg: S3Cfg): any {
-  return new (Bun as any).S3Client({
-    bucket: cfg.bucket,
-    endpoint: cfg.endpoint,
-    region: cfg.region,
-    accessKeyId: cfg.access,
-    secretAccessKey: cfg.secret,
-  });
-}
 
 // ── Server-side copy ────────────────────────────────────────────────────────
 // Quarantine used to read the whole chunk into the control plane and write it

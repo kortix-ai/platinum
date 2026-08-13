@@ -23,6 +23,8 @@ import { applyCreditAdjustment, getAccount, getLedger, grantLegacyTrialCredits }
 import { billingEnforcedFor } from '../billingGate';
 import { invalidateOrgSuspension } from '../orgSuspension';
 import { cachedAnalytics } from '../analyticsCache';
+import { scanOrphanBackups, listOrphanBackups, reapOrphanBackups, adoptOrphanBackup, ORPHAN_RETENTION_DAYS } from '../orphanBackups';
+import { proveBackupObject } from '../s3';
 
 // How long an admin analytics aggregate stays servable. These endpoints read
 // billing_events (999 MB on prod, 72% of the database) and audit_events, and
@@ -2077,6 +2079,74 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     ORDER BY created_at DESC
        LIMIT ${limit}`);
     return c.json(camelizeAll(rows as any[]));
+  })
+
+  // ── Orphaned backup objects ─────────────────────────────────────────────────
+  // Backup objects in S3 whose sandboxes row was HARD-deleted (the 24 h
+  // failed-start purge). No API reaches them, no guard protects them and no
+  // reaper collects them — measured on prod 2026-08-13: 99 objects, 230.28 GiB,
+  // leaking indefinitely. See orphanBackups.ts for the full measurement.
+  //
+  // GET  ?scan=1  re-lists the bucket first; without it, reads the manifest.
+  .get('/orphan-backups', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    let scan: Awaited<ReturnType<typeof scanOrphanBackups>> | null = null;
+    if (c.req.query('scan') === '1') {
+      try { scan = await scanOrphanBackups(); }
+      catch (e: any) { return c.json({ error: e?.message ?? 'scan failed' }, 503); }
+    }
+    const rows = await listOrphanBackups();
+    return c.json({
+      retention_days: ORPHAN_RETENTION_DAYS, scan,
+      total_bytes: rows.reduce((a, r) => a + (r.reaped_at ? 0 : r.size_bytes), 0),
+      orphans: rows,
+    });
+  })
+
+  // POST /internal/admin/orphan-backups/reap  body: { dryRun?: true, limit?: 100 }
+  // dryRun defaults TRUE. Nothing else in the CP deletes these objects, and
+  // nothing automatic ever will — an operator has to ask, twice.
+  .post('/orphan-backups/reap', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const Body = z.object({ dryRun: z.boolean().default(true), limit: z.number().int().positive().optional() });
+    let body: z.infer<typeof Body>;
+    try { body = Body.parse(await c.req.json().catch(() => ({}))); }
+    catch (e: any) { return c.json({ error: e?.message ?? 'invalid body' }, 400); }
+    let res: Awaited<ReturnType<typeof reapOrphanBackups>>;
+    try { res = await reapOrphanBackups(body); }
+    catch (e: any) { return c.json({ error: e?.message ?? 'reap failed' }, 503); }
+    await auditRaw({
+      orgId: null, apiKeyId: auth?.apiKeyId ?? null,
+      action: 'admin.orphan_backups_reaped', resourceType: 'orphan_backup', resourceId: null,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { dry_run: body.dryRun, ...res },
+    }, { sync: true });
+    return c.json({ dry_run: body.dryRun, retention_days: ORPHAN_RETENTION_DAYS, ...res });
+  })
+
+  // POST /internal/admin/orphan-backups/:sandboxId/adopt  body: { templateId }
+  // Rebuilds the tombstone row that POST /v1/sandboxes/:id/restore-from-backup
+  // needs, from evidence that survived the hard delete. The owning org is
+  // proved from billing_events and is NOT accepted from the caller.
+  .post('/orphan-backups/:sandboxId/adopt', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const sandboxId = c.req.param('sandboxId');
+    const Body = z.object({ templateId: z.string().min(1) });
+    let body: z.infer<typeof Body>;
+    try { body = Body.parse(await c.req.json().catch(() => ({}))); }
+    catch (e: any) { return c.json({ error: e?.message ?? 'templateId is required' }, 400); }
+    const res = await adoptOrphanBackup({ sandboxId, templateId: body.templateId, verify: proveBackupObject });
+    if (!res.ok) return c.json({ error: res.error, code: res.code }, res.status as any);
+    await auditRaw({
+      orgId: res.orgId, apiKeyId: auth?.apiKeyId ?? null,
+      action: 'admin.orphan_backup_adopted', resourceType: 'sandbox', resourceId: sandboxId,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { s3_key: res.s3Key, template_id: body.templateId, cpu: res.cpu, ram_mb: res.ramMb, disk_gb: res.diskGb },
+    }, { sync: true });
+    return c.json({ ...res, next: `POST /v1/sandboxes/${sandboxId}/restore-from-backup` });
   });
 
 // ── invite-resend throttle ────────────────────────────────────────────────

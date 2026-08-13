@@ -56,6 +56,10 @@ import { wakeHost } from '../commandWake';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
 import { err } from '../apiError';
+// proveBackupObject lives in s3.ts, not here: api/admin.ts's orphan-adopt path
+// needs the same three-valued proof, and importing a 5k-line route module to
+// reach one S3 helper drags the whole sandbox tree into that module's tests.
+import { proveBackupObject } from '../s3';
 import { eq, and, sql as sqlExpr } from 'drizzle-orm';
 import { orgScope, isCrossOrgActor, waitForCommand, UNARCHIVE_INLINE_WAIT_MS } from './_helpers';
 import {
@@ -1047,51 +1051,6 @@ export function isRecoverableTombstone(sbx: any): boolean {
   return !!sbx?.deletedAt
     && !!sbx.backupS3Key && sbx.backupState === 'completed'
     && String(sbx.errorMessage ?? '').trim() !== '';
-}
-
-/**
- * Does the backup object actually still exist? Three answers, not two.
- *
- *   'present'      — S3 says the object is there.
- *   'missing'      — S3 says it is not. Terminal: reapS3Keys deleted it and it
- *                    is not coming back.
- *   'unverifiable' — we could not ask (no credentials configured) or S3
- *                    answered something other than "absent". NOT the same as
- *                    'missing', and must not be collapsed into it: one means
- *                    the data is gone, the other means we do not know, and a
- *                    tenant told "your backup was purged" about a transient S3
- *                    error would stop trying to recover data that is still there.
- *
- * The key is used VERBATIM. backup_s3_key is written by the host-agent as
- * s3Client.Key("backups", <id>.tar.zst), which has ALREADY applied
- * PT_S3_PREFIX — prod rows read `prod/backups/<id>.tar.zst`. Re-applying the
- * prefix here would 404 every real backup and turn this guard into a blanket
- * refusal to recover anything.
- */
-export type BackupProof = 'present' | 'missing' | 'unverifiable';
-export async function proveBackupObject(bucket: string | null, key: string): Promise<BackupProof> {
-  const bkt      = bucket || process.env.PT_S3_BUCKET;
-  const endpoint = process.env.PT_S3_ENDPOINT;
-  const access   = process.env.PT_S3_ACCESS_KEY;
-  const secret   = process.env.PT_S3_SECRET_KEY;
-  if (!bkt || !endpoint || !access || !secret) return 'unverifiable';
-  const s3 = new (Bun as any).S3Client({
-    bucket: bkt,
-    // casGC.ts tolerates a scheme-qualified endpoint the same way; the prod var
-    // is bare (`s3.fr-par.scw.cloud`).
-    endpoint: endpoint.startsWith('http') ? endpoint : `https://${endpoint}`,
-    region: process.env.PT_S3_REGION ?? 'us-east-1',
-    accessKeyId: access, secretAccessKey: secret,
-  });
-  try {
-    return (await s3.exists(key)) ? 'present' : 'missing';
-  } catch (e: any) {
-    // A throw is NOT absence — Bun's exists() returns false for 404 and throws
-    // for anything else (403, DNS, TLS, timeout). Loud in the log, and the
-    // caller refuses rather than guessing.
-    console.warn(`[restore] backup-object probe failed for ${bkt}/${key}: ${e?.message ?? e}`);
-    return 'unverifiable';
-  }
 }
 
 // Hot-path TTL cache for sandbox rows. /exec, /files, /run-code all need the row

@@ -1746,3 +1746,45 @@ export const sandboxDeletions = pgTable('sandbox_deletions', {
   sandboxIdx: index('sbx_del_sandbox_idx').on(t.sandboxId),
   txidIdx:    index('sbx_del_txid_idx').on(t.txid, t.statementStart),
 }));
+
+// Inventory of backup objects in S3 that have NO sandboxes row at all.
+//
+// Measured on prod 2026-08-13: 99 such objects under prod/backups/, 230.28 GiB
+// (+3 under prod/archives/, 8.32 GiB). Every one was minted by the 24 h
+// failed-start purge in reconciler.ts, which hard-DELETEs the row and — unlike
+// the 30 d soft-delete purge two statements above it — never captures
+// backup_s3_key, so reapS3Keys never learns the object exists.
+//
+// Why a table and not a column, a tag, or a lifecycle rule:
+//   - the row is GONE, so nothing keyed on it can hold, find or reap the object;
+//   - the bucket has no lifecycle configuration, no versioning and no object
+//     lock (all three queried on platinum-production, 2026-08-13), so S3 will
+//     neither expire the object nor let us undo a delete;
+//   - trg_record_sandbox_deletion is AFTER UPDATE OF deleted_at, so a hard
+//     DELETE writes no ledger row and there is no surviving "orphaned since"
+//     timestamp anywhere. The object's LastModified is when the backup was
+//     TAKEN, not when it was orphaned — ageing a reaper off it would delete a
+//     backup taken in June that was orphaned this morning.
+// firstSeenAt is that missing clock, and it only starts once we have observed
+// the orphan. Everything else here exists so an operator can answer "whose is
+// it, how big, and did anyone act on it" without a bucket listing.
+export const orphanBackups = pgTable('orphan_backups', {
+  // The S3 key, verbatim as listed. Primary key because the key IS the object
+  // identity; sandboxId is derived from it and is not unique across prefixes.
+  s3Key:            text('s3_key').primaryKey(),
+  sandboxId:        text('sandbox_id').notNull(),
+  bucket:           text('bucket'),
+  sizeBytes:        bigint('size_bytes', { mode: 'number' }).notNull(),
+  // Proved from billing_events (org_id is NOT NULL there and survives the
+  // sandbox row); NULL when nothing proves ownership. Never operator-supplied.
+  orgId:            text('org_id'),
+  objectModifiedAt: timestamp('object_modified_at', { withTimezone: true }),
+  firstSeenAt:      timestamp('first_seen_at', { withTimezone: true }).defaultNow().notNull(),
+  lastSeenAt:       timestamp('last_seen_at', { withTimezone: true }).defaultNow().notNull(),
+  // Set by the adopt path. An adopted object has a row again, so it must never
+  // be reaped even if a later scan races the INSERT.
+  adoptedAt:        timestamp('adopted_at', { withTimezone: true }),
+  reapedAt:         timestamp('reaped_at', { withTimezone: true }),
+}, (t) => ({
+  sandboxIdx: index('orphan_backup_sandbox_idx').on(t.sandboxId),
+}));
