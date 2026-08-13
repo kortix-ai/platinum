@@ -156,7 +156,7 @@ export const DESTROY_SITES = {
     why: "UNFIXED. POST /:id/commands/complete stamps deleted_at on ANY host-reported state='deleted'. "
        + 'The host only reports it after a CP-issued sandbox.delete, so this amplifies an upstream '
        + 'decision rather than making one — but it is the write that made the 08-12 row vanish, and it '
-       + 'checks nothing. Tracked on fix/no-destruction-without-proof.',
+       + 'checks nothing. Tracked on fix/no-destruction-without-proof, which MERGED as #634 on 2026-08-13 WITHOUT covering this site — it is UNOWNED and needs a new branch, not a reader who assumes the merged one handled it.',
   },
   'reconciler-auto-delete-days': {
     file: 'reconciler.ts', sites: 2, safety: 'UNSAFE',
@@ -168,13 +168,13 @@ export const DESTROY_SITES = {
     file: 'reconciler.ts', sites: 1, safety: 'UNSAFE',
     why: 'UNFIXED. Archive failing "cannot stat" terminalizes the row (#218, to break a 10-day retry loop). '
        + 'The claim "the data is unrecoverable" is about the LOCAL files — it says nothing about an S3 '
-       + 'backup, which is a different key. Tracked on fix/no-destruction-without-proof.',
+       + 'backup, which is a different key. Tracked on fix/no-destruction-without-proof, which MERGED as #634 on 2026-08-13 WITHOUT covering this site — it is UNOWNED and needs a new branch, not a reader who assumes the merged one handled it.',
   },
   'reconciler-drifted-tombstone': {
     file: 'reconciler.ts', sites: 2, safety: 'UNSAFE',
     why: 'UNFIXED. deleted_at set + live state → state=deleted + sandbox.delete. It authors no tombstone, but it '
        + 'is the step that converts ANY tombstone (however wrongly minted upstream) into an irreversible '
-       + 'on-disk purge. Tracked on fix/no-destruction-without-proof.',
+       + 'on-disk purge. Tracked on fix/no-destruction-without-proof, which MERGED as #634 on 2026-08-13 WITHOUT covering this site — it is UNOWNED and needs a new branch, not a reader who assumes the merged one handled it.',
   },
 
   // ── SAFE: the row provably never held data (#634) ─────────────────────────
