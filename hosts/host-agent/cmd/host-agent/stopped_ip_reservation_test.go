@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/recovery"
@@ -70,6 +71,80 @@ func isReserved(ip string) bool {
 	ipMu.Lock()
 	defer ipMu.Unlock()
 	return usedIPs[oct]
+}
+
+func TestUnarchiveRegistersItsStoppedAddressImmediately(t *testing.T) {
+	root := t.TempDir()
+	withPool(t, root)
+	writeStopMeta(t, root, "sbx_unarchived", "10.42.1.178")
+	jailDir := filepath.Join(root, "vms", "sbx_unarchived")
+
+	if !reserveStoppedIPFromJail("sbx_unarchived", jailDir) {
+		t.Fatal("a valid unarchived stop-snap must be registered without waiting for an agent restart")
+	}
+	if _, err := reclaimGuestIP("sbx_unarchived", "10.42.1.178"); err != nil {
+		t.Fatalf("the unarchived owner must be able to reclaim its address: %v", err)
+	}
+}
+
+func TestUnarchiveJoinsExistingStoppedClaimants(t *testing.T) {
+	root := t.TempDir()
+	withPool(t, root)
+	writeStopMeta(t, root, "sbx_first", "10.42.1.14")
+	writeStopMeta(t, root, "sbx_second", "10.42.1.14")
+
+	if !reserveStoppedIPFromJail("sbx_first", filepath.Join(root, "vms", "sbx_first")) {
+		t.Fatal("first stopped claimant was not registered")
+	}
+	if !reserveStoppedIPFromJail("sbx_second", filepath.Join(root, "vms", "sbx_second")) {
+		t.Fatal("second stopped claimant must join the owner set")
+	}
+	idx, _ := recovery.IPOct("10.42.1.14")
+	ipMu.Lock()
+	owners := len(stoppedIPOwner[idx])
+	ipMu.Unlock()
+	if owners != 2 {
+		t.Fatalf("want two stopped claimants, got %d", owners)
+	}
+}
+
+func TestUnarchiveNeverConvertsALiveAllocationIntoOwnership(t *testing.T) {
+	root := t.TempDir()
+	withPool(t, root)
+	writeStopMeta(t, root, "sbx_stale_archive", "10.42.1.188")
+	idx, _ := recovery.IPOct("10.42.1.188")
+	ipMu.Lock()
+	usedIPs[idx] = true // live hypervisor or in-flight create: no stopped owners
+	ipMu.Unlock()
+
+	if reserveStoppedIPFromJail("sbx_stale_archive", filepath.Join(root, "vms", "sbx_stale_archive")) {
+		t.Fatal("an occupied address must not become the archive's reservation")
+	}
+	if _, err := reclaimGuestIP("sbx_stale_archive", "10.42.1.188"); err == nil {
+		t.Fatal("the stale archive must be refused while a live/in-flight guest owns the address")
+	}
+}
+
+func TestUnarchiveCommandWiresTheReservationAfterExtraction(t *testing.T) {
+	b, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(b)
+	start := strings.Index(src, `case "sandbox.unarchive":`)
+	if start < 0 {
+		t.Fatal("could not locate sandbox.unarchive command block")
+	}
+	end := strings.Index(src[start:], `case "sandbox.backup":`)
+	if end < 0 {
+		t.Fatal("could not locate sandbox.unarchive command block")
+	}
+	block := src[start : start+end]
+	extract := strings.Index(block, `exec.Command("tar"`)
+	hold := strings.Index(block, `reserveStoppedIPFromJail(p.SandboxID, jailDir)`)
+	if extract < 0 || hold < 0 || hold < extract {
+		t.Fatal("sandbox.unarchive must register the stop-snap IP after successful extraction")
+	}
 }
 
 func TestAStoppedSandboxKeepsItsAddressAcrossAnAgentRestart(t *testing.T) {

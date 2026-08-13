@@ -2588,6 +2588,13 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = fmt.Sprintf("unarchive tar: %v: %s", err, string(out))
 			break
 		}
+		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
+		if !reserveStoppedIPFromJail(p.SandboxID, jailDir) {
+			// Expected when this address is already live/in-flight. The later
+			// sandbox.start refuses rather than double-allocating, and the CP can
+			// relocate from the preserved S3 snapshot.
+			log.Printf("[host-agent] sandbox %s unarchived without an IP hold (no valid stop-meta or address already occupied)", p.SandboxID)
+		}
 		// Keep the local copy as a hot cache — next archive cycle can re-use
 		// it if nothing changed. S3 is the master, this is just convenience.
 		result = map[string]any{"ok": true}
@@ -4844,6 +4851,45 @@ func holdStoppedIP(sandboxID string, idx int) {
 		stoppedIPOwner[idx] = map[string]struct{}{}
 	}
 	stoppedIPOwner[idx][sandboxID] = struct{}{}
+}
+
+// reserveStoppedIPFromJail registers a stop-snap that appeared after startup,
+// most notably sandbox.unarchive. The startup sweep cannot see an archive that
+// is still in S3, so extracting it without updating this in-memory index leaves
+// its baked guest IP available to the next create until the agent restarts.
+//
+// usedIPs-with-no-owner means a live hypervisor or an in-flight allocation owns
+// the address. Never turn that into a stopped reservation: reclaimGuestIP would
+// otherwise let the unarchived sandbox evict a live VM. An existing owner SET,
+// however, is the legitimate multi-stopped-sibling case; add this claimant.
+func reserveStoppedIPFromJail(sandboxID, jailDir string) bool {
+	b, err := os.ReadFile(filepath.Join(jailDir, "stop-snap", "stop-meta.json"))
+	if err != nil {
+		return false
+	}
+	var m stopSnapMeta
+	if json.Unmarshal(b, &m) != nil || m.IP == "" {
+		return false
+	}
+	idx, ok := recovery.IPOct(m.IP)
+	if !ok {
+		return false
+	}
+
+	ipMu.Lock()
+	defer ipMu.Unlock()
+	if owners := stoppedIPOwner[idx]; owners != nil {
+		usedIPs[idx] = true
+		owners[sandboxID] = struct{}{}
+		return true
+	}
+	if usedIPs[idx] {
+		// Occupied by a live/in-flight guest, not held by stopped snapshots.
+		return false
+	}
+	usedIPs[idx] = true
+	stoppedIPOwner[idx] = map[string]struct{}{sandboxID: {}}
+	return true
 }
 
 // releaseStoppedIPHold drops a sandbox's hold. Called from EVERY path that

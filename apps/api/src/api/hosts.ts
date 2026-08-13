@@ -2123,6 +2123,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           upd.metadata = sql`COALESCE(${sandboxes.metadata}, '{}'::jsonb) - 'resize_prev'`;
         }
         if (u.state === 'running' && !upd.startedAt) upd.startedAt = new Date();
+        // error_message describes the latest failed transition, not permanent
+        // sandbox identity. In particular /start uses a preserved duplicate-IP
+        // refusal to avoid the same host on the next retry; once a start works,
+        // retaining that marker would cause a later stop/start to migrate for a
+        // conflict that no longer exists. host_events remains the audit history.
+        if (u.state === 'running') upd.errorMessage = null;
         // Any terminal state must release capacity. Missing 'failed-start' here was the
         // root cause of the 503 "no capacity" errors under burst load — failed creates
         // kept their cpu/ram allocation forever.

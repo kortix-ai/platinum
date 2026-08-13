@@ -41,6 +41,7 @@ import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../ru
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion } from '../regions';
 import { scopedSandboxIds } from '../sandboxScope';
 import { sweepFailedSandboxes } from '../sweepFailed';
+import { isGuestIpConflict } from '../buildRetry';
 
 // The re-place lifecycle paths (start / clone / fork) all use the same atomic
 // fail-closed reserveCapacity() that cold-boot uses — 503 rather than physically
@@ -4285,6 +4286,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               gpus: sbx.gpus ?? 0,
               region: normalizeToPublicRegion(sbx.region) ?? undefined,
               family: origHost?.family || null,
+              requiredVsockCid: sbx.vsockCid,
               minSecretPolicyV,
             });
             if (sched) targetHostId = sched.hostId;
@@ -4374,26 +4376,39 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // must come back on and who is holding it. On another host that address is
       // free, and the S3 stop-snap restores the SAME memory image — the resume
       // stays stateful.
-      // 'stopped' belongs in this list, exactly as it does in /resume. Since
-      // #636 the host HOLDS a stopped box's address (settleStoppedIP), so a
-      // stopped neighbour on the same host+IP will make the resume refuse just
-      // as surely as a running one; on an agent predating #636 the address is
-      // instead bare and already re-handed to some newer create. Either way the
-      // resume cannot succeed here, and omitting the state made /start miss the
-      // conflict entirely and enqueue the doomed attempt anyway.
-      const ipConflict = !!sbx.internalIp && !!sbx.hostId && (await db.select({ n: sandboxes.id })
+      // A STOPPED neighbour alone is not proof of a conflict. The host keeps a
+      // SET of stopped claimants for a reused address; whichever resumes first
+      // consumes the reservation, and only then must the remaining siblings move.
+      // Treat active neighbours as proven occupants. Also trust the host's most
+      // recent explicit refusal: /commands/complete preserves that error while
+      // converting failed-start back to stopped, so a late-unarchive ownership
+      // gap recovers on the next start even when the CP's rows missed the holder.
+      const activeIpNeighbour = !!sbx.internalIp && !!sbx.hostId && (await db.select({ n: sandboxes.id })
         .from(sandboxes)
         .where(and(
           eq(sandboxes.hostId, sbx.hostId),
           eq(sandboxes.internalIp, sbx.internalIp),
           ne(sandboxes.id, id),
-          inArray(sandboxes.state, ['running', 'starting', 'restoring', 'stopped']),
+          inArray(sandboxes.state, ['running', 'starting', 'resuming', 'restoring', 'stopping', 'migrating']),
         )).limit(1)).length > 0;
+      const refusedHereBefore = isGuestIpConflict(sbx.errorMessage);
+      const ipConflict = activeIpNeighbour || refusedHereBefore;
       if (ipConflict) {
-        console.warn(`[start] ${id}: guest IP ${sbx.internalIp} on host ${sbx.hostId} is held by another live sandbox — `
+        console.warn(`[start] ${id}: guest IP ${sbx.internalIp} cannot resume on host ${sbx.hostId} `
+          + `(${activeIpNeighbour ? 'active neighbour' : 'previous host refusal'}) — `
           + `re-placing to keep the resume STATEFUL (refsFresh=${refsFresh})`);
       }
-      if ((!origAlive || ipConflict) && refsFresh) {
+      const mustRelocate = !origAlive || ipConflict;
+      if (mustRelocate && !refsFresh) {
+        await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
+        invalidateSbx(id);
+        return c.json({
+          error: 'sandbox cannot start on its current host and its off-host memory snapshot is missing or stale',
+          code: 'relocation_snapshot_unavailable', state: 'stopped',
+        }, 503);
+      }
+      if (mustRelocate) {
+        let reservedTarget: string | null = null;
         try {
           const sched = await schedule({
             cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
@@ -4411,42 +4426,70 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             // sides of the move. /resume has carried this exclusion since the
             // same investigation; only /start was left without it.
             //
-            // Excluding a host guaranteed to refuse is not churn, it is the
-            // placement working. If nothing else is free, schedule() returns
-            // null and we leave the box where it is — which is what happened
-            // anyway, minus the doomed attempt.
-            excludeHostIds: ipConflict ? [sbx.hostId!] : null,
+            // Always exclude the source once relocation is mandatory. A dead
+            // host is already filtered by health, but the explicit exclusion
+            // keeps a heartbeat race from handing it back while this request is
+            // in flight. A conflicting live host is otherwise a top candidate.
+            excludeHostIds: [sbx.hostId!],
+            // This /start path has no rsync fallback: fetch_snap reads CAS refs
+            // from S3. Filter capability before schedule() books capacity.
+            requireS3Configured: true,
+            capacityReconcileExcludeSandboxId: id,
+            requiredVsockCid: sbx.vsockCid,
           });
-          const [tgt] = sched
-            ? await db.select().from(hosts).where(eq(hosts.id, sched.hostId)).limit(1)
-            : [undefined as any];
-          if (sched && tgt && (tgt.metadata as any)?.s3Configured) {
-            const fetchCmd = await enqueueHostCommand({
-              hostId: sched.hostId, sandboxId: id, op: 'sandbox.fetch_snap',
-              payload: {
-                sandboxId: id,
-                refs: {
-                  rootfsManifestKey: sbx.snapRefsRootfsKey,
-                  rootfsSizeBytes:   sbx.snapRefsRootfsSize ?? 0,
-                  memManifestKey:    sbx.snapRefsMemKey,
-                  memSizeBytes:      sbx.snapRefsMemSize ?? 0,
-                  sidecarS3Key:      sbx.snapRefsSidecarKey ?? '',
-                  s3Bucket:          sbx.snapRefsBucket ?? '',
-                },
-              },
-            });
-            const fetched = await waitForCommand(fetchCmd, UNARCHIVE_INLINE_WAIT_MS);
-            if (fetched?.status === 'done') {
-              await db.update(sandboxes).set({ hostId: sched.hostId }).where(eq(sandboxes.id, id));
-              invalidateSbx(id);
-              console.warn(`[start] ${id}: re-placed on ${sched.hostId} from its S3 stop-snap `
-                + `(${origAlive ? 'guest IP held by another sandbox' : 'host not ready'}) — resume stays stateful`);
-            } else {
-              console.warn(`[start] ${id}: fetch_snap to ${sched.hostId} did not complete (cmd=${fetchCmd}); leaving on ${sbx.hostId}`);
-            }
+          if (!sched) {
+            await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
+            invalidateSbx(id);
+            return c.json({
+              error: 'no compatible host currently has enough capacity to resume this sandbox',
+              code: 'relocation_unavailable', state: 'stopped',
+            }, 503);
           }
+          reservedTarget = sched.hostId;
+          const fetchCmd = await enqueueHostCommand({
+            hostId: sched.hostId, sandboxId: id, op: 'sandbox.fetch_snap',
+            payload: {
+              sandboxId: id,
+              refs: {
+                rootfsManifestKey: sbx.snapRefsRootfsKey,
+                rootfsSizeBytes:   sbx.snapRefsRootfsSize ?? 0,
+                memManifestKey:    sbx.snapRefsMemKey,
+                memSizeBytes:      sbx.snapRefsMemSize ?? 0,
+                sidecarS3Key:      sbx.snapRefsSidecarKey ?? '',
+                s3Bucket:          sbx.snapRefsBucket ?? '',
+              },
+            },
+          });
+          const fetched = await waitForCommand(fetchCmd, UNARCHIVE_INLINE_WAIT_MS);
+          if (fetched?.status !== 'done') {
+            await releaseCapacity(sched.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0);
+            reservedTarget = null;
+            await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
+            invalidateSbx(id);
+            return c.json({
+              error: fetched?.status === 'failed'
+                ? 'failed to copy the stateful snapshot to the replacement host'
+                : 'snapshot copy to the replacement host is still incomplete; retry start',
+              code: fetched?.status === 'failed' ? 'relocation_fetch_failed' : 'relocation_fetch_timeout',
+              state: 'stopped', command_id: fetchCmd,
+            }, 503);
+          }
+          await db.update(sandboxes).set({ hostId: sched.hostId, errorMessage: null }).where(eq(sandboxes.id, id));
+          reservedTarget = null; // the sandbox now owns schedule()'s booking
+          invalidateSbx(id);
+          console.warn(`[start] ${id}: re-placed on ${sched.hostId} from its S3 stop-snap `
+            + `(${origAlive ? 'guest IP conflict' : 'host not ready'}) — resume stays stateful`);
         } catch (e: any) {
-          console.warn(`[start] ${id}: dead-host re-placement failed (${e?.message ?? e}); leaving on ${sbx.hostId}`);
+          if (reservedTarget) {
+            await releaseCapacity(reservedTarget, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
+          }
+          await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id)).catch(() => {});
+          invalidateSbx(id);
+          console.warn(`[start] ${id}: re-placement failed (${e?.message ?? e}); leaving on ${sbx.hostId}`);
+          return c.json({
+            error: 'sandbox relocation failed before start; retry later',
+            code: 'relocation_failed', state: 'stopped',
+          }, 503);
         }
       }
     }
@@ -4460,6 +4503,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (auth.role !== 'admin') {
       const pv = await poolViolation(db, auth.orgId, fresh!.cpu, fresh!.ramMb, fresh!.diskGb, id);
       if (pv) {
+        // A cross-host relocation has already been booked by schedule(). Same-
+        // host starts have not called reserveCapacity yet. Give only the former
+        // back before returning, otherwise a tenant pool refusal leaks fleet
+        // capacity on the replacement host.
+        if (fresh!.hostId !== sbx.hostId) {
+          await releaseCapacity(fresh!.hostId!, fresh!.cpu, fresh!.ramMb, fresh!.diskGb, fresh!.gpus ?? 0);
+        }
         await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
         invalidateSbx(id);
         return c.json({ error: `org resource pool exhausted — ${pv.used}/${pv.cap} ${pv.resource === 'cpu' ? 'vCPU' : pv.resource === 'disk_gb' ? 'GB disk' : 'MB RAM'} in use, starting this needs ${pv.adding} more. Stop some sandboxes or ask the operator to raise your tier.`, code: 'pool_exceeded', resource: pv.resource, used: pv.used, adding: pv.adding, cap: pv.cap }, 429);
@@ -4504,12 +4554,23 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // The stored egress policy is spliced in by enqueueHostCommand — sandbox.start
     // is classified fresh-TAP (hostCommandPolicy.ts). The host rebuilds the TAP
     // from scratch here, taking the per-sandbox nft chain with it.
-    await enqueueHostCommand({
-      hostId: fresh!.hostId!,
-      sandboxId: id,
-      op: 'sandbox.start',
-      payload: { sandboxId: id, ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}) },
-    });
+    try {
+      await enqueueHostCommand({
+        hostId: fresh!.hostId!,
+        sandboxId: id,
+        op: 'sandbox.start',
+        payload: { sandboxId: id, ...(startSnapRefs ? { snapRefs: startSnapRefs } : {}) },
+      });
+    } catch (e: any) {
+      // Both branches own exactly one reservation here: schedule() for a move,
+      // reserveCapacity() for an in-place start. No command means no VM can
+      // consume it, so release and make the request safely retryable.
+      await releaseCapacity(fresh!.hostId!, fresh!.cpu, fresh!.ramMb, fresh!.diskGb, fresh!.gpus ?? 0).catch(() => {});
+      await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id)).catch(() => {});
+      invalidateSbx(id);
+      console.warn(`[start] ${id}: failed to enqueue start on ${fresh!.hostId}: ${e?.message ?? e}`);
+      return c.json({ error: 'failed to queue sandbox start; retry later', code: 'start_enqueue_failed', state: 'stopped' }, 503);
+    }
     await audit(auth, 'sandbox.start', id, c);
     const finalState = await maybeWait(c, id, 'starting');
     return c.json({ id, state: finalState, host_id: fresh!.hostId });
@@ -5203,6 +5264,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             gpus: sbx.gpus ?? 0,
             region: normalizeToPublicRegion(sbx.region) ?? undefined,
             family, minSecretPolicyV,
+            requiredVsockCid: sbx.vsockCid,
           });
           if (sched) targetHostId = sched.hostId;
         } catch {}
@@ -5254,35 +5316,34 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // guest RAM in stop-snap. On another host the address is free and the S3
       // stop-snap restores the SAME memory image, so the resume stays stateful.
       //
-      // 'stopped' BELONGS IN THIS LIST, and leaving it out cost 39 retries.
-      //
-      // The original reasoning was "only a LIVE holder can refuse it; two
-      // STOPPED boxes sharing an address is the ordinary aftermath of address
-      // reuse and must not cause churn". That is true of the CP's own model and
-      // false of the HOST's. Since the 2026-08-05 duplicate-IP fix the agent
-      // reserves addresses out of stopped snapshots too
-      // (reserveIPsFromStoppedSnaps), because a stopped box must get its own
-      // address back when it resumes.
-      //
-      // So a stopped neighbour DOES refuse the resume, and excluding it here
-      // made the CP re-pick the very host that would reject it. Measured on
-      // prod 2026-08-10: 39 start_replace_needed events for one sandbox, all on
-      // 51.158.248.124, inside 50 seconds — a hot loop, not the "next start
-      // re-places it" the event's own doc comment promises.
-      //
-      // The churn the old comment feared does not follow: excluding a host that
-      // is guaranteed to refuse is not churn, it is the placement working. If
-      // no other host is free the scheduler returns nothing and the box stays
-      // stopped, which is exactly what it did anyway — minus the retry storm.
-      const ipHeldByLiveNeighbour = !!sbx.internalIp && !!sbx.hostId
+      // A stopped reservation is multi-owner by design: several snapshots may
+      // name the same recycled address, and any one of them may resume while no
+      // VM is live. Only an active neighbour proves the address is occupied.
+      // The second proof is the host's own latest refusal, preserved in
+      // error_message when /commands/complete converts failed-start → stopped.
+      const activeIpNeighbour = !!sbx.internalIp && !!sbx.hostId
         && (await db.select({ id: sandboxes.id }).from(sandboxes).where(and(
              eq(sandboxes.hostId, sbx.hostId),
              eq(sandboxes.internalIp, sbx.internalIp),
              ne(sandboxes.id, id),
-             inArray(sandboxes.state, ['running', 'starting', 'restoring', 'stopped']),
+             inArray(sandboxes.state, ['running', 'starting', 'resuming', 'restoring', 'stopping', 'migrating']),
            )).limit(1)).length > 0;
-      const cantStartHere = ipHeldByLiveNeighbour || !srcHost || srcHost.state !== 'ready'
-        || Date.now() - srcHost.lastHeartbeat.getTime() > 30_000
+      const refusedHereBefore = isGuestIpConflict(sbx.errorMessage);
+      const ipConflict = activeIpNeighbour || refusedHereBefore;
+      const sourceUnavailable = !srcHost || srcHost.state !== 'ready'
+        || Date.now() - srcHost.lastHeartbeat.getTime() > 30_000;
+      const refsFresh = !!(sbx.snapRefsUploadedAt
+        && (!sbx.stoppedAt || sbx.snapRefsUploadedAt >= sbx.stoppedAt));
+      const hasOffHostSnapshot = !!(sbx.snapRefsRootfsKey && sbx.snapRefsMemKey && refsFresh);
+      if (sourceUnavailable && !hasOffHostSnapshot) {
+        await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
+        invalidateSbx(id);
+        return c.json({
+          error: 'source host is unavailable and the latest stateful snapshot is not present off-host',
+          code: 'relocation_snapshot_unavailable', state: 'stopped',
+        }, 503);
+      }
+      const cantStartHere = ipConflict || sourceUnavailable
         || (srcHost.cpuTotal    - srcHost.cpuAllocated)    < sbx.cpu
         || (srcHost.ramTotalMb  - srcHost.ramAllocatedMb)  < sbx.ramMb
         || (srcHost.diskTotalGb - srcHost.diskAllocatedGb) < sbx.diskGb
@@ -5342,6 +5403,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                -- cold-fetch path would quietly become the only one.
                AND COALESCE((h.metadata->>'mem_used_pct')::float, 0) < ${hostRamRefusePct()}
                AND COALESCE(h.proxy_reachable, true)
+               AND ${sourceUnavailable
+                 ? sqlExpr`COALESCE(h.metadata->>'s3Configured', 'false') = 'true'`
+                 : sqlExpr`true`}
              ORDER BY h.cpu_allocated ASC, r.warmed_at DESC
              LIMIT 1
           `) as Array<{ hostId: string }>;
@@ -5352,6 +5416,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             const placement = await scheduleOnHost(replicas[0].hostId, {
               cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
               gpus: sbx.gpus ?? 0, minSecretPolicyV,
+              requiredVsockCid: sbx.vsockCid,
             });
             if (placement) {
               sched = placement;
@@ -5372,7 +5437,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             // through to a resume that is guaranteed to hit the same conflict.
             // The other cantStartHere reasons (dead, out of capacity,
             // unreachable) already make the source unschedulable on their own.
-            excludeHostIds: ipHeldByLiveNeighbour ? [sbx.hostId!] : null,
+            excludeHostIds: [sbx.hostId!],
+            // A dead source cannot provide the rsync fallback used by
+            // migrateSandbox. In that case only an S3-capable target is valid.
+            requireS3Configured: sourceUnavailable,
+            capacityReconcileExcludeSandboxId: id,
+            requiredVsockCid: sbx.vsockCid,
           });
         }
         if (sched && sched.hostId !== sbx.hostId) {
@@ -5440,6 +5510,19 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           invalidateSbx(id);
           return c.json(SECRETS_UNSUPPORTED_BODY, 503);
         }
+        // cantStartHere was proven above. Falling through would reserve and
+        // enqueue on the dead/saturated/refusing source—the exact retry loop
+        // this path exists to avoid. Leave the snapshot untouched and make the
+        // lack of a compatible target explicitly retryable.
+        if (sched?.hostId === sbx.hostId) {
+          await releaseCapacity(sched.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
+        }
+        await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
+        invalidateSbx(id);
+        return c.json({
+          error: 'no compatible host currently has enough capacity to resume this sandbox',
+          code: 'relocation_unavailable', state: 'stopped',
+        }, 503);
       }
     }
     const [fresh] = await db.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1);

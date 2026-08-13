@@ -45,7 +45,7 @@ export async function requiredSecretPolicyVForSandbox(
 // Inline capacity recompute — when the scheduler is about to 503, run this first to
 // drop any leaked allocations from the host row, then retry. The reconciler does the
 // same job on a 10 s cycle, but we want zero recovery window for user-visible 503s.
-async function reconcileHostCapacity(): Promise<void> {
+async function reconcileHostCapacity(excludeSandboxId: string | null = null): Promise<void> {
   // Exclusion list mirrors reconciler.ts cycle's capacity step + hosts.ts's
   // releaseCapacity trigger states. Stopped/deleted/archived sandboxes do
   // not consume host CPU/RAM/disk — their CH process is gone. Including
@@ -60,6 +60,7 @@ async function reconcileHostCapacity(): Promise<void> {
         FROM ${sandboxes}
        WHERE deleted_at IS NULL
          AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
+         AND ${excludeSandboxId ? sql`${sandboxes.id} <> ${excludeSandboxId}` : sql`true`}
        GROUP BY host_id
     )
     UPDATE hosts h
@@ -77,6 +78,7 @@ async function reconcileHostCapacity(): Promise<void> {
        SELECT 1 FROM ${sandboxes} s
         WHERE s.host_id = h.id AND s.deleted_at IS NULL
           AND s.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
+          AND ${excludeSandboxId ? sql`s.id <> ${excludeSandboxId}` : sql`true`}
      )
        AND (h.cpu_allocated > 0 OR h.ram_allocated_mb > 0 OR h.disk_allocated_gb > 0 OR h.gpu_allocated > 0)
   `);
@@ -268,6 +270,8 @@ async function tryAllocateOnAnyHost(
   excludeHostIds: string[] | null = null,
   family: string | null = null,
   preferSnapshotName: string | null = null,
+  requireS3Configured = false,
+  requiredVsockCid: number | null = null,
   minSecretPolicyV = 0,
 ): Promise<{ id: string } | undefined> {
   const exclude = excludeHostIds && excludeHostIds.length ? excludeHostIds : null;
@@ -289,6 +293,21 @@ async function tryAllocateOnAnyHost(
         AND ${hosts.secretPolicyV} >= ${minSecretPolicyV}
         AND ${datacenters ? sql`region = ANY(ARRAY[${sql.join(datacenters.map((d) => sql`${d}`), sql`, `)}]::text[])` : sql`true`}
         AND ${exclude ? sql`id <> ALL(ARRAY[${sql.join(exclude.map((e) => sql`${e}`), sql`, `)}]::text[])` : sql`true`}
+        -- Some placements have no source-host fallback: a stopped sandbox on a
+        -- dead/conflicting host can only restore its memory image by pulling CAS
+        -- refs from S3. Filter that capability BEFORE the atomic allocation so a
+        -- non-S3 host is never booked and then abandoned by the caller.
+        AND ${requireS3Configured ? sql`COALESCE(metadata->>'s3Configured', 'false') = 'true'` : sql`true`}
+        -- A memory snapshot resumes with its original vsock CID. Unlike a cold
+        -- create, relocation cannot silently pick a new one without rewriting
+        -- the snapshot/stop-meta and breaking CP↔guest routing. Refuse targets
+        -- where that per-host CID is already occupied.
+        AND ${requiredVsockCid != null ? sql`NOT EXISTS (
+          SELECT 1 FROM ${sandboxes} cid_owner
+           WHERE cid_owner.host_id = ${hosts}.id
+             AND cid_owner.vsock_cid = ${requiredVsockCid}
+             AND cid_owner.deleted_at IS NULL
+        )` : sql`true`}
         -- Snapshot-compatibility gate. When the caller pins a family
         -- (auto-migrate from a stopped sandbox), refuse hosts in any
         -- other family — CH /restore would fail at VCPU init. An empty
@@ -435,6 +454,16 @@ export async function schedule(
     // heartbeat'd snapshotTemplates already include this snapshot, so the
     // spawn forks warm instead of cold-booting. Outranks preferTemplateDir.
     preferSnapshotName?: string | null;
+    // Require a host whose latest heartbeat says it can resolve S3 CAS refs.
+    // Used by relocation paths that cannot fall back to source-host rsync.
+    requireS3Configured?: boolean;
+    // A lifecycle route may temporarily claim a stopped row as `starting`
+    // before looking for an alternate host. Exclude that row from the inline
+    // capacity recompute or a no-target result would ghost-book it back onto
+    // its source host just before the route rolls the claim back to stopped.
+    capacityReconcileExcludeSandboxId?: string | null;
+    // Stateful relocation must preserve the CID baked into stop-meta.
+    requiredVsockCid?: number | null;
     // A sandbox carrying bound org secrets must only land on a host whose
     // heartbeat advertises an enforced, live secrets datapath.
     minSecretPolicyV?: number;
@@ -451,10 +480,12 @@ export async function schedule(
   const exclude = req.excludeHostIds && req.excludeHostIds.length ? req.excludeHostIds : null;
   const family = req.family && req.family.length ? req.family : null;
   const preferSnap = req.preferSnapshotName && req.preferSnapshotName.length ? req.preferSnapshotName : null;
+  const requireS3Configured = req.requireS3Configured === true;
+  const requiredVsockCid = req.requiredVsockCid ?? null;
   const minSecretPolicyV = Math.max(0, req.minSecretPolicyV ?? 0);
 
   let row = await tryAllocateOnAnyHost(
-    dbOrTx, req, gpus, datacenters, preferTpl, exclude, family, preferSnap, minSecretPolicyV,
+    dbOrTx, req, gpus, datacenters, preferTpl, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV,
   );
   if (!row) {
     // Catch the burst case where capacity was just released but
@@ -463,13 +494,13 @@ export async function schedule(
     // re-introduced the very burst-skew problem the primary path fixed).
     // reconcileHostCapacity uses the global db (committed reads); running
     // it inside a tx would just lock the hosts table for ourselves.
-    await reconcileHostCapacity().catch(() => {});
+    await reconcileHostCapacity(req.capacityReconcileExcludeSandboxId ?? null).catch(() => {});
     row = await tryAllocateOnAnyHost(
-      dbOrTx, req, gpus, datacenters, preferTpl, exclude, family, preferSnap, minSecretPolicyV,
+      dbOrTx, req, gpus, datacenters, preferTpl, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV,
     );
     if (!row) return null;
   }
-  const vsockCid = await allocVsockCid(row.id, tx);
+  const vsockCid = requiredVsockCid ?? await allocVsockCid(row.id, tx);
   return { hostId: row.id, vsockCid };
 }
 
@@ -486,6 +517,9 @@ export async function scheduleOnHost(
     // probation verifier, whose whole job is to prove a cordoned host can boot.
     // Everything else is new work and must respect the cordon.
     allowCordoned?: boolean;
+    // Stateful moves keep the CID stored in stop-meta. Reject this named host
+    // when another live row already owns it.
+    requiredVsockCid?: number | null;
   },
   tx?: DBOrTx,
 ): Promise<Placement | null> {
@@ -522,10 +556,16 @@ export async function scheduleOnHost(
        -- did. Every caller of this function (seed baker, admin-pinned create,
        -- replica placement) is NEW work, so the cordon applies to all of them.
        AND ${req.allowCordoned ? sql`TRUE` : sql`COALESCE(metadata->>'cordoned', '') <> 'true'`}
+       AND ${req.requiredVsockCid != null ? sql`NOT EXISTS (
+         SELECT 1 FROM ${sandboxes} cid_owner
+          WHERE cid_owner.host_id = ${hostId}
+            AND cid_owner.vsock_cid = ${req.requiredVsockCid}
+            AND cid_owner.deleted_at IS NULL
+       )` : sql`true`}
      RETURNING id
   `);
   if (!(upd as any[])[0]) return null;
-  const vsockCid = await allocVsockCid(hostId, tx);
+  const vsockCid = req.requiredVsockCid ?? await allocVsockCid(hostId, tx);
   return { hostId, vsockCid };
 }
 
