@@ -211,7 +211,25 @@ if (_limit) {
 }
 const baseOpts = {
   idle_timeout: 30,
-  max_lifetime: 120,
+  // 1800 (30 min) — RESTORED to its original plan-cache value on 2026-08-13.
+  //
+  // It was cut to 120 as a MITIGATION for a POOLER failure: behind
+  // PlanetScale's pooler, a connection could land on a read-only backend and
+  // stay poisoned, and nothing evicts a poisoned connection — so max_lifetime
+  // was the only bound on the blast radius. #615 moved prod to the DIRECT
+  // endpoint (:5432). There is no pooler, so there is no poisoned connection to
+  // bound, and the mitigation now buys nothing.
+  //
+  // It was not free. 120s recycles a ~16-connection pool ~8 times a minute
+  // forever, and that churn fragments the allocator: prod reached rss 5.58 GB
+  // against heapUsed 0.72 GB — 93% of the 6 GB cgroup limit — roughly every 12
+  // hours, paging cp.memory.pressure and needing a restart that dropped it to
+  // 0.12 GB. Live objects were never the problem; the ~4.8 GB gap is freed
+  // pages the allocator has not returned.
+  //
+  // If prod is ever pointed back at :6432, this must go back to 120 — the
+  // mitigation is correct for that world and only that world.
+  max_lifetime: 1800,
   connect_timeout: 5,
   // PlanetScale/PSBouncer (transaction pooler) can't reuse server-side prepared
   // statements across pooled connections — disable them. Harmless on a direct
