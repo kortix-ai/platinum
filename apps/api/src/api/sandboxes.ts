@@ -5728,6 +5728,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
 
     await enqueueHostCommand({
+      destroys: 'user-delete-sandbox',
       hostId: sbx.hostId!,
       sandboxId: id,
       op: 'sandbox.delete',
@@ -5791,6 +5792,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           SELECT state, stopped_at FROM ${sandboxes} WHERE id = ${id}
         )
         UPDATE ${sandboxes}
+           -- DESTROY(user-delete-sandbox): the owner asked for this one.
            SET state = 'stopping', deleted_at = now()
          WHERE id = ${id}
         RETURNING (SELECT state      FROM prev) AS prev_state,

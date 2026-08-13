@@ -151,6 +151,7 @@ async function softDeleteOrganization(
     ON CONFLICT (org_id) DO UPDATE SET
       name       = EXCLUDED.name,
       email      = COALESCE(org_tombstones.email, EXCLUDED.email),
+      // DESTROY(org-tombstone-upsert): org_tombstones, not sandboxes.
       deleted_at = now(),
       deleted_by = EXCLUDED.deleted_by,
       reason     = EXCLUDED.reason

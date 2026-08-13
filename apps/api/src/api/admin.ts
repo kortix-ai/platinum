@@ -1554,11 +1554,13 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     // (b) soft-delete sandboxes + enqueue sandbox.delete (rm vms/<id> + snapshots/<id>).
     for (const s of sbxRows) {
+      // DESTROY(admin-purge-org-storage): an operator explicitly asking to reclaim
+      // ONE named org, dry-run first and audited.
       await db.execute(sql`
         UPDATE sandboxes SET deleted_at = NOW(), state = 'deleted'
          WHERE id = ${s.id} AND deleted_at IS NULL`);
       if (s.host_id) {
-        await enqueueHostCommand({ hostId: s.host_id, sandboxId: s.id, op: 'sandbox.delete', payload: { sandboxId: s.id } });
+        await enqueueHostCommand({ destroys: 'admin-purge-org-storage', hostId: s.host_id, sandboxId: s.id, op: 'sandbox.delete', payload: { sandboxId: s.id } });
         commandsEnqueued++;
       }
     }

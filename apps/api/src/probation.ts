@@ -86,6 +86,7 @@ type ProbeRow = {
 async function teardownProbe(p: ProbeRow): Promise<void> {
   try {
     await enqueueHostCommand({
+      destroys: 'probation-probe-teardown',
       hostId: p.host_id,
       sandboxId: p.id,
       op: 'sandbox.delete',
@@ -96,6 +97,8 @@ async function teardownProbe(p: ProbeRow): Promise<void> {
     console.warn(`[probation] could not enqueue delete for probe ${p.id}: ${e?.message ?? e}`);
   }
   try {
+    // DESTROY(probation-probe-teardown): a CP-owned probe VM booted seconds ago
+    // to test a cordoned host. Never a customer row, never backed up.
     await db.execute(sql`
       UPDATE ${sandboxes} SET state = 'deleted', deleted_at = now()
        WHERE id = ${p.id} AND deleted_at IS NULL`);

@@ -565,6 +565,7 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
     // stays bounded.
     try {
       const delCmd = await enqueueHostCommand({
+        destroys: 'seedbaker-builder-cleanup',
         hostId: placement.hostId,
         sandboxId: builderId,
         op: 'sandbox.delete',
@@ -597,6 +598,7 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
     console.warn(`[seed-baker] builder ${builderId} ${what} — stateful capture ABORTED (no snapshot)`);
     try {
       const delCmd = await enqueueHostCommand({
+        destroys: 'seedbaker-builder-cleanup',
         hostId: placement.hostId, sandboxId: builderId,
         op: 'sandbox.delete', payload: { sandboxId: builderId },
       });

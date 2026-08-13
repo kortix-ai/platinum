@@ -595,6 +595,7 @@ import { hostCommands } from './db/schema';
 import { wakeHost } from './commandWake';
 import { egressPayload } from './api/network';
 import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
+import type { DestroyReason } from './destruction';
 
 /**
  * The sandbox.backup commands that are IN FLIGHT right now, as (sandbox_id,
@@ -691,7 +692,32 @@ export interface EnqueueArgs {
   // admin op that should retry more aggressively). Usually unused.
   visibilityTimeoutS?: number;
   maxAttempts?: number;
+  // Required — by the compiler, see enqueueHostCommand — when op is
+  // 'sandbox.delete'. Never read at runtime; it exists to force the author of a
+  // destructive call to name a justification from apps/api/src/destruction.ts.
+  destroys?: DestroyReason;
 }
+
+/**
+ * op:'sandbox.delete' destroys the sandbox's on-disk rootfs and snapshots. It is
+ * the command that lost sbx_01KZP370WDB8DGYNAQM1B875VR and its completed 4.87 GB
+ * backup on 2026-08-12 — enqueued unconditionally, with no reference to
+ * backup_s3_key or backup_state, eleven days after the identical 08-01 loss was
+ * "fixed" inside one unrelated function.
+ *
+ * So the type system asks the question the eleventh call site will not think to:
+ * a 'sandbox.delete' enqueue does not COMPILE unless it names a DestroyReason,
+ * and every DestroyReason is an entry in DESTROY_SITES stating in one line why
+ * that site is allowed to destroy data (or that it is UNSAFE and tracked).
+ *
+ * A compiler error beats the source guard for this half because it fires while
+ * the line is being written rather than in CI, and because it cannot be silenced
+ * by moving code between files. The source guard still covers it — raw-SQL
+ * deleted_at writes have no call signature to hang a type off, and `as any` can
+ * still route around this one.
+ */
+type RequireDestroyProof<O extends string> =
+  O extends 'sandbox.delete' ? { destroys: DestroyReason } : { destroys?: never };
 
 /**
  * Splice the sandbox's stored egress policy into a fresh-TAP command payload.
@@ -796,7 +822,11 @@ async function sizeAwareVisibilityS(dbOrTx: any, sandboxId: string, op: string):
   }
 }
 
-export async function enqueueHostCommand(args: EnqueueArgs, tx?: any): Promise<string> {
+export async function enqueueHostCommand<O extends string>(
+  argsIn: Omit<EnqueueArgs, 'op' | 'destroys'> & { op: O } & RequireDestroyProof<O>,
+  tx?: any,
+): Promise<string> {
+  const args = argsIn as EnqueueArgs;
   const id = `cmd_${ulid()}`;
   const policy = policyFor(args.op);
   const dbOrTx = tx ?? db;

@@ -2186,6 +2186,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               .where(eq(volumes.attachedTo, u.sandboxId));
           }
         }
+        // DESTROY(host-reports-deleted): UNSAFE, tracked. Any host-reported
+        // state='deleted' becomes a tombstone here, with no RESTORABLE check.
         if (u.state === 'deleted') upd.deletedAt = new Date();
         if (u.state === 'archived' && origCmd?.op === 'sandbox.archive') {
           const r = (body.result ?? {}) as any;

@@ -229,6 +229,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       op: 'volume.delete',
       payload: { volumeId: id, backingPath: v.backingPath },
     });
+    // DESTROY(volume-delete): a volume row, not a sandbox; the owner asked.
     await db.update(volumes).set({ deletedAt: new Date(), state: 'deleted' }).where(eq(volumes.id, id));
     await audit(auth, 'volume.delete', id, c);
     return c.json({ id, state: 'deleted' });

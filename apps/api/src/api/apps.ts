@@ -376,6 +376,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const cid = c.req.param('cid');
     const [conn] = await db.select().from(gitConnections).where(and(eq(gitConnections.id, cid), orgScope(auth, gitConnections))).limit(1);
     if (!conn) return c.json({ error: 'connection not found' }, 404);
+    // DESTROY(app-delete): git_connections, not sandboxes.
     await db.update(gitConnections).set({ deletedAt: new Date() }).where(eq(gitConnections.id, cid));
     await audit(auth, 'git_connection.delete', cid, c);
     return c.json({ id: cid, deleted: true });
@@ -453,6 +454,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const g = gate(c); if (g) return g;
     const { app, auth } = await loadApp(c);
     if (!app) return c.json({ error: 'app not found' }, 404);
+    // DESTROY(app-delete): the apps row; the backing sandbox is detached, not tombstoned, here.
     await db.update(apps).set({ deletedAt: new Date(), state: 'stopped', currentSandboxId: null, updatedAt: new Date() }).where(eq(apps.id, app.id));
     // Tear down the live VM (best-effort — reconciler reaps a leak).
     if (app.currentSandboxId) {

@@ -1521,6 +1521,7 @@ export const secretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         .where(and(eq(sandboxSecretBindings.secretId, sec.id), isNull(sandboxSecretBindings.revokedAt)));
       await tx.update(orgSecretVersions).set({ valueEnc: ERASED_ENVELOPE })
         .where(eq(orgSecretVersions.secretId, sec.id));
+      // DESTROY(secret-delete): org_secrets, not sandboxes.
       await tx.update(orgSecrets).set({ deletedAt: new Date() }).where(eq(orgSecrets.id, sec.id));
       await bumpSecretsEpoch(tx, affected);
 
