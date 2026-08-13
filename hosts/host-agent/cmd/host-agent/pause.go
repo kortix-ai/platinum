@@ -1175,11 +1175,14 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (string, error) 
 		log.Printf("[host-agent] resume %s step=%s elapsed=%dms", sandboxID, name, time.Since(t).Milliseconds())
 	}
 
-	// Re-claim the IP slot (it was released on stop), refusing it if the pool
-	// handed the address to somebody else while this box was stopped. Keep the
-	// index so the error paths below can release it — otherwise a failed resume
-	// leaks the slot until host-agent restart (slow pool drain over many
-	// failures).
+	// Re-claim the IP slot, refusing it if the pool handed the address to
+	// somebody else while this box was stopped. Keep the index so the error paths
+	// below can put the reservation BACK: reclaim consumed the stop hold (see
+	// settleStoppedIP), and a resume that then fails leaves the box exactly where
+	// it was — stopped, on this host, with a stop-snap naming this address. The
+	// address is still its own; simply releasing it re-opens the create-steals-it
+	// window this fix closes, for the sandbox that has already proven it is
+	// having trouble starting.
 	ipIdx, ipErr := reclaimGuestIP(sandboxID, meta.IP)
 	if ipErr != nil {
 		return "", ipErr
@@ -1188,7 +1191,7 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (string, error) 
 	teardownTAP(meta.Tap) // best-effort cleanup of any zombie
 	if err := setupTAP(meta.Tap, meta.Mac, meta.IP); err != nil {
 		if ipIdx >= 0 {
-			releaseIP(ipIdx)
+			holdStoppedIP(sandboxID, ipIdx)
 		}
 		return "", fmt.Errorf("setupTAP %s: %w", meta.Tap, err)
 	}
@@ -1203,7 +1206,7 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (string, error) 
 		if err := applyEgressPolicyToTap(sandboxID, meta.Tap, meta.IP, *egress); err != nil {
 			teardownTAP(meta.Tap)
 			if ipIdx >= 0 {
-				releaseIP(ipIdx)
+				holdStoppedIP(sandboxID, ipIdx)
 			}
 			return "", fmt.Errorf("re-apply network policy on start: %w", err)
 		}
@@ -1280,7 +1283,7 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (string, error) 
 	if err := cmd.Start(); err != nil {
 		teardownTAP(meta.Tap)
 		if ipIdx >= 0 {
-			releaseIP(ipIdx)
+			holdStoppedIP(sandboxID, ipIdx)
 		}
 		return "", fmt.Errorf("ch start: %w", err)
 	}

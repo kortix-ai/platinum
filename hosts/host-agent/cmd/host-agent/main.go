@@ -1678,6 +1678,7 @@ func heartbeatLoop(ctx context.Context) {
 					log.Printf("[host-agent] heartbeat: reap-disk %s failed: %v", sid, err)
 					continue
 				}
+				releaseStoppedIPHold(sid) // no jaildir, no resume, no claim on the address
 				reaped++
 			}
 			if reaped > 0 {
@@ -2522,6 +2523,7 @@ func handle(ctx context.Context, c hostCommand) {
 			"s3ETag": s3ETag,
 		}
 		_ = os.RemoveAll(src)
+		releaseStoppedIPHold(p.SandboxID) // the snapshot is off this host; the address must not stay pinned
 		log.Printf("[host-agent] sandbox %s archived (local=%s s3Key=%s)", p.SandboxID, archPath, s3Key)
 		stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "archived"}
 
@@ -2898,6 +2900,7 @@ func handle(ctx context.Context, c hostCommand) {
 			}
 		}
 		_ = os.RemoveAll(dir)
+		releaseStoppedIPHold(p.SandboxID) // the box lives on another host now
 		result = map[string]any{"ok": true}
 
 	case "sandbox.fetch_snap":
@@ -4755,7 +4758,8 @@ func reserveIPsFromLiveCH() {
 // new state to keep in sync, and it runs at exactly the same point in recovery
 // as the live-hypervisor scan.
 //
-// Capacity is not a concern: the pool is a /24 (~254) per host and the
+// Capacity is not a concern: the pool is the /16 10.42.1.1-10.42.255.254 (see
+// network.go — an earlier version of this line said /24 and was wrong) and the
 // resumable set is the running plus stopped population, measured at 47-94 per
 // host in production.
 // stoppedIPOwner maps a reserved pool index to EVERY stopped sandbox whose own
@@ -4775,6 +4779,75 @@ func reserveIPsFromLiveCH() {
 // takes it and the rest are re-placed by the CP (see the ipHeldByLiveNeighbour
 // path in api/sandboxes.ts), which preserves their memory image on another host.
 var stoppedIPOwner = map[int]map[string]struct{}{}
+
+// settleStoppedIP decides what becomes of a guest address when its VM goes
+// down: HELD for the sandbox that is now stopped, or returned to the pool.
+//
+// reserveIPsFromStoppedSnaps below builds that hold exactly ONCE, at agent
+// startup, and reclaimGuestIP deletes it the first time the box resumes. Nothing
+// rebuilt it on the next stop, so after a single stop→start→stop a sandbox's
+// address had NO protection at all and the monotonic allocIP cursor handed it to
+// the next create — the 2026-08-07 failure the startup pass was added to stop,
+// re-armed. Measured on prod over the 14 days to 2026-08-13: 64 start_replace_needed
+// events, and the address of every box that stopped after its agent last
+// restarted was unprotected the whole time it sat stopped.
+//
+// The stop-meta is the test, not `keepDisk` alone: the wedged-VMM stops
+// (pauseAndSave's pause/snapshot failures) also keep the disk, but they wipe
+// stop-snap/ and write no meta, so those boxes can never resume onto this
+// address and holding it would drain the pool for nothing.
+func settleStoppedIP(sandboxID, jailDir, ip string, keepDisk bool) {
+	var hi, lo int
+	if n, _ := fmt.Sscanf(ip, "10.42.%d.%d", &hi, &lo); n != 2 {
+		return
+	}
+	if _, err := os.Stat(filepath.Join(jailDir, "stop-snap", "stop-meta.json")); keepDisk && err == nil {
+		holdStoppedIP(sandboxID, (hi<<8)|lo)
+		return
+	}
+	releaseIP((hi << 8) | lo)
+}
+
+// holdStoppedIP keeps idx out of the pool AND records who it is being held for,
+// which is what makes it a reservation rather than an anonymous occupancy: the
+// owner gets it back on resume (reclaimGuestIP), everybody else is refused.
+func holdStoppedIP(sandboxID string, idx int) {
+	ipMu.Lock()
+	defer ipMu.Unlock()
+	usedIPs[idx] = true
+	if stoppedIPOwner[idx] == nil {
+		stoppedIPOwner[idx] = map[string]struct{}{}
+	}
+	stoppedIPOwner[idx][sandboxID] = struct{}{}
+}
+
+// releaseStoppedIPHold drops a sandbox's hold. Called from EVERY path that
+// removes vms/<id> — delete, archive, post-migration delete_dir, and the
+// heartbeat's reapDisk — because the jaildir IS the ownership record: a box with
+// no jaildir here can never resume here, so a hold that outlives it is a lie the
+// allocator believes. allocIP never reuses a held address, so an unreleased hold
+// is a permanent one-way drain on the /16 (10.42.1.1-10.42.255.254) for the life
+// of the process; ams-1 carries 761 jaildirs today, so this accumulates.
+//
+// Freeing usedIPs only when the last claimant leaves is load-bearing twice over.
+// Several stopped boxes legitimately claim one reused address (prod had NINE),
+// and a live VM never appears here at all — reclaimGuestIP deletes the whole
+// owner set the moment a VM actually takes the address, and allocIP skips
+// anything in usedIPs. So a non-empty owner set proves nothing is running on it.
+func releaseStoppedIPHold(sandboxID string) {
+	ipMu.Lock()
+	defer ipMu.Unlock()
+	for idx, owners := range stoppedIPOwner {
+		if _, held := owners[sandboxID]; !held {
+			continue
+		}
+		delete(owners, sandboxID)
+		if len(owners) == 0 {
+			delete(stoppedIPOwner, idx)
+			delete(usedIPs, idx)
+		}
+	}
+}
 
 // liveHeldIP is the set of pool indices a RUNNING hypervisor held at recovery,
 // filled by reserveIPsFromLiveCH (which runs first) and read by
@@ -4979,14 +5052,14 @@ func teardownVM(sandboxID string, keepDisk bool) {
 		teardownTAP(v.tapName)
 	}
 	if v.ip != "" {
-		var hi, lo int
-		if n, _ := fmt.Sscanf(v.ip, "10.42.%d.%d", &hi, &lo); n == 2 {
-			releaseIP((hi << 8) | lo)
-		}
+		// HOLD, don't release, when this teardown leaves a resumable stop-snap
+		// behind: the address is still spoken for by a box that will come back to
+		// it. See settleStoppedIP.
+		settleStoppedIP(sandboxID, v.jailDir, v.ip, keepDisk)
 	}
 	if keepDisk {
 		// jailDir kept on disk so resume can find rootfs + stop-snap + share/.
-		log.Printf("[host-agent] sandbox %s paused (kept disk, released ip=%s tap=%s)", sandboxID, v.ip, v.tapName)
+		log.Printf("[host-agent] sandbox %s paused (kept disk, ip=%s held for its resume, tap=%s)", sandboxID, v.ip, v.tapName)
 		return
 	}
 	// Release GPUs back to the pool (only on real stop — pause keeps the
@@ -5031,6 +5104,9 @@ func removeSandboxLocalArtifacts(sandboxID string) {
 	// had, and uploadVMDirToS3 opens rootfs, then memory, then the sidecars in
 	// sequence, so a later open that fails just yields partial refs, which the
 	// HasRootfs && HasMemory guard refuses to publish.
+	//
+	// The jaildir is going, so the address it was holding must go with it.
+	releaseStoppedIPHold(sandboxID)
 	for _, dir := range []string{"vms", "snapshots", "snap-upload"} {
 		if err := os.RemoveAll(filepath.Join(dataRoot, dir, sandboxID)); err != nil {
 			log.Printf("[host-agent] sandbox.delete %s: remove %s/ failed: %v", sandboxID, dir, err)

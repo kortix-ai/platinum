@@ -48,13 +48,16 @@ func withPool(t *testing.T, root string) {
 	oldRoot := dataRoot
 	dataRoot = root
 	ipMu.Lock()
-	old := usedIPs
-	usedIPs = map[int]bool{}
+	old, oldOwner, oldLive := usedIPs, stoppedIPOwner, liveHeldIP
+	// stoppedIPOwner is as much of the pool's state as usedIPs — a leftover owner
+	// entry is an exemption from the duplicate-IP refusal, so a test that inherits
+	// one can pass while production would collide.
+	usedIPs, stoppedIPOwner, liveHeldIP = map[int]bool{}, map[int]map[string]struct{}{}, map[int]struct{}{}
 	ipMu.Unlock()
 	t.Cleanup(func() {
 		dataRoot = oldRoot
 		ipMu.Lock()
-		usedIPs = old
+		usedIPs, stoppedIPOwner, liveHeldIP = old, oldOwner, oldLive
 		ipMu.Unlock()
 	})
 }

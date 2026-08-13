@@ -2245,9 +2245,19 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Stack as a production Error from EITHER row.
       const tenantFault = isBuildOp(origCmd?.op)
         && isTenantBuildFault(body.sandboxStateUpdate.errorMessage, (body.result as any)?.buildLogs);
+      // internal_ip STAYS. Clearing it here erased the one field the re-placement
+      // needs: /resume decides whether to migrate off this host with
+      // `!!sbx.internalIp && ...` (ipHeldByLiveNeighbour, api/sandboxes.ts), so a
+      // nulled row scores "nothing holds an address here", re-picks the host that
+      // just refused, and fails again — the handler disarming the guard that
+      // exists to recover from it. A stopped row is SUPPOSED to carry the address
+      // its stop-snap names: 520 of 520 stopped rows on prod did on 2026-08-13,
+      // and the host's own refusal message is proof the address is still this
+      // box's. The next successful start overwrites it (the u.internalIp branch
+      // above), and delete/archive drop the row's claim with the row.
       if (ipConflict && origCmd?.sandboxId) {
         await db.update(sandboxes)
-          .set({ state: 'stopped', internalIp: null })
+          .set({ state: 'stopped' })
           .where(and(eq(sandboxes.id, origCmd.sandboxId), eq(sandboxes.state, 'failed-start')));
         const { invalidateSbx } = await import('./sandboxes');
         invalidateSbx(origCmd.sandboxId);

@@ -17,7 +17,7 @@
 //
 // Run this file on its own (CI: xargs -n1 bun test).
 
-import { expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { expect, test, beforeAll, afterAll, beforeEach } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeHost } from './test/factories';
@@ -112,6 +112,47 @@ dbTest('a neighbour on a DIFFERENT host does not block this host', async () => {
   await seed(other, 'stopped');
   await pg!`UPDATE sandboxes SET host_id = NULL WHERE id = ${other}`;
   expect(await addressHeldOnHost(me)).toBe(false);
+});
+
+// THE OTHER HALF: the handler that reacts to the refusal disarmed the predicate
+// that recovers from it.
+//
+// /commands/complete converts an ip-conflict failed-start back to 'stopped' so
+// the next start re-places the box. It also set internal_ip = NULL — and the
+// re-placement decision reads `!!sbx.internalIp && ...` first. A nulled row
+// therefore scores "no address held on that host", the CP re-picks the host that
+// just refused, and it fails again. The handler erased the exact field the
+// avoidance predicate needs.
+//
+// A stopped row is supposed to carry the address its stop-snap names: 520 of 520
+// stopped rows on prod carried one on 2026-08-13.
+dbTest('THE RECOVERY DEFECT: a nulled internal_ip makes the host look free', async () => {
+  const me = `${PREFIX}nulled`, neighbour = `${PREFIX}holder`;
+  await seed(me, 'stopped');
+  await seed(neighbour, 'stopped');
+  expect(await addressHeldOnHost(me)).toBe(true);
+
+  // What the handler used to do on the ip-conflict completion.
+  await pg!`UPDATE sandboxes SET internal_ip = NULL WHERE id = ${me}`;
+
+  // Re-run the production predicate INCLUDING its !!sbx.internalIp gate.
+  const [row] = await pg!`SELECT internal_ip FROM sandboxes WHERE id = ${me}`;
+  const held = !!row.internal_ip && (await addressHeldOnHost(me));
+  expect(held).toBe(false); // ...so the next resume re-picks the refusing host.
+});
+
+// A plain test, not a dbTest: this one reads source, so losing it whenever
+// Postgres happens to be down would silently unguard the field.
+test('SOURCE GUARD: the ip-conflict handler must not null internal_ip', async () => {
+  // The DB test above is a property of SQL and would pass against a revert. The
+  // bug was one field in one .set(), so assert that field.
+  const src = (await Bun.file(`${import.meta.dir}/api/hosts.ts`).text())
+    .split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
+  const i = src.indexOf('if (ipConflict && origCmd?.sandboxId) {');
+  expect(i).toBeGreaterThan(-1);
+  const block = src.slice(i, i + 400);
+  expect(block).toContain("state: 'stopped'");
+  expect(block).not.toContain('internalIp: null');
 });
 
 dbTest('SOURCE GUARD: the real predicate includes stopped', async () => {
