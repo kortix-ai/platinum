@@ -116,6 +116,77 @@ func TestGateDoesNotCoverTheUpload(t *testing.T) {
 	}
 }
 
+// backupCaseSrc returns the WHOLE sandbox.backup case with comments stripped —
+// acquire to the next case label. backupGateSrc above starts at the reflink and
+// so cannot see the gate taken before it.
+func backupCaseSrc(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	i := strings.Index(s, `case "sandbox.backup":`)
+	if i < 0 {
+		t.Fatal("sandbox.backup case not found")
+	}
+	j := strings.Index(s[i:], `case "sandbox.restore_from_backup":`)
+	if j < 0 {
+		t.Fatal("cannot find the end of the sandbox.backup case")
+	}
+	var out strings.Builder
+	for _, line := range strings.Split(s[i:i+j], "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "//") {
+			continue
+		}
+		out.WriteString(line)
+		out.WriteByte('\n')
+	}
+	return out.String()
+}
+
+// THE MISREADING THIS EXISTS TO KILL (2026-08-13). backupPauseGate wraps only
+// the reflink, and TestGateDoesNotCoverTheUpload above requires exactly that.
+// Read alone, those two facts say the tar+zstd+multi-GB-S3-upload that follows
+// is unbounded — and on 2026-08-13 that reading drove an incident diagnosis and
+// a proposal to gate the upload a SECOND time.
+//
+// It is not unbounded. acquireArchiveSlot() is taken BEFORE the reflink and
+// released by defer, so archiveGate(2) covers the clone, the tar and the upload
+// end-to-end. archiveGate's own comment says so ("archive + backup ... tar+zstd
+// of a multi-GB rootfs FOLLOWED BY a multi-GB S3 upload"), and it has since the
+// 2026-07-21 storm fix (#169).
+//
+// So this asserts the coverage the other test's phrasing hides, at the only
+// place a reader of the backup path will look.
+func TestBackupUploadIsBoundedByTheArchiveGate(t *testing.T) {
+	src := backupCaseSrc(t)
+	acq := strings.Index(src, "acquireArchiveSlot()")
+	if acq < 0 {
+		t.Fatal("sandbox.backup takes NO archive slot — clone, tar and a multi-GB " +
+			"upload would run unbounded, which is the 2026-07-21 storm")
+	}
+	if !strings.Contains(src, "defer releaseArchiveSlot()") {
+		t.Fatal("archive slot is not released by defer — an early break would leak it, " +
+			"and a leaked slot stops every later backup AND archive on this host")
+	}
+	// Order is the whole point: acquired before the reflink, still held at the
+	// upload. Anything else and the bound covers the cheap part only.
+	for _, after := range []string{
+		"cp\", \"--reflink=always\"", // the clone
+		"stageBackupTarball(",        // tar+zstd
+		"s3Client.Upload(",           // the multi-GB PUT
+	} {
+		k := strings.Index(src, after)
+		if k < 0 {
+			t.Fatalf("backup path no longer contains %q — this guard has gone blind", after)
+		}
+		if k < acq {
+			t.Fatalf("%q runs BEFORE acquireArchiveSlot() — it escapes the storm bound", after)
+		}
+	}
+}
+
 func minInt(a, b int) int {
 	if a < b {
 		return a

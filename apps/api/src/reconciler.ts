@@ -78,31 +78,106 @@ const HOST_LOST_GRACE_MS = 10 * 60 * 1000;
 // first copy is a durability floor, so it is deliberately not the same number.
 export const FIRST_BACKUP_AFTER_MIN = 3;
 
+// How many backups may be IN FLIGHT on one host before this cycle stops adding
+// more. Equal to the host-agent's archiveGate capacity (hosts/host-agent/cmd/
+// host-agent/buildio.go), which is the number the host can actually RUN at once
+// — a backup beyond that does not start, it blocks on the gate.
+//
+// WHY THIS EXISTS AT ALL. The comment below used to claim "DISTINCT ON (host_id)
+// plus the pending/in_progress exclusion caps it at one IN FLIGHT per host". It
+// does not. DISTINCT ON caps NEW CLAIMS at one per host PER CYCLE, and the
+// pending/in_progress exclusion is per SANDBOX — so every cycle picks a
+// DIFFERENT sandbox on the same host and the in-flight count grows without
+// limit. Measured on prod 2026-08-13, host_64C819… (pt-host-ams-1):
+//
+//   16:27 UTC   9 sandboxes at backup_state='pending' on that one host,
+//               5 sandbox.backup commands unfinished at once, oldest 1,179 s
+//   16:44 UTC   6 unfinished at once — still climbing while this was written
+//
+// The host runs 2 of those; the rest are goroutines parked on archiveGate. They
+// cost no disk, but the CP counts them as in-flight work and every consumer of
+// that count (offered load, cordons, stuck-command reapers) reads a host that
+// looks 3x busier than it is.
+//
+// The guard was named for a bound it never enforced — the whole class of defect
+// this repo keeps finding.
+//
+// WHY 2 AND NOT 1. The host runs 2 concurrently regardless (archiveGate), so
+// capping the CP at 2 costs ZERO throughput — it only stops queueing work the
+// host cannot start. Capping at 1 WOULD cost throughput, and prod cannot pay it.
+// Measured over 6 h on 2026-08-13 (host_commands, picked_at→finished_at):
+//
+//   host              running sbx   demand/h   achieved/h   mean    p50    max
+//   ams-1 (.121)          28          28.0        23.5      205 s  104 s  1793 s
+//   ams-3 (.125)          35          35.0        35.0       93 s   60 s   866 s
+//   ams-2 (.124)          24          24.0        24.7      207 s  115 s  1080 s
+//
+// (demand = running sandboxes ÷ backup_interval_min 60 min, which is every
+// sandbox on the fleet.) Serialising to 1 halves the achievable rate to
+// ~3600/205 = 17.6/h on ams-1 against 28/h of demand — backups would fall
+// permanently behind and sandboxes would go without an off-host copy, which is
+// the node-2 data-loss incident that FIRST_BACKUP_AFTER_MIN above exists for.
+// A bound that starves backups is not a safer bound, it is a different outage.
+//
+// NOTE ams-1 is ALREADY behind at 23.5/h vs 28/h of demand. This cap does not
+// fix that and is not meant to; see the throughput note on the query below.
+export const BACKUP_INFLIGHT_PER_HOST = 2;
+
 /**
  * Claim the sandboxes due for a backup this cycle, flipping them to
  * backup_state='pending' so the next cycle can't claim them twice.
  *
- * Two rules beyond "is it due":
- *   • at most ONE per host — backups are tar+S3 and starting 25 at once
- *     saturates the NIC (see the 2026-07-21 archive storm). DISTINCT ON (host_id)
- *     plus the pending/in_progress exclusion caps it at one IN FLIGHT per host.
+ * Three rules beyond "is it due":
+ *   • at most ONE NEW claim per host per cycle (DISTINCT ON (host_id)) — backups
+ *     are tar+S3 and starting 25 at once saturates the NIC (2026-07-21 storm).
+ *   • at most BACKUP_INFLIGHT_PER_HOST in flight per host, counted from the
+ *     COMMANDS rather than from sandboxes.backup_state. backup_state is only
+ *     cleared by the host's completion callback (api/hosts.ts), so a lost
+ *     callback pins a row at 'pending' FOREVER; counting those would let two
+ *     stuck rows stop every backup on that host permanently. A command's window
+ *     is self-expiring — past its own visibility_timeout_s it stops counting,
+ *     whatever happened to it — so a host cannot be wedged out of backups by
+ *     anything that goes missing. Starvation is impossible by construction, not
+ *     by a reaper that also has to work.
  *   • never-backed-up sandboxes are claimed FIRST. The old ordering sorted on
  *     COALESCE(last_backup_at, created_at), which ranks a sandbox that has NO
  *     copy anywhere (recent created_at) BELOW one that already has an hour-old
  *     copy — exactly backwards, since only the former is destroyed by host loss.
+ *     The in-flight cap is what makes that ordering REACH THE DISK. It only ever
+ *     ordered the CLAIM: a never-backed-up sandbox was still enqueued first, then
+ *     sat behind the 8 commands already parked on the host's archiveGate, which
+ *     is FIFO and knows nothing about priority. Holding the queue at 2 means the
+ *     cycle that picks it is at most one backup away from running it.
+ *
+ * WHAT THIS DOES NOT FIX. A host whose backup demand exceeds what it can drain
+ * stays behind — ams-1 above is short ~4.5 backups/h, and the deficit shows up
+ * as a growing set of overdue sandboxes, not as an error. Gating the producer
+ * cannot create throughput. That is a capacity/interval question (fewer or
+ * smaller sandboxes per host, a longer backup_interval_min, or a cheaper capture
+ * than reflink+tar+upload of a whole rootfs), and it is tracked separately.
  *
  * Exported so the integration test drives the real query rather than a copy of
  * it that can silently drift back to the broken predicate.
  */
 export async function claimDueBackups(): Promise<{ id: string; host_id: string }[]> {
   const rows = await db.execute(sql`
-    WITH due AS (
+    WITH inflight AS (
+      SELECT host_id, count(*) AS n
+        FROM ${hostCommands}
+       WHERE op = 'sandbox.backup'
+         AND finished_at IS NULL
+         AND created_at > NOW() - make_interval(secs => visibility_timeout_s)
+       GROUP BY host_id
+    ),
+    due AS (
       SELECT DISTINCT ON (host_id) id, host_id
-        FROM ${sandboxes}
+        FROM ${sandboxes} s
        WHERE state = 'running'
          AND backup_interval_min > 0
          AND COALESCE(backup_state, 'none') NOT IN ('pending','in_progress')
          AND host_id IS NOT NULL
+         AND COALESCE((SELECT n FROM inflight i WHERE i.host_id = s.host_id), 0)
+             < ${BACKUP_INFLIGHT_PER_HOST}
          AND deleted_at IS NULL
          AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
          AND EXISTS (SELECT 1 FROM ${hosts} rh WHERE rh.id = host_id AND ${regionScope(sql`rh.region`)})

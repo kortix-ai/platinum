@@ -27,8 +27,8 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
-import { makeOrg, makeHost, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
-import { FIRST_BACKUP_AFTER_MIN, claimDueBackups } from './reconciler';
+import { makeOrg, makeHost, makeTemplate, makeSandbox, makeHostCommand, cleanupOrg } from './test/factories';
+import { BACKUP_INFLIGHT_PER_HOST, FIRST_BACKUP_AFTER_MIN, claimDueBackups } from './reconciler';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let orgId = '';
@@ -191,6 +191,98 @@ describe('priority: the sandbox with NO copy goes first', () => {
   });
 });
 
+describe('the per-host IN-FLIGHT cap (not just one claim per cycle)', () => {
+  /** An unfinished sandbox.backup command on `hostId`, created `ageS` ago. */
+  const inflight = (hostId: string, ageS = 60) =>
+    makeHostCommand(pg!, { hostId }, {
+      op: 'sandbox.backup', status: 'in_progress',
+      createdAt: new Date(Date.now() - ageS * 1000), finishedAt: null,
+    });
+
+  dbTest('THE PILEUP: at the cap, a due peer on that host is NOT claimed', async () => {
+    // What prod did on 2026-08-13: DISTINCT ON caps NEW CLAIMS at one per host
+    // per CYCLE, and the pending/in_progress exclusion is per SANDBOX — so each
+    // cycle picked a DIFFERENT sandbox on ams-1 and the in-flight count reached
+    // 9 pending / 5 unfinished commands (oldest 1,179 s) on one machine.
+    const h = await host();
+    for (let i = 0; i < BACKUP_INFLIGHT_PER_HOST; i++) await inflight(h);
+    const id = await sbx(h, { createdMinAgo: 30, lastBackupMin: null });
+    expect(await claim()).not.toContain(id);
+  });
+
+  dbTest('BELOW the cap it still claims — the bound must not become serial', async () => {
+    // Sizing guard. At cap 1 this test fails, and prod ams-1 would drop from
+    // 23.5 backups/h to ~17.6 against 28/h of demand: sandboxes go without an
+    // off-host copy, which is the node-2 data-loss incident, not a fix for it.
+    const h = await host();
+    for (let i = 0; i < BACKUP_INFLIGHT_PER_HOST - 1; i++) await inflight(h);
+    const id = await sbx(h, { createdMinAgo: 30, lastBackupMin: null });
+    expect(await claim()).toContain(id);
+  });
+
+  dbTest('the cap is per host — a busy host does not stop its neighbours', async () => {
+    const busy = await host();
+    const idle = await host();
+    for (let i = 0; i < BACKUP_INFLIGHT_PER_HOST; i++) await inflight(busy);
+    const blocked = await sbx(busy, { createdMinAgo: 30, lastBackupMin: null });
+    const free    = await sbx(idle, { createdMinAgo: 30, lastBackupMin: null });
+    const got = await claim();
+    expect(got).not.toContain(blocked);
+    expect(got).toContain(free);
+  });
+
+  dbTest('STARVATION IS IMPOSSIBLE: commands past their visibility timeout stop counting', async () => {
+    // The reason the count comes from host_commands and not from
+    // sandboxes.backup_state. backup_state is cleared ONLY by the host's
+    // completion callback (api/hosts.ts), so a lost callback pins a row at
+    // 'pending' for ever — two of those would stop every backup on the host
+    // permanently, and nothing would say so. A command's window expires on its
+    // own visibility_timeout_s (1800 s for sandbox.backup) whatever happened to
+    // it, so the host always resumes backing up.
+    const h = await host();
+    for (let i = 0; i < BACKUP_INFLIGHT_PER_HOST + 3; i++) await inflight(h, 31 * 60);
+    const id = await sbx(h, { createdMinAgo: 30, lastBackupMin: null });
+    expect(await claim()).toContain(id);
+  });
+
+  dbTest('a FINISHED backup command does not hold a slot', async () => {
+    const h = await host();
+    for (let i = 0; i < BACKUP_INFLIGHT_PER_HOST + 3; i++) {
+      await makeHostCommand(pg!, { hostId: h }, {
+        op: 'sandbox.backup', status: 'done',
+        createdAt: new Date(Date.now() - 60_000), finishedAt: new Date(),
+      });
+    }
+    const id = await sbx(h, { createdMinAgo: 30, lastBackupMin: null });
+    expect(await claim()).toContain(id);
+  });
+
+  dbTest('only sandbox.backup counts — an archive or a build does not block backups', async () => {
+    // Different gate on the host (archiveGate is shared, but buildGate is not),
+    // and counting foreign ops here would silently throttle durability.
+    const h = await host();
+    for (const op of ['sandbox.archive', 'template.build_from_image', 'sandbox.warm_chunks']) {
+      await makeHostCommand(pg!, { hostId: h }, {
+        op, status: 'in_progress', createdAt: new Date(Date.now() - 60_000), finishedAt: null,
+      });
+    }
+    const id = await sbx(h, { createdMinAgo: 30, lastBackupMin: null });
+    expect(await claim()).toContain(id);
+  });
+
+  dbTest('the cap matches what the host can actually run at once', () => {
+    // hosts/host-agent/cmd/host-agent/buildio.go: archiveGate = make(chan struct{}, 2)
+    // covers sandbox.archive AND sandbox.backup end-to-end (clone+tar+upload).
+    // Enqueuing beyond it does not start work, it only grows a queue the CP then
+    // reports as in-flight. Above 2 is pointless; below 2 costs throughput.
+    const goSrc = readFileSync(
+      join(import.meta.dir, '../../../hosts/host-agent/cmd/host-agent/buildio.go'), 'utf8');
+    const m = goSrc.match(/var archiveGate = make\(chan struct\{\}, (\d+)\)/);
+    expect(m).not.toBeNull();
+    expect(BACKUP_INFLIGHT_PER_HOST).toBe(Number(m![1]));
+  });
+});
+
 describe('every pre-existing exclusion survives the change', () => {
   dbTest('a backup already in flight is not claimed again', async () => {
     const h = await host();
@@ -250,4 +342,27 @@ dbTest('the due-predicate does not regress to the bare COALESCE form', () => {
   expect(body).toMatch(/ORDER BY host_id,\s*\(last_backup_at IS NOT NULL\)/);
   // And the cap that keeps this from becoming an archive storm.
   expect(body).toContain('DISTINCT ON (host_id)');
+});
+
+// Structural, for the same reason: nothing FAILS when the in-flight cap is
+// dropped. Backups keep being enqueued, the host quietly queues them behind
+// archiveGate, and the only symptom is 9 'pending' rows on one machine and
+// in-flight counts that mislead every consumer of them.
+dbTest('the in-flight cap is counted from COMMANDS, never from backup_state', () => {
+  const src = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8');
+  const claimFn = src.slice(src.indexOf('export async function claimDueBackups'));
+  const body = claimFn.slice(0, claimFn.indexOf('\n}\n') + 3);
+
+  expect(body).toContain('BACKUP_INFLIGHT_PER_HOST');
+  // Self-expiring window: without it a lost completion callback wedges the host
+  // out of backups for ever.
+  expect(body).toMatch(/finished_at IS NULL/);
+  expect(body).toMatch(/make_interval\(secs => visibility_timeout_s\)/);
+  // The in-flight source must be the command queue. A future "simplification"
+  // to COUNT(*) over sandboxes.backup_state re-introduces the permanent wedge.
+  // (drizzle interpolates the table object, so this is the identifier as
+  // written in the source, not the rendered SQL.)
+  const inflightCte = body.slice(body.indexOf('inflight AS'), body.indexOf('due AS'));
+  expect(inflightCte).toContain('${hostCommands}');
+  expect(inflightCte).not.toContain('backup_state');
 });
