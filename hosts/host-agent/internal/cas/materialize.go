@@ -442,6 +442,50 @@ func (m *Materializer) MaterializeFrom(ctx context.Context, bucket, templateID, 
 	return job.err
 }
 
+// materializeInflight bounds CHUNK OPERATIONS IN FLIGHT ACROSS THE WHOLE HOST.
+// It is hostInflight (upload.go) for the download direction, and it exists for
+// the same defect: m.parallel (64) bounds ONE materialize, nothing bounded the
+// number of concurrent ones, so the fan-out multiplied. heavyOpsGate admits 2
+// heavy CAS ops and each downloadVMDirFromS3 forks the rootfs and memory
+// materializes side by side (snapshot_s3.go), so 4 x 64 = 256 chunk workers hit
+// one filesystem at once — more, since template.patch materializes off that gate.
+//
+// AND THOSE SLOTS ARE NOT S3 REQUESTS ANY MORE. defaultParallelism is documented
+// as "the in-flight S3 request count", sized so 64 saturates this NIC before the
+// endpoint's per-key throttling does. That premise expired when the
+// clone-before-read fast path below landed. Measured on prod node-1/2/3 over
+// 2026-08-06..13 — 8,264 materializes, 119,265,792 chunk operations:
+//
+//	local cache hit (FICLONERANGE, no network)  114,619,229   96.10%
+//	S3 GET                                        4,646,563    3.90%
+//	issued a clone                              119,204,256   99.95%
+//
+// So this semaphore's slots are overwhelmingly spent on in-kernel XFS extent-map
+// work, which a NIC-sized fan-out has no business governing. FICLONE moves no
+// data; its cost is metadata, and it does not get cheaper by running 256 of them.
+//
+// WHAT IT COST, node-1 2026-08-13. The 15 slowest materializes of that week were
+// 72-100% local hit — clone work, not downloads. Per-materialize clone rate fell
+// from p50 9,908/s alone to 2,390/s with 5+ in flight (p10 6,744/s -> 29/s), and
+// one 20,480-chunk materialize that fetched 15 chunks from S3 took 12m48s while
+// a backup reflink beside it took 583s.
+//
+// Sized to the previous single-call default, deliberately and for hostInflight's
+// reason: one materialize alone still gets its full 64 and behaves exactly as
+// before — 2,452 of the 5,330 local-dominated materializes in that window ran
+// with no peer at all, and that path was never the problem. Four now share 64
+// instead of demanding 256.
+//
+// NOT cas-gc, which is where the 2026-08-13 cordon pointed. Its sweep logged
+// "scanned 2,150,000 local chunks" beside the wedged clones, but 28 of those 39s
+// were the S3 manifest fetch and the disk-touching walk was 11s: the 583s backup
+// reflink, the 768s materialize and the 773s restore clone overlapped that walk
+// by 4s, 2s and 0s of their lives. Across the week the walk is 0.23-0.48% of
+// wall clock per host, and ops that START inside one are not slower (materialize
+// p50 2.90s inside vs 2.56s outside, n=30; create clone 1.84s vs 1.97s, n=2).
+// Yielding the GC to clones would have bought that and risked a disk leak.
+var materializeInflight = make(chan struct{}, defaultParallelism)
+
 // bucket is already resolved by MaterializeFrom (empty => this host's own).
 func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, manifestS3Key, rootfsPath string) error {
 	tStart := time.Now()
@@ -520,7 +564,8 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 
 	// 5. Parallel chunk fetch. Each worker: try local cache → if miss,
 	// pull from S3 + verify sha + write to local cache → pwrite into the
-	// .tmp file at the right offset.
+	// .tmp file at the right offset. `parallel` bounds THIS call;
+	// materializeInflight bounds the host.
 	parallel := m.parallel
 	if parallel <= 0 {
 		parallel = 8
@@ -579,6 +624,17 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 		go func(idx int) {
 			defer wg.Done()
 			defer func() { <-sem }()
+			// Host-wide budget, held across ONE chunk operation. Per-chunk, not
+			// per-materialize: a slot comes back in milliseconds, so a queued
+			// worker's wait is bounded by the queue ahead of it and no
+			// materialize can ever be parked behind another's whole run.
+			select {
+			case materializeInflight <- struct{}{}:
+			case <-ctx.Done():
+				firstErr.CompareAndSwap(nil, ctx.Err())
+				return
+			}
+			defer func() { <-materializeInflight }()
 			sha := manifest.Chunks[idx]
 			expectedLen := manifest.chunkSizeFor(idx)
 

@@ -288,6 +288,19 @@ func casGCRun(dryRun bool) (casGCStats, error) {
 	log.Printf("[cas-gc] live set built: %d manifests → %d unique chunks (%s)", len(resp.Manifests), len(live), time.Since(started).Round(time.Second))
 
 	// 3) Walk local chunks; orphan = not live, not in-flight, older than window.
+	//
+	// DELIBERATELY UNGATED against in-flight clones, measured 2026-08-13. The
+	// slow_boot_cordon on node-1 fired next to this sweep's "scanned 2,150,000
+	// local chunks in 39s" and the obvious read was that the walk was starving
+	// the reflinks wedged in D state. It was not. 28 of those 39s were the S3
+	// manifest fetch above, which touches no local disk; the walk was 11s, and
+	// the 583s backup reflink / 768s materialize / 773s restore clone beside it
+	// overlapped that walk by 4s, 2s and 0s. Across 2026-08-06..13 the walk is
+	// 0.23-0.48% of wall clock per host and ops that START during one are not
+	// slower (materialize p50 2.90s inside vs 2.56s outside, n=30). The clones
+	// were contending with each other — see materializeInflight in
+	// internal/cas/materialize.go. Deferring this sweep would have bought that
+	// 0.3% and put a disk leak behind it.
 	cutoff := time.Now().Add(-safetyWindow)
 	var localN, orphanN, skippedFresh, skippedTmp, staleTmpN int
 	var localBytes, orphanBytes, freedBytes, staleTmpBytes int64
