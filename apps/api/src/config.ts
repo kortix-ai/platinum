@@ -18,6 +18,7 @@ import { db } from './db/client';
 import { appConfig, orgAutoTier } from './db/schema';
 import { eq, sql } from 'drizzle-orm';
 import { DEFAULT_REGIONS } from './regionsDefault';
+import { DEFAULT_PEER_REPLICA_FANOUT, PEER_REPLICA_FANOUT_HARD_MAX } from './peerReplicaPolicy';
 
 type CfgType = 'number' | 'boolean' | 'string' | 'json';
 interface CfgDef {
@@ -377,6 +378,12 @@ export const REGISTRY: Record<string, CfgDef> = {
   // discounts multiply silently (0.8 × 0.8 = 0.64) with no single place showing
   // the effective number.
   'overcommit.ram_alloc_ratio': { type: 'number', default: 0.8, min: 0.5, max: 1.0, category: 'overcommit', description: 'RAM allocation reserve ratio: a host is only offered NEW sandboxes while ram_allocated_mb ≤ ram_total_mb × this. Reserves headroom for the kernel, host-agent, virtiofsd, CH RSS and page tables that pt-vms.slice charges but ram_allocated_mb does not count. 1.0 = no reserve (pre-fix behaviour).' },
+  // Full peer stop-snapshot replicas contain materialized rootfs + memory, not
+  // only deduplicated chunks. Creation stays disabled by default until these
+  // derived files have a lifecycle-safe byte ledger and automatic eviction.
+  // S3 remains authoritative. The registry hard-fences this at zero until the
+  // missing byte ledger, reservations and automatic reclamation are shipped.
+  'storage.peer_replica_fanout': { type: 'number', default: DEFAULT_PEER_REPLICA_FANOUT, min: 0, max: PEER_REPLICA_FANOUT_HARD_MAX, category: 'storage', description: 'Future same-region full stop-snapshot fanout. Hard-fenced at 0 until fenced byte reservations and automatic eviction exist.' },
   // Warm-pool spare multiplier. effective target spares = floor(cfg.size × this).
   // 0 = keep NO idle running spares (the snapshot template is still built on every
   // host, so spawns restore-clone on-demand from it in ~0.1-1s — "snapshot AS
@@ -680,6 +687,7 @@ export const K = {
   RAM_REFUSE_PCT:   'overcommit.host_ram_refuse_pct',
   CPU_ALLOC_RATIO:  'overcommit.cpu_alloc_ratio',
   RAM_ALLOC_RATIO:  'overcommit.ram_alloc_ratio',
+  PEER_REPLICA_FANOUT: 'storage.peer_replica_fanout',
   WARMPOOL_SPARE_MULT: 'warmpool.spare_multiplier',
   ONDEMAND_RESTORE: 'flags.ondemand_restore',
   STATEFUL_TEMPLATES: 'flags.stateful_templates',
