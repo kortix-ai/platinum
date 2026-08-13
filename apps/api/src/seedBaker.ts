@@ -705,8 +705,10 @@ async function maintainOnce(): Promise<void> {
   //
   // The reconciler's slow-boot / disk cordon sets metadata.cordoned='true' and
   // deliberately leaves hosts.state = 'ready' — so a `state = 'ready'` filter
-  // alone still selects a host the platform has already judged unable to boot
-  // guests. Prod 2026-08-01: node-3 was cordoned at 14:55:47
+  // alone still selects a host the platform has already stopped sending work
+  // to. Prod 2026-08-01: node-3 was cordoned at 14:55:47 (quoted verbatim; the
+  // "can't boot guests" claim in it was retired on 2026-08-13 — see
+  // cordonUnhealthyHosts)
   //
   //     slow_boot_cordon: 2 sandboxes stuck starting >90s — can't boot guests
   //

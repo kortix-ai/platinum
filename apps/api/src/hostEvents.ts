@@ -56,7 +56,7 @@ export type HostEventKind =
   | 'boot_failed_terminal'    // exhausted PT_BOOT_MAX_ATTEMPTS cold-boot retries → terminal failed-start
   | 'boot_health_drain'       // (legacy) host auto-drained on cold-boot failures — replaced by boot_health_cordon (drain cold-migrates → SSH wedge)
   | 'boot_health_cordon'      // host auto-CORDONED: cold-boot failures spanned N distinct templates (reversible, self-heals, no migration)
-  | 'slow_boot_cordon'        // host auto-cordoned: ≥2 sandboxes stuck starting/provisioning (no internal_ip) past the deadline → can't boot guests
+  | 'slow_boot_cordon'        // host auto-cordoned: ≥2 sandboxes stuck starting/provisioning (no internal_ip) past the deadline AND no boot completed there in 10 min. A SYMPTOM — work is not finishing on that host. NOT "can't boot guests": on 2026-08-13 ams-1 carried this while booting a test guest in 897 ms; its disk was saturated by reflink clones. The kind name is kept for the operator's saved queries/alert history.
   | 'host_reset_cordon'       // host auto-cordoned: hard-reset detected (phantom_reaped burst ≥4 VMs in one minute) → hardware fault suspected, STICKY until an operator clears it
   | 'host_reset_drain'        // host auto-draining: ≥2 hard-resets in 30d with a healthy same-family peer → stopped sandboxes evacuate to other machines
   | 'rebalance_migrate'       // fleet rebalance moved stopped sandboxes down the disk gradient (fullest → emptiest). Info-level: routine optimisation, never an incident. Doubles as the pass's own cooldown marker.

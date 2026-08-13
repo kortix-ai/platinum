@@ -326,7 +326,10 @@ export async function demoteSilentHosts(): Promise<{ id: string; prev_state: str
  *   CORDON:   disk usedPct > 90; OR a ready host with ≥2 sandboxes stuck
  *             starting/provisioning (no internal_ip) past 90s that has ALSO
  *             completed no boot in 10 min and has a healthy peer to fall back
- *             on — see the two guards below for why both are required.
+ *             on — see the two guards below for why both are required. That
+ *             second limb is a SYMPTOM, not a diagnosis: it says work is not
+ *             finishing here, and deliberately no longer says why (2026-08-13,
+ *             where the why was a saturated disk on a host booting fine).
  *   UNCORDON: a cordoned host that recovered — no stuck boots AND disk < 82
  *             (hysteresis so it can't flap around the threshold).
  *
@@ -372,7 +375,7 @@ export async function cordonUnhealthyHosts(): Promise<void> {
                    s.created_at) < NOW() - INTERVAL '90 seconds')::int`;
   const stuckBootsExpr = stuckBootsFor(sql`h.id`);
 
-  // GUARD 1 — "can't boot guests" has to MEAN can't boot guests.
+  // GUARD 1 — the symptom has to be that work is not FINISHING here.
   //
   // stuck_boots is spawn QUEUE DEPTH, not host health. The host's own gates
   // manufacture it by design (heavyOpsGate 2, cloneGate 4), so it rises with
@@ -462,6 +465,13 @@ export async function cordonUnhealthyHosts(): Promise<void> {
       SELECT h.id, ${stuckBootsExpr} AS stuck_boots,
              ${bootProgressExpr} AS boot_progress,
              ${healthyPeersExpr} AS healthy_peers,
+             -- REPORTED, never used in the verdict below. This is the number
+             -- that explains the 2026-08-13 cordon (I/O stall, not a dead
+             -- host), and it is deliberately NOT a placement input: it is new,
+             -- so it is absent on any host-agent that hasn't rolled yet, and a
+             -- gate keyed on a metric half the fleet lacks decides by rollout
+             -- order. Left NULL when unreported — the message says so.
+             (h.metadata->>'io_pressure_pct')::float AS io_pressure,
              COALESCE((1 - (h.metadata->'diskUsage'->>'fsAvailBytes')::float
                           / NULLIF((h.metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) AS disk_pct
         FROM hosts h
@@ -484,19 +494,44 @@ export async function cordonUnhealthyHosts(): Promise<void> {
        -- already refuses placement at the same number independently.
        AND (verdict.slow_boot OR verdict.disk_pct > 90)
     RETURNING h.id, verdict.slow_boot, verdict.stuck_boots, verdict.disk_pct,
-              verdict.boot_progress, verdict.healthy_peers
+              verdict.boot_progress, verdict.healthy_peers, verdict.io_pressure
   `);
   if ((cordoned as any[]).length) {
     const { recordHostEvent } = await import('./hostEvents');
     const { captureException } = await import('./observability');
     for (const r of (cordoned as any[])) {
       // Read back the limb the QUERY decided on. Recomputing it here is how
-      // the message and the action drift apart, which is the whole defect
-      // being fixed: the old text said "can't boot guests" for what was only
-      // ever a queue.
+      // the message and the action drift apart.
       const slow = r.slow_boot === true;
+      // The message states what the query COUNTED, and stops there.
+      //
+      // It used to end "— can't boot guests". That is a CAUSE, and this step
+      // has never had a signal for it. On prod ams-1, 2026-08-13 14:27:27 UTC,
+      // the sentence was false in every particular: the host's own boot test
+      // had passed at 14:16 in 897 ms, and all four boots it called wedged
+      // finished 'done' (602 s, 359 s, 823 s, 1068 s from host_commands) with
+      // zero failures. It was I/O-saturated — every wedged sandbox sat in D
+      // state inside `cp --reflink=always` — and "0 boots completed in 10 min"
+      // cannot tell a host that cannot boot from a host whose clones are 100×
+      // slow. The cordon itself was RIGHT (stop placing here, two peers were
+      // healthy) and is unchanged; only the claim is.
+      //
+      // The 10-minute window is what makes the inference unsafe rather than
+      // merely imprecise: the last completion here was a restore_clone at
+      // 14:17:18, NINE SECONDS outside it. Nothing about that boundary is
+      // evidence of a broken machine.
+      //
+      // I/O pressure is quoted when the host reports it (host-agent ships
+      // /proc/pressure/io some avg10) — that is the number that names the
+      // state, 32.11% on ams-1 while cpu_used_pct read 7.4%. When the field is
+      // missing the message says MISSING, because an unreported metric is not
+      // a quiet host: FICLONE moves no data, so the disk can be pinned while
+      // cpu% and load look ordinary, and "0%" would read as innocence.
+      const io = r.io_pressure === null || r.io_pressure === undefined
+        ? 'host I/O pressure not reported by this agent'
+        : `host I/O pressure ${Number(r.io_pressure)}% (psi some avg10)`;
       const msg = slow
-        ? `host cordoned: ${r.stuck_boots} sandboxes wedged in starting/provisioning >90s and 0 boots completed here in 10 min — can't boot guests (${r.healthy_peers} healthy peer(s) still placeable)`
+        ? `host cordoned: ${r.stuck_boots} sandboxes wedged in starting/provisioning >90s, 0 boots completed here in 10 min, ${io} — ${r.healthy_peers} healthy peer(s) still placeable`
         : `host cordoned: disk ${Math.round(Number(r.disk_pct))}% ≥ 90% hard-floor`;
       console.warn(`[reconciler] CORDON host ${r.id} — ${msg} → excluded from new placement (self-heals)`);
       recordHostEvent({
@@ -509,6 +544,9 @@ export async function cordonUnhealthyHosts(): Promise<void> {
           diskPct: Number(r.disk_pct),
           bootProgress: Number(r.boot_progress),
           healthyPeers: Number(r.healthy_peers),
+          // null, not 0, on a host that doesn't report it — the timeline must
+          // be able to tell "no I/O stall" from "we couldn't see".
+          ioPressurePct: r.io_pressure === null || r.io_pressure === undefined ? null : Number(r.io_pressure),
         },
       });
       captureException(new Error(msg), { hostId: r.id, kind: slow ? 'slow_boot_cordon' : 'disk_pressure_cordon' } as any);

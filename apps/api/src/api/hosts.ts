@@ -234,6 +234,14 @@ const HeartbeatBody = z.object({
   // is high our processes are stuck waiting anyway.
   cpuStealPct: z.number().min(0).max(100).optional(),
   loadAvg1:   z.number().min(0).optional(),
+  // /proc/pressure/io "some avg10": the share of the last 10s in which at
+  // least one task was stalled on I/O. The signal that was MISSING on
+  // 2026-08-13, when ams-1 was cordoned as "can't boot guests" while booting
+  // guests in 897 ms — it could not finish reflink clones, and the two numbers
+  // the CP had both said healthy (cpu_used_pct 7.4%, load1 75.88 against a
+  // 1.5 × 240-thread refuse). Optional forever: a host-agent that predates it
+  // sends nothing, and absent must read as UNKNOWN, never as 0.
+  ioPressurePct: z.number().min(0).max(100).optional(),
   // Per-host template materialization snapshot. Sent every ~30s alongside
   // diskJailDirs (same cadence — both are bounded-cost dir walks). Stashed
   // into hosts.metadata so the admin dashboard's topology view can render
@@ -1032,7 +1040,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.cpuUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined) {
+    if (body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined) {
       const [cur] = await db.select({ md: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
       if (body.s3Configured !== undefined) md.s3Configured = body.s3Configured;
@@ -1073,6 +1081,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (body.cpuUsedPct  !== undefined) md.cpu_used_pct  = Math.round(body.cpuUsedPct  * 10) / 10;
       if (body.cpuStealPct !== undefined) md.cpu_steal_pct = Math.round(body.cpuStealPct * 10) / 10;
       if (body.loadAvg1    !== undefined) md.load1         = Math.round(body.loadAvg1    * 100) / 100;
+      // Written under the name the cordon reads (reconciler.ts). The last time
+      // a writer and a reader disagreed about one of these keys — md.load1 vs
+      // metadata->>'loadAvg1' — the scheduler's load gate silently never fired,
+      // for months, with a test pinning the wrong side.
+      // Two decimals, like load1 and unlike the cpu pair: that is the precision
+      // /proc/pressure/io reports, and it is the number an operator will compare
+      // against a `cat` on the box during an incident.
+      if (body.ioPressurePct !== undefined) md.io_pressure_pct = Math.round(body.ioPressurePct * 100) / 100;
       // Template-presence snapshot. Stamped with its own timestamp so the
       // dashboard can dim stale entries (e.g. if host stopped reporting).
       if (body.templatePresence !== undefined) {

@@ -23,6 +23,10 @@
 //   Because the symptom is fleet-correlated, a load spike trips every host, and
 //   a queue becomes a total placement outage.
 //
+//   2026-08-13 closed the other half of the same divergence: the ACTION was
+//   right on ams-1 that afternoon, and the WORDS were still a diagnosis the CP
+//   had no signal for. See the "names what it measured" block below.
+//
 // Real Postgres, own fixtures, drives the REAL cordonUnhealthyHosts().
 
 import { expect, beforeAll, beforeEach, afterAll, describe } from 'bun:test';
@@ -62,13 +66,38 @@ async function wedgedBoot(hostId: string, agoS = 120): Promise<string> {
   return id;
 }
 
-/** `n` boots this host COMPLETED in the last 10 minutes — proof it can boot guests. */
-async function completedBoots(hostId: string, n: number, op = 'sandbox.create'): Promise<void> {
-  for (let i = 0; i < n; i++) {
-    await pg!`INSERT INTO host_commands (id, host_id, op, payload, status, created_at, picked_at, finished_at)
-              VALUES (${`cmd_done_${hostId}_${op}_${i}`}, ${hostId}, ${op}, '{}'::jsonb, 'done',
-                      now() - interval '9 minutes', now() - interval '9 minutes', now() - interval '2 minutes')`;
+/**
+ * `n` boots this host COMPLETED `finishedAgo` ago — proof it can boot guests.
+ * One statement, not n: the 30-row fixture below was a round-trip per row and
+ * tipped past bun's 5 s per-test timeout whenever the machine was busy.
+ */
+async function completedBoots(hostId: string, n: number, op = 'sandbox.create', finishedAgo = '2 minutes'): Promise<void> {
+  await pg!`INSERT INTO host_commands (id, host_id, op, payload, status, created_at, picked_at, finished_at)
+            SELECT ${`cmd_done_${hostId}_${op}_`} || g, ${hostId}, ${op}, '{}'::jsonb, 'done',
+                   now() - interval '15 minutes', now() - interval '15 minutes',
+                   now() - ${finishedAgo}::interval
+              FROM generate_series(1, ${n}) g`;
+}
+
+/**
+ * The slow-boot cordon event this host recorded. recordHostEvent is
+ * fire-and-forget by design, so poll for it rather than assuming it has landed.
+ */
+async function cordonEvent(hostId: string): Promise<{ message: string; context: any }> {
+  for (let i = 0; i < 40; i++) {
+    const r = await pg!`SELECT message, context FROM host_events
+                         WHERE host_id = ${hostId} AND kind = 'slow_boot_cordon'
+                         ORDER BY ts DESC LIMIT 1`;
+    if (r.length) return { message: r[0]!.message as string, context: r[0]!.context };
+    await new Promise((res) => setTimeout(res, 50));
   }
+  throw new Error(`no slow_boot_cordon event recorded for ${hostId}`);
+}
+
+/** Publish a host-agent I/O-pressure reading (heartbeat → md.io_pressure_pct). */
+async function reportsIOPressure(hostId: string, pct: number): Promise<void> {
+  await pg!`UPDATE hosts SET metadata = COALESCE(metadata,'{}'::jsonb)
+              || jsonb_build_object('io_pressure_pct', ${pct}::float) WHERE id = ${hostId}`;
 }
 
 async function cordonOf(hostId: string): Promise<string | null> {
@@ -107,15 +136,20 @@ beforeAll(async () => {
 });
 afterAll(async () => {
   if (!pg) return;
-  for (const id of sbxIds) {
-    await pg`DELETE FROM host_commands WHERE sandbox_id = ${id}`;
-    await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`;
-    await pg`DELETE FROM sandboxes WHERE id = ${id}`;
+  // Set-based, not a statement per fixture row. Per-id loops took this teardown
+  // past bun's 5 s hook timeout as the suite grew, and a teardown that times out
+  // LEAVES READY HOSTS BEHIND — which then hand the next run's scenarios a
+  // "healthy peer" and make the guards under test look like they fired when they
+  // did not. Cleanup cost has to stay flat in the number of tests.
+  if (sbxIds.length) {
+    await pg`DELETE FROM host_commands WHERE sandbox_id = ANY(${pg.array(sbxIds)})`;
+    await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ANY(${pg.array(sbxIds)})`;
+    await pg`DELETE FROM sandboxes WHERE id = ANY(${pg.array(sbxIds)})`;
   }
-  for (const h of mine) {
-    await pg`DELETE FROM host_events WHERE host_id = ${h}`;
-    await pg`DELETE FROM host_commands WHERE host_id = ${h}`;
-    await pg`DELETE FROM hosts WHERE id = ${h}`;
+  if (mine.length) {
+    await pg`DELETE FROM host_events WHERE host_id = ANY(${pg.array(mine)})`;
+    await pg`DELETE FROM host_commands WHERE host_id = ANY(${pg.array(mine)})`;
+    await pg`DELETE FROM hosts WHERE id = ANY(${pg.array(mine)})`;
   }
   if (TPL) await pg`DELETE FROM templates WHERE id = ${TPL}`;
   if (ORG) await cleanupOrg(pg, ORG);
@@ -170,6 +204,20 @@ describe('the real fault is still caught, just as fast', () => {
     await wedgedBoot(sick, 95); await wedgedBoot(sick, 95);
     await soloFleet(() => cordonUnhealthyHosts());
     expect(await cordonOf(sick), '95s past pickup with no completions is a defect').toBe('slow_boot');
+  });
+
+  dbTest('a boot that completed 9 minutes ago still counts as progress', async () => {
+    // The knife-edge the 2026-08-13 message was built on. ams-1's last
+    // completion was a restore_clone at 14:17:18 and it was cordoned at
+    // 14:27:27 — NINE SECONDS outside the window. Where the boundary sits is
+    // arbitrary; asserting a fault from which side of it a timestamp fell is
+    // not. The window is 10 minutes, and everything inside it is progress.
+    const busy = await readyHost();
+    await readyHost();
+    await wedgedBoot(busy); await wedgedBoot(busy);
+    await completedBoots(busy, 1, 'sandbox.restore_clone', '9 minutes');
+    await soloFleet(() => cordonUnhealthyHosts());
+    expect(await cordonOf(busy)).toBeNull();
   });
 
   dbTest('a boot picked up 85s ago is still within budget', async () => {
@@ -253,6 +301,92 @@ describe('the fleet can never be cordoned out of existence', () => {
     await wedgedBoot(sick); await wedgedBoot(sick);
     await soloFleet(() => cordonUnhealthyHosts());
     expect(await cordonOf(sick)).toBeNull();
+  });
+});
+
+// PROD ams-1, 2026-08-13 14:27:27 UTC. The cordon was right to fire — two peers
+// were healthy, no customer outage — and what it SAID was false in every
+// particular: "can't boot guests" on a host whose own boot test had passed at
+// 14:16 in 897 ms, and whose four "wedged" boots all finished 'done' (602 s,
+// 359 s, 823 s, 1068 s in host_commands). It was I/O-saturated: every wedged
+// sandbox sat in D state inside `cp --reflink=always`, one backup clone took
+// 735,196 ms, PSI some avg10 read 32.11 — while cpu_used_pct read 7.4%, because
+// FICLONE moves no data and the cost is kernel metadata work.
+//
+// The message is the operator's whole view of the event. These tests hold it to
+// what the query actually counted.
+describe('the message names what it measured, and nothing else', () => {
+  dbTest('it does NOT claim the host cannot boot guests', async () => {
+    const sick = await readyHost();
+    await readyHost();
+    await wedgedBoot(sick); await wedgedBoot(sick);
+    await soloFleet(() => cordonUnhealthyHosts());
+    const { message } = await cordonEvent(sick);
+    // The retired claim, in the forms a well-meaning rewrite would reach for.
+    // The CP has NO signal for boot capability: 897 ms boots and 12-minute
+    // clones are indistinguishable to every number in this query.
+    for (const claim of [/can'?t boot/i, /cannot boot/i, /unable to boot/i, /won'?t boot/i, /dead|broken|faulty/i]) {
+      expect(message, `unmeasured causal claim in: ${message}`).not.toMatch(claim);
+    }
+    // …and it still says the two things it counted, plus the escape hatch that
+    // makes the cordon safe.
+    expect(message).toContain('2 sandboxes wedged in starting/provisioning >90s');
+    expect(message).toContain('0 boots completed here in 10 min');
+    expect(message).toContain('1 healthy peer(s) still placeable');
+  });
+
+  dbTest('it quotes the I/O pressure the host reported', async () => {
+    // The reason CAN now be named: the host-agent ships /proc/pressure/io.
+    const sick = await readyHost();
+    await readyHost();
+    await reportsIOPressure(sick, 32.11);
+    await wedgedBoot(sick); await wedgedBoot(sick);
+    await soloFleet(() => cordonUnhealthyHosts());
+    const { message, context } = await cordonEvent(sick);
+    expect(message).toContain('host I/O pressure 32.11% (psi some avg10)');
+    expect(context.ioPressurePct).toBe(32.11);
+  });
+
+  dbTest('an unreported I/O pressure says MISSING, never 0', async () => {
+    // A host-agent that predates the metric reports nothing. Printing 0% would
+    // read as "the disk was idle", which is the exact wrong conclusion on the
+    // host this change exists for — and would send the operator hunting a
+    // phantom boot fault again.
+    const sick = await readyHost();
+    await readyHost();
+    await wedgedBoot(sick); await wedgedBoot(sick);
+    await soloFleet(() => cordonUnhealthyHosts());
+    const { message, context } = await cordonEvent(sick);
+    expect(message).toContain('host I/O pressure not reported by this agent');
+    expect(message).not.toContain('0%');
+    expect(context.ioPressurePct).toBeNull();
+  });
+
+  dbTest('I/O pressure is REPORTED, not enforced: a quiet disk still cordons', async () => {
+    // Deliberate. The metric is new, so it is absent on any host that hasn't
+    // rolled; gating placement on it would make the verdict depend on rollout
+    // order. The firing condition is exactly what it was — this fixture differs
+    // from the one above ONLY by a 0.4% PSI reading and must behave identically.
+    const sick = await readyHost();
+    await readyHost();
+    await reportsIOPressure(sick, 0.4);
+    await wedgedBoot(sick); await wedgedBoot(sick);
+    await soloFleet(() => cordonUnhealthyHosts());
+    expect(await cordonOf(sick)).toBe('slow_boot');
+  });
+
+  dbTest('a host at 99% I/O pressure that is still booting is NOT cordoned', async () => {
+    // The other direction of the same rule. A saturated disk is not by itself a
+    // cordon: this host is completing boots, which is the guard that stopped
+    // the 2026-08-13 03:02 fleet-wide trip. Adding a PSI limb here would have
+    // re-opened it — every host in a storm shows the same pressure.
+    const busy = await readyHost();
+    await readyHost();
+    await reportsIOPressure(busy, 99);
+    await wedgedBoot(busy); await wedgedBoot(busy);
+    await completedBoots(busy, 1);
+    await soloFleet(() => cordonUnhealthyHosts());
+    expect(await cordonOf(busy)).toBeNull();
   });
 });
 

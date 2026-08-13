@@ -1400,6 +1400,13 @@ func heartbeatLoop(ctx context.Context) {
 				body["cpuStealPct"] = steal
 				body["loadAvg1"] = loadAvg
 			}
+			// I/O pressure, same cadence and same reason as cpuUsedPct above:
+			// one number, so the CP can NAME a host's state instead of
+			// inferring it. Omitted (never zero) when /proc/pressure/io is
+			// unreadable — see readIOPressure.
+			if psi, ok := readIOPressure(); ok {
+				body["ioPressurePct"] = psi
+			}
 			if tick%6 == 0 {
 				if dirs := jailDirsNotInVMs(inMap); len(dirs) > 0 {
 					body["diskJailDirs"] = dirs
@@ -5472,6 +5479,69 @@ func readCPUUsedAndStealPct() (used float64, steal float64, loadAvg float64, ok 
 func readCPUUsedPct() (pct float64, loadAvg float64, ok bool) {
 	pct, _, loadAvg, ok = readCPUUsedAndStealPct()
 	return
+}
+
+// readIOPressure returns /proc/pressure/io's "some avg10" — the share of the
+// last 10 seconds in which AT LEAST ONE task was stalled waiting on I/O.
+// ok=false when PSI is unavailable (kernel built without CONFIG_PSI, non-Linux
+// dev box), and the caller then omits the field entirely rather than sending 0:
+// a missing metric must read as UNKNOWN on the CP, never as a healthy host.
+//
+// WHY (prod ams-1, 2026-08-13 14:27 UTC): the CP cordoned this host as "can't
+// boot guests". Its own boot test had passed at 14:16 in 897 ms, and all four
+// boots the CP called wedged went on to finish 'done' (602 s, 359 s, 823 s,
+// 1068 s — measured from host_commands). What the host could not finish were
+// reflink clones: every wedged sandbox sat in D state inside
+// `cp --reflink=always`, one backup clone took 735,196 ms, and a CAS
+// materialize of 4096 chunks took 12m15s. FICLONE moves NO data (a live clone's
+// read_bytes stayed 0); its cost is kernel metadata work, so it saturates the
+// device queue while burning almost no user CPU — which is exactly why every
+// signal the heartbeat already carried said the host was fine: cpu_used_pct
+// 7.4%, and load1 75.88 against a refuse threshold of 1.5 × 240 threads. PSI
+// was the only number that named the state: some avg10 32.11.
+//
+// One number, published like cpu_used_pct, so the reason can be NAMED next time
+// instead of inferred. Nothing gates placement on it yet — a metric that is not
+// yet on every host in the fleet must not be able to refuse work.
+func readIOPressure() (float64, bool) {
+	b, err := os.ReadFile("/proc/pressure/io")
+	if err != nil {
+		return 0, false
+	}
+	return parseIOPressureSome(string(b))
+}
+
+// parseIOPressureSome pulls avg10 off the `some` line. Split out from the file
+// read so the format is provable without a Linux kernel underneath.
+//
+//	some avg10=32.11 avg60=25.02 avg300=12.44 total=1055923118
+//	full avg10=16.25 avg60=12.11 avg300=6.02  total=498115501
+//
+// We ship `some`, not `full`: `some` counts any task stalled on I/O, `full`
+// only the windows where NOTHING could run. On ams-1 they read 32.11 and 16.25
+// in the same sample — `some` is the sensitive one, and it is what the CP wants
+// when the question is "is this box's disk the reason work stopped finishing".
+func parseIOPressureSome(s string) (float64, bool) {
+	for _, line := range strings.Split(s, "\n") {
+		if !strings.HasPrefix(line, "some ") {
+			continue
+		}
+		for _, f := range strings.Fields(line) {
+			v, ok := strings.CutPrefix(f, "avg10=")
+			if !ok {
+				continue
+			}
+			pct, err := strconv.ParseFloat(v, 64)
+			// Out-of-range is garbage, not a reading: the CP's Zod bound is
+			// 0..100 and would reject the whole heartbeat body, dropping every
+			// OTHER field on the beat with it.
+			if err != nil || pct < 0 || pct > 100 {
+				return 0, false
+			}
+			return pct, true
+		}
+	}
+	return 0, false
 }
 
 // latestCPUUsedPct is the lock-free read for non-owner consumers (warmer

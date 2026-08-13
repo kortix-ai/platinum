@@ -3,8 +3,10 @@
 // boot guests, but the scheduler kept placing on it because the only refuse
 // signal was cpu_used_pct (66.8% < 85%). These guardrails must never regress:
 //   - the placement gate refuses on disk / load-per-core / cordon, not just cpu%
-//   - the reconciler cordons a host that can't boot guests (slow boots) or is
+//   - the reconciler cordons a host where boots are not finishing, or that is
 //     disk-critical, via a metadata flag (NOT state='draining'), and self-heals.
+//     ("can't boot guests" was retired from that alert on 2026-08-13 — it named
+//     a cause the CP has no signal for; see the message tests below.)
 import { test, expect } from 'bun:test';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import { readFileSync } from 'node:fs';
@@ -142,6 +144,78 @@ test('reconciler cordon: symptom-based, metadata-flag (not drain), self-healing'
   expect(/disk_pct < 82/.test(seg)).toBe(true);
   expect(seg).toContain("'slow_boot_cordon'");
   expect(seg).toContain("'host_uncordoned'");
+});
+
+// The FIRING CONDITION, pinned separately from the wording so that changing what
+// the alert SAYS can never quietly change when it fires. 2026-08-13 rewrote the
+// message; these are the terms it must not have touched.
+test('reconciler cordon: the slow-boot firing condition is unchanged', () => {
+  const SRC = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8');
+  const i = SRC.indexOf('§3.9 Host CORDON');
+  const seg = SRC.slice(i, SRC.indexOf('async function cycle(', i))
+    .split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
+  // Anchored to the CLAUSE, not the literal: `INTERVAL '90 seconds'` also
+  // appears in the peer-liveness check, so a bare toContain() passes happily
+  // while the boot deadline moves. (It did — caught by mutation, not by luck.)
+  expect(seg).toContain("s.created_at) < NOW() - INTERVAL '90 seconds'");   // wedged-boot deadline
+  expect(seg).toContain("hc.finished_at > NOW() - INTERVAL '10 minutes'");  // boot-progress window
+  expect(/stuck_boots >= 2 AND boot_progress = 0 AND healthy_peers >= 1/.test(seg)).toBe(true);
+  // I/O pressure is REPORTED by this step, never a term in the verdict. It is
+  // absent on any host-agent that hasn't rolled, so a gate keyed on it would
+  // decide by rollout order — and a storm pressures every host at once, which
+  // is the fleet-wide trip the peer guard exists to prevent.
+  const verdict = seg.slice(seg.indexOf('), verdict AS ('), seg.indexOf('RETURNING'));
+  expect(verdict).not.toContain('io_pressure');
+});
+
+// The message may not assert a cause the query did not measure. On 2026-08-13
+// prod ams-1 was paged as "can't boot guests" while booting a test guest in
+// 897 ms; all four "wedged" boots later finished 'done'. The CP has no boot-
+// capability signal at all — 897 ms boots and 12-minute reflink clones are
+// identical to every number in this step.
+test('reconciler cordon: the message states measurements, not a diagnosis', () => {
+  const SRC = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8');
+  const i = SRC.indexOf('§3.9 Host CORDON');
+  // Comments are prose and may quote the retired claim to explain it; only the
+  // code that BUILDS the message is fenced here.
+  const seg = SRC.slice(i, SRC.indexOf('async function cycle(', i))
+    .split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
+  for (const claim of [/can'?t boot/i, /cannot boot/i, /unable to boot/i]) {
+    expect(seg).not.toMatch(claim);
+  }
+  expect(seg).toContain('sandboxes wedged in starting/provisioning >90s');
+  expect(seg).toContain('0 boots completed here in 10 min');
+  // Unknown must read as unknown. COALESCE-to-zero here would print "0%" for a
+  // host that never reported, which is the innocent-looking value.
+  expect(seg).toContain('host I/O pressure not reported by this agent');
+});
+
+// The 2026-08-13 fix added a metric, and this repo has already lost one to a
+// name mismatch (md.load1 vs metadata->>'loadAvg1' — the scheduler's load gate
+// never fired, for months). Pin all three hops of the new one: the host-agent
+// sends it, the CP's schema accepts it, the cordon reads what the CP wrote.
+test('io pressure: host-agent wire name → heartbeat schema → the key the cordon reads', () => {
+  const REPO = join(import.meta.dir, '../../..');
+  const AGENT = readFileSync(join(REPO, 'hosts/host-agent/cmd/host-agent/main.go'), 'utf8');
+  const HOSTS = readFileSync(join(import.meta.dir, 'api', 'hosts.ts'), 'utf8');
+  const RECON = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8');
+  // 1. the agent publishes it on the heartbeat body …
+  expect(AGENT).toContain('body["ioPressurePct"]');
+  // 2. … under a name the heartbeat schema accepts (an unknown key is not
+  //    merely ignored: HeartbeatBody.parse throws and the whole beat is lost) …
+  expect(HOSTS).toContain('ioPressurePct: z.number()');
+  // 3. … the metadata write is REACHED on a beat carrying only this field. The
+  //    whole md write sits behind one "did anything interesting arrive" guard,
+  //    and the first beat after an agent restart carries no cpuUsedPct at all
+  //    (readCPUUsedAndStealPct primes on its first call), so a metric left out
+  //    of that guard is dropped exactly when the host has just come back.
+  const guard = HOSTS.split('\n').find((l) => l.includes('body.cpuUsedPct !== undefined ||'));
+  expect(guard).toBeTruthy();
+  expect(guard).toContain('body.ioPressurePct !== undefined');
+  // 4. … and is stored under the key the cordon actually reads back.
+  const writeKey = HOSTS.match(/md\.(\w*io_pressure\w*)\s*=/)?.[1];
+  expect(writeKey).toBeTruthy();
+  expect(RECON).toContain(`h.metadata->>'${writeKey}'`);
 });
 
 // The gate reads a metadata key that something else has to WRITE. Nothing in the
