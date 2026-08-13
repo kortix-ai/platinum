@@ -129,9 +129,9 @@ const IconBtn = ({ icon: Icon, label, onClick, tone = 'default', disabled, loadi
     </button>`;
 };
 
-const Spinner = () => html`<svg class="animate-spin h-3.5 w-3.5 text-zinc-400 inline-block" viewBox="0 0 24 24" fill="none">
-  <circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3" class="opacity-25"/>
-  <path d="M4 12a8 8 0 018-8" stroke="currentColor" stroke-width="3" class="opacity-75"/></svg>`;
+const Spinner = () => html`<svg className="animate-spin h-3.5 w-3.5 text-zinc-400 inline-block" viewBox="0 0 24 24" fill="none">
+  <circle cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="3" className="opacity-25"/>
+  <path d="M4 12a8 8 0 018-8" stroke="currentColor" strokeWidth="3" className="opacity-75"/></svg>`;
 
 // ── skeleton loading blocks — dimension-matched placeholders so admin screens
 // SETTLE instead of "load and jump". CSS primitives live in globals.css
@@ -457,7 +457,7 @@ const ConfirmDialog = ({ kind, props: p, onClose }) => {
         ${needType && html`
           <div class="mt-3.5">
             <div class="text-[11px] text-zinc-500 mb-1.5">Type <span class="font-mono text-zinc-200 select-none">${p.requireType}</span> to confirm</div>
-            <input autoFocus value=${typed} placeholder=${p.requireType} spellcheck=${false} autoComplete="off"
+            <input autoFocus value=${typed} placeholder=${p.requireType} spellCheck=${false} autoComplete="off"
               onInput=${(e) => setTyped(e.target.value)}
               onKeyDown=${(e) => { if (e.key === 'Enter') fire(); }}
               class="w-full bg-black border border-zinc-800 hover:border-zinc-700 focus:border-zinc-300 px-2.5 py-1.5 text-xs font-mono outline-none focus:ring-1 focus:ring-zinc-200/30" />
@@ -1701,13 +1701,13 @@ const NewCacheNodeModal = ({ token, onClose, onMinted }) => {
       </div>
       <${Field} label="one-time enrollment token">
         <div class="relative">
-          <textarea readonly spellcheck=${false} class="w-full bg-zinc-950 border border-zinc-800 text-zinc-200 text-[11px] font-mono p-2 pr-16 h-16 resize-none" onClick=${(e) => e.target.select()}>${minted.token_returned_once}</textarea>
+          <textarea readOnly spellCheck=${false} value=${minted.token_returned_once} class="w-full bg-zinc-950 border border-zinc-800 text-zinc-200 text-[11px] font-mono p-2 pr-16 h-16 resize-none" onClick=${(e) => e.target.select()} />
           <button type="button" onClick=${() => copyToClipboard(minted.token_returned_once)} class="absolute top-1 right-1 text-[10px] text-zinc-400 hover:text-zinc-100 bg-zinc-900 px-2 py-0.5 border border-zinc-800">copy</button>
         </div>
       <//>
       <${Field} label="safe stdin pattern" hint="Do not paste the token into a URL, command argument, environment file, shell history, ticket, or chat.">
         <div class="relative">
-          <textarea readonly spellcheck=${false} class="w-full bg-zinc-950 border border-zinc-800 text-zinc-300 text-[11px] font-mono p-2 pr-16 h-28 resize-none" onClick=${(e) => e.target.select()}>${stdinPattern}</textarea>
+          <textarea readOnly spellCheck=${false} value=${stdinPattern} class="w-full bg-zinc-950 border border-zinc-800 text-zinc-300 text-[11px] font-mono p-2 pr-16 h-28 resize-none" onClick=${(e) => e.target.select()} />
           <button type="button" onClick=${() => copyToClipboard(stdinPattern)} class="absolute top-1 right-1 text-[10px] text-zinc-400 hover:text-zinc-100 bg-zinc-900 px-2 py-0.5 border border-zinc-800">copy</button>
         </div>
       <//>
@@ -1748,7 +1748,7 @@ const NewCacheNodeModal = ({ token, onClose, onMinted }) => {
         ${err && html`<p class="text-red-400 text-[11px] mb-3">${err}</p>`}
         <div class="flex gap-2 justify-end">
           <${Btn} variant="ghost" onClick=${onClose} type="button">cancel<//>
-          <${Btn} variant="primary" type="submit" disabled=${busy}>${busy ? html`<${Spinner} /><span class="ml-2">minting…</span>` : 'mint enrollment token'}<//>
+          <${Btn} variant="primary" type="submit" disabled=${busy}>${busy ? 'minting…' : 'mint enrollment token'}<//>
         </div>
       </form>
     <//>`;
@@ -2174,8 +2174,8 @@ const Sparkline = ({ points }) => {
   }
   const max = Math.max(1, ...hours.map(h => h.n));
   const w = 100 / hours.length;
-  return html`
-    <svg viewBox="0 0 100 30" preserveAspectRatio="none" class="w-full h-16">
+  return html`<div>
+    <svg viewBox="0 0 100 30" preserveAspectRatio="none" className="w-full h-16">
       ${hours.map((h, i) => {
         const bh = max ? (h.n / max) * 28 : 0;
         return html`<rect key=${i} x=${i * w} y=${30 - bh} width=${w - 0.5} height=${bh} fill=${ct.spark} />`;
@@ -2183,7 +2183,8 @@ const Sparkline = ({ points }) => {
     </svg>
     <div class="flex justify-between text-[9px] text-zinc-600 mt-1 px-0.5">
       <span>24h ago</span><span>peak ${max}/h</span><span>now</span>
-    </div>`;
+    </div>
+  </div>`;
 };
 
 // One horizontal RAM bar per host, sorted by % allocated. Color shifts amber
@@ -5101,7 +5102,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
         <div class="px-2 md:px-4 h-11 flex items-center border-b border-zinc-800 gap-2 sticky top-0 z-30 bg-zinc-950/95 backdrop-blur-sm">
           <button onClick=${() => setNavOpen(true)} aria-label="Open navigation"
             class="md:hidden -ml-1 w-9 h-9 shrink-0 inline-flex items-center justify-center text-zinc-400 hover:text-zinc-100">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
               <line x1="3" x2="21" y1="6" y2="6" /><line x1="3" x2="21" y1="12" y2="12" /><line x1="3" x2="21" y1="18" y2="18" />
             </svg>
           </button>
@@ -5117,8 +5118,8 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
                 </button>`)}
             </div>
             ${identity?.email && html`
-              <span class="text-[11px] text-zinc-500 hidden xl:inline">signed in as</span>
-              <span class="text-[11px] text-zinc-200 tabular-nums hidden lg:inline max-w-[220px] truncate" title=${identity.email}>${identity.email}</span>
+              <span key="identity-label" class="text-[11px] text-zinc-500 hidden xl:inline">signed in as</span>
+              <span key="identity-email" class="text-[11px] text-zinc-200 tabular-nums hidden lg:inline max-w-[220px] truncate" title=${identity.email}>${identity.email}</span>
             `}
             <button onClick=${onLogout} title="sign out" aria-label="sign out"
               class="text-[11px] text-zinc-300 hover:text-red-300 border border-zinc-800 hover:border-red-500/40 px-2 py-1 flex items-center gap-1.5 transition">
@@ -5215,8 +5216,8 @@ const App = () => {
   // sign-in + loading screens stay dark. DialogHost sits inside the scope so its
   // uiConfirm/uiAlert dialogs match the current theme.
   return React.createElement(ChartThemeCtx.Provider, { value: resolvedTheme }, html`<div class=${resolvedTheme === 'light' ? 'pt-light' : ''}>
-    <${Shell} token=${COOKIE_SENTINEL} onLogout=${logout} theme=${theme} onSetTheme=${setTheme} />
-    <${DialogHost} />
+    <${Shell} key="shell" token=${COOKIE_SENTINEL} onLogout=${logout} theme=${theme} onSetTheme=${setTheme} />
+    <${DialogHost} key="dialogs" />
   </div>`);
 };
 
