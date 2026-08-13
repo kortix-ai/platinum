@@ -53,8 +53,9 @@ async function vsockProxyURLFor(sandboxId: string): Promise<string> {
   // host_alive rides along on the lookup the dial already does — no extra query,
   // no extra round-trip — and is what lets a refused connection be told apart
   // from a dead box (see hostHeartbeating below). 60s matches the freshness
-  // window the scheduler, /status and probation already use, and is ~2x the
-  // longest agent-down window measured on prod (27.3s) against a 5s ticker.
+  // window the scheduler, /status and probation already use, and is ~3.5x the
+  // longest gap a restart can open: the slowest of 72 measured prod restarts had
+  // :18048 back in 11.5s and the heartbeat ticker is 5s (main.go 1309).
   const rows = await db.execute(sqlExpr`
     SELECT h.public_ip, h.internal_ip, h.region,
            (h.last_heartbeat > now() - interval '60 seconds') AS host_alive

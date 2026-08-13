@@ -15,7 +15,7 @@
 // happen several times a day, so this is a scheduled event being reported to a
 // customer as a hard failure.
 //
-// ── THE ERROR SHAPE, MEASURED (bun 1.3.9 locally; pt-cp runs 1.3.14) ──
+// ── THE ERROR SHAPE, MEASURED (pt-cp and CI both run bun 1.3.14) ──
 //   nothing listening, and DNS failure
 //        -> Error { code: 'ConnectionRefused' }
 //           "Unable to connect. Is the computer able to access the url?"
@@ -39,23 +39,55 @@
 // and neither is a timeout, a 4xx/5xx the proxy returned, or any {ok:false} the
 // guest itself answered with. Those all pass through untouched.
 //
-// Bun opens a fresh connection by itself when a pooled keep-alive socket has
-// died (verified: a request against a listener whose pooled socket was RST but
-// which is still accepting succeeds), so 'ConnectionRefused' really does mean
-// "there is no listener", not "my cached socket went stale".
+// ── "A REFUSAL CANNOT BE A STALE POOLED SOCKET" IS BUN'S BEHAVIOUR, NOT A LAW ──
+// If bun re-dialled after a pooled keep-alive socket died, the re-dial's refusal
+// would arrive AFTER the original request had been delivered and executed, and
+// the retry above would double-execute it. So this is measured, against the
+// EXACT options rpcJSONViaProxy sends — https with tls:{ca}, the host agent's
+// self-signed cert pinned (pt-cp sets PT_VSOCK_PROXY_CA and no client cert).
+// Fixture: warm a keep-alive connection, let the server READ the second request
+// in full, then close the listener AND kill the socket — systemd reaping the
+// agent. 20 trials per cell:
+//   bun 1.3.14 — pt-cp's runtime, and what .github/workflows/tests.yml pins the
+//     suite to: POOLED (3 requests, 1 TCP connection). Socket FIN -> ECONNRESET
+//     20/20. Socket RST -> no error at all; the request hangs until our own
+//     AbortController fires, 20/20. Never 'ConnectionRefused'.
+//   bun 1.3.9 — an older local bun: this same configuration is NOT pooled
+//     (3 requests, 3 connections), so there is no stale socket to mistake for a
+//     refusal. Same fixture, same two results 20/20, by a different mechanism.
+// The fixture is capable of producing the dangerous answer: on 1.3.9 over PLAIN
+// http, which IS pooled there, a request the server had already read and
+// executed came back as 'ConnectionRefused' 20/20 — bun re-dialled and the
+// re-dial hit the closed port. That double-exec is one transport away, which is
+// why hostAgentRestartRetry.test.ts pins the property on the real options
+// instead of trusting it.
 //
 // ── THE BUDGET, MEASURED ──
-// 44 host-agent restarts across the three prod hosts (journalctl, 2026-08-10 to
-// 2026-08-13), timed from "Deactivated successfully" to "[vsock-rpc] proxy
-// listening" — the true refusal window, since the old listener lives until the
-// process exits and the new one binds late in boot, after register + self-test +
-// VM recovery + egress rehydrate:
-//     min 3.20s   p50 4.78s   p90 6.17s   p95 6.71s   max 11.49s   mean 4.95s
-// 12s covers 44 of 44. The tail is CP round-trips inside the new agent's
-// recovery, not a fixed cost, so it is worth a little headroom; 12s is where the
-// headroom stops being cheap, because it is also what a request against a
-// TRULY dead host would burn — which is what hostHeartbeating below exists to
-// prevent it ever doing for more than the first minute of an outage.
+// 72 host-agent restarts across the three prod hosts (24 each), journalctl
+// 2026-08-10 00:00 to 2026-08-14 00:00 UTC, timed from "Deactivated
+// successfully" to "[vsock-rpc] proxy listening" — the true refusal window,
+// since the old listener lives until the process exits and the new one binds
+// late in boot, after register + self-test + VM recovery + egress rehydrate
+// (nearest-rank percentiles):
+//     min 2.885s  p50 4.174s  p90 5.758s  p95 6.180s  max 11.492s  mean 4.562s
+// 0 of 72 exceed 12s.
+//
+// The tail is CP round-trips inside the new agent's recovery, not a fixed cost,
+// so the budget is worth a little headroom — and widening the window shows what
+// that tail becomes when the CP is slow. 2026-08-05..08-14 (n=132) has exactly
+// two gaps over 12s, and neither is the event this rides out:
+//   298.718s  ams-2, 08-06 16:14:56 — a HOST REBOOT (journalctl --list-boots:
+//             the box's own boot 0 begins 16:18:42). The box was gone, which is
+//             the case hostHeartbeating below fails fast on.
+//    58.651s  ams-3, 08-08 22:32:45 — a real agent restart, slow because two
+//             egress-rehydrate POSTs to the CP each burned a 20s context
+//             deadline before :18048 bound.
+// 12s does not cover that second shape and is not meant to: past ~12s the
+// request has already lost more than any retry can win back, and 12s is also
+// what a request against a TRULY dead host would burn — which is what
+// hostHeartbeating below exists to prevent it ever doing for more than the
+// first minute of an outage. exhausted() names that 58.7s shape so the operator
+// checks the journal before concluding the agent is down.
 //
 // One caller can be pushed past the CP's own edge by this: proc_wait already
 // budgets 55s (PROC_WAIT_MAX_MS, sized against bun's 60s idle-request abort), so
@@ -72,21 +104,36 @@ export function isConnectionRefused(e: unknown): boolean {
   return (e as { code?: unknown } | null | undefined)?.code === 'ConnectionRefused';
 }
 
-/** 12s covers all 44 measured restarts (max 11.49s). */
+/** 12s covers all 72 measured restarts (max 11.492s). */
 export const RESTART_RETRY_BUDGET_MS = 12_000;
 /** A refused connect returns in ~1ms, so the wait is the entire cost of an
  *  attempt. 500ms buys 24 tries across the budget; finer granularity would only
  *  shave noise off a request that has already lost several seconds. */
 export const RESTART_RETRY_DELAY_MS = 500;
 
+/**
+ * Retry counters, so the host-agent flap rate is a NUMBER instead of a log grep
+ * (the precedent readOnlyRetryStats set for pooler misrouting).
+ *
+ * `exhausted` counts ONLY the spent-the-whole-budget terminal. A host that has
+ * stopped heartbeating fails on the first refusal and increments nothing: it
+ * never retried, so counting it here would make this gauge measure something
+ * adjacent to its own name — and that host is already loud through the
+ * heartbeat alerting this defers to.
+ */
+export const restartRetryStats = { retries: 0, recovered: 0, exhausted: 0 };
+
 function exhausted(last: unknown, what: string, attempts: number, elapsedMs: number): Error {
   return Object.assign(
     new Error(
       `[vsock-rpc] ${what}: the host agent refused every connection for ${elapsedMs}ms across ${attempts} ` +
-      `attempts. A fleet roll takes :18048 away for 3.2-11.5s (44 restarts measured across the three prod ` +
-      `hosts, 2026-08-10..13, p50 4.8s) and that entire window is now ridden out, so this is NOT a restart. ` +
-      `The host is still heartbeating, so the box is up and it is the agent that is not: read ` +
-      `'systemctl status platinum-host-agent' and its journal ON THE HOST. The guest was never dialled — ` +
+      `attempts. A fleet roll takes :18048 away for 2.9-11.5s (72 restarts measured across the three prod ` +
+      `hosts, 2026-08-10..08-14 UTC: p50 4.2s, max 11.5s, none over 12s) and that entire window is now ` +
+      `ridden out, so an ORDINARY restart is ruled out. The host is still heartbeating, so the box is up ` +
+      `and it is the agent that is not: read 'systemctl status platinum-host-agent' and its journal ON THE ` +
+      `HOST. One slower shape does exist and the journal shows it plainly — on 2026-08-08 ams-3 took 58.7s ` +
+      `to bind :18048 because two egress-rehydrate POSTs to the CP each burned a 20s deadline during ` +
+      `recovery — so rule that out before concluding the agent is down. The guest was never dialled: ` +
       `nothing here says anything about the sandbox, so do not start looking inside it.`,
     ),
     { code: 'ConnectionRefused', cause: last },
@@ -97,9 +144,11 @@ function hostSilent(last: unknown, what: string, budgetMs: number): Error {
   return Object.assign(
     new Error(
       `[vsock-rpc] ${what}: the host agent refused the connection AND its host has not heartbeated for over ` +
-      `60s. Failing now instead of spending the ${budgetMs}ms restart budget: a restarting agent is silent ` +
-      `for at most ~32s (5s heartbeat ticker, and the longest agent-down window measured on prod is 27.3s), ` +
-      `so a host this quiet is not coming back on its own. Check the machine, not the sandbox.`,
+      `60s. Failing now instead of spending the ${budgetMs}ms restart budget: a restarting agent goes quiet ` +
+      `for at most ~17s — the heartbeat goroutine starts alongside the :18048 listener (main.go 1031/1043, ` +
+      `nothing blocking between them), the slowest of 72 measured restarts had :18048 back in 11.5s, and ` +
+      `the ticker is 5s — so a host quiet this long is not coming back on its own. Check the machine, not ` +
+      `the sandbox.`,
     ),
     { code: 'ConnectionRefused', cause: last },
   );
@@ -110,8 +159,8 @@ function hostSilent(last: unknown, what: string, budgetMs: number): Error {
  *
  * `hostHeartbeating` is the guard against masking a genuinely dead host: a host
  * being rolled keeps its last_heartbeat fresh (it stops for at most the restart,
- * ~32s worst case against a 60s freshness window), so a host that has gone
- * silent is one whose whole box is gone — and spending 12s per request on it,
+ * ~17s worst case against a 60s freshness window — see hostSilent), so a host
+ * that has gone silent is one whose whole box is gone — and spending 12s on it,
  * every request, for as long as the outage lasts, would turn a clean fast
  * failure into a fleet-wide stall. False means: fail on the first refusal.
  *
@@ -129,11 +178,13 @@ export async function retryWhileHostAgentRestarts<T>(
     try {
       const out = await attempt();
       if (n > 1) {
+        restartRetryStats.recovered++;
         // The success line is the point: before this, a roll that clipped a
         // customer request was one 500 among thousands and invisible as a class.
         console.warn(
           `[vsock-rpc] rode out a host-agent restart: ${opts.what} succeeded on attempt ${n} ` +
-          `after ${Date.now() - started}ms of refused connections`,
+          `after ${Date.now() - started}ms of refused connections ` +
+          `(total retries=${restartRetryStats.retries}, recovered=${restartRetryStats.recovered})`,
         );
       }
       return out;
@@ -143,7 +194,11 @@ export async function retryWhileHostAgentRestarts<T>(
       // Check the deadline INCLUDING the sleep we are about to take, so the
       // budget is a ceiling on the caller's wait and not merely on when we stop
       // starting attempts.
-      if (Date.now() + opts.delayMs >= deadline) throw exhausted(e, opts.what, n, Date.now() - started);
+      if (Date.now() + opts.delayMs >= deadline) {
+        restartRetryStats.exhausted++;
+        throw exhausted(e, opts.what, n, Date.now() - started);
+      }
+      restartRetryStats.retries++;
       await new Promise((r) => setTimeout(r, opts.delayMs));
     }
   }

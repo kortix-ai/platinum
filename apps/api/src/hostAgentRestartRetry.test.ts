@@ -4,17 +4,22 @@
 //
 // PROD 2026-08-13 12:42:05, ams-3: /files/stat 500'd two seconds after a fleet
 // roll restarted that host's agent. See hostAgentRestartRetry.ts for the full
-// timeline and the 44-restart measurement behind the budget.
+// timeline and the 72-restart measurement behind the budget.
 
-import { describe, expect, it, beforeAll, afterAll } from 'bun:test';
+import { describe, expect, it, beforeAll, beforeEach, afterAll } from 'bun:test';
 import { createServer, type Server, type Socket } from 'node:net';
+import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https';
 import {
   isConnectionRefused,
   retryWhileHostAgentRestarts,
+  restartRetryStats,
   RESTART_RETRY_BUDGET_MS,
   RESTART_RETRY_DELAY_MS,
 } from './hostAgentRestartRetry';
 import { isRetryableExecFailure } from './api/sandboxes';
+// A disposable self-signed cert with CA:TRUE and SAN IP:127.0.0.1 — the same
+// shape a host agent serves and the CP pins in PT_VSOCK_PROXY_CA.
+import { hostA_CERT, hostA_KEY } from './orgSecrets/testCerts';
 
 const err = (message: string, extra: Record<string, unknown> = {}) => Object.assign(new Error(message), extra);
 // Fast enough to run the REAL loop, not a mocked one.
@@ -90,6 +95,92 @@ describe('the error shape bun actually produces', () => {
     expect(caught.name).toBe('AbortError');
     expect(isConnectionRefused(caught)).toBe(false);
   });
+});
+
+// ───────────────────────────────────────────────────────────────────────────
+// THE ASSUMPTION THE WHOLE FIX RESTS ON.
+//
+// "A refusal means the request never arrived" is a property of bun's connection
+// POOLING, not a law. If bun re-dialled after a pooled keep-alive socket died,
+// the re-dial's refusal would arrive after the original request had already been
+// delivered, read and executed — and the retry would then run an exec twice.
+// Measured: that is exactly what bun 1.3.9 does over plain http (20/20
+// 'ConnectionRefused' in this shape). It is one transport away, so it is pinned
+// here rather than assumed.
+//
+// The options below mirror rpcJSONViaProxy EXACTLY, and the tls one is
+// load-bearing: on bun 1.3.9 https+tls{ca} is not pooled at all (3 requests ->
+// 3 connections) while plain http is, so a fixture on the wrong transport would
+// either fail on a config prod never uses or prove nothing. pt-cp and
+// .github/workflows/tests.yml both run bun 1.3.14, where this configuration IS
+// pooled (3 requests -> 1 connection) and this test therefore exercises the real
+// stale-pooled-socket path. An older local bun runs the same assertions through
+// a fresh dial instead — that is a weaker check of the same property, and the
+// runtime it matters on is the one CI and prod share.
+// ───────────────────────────────────────────────────────────────────────────
+describe('a keep-alive socket that dies WITH its listener', () => {
+  const realFetchOpts = (signal: AbortSignal) => ({
+    method: 'POST',
+    headers: { authorization: 'Bearer t', 'content-type': 'application/octet-stream' },
+    body: new Uint8Array([0, 0, 0, 2, 0x7b, 0x7d]), // the 4-byte-framed frame jsonHeader builds
+    signal,
+    // @ts-ignore Bun-specific, same as the call site: pin the agent's self-signed cert
+    tls: { ca: Buffer.from(hostA_CERT) },
+  });
+
+  /** Warm a connection, let the server READ a second request, then reap the
+   *  agent: listener closed and socket killed in the same instant, which is what
+   *  the kernel does when the host-agent process exits. */
+  async function reapedAfterDelivery(how: 'fin' | 'rst'): Promise<{ caught: any; served: number }> {
+    let served = 0;
+    const server: HttpsServer = createHttpsServer({ cert: hostA_CERT, key: hostA_KEY }, (req, res) => {
+      served++;
+      req.on('data', () => {});
+      req.on('end', () => {
+        if (served === 1) { res.end('warm'); return; }
+        // Request 2 is delivered AND fully read. Past this line a re-send is a
+        // SECOND execution, so anything but 'ConnectionRefused' is required.
+        server.close();
+        if (how === 'rst') req.socket.resetAndDestroy(); else req.socket.end();
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+    const port = (server.address() as { port: number }).port;
+    const url = `https://127.0.0.1:${port}/v1/vsock-rpc/sbx_01KZXGKYQDPMXXYCYV8ESH2MCR`;
+    try {
+      const warm = new AbortController();
+      const warmTimer = setTimeout(() => warm.abort(), 5_000);
+      const body = await fetch(url, realFetchOpts(warm.signal) as any).then((r) => r.text());
+      clearTimeout(warmTimer);
+      // Without a warmed connection there is no pooled socket and the test is
+      // vacuous, so this is an assertion and not a setup step.
+      expect(body).toBe('warm');
+
+      // A deadline, because "no error at all" is one of the measured answers: on
+      // both bun 1.3.14 and 1.3.9 an RST here surfaces nothing and the request
+      // hangs. Production has the same deadline (the op's own AbortController),
+      // and an AbortError is not retried either.
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), 1_500);
+      const caught = await fetch(url, realFetchOpts(ctl.signal) as any).then(() => null, (e) => e);
+      clearTimeout(timer);
+      return { caught, served };
+    } finally {
+      if (server.listening) server.close();
+    }
+  }
+
+  for (const how of ['fin', 'rst'] as const) {
+    it(`a request the agent already READ does not come back refused (socket ${how})`, async () => {
+      const { caught, served } = await reapedAfterDelivery(how);
+      // The precondition that makes the assertion mean anything: the server
+      // accepted and fully read request 2 before dying.
+      expect(served).toBe(2);
+      expect(caught).not.toBeNull();
+      expect(caught.code).not.toBe('ConnectionRefused');
+      expect(isConnectionRefused(caught)).toBe(false);
+    });
+  }
 });
 
 describe('isConnectionRefused', () => {
@@ -173,10 +264,15 @@ describe('a host that is gone for good', () => {
   it('exhausts inside the budget and says so in a way a restart never would', async () => {
     let n = 0;
     // Coarse delay relative to the budget on purpose: it is the only way to see
-    // whether the deadline accounts for the sleep it is about to take. With
-    // 25ms steps the honest loop gives up at ~50ms and one that checks the clock
-    // WITHOUT the pending sleep runs to ~75ms — i.e. past its own ceiling.
-    const coarse = { budgetMs: 60, delayMs: 25 };
+    // whether the deadline accounts for the sleep it is about to take. With 80ms
+    // steps the honest loop gives up at ~160ms and one that checks the clock
+    // WITHOUT the pending sleep runs to ~240ms — i.e. past its own ceiling.
+    //
+    // 80/200 and not 25/60: the same shape at 25ms left ~10ms of headroom, and
+    // the TLS fixture above pushed real runs past it about half the time. The
+    // ceiling is unchanged and so is what it discriminates; only the margin on
+    // both sides of it grew, from ~10ms to ~40ms.
+    const coarse = { budgetMs: 200, delayMs: 80 };
     const started = Date.now();
     const caught = await retryWhileHostAgentRestarts(async () => { n++; throw refused(); },
       { what: 'exec sbx_x', hostHeartbeating: true, ...coarse }).then(() => null, (e) => e);
@@ -184,8 +280,12 @@ describe('a host that is gone for good', () => {
     expect(n).toBeGreaterThan(1);
     // The budget is a ceiling on the CALLER's wait, sleeps included.
     expect(elapsed).toBeLessThanOrEqual(coarse.budgetMs);
-    expect(caught.message).toContain('is NOT a restart');
+    expect(caught.message).toContain('an ORDINARY restart is ruled out');
     expect(caught.message).toContain('systemctl status platinum-host-agent');
+    // It must not overclaim: 58.7s restarts exist (ams-3, 2026-08-08), so the
+    // message names that shape instead of telling the operator at 3am that a
+    // restart is impossible.
+    expect(caught.message).toContain('58.7s');
     expect(caught.cause).toBeInstanceOf(Error);
   });
 });
@@ -203,9 +303,53 @@ describe('no compounding with the exec-layer retry', () => {
   });
 });
 
+describe('the counters, so host-agent flap is a number and not a log grep', () => {
+  beforeEach(() => {
+    restartRetryStats.retries = 0;
+    restartRetryStats.recovered = 0;
+    restartRetryStats.exhausted = 0;
+  });
+
+  it('counts one retry per re-dial and one recovery per ride-out', async () => {
+    let n = 0;
+    await retryWhileHostAgentRestarts(async () => { if (++n < 3) throw refused(); return 'ok'; },
+      { what: 'stat_file sbx_x', hostHeartbeating: true, ...fast });
+    expect(restartRetryStats.retries).toBe(2);      // two refusals were re-dialled
+    expect(restartRetryStats.recovered).toBe(1);
+    expect(restartRetryStats.exhausted).toBe(0);
+  });
+
+  it('a first-attempt success moves nothing', async () => {
+    await retryWhileHostAgentRestarts(async () => 'ok',
+      { what: 'stat_file sbx_x', hostHeartbeating: true, ...fast });
+    expect(restartRetryStats).toEqual({ retries: 0, recovered: 0, exhausted: 0 });
+  });
+
+  it('an error we never retry moves nothing', async () => {
+    await retryWhileHostAgentRestarts(async () => { throw err('closed unexpectedly', { code: 'ECONNRESET' }); },
+      { what: 'exec sbx_x', hostHeartbeating: true, ...fast }).catch(() => {});
+    expect(restartRetryStats).toEqual({ retries: 0, recovered: 0, exhausted: 0 });
+  });
+
+  it('spending the budget counts exhausted once, and the retries it took', async () => {
+    let n = 0;
+    await retryWhileHostAgentRestarts(async () => { n++; throw refused(); },
+      { what: 'exec sbx_x', hostHeartbeating: true, ...fast }).catch(() => {});
+    expect(restartRetryStats.exhausted).toBe(1);
+    expect(restartRetryStats.retries).toBe(n - 1);  // every attempt but the last was re-dialled
+    expect(restartRetryStats.recovered).toBe(0);
+  });
+
+  it('a dead host counts NOTHING — it never retried, and exhausted must not mean two things', async () => {
+    await retryWhileHostAgentRestarts(async () => { throw refused(); },
+      { what: 'exec sbx_x', hostHeartbeating: false, ...fast }).catch(() => {});
+    expect(restartRetryStats).toEqual({ retries: 0, recovered: 0, exhausted: 0 });
+  });
+});
+
 describe('the numbers are the measured ones', () => {
   it('the budget covers the longest restart actually observed', () => {
-    // 44 restarts, three prod hosts, 2026-08-10..13: max 11.492s.
+    // 72 restarts, three prod hosts, 2026-08-10..08-14 UTC: max 11.492s.
     expect(RESTART_RETRY_BUDGET_MS).toBeGreaterThanOrEqual(11_492);
     // ...and is not allowed to drift into "stall the request for a minute".
     expect(RESTART_RETRY_BUDGET_MS).toBeLessThanOrEqual(15_000);
