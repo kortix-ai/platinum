@@ -10,8 +10,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -213,6 +215,35 @@ func TestStoreCapacityBoundaryBeforeCreatingRoot(t *testing.T) {
 	}
 }
 
+func TestStoreIndexLimitMustFitExplicitMemoryEnvelope(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "must-not-be-created")
+	_, err := NewStore(StoreConfig{
+		Root: root, CapacityBytes: 1024, MaxObjectBytes: 64,
+		HighWatermark: .8, LowWatermark: .7,
+		MaxIndexMemoryBytes: DefaultIndexMemoryBytes,
+		MaxIndexEntries:     MaxEntriesForIndexMemory(DefaultIndexMemoryBytes) + 1,
+	}, rawVerifier)
+	if err == nil || !strings.Contains(err.Error(), "memory-derived limit") {
+		t.Fatalf("unsafe index memory configuration error = %v", err)
+	}
+	if _, statErr := os.Stat(root); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("unsafe index configuration created root: %v", statErr)
+	}
+
+	accepted, err := NewStore(StoreConfig{
+		Root: t.TempDir(), CapacityBytes: 1024, MaxObjectBytes: 64,
+		HighWatermark: .8, LowWatermark: .7,
+		MaxIndexMemoryBytes: MaxSupportedIndexMemoryBytes,
+		MaxIndexEntries:     FileStoreV1MaxIndexEntries,
+	}, rawVerifier)
+	if err != nil {
+		t.Fatalf("fully funded hard index ceiling was rejected: %v", err)
+	}
+	if stats := accepted.Stats(); stats.MaxIndexEntries != FileStoreV1MaxIndexEntries || stats.MaxIndexMemoryBytes != MaxSupportedIndexMemoryBytes {
+		t.Fatalf("accepted index limits = %+v", stats)
+	}
+}
+
 func TestStoreStartupReportsProgressAndOnlyCompletesWhenReady(t *testing.T) {
 	root := t.TempDir()
 	for _, body := range [][]byte{[]byte("one"), []byte("two"), []byte("three")} {
@@ -252,7 +283,7 @@ func TestStoreStartupReportsProgressAndOnlyCompletesWhenReady(t *testing.T) {
 	}
 }
 
-func TestStoreStartupFailsClosedAtObjectIndexLimit(t *testing.T) {
+func TestStoreStartupDiscardsDisposableOverflowAtObjectIndexLimit(t *testing.T) {
 	root := t.TempDir()
 	for _, body := range [][]byte{[]byte("one"), []byte("two"), []byte("three")} {
 		sha := storeTestSHA(body)
@@ -271,15 +302,47 @@ func TestStoreStartupFailsClosedAtObjectIndexLimit(t *testing.T) {
 		ScanProgressEvery: 1,
 		OnStartupProgress: func(p StartupProgress) { progress = append(progress, p) },
 	}, rawVerifier)
-	if s != nil || !errors.Is(err, ErrStartupIndexLimit) {
-		t.Fatalf("NewStore = store=%v err=%v, want startup index limit", s, err)
+	if err != nil || s == nil || !s.Ready() {
+		t.Fatalf("NewStore = store=%v err=%v, want ready store after overflow cleanup", s, err)
 	}
 	if len(progress) == 0 {
 		t.Fatal("missing failed startup progress")
 	}
 	last := progress[len(progress)-1]
-	if last.Phase != "failed" || last.Complete || last.Error == "" || last.EntriesIndexed != 2 {
-		t.Fatalf("failed startup progress = %+v", last)
+	if last.Phase != "ready" || !last.Complete || last.Error != "" || last.EntriesIndexed != 2 || last.EntriesEvicted != 1 {
+		t.Fatalf("overflow-cleanup startup progress = %+v", last)
+	}
+	if stats := s.Stats(); stats.Entries != 2 || stats.Evictions != 1 {
+		t.Fatalf("stats after startup overflow cleanup = %+v", stats)
+	}
+}
+
+func TestStoreStartupScanCanBeCancelled(t *testing.T) {
+	root := t.TempDir()
+	for i := 0; i < 100; i++ {
+		body := []byte(fmt.Sprintf("object-%d", i))
+		sha := storeTestSHA(body)
+		path := filepath.Join(root, sha[:2], sha)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var once sync.Once
+	_, err := NewStore(StoreConfig{
+		Context: ctx, Root: root, CapacityBytes: 1024, MaxObjectBytes: 64,
+		HighWatermark: .8, LowWatermark: .7, ScanProgressEvery: 1,
+		OnStartupProgress: func(p StartupProgress) {
+			if p.FilesSeen >= 5 {
+				once.Do(cancel)
+			}
+		},
+	}, rawVerifier)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled startup error = %v", err)
 	}
 }
 
@@ -586,6 +649,253 @@ func TestStoreEvictionFailurePreservesExactAccounting(t *testing.T) {
 			t.Fatalf("retained body: %v", err)
 		}
 		_ = f.Close()
+	}
+}
+
+func TestStorePutCancellationDoesNotWaitForBlockedEvictionIO(t *testing.T) {
+	s := newTestStore(t, 100, 40, nil)
+	for _, body := range [][]byte{bytes.Repeat([]byte("a"), 40), bytes.Repeat([]byte("b"), 40)} {
+		if _, _, err := s.Put(context.Background(), storeTestSHA(body), bytes.NewReader(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	removeEntered := make(chan struct{})
+	releaseRemove := make(chan struct{})
+	var once sync.Once
+	realRemove := s.remove
+	s.remove = func(path string) error {
+		once.Do(func() { close(removeEntered) })
+		<-releaseRemove
+		return realRemove(path)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	putDone := make(chan error, 1)
+	body := bytes.Repeat([]byte("c"), 40)
+	go func() {
+		_, _, err := s.Put(ctx, storeTestSHA(body), bytes.NewReader(body))
+		putDone <- err
+	}()
+	<-removeEntered
+	cancel()
+	select {
+	case err := <-putDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled Put error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancelled Put waited for blocked unlink")
+	}
+	close(releaseRemove)
+	deadline := time.Now().Add(time.Second)
+	for {
+		s.mu.Lock()
+		running := s.eviction != nil
+		s.mu.Unlock()
+		if !running {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("eviction worker did not finish after unlink release")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestStoreRepairReservesTemporaryDiskAndPublishesOutsideGlobalMutex(t *testing.T) {
+	s := newTestStore(t, 1024, 64, nil)
+	body := []byte("repair-me")
+	sha := storeTestSHA(body)
+	if _, _, err := s.Put(context.Background(), sha, bytes.NewReader(body)); err != nil {
+		t.Fatal(err)
+	}
+	path, _ := s.chunkPath(sha)
+	if err := os.WriteFile(path, []byte("corrupt!!"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	renameEntered := make(chan struct{})
+	releaseRename := make(chan struct{})
+	realRename := s.rename
+	s.rename = func(oldPath, newPath string) error {
+		close(renameEntered)
+		<-releaseRename
+		return realRename(oldPath, newPath)
+	}
+	putDone := make(chan error, 1)
+	go func() {
+		_, _, err := s.Put(context.Background(), sha, bytes.NewReader(body))
+		putDone <- err
+	}()
+	<-renameEntered
+
+	statsDone := make(chan StoreStats, 1)
+	go func() { statsDone <- s.Stats() }()
+	select {
+	case stats := <-statsDone:
+		if stats.ReservedBytes != 0 || stats.PhysicalReservedBytes != int64(len(body)) {
+			t.Fatalf("reservations while repair publication is blocked = %+v", stats)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Stats blocked behind rename")
+	}
+
+	close(releaseRename)
+	if err := <-putDone; err != nil {
+		t.Fatal(err)
+	}
+	if stats := s.Stats(); stats.ReservedBytes != 0 || stats.PhysicalReservedBytes != 0 || stats.ReservedEntries != 0 {
+		t.Fatalf("reservations after repair = %+v", stats)
+	}
+}
+
+func TestStoreEvictsWhenExternalFilesystemPressureLeavesTooLittleTemporarySpace(t *testing.T) {
+	var available atomic.Int64
+	available.Store(1_000)
+	s, err := NewStore(StoreConfig{
+		Root: t.TempDir(), CapacityBytes: 200, MaxObjectBytes: 40,
+		HighWatermark: .8, LowWatermark: .5,
+		DiskAvailableBytes: func(string) (int64, error) { return available.Load(), nil },
+	}, rawVerifier)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range [][]byte{bytes.Repeat([]byte("a"), 40), bytes.Repeat([]byte("b"), 40)} {
+		if _, _, err := s.Put(context.Background(), storeTestSHA(body), bytes.NewReader(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	available.Store(20)
+	realRemove := s.remove
+	s.remove = func(path string) error {
+		if err := realRemove(path); err != nil {
+			return err
+		}
+		available.Add(40)
+		return nil
+	}
+	c := bytes.Repeat([]byte("c"), 40)
+	if created, _, err := s.Put(context.Background(), storeTestSHA(c), bytes.NewReader(c)); err != nil || !created {
+		t.Fatalf("Put under external disk pressure = created=%v err=%v", created, err)
+	}
+	if stats := s.Stats(); stats.UsedBytes != 80 || stats.Evictions != 1 || stats.PhysicalReservedBytes != 0 {
+		t.Fatalf("stats after disk-pressure eviction = %+v", stats)
+	}
+}
+
+func TestStoreDiskPressureFailureReleasesEveryReservation(t *testing.T) {
+	s, err := NewStore(StoreConfig{
+		Root: t.TempDir(), CapacityBytes: 100, MaxObjectBytes: 40,
+		HighWatermark: .8, LowWatermark: .5,
+		DiskAvailableBytes: func(string) (int64, error) { return 0, nil },
+	}, rawVerifier)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := bytes.Repeat([]byte("x"), 40)
+	if _, _, err := s.Put(context.Background(), storeTestSHA(body), bytes.NewReader(body)); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("Put error = %v, want capacity", err)
+	}
+	if stats := s.Stats(); stats.UsedBytes != 0 || stats.ReservedBytes != 0 || stats.PhysicalReservedBytes != 0 || stats.ReservedEntries != 0 || stats.Entries != 0 {
+		t.Fatalf("stats after disk-pressure rejection = %+v", stats)
+	}
+}
+
+func TestStoreDiskIOFailureDegradesReadinessUntilHystereticRecovery(t *testing.T) {
+	s := newTestStore(t, 1024, 64, nil)
+	realRename := s.rename
+	s.rename = func(string, string) error { return syscall.ENOSPC }
+	body := []byte("disk-failure")
+	if _, _, err := s.Put(context.Background(), storeTestSHA(body), bytes.NewReader(body)); err == nil {
+		t.Fatal("ENOSPC publication unexpectedly succeeded")
+	}
+	if s.Ready() {
+		t.Fatal("store stayed ready after ENOSPC")
+	}
+	if stats := s.Stats(); stats.DiskHealthy || stats.LastDiskError == "" || stats.PhysicalReservedBytes != 0 || stats.ReservedBytes != 0 {
+		t.Fatalf("stats after ENOSPC = %+v", stats)
+	}
+
+	s.rename = realRename
+	for i := 0; i < 2; i++ {
+		body := []byte(fmt.Sprintf("recovery-%d", i))
+		if _, _, err := s.Put(context.Background(), storeTestSHA(body), bytes.NewReader(body)); err != nil {
+			t.Fatal(err)
+		}
+		if s.Ready() {
+			t.Fatalf("store recovered before hysteresis operation %d", i+1)
+		}
+	}
+	body = []byte("recovery-2")
+	if _, _, err := s.Put(context.Background(), storeTestSHA(body), bytes.NewReader(body)); err != nil {
+		t.Fatal(err)
+	}
+	if !s.Ready() || !s.Stats().DiskHealthy {
+		t.Fatal("store did not recover after three successful publications")
+	}
+}
+
+func TestStoreInvalidExternalSnapshotIsReconciledBeforeLRUTouch(t *testing.T) {
+	s := newTestStore(t, 100, 40, nil)
+	a := bytes.Repeat([]byte("a"), 40)
+	b := bytes.Repeat([]byte("b"), 40)
+	for _, body := range [][]byte{a, b} {
+		if _, _, err := s.Put(context.Background(), storeTestSHA(body), bytes.NewReader(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	aSHA := storeTestSHA(a)
+	aPath, _ := s.chunkPath(aSHA)
+	if err := os.Truncate(aPath, 0); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 10; i++ {
+		if f, _, err := s.Open(aSHA); !errors.Is(err, ErrNotFound) {
+			if f != nil {
+				_ = f.Close()
+			}
+			t.Fatalf("Open truncated object %d error = %v, want not found", i, err)
+		}
+	}
+	if stats := s.Stats(); stats.UsedBytes != 40 || stats.Entries != 1 {
+		t.Fatalf("stats after invalid snapshot reconciliation = %+v", stats)
+	}
+	c := bytes.Repeat([]byte("c"), 40)
+	if _, _, err := s.Put(context.Background(), storeTestSHA(c), bytes.NewReader(c)); err != nil {
+		t.Fatal(err)
+	}
+	bFile, _, err := s.Open(storeTestSHA(b))
+	if err != nil {
+		t.Fatalf("valid peer was evicted after ghost reconciliation: %v", err)
+	}
+	_ = bFile.Close()
+	if stats := s.Stats(); stats.UsedBytes != 80 || stats.Entries != 2 || stats.Evictions != 0 {
+		t.Fatalf("final stats after ghost reconciliation = %+v", stats)
+	}
+}
+
+func TestStoreBoundedReconcilerRepairsBulkExternalDeletion(t *testing.T) {
+	s := newTestStore(t, 1024, 64, nil)
+	bodies := [][]byte{[]byte("one"), []byte("two"), []byte("three")}
+	for _, body := range bodies {
+		if _, _, err := s.Put(context.Background(), storeTestSHA(body), bytes.NewReader(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, body := range bodies[:2] {
+		path, _ := s.chunkPath(storeTestSHA(body))
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reconciled, err := s.ReconcileSome(context.Background(), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reconciled != 2 {
+		t.Fatalf("reconciled=%d, want 2", reconciled)
+	}
+	if stats := s.Stats(); stats.Entries != 1 || stats.UsedBytes != int64(len(bodies[2])) {
+		t.Fatalf("stats after bounded reconciliation = %+v", stats)
 	}
 }
 

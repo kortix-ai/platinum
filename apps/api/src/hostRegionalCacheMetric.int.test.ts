@@ -28,6 +28,7 @@ const counters = {
   circuitSkips: 5,
   bytesRead: 123_456_789,
   fillsQueued: 19,
+  fillsCoalesced: 11,
   fillsStored: 17,
   fillsDropped: 2,
   fillErrors: 1,
@@ -55,7 +56,7 @@ beforeAll(async () => {
   await pg`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb,
                               disk_total_gb, last_heartbeat, created_at, metadata)
            VALUES (${HOST}, 'test-dc', 'tz', '203.0.113.88', 'ready', 8, 16384,
-                   500, now(), now(), ${JSON.stringify({ cordoned: true })}::jsonb)`;
+                   500, now(), now(), ${pg.json({ cordoned: true })})`;
 });
 
 afterAll(async () => {

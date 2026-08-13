@@ -28,6 +28,7 @@ const (
 	defaultFillTimeout    = 2 * time.Second
 	defaultMaxBlobBytes   = 2 << 20
 	defaultFillQueue      = 256
+	defaultFillQueueBytes = int64(64 << 20)
 	defaultFillWorkers    = 2
 	defaultOpenAfter      = 3
 	defaultOpenFor        = 5 * time.Second
@@ -60,6 +61,7 @@ type Config struct {
 	FillTimeout    time.Duration
 	MaxBlobBytes   int64
 	FillQueue      int
+	FillQueueBytes int64
 	FillWorkers    int
 	MaxReadNodes   int
 	OpenAfter      int
@@ -131,23 +133,25 @@ type fillRequest struct {
 // tests. It deliberately distinguishes misses from failures: a miss is normal,
 // while a timeout/corrupt response is operationally actionable.
 type Metrics struct {
-	Hits          uint64
-	Misses        uint64
-	Errors        uint64
-	CircuitSkips  uint64
-	BytesRead     uint64
-	FillsQueued   uint64
-	FillsStored   uint64
-	FillsDropped  uint64
-	FillErrors    uint64
-	Corruptions   uint64
-	SlowResponses uint64
+	Hits           uint64
+	Misses         uint64
+	Errors         uint64
+	CircuitSkips   uint64
+	BytesRead      uint64
+	FillsQueued    uint64
+	FillsCoalesced uint64
+	FillsStored    uint64
+	FillsDropped   uint64
+	FillErrors     uint64
+	Corruptions    uint64
+	SlowResponses  uint64
 }
 
 type counters struct {
 	hits, misses, errs, circuitSkips atomic.Uint64
 	bytesRead                        atomic.Uint64
-	fillsQueued, fillsStored         atomic.Uint64
+	fillsQueued, fillsCoalesced      atomic.Uint64
+	fillsStored                      atomic.Uint64
 	fillsDropped, fillErrs           atomic.Uint64
 	corruptions, slowResponses       atomic.Uint64
 }
@@ -164,6 +168,7 @@ type Client struct {
 	requestTimeout time.Duration
 	fillTimeout    time.Duration
 	maxBlobBytes   int64
+	maxFillBytes   int64
 	maxReadNodes   int
 	openAfter      int
 	openFor        time.Duration
@@ -177,6 +182,12 @@ type Client struct {
 	fills   chan fillRequest
 	wg      sync.WaitGroup
 	metrics counters
+	// fillBytes bounds the owned byte slices queued for background PUTs. The
+	// count-only channel is not enough: 256 maximum-sized chunks would retain
+	// more than 512 MiB in a host-agent during an S3 recovery burst.
+	fillBytes   atomic.Int64
+	fillMu      sync.Mutex
+	fillPending map[string]struct{}
 }
 
 func NewClient(cfg Config) (*Client, error) {
@@ -197,6 +208,12 @@ func NewClient(cfg Config) (*Client, error) {
 	}
 	if cfg.FillQueue <= 0 {
 		cfg.FillQueue = defaultFillQueue
+	}
+	if cfg.FillQueueBytes <= 0 {
+		cfg.FillQueueBytes = defaultFillQueueBytes
+	}
+	if cfg.FillQueueBytes < cfg.MaxBlobBytes {
+		return nil, fmt.Errorf("regional cache fill byte budget must fit one maximum-sized object")
 	}
 	if cfg.FillWorkers <= 0 {
 		cfg.FillWorkers = defaultFillWorkers
@@ -252,6 +269,7 @@ func NewClient(cfg Config) (*Client, error) {
 		requestTimeout: cfg.RequestTimeout,
 		fillTimeout:    cfg.FillTimeout,
 		maxBlobBytes:   cfg.MaxBlobBytes,
+		maxFillBytes:   cfg.FillQueueBytes,
 		maxReadNodes:   min(cfg.MaxReadNodes, len(states)),
 		openAfter:      cfg.OpenAfter,
 		openFor:        cfg.OpenFor,
@@ -259,6 +277,7 @@ func NewClient(cfg Config) (*Client, error) {
 		ctx:            ctx,
 		cancel:         cancel,
 		fills:          make(chan fillRequest, cfg.FillQueue),
+		fillPending:    make(map[string]struct{}),
 	}
 	for i := 0; i < cfg.FillWorkers; i++ {
 		c.wg.Add(1)
@@ -277,7 +296,8 @@ func (c *Client) Snapshot() Metrics {
 		Hits: c.metrics.hits.Load(), Misses: c.metrics.misses.Load(),
 		Errors: c.metrics.errs.Load(), CircuitSkips: c.metrics.circuitSkips.Load(),
 		BytesRead: c.metrics.bytesRead.Load(), FillsQueued: c.metrics.fillsQueued.Load(),
-		FillsStored: c.metrics.fillsStored.Load(), FillsDropped: c.metrics.fillsDropped.Load(),
+		FillsCoalesced: c.metrics.fillsCoalesced.Load(),
+		FillsStored:    c.metrics.fillsStored.Load(), FillsDropped: c.metrics.fillsDropped.Load(),
 		FillErrors:  c.metrics.fillErrs.Load(),
 		Corruptions: c.metrics.corruptions.Load(), SlowResponses: c.metrics.slowResponses.Load(),
 	}
@@ -426,18 +446,53 @@ func (c *Client) Put(ctx context.Context, sha string, encoded []byte) error {
 	if len(encoded) == 0 || int64(len(encoded)) > c.maxBlobBytes {
 		return fmt.Errorf("invalid encoded chunk size %d", len(encoded))
 	}
+	c.fillMu.Lock()
+	if _, pending := c.fillPending[sha]; pending {
+		c.fillMu.Unlock()
+		c.metrics.fillsCoalesced.Add(1)
+		return nil
+	}
+	if !c.reserveFillBytes(int64(len(encoded))) {
+		c.fillMu.Unlock()
+		c.metrics.fillsDropped.Add(1)
+		return ErrQueueFull
+	}
+	c.fillPending[sha] = struct{}{}
+	c.fillMu.Unlock()
 	req := fillRequest{sha: sha, blob: bytes.Clone(encoded)}
 	select {
 	case <-ctx.Done():
+		c.releaseFill(req)
 		return ctx.Err()
 	case <-c.ctx.Done():
+		c.releaseFill(req)
 		return ErrUnavailable
 	case c.fills <- req:
 		c.metrics.fillsQueued.Add(1)
 		return nil
 	default:
+		c.releaseFill(req)
 		c.metrics.fillsDropped.Add(1)
 		return ErrQueueFull
+	}
+}
+
+func (c *Client) releaseFill(fill fillRequest) {
+	c.fillMu.Lock()
+	delete(c.fillPending, fill.sha)
+	c.fillMu.Unlock()
+	c.fillBytes.Add(-int64(len(fill.blob)))
+}
+
+func (c *Client) reserveFillBytes(size int64) bool {
+	for {
+		current := c.fillBytes.Load()
+		if size > c.maxFillBytes-current {
+			return false
+		}
+		if c.fillBytes.CompareAndSwap(current, current+size) {
+			return true
+		}
 	}
 }
 
@@ -448,11 +503,14 @@ func (c *Client) fillWorker() {
 		case <-c.ctx.Done():
 			return
 		case fill := <-c.fills:
+			// The byte reservation covers the full network write and is released
+			// only after putOne stops retaining the slice.
 			if err := c.putOne(fill); err != nil {
 				c.metrics.fillErrs.Add(1)
 			} else {
 				c.metrics.fillsStored.Add(1)
 			}
+			c.releaseFill(fill)
 		}
 	}
 }
@@ -480,16 +538,13 @@ func (c *Client) putOne(fill fillRequest) error {
 	req.ContentLength = int64(len(fill.blob))
 	resp, err := c.http.Do(req)
 	if err != nil {
-		ep.failure(time.Now(), c.openAfter, c.openFor)
 		return err
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
-	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusNoContent {
-		ep.failure(time.Now(), c.openAfter, c.openFor)
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusNoContent {
 		return fmt.Errorf("cache fill returned status %d", resp.StatusCode)
 	}
-	ep.success()
 	return nil
 }
 

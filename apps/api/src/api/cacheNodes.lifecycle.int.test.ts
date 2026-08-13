@@ -264,6 +264,9 @@ describe('regional cache-node registry lifecycle', () => {
       body: JSON.stringify({
         used_bytes: capacity / 2,
         object_count: 128,
+        filesystem_available_bytes: 750_000_000,
+        physical_reserved_bytes: 2_000_000,
+        disk_healthy: true,
         hit_count: 20,
         miss_count: 4,
         agent_version: 'cache-agent/int.1',

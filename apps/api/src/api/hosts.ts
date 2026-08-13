@@ -382,6 +382,7 @@ const HeartbeatBody = z.object({
     circuitSkips:  HeartbeatCounter,
     bytesRead:     HeartbeatCounter,
     fillsQueued:   HeartbeatCounter,
+    fillsCoalesced: HeartbeatCounter,
     fillsStored:   HeartbeatCounter,
     fillsDropped:  HeartbeatCounter,
     fillErrors:    HeartbeatCounter,

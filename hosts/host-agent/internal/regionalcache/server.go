@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 )
 
@@ -18,6 +19,8 @@ type ServerConfig struct {
 	BearerToken       string
 	LegacyStaticMode  bool
 	GrantVerifier     *GrantVerifier
+	MaxConcurrentData int
+	MaxConcurrentGets int
 	MaxConcurrentPuts int
 }
 
@@ -26,18 +29,31 @@ type Server struct {
 	tokenDigest    [sha256.Size]byte
 	hasStaticToken bool
 	grantVerifier  *GrantVerifier
+	dataSlots      chan struct{}
+	dataLimit      int64
+	getSlots       chan struct{}
+	getLimit       int64
 	putSlots       chan struct{}
+	putMu          sync.Mutex
+	putPending     map[string]struct{}
 	serveData      atomic.Bool
 
-	gets         atomic.Uint64
-	puts         atomic.Uint64
-	hits         atomic.Uint64
-	misses       atomic.Uint64
-	authFailures atomic.Uint64
-	rejected     atomic.Uint64
-	errors       atomic.Uint64
-	bytesServed  atomic.Uint64
-	bytesStored  atomic.Uint64
+	gets          atomic.Uint64
+	puts          atomic.Uint64
+	hits          atomic.Uint64
+	misses        atomic.Uint64
+	authFailures  atomic.Uint64
+	rejected      atomic.Uint64
+	rejectedGets  atomic.Uint64
+	errors        atomic.Uint64
+	bytesServed   atomic.Uint64
+	bytesStored   atomic.Uint64
+	coalescedPuts atomic.Uint64
+	activeGets    atomic.Int64
+	peakGets      atomic.Int64
+	activeData    atomic.Int64
+	peakData      atomic.Int64
+	rejectedData  atomic.Uint64
 }
 
 type ServerMetrics struct {
@@ -63,18 +79,31 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.MaxConcurrentPuts <= 0 {
 		return nil, errors.New("regional cache: max concurrent puts must be positive")
 	}
+	if cfg.MaxConcurrentGets <= 0 {
+		return nil, errors.New("regional cache: max concurrent gets must be positive")
+	}
+	if cfg.MaxConcurrentData <= 0 || cfg.MaxConcurrentData < cfg.MaxConcurrentGets || cfg.MaxConcurrentData < cfg.MaxConcurrentPuts {
+		return nil, errors.New("regional cache: max concurrent data requests must cover get and put limits")
+	}
 	s := &Server{
 		store:          cfg.Store,
 		tokenDigest:    sha256.Sum256([]byte(cfg.BearerToken)),
 		hasStaticToken: cfg.BearerToken != "",
 		grantVerifier:  cfg.GrantVerifier,
+		dataSlots:      make(chan struct{}, cfg.MaxConcurrentData),
+		dataLimit:      int64(cfg.MaxConcurrentData),
+		getSlots:       make(chan struct{}, cfg.MaxConcurrentGets),
+		getLimit:       int64(cfg.MaxConcurrentGets),
 		putSlots:       make(chan struct{}, cfg.MaxConcurrentPuts),
+		putPending:     make(map[string]struct{}),
 	}
 	s.serveData.Store(true)
 	return s, nil
 }
 
 func (s *Server) SetServeData(allow bool) { s.serveData.Store(allow) }
+
+func (s *Server) Ready() bool { return s.serveData.Load() && s.store.Ready() }
 
 func (s *Server) ReplaceGrantVerifierKeys(publicKeys map[string][]byte) error {
 	if s.grantVerifier == nil {
@@ -144,6 +173,26 @@ func (s *Server) unauthorized(w http.ResponseWriter) {
 
 func (s *Server) requireDataAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// Bound the whole authenticated data plane before parsing or verifying
+		// attacker-controlled grants. Per-method limits below protect file and
+		// body resources; this outer cap protects CPU, TLS connections, and
+		// Ed25519 verification while health/readiness remain independent.
+		select {
+		case s.dataSlots <- struct{}{}:
+			active := s.activeData.Add(1)
+			for peak := s.peakData.Load(); active > peak && !s.peakData.CompareAndSwap(peak, active); peak = s.peakData.Load() {
+			}
+			defer func() {
+				s.activeData.Add(-1)
+				<-s.dataSlots
+			}()
+		default:
+			s.rejected.Add(1)
+			s.rejectedData.Add(1)
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "too many concurrent cache requests", http.StatusServiceUnavailable)
+			return
+		}
 		if !s.serveData.Load() {
 			http.Error(w, "cache node disabled", http.StatusServiceUnavailable)
 			return
@@ -187,7 +236,7 @@ func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
 	if !methodOnly(w, r, http.MethodGet) {
 		return
 	}
-	if !s.serveData.Load() || !s.store.Ready() {
+	if !s.Ready() {
 		http.Error(w, "not ready", http.StatusServiceUnavailable)
 		return
 	}
@@ -215,6 +264,22 @@ func (s *Server) chunk(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) getChunk(w http.ResponseWriter, r *http.Request, sha string) {
 	s.gets.Add(1)
+	select {
+	case s.getSlots <- struct{}{}:
+		active := s.activeGets.Add(1)
+		for peak := s.peakGets.Load(); active > peak && !s.peakGets.CompareAndSwap(peak, active); peak = s.peakGets.Load() {
+		}
+		defer func() {
+			s.activeGets.Add(-1)
+			<-s.getSlots
+		}()
+	default:
+		s.rejected.Add(1)
+		s.rejectedGets.Add(1)
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "too many concurrent gets", http.StatusServiceUnavailable)
+		return
+	}
 	f, size, err := s.store.Open(sha)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -253,6 +318,26 @@ func (s *Server) putChunk(w http.ResponseWriter, r *http.Request, sha string) {
 		http.Error(w, "chunk too large", http.StatusRequestEntityTooLarge)
 		return
 	}
+	// Coalesce identical fills before consuming a scarce verification/write
+	// worker. The active leader owns the body and publication; later requests
+	// are accepted as redundant asynchronous work and their bodies are closed
+	// without verification. This keeps a same-SHA stampede from rejecting an
+	// unrelated hot object during a regional burst.
+	s.putMu.Lock()
+	if _, pending := s.putPending[sha]; pending {
+		s.putMu.Unlock()
+		s.coalescedPuts.Add(1)
+		_ = r.Body.Close()
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	s.putPending[sha] = struct{}{}
+	s.putMu.Unlock()
+	defer func() {
+		s.putMu.Lock()
+		delete(s.putPending, sha)
+		s.putMu.Unlock()
+	}()
 	select {
 	case s.putSlots <- struct{}{}:
 		defer func() { <-s.putSlots }()
@@ -312,9 +397,12 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 		{"platinum_regional_cache_misses_total", s.misses.Load()},
 		{"platinum_regional_cache_auth_failures_total", s.authFailures.Load()},
 		{"platinum_regional_cache_rejected_total", s.rejected.Load()},
+		{"platinum_regional_cache_get_rejected_total", s.rejectedGets.Load()},
+		{"platinum_regional_cache_data_rejected_total", s.rejectedData.Load()},
 		{"platinum_regional_cache_errors_total", s.errors.Load()},
 		{"platinum_regional_cache_bytes_served_total", s.bytesServed.Load()},
 		{"platinum_regional_cache_bytes_stored_total", s.bytesStored.Load()},
+		{"platinum_regional_cache_put_coalesced_total", s.coalescedPuts.Load()},
 		{"platinum_regional_cache_evictions_total", st.Evictions},
 	}
 	for _, m := range metrics {
@@ -325,5 +413,20 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Fprintf(w, "platinum_regional_cache_low_watermark_bytes %d\n", st.LowBytes)
 	_, _ = fmt.Fprintf(w, "platinum_regional_cache_used_bytes %d\n", st.UsedBytes)
 	_, _ = fmt.Fprintf(w, "platinum_regional_cache_reserved_bytes %d\n", st.ReservedBytes)
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_physical_reserved_bytes %d\n", st.PhysicalReservedBytes)
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_filesystem_available_bytes %d\n", st.FilesystemAvailableBytes)
 	_, _ = fmt.Fprintf(w, "platinum_regional_cache_entries %d\n", st.Entries)
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_index_limit %d\n", st.MaxIndexEntries)
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_index_memory_limit_bytes %d\n", st.MaxIndexMemoryBytes)
+	if st.DiskHealthy {
+		_, _ = io.WriteString(w, "platinum_regional_cache_disk_healthy 1\n")
+	} else {
+		_, _ = io.WriteString(w, "platinum_regional_cache_disk_healthy 0\n")
+	}
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_get_active %d\n", s.activeGets.Load())
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_get_peak %d\n", s.peakGets.Load())
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_get_limit %d\n", s.getLimit)
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_data_active %d\n", s.activeData.Load())
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_data_peak %d\n", s.peakData.Load())
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_data_limit %d\n", s.dataLimit)
 }

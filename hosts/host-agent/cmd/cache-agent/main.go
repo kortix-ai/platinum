@@ -21,6 +21,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode"
@@ -37,8 +38,11 @@ const (
 	defaultMaxObject     = int64(2 << 20)
 	defaultHighWatermark = 0.80
 	defaultLowWatermark  = 0.70
+	defaultDataWorkers   = 640
+	defaultGetWorkers    = 512
 	defaultPutWorkers    = 32
-	defaultMaxIndex      = regionalcache.FileStoreV1MaxIndexEntries
+	defaultIndexMemory   = regionalcache.DefaultIndexMemoryBytes
+	defaultMaxIndex      = int(defaultIndexMemory / regionalcache.FileStoreV1EstimatedBytesPerEntry)
 )
 
 var agentVersion = "dev"
@@ -50,6 +54,8 @@ func main() {
 }
 
 func run() error {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 	legacyStatic, err := booleanEnv("PT_CACHE_LEGACY_STATIC")
 	if err != nil {
 		return err
@@ -91,32 +97,19 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	getWorkers, err := intEnv("PT_CACHE_MAX_CONCURRENT_GETS", defaultGetWorkers)
+	if err != nil {
+		return err
+	}
+	dataWorkers, err := intEnv("PT_CACHE_MAX_CONCURRENT_DATA_REQUESTS", defaultDataWorkers)
+	if err != nil {
+		return err
+	}
 	maxIndexEntries, err := intEnv("PT_CACHE_MAX_INDEX_ENTRIES", defaultMaxIndex)
 	if err != nil {
 		return err
 	}
-	store, err := regionalcache.NewStore(regionalcache.StoreConfig{
-		Root:            envOr("PT_CACHE_ROOT", defaultRoot),
-		CapacityBytes:   capacity,
-		MaxObjectBytes:  maxObject,
-		HighWatermark:   high,
-		LowWatermark:    low,
-		MaxIndexEntries: maxIndexEntries,
-		OnStartupProgress: func(progress regionalcache.StartupProgress) {
-			log.Printf("cache-agent store startup phase=%s files_seen=%d entries=%d bytes=%d entries_evicted=%d elapsed=%s complete=%t error=%q",
-				progress.Phase, progress.FilesSeen, progress.EntriesIndexed, progress.BytesIndexed,
-				progress.EntriesEvicted, progress.Elapsed.Round(time.Millisecond), progress.Complete, progress.Error)
-		},
-	}, func(_ context.Context, sha string, encoded []byte) error {
-		return cas.VerifyEncodedChunk(sha, encoded)
-	})
-	if err != nil {
-		return err
-	}
-	cacheServer, err := regionalcache.NewServer(regionalcache.ServerConfig{
-		Store: store, BearerToken: token, LegacyStaticMode: legacyStatic,
-		GrantVerifier: grantVerifier, MaxConcurrentPuts: workers,
-	})
+	maxIndexMemoryBytes, err := int64Env("PT_CACHE_INDEX_MEMORY_BYTES", defaultIndexMemory)
 	if err != nil {
 		return err
 	}
@@ -144,47 +137,267 @@ func run() error {
 		return errors.New("PT_CACHE_METRICS_LISTEN must use a concrete loopback address")
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-	if control != nil {
-		cacheServer.SetServeData(false)
-		go control.run(ctx, cacheServer, store)
-	}
-	httpServer := &http.Server{
-		Addr: listenAddr, Handler: cacheServer.Handler(), TLSConfig: tlsConfig,
-		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
-		WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10,
+	// Bind the loopback administration listener before scanning a potentially
+	// multi-million-file cache. systemd and the installer can now distinguish a
+	// live scanner from a dead/restart-looping process, while /readyz remains
+	// fail-closed until the index is complete and policy authorizes serving.
+	startup := &startupStatus{progress: regionalcache.StartupProgress{Phase: "configuring"}}
+	switcher := &swappableHandler{startup: startup}
+	metricsListener, err := net.Listen("tcp", metricsAddr)
+	if err != nil {
+		return fmt.Errorf("cache-agent local metrics listen: %w", err)
 	}
 	metricsServer := &http.Server{
-		Addr: metricsAddr, Handler: cacheServer.Handler(), ReadHeaderTimeout: 5 * time.Second,
+		Addr: metricsAddr, Handler: switcher, ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second,
 		IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
 	}
 	errCh := make(chan error, 2)
 	go func() {
-		log.Printf("cache-agent listening addr=%s tls=%t capacity_bytes=%d", httpServer.Addr, certFile != "", capacity)
-		if certFile != "" {
-			errCh <- httpServer.ListenAndServeTLS(certFile, keyFile)
-			return
+		log.Printf("cache-agent local administration listening addr=%s", metricsAddr)
+		err := metricsServer.Serve(metricsListener)
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			stop()
 		}
-		errCh <- httpServer.ListenAndServe()
+		errCh <- err
 	}()
-	go func() {
-		log.Printf("cache-agent local metrics listening addr=%s", metricsServer.Addr)
-		errCh <- metricsServer.ListenAndServe()
-	}()
-	select {
-	case err := <-errCh:
-		if errors.Is(err, http.ErrServerClosed) {
-			return nil
-		}
-		return err
-	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	closeMetrics := func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = metricsServer.Shutdown(shutdownCtx)
-		return httpServer.Shutdown(shutdownCtx)
 	}
+
+	store, err := regionalcache.NewStore(regionalcache.StoreConfig{
+		Context:             ctx,
+		Root:                envOr("PT_CACHE_ROOT", defaultRoot),
+		CapacityBytes:       capacity,
+		MaxObjectBytes:      maxObject,
+		HighWatermark:       high,
+		LowWatermark:        low,
+		MaxIndexEntries:     maxIndexEntries,
+		MaxIndexMemoryBytes: maxIndexMemoryBytes,
+		OnStartupProgress: func(progress regionalcache.StartupProgress) {
+			startup.set(progress)
+			_ = notifySystemd(fmt.Sprintf("STATUS=Indexing cache: phase=%s files=%d entries=%d bytes=%d", progress.Phase, progress.FilesSeen, progress.EntriesIndexed, progress.BytesIndexed))
+			log.Printf("cache-agent store startup phase=%s files_seen=%d entries=%d bytes=%d entries_evicted=%d elapsed=%s complete=%t error=%q",
+				progress.Phase, progress.FilesSeen, progress.EntriesIndexed, progress.BytesIndexed,
+				progress.EntriesEvicted, progress.Elapsed.Round(time.Millisecond), progress.Complete, progress.Error)
+		},
+	}, func(_ context.Context, sha string, encoded []byte) error {
+		return cas.VerifyEncodedChunk(sha, encoded)
+	})
+	if err != nil {
+		closeMetrics()
+		select {
+		case serveErr := <-errCh:
+			if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+				return serveErr
+			}
+		default:
+		}
+		return err
+	}
+	cacheServer, err := regionalcache.NewServer(regionalcache.ServerConfig{
+		Store: store, BearerToken: token, LegacyStaticMode: legacyStatic,
+		GrantVerifier: grantVerifier, MaxConcurrentData: dataWorkers,
+		MaxConcurrentGets: getWorkers, MaxConcurrentPuts: workers,
+	})
+	if err != nil {
+		closeMetrics()
+		return err
+	}
+
+	var background sync.WaitGroup
+	if control != nil {
+		cacheServer.SetServeData(false)
+		background.Add(1)
+		go func() {
+			defer background.Done()
+			control.run(ctx, cacheServer, store)
+		}()
+	}
+	background.Add(1)
+	go func() {
+		defer background.Done()
+		runStoreReconciler(ctx, store)
+	}()
+	switcher.set(cacheServer.Handler())
+	httpServer := &http.Server{
+		Addr: listenAddr, Handler: cacheServer.Handler(), TLSConfig: tlsConfig,
+		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
+		WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10,
+	}
+	dataListener, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		cacheServer.SetServeData(false)
+		stop()
+		closeMetrics()
+		background.Wait()
+		return fmt.Errorf("cache-agent data listen: %w", err)
+	}
+	go func() {
+		log.Printf("cache-agent listening addr=%s tls=%t capacity_bytes=%d", httpServer.Addr, certFile != "", capacity)
+		if certFile != "" {
+			errCh <- httpServer.ServeTLS(dataListener, certFile, keyFile)
+			return
+		}
+		errCh <- httpServer.Serve(dataListener)
+	}()
+	background.Add(1)
+	go func() {
+		defer background.Done()
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			if cacheServer.Ready() {
+				if err := notifySystemd("READY=1\nSTATUS=Regional cache ready"); err != nil {
+					log.Printf("cache-agent systemd readiness notification failed: %v", err)
+				}
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+	var runErr error
+	select {
+	case serveErr := <-errCh:
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			runErr = serveErr
+		}
+	case <-ctx.Done():
+	}
+	cacheServer.SetServeData(false)
+	_ = notifySystemd("STOPPING=1\nSTATUS=Regional cache stopping")
+	stop()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	shutdownErrors := make(chan error, 2)
+	go func() { shutdownErrors <- metricsServer.Shutdown(shutdownCtx) }()
+	go func() { shutdownErrors <- httpServer.Shutdown(shutdownCtx) }()
+	for i := 0; i < 2; i++ {
+		if shutdownErr := <-shutdownErrors; shutdownErr != nil && runErr == nil {
+			runErr = shutdownErr
+		}
+	}
+	backgroundDone := make(chan struct{})
+	go func() {
+		background.Wait()
+		close(backgroundDone)
+	}()
+	select {
+	case <-backgroundDone:
+	case <-shutdownCtx.Done():
+		if runErr == nil {
+			runErr = shutdownCtx.Err()
+		}
+	}
+	return runErr
+}
+
+func runStoreReconciler(ctx context.Context, store *regionalcache.Store) {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			reconciled, err := store.ReconcileSome(ctx, 1_000)
+			if err != nil && !errors.Is(err, context.Canceled) {
+				log.Printf("cache-agent bounded filesystem reconciliation failed: %v", err)
+			} else if reconciled > 0 {
+				log.Printf("cache-agent reconciled %d stale filesystem index entries", reconciled)
+			}
+		}
+	}
+}
+
+type startupStatus struct {
+	mu       sync.RWMutex
+	progress regionalcache.StartupProgress
+}
+
+func notifySystemd(state string) error {
+	socket := os.Getenv("NOTIFY_SOCKET")
+	if socket == "" {
+		return nil
+	}
+	if strings.IndexByte(state, 0) >= 0 {
+		return errors.New("systemd notification contains NUL")
+	}
+	if strings.HasPrefix(socket, "@") {
+		socket = "\x00" + socket[1:]
+	}
+	conn, err := net.DialUnix("unixgram", nil, &net.UnixAddr{Name: socket, Net: "unixgram"})
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_, err = conn.Write([]byte(state))
+	return err
+}
+
+func (s *startupStatus) set(progress regionalcache.StartupProgress) {
+	s.mu.Lock()
+	s.progress = progress
+	s.mu.Unlock()
+}
+
+func (s *startupStatus) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	s.mu.RLock()
+	progress := s.progress
+	s.mu.RUnlock()
+	switch r.URL.Path {
+	case "/healthz":
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = io.WriteString(w, "starting\n")
+	case "/readyz":
+		http.Error(w, "not ready", http.StatusServiceUnavailable)
+	case "/startupz":
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(progress)
+	case "/metrics":
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		_, _ = fmt.Fprintf(w, "platinum_regional_cache_startup_files_seen %d\nplatinum_regional_cache_startup_entries_indexed %d\nplatinum_regional_cache_startup_bytes_indexed %d\nplatinum_regional_cache_startup_ready 0\n", progress.FilesSeen, progress.EntriesIndexed, progress.BytesIndexed)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+type swappableHandler struct {
+	mu      sync.RWMutex
+	handler http.Handler
+	startup *startupStatus
+}
+
+func (s *swappableHandler) set(handler http.Handler) {
+	s.mu.Lock()
+	s.handler = handler
+	s.mu.Unlock()
+}
+
+func (s *swappableHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/startupz" {
+		s.startup.serveHTTP(w, r)
+		return
+	}
+	s.mu.RLock()
+	handler := s.handler
+	s.mu.RUnlock()
+	if handler == nil {
+		s.startup.serveHTTP(w, r)
+		return
+	}
+	handler.ServeHTTP(w, r)
 }
 
 func dataPlaneTLSConfig(listenAddr string) (*tls.Config, string, string, error) {
@@ -437,11 +650,21 @@ func (c *controlPlaneConfig) run(ctx context.Context, server *regionalcache.Serv
 
 func (c *controlPlaneConfig) heartbeat(ctx context.Context, server *regionalcache.Server, store *regionalcache.Store) (bool, error) {
 	st, sm := store.Stats(), server.Metrics()
-	body, err := json.Marshal(map[string]any{
+	heartbeat := map[string]any{
 		"used_bytes": st.UsedBytes, "object_count": st.Entries, "hit_count": sm.Hits,
 		"miss_count": sm.Misses, "eviction_count": st.Evictions,
-		"error_count": sm.Errors, "agent_version": agentVersion,
-	})
+		"error_count": sm.Errors, "filesystem_available_bytes": st.FilesystemAvailableBytes,
+		"physical_reserved_bytes": st.PhysicalReservedBytes, "disk_healthy": st.DiskHealthy,
+		"agent_version": agentVersion,
+	}
+	if st.LastDiskError != "" {
+		runes := []rune(st.LastDiskError)
+		if len(runes) > 500 {
+			runes = runes[:500]
+		}
+		heartbeat["last_disk_error"] = string(runes)
+	}
+	body, err := json.Marshal(heartbeat)
 	if err != nil {
 		return false, err
 	}

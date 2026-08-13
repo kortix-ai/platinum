@@ -3,10 +3,14 @@ package regionalcache
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const testCacheToken = "cache-token-with-enough-entropy"
@@ -14,7 +18,7 @@ const testCacheToken = "cache-token-with-enough-entropy"
 func newTestHTTPServer(t *testing.T, max int64) (*Store, *Server) {
 	t.Helper()
 	s := newTestStore(t, 4096, max, nil)
-	h, err := NewServer(ServerConfig{Store: s, BearerToken: testCacheToken, LegacyStaticMode: true, MaxConcurrentPuts: 2})
+	h, err := NewServer(ServerConfig{Store: s, BearerToken: testCacheToken, LegacyStaticMode: true, MaxConcurrentData: 8, MaxConcurrentGets: 4, MaxConcurrentPuts: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,6 +38,20 @@ func request(t *testing.T, h http.Handler, method, target string, body []byte, t
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 	return rr
+}
+
+type blockingResponseWriter struct {
+	header  http.Header
+	entered chan<- struct{}
+	release <-chan struct{}
+}
+
+func (w *blockingResponseWriter) Header() http.Header { return w.header }
+func (w *blockingResponseWriter) WriteHeader(int)     {}
+func (w *blockingResponseWriter) Write(p []byte) (int, error) {
+	w.entered <- struct{}{}
+	<-w.release
+	return len(p), nil
 }
 
 func TestServerHealthReadinessAndLoopbackOnlyMetrics(t *testing.T) {
@@ -120,7 +138,7 @@ func TestServerHonorsInjectedEncodedVerifier(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv, err := NewServer(ServerConfig{Store: s, BearerToken: testCacheToken, LegacyStaticMode: true, MaxConcurrentPuts: 1})
+	srv, err := NewServer(ServerConfig{Store: s, BearerToken: testCacheToken, LegacyStaticMode: true, MaxConcurrentData: 8, MaxConcurrentGets: 4, MaxConcurrentPuts: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,12 +184,167 @@ func TestServerMetricsCountTraffic(t *testing.T) {
 	}
 }
 
+func TestServerRejectsGetBurstBeyondDescriptorBudget(t *testing.T) {
+	store, srv := newTestHTTPServer(t, 256)
+	body := []byte("bounded-get-body")
+	sha := storeTestSHA(body)
+	if _, _, err := store.Put(context.Background(), sha, bytes.NewReader(body)); err != nil {
+		t.Fatal(err)
+	}
+	path := "/v1/chunks/" + sha
+	entered := make(chan struct{}, cap(srv.getSlots))
+	release := make(chan struct{})
+	var admitted sync.WaitGroup
+	for i := 0; i < cap(srv.getSlots); i++ {
+		admitted.Add(1)
+		go func() {
+			defer admitted.Done()
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			req.RemoteAddr = "127.0.0.1:12345"
+			req.Header.Set("Authorization", "Bearer "+testCacheToken)
+			srv.Handler().ServeHTTP(&blockingResponseWriter{header: make(http.Header), entered: entered, release: release}, req)
+		}()
+	}
+	for i := 0; i < cap(srv.getSlots); i++ {
+		select {
+		case <-entered:
+		case <-time.After(time.Second):
+			t.Fatal("admitted GET did not reach response write")
+		}
+	}
+	const overflow = 50
+	for i := 0; i < overflow; i++ {
+		rr := request(t, srv.Handler(), http.MethodGet, path, nil, testCacheToken)
+		if rr.Code != http.StatusServiceUnavailable || rr.Header().Get("Retry-After") != "1" {
+			t.Fatalf("overflow %d status=%d retry-after=%q", i, rr.Code, rr.Header().Get("Retry-After"))
+		}
+	}
+	close(release)
+	admitted.Wait()
+	if peak := srv.peakGets.Load(); peak != int64(cap(srv.getSlots)) {
+		t.Fatalf("peak active GETs=%d, want limit %d", peak, cap(srv.getSlots))
+	}
+	if active := srv.activeGets.Load(); active != 0 {
+		t.Fatalf("active GETs after drain=%d", active)
+	}
+	if rejected := srv.rejectedGets.Load(); rejected != overflow {
+		t.Fatalf("rejected GETs=%d, want %d", rejected, overflow)
+	}
+}
+
+func TestServerBoundsDataPlaneBeforeAuthorizationAndKeepsHealthResponsive(t *testing.T) {
+	_, srv := newTestHTTPServer(t, 256)
+	for i := 0; i < cap(srv.dataSlots); i++ {
+		srv.dataSlots <- struct{}{}
+	}
+	t.Cleanup(func() {
+		for i := 0; i < cap(srv.dataSlots); i++ {
+			<-srv.dataSlots
+		}
+	})
+	path := "/v1/chunks/" + storeTestSHA([]byte("missing"))
+	for i := 0; i < 50; i++ {
+		rr := request(t, srv.Handler(), http.MethodGet, path, nil, "invalid-token")
+		if rr.Code != http.StatusServiceUnavailable {
+			t.Fatalf("overflow %d status=%d, want pre-auth 503", i, rr.Code)
+		}
+	}
+	if rr := request(t, srv.Handler(), http.MethodGet, "/healthz", nil, ""); rr.Code != http.StatusOK {
+		t.Fatalf("health status=%d while data plane saturated", rr.Code)
+	}
+	if got := srv.authFailures.Load(); got != 0 {
+		t.Fatalf("authorization ran %d times beyond outer data cap", got)
+	}
+	if got := srv.rejectedData.Load(); got != 50 {
+		t.Fatalf("rejected data=%d, want 50", got)
+	}
+}
+
+func TestServerCoalescesDuplicatePutBurstBeforeWorkerAdmission(t *testing.T) {
+	leaderBody := []byte("coalesced-leader")
+	leaderSHA := storeTestSHA(leaderBody)
+	leaderEntered := make(chan struct{})
+	releaseLeader := make(chan struct{})
+	var leaderVerifications atomic.Int32
+	verify := func(ctx context.Context, sha string, encoded []byte) error {
+		if sha == leaderSHA {
+			if leaderVerifications.Add(1) != 1 {
+				return errors.New("duplicate body reached verifier")
+			}
+			close(leaderEntered)
+			select {
+			case <-releaseLeader:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return rawVerifier(ctx, sha, encoded)
+	}
+	store, err := NewStore(StoreConfig{
+		Root: t.TempDir(), CapacityBytes: 4096, MaxObjectBytes: 256,
+		HighWatermark: .8, LowWatermark: .5,
+	}, verify)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewServer(ServerConfig{
+		Store: store, BearerToken: testCacheToken, LegacyStaticMode: true,
+		MaxConcurrentData: 128, MaxConcurrentGets: 4, MaxConcurrentPuts: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+	leaderResult := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		leaderResult <- request(t, h, http.MethodPut, "/v1/chunks/"+leaderSHA, leaderBody, testCacheToken)
+	}()
+	<-leaderEntered
+
+	const duplicates = 100
+	duplicateResults := make(chan int, duplicates)
+	var duplicateWG sync.WaitGroup
+	for i := 0; i < duplicates; i++ {
+		duplicateWG.Add(1)
+		go func() {
+			defer duplicateWG.Done()
+			rr := request(t, h, http.MethodPut, "/v1/chunks/"+leaderSHA, leaderBody, testCacheToken)
+			duplicateResults <- rr.Code
+		}()
+	}
+	duplicateWG.Wait()
+	close(duplicateResults)
+	for status := range duplicateResults {
+		if status != http.StatusAccepted {
+			t.Fatalf("duplicate status=%d, want accepted", status)
+		}
+	}
+
+	unrelated := []byte("unrelated-fill")
+	rr := request(t, h, http.MethodPut, "/v1/chunks/"+storeTestSHA(unrelated), unrelated, testCacheToken)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("unrelated fill status=%d body=%q", rr.Code, rr.Body.String())
+	}
+	close(releaseLeader)
+	if rr := <-leaderResult; rr.Code != http.StatusCreated {
+		t.Fatalf("leader status=%d body=%q", rr.Code, rr.Body.String())
+	}
+	if got := leaderVerifications.Load(); got != 1 {
+		t.Fatalf("leader verifier calls=%d, want 1", got)
+	}
+	if got := srv.coalescedPuts.Load(); got != duplicates {
+		t.Fatalf("coalesced puts=%d, want %d", got, duplicates)
+	}
+}
+
 func TestNewServerRejectsUnsafeConfiguration(t *testing.T) {
 	s := newTestStore(t, 1024, 64, nil)
 	for _, cfg := range []ServerConfig{
-		{BearerToken: testCacheToken, MaxConcurrentPuts: 1},
-		{Store: s, MaxConcurrentPuts: 1},
-		{Store: s, BearerToken: testCacheToken},
+		{BearerToken: testCacheToken, MaxConcurrentData: 2, MaxConcurrentGets: 1, MaxConcurrentPuts: 1},
+		{Store: s, MaxConcurrentData: 2, MaxConcurrentGets: 1, MaxConcurrentPuts: 1},
+		{Store: s, BearerToken: testCacheToken, LegacyStaticMode: true, MaxConcurrentData: 2, MaxConcurrentPuts: 1},
+		{Store: s, BearerToken: testCacheToken, LegacyStaticMode: true, MaxConcurrentData: 2, MaxConcurrentGets: 1},
+		{Store: s, BearerToken: testCacheToken, LegacyStaticMode: true, MaxConcurrentData: 1, MaxConcurrentGets: 2, MaxConcurrentPuts: 1},
 	} {
 		if _, err := NewServer(cfg); err == nil {
 			t.Fatalf("NewServer(%+v) succeeded", cfg)

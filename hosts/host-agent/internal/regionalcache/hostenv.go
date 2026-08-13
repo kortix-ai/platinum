@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -276,6 +277,13 @@ func hostHTTPClient(caFile, certFile, keyFile string) (*http.Client, error) {
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.TLSClientConfig = tlsConfig
+	// A single materializer can issue 64 concurrent chunk operations. Go's
+	// default of two idle connections per host would turn every resume into a
+	// TCP/TLS handshake storm, while an unlimited pool would amplify a burst.
+	transport.MaxIdleConns = 256
+	transport.MaxIdleConnsPerHost = 128
+	transport.MaxConnsPerHost = 128
+	transport.IdleConnTimeout = 90 * time.Second
 	return &http.Client{Transport: transport, CheckRedirect: rejectRedirect}, nil
 }
 

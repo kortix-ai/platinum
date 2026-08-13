@@ -103,7 +103,7 @@ func TestServerSignedGrantAndServeDataGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := newTestStore(t, 4096, 256, nil)
-	server, err := NewServer(ServerConfig{Store: store, GrantVerifier: verifier, MaxConcurrentPuts: 1})
+	server, err := NewServer(ServerConfig{Store: store, GrantVerifier: verifier, MaxConcurrentData: 8, MaxConcurrentGets: 4, MaxConcurrentPuts: 1})
 	if err != nil {
 		t.Fatal(err)
 	}

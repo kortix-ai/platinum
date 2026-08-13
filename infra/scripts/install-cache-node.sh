@@ -46,6 +46,14 @@ REGISTERED_NODE_ID=''
 INSTALL_COMPLETED=0
 REGISTRATION_ATTEMPTED=0
 MAX_CACHE_CAPACITY_BYTES=32000000000000
+INDEX_MEMORY_BYTES=''
+MAX_INDEX_ENTRIES=''
+PROCESS_MEMORY_HIGH_BYTES=''
+PROCESS_MEMORY_MAX_BYTES=''
+GO_MEMORY_LIMIT_BYTES=''
+INDEX_BYTES_PER_ENTRY=256
+MAX_INDEX_MEMORY_BYTES=8192000000
+MAX_INDEX_ENTRIES_HARD=32000000
 
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 log() { printf '==> %s\n' "$*"; }
@@ -180,6 +188,35 @@ validate_capacity() {
     || die "--capacity-bytes exceeds supported maximum ($MAX_CACHE_CAPACITY_BYTES)"
   [ "$CAPACITY_BYTES" -le "$MAX_CACHE_CAPACITY_BYTES" ] \
     || die "--capacity-bytes exceeds supported maximum ($MAX_CACHE_CAPACITY_BYTES)"
+}
+
+derive_memory_limits() {
+  local total_bytes=''
+  if [ -r /proc/meminfo ]; then
+    local total_kib
+    total_kib="$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo)"
+    [[ "$total_kib" =~ ^[1-9][0-9]*$ ]] || die 'could not inspect host memory'
+    total_bytes=$((total_kib * 1024))
+  elif command -v sysctl >/dev/null 2>&1; then
+    # Keeps the behavioral dry-run portable to the local Mac development rig.
+    total_bytes="$(sysctl -n hw.memsize 2>/dev/null || true)"
+  fi
+  [[ "$total_bytes" =~ ^[1-9][0-9]*$ ]] || die 'could not inspect host memory'
+  [ "$total_bytes" -ge 1073741824 ] || die 'cache nodes require at least 1 GiB of RAM'
+
+  INDEX_MEMORY_BYTES=$((total_bytes / 4))
+  [ "$INDEX_MEMORY_BYTES" -le "$MAX_INDEX_MEMORY_BYTES" ] || INDEX_MEMORY_BYTES=$MAX_INDEX_MEMORY_BYTES
+  MAX_INDEX_ENTRIES=$((INDEX_MEMORY_BYTES / INDEX_BYTES_PER_ENTRY))
+  [ "$MAX_INDEX_ENTRIES" -le "$MAX_INDEX_ENTRIES_HARD" ] || MAX_INDEX_ENTRIES=$MAX_INDEX_ENTRIES_HARD
+
+  # Leave a bounded runtime envelope for TLS, request bodies, verification,
+  # heartbeat state, and the Go runtime in addition to the index estimate.
+  local overhead_bytes=1073741824 upper_bytes=$((total_bytes * 3 / 4))
+  [ "$total_bytes" -ge 4294967296 ] || overhead_bytes=$((total_bytes / 4))
+  PROCESS_MEMORY_MAX_BYTES=$((INDEX_MEMORY_BYTES + overhead_bytes))
+  [ "$PROCESS_MEMORY_MAX_BYTES" -le "$upper_bytes" ] || PROCESS_MEMORY_MAX_BYTES=$upper_bytes
+  PROCESS_MEMORY_HIGH_BYTES=$((PROCESS_MEMORY_MAX_BYTES * 9 / 10))
+  GO_MEMORY_LIMIT_BYTES=$((PROCESS_MEMORY_MAX_BYTES * 17 / 20))
 }
 
 validate_control_plane() {
@@ -343,8 +380,10 @@ validate_inputs() {
   require_command stat
   require_command curl
   require_command python3
+  require_command awk
   validate_control_plane
   validate_data_root
+  derive_memory_limits
   validate_tls_inputs
   if [ "$LISTEN_LOOPBACK" -eq 1 ]; then
     REGISTER_ENDPOINT="http://$LISTEN"
@@ -406,6 +445,8 @@ print_plan() {
     "filesystem mode:    $([ "$DEDICATED_MOUNT" -eq 1 ] && printf dedicated || printf 'SHARED (explicit opt-in, 70%% available-byte cap)')" \
     "filesystem bytes:   $FS_SIZE_BYTES total, $FS_AVAILABLE_BYTES available" \
     "cache budget bytes: $CAPACITY_BYTES" \
+    "index memory bytes: $INDEX_MEMORY_BYTES ($MAX_INDEX_ENTRIES entries)" \
+    "process memory max: $PROCESS_MEMORY_MAX_BYTES" \
     "control plane:      $CONTROL_PLANE_URL" \
     "storage kind:       $STORAGE_KIND" \
     "enrollment source:  $TOKEN_MODE (one-time secret not displayed or persisted)" \
@@ -449,8 +490,13 @@ PT_CACHE_GRANT_PUBLIC_KEYRING_FILE=$GRANT_KEYRING_DEST
 PT_CACHE_REGION=$region
 PT_CACHE_METRICS_LISTEN=127.0.0.1:9092
 PT_CACHE_MAX_OBJECT_BYTES=2097152
+PT_CACHE_INDEX_MEMORY_BYTES=$INDEX_MEMORY_BYTES
+PT_CACHE_MAX_INDEX_ENTRIES=$MAX_INDEX_ENTRIES
+GOMEMLIMIT=${GO_MEMORY_LIMIT_BYTES}B
 PT_CACHE_HIGH_WATERMARK=0.80
 PT_CACHE_LOW_WATERMARK=0.70
+PT_CACHE_MAX_CONCURRENT_DATA_REQUESTS=640
+PT_CACHE_MAX_CONCURRENT_GETS=512
 PT_CACHE_MAX_CONCURRENT_PUTS=32
 EOF
   [ -z "$TLS_CERT_SOURCE" ] || printf 'PT_CACHE_TLS_CERT_FILE=%s\nPT_CACHE_TLS_KEY_FILE=%s\n' "$TLS_CERT_DEST" "$TLS_KEY_DEST" >> "$temp"
@@ -602,6 +648,8 @@ RequiresMountsFor=$DATA_ROOT
 
 [Service]
 ReadWritePaths=$DATA_ROOT
+MemoryHigh=$PROCESS_MEMORY_HIGH_BYTES
+MemoryMax=$PROCESS_MEMORY_MAX_BYTES
 EOF
   if [ "$DEDICATED_MOUNT" -eq 1 ]; then
     sed -i "/^RequiresMountsFor=/a ConditionPathIsMountPoint=$DATA_ROOT" "$dropin_temp"
@@ -626,10 +674,23 @@ EOF
   systemctl daemon-reload
   systemctl enable platinum-cache-agent.service >/dev/null
   systemctl restart platinum-cache-agent.service
-  systemctl is-active --quiet platinum-cache-agent.service || die 'cache service did not become active'
+  local ready=0 attempt service_state
+  for attempt in {1..300}; do
+    if curl --fail --silent --show-error --max-time 2 http://127.0.0.1:9092/readyz >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+    service_state="$(systemctl is-active platinum-cache-agent.service 2>/dev/null || true)"
+    case "$service_state" in
+      failed|inactive|deactivating) die "cache service entered $service_state before readiness" ;;
+    esac
+    sleep 1
+  done
+  [ "$ready" -eq 1 ] || die 'cache service did not become ready within 5 minutes; inspect /startupz and the journal'
+  systemctl is-active --quiet platinum-cache-agent.service || die 'cache service readiness was not accepted by systemd'
 
   INSTALL_COMPLETED=1
-  log 'cache service installed and active'
+  log 'cache service installed, policy-authorized, and ready'
   printf 'Status: systemctl status --no-pager platinum-cache-agent\n'
   if [ "$LISTEN_LOOPBACK" -eq 1 ]; then
     printf 'Health: curl --fail --silent http://%s/healthz\n' "$LISTEN"

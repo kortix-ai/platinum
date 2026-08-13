@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -222,6 +223,210 @@ func TestPutIsAsyncAndQueueBounded(t *testing.T) {
 	case <-stored:
 	case <-time.After(time.Second):
 		t.Fatal("fill was not stored")
+	}
+}
+
+func TestFillQueueHasByteBudgetIncludingActiveWorker(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut {
+			t.Fatalf("method=%s", r.Method)
+		}
+		entered <- struct{}{}
+		<-release
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer srv.Close()
+	c, err := NewClient(Config{
+		Endpoints: []Endpoint{{URL: srv.URL}}, BearerToken: "secret",
+		MaxBlobBytes: 4, FillQueue: 4, FillQueueBytes: 5, FillWorkers: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Put(context.Background(), testSHA, []byte("1234")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("fill worker did not start")
+	}
+	if err := c.Put(context.Background(), strings.Repeat("b", 64), []byte("12")); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("second Put error=%v, want byte-budget queue full", err)
+	}
+	if got := c.fillBytes.Load(); got != 4 {
+		t.Fatalf("reserved fill bytes=%d, want active worker's 4", got)
+	}
+	close(release)
+	c.Close()
+	if got := c.fillBytes.Load(); got != 0 {
+		t.Fatalf("reserved fill bytes after Close=%d", got)
+	}
+}
+
+func TestDuplicatePendingFillsCoalesceBeforeCopyOrNetwork(t *testing.T) {
+	var puts atomic.Int64
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		puts.Add(1)
+		entered <- struct{}{}
+		<-release
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer srv.Close()
+	c, err := NewClient(Config{
+		Endpoints: []Endpoint{{URL: srv.URL}}, BearerToken: "secret",
+		MaxBlobBytes: 8, FillQueue: 4, FillQueueBytes: 16, FillWorkers: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Put(context.Background(), testSHA, []byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("fill worker did not start")
+	}
+	if err := c.Put(context.Background(), testSHA, []byte("second")); err != nil {
+		t.Fatalf("coalesced Put returned %v", err)
+	}
+	if got := c.fillBytes.Load(); got != int64(len("first")) {
+		t.Fatalf("coalesced fill retained bytes=%d", got)
+	}
+	close(release)
+	c.Close()
+	if puts.Load() != 1 || c.Snapshot().FillsCoalesced != 1 {
+		t.Fatalf("puts=%d metrics=%+v", puts.Load(), c.Snapshot())
+	}
+}
+
+func TestBackgroundFillCannotResetForegroundReadFailures(t *testing.T) {
+	var getCalls atomic.Int64
+	putDone := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			getCalls.Add(1)
+			time.Sleep(10 * time.Millisecond)
+			_, _ = io.WriteString(w, "ok")
+		case http.MethodPut:
+			putDone <- struct{}{}
+			w.WriteHeader(http.StatusCreated)
+		}
+	}))
+	defer srv.Close()
+	c := newTestClient(t, Config{
+		Endpoints: []Endpoint{{URL: srv.URL}}, BearerToken: "secret",
+		SlowThreshold: time.Millisecond, OpenAfter: 2, OpenFor: time.Minute,
+		MaxBlobBytes: 64, FillQueue: 1, FillQueueBytes: 64, FillWorkers: 1,
+	})
+	if _, err := c.Get(context.Background(), testSHA); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Put(context.Background(), testSHA, []byte("fill")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-putDone:
+	case <-time.After(time.Second):
+		t.Fatal("background fill did not complete")
+	}
+	if _, err := c.Get(context.Background(), testSHA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Get(context.Background(), testSHA); err == nil {
+		t.Fatal("two slow foreground reads did not open the circuit")
+	}
+	if getCalls.Load() != 2 {
+		t.Fatalf("GET calls=%d, want two before open circuit", getCalls.Load())
+	}
+}
+
+func TestRejectedBackgroundFillsCannotOpenHealthyReadCircuit(t *testing.T) {
+	var gets atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			http.Error(w, "write saturated", http.StatusServiceUnavailable)
+			return
+		}
+		gets.Add(1)
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+	c := newTestClient(t, Config{
+		Endpoints: []Endpoint{{URL: srv.URL}}, BearerToken: "secret",
+		OpenAfter: 1, OpenFor: time.Minute, MaxBlobBytes: 64,
+		FillQueue: 4, FillQueueBytes: 64, FillWorkers: 1,
+	})
+	for i := 0; i < 3; i++ {
+		if err := c.Put(context.Background(), strings.Repeat(string(rune('b'+i)), 64), []byte("fill")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline := time.Now().Add(time.Second)
+	for c.Snapshot().FillErrors < 3 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if _, err := c.Get(context.Background(), testSHA); err != nil {
+		t.Fatalf("healthy GET skipped after PUT failures: %v", err)
+	}
+	if gets.Load() != 1 || c.Snapshot().CircuitSkips != 0 {
+		t.Fatalf("gets=%d metrics=%+v", gets.Load(), c.Snapshot())
+	}
+}
+
+func TestHalfOpenBurstAdmitsExactlyOneProbe(t *testing.T) {
+	var calls atomic.Int64
+	probeEntered := make(chan struct{})
+	releaseProbe := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		call := calls.Add(1)
+		if call == 1 {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		close(probeEntered)
+		<-releaseProbe
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+	c := newTestClient(t, Config{
+		Endpoints: []Endpoint{{URL: srv.URL}}, BearerToken: "secret",
+		OpenAfter: 1, OpenFor: 10 * time.Millisecond,
+	})
+	_, _ = c.Get(context.Background(), testSHA)
+	time.Sleep(15 * time.Millisecond)
+	const callers = 50
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(callers)
+	for i := 0; i < callers; i++ {
+		go func() {
+			defer wg.Done()
+			<-start
+			_, _ = c.Get(context.Background(), testSHA)
+		}()
+	}
+	close(start)
+	select {
+	case <-probeEntered:
+	case <-time.After(time.Second):
+		t.Fatal("half-open probe did not start")
+	}
+	// Keep the probe in flight while every other caller observes probing=true.
+	time.Sleep(25 * time.Millisecond)
+	close(releaseProbe)
+	wg.Wait()
+	if calls.Load() != 2 {
+		t.Fatalf("network calls=%d, want initial failure plus one half-open probe", calls.Load())
+	}
+	if skips := c.Snapshot().CircuitSkips; skips != callers-1 {
+		t.Fatalf("circuit skips=%d, want %d", skips, callers-1)
 	}
 }
 

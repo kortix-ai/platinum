@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -227,6 +228,62 @@ func TestFetchChunkL2FailuresFailOpenToS3AndFillL2(t *testing.T) {
 				t.Fatal("L2 fill did not receive the verified S3 transport blob")
 			}
 		})
+	}
+}
+
+func TestFetchChunkCoalescesSharedSHAAcrossConcurrentMaterializations(t *testing.T) {
+	withChunkCache(t, t.TempDir())
+	raw := bytes.Repeat([]byte("shared-resume-chunk"), 1024)
+	sha := testChunk(raw)
+	encoded := encodeChunk(raw)
+	cache := &fakeEncodedChunkCache{getErr: ErrEncodedChunkCacheMiss}
+	m := newL2TestMaterializer(cache, 50*time.Millisecond)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var s3Calls atomic.Int32
+	m.getChunkBlob = func(context.Context, string, string) ([]byte, error) {
+		if s3Calls.Add(1) == 1 {
+			close(entered)
+		}
+		<-release
+		return encoded, nil
+	}
+
+	const callers = 50
+	start := make(chan struct{})
+	errs := make(chan error, callers)
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			got, source, err := m.fetchChunk(context.Background(), "resolved-bucket", sha, len(raw), "foreign-prefix")
+			if err == nil && (source != ChunkSourceS3 || !bytes.Equal(got, raw)) {
+				err = errors.New("coalesced caller received wrong source or bytes")
+			}
+			errs <- err
+		}()
+	}
+	close(start)
+	<-entered
+	time.Sleep(10 * time.Millisecond)
+	if got := s3Calls.Load(); got != 1 {
+		t.Fatalf("S3 calls while leader blocked=%d, want 1", got)
+	}
+	close(release)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := s3Calls.Load(); got != 1 {
+		t.Fatalf("S3 calls=%d, want one shared fetch", got)
+	}
+	if gets, puts := cache.counts(); gets != 1 || puts != 1 {
+		t.Fatalf("L2 calls gets=%d puts=%d, want one miss and one fill", gets, puts)
 	}
 }
 

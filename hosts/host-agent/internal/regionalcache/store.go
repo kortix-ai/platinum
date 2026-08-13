@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -37,7 +38,14 @@ const (
 	// cache node enrolls and starts serving traffic.
 	MaxSupportedCapacityBytes  = int64(32_000_000_000_000)
 	FileStoreV1MaxIndexEntries = 32_000_000
-	DefaultScanProgressEvery   = 100_000
+	// File-store v1 has one map entry, heap item, SHA string, and pointer graph
+	// per object. This intentionally conservative admission estimate keeps the
+	// Go heap below the operator-supplied memory envelope; the process/cgroup
+	// limits still provide the final hard stop.
+	FileStoreV1EstimatedBytesPerEntry = int64(256)
+	DefaultIndexMemoryBytes           = int64(1 << 30)
+	MaxSupportedIndexMemoryBytes      = FileStoreV1MaxIndexEntries * FileStoreV1EstimatedBytesPerEntry
+	DefaultScanProgressEvery          = 100_000
 )
 
 // VerifyFunc verifies that encoded is a valid CAS wire object whose decoded
@@ -46,15 +54,21 @@ const (
 type VerifyFunc func(ctx context.Context, sha string, encoded []byte) error
 
 type StoreConfig struct {
-	Root              string
-	CapacityBytes     int64
-	MaxObjectBytes    int64
-	HighWatermark     float64
-	LowWatermark      float64
-	MaxIndexEntries   int
-	ScanProgressEvery int
-	OnStartupProgress func(StartupProgress)
-	Now               func() time.Time
+	Context             context.Context
+	Root                string
+	CapacityBytes       int64
+	MaxObjectBytes      int64
+	HighWatermark       float64
+	LowWatermark        float64
+	MaxIndexEntries     int
+	MaxIndexMemoryBytes int64
+	ScanProgressEvery   int
+	OnStartupProgress   func(StartupProgress)
+	Now                 func() time.Time
+	// DiskAvailableBytes is an injectable statfs seam. Production leaves it
+	// nil; tests use it to prove temporary repair reservations and eviction
+	// under external filesystem pressure deterministically.
+	DiskAvailableBytes func(string) (int64, error)
 }
 
 type StartupProgress struct {
@@ -127,28 +141,37 @@ type evictionRun struct {
 }
 
 type Store struct {
-	root            string
-	capacityBytes   int64
-	maxObjectBytes  int64
-	maxIndexEntries int
-	highBytes       int64
-	lowBytes        int64
-	verify          VerifyFunc
-	now             func() time.Time
+	root                string
+	capacityBytes       int64
+	maxObjectBytes      int64
+	maxIndexEntries     int
+	maxIndexMemoryBytes int64
+	highBytes           int64
+	lowBytes            int64
+	verify              VerifyFunc
+	now                 func() time.Time
 
-	mu              sync.Mutex
-	entries         map[string]entry
-	lru             evictionHeap
-	inflight        map[string]*putCall
-	evicting        map[string]chan struct{}
-	used            int64
-	reserved        int64
-	reservedEntries int
-	nextGen         uint64
-	eviction        *evictionRun
-	remove          func(string) error
-	ready           atomic.Bool
-	evicted         atomic.Uint64
+	mu               sync.Mutex
+	entries          map[string]entry
+	lru              evictionHeap
+	inflight         map[string]*putCall
+	evicting         map[string]chan struct{}
+	used             int64
+	reserved         int64
+	physicalReserved int64
+	reservedEntries  int
+	nextGen          uint64
+	eviction         *evictionRun
+	remove           func(string) error
+	rename           func(string, string) error
+	diskAvailable    func(string) (int64, error)
+	ready            atomic.Bool
+	diskHealthy      atomic.Bool
+	diskRecoveryOps  atomic.Int32
+	evicted          atomic.Uint64
+	lastDiskErrorMu  sync.RWMutex
+	lastDiskError    string
+	lastDiskErrorAt  time.Time
 
 	startupStarted        time.Time
 	startupFilesSeen      int
@@ -158,15 +181,21 @@ type Store struct {
 }
 
 type StoreStats struct {
-	CapacityBytes   int64
-	HighBytes       int64
-	LowBytes        int64
-	UsedBytes       int64
-	ReservedBytes   int64
-	MaxIndexEntries int
-	ReservedEntries int
-	Entries         int
-	Evictions       uint64
+	CapacityBytes            int64
+	HighBytes                int64
+	LowBytes                 int64
+	UsedBytes                int64
+	ReservedBytes            int64
+	PhysicalReservedBytes    int64
+	FilesystemAvailableBytes int64
+	MaxIndexEntries          int
+	MaxIndexMemoryBytes      int64
+	ReservedEntries          int
+	Entries                  int
+	Evictions                uint64
+	DiskHealthy              bool
+	LastDiskError            string
+	LastDiskErrorAt          time.Time
 }
 
 func NewStore(cfg StoreConfig, verify VerifyFunc) (*Store, error) {
@@ -188,12 +217,23 @@ func NewStore(cfg StoreConfig, verify VerifyFunc) (*Store, error) {
 	if verify == nil {
 		return nil, errors.New("regional cache: verifier is required")
 	}
+	maxIndexMemoryBytes := cfg.MaxIndexMemoryBytes
+	if maxIndexMemoryBytes == 0 {
+		maxIndexMemoryBytes = DefaultIndexMemoryBytes
+	}
+	if maxIndexMemoryBytes < FileStoreV1EstimatedBytesPerEntry || maxIndexMemoryBytes > MaxSupportedIndexMemoryBytes {
+		return nil, fmt.Errorf("regional cache: max index memory bytes must be within %d..%d", FileStoreV1EstimatedBytesPerEntry, MaxSupportedIndexMemoryBytes)
+	}
+	memoryBoundEntries := MaxEntriesForIndexMemory(maxIndexMemoryBytes)
 	maxIndexEntries := cfg.MaxIndexEntries
 	if maxIndexEntries == 0 {
-		maxIndexEntries = FileStoreV1MaxIndexEntries
+		maxIndexEntries = memoryBoundEntries
 	}
 	if maxIndexEntries < 1 || maxIndexEntries > FileStoreV1MaxIndexEntries {
 		return nil, fmt.Errorf("regional cache: max index entries must be within 1..%d", FileStoreV1MaxIndexEntries)
+	}
+	if maxIndexEntries > memoryBoundEntries {
+		return nil, fmt.Errorf("regional cache: max index entries %d exceed memory-derived limit %d for %d bytes", maxIndexEntries, memoryBoundEntries, maxIndexMemoryBytes)
 	}
 	scanProgressEvery := cfg.ScanProgressEvery
 	if scanProgressEvery == 0 {
@@ -214,32 +254,66 @@ func NewStore(cfg StoreConfig, verify VerifyFunc) (*Store, error) {
 		now = time.Now
 	}
 	s := &Store{
-		root:              root,
-		capacityBytes:     cfg.CapacityBytes,
-		maxObjectBytes:    cfg.MaxObjectBytes,
-		maxIndexEntries:   maxIndexEntries,
-		highBytes:         int64(float64(cfg.CapacityBytes) * cfg.HighWatermark),
-		lowBytes:          int64(float64(cfg.CapacityBytes) * cfg.LowWatermark),
-		verify:            verify,
-		now:               now,
-		entries:           make(map[string]entry),
-		inflight:          make(map[string]*putCall),
-		evicting:          make(map[string]chan struct{}),
-		remove:            os.Remove,
-		startupStarted:    time.Now(),
-		scanProgressEvery: scanProgressEvery,
-		onStartupProgress: cfg.OnStartupProgress,
+		root:                root,
+		capacityBytes:       cfg.CapacityBytes,
+		maxObjectBytes:      cfg.MaxObjectBytes,
+		maxIndexEntries:     maxIndexEntries,
+		maxIndexMemoryBytes: maxIndexMemoryBytes,
+		highBytes:           int64(float64(cfg.CapacityBytes) * cfg.HighWatermark),
+		lowBytes:            int64(float64(cfg.CapacityBytes) * cfg.LowWatermark),
+		verify:              verify,
+		now:                 now,
+		entries:             make(map[string]entry),
+		inflight:            make(map[string]*putCall),
+		evicting:            make(map[string]chan struct{}),
+		remove:              os.Remove,
+		rename:              os.Rename,
+		diskAvailable:       cfg.DiskAvailableBytes,
+		startupStarted:      time.Now(),
+		scanProgressEvery:   scanProgressEvery,
+		onStartupProgress:   cfg.OnStartupProgress,
 	}
+	if s.diskAvailable == nil {
+		s.diskAvailable = filesystemAvailableBytes
+	}
+	s.diskHealthy.Store(true)
 	if s.highBytes < cfg.MaxObjectBytes {
 		return nil, errors.New("regional cache: high watermark must fit one maximum-sized object")
 	}
-	if err := s.load(); err != nil {
+	loadCtx := cfg.Context
+	if loadCtx == nil {
+		loadCtx = context.Background()
+	}
+	if err := s.load(loadCtx); err != nil {
 		s.reportStartup("failed", false, err)
 		return nil, err
 	}
 	s.ready.Store(true)
 	s.reportStartup("ready", true, nil)
 	return s, nil
+}
+
+func MaxEntriesForIndexMemory(memoryBytes int64) int {
+	if memoryBytes <= 0 {
+		return 0
+	}
+	entries := memoryBytes / FileStoreV1EstimatedBytesPerEntry
+	if entries > int64(FileStoreV1MaxIndexEntries) {
+		return FileStoreV1MaxIndexEntries
+	}
+	return int(entries)
+}
+
+func filesystemAvailableBytes(path string) (int64, error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(path, &st); err != nil {
+		return 0, err
+	}
+	blocks, blockSize := uint64(st.Bavail), uint64(st.Bsize)
+	if blockSize != 0 && blocks > uint64(^uint64(0)>>1)/blockSize {
+		return int64(^uint64(0) >> 1), nil
+	}
+	return int64(blocks * blockSize), nil
 }
 
 func ValidSHA256(v string) bool {
@@ -250,10 +324,15 @@ func ValidSHA256(v string) bool {
 	return err == nil
 }
 
-func (s *Store) load() error {
+func (s *Store) load(ctx context.Context) error {
 	// Incomplete publications are never valid cache entries. They are safe to
 	// remove because the durable copy lives outside this disposable store.
 	if err := filepath.WalkDir(s.root, func(path string, d os.DirEntry, walkErr error) error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
 		if walkErr != nil {
 			return walkErr
 		}
@@ -277,10 +356,16 @@ func (s *Store) load() error {
 		if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > s.maxObjectBytes {
 			return nil
 		}
-		// Check before allocating the next map/heap item. A hostile or stale
-		// filesystem cannot push startup beyond the configured memory bound.
+		// Check before allocating the next map/heap item. Excess cache objects
+		// are disposable, so discard them rather than restart-looping forever on
+		// a filesystem that already exceeds this node's safe memory envelope.
 		if len(s.entries) >= s.maxIndexEntries {
-			return fmt.Errorf("%w: indexed=%d max=%d", ErrStartupIndexLimit, len(s.entries), s.maxIndexEntries)
+			if err := s.remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("%w: discard overflow object: %v", ErrStartupIndexLimit, err)
+			}
+			s.startupEntriesEvicted++
+			s.evicted.Add(1)
+			return nil
 		}
 		s.addEntryForLoad(d.Name(), info.Size(), info.ModTime())
 		s.used += info.Size()
@@ -297,7 +382,7 @@ func (s *Store) load() error {
 		s.reportStartup("trimming", false, nil)
 		before := len(s.entries)
 		s.mu.Lock()
-		err := s.evictAndWaitLocked(s.lowBytes, s.maxIndexEntries)
+		err := s.evictAndWaitLocked(ctx, s.lowBytes, s.maxIndexEntries)
 		s.mu.Unlock()
 		s.startupEntriesEvicted += before - len(s.entries)
 		if err != nil {
@@ -343,12 +428,6 @@ func (s *Store) Open(sha string) (*os.File, int64, error) {
 	}
 	s.mu.Lock()
 	e, ok := s.entries[sha]
-	if ok {
-		e.lastAccess = s.now()
-		s.entries[sha] = e
-		e.heapItem.lastAccess = e.lastAccess
-		heap.Fix(&s.lru, e.heapItem.index)
-	}
 	s.mu.Unlock()
 	if !ok {
 		return nil, 0, ErrNotFound
@@ -362,26 +441,48 @@ func (s *Store) Open(sha string) (*os.File, int64, error) {
 		info, statErr := f.Stat()
 		if statErr != nil {
 			_ = f.Close()
+			s.noteDiskFailure(statErr)
 			return nil, 0, fmt.Errorf("regional cache: stat open chunk: %w", statErr)
 		}
 		if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > s.maxObjectBytes {
 			_ = f.Close()
+			s.reconcileInvalidSnapshot(sha, e.generation)
 			return nil, 0, ErrNotFound
 		}
+		s.mu.Lock()
+		// Touch only the generation whose opened inode was validated. A repair
+		// may have published and indexed a newer generation while os.Open/stat
+		// ran; in that case its own publication time remains authoritative.
+		if current, exists := s.entries[sha]; exists && current.generation == e.generation {
+			current.lastAccess = s.now()
+			s.entries[sha] = current
+			current.heapItem.lastAccess = current.lastAccess
+			heap.Fix(&s.lru, current.heapItem.index)
+		}
+		s.mu.Unlock()
 		return f, info.Size(), nil
 	}
 	if errors.Is(err, os.ErrNotExist) {
-		s.mu.Lock()
-		// Do not erase a replacement that was published after os.Open observed
-		// the old path missing.
-		if current, exists := s.entries[sha]; exists && current.generation == e.generation {
-			s.removeEntryLocked(sha, current)
-			s.used -= current.size
-		}
-		s.mu.Unlock()
+		s.reconcileInvalidSnapshot(sha, e.generation)
 		return nil, 0, ErrNotFound
 	}
+	s.noteDiskFailure(err)
 	return nil, 0, fmt.Errorf("regional cache: open chunk: %w", err)
+}
+
+// reconcileInvalidSnapshot removes only the exact index generation whose
+// filesystem snapshot was missing or invalid. It cannot erase a concurrently
+// published repair, and it prevents externally truncated objects from staying
+// artificially hot while consuming logical capacity forever.
+func (s *Store) reconcileInvalidSnapshot(sha string, generation uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if current, exists := s.entries[sha]; exists && current.generation == generation {
+		s.removeEntryLocked(sha, current)
+		s.used -= current.size
+		return true
+	}
+	return false
 }
 
 // Put verifies and atomically publishes an encoded CAS object. A valid existing
@@ -414,11 +515,15 @@ func (s *Store) Put(ctx context.Context, sha string, r io.Reader) (created bool,
 	s.mu.Unlock()
 
 	var reservedBytes int64
+	var reservedPhysicalBytes int64
 	var reservedIndexEntries int
 	defer func() {
 		s.mu.Lock()
 		if reservedBytes != 0 {
 			s.reserved -= reservedBytes
+		}
+		if reservedPhysicalBytes != 0 {
+			s.physicalReserved -= reservedPhysicalBytes
 		}
 		if reservedIndexEntries != 0 {
 			s.reservedEntries -= reservedIndexEntries
@@ -462,7 +567,7 @@ func (s *Store) Put(ctx context.Context, sha string, r io.Reader) (created bool,
 		return false, 0, err
 	}
 	if exists && valid {
-		if err := s.reconcileExisting(sha, existingSize); err != nil {
+		if err := s.reconcileExisting(ctx, sha, existingSize); err != nil {
 			return false, 0, err
 		}
 		return false, existingSize, nil
@@ -479,60 +584,70 @@ func (s *Store) Put(ctx context.Context, sha string, r io.Reader) (created bool,
 	if additional < 0 {
 		additional = 0
 	}
-	if err := s.reserveLocked(additional, incomingIndexEntries); err != nil {
+	if err := s.reservePublicationLocked(ctx, additional, incomingIndexEntries, size); err != nil {
 		s.mu.Unlock()
 		return false, 0, err
 	}
 	reservedBytes = additional
+	reservedPhysicalBytes = size
 	reservedIndexEntries = incomingIndexEntries
 	s.mu.Unlock()
 
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
+		s.noteDiskFailure(err)
 		return false, 0, fmt.Errorf("regional cache: create shard: %w", err)
 	}
 	tmp, err := os.CreateTemp(dir, ".tmp-")
 	if err != nil {
+		s.noteDiskFailure(err)
 		return false, 0, fmt.Errorf("regional cache: create temporary chunk: %w", err)
 	}
 	tmpPath := tmp.Name()
 	defer os.Remove(tmpPath)
 	if err := tmp.Chmod(0o600); err != nil {
+		s.noteDiskFailure(err)
 		tmp.Close()
 		return false, 0, fmt.Errorf("regional cache: chmod temporary chunk: %w", err)
 	}
 	if _, err := tmp.Write(encoded); err != nil {
+		s.noteDiskFailure(err)
 		tmp.Close()
 		return false, 0, fmt.Errorf("regional cache: write temporary chunk: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
+		s.noteDiskFailure(err)
 		tmp.Close()
 		return false, 0, fmt.Errorf("regional cache: sync temporary chunk: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
+		s.noteDiskFailure(err)
 		return false, 0, fmt.Errorf("regional cache: close temporary chunk: %w", err)
 	}
 
 	// rename(2) atomically replaces a corrupt publication. Existing readers
 	// retain a descriptor to the complete old inode; later readers open the
 	// complete verified replacement. No partial repair is ever addressable.
-	s.mu.Lock()
-	if err := os.Rename(tmpPath, path); err != nil {
-		s.mu.Unlock()
+	if err := s.rename(tmpPath, path); err != nil {
+		s.noteDiskFailure(err)
 		return false, 0, fmt.Errorf("regional cache: publish chunk: %w", err)
 	}
+	s.mu.Lock()
 	if old, ok := s.entries[sha]; ok {
 		s.removeEntryLocked(sha, old)
 		s.used -= old.size
 	}
 	s.reserved -= reservedBytes
 	reservedBytes = 0
+	s.physicalReserved -= reservedPhysicalBytes
+	reservedPhysicalBytes = 0
 	s.reservedEntries -= reservedIndexEntries
 	reservedIndexEntries = 0
 	s.addEntryLocked(sha, size, s.now())
 	s.used += size
 	created = true
 	s.mu.Unlock()
+	s.noteDiskSuccess()
 	if d, err := os.Open(dir); err == nil {
 		_ = d.Sync()
 		_ = d.Close()
@@ -586,7 +701,7 @@ func (s *Store) waitForEviction(ctx context.Context, sha string) error {
 	}
 }
 
-func (s *Store) reconcileExisting(sha string, size int64) error {
+func (s *Store) reconcileExisting(ctx context.Context, sha string, size int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	old, ok := s.entries[sha]
@@ -602,7 +717,7 @@ func (s *Store) reconcileExisting(sha string, size int64) error {
 			additional = 0
 		}
 	}
-	if err := s.reserveLocked(additional, incomingIndexEntries); err != nil {
+	if err := s.reserveLocked(ctx, additional, incomingIndexEntries); err != nil {
 		return err
 	}
 	s.reserved -= additional
@@ -650,7 +765,14 @@ func (s *Store) removeEntryLocked(sha string, e entry) {
 	delete(s.entries, sha)
 }
 
-func (s *Store) reserveLocked(incomingBytes int64, incomingEntries int) error {
+func (s *Store) reserveLocked(ctx context.Context, incomingBytes int64, incomingEntries int) error {
+	return s.reservePublicationLocked(ctx, incomingBytes, incomingEntries, 0)
+}
+
+// reservePublicationLocked accounts for both the final indexed object and the
+// temporary inode that must coexist until atomic rename. Logical watermarks
+// alone miss same-size repairs and an externally shared/full filesystem.
+func (s *Store) reservePublicationLocked(ctx context.Context, incomingBytes int64, incomingEntries int, temporaryBytes int64) error {
 	if incomingBytes > s.highBytes {
 		return ErrCapacity
 	}
@@ -674,7 +796,7 @@ func (s *Store) reserveLocked(incomingBytes int64, incomingEntries int) error {
 		if targetEntries < 0 {
 			return ErrIndexCapacity
 		}
-		if err := s.evictAndWaitLocked(targetBytes, targetEntries); err != nil &&
+		if err := s.evictAndWaitLocked(ctx, targetBytes, targetEntries); err != nil &&
 			(s.used+s.reserved+incomingBytes > s.highBytes || len(s.entries)+s.reservedEntries+incomingEntries > s.maxIndexEntries) {
 			return err
 		}
@@ -685,7 +807,37 @@ func (s *Store) reserveLocked(incomingBytes int64, incomingEntries int) error {
 	if len(s.entries)+s.reservedEntries+incomingEntries > s.maxIndexEntries {
 		return ErrIndexCapacity
 	}
+	if temporaryBytes < 0 || temporaryBytes > s.maxObjectBytes {
+		return ErrCapacity
+	}
+	if temporaryBytes > 0 {
+		available, err := s.diskAvailable(s.root)
+		if err != nil {
+			s.noteDiskFailure(err)
+			return fmt.Errorf("%w: stat filesystem: %v", ErrCapacity, err)
+		}
+		needed := s.physicalReserved + temporaryBytes
+		if available < needed {
+			shortfall := needed - available
+			target := s.used - shortfall
+			if target < 0 {
+				target = 0
+			}
+			if err := s.evictAndWaitLocked(ctx, target, s.maxIndexEntries); err != nil {
+				return err
+			}
+			available, err = s.diskAvailable(s.root)
+			if err != nil {
+				s.noteDiskFailure(err)
+				return fmt.Errorf("%w: stat filesystem after eviction: %v", ErrCapacity, err)
+			}
+			if available < s.physicalReserved+temporaryBytes {
+				return fmt.Errorf("%w: filesystem available=%d reserved=%d incoming=%d", ErrCapacity, available, s.physicalReserved, temporaryBytes)
+			}
+		}
+	}
 	s.reserved += incomingBytes
+	s.physicalReserved += temporaryBytes
 	s.reservedEntries += incomingEntries
 	return nil
 }
@@ -693,7 +845,7 @@ func (s *Store) reserveLocked(incomingBytes int64, incomingEntries int) error {
 // evictAndWaitLocked joins (or starts) the one on-demand background eviction
 // run. It may temporarily release s.mu while waiting and always returns with it
 // held. Concurrent writers share the run and can only lower its target.
-func (s *Store) evictAndWaitLocked(targetBytes int64, targetEntries int) error {
+func (s *Store) evictAndWaitLocked(ctx context.Context, targetBytes int64, targetEntries int) error {
 	run := s.eviction
 	if run == nil {
 		run = &evictionRun{
@@ -712,7 +864,12 @@ func (s *Store) evictAndWaitLocked(targetBytes int64, targetEntries int) error {
 		}
 	}
 	s.mu.Unlock()
-	<-run.done
+	select {
+	case <-run.done:
+	case <-ctx.Done():
+		s.mu.Lock()
+		return ctx.Err()
+	}
 	s.mu.Lock()
 	return run.err
 }
@@ -737,6 +894,11 @@ func (s *Store) runEviction(run *evictionRun) {
 		// remain responsive while a slow multi-TB cache is being trimmed.
 		s.mu.Unlock()
 		err := s.remove(path)
+		if err != nil {
+			s.noteDiskFailure(err)
+		} else {
+			s.noteDiskSuccess()
+		}
 		s.mu.Lock()
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			e.lastAccess = s.now()
@@ -786,25 +948,104 @@ func (s *Store) popVictimLocked() (*evictionItem, entry, bool) {
 }
 
 func (s *Store) Ready() bool {
-	if !s.ready.Load() {
+	if !s.ready.Load() || !s.diskHealthy.Load() {
 		return false
 	}
 	info, err := os.Stat(s.root)
 	return err == nil && info.IsDir()
 }
 
-func (s *Store) Stats() StoreStats {
+// ReconcileSome repairs bounded index/filesystem drift without turning normal
+// GETs into full SHA reads. It is intentionally incremental: a cache with
+// millions of objects stays responsive while externally deleted/truncated
+// files are removed from logical capacity over successive passes.
+func (s *Store) ReconcileSome(ctx context.Context, limit int) (int, error) {
+	if limit <= 0 {
+		return 0, nil
+	}
+	type candidate struct {
+		sha        string
+		generation uint64
+	}
+	candidates := make([]candidate, 0, limit)
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return StoreStats{
-		CapacityBytes:   s.capacityBytes,
-		HighBytes:       s.highBytes,
-		LowBytes:        s.lowBytes,
-		UsedBytes:       s.used,
-		ReservedBytes:   s.reserved,
-		MaxIndexEntries: s.maxIndexEntries,
-		ReservedEntries: s.reservedEntries,
-		Entries:         len(s.entries),
-		Evictions:       s.evicted.Load(),
+	for sha, e := range s.entries {
+		candidates = append(candidates, candidate{sha: sha, generation: e.generation})
+		if len(candidates) == limit {
+			break
+		}
+	}
+	s.mu.Unlock()
+	reconciled := 0
+	for _, candidate := range candidates {
+		select {
+		case <-ctx.Done():
+			return reconciled, ctx.Err()
+		default:
+		}
+		path, _ := s.chunkPath(candidate.sha)
+		info, err := os.Stat(path)
+		if err == nil && info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= s.maxObjectBytes {
+			continue
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			s.noteDiskFailure(err)
+			return reconciled, fmt.Errorf("regional cache: reconcile stat: %w", err)
+		}
+		if s.reconcileInvalidSnapshot(candidate.sha, candidate.generation) {
+			reconciled++
+		}
+	}
+	return reconciled, nil
+}
+
+func (s *Store) Stats() StoreStats {
+	available, diskErr := s.diskAvailable(s.root)
+	if diskErr != nil {
+		s.noteDiskFailure(diskErr)
+	}
+	s.mu.Lock()
+	stats := StoreStats{
+		CapacityBytes:            s.capacityBytes,
+		HighBytes:                s.highBytes,
+		LowBytes:                 s.lowBytes,
+		UsedBytes:                s.used,
+		ReservedBytes:            s.reserved,
+		PhysicalReservedBytes:    s.physicalReserved,
+		FilesystemAvailableBytes: available,
+		MaxIndexEntries:          s.maxIndexEntries,
+		MaxIndexMemoryBytes:      s.maxIndexMemoryBytes,
+		ReservedEntries:          s.reservedEntries,
+		Entries:                  len(s.entries),
+		Evictions:                s.evicted.Load(),
+		DiskHealthy:              s.diskHealthy.Load(),
+	}
+	s.mu.Unlock()
+	s.lastDiskErrorMu.RLock()
+	stats.LastDiskError = s.lastDiskError
+	stats.LastDiskErrorAt = s.lastDiskErrorAt
+	s.lastDiskErrorMu.RUnlock()
+	return stats
+}
+
+func (s *Store) noteDiskFailure(err error) {
+	if err == nil || (!errors.Is(err, syscall.ENOSPC) && !errors.Is(err, syscall.EROFS) && !errors.Is(err, syscall.EIO)) {
+		return
+	}
+	s.diskHealthy.Store(false)
+	s.diskRecoveryOps.Store(0)
+	s.lastDiskErrorMu.Lock()
+	s.lastDiskError = err.Error()
+	s.lastDiskErrorAt = s.now()
+	s.lastDiskErrorMu.Unlock()
+}
+
+func (s *Store) noteDiskSuccess() {
+	if s.diskHealthy.Load() {
+		return
+	}
+	if s.diskRecoveryOps.Add(1) >= 3 {
+		s.diskHealthy.Store(true)
+		s.diskRecoveryOps.Store(0)
 	}
 }

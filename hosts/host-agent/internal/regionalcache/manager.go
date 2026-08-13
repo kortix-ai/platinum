@@ -192,7 +192,8 @@ func addMetrics(a, b Metrics) Metrics {
 		Hits: a.Hits + b.Hits, Misses: a.Misses + b.Misses,
 		Errors: a.Errors + b.Errors, CircuitSkips: a.CircuitSkips + b.CircuitSkips,
 		BytesRead:   a.BytesRead + b.BytesRead,
-		FillsQueued: a.FillsQueued + b.FillsQueued, FillsStored: a.FillsStored + b.FillsStored,
+		FillsQueued: a.FillsQueued + b.FillsQueued, FillsCoalesced: a.FillsCoalesced + b.FillsCoalesced,
+		FillsStored: a.FillsStored + b.FillsStored,
 		FillsDropped: a.FillsDropped + b.FillsDropped, FillErrors: a.FillErrors + b.FillErrors,
 		Corruptions: a.Corruptions + b.Corruptions, SlowResponses: a.SlowResponses + b.SlowResponses,
 	}

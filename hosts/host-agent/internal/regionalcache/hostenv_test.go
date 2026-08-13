@@ -222,6 +222,10 @@ func TestNewHostClientFromEnvCustomCA(t *testing.T) {
 	if got := len(transport.TLSClientConfig.RootCAs.Subjects()); got != 1 {
 		t.Fatalf("custom CA pool has %d subjects, want exactly the pinned certificate", got)
 	}
+	if transport.MaxIdleConns != 256 || transport.MaxIdleConnsPerHost != 128 || transport.MaxConnsPerHost != 128 {
+		t.Fatalf("cache transport pool is not burst-bounded: idle=%d per_host=%d max_per_host=%d",
+			transport.MaxIdleConns, transport.MaxIdleConnsPerHost, transport.MaxConnsPerHost)
+	}
 	if c.http.CheckRedirect == nil {
 		t.Fatal("regional-cache client must reject redirects")
 	}

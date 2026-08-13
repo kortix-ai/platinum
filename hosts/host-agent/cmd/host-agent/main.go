@@ -1405,7 +1405,8 @@ func heartbeatLoop(ctx context.Context) {
 					"hits": m.Hits, "misses": m.Misses, "errors": m.Errors,
 					"circuitSkips": m.CircuitSkips, "bytesRead": m.BytesRead,
 					"fillsQueued": m.FillsQueued, "fillsStored": m.FillsStored,
-					"fillsDropped": m.FillsDropped, "fillErrors": m.FillErrors,
+					"fillsCoalesced": m.FillsCoalesced,
+					"fillsDropped":   m.FillsDropped, "fillErrors": m.FillErrors,
 					"corruptions": m.Corruptions, "slowResponses": m.SlowResponses,
 				}
 			}

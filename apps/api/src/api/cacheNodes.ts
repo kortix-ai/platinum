@@ -351,6 +351,10 @@ const HeartbeatBody = z.object({
   miss_count: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   eviction_count: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   error_count: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  filesystem_available_bytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  physical_reserved_bytes: z.number().int().nonnegative().max(CACHE_NODE_MAX_CAPACITY_BYTES).optional(),
+  disk_healthy: z.boolean().optional(),
+  last_disk_error: z.string().max(500).optional(),
   agent_version: z.string().trim().min(1).max(120).optional(),
 });
 
@@ -492,6 +496,10 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
       ...(body.miss_count !== undefined ? { miss_count: body.miss_count } : {}),
       ...(body.eviction_count !== undefined ? { eviction_count: body.eviction_count } : {}),
       ...(body.error_count !== undefined ? { error_count: body.error_count } : {}),
+      ...(body.filesystem_available_bytes !== undefined ? { filesystem_available_bytes: body.filesystem_available_bytes } : {}),
+      ...(body.physical_reserved_bytes !== undefined ? { physical_reserved_bytes: body.physical_reserved_bytes } : {}),
+      ...(body.disk_healthy !== undefined ? { disk_healthy: body.disk_healthy } : {}),
+      ...(body.last_disk_error !== undefined ? { last_disk_error: body.last_disk_error } : {}),
     };
     const [row] = await db.update(cacheNodes).set({
       usedBytes: body.used_bytes,

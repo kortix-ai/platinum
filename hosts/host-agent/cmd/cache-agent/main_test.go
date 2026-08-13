@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -35,6 +36,33 @@ func TestReadTokenFile(t *testing.T) {
 	}
 	if got != "secret-token" {
 		t.Fatalf("token = %q", got)
+	}
+}
+
+func TestNotifySystemdWritesReadinessDatagram(t *testing.T) {
+	path := filepath.Join(os.TempDir(), fmt.Sprintf("pt-cache-notify-%d.sock", os.Getpid()))
+	_ = os.Remove(path)
+	t.Cleanup(func() { _ = os.Remove(path) })
+	addr := &net.UnixAddr{Name: path, Net: "unixgram"}
+	listener, err := net.ListenUnixgram("unixgram", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	t.Setenv("NOTIFY_SOCKET", path)
+	if err := notifySystemd("READY=1\nSTATUS=Regional cache ready"); err != nil {
+		t.Fatal(err)
+	}
+	if err := listener.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 256)
+	n, _, err := listener.ReadFromUnix(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(buf[:n]); got != "READY=1\nSTATUS=Regional cache ready" {
+		t.Fatalf("notification = %q", got)
 	}
 }
 
@@ -209,7 +237,7 @@ func testControlStoreAndServer(t *testing.T) (*regionalcache.Store, *regionalcac
 	if err != nil {
 		t.Fatal(err)
 	}
-	server, err := regionalcache.NewServer(regionalcache.ServerConfig{Store: store, GrantVerifier: verifier, MaxConcurrentPuts: 1})
+	server, err := regionalcache.NewServer(regionalcache.ServerConfig{Store: store, GrantVerifier: verifier, MaxConcurrentData: 8, MaxConcurrentGets: 4, MaxConcurrentPuts: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,7 +298,7 @@ func TestControlPlaneHeartbeatUsesNodeKeyAndReturnsServeDecision(t *testing.T) {
 	if err != nil || !allow {
 		t.Fatalf("allow=%t err=%v", allow, err)
 	}
-	for _, key := range []string{"used_bytes", "object_count", "hit_count", "miss_count", "eviction_count", "error_count", "agent_version"} {
+	for _, key := range []string{"used_bytes", "object_count", "hit_count", "miss_count", "eviction_count", "error_count", "filesystem_available_bytes", "physical_reserved_bytes", "disk_healthy", "agent_version"} {
 		if _, ok := gotBody[key]; !ok {
 			t.Fatalf("heartbeat omitted %s: %+v", key, gotBody)
 		}
@@ -372,7 +400,7 @@ func TestControlPlaneHeartbeatAdoptsRotationOverlapAndPersistsPublicKeys(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	cacheServer, err := regionalcache.NewServer(regionalcache.ServerConfig{Store: store, GrantVerifier: verifier, MaxConcurrentPuts: 1})
+	cacheServer, err := regionalcache.NewServer(regionalcache.ServerConfig{Store: store, GrantVerifier: verifier, MaxConcurrentData: 8, MaxConcurrentGets: 4, MaxConcurrentPuts: 1})
 	if err != nil {
 		t.Fatal(err)
 	}

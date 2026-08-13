@@ -304,6 +304,12 @@ type Materializer struct {
 	mu       sync.Mutex
 	inflight map[string]*materializeJob
 
+	// Distinct templates and stop snapshots can share most of their chunks. A
+	// host-wide per-SHA flight keeps those resumes from multiplying L2/S3 GET,
+	// decode, verification, and L1 publication work during a burst.
+	chunkMu       sync.Mutex
+	chunkInflight map[string]*chunkFetchJob
+
 	// statObject is the manifest HEAD, overridable so the freshness
 	// decision can be driven without an S3 endpoint. It has to be a seam:
 	// minio-go retries 5xx and connection failures INSIDE a single
@@ -322,6 +328,13 @@ type Materializer struct {
 type materializeJob struct {
 	wg  sync.WaitGroup
 	err error
+}
+
+type chunkFetchJob struct {
+	done   chan struct{}
+	data   []byte
+	source ChunkSource
+	err    error
 }
 
 // NewMaterializer wires the fetch side to an S3 client. The returned
@@ -350,6 +363,7 @@ func NewMaterializerWithOptions(mc *minio.Client, bucket, prefix string, opts Ma
 		encodedChunkCache:        opts.EncodedChunkCache,
 		encodedChunkCacheTimeout: cacheTimeout,
 		inflight:                 make(map[string]*materializeJob),
+		chunkInflight:            make(map[string]*chunkFetchJob),
 	}
 }
 
@@ -882,6 +896,36 @@ func chunkKeyPrefixFromManifest(manifestKey string) string {
 // encoded regional cache, then S3 with retries. Caches successful remote reads
 // to /var/platinum/data/cas-chunks/<2>/<sha> via atomic write-then-rename.
 func (m *Materializer) fetchChunk(ctx context.Context, bucket, sha string, expectedLen int, chunkPrefix string) ([]byte, ChunkSource, error) {
+	flightKey := fmt.Sprintf("%s:%d", sha, expectedLen)
+	m.chunkMu.Lock()
+	if job, ok := m.chunkInflight[flightKey]; ok {
+		m.chunkMu.Unlock()
+		select {
+		case <-job.done:
+			// A leader cancelled by its own caller must not poison an otherwise
+			// live follower. Retry under the follower's context after the flight
+			// has been removed; all other outcomes are immutable and shareable.
+			if ctx.Err() == nil && (errors.Is(job.err, context.Canceled) || errors.Is(job.err, context.DeadlineExceeded)) {
+				return m.fetchChunk(ctx, bucket, sha, expectedLen, chunkPrefix)
+			}
+			return job.data, job.source, job.err
+		case <-ctx.Done():
+			return nil, ChunkSourceS3, ctx.Err()
+		}
+	}
+	job := &chunkFetchJob{done: make(chan struct{})}
+	m.chunkInflight[flightKey] = job
+	m.chunkMu.Unlock()
+
+	job.data, job.source, job.err = m.fetchChunkLeader(ctx, bucket, sha, expectedLen, chunkPrefix)
+	m.chunkMu.Lock()
+	delete(m.chunkInflight, flightKey)
+	close(job.done)
+	m.chunkMu.Unlock()
+	return job.data, job.source, job.err
+}
+
+func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string, expectedLen int, chunkPrefix string) ([]byte, ChunkSource, error) {
 	localPath := LocalChunkPath(sha)
 
 	// Local cache hit. We trust the local file — it was sha-verified the
