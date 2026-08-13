@@ -3132,6 +3132,7 @@ async function reconcileProvisioningRows(): Promise<void> {
       continue;
     }
     await enqueueHostCommand({
+      destroys: 'reconciler-provisioning-terminal',
       hostId: row.host_id, sandboxId: row.id,
       op: 'sandbox.delete', payload: { sandboxId: row.id },
     }).catch(() => {});
@@ -3466,7 +3467,7 @@ export async function reconcileStuckTransitions(): Promise<void> {
       if (!row.host_id) return;
       await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
       if (neverHeldData(row)) {
-        await enqueueHostCommand({ hostId: row.host_id, sandboxId: id, op: 'sandbox.delete', payload: { sandboxId: id } }).catch(() => {});
+        await enqueueHostCommand({ destroys: 'reconciler-stuck-start-reap', hostId: row.host_id, sandboxId: id, op: 'sandbox.delete', payload: { sandboxId: id } }).catch(() => {});
         return;
       }
       console.warn(`[reconciler] ${why} ${id}: capacity released, host artifacts KEPT (row has data) — no sandbox.delete`);
@@ -3958,6 +3959,9 @@ async function reconcileFailedColdBoots(): Promise<void> {
       // — a box that HAS an artifact is a box whose cold boot is not the whole
       // story, and this is the one destructive verdict cheap enough to just not
       // make.
+      // DESTROY(reconciler-coldboot-exhausted): gated on neverHeldData — the
+      // tombstone is only stamped on a row with no backup, no archive, no snap
+      // ref and no started_at.
       await db.update(sandboxes).set({
         errorMessage: `cold-boot exhausted ${failedHosts.length} host(s); last error: ${String(lastError).slice(0, 300)}`,
         ...(neverHeldData(row) ? { deletedAt: new Date() } : {}),

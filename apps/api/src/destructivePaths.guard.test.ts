@@ -72,19 +72,29 @@ function tsFiles(dir: string, out: string[] = []): string[] {
 
 type Found = { file: string; line: number; kind: string; text: string; key: string | null };
 
+// `//` and `--` are the house rule; `/*` and its `*` continuations are here
+// because this guard's own doc comment quotes op:'sandbox.delete' and would
+// otherwise report itself — prose about deletion must never read as deletion.
+//
+// ONE stripper, used by every check in this file. Two strippers that drift apart
+// is the exact shape of the bug this whole PR exists to prevent, and it already
+// happened here once: scan() stripped comments and the predicate-uniqueness test
+// did not, so a doc comment quoting RESTORABLE read as a second definition.
+function stripLine(l: string): string {
+  const t = l.trim();
+  return t.startsWith('//') || t.startsWith('--') || t.startsWith('*') || t.startsWith('/*') ? '' : l;
+}
+function stripComments(src: string): string {
+  return src.split('\n').map(stripLine).join('\n');
+}
+
 function scan(): Found[] {
   const found: Found[] = [];
   for (const path of tsFiles(SRC_ROOT)) {
     const file = relative(SRC_ROOT, path);
     if (file === 'destruction.ts') continue;   // the registry itself writes nothing
     const raw = readFileSync(path, 'utf8').split('\n');
-    // `//` and `--` are the house rule; `/*` and its `*` continuations are here
-    // because this guard's own doc comment quotes op:'sandbox.delete' and would
-    // otherwise report itself — prose about deletion must never read as deletion.
-    const code = raw.map((l) => {
-      const t = l.trim();
-      return t.startsWith('//') || t.startsWith('--') || t.startsWith('*') || t.startsWith('/*') ? '' : l;
-    });
+    const code = raw.map(stripLine);
     const markers: { line: number; key: string }[] = [];
     raw.forEach((l, i) => {
       for (const re of MARKERS) { const m = re.exec(l); if (m) { markers.push({ line: i, key: m[1] }); break; } }
@@ -109,7 +119,7 @@ const HISTORY =
   '  function. 2026-08-12, eleven days later, the reconciler destroyed customer\n' +
   '  sandbox sbx_01KZP370WDB8DGYNAQM1B875VR and its completed 4.87 GB backup by\n' +
   '  enqueueing sandbox.delete unconditionally. The customer lost a live\n' +
-  '  workspace and told us 30 hours later. Six paths still do this today.\n' +
+  '  workspace and told us 30 hours later. Four paths still do this today.\n' +
   '\n' +
   '  You have written the seventh. Before you add yourself to DESTROY_SITES:\n' +
   '    1. Can this row hold a completed backup? Then filter on RESTORABLE from\n' +
@@ -178,24 +188,49 @@ test("every 'restorable-checked' site actually consults the shared predicate", (
 test('the RESTORABLE predicate is defined exactly once', () => {
   // The 08-01 fix was a local const. A second copy anywhere is how "the sweep
   // kept it" and "restore would work" drift apart again.
+  //
+  // COMMENTS ARE STRIPPED, exactly as scan() strips them, and for the same
+  // reason: prose about the predicate is not a definition of it. #632's
+  // restore-from-backup doc comment quotes the predicate character-for-character
+  // ON PURPOSE — that quote is what documents the two halves and pins them to
+  // the SQL — and reading it as a second copy would make this guard demand the
+  // deletion of an accurate comment. What must stay unique is executable SQL.
   const copies = tsFiles(SRC_ROOT)
-    .filter((p) => /backup_s3_key IS NOT NULL AND .*backup_state = 'completed'/.test(readFileSync(p, 'utf8')))
+    .filter((p) => /backup_s3_key IS NOT NULL AND .*backup_state = 'completed'/
+      .test(stripComments(readFileSync(p, 'utf8'))))
     .map((p) => relative(SRC_ROOT, p));
   expect(copies, `the RESTORABLE predicate must live only in destruction.ts, found: ${copies.join(', ')}`)
     .toEqual(['destruction.ts']);
 });
 
+test("every 'never-held-data' site actually consults neverHeldData", () => {
+  // The same mutant as the 'restorable-checked' check above, for the label #634
+  // made true: relabel an UNSAFE path 'never-held-data' without gating the
+  // query. The proof lives in reconciler.ts's neverHeldData(), so a file
+  // claiming this label must call it.
+  for (const [key, entry] of Object.entries(DESTROY_SITES)) {
+    if (entry.safety !== 'never-held-data') continue;
+    const src = stripComments(readFileSync(join(SRC_ROOT, entry.file), 'utf8'));
+    expect(src.includes('neverHeldData('),
+      `DESTROY_SITES['${key}']: ${entry.file} is registered 'never-held-data' but never calls ` +
+      `neverHeldData() — the label claims a proof the code does not perform.` + HISTORY).toBe(true);
+  }
+});
+
 test('the unsafe paths are named, and the count only goes down', () => {
-  // Honesty check, and a ratchet. As of 2026-08-13, TEN registered sites cannot
-  // prove the row is unrecoverable — measured by this scan, not estimated. That
-  // number must never RISE: a new destructive path may be unsafe only if an old
-  // one was fixed first. The three sibling branches drive it down.
+  // Honesty check, and a ratchet. This started at TEN when the registry was
+  // written. #634 (no destruction without proof) then landed and took it to
+  // FOUR: it deleted the stale-backup-failover and restore-exhausted tombstones
+  // outright, and gated provisioning-terminal, stuck-start and coldboot on
+  // neverHeldData. The bound is lowered to match, because a ratchet left at its
+  // old value is not a ratchet — it silently re-permits six paths that no longer
+  // exist. Measured by this scan, not estimated; it must never RISE.
   const unsafe = Object.entries(DESTROY_SITES).filter(([, e]) => e.safety === 'UNSAFE');
   expect(unsafe.length,
     `unsafe destructive paths: ${unsafe.map(([k]) => k).join(', ')}\n` +
     `  This ratchet went UP. A new path that cannot prove the row is unrecoverable\n` +
     `  is the 2026-08-12 incident happening again — fix an existing one first.` + HISTORY,
-  ).toBeLessThanOrEqual(10);
+  ).toBeLessThanOrEqual(4);
   for (const [key, e] of unsafe) {
     expect(e.why.includes('Tracked on'), `DESTROY_SITES['${key}'] is UNSAFE but names no owning branch`).toBe(true);
   }

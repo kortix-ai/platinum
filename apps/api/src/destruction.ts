@@ -62,6 +62,19 @@ export const RESTORABLE = restorable();
 export type Safety =
   /** The statement filters on RESTORABLE — the 08-01 fix, applied. */
   | 'restorable-checked'
+  /**
+   * Gated on reconciler.ts's neverHeldData(row): started_at, backup_s3_key,
+   * archive_s3_key and snap_refs_rootfs_key are ALL null.
+   *
+   * This is not a weaker cousin of 'restorable-checked', it is strictly
+   * stronger, and the two are mutually exclusive by construction: RESTORABLE
+   * requires backup_s3_key IS NOT NULL, neverHeldData requires it NULL, so no
+   * row can satisfy both. A separate label rather than a reused one because the
+   * proof is a different predicate — calling it 'restorable-checked' would send
+   * the next reader to destruction.ts looking for a RESTORABLE filter that is
+   * not there.
+   */
+  | 'never-held-data'
   /** The row's own owner asked for this (a user-facing DELETE). */
   | 'user-requested'
   /** A CP-owned row (probe / snapshot builder). Never a customer's, never backed up. */
@@ -145,35 +158,11 @@ export const DESTROY_SITES = {
        + 'decision rather than making one — but it is the write that made the 08-12 row vanish, and it '
        + 'checks nothing. Tracked on fix/no-destruction-without-proof.',
   },
-  'reconciler-stale-backup-failover': {
-    file: 'reconciler.ts', sites: 1, safety: 'UNSAFE',
-    why: 'UNFIXED. Host lost + backup older than 1.5× the interval → failed-start + deleted_at. The row is '
-       + 'RESTORABLE by definition (that is what the staleness test read); refusing to auto-restore stale '
-       + 'bytes is right, hiding the row and starting the 30-day purge clock is not. '
-       + 'Tracked on fix/purge-and-alert-restorable.',
-  },
   'reconciler-auto-delete-days': {
     file: 'reconciler.ts', sites: 2, safety: 'UNSAFE',
     why: 'UNFIXED. auto_delete_days retention: archived for N days → deleted_at + sandbox.delete. The org '
        + 'configured the policy, but the policy was written about the ARCHIVE, and it purges a live S3 '
        + 'BACKUP with it. Tracked on fix/purge-and-alert-restorable.',
-  },
-  'reconciler-provisioning-terminal': {
-    file: 'reconciler.ts', sites: 2, safety: 'UNSAFE',
-    why: 'UNFIXED. A row stuck in provisioning whose creating cmd went terminal → deleted_at + sandbox.delete. '
-       + "CREATE_OPS includes restore_from_backup, so this fires on rows that hold a completed backup BY "
-       + 'CONSTRUCTION. Tracked on fix/no-destruction-without-proof.',
-  },
-  'reconciler-stuck-start-failed-cmd': {
-    file: 'reconciler.ts', sites: 1, safety: 'UNSAFE',
-    why: 'UNFIXED. starting/resuming with a failed driving cmd → failed-start + sandbox.delete. The in-place '
-       + "restore case was carved out in 2026-06-14 ('data intact, no delete'); the BACKUP case was not. "
-       + 'Tracked on fix/no-destruction-without-proof.',
-  },
-  'reconciler-stuck-start-guest-dead': {
-    file: 'reconciler.ts', sites: 1, safety: 'UNSAFE',
-    why: 'UNFIXED. Same reap via the guest-dead ping branch. This is the "reconcile stuck-starting" path named '
-       + 'in the 08-12 write-up. Tracked on fix/no-destruction-without-proof.',
   },
   'reconciler-archive-source-gone': {
     file: 'reconciler.ts', sites: 1, safety: 'UNSAFE',
@@ -187,16 +176,31 @@ export const DESTROY_SITES = {
        + 'is the step that converts ANY tombstone (however wrongly minted upstream) into an irreversible '
        + 'on-disk purge. Tracked on fix/no-destruction-without-proof.',
   },
-  'reconciler-restore-exhausted': {
-    file: 'reconciler.ts', sites: 1, safety: 'UNSAFE',
-    why: 'UNFIXED. restore_from_backup exhausted its hosts → failed-start + deleted_at. Every row it touches has '
-       + 'a completed backup by definition, and tombstoning it is what puts the backup out of reach of a retry. '
-       + 'Tracked on fix/restore-reaches-tombstoned.',
+
+  // ── SAFE: the row provably never held data (#634) ─────────────────────────
+  // These three were UNSAFE when this registry was written on 2026-08-13. #634
+  // landed the same day and gated every one of them on neverHeldData(), so the
+  // honest label changed under the branch. That is the guard working: the
+  // allowlist is a claim about the source, and the source moved.
+  'reconciler-provisioning-terminal': {
+    file: 'reconciler.ts', sites: 1, safety: 'never-held-data',
+    why: 'A row stuck in provisioning whose creating cmd went terminal. CREATE_OPS includes '
+       + 'restore_from_backup, so this DOES fire on rows holding a completed backup — but #634 made the '
+       + 'sandbox.delete conditional on neverHeldData(row), and the deleted_at stamp is gone entirely. A row '
+       + 'with a backup now keeps its artifacts and only its capacity is released.',
+  },
+  'reconciler-stuck-start-reap': {
+    file: 'reconciler.ts', sites: 1, safety: 'never-held-data',
+    why: 'The 08-12 path itself, and the one entry point for both branches that used to reach it (failed '
+       + 'driving cmd, and guest-dead ping). #634 collapsed them into releaseAndMaybeReap(), which releases '
+       + 'capacity always and enqueues sandbox.delete only when neverHeldData(row). One chokepoint instead of '
+       + 'two call sites is why this is now a single registry entry.',
   },
   'reconciler-coldboot-exhausted': {
-    file: 'reconciler.ts', sites: 1, safety: 'UNSAFE',
-    why: 'UNFIXED. Cold-boot budget spent → deleted_at "so it stops being rescanned". A boot that failed on N '
-       + 'hosts says nothing about whether the box has a backup. Tracked on fix/no-destruction-without-proof.',
+    file: 'reconciler.ts', sites: 1, safety: 'never-held-data',
+    why: 'Cold-boot budget spent. The tombstone that stopped the rescan is now spread by neverHeldData(row); '
+       + 'bootFailedHosts is stamped either way, so the row stops being rescanned via the >= maxAttempts test '
+       + 'without needing the tombstone at all.',
   },
 } as const satisfies Record<string, Site>;
 
