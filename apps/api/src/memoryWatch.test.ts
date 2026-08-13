@@ -8,6 +8,8 @@
 // Run this file on its own (CI: xargs -n1 bun test).
 
 import { test, expect } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { decideMemoryLevel, type MemoryLevel } from './memoryWatch';
 
 const GB = 1024 ** 3;
@@ -77,4 +79,42 @@ test('the thresholds sit BELOW the wall, not at it', () => {
 test('the incident shape: 15.8 GB against a 16 GB node reads as critical', () => {
   expect(decideMemoryLevel({ usedBytes: 15.8 * GB, limitBytes: 16 * GB, prevLevel: 'ok' }))
     .toEqual({ level: 'critical', announce: true });
+});
+
+// The alert must not promise a recovery that does not exist.
+//
+// Found 2026-08-13. The message said "At 'critical' this process drains itself
+// and systemd restarts it". That drain was removed and never replaced, and the
+// promise outlived it: `'critical'` appears in exactly two places in this file —
+// the threshold comparison and the message string. NOTHING consumes the level.
+//
+// It cost real time. Across a day of cp.memory.pressure pages, every recovery
+// came from an operator restarting the CP by hand, while the message said to
+// expect self-healing — which is a reason to WAIT rather than act. An alert that
+// tells you not to act during an incident is worse than one that says nothing.
+//
+// What actually happens: cgroup OOM kill at MemoryMax=6G (OOMPolicy=kill),
+// Restart=always brings it back. The node is safe; in-flight requests are
+// DROPPED, not drained.
+const WATCH_SRC = readFileSync(join(import.meta.dir, 'memoryWatch.ts'), 'utf8');
+
+test('the memory alert does not promise a self-drain', () => {
+  expect(WATCH_SRC).not.toContain('drains itself');
+});
+
+test('the memory alert says an operator must act', () => {
+  expect(WATCH_SRC).toMatch(/NOTHING RECOVERS THIS AUTOMATICALLY|operator must act/);
+});
+
+test("nothing BRANCHES on 'critical', so the message must not imply recovery", () => {
+  // The point is not how often the word appears — this file's own message
+  // quotes it several times. The point is that no code ACTS on it. If a real
+  // drain is ever implemented this SHOULD fail: that is the signal to restore
+  // the promise, and to make it true this time.
+  const code = WATCH_SRC.split('\n')
+    .filter((l) => !l.trim().startsWith('//'))
+    .filter((l) => !/^\s*`/.test(l))          // drop template-literal message lines
+    .join('\n');
+  expect(code).not.toMatch(/===\s*'critical'/);
+  expect(code).not.toMatch(/level\s*===\s*'critical'|case\s+'critical'/);
 });

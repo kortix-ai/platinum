@@ -238,8 +238,14 @@ export function startMemoryWatch(): void {
           'cp.memory.pressure',
           `control plane memory at ${gb(m.usedBytes)} of its ${gb(m.limitBytes)} cgroup limit ` +
             `(${Math.round((m.usedBytes / m.limitBytes) * 100)}%), heapUsed ${gb(heap.heapUsed)}. ` +
-            `At 'critical' this process drains itself and systemd restarts it; the node is not at ` +
-            `risk. TRIAGE, in this order — (1) heapUsed vs rss on the [mem] lines: if heapUsed stays ` +
+            `NOTHING RECOVERS THIS AUTOMATICALLY — an operator must act. This message used to ` +
+            `promise a self-drain at 'critical'; that drain was removed and never replaced, and the ` +
+            `promise outlived it (found 2026-08-13). 'critical' is computed and logged, and no code ` +
+            `consumes it: grep "'critical'" in memoryWatch.ts returns the threshold and this string, ` +
+            `nothing else. What actually happens is the cgroup OOM killer takes this unit at ` +
+            `MemoryMax=6G and Restart=always brings it back (OOMPolicy=kill) — so the NODE is safe, ` +
+            `but in-flight requests are DROPPED, not drained. A restart is what clears it: measured ` +
+            `2026-08-13, rss 5.55 GB -> 0.12 GB. TRIAGE, in this order — (1) heapUsed vs rss on the [mem] lines: if heapUsed stays ` +
             `FLAT while rss climbs, the growth is NATIVE (allocator arenas), not JS objects, and no ` +
             `amount of JS-side queue bounding will fix it; (2) 'inFlight' on the same line: the ` +
             `2026-08-09 climb ran at inFlight=0-1 against a database with ZERO queries in ` +
