@@ -1793,7 +1793,23 @@ func reapStaleVM(sandboxID string) {
 	if hadGpus {
 		releaseGPUs(bdfs)
 	}
-	_ = os.RemoveAll(v.jailDir)
+	// THE JAIL DIR IS NOT OURS TO DELETE. `stale` is owned − live, and the CP
+	// computes `live` as state NOT IN ('deleted','failed-start') — so every row
+	// the control plane MARKS failed-start without deleting arrives here, and
+	// this line then removed the customer's rootfs, snapshots and local backup.
+	// That is what silently undid #606: the host-loss path deliberately stopped
+	// tombstoning so the disk would survive an unreachable host, and the moment
+	// that host came back and heartbeated, this reap destroyed exactly the data
+	// the fix existed to keep. The comment on the CP side ("only the VM gets
+	// reaped") was wrong about its own blast radius.
+	//
+	// Killing the process is the resource half and stays. Deleting the disk is
+	// the data half and belongs to reapDisk, which is the only path carrying the
+	// CP's proof: its keep-set (hosts.ts) holds every row whose deleted_at is
+	// NULL, plus in-flight migrations, replicas and unarchives. A genuinely
+	// deleted sandbox is handed to reapDisk within 30 minutes of its tombstone,
+	// so this leaks a jail dir for at most that long — bounded, and paid in disk
+	// rather than in someone's work.
 }
 
 // Long-poll tuning for command pickup.

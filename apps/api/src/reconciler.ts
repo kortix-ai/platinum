@@ -214,6 +214,57 @@ const TERMINAL_STATUS_SQL = sql`('done','failed','timeout','cancelled')`;
 // a live migration).
 const LIFECYCLE_OPS_SQL = sql`('sandbox.stop','sandbox.start','sandbox.resume','sandbox.resize_boot','sandbox.clone','sandbox.restore')`;
 
+// The subset of LIFECYCLE_OPS that can put a row into 'starting'/'resuming'.
+// Everything else in that list is a STOP, and a row in 'starting' whose latest
+// lifecycle command is a stop has no start in existence to be stuck in.
+// See reconcileStuckTransitions for the 2026-08-12 deletion this encodes.
+export const START_OPS = new Set(['sandbox.start', 'sandbox.resume', 'sandbox.resize_boot', 'sandbox.clone', 'sandbox.restore']);
+
+// ── PROOF, NOT SUSPICION ────────────────────────────────────────────────────
+// #606 ("a host going quiet must not schedule the destruction of intact customer
+// data") generalised, after 2026-08-13: automation may FREE RESOURCES on
+// suspicion; it may only DESTROY DATA on proof. The asymmetry is the argument —
+// a retained jaildir costs disk, a deleted sandbox costs the customer their work.
+//
+// The only proof available to the CP that destroying a row costs nothing is that
+// the row never held anything: it never booted AND nothing was ever captured off
+// it. Anything else — a stale backup, an unreachable host, a command our own
+// visibility timer force-failed — is suspicion, and every one of them was
+// observed being read as proof. So this is the gate on stamping deleted_at and
+// on enqueueing sandbox.delete (host-side removeSandboxLocalArtifacts unlinks
+// vms/, snapshots/, snap-upload/, archive/<id>.tar.zst and backups/<id>.tar.zst).
+const NEVER_HELD_DATA_SQL = sql`(started_at IS NULL AND backup_s3_key IS NULL AND archive_s3_key IS NULL AND snap_refs_rootfs_key IS NULL)`;
+/** Row-level twin of NEVER_HELD_DATA_SQL. Columns must be SELECTed snake_case. */
+export function neverHeldData(row: {
+  started_at?: unknown; backup_s3_key?: unknown; archive_s3_key?: unknown; snap_refs_rootfs_key?: unknown;
+}): boolean {
+  return row.started_at == null && row.backup_s3_key == null
+    && row.archive_s3_key == null && row.snap_refs_rootfs_key == null;
+}
+
+// The marks that mean "we released the resource on suspicion" — every automation
+// path that now stops short of destroying. restorePhantomReaped walks these back
+// (req. 4: a destructive-turned-retentive path with no walk-back is just a slower
+// deletion). Kept as one list so a new mark cannot silently escape the recovery.
+const RECOVERABLE_MARKS_SQL = sql`(
+     s.error_message LIKE 'reaped: VM not in host ownedSandboxes%'
+  OR s.error_message LIKE 'host hardware unreachable%'
+  OR s.error_message LIKE 'backup too stale to restore%'
+)`;
+
+// Bound on what "keep the data" retains. failed-start rows that never held data
+// keep the 24 h TTL below; rows that DID hold data are retained until the same
+// 30-day horizon the tombstone sweep already uses — not a new number — and no
+// more than FAILED_START_KEEP_MAX of them at once, oldest destroyed first.
+// Derivation, measured 2026-08-13 against the sandbox_deletions ledger (#604,
+// covering 2026-08-01→2026-08-13): 74 automation-caused tombstones in 13 days =
+// 5.7/day, so 30 days of retention is ~171 rows. 200 is the round number above
+// that. Prod currently holds 0 failed-start rows, so this starts from empty.
+// Exhaustion warns at half the cap, BEFORE anything is destroyed, and again per
+// row when the bound finally drops one.
+const FAILED_START_KEEP_DAYS = 30;
+const FAILED_START_KEEP_MAX = 200;
+
 // Per-sandbox consecutive-failure counter so a single transient ping miss
 // doesn't trip a reconcile.
 const phantomMisses = new Map<string, number>();
@@ -889,11 +940,16 @@ async function cycle(): Promise<void> {
         // our SELECT and this UPDATE, the AND last_backup_at filter fails
         // and the row is left alone — the next cycle will see fresh data
         // and take the regular failover path.
+        //
+        // NO deleted_at — the same correction #606 made to the sibling branch
+        // below, which this one was missed by. "The backup is stale" is a fact
+        // about S3, not about the host: the rootfs is sitting on the unreachable
+        // machine, intact, and a stale backup is strictly MORE data than none.
+        // Tombstoning it deleted both copies the moment the host came back.
         const upd = await db.execute(sql`
           UPDATE ${sandboxes}
              SET state = 'failed-start',
-                 error_message = ${`backup too stale to restore (last completed ${lastBackup ? Math.floor(ageMs / 60_000) + ' min ago' : 'never'}, interval=${row.backup_interval_min} min)`},
-                 deleted_at = NOW(),
+                 error_message = ${`backup too stale to restore (last completed ${lastBackup ? Math.floor(ageMs / 60_000) + ' min ago' : 'never'}, interval=${row.backup_interval_min} min) — disk left INTACT on that host, backup still in S3`},
                  stopped_at = NOW()
            WHERE id = ${sbxId}
              AND state IN ('running', 'starting', 'resuming')
@@ -1533,14 +1589,65 @@ async function cycle(): Promise<void> {
     // heartbeat phantom reapers) deliberately leave deleted_at NULL so the
     // row stays visible — they age out here via the stopped_at the reap
     // stamped. created_at backstop for legacy rows with neither.
+    //
+    // THIS IS THE AMPLIFIER, and it is why #606 never actually saved anything.
+    // Every non-destructive mark above deliberately leaves deleted_at NULL so the
+    // row stays visible and the disk stays kept by reapDisk — and then this
+    // statement HARD-DELETED it 24 h later, at which point the row is gone, so no
+    // walk-back can find it and reapDisk's keep-set no longer contains the id.
+    // The automatic recovery window (PHANTOM_RESTORE_WINDOW_MS) is 60 MINUTES; a
+    // human has 24 h and no notification. So a mark that "kept the data" was a
+    // deletion on a one-day delay.
+    //
+    // Split by the same proof: rows that never held data keep the 24 h TTL (they
+    // are the accumulation this TTL was written for — failed creates). Rows that
+    // DID hold data are retained instead, BOUNDED so this is not a leak:
+    //   - by age: FAILED_START_KEEP_DAYS, the 30-day horizon the tombstone sweep
+    //     above already uses. Not a new number.
+    //   - by count: FAILED_START_KEEP_MAX, oldest destroyed first, so a runaway
+    //     marker cannot fill the fleet. Derivation is at the constant.
+    // Exhaustion is LOUD in both directions: a warn at half the cap (before
+    // anything is lost) and a per-row warn naming the S3 keys when the bound
+    // finally destroys a last copy, because that must never be silent.
     const reapedFailedStart = await db.execute(sql`
       DELETE FROM ${sandboxes}
        WHERE state = 'failed-start'
+         AND ${NEVER_HELD_DATA_SQL}
          AND COALESCE(deleted_at, stopped_at, created_at) < NOW() - (${failedStartTTL} || ' hours')::INTERVAL
        RETURNING id
     `);
     if ((reapedFailedStart as any[]).length > 0) {
-      console.log(`[reconciler] purged ${(reapedFailedStart as any[]).length} failed-start rows (>${failedStartTTL}h)`);
+      console.log(`[reconciler] purged ${(reapedFailedStart as any[]).length} failed-start rows (>${failedStartTTL}h, never held data)`);
+    }
+    const keptWithData = await db.execute(sql`
+      SELECT count(*)::int AS n FROM ${sandboxes}
+       WHERE state = 'failed-start' AND deleted_at IS NULL AND NOT ${NEVER_HELD_DATA_SQL}
+    `) as any[];
+    const keptN = keptWithData[0]?.n ?? 0;
+    if (keptN >= FAILED_START_KEEP_MAX / 2) {
+      console.warn(`[reconciler] RETENTION PRESSURE: ${keptN}/${FAILED_START_KEEP_MAX} failed-start rows retained for their data. `
+        + `At the cap the OLDEST are destroyed with their disks — triage them.`);
+    }
+    const reapedWithData = await db.execute(sql`
+      DELETE FROM ${sandboxes}
+       WHERE id IN (
+         SELECT id FROM ${sandboxes} s
+          WHERE s.state = 'failed-start' AND NOT ${NEVER_HELD_DATA_SQL}
+            AND (COALESCE(s.deleted_at, s.stopped_at, s.created_at) < NOW() - (${FAILED_START_KEEP_DAYS} || ' days')::INTERVAL
+                 OR s.id NOT IN (
+                   SELECT id FROM ${sandboxes}
+                    WHERE state = 'failed-start' AND NOT ${NEVER_HELD_DATA_SQL}
+                    ORDER BY COALESCE(deleted_at, stopped_at, created_at) DESC
+                    LIMIT ${FAILED_START_KEEP_MAX}))
+       )
+       RETURNING id, org_id, backup_s3_key, archive_s3_key, snap_refs_rootfs_key
+    `) as any[];
+    for (const r of reapedWithData) {
+      // The row goes; the S3 objects deliberately do NOT get reaped here (unlike
+      // the 30-day tombstone sweep above), so these keys stay restorable by hand.
+      // Bounded by the same 30 d / 200 rows, which is what makes that affordable.
+      console.warn(`[reconciler] DROPPING RETAINED failed-start row ${r.id} (org=${r.org_id}): bound reached `
+        + `(${FAILED_START_KEEP_DAYS}d / ${FAILED_START_KEEP_MAX} rows). S3 objects KEPT — backup=${r.backup_s3_key ?? '-'} archive=${r.archive_s3_key ?? '-'} snap=${r.snap_refs_rootfs_key ?? '-'}`);
     }
 
     // sandbox_idempotency_keys: 24 h TTL. Gated to at most hourly on top of the
@@ -2931,8 +3038,24 @@ export async function reconcileDrainingHosts(): Promise<void> {
 // cmd (sandbox.create / restore_clone / restore_from_backup / fork) reached
 // a terminal status but the row never transitioned, the stateUpdate POST
 // from the host-agent was lost (or the cmd genuinely failed). Either way
-// mark failed-start, release capacity, and enqueue a sandbox.delete so any
-// stray CH process on the host gets reaped.
+// mark failed-start and release capacity.
+//
+// IT NO LONGER STAMPS deleted_at. 46 sandboxes died here in one week, and 16 of
+// the 16 whose command row survived were force-failed by OUR OWN timer — the
+// stuck-in_progress reaper (§3.1) writes status='failed' with the marker
+// "[reconcile: in_progress past visibility_timeout, host-agent crash?]", which
+// this pass then read through `l.status IN TERMINAL` as if the HOST had reported
+// a failure. It had not: the hosts finished those clones at 180-4161 s and posted
+// 'running' into a row that was already tombstoned, where the deleted-clobber
+// guard (hosts.ts) silently dropped it. Measured 2026-08-13 over 14 days of prod
+// host_commands: a SUCCESSFUL sandbox.create has taken up to 1987 s (p99 746 s)
+// and a successful restore_clone up to 865 s, so "terminal" here routinely means
+// "still working". A timer we set is not evidence about the host.
+//
+// The tombstone is what made that unrecoverable: deleted_at is what 404s every
+// route, what puts the id into reapDisk after 30 min, and what the 30-day purge
+// then hard-deletes along with the S3 archive/backup objects. Marking is enough
+// to free the capacity, which is all this pass ever needed to do.
 async function reconcileProvisioningRows(): Promise<void> {
   const flipped = await db.execute(sql`
     WITH latest AS (
@@ -2945,7 +3068,7 @@ async function reconcileProvisioningRows(): Promise<void> {
     UPDATE ${sandboxes} s
        SET state = 'failed-start',
            error_message = COALESCE(error_message, 'reconcile: creating cmd terminal, state never transitioned'),
-           deleted_at = NOW(), stopped_at = NOW()
+           stopped_at = NOW()
       FROM latest l
      WHERE s.id = l.sandbox_id
        AND s.state = 'provisioning'
@@ -2953,16 +3076,24 @@ async function reconcileProvisioningRows(): Promise<void> {
        AND (s.host_id IS NULL OR EXISTS (
              SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
        AND l.status IN ${TERMINAL_STATUS_SQL}
-    RETURNING s.id, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus
+    RETURNING s.id, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus,
+              s.started_at, s.backup_s3_key, s.archive_s3_key, s.snap_refs_rootfs_key
   `);
   for (const row of (flipped as any[])) {
-    if (row.host_id) {
-      await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
-      await enqueueHostCommand({
-        hostId: row.host_id, sandboxId: row.id,
-        op: 'sandbox.delete', payload: { sandboxId: row.id },
-      }).catch(() => {});
+    if (!row.host_id) continue;
+    await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+    // A spawn that never booted holds nothing of the customer's (measured over
+    // the same 14 days: every provisioning-path victim had started_at NULL and no
+    // backup), so reaping its half-built jaildir is garbage collection, not data
+    // loss. A row that DID hold data keeps its artifacts.
+    if (!neverHeldData(row)) {
+      console.warn(`[reconciler] provisioning ${row.id}: capacity released, host artifacts KEPT (row has data) — no sandbox.delete`);
+      continue;
     }
+    await enqueueHostCommand({
+      hostId: row.host_id, sandboxId: row.id,
+      op: 'sandbox.delete', payload: { sandboxId: row.id },
+    }).catch(() => {});
   }
   if ((flipped as any[]).length) {
     console.log(`[reconciler] propagated cmd-terminal → failed-start for ${(flipped as any[]).length} sandbox(es)`);
@@ -3029,9 +3160,16 @@ export async function restorePhantomReaped(): Promise<void> {
        AND s.backup_state = 'completed'
        AND s.backup_s3_key IS NOT NULL
        AND s.last_backup_at IS NOT NULL
-       -- The reaper's own marker. Scoped to it on purpose: a boot that FAILED is
-       -- not a healthy box that lost its host, and restoring one would loop.
-       AND s.error_message LIKE 'reaped: VM not in host ownedSandboxes%'
+       -- The marks that mean "we freed the resource on suspicion" — one shared
+       -- list (RECOVERABLE_MARKS_SQL) rather than the single reaper string this
+       -- was scoped to. Every path that now stops short of destroying has to land
+       -- in a walk-back, or "we kept the data" is just a slower deletion: the
+       -- 2026-08-13 audit found the host-loss mark #606 introduced matched
+       -- NOTHING here, so those rows sat un-restorable until the 24 h TTL ate
+       -- them. Still excludes boot failures: a boot that FAILED is not a healthy
+       -- box that lost its host, and restoring one would loop. The staleness
+       -- re-check below is what keeps 'backup too stale' rows for an operator.
+       AND ${RECOVERABLE_MARKS_SQL}
        AND s.stopped_at > NOW() - (${PHANTOM_RESTORE_WINDOW_MS / 1000} || ' seconds')::INTERVAL
        -- One attempt per reap: re-armed when a later reap moves stopped_at.
        AND (s.metadata->>'autoRestoredAt' IS NULL
@@ -3260,6 +3398,7 @@ export async function reconcileStuckTransitions(): Promise<void> {
        ORDER BY sandbox_id, created_at DESC
     )
     SELECT s.id, s.host_id, s.state, s.cpu, s.ram_mb, s.disk_gb, s.gpus, l.status AS cmd_status, l.op AS cmd_op,
+           s.started_at, s.backup_s3_key, s.archive_s3_key, s.snap_refs_rootfs_key,
            (h.last_heartbeat IS NOT NULL AND h.last_heartbeat > NOW() - INTERVAL '90 seconds') AS host_fresh,
            (l.finished_at IS NOT NULL AND l.finished_at < NOW() - INTERVAL '3 minutes')        AS cmd_settled
       FROM ${sandboxes} s
@@ -3277,6 +3416,53 @@ export async function reconcileStuckTransitions(): Promise<void> {
   `) as any[];
   for (const row of rows) {
     const id: string = row.id;
+    // Freeing the resource and destroying the artifacts are two different acts,
+    // and this pass used to do both on the same evidence. Capacity always comes
+    // back (that is the mark's whole job); the sandbox.delete only goes out when
+    // the row PROVABLY never held data. Otherwise the jaildir stays — reapDisk
+    // keeps any row whose deleted_at is NULL — and the walk-back below can use it.
+    const releaseAndMaybeReap = async (why: string) => {
+      if (!row.host_id) return;
+      await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      if (neverHeldData(row)) {
+        await enqueueHostCommand({ hostId: row.host_id, sandboxId: id, op: 'sandbox.delete', payload: { sandboxId: id } }).catch(() => {});
+        return;
+      }
+      console.warn(`[reconciler] ${why} ${id}: capacity released, host artifacts KEPT (row has data) — no sandbox.delete`);
+    };
+    // THE 2026-08-12 DELETION. `latest` is the most recent lifecycle command by
+    // created_at — which is NOT the command driving this row's state, and the
+    // whole pass then reasons as if it were.
+    //
+    //   08-12 08:03:42  sandbox.stop  done      (Kortix parked it cleanly)
+    //   08-12 09:31:25  POST /start → row flips to 'starting', then the enqueue
+    //                   hits a read-only backend and 503s. NO start command exists.
+    //   08-12 09:31:33  this pass: latest lifecycle cmd = that 88-minute-old DONE
+    //                   stop → cmd_settled true (it measured the age of the STOP),
+    //                   pingInvm → guest-dead (correct: the box IS stopped) →
+    //                   failed-start + sandbox.delete. 8 seconds of "stuck".
+    //
+    // Both guards were adjacent to their names: "stuck" measured the stop's age,
+    // "guest dead" measured a correctly-stopped box. And the longer a sandbox sat
+    // safely parked, the MORE eligible for deletion it became.
+    //
+    // Fixed at the predicate: a driving command must be able to explain the state
+    // it is being read against. A completed stop is proof of the opposite of what
+    // this branch concludes — the rootfs is on disk, intact. So converge to what
+    // the last real command actually produced ('stopped'), never failed-start and
+    // never sandbox.delete. No releaseCapacity: a stopped row is dropped from host
+    // allocation by reconcileHostCapacity within 10 s (same as the restore branch).
+    //
+    // A FAILED stop lands here too, and 'stopped' may then understate a guest that
+    // is still alive. That drift is self-correcting (the row stays live to the
+    // host, so nothing reaps it, and the next /stop or /start re-drives it) and it
+    // is the cheap side of the trade this whole change is about.
+    if ((row.state === 'starting' || row.state === 'resuming') && !START_OPS.has(row.cmd_op)) {
+      const msg = `reconcile: ${row.state} with no start command in existence (latest lifecycle cmd is a ${row.cmd_status} ${row.cmd_op}) — reverted, data intact`;
+      await db.execute(sql`UPDATE ${sandboxes} SET state='stopped', error_message=COALESCE(error_message, ${msg}), stopped_at=NOW() WHERE id=${id} AND state IN ('starting','resuming')`);
+      console.log(`[reconciler] ${row.state} w/ no start cmd (last was ${row.cmd_status} ${row.cmd_op}) → stopped (data intact, no delete): ${id}`);
+      continue;
+    }
     // A FAILED start/resume command is AUTHORITATIVE: the boot didn't succeed, so
     // there's no guest to ping. The ping-truth-source path below would get
     // 'host-unreachable' (no VM exists) and `continue` — stranding the row in
@@ -3298,10 +3484,7 @@ export async function reconcileStuckTransitions(): Promise<void> {
         continue;
       }
       await db.execute(sql`UPDATE ${sandboxes} SET state='failed-start', error_message=COALESCE(error_message, ${msg}), stopped_at=NOW() WHERE id=${id} AND state IN ('starting','resuming')`);
-      if (row.host_id) {
-        await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
-        await enqueueHostCommand({ hostId: row.host_id, sandboxId: id, op: 'sandbox.delete', payload: { sandboxId: id } }).catch(() => {});
-      }
+      await releaseAndMaybeReap('failed start cmd');
       console.log(`[reconciler] ${row.state} w/ failed cmd (${row.cmd_status}) → failed-start (release capacity): ${id}`);
       continue;
     }
@@ -3359,12 +3542,14 @@ export async function reconcileStuckTransitions(): Promise<void> {
         await db.execute(sql`UPDATE ${sandboxes} SET state='stopped', error_message=COALESCE(error_message, ${msg}), stopped_at=NOW() WHERE id=${id} AND state='resuming'`);
         console.log(`[reconciler] stuck restore (guest dead) → stopped (data intact, no delete): ${id}`);
       } else {
+        // Reached only with a DONE start-class cmd (the START_OPS gate above) —
+        // a genuinely mid-start box whose guest never answered. "Guest dead" is
+        // still not "data worthless": the rootfs and the stop-snap it booted from
+        // are on that host. So the mark frees the capacity and the delete is
+        // proof-gated (releaseAndMaybeReap).
         const msg = `reconcile: stuck ${row.state}, guest dead`;
         await db.execute(sql`UPDATE ${sandboxes} SET state='failed-start', error_message=COALESCE(error_message, ${msg}), stopped_at=NOW() WHERE id=${id} AND state IN ('starting','resuming')`);
-        if (row.host_id) {
-          await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
-          await enqueueHostCommand({ hostId: row.host_id, sandboxId: id, op: 'sandbox.delete', payload: { sandboxId: id } }).catch(() => {});
-        }
+        await releaseAndMaybeReap('stuck start, guest dead');
         console.log(`[reconciler] stuck ${row.state} (guest dead) → failed-start: ${id}`);
       }
     }
@@ -3557,10 +3742,17 @@ async function reconcileRestoringFailures(): Promise<void> {
     if (failedHosts.length >= maxAttempts) {
       try {
         await db.transaction(async (tx) => {
+          // NO deletedAt. Three hosts failing one restore is far more often one
+          // bad S3 object / kernel / CAS condition than three independent
+          // verdicts on the data — and the backup this failed to restore is
+          // still sitting in S3, un-purged, which is the definition of "not
+          // worthless". Marking releases the capacity; the tombstone was what
+          // then 404'd /restore-from-backup and fed the 30-day S3 reaper, so the
+          // operator's one remaining lever was removed by the failure itself.
           await tx.update(sandboxes).set({
             state: 'failed-start',
-            errorMessage: `restore_from_backup exhausted ${failedHosts.length} hosts; last error: ${lastError}`,
-            deletedAt: new Date(),
+            errorMessage: `restore_from_backup exhausted ${failedHosts.length} hosts; last error: ${lastError}`
+              + ' (backup KEPT in S3 — retry with POST /v1/sandboxes/:id/restore-from-backup)',
             stoppedAt: new Date(),
             metadata: sql`COALESCE(metadata, '{}'::jsonb) || ${mdPatch}::jsonb`,
           }).where(eq(sandboxes.id, row.id));
@@ -3682,6 +3874,7 @@ async function reconcileFailedColdBoots(): Promise<void> {
     )
     SELECT s.id, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region, s.vsock_cid,
            s.template_id, s.env_vars, s.metadata, s.error_message,
+           s.started_at, s.backup_s3_key, s.archive_s3_key, s.snap_refs_rootfs_key,
            l.op AS cmd_op, l.error_message AS cmd_error
       FROM ${sandboxes} s
       JOIN latest l ON l.sandbox_id = s.id
@@ -3711,13 +3904,16 @@ async function reconcileFailedColdBoots(): Promise<void> {
     const mdPatch = JSON.stringify({ bootFailedHosts: failedHosts });
 
     if (failedHosts.length >= maxAttempts) {
-      // Budget spent — leave terminal, but stamp deleted_at so it stops being
-      // rescanned and surfaces as a clean terminal failure (capacity was
-      // already released when the host set failed-start; releasing again is a
-      // no-op guarded by the row already being terminal).
+      // Budget spent — leave terminal. The tombstone here is what stops the
+      // rescan, and it is only sound because this path is create-only: the row
+      // never booted. Kept proof-gated anyway (bootFailedHosts is stamped either
+      // way, so the row still stops being rescanned via the >= maxAttempts test)
+      // — a box that HAS an artifact is a box whose cold boot is not the whole
+      // story, and this is the one destructive verdict cheap enough to just not
+      // make.
       await db.update(sandboxes).set({
         errorMessage: `cold-boot exhausted ${failedHosts.length} host(s); last error: ${String(lastError).slice(0, 300)}`,
-        deletedAt: new Date(),
+        ...(neverHeldData(row) ? { deletedAt: new Date() } : {}),
         metadata: sql`COALESCE(metadata, '{}'::jsonb) || ${mdPatch}::jsonb`,
       }).where(and(eq(sandboxes.id, row.id), eq(sandboxes.state, 'failed-start'))).catch(() => {});
       recordHostEvent({

@@ -40,8 +40,24 @@ const POLICIES: Record<string, OpPolicy> = {
   // disk write or restore + guest-ready wait). 60 s was inside that
   // window — the reconciler reaped in-flight commands as "host-agent
   // crash" and the user saw spurious failed/failed-start transitions.
-  'sandbox.create':               { visibilityTimeoutS: 180, maxAttempts: 1 },
-  'sandbox.restore_clone':        { visibilityTimeoutS: 180, maxAttempts: 1 },
+  // RE-DERIVED FROM MEASUREMENT, 2026-08-13. The flat 180 s here was never a
+  // measured spawn duration — it was the lifecycle number above, reused. Over the
+  // preceding 14 days of prod host_commands: sandbox.create ran 1197 done with
+  // p50 4.0 s, p90 83.3 s, p99 746.4 s and a MAXIMUM SUCCESSFUL RUN OF 1987.1 s;
+  // restore_clone ran 12 done with p50 352.5 s and a maximum of 865.1 s. So the
+  // old deadline sat 11x below a duration we have repeatedly measured SUCCEEDING,
+  // and every command it cut was force-failed by us and read downstream as a host
+  // failure (reconcileProvisioningRows). 2400 s is the measured 1987 s worst
+  // success plus ~20% headroom.
+  //
+  // These are only the FLOOR: spawnVisibilityTimeoutS below sizes the real budget
+  // from the template's CAS bytes when the template has them. The floor is what
+  // legacy templates with no manifest get, and it is what 25 of the last 3 days'
+  // spawns actually ran under. The direction of the remaining error is chosen and
+  // unchanged: being late to call a dead agent dead costs a capacity hold in
+  // 'provisioning'; being early used to cost a running VM.
+  'sandbox.create':               { visibilityTimeoutS: 2400, maxAttempts: 1 },
+  'sandbox.restore_clone':        { visibilityTimeoutS: 2400, maxAttempts: 1 },
   // 180 s is the BASE for start, not the whole answer: enqueueHostCommand adds a
   // per-row allowance for the stop-snapshot clone this start may have to wait out
   // (loadAndResume fences on it — awaitSnapStaging, pause.go). See

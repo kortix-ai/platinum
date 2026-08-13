@@ -19,7 +19,7 @@ test("'sandbox.restore' is a tracked lifecycle op (stuck restores are reaped)", 
 
 test('the stuck-transition reaper reads the driving op (cmd_op) to branch on restore', () => {
   const i = SRC.indexOf('async function reconcileStuckTransitions');
-  const seg = SRC.slice(i, i + 4500);
+  const seg = SRC.slice(i, SRC.indexOf('\n}', i));  // function-bounded: fixed char spans expire
   expect(/op AS cmd_op/.test(seg), 'query must SELECT l.op AS cmd_op').toBe(true);
   expect(seg.includes("row.cmd_op === 'sandbox.restore'"),
     'reaper must branch on the restore op').toBe(true);

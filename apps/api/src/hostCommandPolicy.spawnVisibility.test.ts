@@ -68,12 +68,25 @@ describe('the deadline the incident needed', () => {
   });
 
   test('the flat table value split them — that constant WAS the outage', () => {
-    const flat = policyFor('sandbox.restore_clone').visibilityTimeoutS;
+    // 180 is written here as a HISTORICAL FACT, not read from the live table.
+    // It used to be read live, and on 2026-08-13 the table value moved to 2400
+    // (re-derived from the measured 1987 s worst SUCCESSFUL create) — at which
+    // point this test began asserting that a 352 s clone exceeded 2400 s and
+    // failed. A guard whose premise expired, which is the exact class the move
+    // was made to close. The claim being pinned is about the constant that was
+    // live during the incident.
+    const THE_FLAT_DEADLINE_THAT_SPLIT_THEM_S = 180;
     for (const ms of CLONES_REAPED_AS_A_CRASH_MS) {
-      expect(ms / 1000).toBeGreaterThan(flat);
+      expect(ms / 1000).toBeGreaterThan(THE_FLAT_DEADLINE_THAT_SPLIT_THEM_S);
     }
     for (const ms of CLONES_UNDER_THE_FLAT_DEADLINE_MS) {
-      expect(ms / 1000).toBeLessThan(flat);
+      expect(ms / 1000).toBeLessThan(THE_FLAT_DEADLINE_THAT_SPLIT_THEM_S);
+    }
+    // And the floor a CAS-less template still gets must now clear all of them,
+    // so the same split cannot be re-created by a template without a manifest.
+    const flat = policyFor('sandbox.restore_clone').visibilityTimeoutS;
+    for (const ms of CLONES_REAPED_AS_A_CRASH_MS) {
+      expect(flat, 'the flat floor must now cover the clones it used to reap').toBeGreaterThan(ms / 1000);
     }
   });
 

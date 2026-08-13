@@ -1384,8 +1384,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // unaffected so a partial roll-out can't reap everything.
     let phantoms: string[] = [];
     if (body.ownedSandboxes !== undefined) {
+      // SAME case-insensitive filter as the stale set above, and for the mirror-
+      // image reason. Here the filter runs on the side that reads a MISSING id as
+      // "the VM is gone": a lowercase-suffix sandbox (sbx_a4fork) the host DOES
+      // report was stripped here, so this pass saw it as unowned and reaped a
+      // live VM. Sanitising an input must never change what the input MEANS.
       const owned = (body.ownedSandboxes || []).slice(0, 2000)
-        .filter(s => /^sbx_[A-Z0-9]+$/.test(s));
+        .filter(s => /^sbx_[A-Za-z0-9_-]+$/.test(s));
       const ownedLit = owned.length ? `{${owned.join(',')}}` : '{}';
       const rows = await db.execute(sql`
         SELECT id FROM ${sandboxes}
