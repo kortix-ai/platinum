@@ -31,6 +31,13 @@ case "$2" in
   *) exit 2 ;;
 esac
 SH
+cat > "$TMP/bin/sysctl" <<'SH'
+#!/usr/bin/env bash
+# The installer derives bounded index/process limits from physical RAM. macOS
+# sandboxes may deny the real hw.memsize query, so keep this fixture explicit.
+[ "$1" = -n ] && [ "$2" = hw.memsize ] || exit 2
+printf '%s\n' 17179869184
+SH
 chmod +x "$TMP/bin/"*
 
 cat > "$TMP/cache-agent" <<'SH'
