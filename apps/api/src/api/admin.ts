@@ -852,6 +852,11 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                h.cpu_total, h.cpu_allocated, h.ram_total_mb, h.ram_allocated_mb,
                h.disk_total_gb, h.disk_allocated_gb,
                (h.metadata->>'cpu_used_pct')::float AS cpu_used_pct,
+               -- Measured host memory pressure. NULL until the agent on that
+               -- host rolls, and NULL must render as "n/a" rather than 0 — the
+               -- whole point of showing it is that a host refused by the RAM
+               -- gate is otherwise indistinguishable from a healthy one here.
+               (h.metadata->>'mem_used_pct')::float AS mem_used_pct,
                (h.metadata->>'load1')::float AS load1,
                COALESCE((SELECT count(*)::int FROM host_events e
                           WHERE e.host_id = h.id
@@ -929,6 +934,17 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       : null;
     const cpu_used_pct_max = realCpuVals.length ? Math.max(...realCpuVals) : null;
 
+    // Same pair for MEASURED memory, and MAX is the one that matters: placement
+    // is refused per-host, so a fleet average stays comfortable while one host
+    // is already unplaceable. Both thresholds ride along so the UI can colour
+    // against the live knob instead of a hardcoded copy that drifts the first
+    // time an operator retunes it.
+    const realMemVals = hosts.map(h => h.mem_used_pct).filter(v => typeof v === 'number');
+    const mem_used_pct_avg = realMemVals.length
+      ? Math.round(realMemVals.reduce((a, v) => a + v, 0) / realMemVals.length)
+      : null;
+    const mem_used_pct_max = realMemVals.length ? Math.max(...realMemVals) : null;
+
     // Headroom: how many more "standard" 256MB-1c sandboxes fit cluster-wide
     // and per-host. Standard size is operator-tunable via env var.
     const std_ram_mb = parseInt(process.env.PT_STD_SANDBOX_RAM_MB ?? '256');
@@ -988,6 +1004,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         hosts_ready,
         cpu_total, cpu_allocated, cpu_pct,
         cpu_used_pct_avg, cpu_used_pct_max,
+        mem_used_pct_avg, mem_used_pct_max,
+        // The live refuse line hostHealthGate is actually enforcing, so the bar
+        // that says "refused" says it at the threshold in force right now.
+        mem_refuse_pct: cfgNumber(K.RAM_REFUSE_PCT),
         ram_total_mb, ram_allocated_mb, ram_pct,
         disk_total_gb, disk_allocated_gb,
         running_sbx,

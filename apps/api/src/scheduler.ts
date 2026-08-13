@@ -95,6 +95,12 @@ async function reconcileHostCapacity(): Promise<void> {
 // propagates without a redeploy.
 export const hostCpuRefusePct = (): number => cfgNumber(K.CPU_REFUSE_PCT);
 
+// The same idea for MEMORY, which until now had no measured guard at all — only
+// the accounting reserve (ramAllocRatio below). See the clause in
+// hostHealthGate() for the fail-open rationale and config.ts for the 90 default.
+// Read per-call, so an operator can retune it without a redeploy.
+export const hostRamRefusePct = (): number => cfgNumber(K.RAM_REFUSE_PCT);
+
 // Placement HEALTH gate — a host must pass ALL of these to receive new work.
 // Extends the cpu_used_pct refuse with the disk / load / cordon signals added
 // after the 2026-07-21 archive-storm, where cpu% alone (66.8%) let the scheduler
@@ -114,10 +120,21 @@ export const hostCpuRefusePct = (): number => cfgNumber(K.CPU_REFUSE_PCT);
 //     once refused a placement. Verified on prod 2026-08-03 — load1 populated
 //     on all three hosts, loadAvg1 NULL on all three.
 //   - cordoned: the reconciler set metadata.cordoned='true' (slow-boot / disk).
-// Thresholds are hardcoded on purpose (not operator knobs). Callers embed this
-// after their capacity/region/family predicates.
+//   - memory saturation: the MEASURED twin of ramAllocRatio. The ratio bounds
+//     PROMISES (ram_allocated_mb, declared guest RAM); this bounds what the host
+//     is really using — mem_used_pct = (1 - MemAvailable/MemTotal) × 100, page
+//     cache excluded. Before this, RAM was the only resource with an accounting
+//     ceiling and no measured backstop, which is why the ratio could not be
+//     raised: past it, nothing was watching. Threshold is the one operator knob
+//     here (overcommit.host_ram_refuse_pct, default 90) exactly as cpu% is.
+//     FAIL-OPEN at 0, deliberately NOT fail-closed at 100 like cpu_used_pct: the
+//     CP ships before the host-agents roll, so EVERY host omits mem_used_pct on
+//     day one. Fail-closed would empty the fleet the moment this deploys.
+// Thresholds are hardcoded on purpose (not operator knobs) except the two refuse
+// percentages. Callers embed this after their capacity/region/family predicates.
 export const hostHealthGate = () => sql`
         COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
+    AND COALESCE((metadata->>'mem_used_pct')::float, 0) < ${hostRamRefusePct()}
     AND COALESCE(proxy_reachable, true)
     AND COALESCE((1 - (metadata->'diskUsage'->>'fsAvailBytes')::float
                     / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) <= 90
@@ -489,6 +506,9 @@ export async function scheduleOnHost(
        -- onto a NAMED host the caller already chose (warm pool, migrate target),
        -- not a free choice among hosts, so the new-placement reserve must not
        -- block it. The reserve bounds where NEW work is offered, not this path.
+       -- hostHealthGate's MEASURED RAM refuse is absent here for the same
+       -- reason, and only that reason — it is an omission by decision, fenced
+       -- by a source guard in hostHealthGate.test.ts.
        AND (ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated) >= ${gpus}
@@ -560,6 +580,9 @@ export async function reserveCapacity(
        -- customer boxes the moment a host crossed the reserve line, and /start
        -- has no migrate fallback. The reserve bounds GROWTH (new placement), not
        -- peak; pt-vms.slice MemoryMax stays the backstop for this path.
+       -- hostHealthGate's MEASURED RAM refuse is out for the same reason: a host
+       -- at 91% memory must not turn /start of an already-stopped customer box
+       -- into a 503 with no fallback. It bounds GROWTH, not restarts.
        AND (ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated) >= ${gpus}

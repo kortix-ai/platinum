@@ -242,6 +242,19 @@ const HeartbeatBody = z.object({
   // 1.5 × 240-thread refuse). Optional forever: a host-agent that predates it
   // sends nothing, and absent must read as UNKNOWN, never as 0.
   ioPressurePct: z.number().min(0).max(100).optional(),
+  // Host MEMORY pressure, (1 - MemAvailable/MemTotal) × 100. The counterpart to
+  // cpuUsedPct, and the input to hostHealthGate's measured RAM refuse — the
+  // backstop RAM lacked while CPU and disk both had one.
+  //
+  // MemAvailable, never MemFree/"used": measured on prod ams-1 2026-08-13, 203
+  // GiB of its 377 GiB sat in reclaimable page cache, so the MemFree form reads
+  // 66.1% on a host that is really at 15.9%. Counting cache as used would make
+  // an idle host look nearly full — the same trap the retired per-sandbox
+  // `mem_used_mb` fell into (cgroup memory.current, cache included).
+  //
+  // Optional, and absent from every host until the agent rolls; the gate
+  // COALESCEs the missing key to 0 so an un-rolled fleet places as it does today.
+  memUsedPct: z.number().min(0).max(100).optional(),
   // Per-host template materialization snapshot. Sent every ~30s alongside
   // diskJailDirs (same cadence — both are bounded-cost dir walks). Stashed
   // into hosts.metadata so the admin dashboard's topology view can render
@@ -1040,7 +1053,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined) {
+    if (body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined) {
       const [cur] = await db.select({ md: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
       if (body.s3Configured !== undefined) md.s3Configured = body.s3Configured;
@@ -1079,6 +1092,24 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             });
       }
       if (body.cpuUsedPct  !== undefined) md.cpu_used_pct  = Math.round(body.cpuUsedPct  * 10) / 10;
+      // The key hostHealthGate READS is the key written here. Nothing in the type
+      // system ties those together, which is how the load1/loadAvg1 mismatch let
+      // a placement gate sit inert for months — pinned by a test in
+      // hostHealthGate.test.ts for this field too.
+      //
+      // THE `else delete` IS THE LOAD-BEARING HALF. Every other assignment in
+      // this block only ever writes, so a metric that STOPS being reported keeps
+      // its last value forever, and the 30-s freshness gate does not save us: a
+      // rolled-BACK agent still sends cpuUsedPct, so this branch is still
+      // entered and last_heartbeat still refreshes. Without the delete, a host
+      // that reported 92% during a spike and was then rolled back to diagnose
+      // would sit at 92% permanently — refused by hostHealthGate, fresh
+      // heartbeat, green dashboard, and no code path anywhere able to clear it.
+      // The precedent is five lines up: cgDecision.strip deletes for exactly
+      // this reason. A stale metric is worse than an absent one, and absent is
+      // already handled — the gate COALESCEs it to 0 and places.
+      if (body.memUsedPct !== undefined) md.mem_used_pct = Math.round(body.memUsedPct * 10) / 10;
+      else delete md.mem_used_pct;
       if (body.cpuStealPct !== undefined) md.cpu_steal_pct = Math.round(body.cpuStealPct * 10) / 10;
       if (body.loadAvg1    !== undefined) md.load1         = Math.round(body.loadAvg1    * 100) / 100;
       // Written under the name the cordon reads (reconciler.ts). The last time

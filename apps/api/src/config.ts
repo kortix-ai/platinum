@@ -322,6 +322,43 @@ export const REGISTRY: Record<string, CfgDef> = {
   // ── overcommit — read by scheduler.ts / status.ts. Default honors the
   // legacy PT_HOST_CPU_REFUSE_PCT env so existing deployments are unchanged.
   'overcommit.host_cpu_refuse_pct': { type: 'number', default: parseInt(process.env.PT_HOST_CPU_REFUSE_PCT ?? '85'), min: 1, max: 100, category: 'overcommit', description: 'Refuse new placement on a host whose measured cpu_used_pct exceeds this' },
+  // The MEASURED backstop RAM never had. CPU ships as a PAIR — an accounting
+  // ceiling (cpu_alloc_ratio) plus a measured refuse (host_cpu_refuse_pct) — and
+  // disk does too (disk_allocated_gb plus the 90% fsAvail hard-floor in
+  // hostHealthGate). RAM had only the accounting half (ram_alloc_ratio), so past
+  // that line nothing watched the real number; that asymmetry is precisely why
+  // the ratio could never be safely raised.
+  //
+  // mem_used_pct is (1 - MemAvailable/MemTotal) × 100. MemAvailable, NOT MemFree,
+  // and the margin is not subtle. Measured on prod 2026-08-13 by reading
+  // /proc/meminfo on all three hosts (fixtures in the host-agent's
+  // memusedpct_test.go are those exact captures):
+  //
+  //     host    this metric    a MemFree-based one
+  //     ams-1        15.9%                  66.1%
+  //     ams-2        13.8%                  87.8%
+  //     ams-3        10.8%                  48.3%
+  //
+  // ams-2 is the case that settles it: 300 GiB of its 377 GiB was page cache, so
+  // the MemFree form reads 87.8% — 2.2 points from this very threshold — on a
+  // host with 325 GiB genuinely available. Ship that number behind a refuse gate
+  // and the fleet stops taking work while nearly idle. Counting cache as used is
+  // the mistake the retired PER-SANDBOX `mem_used_mb` already made (cgroup
+  // memory.current with page cache included, which the note in main.go's
+  // cgroupResStatsFor records at 209% of a 2 GiB box under plain `dd`). Same
+  // trap, host scale.
+  //
+  // 90 rather than the CPU gate's 85 because the two pressures differ in kind. A
+  // host at 90% CPU is still serving and sheds the load itself as work completes;
+  // memory does not self-relieve, so the guard must fire before reclaim turns
+  // into swap or the OOM killer (SwapTotal is 0 on all three prod hosts, so
+  // there is no soft landing — measured the same day). Pulling it BELOW 90 would
+  // strand real capacity instead: MemAvailable already excludes everything
+  // reclaimable, so the 10% left at the threshold is 37.7 GiB of genuinely free
+  // memory on each 377 GiB host — several more guests' worth. At 10.8-15.9%
+  // today this gate is nowhere near firing, which is exactly the point of
+  // shipping it BEFORE the ratio moves.
+  'overcommit.host_ram_refuse_pct': { type: 'number', default: 90, min: 1, max: 100, category: 'overcommit', description: 'Refuse new placement on a host whose measured mem_used_pct — (1 - MemAvailable/MemTotal) × 100, so reclaimable page cache is NOT counted as used — exceeds this. The measured twin of ram_alloc_ratio, mirroring host_cpu_refuse_pct. 90 not 85 because memory pressure does not self-relieve, but MemAvailable already excludes reclaimable memory so a lower floor would strand capacity. FAILS OPEN: a host that never reports mem_used_pct stays placeable.' },
   // CPU allocation overcommit: a host may allocate cpu_total × this many vCPUs.
   // 1.0 = strict 1:1 (legacy). Sandboxes are mostly idle (waiting on the agent/
   // user), so packing more is safe — the measured-cpu guard above is the
@@ -640,6 +677,7 @@ export const K = {
   PLATINUM_FACTOR:  'pricing.platinum_target_factor',
   INFRA_COST_HOST_HR: 'pricing.infra_cost_per_host_hour_usd',
   CPU_REFUSE_PCT:   'overcommit.host_cpu_refuse_pct',
+  RAM_REFUSE_PCT:   'overcommit.host_ram_refuse_pct',
   CPU_ALLOC_RATIO:  'overcommit.cpu_alloc_ratio',
   RAM_ALLOC_RATIO:  'overcommit.ram_alloc_ratio',
   WARMPOOL_SPARE_MULT: 'warmpool.spare_multiplier',

@@ -121,3 +121,26 @@ test('pager renders a zero-row page as empty at every offset', () => {
   expect(webNext.includes('const empty = onPage === 0 ||'),
     'a stale nonzero offset with zero rows must not render an inverted range').toBe(true);
 });
+
+// The measured RAM gate's read surface. When placement is refused on memory the
+// admin panel is where an operator looks, and two things there are easy to get
+// wrong in ways nothing else catches:
+//
+//   - a missing metric rendered as 0%. Every host reports nothing until its
+//     agent rolls, and "0% used" reads as an idle host — the exact misreading
+//     the MemAvailable-based metric was chosen to avoid.
+//   - a hardcoded 90 for the refuse line. overcommit.host_ram_refuse_pct is
+//     live-tunable, so a literal here goes wrong the first time it is retuned
+//     and the bar stops meaning "the scheduler is refusing this host".
+test('admin surfaces measured host memory against the LIVE refuse threshold', () => {
+  expect(webNext.includes('h.memUsedPct'), 'the capacity host bars must read memUsedPct').toBe(true);
+  expect(webNext.includes('h.metadata?.mem_used_pct'), 'the host card must read mem_used_pct').toBe(true);
+  // NULL renders as n/a, never as a 0% bar.
+  expect(/const realMem = typeof h\.memUsedPct === 'number' \? h\.memUsedPct : null/.test(webNext),
+    'an unreported memUsedPct must become null, not 0').toBe(true);
+  // The threshold comes from the server (cluster.mem_refuse_pct), not a literal.
+  expect(webNext.includes('memRefusePct=${cc.mem_refuse_pct}'),
+    'the refuse threshold must be plumbed from capacity.json, not hardcoded').toBe(true);
+  expect(/realMem >= memRefusePct/.test(webNext),
+    'the "refused" state must compare against the live threshold').toBe(true);
+});

@@ -1850,6 +1850,7 @@ app.get('/metrics', async (c) => {
   const perHost = await db.execute(sqlExpr`
     SELECT id, public_ip, state, cpu_total, cpu_allocated, ram_total_mb, ram_allocated_mb,
            COALESCE((metadata->>'cpu_used_pct')::float, -1) AS cpu_used_pct,
+           COALESCE((metadata->>'mem_used_pct')::float, -1) AS mem_used_pct,
            COALESCE((metadata->>'load1')::float, -1)        AS load1,
            extract(epoch from now() - last_heartbeat)::int  AS hb_age_s
       FROM ${hostsT}
@@ -1858,6 +1859,15 @@ app.get('/metrics', async (c) => {
   const hostLines: string[] = [
     `# HELP aec_host_cpu_used_pct Live host CPU utilisation % from /proc/stat (host-agent heartbeat). -1 = no recent sample.`,
     `# TYPE aec_host_cpu_used_pct gauge`,
+  ];
+  // The MEASURED memory number the placement gate refuses on. Exported because
+  // the first refusal this gate causes has to be explainable from outside the
+  // DB: without it an operator sees an unplaceable host, a fresh heartbeat and
+  // no reason anywhere. -1 = the agent on that host predates the field, which is
+  // NOT the same as 0 and must not be graphed as an empty host.
+  const memLines: string[] = [
+    `# HELP aec_host_mem_used_pct Live host memory pressure %, (1 - MemAvailable/MemTotal)*100 from the host-agent heartbeat — reclaimable page cache is NOT counted as used. Placement is refused above overcommit.host_ram_refuse_pct. -1 = no recent sample.`,
+    `# TYPE aec_host_mem_used_pct gauge`,
   ];
   const allocLines: string[] = [
     `# HELP aec_host_cpu_alloc_ratio Declared vCPU / advertised vCPU (ticket utilization, 0-1)`,
@@ -1874,6 +1884,7 @@ app.get('/metrics', async (c) => {
   for (const r of perHost as any[]) {
     const lbl = `{host_id="${r.id}",ip="${r.public_ip}"}`;
     hostLines.push(`aec_host_cpu_used_pct${lbl} ${r.cpu_used_pct}`);
+    memLines.push(`aec_host_mem_used_pct${lbl} ${r.mem_used_pct}`);
     const ratio = r.cpu_total > 0 ? (r.cpu_allocated / r.cpu_total).toFixed(3) : '0';
     allocLines.push(`aec_host_cpu_alloc_ratio${lbl} ${ratio}`);
     loadLines.push(`aec_host_load1${lbl} ${r.load1}`);
@@ -1911,6 +1922,7 @@ app.get('/metrics', async (c) => {
     ...Object.entries(rateLimitCounters()).map(([reason, n]) => `platinum_ratelimit_denied_total{reason="${reason}"} ${n}`),
     ...Object.entries(authSemaphoreCounters()).map(([lane, n]) => `platinum_ratelimit_denied_total{reason="authsem_${lane}"} ${n}`),
     ...hostLines,
+    ...memLines,
     ...allocLines,
     ...loadLines,
     ...hbLines,

@@ -34,7 +34,7 @@ import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } fro
 import {
   schedule, scheduleOnHost, reserveCapacity, releaseCapacity,
   requiredSecretPolicyVForSandbox, writeWithVsockCid, isVsockCidCollision,
-  hostCpuRefusePct,
+  hostCpuRefusePct, hostRamRefusePct,
 } from '../scheduler';
 import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
@@ -5266,6 +5266,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // (vs the cold-cache cross-host path's ~190 s disk-bound fetch
         // measured 2026-05-28). Filter by capacity + freshness inline so
         // we never pick a saturated or lost replica.
+        //
+        // This picker HAND-ROLLS its health predicates instead of embedding
+        // hostHealthGate(), and the divergence is older than the memory gate:
+        // it has never checked disk-full, load1 or cordoned. That is a
+        // PRE-EXISTING gap, not something this branch introduced, and closing it
+        // means changing which hosts a cross-host resume will accept — a
+        // separate change with its own blast radius. What is NOT acceptable is
+        // shipping a memory refuse that this path can route straight around, so
+        // the memory clause is added below and the remaining three omissions are
+        // pinned by a source guard in hostHealthGate.test.ts. Anyone widening or
+        // narrowing this set has to edit that guard and say why.
         let sched: { hostId: string; vsockCid: number } | null = null;
         if (family) {
           const replicas = await db.execute(sqlExpr`
@@ -5282,6 +5293,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                AND (h.ram_total_mb   - h.ram_allocated_mb)   >= ${sbx.ramMb}
                AND (h.disk_total_gb  - h.disk_allocated_gb)  >= ${sbx.diskGb}
                AND COALESCE((h.metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
+               -- FAIL-OPEN (0), matching hostHealthGate and deliberately NOT the
+               -- fail-CLOSED 100 the cpu clause above uses. Fail-closed here
+               -- would make every replica ineligible until the whole fleet has
+               -- rolled, silently turning off replica-aware resume — the ~190 s
+               -- cold-fetch path would quietly become the only one.
+               AND COALESCE((h.metadata->>'mem_used_pct')::float, 0) < ${hostRamRefusePct()}
                AND COALESCE(h.proxy_reachable, true)
              ORDER BY h.cpu_allocated ASC, r.warmed_at DESC
              LIMIT 1

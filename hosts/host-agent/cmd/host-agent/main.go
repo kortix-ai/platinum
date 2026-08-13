@@ -1407,6 +1407,15 @@ func heartbeatLoop(ctx context.Context) {
 			if psi, ok := readIOPressure(); ok {
 				body["ioPressurePct"] = psi
 			}
+			// The RAM analogue, and for the same reason cpuUsedPct exists: it is
+			// the only signal that distinguishes "sold a lot of tickets"
+			// (ram_allocated vs ramAllocRatio) from "passengers actually flying".
+			// Same tick cadence and same cost — one float, one /proc read.
+			// Absent, never 0, when it can't be measured (see memUsedPctFrom).
+			// The CP reads it as metadata.mem_used_pct in hostHealthGate().
+			if pct, ok := readMemUsedPct(); ok {
+				body["memUsedPct"] = pct
+			}
 			if tick%6 == 0 {
 				if dirs := jailDirsNotInVMs(inMap); len(dirs) > 0 {
 					body["diskJailDirs"] = dirs
@@ -5641,6 +5650,93 @@ func parseIOPressureSome(s string) (float64, bool) {
 // cpu_used_pct, or 0 before the first heartbeat tick completes.
 func latestCPUUsedPct() float64 {
 	return float64(atomicCPUUsedPct.Load()) / 100.0
+}
+
+// readMemUsedPct is the RAM analogue of readCPUUsedAndStealPct, and it exists
+// because RAM is the one resource with an accounting ratio and NO measured
+// backstop. CPU has both (overcommit.cpu_alloc_ratio for the promises,
+// overcommit.host_cpu_refuse_pct for reality) and so does disk; RAM has only
+// ramAllocRatio(). That asymmetry is why the ratio can't safely be raised —
+// past it, nothing is watching. Measured on prod 2026-08-13: every host carries
+// ram_total_mb 386303, so the ratio's ceiling is 386303 × 0.8 = 309042 MB of
+// PROMISES; the fleet had sold 26.5-33.4% of that while really using 10.8-15.9%
+// of its RAM. The gap between those two numbers is what nothing could see.
+// Nothing here changes placement; it only makes the real number exist.
+//
+// (MemTotal - MemAvailable) / MemTotal, and the choice of MemAvailable is the
+// whole point. The retired per-sandbox mem_used_mb was wrong for counting page
+// cache as used (cgroup memory.current — see cgroupResStatsFor, 209% of a 2 GiB
+// box under plain `dd`); page cache is reclaimable and MemAvailable already
+// excludes it. Both numbers below come from real captured /proc/meminfo (see
+// memusedpct_test.go, captured 2026-08-13): on ams-1 this formula reads 15.9%
+// where a MemFree-based one reads 66.1%, and on ams-2, which was carrying
+// 300 GiB of page cache, it reads 13.8% where MemFree reads 87.8% — a hair
+// under the 90 refuse, on a host with 325 GiB genuinely available. Publish the
+// MemFree number behind a refuse threshold and a healthy fleet stops taking
+// work. Guest RAM does NOT hide in the cache term: it is Shmem (shared=on
+// memfd) and MemAvailable excludes Shmem, so a guest's touched pages count as
+// used exactly as they should.
+//
+// Overridden by tests so the unreadable-/proc case can be exercised for real
+// rather than asserted about. Not an env knob and not configurable at runtime.
+var meminfoPath = "/proc/meminfo"
+
+func readMemUsedPct() (float64, bool) {
+	b, err := os.ReadFile(meminfoPath)
+	if err != nil {
+		return 0, false
+	}
+	return memUsedPctFrom(string(b))
+}
+
+// memUsedPctFrom is split out so the formula is testable against captured
+// /proc/meminfo text instead of whatever the machine running the test has.
+//
+// Returns ok=false — the caller then OMITS the field rather than sending 0 —
+// when the file is unreadable or lacks MemAvailable. BE PRECISE ABOUT WHAT THAT
+// BUYS TODAY, BECAUSE IT IS LESS THAN IT LOOKS: the CP's clause is
+// COALESCE((metadata->>'mem_used_pct')::float, 0) < refuse, so an omitted field
+// and a reported 0 place IDENTICALLY. This is NOT a fail-closed handshake and
+// must not be read as one. The CP fails OPEN on purpose — it ships before the
+// agents roll, so on day one every host omits the field and a fail-closed
+// default would refuse the whole fleet (verified 2026-08-13: mem_used_pct is
+// NULL on all three prod hosts). Omitting is future-proofing: it keeps
+// "unmeasurable" distinguishable from "empty" in the row, so the CP can be
+// flipped to fail-closed later — the way cpu_used_pct already is — without the
+// agent having to change too.
+func memUsedPctFrom(meminfo string) (float64, bool) {
+	var total, avail int64
+	haveAvail := false
+	for _, line := range strings.Split(meminfo, "\n") {
+		switch {
+		case strings.HasPrefix(line, "MemTotal:"):
+			fmt.Sscanf(line, "MemTotal: %d kB", &total)
+		case strings.HasPrefix(line, "MemAvailable:"):
+			// Presence tracked separately from the value: a genuinely exhausted
+			// host reports MemAvailable: 0, and treating that as "missing" would
+			// drop the metric at the exact moment it matters most.
+			if n, _ := fmt.Sscanf(line, "MemAvailable: %d kB", &avail); n == 1 {
+				haveAvail = true
+			}
+		}
+	}
+	// No MemAvailable means a kernel older than 3.14. Approximating it from
+	// MemFree is precisely the bug this metric exists to avoid, so report
+	// nothing rather than a number we'd have to caveat.
+	if total <= 0 || !haveAvail {
+		return 0, false
+	}
+	pct := 100.0 * float64(total-avail) / float64(total)
+	// The CP's heartbeat schema bounds this to [0,100] and rejects the WHOLE
+	// beat outside it, so an out-of-range reading would cost us the host's
+	// entire heartbeat — ownedSandboxes and all — not just this one field.
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	return pct, true
 }
 
 // cgroupResStatsFor reads a VM's cgroup v2 cpu.stat (usage_usec) and

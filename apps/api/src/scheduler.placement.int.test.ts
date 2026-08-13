@@ -35,6 +35,13 @@ test('scheduler candidate gate keeps every load-bearing exclusion', () => {
     [/\(disk_total_gb - disk_allocated_gb\)\s*>=/, 'strict free-disk gate'],
     [/extract\(epoch from now\(\) - last_heartbeat\) < 30/, 'fresh-heartbeat (30s) gate'],
     [/COALESCE\(\(metadata->>'cpu_used_pct'\)::float, 100\)\s*</, 'fail-CLOSED cpu_used_pct saturation gate'],
+    // The MEASURED RAM backstop — the twin ram_alloc_ratio never had, and the
+    // reason the ratio could not be raised. Fail-OPEN (0) on purpose, unlike
+    // cpu%: the CP ships before the agents report the field, so a fail-closed
+    // default would refuse the entire fleet on deploy. Its behavioral proof runs
+    // the REAL rendered fragment in statusPlaceable.int.test.ts rather than the
+    // hand replica below, which deliberately has no second copy to drift.
+    [/COALESCE\(\(metadata->>'mem_used_pct'\)::float, 0\)\s*</, 'fail-OPEN mem_used_pct saturation gate'],
     [/COALESCE\(proxy_reachable, true\)/, 'reachability gate'],
     [/cpu_total \* \$\{cpuAllocRatio\(\)\} - cpu_allocated/, 'CPU overcommit via cpu_alloc_ratio'],
     // Match the CALL, not its argument text. Pinning `diskOverProvisionGate()`
@@ -253,6 +260,11 @@ dbTest('over-provision guard sums per-sandbox ceilings, charges the worst case f
 // The reserve is only as good as its config plumbing: no DB row must yield the
 // code default, and the registry bounds must keep an operator from setting a
 // value that would either disable the reserve silently or starve the fleet.
+//
+// max 1.0 means this knob CANNOT express overcommit — 1.0 is "no reserve", not
+// ">100% of RAM". Raising it past 1.0 is a separate, observed, config-only step
+// and must not ride along with the measured guard; adding the guard is what
+// makes that step survivable, not the step itself. Unchanged here on purpose.
 test('overcommit.ram_alloc_ratio defaults to the replica literal and stays bounded', () => {
   expect(cfgNumber(K.RAM_ALLOC_RATIO)).toBe(RAM_RATIO);   // defs-map fallback, no DB row
   const def = effectiveConfig().find((d) => d.key === K.RAM_ALLOC_RATIO)!;

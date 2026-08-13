@@ -12,6 +12,7 @@ import { PgDialect } from 'drizzle-orm/pg-core';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { hostHealthGate, diskOverProvisionGate } from './scheduler';
+import { cfgNumber, effectiveConfig, K } from './config';
 
 const render = (frag: any) => new PgDialect().sqlToQuery(frag).sql;
 
@@ -36,6 +37,136 @@ test('scheduler hostHealthGate refuses on disk + load + cordon (not just cpu%)',
   // Fail-OPEN on the new signals: a missing metric COALESCEs to a passing value,
   // so a metadata gap can never refuse the whole fleet (0 <= 90, 0 <= load cap).
   expect(s).toContain('COALESCE');
+});
+
+// The MEASURED RAM backstop. RAM was the only resource with an accounting
+// ceiling (ram_alloc_ratio) and nothing watching the real number — CPU has the
+// pair (cpu_alloc_ratio + host_cpu_refuse_pct) and disk has the pair
+// (disk_allocated_gb + the 90% fsAvail floor). That asymmetry is why the RAM
+// ratio could never be raised: past the ratio there was no observation at all.
+test('hostHealthGate refuses on MEASURED memory, fail-open on the un-rolled fleet', () => {
+  const s = render(hostHealthGate());
+  expect(s).toContain("metadata->>'mem_used_pct'");
+  // FAIL-OPEN at 0 — NOT fail-closed at 100 like cpu_used_pct. The CP ships
+  // before the hosts roll, so on day one EVERY host omits this key; a
+  // fail-closed COALESCE would refuse the entire fleet on deploy. This exact
+  // literal is the whole safety property, so assert the rendered form.
+  expect(s).toContain("COALESCE((metadata->>'mem_used_pct')::float, 0)");
+  expect(s).not.toContain("COALESCE((metadata->>'mem_used_pct')::float, 100)");
+  // Operator-tunable like the cpu twin (bound param, not a literal) so the
+  // threshold moves via admin config with no redeploy.
+  const params = new PgDialect().sqlToQuery(hostHealthGate()).params;
+  expect(params).toContain(cfgNumber(K.RAM_REFUSE_PCT));
+  expect(cfgNumber(K.RAM_REFUSE_PCT)).toBe(90);
+  const def = effectiveConfig().find((d) => d.key === K.RAM_REFUSE_PCT)!;
+  expect([def.min, def.max]).toEqual([1, 100]);   // same bounds as the cpu twin
+});
+
+// The measured RAM refuse is deliberately NOT on the pinned-host paths, and that
+// is a decision rather than an oversight: scheduleOnHost and reserveCapacity
+// back /start, /resize, /clone and /fork of a box that ALREADY lives on the
+// host, and /start has no migrate fallback — refusing there turns host memory
+// pressure into a 503 on an existing customer sandbox. Same call ram_alloc_ratio
+// already made (see the "Raw ceiling on purpose" comments). Fenced here so a
+// later "consistency" cleanup has to argue with it first.
+test('the measured RAM refuse gates NEW placement only, never the pinned-host paths', () => {
+  const SRC = readFileSync(join(import.meta.dir, 'scheduler.ts'), 'utf8');
+  const code = SRC.split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
+  // Exactly one USE, inside hostHealthGate — every consumer inherits it from
+  // there (candidate WHERE, /status), so there is no second copy to drift.
+  expect((code.match(/\$\{hostRamRefusePct\(\)\}/g) ?? []).length).toBe(1);
+  const gate = code.slice(code.indexOf('export const hostHealthGate'), code.indexOf('const WORST_CASE_ROOTFS_BYTES'));
+  expect(gate).toContain('hostRamRefusePct()');
+  // …and no hand-inlined copy on the pinned-host UPDATEs, the way cpu% has one.
+  const onHost = code.slice(code.indexOf('export async function scheduleOnHost'), code.indexOf('export async function releaseCapacity'));
+  expect(onHost.includes('mem_used_pct')).toBe(false);           // scheduleOnHost + reserveCapacity
+  expect(onHost.includes('hostCpuRefusePct()')).toBe(true);      // the cpu twin IS there — proves the slice is real
+});
+
+// Same contract as the load1 test below, for the memory key. This is the bug
+// class that let the load gate sit inert for months: a predicate reading a key
+// no writer sets is unconditionally true and looks perfectly healthy.
+test('the memory key the gate reads is the key the heartbeat writes', () => {
+  const readKey = render(hostHealthGate()).match(/metadata->>'([a-zA-Z0-9_]*mem[a-zA-Z0-9_]*)'/i)?.[1];
+  expect(readKey).toBeTruthy();
+  const hostsSrc = readFileSync(join(import.meta.dir, 'api', 'hosts.ts'), 'utf8');
+  const code = hostsSrc.split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
+  expect(code).toContain(`md.${readKey}`);
+  // …and the heartbeat must actually ACCEPT the field: a Zod schema that drops
+  // memUsedPct would leave the assignment above permanently unreachable.
+  expect(code).toContain('memUsedPct: z.number()');
+  expect(code).toContain('body.memUsedPct !== undefined ||');   // the metadata-branch presence gate
+});
+
+// THE ROLLBACK TRAP. hostMemMetric.int.test.ts proves this end-to-end against a
+// real heartbeat and a real DB, and that is the test that matters — but it SKIPS
+// when no Postgres is reachable, which is every laptop. This is the always-on
+// backstop for the one line it cannot afford to lose.
+//
+// Every other assignment in that metadata block only ever writes, so a metric
+// that STOPS being reported keeps its last value forever. Freshness does not
+// catch it: a rolled-BACK agent still sends cpuUsedPct, so the branch is still
+// entered and last_heartbeat still refreshes. A host that spiked to 92% and was
+// then rolled back would be refused by the gate permanently, with a green
+// dashboard and no code path able to clear it.
+test('a mem_used_pct that stops being reported is DELETED, not frozen', () => {
+  const hostsSrc = readFileSync(join(import.meta.dir, 'api', 'hosts.ts'), 'utf8');
+  const lines = hostsSrc.split('\n').filter((l) => !l.trim().startsWith('//'));
+  const i = lines.findIndex((l) => l.includes('md.mem_used_pct ='));
+  expect(i, 'the heartbeat must still write mem_used_pct').toBeGreaterThan(-1);
+  // Exact adjacency, not "a delete appears somewhere in the file": the clear has
+  // to be the else of THIS assignment, or a beat without the field silently
+  // leaves the stale value in place.
+  expect(lines[i + 1].trim()).toBe('else delete md.mem_used_pct;');
+  // The precedent, five lines above, that makes this the house pattern rather
+  // than a one-off: cgroupIsolationCordon already strips keys it stopped owning.
+  expect(hostsSrc).toContain('for (const k of cgDecision.strip) delete md[k]');
+});
+
+// DELTA PINNED, NOT CLOSED. The replica-aware cross-host resume target picker in
+// api/sandboxes.ts hand-rolls its health predicates instead of embedding
+// hostHealthGate(), and it has never checked disk / load / cordon. That gap
+// pre-dates this branch. What could NOT ship is a memory refuse the resume path
+// routes straight around — it picks a DIFFERENT host, so it is new placement by
+// any honest reading — so the memory clause was added there and the remaining
+// three omissions are pinned here. Any change to that set trips this test and
+// has to be argued for in writing.
+test('the replica resume picker carries the memory refuse and no silent extras', () => {
+  const src = readFileSync(join(import.meta.dir, 'api', 'sandboxes.ts'), 'utf8');
+  const code = src.split('\n').filter((l) => !l.trim().startsWith('//') && !l.trim().startsWith('--')).join('\n');
+  const i = code.indexOf('FROM sandbox_replicas r');
+  expect(i, 'the replica picker must still exist').toBeGreaterThan(-1);
+  const q = code.slice(i, code.indexOf('LIMIT 1', i));
+  // Present: the measured memory refuse, on the SHARED knob (not a literal 90,
+  // which would ignore an operator retune), and FAIL-OPEN — fail-closed here
+  // would make every replica ineligible until the whole fleet rolls, silently
+  // disabling replica-aware resume in favour of the ~190 s cold-fetch path.
+  expect(q).toContain('hostRamRefusePct()');
+  expect(q).toContain("COALESCE((h.metadata->>'mem_used_pct')::float, 0)");
+  expect(q).not.toContain("COALESCE((h.metadata->>'mem_used_pct')::float, 100)");
+  // Knowingly ABSENT. Adding any of these changes which hosts a cross-host
+  // resume accepts — a real improvement, but a separate change with its own
+  // blast radius. Deleting this expectation is how you declare you have made it.
+  for (const omitted of ['fsAvailBytes', 'load1', 'cordoned']) {
+    expect(q, `${omitted} is a KNOWN omission — update this pin if you close it`).not.toContain(omitted);
+  }
+});
+
+// A refusal nobody can explain is an outage report. The first time this gate
+// fires, the operator sees a host that takes no work, with a fresh heartbeat and
+// (before this) no memory number anywhere outside the hosts row. Both read
+// surfaces must carry it, and the ADMIN one must carry the live threshold too —
+// a hardcoded 90 in the UI goes wrong the moment the knob is retuned.
+test('mem_used_pct reaches /metrics and the admin capacity panel', () => {
+  const server = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8');
+  expect(server).toContain("(metadata->>'mem_used_pct')::float, -1");   // -1 = unreported, NOT 0
+  expect(server).toContain('aec_host_mem_used_pct');
+  expect(server).toContain('...memLines,');                            // actually emitted
+
+  const admin = readFileSync(join(import.meta.dir, 'api', 'admin.ts'), 'utf8');
+  expect(admin).toContain("(h.metadata->>'mem_used_pct')::float AS mem_used_pct");
+  expect(admin).toContain('mem_used_pct_max');
+  expect(admin).toContain('mem_refuse_pct: cfgNumber(K.RAM_REFUSE_PCT)');
 });
 
 // Fence for the OVER-PROVISION guard added after the 2026-07-21 prod host .121

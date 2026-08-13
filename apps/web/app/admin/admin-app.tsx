@@ -1017,6 +1017,7 @@ const HostCard = ({ h, onAction, newest, currentSet }) => {
     set.length ? !set.includes(h.agentVersion.replace(/^git:/, '')) && !set.includes(h.agentVersion)
                : !!newest && h.agentVersion !== newest);
   const realPct = h.metadata?.cpu_used_pct;
+  const realMem = h.metadata?.mem_used_pct;
   const stealPct = h.metadata?.cpu_steal_pct ?? 0;
   const [rolling, setRolling] = useState(false);
   // One-click roll: fire the health-gated deploy-hosts workflow for THIS host
@@ -1071,9 +1072,21 @@ const HostCard = ({ h, onAction, newest, currentSet }) => {
           <div class="h-1 mt-1 bg-zinc-900 flex"><div class=${`h-full ${realPct >= 85 ? 'bg-red-500' : realPct >= 60 ? 'bg-amber-500' : 'bg-emerald-500'}`} style=${{width:`${Math.max(0, realPct - stealPct)}%`}}/>${stealPct >= 1 && html`<div class="h-full bg-zinc-500" style=${{width:`${stealPct}%`}} title="hypervisor steal"/>`}</div>
         </div>`}
         <div>
-          <div class="flex justify-between text-zinc-500"><span><${MemoryStick} className="w-3 h-3 inline mr-1" strokeWidth=${1.5}/>ram</span><span class="tabular-nums">${(h.ramAllocatedMb/1024).toFixed(1)}/${(h.ramTotalMb/1024).toFixed(1)}g</span></div>
+          <div class="flex justify-between text-zinc-500"><span><${MemoryStick} className="w-3 h-3 inline mr-1" strokeWidth=${1.5}/>ram sold</span><span class="tabular-nums">${(h.ramAllocatedMb/1024).toFixed(1)}/${(h.ramTotalMb/1024).toFixed(1)}g</span></div>
           <div class="h-1 mt-1 bg-zinc-900"><div class="h-full bg-emerald-500" style=${{width:`${ramPct}%`}}/></div>
         </div>
+        ${/* MEASURED memory, the twin of "cpu real" above. Until this shipped the
+              card showed sold RAM and nothing else, so a host the scheduler was
+              refusing on memory looked identical to an idle one. Absent (agent
+              not yet rolled) hides the row rather than drawing a 0% bar. The
+              85/60 bands mirror the cpu bar above and are a WARNING, not the
+              refuse line — this card has no threshold plumbed to it; the
+              capacity tab is the one that draws the live gate. */
+          realMem != null && html`
+        <div>
+          <div class="flex justify-between text-zinc-500"><span><${MemoryStick} className="w-3 h-3 inline mr-1" strokeWidth=${1.5}/>ram real</span><span class="tabular-nums">${realMem.toFixed(0)}%</span></div>
+          <div class="h-1 mt-1 bg-zinc-900"><div class=${`h-full ${realMem >= 85 ? 'bg-red-500' : realMem >= 60 ? 'bg-amber-500' : 'bg-emerald-500'}`} style=${{width:`${realMem}%`}}/></div>
+        </div>`}
       </div>
 
       <div class="mt-3 flex items-center justify-between gap-2">
@@ -1929,7 +1942,7 @@ const Sparkline = ({ points }) => {
 // One horizontal RAM bar per host, sorted by % allocated. Color shifts amber
 // → red as we approach saturation so the operator's eye lands on the worst
 // host first.
-const HostBars = ({ hosts }) => {
+const HostBars = ({ hosts, memRefusePct }) => {
   if (!hosts?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">no live hosts</div>`;
   return html`
     <div class="space-y-2 p-2">
@@ -1940,11 +1953,25 @@ const HostBars = ({ hosts }) => {
         // host-agent on this box predates the cpu_used_pct field — fall back
         // gracefully (the bar just shows declared, like before).
         const realPct = typeof h.cpuUsedPct === 'number' ? h.cpuUsedPct : null;
+        // Actual host memory pressure, (1 - MemAvailable/MemTotal)*100. Same
+        // NULL-until-rolled contract as CPU, and NULL is shown as n/a: a 0 here
+        // would read as an empty host, which is exactly the misreading the
+        // metric was chosen to avoid.
+        const realMem = typeof h.memUsedPct === 'number' ? h.memUsedPct : null;
         const beat = h.lastHeartbeat && (Date.now() - new Date(h.lastHeartbeat).getTime() < 60_000);
         const ramColor  = ramPct  > 85 ? 'bg-red-500' : ramPct  > 70 ? 'bg-amber-500' : 'bg-emerald-500';
         const cpuColor  = cpuPct  > 85 ? 'bg-red-500' : cpuPct  > 70 ? 'bg-amber-500' : 'bg-zinc-400';
         const realColor = realPct == null ? 'bg-zinc-700'
                         : realPct > 85 ? 'bg-red-500' : realPct > 70 ? 'bg-amber-500' : 'bg-emerald-500';
+        // Coloured against the LIVE knob the scheduler is enforcing, not a
+        // hardcoded 90 — an operator who retunes overcommit.host_ram_refuse_pct
+        // must not be left reading a bar that turns red at the old line. Red
+        // here means the placement gate is refusing this host right now, which
+        // is the whole reason this column exists.
+        const memRefused = realMem != null && memRefusePct != null && realMem >= memRefusePct;
+        const memColor  = realMem == null ? 'bg-zinc-700'
+                        : memRefused ? 'bg-red-500'
+                        : memRefusePct != null && realMem > memRefusePct - 15 ? 'bg-amber-500' : 'bg-emerald-500';
         return html`
           <div key=${h.id} class="border border-zinc-900 p-2.5 bg-black/[0.02]">
             <div class="flex items-center justify-between mb-2 gap-3">
@@ -1958,10 +1985,14 @@ const HostBars = ({ hosts }) => {
                 <span class="text-[10px] text-zinc-600">${ageStr(h.lastHeartbeat)}</span>
               </div>
             </div>
-            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 sm:gap-3 text-[10px]">
+            <div class="grid grid-cols-1 sm:grid-cols-4 gap-2 sm:gap-3 text-[10px]">
               <div>
-                <div class="flex justify-between mb-1"><span class="text-zinc-500">RAM</span><span class="text-zinc-300 tabular-nums">${ramPct}% · ${(h.ramAllocatedMb/1024).toFixed(1)} / ${(h.ramTotalMb/1024).toFixed(1)} GiB</span></div>
+                <div class="flex justify-between mb-1"><span class="text-zinc-500">RAM sold</span><span class="text-zinc-300 tabular-nums">${ramPct}% · ${(h.ramAllocatedMb/1024).toFixed(1)} / ${(h.ramTotalMb/1024).toFixed(1)} GiB</span></div>
                 <div class="h-1.5 bg-zinc-900"><div class=${`h-full ${ramColor}`} style=${{width:`${ramPct}%`}}/></div>
+              </div>
+              <div>
+                <div class="flex justify-between mb-1"><span class="text-zinc-500">RAM real${memRefused ? html` <span class="text-red-400">· refused</span>` : ''}</span><span class="text-zinc-300 tabular-nums">${realMem == null ? '— · n/a' : `${realMem.toFixed(0)}% · gate ${memRefusePct ?? '—'}%`}</span></div>
+                <div class="h-1.5 bg-zinc-900"><div class=${`h-full ${memColor}`} style=${{width:`${realMem ?? 0}%`}}/></div>
               </div>
               <div>
                 <div class="flex justify-between mb-1"><span class="text-zinc-500">CPU sold</span><span class="text-zinc-300 tabular-nums">${cpuPct}% · ${h.cpuAllocated}/${h.cpuTotal}</span></div>
@@ -1990,6 +2021,8 @@ const CapacityView = ({ token, overview }) => {
   // Real CPU% averaged across hosts (from /proc/stat in heartbeat). Distinct
   // from `cpu_pct` (declared-vCPU / advertised), this measures actual saturation.
   const realCpu = cc.cpu_used_pct_avg;
+  const realMem = cc.mem_used_pct_avg;
+  const memPeak = cc.mem_used_pct_max;
   // Provisioning-in-flight — the one signal the old standalone dashboard carried
   // that capacity.json doesn't; folded in here from overview.json so nothing is
   // lost when that duplicate tab is removed.
@@ -2000,8 +2033,14 @@ const CapacityView = ({ token, overview }) => {
     <div class="space-y-3">
       <${RecBanner} rec=${recommendation} />
 
-      <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-2">
-        <${Stat} label="cluster RAM" value=${html`<span class=${pctColor(cc.ram_pct)}>${cc.ram_pct}%</span>`} sub=${`${(cc.ram_allocated_mb/1024).toFixed(0)} / ${(cc.ram_total_mb/1024).toFixed(0)} GiB`} />
+      <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-7 gap-2">
+        <${Stat} label="RAM sold"    value=${html`<span class=${pctColor(cc.ram_pct)}>${cc.ram_pct}%</span>`} sub=${`${(cc.ram_allocated_mb/1024).toFixed(0)} / ${(cc.ram_total_mb/1024).toFixed(0)} GiB`} />
+        ${/* The tile that did not exist: RAM was sold-only up here while CPU had
+              both, which is the same asymmetry the placement gate had. Headlines
+              the PEAK, unlike the CPU tile next to it — refusal is per-host, so
+              a fleet average stays calm while one host is already unplaceable,
+              and the peak is the number that predicts the first refusal. */''}
+        <${Stat} label="RAM real"    value=${html`<span class=${pctColor(memPeak)}>${memPeak == null ? '—' : `${Math.round(memPeak)}%`}</span>`} sub=${memPeak == null ? 'host-agent has no mem_used_pct' : `busiest host · avg ${realMem ?? '—'}% · gate ${cc.mem_refuse_pct ?? '—'}%`} />
         <${Stat} label="CPU sold"    value=${html`<span class=${pctColor(cc.cpu_pct)}>${cc.cpu_pct}%</span>`} sub=${`${cc.cpu_allocated} / ${cc.cpu_total} vCPU sold`} />
         <${Stat} label="CPU real"    value=${html`<span class=${pctColor(realCpu)}>${realCpu == null ? '—' : `${realCpu}%`}</span>`} sub=${realCpu == null ? 'host-agent <heartbeat-old' : `peak ${cc.cpu_used_pct_max ?? '—'}%`} />
         <${Stat} label="hosts"        value=${cc.hosts_total} sub=${`${cc.hosts_ready} ready`} />
@@ -2011,7 +2050,7 @@ const CapacityView = ({ token, overview }) => {
 
       <div class="grid grid-cols-1 lg:grid-cols-[1.4fr_1fr] gap-2">
         <${Card} title="hosts — sorted by RAM utilization">
-          <${HostBars} hosts=${hosts} />
+          <${HostBars} hosts=${hosts} memRefusePct=${cc.mem_refuse_pct} />
         <//>
         <${Card} title="compute units created · last 24h">
           <div class="p-3">
