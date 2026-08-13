@@ -998,6 +998,101 @@ async function loadSbx(c: any) {
   return { sbx, auth, id };
 }
 
+/**
+ * A tombstone the SYSTEM wrote, over a sandbox whose backup can bring it back.
+ *
+ * THE INCIDENT (2026-08-12 09:31:34). sbx_01KZP370WDB8DGYNAQM1B875VR — 14
+ * normal start/stop cycles and 9 completed backups over two days, cleanly
+ * parked by its owner at 08:03:51 — was tombstoned by the reconciler with
+ * error_message = 'reconcile: stuck starting, guest dead', while holding a
+ * COMPLETED 4.87 GB backup taken at 07:48:13 that was still in S3 the next day.
+ * The one endpoint built for "the host-side state is gone",
+ * POST /:id/restore-from-backup, refuses every row with deleted_at set. So it
+ * could not serve the case it exists for, and 4.87 GB of intact customer data
+ * had no API path to it at all.
+ *
+ * Two halves. Dropping either one is a different bug:
+ *
+ *   RESTORABLE — `backup_s3_key IS NOT NULL AND backup_state = 'completed'`,
+ *   the predicate sweepFailed.ts adopted after the 2026-08-01 loss, kept
+ *   character-for-character so "the sweep spared it" and "restore reaches it"
+ *   cannot disagree. Both halves matter: the key is written when a backup is
+ *   ENQUEUED; only 'completed' means the object finished uploading.
+ *
+ *   SYSTEM-DESTROYED — a non-empty error_message. This is what stops the route
+ *   becoming a general undelete. `error_message` on `sandboxes` is written only
+ *   by system paths (reconciler.ts, and the host-agent's completions in
+ *   api/hosts.ts); the sole tenant-request write to it in this file sets it to
+ *   NULL. Measured against prod in one REPEATABLE READ snapshot on 2026-08-13,
+ *   over the 669 tombstoned rows holding a completed backup:
+ *
+ *     error_message   sandbox.delete audit event   rows
+ *     none            yes  (the user pressed it)    137
+ *     none            no                            481
+ *     PRESENT         no                             51
+ *     PRESENT         yes                             0     ← empty, and that
+ *                                                             is the predicate
+ *
+ *   Not one row carries both a system failure cause and a user-issued delete.
+ *   The 481 with neither marker stay out: unattributable is not recoverable.
+ *
+ * Deliberately NOT read from the sandbox_deletions ledger, which would be the
+ * more precise source: that trigger landed 2026-08-01, so only 179 of those 669
+ * rows have a ledger row at all and every older row would be silently
+ * unrecoverable. Where both exist they agree — for all 179, the error_message
+ * frozen at delete time equals the column's value today, 0 disagreeing.
+ */
+export function isRecoverableTombstone(sbx: any): boolean {
+  return !!sbx?.deletedAt
+    && !!sbx.backupS3Key && sbx.backupState === 'completed'
+    && String(sbx.errorMessage ?? '').trim() !== '';
+}
+
+/**
+ * Does the backup object actually still exist? Three answers, not two.
+ *
+ *   'present'      — S3 says the object is there.
+ *   'missing'      — S3 says it is not. Terminal: reapS3Keys deleted it and it
+ *                    is not coming back.
+ *   'unverifiable' — we could not ask (no credentials configured) or S3
+ *                    answered something other than "absent". NOT the same as
+ *                    'missing', and must not be collapsed into it: one means
+ *                    the data is gone, the other means we do not know, and a
+ *                    tenant told "your backup was purged" about a transient S3
+ *                    error would stop trying to recover data that is still there.
+ *
+ * The key is used VERBATIM. backup_s3_key is written by the host-agent as
+ * s3Client.Key("backups", <id>.tar.zst), which has ALREADY applied
+ * PT_S3_PREFIX — prod rows read `prod/backups/<id>.tar.zst`. Re-applying the
+ * prefix here would 404 every real backup and turn this guard into a blanket
+ * refusal to recover anything.
+ */
+export type BackupProof = 'present' | 'missing' | 'unverifiable';
+export async function proveBackupObject(bucket: string | null, key: string): Promise<BackupProof> {
+  const bkt      = bucket || process.env.PT_S3_BUCKET;
+  const endpoint = process.env.PT_S3_ENDPOINT;
+  const access   = process.env.PT_S3_ACCESS_KEY;
+  const secret   = process.env.PT_S3_SECRET_KEY;
+  if (!bkt || !endpoint || !access || !secret) return 'unverifiable';
+  const s3 = new (Bun as any).S3Client({
+    bucket: bkt,
+    // casGC.ts tolerates a scheme-qualified endpoint the same way; the prod var
+    // is bare (`s3.fr-par.scw.cloud`).
+    endpoint: endpoint.startsWith('http') ? endpoint : `https://${endpoint}`,
+    region: process.env.PT_S3_REGION ?? 'us-east-1',
+    accessKeyId: access, secretAccessKey: secret,
+  });
+  try {
+    return (await s3.exists(key)) ? 'present' : 'missing';
+  } catch (e: any) {
+    // A throw is NOT absence — Bun's exists() returns false for 404 and throws
+    // for anything else (403, DNS, TLS, timeout). Loud in the log, and the
+    // caller refuses rather than guessing.
+    console.warn(`[restore] backup-object probe failed for ${bkt}/${key}: ${e?.message ?? e}`);
+    return 'unverifiable';
+  }
+}
+
 // Hot-path TTL cache for sandbox rows. /exec, /files, /run-code all need the row
 // to find internal_ip + assert state=running; under burst that's a DB roundtrip
 // per request. 1 s TTL is short enough that state changes (stop/start/delete)
@@ -2721,9 +2816,31 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json((rows as any[]).map(withPublicRegion));
   })
 
+  // GET /v1/sandboxes/:id — and, with ?include_deleted=true, a tombstoned row
+  // the system destroyed that POST /:id/restore-from-backup can still bring back.
+  //
+  // Fixing only the POST would have left the real recovery path broken. Kortix's
+  // recoverInPlace GETs the sandbox first and gives up on 404, so its restore
+  // branch was dead code no matter what the POST allowed. An operator triaging
+  // the 2026-08-12 tombstone hit the same wall: nothing in the API would admit
+  // the row existed.
+  //
+  // Narrow on purpose. This is NOT a tombstone browser: the row is revealed
+  // only when isRecoverableTombstone() holds — the exact predicate the POST
+  // acts on — so "GET shows it" and "POST would restore it" are the same
+  // statement, and an ordinary user delete stays invisible here just as it stays
+  // unrestorable there. loadSbx is org-scoped, so this never crosses a tenant.
   .get('/:id', async (c) => {
     const { sbx } = await loadSbx(c);
-    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    if (sbx?.deletedAt) {
+      if (c.req.query('include_deleted') !== 'true' || !isRecoverableTombstone(sbx)) {
+        return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+      }
+      // No readiness freshen and no guest RPC: the VM this row described is
+      // gone — that is the whole reason the row is recoverable rather than live.
+      return c.json({ ...withPublicRegion(sbx as any), recoverable: true });
+    }
+    if (!sbx) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // Surface templateName (same field the list endpoint adds) so SDK
     // callers don't need a second fetch to render the template column.
     if (sbx.templateId) {
@@ -3818,11 +3935,21 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // from its latest backup. The control plane re-picks a host via the
   // scheduler (the original host_id is preserved as prev_host_id for the
   // panel and for unwind). Useful when the original host was lost or drained.
+  //
+  // Since 2026-08-12 it also reaches a row the SYSTEM tombstoned while a
+  // completed backup existed — see isRecoverableTombstone(). Nothing else in
+  // the API un-deletes a sandbox, and a user's own delete is NOT reachable here.
   .post('/:id/restore-from-backup', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
-    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    // AUTHORIZATION IS UNCHANGED. loadSbx applies orgScope(), so `sbx` is
+    // already null for another tenant's row — tombstoned or not — and the 404
+    // below fires on exactly the rows it fired on before. What is relaxed is
+    // only "deleted ⇒ 404", and only for a row this org owns that the system
+    // destroyed on top of a completed backup.
+    const undelete = isRecoverableTombstone(sbx);
+    if (!sbx || (sbx.deletedAt && !undelete)) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // Prepaid-credit gate — restoring from backup boots new billable compute
     // (sixth spawn path; audit found it ungated). Same shape as /start/resume:
     // gate on the SANDBOX's org, no caller-role exemption.
@@ -3838,6 +3965,44 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const bkKey = (sbx as any).backupS3Key as string | null;
     if (!bkKey) return c.json({ error: 'no backup on this sandbox', backup_state: (sbx as any).backupState }, 409);
+
+    // PROOF BEFORE RESURRECTION — and only on the un-delete path.
+    //
+    // backup_s3_key + backup_state='completed' is a CLAIM the row makes about
+    // an object it does not own the lifetime of: reapS3Keys (reconciler.ts)
+    // deletes the object 30 days after deleted_at while the columns stay set
+    // forever. Un-tombstoning on the strength of that claim alone would take a
+    // row that is honestly dead, mark it alive, boot it 'restoring' at a host,
+    // and only discover the 4.87 GB is gone three failed host attempts later —
+    // at which point reconcileRestoringFailures re-tombstones it, and the
+    // operator has learned nothing except that it "failed to restore".
+    //
+    // So the object is verified while the row is still a tombstone. A live
+    // row's restore is deliberately NOT gated on this: it stays live either
+    // way, the host-agent's own fetch is the existing (and adequate) failure
+    // report, and making every restore depend on a CP→S3 round trip is a
+    // behaviour change this incident does not ask for.
+    if (undelete) {
+      const proof = await proveBackupObject((sbx as any).backupS3Bucket ?? null, bkKey);
+      // 410, not 404: the row is real and this org owns it — the BYTES are
+      // gone, permanently, and no retry will change that. Said plainly so the
+      // answer is "your backup was purged", never "restore failed".
+      if (proof === 'missing') {
+        return c.json({
+          error: 'the backup object this sandbox points at no longer exists in S3 — it cannot be restored',
+          code: 'backup_object_missing', s3_key: bkKey,
+        }, 410);
+      }
+      // Could not ask (no S3 credentials, or S3 answered something other than
+      // "absent"). Fail CLOSED and retryable: the row stays a tombstone, which
+      // keeps it recoverable, rather than being resurrected on an unverified claim.
+      if (proof === 'unverifiable') {
+        return c.json({
+          error: 'could not verify the backup object in S3 — refusing to un-delete this sandbox without proof it exists',
+          code: 'backup_unverifiable', s3_key: bkKey,
+        }, 503);
+      }
+    }
 
     // Re-pick a host. Pure scheduler call — we don't carry preference for
     // the original host because that's exactly the host we're trying to
@@ -3873,15 +4038,62 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // schedule() handed us a cid, but the probe→write gap means a concurrent
     // same-host placement can grab it first; re-roll on collision so this is a
     // transparent retry instead of a 500.
-    const restoreCid = await writeWithVsockCid(sched.hostId, (cid) => db.update(sandboxes).set({
-      prevHostId: sbx.hostId ?? null,
-      hostId: sched.hostId,
-      vsockCid: cid,
-      internalIp: null,
-      state: 'restoring',
-      errorMessage: null,
-    }).where(eq(sandboxes.id, id)));
-    invalidateSbx(id);
+    //
+    // deleted_at is cleared HERE and nowhere else: in the same single statement
+    // that places the row and moves it to 'restoring', after the object was
+    // proven present. Every earlier exit above (404, credit gate, no backup,
+    // object missing, unverifiable, no capacity, template missing) returns with
+    // the row still a tombstone — so a failed recovery leaves the sandbox
+    // exactly as recoverable as it was, instead of half-resurrected.
+    let restoreCid: number;
+    try {
+      restoreCid = await writeWithVsockCid(sched.hostId, (cid) => db.update(sandboxes).set({
+        prevHostId: sbx.hostId ?? null,
+        hostId: sched.hostId,
+        vsockCid: cid,
+        internalIp: null,
+        state: 'restoring',
+        errorMessage: null,
+        ...(undelete ? { deletedAt: null } : {}),
+      }).where(eq(sandboxes.id, id)));
+      invalidateSbx(id);   // the 2026-07-30 case — see invalidateSbx()
+    } catch (e: any) {
+      // Clearing deleted_at re-enters the partial unique index
+      // sandboxes_org_name_uniq (org_id, name) WHERE deleted_at IS NULL — the
+      // dead sandbox's name was FREED by its tombstone, so the org may have
+      // since given it to a live box. Un-deleting then raises 23505, and
+      // without this it would surface as a 500 on a recovery request. The
+      // UPDATE is one statement, so it rolls back whole: the row stays a
+      // tombstone and stays recoverable once the live holder is renamed.
+      if (e?.code === '23505' && String(e?.constraint_name ?? e?.constraint ?? '').includes('org_name')) {
+        return c.json({
+          error: `name '${sbx.name}' is in use by a live sandbox — rename it, then retry the restore`,
+          code: 'name_taken', name: sbx.name,
+        }, 409);
+      }
+      throw e;
+    }
+
+    // RE-OPEN THE METER, or the recovered sandbox runs for free forever.
+    // The tombstone's terminal flush stamped sandbox_billing_watermark
+    // .finalized_at ("no further interval is ever billed for this sandbox"),
+    // and the sampler's candidate query joins `ON w.finalized_at IS NULL`
+    // (billing.ts). Clearing deleted_at alone puts the row back in the
+    // sandbox-side half of that join and leaves it out of the watermark half —
+    // a live, running, billable box that no cycle can ever pick up.
+    //
+    // Re-anchored to now() rather than left at the old billed_through: the
+    // sandbox did not exist across the gap, and the sampler would otherwise
+    // walk that dead interval forward MAX_SAMPLE_SECS at a time and charge the
+    // customer for the days their box was deleted.
+    if (undelete) {
+      await db.execute(sqlExpr`
+        UPDATE sandbox_billing_watermark
+           SET finalized_at = NULL, billed_through = now(),
+               storage_billed_through = now(), updated_at = now()
+         WHERE sandbox_id = ${id} AND finalized_at IS NOT NULL
+      `);
+    }
 
     await enqueueHostCommand({
       hostId: sched.hostId, sandboxId: id, op: 'sandbox.restore_from_backup',
@@ -3896,7 +4108,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       },
     });
     await audit(auth, 'sandbox.restore_from_backup', id, c);
-    return c.json({ id, state: 'restoring', host_id: sched.hostId, prev_host_id: sbx.hostId });
+    // A cleared tombstone gets its OWN audit row. The restore_from_backup row
+    // above is written on every call and cannot answer "which of these brought
+    // a dead sandbox back"; the sandbox_deletions trigger records the re-delete
+    // edge but nothing records the un-delete. This is the row an incident
+    // reconstruction looks for.
+    if (undelete) await audit(auth, 'sandbox.undelete', id, c);
+    return c.json({ id, state: 'restoring', host_id: sched.hostId, prev_host_id: sbx.hostId,
+                    ...(undelete ? { undeleted: true } : {}) });
   })
 
   // ── migration (cross-host) ──
