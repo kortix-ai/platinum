@@ -4374,13 +4374,20 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // must come back on and who is holding it. On another host that address is
       // free, and the S3 stop-snap restores the SAME memory image — the resume
       // stays stateful.
+      // 'stopped' belongs in this list, exactly as it does in /resume. Since
+      // #636 the host HOLDS a stopped box's address (settleStoppedIP), so a
+      // stopped neighbour on the same host+IP will make the resume refuse just
+      // as surely as a running one; on an agent predating #636 the address is
+      // instead bare and already re-handed to some newer create. Either way the
+      // resume cannot succeed here, and omitting the state made /start miss the
+      // conflict entirely and enqueue the doomed attempt anyway.
       const ipConflict = !!sbx.internalIp && !!sbx.hostId && (await db.select({ n: sandboxes.id })
         .from(sandboxes)
         .where(and(
           eq(sandboxes.hostId, sbx.hostId),
           eq(sandboxes.internalIp, sbx.internalIp),
           ne(sandboxes.id, id),
-          inArray(sandboxes.state, ['running', 'starting', 'restoring']),
+          inArray(sandboxes.state, ['running', 'starting', 'restoring', 'stopped']),
         )).limit(1)).length > 0;
       if (ipConflict) {
         console.warn(`[start] ${id}: guest IP ${sbx.internalIp} on host ${sbx.hostId} is held by another live sandbox — `
@@ -4394,6 +4401,21 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             region: normalizeToPublicRegion(sbx.region) ?? undefined,
             family: origHost?.family || null,
             minSecretPolicyV,
+            // Without this the scheduler is free to hand back the very host we
+            // are re-placing AWAY FROM, and it does: the host still has the
+            // capacity and the template locality that make it the best score.
+            // The box then gets a pointless S3 fetch_snap onto the host that
+            // already had the snap, a log line claiming it was "re-placed"
+            // (naming the same host), and a resume the host refuses again for
+            // the identical reason. Verified on prod 2026-08-13 — node-4 both
+            // sides of the move. /resume has carried this exclusion since the
+            // same investigation; only /start was left without it.
+            //
+            // Excluding a host guaranteed to refuse is not churn, it is the
+            // placement working. If nothing else is free, schedule() returns
+            // null and we leave the box where it is — which is what happened
+            // anyway, minus the doomed attempt.
+            excludeHostIds: ipConflict ? [sbx.hostId!] : null,
           });
           const [tgt] = sched
             ? await db.select().from(hosts).where(eq(hosts.id, sched.hostId)).limit(1)

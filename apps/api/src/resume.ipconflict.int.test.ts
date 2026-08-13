@@ -155,6 +155,50 @@ test('SOURCE GUARD: the ip-conflict handler must not null internal_ip', async ()
   expect(block).not.toContain('internalIp: null');
 });
 
+// THE TWIN THAT WAS NEVER FIXED.
+//
+// /resume and /start each carry their OWN copy of this decision, and both fixes
+// above landed only on /resume's. /start kept a state list without 'stopped' and
+// a schedule() call without excludeHostIds, so it did the two things /resume was
+// taught not to do: miss a stopped holder entirely, and re-pick the host that
+// just refused.
+//
+// Measured on prod 2026-08-13, during the node-2-replacement failover storm:
+// sbx_01KZHT8VXEAPVQB22Y08C9SE1X refused on 10.42.1.149 with node-4 on BOTH
+// sides of the "re-placement", and sbx_01KZRN1GBGA21MMBRQE30T9EE0 sat in
+// failed-start from 2026-08-11 because every retry re-chose the same host.
+//
+// Source guards, not DB tests: the predicate is identical to /resume's, so the
+// dbTests above already prove the SQL. What was wrong is which list and which
+// arguments /start actually ships — assert those.
+test('SOURCE GUARD: /start\'s ip-conflict predicate includes stopped', async () => {
+  const src = await Bun.file(`${import.meta.dir}/api/sandboxes.ts`).text();
+  const i = src.indexOf('const ipConflict');
+  expect(i).toBeGreaterThan(-1);
+  const block = src.slice(i, i + 600);
+  expect(block).toContain("'stopped'");
+  expect(block).toContain("'running'");
+  // Same reasoning as /resume's guard: an archived neighbour's disk is off the
+  // host, so the agent holds no reservation for it.
+  expect(block).not.toContain("'archived'");
+});
+
+test('SOURCE GUARD: /start excludes the refusing host from re-placement', async () => {
+  // Without this argument the scheduler returns the source host — it still has
+  // the capacity and the template locality that make it the best score — and
+  // the "re-placement" is a no-op that logs a move which never happened.
+  const src = (await Bun.file(`${import.meta.dir}/api/sandboxes.ts`).text())
+    .split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
+  const i = src.indexOf('if ((!origAlive || ipConflict) && refsFresh)');
+  expect(i).toBeGreaterThan(-1);
+  const block = src.slice(i, i + 900);
+  expect(block).toContain('excludeHostIds');
+  // Pinned to the conflict: a dead-host re-placement must NOT exclude, because
+  // the scheduler already skips hosts that aren't ready and an unconditional
+  // exclusion would burn the only viable target on a single-host region.
+  expect(block).toContain('ipConflict ? [sbx.hostId!] : null');
+});
+
 dbTest('SOURCE GUARD: the real predicate includes stopped', async () => {
   // The tests above mirror the query, so they would all pass against a revert.
   // The bug WAS the state list — assert production's own list.
