@@ -20,7 +20,11 @@ import (
 )
 
 const (
-	defaultRequestTimeout = 750 * time.Millisecond
+	// Regional cache is an optional accelerator. A slow node must lose the
+	// race quickly enough that falling through to authoritative S3 does not
+	// become a new cold-resume tail.
+	defaultRequestTimeout = 200 * time.Millisecond
+	defaultSlowThreshold  = 100 * time.Millisecond
 	defaultFillTimeout    = 2 * time.Second
 	defaultMaxBlobBytes   = 2 << 20
 	defaultFillQueue      = 256
@@ -60,6 +64,7 @@ type Config struct {
 	MaxReadNodes   int
 	OpenAfter      int
 	OpenFor        time.Duration
+	SlowThreshold  time.Duration
 	HTTPClient     *http.Client
 }
 
@@ -70,18 +75,40 @@ type endpointState struct {
 	mu        sync.Mutex
 	failures  int
 	openUntil time.Time
+	probing   bool
 }
 
-func (e *endpointState) available(now time.Time) bool {
+// acquireRead admits ordinary closed-state reads and exactly one half-open
+// probe after the open interval. Without the probe bit, a burst of resumes
+// would all stampede a recovering node at the same instant.
+func (e *endpointState) acquireRead(now time.Time) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return !now.Before(e.openUntil)
+	if now.Before(e.openUntil) {
+		return false
+	}
+	if !e.openUntil.IsZero() {
+		if e.probing {
+			return false
+		}
+		e.probing = true
+	}
+	return true
+}
+
+// availableForFill keeps disposable background writes from consuming the
+// single half-open recovery probe reserved for foreground resume reads.
+func (e *endpointState) availableForFill(now time.Time) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.openUntil.IsZero() && !e.probing && !now.Before(e.openUntil)
 }
 
 func (e *endpointState) success() {
 	e.mu.Lock()
 	e.failures = 0
 	e.openUntil = time.Time{}
+	e.probing = false
 	e.mu.Unlock()
 }
 
@@ -89,6 +116,7 @@ func (e *endpointState) failure(now time.Time, openAfter int, openFor time.Durat
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.failures++
+	e.probing = false
 	if e.failures >= openAfter {
 		e.openUntil = now.Add(openFor)
 	}
@@ -103,15 +131,17 @@ type fillRequest struct {
 // tests. It deliberately distinguishes misses from failures: a miss is normal,
 // while a timeout/corrupt response is operationally actionable.
 type Metrics struct {
-	Hits         uint64
-	Misses       uint64
-	Errors       uint64
-	CircuitSkips uint64
-	BytesRead    uint64
-	FillsQueued  uint64
-	FillsStored  uint64
-	FillsDropped uint64
-	FillErrors   uint64
+	Hits          uint64
+	Misses        uint64
+	Errors        uint64
+	CircuitSkips  uint64
+	BytesRead     uint64
+	FillsQueued   uint64
+	FillsStored   uint64
+	FillsDropped  uint64
+	FillErrors    uint64
+	Corruptions   uint64
+	SlowResponses uint64
 }
 
 type counters struct {
@@ -119,6 +149,7 @@ type counters struct {
 	bytesRead                        atomic.Uint64
 	fillsQueued, fillsStored         atomic.Uint64
 	fillsDropped, fillErrs           atomic.Uint64
+	corruptions, slowResponses       atomic.Uint64
 }
 
 // Client implements cas.EncodedChunkCache without importing the cas package.
@@ -127,6 +158,7 @@ type counters struct {
 type Client struct {
 	endpoints      []*endpointState
 	token          string
+	tokenMu        sync.RWMutex
 	hostID         string
 	http           *http.Client
 	requestTimeout time.Duration
@@ -135,6 +167,10 @@ type Client struct {
 	maxReadNodes   int
 	openAfter      int
 	openFor        time.Duration
+	slowThreshold  time.Duration
+
+	verifyMu sync.RWMutex
+	verify   func(string, []byte) ([]byte, error)
 
 	ctx     context.Context
 	cancel  context.CancelFunc
@@ -178,6 +214,9 @@ func NewClient(cfg Config) (*Client, error) {
 	if cfg.OpenFor <= 0 {
 		cfg.OpenFor = defaultOpenFor
 	}
+	if cfg.SlowThreshold <= 0 {
+		cfg.SlowThreshold = defaultSlowThreshold
+	}
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = &http.Client{}
 	}
@@ -216,6 +255,7 @@ func NewClient(cfg Config) (*Client, error) {
 		maxReadNodes:   min(cfg.MaxReadNodes, len(states)),
 		openAfter:      cfg.OpenAfter,
 		openFor:        cfg.OpenFor,
+		slowThreshold:  cfg.SlowThreshold,
 		ctx:            ctx,
 		cancel:         cancel,
 		fills:          make(chan fillRequest, cfg.FillQueue),
@@ -238,33 +278,91 @@ func (c *Client) Snapshot() Metrics {
 		Errors: c.metrics.errs.Load(), CircuitSkips: c.metrics.circuitSkips.Load(),
 		BytesRead: c.metrics.bytesRead.Load(), FillsQueued: c.metrics.fillsQueued.Load(),
 		FillsStored: c.metrics.fillsStored.Load(), FillsDropped: c.metrics.fillsDropped.Load(),
-		FillErrors: c.metrics.fillErrs.Load(),
+		FillErrors:  c.metrics.fillErrs.Load(),
+		Corruptions: c.metrics.corruptions.Load(), SlowResponses: c.metrics.slowResponses.Load(),
 	}
 }
 
+// SetVerifier installs the host CAS verifier used before an HTTP 200 is
+// counted as a hit. It is safe to update while requests are in flight.
+func (c *Client) SetVerifier(verify func(string, []byte) ([]byte, error)) {
+	c.verifyMu.Lock()
+	c.verify = verify
+	c.verifyMu.Unlock()
+}
+
+func (c *Client) setBearerToken(token string) {
+	c.tokenMu.Lock()
+	c.token = token
+	c.tokenMu.Unlock()
+}
+
+func (c *Client) bearerToken() string {
+	c.tokenMu.RLock()
+	token := c.token
+	c.tokenMu.RUnlock()
+	return token
+}
+
+func (c *Client) verifyBlob(sha string, blob []byte) ([]byte, error) {
+	c.verifyMu.RLock()
+	verify := c.verify
+	c.verifyMu.RUnlock()
+	if verify == nil {
+		return nil, nil
+	}
+	return verify(sha, blob)
+}
+
 func (c *Client) Get(ctx context.Context, sha string) ([]byte, error) {
+	blob, _, err := c.GetVerified(ctx, sha)
+	return blob, err
+}
+
+// GetVerified returns both the immutable transport bytes and the decoded
+// plaintext produced by the installed CAS verifier. The latter is nil when no
+// verifier is installed. CAS Materializer uses this optional extension to
+// avoid decompressing every L2 hit twice while retaining endpoint corruption
+// accounting and circuit-breaker feedback.
+func (c *Client) GetVerified(ctx context.Context, sha string) ([]byte, []byte, error) {
 	if !validSHA(sha) {
-		return nil, fmt.Errorf("invalid chunk sha")
+		return nil, nil, fmt.Errorf("invalid chunk sha")
 	}
 	order := c.order(sha)
 	var lastErr error
-	tried := 0
-	for _, ep := range order {
-		if tried >= c.maxReadNodes {
+	for ownerIndex, ep := range order {
+		// Count rendezvous owners considered, not only network attempts. If the
+		// selected owner is open, fall through to S3 instead of probing a
+		// secondary that fills never target and is therefore unlikely to hit.
+		if ownerIndex >= c.maxReadNodes {
 			break
 		}
-		if !ep.available(time.Now()) {
+		if !ep.acquireRead(time.Now()) {
 			c.metrics.circuitSkips.Add(1)
+			lastErr = ErrUnavailable
 			continue
 		}
-		tried++
+		started := time.Now()
 		blob, status, err := c.getOne(ctx, ep, sha)
 		switch {
 		case err == nil && status == http.StatusOK:
-			ep.success()
+			verifiedPlaintext, verr := c.verifyBlob(sha, blob)
+			if verr != nil {
+				ep.failure(time.Now(), c.openAfter, c.openFor)
+				c.metrics.errs.Add(1)
+				c.metrics.corruptions.Add(1)
+				lastErr = fmt.Errorf("cache endpoint returned corrupt chunk: %w", verr)
+				continue
+			}
+			if time.Since(started) > c.slowThreshold {
+				ep.failure(time.Now(), c.openAfter, c.openFor)
+				c.metrics.slowResponses.Add(1)
+			} else {
+				ep.success()
+			}
 			c.metrics.hits.Add(1)
 			c.metrics.bytesRead.Add(uint64(len(blob)))
-			return blob, nil
+			return blob, verifiedPlaintext, nil
 		case err == nil && status == http.StatusNotFound:
 			ep.success()
 			c.metrics.misses.Add(1)
@@ -282,7 +380,7 @@ func (c *Client) Get(ctx context.Context, sha string) ([]byte, error) {
 	if lastErr == nil {
 		lastErr = ErrUnavailable
 	}
-	return nil, lastErr
+	return nil, nil, lastErr
 }
 
 func (c *Client) getOne(parent context.Context, ep *endpointState, sha string) ([]byte, int, error) {
@@ -292,7 +390,7 @@ func (c *Client) getOne(parent context.Context, ep *endpointState, sha string) (
 	if err != nil {
 		return nil, 0, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Authorization", "Bearer "+c.bearerToken())
 	if c.hostID != "" {
 		req.Header.Set("X-Platinum-Host-ID", c.hostID)
 	}
@@ -365,7 +463,7 @@ func (c *Client) putOne(fill fillRequest) error {
 		return ErrUnavailable
 	}
 	ep := order[0]
-	if !ep.available(time.Now()) {
+	if !ep.availableForFill(time.Now()) {
 		return ErrUnavailable
 	}
 	ctx, cancel := context.WithTimeout(c.ctx, c.fillTimeout)
@@ -374,7 +472,7 @@ func (c *Client) putOne(fill fillRequest) error {
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Authorization", "Bearer "+c.bearerToken())
 	if c.hostID != "" {
 		req.Header.Set("X-Platinum-Host-ID", c.hostID)
 	}

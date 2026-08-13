@@ -660,6 +660,7 @@ func main() {
 		log.Fatalf("[host-agent] regional cache: invalid configuration: %v", err)
 	}
 	if regionalCacheClient != nil {
+		regionalCacheClient.SetVerifier(cas.DecodeVerifyEncodedChunk)
 		regionalCacheHTTPConfig, err = regionalcache.DynamicHTTPConfig(os.Getenv)
 		if err != nil {
 			log.Fatalf("[host-agent] regional cache: invalid dynamic transport configuration: %v", err)
@@ -677,8 +678,15 @@ func main() {
 			log.Printf("[host-agent] s3: init failed (%v) — archive will be local-only", err)
 		} else {
 			s3Client = c
+			// Keep the optional interface genuinely nil when regional caching is
+			// disabled. Assigning a nil *Manager directly would create a non-nil
+			// interface and route the first L1 miss through a typed nil receiver.
+			var encodedChunkCache cas.EncodedChunkCache
+			if regionalCacheClient != nil {
+				encodedChunkCache = regionalCacheClient
+			}
 			casMat = cas.NewMaterializerWithOptions(c.Mc(), c.Bucket(), c.KeyPrefix(), cas.MaterializerOptions{
-				EncodedChunkCache: regionalCacheClient,
+				EncodedChunkCache: encodedChunkCache,
 			})
 			// Throttle the warmer when the host is genuinely busy serving
 			// real spawns. The heartbeat already polls readCPUUsedPct(); use
@@ -1398,6 +1406,7 @@ func heartbeatLoop(ctx context.Context) {
 					"circuitSkips": m.CircuitSkips, "bytesRead": m.BytesRead,
 					"fillsQueued": m.FillsQueued, "fillsStored": m.FillsStored,
 					"fillsDropped": m.FillsDropped, "fillErrors": m.FillErrors,
+					"corruptions": m.Corruptions, "slowResponses": m.SlowResponses,
 				}
 			}
 			// Org-secret DELIVERY capability. Every beat, because this is the

@@ -240,6 +240,14 @@ type EncodedChunkCache interface {
 	Put(ctx context.Context, sha string, encoded []byte) error
 }
 
+// verifiedEncodedChunkCache is an optional hot-path extension. A cache that
+// implements it returns plaintext it has already decoded, bounded, and
+// SHA-verified against sha. Materializer still checks the manifest length and
+// publishes atomically, but avoids a second zstd decode on every L2 hit.
+type verifiedEncodedChunkCache interface {
+	GetVerified(ctx context.Context, sha string) (encoded, verifiedPlaintext []byte, err error)
+}
+
 // MaterializeOptions tweaks a materialize operation. Kept exactly for API
 // compatibility with existing external callers.
 type MaterializeOptions struct {
@@ -896,10 +904,23 @@ func (m *Materializer) fetchChunk(ctx context.Context, bucket, sha string, expec
 	// compromised or corrupt cache cannot poison the compute host's local cache.
 	if m.encodedChunkCache != nil {
 		l2ctx, cancel := context.WithTimeout(ctx, m.encodedChunkCacheTimeout)
-		blob, err := m.encodedChunkCache.Get(l2ctx, sha)
+		var blob, verifiedPlaintext []byte
+		var err error
+		if verified, ok := m.encodedChunkCache.(verifiedEncodedChunkCache); ok {
+			blob, verifiedPlaintext, err = verified.GetVerified(l2ctx, sha)
+		} else {
+			blob, err = m.encodedChunkCache.Get(l2ctx, sha)
+		}
 		cancel()
 		if err == nil {
-			if data, derr := m.decodeVerifyCache(blob, sha, expectedLen, localPath); derr == nil {
+			var data []byte
+			var derr error
+			if verifiedPlaintext != nil {
+				data, derr = m.acceptVerifiedCache(verifiedPlaintext, expectedLen, localPath)
+			} else {
+				data, derr = m.decodeVerifyCache(blob, sha, expectedLen, localPath)
+			}
+			if derr == nil {
 				return data, ChunkSourceL2, nil
 			} else {
 				m.logEncodedChunkCacheFallback("verification", sha, derr)
@@ -983,6 +1004,16 @@ func (m *Materializer) fetchChunk(ctx context.Context, bucket, sha string, expec
 		}
 	}
 	return nil, ChunkSourceS3, fmt.Errorf("chunk fetch (key=%s) after retry: %w", key, lastErr)
+}
+
+// acceptVerifiedCache completes the manifest-specific checks after the cache
+// client has already decoded and SHA-verified the immutable object.
+func (m *Materializer) acceptVerifiedCache(data []byte, expectedLen int, localPath string) ([]byte, error) {
+	if len(data) != expectedLen {
+		return nil, fmt.Errorf("chunk size mismatch (post-decode): got %d, want %d", len(data), expectedLen)
+	}
+	_ = publishChunkFile(localPath, data)
+	return data, nil
 }
 
 // logEncodedChunkCacheFallback reports at most once per interval per

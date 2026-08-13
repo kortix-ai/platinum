@@ -207,6 +207,8 @@ function reportDroppedBinding(hostId: string, secretId: string, gen: number, kid
   });
 }
 
+const HeartbeatCounter = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+
 const HeartbeatBody = z.object({
   cpuAllocated: z.number().int().optional(),
   ramAllocatedMb: z.number().int().optional(),
@@ -370,6 +372,22 @@ const HeartbeatBody = z.object({
   // (S3 CAS pull on target) vs. fall back to sandbox.transfer (rsync from
   // source). False = legacy host or S3 unconfigured → rsync only.
   s3Configured: z.boolean().optional(),
+  // Aggregate regional-cache client counters. These are intentionally
+  // bounded numbers only: no endpoint, grant, object key, tenant, or hash is
+  // accepted into host metadata.
+  regionalCache: z.object({
+    hits:          HeartbeatCounter,
+    misses:        HeartbeatCounter,
+    errors:        HeartbeatCounter,
+    circuitSkips:  HeartbeatCounter,
+    bytesRead:     HeartbeatCounter,
+    fillsQueued:   HeartbeatCounter,
+    fillsStored:   HeartbeatCounter,
+    fillsDropped:  HeartbeatCounter,
+    fillErrors:    HeartbeatCounter,
+    corruptions:   HeartbeatCounter,
+    slowResponses: HeartbeatCounter,
+  }).optional(),
   // Per-VM cgroup isolation state, reported by the host-agent on the 30s
   // branch of its heartbeat. TRI-STATE, same discipline as runtimeReady
   // above: ABSENT = UNKNOWN (an older agent that predates this field), NOT
@@ -1056,10 +1074,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined) {
+    if (body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined) {
       const [cur] = await db.select({ md: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
       if (body.s3Configured !== undefined) md.s3Configured = body.s3Configured;
+      if (body.regionalCache !== undefined) {
+        md.regionalCache = body.regionalCache;
+        md.regionalCacheAt = new Date().toISOString();
+      }
       if (body.cpuModel     !== undefined) md.cpuModel     = body.cpuModel;
       // Per-VM cgroup isolation. Recorded always; enforced only when
       // PT_REQUIRE_CGROUP_ISOLATION=1 (default off: report first, flip the CP

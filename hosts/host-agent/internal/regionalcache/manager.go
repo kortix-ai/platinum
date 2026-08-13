@@ -28,6 +28,8 @@ type Manager struct {
 	static          *Client
 	staticOnly      bool
 	closed          bool
+	verifier        func(string, []byte) ([]byte, error)
+	retired         Metrics
 }
 
 func NewManager(static *Client) *Manager { return &Manager{static: static} }
@@ -60,12 +62,18 @@ func (m *Manager) Update(cfg DynamicConfig) error {
 	for _, ep := range cfg.Endpoints {
 		topology += ep.URL + "\x00" + fmt.Sprintf("%g", ep.Weight) + "\x00"
 	}
-	m.mu.RLock()
-	unchangedAndFresh := m.dynamic != nil && m.dynamicTopology == topology && m.dynamicExpires.After(time.Now().Add(15*time.Second))
-	m.mu.RUnlock()
-	if unchangedAndFresh {
+	// Grants rotate much more frequently than topology. Refresh the token and
+	// expiry in place so endpoint breaker state, counters, and fill workers
+	// survive every heartbeat/key rotation.
+	m.mu.Lock()
+	if m.dynamic != nil && m.dynamicTopology == topology {
+		m.dynamic.setBearerToken(cfg.Grant)
+		m.dynamicExpires = cfg.GrantExpiresAt
+		m.mu.Unlock()
 		return nil
 	}
+	verifier := m.verifier
+	m.mu.Unlock()
 	clientCfg := Config{}
 	if cfg.HTTPClientConfig != nil {
 		clientCfg = *cfg.HTTPClientConfig
@@ -75,6 +83,7 @@ func (m *Manager) Update(cfg DynamicConfig) error {
 	if err != nil {
 		return err
 	}
+	next.SetVerifier(verifier)
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -82,6 +91,9 @@ func (m *Manager) Update(cfg DynamicConfig) error {
 		return ErrDisabled
 	}
 	old := m.dynamic
+	if old != nil {
+		m.retired = addMetrics(m.retired, old.Snapshot())
+	}
 	m.dynamic, m.dynamicExpires, m.dynamicTopology = next, cfg.GrantExpiresAt, topology
 	m.mu.Unlock()
 	if old != nil {
@@ -93,6 +105,9 @@ func (m *Manager) Update(cfg DynamicConfig) error {
 func (m *Manager) ClearDynamic() {
 	m.mu.Lock()
 	old := m.dynamic
+	if old != nil {
+		m.retired = addMetrics(m.retired, old.Snapshot())
+	}
 	m.dynamic = nil
 	m.dynamicExpires = time.Time{}
 	m.dynamicTopology = ""
@@ -110,15 +125,26 @@ func (m *Manager) selected() *Client {
 }
 
 func (m *Manager) Get(ctx context.Context, sha string) ([]byte, error) {
+	blob, _, err := m.GetVerified(ctx, sha)
+	return blob, err
+}
+
+func (m *Manager) GetVerified(ctx context.Context, sha string) ([]byte, []byte, error) {
+	if m == nil {
+		return nil, nil, ErrDisabled
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	c := m.selected()
 	if c == nil {
-		return nil, ErrDisabled
+		return nil, nil, ErrDisabled
 	}
-	return c.Get(ctx, sha)
+	return c.GetVerified(ctx, sha)
 }
 func (m *Manager) Put(ctx context.Context, sha string, blob []byte) error {
+	if m == nil {
+		return ErrDisabled
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	c := m.selected()
@@ -128,15 +154,53 @@ func (m *Manager) Put(ctx context.Context, sha string, blob []byte) error {
 	return c.Put(ctx, sha, blob)
 }
 func (m *Manager) Snapshot() Metrics {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	c := m.selected()
-	if c == nil {
+	if m == nil {
 		return Metrics{}
 	}
-	return c.Snapshot()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	total := m.retired
+	if m.dynamic != nil {
+		total = addMetrics(total, m.dynamic.Snapshot())
+	}
+	if m.static != nil && m.static != m.dynamic {
+		total = addMetrics(total, m.static.Snapshot())
+	}
+	return total
+}
+
+// SetVerifier applies a CAS wire verifier to every live and future client.
+// Host-agent installs this before accepting heartbeat discovery so corrupt
+// HTTP 200 responses feed endpoint health rather than only the outer fallback.
+func (m *Manager) SetVerifier(verify func(string, []byte) ([]byte, error)) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.verifier = verify
+	if m.dynamic != nil {
+		m.dynamic.SetVerifier(verify)
+	}
+	if m.static != nil {
+		m.static.SetVerifier(verify)
+	}
+	m.mu.Unlock()
+}
+
+func addMetrics(a, b Metrics) Metrics {
+	return Metrics{
+		Hits: a.Hits + b.Hits, Misses: a.Misses + b.Misses,
+		Errors: a.Errors + b.Errors, CircuitSkips: a.CircuitSkips + b.CircuitSkips,
+		BytesRead:   a.BytesRead + b.BytesRead,
+		FillsQueued: a.FillsQueued + b.FillsQueued, FillsStored: a.FillsStored + b.FillsStored,
+		FillsDropped: a.FillsDropped + b.FillsDropped, FillErrors: a.FillErrors + b.FillErrors,
+		Corruptions: a.Corruptions + b.Corruptions, SlowResponses: a.SlowResponses + b.SlowResponses,
+	}
 }
 func (m *Manager) Close() {
+	if m == nil {
+		return
+	}
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -144,6 +208,12 @@ func (m *Manager) Close() {
 	}
 	m.closed = true
 	d, s := m.dynamic, m.static
+	if d != nil {
+		m.retired = addMetrics(m.retired, d.Snapshot())
+	}
+	if s != nil && s != d {
+		m.retired = addMetrics(m.retired, s.Snapshot())
+	}
 	m.dynamic, m.static = nil, nil
 	m.mu.Unlock()
 	if d != nil {

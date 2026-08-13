@@ -138,11 +138,11 @@ func TestManagerRefreshesGrantForUnchangedTopologyBeforeExpiry(t *testing.T) {
 	if got := getAuth(); got != "Bearer grant-1" {
 		t.Fatalf("initial authorization=%q", got)
 	}
-	// A heartbeat with the same topology is coalesced while the installed grant
-	// still has ample lifetime, avoiding needless worker churn.
+	// A heartbeat with the same topology refreshes authorization in place. This
+	// preserves breaker/counter state while adopting every short-lived grant.
 	update("grant-2", time.Now().Add(time.Minute))
-	if got := getAuth(); got != "Bearer grant-1" {
-		t.Fatalf("fresh topology unexpectedly swapped authorization=%q", got)
+	if got := getAuth(); got != "Bearer grant-2" {
+		t.Fatalf("fresh authorization was not adopted in place: %q", got)
 	}
 
 	// Install a near-refresh-boundary grant, then prove the next heartbeat swaps
@@ -153,6 +153,9 @@ func TestManagerRefreshesGrantForUnchangedTopologyBeforeExpiry(t *testing.T) {
 	update("grant-3", time.Now().Add(time.Minute))
 	if got := getAuth(); got != "Bearer grant-3" {
 		t.Fatalf("authorization was not refreshed before expiry: %q", got)
+	}
+	if got := manager.Snapshot().Hits; got != 3 {
+		t.Fatalf("grant refresh reset metrics: hits=%d", got)
 	}
 }
 
@@ -195,4 +198,18 @@ func TestManagerConcurrentGetSwapClearAndClose(t *testing.T) {
 	if firstCalls.Load()+secondCalls.Load() == 0 {
 		t.Fatal("concurrent test issued no requests")
 	}
+}
+
+func TestNilManagerFailsOpenWithoutPanicking(t *testing.T) {
+	var manager *Manager
+	if _, err := manager.Get(context.Background(), testSHA); !errors.Is(err, ErrDisabled) {
+		t.Fatalf("Get error = %v, want ErrDisabled", err)
+	}
+	if err := manager.Put(context.Background(), testSHA, []byte("blob")); !errors.Is(err, ErrDisabled) {
+		t.Fatalf("Put error = %v, want ErrDisabled", err)
+	}
+	if got := manager.Snapshot(); got != (Metrics{}) {
+		t.Fatalf("Snapshot = %+v, want zero metrics", got)
+	}
+	manager.Close()
 }

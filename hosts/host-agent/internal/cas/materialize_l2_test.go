@@ -25,6 +25,17 @@ type fakeEncodedChunkCache struct {
 	getCtxOK bool
 }
 
+type fakeVerifiedEncodedChunkCache struct {
+	*fakeEncodedChunkCache
+	verifiedPlaintext []byte
+	verifiedGets      int
+}
+
+func (f *fakeVerifiedEncodedChunkCache) GetVerified(context.Context, string) ([]byte, []byte, error) {
+	f.verifiedGets++
+	return append([]byte(nil), f.getBlob...), append([]byte(nil), f.verifiedPlaintext...), f.getErr
+}
+
 func (f *fakeEncodedChunkCache) Get(ctx context.Context, _ string) ([]byte, error) {
 	f.mu.Lock()
 	f.gets++
@@ -125,6 +136,37 @@ func TestFetchChunkL2HitSkipsS3AndPublishesRawL1(t *testing.T) {
 	}
 	if gets, puts := cache.counts(); gets != 1 || puts != 0 {
 		t.Fatalf("unexpected L2 calls: gets=%d puts=%d", gets, puts)
+	}
+}
+
+func TestFetchChunkL2VerifiedFastPathDoesNotDecodeTransportAgain(t *testing.T) {
+	withChunkCache(t, t.TempDir())
+	raw := bytes.Repeat([]byte("decoded-once"), 1024)
+	sha := testChunk(raw)
+	cache := &fakeVerifiedEncodedChunkCache{
+		fakeEncodedChunkCache: &fakeEncodedChunkCache{
+			// This is deliberately not a valid transport object. If Materializer
+			// decodes it again instead of accepting the verifier result, the test
+			// returns the wrong plaintext.
+			getBlob: []byte("already-consumed-transport"),
+		},
+		verifiedPlaintext: raw,
+	}
+	m := newL2TestMaterializer(cache, 50*time.Millisecond)
+	m.getChunkBlob = func(context.Context, string, string) ([]byte, error) {
+		t.Fatal("S3 called on verified L2 hit")
+		return nil, nil
+	}
+
+	got, source, err := m.fetchChunk(context.Background(), "home-bucket", sha, len(raw), "p")
+	if err != nil || source != ChunkSourceL2 || !bytes.Equal(got, raw) {
+		t.Fatalf("source=%v len=%d err=%v", source, len(got), err)
+	}
+	if cache.verifiedGets != 1 {
+		t.Fatalf("verified gets=%d, want one", cache.verifiedGets)
+	}
+	if gets, _ := cache.counts(); gets != 0 {
+		t.Fatalf("legacy Get called %d times", gets)
 	}
 }
 

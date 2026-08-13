@@ -2,6 +2,7 @@ package regionalcache
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -118,6 +119,79 @@ func TestCircuitBreakerSkipsAfterFailures(t *testing.T) {
 	}
 	if c.Snapshot().CircuitSkips != 1 {
 		t.Fatalf("metrics=%+v", c.Snapshot())
+	}
+}
+
+func TestCorruptSuccessFeedsCircuitHealthBeforeCountingHit(t *testing.T) {
+	var calls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		_, _ = io.WriteString(w, "corrupt")
+	}))
+	defer srv.Close()
+	c := newTestClient(t, Config{
+		Endpoints: []Endpoint{{URL: srv.URL}}, BearerToken: "secret", OpenAfter: 1, OpenFor: time.Minute,
+	})
+	c.SetVerifier(func(string, []byte) ([]byte, error) { return nil, errors.New("sha mismatch") })
+	if _, err := c.Get(context.Background(), testSHA); err == nil {
+		t.Fatal("corrupt response accepted")
+	}
+	if _, err := c.Get(context.Background(), testSHA); err == nil {
+		t.Fatal("open circuit returned success")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("calls=%d, want one request before circuit opened", calls.Load())
+	}
+	m := c.Snapshot()
+	if m.Hits != 0 || m.Corruptions != 1 || m.CircuitSkips != 1 {
+		t.Fatalf("metrics=%+v", m)
+	}
+}
+
+func TestGetVerifiedReturnsDecodedBytesWithoutASecondFetch(t *testing.T) {
+	var calls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		_, _ = io.WriteString(w, "encoded")
+	}))
+	defer srv.Close()
+	c := newTestClient(t, Config{Endpoints: []Endpoint{{URL: srv.URL}}, BearerToken: "secret"})
+	c.SetVerifier(func(_ string, blob []byte) ([]byte, error) {
+		if string(blob) != "encoded" {
+			t.Fatalf("verifier blob=%q", blob)
+		}
+		return []byte("decoded"), nil
+	})
+	blob, decoded, err := c.GetVerified(context.Background(), testSHA)
+	if err != nil || string(blob) != "encoded" || string(decoded) != "decoded" {
+		t.Fatalf("blob=%q decoded=%q err=%v", blob, decoded, err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("calls=%d, want one", calls.Load())
+	}
+}
+
+func TestSlowSuccessFeedsCircuitHealth(t *testing.T) {
+	var calls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		time.Sleep(10 * time.Millisecond)
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+	c := newTestClient(t, Config{
+		Endpoints: []Endpoint{{URL: srv.URL}}, BearerToken: "secret",
+		SlowThreshold: time.Millisecond, OpenAfter: 1, OpenFor: time.Minute,
+	})
+	if _, err := c.Get(context.Background(), testSHA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Get(context.Background(), testSHA); err == nil {
+		t.Fatal("open circuit returned success")
+	}
+	m := c.Snapshot()
+	if calls.Load() != 1 || m.Hits != 1 || m.SlowResponses != 1 || m.CircuitSkips != 1 {
+		t.Fatalf("calls=%d metrics=%+v", calls.Load(), m)
 	}
 }
 
