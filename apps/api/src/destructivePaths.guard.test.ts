@@ -243,9 +243,11 @@ test('neverHeldData reads columns the destroying query actually selected', () =>
   // == null — so a query that forgets to SELECT backup_s3_key reports "this row
   // never held anything" for every row, including the one holding the 4.87 GB
   // backup. The gate would read as applied and delete exactly what it guards.
-  const src = stripComments(readFileSync(join(SRC_ROOT, 'reconciler.ts'), 'utf8'));
   const cols = ['started_at', 'backup_s3_key', 'archive_s3_key', 'snap_refs_rootfs_key'];
   for (const site of scan().filter((f) => f.key && DESTROY_SITES[f.key as keyof typeof DESTROY_SITES]?.safety === 'never-held-data')) {
+    // Read the SITE's own file, not a fixed one: the label is not reserved to
+    // reconciler.ts, and a check that looks in the wrong file is not a check.
+    const src = stripComments(readFileSync(join(SRC_ROOT, site.file), 'utf8'));
     // The row is built by the SELECT/RETURNING above the statement; widen to the
     // enclosing function rather than the marker window, which a long query outruns.
     const upto = src.split('\n').slice(0, site.line).join('\n');
