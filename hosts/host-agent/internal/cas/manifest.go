@@ -118,6 +118,27 @@ func (m *Manifest) Validate() error {
 	return nil
 }
 
+// zeroChunkSHA is the sha256 of a run of n zero bytes — the digest that a
+// chunk of pure zeros necessarily carries in every manifest ever written.
+// Comparing a manifest entry against it is an IDENTITY test, not a heuristic:
+// sha256 preimage resistance means a chunk with this digest is those bytes.
+//
+// n <= 0 returns "" so it can never equal a real 64-hex digest, which keeps a
+// degenerate manifest from matching everything.
+//
+// For the 1 MiB ChunkSize this is
+// 30e14955ebf1352266dc2ff8067e68104607e750abb9d3b36582b8af909fcb58 — the same
+// name as the single hottest file in every prod host's chunk cache
+// (/var/platinum/data/cas-chunks/30/30e14955…). See doMaterialize for what
+// that file was costing us.
+func zeroChunkSHA(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	h := sha256.Sum256(make([]byte, n))
+	return hex.EncodeToString(h[:])
+}
+
 // chunkSizeFor returns the actual byte size of chunk i, accounting for the
 // possibly-short tail.
 func (m *Manifest) chunkSizeFor(i int) int {

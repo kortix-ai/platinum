@@ -537,7 +537,38 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	// cloned vs copied is how an operator sees whether reflink is actually
 	// engaging on this host — a filesystem without reflink reports cloned=0
 	// and keeps working, so this is the only signal that the fast path is live.
-	var cloned, copied atomic.Int64
+	// zeroed counts the chunks below that cost nothing at all.
+	var cloned, copied, zeroed atomic.Int64
+
+	// A chunk of pure zeros needs neither a clone nor a write: out was just
+	// created and truncated to TotalSize, so every byte of it already reads as
+	// zero, out of a hole, on any filesystem. Cloning the cached zero chunk
+	// over that hole produces the identical bytes and an EXTENT.
+	//
+	// That extent is the whole regression. Measured on prod 2026-08-13:
+	//
+	//   - a 20 GiB CAS-assembled rootfs carries 20,618 extents, one per 1 MiB
+	//     chunk, because ChunkSize (1 MiB) == the RAID0 swidth so XFS
+	//     stripe-aligns every FICLONERANGE into a different AG and nothing ever
+	//     coalesces (0.998 extents per MiB across 2,212 files >= 1 GiB);
+	//   - 14,387 of those 20,618 — 69.8%, and 69.8/72.8% on the other rootfs
+	//     files sampled — point at ONE physical megabyte, startblock
+	//     1006633088, whose contents hash to zeroChunkSHA(ChunkSize);
+	//   - every whole-file reflink is O(extents) at ~2.1 ms/extent, so that
+	//     rootfs costs 48.3 s to clone, and it is cloned on the create path,
+	//     the restore path, the staging path and once an hour by its backup.
+	//
+	// Skipping them takes that file from 20,618 extents to ~6,231 and its
+	// clone from 48.3 s to ~14.6 s at unchanged contention. It also stops ~10
+	// million references per host piling onto one AG's refcount btree record,
+	// which is the serialization point behind clones of UNRELATED files
+	// finishing in the same second after ten minutes each.
+	//
+	// Byte-identical, and strictly less work: no S3 GET, no ioctl, no page
+	// cache. It needs no re-upload — the manifest still names the zero chunk,
+	// so an older host-agent keeps cloning it and stays correct.
+	zeroFull := zeroChunkSHA(manifest.ChunkSize)
+	zeroTail := zeroChunkSHA(manifest.chunkSizeFor(manifest.ChunkCount - 1))
 
 	for i := 0; i < manifest.ChunkCount; i++ {
 		if e := firstErr.Load(); e != nil {
@@ -552,6 +583,18 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 			expectedLen := manifest.chunkSizeFor(idx)
 
 			offset := int64(idx) * int64(manifest.ChunkSize)
+
+			// Zeros are already there (see zeroFull above). Compared against
+			// the digest for THIS chunk's length so the short tail is judged
+			// by its own length and not the full one.
+			zeroSHA := zeroFull
+			if expectedLen != manifest.ChunkSize {
+				zeroSHA = zeroTail
+			}
+			if sha == zeroSHA {
+				zeroed.Add(1)
+				return
+			}
 
 			// Clone BEFORE reading. On a cache hit the bytes are already on
 			// this filesystem, so pointing the target's extents at them needs
@@ -637,9 +680,9 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	}
 
 	dur := time.Since(tStart)
-	log.Printf("[cas] materialized template=%s chunks=%d local_hit=%d s3_hit=%d bytes_fetched=%d cloned=%d copied=%d elapsed=%s path=%s",
+	log.Printf("[cas] materialized template=%s chunks=%d local_hit=%d s3_hit=%d bytes_fetched=%d cloned=%d copied=%d zeroed=%d elapsed=%s path=%s",
 		templateID, manifest.ChunkCount, localHits.Load(), s3Hits.Load(),
-		bytesFetched.Load(), cloned.Load(), copied.Load(), dur, rootfsPath)
+		bytesFetched.Load(), cloned.Load(), copied.Load(), zeroed.Load(), dur, rootfsPath)
 	return nil
 }
 
