@@ -1,0 +1,43 @@
+{
+  "lane": "agent1",
+  "suite": "webhookRetry",
+  "repeat": 1,
+  "startedAt": "2026-08-12T19:24:15.169Z",
+  "finishedAt": "2026-08-12T19:25:37.169Z",
+  "pass": 0,
+  "fail": 1,
+  "skipped": 0,
+  "flakes": {},
+  "results": [
+    {
+      "script": "verify/webhook-retry-e2e.sh",
+      "run": 1,
+      "status": "fail",
+      "exitCode": 1,
+      "durationSec": 82,
+      "tally": {
+        "pass": 10,
+        "fail": 5
+      },
+      "logTail": [
+        "  ✓ ready lane template and legal shape discovered             inline-2ef57858e5ddb904 1/1024MiB/5GiB",
+        "  ✓ webhook receiver reached running                           sbx_01KZVPXCW1WQD1YFKTRZVCRQ8C",
+        "  ✓ receiver process started                                   port=9993",
+        "  ✓ browser-trusted public receiver URL minted                 https + signed token",
+        "  ✓ public preview path reached receiver                       http=204",
+        "  ✓ webhook subscription registered                            wh_01KZVPXFCSRDVJZ0R7GNRKZR1K event=sandbox.created",
+        "  ✓ real lifecycle event triggered once                        sbx_01KZVPXFRAPDNNNKR2KPH3MVM1",
+        "  ✓ first 503 persisted as retryable failure                   whd_01KZVPXFRE8B2XBABZ427MF8PY attempt=0",
+        "  ✗ receiver survived deliberate first failure                 alive|0",
+        "  ✗ automatic retry recovered within fixed bound               status=failed attempt=1 rto=59962ms error=timeout after 5000ms",
+        "  ✗ receiver observed exactly initial plus one retry           lines=0 events=/ hooks=/",
+        "  ✗ both attempt bodies carried valid HMAC-SHA256              signature mismatch",
+        "  ✗ retry preserved event and payload fidelity                 envelope or payload drift",
+        "  ✓ delivery history retained one stable row                   whd_01KZVPXFRE8B2XBABZ427MF8PY failed-to-success",
+        "  ✓ webhook, delivery history, and verifier guests cleaned     0|0|0",
+        "",
+        "PASS: 10  FAIL: 5"
+      ]
+    }
+  ]
+}

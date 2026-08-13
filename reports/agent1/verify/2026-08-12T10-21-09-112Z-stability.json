@@ -1,0 +1,24 @@
+{
+  "lane": "agent1",
+  "suite": "stability",
+  "repeat": 1,
+  "startedAt": "2026-08-12T10:21:09.112Z",
+  "finishedAt": "2026-08-12T10:21:09.112Z",
+  "pass": 0,
+  "fail": 1,
+  "skipped": 0,
+  "flakes": {},
+  "results": [
+    {
+      "script": "verify/stability-e2e.sh",
+      "run": 1,
+      "status": "fail",
+      "exitCode": 1,
+      "durationSec": 0,
+      "tally": null,
+      "logTail": [
+        "must run on the host"
+      ]
+    }
+  ]
+}

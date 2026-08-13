@@ -1,0 +1,379 @@
+{
+  "bench_version": "1.0.0",
+  "lane": "local",
+  "api": "http://127.0.0.1:3000",
+  "template": "inline:docker.io/library/debian:bookworm-slim",
+  "git": "unknown",
+  "startedAt": "2026-08-11T17:26:11.869Z",
+  "finishedAt": "2026-08-11T17:26:21.309Z",
+  "total": 100,
+  "fatal": null,
+  "edgeRetries": 0,
+  "metrics": [
+    {
+      "id": "determinism",
+      "kind": "rate",
+      "value": 1,
+      "target": 1,
+      "weight": 0.2,
+      "score": 1,
+      "n": 5
+    },
+    {
+      "id": "spawn_cold_ms",
+      "kind": "latency_ms",
+      "value": 463.42,
+      "target": 2000,
+      "weight": 0.15,
+      "score": 1,
+      "n": 5
+    },
+    {
+      "id": "fork_warm_ms",
+      "kind": "latency_ms",
+      "value": 61.82,
+      "target": 1000,
+      "weight": 0.1,
+      "score": 1,
+      "n": 5
+    },
+    {
+      "id": "exec_roundtrip_ms",
+      "kind": "latency_ms",
+      "value": 1.42,
+      "target": 150,
+      "weight": 0.1,
+      "score": 1,
+      "n": 20
+    },
+    {
+      "id": "file_read_1mb_ms",
+      "kind": "latency_ms",
+      "value": 5.1,
+      "target": 500,
+      "weight": 0.05,
+      "score": 1,
+      "n": 5
+    },
+    {
+      "id": "snapshot_ms",
+      "kind": "latency_ms",
+      "value": 55.25,
+      "target": 5000,
+      "weight": 0.05,
+      "score": 1,
+      "n": 3
+    },
+    {
+      "id": "stop_start_ms",
+      "kind": "latency_ms",
+      "value": 1027.97,
+      "target": 4000,
+      "weight": 0.1,
+      "score": 1,
+      "n": 3
+    },
+    {
+      "id": "burst_success",
+      "kind": "rate",
+      "value": 1,
+      "target": 1,
+      "weight": 0.15,
+      "score": 1,
+      "n": 10
+    },
+    {
+      "id": "burst_p95_ms",
+      "kind": "latency_ms",
+      "value": 1123.73,
+      "target": 6000,
+      "weight": 0.1,
+      "score": 1,
+      "n": 10
+    }
+  ],
+  "detail": {
+    "determinism": [
+      {
+        "ok": true,
+        "note": "exec=0/platinum-bench;file=true"
+      },
+      {
+        "ok": true,
+        "note": "exec=0/platinum-bench;file=true"
+      },
+      {
+        "ok": true,
+        "note": "exec=0/platinum-bench;file=true"
+      },
+      {
+        "ok": true,
+        "note": "exec=0/platinum-bench;file=true"
+      },
+      {
+        "ok": true,
+        "note": "exec=0/platinum-bench;file=true"
+      }
+    ],
+    "spawn_cold_ms": [
+      {
+        "ms": 463.422724,
+        "ok": true
+      },
+      {
+        "ms": 462.649261,
+        "ok": true
+      },
+      {
+        "ms": 464.0386150000004,
+        "ok": true
+      },
+      {
+        "ms": 465.4905659999995,
+        "ok": true
+      },
+      {
+        "ms": 462.8541230000001,
+        "ok": true
+      }
+    ],
+    "fork_warm_ms": [
+      {
+        "ms": 65.13246600000002,
+        "ok": true
+      },
+      {
+        "ms": 64.85036499999933,
+        "ok": true
+      },
+      {
+        "ms": 61.815230000000156,
+        "ok": true
+      },
+      {
+        "ms": 61.50605999999971,
+        "ok": true
+      },
+      {
+        "ms": 60.926478999999745,
+        "ok": true
+      }
+    ],
+    "exec_roundtrip_ms": [
+      {
+        "ms": 3.0914150000007794,
+        "ok": true
+      },
+      {
+        "ms": 1.7198340000004464,
+        "ok": true
+      },
+      {
+        "ms": 3.0928249999997206,
+        "ok": true
+      },
+      {
+        "ms": 1.5615920000000187,
+        "ok": true
+      },
+      {
+        "ms": 1.4630230000002484,
+        "ok": true
+      },
+      {
+        "ms": 1.3434019999995144,
+        "ok": true
+      },
+      {
+        "ms": 1.4034620000002178,
+        "ok": true
+      },
+      {
+        "ms": 1.5152729999999792,
+        "ok": true
+      },
+      {
+        "ms": 1.4234420000002501,
+        "ok": true
+      },
+      {
+        "ms": 1.5728019999996832,
+        "ok": true
+      },
+      {
+        "ms": 1.3619029999999839,
+        "ok": true
+      },
+      {
+        "ms": 1.2371620000003531,
+        "ok": true
+      },
+      {
+        "ms": 2.4177730000001247,
+        "ok": true
+      },
+      {
+        "ms": 1.4936820000002626,
+        "ok": true
+      },
+      {
+        "ms": 1.3696829999998954,
+        "ok": true
+      },
+      {
+        "ms": 1.3652520000005097,
+        "ok": true
+      },
+      {
+        "ms": 1.4028520000001663,
+        "ok": true
+      },
+      {
+        "ms": 1.2869530000007217,
+        "ok": true
+      },
+      {
+        "ms": 1.1471019999999044,
+        "ok": true
+      },
+      {
+        "ms": 1.3063219999994544,
+        "ok": true
+      }
+    ],
+    "file_read_1mb_ms": [
+      {
+        "ms": 7.235760999999911,
+        "ok": true
+      },
+      {
+        "ms": 14.41463399999975,
+        "ok": true
+      },
+      {
+        "ms": 5.095988000000034,
+        "ok": true
+      },
+      {
+        "ms": 3.602845999999772,
+        "ok": true
+      },
+      {
+        "ms": 3.5772249999999985,
+        "ok": true
+      }
+    ],
+    "snapshot_ms": [
+      {
+        "ms": 55.52225999999973,
+        "ok": true
+      },
+      {
+        "ms": 53.83133699999962,
+        "ok": true
+      },
+      {
+        "ms": 55.245569999999134,
+        "ok": true
+      }
+    ],
+    "stop_start_ms": [
+      {
+        "ms": 369.0357490000006,
+        "ok": true
+      },
+      {
+        "ms": 1030.4689660000004,
+        "ok": true
+      },
+      {
+        "ms": 1027.9654500000006,
+        "ok": true
+      }
+    ],
+    "burst_success": [
+      {
+        "ms": 718.8000470000006,
+        "ok": true
+      },
+      {
+        "ms": 1112.5493289999995,
+        "ok": true
+      },
+      {
+        "ms": 724.8402279999991,
+        "ok": true
+      },
+      {
+        "ms": 657.729448,
+        "ok": true
+      },
+      {
+        "ms": 945.2656069999994,
+        "ok": true
+      },
+      {
+        "ms": 908.2432159999989,
+        "ok": true
+      },
+      {
+        "ms": 939.5155070000001,
+        "ok": true
+      },
+      {
+        "ms": 951.2763670000004,
+        "ok": true
+      },
+      {
+        "ms": 732.6970010000005,
+        "ok": true
+      },
+      {
+        "ms": 1123.7296659999993,
+        "ok": true
+      }
+    ],
+    "burst_p95_ms": [
+      {
+        "ms": 718.8000470000006,
+        "ok": true
+      },
+      {
+        "ms": 1112.5493289999995,
+        "ok": true
+      },
+      {
+        "ms": 724.8402279999991,
+        "ok": true
+      },
+      {
+        "ms": 657.729448,
+        "ok": true
+      },
+      {
+        "ms": 945.2656069999994,
+        "ok": true
+      },
+      {
+        "ms": 908.2432159999989,
+        "ok": true
+      },
+      {
+        "ms": 939.5155070000001,
+        "ok": true
+      },
+      {
+        "ms": 951.2763670000004,
+        "ok": true
+      },
+      {
+        "ms": 732.6970010000005,
+        "ok": true
+      },
+      {
+        "ms": 1123.7296659999993,
+        "ok": true
+      }
+    ]
+  }
+}

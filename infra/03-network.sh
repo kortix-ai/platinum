@@ -48,6 +48,14 @@ nft add rule inet platinum_nat postrouting ip saddr "$SUBNET" oifname "$EXT_IF" 
 ok "nftables NAT installed"
 
 log "4/5 forward+filter chain (allow established + sandbox→outbound; block sandbox→sandbox cross-talk later)"
+# `01-bootstrap.sh` owns the base table but newer hardened revisions use only
+# the priority -20 cross-tenant chain plus the priority -10 metadata guard; no
+# priority-0 `forward` chain exists. A post-reboot repair then created pt-br0 and
+# NAT but aborted here under `set -e`, before writing the persistent systemd
+# unit. Ensure the chain exists before applying the idempotent sentinel.
+nft add table inet platinum_filter 2>/dev/null || true
+nft list chain inet platinum_filter forward >/dev/null 2>&1 || \
+  nft add chain inet platinum_filter forward '{ type filter hook forward priority 0 ; policy accept ; }'
 # Populate the forward chain in the existing platinum_filter table, but ONLY on
 # a host that has never been set up. The flush below is destructive: the
 # host-agent inserts a per-sandbox `ip saddr <vm-ip> jump egress_<tap>` rule at

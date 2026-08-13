@@ -1,0 +1,52 @@
+{
+  "lane": "agent1",
+  "suite": "compat",
+  "repeat": 1,
+  "startedAt": "2026-08-12T08:48:37.334Z",
+  "finishedAt": "2026-08-12T08:48:43.334Z",
+  "pass": 0,
+  "fail": 1,
+  "skipped": 0,
+  "flakes": {},
+  "results": [
+    {
+      "script": "verify/compat/run.sh",
+      "run": 1,
+      "status": "fail",
+      "exitCode": 1,
+      "durationSec": 6,
+      "tally": null,
+      "logTail": [
+        "== preflight: control plane reachable? ==",
+        "== installing real vendor SDKs into /var/folders/4b/k94fgt8575n7lh1hsrywfm5w0000gn/T/tmp.OvUQNfUwWd ==",
+        "",
+        "== Daytona (real @daytona/sdk) ==",
+        "",
+        "== e2b (real e2b SDK) ==",
+        "skipped — set E2B_DOMAIN (e.g. e2b.127.0.0.1.nip.io) to run the e2b driver",
+        "",
+        "== matrix source: packages/compat-matrix.json ==",
+        "done (rc=1)",
+        "",
+        "node:internal/modules/run_main:123",
+        "    triggerUncaughtException(",
+        "    ^",
+        "",
+        "Error [ERR_MODULE_NOT_FOUND]: Cannot find package '@daytona/sdk' imported from /Users/markokraemer/Projects/kortix/platinum-agentenv/verify/compat/daytona_ts.mjs",
+        "Did you mean to import \"@daytona/sdk/cjs/index.js\"?",
+        "    at Object.getPackageJSONURL (node:internal/modules/package_json_reader:314:9)",
+        "    at packageResolve (node:internal/modules/esm/resolve:767:81)",
+        "    at moduleResolve (node:internal/modules/esm/resolve:853:18)",
+        "    at defaultResolve (node:internal/modules/esm/resolve:983:11)",
+        "    at #cachedDefaultResolve (node:internal/modules/esm/loader:731:20)",
+        "    at ModuleLoader.resolve (node:internal/modules/esm/loader:708:38)",
+        "    at ModuleLoader.getModuleJobForImport (node:internal/modules/esm/loader:310:38)",
+        "    at ModuleJob._link (node:internal/modules/esm/module_job:182:49) {",
+        "  code: 'ERR_MODULE_NOT_FOUND'",
+        "}",
+        "",
+        "Node.js v22.22.0"
+      ]
+    }
+  ]
+}

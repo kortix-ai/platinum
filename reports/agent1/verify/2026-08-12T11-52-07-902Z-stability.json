@@ -1,0 +1,163 @@
+{
+  "lane": "agent1",
+  "suite": "stability",
+  "repeat": 5,
+  "startedAt": "2026-08-12T11:23:21.902Z",
+  "finishedAt": "2026-08-12T11:52:07.902Z",
+  "pass": 1,
+  "fail": 4,
+  "skipped": 0,
+  "flakes": {
+    "verify/stability-e2e.sh": [
+      "pass",
+      "fail",
+      "fail",
+      "fail",
+      "fail"
+    ]
+  },
+  "results": [
+    {
+      "script": "verify/stability-e2e.sh",
+      "run": 1,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 185,
+      "tally": {
+        "pass": 10,
+        "fail": 0
+      },
+      "logTail": [
+        "═══ stability-e2e (lane=agent1) ═══",
+        "N=5 DURATION=90s PROBE_EVERY=15s",
+        "  PASS  lane fixture discovered                              inline-2ef57858e5ddb904 cpu=1 ram=1024MiB disk=5GiB hosts=2",
+        "",
+        "── 1. boot and fixed-window liveness ──",
+        "  PASS  all sandboxes accepted                               5/5",
+        "  PASS  all sandboxes exec-ready                             5/5",
+        "  PASS  fixed-window exec liveness                           6/6 windows, 5 guests",
+        "",
+        "── 2. control-plane process restart ──",
+        "  PASS  control plane returned healthy                       platinum-control-plane@blue.service",
+        "  PASS  guests survive control-plane restart                 5/5",
+        "",
+        "── 3. placement-aware host-agent restart ──",
+        "  PASS  guests recover after placement-agent restarts        2 host(s), RTO=1777ms 2092ms, 5 guests",
+        "",
+        "── 4. single-VM process death isolation and convergence ──",
+        "  PASS  dead VM converges to failed-start                    4711ms",
+        "  PASS  dead VM releases exact CPU allocation                2 → 1",
+        "  PASS  neighbours survive VM process death                  4/4",
+        "",
+        "PASS: 10  FAIL: 0",
+        "",
+        "    unreachable: sbx_01KZTVCWRA6GQPW5JBPM2E33SN during host-agent-51.159.202.237"
+      ]
+    },
+    {
+      "script": "verify/stability-e2e.sh",
+      "run": 2,
+      "status": "fail",
+      "exitCode": 1,
+      "durationSec": 887,
+      "tally": {
+        "pass": 9,
+        "fail": 1
+      },
+      "logTail": [
+        "═══ stability-e2e (lane=agent1) ═══",
+        "N=5 DURATION=90s PROBE_EVERY=15s",
+        "  PASS  lane fixture discovered                              inline-2ef57858e5ddb904 cpu=1 ram=1024MiB disk=5GiB hosts=2",
+        "",
+        "── 1. boot and fixed-window liveness ──",
+        "  PASS  all sandboxes accepted                               5/5",
+        "  FAIL  all sandboxes exec-ready                             4/5",
+        "  PASS  fixed-window exec liveness                           6/6 windows, 5 guests",
+        "",
+        "── 2. control-plane process restart ──",
+        "  PASS  control plane returned healthy                       platinum-control-plane@blue.service",
+        "  PASS  guests survive control-plane restart                 5/5",
+        "",
+        "── 3. placement-aware host-agent restart ──",
+        "  PASS  guests recover after placement-agent restarts        2 host(s), RTO=2000ms 2058ms, 5 guests",
+        "",
+        "── 4. single-VM process death isolation and convergence ──",
+        "  PASS  dead VM converges to failed-start                    4255ms",
+        "  PASS  dead VM releases exact CPU allocation                3 → 2",
+        "  PASS  neighbours survive VM process death                  4/4",
+        "",
+        "PASS: 9  FAIL: 1",
+        "",
+        "    unreachable: sbx_01KZTVJH3FQS1KGV1EGTY9SMW8 during host-agent-51.159.202.234",
+        "    unreachable: sbx_01KZTVJGYGQ641613D10PGGQW3 during host-agent-51.159.202.237"
+      ]
+    },
+    {
+      "script": "verify/stability-e2e.sh",
+      "run": 3,
+      "status": "fail",
+      "exitCode": 1,
+      "durationSec": 654,
+      "tally": {
+        "pass": 5,
+        "fail": 3
+      },
+      "logTail": [
+        "═══ stability-e2e (lane=agent1) ═══",
+        "N=5 DURATION=90s PROBE_EVERY=15s",
+        "  PASS  lane fixture discovered                              inline-2ef57858e5ddb904 cpu=1 ram=1024MiB disk=5GiB hosts=2",
+        "",
+        "── 1. boot and fixed-window liveness ──",
+        "  PASS  all sandboxes accepted                               5/5",
+        "  PASS  all sandboxes exec-ready                             5/5",
+        "  PASS  fixed-window exec liveness                           6/6 windows, 5 guests",
+        "",
+        "── 2. control-plane process restart ──",
+        "  PASS  control plane returned healthy                       platinum-control-plane@blue.service",
+        "  FAIL  guests survive control-plane restart                 ",
+        "",
+        "── 3. placement-aware host-agent restart ──",
+        "  FAIL  guests recover after placement-agent restarts        2/2 exceeded 30s",
+        "",
+        "── 4. single-VM process death isolation and convergence ──",
+        "  FAIL  inject VM process death                              sbx_01KZTWDKGBAW07DVHQP14QQAXN on 51.159.202.234",
+        "",
+        "PASS: 5  FAIL: 3",
+        "",
+        "    unreachable: sbx_01KZTWDKSQNC6PFZ4FWWJHQ8QG during cp-restart",
+        "    unreachable: sbx_01KZTWDKY55PT2RKFFND3K5TQZ during cp-restart",
+        "    unreachable: sbx_01KZTWDM2VTR9BQF1JPM618KYB during cp-restart"
+      ]
+    },
+    {
+      "script": "verify/stability-e2e.sh",
+      "run": 4,
+      "status": "fail",
+      "exitCode": 2,
+      "durationSec": 0,
+      "tally": null,
+      "logTail": [
+        "═══ stability-e2e (lane=agent1) ═══",
+        "N=5 DURATION=90s PROBE_EVERY=15s",
+        "",
+        "curl: (6) Could not resolve host: agent1-api.platinum.dev",
+        "cannot list templates"
+      ]
+    },
+    {
+      "script": "verify/stability-e2e.sh",
+      "run": 5,
+      "status": "fail",
+      "exitCode": 2,
+      "durationSec": 0,
+      "tally": null,
+      "logTail": [
+        "═══ stability-e2e (lane=agent1) ═══",
+        "N=5 DURATION=90s PROBE_EVERY=15s",
+        "",
+        "curl: (6) Could not resolve host: agent1-api.platinum.dev",
+        "cannot list templates"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "benchVersion": 15,
+  "layer": "L3-durability",
+  "case": "e3-postgres-pitr",
+  "lane": "agent1",
+  "startedAt": "2026-08-12T12:48:02Z",
+  "restorePoint": "pt_pitr_20260812124802_180359",
+  "baseBackupSec": 3.276,
+  "archiveLagSec": 1.108,
+  "rtoSec": 3.558,
+  "rpoSec": 0,
+  "preTargetMarkerVerified": true,
+  "postTargetMarkerExcluded": true,
+  "invariantHeld": true,
+  "notes": [
+    "restore ran in a disposable second PostgreSQL data directory and Unix socket",
+    "RPO=0 for the benchmark-owned transaction stream: the named restore point retained the committed pre-target marker and excluded the later corruption surrogate"
+  ]
+}

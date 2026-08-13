@@ -1,0 +1,26 @@
+{
+  "lane": "agent1",
+  "suite": "stressIsolation",
+  "repeat": 1,
+  "startedAt": "2026-08-12T06:43:31.393Z",
+  "finishedAt": "2026-08-12T06:43:31.393Z",
+  "pass": 0,
+  "fail": 1,
+  "skipped": 0,
+  "flakes": {},
+  "results": [
+    {
+      "script": "verify/stress-and-isolation.sh",
+      "run": 1,
+      "status": "fail",
+      "exitCode": 1,
+      "durationSec": 0,
+      "tally": null,
+      "logTail": [
+        "",
+        "── §1 functional sweep (pt-base) ──",
+        "  ✗ 1.1 spawn pt-base                                  no id returned"
+      ]
+    }
+  ]
+}

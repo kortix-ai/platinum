@@ -1,0 +1,198 @@
+{
+  "lane": "agent1",
+  "suite": "stability",
+  "repeat": 5,
+  "startedAt": "2026-08-12T10:25:44.332Z",
+  "finishedAt": "2026-08-12T10:36:43.332Z",
+  "pass": 3,
+  "fail": 2,
+  "skipped": 0,
+  "flakes": {
+    "verify/stability-e2e.sh": [
+      "pass",
+      "fail",
+      "pass",
+      "pass",
+      "fail"
+    ]
+  },
+  "results": [
+    {
+      "script": "verify/stability-e2e.sh",
+      "run": 1,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 144,
+      "tally": {
+        "pass": 10,
+        "fail": 0
+      },
+      "logTail": [
+        "═══ stability-e2e (lane=agent1) ═══",
+        "N=5 DURATION=90s PROBE_EVERY=15s",
+        "  PASS  lane fixture discovered                              inline-2ef57858e5ddb904 cpu=1 ram=1024MiB disk=5GiB hosts=2",
+        "",
+        "── 1. boot and fixed-window liveness ──",
+        "  PASS  all sandboxes accepted                               5/5",
+        "  PASS  all sandboxes exec-ready                             5/5",
+        "  PASS  fixed-window exec liveness                           6/6 windows, 5 guests",
+        "",
+        "── 2. control-plane process restart ──",
+        "  PASS  control plane returned healthy                       platinum-control-plane@green.service",
+        "  PASS  guests survive control-plane restart                 5/5",
+        "",
+        "── 3. placement-aware host-agent restart ──",
+        "  PASS  guests survive placement-agent restarts              2 host(s), 5 guests",
+        "",
+        "── 4. single-VM process death isolation and convergence ──",
+        "  PASS  dead VM converges to failed-start                    4589ms",
+        "  PASS  dead VM releases exact CPU allocation                3 → 2",
+        "  PASS  neighbours survive VM process death                  4/4",
+        "",
+        "PASS: 10  FAIL: 0"
+      ]
+    },
+    {
+      "script": "verify/stability-e2e.sh",
+      "run": 2,
+      "status": "fail",
+      "exitCode": 1,
+      "durationSec": 148,
+      "tally": {
+        "pass": 9,
+        "fail": 1
+      },
+      "logTail": [
+        "═══ stability-e2e (lane=agent1) ═══",
+        "N=5 DURATION=90s PROBE_EVERY=15s",
+        "  PASS  lane fixture discovered                              inline-2ef57858e5ddb904 cpu=1 ram=1024MiB disk=5GiB hosts=2",
+        "",
+        "── 1. boot and fixed-window liveness ──",
+        "  PASS  all sandboxes accepted                               5/5",
+        "  PASS  all sandboxes exec-ready                             5/5",
+        "  PASS  fixed-window exec liveness                           6/6 windows, 5 guests",
+        "",
+        "── 2. control-plane process restart ──",
+        "  PASS  control plane returned healthy                       platinum-control-plane@green.service",
+        "  PASS  guests survive control-plane restart                 5/5",
+        "",
+        "── 3. placement-aware host-agent restart ──",
+        "  FAIL  guests survive placement-agent restarts              1/2 host steps failed",
+        "",
+        "── 4. single-VM process death isolation and convergence ──",
+        "  PASS  dead VM converges to failed-start                    8255ms",
+        "  PASS  dead VM releases exact CPU allocation                3 → 2",
+        "  PASS  neighbours survive VM process death                  4/4",
+        "",
+        "PASS: 9  FAIL: 1",
+        "",
+        "    unreachable: sbx_01KZTR7RV8926DKWBW27VR7SDE during host-agent-51.159.202.234",
+        "    unreachable: sbx_01KZTR7RZX78RBG59FFPN06K7W during host-agent-51.159.202.234",
+        "    unreachable: sbx_01KZTR7S9K4JEPJG6SQFDV8Z8B during host-agent-51.159.202.234"
+      ]
+    },
+    {
+      "script": "verify/stability-e2e.sh",
+      "run": 3,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 124,
+      "tally": {
+        "pass": 10,
+        "fail": 0
+      },
+      "logTail": [
+        "═══ stability-e2e (lane=agent1) ═══",
+        "N=5 DURATION=90s PROBE_EVERY=15s",
+        "  PASS  lane fixture discovered                              inline-2ef57858e5ddb904 cpu=1 ram=1024MiB disk=5GiB hosts=2",
+        "",
+        "── 1. boot and fixed-window liveness ──",
+        "  PASS  all sandboxes accepted                               5/5",
+        "  PASS  all sandboxes exec-ready                             5/5",
+        "  PASS  fixed-window exec liveness                           6/6 windows, 5 guests",
+        "",
+        "── 2. control-plane process restart ──",
+        "  PASS  control plane returned healthy                       platinum-control-plane@green.service",
+        "  PASS  guests survive control-plane restart                 5/5",
+        "",
+        "── 3. placement-aware host-agent restart ──",
+        "  PASS  guests survive placement-agent restarts              1 host(s), 5 guests",
+        "",
+        "── 4. single-VM process death isolation and convergence ──",
+        "  PASS  dead VM converges to failed-start                    4478ms",
+        "  PASS  dead VM releases exact CPU allocation                4 → 3",
+        "  PASS  neighbours survive VM process death                  4/4",
+        "",
+        "PASS: 10  FAIL: 0"
+      ]
+    },
+    {
+      "script": "verify/stability-e2e.sh",
+      "run": 4,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 124,
+      "tally": {
+        "pass": 10,
+        "fail": 0
+      },
+      "logTail": [
+        "═══ stability-e2e (lane=agent1) ═══",
+        "N=5 DURATION=90s PROBE_EVERY=15s",
+        "  PASS  lane fixture discovered                              inline-2ef57858e5ddb904 cpu=1 ram=1024MiB disk=5GiB hosts=2",
+        "",
+        "── 1. boot and fixed-window liveness ──",
+        "  PASS  all sandboxes accepted                               5/5",
+        "  PASS  all sandboxes exec-ready                             5/5",
+        "  PASS  fixed-window exec liveness                           6/6 windows, 5 guests",
+        "",
+        "── 2. control-plane process restart ──",
+        "  PASS  control plane returned healthy                       platinum-control-plane@green.service",
+        "  PASS  guests survive control-plane restart                 5/5",
+        "",
+        "── 3. placement-aware host-agent restart ──",
+        "  PASS  guests survive placement-agent restarts              1 host(s), 5 guests",
+        "",
+        "── 4. single-VM process death isolation and convergence ──",
+        "  PASS  dead VM converges to failed-start                    4480ms",
+        "  PASS  dead VM releases exact CPU allocation                4 → 3",
+        "  PASS  neighbours survive VM process death                  4/4",
+        "",
+        "PASS: 10  FAIL: 0"
+      ]
+    },
+    {
+      "script": "verify/stability-e2e.sh",
+      "run": 5,
+      "status": "fail",
+      "exitCode": 1,
+      "durationSec": 119,
+      "tally": {
+        "pass": 7,
+        "fail": 1
+      },
+      "logTail": [
+        "═══ stability-e2e (lane=agent1) ═══",
+        "N=5 DURATION=90s PROBE_EVERY=15s",
+        "  PASS  lane fixture discovered                              inline-2ef57858e5ddb904 cpu=1 ram=1024MiB disk=5GiB hosts=2",
+        "",
+        "── 1. boot and fixed-window liveness ──",
+        "  PASS  all sandboxes accepted                               5/5",
+        "  PASS  all sandboxes exec-ready                             5/5",
+        "  PASS  fixed-window exec liveness                           6/6 windows, 5 guests",
+        "",
+        "── 2. control-plane process restart ──",
+        "  PASS  control plane returned healthy                       platinum-control-plane@green.service",
+        "  PASS  guests survive control-plane restart                 5/5",
+        "",
+        "── 3. placement-aware host-agent restart ──",
+        "  PASS  guests survive placement-agent restarts              1 host(s), 5 guests",
+        "",
+        "── 4. single-VM process death isolation and convergence ──",
+        "  FAIL  resolve victim placement                             sbx_01KZTRKVJ0W0RYWV48GW9DHXXN",
+        "",
+        "PASS: 7  FAIL: 1"
+      ]
+    }
+  ]
+}

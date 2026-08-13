@@ -36,10 +36,62 @@ export function isReadOnlyDbError(err: unknown): boolean {
  */
 export function isTransientDbConnectionError(err: unknown): boolean {
   const e = err as { code?: string; message?: string } | null | undefined;
-  const codes = ['CONNECTION_ENDED', 'CONNECTION_CLOSED', 'CONNECTION_DESTROYED', 'CONNECT_TIMEOUT'];
+  const codes = [
+    'CONNECTION_ENDED', 'CONNECTION_CLOSED', 'CONNECTION_DESTROYED', 'CONNECT_TIMEOUT',
+    // Direct PostgreSQL (including the agent1 on-box primary) reports ordinary
+    // socket errors rather than postgres-js' pooler-specific CONNECTION_* names.
+    // These are infrastructure availability failures, never application bugs.
+    'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'ETIMEDOUT',
+    // PostgreSQL operator-intervention states emitted by managed HA restart /
+    // promotion. 57P01 was observed live from Scaleway as "terminating
+    // connection due to administrator command" after the provider restart.
+    // Keep this explicit: class 57 also contains 57014 query_canceled, which is
+    // request-specific and must not open a database-wide outage circuit.
+    '57P01', '57P02', '57P03',
+  ];
   if (e?.code && codes.includes(e.code)) return true;
   return new RegExp(`\\b(${codes.join('|')})\\b`).test(String(e?.message ?? err ?? ''));
 }
+
+/**
+ * A hard reachability failure that says the database endpoint itself cannot be
+ * reached. Unlike a stale pooler connection (CONNECTION_ENDED), one of these is
+ * evidence that immediately queueing more mutations is unsafe: postgres-js can
+ * retain them until the endpoint returns, after the HTTP caller has timed out.
+ */
+export function isHardDbUnavailableError(err: unknown): boolean {
+  const e = err as { code?: string; message?: string } | null | undefined;
+  const codes = [
+    'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'ETIMEDOUT',
+    '57P01', '57P02', '57P03',
+  ];
+  if (e?.code && codes.includes(e.code)) return true;
+  return new RegExp(`\\b(${codes.join('|')})\\b`).test(String(e?.message ?? err ?? ''));
+}
+
+/**
+ * Small process-local circuit for unsafe HTTP mutations during a hard DB
+ * outage. Every observed refusal rolls the window forward. Reads remain open:
+ * they are the recovery probes and their continuing failures keep the circuit
+ * armed. Once the endpoint has been quiet for the window, the next mutation is
+ * allowed to test the recovered database normally.
+ */
+export class DatabaseOutageGate {
+  private unavailableUntilMs = 0;
+
+  constructor(private readonly holdMs = 3_000) {}
+
+  trip(nowMs = Date.now()): void {
+    this.unavailableUntilMs = Math.max(this.unavailableUntilMs, nowMs + this.holdMs);
+  }
+
+  blocks(method: string, nowMs = Date.now()): boolean {
+    if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(method.toUpperCase())) return false;
+    return nowMs < this.unavailableUntilMs;
+  }
+}
+
+export const databaseOutageGate = new DatabaseOutageGate();
 
 /**
  * A stable grouping key for infrastructure errors, so ONE episode is ONE alert.

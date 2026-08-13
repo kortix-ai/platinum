@@ -1,0 +1,22 @@
+{
+  "layer": "L3-durability",
+  "case": "c1-physical-host-loss",
+  "lane": "agent1",
+  "startedAt": "2026-08-12T03:07:33.175Z",
+  "sandboxId": "sbx_01KZSZ10N7KMF36Z7NJKYSBAF4",
+  "sourceHostId": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+  "survivorHostId": "host_01KZSS3M1RRAT1K0E2XDVDE0GE",
+  "backupSec": 3.3,
+  "detectionSec": 35.6,
+  "rtoSec": 40.8,
+  "rpoSec": 3.4,
+  "signedMarkerVerified": true,
+  "sourcePoweredOff": true,
+  "restoredOnSurvivor": true,
+  "invariantHeld": true,
+  "sourceRecovered": true,
+  "notes": [
+    "fault scope: real Scaleway Elastic Metal power-off; recovery target is the second agent1 host",
+    "RPO is the age at power-off of a timestamp synchronously persisted immediately before backup submission"
+  ]
+}

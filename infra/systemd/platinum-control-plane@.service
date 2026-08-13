@@ -8,7 +8,13 @@ After=network-online.target postgresql.service
 Wants=network-online.target
 
 [Service]
-Type=simple
+# Readiness and liveness come from the application, not merely from fork/exec.
+# server.ts pulses only after this exact color answers its private DB-backed
+# health endpoint. The two observed alive-but-unserving incidents therefore
+# become bounded restarts instead of waiting for an operator.
+Type=notify
+NotifyAccess=main
+WatchdogSec=30s
 EnvironmentFile=/etc/platinum.env
 # Per-color overrides (PT_HEALTH_PORT). Optional (-) so a missing file is fine.
 EnvironmentFile=-/etc/platinum/cp-%i.env

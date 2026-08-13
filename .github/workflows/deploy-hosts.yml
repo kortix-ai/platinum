@@ -36,6 +36,8 @@ on:
       - 'infra/deploy-hosts.sh'
       - 'infra/restart-edge-proxy.sh'
       - 'infra/scripts/host-install.sh'
+      - 'infra/scripts/count-host-long-ops.sh'
+      - 'infra/test/count-host-long-ops.test.sh'
       - 'infra/scripts/verify-fleet-list.sh'
       - 'infra/test/verify-fleet-list.test.sh'
       - 'infra/scripts/ensure-host-netfilter.sh'
@@ -53,7 +55,7 @@ on:
       environment:
         description: 'Fleet environment'
         type: choice
-        options: [Development, Staging, Production]
+        options: [Development, Staging, Production, Agent-1]
         default: Development
         required: true
       hosts:
@@ -187,13 +189,28 @@ jobs:
         if: ${{ github.event.inputs.edge_only != 'true' }}
         env:
           HOSTS_INPUT: ${{ steps.target.outputs.hosts }}
-          PT_EXPECT_CONTROL_PLANE_URL: ${{ (github.event_name == 'push' || inputs.environment == 'Development') && 'https://api-dev.platinum.dev' || (inputs.environment == 'Staging' && 'https://api-staging.platinum.dev' || 'https://api.platinum.dev') }}
+          PT_EXPECT_CONTROL_PLANE_URL: ${{ (github.event_name == 'push' || inputs.environment == 'Development') && 'https://api-dev.platinum.dev' || (inputs.environment == 'Staging' && 'https://api-staging.platinum.dev' || (inputs.environment == 'Agent-1' && 'https://agent1-api.platinum.dev' || 'https://api.platinum.dev')) }}
           # Development enables the protected datapath automatically. Staging
           # and Production require an explicit watched dispatch.
           PT_PROMOTE_SECRET_CARRIER: ${{ (github.event_name == 'push' || inputs.promote_secret_carrier) && '1' || '0' }}
         run: |
           read -r -a target_hosts <<< "$HOSTS_INPUT"
           infra/deploy-hosts.sh "${target_hosts[@]}"
+
+      - name: Authenticated create-exec-delete gate
+        if: ${{ github.event.inputs.edge_only != 'true' }}
+        uses: oven-sh/setup-bun@v2
+
+      - name: Prove customer-path liveness after the roll
+        if: ${{ github.event.inputs.edge_only != 'true' }}
+        env:
+          PT_TOKEN: ${{ secrets.PT_SMOKE_TOKEN }}
+          PT_API_URL: ${{ (github.event_name == 'push' || inputs.environment == 'Development') && 'https://api-dev.platinum.dev' || (inputs.environment == 'Staging' && 'https://api-staging.platinum.dev' || (inputs.environment == 'Agent-1' && 'https://agent1-api.platinum.dev' || 'https://api.platinum.dev')) }}
+        run: |
+          [ -n "$(printf %s "$PT_TOKEN" | tr -d '[:space:]')" ] || {
+            echo "::error::PT_SMOKE_TOKEN is empty in the selected GitHub Environment"; exit 1;
+          }
+          bun agent1/bench/run.ts --lane agent1 --layer liveness
 
       - name: Restart edge proxy only (health-gated)
         if: ${{ github.event.inputs.edge_only == 'true' }}

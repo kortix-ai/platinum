@@ -1,0 +1,19 @@
+{
+  "layer": "L3-durability",
+  "case": "c1-f2-backup-restore",
+  "lane": "agent1",
+  "startedAt": "2026-08-12T00:45:51.302Z",
+  "sandboxId": "sbx_01KZSPXHXGSD5FZWAR299X674F",
+  "backupSec": 5.2,
+  "detectionSec": 3.7,
+  "rtoSec": 9,
+  "rpoSec": 5.8,
+  "restoredState": "running",
+  "signedMarkerVerified": true,
+  "invariantHeld": true,
+  "notes": [
+    "fault scope: Cloud Hypervisor process kill on the single agent1 host; remote-backup recovery is proven, whole-physical-host failover remains a separate C1 step",
+    "RPO is a conservative upper bound: age at fault time of a timestamp synchronously persisted immediately before backup submission",
+    "control plane observed VM loss as failed-start"
+  ]
+}

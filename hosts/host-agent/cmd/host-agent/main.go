@@ -1454,8 +1454,12 @@ func heartbeatLoop(ctx context.Context) {
 				// isn't there. Cheap: stat + readdir of one shallow dir.
 				body["snapshotTemplates"] = scanSnapshotTemplates()
 			}
+			// Current filesystem capacity is admission-control telemetry, so it
+			// rides every heartbeat. Without this, the scheduler's >90%-used
+			// refusal can remain blind for the old five-minute dashboard cadence.
+			body["diskUsage"] = scanDiskCapacity()
 			// Per-host storage breakdown (macOS-style storage panel).
-			// Decoupled from the 30 s tick above because the recursive
+			// Decoupled from the capacity snapshot because the recursive
 			// walk is the dominant cost on a busy host (cas-chunks can
 			// be 50k+ files). Default cadence is every 60th tick = 5 min;
 			// scanDiskUsage's per-category mtime cache makes most of
@@ -1614,7 +1618,20 @@ func heartbeatLoop(ctx context.Context) {
 				SecretsEpochsTruncated bool `json:"secretsEpochsTruncated"`
 			}
 			if err := postJSON(fmt.Sprintf("/internal/hosts/%s/heartbeat", hostID), body, &resp); err != nil {
+				// Keep sustained failures visible without writing one line every 5s.
+				// The rollout gate consumes the accepted sequence below; this line is
+				// the causal evidence when that gate times out.
+				if tick == 1 || tick%6 == 0 {
+					log.Printf("[host-agent] heartbeat rejected: seq=%d: %v", tick, err)
+				}
 				continue
+			}
+			// An accepted regular heartbeat is stronger than startup readiness: it
+			// proves the full telemetry body passed the authoritative CP writer.
+			// Log at 5s and then every 30s so deploys can require seq>=7, beyond
+			// the scheduler's 30-second freshness cutoff, without journal noise.
+			if tick == 1 || tick%6 == 1 {
+				log.Printf("[host-agent] heartbeat accepted: seq=%d", tick)
 			}
 			noteAcceptedSecretsCapability(advertisedSecretsV)
 			noteSecretsEpochFeed(resp.SecretsEpochs, resp.SecretsEpochsTruncated)
@@ -1910,7 +1927,7 @@ func pollLoop(ctx context.Context) {
 		fresh := cmds[:0]
 		for _, c := range cmds {
 			ids = append(ids, c.ID)
-			if _, dup := inflightCmds.LoadOrStore(c.ID, struct{}{}); dup {
+			if _, dup := inflightCmds.LoadOrStore(commandDeliveryKey(c), struct{}{}); dup {
 				continue
 			}
 			fresh = append(fresh, c)
@@ -1952,8 +1969,19 @@ func executeHostCommand(ctx context.Context, c hostCommand) {
 	// Keep the id in the dedupe map for a grace period after the completion
 	// lands — a redelivery already in flight when we completed must still be
 	// recognized as a duplicate.
-	defer time.AfterFunc(30*time.Second, func() { inflightCmds.Delete(c.ID) })
+	defer time.AfterFunc(30*time.Second, func() { inflightCmds.Delete(commandDeliveryKey(c)) })
 	handle(ctx, c)
+}
+
+// commandDeliveryKey distinguishes at-least-once redelivery of one queue
+// attempt from an intentional control-plane retry of the same command row.
+// The CP increments attempts before putting a failed idempotent operation back
+// to pending. Dedupe by id alone suppressed that retry for 30 seconds; because
+// the host ACKed the suppressed delivery, the row then stayed in_progress until
+// its visibility timeout (30 minutes for archive/backup). Same id + same attempt
+// remains protected against a lost ACK executing twice.
+func commandDeliveryKey(c hostCommand) string {
+	return fmt.Sprintf("%s:%d", c.ID, c.Attempts)
 }
 
 // serialHostCommandLoop is split from the production handler so ordering is a
@@ -1980,6 +2008,7 @@ type hostCommand struct {
 	SandboxID *string         `json:"sandbox_id"`
 	Op        string          `json:"op"`
 	Payload   json.RawMessage `json:"payload"`
+	Attempts  int             `json:"attempts"`
 }
 
 func handle(ctx context.Context, c hostCommand) {
@@ -5611,16 +5640,30 @@ func hostCapacity() (cpu, ramMb, diskGb int) {
 // detectGPUs, gpuPoolMu/gpuPool/gpuInUse/vmGpuAssignments*).
 
 func detectPublicIP() string {
-	// Plain-text IP endpoint
-	resp, err := (&http.Client{Timeout: 5 * time.Second}).Get("https://api.ipify.org")
-	if err != nil {
-		return ""
-	}
-	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
-	ip := strings.TrimSpace(string(b))
-	if net.ParseIP(ip) != nil {
-		return ip
+	// A transient failure in one external echo service must never make a
+	// post-reboot register overwrite hosts.public_ip with the empty string.
+	// Try independent HTTPS endpoints within the same small boot budget. Host
+	// install should still pin PUBLIC_IP, but runtime self-discovery is the
+	// compatibility fallback for older hosts.
+	client := &http.Client{Timeout: 4 * time.Second}
+	for _, endpoint := range []string{
+		"https://api.ipify.org",
+		"https://checkip.amazonaws.com",
+		"https://ifconfig.me/ip",
+	} {
+		resp, err := client.Get(endpoint)
+		if err != nil {
+			continue
+		}
+		b, readErr := io.ReadAll(io.LimitReader(resp.Body, 128))
+		resp.Body.Close()
+		if readErr != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			continue
+		}
+		ip := strings.TrimSpace(string(b))
+		if net.ParseIP(ip) != nil {
+			return ip
+		}
 	}
 	return ""
 }

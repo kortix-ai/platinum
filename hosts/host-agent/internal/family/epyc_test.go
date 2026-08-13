@@ -36,7 +36,12 @@ func TestEpycMicroarch(t *testing.T) {
 		{"AMD EPYC 7543 32-Core Processor", "milan", ""},
 		{"AMD EPYC 7763 64-Core Processor", "milan", ""},
 
-		// Zen 4c — Siena, 8xxx. OUR ENTIRE PRODUCTION FLEET.
+		// Zen 4/5 — EPYC 4004 (Raphael) and 4005 (Grado). OUR AGENT1 FLEET.
+		{"AMD EPYC 4245P 6-Core Processor", "grado", "agent1 EM-B130E, was UNCLASSIFIED"},
+		{"AMD EPYC 4564P 16-Core Processor", "raphael", "EPYC 4004 Zen 4 edge family"},
+		{"AMD EPYC 4565P 16-Core Processor", "grado", "EPYC 4005 Zen 5 edge family"},
+
+		// Zen 4c — Siena, 8xxx. OUR PRODUCTION FLEET.
 		{"AMD EPYC 8434P 48-Core Processor", "siena", "prod nl-ams, was UNCLASSIFIED"},
 		{"AMD EPYC 8024P 8-Core Processor", "siena", ""},
 		{"AMD EPYC 8324P 32-Core Processor", "siena", ""},
@@ -94,6 +99,15 @@ func TestDetectClassifiesTheProdFleet(t *testing.T) {
 	}
 	if other := Detect("us-east"); other == got {
 		t.Fatal("family must be region-scoped: two regions produced the same family")
+	}
+}
+
+func TestDetectClassifiesTheAgent1Fleet(t *testing.T) {
+	cpuinfoPath = writeCPUInfo(t, "AuthenticAMD", "AMD EPYC 4245P 6-Core Processor")
+	defer func() { cpuinfoPath = "/proc/cpuinfo" }()
+
+	if got, want := Detect("fr-par"), "amd-grado-fr-par"; got != want {
+		t.Fatalf("Detect() = %q, want %q for the agent1 fleet", got, want)
 	}
 }
 

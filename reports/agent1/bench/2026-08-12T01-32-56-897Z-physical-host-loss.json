@@ -1,0 +1,23 @@
+{
+  "layer": "L3-durability",
+  "case": "c1-physical-host-loss",
+  "lane": "agent1",
+  "startedAt": "2026-08-12T01:32:56.902Z",
+  "sandboxId": "sbx_01KZSSKSEDFX34SBTEMXAABZ40",
+  "sourceHostId": "host_01KZSS3M1RRAT1K0E2XDVDE0GE",
+  "survivorHostId": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+  "backupSec": 4.4,
+  "detectionSec": null,
+  "rtoSec": null,
+  "rpoSec": null,
+  "signedMarkerVerified": false,
+  "sourcePoweredOff": false,
+  "restoredOnSurvivor": false,
+  "invariantHeld": false,
+  "notes": [
+    "fault scope: real Scaleway Elastic Metal power-off; recovery target is the second agent1 host",
+    "RPO is the age at power-off of a timestamp synchronously persisted immediately before backup submission",
+    "failure: Scaleway stop failed: /Users/markokraemer/.bash_profile: line 22: /Users/markokraemer/.langflow/uv/env: No such file or directory\n/Users/markokraemer/Projects/kortix/platinum-agentenv/apps/api/node_modules/@dotenvx/tooling",
+    "source power-on failed: Scaleway start failed: /Users/markokraemer/.bash_profile: line 22: /Users/markokraemer/.langflow/uv/env: No such file or directory\n/Users/markokraemer/Projects/kortix/platinum-agentenv/apps/api/node_modules/@dotenvx/tooling"
+  ]
+}

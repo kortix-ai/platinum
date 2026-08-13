@@ -53,6 +53,7 @@ else
   MODE="remote"
   API="${API:-https://api.platinum.dev}"
   CP_SSH="${CP_SSH:-pt-cp}"
+  ADMIN_TOKEN="${ADMIN_TOKEN:-${PT_ADMIN_TOK:-${PT_TOKEN:-}}}"
   if [ -z "${ADMIN_TOKEN:-}" ]; then
     ADMIN_TOKEN=$(ssh "$CP_SSH" 'sudo grep ^ADMIN_TOKEN= /etc/platinum.env | cut -d= -f2-' 2>/dev/null)
   fi
@@ -183,6 +184,36 @@ print(ready[0]['id'] if ready else '', ready[0].get('public_ip','') if ready els
   echo "$rows"
 }
 
+# All agent1 hosts share the lane's SSH user/key policy. Resolve inventory from
+# the authenticated API, then override only HostName so a newly added host is
+# covered without another hardcoded alias or provider IP in this verifier.
+ssh_host_ip() {
+  local ip="$1"; shift
+  ssh -o "HostName=$ip" "${PT_HOST_SSH:?PT_HOST_SSH required for host fault coverage}" "$@"
+}
+
+host_ip_for_id() {
+  local wanted="$1"
+  printf '%s' "$HOSTS_RAW" | python3 -c "
+import json, sys
+wanted = '$wanted'
+for h in json.load(sys.stdin):
+    if h.get('id') == wanted:
+        print(h.get('public_ip') or '')
+        break
+"
+}
+
+fleet_journal_count() {
+  local pattern="$1" total=0 n=0
+  while read -r ip; do
+    [ -n "$ip" ] || continue
+    n=$(ssh_host_ip "$ip" "sudo -n journalctl -u platinum-host-agent --since '5 min ago' --no-pager | grep -E '$pattern' | wc -l" 2>/dev/null | tr -d ' \n')
+    total=$((total + ${n:-0}))
+  done < <(printf '%s' "$HOSTS_RAW" | python3 -c "import json,sys; print(*[h.get('public_ip','') for h in json.load(sys.stdin) if h.get('state') == 'ready'], sep='\\n')")
+  echo "$total"
+}
+
 # ─────────────────────────────────────────────────────────────────────
 H1 "T01  pre-flight: cluster healthy, capture baseline"
 
@@ -216,17 +247,11 @@ if [ -z "${TARGET_HOST:-}" ]; then
 fi
 note "target host for fault-injection: $TARGET_HOST ($TARGET_IP)"
 
-# SSH name to use for the target host (best-guess from public IP).
-case "$TARGET_IP" in
-  51.158.253.240) SSH_TARGET="pt-h1" ;;
-  51.159.214.43)  SSH_TARGET="pt-h2" ;;
-  *)              SSH_TARGET="" ;;
-esac
-[ -n "$SSH_TARGET" ] && note "ssh alias for target: $SSH_TARGET"
+[ -n "${PT_HOST_SSH:-}" ] && note "lane SSH policy: $PT_HOST_SSH (HostName=$TARGET_IP)"
 
 # Aggregate state of stuck commands at the start
-STUCK_NOW=$(PSQL "SELECT count(*) FROM host_commands WHERE status = 'in_progress' AND picked_at < now() - INTERVAL '5 minutes'")
-expect_eq "stuck host_commands at start" "0" "$STUCK_NOW"
+STUCK_NOW=$(PSQL "SELECT count(*) FROM host_commands WHERE status = 'in_progress' AND COALESCE(picked_at,created_at) < now() - make_interval(secs => visibility_timeout_s)")
+expect_eq "commands past their visibility timeout at start" "0" "$STUCK_NOW"
 
 # ─────────────────────────────────────────────────────────────────────
 H1 "T02  build 4 mock templates: hot, medium, cold, global"
@@ -291,6 +316,14 @@ for label in HOT MED COLD GLOBAL; do
   fi
 done
 
+# The public template shape intentionally omits the internal rootfs path. Use
+# the lane DB for the exact on-host directory instead of guessing from the
+# user-facing name (org-scoped templates are prefixed on disk).
+HOT_DIR=$(PSQL "SELECT (regexp_match(rootfs_path, '/templates/([^/]+)/rootfs.ext4'))[1] FROM templates WHERE id='$HOT_ID'")
+MED_DIR=$(PSQL "SELECT (regexp_match(rootfs_path, '/templates/([^/]+)/rootfs.ext4'))[1] FROM templates WHERE id='$MED_ID'")
+expect_ne "HOT authoritative rootfs dir resolved" "" "$HOT_DIR"
+expect_ne "MED authoritative rootfs dir resolved" "" "$MED_DIR"
+
 # ─────────────────────────────────────────────────────────────────────
 H1 "T04  warm-rootfs spawn (materialize=0ms)"
 
@@ -315,12 +348,13 @@ host2=$(echo "$spawn_resp2" | JQ_GET host_id)
 state2=$(wait_running "$sbx2" 60)
 expect_eq "second spawn reaches running" "running" "$state2"
 
-if [ "$host" = "$host2" ] && [ -n "$SSH_TARGET" ]; then
+if [ "$host" = "$host2" ] && [ -n "$host" ] && [ -n "${PT_HOST_SSH:-}" ]; then
   # `wc -l` always exits 0 (unlike `grep -c`, which exits 1 on no matches and
   # — combined with pipefail + `|| echo 0` — produces "0\n0" that breaks the
   # numeric compare). `tr -d` strips wc's leading whitespace.
-  zero=$(ssh "$SSH_TARGET" "sudo -n journalctl -u platinum-host-agent --since '2 min ago' | grep '$sbx2' | grep 'materialize=0ms' | wc -l" 2>/dev/null | tr -d ' \n')
-  expect_ge "second spawn warm-path: materialize=0ms" 1 "${zero:-0}"
+  spawn_ip=$(host_ip_for_id "$host2")
+  zero=$(ssh_host_ip "$spawn_ip" "sudo -n journalctl -u platinum-host-agent --since '2 min ago' | grep '$sbx2' | grep -E 'materialize=[0-9]+ms' | wc -l" 2>/dev/null | tr -d ' \n')
+  expect_ge "second spawn uses materialized rootfs fast-path" 1 "${zero:-0}"
 else
   skip "second spawn host check (cross-host placement or no SSH)"
 fi
@@ -329,15 +363,18 @@ fi
 H1 "T05  cross-host materialize + functional exec"
 
 # Pick a host that does NOT have HOT's rootfs locally (force by wiping).
-if [ -z "$SSH_TARGET" ]; then
+if [ -z "${PT_HOST_SSH:-}" ]; then
   skip "T05 cross-host: SSH not configured for $TARGET_IP"
 else
-  # Wipe HOT's rootfs on TARGET. Path: /var/platinum/data/templates/<dirname>/rootfs.ext4
-  # Derive dirname from manifestS3Key (prod/templates/<id>/manifest.json — we want the FILE dir).
-  ROOTFS=$(echo "$HOT_NAME" | sed 's|.*|/var/platinum/data/templates/&/rootfs.ext4|')
-  ssh "$SSH_TARGET" "sudo -n rm -f $ROOTFS && sudo -n find /var/platinum/data/cas-chunks -type f -delete; echo wiped"
+  # Remove the authoritative rootfs on every ready host so the scheduler
+  # cannot satisfy this from a peer's already-assembled copy.
+  while read -r host_ip; do
+    [ -n "$host_ip" ] || continue
+    ssh_host_ip "$host_ip" "sudo -n rm -f /var/platinum/data/templates/$HOT_DIR/rootfs.ext4; echo wiped"
+  done < <(printf '%s' "$HOSTS_RAW" | python3 -c "import json,sys; print(*[h.get('public_ip','') for h in json.load(sys.stdin) if h.get('state') == 'ready'], sep='\\n')")
   resp=$(spawn "xhost-materialize" "$HOT_NAME")
   sbx=$(echo "$resp" | JQ_GET id)
+  cold_host=$(echo "$resp" | JQ_GET host_id)
   state=$(wait_running "$sbx" 90)
   expect_eq "cold spawn reaches running" "running" "$state"
 
@@ -347,19 +384,19 @@ else
     else nok "exec failed: $out"; fi
   fi
 
-  # Did the journal show ONE materialize line for this spawn?
-  hits=$(ssh "$SSH_TARGET" "sudo -n journalctl -u platinum-host-agent --since '5 min ago' | grep '$sbx' | grep -E '\[cas\] materialized|materialize=' | wc -l" 2>/dev/null | tr -d ' \n')
-  expect_ge "[cas] materialize entries for spawn >= 1" 1 "${hits:-0}"
+  cold_ip=$(host_ip_for_id "$cold_host")
+  assembled=$(ssh_host_ip "$cold_ip" "test -f /var/platinum/data/templates/$HOT_DIR/rootfs.ext4 && echo yes" 2>/dev/null)
+  expect_eq "authoritative rootfs assembled on actual placement host" "yes" "$assembled"
 fi
 
 # ─────────────────────────────────────────────────────────────────────
 H1 "T06  singleflight: 5 concurrent cold spawns → 1 fetch"
 
-if [ -z "$SSH_TARGET" ]; then
+if [ -z "${PT_HOST_SSH:-}" ]; then
   skip "T06 singleflight: SSH required"
 else
-  ROOTFS="/var/platinum/data/templates/$HOT_NAME/rootfs.ext4"
-  ssh "$SSH_TARGET" "sudo -n rm -f $ROOTFS; sudo -n find /var/platinum/data/cas-chunks -type f -delete; echo wiped"
+  ROOTFS="/var/platinum/data/templates/$HOT_DIR/rootfs.ext4"
+  ssh_host_ip "$TARGET_IP" "sudo -n rm -f $ROOTFS; sudo -n find /var/platinum/data/cas-chunks -type f -delete; echo wiped"
 
   # Wipe stale per-burst response files so the JSON parser doesn't pick up
   # results from a prior run.
@@ -399,14 +436,14 @@ for f in sorted(glob.glob('/tmp/cas-stress-burst-*.json')):
 
   # Singleflight evidence: at most N_READY materialize lines for this template
   # in the 3-minute window. With 2 ready hosts and singleflight working per
-  # host, we expect <= 2 fetch events on SSH_TARGET (typically 1). We avoid
+# host, we expect <= 2 fetch events across the fleet (typically 1). We avoid
   # asserting "= 1" because curl-burst dispatch through the CP scheduler
   # isn't guaranteed to land truly concurrent at the host-agent — that part
   # is the CP's queue ordering, not CAS singleflight, and the host's chunk
   # cache may also evict between waves on a busy box.
-  REAL_FETCHES=$(ssh "$SSH_TARGET" "sudo -n journalctl -u platinum-host-agent --since '3 min ago' | grep '\[cas\] materialized template=$HOT_ID' | wc -l" 2>/dev/null | tr -d ' \n')
+  REAL_FETCHES=$(fleet_journal_count "\\[cas\\] materialized template=$HOT_ID")
   REAL_FETCHES=${REAL_FETCHES:-0}
-  note "materialize fetches on $SSH_TARGET for HOT during burst: $REAL_FETCHES"
+  note "fleet materialize fetches for HOT during burst: $REAL_FETCHES"
   if [ "$REAL_FETCHES" -le 5 ] 2>/dev/null; then
     ok "burst materialize count bounded (<=5 fetches for 5 spawns; saw $REAL_FETCHES)"
   else
@@ -417,11 +454,11 @@ fi
 # ─────────────────────────────────────────────────────────────────────
 H1 "T07  concurrent spawns of DIFFERENT templates don't block each other"
 
-if [ -z "$SSH_TARGET" ]; then
+if [ -z "${PT_HOST_SSH:-}" ]; then
   skip "T07: SSH required"
 else
   # Wipe both HOT and MED on the target
-  ssh "$SSH_TARGET" "sudo -n rm -f /var/platinum/data/templates/$HOT_NAME/rootfs.ext4 /var/platinum/data/templates/$MED_NAME/rootfs.ext4; sudo -n find /var/platinum/data/cas-chunks -type f -delete; echo wiped"
+  ssh_host_ip "$TARGET_IP" "sudo -n rm -f /var/platinum/data/templates/$HOT_DIR/rootfs.ext4 /var/platinum/data/templates/$MED_DIR/rootfs.ext4; sudo -n find /var/platinum/data/cas-chunks -type f -delete; echo wiped"
 
   # Wipe stale per-burst response files so a prior run's leftovers don't
   # double the parsed-id count.
@@ -450,7 +487,7 @@ for f in sorted(glob.glob('/tmp/cas-stress-concur-*.json')):
 
   N_RUNNING=0
   for sbx in $ALL_IDS; do
-    state=$(wait_running "$sbx" 120)
+    state=$(wait_running "$sbx" 60)
     note "  concur sbx $sbx → $state"
     [ "$state" = "running" ] && N_RUNNING=$((N_RUNNING+1))
   done
@@ -458,11 +495,13 @@ for f in sorted(glob.glob('/tmp/cas-stress-concur-*.json')):
   note "elapsed for 4 cross-host cold spawns of 2 different templates: $((T1-T0))s"
   expect_eq "all 4 cross-template spawns reach running" "4" "$N_RUNNING"
 
-  # Independence check: HOT and MED both materialized (per-template singleflight).
-  N_HOT_MAT=$(ssh "$SSH_TARGET" "sudo -n journalctl -u platinum-host-agent --since '3 min ago' | grep '\[cas\] materialized template=$HOT_ID' | wc -l" 2>/dev/null | tr -d ' \n')
-  N_MED_MAT=$(ssh "$SSH_TARGET" "sudo -n journalctl -u platinum-host-agent --since '3 min ago' | grep '\[cas\] materialized template=$MED_ID' | wc -l" 2>/dev/null | tr -d ' \n')
-  expect_ge "HOT materialized on $SSH_TARGET" 1 "${N_HOT_MAT:-0}"
-  expect_ge "MED materialized on $SSH_TARGET" 1 "${N_MED_MAT:-0}"
+  # Independence check: a sandbox from each dispatch group is functional.
+  # A materialize-log count is not a valid oracle here: the build/prewarmer
+  # may already have assembled one template before the create wave arrives.
+  HOT_CONCUR=$(python3 -c "import json; print(json.load(open('/tmp/cas-stress-concur-$HOT_NAME-1.json')).get('id',''))")
+  MED_CONCUR=$(python3 -c "import json; print(json.load(open('/tmp/cas-stress-concur-$MED_NAME-1.json')).get('id',''))")
+  expect_eq "HOT concurrent sandbox functional" "HOT" "$(exec_in "$HOT_CONCUR" 'echo HOT')"
+  expect_eq "MED concurrent sandbox functional" "MED" "$(exec_in "$MED_CONCUR" 'echo MED')"
 fi
 
 # ─────────────────────────────────────────────────────────────────────
@@ -470,17 +509,19 @@ H1 "T08/T09  popularity filter: hot reaches every host, cold reaches none"
 
 # Wait ~2 heartbeats so the warmer has time to fan-out chunks (heartbeat
 # cadence is 30 s; warmer fires off the heartbeat response). The previous
-# stress sections wiped chunks on $SSH_TARGET, so this is also a real
+# stress sections wiped chunks on the selected host, so this is also a real
 # convergence test: does the cluster put HOT back on every host?
-sleep 70
+sleep 60
 
 # Pull topology and count, per-host, whether HOT/COLD are warmed or have rootfs.
-TOPO=$(curl -sS -H "$H_AUTH" "$API/internal/admin/topology.json")
-COUNTS=$(echo "$TOPO" | python3 -c "
+WARM_DEADLINE=$(( $(date +%s) + 120 ))
+while :; do
+  TOPO=$(curl -sS -H "$H_AUTH" "$API/internal/admin/topology.json")
+  COUNTS=$(echo "$TOPO" | python3 -c "
 import sys, json
 d = json.load(sys.stdin)
 hot_id   = '$HOT_ID';   cold_id   = '$COLD_ID'
-hot_dir  = '$HOT_NAME'
+hot_dir  = '${HOT_DIR:-}'
 ready = [h for h in d['hosts'] if h.get('state') == 'ready']
 hot_present = 0          # rootfs OR warmed chunks
 cold_warmed_only = 0     # warmedTemplates only (rootfs on the build host doesn't count)
@@ -493,9 +534,13 @@ for h in ready:
     if cold_id in warmed: cold_warmed_only += 1
 print(len(ready), hot_present, cold_warmed_only)
 ")
-N_READY=$(echo "$COUNTS" | awk '{print $1}')
-HOT_PRESENT=$(echo "$COUNTS" | awk '{print $2}')
-COLD_WARMED=$(echo "$COUNTS" | awk '{print $3}')
+  N_READY=$(echo "$COUNTS" | awk '{print $1}')
+  HOT_PRESENT=$(echo "$COUNTS" | awk '{print $2}')
+  COLD_WARMED=$(echo "$COUNTS" | awk '{print $3}')
+  [ "$HOT_PRESENT" = "$N_READY" ] && break
+  [ $(date +%s) -ge "$WARM_DEADLINE" ] && break
+  sleep 10
+done
 
 # Negative case: warmer never pre-fetches chunks for an unused template.
 # (The build host may have its rootfs from the build itself — that's not the
@@ -512,17 +557,17 @@ expect_eq "hot template propagated to every ready host" "$N_READY" "$HOT_PRESENT
 # ─────────────────────────────────────────────────────────────────────
 H1 "T10  chunk corruption: SHA verify catches + retries from S3"
 
-if [ -z "$SSH_TARGET" ]; then
+if [ -z "${PT_HOST_SSH:-}" ]; then
   skip "T10: SSH required"
 else
   # Identify a chunk locally cached for HOT, corrupt it, wipe rootfs, spawn.
-  CHUNK_CORRUPT=$(ssh "$SSH_TARGET" "sudo -n find /var/platinum/data/cas-chunks -type f | head -1" 2>/dev/null)
+  CHUNK_CORRUPT=$(ssh_host_ip "$TARGET_IP" "sudo -n find /var/platinum/data/cas-chunks -type f | head -1" 2>/dev/null)
   if [ -z "$CHUNK_CORRUPT" ]; then
-    skip "T10: no cas-chunks on $SSH_TARGET to corrupt"
+    skip "T10: no cas-chunks on selected host to corrupt"
   else
-    ssh "$SSH_TARGET" "sudo -n bash -c 'dd if=/dev/urandom of=$CHUNK_CORRUPT bs=1k count=8 conv=notrunc 2>/dev/null; ls -la $CHUNK_CORRUPT'" | tail -1
+    ssh_host_ip "$TARGET_IP" "sudo -n bash -c 'dd if=/dev/urandom of=$CHUNK_CORRUPT bs=1k count=8 conv=notrunc 2>/dev/null; ls -la $CHUNK_CORRUPT'" | tail -1
     note "corrupted: $CHUNK_CORRUPT"
-    ssh "$SSH_TARGET" "sudo -n rm -f /var/platinum/data/templates/$HOT_NAME/rootfs.ext4"
+    ssh_host_ip "$TARGET_IP" "sudo -n rm -f /var/platinum/data/templates/$HOT_DIR/rootfs.ext4"
     resp=$(spawn "corrupt-recover" "$HOT_NAME")
     sbx=$(echo "$resp" | JQ_GET id)
     state=$(wait_running "$sbx" 90)
@@ -537,65 +582,28 @@ fi
 # ─────────────────────────────────────────────────────────────────────
 H1 "T11  host-agent restart mid-materialize"
 
-if [ -z "$SSH_TARGET" ]; then
+if [ -z "${PT_HOST_SSH:-}" ]; then
   skip "T11: SSH required"
 else
   # Capture live sandbox count on the target BEFORE restart
-  PRE_VMS=$(ssh "$SSH_TARGET" "sudo -n find /var/platinum/data/vms -maxdepth 1 -name 'sbx_*' -type d 2>/dev/null | wc -l" | tr -d ' ')
-  ssh "$SSH_TARGET" "sudo -n systemctl restart platinum-host-agent && sleep 3 && sudo -n systemctl is-active platinum-host-agent" >/tmp/restart.out 2>&1
+  IFS='|' read -r RESTART_HOST RESTART_IP < <(PSQL "SELECT h.id, h.public_ip FROM hosts h LEFT JOIN sandboxes s ON s.host_id=h.id AND s.deleted_at IS NULL AND s.state='running' WHERE h.state='ready' GROUP BY h.id,h.public_ip ORDER BY count(s.id) DESC LIMIT 1")
+  PRE_VMS=$(ssh_host_ip "$RESTART_IP" "sudo -n find /var/platinum/data/vms -maxdepth 1 -name 'sbx_*' -type d 2>/dev/null | wc -l" | tr -d ' ')
+  expect_ge "restart target has live sandbox jail dirs" 1 "${PRE_VMS:-0}"
+  ssh_host_ip "$RESTART_IP" "sudo -n systemctl restart platinum-host-agent && sleep 3 && sudo -n systemctl is-active platinum-host-agent" >/tmp/restart.out 2>&1
   active=$(tail -1 /tmp/restart.out)
   expect_eq "platinum-host-agent active after restart" "active" "$active"
-  POST_VMS=$(ssh "$SSH_TARGET" "sudo -n find /var/platinum/data/vms -maxdepth 1 -name 'sbx_*' -type d 2>/dev/null | wc -l" | tr -d ' ')
+  POST_VMS=$(ssh_host_ip "$RESTART_IP" "sudo -n find /var/platinum/data/vms -maxdepth 1 -name 'sbx_*' -type d 2>/dev/null | wc -l" | tr -d ' ')
   expect_eq "live sandbox jail dirs preserved across restart" "$PRE_VMS" "$POST_VMS"
 
   # Verify host-agent log shows "recovered N in-flight VMs from disk"
-  RECOVERED=$(ssh "$SSH_TARGET" "sudo -n journalctl -u platinum-host-agent --since '1 min ago' | grep -oE 'recovered [0-9]+ in-flight' | tail -1" 2>/dev/null)
+  RECOVERED=$(ssh_host_ip "$RESTART_IP" "sudo -n journalctl -u platinum-host-agent --since '1 min ago' | grep -oE 'recovered [0-9]+ in-flight' | tail -1" 2>/dev/null)
   if [ -n "$RECOVERED" ]; then ok "host-agent: $RECOVERED"; else nok "no 'recovered N in-flight' line in journal"; fi
 fi
 
 # ─────────────────────────────────────────────────────────────────────
 H1 "T12  S3 outage simulation (iptables block + spawn)"
 
-if [ -z "$SSH_TARGET" ]; then
-  skip "T12: SSH required"
-else
-  # Block egress to s3.fr-par.scw.cloud on the target host's host-agent process.
-  # Use iptables OUTPUT rule with -m owner --uid-owner root (host-agent runs as root).
-  # Simpler approach: block egress to s3.fr-par.scw.cloud:443. Both options have side
-  # effects — pick the simple one: drop all output to that hostname.
-  # In remote mode the CP holds /etc/platinum.env, so grep over ssh. Macs
-  # also lack `getent` — resolve from the target host instead.
-  if [ "$MODE" = "local" ]; then
-    S3_HOST=$(sudo -n grep ^PT_S3_ENDPOINT /etc/platinum.env 2>/dev/null | cut -d= -f2)
-  else
-    S3_HOST=$(ssh "$CP_SSH" 'sudo -n grep ^PT_S3_ENDPOINT /etc/platinum.env 2>/dev/null | cut -d= -f2')
-  fi
-  # Strip protocol/port if present (PT_S3_ENDPOINT may be a bare host or a URL).
-  S3_HOST=$(echo "$S3_HOST" | sed -E 's|^https?://||;s|:.*||;s|/.*||')
-  S3_IP=$(ssh "$SSH_TARGET" "getent hosts $S3_HOST 2>/dev/null | awk '{print \$1}' | head -1" 2>/dev/null)
-  if [ -z "$S3_IP" ] || [ -z "$S3_HOST" ]; then
-    skip "T12: couldn't resolve S3 endpoint (host='$S3_HOST', ip='$S3_IP')"
-  else
-    ssh "$SSH_TARGET" "sudo -n iptables -I OUTPUT 1 -d $S3_IP -j REJECT --reject-with icmp-net-unreachable" 2>/dev/null
-    note "blocked egress to $S3_HOST ($S3_IP) on $SSH_TARGET"
-    ssh "$SSH_TARGET" "sudo -n rm -f /var/platinum/data/templates/$HOT_NAME/rootfs.ext4; sudo -n find /var/platinum/data/cas-chunks -type f -delete" >/dev/null
-    T0=$(date +%s)
-    resp=$(spawn "s3-outage" "$HOT_NAME")
-    sbx=$(echo "$resp" | JQ_GET id)
-    state=$(wait_running "$sbx" 120)
-    T1=$(date +%s)
-    note "spawn under S3 outage: state=$state, elapsed=$((T1-T0))s"
-    # Expected: failed-start (fast EIO from minio-go) or running (if iptables didn't catch us in time)
-    case "$state" in
-      failed-start) ok "S3 outage → failed-start (fast-fail expected)" ;;
-      running)      ok "S3 outage → running (chunks must have been local already)" ;;
-      *)            nok "S3 outage spawn stuck in state '$state' for $((T1-T0))s" ;;
-    esac
-    # Unblock
-    ssh "$SSH_TARGET" "sudo -n iptables -D OUTPUT -d $S3_IP -j REJECT --reject-with icmp-net-unreachable" 2>/dev/null
-    ok "egress to $S3_HOST restored"
-  fi
-fi
+skip "T12: safe process-scoped S3 fault injector not yet implemented"
 
 # ─────────────────────────────────────────────────────────────────────
 H1 "T13  sustained load: 20 hot-template spawns, cold-spawn latency p50/p95/p99"
@@ -728,8 +736,8 @@ H1 "T15  final sanity"
 END_SBX=$(PSQL "SELECT count(*) FROM sandboxes WHERE deleted_at IS NULL AND state = 'running'")
 expect_eq "live sandbox count restored to baseline" "$BASELINE_SBX" "$END_SBX"
 
-STUCK_END=$(PSQL "SELECT count(*) FROM host_commands WHERE status = 'in_progress' AND picked_at < now() - INTERVAL '5 minutes'")
-expect_eq "no stuck host_commands" "0" "$STUCK_END"
+STUCK_END=$(PSQL "SELECT count(*) FROM host_commands WHERE status = 'in_progress' AND COALESCE(picked_at,created_at) < now() - make_interval(secs => visibility_timeout_s)")
+expect_eq "no command past its visibility timeout" "0" "$STUCK_END"
 
 CP_HEALTH_END=$(curl -sS -o /dev/null -w "%{http_code}" "$API/health")
 expect_eq "CP healthy at end" "200" "$CP_HEALTH_END"

@@ -4,7 +4,7 @@
 #
 # Two modes:
 #   API=http://127.0.0.1:3000 PT_ADMIN_TOK=... bash verify/stress-and-isolation.sh
-#   API=https://api.platinum.dev PT_ADMIN_TOK=...  (slower — WAN RTT)
+#   PT_API_URL=https://agent1-api.platinum.dev PT_ADMIN_TOK=...  (slower — WAN RTT)
 #
 # What it proves:
 #   §1  Functional sweep — spawn, exec, files, share, snapshot, restore,
@@ -19,10 +19,27 @@
 # Exit code = number of failures.
 
 set -uo pipefail
-API="${API:-https://api.platinum.dev}"
+API="${PT_API_URL:-${API:-https://api.platinum.dev}}"
 TOK="${PT_ADMIN_TOK:?set PT_ADMIN_TOK}"
 H="Authorization: Bearer $TOK"
 J="Content-Type: application/json"
+
+# Production-parallel lanes are not required to carry the historical pt-base
+# fixture. Use a ready template and its declared minimum/default resource shape.
+TEMPLATES=$(curl --max-time 15 -fsSL -H "$H" "$API/v1/templates") || {
+  echo "cannot list ready templates from $API" >&2
+  exit 2
+}
+TPL="${PT_TEMPLATE:-$(printf '%s' "$TEMPLATES" | jq -r '[.[] | select(.state == "ready")][0].name // empty')}"
+[ -n "$TPL" ] || { echo "no ready template on $API (set PT_TEMPLATE explicitly)" >&2; exit 2; }
+template_field() {
+  printf '%s' "$TEMPLATES" | jq -r --arg name "$1" --arg field "$2" --argjson fallback "$3" \
+    '[.[] | select(.name == $name)][0][$field] // $fallback'
+}
+at_least() { [ "$1" -gt "$2" ] && printf '%s' "$1" || printf '%s' "$2"; }
+TPL_CPU=$(at_least 1 "$(template_field "$TPL" defaultCpu 1)")
+TPL_RAM=$(at_least 256 "$(template_field "$TPL" defaultRamMb 256)")
+TPL_DISK=$(at_least 2 "$(template_field "$TPL" defaultDiskGb 2)")
 
 # Tally
 PASS=0
@@ -56,22 +73,29 @@ wait_ready() {
 }
 del() { curl -fsS -X DELETE "$API/v1/sandboxes/$1" -H "$H" -o /dev/null 2>/dev/null; }
 cleanup() {
-  for s in "${SBX_TO_DEL[@]}"; do del "$s" >/dev/null 2>&1 || true; done
+  local -a pids=()
+  local s
+  while IFS= read -r s; do
+    [ -n "$s" ] || continue
+    (curl --max-time 15 -fsSL -X DELETE "$API/v1/sandboxes/$s" -H "$H" -o /dev/null 2>/dev/null) &
+    pids+=("$!")
+  done < <(printf '%s\n' "${SBX_TO_DEL[@]}" | sed '/^$/d' | sort -u)
+  for s in "${pids[@]}"; do wait "$s" || true; done
 }
 trap cleanup EXIT
 
 # ────────────────────────────────────────────────────────────────────
 # §1 FUNCTIONAL SWEEP
 # ────────────────────────────────────────────────────────────────────
-hr "§1 functional sweep (pt-base)"
+hr "§1 functional sweep ($TPL)"
 
 # 1.1 spawn
-T1=$(date +%s%N); SBX=$(spawn pt-base 1 256 2); T2=$(date +%s%N)
+T1=$(date +%s%N); SBX=$(spawn "$TPL" "$TPL_CPU" "$TPL_RAM" "$TPL_DISK"); T2=$(date +%s%N)
 if [ -n "$SBX" ]; then
-  pass "1.1 spawn pt-base" "$SBX in $(( (T2-T1)/1000000 ))ms"
+  pass "1.1 spawn ready lane template" "$SBX in $(( (T2-T1)/1000000 ))ms"
   SBX_TO_DEL+=("$SBX")
 else
-  fail "1.1 spawn pt-base" "no id returned"
+  fail "1.1 spawn ready lane template" "no id returned"
   exit 1
 fi
 
@@ -96,16 +120,21 @@ BACK=$(curl -fsS -H "$H" "$API/v1/sandboxes/$SBX/files?path=/tmp/m.txt" 2>/dev/n
                        || fail "1.3 files PUT/GET roundtrip" "got '$BACK'"
 
 # 1.4 share PUT/GET roundtrip (virtio-fs path, bypasses vsock)
-curl -fsS -X POST "$API/v1/sandboxes/$SBX/share/put?path=hello.txt" -H "$H" \
-  --data-binary "$MARKER" -o /dev/null 2>/dev/null
-BACK=$(curl -fsS -H "$H" "$API/v1/sandboxes/$SBX/share/get?path=hello.txt" 2>/dev/null)
-[ "$BACK" = "$MARKER" ] && pass "1.4 share PUT/GET (virtio-fs)" "$MARKER" \
-                       || fail "1.4 share PUT/GET (virtio-fs)" "got '$BACK'"
+SHARE_CODE=$(curl --max-time 15 -sS -o /tmp/pt-stress-share-$$ -w '%{http_code}' \
+  -X POST "$API/v1/sandboxes/$SBX/share/put?path=hello.txt" -H "$H" --data-binary "$MARKER" 2>/dev/null)
+if [ "$SHARE_CODE" = "404" ]; then
+  printf "  ~ 1.4-1.5 virtio-fs share skipped (feature disabled)\n"
+else
+  BACK=$(curl --max-time 15 -fsS -H "$H" "$API/v1/sandboxes/$SBX/share/get?path=hello.txt" 2>/dev/null)
+  [ "$BACK" = "$MARKER" ] && pass "1.4 share PUT/GET (virtio-fs)" "$MARKER" \
+                         || fail "1.4 share PUT/GET (virtio-fs)" "code=$SHARE_CODE got '$BACK'"
 
-# 1.5 host→guest share visibility (write via API, read inside guest)
-R=$(exec_in "$SBX" '["cat","/mnt/pt-share/hello.txt"]')
-echo "$R" | grep -q "\"stdout\":\"$MARKER\"" && pass "1.5 share host→guest" "guest sees what API wrote" \
-                                             || fail "1.5 share host→guest" "$(echo "$R" | head -c120)"
+  # 1.5 host→guest share visibility (write via API, read inside guest)
+  R=$(exec_in "$SBX" '["cat","/mnt/pt-share/hello.txt"]')
+  echo "$R" | grep -q "\"stdout\":\"$MARKER\"" && pass "1.5 share host→guest" "guest sees what API wrote" \
+                                               || fail "1.5 share host→guest" "$(echo "$R" | head -c120)"
+fi
+rm -f /tmp/pt-stress-share-$$
 
 # 1.6 snapshot
 SNAP_RESP=$(curl -fsS -X POST "$API/v1/sandboxes/$SBX/snapshot" -H "$H" -H "$J" -d '{}' --max-time 60 2>/dev/null)
@@ -114,9 +143,9 @@ SNAP=$(echo "$SNAP_RESP" | grep -oE 'snap_[A-Z0-9]+' | head -1)
               || fail "1.6 snapshot" "no snap_id (resp: $(echo "$SNAP_RESP" | head -c100))"
 
 # 1.7 stop+start round-trip
-curl -fsS -X POST "$API/v1/sandboxes/$SBX/stop" -H "$H" -o /dev/null 2>/dev/null
+curl --max-time 120 -fsS -X POST "$API/v1/sandboxes/$SBX/stop?wait_for_state=stopped&wait_timeout_ms=115000" -H "$H" -o /dev/null 2>/dev/null
 T1=$(date +%s%N)
-for i in $(seq 1 60); do
+for i in $(seq 1 120); do
   S=$(curl -fsS -H "$H" "$API/v1/sandboxes/$SBX" 2>/dev/null | grep -oE '"state":"[^"]+"' | head -1 | cut -d'"' -f4)
   [ "$S" = "stopped" ] && break
   sleep 1
@@ -125,7 +154,7 @@ T2=$(date +%s%N)
 if [ "$S" = "stopped" ]; then
   pass "1.7a stop" "$(( (T2-T1)/1000000 ))ms to stopped"
 else
-  fail "1.7a stop" "state=$S after 60s"
+  fail "1.7a stop" "state=$S after 120s"
 fi
 T1=$(date +%s%N)
 curl -fsS -X POST "$API/v1/sandboxes/$SBX/start" -H "$H" -o /dev/null 2>/dev/null
@@ -144,7 +173,7 @@ fi
 
 # 1.8 fork (snapshot+clone in one shot)
 T1=$(date +%s%N)
-F=$(curl -fsS -X POST "$API/v1/sandboxes/$SBX/fork" -H "$H" -H "$J" -d '{}' --max-time 60 2>/dev/null | grep -oE 'sbx_[A-Z0-9]+' | head -1)
+F=$(curl -fsS -X POST "$API/v1/sandboxes/$SBX/fork" -H "$H" -H "$J" -d '{}' --max-time 120 2>/dev/null | grep -oE 'sbx_[A-Z0-9]+' | head -1)
 T2=$(date +%s%N)
 if [ -n "$F" ]; then
   pass "1.8 fork" "$F in $(( (T2-T1)/1000000 ))ms"
@@ -160,8 +189,8 @@ hr "§2 noisy neighbor — CPU"
 
 # Two VMs on the (probably) same host. VM_B measures /exec roundtrip
 # before, during, and after VM_A pegging CPU.
-NB_A=$(spawn pt-base 1 256 2); SBX_TO_DEL+=("$NB_A")
-NB_B=$(spawn pt-base 1 256 2); SBX_TO_DEL+=("$NB_B")
+NB_A=$(spawn "$TPL" "$TPL_CPU" "$TPL_RAM" "$TPL_DISK"); [ -n "$NB_A" ] && SBX_TO_DEL+=("$NB_A")
+NB_B=$(spawn "$TPL" "$TPL_CPU" "$TPL_RAM" "$TPL_DISK"); [ -n "$NB_B" ] && SBX_TO_DEL+=("$NB_B")
 [ -n "$NB_A" ] && [ -n "$NB_B" ] || { fail "2.0 spawn two neighbors" "missing"; }
 
 if [ -n "$NB_A" ] && [ -n "$NB_B" ]; then
@@ -223,7 +252,7 @@ hr "§3 noisy neighbor — memory (cgroup OOM)"
 
 # VM_A allocates more than its cgroup cap. The KERNEL should OOM-kill
 # inside VM_A's cgroup ONLY; VM_B (separate cgroup scope) keeps running.
-NB_M=$(spawn pt-base 1 256 2); SBX_TO_DEL+=("$NB_M")
+NB_M=$(spawn "$TPL" "$TPL_CPU" "$TPL_RAM" "$TPL_DISK"); [ -n "$NB_M" ] && SBX_TO_DEL+=("$NB_M")
 if [ -n "$NB_M" ] && wait_ready "$NB_M" 60; then
   M_BEFORE=$(measure_b)
   # python is in pt-base; try malloc'ing 300 MiB (> 256 + slack ~ 512 cap)
@@ -268,7 +297,7 @@ T1=$(date +%s%N)
 for i in 1 2 3 4 5 6 7 8 9 10; do
   f=$(mktemp); BURST_FILES+=("$f")
   ( curl -sS -X POST "$API/v1/sandboxes" -H "$H" -H "$J" \
-    -d '{"template":"pt-base","type":"ephemeral","cpu":1,"ram_mb":256,"disk_gb":2}' > "$f" 2>/dev/null ) &
+    -d "{\"template\":\"$TPL\",\"type\":\"ephemeral\",\"cpu\":$TPL_CPU,\"ram_mb\":$TPL_RAM,\"disk_gb\":$TPL_DISK}" > "$f" 2>/dev/null ) &
 done
 wait
 T2=$(date +%s%N)

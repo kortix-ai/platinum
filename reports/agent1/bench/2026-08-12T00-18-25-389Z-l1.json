@@ -1,0 +1,2545 @@
+{
+  "benchVersion": 2,
+  "layer": "L1-performance",
+  "provider": "platinum",
+  "lane": "agent1",
+  "startedAt": "2026-08-12T00:20:44.198Z",
+  "profiles": {
+    "cold_spawn_ms": {
+      "n": 8,
+      "errors": 0,
+      "error_rate": 0,
+      "p50": 573.44,
+      "p90": 720.9,
+      "p99": 720.9,
+      "p999": 720.9,
+      "p9999": 720.9,
+      "max": 721.98,
+      "mean": 606.51,
+      "min": 570.73
+    },
+    "exec_rtt_ms": {
+      "n": 32,
+      "errors": 0,
+      "error_rate": 0,
+      "p50": 60.16,
+      "p90": 65.02,
+      "p99": 83.46,
+      "p999": 83.46,
+      "p9999": 83.46,
+      "max": 83.92,
+      "mean": 61.84,
+      "min": 56.67
+    },
+    "fork_ms": {
+      "n": 8,
+      "errors": 0,
+      "error_rate": 0,
+      "p50": 101.38,
+      "p90": 122.88,
+      "p99": 122.88,
+      "p999": 122.88,
+      "p9999": 122.88,
+      "max": 123.2,
+      "mean": 107.84,
+      "min": 92.13
+    },
+    "snapshot_ms": {
+      "n": 4,
+      "errors": 0,
+      "error_rate": 0,
+      "p50": 119.3,
+      "p90": 146.43,
+      "p99": 146.43,
+      "p999": 146.43,
+      "p9999": 146.43,
+      "max": 147.17,
+      "mean": 126.89,
+      "min": 111.56
+    },
+    "file_read_1mb_ms": {
+      "n": 8,
+      "errors": 0,
+      "error_rate": 0,
+      "p50": 58.62,
+      "p90": 76.29,
+      "p99": 76.29,
+      "p999": 76.29,
+      "p9999": 76.29,
+      "max": 76.36,
+      "mean": 61.41,
+      "min": 57.4
+    },
+    "stop_start_ms": {
+      "n": 4,
+      "errors": 0,
+      "error_rate": 0,
+      "p50": 847.87,
+      "p90": 999.42,
+      "p99": 999.42,
+      "p999": 999.42,
+      "p9999": 999.42,
+      "max": 1002.98,
+      "mean": 795.26,
+      "min": 435.87
+    }
+  },
+  "scale": {
+    "rates": [
+      1,
+      2,
+      4,
+      8,
+      12,
+      16,
+      24,
+      32
+    ],
+    "kneeRate": 24,
+    "stages": [
+      {
+        "rate": 1,
+        "goodput": 1.04,
+        "p50": 565.25,
+        "p99": 1662.98,
+        "p999": 1662.98,
+        "max": 1668.8,
+        "errors": 0,
+        "errorKinds": {},
+        "maxInflight": 2
+      },
+      {
+        "rate": 2,
+        "goodput": 1.99,
+        "p50": 573.44,
+        "p99": 716.8,
+        "p999": 716.8,
+        "max": 719.44,
+        "errors": 0,
+        "errorKinds": {},
+        "maxInflight": 2
+      },
+      {
+        "rate": 4,
+        "goodput": 3.89,
+        "p50": 569.34,
+        "p99": 806.91,
+        "p999": 806.91,
+        "max": 810.16,
+        "errors": 0,
+        "errorKinds": {},
+        "maxInflight": 4
+      },
+      {
+        "rate": 8,
+        "goodput": 7.71,
+        "p50": 569.34,
+        "p99": 1028.1,
+        "p999": 1028.1,
+        "max": 1029.11,
+        "errors": 0,
+        "errorKinds": {},
+        "maxInflight": 6
+      },
+      {
+        "rate": 12,
+        "goodput": 11.15,
+        "p50": 1019.9,
+        "p99": 1105.92,
+        "p999": 1146.88,
+        "max": 1151.09,
+        "errors": 0,
+        "errorKinds": {},
+        "maxInflight": 14
+      },
+      {
+        "rate": 16,
+        "goodput": 12.62,
+        "p50": 2359.3,
+        "p99": 3358.72,
+        "p999": 3391.49,
+        "max": 3403.42,
+        "errors": 0,
+        "errorKinds": {},
+        "maxInflight": 46
+      },
+      {
+        "rate": 24,
+        "goodput": 12.75,
+        "p50": 4194.3,
+        "p99": 4685.82,
+        "p999": 4751.36,
+        "max": 4758.08,
+        "errors": 76,
+        "errorKinds": {
+          "http_503": 76
+        },
+        "maxInflight": 66
+      },
+      {
+        "rate": 32,
+        "goodput": 12.65,
+        "p50": 4227.07,
+        "p99": 4751.36,
+        "p999": 5144.58,
+        "max": 5164.61,
+        "errors": 180,
+        "errorKinds": {
+          "http_503": 180
+        },
+        "maxInflight": 67
+      }
+    ]
+  },
+  "recovery": {
+    "recovered": true,
+    "rtoSec": 15.2,
+    "timeoutSec": 120,
+    "toleranceRatio": 0.25,
+    "baseline": {
+      "elapsedSec": 0,
+      "rate": 16,
+      "goodput": 12.62,
+      "p50": 2359.3,
+      "p99": 3358.72,
+      "p999": 3391.49,
+      "max": 3403.42,
+      "errors": 0,
+      "errorKinds": {},
+      "maxInflight": 46,
+      "recovered": true,
+      "failures": []
+    },
+    "attempts": [
+      {
+        "elapsedSec": 15.2,
+        "rate": 16,
+        "goodput": 12.62,
+        "p50": 1933.31,
+        "p99": 3309.57,
+        "p999": 3325.95,
+        "max": 3337.91,
+        "errors": 0,
+        "errorKinds": {},
+        "maxInflight": 44,
+        "recovered": true,
+        "failures": []
+      }
+    ]
+  },
+  "diagnostics": {
+    "intervalSec": 2,
+    "errors": 0,
+    "samples": [
+      {
+        "observedAt": "2026-08-12T00:18:38.268Z",
+        "cluster": {
+          "cpuAllocated": 1,
+          "ramAllocatedMb": 1024,
+          "diskAllocatedGb": 5,
+          "runningSandboxes": 0,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 0,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 1,
+          "failed": 94,
+          "oldestInProgressAgeSec": 0
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 1,
+            "ramAllocatedMb": 1024,
+            "diskAllocatedGb": 5,
+            "cpuUsedPct": 4,
+            "load1": 4.47,
+            "heartbeatAgeSec": 2
+          }
+        ],
+        "phase": "scale:1/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:18:40.217Z",
+        "cluster": {
+          "cpuAllocated": 0,
+          "ramAllocatedMb": 0,
+          "diskAllocatedGb": 0,
+          "runningSandboxes": 0,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 0,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 0,
+          "failed": 94,
+          "oldestInProgressAgeSec": 0
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 0,
+            "ramAllocatedMb": 0,
+            "diskAllocatedGb": 0,
+            "cpuUsedPct": 4,
+            "load1": 4.47,
+            "heartbeatAgeSec": 4
+          }
+        ],
+        "phase": "scale:1/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:18:42.218Z",
+        "cluster": {
+          "cpuAllocated": 0,
+          "ramAllocatedMb": 0,
+          "diskAllocatedGb": 0,
+          "runningSandboxes": 0,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 0,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 0,
+          "failed": 94,
+          "oldestInProgressAgeSec": 0
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 0,
+            "ramAllocatedMb": 0,
+            "diskAllocatedGb": 0,
+            "cpuUsedPct": 6.3,
+            "load1": 4.19,
+            "heartbeatAgeSec": 1
+          }
+        ],
+        "phase": "scale:1/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:18:44.219Z",
+        "cluster": {
+          "cpuAllocated": 0,
+          "ramAllocatedMb": 0,
+          "diskAllocatedGb": 0,
+          "runningSandboxes": 0,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 0,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 0,
+          "failed": 94,
+          "oldestInProgressAgeSec": 0
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 0,
+            "ramAllocatedMb": 0,
+            "diskAllocatedGb": 0,
+            "cpuUsedPct": 6.3,
+            "load1": 4.19,
+            "heartbeatAgeSec": 3
+          }
+        ],
+        "phase": "scale:1/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:18:46.221Z",
+        "cluster": {
+          "cpuAllocated": 0,
+          "ramAllocatedMb": 0,
+          "diskAllocatedGb": 0,
+          "runningSandboxes": 0,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 0,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 0,
+          "failed": 94,
+          "oldestInProgressAgeSec": 0
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 0,
+            "ramAllocatedMb": 0,
+            "diskAllocatedGb": 0,
+            "cpuUsedPct": 5.3,
+            "load1": 3.86,
+            "heartbeatAgeSec": null
+          }
+        ],
+        "phase": "scale:1/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:18:48.224Z",
+        "cluster": {
+          "cpuAllocated": 0,
+          "ramAllocatedMb": 0,
+          "diskAllocatedGb": 0,
+          "runningSandboxes": 0,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 0,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 0,
+          "failed": 94,
+          "oldestInProgressAgeSec": 0
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 0,
+            "ramAllocatedMb": 0,
+            "diskAllocatedGb": 0,
+            "cpuUsedPct": 5.3,
+            "load1": 3.86,
+            "heartbeatAgeSec": 2
+          }
+        ],
+        "phase": "scale:1/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:18:50.221Z",
+        "cluster": {
+          "cpuAllocated": 1,
+          "ramAllocatedMb": 1024,
+          "diskAllocatedGb": 5,
+          "runningSandboxes": 0,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 0,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 1,
+          "failed": 94,
+          "oldestInProgressAgeSec": 0
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 1,
+            "ramAllocatedMb": 1024,
+            "diskAllocatedGb": 5,
+            "cpuUsedPct": 5.3,
+            "load1": 3.86,
+            "heartbeatAgeSec": 4
+          }
+        ],
+        "phase": "scale:2/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:18:52.225Z",
+        "cluster": {
+          "cpuAllocated": 1,
+          "ramAllocatedMb": 1024,
+          "diskAllocatedGb": 5,
+          "runningSandboxes": 0,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 0,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 1,
+          "failed": 94,
+          "oldestInProgressAgeSec": 0
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 1,
+            "ramAllocatedMb": 1024,
+            "diskAllocatedGb": 5,
+            "cpuUsedPct": 7,
+            "load1": 3.55,
+            "heartbeatAgeSec": 1
+          }
+        ],
+        "phase": "scale:2/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:18:54.222Z",
+        "cluster": {
+          "cpuAllocated": 1,
+          "ramAllocatedMb": 1024,
+          "diskAllocatedGb": 5,
+          "runningSandboxes": 0,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 0,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 1,
+          "failed": 94,
+          "oldestInProgressAgeSec": 0
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 1,
+            "ramAllocatedMb": 1024,
+            "diskAllocatedGb": 5,
+            "cpuUsedPct": 7,
+            "load1": 3.55,
+            "heartbeatAgeSec": 3
+          }
+        ],
+        "phase": "scale:2/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:18:56.224Z",
+        "cluster": {
+          "cpuAllocated": 0,
+          "ramAllocatedMb": 0,
+          "diskAllocatedGb": 0,
+          "runningSandboxes": 0,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 0,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 1,
+          "failed": 94,
+          "oldestInProgressAgeSec": 0
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 0,
+            "ramAllocatedMb": 0,
+            "diskAllocatedGb": 0,
+            "cpuUsedPct": 7,
+            "load1": 3.55,
+            "heartbeatAgeSec": 5
+          }
+        ],
+        "phase": "scale:2/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:18:58.223Z",
+        "cluster": {
+          "cpuAllocated": 0,
+          "ramAllocatedMb": 0,
+          "diskAllocatedGb": 0,
+          "runningSandboxes": 0,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 0,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 1,
+          "failed": 94,
+          "oldestInProgressAgeSec": 0
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 0,
+            "ramAllocatedMb": 0,
+            "diskAllocatedGb": 0,
+            "cpuUsedPct": 10.4,
+            "load1": 3.42,
+            "heartbeatAgeSec": 2
+          }
+        ],
+        "phase": "scale:2/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:19:00.224Z",
+        "cluster": {
+          "cpuAllocated": 0,
+          "ramAllocatedMb": 0,
+          "diskAllocatedGb": 0,
+          "runningSandboxes": 0,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 0,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 1,
+          "failed": 94,
+          "oldestInProgressAgeSec": 0
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 0,
+            "ramAllocatedMb": 0,
+            "diskAllocatedGb": 0,
+            "cpuUsedPct": 10.4,
+            "load1": 3.42,
+            "heartbeatAgeSec": 4
+          }
+        ],
+        "phase": "scale:2/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:19:02.226Z",
+        "cluster": {
+          "cpuAllocated": 1,
+          "ramAllocatedMb": 1024,
+          "diskAllocatedGb": 5,
+          "runningSandboxes": 0,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 0,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 2,
+          "failed": 94,
+          "oldestInProgressAgeSec": 0
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 1,
+            "ramAllocatedMb": 1024,
+            "diskAllocatedGb": 5,
+            "cpuUsedPct": 10.2,
+            "load1": 3.39,
+            "heartbeatAgeSec": 1
+          }
+        ],
+        "phase": "scale:4/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:19:04.228Z",
+        "cluster": {
+          "cpuAllocated": 2,
+          "ramAllocatedMb": 2048,
+          "diskAllocatedGb": 10,
+          "runningSandboxes": 0,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 0,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 3,
+          "failed": 94,
+          "oldestInProgressAgeSec": 0
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 2,
+            "ramAllocatedMb": 2048,
+            "diskAllocatedGb": 10,
+            "cpuUsedPct": 10.2,
+            "load1": 3.39,
+            "heartbeatAgeSec": 3
+          }
+        ],
+        "phase": "scale:4/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:19:06.228Z",
+        "cluster": {
+          "cpuAllocated": 2,
+          "ramAllocatedMb": 2048,
+          "diskAllocatedGb": 10,
+          "runningSandboxes": 0,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 0,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 3,
+          "failed": 94,
+          "oldestInProgressAgeSec": 0
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 2,
+            "ramAllocatedMb": 2048,
+            "diskAllocatedGb": 10,
+            "cpuUsedPct": 17.7,
+            "load1": 3.44,
+            "heartbeatAgeSec": null
+          }
+        ],
+        "phase": "scale:4/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:19:08.236Z",
+        "cluster": {
+          "cpuAllocated": 2,
+          "ramAllocatedMb": 2048,
+          "diskAllocatedGb": 10,
+          "runningSandboxes": 0,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 1,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 3,
+          "failed": 94,
+          "oldestInProgressAgeSec": 0
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 2,
+            "ramAllocatedMb": 2048,
+            "diskAllocatedGb": 10,
+            "cpuUsedPct": 17.7,
+            "load1": 3.44,
+            "heartbeatAgeSec": 2
+          }
+        ],
+        "phase": "scale:4/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:19:10.228Z",
+        "cluster": {
+          "cpuAllocated": 2,
+          "ramAllocatedMb": 2048,
+          "diskAllocatedGb": 10,
+          "runningSandboxes": 1,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 1,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 2,
+          "failed": 94,
+          "oldestInProgressAgeSec": 0
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 2,
+            "ramAllocatedMb": 2048,
+            "diskAllocatedGb": 10,
+            "cpuUsedPct": 17.7,
+            "load1": 3.44,
+            "heartbeatAgeSec": 4
+          }
+        ],
+        "phase": "scale:4/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:19:12.227Z",
+        "cluster": {
+          "cpuAllocated": 2,
+          "ramAllocatedMb": 2048,
+          "diskAllocatedGb": 10,
+          "runningSandboxes": 0,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 0,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 3,
+          "failed": 94,
+          "oldestInProgressAgeSec": 0
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 2,
+            "ramAllocatedMb": 2048,
+            "diskAllocatedGb": 10,
+            "cpuUsedPct": 19.5,
+            "load1": 3.48,
+            "heartbeatAgeSec": 1
+          }
+        ],
+        "phase": "scale:4/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:19:14.228Z",
+        "cluster": {
+          "cpuAllocated": 0,
+          "ramAllocatedMb": 0,
+          "diskAllocatedGb": 0,
+          "runningSandboxes": 1,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 1,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 0,
+          "failed": 94,
+          "oldestInProgressAgeSec": 0
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 0,
+            "ramAllocatedMb": 0,
+            "diskAllocatedGb": 0,
+            "cpuUsedPct": 19.5,
+            "load1": 3.48,
+            "heartbeatAgeSec": 3
+          }
+        ],
+        "phase": "scale:8/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:19:16.310Z",
+        "cluster": {
+          "cpuAllocated": 7,
+          "ramAllocatedMb": 7168,
+          "diskAllocatedGb": 35,
+          "runningSandboxes": 1,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 1,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 6,
+          "failed": 94,
+          "oldestInProgressAgeSec": 0
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 7,
+            "ramAllocatedMb": 7168,
+            "diskAllocatedGb": 35,
+            "cpuUsedPct": 24.2,
+            "load1": 3.53,
+            "heartbeatAgeSec": null
+          }
+        ],
+        "phase": "scale:8/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:19:18.229Z",
+        "cluster": {
+          "cpuAllocated": 5,
+          "ramAllocatedMb": 5120,
+          "diskAllocatedGb": 25,
+          "runningSandboxes": 1,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 1,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 4,
+          "failed": 94,
+          "oldestInProgressAgeSec": 0
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 5,
+            "ramAllocatedMb": 5120,
+            "diskAllocatedGb": 25,
+            "cpuUsedPct": 24.2,
+            "load1": 3.53,
+            "heartbeatAgeSec": 2
+          }
+        ],
+        "phase": "scale:8/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:19:20.227Z",
+        "cluster": {
+          "cpuAllocated": 5,
+          "ramAllocatedMb": 5120,
+          "diskAllocatedGb": 25,
+          "runningSandboxes": 1,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 1,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 4,
+          "failed": 94,
+          "oldestInProgressAgeSec": 0
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 5,
+            "ramAllocatedMb": 5120,
+            "diskAllocatedGb": 25,
+            "cpuUsedPct": 24.2,
+            "load1": 3.53,
+            "heartbeatAgeSec": 4
+          }
+        ],
+        "phase": "scale:8/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:19:22.236Z",
+        "cluster": {
+          "cpuAllocated": 5,
+          "ramAllocatedMb": 5120,
+          "diskAllocatedGb": 25,
+          "runningSandboxes": 1,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 1,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 4,
+          "failed": 94,
+          "oldestInProgressAgeSec": 0
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 5,
+            "ramAllocatedMb": 5120,
+            "diskAllocatedGb": 25,
+            "cpuUsedPct": 38.1,
+            "load1": 4.6,
+            "heartbeatAgeSec": 1
+          }
+        ],
+        "phase": "scale:8/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:19:24.229Z",
+        "cluster": {
+          "cpuAllocated": 5,
+          "ramAllocatedMb": 5120,
+          "diskAllocatedGb": 25,
+          "runningSandboxes": 1,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 1,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 4,
+          "failed": 94,
+          "oldestInProgressAgeSec": 0
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 5,
+            "ramAllocatedMb": 5120,
+            "diskAllocatedGb": 25,
+            "cpuUsedPct": 38.1,
+            "load1": 4.6,
+            "heartbeatAgeSec": 3
+          }
+        ],
+        "phase": "scale:8/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:19:26.241Z",
+        "cluster": {
+          "cpuAllocated": 4,
+          "ramAllocatedMb": 4096,
+          "diskAllocatedGb": 20,
+          "runningSandboxes": 1,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 1,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 4,
+          "failed": 94,
+          "oldestInProgressAgeSec": 0
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 4,
+            "ramAllocatedMb": 4096,
+            "diskAllocatedGb": 20,
+            "cpuUsedPct": 38.1,
+            "load1": 4.6,
+            "heartbeatAgeSec": 5
+          }
+        ],
+        "phase": "scale:8/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:19:28.231Z",
+        "cluster": {
+          "cpuAllocated": 11,
+          "ramAllocatedMb": 11264,
+          "diskAllocatedGb": 55,
+          "runningSandboxes": 5,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 5,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 7,
+          "failed": 94,
+          "oldestInProgressAgeSec": 1
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 11,
+            "ramAllocatedMb": 11264,
+            "diskAllocatedGb": 55,
+            "cpuUsedPct": 37.7,
+            "load1": 5.04,
+            "heartbeatAgeSec": 2
+          }
+        ],
+        "phase": "scale:12/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:19:30.230Z",
+        "cluster": {
+          "cpuAllocated": 12,
+          "ramAllocatedMb": 12288,
+          "diskAllocatedGb": 60,
+          "runningSandboxes": 5,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 5,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 1,
+          "inProgress": 8,
+          "failed": 94,
+          "oldestInProgressAgeSec": 1
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 12,
+            "ramAllocatedMb": 12288,
+            "diskAllocatedGb": 60,
+            "cpuUsedPct": 37.7,
+            "load1": 5.04,
+            "heartbeatAgeSec": 4
+          }
+        ],
+        "phase": "scale:12/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:19:32.233Z",
+        "cluster": {
+          "cpuAllocated": 13,
+          "ramAllocatedMb": 13312,
+          "diskAllocatedGb": 65,
+          "runningSandboxes": 4,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 4,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 10,
+          "failed": 94,
+          "oldestInProgressAgeSec": 1
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 13,
+            "ramAllocatedMb": 13312,
+            "diskAllocatedGb": 65,
+            "cpuUsedPct": 47.9,
+            "load1": 5.43,
+            "heartbeatAgeSec": 1
+          }
+        ],
+        "phase": "scale:12/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:19:34.238Z",
+        "cluster": {
+          "cpuAllocated": 13,
+          "ramAllocatedMb": 13312,
+          "diskAllocatedGb": 65,
+          "runningSandboxes": 5,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 5,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 9,
+          "failed": 94,
+          "oldestInProgressAgeSec": 1
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 13,
+            "ramAllocatedMb": 13312,
+            "diskAllocatedGb": 65,
+            "cpuUsedPct": 47.9,
+            "load1": 5.43,
+            "heartbeatAgeSec": 3
+          }
+        ],
+        "phase": "scale:12/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:19:36.233Z",
+        "cluster": {
+          "cpuAllocated": 13,
+          "ramAllocatedMb": 13312,
+          "diskAllocatedGb": 65,
+          "runningSandboxes": 4,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 4,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 10,
+          "failed": 94,
+          "oldestInProgressAgeSec": 1
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 13,
+            "ramAllocatedMb": 13312,
+            "diskAllocatedGb": 65,
+            "cpuUsedPct": 47.9,
+            "load1": 5.43,
+            "heartbeatAgeSec": 5
+          }
+        ],
+        "phase": "scale:12/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:19:38.231Z",
+        "cluster": {
+          "cpuAllocated": 13,
+          "ramAllocatedMb": 13312,
+          "diskAllocatedGb": 65,
+          "runningSandboxes": 4,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 5,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 9,
+          "failed": 94,
+          "oldestInProgressAgeSec": 1
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 13,
+            "ramAllocatedMb": 13312,
+            "diskAllocatedGb": 65,
+            "cpuUsedPct": 55.2,
+            "load1": 5.96,
+            "heartbeatAgeSec": 2
+          }
+        ],
+        "phase": "scale:12/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:19:40.235Z",
+        "cluster": {
+          "cpuAllocated": 8,
+          "ramAllocatedMb": 8192,
+          "diskAllocatedGb": 40,
+          "runningSandboxes": 1,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 1,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 8,
+          "failed": 94,
+          "oldestInProgressAgeSec": 0
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 8,
+            "ramAllocatedMb": 8192,
+            "diskAllocatedGb": 40,
+            "cpuUsedPct": 55.2,
+            "load1": 5.96,
+            "heartbeatAgeSec": 4
+          }
+        ],
+        "phase": "scale:16/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:19:42.234Z",
+        "cluster": {
+          "cpuAllocated": 17,
+          "ramAllocatedMb": 17408,
+          "diskAllocatedGb": 85,
+          "runningSandboxes": 3,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 3,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 15,
+          "failed": 94,
+          "oldestInProgressAgeSec": 1
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 17,
+            "ramAllocatedMb": 17408,
+            "diskAllocatedGb": 85,
+            "cpuUsedPct": 48.7,
+            "load1": 6.28,
+            "heartbeatAgeSec": 1
+          }
+        ],
+        "phase": "scale:16/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:19:44.238Z",
+        "cluster": {
+          "cpuAllocated": 26,
+          "ramAllocatedMb": 26624,
+          "diskAllocatedGb": 130,
+          "runningSandboxes": 1,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 1,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 26,
+          "failed": 94,
+          "oldestInProgressAgeSec": 1
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 26,
+            "ramAllocatedMb": 26624,
+            "diskAllocatedGb": 130,
+            "cpuUsedPct": 48.7,
+            "load1": 6.28,
+            "heartbeatAgeSec": 3
+          }
+        ],
+        "phase": "scale:16/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:19:46.232Z",
+        "cluster": {
+          "cpuAllocated": 34,
+          "ramAllocatedMb": 34816,
+          "diskAllocatedGb": 170,
+          "runningSandboxes": 3,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 3,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 30,
+          "failed": 94,
+          "oldestInProgressAgeSec": 2
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 34,
+            "ramAllocatedMb": 34816,
+            "diskAllocatedGb": 170,
+            "cpuUsedPct": 48.7,
+            "load1": 6.28,
+            "heartbeatAgeSec": 5
+          }
+        ],
+        "phase": "scale:16/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:19:48.229Z",
+        "cluster": {
+          "cpuAllocated": 40,
+          "ramAllocatedMb": 40960,
+          "diskAllocatedGb": 200,
+          "runningSandboxes": 5,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 5,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 35,
+          "failed": 94,
+          "oldestInProgressAgeSec": 2
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 40,
+            "ramAllocatedMb": 40960,
+            "diskAllocatedGb": 200,
+            "cpuUsedPct": 59.4,
+            "load1": 7.06,
+            "heartbeatAgeSec": 2
+          }
+        ],
+        "phase": "scale:16/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:19:50.232Z",
+        "cluster": {
+          "cpuAllocated": 43,
+          "ramAllocatedMb": 44032,
+          "diskAllocatedGb": 215,
+          "runningSandboxes": 3,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 3,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 40,
+          "failed": 94,
+          "oldestInProgressAgeSec": 2
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 43,
+            "ramAllocatedMb": 44032,
+            "diskAllocatedGb": 215,
+            "cpuUsedPct": 59.4,
+            "load1": 7.06,
+            "heartbeatAgeSec": 4
+          }
+        ],
+        "phase": "scale:16/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:19:52.240Z",
+        "cluster": {
+          "cpuAllocated": 40,
+          "ramAllocatedMb": 40960,
+          "diskAllocatedGb": 200,
+          "runningSandboxes": 3,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 2,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 38,
+          "failed": 94,
+          "oldestInProgressAgeSec": 3
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 40,
+            "ramAllocatedMb": 40960,
+            "diskAllocatedGb": 200,
+            "cpuUsedPct": 61.5,
+            "load1": 7.86,
+            "heartbeatAgeSec": 1
+          }
+        ],
+        "phase": "scale:16/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:19:54.230Z",
+        "cluster": {
+          "cpuAllocated": 14,
+          "ramAllocatedMb": 14336,
+          "diskAllocatedGb": 70,
+          "runningSandboxes": 4,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 4,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 10,
+          "failed": 94,
+          "oldestInProgressAgeSec": 3
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 14,
+            "ramAllocatedMb": 14336,
+            "diskAllocatedGb": 70,
+            "cpuUsedPct": 61.5,
+            "load1": 7.86,
+            "heartbeatAgeSec": 3
+          }
+        ],
+        "phase": "scale:16/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:19:56.230Z",
+        "cluster": {
+          "cpuAllocated": 27,
+          "ramAllocatedMb": 27648,
+          "diskAllocatedGb": 135,
+          "runningSandboxes": 5,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 5,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 23,
+          "failed": 94,
+          "oldestInProgressAgeSec": 1
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 27,
+            "ramAllocatedMb": 27648,
+            "diskAllocatedGb": 135,
+            "cpuUsedPct": 61.5,
+            "load1": 7.86,
+            "heartbeatAgeSec": 5
+          }
+        ],
+        "phase": "scale:24/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:19:58.236Z",
+        "cluster": {
+          "cpuAllocated": 48,
+          "ramAllocatedMb": 49152,
+          "diskAllocatedGb": 240,
+          "runningSandboxes": 5,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 5,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 44,
+          "failed": 94,
+          "oldestInProgressAgeSec": 2
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 48,
+            "ramAllocatedMb": 49152,
+            "diskAllocatedGb": 240,
+            "cpuUsedPct": 56.1,
+            "load1": 8.11,
+            "heartbeatAgeSec": 2
+          }
+        ],
+        "phase": "scale:24/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:20:00.233Z",
+        "cluster": {
+          "cpuAllocated": 60,
+          "ramAllocatedMb": 61440,
+          "diskAllocatedGb": 300,
+          "runningSandboxes": 4,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 4,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 57,
+          "failed": 94,
+          "oldestInProgressAgeSec": 3
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 60,
+            "ramAllocatedMb": 61440,
+            "diskAllocatedGb": 300,
+            "cpuUsedPct": 56.1,
+            "load1": 8.11,
+            "heartbeatAgeSec": 4
+          }
+        ],
+        "phase": "scale:24/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:20:02.229Z",
+        "cluster": {
+          "cpuAllocated": 60,
+          "ramAllocatedMb": 61440,
+          "diskAllocatedGb": 300,
+          "runningSandboxes": 6,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 6,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 55,
+          "failed": 94,
+          "oldestInProgressAgeSec": 3
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 60,
+            "ramAllocatedMb": 61440,
+            "diskAllocatedGb": 300,
+            "cpuUsedPct": 61.7,
+            "load1": 9.14,
+            "heartbeatAgeSec": 1
+          }
+        ],
+        "phase": "scale:24/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:20:04.230Z",
+        "cluster": {
+          "cpuAllocated": 60,
+          "ramAllocatedMb": 61440,
+          "diskAllocatedGb": 300,
+          "runningSandboxes": 5,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 5,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 56,
+          "failed": 94,
+          "oldestInProgressAgeSec": 4
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 60,
+            "ramAllocatedMb": 61440,
+            "diskAllocatedGb": 300,
+            "cpuUsedPct": 61.7,
+            "load1": 9.14,
+            "heartbeatAgeSec": 3
+          }
+        ],
+        "phase": "scale:24/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:20:06.230Z",
+        "cluster": {
+          "cpuAllocated": 60,
+          "ramAllocatedMb": 61440,
+          "diskAllocatedGb": 300,
+          "runningSandboxes": 4,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 4,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 60,
+          "failed": 94,
+          "oldestInProgressAgeSec": 4
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 60,
+            "ramAllocatedMb": 61440,
+            "diskAllocatedGb": 300,
+            "cpuUsedPct": 61,
+            "load1": 9.45,
+            "heartbeatAgeSec": null
+          }
+        ],
+        "phase": "scale:24/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:20:08.232Z",
+        "cluster": {
+          "cpuAllocated": 41,
+          "ramAllocatedMb": 41984,
+          "diskAllocatedGb": 205,
+          "runningSandboxes": 3,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 3,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 42,
+          "failed": 94,
+          "oldestInProgressAgeSec": 4
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 41,
+            "ramAllocatedMb": 41984,
+            "diskAllocatedGb": 205,
+            "cpuUsedPct": 61,
+            "load1": 9.45,
+            "heartbeatAgeSec": 2
+          }
+        ],
+        "phase": "scale:24/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:20:10.233Z",
+        "cluster": {
+          "cpuAllocated": 16,
+          "ramAllocatedMb": 16384,
+          "diskAllocatedGb": 80,
+          "runningSandboxes": 4,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 4,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 16,
+          "failed": 94,
+          "oldestInProgressAgeSec": 4
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 16,
+            "ramAllocatedMb": 16384,
+            "diskAllocatedGb": 80,
+            "cpuUsedPct": 61,
+            "load1": 9.45,
+            "heartbeatAgeSec": 4
+          }
+        ],
+        "phase": "scale:24/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:20:12.230Z",
+        "cluster": {
+          "cpuAllocated": 18,
+          "ramAllocatedMb": 18432,
+          "diskAllocatedGb": 90,
+          "runningSandboxes": 4,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 4,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 18,
+          "failed": 94,
+          "oldestInProgressAgeSec": 1
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 18,
+            "ramAllocatedMb": 18432,
+            "diskAllocatedGb": 90,
+            "cpuUsedPct": 58.9,
+            "load1": 10.06,
+            "heartbeatAgeSec": 1
+          }
+        ],
+        "phase": "scale:32/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:20:14.233Z",
+        "cluster": {
+          "cpuAllocated": 59,
+          "ramAllocatedMb": 60416,
+          "diskAllocatedGb": 295,
+          "runningSandboxes": 5,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 5,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 58,
+          "failed": 94,
+          "oldestInProgressAgeSec": 2
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 59,
+            "ramAllocatedMb": 60416,
+            "diskAllocatedGb": 295,
+            "cpuUsedPct": 58.9,
+            "load1": 10.06,
+            "heartbeatAgeSec": 3
+          }
+        ],
+        "phase": "scale:32/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:20:16.230Z",
+        "cluster": {
+          "cpuAllocated": 60,
+          "ramAllocatedMb": 61440,
+          "diskAllocatedGb": 300,
+          "runningSandboxes": 3,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 3,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 57,
+          "failed": 94,
+          "oldestInProgressAgeSec": 3
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 60,
+            "ramAllocatedMb": 61440,
+            "diskAllocatedGb": 300,
+            "cpuUsedPct": 55.8,
+            "load1": 10.37,
+            "heartbeatAgeSec": null
+          }
+        ],
+        "phase": "scale:32/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:20:18.245Z",
+        "cluster": {
+          "cpuAllocated": 60,
+          "ramAllocatedMb": 61440,
+          "diskAllocatedGb": 300,
+          "runningSandboxes": 2,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 2,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 57,
+          "failed": 94,
+          "oldestInProgressAgeSec": 4
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 60,
+            "ramAllocatedMb": 61440,
+            "diskAllocatedGb": 300,
+            "cpuUsedPct": 55.8,
+            "load1": 10.37,
+            "heartbeatAgeSec": 2
+          }
+        ],
+        "phase": "scale:32/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:20:20.230Z",
+        "cluster": {
+          "cpuAllocated": 59,
+          "ramAllocatedMb": 60416,
+          "diskAllocatedGb": 295,
+          "runningSandboxes": 4,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 4,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 55,
+          "failed": 94,
+          "oldestInProgressAgeSec": 4
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 59,
+            "ramAllocatedMb": 60416,
+            "diskAllocatedGb": 295,
+            "cpuUsedPct": 55.8,
+            "load1": 10.37,
+            "heartbeatAgeSec": 4
+          }
+        ],
+        "phase": "scale:32/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:20:22.227Z",
+        "cluster": {
+          "cpuAllocated": 60,
+          "ramAllocatedMb": 61440,
+          "diskAllocatedGb": 300,
+          "runningSandboxes": 4,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 4,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 56,
+          "failed": 94,
+          "oldestInProgressAgeSec": 4
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 60,
+            "ramAllocatedMb": 61440,
+            "diskAllocatedGb": 300,
+            "cpuUsedPct": 59.3,
+            "load1": 11.14,
+            "heartbeatAgeSec": 1
+          }
+        ],
+        "phase": "scale:32/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:20:24.233Z",
+        "cluster": {
+          "cpuAllocated": 52,
+          "ramAllocatedMb": 53248,
+          "diskAllocatedGb": 260,
+          "runningSandboxes": 5,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 5,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 47,
+          "failed": 94,
+          "oldestInProgressAgeSec": 4
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 52,
+            "ramAllocatedMb": 53248,
+            "diskAllocatedGb": 260,
+            "cpuUsedPct": 59.3,
+            "load1": 11.14,
+            "heartbeatAgeSec": 3
+          }
+        ],
+        "phase": "scale:32/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:20:26.233Z",
+        "cluster": {
+          "cpuAllocated": 22,
+          "ramAllocatedMb": 22528,
+          "diskAllocatedGb": 110,
+          "runningSandboxes": 1,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 1,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 22,
+          "failed": 94,
+          "oldestInProgressAgeSec": 4
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 22,
+            "ramAllocatedMb": 22528,
+            "diskAllocatedGb": 110,
+            "cpuUsedPct": 59.3,
+            "load1": 11.14,
+            "heartbeatAgeSec": 5
+          }
+        ],
+        "phase": "scale:32/s"
+      },
+      {
+        "observedAt": "2026-08-12T00:20:28.248Z",
+        "cluster": {
+          "cpuAllocated": 8,
+          "ramAllocatedMb": 8192,
+          "diskAllocatedGb": 40,
+          "runningSandboxes": 0,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 0,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 9,
+          "failed": 94,
+          "oldestInProgressAgeSec": 1
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 8,
+            "ramAllocatedMb": 8192,
+            "diskAllocatedGb": 40,
+            "cpuUsedPct": 59.3,
+            "load1": 12.09,
+            "heartbeatAgeSec": 2
+          }
+        ],
+        "phase": "recovery:1"
+      },
+      {
+        "observedAt": "2026-08-12T00:20:30.229Z",
+        "cluster": {
+          "cpuAllocated": 17,
+          "ramAllocatedMb": 17408,
+          "diskAllocatedGb": 85,
+          "runningSandboxes": 1,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 2,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 16,
+          "failed": 94,
+          "oldestInProgressAgeSec": 1
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 17,
+            "ramAllocatedMb": 17408,
+            "diskAllocatedGb": 85,
+            "cpuUsedPct": 59.3,
+            "load1": 12.09,
+            "heartbeatAgeSec": 4
+          }
+        ],
+        "phase": "recovery:1"
+      },
+      {
+        "observedAt": "2026-08-12T00:20:32.229Z",
+        "cluster": {
+          "cpuAllocated": 25,
+          "ramAllocatedMb": 25600,
+          "diskAllocatedGb": 125,
+          "runningSandboxes": 4,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 4,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 22,
+          "failed": 94,
+          "oldestInProgressAgeSec": 1
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 25,
+            "ramAllocatedMb": 25600,
+            "diskAllocatedGb": 125,
+            "cpuUsedPct": 57.6,
+            "load1": 12,
+            "heartbeatAgeSec": 1
+          }
+        ],
+        "phase": "recovery:1"
+      },
+      {
+        "observedAt": "2026-08-12T00:20:34.228Z",
+        "cluster": {
+          "cpuAllocated": 31,
+          "ramAllocatedMb": 31744,
+          "diskAllocatedGb": 155,
+          "runningSandboxes": 7,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 6,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 26,
+          "failed": 94,
+          "oldestInProgressAgeSec": 1
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 31,
+            "ramAllocatedMb": 31744,
+            "diskAllocatedGb": 155,
+            "cpuUsedPct": 57.6,
+            "load1": 12,
+            "heartbeatAgeSec": 3
+          }
+        ],
+        "phase": "recovery:1"
+      },
+      {
+        "observedAt": "2026-08-12T00:20:36.244Z",
+        "cluster": {
+          "cpuAllocated": 34,
+          "ramAllocatedMb": 34816,
+          "diskAllocatedGb": 170,
+          "runningSandboxes": 3,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 3,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 32,
+          "failed": 94,
+          "oldestInProgressAgeSec": 2
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 34,
+            "ramAllocatedMb": 34816,
+            "diskAllocatedGb": 170,
+            "cpuUsedPct": 57.6,
+            "load1": 12,
+            "heartbeatAgeSec": 5
+          }
+        ],
+        "phase": "recovery:1"
+      },
+      {
+        "observedAt": "2026-08-12T00:20:38.229Z",
+        "cluster": {
+          "cpuAllocated": 39,
+          "ramAllocatedMb": 39936,
+          "diskAllocatedGb": 195,
+          "runningSandboxes": 3,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 3,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 37,
+          "failed": 94,
+          "oldestInProgressAgeSec": 2
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 39,
+            "ramAllocatedMb": 39936,
+            "diskAllocatedGb": 195,
+            "cpuUsedPct": 61.3,
+            "load1": 12.16,
+            "heartbeatAgeSec": 2
+          }
+        ],
+        "phase": "recovery:1"
+      },
+      {
+        "observedAt": "2026-08-12T00:20:40.240Z",
+        "cluster": {
+          "cpuAllocated": 38,
+          "ramAllocatedMb": 38912,
+          "diskAllocatedGb": 190,
+          "runningSandboxes": 7,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 6,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 33,
+          "failed": 94,
+          "oldestInProgressAgeSec": 2
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 38,
+            "ramAllocatedMb": 38912,
+            "diskAllocatedGb": 190,
+            "cpuUsedPct": 61.3,
+            "load1": 12.16,
+            "heartbeatAgeSec": 4
+          }
+        ],
+        "phase": "recovery:1"
+      },
+      {
+        "observedAt": "2026-08-12T00:20:42.227Z",
+        "cluster": {
+          "cpuAllocated": 9,
+          "ramAllocatedMb": 9216,
+          "diskAllocatedGb": 45,
+          "runningSandboxes": 3,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 3,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 7,
+          "failed": 94,
+          "oldestInProgressAgeSec": 3
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 9,
+            "ramAllocatedMb": 9216,
+            "diskAllocatedGb": 45,
+            "cpuUsedPct": 61.7,
+            "load1": 12.63,
+            "heartbeatAgeSec": 1
+          }
+        ],
+        "phase": "recovery:1"
+      },
+      {
+        "observedAt": "2026-08-12T00:20:43.006Z",
+        "cluster": {
+          "cpuAllocated": 0,
+          "ramAllocatedMb": 0,
+          "diskAllocatedGb": 0,
+          "runningSandboxes": 0,
+          "recentNoCapacity": 50
+        },
+        "sandboxStates": {
+          "running": 0,
+          "stopped": 0,
+          "archived": 0,
+          "failedStart": 0
+        },
+        "commands": {
+          "pending": 0,
+          "inProgress": 1,
+          "failed": 94,
+          "oldestInProgressAgeSec": 0
+        },
+        "hosts": [
+          {
+            "id": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+            "state": "ready",
+            "cpuTotal": 60,
+            "cpuAllocated": 0,
+            "ramAllocatedMb": 0,
+            "diskAllocatedGb": 0,
+            "cpuUsedPct": 61.7,
+            "load1": 12.63,
+            "heartbeatAgeSec": 2
+          }
+        ],
+        "phase": "cleanup"
+      }
+    ]
+  },
+  "requestFailures": {
+    "http_503_unavailable": 256,
+    "http_404_sandbox_not_found": 1
+  },
+  "leaked": 1
+}

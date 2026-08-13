@@ -1,0 +1,42 @@
+{
+  "lane": "agent1",
+  "suite": "rateLimits",
+  "repeat": 1,
+  "startedAt": "2026-08-12T20:12:46.278Z",
+  "finishedAt": "2026-08-12T20:13:24.278Z",
+  "pass": 0,
+  "fail": 1,
+  "skipped": 0,
+  "flakes": {},
+  "results": [
+    {
+      "script": "verify/rate-limit-e2e.sh",
+      "run": 1,
+      "status": "fail",
+      "exitCode": 1,
+      "durationSec": 38,
+      "tally": {
+        "pass": 8,
+        "fail": 1
+      },
+      "logTail": [
+        "  ✓ disposable non-admin limiter fixtures created                two isolated org buckets",
+        "═══ spawn admission storm ═══",
+        "  ✓ spawn storm preserves public health                          40/40 HTTP 200",
+        "  ✓ spawn flood refuses gracefully before body parsing           429=30 statuses=404=20 429=30 ",
+        "",
+        "═══ per-org mutation storm ═══",
+        "  ✓ orgmut storm preserves public health                         40/40 HTTP 200",
+        "  ✓ authenticated mutation flood is org-throttled                429=32 statuses=404=68 429=32 ",
+        "  ✓ quiet org remains independent after noisy-org storm          HTTP 404 reached route layer",
+        "",
+        "═══ pre-auth admission storm ═══",
+        "  ✓ preauth storm preserves public health                        40/40 HTTP 200",
+        "  ✗ pre-auth flood is actively refused                           429=0 malformed=0 admitted=200 transport_or_5xx=0 counter_delta=0 statuses=400=200 ",
+        "  ✓ rate-limit fixtures removed                                  0|0|0",
+        "",
+        "PASS: 8  FAIL: 1"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,163 @@
+{
+  "lane": "agent1",
+  "suite": "autoLifecycle",
+  "repeat": 5,
+  "startedAt": "2026-08-12T18:11:22.649Z",
+  "finishedAt": "2026-08-12T18:15:02.650Z",
+  "pass": 5,
+  "fail": 0,
+  "skipped": 0,
+  "flakes": {},
+  "results": [
+    {
+      "script": "verify/auto-lifecycle-e2e.sh",
+      "run": 1,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 30,
+      "tally": {
+        "pass": 12,
+        "fail": 0
+      },
+      "logTail": [
+        "  ✓ ready lane template discovered                       inline-2ef57858e5ddb904 cpu=1 ram=1024MiB disk=5GiB",
+        "  ✓ sandbox reached running                              sbx_01KZVJQZ11A3W6PY1AEV4MBMK5",
+        "  ✓ authoritative placement resolved                     host_01KZSS3M1RRAT1K0E2XDVDE0GE",
+        "  ✓ persistent marker committed before TTL               lifecycle-auto-lifecycle-1786558282-67110",
+        "═══ auto-stop ═══",
+        "  ✓ idle TTL converged to stopped                        rto=5850ms",
+        "  ✓ stopped capacity accounting converged                host allocation equals live-state sum",
+        "═══ auto-archive ═══",
+        "  ✓ retention TTL converged to archived                  rto=12838ms",
+        "  ✓ archive completed into remote durability             s3 key + done command",
+        "═══ auto-delete ═══",
+        "  ✓ delete TTL removed public sandbox                    rto=5918ms http=404",
+        "  ✓ auto-delete is final in authoritative state          deleted|true",
+        "  ✓ lifecycle commands quiesced                          zero pending/in-progress",
+        "  ✓ no live verifier sandbox remains                     run=auto-lifecycle-1786558282-67110",
+        "",
+        "PASS: 12  FAIL: 0"
+      ]
+    },
+    {
+      "script": "verify/auto-lifecycle-e2e.sh",
+      "run": 2,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 30,
+      "tally": {
+        "pass": 12,
+        "fail": 0
+      },
+      "logTail": [
+        "  ✓ ready lane template discovered                       inline-2ef57858e5ddb904 cpu=1 ram=1024MiB disk=5GiB",
+        "  ✓ sandbox reached running                              sbx_01KZVJRW52ZQ7CKE5FCR3SZE3X",
+        "  ✓ authoritative placement resolved                     host_01KZSS3M1RRAT1K0E2XDVDE0GE",
+        "  ✓ persistent marker committed before TTL               lifecycle-auto-lifecycle-1786558312-67676",
+        "═══ auto-stop ═══",
+        "  ✓ idle TTL converged to stopped                        rto=5793ms",
+        "  ✓ stopped capacity accounting converged                host allocation equals live-state sum",
+        "═══ auto-archive ═══",
+        "  ✓ retention TTL converged to archived                  rto=12944ms",
+        "  ✓ archive completed into remote durability             s3 key + done command",
+        "═══ auto-delete ═══",
+        "  ✓ delete TTL removed public sandbox                    rto=5999ms http=404",
+        "  ✓ auto-delete is final in authoritative state          deleted|true",
+        "  ✓ lifecycle commands quiesced                          zero pending/in-progress",
+        "  ✓ no live verifier sandbox remains                     run=auto-lifecycle-1786558312-67676",
+        "",
+        "PASS: 12  FAIL: 0"
+      ]
+    },
+    {
+      "script": "verify/auto-lifecycle-e2e.sh",
+      "run": 3,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 40,
+      "tally": {
+        "pass": 12,
+        "fail": 0
+      },
+      "logTail": [
+        "  ✓ ready lane template discovered                       inline-2ef57858e5ddb904 cpu=1 ram=1024MiB disk=5GiB",
+        "  ✓ sandbox reached running                              sbx_01KZVJSSEB8RVTBEAKWXA770RR",
+        "  ✓ authoritative placement resolved                     host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+        "  ✓ persistent marker committed before TTL               lifecycle-auto-lifecycle-1786558342-68246",
+        "═══ auto-stop ═══",
+        "  ✓ idle TTL converged to stopped                        rto=5685ms",
+        "  ✓ stopped capacity accounting converged                host allocation equals live-state sum",
+        "═══ auto-archive ═══",
+        "  ✓ retention TTL converged to archived                  rto=25941ms",
+        "  ✓ archive completed into remote durability             s3 key + done command",
+        "═══ auto-delete ═══",
+        "  ✓ delete TTL removed public sandbox                    rto=3318ms http=404",
+        "  ✓ auto-delete is final in authoritative state          deleted|true",
+        "  ✓ lifecycle commands quiesced                          zero pending/in-progress",
+        "  ✓ no live verifier sandbox remains                     run=auto-lifecycle-1786558342-68246",
+        "",
+        "PASS: 12  FAIL: 0"
+      ]
+    },
+    {
+      "script": "verify/auto-lifecycle-e2e.sh",
+      "run": 4,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 89,
+      "tally": {
+        "pass": 12,
+        "fail": 0
+      },
+      "logTail": [
+        "  ✓ ready lane template discovered                       inline-2ef57858e5ddb904 cpu=1 ram=1024MiB disk=5GiB",
+        "  ✓ sandbox reached running                              sbx_01KZVJV0XZS96BKB15MEEA4G0H",
+        "  ✓ authoritative placement resolved                     host_01KZSS3M1RRAT1K0E2XDVDE0GE",
+        "  ✓ persistent marker committed before TTL               lifecycle-auto-lifecycle-1786558382-68889",
+        "═══ auto-stop ═══",
+        "  ✓ idle TTL converged to stopped                        rto=5702ms",
+        "  ✓ stopped capacity accounting converged                host allocation equals live-state sum",
+        "═══ auto-archive ═══",
+        "  ✓ retention TTL converged to archived                  rto=73739ms",
+        "  ✓ archive completed into remote durability             s3 key + done command",
+        "═══ auto-delete ═══",
+        "  ✓ delete TTL removed public sandbox                    rto=4487ms http=404",
+        "  ✓ auto-delete is final in authoritative state          deleted|true",
+        "  ✓ lifecycle commands quiesced                          zero pending/in-progress",
+        "  ✓ no live verifier sandbox remains                     run=auto-lifecycle-1786558382-68889",
+        "",
+        "PASS: 12  FAIL: 0"
+      ]
+    },
+    {
+      "script": "verify/auto-lifecycle-e2e.sh",
+      "run": 5,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 31,
+      "tally": {
+        "pass": 12,
+        "fail": 0
+      },
+      "logTail": [
+        "  ✓ ready lane template discovered                       inline-2ef57858e5ddb904 cpu=1 ram=1024MiB disk=5GiB",
+        "  ✓ sandbox reached running                              sbx_01KZVJXQXQK4Z6H7B3P3GR6915",
+        "  ✓ authoritative placement resolved                     host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+        "  ✓ persistent marker committed before TTL               lifecycle-auto-lifecycle-1786558471-69935",
+        "═══ auto-stop ═══",
+        "  ✓ idle TTL converged to stopped                        rto=7016ms",
+        "  ✓ stopped capacity accounting converged                host allocation equals live-state sum",
+        "═══ auto-archive ═══",
+        "  ✓ retention TTL converged to archived                  rto=11668ms",
+        "  ✓ archive completed into remote durability             s3 key + done command",
+        "═══ auto-delete ═══",
+        "  ✓ delete TTL removed public sandbox                    rto=7001ms http=404",
+        "  ✓ auto-delete is final in authoritative state          deleted|true",
+        "  ✓ lifecycle commands quiesced                          zero pending/in-progress",
+        "  ✓ no live verifier sandbox remains                     run=auto-lifecycle-1786558471-69935",
+        "",
+        "PASS: 12  FAIL: 0"
+      ]
+    }
+  ]
+}

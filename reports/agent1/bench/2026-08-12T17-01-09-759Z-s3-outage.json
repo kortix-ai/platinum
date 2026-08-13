@@ -1,0 +1,32 @@
+{
+  "benchVersion": 22,
+  "layer": "L3-chaos",
+  "case": "f1-s3-outage",
+  "lane": "agent1",
+  "startedAt": "2026-08-12T17:01:09.761Z",
+  "targetHostId": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+  "targetIndex": 0,
+  "sandboxId": "sbx_01KZVEQD3MVB98NPC8420RGNNB",
+  "neighbourId": "sbx_01KZVEQDQJHPY0FK6P81S6TGY6",
+  "faultDetectedSec": null,
+  "archiveFailureSec": null,
+  "archiveFailureStatus": null,
+  "archiveFailureClass": null,
+  "hostHeartbeatHeld": false,
+  "neighbourProbeAttempts": 0,
+  "neighbourProbeFailures": 0,
+  "neighbourMarkerHeld": false,
+  "localDataHeldDuringOutage": false,
+  "recoverySec": null,
+  "archiveAfterRecoverySec": null,
+  "restoredMarkerHeld": false,
+  "cleanupHeld": true,
+  "rollbackTimerArmed": false,
+  "invariantHeld": false,
+  "notes": [
+    "fault scope is one host-agent S3 endpoint; host networking and the durable host.env are unchanged",
+    "a host-local rollback timer removes the transient drop-in after 180 seconds even if the runner dies",
+    "success requires honest archive failure, live CP heartbeats, neighbour service, local-byte survival, and S3 archive/restore fidelity after recovery",
+    "failure: host did not advertise S3 degradation while retaining a fresh heartbeat"
+  ]
+}

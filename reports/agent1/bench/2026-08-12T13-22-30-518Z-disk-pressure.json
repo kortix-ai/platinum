@@ -1,0 +1,25 @@
+{
+  "benchVersion": 16,
+  "layer": "L3-chaos",
+  "case": "c6-disk-pressure",
+  "lane": "agent1",
+  "startedAt": "2026-08-12T13:22:30.519Z",
+  "targetHostId": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+  "targetUsedPct": 92,
+  "observedUsedPct": null,
+  "detectionSec": null,
+  "refusalSec": null,
+  "refusalStatus": null,
+  "refusalCode": null,
+  "existingGuestReachable": false,
+  "hostCordoned": false,
+  "recoverySec": null,
+  "recoveryPlacedOnTarget": false,
+  "cleanupHeld": false,
+  "invariantHeld": false,
+  "notes": [
+    "one host is pressured; peers are temporarily quarantined only during target-placement assertions",
+    "success requires clean capacity refusal, uninterrupted existing-guest exec, automatic uncordon, and same-host recovery",
+    "failure: host fault command failed (1): df: options -P and --output are mutually exclusive\nTry 'df --help' for more information."
+  ]
+}

@@ -1,0 +1,37 @@
+{
+  "lane": "agent1",
+  "suite": "perf",
+  "repeat": 1,
+  "startedAt": "2026-08-12T08:41:05.110Z",
+  "finishedAt": "2026-08-12T08:41:21.110Z",
+  "pass": 1,
+  "fail": 0,
+  "skipped": 0,
+  "flakes": {},
+  "results": [
+    {
+      "script": "verify/perf-prod.sh",
+      "run": 1,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 16,
+      "tally": {
+        "pass": 4,
+        "fail": 0
+      },
+      "logTail": [
+        "  ✓ ready lane template discovered                   inline-2ef57858e5ddb904 cpu=1 ram=1024MiB disk=5GiB",
+        "═══ public create acceptance (inline-2ef57858e5ddb904, n=10) ═══",
+        "  ✓ all creates accepted                             n=10 p50=270ms p95=280ms p99=280ms max=285ms",
+        "",
+        "═══ create-to-exec readiness (n=10) ═══",
+        "  ✓ all sandboxes exec-ready                         n=10 p50=278ms p95=284ms p99=284ms max=302ms",
+        "",
+        "═══ /exec public roundtrip (n=20) ═══",
+        "  ✓ all exec roundtrips succeeded                    n=20 p50=270ms p95=281ms p99=281ms max=292ms",
+        "",
+        "PASS: 4  FAIL: 0"
+      ]
+    }
+  ]
+}

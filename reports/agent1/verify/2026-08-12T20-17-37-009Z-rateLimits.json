@@ -1,0 +1,100 @@
+{
+  "lane": "agent1",
+  "suite": "rateLimits",
+  "repeat": 3,
+  "startedAt": "2026-08-12T20:15:40.009Z",
+  "finishedAt": "2026-08-12T20:17:37.009Z",
+  "pass": 0,
+  "fail": 3,
+  "skipped": 0,
+  "flakes": {},
+  "results": [
+    {
+      "script": "verify/rate-limit-e2e.sh",
+      "run": 1,
+      "status": "fail",
+      "exitCode": 1,
+      "durationSec": 38,
+      "tally": {
+        "pass": 8,
+        "fail": 1
+      },
+      "logTail": [
+        "  ✓ disposable non-admin limiter fixtures created                two isolated org buckets",
+        "═══ spawn admission storm ═══",
+        "  ✓ spawn storm preserves public health                          40/40 HTTP 200",
+        "  ✓ spawn flood refuses gracefully before body parsing           429=29 statuses=404=21 429=29 ",
+        "",
+        "═══ per-org mutation storm ═══",
+        "  ✓ orgmut storm preserves public health                         40/40 HTTP 200",
+        "  ✓ authenticated mutation flood is org-throttled                429=30 statuses=404=70 429=30 ",
+        "  ✓ quiet org remains independent after noisy-org storm          HTTP 404 reached route layer",
+        "",
+        "═══ pre-auth admission storm ═══",
+        "  ✓ preauth storm preserves public health                        40/40 HTTP 200",
+        "  ✗ pre-auth flood is actively refused                           LOG-ONLY: would-block counter +91; downstream graceful 503=100; statuses=400=400 503=100 ",
+        "  ✓ rate-limit fixtures removed                                  0|0|0",
+        "",
+        "PASS: 8  FAIL: 1"
+      ]
+    },
+    {
+      "script": "verify/rate-limit-e2e.sh",
+      "run": 2,
+      "status": "fail",
+      "exitCode": 1,
+      "durationSec": 41,
+      "tally": {
+        "pass": 8,
+        "fail": 1
+      },
+      "logTail": [
+        "  ✓ disposable non-admin limiter fixtures created                two isolated org buckets",
+        "═══ spawn admission storm ═══",
+        "  ✓ spawn storm preserves public health                          40/40 HTTP 200",
+        "  ✓ spawn flood refuses gracefully before body parsing           429=29 statuses=404=21 429=29 ",
+        "",
+        "═══ per-org mutation storm ═══",
+        "  ✓ orgmut storm preserves public health                         40/40 HTTP 200",
+        "  ✓ authenticated mutation flood is org-throttled                429=14 statuses=404=86 429=14 ",
+        "  ✓ quiet org remains independent after noisy-org storm          HTTP 404 reached route layer",
+        "",
+        "═══ pre-auth admission storm ═══",
+        "  ✓ preauth storm preserves public health                        40/40 HTTP 200",
+        "  ✗ pre-auth flood is actively refused                           LOG-ONLY: would-block counter +109; downstream graceful 503=84; statuses=400=416 503=84 ",
+        "  ✓ rate-limit fixtures removed                                  0|0|0",
+        "",
+        "PASS: 8  FAIL: 1"
+      ]
+    },
+    {
+      "script": "verify/rate-limit-e2e.sh",
+      "run": 3,
+      "status": "fail",
+      "exitCode": 1,
+      "durationSec": 38,
+      "tally": {
+        "pass": 8,
+        "fail": 1
+      },
+      "logTail": [
+        "  ✓ disposable non-admin limiter fixtures created                two isolated org buckets",
+        "═══ spawn admission storm ═══",
+        "  ✓ spawn storm preserves public health                          40/40 HTTP 200",
+        "  ✓ spawn flood refuses gracefully before body parsing           429=29 statuses=404=21 429=29 ",
+        "",
+        "═══ per-org mutation storm ═══",
+        "  ✓ orgmut storm preserves public health                         40/40 HTTP 200",
+        "  ✓ authenticated mutation flood is org-throttled                429=30 statuses=404=70 429=30 ",
+        "  ✓ quiet org remains independent after noisy-org storm          HTTP 404 reached route layer",
+        "",
+        "═══ pre-auth admission storm ═══",
+        "  ✓ preauth storm preserves public health                        40/40 HTTP 200",
+        "  ✗ pre-auth flood is actively refused                           LOG-ONLY: would-block counter +93; downstream graceful 503=73; statuses=400=427 503=73 ",
+        "  ✓ rate-limit fixtures removed                                  0|0|0",
+        "",
+        "PASS: 8  FAIL: 1"
+      ]
+    }
+  ]
+}

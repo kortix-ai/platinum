@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,7 +24,7 @@ import (
 // endpoint set) means "S3 disabled" — archive falls back to local-only and
 // unarchive errors out cross-host.
 type Config struct {
-	Endpoint  string // e.g. "s3.fr-par.scw.cloud"
+	Endpoint  string // e.g. "https://s3.fr-par.scw.cloud" or "s3.fr-par.scw.cloud"
 	Region    string // e.g. "fr-par"
 	Bucket    string // e.g. "platinum"
 	AccessKey string
@@ -63,15 +64,51 @@ func New(cfg Config) (*Client, error) {
 	if !cfg.Enabled() {
 		return nil, errors.New("s3: not configured (PT_S3_ENDPOINT/BUCKET/ACCESS_KEY required)")
 	}
+	endpoint, secure, err := normalizeEndpoint(cfg.Endpoint, cfg.UseSSL)
+	if err != nil {
+		return nil, fmt.Errorf("s3: endpoint: %w", err)
+	}
+	cfg.Endpoint = endpoint
+	cfg.UseSSL = secure
 	mc, err := minio.New(cfg.Endpoint, &minio.Options{
 		Creds:  credentials.NewStaticV4(cfg.AccessKey, cfg.SecretKey, ""),
-		Secure: cfg.UseSSL,
+		Secure: secure,
 		Region: cfg.Region,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("s3: minio client: %w", err)
 	}
 	return &Client{cfg: cfg, mc: mc}, nil
+}
+
+// normalizeEndpoint reconciles the repository's documented PT_S3_ENDPOINT
+// contract (an HTTP(S) URL) with minio.New, which accepts only host[:port].
+// Bare endpoints remain supported for existing hosts; an explicit URL scheme
+// is authoritative for TLS. Paths are refused because silently dropping one
+// could redirect a lane to a different object namespace.
+func normalizeEndpoint(raw string, defaultSecure bool) (string, bool, error) {
+	raw = strings.TrimSpace(raw)
+	if !strings.Contains(raw, "://") {
+		if raw == "" || strings.ContainsAny(raw, "/?#") {
+			return "", false, fmt.Errorf("must be host[:port] or an http(s) URL")
+		}
+		return raw, defaultSecure, nil
+	}
+
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", false, fmt.Errorf("invalid URL: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "", false, fmt.Errorf("unsupported scheme %q", u.Scheme)
+	}
+	if u.Host == "" || u.User != nil {
+		return "", false, fmt.Errorf("URL must contain a host and no userinfo")
+	}
+	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return "", false, fmt.Errorf("URL must not contain a path, query, or fragment")
+	}
+	return u.Host, u.Scheme == "https", nil
 }
 
 // Key joins the configured prefix with parts. Useful so callers don't have to

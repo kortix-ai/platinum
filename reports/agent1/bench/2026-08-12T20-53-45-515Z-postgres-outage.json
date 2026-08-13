@@ -1,0 +1,70 @@
+{
+  "benchVersion": 31,
+  "layer": "L3-chaos",
+  "case": "e1-postgres-outage",
+  "lane": "agent1",
+  "startedAt": "2026-08-12T20:53:45.518Z",
+  "faultDurationSec": 12.842,
+  "alertDetectionSec": 4.152,
+  "alertDbUnreachableHeld": true,
+  "alertBlindnessMessageHeld": true,
+  "rollbackTimerArmed": true,
+  "health": {
+    "attempts": 18,
+    "statuses": {
+      "200": 2,
+      "500": 12,
+      "timeout": 4
+    },
+    "codes": {
+      "internal": 12
+    }
+  },
+  "authenticatedReads": {
+    "attempts": 18,
+    "statuses": {
+      "200": 2,
+      "500": 12,
+      "timeout": 4
+    },
+    "codes": {
+      "internal": 12
+    }
+  },
+  "existingGuestExec": {
+    "attempts": 18,
+    "statuses": {
+      "200": 2,
+      "500": 12,
+      "timeout": 4
+    },
+    "codes": {
+      "internal": 12
+    }
+  },
+  "createAttempts": {
+    "attempts": 12,
+    "statuses": {
+      "500": 8,
+      "timeout": 4
+    },
+    "codes": {
+      "internal": 8
+    }
+  },
+  "gracefulCreateRefusalHeld": false,
+  "successfulCreatesDuringFault": 0,
+  "phantomSandboxesAfterRecovery": 1,
+  "recoverySec": 3.119,
+  "existingGuestMarkerHeld": true,
+  "postRecoveryLivenessHeld": true,
+  "cleanupHeld": true,
+  "invariantHeld": false,
+  "notes": [
+    "fault scope is only postgresql@16-main.service on the exact agent1 control plane",
+    "a host-local transient timer restores PostgreSQL after 90 seconds if the runner disappears",
+    "a graceful refusal is fixed at HTTP 503 plus code=database_unavailable; generic 500s are red",
+    "success requires the installed alert to name its blindness, zero successful or phantom creates, bounded recovery, marker fidelity, and end-to-end post-recovery liveness",
+    "postgres service readiness=2.174s"
+  ]
+}

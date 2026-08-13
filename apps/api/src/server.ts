@@ -40,7 +40,7 @@ import { volumesRoute } from './api/volumes';
 import { secretsRoute } from './api/secrets';
 import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
-import { daytonaCompatRoute } from './compat/daytona/router';
+import { daytonaCompatRoute, daytonaConfig } from './compat/daytona/router';
 import { daytonaToolboxRoute } from './compat/daytona/toolbox';
 import { authenticateCompat } from './compat/core/auth';
 import { e2bControlPlane } from './compat/e2b/controlPlane';
@@ -75,8 +75,14 @@ import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
 import { startCasChunkGc, runCasChunkGc, liveManifestKeys } from './casGC';
 import { initObservability, captureException, flushSentry } from './observability';
-import { isReadOnlyDbError } from './dbErrors';
+import {
+  databaseOutageGate,
+  isHardDbUnavailableError,
+  isReadOnlyDbError,
+  isTransientDbConnectionError,
+} from './dbErrors';
 import { handleMcpHttp } from './mcpHttp';
+import { startSystemdWatchdog, stopSystemdWatchdog } from './systemdWatchdog';
 import {
   matchSandboxHost, matchProxyHost, proxySandboxRequest, sandboxDomainConfigured,
   resolveSandboxWebSocketUpgrade, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream,
@@ -152,6 +158,19 @@ app.use('*', async (c: any, next: any) => {
       console.log(`[req] ${method} ${path} ${c.res?.status ?? 0} ${ms}ms ${who}`);
     }
   }
+});
+
+// Hard DB-outage mutation circuit. The first connection refusal is handled by
+// onError below; subsequent unsafe requests must not enter postgres-js' queue.
+// A queued create can outlive the caller's HTTP timeout and commit after the DB
+// returns, leaving the caller with an unknown/phantom outcome. Reads stay open
+// as recovery probes and keep extending the circuit while the endpoint is down.
+app.use('*', async (c: any, next: any) => {
+  if (databaseOutageGate.blocks(c.req.method)) {
+    c.header('Retry-After', '1');
+    return c.json({ error: 'database unavailable, retry', code: 'database_unavailable' }, 503);
+  }
+  await next();
 });
 
 // Graceful-shutdown gate. Registered FIRST so it short-circuits before any
@@ -326,10 +345,11 @@ app.onError((err: any, c: any) => {
   // (Jul 28 18:44–00:10) surfaced 7 unhandled 500s on the host poll route as
   // `write CONNECT_TIMEOUT eu-central-1.pg.psdb.cloud:6432` — same transient
   // class (fresh connection succeeds on retry), same correct answer: 503.
-  if (['CONNECTION_ENDED', 'CONNECTION_CLOSED', 'CONNECTION_DESTROYED', 'CONNECT_TIMEOUT'].includes(err?.code)
-      || /\b(CONNECTION_ENDED|CONNECTION_CLOSED|CONNECTION_DESTROYED|CONNECT_TIMEOUT)\b/.test(m)) {
+  if (isTransientDbConnectionError(err)) {
+    if (isHardDbUnavailableError(err)) databaseOutageGate.trip();
     console.warn(`[server] ${c.req.method} ${path} transient DB connection drop (${err?.code ?? m.slice(0, 48)}) → 503`);
-    return c.json({ error: 'database connection reset, retry', code: 'unavailable' }, 503);
+    c.header('Retry-After', '1');
+    return c.json({ error: 'database unavailable, retry', code: 'database_unavailable' }, 503);
   }
   // Read-only database. Server-side Postgres error (SQLSTATE 25006), returned
   // when the connected node is a standby in recovery or has
@@ -1666,6 +1686,8 @@ app.route('/api/e2b', e2bControlPlane);
 app.use('/api/daytona/sandbox',   (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/api/daytona/sandbox/*', (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/api/daytona/toolbox/*', (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.use('/api/daytona/config',    (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.get('/api/daytona/config',    (c: any) => c.json(daytonaConfig()));
 app.use('/api/daytona/*', compatTombstoneGate('daytona'));
 app.route('/api/daytona/sandbox', daytonaCompatRoute);
 app.route('/api/daytona/toolbox', daytonaToolboxRoute);
@@ -2634,6 +2656,12 @@ if (healthPort > 0) {
   console.log(`[control-plane] per-instance health on 127.0.0.1:${healthPort}`);
 }
 
+// Type=notify does not consider this color started until the same private,
+// DB-backed endpoint used by the blue-green gate answers through its own event
+// loop. Subsequent pulses use that probe too, so alive-but-unserving is a
+// bounded failure instead of an operator-only recovery path.
+await startSystemdWatchdog(healthPort);
+
 // Graceful shutdown. Without this a `systemctl restart platinum-control-plane`
 // SIGKILLs every in-flight request after the systemd grace period; clients see
 // 502s for ops the host-agent actually completed (snapshot/restore/backup all
@@ -2649,6 +2677,7 @@ if (healthPort > 0) {
 const DRAIN_TIMEOUT_MS = parseInt(process.env.PT_DRAIN_TIMEOUT_MS ?? '30000');
 async function gracefulShutdown(signal: string) {
   if (shuttingDown) return;
+  stopSystemdWatchdog();
   // STOP LISTENING FIRST, before anything else can observe `shuttingDown`.
   //
   // Ordering is load-bearing: while the listener is still bound, the kernel

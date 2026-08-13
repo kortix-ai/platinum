@@ -1,0 +1,21 @@
+{
+  "benchVersion": 18,
+  "layer": "L3-durability",
+  "case": "c1-f2-backup-restore",
+  "lane": "agent1",
+  "startedAt": "2026-08-12T14:44:41.888Z",
+  "sandboxId": "sbx_01KZV6XGYGXSP67TFKP9R0N8NM",
+  "sourceHostId": "host_01KZSS3M1RRAT1K0E2XDVDE0GE",
+  "backupSec": 2.9,
+  "detectionSec": 4,
+  "rtoSec": 10.3,
+  "rpoSec": 3.5,
+  "restoredState": "running",
+  "signedMarkerVerified": true,
+  "invariantHeld": true,
+  "notes": [
+    "fault scope: Cloud Hypervisor process kill on the sandbox's authenticated live placement host; remote-backup recovery is proven, whole-physical-host failover remains a separate C1 step",
+    "RPO is a conservative upper bound: age at fault time of a timestamp synchronously persisted immediately before backup submission",
+    "control plane observed VM loss as failed-start"
+  ]
+}

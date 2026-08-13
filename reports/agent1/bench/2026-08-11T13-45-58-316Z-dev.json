@@ -1,0 +1,283 @@
+{
+  "bench_version": "1.0.0",
+  "lane": "dev",
+  "api": "https://api-dev.platinum.dev",
+  "template": "inline:docker.io/library/debian:bookworm-slim",
+  "git": "6f4241ae4cf6",
+  "startedAt": "2026-08-11T13:45:58.316Z",
+  "finishedAt": "2026-08-11T13:47:51.665Z",
+  "total": 65,
+  "fatal": "PlatinumConnectionError: POST /v1/sandboxes/sbx_01KZRH6G83TGMZCTAWVAGC9Q3Q/stop failed: The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()\n    at request (/Users/markokraemer/Projects/kortix/platinum-agentenv/packages/sdk-ts/src/index.ts:841:19)",
+  "metrics": [
+    {
+      "id": "determinism",
+      "kind": "rate",
+      "value": 1,
+      "target": 1,
+      "weight": 0.2,
+      "score": 1,
+      "n": 5
+    },
+    {
+      "id": "spawn_cold_ms",
+      "kind": "latency_ms",
+      "value": 1336.93,
+      "target": 2000,
+      "weight": 0.15,
+      "score": 1,
+      "n": 5
+    },
+    {
+      "id": "fork_warm_ms",
+      "kind": "latency_ms",
+      "value": 166.78,
+      "target": 1000,
+      "weight": 0.1,
+      "score": 1,
+      "n": 5
+    },
+    {
+      "id": "exec_roundtrip_ms",
+      "kind": "latency_ms",
+      "value": 70.49,
+      "target": 150,
+      "weight": 0.1,
+      "score": 1,
+      "n": 20
+    },
+    {
+      "id": "file_read_1mb_ms",
+      "kind": "latency_ms",
+      "value": 190.15,
+      "target": 500,
+      "weight": 0.05,
+      "score": 1,
+      "n": 5
+    },
+    {
+      "id": "snapshot_ms",
+      "kind": "latency_ms",
+      "value": 186.52,
+      "target": 5000,
+      "weight": 0.05,
+      "score": 1,
+      "n": 3
+    },
+    {
+      "id": "stop_start_ms",
+      "kind": "latency_ms",
+      "value": null,
+      "target": 4000,
+      "weight": 0.1,
+      "score": 0,
+      "n": 0
+    },
+    {
+      "id": "burst_success",
+      "kind": "rate",
+      "value": null,
+      "target": 1,
+      "weight": 0.15,
+      "score": 0,
+      "n": 0
+    },
+    {
+      "id": "burst_p95_ms",
+      "kind": "latency_ms",
+      "value": null,
+      "target": 6000,
+      "weight": 0.1,
+      "score": 0,
+      "n": 0
+    }
+  ],
+  "detail": {
+    "determinism": [
+      {
+        "ok": true,
+        "note": "exec=0/platinum-bench;file=true"
+      },
+      {
+        "ok": true,
+        "note": "exec=0/platinum-bench;file=true"
+      },
+      {
+        "ok": true,
+        "note": "exec=0/platinum-bench;file=true"
+      },
+      {
+        "ok": true,
+        "note": "exec=0/platinum-bench;file=true"
+      },
+      {
+        "ok": true,
+        "note": "exec=0/platinum-bench;file=true"
+      }
+    ],
+    "spawn_cold_ms": [
+      {
+        "ms": 1369.3654160000006,
+        "ok": true
+      },
+      {
+        "ms": 1292.6338749999995,
+        "ok": true
+      },
+      {
+        "ms": 1336.9306249999936,
+        "ok": true
+      },
+      {
+        "ms": 1347.0741249999992,
+        "ok": true
+      },
+      {
+        "ms": 1291.0747919999994,
+        "ok": true
+      }
+    ],
+    "fork_warm_ms": [
+      {
+        "ms": 190.67362500000309,
+        "ok": true
+      },
+      {
+        "ms": 166.7846669999999,
+        "ok": true
+      },
+      {
+        "ms": 157.07991700000275,
+        "ok": true
+      },
+      {
+        "ms": 158.59670800000458,
+        "ok": true
+      },
+      {
+        "ms": 184.5065420000028,
+        "ok": true
+      }
+    ],
+    "exec_roundtrip_ms": [
+      {
+        "ms": 71.05387499999779,
+        "ok": true
+      },
+      {
+        "ms": 63.128708000003826,
+        "ok": true
+      },
+      {
+        "ms": 67.83891700000095,
+        "ok": true
+      },
+      {
+        "ms": 65.71716700000252,
+        "ok": true
+      },
+      {
+        "ms": 70.71087500000431,
+        "ok": true
+      },
+      {
+        "ms": 74.11750000000029,
+        "ok": true
+      },
+      {
+        "ms": 67.56462499999907,
+        "ok": true
+      },
+      {
+        "ms": 68.84191599999758,
+        "ok": true
+      },
+      {
+        "ms": 68.48329200000444,
+        "ok": true
+      },
+      {
+        "ms": 70.48833300000115,
+        "ok": true
+      },
+      {
+        "ms": 71.86212499999965,
+        "ok": true
+      },
+      {
+        "ms": 70.30604099999618,
+        "ok": true
+      },
+      {
+        "ms": 89.30970900000102,
+        "ok": true
+      },
+      {
+        "ms": 75.15762499999983,
+        "ok": true
+      },
+      {
+        "ms": 69.99112500000047,
+        "ok": true
+      },
+      {
+        "ms": 70.99587500000052,
+        "ok": true
+      },
+      {
+        "ms": 70.75475000000006,
+        "ok": true
+      },
+      {
+        "ms": 67.8876670000027,
+        "ok": true
+      },
+      {
+        "ms": 67.63579200000095,
+        "ok": true
+      },
+      {
+        "ms": 71.76579199999833,
+        "ok": true
+      }
+    ],
+    "file_read_1mb_ms": [
+      {
+        "ms": 400.7840419999993,
+        "ok": true
+      },
+      {
+        "ms": 178.3551249999946,
+        "ok": true
+      },
+      {
+        "ms": 187.87808400000358,
+        "ok": true
+      },
+      {
+        "ms": 232.41620800000237,
+        "ok": true
+      },
+      {
+        "ms": 190.15483400000085,
+        "ok": true
+      }
+    ],
+    "snapshot_ms": [
+      {
+        "ms": 186.5172090000051,
+        "ok": true
+      },
+      {
+        "ms": 230.14279199999874,
+        "ok": true
+      },
+      {
+        "ms": 176.98574999999983,
+        "ok": true
+      }
+    ],
+    "stop_start_ms": [],
+    "burst_success": [],
+    "burst_p95_ms": []
+  }
+}

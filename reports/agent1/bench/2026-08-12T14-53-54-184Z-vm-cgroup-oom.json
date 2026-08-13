@@ -1,0 +1,33 @@
+{
+  "benchVersion": 19,
+  "layer": "L3-chaos",
+  "case": "h3-vm-cgroup-oom",
+  "lane": "agent1",
+  "startedAt": "2026-08-12T14:53:54.185Z",
+  "targetHostId": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+  "targetIndex": 0,
+  "victimId": "sbx_01KZV7ECJ7RRNP91NA4FR4FHYS",
+  "neighbourId": "sbx_01KZV7ED7AZZYWF7AHKG8ZCBGP",
+  "scopeMemoryMaxBytes": 2415919104,
+  "scopeOomGroup": 0,
+  "oomKillBefore": 0,
+  "oomKillAfter": 1,
+  "oomKillDelta": 1,
+  "victimTerminalState": "failed-start",
+  "victimConvergenceSec": 6.9,
+  "neighbourProbeAttempts": 22,
+  "neighbourProbeFailures": 0,
+  "neighbourMarkerHeld": true,
+  "hostAgentPidBefore": 192831,
+  "hostAgentPidAfter": 192831,
+  "hostAgentSurvived": true,
+  "recoverySec": 0.8,
+  "recoveryPlacedOnTarget": true,
+  "cleanupHeld": true,
+  "invariantHeld": false,
+  "notes": [
+    "the injector joins one existing pt-vm scope and allocates beyond that scope's real memory.max",
+    "atomic containment requires memory.oom.group=1 in addition to observed victim-only failure",
+    "injector exit=0 trigger_rc=137 unit_active=deactivating"
+  ]
+}

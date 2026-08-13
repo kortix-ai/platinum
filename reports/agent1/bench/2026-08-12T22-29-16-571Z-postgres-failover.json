@@ -1,0 +1,68 @@
+{
+  "benchVersion": 32,
+  "layer": "L3-chaos",
+  "case": "e2-postgres-failover",
+  "lane": "agent1",
+  "startedAt": "2026-08-12T22:29:16.573Z",
+  "managedHa": true,
+  "encryptedAtRest": true,
+  "backupsEnabled": true,
+  "stableEndpointCount": 1,
+  "providerControllerPresent": true,
+  "preconditionsHeld": true,
+  "preBackendIdentity": "100.64.0.5/32",
+  "postBackendIdentity": "100.64.0.5/32",
+  "prePostmasterStartedAt": "2026-08-12 22:28:49.201849+00",
+  "postPostmasterStartedAt": "2026-08-12 22:29:22.113708+00",
+  "backendChanged": false,
+  "faultInjected": true,
+  "providerReadySec": 25.521,
+  "publicReads": {
+    "attempts": 92,
+    "statuses": {
+      "200": 91,
+      "503": 1
+    },
+    "codes": {
+      "database_unavailable": 1
+    }
+  },
+  "existingGuestExec": {
+    "attempts": 92,
+    "statuses": {
+      "200": 84,
+      "503": 8
+    },
+    "codes": {
+      "database_unavailable": 8
+    }
+  },
+  "createAttempts": {
+    "attempts": 8,
+    "statuses": {
+      "201": 4,
+      "503": 4
+    },
+    "codes": {
+      "database_unavailable": 4
+    }
+  },
+  "successfulCreateResponses": 4,
+  "lostSuccessfulMutations": 0,
+  "ambiguousMutations": 0,
+  "requestsAttemptedDuringFailover": 192,
+  "requestsLostDuringFailover": 0,
+  "rtoSec": 1.25,
+  "rpoSec": 0,
+  "committedMarkerHeld": true,
+  "existingGuestMarkerHeld": true,
+  "fencedPromotionHeld": false,
+  "connectionPoolRecovered": true,
+  "cleanupHeld": true,
+  "invariantHeld": false,
+  "notes": [
+    "the fault is a provider-controlled restart of the isolated agent1 managed PostgreSQL HA instance",
+    "backend identity must change before this guard calls the event a fenced promotion",
+    "RPO is the committed pre-fault marker; mutation outcomes compare idempotent client responses with authoritative rows"
+  ]
+}

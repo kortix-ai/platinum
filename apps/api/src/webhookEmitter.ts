@@ -141,10 +141,31 @@ export function isBlockedIp(ip: string): boolean {
 // NEVER set this in multi-tenant prod — it re-opens the SSRF hole.
 const ALLOW_PRIVATE = process.env.PT_WEBHOOK_ALLOW_PRIVATE === '1';
 
-// Validate a webhook URL and return the vetted IP addresses it resolves to.
-// Callers pin the connection to one of these (see deliver) so the address that
-// was checked is the address that's dialed — closing the DNS-rebind TOCTOU
-// where lookup() sees a public IP but fetch() re-resolves to an internal one.
+export function deliveryDialPlan(
+  url: string, addrs: string[], allowPrivate = ALLOW_PRIVATE,
+): { url: string; headers: Record<string, string> } {
+  const u = new URL(url);
+  const pinned = addrs[0];
+  const headers: Record<string, string> = {};
+  // Only rewrite plain HTTP to its vetted address. Bun's fetch `tls.serverName`
+  // option is not an SNI override, so rewriting an HTTPS URL to an IP silently
+  // asks TLS for the IP certificate and breaks every normal hostname webhook.
+  // HTTPS retains the original hostname after the fresh SSRF check; redirects
+  // remain disabled and every retry re-validates DNS. A true DNS-pinned HTTPS
+  // dial needs a custom connector rather than pretending fetch can do it.
+  if (!allowPrivate && u.protocol === 'http:' && pinned && /^[0-9a-f:.]+$/i.test(pinned)) {
+    const ipHost = pinned.includes(':') ? `[${pinned}]` : pinned;
+    u.hostname = ipHost;
+    headers.host = (new URL(url)).host;
+    return { url: u.toString(), headers };
+  }
+  return { url, headers };
+}
+
+// Validate a webhook URL and return the public IP addresses it resolves to.
+// Plain HTTP is pinned to one of these addresses. HTTPS retains the hostname
+// because Bun fetch cannot independently set TLS SNI; it is revalidated on
+// every attempt and redirects are never followed.
 export async function assertDeliverableUrl(url: string): Promise<string[]> {
   let u: URL;
   try { u = new URL(url); } catch { throw new Error('invalid webhook url'); }
@@ -181,37 +202,22 @@ async function deliver(
   const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS);
   try {
     const addrs = await assertDeliverableUrl(url);   // SSRF guard — re-checked every attempt
-    // Pin the connection to the vetted IP so fetch() can't re-resolve the
-    // hostname to an internal address between the check and the connect (DNS
-    // rebind). Keep the original Host header + TLS SNI so vhosts / cert
-    // validation still work. Skip pinning when PT_WEBHOOK_ALLOW_PRIVATE lets a
-    // local receiver through (addrs may be a hostname there anyway).
-    const u = new URL(url);
-    const pinned = addrs[0];
-    let dialUrl = url;
-    const extraHeaders: Record<string, string> = {};
-    const tls: { serverName?: string } = {};
-    if (!ALLOW_PRIVATE && pinned && /^[0-9a-f:.]+$/i.test(pinned)) {
-      const ipHost = pinned.includes(':') ? `[${pinned}]` : pinned;
-      u.hostname = ipHost;
-      dialUrl = u.toString();
-      extraHeaders['host'] = (new URL(url)).host;   // original host[:port]
-      tls.serverName = (new URL(url)).hostname;
-    }
-    const res = await fetch(dialUrl, {
+    // Pin HTTP to the vetted IP. Keep HTTPS on its hostname so certificate SNI
+    // stays valid; deliveryDialPlan documents the residual DNS race explicitly.
+    const plan = deliveryDialPlan(url, addrs);
+    const res = await fetch(plan.url, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
         'x-pt-event': event,
         'x-pt-delivery-webhook-id': webhookId,
         'x-pt-signature': `sha256=${sig}`,
-        ...extraHeaders,
+        ...plan.headers,
       },
       // manual: do NOT auto-follow redirects — a target that 302s to
       // 169.254.169.254 would otherwise bypass assertDeliverableUrl (which
       // only vetted the original url). A 3xx is just a non-2xx delivery.
       body, signal: ctrl.signal, redirect: 'manual',
-      ...(tls.serverName ? { tls } as any : {}),
     });
     const text = await res.text().catch(() => '');
     if (res.ok) return { ok: true, code: res.status, body: text };

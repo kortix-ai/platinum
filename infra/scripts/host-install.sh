@@ -293,7 +293,13 @@ obs_emit() {  # $1=KEY  $2=plain value  $3=base64 value
   [ -n "$3" ] && _v=$(printf %s "$3" | base64 -d 2>/dev/null)
   [ -z "$_v" ] && _v=$2
   _v=$(printf %s "$_v" | tr -d '\r\n')   # single line only — never inject env lines
+  # `&& …` as the LAST statement makes the function RETURN 1 whenever $_v is
+  # empty (the normal case when an obs var is unset). Under the script's `set
+  # -e`, that aborted the whole install right here — but only on hosts where
+  # NONE of the observability vars were forwarded, so lanes that happen to set
+  # PT_SENTRY_DSN never hit it. `return 0` makes an empty value a clean no-op.
   [ -n "$_v" ] && printf '%s=%s\n' "$1" "$_v" >> /etc/platinum/host.env
+  return 0
 }
 obs_emit PT_SENTRY_DSN           "${PT_SENTRY_DSN:-}"           "${PT_SENTRY_DSN_B64:-}"
 obs_emit PT_SENTRY_ENV           "${PT_SENTRY_ENV:-}"           "${PT_SENTRY_ENV_B64:-}"
@@ -375,6 +381,7 @@ fi
 
 log "6/7 edge-proxy (Bun) on :80 — REQUIRED for sandbox preview/agent traffic"
 : "${PT_EDGE_HMAC_SECRET:?edge-proxy needs PT_EDGE_HMAC_SECRET (MUST equal the CP's EDGE_HMAC_SECRET, else every signed CP hint is rejected -> 502)}"
+: "${PT_EDGE_HINT_SECRET:?edge-proxy needs PT_EDGE_HINT_SECRET matching EDGE_HINT_SECRET on the control plane}"
 : "${PT_DATABASE_URL:?edge-proxy needs PT_DATABASE_URL (Platinum DB — the edge's sandbox->internal_ip resolve)}"
 id platinum >/dev/null 2>&1 || useradd --system --shell /bin/bash --home /var/platinum --create-home platinum
 # Host CPUs are not uniformly AVX2-capable. Install Bun's x64 baseline build so
@@ -388,6 +395,7 @@ install -d -m 0755 /etc/platinum
 cat > /etc/platinum/edge-proxy.env <<EDGEENV
 DATABASE_URL=$PT_DATABASE_URL
 EDGE_HMAC_SECRET=$PT_EDGE_HMAC_SECRET
+EDGE_HINT_SECRET=$PT_EDGE_HINT_SECRET
 EDGE_PORT=80
 EDGEENV
 chmod 0600 /etc/platinum/edge-proxy.env

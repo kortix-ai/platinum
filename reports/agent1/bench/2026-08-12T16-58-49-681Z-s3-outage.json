@@ -1,0 +1,32 @@
+{
+  "benchVersion": 22,
+  "layer": "L3-chaos",
+  "case": "f1-s3-outage",
+  "lane": "agent1",
+  "startedAt": "2026-08-12T16:58:49.682Z",
+  "targetHostId": "host_01KZRWCBE59HRWFZ2YQ6DCGS52",
+  "targetIndex": 0,
+  "sandboxId": "sbx_01KZVEK4AS9AJ542SC9KKAGKYZ",
+  "neighbourId": "sbx_01KZVEK56780E9MKXAMMXVMH6A",
+  "faultDetectedSec": null,
+  "archiveFailureSec": null,
+  "archiveFailureStatus": null,
+  "archiveFailureClass": null,
+  "hostHeartbeatHeld": false,
+  "neighbourProbeAttempts": 0,
+  "neighbourProbeFailures": 0,
+  "neighbourMarkerHeld": false,
+  "localDataHeldDuringOutage": false,
+  "recoverySec": null,
+  "archiveAfterRecoverySec": null,
+  "restoredMarkerHeld": false,
+  "cleanupHeld": true,
+  "rollbackTimerArmed": false,
+  "invariantHeld": false,
+  "notes": [
+    "fault scope is one host-agent S3 endpoint; host networking and the durable host.env are unchanged",
+    "a host-local rollback timer removes the transient drop-in after 180 seconds even if the runner dies",
+    "success requires honest archive failure, live CP heartbeats, neighbour service, local-byte survival, and S3 archive/restore fidelity after recovery",
+    "failure: host command failed (1): Failed to find executable /run/pt-bench-s3-rollback-b3f8368b223a406cbc788c17246e33a7.sh: Permission denied"
+  ]
+}

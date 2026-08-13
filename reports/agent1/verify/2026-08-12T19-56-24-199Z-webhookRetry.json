@@ -1,0 +1,158 @@
+{
+  "lane": "agent1",
+  "suite": "webhookRetry",
+  "repeat": 5,
+  "startedAt": "2026-08-12T19:51:03.199Z",
+  "finishedAt": "2026-08-12T19:56:24.199Z",
+  "pass": 5,
+  "fail": 0,
+  "skipped": 0,
+  "flakes": {},
+  "results": [
+    {
+      "script": "verify/webhook-retry-e2e.sh",
+      "run": 1,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 74,
+      "tally": {
+        "pass": 14,
+        "fail": 0
+      },
+      "logTail": [
+        "  ✓ ready lane template and legal shape discovered             inline-2ef57858e5ddb904 1/1024MiB/5GiB",
+        "  ✓ bounded local receiver started                             port=52780",
+        "  ✓ disposable public HTTPS receiver URL minted                ngrok tunnel",
+        "  ✓ public preview path reached receiver                       http=204",
+        "  ✓ webhook subscription registered                            wh_01KZVREH29YJKM3NX2YNQ0Z7G7 event=sandbox.created",
+        "  ✓ real lifecycle event triggered once                        sbx_01KZVREHTS1AWN358G51Y88DK6",
+        "  ✓ first 503 persisted as retryable failure                   whd_01KZVREHTX1HRPZ4Q5NN1PFQD7 attempt=0 body=retry ",
+        "  ✓ receiver survived deliberate first failure                 alive|1|connections=2",
+        "  ✓ automatic retry recovered within fixed bound               rto=52867ms attempt=1 http=204",
+        "  ✓ receiver observed exactly initial plus one retry           attempts=2 stable_hook=wh_01KZVREH29YJKM3NX2YNQ0Z7G7",
+        "  ✓ both attempt bodies carried valid HMAC-SHA256              2/2 signatures verified",
+        "  ✓ retry preserved event and payload fidelity                 sandbox_id=sbx_01KZVREHTS1AWN358G51Y88DK6",
+        "  ✓ delivery history retained one stable row                   whd_01KZVREHTX1HRPZ4Q5NN1PFQD7 failed-to-success",
+        "  ✓ webhook, delivery history, and verifier guests cleaned     0|0|0",
+        "",
+        "PASS: 14  FAIL: 0"
+      ]
+    },
+    {
+      "script": "verify/webhook-retry-e2e.sh",
+      "run": 2,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 74,
+      "tally": {
+        "pass": 14,
+        "fail": 0
+      },
+      "logTail": [
+        "  ✓ ready lane template and legal shape discovered             inline-2ef57858e5ddb904 1/1024MiB/5GiB",
+        "  ✓ bounded local receiver started                             port=52998",
+        "  ✓ disposable public HTTPS receiver URL minted                ngrok tunnel",
+        "  ✓ public preview path reached receiver                       http=204",
+        "  ✓ webhook subscription registered                            wh_01KZVRGYZVNW1JRCS1J6H6VADH event=sandbox.created",
+        "  ✓ real lifecycle event triggered once                        sbx_01KZVRH1PNNAH00XFANPFAGHAS",
+        "  ✓ first 503 persisted as retryable failure                   whd_01KZVRH1PY8FSKCTHDM9HSME2F attempt=0 body=retry ",
+        "  ✓ receiver survived deliberate first failure                 alive|1|connections=2",
+        "  ✓ automatic retry recovered within fixed bound               rto=60733ms attempt=1 http=204",
+        "  ✓ receiver observed exactly initial plus one retry           attempts=2 stable_hook=wh_01KZVRGYZVNW1JRCS1J6H6VADH",
+        "  ✓ both attempt bodies carried valid HMAC-SHA256              2/2 signatures verified",
+        "  ✓ retry preserved event and payload fidelity                 sandbox_id=sbx_01KZVRH1PNNAH00XFANPFAGHAS",
+        "  ✓ delivery history retained one stable row                   whd_01KZVRH1PY8FSKCTHDM9HSME2F failed-to-success",
+        "  ✓ webhook, delivery history, and verifier guests cleaned     0|0|0",
+        "",
+        "PASS: 14  FAIL: 0"
+      ]
+    },
+    {
+      "script": "verify/webhook-retry-e2e.sh",
+      "run": 3,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 53,
+      "tally": {
+        "pass": 14,
+        "fail": 0
+      },
+      "logTail": [
+        "  ✓ ready lane template and legal shape discovered             inline-2ef57858e5ddb904 1/1024MiB/5GiB",
+        "  ✓ bounded local receiver started                             port=53175",
+        "  ✓ disposable public HTTPS receiver URL minted                ngrok tunnel",
+        "  ✓ public preview path reached receiver                       http=204",
+        "  ✓ webhook subscription registered                            wh_01KZVRK1H466SEM4GH6C9AMPZC event=sandbox.created",
+        "  ✓ real lifecycle event triggered once                        sbx_01KZVRK2MDHHW16YHZP0HD2J9F",
+        "  ✓ first 503 persisted as retryable failure                   whd_01KZVRK2MHFWAGSVYRJBQRXAJ1 attempt=0 body=retry ",
+        "  ✓ receiver survived deliberate first failure                 alive|1|connections=2",
+        "  ✓ automatic retry recovered within fixed bound               rto=48473ms attempt=1 http=204",
+        "  ✓ receiver observed exactly initial plus one retry           attempts=2 stable_hook=wh_01KZVRK1H466SEM4GH6C9AMPZC",
+        "  ✓ both attempt bodies carried valid HMAC-SHA256              2/2 signatures verified",
+        "  ✓ retry preserved event and payload fidelity                 sandbox_id=sbx_01KZVRK2MDHHW16YHZP0HD2J9F",
+        "  ✓ delivery history retained one stable row                   whd_01KZVRK2MHFWAGSVYRJBQRXAJ1 failed-to-success",
+        "  ✓ webhook, delivery history, and verifier guests cleaned     0|0|0",
+        "",
+        "PASS: 14  FAIL: 0"
+      ]
+    },
+    {
+      "script": "verify/webhook-retry-e2e.sh",
+      "run": 4,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 61,
+      "tally": {
+        "pass": 14,
+        "fail": 0
+      },
+      "logTail": [
+        "  ✓ ready lane template and legal shape discovered             inline-2ef57858e5ddb904 1/1024MiB/5GiB",
+        "  ✓ bounded local receiver started                             port=53319",
+        "  ✓ disposable public HTTPS receiver URL minted                ngrok tunnel",
+        "  ✓ public preview path reached receiver                       http=204",
+        "  ✓ webhook subscription registered                            wh_01KZVRMMZDDNT54S952J568996 event=sandbox.created",
+        "  ✓ real lifecycle event triggered once                        sbx_01KZVRMNARTXEVNBZV8E7AMCY6",
+        "  ✓ first 503 persisted as retryable failure                   whd_01KZVRMNB1GQABAXZB9VAW72XJ attempt=0 body=retry ",
+        "  ✓ receiver survived deliberate first failure                 alive|1|connections=2",
+        "  ✓ automatic retry recovered within fixed bound               rto=57001ms attempt=1 http=204",
+        "  ✓ receiver observed exactly initial plus one retry           attempts=2 stable_hook=wh_01KZVRMMZDDNT54S952J568996",
+        "  ✓ both attempt bodies carried valid HMAC-SHA256              2/2 signatures verified",
+        "  ✓ retry preserved event and payload fidelity                 sandbox_id=sbx_01KZVRMNARTXEVNBZV8E7AMCY6",
+        "  ✓ delivery history retained one stable row                   whd_01KZVRMNB1GQABAXZB9VAW72XJ failed-to-success",
+        "  ✓ webhook, delivery history, and verifier guests cleaned     0|0|0",
+        "",
+        "PASS: 14  FAIL: 0"
+      ]
+    },
+    {
+      "script": "verify/webhook-retry-e2e.sh",
+      "run": 5,
+      "status": "pass",
+      "exitCode": 0,
+      "durationSec": 59,
+      "tally": {
+        "pass": 14,
+        "fail": 0
+      },
+      "logTail": [
+        "  ✓ ready lane template and legal shape discovered             inline-2ef57858e5ddb904 1/1024MiB/5GiB",
+        "  ✓ bounded local receiver started                             port=53491",
+        "  ✓ disposable public HTTPS receiver URL minted                ngrok tunnel",
+        "  ✓ public preview path reached receiver                       http=204",
+        "  ✓ webhook subscription registered                            wh_01KZVRPGA6QMNZ3XZE5Y44HV14 event=sandbox.created",
+        "  ✓ real lifecycle event triggered once                        sbx_01KZVRPGQ14ARJ2AJFSJZZDY41",
+        "  ✓ first 503 persisted as retryable failure                   whd_01KZVRPGQA6FY8F9DGJJSMQY3V attempt=0 body=retry ",
+        "  ✓ receiver survived deliberate first failure                 alive|1|connections=2",
+        "  ✓ automatic retry recovered within fixed bound               rto=55977ms attempt=1 http=204",
+        "  ✓ receiver observed exactly initial plus one retry           attempts=2 stable_hook=wh_01KZVRPGA6QMNZ3XZE5Y44HV14",
+        "  ✓ both attempt bodies carried valid HMAC-SHA256              2/2 signatures verified",
+        "  ✓ retry preserved event and payload fidelity                 sandbox_id=sbx_01KZVRPGQ14ARJ2AJFSJZZDY41",
+        "  ✓ delivery history retained one stable row                   whd_01KZVRPGQA6FY8F9DGJJSMQY3V failed-to-success",
+        "  ✓ webhook, delivery history, and verifier guests cleaned     0|0|0",
+        "",
+        "PASS: 14  FAIL: 0"
+      ]
+    }
+  ]
+}

@@ -3,6 +3,16 @@
 Hardware-isolated sandboxes: one Cloud Hypervisor microVM per sandbox, on our own
 bare metal. Drop-in for E2B / Daytona / Modal.
 
+## ⇒ agent1 CORE MEMORY (read first if you are the `harness` agent)
+
+The 24/7 loop's persistent brain lives in **`agent1/memory/`** — start there:
+`agent1/memory/MEMORY.md` (root index) → `RULES.md` (Marko's directives, the goal) →
+`SEMANTIC.md` (the loop architecture, benchmark, competitive numbers, the agent1 cell) →
+tail of `BUILD-LOG.md` (build log) → `PROCEDURAL.md` (runbooks). **Append to `BUILD-LOG.md`
+every cycle and to `RULES.md` whenever Marko gives a new directive** — never end a
+session with undocumented work. The one goal: a verifiably competitive, on-scale,
+most-reliable sandbox cloud you can switch to from Daytona/e2b with 100% verification.
+
 ## Layout
 
 | path | what |
@@ -16,7 +26,11 @@ bare metal. Drop-in for E2B / Daytona / Modal.
 
 ## Agents
 
-`engineer` (default — codes, tests, opens PRs) · `kortix` (admin) · `qa` (verification).
+`engineer` (default — codes, tests, opens PRs) · `kortix` (admin) · `qa` (verification) ·
+`harness` (24/7 continual-harness loop on the **agent1 lane only** — objectives in
+`agent1/objectives.md`, architecture in `agent1/README.md`; agent1 creds only,
+never dev/staging/prod) · `harness-reflector` + `session-reviewer` (its nightly
+cross-session refinement pair).
 
 ## Deploy
 

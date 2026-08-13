@@ -1,0 +1,32 @@
+{
+  "benchVersion": 32,
+  "layer": "L3-chaos",
+  "case": "e2-postgres-failover",
+  "lane": "agent1",
+  "startedAt": "2026-08-12T21:34:15.994Z",
+  "primaryInRecovery": false,
+  "streamingStandbys": 0,
+  "remoteStreamingStandbys": 0,
+  "synchronousStandbys": 0,
+  "replicationSlots": 0,
+  "patroniActive": false,
+  "repmgrActive": false,
+  "haControllerPresent": false,
+  "distinctStandbyPresent": false,
+  "preconditionsHeld": false,
+  "faultInjected": false,
+  "requestsAttemptedDuringFailover": 0,
+  "requestsLostDuringFailover": null,
+  "ambiguousMutations": null,
+  "rtoSec": null,
+  "rpoSec": null,
+  "fencedPromotionHeld": false,
+  "connectionPoolRecovered": false,
+  "invariantHeld": false,
+  "notes": [
+    "the guard inspects only the agent1 PostgreSQL topology and emits no connection strings or credentials",
+    "fault injection is forbidden unless a synchronous streaming standby, replication slot, and supported failover controller are all proven",
+    "E2 stays red until a live primary fault under load proves fenced promotion, bounded RTO/RPO, pool recovery, and zero lost or ambiguous mutations",
+    "safe preconditions were absent, so the sole live primary was not faulted"
+  ]
+}
