@@ -576,7 +576,18 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	chunkPrefix := chunkKeyPrefixFromManifest(manifestS3Key)
 	sem := make(chan struct{}, parallel)
 	var wg sync.WaitGroup
-	var firstErr atomic.Value
+	// atomic.Pointer, NOT atomic.Value. atomic.Value.CompareAndSwap PANICS when
+	// two calls pass different concrete types — "compare and swap of
+	// inconsistently typed value into Value" — and the stores below are not one
+	// type: the chunk-error paths store *fmt.wrapError while the ctx.Done() path
+	// stores ctx.Err(), which is *errors.errorString. A materialize cancelled
+	// while any chunk was already failing therefore panicked, and a panic in a
+	// chunk worker is not a failed materialize: it is an unrecovered panic on a
+	// goroutine, so it takes the whole host-agent process down and every VM's
+	// vsock control channel with it. atomic.Pointer is typed, so its
+	// CompareAndSwap cannot panic for any error whatsoever and the invariant
+	// stops being something each new store site has to remember.
+	var firstErr atomic.Pointer[error]
 	var localHits, s3Hits atomic.Int64
 	var bytesFetched atomic.Int64
 	// cloned vs copied is how an operator sees whether reflink is actually
@@ -631,7 +642,8 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 			select {
 			case materializeInflight <- struct{}{}:
 			case <-ctx.Done():
-				firstErr.CompareAndSwap(nil, ctx.Err())
+				e := ctx.Err()
+				firstErr.CompareAndSwap(nil, &e)
 				return
 			}
 			defer func() { <-materializeInflight }()
@@ -670,7 +682,8 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 
 			data, fromS3, err := m.fetchChunk(ctx, sha, expectedLen, chunkPrefix)
 			if err != nil {
-				firstErr.CompareAndSwap(nil, fmt.Errorf("chunk %d (%s): %w", idx, sha, err))
+				e := fmt.Errorf("chunk %d (%s): %w", idx, sha, err)
+				firstErr.CompareAndSwap(nil, &e)
 				return
 			}
 			if fromS3 {
@@ -684,7 +697,8 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 			// clone can still succeed here and save the pwrite.
 			didClone, err := placeChunk(out, sha, data, offset)
 			if err != nil {
-				firstErr.CompareAndSwap(nil, fmt.Errorf("chunk %d pwrite: %w", idx, err))
+				e := fmt.Errorf("chunk %d pwrite: %w", idx, err)
+				firstErr.CompareAndSwap(nil, &e)
 				return
 			}
 			if didClone {
@@ -696,7 +710,7 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 	}
 	wg.Wait()
 	if e := firstErr.Load(); e != nil {
-		return e.(error)
+		return *e
 	}
 
 	// 6. Close + atomic rename.
