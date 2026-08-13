@@ -153,18 +153,36 @@ jobs:
           EXPLICIT_HOSTS: ${{ inputs.hosts }}
         run: |
           set -u
+          mode=fleet
+          [ -n "$(printf %s "${EXPLICIT_HOSTS:-}" | tr -d ' ')" ] && mode=subset
           live=""
           if [ -n "$(printf %s "${CP_HOSTS:-}" | tr -d '[:space:]')" ]; then
             # First CP entry is enough — they share one database.
             cp_target=$(printf '%s\n' $CP_HOSTS | head -1 | cut -d= -f2)
             printf '%s\n' "${CP_KNOWN_HOSTS:-}" >> ~/.ssh/known_hosts 2>/dev/null || true
-            live=$(ssh -o BatchMode=yes -o ConnectTimeout=15 -i ~/.ssh/deploy "$cp_target" \
-                   "psql \"\$(grep -oP '(?<=^DATABASE_URL=).*' /etc/platinum.env | tr -d '\"')\" -At \
+            # /etc/platinum.env is deliberately root-only (0600). The old
+            # probe read it as ubuntu, swallowed the resulting permission
+            # error, and then let a claimed full-fleet roll proceed without
+            # proving that its target list covered the live ready fleet.
+            if ! live=$(ssh -o BatchMode=yes -o ConnectTimeout=15 -i ~/.ssh/deploy "$cp_target" \
+                   "psql \"\$(sudo grep -oP '(?<=^DATABASE_URL=).*' /etc/platinum.env | tr -d '\"')\" -At -v ON_ERROR_STOP=1 \
                     -c \"select public_ip from hosts where state = 'ready' and last_heartbeat > now() - interval '5 min'\"" \
-                   2>/dev/null | tr -d '\r' || true)
+                   2>/dev/null); then
+              if [ "$mode" = fleet ]; then
+                echo "::error::could not read the live fleet from the control plane — refusing an unverified full-fleet roll"
+                exit 1
+              fi
+              echo "::warning::could not read the live fleet from the control plane — explicit subset roll does not claim fleet coverage"
+              exit 0
+            fi
+            live=$(printf '%s' "$live" | tr -d '\r')
           fi
           if [ -z "$(printf %s "$live" | tr -d '[:space:]')" ]; then
-            echo "::warning::could not read the live fleet from the control plane — proceeding unverified"
+            if [ "$mode" = fleet ]; then
+              echo "::error::the control plane returned no ready hosts — refusing an unverified full-fleet roll"
+              exit 1
+            fi
+            echo "::warning::the control plane returned no ready hosts — explicit subset roll does not claim fleet coverage"
             exit 0
           fi
           # An EXPLICIT list is a deliberate subset — the admin dashboard's Roll
@@ -172,8 +190,6 @@ jobs:
           # not the question there and must not block it. Only the environment
           # HOSTS variable claims to describe the whole fleet, so only that can
           # be stale.
-          mode=fleet
-          [ -n "$(printf %s "${EXPLICIT_HOSTS:-}" | tr -d ' ')" ] && mode=subset
           if ! bash infra/scripts/verify-fleet-list.sh "$TARGETS" "$live" "$mode"; then
             echo "::error::the HOSTS variable for this environment is stale — update it to the live fleet above and re-run"
             exit 1
