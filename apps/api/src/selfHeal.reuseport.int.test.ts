@@ -16,9 +16,29 @@
 
 import { test, expect } from 'bun:test';
 
-/** A fresh port per test, so one test's listeners cannot satisfy another's. */
-let nextPort = 34_000 + Math.floor(Math.random() * 20_000);
-const freePort = () => nextPort++;
+/**
+ * A fresh port per test, so one test's listeners cannot satisfy another's.
+ *
+ * Asked for from the KERNEL (port 0), never guessed. The first cut picked
+ * `34_000 + random(20_000)` and hoped: on 2026-08-14 it collided on a CI runner,
+ * Bun.serve threw "Failed to start server. Is port 35396 in use?", the test
+ * failed in 1.66 ms without exercising anything, and because api-int gates
+ * deploy-cp.yml that flake FAILED A PRODUCTION DEPLOY.
+ *
+ * Binding 0 and reading back .port cannot collide. The listener is closed
+ * immediately; the race between closing it and the test rebinding is closed by
+ * reusePort:true, which is the very thing under test here.
+ */
+const freePort = () => {
+  const probe = Bun.serve({ port: 0, reusePort: true, fetch: () => new Response('') });
+  const port = probe.port;
+  probe.stop(true);
+  // Bun types .port as number|undefined. If the kernel did not give us one there
+  // is no port to test against, and silently returning undefined would surface
+  // later as the same opaque "is port in use?" failure this replaces.
+  if (typeof port !== 'number') throw new Error('Bun.serve(port:0) returned no port');
+  return port;
+};
 
 const serve = (port: number, colour: string) =>
   Bun.serve({
