@@ -238,83 +238,6 @@ export interface Metrics {
 export const BACKUP_STALE_MIN = 360;
 export const BACKUP_STALE_INTERVAL_MULTIPLE = 6;
 
-// ── THE CLOCK THE THRESHOLD ABOVE IS MEASURED ON, 2026-08-14 ────────────────
-//
-// There is no second threshold. There is one budget — the hours above — and the
-// only question is what you spend it against. Wall-clock time since the newest
-// copy is the WRONG meter, because the platform backs up RUNNING sandboxes only:
-// a box that spent four days stopped changed nothing in those four days, and no
-// backup was owed for them. What a host loss actually costs is the work done
-// since the last copy, and that is RUNNING time since the last copy. So the
-// exposure is
-//
-//     now() - copy - (time this sandbox spent parked since that copy)
-//
-// and it is compared against the same budget the copy age used to be.
-//
-// WHY THIS AND NOT A FIXED GRACE AFTER EACH START. An earlier version of this
-// fix required the sandbox to have been up for 2 h before it could page. That is
-// unusable, and its own justification was the disproof: started_at is re-stamped
-// on EVERY entry into running (api/hosts.ts, reconciler.ts), so the test can
-// never be true of a box whose runs are shorter than the grace. Measured on prod
-// 2026-08-14 (read-only, the full 7 days host_commands retains — oldest row
-// 2026-08-07 18:28): of 2,143 runs, 1,764 (82.3%) are shorter than 2 h, p50 run
-// 18.6 min; 1,040 of 1,364 sandboxes with runs (76.2%) never had a SINGLE run
-// reach 2 h. That is not a delay, it is permanent suppression of three quarters
-// of the fleet — and 79 of the 135 stale-copy starts below are on exactly those
-// boxes.
-//
-// It also suppressed a REAL exposure, measured. sbx_01KZQC8CPH8EV7DB93Z3PAB8XQ
-// was backed up hourly until 2026-08-11 18:58:39, when that completion's callback
-// was lost — its row still reads backup_state='pending' with last_backup_at
-// 17:56:03 today, the #637 signature, and #637 did not land until 2026-08-13
-// 18:31. It then ran with NO sandbox.backup command even enqueued while its host
-// completed 155 backups for other sandboxes, so the host was fine and this one row
-// was excluded. At 2026-08-12 03:02 it took a stop+start 8.22 s apart, which
-// re-stamped started_at. Evaluated as of 03:02:40: parked 8.22 s against an
-// exposure of 8.07 h counted from the last completed backup COMMAND, or 9.11 h
-// counted from the row's own last_backup_at, which is what this check reads.
-// Either way this clock pages and the fixed grace does not.
-//
-// WHAT THE PARKED TERM COSTS IN FALSE PAGES, both directions measured on prod
-// 2026-08-14 over the same 7 days:
-//
-//   * the shape that made the old check unusable — a box parked for days that
-//     restarts still carrying its old copy: 135 such starts (121 sandbox.start,
-//     14 sandbox.unarchive) across 62 sandboxes, copy age at start 6.1-145.3 h,
-//     108 of them over 9 h. (A further 60 starts had no completed backup in the
-//     window at all, and only 50 of the 135 still hold archive_s3_key, so "the
-//     archive tarball is itself a copy" is true of a minority — it is not the
-//     argument.) Accumulated RUNNING time at those 135 moments: p50 17.6 min,
-//     p95 59.0 min. 134 of the 135 stop paging. The one that does not is the
-//     wedged sandbox above, at 8.06 h.
-//
-//   * the whole 7 days, scored gap by gap between consecutive completed
-//     backups (10,885 closed gaps): the copy age exceeds 6 h in 139 gaps across
-//     77 sandboxes; accumulated running time exceeds 6 h in 11 gaps across 11
-//     sandboxes, every one of them a single uninterrupted run of 48-117 h. The
-//     other 128 are park time.
-//
-// WHY THE PARKED SUM CANNOT SILENCE A REAL WEDGE. Only sandbox.stop and
-// sandbox.archive OPEN a parked interval, and the NEXT completed command of ANY
-// op closes it. A guest can only be booted by a command to its host-agent, so
-// the restart's own command is always a candidate closer: the sum is a lower
-// bound on real parked time by construction, never an upper one. Every way it
-// can be wrong therefore makes the exposure look BIGGER and pages — a lost stop
-// command, a state change with no command behind it, or a copy older than the
-// 7-day host_commands purge, which is the case with no evidence at all. Clipping
-// the window at started_at encodes the other half: none of the current run can
-// be parked, so the reported exposure is never below now() - started_at.
-//
-// AND THE PRICE OF THAT DIRECTION, stated here so the next person does not
-// rediscover it as a surprise: a box parked LONGER than the purge has no park
-// evidence left, so it pages from the moment it restarts until its first backup
-// lands. Measured on prod 2026-08-14: 1,671 archived and 11 stopped rows carry a
-// copy that old — but the oldest copy carried into ANY start in the window was
-// 6.06 days, inside retention, so the residual cost nothing across those 7 days.
-// When it does bite it is bounded by the pipeline, not by the parking: start →
-// first completed backup ran p50 4.8 min / p95 53.2 min over 1,726 runs.
-
 // A DB-liveness probe that is deliberately NOT one of the 7 checks: it is the
 // only thing that can tell "Postgres is unreachable" apart from "Postgres is
 // fine and genuinely nothing is wrong", which today look identical because both
@@ -653,49 +576,13 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     // claimDueBackups exactly — interval 0 is an explicit opt-out and pool boxes
     // are disposable — so this can never page about a sandbox the platform was
     // never going to back up.
-    //
-    // `parked` is the whole difference between a risk measure and a timestamp
-    // comparison, and the derivation of the clock is above the threshold
-    // constants. It sums the intervals this sandbox spent NOT running since its
-    // newest copy, and the budget is spent against what is left. LEAD over ALL
-    // that sandbox's completed commands (not a whitelist of "start" ops) is what
-    // makes the sum a lower bound on parked time rather than a guess: whatever
-    // restarted the guest had to send its host-agent a command, so the closer is
-    // always present, and every omission inflates the exposure instead of hiding
-    // it. Clipping at started_at says the current run cannot contain park time.
-    //
-    // What it must NEVER read is backup_state. That column is a CLAIM MARKER —
-    // set when the CP claims a backup, cleared by the host's completion callback —
-    // so "backup_state='pending' with no live sandbox.backup command" is the
-    // ordinary gap between hourly backups, and asking it is how you build a check
-    // that fires on healthy sandboxes. Measured on prod 2026-08-14: all 78 running
-    // sandboxes read 'completed', the published wedge query returned 0 rows, and
-    // the fleet turned over 2,508 backups done / 2 failed in 24 h.
-    //
-    // Cost, measured on prod 2026-08-14 with EXPLAIN (ANALYZE, BUFFERS): 12.4 ms
-    // for all 78 running rows, host_commands_sbx_idx, 78 index searches. No
-    // pre-filter on the copy age — it would only duplicate the budget expression
-    // to save single-digit milliseconds every two minutes.
-    ['staleBackups', sql`
-      WITH live AS (
-        SELECT s.id, s.started_at, COALESCE(s.last_backup_at, s.created_at) AS copy,
-               make_interval(mins => GREATEST(${BACKUP_STALE_MIN}::int,
-                     s.backup_interval_min * ${BACKUP_STALE_INTERVAL_MULTIPLE}::int)) AS budget
-          FROM sandboxes s
-         WHERE s.state = 'running' AND s.deleted_at IS NULL
-           AND s.backup_interval_min > 0
-           AND (s.metadata->>'pool') IS DISTINCT FROM 'true')
-      SELECT count(*)::int AS n FROM live
-       CROSS JOIN LATERAL (
-         SELECT COALESCE(sum(e.gap), interval '0') AS parked
-           FROM (SELECT c.op, COALESCE(LEAD(c.finished_at) OVER (ORDER BY c.finished_at),
-                                       COALESCE(live.started_at, now())) - c.finished_at AS gap
-                   FROM host_commands c
-                  WHERE c.sandbox_id = live.id AND c.status = 'done'
-                    AND c.finished_at > live.copy
-                    AND c.finished_at < COALESCE(live.started_at, now())) e
-          WHERE e.op IN ('sandbox.stop', 'sandbox.archive')) p
-       WHERE now() - live.copy - p.parked > live.budget`],
+    ['staleBackups', sql`SELECT count(*)::int AS n FROM sandboxes
+        WHERE state = 'running' AND deleted_at IS NULL
+          AND backup_interval_min > 0
+          AND (metadata->>'pool') IS DISTINCT FROM 'true'
+          AND COALESCE(last_backup_at, created_at) < now() - make_interval(mins =>
+                GREATEST(${BACKUP_STALE_MIN}::int,
+                         backup_interval_min * ${BACKUP_STALE_INTERVAL_MULTIPLE}::int))`],
 
     // ── WE DESTROYED RECOVERABLE CUSTOMER DATA ───────────────────────────────
     //
@@ -926,31 +813,13 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   // disk of one machine, and the fleet loses a host to a hard reset every 7-10
   // days — so the count is how many customers lose their work when it happens
   // next. Everything else on this page is recoverable; this one is not.
-  // The trailing `Run:` is a runbook, and it MUST be the check's own predicate.
-  // Better Stack fingerprints on the message text, so rewording splits the issue
-  // and the 2026-08-07 alert-noise work is right that you do not do it casually
-  // (the CP-side gate in decideDeliveries is keyed on `a.key`, so no re-page
-  // storm follows — the cost is one new group, once). It is paid here on purpose:
-  // this alert's whole subject is that a published query which does not match the
-  // check is the defect. Measured on prod 2026-08-14, the old copy-age-only form
-  // of this runbook selected 139 gaps across 77 sandboxes over 7 days where the
-  // check itself counted 11 — an operator handed the difference has been handed
-  // 128 healthy boxes and told they are unprotected.
   if (m.staleBackups > 0)
     alerts.push({ key: 'backup_stale', severity: 'critical', count: m.staleBackups,
       message: `${m.staleBackups} RUNNING sandbox(es) have no off-host backup newer than ${BACKUP_STALE_MIN / 60}h `
-        + `(or ${BACKUP_STALE_INTERVAL_MULTIPLE}× their own backup_interval_min, whichever is longer) counted in RUNNING time — `
-        + `park time is subtracted, so this is not a restart carrying an old copy — they survive a host loss only as far as their last copy. `
+        + `(or ${BACKUP_STALE_INTERVAL_MULTIPLE}× their own backup_interval_min, whichever is longer) — they survive a host loss only as far as their last copy. `
         + `Normal per-host lag is ~1.9h, so this is not the backup deficit. `
-        + `Run: WITH live AS (SELECT s.id, s.host_id, s.started_at, s.last_backup_at, COALESCE(s.last_backup_at, s.created_at) AS copy, `
-        + `make_interval(mins => GREATEST(${BACKUP_STALE_MIN}, s.backup_interval_min * ${BACKUP_STALE_INTERVAL_MULTIPLE})) AS budget FROM sandboxes s `
-        + `WHERE s.state='running' AND s.deleted_at IS NULL AND s.backup_interval_min > 0 AND (s.metadata->>'pool') IS DISTINCT FROM 'true') `
-        + `SELECT id, host_id, last_backup_at, now()-copy-p.parked AS exposure FROM live CROSS JOIN LATERAL (`
-        + `SELECT COALESCE(sum(e.gap), interval '0') AS parked FROM (SELECT c.op, `
-        + `COALESCE(LEAD(c.finished_at) OVER (ORDER BY c.finished_at), COALESCE(live.started_at, now())) - c.finished_at AS gap `
-        + `FROM host_commands c WHERE c.sandbox_id=live.id AND c.status='done' AND c.finished_at > live.copy `
-        + `AND c.finished_at < COALESCE(live.started_at, now())) e WHERE e.op IN ('sandbox.stop','sandbox.archive')) p `
-        + `WHERE now()-copy-p.parked > budget ORDER BY 4 DESC` });
+        + `Run: SELECT id, host_id, backup_state, last_backup_at FROM sandboxes WHERE state='running' AND deleted_at IS NULL `
+        + `AND backup_interval_min > 0 AND COALESCE(last_backup_at, created_at) < now() - interval '${BACKUP_STALE_MIN} minutes' ORDER BY 4 NULLS FIRST` });
   // ONE is the threshold, and it is not a judgement call: this counts sandboxes
   // whose data the platform destroyed while a restore would have worked. Six in
   // the twelve days the ledger has existed, none in the last 24 hours — this is

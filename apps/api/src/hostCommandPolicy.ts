@@ -656,20 +656,64 @@ import type { DestroyReason } from './destruction';
  * it just no longer GATES anything.
  *
  * AND IT IS NOT A RISK MEASURE, 2026-08-14. The query above is how the WEDGE was
- * identified while the claim still gated on the marker; it is NOT the query for
- * "which sandboxes are unbacked", and running it as one pages on healthy boxes.
- * Since the claim self-heals, backup_state='pending' with no live command is just
- * the ordinary gap between hourly backups — the claim marks the row, the command
- * lands, the callback clears it. Measured on prod 2026-08-14 (read-only), eight
- * samples 20 s apart: the query returned 0 rows in every one, and the sample in
- * which a running row DID read 'pending' had a live sandbox.backup command behind
- * it. 78 of the 78-80 running rows read 'completed' throughout, against 2,508
- * backups done / 2 failed in 24 h.
+ * identified while the claim still gated on the marker. It is NOT the query for
+ * "which sandboxes are unbacked", and an ops monitor that runs it as one is
+ * reading a claim marker instead of the risk. Now that the claim self-heals,
+ * backup_state='pending' with no live command is the ordinary gap between hourly
+ * backups: the claim marks the row, the command lands, the callback clears it.
+ * Measured on prod 2026-08-14 22:45:48-22:48:49 UTC (read-only), ten samples 20 s
+ * apart over 81-82 running rows — the MARKER alone climbed 0 → 4 rows while THIS
+ * query stayed at 0 in all ten, i.e. every 'pending' row had a live
+ * sandbox.backup command behind it. The fleet completed 2,540 backups against 2
+ * failures in the preceding 24 h.
  *
- * An operator asking whether a sandbox is unprotected asks the OUTCOME, and the
- * outcome is not a timestamp either: it is how much RUNNING time the sandbox has
- * accumulated since its newest copy, because that is the work a host loss costs.
- * See alert-cron.ts, metric `staleBackups`.
+ * THE QUESTION IT GETS MISTAKEN FOR HAS NO ANSWER IN THIS DATABASE, 2026-08-14.
+ * This paragraph is here so the next person does not spend a third attempt
+ * finding that out. "Is this sandbox unprotected" is an OUTCOME question, and the
+ * outcome is not a timestamp either: last_backup_at ages at wall-clock rate while
+ * the platform backs up RUNNING sandboxes only, so a box parked for days carries
+ * a copy that is stale by the clock and current by the work. That shape is real —
+ * of 733 completed sandbox.start/unarchive commands in the 7 days host_commands
+ * retains, 134 (61 sandboxes) entered running already carrying a copy older than
+ * the 6 h backup_stale budget, the oldest 145.3 h. The measure that survives it is
+ * RUNNING time accumulated since the newest copy. Nothing records that:
+ *
+ *   - `sandboxes` has started_at and stopped_at. started_at is RE-STAMPED on
+ *     every entry into running (api/hosts.ts, reconciler.ts §stuck-starting), so
+ *     it describes the current run and never the accumulation. There is no
+ *     running-seconds column and nothing snapshots one at backup time.
+ *   - sandbox_billing_watermark.life_cpu_secs is the counter that would answer
+ *     it, and it is switched off: all 4,119 rows read 0, billing_usage_segments
+ *     is empty, the newest sandbox.uptime billing_event is 2026-08-10 20:25:18,
+ *     and app_config billing.write_mode has read "disabled" since 2026-08-10
+ *     20:25:58. It is also a LIFETIME total, so even switched back on it answers
+ *     "since forever", not "since the last copy".
+ *   - host_events records exceptions (24 kinds over 7 days), not transitions.
+ *     There is no state-change log to reconstruct a run history from.
+ *   - host_commands is a work QUEUE with 7-day retention, and reconstruction off
+ *     it is not sound in either available form. Closing a stop's parked interval
+ *     with the next completed command of ANY op measures the stop-snapshot
+ *     fanout, not the park: 1,408 of 1,630 completed sandbox.stops are closed by
+ *     sandbox.warm_chunks at p50 80.3 s, and across the 701 stops that have a
+ *     later boot that sum totals 54.5 h against the 4,007.4 h those boxes were
+ *     actually down — 1.4 %. Closing on a boot-op whitelist instead only moves
+ *     the defect, because the list is hand-maintained and its failure direction
+ *     is SILENCE: a boot op missing from it leaves the park open and suppresses
+ *     the page. This repo already carries a copy that would do it —
+ *     reconciler.START_OPS omits unarchive/restore_from_backup/restore_clone,
+ *     and over the same 7 days it never closes 11 of those 701 parks at all
+ *     (each then runs on to the next listed op, or to the clip) while closing 12
+ *     more late, by 0.4 h in total. Small in aggregate; per instance unbounded,
+ *     and wrong in the one direction that does not page. Nor can either form be
+ *     validated: a boot is checkable against started_at only for the run in
+ *     progress (80 of 80 running boxes have a boot-implying completed command
+ *     within 120 s of started_at), and the intervals such a term is summed over
+ *     are historical, with no state log behind them.
+ *
+ * So: the false-page shape is real, and the metric that fixes it needs a durable
+ * per-sandbox running-seconds counter the platform does not record today. Until
+ * one exists, alert-cron's backup_stale stays on copy age — wrong in the LOUD
+ * direction — rather than on an inference that is wrong in the quiet one.
  *
  * ONE definition, THREE questions. Both claim sites ask "is THIS sandbox's
  * backup in flight" (matched on sandbox_id), and claimDueBackups also asks "how

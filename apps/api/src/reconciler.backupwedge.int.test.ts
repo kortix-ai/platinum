@@ -20,19 +20,23 @@
 // one the fix uses, for the reason spelled out in LIVE_BACKUP_CMDS.)
 //
 // THAT QUERY FINDS THE WEDGE, NOT UNBACKED SANDBOXES — do not run it as a
-// monitor (2026-08-14). Now that the claim self-heals, it matches the ordinary
-// gap between hourly backups: the claim writes 'pending', the command lands, the
-// callback clears it, and a sample taken in between sees a marker with no
-// command. Measured on prod 2026-08-14 (read-only), eight samples 20 s apart: 0
-// rows every time, and the one sample where a running row read 'pending' had a
-// live sandbox.backup command behind it; 78 of the 78-80 running rows read
-// 'completed' throughout, against 2,508 backups done / 2 failed in 24 h.
+// monitor (2026-08-14). Now that the claim self-heals, the MARKER it keys on is
+// the ordinary gap between hourly backups: the claim writes 'pending', the
+// command lands, the callback clears it. Measured on prod 2026-08-14
+// 22:45:48-22:48:49 UTC (read-only), ten samples 20 s apart over 81-82 running
+// rows — backup_state='pending' climbed 0 → 4 rows while the query above stayed
+// at 0 in all ten, every 'pending' row having a live sandbox.backup command
+// behind it, against 2,540 backups done / 2 failed in the preceding 24 h.
 //
 // "Is this sandbox unprotected" is an OUTCOME question, and the outcome is not a
-// timestamp either: it is how much RUNNING time the box has accumulated since its
-// newest copy. Copy age alone exceeded 6 h in 139 of 10,885 inter-backup gaps
-// over those 7 days; running time exceeded it in 11. See alert-cron.ts, metric
-// `staleBackups`, fenced in alert-cron-queries.int.test.ts.
+// timestamp either: it is how much RUNNING time the box has accumulated since
+// its newest copy. THAT NUMBER CANNOT BE COMPUTED FROM WHAT THIS PLATFORM
+// RECORDS — no running-seconds counter exists (billing.write_mode has read
+// "disabled" since 2026-08-10, and all 4,119 sandbox_billing_watermark rows read
+// life_cpu_secs=0), there is no state-transition log, and reconstructing it from
+// host_commands recovers 1.4 % of real park time. The measurements are in
+// hostCommandPolicy.ts above LIVE_BACKUP_CMDS. Until a counter exists,
+// alert-cron's backup_stale stays on copy age, which is wrong LOUDLY.
 //
 // backup_state='pending' is written by the CP when it claims a backup and is
 // cleared ONLY by the host's completion callback (POST /commands/complete). The
