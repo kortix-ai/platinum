@@ -55,17 +55,35 @@ rm -rf "$WORK"; git clone --depth 1 --branch "$CH_REF" "$CH_REPO" "$WORK" \
 
 # RECONCILE: the fork branch carries the UFFD/tsc/prefault fixes but may NOT carry
 # every Platinum patch (the v52.0-uffd-resnap-fix branch is missing the net.rs
-# RX-stall fix). Apply each patch in patches/ ONLY if it isn't already present —
-# `git apply --check` succeeds iff the patch would apply cleanly (i.e. not yet in
-# the tree). This makes the build complete regardless of how far the fork branch
-# has caught up.
+# RX-stall fix). Apply each patch in patches/ ONLY if it isn't already present.
+# This makes the build complete regardless of how far the fork branch has caught up.
+#
+# THREE OUTCOMES, NOT TWO (fixed 2026-08-14). This loop used to treat `git apply
+# --check` failing as proof the patch was already in the tree, and print "already
+# on CH_REF — skip". But --check fails for TWO completely different reasons: the
+# change is already there, or the patch does not apply at all (the fork moved, the
+# hunk context drifted, the patch is malformed). Those were indistinguishable, so
+# a patch that could not be applied was silently dropped and the build produced a
+# binary missing it, reporting success. The only thing standing between that and
+# prod was the single hard grep below, which covers 0001 and nothing else.
+#
+# `--reverse --check` is the honest test for "already applied": it succeeds only
+# if the change IS in the tree (the patch can be un-applied). Failing BOTH
+# directions means the patch applies to nothing and matches nothing — that is a
+# broken patch series, and it is fatal.
 log "Reconciling Platinum patch series against $CH_REF"
 for p in "$PATCH_DIR"/*.patch; do
   if git -C "$WORK" apply --check "$p" 2>/dev/null; then
     echo "  • applying $(basename "$p") (absent on $CH_REF)"
     git -C "$WORK" apply "$p" || { echo "[!] FAILED to apply $(basename "$p")"; exit 2; }
-  else
+  elif git -C "$WORK" apply --check --reverse "$p" 2>/dev/null; then
     echo "  • $(basename "$p") already on $CH_REF — skip"
+  else
+    echo "[!] FATAL: $(basename "$p") NEITHER applies to $CH_REF NOR is already present."
+    echo "           The patch and the fork have diverged. Skipping it here is how a"
+    echo "           merged fix ends up missing from the binary with the build green —"
+    echo "           refuse instead. Rebase the patch onto $CH_REF, or fold it into the fork."
+    exit 2
   fi
 done
 # HARD gate: the RX-stall fix MUST be present (in the branch or just applied), or
