@@ -34,7 +34,7 @@ import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } fro
 import {
   schedule, scheduleOnHost, reserveCapacity, releaseCapacity,
   requiredSecretPolicyVForSandbox, writeWithVsockCid, isVsockCidCollision,
-  hostCpuRefusePct, hostRamRefusePct,
+  hostCpuRefusePct, hostRamRefusePct, cloneBacklogSaturated, CLONE_BACKLOG_CEILING,
 } from '../scheduler';
 import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
@@ -2628,7 +2628,27 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
 
     if (outcome.kind === 'no_capacity') {
-      fireForget('audit', audit(auth, 'sandbox.create.no_capacity', `${body.cpu}c/${body.ram_mb}m/${body.disk_gb}g${effectiveRegion ? `@${effectiveRegion}` : ''}${outcome.pinnedHostId ? `@host=${outcome.pinnedHostId}` : ''}`, c));
+      // WHY the refusal, not just that there was one. A create can now be refused
+      // because the fleet is DRAINING A BURST (every host at CLONE_BACKLOG_CEILING
+      // promised clones) rather than because it is full — on 2026-08-14 the fleet
+      // was 238 GB sold against 905 GB allocatable while creates took 21 minutes,
+      // so "no capacity" would send an operator hunting for a resource problem
+      // that does not exist. The backlog is age-bounded at 2 minutes (scheduler.ts),
+      // which is what makes Retry-After an honest number rather than a hope.
+      const burst = !outcome.pinnedHostId && await cloneBacklogSaturated(effectiveRegion);
+      fireForget('audit', audit(auth, burst ? 'sandbox.create.clone_backlog' : 'sandbox.create.no_capacity',
+        `${body.cpu}c/${body.ram_mb}m/${body.disk_gb}g${effectiveRegion ? `@${effectiveRegion}` : ''}${outcome.pinnedHostId ? `@host=${outcome.pinnedHostId}` : ''}`, c));
+      if (burst) {
+        // 503 + Retry-After beats parking the request: a client that retries
+        // recovers in seconds, a client holding a socket open for 21 minutes
+        // cannot. The create was NOT made — nothing to clean up.
+        c.header('Retry-After', '10');
+        return c.json({
+          error: `every host in this region already has ${CLONE_BACKLOG_CEILING} sandbox clones in flight — `
+            + 'the fleet is draining a burst, not out of capacity; retry shortly',
+          code: 'clone_backlog', region: effectiveRegion, retry_after_s: 10,
+        }, 503);
+      }
       return c.json({ error: 'no capacity', region: effectiveRegion, pinned_host: outcome.pinnedHostId }, 503);
     }
 
@@ -6004,6 +6024,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 // everything else commits before the response, as it did pre-helper.
 const BUFFERED_ACTIONS = new Set([
   'sandbox.exec', 'sandbox.run_code', 'sandbox.rename', 'sandbox.create.no_capacity',
+  // Same shape as no_capacity and for the same reason: a burst refuses many
+  // creates in a few seconds, and a synchronous INSERT per refusal would make
+  // the audit log the burst's problem.
+  'sandbox.create.clone_backlog',
   // Managed-process I/O arrives at keystroke rate (an interactive PTY sends one
   // stdin write per key, and a terminal resize fires on every drag frame), so
   // these ride the lossy buffer for the same reason exec does: a synchronous
@@ -6013,7 +6037,9 @@ const BUFFERED_ACTIONS = new Set([
   'sandbox.proc_stdin', 'sandbox.proc_resize',
 ]);
 async function audit(_auth: AuthCtx, action: string, resourceId: string, c: any) {
-  const failed = action.endsWith('.failed') || action.endsWith('.no_capacity');
+  // .clone_backlog is a REFUSAL like .no_capacity — the create did not happen —
+  // so it must grade as an error, or a burst of 503s reads as a burst of successes.
+  const failed = action.endsWith('.failed') || action.endsWith('.no_capacity') || action.endsWith('.clone_backlog');
   await writeAudit(c, action, {
     resourceType: 'sandbox', resourceId,
     status: failed ? 'error' : 'ok',

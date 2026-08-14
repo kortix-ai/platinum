@@ -2671,13 +2671,52 @@ func handle(ctx context.Context, c hostCommand) {
 		// backups, and it is what this backup already provided — the pause never
 		// upgraded it, because the guest could have dirty pages either way.
 		//
-		// backupPauseGate is KEPT: reflink is still O(extents) and four at once
-		// still contend for the same disk. It no longer bounds downtime, it
-		// bounds I/O storms.
-		backupPauseGate <- struct{}{}
+		// THE CLONE IS STILL GATED, and now by the SAME gate as every other rootfs
+		// reflink on this host instead of a private one-slot channel.
+		//
+		// backupPauseGate was disjoint from cloneGate, so the host's real bound on
+		// concurrent reflinks was cloneGate(4) + backupPauseGate(1) = 5 against one
+		// XFS. Each class was bounded; the filesystem was not. Measured on prod
+		// ams-3 2026-08-14 03:00, with the gate wait EXCLUDED from both numbers —
+		// these are pure work:
+		//
+		//   backup reflink of a live 20 GiB rootfs   idle n=20 p50 37.5 s
+		//                                            during the burst 200.8 / 161.9
+		//                                            / 128.2 / 128.0 / 115.8 / 97.3 s
+		//
+		// A 3-5x collapse of the primitive itself, and every one of those six ran
+		// inside a window where creates were queued and NOT completing. Backups are
+		// hourly background maintenance; the creates had customers on them.
+		//
+		// So the backup takes cloneGate as BACKGROUND, which buys two things the
+		// private channel could not:
+		//   • the aggregate falls 5 → 4. There is now exactly one bound on how many
+		//     reflinks this host issues at once, and it is this gate.
+		//   • heavyGate rule 2 applies: a create WAITING for a slot blocks a new
+		//     backup reflink from starting. Before, a backup started regardless of
+		//     how many creates were queued behind it, which is precisely what the
+		//     03:00 window shows happening six times.
+		//
+		// It costs the backup its place in the queue and nothing else — #596 removed
+		// the pause, so the guest runs throughout and a backup that starts later
+		// still completes with zero customer-visible time. cloneGate is the
+		// INNERMOST gate on every path that takes it (create: heavyOps → clone;
+		// backup: archive → clone; stop staging: fence → clone), so folding this in
+		// adds no lock-order cycle.
+		//
+		// WHAT IT COSTS, since rule 2 is a real yield and not a soft preference: a
+		// backup waits for as long as creates keep queueing, and it holds its
+		// archiveGate slot while it waits. Bounded twice — sandbox.backup carries
+		// visibilityTimeoutS 1800 / maxAttempts 3, so a backup starved past its
+		// deadline is re-enqueued rather than lost, and the CP's per-host clone
+		// ceiling (CLONE_BACKLOG_CEILING, apps/api/src/scheduler.ts) is what stops
+		// a queue of creates from being continuously non-empty in the first place.
+		// The two changes are one fix: this decides who yields, that decides how
+		// long the yield can last.
+		cloneGate.acquire(true)
 		t0 := time.Now()
 		cpOut, cpErr := exec.Command("cp", "--reflink=always", liveRootfs, stagingRootfs).CombinedOutput()
-		<-backupPauseGate
+		cloneGate.release(true)
 		if cpErr != nil {
 			errMsg = fmt.Sprintf("backup reflink copy: reflink unavailable for %s (%v: %s) — refusing a "+
 				"full byte copy of a live rootfs, which would read a moving target; the data root must be "+

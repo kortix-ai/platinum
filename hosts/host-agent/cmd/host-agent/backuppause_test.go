@@ -108,14 +108,16 @@ func TestGuestIsFlushedBeforeTheClone(t *testing.T) {
 	}
 }
 
-func TestCloneIsStillSerialized(t *testing.T) {
+func TestCloneIsStillGated(t *testing.T) {
 	// The gate outlives the pause it was built for. A reflink is O(extents), and
-	// four concurrent ones measurably contend on the same disk (the clone path
-	// scaled 1612 → 5218 ms as concurrency rose 1→4). It no longer bounds
-	// downtime; it bounds an I/O storm that lands on spawn latency instead.
+	// concurrent ones measurably contend on the same disk (the clone path scaled
+	// 1612 → 5218 ms as concurrency rose 1→4). It no longer bounds downtime; it
+	// bounds an I/O storm that lands on spawn latency instead — which is why, as
+	// of 2026-08-14, it is the SHARED cloneGate and not a private semaphore of
+	// the backup's own. See backupgate_test.go for that half.
 	src := backupSrc(t)
-	if !strings.Contains(src, "backupPauseGate <- struct{}{}") {
-		t.Fatal("the clone is no longer serialized — concurrent reflinks will contend on the disk")
+	if !strings.Contains(src, "cloneGate.acquire(true)") {
+		t.Fatal("the clone is no longer gated — concurrent reflinks will contend on the disk")
 	}
 }
 
@@ -124,15 +126,19 @@ func TestGateIsReleasedBeforeTheErrorCheck(t *testing.T) {
 	// the host the first time a clone fails. This exact leak existed in the
 	// paused version (the failed-pause branch returned before the release) and
 	// was caught by mutation testing, not by review.
+	//
+	// It is a wider blast radius now that the slot comes from cloneGate: a leaked
+	// slot no longer stalls only later backups, it permanently narrows the gate
+	// every SPAWN on this host goes through.
 	src := backupSrc(t)
-	release := strings.Index(src, "<-backupPauseGate")
+	release := strings.Index(src, "cloneGate.release(true)")
 	check := strings.Index(src, "if cpErr != nil {")
 	if release < 0 || check < 0 {
 		t.Fatal("could not locate the gate release and the copy-error check")
 	}
 	if release > check {
 		t.Fatal("the gate is released AFTER the error check — a failed clone strands it and " +
-			"every subsequent backup on this host blocks for ever")
+			"every subsequent backup AND spawn on this host blocks for ever")
 	}
 }
 

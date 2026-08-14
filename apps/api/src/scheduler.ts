@@ -2,7 +2,7 @@
 // Reference: BUILD.md §10.1.
 
 import { db } from './db/client';
-import { hosts, sandboxes, sandboxSecretBindings, templates } from './db/schema';
+import { hostCommands, hosts, sandboxes, sandboxSecretBindings, templates } from './db/schema';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { cfgNumber, K } from './config';
 import { resolveRegionToDatacenters } from './regions';
@@ -235,6 +235,84 @@ export const diskOverProvisionGate = (incomingBytes: number = WORST_CASE_ROOTFS_
         <= ${DISK_OVERCOMMIT_SAFE_FRAC} * NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0),
       true)`;
 
+// ── PER-HOST CLONE BACKLOG (burst admission) ─────────────────────────────────
+//
+// The ops whose host-side work is a rootfs reflink taken as FOREGROUND on the
+// host's cloneGate (main.go cloneRootfs, snapshot.go restoreClone). This is the
+// class a customer sits in front of, and the class that collapses under
+// concurrency — measured on prod 2026-08-14, host-side create work bucketed by
+// concurrent in-flight creates ON ONE HOST over the preceding 7 days:
+//
+//   concurrency  1 → p50   3.3 s   18.2 creates/min/host
+//                4 → p50  13.3 s   18.0
+//                5 → p50  19.4 s   15.5   ← still the flat region
+//                6 → p50  37.5 s    9.6   ← knee: throughput HALVES
+//               10 → p50 225.1 s    2.7
+//               18 → p50 531.5 s    2.0
+//
+// That is congestion collapse, not saturation: past the knee more concurrency
+// does LESS work. Nothing bounded it. The per-org in-flight cap
+// (api/sandboxes.ts, enterprise = 50) is a tenancy limit, not a resource one,
+// and the host-agent spawns one unbounded goroutine per command (main.go:1942),
+// so on 2026-08-14 03:00 a 101-create burst put 38 concurrent creates on one
+// host: p50 135 s, max 1,274.6 s (21 minutes), 0 failures. Every one of them
+// eventually succeeded, silently and far too late.
+const CLONE_BACKLOG_OPS = ['sandbox.create', 'sandbox.restore_clone'];
+
+// Largest backlog a host may hold. 5 is the highest measured concurrency still
+// in the flat region above; 6 halves throughput. It is a bound on the QUEUE, and
+// the queue is what makes the wait predictable: 5 ÷ 15.5 per min ≈ 19 s of wait
+// before a create's own ~3.3 s of work, against the 1,274.6 s that was measured
+// with no bound at all. When every host is at the ceiling the create is REFUSED
+// (503 + Retry-After, api/sandboxes.ts) rather than parked — a fast honest
+// failure the client retries beats a 21-minute open socket.
+export const CLONE_BACKLOG_CEILING = 5;
+
+// Backlog of foreground clone work already promised to a host.
+//
+// AGE-BOUNDED, and that is load-bearing rather than tidy. A command that wedges
+// stays pending/in_progress until its visibility timeout, and sandbox.create's
+// is 2400 s (hostCommandPolicy.ts) — so without a window, 5 wedged creates per
+// host would make the whole fleet permanently unplaceable and turn a stuck-
+// command incident into a total create outage. At the measured 15.5-18.2
+// creates/min/host, a command older than 2 minutes is not queue any more, it is
+// a stuck command, which is the reconciler's job and not the scheduler's. The
+// window also caps how long a refusal can last, whatever else is broken.
+export const cloneBacklog = () => sql`(
+      SELECT count(*) FROM ${hostCommands} q
+       WHERE q.host_id = ${hosts}.id
+         AND q.op IN (${sql.join(CLONE_BACKLOG_OPS.map((o) => sql`${o}`), sql`, `)})
+         AND q.finished_at IS NULL
+         AND q.status IN ('pending', 'in_progress')
+         AND q.created_at > now() - interval '2 minutes')`;
+
+/**
+ * True when at least one live host in `region` is currently refusing new
+ * placement ONLY because its clone backlog is at the ceiling.
+ *
+ * Called on the refusal path alone, so the caller can say "the fleet is draining
+ * a burst, retry in a moment" instead of "no capacity" — which would send an
+ * operator hunting for a resource problem that does not exist. Measured
+ * 2026-08-14: 238 GB sold against 905 GB allocatable and 74 of 240 vCPU
+ * allocated while creates took 21 minutes. Capacity was never the constraint.
+ */
+export async function cloneBacklogSaturated(region: string | null | undefined): Promise<boolean> {
+  const dcs = resolveRegionToDatacenters(region && region.length ? region : null);
+  try {
+    const rows = await db.execute(sql`
+      SELECT 1 FROM ${hosts}
+       WHERE state = 'ready'
+         AND extract(epoch from now() - last_heartbeat) < 30
+         AND ${dcs ? sql`region = ANY(ARRAY[${sql.join(dcs.map((d) => sql`${d}`), sql`, `)}]::text[])` : sql`true`}
+         AND ${cloneBacklog()} >= ${CLONE_BACKLOG_CEILING}
+       LIMIT 1`);
+    return (rows as any[]).length > 0;
+  } catch {
+    // Diagnostic only — never turn a refusal into a 500.
+    return false;
+  }
+}
+
 // CPU allocation overcommit ratio — a host's allocatable vCPUs = cpu_total × this.
 export const cpuAllocRatio = (): number => cfgNumber(K.CPU_ALLOC_RATIO);
 
@@ -331,6 +409,13 @@ async function tryAllocateOnAnyHost(
         -- onto a host whose projected worst-case footprint would exceed a safe
         -- fraction of its REAL disk — the ENOSPC-from-overcommit fix.
         AND ${diskOverProvisionGate(incomingRootfsCeiling(req.diskGb))}
+        -- BURST ADMISSION (NEW placement only, same reason as the two guards
+        -- above: /start and /resume are pinned to a host and must never be
+        -- refused here). A host already holding CLONE_BACKLOG_CEILING promised
+        -- clones is not a candidate, so the per-host queue is bounded by
+        -- construction and the fleet-wide one by hosts × ceiling. When no host
+        -- qualifies the caller 503s instead of parking the create for minutes.
+        AND ${cloneBacklog()} < ${CLONE_BACKLOG_CEILING}
       -- Template-locality ORDER BY (primary), then weighted-random lottery
       -- (secondary). When preferTemplateDir is set, every host whose
       -- heartbeat'd templatePresence includes that dir with hasRootfs=true
@@ -401,13 +486,28 @@ async function tryAllocateOnAnyHost(
         -- CPU used to. CPU-idle stays as a linear tie-breaker so a host that is
         -- thrashing still loses to an equally-RAM-free peer. random() keeps bursts
         -- from herding onto one host while cpu_used_pct is stale (5 s heartbeat lag).
+        --
+        -- DIVIDED BY THE CLONE BACKLOG, because free RAM does not price a create.
+        -- A create is an I/O op; what it waits on is the host's clone queue.
+        -- 2026-08-14 03:00, the burst as placed: ams-3 took 50 of 101 creates and
+        -- ams-2 took 19, purely because ams-3 was the emptiest by RAM — and 2.4×
+        -- the creates bought 6.3× the per-create clone cost (403,740 ms avg vs
+        -- 63,702 ms), because the curve above is collapsing rather than linear.
+        -- Skew is therefore worse than proportionally bad, and the counters were
+        -- never lagging: reserveCapacity is atomic with the candidate SELECT.
+        --
+        -- (1 + backlog) is exactly 1 when nothing is queued, so at the fleet's
+        -- baseline of 1-2 creates per 10 minutes this term does not exist. It only
+        -- speaks during a burst, which is the only time it has anything to say.
         (
-            power(GREATEST(
-              (ram_total_mb * ${ramAllocRatio()}::float8 - ram_allocated_mb) * 100.0
-                / GREATEST(ram_total_mb * ${ramAllocRatio()}::float8, 1),
-              1)::float, 2)
-          * GREATEST(100.0 - COALESCE((metadata->>'cpu_used_pct')::float, 100), 1)::float
-          * random()
+          (
+              power(GREATEST(
+                (ram_total_mb * ${ramAllocRatio()}::float8 - ram_allocated_mb) * 100.0
+                  / GREATEST(ram_total_mb * ${ramAllocRatio()}::float8, 1),
+                1)::float, 2)
+            * GREATEST(100.0 - COALESCE((metadata->>'cpu_used_pct')::float, 100), 1)::float
+            * random()
+          ) / (1 + ${cloneBacklog()})::float
         ) DESC
       LIMIT 1
       FOR UPDATE

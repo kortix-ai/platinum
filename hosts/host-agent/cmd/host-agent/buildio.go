@@ -1364,16 +1364,29 @@ func maybeSudo(argv []string) []string {
 // in-kernel XFS btree work that no scheduling decision can shorten (measured in
 // snapupload_stage.go). Promoting the staging clone to foreground would buy 0 ms
 // and would put background stop work back in a position to hold every slot.
+// IT IS NOW THE ONLY BOUND ON CONCURRENT REFLINKS ON THIS HOST, which it was
+// not until 2026-08-14. sandbox.backup's clone ran on a private one-slot channel
+// (backupPauseGate, deleted), so the host could have cloneGate(4) + 1 = five
+// reflinks in flight against one XFS. Every class was bounded and the filesystem
+// was not — and the filesystem is the thing that collapses. Prod ams-3, 03:00,
+// gate wait excluded from both numbers: a backup's own reflink went from p50
+// 37.5 s idle (n=20) to 200.8 / 161.9 / 128.2 / 128.0 / 115.8 / 97.3 s during a
+// create burst, and every one of those six overlapped a stretch in which queued
+// creates completed at zero per second. See the fold at the backup's clone
+// (main.go, "sandbox.backup"). Anything on this host that reflinks a rootfs must
+// come through here; a sixth private semaphore is how this recurs.
+//
+// bgCap STAYS 3 AND THAT IS A DECISION, not an oversight. Tightening it to 1
+// would give a burst 3 guaranteed slots instead of 1, and it is the obvious next
+// move — but background here is mostly the stop-snap staging clone, a /start on
+// the same sandbox fences on that clone INCLUDING its wait in this queue
+// (awaitSnapStaging, pause.go), and the deadline that fences it is priced
+// per-row from disk_gb with no term for queue depth (stageCloneBudgetS,
+// apps/api/src/hostCommandPolicy.ts) — its own comment says so. The auto-stop
+// sweep enqueues stops with no LIMIT, so serialising staging clones lengthens
+// exactly the queue that budget cannot see, and a sandbox.start reaped past its
+// budget ends in failed-start and a deleted disk. I have no measurement of that
+// queue under a 1-wide background cap, and "narrow it and see" is not a trade to
+// make with a customer's rootfs. The fold above is what the 03:00 data supports;
+// bgCap is what it does not.
 var cloneGate = newHeavyGate(4, 3)
-
-// backupPauseGate serializes the PAUSE window of sandbox backups on this host.
-//
-// Sized from measurement, like cloneGate: one reflink of a 60 GiB rootfs costs
-// ~6s in isolation, but four concurrent backups produced 28-51s pauses on prod
-// 2026-08-11 — and unlike a clone, that time is a live customer VM frozen and
-// answering nothing. Serial, because backups are hourly background maintenance
-// whose queueing costs nobody anything.
-//
-// Covers pause→reflink→resume only. The tar+zstd+S3 upload that follows runs
-// for minutes with the VM running and must NOT hold this slot.
-var backupPauseGate = make(chan struct{}, 1)
