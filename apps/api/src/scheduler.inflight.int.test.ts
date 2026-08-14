@@ -34,11 +34,36 @@
 // Real Postgres, real schedule(). Fleet-isolated by a sentinel secret_policy_v
 // that no real host carries, and every fixture is deleted after.
 
-import { expect, beforeAll, afterAll, describe } from 'bun:test';
+import { expect, beforeAll, afterAll, describe, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeHost } from './test/factories';
 import { schedule } from './scheduler';
+
+// WHERE the key sits is a decision, and no behavioural test below can see it:
+// on 08-13 every host held the burst's template, so the locality keys never
+// discriminated and a depth key placed above them would pass every case here
+// while quietly trading warm-snapshot forks (sub-second) and materialized rootfs
+// for a queue one command shorter. That trade needs its own measurement —
+// template.materialize runs p50 0.1 s but p99 1489 s — and is not made. Pinned
+// by position, since position is the whole content of the decision.
+test('the depth key ranks BELOW locality and ABOVE the resource lottery', () => {
+  const SRC = readFileSync(join(import.meta.dir, 'scheduler.ts'), 'utf8');
+  const order = SRC.slice(SRC.indexOf('      ORDER BY'), SRC.indexOf('      LIMIT 1'));
+  const snapshot = order.indexOf("s->>'name' = ${preferSnapshotName}");
+  const rootfs = order.indexOf("p->>'name' = ${preferTemplateDir}");
+  const depth = order.indexOf('${hostInFlightDepth()} ASC,');
+  const lottery = order.indexOf('ram_total_mb * ${ramAllocRatio()}');
+  for (const [i, what] of [[snapshot, 'snapshot locality'], [rootfs, 'rootfs locality'],
+    [depth, 'in-flight depth key'], [lottery, 'RAM/CPU lottery']] as [number, string][]) {
+    expect(i, `ORDER BY must still contain the ${what}`).toBeGreaterThan(-1);
+  }
+  expect(depth).toBeGreaterThan(snapshot);
+  expect(depth).toBeGreaterThan(rootfs);
+  expect(depth).toBeLessThan(lottery);
+});
 
 let pg: ReturnType<typeof postgres> | null = null;
 const hostIds: string[] = [];
