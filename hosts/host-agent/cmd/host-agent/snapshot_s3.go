@@ -306,23 +306,23 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs SnapRefs) (retErr error) {
 	timing := newResumePhaseRecorder("stop_snapshot_fetch", sandboxID, "preflight")
 	timing.mode = "cas_tiered"
-	var rootfsManifestSHA, memoryManifestSHA string
-	var sidecarSHA string
-	if refs.DescriptorKey != "" {
-		timing.begin("descriptor_fetch")
-		descriptor, err := fetchAndValidateResumeDescriptor(ctx, sandboxID, refs)
-		if err != nil {
-			timing.markFailurePhase("descriptor_fetch")
-			return err
-		}
-		rootfsManifestSHA = descriptor.Rootfs.ManifestSHA256
-		memoryManifestSHA = descriptor.Memory.ManifestSHA256
-		sidecarSHA = descriptor.Sidecar.SHA256
-	}
 	timing.setLogicalBytes("rootfs", refs.RootfsSizeBytes)
 	timing.setLogicalBytes("memory", refs.MemSizeBytes)
 	timing.setLogicalBytes("sidecar", refs.SidecarSizeBytes)
 	defer func() { timing.emit(retErr) }()
+	if err := validateImmutableResumeRefsEnvelope(sandboxID, refs); err != nil {
+		timing.markFailurePhase("descriptor_preflight")
+		return err
+	}
+	timing.begin("descriptor_fetch")
+	descriptor, err := fetchAndValidateResumeDescriptor(ctx, sandboxID, refs)
+	if err != nil {
+		timing.markFailurePhase("descriptor_fetch")
+		return err
+	}
+	rootfsManifestSHA := descriptor.Rootfs.ManifestSHA256
+	memoryManifestSHA := descriptor.Memory.ManifestSHA256
+	sidecarSHA := descriptor.Sidecar.SHA256
 
 	if casMat == nil || s3Client == nil {
 		return fmt.Errorf("s3/cas not configured on this host")
@@ -445,6 +445,40 @@ func downloadVMDirFromS3(ctx context.Context, sandboxID, jailDir string, refs Sn
 	log.Printf("[host-agent] sandbox %s snap ← S3 elapsed=%dms rootfs=%dB mem=%dB",
 		sandboxID, time.Since(t0).Milliseconds(),
 		refs.RootfsSizeBytes, refs.MemSizeBytes)
+	return nil
+}
+
+// validateImmutableResumeRefsEnvelope rejects the rolling-upgrade compatibility
+// shape at the final host boundary. Older control planes may still send mutable
+// fixed S3 keys without a descriptor; materializing those remotely can combine
+// rootfs, RAM and sidecar objects from different pauses. Same-host legacy resume
+// remains unaffected because it reads the already-local stop snapshot and never
+// calls this S3 download path.
+func validateImmutableResumeRefsEnvelope(sandboxID string, refs SnapRefs) error {
+	if refs.DescriptorKey == "" || refs.DescriptorETag == "" || refs.Generation == "" {
+		return errors.New("cross-host S3 restore requires an immutable resume descriptor")
+	}
+	if refs.S3Bucket == "" || refs.RootfsManifestKey == "" || refs.MemManifestKey == "" || refs.SidecarS3Key == "" {
+		return errors.New("immutable resume descriptor requires bucket, rootfs, memory, and sidecar pointers")
+	}
+	if refs.RootfsSizeBytes <= 0 || refs.RootfsSizeBytes > 256<<30 ||
+		refs.MemSizeBytes <= 0 || refs.MemSizeBytes > 64<<30 ||
+		refs.SidecarSizeBytes <= 0 || refs.SidecarSizeBytes > maxResumeSidecarBytes {
+		return errors.New("immutable resume descriptor object size is invalid")
+	}
+	if !resumeGenerationPattern.MatchString(refs.Generation) {
+		return errors.New("immutable resume generation is invalid")
+	}
+	generationPath := "/generations/" + refs.Generation + "/"
+	sandboxPath := "/vms/" + sandboxID + "/"
+	for _, key := range []string{refs.RootfsManifestKey, refs.MemManifestKey, refs.SidecarS3Key, refs.DescriptorKey} {
+		if !strings.Contains(key, sandboxPath) || !strings.Contains(key, generationPath) {
+			return errors.New("immutable resume object is outside the sandbox generation")
+		}
+	}
+	if !strings.HasSuffix(refs.DescriptorKey, "/resume-v2.json") {
+		return errors.New("immutable resume descriptor key is invalid")
+	}
 	return nil
 }
 

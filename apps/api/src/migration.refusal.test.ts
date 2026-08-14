@@ -14,9 +14,36 @@
 //   - the sandbox never had one (warm-fork / disk-only) → archive it instead
 
 import { test, expect, describe } from 'bun:test';
-import { crossHostTransferRefusal } from './migration';
+import { crossHostTransferRefusal, hasCompleteImmutableResumeRefs } from './migration';
 
 const base = { sameBox: false, haveRootfsKey: true, haveMemKey: true, refsFresh: true, sandboxId: 'sbx_test' };
+const generation = '1786663000123-0123456789abcdef0123456789abcdef';
+const generationPrefix = `snapshots/vms/sbx_test/generations/${generation}`;
+const immutableRefs = {
+  snapRefsRootfsKey: `${generationPrefix}/rootfs.manifest`, snapRefsRootfsSize: 8 * 1024 ** 3,
+  snapRefsMemKey: `${generationPrefix}/memory.manifest`, snapRefsMemSize: 4 * 1024 ** 3,
+  snapRefsSidecarKey: `${generationPrefix}/sidecar.tar`, snapRefsSidecarSize: 4096,
+  snapRefsBucket: 'platinum-test',
+  snapRefsDescriptorKey: `${generationPrefix}/resume-v2.json`,
+  snapRefsDescriptorEtag: 'descriptor-etag', snapRefsGeneration: generation,
+};
+
+describe('immutable cross-host S3 eligibility', () => {
+  test('accepts only a complete bounded generation', () => {
+    expect(hasCompleteImmutableResumeRefs(immutableRefs)).toBe(true);
+  });
+
+  test.each([
+    ['legacy descriptor-less', { snapRefsDescriptorKey: null, snapRefsDescriptorEtag: null, snapRefsGeneration: null }],
+    ['missing sidecar', { snapRefsSidecarKey: null }],
+    ['missing bucket', { snapRefsBucket: null }],
+    ['zero memory size', { snapRefsMemSize: 0 }],
+    ['oversized rootfs', { snapRefsRootfsSize: 256 * 1024 ** 3 + 1 }],
+    ['wrong generation path', { snapRefsMemKey: 'snapshots/vms/sbx_test/generations/other/memory.manifest' }],
+  ])('rejects %s', (_name, mutation) => {
+    expect(hasCompleteImmutableResumeRefs({ ...immutableRefs, ...mutation })).toBe(false);
+  });
+});
 
 describe('allows what can actually work', () => {
   test('a complete, fresh snapshot migrates', () => {

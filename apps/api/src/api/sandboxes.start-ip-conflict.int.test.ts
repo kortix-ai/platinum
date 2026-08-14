@@ -51,6 +51,8 @@ async function stopped(hostId: string, o: { ip?: string; error?: string | null; 
   const id = await makeSandbox(pg!, { orgId: ORG, templateId: TPL, hostId }, { state: 'stopped' });
   sbxIds.push(id);
   const vsockCid = 700_000 + sbxIds.length;
+  const generation = '1786663000123-0123456789abcdef0123456789abcdef';
+  const prefix = `snapshots/vms/${id}/generations/${generation}`;
   await pg!`
     UPDATE sandboxes SET
       state = 'stopped', internal_ip = ${o.ip ?? '10.42.1.239'}, error_message = ${o.error ?? null},
@@ -58,8 +60,15 @@ async function stopped(hostId: string, o: { ip?: string; error?: string | null; 
       cpu = ${o.cpu ?? 1}, ram_mb = ${o.ram ?? 512}, disk_gb = ${o.disk ?? 2},
       stopped_at = now() - interval '1 hour', region = 'test-dc',
       snap_refs_bucket = 'platinum-test',
-      snap_refs_rootfs_key = ${`snaps/${id}/rootfs.manifest.json`},
-      snap_refs_mem_key = ${`snaps/${id}/mem.manifest.json`},
+      snap_refs_rootfs_key = ${`${prefix}/rootfs.manifest`},
+      snap_refs_rootfs_size = ${2 * 1024 ** 3},
+      snap_refs_mem_key = ${`${prefix}/memory.manifest`},
+      snap_refs_mem_size = ${512 * 1024 ** 2},
+      snap_refs_sidecar_key = ${`${prefix}/sidecar.tar`},
+      snap_refs_sidecar_size = 4096,
+      snap_refs_descriptor_key = ${`${prefix}/resume-v2.json`},
+      snap_refs_descriptor_etag = 'descriptor-etag',
+      snap_refs_generation = ${generation},
       snap_refs_uploaded_at = now()
     WHERE id = ${id}`;
   return id;

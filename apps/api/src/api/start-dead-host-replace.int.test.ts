@@ -28,6 +28,7 @@ import { expect, beforeAll, afterAll, describe } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeHost, makeTemplate, makeSandbox, cleanupOrg } from '../test/factories';
+import { hasCompleteImmutableResumeRefs } from '../migration';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', TPL = '';
@@ -52,13 +53,22 @@ async function stoppedWithSnap(hostId: string, o: { fresh?: boolean; refs?: bool
   const id = await makeSandbox(pg!, { orgId: ORG, templateId: TPL, hostId }, { state: 'stopped' });
   sbxIds.push(id);
   const uploaded = o.fresh === false ? `now() - interval '2 hours'` : `now()`;
+  const generation = '1786663000123-0123456789abcdef0123456789abcdef';
+  const prefix = `snapshots/vms/${id}/generations/${generation}`;
   await pg!.unsafe(`
     UPDATE sandboxes
        SET state = 'stopped', region = 'nl-ams',
            stopped_at = now() - interval '1 hour',
            snap_refs_bucket = 'platinum-production',
-           snap_refs_rootfs_key = ${o.refs === false ? 'NULL' : `'snaps/${id}/rootfs.manifest.json'`},
-           snap_refs_mem_key    = ${o.refs === false ? 'NULL' : `'snaps/${id}/mem.manifest.json'`},
+           snap_refs_rootfs_key = ${o.refs === false ? 'NULL' : `'${prefix}/rootfs.manifest'`},
+           snap_refs_rootfs_size = ${o.refs === false ? 'NULL' : 2147483648},
+           snap_refs_mem_key    = ${o.refs === false ? 'NULL' : `'${prefix}/memory.manifest'`},
+           snap_refs_mem_size = ${o.refs === false ? 'NULL' : 536870912},
+           snap_refs_sidecar_key = ${o.refs === false ? 'NULL' : `'${prefix}/sidecar.tar'`},
+           snap_refs_sidecar_size = ${o.refs === false ? 'NULL' : 4096},
+           snap_refs_descriptor_key = ${o.refs === false ? 'NULL' : `'${prefix}/resume-v2.json'`},
+           snap_refs_descriptor_etag = ${o.refs === false ? 'NULL' : `'descriptor-etag'`},
+           snap_refs_generation = ${o.refs === false ? 'NULL' : `'${generation}'`},
            snap_refs_uploaded_at = ${uploaded}
      WHERE id = '${id}'`);
   return id;
@@ -70,7 +80,13 @@ async function stoppedWithSnap(hostId: string, o: { fresh?: boolean; refs?: bool
  */
 async function mayRelocate(sbxId: string): Promise<{ ok: boolean; reason: string }> {
   const [s] = await pg!`SELECT * FROM sandboxes WHERE id = ${sbxId}`;
-  if (!s.snap_refs_rootfs_key || !s.snap_refs_mem_key) return { ok: false, reason: 'no-s3-refs' };
+  if (!hasCompleteImmutableResumeRefs({
+    snapRefsRootfsKey: s.snap_refs_rootfs_key, snapRefsRootfsSize: Number(s.snap_refs_rootfs_size),
+    snapRefsMemKey: s.snap_refs_mem_key, snapRefsMemSize: Number(s.snap_refs_mem_size),
+    snapRefsSidecarKey: s.snap_refs_sidecar_key, snapRefsSidecarSize: Number(s.snap_refs_sidecar_size),
+    snapRefsBucket: s.snap_refs_bucket, snapRefsDescriptorKey: s.snap_refs_descriptor_key,
+    snapRefsDescriptorEtag: s.snap_refs_descriptor_etag, snapRefsGeneration: s.snap_refs_generation,
+  })) return { ok: false, reason: 'no-s3-refs' };
   const [h] = await pg!`SELECT * FROM hosts WHERE id = ${s.host_id}`;
   const alive = h && h.state === 'ready' && h.last_heartbeat
     && Date.now() - new Date(h.last_heartbeat).getTime() < 60_000;

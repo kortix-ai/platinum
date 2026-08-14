@@ -78,13 +78,22 @@ async function stoppedSbx(
 ): Promise<string> {
   const id = await makeSandbox(pg!, { orgId: ORG, templateId: TPL, hostId }, { state: 'stopped' });
   sbxIds.push(id);
+  const generation = '1786663000123-0123456789abcdef0123456789abcdef';
+  const prefix = `snapshots/vms/${id}/generations/${generation}`;
   await pg!`
     UPDATE sandboxes SET
       state = 'stopped', stopped_at = now() - interval '1 hour',
       cpu = ${o.cpu ?? 1}, ram_mb = ${o.ram ?? 512}, disk_gb = ${o.disk ?? 2},
       snap_refs_bucket      = ${o.refs === false ? null : 'platinum-test'},
-      snap_refs_rootfs_key  = ${o.refs === false ? null : `snaps/${id}/rootfs.manifest.json`},
-      snap_refs_mem_key     = ${o.refs === false ? null : `snaps/${id}/mem.manifest.json`},
+      snap_refs_rootfs_key  = ${o.refs === false ? null : `${prefix}/rootfs.manifest`},
+      snap_refs_rootfs_size = ${o.refs === false ? null : 2 * 1024 ** 3},
+      snap_refs_mem_key     = ${o.refs === false ? null : `${prefix}/memory.manifest`},
+      snap_refs_mem_size    = ${o.refs === false ? null : 512 * 1024 ** 2},
+      snap_refs_sidecar_key = ${o.refs === false ? null : `${prefix}/sidecar.tar`},
+      snap_refs_sidecar_size = ${o.refs === false ? null : 4096},
+      snap_refs_descriptor_key = ${o.refs === false ? null : `${prefix}/resume-v2.json`},
+      snap_refs_descriptor_etag = ${o.refs === false ? null : 'descriptor-etag'},
+      snap_refs_generation = ${o.refs === false ? null : generation},
       snap_refs_uploaded_at = ${o.refs === false ? null : pg!`now()`}
     WHERE id = ${id}`;
   return id;
@@ -271,17 +280,10 @@ describe('cross-host resume: a LIVE host that cannot resume this box', () => {
     const thief = await makeSandbox(pg!, { orgId: ORG, templateId: TPL, hostId: src }, { state: 'running' });
     sbxIds.push(thief);
     await pg!`UPDATE sandboxes SET internal_ip = '10.42.1.15' WHERE id = ${thief}`;
-    // The box under test keeps its S3 stop-snap refs — they are what makes the
-    // cross-host resume STATEFUL, and the migrate refuses without them. Set
-    // alongside the address so the fixture cannot drift apart.
-    await pg!`
-      UPDATE sandboxes SET
-        internal_ip           = '10.42.1.15',
-        snap_refs_bucket      = 'platinum-test',
-        snap_refs_rootfs_key  = ${`snaps/${id}/rootfs.manifest.json`},
-        snap_refs_mem_key     = ${`snaps/${id}/mem.manifest.json`},
-        snap_refs_uploaded_at = now()
-      WHERE id = ${id}`;
+    // stoppedSbx already installed a complete immutable S3 generation. Keep it
+    // intact and set only the conflicting address, so this test exercises the
+    // stateful cross-host path rather than a descriptor-less compatibility row.
+    await pg!`UPDATE sandboxes SET internal_ip = '10.42.1.15' WHERE id = ${id}`;
 
     const agent = fakeAgent([src, tgt], 'done');
     try {
@@ -322,6 +324,33 @@ describe('cross-host resume: a LIVE host that cannot resume this box', () => {
       expect(res.status).toBe(200);
       const r = await sbxRow(id);
       expect(r.host_id, 'nothing is holding its address — it must stay put').toBe(src);
+    } finally {
+      await agent();
+    }
+  });
+
+  dbTest('legacy descriptor-less refs fall back to source transfer, never unpinned S3', async () => {
+    const fam = uniqFamily();
+    const src = await readyHost(fam, { alive: true });
+    const tgt = await readyHost(fam, { alive: true });
+    const id = await stoppedSbx(src);
+    await pg!`
+      UPDATE sandboxes SET
+        internal_ip = '10.42.1.45',
+        snap_refs_descriptor_key = NULL,
+        snap_refs_descriptor_etag = NULL,
+        snap_refs_generation = NULL
+      WHERE id = ${id}`;
+    const thief = await makeSandbox(pg!, { orgId: ORG, templateId: TPL, hostId: src }, { state: 'running' });
+    sbxIds.push(thief);
+    await pg!`UPDATE sandboxes SET internal_ip = '10.42.1.45' WHERE id = ${thief}`;
+
+    const agent = fakeAgent([src, tgt], 'done');
+    try {
+      await arm(tgt);
+      expect((await resume(id)).status).toBe(200);
+      await waitUntil('legacy snapshot source transfer', async () => (await cmdOps(src)).includes('sandbox.transfer'));
+      expect(await cmdOps(tgt)).not.toContain('sandbox.fetch_snap');
     } finally {
       await agent();
     }
@@ -368,6 +397,26 @@ describe('cross-host resume: a failed migrate must not eat the target', () => {
     expect(await sbxRow(id)).toMatchObject({ host_id: src, state: 'stopped' });
     expect(await hostAlloc(tgt)).toMatchObject(before);
     expect(await cmdOps(tgt)).toEqual([]);
+  });
+
+  dbTest('a dead source with descriptor-less refs is refused without S3 fetch', async () => {
+    const fam = uniqFamily();
+    const src = await readyHost(fam, { alive: false });
+    const tgt = await readyHost(fam, { alive: true, s3: true });
+    const id = await stoppedSbx(src, { cpu: 4, ram: 8192, disk: 20 });
+    await pg!`
+      UPDATE sandboxes SET
+        snap_refs_descriptor_key = NULL,
+        snap_refs_descriptor_etag = NULL,
+        snap_refs_generation = NULL
+      WHERE id = ${id}`;
+    const before = await hostAlloc(tgt);
+    await arm(tgt);
+    const res = await resume(id);
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ code: 'relocation_snapshot_unavailable', state: 'stopped' });
+    expect(await hostAlloc(tgt)).toMatchObject(before);
+    expect(await cmdOps(tgt)).not.toContain('sandbox.fetch_snap');
   });
 
   dbTest('a dead source with no S3-capable target is refused before booking', async () => {

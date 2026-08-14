@@ -82,6 +82,38 @@ func TestValidateResumeDescriptorPinsEveryObject(t *testing.T) {
 	}
 }
 
+func TestValidateImmutableResumeRefsEnvelopeRejectsLegacyAndPartialRefs(t *testing.T) {
+	sandboxID, refs, _ := validResumeDescriptorFixture()
+	if err := validateImmutableResumeRefsEnvelope(sandboxID, refs); err != nil {
+		t.Fatalf("valid immutable refs rejected: %v", err)
+	}
+
+	cases := map[string]func(*SnapRefs){
+		"legacy descriptor-less": func(r *SnapRefs) {
+			r.DescriptorKey, r.DescriptorETag, r.Generation = "", "", ""
+		},
+		"missing sidecar":  func(r *SnapRefs) { r.SidecarS3Key = "" },
+		"missing bucket":   func(r *SnapRefs) { r.S3Bucket = "" },
+		"zero rootfs size": func(r *SnapRefs) { r.RootfsSizeBytes = 0 },
+		"oversized memory": func(r *SnapRefs) { r.MemSizeBytes = (64 << 30) + 1 },
+		"wrong sandbox": func(r *SnapRefs) {
+			r.MemManifestKey = strings.ReplaceAll(r.MemManifestKey, sandboxID, "sbx_other")
+		},
+		"wrong generation": func(r *SnapRefs) {
+			r.SidecarS3Key = strings.ReplaceAll(r.SidecarS3Key, r.Generation, "1786663000123-ffffffffffffffffffffffffffffffff")
+		},
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := refs
+			mutate(&r)
+			if err := validateImmutableResumeRefsEnvelope(sandboxID, r); err == nil {
+				t.Fatal("unsafe resume refs were accepted")
+			}
+		})
+	}
+}
+
 func tarBody(t *testing.T, entries []struct {
 	name     string
 	typeflag byte

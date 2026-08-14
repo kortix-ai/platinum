@@ -22,6 +22,45 @@ import { requiredSecretPolicyVForSandbox } from './scheduler';
 
 export type MigrateOpts = { targetHostId: string; keepStopped?: boolean };
 
+// Cross-host S3 restore is safe only when every object is bound to one
+// immutable generation descriptor. Legacy rows intentionally remain nullable
+// during a rolling host-agent upgrade, but they must use the source-host
+// transfer path: treating their mutable fixed S3 keys as a complete snapshot
+// reintroduces the rootfs/RAM/sidecar mixing race the descriptor closes.
+export type ImmutableResumeRefs = {
+  snapRefsRootfsKey?: string | null;
+  snapRefsRootfsSize?: number | null;
+  snapRefsMemKey?: string | null;
+  snapRefsMemSize?: number | null;
+  snapRefsSidecarKey?: string | null;
+  snapRefsSidecarSize?: number | null;
+  snapRefsBucket?: string | null;
+  snapRefsDescriptorKey?: string | null;
+  snapRefsDescriptorEtag?: string | null;
+  snapRefsGeneration?: string | null;
+};
+
+export function hasCompleteImmutableResumeRefs(refs: ImmutableResumeRefs): boolean {
+  const generation = refs.snapRefsGeneration ?? '';
+  if (!/^\d{10,16}-[0-9a-f]{32}$/.test(generation)) return false;
+  const generationPath = `/generations/${generation}/`;
+  const keys = [
+    refs.snapRefsRootfsKey,
+    refs.snapRefsMemKey,
+    refs.snapRefsSidecarKey,
+    refs.snapRefsDescriptorKey,
+  ];
+  if (keys.some((key) => typeof key !== 'string' || !key.includes(generationPath))) return false;
+  if (!refs.snapRefsDescriptorKey!.endsWith('/resume-v2.json')) return false;
+  if (!refs.snapRefsBucket || !refs.snapRefsDescriptorEtag) return false;
+
+  const boundedPositiveInt = (value: number | null | undefined, max: number) =>
+    Number.isSafeInteger(value) && Number(value) > 0 && Number(value) <= max;
+  return boundedPositiveInt(refs.snapRefsRootfsSize, 256 * 1024 ** 3)
+    && boundedPositiveInt(refs.snapRefsMemSize, 64 * 1024 ** 3)
+    && boundedPositiveInt(refs.snapRefsSidecarSize, 16 * 1024 ** 2);
+}
+
 // Minimal host shape the compatibility check needs.
 export type CompatHost = { id: string; family: string | null; region: string | null; metadata: unknown };
 
@@ -354,18 +393,28 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   let cur = sbx;
   {
     const cloneGraceMs = startedRunning ? stageCloneBudgetS(sbx.diskGb) * 1000 : 0;
-    const deadline = Date.now() + (!srcS3Capable ? 0 : (startedRunning ? 240000 : 30000) + cloneGraceMs);
+    // A stopped row whose current upload is already fresh but descriptor-less
+    // came from a legacy publisher. No new stop/upload was started in this
+    // call, so waiting 30 seconds cannot make a descriptor appear; fall through
+    // immediately to the source-host transfer. A running migration (or stale
+    // refs after a new stop) still waits for the new immutable upload.
+    const currentLegacyRefs = !startedRunning
+      && !!(sbx.snapRefsUploadedAt && (!sbx.stoppedAt || sbx.snapRefsUploadedAt >= sbx.stoppedAt))
+      && !!(sbx.snapRefsRootfsKey && sbx.snapRefsMemKey)
+      && !hasCompleteImmutableResumeRefs(sbx);
+    const deadline = Date.now() + (!srcS3Capable || currentLegacyRefs
+      ? 0 : (startedRunning ? 240000 : 30000) + cloneGraceMs);
     for (;;) {
       const [r] = await db.select().from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
       if (r) cur = r;
       const ok = !!(cur.snapRefsUploadedAt && (!cur.stoppedAt || cur.snapRefsUploadedAt >= cur.stoppedAt)
-        && cur.snapRefsRootfsKey && cur.snapRefsMemKey);
+        && hasCompleteImmutableResumeRefs(cur));
       if (ok || Date.now() >= deadline) break;
       await Bun.sleep(250);
     }
   }
   const refsFresh = !!(cur.snapRefsUploadedAt && (!cur.stoppedAt || cur.snapRefsUploadedAt >= cur.stoppedAt));
-  const haveS3Refs = !!(cur.snapRefsRootfsKey && cur.snapRefsMemKey) && refsFresh;
+  const haveS3Refs = hasCompleteImmutableResumeRefs(cur) && refsFresh;
   const tgtS3Capable = !!(tgt.metadata as any)?.s3Configured;
   if (haveS3Refs && tgtS3Capable) {
     const fetchCmd = await enqueueHostCommand({
