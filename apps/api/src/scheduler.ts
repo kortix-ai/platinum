@@ -2,7 +2,7 @@
 // Reference: BUILD.md §10.1.
 
 import { db } from './db/client';
-import { hosts, sandboxes, sandboxSecretBindings, templates } from './db/schema';
+import { hostCommands, hosts, sandboxes, sandboxSecretBindings, templates } from './db/schema';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { cfgNumber, K } from './config';
 import { resolveRegionToDatacenters } from './regions';
@@ -235,6 +235,51 @@ export const diskOverProvisionGate = (incomingBytes: number = WORST_CASE_ROOTFS_
         <= ${DISK_OVERCOMMIT_SAFE_FRAC} * NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0),
       true)`;
 
+// How deep the disk-work queue is on a candidate host RIGHT NOW: every command
+// the CP has handed it that has not terminalized. This is the queue the clone we
+// are about to schedule will join.
+//
+// WHY THIS AND NOT A REFLINK-CHILDREN COUNT (prod, measured 2026-08-14 from
+// host_commands). A create's own work is cheap and identical on every host.
+// Queue-free (same-host create depth ≤ 2, 72 h) p50 was 3.28 / 3.86 / 3.43 s on
+// ams-1/2/3; for the ONE template that dominated the 08-13 burst it was
+// 3.22 / 3.33 / 3.35 s — on hosts holding 40 / 94 / 318 on-disk reflink children
+// OF THAT TEMPLATE. An 8× spread in extent-tree children buys a 4% spread in
+// clone cost, so a children term would be a number with no measurement under it.
+// It would also never drain, and a placement term that only grows can only ever
+// end in starvation. What costs is the QUEUE. Same 72 h, by same-host in-flight
+// create depth at pick time:
+//     depth 0-1  n=466  p50   3.34 s
+//     depth 2-3  n= 53  p50  19.28 s
+//     depth 4-7  n= 49  p50 104.02 s
+//     depth 8-15 n= 55  p50 253.56 s
+//     depth 16+  n= 28  p50 490.46 s
+// Dividing the two closed buckets past the knee by their midpoints gives 18.9
+// and 22.0 s per unit of depth (104.02/5.5, 253.56/11.5) — the wait a create
+// inherits is roughly LINEAR in the depth it lands on. Nothing else in the row
+// moves like that; every other stage of a create was flat under the burst.
+//
+// COUNTS EVERY OP, not just clones. Holding same-host create depth ≤ 1 and
+// varying the depth of everything ELSE, create p50 went 3.21 s (0 others) → 4.76
+// (1-2) → 64.74 (3-5). The ops overlapping slow (>60 s) creates were
+// sandbox.backup 990, warm_chunks 180, stop 137, archive 54, materialize 44 —
+// five different gates (cloneGate, backupPauseGate, archiveGate, heavyOpsGate,
+// buildGate), one XFS, nothing bounding the total. An op-filtered count would
+// also lose its grip silently every time an op is added; sandbox.egress_policy
+// is the only op here that misses the disk and it ran 64 times in a week.
+//
+// A row is only visible to other transactions once the create tx COMMITS
+// (schedule() and enqueueHostCommand run in the same tx — api/sandboxes.ts), so
+// creates whose transactions genuinely overlap can still pick the same host.
+// The exposure is one tx duration against the arrival rate: the busiest 30 s
+// bucket of the whole 08-13 burst held 20 creates fleet-wide, 0.67/s. And it
+// self-corrects — the host they double-booked is the deeper one on the very
+// next placement.
+export const hostInFlightDepth = () => sql`(
+        SELECT count(*) FROM ${hostCommands} c
+         WHERE c.host_id = ${hosts}.id
+           AND c.status IN ('pending', 'in_progress'))`;
+
 // CPU allocation overcommit ratio — a host's allocatable vCPUs = cpu_total × this.
 export const cpuAllocRatio = (): number => cfgNumber(K.CPU_ALLOC_RATIO);
 
@@ -401,6 +446,56 @@ async function tryAllocateOnAnyHost(
         -- CPU used to. CPU-idle stays as a linear tie-breaker so a host that is
         -- thrashing still loses to an equally-RAM-free peer. random() keeps bursts
         -- from herding onto one host while cpu_used_pct is stale (5 s heartbeat lag).
+        --
+        -- SHALLOWEST DISK QUEUE FIRST, ranked above the resource lottery below
+        -- and below the two locality keys above.
+        --
+        -- Every term in that lottery is released the moment a sandbox STOPS:
+        -- reconcileHostCapacity excludes 'stopped' from cpu/ram_allocated, and
+        -- correctly so — the CH process is gone. A stopped sandbox's rootfs.ext4
+        -- is NOT gone. It stays on the XFS as a reflink child, and clones landing
+        -- on that host still queue behind the same disk. So a host accumulating
+        -- stopped boxes got monotonically MORE attractive here while getting no
+        -- cheaper to clone onto. Prod 2026-08-14: ams-3 holds 507 on-disk rootfs
+        -- (502 stopped, 5 running) against ams-2's 187 and ams-1's 97, and it is
+        -- the FREEST host in the lottery — free-RAM% 86.7 vs 56.3 and 63.6.
+        -- Today's live numbers through the weight below: ams-1 63.6²×95.8 =
+        -- 387,507, ams-2 56.3²×95.9 = 303,974, ams-3 86.7²×93.5 = 702,830.
+        -- In the 03:00-03:10 burst of 2026-08-13 ams-3 took 38 of the 89 creates
+        -- host_commands recorded and its mean create ran 188.1 s against
+        -- 94.7 / 116.4 s. The funnel TIGHTENED as it went: from 03:02:00 on it
+        -- took 23 of the last 27 while its in-flight create depth peaked at 21
+        -- against 16 and 17. The RAM feedback loop worked exactly as designed and
+        -- aimed every remaining create at the host that could not absorb them.
+        --
+        -- A KEY, NOT A MULTIPLIER, and that is the whole difference. As a divisor
+        -- (weight ÷ (1+depth)) the steady state is depth ∝ weight — it lowers the
+        -- variance of the split and leaves its MEAN alone. Simulated against real
+        -- Postgres, 8 × 101-create bursts on this exact fleet, worst host's share:
+        -- 47.1 today, 43.6 as a divisor, 34.0 as a key (n/3 = 33.7, i.e. optimal).
+        -- Depth is what the customer waits on, so equalising it is the objective,
+        -- not weighting by it.
+        --
+        -- Comparing raw depths across unequal hosts is sound because the queue's
+        -- service rate is a per-host CONSTANT: cloneGate is newHeavyGate(4, 3),
+        -- hardcoded (host-agent buildio.go), not sized from the host's CPU, RAM or
+        -- disk. A bigger host drains clones no faster.
+        --
+        -- DEPRIORITISES, NEVER STARVES. It reorders candidates; it removes none.
+        -- A host is passed over only while it is strictly the deepest, wins
+        -- outright the moment the fleet is level (freest RAM still decides ties),
+        -- and needs nothing but its own queue draining to recover — which happens
+        -- by itself as commands terminalize, bounded by the reconciler's
+        -- visibility-timeout reaper: zero non-terminal rows older than 30 min
+        -- exist anywhere in the week host_commands retains.
+        --
+        -- Deliberately BELOW the two locality keys. On 08-13 all three hosts held
+        -- the burst's template (40 / 94 / 318 children each), so locality never
+        -- discriminated and this key is what would have split the burst. Trading
+        -- warm-snapshot or rootfs locality against queue depth is a different
+        -- change with a different measurement behind it — template.materialize
+        -- runs p50 0.1 s but p99 1489 s — and is not made here.
+        ${hostInFlightDepth()} ASC,
         (
             power(GREATEST(
               (ram_total_mb * ${ramAllocRatio()}::float8 - ram_allocated_mb) * 100.0
