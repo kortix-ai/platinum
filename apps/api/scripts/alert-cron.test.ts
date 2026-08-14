@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   readConfig, evaluate, formatPayload, gather, probeDb, probeDbWithRetry, dbUnreachableAlert, run,
-  markCordonsAnnounced, decideDeliveries, BACKUP_STALE_MIN, BACKUP_FIRST_COPY_GRACE_MIN,
+  markCordonsAnnounced, decideDeliveries, BACKUP_STALE_MIN,
   type Metrics, type Config,
 } from './alert-cron';
 
@@ -970,24 +970,43 @@ describe('backup_stale', () => {
     // over the query that names the rows.
     const a = evaluate({ ...zero, staleBackups: 12 }, cfg).find(x => x.key === 'backup_stale')!;
     expect(a.message).toMatch(/not the backup deficit/i);
-    expect(a.message).toMatch(/SELECT id, host_id, backup_state, last_backup_at/);
+    expect(a.message).toMatch(/SELECT id, host_id, last_backup_at/);
   });
 
-  test('MUTANT: "unbacked" is never read off the claim marker', () => {
+  test('MUTANT: the runbook in the message is the check, not a looser cousin of it', () => {
+    // The defect this whole alert is about is a published query that answers a
+    // different question from the check that cites it. The old copy-age-only form
+    // of this runbook selected 139 gaps across 77 sandboxes over 7 days of prod
+    // where the check counted 11 — hand that to a responder and 128 healthy boxes
+    // arrive labelled unprotected. So the message must carry the park-time
+    // subtraction, and must not read the claim marker either.
+    const a = evaluate({ ...zero, staleBackups: 12 }, cfg).find(x => x.key === 'backup_stale')!;
+    const runbook = a.message.slice(a.message.indexOf('Run:'));
+    expect(runbook).toContain('sandbox.stop');
+    expect(runbook).toContain('parked');
+    expect(runbook).not.toContain('backup_state');
+  });
+
+  test('MUTANT: "unbacked" is never read off the claim marker, and is measured in RUNNING time', () => {
     // backup_state is set when the CP claims a backup and cleared only by the
     // host's completion callback, so "running AND backup_state='pending' AND no
     // live sandbox.backup command" describes the ordinary gap between hourly
-    // backups, not a sandbox at risk. Measured on prod 2026-08-14: 79 of 81
-    // running sandboxes read 'completed', both 'pending' rows HAD a live backup
-    // command, and the fleet completed 2,503 backups against 2 failures in 24 h —
-    // a check built on the marker fires on healthy boxes and teaches the channel
-    // to be ignored. The question is the OUTCOME: how old the newest copy is, and
-    // how long the box has been running without one.
+    // backups, not a sandbox at risk. Measured on prod 2026-08-14: all 78 running
+    // sandboxes read 'completed', the published wedge query returned 0 rows, and
+    // the fleet completed 2,508 backups against 2 failures in 24 h — a check built
+    // on the marker fires on healthy boxes and teaches the channel to be ignored.
+    //
+    // The second half is the clock. The question is the OUTCOME, and the outcome
+    // is RUNNING time since the newest copy: park time must be subtracted, or the
+    // check pages on every box that restarts carrying an old copy (135 such starts
+    // in 7 days on prod). A version that compares timestamps alone, or that gates
+    // on the current run's age instead of accumulated running time, fails here.
     const src = readFileSync(join(import.meta.dir, 'alert-cron.ts'), 'utf8');
     const q = src.slice(src.indexOf("['staleBackups'"));
     const body = q.slice(0, q.indexOf('`],') + 3);
     expect(body).not.toContain('backup_state');
-    expect(body).toContain('started_at');
+    expect(body).toContain('parked');
+    expect(body).toContain("'sandbox.stop', 'sandbox.archive'");
   });
 
   test('MUTANT: the threshold is not an env knob', () => {
@@ -998,6 +1017,11 @@ describe('backup_stale', () => {
     expect(src).not.toMatch(/PT_ALERT_BACKUP_STALE/);
     expect(Object.keys(readConfig({}))).not.toContain('backupStaleMin');
     expect(BACKUP_STALE_MIN).toBe(360);
-    expect(BACKUP_FIRST_COPY_GRACE_MIN).toBe(120);
+    // And there is exactly ONE of them. A second tolerance next to this — the 2 h
+    // "must have been up this long" grace an earlier version of the fix added —
+    // is a knob by another name, and it silently exempted 76.2% of prod
+    // sandboxes, whose runs never reach 2 h at all.
+    expect(readFileSync(join(import.meta.dir, 'alert-cron.ts'), 'utf8'))
+      .not.toMatch(/GRACE_MIN/);
   });
 });

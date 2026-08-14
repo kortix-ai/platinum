@@ -660,13 +660,16 @@ import type { DestroyReason } from './destruction';
  * "which sandboxes are unbacked", and running it as one pages on healthy boxes.
  * Since the claim self-heals, backup_state='pending' with no live command is just
  * the ordinary gap between hourly backups — the claim marks the row, the command
- * lands, the callback clears it. Measured on prod 2026-08-14 (read-only): 79 of
- * 81 running sandboxes read 'completed', both 'pending' rows HAD a live backup
- * command (last copies 60 and 61 min old, 113 and 3 completed backups behind
- * them), the wedge query returned 0 rows, and the fleet turned over 2,503 backups
- * done against 2 failed in 24 h. An operator asking whether a sandbox is
- * unprotected asks the OUTCOME — how old its newest copy is, and how long it has
- * been running without one: alert-cron.ts, metric `staleBackups`.
+ * lands, the callback clears it. Measured on prod 2026-08-14 (read-only), eight
+ * samples 20 s apart: the query returned 0 rows in every one, and the sample in
+ * which a running row DID read 'pending' had a live sandbox.backup command behind
+ * it. 78 of the 78-80 running rows read 'completed' throughout, against 2,508
+ * backups done / 2 failed in 24 h.
+ *
+ * An operator asking whether a sandbox is unprotected asks the OUTCOME, and the
+ * outcome is not a timestamp either: it is how much RUNNING time the sandbox has
+ * accumulated since its newest copy, because that is the work a host loss costs.
+ * See alert-cron.ts, metric `staleBackups`.
  *
  * ONE definition, THREE questions. Both claim sites ask "is THIS sandbox's
  * backup in flight" (matched on sandbox_id), and claimDueBackups also asks "how
