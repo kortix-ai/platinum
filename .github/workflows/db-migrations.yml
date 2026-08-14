@@ -2,14 +2,21 @@ name: DB Migrations
 
 # The blocking schema gate — the repo has TWO migration systems and BOTH must
 # apply (expand-only, migrate-before-deploy; code-first once 500'd prod, PR #33):
-#   shadow-db — apply the drizzle migrations (bun run db:migrate) to an empty
-#               postgres:16 shadow DB, then every hand migration in
-#               apps/api/migrations/ in filename order via psql, then BOTH
+#   shadow-db — apply the BASE tree's drizzle migrations first so the shadow
+#               ledger carries the same watermark prod carries, then the PR's
+#               (bun run db:migrate), then assert every journal entry actually
+#               reached drizzle.__drizzle_migrations; then every hand migration
+#               in apps/api/migrations/ in filename order via psql, then BOTH
 #               again: db:migrate must no-op and the hand migrations are
 #               contractually idempotent (ADD COLUMN IF NOT EXISTS …) — the
 #               re-run enforces that contract. bauth_cutover.sql is skipped:
 #               it is the one-shot legacy-auth data cutover (reads tables the
 #               baseline never creates, then drops them) and can never re-run.
+#               The base-first step is not decoration: on an EMPTY database
+#               drizzle's `!lastDbMigration` arm applies every journal entry
+#               whatever its `when`, so the one condition that decides this on
+#               prod is never evaluated and a migration prod would silently skip
+#               passes green. See apps/api/src/db/assert-journal-applied.ts.
 #   drift     — bun run db:gen (drizzle-kit generate) must produce nothing:
 #               a schema.ts edit without its committed generated migration +
 #               meta snapshot would ship a column read before the column
@@ -131,14 +138,39 @@ jobs:
       DATABASE_URL: postgres://platinum:platinum@localhost:5432/pt_shadow
     steps:
       - uses: actions/checkout@v4
+        with: { fetch-depth: 0 } # the base tree is checked out below
       - uses: oven-sh/setup-bun@v2
         with: { bun-version: 1.3.14 }
       - name: bun install
         working-directory: apps/api
         run: bun install
-      - name: drizzle migrations on an empty shadow DB
+      # PROD'S LEDGER IS NOT EMPTY, AND THAT IS THE WHOLE DIFFERENCE. drizzle
+      # reads one watermark, once — `select … order by created_at desc limit 1`
+      # — and applies an entry only when its `when` is strictly greater
+      # (pg-core/dialect.cjs:59-64). An entry at or below it is skipped with no
+      # error and exit 0. On an empty DB there is no watermark, every entry
+      # takes the `!lastDbMigration` arm, and nothing can ever be skipped: the
+      # job could not see this class no matter what it applied. Replaying the
+      # BASE tree first reproduces prod's watermark, so the PR's new entries
+      # face the test they will actually face on deploy.
+      - name: base tree first — the non-empty ledger prod has
+        working-directory: apps/api
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          # Fail loud rather than silently degrade back to an empty ledger: a
+          # gate that quietly stops guarding is the bug this job now exists for.
+          git rev-parse -q --verify "$BASE^{commit}" > /dev/null
+          git checkout "$BASE" -- drizzle
+          bun run db:migrate
+          git checkout HEAD -- drizzle
+      - name: drizzle migrations on that ledger
         working-directory: apps/api
         run: bun run db:migrate
+      - name: every journal entry actually reached the ledger
+        working-directory: apps/api
+        run: bun src/db/assert-journal-applied.ts
       - name: hand migrations, filename order
         working-directory: apps/api
         run: |

@@ -102,11 +102,21 @@
 --
 --   NOT EXISTS a DONE sandbox.stop finishing after the upload
 --       Case (b), directly. No grace period, and that is deliberate — a grace
---       period here is exactly how (b) would slip through. None is needed either:
---       on the five repaired rows the producing stop finished 19-130 s BEFORE its
---       upload (a stop command returns in 1.1-3.2 s, measured; the S3 upload lands
---       later, asynchronously), so a stop that finishes AFTER an upload is already
---       the anomaly.
+--       period here is exactly how (b) would slip through. None is needed either.
+--       Re-measured read-only on prod 2026-08-14 22:48 UTC, and stated with the
+--       population and the interval named, because the first version of this
+--       sentence gave a range a reviewer could not re-derive from it: over the
+--       FIVE repaired rows, and over the PRODUCING stop only (the last DONE
+--       sandbox.stop finishing at or before the upload), that stop finished
+--       19.1-130.1 s BEFORE its upload while taking just 1.118-3.144 s itself
+--       (finished_at - created_at; host_commands has no started_at). Widen the
+--       population and the numbers move, which is why they are pinned: over every
+--       DONE stop these six boxes ever ran the fastest is 0.452 s, and fleet-wide
+--       over all 1 629 DONE sandbox.stop commands still in the 7-day queue p50 is
+--       1.444 s and the max 227.968 s. The clause does not rest on stops being
+--       short — a 228 s stop still fits — it rests on that 19 s floor between a
+--       stop finishing and its upload landing, so a stop that finishes AFTER an
+--       upload is already the anomaly.
 --
 --   NOT EXISTS a stop_without_snapshot / prefault_ram_discarded event from ~the
 --   same stop onward
@@ -170,12 +180,52 @@
 -- filters 753 stopped rows down to 6, and hands only those 6 to the four
 -- subqueries, which ride host_commands_sbx_idx and host_events_sbx_time_idx.
 --
--- Trigger note: trg_record_sandbox_deletion (0038) is AFTER UPDATE OF deleted_at
--- WHEN (old.deleted_at IS NULL AND new.deleted_at IS NOT NULL) — read back from
--- pg_get_triggerdef on prod, not assumed. This statement never mentions
--- deleted_at, so it does not fire and writes no ledger row for what is not a
--- deletion. trg_refuse_sandbox_truncate (0047) is BEFORE TRUNCATE and is likewise
--- untouched by an UPDATE.
+-- TRIGGER NOTE. pg_get_triggerdef on prod, 2026-08-14 22:48 UTC, for every
+-- trigger matching trg_%sandbox%. Exactly two exist, and this statement fires
+-- neither:
+--   trg_record_sandbox_deletion     AFTER UPDATE OF deleted_at ON sandboxes
+--                                   FOR EACH ROW WHEN (old.deleted_at IS NULL
+--                                   AND new.deleted_at IS NOT NULL)
+--   trg_record_sandbox_hard_delete  AFTER DELETE ON sandboxes FOR EACH ROW
+-- The UPDATE below SETs stopped_at and nothing else, so it is outside the first
+-- trigger's UPDATE OF column list, and it is not a DELETE. No ledger row is
+-- written for what is not a deletion.
+--
+-- 0047's trg_refuse_sandbox_truncate is NOT in that read, and the earlier
+-- version of this note quoted it under the same "read back from prod" authority
+-- as the two above. It could not have been: 0047 is on PR #660, unmerged, so on
+-- prod the trigger does not exist. From the patch it is BEFORE TRUNCATE FOR EACH
+-- STATEMENT, which an UPDATE cannot fire either — but that is read from a diff,
+-- not from prod, and the two cannot carry one citation.
+--
+-- ── WHERE THIS SITS IN THE JOURNAL, AND WHY THE NUMBER MATTERS ──────────────
+--
+-- meta/_journal.json gives this entry when = 1786712921522: 0046's
+-- 1786712919522 plus 2 000 ms, continuing the +1 000 run 0045 -> 0046 -> (0047).
+-- Not cosmetic. drizzle reads ONE watermark before applying anything —
+-- `select … order by created_at desc limit 1` — and applies an entry only if its
+-- `when` is strictly greater (drizzle-orm pg-core/dialect.cjs:59-64). An entry at
+-- or below the watermark is skipped with no error and exit 0.
+--
+-- This entry first carried 1786820400000 = 2026-08-15T19:00:00Z: 29.9 h past
+-- 0046 and ~20 h past the moment it was written. drizzle-kit stamps
+-- `when: +new Date()` (drizzle-kit/bin.cjs), so every migration generated in that
+-- window would have sorted BELOW this one and been silently skipped on prod the
+-- moment this deployed. Measured on scratch PostgreSQL 15.3 driving the real
+-- src/db/migrate.ts against a ledger set to prod's max 1786712919522: with
+-- when = 1786820400000 a probe migration carrying 1786747559845 never applied and
+-- its ADD COLUMN never ran; with when = 1786712921522 the same probe applied. The
+-- 2 s window that remains is closed and entirely in the past.
+--
+-- The idx gap (46 -> 48) reserves 47 for PR #660, unmerged. Both orders were run:
+-- #660 first -> both apply. THIS first -> prod's watermark becomes 1786712921522
+-- and #660's 0047 (1786712920522) is silently skipped, trg_refuse_sandbox_truncate
+-- absent afterwards. No timestamp fixes both orders — whichever lands second must
+-- sort above what prod has already applied, and that is not knowable from here.
+-- What is fixed is that it can no longer be SILENT: db-migrations.yml now seeds
+-- the shadow ledger from the PR's base tree and asserts every journal entry
+-- reached it (src/db/assert-journal-applied.ts), so the second PR goes red and
+-- raises its `when` instead of shipping a no-op.
 UPDATE "sandboxes" AS s
    SET stopped_at = s.snap_refs_uploaded_at
  WHERE s.state = 'stopped'
