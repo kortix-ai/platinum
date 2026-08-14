@@ -106,7 +106,19 @@ type Identity struct {
 // absent because we cannot see it would be an alert measuring something
 // adjacent to what it names — the bug class this repo spent the week removing
 // — and it would fire on every host forever.
+//
+// BOTH RESULTS ARE NON-NIL, ALWAYS. This is a wire contract, not a style
+// preference. append() on a nil slice leaves it nil when it appends nothing,
+// encoding/json renders a nil []string as `null` rather than `[]`, and the
+// heartbeat ships this straight into map[string]any — so a FULLY PATCHED host
+// used to send `"missing":null`. The CP's HeartbeatBody declared an array,
+// z.array rejects null, and that parse is the first statement of the route:
+// ZodError → 400 → last_heartbeat never written → 'lost' after five minutes →
+// excluded from scheduling. The trap detonated on remediation, i.e. on the
+// first host anyone actually fixed. The CP tolerates null now too (it must —
+// it deploys ahead of the host roll), but the honest empty list belongs here.
 func Audit(data []byte) (present, missing []string) {
+	present, missing = []string{}, []string{}
 	for _, p := range Series {
 		if p.Marker == "" {
 			continue
@@ -126,6 +138,12 @@ func Audit(data []byte) (present, missing []string) {
 // is missing": during host-install cloud-hypervisor genuinely isn't there yet,
 // and the capability self-test already refuses readiness for that. Absent
 // means unknown, and unknown must never page.
+//
+// So the zero Identity's nil slices are deliberate, and they are the ONE place
+// nil survives: Audit's are non-nil precisely so that "no patches missing" and
+// "no idea" cannot be confused. On the wire the discriminator is sha256 — empty
+// on the zero Identity, 64 hex chars otherwise — and the CP refuses to store an
+// identity without one rather than render it as a clean bill of health.
 func Read(path string) (Identity, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {

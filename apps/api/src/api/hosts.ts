@@ -404,10 +404,41 @@ const HeartbeatBody = z.object({
   // Advisory only — it never gates placement. The host-agent pages when it
   // finds a patch missing; this exists so the CP can SEE staleness and
   // cross-host drift, which is what nobody could do before.
+  //
+  // BOTH ARRAYS ACCEPT null, AND null MEANS EMPTY. Go's append() leaves a slice
+  // nil when it appends nothing and encoding/json renders a nil []string as
+  // `null`, so chpatch.Audit's own output is `"missing":null` on a host that is
+  // FULLY PATCHED, and `"patches":null,"missing":null` on one where the binary
+  // could not be read at all (chIdent()'s error path returns the zero Identity).
+  // Measured with `go run` over the real struct, not inferred.
+  //
+  // Requiring an array here would therefore have 400'd exactly the hosts we most
+  // want reporting. The failure mode is not a lost field: HeartbeatBody.parse()
+  // is the FIRST statement of the route, its ZodError becomes a 400 in
+  // server.ts's onError, and last_heartbeat is never written — so the host goes
+  // 'lost' in reconciler.ts five minutes later and drops out of scheduling.
+  //
+  // AND IT IS LATENT, which is what makes it worth this much comment. Re-probed
+  // on all three prod hosts while writing this: ams-1 (sha 0ebb9e0c) and ams-2 /
+  // ams-3 (both 7c44cefd) each carry 0002's and 0003's markers and NOT 0004's,
+  // so every one of them sends patches:["0002","0003"] missing:["0004"] — two
+  // non-empty arrays, and this ships green. THE DETONATION IS THE FIX WORKING:
+  // the first operator to run infra/ch/install.sh as this PR's own alert
+  // instructs makes that host's `missing` nil and takes it out of the fleet.
+  //
+  // chpatch.Audit now seeds both slices non-nil so a rolled agent never sends
+  // null, but this side is the one that must not care: the CP auto-deploys on
+  // main push while hosts roll by hand, so for the whole length of a roll the
+  // fleet is agents that predate that fix. Tolerance HAS to live here.
+  //
+  // .nullable().transform(v => v ?? []) and NOT .catch([]): null is Go for "the
+  // empty list" and is worth normalising, but a wrong-typed array is a bug in
+  // the agent, and .catch would launder it into `missing: []` — a false
+  // all-clear about a host's hypervisor. Loud is correct for that one.
   ch: z.object({
     sha256:  z.string().max(64),
-    patches: z.array(z.string().max(16)).max(64),
-    missing: z.array(z.string().max(16)).max(64),
+    patches: z.array(z.string().max(16)).max(64).nullable().transform((v) => v ?? []),
+    missing: z.array(z.string().max(16)).max(64).nullable().transform((v) => v ?? []),
   }).optional(),
   // In-place upgrade path for `family` — host-agent stamps every
   // heartbeat so a host that registered before the column existed
@@ -1180,7 +1211,16 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // patch set it ever sent — a stale artifact identity, which is precisely
       // the failure the field exists to end. Absent renders as "unknown", and
       // unknown is the truth in that case.
-      if (body.ch !== undefined) md.ch = body.ch;
+      //
+      // Gated on sha256 and not on `!== undefined` for the same reason, one step
+      // further in. chIdent() returns the ZERO chpatch.Identity when it cannot
+      // read /usr/local/bin/cloud-hypervisor — a host mid-install — and sends it
+      // anyway, because the beat builds `ch` unconditionally. Normalised through
+      // the schema above that arrives as {sha256:'', patches:[], missing:[]},
+      // and storing it would put `missing: []` — "fully patched, nothing to do"
+      // — on a box with no hypervisor at all. An identity with no sha256 is not
+      // an identity; it is the absence of one, and it renders as unknown.
+      if (body.ch?.sha256) md.ch = body.ch;
       else delete md.ch;
       // Always record /dev population, not only when it crosses the floor.
       // Otherwise the signal is invisible until it is already an incident, and
