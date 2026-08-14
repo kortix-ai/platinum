@@ -1734,6 +1734,20 @@ export const sandboxDeletions = pgTable('sandbox_deletions', {
   errorMessage:   text('error_message'),
   hadBackup:      boolean('had_backup').notNull(),
   lastBackupAt:   timestamp('last_backup_at', { withTimezone: true }),
+  // TRUE = the row was DELETEd, not tombstoned (migration 0044). The distinction
+  // is the whole point: a tombstone is still restorable, a hard-deleted row
+  // leaves its S3 objects with nothing to restore onto. newState is NULL for
+  // these — there is no next state.
+  hardDeleted:    boolean('hard_deleted').notNull().default(false),
+  // The S3 objects the sandbox owned AT DEATH. The failed-start purge's
+  // RETURNING clause captures `id` only, which is why the 99 orphaned backup
+  // objects on prod cannot be traced to an org. These columns are how an orphan
+  // gets attributed after the row is gone.
+  archiveS3Key:        text('archive_s3_key'),
+  backupS3Key:         text('backup_s3_key'),
+  snapRefsRootfsKey:   text('snap_refs_rootfs_key'),
+  snapRefsMemKey:      text('snap_refs_mem_key'),
+  snapRefsSidecarKey:  text('snap_refs_sidecar_key'),
   dbUser:         text('db_user').notNull(),
   application:    text('application'),
   clientAddr:     text('client_addr'),

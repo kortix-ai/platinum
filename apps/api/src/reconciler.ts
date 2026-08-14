@@ -1729,6 +1729,13 @@ async function cycle(): Promise<void> {
     // Exhaustion is LOUD in both directions: a warn at half the cap (before
     // anything is lost) and a per-row warn naming the S3 keys when the bound
     // finally destroys a last copy, because that must never be silent.
+    //
+    // RETURNING id is enough HERE and only here: since migration 0044 the
+    // sandbox_deletions trigger fires on DELETE too and captures org_id plus
+    // every S3 key at the instant of the delete. This statement returning `id`
+    // alone is how the orphaned backup objects in S3 became unattributable —
+    // there was no record of what they were or whose. That is now the ledger's
+    // job, in one place, for every writer including a hand-run psql DELETE.
     const reapedFailedStart = await db.execute(sql`
       DELETE FROM ${sandboxes}
        WHERE state = 'failed-start'
