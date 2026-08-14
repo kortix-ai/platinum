@@ -330,6 +330,13 @@
       "when": 1786712919522,
       "tag": "0046_hard_delete_ledger",
       "breakpoints": true
+    },
+    {
+      "idx": 47,
+      "version": "7",
+      "when": 1786712920522,
+      "tag": "0047_refuse_sandbox_truncate",
+      "breakpoints": true
     }
   ]
 }
