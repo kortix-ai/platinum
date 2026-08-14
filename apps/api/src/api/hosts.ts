@@ -2134,7 +2134,42 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // kept their cpu/ram allocation forever.
         if (u.state === 'stopped' || u.state === 'deleted' || u.state === 'failed-start') {
           const stoppedAt = new Date();
-          upd.stoppedAt = stoppedAt;
+          // A START THAT NEVER RAN DID NOT STOP ANYTHING, so it must not restamp
+          // stopped_at — that column is the freshness fence for the sandbox's
+          // off-host memory image, and moving it forward VOIDS the snapshot.
+          //
+          // refsFresh (`snap_refs_uploaded_at >= stopped_at`, api/sandboxes.ts
+          // §start and §resume) and crossHostTransferRefusal (migration.ts) all
+          // read it to answer one question: does the S3 stop-snap still describe
+          // this box? The upload happens once, seconds after a real stop. Stamping
+          // NOW() on a failed-start makes the answer permanently NO — nothing ever
+          // moves snap_refs_uploaded_at forward again for a stopped box.
+          //
+          // 2026-08-14, prod: three sandbox.start commands were refused by their
+          // host for a duplicate guest IP (10.42.1.148, 10.42.2.135, 10.42.1.5 —
+          // the resume never began, no VM ran, the stop-snap was untouched). All
+          // three came through here and came out with the snapshot marked stale.
+          // That disarms the exact recovery #645 added for this refusal: /start's
+          // re-placement answers 503 relocation_snapshot_unavailable instead of
+          // moving the box, /resume's auto-migrate drops off the S3 fast path into
+          // an rsync this fleet has no host↔host ssh for, and the box cannot start
+          // on its own host either because the address really is taken. Every
+          // route closed — which is why all three sat 'stopped' and none recovered.
+          //
+          // Measured on prod the same day: of 745 stopped rows carrying S3
+          // snapshot refs, 6 read stale, and 6 of 6 got that way from a failed
+          // start finishing within 5 s of the stamp. Not one from a genuinely late
+          // upload — the case the fence exists to catch.
+          //
+          // COALESCE rather than "never stamp on failed-start": a cold boot that
+          // never ran has no stopped_at at all, and reconcileFailedColdBoots'
+          // 10-minute window (reconciler.ts) is keyed on the stamp this puts
+          // there. Only a box that ALREADY stopped keeps its own time — which is
+          // the truth: it has been stopped since then, and the snapshot it is
+          // holding is that stop's.
+          upd.stoppedAt = u.state === 'failed-start'
+            ? sql`COALESCE(${sandboxes.stoppedAt}, NOW())`
+            : stoppedAt;
           const [sbx] = await tx.select().from(sandboxes).where(eq(sandboxes.id, u.sandboxId)).limit(1);
           // RESIDUAL FLUSH. This is the single place every stop funnels through
           // (user /stop, /pause, auto-stop, the negative-balance reaper, drain), so

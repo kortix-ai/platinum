@@ -10,8 +10,9 @@ import { afterAll, beforeAll, describe, expect } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, DB_READY, intPg } from '../test/integration';
-import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
+import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { sandboxesRoute } from './sandboxes';
+import { hostsRoute } from './hosts';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', TPL = '';
@@ -25,6 +26,20 @@ app.use('*', async (c, next) => {
   await next();
 });
 app.route('/v1/sandboxes', sandboxesRoute);
+
+// The host-agent side of the same conversation, so a refusal can be delivered
+// the way a real host delivers it (POST /:hostId/commands/complete) instead of
+// being hand-written into the row it is supposed to produce.
+let hostAuth: any;
+const hostApp = new Hono<{ Variables: { auth: any } }>();
+hostApp.use('*', async (c, next) => { c.set('auth', hostAuth); await next(); });
+hostApp.route('/', hostsRoute);
+const reportFailure = (hostId: string, body: any) => {
+  hostAuth = { orgId: 'org_admin', apiKeyId: 'k', role: 'host', hostId, scopes: ['host:*'] };
+  return hostApp.request(`/${hostId}/commands/complete`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+};
 
 const start = (id: string) => app.request(`/v1/sandboxes/${id}/start`, { method: 'POST' });
 const family = () => `start-ip-${process.pid}-${Date.now().toString(36)}-${seq++}`;
@@ -108,6 +123,11 @@ const alloc = async (id: string) =>
 
 const ops = async (hostId: string) =>
   (await pg!`SELECT op FROM host_commands WHERE host_id = ${hostId} ORDER BY created_at`).map((r: any) => r.op as string);
+
+// The fence /start, /resume and migrateSandbox all read to decide whether the
+// S3 stop-snap still describes this box (refsFresh / crossHostTransferRefusal).
+const snapshotStale = async (id: string) =>
+  (await pg!`SELECT snap_refs_uploaded_at < stopped_at AS stale FROM sandboxes WHERE id = ${id}`)[0].stale as boolean;
 
 beforeAll(async () => {
   if (!DB_READY) return;
@@ -293,5 +313,74 @@ describe('/start stateful relocation', () => {
     expect(await alloc(src)).toMatchObject({ cpu: 0, ram: 0, disk: 0, gpus: 0 });
     expect(await ops(src)).not.toContain('sandbox.start');
     expect(await ops(tgt)).not.toContain('sandbox.fetch_snap');
+  });
+});
+
+// A refusal must leave the box recoverable BY the recovery it is supposed to
+// trigger. Prod 2026-08-14: three starts were refused for a duplicate guest IP,
+// all three landed back in 'stopped' with the refusal preserved for exactly this
+// re-placement — and all three had their snapshot marked stale by the same
+// handler, so the re-placement answered 503 and nothing recovered.
+//
+// Driven through BOTH real routes: the host reports the refusal the way the
+// host-agent reports it, and only then does /start run. Asserting on a
+// hand-written row would have missed the defect entirely, because the defect is
+// what the completion handler writes.
+describe('a refused resume survives its own refusal', () => {
+  dbTest('the refusal keeps the snapshot valid and the next start re-homes the box', async () => {
+    const fam = family();
+    const src = await host(fam);
+    const tgt = await host(fam);
+    const id = await stopped(src, { ip: '10.42.1.148' });
+    await pg!`UPDATE sandboxes SET state = 'starting' WHERE id = ${id}`;
+    const cmd = await makeHostCommand(pg!, { hostId: src, sandboxId: id },
+      { op: 'sandbox.start', status: 'in_progress' });
+    // reclaimGuestIP's wording, verbatim (hosts/host-agent/cmd/host-agent/pause.go).
+    const refusal = `resume ${id}: guest IP 10.42.1.148 is already reserved on this host `
+      + '(live hypervisor or in-flight allocation) — refusing to double-allocate';
+    const done = await reportFailure(src, {
+      commandId: cmd, status: 'failed', errorMessage: refusal,
+      sandboxStateUpdate: { sandboxId: id, state: 'failed-start', errorMessage: refusal },
+    });
+    expect(done.status).toBe(200);
+
+    // The refusal is preserved and the row is startable again...
+    expect(await row(id)).toMatchObject({ state: 'stopped', host_id: src });
+    expect((await row(id)).error_message).toContain('refusing to double-allocate');
+    // ...and the resume it refused did not consume, move or invalidate the
+    // memory image the re-placement has to carry.
+    expect(await snapshotStale(id)).toBe(false);
+
+    const finish = fakeFetch(tgt, 'done');
+    try {
+      await arm(tgt);
+      const res = await start(id);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ id, host_id: tgt, state: 'starting' });
+      expect(await row(id)).toMatchObject({ host_id: tgt, state: 'starting', error_message: null });
+      expect(await ops(tgt)).toEqual(expect.arrayContaining(['sandbox.fetch_snap', 'sandbox.start']));
+    } finally {
+      await finish();
+    }
+  });
+
+  dbTest('a cold boot that never ran still gets its first stopped_at', async () => {
+    const fam = family();
+    const src = await host(fam);
+    const id = await makeSandbox(pg!, { orgId: ORG, templateId: TPL, hostId: src }, { state: 'provisioning' });
+    sbxIds.push(id);
+    await pg!`UPDATE sandboxes SET state = 'provisioning', stopped_at = NULL WHERE id = ${id}`;
+    const cmd = await makeHostCommand(pg!, { hostId: src, sandboxId: id },
+      { op: 'sandbox.create', status: 'in_progress' });
+    const res = await reportFailure(src, {
+      commandId: cmd, status: 'failed', errorMessage: "in-VM agent didn't respond within 30s",
+      sandboxStateUpdate: { sandboxId: id, state: 'failed-start', errorMessage: "in-VM agent didn't respond within 30s" },
+    });
+    expect(res.status).toBe(200);
+    // reconcileFailedColdBoots' 10-minute rescan window is keyed on this stamp;
+    // a box that never ran has no earlier stop to keep.
+    const [r] = await pg!`SELECT state, stopped_at FROM sandboxes WHERE id = ${id}`;
+    expect(r.state).toBe('failed-start');
+    expect(r.stopped_at).not.toBeNull();
   });
 });
