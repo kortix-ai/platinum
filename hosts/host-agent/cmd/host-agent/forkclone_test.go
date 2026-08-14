@@ -246,9 +246,16 @@ func TestSourceGuardWarmForkCloneIsStrictGatedAndTimed(t *testing.T) {
 	if strings.Contains(fork, "--reflink=auto") {
 		t.Fatal("the warm fork clones with --reflink=auto — that is permission for a silent full byte copy")
 	}
-	if countOf(fork, "exec.Command(\"cp\"") != 1 {
-		t.Fatal("the warm fork has a second cp — a fallback here is the byte copy this path refuses; " +
+	// The clone is issued through runReflink since 2026-08-14, so this counts the
+	// gated call rather than a bare cp — and forbids the bare cp outright, since
+	// one here would be a reflink outside the host's aggregate bound.
+	if countOf(fork, "runReflink(") != 1 {
+		t.Fatal("the warm fork has a second clone — a fallback here is the byte copy this path refuses; " +
 			"the control plane's fallback is a COLD boot, and it can only take it if this fails loudly")
+	}
+	if strings.Contains(fork, "exec.Command(\"cp\"") {
+		t.Fatal("the warm fork shells out to cp directly — that reflink is outside reflinkGate, " +
+			"which is the host's only bound on the one XFS every clone on it mutates")
 	}
 	i := jailIdx(fork, "cloneGate.acquire(false)")
 	if i < 0 {

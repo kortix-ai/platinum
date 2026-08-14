@@ -4008,7 +4008,15 @@ async function reconcileRestoringFailures(): Promise<void> {
 //   • Never touches user-initiated deletes (deleted_at already set → excluded).
 // Idempotent: re-drives to 'provisioning' + enqueues one fresh create per cycle;
 // the per-sandbox latest-cmd JOIN means an in-flight retry is not re-picked.
-const BOOT_RETRYABLE_RE = /in-VM agent didn'?t respond|vsock.*(unreachable|no such file)|ch api\.sock never/i;
+// 'reflink capacity exhausted' joined this list on 2026-08-14 and it is the
+// clearest member of it. The host-agent now REFUSES a spawn clone that cannot
+// start within 60 s rather than queueing it for up to 21 minutes
+// (reflinkMaxWait, hosts/host-agent/cmd/host-agent/buildio.go), and that refusal
+// is a statement about the HOST's disk, not about this sandbox: the identical
+// template clones in ~2 s on a host that is not saturated. Retrying is the whole
+// point of failing fast, and the pass below excludes the host that refused, so
+// the retry cannot land back on the saturated one.
+const BOOT_RETRYABLE_RE = /in-VM agent didn'?t respond|vsock.*(unreachable|no such file)|ch api\.sock never|reflink capacity exhausted/i;
 async function reconcileFailedColdBoots(): Promise<void> {
   const maxAttempts = parseInt(process.env.PT_BOOT_MAX_ATTEMPTS ?? '3');
   if (maxAttempts <= 0) return;

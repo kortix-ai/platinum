@@ -28,6 +28,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -106,8 +107,13 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 	// 2. Disk: reflink — instant CoW on XFS. (The old memory-only snapshot
 	// rebuilt restore disks from the TEMPLATE's pristine rootfs, silently
 	// losing every file the user wrote.)
-	if out, err := exec.Command("cp", "--reflink=auto",
-		filepath.Join(v.jailDir, "rootfs.ext4"), filepath.Join(snapDir, "rootfs.ext4")).CombinedOutput(); err != nil {
+	// FOREGROUND on the host's reflink bound, and it is the strongest claim to a
+	// slot on the box: the guest is PAUSED for exactly this cp, so every
+	// millisecond queued here is a customer VM answering nothing. Ungated
+	// entirely before 2026-08-14 — a /fork's snapshot froze a live VM for as long
+	// as an unbounded number of concurrent reflinks made it take.
+	if out, _, _, err := runReflink("snapshot "+sandboxID, false, "cp", "--reflink=auto",
+		filepath.Join(v.jailDir, "rootfs.ext4"), filepath.Join(snapDir, "rootfs.ext4")); err != nil {
 		exec.Command("ch-remote", "--api-socket", v.apiSock, "resume").Run() // best-effort resume
 		return nil, fmt.Errorf("snapshot rootfs copy: %w: %s", err, out)
 	}
@@ -288,7 +294,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		}
 		// 1) reflink the parent rootfs (CoW — instant on XFS reflink=1)
 		cloneRootfs := filepath.Join(jailDir, "rootfs.ext4")
-		if out, err := exec.Command("cp", "--reflink=auto", rootfsPath, cloneRootfs).CombinedOutput(); err != nil {
+		if out, _, _, err := runReflink("restore-clone "+sandboxID, false, "cp", "--reflink=auto", rootfsPath, cloneRootfs); err != nil {
 			teardownTAP(tapName)
 			releaseIP(ipOct)
 			return "", fmt.Errorf("clone rootfs: %w: %s", err, out)
@@ -339,7 +345,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 			if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
 				return "", err
 			}
-			if out, err := exec.Command("cp", "--reflink=auto", rootfsPath, dst).CombinedOutput(); err != nil {
+			if out, _, _, err := runReflink("restore "+sandboxID, false, "cp", "--reflink=auto", rootfsPath, dst); err != nil {
 				return "", fmt.Errorf("clone rootfs to %s: %w: %s", dst, err, out)
 			}
 		}
@@ -682,7 +688,9 @@ func snapshotTemplate(sandboxID, templateName string) (any, error) {
 	// Copy live rootfs into the template (reflink, ~0ms on XFS).
 	srcRootfs := filepath.Join(v.jailDir, "rootfs.ext4")
 	tplRootfs := filepath.Join(snapDir, "rootfs-template.ext4")
-	if out, err := exec.Command("cp", "--reflink=auto", srcRootfs, tplRootfs).CombinedOutput(); err != nil {
+	// Background: the source VM is killed immediately below, so nobody is waiting
+	// on this one.
+	if out, _, _, err := runReflink("warm-capture "+sandboxID, true, "cp", "--reflink=auto", srcRootfs, tplRootfs); err != nil {
 		return nil, fmt.Errorf("copy rootfs to template: %w: %s", err, out)
 	}
 
@@ -839,7 +847,10 @@ func cloneForkRootfs(src, dst string) (int64, error) {
 	t0 := time.Now()
 	cloneGate.acquire(false)
 	defer cloneGate.release(false)
-	out, err := exec.Command("cp", "--reflink=always", src, dst).CombinedOutput()
+	out, _, _, err := runReflink("fork "+filepath.Base(filepath.Dir(dst)), false, "cp", "--reflink=always", src, dst)
+	if errors.Is(err, errReflinkBusy) {
+		return 0, err // saturated, not incapable — a different diagnosis from the one below
+	}
 	if err != nil {
 		return 0, fmt.Errorf("fork reflink rootfs: reflink unavailable for %s (%w: %s) — refusing a "+
 			"full byte copy of a snapshot rootfs, which moves more bytes than the cold boot this fork "+

@@ -2674,10 +2674,31 @@ func handle(ctx context.Context, c hostCommand) {
 		// backupPauseGate is KEPT: reflink is still O(extents) and four at once
 		// still contend for the same disk. It no longer bounds downtime, it
 		// bounds I/O storms.
+		//
+		// AND IT IS NOT ENOUGH ON ITS OWN, which is the 2026-08-14 finding. This
+		// gate is private to the backup, so it bounded backups against each other
+		// and against nothing else; cloneGate(4) bounded spawns against each other
+		// and against nothing else. The two are disjoint, six more sites had no
+		// gate at all, and all of them reflink the SAME XFS. Hence runReflink,
+		// which is the host's one bound on that filesystem — held INSIDE this
+		// gate, as BACKGROUND, because a backup is hourly maintenance whose guest
+		// keeps running throughout (#596) and a customer waiting on a spawn is not.
+		// The measurement that forced it: during the 03:00 burst a backup's own
+		// reflink — gate wait excluded, so pure work — ran 200.8 / 161.9 / 128.2 /
+		// 128.0 / 115.8 / 97.3 s against a p50 of 37.5 s idle, every one of them
+		// inside a stretch where queued creates were completing at zero per second.
 		backupPauseGate <- struct{}{}
 		t0 := time.Now()
-		cpOut, cpErr := exec.Command("cp", "--reflink=always", liveRootfs, stagingRootfs).CombinedOutput()
+		cpOut, _, _, cpErr := runReflink("backup "+p.SandboxID, true, "cp", "--reflink=always", liveRootfs, stagingRootfs)
 		<-backupPauseGate
+		if errors.Is(cpErr, errReflinkBusy) {
+			// A DIFFERENT DIAGNOSIS from the one below, and they used to read
+			// identically. This host can reflink; it is saturated. The backup is
+			// re-enqueued (sandbox.backup carries maxAttempts 3) and the customer
+			// sees nothing, because the guest never stopped running.
+			errMsg = cpErr.Error()
+			break
+		}
 		if cpErr != nil {
 			errMsg = fmt.Sprintf("backup reflink copy: reflink unavailable for %s (%v: %s) — refusing a "+
 				"full byte copy of a live rootfs, which would read a moving target; the data root must be "+
@@ -2885,7 +2906,10 @@ func handle(ctx context.Context, c hostCommand) {
 				errMsg = err.Error()
 				break
 			}
-			out, err = exec.Command("cp", "-a", "--reflink=auto", src, p.TargetPath).CombinedOutput()
+			// Background: a migration copy has no user in front of it, and it is
+			// a whole-VM-directory reflink — by far the largest single thing that
+			// takes a slot. Ungated before 2026-08-14.
+			out, _, _, err = runReflink("transfer "+p.SandboxID, true, "cp", "-a", "--reflink=auto", src, p.TargetPath)
 		} else if serr := hostSSHUsable(p.TargetHost); serr != nil {
 			// Cross-host rsync needs host→host ssh, and host-agent runs as ROOT,
 			// so it connects as root@<target>. Production hosts disallow root
@@ -3863,7 +3887,11 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	// would truncate/wipe it. Skip the clone; the disk-grow + launchCH below
 	// operate on the existing overlay. (Template path != overlay path for every
 	// normal create, so this is a no-op for the create hot path.)
-	var msCp int64
+	// SPLIT, since 2026-08-14. `cp=` was one number covering both the wait for a
+	// slot and the FICLONE, and reading it as work is what made the 03:00 burst
+	// look like a filesystem doing 580x more work when it was doing the same work
+	// behind a 580x longer queue.
+	var msCp, msCpQueue, msCpWork int64
 	reflinkMode := "skipped" // rootfsPath == overlayPath (in-place cold boot)
 	if rootfsPath != overlayPath {
 		reflinkMode = "shared"
@@ -3915,12 +3943,26 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		// from ever holding all four slots — see cloneGate in buildio.go.
 		cloneGate.acquire(false)
 		defer cloneGate.release(false)
-		clone := exec.Command("cp", "--reflink=always", rootfsPath, overlayPath)
-		if out, err := clone.CombinedOutput(); err != nil {
+		// UNDER cloneGate, not instead of it. cloneGate bounds the CLASS and
+		// carries the fg/bg priority a spawn needs; reflinkGate bounds the one
+		// XFS every clone on this host mutates. See buildio.go for why width
+		// buys no throughput at all here.
+		out, qMs, wMs, err := runReflink("spawn "+sandboxID, false, "cp", "--reflink=always", rootfsPath, overlayPath)
+		msCpQueue, msCpWork = qMs, wMs
+		if errors.Is(err, errReflinkBusy) {
+			// FAIL FAST rather than degrade to the byte copy. The reflink was
+			// refused because the disk is SATURATED, and a full 20 GiB read+write
+			// is the worst thing that could be added to a saturated disk. This is
+			// the one caller that must tell the two failures apart: everywhere
+			// else `--reflink=always` failing means the filesystem cannot reflink.
+			return "", err
+		}
+		if err != nil {
 			_ = os.Remove(overlayPath) // a partial dst would break the retry
 			reflinkMode = "FULL-COPY"
-			slow := exec.Command("cp", "--reflink=auto", rootfsPath, overlayPath)
-			if out2, err2 := slow.CombinedOutput(); err2 != nil {
+			out2, q2, w2, err2 := runReflink("spawn-fallback "+sandboxID, false, "cp", "--reflink=auto", rootfsPath, overlayPath)
+			msCpQueue, msCpWork = msCpQueue+q2, msCpWork+w2
+			if err2 != nil {
 				return "", fmt.Errorf("clone rootfs (reflink then copy): %w: %s", err2, out2)
 			}
 			srcSz := int64(0)
@@ -4016,8 +4058,8 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	msEnv := time.Since(tEnv).Milliseconds()
 	msTotal := time.Since(tSV).Milliseconds()
 	msOther := msTotal - msCp - msFsck - msResize - msEnv
-	log.Printf("[perf] %s cloneRootfs=%dms (cp=%dms e2fsck=%dms resize2fs=%dms env+ca=%dms other=%dms reflink=%s)",
-		sandboxID, msTotal, msCp, msFsck, msResize, msEnv, msOther, reflinkMode)
+	log.Printf("[perf] %s cloneRootfs=%dms (cp=%dms [queue=%dms work=%dms] e2fsck=%dms resize2fs=%dms env+ca=%dms other=%dms reflink=%s)",
+		sandboxID, msTotal, msCp, msCpQueue, msCpWork, msFsck, msResize, msEnv, msOther, reflinkMode)
 	tClone := time.Now()
 
 	// Network: allocate IP + create TAP attached to pt-br0
