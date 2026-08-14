@@ -387,6 +387,28 @@ const HeartbeatBody = z.object({
   // nothing, and absent MUST read as unknown — never as decayed. See the
   // DEV_ENTRIES_FLOOR check below for the incident behind it.
   devEntries: z.number().int().nonnegative().optional(),
+  // WHICH CLOUD-HYPERVISOR THIS HOST IS ACTUALLY RUNNING — sha256 of
+  // /usr/local/bin/cloud-hypervisor plus the Platinum patch series IDs found
+  // in it and the ones missing from it (hosts/host-agent/internal/chpatch).
+  //
+  // 2026-08-14: PR #654 merged CH patch 0004 and it reached NO host, because
+  // nothing rolls cloud-hypervisor — infra/deploy-hosts.sh has no CH logic and
+  // infra/ch/install.sh runs only at host provisioning. All three prod boxes
+  // were still on binaries written 2026-06-19, 08-03 and 08-05, and the fleet
+  // had drifted apart besides (ams-1 4643976 bytes / sha 0ebb9e0c, ams-2 and
+  // ams-3 byte-identical at 4629384 / 7c44cefd, same source, different rustc).
+  // Nothing in this database could have told you any of that: unlike
+  // agent_version, which dissented during the 2026-08-10 stale-roll and was
+  // the only thing telling the truth, the VMM had no identity at all.
+  //
+  // Advisory only — it never gates placement. The host-agent pages when it
+  // finds a patch missing; this exists so the CP can SEE staleness and
+  // cross-host drift, which is what nobody could do before.
+  ch: z.object({
+    sha256:  z.string().max(64),
+    patches: z.array(z.string().max(16)).max(64),
+    missing: z.array(z.string().max(16)).max(64),
+  }).optional(),
   // In-place upgrade path for `family` — host-agent stamps every
   // heartbeat so a host that registered before the column existed
   // populates hosts.family on its next tick without operator action.
@@ -1053,7 +1075,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined) {
+    if (body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined || body.ch !== undefined) {
       const [cur] = await db.select({ md: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
       if (body.s3Configured !== undefined) md.s3Configured = body.s3Configured;
@@ -1150,6 +1172,16 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (body.installedVersion !== undefined && body.installedVersion !== md.installedVersion) {
         md.installedVersion = body.installedVersion;
       }
+      // The VMM's identity, written on every beat and DELETED when absent.
+      // The delete is the load-bearing half here for the same reason it is for
+      // mem_used_pct above, and more so: this key's whole job is to say what
+      // binary is running right now. A host rolled back to an agent that
+      // doesn't report it would otherwise keep displaying the last sha256 and
+      // patch set it ever sent — a stale artifact identity, which is precisely
+      // the failure the field exists to end. Absent renders as "unknown", and
+      // unknown is the truth in that case.
+      if (body.ch !== undefined) md.ch = body.ch;
+      else delete md.ch;
       // Always record /dev population, not only when it crosses the floor.
       // Otherwise the signal is invisible until it is already an incident, and
       // there is no way to see decay coming or to confirm the plumbing works.

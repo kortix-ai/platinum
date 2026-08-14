@@ -193,21 +193,25 @@ func ondemandMarkerPath(jailDir string) string {
 }
 
 // chHasPrefaultLog reports whether the installed cloud-hypervisor binary
-// carries the background-prefault commit (upstream 6ef9b586158e): its
-// "UFFD handler: prefault done in …" format string lives in .rodata, so a
-// byte-scan of the binary is a reliable capability probe. launchCH execs
-// chBinary directly (cgroup.go), so this is the exact binary that runs.
+// carries the background-prefault commit (upstream 6ef9b586158e, carried here
+// as patch 0003): its "UFFD handler: prefault done in …" format string lives
+// in .rodata, so a byte-scan of the binary is a reliable capability probe.
+// launchCH execs chBinary directly (cgroup.go), so this is the exact binary
+// that runs.
 //
 // Why probe at all: on an UNPATCHED CH the prefault-done marker can NEVER
 // appear, so waiting for it would stall every gated stop for the full
-// timeout (240 s) before degrading. Probing once per process turns that
-// into an instant disk-only degrade — stop latency stays ~1 s.
-var chHasPrefaultLog = sync.OnceValue(func() bool {
-	data, err := os.ReadFile(chBinary)
-	has := err == nil && strings.Contains(string(data), "prefault done")
-	log.Printf("[host-agent] CH capability probe: background-prefault=%v (%s)", has, chBinary)
-	return has
-})
+// timeout (240 s) before degrading. Probing turns that into an instant
+// disk-only degrade — stop latency stays ~1 s.
+//
+// The scan itself moved to chpatch.go (2026-08-14). It used to be a private
+// os.ReadFile here with its own copy of the marker string, which is precisely
+// how patch 0004 shipped with no probe at all: a capability check that has to
+// be hand-written per patch is one that gets written for the patch whose
+// absence someone happened to be debugging, and for no other. There is now one
+// registry (internal/chpatch), held equal to infra/ch/patches/ by that
+// package's test, and this is a lookup in it.
+func chHasPrefaultLog() bool { return chHasPatch("0003") }
 
 // prefaultWaitBudget is how long the snapshot-safety gate waits for CH's UFFD
 // background prefault to confirm before giving up and degrading to a disk-only

@@ -640,6 +640,11 @@ func main() {
 	// has to report — a chunk served out of the quarantine namespace — are
 	// fleet-wide facts about the control-plane sweep, not per-host noise.
 	cas.Report = captureErr
+	// Audit the VMM at boot, not on the first stop: this is the one artifact on
+	// the box that nothing rolls, and its patch level is decided long before any
+	// sandbox asks a question of it. Runs after initObservability so a missing
+	// patch actually reaches the operator rather than only this journal.
+	chIdent()
 	if heartbeatEnabled() {
 		log.Printf("[heartbeat] uptime heartbeat enabled (every ~%s)", heartbeatInterval)
 	} else {
@@ -1380,6 +1385,20 @@ func heartbeatLoop(ctx context.Context) {
 			// so a beat that omitted it would retract the capability and stall
 			// the fleet's chunk sweep until the next one that carried it.
 			body["casTrashV"] = cas.TrashWireVersion
+			// WHAT CLOUD-HYPERVISOR IS ON THIS BOX — sha256 plus which Platinum
+			// patches are actually in it (chpatch.go). Sent every beat and
+			// unconditionally, like secretsV and casTrashV and for the same
+			// reason: the CP writes it verbatim and deletes it when absent, so
+			// "the field is missing" must only ever mean "the agent predates
+			// it", never "this beat happened to omit it". Free — chIdent()
+			// caches against the binary's size+mtime, so a beat costs one stat.
+			//
+			// Nothing rolls cloud-hypervisor (see chpatch.go), so this is the
+			// only place the fleet's VMM version is ever going to come from.
+			chID := chIdent()
+			body["ch"] = map[string]any{
+				"sha256": chID.Sha256, "patches": chID.Patches, "missing": chID.Missing,
+			}
 			// Same idea for the OTHER cross-host path: whether this host can ssh
 			// to a peer, which is what the rsync transfer fallback needs. The
 			// agent has no peer list to probe unprompted, so this reports the

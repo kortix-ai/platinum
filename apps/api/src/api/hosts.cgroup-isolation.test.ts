@@ -25,7 +25,12 @@ test('cgroupIsolation is optional on the heartbeat body and shape-checked when p
   expect(/cgroupIsolation: z\.object\(\{[\s\S]*?\}\)\.optional\(\)/.test(body)).toBe(true);
   // …and the metadata write must be reached on a tick where this is the ONLY
   // field present, or the signal is silently dropped.
-  expect(SRC).toContain('|| body.cgroupIsolation !== undefined) {');
+  //
+  // Pinned WITHOUT the trailing `) {`: that made the assertion mean "and is the
+  // last term in the disjunction", which is not the property being protected
+  // and which every later field added to that guard breaks. (2026-08-14, the
+  // CH-identity field.) What matters is that the term is there at all.
+  expect(SRC).toContain('|| body.cgroupIsolation !== undefined');
 });
 
 test('undefined report is UNKNOWN, never degraded', () => {
