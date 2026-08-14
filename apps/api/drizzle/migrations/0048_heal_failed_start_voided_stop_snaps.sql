@@ -1,0 +1,209 @@
+-- The prevention lands in api/hosts.ts; this is the same fix applied backwards, to
+-- the rows the bug already broke. Without it the PR is forward-only: it stops the
+-- next sandbox being voided and leaves the ones already voided permanently stuck.
+--
+-- WHAT WENT WRONG. /commands/complete stamped stopped_at = NOW() on every terminal
+-- transition, 'failed-start' included. stopped_at is the freshness fence for the
+-- off-host stop-snap (refsFresh, `snap_refs_uploaded_at >= stopped_at`, in
+-- api/sandboxes.ts §start and §resume, and crossHostTransferRefusal in
+-- migration.ts), and nothing ever moves snap_refs_uploaded_at forward again for a
+-- stopped box. So one host-side refusal marked the box's own memory image
+-- permanently stale, and /start answered 503 relocation_snapshot_unavailable for
+-- ever after (mustRelocate && !refsFresh).
+--
+-- MEASURED ON PROD, read-only, 2026-08-14 18:52:45 UTC — one instant, so these
+-- figures are mutually consistent. The live counts move as boxes stop, which is
+-- why the same population reads 745 in api/hosts.ts (measured earlier the same
+-- day) and 746 here. The number that has not moved all day is the 6.
+--   2 674  live sandboxes
+--     746  stopped rows carrying S3 snapshot refs
+--       6  of those read stale — every one carrying a guest-IP refusal in
+--          error_message and a failed sandbox.start that finished 28-34 ms before
+--          the stamp it left behind
+--       5  this migration repairs
+--       1  it deliberately declines (sbx_01KZEBV7A6XC0DKK6B7HR6ZFB3, below)
+--
+-- THE REPAIRED VALUE IS snap_refs_uploaded_at, AND THAT CHOICE IS THE SAFETY
+-- ARGUMENT. It is the LATEST timestamp that satisfies the fence, so the repair can
+-- only ever under-claim freshness, never over-claim it: one microsecond later and
+-- the row stays exactly as stuck as it is now, which is the correct way to be
+-- wrong. It is also a recorded fact rather than a reconstruction — the stop pauses
+-- the guest, and the S3 upload it kicks off finishes afterwards, so the box was
+-- already stopped at the instant this column was written. The earlier, more
+-- precise instant (when the guest was actually paused) is in no column of this
+-- database; the last successful sandbox.stop's finished_at is only a proxy for it,
+-- and on one of these six that proxy lands 5.3 s AFTER the upload. So the recorded
+-- fact is used and the proxy is not.
+--
+-- Cost of that choice, stated because it is a real consequence and not a rounding
+-- error: moving stopped_at back also moves the auto-archive clock back
+-- (reconciler.ts enforceAutoArchive keys on COALESCE(stopped_at, created_at)).
+-- Measured on the five: two (…HT8V and …PQNG, auto_archive_days = 2) become
+-- archive-eligible immediately instead of on 2026-08-15; the other three do not
+-- cross their window at all. That is benign, and it is also what would have
+-- happened if the failed start had never restamped them. Archive is
+-- non-destructive and reversible (tar+zstd to S3, then unarchive), all five carry
+-- auto_delete_days = 0 so nothing is ever deleted, and the host-agent's own
+-- unarchive path names this very recovery: "the later sandbox.start refuses rather
+-- than double-allocating, and the CP can relocate from the preserved S3 snapshot"
+-- (hosts/host-agent/cmd/host-agent/main.go §sandbox.unarchive).
+--
+-- ── WHY EACH CLAUSE IS THERE ────────────────────────────────────────────────
+--
+-- The predicate has to separate two populations that are identical in the
+-- stopped_at / snap_refs_uploaded_at pair alone:
+--
+--   (a) a failed start restamped a fence over an INTACT snapshot   -> repair
+--   (b) the box really did stop again and the upload never landed  -> DO NOT
+--       TOUCH. Restoring those refs resurrects pre-stop memory against a newer
+--       disk, which is the corruption the fence exists to prevent. A repair that
+--       marks a torn snapshot fresh is far worse than a box that stays stuck.
+--
+-- Fleet-wide, 208 rows carry stopped_at > snap_refs_uploaded_at and the shape
+-- alone does not tell (a) from (b): 188 are tombstoned (deleted_at set, gaps
+-- clustered at ~29 d 23 h 58 m — the retention purge stamping stopped_at at delete
+-- time), 14 are 'archived', 6 are 'stopped'. Hence, clause by clause:
+--
+--   state = 'stopped' AND deleted_at IS NULL
+--       Excludes all 202 of those. A tombstoned row is not being started by
+--       anyone, and an 'archived' row never reaches the fence — /start takes the
+--       needsUnarchive branch (api/sandboxes.ts), which does not consult refsFresh
+--       at all. Neither is stuck, so neither needs repairing.
+--
+--   the snap_refs_* columns non-null, sizes > 0
+--       The refs must describe a COMPLETE snapshot. The `cleared: true` arm of
+--       hosts.ts §snap-refs NULLs every pointer when a stop degrades to disk-only,
+--       precisely so a stale memory image cannot be restored; nothing here may
+--       put a fence back over a half-set of pointers that path took down.
+--
+--   error_message LIKE '%refusing to double-allocate%'
+--       The literal substring isGuestIpConflict() matches (buildRetry.ts:169).
+--       The refusal is issued by reclaimGuestIP/pause.go BEFORE the resume begins:
+--       no VM ran, no snapshot was consumed, nothing moved. It is also what /start
+--       reads back (refusedHereBefore) to force the re-placement — which is why
+--       this migration deliberately does NOT clear error_message. Clearing it
+--       would tidy the row and remove the evidence that drives the recovery.
+--
+--   EXISTS a failed sandbox.start finishing within 5 s BEFORE stopped_at
+--       Proves the stamp came FROM that refusal and not from a real stop. Measured
+--       lag on all six: 28, 28, 29, 29, 30, 34 ms. Five seconds is 147x the
+--       largest, and it is the same 5 s the commit message quotes.
+--
+--   NOT EXISTS a DONE create/start/restore_from_backup/restore_clone/exec
+--   finishing after the upload
+--       The core safety claim: the guest has not run since this snapshot was
+--       taken, so the snapshot IS its latest state. The op list is not guessed —
+--       it is the subset of the 23 ops that have ever run on this fleet which can
+--       put a guest into a running state. sandbox.archive and sandbox.unarchive
+--       are deliberately NOT in it: main.go shows both are tar out of / tar into a
+--       stopped jaildir with no CH involvement, so neither is evidence the guest
+--       ran, and excluding them would decline the two boxes whose recovery the
+--       unarchive path itself points at.
+--
+--   NOT EXISTS a DONE sandbox.stop finishing after the upload
+--       Case (b), directly. No grace period, and that is deliberate — a grace
+--       period here is exactly how (b) would slip through. None is needed either:
+--       on the five repaired rows the producing stop finished 19-130 s BEFORE its
+--       upload (a stop command returns in 1.1-3.2 s, measured; the S3 upload lands
+--       later, asynchronously), so a stop that finishes AFTER an upload is already
+--       the anomaly.
+--
+--   NOT EXISTS a stop_without_snapshot / prefault_ram_discarded event from ~the
+--   same stop onward
+--       The host telling us, in its own words, that the snapshot is not what these
+--       columns claim. hostEvents.ts:45 defines stop_without_snapshot as "the stop
+--       force-tore the VM down with NO snapshot: the sandbox is stopped but CANNOT
+--       resume". The 10-minute lookback covers the whole producing stop and
+--       everything after it; the longest stop->upload span among all six is 130 s.
+--
+-- ── THE ONE IT DECLINES, AND WHY ────────────────────────────────────────────
+--
+-- sbx_01KZEBV7A6XC0DKK6B7HR6ZFB3 was voided by exactly the same kind of failed
+-- start as the other five and is NOT repaired, because its snapshot is
+-- contradicted on the record. Its timeline, from host_commands and host_events:
+--
+--   16:41:48 -> 16:44:13      sandbox.restore_from_backup   ok, ip 10.42.2.135
+--   16:44:24.616 -> :25.55    sandbox.stop  (done, 0.9 s)
+--   16:44:24.662 -> 16:45:21.147  sandbox.stop  (done, 57 s)  <- duplicate
+--   16:45:00 / 16:45:15       rootfs.manifest / memory.manifest written to S3
+--   16:45:15.848              snap-refs POST -> snap_refs_uploaded_at
+--   16:45:21.046              host_events: stop_without_snapshot — "the VM could
+--                             not be paused (VMM wedged), so no snapshot could be
+--                             taken"
+--
+-- The benign reading is that the first stop snapshotted and uploaded and the
+-- duplicate then failed to pause a VM that was already gone. But hosts.ts
+-- §no-stop-snapshot is also reached when "a snapshot fails and the VM cannot be
+-- resumed", and that path writes an error_message which the later failed start
+-- overwrote — so the evidence that would decide between the two is gone. Two
+-- clauses decline it independently (its stop finished +5.299 s after the upload,
+-- and the event exists), which is deliberate: one clause is an argument, two are a
+-- structure. Healing this box needs a host-side check that the snapshot on disk
+-- actually restores. That is not a claim SQL can make.
+--
+-- ── THE EVIDENCE EXPIRES, AND THAT IS WHY THIS SHIPS WITH THE FIX ───────────
+--
+-- host_commands is a queue with a 7-day TTL (reconciler.ts, "purged N old
+-- host_commands (>7d)"); host_events is on the same horizon. Measured: the oldest
+-- surviving command is 7 d 00 h old, and the six witness rows this predicate needs
+-- are 3 h 52 m to 23 h 25 m old. So there are about six days of headroom on the
+-- two oldest victims, after which their failed-start row is purged, the EXISTS
+-- clause stops matching, and they are quietly not repaired. That failure is SAFE —
+-- a declined row is a stuck row, never a corrupted one — but it is a deadline, and
+-- it is the reason the repair belongs in the same PR as the prevention rather than
+-- in a follow-up.
+--
+-- ── SCOPE AND IDEMPOTENCE ───────────────────────────────────────────────────
+--
+-- Not a blanket UPDATE: 5 rows of 2 674 live sandboxes. It repairs one incident
+-- and is not a standing rule — the standing rule is the COALESCE in hosts.ts.
+-- Idempotent by construction: it sets stopped_at = snap_refs_uploaded_at, after
+-- which `stopped_at > snap_refs_uploaded_at` is false for every row it touched, so
+-- a second run matches nothing. Verified on prod by substituting the repaired
+-- value into the entry condition: 0 rows.
+--
+-- LOCKS. ROW EXCLUSIVE on `sandboxes` (any UPDATE takes one) plus row locks on the
+-- 5 rows it matches. It does not conflict with SELECT, INSERT or UPDATE traffic —
+-- only with another writer of those same 5 stopped rows. EXPLAIN (ANALYZE,
+-- BUFFERS) of the SELECT form of this exact predicate, against real prod: Planning
+-- Time 3.403 ms, Execution Time 4.016 ms. The outer scan rides sbx_host_state_idx,
+-- filters 753 stopped rows down to 6, and hands only those 6 to the four
+-- subqueries, which ride host_commands_sbx_idx and host_events_sbx_time_idx.
+--
+-- Trigger note: trg_record_sandbox_deletion (0038) is AFTER UPDATE OF deleted_at
+-- WHEN (old.deleted_at IS NULL AND new.deleted_at IS NOT NULL) — read back from
+-- pg_get_triggerdef on prod, not assumed. This statement never mentions
+-- deleted_at, so it does not fire and writes no ledger row for what is not a
+-- deletion. trg_refuse_sandbox_truncate (0047) is BEFORE TRUNCATE and is likewise
+-- untouched by an UPDATE.
+UPDATE "sandboxes" AS s
+   SET stopped_at = s.snap_refs_uploaded_at
+ WHERE s.state = 'stopped'
+   AND s.deleted_at IS NULL
+   AND s.snap_refs_uploaded_at IS NOT NULL
+   AND s.stopped_at > s.snap_refs_uploaded_at
+   AND s.snap_refs_bucket      IS NOT NULL
+   AND s.snap_refs_rootfs_key  IS NOT NULL AND s.snap_refs_rootfs_size > 0
+   AND s.snap_refs_mem_key     IS NOT NULL AND s.snap_refs_mem_size    > 0
+   AND s.error_message LIKE '%refusing to double-allocate%'
+   AND EXISTS (
+         SELECT 1 FROM "host_commands" c
+          WHERE c.sandbox_id = s.id
+            AND c.op = 'sandbox.start' AND c.status = 'failed'
+            AND c.error_message LIKE '%refusing to double-allocate%'
+            AND c.finished_at BETWEEN s.stopped_at - INTERVAL '5 seconds' AND s.stopped_at)
+   AND NOT EXISTS (
+         SELECT 1 FROM "host_commands" c
+          WHERE c.sandbox_id = s.id AND c.status = 'done'
+            AND c.op IN ('sandbox.create', 'sandbox.start', 'sandbox.restore_from_backup',
+                         'sandbox.restore_clone', 'sandbox.exec')
+            AND c.finished_at > s.snap_refs_uploaded_at)
+   AND NOT EXISTS (
+         SELECT 1 FROM "host_commands" c
+          WHERE c.sandbox_id = s.id AND c.op = 'sandbox.stop' AND c.status = 'done'
+            AND c.finished_at > s.snap_refs_uploaded_at)
+   AND NOT EXISTS (
+         SELECT 1 FROM "host_events" e
+          WHERE e.sandbox_id = s.id
+            AND e.kind IN ('stop_without_snapshot', 'prefault_ram_discarded')
+            AND e.ts >= s.snap_refs_uploaded_at - INTERVAL '10 minutes');
