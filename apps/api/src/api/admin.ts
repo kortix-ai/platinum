@@ -7,7 +7,7 @@
 
 import { Hono } from 'hono';
 import { db } from '../db/client';
-import { hosts, sandboxes } from '../db/schema';
+import { hostCommands, hosts, sandboxes } from '../db/schema';
 import { bauthInvitation, bauthMember, bauthOrganization } from '../auth/schema';
 import { auditRaw, audit } from '../audit';
 import { sql, eq } from 'drizzle-orm';
@@ -89,6 +89,62 @@ const SANDBOX_LIST_COLS = Object.values(getTableColumns(sandboxes))
   .map((c) => c.name)
   .filter((n) => n !== 'env_vars')
   .join(', ');
+
+// host_commands columns for the LIST endpoints — every column except the two
+// jsonb blobs, payload and result.
+//
+// #665 (above) closed sandboxes.env_vars and stopped there. The SAME secrets
+// ride a second column on the SAME page: payload is the argv the CP hands the
+// host-agent, and for op='sandbox.create' that argv IS the tenant's env. The
+// create command carries the whole env map verbatim.
+//
+// Measured on prod over the last 5000 host_commands rows (2026-08-14 23:30Z,
+// covering 27.4 h): 253 rows carry an envVars object and ALL 253 are
+// sandbox.create — 100% of creates, 5.1% of all commands, averaging 13,625
+// bytes and reaching 33,721.
+//
+// The exposure is NOT the 5.1%, and it is not "intermittent" either. Replaying
+// every 50-row window (what overview.json serves) across those 5000 rows:
+// 3314 of 4951 windows — 66.9% — hold at least one envVars payload, up to 45
+// at once, up to 812,904 bytes of tenant env in one response. A 50-row window
+// spans ~16.4 minutes of fleet traffic and creates arrive faster than that, so
+// the window is leaky most of the time and self-heals only during a lull.
+// Point-sampling the current 50 rows is what makes it look rare: two observers
+// an hour apart measured 1/50 and 0/50, and neither number is the exposure.
+//
+// The keys are live credentials, ours and the tenants': KORTIX_TOKEN,
+// KORTIX_CLI_TOKEN, KORTIX_SANDBOX_TOKEN (238 rows each, 42-43 byte values),
+// KORTIX_LLM_API_KEY (130), plus 77 distinct customer-owned third-party secret
+// names — AWS_SECRET_ACCESS_KEY, VERCEL_TOKEN, GITHUB_WEBHOOK_SECRET,
+// RESEND_API_KEY, DOTENV_PRIVATE_KEY_PROD among them.
+//
+// `result` goes with it, for the same reason and on the same evidence: for
+// template.build_from_context it carries buildLogs (33 of the 5000 rows, up to
+// 31,494 bytes), which is precisely where an echoed secret lands.
+//
+// DROPPED rather than redacted because the dashboard never renders either one:
+// `payload`, and `result` as a row field, appear ZERO times in
+// apps/web/app/admin/admin-app.tsx. CommandsTab draws time/op/compute/host/
+// status/error, and its build-progress column comes from the templates JOIN,
+// not from payload. The JOIN predicate still reads payload->>'templateId' — in
+// SQL, where it belongs; only the projection changes.
+//
+// Three endpoints served this table with `SELECT *`/`SELECT c.*`, all three
+// polled by an open admin tab: overview.json (3000 ms), commands.json
+// (5000 ms), stuck.json (15000 ms).
+//
+// CAVEAT for whoever adds the next column — this and SANDBOX_LIST_COLS both
+// name columns explicitly, so these endpoints now HARD-FAIL ("column does not
+// exist") on schema.ts-vs-DB drift, where SELECT * silently tolerated it. That
+// is bounded but real: deploy-bundle.sh migrates before the cp-swap, and
+// db-migrations.yml reds a PR that edits schema.ts without a migration. Add
+// the column to schema.ts and its migration in the SAME PR and the panel never
+// notices; ship them apart and it 500s until the migration lands.
+const HOST_COMMAND_COLS = Object.values(getTableColumns(hostCommands))
+  .map((c) => c.name)
+  .filter((n) => n !== 'payload' && n !== 'result');
+const HOST_COMMAND_LIST_COLS   = HOST_COMMAND_COLS.join(', ');
+const HOST_COMMAND_LIST_COLS_C = HOST_COMMAND_COLS.map((n) => `c.${n}`).join(', ');
 
 /**
  * One page of rows, plus an EXACT `has_more`.
@@ -273,7 +329,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // at a glance: a live build's idle counter sits near zero, a wedged one climbs.
     // LEFT JOIN, so every non-build command is unaffected and both columns are null.
     const { rows, hasMore } = await pageRows(sql`
-      SELECT c.*,
+      SELECT ${sql.raw(HOST_COMMAND_LIST_COLS_C)},
              t.build_phase AS progress_phase,
              CASE WHEN t.build_last_output_at IS NOT NULL
                   THEN round(extract(epoch from now() - t.build_last_output_at))::int
@@ -1095,7 +1151,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // liveness, so it stays visible rather than vanishing from the operator's list.
   .get('/stuck.json', async (c) => {
     const rows = await db.execute(sql`
-      SELECT c.*,
+      SELECT ${sql.raw(HOST_COMMAND_LIST_COLS_C)},
              t.build_phase AS progress_phase,
              CASE WHEN t.build_last_output_at IS NOT NULL
                   THEN round(extract(epoch from now() - t.build_last_output_at))::int
@@ -1172,7 +1228,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                             default_cpu, default_ram_mb, default_disk_gb, state, content_hash,
                             image, entrypoint, ready_cmd, build_spec, created_at
                        FROM templates ORDER BY created_at DESC LIMIT 50`),
-      db.execute(sql`SELECT * FROM host_commands ORDER BY created_at DESC LIMIT 50`),
+      // Excludes payload + result — tenant env and build logs, never rendered.
+      // See HOST_COMMAND_COLS.
+      db.execute(sql`SELECT ${sql.raw(HOST_COMMAND_LIST_COLS)} FROM host_commands ORDER BY created_at DESC LIMIT 50`),
     ]);
     const stats: Record<string, number> = {};
     for (const r of statsRows as any[]) stats[r.state] = r.n;
