@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   readConfig, evaluate, formatPayload, gather, probeDb, probeDbWithRetry, dbUnreachableAlert, run,
-  markCordonsAnnounced, decideDeliveries, BACKUP_STALE_MIN,
+  markCordonsAnnounced, decideDeliveries, BACKUP_STALE_MIN, BACKUP_FIRST_COPY_GRACE_MIN,
   type Metrics, type Config,
 } from './alert-cron';
 
@@ -973,6 +973,23 @@ describe('backup_stale', () => {
     expect(a.message).toMatch(/SELECT id, host_id, backup_state, last_backup_at/);
   });
 
+  test('MUTANT: "unbacked" is never read off the claim marker', () => {
+    // backup_state is set when the CP claims a backup and cleared only by the
+    // host's completion callback, so "running AND backup_state='pending' AND no
+    // live sandbox.backup command" describes the ordinary gap between hourly
+    // backups, not a sandbox at risk. Measured on prod 2026-08-14: 79 of 81
+    // running sandboxes read 'completed', both 'pending' rows HAD a live backup
+    // command, and the fleet completed 2,503 backups against 2 failures in 24 h —
+    // a check built on the marker fires on healthy boxes and teaches the channel
+    // to be ignored. The question is the OUTCOME: how old the newest copy is, and
+    // how long the box has been running without one.
+    const src = readFileSync(join(import.meta.dir, 'alert-cron.ts'), 'utf8');
+    const q = src.slice(src.indexOf("['staleBackups'"));
+    const body = q.slice(0, q.indexOf('`],') + 3);
+    expect(body).not.toContain('backup_state');
+    expect(body).toContain('started_at');
+  });
+
   test('MUTANT: the threshold is not an env knob', () => {
     // Every other number here is readConfig()-tunable. This one is derived from
     // measured achieved throughput, and a threshold you can tune from the
@@ -981,5 +998,6 @@ describe('backup_stale', () => {
     expect(src).not.toMatch(/PT_ALERT_BACKUP_STALE/);
     expect(Object.keys(readConfig({}))).not.toContain('backupStaleMin');
     expect(BACKUP_STALE_MIN).toBe(360);
+    expect(BACKUP_FIRST_COPY_GRACE_MIN).toBe(120);
   });
 });

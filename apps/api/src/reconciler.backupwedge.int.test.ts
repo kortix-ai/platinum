@@ -19,6 +19,17 @@
 // window at that moment — 0 of them fleet-wide. The self-expiring form is the
 // one the fix uses, for the reason spelled out in LIVE_BACKUP_CMDS.)
 //
+// THAT QUERY FINDS THE WEDGE, NOT UNBACKED SANDBOXES — do not run it as a
+// monitor (2026-08-14). Now that the claim self-heals, it matches the ordinary
+// gap between hourly backups: the claim writes 'pending', the command lands, the
+// callback clears it, and a sample taken in between sees a marker with no
+// command. Measured on prod 2026-08-14 (read-only) it returned 0 rows while both
+// running sandboxes reading 'pending' had a live backup command and copies 60-61
+// min old, and 79 of the 81 running rows read 'completed' against 2,503 backups
+// done / 2 failed in 24 h. "Is this sandbox unprotected" is an OUTCOME question —
+// how old the newest copy is, and how long the box has been running without one:
+// alert-cron.ts, metric `staleBackups`, fenced in alert-cron-queries.int.test.ts.
+//
 // backup_state='pending' is written by the CP when it claims a backup and is
 // cleared ONLY by the host's completion callback (POST /commands/complete). The
 // CP-side visibility reaper marks the COMMAND failed and never touches the

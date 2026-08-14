@@ -17,7 +17,8 @@ import { test, expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeTemplate, makeHost, makeHostCommand, makeOrg, makeSandbox, cleanupOrg } from './test/factories';
-import { gather, readConfig, evaluate, markCordonsAnnounced, markBuildFailuresAnnounced } from '../scripts/alert-cron';
+import { gather, readConfig, evaluate, markCordonsAnnounced, markBuildFailuresAnnounced,
+         BACKUP_FIRST_COPY_GRACE_MIN } from '../scripts/alert-cron';
 
 let pg: ReturnType<typeof postgres> | null = null;
 
@@ -674,6 +675,65 @@ dbTest('a longer backup_interval_min scales the threshold instead of paging hour
     // ...and a 5-minute interval is still judged against the 6 h floor: the
     // fleet cannot beat its round trip just because someone asked it to.
     await staleSbx(f, { ageMin: 120, set: 'backup_interval_min = 5' });
+    expect((await gather(pg!, readConfig({}))).metrics.staleBackups).toBe(before + 1);
+  } finally {
+    await dropFixture(f);
+  }
+});
+
+// ── 2026-08-14: the check has to measure EXPOSURE, not a timestamp ──────────
+//
+// Two ways to be wrong about "unbacked", one already fenced above (the copy age)
+// and one that was not: how long the sandbox has actually been running. The
+// platform only backs up RUNNING sandboxes, so a box that entered 'running' nine
+// minutes ago has been unprotected for nine minutes no matter what its
+// last_backup_at says. Measured on prod 2026-08-14 (read-only): 7 starts in 7
+// days entered 'running' carrying a copy already 9-123 h old — unarchive or start
+// of a box parked for days — and each satisfied the staleness term from its first
+// second until its first backup landed. Measured over the same window, 1,641
+// runs: start → first completed backup p50 4.8 min, p95 53.3 min.
+
+dbTest('a box that JUST entered running with an old copy does not page — but is not blinded either', async () => {
+  const f = await backupFixture();
+  try {
+    const before = (await gather(pg!, readConfig({}))).metrics.staleBackups;
+    // The unarchive shape: five-day-old copy, ten-minute-old run.
+    const id = await staleSbx(f, { ageMin: 5 * 24 * 60 });
+    await pg!`UPDATE sandboxes SET started_at = now() - interval '10 minutes' WHERE id = ${id}`;
+    expect((await gather(pg!, readConfig({}))).metrics.staleBackups).toBe(before);
+    // THE OTHER DIRECTION, and it is the one that matters: the same row, once it
+    // has been up longer than the pipeline costs, is genuinely unprotected and
+    // MUST page. A grace is not an exemption.
+    await pg!`UPDATE sandboxes SET started_at = now() - make_interval(mins => ${BACKUP_FIRST_COPY_GRACE_MIN + 30})
+               WHERE id = ${id}`;
+    expect((await gather(pg!, readConfig({}))).metrics.staleBackups).toBe(before + 1);
+  } finally {
+    await dropFixture(f);
+  }
+});
+
+dbTest('backup_state is not the question: mid-cadence "pending" with no live command is not unbacked', async () => {
+  // THE CLAIM MARKER IS NOT A RISK MEASURE. backup_state is written when the CP
+  // claims a backup and cleared by the host's completion callback, so
+  // "running AND backup_state='pending' AND no live sandbox.backup command" is
+  // the ordinary gap between hourly backups. Run as a monitor over six cycles on
+  // 2026-08-14 it reported a non-zero count three times and every one was a
+  // healthy sandbox (the ops run that found this recorded 133 and 168 completed
+  // backups behind two of them, the most recent 61 s before the check). Measured
+  // directly on prod the same day: 79 of 81 running rows read 'completed', both
+  // 'pending' rows HAD a live backup command with copies 60-61 min old, and the
+  // fleet turned over 2,503 backups done / 2 failed in 24 h.
+  const f = await backupFixture();
+  try {
+    const before = (await gather(pg!, readConfig({}))).metrics.staleBackups;
+    // staleSbx leaves backup_state='pending' and this fixture has no host_command
+    // at all: the exact shape that check flagged. Copy 20 min old, up for days.
+    const id = await staleSbx(f, { ageMin: 20 });
+    await pg!`UPDATE sandboxes SET started_at = now() - interval '3 days' WHERE id = ${id}`;
+    expect((await gather(pg!, readConfig({}))).metrics.staleBackups).toBe(before);
+    // ...and the marker does not blind it either: the same 'pending' row counts
+    // as soon as its COPY ages out. The answer never depends on backup_state.
+    await pg!`UPDATE sandboxes SET last_backup_at = now() - interval '9 hours' WHERE id = ${id}`;
     expect((await gather(pg!, readConfig({}))).metrics.staleBackups).toBe(before + 1);
   } finally {
     await dropFixture(f);

@@ -655,6 +655,19 @@ import type { DestroyReason } from './destruction';
  * backup_state is still written — the dashboard and /v1/sandboxes render it —
  * it just no longer GATES anything.
  *
+ * AND IT IS NOT A RISK MEASURE, 2026-08-14. The query above is how the WEDGE was
+ * identified while the claim still gated on the marker; it is NOT the query for
+ * "which sandboxes are unbacked", and running it as one pages on healthy boxes.
+ * Since the claim self-heals, backup_state='pending' with no live command is just
+ * the ordinary gap between hourly backups — the claim marks the row, the command
+ * lands, the callback clears it. Measured on prod 2026-08-14 (read-only): 79 of
+ * 81 running sandboxes read 'completed', both 'pending' rows HAD a live backup
+ * command (last copies 60 and 61 min old, 113 and 3 completed backups behind
+ * them), the wedge query returned 0 rows, and the fleet turned over 2,503 backups
+ * done against 2 failed in 24 h. An operator asking whether a sandbox is
+ * unprotected asks the OUTCOME — how old its newest copy is, and how long it has
+ * been running without one: alert-cron.ts, metric `staleBackups`.
+ *
  * ONE definition, THREE questions. Both claim sites ask "is THIS sandbox's
  * backup in flight" (matched on sandbox_id), and claimDueBackups also asks "how
  * many are in flight on THIS host" for the BACKUP_INFLIGHT_PER_HOST cap (#627,

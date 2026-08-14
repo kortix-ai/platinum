@@ -238,6 +238,36 @@ export interface Metrics {
 export const BACKUP_STALE_MIN = 360;
 export const BACKUP_STALE_INTERVAL_MULTIPLE = 6;
 
+// How long a sandbox must have been RUNNING before "no recent copy" is a defect
+// rather than a queue. Added 2026-08-14, and it is the other half of measuring an
+// outcome: the platform only backs up RUNNING sandboxes, so the age of the newest
+// copy is NOT the exposure. A box that entered 'running' nine minutes ago cannot
+// have been unprotected for the 123 hours its last_backup_at reports; it has been
+// unprotected for nine minutes, which is nothing to page about.
+//
+// Measured on prod 2026-08-14 (read-only, host_commands + sandboxes): 7 starts in
+// 7 days entered 'running' already carrying a copy 9-123 h old — unarchive or
+// start of a box that had been parked for days. Every one of them satisfies the
+// staleness term the instant it starts and keeps satisfying it until its first
+// backup lands, so every one is a CRITICAL page for a sandbox the platform is
+// protecting exactly on schedule. (Those rows still hold archive_s3_key, so the
+// tarball that just restored them is itself an off-host copy — the page is wrong
+// about the risk as well as about the cause.)
+//
+// The grace is what the pipeline actually costs, measured over the same 7 days
+// across 1,641 runs (start/unarchive/resume/create completion → the first
+// sandbox.backup 'done' after it): p50 4.8 min, p95 53.3 min. 2 h clears p95 by
+// 2.2× and still sits 3× below the 6 h staleness floor, so the window a restart
+// buys is bounded and small.
+//
+// Deliberately NOT a clamp of the copy age to started_at (GREATEST(copy,
+// started_at)), which is the tidier-looking version of the same idea: prod has
+// sandboxes that start 65 and 71 times in a week, and a clock that resets on
+// every start blinds those FOR EVER — a genuine wedge on a box that stops and
+// starts every 2.4 h would never page again. A fixed grace after each start
+// cannot degrade that way; at worst it is late by 2 h.
+export const BACKUP_FIRST_COPY_GRACE_MIN = 120;
+
 // A DB-liveness probe that is deliberately NOT one of the 7 checks: it is the
 // only thing that can tell "Postgres is unreachable" apart from "Postgres is
 // fine and genuinely nothing is wrong", which today look identical because both
@@ -576,13 +606,30 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     // claimDueBackups exactly — interval 0 is an explicit opt-out and pool boxes
     // are disposable — so this can never page about a sandbox the platform was
     // never going to back up.
+    //
+    // TWO clocks, and both are needed for this to be a risk measure rather than a
+    // timestamp comparison: the newest copy must be old, AND the sandbox must have
+    // been RUNNING long enough for the platform to have made a newer one. See
+    // BACKUP_FIRST_COPY_GRACE_MIN for the 7 measured false pages the second clock
+    // removes. COALESCE(started_at, created_at) is fail-OPEN: started_at is null
+    // only where we cannot prove the run is young, and an unprovable row keeps
+    // paging.
+    //
+    // What it must NEVER read is backup_state. That column is a CLAIM MARKER —
+    // set when the CP claims a backup, cleared by the host's completion callback —
+    // so "backup_state='pending' with no live sandbox.backup command" is the
+    // ordinary gap between hourly backups, and asking it is how you build a check
+    // that fires on healthy sandboxes. Measured on prod 2026-08-14: of 81 running
+    // sandboxes 79 read 'completed' and both 'pending' rows had a live backup
+    // command, against 2,503 backups done / 2 failed in 24 h.
     ['staleBackups', sql`SELECT count(*)::int AS n FROM sandboxes
         WHERE state = 'running' AND deleted_at IS NULL
           AND backup_interval_min > 0
           AND (metadata->>'pool') IS DISTINCT FROM 'true'
           AND COALESCE(last_backup_at, created_at) < now() - make_interval(mins =>
                 GREATEST(${BACKUP_STALE_MIN}::int,
-                         backup_interval_min * ${BACKUP_STALE_INTERVAL_MULTIPLE}::int))`],
+                         backup_interval_min * ${BACKUP_STALE_INTERVAL_MULTIPLE}::int))
+          AND COALESCE(started_at, created_at) < now() - make_interval(mins => ${BACKUP_FIRST_COPY_GRACE_MIN}::int)`],
 
     // ── WE DESTROYED RECOVERABLE CUSTOMER DATA ───────────────────────────────
     //
@@ -816,10 +863,12 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   if (m.staleBackups > 0)
     alerts.push({ key: 'backup_stale', severity: 'critical', count: m.staleBackups,
       message: `${m.staleBackups} RUNNING sandbox(es) have no off-host backup newer than ${BACKUP_STALE_MIN / 60}h `
-        + `(or ${BACKUP_STALE_INTERVAL_MULTIPLE}× their own backup_interval_min, whichever is longer) — they survive a host loss only as far as their last copy. `
+        + `(or ${BACKUP_STALE_INTERVAL_MULTIPLE}× their own backup_interval_min, whichever is longer) and have been up for over `
+        + `${BACKUP_FIRST_COPY_GRACE_MIN / 60}h, so this is not a backup that has not fired yet — they survive a host loss only as far as their last copy. `
         + `Normal per-host lag is ~1.9h, so this is not the backup deficit. `
         + `Run: SELECT id, host_id, backup_state, last_backup_at FROM sandboxes WHERE state='running' AND deleted_at IS NULL `
-        + `AND backup_interval_min > 0 AND COALESCE(last_backup_at, created_at) < now() - interval '${BACKUP_STALE_MIN} minutes' ORDER BY 4 NULLS FIRST` });
+        + `AND backup_interval_min > 0 AND COALESCE(last_backup_at, created_at) < now() - interval '${BACKUP_STALE_MIN} minutes' `
+        + `AND COALESCE(started_at, created_at) < now() - interval '${BACKUP_FIRST_COPY_GRACE_MIN} minutes' ORDER BY 4 NULLS FIRST` });
   // ONE is the threshold, and it is not a judgement call: this counts sandboxes
   // whose data the platform destroyed while a restore would have worked. Six in
   // the twelve days the ledger has existed, none in the last 24 hours — this is
