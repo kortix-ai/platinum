@@ -11,6 +11,11 @@ import { hosts, sandboxes } from '../db/schema';
 import { bauthInvitation, bauthMember, bauthOrganization } from '../auth/schema';
 import { auditRaw, audit } from '../audit';
 import { sql, eq } from 'drizzle-orm';
+// Subpath, not the 'drizzle-orm' root: the root only reaches getTableColumns via
+// `export * from './utils.js'`, and bun cannot resolve that star chain in a test
+// file that mock.module()s a sibling — admin.invites/purge-storage both died on
+// "Export named 'getTableColumns' not found". './utils' is a declared export.
+import { getTableColumns } from 'drizzle-orm/utils';
 import { ulid } from 'ulid';
 import { z } from 'zod';
 import type { AuthCtx } from '../auth';
@@ -41,6 +46,49 @@ const ANALYTICS_TTL_MS = 60_000;
 // seconds — 720 requests an hour per open tab. Nobody paginates past a few
 // hundred rows, so the exact total beyond the cap is decoration.
 export const COUNT_CAP = 10_000;
+
+// Sandbox columns for the LIST endpoints — every column except env_vars.
+//
+// Both list endpoints were `SELECT *`. Measured on prod (2026-08-14 21:0xZ), the
+// 200-row overview window serialises to 3218 kB of which env_vars is 2791 kB:
+// 86.7% of the payload is a column the dashboard never renders — "envVars"
+// appears ZERO times in admin-app.tsx. Restricting the window to this list on
+// the same data takes it 3,318,884 -> 434,309 bytes, 7.6x. (The two totals
+// differ slightly because prod moves between queries.)
+//
+// That 87% is what paged the user. The CP's GC sawtooth is normally 0.25 GB ->
+// ~1.8 GB on a ~30-minute period — measured 16:10-18:30, BEFORE any of this:
+// peaks 1.50/1.72/1.80/1.81 GB, full collapses at 16:51, 17:18, 17:51, 18:18,
+// 18:48. Nothing leaks; JSC sizes its GC trigger off the JS object heap, which
+// stays at 0.05-0.08 GB while `external` carries the GB. An admin tab opened at
+// 18:40 polling overview.json every 3000 ms (admin-app.tsx:4702) added 20 x
+// 3.2 MB = ~64 MB/min to that SAME sawtooth, and ~30 minutes of it carried the
+// peak from ~1.8 GB through the 3.00 GB handover line: handovers at 19:12:09
+// (3.03 GB), 19:36:40 (3.12 GB), 20:02:11 (3.00 GB), each one a page. The tab
+// closed at 20:14:23 and the handovers stopped dead — peaks fell straight back
+// to 1.51/1.78/1.82 GB with no deploy.
+//
+// So the defect is not a leak, it is the margin: only ~1.2 GB sat between a
+// normal peak and the alarm line, and ONE browser tab was enough to spend it.
+// This restores ~1.7 GB of that margin per cycle. It also stops shipping every
+// tenant's secrets, cross-org, into an operator's browser 20 times a minute.
+//
+// The same handler already drops templates.build_logs for exactly this reason
+// (~60 KiB, see below); nobody carried the reasoning across to the 2.8 MB column.
+//
+// Derived from the drizzle schema, NOT hand-listed: a hand-listed set silently
+// drops every column added afterwards, and the panel would lose fields with
+// nothing failing. env_vars is the single named exclusion. Operators who need a
+// sandbox's env read it from the per-sandbox routes, which are not polled.
+//
+// Kept a plain string and wrapped in sql.raw() at the two call sites rather than
+// here: module scope must not need helpers beyond those an importer's mock is
+// obliged to provide, and admin.invites.test.ts whole-module-replaces
+// 'drizzle-orm' with a `sql` that has no .raw.
+const SANDBOX_LIST_COLS = Object.values(getTableColumns(sandboxes))
+  .map((c) => c.name)
+  .filter((n) => n !== 'env_vars')
+  .join(', ');
 
 /**
  * One page of rows, plus an EXACT `has_more`.
@@ -163,7 +211,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
        ${stateFilter ? sql`AND state = ${stateFilter}` : sql``}
        ${q ? sql`AND (lower(id) LIKE ${'%' + q + '%'} OR lower(coalesce(template_id, '')) LIKE ${'%' + q + '%'} OR lower(coalesce(internal_ip, '')) LIKE ${'%' + q + '%'} OR lower(coalesce(org_id, '')) LIKE ${'%' + q + '%'})` : sql``}`;
     // `id` tiebreaks for the same reason as audit.json — see the note there.
-    const rows = await db.execute(sql`SELECT * FROM sandboxes WHERE ${filters} ORDER BY created_at DESC, id DESC LIMIT ${limit} OFFSET ${offset}`);
+    const rows = await db.execute(sql`SELECT ${sql.raw(SANDBOX_LIST_COLS)} FROM sandboxes WHERE ${filters} ORDER BY created_at DESC, id DESC LIMIT ${limit} OFFSET ${offset}`);
     const cnt  = await db.execute(sql`SELECT count(*)::int AS count FROM sandboxes WHERE ${filters}`);
     const total = Number((cnt as any[])[0]?.count ?? 0);
     return c.json({ rows: camelizeAll(rows as any[]), total, offset, limit, has_more: offset + (rows as any[]).length < total });
@@ -1110,7 +1158,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ? db.execute(sql`SELECT * FROM hosts ORDER BY region, zone, id`)
         : db.execute(sql`SELECT * FROM hosts WHERE state != 'lost' ORDER BY region, zone, id`)),
       db.execute(sql`
-        SELECT * FROM sandboxes
+        SELECT ${sql.raw(SANDBOX_LIST_COLS)} FROM sandboxes
          WHERE deleted_at IS NULL
            AND org_id != 'org_pool_warm_internal'
          ORDER BY created_at DESC LIMIT 200`),
