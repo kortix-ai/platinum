@@ -53,6 +53,7 @@ import { hostname } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { sql } from './db/client';
 import { isLeader } from './leader';
+import { readOwnMemory } from './memoryWatch';
 import { myDatacenters } from './regions';
 
 // Mirror the host GC's 24h, doubled for the S3 path because the stakes are
@@ -185,6 +186,93 @@ export const QUARANTINE_READER_STATES = ['ready', 'draining', 'quarantined', 've
 // regresses is noticed in about that, against one extra host query per batch.
 const QUARANTINE_BATCH = 500;
 
+// ── The sweep's own memory ceiling ──────────────────────────────────────────
+// A CONTINGENCY, not the fix. readManifestText removes the growth; this bounds
+// what happens if some future body-materializing call, a larger fleet, or
+// ordinary request load walks the process toward the cgroup limit anyway.
+//
+// An incomplete sweep is a deferred cleanup — every chunk it did not classify
+// is still an orphan tomorrow, and the run is idempotent. An OOM is a control
+// plane outage. So when those two are the choices, the sweep yields.
+//
+// A FRACTION of the limit the kernel actually kills on, not a hardcoded size:
+// MemoryMax is 6 GiB today (measured on pt-cp), and a threshold in bytes
+// silently stops meaning anything the moment that changes.
+//
+// 0.75 is calibrated against a MEASURED healthy sweep, which is the only way
+// this number is worth anything — memoryWatch.ts has the scar tissue from
+// calibrating twice off a working set nobody had actually measured.
+//
+// Phase 2 replayed at full scale with the streaming read (5,390 manifests, a
+// live Set of 4.42 M distinct SHAs, Bun 1.3.14) peaks at 1.60 GiB rss, and
+// nearly all of it is the Set — heapUsed tracks it at 0.94-1.46 GiB. That part
+// is real, bounded and irreducible: it is what phase 3 classifies against.
+// On top of that the CP carries its own 0.26-0.99 GB, so a HEALTHY sweep can
+// legitimately reach ~2.6 GiB.
+//
+// So half the limit (3.0 GiB) would sit ~15% above normal operation and stand
+// the sweep down on good nights. 0.75 — 4.5 GiB — is ~1.7x the measured healthy
+// peak, and still leaves 1.5 GiB of headroom below the 6 GiB the kernel kills
+// at. For scale, the growth this replaces ran at ~4.6 MB/s, so even an
+// unbounded regression takes minutes to cross that last 1.5 GiB and the check
+// below runs every ~23 s.
+const SWEEP_MEM_ABORT_FRACTION = 0.75;
+
+// The abort reason's stable prefix. reportAbort dispatches on it, so it is a
+// contract between the two, not a message.
+const MEM_ABORT = 'memory guard:';
+
+/**
+ * Should the sweep stop here?
+ *
+ * Pure over a reading, because the DECISION is the part that has to be right
+ * and arranging a 3 GB control plane to test it is not an option.
+ *
+ * Reads the CGROUP, not process.memoryUsage(): the cgroup is the number the
+ * kernel kills on, and it counts precisely the native pages that made this
+ * incident invisible to heapUsed. No reading (a dev box, no cgroup v2) and no
+ * finite limit both mean "no ceiling to be measured against" — return null and
+ * let the sweep run rather than refusing to sweep on a box we cannot measure.
+ */
+export function sweepMemoryAbort(m: { usedBytes: number; limitBytes: number } | null): string | null {
+  if (!m || !Number.isFinite(m.limitBytes) || m.limitBytes <= 0) return null;
+  const ceiling = m.limitBytes * SWEEP_MEM_ABORT_FRACTION;
+  if (m.usedBytes < ceiling) return null;
+  const gib = (b: number) => (b / 1024 ** 3).toFixed(2);
+  return `${MEM_ABORT} rss ${gib(m.usedBytes)} GiB crossed ${Math.round(SWEEP_MEM_ABORT_FRACTION * 100)}%`
+    + ` of the ${gib(m.limitBytes)} GiB cgroup limit`;
+}
+
+/**
+ * Track consecutive memory stand-downs, and decide when one deserves a human.
+ *
+ * ONE stand-down is the mechanism working: the sweep noticed pressure, stopped
+ * without deleting anything, and the next daily run picks the same orphans up —
+ * they are still orphans tomorrow. Paging for that trains people to ignore the
+ * channel, which is the lesson of the 2026-08-07 alert-noise purge.
+ *
+ * TWO IN A ROW says something different: the sweep can no longer FINISH at this
+ * fleet size or under this load, so nothing is being reclaimed and it will not
+ * recover on its own. That is a capability loss and it gets a human.
+ *
+ * The whole policy is one pure function so both halves — the streak rule and
+ * the threshold — are testable without arranging a 3 GB control plane.
+ *
+ * Only a run that REACHED THE END clears the streak. Any other abort (a lost
+ * lease, a bad credential) says nothing about memory, so it must not launder
+ * the streak back to zero: otherwise a CP alternating "already running" with a
+ * memory stand-down never reaches two and never reports that GC has stopped.
+ */
+export function memAbortPolicy(
+  prev: number, res: { ran: boolean; reason?: string },
+): { streak: number; alert: boolean } {
+  const isMem = !!res.reason?.startsWith(MEM_ABORT);
+  const streak = res.ran ? 0 : isMem ? prev + 1 : prev;
+  return { streak, alert: isMem && streak >= 2 };
+}
+
+let memAbort = { streak: 0, alert: false };
+
 type S3Cfg = { bucket: string; endpoint: string; access: string; secret: string; region: string; prefix: string };
 
 function s3Cfg(): S3Cfg | null {
@@ -296,6 +384,55 @@ async function serverSideCopy(cfg: S3Cfg, srcKey: string, dstKey: string): Promi
     throw new Error(`CopyObject 200 with no CopyObjectResult (error inside a 200): ${body.slice(0, 200)}`);
   }
   return { etag: normalizeEtag(body.match(/<ETag>([\s\S]*?)<\/ETag>/)?.[1]) };
+}
+
+/**
+ * Read one manifest body WITHOUT letting Bun's S3 client materialize it.
+ *
+ * `S3File.text()` retains its response body for the lifetime of the PROCESS.
+ * Not a JS-heap retention — the collector cannot see it and cannot free it.
+ *
+ * Isolated against a local S3 endpoint serving a 1.05 MB manifest, on Bun
+ * 1.3.14 (the version prod runs), 5,390 sequential reads — the fleet's current
+ * live-manifest count:
+ *
+ *   .text()               rss   23.8 MB -> 4942.0 MB   (+1.05 MB per read)
+ *   this function         rss   23.8 MB ->  143.1 MB   (flat from ~1,500 on)
+ *
+ * heapUsed stayed under 53 MB in BOTH — which is exactly why this was invisible
+ * for four days and read as "not a leak". It is the same signature prod showed
+ * at 04:36 on 2026-08-10, heapUsed falling 0.40 GB while rss rose 0.64 GB.
+ *
+ * Ruled out as the mechanism, same harness, same body:
+ *   - plain fetch() of the identical body: FLAT at 96.6 MB over 2,000 reads.
+ *     So it is not HTTP, not the socket pool, and not the JS strings.
+ *   - Bun.gc(true) every 250 reads:        still +1.05 MB per read.
+ *   - a fresh S3Client every 250 reads:    still +1.05 MB per read.
+ *     So it is neither collectable nor held by the client object — dropping the
+ *     client does not drop it. That is why this streams instead of batching.
+ *   - .arrayBuffer() (+1.12 MB) and .json() (+1.19 MB) retain the same way;
+ *     .stat() (no body) does not. It is the body materialization, not the call.
+ *
+ * The stream path is byte-identical and fail-closed identically — verified on
+ * 1.3.14 against the same endpoint: NoSuchKey and AccessDenied both throw the
+ * same S3Error here as they do from .text(), and a good object returns the same
+ * 1072012 characters. That matters more than the memory: an unreadable manifest
+ * MUST keep aborting the sweep, because a short live set deletes live chunks.
+ *
+ * getReader() rather than `for await`: the reader protocol is stable across Bun
+ * versions, and this runs on whatever the CP happens to be deployed with.
+ */
+export async function readManifestText(client: any, key: string): Promise<string> {
+  const reader = client.file(key).stream().getReader();
+  const dec = new TextDecoder();
+  let out = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    // stream:true so a multi-byte character split across two chunks survives.
+    out += dec.decode(value as Uint8Array, { stream: true });
+  }
+  return out + dec.decode();
 }
 
 // THE live-manifest set, shared by both sweeps. This used to exist twice —
@@ -567,7 +704,11 @@ export async function runCasChunkGc(opts: { dryRun: boolean }): Promise<CasGcRes
     renew.unref?.();
   }
   try {
-    return await runCasChunkGcInner(opts, t0);
+    const res = await runCasChunkGcInner(opts, t0);
+    // Dry runs classify without moving anything and are operator-triggered, so
+    // they are not evidence about the nightly sweep's health either way.
+    if (!opts.dryRun) memAbort = memAbortPolicy(memAbort.streak, res);
+    return res;
   } finally {
     if (!opts.dryRun) {
       if (renew) clearInterval(renew);
@@ -691,7 +832,19 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
   const defClient = makeClient(cfg);
   const clientFor = (bucket: string | null): any =>
     !bucket || bucket === cfg.bucket ? defClient : makeClient({ ...cfg, bucket });
-  for (const m of manifests) {
+  for (let i = 0; i < manifests.length; i++) {
+    const m = manifests[i]!;
+    // Every 100 manifests: ~54 cgroup reads across the whole phase, against a
+    // phase that issues 5,390 network GETs. The cost is not measurable and the
+    // check is what keeps a bad day from becoming an outage.
+    if (i > 0 && i % 100 === 0) {
+      const stop = sweepMemoryAbort(await readOwnMemory());
+      if (stop) {
+        return { ...base, liveManifests: manifests.length,
+          reason: `${stop} — stopped after ${i} of ${manifests.length} manifests, nothing deleted; next run retries`,
+          ms: Date.now() - t0 };
+      }
+    }
     // A manifest in ANOTHER region's bucket is not ours to read, and not ours
     // to protect: with region-local storage its chunks live in that bucket too,
     // so nothing it references can be in the prefix we delete from. Skip it and
@@ -701,7 +854,7 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
     if (m.bucket && m.bucket !== cfg.bucket) { otherBuckets.add(m.bucket); continue; }
     let text: string;
     try {
-      text = await clientFor(m.bucket).file(m.key).text();
+      text = await readManifestText(clientFor(m.bucket), m.key);
     } catch (e: any) {
       // A manifest in OUR OWN bucket that we cannot read still aborts: the live
       // set would be incomplete and we would delete chunks that are in use.
@@ -738,6 +891,16 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
   let token: string | undefined;
   try {
     do {
+      // Phase 3 runs for hours (prod: ~4.8 h over 4.98 M objects) at flat rss,
+      // so this is not guarding its own growth — it is guarding against the
+      // sweep still being here, holding its lease, while the REST of the CP
+      // walks toward the limit under load.
+      const stop = sweepMemoryAbort(await readOwnMemory());
+      if (stop) {
+        return { ...base, liveManifests: manifests.length, liveChunks: live.size, scanned,
+          reason: `${stop} — stopped after ${scanned} objects listed, nothing deleted; next run retries`,
+          ms: Date.now() - t0 };
+      }
       const page: any = await defClient.list({ prefix: chunkPrefix, maxKeys: 1000, continuationToken: token });
       const contents: any[] = page?.contents ?? [];
       for (const obj of contents) {
@@ -936,6 +1099,23 @@ function reportAbort(reason: string | undefined): void {
   const why = reason ?? 'unknown';
   if (BENIGN_ABORT.test(why)) {
     console.log(`[cas-gc-s3] sweep skipped: ${why}`);
+    return;
+  }
+  // Loud on the console every time — an operator reading logs should see that
+  // the sweep stood down and why. But a SINGLE stand-down is the contingency
+  // doing its job and recovering by itself, so it does not page.
+  if (why.startsWith(MEM_ABORT)) {
+    console.warn(`[cas-gc-s3] SWEEP STOOD DOWN ON MEMORY (${memAbort.streak} in a row, nothing deleted): ${why}`);
+    if (!memAbort.alert) return;
+    capabilityLost('cas.gc.memory',
+      `the S3 chunk sweep has aborted on memory pressure ${memAbort.streak} runs in a row and is `
+      + `reclaiming nothing: ${why}. One abort is self-healing — the next run retries the same `
+      + 'orphans — so two means it can no longer FINISH, and it will keep standing down nightly '
+      + 'until something changes. Check whether the control plane is carrying unrelated growth at '
+      + 'sweep time (the [mem] lines: heapUsed flat while rss climbs = native, not JS), and whether '
+      + 'the live-manifest count has outgrown the headroom. Dead chunks accumulate meanwhile; the '
+      + 'first visible symptom is the object-storage bill or a host disk filling, days later.',
+      { reason: why, consecutive: memAbort.streak });
     return;
   }
   // Separate fingerprint for the gate, because it is a different job. A gated
