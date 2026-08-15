@@ -2857,6 +2857,42 @@ func handle(ctx context.Context, c hostCommand) {
 			break
 		}
 
+		// A RESTORED IMAGE IS UNTRUSTED INPUT. Tar readability and file
+		// presence are not filesystem integrity, and until now that was the
+		// whole admission test.
+		//
+		// PROD 2026-08-15: this path extracted and booted a backup carrying
+		// ext4 metadata corruption. The guest logged 173 ext4 errors — first
+		// in ext4_lookup on inode 393672 — and a directory entry left with
+		// link count 0 made rename(2) return EUCLEAN inside the tenant's
+		// runtime. The guest readiness probe passed the whole time, because
+		// it asks the in-VM agent whether it is alive, not whether the
+		// filesystem underneath it is sound.
+		//
+		// startVM DOES call e2fsck, but only inside `if diskGb > 0` (the disk
+		// growth path), and restore passes diskGb=0 by design — so the check
+		// that exists could never fire on the one input that is genuinely
+		// foreign. Same shape as the layer-cache gate reading the wrong
+		// filesystem: a guard that cannot run where it is needed.
+		//
+		// fsckExt4 REPAIRS in place and accepts exit 0/1/2, so a recoverable
+		// image boots clean rather than being rejected; only uncorrected
+		// corruption and operational failures (4/8/16, or e2fsck failing to
+		// run at all) stop the restore. Check the STAGED file — startVM
+		// reflink-clones from it, so repairing here is what the guest boots.
+		//
+		// Cleanup policy on rejection: the staged image is removed and the
+		// e2fsck exit code plus bounded output travel in errorMessage. We do
+		// not retain multi-gigabyte forensic copies here — unreaped rejects
+		// would become a disk-pressure incident of their own; a quarantine
+		// dir needs its own retention reaper before it is safe to add.
+		if ferr := fsckExt4(stagedRootfs); ferr != nil {
+			_ = os.RemoveAll(stageDir)
+			errMsg = fmt.Sprintf("restore_from_backup: refusing to boot a damaged rootfs: %v", ferr)
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+			break
+		}
+
 		// Hand the rootfs into the vmdir at the path startVM expects, then
 		// cold-boot. startVM does its own reflink-clone of the template
 		// rootfs by default; we replace that with our own backup rootfs by
