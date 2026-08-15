@@ -12,7 +12,7 @@
 
 import { pgTable, text, integer, jsonb, timestamp, uniqueIndex, index } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
-import { bauthOrganization } from '../auth/schema';
+import { bauthOrganization, bauthUser } from '../auth/schema';
 
 // A deploy source is a tagged union. image + source (build-from-context) +
 // git (clone → Dockerfile if present, else nixpacks framework auto-detect).
@@ -106,4 +106,21 @@ export const gitConnections = pgTable('git_connections', {
   deletedAt: timestamp('deleted_at', { withTimezone: true }),
 }, (t) => ({
   orgIdx: index('git_connections_org_idx').on(t.orgId),
+  liveInstallationUniq: uniqueIndex('git_connections_live_installation_uniq')
+    .on(t.orgId, t.installationId)
+    .where(sql`${t.installationId} is not null and ${t.deletedAt} is null`),
+}));
+
+// One-time, short-lived CSRF states for the public GitHub App callback. Only a
+// SHA-256 digest is stored so a database read cannot recover a live callback
+// credential. Atomic consumedAt claiming makes replay fail across CP replicas.
+export const githubInstallStates = pgTable('github_install_states', {
+  stateHash: text('state_hash').primaryKey(),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id, { onDelete: 'cascade' }),
+  createdBy: text('created_by').references(() => bauthUser.id, { onDelete: 'set null' }),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  consumedAt: timestamp('consumed_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  liveIdx: index('github_install_states_live_idx').on(t.expiresAt),
 }));

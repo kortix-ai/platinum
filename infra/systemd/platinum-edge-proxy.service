@@ -26,8 +26,8 @@ WorkingDirectory=/opt/platinum/apps/edge
 #
 #   sudo install -d -m 0750 -o root -g root /etc/platinum
 #   sudo tee /etc/platinum/edge-proxy.env >/dev/null <<EOF
-#   DATABASE_URL=postgres://platinum_admin:CHANGE-ME@127.0.0.1:5432/platinum
 #   EDGE_HMAC_SECRET=$(openssl rand -hex 32)   # MUST match control plane
+#   CONTROL_PLANE_URL=https://api.example.com
 #   EDGE_PORT=80
 #   EOF
 #   sudo chmod 0600 /etc/platinum/edge-proxy.env

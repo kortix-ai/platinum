@@ -151,6 +151,8 @@ Each GitHub Environment supplies:
 | --- | --- | --- |
 | `CP_HOSTS` | variable | `alias=user@address` control-plane targets |
 | `CP_KNOWN_HOSTS` | variable | pinned SSH host keys |
+| `HOSTS` | variable | space-separated sandbox-host targets |
+| `HOSTS_KNOWN_HOSTS` | variable | pinned SSH host keys for every `HOSTS` target |
 | `DOTENV_PRIVATE_KEY` | secret | matching profile decryption key |
 | `PT_SMOKE_TOKEN` | secret | lane-specific authenticated smoke |
 | `CP_DEPLOY_SSH_KEY` | secret override | lane-specific deploy identity when needed |

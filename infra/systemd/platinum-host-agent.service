@@ -48,6 +48,7 @@ KillMode=process
 #   PT_S3_REGION=fr-par
 #   PT_S3_PREFIX=prod
 #   PT_L2_ISOLATION=enforce                  (audit|enforce, default audit)
+#   PT_EGRESS_GUARD_STRICT=0                 (emergency only; default is fail-closed)
 #     Layer-2 anti-spoof on the sandbox bridge. In `audit` it reports and does
 #     not drop, so a guest can forge another guest's source address. The egress
 #     proxy identifies tenants BY SOURCE ADDRESS and by nothing else, so a host

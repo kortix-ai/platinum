@@ -9,7 +9,7 @@
 // (extractPreviewToken from ./previewToken, imported by src/server.ts). Mint +
 // verify mirror apps/api/src/hmac.ts (CP mint) and src/server.ts verifyHmac
 // (edge verify) byte-for-byte, sharing one secret, so this exercises the full
-// mint→carry→verify path without booting Bun.serve or a DB.
+// mint→carry→verify path without booting Bun.serve.
 import { test, expect } from 'bun:test';
 import { extractPreviewToken } from './previewToken';
 

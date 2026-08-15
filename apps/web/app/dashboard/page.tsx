@@ -3530,8 +3530,6 @@ function TerminalPane({ sandbox, bare }) {
   const theme = React.useContext(ChartThemeCtx);
   const containerRef = React.useRef(null);
   const termRef = React.useRef(null);
-  const cleanupRef = React.useRef(null);
-  const resizeCleanupRef = React.useRef(null);
   const [status, setStatus] = useState('connecting');
 
   // Live theme swap — recolours the OPEN terminal on theme toggle, no reconnect.
@@ -3542,30 +3540,15 @@ function TerminalPane({ sandbox, bare }) {
   useEffect(() => {
     if (!sandbox || !containerRef.current) return;
     let term, ws;
+    let onContainerClick = null;
+    let onResize = null;
     let cancelled = false;
 
-    (async () => {
-      try {
-        // Load xterm from CDN on demand (keep first-render cheap). The fit addon
-        // used to be loaded alongside it; it is gone because the grid is pinned to
-        // the guest PTY's fixed 80×24 (see fitFixedGrid) and must never be fitted
-        // to the container.
-        if (!window.Terminal) {
-          await new Promise((res, rej) => {
-            const css = document.createElement('link');
-            css.rel = 'stylesheet';
-            css.href = 'https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.css';
-            document.head.appendChild(css);
-            const s1 = document.createElement('script');
-            s1.src = 'https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.js';
-            s1.onload = res;
-            s1.onerror = rej;
-            document.head.appendChild(s1);
-          });
-        }
-        if (cancelled) return;
-
-        term = new window.Terminal({
+    import('xterm').then(({ Terminal }) => {
+        if (cancelled || !containerRef.current) return;
+        // Load the repository-pinned package lazily. The grid is fixed at
+        // 80×24, so this pane does not need the fit addon.
+        term = new Terminal({
           fontFamily: 'JetBrains Mono, ui-monospace, Menlo, monospace',
           fontSize: 13,
           theme: theme === 'light' ? XTERM_LIGHT : XTERM_DARK,
@@ -3610,34 +3593,25 @@ function TerminalPane({ sandbox, bare }) {
         // Also re-focus on any click inside the container (e.g. after switching
         // browser tabs / modals).
         term.focus();
-        const onContainerClick = () => term.focus();
+        onContainerClick = () => term.focus();
         containerRef.current?.addEventListener('click', onContainerClick);
         // A window resize only rescales the font — the 80×24 grid is fixed, so
         // the two ends can never drift apart the way a fitted grid would.
-        const onResize = () => { try { fitFixedGrid(term, containerRef.current); } catch {} };
+        onResize = () => { try { fitFixedGrid(term, containerRef.current); } catch {} };
         window.addEventListener('resize', onResize);
-        // Hand listener handles up so the OUTER cleanup can remove them. The
-        // previous code returned them from inside the async IIFE — which is
-        // the IIFE's return value, not React's effect cleanup, so the
-        // listeners were leaking on every modal open.
-        cleanupRef.current = onContainerClick;
-        resizeCleanupRef.current = onResize;
-      } catch (e) {
-        setStatus('error: ' + (e?.message || e));
-      }
-    })();
+      }).catch((e) => {
+        if (!cancelled) setStatus('error: ' + (e?.message || e));
+      });
 
     return () => {
       cancelled = true;
       try { ws && ws.close(); } catch {}
       try { term && term.dispose(); } catch {}
       termRef.current = null;
-      if (resizeCleanupRef.current) window.removeEventListener('resize', resizeCleanupRef.current);
-      if (cleanupRef.current && containerRef.current) {
-        containerRef.current.removeEventListener('click', cleanupRef.current);
+      if (onResize) window.removeEventListener('resize', onResize);
+      if (onContainerClick && containerRef.current) {
+        containerRef.current.removeEventListener('click', onContainerClick);
       }
-      cleanupRef.current = null;
-      resizeCleanupRef.current = null;
     };
     // Keyed on id, NOT the object: the detail panel re-derives `sandbox` from
     // the 4 s list poll, so a new reference arrives every tick — depending on the

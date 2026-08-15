@@ -39,6 +39,7 @@ import (
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/recovery"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/regionalcache"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/s3"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/safearchive"
 )
 
 // agentVersion is stamped at build time via -ldflags "-X main.agentVersion=git:<sha>"
@@ -889,14 +890,14 @@ func main() {
 	// scripts only cover the window before the agent runs and after a reboot.
 	// Re-applied every 60s so it survives an operator's `nft flush ruleset`.
 	//
-	// FAIL-OPEN by default, deliberately: a host whose nft is broken keeps
-	// serving sandboxes (unprotected, loudly logged) rather than refusing every
-	// spawn fleet-wide. PT_EGRESS_GUARD_STRICT=1 inverts that and makes a
-	// startup failure fatal. Availability over security, chosen explicitly.
+	// Fail closed by default: a host whose nft boundary is broken must not join
+	// the schedulable fleet with metadata access exposed. An operator can set
+	// PT_EGRESS_GUARD_STRICT=0 only as an explicit emergency availability
+	// override while repairing the host.
 	if err := ensureEgressGuard(); err != nil {
 		log.Printf("[host-agent] ERROR egress guard not installed: %v", err)
-		if os.Getenv("PT_EGRESS_GUARD_STRICT") == "1" {
-			log.Fatalf("[host-agent] PT_EGRESS_GUARD_STRICT=1 and the egress guard failed to install")
+		if strings.TrimSpace(os.Getenv("PT_EGRESS_GUARD_STRICT")) != "0" {
+			log.Fatalf("[host-agent] refusing startup without the required egress guard (set PT_EGRESS_GUARD_STRICT=0 only for emergency rollback)")
 		}
 	}
 	go func() {
@@ -2112,6 +2113,22 @@ func handle(ctx context.Context, c hostCommand) {
 		errMsg      string
 		stateUpdate map[string]any
 	)
+	// Sandbox and snapshot identifiers become path components in many command
+	// handlers. Validate once at the dispatch boundary so a newly added handler
+	// cannot accidentally join `../` into a root-owned data path before checking.
+	var pathIDs struct {
+		SandboxID  string `json:"sandboxId"`
+		SnapshotID string `json:"snapshotId"`
+	}
+	_ = json.Unmarshal(c.Payload, &pathIDs)
+	if pathIDs.SandboxID != "" && !safePathComponent(pathIDs.SandboxID) {
+		errMsg = "invalid sandboxId path component"
+		goto completeCommand
+	}
+	if pathIDs.SnapshotID != "" && !safePathComponent(pathIDs.SnapshotID) {
+		errMsg = "invalid snapshotId path component"
+		goto completeCommand
+	}
 	switch c.Op {
 	case "sandbox.create":
 		var p struct {
@@ -2644,13 +2661,50 @@ func handle(ctx context.Context, c hostCommand) {
 			log.Printf("[host-agent] sandbox %s archive fetched from s3://%s/%s (%d bytes, %dms)",
 				p.SandboxID, s3Client.Bucket(), p.S3Key, n, time.Since(t0).Milliseconds())
 		}
-		_ = os.MkdirAll(filepath.Join(dataRoot, "vms"), 0755)
-		out, err := exec.Command("tar", "-I", "zstd -T0", "-xf", archPath, "-C", filepath.Join(dataRoot, "vms")).CombinedOutput()
-		if err != nil {
-			errMsg = fmt.Sprintf("unarchive tar: %v: %s", err, string(out))
+		if p.SandboxID == "" || strings.ContainsAny(p.SandboxID, "/\\") || p.SandboxID == "." || p.SandboxID == ".." {
+			errMsg = "unarchive: invalid sandbox id"
 			break
 		}
-		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
+		vmsDir := filepath.Join(dataRoot, "vms")
+		_ = os.MkdirAll(vmsDir, 0755)
+		stageDir, stageErr := os.MkdirTemp(vmsDir, ".unarchive-")
+		if stageErr != nil {
+			errMsg = fmt.Sprintf("unarchive staging: %v", stageErr)
+			break
+		}
+		archive, openErr := os.Open(archPath)
+		if openErr != nil {
+			_ = os.RemoveAll(stageDir)
+			errMsg = fmt.Sprintf("unarchive open: %v", openErr)
+			break
+		}
+		limits := safearchive.DefaultLimits()
+		limits.MaxExpandedBytes = 512 << 30
+		extractErr := safearchive.ExtractTarZstd(archive, stageDir, limits)
+		closeErr := archive.Close()
+		if extractErr != nil || closeErr != nil {
+			_ = os.RemoveAll(stageDir)
+			errMsg = fmt.Sprintf("unarchive extract: %v", errors.Join(extractErr, closeErr))
+			break
+		}
+		stagedJail := filepath.Join(stageDir, p.SandboxID)
+		if info, statErr := os.Lstat(stagedJail); statErr != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			_ = os.RemoveAll(stageDir)
+			errMsg = fmt.Sprintf("unarchive: archive does not contain sandbox directory %q", p.SandboxID)
+			break
+		}
+		jailDir := filepath.Join(vmsDir, p.SandboxID)
+		if _, statErr := os.Lstat(jailDir); !os.IsNotExist(statErr) {
+			_ = os.RemoveAll(stageDir)
+			errMsg = fmt.Sprintf("unarchive: destination already exists: %s", jailDir)
+			break
+		}
+		if renameErr := os.Rename(stagedJail, jailDir); renameErr != nil {
+			_ = os.RemoveAll(stageDir)
+			errMsg = fmt.Sprintf("unarchive install: %v", renameErr)
+			break
+		}
+		_ = os.RemoveAll(stageDir)
 		if !reserveStoppedIPFromJail(p.SandboxID, jailDir) {
 			// Expected when this address is already live/in-flight. The later
 			// sandbox.start refuses rather than double-allocating, and the CP can
@@ -2892,11 +2946,24 @@ func handle(ctx context.Context, c hostCommand) {
 			p.SandboxID, s3Client.Bucket(), p.S3Key, nb, time.Since(t0).Milliseconds())
 		// Extract into a staging dir so we can validate before swapping into
 		// the live jail. Tar contents: <id>.rootfs.ext4 + <id>.meta.json.
-		stageDir, _ := os.MkdirTemp(bkDir, "restore-")
-		out, err := exec.Command("tar", "-I", "zstd -T0", "-xf", bkPath, "-C", stageDir).CombinedOutput()
-		if err != nil {
+		stageDir, stageErr := os.MkdirTemp(bkDir, "restore-")
+		if stageErr != nil {
+			errMsg = fmt.Sprintf("restore_from_backup staging: %v", stageErr)
+			break
+		}
+		archive, openErr := os.Open(bkPath)
+		if openErr != nil {
 			_ = os.RemoveAll(stageDir)
-			errMsg = fmt.Sprintf("restore_from_backup tar: %v: %s", err, string(out))
+			errMsg = fmt.Sprintf("restore_from_backup open: %v", openErr)
+			break
+		}
+		limits := safearchive.DefaultLimits()
+		limits.MaxExpandedBytes = 512 << 30
+		extractErr := safearchive.ExtractTarZstd(archive, stageDir, limits)
+		closeErr := archive.Close()
+		if extractErr != nil || closeErr != nil {
+			_ = os.RemoveAll(stageDir)
+			errMsg = fmt.Sprintf("restore_from_backup extract: %v", errors.Join(extractErr, closeErr))
 			break
 		}
 		_ = os.Remove(bkPath)
@@ -3840,6 +3907,7 @@ func handle(ctx context.Context, c hostCommand) {
 		errMsg = "unknown op: " + c.Op
 	}
 
+completeCommand:
 	status := "done"
 	if errMsg != "" {
 		status = "failed"
@@ -3897,6 +3965,20 @@ func handle(ctx context.Context, c hostCommand) {
 	if cerr != nil {
 		log.Printf("[host-agent] complete LOST after retries cmd=%s op=%s: %v", c.ID, c.Op, cerr)
 	}
+}
+
+func safePathComponent(value string) bool {
+	if value == "" || len(value) > 128 || value == "." || value == ".." {
+		return false
+	}
+	for _, r := range value {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+			(r >= '0' && r <= '9') || r == '_' || r == '-' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // ───────────────────────── Cloud Hypervisor ─────────────────────────

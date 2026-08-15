@@ -7,6 +7,7 @@ import { and, eq, isNull, sql } from 'drizzle-orm';
 import { cfgNumber, K } from './config';
 import { resolveRegionToDatacenters } from './regions';
 import { SECRETS_WIRE_VERSION } from './orgSecrets/lease';
+import { postgresError } from './dbErrors';
 
 export type Placement = { hostId: string; vsockCid: number };
 
@@ -789,8 +790,9 @@ export async function releaseCapacity(hostId: string, cpu: number, ramMb: number
 // admin path, which skips that lock). The partial unique index is the arbiter;
 // the loser raises 23505 and must re-roll its cid rather than 500.
 export function isVsockCidCollision(e: any): boolean {
-  return e?.code === '23505'
-    && String(e?.constraint_name ?? e?.constraint ?? '').includes('host_vsock_cid');
+  const pg = postgresError(e);
+  return pg?.code === '23505'
+    && String(pg?.constraint_name ?? pg?.constraint ?? '').includes('host_vsock_cid');
 }
 
 // Allocate a vsock cid, run `write(cid)` to stamp it onto a row, and re-roll +

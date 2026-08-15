@@ -21,10 +21,8 @@ name: Deploy Hosts
 #   secret CP_DEPLOY_SSH_KEY  — deploy key (same key authorized on CP + all hosts;
 #                               Scaleway injects it as a project key on every host)
 # Targets are host PUBLIC IPs (the control-plane "roll" button passes
-# host.public_ip). Host keys are pinned at roll time via ssh-keyscan, so there
-# are NO per-host vars/aliases to maintain — a host is rollable the moment it
-# registers. (Replaced the old hardcoded pt-h1/pt-h2 aliases + HOST_PT_* vars,
-# which had silently gone missing and broke every non-waw-3 roll.)
+# host.public_ip). The selected GitHub Environment must pin their SSH host keys
+# in HOSTS_KNOWN_HOSTS; runtime keyscan is discovery, not authentication.
 
 on:
   push:
@@ -88,6 +86,7 @@ jobs:
         env:
           EXPLICIT_HOSTS: ${{ inputs.hosts }}
           ENVIRONMENT_HOSTS: ${{ vars.HOSTS }}
+          HOSTS_KNOWN_HOSTS: ${{ vars.HOSTS_KNOWN_HOSTS }}
           DEPLOY_KEY: ${{ secrets.CP_DEPLOY_SSH_KEY }}
         run: |
           hosts="$EXPLICIT_HOSTS"
@@ -97,6 +96,9 @@ jobs:
           }
           [ -n "$(printf %s "$DEPLOY_KEY" | tr -d '[:space:]')" ] || {
             echo "::error::CP_DEPLOY_SSH_KEY is empty"; exit 1;
+          }
+          [ -n "$(printf %s "$HOSTS_KNOWN_HOSTS" | tr -d '[:space:]')" ] || {
+            echo "::error::HOSTS_KNOWN_HOSTS is empty in the selected GitHub Environment"; exit 1;
           }
           echo "hosts=$hosts" >> "$GITHUB_OUTPUT"
           echo "targets: $hosts"
@@ -114,13 +116,7 @@ jobs:
             StrictHostKeyChecking yes
           EOF
           chmod 600 ~/.ssh/config
-          # Pin each target's host key at roll time (controlled, stable IPs).
-          # Replaces the hand-maintained HOSTS_KNOWN_HOSTS that rotted whenever a
-          # host was added/reimaged. StrictHostKeyChecking stays on, so a host
-          # whose key can't be scanned (down/unreachable) fails fast.
-          for h in $hosts; do
-            ssh-keyscan -T 10 -t ed25519 "$h" 2>/dev/null >> ~/.ssh/known_hosts || true
-          done
+          printf '%s\n' "$HOSTS_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/known_hosts
           # Fail before the expensive cross-compile and before rsync if a newly
           # provisioned host does not authorize the repository deploy key. The

@@ -30,6 +30,7 @@ const executeCalls: unknown[] = [];
 mock.module('./db/client', () => ({
   db: {
     select: () => ({ from: () => ({ where: () => ({ limit: async () => [] }) }) }),
+    insert: () => ({ values: (values: unknown) => ({ returning: async () => [values] }) }),
     execute: async (q: unknown) => { executeCalls.push(q); return []; },
   },
   sql: {},

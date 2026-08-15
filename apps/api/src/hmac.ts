@@ -2,11 +2,9 @@
 // Token format: base64url(payload).base64url(hmac)
 // Payload (compact JSON): {s: sandboxId, p: port, x: expiresAtUnix}
 
-const DEFAULT_SECRET = 'dev-hmac-secret-change-in-production-please';
-const SECRET = process.env.EDGE_HMAC_SECRET ?? DEFAULT_SECRET;
-if (process.env.PT_PRODUCTION === '1' && SECRET === DEFAULT_SECRET) {
-  throw new Error('refusing to start: EDGE_HMAC_SECRET is the dev default but PT_PRODUCTION=1 — generate a real secret (openssl rand -hex 32)');
-}
+import { requireEdgeSecret } from './edgeControlAuth';
+
+const SECRET = requireEdgeSecret();
 
 function b64url(buf: ArrayBuffer | Uint8Array): string {
   const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
@@ -18,6 +16,14 @@ async function hmac(payloadBytes: Uint8Array): Promise<Uint8Array> {
     { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
   const sig = await crypto.subtle.sign('HMAC', key, new Uint8Array(payloadBytes));
   return new Uint8Array(sig);
+}
+
+function fromB64url(value: string): Uint8Array {
+  if (!/^[A-Za-z0-9_-]+$/.test(value)) throw new Error('invalid base64url');
+  let padded = value.replace(/-/g, '+').replace(/_/g, '/');
+  while (padded.length % 4) padded += '=';
+  const raw = atob(padded);
+  return Uint8Array.from(raw, (c) => c.charCodeAt(0));
 }
 
 // Mint includes a per-(sandbox,port) generation `g` that the CP bumps every
@@ -32,7 +38,39 @@ export async function mintHmacToken(sandboxId: string, port: number, ttlSeconds:
   return `${b64url(payloadBytes)}.${b64url(sig)}`;
 }
 
-// Token verification lives on the HOST side (sandbox-edge proxy, Go). The
-// CP only mints — verification belongs at the request-path layer that knows
-// the sandbox's current port-generation. Keeping a TS verifier here would
-// invite drift from the canonical Go one.
+/**
+ * Verify a preview token before the CP returns a WebSocket 101. The host edge
+ * remains the final authorization point and additionally applies its revocation
+ * set; this check prevents missing, malformed, expired, cross-sandbox, and
+ * stale-generation credentials from receiving a premature successful upgrade.
+ */
+export async function verifyHmacToken(
+  token: string,
+  sandboxId: string,
+  port: number,
+  expectedGeneration = 0,
+): Promise<boolean> {
+  const parts = token.split('.');
+  if (parts.length !== 2) return false;
+  try {
+    const payloadBytes = fromB64url(parts[0]);
+    const sigBytes = fromB64url(parts[1]);
+    const key = await crypto.subtle.importKey(
+      'raw', new TextEncoder().encode(SECRET),
+      { name: 'HMAC', hash: 'SHA-256' }, false, ['verify'],
+    );
+    if (!(await crypto.subtle.verify(
+      'HMAC', key, new Uint8Array(sigBytes), new Uint8Array(payloadBytes),
+    ))) return false;
+    const payload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(payloadBytes));
+    return payload !== null
+      && typeof payload === 'object'
+      && payload.s === sandboxId
+      && payload.p === port
+      && (payload.g ?? 0) === expectedGeneration
+      && Number.isSafeInteger(payload.x)
+      && payload.x >= Math.floor(Date.now() / 1000);
+  } catch {
+    return false;
+  }
+}

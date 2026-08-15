@@ -26,12 +26,26 @@ export interface Client {
 
 const redact = (t?: string) => (t ? t.slice(0, 12) + '…' : '(none)');
 
+export function resolveClientUrl(base: string, path: string): URL {
+  const baseUrl = new URL(base);
+  if (!['http:', 'https:'].includes(baseUrl.protocol) || baseUrl.username || baseUrl.password) {
+    throw new Error('API URL must be credential-free HTTP(S)');
+  }
+  const absolute = /^[A-Za-z][A-Za-z0-9+.-]*:/.test(path) || path.startsWith('//') || path.startsWith('\\\\');
+  const url = new URL(absolute ? path : base + (path.startsWith('/') ? path : '/' + path), baseUrl);
+  if (url.origin !== baseUrl.origin) {
+    throw new Error(`request URL must stay on the same origin as the configured API (${baseUrl.origin})`);
+  }
+  if (url.username || url.password) throw new Error('request URL must not contain credentials');
+  return url;
+}
+
 export function makeClient(opts: { apiUrl: string; token?: string; debug?: boolean }): Client {
   const base = opts.apiUrl.replace(/\/+$/, '');
   const debug = opts.debug ?? !!process.env.PLATINUM_DEBUG;
 
   async function request(method: string, path: string, o: RequestOpts = {}) {
-    const url = new URL(/^https?:\/\//.test(path) ? path : base + (path.startsWith('/') ? path : '/' + path));
+    const url = resolveClientUrl(base, path);
     for (const [k, v] of Object.entries(o.query ?? {})) if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
     const headers: Record<string, string> = { 'user-agent': `platinum-cli/${VERSION}`, accept: o.raw === 'buffer' ? '*/*' : 'application/json' };
     if (opts.token) headers.authorization = `Bearer ${opts.token}`;

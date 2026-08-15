@@ -25,6 +25,7 @@ import { decrypt } from '../secrets';
 import { connectionToken } from './github';
 import type { AuthCtx } from '../auth';
 import type { AppSource, AppEnvValue } from './schema';
+import { healthProbeCommand } from './healthProbe';
 
 // Drive a mounted route in-process AS a given auth principal. Mirrors the
 // authMiddleware contract (sets c.get('auth')) without going over the wire.
@@ -178,22 +179,7 @@ async function bootVm(
 // perfectly healthy app.
 async function waitHealthy(sbxId: string, port: number, path: string, timeoutMs: number): Promise<boolean> {
   const { execInvm } = await import('../invmAgent');
-  const p = path.startsWith('/') ? path : '/' + path;
-  const url = `http://127.0.0.1:${port}${p}`;
-  const probe =
-    `if command -v curl >/dev/null 2>&1; then ` +
-    // -L: follow redirects so an app that 302s to /login or /setup still reports
-    // the final 2xx (common: grafana, wordpress, nextcloud, gitea).
-    `curl -sL --max-redirs 5 -o /dev/null -w '%{http_code}' --max-time 6 ${url} 2>/dev/null; ` +
-    `elif command -v wget >/dev/null 2>&1; then ` +
-    // busybox wget: -S writes the status line to stderr; grab the code.
-    `wget -T 5 -S -q -O /dev/null ${url} 2>&1 | awk '/HTTP\\//{c=$2} END{print c}'; ` +
-    `else ` +
-    // last resort: raw HTTP/1.0 GET over bash /dev/tcp, echo the status code.
-    `exec 3<>/dev/tcp/127.0.0.1/${port} 2>/dev/null && ` +
-    `printf 'GET ${p} HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\n\\r\\n' >&3 && ` +
-    `head -1 <&3 | awk '{print $2}'; fi`;
-  const cmd = ['sh', '-c', `${probe} 2>/dev/null || true`];
+  const cmd = healthProbeCommand(port, path);
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {

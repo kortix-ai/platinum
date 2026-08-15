@@ -11,6 +11,23 @@
 // Splitting it out means one definition, tested once, used everywhere.
 
 /**
+ * Drizzle wraps driver errors in DrizzleQueryError and exposes the original
+ * Postgres error through `cause`. Keep SQLSTATE/constraint decisions stable
+ * across ORM upgrades without matching error-message strings.
+ */
+export function postgresError(err: unknown): any {
+  let current: any = err;
+  const seen = new Set<unknown>();
+  for (let depth = 0; depth < 8 && current && typeof current === 'object'; depth++) {
+    if (typeof current.code === 'string') return current;
+    if (seen.has(current)) break;
+    seen.add(current);
+    current = current.cause;
+  }
+  return err as any;
+}
+
+/**
  * The connected node refuses writes: a standby in recovery, or
  * `default_transaction_read_only = on`. SELECTs keep succeeding, which is what
  * makes it so confusing in the logs — and why /health (a bare `select 1`) reads
@@ -23,7 +40,7 @@
  * "infrastructure, ignore".
  */
 export function isReadOnlyDbError(err: unknown): boolean {
-  const e = err as { code?: string; message?: string } | null | undefined;
+  const e = postgresError(err) as { code?: string; message?: string } | null | undefined;
   if (e?.code === '25006') return true;
   const m = String(e?.message ?? err ?? '').trim();
   return /^cannot execute [A-Z ]+ in a read-only transaction$/i.test(m);
@@ -35,7 +52,7 @@ export function isReadOnlyDbError(err: unknown): boolean {
  * idle connections and pooler episodes, not bugs.
  */
 export function isTransientDbConnectionError(err: unknown): boolean {
-  const e = err as { code?: string; message?: string } | null | undefined;
+  const e = postgresError(err) as { code?: string; message?: string } | null | undefined;
   const codes = ['CONNECTION_ENDED', 'CONNECTION_CLOSED', 'CONNECTION_DESTROYED', 'CONNECT_TIMEOUT'];
   if (e?.code && codes.includes(e.code)) return true;
   return new RegExp(`\\b(${codes.join('|')})\\b`).test(String(e?.message ?? err ?? ''));

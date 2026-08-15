@@ -28,6 +28,7 @@ jobs:
         env:
           EXPLICIT_HOSTS: ${{ inputs.hosts }}
           ENVIRONMENT_HOSTS: ${{ vars.HOSTS }}
+          HOSTS_KNOWN_HOSTS: ${{ vars.HOSTS_KNOWN_HOSTS }}
           DEPLOY_KEY: ${{ secrets.CP_DEPLOY_SSH_KEY }}
         run: |
           hosts="$EXPLICIT_HOSTS"
@@ -37,6 +38,9 @@ jobs:
           }
           [ -n "$(printf %s "$DEPLOY_KEY" | tr -d '[:space:]')" ] || {
             echo "::error::CP_DEPLOY_SSH_KEY is empty"; exit 1;
+          }
+          [ -n "$(printf %s "$HOSTS_KNOWN_HOSTS" | tr -d '[:space:]')" ] || {
+            echo "::error::HOSTS_KNOWN_HOSTS is empty in the selected GitHub Environment"; exit 1;
           }
           echo "hosts=$hosts" >> "$GITHUB_OUTPUT"
           mkdir -p ~/.ssh
@@ -51,9 +55,7 @@ jobs:
             StrictHostKeyChecking yes
           EOF
           chmod 600 ~/.ssh/config
-          for host in $hosts; do
-            ssh-keyscan -T 10 -t ed25519 "$host" 2>/dev/null >> ~/.ssh/known_hosts || true
-          done
+          printf '%s\n' "$HOSTS_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/known_hosts
 
       - name: Inspect host capability state

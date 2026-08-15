@@ -49,6 +49,10 @@ A_OUT=$(bun test $(tr '\n' ' ' < "$PLAIN_LIST") 2>&1)
 A_PASS=$(echo "$A_OUT" | grep -oE '^ [0-9]+ pass' | grep -oE '[0-9]+' | tail -1)
 A_FAIL=$(echo "$A_OUT" | grep -oE '^ [0-9]+ fail' | grep -oE '[0-9]+' | tail -1)
 echo "   pass=${A_PASS:-0} fail=${A_FAIL:-0}"
+if [ "${A_FAIL:-0}" -gt 0 ]; then
+  echo "   group A failures:"
+  echo "$A_OUT" | grep -E '^\(fail\)|^# Unhandled error' | sed 's/^/     /' || true
+fi
 
 echo "── group B: $(wc -l < "$MOCK_LIST" | tr -d ' ') files that call mock.module (one process each)"
 B_PASS=0; B_FAIL=0; B_FILES_FAILED=()

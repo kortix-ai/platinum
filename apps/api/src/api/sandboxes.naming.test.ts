@@ -190,7 +190,8 @@ test('create INSERT carries the name through', () => {
 });
 
 test('create has a 23505 backstop for the admin (no-advisory-lock) race', () => {
-  expect(SBX.includes("e?.code === '23505'")).toBe(true);
+  expect(SBX.includes("pg?.code === '23505'")).toBe(true);
+  expect(SBX).toContain('postgresError(e)');
   expect(SBX.includes('org_name')).toBe(true);
 });
 

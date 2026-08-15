@@ -1766,7 +1766,7 @@ export const leaderLease = pgTable('leader_lease', {
 // EXPERIMENTAL on-demand app deployment (flag flags.apps_enabled). Self-
 // contained module — re-exported here so drizzle-kit + migrate.ts see the
 // tables. Delete this line + the apps/ dir + the 00NN_apps migration to remove.
-export { apps, appDeployments } from '../apps/schema';
+export { apps, appDeployments, gitConnections, githubInstallStates } from '../apps/schema';
 
 // Org secrets (design v2). Same self-contained shape as apps/schema.ts above.
 //

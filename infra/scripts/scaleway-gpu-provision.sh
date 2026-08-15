@@ -98,18 +98,25 @@ HTOK=$(curl -fsS -X POST -H "Authorization: Bearer $PT_ADMIN_TOKEN" -H "Content-
   -d "{\"label\":\"$NAME\",\"region\":\"${ZONE%-*}\",\"ttl_seconds\":3600}" \
   "$PT_API_URL/v1/admin/hosts/bootstrap-tokens" |
   python3 -c 'import json,sys;print(json.load(sys.stdin)["token_returned_once"])')
-echo "  bootstrap_token=$HTOK"
+[[ "$HTOK" =~ ^htok_[A-Za-z0-9_-]+$ ]] || { echo "invalid bootstrap token response" >&2; exit 1; }
+umask 077
+HTOK_FILE=$(mktemp "${TMPDIR:-/tmp}/platinum-gpu-bootstrap.XXXXXX")
+printf '%s\n' "$HTOK" > "$HTOK_FILE"
+HTOK=''
 
 cat <<EOF
 
 ────────────────────────────────────────────────────────────
 GPU instance live: $NAME ($COMMERCIAL_TYPE) @ $PUBLIC_IP
-server_id=$SRV  bootstrap_token=$HTOK
+server_id=$SRV
+one-time bootstrap token saved mode 0600 at: $HTOK_FILE
 
 Next steps (manual, until host-agent install is wired here):
   1. ssh root@$PUBLIC_IP
   2. rsync /opt/platinum from another host or 'git clone' if repo is public
-  3. Run infra/scripts/scaleway-gpu-host-install.sh <bootstrap_token>
+  3. Securely stream the token over SSH (it never appears in argv or logs):
+     ssh root@$PUBLIC_IP 'cd /opt/platinum && infra/scripts/scaleway-gpu-host-install.sh --token-stdin' < '$HTOK_FILE'
+     rm -f '$HTOK_FILE' after registration succeeds
      OR follow DEPLOY.md → 'GPU support (VFIO passthrough)'
 
 ⚠ KNOWN LIMITATION: Scaleway Instance L4/L40S/H100 do NOT expose IOMMU

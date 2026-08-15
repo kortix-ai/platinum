@@ -195,6 +195,9 @@ jobs:
           --health-retries 10
     env:
       DATABASE_URL: postgres://platinum:platinum@localhost:5432/platinum_test
+      # Disposable route-spec server only. Runtime environments must provide an
+      # independently generated secret; this fixed CI value carries no authority.
+      EDGE_HMAC_SECRET: route-coverage-ci-only-not-a-runtime-secret
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2

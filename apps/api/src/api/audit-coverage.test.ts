@@ -54,6 +54,7 @@ const EXEMPT: Record<string, string> = {
   // mutates nothing; a row per recovery batch would bury the log for a
   // credentialless read the host could equally have made 256 times as a GET.
   'hosts.ts:POST:/:id/egress-policies': 'machine channel — read-only batch fetch, mutates nothing',
+  'edgeControl.ts:POST:/token-revocations/check': 'machine channel — read-only credential revocation check',
 
   // ── Per-operation data-plane I/O inside a sandbox. A busy box does thousands
   // of file ops; auditing each would bury the control-plane events. This is the
@@ -84,6 +85,7 @@ const AUDITED_VIA_HELPER: Record<string, string> = {
   'apps.ts:POST:/:id/start': 'appSbxOp → audit(app.start)',
   'apps.ts:POST:/:id/stop': 'appSbxOp → audit(app.stop)',
   'apps.ts:POST:/:id/restart': 'appSbxOp → audit(app.restart)',
+  'edgeControl.ts:POST:/sandboxes/:id/resume': 'server callback dispatches the normal audited sandbox.resume route',
 };
 
 /** The remaining gap. EMPTY as of 2026-07-30 — every mutating route in this

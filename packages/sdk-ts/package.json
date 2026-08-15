@@ -38,5 +38,9 @@
     "@types/node": "^22",
     "openapi-typescript": "7.13.0",
     "typescript": "^5.7.2"
+  },
+  "overrides": {
+    "brace-expansion": "2.1.4",
+    "js-yaml": "4.3.1"
   }
 }

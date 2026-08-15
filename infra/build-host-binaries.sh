@@ -29,7 +29,7 @@ docker run --rm \
   -e GOCACHE=/tmp/gocache -e GOPATH=/tmp/go \
   -e VERSION="$VERSION" \
   -e CGO_ENABLED=0 -e GOOS=linux -e GOARCH=amd64 \
-  golang:1.22 bash -euo pipefail -c '
+  golang:1.26.6 bash -euo pipefail -c '
     git config --global --add safe.directory /src || true
     cd hosts/host-agent && go build -buildvcs=false -ldflags="-s -w -X main.agentVersion=${VERSION}" -o /out/host-agent ./cmd/host-agent
     cd /src/hosts/host-agent && go build -buildvcs=false -ldflags="-s -w -X main.agentVersion=${VERSION}" -o /out/cache-agent ./cmd/cache-agent

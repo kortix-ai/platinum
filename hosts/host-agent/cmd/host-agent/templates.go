@@ -21,7 +21,6 @@ import (
 	"encoding/base64"
 	"fmt"
 	"log"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,7 +29,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/buildsafe"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/safearchive"
 )
 
 // redactSecrets best-effort masks credentials that podman / docker / git
@@ -516,15 +517,13 @@ func specToDockerfile(baseImage string, steps []map[string]any, entrypoint, ctxD
 func finishSpecBuild(templateID, name, dockerfile, work, entrypoint, kernelModuleProfile string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	localTag := "aec-build/" + name + ":" + ulidShort()
 	log.Printf("[host-agent] spec-build: podman build -t %s (workdir %s)", localTag, work)
-	// --network=host: a build only needs outbound internet (apt/pip/npm), never an
-	// isolated netns. Routing RUN steps through the host net skips netavark's
-	// per-build bridge setup, which under netavark 1.4.0 intermittently races on
-	// its iptables/nft chains ("Chain already exists") and fails the whole build —
-	// a transient host glitch that then sticks as a cached build_failed template.
+	// Build steps need outbound package access, but must never share the host
+	// network namespace: a Dockerfile is organization-controlled input and can
+	// otherwise reach host-local control services and cloud metadata directly.
 	// Idle-class I/O (see lowPrioBuildCommand): podman's layer extraction + overlay
 	// writes must not starve a co-resident guest boot's disk I/O.
 	ensurePodmanShortNames() // short-name FROM must resolve; see registries.go
-	args := maybeSudo(append([]string{"podman", "build", "--network=host"}, append(podmanCgroupParentArgs(), "-t", localTag, "--no-cache=false", work)...))
+	args := maybeSudo(append([]string{"podman", "build", "--network=bridge"}, append(podmanCgroupParentArgs(), "-t", localTag, "--no-cache=false", work)...))
 	sink := buildLogSink(templateID)
 	bcmd := lowPrioBuildCommand(args...)
 	bout, berr := runLowPrioBuildTemplate(templateID, sink, bcmd)
@@ -619,21 +618,33 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 		return "", err
 	}
 	sink := buildLogSink(templateID)
-	// Idle-class I/O: extracting a large build context (baked binaries) is heavy
-	// disk write that must not starve a co-resident guest boot (lowPrioBuildCommand).
-	if out, err := runLowPrioBuildTemplate(templateID, sink, lowPrioBuildCommand("tar", "-xzf", tarPath, "-C", ctxDir)); err != nil {
-		return string(out), fmt.Errorf("extract build context: %w: %s", err, out)
+	archive, err := os.Open(tarPath)
+	if err != nil {
+		return "", fmt.Errorf("open build context: %w", err)
+	}
+	limits := safearchive.DefaultLimits()
+	limits.MaxExpandedBytes = 128 << 30
+	if err := safearchive.ExtractTarGzip(archive, ctxDir, limits); err != nil {
+		_ = archive.Close()
+		return "", fmt.Errorf("extract build context: %w", err)
+	}
+	if err := archive.Close(); err != nil {
+		return "", fmt.Errorf("close build context: %w", err)
 	}
 
 	df := dockerfile
 	if df == "" {
 		df = "Dockerfile"
 	}
+	dfPath, err := buildsafe.ResolveFile(ctxDir, df)
+	if err != nil {
+		return "", fmt.Errorf("invalid Dockerfile path: %w", err)
+	}
 
 	// buildah 1.33 (podman 4.9.3, newest on noble) cannot parse Dockerfile
 	// heredocs; expand them into real context files first. No-op when the
 	// Dockerfile has none. See heredoc.go.
-	if n, e := expandHeredocs(filepath.Join(ctxDir, df), ctxDir); e != nil {
+	if n, e := expandHeredocs(dfPath, ctxDir); e != nil {
 		return "", fmt.Errorf("dockerfile heredoc: %w", e)
 	} else if n {
 		log.Printf("[host-agent] context-build: expanded Dockerfile heredocs for %s", templateID)
@@ -646,7 +657,7 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	// host net — see spec-build (avoids netavark chain race). idle I/O class via
 	// lowPrioBuildCommand → the build's disk I/O never starves a guest boot.
 	ensurePodmanShortNames() // short-name FROM must resolve; see registries.go
-	bargs := maybeSudo(append([]string{"podman", "build", "--network=host"}, append(podmanCgroupParentArgs(), "-t", localTag, "-f", filepath.Join(ctxDir, df), ctxDir)...))
+	bargs := maybeSudo(append([]string{"podman", "build", "--network=bridge"}, append(podmanCgroupParentArgs(), "-t", localTag, "-f", dfPath, ctxDir)...))
 	bcmd := lowPrioBuildCommand(bargs...)
 	bout, berr := runLowPrioBuildTemplate(templateID, sink, bcmd)
 	logs := redactSecrets("---- podman build ----\n" + string(bout))
@@ -717,10 +728,14 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 	}
 	defer os.RemoveAll(work)
 
-	// PRIVATE repos: inject the token as an x-access-token basic-auth user into
-	// the clone URL. cloneURL carries the secret and must NEVER be logged; we log
-	// only the original `repo`. redact() also scrubs the raw token from git output.
-	cloneURL := repo
+	extraHosts := strings.Split(os.Getenv("PT_GIT_ALLOWED_HOSTS"), ",")
+	target, targetErr := buildsafe.ValidateGitURL(ctx, repo, extraHosts, nil)
+	if targetErr != nil {
+		return "", fmt.Errorf("unsafe git repository URL: %w", targetErr)
+	}
+	if token != "" && target.Host != "github.com" {
+		return "", fmt.Errorf("a GitHub connection token cannot be sent to git host %q", target.Host)
+	}
 	redact := func(s string) string {
 		s = redactSecrets(s)
 		if token != "" {
@@ -728,44 +743,42 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 		}
 		return s
 	}
-	if token != "" {
-		if u, perr := url.Parse(repo); perr == nil && (u.Scheme == "https" || u.Scheme == "http") {
-			u.User = url.UserPassword("x-access-token", token)
-			cloneURL = u.String()
-		}
-	}
-
 	// 1. Shallow single-branch clone. ref empty → the repo's default branch.
 	repoDir := filepath.Join(work, "repo")
-	cloneArgs := []string{"git", "clone", "--depth", "1", "--single-branch"}
+	cloneArgs := []string{
+		"git",
+		"-c", "http.followRedirects=false",
+		"-c", "http.curloptResolve=" + target.CurlResolve(),
+		"clone", "--depth", "1", "--single-branch",
+	}
 	if ref != "" {
 		cloneArgs = append(cloneArgs, "--branch", ref)
 	}
-	cloneArgs = append(cloneArgs, cloneURL, repoDir)
+	cloneArgs = append(cloneArgs, target.URL.String(), repoDir)
 	sink := buildLogSink(templateID)
 	// GIT_TERMINAL_PROMPT=0: never hang waiting for credentials on a private repo.
+	// GIT_ASKPASS keeps the token out of argv and out of .git/config.
 	ccmd := lowPrioBuildCommand(cloneArgs...)
 	ccmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	if token != "" {
+		askpass := filepath.Join(work, "git-askpass")
+		askpassScript := "#!/bin/sh\ncase \"$1\" in\n  *Username*) printf '%s\\n' x-access-token ;;\n  *Password*) printf '%s\\n' \"$PT_GIT_PASSWORD\" ;;\n  *) exit 1 ;;\nesac\n"
+		if err := os.WriteFile(askpass, []byte(askpassScript), 0o700); err != nil {
+			return "", fmt.Errorf("create git credential helper: %w", err)
+		}
+		ccmd.Env = append(ccmd.Env, "GIT_ASKPASS="+askpass, "PT_GIT_PASSWORD="+token)
+	}
 	cout, cerr := runLowPrioBuildTemplate(templateID, sink, ccmd)
 	logs := redact("---- git clone (" + repo + ") ----\n" + string(cout))
 	if cerr != nil {
 		return logs, fmt.Errorf("git clone failed (private repo without/with a bad token, or ref missing): %w", cerr)
 	}
-	if token != "" {
-		// Scrub the token from the clone's stored remote so it can't leak into the
-		// build context / image (.git/config would otherwise embed the authed URL).
-		_, _ = runLowPrioBuild(lowPrioBuildCommand("git", "-C", repoDir, "remote", "set-url", "origin", repo))
-	}
-
 	// Build context = repo root, or a subdir for monorepos. Guard against ../ escape.
 	appDir := repoDir
 	if subdir != "" {
-		appDir = filepath.Join(repoDir, subdir)
-		if rel, rerr := filepath.Rel(repoDir, appDir); rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return logs, fmt.Errorf("subdir escapes repo: %s", subdir)
-		}
-		if st, serr := os.Stat(appDir); serr != nil || !st.IsDir() {
-			return logs, fmt.Errorf("subdir not found in repo: %s", subdir)
+		appDir, err = buildsafe.ResolveDirectory(repoDir, subdir)
+		if err != nil {
+			return logs, fmt.Errorf("invalid repo subdir %q: %w", subdir, err)
 		}
 	}
 
@@ -775,14 +788,17 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 	if df == "" {
 		df = "Dockerfile"
 	}
-	dfPath := filepath.Join(appDir, df)
+	dfPath, dockerfileExists, pathErr := buildsafe.ResolveOptionalFile(appDir, df)
+	if pathErr != nil {
+		return logs, fmt.Errorf("invalid Dockerfile path: %w", pathErr)
+	}
 	// A repo-provided Dockerfile in a monorepo SUBDIR almost always references
 	// paths from the REPO ROOT (e.g. `COPY apps/web/.next/standalone ./`, `COPY
 	// LICENSE /`), the way `docker build -f apps/web/Dockerfile .` works. So a
 	// repo Dockerfile builds with the repo ROOT as context; only nixpacks (which
 	// scopes to the app dir + emits .nixpacks/ there) builds from the subdir.
 	buildCtx := repoDir
-	if _, serr := os.Stat(dfPath); serr != nil {
+	if !dockerfileExists {
 		nixpacks, nerr := exec.LookPath("nixpacks")
 		if nerr != nil {
 			return logs, fmt.Errorf("no %s found in the repo and nixpacks is not installed on this host", df)
@@ -796,8 +812,9 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 		}
 		dfPath = filepath.Join(appDir, ".nixpacks", "Dockerfile")
 		buildCtx = appDir
-		if _, e := os.Stat(dfPath); e != nil {
-			return logs, fmt.Errorf("nixpacks produced no Dockerfile")
+		dfPath, pathErr = buildsafe.ResolveFile(appDir, ".nixpacks/Dockerfile")
+		if pathErr != nil {
+			return logs, fmt.Errorf("nixpacks produced no safe Dockerfile: %w", pathErr)
 		}
 	}
 
@@ -814,7 +831,7 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 	localTag := "aec-build/" + name + ":" + ulidShort()
 	log.Printf("[host-agent] git-build: podman build -t %s -f %s (ctx %s)", localTag, dfPath, buildCtx)
 	ensurePodmanShortNames() // short-name FROM must resolve; see registries.go
-	bargs := maybeSudo(append([]string{"podman", "build", "--network=host"}, append(podmanCgroupParentArgs(), "-t", localTag, "-f", dfPath, buildCtx)...))
+	bargs := maybeSudo(append([]string{"podman", "build", "--network=bridge"}, append(podmanCgroupParentArgs(), "-t", localTag, "-f", dfPath, buildCtx)...))
 	bout, berr := runLowPrioBuildTemplate(templateID, sink, lowPrioBuildCommand(bargs...))
 	logs += "\n---- podman build ----\n" + redactSecrets(string(bout))
 	if berr != nil {

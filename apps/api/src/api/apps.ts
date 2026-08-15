@@ -15,10 +15,10 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { ulid } from 'ulid';
-import { eq, and, desc, sql as sqlExpr } from 'drizzle-orm';
+import { eq, and, desc, gt, isNull, sql as sqlExpr } from 'drizzle-orm';
 import { db } from '../db/client';
 import { createHmac, timingSafeEqual } from 'crypto';
-import { apps, appDeployments, gitConnections } from '../apps/schema';
+import { apps, appDeployments, gitConnections, githubInstallStates } from '../apps/schema';
 import { sandboxes, templates } from '../db/schema';
 import type { AppSource, AppEnvValue } from '../apps/schema';
 import { appsEnabled, orgMaxApps, cfgBool, cfgString, K } from '../config';
@@ -28,6 +28,10 @@ import { audit as writeAudit } from '../audit';
 import { orgScope } from './_helpers';
 import { deploy } from '../apps/rollout';
 import type { AuthCtx } from '../auth';
+import { githubInstallStateHash, newGithubInstallState } from '../apps/githubInstallState';
+import { readBoundedBody } from './stripeWebhook';
+import { postgresError } from '../dbErrors';
+import { HealthPathZ } from '../apps/healthProbe';
 
 // ── source union. image requires a PINNED ref (no :latest etc.); the template
 // build rejects floating tags too, but we surface it as a clean app error. ──
@@ -72,16 +76,8 @@ function maskConnection(c: typeof gitConnections.$inferSelect) {
   return { id: c.id, provider: c.provider, kind: c.kind, name: c.name, account_login: c.accountLogin, installation_id: c.installationId, created_at: c.createdAt };
 }
 
-// Signed CSRF state binding a GitHub App install to the initiating org.
-const CONNECT_SECRET = process.env.EDGE_HINT_SECRET || process.env.ADMIN_TOKEN || 'pt-app-connect-dev';
-function signState(orgId: string): string {
-  return `${orgId}.${createHmac('sha256', CONNECT_SECRET).update('gh-connect:' + orgId).digest('hex').slice(0, 24)}`;
-}
-function verifyState(state: string): string | null {
-  const i = state.lastIndexOf('.');
-  if (i < 0) return null;
-  const orgId = state.slice(0, i);
-  return signState(orgId) === state ? orgId : null;
+function canManageGitConnections(auth: AuthCtx): boolean {
+  return auth.role === 'admin' || auth.orgRole === 'owner' || auth.orgRole === 'admin';
 }
 
 // PUBLIC — GitHub redirects here after a user installs the App. Stores an
@@ -89,26 +85,38 @@ function verifyState(state: string): string | null {
 // tiny self-closing page (the FE opened this in a popup + polls /connections).
 export async function handleGithubCallback(c: any): Promise<Response> {
   if (!cfgBool(K.APPS_ENABLED) || !githubAppConfigured()) return c.text('not found', 404);
+  const state = c.req.query('state') || '';
   const installationId = Number(c.req.query('installation_id') || 0);
-  const orgId = verifyState(c.req.query('state') || '');
   const setup = c.req.query('setup_action') || '';
+  if (!/^[A-Za-z0-9_-]{43}$/.test(state)) return c.html('<p>Invalid or expired install callback.</p>', 400);
+  const now = new Date();
+  const [claim] = await db.update(githubInstallStates)
+    .set({ consumedAt: now })
+    .where(and(
+      eq(githubInstallStates.stateHash, githubInstallStateHash(state)),
+      isNull(githubInstallStates.consumedAt),
+      gt(githubInstallStates.expiresAt, now),
+    ))
+    .returning({ orgId: githubInstallStates.orgId, createdBy: githubInstallStates.createdBy });
+  if (!claim) return c.html('<p>Invalid or expired install callback.</p>', 400);
   if (setup === 'request') return c.html('<p>Install requested — an org owner must approve it. You can close this window.</p><script>window.close()</script>');
-  if (!orgId || !installationId) return c.html('<p>Invalid install callback.</p>', 400);
+  if (!Number.isSafeInteger(installationId) || installationId <= 0) return c.html('<p>Invalid install callback.</p>', 400);
   // Best-effort: an org-scoped OAuth code proves the installer; we also resolve
   // the installation account for display. installation_id alone is spoofable, so
   // we only ever bind it to the org from the SIGNED state (not a query param).
   const code = c.req.query('code') || '';
   if (code) await exchangeOAuthCode(code).catch(() => null);
   const acct = await installationAccount(installationId).catch(() => null);
+  if (!acct) return c.html('<p>This installation is not accessible to the configured GitHub App.</p>', 400);
   // One connection per (org, installation) — reuse if it already exists.
   const [existing] = await db.select().from(gitConnections)
-    .where(and(eq(gitConnections.orgId, orgId), eq(gitConnections.installationId, installationId), sqlExpr`${gitConnections.deletedAt} IS NULL`)).limit(1);
+    .where(and(eq(gitConnections.orgId, claim.orgId), eq(gitConnections.installationId, installationId), sqlExpr`${gitConnections.deletedAt} IS NULL`)).limit(1);
   if (!existing) {
     await db.insert(gitConnections).values({
-      id: `gc_${ulid()}`, orgId, provider: 'github', kind: 'github_app_installation',
+      id: `gc_${ulid()}`, orgId: claim.orgId, provider: 'github', kind: 'github_app_installation',
       name: acct?.login ? `${acct.login} · GitHub` : 'GitHub', accountLogin: acct?.login ?? null,
-      installationId, tokenEnc: null, createdBy: null,
-    });
+      installationId, tokenEnc: null, createdBy: claim.createdBy,
+    }).onConflictDoNothing();
   }
   return c.html('<p>✓ GitHub connected. You can close this window.</p><script>setTimeout(()=>window.close(),400)</script>');
 }
@@ -190,7 +198,13 @@ export async function handleGitPush(c: any): Promise<Response> {
   const id = c.req.param('id');
   const [app] = await db.select().from(apps).where(and(eq(apps.id, id), sqlExpr`${apps.deletedAt} IS NULL`)).limit(1);
   if (!app || (app.source as AppSource)?.kind !== 'git') return c.json({ error: 'no such app', code: 'not_found' }, 404);
-  const raw = await c.req.text();
+  const read = await readBoundedBody(c);
+  if (!read.ok) {
+    return read.tooLarge
+      ? c.json({ error: 'webhook payload too large' }, 413)
+      : c.json({ error: `could not read webhook payload: ${read.reason}` }, 400);
+  }
+  const raw = read.payload;
   const sig = c.req.header('x-hub-signature-256') || '';
   const expected = 'sha256=' + createHmac('sha256', gitWebhookSecret(app.id)).update(raw).digest('hex');
   const a = Buffer.from(sig), b = Buffer.from(expected);
@@ -198,7 +212,7 @@ export async function handleGitPush(c: any): Promise<Response> {
   const event = c.req.header('x-github-event') || 'push';
   if (event === 'ping') return c.json({ ok: true, pong: true });
   if (event !== 'push') return c.json({ ok: true, ignored: event });
-  let payload: any = {}; try { payload = JSON.parse(raw); } catch { /* tolerate */ }
+  let payload: any = {}; try { payload = JSON.parse(raw.toString('utf8')); } catch { /* tolerate */ }
   const branch = String(payload.ref || '').replace('refs/heads/', '');
   const wantRef = (app.source as any).ref || '';
   if (wantRef && branch && branch !== wantRef) return c.json({ ok: true, ignored: `branch ${branch}` });
@@ -239,7 +253,7 @@ const CreateBody = z.object({
   name: z.string().max(128).optional(),
   source: SourceZ.optional(),
   port: z.number().int().min(1).max(65535),
-  health_path: z.string().min(1).max(512).default('/'),
+  health_path: HealthPathZ.default('/'),
   build_env: EnvInZ.optional(),
   runtime_env: EnvInZ.optional(),
   cpu: z.number().int().min(1).max(16).optional(),
@@ -306,7 +320,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         state: 'created', createdBy: auth.userId ?? null,
       });
     } catch (e: any) {
-      if (e?.code === '23505') return c.json({ error: `slug '${body.slug}' already in use in this org`, code: 'slug_taken' }, 409);
+      if (postgresError(e)?.code === '23505') return c.json({ error: `slug '${body.slug}' already in use in this org`, code: 'slug_taken' }, 409);
       throw e;
     }
     await audit(auth, 'app.create', id, c);
@@ -342,6 +356,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/connections', async (c) => {
     const g = gate(c); if (g) return g;
     const auth = c.get('auth');
+    if (!canManageGitConnections(auth)) return c.json({ error: 'org owner or admin required' }, 403);
     const body = z.object({
       name: z.string().max(128).optional(),
       token: z.string().min(1).max(512),          // PAT (fine-grained github_pat_ or classic ghp_)
@@ -373,6 +388,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .delete('/connections/:cid', async (c) => {
     const g = gate(c); if (g) return g;
     const auth = c.get('auth');
+    if (!canManageGitConnections(auth)) return c.json({ error: 'org owner or admin required' }, 403);
     const cid = c.req.param('cid');
     const [conn] = await db.select().from(gitConnections).where(and(eq(gitConnections.id, cid), orgScope(auth, gitConnections))).limit(1);
     if (!conn) return c.json({ error: 'connection not found' }, 404);
@@ -399,8 +415,16 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/github/install', async (c) => {
     const g = gate(c); if (g) return g;
     const auth = c.get('auth');
+    if (!canManageGitConnections(auth)) return c.json({ error: 'org owner or admin required' }, 403);
     if (!githubAppConfigured() || !githubAppSlug()) return c.json({ error: 'GitHub App not configured on this instance', code: 'github_app_unconfigured' }, 400);
-    const url = `https://github.com/apps/${githubAppSlug()}/installations/new?state=${encodeURIComponent(signState(auth.orgId))}`;
+    const state = newGithubInstallState();
+    await db.insert(githubInstallStates).values({
+      stateHash: githubInstallStateHash(state),
+      orgId: auth.orgId,
+      createdBy: auth.userId ?? null,
+      expiresAt: new Date(Date.now() + 10 * 60_000),
+    });
+    const url = `https://github.com/apps/${githubAppSlug()}/installations/new?state=${encodeURIComponent(state)}`;
     return c.json({ url });
   })
 
@@ -425,7 +449,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       name: z.string().max(128).nullable().optional(),
       runtime_env: EnvInZ.optional(),
       build_env: EnvInZ.optional(),
-      health_path: z.string().min(1).max(512).optional(),
+      health_path: HealthPathZ.optional(),
       cpu: z.number().int().min(1).max(16).nullable().optional(),
       ram_mb: z.number().int().min(128).max(32768).nullable().optional(),
       disk_gb: z.number().int().min(1).max(100).nullable().optional(),

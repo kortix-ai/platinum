@@ -16,7 +16,17 @@
 // from these; the legacy tables are kept only so that `api_keys.user_id` FKs
 // don't break until we cut over the API-key plugin (next phase).
 
-import { pgTable, text, jsonb, timestamp, boolean, index, customType } from 'drizzle-orm/pg-core';
+import {
+  pgTable,
+  text,
+  jsonb,
+  timestamp,
+  boolean,
+  integer,
+  index,
+  uniqueIndex,
+  customType,
+} from 'drizzle-orm/pg-core';
 
 // Postgres bytea ↔ Node Buffer. Drizzle pg-core has no native bytea type, so
 // map it: raw bytes on disk/wire (no base64 33% inflation), Buffer in JS.
@@ -79,6 +89,7 @@ export const bauthSession = pgTable('bauth_session', {
 
 export const bauthAccount = pgTable('bauth_account', {
   id:                     text('id').primaryKey(),
+  issuer:                 text('issuer').notNull().default(''),
   userId:                 text('user_id').notNull().references(() => bauthUser.id, { onDelete: 'cascade' }),
   accountId:              text('account_id').notNull(),
   providerId:             text('provider_id').notNull(),
@@ -136,6 +147,7 @@ export const bauthInvitation = pgTable('bauth_invitation', {
   role:           text('role'),
   status:         text('status').notNull().default('pending'), // 'pending' | 'accepted' | 'rejected' | 'cancelled'
   expiresAt:      timestamp('expires_at', { withTimezone: true }).notNull(),
+  createdAt:      timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   inviterId:      text('inviter_id').notNull().references(() => bauthUser.id, { onDelete: 'cascade' }),
 }, (t) => ({
   emailIdx: index('bauth_invitation_email_idx').on(t.email),
@@ -149,11 +161,13 @@ export const bauthOAuthClient = pgTable('bauth_oauth_client', {
   id:                     text('id').primaryKey(),
   clientId:               text('client_id').notNull().unique('bauth_oauth_client_client_id_key'),
   clientSecret:           text('client_secret'),
+  clientDiscoveryId:      text('client_discovery_id'),
   disabled:               boolean('disabled').notNull().default(false),
   skipConsent:            boolean('skip_consent'),
   enableEndSession:       boolean('enable_end_session'),
   subjectType:            text('subject_type'),
   scopes:                 text('scopes').array(),
+  clientCredentialsScopes: text('client_credentials_scopes').array().default([]),
   userId:                 text('user_id').references(() => bauthUser.id, { onDelete: 'cascade' }),
   createdAt:              timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt:              timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
@@ -168,12 +182,18 @@ export const bauthOAuthClient = pgTable('bauth_oauth_client', {
   softwareStatement:      text('software_statement'),
   redirectUris:           text('redirect_uris').array().notNull(),
   postLogoutRedirectUris: text('post_logout_redirect_uris').array(),
+  backchannelLogoutUri:   text('backchannel_logout_uri'),
+  backchannelLogoutSessionRequired: boolean('backchannel_logout_session_required'),
   tokenEndpointAuthMethod: text('token_endpoint_auth_method'),
+  applicationType:        text('application_type'),
+  jwks:                   text('jwks'),
+  jwksUri:                text('jwks_uri'),
   grantTypes:             text('grant_types').array(),
   responseTypes:          text('response_types').array(),
   public:                 boolean('public'),
   type:                   text('type'),
   requirePKCE:            boolean('require_pkce'),
+  dpopBoundAccessTokens:  boolean('dpop_bound_access_tokens').notNull().default(false),
   referenceId:            text('reference_id'),
   metadata:               jsonb('metadata').$type<Record<string, unknown>>(),
 }, (t) => ({
@@ -188,16 +208,24 @@ export const bauthOAuthRefreshToken = pgTable('bauth_oauth_refresh_token', {
   sessionId:   text('session_id').references(() => bauthSession.id, { onDelete: 'set null' }),
   userId:      text('user_id').notNull().references(() => bauthUser.id, { onDelete: 'cascade' }),
   referenceId: text('reference_id'),
+  authorizationCodeId: text('authorization_code_id'),
+  resources: text('resources').array(),
+  requestedUserInfoClaims: text('requested_user_info_claims').array(),
   expiresAt:   timestamp('expires_at', { withTimezone: true }).notNull(),
   createdAt:   timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   revoked:     timestamp('revoked', { withTimezone: true }),
+  rotatedAt:   timestamp('rotated_at', { withTimezone: true }),
+  rotationReplayResponse: text('rotation_replay_response'),
+  rotationReplayExpiresAt: timestamp('rotation_replay_expires_at', { withTimezone: true }),
   authTime:    timestamp('auth_time', { withTimezone: true }),
+  confirmation: jsonb('confirmation').$type<Record<string, unknown>>(),
   scopes:      text('scopes').array().notNull(),
 }, (t) => ({
   clientIdx: index('bauth_oauth_refresh_token_client_idx').on(t.clientId),
   sessionIdx: index('bauth_oauth_refresh_token_session_idx').on(t.sessionId),
   userIdx: index('bauth_oauth_refresh_token_user_idx').on(t.userId),
   referenceIdx: index('bauth_oauth_refresh_token_reference_idx').on(t.referenceId),
+  authorizationCodeIdx: index('bauth_oauth_refresh_token_authorization_code_idx').on(t.authorizationCodeId),
 }));
 
 export const bauthOAuthAccessToken = pgTable('bauth_oauth_access_token', {
@@ -207,9 +235,14 @@ export const bauthOAuthAccessToken = pgTable('bauth_oauth_access_token', {
   sessionId:   text('session_id').references(() => bauthSession.id, { onDelete: 'set null' }),
   userId:      text('user_id').references(() => bauthUser.id, { onDelete: 'cascade' }),
   referenceId: text('reference_id'),
+  authorizationCodeId: text('authorization_code_id'),
+  resources: text('resources').array(),
+  requestedUserInfoClaims: text('requested_user_info_claims').array(),
   refreshId:   text('refresh_id').references(() => bauthOAuthRefreshToken.id, { onDelete: 'cascade' }),
   expiresAt:   timestamp('expires_at', { withTimezone: true }).notNull(),
   createdAt:   timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  revoked:     timestamp('revoked', { withTimezone: true }),
+  confirmation: jsonb('confirmation').$type<Record<string, unknown>>(),
   scopes:      text('scopes').array().notNull(),
 }, (t) => ({
   clientIdx: index('bauth_oauth_access_token_client_idx').on(t.clientId),
@@ -217,6 +250,7 @@ export const bauthOAuthAccessToken = pgTable('bauth_oauth_access_token', {
   userIdx: index('bauth_oauth_access_token_user_idx').on(t.userId),
   refreshIdx: index('bauth_oauth_access_token_refresh_idx').on(t.refreshId),
   referenceIdx: index('bauth_oauth_access_token_reference_idx').on(t.referenceId),
+  authorizationCodeIdx: index('bauth_oauth_access_token_authorization_code_idx').on(t.authorizationCodeId),
 }));
 
 export const bauthOAuthConsent = pgTable('bauth_oauth_consent', {
@@ -224,6 +258,8 @@ export const bauthOAuthConsent = pgTable('bauth_oauth_consent', {
   clientId:    text('client_id').notNull().references(() => bauthOAuthClient.clientId, { onDelete: 'cascade' }),
   userId:      text('user_id').references(() => bauthUser.id, { onDelete: 'cascade' }),
   referenceId: text('reference_id'),
+  resources:   text('resources').array(),
+  requestedUserInfoClaims: text('requested_user_info_claims').array(),
   scopes:      text('scopes').array().notNull(),
   createdAt:   timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt:   timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
@@ -233,10 +269,47 @@ export const bauthOAuthConsent = pgTable('bauth_oauth_consent', {
   referenceIdx: index('bauth_oauth_consent_reference_idx').on(t.referenceId),
 }));
 
+export const bauthOAuthResource = pgTable('bauth_oauth_resource', {
+  id:             text('id').primaryKey(),
+  identifier:     text('identifier').notNull().unique('bauth_oauth_resource_identifier_key'),
+  name:           text('name').notNull(),
+  accessTokenTtl: integer('access_token_ttl'),
+  refreshTokenTtl: integer('refresh_token_ttl'),
+  signingAlgorithm: text('signing_algorithm'),
+  signingKeyId:   text('signing_key_id'),
+  allowedScopes:  text('allowed_scopes').array(),
+  customClaims:   jsonb('custom_claims').$type<Record<string, unknown>>(),
+  dpopBoundAccessTokensRequired: boolean('dpop_bound_access_tokens_required').notNull().default(false),
+  disabled:       boolean('disabled').notNull().default(false),
+  createdAt:      timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt:      timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  policyVersion:  integer('policy_version').notNull().default(1),
+  metadata:       jsonb('metadata').$type<Record<string, unknown>>(),
+});
+
+export const bauthOAuthClientResource = pgTable('bauth_oauth_client_resource', {
+  id:         text('id').primaryKey(),
+  clientId:   text('client_id').notNull().references(() => bauthOAuthClient.clientId, { onDelete: 'cascade' }),
+  resourceId: text('resource_id').notNull().references(() => bauthOAuthResource.identifier, { onDelete: 'cascade' }),
+  metadata:   jsonb('metadata').$type<Record<string, unknown>>(),
+  createdAt:  timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  clientResourceUniq: uniqueIndex('bauth_oauth_client_resource_uniq').on(t.clientId, t.resourceId),
+  clientIdx: index('bauth_oauth_client_resource_client_idx').on(t.clientId),
+  resourceIdx: index('bauth_oauth_client_resource_resource_idx').on(t.resourceId),
+}));
+
+export const bauthOAuthClientAssertion = pgTable('bauth_oauth_client_assertion', {
+  id:        text('id').primaryKey(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+});
+
 export const bauthJwks = pgTable('bauth_jwks', {
   id:         text('id').primaryKey(),
   publicKey:  text('public_key').notNull(),
   privateKey: text('private_key').notNull(),
   createdAt:  timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   expiresAt:  timestamp('expires_at', { withTimezone: true }),
+  alg:        text('alg'),
+  crv:        text('crv'),
 });

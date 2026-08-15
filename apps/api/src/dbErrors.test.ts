@@ -7,9 +7,18 @@
 // is why the message fallback is anchored rather than a substring search.
 
 import { test, expect, describe } from 'bun:test';
-import { isReadOnlyDbError, isTransientDbConnectionError, infraFingerprint } from './dbErrors';
+import { isReadOnlyDbError, isTransientDbConnectionError, infraFingerprint, postgresError } from './dbErrors';
 
 const pgErr = (code: string, message: string) => Object.assign(new Error(message), { code });
+
+test('unwraps ORM query errors without trusting their outer message', () => {
+  const inner = Object.assign(new Error('duplicate key'), {
+    code: '23505', constraint_name: 'sandboxes_org_name_uniq',
+  });
+  const wrapped = Object.assign(new Error('Failed query: update sandboxes'), { cause: inner });
+  expect(postgresError(wrapped)).toBe(inner);
+  expect(postgresError({ cause: { cause: inner } })).toBe(inner);
+});
 
 describe('read-only database', () => {
   test('SQLSTATE 25006 is authoritative regardless of wording', () => {

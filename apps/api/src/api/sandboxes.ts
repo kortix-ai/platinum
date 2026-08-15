@@ -42,6 +42,7 @@ import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion,
 import { scopedSandboxIds } from '../sandboxScope';
 import { sweepFailedSandboxes } from '../sweepFailed';
 import { isGuestIpConflict } from '../buildRetry';
+import { postgresError } from '../dbErrors';
 
 // The re-place lifecycle paths (start / clone / fork) all use the same atomic
 // fail-closed reserveCapacity() that cold-boot uses — 503 rather than physically
@@ -2480,7 +2481,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // which is why the key INSERT sits adjacent to the sandbox INSERT (the
       // window stays minimal) and why it degrades to a retry, not a 500:
       // withRetry retries 40P01, and a 23505 on this index surfaces here.
-      if (idemKey && e?.code === '23505' && String(e?.constraint_name ?? e?.constraint ?? '') === 'sbx_idem_org_actor_key_uniq') {
+      const pg = postgresError(e);
+      if (idemKey && pg?.code === '23505' && String(pg?.constraint_name ?? pg?.constraint ?? '') === 'sbx_idem_org_actor_key_uniq') {
         const [k] = await db.select().from(sandboxIdempotencyKeys).where(and(
           eq(sandboxIdempotencyKeys.orgId, auth.orgId),
           eq(sandboxIdempotencyKeys.actorKey, actorKey),
@@ -2497,7 +2499,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // admin path skips the per-org advisory lock, so two concurrent admin
       // spawns with the same name can both pass the pre-check and collide on
       // the partial unique index. Surface that as a clean 409, not a 500.
-      if (e?.code === '23505' && String(e?.constraint_name ?? e?.constraint ?? '').includes('org_name')) {
+      if (pg?.code === '23505' && String(pg?.constraint_name ?? pg?.constraint ?? '').includes('org_name')) {
         return c.json({ error: `name '${raw.name}' is already in use by another active sandbox in this org`, code: 'name_taken', name: raw.name }, 409);
       }
       // A vsock-cid collision that survived every in-tx retry means the host is
@@ -2845,7 +2847,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Backstop for the rename-vs-rename / rename-vs-create race (no advisory
       // lock on this path): the partial unique index turns a collision into a
       // 23505, which we surface as a clean 409 instead of a 500.
-      if (e?.code === '23505' && String(e?.constraint_name ?? e?.constraint ?? '').includes('org_name')) {
+      const pg = postgresError(e);
+      if (pg?.code === '23505' && String(pg?.constraint_name ?? pg?.constraint ?? '').includes('org_name')) {
         return c.json({ error: `name '${newName}' is already in use by another active sandbox in this org`, code: 'name_taken', name: newName }, 409);
       }
       throw e;
@@ -4045,7 +4048,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // without this it would surface as a 500 on a recovery request. The
       // UPDATE is one statement, so it rolls back whole: the row stays a
       // tombstone and stays recoverable once the live holder is renamed.
-      if (e?.code === '23505' && String(e?.constraint_name ?? e?.constraint ?? '').includes('org_name')) {
+      const pg = postgresError(e);
+      if (pg?.code === '23505' && String(pg?.constraint_name ?? pg?.constraint ?? '').includes('org_name')) {
         return c.json({
           error: `name '${sbx.name}' is in use by a live sandbox — rename it, then retry the restore`,
           code: 'name_taken', name: sbx.name,

@@ -183,24 +183,18 @@ describe('a fleet-wide edge failure must not cordon everything', () => {
   });
 });
 
-// The edge's own DB pool is per-host and multiplies by fleet size against a
-// server with max_connections=25. A ceiling of 16 meant three hosts could ask
-// for 48 — more than the entire budget — which is the shape of the 2026-08-04
-// READ-ONLY outage (our pool of 40 vs 25 cost PgBouncer its auth connection and
-// it served a read-only replica while /health stayed green).
-describe('the edge DB pool cannot scale the fleet into the DB limit', () => {
+// The safest per-host database pool is no database pool: every edge used to
+// carry a cross-tenant credential and multiply connections by fleet size.
+describe('the edge cannot scale the fleet into the DB limit', () => {
   const SRC = readFileSync(join(import.meta.dir, '..', '..', 'edge', 'src', 'server.ts'), 'utf8');
 
-  dbTest('the per-host default is small', async () => {
-    const m = SRC.match(/EDGE_DB_POOL_MAX\s*\?\?\s*'(\d+)'/);
-    expect(m).not.toBeNull();
-    expect(Number(m![1])).toBeLessThanOrEqual(2);
+  dbTest('sandbox hosts receive no direct database capability', async () => {
+    expect(SRC).not.toContain('DATABASE_URL');
+    expect(SRC).not.toMatch(/from ['"]postgres['"]/);
   });
 
-  dbTest('the edge still only needs two queries', async () => {
-    // If the edge grows a third query path, revisit the ceiling deliberately
-    // rather than discovering it during an outage.
-    const queries = SRC.match(/DB`/g) ?? [];
-    expect(queries.length).toBeLessThanOrEqual(3);   // 2 queries + the listen channel
+  dbTest('route and revocation reads use the scoped control-plane API', async () => {
+    expect(SRC).toContain('/internal/edge/sandboxes/');
+    expect(SRC).toContain('/internal/edge/token-revocations/check');
   });
 });

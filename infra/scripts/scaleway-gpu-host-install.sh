@@ -1,7 +1,13 @@
 #!/bin/bash
 set -euo pipefail
-BOOTSTRAP_TOKEN="$1"
-API_URL="${2:-https://api.platinum.dev}"
+if [ "${1:-}" = "--token-stdin" ]; then
+  IFS= read -r BOOTSTRAP_TOKEN
+  API_URL="${2:-https://api.platinum.dev}"
+else
+  BOOTSTRAP_TOKEN="${1:?pass --token-stdin and provide the one-time token on stdin}"
+  API_URL="${2:-https://api.platinum.dev}"
+fi
+[[ "$BOOTSTRAP_TOKEN" =~ ^htok_[A-Za-z0-9_-]+$ ]] || { echo "invalid bootstrap token" >&2; exit 2; }
 log() { printf '\033[36m▶\033[0m %s\n' "$*"; }
 
 log "1/7 apt deps (go, virtiofsd, nft, qemu-utils, build deps)"
@@ -17,6 +23,8 @@ virtiofsd --version | head -1
 
 log "2/7 Cloud Hypervisor v51.1 from upstream"
 CH_VERSION="v51.1"
+CH_SHA256="a153dafae80bae92545c4a9165782454b6c03958dae5b128ca9b6e9f5102397d"
+CH_REMOTE_SHA256="a1a978e16bdb4ec762e92cab00f4983f9ce722d7b191ac3a40f102feafcd9713"
 cd /tmp
 curl -fL --retry 3 --retry-delay 2 \
   "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/${CH_VERSION}/cloud-hypervisor-static" \
@@ -24,6 +32,8 @@ curl -fL --retry 3 --retry-delay 2 \
 curl -fL --retry 3 --retry-delay 2 \
   "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/${CH_VERSION}/ch-remote-static" \
   -o ch-remote
+printf '%s  %s\n' "$CH_SHA256" cloud-hypervisor | sha256sum --check --status
+printf '%s  %s\n' "$CH_REMOTE_SHA256" ch-remote | sha256sum --check --status
 chmod +x cloud-hypervisor ch-remote
 install -m 0755 cloud-hypervisor /usr/local/bin/cloud-hypervisor
 install -m 0755 ch-remote /usr/local/bin/ch-remote
@@ -49,8 +59,8 @@ nft list table inet platinum_filter >/dev/null 2>&1 || nft 'create table inet pl
 # this chain at runtime (it re-applies it every 60s); this only covers the
 # window before the agent runs. Own base chain at priority -10 so it is
 # evaluated before the priority-0 forward chain, destination-only so a guest
-# cannot spoof past it. Counter-only unless PT_EGRESS_GUARD_MODE=drop.
-GUARD_MODE="${PT_EGRESS_GUARD_MODE:-counter}"
+# cannot spoof past it. Enforced unless PT_EGRESS_GUARD_MODE=counter is set.
+GUARD_MODE="${PT_EGRESS_GUARD_MODE:-drop}"
 if [ "$GUARD_MODE" = "drop" ]; then GUARD_VERDICT=drop; else GUARD_VERDICT=; fi
 nft list chain inet platinum_filter guard >/dev/null 2>&1 || \
   nft add chain inet platinum_filter guard '{ type filter hook forward priority -10 ; policy accept ; }'

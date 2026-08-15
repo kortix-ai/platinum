@@ -34,6 +34,8 @@ import { db } from './db/client';
 import { sandboxes as sandboxesT } from './db/schema';
 import { sql as sqlExpr } from 'drizzle-orm';
 import { connect as bunConnect } from 'bun';
+import { parseChunkSizeLine } from './httpChunkFraming';
+import { verifyHmacToken } from './hmac';
 
 // Hostname suffix the gateway responds to. Set PT_SBX_DOMAIN=sbx.your.dom.
 // Anything not ending with this suffix falls through to the normal API.
@@ -62,6 +64,7 @@ export function __resetSbxDomainForTests(): void { _sbxDomain = null; }
 // Where each sandbox host's edge-proxy lives. The default `:80` matches the
 // systemd unit. Override only if you remap.
 const EDGE_PORT = parseInt(process.env.PT_EDGE_PORT ?? '80');
+const MAX_CHUNK_SIZE_LINE_BYTES = 8 * 1024;
 
 export function sandboxDomainConfigured(): string { return sbxDomainValue(); }
 
@@ -458,6 +461,23 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   if (!route)          return { kind: 'response', response: notFound(appHost ? 'no-such-app' : 'no-such-sandbox') };
   if (!route.publicIp) return { kind: 'response', response: notFound('sandbox-not-placed-on-a-host-yet', 503) };
 
+  // Do not return a successful client-side WebSocket upgrade before preview
+  // authorization is known. The host edge verifies again (including its token
+  // revocation set), so this is a defense-in-depth preflight rather than a new
+  // source of authorization truth.
+  if (!appHost) {
+    const portCfg = route.exposures[String(parsed!.port)] ?? { public: false, has_token: true };
+    if (!portCfg.public) {
+      const token = url.searchParams.get('t')
+        ?? req.headers.get('x-pt-token')
+        ?? req.headers.get('x-pt-preview-token');
+      const generation = Number((portCfg as any).generation ?? 0);
+      if (!token || !await verifyHmacToken(token, route.sbxId, parsed!.port, generation)) {
+        return { kind: 'response', response: notFound('preview-authorization-required') };
+      }
+    }
+  }
+
   // WS upgrade is activity — same contract as the HTTP path bump above.
   touchActivity(route.sbxId);
 
@@ -745,8 +765,17 @@ export function forwardOverTcp(opts: {
     let chunkBuf = new Uint8Array(0);
     let chunkRemaining = 0;          // bytes left in current chunk
     let chunkExpectSize = true;      // next thing to parse is a chunk-size line
+    let bodyFailed = false;
+
+    const failBody = (message: string) => {
+      if (bodyFailed) return;
+      bodyFailed = true;
+      try { bodyController?.error(new Error(message)); } catch {}
+      try { sock?.end?.(); } catch {}
+    };
 
     const feedBody = (data: Uint8Array) => {
+      if (bodyFailed) return;
       if (!chunked) {
         if (identityRemaining === 0) return;  // already done
         if (identityRemaining > 0) {
@@ -769,11 +798,20 @@ export function forwardOverTcp(opts: {
       while (chunkBuf.length > 0) {
         if (chunkExpectSize) {
           const nl = indexOfCRLF(chunkBuf);
-          if (nl < 0) return;          // need more bytes
-          const line = Buffer.from(chunkBuf.subarray(0, nl)).toString('latin1');
-          // Drop chunk-extensions after `;`.
-          const sizeHex = line.split(';')[0].trim();
-          chunkRemaining = parseInt(sizeHex, 16);
+          if (nl < 0) {
+            if (chunkBuf.length > MAX_CHUNK_SIZE_LINE_BYTES) failBody('upstream chunk-size line too large');
+            return;
+          }
+          if (nl > MAX_CHUNK_SIZE_LINE_BYTES) {
+            failBody('upstream chunk-size line too large');
+            return;
+          }
+          try {
+            chunkRemaining = parseChunkSizeLine(chunkBuf.subarray(0, nl));
+          } catch (error: any) {
+            failBody(error?.message ?? 'malformed upstream chunk-size line');
+            return;
+          }
           chunkBuf = chunkBuf.subarray(nl + 2);
           chunkExpectSize = false;
           if (chunkRemaining === 0) {
@@ -794,6 +832,10 @@ export function forwardOverTcp(opts: {
           }
           // Consume the CRLF after the chunk data.
           if (chunkBuf.length < 2) return;   // need more bytes
+          if (chunkBuf[0] !== 0x0d || chunkBuf[1] !== 0x0a) {
+            failBody('malformed upstream chunk terminator');
+            return;
+          }
           chunkBuf = chunkBuf.subarray(2);
           chunkExpectSize = true;
         }

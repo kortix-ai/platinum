@@ -140,7 +140,7 @@ func TestUnarchiveCommandWiresTheReservationAfterExtraction(t *testing.T) {
 		t.Fatal("could not locate sandbox.unarchive command block")
 	}
 	block := src[start : start+end]
-	extract := strings.Index(block, `exec.Command("tar"`)
+	extract := strings.Index(block, `safearchive.ExtractTarZstd(`)
 	hold := strings.Index(block, `reserveStoppedIPFromJail(p.SandboxID, jailDir)`)
 	if extract < 0 || hold < 0 || hold < extract {
 		t.Fatal("sandbox.unarchive must register the stop-snap IP after successful extraction")

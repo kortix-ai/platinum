@@ -242,6 +242,9 @@ export const auth = betterAuth({
       oauthRefreshToken: schema.bauthOAuthRefreshToken,
       oauthAccessToken:  schema.bauthOAuthAccessToken,
       oauthConsent:      schema.bauthOAuthConsent,
+      oauthResource:     schema.bauthOAuthResource,
+      oauthClientResource: schema.bauthOAuthClientResource,
+      oauthClientAssertion: schema.bauthOAuthClientAssertion,
       jwks:              schema.bauthJwks,
     },
   }),
@@ -775,7 +778,9 @@ export const auth = betterAuth({
       loginPage: `${BASE_URL}/oauth/login`,
       consentPage: `${BASE_URL}/oauth/consent`,
       scopes: [...OAUTH_SUPPORTED_SCOPES],
-      validAudiences: [oauthResource(), `${oauthResource()}/mcp`],
+      resources: [oauthResource(), `${oauthResource()}/mcp`],
+      clientRegistrationDefaultResources: [oauthResource()],
+      clientRegistrationAllowedResources: [oauthResource(), `${oauthResource()}/mcp`],
       grantTypes: ['authorization_code', 'refresh_token'],
       accessTokenExpiresIn: 15 * 60,
       refreshTokenExpiresIn: 30 * 24 * 60 * 60,
@@ -810,8 +815,8 @@ export const auth = betterAuth({
           return orgId;
         },
       },
-      customAccessTokenClaims: async ({ user, referenceId, resource }) => {
-        if (!resource) return {};
+      customAccessTokenClaims: async ({ user, referenceId, resources }) => {
+        if (!resources?.length) return {};
         if (!user?.id || !referenceId) {
           throw new APIError('FORBIDDEN', { message: 'API access requires an active organization.' });
         }

@@ -53,6 +53,7 @@ import { cacheNodesAdminRoute, cacheNodesInternalRoute } from './api/cacheNodes'
 import { billingRoute } from './api/billing';
 import { auditRoute } from './api/audit';
 import { contactRoute } from './api/contact';
+import { makeEdgeControlRoute } from './api/edgeControl';
 import { auditSafetyNet, flushAudit, stopAuditFlush } from './audit';
 import { stripeWebhookHandler } from './api/stripeWebhook';
 import { startSeedBaker } from './seedBaker';
@@ -1359,6 +1360,20 @@ app.post('/v1/apps/:id/git-push', handleGitPush);
 // installs the App; the org is carried in a signed state param, verified in the
 // handler). 404s when apps / the App are unconfigured.
 app.get('/v1/apps/github/callback', handleGithubCallback);
+
+// Sandbox edges get a domain-separated credential derived from the preview
+// HMAC secret, never the cross-tenant ADMIN_TOKEN. This route is intentionally
+// mounted before the generic /internal auth middleware: it has its own
+// constant-time credential check and exposes only route lookup + resume.
+app.route('/internal/edge', makeEdgeControlRoute(async (sandboxId) => {
+  const adminToken = process.env.ADMIN_TOKEN;
+  if (!adminToken) return new Response('control-plane admin credential unavailable', { status: 503 });
+  return app.fetch(new Request(`http://127.0.0.1/v1/sandboxes/${encodeURIComponent(sandboxId)}/resume`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${adminToken}`, 'content-type': 'application/json' },
+    body: '{}',
+  }));
+}));
 
 // Marketing contact form — PUBLIC (visitors aren't signed in), registered
 // BEFORE the /v1/* authMiddleware like the other unauthenticated intake

@@ -4,6 +4,7 @@ import { Analytics } from "@vercel/analytics/next";
 import WebMcpTools from "./_agent/webmcp-tools";
 import { SITE_ORIGIN } from "@/lib/site";
 import "./globals.css";
+import "xterm/css/xterm.css";
 
 const jetbrains = JetBrains_Mono({
   subsets: ["latin"],

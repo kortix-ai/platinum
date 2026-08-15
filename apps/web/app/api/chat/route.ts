@@ -10,6 +10,7 @@ import { streamText } from 'ai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { source } from '@/lib/source';
 import { getLLMText } from '@/lib/llms';
+import { normalizeChatMessages, trustedClientKey } from './chat-guard';
 
 export const maxDuration = 60;
 
@@ -62,14 +63,42 @@ export async function GET() {
 // LLM, so cap each client to keep one from starving the host. In-memory =
 // per-instance (fine for a single self-hosted docs server); put a shared store
 // or the edge/CDN in front if you run multiple replicas. Tunable via env.
-const RATE_MAX = Number(process.env.PT_AI_RATE_MAX ?? 15); // requests…
-const RATE_WINDOW_MS = Number(process.env.PT_AI_RATE_WINDOW_MS ?? 60_000); // …per window
+const parsedRateMax = Number(process.env.PT_AI_RATE_MAX ?? 15);
+const parsedRateWindow = Number(process.env.PT_AI_RATE_WINDOW_MS ?? 60_000);
+const RATE_MAX = Number.isInteger(parsedRateMax) && parsedRateMax > 0 ? parsedRateMax : 15;
+const RATE_WINDOW_MS = Number.isInteger(parsedRateWindow) && parsedRateWindow > 0 ? parsedRateWindow : 60_000;
+const TRUST_PROXY_IP = process.env.VERCEL === '1' || process.env.PT_TRUST_PROXY_IP_HEADERS === '1';
+const MAX_CHAT_BODY_BYTES = 64 * 1024;
 const ipBuckets = new Map<string, { count: number; resetAt: number }>();
 
-function clientIp(req: Request): string {
-  const xff = req.headers.get('x-forwarded-for');
-  if (xff) return xff.split(',')[0].trim();
-  return req.headers.get('x-real-ip') ?? 'local';
+async function readChatJson(req: Request): Promise<unknown> {
+  const announced = req.headers.get('content-length');
+  if (announced && /^\d+$/.test(announced) && Number(announced) > MAX_CHAT_BODY_BYTES) {
+    throw Object.assign(new Error('request body too large'), { status: 413 });
+  }
+  if (!req.body) return {};
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > MAX_CHAT_BODY_BYTES) {
+        await reader.cancel().catch(() => {});
+        throw Object.assign(new Error('request body too large'), { status: 413 });
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  return JSON.parse(new TextDecoder().decode(bytes));
 }
 
 function rateLimit(ip: string): { ok: boolean; retryAfter: number } {
@@ -162,7 +191,7 @@ function textStream(s: string): Response {
 }
 
 export async function POST(req: Request) {
-  const rl = rateLimit(clientIp(req));
+  const rl = rateLimit(trustedClientKey(req, TRUST_PROXY_IP));
   if (!rl.ok) {
     return new Response(
       JSON.stringify({ error: 'rate_limited', detail: `Too many questions — give it ${rl.retryAfter}s and try again.` }),
@@ -170,12 +199,17 @@ export async function POST(req: Request) {
     );
   }
 
-  const { messages } = await req.json();
-  const last = [...(messages ?? [])].reverse().find((m: any) => m.role === 'user');
-  const question =
-    typeof last?.content === 'string'
-      ? last.content
-      : (last?.parts ?? []).map((p: any) => p.text ?? '').join(' ');
+  let messages;
+  try {
+    const payload = await readChatJson(req) as any;
+    messages = normalizeChatMessages(payload?.messages);
+  } catch (error: any) {
+    const status = error?.status === 413 ? 413 : 400;
+    return Response.json({ error: status === 413 ? 'payload_too_large' : 'invalid_request', detail: String(error?.message ?? error) }, { status });
+  }
+  const lastUser = [...messages].reverse().find((message) => message.role === 'user');
+  if (!lastUser) return Response.json({ error: 'invalid_request', detail: 'at least one user message is required' }, { status: 400 });
+  const question = lastUser.content;
 
   // Firm deny on "how is it built / what's the stack / internals / source"
   // before we retrieve or call the model, so it can't improvise an architecture.
@@ -209,13 +243,7 @@ export async function POST(req: Request) {
   const result = streamText({
     model: provider(MODEL),
     system,
-    messages: (messages ?? []).map((m: any) => ({
-      role: m.role,
-      content:
-        typeof m.content === 'string'
-          ? m.content
-          : (m.parts ?? []).map((p: any) => p.text ?? '').join(''),
-    })),
+    messages,
     // The SDK surfaces backend failures as an `error` part on fullStream (the
     // textStream iterator just ends quietly). onError keeps that from also being
     // thrown in the background; we handle it explicitly below.

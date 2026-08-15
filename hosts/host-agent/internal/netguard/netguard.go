@@ -54,16 +54,16 @@ var (
 )
 
 // NormalizeMode maps an operator-supplied mode string onto ModeCounter or
-// ModeDrop. Anything unrecognised (including empty) is ModeCounter, and ok is
-// false so the caller can log it once.
+// ModeDrop. Empty and unrecognised values fail closed to ModeDrop; counter mode
+// remains available only as an explicit operator rollback.
 func NormalizeMode(s string) (mode string, ok bool) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
-	case ModeDrop:
+	case "", ModeDrop:
 		return ModeDrop, true
-	case "", ModeCounter:
+	case ModeCounter:
 		return ModeCounter, true
 	default:
-		return ModeCounter, false
+		return ModeDrop, false
 	}
 }
 

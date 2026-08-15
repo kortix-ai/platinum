@@ -4,10 +4,8 @@
 // WHAT THIS PINS
 // --------------
 // `resolveSandboxWebSocketUpgrade()` (sandboxProxy.ts) is the CP's decision
-// point for a WebSocket upgrade against a preview host. Today it performs NO
-// exposure-token check: it parses the Host, looks up the route, signs a route
-// hint, and returns `kind: 'upgrade'` unconditionally. server.ts then answers
-// the client with HTTP 101 *before* the host edge has had any say.
+// point for a WebSocket upgrade against a preview host. It must reject a
+// missing or invalid private-preview credential before server.ts sends 101.
 //
 // The actual authorization gate lives one hop downstream, in the host edge
 // (apps/edge/src/server.ts): it verifies the `?t=` / `x-pt-token` HMAC before
@@ -25,8 +23,8 @@
 //      client from "authorized, then the app crashed", which is exactly the
 //      confusion that produced #332.
 //
-// Cases 1 and 2 FAIL on current main (both return `upgrade`). Cases 3 and 4
-// pass and must keep passing — a fix must not break the legitimate paths.
+// Cases 1 and 2 failed on current main (both returned `upgrade`). Cases 3 and
+// 4 pin the legitimate paths.
 //
 // Harness: env is set before the dynamic import because sandboxProxy.ts reads
 // PT_SBX_DOMAIN / EDGE_HINT_SECRET into module-level consts at import time.
@@ -91,35 +89,18 @@ describe('resolveSandboxWebSocketUpgrade — exposure-token authorization (#332)
     // every case here uses the identical row on purpose.
   });
 
-  // ── KNOWN RESIDUAL, deliberately not fixed here ───────────────────────────
-  // These two characterise the premature-101: the CP hands out `upgrade` for a
-  // private exposure before any token has been checked. It is NOT a bypass —
-  // the edge 404s the upstream dial and the client is closed with 1011 having
-  // received nothing, verified live with an in-guest connection counter that
-  // stayed at zero for both cases.
-  //
-  // Fixing it properly means inverting the order in openSandboxProxyUpstream:
-  // dial the edge FIRST, and only call srv.upgrade() once that handshake
-  // returns 101, mapping an upstream 404 to a real 404 for the client. That
-  // also removes the need for the pendingFromClient pre-open buffer. It is a
-  // lifecycle change to the WS proxy hot path (previews AND terminals), so it
-  // wants its own change with a full WS end-to-end matrix behind it rather than
-  // riding along with the fixes in this branch.
-  //
-  // The alternative — re-verifying the HMAC inside the CP — is explicitly
-  // rejected: hmac.ts keeps the CP mint-only so the edge stays the single
-  // verifier, and duplicating it invites exactly the drift that comment warns
-  // about.
-  test('KNOWN RESIDUAL: private exposure + NO token still upgrades at the CP', async () => {
+  test('private exposure + NO token is refused before the CP upgrades', async () => {
     const r = await resolveSandboxWebSocketUpgrade(wsUpgradeRequest(PRIVATE_PORT));
-    expect(r.kind).toBe('upgrade');   // ← the residual. Edge still refuses the dial.
+    expect(r.kind).toBe('response');
+    if (r.kind === 'response') expect(r.response.status).toBe(404);
   });
 
-  test('KNOWN RESIDUAL: private exposure + INVALID token still upgrades at the CP', async () => {
+  test('private exposure + INVALID token is refused before the CP upgrades', async () => {
     const r = await resolveSandboxWebSocketUpgrade(
       wsUpgradeRequest(PRIVATE_PORT, '?t=AAAA.BBBB'),
     );
-    expect(r.kind).toBe('upgrade');   // ← same; the token is forwarded and the edge rejects it.
+    expect(r.kind).toBe('response');
+    if (r.kind === 'response') expect(r.response.status).toBe(404);
   });
 
   test('private exposure + VALID token → upgrades', async () => {

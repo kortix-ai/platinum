@@ -29,6 +29,7 @@ const nameErr = { code: '23505', constraint_name: 'sandboxes_org_name_uniq' };
 
 test('isVsockCidCollision matches the per-host vsock index only', () => {
   expect(isVsockCidCollision(vsockErr)).toBe(true);
+  expect(isVsockCidCollision({ cause: vsockErr })).toBe(true);
   expect(isVsockCidCollision({ code: '23505', constraint: 'sandboxes_host_vsock_cid_uniq' })).toBe(true);
   expect(isVsockCidCollision(nameErr)).toBe(false);          // name race ≠ vsock race
   expect(isVsockCidCollision({ code: '23505' })).toBe(false); // some other 23505

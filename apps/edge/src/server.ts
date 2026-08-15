@@ -1,14 +1,15 @@
 // Platinum edge proxy — Bun.serve.
 // Routes  http(s)://<port>-<sbx_short_id>.<host_ip>.nip.io  →  internal VM ip:port
-// Source of truth: Postgres `sandboxes` table (internalIp + exposedPorts).
+// Source of truth: the control plane's narrowly-scoped edge route API.
 //
 // Hot path: parse Host → cache lookup (200ms TTL) → fetch upstream → stream response.
 // WebSocket upgrade: open client WS to upstream, forward messages bidirectionally.
 
-import postgres from 'postgres';
 import { extractPreviewToken } from './previewToken';
 import { buildForwardHeaders, buildForwardHeadersWs } from './forwardHeaders';
 import { initObservability, captureException, flushSentry } from './observability';
+import { deriveEdgeControlToken, requireEdgeSecret } from './edgeControlAuth';
+import { BodyTooLargeError, parseChunkSizeLine, readBoundedBody } from './httpFraming';
 
 // Error tracking. No-op until PT_SENTRY_DSN is set. Fire-and-forget: init now
 // dynamically imports @sentry/bun (gated on the DSN) so it must NOT block — or be
@@ -17,37 +18,6 @@ import { initObservability, captureException, flushSentry } from './observabilit
 initObservability().catch((e) => console.error('[observability] init failed (non-fatal):', e));
 
 const PORT = parseInt(process.env.EDGE_PORT ?? '8080');
-// Bounded pool + pooler-safe config. prepare:false is REQUIRED behind a
-// transaction pooler (PlanetScale PSBouncer): server-side prepared statements
-// can't be reused across pooled connections. Harmless on a direct connection
-// (small per-query parse cost). The timeouts stop a slow query from pinning a
-// pooled connection forever and exhausting the shared connection budget.
-const DB = postgres(process.env.DATABASE_URL ?? 'postgres://platinum_admin:devpass_change_me@127.0.0.1:5432/platinum', {
-  // 2, not 16. This pool is PER HOST and multiplies by fleet size, against a
-  // server whose max_connections is 25. Three hosts at the old ceiling is 48
-  // potential connections — more than the whole budget, before the CP takes its
-  // share. That is exactly the shape of the 2026-08-04 READ-ONLY outage, where
-  // our own oversubscription (a pool of 40 vs 25) made PgBouncer lose its auth
-  // connection and start serving a read-only replica; pg_is_in_recovery() lied
-  // and /health stayed green throughout.
-  //
-  // The edge only ever runs TWO queries: a route lookup (trivial indexed) and a
-  // 30s token_revocations poll. Two connections cover both with headroom, and
-  // postgres.js opens lazily and reaps at idle_timeout, so the steady state is
-  // ~1. The ceiling is what matters here, and it must not scale the fleet into
-  // the database's limit.
-  max: parseInt(process.env.EDGE_DB_POOL_MAX ?? '2'),
-  idle_timeout: 30,
-  max_lifetime: 60 * 30,
-  connect_timeout: 5,
-  prepare: false,
-  // statement_timeout CANNOT be sent as a startup parameter behind PlanetScale's
-  // PSBouncer transaction pooler ("unsupported startup parameter: statement_timeout"),
-  // which silently breaks every edge query (sandbox resolve -> 404). Omit it; the
-  // edge's queries are trivial indexed lookups and connect_timeout/idle_timeout
-  // already cover connection hygiene. (Same pooler constraint the CP hit.)
-  connection: { application_name: 'platinum-edge' } as any,
-});
 const CACHE_TTL_MS = 200;
 
 type Route = {
@@ -64,7 +34,7 @@ const cache = new Map<string, { route: Route | null; until: number }>();
 // Trusted hint headers from the CP gateway. Sandbox hosts can be firewalled
 // to refuse Postgres entirely — when the CP gateway has already done the
 // lookup it forwards the resolved internal-ip + exposed-ports + state +
-// per-port public-flag, signed with EDGE_HINT_SECRET. Edge skips the DB
+// per-port public-flag, signed with EDGE_HINT_SECRET. Edge skips the CP route
 // query entirely if the hint is valid.
 const HINT_SECRET = process.env.EDGE_HINT_SECRET ?? '';
 
@@ -108,32 +78,7 @@ async function lookup(shortId: string): Promise<Route | null> {
   const now = Date.now();
   const c = cache.get(shortId);
   if (c && c.until > now) return c.route;
-
-  // Hosts are firewalled away from Postgres — a throwing DB client must not
-  // 500 the request (the CP-signed hint is the primary route source there).
-  try { return await lookupDB(shortId, now); } catch { return null; }
-}
-
-async function lookupDB(shortId: string, now: number): Promise<Route | null> {
-  const fullPattern = `sbx_${shortId}`;
-  const rows = await DB`
-    SELECT id, internal_ip, exposed_ports, org_id, deleted_at, state, metadata
-      FROM sandboxes
-     WHERE lower(id) = lower(${fullPattern})
-     LIMIT 1
-  `;
-  let route: Route | null = null;
-  if (rows[0]) {
-    route = {
-      fullId: rows[0].id,
-      internalIp: rows[0].internal_ip,
-      ports: rows[0].exposed_ports ?? [],
-      orgId: rows[0].org_id,
-      state: rows[0].state,
-      deleted: !!rows[0].deleted_at,
-      exposures: rows[0].metadata?.exposures ?? {},
-    };
-  }
+  const route = await routeViaCP(`sbx_${shortId}`);
   cache.set(shortId, { route, until: now + CACHE_TTL_MS });
   return route;
 }
@@ -143,7 +88,8 @@ async function lookupDB(shortId: string, now: number): Promise<Route | null> {
 // until it's running, then carry on. The request waits up to AUTO_RESUME_MS;
 // 30 s is generous for archive-rehydrate, fine for a normal pause-resume cycle.
 const CP_BASE   = process.env.CONTROL_PLANE_URL ?? 'http://127.0.0.1:3000';
-const CP_TOKEN  = process.env.ADMIN_TOKEN ?? 'dev_admin_token_change_me';
+const HMAC_SECRET = requireEdgeSecret();
+const CP_TOKEN = deriveEdgeControlToken(HMAC_SECRET);
 const AUTO_RESUME_MS = parseInt(process.env.AUTO_RESUME_MS ?? '30000');
 const wakingNow = new Map<string, Promise<Route | null>>(); // dedup concurrent wakeups
 
@@ -153,7 +99,7 @@ const wakingNow = new Map<string, Promise<Route | null>>(); // dedup concurrent 
 // killed auto-resume fleet-wide (caught live 2026-06-10).
 async function routeViaCP(fullId: string): Promise<Route | null> {
   try {
-    const r = await fetch(`${CP_BASE}/v1/sandboxes/${fullId}`, {
+    const r = await fetch(`${CP_BASE}/internal/edge/sandboxes/${fullId}`, {
       headers: { 'Authorization': 'Bearer ' + CP_TOKEN },
     });
     if (!r.ok) return null;
@@ -180,7 +126,7 @@ async function wakeIfNeeded(shortId: string, route: Route): Promise<Route | null
   const p = (async () => {
     const t0 = Date.now();
     try {
-      const r = await fetch(`${CP_BASE}/v1/sandboxes/${route.fullId}/resume`, {
+      const r = await fetch(`${CP_BASE}/internal/edge/sandboxes/${route.fullId}/resume`, {
         method: 'POST',
         headers: { 'Authorization': 'Bearer ' + CP_TOKEN, 'Content-Type': 'application/json' },
       });
@@ -216,50 +162,36 @@ async function wakeIfNeeded(shortId: string, route: Route): Promise<Route | null
   return p;
 }
 
-const DEFAULT_HMAC_SECRET = 'dev-hmac-secret-change-in-production-please';
-const HMAC_SECRET = process.env.EDGE_HMAC_SECRET ?? DEFAULT_HMAC_SECRET;
-// The edge is the security-critical VERIFIER of preview tokens. The CP minting
-// side (apps/api/src/hmac.ts) already refuses to boot on the dev default in
-// prod; the verifier MUST match it, otherwise a host deployed without
-// EDGE_HMAC_SECRET fails OPEN — anyone could mint a valid token for any
-// sandbox+port against the source-published default secret.
-if (process.env.PT_PRODUCTION === '1' && HMAC_SECRET === DEFAULT_HMAC_SECRET) {
-  throw new Error('refusing to start: EDGE_HMAC_SECRET is the dev default but PT_PRODUCTION=1 — generate a real secret (openssl rand -hex 32) and match it to the CP');
-}
-
-// In-memory revocation set. Refreshed on startup + whenever the CP emits a
-// `pt_token_revoked` LISTEN/NOTIFY (it does that inside the revoke handler).
-// One slow safety-net poll (5 min) catches any missed notifications — pg
-// LISTEN drops the queue if the connection goes away. The previous design
-// polled every 5 s on every sandbox host, which was 17 280 unnecessary DB
-// round-trips per host per day in the steady state (revokes are rare).
-const revokedTokens = new Set<string>();
-async function refreshRevoked() {
+// Edge hosts intentionally hold no database credential. Cache targeted
+// revocation checks for at most 30 seconds, matching the old DB-poll staleness
+// bound without giving every sandbox host direct cross-tenant database access.
+const revocationCache = new Map<string, { revoked: boolean; until: number }>();
+async function tokenIsRevoked(token: string): Promise<boolean> {
+  const now = Date.now();
+  const cached = revocationCache.get(token);
+  if (cached && cached.until > now) return cached.revoked;
   try {
-    const rows = await DB`SELECT token FROM token_revocations`;
-    const next = new Set<string>();
-    for (const r of rows) next.add(r.token as string);
-    revokedTokens.clear();
-    for (const t of next) revokedTokens.add(t);
-  } catch {}
+    const response = await fetch(`${CP_BASE}/internal/edge/token-revocations/check`, {
+      method: 'POST',
+      headers: { 'Authorization': 'Bearer ' + CP_TOKEN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    });
+    if (!response.ok) return true;
+    const body: any = await response.json();
+    const revoked = body.revoked === true;
+    if (!revocationCache.has(token) && revocationCache.size >= 10_000) {
+      const oldest = revocationCache.keys().next().value;
+      if (oldest !== undefined) revocationCache.delete(oldest);
+    }
+    revocationCache.set(token, { revoked, until: now + 30_000 });
+    return revoked;
+  } catch {
+    return true;
+  }
 }
-refreshRevoked();
-// 30s poll is the PRIMARY revocation path. LISTEN/NOTIFY (below) does NOT work
-// through a transaction pooler (PlanetScale PSBouncer) — the pooler has no
-// stable backend, so the subscription silently drops. So we poll every 30s
-// (bounds revoked-token staleness to ≤30s on a pooler) and treat LISTEN as a
-// best-effort instant-push optimization on direct connections.
-setInterval(refreshRevoked, 30 * 1000);
-// Best-effort push (works on a direct connection; no-op/dropped behind a pooler,
-// caught below so it's non-fatal). CP's POST /:id/revoke-token emits
-//   NOTIFY pt_token_revoked, '<token>'
-DB.listen('pt_token_revoked', (payload?: string) => {
-  if (payload) revokedTokens.add(payload);
-  refreshRevoked();
-}).catch((e) => console.warn('[edge] LISTEN pt_token_revoked failed:', e?.message));
 
 async function verifyHmac(token: string, sandboxId: string, port: number, expectGeneration = 0): Promise<boolean> {
-  if (revokedTokens.has(token)) return false;
+  if (await tokenIsRevoked(token)) return false;
   const parts = token.split('.');
   if (parts.length !== 2) return false;
   const fromB64u = (s: string) => {
@@ -338,6 +270,11 @@ const PENDING_BUFFER_BYTES = 4 * 1024 * 1024;
 // CSP + Link/preload + caching headers verified). Override via
 // PT_EDGE_MAX_HEADERS_BYTES if a future workload needs more.
 const EDGE_MAX_HEADER_BYTES = parseInt(process.env.PT_EDGE_MAX_HEADERS_BYTES ?? String(1024 * 1024));
+const EDGE_MAX_REQUEST_BODY_BYTES = parseInt(process.env.PT_EDGE_MAX_REQUEST_BODY_BYTES ?? String(16 * 1024 * 1024));
+const EDGE_MAX_CHUNK_LINE_BYTES = 8 * 1024;
+if (!Number.isSafeInteger(EDGE_MAX_REQUEST_BODY_BYTES) || EDGE_MAX_REQUEST_BODY_BYTES < 1) {
+  throw new Error('PT_EDGE_MAX_REQUEST_BODY_BYTES must be a positive integer');
+}
 // No wall-clock dial / first-byte timeout on the HTTP forward path. An
 // app-level deadline here just biases against slow-but-legit upstreams
 // during host CPU pressure (user-reported false-negative 5xx pattern).
@@ -389,12 +326,11 @@ async function forwardViaRawSocket(opts: {
   // gave us a Host header already, we just keep it).
   let reqText = `${opts.method} ${opts.pathAndQs} HTTP/1.1\r\n`;
   let sawHost = false;
-  let sawContentLength = false;
   for (const [k, v] of opts.headers) {
     const lk = k.toLowerCase();
     if (EDGE_HOP_BY_HOP.has(lk)) continue;
     if (lk === 'host') sawHost = true;
-    if (lk === 'content-length') sawContentLength = true;
+    if (lk === 'content-length') continue;
     reqText += `${k}: ${v}\r\n`;
   }
   if (!sawHost) reqText += `Host: ${opts.hostname}\r\n`;
@@ -402,20 +338,11 @@ async function forwardViaRawSocket(opts: {
   // Body: drain into a buffer first so we can set Content-Length. For
   // sandbox previews this is fine — request bodies are small (form posts,
   // API calls). Streaming-large-uploads can be added later if needed.
-  let reqBodyBytes: Uint8Array | null = null;
+  let reqBodyChunks: Uint8Array[] = [];
   if (opts.body) {
-    const chunks: Uint8Array[] = [];
-    const reader = opts.body.getReader();
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (value) chunks.push(value);
-    }
-    const total = chunks.reduce((s, c) => s + c.byteLength, 0);
-    reqBodyBytes = new Uint8Array(total);
-    let o = 0;
-    for (const c of chunks) { reqBodyBytes.set(c, o); o += c.byteLength; }
-    if (!sawContentLength) reqText += `Content-Length: ${total}\r\n`;
+    const bounded = await readBoundedBody(opts.body, EDGE_MAX_REQUEST_BODY_BYTES);
+    reqBodyChunks = bounded.chunks;
+    reqText += `Content-Length: ${bounded.total}\r\n`;
   }
   reqText += '\r\n';
   const reqBytes = new TextEncoder().encode(reqText);
@@ -430,8 +357,17 @@ async function forwardViaRawSocket(opts: {
     let chunkBuf = new Uint8Array(0);
     let chunkRemaining = 0;
     let chunkExpectSize = true;
+    let bodyFailed = false;
+
+    const failBody = (message: string) => {
+      if (bodyFailed) return;
+      bodyFailed = true;
+      try { bodyController?.error(new Error(message)); } catch {}
+      try { sock?.end?.(); } catch {}
+    };
 
     const feedBody = (data: Uint8Array) => {
+      if (bodyFailed) return;
       if (!chunked) {
         if (identityRemaining === 0) return;
         if (identityRemaining > 0) {
@@ -453,10 +389,20 @@ async function forwardViaRawSocket(opts: {
       while (chunkBuf.length > 0) {
         if (chunkExpectSize) {
           const nl = indexOfCRLF(chunkBuf);
-          if (nl < 0) return;
-          const line = new TextDecoder('windows-1252').decode(chunkBuf.subarray(0, nl));
-          const sizeHex = line.split(';')[0].trim();
-          chunkRemaining = parseInt(sizeHex, 16);
+          if (nl < 0) {
+            if (chunkBuf.length > EDGE_MAX_CHUNK_LINE_BYTES) failBody('upstream chunk-size line too large');
+            return;
+          }
+          if (nl > EDGE_MAX_CHUNK_LINE_BYTES) {
+            failBody('upstream chunk-size line too large');
+            return;
+          }
+          try {
+            chunkRemaining = parseChunkSizeLine(chunkBuf.subarray(0, nl));
+          } catch (error: any) {
+            failBody(error?.message ?? 'malformed upstream chunk-size line');
+            return;
+          }
           chunkBuf = chunkBuf.subarray(nl + 2);
           chunkExpectSize = false;
           if (chunkRemaining === 0) {
@@ -473,6 +419,10 @@ async function forwardViaRawSocket(opts: {
             if (chunkRemaining > 0) return;
           }
           if (chunkBuf.length < 2) return;
+          if (chunkBuf[0] !== 0x0d || chunkBuf[1] !== 0x0a) {
+            failBody('malformed upstream chunk terminator');
+            return;
+          }
           chunkBuf = chunkBuf.subarray(2);
           chunkExpectSize = true;
         }
@@ -535,7 +485,7 @@ async function forwardViaRawSocket(opts: {
         open(s) {
           sock = s;
           s.write(reqBytes);
-          if (reqBodyBytes) s.write(reqBodyBytes);
+          for (const chunk of reqBodyChunks) s.write(chunk);
           // If the client (browser / curl) gives up while we're still
           // waiting on the upstream, propagate by closing the socket.
           // No app-level timer — the client's own deadline is the only
@@ -606,6 +556,7 @@ for (const sig of ['SIGTERM', 'SIGINT'] as const) {
 
 const server = Bun.serve<WSData>({
   port: PORT,
+  maxRequestBodySize: EDGE_MAX_REQUEST_BODY_BYTES,
   // Auto-resume can wait up to AUTO_RESUME_MS (default 30 s) for a paused
   // sandbox to come back. Default Bun idleTimeout is 10 s, which closes the
   // connection mid-resume. Lift it generously.
@@ -622,10 +573,16 @@ const server = Bun.serve<WSData>({
     const host = req.headers.get('host') ?? '';
     const parsed = parseHost(host);
     if (!parsed) return notFound('host-format');
+    const announcedLength = req.headers.get('content-length');
+    if (announcedLength !== null) {
+      if (!/^\d+$/.test(announcedLength)) return new Response('invalid content-length', { status: 400 });
+      const length = Number(announcedLength);
+      if (!Number.isSafeInteger(length)) return new Response('invalid content-length', { status: 400 });
+      if (length > EDGE_MAX_REQUEST_BODY_BYTES) return new Response('request body too large', { status: 413 });
+    }
 
-    // Prefer CP-signed hint header (avoids per-request Postgres roundtrip from
-    // the host edge — Postgres is bound to the CP's localhost). Falls back to
-    // direct DB lookup when the gateway isn't in front of us (single-host dev).
+    // Prefer the CP-signed hint header. Direct host traffic falls back to the
+    // narrowly-scoped CP route API; the edge never receives a database URL.
     let route = await routeFromHint(
       req.headers.get('x-pt-route'),
       req.headers.get('x-pt-route-sig'),
@@ -712,6 +669,7 @@ const server = Bun.serve<WSData>({
       return resp;
     } catch (e: any) {
       console.log(`[edge] ${req.method} ${host} ERR ${e?.message ?? e}`);
+      if (e instanceof BodyTooLargeError) return new Response('request body too large', { status: 413 });
       return new Response(`Upstream error: ${e?.message ?? e}`, { status: 502 });
     }
   },

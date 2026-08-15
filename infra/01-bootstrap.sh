@@ -339,10 +339,9 @@ fi
 # branch did to node-2 (pt-host-ams-2). Never skip it: install bun on every host.
 log "11/11 install Bun (control-plane + per-host edge-proxy runtime)"
 if ! command -v bun >/dev/null 2>&1; then
-  curl -fsSL https://bun.sh/install | bash >/dev/null 2>&1 || {
-    echo "[!] Bun install failed — install manually: https://bun.sh/install"; exit 4;
+  bash "$(dirname "$0")/scripts/install-host-bun.sh" || {
+    echo "[!] Bun install failed integrity or runtime checks"; exit 4;
   }
-  install -m 0755 ~/.bun/bin/bun /usr/local/bin/bun
   ok "Bun installed → /usr/local/bin/bun ($(/usr/local/bin/bun --version))"
 else
   ln -sf "$(command -v bun)" /usr/local/bin/bun 2>/dev/null || true

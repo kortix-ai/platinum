@@ -442,7 +442,7 @@ async function authenticateOAuthAccessToken(token: string): Promise<AuthCtx | nu
   if (token.split('.').length !== 3) return null;
   try {
     const { auth } = await import('./auth/index');
-    const verify = oauthProviderResourceClient(auth).getActions().verifyAccessToken;
+    const verify = oauthProviderResourceClient(auth).getActions().verifyBearerToken;
     const resource = oauthResource();
     const payload = await verify(token, {
       jwksUrl: `${oauthIssuer()}/api/auth/jwks`,

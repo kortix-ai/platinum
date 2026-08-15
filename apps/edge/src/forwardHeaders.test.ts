@@ -119,6 +119,25 @@ describe('what must reach the app untouched', () => {
   });
 });
 
+describe('edge credentials never reach the guest', () => {
+  const internal = {
+    'x-pt-token': 'preview-secret',
+    'x-pt-preview-token': 'preview-secret-2',
+    'x-pt-route': 'signed-route-payload',
+    'x-pt-route-sig': 'signed-route-signature',
+  };
+
+  test('HTTP strips every preview and route-auth header', () => {
+    const out = buildForwardHeaders(req(internal), HOST, TARGET, IP);
+    for (const name of Object.keys(internal)) expect(out.has(name)).toBe(false);
+  });
+
+  test('WebSocket strips them even if a caller asks to carry them', () => {
+    const out = buildForwardHeadersWs(req(internal), HOST, IP, Object.keys(internal));
+    for (const name of Object.keys(internal)) expect(out[name]).toBeUndefined();
+  });
+});
+
 describe('no mutation of the caller', () => {
   test('the incoming Headers object is not modified', () => {
     // The handler reuses `req.headers` after building these; mutating it in

@@ -49,8 +49,8 @@ import (
 // The rules are deliberately not qualified by iifname either: at the IP forward
 // hook the iif is the bridge (pt-br0), never the TAP.
 //
-// Ships in counter-only mode by default. PT_EGRESS_GUARD_MODE=drop enforces;
-// PT_EGRESS_GUARD=off is the kill switch.
+// Enforces by default. PT_EGRESS_GUARD_MODE=counter is an explicit audit-only
+// rollback; PT_EGRESS_GUARD=off is the emergency kill switch.
 // ---------------------------------------------------------------------------
 
 const guardChain = netguard.ChainName
@@ -68,7 +68,7 @@ func guardMode() string {
 	mode, ok := netguard.NormalizeMode(raw)
 	if !ok && !guardBadModeLog {
 		guardBadModeLog = true
-		log.Printf("[host-agent] WARN PT_EGRESS_GUARD_MODE=%q not understood, using counter", raw)
+		log.Printf("[host-agent] WARN PT_EGRESS_GUARD_MODE=%q not understood, using fail-closed drop mode", raw)
 	}
 	return mode
 }

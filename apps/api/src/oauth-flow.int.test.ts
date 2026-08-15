@@ -76,6 +76,7 @@ describe('agent OAuth flow', () => {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         client_name: 'Unsafe agent',
+        application_type: 'native',
         redirect_uris: [redirectUri],
         token_endpoint_auth_method: 'none',
         skip_consent: true,
@@ -90,6 +91,7 @@ describe('agent OAuth flow', () => {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         client_name: 'Integration agent',
+        application_type: 'native',
         redirect_uris: [redirectUri],
         token_endpoint_auth_method: 'none',
         grant_types: ['authorization_code', 'refresh_token'],
@@ -97,7 +99,7 @@ describe('agent OAuth flow', () => {
         scope: 'openid profile offline_access sandboxes:read',
       }),
     });
-    expect(registration.status).toBe(200);
+    expect(registration.status, await registration.clone().text()).toBe(201);
     const registered = await registration.json() as any;
     expect(registered.client_id).toBeString();
     expect(registered.client_secret).toBeUndefined();

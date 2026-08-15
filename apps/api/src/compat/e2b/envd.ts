@@ -9,6 +9,7 @@ import type { AuthCtx, NeutralFileEntry } from '../core/types';
 import { CompatError, getSandbox } from '../core/sandboxService';
 import { verifyEnvdAccessToken } from './accessToken';
 import { revalidateEnvdAuth } from './revalidate';
+import { envdScopeAllowed, requiredEnvdAction } from './envdScope';
 import {
   ListDirRequestSchema, ListDirResponseSchema, MakeDirRequestSchema, MakeDirResponseSchema,
   MoveRequestSchema, MoveResponseSchema, RemoveRequestSchema, RemoveResponseSchema,
@@ -704,12 +705,20 @@ export async function handleEnvdRequest(
   // live DB so a revoked key stops working immediately. Same 401 message/shape
   // as a bad token — no oracle that distinguishes "revoked" from "forged".
   if (!(await revalidateEnvdAuth(auth))) return envdError(401, 'Invalid sandbox access token');
+  const url = new URL(req.url);
+  if (pathPrefix && url.pathname.startsWith(pathPrefix)) {
+    url.pathname = url.pathname.slice(pathPrefix.length) || '/';
+  }
+  const requiredAction = requiredEnvdAction(req.method, url.pathname);
+  if (!envdScopeAllowed(auth, requiredAction)) {
+    return envdError(403, `sandbox ${requiredAction} scope required`);
+  }
   // Soft-deleted org: no writes, no execution. Enforced HERE rather than at the
   // Hono mount because the canonical vendor host routes call this function
   // directly from the Bun fetch handler, and the path-based route is registered
   // before the mount middleware — neither reaches an outer gate. Reads stay
   // open so a tenant can still retrieve files while winding down.
-  if (req.method !== 'GET' && req.method !== 'HEAD' && await isOrgTombstoned(auth.orgId)) {
+  if (requiredAction === 'write' && await isOrgTombstoned(auth.orgId)) {
     return envdError(410, 'this organization has been deleted');
   }
   // Suspension rides along for exactly the reasons above: this function is
@@ -718,16 +727,12 @@ export async function handleEnvdRequest(
   // sees these requests. Without it, a frozen tenant keeps a working exec and
   // file-write channel into every sandbox it already has — which is most of
   // what a freeze is supposed to stop.
-  if (req.method !== 'GET' && req.method !== 'HEAD') {
+  if (requiredAction === 'write') {
     const susp = await getOrgSuspension(auth.orgId);
     if (susp) return envdError(403, `this organization is suspended: ${susp.reason}`);
   }
   try {
     await getSandbox(auth, shortId);
-    const url = new URL(req.url);
-    if (pathPrefix && url.pathname.startsWith(pathPrefix)) {
-      url.pathname = url.pathname.slice(pathPrefix.length) || '/';
-    }
     if (url.pathname === '/health') return Response.json({ status: 'ok' });
     if (url.pathname === '/files') return await handleFiles(req, auth, shortId, url);
     const fsMatch = /\/filesystem\.Filesystem\/([A-Za-z]+)$/.exec(url.pathname);

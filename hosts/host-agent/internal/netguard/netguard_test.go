@@ -224,11 +224,11 @@ func TestGuardValidCIDRFamilies(t *testing.T) {
 
 func TestGuardNormalizeMode(t *testing.T) {
 	for in, want := range map[string]string{
-		"":         ModeCounter,
+		"":         ModeDrop,
 		"counter":  ModeCounter,
 		"DROP":     ModeDrop,
 		" drop  ":  ModeDrop,
-		"nonsense": ModeCounter,
+		"nonsense": ModeDrop,
 	} {
 		got, ok := NormalizeMode(in)
 		if got != want {

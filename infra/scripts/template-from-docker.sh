@@ -28,6 +28,9 @@
 
 set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "Run as root"; exit 1; }
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+SAFE_TAR_EXTRACTOR="$SCRIPT_DIR/safe-extract-tar.py"
+[ -f "$SAFE_TAR_EXTRACTOR" ] || { echo "Missing safe tar extractor: $SAFE_TAR_EXTRACTOR" >&2; exit 1; }
 
 IMAGE="${1:?usage: $0 <image:tag> <template_name> [--size-mb N] [--entrypoint auto|none|cmd]}"
 NAME="${2:?usage: $0 <image:tag> <template_name> [--size-mb N] [--entrypoint auto|none|cmd]}"
@@ -97,61 +100,17 @@ _pt_total() {
 }
 log() { _pt_emit; _pt_label="$*"; printf "\n\033[36m▶\033[0m %s\n" "$*"; }
 
-# --- chroot kernel-filesystem mounts -------------------------------------
-# The package-manager step below runs inside `chroot $WORK/rfs`. Without
-# /proc mounted, apt cannot run gpgv to verify Release signatures ("gpgv …
-# neither seems installed" although gpgv IS in the image) — apt-get update
-# fails, the install is skipped, and the `|| true` below ships a template
-# with no ip/insmod (the kortix/computer incident, reproduced 2026-06-10 on
-# debian:12 / ubuntu:22.04 / node:22). dnf verifies signatures in-process
-# and tolerates the missing mounts; apk works either way (the 60s alpine
-# stalls observed during diagnosis were an unrelated, intermittent network
-# wait inside apk's 60s io-timeout — they occur with and without these
-# mounts). We mount the kernel filesystems just for the install and tear
-# them down immediately after.
-# CRITICAL: a bind-mounted /dev under the `rm -rf "$WORK"` EXIT trap would
-# recursively delete host device nodes — so we track every mount and umount
-# (lazily, best-effort) BEFORE any rm. Mounts are best-effort: if one fails
-# the install still runs (just slow, as before), so this never makes a build
-# fail that would otherwise pass.
-_kfs_mounted=""
-mount_chroot_kfs() {
-  local rfs="$1"
-  mkdir -p "$rfs/proc" "$rfs/sys" "$rfs/dev"
-  # CRITICAL — sever mount propagation to the host BEFORE anything can leak back.
-  # This script runs in the host's ROOT mount namespace (buildio.go launches the
-  # build with only Setpgid, no CLONE_NEWNS). The host's /dev is `shared`
-  # propagation, so a plain `mount --bind /dev` joins that shared peer group and a
-  # later bind/unmount/delete inside the chroot propagates BACK to the real host
-  # /dev. A SIGKILLed build (unhandleable → EXIT trap skipped, mounts leak) then
-  # leaves a live host-/dev bind, and any recursive delete that walks into it
-  # corrupts the host's device nodes (the /dev-corruption incident). `mount
-  # --make-rslave` right after each bind detaches it from the shared peer group so
-  # events flow host→chroot but NEVER chroot→host: an unmount or delete inside the
-  # chroot can no longer reach the host /dev. Best-effort like the mounts
-  # themselves — if make-rslave fails the build still runs (|| true).
-  mount -t proc  proc  "$rfs/proc" 2>/dev/null && { mount --make-rslave "$rfs/proc" 2>/dev/null || true; _kfs_mounted="$rfs/proc $_kfs_mounted"; }
-  mount -t sysfs sysfs "$rfs/sys"  2>/dev/null && { mount --make-rslave "$rfs/sys"  2>/dev/null || true; _kfs_mounted="$rfs/sys $_kfs_mounted"; }
-  mount --bind   /dev  "$rfs/dev"  2>/dev/null && { mount --make-rslave "$rfs/dev"  2>/dev/null || true; _kfs_mounted="$rfs/dev $_kfs_mounted"; }
+CTID=""
+cleanup() {
+  _pt_total
+  if [ -n "$CTID" ]; then podman rm -f "$CTID" >/dev/null 2>&1 || true; fi
+  rm -rf "$WORK"
 }
-umount_chroot_kfs() {
-  # set -e–proof: this also runs inside the EXIT trap, where a single failing
-  # command would abort the rest of the cleanup (umounts AND the rm -rf).
-  # Verified the hard way: an instrumented trap died mid-cleanup on a
-  # non-zero findmnt and leaked all three mounts.
-  local m
-  for m in $_kfs_mounted; do umount -l "$m" 2>/dev/null || true; done
-  _kfs_mounted=""
-}
-trap '_pt_total; umount_chroot_kfs; rm -rf "$WORK"' EXIT
-# Route fatal signals through `exit` so the EXIT trap above actually runs:
-# bash does NOT reliably run EXIT traps when killed by an unhandled signal,
-# and the host-agent / timeout(1) deliver SIGTERM on build cancellation.
-# Without this, a cancelled build leaks the chroot mounts below — and a
-# leaked $WORK/dev bind is a live grenade for any later recursive delete.
-# (SIGKILL is unhandleable: it leaks the mounts AND skips rm -rf — nothing
-# under $WORK is deleted, so /dev is never recursed into; manual cleanup
-# must umount before removing.)
+trap cleanup EXIT
+# Route catchable fatal signals through `exit` so the EXIT cleanup runs when
+# host-agent or timeout(1) cancels a build. SIGKILL remains unhandleable and can
+# leave the private scratch directory behind, but no host filesystem is mounted
+# beneath it.
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -163,10 +122,50 @@ else
   log "Using local image $IMAGE (--skip-pull set)"
 fi
 
+log "Installing runtime dependencies inside an isolated Podman container"
+# Never chroot into an attacker-controlled image on the host. The dependency
+# installer runs with Podman's namespaces and seccomp profile, no host volumes,
+# a bridged (not host) network, no-new-privileges, and resource ceilings.
+read -r -d '' RUNTIME_DEPS_SCRIPT <<'DEPS' || true
+set -u
+retry() {
+  label="$1"; shift
+  i=1
+  exit_code=1
+  while [ "$i" -le 3 ]; do
+    if /bin/sh -c "$*"; then exit_code=0; break; fi
+    echo "runtime dependency install: $label failed ($i/3)" >&2
+    sleep "$i"
+    i=$((i + 1))
+  done
+  return "$exit_code"
+}
+if [ -f /etc/alpine-release ]; then
+  retry "apk add" "apk add --no-cache iproute2 kmod util-linux" || true
+elif [ -f /etc/debian_version ]; then
+  retry "apt-get update" "DEBIAN_FRONTEND=noninteractive apt-get update -o Acquire::Retries=3 --error-on=any" || true
+  retry "apt-get install" "DEBIAN_FRONTEND=noninteractive apt-get update -o Acquire::Retries=3 >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends iproute2 kmod mount procps" || true
+  rm -rf /var/lib/apt/lists/* /var/cache/apt/* 2>/dev/null || true
+elif [ -f /etc/redhat-release ]; then
+  retry "dnf install" "(microdnf install -y iproute kmod util-linux || dnf install -y iproute kmod util-linux)" || true
+fi
+DEPS
+CTID=$(podman create \
+  --network=bridge \
+  --security-opt=no-new-privileges \
+  --pids-limit=2048 \
+  --memory=8g \
+  --user=0 \
+  --entrypoint=/bin/sh \
+  "$IMAGE" -c "$RUNTIME_DEPS_SCRIPT")
+if ! podman start --attach "$CTID"; then
+  echo "WARN: isolated dependency installer exited non-zero; the post-export dependency gate will decide whether the image is usable." >&2
+fi
+
 log "Exporting image rootfs"
-CTID=$(podman create "$IMAGE")
 podman export "$CTID" > "$WORK/rootfs.tar"
 podman rm "$CTID" >/dev/null
+CTID=""
 
 # --- PRE-BUILD CAPACITY GUARD ------------------------------------------------
 # Fail FAST and CLEAN if the build disk can't hold the whole build, instead of
@@ -185,7 +184,7 @@ podman rm "$CTID" >/dev/null
 TAR_MB=$(( $(stat -c%s "$WORK/rootfs.tar" 2>/dev/null || echo 0) / 1048576 ))
 EXT4_EST_MB=$(( TAR_MB * 14 / 10 + 256 ))
 [ "$MAX_SIZE_MB" -gt 0 ] && [ "$EXT4_EST_MB" -gt "$MAX_SIZE_MB" ] && EXT4_EST_MB="$MAX_SIZE_MB"
-GUARD_MARGIN_MB=2048          # fs metadata, chroot apt writes, pt-init/agent/modules
+GUARD_MARGIN_MB=2048          # fs metadata, package writes, pt-init/agent/modules
 WORK_FS=$(df -P "$WORK"          | awk 'NR==2{print $6}')
 TPL_FS=$(df -P "$TEMPLATE_DIR"   | awk 'NR==2{print $6}')
 # NEED on the WORK fs: tar (already written) + extracted tree + margin, and the
@@ -202,7 +201,7 @@ fi
 
 log "Extracting tar → working dir"
 mkdir "$WORK/rfs"
-tar -xf "$WORK/rootfs.tar" -C "$WORK/rfs"
+python3 "$SAFE_TAR_EXTRACTOR" "$WORK/rootfs.tar" "$WORK/rfs"
 
 log "Detecting distro family"
 if [ -f "$WORK/rfs/etc/alpine-release" ]; then
@@ -216,10 +215,8 @@ else
 fi
 log "  → $FAMILY"
 
-# Nameserver + hostname + hosts FIRST — apt-get update inside the chroot
-# below needs DNS to reach archive.ubuntu.com; without resolv.conf the install
-# silently fails and we end up with no `ip` / no `kmod` in the rootfs (that's
-# how the kortix/computer build kept landing without iproute2).
+# Populate guest network identity after the isolated package install. Some base
+# images omit these files and would otherwise fail guest-local networking.
 cat > "$WORK/rfs/etc/resolv.conf" << 'EOF'
 nameserver 1.1.1.1
 nameserver 8.8.8.8
@@ -237,59 +234,8 @@ ff02::1     ip6-allnodes
 ff02::2     ip6-allrouters
 EOF
 
-# Install minimal runtime tools required by pt-init (ip, mount, insmod).
-# Slim base images often strip these — we bring them in.
-#
-# The chroot package manager reaches out over the network. A transient mirror
-# flake there is fatal in the worst way: `apt-get update` prints
-# "W: Some index files failed to download" but exits 0, so the following
-# `apt-get install` runs against a half-populated index and reports
-# "E: Unable to locate package kmod" — the rootfs then ships without insmod and
-# the presence-gate below correctly refuses it, failing the whole build over a
-# blip. (Reproduced 2026-07-07: one kortix-default build hit exactly this while
-# every neighbouring build succeeded; the chroot apt worked again minutes later.)
-# So: run the metadata refresh in its own retriable step and treat a failed
-# refresh as retriable rather than blindly installing against a stale index.
-_pkg_retry() { # <label> <cmd...> — up to 3 attempts w/ backoff, tolerant of blips
-  local label="$1"; shift
-  local i
-  for i in 1 2 3; do
-    if chroot "$WORK/rfs" /bin/sh -c "$*" 2>&1 | tail -6; then return 0; fi
-    log "  ↻ $label failed (attempt $i/3) — retrying after ${i}s"
-    sleep "$i"
-  done
-  return 1
-}
-log "Ensuring runtime deps (iproute2, kmod, mount) are present"
-mount_chroot_kfs "$WORK/rfs"
-case "$FAMILY" in
-  alpine)
-    _pkg_retry "apk add" "apk add --no-cache iproute2 kmod util-linux" || true
-    ;;
-  debian)
-    # Refresh + install, each retry re-doing the refresh. The failure we're
-    # guarding against (2026-07-07) is subtle: `apt-get update` returns 0 even
-    # when it only fetched SOME indexes ("W: Some index files failed to
-    # download … old ones used instead"), so a plain retry-on-exit-code never
-    # fires — and the very next `apt-get install` then dies with "E: Unable to
-    # locate package kmod" against the half-populated index. So (a) make the
-    # refresh itself hard-fail on ANY missing index (`--error-on=any`) so a
-    # partial blip actually triggers our retry, and (b) fold the refresh into
-    # the install retry so each install attempt runs against a freshly
-    # re-fetched index. `Acquire::Retries=3` handles same-attempt TCP blips.
-    _pkg_retry "apt-get update" \
-      "DEBIAN_FRONTEND=noninteractive apt-get update -o Acquire::Retries=3 --error-on=any" || true
-    _pkg_retry "apt-get install" \
-      "DEBIAN_FRONTEND=noninteractive apt-get update -o Acquire::Retries=3 >/dev/null 2>&1; DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends iproute2 kmod mount procps" || true
-    chroot "$WORK/rfs" /bin/sh -c "rm -rf /var/lib/apt/lists/* /var/cache/apt/* 2>/dev/null" || true
-    ;;
-  rhel)
-    _pkg_retry "dnf install" "(microdnf install -y iproute kmod util-linux || dnf install -y iproute kmod util-linux)" || true
-    ;;
-esac
-umount_chroot_kfs
-
-# Hard gate: Step 3 contractually leaves `ip`, `insmod` and `mount` in the
+# Hard gate: the isolated dependency step contractually leaves `ip`, `insmod`
+# and `mount` in the rootfs.
 # rootfs. The kortix/computer incident shipped templates without iproute2 for
 # months because the install failure was swallowed by `|| true` — and the
 # mounts above are best-effort, so a silent failure is still reachable.
@@ -338,7 +284,7 @@ sinstall() { # <mode> <src> <dst>
 }
 
 # Belt-and-braces: copy host's `ip` as /sbin/pt-ip so pt-init has a
-# fallback when the chroot apt-install still doesn't yield a working `ip`
+# fallback when the isolated package install still doesn't yield a working `ip`
 # (e.g. webtop's libbpf-linked iproute2 is missing libbpf.so.1 in the image).
 if [ -x /sbin/ip ]; then
   sinstall 0755 /sbin/ip "$WORK/rfs/sbin/pt-ip" 2>/dev/null || true

@@ -27,6 +27,7 @@ import { readFileSync } from 'node:fs';
 mock.module('./db/client', () => ({
   db: {
     select: () => ({ from: () => ({ where: () => ({ limit: async () => [] }) }) }),
+    insert: () => ({ values: (values: unknown) => ({ returning: async () => [values] }) }),
     execute: async () => [],
   },
   sql: {},

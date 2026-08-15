@@ -22,6 +22,13 @@
 
 export type ForwardTarget = { port: number; shortId: string };
 
+const EDGE_ONLY_HEADERS = new Set([
+  'x-pt-token',
+  'x-pt-preview-token',
+  'x-pt-route',
+  'x-pt-route-sig',
+]);
+
 /**
  * Build the headers the edge sends upstream to the guest.
  *
@@ -35,6 +42,7 @@ export function buildForwardHeaders(
   clientIp: string,
 ): Headers {
   const out = new Headers(incoming);
+  for (const header of EDGE_ONLY_HEADERS) out.delete(header);
 
   // The guest's own router keys off `<port>-<shortId>`, so the Host is rewritten
   // to an internal name it can parse. The PUBLIC hostname is preserved in
@@ -65,6 +73,7 @@ export function buildForwardHeadersWs(
 ): Record<string, string> {
   const out: Record<string, string> = {};
   for (const h of carry) {
+    if (EDGE_ONLY_HEADERS.has(h.toLowerCase())) continue;
     const v = incoming.get(h);
     if (v) out[h] = v;
   }

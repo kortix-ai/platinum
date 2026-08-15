@@ -140,8 +140,8 @@ nft list chain inet platinum_filter forward >/dev/null 2>&1 || nft add chain ine
 # this chain at runtime (it re-applies it every 60s); this only covers the
 # window before the agent runs. Own base chain at priority -10 so it is
 # evaluated before the priority-0 forward chain, destination-only so a guest
-# cannot spoof past it. Counter-only unless PT_EGRESS_GUARD_MODE=drop.
-GUARD_MODE="${PT_EGRESS_GUARD_MODE:-counter}"
+# cannot spoof past it. Enforced unless PT_EGRESS_GUARD_MODE=counter is set.
+GUARD_MODE="${PT_EGRESS_GUARD_MODE:-drop}"
 if [ "$GUARD_MODE" = "drop" ]; then GUARD_VERDICT=drop; else GUARD_VERDICT=; fi
 nft list chain inet platinum_filter guard >/dev/null 2>&1 || \
   nft add chain inet platinum_filter guard '{ type filter hook forward priority -10 ; policy accept ; }'
@@ -360,7 +360,7 @@ fi
 #
 # Starting the agent is what registers this host with the control plane and
 # makes it SCHEDULABLE. The edge-proxy step below used to run after that, and it
-# aborts hard when PT_EDGE_HMAC_SECRET / PT_DATABASE_URL are missing — so a
+# aborts hard when PT_EDGE_HMAC_SECRET is missing — so a
 # failure there left a registered, schedulable host with no edge on :80, and
 # every sandbox placed on it 502s ("Starting the agent" hangs forever).
 #
@@ -374,8 +374,7 @@ fi
 # install that cannot bring up the edge dies BEFORE the host is ever advertised.
 
 log "6/7 edge-proxy (Bun) on :80 — REQUIRED for sandbox preview/agent traffic"
-: "${PT_EDGE_HMAC_SECRET:?edge-proxy needs PT_EDGE_HMAC_SECRET (MUST equal the CP's EDGE_HMAC_SECRET, else every signed CP hint is rejected -> 502)}"
-: "${PT_DATABASE_URL:?edge-proxy needs PT_DATABASE_URL (Platinum DB — the edge's sandbox->internal_ip resolve)}"
+: "${PT_EDGE_HMAC_SECRET:?edge-proxy needs PT_EDGE_HMAC_SECRET (MUST equal the control-plane EDGE_HMAC_SECRET, else every signed CP hint is rejected -> 502)}"
 id platinum >/dev/null 2>&1 || useradd --system --shell /bin/bash --home /var/platinum --create-home platinum
 # Host CPUs are not uniformly AVX2-capable. Install Bun's x64 baseline build so
 # the edge proxy cannot crash with SIGILL after an otherwise healthy host roll.
@@ -386,8 +385,8 @@ id platinum >/dev/null 2>&1 || useradd --system --shell /bin/bash --home /var/pl
 chown -R platinum:platinum "$REPO_DIR/apps/edge/node_modules"
 install -d -m 0755 /etc/platinum
 cat > /etc/platinum/edge-proxy.env <<EDGEENV
-DATABASE_URL=$PT_DATABASE_URL
 EDGE_HMAC_SECRET=$PT_EDGE_HMAC_SECRET
+CONTROL_PLANE_URL=$PT_API_URL
 EDGE_PORT=80
 EDGEENV
 chmod 0600 /etc/platinum/edge-proxy.env

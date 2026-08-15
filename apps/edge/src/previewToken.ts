@@ -1,6 +1,5 @@
 // Preview-token extraction for the edge proxy. Kept in its own module so the
-// header-precedence contract is unit-testable without booting Bun.serve + the
-// DB connection that src/server.ts opens on import.
+// header-precedence contract is unit-testable without booting Bun.serve.
 //
 // Accepted forms, all carrying the same HMAC token, same verify path:
 //   ?t=<token>                    query  — what platinum mints into expose URLs

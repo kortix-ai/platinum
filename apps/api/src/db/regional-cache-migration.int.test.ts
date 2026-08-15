@@ -1,6 +1,6 @@
-// Prove the reconciled 0049 migration on the three databases this draft can
-// encounter: empty, current main through 0048, and a developer DB where the old
-// draft schema was applied without the canonical 0049 ledger row.
+// Prove the current migration tail on the three databases this branch can
+// encounter: empty, previous-main, and a developer DB where the newest schema
+// was applied without its canonical ledger row.
 
 import { expect, test } from 'bun:test';
 import { drizzle } from 'drizzle-orm/postgres-js';
@@ -62,6 +62,14 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       cacheBinding: boolean;
       descriptor: boolean;
       bindingConstraints: number;
+      githubInstallStates: boolean;
+      gitInstallUniq: boolean;
+      oauthResource: boolean;
+      oauthClientResource: boolean;
+      oauthClientAssertion: boolean;
+      oauthClientDiscoveryId: boolean;
+      oauthAccessResources: boolean;
+      oauthJwksAlgorithm: boolean;
     }[]>`
       select
         (select count(*)::int from drizzle.__drizzle_migrations) as "ledgerCount",
@@ -76,7 +84,21 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
                   and column_name = 'snap_refs_descriptor_key') as descriptor,
         (select count(*)::int from pg_constraint
           where conname = 'api_keys_one_machine_binding_ck'
-            and conrelid = 'api_keys'::regclass) as "bindingConstraints"`;
+            and conrelid = 'api_keys'::regclass) as "bindingConstraints",
+        to_regclass('public.github_install_states') is not null as "githubInstallStates",
+        to_regclass('public.git_connections_live_installation_uniq') is not null as "gitInstallUniq",
+        to_regclass('public.bauth_oauth_resource') is not null as "oauthResource",
+        to_regclass('public.bauth_oauth_client_resource') is not null as "oauthClientResource",
+        to_regclass('public.bauth_oauth_client_assertion') is not null as "oauthClientAssertion",
+        exists(select 1 from information_schema.columns
+                where table_schema = 'public' and table_name = 'bauth_oauth_client'
+                  and column_name = 'client_discovery_id') as "oauthClientDiscoveryId",
+        exists(select 1 from information_schema.columns
+                where table_schema = 'public' and table_name = 'bauth_oauth_access_token'
+                  and column_name = 'resources') as "oauthAccessResources",
+        exists(select 1 from information_schema.columns
+                where table_schema = 'public' and table_name = 'bauth_jwks'
+                  and column_name = 'alg') as "oauthJwksAlgorithm"`;
     expect(state).toEqual({
       ledgerCount: migrations.length,
       watermark: String(finalMigration.folderMillis),
@@ -85,14 +107,22 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       cacheBinding: true,
       descriptor: true,
       bindingConstraints: 1,
+      githubInstallStates: true,
+      gitInstallUniq: true,
+      oauthResource: true,
+      oauthClientResource: true,
+      oauthClientAssertion: true,
+      oauthClientDiscoveryId: true,
+      oauthAccessResources: true,
+      oauthJwksAlgorithm: true,
     });
   } finally {
     await sql.end();
   }
 }
 
-test.skipIf(!DB_READY)('0049 installs fresh, upgrades 0048, and adopts the old draft schema', async () => {
-  expect(finalMigration.folderMillis).toBe(1786787662395);
+test.skipIf(!DB_READY)('the migration tail installs fresh, upgrades previous main, and adopts an untracked schema', async () => {
+  expect(finalMigration.folderMillis).toBe(1786790000000);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

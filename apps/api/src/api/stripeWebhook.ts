@@ -76,7 +76,7 @@ function isPermanent(err: any): boolean {
 
 // ── bounded raw-body read ─────────────────────────────────────────────────
 
-type BodyRead =
+export type BodyRead =
   | { ok: true; payload: Buffer }
   | { ok: false; tooLarge: true }
   | { ok: false; tooLarge: false; reason: string };

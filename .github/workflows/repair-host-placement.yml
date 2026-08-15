@@ -34,6 +34,7 @@ jobs:
           HOST_INPUT: ${{ inputs.host }}
           REGION_INPUT: ${{ inputs.region }}
           ZONE_INPUT: ${{ inputs.zone }}
+          HOSTS_KNOWN_HOSTS: ${{ vars.HOSTS_KNOWN_HOSTS }}
           DEPLOY_KEY: ${{ secrets.CP_DEPLOY_SSH_KEY }}
         run: |
           python3 - "$HOST_INPUT" <<'PY'
@@ -50,6 +51,9 @@ jobs:
           [ -n "$(printf %s "$DEPLOY_KEY" | tr -d '[:space:]')" ] || {
             echo "::error::CP_DEPLOY_SSH_KEY is empty"; exit 1;
           }
+          [ -n "$(printf %s "$HOSTS_KNOWN_HOSTS" | tr -d '[:space:]')" ] || {
+            echo "::error::HOSTS_KNOWN_HOSTS is empty in the selected GitHub Environment"; exit 1;
+          }
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
           printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/deploy
@@ -62,7 +66,7 @@ jobs:
             StrictHostKeyChecking yes
           EOF
           chmod 600 ~/.ssh/config
-          ssh-keyscan -T 10 -t ed25519 "$HOST_INPUT" 2>/dev/null > ~/.ssh/known_hosts
+          printf '%s\n' "$HOSTS_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/known_hosts
           ssh -o ConnectTimeout=10 "$HOST_INPUT" true
 

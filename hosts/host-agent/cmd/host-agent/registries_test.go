@@ -28,7 +28,9 @@ func TestBuildAssertsShortNameResolution(t *testing.T) {
 	// Every `podman build` must be preceded by the guard. Counting is the point:
 	// a NEW build path added later without it reintroduces the bug on that path
 	// only, which is exactly the kind of gap that hides for weeks.
-	builds := strings.Count(text, `"podman", "build", "--network=host"`)
+	// Builds intentionally use an isolated bridge. Host networking gives a
+	// tenant-controlled Dockerfile direct reachability to host-only services.
+	builds := strings.Count(text, `"podman", "build", "--network=bridge"`)
 	guards := strings.Count(text, "ensurePodmanShortNames()")
 	if builds == 0 {
 		t.Fatal("no podman build site found — this test is watching the wrong file")

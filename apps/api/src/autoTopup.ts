@@ -55,6 +55,7 @@
 import { db } from './db/client';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
+import { postgresError } from './dbErrors';
 import { cfgBool, cfgNumber, K } from './config';
 import { getStripe } from './stripe';
 import {
@@ -509,7 +510,7 @@ async function topUpOrg(cand: Candidate, cfg: TopupConfig): Promise<Outcome> {
     decision = await db.transaction(async (tx: any) =>
       claimUnderLock(tx as Executor, cand, card, cfg, attemptId, idempotencyKey));
   } catch (e: any) {
-    const code = e?.code ?? e?.cause?.code;
+    const code = postgresError(e)?.code;
     if (code === '23505') {
       // Second line of defence: an attempt is already pending/processing for this
       // org — almost always the previous cycle's charge whose webhook has not
