@@ -615,6 +615,7 @@ install_service() {
   require_command groupadd
   require_command useradd
   require_command install
+  require_command runuser
   require_command systemctl
   require_command sed
 
@@ -642,6 +643,18 @@ install_service() {
   if ! id -u platinum-cache >/dev/null 2>&1; then
     useradd --system --gid platinum-cache --home-dir /nonexistent --shell /usr/sbin/nologin platinum-cache
   fi
+  # Validate the identity that will actually run the service before consuming
+  # the one-time enrollment credential. A data root can be root-readable while
+  # an ancestor (for example /var/platinum mode 0750) denies this dedicated user
+  # traversal. Discovering that after registration strands a live node row and
+  # burns the ctok even though no cache process can start.
+  install -d -m 0700 -o platinum-cache -g platinum-cache "$DATA_ROOT/chunks"
+  if ! runuser -u platinum-cache -- test -x "$DATA_ROOT"; then
+    die "platinum-cache cannot traverse the data root or one of its ancestors: $DATA_ROOT"
+  fi
+  if ! runuser -u platinum-cache -- test -w "$DATA_ROOT/chunks"; then
+    die "platinum-cache cannot write the cache directory: $DATA_ROOT/chunks"
+  fi
   register_node "$token_temp" "$response_temp" "$node_key_temp" "$grant_keyring_temp" "$node_id_temp" "$region_temp"
   # The ctok must not survive registration, including in the temporary tree.
   : > "$token_temp"
@@ -666,7 +679,6 @@ EOF
   install -d -m 0755 /etc/platinum "$DROPIN_DIR"
   install -d -m 0755 /usr/local/libexec
   install -d -m 0700 -o platinum-cache -g platinum-cache /var/lib/platinum-cache-agent
-  install -d -m 0700 -o platinum-cache -g platinum-cache "$DATA_ROOT/chunks"
   install -m 0755 -o root -g root "$BINARY_SOURCE" "$BINARY_DEST"
   install -m 0644 -o root -g root "$UNIT_SOURCE" "$UNIT_DEST"
   install -m 0644 -o root -g root "$ALERT_UNIT_SOURCE" "$ALERT_UNIT_DEST"

@@ -237,6 +237,14 @@ grep -Fq 'install -m 0600 -o platinum-cache -g platinum-cache "$grant_keyring_te
 grep -Fq 'ReadWritePaths=$DATA_ROOT' "$SCRIPT"
 grep -Fq 'ConditionPathIsMountPoint=$DATA_ROOT' "$SCRIPT"
 grep -Fq 'MemoryMax=$PROCESS_MEMORY_MAX_BYTES' "$SCRIPT"
+grep -Fq 'runuser -u platinum-cache -- test -x "$DATA_ROOT"' "$SCRIPT"
+grep -Fq 'runuser -u platinum-cache -- test -w "$DATA_ROOT/chunks"' "$SCRIPT"
+preflight_line="$(grep -nF 'runuser -u platinum-cache -- test -x "$DATA_ROOT"' "$SCRIPT" | cut -d: -f1)"
+register_line="$(grep -nF 'register_node "$token_temp"' "$SCRIPT" | tail -1 | cut -d: -f1)"
+if [ "$preflight_line" -ge "$register_line" ]; then
+  echo 'service-user data-root preflight must run before token-consuming registration' >&2
+  exit 1
+fi
 
 if grep -Eq 'PT_CACHE_(BEARER_)?TOKEN=' "$ROOT/infra/cache-agent.env.example"; then
   echo 'env example contains an inline bearer token' >&2
