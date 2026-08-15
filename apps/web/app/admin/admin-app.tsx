@@ -29,6 +29,7 @@ import { FitAddon } from 'xterm-addon-fit';
 import 'xterm/css/xterm.css';
 import { SpawnSandboxModal } from '@/components/spawn-sandbox-modal';
 import { DateTimePicker } from '@/components/date-picker';
+import { createPollGate } from './polling';
 
 // Re-publish xterm as globals so the original `new window.Terminal({...})` and
 // `new window.FitAddon.FitAddon()` code paths in TerminalModal still resolve.
@@ -548,18 +549,63 @@ const useInterval = (fn, ms) => {
     const id = setInterval(() => ref.current(), ms); return () => clearInterval(id);
   }, [ms]);
 };
-const useFetch = (path, token, ms) => {
-  const [data, setData] = useState(null);
+
+// Network-level GET dedup in apiFetch is not enough for polling. Every caller
+// still receives a cloned Response and runs r.json(), so a 12-second response
+// on a 3-second interval used to create four full object graphs at once. That
+// is the exact multiplier we cannot afford around overview.json: before #665,
+// one parse was 3.2 MB and an open admin tab pushed the CP across the 3 GB
+// handover line three times in 50 minutes.
+//
+// This hook suppresses the tick BEFORE apiJSON, pauses background tabs, and
+// invalidates a late response when the URL changes. Manual reloads may run in a
+// hidden tab, but never overlap an in-flight read for the same URL.
+const useSingleFlightJSON = (path, token, ms, initialData) => {
+  const [data, setData] = useState(initialData);
   const [err, setErr] = useState(null);
   const [loading, setLoading] = useState(true);
-  const load = useCallback(async () => {
-    try { setData(await apiJSON(path, token)); setErr(null); }
-    catch (e) { setErr(e.message); }
-    finally { setLoading(false); }
+  const gate = useRef(null);
+  if (!gate.current) gate.current = createPollGate();
+
+  const load = useCallback(async (force = false) => {
+    const key = `GET ${path}`;
+    const pollToken = gate.current.begin(key, force);
+    if (pollToken === null) return false;
+    // Clear only when this invocation actually acquires the gate. A late
+    // response from an invalidated URL must never clear a newer error.
+    setErr(null);
+    try {
+      const next = await apiJSON(path, token);
+      if (gate.current.isCurrent(pollToken)) {
+        setData(next);
+      }
+    } catch (e) {
+      if (gate.current.isCurrent(pollToken)) setErr(e.message);
+    } finally {
+      if (gate.current.isCurrent(pollToken)) setLoading(false);
+      gate.current.finish(pollToken);
+    }
+    return true;
   }, [path, token]);
-  useEffect(() => { load(); }, [load]);
-  useInterval(load, ms);
-  return { data, err, loading, reload: load };
+
+  useEffect(() => {
+    load(true);
+    return () => gate.current.invalidate();
+  }, [load]);
+  useInterval(() => load(false), ms);
+  useEffect(() => {
+    if (!Number.isFinite(ms) || ms <= 0) return;
+    const resume = () => {
+      if (document.visibilityState === 'visible') load(false);
+    };
+    document.addEventListener('visibilitychange', resume);
+    return () => document.removeEventListener('visibilitychange', resume);
+  }, [load, ms]);
+  return { data, err, loading, reload: () => load(true) };
+};
+
+const useFetch = (path, token, ms) => {
+  return useSingleFlightJSON(path, token, ms, null);
 };
 
 // ── shared pager + paginated fetch hook ──────────────────────────────────
@@ -621,21 +667,11 @@ const useDebounced = (value, ms = 300) => {
 };
 
 const usePaginated = (baseUrl, token, { limit, offset, q, extra }, pollMs = 0) => {
-  const [data, setData] = useState({ rows: [], total: 0, has_more: false });
-  const [err, setErr]   = useState(null);
-  const [loading, setLoading] = useState(true);
   const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
   if (q) params.set('q', q);
   for (const [k, v] of Object.entries(extra || {})) if (v !== undefined && v !== '' && v !== 'all') params.set(k, String(v));
   const url = `${baseUrl}?${params}`;
-  const load = useCallback(async () => {
-    try { setData(await apiJSON(url, token)); setErr(null); }
-    catch (e) { setErr(e.message); }
-    finally { setLoading(false); }
-  }, [url, token]);
-  useEffect(() => { load(); }, [load]);
-  useInterval(load, pollMs);
-  return { data, err, loading, reload: load };
+  return useSingleFlightJSON(url, token, pollMs, { rows: [], total: 0, has_more: false });
 };
 
 // ── helpers ──────────────────────────────────────────────────────────────
