@@ -37,6 +37,11 @@ got="$(strings dist/cache-agent 2>/dev/null | grep -oE 'git:[0-9a-f]{12}(-dirty)
 if [ "${PT_ALLOW_STALE_DIST:-0}" != 1 ] && [ "$got" != "$want" ]; then
   die "dist/cache-agent is stale (${got:-unknown}); rebuild it for $want"
 fi
+if command -v sha256sum >/dev/null 2>&1; then
+  binary_sha="$(sha256sum dist/cache-agent | awk '{print $1}')"
+else
+  binary_sha="$(shasum -a 256 dist/cache-agent | awk '{print $1}')"
+fi
 
 log "rolling ${#NODES[@]} cache node(s) one at a time: ${NODES[*]}"
 for node in "${NODES[@]}"; do
@@ -50,10 +55,11 @@ for node in "${NODES[@]}"; do
     infra/scripts/onfailure-alert.sh \
     "$node:$remote_stage/"
 
-  ssh -o BatchMode=yes "$node" "sudo -n bash -s -- '$remote_stage' '$want'" <<'REMOTE'
+  ssh -o BatchMode=yes "$node" "sudo -n bash -s -- '$remote_stage' '$want' '$binary_sha'" <<'REMOTE'
 set -euo pipefail
 stage="$1"
 want="$2"
+want_sha="$3"
 cleanup() { rm -rf -- "$stage"; }
 trap cleanup EXIT
 
@@ -88,8 +94,8 @@ effective_max="$(systemctl show platinum-cache-agent.service -p MemoryMax --valu
 case "$effective_max" in ''|infinity|max|0) echo "cache-agent has no effective MemoryMax" >&2; exit 21 ;; esac
 on_failure="$(systemctl show platinum-cache-agent.service -p OnFailure --value)"
 case "$on_failure" in *platinum-cache-agent-alert.service*) ;; *) echo "cache-agent OnFailure is not installed" >&2; exit 22 ;; esac
-running_version="$(strings /usr/local/bin/platinum-cache-agent 2>/dev/null | grep -oE 'git:[0-9a-f]{12}(-dirty)?' | head -1 || true)"
-[ "$running_version" = "$want" ] || { echo "installed version $running_version does not match $want" >&2; exit 23; }
+running_sha="$(sha256sum /usr/local/bin/platinum-cache-agent | awk '{print $1}')"
+[ "$running_sha" = "$want_sha" ] || { echo "installed binary sha256 $running_sha does not match $want_sha ($want)" >&2; exit 23; }
 REMOTE
   ok "$node: active, ready, memory-bounded, alert-wired, version=$want"
 done

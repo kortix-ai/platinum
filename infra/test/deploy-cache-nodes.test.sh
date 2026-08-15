@@ -9,6 +9,7 @@ grep -Fq 'platinum-cache-agent-alert.service' "$DEPLOY"
 grep -Fq 'MemoryMax --value' "$DEPLOY"
 grep -Fq 'http://127.0.0.1:9092/readyz' "$DEPLOY"
 grep -Fq 'cache-node-api-key' "$DEPLOY"
+grep -Fq 'sha256sum /usr/local/bin/platinum-cache-agent' "$DEPLOY"
 if grep -Eq 'bootstrap-token|token-stdin|token-file' "$DEPLOY"; then
   echo 'cache upgrade path attempts enrollment or token handling' >&2
   exit 1
