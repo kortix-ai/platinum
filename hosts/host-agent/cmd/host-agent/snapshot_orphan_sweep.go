@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
 )
 
 // snapshotOrphanSweep reclaims leaked per-sandbox snapshot dirs under
@@ -105,8 +107,10 @@ func snapshotOrphanSweep() {
 	// reaper is similar. Omitting the field leaves body.ownedSandboxes undefined
 	// so BOTH reapers are skipped, while reapDisk (which reads only diskJailDirs)
 	// still runs. This makes the probe genuinely read-only w.r.t. live VMs. The
-	// real 5 s heartbeat loop keeps last_heartbeat fresh; this extra call just
-	// re-stamps it, which is harmless.
+	// real 5 s heartbeat loop keeps last_heartbeat fresh; this extra call also
+	// re-stamps it. Re-stamping is harmless — but the beat is NOT otherwise
+	// side-effect free, which is what this comment used to claim: the handler
+	// also REPLACES the capability columns from the body. See the body below.
 	var resp struct {
 		// reapSnapshots, NOT reapDisk. See the note above about why the jaildir
 		// verdict is wrong for this namespace. Absent (older CP) => reap nothing.
@@ -115,6 +119,33 @@ func snapshotOrphanSweep() {
 	}
 	body := map[string]any{
 		"diskJailDirs": candidates,
+		// CAPABILITY FIELDS ARE MANDATORY ON EVERY BEAT, including this probe.
+		//
+		// The CP's heartbeat handler writes hosts.cas_trash_v and
+		// hosts.secret_policy_v from the body with ABSENT ⇒ 0, unconditionally,
+		// so that a rolled-back agent RETRACTS a capability it no longer has.
+		// That design only holds if "the field is missing" means "this agent
+		// predates it" — which is exactly what the 5 s beat's comment promises.
+		// This probe reuses the same endpoint, so a body without them is
+		// indistinguishable from a downgrade and retracts both.
+		//
+		// PROD 2026-08-15, measured: the nightly cas-gc-s3 sweep found 547,644
+		// orphans (534.81 GiB) and STOPPED at 175,500 — 32% — reporting
+		// "1 of 3 hosts cannot read the quarantine namespace ... roll the
+		// host-agent". All three hosts ran the SAME binary (sha 297dcf75de79),
+		// none had restarted in 17 h, and all three read cas_trash_v=1 minutes
+		// later. The gate re-reads the DB per batch and sampled the trough this
+		// probe had just written. ~363 GiB went unreclaimed, and the operator
+		// advice it printed — roll the agent — would have changed nothing.
+		//
+		// secret_policy_v (2 in prod) rides the same handler and is worse than
+		// a stalled sweep: at 0 the host stops attracting credential-bearing
+		// sandboxes, so this probe silently flaps placement eligibility.
+		//
+		// The comment below claiming this call is "harmless" was wrong about
+		// exactly this. Sent unconditionally, same as the real beat.
+		"casTrashV": cas.TrashWireVersion,
+		"secretsV":  secretsCapability(),
 	}
 	if err := postJSON("/internal/hosts/"+hostID+"/heartbeat", body, &resp); err != nil {
 		// Fail-closed: on ANY CP error we delete nothing this cycle.
