@@ -81,18 +81,11 @@ func newUploadTestStore(t *testing.T) (*fakeS3, *fakeUploader) {
 	return store, &fakeUploader{mc: mc, bucket: store.bucket, prefix: "producer-test"}
 }
 
-func waitForUploadPrimers(t *testing.T, manifest *Manifest) {
+func requireUploadPrimersComplete(t *testing.T, manifest *Manifest) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
 	for _, sha := range manifest.Chunks {
-		for {
-			if _, err := os.Stat(LocalChunkPath(sha)); err == nil {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("local cache primer for %s did not finish", sha)
-			}
-			time.Sleep(time.Millisecond)
+		if _, err := os.Stat(LocalChunkPath(sha)); err != nil {
+			t.Fatalf("ChunkAndUpload returned before local cache primer %s completed: %v", sha, err)
 		}
 	}
 }
@@ -144,7 +137,7 @@ func TestChunkUploadFillsProducerCacheAfterS3AndBeforeManifest(t *testing.T) {
 	if !store.has(ManifestKey(uploader.prefix, "fresh-snapshot")) {
 		t.Fatal("authoritative manifest was not published")
 	}
-	waitForUploadPrimers(t, res.manifest)
+	requireUploadPrimersComplete(t, res.manifest)
 }
 
 func TestChunkUploadProducerFillFailureFailsOpenAndHeadHitsRefill(t *testing.T) {
@@ -166,7 +159,7 @@ func TestChunkUploadProducerFillFailureFailsOpenAndHeadHitsRefill(t *testing.T) 
 	if err != nil {
 		t.Fatalf("optional producer fill failed authoritative upload: %v", err)
 	}
-	waitForUploadPrimers(t, firstManifest)
+	requireUploadPrimersComplete(t, firstManifest)
 	putsAfterFirst := store.putCount()
 	refill := &producerFillRecorder{store: store, prefix: uploader.prefix}
 	secondManifest, err := ChunkAndUpload(context.Background(), uploader, localPath, "head-hit", UploadOptions{
@@ -175,7 +168,7 @@ func TestChunkUploadProducerFillFailureFailsOpenAndHeadHitsRefill(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitForUploadPrimers(t, secondManifest)
+	requireUploadPrimersComplete(t, secondManifest)
 	if refill.count() != 1 {
 		t.Fatalf("S3 HEAD hit producer fills=%d, want one", refill.count())
 	}
