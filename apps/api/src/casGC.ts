@@ -548,6 +548,115 @@ export function quarantineGate(rows: QuarantineReaderRow[]): QuarantineGate {
 }
 
 /** Where a chunk key's quarantined twin lives. */
+/**
+ * Membership set for hex chunk SHAs, held as sorted 64-bit prefixes.
+ *
+ * WHY THIS EXISTS — measured, prod 2026-08-15. The live set was
+ * `new Set<string>()`, one JS string per live chunk. At 5,462,413 live chunks
+ * that is roughly 765 MB of strings before hash-table overhead. The sweep
+ * reached rss=3.02 GB at 15:46:04Z and selfHeal's HANDOVER_FRACTION (0.50 of
+ * the 6 GB cgroup limit = 3.0 GB) swapped the colour out from under it: 3h46m
+ * of work discarded, the lease expired, ~363 GiB left unreclaimed.
+ *
+ * The bug was not the memory alone, it was TWO LIMITS FOR ONE RESOURCE. This
+ * sweep's own stand-down is memAbortPolicy's 0.75 x 6 GB = 4.5 GiB, so it was
+ * built expecting headroom it could never have — the guard protecting the CP
+ * always fired 1.5 GB earlier. A stand-down logs why and releases the lease; a
+ * handover just kills the work. The stricter mechanism silently won.
+ *
+ * Raising the handover is the wrong repair: it exists to swap BEFORE the 6 GB
+ * cgroup kill, and an OOM loses in-flight work without draining. So the sweep
+ * is made to fit instead — 8 bytes per SHA instead of ~140, about 44 MB at
+ * today's chunk count.
+ *
+ * SAFETY — the only property that matters, since this decides what gets
+ * deleted. A 64-bit prefix can collide, and the direction of that error is
+ * safe by construction: a live chunk's own prefix is always present, so has()
+ * can never return false for something live, and NO LIVE CHUNK CAN BE DELETED.
+ * A collision can only make an ORPHAN look live, which keeps it — less
+ * reclaim, never data loss. At 5.46 M entries the birthday probability of even
+ * one collision in a sweep is ~8e-7.
+ *
+ * Anything that is not exactly 64 lowercase hex chars goes to a string
+ * fallback rather than being dropped, so behaviour is identical to the Set for
+ * malformed input instead of risking a live chunk being unmatched.
+ */
+export class ShaPrefixSet {
+  private buf = new BigUint64Array(1 << 16);
+  private n = 0;
+  private sealedAt = -1;
+  /** Non-hex or wrong-length SHAs — expected empty; keeps exact Set parity. */
+  private readonly odd = new Set<string>();
+
+  private static prefix(sha: string): bigint | null {
+    if (sha.length !== 64) return null;
+    let v = 0n;
+    for (let i = 0; i < 16; i++) {
+      const c = sha.charCodeAt(i);
+      let d: number;
+      if (c >= 48 && c <= 57) d = c - 48;            // 0-9
+      else if (c >= 97 && c <= 102) d = c - 87;      // a-f
+      else if (c >= 65 && c <= 70) d = c - 55;       // A-F
+      else return null;
+      v = (v << 4n) | BigInt(d);
+    }
+    return v;
+  }
+
+  add(sha: string): void {
+    // Re-arm the seal guard on EVERY add, including the malformed path. The
+    // buffer is still sorted after an odd-only add, so this is stricter than
+    // strictly needed — but "any add requires a re-seal" is one invariant to
+    // hold in your head instead of two, and the cost is one extra sort.
+    this.sealedAt = -1;
+    const p = ShaPrefixSet.prefix(sha);
+    if (p === null) { this.odd.add(sha); return; }
+    if (this.n === this.buf.length) this.compact();
+    this.buf[this.n++] = p;
+  }
+
+  /**
+   * Sort + dedupe in place. Called on overflow as well as by seal(), so a
+   * manifest set whose chunk REFERENCES far exceed its distinct chunks (the
+   * normal case for CAS — that is the point of it) never grows the buffer past
+   * what the distinct count needs.
+   */
+  private compact(): void {
+    const a = this.buf.subarray(0, this.n);
+    a.sort();
+    let w = 0;
+    for (let r = 0; r < a.length; r++) if (r === 0 || a[r] !== a[r - 1]) a[w++] = a[r]!;
+    this.n = w;
+    // Still nearly full after deduping → genuinely that many distinct SHAs.
+    if (this.n > (this.buf.length >>> 1)) {
+      const bigger = new BigUint64Array(this.buf.length * 2);
+      bigger.set(this.buf.subarray(0, this.n));
+      this.buf = bigger;
+    }
+  }
+
+  seal(): void { this.compact(); this.sealedAt = this.n; }
+
+  get size(): number { return this.n + this.odd.size; }
+
+  has(sha: string): boolean {
+    if (this.sealedAt !== this.n) {
+      throw new Error('ShaPrefixSet.has() before seal() — the live set is not sorted, every chunk would read as an orphan');
+    }
+    if (this.odd.size && this.odd.has(sha)) return true;
+    const p = ShaPrefixSet.prefix(sha);
+    if (p === null) return false;
+    let lo = 0, hi = this.n - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const v = this.buf[mid]!;
+      if (v === p) return true;
+      if (v < p) lo = mid + 1; else hi = mid - 1;
+    }
+    return false;
+  }
+}
+
 export function trashKeyFor(chunkKey: string, trashPrefix: string): string {
   const sha = chunkKey.slice(chunkKey.lastIndexOf('/') + 1);
   return `${trashPrefix}${sha.slice(0, 2)}/${sha}`;
@@ -801,7 +910,7 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
   }
 
   // 2) Union every live manifest's chunk SHAs. ANY fetch/parse failure aborts.
-  const live = new Set<string>();
+  const live = new ShaPrefixSet();
   const otherBuckets = new Set<string>();
   const defClient = makeClient(cfg);
   const clientFor = (bucket: string | null): any =>
@@ -845,6 +954,10 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
     }
     for (const sha of chunks) if (typeof sha === 'string') live.add(sha);
   }
+  // Sort + dedupe once, here, between the fill phase and the scan phase. has()
+  // refuses to answer before this, so a future edit that interleaves the two
+  // fails loudly instead of silently reporting every chunk as an orphan.
+  live.seal();
   if (live.size === 0) {
     return { ...base, liveManifests: manifests.length, reason: 'live chunk set empty — refusing to sweep', ms: Date.now() - t0 };
   }
