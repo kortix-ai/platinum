@@ -503,6 +503,30 @@ func TestGrantVerifierFromPinnedFile(t *testing.T) {
 	}
 }
 
+func TestGrantVerifierAcceptsPrettyPrintedKeyring(t *testing.T) {
+	public, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded any
+	if err := json.Unmarshal([]byte(testPersistedKeyring("active-1", public, nil)), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	pretty, err := json.MarshalIndent(decoded, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "grant-public-keys.json")
+	if err := os.WriteFile(path, append(pretty, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PT_CACHE_GRANT_PUBLIC_KEYRING_FILE", path)
+	t.Setenv("PT_CACHE_REGION", "fr-par")
+	if _, err := grantVerifierFromEnv(); err != nil {
+		t.Fatalf("pretty-printed keyring was rejected: %v", err)
+	}
+}
+
 func TestReadTokenFileRejectsUnsafeFiles(t *testing.T) {
 	dir := t.TempDir()
 	t.Run("world_readable", func(t *testing.T) {

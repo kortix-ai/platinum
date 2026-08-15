@@ -159,6 +159,54 @@ func TestManagerRefreshesGrantForUnchangedTopologyBeforeExpiry(t *testing.T) {
 	}
 }
 
+func TestManagerGrantRefreshDoesNotWaitForSlowRead(t *testing.T) {
+	requestStarted := make(chan struct{})
+	releaseRequest := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(requestStarted)
+		<-releaseRequest
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer server.Close()
+
+	manager := NewManager(nil)
+	t.Cleanup(manager.Close)
+	cfg := DynamicConfig{
+		Endpoints: []Endpoint{{URL: server.URL}}, Grant: "grant-1",
+		GrantExpiresAt: time.Now().Add(time.Minute), HostID: "host_123",
+		HTTPClientConfig: &Config{RequestTimeout: 5 * time.Second},
+	}
+	if err := manager.Update(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	readDone := make(chan error, 1)
+	go func() {
+		_, err := manager.Get(context.Background(), testSHA)
+		readDone <- err
+	}()
+	<-requestStarted
+
+	refreshDone := make(chan error, 1)
+	go func() {
+		cfg.Grant = "grant-2"
+		refreshDone <- manager.Update(cfg)
+	}()
+	select {
+	case err := <-refreshDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(250 * time.Millisecond):
+		t.Fatal("grant refresh waited for an in-flight cache read")
+	}
+
+	close(releaseRequest)
+	if err := <-readDone; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestManagerConcurrentGetSwapClearAndClose(t *testing.T) {
 	var firstCalls, secondCalls atomic.Int64
 	first := cacheMarkerServer("first", &firstCalls)

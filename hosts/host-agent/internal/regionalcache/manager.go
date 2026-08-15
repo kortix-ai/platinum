@@ -18,8 +18,9 @@ type DynamicConfig struct {
 
 // Manager atomically swaps heartbeat-discovered clients. An explicitly-created
 // legacy manager remains static-only; it is never a discovery fallback. Its
-// read lock covers each operation, so a swapped client's workers cannot close
-// under an active call.
+// Calls snapshot the selected client under the read lock, then release it before
+// doing network I/O. Client.Close is safe to race with an in-flight request, and
+// grant refreshes must not convoy behind a slow cache node.
 type Manager struct {
 	mu              sync.RWMutex
 	dynamic         *Client
@@ -134,8 +135,8 @@ func (m *Manager) GetVerified(ctx context.Context, sha string) ([]byte, []byte, 
 		return nil, nil, ErrDisabled
 	}
 	m.mu.RLock()
-	defer m.mu.RUnlock()
 	c := m.selected()
+	m.mu.RUnlock()
 	if c == nil {
 		return nil, nil, ErrDisabled
 	}
@@ -146,8 +147,8 @@ func (m *Manager) Put(ctx context.Context, sha string, blob []byte) error {
 		return ErrDisabled
 	}
 	m.mu.RLock()
-	defer m.mu.RUnlock()
 	c := m.selected()
+	m.mu.RUnlock()
 	if c == nil {
 		return ErrDisabled
 	}

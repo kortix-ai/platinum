@@ -169,6 +169,16 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     try { endpoint = normalizeCacheEndpoint(body.endpoint); }
     catch (e: any) { return c.json({ error: e.message }, 400); }
 
+    // Refuse before creating a live one-time credential when registration cannot
+    // possibly finish. This keeps an operator from provisioning hardware only to
+    // discover the missing signer at the final enrollment request.
+    let grantIdentity: ReturnType<typeof cacheGrantEnrollmentIdentity>;
+    try { grantIdentity = cacheGrantEnrollmentIdentity(); }
+    catch { grantIdentity = null; }
+    if (!grantIdentity) {
+      return c.json({ error: 'cache data-plane grant signer is unavailable' }, 503);
+    }
+
     const nodeId = body.node_id ?? `cache_${ulid()}`;
     const now = new Date();
     const id = `ctok_${ulid()}`;

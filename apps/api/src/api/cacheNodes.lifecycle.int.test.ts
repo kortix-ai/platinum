@@ -123,6 +123,31 @@ describe('regional cache-node registry lifecycle', () => {
     ownedNodes.push(nodeId);
 
     const admin = adminApp();
+    const unavailableNodeId = `cache_${uniq('signerless')}`;
+    delete process.env.PT_CACHE_GRANT_ACTIVE_KID;
+    delete process.env.PT_CACHE_GRANT_PRIVATE_KEY;
+    delete process.env.PT_CACHE_GRANT_PREVIOUS_PUBLIC_KEYS;
+    resetCacheGrantSignerForTest();
+    const unavailableMint = await admin.request('/v1/admin/cache-nodes/bootstrap-tokens', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        node_id: unavailableNodeId,
+        label: 'must not be minted without signer',
+        region,
+        endpoint: `https://${uniq('signerless')}.example.test:8443`,
+        capacity_bytes: capacity,
+      }),
+    });
+    expect(unavailableMint.status).toBe(503);
+    expect(await json(unavailableMint)).toEqual({ error: 'cache data-plane grant signer is unavailable' });
+    const [unavailableTokenCount] = await pg!`
+      SELECT count(*)::int AS count FROM cache_node_bootstrap_tokens WHERE node_id = ${unavailableNodeId}`;
+    expect(unavailableTokenCount.count).toBe(0);
+    process.env.PT_CACHE_GRANT_ACTIVE_KID = 'cache-registry-int';
+    process.env.PT_CACHE_GRANT_PRIVATE_KEY = Buffer.alloc(32, 73).toString('base64url');
+    resetCacheGrantSignerForTest();
+
     const mint = await admin.request('/v1/admin/cache-nodes/bootstrap-tokens', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },

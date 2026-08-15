@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -31,6 +32,14 @@ type fakeVerifiedEncodedChunkCache struct {
 	verifiedPlaintext []byte
 	verifiedGets      int
 }
+
+type panickingEncodedChunkCache struct{}
+
+func (panickingEncodedChunkCache) Get(context.Context, string) ([]byte, error) {
+	panic("simulated cache client panic")
+}
+
+func (panickingEncodedChunkCache) Put(context.Context, string, []byte) error { return nil }
 
 func (f *fakeVerifiedEncodedChunkCache) GetVerified(context.Context, string) ([]byte, []byte, error) {
 	f.verifiedGets++
@@ -81,6 +90,25 @@ func newL2TestMaterializer(cache EncodedChunkCache, timeout time.Duration) *Mate
 		EncodedChunkCache:        cache,
 		EncodedChunkCacheTimeout: timeout,
 	})
+}
+
+func TestMaterializeContainsChunkWorkerPanic(t *testing.T) {
+	r := newRig(t, "worker-panic")
+	content := bytes.Repeat([]byte("non-zero chunk data"), 64*1024)
+	r.publish(content)
+	r.m.encodedChunkCache = panickingEncodedChunkCache{}
+	r.m.encodedChunkCacheTimeout = time.Second
+
+	err := r.materialize(int64(len(content)))
+	if err == nil || !strings.Contains(err.Error(), "worker panic") {
+		t.Fatalf("materialize error = %v, want contained worker panic", err)
+	}
+	if got := len(materializeInflight); got != 0 {
+		t.Fatalf("materialize slots leaked after panic: %d", got)
+	}
+	if _, statErr := os.Stat(r.rootfs); !os.IsNotExist(statErr) {
+		t.Fatalf("partial rootfs was published after panic: %v", statErr)
+	}
 }
 
 func TestFetchChunkL1HitDoesNotConsultL2OrS3(t *testing.T) {

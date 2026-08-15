@@ -31,7 +31,7 @@ const (
 	defaultFillQueueBytes = int64(64 << 20)
 	defaultFillWorkers    = 2
 	defaultOpenAfter      = 3
-	defaultOpenFor        = 5 * time.Second
+	defaultOpenFor        = 30 * time.Second
 )
 
 var (

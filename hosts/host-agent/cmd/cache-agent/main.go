@@ -468,7 +468,7 @@ func grantVerifierAndPathFromEnv() (*regionalcache.GrantVerifier, string, error)
 	if path == "" || region == "" {
 		return nil, "", errors.New("PT_CACHE_GRANT_PUBLIC_KEYRING_FILE and PT_CACHE_REGION must be set together")
 	}
-	raw, err := readTokenFile(path)
+	raw, err := readGrantKeyringFile(path)
 	if err != nil {
 		return nil, "", fmt.Errorf("read cache grant public keyring: %w", err)
 	}
@@ -736,7 +736,7 @@ func (c *controlPlaneConfig) adoptGrantKeyring(raw json.RawMessage, server *regi
 	if err != nil {
 		return err
 	}
-	existing, err := readTokenFile(c.grantKeyringFile)
+	existing, err := readGrantKeyringFile(c.grantKeyringFile)
 	if err != nil {
 		return fmt.Errorf("read current grant keyring: %w", err)
 	}
@@ -801,6 +801,24 @@ func readOptionalTokenFile(path string) (string, error) {
 		return "", nil
 	}
 	return readTokenFile(path)
+}
+
+func readGrantKeyringFile(path string) (string, error) {
+	if err := validateSecretFile(path, 64<<10, true); err != nil {
+		return "", fmt.Errorf("read cache grant public keyring: %w", err)
+	}
+	contents, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read cache grant public keyring: %w", err)
+	}
+	if bytes.IndexByte(contents, 0) >= 0 {
+		return "", errors.New("cache grant public keyring contains NUL")
+	}
+	raw := strings.TrimSpace(string(contents))
+	if raw == "" {
+		return "", errors.New("cache grant public keyring is empty")
+	}
+	return raw, nil
 }
 
 func readTokenFile(path string) (string, error) {

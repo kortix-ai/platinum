@@ -13,6 +13,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -811,6 +812,16 @@ func (m *Materializer) doMaterialize(ctx context.Context, bucket, templateID, ma
 		go func(idx int) {
 			defer wg.Done()
 			defer func() { <-sem }()
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					err := fmt.Errorf("chunk %d worker panic: %v", idx, recovered)
+					firstErr.CompareAndSwap(nil, &err)
+					log.Printf("[cas] %v\n%s", err, debug.Stack())
+					Report(err, "cas-materialize-worker-panic", map[string]string{
+						"chunk": strconv.Itoa(idx),
+					})
+				}
+			}()
 			// Host-wide budget, held across ONE chunk operation. Per-chunk, not
 			// per-materialize: a slot comes back in milliseconds, so a queued
 			// worker's wait is bounded by the queue ahead of it and no

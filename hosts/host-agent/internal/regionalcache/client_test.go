@@ -123,6 +123,16 @@ func TestCircuitBreakerSkipsAfterFailures(t *testing.T) {
 	}
 }
 
+func TestDefaultCircuitOpenDurationMatchesOperatorContract(t *testing.T) {
+	c := newTestClient(t, Config{
+		Endpoints:   []Endpoint{{URL: "http://127.0.0.1:8082"}},
+		BearerToken: "secret",
+	})
+	if c.openFor != 30*time.Second {
+		t.Fatalf("default breaker open duration = %s, want 30s", c.openFor)
+	}
+}
+
 func TestCorruptSuccessFeedsCircuitHealthBeforeCountingHit(t *testing.T) {
 	var calls atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

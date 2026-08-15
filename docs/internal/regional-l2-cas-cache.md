@@ -333,11 +333,11 @@ L2 failure must increase Object Storage load, not sandbox failure rate.
 
 ### 10.1 Host timeout policy
 
-Proposed initial limits for background and eager reads:
+Initial limits implemented by the host cache client:
 
-- Connect timeout: 150 ms.
-- Response-header timeout: 500 ms.
-- Total request timeout: 2 seconds.
+- Foreground read timeout: 200 ms total.
+- Slow-response threshold: 100 ms.
+- Background fill timeout: 2 seconds.
 - L2 retries per chunk: zero.
 - Breaker open duration: 30 seconds.
 - Half-open requests: one.
