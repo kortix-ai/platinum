@@ -38,15 +38,31 @@ CREATE TABLE IF NOT EXISTS "cache_nodes" (
 	CONSTRAINT "cache_nodes_state_ck" CHECK ("cache_nodes"."state" in ('registering','ready','draining','disabled'))
 );
 --> statement-breakpoint
-ALTER TABLE "api_keys" ADD COLUMN "cache_node_id" text;--> statement-breakpoint
-ALTER TABLE "sandboxes" ADD COLUMN "snap_refs_sidecar_size" bigint;--> statement-breakpoint
-ALTER TABLE "sandboxes" ADD COLUMN "snap_refs_descriptor_key" text;--> statement-breakpoint
-ALTER TABLE "sandboxes" ADD COLUMN "snap_refs_descriptor_etag" text;--> statement-breakpoint
-ALTER TABLE "sandboxes" ADD COLUMN "snap_refs_generation" text;--> statement-breakpoint
-ALTER TABLE "sandboxes" ADD COLUMN "snap_capture_token" text;--> statement-breakpoint
+-- IF NOT EXISTS is deliberate for development databases that ran this draft
+-- before its original 0044/0045 identities collided with main. Those databases
+-- already have the additive columns but do not have the canonical 0049 ledger
+-- entry. Production never received the draft; fresh and current-main upgrades
+-- take the ordinary add path.
+ALTER TABLE "api_keys" ADD COLUMN IF NOT EXISTS "cache_node_id" text;--> statement-breakpoint
+ALTER TABLE "sandboxes" ADD COLUMN IF NOT EXISTS "snap_refs_sidecar_size" bigint;--> statement-breakpoint
+ALTER TABLE "sandboxes" ADD COLUMN IF NOT EXISTS "snap_refs_descriptor_key" text;--> statement-breakpoint
+ALTER TABLE "sandboxes" ADD COLUMN IF NOT EXISTS "snap_refs_descriptor_etag" text;--> statement-breakpoint
+ALTER TABLE "sandboxes" ADD COLUMN IF NOT EXISTS "snap_refs_generation" text;--> statement-breakpoint
+ALTER TABLE "sandboxes" ADD COLUMN IF NOT EXISTS "snap_capture_token" text;--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "cache_node_bootstrap_tokens_unused_idx" ON "cache_node_bootstrap_tokens" USING btree ("expires_at") WHERE "cache_node_bootstrap_tokens"."used_at" is null;--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "cache_node_bootstrap_tokens_node_id_idx" ON "cache_node_bootstrap_tokens" USING btree ("node_id");--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "cache_nodes_region_state_idx" ON "cache_nodes" USING btree ("region","state");--> statement-breakpoint
 CREATE UNIQUE INDEX IF NOT EXISTS "cache_nodes_endpoint_key" ON "cache_nodes" USING btree ("endpoint");--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "api_keys_cache_node_id_idx" ON "api_keys" USING btree ("cache_node_id") WHERE "api_keys"."cache_node_id" is not null;--> statement-breakpoint
-ALTER TABLE "api_keys" ADD CONSTRAINT "api_keys_one_machine_binding_ck" CHECK (not ("api_keys"."host_id" is not null and "api_keys"."cache_node_id" is not null));
+DO $$
+BEGIN
+	IF NOT EXISTS (
+		SELECT 1 FROM pg_constraint
+		 WHERE conname = 'api_keys_one_machine_binding_ck'
+		   AND conrelid = 'api_keys'::regclass
+	) THEN
+		ALTER TABLE "api_keys" ADD CONSTRAINT "api_keys_one_machine_binding_ck"
+			CHECK (not ("api_keys"."host_id" is not null and "api_keys"."cache_node_id" is not null));
+	END IF;
+END
+$$;
