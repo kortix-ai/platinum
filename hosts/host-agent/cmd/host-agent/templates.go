@@ -230,7 +230,8 @@ func maybeChunkUpload(ctx context.Context, templateID, rootfsPath string) map[st
 	// build's CAS upload can't starve a co-resident guest boot's disk I/O — the
 	// in-process counterpart to the build subprocess ionice (see buildio.go).
 	manifest, err := cas.ChunkAndUpload(uctx, s3Client, rootfsPath, templateID, cas.UploadOptions{
-		LowerIOPriority: ioprioSetIdleSelf,
+		LowerIOPriority:           ioprioSetIdleSelf,
+		ProducerEncodedChunkCache: regionalProducerCache(),
 	})
 	stopHB()
 	if err != nil {

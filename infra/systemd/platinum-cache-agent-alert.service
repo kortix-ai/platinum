@@ -1,0 +1,10 @@
+[Unit]
+Description=Platinum regional cache-agent failure alert
+# Triggered after the cache agent exceeds StartLimitBurst. The cache tier is
+# fail-open, but a quiet crash loop destroys hit rate and can overload Object
+# Storage, so it needs the same explicit signal as host-agent and edge-proxy.
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/platinum/cache-agent-alert.env
+ExecStart=/bin/sh /usr/local/libexec/platinum-onfailure-alert platinum-cache-agent

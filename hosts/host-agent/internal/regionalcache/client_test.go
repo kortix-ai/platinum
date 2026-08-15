@@ -358,9 +358,10 @@ func TestBackgroundFillCannotResetForegroundReadFailures(t *testing.T) {
 }
 
 func TestRejectedBackgroundFillsCannotOpenHealthyReadCircuit(t *testing.T) {
-	var gets atomic.Int64
+	var gets, puts atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPut {
+			puts.Add(1)
 			http.Error(w, "write saturated", http.StatusServiceUnavailable)
 			return
 		}
@@ -387,6 +388,61 @@ func TestRejectedBackgroundFillsCannotOpenHealthyReadCircuit(t *testing.T) {
 	}
 	if gets.Load() != 1 || c.Snapshot().CircuitSkips != 0 {
 		t.Fatalf("gets=%d metrics=%+v", gets.Load(), c.Snapshot())
+	}
+	if puts.Load() != 1 {
+		t.Fatalf("write suppression allowed %d failed PUTs, want one", puts.Load())
+	}
+}
+
+func TestProducerFillIsSynchronousAndWriteFailureDoesNotOpenReadCircuit(t *testing.T) {
+	var gets, puts atomic.Int64
+	putEntered := make(chan struct{})
+	releasePut := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPut:
+			puts.Add(1)
+			close(putEntered)
+			<-releasePut
+			http.Error(w, "full", http.StatusInsufficientStorage)
+		case http.MethodGet:
+			gets.Add(1)
+			_, _ = io.WriteString(w, "ok")
+		}
+	}))
+	defer srv.Close()
+	c := newTestClient(t, Config{
+		Endpoints: []Endpoint{{URL: srv.URL}}, BearerToken: "secret",
+		RequestTimeout: time.Second, MaxBlobBytes: 64,
+	})
+
+	fillDone := make(chan error, 1)
+	go func() { fillDone <- c.PutProducer(context.Background(), testSHA, []byte("fill")) }()
+	select {
+	case <-putEntered:
+	case <-time.After(time.Second):
+		t.Fatal("producer fill did not reach cache node")
+	}
+	select {
+	case err := <-fillDone:
+		t.Fatalf("producer fill returned before the cache response: %v", err)
+	default:
+	}
+	close(releasePut)
+	if err := <-fillDone; err == nil {
+		t.Fatal("rejected producer fill returned success")
+	}
+
+	// The write-only suppression window skips another producer PUT without a
+	// second network timeout, while the healthy foreground read remains usable.
+	if err := c.PutProducer(context.Background(), strings.Repeat("b", 64), []byte("fill-2")); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("suppressed producer fill error = %v, want ErrUnavailable", err)
+	}
+	if _, err := c.Get(context.Background(), testSHA); err != nil {
+		t.Fatalf("write failure opened healthy read circuit: %v", err)
+	}
+	if puts.Load() != 1 || gets.Load() != 1 {
+		t.Fatalf("puts=%d gets=%d, want 1/1", puts.Load(), gets.Load())
 	}
 }
 

@@ -32,6 +32,7 @@ const (
 	defaultFillWorkers    = 2
 	defaultOpenAfter      = 3
 	defaultOpenFor        = 30 * time.Second
+	defaultFillOpenFor    = 30 * time.Second
 )
 
 var (
@@ -78,6 +79,10 @@ type endpointState struct {
 	failures  int
 	openUntil time.Time
 	probing   bool
+	// Fill failures have their own suppression window. A full or write-broken
+	// cache node must not poison its healthy read circuit, but producers also
+	// must not pay one timeout for every chunk after a node stops accepting PUTs.
+	fillOpenUntil time.Time
 }
 
 // acquireRead admits ordinary closed-state reads and exactly one half-open
@@ -103,7 +108,19 @@ func (e *endpointState) acquireRead(now time.Time) bool {
 func (e *endpointState) availableForFill(now time.Time) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.openUntil.IsZero() && !e.probing && !now.Before(e.openUntil)
+	return e.openUntil.IsZero() && !e.probing && !now.Before(e.fillOpenUntil)
+}
+
+func (e *endpointState) fillSuccess() {
+	e.mu.Lock()
+	e.fillOpenUntil = time.Time{}
+	e.mu.Unlock()
+}
+
+func (e *endpointState) fillFailure(now time.Time) {
+	e.mu.Lock()
+	e.fillOpenUntil = now.Add(defaultFillOpenFor)
+	e.mu.Unlock()
 }
 
 func (e *endpointState) success() {
@@ -477,6 +494,33 @@ func (c *Client) Put(ctx context.Context, sha string, encoded []byte) error {
 	}
 }
 
+// PutProducer stores a chunk synchronously after its authoritative S3 object
+// exists. Upload workers use this path so publishing the manifest cannot race a
+// bounded background queue that silently drops most chunks of a fresh snapshot.
+// Failure remains best-effort and uses a write-only suppression window; it never
+// opens the foreground read circuit.
+func (c *Client) PutProducer(ctx context.Context, sha string, encoded []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := c.ctx.Err(); err != nil {
+		return ErrUnavailable
+	}
+	if !validSHA(sha) {
+		return fmt.Errorf("invalid chunk sha")
+	}
+	if len(encoded) == 0 || int64(len(encoded)) > c.maxBlobBytes {
+		return fmt.Errorf("invalid encoded chunk size %d", len(encoded))
+	}
+	err := c.putOne(ctx, fillRequest{sha: sha, blob: encoded}, c.requestTimeout)
+	if err != nil {
+		c.metrics.fillErrs.Add(1)
+		return err
+	}
+	c.metrics.fillsStored.Add(1)
+	return nil
+}
+
 func (c *Client) releaseFill(fill fillRequest) {
 	c.fillMu.Lock()
 	delete(c.fillPending, fill.sha)
@@ -505,7 +549,7 @@ func (c *Client) fillWorker() {
 		case fill := <-c.fills:
 			// The byte reservation covers the full network write and is released
 			// only after putOne stops retaining the slice.
-			if err := c.putOne(fill); err != nil {
+			if err := c.putOne(c.ctx, fill, c.fillTimeout); err != nil {
 				c.metrics.fillErrs.Add(1)
 			} else {
 				c.metrics.fillsStored.Add(1)
@@ -515,7 +559,7 @@ func (c *Client) fillWorker() {
 	}
 }
 
-func (c *Client) putOne(fill fillRequest) error {
+func (c *Client) putOne(parent context.Context, fill fillRequest, timeout time.Duration) error {
 	order := c.order(fill.sha)
 	if len(order) == 0 {
 		return ErrUnavailable
@@ -524,7 +568,7 @@ func (c *Client) putOne(fill fillRequest) error {
 	if !ep.availableForFill(time.Now()) {
 		return ErrUnavailable
 	}
-	ctx, cancel := context.WithTimeout(c.ctx, c.fillTimeout)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, chunkURL(ep.base, fill.sha), bytes.NewReader(fill.blob))
 	if err != nil {
@@ -538,13 +582,16 @@ func (c *Client) putOne(fill fillRequest) error {
 	req.ContentLength = int64(len(fill.blob))
 	resp, err := c.http.Do(req)
 	if err != nil {
+		ep.fillFailure(time.Now())
 		return err
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusNoContent {
+		ep.fillFailure(time.Now())
 		return fmt.Errorf("cache fill returned status %d", resp.StatusCode)
 	}
+	ep.fillSuccess()
 	return nil
 }
 

@@ -46,6 +46,7 @@ type fakeS3 struct {
 	mu     sync.Mutex
 	objs   map[string][]byte
 	gets   int
+	puts   int
 
 	// Concurrency instrumentation for the fetch-budget tests. `delay` holds each
 	// chunk GET open long enough that overlapping requests actually overlap;
@@ -75,11 +76,39 @@ func (f *fakeS3) getCount() int {
 	return f.gets
 }
 
+func (f *fakeS3) has(key string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.objs[key]
+	return ok
+}
+
+func (f *fakeS3) putCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.puts
+}
+
 // chunkPeakConcurrency is the high-water mark of simultaneous chunk GETs.
 func (f *fakeS3) chunkPeakConcurrency() int64 { return atomic.LoadInt64(&f.chunkPeak) }
 
 func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	key := strings.TrimPrefix(r.URL.Path, "/"+f.bucket+"/")
+	if r.Method == http.MethodPut {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		f.mu.Lock()
+		f.objs[key] = append([]byte(nil), body...)
+		f.puts++
+		f.mu.Unlock()
+		sum := md5.Sum(body)
+		w.Header().Set("ETag", `"`+hex.EncodeToString(sum[:])+`"`)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	f.mu.Lock()
 	body, ok := f.objs[key]
 	if ok && r.Method == http.MethodGet {

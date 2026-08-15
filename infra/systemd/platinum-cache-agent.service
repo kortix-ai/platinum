@@ -2,6 +2,9 @@
 Description=Platinum regional CAS cache agent
 After=network-online.target
 Wants=network-online.target
+OnFailure=platinum-cache-agent-alert.service
+StartLimitIntervalSec=300
+StartLimitBurst=10
 
 [Service]
 Type=notify
@@ -48,6 +51,9 @@ LimitCORE=0
 LimitNOFILE=1048576
 TasksMax=2048
 MemoryAccounting=true
+# install-cache-node.sh writes capacity-derived MemoryHigh and MemoryMax values
+# to 20-storage.conf. A fixed base-unit ceiling would either under-size large
+# indexes or leave small nodes dangerously unbounded.
 
 StandardOutput=journal
 StandardError=journal

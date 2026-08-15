@@ -121,6 +121,11 @@ type UploadOptions struct {
 	// path there's no subprocess to wrap. nil (the default, e.g. cross-host
 	// resume) leaves priority at best-effort where fetch latency matters.
 	LowerIOPriority func() (ok bool, unlock func())
+	// ProducerEncodedChunkCache publishes each distinct chunk to L2 only after
+	// that chunk is authoritative in S3. The bounded synchronous call completes
+	// before the manifest is published, so the first consumer can hit L2. Cache
+	// failures never fail the authoritative upload.
+	ProducerEncodedChunkCache ProducerEncodedChunkCache
 }
 
 // ChunkAndUpload reads localPath, splits it into 1 MiB chunks, uploads
@@ -172,6 +177,24 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 	var uploaded atomic.Int64 // count of chunks we actually PUT (not dedup-skipped)
 	var bytesUploaded atomic.Int64
 	var firstErr atomic.Value // first error encountered, returned to caller
+	var producerFills, producerFillErrors atomic.Int64
+	var producerFillAttempted sync.Map
+	fillProducerCache := func(sha string, encoded []byte) {
+		if opts.ProducerEncodedChunkCache == nil {
+			return
+		}
+		// Memory snapshots contain thousands of identical zero-page chunks. One
+		// authoritative PUT per distinct SHA is sufficient and avoids turning
+		// producer warming into duplicate cache traffic.
+		if _, loaded := producerFillAttempted.LoadOrStore(sha, struct{}{}); loaded {
+			return
+		}
+		if err := opts.ProducerEncodedChunkCache.PutProducer(ctx, sha, encoded); err != nil {
+			producerFillErrors.Add(1)
+			return
+		}
+		producerFills.Add(1)
+	}
 
 	// Lower THIS goroutine's (the producer's — it does every f.ReadAt over the
 	// whole rootfs) I/O priority to idle when the caller asked. See the option doc.
@@ -224,6 +247,12 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 			key := ChunkKey(s3.KeyPrefix(), sha)
 			mc := s3.Mc()
 			bucket := s3.Bucket()
+			encodedBody := func() []byte {
+				if compressEnabled {
+					return encodeChunk(data)
+				}
+				return data
+			}
 
 			// HEAD first to avoid re-uploading existing chunks. ~80%
 			// hit rate in practice on derived templates.
@@ -232,6 +261,13 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 				_, serr := mc.StatObject(sctx, bucket, key, minio.StatObjectOptions{})
 				scancel()
 				if serr == nil {
+					// A successful HEAD proves the immutable SHA already exists in
+					// authoritative S3. The L2 representation may use today's wire
+					// encoding even if the older S3 object used another version: both
+					// decode and verify against the same raw SHA.
+					if opts.ProducerEncodedChunkCache != nil {
+						fillProducerCache(sha, encodedBody())
+					}
 					// Already in S3, but also drop a copy in the local
 					// chunk cache for the source host. Without this, a
 					// cross-host migration that lands BACK on the upload
@@ -259,10 +295,7 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 			// the same S3 key and the readers' decode auto-detects
 			// the envelope. See cas/codec.go for the wire format and
 			// rollout invariants.
-			body := data
-			if compressEnabled {
-				body = encodeChunk(data)
-			}
+			body := encodedBody()
 			// Retry transient scw stalls — one slow chunk PUT must not fail the
 			// whole snapshot upload (which would force cross-host migrate onto
 			// the rsync fallback). 60s per try, 3 tries.
@@ -272,6 +305,9 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 			}
 			uploaded.Add(1)
 			bytesUploaded.Add(int64(len(body)))
+			// Never publish to L2 before S3 accepts the same immutable SHA.
+			// This preserves S3 as the only durability and authorization origin.
+			fillProducerCache(sha, body)
 			// Same primer for newly-uploaded chunks. Background for the
 			// same reason as the HEAD-hit branch above: writing the chunk
 			// to local disk must not block the next round of S3 PUTs.
@@ -305,8 +341,8 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 	}
 
 	dur := time.Since(tStart)
-	log.Printf("[cas] uploaded id=%s chunks=%d new=%d bytes_new=%d elapsed=%s manifest=%s",
-		templateID, chunkCount, uploaded.Load(), bytesUploaded.Load(), dur, mkey)
+	log.Printf("[cas] uploaded id=%s chunks=%d new=%d bytes_new=%d l2_producer_fills=%d l2_producer_errors=%d elapsed=%s manifest=%s",
+		templateID, chunkCount, uploaded.Load(), bytesUploaded.Load(), producerFills.Load(), producerFillErrors.Load(), dur, mkey)
 	return manifest, nil
 }
 

@@ -163,7 +163,8 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 	if fi, err := os.Stat(rootfsPath); err == nil && fi.Size() > 0 {
 		mkey := generationPrefix + "/rootfs.manifest"
 		m, uerr := cas.ChunkAndUpload(ctx, s3Client, rootfsPath, sandboxID, cas.UploadOptions{
-			ManifestKey: mkey,
+			ManifestKey:               mkey,
+			ProducerEncodedChunkCache: regionalProducerCache(),
 		})
 		if uerr != nil {
 			return refs, fmt.Errorf("rootfs cas upload: %w", uerr)
@@ -182,7 +183,8 @@ func uploadVMDirToS3(ctx context.Context, sandboxID, jailDir string) (SnapRefs, 
 	if fi, err := os.Stat(memPath); err == nil && fi.Size() > 0 {
 		mkey := generationPrefix + "/memory.manifest"
 		m, uerr := cas.ChunkAndUpload(ctx, s3Client, memPath, sandboxID, cas.UploadOptions{
-			ManifestKey: mkey,
+			ManifestKey:               mkey,
+			ProducerEncodedChunkCache: regionalProducerCache(),
 		})
 		if uerr != nil {
 			return refs, fmt.Errorf("memory cas upload: %w", uerr)

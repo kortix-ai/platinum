@@ -63,7 +63,7 @@ jobs:
           echo "test-guards: clean"
       - name: host deployment guards
         run: |
-          bash -n infra/scripts/install-host-bun.sh infra/scripts/ensure-host-netfilter.sh infra/scripts/promote-host-secret-carrier.sh infra/deploy-hosts.sh infra/scripts/host-install.sh
+          bash -n infra/scripts/install-host-bun.sh infra/scripts/ensure-host-netfilter.sh infra/scripts/promote-host-secret-carrier.sh infra/deploy-hosts.sh infra/deploy-cache-nodes.sh infra/scripts/host-install.sh
           # DISCOVERED, NOT LISTED. This was a hardcoded list of five files, and a
           # hardcoded list is a silent opt-out: add infra/test/foo.test.sh and it
           # simply never runs, with nothing red to tell you. A test that never

@@ -246,6 +246,15 @@ type EncodedChunkCache interface {
 	Put(ctx context.Context, sha string, encoded []byte) error
 }
 
+// ProducerEncodedChunkCache is the synchronous producer-side extension. The
+// uploader invokes it only after the same SHA is authoritative in S3 and waits
+// for the bounded attempt before publishing the manifest. This makes a fresh
+// stop snapshot eligible for its first cross-host resume instead of relying on
+// a later S3 read to warm L2.
+type ProducerEncodedChunkCache interface {
+	PutProducer(ctx context.Context, sha string, encoded []byte) error
+}
+
 // verifiedEncodedChunkCache is an optional hot-path extension. A cache that
 // implements it returns plaintext it has already decoded, bounded, and
 // SHA-verified against sha. Materializer still checks the manifest length and

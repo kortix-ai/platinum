@@ -217,6 +217,13 @@ var (
 	casWarm *cas.Warmer
 )
 
+func regionalProducerCache() cas.ProducerEncodedChunkCache {
+	if regionalCacheClient == nil {
+		return nil
+	}
+	return regionalCacheClient
+}
+
 // Latest CP-provided keep-list for snapshot-template eviction (the set of
 // snapshot-templates/<name> dirs the fleet wants alive) + template manifest
 // keys (dir → S3 manifest key) for sidecar-less rootfs eviction. Refreshed on

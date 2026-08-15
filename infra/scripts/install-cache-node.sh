@@ -9,9 +9,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 UNIT_SOURCE="$REPO_ROOT/infra/systemd/platinum-cache-agent.service"
+ALERT_UNIT_SOURCE="$REPO_ROOT/infra/systemd/platinum-cache-agent-alert.service"
+ALERT_SCRIPT_SOURCE="$REPO_ROOT/infra/scripts/onfailure-alert.sh"
 BINARY_SOURCE="$REPO_ROOT/dist/cache-agent"
 BINARY_DEST=/usr/local/bin/platinum-cache-agent
 UNIT_DEST=/etc/systemd/system/platinum-cache-agent.service
+ALERT_UNIT_DEST=/etc/systemd/system/platinum-cache-agent-alert.service
+ALERT_SCRIPT_DEST=/usr/local/libexec/platinum-onfailure-alert
 DROPIN_DIR=/etc/systemd/system/platinum-cache-agent.service.d
 ENV_DEST=/etc/platinum/cache-agent.env
 NODE_KEY_DEST=/etc/platinum/cache-node-api-key
@@ -420,6 +424,8 @@ stage_local_artifacts() {
   install -d -m 0700 "$stage"
   install -m 0755 "$BINARY_SOURCE" "$stage/cache-agent"
   install -m 0644 "$UNIT_SOURCE" "$stage/platinum-cache-agent.service"
+  install -m 0644 "$ALERT_UNIT_SOURCE" "$stage/platinum-cache-agent-alert.service"
+  install -m 0755 "$ALERT_SCRIPT_SOURCE" "$stage/platinum-onfailure-alert"
   [ -z "$TLS_CERT_SOURCE" ] || install -m 0644 "$TLS_CERT_SOURCE" "$stage/data-cert.pem"
   [ -z "$TLS_KEY_SOURCE" ] || install -m 0600 "$TLS_KEY_SOURCE" "$stage/data-key.pem"
   [ -z "$TLS_CLIENT_CA_SOURCE" ] || install -m 0644 "$TLS_CLIENT_CA_SOURCE" "$stage/data-client-ca.pem"
@@ -428,6 +434,8 @@ stage_local_artifacts() {
   [ -z "$CONTROL_PLANE_CLIENT_KEY_SOURCE" ] || install -m 0600 "$CONTROL_PLANE_CLIENT_KEY_SOURCE" "$stage/control-plane-client-key.pem"
   BINARY_SOURCE="$stage/cache-agent"
   UNIT_SOURCE="$stage/platinum-cache-agent.service"
+  ALERT_UNIT_SOURCE="$stage/platinum-cache-agent-alert.service"
+  ALERT_SCRIPT_SOURCE="$stage/platinum-onfailure-alert"
   [ -z "$TLS_CERT_SOURCE" ] || TLS_CERT_SOURCE="$stage/data-cert.pem"
   [ -z "$TLS_KEY_SOURCE" ] || TLS_KEY_SOURCE="$stage/data-key.pem"
   [ -z "$TLS_CLIENT_CA_SOURCE" ] || TLS_CLIENT_CA_SOURCE="$stage/data-client-ca.pem"
@@ -656,10 +664,13 @@ EOF
   fi
 
   install -d -m 0755 /etc/platinum "$DROPIN_DIR"
+  install -d -m 0755 /usr/local/libexec
   install -d -m 0700 -o platinum-cache -g platinum-cache /var/lib/platinum-cache-agent
   install -d -m 0700 -o platinum-cache -g platinum-cache "$DATA_ROOT/chunks"
   install -m 0755 -o root -g root "$BINARY_SOURCE" "$BINARY_DEST"
   install -m 0644 -o root -g root "$UNIT_SOURCE" "$UNIT_DEST"
+  install -m 0644 -o root -g root "$ALERT_UNIT_SOURCE" "$ALERT_UNIT_DEST"
+  install -m 0755 -o root -g root "$ALERT_SCRIPT_SOURCE" "$ALERT_SCRIPT_DEST"
   install -m 0644 -o root -g root "$dropin_temp" "$DROPIN_DIR/20-storage.conf"
   install -m 0600 -o root -g root "$env_temp" "$ENV_DEST"
   install -m 0600 -o platinum-cache -g platinum-cache "$node_key_temp" "$NODE_KEY_DEST"

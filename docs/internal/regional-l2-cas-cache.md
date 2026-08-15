@@ -98,12 +98,15 @@ that behavior in the first version.
 | Object Storage | CAS chunks, manifests, snapshots, archives, backups, build objects | Durable cross-host storage | Yes |
 
 For a stopped sandbox, the durable snapshot still goes to Object Storage. A later
-resume will check L1, then L2, then Object Storage. A successful Object Storage read
-becomes an L2 fill candidate. Admission policy, not every miss, decides whether the
-candidate enters L2.
+resume checks L1, then L2, then Object Storage. A successful Object Storage read
+becomes an asynchronous L2 fill candidate.
 
-After the base path is stable, a stopped-snapshot upload can also warm L2. That warm
-must start only after Object Storage confirms the durable chunk and manifest writes.
+Template and stopped-snapshot producers also warm L2. Each distinct chunk becomes a
+candidate only after Object Storage confirms that immutable chunk. The producer waits
+for the bounded cache attempt before publishing the authoritative manifest. A cache
+failure is recorded and ignored, so durability and publication still depend only on
+Object Storage. This makes a fresh snapshot eligible for an L2 hit on its first
+cross-host resume; admission, capacity, and topology still decide whether it hits.
 
 ## 6. Architecture
 
@@ -136,6 +139,16 @@ The host owns the read-through policy:
 5. Decode the remote object and verify the plaintext SHA-256.
 6. Publish the chunk into L1.
 7. If Object Storage supplied the chunk, enqueue an asynchronous L2 fill.
+
+The producer path is separate:
+
+1. Hash and encode a local chunk.
+2. Confirm or write the immutable chunk in Object Storage.
+3. Attempt one bounded synchronous PUT to the selected L2 owner.
+4. Suppress further producer fills to a failing owner for 30 seconds.
+5. Publish the manifest after all authoritative chunks and bounded fill attempts finish.
+
+Producer PUT failures never open the read breaker and never fail the upload.
 
 This design limits the cache node's authority. A compromised cache node can serve
 bad or stale bytes, but the host rejects them by hash.

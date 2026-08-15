@@ -481,6 +481,35 @@ sudo apt purge -y 'nvidia-*' && sudo reboot
 No Scaleway-specific code path in the CP — once the GPU is vfio-bound and
 `host-agent` registers, the scheduler treats it like any other GPU host.
 
+## Add a regional cache node
+
+Regional cache nodes are optional, disposable accelerators. They run only
+`platinum-cache-agent`; they are not compute hosts and must not receive Object Storage
+credentials.
+
+1. Provision Linux storage and a private-network TLS identity. Do not let the installer
+   partition, format, mount, or erase the disk.
+2. Build `dist/cache-agent` with `infra/build-host-binaries.sh`.
+3. Mint one cache-node enrollment token from the admin cache-node API or UI only after
+   the control plane has a working cache grant signer.
+4. Pipe the one-time token over a protected channel to
+   `infra/scripts/install-cache-node.sh --token-stdin`. Supply the data root, capacity,
+   private listen address, control-plane URL, storage kind, and TLS files.
+5. Verify loopback `/readyz`, private `/healthz`, the authenticated heartbeat, and that
+   the node appears ready in the cache registry.
+6. Configure `/etc/platinum/cache-agent-alert.env` with mode `0600` and
+   `PT_ONFAILURE_URL` when crash-loop paging is required.
+
+The installer writes capacity-derived `MemoryHigh` and `MemoryMax` values in
+`platinum-cache-agent.service.d/20-storage.conf`. The base unit carries the crash-loop
+limit and `OnFailure` target. Run `infra/deploy-cache-nodes.sh` for every later binary
+or unit upgrade. Re-running enrollment is not an upgrade procedure.
+
+Object Storage remains the production authority. Configure `PT_S3_*` only on compute
+hosts through the matching encrypted environment profile. Before enabling L2 in a
+lane, prove from a compute host that its lane-specific credentials can read and write
+the configured chunk prefix. A cache node must have no Object Storage or AWS key.
+
 ## Production hardening checklist
 
 - [ ] Override `ADMIN_TOKEN` (the dev default refuses to start when `PT_PRODUCTION=1`). Generate with `openssl rand -hex 32`.

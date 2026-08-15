@@ -154,6 +154,19 @@ func (m *Manager) Put(ctx context.Context, sha string, blob []byte) error {
 	}
 	return c.Put(ctx, sha, blob)
 }
+
+func (m *Manager) PutProducer(ctx context.Context, sha string, blob []byte) error {
+	if m == nil {
+		return ErrDisabled
+	}
+	m.mu.RLock()
+	c := m.selected()
+	m.mu.RUnlock()
+	if c == nil {
+		return ErrDisabled
+	}
+	return c.PutProducer(ctx, sha, blob)
+}
 func (m *Manager) Snapshot() Metrics {
 	if m == nil {
 		return Metrics{}

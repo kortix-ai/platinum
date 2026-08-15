@@ -504,28 +504,20 @@ Continue demand hydration only when failure injection proves that loss of cache,
 origin, agent, or network never wedges the VM and always reaches eager fallback or a
 clean failure.
 
-## 15. Open-source and competitor decision
+## 15. Keep the architecture boundary
 
-| System | Lesson to use | Product decision |
-| --- | --- | --- |
-| E2B | Lazy UFFD memory, COW block source, hot-page prefetch, local and shared caches | Copy the mechanism, not its deployment |
-| Vercel Sandbox | Byte-bounded local NVMe cache, parallel range reads, streaming decompression | Use for filesystem prefetch and cache policy |
-| Alluxio DORA | Horizontally scaled workers with hash ownership in front of object storage | Too heavy for the first Platinum L2 |
-| CacheLib Navy | Efficient SSD cache engine and admission ideas | Useful design reference; not a distributed control plane |
-| SeaweedFS | Horizontal volume servers and packed storage | Too close to a new durable storage system |
-| Dragonfly | Distributed artifact and image delivery | Useful only for shared templates, not personalized VM state |
+Use lazy memory hydration, copy-on-write block sources, hot-page prefetch, byte-bounded
+local caches, parallel range reads, and streaming decompression where measurements
+justify them.
+
+Do not introduce another authoritative object system for this feature. The hard work
+is snapshot publication, demand hydration, failure fallback, scheduling, and
+observability. A generic cache product does not remove those responsibilities.
 
 Relevant primary references:
 
-- [E2B infrastructure architecture](https://github.com/e2b-dev/infra/blob/main/docs/ARCHITECTURE.md)
-- [Vercel Sandbox snapshot optimization](https://vercel.com/blog/optimizing-vercel-sandbox-snapshots)
 - [Linux dm-clone documentation](https://docs.kernel.org/admin-guide/device-mapper/dm-clone.html)
 - [Linux ublk documentation](https://docs.kernel.org/block/ublk.html)
-
-Do not introduce Ceph, SeaweedFS, MinIO, or another authoritative object system for
-this feature. Do not adopt Alluxio merely to avoid writing a small cache service. The
-hard Platinum-specific work is snapshot publication, demand hydration, failure
-fallback, scheduling, and observability; a generic cache product does not remove it.
 
 ## 16. Final implementation order
 

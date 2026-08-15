@@ -225,6 +225,9 @@ grep -Fq 'StateDirectory=platinum-cache-agent' "$ROOT/infra/systemd/platinum-cac
 grep -Fq 'StateDirectoryMode=0700' "$ROOT/infra/systemd/platinum-cache-agent.service"
 grep -Fq 'EnvironmentFile=/etc/platinum/cache-agent.env' "$ROOT/infra/systemd/platinum-cache-agent.service"
 grep -Fq 'User=platinum-cache' "$ROOT/infra/systemd/platinum-cache-agent.service"
+grep -Fq 'OnFailure=platinum-cache-agent-alert.service' "$ROOT/infra/systemd/platinum-cache-agent.service"
+grep -Fq 'StartLimitBurst=10' "$ROOT/infra/systemd/platinum-cache-agent.service"
+grep -Fq 'ExecStart=/bin/sh /usr/local/libexec/platinum-onfailure-alert platinum-cache-agent' "$ROOT/infra/systemd/platinum-cache-agent-alert.service"
 grep -Fq 'PT_CACHE_CONTROL_PLANE_API_KEY_FILE=/etc/platinum/cache-node-api-key' "$ROOT/infra/cache-agent.env.example"
 grep -Fq 'PT_CACHE_GRANT_PUBLIC_KEYRING_FILE=/var/lib/platinum-cache-agent/cache-grant-public-keys.json' "$ROOT/infra/cache-agent.env.example"
 grep -Fq 'PT_CACHE_TLS_CERT_FILE=/etc/platinum/cache-data-plane-cert.pem' "$ROOT/infra/cache-agent.env.example"
@@ -233,6 +236,7 @@ grep -Fq 'install -m 0600 -o platinum-cache -g platinum-cache "$node_key_temp" "
 grep -Fq 'install -m 0600 -o platinum-cache -g platinum-cache "$grant_keyring_temp" "$GRANT_KEYRING_DEST"' "$SCRIPT"
 grep -Fq 'ReadWritePaths=$DATA_ROOT' "$SCRIPT"
 grep -Fq 'ConditionPathIsMountPoint=$DATA_ROOT' "$SCRIPT"
+grep -Fq 'MemoryMax=$PROCESS_MEMORY_MAX_BYTES' "$SCRIPT"
 
 if grep -Eq 'PT_CACHE_(BEARER_)?TOKEN=' "$ROOT/infra/cache-agent.env.example"; then
   echo 'env example contains an inline bearer token' >&2

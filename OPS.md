@@ -121,6 +121,33 @@ Known gaps to prod-ready (none blocking trial):
 - **Cross-host template availability** — `startVM` now pre-stats kernel+rootfs and fails clean (commit `ae1929b`); a user-initiated cross-host restore still needs the template built on the target host first.
 - **Disk-fill guardrail** — no automatic refuse-spawn above 85% physical.
 
+### 3.2 Regional cache failure
+
+The regional cache is an accelerator, not an authority. Compute hosts use
+`L1 -> regional L2 -> Object Storage`; cache nodes have no Object Storage credentials.
+A cache miss, timeout, rejected fill, corrupt response, restart, or complete node loss
+must increase Object Storage traffic rather than fail a sandbox.
+
+Check one cache node without exposing credentials:
+
+```sh
+sudo systemctl status platinum-cache-agent --no-pager --full
+sudo journalctl -u platinum-cache-agent --since=-15m --no-pager
+curl --fail --silent http://127.0.0.1:9092/readyz
+curl --fail --silent http://127.0.0.1:9092/metrics
+systemctl show platinum-cache-agent -p MemoryHigh -p MemoryMax -p OnFailure
+```
+
+If a node is unhealthy, set its registry state to `draining` or `disabled` before
+repair. `draining` removes it from new topology while already-issued grants expire.
+`disabled` also revokes its node credential and is the incident stop. Do not delete
+cache data unless storage corruption is confirmed and the exact disposable data root
+has been reviewed.
+
+Upgrade enrolled nodes with `infra/deploy-cache-nodes.sh`. The script preserves
+identity, TLS, the memory-limit drop-in, and cached data, then gates readiness and the
+exact binary SHA. Initial installation uses `install-cache-node.sh` once.
+
 ---
 
 ## 4. Knob inventory
