@@ -191,12 +191,17 @@
 -- trigger's UPDATE OF column list, and it is not a DELETE. No ledger row is
 -- written for what is not a deletion.
 --
--- 0047's trg_refuse_sandbox_truncate is NOT in that read, and the earlier
--- version of this note quoted it under the same "read back from prod" authority
--- as the two above. It could not have been: 0047 is on PR #660, unmerged, so on
--- prod the trigger does not exist. From the patch it is BEFORE TRUNCATE FOR EACH
--- STATEMENT, which an UPDATE cannot fire either — but that is read from a diff,
--- not from prod, and the two cannot carry one citation.
+-- 0047's trg_refuse_sandbox_truncate was NOT in that read, because at the time
+-- 0047 was on PR #660, unmerged, and the trigger did not yet exist on prod. It
+-- does now: #660 merged and deployed as 26447118, and pg_get_triggerdef on prod
+-- at 2026-08-15 01:4x UTC returns FOUR user triggers across the two tables —
+-- the two above, plus trg_refuse_sandbox_truncate BEFORE TRUNCATE ON
+-- public.sandboxes and trg_refuse_ledger_truncate BEFORE TRUNCATE ON
+-- public.sandbox_deletions, both FOR EACH STATEMENT EXECUTE FUNCTION
+-- refuse_truncate(). BEFORE TRUNCATE cannot be fired by an UPDATE, so the
+-- statement below still fires none of the four — and that sentence is now read
+-- back from prod under the same authority as the rest of this note, rather than
+-- from a diff.
 --
 -- ── WHERE THIS SITS IN THE JOURNAL, AND WHY THE NUMBER MATTERS ──────────────
 --
@@ -217,7 +222,7 @@
 -- its ADD COLUMN never ran; with when = 1786712921522 the same probe applied. The
 -- 2 s window that remains is closed and entirely in the past.
 --
--- The idx gap (46 -> 48) reserves 47 for PR #660, unmerged. Both orders were run:
+-- The idx gap (46 -> 48) reserved 47 for PR #660. Both orders were run:
 -- #660 first -> both apply. THIS first -> prod's watermark becomes 1786712921522
 -- and #660's 0047 (1786712920522) is silently skipped, trg_refuse_sandbox_truncate
 -- absent afterwards. No timestamp fixes both orders — whichever lands second must
@@ -226,6 +231,16 @@
 -- the shadow ledger from the PR's base tree and asserts every journal entry
 -- reached it (src/db/assert-journal-applied.ts), so the second PR goes red and
 -- raises its `when` instead of shipping a no-op.
+--
+-- RESOLVED, and this is why the ordering above is now history rather than a
+-- risk: #660 landed FIRST. Read back from prod read-only before this rebase —
+-- drizzle.__drizzle_migrations holds 48 rows with max(created_at) =
+-- 1786712920522, and its newest row (id 80) carries hash
+-- b1d49cf1de7c920293547ca72653d633f1a3b9c6e4803bc5ce47e6286c621efe, which is
+-- `shasum -a 256` of 0047_refuse_sandbox_truncate.sql — so the watermark is
+-- 0047's and not merely "a row appeared". This entry's 1786712921522 is
+-- strictly above it, which is the condition on dialect.cjs:64, so this
+-- migration applies rather than being skipped.
 UPDATE "sandboxes" AS s
    SET stopped_at = s.snap_refs_uploaded_at
  WHERE s.state = 'stopped'
