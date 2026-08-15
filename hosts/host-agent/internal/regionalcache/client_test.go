@@ -446,6 +446,63 @@ func TestProducerFillIsSynchronousAndWriteFailureDoesNotOpenReadCircuit(t *testi
 	}
 }
 
+func TestPerEndpointReadAdmissionPreventsBurstOversubscription(t *testing.T) {
+	var active, peak atomic.Int64
+	var admitted sync.Once
+	full := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		current := active.Add(1)
+		defer active.Add(-1)
+		for previous := peak.Load(); current > previous && !peak.CompareAndSwap(previous, current); previous = peak.Load() {
+		}
+		if current == 2 {
+			admitted.Do(func() { close(full) })
+		}
+		<-release
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+	c := newTestClient(t, Config{
+		Endpoints: []Endpoint{{URL: srv.URL}}, BearerToken: "secret",
+		MaxConcurrentReadsPerEndpoint: 2,
+		RequestTimeout:                time.Second,
+		SlowThreshold:                 time.Second,
+	})
+
+	const callers = 24
+	errs := make(chan error, callers)
+	var wg sync.WaitGroup
+	wg.Add(callers)
+	for i := 0; i < callers; i++ {
+		go func() {
+			defer wg.Done()
+			_, err := c.Get(context.Background(), testSHA)
+			errs <- err
+		}()
+	}
+	select {
+	case <-full:
+	case <-time.After(time.Second):
+		t.Fatal("read admission limit was not reached")
+	}
+	time.Sleep(25 * time.Millisecond)
+	if got := peak.Load(); got != 2 {
+		t.Fatalf("peak active GETs=%d, want configured limit 2", got)
+	}
+	close(release)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("admitted GET failed: %v", err)
+		}
+	}
+	if got := peak.Load(); got != 2 {
+		t.Fatalf("final peak active GETs=%d, want 2", got)
+	}
+}
+
 func TestHalfOpenBurstAdmitsExactlyOneProbe(t *testing.T) {
 	var calls atomic.Int64
 	probeEntered := make(chan struct{})

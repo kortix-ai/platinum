@@ -30,9 +30,14 @@ const (
 	defaultFillQueue      = 256
 	defaultFillQueueBytes = int64(64 << 20)
 	defaultFillWorkers    = 2
-	defaultOpenAfter      = 3
-	defaultOpenFor        = 30 * time.Second
-	defaultFillOpenFor    = 30 * time.Second
+	// Eight 1 MiB reads fit inside the 100 ms slow-response budget even on
+	// the minimum supported 1 Gbps cache-node link. Without client admission,
+	// a normal 64-wide materialize burst makes every otherwise healthy request
+	// on that link appear slow, opens the breaker, and needlessly falls to S3.
+	defaultReadsPerEndpoint = 8
+	defaultOpenAfter        = 3
+	defaultOpenFor          = 30 * time.Second
+	defaultFillOpenFor      = 30 * time.Second
 )
 
 var (
@@ -65,15 +70,20 @@ type Config struct {
 	FillQueueBytes int64
 	FillWorkers    int
 	MaxReadNodes   int
-	OpenAfter      int
-	OpenFor        time.Duration
-	SlowThreshold  time.Duration
-	HTTPClient     *http.Client
+	// MaxConcurrentReadsPerEndpoint bounds this client's active HTTP GETs to a
+	// single node. Waiting still consumes the caller's outer L2 budget, so an
+	// overloaded accelerator fails open without manufacturing breaker failures.
+	MaxConcurrentReadsPerEndpoint int
+	OpenAfter                     int
+	OpenFor                       time.Duration
+	SlowThreshold                 time.Duration
+	HTTPClient                    *http.Client
 }
 
 type endpointState struct {
 	base   *url.URL
 	weight float64
+	reads  chan struct{}
 
 	mu        sync.Mutex
 	failures  int
@@ -242,6 +252,12 @@ func NewClient(cfg Config) (*Client, error) {
 		// hot-key policy can opt into more explicitly.
 		cfg.MaxReadNodes = 1
 	}
+	if cfg.MaxConcurrentReadsPerEndpoint <= 0 {
+		cfg.MaxConcurrentReadsPerEndpoint = defaultReadsPerEndpoint
+	}
+	if cfg.MaxConcurrentReadsPerEndpoint > 1024 {
+		return nil, fmt.Errorf("regional cache per-endpoint read concurrency must be at most 1024")
+	}
 	if cfg.OpenAfter <= 0 {
 		cfg.OpenAfter = defaultOpenAfter
 	}
@@ -274,7 +290,10 @@ func NewClient(cfg Config) (*Client, error) {
 		if weight <= 0 {
 			weight = 1
 		}
-		states = append(states, &endpointState{base: u, weight: weight})
+		states = append(states, &endpointState{
+			base: u, weight: weight,
+			reads: make(chan struct{}, cfg.MaxConcurrentReadsPerEndpoint),
+		})
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -374,13 +393,21 @@ func (c *Client) GetVerified(ctx context.Context, sha string) ([]byte, []byte, e
 		if ownerIndex >= c.maxReadNodes {
 			break
 		}
+		select {
+		case ep.reads <- struct{}{}:
+		case <-ctx.Done():
+			lastErr = ctx.Err()
+			continue
+		}
 		if !ep.acquireRead(time.Now()) {
+			<-ep.reads
 			c.metrics.circuitSkips.Add(1)
 			lastErr = ErrUnavailable
 			continue
 		}
 		started := time.Now()
 		blob, status, err := c.getOne(ctx, ep, sha)
+		<-ep.reads
 		switch {
 		case err == nil && status == http.StatusOK:
 			verifiedPlaintext, verr := c.verifyBlob(sha, blob)

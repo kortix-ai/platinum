@@ -350,12 +350,18 @@ Initial limits implemented by the host cache client:
 
 - Foreground read timeout: 200 ms total.
 - Slow-response threshold: 100 ms.
+- Active reads per cache node and compute-host client: 8. Queued reads remain
+  inside the materializer's outer one-second L2 budget.
 - Background fill timeout: 2 seconds.
 - L2 retries per chunk: zero.
 - Breaker open duration: 30 seconds.
 - Half-open requests: one.
 
-These values are starting limits. The rollout benchmark can make them smaller.
+The per-node read limit is sized so eight concurrent 1 MiB chunks fit inside the
+slow-response budget on the minimum 1 Gbps node class. Without that admission gate,
+a normal 64-worker materialization burst can manufacture a slow-response streak and
+eject an otherwise healthy SATA node. These values are starting limits. The rollout
+benchmark can make them smaller.
 Environment overrides must have safe minimums and maximums.
 
 Critical reads that block the first command or an active memory fault need a separate
