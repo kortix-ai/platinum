@@ -39,6 +39,11 @@ CREATE TABLE IF NOT EXISTS "cache_nodes" (
 );
 --> statement-breakpoint
 ALTER TABLE "api_keys" ADD COLUMN "cache_node_id" text;--> statement-breakpoint
+ALTER TABLE "sandboxes" ADD COLUMN "snap_refs_sidecar_size" bigint;--> statement-breakpoint
+ALTER TABLE "sandboxes" ADD COLUMN "snap_refs_descriptor_key" text;--> statement-breakpoint
+ALTER TABLE "sandboxes" ADD COLUMN "snap_refs_descriptor_etag" text;--> statement-breakpoint
+ALTER TABLE "sandboxes" ADD COLUMN "snap_refs_generation" text;--> statement-breakpoint
+ALTER TABLE "sandboxes" ADD COLUMN "snap_capture_token" text;--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "cache_node_bootstrap_tokens_unused_idx" ON "cache_node_bootstrap_tokens" USING btree ("expires_at") WHERE "cache_node_bootstrap_tokens"."used_at" is null;--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "cache_node_bootstrap_tokens_node_id_idx" ON "cache_node_bootstrap_tokens" USING btree ("node_id");--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "cache_nodes_region_state_idx" ON "cache_nodes" USING btree ("region","state");--> statement-breakpoint

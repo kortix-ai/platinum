@@ -1,0 +1,428 @@
+// Proactive blue-green handover before the memory ceiling kills us.
+//
+// ── WHAT THIS FIXES, STATED HONESTLY ────────────────────────────────────────
+//
+// On 2026-08-14 04:52:24 the CP was OOM-killed at the 6 GB cgroup cap and
+// restarted 2 s later. The kill itself is contained (MemoryMax + Restart=always,
+// added after the 2026-08-08 node-wide OOM). What is NOT contained is that a
+// SIGKILL is not a drain:
+//
+//   - in-flight HTTP requests are severed mid-response, not finished;
+//   - live WebSockets are reset instead of closed with 1012, so terminal and
+//     preview sessions reconnect cold rather than landing on the peer;
+//   - the audit and Sentry tail buffers are dropped;
+//   - releaseLeadership() never runs, so the leader_lease row stays held by a
+//     dead process until it EXPIRES. TTL_MS is 30 s (leader.ts), so the
+//     reconciler, the status sampler and the region probes stop fleet-wide for
+//     up to 30 s. A graceful drain deletes the row, and the peer claims it on
+//     its next renew tick — RENEW_MS, 10 s.
+//
+// Handing over on our own terms turns all four into a non-event. The peer binds
+// the same :3000 via SO_REUSEPORT before we stop, so there is no window with
+// zero listeners.
+//
+// ── WHAT THIS DOES *NOT* FIX ────────────────────────────────────────────────
+//
+// It does not stop the leak. It converts an ungraceful death into a graceful
+// one, and buys the leak-hunt time. If handovers become frequent that is the
+// leak getting worse, and handoverCountLast24h in the alert is the number that says so.
+//
+// ── THE MEASUREMENT THAT SET THE TRIGGER ────────────────────────────────────
+//
+// The brief for this work assumed create latency degrades as rss climbs, and
+// asked for the rss at which p50 starts to move. Measured on prod, it does not.
+// 183 sandbox.create commands over the killed process's full 9.9 h lifetime
+// (2026-08-13 18:56 -> 2026-08-14 04:52), each joined to the [mem] sample in
+// force when it was enqueued:
+//
+//   rss bucket    n   p50 total   p50 dispatch   max inFlight
+//     0.0 GB      7       7.1 s        0.3 s            1
+//     0.5 GB     44       3.8 s        0.4 s            1
+//     1.0 GB    128      91.3 s        0.4 s           37
+//     1.5 GB      4       3.5 s        0.4 s            1
+//
+// Latency is NOT monotonic in rss — the highest-rss bucket is the fastest — and
+// there is no create data at all above 1.6 GB, because during the actual climb
+// to the cap nothing was being created. Bucketed by concurrency instead, the
+// same 183 rows are perfectly ordered:
+//
+//   inFlight    n   p50 total   p50 dispatch   max rss
+//     0-2      86       3.9 s        0.4 s      1.58 GB
+//     6-15     68     112.7 s        0.3 s      0.91 GB
+//     16+      29     449.9 s        0.4 s      0.88 GB
+//
+// The slow window (03:00-03:10, 101 creates in ten minutes against a baseline of
+// 1-2) ran at rss 0.82-0.91 GB — 15% of the cap — and dispatch latency
+// (created_at -> picked_at, the part this process owns) was 0.4 s in EVERY
+// bucket, healthy and degraded alike. The CP queued those commands as fast as it
+// ever does; the 91 s sat in picked_at -> finished_at, which is host-side work
+// under a burst. Memory pressure and slow creates overlapped in a three-hour
+// window and were independent.
+//
+// So the trigger cannot be "the rss at which p50 moves" — no such rss exists in
+// the data. It is derived from the two things that ARE measured:
+//
+//  FLOOR — it must never fire on healthy operation. 3731 [mem] samples over
+//  2026-08-11..14: p50 0.26 GB, p90 0.80 GB, p99 1.83 GB. Healthy rss sawtooths
+//  between ~0.25 and ~0.9 GB on a ~30 min period and tops out at 1.82 GB. Every
+//  single sample above 1.9 GB in those three days belongs to the one terminal
+//  climb — each such value appears EXACTLY ONCE in the whole corpus.
+//
+//  CEILING — a handover must fit in the remaining headroom at the observed climb
+//  rate. The climb ran 0.80 GB (04:28:10) -> 5.94 GB (04:52:10): 5.14 GB in
+//  24 min = 214 MB/min sustained, 266 MB/min over its fastest 5 min stretch. A
+//  handover is bounded by cp-swap.sh: a 30 s health gate plus a 30 s drain
+//  (PT_DRAIN_TIMEOUT_MS), so 120 s is a generous budget. 120 s x 266 MB/min =
+//  532 MB of headroom needed.
+//
+// 0.50 x 6 GB = 3.0 GB satisfies both with room to spare: 64% above the p99 of
+// healthy operation, and 3.0 GB of headroom = 14 min at the measured rate, 11 min
+// at the fastest observed — about 7x the handover budget. On last night's climb
+// it would have fired at 04:40:10, twelve minutes before the kill, while every
+// create in flight was still completing in 5.8 s.
+//
+// For contrast, the existing WARN alert at 0.85 (5.11 GB) was crossed at
+// 04:48:40 — 3 min 44 s of lead time — and CRITICAL at 0.93 (5.58 GB) with 1 min
+// 44 s left. Those are post-mortems, not warnings.
+//
+// ── WHY THE LAST SELF-RECYCLER WAS DELETED, AND WHY THIS IS NOT IT ──────────
+//
+// 16c00a26 removed decideRecycle. Read that commit before touching this file.
+// It armed at 0.60 of the ceiling = 3.6 GB, while the same file's docblock
+// called 4.2-4.3 GB normal operation. A trigger BELOW normal is a scheduled
+// restart loop, and the 10-minute uptime floor set its period. The blocker was
+// stated plainly: "we cannot state a steady state yet. Nothing self-terminating
+// should hang off a contested number."
+//
+// That blocker is now cleared, and the same mistake is guarded structurally
+// rather than by comment. `handoverTrigger()` REFUSES TO ARM if the computed
+// trigger falls at or below HEALTHY_CEILING_BYTES — so if MemoryMax is ever
+// lowered such that 50% of it lands inside the measured working set, this turns
+// itself off and says so, instead of restart-looping.
+//
+// The second difference is what it does. The old recycler sent SIGTERM to
+// ITSELF, which drains cleanly but leaves ZERO instances serving for the whole
+// RestartSec + boot window. This never signals its own process. It asks systemd
+// to run the ordinary blue-green swap, which starts the peer, HEALTH-GATES it,
+// and only then stops us. If the peer will not come up, cp-swap.sh stops the
+// peer and leaves us serving.
+
+import { capabilityLost } from './capabilityLoss';
+
+const GB = 1024 ** 3;
+
+/**
+ * The highest rss that healthy operation has ever been observed to reach.
+ *
+ * p99 over 3731 samples is 1.83 GB and the largest repeated value is 1.82 GB.
+ * 2.0 GB is that ceiling plus margin. Nothing may arm at or below it — see
+ * handoverTrigger(), and see 16c00a26 for what happens when something does.
+ */
+export const HEALTHY_CEILING_BYTES = 2.0 * GB;
+
+/** Fraction of the cgroup limit at which we hand over. 0.50 of 6 GB = 3.0 GB. */
+export const HANDOVER_FRACTION = 0.50;
+
+/**
+ * Consecutive over-trigger samples required. memoryWatch samples every 30 s, so
+ * this is 60 s of sustained pressure.
+ *
+ * A single sample is not evidence of a climb. The measured climb crosses 3.0 GB
+ * and keeps going for another 12 minutes, so it satisfies this instantly and
+ * loses 30 s of a 14-minute budget; a lone spike that recedes costs nothing.
+ */
+export const SUSTAIN_SAMPLES = 2;
+
+/**
+ * Floor on the gap between two handovers.
+ *
+ * A fresh process starts at ~0.14 GB. Reaching 3.0 GB again at the FASTEST climb
+ * ever observed (266 MB/min) takes 10.8 min, so a legitimate second handover
+ * cannot physically arrive sooner than that. Anything faster is a
+ * misread or a loop, and this refuses it.
+ */
+export const MIN_INTERVAL_MS = 15 * 60_000;
+
+/**
+ * Handovers allowed in any ROLLING 24 h before we stop and hand back to the
+ * operator.
+ *
+ * The leak currently kills the CP about once per 10 h. Six is comfortably above
+ * that and far below a loop. Past it we deliberately STOP self-healing: a CP
+ * needing seven handovers a day is a leak that has outrun the mitigation, and
+ * masking it further would hide exactly the signal that should escalate. The
+ * cgroup OOM kill remains underneath, so exhausting the budget degrades us to
+ * today's behaviour — never worse.
+ *
+ * ROLLING, not per calendar day. The first cut counted per UTC day and the
+ * 24-hour composition test caught it immediately: with a calendar budget, six
+ * handovers in the 75 minutes before midnight and six in the 75 minutes after
+ * are both "within budget", so the real worst case was TWELVE in two and a half
+ * hours — exactly the flap the cap exists to forbid. A rolling window has no
+ * boundary to straddle.
+ */
+export const MAX_PER_DAY = 6;
+
+/** The window MAX_PER_DAY is counted over. */
+export const BUDGET_WINDOW_MS = 24 * 3_600_000;
+
+/**
+ * A process that boots ALREADY over the trigger must not hand over immediately.
+ *
+ * This is the boot-loop guard the old recycler needed and the reason its 10-min
+ * floor existed. Here it is defence in depth rather than the primary bound: the
+ * trigger sits 64% above the measured p99, so a fresh CP is ~20x below it.
+ */
+export const MIN_UPTIME_MS = 10 * 60_000;
+
+export interface HandoverState {
+  /**
+   * Epoch ms of each handover ATTEMPT (successful or not) inside the budget
+   * window, oldest first. Attempts rather than successes: a handover that fails
+   * its health gate has still consumed the opportunity to fix things, and
+   * retrying it without limit is its own kind of flap.
+   */
+  attempts: number[];
+}
+
+export const EMPTY_STATE: HandoverState = { attempts: [] };
+
+/** Attempts still inside the rolling window at `now`. */
+export function attemptsInWindow(state: HandoverState, now: number): number[] {
+  return state.attempts.filter((t) => now - t < BUDGET_WINDOW_MS);
+}
+
+/**
+ * Where the handover line sits for a given cgroup limit — and whether it is
+ * safe to arm at all.
+ *
+ * The `armed: false` branch is the structural form of 16c00a26's lesson. A
+ * trigger inside the normal working set does not protect anything; it just
+ * restarts the CP forever. If that is where the arithmetic lands, we would
+ * rather have no self-heal than a loop.
+ */
+export function handoverTrigger(limitBytes: number): {
+  armed: boolean;
+  triggerBytes: number;
+  why: string;
+} {
+  if (!Number.isFinite(limitBytes) || limitBytes <= 0) {
+    return {
+      armed: false,
+      triggerBytes: Infinity,
+      why: 'no cgroup limit — nothing to measure a fraction of, and cp.memory.unbounded already reports the missing MemoryMax',
+    };
+  }
+  const triggerBytes = limitBytes * HANDOVER_FRACTION;
+  if (triggerBytes <= HEALTHY_CEILING_BYTES) {
+    return {
+      armed: false,
+      triggerBytes,
+      why:
+        `disarmed: ${HANDOVER_FRACTION} of a ${(limitBytes / GB).toFixed(2)} GB limit is ` +
+        `${(triggerBytes / GB).toFixed(2)} GB, at or below the ${(HEALTHY_CEILING_BYTES / GB).toFixed(2)} GB ` +
+        `ceiling of measured healthy operation (p99 1.83 GB). Arming here would hand over during ` +
+        `normal serving — the restart loop that got the previous self-recycler deleted (16c00a26)`,
+    };
+  }
+  return {
+    armed: true,
+    triggerBytes,
+    why: `${(triggerBytes / GB).toFixed(2)} GB (${HANDOVER_FRACTION} of the ${(limitBytes / GB).toFixed(2)} GB cgroup limit)`,
+  };
+}
+
+/**
+ * Should we hand over right now?
+ *
+ * Pure: every input is passed in, so each bound is testable without a clock, a
+ * filesystem or a systemd. The caller owns the side effects.
+ *
+ * Order is deliberate — cheapest and most-permanent refusals first, so the
+ * `reason` string names the binding constraint rather than whichever check
+ * happened to run first.
+ */
+export function decideHandover(args: {
+  usedBytes: number;
+  limitBytes: number;
+  now: number;
+  uptimeMs: number;
+  /** Count of consecutive samples at or above the trigger, INCLUDING this one. */
+  consecutiveOver: number;
+  state: HandoverState;
+  /** True while a handover we launched is still running. */
+  inProgress: boolean;
+}): { handover: boolean; reason: string; triggerBytes: number } {
+  const { usedBytes, limitBytes, now, uptimeMs, consecutiveOver, state, inProgress } = args;
+  const t = handoverTrigger(limitBytes);
+
+  if (!t.armed) return { handover: false, reason: t.why, triggerBytes: t.triggerBytes };
+  if (inProgress) {
+    return { handover: false, reason: 'a handover is already running', triggerBytes: t.triggerBytes };
+  }
+  if (usedBytes < t.triggerBytes) {
+    return { handover: false, reason: 'below the handover line', triggerBytes: t.triggerBytes };
+  }
+  if (consecutiveOver < SUSTAIN_SAMPLES) {
+    return {
+      handover: false,
+      reason: `over the line for ${consecutiveOver} of ${SUSTAIN_SAMPLES} required samples`,
+      triggerBytes: t.triggerBytes,
+    };
+  }
+  if (uptimeMs < MIN_UPTIME_MS) {
+    return {
+      handover: false,
+      reason: `uptime ${Math.round(uptimeMs / 1000)}s is below the ${Math.round(MIN_UPTIME_MS / 1000)}s boot-loop floor`,
+      triggerBytes: t.triggerBytes,
+    };
+  }
+  const recent = attemptsInWindow(state, now);
+  const last = recent.length ? Math.max(...recent) : null;
+  if (last !== null && now - last < MIN_INTERVAL_MS) {
+    const waited = Math.round((now - last) / 1000);
+    return {
+      handover: false,
+      reason: `last handover was ${waited}s ago, under the ${Math.round(MIN_INTERVAL_MS / 1000)}s minimum interval`,
+      triggerBytes: t.triggerBytes,
+    };
+  }
+  if (recent.length >= MAX_PER_DAY) {
+    return {
+      handover: false,
+      reason:
+        `${recent.length} handovers in the last 24h, at the cap of ${MAX_PER_DAY} — the leak has outrun ` +
+        `this mitigation and must be escalated, not masked further. The cgroup OOM kill is the backstop`,
+      triggerBytes: t.triggerBytes,
+    };
+  }
+  return {
+    handover: true,
+    reason: `rss ${(usedBytes / GB).toFixed(2)} GB at or above the ${(t.triggerBytes / GB).toFixed(2)} GB handover line for ${consecutiveOver} consecutive samples`,
+    triggerBytes: t.triggerBytes,
+  };
+}
+
+/** Fold a handover attempt into the budget, pruning anything out of window. */
+export function recordAttempt(state: HandoverState, now: number): HandoverState {
+  return { attempts: [...attemptsInWindow(state, now), now] };
+}
+
+// ── Side effects ────────────────────────────────────────────────────────────
+
+const STATE_PATH = '/var/lib/platinum/cp-handover.json';
+
+export async function loadState(path = STATE_PATH): Promise<HandoverState> {
+  try {
+    const j = JSON.parse(await Bun.file(path).text());
+    const attempts = Array.isArray(j.attempts)
+      ? j.attempts.filter((t: unknown): t is number => typeof t === 'number' && Number.isFinite(t))
+      : [];
+    return { attempts };
+  } catch {
+    // No file yet, or corrupt. Starting from EMPTY means at worst we allow ONE
+    // handover we might have refused — the other bounds still apply, and the
+    // alternative (refusing forever because a file is unreadable) silently
+    // disables the mitigation.
+    return { ...EMPTY_STATE };
+  }
+}
+
+export async function saveState(state: HandoverState, path = STATE_PATH): Promise<void> {
+  try {
+    await Bun.write(path, JSON.stringify(state));
+  } catch (e: any) {
+    // Persistence is what bounds handovers ACROSS restarts — and a handover
+    // ends this process, so an unwritable state file means the successor starts
+    // with an empty budget. Say so loudly; do not fail the handover, because
+    // the in-memory bounds still hold for as long as we live.
+    console.warn(`[selfheal] could not persist handover state to ${path}: ${e?.message ?? e}`);
+  }
+}
+
+/**
+ * Launch the blue-green handover.
+ *
+ * OUTSIDE OUR OWN CGROUP, via systemd-run, and this is load-bearing. The
+ * handover ends with `systemctl stop platinum-control-plane@<us>`, and the unit
+ * carries OOMPolicy=kill with the usual systemd behaviour of stopping every
+ * process in the cgroup. A child forked from this process is IN that cgroup, so
+ * it would be killed by the very stop it is supposed to be orchestrating —
+ * somewhere between "peer started" and "state file updated", leaving the
+ * enable/disable bookkeeping half-written. A transient unit is a sibling, not a
+ * child, and survives our exit.
+ *
+ * --unit gives a fixed name, so systemd itself refuses a second concurrent
+ * handover; --collect reaps the unit afterwards so a previous failure does not
+ * block the next attempt.
+ *
+ * Returns false if the launch itself failed, in which case nothing has been
+ * touched and this instance keeps serving.
+ */
+export async function launchHandover(reason: string): Promise<boolean> {
+  try {
+    const p = Bun.spawn(
+      [
+        'systemd-run',
+        '--unit=platinum-cp-handover',
+        '--collect',
+        '--description=Platinum CP self-heal blue-green handover',
+        '/opt/platinum/infra/cp-handover.sh',
+        reason,
+      ],
+      { stdout: 'pipe', stderr: 'pipe' },
+    );
+    const code = await p.exited;
+    if (code !== 0) {
+      const err = await new Response(p.stderr).text();
+      console.error(`[selfheal] systemd-run failed (exit ${code}): ${err.trim()}`);
+      return false;
+    }
+    return true;
+  } catch (e: any) {
+    console.error(`[selfheal] could not launch handover: ${e?.message ?? e}`);
+    return false;
+  }
+}
+
+/**
+ * Announce a handover as it starts.
+ *
+ * Separate from the pressure alert and with its own fingerprint, because they
+ * answer different questions: the pressure alert says "memory is high", this
+ * says "the CP just replaced itself". The FREQUENCY of this one is the health
+ * metric for the leak — handoverCountLast24h is the number that must be watched.
+ */
+export function announceHandover(args: {
+  usedBytes: number;
+  limitBytes: number;
+  triggerBytes: number;
+  reason: string;
+  countLast24h: number;
+  uptimeMs: number;
+}): void {
+  const { usedBytes, limitBytes, triggerBytes, reason, countLast24h, uptimeMs } = args;
+  capabilityLost(
+    'cp.memory.handover',
+    `control plane starting a blue-green handover: ${reason}. The peer colour is being started and ` +
+      `health-gated on its private port; it binds :3000 alongside this instance via SO_REUSEPORT, so ` +
+      `no request is dropped and no window exists with zero listeners. This instance then drains ` +
+      `(503 + Retry-After for new work, in-flight requests finished, WebSockets closed 1012, audit ` +
+      `and Sentry buffers flushed, leader lease released) and exits. If the peer fails its health ` +
+      `gate the peer is stopped and THIS instance keeps serving — the handover aborts rather than ` +
+      `leaving nothing up. Handovers in the last 24h: ${countLast24h} of ${MAX_PER_DAY}; past that the ` +
+      `self-heal stops and the cgroup OOM kill at MemoryMax is the backstop again. THIS DOES NOT FIX ` +
+      `THE LEAK — it converts an ungraceful kill into a drained handover. A RISING count here is the ` +
+      `leak getting worse and is the signal to escalate.`,
+    {
+      usedBytes,
+      limitBytes,
+      triggerBytes,
+      rssGb: +(usedBytes / GB).toFixed(2),
+      triggerGb: +(triggerBytes / GB).toFixed(2),
+      fractionOfLimit: limitBytes ? +(usedBytes / limitBytes).toFixed(3) : 0,
+      uptimeSec: Math.round(uptimeMs / 1000),
+      handoverCountLast24h: countLast24h,
+    },
+  );
+}

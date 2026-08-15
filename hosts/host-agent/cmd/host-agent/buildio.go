@@ -41,6 +41,7 @@ package main
 // nowhere to land. See the report; do not rely on ionice alone while single-homed.
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -668,42 +669,115 @@ func releaseArchiveSlot() { <-archiveGate }
 //
 // Total NIC byte-movers is unchanged at archiveGate(2) + heavyOpsGate(2) +
 // buildGate(2) = 6, so the 2026-07-21 storm bound still holds.
+//
+// THAT SENTENCE IS A NIC BUDGET AND IT IS ONLY A NIC BUDGET. It was read on
+// 2026-08-13 as if it were the host's whole I/O budget, and read that way it
+// hides the defect fixed on 2026-08-14: these three gates say nothing about the
+// XFS metadata that ten `cp --reflink` sites mutate. The disk has its own,
+// separate budget now — reflinkGate(2), stated and machine-checked beside this
+// one at the bottom of this file. Two budgets, two sentences, neither implying
+// the other.
+//
+// RULE 3, ARRIVAL ORDER (2026-08-14). Rules 1 and 2 bound how MANY may hold a
+// slot. Neither bounds how long ONE waiter waits, and that turned out to be the
+// whole tail. The gate was sync.Cond + Broadcast: every release woke every
+// waiter, all of them re-tested their own predicate, and the winner was whoever
+// the scheduler happened to run first. A waiter can therefore be passed over by
+// an unbounded number of LATER arrivals. On prod ams-3, 2026-08-14 03:00-03:22,
+// one sandbox.create's clone waited 21 minutes inside a gate that was running
+// its full width the entire time, and the staging clones on the background side
+// recorded queue waits of 1,130,260 / 1,254,295 / 1,379,269 ms in the 24 h to
+// 12:00 (n=161) — 23 minutes on a gate whose service time is p50 42 s.
+//
+// So waiters now queue per class in ARRIVAL ORDER and release hands the freed
+// slot DIRECTLY to the head of the queue, already counted. There is no re-test
+// and no herd: a waiter cannot be passed over, so its wait is (waiters ahead of
+// it) x (service time) and nothing else. That is the only thing that makes the
+// tail a number instead of a hope.
 type heavyGate struct {
-	mu        sync.Mutex
-	cond      *sync.Cond
-	cap       int // total concurrent heavy ops
-	bgCap     int // of those, how many background may hold. MUST be < cap.
-	inUse     int
-	bgInUse   int
-	fgWaiting int
+	mu      sync.Mutex
+	cap     int // total concurrent heavy ops
+	bgCap   int // of those, how many background may hold. MUST be < cap.
+	inUse   int
+	bgInUse int
+	fgQ     []chan struct{} // foreground waiters, oldest first
+	bgQ     []chan struct{} // background waiters, oldest first
 }
 
 func newHeavyGate(capacity, bgCapacity int) *heavyGate {
-	g := &heavyGate{cap: capacity, bgCap: bgCapacity}
-	g.cond = sync.NewCond(&g.mu)
-	return g
+	return &heavyGate{cap: capacity, bgCap: bgCapacity}
 }
 
-func (g *heavyGate) acquire(background bool) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
+// free reports whether this class may take a slot RIGHT NOW, ignoring queue
+// order. Rule 1 is `bgInUse < bgCap`; rule 2 is `len(fgQ) == 0`.
+func (g *heavyGate) free(background bool) bool {
+	if g.inUse >= g.cap {
+		return false
+	}
 	if !background {
-		// Foreground: wait only on total capacity. Rule 1 guarantees this is
-		// never blocked by background work alone.
-		g.fgWaiting++
-		for g.inUse >= g.cap {
-			g.cond.Wait()
-		}
-		g.fgWaiting--
-		g.inUse++
-		return
+		return true
 	}
-	// Background: yield to any waiting foreground, and never take the last slot.
-	for g.inUse >= g.cap || g.bgInUse >= g.bgCap || g.fgWaiting > 0 {
-		g.cond.Wait()
-	}
+	return g.bgInUse < g.bgCap && len(g.fgQ) == 0
+}
+
+func (g *heavyGate) take(background bool) {
 	g.inUse++
-	g.bgInUse++
+	if background {
+		g.bgInUse++
+	}
+}
+
+func (g *heavyGate) acquire(background bool) { g.acquireWithin(background, 0) }
+
+// acquireWithin takes a slot, waiting at most maxWait for it; maxWait <= 0 waits
+// for ever, which is what every caller but the reflink gate wants. Returns false
+// ONLY on expiry, and then no slot is held and the caller must not release.
+//
+// The queue jump on the fast path is guarded by `len(*q) == 0`: an arriving op
+// may not overtake one that is already waiting, or rule 3 buys nothing.
+func (g *heavyGate) acquireWithin(background bool, maxWait time.Duration) bool {
+	g.mu.Lock()
+	q := &g.fgQ
+	if background {
+		q = &g.bgQ
+	}
+	if len(*q) == 0 && g.free(background) {
+		g.take(background)
+		g.mu.Unlock()
+		return true
+	}
+	ch := make(chan struct{})
+	*q = append(*q, ch)
+	g.mu.Unlock()
+
+	if maxWait <= 0 {
+		<-ch
+		return true
+	}
+	t := time.NewTimer(maxWait)
+	defer t.Stop()
+	select {
+	case <-ch:
+		return true
+	case <-t.C:
+		g.mu.Lock()
+		for i, w := range *q {
+			if w == ch {
+				*q = append((*q)[:i], (*q)[i+1:]...)
+				// Leaving the foreground queue can unblock background work
+				// that rule 2 was holding off.
+				g.handOff()
+				g.mu.Unlock()
+				return false
+			}
+		}
+		// Not queued any more: handOff took the slot for us while this timer
+		// was firing. It is counted against us — take it, or it leaks for the
+		// lifetime of the agent.
+		g.mu.Unlock()
+		<-ch
+		return true
+	}
 }
 
 func (g *heavyGate) release(background bool) {
@@ -712,15 +786,35 @@ func (g *heavyGate) release(background bool) {
 	if background {
 		g.bgInUse--
 	}
-	g.cond.Broadcast()
+	g.handOff()
 	g.mu.Unlock()
+}
+
+// handOff gives free capacity to the oldest waiters that may have it, counting
+// each slot here so the woken waiter never competes for it again. Foreground
+// first: rule 2 says a waiting foreground blocks background, so the bg loop
+// cannot run while fgQ is non-empty (free(true) tests exactly that). Caller
+// holds g.mu.
+func (g *heavyGate) handOff() {
+	for len(g.fgQ) > 0 && g.free(false) {
+		ch := g.fgQ[0]
+		g.fgQ = g.fgQ[1:]
+		g.take(false)
+		close(ch)
+	}
+	for len(g.bgQ) > 0 && g.free(true) {
+		ch := g.bgQ[0]
+		g.bgQ = g.bgQ[1:]
+		g.take(true)
+		close(ch)
+	}
 }
 
 /** Test-only snapshot of gate occupancy. */
 func (g *heavyGate) stats() (inUse, bgInUse, fgWaiting int) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.inUse, g.bgInUse, g.fgWaiting
+	return g.inUse, g.bgInUse, len(g.fgQ)
 }
 
 var heavyOpsGate = newHeavyGate(2, 1)
@@ -1377,3 +1471,139 @@ var cloneGate = newHeavyGate(4, 3)
 // Covers pause→reflink→resume only. The tar+zstd+S3 upload that follows runs
 // for minutes with the VM running and must NOT hold this slot.
 var backupPauseGate = make(chan struct{}, 1)
+
+// ── the aggregate reflink bound ──────────────────────────────────────────────
+//
+// EVERY gate above bounds a CLASS OF COMMAND. Nothing bounded the FILESYSTEM,
+// and the filesystem is what collapses.
+//
+// Ten `cp --reflink` call sites issue whole-file clones against the one XFS on
+// md127. Four of them were bounded — cloneGate(4) covers the spawn clone, the
+// warm/restore fork clone and the stop-snap staging clone; backupPauseGate(1)
+// covers the backup. The other six were bounded by NOTHING: sandbox.snapshot,
+// both arms of sandbox.restore / sandbox.clone, the warm-template capture and
+// the same-box sandbox.transfer copy all shell out to cp with no gate at all.
+// So the host's aggregate was 4 + 1 + (however many restore/snapshot/transfer
+// commands the CP happened to dispatch) — bounded per class, unbounded in total.
+// The 2026-07-21 storm budget in heavyOpsGate above has the same shape of hole:
+// it is a NIC budget, correct as far as it goes, and it says nothing about the
+// disk metadata these ten sites all mutate.
+//
+// WIDTH IS NOT THROUGHPUT HERE, WHICH IS THE WHOLE POINT. Measured on prod
+// ams-3 (kernel 6.8.0-88, XFS sunit=1024 swidth=2048 on md127) on 2026-08-14
+// 12:2x UTC, by pushing a fixed backlog of 12 whole-file reflinks of the exact
+// template the 03:00 burst cloned — 20 GiB, 20,427 extents — through a pool of
+// width W, two rounds each:
+//
+//	W   wall to drain 12      clones/s      per-clone p50    per-clone max
+//	1   38,135 / 39,392 ms    .314 / .304    3,253 / 3,279    3,309 / 3,292
+//	2   39,281 / 44,959 ms    .305 / .266    6,552 / 6,568    6,568 / 12,087
+//	3   83,444 / 41,036 ms    .143 / .292   10,824 / 9,862   51,383 / 11,423
+//	4   39,243 / 71,848 ms    .305 / .167   13,090 / 13,146  13,125 / 45,631
+//	6   44,192 / 39,764 ms    .271 / .301   19,828 / 19,793  24,348 / 19,970
+//	8   39,963 / 41,681 ms    .300 / .287   19,903 / 19,858  26,686 / 28,433
+//
+// Throughput is FLAT at ~0.30 clones/s from W=1 to W=8 — the backlog takes the
+// same 39-40 s to drain at every width — while per-clone latency rises exactly
+// linearly with W. Eight concurrent clones of one source complete 3,471 /
+// 6,994 / 10,516 / 13,873 / 17,347 / 20,812 / 24,279 / 26,795 ms in: an
+// arithmetic progression whose step is one solo clone. The filesystem does
+// about one 20 GiB / 20k-extent reflink per 3.3 s and no amount of concurrency
+// changes that. Running the same test against DISTINCT source inodes gave .385
+// / .389 / .384 clones/s at width 2 and .346 / .421 / .426 at width 3, so there
+// is no cross-inode parallelism to buy either.
+//
+// Width therefore purchases nothing but queueing. cap = 2 is the SMALLEST value
+// that still satisfies rule 1 (bgCap must be < cap, so a foreground reflink
+// never waits on a background one), and rule 1 is what stops a create from
+// queueing behind a stop-snap staging clone — measured on ams-3 over the 24 h to
+// 2026-08-14 12:00 at p50 42,073 ms, p90 125,552 ms, max 490,358 ms of work per
+// clone, n=161. A create must never wait on one of those, and now it cannot.
+//
+// This does NOT raise any per-class cap. cloneGate stays 4, backupPauseGate
+// stays 1, archiveGate/heavyOpsGate/buildGate stay 2 each. Those still bound
+// their class, still carry the fg/bg priority the class needs, and now funnel
+// into one bound on the disk.
+//
+// THE BUDGET, as arithmetic, because prose does not compile (stormbudget_test.go
+// exists because the NIC sentence above went stale twice):
+//
+//	reflinkGate(2), and nothing else: total concurrent reflinks = 2
+//
+// of which background may hold reflinkGate.bg(1). Machine-checked, along with
+// the claim that no call site shells out to cp on its own, in reflinkgate_test.go.
+//
+// NOT COUNTED HERE, deliberately, and this is the exclusion to argue with first
+// if the disk still stalls: the CAS materializer's per-chunk FICLONERANGE
+// (internal/cas/clone_linux.go). Those are range clones inside one assembling
+// file, thousands per template, and putting each through a host-wide FIFO would
+// serialize a spawn behind 20,000 gate acquisitions. They are bounded instead by
+// heavyOpsGate(2) around the materialize and by #635's host-wide chunk fan-out
+// cap. If a future measurement shows chunk clones contending with whole-file
+// ones, that is a real gap — but it is a different bound, not a bigger 2.
+var reflinkGate = newHeavyGate(2, 1)
+
+// reflinkMaxWait is where a reflink stops waiting and FAILS.
+//
+// A create that waits 21 minutes and then succeeds is worse for the customer
+// than an error at 60 s that they can retry, because the customer's request was
+// already gone: every slow create in the 03:00 burst left the HTTP layer at
+// 60.5-61.2 s while the host worked on for up to 1,275 s. sandbox.create's
+// visibility timeout is 2400 s (hostCommandPolicy.ts), so nothing else on the
+// path was ever going to cut it short.
+//
+// 60 s is ~3.4x the worst legitimate foreground queue — cloneGate admits at most
+// 4 foreground clones and the slowest solo reflink measured above is 4,384 ms,
+// so a create can honestly be 4 deep at 4.4 s = 17.6 s — and 20x faster than the
+// tail it replaces. It is a constant, not a knob: a host where this fires needs
+// less work sent to it, not a bigger number.
+const reflinkMaxWait = 60 * time.Second
+
+// reflinkSlowQueueMs is the contention diagnostic's threshold. Contention on
+// this disk is only ever visible as QUEUE, and queue is only greppable if
+// something prints it — the 62-735 s reflinks of 2026-08-11 were found by
+// grepping exactly such a line. 30 s sits above the 17.6 s worst legitimate
+// foreground queue and below reflinkMaxWait, so the log always fires before the
+// refusal does and never fires on healthy work.
+const reflinkSlowQueueMs = 30_000
+
+// errReflinkBusy is what a caller gets at reflinkMaxWait. Named so call sites
+// can tell "the disk is saturated" from "this filesystem cannot reflink", which
+// are opposite diagnoses that used to read identically.
+var errReflinkBusy = errors.New("host reflink capacity exhausted")
+
+// runReflink issues ONE whole-file reflink under the host-wide bound. Every
+// `cp --reflink` in this agent goes through here; a call site that shells out to
+// cp itself is outside the aggregate and is how this recurs (guarded in
+// reflinkgate_test.go).
+//
+// Returns the queue wait and the work SEPARATELY. They were conflated before
+// and it cost a diagnosis: on 2026-08-14 one create's whole cp took 8,440 ms
+// while three creates on the same host at the same moment reported 132,462 /
+// 244,982 / 495,676 ms, which reads as a filesystem doing wildly variable work
+// and is actually one number of work under wildly variable queue.
+func runReflink(what string, background bool, argv ...string) (out []byte, queuedMs, workMs int64, err error) {
+	tq := time.Now()
+	if !reflinkGate.acquireWithin(background, reflinkMaxWait) {
+		inUse, bgInUse, fgWaiting := reflinkGate.stats()
+		return nil, time.Since(tq).Milliseconds(), 0, fmt.Errorf(
+			"%w: %s waited %s for one of the host's %d reflink slots (%d in flight, %d background, "+
+				"%d foreground queued). The data root is reflink-capable; it is saturated, not broken — "+
+				"this host is taking more clone work than one XFS can serve, so retry elsewhere",
+			errReflinkBusy, what, reflinkMaxWait, reflinkGate.cap, inUse, bgInUse, fgWaiting)
+	}
+	defer reflinkGate.release(background)
+	queuedMs = time.Since(tq).Milliseconds()
+	t0 := time.Now()
+	out, err = exec.Command(argv[0], argv[1:]...).CombinedOutput()
+	workMs = time.Since(t0).Milliseconds()
+	if queuedMs > reflinkSlowQueueMs {
+		// stats() includes this op, which still holds its slot until the defer.
+		inUse, bgInUse, fgWaiting := reflinkGate.stats()
+		log.Printf("[host-agent] reflink contention: %s queued %dms then worked %dms (%d in flight "+
+			"incl. this one, %d background, %d foreground queued) — the host-wide reflink bound is "+
+			"saturated; this is disk contention on the data root, not an unhealthy sandbox",
+			what, queuedMs, workMs, inUse, bgInUse, fgWaiting)
+	}
+	return out, queuedMs, workMs, err
+}

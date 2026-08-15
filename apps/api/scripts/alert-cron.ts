@@ -622,22 +622,50 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     // 60-minute window: the cron ticks every 2 min, so a burst is still reported
     // on the next runs rather than vanishing between ticks, and the gate holds
     // the repeat unless the count grows.
+    // ── AND NOW THE HARD DELETES TOO (#0044) ─────────────────────────────────
+    //
+    // Until migration 0044 the ledger fired on UPDATE OF deleted_at only, so this
+    // alert could see the RECOVERABLE case and was blind to the UNRECOVERABLE
+    // one: a hard `DELETE FROM sandboxes` wrote no ledger row, so the most
+    // destructive path on the platform was also the one that never paged.
+    //
+    // hard_deleted rows are admitted WITHOUT the error_message test. That test
+    // exists to separate "the platform destroyed this" from "a user asked", and
+    // for a hard delete there is nothing to separate: no user-facing path hard-
+    // deletes a sandbox. Grep of every DELETE against sandboxes in apps/api
+    // (2026-08-14) returns three statements, all in reconciler.ts, all system —
+    // plus the case that is in no file at all, an operator typing DELETE at a
+    // prod psql prompt, which leaves error_message empty and is precisely what
+    // must page loudest.
+    //
+    // AND NO prev_state='archived' EXCLUSION IS NEEDED HERE, because the 60-min
+    // window already does that work — which is why deleted_at is COALESCEd to
+    // statement_timestamp() only when the row was NOT already a tombstone:
+    //   • retention purge (30 d / 90 d): the row's deleted_at is ≥30 days old, so
+    //     it can never enter this window. Objects reaped on schedule, by design.
+    //   • a LIVE row hard-deleted: deleted_at is now. Always in the window.
+    // The discriminator is the mechanism itself, not a proxy for it, and it costs
+    // no extra predicate.
     ['restorableDestroyed', sql`SELECT count(*)::int AS n FROM sandbox_deletions
         WHERE had_backup
-          AND COALESCE(error_message, '') <> ''
-          AND prev_state IS DISTINCT FROM 'archived'
-          AND deleted_at > now() - make_interval(mins => 60)`],
+          AND deleted_at > now() - make_interval(mins => 60)
+          AND (hard_deleted
+               OR (COALESCE(error_message, '') <> '' AND prev_state IS DISTINCT FROM 'archived'))`],
     // WHICH sandbox, WHICH org, and WHY — so the page carries everything needed
     // to run the restore, instead of sending someone to psql to find out whether
-    // customer data is on a clock.
+    // customer data is on a clock. For a hard delete there IS no row left to look
+    // up, so the page carries the S3 key: it is the only remaining handle on the
+    // data, and the 99 orphaned objects on prod are what "no handle" looks like.
     ['destroyedDetail', sql`SELECT COALESCE(string_agg(
-            sandbox_id || ' (' || COALESCE(org_id, 'org?') || ', ' || left(COALESCE(error_message, '?'), 60) || ')', ', '
+            sandbox_id || ' (' || COALESCE(org_id, 'org?') || ', '
+              || CASE WHEN hard_deleted THEN 'HARD DELETE, backup=' || COALESCE(backup_s3_key, '-') || ', ' ELSE '' END
+              || left(COALESCE(error_message, '?'), 60) || ')', ', '
             ORDER BY deleted_at), '')::text AS n
         FROM sandbox_deletions
        WHERE had_backup
-         AND COALESCE(error_message, '') <> ''
-         AND prev_state IS DISTINCT FROM 'archived'
-         AND deleted_at > now() - make_interval(mins => 60)`],
+         AND deleted_at > now() - make_interval(mins => 60)
+         AND (hard_deleted
+              OR (COALESCE(error_message, '') <> '' AND prev_state IS DISTINCT FROM 'archived'))`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.

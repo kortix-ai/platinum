@@ -5,11 +5,7 @@
 #     reconciler step or hard-deleted manually). The reconciler intentionally
 #     does NOT rm these — the wrong delete is unrecoverable, and a misfire on
 #     an active template wedges every sandbox bound to it.
-#   - S3 archive/backup objects whose sandbox row is already gone but the
-#     soft-delete TTL hadn't tripped yet. The 30 d reconciler purge handles
-#     the steady-state case via Bun.S3Client.delete(), so this script is the
-#     belt-and-braces operator tool for backfill or for environments where
-#     the reconciler S3 creds aren't configured.
+# It NO LONGER deletes S3 objects — see the note where that stage used to be.
 #
 # Run from the operator's laptop:
 #   infra/scripts/cleanup-orphans.sh           # dry-run (default)
@@ -31,9 +27,19 @@ HOSTS=()
 while IFS= read -r alias; do HOSTS+=("$alias"); done < <(grep -E '^Host pt-h[0-9]+' ~/.ssh/config 2>/dev/null | awk '{print $2}' | sort -u)
 [ "${#HOSTS[@]}" -gt 0 ] || { echo "no pt-h* hosts in ~/.ssh/config"; exit 1; }
 
+# The CP has no local postgres — `sudo -u postgres psql -d platinum` fails there
+# with "sudo: unknown user postgres" (measured on pt-cp, 2026-08-13), which is
+# how this script came to build an EMPTY keep-list and treat every live object
+# as an orphan. The DB is reached through DATABASE_URL in /etc/platinum.env.
+# Query arrives on stdin so it never has to survive two layers of shell quoting.
+cpsql() { ssh pt-cp "sudo bash -c 'set -a; . /etc/platinum.env; set +a; exec psql \"\$DATABASE_URL\" -tAc \"\$(cat)\"'"; }
+
 # --- 1. orphan rootfs.ext4 files (DB row gone, file remains) ---
 log "scanning each host for orphan /templates/<name>/rootfs.ext4"
-LIVE_NAMES=$(ssh pt-cp "sudo -u postgres psql -d platinum -tAc \"SELECT DISTINCT regexp_replace(rootfs_path, '^/var/platinum/data/templates/([^/]+)/rootfs\\.ext4\$', '\\1') FROM templates WHERE state IN ('ready','building')\"" 2>/dev/null | grep -v '^$' | sort -u)
+LIVE_NAMES=$(echo "SELECT DISTINCT regexp_replace(rootfs_path, '^/var/platinum/data/templates/([^/]+)/rootfs\\.ext4\$', '\\1') FROM templates WHERE state IN ('ready','building')" | cpsql | grep -v '^$' | sort -u || true)
+# An empty keep-list means the query FAILED, not that the fleet has no live
+# templates — and acting on it would rm -rf every template dir on every host.
+[ -n "$LIVE_NAMES" ] || { echo "refusing: the live-template query returned nothing (DB unreachable?)"; exit 1; }
 # Always keep _kernel; never an actual template.
 LIVE_NAMES=$(printf "%s\n_kernel" "$LIVE_NAMES" | sort -u)
 echo "$LIVE_NAMES" > /tmp/pt-live-templates.txt
@@ -68,37 +74,28 @@ BASH
   fi
 done
 
-# --- 2. orphan S3 objects (sandbox row gone, key still in S3) ---
-log "checking S3 for orphan archive/backup objects"
-ssh pt-cp 'sudo bash -s' <<BASH
-set -u
-APPLY="$APPLY"
-source /etc/platinum.env
-export AWS_ACCESS_KEY_ID=\$PT_S3_ACCESS_KEY
-export AWS_SECRET_ACCESS_KEY=\$PT_S3_SECRET_KEY
-export AWS_DEFAULT_REGION=\$PT_S3_REGION
-END=https://\$PT_S3_ENDPOINT
-B=\$PT_S3_BUCKET
-
-# List archives/ and backups/ prefixes; cross-check against live sandbox IDs.
-LIVE=\$(sudo -u postgres psql -d platinum -tAc "SELECT id FROM sandboxes" | grep ^sbx_ | sort -u)
-for prefix in prod/archives/ prod/backups/; do
-  aws --endpoint-url=\$END s3api list-objects-v2 --bucket \$B --prefix \$prefix --query 'Contents[].Key' --output text 2>/dev/null | tr '\\t' '\\n' | while read -r key; do
-    [ -z "\$key" ] && continue
-    sbx=\$(basename "\$key" .tar.zst)
-    if echo "\$LIVE" | grep -qx "\$sbx"; then continue; fi
-    if [ "\$APPLY" = "1" ]; then
-      aws --endpoint-url=\$END s3 rm s3://\$B/"\$key" >/dev/null 2>&1
-      echo "  rm s3://\$B/\$key"
-    else
-      echo "  would rm s3://\$B/\$key"
-    fi
-  done
-done
-BASH
+# --- 2. orphan S3 objects — REMOVED, deliberately ---
+#
+# This stage used to list prod/archives/ + prod/backups/ and `s3 rm` every key
+# whose basename was missing from `SELECT id FROM sandboxes`. Three problems,
+# all measured on prod 2026-08-13:
+#   - its live set came from `sudo -u postgres psql -d platinum`, which fails on
+#     the CP ("sudo: unknown user postgres"), so the set was EMPTY and every one
+#     of the 2321 backups + 2333 archives (~10.4 TB) matched the delete branch;
+#   - the bucket has no versioning and no object lock, so that is unrecoverable;
+#   - an object it deleted correctly was still someone's only copy: there is no
+#     retention, no record of what went, and no way to adopt it back.
+# The objects it targeted are the real thing — 99 backups, 230.28 GiB, with no
+# sandboxes row at all — but they now have an inventory that dates them, proves
+# their owner from billing_events, and holds them 30 days before any delete:
+#
+#   GET  /internal/admin/orphan-backups?scan=1          # enumerate + record
+#   POST /internal/admin/orphan-backups/:id/adopt       # rebuild the row
+#   POST /internal/admin/orphan-backups/reap            # dry-run by default
+warn "S3 orphan cleanup is not done here — use GET /internal/admin/orphan-backups?scan=1"
 
 if [ "$APPLY" = "1" ]; then
-  ok "applied — total $((TOTAL_FREED / 1024 / 1024)) MB freed on hosts; S3 deletions logged above"
+  ok "applied — total $((TOTAL_FREED / 1024 / 1024)) MB freed on hosts"
   log "running fstrim to release loopback blocks"
   for H in "${HOSTS[@]}"; do
     ssh "$H" 'sudo fstrim /var/platinum/data 2>&1' | head -1

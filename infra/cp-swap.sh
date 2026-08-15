@@ -17,6 +17,22 @@ set -euo pipefail
 
 STATE=/etc/platinum/cp-active
 UNIT=platinum-control-plane
+
+# ONE swap at a time, whoever asks for it.
+#
+# Until 2026-08-14 the only caller was deploy-bundle.sh, so serialization came
+# for free. The memory self-heal (infra/cp-handover.sh) is now a SECOND caller
+# that fires on its own schedule, and two concurrent swaps would read $STATE
+# before either wrote it — both picking the same "inactive" colour, one starting
+# it and the other stopping it, with the enable/disable bookkeeping interleaved.
+# The lock is held for the whole swap including the drain, so a deploy that
+# lands mid-handover waits rather than racing it.
+exec 9>/run/platinum-cp-swap.lock
+if ! flock -w 300 9; then
+  echo "✗ cp-swap: another swap has been running for >300s — refusing to race it"
+  exit 1
+fi
+
 mkdir -p /etc/platinum
 [ -f /etc/platinum/cp-blue.env ]  || echo 'PT_HEALTH_PORT=3001' > /etc/platinum/cp-blue.env
 [ -f /etc/platinum/cp-green.env ] || echo 'PT_HEALTH_PORT=3002' > /etc/platinum/cp-green.env

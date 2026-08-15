@@ -11,6 +11,28 @@ Type=simple
 # KillMode=process so a host-agent restart doesn't take down the cloud-hypervisor
 # child processes (each sandbox VM). recoverRunningVMs() on startup rediscovers
 # any CH that survived.
+#
+# DO NOT "fix" the 2026-08-13 ams-3 orphan by setting KillMode=control-group.
+# That roll left pid 1854753 (host-agent) and pid 1853772 (cp) alive after the
+# unit stopped, and the surviving agent held the singleton flock for 10m22s.
+# Two measurements say control-group is the wrong lever:
+#
+#   1. It would not have helped. The survivor was the MAIN pid, which
+#      KillMode=process already signals — journal shows systemd SIGKILLing
+#      1854753 twice (19:23:35, 19:26:35) and then "Processes still around after
+#      final SIGKILL". The process was in an uninterruptible ioctl(FICLONERANGE);
+#      D state ignores SIGKILL no matter which processes systemd aims it at.
+#      The fix is the drain in infra/deploy-hosts.sh: do not start the stop.
+#   2. It is conditionally lethal. On all three prod hosts today every CH lives
+#      in /pt.slice/pt-vms.slice/pt-vm-<id>.scope and this unit's cgroup holds
+#      exactly one pid (measured 2026-08-13 via /proc/<pid>/cgroup on ams-1/2/3),
+#      so control-group would spare them. But launchCH falls back to a bare
+#      exec.Command when systemd-run is missing or pt-vms.slice is not loaded
+#      (cgroup.go), and then CH inherits THIS cgroup — the agent even logs
+#      "CH inherits system.slice/platinum-host-agent.service". On such a host
+#      control-group turns every agent restart into a customer-VM kill, and the
+#      hosts it would happen on are precisely the degraded ones nobody is
+#      watching.
 KillMode=process
 
 # Per-host env. Written by /install.sh from the bootstrap token, layout:

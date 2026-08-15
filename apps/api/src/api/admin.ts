@@ -7,10 +7,15 @@
 
 import { Hono } from 'hono';
 import { db } from '../db/client';
-import { hosts, sandboxes } from '../db/schema';
+import { hostCommands, hosts, sandboxes } from '../db/schema';
 import { bauthInvitation, bauthMember, bauthOrganization } from '../auth/schema';
 import { auditRaw, audit } from '../audit';
 import { sql, eq } from 'drizzle-orm';
+// Subpath, not the 'drizzle-orm' root: the root only reaches getTableColumns via
+// `export * from './utils.js'`, and bun cannot resolve that star chain in a test
+// file that mock.module()s a sibling — admin.invites/purge-storage both died on
+// "Export named 'getTableColumns' not found". './utils' is a declared export.
+import { getTableColumns } from 'drizzle-orm/utils';
 import { ulid } from 'ulid';
 import { z } from 'zod';
 import type { AuthCtx } from '../auth';
@@ -23,6 +28,8 @@ import { applyCreditAdjustment, getAccount, getLedger, grantLegacyTrialCredits }
 import { billingEnforcedFor } from '../billingGate';
 import { invalidateOrgSuspension } from '../orgSuspension';
 import { cachedAnalytics } from '../analyticsCache';
+import { scanOrphanBackups, listOrphanBackups, reapOrphanBackups, adoptOrphanBackup, ORPHAN_RETENTION_DAYS } from '../orphanBackups';
+import { proveBackupObject } from '../s3';
 
 // How long an admin analytics aggregate stays servable. These endpoints read
 // billing_events (999 MB on prod, 72% of the database) and audit_events, and
@@ -39,6 +46,105 @@ const ANALYTICS_TTL_MS = 60_000;
 // seconds — 720 requests an hour per open tab. Nobody paginates past a few
 // hundred rows, so the exact total beyond the cap is decoration.
 export const COUNT_CAP = 10_000;
+
+// Sandbox columns for the LIST endpoints — every column except env_vars.
+//
+// Both list endpoints were `SELECT *`. Measured on prod (2026-08-14 21:0xZ), the
+// 200-row overview window serialises to 3218 kB of which env_vars is 2791 kB:
+// 86.7% of the payload is a column the dashboard never renders — "envVars"
+// appears ZERO times in admin-app.tsx. Restricting the window to this list on
+// the same data takes it 3,318,884 -> 434,309 bytes, 7.6x. (The two totals
+// differ slightly because prod moves between queries.)
+//
+// That 87% is what paged the user. The CP's GC sawtooth is normally 0.25 GB ->
+// ~1.8 GB on a ~30-minute period — measured 16:10-18:30, BEFORE any of this:
+// peaks 1.50/1.72/1.80/1.81 GB, full collapses at 16:51, 17:18, 17:51, 18:18,
+// 18:48. Nothing leaks; JSC sizes its GC trigger off the JS object heap, which
+// stays at 0.05-0.08 GB while `external` carries the GB. An admin tab opened at
+// 18:40 polling overview.json every 3000 ms (admin-app.tsx:4702) added 20 x
+// 3.2 MB = ~64 MB/min to that SAME sawtooth, and ~30 minutes of it carried the
+// peak from ~1.8 GB through the 3.00 GB handover line: handovers at 19:12:09
+// (3.03 GB), 19:36:40 (3.12 GB), 20:02:11 (3.00 GB), each one a page. The tab
+// closed at 20:14:23 and the handovers stopped dead — peaks fell straight back
+// to 1.51/1.78/1.82 GB with no deploy.
+//
+// So the defect is not a leak, it is the margin: only ~1.2 GB sat between a
+// normal peak and the alarm line, and ONE browser tab was enough to spend it.
+// This restores ~1.7 GB of that margin per cycle. It also stops shipping every
+// tenant's secrets, cross-org, into an operator's browser 20 times a minute.
+//
+// The same handler already drops templates.build_logs for exactly this reason
+// (~60 KiB, see below); nobody carried the reasoning across to the 2.8 MB column.
+//
+// Derived from the drizzle schema, NOT hand-listed: a hand-listed set silently
+// drops every column added afterwards, and the panel would lose fields with
+// nothing failing. env_vars is the single named exclusion. Operators who need a
+// sandbox's env read it from the per-sandbox routes, which are not polled.
+//
+// Kept a plain string and wrapped in sql.raw() at the two call sites rather than
+// here: module scope must not need helpers beyond those an importer's mock is
+// obliged to provide, and admin.invites.test.ts whole-module-replaces
+// 'drizzle-orm' with a `sql` that has no .raw.
+const SANDBOX_LIST_COLS = Object.values(getTableColumns(sandboxes))
+  .map((c) => c.name)
+  .filter((n) => n !== 'env_vars')
+  .join(', ');
+
+// host_commands columns for the LIST endpoints — every column except the two
+// jsonb blobs, payload and result.
+//
+// #665 (above) closed sandboxes.env_vars and stopped there. The SAME secrets
+// ride a second column on the SAME page: payload is the argv the CP hands the
+// host-agent, and for op='sandbox.create' that argv IS the tenant's env. The
+// create command carries the whole env map verbatim.
+//
+// Measured on prod over the last 5000 host_commands rows (2026-08-14 23:30Z,
+// covering 27.4 h): 253 rows carry an envVars object and ALL 253 are
+// sandbox.create — 100% of creates, 5.1% of all commands, averaging 13,625
+// bytes and reaching 33,721.
+//
+// The exposure is NOT the 5.1%, and it is not "intermittent" either. Replaying
+// every 50-row window (what overview.json serves) across those 5000 rows:
+// 3314 of 4951 windows — 66.9% — hold at least one envVars payload, up to 45
+// at once, up to 812,904 bytes of tenant env in one response. A 50-row window
+// spans ~16.4 minutes of fleet traffic and creates arrive faster than that, so
+// the window is leaky most of the time and self-heals only during a lull.
+// Point-sampling the current 50 rows is what makes it look rare: two observers
+// an hour apart measured 1/50 and 0/50, and neither number is the exposure.
+//
+// The keys are live credentials, ours and the tenants': KORTIX_TOKEN,
+// KORTIX_CLI_TOKEN, KORTIX_SANDBOX_TOKEN (238 rows each, 42-43 byte values),
+// KORTIX_LLM_API_KEY (130), plus 77 distinct customer-owned third-party secret
+// names — AWS_SECRET_ACCESS_KEY, VERCEL_TOKEN, GITHUB_WEBHOOK_SECRET,
+// RESEND_API_KEY, DOTENV_PRIVATE_KEY_PROD among them.
+//
+// `result` goes with it, for the same reason and on the same evidence: for
+// template.build_from_context it carries buildLogs (33 of the 5000 rows, up to
+// 31,494 bytes), which is precisely where an echoed secret lands.
+//
+// DROPPED rather than redacted because the dashboard never renders either one:
+// `payload`, and `result` as a row field, appear ZERO times in
+// apps/web/app/admin/admin-app.tsx. CommandsTab draws time/op/compute/host/
+// status/error, and its build-progress column comes from the templates JOIN,
+// not from payload. The JOIN predicate still reads payload->>'templateId' — in
+// SQL, where it belongs; only the projection changes.
+//
+// Three endpoints served this table with `SELECT *`/`SELECT c.*`, all three
+// polled by an open admin tab: overview.json (3000 ms), commands.json
+// (5000 ms), stuck.json (15000 ms).
+//
+// CAVEAT for whoever adds the next column — this and SANDBOX_LIST_COLS both
+// name columns explicitly, so these endpoints now HARD-FAIL ("column does not
+// exist") on schema.ts-vs-DB drift, where SELECT * silently tolerated it. That
+// is bounded but real: deploy-bundle.sh migrates before the cp-swap, and
+// db-migrations.yml reds a PR that edits schema.ts without a migration. Add
+// the column to schema.ts and its migration in the SAME PR and the panel never
+// notices; ship them apart and it 500s until the migration lands.
+const HOST_COMMAND_COLS = Object.values(getTableColumns(hostCommands))
+  .map((c) => c.name)
+  .filter((n) => n !== 'payload' && n !== 'result');
+const HOST_COMMAND_LIST_COLS   = HOST_COMMAND_COLS.join(', ');
+const HOST_COMMAND_LIST_COLS_C = HOST_COMMAND_COLS.map((n) => `c.${n}`).join(', ');
 
 /**
  * One page of rows, plus an EXACT `has_more`.
@@ -161,7 +267,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
        ${stateFilter ? sql`AND state = ${stateFilter}` : sql``}
        ${q ? sql`AND (lower(id) LIKE ${'%' + q + '%'} OR lower(coalesce(template_id, '')) LIKE ${'%' + q + '%'} OR lower(coalesce(internal_ip, '')) LIKE ${'%' + q + '%'} OR lower(coalesce(org_id, '')) LIKE ${'%' + q + '%'})` : sql``}`;
     // `id` tiebreaks for the same reason as audit.json — see the note there.
-    const rows = await db.execute(sql`SELECT * FROM sandboxes WHERE ${filters} ORDER BY created_at DESC, id DESC LIMIT ${limit} OFFSET ${offset}`);
+    const rows = await db.execute(sql`SELECT ${sql.raw(SANDBOX_LIST_COLS)} FROM sandboxes WHERE ${filters} ORDER BY created_at DESC, id DESC LIMIT ${limit} OFFSET ${offset}`);
     const cnt  = await db.execute(sql`SELECT count(*)::int AS count FROM sandboxes WHERE ${filters}`);
     const total = Number((cnt as any[])[0]?.count ?? 0);
     return c.json({ rows: camelizeAll(rows as any[]), total, offset, limit, has_more: offset + (rows as any[]).length < total });
@@ -223,7 +329,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // at a glance: a live build's idle counter sits near zero, a wedged one climbs.
     // LEFT JOIN, so every non-build command is unaffected and both columns are null.
     const { rows, hasMore } = await pageRows(sql`
-      SELECT c.*,
+      SELECT ${sql.raw(HOST_COMMAND_LIST_COLS_C)},
              t.build_phase AS progress_phase,
              CASE WHEN t.build_last_output_at IS NOT NULL
                   THEN round(extract(epoch from now() - t.build_last_output_at))::int
@@ -1045,7 +1151,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // liveness, so it stays visible rather than vanishing from the operator's list.
   .get('/stuck.json', async (c) => {
     const rows = await db.execute(sql`
-      SELECT c.*,
+      SELECT ${sql.raw(HOST_COMMAND_LIST_COLS_C)},
              t.build_phase AS progress_phase,
              CASE WHEN t.build_last_output_at IS NOT NULL
                   THEN round(extract(epoch from now() - t.build_last_output_at))::int
@@ -1108,7 +1214,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ? db.execute(sql`SELECT * FROM hosts ORDER BY region, zone, id`)
         : db.execute(sql`SELECT * FROM hosts WHERE state != 'lost' ORDER BY region, zone, id`)),
       db.execute(sql`
-        SELECT * FROM sandboxes
+        SELECT ${sql.raw(SANDBOX_LIST_COLS)} FROM sandboxes
          WHERE deleted_at IS NULL
            AND org_id != 'org_pool_warm_internal'
          ORDER BY created_at DESC LIMIT 200`),
@@ -1122,7 +1228,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                             default_cpu, default_ram_mb, default_disk_gb, state, content_hash,
                             image, entrypoint, ready_cmd, build_spec, created_at
                        FROM templates ORDER BY created_at DESC LIMIT 50`),
-      db.execute(sql`SELECT * FROM host_commands ORDER BY created_at DESC LIMIT 50`),
+      // Excludes payload + result — tenant env and build logs, never rendered.
+      // See HOST_COMMAND_COLS.
+      db.execute(sql`SELECT ${sql.raw(HOST_COMMAND_LIST_COLS)} FROM host_commands ORDER BY created_at DESC LIMIT 50`),
     ]);
     const stats: Record<string, number> = {};
     for (const r of statsRows as any[]) stats[r.state] = r.n;
@@ -2077,6 +2185,74 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     ORDER BY created_at DESC
        LIMIT ${limit}`);
     return c.json(camelizeAll(rows as any[]));
+  })
+
+  // ── Orphaned backup objects ─────────────────────────────────────────────────
+  // Backup objects in S3 whose sandboxes row was HARD-deleted (the 24 h
+  // failed-start purge). No API reaches them, no guard protects them and no
+  // reaper collects them — measured on prod 2026-08-13: 99 objects, 230.28 GiB,
+  // leaking indefinitely. See orphanBackups.ts for the full measurement.
+  //
+  // GET  ?scan=1  re-lists the bucket first; without it, reads the manifest.
+  .get('/orphan-backups', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    let scan: Awaited<ReturnType<typeof scanOrphanBackups>> | null = null;
+    if (c.req.query('scan') === '1') {
+      try { scan = await scanOrphanBackups(); }
+      catch (e: any) { return c.json({ error: e?.message ?? 'scan failed' }, 503); }
+    }
+    const rows = await listOrphanBackups();
+    return c.json({
+      retention_days: ORPHAN_RETENTION_DAYS, scan,
+      total_bytes: rows.reduce((a, r) => a + (r.reaped_at ? 0 : r.size_bytes), 0),
+      orphans: rows,
+    });
+  })
+
+  // POST /internal/admin/orphan-backups/reap  body: { dryRun?: true, limit?: 100 }
+  // dryRun defaults TRUE. Nothing else in the CP deletes these objects, and
+  // nothing automatic ever will — an operator has to ask, twice.
+  .post('/orphan-backups/reap', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const Body = z.object({ dryRun: z.boolean().default(true), limit: z.number().int().positive().optional() });
+    let body: z.infer<typeof Body>;
+    try { body = Body.parse(await c.req.json().catch(() => ({}))); }
+    catch (e: any) { return c.json({ error: e?.message ?? 'invalid body' }, 400); }
+    let res: Awaited<ReturnType<typeof reapOrphanBackups>>;
+    try { res = await reapOrphanBackups(body); }
+    catch (e: any) { return c.json({ error: e?.message ?? 'reap failed' }, 503); }
+    await auditRaw({
+      orgId: null, apiKeyId: auth?.apiKeyId ?? null,
+      action: 'admin.orphan_backups_reaped', resourceType: 'orphan_backup', resourceId: null,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { dry_run: body.dryRun, ...res },
+    }, { sync: true });
+    return c.json({ dry_run: body.dryRun, retention_days: ORPHAN_RETENTION_DAYS, ...res });
+  })
+
+  // POST /internal/admin/orphan-backups/:sandboxId/adopt  body: { templateId }
+  // Rebuilds the tombstone row that POST /v1/sandboxes/:id/restore-from-backup
+  // needs, from evidence that survived the hard delete. The owning org is
+  // proved from billing_events and is NOT accepted from the caller.
+  .post('/orphan-backups/:sandboxId/adopt', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const sandboxId = c.req.param('sandboxId');
+    const Body = z.object({ templateId: z.string().min(1) });
+    let body: z.infer<typeof Body>;
+    try { body = Body.parse(await c.req.json().catch(() => ({}))); }
+    catch (e: any) { return c.json({ error: e?.message ?? 'templateId is required' }, 400); }
+    const res = await adoptOrphanBackup({ sandboxId, templateId: body.templateId, verify: proveBackupObject });
+    if (!res.ok) return c.json({ error: res.error, code: res.code }, res.status as any);
+    await auditRaw({
+      orgId: res.orgId, apiKeyId: auth?.apiKeyId ?? null,
+      action: 'admin.orphan_backup_adopted', resourceType: 'sandbox', resourceId: sandboxId,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { s3_key: res.s3Key, template_id: body.templateId, cpu: res.cpu, ram_mb: res.ramMb, disk_gb: res.diskGb },
+    }, { sync: true });
+    return c.json({ ...res, next: `POST /v1/sandboxes/${sandboxId}/restore-from-backup` });
   });
 
 // ── invite-resend throttle ────────────────────────────────────────────────

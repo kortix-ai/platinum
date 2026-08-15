@@ -2184,7 +2184,79 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // kept their cpu/ram allocation forever.
         if (u.state === 'stopped' || u.state === 'deleted' || u.state === 'failed-start') {
           const stoppedAt = new Date();
-          upd.stoppedAt = stoppedAt;
+          // A HOST-REPORTED FAILED START MUST NOT RESTAMP stopped_at. That column
+          // is the freshness fence for the sandbox's off-host memory image, and
+          // moving it forward VOIDS the snapshot.
+          //
+          // refsFresh (`snap_refs_uploaded_at >= stopped_at`, api/sandboxes.ts
+          // §start and §resume) and crossHostTransferRefusal (migration.ts) all
+          // read it to answer one question: does the S3 stop-snap still describe
+          // this box? The upload happens once, seconds after a real stop. Stamping
+          // NOW() on a failed-start makes the answer permanently NO — nothing ever
+          // moves snap_refs_uploaded_at forward again for a stopped box.
+          //
+          // 2026-08-14, prod: three sandbox.start commands were refused by their
+          // host for a duplicate guest IP (10.42.1.148, 10.42.2.135, 10.42.1.5 —
+          // the resume never began, no VM ran, the stop-snap was untouched). All
+          // three came through here and came out with the snapshot marked stale.
+          // That disarms the exact recovery #645 added for this refusal: /start's
+          // re-placement answers 503 relocation_snapshot_unavailable instead of
+          // moving the box, /resume's auto-migrate drops off the S3 fast path into
+          // an rsync this fleet has no host↔host ssh for, and the box cannot start
+          // on its own host either because the address really is taken. Every
+          // route closed — which is why all three sat 'stopped' and none recovered.
+          //
+          // Measured on prod the same day: of 745 stopped rows carrying S3
+          // snapshot refs, 6 read stale, and 6 of 6 got that way from a failed
+          // start finishing within 5 s of the stamp. Not one from a genuinely late
+          // upload — the case the fence exists to catch.
+          //
+          // COALESCE rather than "never stamp on failed-start": a cold boot that
+          // never ran has no stopped_at at all, and reconcileFailedColdBoots'
+          // 10-minute window (reconciler.ts) is keyed on the stamp this puts
+          // there. Only a box that ALREADY stopped keeps its own time — which is
+          // the truth: it has been stopped since then, and the snapshot it is
+          // holding is that stop's.
+          //
+          // SCOPE, stated because this is WIDER THAN THE CASE THAT MOTIVATED IT.
+          // The COALESCE fires for every failed-start /commands/complete reports,
+          // not only the refusals — including a start that got far enough to RUN
+          // the guest before it died, for which the old stopped_at is not the truth
+          // and would hold a fence the run has already outdated. Measured on prod
+          // 2026-08-14 across every failed sandbox.start inside host_commands' 7-day
+          // window (82): 74 are the guest-IP refusal and 6 are "read stop-meta: no
+          // such file" — both refuse before the resume begins, so nothing ran. The
+          // remaining 2 are "[reconcile: in_progress past visibility_timeout,
+          // host-agent crash?]", which the CP writes precisely BECAUSE the host
+          // never reported: whether those guests ran is unknowable from here, and
+          // they are the whole residual. The one still live,
+          // sbx_01KZRN1GBGA21MMBRQE30T9EE0, is not stale anyway — its host
+          // re-uploaded snap refs at 18:53:31, 14 min AFTER the 18:39:05 stamp, so
+          // the fence moved forward on its own. One sample, not a proof; the reason
+          // it holds is that a start which gets far enough to run the guest also
+          // gets far enough for the stop path to re-snapshot it. Should a crash ever
+          // land between those two, the fix belongs on that path — §snap-refs
+          // already has the `cleared: true` arm for exactly "these pointers now
+          // describe stale RAM" — and not in re-voiding the 80 starts that
+          // demonstrably moved nothing.
+          //
+          // KNOWN DOWNSTREAM, and deliberately not re-solved here: reconciler.ts's
+          // failed-start retention keys on COALESCE(deleted_at, stopped_at,
+          // created_at), so preserving an OLD stopped_at also hands that purge an
+          // older clock than NOW() would have. The 24 h TTL cannot reach these rows
+          // at all — it requires NEVER_HELD_DATA_SQL, and a box that has stopped
+          // before carries both started_at and snap_refs_rootfs_key. The
+          // retained-with-data bound (30 d / 200 rows) can. Exposure measured the
+          // same day: 753 live stopped rows, none older than 30 days, oldest stop
+          // 7 d 19 h — because 752 of them carry auto_archive_days 2 or 7 and
+          // archive long before, and exactly ONE has the never-auto-archive opt-out
+          // (its clock is also 7 d 19 h). Fleet-wide there is 1 failed-start row and
+          // 0 past the bound. So the exposure today is zero rows through a one-row
+          // channel; it becomes real only if a box sits stopped past 30 days and
+          // then fails a start, which is a retention question, not a snapshot one.
+          upd.stoppedAt = u.state === 'failed-start'
+            ? sql`COALESCE(${sandboxes.stoppedAt}, NOW())`
+            : stoppedAt;
           const [sbx] = await tx.select().from(sandboxes).where(eq(sandboxes.id, u.sandboxId)).limit(1);
           // RESIDUAL FLUSH. This is the single place every stop funnels through
           // (user /stop, /pause, auto-stop, the negative-balance reaper, drain), so

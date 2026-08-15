@@ -781,6 +781,100 @@ dbTest('the auto_delete_days RETENTION sweep does NOT page — the trap this che
   }
 });
 
+// ── AND THE HARD DELETES, WHICH THIS CHECK COULD NOT SEE AT ALL ─────────────
+//
+// #633 keyed on sandbox_deletions, and until migration 0044 that ledger fired on
+// UPDATE OF deleted_at only. So the most destructive path on the platform — a
+// hard `DELETE FROM sandboxes`, after which the S3 object has nothing left to
+// restore onto — was also the one that never paged. Measured on prod 2026-08-14:
+// 972 ledger rows against 2 666 tombstoned sandboxes.
+//
+// The fixtures below hard-delete for real, because the ledger row is written by
+// a trigger; inserting a synthetic row would test the query against data
+// production never produces.
+async function rdHardDelete(o: { suffix: string; backup: boolean; state?: string; tombstonedDaysAgo?: number }): Promise<string> {
+  if (!rdOrg) { rdOrg = await makeOrg(pg!); rdTpl = await makeTemplate(pg!); }
+  const id = `${RD}${o.suffix}_${Date.now()}`;
+  await pg!`INSERT INTO sandboxes (id, org_id, template_id, state, cpu, ram_mb, disk_gb, created_at)
+            VALUES (${id}, ${rdOrg}, ${rdTpl}, ${o.state ?? 'failed-start'}, 1, 512, 2, now())`;
+  await pg!`UPDATE sandboxes
+               SET backup_state  = ${o.backup ? 'completed' : null},
+                   backup_s3_key = ${o.backup ? `prod/backups/${id}.tar.zst` : null}
+             WHERE id = ${id}`;
+  if (o.tombstonedDaysAgo !== undefined) {
+    await pg!`UPDATE sandboxes SET deleted_at = now(), state = 'deleted' WHERE id = ${id}`;
+    await pg!`UPDATE sandboxes SET deleted_at = now() - make_interval(days => ${o.tombstonedDaysAgo}) WHERE id = ${id}`;
+  }
+  await pg!`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`;
+  await pg!`DELETE FROM sandboxes WHERE id = ${id}`;
+  return id;
+}
+
+dbTest('a LIVE sandbox hard-deleted with a completed backup PAGES — and the page carries the S3 key', async () => {
+  // The 2026-08-12 incident was attributable only because it was a TOMBSTONE, so
+  // 0038's UPDATE trigger fired. Had the same reaper hard-deleted the row, the
+  // report's own sentence — "Without it this would have been unattributable" —
+  // would have been the outcome. This is that case.
+  await rdCleanup();
+  const before = (await gather(pg!, readConfig({}))).metrics.restorableDestroyed;
+  const id = await rdHardDelete({ suffix: 'harddel', backup: true, state: 'running' });
+  try {
+    const g = await gather(pg!, readConfig({}));
+    expect(g.failed, 'the query must type-check against the real schema').toEqual([]);
+    expect(g.metrics.restorableDestroyed, 'a hard delete is the WORST case, not an invisible one').toBe(before + 1);
+    expect(g.destroyedDetail).toContain(id);
+    expect(g.destroyedDetail, 'the page must say the row is unrecoverable').toContain('HARD DELETE');
+    // There is no sandbox row left to look up: the key IS the remaining handle.
+    expect(g.destroyedDetail, 'and carry the only surviving handle on the data')
+      .toContain(`prod/backups/${id}.tar.zst`);
+    const a = evaluate(g.metrics, readConfig({}), Number.MAX_SAFE_INTEGER, g.cordonedDetail, g.destroyedDetail);
+    expect(a.find((x) => x.key === 'restorable_destroyed')?.severity).toBe('critical');
+  } finally {
+    await rdCleanup();
+  }
+});
+
+dbTest('a hard delete with NO error_message still pages — the operator-at-a-psql-prompt case', async () => {
+  // error_message is the "the platform did this, a user did not" tell for a
+  // TOMBSTONE. It is not admitted as a filter for hard deletes: no user-facing
+  // path hard-deletes a sandbox (three DELETE statements against sandboxes exist
+  // in apps/api, all in reconciler.ts, all system), and a hand-typed DELETE
+  // leaves error_message empty — which is exactly the event that must page
+  // loudest, not the one that gets filtered out.
+  await rdCleanup();
+  const before = (await gather(pg!, readConfig({}))).metrics.restorableDestroyed;
+  await rdHardDelete({ suffix: 'psql', backup: true, state: 'running' });
+  try {
+    expect((await gather(pg!, readConfig({}))).metrics.restorableDestroyed).toBe(before + 1);
+  } finally {
+    await rdCleanup();
+  }
+});
+
+dbTest('the 30-day RETENTION purge does NOT page — the adjacent-alert trap, again', async () => {
+  // Hard deletes are admitted without the error_message test, so the noise this
+  // check spent #633 learning to avoid has to be excluded by something else. It
+  // is excluded by the 60-minute window itself, at zero extra predicate: the
+  // purge can only ever delete a row whose deleted_at is ≥30 days old, and the
+  // trigger keeps that original timestamp instead of stamping now(). A live box
+  // destroyed outright has deleted_at = now and is always in the window.
+  //
+  // Without this the check would page on every routine retention purge of a
+  // backed-up sandbox — prod holds 2 666 tombstones, so it would be muted in a
+  // day, which is precisely how #633's naive predicate would have died.
+  await rdCleanup();
+  const before = (await gather(pg!, readConfig({}))).metrics.restorableDestroyed;
+  const id = await rdHardDelete({ suffix: 'retention30', backup: true, state: 'stopped', tombstonedDaysAgo: 31 });
+  try {
+    const g = await gather(pg!, readConfig({}));
+    expect(g.metrics.restorableDestroyed, 'retention reaping an old tombstone on schedule is not an incident')
+      .toBe(before);
+    expect(g.destroyedDetail).not.toContain(id);
+  } finally {
+    await rdCleanup();
+  }
+});
+
 dbTest('a system-destroyed sandbox with NO backup does not page — there was nothing to keep', async () => {
   // 76 of the 78 system-destroyed rows on prod hold nothing recoverable, mostly
   // creates that never booted. That is a reliability problem, not a data-loss
