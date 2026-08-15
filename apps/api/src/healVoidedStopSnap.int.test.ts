@@ -202,6 +202,53 @@ describe('migration 0048 — heal the stop-snaps a failed start voided', () => {
     }
   });
 
+  dbTest('heals a victim whose stopped_at has DRIFTED HOURS past the refusal', async () => {
+    // The regression that made the first version of this predicate miss the one
+    // sandbox it was written for. A 5 s window between the refusal and the stamp
+    // is only true while nothing else restamps the row — and something does. The
+    // owner retries, /start flips the row to 'starting' and 503s out of the
+    // relocation branch without enqueueing anything, and reconcileStuckTransitions
+    // reads that stale FAILED start as the driving command and converges the row
+    // with a raw `stopped_at = NOW()`. Every retry walks the fence further from
+    // the refusal that caused it.
+    //
+    // Prod, sbx_01KZB7DTTQEW18DR841EM6P719 at 2026-08-15 01:5x UTC: refusal at
+    // 11:57:43.633, stopped_at 00:41:23.112446 — a 12 h 43 m gap, 9000x the old
+    // window. The row is no less repairable for having been restamped: the
+    // refusal still ran before any resume, so the guest still never ran.
+    const uploaded = T(26 * 3600_000);
+    const refusedAt = T(14 * 3600_000);   // the start the host refused
+    const driftedAt = T(1 * 3600_000);    // where the retries have since walked it
+    const drifted = await stoppedBox({ uploadedAt: uploaded, stoppedAt: driftedAt });
+    await cmd(drifted, 'sandbox.stop', 'done', new Date(uploaded.getTime() - 47_000));
+    await cmd(drifted, 'sandbox.start', 'failed', refusedAt, REFUSAL);
+
+    expect(refsFresh(await row(drifted))).toBe(false);
+    expect(await runMigrationOver([drifted])).toEqual([drifted]);
+
+    const healed = await row(drifted);
+    expect(healed.stopped_at.getTime()).toBe(healed.snap_refs_uploaded_at.getTime());
+    expect(refsFresh(healed)).toBe(true);
+  });
+
+  dbTest('declines a refusal that PREDATES the snapshot — the stamp cannot be its doing', async () => {
+    // The bound that replaced the 5 s window is not open-ended: the refusal must
+    // finish AFTER snap_refs_uploaded_at. A refusal older than the snapshot is
+    // evidence about a previous life of this box — the box was snapshotted since,
+    // so whatever moved stopped_at afterwards is unexplained, and unexplained is
+    // exactly case (b). Without this half the clause would degenerate into "this
+    // box was refused at some point in the last 7 days", which every one of these
+    // rows satisfies forever.
+    const uploaded = T(4 * 3600_000);
+    const voidedAt = T(1 * 3600_000);
+    const stalePriorRefusal = await stoppedBox({ uploadedAt: uploaded, stoppedAt: voidedAt });
+    await cmd(stalePriorRefusal, 'sandbox.start', 'failed',
+      new Date(uploaded.getTime() - 60_000), REFUSAL);
+
+    expect(await runMigrationOver([stalePriorRefusal])).toEqual([]);
+    expect((await row(stalePriorRefusal)).stopped_at.getTime()).toBe(voidedAt.getTime());
+  });
+
   dbTest('is idempotent: a second run matches nothing and moves nothing', async () => {
     // Deploys re-run migrations, and this one is a data repair rather than DDL —
     // a second pass that walked a fence forward again would re-create the bug.

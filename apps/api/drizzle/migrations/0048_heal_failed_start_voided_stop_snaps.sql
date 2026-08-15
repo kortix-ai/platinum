@@ -23,6 +23,14 @@
 --       5  this migration repairs
 --       1  it deliberately declines (sbx_01KZEBV7A6XC0DKK6B7HR6ZFB3, below)
 --
+-- THE 28-34 ms NO LONGER HOLDS ON ONE OF THE SIX, and the count of 6 is now a
+-- floor rather than a snapshot. Re-measured read-only 2026-08-15 01:5x UTC:
+-- sbx_01KZB7DTTQEW18DR841EM6P719's stopped_at has walked 12 h 43 m forward from
+-- its refusal because its owner keeps retrying and a reconciler race restamps it
+-- on the way through. The witness clause is widened for exactly that reason —
+-- see "EXISTS a failed guest-IP sandbox.start" below. The 5/1 split above is
+-- what the widened predicate still produces, verified against prod.
+--
 -- THE REPAIRED VALUE IS snap_refs_uploaded_at, AND THAT CHOICE IS THE SAFETY
 -- ARGUMENT. It is the LATEST timestamp that satisfies the fence, so the repair can
 -- only ever under-claim freshness, never over-claim it: one microsecond later and
@@ -84,10 +92,45 @@
 --       this migration deliberately does NOT clear error_message. Clearing it
 --       would tidy the row and remove the evidence that drives the recovery.
 --
---   EXISTS a failed sandbox.start finishing within 5 s BEFORE stopped_at
---       Proves the stamp came FROM that refusal and not from a real stop. Measured
---       lag on all six: 28, 28, 29, 29, 30, 34 ms. Five seconds is 147x the
---       largest, and it is the same 5 s the commit message quotes.
+--   EXISTS a failed guest-IP sandbox.start that finished AFTER the upload and at
+--   or before stopped_at
+--       Proves the stamp came FROM that refusal and not from a real stop: the box
+--       has been sitting in the refusal ever since its snapshot was taken.
+--
+--       THIS CLAUSE WAS "within 5 s BEFORE stopped_at", and it had to be widened,
+--       because a 5 s window is a claim about a clock that is still moving. The
+--       original measured a lag of 28, 28, 29, 29, 30, 34 ms on all six rows — true
+--       when it was written (2026-08-14 18:52 / 22:48 UTC) and no longer true of
+--       the row this migration exists for. sbx_01KZB7DTTQEW18DR841EM6P719's owner
+--       has been retrying every ~16 min, and its stopped_at has walked forward with
+--       the retries: it now reads 2026-08-15 00:41:23.112446, which is 12 h 43 m
+--       after the 11:57:43.633 refusal that actually voided it. Under the 5 s
+--       window that row NO LONGER MATCHES — measured read-only on prod as the
+--       SELECT form of this exact predicate, which returned 4 rows, not 5.
+--
+--       The restamp is not this file's failure mode, it is a SECOND door onto the
+--       same bug, and hosts.ts's COALESCE does not close it. /start flips the row
+--       to 'starting' and then 503s out of the relocation branch without enqueueing
+--       anything; reconcileStuckTransitions (reconciler.ts, "starting w/ failed cmd
+--       → failed-start") sees a 'starting' row whose latest lifecycle command is
+--       that 13-hour-old FAILED start, and converges it with a raw
+--       `stopped_at = NOW()`. Caught in the act in the CP journal at 00:41:23, and
+--       the column agrees: .112446 carries microseconds, so it was written by
+--       Postgres NOW() and not by hosts.ts's millisecond JS Date (the other five
+--       rows all end in 3 digits). That prevention is NOT in this PR and is filed
+--       as follow-up; it is why this clause must not depend on the gap staying
+--       small.
+--
+--       What replaces it is a bound that cannot decay: the refusal finished after
+--       snap_refs_uploaded_at (so it postdates the snapshot) and at or before
+--       stopped_at (so it precedes the fence). Re-measured read-only on prod, this
+--       form matches exactly 5 rows — the same 4, plus the target — and still
+--       declines sbx_01KZEBV7A6XC0DKK6B7HR6ZFB3 on both of its independent
+--       clauses. That is the 5-repaired / 1-declined split this file's header
+--       already claims, restored rather than changed. It admits no row the 5 s
+--       version would have admitted at any earlier instant, and it is not what
+--       separates (a) from (b) anyway — the two NOT EXISTS clauses below are, and
+--       they are untouched.
 --
 --   NOT EXISTS a DONE create/start/restore_from_backup/restore_clone/exec
 --   finishing after the upload
@@ -256,7 +299,8 @@ UPDATE "sandboxes" AS s
           WHERE c.sandbox_id = s.id
             AND c.op = 'sandbox.start' AND c.status = 'failed'
             AND c.error_message LIKE '%refusing to double-allocate%'
-            AND c.finished_at BETWEEN s.stopped_at - INTERVAL '5 seconds' AND s.stopped_at)
+            AND c.finished_at >  s.snap_refs_uploaded_at
+            AND c.finished_at <= s.stopped_at)
    AND NOT EXISTS (
          SELECT 1 FROM "host_commands" c
           WHERE c.sandbox_id = s.id AND c.status = 'done'
