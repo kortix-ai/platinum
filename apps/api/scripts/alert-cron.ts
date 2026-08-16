@@ -275,7 +275,7 @@ export function dbUnreachableAlert(detail: string): Alert {
 // cordonedDetail is context, not a metric: it is the human-readable 'ip (reason)'
 // list that makes the cordon page actionable at a glance. Metrics stays strictly
 // numeric so every value in it is threshold-comparable.
-type CheckKey = keyof Metrics | 'cordonedDetail' | 'destroyedDetail';
+type CheckKey = keyof Metrics | 'cordonedDetail' | 'destroyedDetail' | 'staleBackupDetail';
 
 export interface GatherResult {
   metrics: Metrics;
@@ -285,6 +285,9 @@ export interface GatherResult {
   /** 'sbx_… (org_…, cause)' for each sandbox in restorableDestroyed. Same role
    *  as cordonedDetail: the page must name what it is talking about. */
   destroyedDetail: string;
+  /** 'sbx_… (host_…, Nh)' for each sandbox in staleBackups. Same role again,
+   *  and this one is the reason the pattern exists — see the alert body. */
+  staleBackupDetail: string;
   /** The check keys, in the exact order their queries were issued. The unit
    *  suite scripts a fake `sql` whose Nth call is the Nth check, so it needs
    *  this to bind scripted rows to metrics BY NAME. Without it, inserting a
@@ -666,12 +669,43 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
          AND deleted_at > now() - make_interval(mins => 60)
          AND (hard_deleted
               OR (COALESCE(error_message, '') <> '' AND prev_state IS DISTINCT FROM 'archived'))`],
+    // WHICH sandboxes are unprotected — not just how many.
+    //
+    // PROD 2026-08-16: this alert fired ten times and named nobody. It shipped a
+    // SELECT for the operator to run, and by the time anyone ran it the answer
+    // was gone: the two sandboxes it counted at 13:33:56Z (18.3 h and 17.5 h
+    // since their last off-host copy) stopped at 13:35, two minutes later. The
+    // page was CORRECT and completely unactionable, which is how a real signal
+    // gets learned as noise.
+    //
+    // It also defeats after-the-fact investigation, because the recommended
+    // query filters state='running' AS IT IS NOW. Run it late and every
+    // sandbox that has since stopped vanishes, so a true page reads as a false
+    // one — I made exactly that mistake before finding these two.
+    //
+    // The predicate below is the SAME one as the staleBackups count, verbatim.
+    // They must never disagree: a body that names 3 boxes under a headline of 2
+    // is worse than no body, and drift between a count and its explanation is
+    // its own bug class. The suite pins them together.
+    ['staleBackupDetail', sql`SELECT COALESCE(string_agg(
+            id || ' (' || COALESCE(host_id, 'host?') || ', '
+              || round((EXTRACT(EPOCH FROM (now() - COALESCE(last_backup_at, created_at))) / 3600)::numeric, 1)
+              || 'h since ' || CASE WHEN last_backup_at IS NULL THEN 'CREATE, never backed up' ELSE 'last backup' END
+              || ')', ', '
+            ORDER BY COALESCE(last_backup_at, created_at)), '')::text AS n
+        FROM sandboxes
+       WHERE state = 'running' AND deleted_at IS NULL
+         AND backup_interval_min > 0
+         AND (metadata->>'pool') IS DISTINCT FROM 'true'
+         AND COALESCE(last_backup_at, created_at) < now() - make_interval(mins =>
+               GREATEST(${BACKUP_STALE_MIN}::int,
+                        backup_interval_min * ${BACKUP_STALE_INTERVAL_MULTIPLE}::int))`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
   const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0 };
   const failed: CheckKey[] = [];
-  let detail = '', destroyed = '';
+  let detail = '', destroyed = '', staleBk = '';
   const settled = await Promise.allSettled(checks.map(([, q]) => q));
   settled.forEach((r, i) => {
     const key = checks[i][0];
@@ -686,6 +720,7 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
       // every other value must stay comparable against a threshold.
       if (key === 'cordonedDetail') detail = typeof n === 'string' ? n : '';
       else if (key === 'destroyedDetail') destroyed = typeof n === 'string' ? n : '';
+      else if (key === 'staleBackupDetail') staleBk = typeof n === 'string' ? n : '';
       else if (typeof n === 'number') m[key as keyof Metrics] = n;
       else { failed.push(key); console.error(`[alert-cron] check ${key} returned a malformed row`); }
     } else {
@@ -693,7 +728,7 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
       console.error(`[alert-cron] check ${key} failed:`, (r.reason as any)?.message ?? r.reason);
     }
   });
-  return { metrics: m, failed, total: checks.length, cordonedDetail: detail, destroyedDetail: destroyed, keys: checks.map((c) => c[0]) };
+  return { metrics: m, failed, total: checks.length, cordonedDetail: detail, destroyedDetail: destroyed, staleBackupDetail: staleBk, keys: checks.map((c) => c[0]) };
 }
 
 // The fleet-capacity breach streak, persisted in app_config so it survives the
@@ -721,7 +756,7 @@ export async function bumpFleetStreak(sql: postgres.Sql, breached: boolean, cfg:
 // Pure: metrics + config → the alerts that should fire. fleetStreak = how many
 // consecutive ticks the fleet-capacity breach has persisted (see bumpFleetStreak);
 // defaults to "long enough" so callers without state keep threshold semantics.
-export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.MAX_SAFE_INTEGER, cordonedDetail: string = '', destroyedDetail: string = ''): Alert[] {
+export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.MAX_SAFE_INTEGER, cordonedDetail: string = '', destroyedDetail: string = '', staleBackupDetail: string = ''): Alert[] {
   const alerts: Alert[] = [];
   if (m.stuckProvisioning > 0)
     alerts.push({ key: 'stuck_provisioning', severity: 'critical', count: m.stuckProvisioning,
@@ -846,8 +881,13 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
       message: `${m.staleBackups} RUNNING sandbox(es) have no off-host backup newer than ${BACKUP_STALE_MIN / 60}h `
         + `(or ${BACKUP_STALE_INTERVAL_MULTIPLE}× their own backup_interval_min, whichever is longer) — they survive a host loss only as far as their last copy. `
         + `Normal per-host lag is ~1.9h, so this is not the backup deficit. `
-        + `Run: SELECT id, host_id, backup_state, last_backup_at FROM sandboxes WHERE state='running' AND deleted_at IS NULL `
-        + `AND backup_interval_min > 0 AND COALESCE(last_backup_at, created_at) < now() - interval '${BACKUP_STALE_MIN} minutes' ORDER BY 4 NULLS FIRST` });
+        // NAMED, not a query to run later. The ten firings on 2026-08-16 each
+        // shipped a SELECT instead of an answer, and the answer expires: the two
+        // real sandboxes behind the 13:33:56Z page had stopped by 13:35. Worse,
+        // that SELECT filters state='running' AS IT IS NOW, so running it late
+        // returns nothing and a TRUE page reads as a false one.
+        + `Unprotected now: ${staleBackupDetail || 'detail unavailable'}.`
+        + ` They are still running — back them up or stop them; once one stops, the exposure ends but so does the evidence.` });
   // ONE is the threshold, and it is not a judgement call: this counts sandboxes
   // whose data the platform destroyed while a restore would have worked. Six in
   // the twelve days the ledger has existed, none in the last 24 hours — this is
@@ -1092,7 +1132,7 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
   if (!(await probe())) {
     alerts = [dbUnreachableAlert('select 1 failed on 3 attempts over ~4s')];
   } else {
-    const { metrics, failed, total, cordonedDetail, destroyedDetail } = await gather(sql, cfg);
+    const { metrics, failed, total, cordonedDetail, destroyedDetail, staleBackupDetail } = await gather(sql, cfg);
     console.log(`[alert-cron] metrics=${JSON.stringify(metrics)} failed=${failed.length}/${total}`);
     if (failed.length > 0 && !(await probe())) {
       // The DB died / failed over MID-RUN: max:1 serializes the 7 checks on one
@@ -1101,7 +1141,7 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
       alerts = [dbUnreachableAlert(`${failed.length}/${total} checks rejected and the DB is no longer answering`)];
     } else {
       const streak = await bumpFleetStreak(sql, metrics.fleetSlots < cfg.fleetSlotsWarn, cfg);
-      alerts = evaluate(metrics, cfg, streak, cordonedDetail, destroyedDetail);
+      alerts = evaluate(metrics, cfg, streak, cordonedDetail, destroyedDetail, staleBackupDetail);
     }
   }
   if (alerts.length === 0) return alerts;

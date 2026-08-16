@@ -250,7 +250,7 @@ const CHECK_KEYS = [
   'stuckProvisioning', 'silentHosts', 'readyHosts', 'cpSamplerStaleSec', 'queueBacklog', 'failedCommands', 'fullHosts',
   'fleetSlots', 'hostErrorSpike', 'recurringFailure', 'cordonedOrDiskCrit', 'diskCritical',
   'cordonedDetail', 'failedBuilds', 'userFacingDenials', 'hostVmLoss', 'ourDbConns',
-  'staleBackups', 'restorableDestroyed', 'destroyedDetail',
+  'staleBackups', 'restorableDestroyed', 'destroyedDetail', 'staleBackupDetail',
 ] as const;
 function makeSql(script: Outcome[], fallback: Outcome = 'ok') {
   const calls: string[] = [];
@@ -963,14 +963,48 @@ describe('backup_stale', () => {
     expect(a.count).toBe(1);
   });
 
-  test('the page distinguishes itself from the backup deficit and carries its own query', () => {
+  test('the page distinguishes itself from the backup deficit and NAMES the sandboxes', () => {
     // A responder who reads "backups are behind" will close it: backups ARE
     // behind, permanently and by design (measured demand 27-37/h per host vs
-    // 14.6-33.7/h achieved). The message has to say this is not that, and hand
-    // over the query that names the rows.
-    const a = evaluate({ ...zero, staleBackups: 12 }, cfg).find(x => x.key === 'backup_stale')!;
+    // 14.6-33.7/h achieved). The message has to say this is not that.
+    //
+    // And it has to name the rows rather than hand over a query. PROD
+    // 2026-08-16: ten firings, none naming anything. The two real sandboxes
+    // behind the 13:33:56Z page (18.3 h and 17.5 h unprotected) had STOPPED by
+    // 13:35 — two minutes later. The shipped SELECT also filters
+    // state='running' AS IT IS NOW, so running it late returns nothing and a
+    // TRUE page reads as a false one. A correct alert nobody can act on gets
+    // learned as noise, which is how the eleventh one gets ignored too.
+    const detail = 'sbx_01M03DFTGJ (host_64C8, 18.3h since last backup), sbx_01M03BCXMS (host_64C8, 17.5h since last backup)';
+    const a = evaluate({ ...zero, staleBackups: 2 }, cfg, undefined, '', '', detail)
+      .find(x => x.key === 'backup_stale')!;
     expect(a.message).toMatch(/not the backup deficit/i);
-    expect(a.message).toMatch(/SELECT id, host_id, backup_state, last_backup_at/);
+    expect(a.message).toContain(detail);
+    expect(a.message).not.toMatch(/SELECT id, host_id/); // no stale-by-design query
+  });
+
+  test('a detail query that failed degrades to a usable page, not a lie', () => {
+    // gather() returns '' for a check that failed or returned a malformed row.
+    // The page must still fire — the exposure is real whether or not we could
+    // name it — and must say the names are missing rather than print an empty
+    // list that reads as "nothing is affected".
+    const a = evaluate({ ...zero, staleBackups: 3 }, cfg, undefined, '', '', '')
+      .find(x => x.key === 'backup_stale')!;
+    expect(a.severity).toBe('critical');
+    expect(a.count).toBe(3);
+    expect(a.message).toMatch(/detail unavailable/);
+  });
+
+  test('the detail query and the count share ONE predicate', () => {
+    // A body naming 3 boxes under a headline of 2 is worse than no body. The
+    // two queries are the same WHERE clause; assert they stay that way rather
+    // than trusting a comment.
+    const src = readFileSync(join(import.meta.dir, 'alert-cron.ts'), 'utf8');
+    const pred = /state = 'running' AND deleted_at IS NULL\s+AND backup_interval_min > 0\s+AND \(metadata->>'pool'\) IS DISTINCT FROM 'true'\s+AND COALESCE\(last_backup_at, created_at\) < now\(\) - make_interval\(mins =>\s+GREATEST\(/g;
+    const hits = src.match(pred) ?? [];
+    if (hits.length !== 2) {
+      throw new Error(`expected the staleBackups count and staleBackupDetail to share one predicate, found ${hits.length} copies — they have drifted`);
+    }
   });
 
   test('MUTANT: the threshold is not an env knob', () => {
