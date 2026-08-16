@@ -76,12 +76,40 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 		if len(scrubEnv) > 0 {
 			body["scrub_env"] = scrubEnv
 		}
-		_ = guestSendRaw(sandboxID, body, 5*time.Second)
+		// FAIL CLOSED. This was `_ = guestSendRaw(...)`.
+		//
+		// The caller did not ask for a best-effort scrub — it named clear_tmp,
+		// clear_ssh_keys or scrub_env explicitly. If the guest never got the
+		// message, the snapshot that follows CONTAINS THOSE SECRETS and is
+		// indistinguishable from one that was scrubbed. Templates are the worst
+		// case: a snapshot becomes a base image, so a missed scrub is copied
+		// into every sandbox forked from it, forever.
+		//
+		// A silently-unscrubbed snapshot is worse than no snapshot, so unlike
+		// the backup's flush (see main.go, sandbox.backup) this refuses rather
+		// than records. The caller can retry; a leaked key cannot be un-leaked.
+		if serr := guestSendRaw(sandboxID, body, 5*time.Second); serr != nil {
+			log.Printf("[snapshot] %s: secret scrub FAILED (%v) — REFUSING to snapshot; the image would "+
+				"still contain the material the caller asked to remove", sandboxID, serr)
+			return nil, fmt.Errorf("snapshot %s: guest secret scrub failed, refusing to capture an "+
+				"unscrubbed image: %w", sandboxID, serr)
+		}
 	}
 	// Flush guest page cache to the virtual disk so the rootfs copy below is
 	// a complete point-in-time image (unsynced writes would otherwise exist
 	// only in guest RAM).
-	_, _ = guestExec(sandboxID, []string{"sh", "-c", "sync"}, 10*time.Second)
+	//
+	// ...AND SAY SO WHEN IT FAILS. This was `_, _ = guestExec(...)`, the same
+	// discarded consistency point as the 2026-08-15 backup bug, in the snapshot
+	// path. An unsynced snapshot is not crash-consistent: dirty pages that live
+	// only in guest RAM are simply absent from the rootfs copy.
+	//
+	// Non-fatal, matching the backup: a snapshot without a sync still beats no
+	// snapshot. What is not acceptable is that it look identical to a clean one.
+	if _, serr := guestExec(sandboxID, []string{"sh", "-c", "sync"}, 10*time.Second); serr != nil {
+		log.Printf("[snapshot] %s: guest sync FAILED (%v) — capturing anyway, but this image is NOT "+
+			"crash-consistent: writes still in guest RAM are absent from the rootfs copy", sandboxID, serr)
+	}
 
 	// DISK-ONLY snapshot — for EVERY sandbox, not just forks. Two CH v52
 	// device bugs force this (both verified live 2026-06-10):
