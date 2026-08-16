@@ -2754,7 +2754,34 @@ func handle(ctx context.Context, c hostCommand) {
 		// what makes the backup crash-consistent; the pause that used to follow
 		// never added to it. guestSendRaw is short-deadline so a flaky agent
 		// doesn't block backup.
-		_ = guestSendRaw(p.SandboxID, map[string]any{"op": "prep_snapshot"}, 5*time.Second)
+		// ...AND ITS FAILURE MUST BE VISIBLE. This was `_ = guestSendRaw(...)`.
+		//
+		// The 2026-08-15 incident report could not answer whether this call
+		// succeeded — "the investigation does not prove that the guest
+		// prep_snapshot call succeeded" — because discarding the error made it
+		// UNPROVABLE. A 5s deadline against a busy guest fails silently, the
+		// backup proceeds, and the image degrades from crash-consistent to
+		// arbitrary with nothing in any log or column to say so. Whether that
+		// produced the 173 ext4 errors on sbx_01M01G0HVSYN8VZ6T4FFSKTBY8 is
+		// still unproven, and it stays unproven for as long as we cannot see it.
+		//
+		// TestGuestIsFlushedBeforeTheClone already pins that this call precedes
+		// the clone. Ordering was never the risk: a call that runs and fails
+		// looks identical to one that runs and works.
+		//
+		// Still non-fatal. A backup taken without a flush is worth far more than
+		// no backup — the fleet loses a host every 7-10 days — so this records
+		// the degradation rather than refusing. `noFlush` rides the result into
+		// host_commands so the control plane can find every image taken without
+		// a consistency point, which is the query the incident needed and did
+		// not have.
+		noFlush := false
+		if perr := guestSendRaw(p.SandboxID, map[string]any{"op": "prep_snapshot"}, 5*time.Second); perr != nil {
+			noFlush = true
+			log.Printf("[backup] %s: prep_snapshot FAILED (%v) — taking the clone anyway, but this image is "+
+				"NOT crash-consistent: the guest was not flushed and its dirty pages and in-flight metadata "+
+				"are captured mid-update. Restoring it may need an fsck repair (see the restore gate).", p.SandboxID, perr)
+		}
 
 		// NO PAUSE. The VM keeps running through the whole backup.
 		//
@@ -2885,6 +2912,11 @@ func handle(ctx context.Context, c hostCommand) {
 			"cloneMs":   cloneMs,
 			"pausedMs":  0, // kept, and always 0: the VM is never paused for a backup now
 			"tookMs":    time.Since(t0).Milliseconds(),
+			// TRUE means the guest flush failed and this image is not
+			// crash-consistent. Always present, never omitted: a field that only
+			// appears on failure is one an operator cannot query for absence,
+			// and "no row said false" would read as "every backup was clean".
+			"noFlush": noFlush,
 		}
 
 	case "sandbox.restore_from_backup":
