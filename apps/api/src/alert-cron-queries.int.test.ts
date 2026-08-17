@@ -908,6 +908,88 @@ dbTest('an ordinary USER delete of a backed-up sandbox does NOT page', async () 
   }
 });
 
+// ── 2026-08-17: the alert said "not a user delete" about a user delete ──────
+//
+// 14:14:20Z it paged: "1 sandbox(es) DESTROYED BY THE PLATFORM ... recoverable
+// customer data we deleted, not a user delete". sbx_01KZGZQ6WD… had failed to
+// start at 14:11:22 on a duplicate-guest-IP refusal (#681); the customer
+// retried into three 503s over two minutes, read its secrets, wrote them
+// somewhere safe, and issued DELETE /v1/sandboxes/… at 14:13:27 — 200, their
+// own org, their own API key.
+//
+// error_message <> '' cannot carry the claim the alert makes. It means the
+// SANDBOX had an error, and a customer deleting a box after a failed start is
+// an ordinary way for one to end. The audit log has the distinction: a user
+// delete is action='sandbox.delete' with actor_type='api_key' (or a user),
+// while everything the platform does is actor_type='system' under host.*.
+//
+// MEASURED over 30 days before narrowing it, because loosening a data-loss
+// alert is the dangerous direction: 7 ledger rows matched the old predicate,
+// 1 had a user-actor delete (today's false page), 6 did not and still fire —
+// including sbx_01KZP370WDB8DGYNAQM1B875VR, the 2026-08-12 reconciler deletion
+// this whole check was built for.
+
+async function rdAudit(sandboxId: string, actorType: string | null, action = 'sandbox.delete') {
+  await pg!`INSERT INTO audit_events (id, action, resource_id, actor_type, created_at)
+            VALUES (${'aud_test_' + sandboxId + '_' + action}, ${action}, ${sandboxId}, ${actorType}, now())`;
+}
+
+dbTest('a USER delete of a sandbox that CARRIED AN ERROR does not page', async () => {
+  // The exact 2026-08-17 shape, and the one the old predicate could not see:
+  // a failed start leaves error_message set, so every customer who deletes
+  // after one was reported as data the platform destroyed.
+  await rdCleanup();
+  const before = (await gather(pg!, readConfig({}))).metrics.restorableDestroyed;
+  const id = await rdSandbox({ suffix: 'usererr', cause: 'resume: guest IP 10.42.1.101 is already reserved', backup: true });
+  try {
+    await rdAudit(id, 'api_key');
+    const g = await gather(pg!, readConfig({}));
+    expect(g.failed, 'the query must type-check against the real schema').toEqual([]);
+    expect(g.metrics.restorableDestroyed, 'the customer asked for this delete').toBe(before);
+    expect(g.destroyedDetail, 'and it is never named in the page').not.toContain(id);
+  } finally {
+    await pg!`DELETE FROM audit_events WHERE resource_id LIKE ${RD + '%'}`;
+    await rdCleanup();
+  }
+});
+
+dbTest('a PLATFORM delete still pages even though the platform audits itself', async () => {
+  // The other side, and the one that makes this a fix rather than a silencer.
+  // The platform writes its own audit rows (host.sandbox.delete.done,
+  // actor_type='system'). Matching on ANY audit row would suppress every real
+  // incident; only a NON-system actor on action='sandbox.delete' counts as
+  // "the user asked".
+  await rdCleanup();
+  const before = (await gather(pg!, readConfig({}))).metrics.restorableDestroyed;
+  const id = await rdSandbox({ suffix: 'platform', cause: 'reconcile: stuck starting, guest dead', backup: true });
+  try {
+    await rdAudit(id, 'system', 'host.sandbox.delete.done');
+    const g = await gather(pg!, readConfig({}));
+    expect(g.metrics.restorableDestroyed, 'a system-actor audit row is the platform auditing ITSELF').toBe(before + 1);
+    expect(g.destroyedDetail).toContain(id);
+  } finally {
+    await pg!`DELETE FROM audit_events WHERE resource_id LIKE ${RD + '%'}`;
+    await rdCleanup();
+  }
+});
+
+dbTest('a user delete recorded on a DIFFERENT sandbox does not excuse this one', async () => {
+  // The exclusion is keyed on resource_id. A neighbouring user delete in the
+  // same window must not suppress a real destruction.
+  await rdCleanup();
+  const before = (await gather(pg!, readConfig({}))).metrics.restorableDestroyed;
+  const victim = await rdSandbox({ suffix: 'victim', cause: 'reconcile: stuck starting, guest dead', backup: true });
+  try {
+    await rdAudit('sbx_rdestroyed_someone_else', 'api_key');
+    const g = await gather(pg!, readConfig({}));
+    expect(g.metrics.restorableDestroyed).toBe(before + 1);
+    expect(g.destroyedDetail).toContain(victim);
+  } finally {
+    await pg!`DELETE FROM audit_events WHERE resource_id LIKE ${RD + '%'}`;
+    await rdCleanup();
+  }
+});
+
 dbTest('the auto_delete_days RETENTION sweep does NOT page — the trap this check had to avoid', async () => {
   // THE ADJACENT-ALERT TRAP, caught with data before it shipped. The obvious
   // predicate — had_backup AND a non-empty error_message — matches 18 rows over

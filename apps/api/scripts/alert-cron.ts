@@ -685,11 +685,51 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     //   • a LIVE row hard-deleted: deleted_at is now. Always in the window.
     // The discriminator is the mechanism itself, not a proxy for it, and it costs
     // no extra predicate.
-    ['restorableDestroyed', sql`SELECT count(*)::int AS n FROM sandbox_deletions
+    // AND THE USER DID NOT ASK. This alert says, in its own words, "not a user
+    // delete" — so it has to be able to tell. error_message <> '' cannot: it
+    // means the SANDBOX carried an error, which is true of every box a customer
+    // deletes after a failed start, and that is a common way for a sandbox to
+    // end its life.
+    //
+    // PROD 2026-08-17 14:14:20Z paged exactly that. sbx_01KZGZQ6WD… failed to
+    // start at 14:11:22 on a duplicate-guest-IP refusal (see #681), the customer
+    // retried into three 503s over two minutes, then read its secrets, wrote
+    // them somewhere safe, and issued DELETE /v1/sandboxes/… at 14:13:27 — 200,
+    // their own org, their own API key. The page told an operator the PLATFORM
+    // had destroyed recoverable customer data. It had not.
+    //
+    // The audit log carries the distinction the ledger cannot: a user delete
+    // writes action='sandbox.delete' with actor_type='api_key' (or a user),
+    // while everything the platform does to a sandbox is actor_type='system'
+    // under a host.* action. So: exclude a deletion a user is recorded as
+    // having asked for.
+    //
+    // MEASURED over 30 days before shipping, because narrowing an alert that
+    // exists to catch data loss is the dangerous direction:
+    //
+    //   7 ledger rows matched the old predicate
+    //   1 had a user-actor sandbox.delete (today's false page)
+    //   6 did not — every one still fires
+    //
+    // and specifically sbx_01KZP370WDB8DGYNAQM1B875VR, the 2026-08-12
+    // reconciler deletion this whole check was built for, has ZERO user-actor
+    // delete events and is unaffected.
+    //
+    // ±5 min, not an exact timestamp: the audit buffer flushes on a 2 s timer,
+    // so the row lands seconds after the ledger row, not in the same instant.
+    // If the audit write is ever LOST the deletion reads as platform-caused and
+    // pages — the correct direction to fail for a data-loss alert.
+    ['restorableDestroyed', sql`SELECT count(*)::int AS n FROM sandbox_deletions d
         WHERE had_backup
           AND deleted_at > now() - make_interval(mins => 60)
           AND (hard_deleted
-               OR (COALESCE(error_message, '') <> '' AND prev_state IS DISTINCT FROM 'archived'))`],
+               OR (COALESCE(error_message, '') <> '' AND prev_state IS DISTINCT FROM 'archived'))
+          AND NOT EXISTS (SELECT 1 FROM audit_events a
+                           WHERE a.resource_id = d.sandbox_id
+                             AND a.action = 'sandbox.delete'
+                             AND a.actor_type IS DISTINCT FROM 'system'
+                             AND a.created_at BETWEEN d.deleted_at - interval '5 min'
+                                                  AND d.deleted_at + interval '5 min')`],
     // WHICH sandbox, WHICH org, and WHY — so the page carries everything needed
     // to run the restore, instead of sending someone to psql to find out whether
     // customer data is on a clock. For a hard delete there IS no row left to look
@@ -700,11 +740,17 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
               || CASE WHEN hard_deleted THEN 'HARD DELETE, backup=' || COALESCE(backup_s3_key, '-') || ', ' ELSE '' END
               || left(COALESCE(error_message, '?'), 60) || ')', ', '
             ORDER BY deleted_at), '')::text AS n
-        FROM sandbox_deletions
+        FROM sandbox_deletions d
        WHERE had_backup
          AND deleted_at > now() - make_interval(mins => 60)
          AND (hard_deleted
-              OR (COALESCE(error_message, '') <> '' AND prev_state IS DISTINCT FROM 'archived'))`],
+              OR (COALESCE(error_message, '') <> '' AND prev_state IS DISTINCT FROM 'archived'))
+         AND NOT EXISTS (SELECT 1 FROM audit_events a
+                          WHERE a.resource_id = d.sandbox_id
+                            AND a.action = 'sandbox.delete'
+                            AND a.actor_type IS DISTINCT FROM 'system'
+                            AND a.created_at BETWEEN d.deleted_at - interval '5 min'
+                                                 AND d.deleted_at + interval '5 min')`],
     // WHICH sandboxes are unprotected — not just how many.
     //
     // PROD 2026-08-16: this alert fired ten times and named nobody. It shipped a
