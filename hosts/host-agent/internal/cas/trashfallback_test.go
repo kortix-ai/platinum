@@ -90,10 +90,27 @@ func TestQuarantinePathReports(t *testing.T) {
 	if !strings.Contains(branch, "served from quarantine") {
 		t.Error("the quarantine fallback must still log what it did")
 	}
-	if strings.Count(branch, "Report(") < 2 {
+	// Both outcomes must still ESCAPE the journal. The hit path now goes through
+	// reportQuarantineHit, which aggregates a burst into one alert carrying a
+	// count (2026-08-17: 30 recovered hits in a day, each raising its own Error,
+	// which buried the corrupt-quarantine sibling). Aggregated is not the same as
+	// silent — reportQuarantineHit still calls Report, and quarantinehit_test.go
+	// pins that the first hit reports immediately and suppressed ones accumulate.
+	//
+	// The corrupt path is deliberately NOT aggregated: every instance names a
+	// different lost chunk, so a count would hide which.
+	reported := strings.Count(branch, "Report(") + strings.Count(branch, "reportQuarantineHit(")
+	if reported < 2 {
 		t.Error("both quarantine outcomes must be REPORTED, not only logged: a chunk served from " +
 			"quarantine is proof the sweep took something still referenced, and one that fails " +
 			"verification fails the materialize with the bytes in hand")
+	}
+	if !strings.Contains(branch, "reportQuarantineHit(") {
+		t.Error("the quarantine HIT no longer goes through reportQuarantineHit — either it stopped " +
+			"reporting, or it went back to one Error per recovered chunk")
+	}
+	if !strings.Contains(branch, `"cas-quarantine-corrupt"`) {
+		t.Error("the corrupt-quarantine report is gone — real data loss would be silent")
 	}
 }
 

@@ -1182,8 +1182,7 @@ func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string,
 			// same event is a failed materialize with no explanation. It is
 			// also the one signal that tells an operator a sweep is
 			// misclassifying BEFORE the trash is ever reclaimed.
-			Report(fmt.Errorf("cas chunk %s served from quarantine — swept while still referenced", sha),
-				"cas-quarantine-hit", map[string]string{"sha": sha, "key": trashKey})
+			reportQuarantineHit(sha, trashKey)
 			return data, ChunkSourceTrash, nil
 		} else {
 			log.Printf("[cas] quarantined chunk %s failed verification: %v", sha, derr)
