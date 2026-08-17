@@ -12,12 +12,18 @@ package main
 //      against pgrep's 15-char cmdline cap). Runs at startup + every 5 min.
 //      Catches TAPs leaked when setupTAP succeeded but CH failed to start.
 //
-//   3. killCHAndWait + killOrphanCHForJail — the careful stop sequence:
+//   3. killCHAndWait + killCHForJailVerified — the careful stop sequence:
 //      SIGTERM the process group, wait up to 2 s, SIGKILL if needed.
 //      ALSO sweeps any second CH process whose --api-socket points into
 //      the same jailDir (ghost from prior botched pause). Then polls
 //      the rootfs flock until released — without that, the next CH on
 //      the same jail hits AlreadyLocked → failed-start.
+//
+//      The kill is CONFIRMED, and survivors are returned to the caller.
+//      SIGKILL cannot be caught, which is why it read as proof — but it is
+//      not acted on while a task sits in uninterruptible sleep, and these
+//      hosts wedge there for tens of minutes. Releasing a guest IP behind an
+//      unconfirmed kill is how two VMs end up on one address.
 
 import (
 	"context"
@@ -35,28 +41,19 @@ import (
 // isn't in our vms[] map. Called at startup, after recoverRunningVMs has
 // populated vms[].
 func sweepOrphanCH() {
-	out, err := exec.Command("pgrep", "-af", "cloud-hypervisor").Output()
-	if err != nil {
+	// scanCHProcs is the SAME /proc walk, gated on the SAME isCHArgv0
+	// predicate, that reserveIPsFromLiveCH uses to decide a process is a
+	// hypervisor. This used to match the literal "/usr/local/bin/cloud-hypervisor"
+	// out of `pgrep -af`, which made the reaper blind to any hypervisor started
+	// from another path while the IP-reservation scan still counted it — the
+	// killer seeing fewer VMs than the scanner is how a live VM's address gets
+	// released. One predicate, so the two cannot drift apart again.
+	sockIdx, ok := scanCHProcs()
+	if !ok {
 		return
 	}
 	reaped := 0
-	for _, line := range strings.Split(string(out), "\n") {
-		if line == "" || !strings.Contains(line, "/usr/local/bin/cloud-hypervisor") {
-			continue
-		}
-		fields := strings.Fields(line)
-		pid := fields[0]
-		// Pull --api-socket path from cmdline
-		var apiSock string
-		for i, f := range fields {
-			if f == "--api-socket" && i+1 < len(fields) {
-				apiSock = fields[i+1]
-				break
-			}
-		}
-		if apiSock == "" {
-			continue
-		}
+	for apiSock, pid := range sockIdx {
 		// Map socket back to sandboxID: /var/platinum/data/vms/<sandboxID>/api.sock
 		parts := strings.Split(apiSock, "/")
 		if len(parts) < 2 {
@@ -74,15 +71,13 @@ func sweepOrphanCH() {
 		// exists to stop. Adoption and escalation both live in the retry loop
 		// (recovery_pending.go), never here.
 		if isPendingRecovery(sandboxID) {
-			log.Printf("[host-agent] sweepOrphanCH: sparing pid=%s sbx=%s (recovery pending)", pid, sandboxID)
+			log.Printf("[host-agent] sweepOrphanCH: sparing pid=%d sbx=%s (recovery pending)", pid, sandboxID)
 			continue
 		}
 		// Not in DB / not recovered — reap it.
-		log.Printf("[host-agent] sweepOrphanCH: killing pid=%s sbx=%s (not tracked)", pid, sandboxID)
-		if p, err := strconv.Atoi(pid); err == nil {
-			syscall.Kill(p, syscall.SIGKILL)
-			reaped++
-		}
+		log.Printf("[host-agent] sweepOrphanCH: killing pid=%d sbx=%s (not tracked)", pid, sandboxID)
+		_ = killPid(pid)
+		reaped++
 	}
 	if reaped > 0 {
 		log.Printf("[host-agent] sweepOrphanCH reaped %d orphan CH processes", reaped)
@@ -211,7 +206,11 @@ func sweepOrphanTaps() {
 // raced loadAndResume's CH spawn against the kernel actually freeing CH's
 // disk lock + api.sock — the new CH would then fail with
 // `Failed to get Write lock for disk image` and die silently → failed-start.
-func killCHAndWait(cmd *exec.Cmd, jailDir string) {
+//
+// Returns the pids of any hypervisor on this jail that OUTLIVED the kill. The
+// caller owns what that means: an address whose process is still running must
+// not go back in the pool.
+func killCHAndWait(cmd *exec.Cmd, jailDir string) (survivors []int) {
 	if cmd != nil && cmd.Process != nil {
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
 		done := make(chan struct{})
@@ -229,8 +228,14 @@ func killCHAndWait(cmd *exec.Cmd, jailDir string) {
 	// one Cmd handle, but a restart/recovery cycle (or a previous botched
 	// pause) can leave a second CH running on the same jail — that ghost
 	// holds the rootfs flock and a subsequent --restore hits AlreadyLocked
-	// → failed-start. pgrep is cheap; ~5 ms.
-	killOrphanCHForJail(jailDir)
+	// → failed-start. The scan is cheap; ~5 ms.
+	//
+	// Survivors are RETURNED rather than logged and dropped. For a tracked
+	// child the Wait above is already proof of death, but a recovery-rebuilt
+	// entry has cmd == nil and never reaches it, so this is the only proof
+	// those paths get — and teardownVM must not release an address on a
+	// process that is still running.
+	survivors = killCHForJailVerified(jailDir)
 
 	// CH may release the flock asynchronously (kernel close-on-exit). Poll the
 	// rootfs file with a non-blocking exclusive flock until it succeeds, capped
@@ -248,13 +253,14 @@ func killCHAndWait(cmd *exec.Cmd, jailDir string) {
 			if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
 				_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 				f.Close()
-				return
+				return survivors
 			}
 			f.Close()
 			time.Sleep(50 * time.Millisecond)
 		}
 		log.Printf("[host-agent] killCHAndWait: rootfs %s still locked after 10s; resume may fail with AlreadyLocked", rootfs)
 	}
+	return survivors
 }
 
 // sweepUnusedTemplateRootfs deletes /var/platinum/data/templates/<name>/rootfs.ext4
@@ -482,33 +488,94 @@ func snapshotLastTouched(dir string) time.Time {
 	return newest
 }
 
-// killOrphanCHForJail finds and kills any cloud-hypervisor processes whose
-// --api-socket sits inside the given jail directory. Used by killCHAndWait to
-// catch ghost CH processes that escape the tracked Cmd handle.
-func killOrphanCHForJail(jailDir string) {
-	out, err := exec.Command("pgrep", "-af", "cloud-hypervisor").Output()
+// killPid is the process-kill primitive, indirected ONLY so a test can simulate
+// the one case that matters and cannot be manufactured: a task in
+// uninterruptible sleep, where SIGKILL is delivered and nothing happens. There
+// is no signal handler to fake — SIGKILL has none — so the seam has to be here.
+var killPid = func(pid int) error { return syscall.Kill(pid, syscall.SIGKILL) }
+
+// chKillVerifyTimeout bounds the wait for a SIGKILL to take effect. Anything
+// runnable dies in milliseconds; what outlasts this is a task parked in
+// uninterruptible (D) sleep, where the signal is delivered but cannot be acted
+// on until the task leaves the kernel. For that case 5 s and 5 min give the
+// same answer, and the caller must not block a command handler to find out.
+const chKillVerifyTimeout = 5 * time.Second
+
+// liveCHPidsForJail returns the pids of every LIVE cloud-hypervisor whose argv
+// references jailDir.
+//
+// It reads /proc directly and gates on isCHArgv0, the SAME predicate
+// reserveIPsFromLiveCH uses to decide a process is a hypervisor. The previous
+// implementation matched the literal string "/usr/local/bin/cloud-hypervisor"
+// out of `pgrep -af` output, while isCHArgv0 accepts any argv0 whose basename is
+// cloud-hypervisor — so the scanner's population was a strict SUPERSET of the
+// killer's, and callers released the addresses of the difference. One predicate
+// for both is the only way that asymmetry stays fixed.
+//
+// A zombie has an EMPTY /proc/<pid>/cmdline, so a process that has been killed
+// and is merely awaiting its parent's reap is correctly reported as gone rather
+// than as a survivor.
+func liveCHPidsForJail(jailDir string) []int {
+	ents, err := os.ReadDir("/proc")
 	if err != nil {
-		return
+		return nil
 	}
-	for _, line := range strings.Split(string(out), "\n") {
-		if line == "" || !strings.Contains(line, "/usr/local/bin/cloud-hypervisor") {
+	var pids []int
+	for _, e := range ents {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid <= 0 {
 			continue
 		}
-		if !strings.Contains(line, jailDir) {
+		b, err := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline"))
+		if err != nil || len(b) == 0 {
+			continue // exited mid-scan, or a zombie awaiting reap
+		}
+		raw := string(b)
+		fields := strings.Split(strings.TrimRight(raw, "\x00"), "\x00")
+		if len(fields) == 0 || !isCHArgv0(fields[0]) {
 			continue
 		}
-		fields := strings.Fields(line)
-		if len(fields) < 1 {
+		if !strings.Contains(raw, jailDir) {
 			continue
 		}
-		pid, _ := strconv.Atoi(fields[0])
-		if pid <= 0 {
-			continue
+		pids = append(pids, pid)
+	}
+	return pids
+}
+
+// killCHForJailVerified SIGKILLs every cloud-hypervisor bound to jailDir and
+// then CONFIRMS they are gone, returning the pids that are still alive.
+//
+// The confirmation is the whole point. Its predecessor sent the signal and
+// returned immediately, and every caller went on to tear down the TAP and
+// release the guest IP of a process it had not checked was dead. SIGKILL cannot
+// be caught, so that reads as safe — but it does not take effect on a task in D
+// state, and these hosts have a documented, recurring D-state wedge (cp
+// --reflink parked in XFS AGF buffer-lock contention for tens of minutes). The
+// result is an address returned to the free pool while a live VM is still using
+// it, which allocIP then hands to a second VM: DNS resolves, TCP dies.
+//
+// Returns nil when everything died, which is the overwhelmingly common case.
+func killCHForJailVerified(jailDir string) []int {
+	pids := liveCHPidsForJail(jailDir)
+	if len(pids) == 0 {
+		return nil
+	}
+	for _, pid := range pids {
+		// Best-effort reap is the parent's job (systemd, or a previous
+		// host-agent); you cannot waitpid on someone else's child. All we need
+		// is the process gone, which is what the poll below checks.
+		_ = killPid(pid)
+	}
+	deadline := time.Now().Add(chKillVerifyTimeout)
+	for {
+		survivors := liveCHPidsForJail(jailDir)
+		if len(survivors) == 0 {
+			return nil
 		}
-		_ = syscall.Kill(pid, syscall.SIGKILL)
-		// Best-effort reap; on Linux you can't waitpid on someone else's child,
-		// but the parent (typically systemd or the previous host-agent) handles
-		// the SIGCHLD. We just need the flock released, which the kernel does
-		// on close-on-exit.
+		if !time.Now().Before(deadline) {
+			return survivors
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 }

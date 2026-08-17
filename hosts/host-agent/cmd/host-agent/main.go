@@ -1861,8 +1861,13 @@ func reapStaleVM(sandboxID string) {
 		// down the TAP and releases the IP.
 		if p := dropPending(sandboxID); p != nil {
 			log.Printf("[host-agent] reapStaleVM: %s was held for recovery retry; force-killing", sandboxID)
-			forceKillWedgedCHFromDisk(sandboxID)
-			if p.ipOct != 0 {
+			// forceKillWedgedCHFromDisk owns the address: it releases it when the
+			// VM is confirmed dead and HOLDS it when the VM outlived SIGKILL.
+			// The unconditional releaseIP that used to follow undid the hold and
+			// double-released the ordinary case.
+			if err := forceKillWedgedCHFromDisk(sandboxID); err != nil {
+				log.Printf("[host-agent] reapStaleVM: %s NOT reclaimed: %v", sandboxID, err)
+			} else if p.ipOct != 0 {
 				releaseIP(p.ipOct)
 			}
 		}
@@ -5573,8 +5578,22 @@ func teardownVM(sandboxID string, keepDisk bool) {
 	if !ok {
 		return
 	}
-	killCHAndWait(v.cmd, v.jailDir)
+	survivors := killCHAndWait(v.cmd, v.jailDir)
 	killVirtiofsd(v.virtiofsdCmd)
+	if len(survivors) > 0 {
+		// A hypervisor on this jail outlived SIGKILL, so the VM is still
+		// running. For a tracked child the Wait inside killCHAndWait is proof of
+		// death and this never fires; it is the recovery-rebuilt entries
+		// (cmd == nil, which skip that Wait entirely) that used to walk straight
+		// into the teardown below and free a live VM's address and NIC.
+		//
+		// Everything past this point describes a machine that is gone: deleting
+		// its TAP, returning its address to the pool, removing its disk. Do none
+		// of it. Hold the address and report; a later teardown, or the next agent
+		// start, reclaims it once the process is actually dead.
+		holdGuestIPForSurvivingCH(sandboxID, v.ip, survivors, "teardown")
+		return
+	}
 	if v.tapName != "" {
 		teardownTAP(v.tapName)
 	}

@@ -604,8 +604,16 @@ func pauseAndSave(sandboxID string, captureToken ...string) error {
 			// cleanly rather than the VM leaking capacity forever. This is the honest
 			// outcome the CP handles cleanly (releases capacity, converges the row),
 			// versus a hard error that strands the row 'stopping'/'running'.
+			//
+			// That reasoning holds ONLY when the force-kill actually killed it.
+			// If the hypervisor outlived SIGKILL the box is NOT down, and
+			// returning nil here is what tells the control plane to converge the
+			// row to 'stopped' and free capacity for a VM that is still running.
+			// Report the failure instead and let the CP's stop retry escalate.
 			log.Printf("[host-agent] sandbox %s: CH wedged (api.sock present, ch-remote failing after retries: %v); force-terminating (disk kept, no resumable snapshot)", sandboxID, err)
-			forceKillWedgedCHFromDisk(sandboxID)
+			if killErr := forceKillWedgedCHFromDisk(sandboxID); killErr != nil {
+				return killErr
+			}
 			return nil
 		}
 		v = recovered
@@ -934,15 +942,20 @@ func clearStaleSnapRefs(sandboxID, why string, captureToken ...string) {
 //   - the CH process's kernel+device args carry the tap name (--net tap=…) and
 //     guest IP (pt_ip=… in --cmdline), still readable via /proc/<pid>/cmdline
 //     even while the VMM's API socket is dead — that's the reclaim source.
-//   - SIGKILL every CH bound to this jailDir (killOrphanCHForJail), then tear
-//     down the TAP and release the IP slot.
+//   - SIGKILL every CH bound to this jailDir, CONFIRM it died, and only then
+//     tear down the TAP and release the IP slot.
+//
+// It returns an error when the hypervisor OUTLIVES the kill. That is not a
+// pedantic distinction: freeing the address of a VM that is still running is
+// how a duplicate guest IP is minted, and the caller must report a failed stop
+// rather than let the row converge to 'stopped'.
 //
 // keepDisk semantics: the jailDir (rootfs + any stop-snap) is left intact — this
 // is a stop, not a delete. No new stop-snap is produced (a dead VMM has no clean
 // memory image), so a later /start fails cleanly rather than resuming garbage.
 // Idempotent + fail-safe: every step is best-effort; a missing pid / already-dead
 // CH / absent tap all no-op.
-func forceKillWedgedCHFromDisk(sandboxID string) {
+func forceKillWedgedCHFromDisk(sandboxID string) error {
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	apiSock := filepath.Join(jailDir, "api.sock")
 
@@ -975,9 +988,24 @@ func forceKillWedgedCHFromDisk(sandboxID string) {
 	}
 
 	// SIGKILL every CH process bound to this jailDir (there may be a ghost from a
-	// prior botched pause holding the rootfs flock too). This is the same jailDir-
-	// scoped killer teardownVM uses; it doesn't need a tracked Cmd handle.
-	killOrphanCHForJail(jailDir)
+	// prior botched pause holding the rootfs flock too), then CONFIRM they died.
+	// This is the same jailDir-scoped killer teardownVM uses; it doesn't need a
+	// tracked Cmd handle.
+	if survivors := killCHForJailVerified(jailDir); len(survivors) > 0 {
+		// The VM is STILL RUNNING. Everything below this point — freeing the
+		// address, deleting the TAP — describes a machine that is gone, and
+		// doing any of it to a live VM is how a duplicate guest IP is minted
+		// and how a running guest loses its NIC.
+		//
+		// So: hold the address, leave the TAP alone, and report a failure. A
+		// stop that says "stopped" here is the lie the whole incident rests on:
+		// the control plane converges the row, capacity is released, and the
+		// next create is handed an address a live VM is answering ARP for.
+		holdGuestIPForSurvivingCH(sandboxID, ip, survivors, "force-kill")
+		return fmt.Errorf("sandbox %s: cloud-hypervisor pid(s) %v survived SIGKILL after %s "+
+			"(uninterruptible I/O wedge); guest IP %q and tap %q NOT released because the VM is still running",
+			sandboxID, survivors, chKillVerifyTimeout, ip, tap)
+	}
 
 	// Reclaim the network resources the dead CH was holding.
 	if tap != "" {
@@ -993,6 +1021,48 @@ func forceKillWedgedCHFromDisk(sandboxID string) {
 	// about a clean slate.
 	_ = os.Remove(ondemandMarkerPath(jailDir))
 	log.Printf("[host-agent] sandbox %s force-terminated wedged CH (tap=%q ip=%q released, disk kept)", sandboxID, tap, ip)
+	return nil
+}
+
+// holdGuestIPForSurvivingCH keeps a guest address reserved when the hypervisor
+// holding it outlived SIGKILL.
+//
+// SIGKILL cannot be caught, so a kill reads as certain — but it does not take
+// effect while the task sits in uninterruptible (D) sleep, and this fleet wedges
+// there routinely (cp --reflink inside XFS AGF buffer-lock contention, tens of
+// minutes at a time). The address must therefore be treated as OCCUPIED, which
+// means three things, not one:
+//
+//   - usedIPs, so allocIP cannot hand it out;
+//   - liveHeldIP, so reserveIPsFromStoppedSnaps will not record a stopped owner
+//     for an address a live VM is sitting on;
+//   - and stoppedIPOwner CLEARED, because an owner entry is an EXEMPTION from
+//     the duplicate-IP refusal — reclaimGuestIP's "this is being held FOR me"
+//     branch. While a live process is on this address nobody may be exempt, and
+//     the sandbox most likely to hold such a claim is this one.
+//
+// It reports off-host rather than only logging: an unkillable VMM is not
+// self-correcting, and the address stays out of the pool until it dies.
+func holdGuestIPForSurvivingCH(sandboxID, ip string, survivors []int, where string) {
+	var hi, lo int
+	if n, _ := fmt.Sscanf(ip, "10.42.%d.%d", &hi, &lo); n == 2 {
+		oct := (hi << 8) | lo
+		ipMu.Lock()
+		usedIPs[oct] = true
+		liveHeldIP[oct] = struct{}{}
+		delete(stoppedIPOwner, oct)
+		ipMu.Unlock()
+	}
+	log.Printf("[host-agent] sandbox %s: cloud-hypervisor pid(s) %v SURVIVED SIGKILL (%s) — "+
+		"guest IP %q stays reserved and its tap stays up; the VM is still running",
+		sandboxID, survivors, where, ip)
+	captureErr(fmt.Errorf("cloud-hypervisor pid(s) %v survived SIGKILL for sandbox %s; its guest IP %q "+
+		"is HELD (not released) because the VM is still running — a stop reported here would free an "+
+		"address a live VM answers on (duplicate guest IP: DNS resolves, TCP dies)", survivors, sandboxID, ip),
+		"ch-survived-sigkill", map[string]string{
+			"host": hostID, "sandbox": sandboxID, "where": where,
+			"survivors": strconv.Itoa(len(survivors)),
+		})
 }
 
 // reclaimGuestIP re-reserves the guest address a stopped sandbox is resuming
