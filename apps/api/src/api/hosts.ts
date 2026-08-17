@@ -1511,7 +1511,40 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (dirs.length) {
         const arrLit = `{${dirs.join(',')}}`;
         const keep = await keepableJailDirs(dirs, id);
-        reapDisk = dirs.filter(d => !keep.has(d));
+        // BOUNDED PER HEARTBEAT, and this cap is the difference between a
+        // reclaim and an outage.
+        //
+        // The host deletes these INLINE in its heartbeat handler. Hand it a
+        // backlog and the handler does not return, the heartbeat goes silent,
+        // and the control plane evacuates a host that is perfectly healthy.
+        //
+        // PROD 2026-08-17, caused by releasing a 1213-strong backlog of
+        // orphaned warm-replica claims in one reconciler pass: .121 was handed
+        // 456 directories on a single beat, went silent from 17:20:14 to
+        // 17:25:38 ("host heartbeat is stale"), was declared stale, and had all
+        // 41 of its running sandboxes reassigned. They came back — cold, via
+        // restore_from_backup, with their guest RAM discarded.
+        //
+        // 324 s of silence / 456 dirs = 0.71 s per directory (multi-GB reflinked
+        // rootfs + memory image; the cost is freeing extents, not the unlink).
+        // The heartbeat interval is 5 s, so 5 per beat is ~3.5 s — comfortably
+        // inside one interval — and still drains 60/min, which clears a
+        // thousand-directory backlog in under half an hour.
+        //
+        // Ordering is stable (the host sends its dirs in readdir order and this
+        // slices the head), so the same dirs are offered again next beat until
+        // they are gone; nothing is skipped, only deferred.
+        //
+        // The deeper fix is for the host to reap asynchronously instead of in
+        // the heartbeat path. That needs a host roll; this needs neither, takes
+        // effect fleet-wide on the next beat, and bounds the damage regardless
+        // of how large a backlog any future change releases.
+        const reapable = dirs.filter(d => !keep.has(d));
+        reapDisk = reapBatch(reapable);
+        if (reapable.length > reapDisk.length) {
+          console.log(`[hosts] ${id}: ${reapable.length} reapable jaildirs, offering ${reapDisk.length} `
+            + `this beat (rest follow) — an unbounded batch blocks the agent's heartbeat`);
+        }
 
         // SNAPSHOTS ARE A DIFFERENT QUESTION, and answering it with reapDisk
         // destroyed customer data. reapDisk deliberately does not keep an
@@ -3886,4 +3919,23 @@ export async function keepableJailDirs(dirs: string[], id: string): Promise<Set<
              AND status     IN ('pending', 'in_progress')
         `);
   return new Set((keepRows as any[]).map((r: any) => r.id));
+}
+
+/** How many jaildirs a host may be told to delete on one heartbeat.
+ *
+ *  Measured on prod 2026-08-17: 324 s of heartbeat silence / 456 directories =
+ *  0.71 s each (multi-GB reflinked rootfs + memory image; the cost is freeing
+ *  extents, not the unlink). The heartbeat interval is 5 s, so 5 per beat is
+ *  ~3.5 s — inside one interval — while still draining 60/min, which clears a
+ *  thousand-directory backlog in under half an hour.
+ */
+export const REAP_PER_HEARTBEAT = 5;
+
+/** The bounded slice of reapable jaildirs to offer this beat.
+ *
+ *  Stable head-slice: the host re-reports whatever it did not delete, so the
+ *  same directories come back next beat. Nothing is skipped, only deferred.
+ */
+export function reapBatch(reapable: string[]): string[] {
+  return reapable.slice(0, REAP_PER_HEARTBEAT);
 }

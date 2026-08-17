@@ -155,3 +155,50 @@ test('the orphaned-replica sweep is actually wired into the reconciler loop', ()
   expect(src, 'reconcileOrphanedReplicas is defined but never invoked — the rows would grow forever')
     .toContain('await reconcileOrphanedReplicas();');
 });
+
+// ── 2026-08-17: the reclaim took a healthy host out of the fleet ─────────────
+//
+// Releasing the 1213-strong backlog of orphaned warm-replica claims in one
+// reconciler pass handed .121 FOUR HUNDRED AND FIFTY-SIX directories on a
+// single heartbeat. The host deletes them INLINE in the heartbeat handler, so
+// the handler did not return: .121 went silent 17:20:14 → 17:25:38 ("host
+// heartbeat is stale"), the control plane declared it stale, and all 41 of its
+// running sandboxes were reassigned. They came back COLD via
+// restore_from_backup, with their guest RAM discarded.
+//
+// The reclaim was right. The RATE was not bounded, and an unbounded batch of
+// deletes is indistinguishable from a hung agent.
+//
+// 324 s / 456 dirs = 0.71 s each. The heartbeat interval is 5 s.
+
+test('the reap batch is bounded — an unbounded one silences the agent', async () => {
+  const { reapBatch, REAP_PER_HEARTBEAT } = await import('./api/hosts');
+  const many = Array.from({ length: 456 }, (_, i) => `sbx_TEST${i}`);
+  const batch = reapBatch(many);
+  expect(batch.length, 'a 456-dir batch is ~324 s of inline deletes — five heartbeats of silence')
+    .toBe(REAP_PER_HEARTBEAT);
+  expect(REAP_PER_HEARTBEAT * 0.71, 'the batch must fit inside one 5 s heartbeat interval').toBeLessThan(5);
+});
+
+test('a small reap set passes through untouched', async () => {
+  const { reapBatch } = await import('./api/hosts');
+  expect(reapBatch(['sbx_A', 'sbx_B'])).toEqual(['sbx_A', 'sbx_B']);
+  expect(reapBatch([])).toEqual([]);
+});
+
+test('the batch is a stable HEAD slice, so nothing is skipped — only deferred', async () => {
+  const { reapBatch, REAP_PER_HEARTBEAT } = await import('./api/hosts');
+  const dirs = Array.from({ length: 20 }, (_, i) => `sbx_${i}`);
+  expect(reapBatch(dirs)).toEqual(dirs.slice(0, REAP_PER_HEARTBEAT));
+  // The host re-reports what it did not delete, so the next beat offers the
+  // next head. A random or tail slice would starve whatever sorted last.
+  const remaining = dirs.slice(REAP_PER_HEARTBEAT);
+  expect(reapBatch(remaining)).toEqual(remaining.slice(0, REAP_PER_HEARTBEAT));
+});
+
+test('the heartbeat actually applies the cap — not just exports it', async () => {
+  const src = readFileSync(join(import.meta.dir, 'api', 'hosts.ts'), 'utf8')
+    .split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
+  expect(src, 'reapDisk is assigned without the bound — a backlog would blank a host again')
+    .toContain('reapDisk = reapBatch(reapable);');
+});
