@@ -143,6 +143,34 @@ function inventoryBody(address: string) {
   };
 }
 
+// A stock cloud box reports several NICs, and the panel offers all of them.
+// These suites need more than the single private address inventoryBody
+// reports, so the endpoint-class checks can be driven against exactly what a
+// real box would have shown the admin.
+function inventoryWithAddresses(addresses: string[]) {
+  return {
+    ...inventoryBody(addresses[0]!),
+    addresses: addresses.map((address, i) => ({
+      iface: `eth${i}`,
+      address,
+      family: (address.includes(':') ? 'inet6' : 'inet') as 'inet' | 'inet6',
+    })),
+  };
+}
+
+const DEVICE_PLAN = {
+  device_by_id: '/dev/disk/by-id/nvme-INT_TEST_DISK', device_serial: 'INT_TEST_SERIAL',
+  device_wwn: '0x5000000000000abc', device_size_bytes: 4_000_787_030_016, device_model: 'INT-TEST-NVME',
+  capacity_bytes: 4_000_000_000_000,
+};
+
+async function approvePlan(admin: AuthApp, tokenId: string, endpoint: string) {
+  return await admin.request(`/v1/admin/cache-nodes/enrollments/${tokenId}/plan`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ ...DEVICE_PLAN, endpoint }),
+  });
+}
+
 describe('managed cache-node onboarding — discovery, inventory, plan approval', () => {
   dbTest('discovery mint defers topology; both-or-neither is refused', async () => {
     const nodeId = `cache_${uniq('disco')}`;
@@ -441,6 +469,319 @@ describe('managed cache-node onboarding — discovery, inventory, plan approval'
     const bytes = await res.arrayBuffer();
     const onDisk = await Bun.file(AGENT_BIN_PATH).arrayBuffer();
     expect(Buffer.from(bytes).equals(Buffer.from(onDisk))).toBe(true);
+  });
+});
+
+// A re-posted inventory means the box is starting over, so every field that
+// describes the previous attempt is stale — not just the plan.
+describe('managed cache-node onboarding — a fresh inventory clears the previous attempt', () => {
+  dbTest('re-posting inventory clears the plan, the install stage and the failed flag', async () => {
+    const nodeId = `cache_${uniq('restage')}`;
+    const region = `region-${uniq('restage')}`;
+    const address = `10.36.${(seq % 200) + 1}.8`;
+    ownedNodes.push(nodeId);
+    const admin = adminApp();
+    const { body: enrollment } = await mintDiscovery(admin, nodeId, region);
+    const enroll = internalApp((await authenticate(enrollment.token_returned_once, 'internal'))!);
+    await enroll.request('/internal/cache-nodes/enrollment/inventory', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(inventoryBody(address)),
+    });
+    expect((await approvePlan(admin, enrollment.id, `https://${address}:8443`)).status).toBe(200);
+
+    // Phase 2 got as far as TLS generation, then died.
+    const stage = await enroll.request('/internal/cache-nodes/enrollment/stage', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ stage: `generating tls key · san ${address}`, failed: true }),
+    });
+    expect(stage.status).toBe(200);
+    const failedView = (await json(await admin.request('/v1/admin/cache-nodes')))
+      .nodes.find((n: any) => n.token_id === enrollment.id);
+    expect(failedView.state).toBe('failed');
+    expect(failedView.install_stage).toContain('generating tls key');
+
+    // The operator re-runs phase 1, which re-posts inventory.
+    const rePost = await enroll.request('/internal/cache-nodes/enrollment/inventory', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(inventoryBody(address)),
+    });
+    expect(rePost.status).toBe(200);
+
+    const [row] = await pg!`
+      SELECT plan, install_stage, install_stage_at, install_failed
+      FROM cache_node_bootstrap_tokens WHERE id = ${enrollment.id}`;
+    expect(row.plan).toBeNull();
+    expect(row.install_stage).toBeNull();
+    expect(row.install_stage_at).toBeNull();
+    expect(row.install_failed).toBe(false);
+
+    // Without the reset the panel would read `failed` forever (installFailed
+    // wins in pendingEnrollmentState) while the box polls for a disk choice.
+    const afterView = (await json(await admin.request('/v1/admin/cache-nodes')))
+      .nodes.find((n: any) => n.token_id === enrollment.id);
+    expect(afterView.state).toBe('awaiting_plan');
+    expect(afterView.install_stage).toBeNull();
+  });
+});
+
+// The approval endpoint must refuse anything the BOX's own installer would
+// refuse, because every one of those refusals fires in phase 2 — after the
+// cache directory has been created or the disk mkfs'd, or (for the port) after
+// /register has already consumed the one-time token and created the node row.
+// "The box reported this address" is necessary but nowhere near sufficient: a
+// stock cloud box reports its public NIC and its tailnet address too, and both
+// are one click away in the panel.
+describe('managed cache-node onboarding — the box must be able to bind the approved endpoint', () => {
+  async function mintWithAddresses(prefix: string, addresses: string[]) {
+    const nodeId = `cache_${uniq(prefix)}`;
+    const region = `region-${uniq(prefix)}`;
+    ownedNodes.push(nodeId);
+    const admin = adminApp();
+    const { body: enrollment } = await mintDiscovery(admin, nodeId, region);
+    const enroll = internalApp((await authenticate(enrollment.token_returned_once, 'internal'))!);
+    const inv = await enroll.request('/internal/cache-nodes/enrollment/inventory', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(inventoryWithAddresses(addresses)),
+    });
+    expect(inv.status).toBe(200);
+    return { admin, enroll, enrollment, nodeId };
+  }
+
+  dbTest('a public, carrier-grade-NAT or loopback address the box reported is still refused', async () => {
+    const privateAddr = `10.31.${(seq % 200) + 1}.4`;
+    const { admin, enrollment } = await mintWithAddresses('bind-class', [
+      privateAddr, '203.0.113.7', '100.64.3.9', '127.0.0.1',
+    ]);
+
+    // The box's public NIC — validate_listen's catch-all `die`.
+    const publicV4 = await approvePlan(admin, enrollment.id, 'https://203.0.113.7:8443');
+    expect(publicV4.status).toBe(400);
+    expect((await json(publicV4)).error).toContain('RFC1918/ULA private address');
+
+    // 100.64/10 is CGNAT, not RFC1918 — this is the Tailscale address, the
+    // one that looks most private and is not.
+    const tailscale = await approvePlan(admin, enrollment.id, 'https://100.64.3.9:8443');
+    expect(tailscale.status).toBe(400);
+    expect((await json(tailscale)).error).toContain('RFC1918/ULA private address');
+
+    // Loopback passes validate_listen and is then refused a line later by
+    // enroll_finish_install, specifically for a managed enrollment.
+    const loopback = await approvePlan(admin, enrollment.id, 'https://127.0.0.1:8443');
+    expect(loopback.status).toBe(400);
+    expect((await json(loopback)).error).toContain('loopback');
+
+    // None of the refusals wrote topology or burned the single approval.
+    const [row] = await pg!`SELECT plan, endpoint, used_at FROM cache_node_bootstrap_tokens WHERE id = ${enrollment.id}`;
+    expect(row.plan).toBeNull();
+    expect(row.endpoint).toBeNull();
+    expect(row.used_at).toBeNull();
+
+    const ok = await approvePlan(admin, enrollment.id, `https://${privateAddr}:8443`);
+    expect(ok.status).toBe(200);
+    expect((await json(ok)).endpoint).toBe(`https://${privateAddr}:8443`);
+  });
+
+  dbTest('an IPv6 ULA endpoint is accepted, in whatever form the panel wrote it', async () => {
+    const group = (seq % 60000) + 1;
+    const ula = `fd00:beef:${group}::7`;
+    const { admin, enrollment } = await mintWithAddresses('bind-ula', [ula]);
+
+    // Written expanded and upper-cased; normalizeCacheEndpoint canonicalises
+    // it to exactly the compressed form the box reported.
+    const approve = await approvePlan(admin, enrollment.id, `https://[FD00:BEEF:${group}:0:0:0:0:7]:8443`);
+    expect(approve.status).toBe(200);
+    expect((await json(approve)).endpoint).toBe(`https://[${ula}]:8443`);
+  });
+
+  dbTest('a privileged port — including the 443 an endpoint with no port means — is refused', async () => {
+    const privateAddr = `10.32.${(seq % 200) + 1}.4`;
+    const { admin, enrollment } = await mintWithAddresses('bind-port', [privateAddr]);
+
+    const explicit443 = await approvePlan(admin, enrollment.id, `https://${privateAddr}:443`);
+    expect(explicit443.status).toBe(400);
+    expect((await json(explicit443)).error).toContain('443');
+
+    // No port at all: https means 443, which the agent cannot bind either.
+    const portless = await approvePlan(admin, enrollment.id, `https://${privateAddr}`);
+    expect(portless.status).toBe(400);
+    const portlessBody = await json(portless);
+    expect(portlessBody.error).toContain('443');
+    expect(portlessBody.detail).toContain('CapabilityBoundingSet');
+
+    const [row] = await pg!`SELECT plan FROM cache_node_bootstrap_tokens WHERE id = ${enrollment.id}`;
+    expect(row.plan).toBeNull();
+
+    const ok = await approvePlan(admin, enrollment.id, `https://${privateAddr}:8082`);
+    expect(ok.status).toBe(200);
+    expect((await json(ok)).endpoint).toBe(`https://${privateAddr}:8082`);
+  });
+});
+
+// "Disable the node, then enroll a replacement" is the product's own recovery
+// for changing a node's immutable identity (see PATCH /cache-nodes/:id). A
+// replacement gets a NEW node id, so the endpoint has to be releasable by a
+// disabled predecessor for that sentence to be true.
+describe('managed cache-node onboarding — a disabled node releases its endpoint', () => {
+  dbTest('a ready node keeps its endpoint; once disabled, a replacement can claim it and supersedes the row', async () => {
+    const original = `cache_${uniq('rep-old')}`;
+    const replacement = `cache_${uniq('rep-new')}`;
+    const region = `region-${uniq('rep')}`;
+    const address = `10.34.${(seq % 200) + 1}.6`;
+    const endpoint = `https://${address}:8443`;
+    ownedNodes.push(original, replacement);
+    const admin = adminApp();
+
+    // Original: full flow through to a registered, ready node.
+    const { body: enrollOld } = await mintDiscovery(admin, original, region);
+    const oldEnroll = internalApp((await authenticate(enrollOld.token_returned_once, 'internal'))!);
+    await oldEnroll.request('/internal/cache-nodes/enrollment/inventory', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(inventoryBody(address)),
+    });
+    expect((await approvePlan(admin, enrollOld.id, endpoint)).status).toBe(200);
+    const registerOld = await oldEnroll.request('/internal/cache-nodes/register', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agent_version: 'cache-agent/int', endpoint, capacity_bytes: 4_000_000_000_000 }),
+    });
+    expect(registerOld.status).toBe(201);
+    expect((await json(registerOld)).node.state).toBe('ready');
+
+    // Replacement enrollment, same box, same endpoint.
+    const { body: enrollNew } = await mintDiscovery(admin, replacement, region);
+    const newEnroll = internalApp((await authenticate(enrollNew.token_returned_once, 'internal'))!);
+    await newEnroll.request('/internal/cache-nodes/enrollment/inventory', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(inventoryBody(address)),
+    });
+
+    // A READY owner still wins the endpoint — nothing about that changed.
+    const whileReady = await approvePlan(admin, enrollNew.id, endpoint);
+    expect(whileReady.status).toBe(409);
+    expect((await json(whileReady)).error).toBe(`endpoint is already owned by ${original}`);
+
+    const disable = await admin.request(`/v1/admin/cache-nodes/${original}/disable`, { method: 'POST' });
+    expect(disable.status).toBe(200);
+
+    // Disabled is terminal (PATCH cannot revive it) and its credentials are
+    // already revoked, so the replacement may have the endpoint.
+    const whileDisabled = await approvePlan(admin, enrollNew.id, endpoint);
+    expect(whileDisabled.status).toBe(200);
+    // The admin is told, on the decision itself, which node it retires.
+    expect(await json(whileDisabled)).toMatchObject({ node_id: replacement, endpoint, supersedes: original });
+
+    const [approvalEvent] = await pg!`
+      SELECT metadata FROM audit_events
+      WHERE org_id = ${adminOrgId} AND action = 'cache_node.enrollment_plan_approved' AND resource_id = ${replacement}`;
+    expect(approvalEvent.metadata.supersedes).toBe(original);
+
+    // …and the approval is honoured end to end: registering must not trip the
+    // endpoint unique index on the disabled predecessor, which would fail
+    // AFTER the disk was formatted.
+    const registerNew = await newEnroll.request('/internal/cache-nodes/register', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agent_version: 'cache-agent/int', endpoint, capacity_bytes: 4_000_000_000_000 }),
+    });
+    expect(registerNew.status).toBe(201);
+    expect((await json(registerNew)).node.id).toBe(replacement);
+
+    const owners = await pg!`SELECT id FROM cache_nodes WHERE endpoint = ${endpoint}`;
+    expect(owners.map((r: any) => r.id)).toEqual([replacement]);
+    const liveKeys = await pg!`SELECT id FROM api_keys WHERE cache_node_id = ${original} AND revoked_at IS NULL`;
+    expect(liveKeys.length).toBe(0);
+
+    // The claiming side records the link…
+    const [registeredEvent] = await pg!`
+      SELECT metadata FROM audit_events
+      WHERE org_id = ${adminOrgId} AND action = 'cache_node.registered' AND resource_id = ${replacement}`;
+    expect(registeredEvent.metadata.supersedes).toBe(original);
+
+    // …and so does the retired side, under ITS OWN id. The row is deleted, so
+    // this is the only thing left that explains where it went; a query for the
+    // old node must not end at cache_node.disabled and then silence.
+    const oldNodeEvents = await pg!`
+      SELECT action, metadata FROM audit_events
+      WHERE org_id = ${adminOrgId} AND resource_id = ${original} ORDER BY created_at`;
+    expect(oldNodeEvents.map((e: any) => e.action)).toContain('cache_node.superseded');
+    const [supersededEvent] = oldNodeEvents.filter((e: any) => e.action === 'cache_node.superseded');
+    expect(supersededEvent.metadata).toMatchObject({ endpoint, superseded_by: replacement });
+  });
+
+  dbTest('an ordinary approval reports no casualty', async () => {
+    const nodeId = `cache_${uniq('nosup')}`;
+    const region = `region-${uniq('nosup')}`;
+    const address = `10.37.${(seq % 200) + 1}.6`;
+    ownedNodes.push(nodeId);
+    const admin = adminApp();
+    const { body: enrollment } = await mintDiscovery(admin, nodeId, region);
+    const enroll = internalApp((await authenticate(enrollment.token_returned_once, 'internal'))!);
+    await enroll.request('/internal/cache-nodes/enrollment/inventory', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(inventoryBody(address)),
+    });
+    const approve = await approvePlan(admin, enrollment.id, `https://${address}:8443`);
+    expect(approve.status).toBe(200);
+    expect((await json(approve)).supersedes).toBeNull();
+
+    const [event] = await pg!`
+      SELECT metadata FROM audit_events
+      WHERE org_id = ${adminOrgId} AND action = 'cache_node.enrollment_plan_approved' AND resource_id = ${nodeId}`;
+    expect(event.metadata.supersedes).toBeUndefined();
+  });
+
+  // The panel's discovery flow is not the only way in: a scripted operator
+  // mints a PRECONFIGURED token with endpoint + capacity supplied up front,
+  // which takes its uniqueness probes at mint time instead of at approval.
+  // "Disable, then enroll a replacement" has to work there too.
+  dbTest('a preconfigured mint may reuse a disabled node\'s endpoint, but not a ready one\'s', async () => {
+    const original = `cache_${uniq('pre-old')}`;
+    const replacement = `cache_${uniq('pre-new')}`;
+    const region = `region-${uniq('pre')}`;
+    const address = `10.38.${(seq % 200) + 1}.6`;
+    const endpoint = `https://${address}:8443`;
+    ownedNodes.push(original, replacement);
+    const admin = adminApp();
+
+    // Original, enrolled the discovery way and registered ready.
+    const { body: enrollOld } = await mintDiscovery(admin, original, region);
+    const oldEnroll = internalApp((await authenticate(enrollOld.token_returned_once, 'internal'))!);
+    await oldEnroll.request('/internal/cache-nodes/enrollment/inventory', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(inventoryBody(address)),
+    });
+    expect((await approvePlan(admin, enrollOld.id, endpoint)).status).toBe(200);
+    const registerOld = await oldEnroll.request('/internal/cache-nodes/register', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agent_version: 'cache-agent/int', endpoint, capacity_bytes: 4_000_000_000_000 }),
+    });
+    expect(registerOld.status).toBe(201);
+
+    const mintPreconfigured = async (nodeId: string) => await admin.request('/v1/admin/cache-nodes/bootstrap-tokens', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        node_id: nodeId, label: 'preconfigured replacement', region,
+        endpoint, capacity_bytes: 4_000_000_000_000,
+      }),
+    });
+
+    const whileReady = await mintPreconfigured(replacement);
+    expect(whileReady.status).toBe(409);
+    expect((await json(whileReady)).error).toBe(`endpoint is already owned by ${original}`);
+
+    expect((await admin.request(`/v1/admin/cache-nodes/${original}/disable`, { method: 'POST' })).status).toBe(200);
+
+    const whileDisabled = await mintPreconfigured(replacement);
+    expect(whileDisabled.status).toBe(201);
+    const minted = await json(whileDisabled);
+    expect(minted.mode).toBe('preconfigured');
+
+    // And the register-time supersede is mode-agnostic: it retires the
+    // predecessor on this path exactly as it does for a discovery enrollment.
+    const preEnroll = internalApp((await authenticate(minted.token_returned_once, 'internal'))!);
+    const registerNew = await preEnroll.request('/internal/cache-nodes/register', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agent_version: 'cache-agent/int', endpoint, capacity_bytes: 4_000_000_000_000 }),
+    });
+    expect(registerNew.status).toBe(201);
+    const owners = await pg!`SELECT id FROM cache_nodes WHERE endpoint = ${endpoint}`;
+    expect(owners.map((r: any) => r.id)).toEqual([replacement]);
+    const supersededEvents = await pg!`
+      SELECT action FROM audit_events
+      WHERE org_id = ${adminOrgId} AND action = 'cache_node.superseded' AND resource_id = ${original}`;
+    expect(supersededEvents.length).toBe(1);
   });
 });
 
