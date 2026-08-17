@@ -679,4 +679,16 @@ if [ "$enroll_preflight_line" -ge "$enroll_register_line" ]; then
   fail 'enroll-path service-user data-root preflight must run before token-consuming registration'
 fi
 
+# ── the directory holding the enroll runner must be created before the
+# runner is installed into it. /usr/local/libexec does not exist on a stock
+# Ubuntu image, and the other `install -d` calls for it run later than this
+# path, so managed enrollment has to make it itself. Getting this wrong strands
+# a node in the panel with its inventory posted and no unit behind it.
+runner_mkdir_line="$(grep -nF 'install -d -m 0755 "$(dirname "$ENROLL_RUNNER_DEST")"' "$SCRIPT" | tail -1 | cut -d: -f1)"
+runner_install_line="$(grep -nF 'install -m 0755 -o root -g root "${BASH_SOURCE[0]}" "$ENROLL_RUNNER_DEST"' "$SCRIPT" | tail -1 | cut -d: -f1)"
+[ -n "$runner_mkdir_line" ] || fail 'enroll path never creates the directory holding ENROLL_RUNNER_DEST'
+if [ "$runner_mkdir_line" -ge "$runner_install_line" ]; then
+  fail 'ENROLL_RUNNER_DEST directory must be created before the runner is installed into it'
+fi
+
 printf 'install-cache-node-enroll: pass\n'

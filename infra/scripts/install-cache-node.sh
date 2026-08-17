@@ -1342,6 +1342,15 @@ enroll_phase1_probe_and_handoff() {
 
   post_inventory "$token_temp" "$inventory_json"
   install_enroll_persistent_state "$token_temp"
+  # /usr/local/libexec does not exist on a stock Ubuntu image. The two other
+  # `install -d` calls for it live in install_service and enroll_finish_install,
+  # both of which run LATER than this — so managed enrollment was the one path
+  # that reached for the directory before anything had created it. Observed on a
+  # fresh box: `install: cannot create regular file
+  # '/usr/local/libexec/platinum-cache-enroll-apply': No such file or directory`,
+  # after the inventory had already been posted, which left the node sitting in
+  # the panel with no unit behind it.
+  install -d -m 0755 "$(dirname "$ENROLL_RUNNER_DEST")"
   install -m 0755 -o root -g root "${BASH_SOURCE[0]}" "$ENROLL_RUNNER_DEST"
   local unit_temp="$INSTALL_TEMP_DIR/platinum-cache-enroll.service"
   write_enroll_unit_file "$unit_temp"
