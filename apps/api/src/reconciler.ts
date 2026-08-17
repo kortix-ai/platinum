@@ -2504,11 +2504,43 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
   // over: the least recently used sandbox is the one least likely to be resumed
   // mid-move (a resume during migration is the one user-visible risk here), and
   // it drains the stalest bytes off the full host first.
+  // THE SELECTION MUST MATCH WHAT MIGRATION CAN ACTUALLY DO.
+  //
+  // This asked only for rootfs+mem keys. migrateSandbox's S3 fast path needs
+  // hasCompleteImmutableResumeRefs() — generation, descriptor and sidecar too.
+  // A row with rootfs+mem but no descriptor is a LEGACY publisher's; migration
+  // recognises it, skips the wait, and falls through to the rsync fallback.
+  //
+  // On this fleet that fallback cannot work: host-agent runs as root and prod
+  // hosts refuse root login, so every attempt dies with
+  // "Permission denied (publickey)". The rebalancer catches, logs
+  // "failed (will retry)", and picks the SAME rows next cycle — forever.
+  //
+  // PROD 2026-08-17: two descriptor-less sandboxes, 46 failed sandbox.transfer
+  // commands in six minutes, ~14 s apart, paging failed_commands the whole time
+  // (10 → 26 → 38 in five-minute windows). Nothing was at risk — both stopped,
+  // both backed up — but the queue and the pager were being burned indefinitely
+  // by an OPTIONAL optimisation. The same shape burned 684 transfers on
+  // 2026-07-21.
+  //
+  // The class, again: a guard measuring something ADJACENT to what it protects.
+  // Selecting on "has S3 keys" is not the same question as "can be moved", and
+  // the two predicates drifted apart silently because a rebalance failure is
+  // deliberately non-escalating.
+  //
+  // These are the cheap NECESSARY conditions for complete immutable refs — the
+  // full check (generation-path consistency, /resume-v2.json suffix, bounded
+  // sizes) stays in hasCompleteImmutableResumeRefs, which migration still
+  // applies. Narrowing here can only skip rows that would have failed anyway;
+  // it can never block a sandbox that was movable.
   const movable = await db.execute(sql`
     SELECT id FROM ${sandboxes}
      WHERE host_id = ${plan.source.id} AND state = 'stopped' AND deleted_at IS NULL
        AND (metadata->>'pool') IS NULL AND org_id <> ${BUILDER_ORG_ID}
        AND snap_refs_rootfs_key IS NOT NULL AND snap_refs_mem_key IS NOT NULL
+       AND snap_refs_descriptor_key IS NOT NULL AND snap_refs_sidecar_key IS NOT NULL
+       AND snap_refs_bucket IS NOT NULL AND snap_refs_descriptor_etag IS NOT NULL
+       AND COALESCE(snap_refs_generation, '') <> ''
      ORDER BY COALESCE(last_activity_at, stopped_at, created_at) ASC
      LIMIT ${REBALANCE_MIGRATIONS_PER_CYCLE}`) as any[];
 
