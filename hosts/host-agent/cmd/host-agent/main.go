@@ -3024,7 +3024,8 @@ func handle(ctx context.Context, c hostCommand) {
 		// not retain multi-gigabyte forensic copies here — unreaped rejects
 		// would become a disk-pressure incident of their own; a quarantine
 		// dir needs its own retention reaper before it is safe to add.
-		repaired, fsckOut, ferr := fsckExt4(stagedRootfs)
+		fsck, ferr := fsckExt4(stagedRootfs)
+		repaired, fsckOut := fsck.Repaired, fsck.Output
 		if ferr != nil {
 			_ = os.RemoveAll(stageDir)
 			errMsg = fmt.Sprintf("restore_from_backup: refusing to boot a damaged rootfs: %v", ferr)
@@ -3037,19 +3038,42 @@ func handle(ctx context.Context, c hostCommand) {
 		// looked exactly like 99 validated ones. So the clean case logs, once,
 		// and only to the journal — a guard that works is not an incident.
 		//
-		// A REPAIR is different and must page. This image came back from S3 and
-		// should have been byte-identical to what was written; e2fsck exit 1/2
-		// means it was not, and journal replay does NOT produce that (measured
-		// — see fsckExt4). The boot still proceeds, because a repaired image is
-		// bootable and refusing would turn a recoverable restore into an
-		// outage. But the fact that A BACKUP CAME BACK DAMAGED is the leading
-		// indicator of 2026-08-15 and cannot be the thing we throw away: it is
-		// the only warning that arrives before the next restore of that image.
-		if repaired {
+		// A REPAIR is different and must page — but only a repair that a LIVE
+		// CAPTURE DOES NOT EXPLAIN. The original form of this branch paged on
+		// exit 1/2 alone, on the reasoning that the image came back from S3
+		// byte-identical so any correction meant damage. The measurement behind
+		// that (see fsckExt4) tested a quiesced filesystem and an fsfreeze that
+		// prep_snapshot does not actually perform; it never tested the case
+		// production runs. #596 stopped pausing the guest for a backup, so every
+		// backup is now captured from a filesystem still allocating and freeing,
+		// and ext4's lazily-maintained free-space counters come back stale in a
+		// way journal replay cannot reconcile — they are not journalled.
+		// e2fsck recomputes them and exits 1.
+		//
+		// The result on prod node-2-replacement was a gate that fired on 100% of
+		// its input: 20 alerts in 7 days across 20 DISTINCT sandboxes, ZERO
+		// clean, and every correction in the whole window was "Free blocks count
+		// wrong" or "Free inodes count wrong". An alert with no true negatives
+		// teaches its reader to ignore it, which is how the NEXT real one gets
+		// missed — and the real one is 2026-08-15, whose signature (deleted
+		// inodes, dangling directory entries, bitmap differences) lands in
+		// Structural and still pages here.
+		//
+		// The boot proceeds either way, because a corrected image is bootable and
+		// refusing would turn a recoverable restore into an outage.
+		if repaired && len(fsck.Structural) > 0 {
 			captureErr(fmt.Errorf("restore_from_backup: the restored rootfs was DAMAGED and e2fsck corrected it — "+
 				"the sandbox boots, but this backup image was not sound and the backup pipeline that produced it "+
-				"needs looking at: %s", fsckOut),
+				"needs looking at. Corrections a live capture does not explain: %s | full: %s",
+				strings.Join(fsck.Structural, " ~ "), fsckOut),
 				"restore-fsck-repaired", map[string]string{"sandbox": p.SandboxID, "host": hostID})
+		} else if repaired {
+			// Expected for a backup of a busy sandbox. Journal-only: it is the
+			// designed consequence of an unpaused backup, not an incident. It is
+			// still LOGGED, because "the gate ran and corrected bookkeeping" and
+			// "the gate did not run" must never look the same again.
+			log.Printf("[restore] %s: rootfs fsck corrected only free-space counters (live-capture artefact, "+
+				"no structural damage): %s", p.SandboxID, fsckOut)
 		} else {
 			log.Printf("[restore] %s: rootfs fsck clean", p.SandboxID)
 		}

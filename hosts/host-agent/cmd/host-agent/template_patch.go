@@ -118,9 +118,9 @@ func patchTemplateFiles(ctx context.Context, newTemplateID, sourceTemplateID, so
 	//    1/2=errors corrected (fine); 4=uncorrected, 8=operational, 16=usage all
 	//    fail. There is NO downstream resize2fs integrity gate here, so e2fsck IS
 	//    the check — anything past "corrected" must fail the patch.
-	// A correction here is the repair this step exists to make, so the
-	// "repaired" return is deliberately dropped — see fsckExt4.
-	if _, _, err := fsckExt4(rootfs); err != nil {
+	// A correction here is the repair this step exists to make, so the whole
+	// outcome is deliberately dropped — see fsckExt4.
+	if _, err := fsckExt4(rootfs); err != nil {
 		return nil, fmt.Errorf("template.patch: %w", err)
 	}
 
@@ -205,22 +205,127 @@ func assertStagedFileSize(path string) (int64, error) {
 //
 //	clean unmount .................................. exit 0
 //	image copied while mounted and DIRTY ........... exit 0 ("recovering journal")
-//	fsfreeze then copy (what prep_snapshot does) ... exit 0
+//	fsfreeze then copy ............................. exit 0
 //	scribbled inode table (the incident's shape) ... exit 1, 200 corrections
+//	image copied while the fs is ACTIVELY
+//	  allocating and freeing ....................... exit 1, free-count fixups
 //
-// Journal replay — the one benign path that could have made this routine —
-// exits 0. So exit 1/2 on a restored image is never normal.
-func fsckExt4(ext4Path string) (repaired bool, output string, err error) {
+// THE LAST ROW IS THE ONE THAT WAS MISSING, and it is the row production runs.
+//
+// The fsfreeze row also carried a false label: it read "fsfreeze then copy
+// (WHAT PREP_SNAPSHOT DOES)". prep_snapshot does not fsfreeze — doPrepSnapshot
+// (hosts/invm-agent) runs sync(2) then drop_caches, and `fsfreeze` appears
+// nowhere else in this repo. That distinction is the whole bug: ext4_freeze
+// commits the journal AND folds the free counters into the superblock, which is
+// exactly why that row measured exit 0 and exactly the step production never
+// performs. sync commits the journal and leaves the counters stale. So the row
+// that was believed to model production modelled the one operation that would
+// have made the gate safe.
+// "Mounted and DIRTY" was measured on a quiescent filesystem: the capture is a
+// coherent point in time, journal replay puts it right, exit 0 — reproduced.
+// A capture taken while the guest is still ALLOCATING AND FREEING is different.
+// ext4 keeps the superblock's free-block/free-inode summary lazily and does not
+// journal it the way it journals metadata blocks, so an image caught mid-flight
+// carries counters that no journal replay can reconcile; e2fsck recomputes them
+// and exits 1. Nothing is wrong with the image — the counters are advisory and
+// e2fsck has just corrected them — but the exit code is identical to the one
+// real corruption produces.
+//
+// That is not hypothetical. #596 deliberately stopped pausing the guest for a
+// backup, so EVERY backup is now taken from a live, actively-writing filesystem.
+// On prod node-2-replacement over 7 days: 20 restores reported "DAMAGED", ZERO
+// reported clean, and the only corrections in the whole window were 12 ×
+// "Free blocks count wrong" and 12 × "Free inodes count wrong". A gate that
+// fires on 100% of healthy input is not a gate.
+//
+// So the exit code alone cannot carry the verdict, and Structural is what the
+// caller must judge on: the corrections that are NOT explained by a live
+// capture. Reproduced both directions on a real ext4 image — a capture under
+// write load yields only the counter lines (4/4 runs), while a scribbled inode
+// yields "Deleted inode N has zero dtime", "Entry 'x' in /d has deleted/unused
+// inode N", and bitmap differences ALONGSIDE those counters, and still exits 1.
+func fsckExt4(ext4Path string) (fsckOutcome, error) {
 	cmd := exec.Command("e2fsck", "-fy", ext4Path)
 	out, cerr := cmd.CombinedOutput()
 	if cmd.ProcessState == nil {
-		return false, "", fmt.Errorf("e2fsck failed to run on %s: %w", ext4Path, cerr)
+		return fsckOutcome{}, fmt.Errorf("e2fsck failed to run on %s: %w", ext4Path, cerr)
 	}
 	code := cmd.ProcessState.ExitCode()
 	if code < 0 || code > 2 {
-		return false, "", fmt.Errorf("e2fsck exit=%d (uncorrected corruption / operational error) on %s: %s", code, ext4Path, truncateBytes(out, 400))
+		return fsckOutcome{}, fmt.Errorf("e2fsck exit=%d (uncorrected corruption / operational error) on %s: %s", code, ext4Path, truncateBytes(out, 400))
 	}
-	return code != 0, truncateBytes(out, 400), nil
+	o := fsckOutcome{Repaired: code != 0, Output: truncateBytes(out, 400)}
+	if o.Repaired {
+		// Classify against the FULL output, never the truncated copy: the bound
+		// exists so an alert cannot carry a whole fsck log, and classifying the
+		// truncated text would let a structural finding past simply by being the
+		// 401st byte.
+		o.Structural = structuralFsckFindings(string(out))
+	}
+	return o, nil
+}
+
+// fsckOutcome is what the restore gate has to know about an e2fsck run. The exit
+// code answers "was anything corrected"; only Structural answers "is this image
+// actually damaged", and those are not the same question on a filesystem that
+// was captured while running.
+type fsckOutcome struct {
+	Repaired   bool     // e2fsck exited 1 or 2 — something was corrected
+	Structural []string // corrections a live capture does NOT explain; empty means benign
+	Output     string   // bounded, for alert payloads and errorMessage
+}
+
+// benignFsckFix matches the corrections a crash-consistent capture of a BUSY
+// filesystem legitimately produces. These are summary counters that ext4
+// maintains lazily; e2fsck recomputes them from the bitmaps it just verified,
+// which is bookkeeping, not repair of damage.
+//
+// Deliberately narrow, and an ALLOWLIST rather than a denylist of known-bad
+// strings: an unrecognised correction is treated as structural and still pages.
+// A denylist would silently swallow the next corruption signature nobody has
+// seen yet, which is the failure mode this whole gate exists to prevent.
+var benignFsckFix = regexp.MustCompile(`^(` +
+	`Free blocks count wrong( for group #\d+)?\b` +
+	`|Free inodes count wrong( for group #\d+)?\b` +
+	`|Directories count wrong( for group #\d+)?\b` +
+	`|Padding at end of (inode|block) bitmap is not set\b` +
+	// An inode unlinked while still open at capture time is on the orphan list;
+	// replay processes that list and e2fsck reports the cleanup. It is the other
+	// artefact of capturing a running filesystem, and it says nothing about the
+	// image's soundness.
+	`|(Clearing|Truncating) orphaned inode \d+` +
+	`)`)
+
+// fsckNoiseLine matches e2fsck's own scaffolding — banners, pass headers, the
+// answer echo, and the final summary. Not findings, so not evidence either way.
+var fsckNoiseLine = regexp.MustCompile(`^(` +
+	`e2fsck \d|Pass \d|Fix\? |Clear\? |Yes\b|yes\b|\s*$` +
+	`|.*: \*+ FILE SYSTEM WAS MODIFIED \*+` +
+	`|.*: \d+/\d+ files \(|.*: recovering journal` +
+	`|.*: clean, \d+/\d+ files` +
+	`)`)
+
+// structuralFsckFindings returns the correction lines that a live capture does
+// not account for. Empty means every correction was summary-counter bookkeeping.
+//
+// The 2026-08-15 incident shows up here and must keep showing up here: a
+// scribbled inode table produces "Deleted inode N has zero dtime", "Entry 'f5'
+// in /dir1 has deleted/unused inode N" and "Inode bitmap differences", none of
+// which this allowlist matches.
+func structuralFsckFindings(full string) []string {
+	var found []string
+	for _, line := range strings.Split(full, "\n") {
+		l := strings.TrimSpace(line)
+		if l == "" || fsckNoiseLine.MatchString(l) || benignFsckFix.MatchString(l) {
+			continue
+		}
+		found = append(found, l)
+		if len(found) >= 20 {
+			// Enough to identify the failure; the host journal keeps the rest.
+			break
+		}
+	}
+	return found
 }
 
 var debugfsSizeRe = regexp.MustCompile(`Size:\s+(\d+)`)

@@ -29,11 +29,22 @@ package main
 //
 //	clean unmount ................................. exit 0
 //	image copied while mounted and DIRTY .......... exit 0 ("recovering journal")
-//	fsfreeze then copy (what prep_snapshot does) .. exit 0
+//	fsfreeze then copy ............................ exit 0
 //	scribbled inode table (the incident's shape) .. exit 1, 200 corrections
+//	copied while ACTIVELY allocating/freeing ...... exit 1, free-count fixups
 //
 // Journal replay was the one benign path that could have made exit 1 routine.
-// It exits 0. So on a restored image, 1/2 is never normal.
+// It exits 0 — still true, and reproduced.
+//
+// TWO THINGS WERE WRONG WITH THAT CONCLUSION anyway, and prod found both:
+// the fsfreeze row was labelled "what prep_snapshot does", and prep_snapshot
+// does NOT fsfreeze (it syncs — see doPrepSnapshot in the in-VM agent; fsfreeze
+// appears nowhere in this repo). ext4_freeze folds the free counters into the
+// superblock; sync does not. And "mounted and DIRTY" was measured on a
+// QUIESCENT filesystem. A capture taken while the guest is still allocating —
+// which, after #596 removed the backup pause, is every backup — exits 1 with
+// free-count fixups. On prod node-2-replacement: 20 restores, 20 distinct
+// sandboxes, 20 pages, ZERO clean.
 //
 // The boot still proceeds on a repair: a corrected image is bootable, and
 // refusing it would turn a recoverable restore into a failed-start — the
@@ -60,7 +71,8 @@ func TestARepairIsReportedAndACleanCheckIsNot(t *testing.T) {
 		{"2", true},
 	} {
 		fakeE2fsck(t, "echo 'Inode 393672 ref count is 2, should be 1.  Fix? yes'; exit "+tc.code)
-		repaired, out, err := fsckExt4("/tmp/whatever.ext4")
+		fsck, err := fsckExt4("/tmp/whatever.ext4")
+		repaired, out := fsck.Repaired, fsck.Output
 		if err != nil {
 			t.Fatalf("exit %s must still be accepted: %v", tc.code, err)
 		}
@@ -79,7 +91,8 @@ func TestTheOutputIsBoundedSoOneAlertCannotCarryAWholeFsckLog(t *testing.T) {
 	// e2fsck on a badly damaged image emits thousands of lines. That belongs in
 	// the host journal, not in an alert payload or an errorMessage column.
 	fakeE2fsck(t, "head -c 200000 /dev/zero | tr '\\0' 'x'; exit 1")
-	_, out, err := fsckExt4("/tmp/whatever.ext4")
+	fsck, err := fsckExt4("/tmp/whatever.ext4")
+	out := fsck.Output
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +107,8 @@ func TestARejectStillCarriesNoRepairClaim(t *testing.T) {
 	// Returning repaired=true here would page "we fixed it" about an image that
 	// is about to fail the restore.
 	fakeE2fsck(t, "echo 'Inode 12 is in use but has dtime set.  Fix? no'; exit 4")
-	repaired, out, err := fsckExt4("/tmp/whatever.ext4")
+	fsck, err := fsckExt4("/tmp/whatever.ext4")
+	repaired, out := fsck.Repaired, fsck.Output
 	if err == nil {
 		t.Fatal("exit 4 was accepted")
 	}
@@ -114,7 +128,8 @@ func TestSourceGuardARepairPagesAndACleanCheckOnlyLogs(t *testing.T) {
 	// someone reverts to `if err := fsckExt4(...)`.
 	src := restoreCaseSource(t)
 
-	if !strings.Contains(src, "repaired, fsckOut, ferr := fsckExt4(stagedRootfs)") {
+	if !strings.Contains(src, "fsck, ferr := fsckExt4(stagedRootfs)") ||
+		!strings.Contains(src, "fsck.Repaired") {
 		t.Fatal("the restore path no longer reads whether the rootfs was REPAIRED — a backup that came " +
 			"back damaged is silently corrected and booted, and nobody learns the backup pipeline is " +
 			"producing corrupt images")
@@ -190,7 +205,7 @@ func TestTemplatePatchDoesNotPageOnItsOwnRepair(t *testing.T) {
 		code.WriteByte('\n')
 	}
 	src := code.String()
-	if !strings.Contains(src, "if _, _, err := fsckExt4(rootfs); err != nil {") {
+	if !strings.Contains(src, "if _, err := fsckExt4(rootfs); err != nil {") {
 		t.Fatal("template.patch no longer drops the repaired flag explicitly — if it started reporting, " +
 			"every patched template would page on a repair it asked for")
 	}
