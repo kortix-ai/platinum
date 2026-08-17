@@ -1510,71 +1510,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         .filter(s => /^sbx_[A-Z0-9]+$/.test(s));
       if (dirs.length) {
         const arrLit = `{${dirs.join(',')}}`;
-        const keepRows = await db.execute(sql`
-          SELECT id FROM ${sandboxes}
-           WHERE id = ANY(${arrLit}::text[])
-             AND deleted_at IS NULL
-             AND (
-               -- normal case: dir belongs to a sandbox assigned to this host
-               (host_id = ${id} AND state NOT IN ('deleted')
-                -- ...EXCEPT an 'archived' row whose master copy is in S3. Its
-                -- jaildir is supposed to be gone (sandbox.archive removes it
-                -- after a successful upload), so one that still exists is a
-                -- leak: a restore extracted the ~40 GB dir, the boot failed,
-                -- the row fell back to 'archived', and nothing ever cleaned
-                -- up (3 such dirs on prod .121, 2026-07-25). Reaping is safe
-                -- and self-healing — a later /start re-fetches from S3, which
-                -- is exactly what an archived box does anyway. Gated on the
-                -- key actually existing, so a local-only archive is untouched.
-                AND NOT (state = 'archived' AND archive_s3_key IS NOT NULL))
-               -- migration in flight: keep the partial transfer alive on the
-               -- receiving host. host_id flips to target only AFTER step 3 of
-               -- migrateSandbox; without this clause the target's heartbeat
-               -- reaps the half-rsynced jaildir mid-transfer.
-               OR state = 'migrating'
-             )
-           UNION
-          SELECT id FROM ${sandboxes}
-           WHERE id = ANY(${arrLit}::text[])
-             AND host_id = ${id}
-             AND state IN ('deleted', 'failed-start')
-             AND deleted_at > NOW() - INTERVAL '30 minutes'
-           UNION
-          -- Phase 2 warm replica: protect the jail dir of any sandbox this
-          -- host has registered as a replica for. Without this clause the
-          -- reaper deletes the warm-cache rootfs + memory files on the next
-          -- heartbeat after warm_chunks lands and the cross-host migrate
-          -- fast path silently regresses to a cold S3 fetch on every resume.
-          SELECT sandbox_id AS id FROM sandbox_replicas
-           WHERE sandbox_id = ANY(${arrLit}::text[])
-             AND host_id    = ${id}
-           UNION
-          -- Phase 2 warm in flight: warm_chunks creates the jail dir BEFORE
-          -- the replica row exists (the row only lands after a successful
-          -- materialize). The 165 s disk write straddles a heartbeat tick;
-          -- without this clause the reaper deletes the half-materialized
-          -- rootfs.ext4.tmp mid-write — observed 2026-05-28, surfaces as
-          -- "cas.materialize rename: ... no such file or directory" and a
-          -- failed sandbox.warm_chunks row.
-          SELECT sandbox_id AS id FROM ${hostCommands}
-           WHERE sandbox_id = ANY(${arrLit}::text[])
-             AND host_id    = ${id}
-             AND op         = 'sandbox.warm_chunks'
-             AND status     IN ('pending', 'in_progress')
-           UNION
-          -- Unarchive in flight: tar is writing vms/<id>/ RIGHT NOW (p50 111 s,
-          -- max 1985 s on prod — several heartbeats wide). The archived-row
-          -- clause above would otherwise reap a half-extracted rootfs mid-write,
-          -- turning a slow restore into a corrupt one. Belt-and-braces: /start
-          -- flips the row to 'unarchiving' first, so this only matters if that
-          -- update is lost or rolled back.
-          SELECT sandbox_id AS id FROM ${hostCommands}
-           WHERE sandbox_id = ANY(${arrLit}::text[])
-             AND host_id    = ${id}
-             AND op         = 'sandbox.unarchive'
-             AND status     IN ('pending', 'in_progress')
-        `);
-        const keep = new Set((keepRows as any[]).map(r => r.id));
+        const keep = await keepableJailDirs(dirs, id);
         reapDisk = dirs.filter(d => !keep.has(d));
 
         // SNAPSHOTS ARE A DIFFERENT QUESTION, and answering it with reapDisk
@@ -3842,3 +3778,112 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     return c.json({ policies });
   });
+
+/**
+ * The jaildirs a host must KEEP, from the set it reported on disk.
+ *
+ * Extracted verbatim from the heartbeat so it can be tested against a real
+ * database instead of a copy — a reap decision that a test approximates is a
+ * reap decision nothing actually checks, and this query deletes multi-GB
+ * directories of customer data.
+ *
+ * Anything the host reported that is NOT in this set is reaped.
+ */
+export async function keepableJailDirs(dirs: string[], id: string): Promise<Set<string>> {
+  if (!dirs.length) return new Set();
+  const arrLit = `{${dirs.join(',')}}`;
+  const keepRows = await db.execute(sql`
+          SELECT id FROM ${sandboxes}
+           WHERE id = ANY(${arrLit}::text[])
+             AND deleted_at IS NULL
+             AND (
+               -- normal case: dir belongs to a sandbox assigned to this host
+               (host_id = ${id} AND state NOT IN ('deleted')
+                -- ...EXCEPT an 'archived' row whose master copy is in S3. Its
+                -- jaildir is supposed to be gone (sandbox.archive removes it
+                -- after a successful upload), so one that still exists is a
+                -- leak: a restore extracted the ~40 GB dir, the boot failed,
+                -- the row fell back to 'archived', and nothing ever cleaned
+                -- up (3 such dirs on prod .121, 2026-07-25). Reaping is safe
+                -- and self-healing — a later /start re-fetches from S3, which
+                -- is exactly what an archived box does anyway. Gated on the
+                -- key actually existing, so a local-only archive is untouched.
+                AND NOT (state = 'archived' AND archive_s3_key IS NOT NULL))
+               -- migration in flight: keep the partial transfer alive on the
+               -- receiving host. host_id flips to target only AFTER step 3 of
+               -- migrateSandbox; without this clause the target's heartbeat
+               -- reaps the half-rsynced jaildir mid-transfer.
+               OR state = 'migrating'
+             )
+           UNION
+          SELECT id FROM ${sandboxes}
+           WHERE id = ANY(${arrLit}::text[])
+             AND host_id = ${id}
+             AND state IN ('deleted', 'failed-start')
+             AND deleted_at > NOW() - INTERVAL '30 minutes'
+           UNION
+          -- Phase 2 warm replica: protect the jail dir of any sandbox this
+          -- host has registered as a replica for. Without this clause the
+          -- reaper deletes the warm-cache rootfs + memory files on the next
+          -- heartbeat after warm_chunks lands and the cross-host migrate
+          -- fast path silently regresses to a cold S3 fetch on every resume.
+          --
+          -- ...BUT ONLY WHILE A RESUME IS STILL POSSIBLE. This clause carried no
+          -- state filter at all, so a replica row pinned its jaildir FOREVER —
+          -- through archive, through delete, through the sandbox row being gone.
+          -- The owning-host clause above has excluded archived-with-S3 since
+          -- 2026-07-25; this one never did, and it is the same directory.
+          --
+          -- MEASURED on prod 2026-08-17, and it is most of the disk:
+          --
+          --   .124: 1016 stop-snap memory images = 3236 GiB allocated
+          --         857 of them (3.0 TiB) belong to sandboxes THIS HOST DOES NOT OWN
+          --         347 archived (1260 GiB) + 24 deleted (129 GiB) — 347/347 and
+          --         24/24 of those had a sandbox_replicas row on .124
+          --   fleet: 1137 replica rows for archived sandboxes, 68 for deleted,
+          --          pinning ~3.9 TiB against 5.4 TiB of headroom to the 85% valve
+          --
+          -- Reaping is safe for exactly the reason the owning-host clause gives:
+          -- an archived sandbox's master copy is in S3 and /start re-fetches it,
+          -- which is what an archived box does anyway. A deleted one never
+          -- resumes. And the only consumer of sandbox_replicas — the cross-host
+          -- resume picker in sandboxes.ts — already filters on the CURRENT
+          -- snap_version, so it cannot route to a copy this removes.
+          --
+          -- No 30-minute forensic grace here, unlike the deleted/failed-start
+          -- clause above: this is a warm COPY on a non-owning host, and the
+          -- owning host's master already carries that grace.
+          SELECT r.sandbox_id AS id FROM sandbox_replicas r
+           JOIN ${sandboxes} s ON s.id = r.sandbox_id
+           WHERE r.sandbox_id = ANY(${arrLit}::text[])
+             AND r.host_id    = ${id}
+             AND s.deleted_at IS NULL
+             AND NOT (s.state = 'archived' AND s.archive_s3_key IS NOT NULL)
+           UNION
+          -- Phase 2 warm in flight: warm_chunks creates the jail dir BEFORE
+          -- the replica row exists (the row only lands after a successful
+          -- materialize). The 165 s disk write straddles a heartbeat tick;
+          -- without this clause the reaper deletes the half-materialized
+          -- rootfs.ext4.tmp mid-write — observed 2026-05-28, surfaces as
+          -- "cas.materialize rename: ... no such file or directory" and a
+          -- failed sandbox.warm_chunks row.
+          SELECT sandbox_id AS id FROM ${hostCommands}
+           WHERE sandbox_id = ANY(${arrLit}::text[])
+             AND host_id    = ${id}
+             AND op         = 'sandbox.warm_chunks'
+             AND status     IN ('pending', 'in_progress')
+           UNION
+          -- Unarchive in flight: tar is writing vms/<id>/ RIGHT NOW (p50 111 s,
+          -- max 1985 s on prod — several heartbeats wide). The archived-row
+          -- clause above would otherwise reap a half-extracted rootfs mid-write,
+          -- turning a slow restore into a corrupt one. Belt-and-braces: /start
+          -- flips the row to 'unarchiving' first, so this only matters if that
+          -- update is lost or rolled back.
+          SELECT sandbox_id AS id FROM ${hostCommands}
+           WHERE sandbox_id = ANY(${arrLit}::text[])
+             AND host_id    = ${id}
+             AND op         = 'sandbox.unarchive'
+             AND status     IN ('pending', 'in_progress')
+        `);
+  return new Set((keepRows as any[]).map((r: any) => r.id));
+}

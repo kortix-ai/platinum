@@ -1,0 +1,157 @@
+// A warm replica outlived the thing it was a replica OF, and it was most of the disk.
+//
+// sandbox.warm_chunks materialises a sandbox's rootfs + guest RAM image into
+// vms/<id>/ on a host that does NOT own it, so a cross-host resume is a local
+// reflink instead of a ~190 s S3 fetch. The row it writes into sandbox_replicas
+// is what tells the heartbeat reaper "this jaildir is in use".
+//
+// That clause carried NO state filter, and nothing ever deleted the row — not
+// archive, not delete, not the tombstone sweep. The only DELETE against the
+// table in the whole repo was in a test. So the row, and the multi-GB directory
+// it protected, survived forever.
+//
+// MEASURED on prod 2026-08-17, and it is most of the disk:
+//
+//   .124: 1016 stop-snap memory images = 3236 GiB allocated
+//         857 of them (3.0 TiB) belong to sandboxes the host does NOT own
+//         347 archived (1260 GiB) + 24 deleted (129 GiB); 347/347 and 24/24
+//         of those had a sandbox_replicas row on .124
+//   fleet: 1137 replica rows for archived sandboxes, 68 for deleted,
+//          pinning ~3.9 TiB against 5.4 TiB of headroom to the 85% valve
+//
+// The owning-host clause has excluded archived-with-S3 since 2026-07-25. This
+// one never did, and it is the SAME directory — the classic shape: a guard
+// applied on one path and not the identical one beside it.
+//
+// Run this file on its own (CI: xargs -n1 bun test).
+
+import { test, expect, beforeAll, afterAll } from 'bun:test';
+import type postgres from 'postgres';
+import { readFileSync } from 'fs';
+import { join } from 'path';
+import { dbTest, intPg, DB_READY } from './test/integration';
+import { makeTemplate, makeHost, makeOrg, makeSandbox, cleanupOrg } from './test/factories';
+
+let pg: ReturnType<typeof postgres> | null = null;
+let orgId = '', tplId = '', ownerHost = '', replicaHost = '';
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  pg = intPg();
+  orgId = await makeOrg(pg);
+  tplId = await makeTemplate(pg);
+  ownerHost = await makeHost(pg, { state: 'ready' });
+  replicaHost = await makeHost(pg, { state: 'ready' });
+});
+
+afterAll(async () => {
+  if (!pg) return;
+  await pg`DELETE FROM sandbox_replicas WHERE host_id IN (${ownerHost}, ${replicaHost})`;
+  await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${orgId})`;
+  await pg`DELETE FROM sandboxes WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM templates WHERE id = ${tplId}`;
+  await pg`DELETE FROM hosts WHERE id IN (${ownerHost}, ${replicaHost})`;
+  await cleanupOrg(pg, orgId);
+  await pg.end();
+});
+
+/** A sandbox owned by ownerHost, with a warm replica registered on replicaHost. */
+async function warmed(o: { state: string; s3Key?: string | null; deleted?: boolean }): Promise<string> {
+  const id = await makeSandbox(pg!, { orgId, templateId: tplId, hostId: ownerHost }, { state: o.state });
+  await pg!`UPDATE sandboxes
+               SET state = ${o.state},
+                   archive_s3_key = ${o.s3Key ?? null},
+                   deleted_at = ${o.deleted ? pg!`now()` : null}
+             WHERE id = ${id}`;
+  await pg!`INSERT INTO sandbox_replicas (sandbox_id, host_id, snap_version)
+            VALUES (${id}, ${replicaHost}, 1)
+            ON CONFLICT DO NOTHING`;
+  return id;
+}
+
+/** The reap decision for replicaHost, exactly as the heartbeat computes it. */
+async function reapedOnReplicaHost(ids: string[]): Promise<Set<string>> {
+  const { keepableJailDirs } = await import('./api/hosts');
+  const keep = await keepableJailDirs(ids, replicaHost);
+  return new Set(ids.filter((d) => !keep.has(d)));
+}
+
+dbTest('an ARCHIVED sandbox no longer pins its warm copy on another host', async () => {
+  // The 1260 GiB case on .124. Its master is in S3, /start re-fetches it —
+  // exactly what an archived box does anyway.
+  const id = await warmed({ state: 'archived', s3Key: 'prod/archives/x.tar.zst' });
+  expect(await reapedOnReplicaHost([id])).toContain(id);
+});
+
+dbTest('a DELETED sandbox no longer pins its warm copy', async () => {
+  // 129 GiB on .124. Nothing will ever resume it.
+  const id = await warmed({ state: 'stopped', deleted: true });
+  expect(await reapedOnReplicaHost([id])).toContain(id);
+});
+
+dbTest('a STOPPED sandbox still keeps its warm copy — this is the fast path, not a leak', async () => {
+  // The other side, and the one that makes this a fix rather than a purge.
+  // 1354 replica rows fleet-wide are stopped sandboxes; reaping those would
+  // silently turn every cross-host resume back into a ~190 s cold S3 fetch.
+  const id = await warmed({ state: 'stopped' });
+  expect(await reapedOnReplicaHost([id])).not.toContain(id);
+});
+
+dbTest('a LOCAL-ONLY archive (no S3 key) keeps its warm copy', async () => {
+  // Gated on archive_s3_key existing, mirroring the owning-host clause. Without
+  // a master in S3 the local copy is the only copy and reaping it is data loss.
+  const id = await warmed({ state: 'archived', s3Key: null });
+  expect(await reapedOnReplicaHost([id])).not.toContain(id);
+});
+
+dbTest('a RUNNING sandbox keeps its warm copy', async () => {
+  const id = await warmed({ state: 'running' });
+  expect(await reapedOnReplicaHost([id])).not.toContain(id);
+});
+
+dbTest('the reconciler releases orphaned replica claims, and only those', async () => {
+  // The row itself, not just the reap decision. Two reasons the reap fix does
+  // not cover: the table grows without bound, and a row claiming a warm copy
+  // that has just been reaped is a LIE the cross-host resume picker reads — it
+  // would route to a host with no local copy and fall back to the cold path.
+  const arch = await warmed({ state: 'archived', s3Key: 'prod/archives/y.tar.zst' });
+  const del = await warmed({ state: 'stopped', deleted: true });
+  const keep = await warmed({ state: 'stopped' });
+  const local = await warmed({ state: 'archived', s3Key: null });
+
+  const { reconcileOrphanedReplicas } = await import('./reconciler');
+  await reconcileOrphanedReplicas();
+
+  const left = new Set((await pg!`SELECT sandbox_id FROM sandbox_replicas
+                                   WHERE sandbox_id IN (${arch}, ${del}, ${keep}, ${local})`)
+    .map((r: any) => r.sandbox_id));
+  expect(left.has(arch), 'archived-with-S3 claim must be released').toBe(false);
+  expect(left.has(del), 'deleted claim must be released').toBe(false);
+  expect(left.has(keep), 'a stopped sandbox keeps its warm copy').toBe(true);
+  expect(left.has(local), 'a local-only archive keeps its warm copy').toBe(true);
+});
+
+// ── source contract ─────────────────────────────────────────────────────────
+
+test('the reap clause filters replica state — not just the owning-host clause', () => {
+  // Every behavioural test above would still pass if someone re-added an
+  // unfiltered `SELECT sandbox_id FROM sandbox_replicas` as a SECOND union arm.
+  // Pin the shape: no unqualified replica select may survive.
+  const src = readFileSync(join(import.meta.dir, 'api', 'hosts.ts'), 'utf8')
+    .split('\n').filter((l) => !l.trim().startsWith('--') && !l.trim().startsWith('//')).join('\n');
+  const i = src.indexOf('FROM sandbox_replicas');
+  expect(i, 'the warm-replica keep clause is gone entirely — warm copies would be reaped mid-use').toBeGreaterThan(-1);
+  const clause = src.slice(i, i + 400);
+  expect(clause, 'the replica clause no longer excludes deleted sandboxes').toContain('s.deleted_at IS NULL');
+  expect(clause, 'the replica clause no longer excludes archived-with-S3 sandboxes')
+    .toMatch(/NOT \(s\.state = 'archived' AND s\.archive_s3_key IS NOT NULL\)/);
+});
+
+test('the orphaned-replica sweep is actually wired into the reconciler loop', () => {
+  // It exists and is exported, so every test above passes even if nothing calls
+  // it — the #667 shape. Assert the call site.
+  const src = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8')
+    .split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
+  expect(src, 'reconcileOrphanedReplicas is defined but never invoked — the rows would grow forever')
+    .toContain('await reconcileOrphanedReplicas();');
+});

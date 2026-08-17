@@ -30,7 +30,7 @@
 // Reserved control-loop pool: the reconciler is the loop whose delay turns a
 // request flood into 'hosts lost'. It must never queue behind request traffic.
 import { dbControl as db } from './db/client';
-import { sandboxes, hostCommands, volumes, hosts, auditEvents } from './db/schema';
+import { sandboxes, hostCommands, volumes, hosts, auditEvents, sandboxReplicas } from './db/schema';
 import { sql, eq, and, type SQL } from 'drizzle-orm';
 import { regionScope } from './regionSql';
 import { myDatacenters, normalizeToPublicRegion } from './regions';
@@ -982,6 +982,12 @@ async function cycle(): Promise<void> {
   //     that failed leaves the box's only good copy in S3; 'archived' is what it
   //     functionally is, and a later /start re-unarchives from S3 (see sandboxes.ts).
   await reconcileDriftedTombstones();
+
+  // (f2) ORPHANED WARM REPLICAS. A sandbox_replicas row pins a multi-GB jaildir
+  // on a host that does not own the sandbox, and nothing ever removed one. On
+  // 2026-08-17 that was 1137 rows for archived sandboxes and 68 for deleted
+  // ones, holding ~3.9 TiB of the 5.4 TiB we had left before the 85% valve.
+  await reconcileOrphanedReplicas();
 
   // (g) DUPLICATE GUEST IP guard. Two live VMs on one host booted with the same
   // 10.42.x.y ARP-fight: DNS keeps working (a short UDP round trip to the
@@ -3750,6 +3756,51 @@ export async function reconcileStuckArchive(): Promise<void> {
 // 'no api.sock'/'not running' cmd_failed) or booted with the wrong local bytes
 // (an archived-only box does a plain start → 'read stop-meta: no such file').
 // Idempotent, cheap, and narrowly scoped to the two proven drift signatures.
+// A warm replica outlives the thing it is a replica OF, and it is most of the disk.
+//
+// sandbox.warm_chunks materialises a sandbox's rootfs + guest RAM image into
+// vms/<id>/ on a host that does NOT own it, so a cross-host resume is a local
+// reflink instead of a ~190 s S3 fetch. The row it writes into sandbox_replicas
+// is what tells the heartbeat reaper "this jaildir is in use".
+//
+// Nothing ever deleted that row. Not archive, not delete, not the tombstone
+// sweep — the only DELETE against this table in the whole repo was in a test.
+// So the row, and the multi-GB directory it protects, survived forever.
+//
+// MEASURED on prod 2026-08-17:
+//
+//   .124: 1016 stop-snap memory images = 3236 GiB allocated, of which 857
+//         (3.0 TiB) belong to sandboxes the host does not own
+//   fleet: 1137 replica rows for ARCHIVED sandboxes, 68 for DELETED ones,
+//          pinning ~3.9 TiB — against 5.4 TiB of headroom to the 85% valve,
+//          i.e. 74% of everything we had left
+//
+// The reap query in hosts.ts now refuses to protect these, which stops the
+// bleeding and lets the host reclaim the directories. This sweep removes the
+// rows themselves, for two reasons that the reap fix alone does not cover:
+// the table would otherwise grow without bound, and a row claiming a warm copy
+// that has just been reaped is a LIE the cross-host resume picker would read —
+// it would route a resume to a host with no local copy and silently fall back
+// to the cold path it exists to avoid.
+//
+// Safe by the same argument the reaper uses: an archived sandbox's master copy
+// is in S3 and /start re-fetches it; a deleted one never resumes. Gated on
+// archive_s3_key actually existing, so a local-only archive keeps its replicas.
+export async function reconcileOrphanedReplicas(): Promise<void> {
+  const gone = await db.execute(sql`
+    DELETE FROM ${sandboxReplicas} r
+     USING ${sandboxes} s
+     WHERE s.id = r.sandbox_id
+       AND (s.deleted_at IS NOT NULL
+            OR (s.state = 'archived' AND s.archive_s3_key IS NOT NULL))
+    RETURNING r.sandbox_id, r.host_id
+  `) as any[];
+  if (gone.length) {
+    console.log(`[reconciler] released ${gone.length} warm-replica claim(s) on archived/deleted sandboxes — ` +
+      `their jaildirs are now reapable`);
+  }
+}
+
 async function reconcileDriftedTombstones(): Promise<void> {
   // deleted_at set but state is still a live/transitional one → finalize to
   // 'deleted' and re-enqueue the host delete so on-disk homes are purged. A
