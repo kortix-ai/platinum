@@ -4958,6 +4958,49 @@ func trackVM(sandboxID string, v *vmEntry) {
 // jaildir or ch-remote: if a hypervisor is alive, its --cmdline still carries the
 // pt_ip it booted with. Reserving from that makes the pool correct even for VMs
 // recovery cannot otherwise rebuild.
+//
+// EXCEPT THAT SENTENCE IS ONLY TRUE OF A COLD BOOT, and that is this function's
+// defect. `--cmdline` is the GUEST KERNEL command line; a VM restored from a
+// snapshot never gets one, because its kernel is already running inside the
+// restored memory image. So every RESUMED VM is invisible to a scan that keys
+// on pt_ip — and on this fleet resume is the common path, not the rare one.
+//
+// MEASURED on prod 2026-08-17, right after a host roll:
+//
+//	host    live CH procs   IPs this scan reserved
+//	.121         42                  36
+//	.124         40                  36
+//	.125          6                   1
+//
+// and read directly off .125's /proc: 5 hypervisors alive, 2 carrying pt_ip,
+// 3 with no --cmdline at all. The guard then logged "reserved 1 in-use guest
+// IP(s)", a number that reads exactly like success.
+//
+// WHY THAT IS THE DUPLICATE-IP BUG AND NOT A COSMETIC GAP. This scan does not
+// only reserve; it populates liveHeldIP, which is the ONLY thing that stops
+// reserveIPsFromStoppedSnaps recording a stopped owner for an address a live VM
+// is sitting on. Miss a resumed VM here and the chain completes itself:
+// stoppedIPOwner gains a claim on a live address, reclaimGuestIP takes its
+// "this is being held FOR me" branch, finds holder == "" because recovery could
+// not rebuild that VM either, and hands out an address already in use. Two VMs,
+// one address: DNS resolves, TCP dies, the user reads it as "no internet", and
+// the control plane's healer resolves it by STOPPING a live customer sandbox.
+// That is 2026-08-04 (10.42.1.2) and 2026-08-11 (10.42.1.188), both "after a
+// host roll", and the tell is in the logs — .125 ignored ZERO stale claims on
+// live addresses because it only knew about one live address to ignore them
+// against.
+//
+// THE FALLBACK USES A GROUND TRUTH THAT SURVIVES RESUME. Every hypervisor,
+// cold-booted or restored, carries --api-socket <dataRoot>/vms/<sandboxID>/
+// api.sock; reaper.go already maps a socket back to a sandbox that way. The
+// vmdir it names still holds stop-snap/stop-meta.json, and its "ip" is the
+// address the VM resumed onto — the same file reserveIPsFromStoppedSnaps
+// already trusts for exactly this purpose.
+//
+// AND WHAT IS STILL UNRESOLVED IS NOW LOUD. A live hypervisor whose address we
+// cannot determine by either route is precisely the condition that mints a
+// duplicate, and the old log had no way to say so — it reported what it found
+// and never what it missed.
 func reserveIPsFromLiveCH() {
 	ents, err := os.ReadDir("/proc")
 	if err != nil {
@@ -4967,7 +5010,7 @@ func reserveIPsFromLiveCH() {
 			"a new sandbox may collide with a running one", err)
 		return
 	}
-	reserved := 0
+	reserved, viaMeta, unresolved := 0, 0, 0
 	for _, e := range ents {
 		if _, err := strconv.Atoi(e.Name()); err != nil {
 			continue
@@ -4983,10 +5026,24 @@ func reserveIPsFromLiveCH() {
 		}
 		_, ip := recovery.ParseCHArgvTapIP(raw)
 		if ip == "" {
-			continue
+			// Resumed VM: no guest kernel cmdline, so no pt_ip. Ask the vmdir
+			// its --api-socket names.
+			if sid := chSandboxIDFromArgv(fields); sid != "" {
+				if metaIP := ipFromStopMeta(filepath.Join(dataRoot, "vms", sid)); metaIP != "" {
+					ip = metaIP
+					viaMeta++
+				}
+			}
 		}
 		oct, ok := recovery.IPOct(ip)
-		if !ok {
+		if ip == "" || !ok {
+			// Neither route produced a pool address for a hypervisor that is
+			// ALIVE. Its address is now allocatable, which is how a duplicate
+			// starts; say so rather than counting it as nothing.
+			unresolved++
+			log.Printf("[host-agent] WARNING: live cloud-hypervisor pid %s has no resolvable guest IP "+
+				"(no pt_ip on its cmdline, no usable stop-meta) — its address stays in the free pool and "+
+				"may be handed to a second VM", e.Name())
 			continue
 		}
 		ipMu.Lock()
@@ -5002,7 +5059,48 @@ func reserveIPsFromLiveCH() {
 		liveHeldIP[oct] = struct{}{}
 		ipMu.Unlock()
 	}
-	log.Printf("[host-agent] reserved %d in-use guest IP(s) from live hypervisors before recovery", reserved)
+	log.Printf("[host-agent] reserved %d in-use guest IP(s) from live hypervisors before recovery "+
+		"(%d resolved from stop-meta because the VM was RESUMED and has no pt_ip; %d live hypervisor(s) "+
+		"UNRESOLVED)", reserved, viaMeta, unresolved)
+	if unresolved > 0 {
+		captureErr(fmt.Errorf("%d live cloud-hypervisor process(es) have no resolvable guest IP after recovery; "+
+			"their addresses remain allocatable and a second VM may be handed one (duplicate guest IP: DNS "+
+			"resolves, TCP dies)", unresolved),
+			"ip-reserve-unresolved", map[string]string{"host": hostID, "unresolved": strconv.Itoa(unresolved)})
+	}
+}
+
+// chSandboxIDFromArgv returns the sandbox a live hypervisor belongs to, read
+// from --api-socket <dataRoot>/vms/<sandboxID>/api.sock. Same mapping reaper.go
+// uses; it is the one identifier a RESUMED VM still carries, since it is a host
+// path CH was launched with rather than anything handed to the guest.
+func chSandboxIDFromArgv(fields []string) string {
+	for i, f := range fields {
+		if f == "--api-socket" && i+1 < len(fields) {
+			parts := strings.Split(fields[i+1], "/")
+			if len(parts) >= 2 {
+				return parts[len(parts)-2]
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
+// ipFromStopMeta returns the guest address recorded in a vmdir's
+// stop-snap/stop-meta.json, or "" if there is nothing readable there. For a
+// RESUMED VM this is the address it came back on: loadAndResume reuses the
+// stop-meta's ip/mac/tap verbatim rather than allocating a new one.
+func ipFromStopMeta(jailDir string) string {
+	b, err := os.ReadFile(filepath.Join(jailDir, "stop-snap", "stop-meta.json"))
+	if err != nil {
+		return ""
+	}
+	var prev stopSnapMeta
+	if json.Unmarshal(b, &prev) != nil {
+		return ""
+	}
+	return prev.IP
 }
 
 // reserveIPsFromStoppedSnaps reserves the guest address of every STOPPED but
