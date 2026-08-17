@@ -41,9 +41,26 @@ dbTest('every check executes against real Postgres', async () => {
   expect(g.total).toBeGreaterThan(0);
 });
 
+// Two metrics are INVERTED: they count headroom rather than badness, so their
+// alert fires when they go DOWN and their "check could not answer" value must
+// therefore be +Infinity, not 0. Zero on an inverted metric would mean "no
+// capacity at all" and page catastrophically on a run that measured nothing —
+// which is precisely the trap diskDaysToValve was caught in before shipping.
+//
+// They are named here rather than the assertion being loosened for everyone:
+// every OTHER metric must still be finite, and a new metric that quietly starts
+// returning Infinity has to be added to this list deliberately.
+const INVERTED_METRICS = new Set(['fleetSlots', 'diskDaysToValve']);
+
 dbTest('every metric comes back a finite number', async () => {
   const g = await gather(pg!, readConfig({}));
   for (const [k, v] of Object.entries(g.metrics)) {
+    if (INVERTED_METRICS.has(k)) {
+      // Infinity is the legitimate "not known" reading; NaN and undefined are not.
+      expect(typeof v === 'number' && !Number.isNaN(v), `inverted metric ${k} must be a number`).toBe(true);
+      expect(v as number, `inverted metric ${k} must never go negative`).toBeGreaterThanOrEqual(0);
+      continue;
+    }
     expect(Number.isFinite(v as number), `metric ${k} must be numeric`).toBe(true);
     expect(v as number).toBeGreaterThanOrEqual(0);
   }
