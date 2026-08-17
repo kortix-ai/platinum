@@ -90,10 +90,24 @@ if [ "$1" = -J ]; then
 fi
 if [ "$1" = -ndo ]; then
   col="$2"
+  # SIZE is the one column whose UNITS depend on the flags: real lsblk prints
+  # "953.9G" unless it is given -b, and the plan the on-box check compares
+  # against carries bytes. This shim reproduces that difference exactly,
+  # because collapsing it is what hid the bug on every real box.
+  bytes=0
+  for arg in "$@"; do
+    [ "$arg" = -b ] && bytes=1
+  done
   case "$col" in
     SERIAL) printf '%s\n' "${PT_TEST_DEV_SERIAL:-}" ;;
     WWN) printf '%s\n' "${PT_TEST_DEV_WWN:-}" ;;
-    SIZE) printf '%s\n' "${PT_TEST_DEV_SIZE:-}" ;;
+    SIZE)
+      if [ "$bytes" = 1 ]; then
+        printf '%s\n' "${PT_TEST_DEV_SIZE:-}"
+      else
+        printf '%s\n' "${PT_TEST_DEV_SIZE_HUMAN:-953.9G}"
+      fi
+      ;;
     MODEL) printf '%s\n' "${PT_TEST_DEV_MODEL:-}" ;;
     ROTA) printf '%s\n' "${PT_TEST_DEV_ROTA:-0}" ;;
     FSTYPE) printf '%s\n' "${PT_TEST_DEV_FSTYPE:-}" ;;
@@ -102,6 +116,46 @@ if [ "$1" = -ndo ]; then
   exit 0
 fi
 exit 1
+SH
+
+cat > "$TMP/bin/runuser" <<'SH'
+#!/usr/bin/env bash
+# `runuser -u USER -- test -x PATH` and `-- test -w PATH`, the only two shapes
+# the installer uses. PT_TEST_UNTRAVERSABLE names a directory the service user
+# cannot traverse; exactly like a real 0750 directory, that also makes every
+# path underneath it unreachable, which is what makes the blocker (rather than
+# the data root) the interesting thing to report.
+[ "$1" = -u ] || exit 2
+shift 2
+[ "$1" = -- ] && shift
+[ "$1" = test ] || exit 2
+path="${3:-}"
+blocked="${PT_TEST_UNTRAVERSABLE:-}"
+if [ -n "$blocked" ]; then
+  case "$path" in
+    "$blocked"|"$blocked"/*) exit 1 ;;
+  esac
+fi
+exit 0
+SH
+
+cat > "$TMP/bin/curl" <<SH
+#!/usr/bin/env bash
+# Records the body of every request the installer posts, so a test can assert
+# what actually reached the control plane (and keeps the suite off the
+# network). Always succeeds: post_stage is best-effort by design.
+body=''
+while [ \$# -gt 0 ]; do
+  case "\$1" in
+    --data-binary) body="\${2#@}"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ -n "\$body" ] && [ -f "\$body" ]; then
+  cat "\$body" >> '$TMP/curl-bodies'
+  printf '\n' >> '$TMP/curl-bodies'
+fi
+exit 0
 SH
 
 cat > "$TMP/bin/ip" <<'SH'
@@ -470,6 +524,88 @@ assert not any(m.startswith('/snap') for m in by_mount), 'a snap mount leaked in
 print('filesystems inventory shape OK')
 "
 
+# ── findmnt -J returns a TREE, not a flat list: every mount other than / hangs
+# off some other entry's children. Iterating only the top level saw ONE entry
+# on a real box (top-level = 1, children of [0] = 5), so /boot and /boot/efi
+# were mounted and never reported, and a dedicated /data could never be
+# offered to the admin — the control plane refuses to plan against a mount it
+# was never told about. ─────────────────────────────────────────────────────
+cat > "$TMP/findmnt-tree-fixture.json" <<'JSON'
+{"filesystems":[
+  {"target":"/","fstype":"ext4","size":600000000000,"avail":50000000000,"options":"rw,relatime",
+   "children":[
+     {"target":"/boot","fstype":"ext4","size":2000000000,"avail":1500000000,"options":"rw,relatime",
+      "children":[
+        {"target":"/boot/efi","fstype":"vfat","size":1000000000,"avail":900000000,"options":"rw,relatime"}
+      ]},
+     {"target":"/data","fstype":"xfs","size":900000000000,"avail":880000000000,"options":"rw,noatime"},
+     {"target":"/data-ro","fstype":"ext4","size":200000000000,"avail":100000000000,"options":"ro,relatime"},
+     {"target":"/run","fstype":"tmpfs","size":8000000000,"avail":8000000000,"options":"rw,nosuid",
+      "children":[
+        {"target":"/run/lock","fstype":"tmpfs","size":5000000,"avail":5000000,"options":"rw"},
+        {"target":"/run/real","fstype":"ext4","size":300000000000,"avail":200000000000,"options":"rw,relatime"}
+      ]},
+     {"target":"/snap/core/1","fstype":"squashfs","size":100000000,"avail":0,"options":"ro"},
+     {"target":"/dev/hugepages","fstype":"hugetlbfs","size":0,"avail":0,"options":"rw,relatime"}
+   ]}
+]}
+JSON
+INSTALL_TEMP_DIR="$TMP/inv-tree-work"
+mkdir -p "$INSTALL_TEMP_DIR"
+PT_TEST_LSBLK_JSON="$TMP/lsblk-fixture.json" PT_TEST_IP_JSON="$TMP/ip-fixture.json" \
+  PT_TEST_FINDMNT_JSON="$TMP/findmnt-tree-fixture.json" \
+  build_inventory_json "$TMP/inventory-tree.json"
+python3 -c "
+import json
+d = json.load(open('$TMP/inventory-tree.json'))
+by_mount = {f['mount']: f for f in d['filesystems']}
+assert '/boot' in by_mount, ('nested /boot was never reported: findmnt tree not recursed', by_mount)
+assert '/boot/efi' in by_mount, ('nested /boot/efi was never reported', by_mount)
+assert '/data' in by_mount, ('a dedicated data mount was never reported, so it can never be planned against', by_mount)
+assert by_mount['/data']['avail_bytes'] == 880000000000, by_mount['/data']
+assert by_mount['/data']['is_root'] is False
+assert by_mount['/']['is_root'] is True
+assert by_mount['/data-ro']['read_only'] is True
+assert by_mount['/boot/efi']['fstype'] == 'vfat', by_mount['/boot/efi']
+# the existing pseudo/snap filtering has to keep working now that it is
+# reached at all — it was dead code while nothing below the top level was
+# ever visited
+assert '/run' not in by_mount, 'a nested tmpfs leaked into the inventory'
+assert '/run/lock' not in by_mount, 'a tmpfs under a tmpfs leaked into the inventory'
+assert not any(m.startswith('/snap') for m in by_mount), 'a nested snap mount leaked into the inventory'
+# a real filesystem underneath a skipped one is unusual but must not be
+# dropped just because its parent was
+assert '/run/real' in by_mount, 'recursion stopped at a filtered parent'
+# hugetlbfs came back from a real box as a selectable 0-byte filesystem;
+# kernel bookkeeping mounts are never a place to put a cache.
+assert '/dev/hugepages' not in by_mount, 'a kernel pseudo filesystem (hugetlbfs) leaked into the inventory'
+print('filesystems tree recursion OK')
+"
+
+# the control-plane schema caps this array at 32; deeper trees are truncated,
+# not sent long
+python3 -c "
+import json
+node = {'target': '/deep/0', 'fstype': 'ext4', 'size': 1, 'avail': 1, 'options': 'rw'}
+root = node
+for i in range(1, 40):
+    child = {'target': '/deep/%d' % i, 'fstype': 'ext4', 'size': 1, 'avail': 1, 'options': 'rw'}
+    node['children'] = [child]
+    node = child
+json.dump({'filesystems': [root]}, open('$TMP/findmnt-deep-fixture.json', 'w'))
+"
+INSTALL_TEMP_DIR="$TMP/inv-deep-work"
+mkdir -p "$INSTALL_TEMP_DIR"
+PT_TEST_LSBLK_JSON="$TMP/lsblk-fixture.json" PT_TEST_IP_JSON="$TMP/ip-fixture.json" \
+  PT_TEST_FINDMNT_JSON="$TMP/findmnt-deep-fixture.json" \
+  build_inventory_json "$TMP/inventory-deep.json"
+python3 -c "
+import json
+d = json.load(open('$TMP/inventory-deep.json'))
+assert len(d['filesystems']) == 32, len(d['filesystems'])
+print('filesystems cap OK')
+"
+
 # ── extract_plan_fields: the target_kind discriminated union ───────────────
 # Absent target_kind still means device (every plan minted before this field
 # existed, and the admin panel's "format a whole disk" path).
@@ -690,5 +826,153 @@ runner_install_line="$(grep -nF 'install -m 0755 -o root -g root "${BASH_SOURCE[
 if [ "$runner_mkdir_line" -ge "$runner_install_line" ]; then
   fail 'ENROLL_RUNNER_DEST directory must be created before the runner is installed into it'
 fi
+
+# ── device-mode size check: the inventory is gathered in bytes (`lsblk -J -b`)
+# and the approved plan carries those bytes, so the on-box re-read has to be
+# bytes too. Without -b lsblk prints "953.9G", which string-compares equal to
+# 1024209543168 exactly never: size_match was 0 on EVERY box and
+# assert_fields_match_plan refused every device plan with a size error that
+# had nothing to do with the disk. ──────────────────────────────────────────
+[ "$(PT_TEST_DEV_SIZE=1024209543168 lsblk -ndo SIZE -b /dev/fake-disk)" = 1024209543168 ] \
+  || fail 'lsblk shim does not report bytes for -b (the fixture itself is wrong)'
+[ "$(PT_TEST_DEV_SIZE=1024209543168 lsblk -ndo SIZE /dev/fake-disk)" = 1024209543168 ] \
+  && fail 'lsblk shim reports bytes without -b, so it cannot catch the unit mismatch'
+python3 - "$SCRIPT" <<'PY'
+import re, sys
+src = open(sys.argv[1], encoding='utf-8').read()
+size_calls = [c for c in re.findall(r'lsblk_field\((.*?)\)', src) if 'SIZE' in c]
+assert size_calls, 'no on-box lsblk SIZE read found in gather_device_facts'
+for call in size_calls:
+    assert "'-b'" in call, (
+        'on-box device size is re-read in human-readable units and then compared '
+        'against the plan\'s byte count: lsblk_field(%s)' % call)
+# and nothing else may reintroduce the same mismatch: any lsblk/findmnt read
+# that asks for a size-bearing column must ask for it in bytes
+for m in re.finditer(r'^\s*(?:lsblk|findmnt)\b[^\n|>]*', src, re.M):
+    inv = m.group(0)
+    if re.search(r'\b(SIZE|AVAIL)\b', inv) and ' -b' not in inv:
+        raise AssertionError('size-bearing read without -b: %s' % inv.strip())
+print('byte-unit size reads OK')
+PY
+
+# guard order: an OS disk must be refused for being an OS disk. Running the
+# fingerprint comparison first reported it as a size/serial mismatch instead,
+# which sends the operator looking for a swapped disk.
+# (|| true throughout: a missing match must reach its own fail message, not
+# die silently on pipefail)
+os_disk_guard_line="$(grep -nF 'assert_not_os_disk "$IS_OS_DISK"' "$SCRIPT" | tail -1 | cut -d: -f1 || true)"
+fields_guard_line="$(grep -nF 'assert_fields_match_plan "$SERIAL_MATCH"' "$SCRIPT" | tail -1 | cut -d: -f1 || true)"
+[ -n "$os_disk_guard_line" ] && [ -n "$fields_guard_line" ] \
+  || fail 'the device guards are no longer where the ordering check can find them'
+if [ "$os_disk_guard_line" -ge "$fields_guard_line" ]; then
+  fail 'assert_not_os_disk must run before assert_fields_match_plan, so an OS disk is refused for being the OS disk'
+fi
+
+# ── a token that dies mid-poll: the plan endpoint answers 409 once it has
+# been consumed or expired. Falling through to the retry branch cost the
+# operator the full 60-minute timeout before the box said anything. ─────────
+poll_case_line="$(grep -nE '^ *401\|403(\|409)?\)' "$SCRIPT" | tail -1 || true)"
+grep -Fq '409' <<<"$poll_case_line" \
+  || fail 'poll_plan still treats a 409 (token consumed/expired mid-poll) as "keep waiting"'
+
+# ── phase-2 failures have to reach the admin panel. enroll_apply_cleanup used
+# to rm -rf the temp dir FIRST, and the token it needs to authenticate the
+# failure tick lives inside that temp dir — so the `-s` test was always false
+# and failed=1 was never posted. Observed live: enrollment died and the panel
+# showed state=installing / install_stage "generating tls key" forever. ─────
+: > "$TMP/curl-bodies"
+INSTALL_TEMP_DIR="$TMP/cleanup-work"
+mkdir -p "$INSTALL_TEMP_DIR"
+printf 'ctok_cleanuptest1\n' > "$INSTALL_TEMP_DIR/token"
+ENROLL_CURRENT_TOKEN_FILE="$INSTALL_TEMP_DIR/token"
+ENROLL_LAST_STAGE='generating tls key'
+CONTROL_PLANE_URL='https://api.example.test'
+(
+  set +e
+  false
+  enroll_apply_cleanup
+  exit 0
+) >/dev/null || fail 'enroll_apply_cleanup itself blew up'
+grep -Fq '"failed": true' "$TMP/curl-bodies" \
+  || fail 'a failed phase-2 apply posted no failed=1 stage tick — the node stays "installing" in the panel forever'
+grep -Fq 'generating tls key' "$TMP/curl-bodies" \
+  || fail 'the failure tick did not carry the stage the install actually died on'
+grep -Fq 'journalctl -u platinum-cache-enroll' "$TMP/curl-bodies" \
+  || fail 'the failure tick did not carry the detail pointing at the journal'
+[ ! -d "$INSTALL_TEMP_DIR" ] \
+  || fail 'enroll_apply_cleanup reported the failure but stopped cleaning up the temp dir'
+
+# a clean exit must stay silent: no failure tick on status 0
+: > "$TMP/curl-bodies"
+INSTALL_TEMP_DIR="$TMP/cleanup-ok-work"
+mkdir -p "$INSTALL_TEMP_DIR"
+printf 'ctok_cleanuptest2\n' > "$INSTALL_TEMP_DIR/token"
+ENROLL_CURRENT_TOKEN_FILE="$INSTALL_TEMP_DIR/token"
+(
+  set +e
+  true
+  enroll_apply_cleanup
+  exit 0
+) >/dev/null || fail 'enroll_apply_cleanup itself blew up on a successful exit'
+[ ! -s "$TMP/curl-bodies" ] || fail 'a successful apply posted a failure tick'
+[ ! -d "$INSTALL_TEMP_DIR" ] || fail 'enroll_apply_cleanup skipped cleanup on a successful exit'
+ENROLL_CURRENT_TOKEN_FILE=''
+ENROLL_LAST_STAGE=''
+
+# ── traversal: the refusal has to name the ancestor that actually blocks the
+# service user. /var/platinum is drwxr-x--- platinum:platinum on every box
+# that has run the compute host-agent, and the default cache root lives
+# underneath it — naming only the data root sent operators to the wrong
+# directory. ────────────────────────────────────────────────────────────────
+blocker="$(PT_TEST_UNTRAVERSABLE=/var/platinum first_untraversable_ancestor platinum-cache /var/platinum/cache-l2)"
+[ "$blocker" = /var/platinum ] \
+  || fail "first_untraversable_ancestor named '$blocker' instead of the ancestor that blocks traversal"
+[ -z "$(first_untraversable_ancestor platinum-cache /var/platinum/cache-l2)" ] \
+  || fail 'first_untraversable_ancestor named a blocker on a fully traversable chain'
+
+if msg="$(PT_TEST_UNTRAVERSABLE=/var/platinum refuse_untraversable_data_root platinum-cache /var/platinum/cache-l2 2>&1)"; then
+  fail 'refuse_untraversable_data_root returned instead of refusing'
+fi
+grep -Fq 'cannot traverse /var/platinum' <<<"$msg" \
+  || fail "the traversal refusal does not name the blocking ancestor: $msg"
+if grep -Fq 'cannot traverse /var/platinum/cache-l2' <<<"$msg"; then
+  fail 'the traversal refusal still blames the data root instead of the ancestor that blocks it'
+fi
+grep -Fq 'cache data root /var/platinum/cache-l2' <<<"$msg" \
+  || fail 'the traversal refusal no longer says which data root could not be reached'
+grep -Fq 'setfacl -m u:platinum-cache:x /var/platinum' <<<"$msg" \
+  || fail 'the traversal refusal states no remedy for the blocking ancestor'
+
+# ── and the other half: a directory THIS installer creates must be
+# traversable. A pre-existing one belongs to whoever made it and is never
+# silently widened. ─────────────────────────────────────────────────────────
+anc_pre="$TMP/anc/pre-existing"
+mkdir -p "$anc_pre"
+chmod 700 "$anc_pre"
+ensure_traversable_ancestors "$anc_pre/platinum/cache/chunks"
+[ -d "$anc_pre/platinum/cache" ] || fail 'ensure_traversable_ancestors did not create the missing ancestors'
+[ ! -e "$anc_pre/platinum/cache/chunks" ] || fail 'ensure_traversable_ancestors created the leaf, which is the caller\''s to create with its own mode'
+python3 -c "
+import os, sys
+made = [os.stat('$anc_pre/platinum').st_mode & 0o777, os.stat('$anc_pre/platinum/cache').st_mode & 0o777]
+assert made == [0o755, 0o755], ('installer-created ancestors are not traversable', [oct(m) for m in made])
+pre = os.stat('$anc_pre').st_mode & 0o777
+assert pre == 0o700, ('a pre-existing directory owned by another component was widened', oct(pre))
+print('ancestor traversability OK')
+"
+
+# and both paths that create a cache directory have to do it before the
+# directory itself is made, or the service user cannot reach what we just made
+dir_anc_line="$(grep -nF 'ensure_traversable_ancestors "$data_root"' "$SCRIPT" | tail -1 | cut -d: -f1 || true)"
+dir_mk_line="$(grep -nF 'install -d -m 0755 "$data_root"' "$SCRIPT" | tail -1 | cut -d: -f1 || true)"
+[ -n "$dir_anc_line" ] || fail 'prepare_shared_directory never makes its ancestors traversable'
+[ "$dir_anc_line" -lt "$dir_mk_line" ] \
+  || fail 'prepare_shared_directory creates its data root before making the ancestors traversable'
+
+disk_anc_line="$(grep -nF 'ensure_traversable_ancestors "$mount_point"' "$SCRIPT" | tail -1 | cut -d: -f1 || true)"
+disk_mk_line="$(grep -nF 'install -d -m 0755 "$mount_point"' "$SCRIPT" | tail -1 | cut -d: -f1 || true)"
+[ -n "$disk_anc_line" ] || fail 'prepare_data_disk never makes its mount-point ancestors traversable'
+[ "$disk_anc_line" -lt "$disk_mk_line" ] \
+  || fail 'prepare_data_disk creates its mount point before making the ancestors traversable'
 
 printf 'install-cache-node-enroll: pass\n'
