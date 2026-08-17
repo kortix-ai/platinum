@@ -5034,7 +5034,7 @@ func reserveIPsFromLiveCH() {
 			"a new sandbox may collide with a running one", err)
 		return
 	}
-	reserved, viaMeta, unresolved := 0, 0, 0
+	reserved, viaMAC, viaMeta, unresolved := 0, 0, 0, 0
 	for _, e := range ents {
 		if _, err := strconv.Atoi(e.Name()); err != nil {
 			continue
@@ -5050,8 +5050,20 @@ func reserveIPsFromLiveCH() {
 		}
 		_, ip := recovery.ParseCHArgvTapIP(raw)
 		if ip == "" {
-			// Resumed VM: no guest kernel cmdline, so no pt_ip. Ask the vmdir
-			// its --api-socket names.
+			// RESTORED VM: no guest kernel command line, so no pt_ip. Decode the
+			// address from the guest MAC in the very config.json CH was told to
+			// restore from. See ipFromRestoreConfig for why this is the route
+			// that actually covers this fleet.
+			if macIP := ipFromRestoreConfig(fields); macIP != "" {
+				ip = macIP
+				viaMAC++
+			}
+		}
+		if ip == "" {
+			// Last resort: a stop-meta, if this VM happens to have one. Kept
+			// because it costs nothing and covers a restore whose config.json is
+			// unreadable — but it is NOT load-bearing, and prod measured it
+			// resolving zero VMs (node-4, 2026-08-17).
 			if sid := chSandboxIDFromArgv(fields); sid != "" {
 				if metaIP := ipFromStopMeta(filepath.Join(dataRoot, "vms", sid)); metaIP != "" {
 					ip = metaIP
@@ -5061,13 +5073,13 @@ func reserveIPsFromLiveCH() {
 		}
 		oct, ok := recovery.IPOct(ip)
 		if ip == "" || !ok {
-			// Neither route produced a pool address for a hypervisor that is
-			// ALIVE. Its address is now allocatable, which is how a duplicate
-			// starts; say so rather than counting it as nothing.
+			// No route produced a pool address for a hypervisor that is ALIVE.
+			// Its address is now allocatable, which is how a duplicate starts;
+			// say so rather than counting it as nothing.
 			unresolved++
 			log.Printf("[host-agent] WARNING: live cloud-hypervisor pid %s has no resolvable guest IP "+
-				"(no pt_ip on its cmdline, no usable stop-meta) — its address stays in the free pool and "+
-				"may be handed to a second VM", e.Name())
+				"(no pt_ip on its cmdline, no guest MAC in its restore config, no usable stop-meta) — "+
+				"its address stays in the free pool and may be handed to a second VM", e.Name())
 			continue
 		}
 		ipMu.Lock()
@@ -5083,9 +5095,13 @@ func reserveIPsFromLiveCH() {
 		liveHeldIP[oct] = struct{}{}
 		ipMu.Unlock()
 	}
+	// Per-route counts, because the previous version of this line could report
+	// success while a whole CLASS of VM went unresolved: it said only how many
+	// it found. viaMAC vs viaMeta is what makes a future blind spot visible —
+	// prod's "0 resolved from stop-meta" was the tell nobody had a number for.
 	log.Printf("[host-agent] reserved %d in-use guest IP(s) from live hypervisors before recovery "+
-		"(%d resolved from stop-meta because the VM was RESUMED and has no pt_ip; %d live hypervisor(s) "+
-		"UNRESOLVED)", reserved, viaMeta, unresolved)
+		"(%d resolved from the guest MAC in a restore config because the VM was RESTORED and has no "+
+		"pt_ip; %d from stop-meta; %d live hypervisor(s) UNRESOLVED)", reserved, viaMAC, viaMeta, unresolved)
 	if unresolved > 0 {
 		captureErr(fmt.Errorf("%d live cloud-hypervisor process(es) have no resolvable guest IP after recovery; "+
 			"their addresses remain allocatable and a second VM may be handed one (duplicate guest IP: DNS "+
@@ -5106,6 +5122,77 @@ func chSandboxIDFromArgv(fields []string) string {
 				return parts[len(parts)-2]
 			}
 			return ""
+		}
+	}
+	return ""
+}
+
+// chRestoreSourceDir returns the directory a live hypervisor was restored from,
+// read from its own --restore source_url=file://<dir>[,opt=…] argument.
+//
+// It is a HOST path CH was launched with, so — unlike --cmdline — it survives
+// into a restored VM's argv. All three restore sites build it the same way:
+// pause.go (stop-snap resume), snapshot.go (restore) and snapshot.go
+// (warm-fork clone).
+func chRestoreSourceDir(fields []string) string {
+	const pfx = "source_url=file://"
+	for i, f := range fields {
+		if f != "--restore" || i+1 >= len(fields) {
+			continue
+		}
+		// The value is a comma-separated option list; source_url is one of them
+		// and the others (resume=true, memory_restore_mode=ondemand) are not
+		// always present or ordered.
+		for _, part := range strings.Split(fields[i+1], ",") {
+			if strings.HasPrefix(part, pfx) {
+				return strings.TrimPrefix(part, pfx)
+			}
+		}
+	}
+	return ""
+}
+
+// ipFromRestoreConfig returns the guest address of a RESTORED hypervisor,
+// decoded from the MAC in the CH config.json it was restored from.
+//
+// WHY THIS ROUTE AND NOT ANOTHER. A restored VM has no guest kernel command
+// line, so no pt_ip — that is what #681 correctly identified. What #681 then
+// reached for was the stop-meta, on the reasoning "no pt_ip => resumed from a
+// stop => stop-meta exists". Measured on prod node-4 the morning after it
+// shipped: 38 live hypervisors, 36 resolved from pt_ip, and stop-meta resolved
+// ZERO. The two it missed were WARM FORKS — restored at CREATE time, never
+// stopped, so no stop-snap has ever existed for them. Their jailDirs hold
+// snap/ instead. Both were live customer VMs whose addresses (10.42.1.210,
+// 10.42.1.211) sat in the free pool for eight days.
+//
+// The MAC is the piece of addressing that travels INSIDE the snapshot, so it is
+// present for every restored VM regardless of which path restored it, and
+// network.go mints it as 02:42:00:00:HI:LO for exactly this reason: "that
+// mac↔ip is recoverable on snapshot restore". The convention was designed for
+// this and had never been read back.
+//
+// Only nets whose MAC this host minted decode (guestMACToIP rejects the rest),
+// so a guest with an extra or foreign NIC cannot fabricate a reservation.
+func ipFromRestoreConfig(fields []string) string {
+	dir := chRestoreSourceDir(fields)
+	if dir == "" {
+		return ""
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	if err != nil {
+		return ""
+	}
+	var cfg struct {
+		Net []struct {
+			Mac string `json:"mac"`
+		} `json:"net"`
+	}
+	if json.Unmarshal(b, &cfg) != nil {
+		return ""
+	}
+	for _, n := range cfg.Net {
+		if ip := guestMACToIP(n.Mac); ip != "" {
+			return ip
 		}
 	}
 	return ""
