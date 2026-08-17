@@ -172,6 +172,79 @@ function endpointReportedByBox(normalizedEndpoint: string, inventory: unknown, i
   return addresses.some((a: any) => a?.address === host);
 }
 
+/**
+ * The address classes the box's own installer will actually bind.
+ *
+ * `validate_listen` accepts ONLY a loopback or an RFC1918/ULA private
+ * address, and `enroll_finish_install` then refuses loopback outright for a
+ * managed enrollment. Both refusals fire on the box, in phase 2, AFTER the
+ * cache directory has been created or the disk mkfs'd — so an endpoint the
+ * box is going to reject has to be rejected here instead, at approval time,
+ * or the admin gets a plan that looks accepted and a box that quietly dies
+ * half-installed.
+ *
+ * This is the common case, not an exotic one: a stock cloud box reports its
+ * PUBLIC address, and often a Tailscale 100.64/10 one as well, and both show
+ * up in the panel's list of reported NICs as perfectly pickable options.
+ *
+ * Mirrors validate_listen's accepted classes (10/8, 192.168/16, 172.16-31/12,
+ * fc00::/7, plus 127/8 and ::1 as loopback) with one deliberate tightening:
+ * validate_listen tests ULA with the textual globs `[fc*`/`[fd*`, which also
+ * accept a non-ULA address such as fc0::1. The leading byte is checked
+ * properly here. Refusing slightly more than the box would costs an admin one
+ * re-pick; the reverse costs a half-formatted disk.
+ */
+type EndpointHostClass = 'private' | 'loopback' | 'other';
+
+function classifyEndpointHost(normalizedEndpoint: string): EndpointHostClass {
+  let host: string;
+  try { host = new URL(normalizedEndpoint).hostname.replace(/^\[|\]$/g, '').toLowerCase(); }
+  catch { return 'other'; }
+  const version = isIP(host);
+  if (version === 4) {
+    const [a, b] = host.split('.').map(Number);
+    if (a === 127) return 'loopback';
+    if (a === 10) return 'private';
+    if (a === 192 && b === 168) return 'private';
+    if (a === 172 && b! >= 16 && b! <= 31) return 'private';
+    return 'other';
+  }
+  if (version === 6) {
+    // normalizeCacheEndpoint returns URL.host, so an IPv6 literal arrives in
+    // WHATWG canonical form (lowercased, exactly one `::` run) —
+    // `0:0:0:0:0:0:0:1` has already become `::1`, and a non-zero leading
+    // hextet is always written out rather than compressed away.
+    if (host === '::1') return 'loopback';
+    const leadingByte = host.startsWith('::') ? 0 : parseInt(host.split(':')[0]!, 16) >> 8;
+    if (leadingByte === 0xfc || leadingByte === 0xfd) return 'private';
+    return 'other';
+  }
+  // validate_listen matches on the literal address, so a DNS name falls
+  // through to its catch-all refusal — it is not something the box can bind.
+  return 'other';
+}
+
+/**
+ * The port the box will actually bind, derived exactly the way the installer
+ * derives it when it splits the registered URL: `urlsplit().port or (443 if
+ * https else 80)`. An endpoint written without a port is a 443 listener, not
+ * a "default" the agent is free to reinterpret.
+ */
+function effectiveEndpointPort(normalizedEndpoint: string): number {
+  const u = new URL(normalizedEndpoint);
+  if (u.port) return Number(u.port);
+  return u.protocol === 'https:' ? 443 : 80;
+}
+
+// The cache agent runs as the unprivileged `platinum-cache` service account
+// under a unit with an EMPTY CapabilityBoundingSet and empty
+// AmbientCapabilities (no CAP_NET_BIND_SERVICE, NoNewPrivileges=true), so a
+// port below this is not something it binds slowly or badly — it cannot bind
+// it at all, and crashloops. That failure lands after /register has consumed
+// the one-time token and created the node row, which is the single worst
+// place in the whole flow to discover the endpoint was unusable.
+const MIN_UNPRIVILEGED_PORT = 1024;
+
 function requireAdmin(c: any) {
   const auth = c.get('auth') as AuthCtx | undefined;
   return auth?.role === 'admin' ? null : c.json({ error: 'super-admin only' }, 403);
@@ -447,9 +520,19 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         return `cache node ${nodeId} already exists and must be disabled before re-enrollment`;
       }
       if (!discovery) {
-        const [endpointOwner] = await tx.select({ id: cacheNodes.id }).from(cacheNodes)
+        // Same `disabled` carve-out as the node-id probe directly above, and
+        // as plan approval's endpoint probe — "disable the node, then enroll
+        // a replacement" has to work on the preconfigured path too, not only
+        // through the admin panel's discovery flow. Without it a scripted
+        // re-enrollment against the same endpoint 409s forever with DELETE as
+        // the only escape. Register's endpoint-scoped supersede is mode-
+        // agnostic, so it retires the predecessor here exactly as it does for
+        // a discovery enrollment.
+        const [endpointOwner] = await tx.select({ id: cacheNodes.id, state: cacheNodes.state }).from(cacheNodes)
           .where(and(eq(cacheNodes.endpoint, endpoint!), ne(cacheNodes.id, nodeId))).limit(1);
-        if (endpointOwner) return `endpoint is already owned by ${endpointOwner.id}`;
+        if (endpointOwner && endpointOwner.state !== 'disabled') {
+          return `endpoint is already owned by ${endpointOwner.id}`;
+        }
       }
       const [pendingNode] = await tx.select({ id: cacheNodeBootstrapTokens.id }).from(cacheNodeBootstrapTokens)
         .where(and(eq(cacheNodeBootstrapTokens.nodeId, nodeId), isNull(cacheNodeBootstrapTokens.usedAt), gt(cacheNodeBootstrapTokens.expiresAt, now))).limit(1);
@@ -538,12 +621,15 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       | { kind: 'no_inventory' }
       | { kind: 'device_not_in_inventory' }
       | { kind: 'endpoint_not_reported' }
+      | { kind: 'endpoint_loopback' }
+      | { kind: 'endpoint_not_private' }
+      | { kind: 'endpoint_privileged_port'; port: number }
       | { kind: 'mount_not_reported' }
       | { kind: 'read_only_mount' }
       | { kind: 'capacity_exceeds_available' }
       | { kind: 'data_root_is_mount_point' }
       | { kind: 'conflict'; message: string }
-      | { kind: 'ok'; nodeId: string; row: typeof cacheNodeBootstrapTokens.$inferSelect };
+      | { kind: 'ok'; nodeId: string; supersedes: string | null; row: typeof cacheNodeBootstrapTokens.$inferSelect };
 
     const outcome: PlanOutcome = await db.transaction(async (tx): Promise<PlanOutcome> => {
       const [tokenRow] = await tx.select().from(cacheNodeBootstrapTokens).where(eq(cacheNodeBootstrapTokens.id, tokenId)).limit(1);
@@ -565,6 +651,16 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         return { kind: 'device_not_in_inventory' };
       }
       if (!endpointReportedByBox(endpoint, tokenRow.inventory, tokenRow.inventorySourceIp)) return { kind: 'endpoint_not_reported' };
+      // "The box reported it" is necessary but not sufficient: the box also
+      // reports its public NIC and its 100.64/10 tailnet address, and its own
+      // installer will bind neither. Ordered AFTER the reported-by-box probe
+      // so the more fundamental "you invented this address" answer still wins
+      // when both are true. See classifyEndpointHost.
+      const hostClass = classifyEndpointHost(endpoint);
+      if (hostClass === 'loopback') return { kind: 'endpoint_loopback' };
+      if (hostClass !== 'private') return { kind: 'endpoint_not_private' };
+      const effectivePort = effectiveEndpointPort(endpoint);
+      if (effectivePort < MIN_UNPRIVILEGED_PORT) return { kind: 'endpoint_privileged_port', port: effectivePort };
       if (body.target_kind === 'directory') {
         const issue = directoryPlanIssue(body, tokenRow.inventory);
         if (issue) return { kind: issue };
@@ -580,13 +676,36 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (existingNode && existingNode.state !== 'disabled') {
         return { kind: 'conflict', message: `cache node ${nodeId} already exists and must be disabled before re-enrollment` };
       }
-      const [endpointOwner] = await tx.select({ id: cacheNodes.id }).from(cacheNodes)
+      // Same `disabled` carve-out the node-id probe directly above already
+      // makes, for the same reason. The product's documented recovery is
+      // "disable the node, then mint a token and enroll a replacement" (see
+      // PATCH /cache-nodes/:id's immutability detail) — but a replacement
+      // gets a NEW node id, so without this the disabled predecessor keeps
+      // owning the endpoint and that path 409s forever, with DELETE as the
+      // only escape. Disabled is terminal: PATCH cannot bring a node back,
+      // and /disable already revoked every credential it had. Any other
+      // state is a live node and still wins the endpoint.
+      const [endpointOwner] = await tx.select({ id: cacheNodes.id, state: cacheNodes.state }).from(cacheNodes)
         .where(and(eq(cacheNodes.endpoint, endpoint), ne(cacheNodes.id, nodeId))).limit(1);
-      if (endpointOwner) return { kind: 'conflict', message: `endpoint is already owned by ${endpointOwner.id}` };
+      if (endpointOwner && endpointOwner.state !== 'disabled') {
+        return { kind: 'conflict', message: `endpoint is already owned by ${endpointOwner.id}` };
+      }
+      // Approval is the admin's audited decision, so it is the moment they
+      // are owed the consequence: this endpoint has a disabled owner, and
+      // registering the replacement will retire that row. The probe above
+      // already knows which node it is — carrying it into the response and
+      // the audit costs nothing and is the difference between "approved" and
+      // "approved, and here is what it will cost you".
+      const supersedes = endpointOwner?.id ?? null;
       const [pendingNode] = await tx.select({ id: cacheNodeBootstrapTokens.id }).from(cacheNodeBootstrapTokens)
         .where(and(eq(cacheNodeBootstrapTokens.nodeId, nodeId), isNull(cacheNodeBootstrapTokens.usedAt),
           gt(cacheNodeBootstrapTokens.expiresAt, now), ne(cacheNodeBootstrapTokens.id, tokenId))).limit(1);
       if (pendingNode) return { kind: 'conflict', message: `cache node ${nodeId} already has another unused enrollment token` };
+      // The `disabled` carve-out above deliberately does NOT extend to this
+      // probe: a bootstrap token has no state to be disabled, and the row it
+      // matches is an unused, unexpired token whose box may still be mid-
+      // install on this very endpoint. `install_failed` is not a substitute
+      // either — the box retries phase 2 against the same token.
       const [pendingEndpoint] = await tx.select({ id: cacheNodeBootstrapTokens.id }).from(cacheNodeBootstrapTokens)
         .where(and(eq(cacheNodeBootstrapTokens.endpoint, endpoint), ne(cacheNodeBootstrapTokens.nodeId, nodeId),
           isNull(cacheNodeBootstrapTokens.usedAt), gt(cacheNodeBootstrapTokens.expiresAt, now))).limit(1);
@@ -623,7 +742,7 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         gt(cacheNodeBootstrapTokens.expiresAt, now),
       )).returning();
       if (!updated) return { kind: 'already_planned' };
-      return { kind: 'ok', nodeId, row: updated };
+      return { kind: 'ok', nodeId, supersedes, row: updated };
     });
 
     switch (outcome.kind) {
@@ -635,6 +754,18 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       case 'no_inventory': return c.json({ error: 'no inventory reported yet — wait for the box to report disks and NICs' }, 400);
       case 'device_not_in_inventory': return c.json({ error: 'the selected device is not present in the reported inventory' }, 400);
       case 'endpoint_not_reported': return c.json({ error: 'endpoint must match a reported NIC address or the address the inventory was sent from' }, 400);
+      case 'endpoint_loopback': return c.json({
+        error: 'endpoint must not be a loopback address',
+        detail: 'the installer refuses a loopback plan endpoint for a managed enrollment — pick a private-network NIC the region\'s compute hosts can reach',
+      }, 400);
+      case 'endpoint_not_private': return c.json({
+        error: 'endpoint host must be an RFC1918/ULA private address (10.x, 172.16-31.x, 192.168.x, or fc00::/7)',
+        detail: 'the installer binds this address verbatim and accepts no other class, so a public or carrier-grade-NAT address (100.64/10 — a Tailscale address, for example) is refused on the box after the disk has already been prepared',
+      }, 400);
+      case 'endpoint_privileged_port': return c.json({
+        error: `endpoint port ${outcome.port} is privileged and cannot be bound`,
+        detail: 'the cache agent runs as an unprivileged service account with an empty CapabilityBoundingSet, so it cannot bind a port below 1024; an endpoint with no explicit port means 443 — choose an explicit port of 1024 or above',
+      }, 400);
       case 'mount_not_reported': return c.json({ error: 'the selected mount is not present in the reported filesystems' }, 400);
       case 'read_only_mount': return c.json({ error: 'the selected filesystem is read-only' }, 400);
       case 'capacity_exceeds_available': return c.json({ error: 'capacity_bytes exceeds 70% of the reported available bytes on that filesystem' }, 400);
@@ -647,6 +778,7 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       metadata: {
         token_id: tokenId, endpoint, capacity_bytes: body.capacity_bytes, weight: body.weight,
         target_kind: body.target_kind,
+        ...(outcome.supersedes ? { supersedes: outcome.supersedes } : {}),
         ...(body.target_kind === 'directory'
           ? { mount: body.mount, data_root: body.data_root }
           : { device_by_id: body.device_by_id, device_serial: body.device_serial }),
@@ -657,6 +789,11 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       id: tokenId,
       node_id: outcome.nodeId,
       endpoint,
+      // Null on every ordinary approval. Non-null means the endpoint has a
+      // disabled owner that registering this node will retire — surfaced so
+      // the panel can say so on the approval it just took, rather than the
+      // operator discovering the row is gone afterwards.
+      supersedes: outcome.supersedes,
       capacity_bytes: body.capacity_bytes,
       weight: body.weight,
       plan: outcome.row.plan,
@@ -968,6 +1105,29 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
           // two "different" values across re-registrations of the same node.
           ...(body.spki_pin_sha256 ? { spkiPin: body.spki_pin_sha256.toLowerCase() } : {}),
         };
+        // Plan approval deliberately lets a replacement claim a DISABLED
+        // node's endpoint (see the endpointOwner probe) — but the endpoint
+        // carries a unique index, so the predecessor's row would turn that
+        // approval into a 23505 right here, at the END of the install, with
+        // the disk already formatted. That is precisely the failure the
+        // approval-time probes exist to prevent, so the terminal row goes
+        // now. Scoped to state='disabled' and a DIFFERENT id: a live owner
+        // never reaches this point, and the same-id case is the ordinary
+        // re-enrollment the upsert below already handles in place. Any key
+        // still attached is revoked defensively — /disable already did it
+        // atomically, this just refuses to leave one behind.
+        const supersededKeys: string[] = [];
+        const [superseded] = await tx.delete(cacheNodes).where(and(
+          eq(cacheNodes.endpoint, attestedEndpoint),
+          ne(cacheNodes.id, claim.nodeId),
+          eq(cacheNodes.state, 'disabled'),
+        )).returning({ id: cacheNodes.id });
+        if (superseded) {
+          const revoked = await tx.update(apiKeys).set({ revokedAt: new Date() }).where(and(
+            eq(apiKeys.cacheNodeId, superseded.id), isNull(apiKeys.revokedAt),
+          )).returning({ prefix: apiKeys.prefix });
+          for (const k of revoked) supersededKeys.push(k.prefix);
+        }
         // claim.endpoint/capacityBytes are typed nullable at the table level
         // (discovery-mode tokens start that way), but the UPDATE above only
         // ever matches a row via `eq(endpoint, attestedEndpoint)` — a string
@@ -990,7 +1150,7 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
           id: nodeKeyId, orgId, userId: null, prefix, hash: await sha256Hex(plaintext),
           scopes: ['cache:*'], name: `cache:${claim.nodeId}`, cacheNodeId: claim.nodeId,
         });
-        return { kind: 'registered' as const, node };
+        return { kind: 'registered' as const, node, supersededNodeId: superseded?.id ?? null, supersededKeys };
       });
       if (outcome.kind === 'unavailable') return c.json({ error: 'enrollment token was already used or expired' }, 409);
       if (outcome.kind === 'plan-not-approved') {
@@ -1008,8 +1168,31 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
         }, 409);
       }
       const registered = outcome.node;
+      // Same post-commit eviction the disable/delete routes do: the auth
+      // cache is keyed by prefix and would otherwise keep answering for a
+      // credential this transaction just revoked.
+      for (const prefix of outcome.supersededKeys) evict(authCacheKey.apiKey(prefix));
       await audit(c, 'cache_node.registered', { sync: true, resourceType: 'cache_node', resourceId: registered.id,
-        metadata: { region: registered.region, endpoint: registered.endpoint, capacity_bytes: registered.capacityBytes } });
+        metadata: {
+          region: registered.region, endpoint: registered.endpoint, capacity_bytes: registered.capacityBytes,
+          ...(outcome.supersededNodeId ? { supersedes: outcome.supersededNodeId } : {}),
+        } });
+      // A SECOND event, filed under the retired node's OWN id. The row is
+      // gone, so this is the last thing that will ever mention it: without
+      // it, querying the superseded id shows cache_node.disabled and then
+      // silence, and nothing in the log explains where the record went. The
+      // registered event above records the same link from the claiming side;
+      // an audit trail has to answer the question from either end.
+      if (outcome.supersededNodeId) {
+        await audit(c, 'cache_node.superseded', {
+          sync: true, resourceType: 'cache_node', resourceId: outcome.supersededNodeId,
+          metadata: {
+            endpoint: registered.endpoint,
+            superseded_by: registered.id,
+            revoked_api_keys: outcome.supersededKeys.length,
+          },
+        });
+      }
       return c.json({
         node: nodeView(registered),
         control_plane_api_key_returned_once: plaintext,
@@ -1051,6 +1234,15 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
       // impossible. Forcing a fresh approval is cheap; a silently stale plan
       // is not.
       plan: null, planApprovedAt: null, planApprovedBy: null,
+      // Everything describing the PREVIOUS attempt's progress is stale for
+      // the same reason the plan is — the box is starting over. Leaving them
+      // behind is not cosmetic: a re-paste after a phase-2 failure would show
+      // `awaiting_plan` next to "generating tls key · san …", which an admin
+      // reads as "mid-install, don't touch it", and pendingEnrollmentState
+      // lets installFailed win over every other stage, so a single reported
+      // failure would pin the panel at `failed` forever while the box polls
+      // happily for a disk choice.
+      installStage: null, installStageAt: null, installFailed: false,
     }).where(and(
       eq(cacheNodeBootstrapTokens.id, tokenId),
       eq(cacheNodeBootstrapTokens.nodeId, auth.cacheNodeId!),
