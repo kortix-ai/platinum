@@ -707,6 +707,57 @@ os.chmod(grant_keyring_path, 0o600)
 PY
 }
 
+# Create every missing ancestor of a path we are about to create, explicitly
+# 0755, instead of leaving the mode of those ancestors to `install -d`'s
+# implicit behaviour. The service user has to walk the whole chain to reach
+# its cache directory, so a directory THIS installer creates must always be
+# traversable — that is the half of the traversal problem we own. The other
+# half (an ancestor that already exists) is deliberately not touched here:
+# /var/platinum on any box that has run the compute host-agent is
+# drwxr-x--- platinum:platinum, and silently widening another component's
+# private directory is not this installer's call to make.
+# Paths are already charset-validated (no whitespace) by validate_data_root
+# and extract_plan_fields before anything reaches here.
+ensure_traversable_ancestors() {
+  local path="$1" parent ancestors=''
+  parent="$(dirname "$path")"
+  while [ "$parent" != / ] && [ "$parent" != . ]; do
+    ancestors="$parent${ancestors:+ }$ancestors"
+    parent="$(dirname "$parent")"
+  done
+  for parent in $ancestors; do
+    [ -d "$parent" ] || install -d -m 0755 "$parent"
+  done
+}
+
+# The first path component, walking root-downwards, that $1 cannot traverse.
+# Prints nothing when the whole chain is fine.
+first_untraversable_ancestor() {
+  local user="$1" path="$2" prefix='' component
+  for component in $(printf '%s' "${path#/}" | tr / ' '); do
+    prefix="$prefix/$component"
+    if ! runuser -u "$user" -- test -x "$prefix" 2>/dev/null; then
+      printf '%s' "$prefix"
+      return 0
+    fi
+  done
+}
+
+# The refusal itself, naming the directory the operator actually has to fix.
+# The old message named only the data root, which is nearly never the
+# blocker: the live failure was "cannot traverse the data root or one of its
+# ancestors: /var/platinum/cache-l2" when the directory at fault was
+# /var/platinum, drwxr-x--- platinum:platinum, created by the compute
+# host-agent. Every box that had ever run the host-agent failed here, and the
+# message pointed at the wrong path and offered no remedy. Never returns.
+refuse_untraversable_data_root() {
+  local user="$1" path="$2" blocker detail
+  blocker="$(first_untraversable_ancestor "$user" "$path")"
+  [ -n "$blocker" ] || blocker="$path"
+  detail="$(stat -c '%a %U:%G' "$blocker" 2>/dev/null || true)"
+  die "$user cannot traverse $blocker${detail:+ ($detail)}, so it cannot reach the cache data root $path. That directory belongs to another component, so this installer will not widen it: grant traversal (setfacl -m u:$user:x $blocker, or chmod o+x $blocker) or approve a data root that is not underneath it, then re-run."
+}
+
 install_service() {
   [ "$(id -u)" -eq 0 ] || die 'installation must run as root (use --dry-run for validation)'
 
@@ -749,7 +800,7 @@ install_service() {
   # burns the ctok even though no cache process can start.
   install -d -m 0700 -o platinum-cache -g platinum-cache "$DATA_ROOT/chunks"
   if ! runuser -u platinum-cache -- test -x "$DATA_ROOT"; then
-    die "platinum-cache cannot traverse the data root or one of its ancestors: $DATA_ROOT"
+    refuse_untraversable_data_root platinum-cache "$DATA_ROOT"
   fi
   if ! runuser -u platinum-cache -- test -w "$DATA_ROOT/chunks"; then
     die "platinum-cache cannot write the cache directory: $DATA_ROOT/chunks"
@@ -1027,6 +1078,11 @@ PSEUDO_FSTYPES = {
     'tmpfs', 'devtmpfs', 'overlay', 'squashfs', 'efivarfs', 'proc', 'sysfs',
     'devpts', 'mqueue', 'pstore', 'bpf', 'autofs', 'securityfs', 'debugfs',
     'tracefs', 'configfs', 'fusectl', 'binfmt_misc', 'rpc_pipefs', 'nsfs',
+    # hugetlbfs was found by enrolling a real box: /dev/hugepages came back as
+    # a selectable filesystem with 0 bytes available. Anything a kernel mounts
+    # for its own bookkeeping is not somewhere a disposable cache can live, and
+    # offering it to an admin as a storage choice is worse than useless.
+    'hugetlbfs', 'ramfs', 'selinuxfs', 'resctrl',
 }
 
 def is_pseudo_fstype(fstype):
@@ -1038,31 +1094,49 @@ try:
         fs_tree = json.load(f)
 except (OSError, ValueError):
     fs_tree = {}
-for fs in fs_tree.get('filesystems', []) or []:
-    if len(filesystems) >= 32:
-        break
-    target = fs.get('target') or ''
-    fstype = fs.get('fstype') or ''
-    if not target or is_pseudo_fstype(fstype) or target == '/snap' or target.startswith('/snap/'):
-        continue
-    options = fs.get('options') or ''
-    read_only = ',ro,' in f',{options},'
-    try:
-        size_bytes = int(fs.get('size') or 0)
-    except (TypeError, ValueError):
-        size_bytes = 0
-    try:
-        avail_bytes = int(fs.get('avail') or 0)
-    except (TypeError, ValueError):
-        avail_bytes = 0
-    filesystems.append({
-        'mount': cap(target, 256),
-        'fstype': cap(fstype, 32),
-        'size_bytes': size_bytes,
-        'avail_bytes': avail_bytes,
-        'is_root': target == '/',
-        'read_only': read_only,
-    })
+
+# findmnt -J emits a TREE, not a flat list: every mount except the root one
+# hangs off some other entry's 'children'. Walking only the top level saw
+# exactly ONE entry on a real box (top-level entries = 1, children of [0] = 5),
+# so /boot and /boot/efi were mounted and never reported, and a genuinely
+# dedicated data mount could never be offered to the admin at all — the
+# control plane refuses any mount that is not in the inventory it was sent.
+# It also made the pseudo/snap filtering below dead code, because a nested
+# tmpfs was never visited in the first place.
+def walk_filesystems(nodes):
+    for fs in nodes or []:
+        # 32 is the control-plane schema's cap on this array; stop walking
+        # entirely rather than reporting a truncated subtree twice.
+        if len(filesystems) >= 32:
+            return
+        target = fs.get('target') or ''
+        fstype = fs.get('fstype') or ''
+        skip = (not target or is_pseudo_fstype(fstype)
+                or target == '/snap' or target.startswith('/snap/'))
+        if not skip:
+            options = fs.get('options') or ''
+            read_only = ',ro,' in f',{options},'
+            try:
+                size_bytes = int(fs.get('size') or 0)
+            except (TypeError, ValueError):
+                size_bytes = 0
+            try:
+                avail_bytes = int(fs.get('avail') or 0)
+            except (TypeError, ValueError):
+                avail_bytes = 0
+            filesystems.append({
+                'mount': cap(target, 256),
+                'fstype': cap(fstype, 32),
+                'size_bytes': size_bytes,
+                'avail_bytes': avail_bytes,
+                'is_root': target == '/',
+                'read_only': read_only,
+            })
+        # A skipped parent is still descended into: dropping /run (tmpfs) must
+        # not also drop a real filesystem someone mounted underneath it.
+        walk_filesystems(fs.get('children'))
+
+walk_filesystems(fs_tree.get('filesystems'))
 
 try:
     ram_bytes = int(mem_kib) * 1024
@@ -1386,7 +1460,11 @@ poll_plan() {
       --output "$out_file" --write-out '%{http_code}' \
       "$CONTROL_PLANE_URL/internal/cache-nodes/enrollment/plan" 2>/dev/null || printf '000')"
     case "$http_code" in
-      401|403)
+      # 409 is what the plan endpoint answers once the token has been consumed
+      # or has expired mid-poll. It used to fall through to the retry branch,
+      # so a token that died while the operator was picking a disk cost them
+      # the full 60-minute timeout before the box said anything at all.
+      401|403|409)
         die 'enrollment token was rejected (expired, revoked, or already used) — re-mint a token in the admin panel and paste it again'
         ;;
       200)
@@ -1662,16 +1740,21 @@ facts['realpath'] = real
 kname = os.path.basename(real)
 facts['kname'] = kname
 
-def lsblk_field(col):
+def lsblk_field(col, *extra):
     try:
-        out = subprocess.run(['lsblk', '-ndo', col, real], capture_output=True, text=True, timeout=10)
+        out = subprocess.run(['lsblk', '-ndo', col, *extra, real], capture_output=True, text=True, timeout=10)
         return out.stdout.strip()
     except Exception:
         return ''
 
 facts['serial_match'] = 1 if lsblk_field('SERIAL') == exp_serial else 0
 facts['wwn_match'] = 1 if lsblk_field('WWN') == exp_wwn else 0
-facts['size_match'] = 1 if lsblk_field('SIZE') == exp_size else 0
+# -b, because the plan carries the byte count the inventory reported (which
+# was gathered with `lsblk -J -b`) and this is the string compared against it.
+# Without -b lsblk prints "953.9G", which equals "1024209543168" never — so
+# size_match was 0 on every box and assert_fields_match_plan killed EVERY
+# device plan with a size error that had nothing to do with the disk.
+facts['size_match'] = 1 if lsblk_field('SIZE', '-b') == exp_size else 0
 facts['model_match'] = 1 if lsblk_field('MODEL') == exp_model else 0
 facts['rotational'] = 1 if lsblk_field('ROTA') == '1' else 0
 
@@ -1836,6 +1919,7 @@ prepare_data_disk() {
   local token_file="$1" devpath="$2" fs_label="$3" mount_point="$4" skip_mkfs="$5"
   log '--- destructive disk preparation: writing to a physical device ---'
   log "target: $devpath"
+  ensure_traversable_ancestors "$mount_point"
   install -d -m 0755 "$mount_point"
   if [ "$skip_mkfs" -ne 1 ]; then
     post_stage "$token_file" "formatting $devpath (ext4)"
@@ -1881,6 +1965,7 @@ prepare_shared_directory() {
   log "target: $data_root (on $mount)"
   verify_shared_mount_present "$mount"
   post_stage "$token_file" "preparing cache directory $data_root"
+  ensure_traversable_ancestors "$data_root"
   install -d -m 0755 "$data_root"
   log '--- cache directory preparation complete ---'
 }
@@ -1994,7 +2079,7 @@ enroll_finish_install() {
   fi
   install -d -m 0700 -o platinum-cache -g platinum-cache "$DATA_ROOT/chunks"
   if ! runuser -u platinum-cache -- test -x "$DATA_ROOT"; then
-    die "platinum-cache cannot traverse the data root or one of its ancestors: $DATA_ROOT"
+    refuse_untraversable_data_root platinum-cache "$DATA_ROOT"
   fi
   if ! runuser -u platinum-cache -- test -w "$DATA_ROOT/chunks"; then
     die "platinum-cache cannot write the cache directory: $DATA_ROOT/chunks"
@@ -2063,11 +2148,18 @@ enroll_finish_install() {
 
 enroll_apply_cleanup() {
   local status="$?"
-  cleanup_install_temp
+  # Report BEFORE cleaning up, never after. ENROLL_CURRENT_TOKEN_FILE lives
+  # inside $INSTALL_TEMP_DIR, and post_stage writes its curl config and body
+  # there too — so with cleanup_install_temp first the -s test below was
+  # always false and the failed=1 tick was never sent. Observed live: phase 2
+  # died and the panel kept showing state=installing, install_stage
+  # "generating tls key", install_failed null, forever. Cleanup still always
+  # runs; it just runs second.
   if [ "$status" -ne 0 ] && [ -n "$ENROLL_CURRENT_TOKEN_FILE" ] && [ -s "$ENROLL_CURRENT_TOKEN_FILE" ]; then
     post_stage "$ENROLL_CURRENT_TOKEN_FILE" "${ENROLL_LAST_STAGE:-inventory: probing disks + nics}" 1 \
-      'installer exited non-zero; see journalctl -u platinum-cache-enroll for the reason'
+      'installer exited non-zero; see journalctl -u platinum-cache-enroll for the reason' || true
   fi
+  cleanup_install_temp
   return "$status"
 }
 
@@ -2183,8 +2275,12 @@ enroll_apply_plan() {
   done <<<"$dfields"
 
   [ "$EXISTS" = 1 ] || die "plan device $PLAN_BY_ID is not present on this box"
-  assert_fields_match_plan "$SERIAL_MATCH" "$WWN_MATCH" "$SIZE_MATCH" "$MODEL_MATCH"
+  # The unconditional refusals come first, so the operator is told the real
+  # reason. Running the fingerprint comparison first meant an OS disk was
+  # reported as a size/serial mismatch — a message that sends someone looking
+  # for a swapped disk instead of at the disk they actually picked.
   assert_not_os_disk "$IS_OS_DISK"
+  assert_fields_match_plan "$SERIAL_MATCH" "$WWN_MATCH" "$SIZE_MATCH" "$MODEL_MATCH"
   assert_not_mounted "$MOUNTED_AT"
   assert_no_holders "$HOLDERS"
   assert_not_lvm_pv "$IS_PV"
