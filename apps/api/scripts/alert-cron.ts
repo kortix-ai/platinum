@@ -579,11 +579,47 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     // claimDueBackups exactly — interval 0 is an explicit opt-out and pool boxes
     // are disposable — so this can never page about a sandbox the platform was
     // never going to back up.
+    //
+    // THE CLOCK STARTS AT THE LATER OF THE LAST COPY AND THE LAST START, and
+    // that GREATEST is the whole correction. What is at risk is WORK DONE SINCE
+    // THE LAST COPY, and a stopped sandbox does no work — its disk is at rest
+    // behind the stop-snapshot. Ageing on the backup alone charges a sandbox for
+    // the hours it spent stopped, which is time during which nothing could be
+    // lost.
+    //
+    // PROD 2026-08-17 12:02:02Z, one RUNNING sandbox reported unprotected:
+    // sbx_01KY6DGQ… had started at 12:00:10 and its backup was created at
+    // 12:00:12 and finished at 12:02:46. The page landed 44 SECONDS BEFORE the
+    // backup it was complaining about completed, and named a 12-hour deficit
+    // for a box that had been running for 112 seconds. It was stopped for the
+    // other 11 hours — a scheduled 00:00/12:00 workload.
+    //
+    // MEASURED over 7 days of host_commands (immutable; last_backup_at is
+    // mutable and cannot answer a question about the past — the 2026-08-13
+    // torn-manifest trap):
+    //
+    //   12,972 backups, of which 155 began >6 h after the previous one finished
+    //   141 of those 155 — 91% — the sandbox was STOPPED in the gap (avg 22.0 h)
+    //    14 of those 155 the sandbox RAN the whole gap (avg 40.4 h)
+    //   329.9 min/week spent in-flight while matching the old predicate
+    //
+    // So the old clock was wrong 91% of the time it fired. The 14 real ones are
+    // 11 boxes whose backups all resumed within seven minutes of each other on
+    // 08-13 18:56–19:03 (the 08-11→08-13 outage) plus 3 historical: every one
+    // still fires under the new clock, because a sandbox that RAN the gap has a
+    // started_at older than its last backup and GREATEST picks the backup.
+    //
+    // AN IN-FLIGHT BACKUP IS DELIBERATELY NOT EXCLUDED. It looks like the
+    // obvious second clause and it is wrong: a sandbox that ran 7 h without a
+    // copy is genuinely 7 h unprotected, and starting a backup does not
+    // retroactively protect those hours. Suppressing it would blind the alert at
+    // the exact moment the deficit is being remedied.
     ['staleBackups', sql`SELECT count(*)::int AS n FROM sandboxes
         WHERE state = 'running' AND deleted_at IS NULL
           AND backup_interval_min > 0
           AND (metadata->>'pool') IS DISTINCT FROM 'true'
-          AND COALESCE(last_backup_at, created_at) < now() - make_interval(mins =>
+          AND GREATEST(COALESCE(last_backup_at, created_at),
+                       COALESCE(started_at, created_at)) < now() - make_interval(mins =>
                 GREATEST(${BACKUP_STALE_MIN}::int,
                          backup_interval_min * ${BACKUP_STALE_INTERVAL_MULTIPLE}::int))`],
 
@@ -689,15 +725,17 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
     // its own bug class. The suite pins them together.
     ['staleBackupDetail', sql`SELECT COALESCE(string_agg(
             id || ' (' || COALESCE(host_id, 'host?') || ', '
-              || round((EXTRACT(EPOCH FROM (now() - COALESCE(last_backup_at, created_at))) / 3600)::numeric, 1)
-              || 'h since ' || CASE WHEN last_backup_at IS NULL THEN 'CREATE, never backed up' ELSE 'last backup' END
+              || round((EXTRACT(EPOCH FROM (now() - GREATEST(COALESCE(last_backup_at, created_at),
+                                                             COALESCE(started_at, created_at)))) / 3600)::numeric, 1)
+              || 'h running since ' || CASE WHEN last_backup_at IS NULL THEN 'CREATE, never backed up' ELSE 'last backup' END
               || ')', ', '
-            ORDER BY COALESCE(last_backup_at, created_at)), '')::text AS n
+            ORDER BY GREATEST(COALESCE(last_backup_at, created_at), COALESCE(started_at, created_at))), '')::text AS n
         FROM sandboxes
        WHERE state = 'running' AND deleted_at IS NULL
          AND backup_interval_min > 0
          AND (metadata->>'pool') IS DISTINCT FROM 'true'
-         AND COALESCE(last_backup_at, created_at) < now() - make_interval(mins =>
+         AND GREATEST(COALESCE(last_backup_at, created_at),
+                      COALESCE(started_at, created_at)) < now() - make_interval(mins =>
                GREATEST(${BACKUP_STALE_MIN}::int,
                         backup_interval_min * ${BACKUP_STALE_INTERVAL_MULTIPLE}::int))`],
   ];
@@ -878,8 +916,15 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   // next. Everything else on this page is recoverable; this one is not.
   if (m.staleBackups > 0)
     alerts.push({ key: 'backup_stale', severity: 'critical', count: m.staleBackups,
-      message: `${m.staleBackups} RUNNING sandbox(es) have no off-host backup newer than ${BACKUP_STALE_MIN / 60}h `
-        + `(or ${BACKUP_STALE_INTERVAL_MULTIPLE}× their own backup_interval_min, whichever is longer) — they survive a host loss only as far as their last copy. `
+      // The wording tracks the clock. It used to say "no off-host backup newer
+      // than 6h", which was true of a box that had been stopped for 11 of those
+      // hours and running for 112 seconds — the 2026-08-17 12:02:02Z page. What
+      // the alert can actually claim is UNPROTECTED RUNNING TIME, so it says
+      // that. Rewording changes the Better Stack fingerprint and re-pages once;
+      // worth it, because the old sentence described something the query no
+      // longer measures.
+      message: `${m.staleBackups} RUNNING sandbox(es) have been running more than ${BACKUP_STALE_MIN / 60}h `
+        + `(or ${BACKUP_STALE_INTERVAL_MULTIPLE}× their own backup_interval_min, whichever is longer) since their last off-host copy — that much work is lost if the host is. `
         + `Normal per-host lag is ~1.9h, so this is not the backup deficit. `
         // NAMED, not a query to run later. The ten firings on 2026-08-16 each
         // shipped a SELECT instead of an answer, and the answer expires: the two

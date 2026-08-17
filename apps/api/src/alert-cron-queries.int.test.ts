@@ -574,13 +574,23 @@ dbTest('a backlog on a DOWN host does not count — silentHosts owns that', asyn
 // observed drain stall (1.15 h), doubled.
 
 /** A running sandbox whose newest off-host copy is `ageMin` minutes old. */
+// startedMin is how long the sandbox has been RUNNING, and it defaults to the
+// full age of the row because that is what every case below meant before the
+// clock changed: a box that came up when it was created and never stopped.
+//
+// It is set EXPLICITLY rather than left NULL. Measured on prod: 81 running
+// sandboxes, 0 with a NULL started_at and 0 with started_at < created_at — so a
+// fixture that leaves it NULL exercises only the COALESCE fallback and would
+// have passed every assertion in this file while the real column went untested.
+// That is the same fixture defect as the 32-char SHAs in casGC's suite.
 async function staleSbx(
   rel: { orgId: string; templateId: string; hostId: string },
-  o: { ageMin: number; never?: boolean; set?: string },
+  o: { ageMin: number; never?: boolean; set?: string; startedMin?: number },
 ): Promise<string> {
   const id = await makeSandbox(pg!, rel, { state: 'running' });
   await pg!`UPDATE sandboxes
                SET created_at          = now() - make_interval(mins => ${o.ageMin + 60}),
+                   started_at          = now() - make_interval(mins => ${o.startedMin ?? o.ageMin + 60}),
                    last_backup_at      = ${o.never ? null : pg!`now() - make_interval(mins => ${o.ageMin})`},
                    backup_interval_min = 60,
                    backup_state        = 'pending'
@@ -655,6 +665,150 @@ dbTest('sandboxes the platform never backs up are not counted as unprotected', a
     await staleSbx(f, { ageMin: old, set: `state = 'stopped'` });
     await staleSbx(f, { ageMin: old, set: 'deleted_at = now()' });
     expect((await gather(pg!, readConfig({}))).metrics.staleBackups).toBe(before);
+  } finally {
+    await dropFixture(f);
+  }
+});
+
+// ── 2026-08-17: the clock charged a sandbox for the hours it spent STOPPED ────
+//
+// 12:02:02Z, one RUNNING sandbox reported unprotected. sbx_01KY6DGQ… had
+// started at 12:00:10; its backup was created at 12:00:12 and finished at
+// 12:02:46. The page landed 44 SECONDS BEFORE the backup it was complaining
+// about completed, and claimed a 12-hour deficit for a box that had been
+// running for 112 seconds — it was stopped for the other 11 hours, a scheduled
+// 00:00/12:00 workload.
+//
+// What is at risk is WORK DONE SINCE THE LAST COPY, and a stopped sandbox does
+// no work: its disk is at rest behind the stop-snapshot. Ageing on the backup
+// alone charges it for time in which nothing could be lost.
+//
+// MEASURED over 7 days of host_commands — immutable, because last_backup_at is
+// mutable and cannot answer a question about the past (the 2026-08-13
+// torn-manifest trap):
+//
+//   12,972 backups, of which 155 began >6 h after the previous one finished
+//   141 of those 155 — 91% — the sandbox was STOPPED in the gap (avg 22.0 h)
+//    14 of those 155 the sandbox RAN the whole gap (avg 40.4 h)
+//
+// So the old clock was wrong 91% of the time it fired, and the 14 real ones
+// must survive the fix.
+
+dbTest('a sandbox that just started is NOT unprotected, however old its last backup', async () => {
+  // The 2026-08-17 firing, reproduced: a 12-hour-old backup on a box that has
+  // been running for two minutes. At most two minutes of work is at risk.
+  const f = await backupFixture();
+  try {
+    const before = (await gather(pg!, readConfig({}))).metrics.staleBackups;
+    await staleSbx(f, { ageMin: 12 * 60, startedMin: 2 });
+    const g = await gather(pg!, readConfig({}));
+    expect(g.failed).toEqual([]);
+    expect(g.metrics.staleBackups).toBe(before);
+  } finally {
+    await dropFixture(f);
+  }
+});
+
+dbTest('a sandbox that RAN the whole gap still pages — the 14 real ones survive', async () => {
+  // The other side, and the one that makes this a fix rather than a silencer.
+  // A box running 20 h on a 12-h-old copy has 12 h of work on one disk. Under
+  // GREATEST the started_at is older than the backup, so the backup wins and it
+  // fires exactly as before.
+  const f = await backupFixture();
+  try {
+    const before = (await gather(pg!, readConfig({}))).metrics.staleBackups;
+    await staleSbx(f, { ageMin: 12 * 60, startedMin: 20 * 60 });
+    const g = await gather(pg!, readConfig({}));
+    expect(g.metrics.staleBackups).toBe(before + 1);
+    expect(evaluate(g.metrics, readConfig({})).find((a) => a.key === 'backup_stale')?.severity)
+      .toBe('critical');
+  } finally {
+    await dropFixture(f);
+  }
+});
+
+dbTest('a long-running sandbox with a FRESH backup is not counted', async () => {
+  // The other way to get this wrong, and the one a negative control caught:
+  // ageing on started_at ALONE passes every other test in this file while
+  // paging about a box backed up ten minutes ago, purely for having been up a
+  // long time — which is most of the fleet. GREATEST is what makes a fresh copy
+  // count; a bare started_at would page on 20 h of uptime regardless.
+  const f = await backupFixture();
+  try {
+    const before = (await gather(pg!, readConfig({}))).metrics.staleBackups;
+    await staleSbx(f, { ageMin: 10, startedMin: 20 * 60 });
+    const g = await gather(pg!, readConfig({}));
+    expect(g.failed).toEqual([]);
+    expect(g.metrics.staleBackups).toBe(before);
+  } finally {
+    await dropFixture(f);
+  }
+});
+
+dbTest('a NEVER-backed-up sandbox that just started is not counted either', async () => {
+  // Deliberate, and the case most likely to look wrong. A row created 50 h ago
+  // that has never been backed up but started 2 minutes ago holds 2 minutes of
+  // work; the rest of its disk came off the stop-snapshot. The never-backed-up
+  // case that DOES matter — created long ago and running ever since — is the
+  // existing test above, and it still counts.
+  const f = await backupFixture();
+  try {
+    const before = (await gather(pg!, readConfig({}))).metrics.staleBackups;
+    await staleSbx(f, { ageMin: 3000, never: true, startedMin: 2 });
+    expect((await gather(pg!, readConfig({}))).metrics.staleBackups).toBe(before);
+  } finally {
+    await dropFixture(f);
+  }
+});
+
+dbTest('a NULL started_at falls back to created_at rather than excusing the sandbox', async () => {
+  // Defensive. Prod has no NULLs today, but COALESCE(started_at, created_at)
+  // must fail toward PAGING: a row whose start we cannot date is judged on its
+  // full age, exactly as the old predicate did. The opposite default would make
+  // one missing timestamp silently protect a sandbox forever.
+  const f = await backupFixture();
+  try {
+    const before = (await gather(pg!, readConfig({}))).metrics.staleBackups;
+    await staleSbx(f, { ageMin: Math.round(4.81 * 24 * 60), set: 'started_at = NULL' });
+    expect((await gather(pg!, readConfig({}))).metrics.staleBackups).toBe(before + 1);
+  } finally {
+    await dropFixture(f);
+  }
+});
+
+dbTest('an IN-FLIGHT backup does not excuse a real deficit', async () => {
+  // The obvious second clause, deliberately not written. A sandbox that ran 20 h
+  // without a copy is 20 h unprotected, and starting a backup does not
+  // retroactively protect those hours — suppressing it would blind the alert at
+  // the exact moment the deficit is being remedied. Pinned so nobody "finishes
+  // the fix" by adding it.
+  const f = await backupFixture();
+  try {
+    const before = (await gather(pg!, readConfig({}))).metrics.staleBackups;
+    const id = await staleSbx(f, { ageMin: 12 * 60, startedMin: 20 * 60 });
+    await makeHostCommand(pg!, { hostId: f.hostId, sandboxId: id }, { op: 'sandbox.backup', status: 'in_progress' });
+    expect((await gather(pg!, readConfig({}))).metrics.staleBackups).toBe(before + 1);
+  } finally {
+    await dropFixture(f);
+  }
+});
+
+dbTest('the count and the named detail agree under the new clock', async () => {
+  // The two queries are one predicate, and the drift between them is its own
+  // bug class. A body naming a box the headline does not count is how an
+  // operator learns to distrust both.
+  const f = await backupFixture();
+  try {
+    const g0 = await gather(pg!, readConfig({}));
+    const justStarted = await staleSbx(f, { ageMin: 12 * 60, startedMin: 2 });
+    const reallyStale = await staleSbx(f, { ageMin: 12 * 60, startedMin: 20 * 60 });
+    const g = await gather(pg!, readConfig({}));
+    expect(g.metrics.staleBackups).toBe(g0.metrics.staleBackups + 1);
+    expect(g.staleBackupDetail).toContain(reallyStale);
+    expect(g.staleBackupDetail).not.toContain(justStarted);
+    // The number in the body is unprotected RUNNING time, not the backup's age:
+    // 20 h since the box came up on a 12-h-old copy reads as 12 h, not 20 h.
+    expect(g.staleBackupDetail).toMatch(new RegExp(`${reallyStale} \\(host_[^,]+, 1[12](\\.\\d)?h running since last backup\\)`));
   } finally {
     await dropFixture(f);
   }
