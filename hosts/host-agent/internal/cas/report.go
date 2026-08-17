@@ -59,10 +59,10 @@ var Report = func(err error, where string, kv map[string]string) {}
 const quarantineHitWindow = 30 * time.Minute
 
 var (
-	qHitMu     sync.Mutex
-	qHitDue    int       // hits since the last report, INCLUDING the one being reported
-	qHitLast   time.Time // zero value => first hit reports immediately
-	qHitFirst  string    // sha of the first hit in the current window, for the message
+	qHitMu    sync.Mutex
+	qHitDue   int       // hits since the last report, INCLUDING the one being reported
+	qHitLast  time.Time // zero value => first hit reports immediately
+	qHitFirst string    // sha of the first hit in the current window, for the message
 )
 
 func reportQuarantineHit(sha, trashKey string) {
