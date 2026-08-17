@@ -118,7 +118,9 @@ func patchTemplateFiles(ctx context.Context, newTemplateID, sourceTemplateID, so
 	//    1/2=errors corrected (fine); 4=uncorrected, 8=operational, 16=usage all
 	//    fail. There is NO downstream resize2fs integrity gate here, so e2fsck IS
 	//    the check — anything past "corrected" must fail the patch.
-	if err := fsckExt4(rootfs); err != nil {
+	// A correction here is the repair this step exists to make, so the
+	// "repaired" return is deliberately dropped — see fsckExt4.
+	if _, _, err := fsckExt4(rootfs); err != nil {
 		return nil, fmt.Errorf("template.patch: %w", err)
 	}
 
@@ -186,16 +188,39 @@ func assertStagedFileSize(path string) (int64, error) {
 // fsckExt4 runs e2fsck and interprets its BITMASK exit: 0=clean, 1/2=errors
 // corrected (acceptable); anything else — 4=uncorrected, 8=operational, 16=usage,
 // or -1=couldn't run — fails so a corrupt image never ships.
-func fsckExt4(ext4Path string) error {
+//
+// It RETURNS whether anything was corrected, because the two callers mean
+// opposite things by it:
+//
+//   - template.patch has just rewritten inodes in place with debugfs, so a
+//     correction is the repair it asked for. Expected. Not worth a word.
+//   - restore_from_backup is checking an image that came back from S3 and
+//     should have been byte-identical to what was written. A correction there
+//     means THE BACKUP WAS DAMAGED — the exact 2026-08-15 failure — and
+//     collapsing it into "no error" throws away the only warning available
+//     before the next restore of that image.
+//
+// Measured on a prod host (ams-3, e2fsck 1.47.0) before relying on this,
+// because a check that fires on healthy input is worse than no check:
+//
+//	clean unmount .................................. exit 0
+//	image copied while mounted and DIRTY ........... exit 0 ("recovering journal")
+//	fsfreeze then copy (what prep_snapshot does) ... exit 0
+//	scribbled inode table (the incident's shape) ... exit 1, 200 corrections
+//
+// Journal replay — the one benign path that could have made this routine —
+// exits 0. So exit 1/2 on a restored image is never normal.
+func fsckExt4(ext4Path string) (repaired bool, output string, err error) {
 	cmd := exec.Command("e2fsck", "-fy", ext4Path)
-	out, err := cmd.CombinedOutput()
+	out, cerr := cmd.CombinedOutput()
 	if cmd.ProcessState == nil {
-		return fmt.Errorf("e2fsck failed to run on %s: %w", ext4Path, err)
+		return false, "", fmt.Errorf("e2fsck failed to run on %s: %w", ext4Path, cerr)
 	}
-	if code := cmd.ProcessState.ExitCode(); code < 0 || code > 2 {
-		return fmt.Errorf("e2fsck exit=%d (uncorrected corruption / operational error) on %s: %s", code, ext4Path, truncateBytes(out, 400))
+	code := cmd.ProcessState.ExitCode()
+	if code < 0 || code > 2 {
+		return false, "", fmt.Errorf("e2fsck exit=%d (uncorrected corruption / operational error) on %s: %s", code, ext4Path, truncateBytes(out, 400))
 	}
-	return nil
+	return code != 0, truncateBytes(out, 400), nil
 }
 
 var debugfsSizeRe = regexp.MustCompile(`Size:\s+(\d+)`)

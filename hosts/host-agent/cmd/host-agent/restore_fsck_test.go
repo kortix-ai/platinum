@@ -59,7 +59,7 @@ func TestRepairableImagesStillBoot(t *testing.T) {
 	// that makes operators delete the gate.
 	for _, code := range []string{"0", "1", "2"} {
 		fakeE2fsck(t, "exit "+code)
-		if err := fsckExt4("/tmp/whatever.ext4"); err != nil {
+		if _, _, err := fsckExt4("/tmp/whatever.ext4"); err != nil {
 			t.Fatalf("e2fsck exit %s must be accepted, got: %v", code, err)
 		}
 	}
@@ -72,7 +72,7 @@ func TestTheImageThatCausedTheIncidentIsRejected(t *testing.T) {
 	// mean we do not know the filesystem is sound, and not knowing is a reject.
 	for _, code := range []string{"4", "8", "16"} {
 		fakeE2fsck(t, "exit "+code)
-		err := fsckExt4("/tmp/whatever.ext4")
+		_, _, err := fsckExt4("/tmp/whatever.ext4")
 		if err == nil {
 			t.Fatalf("e2fsck exit %s was accepted — a damaged rootfs would boot", code)
 		}
@@ -94,13 +94,13 @@ func TestABrokenToolIsNotAPass(t *testing.T) {
 	// 1.47.0 is present on all three prod hosts; verified before shipping,
 	// because fail-closed on a host without it means no restores at all.
 	fakeE2fsck(t, "kill -9 $$")
-	if err := fsckExt4("/tmp/whatever.ext4"); err == nil {
+	if _, _, err := fsckExt4("/tmp/whatever.ext4"); err == nil {
 		t.Fatal("a KILLED e2fsck was treated as a pass")
 	}
 
 	// Empty PATH: exec cannot find the binary at all.
 	t.Setenv("PATH", t.TempDir())
-	if err := fsckExt4("/tmp/whatever.ext4"); err == nil {
+	if _, _, err := fsckExt4("/tmp/whatever.ext4"); err == nil {
 		t.Fatal("a MISSING e2fsck was treated as a pass")
 	}
 }

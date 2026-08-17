@@ -3024,11 +3024,34 @@ func handle(ctx context.Context, c hostCommand) {
 		// not retain multi-gigabyte forensic copies here — unreaped rejects
 		// would become a disk-pressure incident of their own; a quarantine
 		// dir needs its own retention reaper before it is safe to add.
-		if ferr := fsckExt4(stagedRootfs); ferr != nil {
+		repaired, fsckOut, ferr := fsckExt4(stagedRootfs)
+		if ferr != nil {
 			_ = os.RemoveAll(stageDir)
 			errMsg = fmt.Sprintf("restore_from_backup: refusing to boot a damaged rootfs: %v", ferr)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 			break
+		}
+		// WHAT THE GATE FOUND HAS TO LEAVE THE HOST.
+		//
+		// Passing silently was how the ORIGINAL bug hid: 99 restores in 14 days
+		// looked exactly like 99 validated ones. So the clean case logs, once,
+		// and only to the journal — a guard that works is not an incident.
+		//
+		// A REPAIR is different and must page. This image came back from S3 and
+		// should have been byte-identical to what was written; e2fsck exit 1/2
+		// means it was not, and journal replay does NOT produce that (measured
+		// — see fsckExt4). The boot still proceeds, because a repaired image is
+		// bootable and refusing would turn a recoverable restore into an
+		// outage. But the fact that A BACKUP CAME BACK DAMAGED is the leading
+		// indicator of 2026-08-15 and cannot be the thing we throw away: it is
+		// the only warning that arrives before the next restore of that image.
+		if repaired {
+			captureErr(fmt.Errorf("restore_from_backup: the restored rootfs was DAMAGED and e2fsck corrected it — "+
+				"the sandbox boots, but this backup image was not sound and the backup pipeline that produced it "+
+				"needs looking at: %s", fsckOut),
+				"restore-fsck-repaired", map[string]string{"sandbox": p.SandboxID, "host": hostID})
+		} else {
+			log.Printf("[restore] %s: rootfs fsck clean", p.SandboxID)
 		}
 
 		// Hand the rootfs into the vmdir at the path startVM expects, then
