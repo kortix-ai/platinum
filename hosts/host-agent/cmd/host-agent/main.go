@@ -3051,7 +3051,11 @@ func handle(ctx context.Context, c hostCommand) {
 				"needs looking at: %s", fsckOut),
 				"restore-fsck-repaired", map[string]string{"sandbox": p.SandboxID, "host": hostID})
 		} else {
-			log.Printf("[restore] %s: rootfs fsck clean", p.SandboxID)
+			// Includes the non-zero-exit-but-nothing-corrected case, which is
+			// the overwhelmingly common one on this fleet (2026-08-17: dozens
+			// of restores, five clean e2fsck passes each, non-zero exit, zero
+			// corrections). Journal-only: a guard that works is not an incident.
+			log.Printf("[restore] %s: rootfs fsck clean (%s)", p.SandboxID, fsckOut)
 		}
 
 		// Hand the rootfs into the vmdir at the path startVM expects, then

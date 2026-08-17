@@ -126,7 +126,7 @@ func TestSourceGuardARepairPagesAndACleanCheckOnlyLogs(t *testing.T) {
 	if !strings.Contains(src, "captureErr(") {
 		t.Fatal("the repair is not reported through captureErr, so it never leaves the host journal")
 	}
-	if !strings.Contains(src, `log.Printf("[restore] %s: rootfs fsck clean"`) {
+	if !strings.Contains(src, `log.Printf("[restore] %s: rootfs fsck clean`) {
 		t.Fatal("a clean check logs nothing — a host running the gate and a host where the gate cannot " +
 			"run produce identical journals, which is how #667 hid for 99 restores")
 	}
@@ -136,7 +136,7 @@ func TestSourceGuardACleanCheckDoesNotPage(t *testing.T) {
 	// The other half, and the user-facing rule: a guard that works is not an
 	// incident. If the clean branch ever starts alerting, every restore pages.
 	src := restoreCaseSource(t)
-	i := strings.Index(src, `log.Printf("[restore] %s: rootfs fsck clean"`)
+	i := strings.Index(src, `log.Printf("[restore] %s: rootfs fsck clean`)
 	if i < 0 {
 		t.Fatal("clean-path log line missing")
 	}
@@ -197,5 +197,90 @@ func TestTemplatePatchDoesNotPageOnItsOwnRepair(t *testing.T) {
 	if strings.Contains(src, `"restore-fsck-repaired"`) {
 		t.Fatal("template.patch raises the restore alert — the two call sites mean opposite things by " +
 			"a correction")
+	}
+}
+
+// ── 2026-08-17 17:25: the alert above paged on the EXIT CODE alone ───────────
+//
+// Within an hour of shipping, restore-fsck-repaired fired on restore after
+// restore across all three prod hosts. The e2fsck output it carried was, in
+// full:
+//
+//	Pass 1: Checking inodes, blocks, and sizes
+//	Pass 2: Checking directory structure
+//	Pass 3: Checking directory connectivity
+//	Pass 4: Checking reference counts
+//	Pass 5: Checking group summary information
+//	<label>: 566/262144 files (0.0% non-contiguous), 24246/1048576 blocks
+//
+// Five clean passes and a summary. Not one "Fix", not one inode, nothing
+// corrected — and a non-zero exit anyway.
+//
+// The premise ("journal replay exits 0, so 1/2 is never routine") was measured
+// on a 128 MB loop-mounted image holding one file. It did not survive contact
+// with a real 21 GB rootfs restored from a tar of a live filesystem. Measuring
+// the mechanism is not the same as measuring the workload, and the gap between
+// those two is what reached production.
+//
+// The claim now rests on what e2fsck SAID it did. Corrections always print —
+// that is the whole purpose of -y, which answers "Fix? yes" in the output.
+
+func TestANonZeroExitWithNothingCorrectedIsNotDamage(t *testing.T) {
+	// The exact production output, verbatim, with the exit code that paged.
+	clean := "e2fsck 1.47.0 (5-Feb-2023)\n" +
+		"Pass 1: Checking inodes, blocks, and sizes\n" +
+		"Pass 2: Checking directory structure\n" +
+		"Pass 3: Checking directory connectivity\n" +
+		"Pass 4: Checking reference counts\n" +
+		"Pass 5: Checking group summary information\n" +
+		"org_01kveamybs9h: 566/262144 files (0.0% non-contiguous), 24246/1048576 blocks\n"
+	for _, code := range []string{"1", "2"} {
+		fakeE2fsck(t, "cat <<'EOT'\n"+clean+"EOT\nexit "+code)
+		repaired, out, err := fsckExt4("/tmp/whatever.ext4")
+		if err != nil {
+			t.Fatalf("exit %s must still be accepted: %v", code, err)
+		}
+		if repaired {
+			t.Fatalf("exit %s with FIVE CLEAN PASSES was reported as damage — this is the 2026-08-17 "+
+				"pager storm, dozens of pages in an hour claiming backups were corrupt", code)
+		}
+		if !strings.Contains(out, "exit="+code) {
+			t.Fatalf("the exit code is missing from the detail (%q) — the first version omitted it and "+
+				"the alert could not be diagnosed from the page at all", out)
+		}
+	}
+}
+
+func TestREALCorrectionsAreStillReported(t *testing.T) {
+	// The other side, and the whole reason the alert exists: a backup that came
+	// back genuinely damaged must still page. Each of these is a line e2fsck -y
+	// actually prints when it changes something.
+	for _, line := range []string{
+		"Inode 393672 ref count is 2, should be 1.  Fix? yes",
+		"Free blocks count wrong (12345, counted=12000).  Fix? yes",
+		"Unattached inode 4711",
+		"Deleted inode 12 has zero dtime.  Fix? yes",
+		"Block bitmap differences:  +1234",
+		"Inode 2 ref count is 5, should be 4.  FIXED.",
+	} {
+		fakeE2fsck(t, "echo '"+line+"'; exit 1")
+		repaired, _, err := fsckExt4("/tmp/whatever.ext4")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !repaired {
+			t.Fatalf("a real correction went unreported: %q — a damaged backup would be silent", line)
+		}
+	}
+}
+
+func TestACleanExitZeroIsNeverDamage(t *testing.T) {
+	fakeE2fsck(t, "echo 'Pass 5: Checking group summary information'; exit 0")
+	repaired, out, err := fsckExt4("/tmp/whatever.ext4")
+	if err != nil || repaired {
+		t.Fatalf("exit 0 reported repaired=%v err=%v", repaired, err)
+	}
+	if !strings.Contains(out, "exit=0") {
+		t.Fatalf("detail %q does not carry the exit code", out)
 	}
 }

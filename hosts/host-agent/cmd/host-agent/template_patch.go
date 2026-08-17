@@ -210,6 +210,64 @@ func assertStagedFileSize(path string) (int64, error) {
 //
 // Journal replay — the one benign path that could have made this routine —
 // exits 0. So exit 1/2 on a restored image is never normal.
+// THE EXIT CODE ALONE IS NOT EVIDENCE OF DAMAGE. That was my mistake and it
+// paged prod dozens of times within an hour of shipping.
+//
+// PROD 2026-08-17 17:25: restore-fsck-repaired fired on restore after restore,
+// and the e2fsck output it carried was, in full:
+//
+//	Pass 1: Checking inodes, blocks, and sizes
+//	Pass 2: Checking directory structure
+//	Pass 3: Checking directory connectivity
+//	Pass 4: Checking reference counts
+//	Pass 5: Checking group summary information
+//	<label>: 566/262144 files (0.0% non-contiguous), 24246/1048576 blocks
+//
+// Five clean passes and a summary. Not one "Fix", not one inode, nothing
+// corrected — and a non-zero exit anyway.
+//
+// The premise I shipped on ("journal replay exits 0, so 1/2 is never routine")
+// was measured on a 128 MB loop-mounted image with one file. It did not survive
+// contact with a real 21 GB rootfs restored from a tar of a live filesystem.
+// Measuring the mechanism is not the same as measuring the workload.
+//
+// So the claim now rests on what e2fsck actually SAID it did. Corrections
+// always print — that is the entire purpose of -y, which answers "Fix? yes" in
+// the output. A non-zero exit with no correction line is reported as a log
+// line and nothing more.
+// A CLEAN e2fsck RUN HAS A KNOWN SHAPE, and anything outside it is a change.
+//
+// The first attempt at this was an allowlist of correction markers, and one of
+// them ("reference count") matched the entirely benign heading "Pass 4:
+// Checking reference counts". An allowlist of things-that-mean-damage has to be
+// complete to be safe AND precise to be quiet, and it was neither.
+//
+// So the test is inverted: strip the lines a clean run always prints, and treat
+// whatever is left as a correction. That fails toward REPORTING — an e2fsck
+// line nobody anticipated is surfaced rather than swallowed — which is the
+// right direction for a data-integrity signal, while still being silent on the
+// exact output prod produces dozens of times an hour.
+var fsckBenignLine = regexp.MustCompile(`^(` +
+	`e2fsck \d+\.\d+.*` + // version banner
+	`|Pass \d+: .*` + // the five pass headings
+	`|.*: recovering journal` + // journal replay: expected on any live-fs image
+	`|.*: clean, \d+/\d+ files, \d+/\d+ blocks` + // already-clean short form
+	`|.*: \d+/\d+ files \([0-9.]+% non-contiguous\), \d+/\d+ blocks` + // summary
+	`)\s*$`)
+
+// fsckCorrected reports whether e2fsck's output shows it CHANGED something.
+func fsckCorrected(out string) bool {
+	for _, line := range strings.Split(out, "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		if !fsckBenignLine.MatchString(strings.TrimRight(line, "\r")) {
+			return true
+		}
+	}
+	return false
+}
+
 func fsckExt4(ext4Path string) (repaired bool, output string, err error) {
 	cmd := exec.Command("e2fsck", "-fy", ext4Path)
 	out, cerr := cmd.CombinedOutput()
@@ -220,7 +278,14 @@ func fsckExt4(ext4Path string) (repaired bool, output string, err error) {
 	if code < 0 || code > 2 {
 		return false, "", fmt.Errorf("e2fsck exit=%d (uncorrected corruption / operational error) on %s: %s", code, ext4Path, truncateBytes(out, 400))
 	}
-	return code != 0, truncateBytes(out, 400), nil
+	// The exit code is kept in the returned text because without it the alert
+	// could not be diagnosed at all — the first version omitted it and left me
+	// unable to tell 1 from 2 from the page.
+	detail := fmt.Sprintf("exit=%d %s", code, truncateBytes(out, 400))
+	if code == 0 {
+		return false, detail, nil
+	}
+	return fsckCorrected(string(out)), detail, nil
 }
 
 var debugfsSizeRe = regexp.MustCompile(`Size:\s+(\d+)`)
