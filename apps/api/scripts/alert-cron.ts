@@ -191,6 +191,10 @@ export interface Metrics {
   // Counts sandboxes the platform tombstoned while a completed backup existed
   // for them. Not a threshold metric: one is an incident.
   restorableDestroyed: number;
+  /** Projected days until the fleet's fullest host reaches the 85% reclaim
+   *  valve, at the growth rate measured since the stored anchor. INVERTED:
+   *  Infinity means "no trend known / not shrinking", never an alert. */
+  diskDaysToValve: number;
 }
 
 // How old the newest off-host copy of a RUNNING sandbox may get before it is an
@@ -235,6 +239,16 @@ export interface Metrics {
 // Not a knob. A threshold you can tune from the environment is a threshold that
 // gets tuned until it stops firing; this one is re-derived by re-running the
 // two queries above.
+/** Minimum age of the stored disk anchor before a rate is computed from it.
+ *  alert-cron ticks every ~2 min and a 2-minute delta is one backup landing;
+ *  6 h is long enough that a burst averages out and short enough that a real
+ *  change in slope is visible the same day. */
+export const DISK_ANCHOR_MIN_H = 6;
+/** Page when the fullest host is projected to reach the 85% reclaim valve
+ *  within this many days. Sized off what a response actually takes: the sweep
+ *  runs nightly, and a code fix + promote + roll took ~4 h on 2026-08-17, so a
+ *  fortnight is several independent chances to act rather than a scramble. */
+export const DISK_DAYS_WARN = 14;
 export const BACKUP_STALE_MIN = 360;
 export const BACKUP_STALE_INTERVAL_MULTIPLE = 6;
 
@@ -275,7 +289,7 @@ export function dbUnreachableAlert(detail: string): Alert {
 // cordonedDetail is context, not a metric: it is the human-readable 'ip (reason)'
 // list that makes the cordon page actionable at a glance. Metrics stays strictly
 // numeric so every value in it is threshold-comparable.
-type CheckKey = keyof Metrics | 'cordonedDetail' | 'destroyedDetail' | 'staleBackupDetail';
+type CheckKey = keyof Metrics | 'cordonedDetail' | 'destroyedDetail' | 'staleBackupDetail' | 'diskTrendDetail';
 
 export interface GatherResult {
   metrics: Metrics;
@@ -288,6 +302,10 @@ export interface GatherResult {
   /** 'sbx_… (host_…, Nh)' for each sandbox in staleBackups. Same role again,
    *  and this one is the reason the pattern exists — see the alert body. */
   staleBackupDetail: string;
+  /** 'ip pct% (N GiB to the valve)' per ready host, ordered by who runs out
+   *  first — so the disk page carries the answer instead of a prompt to go and
+   *  measure, which is what happened on 2026-08-17. */
+  diskTrendDetail: string;
   /** The check keys, in the exact order their queries were issued. The unit
    *  suite scripts a fake `sql` whose Nth call is the Nth check, so it needs
    *  this to bind scripted rows to metrics BY NAME. Without it, inserting a
@@ -623,6 +641,86 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
                 GREATEST(${BACKUP_STALE_MIN}::int,
                          backup_interval_min * ${BACKUP_STALE_INTERVAL_MULTIPLE}::int))`],
 
+    // ── DISK EQUILIBRIUM: how many days until the fullest host hits the valve ──
+    //
+    // Every other disk check here is a LEVEL: fullHosts at a percentage,
+    // diskCritical at 92%. A level tells you the day it is already too late.
+    // On 2026-08-17 nobody was told anything until a human asked "why is
+    // storage this high" — the fleet was at 63/62/52% and filling at a measured
+    // 1281 GiB/day (10-min window) / 1408 GiB/day (2-hour cross-check), which is
+    // 4 days of headroom, and every level check was green.
+    //
+    // So this measures the DERIVATIVE, against an anchor sample kept in
+    // app_config. There is no disk time series anywhere — host_events holds
+    // discrete events only — and a fixed-size anchor row is deliberately chosen
+    // over a samples table so this can never become its own retention incident
+    // (billing_events reached 999 MB that way).
+    //
+    // THE ANCHOR MUST BE OLD ENOUGH TO MEAN SOMETHING. alert-cron ticks every
+    // ~2 min; a 2-minute delta is one backup landing. The rate is only computed
+    // once the anchor is at least DISK_ANCHOR_MIN_H old, and the anchor rolls
+    // forward when it is used, so the reported rate is a 6h+ trailing average.
+    //
+    // INVERTED, like fleetSlots: no anchor, too young an anchor, a shrinking
+    // fleet, or a malformed row all yield Infinity — "no trend known" — because
+    // the failure mode of a capacity alert must be silence, not a false page.
+    // Shrinking matters in practice: the nightly cas-gc sweep and the reap that
+    // #685 unblocks both drop usage hard, and a negative rate must not project
+    // a negative deadline.
+    ['diskDaysToValve', sql`
+      WITH cur AS (
+        SELECT SUM((metadata->'diskUsage'->>'fsTotalBytes')::numeric
+                   - (metadata->'diskUsage'->>'fsAvailBytes')::numeric) AS used,
+               SUM((metadata->'diskUsage'->>'fsTotalBytes')::numeric)   AS total,
+               MIN((metadata->'diskUsage'->>'fsAvailBytes')::numeric
+                   - (metadata->'diskUsage'->>'fsTotalBytes')::numeric * 0.15) AS worst_headroom
+          FROM hosts
+         WHERE state = 'ready'
+           AND metadata->'diskUsage'->>'fsTotalBytes' IS NOT NULL
+           AND (metadata->'diskUsage'->>'fsTotalBytes')::numeric > 0
+      ), anchor AS (
+        SELECT (value->>'used')::numeric AS used,
+               (value->>'ts')::timestamptz AS ts
+          FROM app_config WHERE key = 'alert.disk_anchor'
+      )
+      SELECT CASE
+               WHEN cur.used IS NULL THEN 'Infinity'
+               WHEN anchor.ts IS NULL THEN 'Infinity'
+               WHEN anchor.ts > now() - (${DISK_ANCHOR_MIN_H}::int * interval '1 hour') THEN 'Infinity'
+               WHEN cur.used <= anchor.used THEN 'Infinity'
+               -- Already AT or past the valve: diskCritical and fullHosts own
+               -- that regime and this check is about LEAD TIME, so it stands
+               -- down rather than emitting 0. It also keeps 0 from ever being a
+               -- legitimate value of this metric — see the guard in evaluate().
+               WHEN cur.worst_headroom <= 0 THEN 'Infinity'
+               ELSE round(
+                 cur.worst_headroom
+                 / ((cur.used - anchor.used)
+                    / (EXTRACT(EPOCH FROM (now() - anchor.ts)) / 86400.0)), 2)::text
+             END AS n
+        FROM cur LEFT JOIN anchor ON true`],
+    // WHICH host runs out first, how fast, and how much is left — so the page is
+    // an answer, not a prompt to go and measure.
+    ['diskTrendDetail', sql`
+      WITH anchor AS (
+        SELECT (value->>'used')::numeric AS used, (value->>'ts')::timestamptz AS ts
+          FROM app_config WHERE key = 'alert.disk_anchor'
+      ), per_host AS (
+        SELECT h.public_ip,
+               round(100 * (1 - (h.metadata->'diskUsage'->>'fsAvailBytes')::numeric
+                              / (h.metadata->'diskUsage'->>'fsTotalBytes')::numeric), 1) AS pct,
+               round(((h.metadata->'diskUsage'->>'fsAvailBytes')::numeric
+                      - (h.metadata->'diskUsage'->>'fsTotalBytes')::numeric * 0.15)
+                     / 1073741824) AS gib_left
+          FROM hosts h
+         WHERE h.state = 'ready'
+           AND h.metadata->'diskUsage'->>'fsTotalBytes' IS NOT NULL
+           AND (h.metadata->'diskUsage'->>'fsTotalBytes')::numeric > 0
+      )
+      SELECT COALESCE(string_agg(
+               public_ip || ' ' || pct || '% (' || gib_left || ' GiB to the valve)', ', '
+               ORDER BY gib_left), '')::text AS n
+        FROM per_host`],
     // ── WE DESTROYED RECOVERABLE CUSTOMER DATA ───────────────────────────────
     //
     // The exact condition, not a proxy for it: a sandbox_deletions row whose
@@ -787,7 +885,8 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
   // must degrade to "no capacity alert", never to a false critical.
-  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0 };
+  const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, cpSamplerStaleSec: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0, readyHosts: 0, hostVmLoss: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0, restorableDestroyed: 0, diskDaysToValve: Number.POSITIVE_INFINITY };
+  let diskDet = '';
   const failed: CheckKey[] = [];
   let detail = '', destroyed = '', staleBk = '';
   const settled = await Promise.allSettled(checks.map(([, q]) => q));
@@ -805,6 +904,13 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
       if (key === 'cordonedDetail') detail = typeof n === 'string' ? n : '';
       else if (key === 'destroyedDetail') destroyed = typeof n === 'string' ? n : '';
       else if (key === 'staleBackupDetail') staleBk = typeof n === 'string' ? n : '';
+      else if (key === 'diskTrendDetail') diskDet = typeof n === 'string' ? n : '';
+      // Returned as text so 'Infinity' survives the wire; a malformed value
+      // degrades to Infinity, i.e. no alert.
+      else if (key === 'diskDaysToValve') {
+        const parsed = typeof n === 'string' ? Number(n) : Number(n);
+        m.diskDaysToValve = Number.isFinite(parsed) ? parsed : Number.POSITIVE_INFINITY;
+      }
       else if (typeof n === 'number') m[key as keyof Metrics] = n;
       else { failed.push(key); console.error(`[alert-cron] check ${key} returned a malformed row`); }
     } else {
@@ -812,7 +918,7 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResu
       console.error(`[alert-cron] check ${key} failed:`, (r.reason as any)?.message ?? r.reason);
     }
   });
-  return { metrics: m, failed, total: checks.length, cordonedDetail: detail, destroyedDetail: destroyed, staleBackupDetail: staleBk, keys: checks.map((c) => c[0]) };
+  return { metrics: m, failed, total: checks.length, cordonedDetail: detail, destroyedDetail: destroyed, staleBackupDetail: staleBk, diskTrendDetail: diskDet, keys: checks.map((c) => c[0]) };
 }
 
 // The fleet-capacity breach streak, persisted in app_config so it survives the
@@ -840,7 +946,7 @@ export async function bumpFleetStreak(sql: postgres.Sql, breached: boolean, cfg:
 // Pure: metrics + config → the alerts that should fire. fleetStreak = how many
 // consecutive ticks the fleet-capacity breach has persisted (see bumpFleetStreak);
 // defaults to "long enough" so callers without state keep threshold semantics.
-export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.MAX_SAFE_INTEGER, cordonedDetail: string = '', destroyedDetail: string = '', staleBackupDetail: string = ''): Alert[] {
+export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.MAX_SAFE_INTEGER, cordonedDetail: string = '', destroyedDetail: string = '', staleBackupDetail: string = '', diskTrendDetail: string = ''): Alert[] {
   const alerts: Alert[] = [];
   if (m.stuckProvisioning > 0)
     alerts.push({ key: 'stuck_provisioning', severity: 'critical', count: m.stuckProvisioning,
@@ -953,6 +1059,28 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
   else if (cfg.fleetCheckEnabled && m.fleetSlots < cfg.fleetSlotsWarn && fleetStreak >= cfg.fleetBreachTicks)
     alerts.push({ key: 'fleet_capacity_low', severity: 'warning', count: fleetDeficit,
       message: `fleet placement headroom is down to ${m.fleetSlots} × ${cfg.ramTightFreeMb} MiB sandboxes (warn <${cfg.fleetSlotsWarn}) — capacity is thinning; plan a host add before the next burst` });
+  // DISK EQUILIBRIUM. Every other disk check is a level; this is the slope.
+  // On 2026-08-17 the fleet sat at 63/62/52% — every level check green — while
+  // filling at a measured ~1.3 TiB/day, which was 4 days of headroom. Nobody was
+  // told until a human asked. A capacity problem you learn about at 92% is a
+  // capacity problem you learn about too late.
+  //
+  // WARNING, not critical, and deliberately: nothing is broken yet and there is
+  // by construction more than a week to act. Making it critical would put a
+  // page with no immediate action next to the ones that mean data is at risk.
+  //
+  // `> 0` is load-bearing, not defensive noise. An all-zero Metrics object is
+  // this file's own sentinel for "NOTHING was measured" — the db_unreachable
+  // alert says exactly that — so a check whose zero value means "no days left"
+  // would page catastrophically on the one run that measured nothing at all.
+  // The query never emits 0 either (see worst_headroom above), so 0 here can
+  // only be the sentinel.
+  if (Number.isFinite(m.diskDaysToValve) && m.diskDaysToValve > 0 && m.diskDaysToValve < DISK_DAYS_WARN)
+    alerts.push({ key: 'disk_equilibrium', severity: 'warning', count: Math.floor(m.diskDaysToValve),
+      message: `host disk reaches the 85% reclaim valve in ~${m.diskDaysToValve.toFixed(1)} days at the growth `
+        + `measured over the last ${DISK_ANCHOR_MIN_H}h+ — this is the SLOPE, not a level; every level check is still green. `
+        + `${diskTrendDetail || 'per-host detail unavailable'}. `
+        + `Reclaim (cas-gc sweep, orphaned warm replicas) or add a host before the valve starts evicting.` });
   if (m.failedBuilds >= cfg.buildFailThreshold)
     alerts.push({ key: 'build_failed', severity: 'critical', count: m.failedBuilds,
       message: `${m.failedBuilds} template build(s) FAILED in the last ${cfg.buildWindowMin}m — check templates.build_logs for the reason` });
@@ -1125,6 +1253,46 @@ export async function markBuildFailuresAnnounced(sql: postgres.Sql, windowMin: n
   }
 }
 
+/** Roll the disk anchor forward once it has been used for a rate.
+ *
+ *  The anchor is one fixed-size app_config row, not a samples table: a disk
+ *  time series does not exist anywhere (host_events holds discrete events), and
+ *  a growing samples table would become its own retention incident — which is
+ *  exactly how billing_events reached 999 MB.
+ *
+ *  Written unconditionally when absent, and re-anchored only once it is older
+ *  than DISK_ANCHOR_MIN_H, so the measured rate is always a 6h+ trailing
+ *  average rather than one backup landing. Never throws: a stale anchor costs a
+ *  slightly older slope, which is strictly better than an exception in the
+ *  alerting path.
+ */
+export async function rollDiskAnchor(sql: postgres.Sql): Promise<boolean> {
+  try {
+    const rows = await sql`
+      INSERT INTO app_config (key, value, updated_by)
+      SELECT 'alert.disk_anchor',
+             jsonb_build_object('ts', now(), 'used',
+               SUM((metadata->'diskUsage'->>'fsTotalBytes')::numeric
+                   - (metadata->'diskUsage'->>'fsAvailBytes')::numeric)),
+             'alert-cron'
+        FROM hosts
+       WHERE state = 'ready'
+         AND metadata->'diskUsage'->>'fsTotalBytes' IS NOT NULL
+         AND (metadata->'diskUsage'->>'fsTotalBytes')::numeric > 0
+      HAVING SUM((metadata->'diskUsage'->>'fsTotalBytes')::numeric) > 0
+      ON CONFLICT (key) DO UPDATE
+        SET value = EXCLUDED.value, updated_at = now(), updated_by = 'alert-cron'
+      WHERE (app_config.value->>'ts')::timestamptz
+              < now() - (${DISK_ANCHOR_MIN_H}::int * interval '1 hour')
+      RETURNING 1 AS n`;
+    return rows.length > 0;
+  } catch (e) {
+    console.error('[alert-cron] could not roll the disk anchor (slope will use the older sample):',
+      (e as Error)?.message ?? e);
+    return false;
+  }
+}
+
 /** The re-notify gate. EVERY alert passes through here before delivery.
  *
  *  The per-check watermarks (cordonAlertedAt, the build-failure watermark) stop
@@ -1223,7 +1391,15 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
   if (!(await probe())) {
     alerts = [dbUnreachableAlert('select 1 failed on 3 attempts over ~4s')];
   } else {
-    const { metrics, failed, total, cordonedDetail, destroyedDetail, staleBackupDetail } = await gather(sql, cfg);
+    const { metrics, failed, total, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail } = await gather(sql, cfg);
+    // Unconditional, and BEFORE any early return: the anchor has to be written
+    // on the very first tick or no slope is ever computable, and it must keep
+    // rolling on ticks that raise nothing — which is most of them. Placing it
+    // behind an alert (the way the cordon/build watermarks sit) would mean the
+    // disk trend is only measurable once it is already firing.
+    if (await rollDiskAnchor(sql)) {
+      console.log(`[alert-cron] disk anchor re-based (slope is measured over >=${DISK_ANCHOR_MIN_H}h)`);
+    }
     console.log(`[alert-cron] metrics=${JSON.stringify(metrics)} failed=${failed.length}/${total}`);
     if (failed.length > 0 && !(await probe())) {
       // The DB died / failed over MID-RUN: max:1 serializes the 7 checks on one
@@ -1232,7 +1408,7 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
       alerts = [dbUnreachableAlert(`${failed.length}/${total} checks rejected and the DB is no longer answering`)];
     } else {
       const streak = await bumpFleetStreak(sql, metrics.fleetSlots < cfg.fleetSlotsWarn, cfg);
-      alerts = evaluate(metrics, cfg, streak, cordonedDetail, destroyedDetail, staleBackupDetail);
+      alerts = evaluate(metrics, cfg, streak, cordonedDetail, destroyedDetail, staleBackupDetail, diskTrendDetail);
     }
   }
   if (alerts.length === 0) return alerts;

@@ -250,7 +250,7 @@ const CHECK_KEYS = [
   'stuckProvisioning', 'silentHosts', 'readyHosts', 'cpSamplerStaleSec', 'queueBacklog', 'failedCommands', 'fullHosts',
   'fleetSlots', 'hostErrorSpike', 'recurringFailure', 'cordonedOrDiskCrit', 'diskCritical',
   'cordonedDetail', 'failedBuilds', 'userFacingDenials', 'hostVmLoss', 'ourDbConns',
-  'staleBackups', 'restorableDestroyed', 'destroyedDetail', 'staleBackupDetail',
+  'staleBackups', 'diskDaysToValve', 'diskTrendDetail', 'restorableDestroyed', 'destroyedDetail', 'staleBackupDetail',
 ] as const;
 function makeSql(script: Outcome[], fallback: Outcome = 'ok') {
   const calls: string[] = [];
