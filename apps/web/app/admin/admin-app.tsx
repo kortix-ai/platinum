@@ -1664,9 +1664,31 @@ const EditCacheNodeModal = ({ node, token, onClose, onSaved }) => {
   const [weight, setWeight] = useState(node.weight);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
+  // The raise ceiling the CP will enforce, recomputed from the same numbers it
+  // uses: 70% of the node's reported free space plus what the cache already
+  // holds. Without a filesystem_available_bytes in the last heartbeat the CP
+  // refuses the raise, so the input is not offered at all.
+  const currentBytes = Number(node.capacity_bytes) || 0;
+  const availBytes = Number(node.metadata?.filesystem_available_bytes);
+  const ceilingBytes = Number.isFinite(availBytes)
+    ? Math.floor((availBytes + (Number(node.used_bytes) || 0)) * 0.7) : null;
+  const minRaiseGiB = Math.floor(currentBytes / 1024 ** 3) + 1;
+  const maxRaiseGiB = ceilingBytes === null ? null : Math.floor(ceilingBytes / 1024 ** 3);
+  const canRaise = maxRaiseGiB !== null && maxRaiseGiB >= minRaiseGiB;
+  const [capacityGiB, setCapacityGiB] = useState('');
   const submit = async (e) => {
     e.preventDefault(); setBusy(true); setErr('');
     try {
+      // The raise goes first: it is the change with a ceiling the box can
+      // refuse, and an operator who has to retype a number should not have
+      // had the label saved out from under the failed attempt.
+      if (canRaise && String(capacityGiB).trim() !== '') {
+        const r = await apiFetch(`/v1/admin/cache-nodes/${encodeURIComponent(node.id)}/capacity`, token, {
+          method: 'POST', body: JSON.stringify({ capacity_bytes: Math.floor(Number(capacityGiB) * 1024 ** 3) }),
+        });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) { setErr(j?.error || `${r.status}`); return; }
+      }
       const r = await apiFetch(`/v1/admin/cache-nodes/${encodeURIComponent(node.id)}`, token, {
         method: 'PATCH', body: JSON.stringify({ label: label.trim(), weight: Number(weight) }),
       });
@@ -1684,7 +1706,12 @@ const EditCacheNodeModal = ({ node, token, onClose, onSaved }) => {
         <${Field} label="placement weight" hint="relative capacity/throughput weight; topology changes on the next compute-host discovery refresh">
           <${Input} required type="number" min="1" max="10000" value=${weight} onChange=${(e) => setWeight(+e.target.value)} />
         <//>
-        <p class="text-[10px] text-zinc-600 mb-3">Region, endpoint, and capacity are enrollment attestations and cannot be edited. Disable this node and enroll a replacement to change them.</p>
+        ${canRaise ? html`
+          <${Field} label="raise capacity (GiB)" hint=${`now ${(currentBytes / 1024 ** 3).toFixed(1)} GiB · max ${maxRaiseGiB} GiB (70% of this node's free space). leave blank to keep it. the node picks the new budget up on a heartbeat — nothing is evicted.`}>
+            <${Input} type="number" min=${minRaiseGiB} max=${maxRaiseGiB} step="1" placeholder="unchanged" value=${capacityGiB} onChange=${(e) => setCapacityGiB(e.target.value)} />
+          <//>` : html`
+          <p class="text-[10px] text-zinc-600 mb-3">Capacity cannot be raised right now: this node has not reported its free space recently enough for the control plane to validate a new budget.</p>`}
+        <p class="text-[10px] text-zinc-600 mb-3">Region and endpoint are enrollment attestations and cannot be edited. Capacity can be raised (never lowered) up to 70% of the node's free space.</p>
         ${err && html`<p class="text-red-400 text-[11px] mb-3">${err}</p>`}
         <div class="flex gap-2 justify-end"><${Btn} variant="ghost" type="button" onClick=${onClose}>cancel<//><${Btn} variant="primary" type="submit" disabled=${busy}>${busy ? 'saving…' : 'save'}<//></div>
       </form>
