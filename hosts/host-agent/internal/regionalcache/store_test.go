@@ -907,3 +907,92 @@ func mustStat(t *testing.T, path string) os.FileInfo {
 	}
 	return info
 }
+
+// A raise is pure headroom: the watermarks move, the heap does not. Anything
+// that evicted here would mean a capacity increase costs the node a
+// multi-hundred-gigabyte refill over the network to learn it has more room.
+func TestSetCapacityRaiseRecomputesWatermarksWithoutEviction(t *testing.T) {
+	s := newTestStore(t, 1000, 500, nil)
+	resident := bytes.Repeat([]byte("a"), 300)
+	if _, _, err := s.Put(context.Background(), storeTestSHA(resident), bytes.NewReader(resident)); err != nil {
+		t.Fatal(err)
+	}
+
+	// One publication parked mid-rename holds a real byte reservation, which
+	// is the only way a purely logical over-commit is reachable: eviction can
+	// always free indexed bytes, but it can never free bytes reserved by an
+	// in-flight PUT.
+	blocked := bytes.Repeat([]byte("b"), 450)
+	blockedSHA := storeTestSHA(blocked)
+	renameEntered := make(chan struct{})
+	releaseRename := make(chan struct{})
+	var once sync.Once
+	realRename := s.rename
+	s.rename = func(from, to string) error {
+		if filepath.Base(to) == blockedSHA {
+			once.Do(func() { close(renameEntered) })
+			<-releaseRename
+		}
+		return realRename(from, to)
+	}
+	blockedDone := make(chan error, 1)
+	go func() {
+		_, _, err := s.Put(context.Background(), blockedSHA, bytes.NewReader(blocked))
+		blockedDone <- err
+	}()
+	<-renameEntered
+
+	incoming := bytes.Repeat([]byte("c"), 400)
+	incomingSHA := storeTestSHA(incoming)
+	if _, _, err := s.Put(context.Background(), incomingSHA, bytes.NewReader(incoming)); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("Put beyond the 800-byte high watermark = %v, want capacity", err)
+	}
+	if stats := s.Stats(); stats.Evictions != 0 || stats.Entries != 1 || stats.UsedBytes != 300 {
+		t.Fatalf("refused Put disturbed the index: %+v", stats)
+	}
+
+	if err := s.SetCapacityBytes(4000); err != nil {
+		t.Fatal(err)
+	}
+	stats := s.Stats()
+	if stats.CapacityBytes != 4000 || stats.HighBytes != 3200 || stats.LowBytes != 2000 {
+		t.Fatalf("watermarks after raise = %+v", stats)
+	}
+	if stats.Evictions != 0 || stats.Entries != 1 || stats.UsedBytes != 300 {
+		t.Fatalf("raise evicted or reindexed: %+v", stats)
+	}
+
+	// The LRU picks the new watermark up on the very next reservation: no
+	// restart, no re-scan, no re-registration.
+	if created, _, err := s.Put(context.Background(), incomingSHA, bytes.NewReader(incoming)); err != nil || !created {
+		t.Fatalf("Put after raise = created=%v err=%v", created, err)
+	}
+	close(releaseRename)
+	if err := <-blockedDone; err != nil {
+		t.Fatalf("parked publication = %v", err)
+	}
+	if stats := s.Stats(); stats.Evictions != 0 || stats.Entries != 3 || stats.UsedBytes != 1150 {
+		t.Fatalf("stats after raise = %+v, want 3 entries / 1150 bytes / 0 evictions", stats)
+	}
+}
+
+func TestSetCapacityRejectsInvalid(t *testing.T) {
+	s := newTestStore(t, 1000, 500, nil)
+	if err := s.SetCapacityBytes(0); err == nil {
+		t.Fatal("zero capacity accepted")
+	}
+	if err := s.SetCapacityBytes(-1); err == nil {
+		t.Fatal("negative capacity accepted")
+	}
+	if err := s.SetCapacityBytes(MaxSupportedCapacityBytes + 1); !errors.Is(err, ErrStartupCapacity) {
+		t.Fatalf("capacity above the node limit = %v, want startup capacity", err)
+	}
+	// 600 * 0.8 = 480, which cannot hold one 500-byte object: the same
+	// invariant NewStore refuses to start with.
+	if err := s.SetCapacityBytes(600); err == nil || !strings.Contains(err.Error(), "high watermark") {
+		t.Fatalf("high watermark below one maximum object = %v", err)
+	}
+	if stats := s.Stats(); stats.CapacityBytes != 1000 || stats.HighBytes != 800 || stats.LowBytes != 500 {
+		t.Fatalf("rejected change mutated the store: %+v", stats)
+	}
+}

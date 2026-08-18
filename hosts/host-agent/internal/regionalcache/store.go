@@ -148,8 +148,13 @@ type Store struct {
 	maxIndexMemoryBytes int64
 	highBytes           int64
 	lowBytes            int64
-	verify              VerifyFunc
-	now                 func() time.Time
+	// The watermark FRACTIONS are retained alongside the byte values they
+	// derive so a capacity change can recompute both without the caller
+	// having to re-supply the policy the store was configured with.
+	highWatermark float64
+	lowWatermark  float64
+	verify        VerifyFunc
+	now           func() time.Time
 
 	mu               sync.Mutex
 	entries          map[string]entry
@@ -261,6 +266,8 @@ func NewStore(cfg StoreConfig, verify VerifyFunc) (*Store, error) {
 		maxIndexMemoryBytes: maxIndexMemoryBytes,
 		highBytes:           int64(float64(cfg.CapacityBytes) * cfg.HighWatermark),
 		lowBytes:            int64(float64(cfg.CapacityBytes) * cfg.LowWatermark),
+		highWatermark:       cfg.HighWatermark,
+		lowWatermark:        cfg.LowWatermark,
 		verify:              verify,
 		now:                 now,
 		entries:             make(map[string]entry),
@@ -293,6 +300,41 @@ func NewStore(cfg StoreConfig, verify VerifyFunc) (*Store, error) {
 	return s, nil
 }
 
+// SetCapacityBytes re-points the store at a new byte budget and recomputes
+// both watermarks from the fractions it was configured with.
+//
+// Only the three numbers change. The LRU heap, the index, and every file on
+// disk are left exactly as they are: reservePublicationLocked reads
+// s.highBytes under this same mutex, so the next reservation simply sees the
+// new headroom. A RAISE therefore costs nothing and evicts nothing — which is
+// the whole point, because a cache node that had to drop its objects to learn
+// it has more room would refill hundreds of gigabytes over the network for no
+// reason.
+//
+// Lowering is accepted here only because the store is not the right place to
+// hold that policy: the control plane refuses a lowering outright (it would
+// force mass eviction and invalidate used_bytes accounting), and the node's
+// adoption rule is a monotonic max, so nothing in the running system calls
+// this with a smaller number.
+func (s *Store) SetCapacityBytes(capacity int64) error {
+	if capacity <= 0 {
+		return errors.New("regional cache: capacity must be positive")
+	}
+	if capacity > MaxSupportedCapacityBytes {
+		return fmt.Errorf("%w: capacity_bytes=%d max=%d", ErrStartupCapacity, capacity, MaxSupportedCapacityBytes)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	highBytes := int64(float64(capacity) * s.highWatermark)
+	if highBytes < s.maxObjectBytes {
+		return errors.New("regional cache: high watermark must fit one maximum-sized object")
+	}
+	s.capacityBytes = capacity
+	s.highBytes = highBytes
+	s.lowBytes = int64(float64(capacity) * s.lowWatermark)
+	return nil
+}
+
 func MaxEntriesForIndexMemory(memoryBytes int64) int {
 	if memoryBytes <= 0 {
 		return 0
@@ -310,6 +352,23 @@ func filesystemAvailableBytes(path string) (int64, error) {
 		return 0, err
 	}
 	blocks, blockSize := uint64(st.Bavail), uint64(st.Bsize)
+	if blockSize != 0 && blocks > uint64(^uint64(0)>>1)/blockSize {
+		return int64(^uint64(0) >> 1), nil
+	}
+	return int64(blocks * blockSize), nil
+}
+
+// FilesystemTotalBytes reports the size of the filesystem backing path,
+// including the bytes this cache is already using. It is the physical ceiling
+// the node clamps an adopted capacity to: policy (what fraction of the disk
+// the cache may claim) lives in the control plane, but "cannot be larger than
+// the disk" is a mechanism the node enforces for itself.
+func FilesystemTotalBytes(path string) (int64, error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(path, &st); err != nil {
+		return 0, err
+	}
+	blocks, blockSize := uint64(st.Blocks), uint64(st.Bsize)
 	if blockSize != 0 && blocks > uint64(^uint64(0)>>1)/blockSize {
 		return int64(^uint64(0) >> 1), nil
 	}
