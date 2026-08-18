@@ -298,7 +298,15 @@ func TestControlPlaneHeartbeatUsesNodeKeyAndReturnsServeDecision(t *testing.T) {
 	if err != nil || !allow {
 		t.Fatalf("allow=%t err=%v", allow, err)
 	}
-	for _, key := range []string{"used_bytes", "object_count", "hit_count", "miss_count", "eviction_count", "error_count", "filesystem_available_bytes", "physical_reserved_bytes", "disk_healthy", "agent_version"} {
+	for _, key := range []string{
+		"used_bytes", "object_count", "hit_count", "miss_count", "eviction_count", "error_count",
+		"filesystem_available_bytes", "physical_reserved_bytes", "disk_healthy", "agent_version",
+		// Write-path counters. Without these the control plane could only ever
+		// show hits, misses, and errors, so a node dropping a fifth of its
+		// writes looked healthy from the admin UI.
+		"rejected_count", "put_rejected_slots_count", "put_rejected_verify_count",
+		"put_rejected_capacity_count", "client_abort_count",
+	} {
 		if _, ok := gotBody[key]; !ok {
 			t.Fatalf("heartbeat omitted %s: %+v", key, gotBody)
 		}

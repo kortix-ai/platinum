@@ -1016,6 +1016,16 @@ const HeartbeatBody = z.object({
   miss_count: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   eviction_count: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   error_count: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  // Write-path counters. All optional: a node that predates them keeps
+  // heartbeating normally, and the schema is non-strict either way.
+  // rejected_count is the umbrella every refusal bumps; the three beside it say
+  // which refusal it was. client_abort_count is traffic the caller walked away
+  // from — neither a refusal nor a node fault.
+  rejected_count: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  put_rejected_slots_count: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  put_rejected_verify_count: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  put_rejected_capacity_count: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  client_abort_count: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   filesystem_available_bytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   physical_reserved_bytes: z.number().int().nonnegative().max(CACHE_NODE_MAX_CAPACITY_BYTES).optional(),
   disk_healthy: z.boolean().optional(),
@@ -1370,6 +1380,11 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
       ...(body.miss_count !== undefined ? { miss_count: body.miss_count } : {}),
       ...(body.eviction_count !== undefined ? { eviction_count: body.eviction_count } : {}),
       ...(body.error_count !== undefined ? { error_count: body.error_count } : {}),
+      ...(body.rejected_count !== undefined ? { rejected_count: body.rejected_count } : {}),
+      ...(body.put_rejected_slots_count !== undefined ? { put_rejected_slots_count: body.put_rejected_slots_count } : {}),
+      ...(body.put_rejected_verify_count !== undefined ? { put_rejected_verify_count: body.put_rejected_verify_count } : {}),
+      ...(body.put_rejected_capacity_count !== undefined ? { put_rejected_capacity_count: body.put_rejected_capacity_count } : {}),
+      ...(body.client_abort_count !== undefined ? { client_abort_count: body.client_abort_count } : {}),
       ...(body.filesystem_available_bytes !== undefined ? { filesystem_available_bytes: body.filesystem_available_bytes } : {}),
       ...(body.physical_reserved_bytes !== undefined ? { physical_reserved_bytes: body.physical_reserved_bytes } : {}),
       ...(body.disk_healthy !== undefined ? { disk_healthy: body.disk_healthy } : {}),

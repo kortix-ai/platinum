@@ -83,8 +83,16 @@ type Server struct {
 	rejectedData  atomic.Uint64
 }
 
+// ServerMetrics is what leaves the box on the node heartbeat. The write-path
+// rejections are included because until now they never left: an operator saw
+// "errors 93" in the admin UI while the node was quietly discarding 33k writes.
 type ServerMetrics struct {
 	Hits, Misses, Errors uint64
+	Rejected             uint64
+	RejectedPutSlots     uint64
+	RejectedPutVerify    uint64
+	RejectedPutCapacity  uint64
+	ClientAborts         uint64
 }
 
 func NewServer(cfg ServerConfig) (*Server, error) {
@@ -145,7 +153,14 @@ func (s *Server) ReplaceGrantVerifierKeys(publicKeys map[string][]byte) error {
 }
 
 func (s *Server) Metrics() ServerMetrics {
-	return ServerMetrics{Hits: s.hits.Load(), Misses: s.misses.Load(), Errors: s.errors.Load()}
+	return ServerMetrics{
+		Hits: s.hits.Load(), Misses: s.misses.Load(), Errors: s.errors.Load(),
+		Rejected:            s.rejected.Load(),
+		RejectedPutSlots:    s.rejectedPutSlots.Load(),
+		RejectedPutVerify:   s.rejectedPutVerify.Load(),
+		RejectedPutCapacity: s.rejectedPutCapacity.Load(),
+		ClientAborts:        s.clientAborts.Load(),
+	}
 }
 
 func (s *Server) Handler() http.Handler {

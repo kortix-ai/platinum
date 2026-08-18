@@ -386,6 +386,12 @@ const HeartbeatBody = z.object({
     fillsStored:   HeartbeatCounter,
     fillsDropped:  HeartbeatCounter,
     fillErrors:    HeartbeatCounter,
+    // Fills that were never offered because the endpoint's write window was
+    // open, as opposed to fillErrors' attempted-and-failed. OPTIONAL, unlike
+    // its twelve siblings: a required field here would 400 every heartbeat
+    // from a host that has not been rolled yet, and a host whose heartbeats
+    // 400 is a host on its way to `lost`.
+    fillsSuppressed: HeartbeatCounter.optional(),
     corruptions:   HeartbeatCounter,
     slowResponses: HeartbeatCounter,
   }).optional(),

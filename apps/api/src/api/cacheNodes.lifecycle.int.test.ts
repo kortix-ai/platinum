@@ -309,6 +309,12 @@ describe('regional cache-node registry lifecycle', () => {
         disk_healthy: true,
         hit_count: 20,
         miss_count: 4,
+        error_count: 2,
+        rejected_count: 90,
+        put_rejected_slots_count: 61,
+        put_rejected_verify_count: 5,
+        put_rejected_capacity_count: 3,
+        client_abort_count: 7,
         agent_version: 'cache-agent/int.1',
       }),
     });
@@ -322,6 +328,30 @@ describe('regional cache-node registry lifecycle', () => {
         keys: [{ kid: 'cache-registry-int' }],
       },
     });
+
+    // Write-path counters land in metadata, which is what the admin UI reads.
+    // Without them an operator saw "errors 2" while the node was refusing 90
+    // writes, mostly for want of a write slot.
+    const [beaten] = await pg!`SELECT metadata FROM cache_nodes WHERE id = ${nodeId}`;
+    expect(beaten.metadata).toMatchObject({
+      error_count: 2,
+      rejected_count: 90,
+      put_rejected_slots_count: 61,
+      put_rejected_verify_count: 5,
+      put_rejected_capacity_count: 3,
+      client_abort_count: 7,
+    });
+
+    // A node that predates those counters keeps beating: the fields are
+    // optional, and its last-known values are not erased by the jsonb merge.
+    const legacyHeartbeat = await heartbeat.request(`/internal/cache-nodes/${nodeId}/heartbeat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ used_bytes: capacity / 2, hit_count: 21, miss_count: 4 }),
+    });
+    expect(legacyHeartbeat.status).toBe(200);
+    const [afterLegacy] = await pg!`SELECT metadata FROM cache_nodes WHERE id = ${nodeId}`;
+    expect(afterLegacy.metadata).toMatchObject({ hit_count: 21, rejected_count: 90, client_abort_count: 7 });
 
     resetCacheTopologyForTest();
     const live = await regionalCacheConfigForHost('host-int', region);

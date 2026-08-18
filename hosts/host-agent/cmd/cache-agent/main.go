@@ -664,7 +664,14 @@ func (c *controlPlaneConfig) heartbeat(ctx context.Context, server *regionalcach
 		"used_bytes": st.UsedBytes, "object_count": st.Entries, "hit_count": sm.Hits,
 		"miss_count": sm.Misses, "eviction_count": st.Evictions,
 		"error_count": sm.Errors, "filesystem_available_bytes": st.FilesystemAvailableBytes,
-		"physical_reserved_bytes": st.PhysicalReservedBytes, "disk_healthy": st.DiskHealthy,
+		// The write path's own numbers. rejected_count is the umbrella; the
+		// three beside it say which refusal it was, and client_abort_count is
+		// the traffic that was never this node's to answer for.
+		"rejected_count": sm.Rejected, "put_rejected_slots_count": sm.RejectedPutSlots,
+		"put_rejected_verify_count":   sm.RejectedPutVerify,
+		"put_rejected_capacity_count": sm.RejectedPutCapacity,
+		"client_abort_count":          sm.ClientAborts,
+		"physical_reserved_bytes":     st.PhysicalReservedBytes, "disk_healthy": st.DiskHealthy,
 		"agent_version": agentVersion,
 	}
 	if st.LastDiskError != "" {
