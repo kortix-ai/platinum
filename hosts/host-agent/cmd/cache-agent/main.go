@@ -35,12 +35,19 @@ const (
 	defaultRoot          = "/var/lib/platinum-cache/chunks"
 	defaultNodeKeyFile   = "/etc/platinum/cache-node-api-key"
 	defaultGrantKeysFile = "/var/lib/platinum-cache-agent/cache-grant-public-keys.json"
-	defaultMaxObject     = int64(2 << 20)
-	defaultHighWatermark = 0.80
-	defaultLowWatermark  = 0.70
-	defaultDataWorkers   = 640
-	defaultGetWorkers    = 512
-	defaultPutWorkers    = 32
+	// A capacity raise adopted from the control plane has to survive a
+	// restart. Without this record the process would boot back at the
+	// environment floor and the store's startup trim would evict the raised
+	// cache down to the OLD low watermark — hundreds of gigabytes of refill
+	// traffic to undo an operator's deliberate increase. Same service-writable
+	// directory as the grant keyring.
+	defaultCapacityStateFile = "/var/lib/platinum-cache-agent/capacity-bytes"
+	defaultMaxObject         = int64(2 << 20)
+	defaultHighWatermark     = 0.80
+	defaultLowWatermark      = 0.70
+	defaultDataWorkers       = 640
+	defaultGetWorkers        = 512
+	defaultPutWorkers        = 32
 	// A PUT that finds every write slot busy waits this long for one before it
 	// is refused. Comfortably under the producer's 2 s fill budget, so the
 	// caller is still waiting when the slot arrives. Set
@@ -51,6 +58,10 @@ const (
 )
 
 var agentVersion = "dev"
+
+// Injectable so the capacity clamp can be driven deterministically in tests;
+// production always measures the real filesystem.
+var filesystemTotalBytes = regionalcache.FilesystemTotalBytes
 
 func main() {
 	if err := run(); err != nil {
@@ -86,6 +97,9 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	cacheRoot := envOr("PT_CACHE_ROOT", defaultRoot)
+	capacityStateFile := envOr("PT_CACHE_CAPACITY_STATE_FILE", defaultCapacityStateFile)
+	capacity = bootCapacityBytes(capacity, capacityStateFile, cacheRoot, filesystemTotalBytes)
 	maxObject, err := int64Env("PT_CACHE_MAX_OBJECT_BYTES", defaultMaxObject)
 	if err != nil {
 		return err
@@ -178,7 +192,7 @@ func run() error {
 
 	store, err := regionalcache.NewStore(regionalcache.StoreConfig{
 		Context:             ctx,
-		Root:                envOr("PT_CACHE_ROOT", defaultRoot),
+		Root:                cacheRoot,
 		CapacityBytes:       capacity,
 		MaxObjectBytes:      maxObject,
 		HighWatermark:       high,
@@ -498,6 +512,9 @@ type controlPlaneConfig struct {
 	nodeID, key               string
 	client                    *http.Client
 	grantKeyringFile          string
+	cacheRoot                 string
+	capacityStateFile         string
+	filesystemTotal           func(string) (int64, error)
 	now                       func() time.Time
 	interval, failClosedAfter time.Duration
 }
@@ -539,7 +556,10 @@ func controlPlaneConfigFromEnv() (*controlPlaneConfig, error) {
 	}
 	return &controlPlaneConfig{
 		base: base, nodeID: nodeID, key: key, client: client, now: time.Now,
-		interval: 5 * time.Second, failClosedAfter: 30 * time.Second,
+		cacheRoot:         envOr("PT_CACHE_ROOT", defaultRoot),
+		capacityStateFile: envOr("PT_CACHE_CAPACITY_STATE_FILE", defaultCapacityStateFile),
+		filesystemTotal:   filesystemTotalBytes,
+		interval:          5 * time.Second, failClosedAfter: 30 * time.Second,
 	}, nil
 }
 
@@ -673,6 +693,10 @@ func (c *controlPlaneConfig) heartbeat(ctx context.Context, server *regionalcach
 		"client_abort_count":          sm.ClientAborts,
 		"physical_reserved_bytes":     st.PhysicalReservedBytes, "disk_healthy": st.DiskHealthy,
 		"agent_version": agentVersion,
+		// The capacity this node is ACTUALLY running at. The control plane
+		// keeps it as node_capacity_bytes so drift between the registry row
+		// and node reality is observable instead of silent.
+		"capacity_bytes": st.CapacityBytes,
 	}
 	if st.LastDiskError != "" {
 		runes := []rune(st.LastDiskError)
@@ -708,8 +732,9 @@ func (c *controlPlaneConfig) heartbeat(ctx context.Context, server *regionalcach
 		return false, fmt.Errorf("control plane returned %d", resp.StatusCode)
 	}
 	var decoded struct {
-		ServeData    *bool           `json:"serve_data"`
-		GrantKeyring json.RawMessage `json:"grant_keyring"`
+		ServeData     *bool           `json:"serve_data"`
+		GrantKeyring  json.RawMessage `json:"grant_keyring"`
+		CapacityBytes *int64          `json:"capacity_bytes"`
 	}
 	if err := json.Unmarshal(raw, &decoded); err != nil || decoded.ServeData == nil || len(decoded.GrantKeyring) == 0 {
 		return false, fmt.Errorf("%w: response omitted serve_data or grant_keyring", errAuthenticatedHeartbeatInvalid)
@@ -717,7 +742,170 @@ func (c *controlPlaneConfig) heartbeat(ctx context.Context, server *regionalcach
 	if err := c.adoptGrantKeyring(decoded.GrantKeyring, server); err != nil {
 		return false, fmt.Errorf("%w: %v", errAuthenticatedHeartbeatInvalid, err)
 	}
+	// Capacity is a budget, not a security control: a control plane that
+	// pushes something unusable must not be able to turn this node dark, so a
+	// refused adoption is logged and the heartbeat still stands.
+	if decoded.CapacityBytes != nil {
+		c.adoptCapacityBytes(*decoded.CapacityBytes, store)
+	}
 	return *decoded.ServeData, nil
+}
+
+// adoptCapacityBytes applies a control-plane capacity push under a monotonic
+// max with a physical clamp:
+//
+//	effective = max(boot environment floor, persisted value, pushed value)
+//
+// bounded by the size of the filesystem the cache actually lives on. The max
+// means a stale-lower control-plane row, or an operator's manual environment
+// raise, can never shrink a running node; the clamp means the node enforces
+// the one rule it can verify for itself (it cannot be bigger than its disk)
+// while the 70%-of-free POLICY stays on the control-plane side.
+func (c *controlPlaneConfig) adoptCapacityBytes(pushed int64, store *regionalcache.Store) {
+	if pushed <= 0 || store == nil {
+		return
+	}
+	current := store.Stats().CapacityBytes
+	if pushed <= current {
+		return
+	}
+	total, err := c.filesystemTotal(c.cacheRoot)
+	if err != nil {
+		log.Printf("cache-agent cannot measure %s to validate capacity_bytes=%d: %v", c.cacheRoot, pushed, err)
+		return
+	}
+	if pushed > total {
+		log.Printf("cache-agent refusing control-plane capacity_bytes=%d: %s holds only %d bytes", pushed, c.cacheRoot, total)
+		return
+	}
+	if err := store.SetCapacityBytes(pushed); err != nil {
+		log.Printf("cache-agent refusing control-plane capacity_bytes=%d: %v", pushed, err)
+		return
+	}
+	log.Printf("cache-agent adopted capacity_bytes=%d from control plane (was %d)", pushed, current)
+	if err := persistCapacityBytes(c.capacityStateFile, pushed); err != nil {
+		// The raise is live either way; only its survival across a restart is
+		// at stake, and that is worth saying out loud rather than swallowing.
+		log.Printf("cache-agent could not persist capacity_bytes=%d: %v", pushed, err)
+	}
+}
+
+// bootCapacityBytes resolves the capacity NewStore is handed, applying the
+// same max-with-clamp rule adoption uses. The environment value is the floor:
+// a missing, unreadable or malformed state file degrades to it silently
+// enough to keep the node bootable, and loudly enough to be diagnosable.
+func bootCapacityBytes(envCapacity int64, statePath, root string, total func(string) (int64, error)) int64 {
+	persisted, err := readPersistedCapacityBytes(statePath)
+	if err != nil {
+		log.Printf("cache-agent ignoring capacity state %s: %v", statePath, err)
+		return envCapacity
+	}
+	if persisted <= envCapacity {
+		return envCapacity
+	}
+	physical, err := total(root)
+	if err != nil {
+		log.Printf("cache-agent cannot measure %s to validate persisted capacity_bytes=%d: %v", root, persisted, err)
+		return envCapacity
+	}
+	if persisted > physical {
+		log.Printf("cache-agent refusing persisted capacity_bytes=%d: %s holds only %d bytes", persisted, root, physical)
+		return envCapacity
+	}
+	log.Printf("cache-agent booting at persisted capacity_bytes=%d (environment floor %d)", persisted, envCapacity)
+	return persisted
+}
+
+// readPersistedCapacityBytes returns 0 when nothing has been recorded yet.
+// Anything present but unusable is an error, so the caller can say why it
+// fell back instead of silently treating corruption as "not configured".
+func readPersistedCapacityBytes(path string) (int64, error) {
+	if strings.TrimSpace(path) == "" {
+		return 0, nil
+	}
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("inspect capacity state file: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return 0, errors.New("capacity state file must be a regular file")
+	}
+	if info.Size() > 64 {
+		return 0, fmt.Errorf("capacity state file is %d bytes", info.Size())
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return 0, fmt.Errorf("read capacity state file: %w", err)
+	}
+	value, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("parse capacity state file: %w", err)
+	}
+	if value <= 0 || value > regionalcache.MaxSupportedCapacityBytes {
+		return 0, fmt.Errorf("capacity state %d is outside 1..%d", value, regionalcache.MaxSupportedCapacityBytes)
+	}
+	return value, nil
+}
+
+// persistCapacityBytes writes the adopted capacity with the same atomic
+// tmp -> chmod -> sync -> rename -> directory-sync discipline as the grant
+// keyring, so a crash mid-write can never leave a half-written number that
+// the next boot would parse as a smaller cache.
+func persistCapacityBytes(path string, capacity int64) error {
+	if strings.TrimSpace(path) == "" {
+		return errors.New("capacity state file is not configured")
+	}
+	if info, err := os.Lstat(path); err == nil {
+		if !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
+			return errors.New("capacity state file must be a private regular file")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("inspect capacity state file: %w", err)
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create capacity state directory: %w", err)
+	}
+	tmp, err := os.CreateTemp(dir, ".capacity-bytes-*")
+	if err != nil {
+		return fmt.Errorf("create capacity state replacement: %w", err)
+	}
+	tmpPath := tmp.Name()
+	committed := false
+	defer func() {
+		_ = tmp.Close()
+		if !committed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		return fmt.Errorf("protect capacity state replacement: %w", err)
+	}
+	if _, err := tmp.Write([]byte(strconv.FormatInt(capacity, 10) + "\n")); err != nil {
+		return fmt.Errorf("write capacity state replacement: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fmt.Errorf("sync capacity state replacement: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close capacity state replacement: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("install capacity state replacement: %w", err)
+	}
+	committed = true
+	d, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("open capacity state directory: %w", err)
+	}
+	defer d.Close()
+	if err := d.Sync(); err != nil {
+		return fmt.Errorf("sync capacity state directory: %w", err)
+	}
+	return nil
 }
 
 type heartbeatGrantKeyring struct {

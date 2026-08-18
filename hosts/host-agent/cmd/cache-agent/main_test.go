@@ -614,3 +614,150 @@ func TestPutSlotWaitEnvironmentParsing(t *testing.T) {
 		}
 	}
 }
+
+func testHeartbeatWithCapacity(allow bool, activeKid string, active ed25519.PublicKey, capacity int64) string {
+	var body map[string]any
+	if err := json.Unmarshal([]byte(testHeartbeatKeyring(allow, activeKid, active, nil)), &body); err != nil {
+		panic(err)
+	}
+	body["capacity_bytes"] = capacity
+	encoded, _ := json.Marshal(body)
+	return string(encoded)
+}
+
+// capacityControl wires a control-plane client whose every capacity input is
+// deterministic: a fake CP that pushes `pushed`, a state file under t.TempDir,
+// and an injected filesystem size.
+func capacityControl(t *testing.T, pushed, filesystemTotal int64) (*controlPlaneConfig, *regionalcache.Store, *regionalcache.Server, string, map[string]any) {
+	t.Helper()
+	store, cacheServer, keyringFile, public := testControlStoreAndServer(t)
+	sent := map[string]any{}
+	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&sent); err != nil {
+			t.Errorf("decode heartbeat: %v", err)
+		}
+		_, _ = w.Write([]byte(testHeartbeatWithCapacity(true, "active-1", public, pushed)))
+	}))
+	t.Cleanup(cp.Close)
+	base, _ := url.Parse(cp.URL)
+	statePath := filepath.Join(t.TempDir(), "capacity-bytes")
+	control := &controlPlaneConfig{
+		base: base, nodeID: "cache_12345678", key: "node-key", client: cp.Client(),
+		grantKeyringFile: keyringFile, now: time.Now,
+		cacheRoot: t.TempDir(), capacityStateFile: statePath,
+		filesystemTotal: func(string) (int64, error) { return filesystemTotal, nil },
+	}
+	return control, store, cacheServer, statePath, sent
+}
+
+func TestControlPlaneHeartbeatAdoptsRaisedCapacityAndPersistsIt(t *testing.T) {
+	control, store, cacheServer, statePath, sent := capacityControl(t, 16384, 1<<40)
+	if before := store.Stats().CapacityBytes; before != 4096 {
+		t.Fatalf("capacity before adoption = %d, want 4096", before)
+	}
+	allow, err := control.heartbeat(context.Background(), cacheServer, store)
+	if err != nil || !allow {
+		t.Fatalf("allow=%t err=%v", allow, err)
+	}
+	// The node reports what it is actually running at, so the control plane
+	// can see whether its row and node reality have converged.
+	if got, ok := sent["capacity_bytes"].(float64); !ok || int64(got) != 4096 {
+		t.Fatalf("heartbeat capacity_bytes = %v, want the pre-adoption 4096", sent["capacity_bytes"])
+	}
+	stats := store.Stats()
+	if stats.CapacityBytes != 16384 || stats.HighBytes != 13107 || stats.Evictions != 0 {
+		t.Fatalf("stats after adoption = %+v", stats)
+	}
+	if got := strings.TrimSpace(mustReadFile(t, statePath)); got != "16384" {
+		t.Fatalf("persisted capacity = %q", got)
+	}
+	info, err := os.Stat(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o600 {
+		t.Fatalf("capacity state mode = %o, want 600", mode)
+	}
+	// A restart reads that file back and boots at the raised value rather than
+	// trimming the cache down to the environment floor's low watermark.
+	if got := bootCapacityBytes(4096, statePath, control.cacheRoot, control.filesystemTotal); got != 16384 {
+		t.Fatalf("boot capacity after adoption = %d, want 16384", got)
+	}
+}
+
+func TestControlPlaneHeartbeatIgnoresCapacityBelowTheRunningValue(t *testing.T) {
+	control, store, cacheServer, statePath, _ := capacityControl(t, 1024, 1<<40)
+	if _, err := control.heartbeat(context.Background(), cacheServer, store); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.Stats().CapacityBytes; got != 4096 {
+		t.Fatalf("capacity after a lower push = %d, want the running 4096", got)
+	}
+	if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a refused push wrote capacity state: %v", err)
+	}
+}
+
+func TestControlPlaneHeartbeatRefusesCapacityBeyondTheFilesystem(t *testing.T) {
+	control, store, cacheServer, statePath, _ := capacityControl(t, 16384, 8192)
+	if _, err := control.heartbeat(context.Background(), cacheServer, store); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.Stats().CapacityBytes; got != 4096 {
+		t.Fatalf("capacity after an oversized push = %d, want the running 4096", got)
+	}
+	if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a refused push wrote capacity state: %v", err)
+	}
+}
+
+func TestBootCapacityBytesTakesTheMaxWithinThePhysicalDisk(t *testing.T) {
+	root := t.TempDir()
+	huge := func(string) (int64, error) { return 1 << 40, nil }
+	statePath := filepath.Join(t.TempDir(), "capacity-bytes")
+
+	if got := bootCapacityBytes(1_000_000, statePath, root, huge); got != 1_000_000 {
+		t.Fatalf("no state file = %d, want the environment floor", got)
+	}
+	if err := os.WriteFile(statePath, []byte("2000000\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := bootCapacityBytes(1_000_000, statePath, root, huge); got != 2_000_000 {
+		t.Fatalf("persisted raise = %d, want 2000000", got)
+	}
+	// An operator raising the environment floor past the recorded value must
+	// win: the rule is a max, never "whatever was written last".
+	if got := bootCapacityBytes(3_000_000, statePath, root, huge); got != 3_000_000 {
+		t.Fatalf("environment above persisted = %d, want 3000000", got)
+	}
+	small := func(string) (int64, error) { return 1_500_000, nil }
+	if got := bootCapacityBytes(1_000_000, statePath, root, small); got != 1_000_000 {
+		t.Fatalf("persisted value beyond the disk = %d, want the environment floor", got)
+	}
+	failing := func(string) (int64, error) { return 0, errors.New("statfs refused") }
+	if got := bootCapacityBytes(1_000_000, statePath, root, failing); got != 1_000_000 {
+		t.Fatalf("unmeasurable filesystem = %d, want the environment floor", got)
+	}
+}
+
+func TestBootCapacityBytesFallsBackToTheEnvironmentOnUnusableState(t *testing.T) {
+	root := t.TempDir()
+	huge := func(string) (int64, error) { return 1 << 40, nil }
+	dir := t.TempDir()
+	for _, contents := range []string{"", "not-a-number", "-5", "0", strconv.FormatInt(regionalcache.MaxSupportedCapacityBytes+1, 10)} {
+		statePath := filepath.Join(dir, "capacity-bytes")
+		if err := os.WriteFile(statePath, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := bootCapacityBytes(1_000_000, statePath, root, huge); got != 1_000_000 {
+			t.Fatalf("capacity state %q = %d, want the environment floor", contents, got)
+		}
+	}
+	symlink := filepath.Join(dir, "capacity-symlink")
+	if err := os.Symlink(filepath.Join(dir, "capacity-bytes"), symlink); err != nil {
+		t.Fatal(err)
+	}
+	if got := bootCapacityBytes(1_000_000, symlink, root, huge); got != 1_000_000 {
+		t.Fatalf("symlinked capacity state = %d, want the environment floor", got)
+	}
+}
