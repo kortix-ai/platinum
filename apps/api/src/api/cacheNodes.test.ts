@@ -5,6 +5,7 @@ import {
   CACHE_NODE_CAPACITY_SCHEMA,
   CACHE_NODE_MAX_CAPACITY_BYTES,
   cacheGrantEnrollmentIdentity,
+  cacheNodeCapacityCeiling,
   cacheNodeEnrollmentReadiness,
   cacheNodeShouldServeData,
   normalizeCacheEndpoint,
@@ -105,6 +106,17 @@ describe('cacheNodeEnrollmentReadiness', () => {
       state: 'ready',
       lastHeartbeat: null,
     });
+  });
+
+  test('the raise ceiling is plan approval\'s 70%-of-free, corrected for what the cache holds', () => {
+    // The agent reports FREE bytes, and the cache's own objects are not free —
+    // without adding used_bytes back, every raise would be measured against a
+    // basis that shrinks as the node fills, and a full node could never grow.
+    expect(cacheNodeCapacityCeiling(4_000_000_000, 100_000_000)).toBe(2_870_000_000);
+    // At plan-approval time used_bytes is 0, so it is the identical formula.
+    expect(cacheNodeCapacityCeiling(1_000, 0)).toBe(Math.floor(1_000 * 0.7));
+    expect(cacheNodeCapacityCeiling(0, 0)).toBe(0);
+    expect(Number.isInteger(cacheNodeCapacityCeiling(7, 0))).toBe(true);
   });
 
   test('drain excludes new discovery while preserving already-issued grants', () => {

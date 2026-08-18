@@ -417,10 +417,37 @@ const PatchBody = z.object({
   state: z.enum(['ready', 'draining']).optional(),
 }).strict();
 
+// capacity_bytes stays on this list deliberately, even though a RAISE is now
+// possible: it has its own route (POST .../capacity) with its own validation
+// and its own audit action, so every capacity change in the log has exactly
+// one unambiguous shape. A generic PATCH that sometimes edits capacity and
+// sometimes refuses it would make the trail worse, not better.
 const CACHE_NODE_STATIC_PATCH_FIELDS = new Set([
   'id', 'node_id', 'region', 'endpoint', 'capacity_bytes', 'used_bytes',
   'agent_version', 'metadata', 'last_heartbeat',
 ]);
+
+const CapacityRaiseBody = z.object({
+  capacity_bytes: CACHE_NODE_CAPACITY_SCHEMA,
+}).strict();
+
+// A raise is validated against what the node last told us about its own disk.
+// Two heartbeat intervals (the agent beats every 5s and fails closed after
+// 30s) is generous enough to survive a blip and tight enough that the numbers
+// describe the box as it is now, not as it was before someone filled the disk.
+const CAPACITY_TELEMETRY_MAX_AGE_MS = 120_000;
+
+/**
+ * The largest capacity a node may be raised to, from its own last heartbeat.
+ *
+ * Same 70%-of-free basis plan approval already enforces (directoryPlanIssue),
+ * corrected for the bytes the cache itself is already occupying: the agent
+ * reports FREE space, and the cache's own objects are not free. At plan time
+ * used_bytes is 0, so this is the identical formula.
+ */
+export function cacheNodeCapacityCeiling(availableBytes: number, usedBytes: number): number {
+  return Math.floor(0.7 * (availableBytes + usedBytes));
+}
 
 export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // Merged view: registered cache_nodes rows PLUS synthesized pending entries
@@ -876,6 +903,78 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
   })
 
+  // Raise a node's byte budget without re-enrolling it.
+  //
+  // Capacity was immutable because there was no way to tell a running node
+  // about a change, and because LOWERING is actively dangerous: the DB check
+  // cache_nodes_used_within_capacity_ck rejects a capacity below used_bytes,
+  // and the heartbeat handler 400s any beat reporting more used than the row
+  // allows — after which the agent fails closed and turns itself dark. All of
+  // that is preserved. Only the raise direction opens, and only up to what the
+  // node's own telemetry says its disk can hold.
+  .post('/cache-nodes/:id/capacity', async (c) => {
+    const denied = requireAdmin(c); if (denied) return denied;
+    let body: z.infer<typeof CapacityRaiseBody>;
+    try { body = CapacityRaiseBody.parse(await c.req.json()); }
+    catch (e: any) { return c.json({ error: 'invalid request', detail: e?.issues ?? String(e) }, 400); }
+    const id = c.req.param('id');
+    const [current] = await db.select().from(cacheNodes).where(eq(cacheNodes.id, id)).limit(1);
+    if (!current) return c.json({ error: 'cache node not found' }, 404);
+    if (current.state === 'disabled') {
+      return c.json({ error: 'a disabled node has revoked credentials; mint a new enrollment token instead' }, 409);
+    }
+    if (body.capacity_bytes <= current.capacityBytes) {
+      return c.json({
+        error: 'capacity can be raised but not lowered; lowering would force mass eviction and invalidate used_bytes accounting — re-enroll to shrink',
+        current_capacity_bytes: current.capacityBytes,
+      }, 400);
+    }
+    // Without a fresh filesystem_available_bytes there is nothing to validate
+    // against, and approving a raise on numbers of unknown age is how a node
+    // ends up promising more space than its disk has.
+    const metadata = (current.metadata ?? {}) as Record<string, unknown>;
+    const available = metadata.filesystem_available_bytes;
+    const heartbeatAgeMs = current.lastHeartbeat ? Math.max(0, Date.now() - current.lastHeartbeat.getTime()) : null;
+    if (heartbeatAgeMs === null || heartbeatAgeMs > CAPACITY_TELEMETRY_MAX_AGE_MS ||
+        typeof available !== 'number' || !Number.isFinite(available)) {
+      return c.json({
+        error: 'node telemetry is stale; cannot validate the new capacity',
+        detail: 'the node must have reported filesystem_available_bytes within the last 120 seconds',
+        heartbeat_age_seconds: heartbeatAgeMs === null ? null : Math.round(heartbeatAgeMs / 1000),
+      }, 409);
+    }
+    const ceilingBytes = cacheNodeCapacityCeiling(available, current.usedBytes);
+    if (body.capacity_bytes > ceilingBytes) {
+      return c.json({
+        error: 'capacity_bytes exceeds 70% of the reported available bytes on that filesystem',
+        ceiling_bytes: ceilingBytes,
+      }, 400);
+    }
+    const [row] = await db.update(cacheNodes)
+      .set({ capacityBytes: body.capacity_bytes, updatedAt: new Date() })
+      .where(eq(cacheNodes.id, id)).returning();
+    if (!row) return c.json({ error: 'cache node not found' }, 404);
+    await audit(c, 'cache_node.capacity_raised', {
+      sync: true, resourceType: 'cache_node', resourceId: id,
+      metadata: {
+        from_bytes: current.capacityBytes,
+        to_bytes: body.capacity_bytes,
+        ceiling_bytes: ceilingBytes,
+      },
+    });
+    const view = nodeView(row);
+    // An agent that predates capacity adoption never reports node_capacity_bytes,
+    // so the row is now ahead of the node. The raise is still correct and still
+    // audited — it simply takes effect when the agent is updated.
+    if (typeof metadata.node_capacity_bytes !== 'number') {
+      return c.json({
+        ...view,
+        note: 'node agent predates dynamic capacity; the raise takes effect after the agent is updated',
+      });
+    }
+    return c.json(view);
+  })
+
   // Disable is credential revocation, not only a UI flag. Revocation and
   // state transition commit atomically; cache entries are evicted afterwards.
   .post('/cache-nodes/:id/disable', async (c) => {
@@ -1031,6 +1130,12 @@ const HeartbeatBody = z.object({
   disk_healthy: z.boolean().optional(),
   last_disk_error: z.string().max(500).optional(),
   agent_version: z.string().trim().min(1).max(120).optional(),
+  // The capacity the node is EFFECTIVELY running at, which is not necessarily
+  // the registry row: a raise takes effect on the node only once it has been
+  // adopted from a heartbeat response. Retained as metadata.node_capacity_bytes
+  // so that convergence is observable instead of assumed. Optional, so an
+  // agent that predates capacity adoption keeps heartbeating unchanged.
+  capacity_bytes: CACHE_NODE_CAPACITY_SCHEMA.optional(),
 });
 
 export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
@@ -1389,6 +1494,7 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
       ...(body.physical_reserved_bytes !== undefined ? { physical_reserved_bytes: body.physical_reserved_bytes } : {}),
       ...(body.disk_healthy !== undefined ? { disk_healthy: body.disk_healthy } : {}),
       ...(body.last_disk_error !== undefined ? { last_disk_error: body.last_disk_error } : {}),
+      ...(body.capacity_bytes !== undefined ? { node_capacity_bytes: body.capacity_bytes } : {}),
     };
     const [row] = await db.update(cacheNodes).set({
       usedBytes: body.used_bytes,
@@ -1402,6 +1508,10 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
       ok: true,
       node: nodeView(row),
       serve_data: cacheNodeShouldServeData(row.state),
+      // The node's capacity propagation channel. An agent that predates it
+      // ignores the field; a new agent adopts it under a monotonic max and a
+      // clamp to its own physical disk.
+      capacity_bytes: row.capacityBytes,
       grant_keyring: {
         purpose: grantIdentity.data_plane_grant_purpose,
         active_kid: grantIdentity.data_plane_grant_active_kid,
