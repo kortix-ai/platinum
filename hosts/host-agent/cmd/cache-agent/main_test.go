@@ -584,3 +584,25 @@ func TestMaxIndexEntriesEnvironmentBoundary(t *testing.T) {
 		t.Fatalf("rejected index limit created cache root: %v", statErr)
 	}
 }
+
+func TestPutSlotWaitEnvironmentParsing(t *testing.T) {
+	if got, err := nonNegativeIntEnv("PT_CACHE_PUT_SLOT_WAIT_MS", defaultPutSlotWaitMS); err != nil || got != defaultPutSlotWaitMS {
+		t.Fatalf("unset put slot wait = %d err=%v, want the %d ms default", got, err, defaultPutSlotWaitMS)
+	}
+	// Zero is a supported operator setting, not a misconfiguration: it restores
+	// the instant refusal on a live node without a rebuild.
+	t.Setenv("PT_CACHE_PUT_SLOT_WAIT_MS", "0")
+	if got, err := nonNegativeIntEnv("PT_CACHE_PUT_SLOT_WAIT_MS", defaultPutSlotWaitMS); err != nil || got != 0 {
+		t.Fatalf("zero put slot wait = %d err=%v", got, err)
+	}
+	t.Setenv("PT_CACHE_PUT_SLOT_WAIT_MS", "250")
+	if got, err := nonNegativeIntEnv("PT_CACHE_PUT_SLOT_WAIT_MS", defaultPutSlotWaitMS); err != nil || got != 250 {
+		t.Fatalf("explicit put slot wait = %d err=%v", got, err)
+	}
+	for _, invalid := range []string{"-1", "soon", "1.5"} {
+		t.Setenv("PT_CACHE_PUT_SLOT_WAIT_MS", invalid)
+		if _, err := nonNegativeIntEnv("PT_CACHE_PUT_SLOT_WAIT_MS", defaultPutSlotWaitMS); err == nil {
+			t.Fatalf("put slot wait %q accepted", invalid)
+		}
+	}
+}

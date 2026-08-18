@@ -337,6 +337,117 @@ func TestServerCoalescesDuplicatePutBurstBeforeWorkerAdmission(t *testing.T) {
 	}
 }
 
+// putSlotRig builds a single-write-slot server whose leader PUT parks inside
+// the store verifier until hold closes, so a follower PUT has to contend for
+// the one slot. It returns the server and a channel closed once the leader owns
+// the slot.
+func putSlotRig(t *testing.T, wait time.Duration, leaderSHA string, hold <-chan struct{}) (*Server, <-chan struct{}) {
+	t.Helper()
+	entered := make(chan struct{})
+	var once sync.Once
+	verify := func(ctx context.Context, sha string, encoded []byte) error {
+		if sha == leaderSHA {
+			once.Do(func() { close(entered) })
+			select {
+			case <-hold:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return rawVerifier(ctx, sha, encoded)
+	}
+	store, err := NewStore(StoreConfig{
+		Root: t.TempDir(), CapacityBytes: 4096, MaxObjectBytes: 256,
+		HighWatermark: .8, LowWatermark: .5,
+	}, verify)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewServer(ServerConfig{
+		Store: store, BearerToken: testCacheToken, LegacyStaticMode: true,
+		MaxConcurrentData: 8, MaxConcurrentGets: 4, MaxConcurrentPuts: 1,
+		PutSlotWait: wait,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return srv, entered
+}
+
+func TestPutSlotExhaustionWaitsBeforeRejecting(t *testing.T) {
+	leader := []byte("slot-leader-body")
+	leaderSHA := storeTestSHA(leader)
+	follower := []byte("slot-follower-body")
+	followerPath := "/v1/chunks/" + storeTestSHA(follower)
+
+	t.Run("slot freed inside the wait admits the follower", func(t *testing.T) {
+		hold := make(chan struct{})
+		srv, entered := putSlotRig(t, time.Second, leaderSHA, hold)
+		h := srv.Handler()
+		go func() { _ = request(t, h, http.MethodPut, "/v1/chunks/"+leaderSHA, leader, testCacheToken) }()
+		<-entered
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			close(hold)
+		}()
+		rr := request(t, h, http.MethodPut, followerPath, follower, testCacheToken)
+		if rr.Code != http.StatusCreated {
+			t.Fatalf("follower status=%d body=%q, want the wait to admit it", rr.Code, rr.Body.String())
+		}
+		if got := srv.rejected.Load(); got != 0 {
+			t.Fatalf("rejected=%d while the slot was only briefly busy", got)
+		}
+		if peak := srv.peakPuts.Load(); peak != 1 {
+			t.Fatalf("peak active PUTs=%d, want the configured limit 1", peak)
+		}
+		if active := srv.activePuts.Load(); active != 0 {
+			t.Fatalf("active PUTs after drain=%d", active)
+		}
+	})
+
+	t.Run("slot never freed refuses only after the wait", func(t *testing.T) {
+		const wait = 150 * time.Millisecond
+		hold := make(chan struct{})
+		t.Cleanup(func() { close(hold) })
+		srv, entered := putSlotRig(t, wait, leaderSHA, hold)
+		h := srv.Handler()
+		go func() { _ = request(t, h, http.MethodPut, "/v1/chunks/"+leaderSHA, leader, testCacheToken) }()
+		<-entered
+		started := time.Now()
+		rr := request(t, h, http.MethodPut, followerPath, follower, testCacheToken)
+		elapsed := time.Since(started)
+		if rr.Code != http.StatusServiceUnavailable || rr.Header().Get("Retry-After") != "1" {
+			t.Fatalf("follower status=%d retry-after=%q", rr.Code, rr.Header().Get("Retry-After"))
+		}
+		if elapsed < wait {
+			t.Fatalf("refused after %s, want at least the %s admission wait", elapsed, wait)
+		}
+		if got := srv.rejected.Load(); got != 1 {
+			t.Fatalf("rejected=%d, want 1", got)
+		}
+		if got := srv.errors.Load(); got != 0 {
+			t.Fatalf("saturation counted %d node errors", got)
+		}
+	})
+
+	t.Run("zero wait restores the instant refusal", func(t *testing.T) {
+		hold := make(chan struct{})
+		t.Cleanup(func() { close(hold) })
+		srv, entered := putSlotRig(t, 0, leaderSHA, hold)
+		h := srv.Handler()
+		go func() { _ = request(t, h, http.MethodPut, "/v1/chunks/"+leaderSHA, leader, testCacheToken) }()
+		<-entered
+		started := time.Now()
+		rr := request(t, h, http.MethodPut, followerPath, follower, testCacheToken)
+		if rr.Code != http.StatusServiceUnavailable {
+			t.Fatalf("follower status=%d, want the legacy instant refusal", rr.Code)
+		}
+		if elapsed := time.Since(started); elapsed > 100*time.Millisecond {
+			t.Fatalf("instant refusal took %s", elapsed)
+		}
+	})
+}
+
 func TestNewServerRejectsUnsafeConfiguration(t *testing.T) {
 	s := newTestStore(t, 1024, 64, nil)
 	for _, cfg := range []ServerConfig{
@@ -345,6 +456,7 @@ func TestNewServerRejectsUnsafeConfiguration(t *testing.T) {
 		{Store: s, BearerToken: testCacheToken, LegacyStaticMode: true, MaxConcurrentData: 2, MaxConcurrentPuts: 1},
 		{Store: s, BearerToken: testCacheToken, LegacyStaticMode: true, MaxConcurrentData: 2, MaxConcurrentGets: 1},
 		{Store: s, BearerToken: testCacheToken, LegacyStaticMode: true, MaxConcurrentData: 1, MaxConcurrentGets: 2, MaxConcurrentPuts: 1},
+		{Store: s, BearerToken: testCacheToken, LegacyStaticMode: true, MaxConcurrentData: 2, MaxConcurrentGets: 1, MaxConcurrentPuts: 1, PutSlotWait: -time.Second},
 	} {
 		if _, err := NewServer(cfg); err == nil {
 			t.Fatalf("NewServer(%+v) succeeded", cfg)

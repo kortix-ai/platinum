@@ -41,6 +41,11 @@ const (
 	defaultDataWorkers   = 640
 	defaultGetWorkers    = 512
 	defaultPutWorkers    = 32
+	// A PUT that finds every write slot busy waits this long for one before it
+	// is refused. Comfortably under the producer's 2 s fill budget, so the
+	// caller is still waiting when the slot arrives. Set
+	// PT_CACHE_PUT_SLOT_WAIT_MS=0 to restore the instant refusal.
+	defaultPutSlotWaitMS = 1000
 	defaultIndexMemory   = regionalcache.DefaultIndexMemoryBytes
 	defaultMaxIndex      = int(defaultIndexMemory / regionalcache.FileStoreV1EstimatedBytesPerEntry)
 )
@@ -94,6 +99,10 @@ func run() error {
 		return err
 	}
 	workers, err := intEnv("PT_CACHE_MAX_CONCURRENT_PUTS", defaultPutWorkers)
+	if err != nil {
+		return err
+	}
+	putSlotWaitMS, err := nonNegativeIntEnv("PT_CACHE_PUT_SLOT_WAIT_MS", defaultPutSlotWaitMS)
 	if err != nil {
 		return err
 	}
@@ -201,6 +210,7 @@ func run() error {
 		Store: store, BearerToken: token, LegacyStaticMode: legacyStatic,
 		GrantVerifier: grantVerifier, MaxConcurrentData: dataWorkers,
 		MaxConcurrentGets: getWorkers, MaxConcurrentPuts: workers,
+		PutSlotWait: time.Duration(putSlotWaitMS) * time.Millisecond,
 	})
 	if err != nil {
 		closeMetrics()
@@ -915,6 +925,22 @@ func intEnv(name string, fallback int) (int, error) {
 	n, err := strconv.Atoi(v)
 	if err != nil || n <= 0 {
 		return 0, fmt.Errorf("%s must be a positive integer", name)
+	}
+	return n, nil
+}
+
+// nonNegativeIntEnv is intEnv for a knob where zero is a meaningful setting
+// rather than a misconfiguration: PT_CACHE_PUT_SLOT_WAIT_MS=0 is the documented
+// way to turn the bounded PUT admission wait back into an instant refusal
+// without shipping a new binary.
+func nonNegativeIntEnv(name string, fallback int) (int, error) {
+	v := strings.TrimSpace(os.Getenv(name))
+	if v == "" {
+		return fallback, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("%s must be a non-negative integer", name)
 	}
 	return n, nil
 }

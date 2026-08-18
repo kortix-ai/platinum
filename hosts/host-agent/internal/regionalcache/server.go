@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 type ServerConfig struct {
@@ -22,6 +23,15 @@ type ServerConfig struct {
 	MaxConcurrentData int
 	MaxConcurrentGets int
 	MaxConcurrentPuts int
+	// PutSlotWait is how long a PUT may wait for a write slot before it is
+	// refused. Producers push wider than MaxConcurrentPuts by design, so an
+	// instant refusal turns ordinary burstiness into permanently discarded
+	// writes; a short wait turns the same burst into a queue. Zero keeps the
+	// original instant-refusal behaviour, which is what the operator env var
+	// PT_CACHE_PUT_SLOT_WAIT_MS=0 exists to restore without a rebuild. The
+	// wait must stay comfortably below the client's fill budget, otherwise the
+	// caller gives up on a slot it was about to win.
+	PutSlotWait time.Duration
 }
 
 type Server struct {
@@ -34,6 +44,8 @@ type Server struct {
 	getSlots       chan struct{}
 	getLimit       int64
 	putSlots       chan struct{}
+	putLimit       int64
+	putSlotWait    time.Duration
 	putMu          sync.Mutex
 	putPending     map[string]struct{}
 	serveData      atomic.Bool
@@ -51,6 +63,8 @@ type Server struct {
 	coalescedPuts atomic.Uint64
 	activeGets    atomic.Int64
 	peakGets      atomic.Int64
+	activePuts    atomic.Int64
+	peakPuts      atomic.Int64
 	activeData    atomic.Int64
 	peakData      atomic.Int64
 	rejectedData  atomic.Uint64
@@ -85,6 +99,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.MaxConcurrentData <= 0 || cfg.MaxConcurrentData < cfg.MaxConcurrentGets || cfg.MaxConcurrentData < cfg.MaxConcurrentPuts {
 		return nil, errors.New("regional cache: max concurrent data requests must cover get and put limits")
 	}
+	if cfg.PutSlotWait < 0 {
+		return nil, errors.New("regional cache: put slot wait must not be negative")
+	}
 	s := &Server{
 		store:          cfg.Store,
 		tokenDigest:    sha256.Sum256([]byte(cfg.BearerToken)),
@@ -95,6 +112,8 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		getSlots:       make(chan struct{}, cfg.MaxConcurrentGets),
 		getLimit:       int64(cfg.MaxConcurrentGets),
 		putSlots:       make(chan struct{}, cfg.MaxConcurrentPuts),
+		putLimit:       int64(cfg.MaxConcurrentPuts),
+		putSlotWait:    cfg.PutSlotWait,
 		putPending:     make(map[string]struct{}),
 	}
 	s.serveData.Store(true)
@@ -338,15 +357,13 @@ func (s *Server) putChunk(w http.ResponseWriter, r *http.Request, sha string) {
 		delete(s.putPending, sha)
 		s.putMu.Unlock()
 	}()
-	select {
-	case s.putSlots <- struct{}{}:
-		defer func() { <-s.putSlots }()
-	default:
-		s.rejected.Add(1)
-		w.Header().Set("Retry-After", "1")
-		http.Error(w, "too many concurrent puts", http.StatusServiceUnavailable)
+	if !s.acquirePutSlot(w, r) {
 		return
 	}
+	defer func() {
+		s.activePuts.Add(-1)
+		<-s.putSlots
+	}()
 	r.Body = http.MaxBytesReader(w, r.Body, s.store.maxObjectBytes+1)
 	created, size, err := s.store.Put(r.Context(), sha, r.Body)
 	if err != nil {
@@ -360,6 +377,58 @@ func (s *Server) putChunk(w http.ResponseWriter, r *http.Request, sha string) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// acquirePutSlot admits one PUT into the bounded write pool, waiting up to
+// putSlotWait for a slot instead of refusing the instant the pool is busy.
+// Producers deliberately push wider than this pool, so the old instant refusal
+// converted ordinary burstiness into permanently discarded writes — the caller
+// treats a 503 as a failed fill, not as backpressure.
+//
+// Waiting costs no memory: the request body is not read until the slot is won,
+// and the outer data-plane cap already bounds how many requests can be in this
+// function at once. It reports whether the caller owns a slot; when it returns
+// false it has already written the response.
+func (s *Server) acquirePutSlot(w http.ResponseWriter, r *http.Request) bool {
+	if s.putSlotWait <= 0 {
+		// Operator escape hatch: PT_CACHE_PUT_SLOT_WAIT_MS=0 restores the
+		// original cliff without a rebuild.
+		select {
+		case s.putSlots <- struct{}{}:
+			s.trackPutAdmission()
+			return true
+		default:
+			s.rejectSaturatedPut(w)
+			return false
+		}
+	}
+	timer := time.NewTimer(s.putSlotWait)
+	defer timer.Stop()
+	select {
+	case s.putSlots <- struct{}{}:
+		s.trackPutAdmission()
+		return true
+	case <-r.Context().Done():
+		// The producer gave up first. Nothing about this node failed, so it
+		// must not land in either the rejection or the error accounting.
+		http.Error(w, "client cancelled", http.StatusBadRequest)
+		return false
+	case <-timer.C:
+		s.rejectSaturatedPut(w)
+		return false
+	}
+}
+
+func (s *Server) trackPutAdmission() {
+	active := s.activePuts.Add(1)
+	for peak := s.peakPuts.Load(); active > peak && !s.peakPuts.CompareAndSwap(peak, active); peak = s.peakPuts.Load() {
+	}
+}
+
+func (s *Server) rejectSaturatedPut(w http.ResponseWriter) {
+	s.rejected.Add(1)
+	w.Header().Set("Retry-After", "1")
+	http.Error(w, "too many concurrent puts", http.StatusServiceUnavailable)
 }
 
 func (s *Server) writePutError(w http.ResponseWriter, err error) {
