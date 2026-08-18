@@ -566,6 +566,16 @@ func (c *Client) Put(ctx context.Context, sha string, encoded []byte) error {
 // bounded background queue that silently drops most chunks of a fresh snapshot.
 // Failure remains best-effort and uses a write-only suppression window; it never
 // opens the foreground read circuit.
+//
+// The budget is FillTimeout, not RequestTimeout. RequestTimeout is the
+// foreground read budget: a read that misses this deadline is *supposed* to
+// lose the race and fall through to authoritative S3, so it is deliberately
+// shorter than a single 1 MiB HTTPS round trip on a busy node. A write has no
+// such fallback — a producer PUT that times out is simply a chunk the region
+// never caches — and it moves exactly the same bytes as the background
+// fillWorker, which has always used FillTimeout for the identical payload.
+// Charging a synchronous write to the read budget discarded a fifth of all
+// writes on a healthy node while its disk sat nearly empty.
 func (c *Client) PutProducer(ctx context.Context, sha string, encoded []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -579,7 +589,7 @@ func (c *Client) PutProducer(ctx context.Context, sha string, encoded []byte) er
 	if len(encoded) == 0 || int64(len(encoded)) > c.maxBlobBytes {
 		return fmt.Errorf("invalid encoded chunk size %d", len(encoded))
 	}
-	err := c.putOne(ctx, fillRequest{sha: sha, blob: encoded}, c.requestTimeout)
+	err := c.putOne(ctx, fillRequest{sha: sha, blob: encoded}, c.fillTimeout)
 	if err != nil {
 		c.metrics.fillErrs.Add(1)
 		return err

@@ -446,6 +446,43 @@ func TestProducerFillIsSynchronousAndWriteFailureDoesNotOpenReadCircuit(t *testi
 	}
 }
 
+func TestProducerFillUsesFillTimeoutNotRequestTimeout(t *testing.T) {
+	// One node, one latency: 300 ms is beyond the foreground read budget and
+	// well inside the fill budget. The read is meant to give up and fall
+	// through to S3; the write has no fallback and must be allowed to land.
+	const serverLatency = 300 * time.Millisecond
+	var puts, gets atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(serverLatency)
+		switch r.Method {
+		case http.MethodPut:
+			puts.Add(1)
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodGet:
+			gets.Add(1)
+			_, _ = io.WriteString(w, "ok")
+		}
+	}))
+	defer srv.Close()
+	c := newTestClient(t, Config{
+		Endpoints: []Endpoint{{URL: srv.URL}}, BearerToken: "secret",
+		RequestTimeout: 200 * time.Millisecond, FillTimeout: 2 * time.Second,
+		MaxBlobBytes: 64,
+	})
+	if err := c.PutProducer(context.Background(), testSHA, []byte("fill")); err != nil {
+		t.Fatalf("producer fill inside the write budget failed: %v", err)
+	}
+	if _, err := c.Get(context.Background(), testSHA); err == nil {
+		t.Fatal("foreground read beyond the read budget returned success")
+	}
+	if puts.Load() != 1 || gets.Load() != 0 {
+		t.Fatalf("puts=%d gets(completed)=%d, want 1/0", puts.Load(), gets.Load())
+	}
+	if m := c.Snapshot(); m.FillsStored != 1 || m.FillErrors != 0 {
+		t.Fatalf("metrics=%+v", m)
+	}
+}
+
 func TestPerEndpointReadAdmissionPreventsBurstOversubscription(t *testing.T) {
 	var active, peak atomic.Int64
 	var admitted sync.Once
