@@ -98,10 +98,14 @@ dbTest('a SHRINKING fleet is UNKNOWN, never a negative deadline', async () => {
 
 dbTest('a real climb produces a real deadline, and it pages', async () => {
   // The 2026-08-17 shape: 6.78 TiB total, 85% valve at 5.763 TiB. From 4.0 TiB
-  // there is 1.763 TiB of headroom; growing 0.5 TiB per 12 h = 1 TiB/day gives
-  // ~1.76 days.
+  // there is 1.763 TiB of headroom; growing 1 TiB per 24 h gives ~1.76 days.
+  //
+  // The anchor is 24 h, not the 12 h this was written with: after the
+  // 2026-08-18 false alarm the window must span a full daily cycle before it
+  // projects anything. The CLAIM is unchanged — real sustained growth pages —
+  // only the window it is measured over.
   await fleet(4.0);
-  await anchor(3.5, 12);
+  await anchor(3.0, 24);
   const d = await days();
   expect(d).toBeGreaterThan(1.5);
   expect(d).toBeLessThan(2.1);
@@ -155,4 +159,58 @@ dbTest('the anchor rolls only once it is old enough, and writes one when absent'
 
   await anchor(4.0, DISK_ANCHOR_MIN_H + 1);
   expect(await rollDiskAnchor(pg!), 'an aged anchor must roll forward').toBe(true);
+});
+
+// ── 2026-08-18 23:24Z: the first real reading was a FALSE ALARM ──────────────
+//
+// It paged "host disk reaches the 85% reclaim valve in ~2.5 days" off a
+// 17:22→23:22 window — the evening create ramp, and nothing else.
+//
+// Host disk is not monotonic. It has a strong 24-hour cycle, and a 6 h window
+// can sit entirely inside the growth half of it:
+//
+//   04:15Z    the cas-gc sweep reclaims (357.55 GiB on the 2026-08-16 run)
+//   all day   sandboxes stop, each pinning a full guest RAM image on disk
+//   all day   the 7-day retention archives whole cohorts off-host
+//
+// The window that fired saw the middle one and neither of the others, so it
+// over-projected by roughly the sweep's own 357 GiB/day — about 40% of the
+// measured slope — systematically, and always toward alarm.
+//
+// AND THE GROWTH WAS BOUNDED ANYWAY. Measured the same night: 865 stopped
+// sandboxes, EVERY ONE under 7 days old, exactly 1 in the 7-30 d window, none
+// overdue. Stops/day flat to declining (336, 428, 325, 307, 182, 241, 201) and
+// 1.8 TiB of cohort due to age out within 48 h. A retention-bounded population
+// at steady state does not reach the valve.
+//
+// This is the same defect this file was written to catch, one level up: a
+// measurement ADJACENT to the decision it drives. The zero-sentinel guard and
+// the shrinking guard were both right; the WINDOW was wrong.
+
+test('the anchor window spans a full daily cycle, not a fraction of one', () => {
+  // 6 h can sit entirely inside the evening ramp and miss the 04:15Z sweep and
+  // the retention releases. 24 h necessarily contains one of each, so the slope
+  // is the NET the operator cares about.
+  expect(DISK_ANCHOR_MIN_H, 'a window shorter than a day cannot see the sweep that runs once a day')
+    .toBeGreaterThanOrEqual(24);
+});
+
+dbTest('a 6-hour-old anchor is now UNKNOWN — the exact window that false-alarmed', async () => {
+  // Reproduces 2026-08-18: 6 h of evening growth, projected to ~2.5 days. That
+  // window must no longer produce a number at all.
+  await fleet(4.0);
+  await anchor(3.5, 6);
+  expect(await days(), 'a 6 h window is back to projecting the evening ramp as a deadline')
+    .toBe(Number.POSITIVE_INFINITY);
+});
+
+dbTest('a full-day anchor still produces a real deadline when growth is real', async () => {
+  // The other side: raising the window must not disable the check. Sustained
+  // growth across a whole cycle — sweep and retention included — still pages.
+  await fleet(4.0);
+  await anchor(3.0, 25);
+  const d = await days();
+  expect(Number.isFinite(d), 'a 25 h window must still compute').toBe(true);
+  expect(d).toBeGreaterThan(0);
+  expect(d).toBeLessThan(DISK_DAYS_WARN);
 });

@@ -240,10 +240,40 @@ export interface Metrics {
 // gets tuned until it stops firing; this one is re-derived by re-running the
 // two queries above.
 /** Minimum age of the stored disk anchor before a rate is computed from it.
- *  alert-cron ticks every ~2 min and a 2-minute delta is one backup landing;
- *  6 h is long enough that a burst averages out and short enough that a real
- *  change in slope is visible the same day. */
-export const DISK_ANCHOR_MIN_H = 6;
+ *
+ *  MUST SPAN A FULL DAILY CYCLE. This shipped at 6 h and fired a false alarm on
+ *  its first real reading: 2026-08-18 23:24Z it paged "~2.5 days to the valve"
+ *  off a 17:22→23:22 window — the evening create ramp, and nothing else.
+ *
+ *  Host disk is not a monotonic process. It has a strong 24-hour cycle, and a
+ *  6 h window can sit entirely inside the growth half of it:
+ *
+ *    04:15Z    cas-gc sweep reclaims (357.55 GiB on the 2026-08-16 run)
+ *    all day   sandboxes stop, each pinning a full guest RAM image on disk
+ *    all day   the 7-day retention archives whole cohorts off-host
+ *
+ *  The window that fired saw the second of those and neither of the others. It
+ *  therefore over-projected by roughly the sweep's own 357 GiB/day — about 40%
+ *  of the measured slope — systematically, and always in the alarming direction.
+ *
+ *  AND THE GROWTH IT MEASURED WAS BOUNDED ANYWAY. Measured the same night:
+ *  865 stopped sandboxes, EVERY ONE under 7 days old, 1 in the 7-30 d window,
+ *  none overdue — auto-archive exactly keeping pace. Stops/day were flat to
+ *  declining (336, 428, 325, 307, 182, 241, 201) and 1.8 TiB of cohort was due
+ *  to age out within 48 h (08-12: 526 GiB, 08-13: 1258 GiB). A retention-bounded
+ *  population at steady state does not reach the valve; extrapolating it
+ *  linearly says it does.
+ *
+ *  24 h is the shortest window that necessarily contains one sweep, one full
+ *  day of stops, and one day of retention releases — so the slope it yields is
+ *  the NET the operator actually cares about. The cost is that a fresh CP
+ *  cannot alert for a day, which is the right trade for a check whose horizon
+ *  is a fortnight.
+ *
+ *  Not a knob, for the same reason as BACKUP_STALE_MIN below: a threshold you
+ *  can tune from the environment is one that gets tuned until it stops firing.
+ */
+export const DISK_ANCHOR_MIN_H = 24;
 /** Page when the fullest host is projected to reach the 85% reclaim valve
  *  within this many days. Sized off what a response actually takes: the sweep
  *  runs nightly, and a code fix + promote + roll took ~4 h on 2026-08-17, so a
