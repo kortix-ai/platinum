@@ -66,17 +66,21 @@ type Server struct {
 	rejectedPutMedia    atomic.Uint64
 	rejectedPutVerify   atomic.Uint64
 	rejectedPutCapacity atomic.Uint64
-	errors              atomic.Uint64
-	bytesServed         atomic.Uint64
-	bytesStored         atomic.Uint64
-	coalescedPuts       atomic.Uint64
-	activeGets          atomic.Int64
-	peakGets            atomic.Int64
-	activePuts          atomic.Int64
-	peakPuts            atomic.Int64
-	activeData          atomic.Int64
-	peakData            atomic.Int64
-	rejectedData        atomic.Uint64
+	// clientAborts counts requests the caller walked away from. Neither a
+	// refusal nor a fault of this node, so it is deliberately outside both
+	// `rejected` and `errors`.
+	clientAborts  atomic.Uint64
+	errors        atomic.Uint64
+	bytesServed   atomic.Uint64
+	bytesStored   atomic.Uint64
+	coalescedPuts atomic.Uint64
+	activeGets    atomic.Int64
+	peakGets      atomic.Int64
+	activePuts    atomic.Int64
+	peakPuts      atomic.Int64
+	activeData    atomic.Int64
+	peakData      atomic.Int64
+	rejectedData  atomic.Uint64
 }
 
 type ServerMetrics struct {
@@ -328,6 +332,13 @@ func (s *Server) getChunk(w http.ResponseWriter, r *http.Request, sha string) {
 	w.WriteHeader(http.StatusOK)
 	n, err := io.Copy(w, f)
 	if err != nil {
+		// A read that dies because the caller disconnected says nothing about
+		// this node's health, and `errors` is the number an operator reaches
+		// for when asking whether the node itself is broken.
+		if r.Context().Err() != nil {
+			s.clientAborts.Add(1)
+			return
+		}
 		s.errors.Add(1)
 		return
 	}
@@ -376,6 +387,14 @@ func (s *Server) putChunk(w http.ResponseWriter, r *http.Request, sha string) {
 	r.Body = http.MaxBytesReader(w, r.Body, s.store.maxObjectBytes+1)
 	created, size, err := s.store.Put(r.Context(), sha, r.Body)
 	if err != nil {
+		if r.Context().Err() != nil {
+			// The body stopped arriving because the caller hung up. The status
+			// barely matters — nobody is listening — but the accounting does:
+			// this is not a refusal and it is not a node fault.
+			s.clientAborts.Add(1)
+			http.Error(w, "client cancelled", http.StatusBadRequest)
+			return
+		}
 		s.writePutError(w, err)
 		return
 	}
@@ -419,6 +438,7 @@ func (s *Server) acquirePutSlot(w http.ResponseWriter, r *http.Request) bool {
 	case <-r.Context().Done():
 		// The producer gave up first. Nothing about this node failed, so it
 		// must not land in either the rejection or the error accounting.
+		s.clientAborts.Add(1)
 		http.Error(w, "client cancelled", http.StatusBadRequest)
 		return false
 	case <-timer.C:
@@ -499,6 +519,7 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 		{"platinum_regional_cache_put_rejected_media_total", s.rejectedPutMedia.Load()},
 		{"platinum_regional_cache_put_rejected_verify_total", s.rejectedPutVerify.Load()},
 		{"platinum_regional_cache_put_rejected_capacity_total", s.rejectedPutCapacity.Load()},
+		{"platinum_regional_cache_client_aborts_total", s.clientAborts.Load()},
 		{"platinum_regional_cache_errors_total", s.errors.Load()},
 		{"platinum_regional_cache_bytes_served_total", s.bytesServed.Load()},
 		{"platinum_regional_cache_bytes_stored_total", s.bytesStored.Load()},

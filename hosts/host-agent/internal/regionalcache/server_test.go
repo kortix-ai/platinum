@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -177,6 +178,7 @@ func TestServerMetricsCountTraffic(t *testing.T) {
 		"platinum_regional_cache_hits_total 1",
 		"platinum_regional_cache_bytes_stored_total 12",
 		"platinum_regional_cache_bytes_served_total 12",
+		"platinum_regional_cache_client_aborts_total 0",
 		"platinum_regional_cache_put_rejected_slots_total 0",
 		"platinum_regional_cache_put_rejected_media_total 0",
 		"platinum_regional_cache_put_rejected_verify_total 0",
@@ -341,6 +343,75 @@ func TestServerCoalescesDuplicatePutBurstBeforeWorkerAdmission(t *testing.T) {
 	}
 	if got := srv.coalescedPuts.Load(); got != duplicates {
 		t.Fatalf("coalesced puts=%d, want %d", got, duplicates)
+	}
+}
+
+// abortingResponseWriter fails the response write the way a vanished client
+// does, cancelling the request context first so the handler sees the real
+// ordering: the peer is gone, then the copy fails.
+type abortingResponseWriter struct {
+	header http.Header
+	cancel context.CancelFunc
+}
+
+func (w *abortingResponseWriter) Header() http.Header { return w.header }
+func (w *abortingResponseWriter) WriteHeader(int)     {}
+func (w *abortingResponseWriter) Write([]byte) (int, error) {
+	w.cancel()
+	return 0, errors.New("connection reset by peer")
+}
+
+func TestClientAbortMidPutIsNeitherRejectionNorError(t *testing.T) {
+	_, srv := newTestHTTPServer(t, 256)
+	body := []byte("aborted-upload-body")
+	ctx, cancel := context.WithCancel(context.Background())
+	pr, pw := io.Pipe()
+	req := httptest.NewRequest(http.MethodPut, "/v1/chunks/"+storeTestSHA(body), pr).WithContext(ctx)
+	req.RemoteAddr = "127.0.0.1:12345"
+	req.Header.Set("Authorization", "Bearer "+testCacheToken)
+	req.Header.Set("Content-Type", "application/octet-stream")
+	go func() {
+		_, _ = pw.Write(body[:4])
+		cancel()
+		_ = pw.CloseWithError(context.Canceled)
+	}()
+	rr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+	if rr.Code < 400 || rr.Code >= 500 {
+		t.Fatalf("aborted PUT status=%d, want a 4xx", rr.Code)
+	}
+	if got := srv.clientAborts.Load(); got != 1 {
+		t.Fatalf("client aborts=%d, want 1", got)
+	}
+	if got := srv.errors.Load(); got != 0 {
+		t.Fatalf("a client hangup counted %d node errors", got)
+	}
+	if got := srv.rejected.Load(); got != 0 {
+		t.Fatalf("a client hangup counted %d rejections", got)
+	}
+}
+
+func TestClientAbortMidGetIsNotANodeError(t *testing.T) {
+	store, srv := newTestHTTPServer(t, 256)
+	body := []byte("aborted-download-body")
+	sha := storeTestSHA(body)
+	if _, _, err := store.Put(context.Background(), sha, bytes.NewReader(body)); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := httptest.NewRequest(http.MethodGet, "/v1/chunks/"+sha, nil).WithContext(ctx)
+	req.RemoteAddr = "127.0.0.1:12345"
+	req.Header.Set("Authorization", "Bearer "+testCacheToken)
+	srv.Handler().ServeHTTP(&abortingResponseWriter{header: make(http.Header), cancel: cancel}, req)
+	if got := srv.clientAborts.Load(); got != 1 {
+		t.Fatalf("client aborts=%d, want 1", got)
+	}
+	if got := srv.errors.Load(); got != 0 {
+		t.Fatalf("a client hangup counted %d node errors", got)
+	}
+	if got := srv.bytesServed.Load(); got != 0 {
+		t.Fatalf("bytes served=%d for a transfer that never completed", got)
 	}
 }
 
