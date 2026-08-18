@@ -5369,9 +5369,38 @@ const NAV = [
   { id: 'settings',      label: 'settings',      icon: SlidersHorizontal, bottom: true },
 ];
 
+// ── URL hash ↔ nav state ─────────────────────────────────────────────────
+// The nav used to live purely in React state with nothing tying it to the
+// URL, so a refresh on e.g. fleet/cache-nodes dumped you straight back on
+// overview. Hash (not a router) because this route is `dynamic(..., { ssr:
+// false })` — Next never re-routes or re-renders the page on a hash change,
+// so this can't fight the app router — and it comes with refresh-survival,
+// working back/forward, and a bookmarkable/shareable tab for free. Shape:
+// '#section' or '#section/sub'.
+const hashFor = (sectionId, subId) => `#${sectionId}${subId ? '/' + subId : ''}`;
+
+// Parse + validate a raw location.hash against NAV. A garbage hash — unknown
+// section, a sub that belongs to a different section, or outright junk like
+// '#nonsense/xyz' or a bad %-escape — must fall back cleanly (unknown
+// section → overview, unknown sub → that section's first sub) rather than
+// blank the panel. Never throws.
+const parseHash = (raw) => {
+  let clean = (raw || '').replace(/^#/, '');
+  try { clean = decodeURIComponent(clean); } catch { /* malformed escape — fall through on the raw string */ }
+  const [sectionId, subId] = clean.split('/');
+  const sec = NAV.find((n) => n.id === sectionId) || NAV[0];
+  const subs = sec.subs || [];
+  const sub = subs.find((s) => s.id === subId) ? subId : (subs[0]?.id ?? null);
+  return { tab: sec.id, sub };
+};
+
 const Shell = ({ token, onLogout, theme, onSetTheme }) => {
-  const [tab, setTab] = useState('overview');     // active top-level section
-  const [sub, setSub] = useState(null);           // active sub-tab within the section
+  // Seeded straight from the URL hash rather than a fixed 'overview' default
+  // plus a correcting effect — ssr:false means window is always there by the
+  // time this runs, so there's no SSR mismatch to dodge, and seeding here
+  // means no one-frame flash of overview before snapping to the real tab.
+  const [tab, setTab] = useState(() => parseHash(typeof window !== 'undefined' ? window.location.hash : '').tab);
+  const [sub, setSub] = useState(() => parseHash(typeof window !== 'undefined' ? window.location.hash : '').sub);
   const [navOpen, setNavOpen] = useState(false);  // mobile: the rail is a drawer
   const [shellTarget, setShellTarget] = useState(null);
   const [showNewSbx, setShowNewSbx] = useState(false);
@@ -5402,6 +5431,30 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
     return () => document.removeEventListener('keydown', onKey);
   }, [navOpen]);
 
+  // Normalize the URL once on mount: a bare '/admin' has no hash at all, and
+  // an old bookmark or a hand-typed hash might not match any section — both
+  // get rewritten to whatever { tab, sub } was actually seeded above.
+  // replaceState, not a location.hash assignment (which pushes): landing on
+  // the page must not itself become a history entry, or Back would just
+  // bounce between the raw and normalized URL instead of leaving the panel.
+  useEffect(() => {
+    const normalized = hashFor(tab, sub);
+    if (window.location.hash !== normalized) history.replaceState(null, '', normalized);
+  }, []);
+
+  // Back/forward: the browser changes location.hash on its own, so pick the
+  // section/sub back up from it. This is the other half of navigate() below
+  // — between the two, the hash and { tab, sub } never drift apart.
+  useEffect(() => {
+    const onHashChange = () => {
+      const { tab: t, sub: s } = parseHash(window.location.hash);
+      setTab(t);
+      setSub(s);
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
   if (loading && !data) return html`<div class="min-h-screen flex items-center justify-center text-zinc-500"><${Spinner} /><span class="ml-2 text-xs">loading cluster…</span></div>`;
   if (err && !data) return html`<div class="min-h-screen flex items-center justify-center text-red-400 text-xs">${err}</div>`;
 
@@ -5411,12 +5464,18 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
   const subs = section.subs || [];
   const activeSub = subs.find((s) => s.id === sub) ? sub : (subs[0]?.id ?? null);
   // Deep-link helper used by the sidebar + cross-screen links (e.g. topology →
-  // hosts). Switching section resets to its first sub-tab unless one is named.
+  // hosts) and both sub-tab strips below. Switching section resets to its
+  // first sub-tab unless one is named. Also pushes the hash — that's the
+  // actual fix for "refresh on cache-nodes dumps you back on overview", and
+  // it's what gives Back/Forward a real trail to walk.
   const navigate = (sectionId, subId) => {
     const sec = NAV.find((n) => n.id === sectionId);
+    const resolvedSub = subId || sec?.subs?.[0]?.id || null;
     setTab(sectionId);
-    setSub(subId || sec?.subs?.[0]?.id || null);
+    setSub(resolvedSub);
     setNavOpen(false);   // mobile: the drawer got you here, get out of the way
+    const h = hashFor(sectionId, resolvedSub);
+    if (window.location.hash !== h) window.location.hash = h;
   };
 
   const Body = () => {
@@ -5464,7 +5523,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
         ${active && n.subs && html`
           <div class="pb-1">
             ${n.subs.map((s) => html`
-              <button key=${s.id} onClick=${() => { setSub(s.id); setNavOpen(false); }}
+              <button key=${s.id} onClick=${() => navigate(tab, s.id)}
                 class=${`w-full pl-10 pr-4 py-2 md:py-1 text-[11px] text-left flex items-center gap-2 transition ${activeSub === s.id ? 'text-brand-400' : 'text-zinc-500 hover:text-zinc-200'}`}>
                 <span class=${`w-1 h-1 rounded-full shrink-0 ${activeSub === s.id ? 'bg-brand-400' : 'bg-zinc-700'}`}></span>
                 <span>${s.label}</span>
@@ -5565,7 +5624,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
         ${subs.length > 0 && html`
           <div class="md:hidden tabs-scroll flex items-stretch gap-1 px-2 py-1.5 border-b border-zinc-800 bg-zinc-950/95 backdrop-blur-sm sticky top-11 z-20">
             ${subs.map((s) => html`
-              <button key=${s.id} onClick=${() => setSub(s.id)}
+              <button key=${s.id} onClick=${() => navigate(tab, s.id)}
                 class=${'px-2.5 py-1.5 text-[11px] whitespace-nowrap shrink-0 border transition-colors '
                   + (activeSub === s.id ? 'border-brand-500 text-brand-400 bg-brand-500/10' : 'border-zinc-800 text-zinc-500')}>
                 ${s.label}
