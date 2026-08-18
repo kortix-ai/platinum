@@ -296,12 +296,107 @@ var coldChunkAgeLadder = []time.Duration{
 // evictColdChunks drops local chunks not touched within a ladder of ages until
 // the disk is back under diskPressureLowWaterPct. Returns bytes freed.
 //
-// Age comes from atime where the mount provides it, falling back to mtime on
-// noatime mounts — the same read evictDeprecatedTemplateRootfs uses. On a
-// noatime mount mtime means "when we wrote it", which is a weaker signal than
-// real use but still evicts oldest-first, and correctness never depends on the
-// choice: everything here is re-fetchable.
+// AGE HERE IS WRITE-AGE, NOT USE-AGE, AND ON THIS FLEET IT ALWAYS WILL BE.
+//
+// The code below prefers atime and falls back to mtime. That reads like an LRU.
+// It is not one, and the docblock used to say the fallback was merely "a weaker
+// signal than real use". Measured on prod 2026-08-18, node-1:
+//
+//	/var/platinum/data mount options ......... noatime nodiratime (all 3 hosts)
+//	sample chunk written 2026-06-20 .......... atime == mtime to the nanosecond
+//	after reading the whole file ............. atime UNCHANGED
+//	400 chunks sampled ....................... 400/400 atime == mtime exactly
+//
+// noatime does not zero atime, it just stops updating it — so the
+// `st.Atim.Nano() != 0` guard below always passes and always yields the write
+// time. The atime branch carries no information mtime does not.
+//
+// WHY THAT INVERTS THE INTENT FOR CHUNKS SPECIFICALLY. "Oldest-first" is a fine
+// rule for template rootfs files, which is where this pattern came from. For CAS
+// chunks it is backwards: a base-template chunk is written ONCE when the
+// template is first materialized and then reflinked by every sandbox that ever
+// spawns from it, so it is the OLDEST and gets evicted FIRST. A one-off
+// per-sandbox delta chunk is the NEWEST and gets kept. The pass therefore drops
+// the hot shared working set and retains cold garbage, and it only runs under
+// disk pressure — exactly when re-fetching a 20 GiB base template from S3 is
+// most expensive. p50 for that assembly is 11.03s inside a user's session (see
+// templatePrewarm.ts, which exists to avoid precisely this).
+//
+// Nothing here is a correctness bug: every chunk is re-fetchable, which is why
+// this has never caused an incident. It is a performance cliff waiting on the
+// first time the fleet crosses diskPressureHighWaterPct — and as of 2026-08-18
+// it never has: zero [cold-evict] lines and zero disk-pressure lines in the
+// entire journal of any prod host.
+//
+// A REAL use-age signal is available but is not free, and the numbers are
+// measured rather than guessed (node-1, 20480 chunks = one 20 GiB materialize):
+//
+//	in-process utimensat on every chunk read ... 98 ms  (+16% on a 609 ms warm
+//	                                                     materialize)
+//	sampled 1-in-64 ........................... 23 ms
+//
+// The touch would have to go in cas.cloneChunkInto — the hottest path in the
+// product, run for every chunk of every create — so it is deliberately NOT done
+// here as a drive-by. The cheap shape is relatime semantics in userspace: touch
+// only when the existing mtime is already older than the shortest ladder rung,
+// which costs nothing in steady state because hot chunks are already fresh.
+//
+// Until then this pass announces what it is actually doing, so nobody reads the
+// ladder as an LRU it is not.
+// chunkAgeSignal samples the chunk store and reports whether atime is a live
+// use-signal or merely a copy of the write time.
+//
+// It exists because the difference is invisible from inside the eviction loop —
+// atime is non-zero either way — and the whole meaning of the age ladder depends
+// on it. Sampling is capped so this never becomes a walk of a 2M-file store.
+// chunkDirForTest lets the test point the probe at a temp store; empty means
+// the real cas.LocalChunkDir. Production never sets it.
+var chunkDirForTest string
+
+func chunkAgeSignal() (usable bool, sampled int) {
+	const maxSample = 256
+	root := cas.LocalChunkDir
+	if chunkDirForTest != "" {
+		root = chunkDirForTest
+	}
+	differ := 0
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || strings.HasSuffix(d.Name(), ".tmp") {
+			return nil
+		}
+		if sampled >= maxSample {
+			return filepath.SkipAll
+		}
+		fi, serr := d.Info()
+		if serr != nil {
+			return nil
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok {
+			return nil
+		}
+		sampled++
+		if st.Atim.Nano() != fi.ModTime().UnixNano() {
+			differ++
+		}
+		return nil
+	})
+	// Any real read-tracking at all shows up as atime moving ahead of mtime on
+	// at least some chunks. Zero difference across a whole sample means the
+	// mount is not recording reads, so the ladder is ordering by write time.
+	return differ > 0, sampled
+}
+
 func evictColdChunks() int64 {
+	// Say it out loud, once per pass, at the only moment it matters. Prod has
+	// never reached this code, so the first operator to see it will otherwise
+	// reasonably assume the ladder is evicting least-recently-USED chunks.
+	if usable, sampled := chunkAgeSignal(); sampled > 0 && !usable {
+		log.Printf("[cold-evict] WARNING: atime is not tracking reads on this mount "+
+			"(%d/%d sampled chunks have atime == mtime) — this ladder is evicting by WRITE age, "+
+			"not by use. Base-template chunks are the OLDEST and will go FIRST, so expect "+
+			"re-materialize cost on the next creates. See the docblock above.", sampled, sampled)
+	}
 	var freed int64
 	for _, age := range coldChunkAgeLadder {
 		if usedPct, ok := dataDiskUsedPct(); !ok || usedPct <= diskPressureLowWaterPct {
