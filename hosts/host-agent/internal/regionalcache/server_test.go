@@ -177,6 +177,13 @@ func TestServerMetricsCountTraffic(t *testing.T) {
 		"platinum_regional_cache_hits_total 1",
 		"platinum_regional_cache_bytes_stored_total 12",
 		"platinum_regional_cache_bytes_served_total 12",
+		"platinum_regional_cache_put_rejected_slots_total 0",
+		"platinum_regional_cache_put_rejected_media_total 0",
+		"platinum_regional_cache_put_rejected_verify_total 0",
+		"platinum_regional_cache_put_rejected_capacity_total 0",
+		"platinum_regional_cache_put_active 0",
+		"platinum_regional_cache_put_peak 1",
+		"platinum_regional_cache_put_limit 2",
 	} {
 		if !strings.Contains(rr.Body.String(), want) {
 			t.Fatalf("metrics missing %q:\n%s", want, rr.Body.String())
@@ -337,6 +344,89 @@ func TestServerCoalescesDuplicatePutBurstBeforeWorkerAdmission(t *testing.T) {
 	}
 }
 
+func TestPutRejectionCountersSplitByReason(t *testing.T) {
+	_, srv := newTestHTTPServer(t, 32)
+	h := srv.Handler()
+	oversize := bytes.Repeat([]byte("x"), 33)
+	wrongBody := []byte("body-that-is-not-its-name")
+	for _, tc := range []struct {
+		name       string
+		path       string
+		body       []byte
+		mediaType  string
+		wantStatus int
+		counter    func() uint64
+	}{
+		{
+			name: "wrong media type", path: "/v1/chunks/" + storeTestSHA([]byte("ok")), body: []byte("ok"),
+			mediaType: "application/json", wantStatus: http.StatusUnsupportedMediaType,
+			counter: srv.rejectedPutMedia.Load,
+		},
+		{
+			name: "declared body too large", path: "/v1/chunks/" + storeTestSHA(oversize), body: oversize,
+			mediaType: "application/octet-stream", wantStatus: http.StatusRequestEntityTooLarge,
+			counter: srv.rejectedPutMedia.Load,
+		},
+		{
+			name: "body does not hash to its name", path: "/v1/chunks/" + storeTestSHA([]byte("other")), body: wrongBody,
+			mediaType: "application/octet-stream", wantStatus: http.StatusUnprocessableEntity,
+			counter: srv.rejectedPutVerify.Load,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before, beforeUmbrella := tc.counter(), srv.rejected.Load()
+			req := httptest.NewRequest(http.MethodPut, tc.path, bytes.NewReader(tc.body))
+			req.RemoteAddr = "127.0.0.1:12345"
+			req.Header.Set("Authorization", "Bearer "+testCacheToken)
+			req.Header.Set("Content-Type", tc.mediaType)
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, req)
+			if rr.Code != tc.wantStatus {
+				t.Fatalf("status=%d want=%d body=%q", rr.Code, tc.wantStatus, rr.Body.String())
+			}
+			if got := tc.counter(); got != before+1 {
+				t.Fatalf("reason counter=%d, want %d", got, before+1)
+			}
+			if got := srv.rejected.Load(); got != beforeUmbrella+1 {
+				t.Fatalf("umbrella rejected=%d, want %d", got, beforeUmbrella+1)
+			}
+		})
+	}
+	if got := srv.rejectedPutMedia.Load(); got != 2 {
+		t.Fatalf("media rejections=%d, want 2", got)
+	}
+	if got := srv.rejectedPutVerify.Load(); got != 1 {
+		t.Fatalf("verify rejections=%d, want 1", got)
+	}
+	if got := srv.rejectedPutSlots.Load(); got != 0 {
+		t.Fatalf("slot rejections=%d without any contention", got)
+	}
+	if got := srv.rejected.Load(); got != 3 {
+		t.Fatalf("umbrella rejected=%d, want every reason counted once", got)
+	}
+	// A refusal is never a node fault: the errors counter must stay clean so it
+	// keeps meaning what every operator assumes it means.
+	if got := srv.errors.Load(); got != 0 {
+		t.Fatalf("rejections raised the node error counter to %d", got)
+	}
+
+	// Slot exhaustion is the fourth reason and lives on its own counter.
+	leader := []byte("slot-counter-leader")
+	hold := make(chan struct{})
+	t.Cleanup(func() { close(hold) })
+	saturated, entered := putSlotRig(t, 50*time.Millisecond, storeTestSHA(leader), hold)
+	sh := saturated.Handler()
+	go func() { _ = request(t, sh, http.MethodPut, "/v1/chunks/"+storeTestSHA(leader), leader, testCacheToken) }()
+	<-entered
+	follower := []byte("slot-counter-follower")
+	if rr := request(t, sh, http.MethodPut, "/v1/chunks/"+storeTestSHA(follower), follower, testCacheToken); rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("saturated status=%d", rr.Code)
+	}
+	if slots, umbrella, errs := saturated.rejectedPutSlots.Load(), saturated.rejected.Load(), saturated.errors.Load(); slots != 1 || umbrella != 1 || errs != 0 {
+		t.Fatalf("slots=%d umbrella=%d errors=%d, want 1/1/0", slots, umbrella, errs)
+	}
+}
+
 // putSlotRig builds a single-write-slot server whose leader PUT parks inside
 // the store verifier until hold closes, so a follower PUT has to contend for
 // the one slot. It returns the server and a channel closed once the leader owns
@@ -424,6 +514,9 @@ func TestPutSlotExhaustionWaitsBeforeRejecting(t *testing.T) {
 		}
 		if got := srv.rejected.Load(); got != 1 {
 			t.Fatalf("rejected=%d, want 1", got)
+		}
+		if got := srv.rejectedPutSlots.Load(); got != 1 {
+			t.Fatalf("put slot rejections=%d, want 1", got)
 		}
 		if got := srv.errors.Load(); got != 0 {
 			t.Fatalf("saturation counted %d node errors", got)

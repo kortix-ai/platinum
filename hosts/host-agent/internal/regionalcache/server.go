@@ -50,24 +50,33 @@ type Server struct {
 	putPending     map[string]struct{}
 	serveData      atomic.Bool
 
-	gets          atomic.Uint64
-	puts          atomic.Uint64
-	hits          atomic.Uint64
-	misses        atomic.Uint64
-	authFailures  atomic.Uint64
-	rejected      atomic.Uint64
-	rejectedGets  atomic.Uint64
-	errors        atomic.Uint64
-	bytesServed   atomic.Uint64
-	bytesStored   atomic.Uint64
-	coalescedPuts atomic.Uint64
-	activeGets    atomic.Int64
-	peakGets      atomic.Int64
-	activePuts    atomic.Int64
-	peakPuts      atomic.Int64
-	activeData    atomic.Int64
-	peakData      atomic.Int64
-	rejectedData  atomic.Uint64
+	gets         atomic.Uint64
+	puts         atomic.Uint64
+	hits         atomic.Uint64
+	misses       atomic.Uint64
+	authFailures atomic.Uint64
+	// rejected is the umbrella every refusal still bumps: it is a published
+	// monitoring contract and must keep meaning "requests this node refused".
+	// The counters beside it say *why*, which is what one undifferentiated
+	// number could never answer — 33k rejections on a node with a healthy disk
+	// and no evictions looked identical to capacity pressure.
+	rejected            atomic.Uint64
+	rejectedGets        atomic.Uint64
+	rejectedPutSlots    atomic.Uint64
+	rejectedPutMedia    atomic.Uint64
+	rejectedPutVerify   atomic.Uint64
+	rejectedPutCapacity atomic.Uint64
+	errors              atomic.Uint64
+	bytesServed         atomic.Uint64
+	bytesStored         atomic.Uint64
+	coalescedPuts       atomic.Uint64
+	activeGets          atomic.Int64
+	peakGets            atomic.Int64
+	activePuts          atomic.Int64
+	peakPuts            atomic.Int64
+	activeData          atomic.Int64
+	peakData            atomic.Int64
+	rejectedData        atomic.Uint64
 }
 
 type ServerMetrics struct {
@@ -328,12 +337,12 @@ func (s *Server) getChunk(w http.ResponseWriter, r *http.Request, sha string) {
 func (s *Server) putChunk(w http.ResponseWriter, r *http.Request, sha string) {
 	s.puts.Add(1)
 	if ct := r.Header.Get("Content-Type"); ct != "application/octet-stream" {
-		s.rejected.Add(1)
+		s.rejectPut(&s.rejectedPutMedia)
 		http.Error(w, "content type must be application/octet-stream", http.StatusUnsupportedMediaType)
 		return
 	}
 	if r.ContentLength > s.store.maxObjectBytes {
-		s.rejected.Add(1)
+		s.rejectPut(&s.rejectedPutMedia)
 		http.Error(w, "chunk too large", http.StatusRequestEntityTooLarge)
 		return
 	}
@@ -367,7 +376,6 @@ func (s *Server) putChunk(w http.ResponseWriter, r *http.Request, sha string) {
 	r.Body = http.MaxBytesReader(w, r.Body, s.store.maxObjectBytes+1)
 	created, size, err := s.store.Put(r.Context(), sha, r.Body)
 	if err != nil {
-		s.rejected.Add(1)
 		s.writePutError(w, err)
 		return
 	}
@@ -426,23 +434,42 @@ func (s *Server) trackPutAdmission() {
 }
 
 func (s *Server) rejectSaturatedPut(w http.ResponseWriter) {
-	s.rejected.Add(1)
+	s.rejectPut(&s.rejectedPutSlots)
 	w.Header().Set("Retry-After", "1")
 	http.Error(w, "too many concurrent puts", http.StatusServiceUnavailable)
 }
 
+// rejectPut records one refusal under both its specific reason and the umbrella
+// counter, so the published rejected_total keeps its existing meaning while the
+// write path finally says which of four unrelated things happened.
+func (s *Server) rejectPut(reason *atomic.Uint64) {
+	reason.Add(1)
+	s.rejected.Add(1)
+}
+
+// writePutError owns the accounting for a failed store write. A refusal we can
+// name is a rejection; anything left over is a genuine node fault and the only
+// thing that may touch the errors counter. Previously the caller bumped
+// `rejected` for every failure *and* this function bumped `errors` for the
+// unrecognised ones, so real faults were double-counted and invisible inside a
+// far larger rejection total.
 func (s *Server) writePutError(w http.ResponseWriter, err error) {
 	var maxBytesError *http.MaxBytesError
 	switch {
 	case errors.Is(err, ErrInvalidID):
+		s.rejectPut(&s.rejectedPutMedia)
 		http.Error(w, "invalid chunk id", http.StatusBadRequest)
 	case errors.Is(err, ErrTooLarge):
+		s.rejectPut(&s.rejectedPutMedia)
 		http.Error(w, "chunk too large", http.StatusRequestEntityTooLarge)
 	case errors.As(err, &maxBytesError):
+		s.rejectPut(&s.rejectedPutMedia)
 		http.Error(w, "chunk too large", http.StatusRequestEntityTooLarge)
 	case errors.Is(err, ErrVerify):
+		s.rejectPut(&s.rejectedPutVerify)
 		http.Error(w, "chunk verification failed", http.StatusUnprocessableEntity)
 	case errors.Is(err, ErrCapacity):
+		s.rejectPut(&s.rejectedPutCapacity)
 		http.Error(w, "cache capacity exhausted", http.StatusInsufficientStorage)
 	default:
 		s.errors.Add(1)
@@ -468,6 +495,10 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 		{"platinum_regional_cache_rejected_total", s.rejected.Load()},
 		{"platinum_regional_cache_get_rejected_total", s.rejectedGets.Load()},
 		{"platinum_regional_cache_data_rejected_total", s.rejectedData.Load()},
+		{"platinum_regional_cache_put_rejected_slots_total", s.rejectedPutSlots.Load()},
+		{"platinum_regional_cache_put_rejected_media_total", s.rejectedPutMedia.Load()},
+		{"platinum_regional_cache_put_rejected_verify_total", s.rejectedPutVerify.Load()},
+		{"platinum_regional_cache_put_rejected_capacity_total", s.rejectedPutCapacity.Load()},
 		{"platinum_regional_cache_errors_total", s.errors.Load()},
 		{"platinum_regional_cache_bytes_served_total", s.bytesServed.Load()},
 		{"platinum_regional_cache_bytes_stored_total", s.bytesStored.Load()},
@@ -495,6 +526,11 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Fprintf(w, "platinum_regional_cache_get_active %d\n", s.activeGets.Load())
 	_, _ = fmt.Fprintf(w, "platinum_regional_cache_get_peak %d\n", s.peakGets.Load())
 	_, _ = fmt.Fprintf(w, "platinum_regional_cache_get_limit %d\n", s.getLimit)
+	// The write pool was the one saturated resource with no visibility at all,
+	// while gets and data both exported active/peak/limit.
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_put_active %d\n", s.activePuts.Load())
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_put_peak %d\n", s.peakPuts.Load())
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_put_limit %d\n", s.putLimit)
 	_, _ = fmt.Fprintf(w, "platinum_regional_cache_data_active %d\n", s.activeData.Load())
 	_, _ = fmt.Fprintf(w, "platinum_regional_cache_data_peak %d\n", s.peakData.Load())
 	_, _ = fmt.Fprintf(w, "platinum_regional_cache_data_limit %d\n", s.dataLimit)
