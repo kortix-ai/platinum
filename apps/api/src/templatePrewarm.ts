@@ -59,90 +59,125 @@ export async function prewarmTemplates(): Promise<void> {
   // {name, hasRootfs, sizeBytes}, where `name` is the on-disk DIRECTORY
   // (org_x__tpl-name), not the template id — hence the regexp against
   // rootfs_path (/var/platinum/data/templates/<dir>/rootfs.ext4).
+  // WHY THIS IS SHAPED AS THREE MATERIALIZED CTEs AND NOT ONE FLAT QUERY.
+  //
+  // The obvious flat form — a `hot` CTE cross-joined to hosts with a correlated
+  // NOT EXISTS over jsonb_array_elements(h.metadata->…) — was 85% of the entire
+  // database's runtime. Measured on prod 2026-08-18 with the primary pinned at
+  // 97% CPU: 6045 calls/24h, p50 1191 ms.
+  //
+  // EXPLAIN (ANALYZE) named it exactly:
+  //
+  //   SubPlan 1
+  //     -> Function Scan on jsonb_array_elements e
+  //        (actual time=0.800..0.800 rows=0.17 LOOPS=1512)
+  //        Rows Removed by Filter: 298
+  //        Buffers: shared hit=14112
+  //
+  // 1512 loops x 0.8 ms = ~1210 ms, 95% of a 1278 ms execution. Postgres inlines
+  // a plain CTE, so the presence check ran once per (host x candidate template)
+  // pair — 3 x 504 — and EACH run re-detoasted and re-parsed that host's whole
+  // `metadata` jsonb (41-52 kB) and walked all ~298 presence entries to find one
+  // name. The work is quadratic in (hosts x templates) over a column that only
+  // changes once per heartbeat.
+  //
+  // Nothing about the RESULT needed to be quadratic. Expanding the presence
+  // array ONCE PER HOST and anti-joining against that set is the same predicate
+  // with the loop count reduced from 1512 to 3.
+  //
+  //   before  1277.774 ms
+  //   after     17.732 ms      (72x, same rows)
+  //
+  // MATERIALIZED is load-bearing on all three, not decoration: without it the
+  // planner re-inlines `presence` into the anti-join and the 1512 loops come
+  // straight back. That is the whole bug, so it is pinned by a test.
+  //
+  // Equivalence was proven on live data before shipping, not asserted: the two
+  // presence formulations produce identical (host_id, dir) sets over every
+  // template dir on prod — 256 rows each, 0 in either EXCEPT direction — and the
+  // full query returns the same rows. The dir/keep-set and unknown-op guards
+  // below are unchanged in meaning; only the evaluation order moved.
   const missing = (await db.execute(sql`
-    WITH hot AS (
+    WITH ready_hosts AS MATERIALIZED (
+      SELECT h.id, h.metadata
+        FROM ${hosts} h
+       WHERE h.state = 'ready'
+         AND COALESCE(h.metadata->>'cordoned', '') <> 'true'
+         AND extract(epoch from now() - h.last_heartbeat) < 60
+         AND ${regionScope(sql`h.region`)}
+    ),
+    -- Expanded ONCE per host. This is the fix: 3 expansions, not 1512.
+    presence AS MATERIALIZED (
+      SELECT rh.id AS host_id, e.value->>'name' AS dir
+        FROM ready_hosts rh
+        CROSS JOIN LATERAL jsonb_array_elements(
+               CASE WHEN jsonb_typeof(rh.metadata->'templatePresence'->'templates') = 'array'
+                    THEN rh.metadata->'templatePresence'->'templates'
+                    ELSE '[]'::jsonb END) e
+       WHERE COALESCE((e.value->>'hasRootfs')::boolean, false)
+    ),
+    hot AS MATERIALIZED (
       SELECT t.id, t.rootfs_path, t.manifest_s3_key, t.total_size_bytes,
-             t.org_id, t.name,
              (regexp_match(t.rootfs_path, '/templates/([^/]+)/'))[1] AS dir
         FROM ${templates} t
        WHERE t.state = 'ready'
          AND t.manifest_s3_key IS NOT NULL
          AND t.rootfs_path IS NOT NULL
+         -- and the dir we would CREATE is the same one the reaper agrees to KEEP.
+         --
+         -- PROD 2026-08-06: this pass fought the host's template reaper ~465 times
+         -- per template per host for three hours -- 1078 real materializations of
+         -- disk and S3 I/O, competing with customer boots, achieving nothing.
+         --
+         --   19:36:24  prewarm materialize=5363ms (tpl_01KWH25GMN...)
+         --   19:36:39  heartbeat: reaped 1 orphaned template dir(s)
+         --
+         -- The two disagree on the directory name. We materialize into
+         -- templates.rootfs_path; the reaper's keep-set (api/hosts.ts) derives
+         -- lower(org_id)||'__'||name. For templates whose org CHANGED after the
+         -- build, rootfs_path still carries the OLD org prefix, so every dir we
+         -- created was, by the reaper's rule, an orphan. Warming something about
+         -- to be deleted is worse than not warming it: the create still pays full
+         -- cost AND the fleet burns I/O in a loop. Skipping these leaves the
+         -- underlying rootfs_path/org_id inconsistency visible rather than
+         -- papered over -- a real data bug worth fixing separately.
+         AND (regexp_match(t.rootfs_path, '/templates/([^/]+)/'))[1]
+             = CASE WHEN t.org_id IS NULL THEN t.name
+                    ELSE lower(t.org_id) || '__' || t.name END
          AND EXISTS (
            SELECT 1 FROM ${sandboxes} s
             WHERE s.template_id = t.id
               AND s.created_at > NOW() - ${sql.raw(`INTERVAL '${HOT_WINDOW}'`)}
          )
     )
-    SELECT h.id AS host_id, hot.id AS template_id, hot.rootfs_path,
+    SELECT rh.id AS host_id, hot.id AS template_id, hot.rootfs_path,
            hot.manifest_s3_key, hot.total_size_bytes, hot.dir
-      FROM ${hosts} h
+      FROM ready_hosts rh
       CROSS JOIN hot
-     WHERE h.state = 'ready'
-       AND COALESCE(h.metadata->>'cordoned', '') <> 'true'
-       AND extract(epoch from now() - h.last_heartbeat) < 60
-       AND ${regionScope(sql`h.region`)}
-       AND hot.dir IS NOT NULL
-       -- and the dir we would CREATE is the same one the reaper agrees to KEEP.
-       --
-       -- PROD 2026-08-06: this pass fought the host's template reaper ~465 times
-       -- per template per host for three hours -- 1078 real materializations of
-       -- disk and S3 I/O, competing with customer boots, achieving nothing.
-       --
-       --   19:36:24  prewarm materialize=5363ms (tpl_01KWH25GMN...)
-       --   19:36:39  heartbeat: reaped 1 orphaned template dir(s)
-       --   19:37:18  prewarm materialize=1737ms (tpl_01KWH25GMN...)
-       --   19:37:39  heartbeat: reaped 1 orphaned template dir(s)
-       --
-       -- The two disagree on the directory name. We materialize into
-       -- templates.rootfs_path; the reaper's keep-set (api/hosts.ts) derives
-       -- lower(org_id)||'__'||name. For templates whose org CHANGED after the
-       -- build, rootfs_path still carries the OLD org prefix:
-       --
-       --   rootfs_path dir : org_01kvjsrfeqqqk4g1xgxt9sxkpt__kortix-default-2d43c6bc5aed
-       --   keep-set dir    : org_01kve121txmt2h3jw4raetz3fv__kortix-default-2d43c6bc5aed
-       --
-       -- so every dir we created was, by the reaper's rule, an orphan. Warming
-       -- something that is about to be deleted is worse than not warming it: the
-       -- create still pays full cost AND the fleet burns I/O in a loop.
-       --
-       -- Skipping these leaves the underlying rootfs_path/org_id inconsistency
-       -- visible rather than papered over -- it is a real data bug worth fixing
-       -- separately, and a template in that state simply never gets prewarmed.
-       AND hot.dir = CASE WHEN hot.org_id IS NULL THEN hot.name
-                          ELSE lower(hot.org_id) || '__' || hot.name END
+     WHERE hot.dir IS NOT NULL
        -- the host does not already have this rootfs assembled
        AND NOT EXISTS (
-         SELECT 1
-           FROM jsonb_array_elements(
-                  CASE WHEN jsonb_typeof(h.metadata->'templatePresence'->'templates') = 'array'
-                       THEN h.metadata->'templatePresence'->'templates'
-                       ELSE '[]'::jsonb END) e
-          WHERE e.value->>'name' = hot.dir
-            AND COALESCE((e.value->>'hasRootfs')::boolean, false)
+         SELECT 1 FROM presence p WHERE p.host_id = rh.id AND p.dir = hot.dir
        )
        -- and we are not already warming it (or anything else) there
        AND NOT EXISTS (
          SELECT 1 FROM ${hostCommands} c
-          WHERE c.host_id = h.id
+          WHERE c.host_id = rh.id
             AND c.op = 'template.materialize'
             AND c.status IN ('pending', 'running', 'in_progress')
        )
        -- and this host actually UNDERSTANDS the op.
        --
-       -- The CP deploys ahead of the hosts by design ("CP↔host-agent are kept
-       -- backward-compatible across a deploy, so the CP can lead the hosts
-       -- safely" — deploy-cp.yml). A brand-new op breaks that contract: an
-       -- un-rolled agent answers "unknown op: template.materialize", and a pass
-       -- that re-enqueues every cycle turns one missing feature into a failure
-       -- storm. PROD 2026-08-06: ~40 failed commands per 5 minutes, paging
-       -- continuously, purely because the CP shipped before the host roll.
-       --
+       -- The CP deploys ahead of the hosts by design. A brand-new op breaks that
+       -- contract: an un-rolled agent answers "unknown op: template.materialize",
+       -- and a pass that re-enqueues every cycle turns one missing feature into a
+       -- failure storm. PROD 2026-08-06: ~40 failed commands per 5 minutes,
+       -- paging continuously, purely because the CP shipped before the host roll.
        -- So the pass disables itself per host on that exact answer, and re-enables
        -- itself automatically once the host is rolled and stops saying it.
        AND NOT EXISTS (
          SELECT 1 FROM ${hostCommands} c
-          WHERE c.host_id = h.id
+          WHERE c.host_id = rh.id
             AND c.op = 'template.materialize'
             AND c.error_message ILIKE '%unknown op%'
             AND c.created_at > NOW() - INTERVAL '2 hours'

@@ -16,7 +16,9 @@
 // join key — presence entries are keyed by the on-disk DIRECTORY name, not the
 // template id, which is the easiest thing to get wrong here.
 
-import { expect, beforeAll, afterAll, describe } from 'bun:test';
+import { expect, test, beforeAll, afterAll, describe } from 'bun:test';
+import { readFileSync } from 'fs';
+import { join } from 'path';
 import postgres from 'postgres';
 import { dbTest, DB_READY } from './test/integration';
 
@@ -189,4 +191,69 @@ describe('which hosts are eligible at all', () => {
       expect((await hostLacksRootfs(pg!, DIR)).length).toBe(0);
     }
   });
+});
+
+// ── 2026-08-18: this pass was 85% of the entire database's runtime ───────────
+//
+// The primary sat at 97% CPU. One query owned it: 6045 calls/24h, p50 1191 ms,
+// 84.94% of total runtime — the prewarm scan. EXPLAIN (ANALYZE) named it:
+//
+//   SubPlan 1
+//     -> Function Scan on jsonb_array_elements e
+//        (actual time=0.800..0.800 rows=0.17 LOOPS=1512)
+//        Rows Removed by Filter: 298
+//        Buffers: shared hit=14112
+//
+// 1512 loops x 0.8 ms = ~1210 ms of a 1278 ms execution. Postgres inlines a
+// plain CTE, so the presence anti-join ran once per (host x candidate template)
+// pair — 3 x 504 — and each run re-detoasted and re-parsed that host's whole
+// `metadata` jsonb (41-52 kB on prod) to look up ONE directory name among ~298.
+//
+// Expanding the presence array once per host instead made it 1277.774 ms ->
+// 17.732 ms, a 72x reduction, returning the same rows. Equivalence was proven on
+// live data first: the two presence formulations produce identical (host_id,
+// dir) sets over every template dir on prod — 256 each, 0 in either EXCEPT
+// direction.
+//
+// The 16 behavioural tests above are the semantic guarantee and all pass
+// unchanged. These pin the SHAPE, because the bug is a planner behaviour that a
+// behavioural test cannot see: drop MATERIALIZED and every assertion above still
+// passes while the 1512 loops come straight back.
+
+test('the presence array is expanded ONCE PER HOST, not per host-template pair', () => {
+  const src = readFileSync(join(import.meta.dir, 'templatePrewarm.ts'), 'utf8')
+    .split('\n').filter((l) => !l.trim().startsWith('--') && !l.trim().startsWith('//')).join('\n');
+
+  // Exactly one jsonb_array_elements, and it must sit in the presence CTE
+  // (driven by ready_hosts) rather than inside the main WHERE.
+  const expansions = (src.match(/jsonb_array_elements/g) ?? []).length;
+  expect(expansions, 'more than one array expansion means it is being re-evaluated per row')
+    .toBe(1);
+
+  const presenceIdx = src.indexOf('presence AS MATERIALIZED');
+  const expandIdx = src.indexOf('jsonb_array_elements');
+  expect(presenceIdx, 'the presence CTE is gone — the anti-join is correlated again').toBeGreaterThan(-1);
+  expect(expandIdx, 'the array expansion escaped the presence CTE').toBeGreaterThan(presenceIdx);
+});
+
+test('MATERIALIZED is present on all three CTEs — it is the fix, not decoration', () => {
+  // Without it the planner re-inlines `presence` into the anti-join and the
+  // quadratic loop count returns. This is the single line that separates
+  // 17 ms from 1278 ms.
+  const src = readFileSync(join(import.meta.dir, 'templatePrewarm.ts'), 'utf8');
+  for (const cte of ['ready_hosts AS MATERIALIZED', 'presence AS MATERIALIZED', 'hot AS MATERIALIZED']) {
+    expect(src, `${cte} lost its MATERIALIZED — the planner will inline it and the 1512-loop plan returns`)
+      .toContain(cte);
+  }
+});
+
+test('the main WHERE anti-joins against the presence SET, not against the jsonb', () => {
+  // The exact regression to catch: someone "simplifies" the join back into a
+  // correlated subquery over h.metadata.
+  const src = readFileSync(join(import.meta.dir, 'templatePrewarm.ts'), 'utf8')
+    .split('\n').filter((l) => !l.trim().startsWith('--') && !l.trim().startsWith('//')).join('\n');
+  expect(src, 'the anti-join no longer uses the precomputed presence set')
+    .toMatch(/NOT EXISTS\s*\(\s*SELECT 1 FROM presence p WHERE p\.host_id = rh\.id AND p\.dir = hot\.dir\s*\)/);
+  expect(src, "the main query reaches into a host's metadata jsonb again — that is the quadratic path")
+    .not.toMatch(/CROSS JOIN hot[\s\S]{0,900}metadata->'templatePresence'/);
 });
