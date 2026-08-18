@@ -261,7 +261,8 @@ func addMetrics(a, b Metrics) Metrics {
 		FillsQueued: a.FillsQueued + b.FillsQueued, FillsCoalesced: a.FillsCoalesced + b.FillsCoalesced,
 		FillsStored:  a.FillsStored + b.FillsStored,
 		FillsDropped: a.FillsDropped + b.FillsDropped, FillErrors: a.FillErrors + b.FillErrors,
-		Corruptions: a.Corruptions + b.Corruptions, SlowResponses: a.SlowResponses + b.SlowResponses,
+		FillsSuppressed: a.FillsSuppressed + b.FillsSuppressed,
+		Corruptions:     a.Corruptions + b.Corruptions, SlowResponses: a.SlowResponses + b.SlowResponses,
 	}
 }
 func (m *Manager) Close() {

@@ -38,7 +38,54 @@ const (
 	defaultOpenAfter        = 3
 	defaultOpenFor          = 30 * time.Second
 	defaultFillOpenFor      = 30 * time.Second
+	// A node that refuses admission is busy, not broken. It answers with
+	// Retry-After: 1, so honour exactly that instead of standing the whole
+	// endpoint down for the full capacity window — a single refusal used to
+	// silence every fill for 30 s, turning a modest refusal rate into a far
+	// larger share of writes that were never even attempted.
+	defaultFillRefusalOpenFor = 1 * time.Second
 )
+
+// fillFailureClass separates "this endpoint is unhealthy" from "this endpoint
+// is momentarily busy" from "this particular chunk was unacceptable". Only the
+// first two say anything about the endpoint, and they deserve very different
+// suppression windows.
+type fillFailureClass int
+
+const (
+	// fillFailureTransport is a dial/timeout/reset or an unexpected 5xx. It is
+	// the only class that accumulates toward the consecutive-failure threshold,
+	// mirroring the foreground read circuit.
+	fillFailureTransport fillFailureClass = iota
+	// fillFailureAdmission is a refusal to start work now (HTTP 503/429).
+	fillFailureAdmission
+	// fillFailureCapacity is HTTP 507: the node is full. Other chunks will not
+	// fare better, so back off for the full window immediately.
+	fillFailureCapacity
+	// fillFailureChunk is a per-chunk rejection (400/413/415/422). The endpoint
+	// is healthy and the next chunk may well be accepted, so open no window.
+	fillFailureChunk
+)
+
+// classifyFillStatus maps a cache-node response to its suppression class.
+// 401/403 are deliberately not fillFailureChunk: an expired or wrong grant is
+// endpoint-level health, not a property of the chunk, and must be allowed to
+// accumulate toward the consecutive-failure threshold rather than let a whole
+// producer burst hammer a node that will reject every single request.
+func classifyFillStatus(status int) fillFailureClass {
+	switch {
+	case status == http.StatusInsufficientStorage:
+		return fillFailureCapacity
+	case status == http.StatusServiceUnavailable, status == http.StatusTooManyRequests:
+		return fillFailureAdmission
+	case status == http.StatusUnauthorized, status == http.StatusForbidden:
+		return fillFailureTransport
+	case status >= 400 && status < 500:
+		return fillFailureChunk
+	default:
+		return fillFailureTransport
+	}
+}
 
 var (
 	ErrDisabled = errors.New("regional cache disabled")
@@ -48,6 +95,11 @@ var (
 	ErrMiss        = fs.ErrNotExist
 	ErrQueueFull   = errors.New("regional cache fill queue full")
 	ErrUnavailable = errors.New("regional cache unavailable")
+	// errFillSuppressed is the ErrUnavailable returned when a fill was never
+	// attempted because the endpoint's write (or read) circuit is open. Callers
+	// separate it from an attempted-and-failed write so FillErrors keeps
+	// meaning "we tried and the node did not take it".
+	errFillSuppressed = fmt.Errorf("%w: fill suppressed", ErrUnavailable)
 )
 
 // Endpoint is one disposable cache worker. Weight is relative capacity; a
@@ -105,6 +157,11 @@ type endpointState struct {
 	// cache node must not poison its healthy read circuit, but producers also
 	// must not pay one timeout for every chunk after a node stops accepting PUTs.
 	fillOpenUntil time.Time
+	// fillFailures counts *consecutive transport-class* fill failures only, so
+	// a healthy node is not stood down by one unlucky reset — the same rule the
+	// foreground read circuit has always used. Admission and capacity refusals
+	// carry their own explicit windows and do not accumulate here.
+	fillFailures int
 }
 
 // acquireRead admits ordinary closed-state reads and exactly one half-open
@@ -147,13 +204,31 @@ func (e *endpointState) client(fallback *http.Client) *http.Client {
 func (e *endpointState) fillSuccess() {
 	e.mu.Lock()
 	e.fillOpenUntil = time.Time{}
+	e.fillFailures = 0
 	e.mu.Unlock()
 }
 
-func (e *endpointState) fillFailure(now time.Time) {
+// fillFailure opens the write-only suppression window sized to what actually
+// went wrong. openAfter is the same consecutive-failure threshold the read
+// circuit uses and applies only to the transport class.
+func (e *endpointState) fillFailure(now time.Time, class fillFailureClass, openAfter int) {
 	e.mu.Lock()
-	e.fillOpenUntil = now.Add(defaultFillOpenFor)
-	e.mu.Unlock()
+	defer e.mu.Unlock()
+	switch class {
+	case fillFailureChunk:
+		// The node is fine; this chunk was not. Suppressing here would let one
+		// malformed object stop every unrelated write to a healthy endpoint.
+		return
+	case fillFailureCapacity:
+		e.fillOpenUntil = now.Add(defaultFillOpenFor)
+	case fillFailureAdmission:
+		e.fillOpenUntil = now.Add(defaultFillRefusalOpenFor)
+	default:
+		e.fillFailures++
+		if e.fillFailures >= openAfter {
+			e.fillOpenUntil = now.Add(defaultFillOpenFor)
+		}
+	}
 }
 
 func (e *endpointState) success() {
@@ -193,8 +268,13 @@ type Metrics struct {
 	FillsStored    uint64
 	FillsDropped   uint64
 	FillErrors     uint64
-	Corruptions    uint64
-	SlowResponses  uint64
+	// FillsSuppressed counts fills that were never put on the wire because the
+	// endpoint's write window (or its read circuit) was open. Kept apart from
+	// FillErrors so an operator can tell "the node refused our writes" from
+	// "we stopped offering them".
+	FillsSuppressed uint64
+	Corruptions     uint64
+	SlowResponses   uint64
 }
 
 type counters struct {
@@ -203,6 +283,7 @@ type counters struct {
 	fillsQueued, fillsCoalesced      atomic.Uint64
 	fillsStored                      atomic.Uint64
 	fillsDropped, fillErrs           atomic.Uint64
+	fillsSuppressed                  atomic.Uint64
 	corruptions, slowResponses       atomic.Uint64
 }
 
@@ -374,8 +455,9 @@ func (c *Client) Snapshot() Metrics {
 		BytesRead: c.metrics.bytesRead.Load(), FillsQueued: c.metrics.fillsQueued.Load(),
 		FillsCoalesced: c.metrics.fillsCoalesced.Load(),
 		FillsStored:    c.metrics.fillsStored.Load(), FillsDropped: c.metrics.fillsDropped.Load(),
-		FillErrors:  c.metrics.fillErrs.Load(),
-		Corruptions: c.metrics.corruptions.Load(), SlowResponses: c.metrics.slowResponses.Load(),
+		FillErrors:      c.metrics.fillErrs.Load(),
+		FillsSuppressed: c.metrics.fillsSuppressed.Load(),
+		Corruptions:     c.metrics.corruptions.Load(), SlowResponses: c.metrics.slowResponses.Load(),
 	}
 }
 
@@ -590,12 +672,21 @@ func (c *Client) PutProducer(ctx context.Context, sha string, encoded []byte) er
 		return fmt.Errorf("invalid encoded chunk size %d", len(encoded))
 	}
 	err := c.putOne(ctx, fillRequest{sha: sha, blob: encoded}, c.fillTimeout)
-	if err != nil {
+	c.recordFillOutcome(err)
+	return err
+}
+
+// recordFillOutcome is the single place both fill paths account for a write, so
+// a suppressed fill can never be double-counted as an endpoint failure.
+func (c *Client) recordFillOutcome(err error) {
+	switch {
+	case err == nil:
+		c.metrics.fillsStored.Add(1)
+	case errors.Is(err, errFillSuppressed):
+		c.metrics.fillsSuppressed.Add(1)
+	default:
 		c.metrics.fillErrs.Add(1)
-		return err
 	}
-	c.metrics.fillsStored.Add(1)
-	return nil
 }
 
 func (c *Client) releaseFill(fill fillRequest) {
@@ -626,11 +717,7 @@ func (c *Client) fillWorker() {
 		case fill := <-c.fills:
 			// The byte reservation covers the full network write and is released
 			// only after putOne stops retaining the slice.
-			if err := c.putOne(c.ctx, fill, c.fillTimeout); err != nil {
-				c.metrics.fillErrs.Add(1)
-			} else {
-				c.metrics.fillsStored.Add(1)
-			}
+			c.recordFillOutcome(c.putOne(c.ctx, fill, c.fillTimeout))
 			c.releaseFill(fill)
 		}
 	}
@@ -642,8 +729,11 @@ func (c *Client) putOne(parent context.Context, fill fillRequest, timeout time.D
 		return ErrUnavailable
 	}
 	ep := order[0]
+	// availableForFill also honours an open *read* circuit: a node that cannot
+	// serve reads has no business absorbing the recovery probe's bandwidth.
+	// That is deliberate, and now countable.
 	if !ep.availableForFill(time.Now()) {
-		return ErrUnavailable
+		return errFillSuppressed
 	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
@@ -659,13 +749,13 @@ func (c *Client) putOne(parent context.Context, fill fillRequest, timeout time.D
 	req.ContentLength = int64(len(fill.blob))
 	resp, err := ep.client(c.http).Do(req)
 	if err != nil {
-		ep.fillFailure(time.Now())
+		ep.fillFailure(time.Now(), fillFailureTransport, c.openAfter)
 		return err
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusNoContent {
-		ep.fillFailure(time.Now())
+		ep.fillFailure(time.Now(), classifyFillStatus(resp.StatusCode), c.openAfter)
 		return fmt.Errorf("cache fill returned status %d", resp.StatusCode)
 	}
 	ep.fillSuccess()
