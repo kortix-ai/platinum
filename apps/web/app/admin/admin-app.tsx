@@ -1596,6 +1596,24 @@ const cachePct = (used, capacity) => {
 const copyToClipboard = (value) => navigator.clipboard?.writeText(value);
 const CACHE_NODE_MAX_GIB = Math.floor(32_000_000_000_000 / 1024 ** 3);
 
+// Hit rate deserves more care than a raw percentage. A REGIONAL cache with
+// fewer enrolled hosts than the compute fleet is a strict subset of one
+// host's own local cache and structurally can never hit — 0.0% across tens
+// of thousands of reads is an expected, designed-in state there, not a
+// broken node. So `requests === 0` (nothing observed yet) and `hits === 0`
+// with real traffic both read as "unproven" — muted, distinct from a healthy
+// non-zero rate, but deliberately NOT styled as an error. Non-zero splits
+// low (amber — earning something, room to grow) from healthy (emerald) so a
+// genuine regression still stands out.
+const cacheHitRate = (hits, misses) => {
+  const h = Number(hits || 0), m = Number(misses || 0), requests = h + m;
+  const pct = requests > 0 ? (h / requests) * 100 : null;
+  const tier = pct === null ? 'none' : pct === 0 ? 'unproven' : pct < 30 ? 'low' : 'healthy';
+  return { hits: h, misses: m, requests, pct, tier };
+};
+const CACHE_HIT_TEXT = { none: 'text-zinc-600', unproven: 'text-zinc-400', low: 'text-amber-400', healthy: 'text-emerald-400' };
+const CACHE_HIT_BAR  = { none: 'bg-zinc-700', unproven: 'bg-zinc-500', low: 'bg-amber-500', healthy: 'bg-emerald-500' };
+
 const CacheNodeActions = ({ node, token, onChanged, onEdit }) => {
   const [busy, setBusy] = useState('');
   const mutate = async (path, opts, success) => {
@@ -2119,7 +2137,14 @@ const DiskPickerModal = ({ token, tokenId, nodeId, inventory, inventorySourceIp,
 // with them.
 const CACHE_PENDING_STATES = new Set(['awaiting_inventory', 'awaiting_plan', 'installing', 'failed']);
 
-const PendingCacheNodeRow = ({ row, token, onChanged, onChooseDisk, onRemint }) => {
+// Card twin of the old pending-enrollment row. Every field the row carried
+// survives: label + node id, region, derived state badge, install-stage
+// line, journalctl hint while installing, the failed/fingerprint-drift
+// detail, the inventory source ip + age, agent version, and the choose-disk
+// / re-mint / discard actions. Same "frame" chrome as a registered node's
+// card — the badge and body content carry the pending-ness, not a different
+// shell.
+const PendingCacheNodeCard = ({ row, token, onChanged, onChooseDisk, onRemint }) => {
   const [busy, setBusy] = useState(false);
   const expired = !!row.expires_at && new Date(row.expires_at).getTime() < Date.now();
   const discard = async () => {
@@ -2141,43 +2166,135 @@ const PendingCacheNodeRow = ({ row, token, onChanged, onChooseDisk, onRemint }) 
   const detail = row.install_detail || row.detail || row.install_stage || '';
   const fingerprintDrift = row.state === 'failed' && /fingerprint/i.test(detail);
   return html`
-    <${React.Fragment}>
-      <tr>
-        <td><div class="text-zinc-200 truncate max-w-[170px]" title=${row.label}>${row.label || '—'}</div><div class="text-[9px] text-zinc-600 font-mono truncate max-w-[170px]" title=${row.node_id}>${row.node_id}</div></td>
-        <td class="text-zinc-400 font-mono">${row.region}</td>
-        <td class="text-zinc-600">—</td>
-        <td><${Badge} state=${row.state}>${String(row.state).replace(/_/g, ' ')}<//></td>
-        <td class="text-right text-zinc-600">—</td>
-        <td class="text-right text-zinc-600">—</td>
-        <td class="text-right text-zinc-600">—</td>
-        <td class="text-right text-zinc-600">—</td>
-        <td class="text-right text-zinc-600">—</td>
-        <td class="text-zinc-500" title=${row.inventory_reported_at || ''}>${row.inventory_source_ip ? `${row.inventory_source_ip} · ${ageStr(row.inventory_reported_at)} ago` : '—'}</td>
-        <td class="text-zinc-500 font-mono">${row.inventory?.agent_version || '—'}</td>
-        <td class="text-right pr-2">
-          <span class="inline-flex items-center justify-end gap-1.5 whitespace-nowrap">
-            ${row.state === 'awaiting_plan' && html`<${Btn} variant="primary" size="sm" onClick=${() => onChooseDisk?.(row)}>choose disk<//>`}
-            ${expired && html`<${Btn} variant="subtle" size="sm" onClick=${onRemint}>re-mint<//>`}
-            <${IconBtn} icon=${Trash2} label="discard enrollment token" tone="danger" loading=${busy} onClick=${discard} />
-          </span>
-        </td>
-      </tr>
-      ${(row.install_stage || row.state === 'failed') && html`
-        <tr class="bg-zinc-950/30">
-          <td></td>
-          <td colSpan="11" class="pb-2 pt-0.5">
-            ${row.install_stage && html`<div class="text-[10px] text-cyan-300 font-mono">→ ${row.install_stage}</div>`}
-            ${row.state === 'installing' && html`<div class="text-[9px] text-zinc-600 mt-0.5">stuck? on the box: <span class="font-mono text-zinc-500">journalctl -u platinum-cache-enroll -f</span></div>`}
-            ${row.state === 'failed' && html`
-              <div class="text-[10px] text-red-400/90 mt-0.5">
-                ${fingerprintDrift
-                  ? 'device fingerprint changed since the plan was approved — the box refused to format it. re-run the installer on the box to post a fresh inventory, then choose a disk again.'
-                  : (detail || 'the box reported a failed apply.')}
-              </div>`}
-          </td>
-        </tr>`}
-    <//>`;
+    <div key=${row.token_id || row.id} class="frame bg-black/[0.02] p-3">
+      <div class="flex items-start justify-between gap-2">
+        <div class="min-w-0">
+          <div class="text-xs text-zinc-200 truncate" title=${row.label}>${row.label || '—'}</div>
+          <div class="text-[9px] text-zinc-600 font-mono truncate" title=${row.node_id}>${row.node_id}</div>
+        </div>
+        <${Badge} state=${row.state}>${String(row.state).replace(/_/g, ' ')}<//>
+      </div>
+      <div class="mt-1 text-[10px] text-zinc-500">${row.region}</div>
+
+      ${row.install_stage && html`<div class="text-[10px] text-cyan-300 mt-2 font-mono">→ ${row.install_stage}</div>`}
+      ${row.state === 'installing' && html`<div class="text-[9px] text-zinc-600 mt-0.5">stuck? on the box: <span class="font-mono text-zinc-500">journalctl -u platinum-cache-enroll -f</span></div>`}
+      ${row.state === 'failed' && html`
+        <div class="text-[10px] text-red-400/90 mt-2 border border-red-900/50 bg-red-950/30 px-1.5 py-1">
+          ${fingerprintDrift
+            ? 'device fingerprint changed since the plan was approved — the box refused to format it. re-run the installer on the box to post a fresh inventory, then choose a disk again.'
+            : (detail || 'the box reported a failed apply.')}
+        </div>`}
+
+      <div class="mt-2 space-y-1 text-[11px] text-zinc-500">
+        <div title=${row.inventory_reported_at || ''}>
+          ${row.inventory_source_ip
+            ? html`source <span class="font-mono text-zinc-300">${row.inventory_source_ip}</span> · ${ageStr(row.inventory_reported_at)} ago`
+            : 'no inventory reported yet'}
+        </div>
+        <div>agent <span class="font-mono text-zinc-300">${row.inventory?.agent_version || '—'}</span></div>
+        ${expired && html`<div class="text-amber-400/90">enrollment token expired</div>`}
+      </div>
+
+      <div class="mt-3 flex items-center justify-end gap-1.5">
+        ${row.state === 'awaiting_plan' && html`<${Btn} variant="primary" size="sm" onClick=${() => onChooseDisk?.(row)}>choose disk<//>`}
+        ${expired && html`<${Btn} variant="subtle" size="sm" onClick=${onRemint}>re-mint<//>`}
+        <${IconBtn} icon=${Trash2} label="discard enrollment token" tone="danger" loading=${busy} onClick=${discard} />
+      </div>
+    </div>`;
 };
+
+// Card twin of HostCard — same frame, same metric-bar language. Every column
+// the old wide table carried survives here: label + node id, region,
+// endpoint, state, weight, capacity/used (a bar, like host ram/cpu sold),
+// hit rate (its own colour tier — see cacheHitRate), errors (a red banner
+// the instant it's non-zero, calm grey at 0), heartbeat age, agent version,
+// and the same actions cluster.
+const CacheNodeCard = ({ node, token, onChanged, onEdit }) => {
+  const pct = cachePct(node.used_bytes, node.capacity_bytes);
+  const displayState = node.state === 'ready' && !node.healthy ? 'stale' : node.state;
+  const badgeState = node.healthy ? node.state : (node.state === 'ready' ? 'failed' : node.state);
+  const { hits, misses, tier: hitTier, pct: hitPct } = cacheHitRate(node.metadata?.hit_count, node.metadata?.miss_count);
+  const hitLabel = hitPct === null ? 'no reads yet' : hitTier === 'unproven' ? `${hitPct.toFixed(1)}% · no hits yet` : `${hitPct.toFixed(1)}%`;
+  const errors = Number(node.metadata?.error_count || 0);
+  const objects = Number(node.metadata?.object_count || 0);
+  const evictions = Number(node.metadata?.eviction_count || 0);
+  return html`
+    <div key=${node.id} class="frame bg-black/[0.02] p-3">
+      <div class="flex items-start justify-between gap-2">
+        <div class="min-w-0">
+          <div class="text-xs text-zinc-200 truncate" title=${node.label}>${node.label}</div>
+          <div class="text-[9px] text-zinc-600 font-mono truncate" title=${node.id}>${node.id}</div>
+        </div>
+        <${Badge} state=${badgeState}>${displayState}<//>
+      </div>
+      <div class="mt-1 text-[10px] text-zinc-500 truncate" title=${node.endpoint}>
+        ${node.region} · <span class="font-mono">${node.endpoint}</span>
+      </div>
+
+      <div class="mt-2 flex items-center justify-between gap-2 text-[11px] text-zinc-500">
+        <span>agent <span class="font-mono text-zinc-300">${node.agent_version || '—'}</span></span>
+        <span>weight <span class="font-mono text-zinc-300">${node.weight}</span></span>
+      </div>
+      <div class="mt-1 flex items-center justify-between gap-2 text-[11px] text-zinc-500">
+        <span>objects <span class="font-mono text-zinc-300 tabular-nums">${objects.toLocaleString()}</span></span>
+        <span>evictions <span class="font-mono text-zinc-300 tabular-nums">${evictions.toLocaleString()}</span></span>
+      </div>
+
+      <div class="mt-2 space-y-1.5 text-[11px]">
+        <div>
+          <div class="flex justify-between text-zinc-500">
+            <span><${HardDrive} className="w-3 h-3 inline mr-1" strokeWidth=${1.5}/>used</span>
+            <span class="tabular-nums" title=${`${objects.toLocaleString()} objects · ${evictions.toLocaleString()} evictions`}>
+              ${fmtBytes(Number(node.used_bytes))} / ${fmtBytes(Number(node.capacity_bytes))}${pct === null ? '' : ` · ${pct}%`}
+            </span>
+          </div>
+          <div class="h-1 mt-1 bg-zinc-900"><div class="h-full bg-cyan-500" style=${{ width: `${pct ?? 0}%` }}/></div>
+        </div>
+
+        <div>
+          <div class="flex justify-between text-zinc-500">
+            <span><${TrendingUp} className="w-3 h-3 inline mr-1" strokeWidth=${1.5}/>hit rate</span>
+            <span class=${`tabular-nums font-medium ${CACHE_HIT_TEXT[hitTier]}`} title=${`${hits.toLocaleString()} hits · ${misses.toLocaleString()} misses`}>${hitLabel}</span>
+          </div>
+          <div class="h-1 mt-1 bg-zinc-900"><div class=${`h-full ${CACHE_HIT_BAR[hitTier]}`} style=${{ width: `${hitPct ?? 0}%` }}/></div>
+        </div>
+
+        ${errors > 0
+          ? html`<div class="flex items-center justify-between gap-2 border border-red-900/50 bg-red-950/30 px-1.5 py-1 text-red-400">
+              <span class="flex items-center gap-1"><${AlertTriangle} className="w-3 h-3" strokeWidth=${1.5}/>errors</span>
+              <span class="tabular-nums font-semibold">${errors.toLocaleString()}</span>
+            </div>`
+          : html`<div class="flex justify-between text-zinc-600">
+              <span><${AlertTriangle} className="w-3 h-3 inline mr-1" strokeWidth=${1.5}/>errors</span>
+              <span class="tabular-nums">0</span>
+            </div>`}
+      </div>
+
+      <div class="mt-3 flex items-center justify-between gap-2">
+        <span class=${`text-[10px] ${node.healthy ? 'text-emerald-500' : 'text-zinc-600'}`} title=${node.last_heartbeat || ''}>
+          ${node.last_heartbeat ? `${ageStr(node.last_heartbeat)} ago` : 'never'}
+        </span>
+        <${CacheNodeActions} node=${node} token=${token} onChanged=${onChanged} onEdit=${onEdit} />
+      </div>
+    </div>`;
+};
+
+// Loading placeholder matching CacheNodeCard's shape, dimension-matched so
+// the grid SETTLES instead of loading-then-jumping (same rule as SkelTable).
+const SkelCacheNodeCard = () => html`
+  <div class="frame bg-black/[0.02] p-3 fade-in">
+    <div class="flex items-start justify-between gap-2">
+      <div class="min-w-0 flex-1"><${SkelLine} w=${120} cls="mb-1" /><${SkelLine} w=${160} cls="opacity-60" /></div>
+      <${SkelBadge} />
+    </div>
+    <div class="mt-3"><${SkelLine} w="100%" cls="opacity-70" /></div>
+    <div class="mt-3 space-y-2">
+      <${SkelLine} w="100%" /><${SkelLine} w="100%" /><${SkelLine} w="100%" />
+    </div>
+    <div class="mt-3 flex items-center justify-between">
+      <${SkelLine} w=${50} cls="opacity-60" /><${SkelBtns} n=${4} />
+    </div>
+  </div>`;
 
 const CacheNodesTab = ({ token, onAdd, hosts }) => {
   const { data, err, loading, reload } = useFetch('/v1/admin/cache-nodes', token, 5000);
@@ -2223,36 +2340,16 @@ const CacheNodesTab = ({ token, onAdd, hosts }) => {
           <${Btn} variant="primary" size="sm" onClick=${() => enableRegion(rg)}>enable l2 on all ${rg} hosts<//>
         </div>`)}
       ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
-        loading && rows.length === 0 ? html`<${SkelTable} heads=${['label', 'region', 'endpoint', 'state', 'weight', 'capacity', 'used', 'hit rate', 'errors', 'heartbeat', 'agent', 'actions']} cols=${[{ w: 110 }, { w: 60 }, { w: 180, cls: 'font-mono' }, { type: 'badge' }, { w: 45, num: true }, { w: 70, num: true }, { w: 80, num: true }, { w: 55, num: true }, { w: 45, num: true }, { w: 60 }, { w: 70 }, { type: 'btns', n: 4 }]} n=${6} />` :
+        loading && rows.length === 0 ? html`
+        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 p-2">
+          ${Array.from({ length: 6 }, (_, i) => html`<${SkelCacheNodeCard} key=${i} />`)}
+        </div>` :
         rows.length === 0 ? html`<div class="p-8 text-center text-zinc-500 text-xs">no regional cache nodes. click "add cache node" — the box reports its disks and you pick one here.</div>` : html`
-        <div class="table-scroll"><table class="w-full text-xs data-table">
-          <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
-            <th>label</th><th>region</th><th>endpoint</th><th>state</th><th class="text-right">weight</th><th class="text-right">capacity</th><th class="text-right">used</th><th class="text-right">hit rate</th><th class="text-right">errors</th><th>heartbeat</th><th>agent</th><th class="text-right pr-3">actions</th>
-          </tr></thead>
-          <tbody class="divide-y divide-zinc-900">${rows.map((row) => {
-            if (isPending(row)) return html`<${PendingCacheNodeRow} key=${row.token_id || row.id} row=${row} token=${token} onChanged=${reload} onChooseDisk=${setPlanning} onRemint=${onAdd} />`;
-            const node = row;
-            const pct = cachePct(node.used_bytes, node.capacity_bytes);
-            const displayState = node.state === 'ready' && !node.healthy ? 'stale' : node.state;
-            const hits = Number(node.metadata?.hit_count || 0), misses = Number(node.metadata?.miss_count || 0);
-            const requests = hits + misses;
-            const hitRate = requests > 0 ? `${(hits / requests * 100).toFixed(1)}%` : '—';
-            return html`<tr key=${node.id}>
-              <td><div class="text-zinc-200 truncate max-w-[170px]" title=${node.label}>${node.label}</div><div class="text-[9px] text-zinc-600 font-mono truncate max-w-[170px]" title=${node.id}>${node.id}</div></td>
-              <td class="text-zinc-400 font-mono">${node.region}</td>
-              <td class="text-zinc-400 font-mono"><div class="truncate max-w-[260px]" title=${node.endpoint}>${node.endpoint}</div></td>
-              <td><${Badge} state=${node.healthy ? node.state : (node.state === 'ready' ? 'failed' : node.state)}>${displayState}<//></td>
-              <td class="text-right text-zinc-400 tabular-nums">${node.weight}</td>
-              <td class="text-right text-zinc-400 tabular-nums">${fmtBytes(Number(node.capacity_bytes))}</td>
-              <td class="text-right text-zinc-400 tabular-nums" title=${`${Number(node.metadata?.object_count || 0).toLocaleString()} objects · ${Number(node.metadata?.eviction_count || 0).toLocaleString()} evictions`}>${fmtBytes(Number(node.used_bytes))}${pct === null ? '' : ` · ${pct}%`}</td>
-              <td class="text-right text-zinc-400 tabular-nums" title=${`${hits.toLocaleString()} hits · ${misses.toLocaleString()} misses`}>${hitRate}</td>
-              <td class=${`text-right tabular-nums ${Number(node.metadata?.error_count || 0) > 0 ? 'text-amber-400' : 'text-zinc-500'}`}>${Number(node.metadata?.error_count || 0).toLocaleString()}</td>
-              <td class=${`tabular-nums ${node.healthy ? 'text-emerald-400' : 'text-zinc-500'}`} title=${node.last_heartbeat || ''}>${node.last_heartbeat ? `${ageStr(node.last_heartbeat)} ago` : 'never'}</td>
-              <td class="text-zinc-500 font-mono">${node.agent_version || '—'}</td>
-              <td class="text-right pr-2"><${CacheNodeActions} node=${node} token=${token} onChanged=${reload} onEdit=${setEditing} /></td>
-            </tr>`;
-          })}</tbody>
-        </table></div>`}
+        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 p-2">
+          ${rows.map((row) => isPending(row)
+            ? html`<${PendingCacheNodeCard} key=${row.token_id || row.id} row=${row} token=${token} onChanged=${reload} onChooseDisk=${setPlanning} onRemint=${onAdd} />`
+            : html`<${CacheNodeCard} key=${row.id} node=${row} token=${token} onChanged=${reload} onEdit=${setEditing} />`)}
+        </div>`}
       ${editing && html`<${EditCacheNodeModal} node=${editing} token=${token} onClose=${() => setEditing(null)} onSaved=${() => { setEditing(null); reload(); }} />`}
       ${planning && html`<${DiskPickerModal} token=${token} tokenId=${planning.token_id} nodeId=${planning.node_id ?? planning.id} inventory=${planning.inventory} inventorySourceIp=${planning.inventory_source_ip} inventoryReportedAt=${planning.inventory_reported_at} onClose=${() => setPlanning(null)} onPlanned=${() => { setPlanning(null); reload(); }} />`}
     </div>`;
