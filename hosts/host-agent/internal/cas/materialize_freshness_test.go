@@ -1,6 +1,7 @@
 package cas
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
 	"crypto/sha256"
@@ -225,6 +226,7 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		body = decodeAwsChunked(r, body)
 		f.mu.Lock()
 		f.objs[key] = append([]byte(nil), body...)
 		if f.mtimes == nil {
@@ -831,4 +833,49 @@ func TestMaterializeRefetchReusesLocalChunkCache(t *testing.T) {
 	if n := r.fake.getCount(); n != 1 {
 		t.Errorf("warm-chunk re-materialize issued %d GETs, want exactly 1 (the manifest)", n)
 	}
+}
+
+// decodeAwsChunked strips the streaming-signature framing minio-go wraps a PUT
+// body in, so this fake stores what S3 would store: the payload.
+//
+// THE FLAKE THIS FIXES. Over plain HTTP with a known content length, minio-go
+// signs the body with `STREAMING-AWS4-HMAC-SHA256-PAYLOAD`, which interleaves
+// per-chunk headers of the form "<hex-len>;chunk-signature=<64 hex>\r\n" — 1,526
+// extra bytes on a 1 MiB chunk here. Storing that verbatim meant an object's
+// recorded bytes depended on WHEN it was uploaded, because each signature is
+// derived from the request timestamp and the preceding signature. Two PUTs of
+// byte-identical content therefore compared equal only while both landed inside
+// the same second, and differed across a second boundary — an ETag assertion
+// that passed locally, passed on the PR, and failed on main.
+//
+// Any test that seeds objects directly was unaffected, which is why this sat
+// unnoticed: only a test that PUTs the same content twice through the real
+// uploader and compares the results can see it.
+func decodeAwsChunked(r *http.Request, body []byte) []byte {
+	if !strings.Contains(r.Header.Get("Content-Encoding"), "aws-chunked") &&
+		!strings.HasPrefix(r.Header.Get("X-Amz-Content-Sha256"), "STREAMING-") {
+		return body
+	}
+	out := make([]byte, 0, len(body))
+	for {
+		nl := bytes.Index(body, []byte("\r\n"))
+		if nl < 0 {
+			break
+		}
+		header := body[:nl]
+		if semi := bytes.IndexByte(header, ';'); semi >= 0 {
+			header = header[:semi]
+		}
+		n, err := strconv.ParseInt(string(header), 16, 64)
+		if err != nil || n < 0 || int64(len(body)) < int64(nl)+2+n {
+			break
+		}
+		if n == 0 { // terminating chunk
+			break
+		}
+		out = append(out, body[nl+2:int64(nl)+2+n]...)
+		body = body[int64(nl)+2+n:]
+		body = bytes.TrimPrefix(body, []byte("\r\n"))
+	}
+	return out
 }
