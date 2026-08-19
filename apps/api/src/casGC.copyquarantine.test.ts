@@ -120,8 +120,13 @@ test('a bad PT_CAS_GC_JITTER_MS degrades to no jitter, never NaN', () => {
 function fakeClient(opts: {
   trashStat?: { size: number; etag?: string } | null;
   landed?: { size: number; etag?: string };
+  // The SOURCE object's LastModified, as the pre-delete guard re-reads it.
+  // Undefined means the backend answered without one, which the guard must
+  // treat exactly like a failure.
+  sourceMtime?: string | Date;
+  sourceStatThrows?: boolean;
 }) {
-  const calls = { arrayBuffer: 0, write: 0, deleted: [] as string[] };
+  const calls = { arrayBuffer: 0, write: 0, deleted: [] as string[], sourceStats: 0 };
   let statCount = 0;
   return {
     calls,
@@ -137,7 +142,9 @@ function fakeClient(opts: {
             }
             return opts.landed ?? { size: 0 };
           }
-          return { size: 0 };
+          calls.sourceStats++;
+          if (opts.sourceStatThrows) throw new Error('500 from the backend');
+          return { size: 0, lastModified: opts.sourceMtime };
         },
         arrayBuffer: async () => { calls.arrayBuffer++; return new ArrayBuffer(1); },
         write: async () => { calls.write++; },
@@ -209,5 +216,96 @@ test('an unknown LIST size skips the size check but still copies', async () => {
   __setCopyImpl(okCopy('"e1"'));
   expect(await quarantineChunk(c as any, 'p/chunks/ab/x', 0, 'p/chunks-trash/', CFG)).toBe(true);
   expect(c.calls.arrayBuffer).toBe(0);
+  expect(c.calls.deleted).toEqual(['p/chunks/ab/x']);
+});
+
+// ── the pre-delete re-stat ───────────────────────────────────────────────────
+//
+// THE RACE this guard exists for, measured on the prod bucket 2026-08-08: of
+// 27,875 SHAs quarantined while still referenced, 27,866 had no live copy left.
+// The sweep classifies an orphan from a LIST that finishes up to 4.8 h before
+// the move reaches it, and in between a template build or stop-snapshot can
+// dedup onto that chunk — a HEAD, which does NOT move LastModified, so the 48 h
+// safety window never saw it. A deduping writer now REFRESHES the mtime
+// (cas/upload.go), and this is the only check that reads it against the
+// irreversible step rather than against a snapshot taken hours earlier.
+
+const MT = '2026-08-10T04:00:00.000Z';
+const MT_MS = Date.parse(MT);
+
+test('THE RACE: a source touched since classification is not deleted', async () => {
+  // A writer deduped onto this chunk mid-sweep and refreshed its mtime. The
+  // trash copy is harmless and the next run re-classifies; deleting the source
+  // would have stranded whatever manifest that writer published.
+  const c = fakeClient({
+    trashStat: null, landed: { size: 1048576, etag: '"e1"' },
+    sourceMtime: '2026-08-10T06:30:00.000Z',
+  });
+  __setCopyImpl(okCopy('"e1"'));
+  expect(await quarantineChunk(c as any, 'p/chunks/ab/x', 1048576, 'p/chunks-trash/', CFG, MT_MS)).toBe(false);
+  expect(c.calls.deleted).toEqual([]);
+});
+
+test('an unchanged source is still deleted — the sweep must keep reclaiming', async () => {
+  const c = fakeClient({
+    trashStat: null, landed: { size: 1048576, etag: '"e1"' }, sourceMtime: MT,
+  });
+  __setCopyImpl(okCopy('"e1"'));
+  expect(await quarantineChunk(c as any, 'p/chunks/ab/x', 1048576, 'p/chunks-trash/', CFG, MT_MS)).toBe(true);
+  expect(c.calls.deleted).toEqual(['p/chunks/ab/x']);
+});
+
+test('a Date and an RFC-1123 string for the same instant compare equal', async () => {
+  // LIST and HEAD do not agree on the shape, and a comparison that depended on
+  // which one the client happened to return would refuse every quarantine —
+  // the normalizeEtag failure one field over.
+  const c = fakeClient({
+    trashStat: null, landed: { size: 1048576, etag: '"e1"' }, sourceMtime: new Date(MT_MS),
+  });
+  __setCopyImpl(okCopy('"e1"'));
+  expect(await quarantineChunk(c as any, 'p/chunks/ab/x', 1048576, 'p/chunks-trash/', CFG, MT_MS)).toBe(true);
+  expect(c.calls.deleted).toEqual(['p/chunks/ab/x']);
+});
+
+test('a source stat that FAILS refuses the delete', async () => {
+  // Not knowing whether it changed is not a licence to destroy it. Same
+  // discipline as the fail-closed manifest read and the lease claim.
+  const c = fakeClient({
+    trashStat: null, landed: { size: 1048576, etag: '"e1"' }, sourceStatThrows: true,
+  });
+  __setCopyImpl(okCopy('"e1"'));
+  expect(await quarantineChunk(c as any, 'p/chunks/ab/x', 1048576, 'p/chunks-trash/', CFG, MT_MS)).toBe(false);
+  expect(c.calls.deleted).toEqual([]);
+});
+
+test('a backend that omits LastModified refuses the delete', async () => {
+  const c = fakeClient({ trashStat: null, landed: { size: 1048576, etag: '"e1"' } });
+  __setCopyImpl(okCopy('"e1"'));
+  expect(await quarantineChunk(c as any, 'p/chunks/ab/x', 1048576, 'p/chunks-trash/', CFG, MT_MS)).toBe(false);
+  expect(c.calls.deleted).toEqual([]);
+});
+
+test('the guard also covers the idempotent already-in-trash path', async () => {
+  // That path skips the copy entirely and goes straight to the delete, so a
+  // guard placed only after the copy would leave the resumed run unprotected —
+  // and a resumed run is exactly the long one, where the classification is
+  // oldest and most likely to be stale.
+  const c = fakeClient({
+    trashStat: { size: 1048576, etag: '"e1"' }, sourceMtime: '2026-08-10T06:30:00.000Z',
+  });
+  let copies = 0;
+  __setCopyImpl(async () => { copies++; return { etag: '"e1"' }; });
+  expect(await quarantineChunk(c as any, 'p/chunks/ab/x', 1048576, 'p/chunks-trash/', CFG, MT_MS)).toBe(false);
+  expect(copies).toBe(0);
+  expect(c.calls.deleted).toEqual([]);
+});
+
+test('omitting the classification mtime keeps the pre-existing behaviour', async () => {
+  // Callers that never classified the object are not forced to invent a
+  // timestamp, and must not pay for a stat they cannot use.
+  const c = fakeClient({ trashStat: null, landed: { size: 1048576, etag: '"e1"' } });
+  __setCopyImpl(okCopy('"e1"'));
+  expect(await quarantineChunk(c as any, 'p/chunks/ab/x', 1048576, 'p/chunks-trash/', CFG)).toBe(true);
+  expect(c.calls.sourceStats).toBe(0);
   expect(c.calls.deleted).toEqual(['p/chunks/ab/x']);
 });

@@ -431,7 +431,18 @@ export async function readManifestText(client: any, key: string): Promise<string
 // archiving freed a VM dir and left the same bytes in cas-chunks forever:
 // 1976 GiB of a 5.57 TiB host, measured on prod node-1. Exactly 'archived' is
 // unpinned; 'archiving' is mid-upload and stays pinned.
-export type LiveManifest = { bucket: string | null; key: string; pinLocal: boolean };
+//
+// publishedAt answers "when did this reference last change?", and only the
+// phase-4 revalidation reads it. A snap manifest can be REPUBLISHED at a key
+// the sweep already saw — generation-unique keys make that rare on current
+// agents, but the fleet rolls independently and an older agent rewriting a
+// stable key must not become invisible. `snap_refs_uploaded_at` is stamped on
+// every snap-refs publish, so it catches the same-key case that comparing key
+// sets alone would miss — and it would miss it in the DATA-LOSS direction.
+// Templates are written once per id (a rebuild mints a new id and renames the
+// old row `__deleted_`), so for them a new key IS the new reference and this
+// stays null.
+export type LiveManifest = { bucket: string | null; key: string; pinLocal: boolean; publishedAt: number | null };
 
 export async function liveManifestKeys(): Promise<LiveManifest[]> {
   // Region-scoped. A template built in another region has its manifest in THAT
@@ -464,18 +475,23 @@ export async function liveManifestKeys(): Promise<LiveManifest[]> {
             OR region = ANY(${dcs ?? []}::text[]))`) as any[];
   const snaps = (await sql`
     SELECT snap_refs_bucket AS bucket, snap_refs_rootfs_key AS rootfs, snap_refs_mem_key AS mem,
-           (state <> 'archived') AS pin_local
+           (state <> 'archived') AS pin_local, snap_refs_uploaded_at AS published_at
       FROM sandboxes
      WHERE deleted_at IS NULL
        AND (snap_refs_rootfs_key IS NOT NULL OR snap_refs_mem_key IS NOT NULL)
        AND (${dcs === null} OR region IS NULL OR region = ''
             OR region = ANY(${dcs ?? []}::text[]))`) as any[];
   const out: LiveManifest[] = [];
-  for (const t of tpls) out.push({ bucket: null, key: t.key, pinLocal: true });
+  for (const t of tpls) out.push({ bucket: null, key: t.key, pinLocal: true, publishedAt: null });
   for (const s of snaps) {
     const pinLocal = s.pin_local !== false;
-    if (s.rootfs) out.push({ bucket: s.bucket ?? null, key: s.rootfs, pinLocal });
-    if (s.mem) out.push({ bucket: s.bucket ?? null, key: s.mem, pinLocal });
+    // An unparseable/absent timestamp becomes null, which the revalidation
+    // treats as "cannot prove it is unchanged" and re-reads. Over-reading a
+    // manifest costs one GET; under-reading it deletes data.
+    const at = s.published_at ? new Date(s.published_at).getTime() : NaN;
+    const publishedAt = Number.isFinite(at) ? at : null;
+    if (s.rootfs) out.push({ bucket: s.bucket ?? null, key: s.rootfs, pinLocal, publishedAt });
+    if (s.mem) out.push({ bucket: s.bucket ?? null, key: s.mem, pinLocal, publishedAt });
   }
   return out;
 }
@@ -657,6 +673,27 @@ export class ShaPrefixSet {
   }
 }
 
+/**
+ * One object's LastModified in epoch-ms, or null if it cannot be established.
+ *
+ * Null is not "unchanged" — every caller here treats it as a refusal. The three
+ * ways to get it (missing object, a backend that omits the header, a thrown
+ * request) are indistinguishable from this side, and only one of them is
+ * benign, so they collapse to the safe answer.
+ *
+ * LIST and HEAD are compared against each other, so the parse has to be the
+ * same on both: `lastModified` arrives as a Date from one and an RFC-1123
+ * string from the other depending on the client, and `new Date(...)` folds
+ * both. Second-resolution on the wire is fine — this asks "did it change?",
+ * never "by how much?".
+ */
+export async function statMtimeMs(client: any, key: string): Promise<number | null> {
+  const st = await client.file(key).stat().catch(() => null);
+  if (!st?.lastModified) return null;
+  const ms = new Date(st.lastModified).getTime();
+  return Number.isFinite(ms) ? ms : null;
+}
+
 export function trashKeyFor(chunkKey: string, trashPrefix: string): string {
   const sha = chunkKey.slice(chunkKey.lastIndexOf('/') + 1);
   return `${trashPrefix}${sha.slice(0, 2)}/${sha}`;
@@ -674,11 +711,25 @@ export function trashKeyFor(chunkKey: string, trashPrefix: string): string {
  * Idempotent: a trash object of the right size already present means a previous
  * run got as far as the copy, so it goes straight to dropping the source.
  *
+ * `classifiedMtimeMs` is the LastModified this key had when phase 3 judged it an
+ * orphan, and it is checked again in the instant before the DELETE. Every other
+ * guard in this sweep answers "was this an orphan when we looked?"; this one is
+ * the only one that answers "is it still?" against the irreversible step itself.
+ * A writer that dedups onto a classified chunk now refreshes its LastModified
+ * (cas/upload.go), so a changed value means someone took a reference during the
+ * hours this sweep has been running — and the source stays exactly where it is.
+ * A stat that FAILS also refuses: not knowing is not a licence to delete.
+ *
+ * Pass null (or omit) to skip that check — that is the pre-existing behaviour,
+ * kept so callers that never classified the object are not forced to invent a
+ * timestamp.
+ *
  * Exported so this can be exercised against a real bucket — it is the only part
  * of the sweep that destroys anything.
  */
 export async function quarantineChunk(
   client: any, key: string, size: number, trashPrefix: string, cfg: S3Cfg,
+  classifiedMtimeMs?: number | null,
 ): Promise<boolean> {
   const trashKey = trashKeyFor(key, trashPrefix);
   const expect = typeof size === 'number' && size > 0 ? size : null;
@@ -717,6 +768,27 @@ export async function quarantineChunk(
           return false;
         }
       }
+      // LAST LOOK, on both paths into this line — the fresh-copy one above and
+      // the idempotent already-in-trash one that skips the copy entirely.
+      //
+      // Everything before this point reasoned about a snapshot taken hours ago:
+      // the live set was frozen at t0 and the LIST that classified this key
+      // finished, in prod, up to 4.8 h before the move reaches it. A dedup HEAD
+      // does not move LastModified, which is why the 48 h safety window never
+      // protected a re-referenced chunk; a dedup that REFRESHES it (upload.go)
+      // does, and this is where that refresh is read.
+      if (classifiedMtimeMs != null) {
+        const now = await statMtimeMs(client, key);
+        if (now === null) {
+          console.warn(`[cas-gc-s3] ${key}: source stat failed before delete — not deleting`);
+          return false;
+        }
+        if (now !== classifiedMtimeMs) {
+          console.warn(`[cas-gc-s3] ${key}: touched since classification (${
+            new Date(classifiedMtimeMs).toISOString()} -> ${new Date(now).toISOString()}) — not deleting`);
+          return false;
+        }
+      }
       await client.delete(key);
       return true;
     } catch (e: any) {
@@ -741,6 +813,13 @@ export type CasGcResult = {
   orphans: number;
   skippedFresh: number;
   freed: number; // chunks actually deleted (0 in dry-run)
+  // Orphans that became referenced again between classification and the move,
+  // and were therefore left alone. This is the race counter: on the first night
+  // after this shipped it should be NONZERO, because that is what the sweep was
+  // doing silently before. A run of zeroes means either the fleet is quiet or
+  // the revalidation stopped working — read it next to the host-side
+  // cas-quarantine-hit rate, which should fall as this rises.
+  skippedRelive: number;
   bytesOrphan: number;
   bytesFreed: number;
   otherBuckets: string[]; // snap buckets != configured bucket, left unswept
@@ -774,7 +853,7 @@ export async function runCasChunkGc(opts: { dryRun: boolean }): Promise<CasGcRes
   if (!opts.dryRun) {
     if (!(await claimSweepLease(holder))) {
       return { ran: false, dryRun: false, liveManifests: 0, liveChunks: 0, scanned: 0, orphans: 0,
-        skippedFresh: 0, freed: 0, bytesOrphan: 0, bytesFreed: 0, otherBuckets: [],
+        skippedFresh: 0, freed: 0, skippedRelive: 0, bytesOrphan: 0, bytesFreed: 0, otherBuckets: [],
         reason: 'another cas sweep is already running', ms: Date.now() - t0 };
     }
     // The sweep is O(objects in the bucket) and a quarantine is four requests
@@ -854,32 +933,63 @@ export async function claimSweepLease(holder: string): Promise<boolean> {
  * licensed by a gate that was open when it ran, and those moves are safe and
  * reversible; the run reports how far it got and the next one resumes, because
  * a chunk that is still an orphan is still an orphan tomorrow.
+ *
+ * `revalidate` re-asks the OTHER question, the one the orphan list itself can no
+ * longer answer: has anything started referencing these chunks since they were
+ * classified? It runs before EVERY batch INCLUDING THE FIRST, and that first
+ * call is the important one — it is what retires the entire phase-3 LIST window
+ * (prod: up to 4.8 h) in a single step, before one object has moved. It returns
+ * the set of SHAs that have become live; anything in it is skipped, not moved.
+ *
+ * A revalidation that THROWS stops the run exactly like a closed gate. A new
+ * manifest we failed to read could reference any orphan in this list, so
+ * continuing would be the under-inclusive live set this file forbids — the one
+ * error class where "carry on and try again tomorrow" destroys data.
  */
 export async function quarantineInBatches(args: {
   keys: string[];
   sizes: number[];
   gate: () => Promise<QuarantineGate>;
-  move: (key: string, size: number) => Promise<boolean>;
+  // The index is passed because the caller carries per-orphan data parallel to
+  // `keys` (the classification mtime). Looking it up by key instead would be a
+  // linear scan per move — 366 k² on prod's worst night.
+  move: (key: string, size: number, index: number) => Promise<boolean>;
+  revalidate?: () => Promise<{ has(sha: string): boolean }>;
   batchSize?: number;
   concurrency?: number;
-}): Promise<{ moved: number; stoppedBy?: string }> {
+}): Promise<{ moved: number; skippedRelive: number; stoppedBy?: string }> {
   const batchSize = args.batchSize ?? QUARANTINE_BATCH;
   const concurrency = args.concurrency ?? QUARANTINE_CONCURRENCY;
-  let moved = 0;
+  let moved = 0, skippedRelive = 0;
+  let relive: { has(sha: string): boolean } | null = null;
   for (let start = 0; start < args.keys.length; start += batchSize) {
     const gate = await args.gate();
     if (!gate.ok) {
       if (moved) {
         console.warn(`[cas-gc-s3] stopping after ${moved} of ${args.keys.length}: ${gate.reason}`);
       }
-      return { moved, stoppedBy: gate.reason };
+      return { moved, skippedRelive, stoppedBy: gate.reason };
+    }
+    if (args.revalidate) {
+      try {
+        relive = await args.revalidate();
+      } catch (e: any) {
+        const reason = `live-set revalidation failed (abort, fail-closed): ${e?.message ?? e}`;
+        console.warn(`[cas-gc-s3] stopping after ${moved} of ${args.keys.length}: ${reason}`);
+        return { moved, skippedRelive, stoppedBy: reason };
+      }
     }
     const end = Math.min(start + batchSize, args.keys.length);
     let i = start;
     const worker = async () => {
       while (i < end) {
         const idx = i++;
-        if (await args.move(args.keys[idx]!, args.sizes[idx] ?? 0)) moved++;
+        const key = args.keys[idx]!;
+        // Referenced since it was classified: the exact race this guard exists
+        // for. Not an error and not a stop — the chunk is simply live again, and
+        // a chunk that is live is not garbage.
+        if (relive?.has(key.slice(key.lastIndexOf('/') + 1))) { skippedRelive++; continue; }
+        if (await args.move(key, args.sizes[idx] ?? 0, idx)) moved++;
       }
     };
     // Lower than the delete concurrency: a quarantine is a GET + PUT + stat +
@@ -887,19 +997,19 @@ export async function quarantineInBatches(args: {
     // per-bucket throttle on the original cleanup.
     await Promise.all(Array.from({ length: Math.min(concurrency, end - start) }, worker));
   }
-  return { moved };
+  return { moved, skippedRelive };
 }
 
 async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promise<CasGcResult> {
   const base: CasGcResult = {
     ran: false, dryRun: opts.dryRun, liveManifests: 0, liveChunks: 0, scanned: 0,
-    orphans: 0, skippedFresh: 0, freed: 0, bytesOrphan: 0, bytesFreed: 0, otherBuckets: [], ms: 0,
+    orphans: 0, skippedFresh: 0, freed: 0, skippedRelive: 0, bytesOrphan: 0, bytesFreed: 0, otherBuckets: [], ms: 0,
   };
   const cfg = s3Cfg();
   if (!cfg) return { ...base, reason: 'S3 not configured (PT_S3_* unset)', ms: Date.now() - t0 };
 
   // 1) Live manifest keys.
-  let manifests: { bucket: string | null; key: string }[];
+  let manifests: LiveManifest[];
   try {
     manifests = await liveManifestKeys();
   } catch (e: any) {
@@ -912,6 +1022,12 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
   // 2) Union every live manifest's chunk SHAs. ANY fetch/parse failure aborts.
   const live = new ShaPrefixSet();
   const otherBuckets = new Set<string>();
+  // What this run has already folded into `live`, so phase 4 can re-ask the DB
+  // and read ONLY what is new. Key → the publishedAt it was ingested at (null
+  // for templates, which are written once per id). ~5.4 k entries in prod: a
+  // rounding error next to the 5.5 M-SHA set it guards, and bounded by the same
+  // manifest count the memory checkpoints already accept.
+  const ingestedAt = new Map<string, number | null>();
   const defClient = makeClient(cfg);
   const clientFor = (bucket: string | null): any =>
     !bucket || bucket === cfg.bucket ? defClient : makeClient({ ...cfg, bucket });
@@ -953,6 +1069,7 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
       return { ...base, reason: `manifest ${m.key} has no chunks[] (abort)`, ms: Date.now() - t0 };
     }
     for (const sha of chunks) if (typeof sha === 'string') live.add(sha);
+    ingestedAt.set(m.key, m.publishedAt);
   }
   // Sort + dedupe once, here, between the fill phase and the scan phase. has()
   // refuses to answer before this, so a future edit that interleaves the two
@@ -974,6 +1091,12 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
   const cutoff = Date.now() - SAFETY_WINDOW_MS;
   const orphanKeys: string[] = [];
   const orphanSizes: number[] = [];
+  // The mtime each orphan had WHEN IT WAS JUDGED. quarantineChunk re-reads the
+  // object's mtime in the instant before it deletes and refuses on any change,
+  // so this array is what turns "was an orphan hours ago" into "still is". 8 B
+  // per orphan — 3 MB at prod's worst night (366 k), alongside the key strings
+  // already held.
+  const orphanMtimes: number[] = [];
   let scanned = 0, skippedFresh = 0, bytesOrphan = 0;
   let token: string | undefined;
   try {
@@ -1001,6 +1124,7 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
         if (!Number.isFinite(lm) || lm > cutoff) { skippedFresh++; continue; }
         orphanKeys.push(key);
         orphanSizes.push(typeof obj.size === 'number' ? obj.size : 0);
+        orphanMtimes.push(lm);
         bytesOrphan += typeof obj.size === 'number' ? obj.size : 0;
       }
       token = page?.isTruncated ? page?.nextContinuationToken : undefined;
@@ -1018,14 +1142,33 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
   // 48h window gives a re-referenced chunk exactly zero protection, and any
   // amount of re-checking still loses to "classify, writer references, delete".
   //
-  // What breaks the race is the NAMESPACE, not the timing. The writer's dedup
-  // gate only ever HEADs <prefix>/chunks/<sha[:2]>/<sha>; it never looks
-  // anywhere else, and on a miss it re-PUTs from its still-open local source.
-  // So moving a candidate to the sibling <prefix>/chunks-trash/ cannot be raced:
-  // a concurrent writer HEAD-misses and simply re-uploads, restoring a live copy
-  // under chunks/, and the manifest it publishes is correct. The move is
-  // reversible, which is the whole point — the irreversible step is deleting
-  // from chunks-trash/, and that is deliberately NOT done here.
+  // The NAMESPACE covers one half of that race, and this comment used to claim
+  // it covered all of it: "the writer's dedup gate only ever HEADs
+  // <prefix>/chunks/<sha[:2]>/<sha>, so a concurrent writer HEAD-misses and
+  // simply re-uploads". True — but ONLY for a writer whose HEAD lands AFTER the
+  // move. A writer whose HEAD lands BEFORE it gets a HIT, skips its upload, and
+  // publishes a manifest pointing at a chunk this loop is on its way to
+  // deleting. Nothing self-heals, because the writer never learns it lost.
+  //
+  // MEASURED, prod bucket 2026-08-08: of 27,875 SHAs that were quarantined while
+  // still referenced, 27,866 had NO live copy under chunks/. The re-upload
+  // rescue this paragraph promised had fired for NINE of them — 0.03%. It left
+  // 822 of 1,642 template manifests (50%) readable only through the reader's
+  // trash fallback. The window is not narrow either: prod's phase 3 + phase 4
+  // run 4–9 h nightly, and a dedup HEAD does not move LastModified, so the 48 h
+  // safety window above gives a re-referenced chunk exactly zero protection.
+  //
+  // So the namespace is now the THIRD line of defence, not the only one:
+  //
+  //   1. revalidate (below) re-reads manifests published since t0 before every
+  //      batch, which retires the whole phase-3 window before anything moves;
+  //   2. quarantineChunk re-reads the object's mtime in the instant before the
+  //      DELETE and refuses if a deduping writer refreshed it (cas/upload.go);
+  //   3. the move stays reversible, and the reader still falls back to trash.
+  //
+  // None of that is atomic — S3 has no conditional delete — so a residual
+  // remains between (2)'s stat and its DELETE. It is one round-trip wide
+  // instead of nine hours, and (3) still catches it.
   //
   // Reclaiming the trash needs one more thing to be true first: readers must
   // fall back to chunks-trash/ on a miss, so that a chunk quarantined while
@@ -1046,14 +1189,46 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
   // objects across two days. A single check up front licenses every move that
   // follows it, including the ones after an agent rolls back mid-sweep or an
   // operator returns a quarantined host to service on an old build.
-  let freed = 0, bytesFreed = 0, gateStop: string | undefined;
+  let freed = 0, bytesFreed = 0, skippedRelive = 0, gateStop: string | undefined;
   if (!opts.dryRun && orphanKeys.length) {
+    // SHAs that became live after phase 2 froze the set. Its own ShaPrefixSet
+    // rather than adding to `live`: that one is sealed, and re-sealing the
+    // 5.5 M-entry set on every batch would re-sort it 700 times a run.
+    const relive = new ShaPrefixSet();
+    relive.seal();
+    const revalidate = async () => {
+      const now = await liveManifestKeys();
+      let added = 0;
+      for (const m of now) {
+        // Not ours to read and not ours to protect — same reasoning as phase 2.
+        if (m.bucket && m.bucket !== cfg.bucket) continue;
+        // Seen at the same publish instant => the SHAs are already in `live`.
+        // A null publishedAt on a key we have read is a template, which is
+        // written once per id; a null on a key we have NOT read is new.
+        if (ingestedAt.has(m.key) && ingestedAt.get(m.key) === m.publishedAt) continue;
+        // Any failure here THROWS, which stops the run. A manifest we could not
+        // read may reference any orphan in this list.
+        const chunks = JSON.parse(await readManifestText(clientFor(m.bucket), m.key))?.chunks;
+        if (!Array.isArray(chunks)) throw new Error(`manifest ${m.key} has no chunks[]`);
+        for (const sha of chunks) if (typeof sha === 'string') { relive.add(sha); added++; }
+        ingestedAt.set(m.key, m.publishedAt);
+      }
+      // seal() sorts; only pay for it when something actually arrived.
+      if (added) {
+        relive.seal();
+        console.log(`[cas-gc-s3] revalidate: +${added} chunk refs published since the live set was frozen`);
+      }
+      return relive;
+    };
     const res = await quarantineInBatches({
       keys: orphanKeys, sizes: orphanSizes,
       gate: fleetCanReadQuarantine,
-      move: (key, size) => quarantineChunk(defClient, key, size, trashPrefix, cfg),
+      revalidate,
+      move: (key, size, idx) => quarantineChunk(defClient, key, size, trashPrefix, cfg,
+        orphanMtimes[idx] ?? null),
     });
     freed = res.moved;
+    skippedRelive = res.skippedRelive;
     gateStop = res.stoppedBy;
     // Approximate freed bytes from orphan average (per-object size already summed).
     bytesFreed = orphanKeys.length ? Math.round((bytesOrphan * freed) / orphanKeys.length) : 0;
@@ -1064,7 +1239,7 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
     if (gateStop && freed === 0) {
       return {
         ...base, liveManifests: manifests.length, liveChunks: live.size, scanned,
-        orphans: orphanKeys.length, skippedFresh, bytesOrphan,
+        orphans: orphanKeys.length, skippedFresh, skippedRelive, bytesOrphan,
         otherBuckets: [...otherBuckets],
         reason: `quarantine gate closed: ${gateStop}`, ms: Date.now() - t0,
       };
@@ -1080,6 +1255,7 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
     orphans: orphanKeys.length,
     skippedFresh,
     freed,
+    skippedRelive,
     bytesOrphan,
     bytesFreed,
     otherBuckets: [...otherBuckets],
@@ -1089,7 +1265,7 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
     `[cas-gc-s3] ${opts.dryRun ? 'DRY-RUN (nothing deleted)' : 'swept'}: ` +
     `liveManifests=${result.liveManifests} liveChunks=${result.liveChunks} | ` +
     `scanned=${scanned} orphans=${result.orphans} (${(bytesOrphan / 1 / (1 << 30)).toFixed(2)} GiB) ` +
-    `deleted=${freed} skippedFresh=${skippedFresh} | ${result.ms}ms` +
+    `deleted=${freed} skippedFresh=${skippedFresh} skippedRelive=${skippedRelive} | ${result.ms}ms` +
     (gateStop ? ` | STOPPED EARLY: ${gateStop}` : '') +
     (otherBuckets.size ? ` | NOTE unswept other-bucket manifests: ${[...otherBuckets].join(',')}` : ''),
   );
