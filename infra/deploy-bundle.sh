@@ -387,7 +387,7 @@ done
 # THE STAMP MUST NOT OUTLIVE A SWAP THAT DID NOT HAPPEN.
 #
 # cp-swap refuses when a cas-gc sweep holds the leader lease (infra/cp-swap.sh,
-# added after the sweep was killed by a deploy twice). Under `set -euo pipefail`
+# added after the sweep was killed by a deploy twice). Under 'set -euo pipefail'
 # that refusal ended this script right here, with PT_SOURCE_VERSION already
 # rewritten above — so /etc/platinum.env named a version that nothing was
 # running, and every check that reads that file reported the deploy as landed.
