@@ -45,10 +45,15 @@ type Server struct {
 	getLimit       int64
 	putSlots       chan struct{}
 	putLimit       int64
-	putSlotWait    time.Duration
-	putMu          sync.Mutex
-	putPending     map[string]struct{}
-	serveData      atomic.Bool
+	// writeSlots bounds how many PUT-method requests may occupy the data plane
+	// at once, so a write flood can never hold the slots reads need. See
+	// requireDataAuth.
+	writeSlots  chan struct{}
+	writeLimit  int64
+	putSlotWait time.Duration
+	putMu       sync.Mutex
+	putPending  map[string]struct{}
+	serveData   atomic.Bool
 
 	gets         atomic.Uint64
 	puts         atomic.Uint64
@@ -60,12 +65,18 @@ type Server struct {
 	// The counters beside it say *why*, which is what one undifferentiated
 	// number could never answer — 33k rejections on a node with a healthy disk
 	// and no evictions looked identical to capacity pressure.
-	rejected            atomic.Uint64
-	rejectedGets        atomic.Uint64
-	rejectedPutSlots    atomic.Uint64
-	rejectedPutMedia    atomic.Uint64
-	rejectedPutVerify   atomic.Uint64
-	rejectedPutCapacity atomic.Uint64
+	rejected     atomic.Uint64
+	rejectedGets atomic.Uint64
+	// rejectedPutAdmission is a write refused at the data-plane gate because the
+	// node was already carrying its full share of concurrent writes. It is kept
+	// apart from rejectedPutSlots because they answer different questions: this
+	// one says "the write plane is full", the other says "the write plane got in
+	// but the verify/store pool did not free a worker in time".
+	rejectedPutAdmission atomic.Uint64
+	rejectedPutSlots     atomic.Uint64
+	rejectedPutMedia     atomic.Uint64
+	rejectedPutVerify    atomic.Uint64
+	rejectedPutCapacity  atomic.Uint64
 	// clientAborts counts requests the caller walked away from. Neither a
 	// refusal nor a fault of this node, so it is deliberately outside both
 	// `rejected` and `errors`.
@@ -81,6 +92,8 @@ type Server struct {
 	activeData    atomic.Int64
 	peakData      atomic.Int64
 	rejectedData  atomic.Uint64
+	activeWrites  atomic.Int64
+	peakWrites    atomic.Int64
 }
 
 // ServerMetrics is what leaves the box on the node heartbeat. The write-path
@@ -123,6 +136,20 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.PutSlotWait < 0 {
 		return nil, errors.New("regional cache: put slot wait must not be negative")
 	}
+	// Reads are the product; writes are best-effort acceleration. Leave the get
+	// limit's worth of data slots that a write can never occupy, and admit PUTs
+	// only into what is left over.
+	//
+	// An operator who configures the two limits equal is asking for a node that
+	// reserves every data slot for reads. Taken literally that is "refuse all
+	// writes", which would silently turn the whole region into a read-only cache
+	// nothing ever fills, so it clamps to one: writes proceed strictly serially,
+	// which is the most write-hostile setting that still leaves the cache able to
+	// hold anything.
+	writeAdmission := cfg.MaxConcurrentData - cfg.MaxConcurrentGets
+	if writeAdmission < 1 {
+		writeAdmission = 1
+	}
 	s := &Server{
 		store:          cfg.Store,
 		tokenDigest:    sha256.Sum256([]byte(cfg.BearerToken)),
@@ -134,6 +161,8 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		getLimit:       int64(cfg.MaxConcurrentGets),
 		putSlots:       make(chan struct{}, cfg.MaxConcurrentPuts),
 		putLimit:       int64(cfg.MaxConcurrentPuts),
+		writeSlots:     make(chan struct{}, writeAdmission),
+		writeLimit:     int64(writeAdmission),
 		putSlotWait:    cfg.PutSlotWait,
 		putPending:     make(map[string]struct{}),
 	}
@@ -220,6 +249,38 @@ func (s *Server) unauthorized(w http.ResponseWriter) {
 
 func (s *Server) requireDataAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// A write takes its share of the data plane BEFORE the outer data slot,
+		// and never more than dataLimit-getLimit of them.
+		//
+		// Without this the two gates inverted priority. putChunk waits up to
+		// putSlotWait for one of the few write workers *while holding a data
+		// slot*, so a write flood could park a waiter in all 640 data slots and
+		// every GET was refused at the outer gate before it ever reached its own
+		// (512-wide, entirely idle) budget. Reads are the product and writes are
+		// disposable acceleration, so the resource reads need is the one that
+		// gets reserved.
+		//
+		// Refused exactly like the data-plane refusal below — 503 plus the same
+		// Retry-After the client already knows how to honour — but under its own
+		// counter, because "the write plane is full" and "the whole node is full"
+		// call for completely different operator responses.
+		if r.Method == http.MethodPut {
+			select {
+			case s.writeSlots <- struct{}{}:
+				active := s.activeWrites.Add(1)
+				for peak := s.peakWrites.Load(); active > peak && !s.peakWrites.CompareAndSwap(peak, active); peak = s.peakWrites.Load() {
+				}
+				defer func() {
+					s.activeWrites.Add(-1)
+					<-s.writeSlots
+				}()
+			default:
+				s.rejectPut(&s.rejectedPutAdmission)
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, "too many concurrent cache writes", http.StatusServiceUnavailable)
+				return
+			}
+		}
 		// Bound the whole authenticated data plane before parsing or verifying
 		// attacker-controlled grants. Per-method limits below protect file and
 		// body resources; this outer cap protects CPU, TLS connections, and
@@ -530,6 +591,7 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 		{"platinum_regional_cache_rejected_total", s.rejected.Load()},
 		{"platinum_regional_cache_get_rejected_total", s.rejectedGets.Load()},
 		{"platinum_regional_cache_data_rejected_total", s.rejectedData.Load()},
+		{"platinum_regional_cache_put_rejected_admission_total", s.rejectedPutAdmission.Load()},
 		{"platinum_regional_cache_put_rejected_slots_total", s.rejectedPutSlots.Load()},
 		{"platinum_regional_cache_put_rejected_media_total", s.rejectedPutMedia.Load()},
 		{"platinum_regional_cache_put_rejected_verify_total", s.rejectedPutVerify.Load()},
@@ -570,4 +632,10 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Fprintf(w, "platinum_regional_cache_data_active %d\n", s.activeData.Load())
 	_, _ = fmt.Fprintf(w, "platinum_regional_cache_data_peak %d\n", s.peakData.Load())
 	_, _ = fmt.Fprintf(w, "platinum_regional_cache_data_limit %d\n", s.dataLimit)
+	// The share of the data plane writes may occupy. When peak sits at the limit
+	// while get_active stays well under get_limit, the node is doing exactly what
+	// it should: absorbing what writes it can without spending a read's slot.
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_write_active %d\n", s.activeWrites.Load())
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_write_peak %d\n", s.peakWrites.Load())
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_write_limit %d\n", s.writeLimit)
 }

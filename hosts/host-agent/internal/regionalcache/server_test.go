@@ -179,6 +179,7 @@ func TestServerMetricsCountTraffic(t *testing.T) {
 		"platinum_regional_cache_bytes_stored_total 12",
 		"platinum_regional_cache_bytes_served_total 12",
 		"platinum_regional_cache_client_aborts_total 0",
+		"platinum_regional_cache_put_rejected_admission_total 0",
 		"platinum_regional_cache_put_rejected_slots_total 0",
 		"platinum_regional_cache_put_rejected_media_total 0",
 		"platinum_regional_cache_put_rejected_verify_total 0",
@@ -610,6 +611,165 @@ func TestPutSlotExhaustionWaitsBeforeRejecting(t *testing.T) {
 			t.Fatalf("instant refusal took %s", elapsed)
 		}
 	})
+}
+
+// writeAdmissionRig builds a node whose PUTs park inside the store verifier
+// until hold closes, so a test can hold writes in the data plane and watch what
+// that does to reads. readableSHA is exempt from the parking so there is
+// something a GET can succeed on while every write is stuck.
+func writeAdmissionRig(t *testing.T, data, gets, puts int, readableSHA string, hold <-chan struct{}) (*Server, <-chan string) {
+	t.Helper()
+	entered := make(chan string, 64)
+	verify := func(ctx context.Context, sha string, encoded []byte) error {
+		if err := rawVerifier(ctx, sha, encoded); err != nil {
+			return err
+		}
+		if sha == readableSHA {
+			return nil
+		}
+		entered <- sha
+		select {
+		case <-hold:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		return nil
+	}
+	store, err := NewStore(StoreConfig{
+		Root: t.TempDir(), CapacityBytes: 1 << 20, MaxObjectBytes: 256,
+		HighWatermark: .8, LowWatermark: .5,
+	}, verify)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewServer(ServerConfig{
+		Store: store, BearerToken: testCacheToken, LegacyStaticMode: true,
+		MaxConcurrentData: data, MaxConcurrentGets: gets, MaxConcurrentPuts: puts,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.Put(context.Background(), readableSHA, bytes.NewReader([]byte("readable-object"))); err != nil {
+		t.Fatal(err)
+	}
+	return srv, entered
+}
+
+// THE INVERSION: putChunk waits for a write worker while holding a data slot, so
+// a write flood used to be able to park a waiter in every one of the node's 640
+// data slots and get reads refused at the outer gate — before they ever reached
+// their own, entirely idle, 512-wide budget. Reads are the product; writes are
+// disposable acceleration.
+//
+// The write pool here is deliberately WIDER than the derived write-admission
+// bound (8 workers, bound 8-6=2), so anything refused was refused by the new
+// gate and not by the old slot pool.
+func TestWriteFloodCannotConsumeTheDataSlotsReadsNeed(t *testing.T) {
+	readable := []byte("readable-object")
+	readableSHA := storeTestSHA(readable)
+	hold := make(chan struct{})
+	release := sync.OnceFunc(func() { close(hold) })
+	t.Cleanup(release)
+	srv, entered := writeAdmissionRig(t, 8, 6, 8, readableSHA, hold)
+	h := srv.Handler()
+	if srv.writeLimit != 2 {
+		t.Fatalf("write admission limit=%d, want MaxConcurrentData-MaxConcurrentGets = 2", srv.writeLimit)
+	}
+
+	// Fill the write share, and confirm it is filled before flooding.
+	var leaders sync.WaitGroup
+	for i := 0; i < int(srv.writeLimit); i++ {
+		body := []byte("parked-write-" + string(rune('a'+i)))
+		leaders.Add(1)
+		go func() {
+			defer leaders.Done()
+			_ = request(t, h, http.MethodPut, "/v1/chunks/"+storeTestSHA(body), body, testCacheToken)
+		}()
+	}
+	for i := 0; i < int(srv.writeLimit); i++ {
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("parked writes did not reach the store")
+		}
+	}
+
+	const overflow = 18
+	for i := 0; i < overflow; i++ {
+		body := []byte("flood-write-" + string(rune('a'+i)))
+		rr := request(t, h, http.MethodPut, "/v1/chunks/"+storeTestSHA(body), body, testCacheToken)
+		if rr.Code != http.StatusServiceUnavailable || rr.Header().Get("Retry-After") != "1" {
+			t.Fatalf("flood %d status=%d retry-after=%q, want the same 503+Retry-After the data gate uses",
+				i, rr.Code, rr.Header().Get("Retry-After"))
+		}
+	}
+
+	// The whole point: eighteen refused writes are holding nothing.
+	if active := srv.activeData.Load(); active != srv.writeLimit {
+		t.Fatalf("data slots held during a write flood=%d, want exactly the write share %d", active, srv.writeLimit)
+	}
+	if got := srv.activeGets.Load(); got != 0 {
+		t.Fatalf("active gets=%d before any read was issued", got)
+	}
+	rr := request(t, h, http.MethodGet, "/v1/chunks/"+readableSHA, nil, testCacheToken)
+	if rr.Code != http.StatusOK || !bytes.Equal(rr.Body.Bytes(), readable) {
+		t.Fatalf("read during a write flood status=%d body=%q — writes are starving reads", rr.Code, rr.Body.Bytes())
+	}
+
+	if got := srv.rejectedPutAdmission.Load(); got != overflow {
+		t.Fatalf("write admission rejections=%d, want %d", got, overflow)
+	}
+	if got := srv.rejected.Load(); got != overflow {
+		t.Fatalf("umbrella rejected=%d, want the admission refusals counted under it too", got)
+	}
+	for name, got := range map[string]uint64{
+		"put slot":    srv.rejectedPutSlots.Load(),
+		"data":        srv.rejectedData.Load(),
+		"get":         srv.rejectedGets.Load(),
+		"node errors": srv.errors.Load(),
+	} {
+		if got != 0 {
+			t.Fatalf("%s counter=%d; an admission refusal must not be attributed to it", name, got)
+		}
+	}
+	if peak := srv.peakWrites.Load(); peak != srv.writeLimit {
+		t.Fatalf("peak concurrent writes=%d, want the bound %d", peak, srv.writeLimit)
+	}
+	metrics := request(t, h, http.MethodGet, "/metrics", nil, testCacheToken).Body.String()
+	for _, want := range []string{
+		"platinum_regional_cache_put_rejected_admission_total 18",
+		"platinum_regional_cache_write_limit 2",
+		"platinum_regional_cache_write_peak 2",
+	} {
+		if !strings.Contains(metrics, want) {
+			t.Fatalf("metrics missing %q:\n%s", want, metrics)
+		}
+	}
+	release()
+	leaders.Wait()
+	if active := srv.activeWrites.Load(); active != 0 {
+		t.Fatalf("active writes after drain=%d", active)
+	}
+}
+
+// An operator who sets the two limits equal has reserved the whole data plane
+// for reads. Taken literally that is a node that can never be filled, which is
+// not a cache; it clamps to one serial write instead.
+func TestEqualDataAndGetLimitsStillAdmitOneWrite(t *testing.T) {
+	readable := []byte("readable-object")
+	hold := make(chan struct{})
+	close(hold) // nothing parks; every write runs to completion
+	srv, _ := writeAdmissionRig(t, 4, 4, 4, storeTestSHA(readable), hold)
+	if srv.writeLimit != 1 {
+		t.Fatalf("write admission limit=%d with equal data/get limits, want the clamp to 1", srv.writeLimit)
+	}
+	body := []byte("serial-write")
+	if rr := request(t, srv.Handler(), http.MethodPut, "/v1/chunks/"+storeTestSHA(body), body, testCacheToken); rr.Code != http.StatusCreated {
+		t.Fatalf("write status=%d body=%q, want the clamped bound to still admit writes", rr.Code, rr.Body.String())
+	}
+	if got := srv.rejectedPutAdmission.Load(); got != 0 {
+		t.Fatalf("uncontended write refused %d times", got)
+	}
 }
 
 func TestNewServerRejectsUnsafeConfiguration(t *testing.T) {
