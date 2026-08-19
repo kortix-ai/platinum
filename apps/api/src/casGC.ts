@@ -60,7 +60,29 @@ import { s3Cfg, makeClient, type S3Cfg } from './s3';
 // Mirror the host GC's 24h, doubled for the S3 path because the stakes are
 // permanent loss rather than a re-fetch. No env knob — this is a safety floor,
 // not a tunable.
-const SAFETY_WINDOW_MS = 48 * 60 * 60 * 1000;
+export const SAFETY_WINDOW_MS = 48 * 60 * 60 * 1000;
+
+// ── The two numbers below are load-bearing on EACH OTHER ─────────────────────
+//
+// cas/upload.go refreshes a dedup-hit chunk's LastModified only when it is
+// older than dedupRefreshMaxAge (24 h). That is what makes the pre-delete
+// freshness check in quarantineChunk able to see a mid-sweep reference at all —
+// and it is only sound while a chunk too young to be refreshed is also too
+// young to be classified:
+//
+//   classifiable  =>  mtime >= SAFETY_WINDOW_MS (48 h) at LIST time
+//   refreshed     =>  mtime >= DEDUP_REFRESH_MAX_AGE_MS (24 h) at HEAD time
+//
+// so an unrefreshed chunk has 48 - 24 = 24 h before it could be classified,
+// against a sweep that must finish inside that margin. Prod's longest measured
+// run is 8.7 h (2026-08-16, 366 k chunks), leaving 15 h of slack.
+//
+// Drop SAFETY_WINDOW_MS toward 24 h, or let a sweep run past 24 h, and the
+// guard goes quietly blind — no error, just chunks deleted out from under
+// manifests again. The relationship is asserted in casGC.revalidate.test.ts so
+// it fails loudly instead.
+export const DEDUP_REFRESH_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+export const MAX_SWEEP_DURATION_MS = 12 * 60 * 60 * 1000;
 // Bounded delete fan-out. Scaleway Object Storage rate-limits per-bucket
 // request rate; 64-wide tripped "You're being rate limited!" on the initial
 // 320k-object cleanup. 24-wide stays under the throttle while still draining a
@@ -773,6 +795,7 @@ export async function quarantineChunk(
   const trashKey = trashKeyFor(key, trashPrefix);
   const expect = typeof size === 'number' && size > 0 ? size : null;
   for (let attempt = 0; attempt < 3; attempt++) {
+    let copiedHere = false;
     try {
       const already = await client.file(trashKey).stat().catch(() => null);
       if (!already || (expect !== null && already.size !== expect)) {
@@ -781,6 +804,7 @@ export async function quarantineChunk(
         // OOM kills. Throws on any failure, which lands in the retry below with
         // the source still in place.
         const { etag: copyEtag } = await serverSideCopy(cfg, key, trashKey);
+        copiedHere = true;
         const landed = await client.file(trashKey).stat();
         // Same guarantee as before, one step shorter. The old path proved
         // landed.size === bytes.byteLength === expect; without the bytes we
@@ -825,6 +849,20 @@ export async function quarantineChunk(
         if (now !== classifiedMtimeMs) {
           console.warn(`[cas-gc-s3] ${key}: touched since classification (${
             new Date(classifiedMtimeMs).toISOString()} -> ${new Date(now).toISOString()}) — not deleting`);
+          // Take back the copy THIS call just made. It is a duplicate of an
+          // object we have, in the same breath, proved is still live: no reader
+          // can need it, because a reader only looks in the trash after missing
+          // under chunks/. Leaving it would grow chunks-trash/ by one permanent
+          // 1 MiB orphan for every race this guard catches — the guard paying a
+          // storage cost every time it works.
+          //
+          // Only when copiedHere. A trash object this call did NOT write may be
+          // the sole surviving copy from an earlier sweep, and deleting that is
+          // the one irreversible act this whole design exists to avoid.
+          if (copiedHere) {
+            await client.delete(trashKey).catch((e: any) =>
+              console.warn(`[cas-gc-s3] ${trashKey}: could not withdraw the copy: ${e?.message ?? e}`));
+          }
           return false;
         }
       }

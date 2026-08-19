@@ -234,12 +234,30 @@ const MT = '2026-08-10T04:00:00.000Z';
 const MT_MS = Date.parse(MT);
 
 test('THE RACE: a source touched since classification is not deleted', async () => {
-  // A writer deduped onto this chunk mid-sweep and refreshed its mtime. The
-  // trash copy is harmless and the next run re-classifies; deleting the source
-  // would have stranded whatever manifest that writer published.
+  // A writer deduped onto this chunk mid-sweep and refreshed its mtime.
+  // Deleting the source would have stranded whatever manifest that writer went
+  // on to publish — the exact failure that left 27,866 prod chunks reachable
+  // only through the trash.
+  //
+  // The copy this call made is withdrawn: it duplicates an object we have just
+  // proved is still live, so no reader can need it, and keeping it would grow
+  // chunks-trash/ by a permanent 1 MiB orphan every time the guard works.
   const c = fakeClient({
     trashStat: null, landed: { size: 1048576, etag: '"e1"' },
     sourceMtime: '2026-08-10T06:30:00.000Z',
+  });
+  __setCopyImpl(okCopy('"e1"'));
+  expect(await quarantineChunk(c as any, 'p/chunks/ab/x', 1048576, 'p/chunks-trash/', CFG, MT_MS)).toBe(false);
+  expect(c.calls.deleted).not.toContain('p/chunks/ab/x');   // the source survives
+  expect(c.calls.deleted).toEqual(['p/chunks-trash/x/x']);  // and only the copy goes
+});
+
+test('a copy this call did NOT make is never withdrawn', async () => {
+  // The already-in-trash path. That object may be the sole surviving copy from
+  // an earlier sweep, and deleting it is the one irreversible act this whole
+  // design exists to avoid — so a refusal here must leave everything alone.
+  const c = fakeClient({
+    trashStat: { size: 1048576, etag: '"e1"' }, sourceMtime: '2026-08-10T06:30:00.000Z',
   });
   __setCopyImpl(okCopy('"e1"'));
   expect(await quarantineChunk(c as any, 'p/chunks/ab/x', 1048576, 'p/chunks-trash/', CFG, MT_MS)).toBe(false);

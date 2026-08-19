@@ -22,7 +22,10 @@
 // hours-long LIST window), and a revalidation that cannot answer STOPS the run.
 
 import { test, expect, describe } from 'bun:test';
-import { quarantineInBatches, isNewReference } from './casGC';
+import {
+  quarantineInBatches, isNewReference,
+  SAFETY_WINDOW_MS, DEDUP_REFRESH_MAX_AGE_MS, MAX_SWEEP_DURATION_MS,
+} from './casGC';
 
 const SHA = (n: number) => n.toString(16).padStart(64, '0');
 const keysFor = (shas: string[]) => shas.map((s) => `local/chunks/${s.slice(0, 2)}/${s}`);
@@ -192,4 +195,29 @@ describe('deciding whether a manifest must be re-read', () => {
     // practice: prod has 3,001 snap rows and zero without the stamp.
     expect(isNewReference(snap('vms/s/rootfs.manifest', null), seen())).toBe(true);
   });
+});
+
+// ── the freshness guard's precondition ──────────────────────────────────────
+//
+// quarantineChunk can only notice a mid-sweep reference because the writer
+// refreshes LastModified on a dedup hit — and the writer only refreshes chunks
+// older than 24 h, for the good reason that refreshing every hit would copy the
+// whole working set daily. That skip is safe only while a chunk too young to be
+// refreshed is also too young to be CLASSIFIED, which is a relationship between
+// a constant here and a constant in cas/upload.go.
+//
+// Nothing links the two files. Lower the safety window toward 24 h, or let a
+// sweep run past the margin, and the guard stops seeing anything — silently,
+// with the same symptom as having no guard at all. So the arithmetic is pinned.
+
+test('the safety window leaves room for a sweep to finish before a chunk becomes classifiable', () => {
+  // An unrefreshed chunk (younger than 24 h at the writer's HEAD) needs this
+  // long before a LIST could classify it.
+  const blindWindow = SAFETY_WINDOW_MS - DEDUP_REFRESH_MAX_AGE_MS;
+  expect(blindWindow).toBeGreaterThan(MAX_SWEEP_DURATION_MS);
+  // Prod's longest measured sweep: 8.7 h over 366k chunks, 2026-08-16.
+  expect(MAX_SWEEP_DURATION_MS).toBeGreaterThan(8.7 * 3600_000);
+  // And the writer must refresh everything that IS classifiable, or the guard
+  // reads a stale mtime on exactly the chunks it is meant to protect.
+  expect(DEDUP_REFRESH_MAX_AGE_MS).toBeLessThan(SAFETY_WINDOW_MS);
 });
