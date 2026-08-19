@@ -35,7 +35,16 @@ const (
 	// a normal 64-wide materialize burst makes every otherwise healthy request
 	// on that link appear slow, opens the breaker, and needlessly falls to S3.
 	defaultReadsPerEndpoint = 8
-	defaultOpenAfter        = 3
+	// Producer writes get the same per-endpoint admission bound as reads, and
+	// for the same reason. Without one, PutProducer fanned out as wide as the
+	// upload workers (PT_CAS_PARALLELISM is 64 on a compute host), so a single
+	// host could hold 64 concurrent writes against one node — while its reads,
+	// which matter far more, were politely limited to eight. Eight is not a
+	// throughput ceiling here: a fill that loses the slot is dropped rather
+	// than queued, because the content is already durable in S3 and the read
+	// path refills L2 on the first miss.
+	defaultProducerWritesPerEndpoint = 8
+	defaultOpenAfter                 = 3
 	defaultOpenFor          = 30 * time.Second
 	defaultFillOpenFor      = 30 * time.Second
 	// A node that refuses admission is busy, not broken. It answers with
@@ -131,7 +140,11 @@ type Config struct {
 	// single node. Waiting still consumes the caller's outer L2 budget, so an
 	// overloaded accelerator fails open without manufacturing breaker failures.
 	MaxConcurrentReadsPerEndpoint int
-	OpenAfter                     int
+	// MaxConcurrentProducerWritesPerEndpoint is the read bound's counterpart for
+	// fills. A fill that cannot get in is dropped, not queued: it is best-effort
+	// work whose content is already authoritative in S3.
+	MaxConcurrentProducerWritesPerEndpoint int
+	OpenAfter                              int
 	OpenFor                       time.Duration
 	SlowThreshold                 time.Duration
 	HTTPClient                    *http.Client
@@ -141,6 +154,10 @@ type endpointState struct {
 	base   *url.URL
 	weight float64
 	reads  chan struct{}
+	// writes is the fill-side counterpart of reads. Acquired without waiting:
+	// a queued fill would only convert this host's over-eagerness into latency
+	// somewhere else, and the bytes are already durable in S3.
+	writes chan struct{}
 	// httpClient is non-nil only for a pinned endpoint (see pinnedHTTPClient
 	// in pin.go). It carries a private *http.Transport whose TLSClientConfig
 	// trusts nothing but this endpoint's own SPKI set — deliberately never a
@@ -362,6 +379,12 @@ func NewClient(cfg Config) (*Client, error) {
 	if cfg.MaxConcurrentReadsPerEndpoint > 1024 {
 		return nil, fmt.Errorf("regional cache per-endpoint read concurrency must be at most 1024")
 	}
+	if cfg.MaxConcurrentProducerWritesPerEndpoint <= 0 {
+		cfg.MaxConcurrentProducerWritesPerEndpoint = defaultProducerWritesPerEndpoint
+	}
+	if cfg.MaxConcurrentProducerWritesPerEndpoint > 1024 {
+		return nil, fmt.Errorf("regional cache per-endpoint write concurrency must be at most 1024")
+	}
 	if cfg.OpenAfter <= 0 {
 		cfg.OpenAfter = defaultOpenAfter
 	}
@@ -396,7 +419,8 @@ func NewClient(cfg Config) (*Client, error) {
 		}
 		state := &endpointState{
 			base: u, weight: weight,
-			reads: make(chan struct{}, cfg.MaxConcurrentReadsPerEndpoint),
+			reads:  make(chan struct{}, cfg.MaxConcurrentReadsPerEndpoint),
+			writes: make(chan struct{}, cfg.MaxConcurrentProducerWritesPerEndpoint),
 		}
 		if len(raw.Pins) > 0 {
 			// A dedicated Transport per pinned endpoint, built once here and
@@ -733,6 +757,17 @@ func (c *Client) putOne(parent context.Context, fill fillRequest, timeout time.D
 	// serve reads has no business absorbing the recovery probe's bandwidth.
 	// That is deliberate, and now countable.
 	if !ep.availableForFill(time.Now()) {
+		return errFillSuppressed
+	}
+	// Per-endpoint write admission, the mirror of the read semaphore in
+	// GetVerified. Reads wait for their slot because a resume has nothing better
+	// to do; a fill takes what is free or gives up, which is why this is a
+	// suppression rather than an error — nothing failed, the write was never
+	// offered.
+	select {
+	case ep.writes <- struct{}{}:
+		defer func() { <-ep.writes }()
+	default:
 		return errFillSuppressed
 	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
