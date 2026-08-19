@@ -402,11 +402,27 @@ done
 # port ({"status":"ok","version":"git:..."}), which is what cp-swap gates on. This
 # only stops the FILE from disagreeing with it.
 if ! bash /opt/platinum/infra/cp-swap.sh; then
+  # ASK THE PROCESS, don't trust the file. Restoring PREV_SOURCE_VERSION alone
+  # only preserves whatever the file already said — and if a PREVIOUS deploy was
+  # refused, what it already said is wrong. That is the state this was written
+  # in: prod's file read git:4d6b47050361 from a refusal 40 minutes earlier while
+  # git:b47734cbf03c served. A restore-to-previous would have written the lie
+  # back, faithfully.
+  #
+  # Each colour reports its own version on its private health port, which is what
+  # cp-swap health-gates on, so it is the same source the deploy already trusts.
+  # Same idiom as deploy-cp.yml's "Verify the new version is live on every node".
+  live_colour=\$(cat /etc/platinum/cp-active 2>/dev/null || echo "")
+  if [ "\$live_colour" = blue ]; then live_hp=3001; else live_hp=3002; fi
+  RUNNING_VERSION=\$(curl -s -m3 "http://127.0.0.1:\$live_hp/health" 2>/dev/null | grep -oE 'git:[0-9a-f]+' | head -1 || true)
+  # Fall back to the file only when nothing answered — an unreachable health port
+  # is not a licence to invent a version.
+  [ -n "\$RUNNING_VERSION" ] || RUNNING_VERSION="\$PREV_SOURCE_VERSION"
   sed -i '/^PT_SOURCE_VERSION=/d' /etc/platinum.env
-  if [ -n "\$PREV_SOURCE_VERSION" ]; then
-    echo "PT_SOURCE_VERSION=\$PREV_SOURCE_VERSION" >> /etc/platinum.env
+  if [ -n "\$RUNNING_VERSION" ]; then
+    echo "PT_SOURCE_VERSION=\$RUNNING_VERSION" >> /etc/platinum.env
   fi
-  echo "✗ deploy: cp-swap did not swap — PT_SOURCE_VERSION restored to \${PREV_SOURCE_VERSION:-<unset>} (still serving)"
+  echo "✗ deploy: cp-swap did not swap — PT_SOURCE_VERSION set to \${RUNNING_VERSION:-<unset>} (what :\$live_hp reports serving)"
   exit 1
 fi
 EOF
