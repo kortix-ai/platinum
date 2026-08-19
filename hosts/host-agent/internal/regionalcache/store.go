@@ -46,6 +46,10 @@ const (
 	DefaultIndexMemoryBytes           = int64(1 << 30)
 	MaxSupportedIndexMemoryBytes      = FileStoreV1MaxIndexEntries * FileStoreV1EstimatedBytesPerEntry
 	DefaultScanProgressEvery          = 100_000
+	// The share of a filesystem a cache will never take, whatever budget it was
+	// given: 1/50 is 2%. See minFreeBytesLocked.
+	MinFreeFilesystemDivisor = 50
+	MinFreeAbsoluteBytes     = int64(8) << 30
 )
 
 // VerifyFunc verifies that encoded is a valid CAS wire object whose decoded
@@ -69,6 +73,11 @@ type StoreConfig struct {
 	// nil; tests use it to prove temporary repair reservations and eviction
 	// under external filesystem pressure deterministically.
 	DiskAvailableBytes func(string) (int64, error)
+	// DiskTotalBytes is the same seam for the filesystem's SIZE, which is what
+	// the free-space floor is a fraction of. A test that injects available
+	// bytes must inject this too, or the floor is measured against the real
+	// disk the test happens to be running on.
+	DiskTotalBytes func(string) (int64, error)
 }
 
 type StartupProgress struct {
@@ -170,6 +179,7 @@ type Store struct {
 	remove           func(string) error
 	rename           func(string, string) error
 	diskAvailable    func(string) (int64, error)
+	diskTotal        func(string) (int64, error)
 	ready            atomic.Bool
 	diskHealthy      atomic.Bool
 	diskRecoveryOps  atomic.Int32
@@ -276,12 +286,16 @@ func NewStore(cfg StoreConfig, verify VerifyFunc) (*Store, error) {
 		remove:              os.Remove,
 		rename:              os.Rename,
 		diskAvailable:       cfg.DiskAvailableBytes,
+		diskTotal:           cfg.DiskTotalBytes,
 		startupStarted:      time.Now(),
 		scanProgressEvery:   scanProgressEvery,
 		onStartupProgress:   cfg.OnStartupProgress,
 	}
 	if s.diskAvailable == nil {
 		s.diskAvailable = filesystemAvailableBytes
+	}
+	if s.diskTotal == nil {
+		s.diskTotal = FilesystemTotalBytes
 	}
 	s.diskHealthy.Store(true)
 	if s.highBytes < cfg.MaxObjectBytes {
@@ -875,7 +889,8 @@ func (s *Store) reservePublicationLocked(ctx context.Context, incomingBytes int6
 			s.noteDiskFailure(err)
 			return fmt.Errorf("%w: stat filesystem: %v", ErrCapacity, err)
 		}
-		needed := s.physicalReserved + temporaryBytes
+		floor := s.minFreeBytesLocked()
+		needed := s.physicalReserved + temporaryBytes + floor
 		if available < needed {
 			shortfall := needed - available
 			target := s.used - shortfall
@@ -890,8 +905,9 @@ func (s *Store) reservePublicationLocked(ctx context.Context, incomingBytes int6
 				s.noteDiskFailure(err)
 				return fmt.Errorf("%w: stat filesystem after eviction: %v", ErrCapacity, err)
 			}
-			if available < s.physicalReserved+temporaryBytes {
-				return fmt.Errorf("%w: filesystem available=%d reserved=%d incoming=%d", ErrCapacity, available, s.physicalReserved, temporaryBytes)
+			if available < s.physicalReserved+temporaryBytes+floor {
+				return fmt.Errorf("%w: filesystem available=%d reserved=%d incoming=%d min_free=%d",
+					ErrCapacity, available, s.physicalReserved, temporaryBytes, floor)
 			}
 		}
 	}
@@ -899,6 +915,42 @@ func (s *Store) reservePublicationLocked(ctx context.Context, incomingBytes int6
 	s.physicalReserved += temporaryBytes
 	s.reservedEntries += incomingEntries
 	return nil
+}
+
+// minFreeBytesLocked is how much of the filesystem this cache will not take,
+// whatever its configured budget says: the larger of 2% of the filesystem and
+// 8 GiB. Every write path reaches the physical section above, so it applies in
+// every storage mode — a whole disk, a dedicated filesystem, or a directory
+// shared with the OS.
+//
+// The point is the failure that is left after every check on a dedicated claim
+// has been made and one of them has still been wrong. A cache that turns out to
+// be pointed at an OS filesystem evicts its own entries down to this line and
+// then refuses writes, which is a degraded cache; without it the same mistake
+// is a full root filesystem, which is a dead box. Cache data is disposable and
+// the object store is authoritative, so refusing is always the cheaper half.
+//
+// A filesystem too small to hold the absolute floor gets the fraction instead,
+// so a small test or development store is not simply unusable.
+func (s *Store) minFreeBytesLocked() int64 {
+	total, err := s.diskTotal(s.root)
+	if err != nil || total <= 0 {
+		// Nothing to take a fraction of. The absolute floor is the safe answer:
+		// a filesystem this cache cannot measure is not one it should fill.
+		return MinFreeAbsoluteBytes
+	}
+	fraction := total / MinFreeFilesystemDivisor
+	floor := fraction
+	if floor < MinFreeAbsoluteBytes {
+		floor = MinFreeAbsoluteBytes
+	}
+	// …but never more than half the filesystem, or a store smaller than the
+	// absolute floor could never accept a single object. Above 16 GiB — every
+	// real cache node — this never fires.
+	if floor > total/2 {
+		floor = fraction
+	}
+	return floor
 }
 
 // evictAndWaitLocked joins (or starts) the one on-demand background eviction
