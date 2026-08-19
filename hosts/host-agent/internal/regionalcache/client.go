@@ -3,6 +3,7 @@ package regionalcache
 import (
 	"bytes"
 	"context"
+	crand "crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"io"
 	"io/fs"
 	"math"
+	"math/rand"
 	"net/http"
 	"net/url"
 	"sort"
@@ -45,14 +47,25 @@ const (
 	// path refills L2 on the first miss.
 	defaultProducerWritesPerEndpoint = 8
 	defaultOpenAfter                 = 3
-	defaultOpenFor          = 30 * time.Second
-	defaultFillOpenFor      = 30 * time.Second
+	defaultOpenFor                   = 30 * time.Second
+	defaultFillOpenFor               = 30 * time.Second
 	// A node that refuses admission is busy, not broken. It answers with
 	// Retry-After: 1, so honour exactly that instead of standing the whole
 	// endpoint down for the full capacity window — a single refusal used to
 	// silence every fill for 30 s, turning a modest refusal rate into a far
 	// larger share of writes that were never even attempted.
 	defaultFillRefusalOpenFor = 1 * time.Second
+	// Every suppression window above is a fixed duration, and a fleet of hosts
+	// that all back off for exactly the same interval comes back at exactly the
+	// same instant. The node refuses the resulting wall, every host opens an
+	// identical window again, and the refuse/release sawtooth gets sharper with
+	// every host added — the classic synchronised-retry failure, arrived at
+	// without anyone configuring anything.
+	//
+	// Each window is therefore spread by +/-30% per client. This is a property
+	// of correct backoff, not a policy an operator should be tuning, so it is a
+	// build constant with no env var behind it.
+	windowJitterFraction = 0.3
 )
 
 // fillFailureClass separates "this endpoint is unhealthy" from "this endpoint
@@ -144,10 +157,14 @@ type Config struct {
 	// fills. A fill that cannot get in is dropped, not queued: it is best-effort
 	// work whose content is already authoritative in S3.
 	MaxConcurrentProducerWritesPerEndpoint int
-	OpenAfter                              int
-	OpenFor                       time.Duration
-	SlowThreshold                 time.Duration
-	HTTPClient                    *http.Client
+	// jitterSource replaces the per-client random source that spreads
+	// suppression windows. Unexported on purpose: it is a determinism hook for
+	// this package's tests, never an operator knob.
+	jitterSource  rand.Source
+	OpenAfter     int
+	OpenFor       time.Duration
+	SlowThreshold time.Duration
+	HTTPClient    *http.Client
 }
 
 type endpointState struct {
@@ -227,8 +244,10 @@ func (e *endpointState) fillSuccess() {
 
 // fillFailure opens the write-only suppression window sized to what actually
 // went wrong. openAfter is the same consecutive-failure threshold the read
-// circuit uses and applies only to the transport class.
-func (e *endpointState) fillFailure(now time.Time, class fillFailureClass, openAfter int) {
+// circuit uses and applies only to the transport class. window spreads each
+// nominal duration so a fleet does not retry in lockstep; see
+// windowJitterFraction.
+func (e *endpointState) fillFailure(now time.Time, class fillFailureClass, openAfter int, window func(time.Duration) time.Duration) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	switch class {
@@ -237,15 +256,46 @@ func (e *endpointState) fillFailure(now time.Time, class fillFailureClass, openA
 		// malformed object stop every unrelated write to a healthy endpoint.
 		return
 	case fillFailureCapacity:
-		e.fillOpenUntil = now.Add(defaultFillOpenFor)
+		e.fillOpenUntil = now.Add(window(defaultFillOpenFor))
 	case fillFailureAdmission:
-		e.fillOpenUntil = now.Add(defaultFillRefusalOpenFor)
+		e.fillOpenUntil = now.Add(window(defaultFillRefusalOpenFor))
 	default:
 		e.fillFailures++
 		if e.fillFailures >= openAfter {
-			e.fillOpenUntil = now.Add(defaultFillOpenFor)
+			e.fillOpenUntil = now.Add(window(defaultFillOpenFor))
 		}
 	}
+}
+
+// newWindowJitter returns a function that scales a nominal window by a uniform
+// factor in [1-windowJitterFraction, 1+windowJitterFraction]. The source is
+// per-client and never the math/rand global: a shared source would still be a
+// shared source, and tests need a stream they can pin.
+func newWindowJitter(src rand.Source) func(time.Duration) time.Duration {
+	r := rand.New(src)
+	var mu sync.Mutex
+	return func(d time.Duration) time.Duration {
+		if d <= 0 {
+			return d
+		}
+		mu.Lock()
+		f := r.Float64()
+		mu.Unlock()
+		return time.Duration(float64(d) * (1 - windowJitterFraction + 2*windowJitterFraction*f))
+	}
+}
+
+// randomJitterSeed draws from the OS so two hosts booted by the same automation
+// in the same second do not derive the same retry schedule — which is the exact
+// synchronisation the jitter exists to break. A failed draw falls back to the
+// clock rather than failing client construction: an unjittered window is the
+// behaviour that shipped before this, not a fault.
+func randomJitterSeed() int64 {
+	var b [8]byte
+	if _, err := crand.Read(b[:]); err != nil {
+		return time.Now().UnixNano()
+	}
+	return int64(binary.BigEndian.Uint64(b[:]))
 }
 
 func (e *endpointState) success() {
@@ -321,6 +371,9 @@ type Client struct {
 	openAfter      int
 	openFor        time.Duration
 	slowThreshold  time.Duration
+	// window spreads every circuit/suppression duration by windowJitterFraction
+	// so hosts that fail together do not recover together.
+	window func(time.Duration) time.Duration
 
 	verifyMu sync.RWMutex
 	verify   func(string, []byte) ([]byte, error)
@@ -397,6 +450,9 @@ func NewClient(cfg Config) (*Client, error) {
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = &http.Client{}
 	}
+	if cfg.jitterSource == nil {
+		cfg.jitterSource = rand.NewSource(randomJitterSeed())
+	}
 
 	states := make([]*endpointState, 0, len(cfg.Endpoints))
 	seen := make(map[string]struct{}, len(cfg.Endpoints))
@@ -445,6 +501,7 @@ func NewClient(cfg Config) (*Client, error) {
 		openAfter:      cfg.OpenAfter,
 		openFor:        cfg.OpenFor,
 		slowThreshold:  cfg.SlowThreshold,
+		window:         newWindowJitter(cfg.jitterSource),
 		ctx:            ctx,
 		cancel:         cancel,
 		fills:          make(chan fillRequest, cfg.FillQueue),
@@ -558,14 +615,14 @@ func (c *Client) GetVerified(ctx context.Context, sha string) ([]byte, []byte, e
 		case err == nil && status == http.StatusOK:
 			verifiedPlaintext, verr := c.verifyBlob(sha, blob)
 			if verr != nil {
-				ep.failure(time.Now(), c.openAfter, c.openFor)
+				ep.failure(time.Now(), c.openAfter, c.window(c.openFor))
 				c.metrics.errs.Add(1)
 				c.metrics.corruptions.Add(1)
 				lastErr = fmt.Errorf("cache endpoint returned corrupt chunk: %w", verr)
 				continue
 			}
 			if time.Since(started) > c.slowThreshold {
-				ep.failure(time.Now(), c.openAfter, c.openFor)
+				ep.failure(time.Now(), c.openAfter, c.window(c.openFor))
 				c.metrics.slowResponses.Add(1)
 			} else {
 				ep.success()
@@ -578,7 +635,7 @@ func (c *Client) GetVerified(ctx context.Context, sha string) ([]byte, []byte, e
 			c.metrics.misses.Add(1)
 			lastErr = ErrMiss
 		default:
-			ep.failure(time.Now(), c.openAfter, c.openFor)
+			ep.failure(time.Now(), c.openAfter, c.window(c.openFor))
 			c.metrics.errs.Add(1)
 			if err != nil {
 				lastErr = err
@@ -784,13 +841,13 @@ func (c *Client) putOne(parent context.Context, fill fillRequest, timeout time.D
 	req.ContentLength = int64(len(fill.blob))
 	resp, err := ep.client(c.http).Do(req)
 	if err != nil {
-		ep.fillFailure(time.Now(), fillFailureTransport, c.openAfter)
+		ep.fillFailure(time.Now(), fillFailureTransport, c.openAfter, c.window)
 		return err
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusNoContent {
-		ep.fillFailure(time.Now(), classifyFillStatus(resp.StatusCode), c.openAfter)
+		ep.fillFailure(time.Now(), classifyFillStatus(resp.StatusCode), c.openAfter, c.window)
 		return fmt.Errorf("cache fill returned status %d", resp.StatusCode)
 	}
 	ep.fillSuccess()
