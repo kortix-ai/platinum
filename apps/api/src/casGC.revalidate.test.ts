@@ -22,7 +22,7 @@
 // hours-long LIST window), and a revalidation that cannot answer STOPS the run.
 
 import { test, expect, describe } from 'bun:test';
-import { quarantineInBatches } from './casGC';
+import { quarantineInBatches, isNewReference } from './casGC';
 
 const SHA = (n: number) => n.toString(16).padStart(64, '0');
 const keysFor = (shas: string[]) => shas.map((s) => `local/chunks/${s.slice(0, 2)}/${s}`);
@@ -150,5 +150,46 @@ describe('the live set is re-asked while the sweep runs', () => {
     });
     expect(revals).toBe(0);
     expect(r.moved).toBe(0);
+  });
+});
+
+// ── isNewReference ──────────────────────────────────────────────────────────
+//
+// The four lines the revalidation's correctness reduces to. A false "seen" is
+// the data-loss answer: the sweep keeps deleting chunks a manifest started
+// referencing while it ran.
+
+describe('deciding whether a manifest must be re-read', () => {
+  const seen = () => new Map<string, number | null>([
+    ['tpl/a/manifest.json', null],
+    ['vms/s/rootfs.manifest', 1000],
+  ]);
+  const tpl = (key: string) => ({ key, kind: 'template' as const, publishedAt: null });
+  const snap = (key: string, publishedAt: number | null) => ({ key, kind: 'snap' as const, publishedAt });
+
+  test('a key never read is new, both kinds', () => {
+    expect(isNewReference(tpl('tpl/NEW/manifest.json'), seen())).toBe(true);
+    expect(isNewReference(snap('vms/NEW/rootfs.manifest', 1), seen())).toBe(true);
+  });
+
+  test('a template already read is never re-read', () => {
+    // Written once per id; a rebuild mints a new id. Re-reading all 1,642 of
+    // prod's templates on every batch would be ~1.1 M pointless GETs a night.
+    expect(isNewReference(tpl('tpl/a/manifest.json'), seen())).toBe(false);
+  });
+
+  test('THE FAILURE: a snapshot republished at the SAME key is new', () => {
+    // The case a key-set diff cannot see, and it fails toward deleting data.
+    expect(isNewReference(snap('vms/s/rootfs.manifest', 2000), seen())).toBe(true);
+  });
+
+  test('a snapshot at the same key and the same instant is not re-read', () => {
+    expect(isNewReference(snap('vms/s/rootfs.manifest', 1000), seen())).toBe(false);
+  });
+
+  test('a snapshot with NO publish stamp is always re-read', () => {
+    // Cannot be proven unchanged, so it is not assumed unchanged. Free in
+    // practice: prod has 3,001 snap rows and zero without the stamp.
+    expect(isNewReference(snap('vms/s/rootfs.manifest', null), seen())).toBe(true);
   });
 });

@@ -442,7 +442,16 @@ export async function readManifestText(client: any, key: string): Promise<string
 // Templates are written once per id (a rebuild mints a new id and renames the
 // old row `__deleted_`), so for them a new key IS the new reference and this
 // stays null.
-export type LiveManifest = { bucket: string | null; key: string; pinLocal: boolean; publishedAt: number | null };
+export type LiveManifest = {
+  bucket: string | null; key: string; pinLocal: boolean;
+  // 'template' is written ONCE per id — a rebuild mints a new id and renames
+  // the old row `__deleted_` — so for it the key IS the identity and a key
+  // the sweep has already read cannot have changed underneath it. 'snap' can
+  // be republished at a key that is already in the set, which is why it needs
+  // a timestamp and the template does not.
+  kind: 'template' | 'snap';
+  publishedAt: number | null;
+};
 
 export async function liveManifestKeys(): Promise<LiveManifest[]> {
   // Region-scoped. A template built in another region has its manifest in THAT
@@ -482,7 +491,7 @@ export async function liveManifestKeys(): Promise<LiveManifest[]> {
        AND (${dcs === null} OR region IS NULL OR region = ''
             OR region = ANY(${dcs ?? []}::text[]))`) as any[];
   const out: LiveManifest[] = [];
-  for (const t of tpls) out.push({ bucket: null, key: t.key, pinLocal: true, publishedAt: null });
+  for (const t of tpls) out.push({ bucket: null, key: t.key, pinLocal: true, kind: 'template', publishedAt: null });
   for (const s of snaps) {
     const pinLocal = s.pin_local !== false;
     // An unparseable/absent timestamp becomes null, which the revalidation
@@ -490,10 +499,40 @@ export async function liveManifestKeys(): Promise<LiveManifest[]> {
     // manifest costs one GET; under-reading it deletes data.
     const at = s.published_at ? new Date(s.published_at).getTime() : NaN;
     const publishedAt = Number.isFinite(at) ? at : null;
-    if (s.rootfs) out.push({ bucket: s.bucket ?? null, key: s.rootfs, pinLocal, publishedAt });
-    if (s.mem) out.push({ bucket: s.bucket ?? null, key: s.mem, pinLocal, publishedAt });
+    if (s.rootfs) out.push({ bucket: s.bucket ?? null, key: s.rootfs, pinLocal, kind: 'snap', publishedAt });
+    if (s.mem) out.push({ bucket: s.bucket ?? null, key: s.mem, pinLocal, kind: 'snap', publishedAt });
   }
   return out;
+}
+
+/**
+ * Must phase 4 re-read this manifest, or are its SHAs already in the live set?
+ *
+ * Pure, and separate from the closure that uses it, because it is the whole
+ * correctness of the revalidation in four lines and both of its answers are
+ * expensive to get wrong: a false "new" re-reads a manifest for nothing (one
+ * GET), a false "seen" leaves the sweep deleting chunks something started
+ * referencing while it ran.
+ *
+ * A template is identified by its key — written once per id, a rebuild mints a
+ * new id — so a key already read cannot have changed underneath us.
+ *
+ * A snapshot can be republished AT A KEY ALREADY IN THE SET. Current agents
+ * write generation-unique snap keys, but the fleet rolls independently and an
+ * older agent rewriting a stable key must not become invisible, so the answer
+ * comes from `snap_refs_uploaded_at` rather than from the key. If that stamp is
+ * missing we cannot prove anything and re-read: prod carries zero such rows
+ * (3,001 snap rows, 0 null, measured 2026-08-19), so the safe answer is also
+ * the free one.
+ */
+export function isNewReference(
+  m: { key: string; kind: 'template' | 'snap'; publishedAt: number | null },
+  ingested: Map<string, number | null>,
+): boolean {
+  if (!ingested.has(m.key)) return true;
+  if (m.kind === 'template') return false;
+  if (m.publishedAt === null) return true;
+  return ingested.get(m.key) !== m.publishedAt;
 }
 
 const transientS3Err = (msg: string) =>
@@ -1202,10 +1241,7 @@ async function runCasChunkGcInner(opts: { dryRun: boolean }, t0: number): Promis
       for (const m of now) {
         // Not ours to read and not ours to protect — same reasoning as phase 2.
         if (m.bucket && m.bucket !== cfg.bucket) continue;
-        // Seen at the same publish instant => the SHAs are already in `live`.
-        // A null publishedAt on a key we have read is a template, which is
-        // written once per id; a null on a key we have NOT read is new.
-        if (ingestedAt.has(m.key) && ingestedAt.get(m.key) === m.publishedAt) continue;
+        if (!isNewReference(m, ingestedAt)) continue;
         // Any failure here THROWS, which stops the run. A manifest we could not
         // read may reference any orphan in this list.
         const chunks = JSON.parse(await readManifestText(clientFor(m.bucket), m.key))?.chunks;
