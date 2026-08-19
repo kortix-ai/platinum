@@ -230,6 +230,13 @@ echo "▶ installing control-plane dependencies from frozen lockfile"
 echo "✓ control-plane auth runtime dependencies load"
 
 # Patch /etc/platinum.env: set or update PT_SOURCE_VERSION.
+#
+# Remember what is ACTUALLY running first. cp-swap.sh reads PT_SOURCE_VERSION to
+# know which version to health-gate the new colour on, so the stamp has to be
+# written BEFORE the swap — but the swap can REFUSE (a cas-gc sweep is running),
+# and then the old binary keeps serving while the file claims the new version.
+# See the restore below the swap.
+PREV_SOURCE_VERSION=\$(grep -oE '^PT_SOURCE_VERSION=.*' /etc/platinum.env | head -1 | cut -d= -f2- || true)
 sed -i '/^PT_SOURCE_VERSION=/d' /etc/platinum.env
 echo "PT_SOURCE_VERSION=$VERSION" >> /etc/platinum.env
 # The set of agent shas that are current for this tree (see HOST_VERSIONS above).
@@ -377,7 +384,31 @@ for migration in /opt/platinum/apps/api/migrations/*.sql; do
   "\${PT_PSQL[@]}" -v ON_ERROR_STOP=1 -f "\$migration"
 done
 
-bash /opt/platinum/infra/cp-swap.sh
+# THE STAMP MUST NOT OUTLIVE A SWAP THAT DID NOT HAPPEN.
+#
+# cp-swap refuses when a cas-gc sweep holds the leader lease (infra/cp-swap.sh,
+# added after the sweep was killed by a deploy twice). Under `set -euo pipefail`
+# that refusal ended this script right here, with PT_SOURCE_VERSION already
+# rewritten above — so /etc/platinum.env named a version that nothing was
+# running, and every check that reads that file reported the deploy as landed.
+#
+# MEASURED, prod 2026-08-19: a deploy of git:4d6b47050361 was refused at 10:10:09
+# ("a cas-gc sweep is RUNNING and this swap would kill it"). The guard did its
+# job. But for the next 8 minutes /etc/platinum.env read PT_SOURCE_VERSION=
+# git:4d6b47050361 while pid 608664 — git:b47734cbf03c, up since 01:44Z — served
+# every request. The refusal was correct AND invisible.
+#
+# The running version is not a guess: each colour serves it on its private health
+# port ({"status":"ok","version":"git:..."}), which is what cp-swap gates on. This
+# only stops the FILE from disagreeing with it.
+if ! bash /opt/platinum/infra/cp-swap.sh; then
+  sed -i '/^PT_SOURCE_VERSION=/d' /etc/platinum.env
+  if [ -n "\$PREV_SOURCE_VERSION" ]; then
+    echo "PT_SOURCE_VERSION=\$PREV_SOURCE_VERSION" >> /etc/platinum.env
+  fi
+  echo "✗ deploy: cp-swap did not swap — PT_SOURCE_VERSION restored to \${PREV_SOURCE_VERSION:-<unset>} (still serving)"
+  exit 1
+fi
 EOF
 ok "deployed $VERSION to $CP_HOST"
 done
