@@ -16,7 +16,7 @@ import { db } from '../db/client';
 import { sandboxes, templates, hosts, snapshots, volumes, sandboxIdempotencyKeys } from '../db/schema';
 import { canonicalJson, sha256hex, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { audit as writeAudit } from '../audit';
-import { desc, inArray, ne, or } from 'drizzle-orm';
+import { desc, inArray, ne, or, getTableColumns } from 'drizzle-orm';
 import { mintHmacToken } from '../hmac';
 import { execInvm, statFile, listDir, deletePath, mkdir, readFile, readFileRange, writeFile, shareRequest, probeReadinessInvm } from '../invmAgent';
 import {
@@ -216,6 +216,43 @@ export async function freshenReadinessIfPending<T extends Record<string, any>>(s
   `).catch(() => {});
   return { ...sbx, metadata: { ...((sbx as any).metadata ?? {}), agent } } as T;
 }
+
+// Every column of `sandboxes` EXCEPT env_vars — the projection both list
+// endpoints use.
+//
+// env_vars is the sandbox's environment: customer API keys, tokens, connection
+// strings. It averages 12 kB per row and is 98% of the row's bytes (measured
+// prod 2026-08-19: avg row 12 kB, avg env_vars 12 kB, avg metadata 598 B). A
+// default page is 50 rows, so `SELECT *` made one list call serialise 683 kB
+// of which 653 kB was environment variables.
+//
+// NOBODY READS IT FROM A LIST. The SDK declares envVars on CreateSandboxOptions
+// (an INPUT), and SandboxState — the type list() actually returns — has no such
+// field. It was shipped because the query said `db.select()` and the column
+// happened to exist.
+//
+// WHAT IT COST, measured prod 2026-08-19. GET /v1/sandboxes runs at 570→2241
+// calls/hour (4x in 12 h, all bare, all defaulting to 50 rows) and bursts to
+// 145/min. At 683 kB a call that burst is 99 MB/min of Buffer churn, and the
+// control plane's [mem] line reported growth=139MB/min with external=2.11 GB
+// against heapTotal=0.07 GB — i.e. essentially all of it outside the JS heap,
+// which is where serialised response bodies live. rss crossed the 3.00 GB
+// handover line at 01:05:16Z and the CP performed a blue-green handover whose
+// own log says: "THIS DOES NOT FIX THE LEAK ... A RISING count here is the leak
+// getting worse and is the signal to escalate."
+//
+// Dropping the column takes the page from 683 kB to ~30 kB.
+//
+// SAME SHAPE AS #666, which stopped the admin list endpoints shipping
+// host_commands.payload after 66.9% of polls were found carrying live tokens.
+// Same defect, different table: a list query that selects everything, on a
+// table with one sensitive fat column.
+//
+// getTableColumns rather than a hand-written allowlist ON PURPOSE: an allowlist
+// silently drops any column added later, so a new field would go missing from
+// list responses with nothing failing. This way the default is "included" and
+// only env_vars is named.
+export const { envVars: _omitEnvVars, ...SANDBOX_LIST_COLUMNS } = getTableColumns(sandboxes);
 
 const withPublicRegion = <T extends { region?: string | null }>(s: T): T & { datacenter: string | null; agent_ready: boolean | null; runtime_ready: boolean | null; runtime_reason: string | null } => {
   const rr = deriveRuntimeReadiness(s as any);
@@ -2737,7 +2774,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // them only when explicitly asking for cross-org.
       adminCrossOrg ? sqlExpr`true` : sqlExpr`org_id != ${BUILDER_ORG_ID}`,
     );
-    const rows = await db.select().from(sandboxes).where(where).orderBy(desc(sandboxes.createdAt)).limit(limit).offset(offset);
+    const rows = await db.select(SANDBOX_LIST_COLUMNS).from(sandboxes).where(where).orderBy(desc(sandboxes.createdAt)).limit(limit).offset(offset);
     // Inline-resolve template name for the UI (avoids a separate round-trip per
     // page render). Bounded to the page (≤200 rows) so a single batched select
     // is fine.
@@ -2766,7 +2803,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     const limit  = Math.min(Math.max(Number.parseInt(c.req.query('limit')  ?? '50') || 50, 1), 200);
     const offset = Math.max(Number.parseInt(c.req.query('offset') ?? '0') || 0, 0);
-    const rows = await db.select().from(sandboxes)
+    const rows = await db.select(SANDBOX_LIST_COLUMNS).from(sandboxes)
       .where(and(
         eq(sandboxes.parentId, id),
         eq(sandboxes.orgId, sbx.orgId),
