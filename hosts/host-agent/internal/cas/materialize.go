@@ -1163,9 +1163,17 @@ func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string,
 	// than permanent. The judgement CAN be wrong — the live set is computed
 	// before the delete phase, and a build or stop-snapshot that dedups onto a
 	// chunk mid-sweep publishes a manifest referencing something already on the
-	// way out. For the writer that is self-healing (its dedup HEAD misses and it
-	// re-uploads), but a reader holding such a manifest has nothing to re-upload
-	// from. Looking in the trash is what makes it whole.
+	// way out.
+	//
+	// This used to say the writer self-heals, "its dedup HEAD misses and it
+	// re-uploads". That only describes a writer whose HEAD lands AFTER the move.
+	// The common ordering is the other one: the writer HEAD-HITS a chunk already
+	// classified and about to move, skips its upload, and publishes a manifest
+	// owning nothing — and because a HEAD does not move LastModified, the 48 h
+	// freshness cutoff protected that re-reference not at all. Prod 2026-08-19:
+	// 27,866 of 27,875 quarantined-but-referenced SHAs had no live copy left; the
+	// "writer re-uploads" rescue reached 9 of them, 0.03%. This branch is not a
+	// belt beside a working brace. For half of prod's templates it IS the brace.
 	//
 	// Deliberately after the retry loop: this is the rare path, and a chunk that
 	// is merely slow to fetch must not be served from quarantine while the live
@@ -1175,6 +1183,20 @@ func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string,
 	if blob, terr := m.s3GetChunkBlob(ctx, bucket, trashKey); terr == nil {
 		if data, derr := m.decodeVerifyCache(blob, sha, expectedLen, localPath); derr == nil {
 			log.Printf("[cas] chunk %s served from quarantine (%s) — it was swept while still referenced", sha, trashKey)
+			// Put it back. Every precondition for doing so is already proven at
+			// this line and nowhere else: the chunk is REFERENCED (a live manifest
+			// is being materialized from it right now), and the bytes are VERIFIED
+			// (decodeVerifyCache just checked them against sha). The restored
+			// object lands with a fresh LastModified, so the sweep's 48 h window
+			// covers it from here on.
+			//
+			// Without this, a chunk that lost its live copy stays dependent on the
+			// trash FOREVER — every future spawn takes the same slow path, and the
+			// day anything reclaims chunks-trash/ they all become unbootable at
+			// once. With it, each residual race is a one-time event, and the
+			// existing 27,866-chunk backlog drains lazily as those templates get
+			// used.
+			restoreFromQuarantine(m.mc, bucket, trashKey, key, sha)
 			// Reported, not just logged. Reaching here proves the sweep's live
 			// set was wrong about a chunk somebody still needs, and the only
 			// reason this was survivable is that this host happens to run a
@@ -1182,6 +1204,11 @@ func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string,
 			// same event is a failed materialize with no explanation. It is
 			// also the one signal that tells an operator a sweep is
 			// misclassifying BEFORE the trash is ever reclaimed.
+			//
+			// KEPT despite the restore above, deliberately. The restore repairs the
+			// damage; it does not make the sweep stop misclassifying. This alert's
+			// rate is the only measurement of whether the writer-side fix worked,
+			// and it must fall to zero on its own rather than be silenced.
 			reportQuarantineHit(sha, trashKey)
 			return data, ChunkSourceTrash, nil
 		} else {
@@ -1193,6 +1220,60 @@ func (m *Materializer) fetchChunkLeader(ctx context.Context, bucket, sha string,
 		}
 	}
 	return nil, ChunkSourceS3, fmt.Errorf("chunk fetch (key=%s) after retry: %w", key, lastErr)
+}
+
+// quarantineRestoreTimeout bounds one restore copy. Server-side, 1 MiB, no
+// payload crosses this host — generous enough that a throttled endpoint still
+// completes, short enough that a wedged one releases the slot.
+const quarantineRestoreTimeout = 30 * time.Second
+
+// quarantineRestoreSlots bounds how many restore copies this host has in flight.
+//
+// The fan-out is the reason: a memory manifest is 40,960 chunks, and a snapshot
+// taken across a bad sweep can have every one of them quarantined. Spawning a
+// goroutine per hit would answer a storage-side incident by opening forty
+// thousand connections to the storage that is already unhappy. Acquisition is
+// NON-BLOCKING — when the slots are full the restore is skipped rather than
+// queued, because it is pure repair: the caller already has its verified bytes,
+// and the next materialize of the same chunk gets another chance. A repair that
+// can wait must never be allowed to make the incident worse.
+var quarantineRestoreSlots = make(chan struct{}, 8)
+
+// restoreFromQuarantine copies a verified quarantined chunk back into the live
+// chunks/ namespace, server-side.
+//
+// STRICTLY BEST-EFFORT, and asynchronous for that reason: it runs after the
+// caller already holds verified bytes, so there is no outcome it can improve for
+// this materialize and no failure of it that should be visible to one. A spawn
+// must not pay a round-trip, let alone fail, for a repair. The detached context
+// is deliberate — the fetch's ctx is cancelled the moment the materialize
+// finishes, which is exactly when this work would otherwise be killed.
+//
+// Idempotent by construction: content-addressed key, identical bytes. Two hosts
+// restoring the same chunk concurrently write the same object.
+func restoreFromQuarantine(mc *minio.Client, bucket, trashKey, liveKey, sha string) {
+	if mc == nil {
+		return
+	}
+	select {
+	case quarantineRestoreSlots <- struct{}{}:
+	default:
+		return
+	}
+	go func() {
+		defer func() { <-quarantineRestoreSlots }()
+		ctx, cancel := context.WithTimeout(context.Background(), quarantineRestoreTimeout)
+		defer cancel()
+		if _, err := mc.CopyObject(ctx,
+			minio.CopyDestOptions{Bucket: bucket, Object: liveKey},
+			minio.CopySrcOptions{Bucket: bucket, Object: trashKey}); err != nil {
+			// Logged, not reported: reportQuarantineHit already raised the alert
+			// that matters, and a failed repair is not a second incident.
+			log.Printf("[cas] chunk %s could not be restored from quarantine to %s: %v", sha, liveKey, err)
+			return
+		}
+		log.Printf("[cas] chunk %s restored from quarantine to %s — the live copy is back", sha, liveKey)
+	}()
 }
 
 // acceptVerifiedCache completes the manifest-specific checks after the cache
