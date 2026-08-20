@@ -357,4 +357,35 @@ describe('cache-node capacity raise', () => {
     const [unknown] = await pg!`SELECT metadata FROM cache_nodes WHERE id = ${nodeId}`;
     expect(unknown.metadata.filesystem_free_inodes).toBe(0);
   });
+
+  dbTest('three faulted beats depool the node and three clean ones bring it back', async () => {
+    const { nodeId, nodeAuth } = await enrollNode();
+    const depooled = async (): Promise<boolean> => {
+      const [row] = await pg!`SELECT metadata FROM cache_nodes WHERE id = ${nodeId}`;
+      return row.metadata.topology_depooled === true;
+    };
+
+    // A node that has never said anything about its disk is pooled.
+    expect((await reportTelemetry(nodeId, nodeAuth)).status).toBe(200);
+    expect(await depooled()).toBe(false);
+
+    // One and two faults are not enough — disk_healthy flips on a single EIO.
+    expect((await reportTelemetry(nodeId, nodeAuth, { disk_healthy: false })).status).toBe(200);
+    expect(await depooled()).toBe(false);
+    expect((await reportTelemetry(nodeId, nodeAuth, { disk_healthy: false })).status).toBe(200);
+    expect(await depooled()).toBe(false);
+
+    expect((await reportTelemetry(nodeId, nodeAuth, { disk_healthy: false })).status).toBe(200);
+    expect(await depooled()).toBe(true);
+    const [reason] = await pg!`SELECT metadata FROM cache_nodes WHERE id = ${nodeId}`;
+    expect(reason.metadata.depool_reason).toBe('disk_unhealthy');
+
+    // And back, on the same three-beat terms in the other direction.
+    for (let i = 0; i < 2; i++) {
+      expect((await reportTelemetry(nodeId, nodeAuth, { disk_healthy: true })).status).toBe(200);
+      expect(await depooled()).toBe(true);
+    }
+    expect((await reportTelemetry(nodeId, nodeAuth, { disk_healthy: true })).status).toBe(200);
+    expect(await depooled()).toBe(false);
+  });
 });

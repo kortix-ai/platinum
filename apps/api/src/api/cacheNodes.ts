@@ -25,6 +25,7 @@ import { audit } from '../audit';
 import { authCacheKey, evict } from '../authCache';
 import { clientIpFromHeaders } from '../rateLimit';
 import { CACHE_GRANT_PURPOSE, cacheGrantPublicKeys } from '../cacheGrant';
+import { cacheNodeDepoolDecision } from '../cacheTopology';
 
 const TOKEN_TTL_S = 24 * 60 * 60;
 const TOKEN_MAX_TTL_S = 7 * 24 * 60 * 60;
@@ -1144,6 +1145,10 @@ const HeartbeatBody = z.object({
   // because the filesystem could not hold one file per configured entry. The
   // node is healthy and serving; it is simply smaller than it was asked to be.
   index_limited_by: z.string().trim().max(64).optional(),
+  // Set by a node whose storage guard could not re-prove its filesystem after
+  // a boot. Recorded here and folded into the depool decision below; the agent
+  // that writes it ships separately.
+  storage_guard_error: z.string().max(500).optional(),
   // A node-side refusal to serve that no control-plane serve_data can lift —
   // today, a byte budget larger than the filesystem holding it. The node keeps
   // heartbeating with it set on purpose: refusing AND going quiet is
@@ -1498,8 +1503,8 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
     if (!grantIdentity) {
       return c.json({ error: 'cache data-plane grant signer is unavailable' }, 503);
     }
-    const [current] = await db.select({ capacityBytes: cacheNodes.capacityBytes }).from(cacheNodes)
-      .where(eq(cacheNodes.id, id)).limit(1);
+    const [current] = await db.select({ capacityBytes: cacheNodes.capacityBytes, metadata: cacheNodes.metadata })
+      .from(cacheNodes).where(eq(cacheNodes.id, id)).limit(1);
     if (!current) return c.json({ error: 'cache node is not registered' }, 404);
     if (body.used_bytes > current.capacityBytes) {
       return c.json({ error: 'used_bytes cannot exceed the node capacity_bytes' }, 400);
@@ -1521,7 +1526,16 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
       ...(body.filesystem_total_inodes !== undefined ? { filesystem_total_inodes: body.filesystem_total_inodes } : {}),
       ...(body.min_free_bytes !== undefined ? { min_free_bytes: body.min_free_bytes } : {}),
       ...(body.index_limited_by !== undefined ? { index_limited_by: body.index_limited_by } : {}),
+      ...(body.storage_guard_error !== undefined ? { storage_guard_error: body.storage_guard_error } : {}),
       ...(body.serve_refusal !== undefined ? { serve_refusal: body.serve_refusal } : {}),
+      // The depool decision. Folded in here, on the beat that produced it, so
+      // the counters and the flag can never disagree with the fault fields
+      // beside them.
+      ...cacheNodeDepoolDecision(current.metadata as Record<string, unknown> | null, {
+        diskHealthy: body.disk_healthy,
+        storageGuardError: body.storage_guard_error,
+        serveRefusal: body.serve_refusal,
+      }),
       ...(body.startup_scan_seconds !== undefined ? { startup_scan_seconds: body.startup_scan_seconds } : {}),
       ...(body.physical_reserved_bytes !== undefined ? { physical_reserved_bytes: body.physical_reserved_bytes } : {}),
       ...(body.disk_healthy !== undefined ? { disk_healthy: body.disk_healthy } : {}),
