@@ -354,6 +354,18 @@ derive_memory_limits() {
   [ "$INDEX_MEMORY_BYTES" -le "$MAX_INDEX_MEMORY_BYTES" ] || INDEX_MEMORY_BYTES=$MAX_INDEX_MEMORY_BYTES
   MAX_INDEX_ENTRIES=$((INDEX_MEMORY_BYTES / INDEX_BYTES_PER_ENTRY))
   [ "$MAX_INDEX_ENTRIES" -le "$MAX_INDEX_ENTRIES_HARD" ] || MAX_INDEX_ENTRIES=$MAX_INDEX_ENTRIES_HARD
+  # A tiny loop-backed array cannot have the inode table of a multi-terabyte
+  # cache. This override exists solely for infra/test/loop-md-rig.sh; phase 2
+  # accepts it only behind that same explicit loop-member test door.
+  if [ -n "${PT_CACHE_TEST_MAX_INDEX_ENTRIES:-}" ]; then
+    [ "${PT_CACHE_INSTALL_ALLOW_LOOP_MEMBERS:-0}" = 1 ] \
+      || die 'PT_CACHE_TEST_MAX_INDEX_ENTRIES is permitted only with PT_CACHE_INSTALL_ALLOW_LOOP_MEMBERS=1'
+    [[ "$PT_CACHE_TEST_MAX_INDEX_ENTRIES" =~ ^[1-9][0-9]*$ ]] \
+      && [ "$PT_CACHE_TEST_MAX_INDEX_ENTRIES" -le "$MAX_INDEX_ENTRIES_HARD" ] \
+      || die "PT_CACHE_TEST_MAX_INDEX_ENTRIES must be between 1 and $MAX_INDEX_ENTRIES_HARD"
+    MAX_INDEX_ENTRIES=$PT_CACHE_TEST_MAX_INDEX_ENTRIES
+    INDEX_MEMORY_BYTES=$((MAX_INDEX_ENTRIES * INDEX_BYTES_PER_ENTRY))
+  fi
 
   # Leave a bounded runtime envelope for TLS, request bodies, verification,
   # heartbeat state, and the Go runtime in addition to the index estimate.
@@ -1596,6 +1608,9 @@ EOF
   if [ "${PT_CACHE_INSTALL_ALLOW_LOOP_MEMBERS:-0}" = 1 ]; then
     log 'WARNING: PT_CACHE_INSTALL_ALLOW_LOOP_MEMBERS=1 is being carried into phase 2. TEST RIGS ONLY.'
     printf '%s\n' 'PT_CACHE_INSTALL_ALLOW_LOOP_MEMBERS=1' >> "$env_temp"
+    if [ -n "${PT_CACHE_TEST_MAX_INDEX_ENTRIES:-}" ]; then
+      printf 'PT_CACHE_TEST_MAX_INDEX_ENTRIES=%s\n' "$PT_CACHE_TEST_MAX_INDEX_ENTRIES" >> "$env_temp"
+    fi
   fi
   install -m 0644 -o root -g root "$env_temp" "$ENROLL_ENV_DEST"
 }

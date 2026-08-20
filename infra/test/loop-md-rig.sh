@@ -98,6 +98,7 @@ BREAK_ARRAY=0
 CAPACITY_GIB=''
 SCENARIO=happy
 FS_LABEL=ptcache
+TEST_LOOPBACK_ADDRESS=''
 
 die() { printf 'loop-md-rig: %s\n' "$*" >&2; exit 1; }
 log() { printf 'loop-md-rig: %s\n' "$*"; }
@@ -112,6 +113,7 @@ while [ "$#" -gt 0 ]; do
     --level) RAID_LEVEL="$2"; shift 2 ;;
     --capacity-gib) CAPACITY_GIB="$2"; shift 2 ;;
     --scenario) SCENARIO="$2"; shift 2 ;;
+    --test-loopback-address) TEST_LOOPBACK_ADDRESS="$2"; shift 2 ;;
     # The two spellings the plan names these by, kept as aliases so the
     # scenario list and the plan read the same.
     --m1-check) SCENARIO=m1; shift ;;
@@ -127,7 +129,7 @@ done
 
 [ "$(id -u)" -eq 0 ] || die 'must run as root: it creates loop devices, an md array, and systemd units'
 [ "$(uname -s)" = Linux ] || die 'Linux only — this drives losetup, mdadm and systemd'
-for cmd in losetup mdadm fallocate python3 curl systemctl findmnt lsblk stat blkid \
+for cmd in losetup mdadm fallocate python3 curl systemctl findmnt lsblk stat blkid ip \
            runuser journalctl mountpoint udevadm mkfs.ext4 awk du; do
   command -v "$cmd" >/dev/null 2>&1 || die "missing required command: $cmd"
 done
@@ -139,6 +141,21 @@ esac
 
 fail=0
 check() { if eval "$2"; then log "OK   $1"; else log "FAIL $1"; fail=1; fi; }
+
+# Do not put `journalctl | grep -q` inside check(): with pipefail enabled,
+# grep's early success closes the pipe and journalctl can return SIGPIPE. That
+# turns a passing assertion into a false failure. Materialise the bounded
+# journal first, then search a regular file.
+journal_has() {
+  local unit="$1" pattern="$2"; shift 2
+  local out="$RIG_DIR/journal-${unit//[^A-Za-z0-9_.-]/_}.log"
+  # Unit names are reused between rig runs.  Searching a fixed `-n 200`
+  # window therefore turns an earlier, deliberately-refusing run into a false
+  # failure of this healthy one.  The rig owns this timestamp, so scope every
+  # normal assertion to this invocation.
+  journalctl -u "$unit" --since "$(cat "$RIG_DIR/journal-since")" --no-pager "$@" > "$out" 2>/dev/null || return 1
+  grep -qiE "$pattern" "$out"
+}
 
 # ── teardown ───────────────────────────────────────────────────────────────
 # Ordered the only way that works: stop the services holding the filesystem,
@@ -169,6 +186,14 @@ teardown() {
   # leaving it would not wedge a boot, but leaving it is still litter.
   if [ -f "$RIG_DIR/fs-uuid" ] && [ -f /etc/fstab ]; then
     sed -i "\#UUID=$(cat "$RIG_DIR/fs-uuid")#d" /etc/fstab || true
+  fi
+  # Some external dev boxes have neither Tailscale nor RFC1918 addresses.
+  # This rig-only alias lets the real inventory/approval path exercise the
+  # private-endpoint contract without making a public cache listener valid.
+  if [ -f "$RIG_DIR/test-loopback-address" ]; then
+    read -r test_address test_interface < "$RIG_DIR/test-loopback-address" || true
+    [ -n "${test_interface:-}" ] || test_interface=lo
+    ip addr del "$test_address/32" dev "$test_interface" 2>/dev/null || true
   fi
   rm -rf "$RIG_DIR"
   rm -f /etc/platinum/cache-enroll-token /etc/platinum/cache-enroll.env
@@ -206,7 +231,7 @@ assert_node_is_healthy() {
   check 'the agent was told which filesystem to re-prove' \
     'grep -qx "PT_CACHE_STORAGE_GUARD_MOUNT=/var/platinum/cache" /etc/platinum/cache-agent.env'
   check 'the agent is not refusing to serve' \
-    '! journalctl -u platinum-cache-agent --no-pager -n 200 | grep -q "refusing to serve"'
+    '! journal_has platinum-cache-agent "refusing to serve" -n 200'
   check 'the agent is active' \
     'systemctl is-active --quiet platinum-cache-agent.service'
   # The companion alert unit exists and is enabled, but must NOT have run: the
@@ -238,8 +263,8 @@ if [ "$REBOOT_CHECK" -eq 1 ]; then
       '[ "$(systemctl is-failed platinum-cache-agent.service 2>/dev/null || true)" != failed ]'
     check 'the mount-missing alert unit RAN' \
       '[ -n "$(systemctl show -p ExecMainStartTimestamp --value platinum-cache-mount-missing.service)" ]'
-    check 'the mount-missing alert reached its alert script' \
-      'journalctl -u platinum-cache-mount-missing --no-pager | grep -qiE "cache-mount-missing|Started|Finished"'
+  check 'the mount-missing alert reached its alert script' \
+      'journal_has platinum-cache-mount-missing "cache-mount-missing|Started|Finished"'
     check 'the marker did not follow the mount onto the root filesystem' \
       '[ ! -e /var/platinum/cache/.platinum-cache-node ]'
   else
@@ -267,7 +292,7 @@ if [ "$REBOOT_CHECK" -eq 1 ]; then
     # from the marker that travelled on it, rather than from anything the
     # install predicted at the time.
     check 'the storage guard passed after the boot' \
-      '! journalctl -u platinum-cache-agent --no-pager -b | grep -q "refusing to serve"'
+      '! journal_has platinum-cache-agent "refusing to serve" -b'
   fi
   [ "$fail" -eq 0 ] || die 'one or more reboot checks failed'
   log 'loop-md-rig: reboot-check pass'
@@ -321,8 +346,22 @@ if [ -e "$RIG_DIR" ]; then
   die "$RIG_DIR already exists — run with --teardown-only first"
 fi
 mkdir -p "$RIG_DIR"
+date --iso-8601=seconds > "$RIG_DIR/journal-since"
 printf '%s\n' "$NODE_ID" > "$RIG_DIR/node-id"
 printf '%s\n' "$SCENARIO" > "$RIG_DIR/scenario"
+
+if [ -n "$TEST_LOOPBACK_ADDRESS" ]; then
+  [[ "$TEST_LOOPBACK_ADDRESS" =~ ^10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] \
+    || die '--test-loopback-address must be an RFC1918 10/8 IPv4 address'
+  # The installer deliberately omits `lo` from reported bind candidates.
+  # Put the ephemeral /32 on the active NIC instead so phase 1 inventories it
+  # exactly as a private cache endpoint, then remove it in teardown.
+  TEST_BIND_INTERFACE="$(ip route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i <= NF; i++) if ($i == "dev") { print $(i + 1); exit }}')"
+  [ -n "$TEST_BIND_INTERFACE" ] || die 'could not determine an active interface for --test-loopback-address'
+  ip addr add "$TEST_LOOPBACK_ADDRESS/32" dev "$TEST_BIND_INTERFACE" \
+    || die "could not add test address $TEST_LOOPBACK_ADDRESS to $TEST_BIND_INTERFACE"
+  printf '%s %s\n' "$TEST_LOOPBACK_ADDRESS" "$TEST_BIND_INTERFACE" > "$RIG_DIR/test-loopback-address"
+fi
 
 # ── 1. two NON-SPARSE images ───────────────────────────────────────────────
 log "allocating 2 x ${SIZE_GIB} GiB non-sparse images under $RIG_DIR"
@@ -331,8 +370,10 @@ for img in a b; do
   fallocate -l "${SIZE_GIB}G" "$RIG_DIR/$img.img" \
     || die 'fallocate failed — the host filesystem must support real allocation (not tmpfs, not a sparse-only fs)'
   # Trust the allocation, not the flag: du reports blocks actually charged.
-  allocated_kib="$(du -k --apparent-size=0 "$RIG_DIR/$img.img" 2>/dev/null | awk '{print $1}')"
-  [ -z "$allocated_kib" ] && allocated_kib="$(du -k "$RIG_DIR/$img.img" | awk '{print $1}')"
+  # Default du reports allocated blocks. Do NOT use --apparent-size here: it
+  # reports the logical length of a sparse file and would certify capacity the
+  # host filesystem never paid for.
+  allocated_kib="$(du -k "$RIG_DIR/$img.img" | awk '{print $1}')"
   want_kib=$((SIZE_GIB * 1024 * 1024))
   [ "$allocated_kib" -ge $((want_kib * 9 / 10)) ] \
     || die "$img.img is sparse ($allocated_kib KiB charged of $want_kib KiB) — loop capacity must be pre-paid"
@@ -446,6 +487,7 @@ CTOK="$(printf '%s' "$mint_out" | python3 -c 'import json,sys; print(json.load(s
 # ── 4. phase 1: real inventory, real handoff ───────────────────────────────
 log 'running phase 1 (inventory + handoff) with the loop-member override'
 printf '%s\n' "$CTOK" | PT_CACHE_INSTALL_ALLOW_LOOP_MEMBERS=1 \
+  PT_CACHE_TEST_MAX_INDEX_ENTRIES=100000 \
   "$INSTALLER" --enroll --node "$NODE_ID" --control-plane-url "$CONTROL_PLANE_URL" --token-stdin \
   || die 'phase 1 failed'
 CTOK=''
@@ -488,10 +530,14 @@ log 'waiting for the inventory to land, then approving an md plan'
 INVENTORY=''
 for _ in $(seq 1 60); do
   listing="$(api GET /v1/admin/cache-nodes)" || true
-  INVENTORY="$(printf '%s' "$listing" | python3 - "$TOKEN_ID" <<'PY'
+  # A heredoc supplies Python's stdin, so piping JSON into the same process
+  # leaves json.load() at EOF. Keep the API response in the rig directory and
+  # pass its path explicitly.
+  printf '%s' "$listing" > "$RIG_DIR/cache-nodes.json"
+  INVENTORY="$(python3 - "$TOKEN_ID" "$RIG_DIR/cache-nodes.json" <<'PY'
 import json, sys
 token_id = sys.argv[1]
-data = json.load(sys.stdin)
+data = json.load(open(sys.argv[2], encoding='utf-8'))
 for node in data.get('nodes', []):
     if node.get('token_id') == token_id and node.get('inventory'):
         print(json.dumps(node['inventory']))
@@ -524,10 +570,10 @@ d=[x for x in inv[\"devices\"] if x.get(\"by_id\")==\"'"$BY_ID"'\"][0]
 assert \"foreign_homehost\" in d, d
 "'
 
-PLAN_BODY="$(printf '%s' "$INVENTORY" | python3 - "$BY_ID" "$CAPACITY_BYTES" <<'PY'
+PLAN_BODY="$(python3 - "$BY_ID" "$CAPACITY_BYTES" "$RIG_DIR/inventory.json" <<'PY'
 import json, sys
 by_id, capacity_bytes = sys.argv[1], int(sys.argv[2])
-inv = json.load(sys.stdin)
+inv = json.load(open(sys.argv[3], encoding='utf-8'))
 device = next((d for d in inv.get('devices', []) if d.get('by_id') == by_id), None)
 if device is None:
     raise SystemExit(f'the array {by_id} is not in the reported inventory')
@@ -637,7 +683,7 @@ fi
 
 assert_node_is_healthy "$ARRAY" "$NODE_ID"
 check 'the node registered in device storage mode' \
-  'journalctl -u platinum-cache-enroll --no-pager | grep -q "managed cache node installed"'
+  'journal_has platinum-cache-enroll "managed cache node installed"'
 
 # ── scenario-specific assertions ───────────────────────────────────────────
 journalctl -u platinum-cache-enroll --no-pager -n 400 > "$RIG_DIR/enroll-journal.txt" || true
