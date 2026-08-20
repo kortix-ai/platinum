@@ -1850,6 +1850,13 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
     if (body.used_bytes > current.capacityBytes) {
       return c.json({ error: 'used_bytes cannot exceed the node capacity_bytes' }, 400);
     }
+    // Derive the effective guard result before folding this beat into topology
+    // hysteresis. A device-mode node with a missing armed guard is refusing
+    // locally too; otherwise hosts would keep receiving its endpoint.
+    const guardIssue = cacheNodeStorageGuardIssue(
+      (current.metadata ?? {}) as Record<string, unknown>,
+      { storage_guard_mount: body.storage_guard_mount, storage_guard_error: body.storage_guard_error },
+    );
     const metadata = {
       ...(body.object_count !== undefined ? { object_count: body.object_count } : {}),
       ...(body.hit_count !== undefined ? { hit_count: body.hit_count } : {}),
@@ -1873,7 +1880,7 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
       // beside them.
       ...cacheNodeDepoolDecision(current.metadata as Record<string, unknown> | null, {
         diskHealthy: body.disk_healthy,
-        storageGuardError: body.storage_guard_error,
+        storageGuardError: guardIssue,
         serveRefusal: body.serve_refusal,
       }),
       ...(body.startup_scan_seconds !== undefined ? { startup_scan_seconds: body.startup_scan_seconds } : {}),
@@ -1885,7 +1892,7 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
       // merged with `||`, so an omitted key would leave a stale reason — or a
       // stale armed-ness — on the row long after the array came back.
       storage_guard_mount: body.storage_guard_mount ?? null,
-      storage_guard_error: body.storage_guard_error ?? null,
+      storage_guard_error: guardIssue,
       ...(body.capacity_bytes !== undefined ? { node_capacity_bytes: body.capacity_bytes } : {}),
     };
     const [row] = await db.update(cacheNodes).set({
@@ -1896,10 +1903,6 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
       updatedAt: new Date(),
     }).where(eq(cacheNodes.id, id)).returning();
     if (!row) return c.json({ error: 'cache node is not registered' }, 404);
-    const guardIssue = cacheNodeStorageGuardIssue(
-      (row.metadata ?? {}) as Record<string, unknown>,
-      { storage_guard_mount: body.storage_guard_mount, storage_guard_error: body.storage_guard_error },
-    );
     return c.json({
       ok: true,
       node: nodeView(row),

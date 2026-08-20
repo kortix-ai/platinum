@@ -28,7 +28,7 @@ import {
 import { authenticate, __resetAdminOrgCacheForTests, type AuthCtx } from '../auth';
 import { __clearAuthCacheForTests } from '../authCache';
 import { resetCacheGrantSignerForTest } from '../cacheGrant';
-import { resetCacheTopologyForTest } from '../cacheTopology';
+import { regionalCacheConfigForHost, resetCacheTopologyForTest } from '../cacheTopology';
 import { cleanupOrg, makeOrg } from '../test/factories';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 
@@ -87,15 +87,16 @@ function internalApp(auth: AuthCtx): AuthApp {
 async function json(res: Response): Promise<any> { return await res.json() as any; }
 
 /** Mint -> register a node so each case starts from a real registry row. */
-async function enrollNode(storageMode?: 'device' | 'directory'): Promise<{ nodeId: string; nodeAuth: AuthCtx }> {
+async function enrollNode(storageMode?: 'device' | 'directory'): Promise<{ nodeId: string; nodeAuth: AuthCtx; region: string; endpoint: string }> {
   const nodeId = `cache_${uniq('capacity')}`;
   const endpoint = `https://${uniq('cache')}.example.test:8443`;
+  const region = `region-${uniq('cap')}`;
   ownedNodes.push(nodeId);
   const mint = await adminApp().request('/v1/admin/cache-nodes/bootstrap-tokens', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
-      node_id: nodeId, label: 'capacity raise integration', region: `region-${uniq('cap')}`,
+      node_id: nodeId, label: 'capacity raise integration', region,
       endpoint, capacity_bytes: ENROLLED_CAPACITY,
     }),
   });
@@ -113,7 +114,7 @@ async function enrollNode(storageMode?: 'device' | 'directory'): Promise<{ nodeI
   });
   expect(registered.status).toBe(201);
   const nodeAuth = await authenticate((await json(registered)).control_plane_api_key_returned_once, 'internal');
-  return { nodeId, nodeAuth: nodeAuth! };
+  return { nodeId, nodeAuth: nodeAuth!, region, endpoint };
 }
 
 async function heartbeat(nodeId: string, nodeAuth: AuthCtx, body: Record<string, unknown>): Promise<Response> {
@@ -134,6 +135,12 @@ async function raise(nodeId: string, capacityBytes: number): Promise<Response> {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ capacity_bytes: capacityBytes }),
   });
+}
+
+async function topologyEndpoints(region: string): Promise<string[]> {
+  resetCacheTopologyForTest();
+  const config = await regionalCacheConfigForHost(`host_${uniq('topology')}`, region);
+  return config.endpoints.map(({ url }) => url);
 }
 
 beforeAll(async () => {
@@ -489,6 +496,51 @@ describe('cache-node capacity raise', () => {
     expect(await json(failing)).toMatchObject({
       serve_data: false, storage_guard_error: '/srv resolves to the same filesystem',
     });
+  });
+
+  dbTest('three missing device guards depool a node and three armed beats repool it', async () => {
+    const { nodeId, nodeAuth, region, endpoint } = await enrollNode('device');
+
+    // The derived "guard not armed" failure, rather than only an explicitly
+    // reported error, must be what enters #714's stateful hysteresis. Before
+    // the third beat the endpoint remains available; on the third it leaves
+    // the real host topology query.
+    for (let beat = 1; beat <= 3; beat++) {
+      const response = await reportTelemetry(nodeId, nodeAuth, {
+        filesystem_total_bytes: REPORTED_FILESYSTEM_TOTAL,
+      });
+      expect(await json(response)).toMatchObject({ serve_data: false, storage_guard_error: expect.stringContaining('not armed') });
+      const [row] = await pg!`SELECT metadata FROM cache_nodes WHERE id = ${nodeId}`;
+      expect(row.metadata).toMatchObject({
+        storage_guard_error: expect.stringContaining('not armed'),
+        consecutive_bad_beats: beat,
+        consecutive_good_beats: 0,
+        topology_depooled: beat === 3,
+      });
+      if (beat < 3) expect(await topologyEndpoints(region)).toContain(endpoint);
+    }
+    expect(await topologyEndpoints(region)).not.toContain(endpoint);
+
+    // Supplying the guard proves the device path again. The prior derived
+    // error must clear immediately, but hosts see the node only after three
+    // clean beats so a flapping guard cannot flap regional topology.
+    for (let beat = 1; beat <= 3; beat++) {
+      const response = await reportTelemetry(nodeId, nodeAuth, {
+        filesystem_total_bytes: REPORTED_FILESYSTEM_TOTAL,
+        storage_guard_mount: '/var/platinum/cache',
+      });
+      expect(await json(response)).toMatchObject({ serve_data: true });
+      const [row] = await pg!`SELECT metadata FROM cache_nodes WHERE id = ${nodeId}`;
+      expect(row.metadata).toMatchObject({
+        storage_guard_mount: '/var/platinum/cache',
+        storage_guard_error: null,
+        consecutive_bad_beats: 0,
+        consecutive_good_beats: beat,
+        topology_depooled: beat !== 3,
+      });
+      if (beat < 3) expect(await topologyEndpoints(region)).not.toContain(endpoint);
+    }
+    expect(await topologyEndpoints(region)).toContain(endpoint);
   });
 
   // A shared-directory node never claimed a whole filesystem, arms nothing,
