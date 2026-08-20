@@ -2851,8 +2851,7 @@ func handle(ctx context.Context, c hostCommand) {
 			break
 		}
 		if len(fsck.Structural) > 0 {
-			captureErr(fmt.Errorf("backup: reflink capture for %s needed structural ext4 repair before upload: %s", p.SandboxID, strings.Join(fsck.Structural, " ~ ")),
-				"backup-fsck-repaired", map[string]string{"host": hostID, "sandbox": p.SandboxID})
+			reportBackupFsckRepair(p.SandboxID, fsck.Structural)
 		}
 		// A SLOW CLONE IS NOT AN INCIDENT ANY MORE, so this LOGS and does not page.
 		//
@@ -2918,7 +2917,7 @@ func handle(ctx context.Context, c hostCommand) {
 		_ = os.Remove(stagingRootfs)
 		_ = os.Remove(metaPath)
 		_ = os.Remove(bkPath)
-		result = map[string]any{
+		backupResult := map[string]any{
 			"ok":        true,
 			"s3Bucket":  s3Client.Bucket(),
 			"s3Key":     s3Key,
@@ -2931,10 +2930,11 @@ func handle(ctx context.Context, c hostCommand) {
 			// crash-consistent. Always present, never omitted: a field that only
 			// appears on failure is one an operator cannot query for absence,
 			// and "no row said false" would read as "every backup was clean".
-			"noFlush":        noFlush,
-			"fsckRepaired":   fsck.Repaired,
-			"fsckStructural": fsck.Structural,
+			"noFlush": noFlush,
 		}
+		backupResult["fsckRepaired"] = fsck.Repaired
+		backupResult["fsckStructural"] = fsck.Structural
+		result = backupResult
 
 	case "sandbox.restore_from_backup":
 		// Inverse of sandbox.backup. Filesystem-level restore: download the

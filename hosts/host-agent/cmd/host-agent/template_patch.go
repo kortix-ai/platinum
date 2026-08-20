@@ -283,6 +283,11 @@ func repairBackupRootfs(ext4Path string) (fsckOutcome, error) {
 	return first, nil
 }
 
+func reportBackupFsckRepair(sandboxID string, findings []string) {
+	captureErr(fmt.Errorf("backup: reflink capture for %s needed structural ext4 repair before upload: %s", sandboxID, strings.Join(findings, " ~ ")),
+		"backup-fsck-repaired", map[string]string{"host": hostID, "sandbox": sandboxID})
+}
+
 // fsckOutcome is what the restore gate has to know about an e2fsck run. The exit
 // code answers "was anything corrected"; only Structural answers "is this image
 // actually damaged", and those are not the same question on a filesystem that
