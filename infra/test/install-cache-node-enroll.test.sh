@@ -24,7 +24,8 @@ if [ "$1" = -J ]; then
 fi
 if [ "$1" = -n ] && [ "$2" = -o ] && [ "$3" = SOURCE ] && [ "$#" -eq 4 ]; then
   case "$4" in
-    /) printf '/dev/vda1\n' ;;
+    /) printf '%s\n' "${PT_TEST_ROOT_SOURCE:-/dev/vda1}" ;;
+    /boot) [ -n "${PT_TEST_BOOT_SOURCE:-}" ] && printf '%s\n' "$PT_TEST_BOOT_SOURCE" || exit 1 ;;
     *) exit 1 ;;
   esac
   exit 0
@@ -99,7 +100,16 @@ if [ "$1" = -ndo ]; then
     [ "$arg" = -b ] && bytes=1
   done
   case "$col" in
-    SERIAL) printf '%s\n' "${PT_TEST_DEV_SERIAL:-}" ;;
+    SERIAL)
+      # A per-device map, so a test can give two physical disks two different
+      # serials — which is the whole content of an md fingerprint.
+      dev="$(basename "${!#}")"
+      found=''
+      for pair in ${PT_TEST_SERIAL_MAP:-}; do
+        [ "${pair%%=*}" = "$dev" ] && found="${pair#*=}"
+      done
+      printf '%s\n' "${found:-${PT_TEST_DEV_SERIAL:-}}"
+      ;;
     WWN) printf '%s\n' "${PT_TEST_DEV_WWN:-}" ;;
     SIZE)
       if [ "$bytes" = 1 ]; then
@@ -178,6 +188,24 @@ cat > "$TMP/bin/blkid" <<'SH'
 printf '%s\n' "${PT_TEST_BLKID_UUID:-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}"
 SH
 
+cat > "$TMP/bin/stat" <<'SH'
+#!/usr/bin/env bash
+# GNU `stat -f -c %c/%a/%b` (statfs: total inodes, available blocks, total
+# blocks) is the only shape this shim answers; BSD stat has neither -f in that
+# sense nor -c. Everything else falls through to the real one, which the
+# installer's file-mode checks still use.
+if [ "${1:-}" = -f ] && [ "${2:-}" = -c ]; then
+  case "$3" in
+    %c) printf '%s\n' "${PT_TEST_STATFS_INODES:-120000000}" ;;
+    %a) printf '%s\n' "${PT_TEST_STATFS_BAVAIL:-999000000}" ;;
+    %b) printf '%s\n' "${PT_TEST_STATFS_BLOCKS:-1000000000}" ;;
+    *) exit 2 ;;
+  esac
+  exit 0
+fi
+exec /usr/bin/stat "$@"
+SH
+
 chmod +x "$TMP/bin/"*
 export PATH="$TMP/bin:$PATH"
 
@@ -200,6 +228,63 @@ diff -u "$ROOT/infra/systemd/platinum-cache-agent-alert.service" "$TMP/gen-agent
 write_enroll_onfailure_alert_script "$TMP/gen-onfailure-alert"
 diff -u "$ROOT/infra/scripts/onfailure-alert.sh" "$TMP/gen-onfailure-alert" \
   || fail 'embedded onfailure-alert.sh drifted from infra/scripts/onfailure-alert.sh'
+
+(
+  DATA_ROOT=/var/platinum/cache
+  write_enroll_cache_mount_missing_unit "$TMP/gen-mount-missing.service"
+)
+diff -u "$ROOT/infra/systemd/platinum-cache-mount-missing.service" "$TMP/gen-mount-missing.service" \
+  || fail 'embedded platinum-cache-mount-missing.service drifted from infra/systemd/platinum-cache-mount-missing.service'
+
+# The one line that turns a silent skip into an alert. `OnFailure=` on the
+# agent unit does not fire for a condition-failed start — systemd counts a
+# skipped unit as a successful no-op — so the inverted condition is the only
+# thing that runs when the mount is gone.
+grep -Fq 'ConditionPathIsMountPoint=!/var/platinum/cache' "$ROOT/infra/systemd/platinum-cache-mount-missing.service" \
+  || fail 'the mount-missing unit does not invert the agent unit condition'
+grep -Fq 'platinum-onfailure-alert cache-mount-missing' "$ROOT/infra/systemd/platinum-cache-mount-missing.service" \
+  || fail 'the mount-missing unit does not raise an alert'
+grep -Fq 'WantedBy=multi-user.target' "$ROOT/infra/systemd/platinum-cache-mount-missing.service" \
+  || fail 'the mount-missing unit is not wanted at boot, so it never runs'
+# The agent unit's own condition must survive untouched. Moving that
+# systemd-enforced guarantee into application code is precisely what this
+# companion unit exists to make unnecessary.
+grep -Fq 'ConditionPathIsMountPoint=$DATA_ROOT' "$SCRIPT" \
+  || fail 'the cache agent drop-in no longer carries ConditionPathIsMountPoint'
+
+# …and it is installed and enabled only where the data root really is a mount
+# point. A directory data root is never one, so an unguarded install would fire
+# this alert on every single boot and teach the operator to ignore it.
+(
+  DATA_ROOT=/mnt/bigdisk/var/platinum/cache-l2
+  write_enroll_cache_mount_missing_unit "$TMP/gen-mount-missing-dir.service"
+)
+grep -Fq 'ConditionPathIsMountPoint=!/mnt/bigdisk/var/platinum/cache-l2' "$TMP/gen-mount-missing-dir.service" \
+  || fail 'the mount-missing unit does not template the data root'
+python3 - "$SCRIPT" <<'PY'
+import sys
+lines = open(sys.argv[1], encoding='utf-8').read().splitlines()
+# Every line that writes, installs or enables the unit must have a
+# DEDICATED_MOUNT test within the three lines above it — either the `if` that
+# opens its block or a `||` guard on the line itself.
+interesting = ('MOUNT_MISSING_UNIT_DEST', 'write_enroll_cache_mount_missing_unit',
+               'systemctl enable platinum-cache-mount-missing')
+found = 0
+for i, line in enumerate(lines):
+    s = line.strip()
+    if s.startswith('#') or not any(k in s for k in interesting):
+        continue
+    if s.startswith(('MOUNT_MISSING_UNIT_DEST=', 'write_enroll_cache_mount_missing_unit()')):
+        continue
+    found += 1
+    window = '\n'.join(lines[max(0, i - 3):i + 1])
+    assert 'DEDICATED_MOUNT' in window, (
+        'the mount-missing unit is written, installed or enabled without a '
+        'DEDICATED_MOUNT guard, so a directory data root would alert on every '
+        'boot: %s' % s)
+assert found >= 5, ('the mount-missing unit is not wired into both install paths', found)
+print('mount-missing unit OK')
+PY
 
 write_enroll_unit_file "$TMP/gen-cache-enroll.service"
 diff -u "$ROOT/infra/systemd/platinum-cache-enroll.service" "$TMP/gen-cache-enroll.service" \
@@ -452,8 +537,8 @@ cat > "$TMP/lsblk-fixture.json" <<'JSON'
   {"name":"nvme0n1","path":"/dev/nvme0n1","type":"disk","size":2000000000000,"rota":false,"rm":false,
    "model":"Test NVMe","serial":"NVMESERIAL1","wwn":"0x5000abc","fstype":null,"pttype":null,"mountpoint":null,"children":[]},
   {"name":"sda","path":"/dev/sda","type":"disk","size":500000000000,"rota":true,"rm":false,
-   "model":"Test HDD","serial":"HDDSERIAL1","wwn":"0x5000def","fstype":null,"pttype":"gpt","mountpoint":null,
-   "children":[{"name":"sda1","path":"/dev/sda1","type":"part","fstype":"ext4","mountpoint":"/mnt/data"}]}
+   "model":"Test HDD","serial":"HDDSERIAL1","wwn":"0x5000def","fstype":null,"label":null,"pttype":"gpt","mountpoint":null,
+   "children":[{"name":"sda1","path":"/dev/sda1","type":"part","fstype":"ext4","label":"data","mountpoint":"/mnt/data"}]}
 ]}
 JSON
 cat > "$TMP/ip-fixture.json" <<'JSON'
@@ -480,8 +565,13 @@ assert by_name['sda']['mounted_at'] == '/mnt/data'
 assert by_name['sda']['partition_table'] == 'gpt'
 for dev in d['devices']:
     for key in ('name','by_id','serial','wwn','model','size_bytes','rotational','fstype',
-                'partition_table','mounted_at','holders','removable','is_os_disk'):
+                'fs_label','partition_table','mounted_at','holders','removable','is_os_disk'):
         assert key in dev, (dev, key)
+# The label is what separates 'this device carries somebody's filesystem' from
+# 'this device carries the one a crashed apply of ours left behind'. Without it
+# the control plane cannot make that distinction at approval and must treat
+# every signature as foreign.
+assert by_name['nvme0n1']['fs_label'] == '', by_name['nvme0n1']
 assert len(d['addresses']) == 2, d['addresses']
 addrs = {a['address']: a for a in d['addresses']}
 assert '127.0.0.1' not in addrs, 'loopback address leaked into inventory'
@@ -605,6 +695,281 @@ d = json.load(open('$TMP/inventory-deep.json'))
 assert len(d['filesystems']) == 32, len(d['filesystems'])
 print('filesystems cap OK')
 "
+
+# ── md arrays: the operator's whole array as a device target ───────────────
+# A synthetic /sys, because the interesting facts are topology facts and no
+# CI box has the operator's layout: two NVMe disks, an OS mirror (md0) on
+# p1 of each, and a cache stripe (md1) on p2 of each.
+build_md_sysfs() {
+  local root="$1"
+  rm -rf "$root"
+  mkdir -p "$root/class/block" "$root/block"
+  local disk part
+  for disk in nvme0n1 nvme1n1; do
+    mkdir -p "$root/devices/$disk"
+    ln -s "../../devices/$disk" "$root/class/block/$disk"
+    for part in 1 2; do
+      mkdir -p "$root/devices/$disk/${disk}p${part}"
+      : > "$root/devices/$disk/${disk}p${part}/partition"
+      ln -s "../../devices/$disk/${disk}p${part}" "$root/class/block/${disk}p${part}"
+    done
+  done
+  local md idx
+  for md in md0:1 md1:2; do
+    idx="${md#*:}"; md="${md%%:*}"
+    mkdir -p "$root/devices/$md/slaves" "$root/block/$md/holders"
+    ln -s "../../devices/$md" "$root/class/block/$md"
+    ln -s "../../../$disk" "$root/devices/$md/slaves/nvme0n1p$idx"
+    ln -s "../../../$disk" "$root/devices/$md/slaves/nvme1n1p$idx"
+  done
+}
+MD_SYS="$TMP/sys-md"
+build_md_sysfs "$MD_SYS"
+
+# The closure is member-granular: partitions and md devices, never the whole
+# disks underneath. That is the whole point — the OS mirror and the cache
+# stripe live on the SAME two physical disks.
+os_closure="$(block_member_closure "$MD_SYS" /dev/md0)"
+[ "$os_closure" = 'md0 nvme0n1p1 nvme1n1p1' ] || fail "OS closure = '$os_closure'"
+target_closure="$(block_member_closure "$MD_SYS" /dev/md1)"
+[ "$target_closure" = 'md1 nvme0n1p2 nvme1n1p2' ] || fail "target closure = '$target_closure'"
+# A whole disk contributes nothing: it is excluded by construction, so a
+# whole-disk target keeps the unchanged disk-granularity check instead.
+[ -z "$(block_member_closure "$MD_SYS" /dev/nvme0n1)" ] || fail 'a whole disk appeared in its own member closure'
+
+# The worked example: disjoint, so the operator's array may be formatted.
+[ -z "$(os_member_conflict "$target_closure" "$os_closure")" ] \
+  || fail 'the cache array the operator built was refused as an OS device'
+# /dev/md0 is the OS mirror itself.
+[ "$(os_member_conflict "$(block_member_closure "$MD_SYS" /dev/md0)" "$os_closure")" = 'md0,nvme0n1p1,nvme1n1p1' ] \
+  || fail '/dev/md0 was not refused as an OS device'
+# …and so is a bare member partition of it.
+[ "$(os_member_conflict "$(block_member_closure "$MD_SYS" /dev/nvme0n1p1)" "$os_closure")" = 'nvme0n1p1' ] \
+  || fail 'an OS member partition was not refused'
+# A member of the CACHE array is not an OS device, but it is refused anyway by
+# the unchanged holders guard — this only asserts the OS rule stays honest.
+[ -z "$(os_member_conflict "$(block_member_closure "$MD_SYS" /dev/nvme0n1p2)" "$os_closure")" ] \
+  || fail 'a cache-array member was reported as an OS device'
+# Nested md: an array built on top of the OS mirror inherits its conflict.
+mkdir -p "$MD_SYS/devices/md9/slaves" "$MD_SYS/block/md9/holders"
+ln -s "../../devices/md9" "$MD_SYS/class/block/md9"
+ln -s "../../../md0" "$MD_SYS/devices/md9/slaves/md0"
+ln -s "../../../md1" "$MD_SYS/devices/md9/slaves/md1"
+nested="$(block_member_closure "$MD_SYS" /dev/md9)"
+[ "$nested" = 'md0 md1 md9 nvme0n1p1 nvme0n1p2 nvme1n1p1 nvme1n1p2' ] || fail "nested closure = '$nested'"
+[ -n "$(os_member_conflict "$nested" "$os_closure")" ] || fail 'a nested md over the OS mirror was allowed'
+rm -rf "$MD_SYS/devices/md9" "$MD_SYS/class/block/md9" "$MD_SYS/block/md9"
+
+# The pure grader refuses exactly what it is told to and nothing else.
+[ -z "$(os_member_conflict '' 'md0 nvme0n1p1')" ] || fail 'an empty target closure produced a conflict'
+[ -z "$(os_member_conflict 'md1' '')" ] || fail 'an empty OS closure produced a conflict'
+
+# Loop-backed members are refused by default; the override is a documented
+# test-only door and it says so out loud.
+mkdir -p "$MD_SYS/devices/nvme0n1/nvme0n1p2/../../../devices" 2>/dev/null || true
+mkdir -p "$MD_SYS/devices/loop0/loop" "$MD_SYS/devices/loop0"
+: > "$MD_SYS/devices/loop0/loop/backing_file"
+ln -s "../../devices/loop0" "$MD_SYS/class/block/loop0"
+[ -z "$(loop_backed_members "$MD_SYS" "$target_closure")" ] || fail 'a real array was called loop-backed'
+[ "$(loop_backed_members "$MD_SYS" 'md1 loop0')" = 'loop0' ] || fail 'a loop-backed member was not found'
+if (assert_no_loop_members 'loop0' ) >/dev/null 2>&1; then
+  fail 'a loop-backed member was accepted without the override'
+fi
+(PT_CACHE_INSTALL_ALLOW_LOOP_MEMBERS=1 assert_no_loop_members 'loop0') >/dev/null 2>&1 \
+  || fail 'the documented test-only override did not admit a loop-backed member'
+assert_no_loop_members '' || fail 'a device with no loop members was refused'
+
+# ── the md row in the inventory ────────────────────────────────────────────
+# lsblk -J lists an md device as a child of EVERY member partition, so md1
+# appears twice. The walk has to flatten and dedupe, or the admin is offered
+# the same array twice with identical identity fields.
+cat > "$TMP/lsblk-md-fixture.json" <<'JSON'
+{"blockdevices":[
+  {"name":"nvme0n1","path":"/dev/nvme0n1","type":"disk","size":2000000000000,"rota":false,"rm":false,
+   "model":"Test NVMe","serial":"NVMESERIAL1","wwn":"0x5000abc","fstype":null,"pttype":"gpt","mountpoint":null,
+   "children":[
+     {"name":"nvme0n1p1","path":"/dev/nvme0n1p1","type":"part","size":500000000000,"fstype":"linux_raid_member","mountpoint":null,
+      "children":[{"name":"md0","path":"/dev/md0","type":"raid1","size":499000000000,"rota":false,"rm":false,"fstype":"ext4","mountpoint":"/"}]},
+     {"name":"nvme0n1p2","path":"/dev/nvme0n1p2","type":"part","size":1500000000000,"fstype":"linux_raid_member","mountpoint":null,
+      "children":[{"name":"md1","path":"/dev/md1","type":"raid0","size":2999000000000,"rota":false,"rm":false,"fstype":"ext4","label":"ptcache","mountpoint":null}]}]},
+  {"name":"nvme1n1","path":"/dev/nvme1n1","type":"disk","size":2000000000000,"rota":false,"rm":false,
+   "model":"Test NVMe","serial":"NVMESERIAL2","wwn":"0x5000def","fstype":null,"pttype":"gpt","mountpoint":null,
+   "children":[
+     {"name":"nvme1n1p1","path":"/dev/nvme1n1p1","type":"part","size":500000000000,"fstype":"linux_raid_member","mountpoint":null,
+      "children":[{"name":"md0","path":"/dev/md0","type":"raid1","size":499000000000,"rota":false,"rm":false,"fstype":"ext4","mountpoint":"/"}]},
+     {"name":"nvme1n1p2","path":"/dev/nvme1n1p2","type":"part","size":1500000000000,"fstype":"linux_raid_member","mountpoint":null,
+      "children":[{"name":"md1","path":"/dev/md1","type":"raid0","size":2999000000000,"rota":false,"rm":false,"fstype":"ext4","label":"ptcache","mountpoint":null}]}]}
+]}
+JSON
+MD_BYID="$TMP/by-id-md"
+mkdir -p "$MD_BYID"
+# udev's /dev/md: a bare <name> for an array whose homehost is this box (or
+# `any`), <host>:<name> for one that belongs to somebody else. The colon IS the
+# report — the installer reads it and never repairs it.
+MD_NAMEDIR="$TMP/dev-md"
+mkdir -p "$MD_NAMEDIR"
+ln -s /dev/md1 "$MD_NAMEDIR/1"
+ln -s /dev/md0 "$MD_NAMEDIR/0"
+ln -s /dev/md1 "$MD_BYID/md-uuid-9d1f2b3c:4e5f6a7b:8c9d0e1f:2a3b4c5d"
+ln -s /dev/md1 "$MD_BYID/md-name-testbox:1"
+ln -s /dev/md0 "$MD_BYID/md-uuid-1111aaaa:2222bbbb:3333cccc:4444dddd"
+ln -s /dev/nvme0n1 "$MD_BYID/nvme-Test_NVMe_NVMESERIAL1"
+ln -s /dev/nvme1n1 "$MD_BYID/nvme-Test_NVMe_NVMESERIAL2"
+
+INSTALL_TEMP_DIR="$TMP/inv-md-work"
+mkdir -p "$INSTALL_TEMP_DIR"
+(
+  SYSFS_ROOT="$MD_SYS"
+  DEV_DISK_BY_ID_DIR="$MD_BYID"
+  DEV_MD_DIR="$MD_NAMEDIR"
+  export PT_TEST_LSBLK_JSON="$TMP/lsblk-md-fixture.json" PT_TEST_IP_JSON="$TMP/ip-fixture.json"
+  export PT_TEST_ROOT_SOURCE=/dev/md0
+  build_inventory_json "$TMP/inventory-md.json"
+)
+python3 -c "
+import json
+d = json.load(open('$TMP/inventory-md.json'))
+by_name = {x['name']: x for x in d['devices']}
+# Flattened AND deduped: md1 is listed under both member partitions.
+assert [x['name'] for x in d['devices']].count('md1') == 1, d['devices']
+assert set(by_name) == {'nvme0n1', 'nvme1n1', 'md0', 'md1'}, sorted(by_name)
+md1 = by_name['md1']
+assert md1['kind'] == 'md', md1
+# The by-id DIRECTORY is a fixture here; what matters is which link was
+# chosen — the array UUID, never the hostname-derived md-name-* one.
+assert md1['by_id'].endswith('/md-uuid-9d1f2b3c:4e5f6a7b:8c9d0e1f:2a3b4c5d'), md1
+assert (md1['serial'], md1['wwn'], md1['model']) == ('', '', ''), md1
+assert md1['size_bytes'] == 2999000000000, md1
+assert md1['is_os_disk'] is False, md1
+# A leftover cache filesystem on the array is reported WITH its label, which is
+# the only thing that lets the control plane tell a crashed apply of ours from
+# somebody else's data before it burns a token on the difference.
+assert md1['fstype'] == 'ext4' and md1['fs_label'] == 'ptcache', md1
+# /dev/md/1, not /dev/md/somebox:1 — this array belongs to this host.
+assert md1['foreign_homehost'] is False, md1
+members = {m['name']: m for m in md1['members']}
+assert set(members) == {'nvme0n1p2', 'nvme1n1p2'}, members
+assert members['nvme0n1p2']['parent_disk'] == 'nvme0n1', members
+assert members['nvme0n1p2']['parent_serial'] == 'NVMESERIAL1', members
+assert members['nvme1n1p2']['parent_serial'] == 'NVMESERIAL2', members
+# The canonical id both sides compare: the disk serial where there is one.
+assert members['nvme0n1p2']['id'] == 'NVMESERIAL1', members
+assert members['nvme1n1p2']['id'] == 'NVMESERIAL2', members
+# The two facts a drive label actually carries, plus how big the member is.
+# An admin told only 'nvme0n1p2' cannot check that against the hardware in
+# front of them before agreeing to erase it.
+assert members['nvme0n1p2']['parent_model'] == 'Test NVMe', members
+assert members['nvme0n1p2']['size_bytes'] == 1500000000000, members
+assert members['nvme1n1p2']['parent_model'] == 'Test NVMe', members
+# raid1 is recognised as readily as raid0 — and md0 IS the OS, by the member
+# rule, even though it shares no WHOLE DISK the OS does not also share.
+md0 = by_name['md0']
+assert md0['kind'] == 'md', md0
+assert md0['is_os_disk'] is True, md0
+# The physical disks are still reported, unchanged, and still refused.
+disk = by_name['nvme0n1']
+assert disk['kind'] == 'disk', disk
+assert disk['serial'] == 'NVMESERIAL1' and disk['members'] == [], disk
+assert disk['by_id'].endswith('/nvme-Test_NVMe_NVMESERIAL1'), disk
+assert disk['is_os_disk'] is True, disk
+print('md inventory OK')
+"
+
+# …and the same array under a hostname-pinned homehost. `mdadm --create`
+# without --homehost=any records the creating host's name, udev then names the
+# array /dev/md/<host>:<name>, and the array does not auto-assemble after a
+# rename or a reimage. A cache sized to a whole filesystem would come back one
+# boot later to a bare directory on the root disk.
+rm -f "$MD_NAMEDIR/1"
+ln -s /dev/md1 "$MD_NAMEDIR/oldbox:1"
+(
+  SYSFS_ROOT="$MD_SYS"
+  DEV_DISK_BY_ID_DIR="$MD_BYID"
+  DEV_MD_DIR="$MD_NAMEDIR"
+  export PT_TEST_LSBLK_JSON="$TMP/lsblk-md-fixture.json" PT_TEST_IP_JSON="$TMP/ip-fixture.json"
+  export PT_TEST_ROOT_SOURCE=/dev/md0
+  build_inventory_json "$TMP/inventory-md-foreign.json"
+)
+python3 -c "
+import json
+d = json.load(open('$TMP/inventory-md-foreign.json'))
+by_name = {x['name']: x for x in d['devices']}
+assert by_name['md1']['foreign_homehost'] is True, ('a /dev/md/<host>:<name> array was not reported as foreign', by_name['md1'])
+# The array next to it is still named bare, and is still this box's.
+assert by_name['md0']['foreign_homehost'] is False, by_name['md0']
+# A whole disk has no homehost at all and never claims one.
+assert 'foreign_homehost' not in by_name['nvme0n1'], by_name['nvme0n1']
+print('foreign homehost OK')
+"
+rm -f "$MD_NAMEDIR/oldbox:1"
+ln -s /dev/md1 "$MD_NAMEDIR/1"
+
+# What the box re-derives live, from the same rule the inventory used.
+actual_ids="$(PT_TEST_SERIAL_MAP='nvme0n1=NVMESERIAL1 nvme1n1=NVMESERIAL2' member_ids "$MD_SYS" md1)"
+[ "$actual_ids" = 'NVMESERIAL1,NVMESERIAL2' ] || fail "member_ids for md1 = '$actual_ids'"
+[ -z "$(member_non_nvme_parents "$MD_SYS" md1)" ] || fail 'an all-NVMe array was not derived as nvme storage'
+
+# ── a loop-backed array: whole-device members, and the loop refusal ────────
+# Two things this catches that the partition layout above cannot. A member that
+# is a whole device (`mdadm --create /dev/md1 /dev/loop0 /dev/loop1`) has no
+# parent disk and no serial, so the id falls back to its kernel name; and the
+# loop devices are not in the MEMBER closure at all — that closure excludes
+# whole devices by design — so loop detection has to walk the full slaves tree.
+mkdir -p "$MD_SYS/devices/md95/slaves" "$MD_SYS/block/md95/holders"
+ln -s "../../devices/md95" "$MD_SYS/class/block/md95"
+for lp in loop1 loop2; do
+  mkdir -p "$MD_SYS/devices/$lp/loop"
+  : > "$MD_SYS/devices/$lp/loop/backing_file"
+  ln -s "../../devices/$lp" "$MD_SYS/class/block/$lp"
+  ln -s "../../../$lp" "$MD_SYS/devices/md95/slaves/$lp"
+done
+[ "$(block_member_closure "$MD_SYS" /dev/md95)" = 'md95' ] \
+  || fail 'a loop-backed array member closure was not just the array'
+full="$(block_slaves_closure "$MD_SYS" /dev/md95)"
+[ "$full" = 'loop1 loop2 md95' ] || fail "full slaves closure = '$full'"
+[ "$(loop_backed_members "$MD_SYS" "$full")" = 'loop1,loop2' ] \
+  || fail 'loop-backed members were not found through the full slaves closure'
+[ "$(member_ids "$MD_SYS" md95)" = 'loop1,loop2' ] \
+  || fail "a whole-device member without a serial was not identified by kernel name: '$(member_ids "$MD_SYS" md95)'"
+
+# ── an md plan on the box ─────────────────────────────────────────────────
+cat > "$TMP/plan-md.json" <<'JSON'
+{"status":"approved","node_id":"cache_abc123","region":"fr-par","expires_at":"2999-01-01T00:00:00Z",
+ "endpoint":"https://10.0.0.12:8082","capacity_bytes":2000000000000,
+ "plan":{"target_kind":"device","device_by_id":"/dev/disk/by-id/md-uuid-9d1f2b3c:4e5f6a7b:8c9d0e1f:2a3b4c5d",
+         "device_serial":"","device_wwn":"","device_size_bytes":2999000000000,"device_model":"",
+         "device_members":["NVMESERIAL1","NVMESERIAL2"],"weight":100}}
+JSON
+out="$(extract_plan_fields "$TMP/plan-md.json")" || fail 'a well-formed md plan was rejected'
+grep -Fq 'BY_ID=/dev/disk/by-id/md-uuid-9d1f2b3c:4e5f6a7b:8c9d0e1f:2a3b4c5d' <<<"$out" || fail 'md BY_ID not extracted'
+grep -Fqx 'MEMBERS=NVMESERIAL1,NVMESERIAL2' <<<"$out" || fail 'md MEMBERS not extracted'
+grep -Fqx 'SERIAL=' <<<"$out" || fail 'an md plan must be allowed an empty serial'
+assert_fingerprint_complete '' '' 2999000000000 '' \
+  '/dev/disk/by-id/md-uuid-9d1f2b3c:4e5f6a7b:8c9d0e1f:2a3b4c5d' 'NVMESERIAL1,NVMESERIAL2' \
+  || fail 'a complete md fingerprint was refused'
+if (assert_fingerprint_complete '' '' 2999000000000 '' \
+      '/dev/disk/by-id/md-uuid-9d1f2b3c:4e5f6a7b:8c9d0e1f:2a3b4c5d' '') >/dev/null 2>&1; then
+  fail 'an md target naming no members was accepted'
+fi
+if (assert_fingerprint_complete '' '' 2999000000000 '' \
+      '/dev/disk/by-id/md-name-testbox:1' 'NVMESERIAL1') >/dev/null 2>&1; then
+  fail 'an md target addressed by hostname-derived md-name was accepted'
+fi
+if (assert_fingerprint_complete '' '' 4000787030016 '' \
+      '/dev/disk/by-id/nvme-SPARE' '') >/dev/null 2>&1; then
+  fail 'a whole disk with an empty fingerprint was accepted'
+fi
+# A non-md plan with empty identity fields never even parses.
+md_less="$TMP/plan-md-noserial.json"
+python3 -c "
+import json
+d = json.load(open('$TMP/plan-md.json'))
+d['plan']['device_by_id'] = '/dev/disk/by-id/nvme-SPARE'
+json.dump(d, open('$md_less', 'w'))
+"
+if (extract_plan_fields "$md_less") >/dev/null 2>&1; then
+  fail 'a non-md plan with empty identity fields was accepted'
+fi
 
 # ── extract_plan_fields: the target_kind discriminated union ───────────────
 # Absent target_kind still means device (every plan minted before this field
@@ -738,6 +1103,311 @@ if (
   fail 'a read-only shared mount was accepted for a directory-mode data root'
 fi
 
+# ── --check-array: the read-only preflight ─────────────────────────────────
+# Every refusal the control plane can make is knowable from facts the box reads
+# without touching anything. Printing them all before a token exists is what
+# keeps the operator from discovering them one burned token at a time.
+[ -z "$(device_blocked_reasons md /dev/disk/by-id/md-uuid-abc 0 '' '' 0 '' '' '' NVMESERIAL1,NVMESERIAL2)" ] \
+  || fail 'a clean array was reported as blocked'
+[ -z "$(device_blocked_reasons disk /dev/disk/by-id/nvme-SPARE 0 '' '' 0 '' '' '' '')" ] \
+  || fail 'a clean whole disk was reported as blocked'
+
+check_reason() {
+  grep -Fq "$2" <<<"$1" || fail "expected a '$2' reason, got: $1"
+}
+check_reason "$(device_blocked_reasons md /dev/disk/by-id/md-uuid-abc 1 '' '' 0 '' '' '' M1)" 'is_os_disk:'
+check_reason "$(device_blocked_reasons md /dev/disk/by-id/md-uuid-abc 0 /var/lib/x '' 0 '' '' '' M1)" 'mounted:'
+check_reason "$(device_blocked_reasons md /dev/disk/by-id/md-uuid-abc 0 '' md9 0 '' '' '' M1)" 'has_holders:'
+check_reason "$(device_blocked_reasons md /dev/disk/by-id/md-uuid-abc 0 '' '' 1 '' '' '' M1)" 'foreign_homehost:'
+check_reason "$(device_blocked_reasons md /dev/disk/by-id/md-uuid-abc 0 '' '' 0 xfs '' '' M1)" 'has_signature:'
+check_reason "$(device_blocked_reasons md /dev/disk/by-id/md-uuid-abc 0 '' '' 0 '' gpt '' M1)" 'has_signature:'
+check_reason "$(device_blocked_reasons md /dev/disk/by-id/md-name-box:1 0 '' '' 0 '' '' '' M1)" 'no array uuid:'
+check_reason "$(device_blocked_reasons md /dev/disk/by-id/md-uuid-abc 0 '' '' 0 '' '' '' '')" 'no member ids:'
+check_reason "$(device_blocked_reasons disk '' 0 '' '' 0 '' '' '' '')" 'no stable id:'
+# The same is_our_own_prior_format carve-out the control plane makes.
+[ -z "$(device_blocked_reasons md /dev/disk/by-id/md-uuid-abc 0 '' '' 0 ext4 '' ptcache M1)" ] \
+  || fail 'a crashed apply of our own was reported as a foreign signature'
+check_reason "$(device_blocked_reasons md /dev/disk/by-id/md-uuid-abc 0 '' '' 0 ext4 '' ptcache M1 l2cache)" 'has_signature:'
+# Every reason at once, because the operator should fix them in one pass.
+all_reasons="$(device_blocked_reasons md /dev/disk/by-id/md-name-box:1 1 /mnt md9 1 xfs gpt '' '')"
+[ "$(printf '%s\n' "$all_reasons" | wc -l | tr -d '[:space:]')" -ge 7 ] \
+  || fail "--check-array reports only the first reason, not all of them: $all_reasons"
+unset -f check_reason
+
+# It must never be able to reach a code path that writes.
+python3 - "$SCRIPT" <<'PY'
+import re, sys
+src = open(sys.argv[1], encoding='utf-8').read()
+body = src.split('run_check_array() {', 1)[1].split('\n}\n', 1)[0]
+# Comments describe the refusals it prints; only executable lines are judged.
+code = '\n'.join(l for l in body.splitlines() if not l.strip().startswith('#'))
+for forbidden in ('post_stage', 'mkfs', 'add_fstab_entry', 'register_node',
+                  'write_storage_marker', 'systemctl', 'curl', 'CONTROL_PLANE_URL',
+                  'ENROLL_TOKEN_DEST', 'poll_plan', 'extract_plan_fields',
+                  'prepare_data_disk', 'prepare_shared_directory', 'install -'):
+    assert forbidden not in code, (
+        '--check-array reaches %r; it must be read-only, tokenless and offline' % forbidden)
+# …and it takes its device from argv, never from anywhere a plan could reach.
+assert 'CHECK_ARRAY_DEVICE' in body
+main_body = src.split('\nmain() {', 1)[1]
+assert 'run_check_array' in main_body.split('\n}', 1)[0], '--check-array is not dispatched from main'
+print('check-array read-only OK')
+PY
+
+# It refuses to run beside anything that writes, and it refuses a token. The
+# expected wording is asserted, not just a non-zero exit: an unknown-argument
+# die would satisfy "it failed" while proving the flag does not exist.
+refuses_with() {
+  local want="$1"; shift
+  local out
+  # Each case starts from a clean set of mode globals — the tests above this
+  # one drive parse_args directly and leave ENROLL_MODE set.
+  if out="$(ENROLL_MODE=0 APPLY_PLAN_MODE=0 TOKEN_MODE='' CHECK_ARRAY_MODE=0 CHECK_ARRAY_DEVICE=''
+            main "$@" 2>&1)"; then
+    fail "--check-array accepted: $* "
+  fi
+  grep -Fq "$want" <<<"$out" || fail "expected '$want', got: $out"
+}
+refuses_with 'read-only and cannot be combined' \
+  --check-array /dev/md1 --enroll --node cache_abc123 --control-plane https://api.example.test
+refuses_with 'needs no token' --check-array /dev/md1 --token-stdin
+refuses_with 'takes a /dev path' --check-array not-a-dev-path
+refuses_with 'takes a /dev path' --check-array '/dev/md1; rm -rf /'
+refuses_with 'is not a block device' --check-array /dev/definitely-not-here
+refuses_with 'needs a device path' --check-array
+unset -f refuses_with
+
+# And the facts it prints come straight out of the inventory the box would
+# report, for the array row and for a whole disk alike.
+md_fields="$(inventory_device_fields "$TMP/inventory-md.json" /dev/md1)"
+grep -Fqx 'KIND=md' <<<"$md_fields" || fail "check-array did not read the array row: $md_fields"
+grep -Fqx 'MEMBER_IDS=NVMESERIAL1,NVMESERIAL2' <<<"$md_fields" || fail 'check-array did not read the member ids'
+grep -Fqx 'FSTYPE=ext4' <<<"$md_fields" || fail 'check-array did not read the filesystem'
+grep -Fqx 'FS_LABEL=ptcache' <<<"$md_fields" || fail 'check-array did not read the filesystem label'
+grep -Fqx 'IS_OS_DISK=0' <<<"$md_fields" || fail 'check-array did not read the OS-device flag'
+grep -Fqx 'FOREIGN_HOMEHOST=0' <<<"$md_fields" || fail 'check-array did not read the homehost'
+grep -Fq 'MEMBERS=nvme0n1p2 on nvme0n1 (serial NVMESERIAL1' <<<"$md_fields" \
+  || fail 'check-array did not name the array members and the disks under them'
+disk_fields="$(inventory_device_fields "$TMP/inventory-md.json" /dev/nvme0n1)"
+grep -Fqx 'KIND=disk' <<<"$disk_fields" || fail 'check-array did not read a whole-disk row'
+grep -Fqx 'IS_OS_DISK=1' <<<"$disk_fields" || fail 'check-array did not read the OS-device flag on a disk'
+if (inventory_device_fields "$TMP/inventory-md.json" /dev/nope) >/dev/null 2>&1; then
+  fail 'check-array accepted a device the inventory does not report'
+fi
+
+# ── --rearm-storage-guard: recovery after a disk replacement ───────────────
+# A recreated array is a NEW filesystem. The marker naming this node went with
+# the old one and the fstab UUID no longer exists, so the storage guard refuses
+# to serve — correctly, and permanently, until somebody re-stamps the box.
+# Nothing about that needs the control plane or a new node id.
+rearm_marker_conflict '' cache_abc123 && fail 'a blank filesystem was treated as another node'\''s'
+rearm_marker_conflict unenrolled cache_abc123 && fail 'a half-finished install was treated as another node'\''s'
+rearm_marker_conflict cache_abc123 cache_abc123 && fail 'this node'\''s own marker was treated as a conflict'
+rearm_marker_conflict cache_other99 cache_abc123 \
+  || fail 'a marker naming ANOTHER node was accepted — two nodes would then each own the whole budget'
+
+# The md fact is the presence of a directory, and nothing is read out of it.
+# An array uuid parsed and normalised by three separate implementations is a
+# string-format bug waiting to refuse a healthy node.
+REARM_SYS="$TMP/sys-rearm"
+mkdir -p "$REARM_SYS/dev/block/9:127/md" "$REARM_SYS/dev/block/259:1"
+device_is_md_array "$REARM_SYS" 9:127 || fail 'an md array was not recognised by its own sysfs md/ directory'
+if device_is_md_array "$REARM_SYS" 259:1; then fail 'a bare partition was reported as an md array'; fi
+if device_is_md_array "$REARM_SYS" 0:35; then fail 'a device with no sysfs entry at all was reported as an md array'; fi
+python3 - "$SCRIPT" <<'PY'
+import sys
+src = open(sys.argv[1], encoding='utf-8').read()
+body = src.split('device_is_md_array() {', 1)[1].split('\n}\n', 1)[0]
+for forbidden in ('uuid', 'UUID', 'cat ', 'read ', 'grep'):
+    assert forbidden not in body, (
+        'the md check parses %r out of sysfs; it must only test that the '
+        'directory exists' % forbidden)
+print('md check is presence-only OK')
+PY
+
+# The env rewrite keeps every other key, in order, and never duplicates one.
+rearm_env="$TMP/rearm-cache-agent.env"
+cat > "$rearm_env" <<'ENV'
+PT_CACHE_LISTEN=10.0.0.12:8082
+PT_CACHE_DATA_ROOT=/var/platinum/cache
+PT_CACHE_NODE_ID=cache_abc12345
+PT_CACHE_HIGH_WATERMARK=0.92
+ENV
+[ "$(read_env_file_key "$rearm_env" PT_CACHE_NODE_ID)" = cache_abc12345 ] \
+  || fail 'read_env_file_key did not read the node id out of the installed env file'
+[ -z "$(read_env_file_key "$rearm_env" PT_CACHE_STORAGE_GUARD_MOUNT || true)" ] \
+  || fail 'read_env_file_key invented a value for an absent key'
+set_env_file_key "$rearm_env" PT_CACHE_STORAGE_GUARD_MOUNT /var/platinum/cache
+set_env_file_key "$rearm_env" PT_CACHE_STORAGE_GUARD_MOUNT /var/platinum/cache
+[ "$(grep -c '^PT_CACHE_STORAGE_GUARD_MOUNT=' "$rearm_env")" = 1 ] \
+  || fail 'a second re-arm duplicated the guard key instead of rewriting it'
+grep -Fqx 'PT_CACHE_STORAGE_GUARD_MOUNT=/var/platinum/cache' "$rearm_env" || fail 'the guard key was not written'
+set_env_file_key "$rearm_env" PT_CACHE_HIGH_WATERMARK 0.80
+grep -Fqx 'PT_CACHE_HIGH_WATERMARK=0.80' "$rearm_env" || fail 'set_env_file_key did not rewrite an existing key'
+[ "$(head -n 1 "$rearm_env")" = 'PT_CACHE_LISTEN=10.0.0.12:8082' ] \
+  || fail 'set_env_file_key reordered or dropped the keys around the one it rewrote'
+[ "$(wc -l < "$rearm_env" | tr -d '[:space:]')" = 5 ] || fail 'set_env_file_key lost or duplicated a line'
+
+# It refuses everything that writes, and it refuses a token, with the wording
+# that proves the flag exists rather than an unknown-argument die.
+rearm_refuses_with() {
+  local want="$1"; shift
+  local out
+  if out="$(ENROLL_MODE=0 APPLY_PLAN_MODE=0 TOKEN_MODE='' CHECK_ARRAY_MODE=0 REARM_GUARD_MODE=0
+            main "$@" 2>&1)"; then
+    fail "--rearm-storage-guard accepted: $*"
+  fi
+  grep -Fq "$want" <<<"$out" || fail "expected '$want', got: $out"
+}
+rearm_refuses_with 'cannot be combined' \
+  --rearm-storage-guard --enroll --node cache_abc123 --control-plane https://api.example.test
+rearm_refuses_with 'needs no token' --rearm-storage-guard --token-stdin
+unset -f rearm_refuses_with
+
+# ── mkfs flags: -m 1, and nothing more adventurous ─────────────────────────
+# ext4's default -m 5 puts ~197 GB of a 3.96 TB array permanently out of the
+# cache's reach. -m 1 recovers ~158 GB of it and leaves ~39 GB the KERNEL
+# enforces against the unprivileged service account, underneath the store's own
+# sampled floor. An inode-ratio flag would spend the invariant that makes the
+# store's entry cap bind before the filesystem's inode ceiling, so there is
+# none.
+mkfs_line="$(grep -nE '^\s*mkfs\.ext4 ' "$SCRIPT" | head -1 | cut -d: -f2-)"
+[ -n "$mkfs_line" ] || fail 'no mkfs.ext4 invocation found in the installer'
+grep -Eq -- '(^|[[:space:]])-m 1([[:space:]]|$)' <<<"$mkfs_line" \
+  || fail "the cache filesystem is still formatted with ext4's default 5% root reserve: $mkfs_line"
+for flag in -i -N -E -T; do
+  if grep -Eq -- "(^|[[:space:]])$flag " <<<"$mkfs_line"; then
+    fail "mkfs carries $flag — inode/geometry tuning is deliberately not shipped: $mkfs_line"
+  fi
+done
+
+# ── device-mode capacity clamp ─────────────────────────────────────────────
+# A plan is approved against the RAW device size lsblk reported; mkfs then
+# spends some of it on the md data offset and ext4 metadata. That shortfall
+# used to be a die AFTER prepare_data_disk had already formatted the disk, and
+# re-planning the same token answers 409 — so the oneshot retried the identical
+# plan forever against a disk it had already destroyed.
+[ "$(clamped_capacity_bytes 900 1000)" = 900 ] || fail 'a capacity that fits was altered'
+[ "$(clamped_capacity_bytes 1000 1000)" = 1000 ] || fail 'a capacity exactly filling the filesystem was clamped'
+[ "$(clamped_capacity_bytes 1000 960)" = 960 ] || fail 'a 4% overhead shortfall was not clamped to the filesystem size'
+[ "$(clamped_capacity_bytes 1000 900)" = 900 ] || fail 'a shortfall of exactly 10% was refused instead of clamped'
+if (clamped_capacity_bytes 1000 899) >/dev/null 2>&1; then
+  fail 'a clamp costing more than 10% of the plan was accepted — that is the wrong device, not fs overhead'
+fi
+if (clamped_capacity_bytes 4000000000000 100000000000) >/dev/null 2>&1; then
+  fail 'a 40x capacity overshoot was silently clamped instead of refused'
+fi
+
+# …and the same rule driven through validate_data_root itself, which is what
+# register_node and write_env_file then read.
+dedicated_root="$TMP/dedicated-mount"
+mkdir -p "$dedicated_root"
+clamp_out="$(
+  DATA_ROOT="$dedicated_root"
+  CAPACITY_BYTES=1000000000000
+  ALLOW_SHARED_FILESYSTEM=0
+  export PT_TEST_MOUNT_TARGET="$dedicated_root"
+  export PT_TEST_MOUNTPOINT_YES="$dedicated_root"
+  export PT_TEST_MOUNT_OPTIONS='rw,relatime'
+  export PT_TEST_FS_SIZE=980000000000
+  export PT_TEST_FS_AVAIL=980000000000
+  validate_data_root >/dev/null || exit 1
+  printf '%s' "$CAPACITY_BYTES"
+)" || fail 'a device-mode capacity 2% over the real filesystem size wedged the install instead of clamping'
+[ "$clamp_out" = 980000000000 ] \
+  || fail "validate_data_root did not clamp CAPACITY_BYTES to the filesystem size (got '$clamp_out')"
+
+if (
+  DATA_ROOT="$dedicated_root"
+  CAPACITY_BYTES=1000000000000
+  ALLOW_SHARED_FILESYSTEM=0
+  export PT_TEST_MOUNT_TARGET="$dedicated_root"
+  export PT_TEST_MOUNTPOINT_YES="$dedicated_root"
+  export PT_TEST_MOUNT_OPTIONS='rw,relatime'
+  export PT_TEST_FS_SIZE=100000000000
+  export PT_TEST_FS_AVAIL=100000000000
+  validate_data_root
+) >/dev/null 2>&1; then
+  fail 'a 10x capacity overshoot was clamped rather than refused'
+fi
+
+# ── watermarks by measurement, never by mode ───────────────────────────────
+# 0.92/0.89 is safe only on a filesystem the cache genuinely has to itself. The
+# honest test of that is what the freshly mounted filesystem measures, not
+# which branch of the installer ran — a re-adopted filesystem someone else
+# formatted reaches the device-mode branch too.
+inode_headroom_ok 48000000 32000000 || fail 'exactly 1.5x the entry cap in inodes was refused'
+inode_headroom_ok 120000000 32000000 || fail 'a default-geometry ext4 inode count was refused'
+if inode_headroom_ok 47999999 32000000; then fail 'an inode count just under 1.5x the entry cap passed'; fi
+if inode_headroom_ok 4096 32000000; then fail 'an mkfs -N 4096 filesystem passed the inode invariant'; fi
+if inode_headroom_ok '' 32000000; then fail 'an unreadable inode count passed the invariant'; fi
+if inode_headroom_ok 120000000 ''; then fail 'an unknown entry cap passed the invariant'; fi
+
+wm="$(measured_watermarks 999000000 1000000000 1)"
+[ "$wm" = '0.92 0.89 ' ] || fail "an empty dedicated filesystem did not get the high watermarks: '$wm'"
+wm="$(measured_watermarks 980000000 1000000000 1)"
+[ "$wm" = '0.92 0.89 ' ] || fail "a filesystem at exactly 98% available did not get the high watermarks: '$wm'"
+# -m 5 leaves ~95% available on a freshly mounted, completely empty filesystem.
+wm="$(measured_watermarks 949000000 1000000000 1)"
+[[ "$wm" == '0.80 0.70 '* ]] || fail "an ext4 -m 5 filesystem was given the high watermarks: '$wm'"
+grep -Fq 'under 98%' <<<"$wm" || fail "the -m 5 fallback did not say why: '$wm'"
+# and the inode half of the same decision
+wm="$(measured_watermarks 999000000 1000000000 0)"
+[[ "$wm" == '0.80 0.70 '* ]] || fail "an inode-starved filesystem was given the high watermarks: '$wm'"
+grep -Fq 'entry cap in inodes' <<<"$wm" || fail "the inode fallback did not say why: '$wm'"
+wm="$(measured_watermarks '' '' 1)"
+[[ "$wm" == '0.80 0.70 '* ]] || fail "unreadable counters were given the high watermarks: '$wm'"
+
+wm_root="$TMP/wm-mount"
+mkdir -p "$wm_root"
+# The whole decision, driven through the function the installer actually calls.
+(
+  STORAGE_FORMATTED=1
+  MAX_INDEX_ENTRIES=32000000
+  export PT_TEST_STATFS_INODES=120000000 PT_TEST_STATFS_BAVAIL=999000000 PT_TEST_STATFS_BLOCKS=1000000000
+  measure_prepared_filesystem '' "$wm_root" >/dev/null || exit 1
+  [ "$FS_WATERMARK_HIGH" = 0.92 ] && [ "$FS_WATERMARK_LOW" = 0.89 ] && [ -z "$FS_WATERMARK_REASON" ]
+) || fail 'a freshly formatted, empty, inode-rich filesystem did not measure its way to 0.92/0.89'
+
+# A filesystem we were HANDED (a crashed apply re-adopting its own prior
+# format, a directory target) is not ours to reformat — it takes the
+# conservative pair with the reason recorded, and the install continues.
+(
+  STORAGE_FORMATTED=0
+  MAX_INDEX_ENTRIES=32000000
+  export PT_TEST_STATFS_INODES=4096 PT_TEST_STATFS_BAVAIL=950000000 PT_TEST_STATFS_BLOCKS=1000000000
+  measure_prepared_filesystem '' "$wm_root" >/dev/null || exit 1
+  [ "$FS_WATERMARK_HIGH" = 0.80 ] && [ "$FS_WATERMARK_LOW" = 0.70 ] && [ -n "$FS_WATERMARK_REASON" ]
+) || fail 'a re-adopted -m 5 / inode-poor filesystem did not fall back to 0.80/0.70 with a reason'
+
+# …but a filesystem THIS installer just created and that cannot hold 1.5x the
+# entry cap is a mkfs to redo, and it says so before registration rather than
+# ENOSPC-ing weeks later.
+if msg="$(
+  STORAGE_FORMATTED=1
+  MAX_INDEX_ENTRIES=32000000
+  export PT_TEST_STATFS_INODES=4096 PT_TEST_STATFS_BAVAIL=999000000 PT_TEST_STATFS_BLOCKS=1000000000
+  measure_prepared_filesystem '' "$wm_root" 2>&1
+)"; then
+  fail 'a freshly formatted filesystem with 4096 inodes was accepted'
+fi
+grep -Fq 'below 1.5x' <<<"$msg" || fail "the post-mkfs inode assertion does not name the invariant: $msg"
+
+# and the env file carries what was measured, not a constant
+(
+  DATA_ROOT="$wm_root"
+  INDEX_MEMORY_BYTES=1 MAX_INDEX_ENTRIES=1 GO_MEMORY_LIMIT_BYTES=1 CAPACITY_BYTES=1
+  STORAGE_GUARD_MOUNT=''
+  FS_WATERMARK_HIGH=0.92 FS_WATERMARK_LOW=0.89
+  write_env_file "$TMP/wm.env" cache_12345678 fr-par
+  grep -Fqx 'PT_CACHE_HIGH_WATERMARK=0.92' "$TMP/wm.env" && grep -Fqx 'PT_CACHE_LOW_WATERMARK=0.89' "$TMP/wm.env"
+) || fail 'write_env_file still hardcodes the eviction watermarks'
+
+# nothing may key the watermark on storage_mode
+if grep -nE 'STORAGE_MODE.*(0\.92|WATERMARK)|WATERMARK.*STORAGE_MODE' "$SCRIPT" | grep -q .; then
+  fail 'the eviction watermark is keyed on storage_mode instead of on measurement'
+fi
+
 # ── verify_shared_mount_present: the mount itself, before anything under it
 # is even inspected ─────────────────────────────────────────────────────────
 if (
@@ -837,6 +1507,22 @@ fi
   || fail 'lsblk shim does not report bytes for -b (the fixture itself is wrong)'
 [ "$(PT_TEST_DEV_SIZE=1024209543168 lsblk -ndo SIZE /dev/fake-disk)" = 1024209543168 ] \
   && fail 'lsblk shim reports bytes without -b, so it cannot catch the unit mismatch'
+# The lsblk shim serves a fixture and ignores the columns it was asked for, so
+# only the source can prove the inventory actually requests LABEL. Without it
+# every signature reads as foreign and a crashed apply of our own can never be
+# re-adopted through a fresh approval.
+python3 - "$SCRIPT" <<'PY'
+import re, sys
+src = open(sys.argv[1], encoding='utf-8').read()
+m = re.search(r'^\s*lsblk -J -b -o ([A-Z,]+)', src, re.M)
+assert m, 'no lsblk inventory enumeration found'
+cols = set(m.group(1).split(','))
+for col in ('NAME', 'TYPE', 'SIZE', 'FSTYPE', 'LABEL', 'PTTYPE', 'MODEL', 'SERIAL'):
+    assert col in cols, (
+        'the inventory does not read %s, so the control plane decides without it' % col, sorted(cols))
+print('inventory columns OK')
+PY
+
 python3 - "$SCRIPT" <<'PY'
 import re, sys
 src = open(sys.argv[1], encoding='utf-8').read()
@@ -974,5 +1660,25 @@ disk_mk_line="$(grep -nF 'install -d -m 0755 "$mount_point"' "$SCRIPT" | tail -1
 [ -n "$disk_anc_line" ] || fail 'prepare_data_disk never makes its mount-point ancestors traversable'
 [ "$disk_anc_line" -lt "$disk_mk_line" ] \
   || fail 'prepare_data_disk creates its mount point before making the ancestors traversable'
+
+# Device mode is safe by construction only if the filesystem that ends up at
+# the cache path is proved to be the device we approved. `mountpoint -q`
+# alone reintroduced the mount-shadowing bug: it accepts any mount at that
+# path, including one over the parent/root filesystem.
+python3 - "$SCRIPT" <<'PY'
+import re, sys
+src = open(sys.argv[1], encoding='utf-8').read()
+fn = re.search(r'^assert_mount_is_device\(\) \{(.*?)^\}', src, re.M | re.S)
+assert fn, 'missing post-mount device identity assertion'
+for required in ('mount_device_major_minor', 'st_rdev', 'not approved device'):
+    assert required in fn.group(1), 'mount identity assertion does not compare kernel device numbers: %s' % required
+prepare = re.search(r'^prepare_data_disk\(\) \{(.*?)^\}', src, re.M | re.S)
+assert prepare, 'missing prepare_data_disk'
+body = prepare.group(1)
+assert 'already mounted; refusing to format' in body, 'fresh format accepts an existing mount at the cache path'
+mount = body.index('mountpoint -q "$mount_point" || mount "$devpath" "$mount_point"')
+assert body.index('assert_mount_is_device "$mount_point" "$devpath"') > mount, 'new mount is never bound back to the approved device'
+print('device mount identity guard OK')
+PY
 
 printf 'install-cache-node-enroll: pass\n'

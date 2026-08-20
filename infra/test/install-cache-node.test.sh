@@ -10,6 +10,9 @@ mkdir -p "$TMP/bin" "$TMP/cache-mount"
 cat > "$TMP/bin/mountpoint" <<'SH'
 #!/usr/bin/env bash
 if [ "${PT_TEST_SHARED_FS:-0}" = 1 ]; then exit 1; fi
+# One specific path answers "not a mount point" so a shared-filesystem case can
+# be exercised alongside a dedicated one in the same run.
+[ -n "${PT_TEST_NOT_MOUNTPOINT:-}" ] && [ "${!#}" = "$PT_TEST_NOT_MOUNTPOINT" ] && exit 1
 exit 0
 SH
 cat > "$TMP/bin/findmnt" <<'SH'
@@ -18,7 +21,13 @@ printf '/dev/fake-cache ext4 rw,relatime\n'
 SH
 cat > "$TMP/bin/df" <<'SH'
 #!/usr/bin/env bash
-printf 'Size Avail\n1000000000 900000000\n'
+printf 'Size Avail\n%s %s\n' "${PT_TEST_FS_SIZE:-1000000000}" "${PT_TEST_FS_AVAIL:-900000000}"
+SH
+cat > "$TMP/bin/du" <<'SH'
+#!/usr/bin/env bash
+# GNU `du -sB1 --one-file-system` stand-in: the installer only ever reads the
+# first field, and macOS du has neither flag.
+printf '%s\t%s\n' "${PT_TEST_DU_BYTES:-0}" "${!#}"
 SH
 cat > "$TMP/bin/stat" <<'SH'
 #!/usr/bin/env bash
@@ -218,6 +227,143 @@ assert ring == {'active_kid': 'active-2', 'keys': [
     {'kid': 'active-2', 'public_key': 'A' * 43},
     {'kid': 'previous-1', 'public_key': 'B' * 43},
 ]}
+PY
+
+# The shared branch has to compute the SAME ceiling the control plane approved
+# against — Math.floor(available * 0.7). `available / 100 * 70` truncates twice
+# and lands up to 69 bytes low, so approving at the stated ceiling always
+# stranded the install with a one-time token already burned.
+for a in 0 1 9 10 13 4095 4096 999999 1000000000 650000000000 3799000000000 32000000000000; do
+  expected="$(python3 -c "import sys; print(int(sys.argv[1]) * 7 // 10)" "$a")"
+  actual=$(( a / 10 * 7 + a % 10 * 7 / 10 ))
+  [ "$actual" = "$expected" ] || {
+    echo "shared 70% ceiling for $a: got $actual, control plane approves against $expected" >&2
+    exit 1
+  }
+done
+
+# …and the data root's own blocks are credited back, because
+# prepare_shared_directory creates the directory BEFORE this re-reads df: the
+# box otherwise measures a filesystem 4096 bytes smaller than the one the
+# control plane approved against.
+SHARED_DATA_ROOT="$TMP/cache-mount/var/platinum/cache-l2"
+ALLOW_SHARED_FILESYSTEM=1
+DATA_ROOT="$SHARED_DATA_ROOT"
+mkdir -p "$DATA_ROOT"
+CAPACITY_BYTES=630000000
+if ! (
+  export PT_TEST_FS_SIZE=1000000000 PT_TEST_FS_AVAIL=$((900000000 - 4096)) PT_TEST_DU_BYTES=4096
+  export PT_TEST_NOT_MOUNTPOINT="$DATA_ROOT"
+  validate_data_root
+) >/dev/null 2>&1; then
+  echo 'a shared budget at exactly the approved ceiling was stranded by the data root itself' >&2
+  exit 1
+fi
+CAPACITY_BYTES=630000001
+if (
+  export PT_TEST_FS_SIZE=1000000000 PT_TEST_FS_AVAIL=$((900000000 - 4096)) PT_TEST_DU_BYTES=4096
+  export PT_TEST_NOT_MOUNTPOINT="$DATA_ROOT"
+  validate_data_root
+) >/dev/null 2>&1; then
+  echo 'a shared budget one byte above the approved ceiling was accepted' >&2
+  exit 1
+fi
+ALLOW_SHARED_FILESYSTEM=0
+DATA_ROOT="$TMP/cache-mount"
+rm -rf "$TMP/cache-mount/var"
+
+# ── the marker: a filesystem naming the cache node that owns it ────────────
+# The file is not evidence of who wrote it — root wrote it, and root could
+# write anything. Its value is that it LIVES ON THE FILESYSTEM: it travels with
+# that filesystem through any mount topology, and it is absent from the bare
+# mountpoint directory an unassembled array leaves behind. That is what turns
+# "did my array come back at this path?" into a question answered by looking
+# after the boot rather than predicted before it.
+MARKER_MOUNT="$TMP/marker-mount"
+mkdir -p "$MARKER_MOUNT"
+[ "$(storage_marker_path "$MARKER_MOUNT")" = "$MARKER_MOUNT/.platinum-cache-node" ] || {
+  echo 'the marker is not at the root of the claimed filesystem' >&2; exit 1; }
+# A filesystem that carries no marker says nothing, and reading it is not an
+# error the caller has to have anticipated.
+if read_storage_marker "$MARKER_MOUNT" >/dev/null 2>&1; then
+  echo 'an unmarked filesystem produced a marker value' >&2; exit 1
+fi
+
+write_storage_marker "$MARKER_MOUNT" unenrolled
+[ "$(read_storage_marker "$MARKER_MOUNT")" = unenrolled ] || {
+  echo 'the marker written before enrollment did not read back' >&2; exit 1; }
+# 0644, not 0600: the agent runs as the unprivileged platinum-cache user with
+# an empty CapabilityBoundingSet, so a 0600 root-owned marker is one it cannot
+# open at all — its post-boot check would then refuse forever, on every node.
+marker_mode="$(python3 -c 'import os,stat,sys; print(stat.S_IMODE(os.stat(sys.argv[1]).st_mode))' \
+  "$MARKER_MOUNT/.platinum-cache-node")"
+[ "$marker_mode" = 420 ] || { echo "the marker is not 0644 (got $marker_mode)" >&2; exit 1; }
+# Registration hands back the node id, and the marker is restamped with it so
+# the agent has something to compare its own id against.
+write_storage_marker "$MARKER_MOUNT" cache_12345678
+[ "$(read_storage_marker "$MARKER_MOUNT")" = cache_12345678 ] || {
+  echo 'the marker was not restamped with the node id' >&2; exit 1; }
+
+# A symlink cannot answer for a filesystem it does not live on: O_NOFOLLOW is
+# what stops a link to a marker that really does say the right thing, planted
+# on a filesystem that carries none.
+mkdir -p "$TMP/marker-decoy" "$TMP/marker-symlinked"
+printf 'cache_12345678\n' > "$TMP/marker-decoy/.platinum-cache-node"
+chmod 644 "$TMP/marker-decoy/.platinum-cache-node"
+ln -s "$TMP/marker-decoy/.platinum-cache-node" "$TMP/marker-symlinked/.platinum-cache-node"
+if read_storage_marker "$TMP/marker-symlinked" >/dev/null 2>&1; then
+  echo 'a symlinked marker was accepted' >&2; exit 1
+fi
+# A group- or world-WRITABLE marker is not one this installer wrote.
+chmod 666 "$MARKER_MOUNT/.platinum-cache-node"
+if read_storage_marker "$MARKER_MOUNT" >/dev/null 2>&1; then
+  echo 'a world-writable marker was accepted' >&2; exit 1
+fi
+chmod 644 "$MARKER_MOUNT/.platinum-cache-node"
+# A directory at the marker path is not a marker either.
+rm -rf "$TMP/marker-dir"; mkdir -p "$TMP/marker-dir/.platinum-cache-node"
+if read_storage_marker "$TMP/marker-dir" >/dev/null 2>&1; then
+  echo 'a directory at the marker path was accepted' >&2; exit 1
+fi
+
+# The agent re-proves the claim at startup and on every heartbeat, and this is
+# how it learns which filesystem to re-prove. A shared-directory node never
+# made the claim, so the check is not armed for it at all — which is what keeps
+# shared mode byte-identical to what it has always been.
+DATA_ROOT="$TMP/cache-mount"
+INDEX_MEMORY_BYTES=1 MAX_INDEX_ENTRIES=1 GO_MEMORY_LIMIT_BYTES=1 CAPACITY_BYTES=800000000
+STORAGE_GUARD_MOUNT=''
+write_env_file "$TMP/shared.env" cache_12345678 fr-par
+if grep -q 'PT_CACHE_STORAGE_GUARD_MOUNT' "$TMP/shared.env"; then
+  echo 'a shared-directory node armed the post-boot storage guard' >&2
+  exit 1
+fi
+STORAGE_GUARD_MOUNT="$TMP/cache-mount"
+write_env_file "$TMP/device.env" cache_12345678 fr-par
+grep -Fqx "PT_CACHE_STORAGE_GUARD_MOUNT=$TMP/cache-mount" "$TMP/device.env" || {
+  echo 'a device node did not tell the agent which filesystem to re-prove' >&2
+  exit 1
+}
+STORAGE_GUARD_MOUNT=''
+
+# Shared-directory mode must be what it always was. The env file a shared node
+# gets is asserted key-for-key against the pre-md set, so a field added for
+# device mode cannot quietly appear on a node that never claimed a filesystem.
+python3 - "$TMP/shared.env" <<'PY'
+import sys
+expected = [
+    'PT_CACHE_LISTEN', 'PT_CACHE_DATA_ROOT', 'PT_CACHE_ROOT', 'PT_CACHE_CAPACITY_BYTES',
+    'PT_CACHE_CONTROL_PLANE_URL', 'PT_CACHE_NODE_ID', 'PT_CACHE_CONTROL_PLANE_API_KEY_FILE',
+    'PT_CACHE_GRANT_PUBLIC_KEYRING_FILE', 'PT_CACHE_REGION', 'PT_CACHE_METRICS_LISTEN',
+    'PT_CACHE_MAX_OBJECT_BYTES', 'PT_CACHE_INDEX_MEMORY_BYTES', 'PT_CACHE_MAX_INDEX_ENTRIES',
+    'GOMEMLIMIT', 'PT_CACHE_HIGH_WATERMARK', 'PT_CACHE_LOW_WATERMARK',
+    'PT_CACHE_MAX_CONCURRENT_DATA_REQUESTS', 'PT_CACHE_MAX_CONCURRENT_GETS',
+    'PT_CACHE_MAX_CONCURRENT_PUTS',
+]
+with open(sys.argv[1], encoding='utf-8') as f:
+    keys = [line.split('=', 1)[0] for line in f.read().splitlines()
+            if line and not line.startswith('#')]
+assert keys == expected, f'shared-mode env drifted: {keys}'
 PY
 
 grep -Fq 'ProtectSystem=strict' "$ROOT/infra/systemd/platinum-cache-agent.service"
