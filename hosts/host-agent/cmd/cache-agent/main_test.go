@@ -919,3 +919,35 @@ func TestBootCapacityBytesClampsTheEnvironmentValueToTheDisk(t *testing.T) {
 		t.Fatalf("environment capacity within the disk = %d, want it untouched", got)
 	}
 }
+
+// A node that owns its whole filesystem is bounded by that filesystem's size,
+// not by 70% of what happens to be free — but only if it says how big the
+// filesystem is. Nothing else in the agent changes: the control plane decides
+// the policy, the node just reports the measurement.
+func TestControlPlaneHeartbeatReportsFilesystemTotalBytes(t *testing.T) {
+	control, store, cacheServer, _, sent := capacityControl(t, 0, 1<<42)
+	if _, err := control.heartbeat(context.Background(), cacheServer, store); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := sent["filesystem_total_bytes"].(float64)
+	if !ok || int64(got) != 1<<42 {
+		t.Fatalf("heartbeat filesystem_total_bytes = %v, want %d", sent["filesystem_total_bytes"], int64(1)<<42)
+	}
+	// Free space is still reported beside it; the two are not interchangeable.
+	if _, ok := sent["filesystem_available_bytes"]; !ok {
+		t.Fatalf("heartbeat dropped filesystem_available_bytes: %+v", sent)
+	}
+}
+
+// An agent that cannot measure its filesystem must still heartbeat. The field
+// is omitted, and the control plane keeps the conservative ceiling.
+func TestControlPlaneHeartbeatOmitsUnmeasurableFilesystemTotal(t *testing.T) {
+	control, store, cacheServer, _, sent := capacityControl(t, 0, 0)
+	control.filesystemTotal = func(string) (int64, error) { return 0, errors.New("statfs refused") }
+	if _, err := control.heartbeat(context.Background(), cacheServer, store); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := sent["filesystem_total_bytes"]; ok {
+		t.Fatalf("heartbeat reported an unmeasurable filesystem size: %+v", sent)
+	}
+}

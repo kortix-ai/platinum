@@ -248,6 +248,19 @@ func run() error {
 		cacheServer.RefuseServing(refusal)
 	}
 
+	// Answered once at startup as well as on every heartbeat, so the reason is
+	// in the journal from the first second rather than five seconds later — and
+	// so a legacy static node, which has no heartbeat, still stops serving.
+	if control != nil {
+		if err := control.storage.verify(); err != nil {
+			log.Printf("cache-agent refusing to serve: %v", err)
+			cacheServer.SetServeData(false)
+		}
+	} else if err := storageGuardFromEnv().verify(); err != nil {
+		log.Printf("cache-agent refusing to serve: %v", err)
+		cacheServer.SetServeData(false)
+	}
+
 	var background sync.WaitGroup
 	if control != nil {
 		control.startup = startup
@@ -548,6 +561,11 @@ type controlPlaneConfig struct {
 	cacheRoot         string
 	capacityStateFile string
 	filesystemTotal   func(string) (int64, error)
+	// Re-proves, on every heartbeat, that the filesystem this node was sized
+	// against is still the one the installer formatted. Nil on a shared-
+	// directory node, which never claimed a whole filesystem.
+	storage        *storageGuard
+	lastGuardError string
 	// startup is the index scan's own progress, so a beat can report how long
 	// the cold scan took. At 3.5 TB resident that is minutes, and it is the
 	// number the deploy timeout has to be set from.
@@ -595,6 +613,7 @@ func controlPlaneConfigFromEnv() (*controlPlaneConfig, error) {
 		base: base, nodeID: nodeID, key: key, client: client, now: time.Now,
 		cacheRoot:         envOr("PT_CACHE_ROOT", defaultRoot),
 		capacityStateFile: envOr("PT_CACHE_CAPACITY_STATE_FILE", defaultCapacityStateFile),
+		storage:           storageGuardFromEnv(),
 		filesystemTotal:   filesystemTotalBytes,
 		interval:          5 * time.Second, failClosedAfter: 30 * time.Second,
 	}, nil
@@ -760,6 +779,47 @@ func (c *controlPlaneConfig) heartbeat(ctx context.Context, server *regionalcach
 		// and node reality is observable instead of silent.
 		"capacity_bytes": st.CapacityBytes,
 	}
+	// The SIZE of the filesystem holding the cache, alongside its free space.
+	// On a node that owns its whole filesystem the control plane bounds a
+	// capacity raise by this instead of by 70% of what is free — the cache's
+	// own bytes are not free, and a disk the cache already owns has nobody to
+	// leave the other 30% for. Absent when it cannot be measured; the control
+	// plane then keeps the conservative ceiling.
+	if c.filesystemTotal != nil && c.cacheRoot != "" {
+		if total, err := c.filesystemTotal(c.cacheRoot); err == nil && total > 0 {
+			heartbeat["filesystem_total_bytes"] = total
+		}
+	}
+	// The post-boot half of the whole-filesystem claim. A node that no longer
+	// owns the filesystem it was sized against must not serve from it — but it
+	// must still heartbeat, because the reason is the only thing that turns
+	// "this node went dark" into something an operator can act on.
+	//
+	// storage_guard_mount is sent UNCONDITIONALLY whenever the guard is armed,
+	// not only when it fails: with only an error field, "guard passing" and
+	// "guard was never armed" are the same beat, and deleting one line from
+	// cache-agent.env silently disarms the check while whole-filesystem
+	// capacity stays in force. The control plane refuses to serve a
+	// whole-filesystem node whose beat does not carry this.
+	guardErr := ""
+	if c.storage.armed() {
+		heartbeat["storage_guard_mount"] = c.storage.mount
+		if err := c.storage.verify(); err != nil {
+			guardErr = err.Error()
+			if runes := []rune(guardErr); len(runes) > 500 {
+				guardErr = string(runes[:500])
+			}
+			heartbeat["storage_guard_error"] = guardErr
+		}
+	}
+	if guardErr != c.lastGuardError {
+		if guardErr == "" {
+			log.Printf("cache-agent storage check passed; serve_data follows the control plane again")
+		} else {
+			log.Printf("cache-agent refusing to serve: %s", guardErr)
+		}
+		c.lastGuardError = guardErr
+	}
 	if st.LastDiskError != "" {
 		runes := []rune(st.LastDiskError)
 		if len(runes) > 500 {
@@ -809,6 +869,9 @@ func (c *controlPlaneConfig) heartbeat(ctx context.Context, server *regionalcach
 	// refused adoption is logged and the heartbeat still stands.
 	if decoded.CapacityBytes != nil {
 		c.adoptCapacityBytes(*decoded.CapacityBytes, store)
+	}
+	if guardErr != "" {
+		return false, nil
 	}
 	return *decoded.ServeData, nil
 }
