@@ -7,6 +7,7 @@ import {
   cacheGrantEnrollmentIdentity,
   cacheNodeCapacityCeiling,
   cacheNodeEnrollmentReadiness,
+  cacheNodeFault,
   cacheNodeShouldServeData,
   normalizeCacheEndpoint,
 } from './cacheNodes';
@@ -129,5 +130,47 @@ describe('cacheNodeEnrollmentReadiness', () => {
     expect(cacheNodeShouldServeData('disabled')).toBe(false);
     expect(cacheNodeEligibleForTopology('disabled')).toBe(false);
     expect(cacheNodeShouldServeData('unknown')).toBe(false);
+  });
+});
+
+describe('cacheNodeFault', () => {
+  const ready = (metadata: Record<string, unknown>, ageMs = 1_000) => ({
+    state: 'ready',
+    lastHeartbeat: new Date(Date.now() - ageMs),
+    metadata,
+  });
+
+  test('a healthy, fresh node has no fault', () => {
+    expect(cacheNodeFault(ready({ disk_healthy: true }))).toBeNull();
+    expect(cacheNodeFault(ready({}))).toBeNull();
+  });
+
+  test('a node briefly between beats is not a fault', () => {
+    // This is the distinction from `healthy`, which is a 30-second freshness
+    // question and goes false during any restart.
+    expect(cacheNodeFault(ready({ disk_healthy: true }, 45_000))).toBeNull();
+  });
+
+  test('five minutes of silence is stale, and a node that never beat is too', () => {
+    expect(cacheNodeFault(ready({ disk_healthy: true }, 5 * 60_000))).toBe('stale');
+    expect(cacheNodeFault({ state: 'ready', lastHeartbeat: null, metadata: {} })).toBe('stale');
+  });
+
+  test('names each self-reported fault, worst first', () => {
+    expect(cacheNodeFault(ready({ storage_guard_error: 'marker missing', disk_healthy: false }))).toBe('storage_guard');
+    expect(cacheNodeFault(ready({ disk_healthy: false, serve_refusal: 'budget too big' }))).toBe('disk');
+    expect(cacheNodeFault(ready({ serve_refusal: 'budget too big', index_limited_by: 'inodes' }))).toBe('refusing');
+    expect(cacheNodeFault(ready({ index_limited_by: 'inodes' }))).toBe('index_limited');
+  });
+
+  test('empty strings are not faults', () => {
+    expect(cacheNodeFault(ready({ storage_guard_error: '', serve_refusal: '  ', index_limited_by: '' }))).toBeNull();
+  });
+
+  test('a node that is not ready has no fault to report', () => {
+    // Draining and disabled are deliberate operator states, not incidents.
+    for (const state of ['draining', 'disabled', 'registering']) {
+      expect(cacheNodeFault({ state, lastHeartbeat: null, metadata: { disk_healthy: false } })).toBeNull();
+    }
   });
 });

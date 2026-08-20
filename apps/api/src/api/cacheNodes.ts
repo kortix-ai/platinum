@@ -26,6 +26,7 @@ import { authCacheKey, evict } from '../authCache';
 import { clientIpFromHeaders } from '../rateLimit';
 import { CACHE_GRANT_PURPOSE, cacheGrantPublicKeys } from '../cacheGrant';
 import { cacheNodeDepoolDecision } from '../cacheTopology';
+import { CACHE_NODE_STALE_AFTER_MS } from '../cacheNodeStaleWatch';
 
 const TOKEN_TTL_S = 24 * 60 * 60;
 const TOKEN_MAX_TTL_S = 7 * 24 * 60 * 60;
@@ -323,6 +324,38 @@ export function cacheNodeShouldServeData(state: string): boolean {
   return state === 'ready' || state === 'draining';
 }
 
+/**
+ * The one thing wrong with this node, or null.
+ *
+ * Deliberately separate from `healthy`. `healthy` is a freshness question —
+ * "did this node beat in the last thirty seconds" — and answers false for a
+ * node mid-restart, which is normal and not worth an operator's attention. A
+ * fault is the node telling us something is wrong that will not fix itself.
+ * Rendering the two as one badge is how "briefly restarting" and "its array
+ * did not reassemble" came to look identical.
+ *
+ * Ordered by what an operator should act on first, and returns one rather than
+ * a set: a node that has been silent for ten minutes is also reporting a stale
+ * disk_healthy, and listing both invites chasing the wrong one.
+ */
+export function cacheNodeFault(
+  row: { state: string; lastHeartbeat: Date | null; metadata: Record<string, unknown> | null },
+  now = Date.now(),
+): 'stale' | 'storage_guard' | 'disk' | 'refusing' | 'index_limited' | null {
+  if (row.state !== 'ready') return null;
+  const ageMs = row.lastHeartbeat ? now - row.lastHeartbeat.getTime() : Number.POSITIVE_INFINITY;
+  if (ageMs >= CACHE_NODE_STALE_AFTER_MS) return 'stale';
+  const metadata = row.metadata ?? {};
+  const nonEmpty = (v: unknown): boolean => typeof v === 'string' && v.trim() !== '';
+  if (nonEmpty(metadata.storage_guard_error)) return 'storage_guard';
+  if (metadata.disk_healthy === false) return 'disk';
+  if (nonEmpty(metadata.serve_refusal)) return 'refusing';
+  // Last, because it is the only one that is not an incident: the node is
+  // serving correctly, just with a smaller index than it was configured for.
+  if (nonEmpty(metadata.index_limited_by)) return 'index_limited';
+  return null;
+}
+
 function nodeView(row: typeof cacheNodes.$inferSelect) {
   const age = row.lastHeartbeat ? Math.max(0, (Date.now() - row.lastHeartbeat.getTime()) / 1000) : null;
   return {
@@ -337,6 +370,12 @@ function nodeView(row: typeof cacheNodes.$inferSelect) {
     last_heartbeat: row.lastHeartbeat?.toISOString() ?? null,
     heartbeat_age_seconds: age === null ? null : Math.round(age),
     healthy: row.state === 'ready' && age !== null && age < 30,
+    // Distinct from `healthy`: a fault is the node reporting something wrong
+    // that will not fix itself, not merely a beat it has not sent yet.
+    fault: cacheNodeFault(row),
+    // Depooled from host topology by the hysteretic health check. A node can
+    // be depooled while still looking fresh, and vice versa during the window.
+    topology_depooled: (row.metadata as Record<string, unknown> | null)?.topology_depooled === true,
     agent_version: row.agentVersion,
     metadata: row.metadata,
     created_at: row.createdAt.toISOString(),

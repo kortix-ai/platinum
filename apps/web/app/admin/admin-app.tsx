@@ -2203,6 +2203,31 @@ const PendingCacheNodeCard = ({ row, token, onChanged, onChooseDisk, onRemint })
     </div>`;
 };
 
+// A node's FAULT, which is not the same question as its freshness badge.
+//
+// The freshness badge answers "did this node beat in the last 30 seconds",
+// which goes amber during any restart — normal, and not worth an operator's
+// attention. A fault is the node telling us something is wrong that will not
+// fix itself: its storage guard could not re-prove the filesystem, its disk
+// turned unhealthy, it refused to serve a budget its disk cannot hold, or it
+// is running a smaller object index than it was configured for. Rendering
+// both through one badge is how "briefly restarting" and "its array did not
+// reassemble" came to look identical.
+//
+// The control plane decides which one applies (cacheNodeFault); this is only
+// the wording and the colour.
+const CACHE_FAULT = {
+  stale: { label: 'no heartbeat', tone: 'red', hint: 'this node has been silent for over five minutes — it is out of host topology and serving nothing' },
+  storage_guard: { label: 'storage guard', tone: 'red', hint: 'the node could not re-prove its data filesystem after a boot' },
+  disk: { label: 'disk unhealthy', tone: 'red', hint: 'the node reported ENOSPC, EROFS or EIO on its cache filesystem' },
+  refusing: { label: 'refusing to serve', tone: 'red', hint: 'the node refused its configured budget: it does not fit the filesystem it was pointed at' },
+  index_limited: { label: 'index limited', tone: 'amber', hint: 'the filesystem has too few inodes for the configured object index, so the node lowered it — serving correctly, just smaller' },
+};
+const CACHE_FAULT_CLASS = {
+  red: 'border-red-900/50 bg-red-950/30 text-red-400',
+  amber: 'border-amber-900/50 bg-amber-950/30 text-amber-400',
+};
+
 // Card twin of HostCard — same frame, same metric-bar language. Every column
 // the old wide table carried survives here: label + node id, region,
 // endpoint, state, weight, capacity/used (a bar, like host ram/cpu sold),
@@ -2218,6 +2243,15 @@ const CacheNodeCard = ({ node, token, onChanged, onEdit }) => {
   const errors = Number(node.metadata?.error_count || 0);
   const objects = Number(node.metadata?.object_count || 0);
   const evictions = Number(node.metadata?.eviction_count || 0);
+  const fault = CACHE_FAULT[node.fault];
+  const freeInodes = Number(node.metadata?.filesystem_free_inodes || 0);
+  const minFree = Number(node.metadata?.min_free_bytes || 0);
+  // Headroom is what this node can still take before its own floor stops it,
+  // which is the number that matters and is not the same as free space: the
+  // store refuses to spend the last min_free_bytes of the filesystem whatever
+  // its budget says.
+  const available = Number(node.metadata?.filesystem_available_bytes || 0);
+  const headroom = available > 0 ? Math.max(0, available - minFree) : null;
   return html`
     <div key=${node.id} class="frame bg-black/[0.02] p-3">
       <div class="flex items-start justify-between gap-2">
@@ -2230,6 +2264,12 @@ const CacheNodeCard = ({ node, token, onChanged, onEdit }) => {
       <div class="mt-1 text-[10px] text-zinc-500 truncate" title=${node.endpoint}>
         ${node.region} · <span class="font-mono">${node.endpoint}</span>
       </div>
+      ${fault && html`
+        <div class=${`mt-2 flex items-center gap-1 border px-1.5 py-1 text-[10px] ${CACHE_FAULT_CLASS[fault.tone]}`} title=${fault.hint}>
+          <${AlertTriangle} className="w-3 h-3 shrink-0" strokeWidth=${1.5}/>
+          <span class="truncate">${fault.label}</span>
+          ${node.topology_depooled && html`<span class="ml-auto shrink-0 opacity-80">depooled</span>`}
+        </div>`}
 
       <div class="mt-2 flex items-center justify-between gap-2 text-[11px] text-zinc-500">
         <span>agent <span class="font-mono text-zinc-300">${node.agent_version || '—'}</span></span>
@@ -2238,6 +2278,14 @@ const CacheNodeCard = ({ node, token, onChanged, onEdit }) => {
       <div class="mt-1 flex items-center justify-between gap-2 text-[11px] text-zinc-500">
         <span>objects <span class="font-mono text-zinc-300 tabular-nums">${objects.toLocaleString()}</span></span>
         <span>evictions <span class="font-mono text-zinc-300 tabular-nums">${evictions.toLocaleString()}</span></span>
+      </div>
+      <div class="mt-1 flex items-center justify-between gap-2 text-[11px] text-zinc-500">
+        <span title="free bytes minus the floor the node refuses to spend">headroom <span class="font-mono text-zinc-300 tabular-nums">${headroom === null ? '—' : fmtBytes(headroom)}</span></span>
+        <span title=${`the node holds back ${minFree ? fmtBytes(minFree) : 'a floor'} of this filesystem whatever its budget says`}>floor <span class="font-mono text-zinc-300 tabular-nums">${minFree ? fmtBytes(minFree) : '—'}</span></span>
+      </div>
+      <div class="mt-1 flex items-center justify-between gap-2 text-[11px] text-zinc-500">
+        <span title="0 means this filesystem does not account inodes, not that none are left">free inodes <span class="font-mono text-zinc-300 tabular-nums">${freeInodes ? freeInodes.toLocaleString() : '—'}</span></span>
+        <span>index <span class="font-mono text-zinc-300 tabular-nums">${node.metadata?.index_limited_by ? String(node.metadata.index_limited_by) : 'configured'}</span></span>
       </div>
 
       <div class="mt-2 space-y-1.5 text-[11px]">
