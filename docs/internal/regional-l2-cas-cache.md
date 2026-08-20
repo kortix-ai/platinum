@@ -11,6 +11,10 @@
 > This document specifies the L2 component. It is not the complete instant-resume
 > design. See [Instant cold resume architecture](instant-cold-resume.md) for the
 > bounded full-replica, demand-hydration, and eager-fallback plan.
+>
+> For standing a node up on a box whose disks all carry the OS — the ordinary
+> bare-metal case — see
+> [Enrolling a cache node on an md array](cache-node-array-enrollment-runbook.md).
 
 ## 1. Decision
 
