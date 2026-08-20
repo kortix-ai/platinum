@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -218,13 +219,19 @@ type Store struct {
 	diskAvailable    func(string) (int64, error)
 	diskTotal        func(string) (int64, error)
 	diskInodes       func(string) (int64, int64, error)
-	ready            atomic.Bool
-	diskHealthy      atomic.Bool
-	diskRecoveryOps  atomic.Int32
-	evicted          atomic.Uint64
-	lastDiskErrorMu  sync.RWMutex
-	lastDiskError    string
-	lastDiskErrorAt  time.Time
+	// indexLimitedBy names the constraint that set maxIndexEntries when it was
+	// not the operator's own number: "inodes" when the filesystem could not
+	// hold one file per configured entry. Empty means the configured limit
+	// stands. Reported so a node quietly running at a fraction of its intended
+	// index is visible instead of merely slow.
+	indexLimitedBy  string
+	ready           atomic.Bool
+	diskHealthy     atomic.Bool
+	diskRecoveryOps atomic.Int32
+	evicted         atomic.Uint64
+	lastDiskErrorMu sync.RWMutex
+	lastDiskError   string
+	lastDiskErrorAt time.Time
 
 	startupStarted        time.Time
 	startupFilesSeen      int
@@ -251,8 +258,11 @@ type StoreStats struct {
 	// the filesystem this cache will refuse to take whatever its budget says.
 	// Reported so the control plane can subtract it from a proposed ceiling
 	// instead of approving a budget the store will not spend.
-	MinFreeBytes        int64
-	MaxIndexEntries     int
+	MinFreeBytes    int64
+	MaxIndexEntries int
+	// IndexLimitedBy is "inodes" when the filesystem, not the configuration,
+	// set MaxIndexEntries. Empty otherwise.
+	IndexLimitedBy      string
 	MaxIndexMemoryBytes int64
 	ReservedEntries     int
 	Entries             int
@@ -313,6 +323,39 @@ func NewStore(cfg StoreConfig, verify VerifyFunc) (*Store, error) {
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return nil, fmt.Errorf("regional cache: create root: %w", err)
 	}
+	diskInodes := cfg.DiskInodes
+	if diskInodes == nil {
+		diskInodes = defaultDiskInodes
+	}
+	// Clamp the object-index limit to the inodes the filesystem actually has.
+	//
+	// The store's entry cap is a graceful limit: reaching it evicts. The
+	// filesystem's inode ceiling is not: reaching it is ENOSPC on a write, and
+	// the store reads that as a disk fault and turns the node dark. So the
+	// graceful limit must bind first, and that is only true if the entry cap
+	// is comfortably below the inode table — which nothing guarantees, because
+	// the filesystem may have been made by an operator, adopted from a prior
+	// format, or shared with an OS that is spending inodes of its own.
+	//
+	// Rather than assert the invariant at mkfs time and hope, verify it at
+	// every boot and lower the cap when it does not hold. This is what makes
+	// inode ENOSPC unreachable regardless of who created the filesystem, and
+	// it costs one statfs per process start.
+	//
+	// A filesystem that does not account inodes reports 0 and is left alone.
+	indexLimitedBy := ""
+	if _, totalInodes, inodeErr := diskInodes(root); inodeErr != nil {
+		log.Printf("regional cache: cannot read inode counters for %s, leaving the index limit at %d: %v", root, maxIndexEntries, inodeErr)
+	} else if totalInodes > 0 && totalInodes < int64(maxIndexEntries)*11/10 {
+		clamped := totalInodes * 85 / 100
+		if clamped < 1 {
+			clamped = 1
+		}
+		log.Printf("regional cache: lowering max index entries %d -> %d; %s has only %d inodes and the store's entry cap must bind before the filesystem's",
+			maxIndexEntries, clamped, root, totalInodes)
+		maxIndexEntries = int(clamped)
+		indexLimitedBy = "inodes"
+	}
 	now := cfg.Now
 	if now == nil {
 		now = time.Now
@@ -337,6 +380,7 @@ func NewStore(cfg StoreConfig, verify VerifyFunc) (*Store, error) {
 		diskAvailable:       cfg.DiskAvailableBytes,
 		diskTotal:           cfg.DiskTotalBytes,
 		diskInodes:          cfg.DiskInodes,
+		indexLimitedBy:      indexLimitedBy,
 		startupStarted:      time.Now(),
 		scanProgressEvery:   scanProgressEvery,
 		onStartupProgress:   cfg.OnStartupProgress,
@@ -1287,6 +1331,7 @@ func (s *Store) Stats() StoreStats {
 		FilesystemTotalInodes:    totalInodes,
 		MinFreeBytes:             minFreeBytesFor(total),
 		MaxIndexEntries:          s.maxIndexEntries,
+		IndexLimitedBy:           s.indexLimitedBy,
 		MaxIndexMemoryBytes:      s.maxIndexMemoryBytes,
 		ReservedEntries:          s.reservedEntries,
 		Entries:                  len(s.entries),

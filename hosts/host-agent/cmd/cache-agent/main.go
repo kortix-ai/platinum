@@ -705,7 +705,11 @@ func (c *controlPlaneConfig) heartbeat(ctx context.Context, server *regionalcach
 		"filesystem_free_inodes":  st.FilesystemFreeInodes,
 		"filesystem_total_inodes": st.FilesystemTotalInodes,
 		"min_free_bytes":          st.MinFreeBytes,
-		"agent_version":           agentVersion,
+		// Non-empty when the filesystem, not the configuration, set the index
+		// limit. A node running a much smaller index than its operator asked
+		// for is otherwise only visible as an unexplained low object count.
+		"index_limited_by": st.IndexLimitedBy,
+		"agent_version":    agentVersion,
 		// The capacity this node is ACTUALLY running at. The control plane
 		// keeps it as node_capacity_bytes so drift between the registry row
 		// and node reality is observable instead of silent.

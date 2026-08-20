@@ -178,3 +178,77 @@ func TestMinFreeInodesNeverExceedsHalfTheTable(t *testing.T) {
 		}
 	}
 }
+
+// The store's entry cap evicts; the filesystem's inode ceiling does not. So the
+// cap has to bind first, and nothing about the filesystem guarantees that — it
+// may have been made by an operator, adopted from a prior format, or shared
+// with an OS spending inodes of its own. The store checks at every boot.
+func TestNewStoreClampsIndexLimitToTheFilesystemsInodes(t *testing.T) {
+	s, err := NewStore(StoreConfig{
+		Root: t.TempDir(), CapacityBytes: 1 << 30, MaxObjectBytes: 1 << 20,
+		HighWatermark: .8, LowWatermark: .5,
+		MaxIndexEntries:    1_000_000,
+		DiskAvailableBytes: func(string) (int64, error) { return 1 << 40, nil },
+		DiskTotalBytes:     func(string) (int64, error) { return 1 << 40, nil },
+		DiskInodes:         func(string) (int64, int64, error) { return 400_000, 500_000, nil },
+	}, rawVerifier)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats := s.Stats()
+	if stats.MaxIndexEntries != 425_000 {
+		t.Fatalf("MaxIndexEntries = %d, want 425000 (85%% of a 500k inode table)", stats.MaxIndexEntries)
+	}
+	if stats.IndexLimitedBy != "inodes" {
+		t.Fatalf("IndexLimitedBy = %q, want %q", stats.IndexLimitedBy, "inodes")
+	}
+}
+
+// A filesystem with room to spare leaves the operator's number alone, and says
+// so — a node reporting "inodes" when it is not inode-limited would send an
+// operator hunting a problem that is not there.
+func TestNewStoreLeavesIndexLimitAloneWhenTheFilesystemHasHeadroom(t *testing.T) {
+	for name, inodes := range map[string]func(string) (int64, int64, error){
+		"ample":         func(string) (int64, int64, error) { return 100_000_000, 120_000_000, nil },
+		"not accounted": func(string) (int64, int64, error) { return 0, 0, nil },
+		"unreadable":    func(string) (int64, int64, error) { return 0, 0, errors.New("statfs failed") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, err := NewStore(StoreConfig{
+				Root: t.TempDir(), CapacityBytes: 1 << 30, MaxObjectBytes: 1 << 20,
+				HighWatermark: .8, LowWatermark: .5,
+				MaxIndexEntries:    1_000_000,
+				DiskAvailableBytes: func(string) (int64, error) { return 1 << 40, nil },
+				DiskTotalBytes:     func(string) (int64, error) { return 1 << 40, nil },
+				DiskInodes:         inodes,
+			}, rawVerifier)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stats := s.Stats(); stats.MaxIndexEntries != 1_000_000 || stats.IndexLimitedBy != "" {
+				t.Fatalf("index limit = %d limited_by=%q, want the configured 1000000 and no limit",
+					stats.MaxIndexEntries, stats.IndexLimitedBy)
+			}
+		})
+	}
+}
+
+// A table small enough that 85% rounds toward zero must still leave a store
+// that can hold something. A cap of 0 is a node that refuses every write for
+// the rest of its life.
+func TestNewStoreClampedIndexLimitNeverReachesZero(t *testing.T) {
+	s, err := NewStore(StoreConfig{
+		Root: t.TempDir(), CapacityBytes: 1 << 20, MaxObjectBytes: 1 << 10,
+		HighWatermark: .8, LowWatermark: .5,
+		MaxIndexEntries:    1_000,
+		DiskAvailableBytes: func(string) (int64, error) { return 1 << 40, nil },
+		DiskTotalBytes:     func(string) (int64, error) { return 1 << 40, nil },
+		DiskInodes:         func(string) (int64, int64, error) { return 1, 1, nil },
+	}, rawVerifier)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Stats().MaxIndexEntries; got < 1 {
+		t.Fatalf("MaxIndexEntries = %d, want at least 1", got)
+	}
+}

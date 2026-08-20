@@ -638,6 +638,13 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Fprintf(w, "platinum_regional_cache_min_free_bytes %d\n", st.MinFreeBytes)
 	_, _ = fmt.Fprintf(w, "platinum_regional_cache_entries %d\n", st.Entries)
 	_, _ = fmt.Fprintf(w, "platinum_regional_cache_index_limit %d\n", st.MaxIndexEntries)
+	// 1 when the FILESYSTEM set the index limit rather than the configuration —
+	// a node quietly running at a fraction of its intended index.
+	if st.IndexLimitedBy == "" {
+		_, _ = io.WriteString(w, "platinum_regional_cache_index_limited_by_filesystem 0\n")
+	} else {
+		_, _ = io.WriteString(w, "platinum_regional_cache_index_limited_by_filesystem 1\n")
+	}
 	_, _ = fmt.Fprintf(w, "platinum_regional_cache_index_memory_limit_bytes %d\n", st.MaxIndexMemoryBytes)
 	if st.DiskHealthy {
 		_, _ = io.WriteString(w, "platinum_regional_cache_disk_healthy 1\n")
