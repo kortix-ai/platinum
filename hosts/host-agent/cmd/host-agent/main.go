@@ -2845,14 +2845,6 @@ func handle(ctx context.Context, c hostCommand) {
 			break
 		}
 		cloneMs := time.Since(t0).Milliseconds()
-		fsck, ferr := repairBackupRootfs(stagingRootfs)
-		if ferr != nil {
-			errMsg = fmt.Sprintf("backup rootfs integrity gate: %v", ferr)
-			break
-		}
-		if len(fsck.Structural) > 0 {
-			reportBackupFsckRepair(p.SandboxID, fsck.Structural)
-		}
 		// A SLOW CLONE IS NOT AN INCIDENT ANY MORE, so this LOGS and does not page.
 		//
 		// It paged when the clone held the VM paused: every millisecond was a
@@ -2875,6 +2867,14 @@ func handle(ctx context.Context, c hostCommand) {
 		if cloneMs > 60000 {
 			log.Printf("[host-agent] sandbox %s slow backup reflink: %dms (VM was NOT paused; "+
 				"disk contention, not downtime — the backup still completes)", p.SandboxID, cloneMs)
+		}
+		fsck, ferr := repairBackupRootfs(stagingRootfs)
+		if ferr != nil {
+			errMsg = fmt.Sprintf("backup rootfs integrity gate: %v", ferr)
+			break
+		}
+		if len(fsck.Structural) > 0 {
+			reportBackupFsckRepair(p.SandboxID, fsck.Structural)
 		}
 
 		// Tar+zstd the staged rootfs alongside a tiny meta.json so the
