@@ -2013,6 +2013,25 @@ print('%d:%d' % (os.major(st.st_dev), os.minor(st.st_dev)))
 PY
 }
 
+# Prove that a mount point is backed by the block device selected by this
+# plan.  `mountpoint -q` only tells us that *something* is mounted there; it
+# is deliberately insufficient after the mount-shadowing incidents.
+assert_mount_is_device() {
+  local mount_point="$1" devpath="$2" mounted expected
+  mounted="$(mount_device_major_minor "$mount_point")" \
+    || die "could not read the mounted device at $mount_point"
+  expected="$(python3 - "$devpath" <<'PY'
+import os, stat, sys
+st = os.stat(sys.argv[1])
+if not stat.S_ISBLK(st.st_mode):
+    raise SystemExit(1)
+print('%d:%d' % (os.major(st.st_rdev), os.minor(st.st_rdev)))
+PY
+)" || die "could not read block-device identity for $devpath"
+  [ "$mounted" = "$expected" ] \
+    || die "$mount_point is backed by $mounted, not approved device $devpath ($expected); refusing"
+}
+
 # Whether the kernel says this device is an md array. The check is that the
 # directory EXISTS — nothing is read out of it, and no array uuid is compared
 # against anything. An array uuid that three separate implementations parse and
@@ -2999,6 +3018,14 @@ prepare_data_disk() {
   log "target: $devpath"
   ensure_traversable_ancestors "$mount_point"
   install -d -m 0755 "$mount_point"
+  # A mount at this path is never evidence that it is our target. In
+  # particular, a mount shadow placed over the cache path makes mountpoint(1)
+  # succeed while writes land somewhere other than the device we just checked.
+  # The only idempotent case is a retry of our prior format, and even then the
+  # mounted block device must be exactly the planned target below.
+  if mountpoint -q "$mount_point" && [ "$skip_mkfs" -ne 1 ]; then
+    die "$mount_point is already mounted; refusing to format a device behind an existing mount"
+  fi
   if [ "$skip_mkfs" -ne 1 ]; then
     post_stage "$token_file" "formatting $devpath (ext4)"
     exec 9<>"$devpath"
@@ -3024,6 +3051,7 @@ prepare_data_disk() {
   add_fstab_entry "$devpath" "$mount_point"
   mountpoint -q "$mount_point" || mount "$devpath" "$mount_point"
   mountpoint -q "$mount_point" || die "failed to mount $devpath at $mount_point"
+  assert_mount_is_device "$mount_point" "$devpath"
   # The filesystem this installer just created says so on itself. Device mode's
   # own footgun is that if the device does not come back at the next boot, the
   # mount point is a bare directory on the root filesystem — and this is what
@@ -3435,8 +3463,9 @@ enroll_apply_plan() {
       || die "on-box array members ($live_members) do not match the approved plan ($PLAN_MEMBERS); refusing"
   fi
 
-  # The kernel's own refusal, and the only one of these that a race cannot slip
-  # past: O_EXCL on a mounted or held array fails outright.
+  # This is a last-moment busy check. It detects a mounted or held array, but
+  # it is not a lock held by mkfs: the probe fd was closed after facts were
+  # collected, so the source identity is rechecked after mount as well.
   assert_exclusive_open "$EXCL_OK"
   assert_serial_reverified "$REVERIFY_SERIAL_OK"
 

@@ -1661,4 +1661,24 @@ disk_mk_line="$(grep -nF 'install -d -m 0755 "$mount_point"' "$SCRIPT" | tail -1
 [ "$disk_anc_line" -lt "$disk_mk_line" ] \
   || fail 'prepare_data_disk creates its mount point before making the ancestors traversable'
 
+# Device mode is safe by construction only if the filesystem that ends up at
+# the cache path is proved to be the device we approved. `mountpoint -q`
+# alone reintroduced the mount-shadowing bug: it accepts any mount at that
+# path, including one over the parent/root filesystem.
+python3 - "$SCRIPT" <<'PY'
+import re, sys
+src = open(sys.argv[1], encoding='utf-8').read()
+fn = re.search(r'^assert_mount_is_device\(\) \{(.*?)^\}', src, re.M | re.S)
+assert fn, 'missing post-mount device identity assertion'
+for required in ('mount_device_major_minor', 'st_rdev', 'not approved device'):
+    assert required in fn.group(1), 'mount identity assertion does not compare kernel device numbers: %s' % required
+prepare = re.search(r'^prepare_data_disk\(\) \{(.*?)^\}', src, re.M | re.S)
+assert prepare, 'missing prepare_data_disk'
+body = prepare.group(1)
+assert 'already mounted; refusing to format' in body, 'fresh format accepts an existing mount at the cache path'
+mount = body.index('mountpoint -q "$mount_point" || mount "$devpath" "$mount_point"')
+assert body.index('assert_mount_is_device "$mount_point" "$devpath"') > mount, 'new mount is never bound back to the approved device'
+print('device mount identity guard OK')
+PY
+
 printf 'install-cache-node-enroll: pass\n'
