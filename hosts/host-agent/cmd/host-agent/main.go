@@ -2845,6 +2845,15 @@ func handle(ctx context.Context, c hostCommand) {
 			break
 		}
 		cloneMs := time.Since(t0).Milliseconds()
+		fsck, ferr := repairBackupRootfs(stagingRootfs)
+		if ferr != nil {
+			errMsg = fmt.Sprintf("backup rootfs integrity gate: %v", ferr)
+			break
+		}
+		if len(fsck.Structural) > 0 {
+			captureErr(fmt.Errorf("backup: reflink capture for %s needed structural ext4 repair before upload: %s", p.SandboxID, strings.Join(fsck.Structural, " ~ ")),
+				"backup-fsck-repaired", map[string]string{"host": hostID, "sandbox": p.SandboxID})
+		}
 		// A SLOW CLONE IS NOT AN INCIDENT ANY MORE, so this LOGS and does not page.
 		//
 		// It paged when the clone held the VM paused: every millisecond was a
@@ -2922,7 +2931,9 @@ func handle(ctx context.Context, c hostCommand) {
 			// crash-consistent. Always present, never omitted: a field that only
 			// appears on failure is one an operator cannot query for absence,
 			// and "no row said false" would read as "every backup was clean".
-			"noFlush": noFlush,
+			"noFlush":        noFlush,
+			"fsckRepaired":   fsck.Repaired,
+			"fsckStructural": fsck.Structural,
 		}
 
 	case "sandbox.restore_from_backup":
@@ -4601,8 +4612,11 @@ func watchCHExit(sandboxID string, cmd *exec.Cmd, epoch uint64) {
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
-	_ = cmd.Wait()
-	releaseDeadVM(sandboxID, fmt.Sprintf("pid=%d", cmd.Process.Pid), epoch)
+	if err := cmd.Wait(); err != nil {
+		releaseDeadVM(sandboxID, fmt.Sprintf("pid=%d, exit=%v", cmd.Process.Pid, err), epoch)
+		return
+	}
+	releaseDeadVM(sandboxID, fmt.Sprintf("pid=%d, exit=0", cmd.Process.Pid), epoch)
 }
 
 // watchCHByPid watches a RE-ADOPTED CH — one recovered from disk after a
@@ -4765,14 +4779,6 @@ func releaseDeadVM(sandboxID, who string, epoch uint64) {
 	if !stillTracked {
 		return
 	} // intentional stop/delete already cleaned up
-	log.Printf("[host-agent] CH for %s died unexpectedly (%s) → publishing failed-start + releasing resources", sandboxID, who)
-	// Surface to Better Stack — NOT journal-only. An unexpected CH death is a failed
-	// VM launch; a SPIKE of them is an outage (2026-07-23: a systemd-rejected launch
-	// property killed EVERY launch and it stayed invisible because this only
-	// log.Printf'd). Individual deaths are rare in steady state, so the rate alerts.
-	captureErr(fmt.Errorf("cloud-hypervisor died unexpectedly for %s (%s) — failed-start", sandboxID, who),
-		"ch-died", map[string]string{"host": hostID, "sandbox": sandboxID})
-
 	// Mirror stopVM's cleanup so TAP, IP slot, and GPUs return to the pool
 	// even though this wasn't a deliberate stop.
 	if v != nil {
@@ -4801,9 +4807,15 @@ func releaseDeadVM(sandboxID, who string, epoch uint64) {
 	// flip a sandbox the retry just recovered to failed-start on the CP. Resource
 	// cleanup above already ran; only the state publish is suppressed.
 	if isBootRetrying(sandboxID) {
-		log.Printf("[host-agent] %s CH death during boot-retry — suppressing failed-start publish (handler will finalize)", sandboxID)
+		log.Printf("[host-agent] CH for %s died unexpectedly (%s) during boot-retry — resources released; handler will finalize", sandboxID, who)
 		return
 	}
+	log.Printf("[host-agent] CH for %s died unexpectedly (%s) → publishing failed-start + releasing resources", sandboxID, who)
+	// Surface terminal CH deaths to Better Stack. A retrying attempt is deliberately
+	// excluded above: it has no terminal state yet, and the create handler owns the
+	// authoritative success/failure result after its remaining attempts.
+	captureErr(fmt.Errorf("cloud-hypervisor died unexpectedly for %s (%s) — failed-start", sandboxID, who),
+		"ch-died", map[string]string{"host": hostID, "sandbox": sandboxID})
 
 	// Best-effort capacity release via commands/complete. No commandId to
 	// attribute, so use a synthetic one. The CP releases capacity when

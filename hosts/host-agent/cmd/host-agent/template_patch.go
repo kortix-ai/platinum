@@ -265,6 +265,24 @@ func fsckExt4(ext4Path string) (fsckOutcome, error) {
 	return o, nil
 }
 
+// repairBackupRootfs makes the immutable artifact safe before it is packaged.
+// A reflink capture may legitimately need free-counter cleanup, but structural
+// findings are repaired on the clone and then proved clean before S3 sees it.
+func repairBackupRootfs(ext4Path string) (fsckOutcome, error) {
+	first, err := fsckExt4(ext4Path)
+	if err != nil || !first.Repaired {
+		return first, err
+	}
+	second, err := fsckExt4(ext4Path)
+	if err != nil {
+		return first, err
+	}
+	if second.Repaired {
+		return first, fmt.Errorf("e2fsck still repaired %s after the first repair: %s", ext4Path, second.Output)
+	}
+	return first, nil
+}
+
 // fsckOutcome is what the restore gate has to know about an e2fsck run. The exit
 // code answers "was anything corrected"; only Structural answers "is this image
 // actually damaged", and those are not the same question on a filesystem that

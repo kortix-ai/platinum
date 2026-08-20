@@ -3518,7 +3518,7 @@ export async function reconcileStuckTransitions(): Promise<void> {
        WHERE sandbox_id IS NOT NULL AND op IN ${LIFECYCLE_OPS_SQL}
        ORDER BY sandbox_id, created_at DESC
     )
-    SELECT s.id, s.host_id, s.state, s.cpu, s.ram_mb, s.disk_gb, s.gpus, l.status AS cmd_status, l.op AS cmd_op,
+    SELECT s.id, s.host_id, s.state, s.updated_at, s.cpu, s.ram_mb, s.disk_gb, s.gpus, l.status AS cmd_status, l.op AS cmd_op,
            s.started_at, s.backup_s3_key, s.archive_s3_key, s.snap_refs_rootfs_key,
            (h.last_heartbeat IS NOT NULL AND h.last_heartbeat > NOW() - INTERVAL '90 seconds') AS host_fresh,
            (l.finished_at IS NOT NULL AND l.finished_at < NOW() - INTERVAL '3 minutes')        AS cmd_settled
@@ -3578,7 +3578,16 @@ export async function reconcileStuckTransitions(): Promise<void> {
     // is still alive. That drift is self-correcting (the row stays live to the
     // host, so nothing reaps it, and the next /stop or /start re-drives it) and it
     // is the cheap side of the trade this whole change is about.
-    if ((row.state === 'starting' || row.state === 'resuming') && !START_OPS.has(row.cmd_op)) {
+    // A start claim is intentionally made before capacity reservation and enqueue,
+    // so concurrent callers cannot both enter that expensive path.  The latest
+    // terminal command can still be an old stop during that short hand-off. Do
+    // not reopen a fresh claim: doing so admitted a second /start in production,
+    // and its CH then died on the first VM's rootfs lock. Enqueue failures roll
+    // the claim back themselves; this is only a bounded backstop for a genuinely
+    // abandoned claim.
+    const freshStartClaim = (row.state === 'starting' || row.state === 'resuming')
+      && new Date(row.updated_at).getTime() > Date.now() - 30_000;
+    if ((row.state === 'starting' || row.state === 'resuming') && !START_OPS.has(row.cmd_op) && !freshStartClaim) {
       const msg = `reconcile: ${row.state} with no start command in existence (latest lifecycle cmd is a ${row.cmd_status} ${row.cmd_op}) — reverted, data intact`;
       await db.execute(sql`UPDATE ${sandboxes} SET state='stopped', error_message=COALESCE(error_message, ${msg}), stopped_at=NOW() WHERE id=${id} AND state IN ('starting','resuming')`);
       console.log(`[reconciler] ${row.state} w/ no start cmd (last was ${row.cmd_status} ${row.cmd_op}) → stopped (data intact, no delete): ${id}`);
