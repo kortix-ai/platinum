@@ -142,6 +142,11 @@ func run() error {
 	}
 	if control != nil {
 		control.grantKeyringFile = grantKeyringFile
+		// A later capacity push must satisfy the same reachable-budget
+		// invariant as the value the agent booted with. Keep the parsed values
+		// here rather than re-reading the environment in the heartbeat loop.
+		control.highWatermark = high
+		control.maxObjectBytes = maxObject
 	}
 	if legacyStatic && (grantVerifier != nil || control != nil) {
 		return errors.New("legacy static bearer mode cannot be combined with signed grants or control-plane supervision")
@@ -561,6 +566,8 @@ type controlPlaneConfig struct {
 	cacheRoot         string
 	capacityStateFile string
 	filesystemTotal   func(string) (int64, error)
+	highWatermark     float64
+	maxObjectBytes    int64
 	// Re-proves, on every heartbeat, that the filesystem this node was sized
 	// against is still the one the installer formatted. Nil on a shared-
 	// directory node, which never claimed a whole filesystem.
@@ -901,6 +908,10 @@ func (c *controlPlaneConfig) adoptCapacityBytes(pushed int64, store *regionalcac
 	}
 	if pushed > total {
 		log.Printf("cache-agent refusing control-plane capacity_bytes=%d: %s holds only %d bytes", pushed, c.cacheRoot, total)
+		return
+	}
+	if refusal := serveRefusalForBudget(c.cacheRoot, pushed, c.highWatermark, c.maxObjectBytes, store.Stats().MinFreeBytes, c.filesystemTotal); refusal != "" {
+		log.Printf("cache-agent refusing control-plane capacity_bytes=%d: %s", pushed, refusal)
 		return
 	}
 	if err := store.SetCapacityBytes(pushed); err != nil {

@@ -674,6 +674,7 @@ func capacityControl(t *testing.T, pushed, filesystemTotal int64) (*controlPlane
 		grantKeyringFile: keyringFile, now: time.Now,
 		cacheRoot: t.TempDir(), capacityStateFile: statePath,
 		filesystemTotal: func(string) (int64, error) { return filesystemTotal, nil },
+		highWatermark:   0.8, maxObjectBytes: 256,
 	}
 	return control, store, cacheServer, statePath, sent
 }
@@ -736,6 +737,22 @@ func TestControlPlaneHeartbeatRefusesCapacityBeyondTheFilesystem(t *testing.T) {
 	}
 	if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("a refused push wrote capacity state: %v", err)
+	}
+}
+
+func TestControlPlaneHeartbeatRefusesCapacityWhoseReachableHighWatermarkExceedsTheFilesystem(t *testing.T) {
+	// The raw requested capacity fits, but a future watermark/config change
+	// could make resident data + a temporary object exceed the actual disk.
+	// A later control-plane raise must not bypass the boot-time budget latch.
+	control, store, cacheServer, statePath, _ := capacityControl(t, 16384, 13300)
+	if _, err := control.heartbeat(context.Background(), cacheServer, store); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.Stats().CapacityBytes; got != 4096 {
+		t.Fatalf("capacity after an unsafe reachable-budget push = %d, want 4096", got)
+	}
+	if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("an unsafe push wrote capacity state: %v", err)
 	}
 }
 
