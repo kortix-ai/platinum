@@ -1144,6 +1144,14 @@ const HeartbeatBody = z.object({
   // because the filesystem could not hold one file per configured entry. The
   // node is healthy and serving; it is simply smaller than it was asked to be.
   index_limited_by: z.string().trim().max(64).optional(),
+  // A node-side refusal to serve that no control-plane serve_data can lift —
+  // today, a byte budget larger than the filesystem holding it. The node keeps
+  // heartbeating with it set on purpose: refusing AND going quiet is
+  // indistinguishable from having died.
+  serve_refusal: z.string().max(500).optional(),
+  // Wall seconds the cold index scan took, which is what a deploy's readiness
+  // wait has to be set from once a node holds millions of files.
+  startup_scan_seconds: z.number().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   disk_healthy: z.boolean().optional(),
   last_disk_error: z.string().max(500).optional(),
   agent_version: z.string().trim().min(1).max(120).optional(),
@@ -1513,6 +1521,8 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
       ...(body.filesystem_total_inodes !== undefined ? { filesystem_total_inodes: body.filesystem_total_inodes } : {}),
       ...(body.min_free_bytes !== undefined ? { min_free_bytes: body.min_free_bytes } : {}),
       ...(body.index_limited_by !== undefined ? { index_limited_by: body.index_limited_by } : {}),
+      ...(body.serve_refusal !== undefined ? { serve_refusal: body.serve_refusal } : {}),
+      ...(body.startup_scan_seconds !== undefined ? { startup_scan_seconds: body.startup_scan_seconds } : {}),
       ...(body.physical_reserved_bytes !== undefined ? { physical_reserved_bytes: body.physical_reserved_bytes } : {}),
       ...(body.disk_healthy !== undefined ? { disk_healthy: body.disk_healthy } : {}),
       ...(body.last_disk_error !== undefined ? { last_disk_error: body.last_disk_error } : {}),

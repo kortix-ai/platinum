@@ -54,6 +54,13 @@ type Server struct {
 	putMu       sync.Mutex
 	putPending  map[string]struct{}
 	serveData   atomic.Bool
+	// localRefusal is a node-side reason to refuse serving that OUTRANKS the
+	// control plane's serve_data. SetServeData is called on every heartbeat,
+	// so a one-shot SetServeData(false) at boot survives about five seconds
+	// before the first beat turns serving back on. A refusal the node reached
+	// by measuring its own disk is not something a control plane can talk it
+	// out of, so it is latched here instead.
+	localRefusal atomic.Pointer[string]
 
 	gets         atomic.Uint64
 	puts         atomic.Uint64
@@ -180,7 +187,29 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 
 func (s *Server) SetServeData(allow bool) { s.serveData.Store(allow) }
 
-func (s *Server) Ready() bool { return s.serveData.Load() && s.store.Ready() }
+// RefuseServing latches a local reason to serve nothing, which no subsequent
+// SetServeData can lift. An empty reason clears it.
+func (s *Server) RefuseServing(reason string) {
+	if reason == "" {
+		s.localRefusal.Store(nil)
+		return
+	}
+	s.localRefusal.Store(&reason)
+}
+
+// LocalRefusal is the latched local reason, or "" when the node is willing to
+// serve. It travels out on the heartbeat so the reason reaches an operator
+// rather than living only in the node's journal.
+func (s *Server) LocalRefusal() string {
+	if reason := s.localRefusal.Load(); reason != nil {
+		return *reason
+	}
+	return ""
+}
+
+func (s *Server) servingData() bool { return s.serveData.Load() && s.localRefusal.Load() == nil }
+
+func (s *Server) Ready() bool { return s.servingData() && s.store.Ready() }
 
 func (s *Server) ReplaceGrantVerifierKeys(publicKeys map[string][]byte) error {
 	if s.grantVerifier == nil {
@@ -310,7 +339,7 @@ func (s *Server) requireDataAuth(next http.HandlerFunc) http.HandlerFunc {
 			http.Error(w, "too many concurrent cache requests", http.StatusServiceUnavailable)
 			return
 		}
-		if !s.serveData.Load() {
+		if !s.servingData() {
 			http.Error(w, "cache node disabled", http.StatusServiceUnavailable)
 			return
 		}

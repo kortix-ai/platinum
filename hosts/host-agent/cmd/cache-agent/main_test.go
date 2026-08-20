@@ -220,17 +220,27 @@ func TestLoopbackListenerRequiresAnIPLiteral(t *testing.T) {
 	}
 }
 
+// The synthetic filesystem every store in this package is built against. The
+// store's free-space floor, its inode floor and its startup index clamp all
+// read the filesystem, so a store left to measure the real one answers
+// differently depending on how full the developer's disk is — which is how a
+// suite with nothing to do with disk pressure ends up red on a laptop.
+const (
+	syntheticDisk   = int64(1) << 40
+	syntheticInodes = int64(1) << 30
+)
+
 func testControlStoreAndServer(t *testing.T) (*regionalcache.Store, *regionalcache.Server, string, ed25519.PublicKey) {
 	t.Helper()
-	// A synthetic, comfortably empty filesystem: the store holds a floor of
-	// free space back from every publication, and without this these tests
-	// answer differently depending on how full the machine running them is.
-	const syntheticDisk = int64(1) << 40
 	store, err := regionalcache.NewStore(regionalcache.StoreConfig{
 		Root: t.TempDir(), CapacityBytes: 4096, MaxObjectBytes: 256,
 		HighWatermark: 0.8, LowWatermark: 0.5,
 		DiskAvailableBytes: func(string) (int64, error) { return syntheticDisk, nil },
 		DiskTotalBytes:     func(string) (int64, error) { return syntheticDisk, nil },
+		// And its inode table, for the same reason: the startup index clamp
+		// and the inode floor both read it, so leaving it to the real
+		// filesystem makes these tests depend on the developer's disk.
+		DiskInodes: func(string) (int64, int64, error) { return syntheticInodes, syntheticInodes, nil },
 	}, func(context.Context, string, []byte) error { return nil })
 	if err != nil {
 		t.Fatal(err)
@@ -317,6 +327,7 @@ func TestControlPlaneHeartbeatUsesNodeKeyAndReturnsServeDecision(t *testing.T) {
 		// and cannot see a node about to run out of inodes at all.
 		"filesystem_free_inodes", "filesystem_total_inodes", "min_free_bytes",
 		"put_rejected_floor_count", "index_limited_by",
+		"startup_scan_seconds", "serve_refusal",
 	} {
 		if _, ok := gotBody[key]; !ok {
 			t.Fatalf("heartbeat omitted %s: %+v", key, gotBody)
@@ -416,6 +427,7 @@ func TestControlPlaneHeartbeatAdoptsRotationOverlapAndPersistsPublicKeys(t *test
 		// depend on how full the machine running it is.
 		DiskAvailableBytes: func(string) (int64, error) { return int64(1) << 40, nil },
 		DiskTotalBytes:     func(string) (int64, error) { return int64(1) << 40, nil },
+		DiskInodes:         func(string) (int64, int64, error) { return syntheticInodes, syntheticInodes, nil },
 	}, func(context.Context, string, []byte) error { return nil })
 	if err != nil {
 		t.Fatal(err)
@@ -775,5 +787,135 @@ func TestBootCapacityBytesFallsBackToTheEnvironmentOnUnusableState(t *testing.T)
 	}
 	if got := bootCapacityBytes(1_000_000, symlink, root, huge); got != 1_000_000 {
 		t.Fatalf("symlinked capacity state = %d, want the environment floor", got)
+	}
+}
+
+// The budget has to fit the disk it is written against. Everything upstream
+// can be right — the installer measured, the control plane clamped, adoption
+// refused — and the node can still boot from an environment file that says
+// 3.8 TB against a 100 GB root, because the environment value is the one
+// number nothing downstream validates. A node in that state does not fail; it
+// fills the OS filesystem and the first symptom is a box that will not boot.
+func TestServeRefusalForBudget(t *testing.T) {
+	const gib = int64(1) << 30
+	for _, tc := range []struct {
+		name             string
+		capacity, floor  int64
+		total            func(string) (int64, error)
+		wantRefusal      bool
+		wantMentionsRoot bool
+	}{
+		{
+			name: "budget fits with the floor to spare", capacity: 80 * gib, floor: 8 * gib,
+			total: func(string) (int64, error) { return 100 * gib, nil },
+		},
+		{
+			name: "budget larger than the whole filesystem", capacity: 3800 * gib, floor: 8 * gib,
+			total:       func(string) (int64, error) { return 100 * gib, nil },
+			wantRefusal: true, wantMentionsRoot: true,
+		},
+		{
+			// The floor is bytes the store will refuse to spend. A budget that
+			// only fits by consuming it ends in permanent 507s once full.
+			name: "budget fits only by eating the floor", capacity: 95 * gib, floor: 8 * gib,
+			total:       func(string) (int64, error) { return 100 * gib, nil },
+			wantRefusal: true,
+		},
+		{
+			// An unreadable statfs is not grounds for an outage. The gate is
+			// here to catch an obviously wrong number, not to invent one.
+			name: "filesystem cannot be measured", capacity: 3800 * gib, floor: 8 * gib,
+			total: func(string) (int64, error) { return 0, errors.New("statfs refused") },
+		},
+		{
+			name: "filesystem reports zero", capacity: 3800 * gib, floor: 8 * gib,
+			total: func(string) (int64, error) { return 0, nil },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := serveRefusalForBudget("/var/platinum/cache", tc.capacity, tc.floor, tc.total)
+			if (got != "") != tc.wantRefusal {
+				t.Fatalf("refusal = %q, want refusal=%t", got, tc.wantRefusal)
+			}
+			if tc.wantMentionsRoot && !strings.Contains(got, "/var/platinum/cache") {
+				t.Fatalf("refusal %q does not name the filesystem it measured", got)
+			}
+		})
+	}
+}
+
+// A refusal the node reached by measuring its own disk must survive the
+// control plane telling it to serve. SetServeData runs on every heartbeat, so
+// a one-shot SetServeData(false) at boot would last about five seconds.
+func TestLocalRefusalOutranksTheControlPlaneServeDecision(t *testing.T) {
+	_, cacheServer, _, _ := testControlStoreAndServer(t)
+	cacheServer.SetServeData(true)
+	if !cacheServer.Ready() {
+		t.Fatal("a healthy node with serve_data=true is not ready")
+	}
+
+	cacheServer.RefuseServing("capacity_bytes=3800000000000 exceeds the disk")
+	// Exactly what the heartbeat loop does five seconds later.
+	cacheServer.SetServeData(true)
+	if cacheServer.Ready() {
+		t.Fatal("a control-plane serve decision lifted a local refusal")
+	}
+	if got := cacheServer.LocalRefusal(); !strings.Contains(got, "3800000000000") {
+		t.Fatalf("LocalRefusal = %q, want the reason the node latched", got)
+	}
+	rr := httptest.NewRecorder()
+	cacheServer.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("/readyz under a local refusal = %d, want 503", rr.Code)
+	}
+
+	// And it is liftable, so a node whose disk was fixed does not need a
+	// rebuild to come back.
+	cacheServer.RefuseServing("")
+	if !cacheServer.Ready() {
+		t.Fatal("clearing the local refusal did not restore serving")
+	}
+}
+
+// A refused node that also went quiet is indistinguishable from one that died,
+// so the reason has to leave the box on the ordinary heartbeat.
+func TestHeartbeatCarriesTheLocalRefusalReason(t *testing.T) {
+	store, cacheServer, keyringFile, public := testControlStoreAndServer(t)
+	cacheServer.RefuseServing("capacity_bytes=3800000000000 plus min_free_bytes=8589934592 exceeds the 100000000000 bytes /var/platinum/cache holds")
+	var gotBody map[string]any
+	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		_, _ = w.Write([]byte(testHeartbeatKeyring(true, "active-1", public, nil)))
+	}))
+	defer cp.Close()
+	base, _ := url.Parse(cp.URL)
+	control := &controlPlaneConfig{base: base, nodeID: "cache_12345678", key: "k", client: cp.Client(), grantKeyringFile: keyringFile, now: time.Now}
+	if _, err := control.heartbeat(context.Background(), cacheServer, store); err != nil {
+		t.Fatal(err)
+	}
+	reason, _ := gotBody["serve_refusal"].(string)
+	if !strings.Contains(reason, "exceeds the 100000000000 bytes") {
+		t.Fatalf("heartbeat serve_refusal = %q, want the latched reason", reason)
+	}
+}
+
+// The environment value is the operator's hand-edited number and, until now,
+// the only path into the store's budget that nothing clamped.
+func TestBootCapacityBytesClampsTheEnvironmentValueToTheDisk(t *testing.T) {
+	root := t.TempDir()
+	statePath := filepath.Join(t.TempDir(), "capacity-bytes")
+	small := func(string) (int64, error) { return 1_500_000, nil }
+
+	if got := bootCapacityBytes(3_800_000_000, statePath, root, small); got != 1_500_000 {
+		t.Fatalf("environment capacity beyond the disk = %d, want the 1500000-byte filesystem", got)
+	}
+	// A filesystem that cannot be measured leaves the operator's number alone:
+	// a node that will not boot serves nothing and can be told nothing.
+	failing := func(string) (int64, error) { return 0, errors.New("statfs refused") }
+	if got := bootCapacityBytes(3_800_000_000, statePath, root, failing); got != 3_800_000_000 {
+		t.Fatalf("unmeasurable filesystem = %d, want the environment value untouched", got)
+	}
+	if got := bootCapacityBytes(1_000_000, statePath, root, small); got != 1_000_000 {
+		t.Fatalf("environment capacity within the disk = %d, want it untouched", got)
 	}
 }

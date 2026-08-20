@@ -231,8 +231,26 @@ func run() error {
 		return err
 	}
 
+	// The budget has to fit the disk it is written against. Every other check
+	// on that is upstream — the installer measures, the control plane clamps a
+	// raise, adoption refuses a push bigger than the filesystem — and all of
+	// them can be right while the node still boots with an environment file
+	// that says 3.8 TB against a 100 GB root, because the environment value is
+	// the one number nothing downstream validates.
+	//
+	// A node in that state does not fail. It fills the filesystem it is on,
+	// including the OS's, and the first symptom is a box that will not boot.
+	// So it refuses to serve, loudly, and keeps heartbeating: refusing without
+	// heartbeating is a node that has disappeared, which tells an operator
+	// nothing about why.
+	if refusal := serveRefusalForBudget(cacheRoot, capacity, store.Stats().MinFreeBytes, filesystemTotalBytes); refusal != "" {
+		log.Printf("cache-agent refusing to serve: %s", refusal)
+		cacheServer.RefuseServing(refusal)
+	}
+
 	var background sync.WaitGroup
 	if control != nil {
+		control.startup = startup
 		cacheServer.SetServeData(false)
 		background.Add(1)
 		go func() {
@@ -363,6 +381,21 @@ func notifySystemd(state string) error {
 	defer conn.Close()
 	_, err = conn.Write([]byte(state))
 	return err
+}
+
+// scanSeconds is the wall time the cold index scan took, once it completed. 0
+// while the scan is still running or when nothing has reported yet, which the
+// control plane reads as "not measured".
+func (s *startupStatus) scanSeconds() float64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !s.progress.Complete {
+		return 0
+	}
+	return s.progress.Elapsed.Seconds()
 }
 
 func (s *startupStatus) set(progress regionalcache.StartupProgress) {
@@ -508,13 +541,17 @@ func grantVerifierAndPathFromEnv() (*regionalcache.GrantVerifier, string, error)
 }
 
 type controlPlaneConfig struct {
-	base                      *url.URL
-	nodeID, key               string
-	client                    *http.Client
-	grantKeyringFile          string
-	cacheRoot                 string
-	capacityStateFile         string
-	filesystemTotal           func(string) (int64, error)
+	base              *url.URL
+	nodeID, key       string
+	client            *http.Client
+	grantKeyringFile  string
+	cacheRoot         string
+	capacityStateFile string
+	filesystemTotal   func(string) (int64, error)
+	// startup is the index scan's own progress, so a beat can report how long
+	// the cold scan took. At 3.5 TB resident that is minutes, and it is the
+	// number the deploy timeout has to be set from.
+	startup                   *startupStatus
 	now                       func() time.Time
 	interval, failClosedAfter time.Duration
 }
@@ -709,7 +746,15 @@ func (c *controlPlaneConfig) heartbeat(ctx context.Context, server *regionalcach
 		// limit. A node running a much smaller index than its operator asked
 		// for is otherwise only visible as an unexplained low object count.
 		"index_limited_by": st.IndexLimitedBy,
-		"agent_version":    agentVersion,
+		// How long the cold index scan took. The deploy's readiness wait is
+		// set from this, and at multi-terabyte fill it is the difference
+		// between a rolling deploy and a fleet-wide timeout.
+		"startup_scan_seconds": c.startup.scanSeconds(),
+		// A node that has latched a local refusal keeps beating precisely so
+		// this reaches an operator. A node that refused AND went quiet is
+		// indistinguishable from one that died.
+		"serve_refusal": server.LocalRefusal(),
+		"agent_version": agentVersion,
 		// The capacity this node is ACTUALLY running at. The control plane
 		// keeps it as node_capacity_bytes so drift between the registry row
 		// and node reality is observable instead of silent.
@@ -807,11 +852,48 @@ func (c *controlPlaneConfig) adoptCapacityBytes(pushed int64, store *regionalcac
 	}
 }
 
+// serveRefusalForBudget names the reason this node must not serve, or "" when
+// the budget fits. The floor is included because bytes the store will refuse to
+// spend are not capacity: a budget that only fits by consuming the floor is a
+// budget that ends in permanent 507s the moment the cache fills.
+//
+// A filesystem that cannot be measured is not grounds to refuse. The gate
+// exists to catch a number that is obviously wrong, not to make an unreadable
+// statfs into an outage.
+func serveRefusalForBudget(root string, capacity, minFree int64, total func(string) (int64, error)) string {
+	physical, err := total(root)
+	if err != nil {
+		log.Printf("cache-agent cannot measure %s to validate capacity_bytes=%d: %v", root, capacity, err)
+		return ""
+	}
+	if physical <= 0 || capacity+minFree <= physical {
+		return ""
+	}
+	return fmt.Sprintf("capacity_bytes=%d plus min_free_bytes=%d exceeds the %d bytes %s holds", capacity, minFree, physical, root)
+}
+
 // bootCapacityBytes resolves the capacity NewStore is handed, applying the
 // same max-with-clamp rule adoption uses. The environment value is the floor:
 // a missing, unreadable or malformed state file degrades to it silently
 // enough to keep the node bootable, and loudly enough to be diagnosable.
+//
+// The physical clamp applies to the ENVIRONMENT value too, not only the
+// persisted one. Adoption clamps a control-plane push and this function used
+// to clamp only the state file, which left the environment file — the one
+// number a root operator edits by hand, and the one nothing else validates —
+// as the single unclamped path into the store's budget.
 func bootCapacityBytes(envCapacity int64, statePath, root string, total func(string) (int64, error)) int64 {
+	physical, physicalErr := total(root)
+	if physicalErr != nil {
+		log.Printf("cache-agent cannot measure %s to validate capacity: %v", root, physicalErr)
+	} else if physical > 0 && envCapacity > physical {
+		// Clamp rather than refuse to boot. A node that will not start serves
+		// nothing at all and cannot be told anything by the control plane,
+		// whereas a clamped one serves a smaller cache and says why on every
+		// beat. The boot gate above is what makes it loud.
+		log.Printf("cache-agent clamping environment capacity_bytes=%d to %d, the size of %s", envCapacity, physical, root)
+		envCapacity = physical
+	}
 	persisted, err := readPersistedCapacityBytes(statePath)
 	if err != nil {
 		log.Printf("cache-agent ignoring capacity state %s: %v", statePath, err)
@@ -820,9 +902,8 @@ func bootCapacityBytes(envCapacity int64, statePath, root string, total func(str
 	if persisted <= envCapacity {
 		return envCapacity
 	}
-	physical, err := total(root)
-	if err != nil {
-		log.Printf("cache-agent cannot measure %s to validate persisted capacity_bytes=%d: %v", root, persisted, err)
+	if physicalErr != nil {
+		log.Printf("cache-agent cannot measure %s to validate persisted capacity_bytes=%d: %v", root, persisted, physicalErr)
 		return envCapacity
 	}
 	if persisted > physical {
