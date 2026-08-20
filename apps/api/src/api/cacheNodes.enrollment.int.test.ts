@@ -355,19 +355,32 @@ describe('managed cache-node onboarding — discovery, inventory, plan approval'
       expected_endpoint: endpoint,
     });
 
+    // Approval is a ceiling: ext4/md metadata makes an exact raw-device byte
+    // count impossible to promise before mkfs. An upward report still cannot
+    // consume the token, while a measured lower capacity can register.
+    const oversizedRegister = await enroll.request('/internal/cache-nodes/register', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        agent_version: 'cache-agent/int', endpoint, capacity_bytes: 4_000_000_000_001,
+      }),
+    });
+    expect(oversizedRegister.status).toBe(409);
+
     const register = await enroll.request('/internal/cache-nodes/register', {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
-        agent_version: 'cache-agent/int', endpoint, capacity_bytes: 4_000_000_000_000,
+        agent_version: 'cache-agent/int', endpoint, capacity_bytes: 3_999_000_000_000,
         spki_pin_sha256: 'AB'.repeat(32).toLowerCase(),
       }),
     });
     expect(register.status).toBe(201);
     const registered = await json(register);
     expect(registered.node.endpoint).toBe(endpoint);
+    expect(registered.node.capacity_bytes).toBe(3_999_000_000_000);
 
     const [nodeRow] = await pg!`SELECT metadata FROM cache_nodes WHERE id = ${nodeId}`;
     expect(nodeRow.metadata.spkiPin).toBe('ab'.repeat(32));
+    expect(nodeRow.metadata.approved_capacity_bytes).toBe(4_000_000_000_000);
   });
 
   dbTest('endpoint collision at plan-approval time is refused', async () => {

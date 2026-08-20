@@ -1541,8 +1541,8 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
     try {
       const outcome = await db.transaction(async (tx) => {
         // Inspect the immutable enrollment claim before consuming it. The
-        // subsequent UPDATE repeats the endpoint/capacity predicates, so two
-        // CP replicas cannot race a mismatched installation into the registry.
+        // subsequent UPDATE repeats the approved endpoint/capacity predicates,
+        // so two CP replicas cannot race a changed plan into the registry.
         const [configured] = await tx.select({
           endpoint: cacheNodeBootstrapTokens.endpoint,
           capacityBytes: cacheNodeBootstrapTokens.capacityBytes,
@@ -1562,7 +1562,14 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
         if (configured.endpoint === null || configured.capacityBytes === null) {
           return { kind: 'plan-not-approved' as const };
         }
-        if (configured.endpoint !== attestedEndpoint || configured.capacityBytes !== body.capacity_bytes) {
+        // The approval is a ceiling, not a promise that ext4 can reproduce an
+        // exact raw-device byte count. mkfs necessarily spends a little on
+        // metadata and an md device has its own data offset; demanding exact
+        // equality turns the panel's normal "whole device" default into a
+        // one-time-token-consuming 409 after the array has already been
+        // formatted. The box may only report less than the approved ceiling,
+        // never more.
+        if (configured.endpoint !== attestedEndpoint || body.capacity_bytes > configured.capacityBytes) {
           return {
             kind: 'topology-mismatch' as const,
             expectedEndpoint: configured.endpoint,
@@ -1575,7 +1582,7 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
           eq(cacheNodeBootstrapTokens.id, tokenId),
           eq(cacheNodeBootstrapTokens.nodeId, auth.cacheNodeId!),
           eq(cacheNodeBootstrapTokens.endpoint, attestedEndpoint),
-          eq(cacheNodeBootstrapTokens.capacityBytes, body.capacity_bytes),
+          eq(cacheNodeBootstrapTokens.capacityBytes, configured.capacityBytes),
           isNull(cacheNodeBootstrapTokens.usedAt),
           gt(cacheNodeBootstrapTokens.expiresAt, new Date()),
         )).returning();
@@ -1584,6 +1591,9 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
           ...(body.storage_kind ? { storage_kind: body.storage_kind } : {}),
           ...(body.filesystem ? { filesystem: body.filesystem } : {}),
           ...(body.storage_mode ? { storage_mode: body.storage_mode } : {}),
+          ...(body.capacity_bytes !== configured.capacityBytes
+            ? { approved_capacity_bytes: configured.capacityBytes }
+            : {}),
           // Consumed by cacheTopology.ts to fill the per-endpoint `pin` the
           // heartbeat ships in regionalCacheConfig — the host side rejects
           // an endpoint with no pin at parse rather than trusting unverified
@@ -1621,14 +1631,14 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
         const [node] = await tx.insert(cacheNodes).values({
           id: claim.nodeId, label: claim.label, region: claim.region, endpoint: claim.endpoint!,
           ...cacheNodeEnrollmentReadiness(),
-          capacityBytes: claim.capacityBytes!, usedBytes: 0, weight: claim.weight,
+          capacityBytes: body.capacity_bytes, usedBytes: 0, weight: claim.weight,
           agentVersion: body.agent_version, metadata,
         }).onConflictDoUpdate({
           target: cacheNodes.id,
           set: {
             label: claim.label, region: claim.region, endpoint: claim.endpoint!,
             ...cacheNodeEnrollmentReadiness(),
-            capacityBytes: claim.capacityBytes!, usedBytes: 0, weight: claim.weight,
+            capacityBytes: body.capacity_bytes, usedBytes: 0, weight: claim.weight,
             agentVersion: body.agent_version, metadata, updatedAt: new Date(),
           },
         }).returning();
@@ -1648,7 +1658,7 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
       if (outcome.kind === 'topology-mismatch') {
         return c.json({
           error: 'cache node topology does not match enrollment token',
-          detail: 'the installer listener endpoint and capacity must exactly match the bootstrap token; mint a replacement token if the intended topology changed',
+          detail: 'the installer listener endpoint must match the bootstrap token and reported capacity cannot exceed its approved ceiling; mint a replacement token if the intended topology changed',
           expected_endpoint: outcome.expectedEndpoint,
           expected_capacity_bytes: outcome.expectedCapacityBytes,
         }, 409);
