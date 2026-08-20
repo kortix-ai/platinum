@@ -42,6 +42,10 @@ const ENROLLED_CAPACITY = 1_000_000_000;
 const REPORTED_AVAILABLE = 4_000_000_000;
 const REPORTED_USED = 100_000_000;
 const CEILING = 2_870_000_000;
+// The same box's filesystem is 8 GB in total. A node that owns that filesystem
+// outright is bounded by this instead — nearly three times the 70%-of-free
+// ceiling, all of it real capacity the 70% rule was throwing away.
+const REPORTED_FILESYSTEM_TOTAL = 8_000_000_000;
 
 let pg: ReturnType<typeof postgres> | null = null;
 let adminOrgId = '';
@@ -83,7 +87,7 @@ function internalApp(auth: AuthCtx): AuthApp {
 async function json(res: Response): Promise<any> { return await res.json() as any; }
 
 /** Mint -> register a node so each case starts from a real registry row. */
-async function enrollNode(): Promise<{ nodeId: string; nodeAuth: AuthCtx }> {
+async function enrollNode(storageMode?: 'device' | 'directory'): Promise<{ nodeId: string; nodeAuth: AuthCtx }> {
   const nodeId = `cache_${uniq('capacity')}`;
   const endpoint = `https://${uniq('cache')}.example.test:8443`;
   ownedNodes.push(nodeId);
@@ -104,6 +108,7 @@ async function enrollNode(): Promise<{ nodeId: string; nodeAuth: AuthCtx }> {
     body: JSON.stringify({
       agent_version: 'cache-agent/int', endpoint, capacity_bytes: ENROLLED_CAPACITY,
       storage_kind: 'nvme', filesystem: 'ext4',
+      ...(storageMode ? { storage_mode: storageMode } : {}),
     }),
   });
   expect(registered.status).toBe(201);
@@ -387,5 +392,113 @@ describe('cache-node capacity raise', () => {
     }
     expect((await reportTelemetry(nodeId, nodeAuth, { disk_healthy: true })).status).toBe(200);
     expect(await depooled()).toBe(false);
+  });
+
+  // A node that owns its whole filesystem — a device the installer formatted
+  // for the cache — is bounded by that filesystem's size. 70% of free space is
+  // the rule for a cache sharing a disk with the OS, and on a disk the cache
+  // already owns it just refuses capacity that exists.
+  dbTest('a device node raises to its real filesystem size', async () => {
+    const { nodeId, nodeAuth } = await enrollNode('device');
+    expect((await reportTelemetry(nodeId, nodeAuth, {
+      filesystem_total_bytes: REPORTED_FILESYSTEM_TOTAL, capacity_bytes: ENROLLED_CAPACITY,
+    })).status).toBe(200);
+
+    // Past the old 70%-of-free ceiling, which is what makes this the point.
+    const raised = await raise(nodeId, REPORTED_FILESYSTEM_TOTAL);
+    expect(raised.status).toBe(200);
+    expect((await json(raised)).capacity_bytes).toBe(REPORTED_FILESYSTEM_TOTAL);
+
+    const past = await raise(nodeId, REPORTED_FILESYSTEM_TOTAL + 1);
+    expect(past.status).toBe(400);
+    expect(await json(past)).toMatchObject({
+      error: 'capacity_bytes exceeds the size of the filesystem this node owns',
+      ceiling_bytes: REPORTED_FILESYSTEM_TOTAL,
+    });
+
+    const [event] = await pg!`
+      SELECT metadata FROM audit_events
+       WHERE resource_id = ${nodeId} AND action = 'cache_node.capacity_raised'`;
+    expect(event.metadata).toMatchObject({ ceiling_basis: 'filesystem_size' });
+  });
+
+  dbTest('a shared-directory node keeps the 70%-of-free ceiling even when it reports a filesystem size', async () => {
+    const { nodeId, nodeAuth } = await enrollNode('directory');
+    expect((await reportTelemetry(nodeId, nodeAuth, {
+      filesystem_total_bytes: REPORTED_FILESYSTEM_TOTAL, capacity_bytes: ENROLLED_CAPACITY,
+    })).status).toBe(200);
+    expect((await raise(nodeId, CEILING)).status).toBe(200);
+    const past = await raise(nodeId, CEILING + 1);
+    expect(past.status).toBe(400);
+    expect(await json(past)).toMatchObject({
+      error: 'capacity_bytes exceeds 70% of the reported available bytes on that filesystem',
+      ceiling_bytes: CEILING,
+    });
+  });
+
+  dbTest('an agent that never reports a filesystem size keeps the 70% ceiling and heartbeats normally', async () => {
+    const { nodeId, nodeAuth } = await enrollNode('device');
+    // No filesystem_total_bytes at all — the pre-existing heartbeat shape.
+    expect((await reportTelemetry(nodeId, nodeAuth)).status).toBe(200);
+    const past = await raise(nodeId, CEILING + 1);
+    expect(past.status).toBe(400);
+    expect(await json(past)).toMatchObject({ ceiling_bytes: CEILING });
+
+    // And the field is accepted, stored, and changes the answer once sent.
+    expect((await reportTelemetry(nodeId, nodeAuth, {
+      filesystem_total_bytes: REPORTED_FILESYSTEM_TOTAL,
+    })).status).toBe(200);
+    const [row] = await pg!`SELECT metadata FROM cache_nodes WHERE id = ${nodeId}`;
+    expect(row.metadata).toMatchObject({
+      filesystem_total_bytes: REPORTED_FILESYSTEM_TOTAL, storage_mode: 'device',
+    });
+    expect((await raise(nodeId, REPORTED_FILESYSTEM_TOTAL)).status).toBe(200);
+  });
+
+  // A whole-filesystem node must be re-proving, on every heartbeat, that the
+  // filesystem under it is still its own. Deleting one line from
+  // /etc/platinum/cache-agent.env disarms that check silently, and the node
+  // keeps its whole-filesystem capacity — so the control plane refuses to let
+  // it serve when the beat carries no storage_guard_mount at all.
+  dbTest('a device node whose beat carries no storage guard is told not to serve', async () => {
+    const { nodeId, nodeAuth } = await enrollNode('device');
+    const disarmed = await reportTelemetry(nodeId, nodeAuth, {
+      filesystem_total_bytes: REPORTED_FILESYSTEM_TOTAL,
+    });
+    expect(disarmed.status).toBe(200);
+    const view = await json(disarmed);
+    expect(view.serve_data).toBe(false);
+    expect(view.storage_guard_error).toContain('not armed');
+
+    // Armed and passing: it serves, and the mount is recorded so an operator
+    // can see WHICH filesystem is being re-proved.
+    const armed = await reportTelemetry(nodeId, nodeAuth, {
+      filesystem_total_bytes: REPORTED_FILESYSTEM_TOTAL,
+      storage_guard_mount: '/var/platinum/cache',
+    });
+    expect(armed.status).toBe(200);
+    expect(await json(armed)).toMatchObject({ serve_data: true });
+    const [row] = await pg!`SELECT metadata FROM cache_nodes WHERE id = ${nodeId}`;
+    expect(row.metadata).toMatchObject({ storage_guard_mount: '/var/platinum/cache', storage_guard_error: null });
+
+    // A reported failure stops it serving and is surfaced verbatim.
+    const failing = await reportTelemetry(nodeId, nodeAuth, {
+      storage_guard_mount: '/var/platinum/cache',
+      storage_guard_error: '/srv resolves to the same filesystem',
+    });
+    expect(await json(failing)).toMatchObject({
+      serve_data: false, storage_guard_error: '/srv resolves to the same filesystem',
+    });
+  });
+
+  // A shared-directory node never claimed a whole filesystem, arms nothing,
+  // and is untouched by any of it.
+  dbTest('a shared-directory node serves with no storage guard at all', async () => {
+    const { nodeId, nodeAuth } = await enrollNode('directory');
+    const beat = await reportTelemetry(nodeId, nodeAuth);
+    expect(beat.status).toBe(200);
+    const view = await json(beat);
+    expect(view.serve_data).toBe(true);
+    expect(view.storage_guard_error).toBeUndefined();
   });
 });
