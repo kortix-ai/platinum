@@ -613,6 +613,11 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Fprintf(w, "platinum_regional_cache_reserved_bytes %d\n", st.ReservedBytes)
 	_, _ = fmt.Fprintf(w, "platinum_regional_cache_physical_reserved_bytes %d\n", st.PhysicalReservedBytes)
 	_, _ = fmt.Fprintf(w, "platinum_regional_cache_filesystem_available_bytes %d\n", st.FilesystemAvailableBytes)
+	// Bytes say nothing about inodes, and a cache of small objects exhausts
+	// them first. Both are 0 on a filesystem that does not account inodes.
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_filesystem_free_inodes %d\n", st.FilesystemFreeInodes)
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_filesystem_total_inodes %d\n", st.FilesystemTotalInodes)
+	_, _ = fmt.Fprintf(w, "platinum_regional_cache_min_free_bytes %d\n", st.MinFreeBytes)
 	_, _ = fmt.Fprintf(w, "platinum_regional_cache_entries %d\n", st.Entries)
 	_, _ = fmt.Fprintf(w, "platinum_regional_cache_index_limit %d\n", st.MaxIndexEntries)
 	_, _ = fmt.Fprintf(w, "platinum_regional_cache_index_memory_limit_bytes %d\n", st.MaxIndexMemoryBytes)

@@ -326,4 +326,35 @@ describe('cache-node capacity raise', () => {
     const [converged] = await pg!`SELECT metadata FROM cache_nodes WHERE id = ${nodeId}`;
     expect(converged.metadata.node_capacity_bytes).toBe(2_000_000_000);
   });
+
+  dbTest('the heartbeat carries the inode counters and the free-space floor', async () => {
+    const { nodeId, nodeAuth } = await enrollNode();
+
+    // An agent that predates them omits all three and is accepted unchanged —
+    // the schema stays non-strict and every new field stays optional, or a
+    // fleet mid-roll turns dark on a 400.
+    expect((await reportTelemetry(nodeId, nodeAuth)).status).toBe(200);
+    const [absent] = await pg!`SELECT metadata FROM cache_nodes WHERE id = ${nodeId}`;
+    expect(absent.metadata.filesystem_free_inodes).toBeUndefined();
+    expect(absent.metadata.min_free_bytes).toBeUndefined();
+
+    expect((await reportTelemetry(nodeId, nodeAuth, {
+      filesystem_free_inodes: 4_000_000,
+      filesystem_total_inodes: 120_000_000,
+      min_free_bytes: 8_589_934_592,
+    })).status).toBe(200);
+    const [reported] = await pg!`SELECT metadata FROM cache_nodes WHERE id = ${nodeId}`;
+    expect(reported.metadata.filesystem_free_inodes).toBe(4_000_000);
+    expect(reported.metadata.filesystem_total_inodes).toBe(120_000_000);
+    expect(reported.metadata.min_free_bytes).toBe(8_589_934_592);
+
+    // A filesystem that does not account inodes reports 0/0. That is "unknown",
+    // and it must be storable — a schema that rejected it would take out every
+    // btrfs-backed node in the fleet.
+    expect((await reportTelemetry(nodeId, nodeAuth, {
+      filesystem_free_inodes: 0, filesystem_total_inodes: 0,
+    })).status).toBe(200);
+    const [unknown] = await pg!`SELECT metadata FROM cache_nodes WHERE id = ${nodeId}`;
+    expect(unknown.metadata.filesystem_free_inodes).toBe(0);
+  });
 });

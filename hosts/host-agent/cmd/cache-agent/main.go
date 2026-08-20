@@ -692,6 +692,15 @@ func (c *controlPlaneConfig) heartbeat(ctx context.Context, server *regionalcach
 		"put_rejected_capacity_count": sm.RejectedPutCapacity,
 		"client_abort_count":          sm.ClientAborts,
 		"physical_reserved_bytes":     st.PhysicalReservedBytes, "disk_healthy": st.DiskHealthy,
+		// Inodes are the dimension a byte budget cannot see: a cache of small
+		// objects can exhaust them with terabytes free, and the ENOSPC that
+		// follows is indistinguishable from a failing disk. Both are 0 on a
+		// filesystem that does not account inodes, so the control plane reads
+		// 0 as "unknown". min_free_bytes is the floor the store will not
+		// spend, so a ceiling can be computed against reachable bytes.
+		"filesystem_free_inodes":  st.FilesystemFreeInodes,
+		"filesystem_total_inodes": st.FilesystemTotalInodes,
+		"min_free_bytes":          st.MinFreeBytes,
 		"agent_version": agentVersion,
 		// The capacity this node is ACTUALLY running at. The control plane
 		// keeps it as node_capacity_bytes so drift between the registry row

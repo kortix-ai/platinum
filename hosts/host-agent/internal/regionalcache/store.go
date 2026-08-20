@@ -62,6 +62,7 @@ const (
 var (
 	defaultDiskAvailableBytes = filesystemAvailableBytes
 	defaultDiskTotalBytes     = FilesystemTotalBytes
+	defaultDiskInodes         = filesystemInodes
 )
 
 // VerifyFunc verifies that encoded is a valid CAS wire object whose decoded
@@ -90,6 +91,13 @@ type StoreConfig struct {
 	// bytes must inject this too, or the floor is measured against the real
 	// disk the test happens to be running on.
 	DiskTotalBytes func(string) (int64, error)
+	// DiskInodes is the same seam for the filesystem's INODE counters, which
+	// bytes say nothing about: a cache of small objects can run a filesystem
+	// out of inodes with terabytes of free space left, and the resulting
+	// ENOSPC arrives at the write path indistinguishable from a real disk
+	// fault. Same rule as the two above — a test that injects one injects all
+	// three, or its answer depends on the machine running the suite.
+	DiskInodes func(string) (free, total int64, err error)
 }
 
 type StartupProgress struct {
@@ -192,6 +200,7 @@ type Store struct {
 	rename           func(string, string) error
 	diskAvailable    func(string) (int64, error)
 	diskTotal        func(string) (int64, error)
+	diskInodes       func(string) (int64, int64, error)
 	ready            atomic.Bool
 	diskHealthy      atomic.Bool
 	diskRecoveryOps  atomic.Int32
@@ -215,7 +224,18 @@ type StoreStats struct {
 	ReservedBytes            int64
 	PhysicalReservedBytes    int64
 	FilesystemAvailableBytes int64
-	MaxIndexEntries          int
+	// FilesystemFreeInodes/FilesystemTotalInodes are 0 when the filesystem
+	// could not be read, and on filesystems that do not account inodes at all
+	// (btrfs and most network filesystems report zero). Zero therefore means
+	// "no answer", never "none left", and every consumer treats it that way.
+	FilesystemFreeInodes  int64
+	FilesystemTotalInodes int64
+	// MinFreeBytes is the free-space floor in force right now — how much of
+	// the filesystem this cache will refuse to take whatever its budget says.
+	// Reported so the control plane can subtract it from a proposed ceiling
+	// instead of approving a budget the store will not spend.
+	MinFreeBytes    int64
+	MaxIndexEntries int
 	MaxIndexMemoryBytes      int64
 	ReservedEntries          int
 	Entries                  int
@@ -299,6 +319,7 @@ func NewStore(cfg StoreConfig, verify VerifyFunc) (*Store, error) {
 		rename:              os.Rename,
 		diskAvailable:       cfg.DiskAvailableBytes,
 		diskTotal:           cfg.DiskTotalBytes,
+		diskInodes:          cfg.DiskInodes,
 		startupStarted:      time.Now(),
 		scanProgressEvery:   scanProgressEvery,
 		onStartupProgress:   cfg.OnStartupProgress,
@@ -308,6 +329,9 @@ func NewStore(cfg StoreConfig, verify VerifyFunc) (*Store, error) {
 	}
 	if s.diskTotal == nil {
 		s.diskTotal = defaultDiskTotalBytes
+	}
+	if s.diskInodes == nil {
+		s.diskInodes = defaultDiskInodes
 	}
 	s.diskHealthy.Store(true)
 	if s.highBytes < cfg.MaxObjectBytes {
@@ -382,6 +406,42 @@ func filesystemAvailableBytes(path string) (int64, error) {
 		return int64(^uint64(0) >> 1), nil
 	}
 	return int64(blocks * blockSize), nil
+}
+
+// filesystemInodes reports the filesystem's free and total inode counts.
+//
+// It is a separate statfs from the two byte readers deliberately: they are
+// called on different paths at different rates (the byte readers run on every
+// publication, this one on the stats/heartbeat path and at startup), and
+// threading one Statfs_t through all three would couple the write path's
+// latency to telemetry that does not need to be that fresh.
+//
+// A filesystem that does not account inodes reports zero for both, and so does
+// one that cannot be read; callers must treat 0 as "unknown" rather than
+// "exhausted", or a btrfs-backed node would refuse every write.
+//
+// Note this reads f_ffree, not f_favail: Linux's statfs(2) struct has no
+// f_favail field at all (that is statvfs), so free-to-root and free-to-us are
+// the same number here. The cache runs unprivileged, so on a filesystem that
+// does reserve inodes for root this over-counts slightly — which the floor
+// below is sized to absorb.
+func filesystemInodes(path string) (int64, int64, error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(path, &st); err != nil {
+		return 0, 0, err
+	}
+	return clampInodeCount(uint64(st.Ffree)), clampInodeCount(uint64(st.Files)), nil
+}
+
+// clampInodeCount keeps a filesystem that reports a nonsense count (ZFS and
+// some FUSE filesystems synthesise very large values) from wrapping negative
+// once it lands in an int64 and inverting every comparison below.
+func clampInodeCount(v uint64) int64 {
+	const maxInt64 = uint64(^uint64(0) >> 1)
+	if v > maxInt64 {
+		return int64(maxInt64)
+	}
+	return int64(v)
 }
 
 // FilesystemTotalBytes reports the size of the filesystem backing path,
@@ -946,7 +1006,17 @@ func (s *Store) reservePublicationLocked(ctx context.Context, incomingBytes int6
 // so a small test or development store is not simply unusable.
 func (s *Store) minFreeBytesLocked() int64 {
 	total, err := s.diskTotal(s.root)
-	if err != nil || total <= 0 {
+	if err != nil {
+		total = 0
+	}
+	return minFreeBytesFor(total)
+}
+
+// minFreeBytesFor is minFreeBytesLocked's arithmetic with the statfs taken out,
+// so the stats path can reuse a filesystem size it has already read instead of
+// measuring the disk a second time.
+func minFreeBytesFor(total int64) int64 {
+	if total <= 0 {
 		// Nothing to take a fraction of. The absolute floor is the safe answer:
 		// a filesystem this cache cannot measure is not one it should fill.
 		return MinFreeAbsoluteBytes
@@ -1127,6 +1197,20 @@ func (s *Store) Stats() StoreStats {
 	if diskErr != nil {
 		s.noteDiskFailure(diskErr)
 	}
+	// Read the filesystem's size and inode counters outside the store mutex,
+	// same as the available-bytes read above: Stats is on the heartbeat path
+	// and must never hold the lock across a syscall the write path is waiting
+	// behind. A failed read degrades to 0, which every consumer reads as
+	// "unknown" — the floor's own fallback is inside minFreeBytesFor.
+	total, totalErr := s.diskTotal(s.root)
+	if totalErr != nil {
+		total = 0
+	}
+	freeInodes, totalInodes, inodeErr := s.diskInodes(s.root)
+	if inodeErr != nil {
+		s.noteDiskFailure(inodeErr)
+		freeInodes, totalInodes = 0, 0
+	}
 	s.mu.Lock()
 	stats := StoreStats{
 		CapacityBytes:            s.capacityBytes,
@@ -1136,6 +1220,9 @@ func (s *Store) Stats() StoreStats {
 		ReservedBytes:            s.reserved,
 		PhysicalReservedBytes:    s.physicalReserved,
 		FilesystemAvailableBytes: available,
+		FilesystemFreeInodes:     freeInodes,
+		FilesystemTotalInodes:    totalInodes,
+		MinFreeBytes:             minFreeBytesFor(total),
 		MaxIndexEntries:          s.maxIndexEntries,
 		MaxIndexMemoryBytes:      s.maxIndexMemoryBytes,
 		ReservedEntries:          s.reservedEntries,

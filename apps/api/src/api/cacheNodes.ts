@@ -1127,6 +1127,15 @@ const HeartbeatBody = z.object({
   client_abort_count: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   filesystem_available_bytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   physical_reserved_bytes: z.number().int().nonnegative().max(CACHE_NODE_MAX_CAPACITY_BYTES).optional(),
+  // Inode counters, which bytes say nothing about: a cache of small objects
+  // exhausts a filesystem's inodes long before its blocks. 0 means the
+  // filesystem does not account inodes (btrfs and most network filesystems) or
+  // could not be read — "unknown", never "none left". min_free_bytes is the
+  // free-space floor the node will not spend, so a capacity ceiling can be
+  // computed against bytes the store can actually reach.
+  filesystem_free_inodes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  filesystem_total_inodes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  min_free_bytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   disk_healthy: z.boolean().optional(),
   last_disk_error: z.string().max(500).optional(),
   agent_version: z.string().trim().min(1).max(120).optional(),
@@ -1491,6 +1500,9 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
       ...(body.put_rejected_capacity_count !== undefined ? { put_rejected_capacity_count: body.put_rejected_capacity_count } : {}),
       ...(body.client_abort_count !== undefined ? { client_abort_count: body.client_abort_count } : {}),
       ...(body.filesystem_available_bytes !== undefined ? { filesystem_available_bytes: body.filesystem_available_bytes } : {}),
+      ...(body.filesystem_free_inodes !== undefined ? { filesystem_free_inodes: body.filesystem_free_inodes } : {}),
+      ...(body.filesystem_total_inodes !== undefined ? { filesystem_total_inodes: body.filesystem_total_inodes } : {}),
+      ...(body.min_free_bytes !== undefined ? { min_free_bytes: body.min_free_bytes } : {}),
       ...(body.physical_reserved_bytes !== undefined ? { physical_reserved_bytes: body.physical_reserved_bytes } : {}),
       ...(body.disk_healthy !== undefined ? { disk_healthy: body.disk_healthy } : {}),
       ...(body.last_disk_error !== undefined ? { last_disk_error: body.last_disk_error } : {}),

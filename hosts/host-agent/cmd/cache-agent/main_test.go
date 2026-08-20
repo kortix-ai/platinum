@@ -312,6 +312,10 @@ func TestControlPlaneHeartbeatUsesNodeKeyAndReturnsServeDecision(t *testing.T) {
 		// writes looked healthy from the admin UI.
 		"rejected_count", "put_rejected_slots_count", "put_rejected_verify_count",
 		"put_rejected_capacity_count", "client_abort_count",
+		// The inode dimension and the free-space floor. Without these the
+		// control plane can approve a byte budget the store will never spend,
+		// and cannot see a node about to run out of inodes at all.
+		"filesystem_free_inodes", "filesystem_total_inodes", "min_free_bytes",
 	} {
 		if _, ok := gotBody[key]; !ok {
 			t.Fatalf("heartbeat omitted %s: %+v", key, gotBody)
