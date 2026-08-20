@@ -4114,6 +4114,25 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	// path; the kill-and-rebuild flow leaves these around.
 	_ = os.Remove(apiSock)
 	_ = os.Remove(filepath.Join(jailDir, "vsock.sock"))
+	// Reset memory provenance. startVM is the cold-boot primitive: every caller
+	// — create, disk-only resume, restore_from_backup, the build rollback, the
+	// snapshot path, boottest — brings up a VM whose RAM is fully resident from
+	// the first instruction. The `resumed-ondemand` marker means the opposite
+	// ("this session's RAM is demand-paged out of a snapshot file"), and it is
+	// keyed on jailDir, which a cold boot REUSES.
+	//
+	// MEASURED on prod 2026-08-20, sbx_01M0G4HXCM32BX5R1GPYZDYC1H on ams-1: an
+	// ondemand resume at 21:41:16 wrote the marker; restore_from_backup cold-
+	// booted into the same jailDir at 21:43:09 and cleared nothing; the stop at
+	// 21:45:19 saw the stale marker, waited the full 2m45s prefault budget for
+	// a confirmation a cold-booted VM can never emit, and DISCARDED THE GUEST'S
+	// RAM. Every stop after a real ondemand resume that day drained in 0ms —
+	// the only one that hit the gate was the one behind a cold boot.
+	//
+	// The clear belongs HERE rather than in each caller because that is what
+	// failed: loadAndResume's disk-only branch remembered, restore_from_backup
+	// did not, and nothing made the next cold-boot path remember either.
+	_ = os.Remove(ondemandMarkerPath(jailDir))
 
 	// reflink-clone the template rootfs (XFS reflink=1 makes this O(1)).
 	// EXCEPTION: when rootfsPath already IS the per-sandbox overlay (in-place
