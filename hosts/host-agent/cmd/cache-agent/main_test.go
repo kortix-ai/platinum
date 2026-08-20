@@ -790,50 +790,58 @@ func TestBootCapacityBytesFallsBackToTheEnvironmentOnUnusableState(t *testing.T)
 	}
 }
 
-// The budget has to fit the disk it is written against. Everything upstream
-// can be right — the installer measured, the control plane clamped, adoption
-// refused — and the node can still boot from an environment file that says
-// 3.8 TB against a 100 GB root, because the environment value is the one
-// number nothing downstream validates. A node in that state does not fail; it
+// The reachable physical state has to fit the disk it is written against.
+// Everything upstream can be right — the installer measured, the control
+// plane clamped, adoption refused — and the node can still boot from an
+// environment file whose resident high watermark, temporary object, and
+// filesystem floor cannot coexist. A node in that state does not fail; it
 // fills the OS filesystem and the first symptom is a box that will not boot.
 func TestServeRefusalForBudget(t *testing.T) {
 	const gib = int64(1) << 30
 	for _, tc := range []struct {
-		name             string
-		capacity, floor  int64
-		total            func(string) (int64, error)
-		wantRefusal      bool
-		wantMentionsRoot bool
+		name                       string
+		capacity, maxObject, floor int64
+		highWatermark              float64
+		total                      func(string) (int64, error)
+		wantRefusal                bool
+		wantMentionsRoot           bool
 	}{
 		{
-			name: "budget fits with the floor to spare", capacity: 80 * gib, floor: 8 * gib,
+			name: "budget fits with the floor to spare", capacity: 80 * gib, highWatermark: .92, maxObject: 2 * gib, floor: 8 * gib,
 			total: func(string) (int64, error) { return 100 * gib, nil },
 		},
 		{
-			name: "budget larger than the whole filesystem", capacity: 3800 * gib, floor: 8 * gib,
+			// Device mode deliberately accepts a whole-filesystem capacity.
+			// The store only keeps 92% resident, leaving the 2% floor and
+			// temporary-file headroom on the physical filesystem.
+			name: "whole filesystem capacity leaves high watermark headroom", capacity: 100 * gib, highWatermark: .92, maxObject: 2 * gib, floor: 2 * gib,
+			total: func(string) (int64, error) { return 100 * gib, nil },
+		},
+		{
+			name: "budget larger than the whole filesystem", capacity: 3800 * gib, highWatermark: .92, maxObject: 2 * gib, floor: 8 * gib,
 			total:       func(string) (int64, error) { return 100 * gib, nil },
 			wantRefusal: true, wantMentionsRoot: true,
 		},
 		{
-			// The floor is bytes the store will refuse to spend. A budget that
-			// only fits by consuming it ends in permanent 507s once full.
-			name: "budget fits only by eating the floor", capacity: 95 * gib, floor: 8 * gib,
+			// A high watermark which leaves no temporary-file and floor headroom
+			// is unsafe even when CapacityBytes itself equals the filesystem.
+			name: "unsafe high watermark", capacity: 100 * gib, highWatermark: .98, maxObject: 2 * gib, floor: 2 * gib,
 			total:       func(string) (int64, error) { return 100 * gib, nil },
 			wantRefusal: true,
 		},
 		{
 			// An unreadable statfs is not grounds for an outage. The gate is
 			// here to catch an obviously wrong number, not to invent one.
-			name: "filesystem cannot be measured", capacity: 3800 * gib, floor: 8 * gib,
+			name: "filesystem cannot be measured", capacity: 3800 * gib, highWatermark: .92, maxObject: 2 * gib, floor: 8 * gib,
 			total: func(string) (int64, error) { return 0, errors.New("statfs refused") },
 		},
 		{
-			name: "filesystem reports zero", capacity: 3800 * gib, floor: 8 * gib,
+			name: "filesystem reports zero", capacity: 3800 * gib, highWatermark: .92, maxObject: 2 * gib, floor: 8 * gib,
 			total: func(string) (int64, error) { return 0, nil },
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := serveRefusalForBudget("/var/platinum/cache", tc.capacity, tc.floor, tc.total)
+			got := serveRefusalForBudget("/var/platinum/cache", tc.capacity, tc.highWatermark, tc.maxObject, tc.floor, tc.total)
 			if (got != "") != tc.wantRefusal {
 				t.Fatalf("refusal = %q, want refusal=%t", got, tc.wantRefusal)
 			}

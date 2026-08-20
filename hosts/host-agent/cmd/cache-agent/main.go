@@ -243,7 +243,7 @@ func run() error {
 	// So it refuses to serve, loudly, and keeps heartbeating: refusing without
 	// heartbeating is a node that has disappeared, which tells an operator
 	// nothing about why.
-	if refusal := serveRefusalForBudget(cacheRoot, capacity, store.Stats().MinFreeBytes, filesystemTotalBytes); refusal != "" {
+	if refusal := serveRefusalForBudget(cacheRoot, capacity, high, maxObject, store.Stats().MinFreeBytes, filesystemTotalBytes); refusal != "" {
 		log.Printf("cache-agent refusing to serve: %s", refusal)
 		cacheServer.RefuseServing(refusal)
 	}
@@ -916,23 +916,31 @@ func (c *controlPlaneConfig) adoptCapacityBytes(pushed int64, store *regionalcac
 }
 
 // serveRefusalForBudget names the reason this node must not serve, or "" when
-// the budget fits. The floor is included because bytes the store will refuse to
-// spend are not capacity: a budget that only fits by consuming the floor is a
-// budget that ends in permanent 507s the moment the cache fills.
+// the budget fits. The store holds resident objects at its high watermark, not
+// at CapacityBytes, then needs room for one maximum-sized temporary object and
+// the filesystem floor. That is the worst reachable physical state, so a
+// whole-filesystem budget is safe when its high watermark leaves that headroom.
+//
+// Checking CapacityBytes + floor here would instead reject an installer plan
+// which intentionally claims a whole dedicated filesystem and lets the store's
+// high watermark reserve its working room. Conversely, omitting MaxObjectBytes
+// would approve a node whose next temporary file can consume the floor.
 //
 // A filesystem that cannot be measured is not grounds to refuse. The gate
 // exists to catch a number that is obviously wrong, not to make an unreadable
 // statfs into an outage.
-func serveRefusalForBudget(root string, capacity, minFree int64, total func(string) (int64, error)) string {
+func serveRefusalForBudget(root string, capacity int64, highWatermark float64, maxObjectBytes, minFree int64, total func(string) (int64, error)) string {
 	physical, err := total(root)
 	if err != nil {
 		log.Printf("cache-agent cannot measure %s to validate capacity_bytes=%d: %v", root, capacity, err)
 		return ""
 	}
-	if physical <= 0 || capacity+minFree <= physical {
+	residentHighWatermarkBytes := int64(float64(capacity) * highWatermark)
+	worstCaseBytes := residentHighWatermarkBytes + maxObjectBytes + minFree
+	if physical <= 0 || worstCaseBytes <= physical {
 		return ""
 	}
-	return fmt.Sprintf("capacity_bytes=%d plus min_free_bytes=%d exceeds the %d bytes %s holds", capacity, minFree, physical, root)
+	return fmt.Sprintf("high_watermark_bytes=%d plus max_object_bytes=%d plus min_free_bytes=%d exceeds the %d bytes %s holds (capacity_bytes=%d)", residentHighWatermarkBytes, maxObjectBytes, minFree, physical, root, capacity)
 }
 
 // bootCapacityBytes resolves the capacity NewStore is handed, applying the
