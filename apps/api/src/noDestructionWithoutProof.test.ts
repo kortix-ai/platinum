@@ -31,10 +31,16 @@ const RECONCILER = stripped(join(HERE, 'reconciler.ts'));
 const HOSTS_API = stripped(join(HERE, 'api/hosts.ts'));
 
 /** Body of a named function/const in the stripped source, to the next top-level `\n}`. */
-function bodyOf(src: string, needle: string, span = 6000): string {
+// Slice to the function's REAL end (its closing brace back at column 0), never a
+// fixed byte span. A span silently truncates the moment the function grows — the
+// 9000 this used to pass already cut a 14 kB reconcileStuckTransitions short, so
+// every "not.toContain" below was passing partly on absence-by-truncation.
+function bodyOf(src: string, needle: string): string {
   const i = src.indexOf(needle);
   expect(i, `${needle} not found`).toBeGreaterThan(-1);
-  return src.slice(i, i + span);
+  const j = src.indexOf('\n}\n', i);
+  expect(j, `${needle} has no closing brace at column 0`).toBeGreaterThan(i);
+  return src.slice(i, j);
 }
 
 describe('the stuck-starting predicate', () => {
@@ -49,7 +55,7 @@ describe('the stuck-starting predicate', () => {
   test('the START_OPS gate runs BEFORE the ping and before the failed-cmd reap', () => {
     // Mutant: move the gate below the destructive branches, where it can no
     // longer stop them. It has to be the FIRST thing the loop decides.
-    const fn = bodyOf(RECONCILER, 'export async function reconcileStuckTransitions', 9000);
+    const fn = bodyOf(RECONCILER, 'export async function reconcileStuckTransitions');
     const gate = fn.indexOf('!START_OPS.has(row.cmd_op)');
     const failedReap = fn.indexOf("row.cmd_status !== 'done'");
     const ping = fn.indexOf('pingInvm(');
@@ -61,9 +67,13 @@ describe('the stuck-starting predicate', () => {
   test('the gate reverts to stopped — it does not mark failed-start or delete', () => {
     // Mutant: converge the no-start-command case to 'failed-start' instead. That
     // reads as a tidy-up and re-arms the 24 h TTL plus the host's stale reap.
-    const fn = bodyOf(RECONCILER, 'export async function reconcileStuckTransitions', 9000);
+    const fn = bodyOf(RECONCILER, 'export async function reconcileStuckTransitions');
     const gate = fn.indexOf('!START_OPS.has(row.cmd_op)');
-    const branch = fn.slice(gate, fn.indexOf('continue;', gate));
+    // To the branch's own closing brace (4-space indent inside the for loop) —
+    // NOT to the first `continue;`, which since the 2026-08-20 grace window is
+    // the early return that waits for a start command to appear, and would clip
+    // the slice before it reaches the UPDATE this test is about.
+    const branch = fn.slice(gate, gate + fn.slice(gate).indexOf('\n    }\n'));
     expect(branch).toContain("state='stopped'");
     expect(branch).not.toContain('failed-start');
     expect(branch).not.toContain('sandbox.delete');
@@ -82,7 +92,7 @@ describe('destruction is proof-gated', () => {
   test('reconcileStuckTransitions only sends sandbox.delete through the proof gate', () => {
     // Mutant: inline an enqueueHostCommand({op:'sandbox.delete'}) back into
     // either terminal branch, bypassing releaseAndMaybeReap.
-    const fn = bodyOf(RECONCILER, 'export async function reconcileStuckTransitions', 9000);
+    const fn = bodyOf(RECONCILER, 'export async function reconcileStuckTransitions');
     const helper = fn.indexOf('const releaseAndMaybeReap');
     expect(helper).toBeGreaterThan(-1);
     expect(fn.slice(helper, helper + 700)).toContain('neverHeldData(row)');
@@ -94,7 +104,7 @@ describe('destruction is proof-gated', () => {
   test('reconcileProvisioningRows no longer tombstones (mutant: restore deleted_at = NOW())', () => {
     // 46 sandboxes died here in a week, 16/16 of them force-failed by our own
     // visibility timer rather than by any host.
-    const fn = bodyOf(RECONCILER, 'async function reconcileProvisioningRows', 3500);
+    const fn = bodyOf(RECONCILER, 'async function reconcileProvisioningRows');
     expect(fn).not.toContain('deleted_at = NOW()');
     expect(fn).toContain('neverHeldData(row)');
     expect(fn, 'the pass must still release the capacity it marks').toContain('releaseCapacity(');
@@ -159,7 +169,7 @@ describe('the walk-back', () => {
   test('restorePhantomReaped matches a SHARED mark list, not one reaper string', () => {
     // The audit's finding: #606's host-loss mark matched NOTHING here, so rows
     // it deliberately spared had no automatic recovery at all.
-    const fn = bodyOf(RECONCILER, 'export async function restorePhantomReaped', 3000);
+    const fn = bodyOf(RECONCILER, 'export async function restorePhantomReaped');
     // The `${...}` form on purpose: stripped() removes // comments but not the
     // SQL `--` ones, and a bare name match was satisfied by the comment that
     // explains the interpolation while the interpolation itself was gone.
