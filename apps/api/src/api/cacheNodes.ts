@@ -1124,6 +1124,10 @@ const HeartbeatBody = z.object({
   put_rejected_slots_count: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   put_rejected_verify_count: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   put_rejected_capacity_count: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  // The subset of capacity refusals that were the filesystem's floor, not the
+  // node's own budget. Counted inside put_rejected_capacity_count as well, so
+  // this is a narrowing, never a reassignment.
+  put_rejected_floor_count: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   client_abort_count: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   filesystem_available_bytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   physical_reserved_bytes: z.number().int().nonnegative().max(CACHE_NODE_MAX_CAPACITY_BYTES).optional(),
@@ -1498,6 +1502,7 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
       ...(body.put_rejected_slots_count !== undefined ? { put_rejected_slots_count: body.put_rejected_slots_count } : {}),
       ...(body.put_rejected_verify_count !== undefined ? { put_rejected_verify_count: body.put_rejected_verify_count } : {}),
       ...(body.put_rejected_capacity_count !== undefined ? { put_rejected_capacity_count: body.put_rejected_capacity_count } : {}),
+      ...(body.put_rejected_floor_count !== undefined ? { put_rejected_floor_count: body.put_rejected_floor_count } : {}),
       ...(body.client_abort_count !== undefined ? { client_abort_count: body.client_abort_count } : {}),
       ...(body.filesystem_available_bytes !== undefined ? { filesystem_available_bytes: body.filesystem_available_bytes } : {}),
       ...(body.filesystem_free_inodes !== undefined ? { filesystem_free_inodes: body.filesystem_free_inodes } : {}),

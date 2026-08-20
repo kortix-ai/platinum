@@ -77,6 +77,13 @@ type Server struct {
 	rejectedPutMedia     atomic.Uint64
 	rejectedPutVerify    atomic.Uint64
 	rejectedPutCapacity  atomic.Uint64
+	// rejectedPutFloor is the subset of capacity refusals that were the
+	// FILESYSTEM running out, not this cache spending its own budget. It sits
+	// beside rejectedPutCapacity rather than replacing it: the capacity
+	// counter is a published contract, so a dashboard built on it must not go
+	// blind the day the floor starts engaging. A non-zero value here with a
+	// node well under its budget is the whole diagnosis.
+	rejectedPutFloor atomic.Uint64
 	// clientAborts counts requests the caller walked away from. Neither a
 	// refusal nor a fault of this node, so it is deliberately outside both
 	// `rejected` and `errors`.
@@ -105,6 +112,7 @@ type ServerMetrics struct {
 	RejectedPutSlots     uint64
 	RejectedPutVerify    uint64
 	RejectedPutCapacity  uint64
+	RejectedPutFloor     uint64
 	ClientAborts         uint64
 }
 
@@ -188,6 +196,7 @@ func (s *Server) Metrics() ServerMetrics {
 		RejectedPutSlots:    s.rejectedPutSlots.Load(),
 		RejectedPutVerify:   s.rejectedPutVerify.Load(),
 		RejectedPutCapacity: s.rejectedPutCapacity.Load(),
+		RejectedPutFloor:    s.rejectedPutFloor.Load(),
 		ClientAborts:        s.clientAborts.Load(),
 	}
 }
@@ -564,6 +573,14 @@ func (s *Server) writePutError(w http.ResponseWriter, err error) {
 	case errors.Is(err, ErrVerify):
 		s.rejectPut(&s.rejectedPutVerify)
 		http.Error(w, "chunk verification failed", http.StatusUnprocessableEntity)
+	// Before the ErrCapacity case, which the floor sentinel deliberately wraps:
+	// order here is what keeps the status 507. A 500 would be classified by the
+	// host client as a transport fault and retried, against a node that is
+	// telling it the exact truth.
+	case errors.Is(err, ErrFilesystemFloor):
+		s.rejectedPutFloor.Add(1)
+		s.rejectPut(&s.rejectedPutCapacity)
+		http.Error(w, "cache filesystem floor reached", http.StatusInsufficientStorage)
 	case errors.Is(err, ErrCapacity):
 		s.rejectPut(&s.rejectedPutCapacity)
 		http.Error(w, "cache capacity exhausted", http.StatusInsufficientStorage)
@@ -596,6 +613,7 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 		{"platinum_regional_cache_put_rejected_media_total", s.rejectedPutMedia.Load()},
 		{"platinum_regional_cache_put_rejected_verify_total", s.rejectedPutVerify.Load()},
 		{"platinum_regional_cache_put_rejected_capacity_total", s.rejectedPutCapacity.Load()},
+		{"platinum_regional_cache_put_rejected_floor_total", s.rejectedPutFloor.Load()},
 		{"platinum_regional_cache_client_aborts_total", s.clientAborts.Load()},
 		{"platinum_regional_cache_errors_total", s.errors.Load()},
 		{"platinum_regional_cache_bytes_served_total", s.bytesServed.Load()},

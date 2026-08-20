@@ -316,6 +316,7 @@ func TestControlPlaneHeartbeatUsesNodeKeyAndReturnsServeDecision(t *testing.T) {
 		// control plane can approve a byte budget the store will never spend,
 		// and cannot see a node about to run out of inodes at all.
 		"filesystem_free_inodes", "filesystem_total_inodes", "min_free_bytes",
+		"put_rejected_floor_count",
 	} {
 		if _, ok := gotBody[key]; !ok {
 			t.Fatalf("heartbeat omitted %s: %+v", key, gotBody)

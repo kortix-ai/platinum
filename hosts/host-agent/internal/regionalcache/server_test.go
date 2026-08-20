@@ -787,3 +787,41 @@ func TestNewServerRejectsUnsafeConfiguration(t *testing.T) {
 		}
 	}
 }
+
+// The whole reason ErrFilesystemFloor wraps ErrCapacity. A sentinel outside
+// that chain lands in writePutError's default branch, which answers 500 — and
+// the host client reads 500 as a transport fault worth retrying, so a node
+// refusing writes because its filesystem is full would be hammered by every
+// host in the region instead of being left alone.
+func TestServerFloorRefusalIs507NotAnInternalError(t *testing.T) {
+	store, err := NewStore(StoreConfig{
+		Root: t.TempDir(), CapacityBytes: 4096, MaxObjectBytes: 256,
+		HighWatermark: .8, LowWatermark: .5,
+		DiskAvailableBytes: func(string) (int64, error) { return 1 << 40, nil },
+		DiskTotalBytes:     func(string) (int64, error) { return 1 << 40, nil },
+		// One inode short of the 1% floor on a 120M-inode table.
+		DiskInodes: func(string) (int64, int64, error) { return 1_199_999, 120_000_000, nil },
+	}, rawVerifier)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewServer(ServerConfig{
+		Store: store, BearerToken: testCacheToken, LegacyStaticMode: true,
+		MaxConcurrentData: 8, MaxConcurrentGets: 4, MaxConcurrentPuts: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := bytes.Repeat([]byte("a"), 64)
+	rr := request(t, srv.Handler(), http.MethodPut, "/v1/chunks/"+storeTestSHA(body), body, testCacheToken)
+	if rr.Code != http.StatusInsufficientStorage {
+		t.Fatalf("PUT below the filesystem floor = %d %q, want 507", rr.Code, rr.Body.String())
+	}
+
+	// The narrower reason is counted, and the established capacity counter keeps
+	// counting it too so an existing dashboard does not go blind.
+	m := srv.Metrics()
+	if m.RejectedPutFloor != 1 || m.RejectedPutCapacity != 1 || m.Rejected != 1 || m.Errors != 0 {
+		t.Fatalf("metrics after a floor refusal = %+v", m)
+	}
+}

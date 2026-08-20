@@ -690,8 +690,12 @@ func (c *controlPlaneConfig) heartbeat(ctx context.Context, server *regionalcach
 		"rejected_count": sm.Rejected, "put_rejected_slots_count": sm.RejectedPutSlots,
 		"put_rejected_verify_count":   sm.RejectedPutVerify,
 		"put_rejected_capacity_count": sm.RejectedPutCapacity,
-		"client_abort_count":          sm.ClientAborts,
-		"physical_reserved_bytes":     st.PhysicalReservedBytes, "disk_healthy": st.DiskHealthy,
+		// The subset of capacity refusals that were the FILESYSTEM running out
+		// rather than this node spending its budget. Non-zero here on a node
+		// well under its capacity is the whole diagnosis.
+		"put_rejected_floor_count": sm.RejectedPutFloor,
+		"client_abort_count":       sm.ClientAborts,
+		"physical_reserved_bytes":  st.PhysicalReservedBytes, "disk_healthy": st.DiskHealthy,
 		// Inodes are the dimension a byte budget cannot see: a cache of small
 		// objects can exhaust them with terabytes free, and the ENOSPC that
 		// follows is indistinguishable from a failing disk. Both are 0 on a
@@ -701,7 +705,7 @@ func (c *controlPlaneConfig) heartbeat(ctx context.Context, server *regionalcach
 		"filesystem_free_inodes":  st.FilesystemFreeInodes,
 		"filesystem_total_inodes": st.FilesystemTotalInodes,
 		"min_free_bytes":          st.MinFreeBytes,
-		"agent_version": agentVersion,
+		"agent_version":           agentVersion,
 		// The capacity this node is ACTUALLY running at. The control plane
 		// keeps it as node_capacity_bytes so drift between the registry row
 		// and node reality is observable instead of silent.

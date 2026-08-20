@@ -22,10 +22,21 @@ import (
 )
 
 var (
-	ErrNotFound          = errors.New("regional cache: chunk not found")
-	ErrTooLarge          = errors.New("regional cache: chunk exceeds maximum encoded size")
-	ErrCapacity          = errors.New("regional cache: insufficient cache capacity")
-	ErrIndexCapacity     = fmt.Errorf("%w: object index limit reached", ErrCapacity)
+	ErrNotFound      = errors.New("regional cache: chunk not found")
+	ErrTooLarge      = errors.New("regional cache: chunk exceeds maximum encoded size")
+	ErrCapacity      = errors.New("regional cache: insufficient cache capacity")
+	ErrIndexCapacity = fmt.Errorf("%w: object index limit reached", ErrCapacity)
+	// ErrFilesystemFloor is a refusal to take the last of the FILESYSTEM, as
+	// distinct from having spent the cache's own byte budget. Naming it apart
+	// is what lets an operator tell "this node is full" from "this node is
+	// sitting on a filesystem something else is eating".
+	//
+	// It wraps ErrCapacity deliberately and must keep doing so. The server maps
+	// the ErrCapacity chain to 507 and the host client classifies 507 as a
+	// capacity refusal it should stop filling against; a sentinel outside that
+	// chain would fall through to the 500 branch and be read as a transport
+	// fault, which is a retry storm against a node that is telling the truth.
+	ErrFilesystemFloor   = fmt.Errorf("%w: filesystem floor reached", ErrCapacity)
 	ErrVerify            = errors.New("regional cache: chunk verification failed")
 	ErrInvalidID         = errors.New("regional cache: invalid chunk sha256")
 	ErrStartupCapacity   = errors.New("regional cache: configured capacity exceeds supported node limit")
@@ -50,6 +61,12 @@ const (
 	// given: 1/50 is 2%. See minFreeBytesLocked.
 	MinFreeFilesystemDivisor = 50
 	MinFreeAbsoluteBytes     = int64(8) << 30
+	// The same idea in the dimension bytes cannot see: the share of a
+	// filesystem's inodes a cache will never take. 1/100 is 1%, floored at
+	// 100k so a small filesystem still keeps enough inodes for the OS to be
+	// repairable. See minFreeInodesFor.
+	MinFreeInodeDivisor   = 100
+	MinFreeAbsoluteInodes = int64(100_000)
 )
 
 // How a store with no injected seams reads the filesystem it is on. Indirected
@@ -234,15 +251,15 @@ type StoreStats struct {
 	// the filesystem this cache will refuse to take whatever its budget says.
 	// Reported so the control plane can subtract it from a proposed ceiling
 	// instead of approving a budget the store will not spend.
-	MinFreeBytes    int64
-	MaxIndexEntries int
-	MaxIndexMemoryBytes      int64
-	ReservedEntries          int
-	Entries                  int
-	Evictions                uint64
-	DiskHealthy              bool
-	LastDiskError            string
-	LastDiskErrorAt          time.Time
+	MinFreeBytes        int64
+	MaxIndexEntries     int
+	MaxIndexMemoryBytes int64
+	ReservedEntries     int
+	Entries             int
+	Evictions           uint64
+	DiskHealthy         bool
+	LastDiskError       string
+	LastDiskErrorAt     time.Time
 }
 
 func NewStore(cfg StoreConfig, verify VerifyFunc) (*Store, error) {
@@ -979,7 +996,35 @@ func (s *Store) reservePublicationLocked(ctx context.Context, incomingBytes int6
 			}
 			if available < s.physicalReserved+temporaryBytes+floor {
 				return fmt.Errorf("%w: filesystem available=%d reserved=%d incoming=%d min_free=%d",
-					ErrCapacity, available, s.physicalReserved, temporaryBytes, floor)
+					ErrFilesystemFloor, available, s.physicalReserved, temporaryBytes, floor)
+			}
+		}
+		// The inode floor. A cache of small objects spends one inode per
+		// object against a table fixed at mkfs time, so it can reach the end
+		// of the filesystem with terabytes of blocks free — and the ENOSPC
+		// that follows is an unnamed write failure the store reads as a disk
+		// fault, which turns the node dark. Refusing here instead keeps reads
+		// serving and puts a name on the refusal.
+		//
+		// Eviction is deliberately not attempted first: unlike bytes, the
+		// store cannot know how many inodes its own entries are holding
+		// versus what else lives on the filesystem, and an eviction pass that
+		// does not move the number is a slow way to fail. Bytes evict, inodes
+		// refuse.
+		freeInodes, totalInodes, inodeErr := s.diskInodes(s.root)
+		switch {
+		case inodeErr != nil:
+			// Telemetry this cache could not collect is not grounds to refuse
+			// a write. noteDiskFailure still picks it up if the underlying
+			// errno is a real one.
+			s.noteDiskFailure(inodeErr)
+		case totalInodes <= 0:
+			// A filesystem that does not account inodes (btrfs, most network
+			// filesystems) reports zero. Unknown, not exhausted.
+		default:
+			if inodeFloor := minFreeInodesFor(totalInodes); freeInodes < inodeFloor {
+				return fmt.Errorf("%w: filesystem free_inodes=%d total_inodes=%d min_free_inodes=%d",
+					ErrFilesystemFloor, freeInodes, totalInodes, inodeFloor)
 			}
 		}
 	}
@@ -1029,6 +1074,24 @@ func minFreeBytesFor(total int64) int64 {
 	// …but never more than half the filesystem, or a store smaller than the
 	// absolute floor could never accept a single object. Above 16 GiB — every
 	// real cache node — this never fires.
+	if floor > total/2 {
+		floor = fraction
+	}
+	return floor
+}
+
+// minFreeInodesFor is minFreeBytesFor's shape in the inode dimension: 1% of the
+// table, floored at 100k, and never more than half the table so that a
+// deliberately inode-poor filesystem is degraded rather than unusable from its
+// first write. Callers must not reach here with a total of 0 — that means the
+// filesystem does not account inodes at all, which is not the same as having
+// none, and the caller decides that.
+func minFreeInodesFor(total int64) int64 {
+	fraction := total / MinFreeInodeDivisor
+	floor := fraction
+	if floor < MinFreeAbsoluteInodes {
+		floor = MinFreeAbsoluteInodes
+	}
 	if floor > total/2 {
 		floor = fraction
 	}
