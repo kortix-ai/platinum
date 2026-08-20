@@ -52,6 +52,18 @@ const (
 	MinFreeAbsoluteBytes     = int64(8) << 30
 )
 
+// How a store with no injected seams reads the filesystem it is on. Indirected
+// through variables for exactly one reason: the free-space floor below made
+// every test in this package depend on how full the machine running it happens
+// to be, and a suite that fails on a developer's laptop for having 7.9 GiB free
+// teaches people to ignore it. Production leaves both alone; the tests that are
+// ABOUT disk pressure inject their own seams through StoreConfig, which wins
+// over these.
+var (
+	defaultDiskAvailableBytes = filesystemAvailableBytes
+	defaultDiskTotalBytes     = FilesystemTotalBytes
+)
+
 // VerifyFunc verifies that encoded is a valid CAS wire object whose decoded
 // plaintext hashes to sha. Keeping this injected prevents the cache store from
 // owning the CAS codec and makes codec migrations independently testable.
@@ -292,10 +304,10 @@ func NewStore(cfg StoreConfig, verify VerifyFunc) (*Store, error) {
 		onStartupProgress:   cfg.OnStartupProgress,
 	}
 	if s.diskAvailable == nil {
-		s.diskAvailable = filesystemAvailableBytes
+		s.diskAvailable = defaultDiskAvailableBytes
 	}
 	if s.diskTotal == nil {
-		s.diskTotal = FilesystemTotalBytes
+		s.diskTotal = defaultDiskTotalBytes
 	}
 	s.diskHealthy.Store(true)
 	if s.highBytes < cfg.MaxObjectBytes {

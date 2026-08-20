@@ -222,9 +222,15 @@ func TestLoopbackListenerRequiresAnIPLiteral(t *testing.T) {
 
 func testControlStoreAndServer(t *testing.T) (*regionalcache.Store, *regionalcache.Server, string, ed25519.PublicKey) {
 	t.Helper()
+	// A synthetic, comfortably empty filesystem: the store holds a floor of
+	// free space back from every publication, and without this these tests
+	// answer differently depending on how full the machine running them is.
+	const syntheticDisk = int64(1) << 40
 	store, err := regionalcache.NewStore(regionalcache.StoreConfig{
 		Root: t.TempDir(), CapacityBytes: 4096, MaxObjectBytes: 256,
 		HighWatermark: 0.8, LowWatermark: 0.5,
+		DiskAvailableBytes: func(string) (int64, error) { return syntheticDisk, nil },
+		DiskTotalBytes:     func(string) (int64, error) { return syntheticDisk, nil },
 	}, func(context.Context, string, []byte) error { return nil })
 	if err != nil {
 		t.Fatal(err)
@@ -400,6 +406,11 @@ func TestControlPlaneHeartbeatAdoptsRotationOverlapAndPersistsPublicKeys(t *test
 	store, err := regionalcache.NewStore(regionalcache.StoreConfig{
 		Root: t.TempDir(), CapacityBytes: 4096, MaxObjectBytes: 256,
 		HighWatermark: 0.8, LowWatermark: 0.5,
+		// Same synthetic filesystem as testControlStoreAndServer, for the same
+		// reason: the store's free-space floor otherwise makes this test
+		// depend on how full the machine running it is.
+		DiskAvailableBytes: func(string) (int64, error) { return int64(1) << 40, nil },
+		DiskTotalBytes:     func(string) (int64, error) { return int64(1) << 40, nil },
 	}, func(context.Context, string, []byte) error { return nil })
 	if err != nil {
 		t.Fatal(err)
