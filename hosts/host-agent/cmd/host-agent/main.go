@@ -2826,9 +2826,85 @@ func handle(ctx context.Context, c hostCommand) {
 		// reflink — gate wait excluded, so pure work — ran 200.8 / 161.9 / 128.2 /
 		// 128.0 / 115.8 / 97.3 s against a p50 of 37.5 s idle, every one of them
 		// inside a stretch where queued creates were completing at zero per second.
+		//
+		// THE OTHER HALF OF THE CONSISTENCY POINT (2026-08-20). prep_snapshot's
+		// `sync` above makes the filesystem consistent AT THAT INSTANT. The clone
+		// happens later — after the reply crosses vsock, after this gate, after
+		// the host-wide reflink gate — and the guest runs throughout, so the
+		// image captured is the filesystem at T+Δ, not at the synced point T.
+		//
+		// FICLONE's atomicity was read as covering that. It does not: atomicity
+		// is a property of the BLOCKS and only promises the image is not TORN.
+		// Whether ext4's metadata is self-consistent at the instant taken is a
+		// different question, and mid-update it is not — an inode can be live in
+		// the inode bitmap before the directory entry naming it is written. That
+		// is precisely what came back on restore that night:
+		//
+		//   Unattached inode 393742 ~ Connect to /lost+found? yes
+		//   Inode 393742 ref count is 2, should be 1
+		//   Block bitmap differences: -1697349 +(1697350--1697351)
+		//
+		// and why journal replay could not repair it. The backup that produced it
+		// recorded "noFlush": false — the flush ran and succeeded. Flushing was
+		// never the missing half; holding still was.
+		//
+		// So the guest is FROZEN across the copy (FIFREEZE quiesces the fs and
+		// blocks new writes until FITHAW), and the freeze is taken inside the
+		// admit hook — once both gates are held and immediately before cp — so it
+		// never spends its deadline queueing.
+		//
+		// STRICTLY BOUNDED, because the copy is not always quick: reflink is
+		// O(extents), and this host has recorded 345,753 ms on a fragmented
+		// rootfs. Freezing for that long would re-create the exact outage #596
+		// removed the VM pause to end. The guest therefore thaws itself after
+		// freezeHoldMs whatever happens to us, and a copy that outruns that
+		// deadline simply finishes unfrozen — no worse than every backup taken
+		// before this change, and recorded rather than silent.
 		backupPauseGate <- struct{}{}
 		t0 := time.Now()
-		cpOut, _, _, cpErr := runReflink("backup "+p.SandboxID, true, "cp", "--reflink=always", liveRootfs, stagingRootfs)
+		var tFreeze time.Time
+		froze := false
+		cpOut, _, _, cpErr := runReflinkAdmitted("backup "+p.SandboxID, true, func() {
+			// Measured from BEFORE the request goes out: the guest's own deadline
+			// starts later than this, so held < freezeHoldMs proves the watchdog
+			// had not fired. The other direction would be a guess.
+			tFreeze = time.Now()
+			if ferr := guestSendRaw(p.SandboxID, map[string]any{
+				"op": "fs_freeze", "freeze_timeout_ms": freezeHoldMs,
+			}, 5*time.Second); ferr != nil {
+				// Old guests answer "unknown op" and land here, which is the
+				// rollout path: the backup proceeds exactly as it did before.
+				//
+				// if/else rather than an early return, deliberately: this closure
+				// runs inside the backupPauseGate's held window, and
+				// TestGateIsReleasedOnEveryExit forbids any `return` in there —
+				// a guard that caught a real slot leak by mutation testing. It
+				// cannot tell a closure's return from the handler's, and the
+				// answer to that is to not write one, not to teach the guard
+				// about closures.
+				log.Printf("[backup] %s: fs_freeze FAILED (%v) — cloning without a freeze; this image "+
+					"is only as consistent as the moment it happens to be taken at, and may need an "+
+					"fsck repair on restore", p.SandboxID, ferr)
+			} else {
+				froze = true
+			}
+		}, "cp", "--reflink=always", liveRootfs, stagingRootfs)
+		freezeHeldMs := int64(0)
+		freezeExpired := false
+		if froze {
+			freezeHeldMs = time.Since(tFreeze).Milliseconds()
+			freezeExpired = freezeHeldMs >= freezeHoldMs
+			// Unconditional, and before the error checks below: a guest left
+			// frozen cannot write, and the watchdog is a backstop, not a plan.
+			if terr := guestSendRaw(p.SandboxID, map[string]any{"op": "fs_thaw"}, 5*time.Second); terr != nil {
+				log.Printf("[backup] %s: fs_thaw FAILED (%v) — the guest's own %dms watchdog is now the "+
+					"only thing that will unblock its writes", p.SandboxID, terr, freezeHoldMs)
+			}
+			if freezeExpired {
+				log.Printf("[backup] %s: the clone outran the %dms freeze (held %dms) — the guest thawed "+
+					"itself part-way through, so this image is NOT known-consistent", p.SandboxID, freezeHoldMs, freezeHeldMs)
+			}
+		}
 		<-backupPauseGate
 		if errors.Is(cpErr, errReflinkBusy) {
 			// A DIFFERENT DIAGNOSIS from the one below, and they used to read
@@ -2923,6 +2999,17 @@ func handle(ctx context.Context, c hostCommand) {
 			// appears on failure is one an operator cannot query for absence,
 			// and "no row said false" would read as "every backup was clean".
 			"noFlush": noFlush,
+			// The freeze half of the same consistency point, on the same terms:
+			// always present so absence is queryable. noFreeze TRUE means the
+			// guest could not be frozen at all — an agent too old to know the
+			// verb, or an error — and the image is only as consistent as the
+			// instant it happened to be taken at. freezeExpired TRUE means the
+			// freeze was taken but the clone outran its deadline and the guest
+			// thawed itself part-way through, which is the same exposure. Either
+			// one flags an image that may need an fsck repair on restore.
+			"noFreeze":      !froze,
+			"freezeExpired": freezeExpired,
+			"freezeHeldMs":  freezeHeldMs,
 		}
 
 	case "sandbox.restore_from_backup":
@@ -4699,6 +4786,22 @@ func verifyArchiveReadable(archPath string) error {
 // a Kortix sandbox was lost on 2026-07-27, on the archive path). Reporting a
 // backup complete without reading the tar structure back is a promise we have not
 // checked, and the check costs ~one decompress pass at idle priority.
+// freezeHoldMs bounds how long a backup may hold the guest's root filesystem
+// frozen. Writes block for that long in the worst case, so it is a customer-
+// visible cost and is chosen against measured clone times rather than picked.
+//
+// MEASURED on ams-1 2026-08-20: the four backups of the sandbox that produced
+// the damaged image cloned in 381 / 360 / 351 / 326 ms — two orders of magnitude
+// under this. The tail is what sets it: reflink is O(extents) and this fleet has
+// logged 345,753 ms on a fragmented rootfs, so no deadline can cover every copy
+// and one that tried would be the VM pause #596 deleted. 15 s covers the normal
+// case with ~40x headroom and bounds the pathological one at something a guest
+// survives; past it the copy finishes unfrozen and says so.
+//
+// Not an env knob: it is a property of how long a guest may be stopped from
+// writing, which is not a per-host decision.
+const freezeHoldMs = 15000
+
 func stageBackupTarball(bkDir, bkPath, rootfsName, metaName string) error {
 	out, err := exec.Command("nice", "-n", "19", "ionice", "-c", "3",
 		"tar", "-I", "zstd -T2", "-cf", bkPath,

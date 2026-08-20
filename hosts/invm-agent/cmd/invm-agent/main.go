@@ -78,6 +78,12 @@ type req struct {
 	// children, while an explicit false must still mean the direct child only.
 	Group  *bool  `json:"group,omitempty"`
 	SHA256 string `json:"sha256,omitempty"` // agent_upgrade: hex digest of the staged binary
+	// fs_freeze: how long the guest may hold the freeze before thawing itself.
+	// The caller names it because only the caller knows how long its capture
+	// takes; the agent clamps it (see freezeMaxHold). Absent/0 takes the clamp,
+	// which is the safe direction — a freeze with no deadline is the one thing
+	// this verb must never be able to express.
+	FreezeTimeoutMs int `json:"freeze_timeout_ms,omitempty"`
 }
 type resp struct {
 	OK       bool   `json:"ok"`
@@ -413,6 +419,14 @@ func handle(c net.Conn) {
 			out = doMkdir(r.Path, r.Mode)
 		case "prep_snapshot":
 			out = doPrepSnapshot(r)
+		// Quiesce the root filesystem so a host-side clone lands on a consistent
+		// image rather than one that merely was consistent a moment ago. See
+		// fsfreeze.go for the 2026-08-20 backup this exists for. Always paired:
+		// the caller thaws, and the guest thaws itself if the caller never does.
+		case "fs_freeze":
+			out = doFsFreeze(r)
+		case "fs_thaw":
+			out = doFsThaw()
 		case "disk_stats":
 			out = doDiskStats()
 		case "free_temp_space":

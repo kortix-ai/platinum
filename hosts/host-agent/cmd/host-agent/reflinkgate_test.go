@@ -458,9 +458,16 @@ func TestContentionStaysGreppable(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := string(b)
-	i := strings.Index(src, "func runReflink(")
-	if i < 0 {
+	if !strings.Contains(src, "func runReflink(") {
 		t.Fatal("runReflink is gone — every reflink on this host is unbounded again")
+	}
+	// The gate, the timing and the contention log live in runReflinkAdmitted;
+	// runReflink is the nil-hook delegate every other caller uses. Reading the
+	// delegate would find no log and report a regression that is not one.
+	i := strings.Index(src, "func runReflinkAdmitted(")
+	if i < 0 {
+		t.Fatal("runReflinkAdmitted is gone — the gated implementation has moved or split, and a " +
+			"second implementation is how a reflink path escapes the host-wide bound")
 	}
 	body := src[i:]
 	if j := strings.Index(body, "\nfunc "); j > 0 {
@@ -468,9 +475,19 @@ func TestContentionStaysGreppable(t *testing.T) {
 	}
 	for _, want := range []string{"reflink contention", "queued %dms", "worked %dms"} {
 		if !strings.Contains(body, want) {
-			t.Fatalf("runReflink no longer logs %q — contention must stay greppable on the host, "+
-				"split into the wait and the work", want)
+			t.Fatalf("runReflinkAdmitted no longer logs %q — contention must stay greppable on the "+
+				"host, split into the wait and the work", want)
 		}
+	}
+	// Exactly one gated implementation: runReflink must DELEGATE, not acquire a
+	// slot of its own. Two acquire sites is two budgets pretending to be one.
+	dele := src[strings.Index(src, "func runReflink("):strings.Index(src, "func runReflinkAdmitted(")]
+	if !strings.Contains(dele, "runReflinkAdmitted(what, background, nil, argv...)") {
+		t.Fatal("runReflink no longer delegates to runReflinkAdmitted — the host-wide reflink bound " +
+			"now has two implementations that can drift apart")
+	}
+	if strings.Contains(dele, "reflinkGate.acquire") {
+		t.Fatal("runReflink acquires a reflink slot of its own — the bound is no longer one budget")
 	}
 	if !strings.Contains(body, "reflinkSlowQueueMs") {
 		t.Fatal("the contention log fires on something other than the measured queue threshold")
