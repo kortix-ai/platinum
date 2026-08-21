@@ -52,7 +52,9 @@ func backupSrc(t *testing.T) string {
 	if i < 0 {
 		t.Fatal("backup path not found — the prep_snapshot anchor is gone")
 	}
-	seg := s[i:min2(i+5000, len(s))]
+	// Keep this function-bounded guard wide enough for the integrity stage that
+	// follows the clone; it must still inspect executable backup code, not prose.
+	seg := s[i:min2(i+8000, len(s))]
 	var out strings.Builder
 	for _, line := range strings.Split(seg, "\n") {
 		if strings.HasPrefix(strings.TrimSpace(line), "//") {

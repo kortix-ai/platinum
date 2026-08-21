@@ -64,7 +64,7 @@ func TestBackupFsckUsesIdleCPUAndIOPriority(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	writeTool("nice", "echo nice:$@ >> \"$FSCK_ARGV_LOG\"; shift 3; exec \"$@\"")
+	writeTool("nice", "echo nice:$@ >> \"$FSCK_ARGV_LOG\"; shift 2; exec \"$@\"")
 	writeTool("ionice", "echo ionice:$@ >> \"$FSCK_ARGV_LOG\"; shift 2; exec \"$@\"")
 	writeTool("e2fsck", "echo e2fsck:$@ >> \"$FSCK_ARGV_LOG\"; exit 0")
 	t.Setenv("PATH", dir)

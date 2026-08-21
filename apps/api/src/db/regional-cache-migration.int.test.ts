@@ -75,6 +75,7 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       bindingConstraints: number;
       enrollmentPlan: boolean;
       regionalCacheEnabled: boolean;
+      lifecycleClaimedAt: boolean;
     }[]>`
       select
         (select count(*)::int from drizzle.__drizzle_migrations) as "ledgerCount",
@@ -98,7 +99,10 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
                   and column_name = 'plan') as "enrollmentPlan",
         exists(select 1 from information_schema.columns
                 where table_schema = 'public' and table_name = 'hosts'
-                  and column_name = 'regional_cache_enabled') as "regionalCacheEnabled"`;
+                  and column_name = 'regional_cache_enabled') as "regionalCacheEnabled",
+        exists(select 1 from information_schema.columns
+                where table_schema = 'public' and table_name = 'sandboxes'
+                  and column_name = 'lifecycle_claimed_at') as "lifecycleClaimedAt"`;
     expect(state).toEqual({
       ledgerCount: migrations.length,
       watermark: String(finalMigration.folderMillis),
@@ -109,6 +113,7 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       bindingConstraints: 1,
       enrollmentPlan: true,
       regionalCacheEnabled: true,
+      lifecycleClaimedAt: true,
     });
   } finally {
     await sql.end();
@@ -120,7 +125,7 @@ test.skipIf(!DB_READY)('0049 installs fresh, upgrades 0048, and adopts the old d
   // migration landing on top must update this number — the point is to force
   // a conscious look at assertFinalSchema() below rather than let coverage
   // silently drift as more migrations stack up.
-  expect(finalMigration.folderMillis).toBe(1786855799653);
+  expect(finalMigration.folderMillis).toBe(1787270227301);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
