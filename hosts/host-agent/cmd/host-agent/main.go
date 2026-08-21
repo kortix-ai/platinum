@@ -1057,6 +1057,10 @@ func main() {
 			// elsewhere — see archive_staging_sweep.go, which explains why an
 			// age-based cleaner here would have destroyed 16 production sandboxes.
 			archiveStagingSweep()
+			// Same leak, backup flavor: a roll's SIGKILL mid-backup skips the
+			// staging cleanup defer (prod 2026-08-21: a 27 GB clone from a roll
+			// eight days earlier). Same provably-safe-elsewhere rule.
+			backupStagingSweep()
 		}
 	}()
 	// Disk self-heal safety valve. Every 90s, if the data disk is at/over the
