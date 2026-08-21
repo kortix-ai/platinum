@@ -146,10 +146,15 @@ type UploadOptions struct {
 	// path there's no subprocess to wrap. nil (the default, e.g. cross-host
 	// resume) leaves priority at best-effort where fetch latency matters.
 	LowerIOPriority func() (ok bool, unlock func())
-	// ProducerEncodedChunkCache publishes each distinct chunk to L2 only after
-	// that chunk is authoritative in S3. The bounded synchronous call completes
-	// before the manifest is published, so the first consumer can hit L2. Cache
-	// failures never fail the authoritative upload.
+	// ProducerEncodedChunkCache publishes each distinct chunk THIS UPLOAD
+	// CREATED to L2, only after that chunk is authoritative in S3. The bounded
+	// synchronous call completes before the manifest is published, so the first
+	// consumer of fresh content can hit L2. Cache failures never fail the
+	// authoritative upload.
+	//
+	// A dedup hit is deliberately NOT offered: see the dedup branch in
+	// ChunkAndUpload for why re-offering content S3 already holds was ~99% of
+	// this host's L2 write traffic and stored almost nothing.
 	ProducerEncodedChunkCache ProducerEncodedChunkCache
 }
 
@@ -332,14 +337,24 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 					}
 				}
 				if dedup {
-					// A successful HEAD proves the immutable SHA already exists in
-					// authoritative S3. The L2 representation may use today's wire
-					// encoding even if the older S3 object used another version: both
-					// decode and verify against the same raw SHA.
-					if opts.ProducerEncodedChunkCache != nil {
-						fillProducerCache(sha, encodedBody())
-					}
-					// Already in S3, but also drop a copy in the local
+					// NOT offered to L2. A successful HEAD proves the immutable SHA
+					// is already authoritative in S3, which means some earlier upload
+					// created it and pushed it to L2 on the branch below. Re-offering
+					// it on every subsequent snapshot is work whose expected value is
+					// almost exactly zero: measured on the production node over 120 s,
+					// 1,051 offered PUTs produced 218 refusals and only 125 new
+					// entries, so ~88% of everything offered was redundant. A typical
+					// stop-snap pushed ~40 GiB to store ~15 MB of genuinely new bytes,
+					// and the refusals it manufactured fell on the writes that DID
+					// carry new content.
+					//
+					// Dropping it costs one S3 fetch on a chunk L2 has since evicted —
+					// the read-through fill path (Materializer.fillEncodedChunkCache)
+					// puts it back on that first miss, which is exactly the pre-L2
+					// behaviour and exactly what happens for any chunk this host never
+					// uploaded in the first place.
+					//
+					// Already in S3, but still drop a copy in the local
 					// chunk cache for the source host. Without this, a
 					// cross-host migration that lands BACK on the upload
 					// host (common during /resume bouncing) re-pulls

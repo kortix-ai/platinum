@@ -1,0 +1,18 @@
+[Unit]
+Description=Platinum cache data mount is missing
+# The companion to the cache agent's own ConditionPathIsMountPoint. That
+# condition is what stops the agent from writing a whole filesystem's worth of
+# cache onto the root disk when its array does not come back from a reboot —
+# but a unit systemd SKIPS for a failed condition is a successful no-op, so
+# OnFailure= never fires and nobody is told. This unit inverts the same
+# condition, so exactly one of the two runs on every boot, and this one is the
+# one that shouts.
+ConditionPathIsMountPoint=!/var/platinum/cache
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/platinum/cache-agent-alert.env
+ExecStart=/bin/sh /usr/local/libexec/platinum-onfailure-alert cache-mount-missing
+
+[Install]
+WantedBy=multi-user.target

@@ -755,6 +755,10 @@ func TestStoreEvictsWhenExternalFilesystemPressureLeavesTooLittleTemporarySpace(
 		Root: t.TempDir(), CapacityBytes: 200, MaxObjectBytes: 40,
 		HighWatermark: .8, LowWatermark: .5,
 		DiskAvailableBytes: func(string) (int64, error) { return available.Load(), nil },
+		// The free-space floor is a fraction of the filesystem SIZE, so a test
+		// that fixes available bytes has to fix the size beside it: 2% of 1000
+		// is 20 bytes of headroom this store will not take.
+		DiskTotalBytes: func(string) (int64, error) { return 1_000, nil },
 	}, rawVerifier)
 	if err != nil {
 		t.Fatal(err)
@@ -787,6 +791,7 @@ func TestStoreDiskPressureFailureReleasesEveryReservation(t *testing.T) {
 		Root: t.TempDir(), CapacityBytes: 100, MaxObjectBytes: 40,
 		HighWatermark: .8, LowWatermark: .5,
 		DiskAvailableBytes: func(string) (int64, error) { return 0, nil },
+		DiskTotalBytes:     func(string) (int64, error) { return 1_000, nil },
 	}, rawVerifier)
 	if err != nil {
 		t.Fatal(err)
@@ -994,5 +999,74 @@ func TestSetCapacityRejectsInvalid(t *testing.T) {
 	}
 	if stats := s.Stats(); stats.CapacityBytes != 1000 || stats.HighBytes != 800 || stats.LowBytes != 500 {
 		t.Fatalf("rejected change mutated the store: %+v", stats)
+	}
+}
+
+// The last line of defence, and the only one that does not depend on any claim
+// about the filesystem being correct. Three designs tried to prove a cache was
+// pointed at storage it owned; this one assumes the proof failed and keeps the
+// damage to a degraded cache instead of a full filesystem.
+func TestStoreLeavesAFreeSpaceFloorOnEveryFilesystem(t *testing.T) {
+	// 2% of a 100 GiB filesystem is 2 GiB — below the 8 GiB absolute floor, so
+	// 8 GiB is what applies.
+	const total = 100 << 30
+	var available atomic.Int64
+	available.Store(9 << 30)
+	s, err := NewStore(StoreConfig{
+		Root: t.TempDir(), CapacityBytes: 1 << 30, MaxObjectBytes: 1 << 20,
+		HighWatermark: .8, LowWatermark: .5,
+		DiskAvailableBytes: func(string) (int64, error) { return available.Load(), nil },
+		DiskTotalBytes:     func(string) (int64, error) { return total, nil },
+	}, rawVerifier)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.minFreeBytesLocked(); got != MinFreeAbsoluteBytes {
+		t.Fatalf("min free on a 100 GiB filesystem = %d, want the %d absolute floor", got, MinFreeAbsoluteBytes)
+	}
+
+	// A gigabyte of headroom above the floor: the write is accepted, and the
+	// cache's logical budget is nowhere near full.
+	body := bytes.Repeat([]byte("a"), 1<<20)
+	if _, _, err := s.Put(context.Background(), storeTestSHA(body), bytes.NewReader(body)); err != nil {
+		t.Fatalf("Put with a gigabyte above the floor = %v", err)
+	}
+
+	// Something else on the filesystem eats into the floor. The cache evicts
+	// its own entries toward it first — that is what it is for — and then
+	// refuses rather than taking the last of the filesystem.
+	available.Store(8 << 30)
+	next := bytes.Repeat([]byte("b"), 1<<20)
+	_, _, err = s.Put(context.Background(), storeTestSHA(next), bytes.NewReader(next))
+	if !errors.Is(err, ErrCapacity) {
+		t.Fatalf("Put at the free-space floor = %v, want capacity", err)
+	}
+	if !strings.Contains(err.Error(), "min_free") {
+		t.Fatalf("the refusal does not name the floor: %v", err)
+	}
+	if stats := s.Stats(); stats.Evictions == 0 {
+		t.Fatalf("the store refused without first evicting its own entries: %+v", stats)
+	}
+	// A refused write leaves nothing reserved behind it.
+	if stats := s.Stats(); stats.ReservedBytes != 0 || stats.PhysicalReservedBytes != 0 || stats.ReservedEntries != 0 {
+		t.Fatalf("reservations after a floor refusal = %+v", stats)
+	}
+
+	// 2% is what applies once the filesystem is big enough for it to be the
+	// larger of the two…
+	s.diskTotal = func(string) (int64, error) { return 1 << 40, nil }
+	if got, want := s.minFreeBytesLocked(), int64(1<<40)/MinFreeFilesystemDivisor; got != want {
+		t.Fatalf("min free on a 1 TiB filesystem = %d, want %d", got, want)
+	}
+	// …and a filesystem too small to spare 8 GiB gets the fraction instead, so
+	// a small store is degraded rather than unusable.
+	s.diskTotal = func(string) (int64, error) { return 4 << 30, nil }
+	if got, want := s.minFreeBytesLocked(), int64(4<<30)/MinFreeFilesystemDivisor; got != want {
+		t.Fatalf("min free on a 4 GiB filesystem = %d, want %d", got, want)
+	}
+	// A filesystem this store cannot measure is not one it should fill.
+	s.diskTotal = func(string) (int64, error) { return 0, errors.New("statfs refused") }
+	if got := s.minFreeBytesLocked(); got != MinFreeAbsoluteBytes {
+		t.Fatalf("min free with an unmeasurable filesystem = %d, want the absolute floor", got)
 	}
 }

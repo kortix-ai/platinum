@@ -71,6 +71,7 @@ import { guardBillingEnforcement, assertLedgerDedupIndex } from './billingGuard'
 import { ensureErrorCode } from './apiError';
 import { startHostReachabilityProbe } from './hostHealth';
 import { startMemoryWatch, registerInFlightProbe } from './memoryWatch';
+import { startCacheNodeStaleWatch } from './cacheNodeStaleWatch';
 import { listRuntimes } from './runtimes';
 import { listRegions } from './regions';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
@@ -2228,6 +2229,10 @@ startMemoryWatch();
 // nothing and sends nothing — the emails and dedup state stay with the sampler
 // above. See startSpendLimitRefresher.
 startSpendLimitRefresher(() => globalLeader.isLeader(), dbControl);
+// Leader-only: a cache node that stopped heartbeating breaks nothing (hosts
+// fall through to object storage) and therefore tells nobody, which is how a
+// node stays down for days. See cacheNodeStaleWatch.ts.
+startCacheNodeStaleWatch(() => globalLeader.isLeader());
 
 const server = Bun.serve({
   port,

@@ -29,6 +29,17 @@ import { FitAddon } from 'xterm-addon-fit';
 import 'xterm/css/xterm.css';
 import { SpawnSandboxModal } from '@/components/spawn-sandbox-modal';
 import { DateTimePicker } from '@/components/date-picker';
+import {
+  cacheDeviceBlocked,
+  cacheDeviceCeilingGiB,
+  cacheDeviceConfirmPhrase,
+  cacheDeviceIsBlank,
+  cacheDeviceIsMd,
+  cacheDeviceMemberIds,
+  cacheDeviceMemberLines as cacheDeviceMemberLinesWith,
+  cacheDeviceMembers,
+  cacheDeviceSignatureLabel,
+} from '@/lib/cache-device';
 
 // Re-publish xterm as globals so the original `new window.Terminal({...})` and
 // `new window.FitAddon.FitAddon()` code paths in TerminalModal still resolve.
@@ -1824,23 +1835,28 @@ const NewCacheNodeModal = ({ token, onClose, onMinted }) => {
 // server-computed status field to trust or not trust.
 const CACHE_DEFAULT_PORT = 8082;
 
-const cacheDeviceBlocked = (d) => {
-  if (d.is_os_disk) return 'OS disk';
-  // fstype-based checks first: an LVM/RAID member disk usually also shows up
-  // in /sys/block/*/holders, but the signature is the more specific reason.
-  if (d.fstype === 'LVM2_member') return 'LVM member';
-  if (d.fstype === 'linux_raid_member') return 'RAID member';
-  if (d.mounted_at) return 'mounted';
-  if (Array.isArray(d.holders) && d.holders.length > 0) return 'mounted';
-  // by_id is what the plan actually addresses the disk with, so a device
-  // without one is unusable no matter how much else it reports. Checked
-  // alongside serial/wwn rather than instead of them: the control plane
-  // requires all three to match before it will approve a plan.
-  if (!d.by_id || (!d.serial && !d.wwn)) return 'no stable serial';
-  return null;
+// The picker's pure decisions — which rows are blocked and why, what the
+// confirm dialog states, what the admin types back, what the capacity field is
+// prefilled with — live in lib/cache-device.ts so they can be tested without
+// rendering this app. Each one mirrors a refusal the control plane makes at
+// approval and the box makes again before it formats anything.
+const cacheDeviceType = (d) => {
+  if (cacheDeviceIsMd(d)) {
+    const parents = cacheDeviceMembers(d).map((m) => String(m?.parent_disk || ''));
+    const kind = parents.length && parents.every((p) => p.startsWith('nvme')) ? 'nvme' : (d.rotational ? 'hdd' : 'ssd');
+    return `md · ${kind}`;
+  }
+  return d.rotational ? 'hdd' : (String(d.name || '').startsWith('nvme') ? 'nvme' : 'ssd');
 };
-const cacheDeviceIsBlank = (d) => !d.fstype && !d.partition_table;
-const cacheDeviceType = (d) => d.rotational ? 'hdd' : (String(d.name || '').startsWith('nvme') ? 'nvme' : 'ssd');
+// What the operator needs to recognise the array by: the disks it is made of.
+const cacheDeviceMemberLabel = (d) => {
+  const members = cacheDeviceMembers(d);
+  if (!members.length) return '—';
+  return members.map((m) => `${m?.name || '?'} (${m?.parent_disk || '?'})`).join(', ');
+};
+// cacheDeviceMemberLines takes fmtBytes rather than importing it, so the lib
+// stays free of app helpers.
+const cacheDeviceMemberLines = (d) => cacheDeviceMemberLinesWith(d, fmtBytes);
 const cacheDeviceContents = (d) => cacheDeviceIsBlank(d)
   ? 'blank — no filesystem'
   : `${d.fstype || d.partition_table} — has data, ${d.mounted_at ? 'mounted' : 'not mounted'}`;
@@ -1886,7 +1902,7 @@ const DiskPickerModal = ({ token, tokenId, nodeId, inventory, inventorySourceIp,
   const recommendedFs = useMemo(() => (recommended ? null : cacheRecommendedFilesystem(filesystems)), [inventory, recommended]);
   const [selectedId, setSelectedId] = useState(recommended?.by_id || null);
   const selected = devices.find((d) => d.by_id === selectedId) || null;
-  const [capacityGiB, setCapacityGiB] = useState(() => recommended ? Math.floor((Number(recommended.size_bytes) * 0.9) / 1024 ** 3) : null);
+  const [capacityGiB, setCapacityGiB] = useState(() => recommended ? cacheDeviceCeilingGiB(recommended) : null);
   const [ip, setIp] = useState(() => addresses.find((a) => a.address === inventorySourceIp)?.address || addresses[0]?.address || '');
   const [port, setPort] = useState(CACHE_DEFAULT_PORT);
   const [weight, setWeight] = useState(100);
@@ -1905,7 +1921,7 @@ const DiskPickerModal = ({ token, tokenId, nodeId, inventory, inventorySourceIp,
   const [dirErr, setDirErr] = useState('');
 
   useEffect(() => {
-    if (selected) setCapacityGiB(Math.floor((Number(selected.size_bytes) * 0.9) / 1024 ** 3));
+    if (selected) setCapacityGiB(cacheDeviceCeilingGiB(selected));
   }, [selectedId]);
 
   useEffect(() => {
@@ -1948,14 +1964,29 @@ const DiskPickerModal = ({ token, tokenId, nodeId, inventory, inventorySourceIp,
 
   const submit = async () => {
     if (!selected || !ip) return;
-    const serial = selected.serial || selected.wwn;
+    const isMd = cacheDeviceIsMd(selected);
+    const memberIds = cacheDeviceMemberIds(selected);
+    // What the admin has to type back: the device and its size, both of which
+    // are read off this dialog and off the box, and neither of which the
+    // control plane supplies on their behalf.
+    const confirmPhrase = cacheDeviceConfirmPhrase(selected);
+    // Every member enumerated by name, size, parent disk, model and serial —
+    // this is the last screen before those disks are erased, and an array id
+    // alone does not tell anyone WHICH hardware is about to go.
+    const memberDetail = isMd
+      ? `\n\nmembers, all of which are erased:\n${cacheDeviceMemberLines(selected).map((l) => `  · ${l}`).join('\n')}`
+      : '';
     const ok = await uiConfirm({
-      title: 'Format this disk?',
-      subtitle: `${selected.name} · ${fmtBytes(Number(selected.size_bytes))} · ${selected.model || '—'} · ${serial}`,
-      body: `mkfs erases everything on ${selected.name}. the plan is single-use and pinned to this disk's serial,\nwwn and size — the box refuses on any drift. cache data is disposable; S3 remains authoritative.`,
+      title: isMd ? 'Format this array?' : 'Format this disk?',
+      subtitle: isMd
+        ? `${selected.name} · ${fmtBytes(Number(selected.size_bytes))} · ${selected.by_id}`
+        : `${selected.name} · ${fmtBytes(Number(selected.size_bytes))} · ${selected.model || '—'} · ${selected.serial || selected.wwn}`,
+      body: isMd
+        ? `mkfs erases everything on ${selected.name} and on every disk it is made of.\ncurrently: ${cacheDeviceSignatureLabel(selected)}.${memberDetail}\n\nthe plan is single-use and pinned to this array's uuid, size and member disks — the box\nrefuses on any drift. cache data is disposable; S3 remains authoritative.`
+        : `mkfs erases everything on ${selected.name}.\ncurrently: ${cacheDeviceSignatureLabel(selected)}.\n\nthe plan is single-use and pinned to this disk's serial, wwn and size — the box refuses\non any drift. cache data is disposable; S3 remains authoritative.`,
       confirmLabel: 'Format + enroll',
       tone: 'danger',
-      requireType: serial,
+      requireType: confirmPhrase,
     });
     if (!ok) return;
     setBusy(true); setErr('');
@@ -1968,6 +1999,7 @@ const DiskPickerModal = ({ token, tokenId, nodeId, inventory, inventorySourceIp,
           device_wwn: selected.wwn || '',
           device_size_bytes: Number(selected.size_bytes),
           device_model: selected.model || '',
+          ...(isMd ? { device_members: memberIds } : {}),
           endpoint: `https://${ip}:${Number(port)}`,
           capacity_bytes: Math.floor(Number(capacityGiB) * 1024 ** 3),
           weight: Number(weight),
@@ -2053,12 +2085,12 @@ const DiskPickerModal = ({ token, tokenId, nodeId, inventory, inventorySourceIp,
         <//>
       </div>
 
-      <div class="text-[11px] uppercase tracking-wider text-zinc-600 mb-1.5 pt-3 border-t border-zinc-900">format a whole disk</div>
-      <p class="text-[11px] text-zinc-500 mb-3">pick the disk that will hold the cache. everything on the chosen disk is erased.</p>
+      <div class="text-[11px] uppercase tracking-wider text-zinc-600 mb-1.5 pt-3 border-t border-zinc-900">format a whole device</div>
+      <p class="text-[11px] text-zinc-500 mb-3">pick the disk or md array that will hold the cache. everything on it is erased. an array's members may share physical disks with the OS — only the block devices the OS actually uses are refused.</p>
       <div class="table-scroll mb-3 border border-zinc-800">
         <table class="w-full text-xs data-table">
           <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
-            <th>disk</th><th>size</th><th>type</th><th>model</th><th>contents</th><th>status</th>
+            <th>device</th><th>size</th><th>type</th><th>model / members</th><th>contents</th><th>status</th>
           </tr></thead>
           <tbody class="divide-y divide-zinc-900">
             ${devices.length === 0 && html`<tr><td colSpan="6" class="text-center text-zinc-500 py-4">no devices reported</td></tr>`}
@@ -2068,13 +2100,18 @@ const DiskPickerModal = ({ token, tokenId, nodeId, inventory, inventorySourceIp,
               const isSelected = !!selectedId && selectedId === d.by_id;
               return html`
                 <tr key=${d.by_id || d.name}
-                  title=${`serial ${d.serial || '—'} · wwn ${d.wwn || '—'}`}
+                  title=${cacheDeviceIsMd(d)
+                    ? `${d.by_id} · members ${cacheDeviceMemberLabel(d)}`
+                    : `serial ${d.serial || '—'} · wwn ${d.wwn || '—'}`}
                   onClick=${() => !blocked && setSelectedId(d.by_id)}
                   class=${`${blocked ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer hover:bg-zinc-900/60'} ${isSelected ? 'bg-zinc-900' : ''}`}>
                   <td class="text-zinc-200 font-mono">${d.name}</td>
                   <td class="text-zinc-400 tabular-nums">${fmtBytes(Number(d.size_bytes))}</td>
                   <td class="text-zinc-400">${cacheDeviceType(d)}</td>
-                  <td class="text-zinc-400 truncate max-w-[160px]" title=${d.model}>${d.model || '—'}</td>
+                  <td class="text-zinc-400 truncate max-w-[220px]"
+                    title=${cacheDeviceIsMd(d) ? cacheDeviceMemberLabel(d) : d.model}>
+                    ${cacheDeviceIsMd(d) ? cacheDeviceMemberLabel(d) : (d.model || '—')}
+                  </td>
                   <td class="text-zinc-400">${cacheDeviceContents(d)}</td>
                   <td>${isRecommended
                     ? html`<${Badge} state="ready">recommended<//>`
@@ -2090,14 +2127,26 @@ const DiskPickerModal = ({ token, tokenId, nodeId, inventory, inventorySourceIp,
 
       ${selected && !cacheDeviceIsBlank(selected) && html`
         <div class="text-[11px] text-amber-300/80 bg-amber-950/30 border border-amber-900/60 p-2 mb-3">
-          ${selected.name} holds a ${selected.fstype || selected.partition_table} filesystem. formatting erases it permanently, and the box will refuse
-          unless you also confirm at its terminal.
+          ${selected.name} already carries a ${cacheDeviceSignatureLabel(selected)} — this is an earlier enrollment of ours that
+          died before it finished, so the box re-adopts the filesystem instead of formatting it again. anything else
+          carrying a signature is refused here; clear it on the box with <span class="font-mono">wipefs -a /dev/${selected.name}</span> first.
+        </div>`}
+
+      ${selected && cacheDeviceIsMd(selected) && html`
+        <div class="text-[11px] text-zinc-400 bg-zinc-900/60 border border-zinc-800 p-2 mb-3">
+          ${selected.name} is an md array. the plan pins it by its array uuid, its size, and the ids of the
+          devices its members are, so a member swapped between now and the apply is a refusal rather than a
+          silent format. every one of these disks is erased:
+          <ul class="mt-1.5 font-mono text-zinc-300">
+            ${cacheDeviceMemberLines(selected).map((line) => html`<li key=${line}>· ${line}</li>`)}
+            ${cacheDeviceMemberLines(selected).length === 0 && html`<li>· no members reported</li>`}
+          </ul>
         </div>`}
 
       ${selected ? html`
         <${React.Fragment}>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-3">
-            <${Field} label="cache budget (GiB)" hint=${`disposable byte limit, not raw disk size — prefilled to 90% of ${selected.name}, leaving headroom for fs overhead`}>
+            <${Field} label="cache budget (GiB)" hint=${`disposable byte limit — prefilled to the whole of ${selected.name}, which is the number to accept: the box formats this device for the cache alone, measures the real filesystem after mounting it, and clamps the budget to what mkfs actually left`}>
               <${Input} required type="number" min="1" max=${CACHE_NODE_MAX_GIB} step="1" value=${capacityGiB ?? ''} onChange=${(e) => setCapacityGiB(+e.target.value)} />
             <//>
             <${Field} label="placement weight" hint="relative capacity/throughput weight">
@@ -2203,6 +2252,31 @@ const PendingCacheNodeCard = ({ row, token, onChanged, onChooseDisk, onRemint })
     </div>`;
 };
 
+// A node's FAULT, which is not the same question as its freshness badge.
+//
+// The freshness badge answers "did this node beat in the last 30 seconds",
+// which goes amber during any restart — normal, and not worth an operator's
+// attention. A fault is the node telling us something is wrong that will not
+// fix itself: its storage guard could not re-prove the filesystem, its disk
+// turned unhealthy, it refused to serve a budget its disk cannot hold, or it
+// is running a smaller object index than it was configured for. Rendering
+// both through one badge is how "briefly restarting" and "its array did not
+// reassemble" came to look identical.
+//
+// The control plane decides which one applies (cacheNodeFault); this is only
+// the wording and the colour.
+const CACHE_FAULT = {
+  stale: { label: 'no heartbeat', tone: 'red', hint: 'this node has been silent for over five minutes — it is out of host topology and serving nothing' },
+  storage_guard: { label: 'storage guard', tone: 'red', hint: 'the node could not re-prove its data filesystem after a boot' },
+  disk: { label: 'disk unhealthy', tone: 'red', hint: 'the node reported ENOSPC, EROFS or EIO on its cache filesystem' },
+  refusing: { label: 'refusing to serve', tone: 'red', hint: 'the node refused its configured budget: it does not fit the filesystem it was pointed at' },
+  index_limited: { label: 'index limited', tone: 'amber', hint: 'the filesystem has too few inodes for the configured object index, so the node lowered it — serving correctly, just smaller' },
+};
+const CACHE_FAULT_CLASS = {
+  red: 'border-red-900/50 bg-red-950/30 text-red-400',
+  amber: 'border-amber-900/50 bg-amber-950/30 text-amber-400',
+};
+
 // Card twin of HostCard — same frame, same metric-bar language. Every column
 // the old wide table carried survives here: label + node id, region,
 // endpoint, state, weight, capacity/used (a bar, like host ram/cpu sold),
@@ -2218,6 +2292,15 @@ const CacheNodeCard = ({ node, token, onChanged, onEdit }) => {
   const errors = Number(node.metadata?.error_count || 0);
   const objects = Number(node.metadata?.object_count || 0);
   const evictions = Number(node.metadata?.eviction_count || 0);
+  const fault = CACHE_FAULT[node.fault];
+  const freeInodes = Number(node.metadata?.filesystem_free_inodes || 0);
+  const minFree = Number(node.metadata?.min_free_bytes || 0);
+  // Headroom is what this node can still take before its own floor stops it,
+  // which is the number that matters and is not the same as free space: the
+  // store refuses to spend the last min_free_bytes of the filesystem whatever
+  // its budget says.
+  const available = Number(node.metadata?.filesystem_available_bytes || 0);
+  const headroom = available > 0 ? Math.max(0, available - minFree) : null;
   return html`
     <div key=${node.id} class="frame bg-black/[0.02] p-3">
       <div class="flex items-start justify-between gap-2">
@@ -2230,6 +2313,12 @@ const CacheNodeCard = ({ node, token, onChanged, onEdit }) => {
       <div class="mt-1 text-[10px] text-zinc-500 truncate" title=${node.endpoint}>
         ${node.region} · <span class="font-mono">${node.endpoint}</span>
       </div>
+      ${fault && html`
+        <div class=${`mt-2 flex items-center gap-1 border px-1.5 py-1 text-[10px] ${CACHE_FAULT_CLASS[fault.tone]}`} title=${fault.hint}>
+          <${AlertTriangle} className="w-3 h-3 shrink-0" strokeWidth=${1.5}/>
+          <span class="truncate">${fault.label}</span>
+          ${node.topology_depooled && html`<span class="ml-auto shrink-0 opacity-80">depooled</span>`}
+        </div>`}
 
       <div class="mt-2 flex items-center justify-between gap-2 text-[11px] text-zinc-500">
         <span>agent <span class="font-mono text-zinc-300">${node.agent_version || '—'}</span></span>
@@ -2238,6 +2327,14 @@ const CacheNodeCard = ({ node, token, onChanged, onEdit }) => {
       <div class="mt-1 flex items-center justify-between gap-2 text-[11px] text-zinc-500">
         <span>objects <span class="font-mono text-zinc-300 tabular-nums">${objects.toLocaleString()}</span></span>
         <span>evictions <span class="font-mono text-zinc-300 tabular-nums">${evictions.toLocaleString()}</span></span>
+      </div>
+      <div class="mt-1 flex items-center justify-between gap-2 text-[11px] text-zinc-500">
+        <span title="free bytes minus the floor the node refuses to spend">headroom <span class="font-mono text-zinc-300 tabular-nums">${headroom === null ? '—' : fmtBytes(headroom)}</span></span>
+        <span title=${`the node holds back ${minFree ? fmtBytes(minFree) : 'a floor'} of this filesystem whatever its budget says`}>floor <span class="font-mono text-zinc-300 tabular-nums">${minFree ? fmtBytes(minFree) : '—'}</span></span>
+      </div>
+      <div class="mt-1 flex items-center justify-between gap-2 text-[11px] text-zinc-500">
+        <span title="0 means this filesystem does not account inodes, not that none are left">free inodes <span class="font-mono text-zinc-300 tabular-nums">${freeInodes ? freeInodes.toLocaleString() : '—'}</span></span>
+        <span>index <span class="font-mono text-zinc-300 tabular-nums">${node.metadata?.index_limited_by ? String(node.metadata.index_limited_by) : 'configured'}</span></span>
       </div>
 
       <div class="mt-2 space-y-1.5 text-[11px]">

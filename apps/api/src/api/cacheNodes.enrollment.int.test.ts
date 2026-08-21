@@ -355,19 +355,32 @@ describe('managed cache-node onboarding — discovery, inventory, plan approval'
       expected_endpoint: endpoint,
     });
 
+    // Approval is a ceiling: ext4/md metadata makes an exact raw-device byte
+    // count impossible to promise before mkfs. An upward report still cannot
+    // consume the token, while a measured lower capacity can register.
+    const oversizedRegister = await enroll.request('/internal/cache-nodes/register', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        agent_version: 'cache-agent/int', endpoint, capacity_bytes: 4_000_000_000_001,
+      }),
+    });
+    expect(oversizedRegister.status).toBe(409);
+
     const register = await enroll.request('/internal/cache-nodes/register', {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
-        agent_version: 'cache-agent/int', endpoint, capacity_bytes: 4_000_000_000_000,
+        agent_version: 'cache-agent/int', endpoint, capacity_bytes: 3_999_000_000_000,
         spki_pin_sha256: 'AB'.repeat(32).toLowerCase(),
       }),
     });
     expect(register.status).toBe(201);
     const registered = await json(register);
     expect(registered.node.endpoint).toBe(endpoint);
+    expect(registered.node.capacity_bytes).toBe(3_999_000_000_000);
 
     const [nodeRow] = await pg!`SELECT metadata FROM cache_nodes WHERE id = ${nodeId}`;
     expect(nodeRow.metadata.spkiPin).toBe('ab'.repeat(32));
+    expect(nodeRow.metadata.approved_capacity_bytes).toBe(4_000_000_000_000);
   });
 
   dbTest('endpoint collision at plan-approval time is refused', async () => {
@@ -469,6 +482,70 @@ describe('managed cache-node onboarding — discovery, inventory, plan approval'
     const bytes = await res.arrayBuffer();
     const onDisk = await Bun.file(AGENT_BIN_PATH).arrayBuffer();
     expect(Buffer.from(bytes).equals(Buffer.from(onDisk))).toBe(true);
+  });
+});
+
+// Phase 2 refuses a device that already carries a signature — but only after
+// the one-time token has been consumed and the plan fetched, and its
+// --allow-wipe-signatures escape wants a serial typed at an interactive
+// terminal that the systemd oneshot running phase 2 does not have. So the
+// operator's outcome was: burned token, node stuck at "installing", re-mint.
+// The inventory said so all along.
+describe('managed cache-node onboarding — a device that already carries a signature', () => {
+  dbTest('is refused at approval, names wipefs, and does not consume the token', async () => {
+    const nodeId = `cache_${uniq('signature')}`;
+    const region = `region-${uniq('signature')}`;
+    const address = `10.37.${(seq % 200) + 1}.8`;
+    ownedNodes.push(nodeId);
+    const admin = adminApp();
+    const { body: enrollment } = await mintDiscovery(admin, nodeId, region);
+    const enroll = internalApp((await authenticate(enrollment.token_returned_once, 'internal'))!);
+
+    const dirty = inventoryBody(address);
+    dirty.devices[0]!.fstype = 'xfs';
+    await enroll.request('/internal/cache-nodes/enrollment/inventory', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(dirty),
+    });
+
+    const refused = await approvePlan(admin, enrollment.id, `https://${address}:8443`);
+    expect(refused.status).toBe(400);
+    const refusedBody = await json(refused);
+    expect(refusedBody.reason).toBe('has_signature');
+    expect(refusedBody.detail).toContain('wipefs -a /dev/nvme0n1');
+    expect(refusedBody.detail).toContain('mint a fresh token');
+
+    // Nothing was written: no plan, no consumed token. The operator can wipe
+    // the device, re-post the inventory, and approve with the SAME token.
+    const [row] = await pg!`SELECT plan, used_at FROM cache_node_bootstrap_tokens WHERE id = ${enrollment.id}`;
+    expect(row.plan).toBeNull();
+    expect(row.used_at).toBeNull();
+
+    await enroll.request('/internal/cache-nodes/enrollment/inventory', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(inventoryBody(address)),
+    });
+    expect((await approvePlan(admin, enrollment.id, `https://${address}:8443`)).status).toBe(200);
+  });
+
+  dbTest('a crashed apply of our own is re-adoptable, so approval lets it through', async () => {
+    const nodeId = `cache_${uniq('readopt')}`;
+    const region = `region-${uniq('readopt')}`;
+    const address = `10.38.${(seq % 200) + 1}.8`;
+    ownedNodes.push(nodeId);
+    const admin = adminApp();
+    const { body: enrollment } = await mintDiscovery(admin, nodeId, region);
+    const enroll = internalApp((await authenticate(enrollment.token_returned_once, 'internal'))!);
+
+    // What a phase 2 that died between mkfs and registration leaves behind:
+    // ext4 carrying our own label. is_our_own_prior_format on the box skips
+    // mkfs and re-adopts it, so refusing it here would reject a device the
+    // installer would have accepted.
+    const ours = inventoryBody(address);
+    ours.devices[0]!.fstype = 'ext4';
+    (ours.devices[0] as any).fs_label = 'ptcache';
+    await enroll.request('/internal/cache-nodes/enrollment/inventory', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(ours),
+    });
+    expect((await approvePlan(admin, enrollment.id, `https://${address}:8443`)).status).toBe(200);
   });
 });
 
@@ -928,5 +1005,160 @@ describe('managed cache-node onboarding — directory-mode ("use existing storag
     expect(approved.plan.mount).toBeUndefined();
     expect(approved.plan.data_root).toBeUndefined();
     expect(approved.plan.device_by_id).toBe('/dev/disk/by-id/nvme-INT_TEST_DISK');
+  });
+});
+
+// Approval-time defence in depth for a device plan. The box's own phase-2
+// guards remain the authority and are unconditional; what changes is that a
+// request naming a disk the box ALREADY said is unusable is refused before it
+// is written as an approved plan, instead of after the box has fetched it and
+// burned its one-time token.
+describe('managed cache-node onboarding — a device the inventory already calls unusable', () => {
+  async function planAgainstDevice(prefix: string, device: Record<string, unknown>) {
+    const nodeId = `cache_${uniq(prefix)}`;
+    const region = `region-${uniq(prefix)}`;
+    const endpoint = `https://10.77.${(seq % 250) + 1}.9:8443`;
+    const endpointHost = new URL(endpoint).hostname;
+    ownedNodes.push(nodeId);
+    const admin = adminApp();
+    const { body: enrollment } = await mintDiscovery(admin, nodeId, region);
+    const enroll = internalApp((await authenticate(enrollment.token_returned_once, 'internal'))!);
+    const base = inventoryBody(endpointHost);
+    const inv = await enroll.request('/internal/cache-nodes/enrollment/inventory', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ...base, devices: [{ ...base.devices[0], ...device }] }),
+    });
+    expect(inv.status).toBe(200);
+    return await admin.request(`/v1/admin/cache-nodes/enrollments/${enrollment.id}/plan`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        device_by_id: '/dev/disk/by-id/nvme-INT_TEST_DISK', device_serial: 'INT_TEST_SERIAL',
+        device_wwn: '0x5000000000000abc', device_size_bytes: 4_000_787_030_016, device_model: 'INT-TEST-NVME',
+        endpoint, capacity_bytes: 4_000_000_000_000,
+      }),
+    });
+  }
+
+  dbTest('the OS disk is refused at approval, not on the box', async () => {
+    const res = await planAgainstDevice('dev-osdisk', { is_os_disk: true });
+    expect(res.status).toBe(400);
+    expect(await json(res)).toMatchObject({ reason: 'is_os_disk' });
+  });
+
+  dbTest('a mounted disk is refused at approval', async () => {
+    const res = await planAgainstDevice('dev-mounted', { mounted_at: '/srv/data' });
+    expect(res.status).toBe(400);
+    expect(await json(res)).toMatchObject({ reason: 'mounted' });
+  });
+
+  dbTest('a disk with dm/md holders is refused at approval', async () => {
+    const res = await planAgainstDevice('dev-holders', { holders: ['md0'] });
+    expect(res.status).toBe(400);
+    expect(await json(res)).toMatchObject({ reason: 'has_holders' });
+  });
+
+  dbTest('a genuinely spare disk is still approved', async () => {
+    const res = await planAgainstDevice('dev-spare', {});
+    expect(res.status).toBe(200);
+    expect((await json(res)).plan.target_kind).toBe('device');
+  });
+});
+
+// An operator's whole md array as a device target. The property device mode
+// needs — that the filesystem belongs to the cache alone — is true by
+// construction, because the installer formats a device it verified itself.
+// What the control plane must get right is identity, and an array's identity
+// is its own UUID plus the physical disks its members sit on.
+describe('managed cache-node onboarding — an md array as the device target', () => {
+  const MD_BY_ID = '/dev/disk/by-id/md-uuid-9d1f2b3c:4e5f6a7b:8c9d0e1f:2a3b4c5d';
+  const MD_SIZE = 2_999_000_000_000;
+
+  function mdInventory(address: string) {
+    const base = inventoryBody(address);
+    return {
+      ...base,
+      devices: [
+        { ...base.devices[0]!, is_os_disk: true },
+        {
+          name: 'md1', kind: 'md' as const, by_id: MD_BY_ID,
+          serial: '', wwn: '', model: '', size_bytes: MD_SIZE,
+          rotational: false, fstype: '', partition_table: '', mounted_at: '',
+          holders: [], removable: false, is_os_disk: false,
+          members: [
+            { name: 'nvme0n1p2', parent_disk: 'nvme0n1', parent_serial: 'NVMESERIAL1', id: 'NVMESERIAL1' },
+            { name: 'nvme1n1p2', parent_disk: 'nvme1n1', parent_serial: 'NVMESERIAL2', id: 'NVMESERIAL2' },
+          ],
+        },
+      ],
+    };
+  }
+
+  async function mintWithMd(prefix: string) {
+    const nodeId = `cache_${uniq(prefix)}`;
+    const region = `region-${uniq(prefix)}`;
+    const endpoint = `https://10.88.${(seq % 250) + 1}.9:8443`;
+    ownedNodes.push(nodeId);
+    const admin = adminApp();
+    const { body: enrollment } = await mintDiscovery(admin, nodeId, region);
+    const enroll = internalApp((await authenticate(enrollment.token_returned_once, 'internal'))!);
+    const inv = await enroll.request('/internal/cache-nodes/enrollment/inventory', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(mdInventory(new URL(endpoint).hostname)),
+    });
+    expect(inv.status).toBe(200);
+    return { admin, enrollment, endpoint };
+  }
+
+  function mdPlan(endpoint: string, overrides: Record<string, unknown> = {}) {
+    return {
+      target_kind: 'device', device_by_id: MD_BY_ID,
+      device_serial: '', device_wwn: '', device_model: '',
+      device_size_bytes: MD_SIZE, device_members: ['NVMESERIAL1', 'NVMESERIAL2'],
+      endpoint, capacity_bytes: 2_000_000_000_000, ...overrides,
+    };
+  }
+
+  dbTest('an md array with no serial, WWN or model is approved and persisted with its members', async () => {
+    const { admin, enrollment, endpoint } = await mintWithMd('md-ok');
+    const approve = await admin.request(`/v1/admin/cache-nodes/enrollments/${enrollment.id}/plan`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(mdPlan(endpoint)),
+    });
+    expect(approve.status).toBe(200);
+    const approved = await json(approve);
+    expect(approved.plan.device_by_id).toBe(MD_BY_ID);
+    expect(approved.plan.device_members).toEqual(['NVMESERIAL1', 'NVMESERIAL2']);
+    expect(approved.plan.device_serial).toBe('');
+  });
+
+  dbTest('a WHOLE DISK with empty identity fields is still refused', async () => {
+    const { admin, enrollment, endpoint } = await mintWithMd('md-disk-empty');
+    const approve = await admin.request(`/v1/admin/cache-nodes/enrollments/${enrollment.id}/plan`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(mdPlan(endpoint, {
+        device_by_id: '/dev/disk/by-id/nvme-INT_TEST_DISK',
+        device_size_bytes: 4_000_787_030_016, device_members: undefined,
+      })),
+    });
+    expect(approve.status).toBe(400);
+  });
+
+  dbTest('an md plan naming no members is refused', async () => {
+    const { admin, enrollment, endpoint } = await mintWithMd('md-nomembers');
+    const approve = await admin.request(`/v1/admin/cache-nodes/enrollments/${enrollment.id}/plan`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(mdPlan(endpoint, { device_members: [] })),
+    });
+    expect(approve.status).toBe(400);
+  });
+
+  dbTest('an md plan whose members do not match the array the box reported is refused', async () => {
+    const { admin, enrollment, endpoint } = await mintWithMd('md-badmembers');
+    const approve = await admin.request(`/v1/admin/cache-nodes/enrollments/${enrollment.id}/plan`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(mdPlan(endpoint, { device_members: ['NVMESERIAL1', 'NVMESERIAL9'] })),
+    });
+    expect(approve.status).toBe(400);
+    expect((await json(approve)).error).toContain('not present in the reported inventory');
   });
 });

@@ -25,6 +25,8 @@ import { audit } from '../audit';
 import { authCacheKey, evict } from '../authCache';
 import { clientIpFromHeaders } from '../rateLimit';
 import { CACHE_GRANT_PURPOSE, cacheGrantPublicKeys } from '../cacheGrant';
+import { cacheNodeDepoolDecision } from '../cacheTopology';
+import { CACHE_NODE_STALE_AFTER_MS } from '../cacheNodeStaleWatch';
 
 const TOKEN_TTL_S = 24 * 60 * 60;
 const TOKEN_MAX_TTL_S = 7 * 24 * 60 * 60;
@@ -47,9 +49,45 @@ const MIN_PLAN_TTL_MS = 15 * 60 * 1000;
 // guards) — a plan naming one of those would silently point at a different
 // physical disk after the box's next boot.
 const DEVICE_BY_ID_RE = /^\/dev\/disk\/by-id\/[A-Za-z0-9._:+-]+$/;
+// An md array is addressed by the UUID of the array itself. `md-name-*` links
+// exist too and are deliberately not accepted: they carry the hostname, so a
+// rename re-points them. Nothing else about by-id changes — md0/md127
+// renumbering across boots is exactly what by-id is for.
+const MD_BY_ID_PREFIX = '/dev/disk/by-id/md-';
+
+export function isMdDeviceByIdPath(byId: string): boolean {
+  return byId.startsWith(MD_BY_ID_PREFIX);
+}
+
+/**
+ * What an array's members ARE, as one canonical string: sorted, de-duped, and
+ * joined. The control plane derives it from the inventory the box reported and
+ * the box re-derives it from live sysfs, so the two are compared verbatim
+ * rather than by a set-equality rule each side implements slightly
+ * differently.
+ *
+ * The box picks each member's id: the physical disk's serial where there is
+ * one — that is what pins an array to hardware — and the member's kernel name
+ * where there is not, which is the case for a member that is a whole device
+ * rather than a partition, and for every loop device. `id` is read straight
+ * through; parent_serial/name are the fallback for an installer that predates
+ * the field.
+ */
+export function deviceMemberIds(members: unknown): string {
+  if (!Array.isArray(members)) return '';
+  const ids = members
+    .map((m: any) => String(m?.id ?? m?.parent_serial ?? m?.name ?? '').trim())
+    .filter((id) => id !== '');
+  return [...new Set(ids)].sort().join(',');
+}
+
 // The box writes this straight into an fstab LABEL= entry; a newline or `=`
 // here is fstab injection on the box's own boot config.
 const FILESYSTEM_LABEL_RE = /^[A-Za-z0-9_-]{1,64}$/;
+// What the box labels a cache filesystem when a plan does not name one. Must
+// stay equal to ENROLL_DEFAULT_FS_LABEL in install-cache-node.sh: it is how
+// both sides recognise a filesystem an earlier apply of ours left behind.
+export const DEFAULT_CACHE_FILESYSTEM_LABEL = 'ptcache';
 
 // Directory-mode plans (the "use existing storage" path — see the onboarding
 // contract's addendum) address a subdirectory of an already-mounted
@@ -117,27 +155,92 @@ export function pendingEnrollmentState(row: {
  * identity fields (by-id, serial, wwn, size, model): a by-id match alone
  * would let a stale plan survive a disk swap that kept the same slot path.
  */
-function inventoryHasPlanDevice(inventory: unknown, plan: {
+export function inventoryPlanDevice(inventory: unknown, plan: {
   device_by_id: string; device_serial: string; device_wwn: string;
-  device_size_bytes: number; device_model: string;
-}): boolean {
+  device_size_bytes: number; device_model: string; device_members?: string[];
+}): any | null {
   const devices = (inventory as any)?.devices;
-  if (!Array.isArray(devices)) return false;
-  return devices.some((d: any) =>
+  if (!Array.isArray(devices)) return null;
+  const planMembers = [...new Set(plan.device_members ?? [])].sort().join(',');
+  return devices.find((d: any) =>
     d?.by_id === plan.device_by_id &&
-    d?.serial === plan.device_serial &&
-    d?.wwn === plan.device_wwn &&
+    (d?.serial ?? '') === plan.device_serial &&
+    (d?.wwn ?? '') === plan.device_wwn &&
     d?.size_bytes === plan.device_size_bytes &&
-    d?.model === plan.device_model);
+    (d?.model ?? '') === plan.device_model &&
+    // For a whole disk both sides are '' and this is a no-op. For an md target
+    // it is the identity that matters most: the array UUID says WHICH array,
+    // and this says what it is actually made of, so a member swapped between
+    // inventory and approval is a miss.
+    deviceMemberIds(d?.members) === planMembers) ?? null;
+}
+
+/**
+ * Why a device the box reported can never be formatted, from the box's own
+ * inventory.
+ *
+ * The box's phase-2 guards (assert_not_os_disk, assert_not_mounted,
+ * assert_no_holders) remain the authority and are unconditional — this is
+ * defence in depth for the fact that until now ONLY the browser refused these.
+ * The admin panel greys such a disk out, but the panel is not a security
+ * boundary: a hand-rolled POST naming the OS disk was approved, audited as an
+ * approved plan, and only caught once the box had already fetched it. An
+ * operator then has a failed install and a consumed token to unpick, for a
+ * decision that was answerable at approval time from data already in hand.
+ */
+export function inventoryDeviceBlockedReason(
+  device: any,
+  expectedFilesystemLabel: string = DEFAULT_CACHE_FILESYSTEM_LABEL,
+): 'is_os_disk' | 'mounted' | 'has_holders' | 'foreign_homehost' | 'has_signature' | null {
+  if (device?.is_os_disk === true) return 'is_os_disk';
+  if (typeof device?.mounted_at === 'string' && device.mounted_at.trim() !== '') return 'mounted';
+  if (Array.isArray(device?.holders) && device.holders.length > 0) return 'has_holders';
+  if (device?.foreign_homehost === true) return 'foreign_homehost';
+  if (deviceCarriesForeignSignature(device, expectedFilesystemLabel)) return 'has_signature';
+  return null;
+}
+
+/**
+ * A filesystem or partition table already on the device, that is not one of
+ * ours.
+ *
+ * The box refuses such a device in phase 2 — unconditionally, and AFTER the
+ * one-time token has been consumed and the plan fetched. The documented escape
+ * (`--allow-wipe-signatures`) additionally demands a serial typed at an
+ * interactive terminal, which the systemd oneshot that actually runs phase 2
+ * does not have and can never have. So the operator's whole outcome is a burned
+ * token, a node stuck at `installing`, and a re-mint — for a fact the control
+ * plane was holding in the inventory the entire time.
+ *
+ * The carve-out mirrors the box's own is_our_own_prior_format exactly: an ext4
+ * filesystem carrying the label this plan would use is a crashed apply of ours,
+ * which phase 2 re-adopts without reformatting. Refusing that at approval would
+ * make the control plane reject a device the box would have accepted, which is
+ * a worse bug than the one being fixed.
+ */
+function deviceCarriesForeignSignature(device: any, expectedFilesystemLabel: string): boolean {
+  const fstype = String(device?.fstype ?? '').trim();
+  const partitionTable = String(device?.partition_table ?? '').trim();
+  if (fstype === '' && partitionTable === '') return false;
+  const label = String(device?.fs_label ?? '').trim();
+  if (partitionTable === '' && fstype === 'ext4' && label !== '' && label === expectedFilesystemLabel) return false;
+  return true;
 }
 
 /**
  * Directory-mode approval-time checks that need the box's reported inventory
  * (the structural checks — absolute path, no `..`, under the chosen mount —
  * already ran in PlanBody's superRefine and don't need this). Mirrors the
- * pre-managed installer's local `validate_data_root` --allow-shared-
- * filesystem check (70% of available bytes) so the panel can never approve
- * something the box's own guard would then refuse.
+ * installer's local `validate_data_root` --allow-shared-filesystem check
+ * (70% of available bytes), so the two sides compute the same rule from the
+ * same facts.
+ *
+ * That mirroring is not a guarantee the box will accept whatever the panel
+ * approves, and testing proved the older claim to that effect false. The box
+ * re-reads live free space, and on a shared filesystem a third party can
+ * legitimately consume some between the inventory and the apply; the numbers
+ * here are as old as the inventory. What the mirroring buys is that an
+ * approval at the stated ceiling is not stranded by arithmetic alone.
  */
 function directoryPlanIssue(
   body: { mount: string; data_root: string; capacity_bytes: number },
@@ -322,6 +425,68 @@ export function cacheNodeShouldServeData(state: string): boolean {
   return state === 'ready' || state === 'draining';
 }
 
+/**
+ * The one thing wrong with this node, or null.
+ *
+ * Deliberately separate from `healthy`. `healthy` is a freshness question —
+ * "did this node beat in the last thirty seconds" — and answers false for a
+ * node mid-restart, which is normal and not worth an operator's attention. A
+ * fault is the node telling us something is wrong that will not fix itself.
+ * Rendering the two as one badge is how "briefly restarting" and "its array
+ * did not reassemble" came to look identical.
+ *
+ * Ordered by what an operator should act on first, and returns one rather than
+ * a set: a node that has been silent for ten minutes is also reporting a stale
+ * disk_healthy, and listing both invites chasing the wrong one.
+ */
+export function cacheNodeFault(
+  row: { state: string; lastHeartbeat: Date | null; metadata: Record<string, unknown> | null },
+  now = Date.now(),
+): 'stale' | 'storage_guard' | 'disk' | 'refusing' | 'index_limited' | null {
+  if (row.state !== 'ready') return null;
+  const ageMs = row.lastHeartbeat ? now - row.lastHeartbeat.getTime() : Number.POSITIVE_INFINITY;
+  if (ageMs >= CACHE_NODE_STALE_AFTER_MS) return 'stale';
+  const metadata = row.metadata ?? {};
+  const nonEmpty = (v: unknown): boolean => typeof v === 'string' && v.trim() !== '';
+  if (nonEmpty(metadata.storage_guard_error)) return 'storage_guard';
+  if (metadata.disk_healthy === false) return 'disk';
+  if (nonEmpty(metadata.serve_refusal)) return 'refusing';
+  // Last, because it is the only one that is not an incident: the node is
+  // serving correctly, just with a smaller index than it was configured for.
+  if (nonEmpty(metadata.index_limited_by)) return 'index_limited';
+  return null;
+}
+
+/**
+ * Why a whole-filesystem node must not serve, from its own heartbeat. Null
+ * when there is nothing wrong.
+ *
+ * Two cases, and the second is the one that needs saying. A node whose agent
+ * REPORTS a guard failure is easy: it already refused locally, and this
+ * mirrors the refusal so the control plane and the box agree. The other is a
+ * node whose beat carries no storage_guard_mount at all. The agent sends that
+ * field unconditionally once the guard is armed, so its absence on a node
+ * registered in a whole-filesystem storage mode means the guard is NOT armed —
+ * which is what deleting one line from /etc/platinum/cache-agent.env does. The
+ * node then keeps its whole-filesystem capacity with nothing re-proving that
+ * the filesystem under it is still its own, which is exactly the state this
+ * design exists to make impossible.
+ *
+ * A shared-directory node never made the claim and is untouched: it reports
+ * neither field, and nothing here applies to it.
+ */
+export function cacheNodeStorageGuardIssue(
+  metadata: Record<string, unknown>,
+  beat: { storage_guard_mount?: string; storage_guard_error?: string },
+): string | null {
+  if (beat.storage_guard_error) return beat.storage_guard_error;
+  if (!WHOLE_FILESYSTEM_STORAGE_MODES.has(String(metadata.storage_mode ?? ''))) return null;
+  if (typeof beat.storage_guard_mount === 'string' && beat.storage_guard_mount !== '') return null;
+  return 'this node is sized to a whole filesystem but its agent reported no storage guard; '
+    + 'the post-boot check that proves the filesystem is still the cache\'s own is not armed. '
+    + 'Check PT_CACHE_STORAGE_GUARD_MOUNT in /etc/platinum/cache-agent.env and restart the agent';
+}
+
 function nodeView(row: typeof cacheNodes.$inferSelect) {
   const age = row.lastHeartbeat ? Math.max(0, (Date.now() - row.lastHeartbeat.getTime()) / 1000) : null;
   return {
@@ -336,6 +501,12 @@ function nodeView(row: typeof cacheNodes.$inferSelect) {
     last_heartbeat: row.lastHeartbeat?.toISOString() ?? null,
     heartbeat_age_seconds: age === null ? null : Math.round(age),
     healthy: row.state === 'ready' && age !== null && age < 30,
+    // Distinct from `healthy`: a fault is the node reporting something wrong
+    // that will not fix itself, not merely a beat it has not sent yet.
+    fault: cacheNodeFault(row),
+    // Depooled from host topology by the hysteretic health check. A node can
+    // be depooled while still looking fresh, and vice versa during the window.
+    topology_depooled: (row.metadata as Record<string, unknown> | null)?.topology_depooled === true,
     agent_version: row.agentVersion,
     metadata: row.metadata,
     created_at: row.createdAt.toISOString(),
@@ -367,10 +538,21 @@ const TokenBody = z.object({
 const PlanDeviceBody = z.object({
   target_kind: z.literal('device'),
   device_by_id: z.string().trim().max(256).regex(DEVICE_BY_ID_RE, 'device must be addressed as /dev/disk/by-id/<...> — not a bare sdX/nvmeXnY'),
-  device_serial: z.string().trim().min(1).max(256),
-  device_wwn: z.string().trim().min(1).max(256),
+  // A whole DISK is identified by serial + WWN + model + size, and all four are
+  // required. An md array has none of them: it is identified by the array UUID
+  // its by-id link carries, its size, and device_members — which pins the
+  // physical disks underneath and is therefore a stronger fingerprint, not a
+  // weaker one. The emptiness is allowed for exactly that target and nothing
+  // else; see PlanBody's superRefine, which is where the two are tied together.
+  device_serial: z.string().trim().max(256),
+  device_wwn: z.string().trim().max(256),
   device_size_bytes: z.number().int().positive().max(CACHE_NODE_MAX_CAPACITY_BYTES * 4),
-  device_model: z.string().trim().min(1).max(256),
+  device_model: z.string().trim().max(256),
+  // What an md target's members are, as the box itself identified them (see
+  // deviceMemberIds). Sorted and de-duped here so the plan the box fetches
+  // carries the one canonical string it re-derives and compares verbatim.
+  device_members: z.array(z.string().trim().min(1).max(256)).max(32).optional()
+    .transform((v) => (v === undefined ? undefined : [...new Set(v)].sort())),
   endpoint: z.string().trim().min(1).max(512),
   capacity_bytes: CACHE_NODE_CAPACITY_SCHEMA,
   weight: z.number().int().min(1).max(10_000).default(100),
@@ -402,6 +584,33 @@ const PlanDirectoryBody = z.object({
 // members, so the data_root structural checks are a superRefine on the
 // union rather than a .refine() on PlanDirectoryBody itself.
 const PlanBody = z.discriminatedUnion('target_kind', [PlanDeviceBody, PlanDirectoryBody]).superRefine((body, ctx) => {
+  if (body.target_kind === 'device') {
+    const isMd = isMdDeviceByIdPath(body.device_by_id);
+    if (isMd) {
+      if (!body.device_members || body.device_members.length === 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom, path: ['device_members'],
+          message: 'an md target must name the devices its members are',
+        });
+      }
+    } else {
+      for (const field of ['device_serial', 'device_wwn', 'device_model'] as const) {
+        if (body[field] === '') {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom, path: [field],
+            message: `${field} is required for a whole-disk target; only an md array (device_by_id under ${MD_BY_ID_PREFIX}) has no serial, WWN or model of its own`,
+          });
+        }
+      }
+      if (body.device_members && body.device_members.length > 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom, path: ['device_members'],
+          message: 'device_members belongs to an md target only',
+        });
+      }
+    }
+    return;
+  }
   if (body.target_kind !== 'directory') return;
   if (hasParentTraversal(body.data_root)) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['data_root'], message: 'data_root must not contain a .. path segment' });
@@ -447,6 +656,47 @@ const CAPACITY_TELEMETRY_MAX_AGE_MS = 120_000;
  */
 export function cacheNodeCapacityCeiling(availableBytes: number, usedBytes: number): number {
   return Math.floor(0.7 * (availableBytes + usedBytes));
+}
+
+/**
+ * Storage modes whose filesystem belongs to the cache alone, so a raise is
+ * bounded by the filesystem's SIZE rather than by 70% of its free space.
+ *
+ * 'device' is the only such mode, and it always was one: a device-mode node is
+ * a block device the installer itself formatted and mounted at the cache's
+ * data root, so the property is true by construction rather than asserted.
+ * Capping it at 70% of free space left nearly a third of a disk the cache
+ * already owns unusable for no reason anyone could act on. 'directory' — a
+ * subdirectory on a filesystem the OS also uses — keeps the 70% rule, which is
+ * exactly what that rule is for.
+ */
+export const WHOLE_FILESYSTEM_STORAGE_MODES = new Set(['device']);
+
+/**
+ * The ceiling a raise is validated against, from the node's own last
+ * heartbeat. Returns null when the telemetry cannot support any ceiling, so
+ * the caller refuses rather than guessing.
+ */
+export function cacheNodeRaiseCeiling(
+  metadata: Record<string, unknown>,
+  usedBytes: number,
+): { ceilingBytes: number; basis: 'filesystem_size' | 'available_fraction' } | null {
+  const total = metadata.filesystem_total_bytes;
+  if (WHOLE_FILESYSTEM_STORAGE_MODES.has(String(metadata.storage_mode ?? '')) &&
+      typeof total === 'number' && Number.isFinite(total) && total > 0) {
+    // The store will not spend the last min_free_bytes of the filesystem, so
+    // they are not capacity: a budget that only fits by eating the floor ends
+    // in permanent 507s once the node is full. The node reports the floor on
+    // every heartbeat, and the caller has already checked the beat is fresh;
+    // an agent that predates the field leaves the ceiling at the raw size,
+    // which is exactly the behaviour it had before.
+    const minFree = metadata.min_free_bytes;
+    const floor = typeof minFree === 'number' && Number.isFinite(minFree) && minFree > 0 ? minFree : 0;
+    return { ceilingBytes: Math.max(0, Math.floor(total - floor)), basis: 'filesystem_size' };
+  }
+  const available = metadata.filesystem_available_bytes;
+  if (typeof available !== 'number' || !Number.isFinite(available)) return null;
+  return { ceilingBytes: cacheNodeCapacityCeiling(available, usedBytes), basis: 'available_fraction' };
 }
 
 export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
@@ -647,6 +897,7 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       | { kind: 'already_planned' }
       | { kind: 'no_inventory' }
       | { kind: 'device_not_in_inventory' }
+      | { kind: 'device_blocked_in_inventory'; reason: 'is_os_disk' | 'mounted' | 'has_holders' | 'foreign_homehost' | 'has_signature'; device: string }
       | { kind: 'endpoint_not_reported' }
       | { kind: 'endpoint_loopback' }
       | { kind: 'endpoint_not_private' }
@@ -674,8 +925,20 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (tokenRow.expiresAt.getTime() - now.getTime() < MIN_PLAN_TTL_MS) return { kind: 'expiring_soon' };
       if (tokenRow.plan) return { kind: 'already_planned' };
       if (!tokenRow.inventory) return { kind: 'no_inventory' };
-      if (body.target_kind === 'device' && !inventoryHasPlanDevice(tokenRow.inventory, body)) {
-        return { kind: 'device_not_in_inventory' };
+      if (body.target_kind === 'device') {
+        const device = inventoryPlanDevice(tokenRow.inventory, body);
+        if (!device) return { kind: 'device_not_in_inventory' };
+        // The label the box would use for THIS plan, so the "our own crashed
+        // apply" carve-out is computed against the same string phase 2's
+        // is_our_own_prior_format will compare.
+        const blocked = inventoryDeviceBlockedReason(device, body.filesystem_label || DEFAULT_CACHE_FILESYSTEM_LABEL);
+        if (blocked) {
+          return {
+            kind: 'device_blocked_in_inventory',
+            reason: blocked,
+            device: String(device?.name ? `/dev/${device.name}` : body.device_by_id),
+          };
+        }
       }
       if (!endpointReportedByBox(endpoint, tokenRow.inventory, tokenRow.inventorySourceIp)) return { kind: 'endpoint_not_reported' };
       // "The box reported it" is necessary but not sufficient: the box also
@@ -751,6 +1014,8 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             device_wwn: body.device_wwn,
             device_size_bytes: body.device_size_bytes,
             device_model: body.device_model,
+            ...(body.device_members && body.device_members.length > 0
+              ? { device_members: body.device_members } : {}),
             ...(body.filesystem_label ? { filesystem_label: body.filesystem_label } : {}),
           };
       // Single-approval guard as a database property, not just the checks
@@ -780,6 +1045,24 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       case 'already_planned': return c.json({ error: 'enrollment plan already approved' }, 409);
       case 'no_inventory': return c.json({ error: 'no inventory reported yet — wait for the box to report disks and NICs' }, 400);
       case 'device_not_in_inventory': return c.json({ error: 'the selected device is not present in the reported inventory' }, 400);
+      case 'device_blocked_in_inventory': return c.json({
+        error: 'the selected device is unusable according to the inventory the box reported',
+        detail: {
+          is_os_disk: 'it carries the root filesystem, /boot, /boot/efi, or swap',
+          mounted: 'it (or a partition on it) is mounted',
+          has_holders: 'it has active dm/md holders',
+          // The remedy is spelled out because the box cannot offer it: phase 2
+          // refuses a signature after the one-time token is already consumed,
+          // and its --allow-wipe-signatures escape needs a serial typed at an
+          // interactive terminal that the systemd oneshot does not have.
+          has_signature: `it already carries a filesystem or partition table — clear it with \`wipefs -a ${outcome.device}\` on the box, then mint a fresh token and re-run the installer`,
+          // A hostname-pinned array does not auto-assemble after a rename or a
+          // reimage. A node sized to a whole filesystem would come back one
+          // boot later to a bare directory on the root disk.
+          foreign_homehost: `the array is assembled under another host's homehost — re-stamp it with \`mdadm --assemble --update=homehost --homehost=any ${outcome.device}\` on the box, then mint a fresh token and re-run the installer`,
+        }[outcome.reason],
+        reason: outcome.reason,
+      }, 400);
       case 'endpoint_not_reported': return c.json({ error: 'endpoint must match a reported NIC address or the address the inventory was sent from' }, 400);
       case 'endpoint_loopback': return c.json({
         error: 'endpoint must not be a loopback address',
@@ -808,7 +1091,12 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(outcome.supersedes ? { supersedes: outcome.supersedes } : {}),
         ...(body.target_kind === 'directory'
           ? { mount: body.mount, data_root: body.data_root }
-          : { device_by_id: body.device_by_id, device_serial: body.device_serial }),
+          : {
+              device_by_id: body.device_by_id,
+              device_serial: body.device_serial,
+              ...(body.device_members && body.device_members.length > 0
+                ? { device_members: body.device_members } : {}),
+            }),
       },
     });
     return c.json({
@@ -929,24 +1217,27 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         current_capacity_bytes: current.capacityBytes,
       }, 400);
     }
-    // Without a fresh filesystem_available_bytes there is nothing to validate
-    // against, and approving a raise on numbers of unknown age is how a node
-    // ends up promising more space than its disk has.
+    // Without fresh filesystem telemetry there is nothing to validate against,
+    // and approving a raise on numbers of unknown age is how a node ends up
+    // promising more space than its disk has. Same freshness gate for both
+    // bases — what the numbers mean differs, how stale they may be does not.
     const metadata = (current.metadata ?? {}) as Record<string, unknown>;
-    const available = metadata.filesystem_available_bytes;
     const heartbeatAgeMs = current.lastHeartbeat ? Math.max(0, Date.now() - current.lastHeartbeat.getTime()) : null;
-    if (heartbeatAgeMs === null || heartbeatAgeMs > CAPACITY_TELEMETRY_MAX_AGE_MS ||
-        typeof available !== 'number' || !Number.isFinite(available)) {
+    const ceiling = heartbeatAgeMs !== null && heartbeatAgeMs <= CAPACITY_TELEMETRY_MAX_AGE_MS
+      ? cacheNodeRaiseCeiling(metadata, current.usedBytes) : null;
+    if (!ceiling) {
       return c.json({
         error: 'node telemetry is stale; cannot validate the new capacity',
         detail: 'the node must have reported filesystem_available_bytes within the last 120 seconds',
         heartbeat_age_seconds: heartbeatAgeMs === null ? null : Math.round(heartbeatAgeMs / 1000),
       }, 409);
     }
-    const ceilingBytes = cacheNodeCapacityCeiling(available, current.usedBytes);
+    const ceilingBytes = ceiling.ceilingBytes;
     if (body.capacity_bytes > ceilingBytes) {
       return c.json({
-        error: 'capacity_bytes exceeds 70% of the reported available bytes on that filesystem',
+        error: ceiling.basis === 'filesystem_size'
+          ? 'capacity_bytes exceeds the size of the filesystem this node owns'
+          : 'capacity_bytes exceeds 70% of the reported available bytes on that filesystem',
         ceiling_bytes: ceilingBytes,
       }, 400);
     }
@@ -960,6 +1251,7 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         from_bytes: current.capacityBytes,
         to_bytes: body.capacity_bytes,
         ceiling_bytes: ceilingBytes,
+        ceiling_basis: ceiling.basis,
       },
     });
     const view = nodeView(row);
@@ -1021,6 +1313,11 @@ const RegisterBody = z.object({
   capacity_bytes: CACHE_NODE_CAPACITY_SCHEMA,
   storage_kind: z.enum(['hdd', 'sata-ssd', 'nvme', 'network']).optional(),
   filesystem: z.string().trim().max(64).optional(),
+  // How this node's storage was prepared, which decides what a later capacity
+  // RAISE may be measured against (see the capacity route). Optional: an
+  // unmanaged install, or an installer that predates the field, reports
+  // nothing and keeps the conservative 70%-of-free ceiling.
+  storage_mode: z.enum(['device', 'directory']).optional(),
   // SHA-256 of the node's self-signed cert's SubjectPublicKeyInfo, hex-
   // encoded (lowercase, 64 chars). Optional so legacy/pre-TLS agents keep
   // registering; the host side (cacheTopology's per-endpoint `pin`) rejects
@@ -1049,11 +1346,40 @@ const InventoryDeviceSchema = z.object({
   size_bytes: z.number().int().nonnegative().max(CACHE_NODE_MAX_CAPACITY_BYTES * 4),
   rotational: z.boolean().optional(),
   fstype: z.string().trim().max(256).optional(),
+  // The filesystem's label, when it has one. Optional so an installer that
+  // predates the field still validates; without it every signature reads as
+  // foreign, which is the safe direction to be wrong in.
+  fs_label: z.string().trim().max(256).optional(),
   partition_table: z.string().trim().max(256).optional(),
   mounted_at: z.string().trim().max(256).optional(),
   holders: z.array(z.string().trim().max(256)).max(32).optional(),
   removable: z.boolean().optional(),
   is_os_disk: z.boolean().optional(),
+  // 'md' for a Linux RAID array the operator assembled, 'disk' for a physical
+  // disk. Absent from an installer that predates md targets, and read as
+  // 'disk' — which is what every device it can report is.
+  kind: z.enum(['disk', 'md']).optional(),
+  // True when udev named the array /dev/md/<host>:<name> — the colon form is
+  // how mdadm reports that the array's recorded homehost is some other box.
+  // Such an array does not auto-assemble after a rename or a reimage, which
+  // for a node sized to a whole filesystem means coming back to a bare
+  // directory on the root disk. Verified here, never repaired.
+  foreign_homehost: z.boolean().optional(),
+  // What an array is made of: each member's kernel name, the physical disk it
+  // sits on, and that disk's serial. Empty for a whole disk. This is what
+  // makes an md fingerprint STRONGER than a disk one — it pins the physical
+  // hardware under the array, not just the array's own UUID.
+  members: z.array(z.object({
+    name: z.string().trim().max(256),
+    parent_disk: z.string().trim().max(256),
+    parent_serial: z.string().trim().max(256),
+    // For the human approving the erase, not for identity: an admin told only
+    // "nvme0n1p2" cannot check that against the disks in front of them.
+    parent_model: z.string().trim().max(256).optional(),
+    size_bytes: z.number().int().nonnegative().max(CACHE_NODE_MAX_CAPACITY_BYTES * 4).optional(),
+    // The canonical id the box chose for this member — see deviceMemberIds.
+    id: z.string().trim().max(256).optional(),
+  }).strict()).max(32).optional(),
 }).strict();
 
 const InventoryAddressSchema = z.object({
@@ -1124,11 +1450,55 @@ const HeartbeatBody = z.object({
   put_rejected_slots_count: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   put_rejected_verify_count: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   put_rejected_capacity_count: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  // The subset of capacity refusals that were the filesystem's floor, not the
+  // node's own budget. Counted inside put_rejected_capacity_count as well, so
+  // this is a narrowing, never a reassignment.
+  put_rejected_floor_count: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   client_abort_count: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   filesystem_available_bytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  // The SIZE of the filesystem holding the cache, not its free space. On a
+  // node that owns its whole filesystem (a device the installer formatted for
+  // the cache) this is the real ceiling a raise can be measured against; free
+  // space is not, because the cache's own bytes are not free and 70% of a disk
+  // the cache already owns is an arbitrary haircut. Optional, so
+  // an agent that predates it keeps heartbeating and keeps the old ceiling.
+  filesystem_total_bytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   physical_reserved_bytes: z.number().int().nonnegative().max(CACHE_NODE_MAX_CAPACITY_BYTES).optional(),
+  // Inode counters, which bytes say nothing about: a cache of small objects
+  // exhausts a filesystem's inodes long before its blocks. 0 means the
+  // filesystem does not account inodes (btrfs and most network filesystems) or
+  // could not be read — "unknown", never "none left". min_free_bytes is the
+  // free-space floor the node will not spend, so a capacity ceiling can be
+  // computed against bytes the store can actually reach.
+  filesystem_free_inodes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  filesystem_total_inodes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  min_free_bytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  // Non-empty ('inodes') when the node lowered its own object-index limit
+  // because the filesystem could not hold one file per configured entry. The
+  // node is healthy and serving; it is simply smaller than it was asked to be.
+  index_limited_by: z.string().trim().max(64).optional(),
+  // A node-side refusal to serve that no control-plane serve_data can lift —
+  // today, a byte budget larger than the filesystem holding it. The node keeps
+  // heartbeating with it set on purpose: refusing AND going quiet is
+  // indistinguishable from having died.
+  serve_refusal: z.string().max(500).optional(),
+  // Wall seconds the cold index scan took, which is what a deploy's readiness
+  // wait has to be set from once a node holds millions of files.
+  startup_scan_seconds: z.number().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   disk_healthy: z.boolean().optional(),
   last_disk_error: z.string().max(500).optional(),
+  // The filesystem a whole-filesystem node re-proves it still owns. Sent
+  // UNCONDITIONALLY by an agent whose guard is armed, not only when the guard
+  // fails — see cacheNodeStorageGuardIssue: without it, "guard passing" and
+  // "guard was never armed" are the same heartbeat.
+  storage_guard_mount: z.string().trim().max(4096).optional(),
+  // Why a node that owns its whole filesystem has stopped serving from it.
+  // The agent re-proves the claim at startup and on every heartbeat — the one
+  // place "what did the OS mount at boot" can be answered by looking rather
+  // than predicted — and reports the reason here so a node going dark reads as
+  // a sentence an operator can act on instead of a silent absence. Recorded on
+  // the row and folded into the depool decision below.
+  storage_guard_error: z.string().max(500).optional(),
   agent_version: z.string().trim().min(1).max(120).optional(),
   // The capacity the node is EFFECTIVELY running at, which is not necessarily
   // the registry row: a raise takes effect on the node only once it has been
@@ -1171,8 +1541,8 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
     try {
       const outcome = await db.transaction(async (tx) => {
         // Inspect the immutable enrollment claim before consuming it. The
-        // subsequent UPDATE repeats the endpoint/capacity predicates, so two
-        // CP replicas cannot race a mismatched installation into the registry.
+        // subsequent UPDATE repeats the approved endpoint/capacity predicates,
+        // so two CP replicas cannot race a changed plan into the registry.
         const [configured] = await tx.select({
           endpoint: cacheNodeBootstrapTokens.endpoint,
           capacityBytes: cacheNodeBootstrapTokens.capacityBytes,
@@ -1192,7 +1562,14 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
         if (configured.endpoint === null || configured.capacityBytes === null) {
           return { kind: 'plan-not-approved' as const };
         }
-        if (configured.endpoint !== attestedEndpoint || configured.capacityBytes !== body.capacity_bytes) {
+        // The approval is a ceiling, not a promise that ext4 can reproduce an
+        // exact raw-device byte count. mkfs necessarily spends a little on
+        // metadata and an md device has its own data offset; demanding exact
+        // equality turns the panel's normal "whole device" default into a
+        // one-time-token-consuming 409 after the array has already been
+        // formatted. The box may only report less than the approved ceiling,
+        // never more.
+        if (configured.endpoint !== attestedEndpoint || body.capacity_bytes > configured.capacityBytes) {
           return {
             kind: 'topology-mismatch' as const,
             expectedEndpoint: configured.endpoint,
@@ -1205,7 +1582,7 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
           eq(cacheNodeBootstrapTokens.id, tokenId),
           eq(cacheNodeBootstrapTokens.nodeId, auth.cacheNodeId!),
           eq(cacheNodeBootstrapTokens.endpoint, attestedEndpoint),
-          eq(cacheNodeBootstrapTokens.capacityBytes, body.capacity_bytes),
+          eq(cacheNodeBootstrapTokens.capacityBytes, configured.capacityBytes),
           isNull(cacheNodeBootstrapTokens.usedAt),
           gt(cacheNodeBootstrapTokens.expiresAt, new Date()),
         )).returning();
@@ -1213,6 +1590,10 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
         const metadata = {
           ...(body.storage_kind ? { storage_kind: body.storage_kind } : {}),
           ...(body.filesystem ? { filesystem: body.filesystem } : {}),
+          ...(body.storage_mode ? { storage_mode: body.storage_mode } : {}),
+          ...(body.capacity_bytes !== configured.capacityBytes
+            ? { approved_capacity_bytes: configured.capacityBytes }
+            : {}),
           // Consumed by cacheTopology.ts to fill the per-endpoint `pin` the
           // heartbeat ships in regionalCacheConfig — the host side rejects
           // an endpoint with no pin at parse rather than trusting unverified
@@ -1250,14 +1631,14 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
         const [node] = await tx.insert(cacheNodes).values({
           id: claim.nodeId, label: claim.label, region: claim.region, endpoint: claim.endpoint!,
           ...cacheNodeEnrollmentReadiness(),
-          capacityBytes: claim.capacityBytes!, usedBytes: 0, weight: claim.weight,
+          capacityBytes: body.capacity_bytes, usedBytes: 0, weight: claim.weight,
           agentVersion: body.agent_version, metadata,
         }).onConflictDoUpdate({
           target: cacheNodes.id,
           set: {
             label: claim.label, region: claim.region, endpoint: claim.endpoint!,
             ...cacheNodeEnrollmentReadiness(),
-            capacityBytes: claim.capacityBytes!, usedBytes: 0, weight: claim.weight,
+            capacityBytes: body.capacity_bytes, usedBytes: 0, weight: claim.weight,
             agentVersion: body.agent_version, metadata, updatedAt: new Date(),
           },
         }).returning();
@@ -1277,7 +1658,7 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
       if (outcome.kind === 'topology-mismatch') {
         return c.json({
           error: 'cache node topology does not match enrollment token',
-          detail: 'the installer listener endpoint and capacity must exactly match the bootstrap token; mint a replacement token if the intended topology changed',
+          detail: 'the installer listener endpoint must match the bootstrap token and reported capacity cannot exceed its approved ceiling; mint a replacement token if the intended topology changed',
           expected_endpoint: outcome.expectedEndpoint,
           expected_capacity_bytes: outcome.expectedCapacityBytes,
         }, 409);
@@ -1473,12 +1854,19 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
     if (!grantIdentity) {
       return c.json({ error: 'cache data-plane grant signer is unavailable' }, 503);
     }
-    const [current] = await db.select({ capacityBytes: cacheNodes.capacityBytes }).from(cacheNodes)
-      .where(eq(cacheNodes.id, id)).limit(1);
+    const [current] = await db.select({ capacityBytes: cacheNodes.capacityBytes, metadata: cacheNodes.metadata })
+      .from(cacheNodes).where(eq(cacheNodes.id, id)).limit(1);
     if (!current) return c.json({ error: 'cache node is not registered' }, 404);
     if (body.used_bytes > current.capacityBytes) {
       return c.json({ error: 'used_bytes cannot exceed the node capacity_bytes' }, 400);
     }
+    // Derive the effective guard result before folding this beat into topology
+    // hysteresis. A device-mode node with a missing armed guard is refusing
+    // locally too; otherwise hosts would keep receiving its endpoint.
+    const guardIssue = cacheNodeStorageGuardIssue(
+      (current.metadata ?? {}) as Record<string, unknown>,
+      { storage_guard_mount: body.storage_guard_mount, storage_guard_error: body.storage_guard_error },
+    );
     const metadata = {
       ...(body.object_count !== undefined ? { object_count: body.object_count } : {}),
       ...(body.hit_count !== undefined ? { hit_count: body.hit_count } : {}),
@@ -1489,11 +1877,32 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
       ...(body.put_rejected_slots_count !== undefined ? { put_rejected_slots_count: body.put_rejected_slots_count } : {}),
       ...(body.put_rejected_verify_count !== undefined ? { put_rejected_verify_count: body.put_rejected_verify_count } : {}),
       ...(body.put_rejected_capacity_count !== undefined ? { put_rejected_capacity_count: body.put_rejected_capacity_count } : {}),
+      ...(body.put_rejected_floor_count !== undefined ? { put_rejected_floor_count: body.put_rejected_floor_count } : {}),
       ...(body.client_abort_count !== undefined ? { client_abort_count: body.client_abort_count } : {}),
       ...(body.filesystem_available_bytes !== undefined ? { filesystem_available_bytes: body.filesystem_available_bytes } : {}),
+      ...(body.filesystem_free_inodes !== undefined ? { filesystem_free_inodes: body.filesystem_free_inodes } : {}),
+      ...(body.filesystem_total_inodes !== undefined ? { filesystem_total_inodes: body.filesystem_total_inodes } : {}),
+      ...(body.min_free_bytes !== undefined ? { min_free_bytes: body.min_free_bytes } : {}),
+      ...(body.index_limited_by !== undefined ? { index_limited_by: body.index_limited_by } : {}),
+      ...(body.serve_refusal !== undefined ? { serve_refusal: body.serve_refusal } : {}),
+      // The depool decision. Folded in here, on the beat that produced it, so
+      // the counters and the flag can never disagree with the fault fields
+      // beside them.
+      ...cacheNodeDepoolDecision(current.metadata as Record<string, unknown> | null, {
+        diskHealthy: body.disk_healthy,
+        storageGuardError: guardIssue,
+        serveRefusal: body.serve_refusal,
+      }),
+      ...(body.startup_scan_seconds !== undefined ? { startup_scan_seconds: body.startup_scan_seconds } : {}),
+      ...(body.filesystem_total_bytes !== undefined ? { filesystem_total_bytes: body.filesystem_total_bytes } : {}),
       ...(body.physical_reserved_bytes !== undefined ? { physical_reserved_bytes: body.physical_reserved_bytes } : {}),
       ...(body.disk_healthy !== undefined ? { disk_healthy: body.disk_healthy } : {}),
       ...(body.last_disk_error !== undefined ? { last_disk_error: body.last_disk_error } : {}),
+      // Both cleared explicitly when the node stops reporting them: metadata is
+      // merged with `||`, so an omitted key would leave a stale reason — or a
+      // stale armed-ness — on the row long after the array came back.
+      storage_guard_mount: body.storage_guard_mount ?? null,
+      storage_guard_error: guardIssue,
       ...(body.capacity_bytes !== undefined ? { node_capacity_bytes: body.capacity_bytes } : {}),
     };
     const [row] = await db.update(cacheNodes).set({
@@ -1507,7 +1916,8 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
     return c.json({
       ok: true,
       node: nodeView(row),
-      serve_data: cacheNodeShouldServeData(row.state),
+      serve_data: guardIssue === null && cacheNodeShouldServeData(row.state),
+      ...(guardIssue === null ? {} : { storage_guard_error: guardIssue }),
       // The node's capacity propagation channel. An agent that predates it
       // ignores the field; a new agent adopts it under a monotonic max and a
       // clamp to its own physical disk.
