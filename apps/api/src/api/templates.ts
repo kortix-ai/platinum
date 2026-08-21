@@ -143,9 +143,10 @@ export async function pickHealthyBuildHost(
   return stale;
 }
 
-// Shared prelude for /from-image and /from-spec: org quota + size cap + name
-// collision + floating-tag rejection + healthy-host pick. Returns either the
-// build host row or a Response to short-circuit the handler.
+// Shared prelude for every base-template build path: size cap + cheap quota and
+// collision prechecks + floating-tag rejection + healthy-host pick. The atomic
+// admission transaction below remains authoritative for every insert. Returns
+// either the build host row or a Response to short-circuit the handler.
 async function pickBuildHost(
   auth: AuthCtx,
   args: { name: string; version: string; image: string; sizeMb: number; region?: string },
@@ -154,22 +155,6 @@ async function pickBuildHost(
     const capMb = orgTemplateSizeCapMb(auth.orgId);
     if (args.sizeMb > capMb) {
       return Response.json({ error: `size_mb exceeds per-org cap of ${capMb} MB`, code: 'template_size_cap_exceeded', max_size_mb: capMb }, { status: 400 });
-    }
-    // Derived templates (/:id/derive) reuse their parent's rootfs — they cost
-    // no build slot, so they must not eat the build quota either (a project
-    // with many warm seeds would otherwise block real image builds).
-    const r = await db.execute(sqlExpr`
-      SELECT count(*)::int AS count FROM templates
-       WHERE org_id = ${auth.orgId} AND state IN ('ready', 'building')
-         AND build_spec->>'derived_from' IS NULL`) as any[];
-    const used = Number(r[0]?.count ?? 0);
-    const maxTemplates = orgLimits(auth.orgId).templates;
-    if (used >= maxTemplates) {
-      return Response.json({
-        error: `org template quota reached (${used}/${maxTemplates}); delete an existing template first`,
-        code: 'org_template_quota_exceeded',
-        quota: maxTemplates, used,
-      }, { status: 429 });
     }
     // Name collision handling. Two rules:
     //  (1) PER-ORG scope — a template name is unique WITHIN an org, not globally.
@@ -198,6 +183,22 @@ async function pickBuildHost(
         { id: collision.id, name: collision.name, state: collision.state, existing: true },
         { status: collision.state === 'ready' ? 200 : 202 });
     }
+    // Derived templates (/:id/derive) reuse their parent's rootfs — they cost
+    // no build slot, so they must not eat the build quota either (a project
+    // with many warm seeds would otherwise block real image builds).
+    const r = await db.execute(sqlExpr`
+      SELECT count(*)::int AS count FROM templates
+       WHERE org_id = ${auth.orgId} AND state IN ('ready', 'building')
+         AND build_spec->>'derived_from' IS NULL`) as any[];
+    const used = Number(r[0]?.count ?? 0);
+    const maxTemplates = orgLimits(auth.orgId).templates;
+    if (used >= maxTemplates) {
+      return Response.json({
+        error: `org template quota reached (${used}/${maxTemplates}); delete an existing template first`,
+        code: 'org_template_quota_exceeded',
+        quota: maxTemplates, used,
+      }, { status: 429 });
+    }
   }
   if (FLOATING_TAGS.has(args.version.toLowerCase())) {
     return Response.json({ error: 'pin a specific version like "1.0.0"', code: 'floating_tag_rejected', rejected: args.version }, { status: 400 });
@@ -223,6 +224,74 @@ async function pickBuildHost(
       { status: 503, headers: { 'Retry-After': '30' } });
   }
   return host;
+}
+
+type BaseTemplateAdmission =
+  | { kind: 'created' }
+  | { kind: 'existing'; template: typeof templates.$inferSelect }
+  | { kind: 'quota_exceeded'; used: number; cap: number };
+
+/**
+ * Authoritative admission for every base-template build path. pickBuildHost's
+ * earlier collision and quota reads remain cheap prechecks, but they cannot
+ * authorize an insert: concurrent requests can all observe the same free slot.
+ * This transaction serializes one organization's exact-name recheck, quota
+ * count, and insert across every endpoint that consumes the shared quota. The
+ * host command stays post-commit so a wakeup never races an invisible row.
+ */
+async function admitBaseTemplateBuild(
+  auth: AuthCtx,
+  values: typeof templates.$inferInsert,
+): Promise<BaseTemplateAdmission> {
+  if (auth.role !== 'admin' && values.orgId !== auth.orgId) {
+    throw new Error('base-template admission org scope does not match the authenticated organization');
+  }
+  return db.transaction(async (tx): Promise<BaseTemplateAdmission> => {
+    if (auth.role !== 'admin') {
+      await tx.execute(sqlExpr`
+        SELECT pg_advisory_xact_lock(hashtext(${`template-build:${auth.orgId}`}))
+      `);
+
+      const [collision] = await tx.select().from(templates)
+        .where(and(
+          eq(templates.name, values.name),
+          or(eq(templates.orgId, auth.orgId), isNull(templates.orgId)),
+          ne(templates.state, 'deprecated'), ne(templates.state, 'failed')))
+        .limit(1);
+      if (collision) return { kind: 'existing', template: collision };
+
+      const rows = await tx.execute(sqlExpr`
+        SELECT count(*)::int AS count FROM templates
+         WHERE org_id = ${auth.orgId} AND state IN ('ready', 'building')
+           AND build_spec->>'derived_from' IS NULL
+      `) as any[];
+      const used = Number(rows[0]?.count ?? 0);
+      const cap = orgLimits(auth.orgId).templates;
+      if (used >= cap) return { kind: 'quota_exceeded', used, cap };
+    }
+
+    await tx.insert(templates).values(values);
+    return { kind: 'created' };
+  });
+}
+
+function baseTemplateAdmissionResponse(admission: BaseTemplateAdmission): Response | null {
+  if (admission.kind === 'existing') {
+    const existing = admission.template;
+    return Response.json(
+      { id: existing.id, name: existing.name, state: existing.state, existing: true },
+      { status: existing.state === 'ready' ? 200 : 202 },
+    );
+  }
+  if (admission.kind === 'quota_exceeded') {
+    return Response.json({
+      error: `org template quota reached (${admission.used}/${admission.cap}); delete an existing template first`,
+      code: 'org_template_quota_exceeded',
+      quota: admission.cap,
+      used: admission.used,
+    }, { status: 429 });
+  }
+  return null;
 }
 
 const CreateBody = z.object({
@@ -352,7 +421,24 @@ export async function resolveImageSpecToTemplate(
     region: spec.region ?? undefined,
   });
   if (hostOrErr instanceof Response) {
-    throw new Error(`No build host: ${await hostOrErr.text()}`);
+    const responseText = await hostOrErr.text();
+    let responseBody: {
+      id?: string;
+      state?: string;
+      existing?: boolean;
+    } = {};
+    try { responseBody = JSON.parse(responseText); } catch { /* Preserve the original error below. */ }
+    if (responseBody.existing && responseBody.id) {
+      if (responseBody.state === 'ready') {
+        return { templateId: responseBody.id, built: false, hash };
+      }
+      if (responseBody.state === 'building') {
+        const ok = await waitForTemplateReady(responseBody.id, waitMs);
+        if (ok) return { templateId: responseBody.id, built: true, hash };
+        throw new Error(`Template ${responseBody.id} did not reach ready within ${waitMs}ms`);
+      }
+    }
+    throw new Error(`No build host: ${responseText}`);
   }
   const host = hostOrErr;
 
@@ -363,7 +449,7 @@ export async function resolveImageSpecToTemplate(
   const tplDirName = templateDirName(orgScope, name);
   const rootfsPath = `/var/platinum/data/templates/${tplDirName}/rootfs.ext4`;
 
-  await db.insert(templates).values({
+  const admission = await admitBaseTemplateBuild(auth, {
     id: tplId,
     orgId: orgScope,
     name, version: '1.0.0',
@@ -384,6 +470,17 @@ export async function resolveImageSpecToTemplate(
     buildSpec: spec as unknown,
     buildLogs: '',
   });
+  if (admission.kind === 'existing') {
+    const existing = admission.template;
+    if (existing.state === 'ready') return { templateId: existing.id, built: false, hash };
+    const ok = await waitForTemplateReady(existing.id, waitMs);
+    if (ok) return { templateId: existing.id, built: true, hash };
+    throw new Error(`Template ${existing.id} did not reach ready within ${waitMs}ms`);
+  }
+  if (admission.kind === 'quota_exceeded') {
+    const response = baseTemplateAdmissionResponse(admission)!;
+    throw new Error(`No build host: ${await response.text()}`);
+  }
 
   await enqueueHostCommand({
     hostId: host.id, sandboxId: null,
@@ -700,7 +797,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const expectedRootfs = `/var/platinum/data/templates/${tplDirName}/rootfs.ext4`;
     const expectedKernel = '/var/platinum/data/templates/_kernel/vmlinux';
 
-    await db.insert(templates).values({
+    const admission = await admitBaseTemplateBuild(auth, {
       id: tplId,
       orgId: scope.orgId,
       name: body.name,
@@ -721,6 +818,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       captureEnv: body.capture_env ?? null,
       buildLogs: '',
     });
+    const admissionResponse = baseTemplateAdmissionResponse(admission);
+    if (admissionResponse) return admissionResponse;
 
     await enqueueHostCommand({
       hostId: host.id,
@@ -809,7 +908,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if ('deny' in scope) return scope.deny;
     const tplDirName = templateDirName(scope.orgId, body.name);
     const rootfsPath = `/var/platinum/data/templates/${tplDirName}/rootfs.ext4`;
-    await db.insert(templates).values({
+    const admission = await admitBaseTemplateBuild(auth, {
       id: tplId,
       orgId: scope.orgId,
       name: body.name, version: body.version,
@@ -824,6 +923,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       buildSpec: body as unknown,
       buildLogs: '',
     });
+    const admissionResponse = baseTemplateAdmissionResponse(admission);
+    if (admissionResponse) return admissionResponse;
     await enqueueHostCommand({
       hostId: host.id, sandboxId: null,
       op: 'template.build_from_spec',
@@ -915,7 +1016,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if ('deny' in scope) return scope.deny;
     const tplDirName = templateDirName(scope.orgId, body.name);
     const expectedRootfs = `/var/platinum/data/templates/${tplDirName}/rootfs.ext4`;
-    await db.insert(templates).values({
+    const admission = await admitBaseTemplateBuild(auth, {
       id: tplId,
       orgId: scope.orgId,
       name: body.name, version: '1.0.0',
@@ -931,6 +1032,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       captureEnv: body.capture_env ?? null,
       buildLogs: '',
     });
+    const admissionResponse = baseTemplateAdmissionResponse(admission);
+    if (admissionResponse) return admissionResponse;
     await enqueueHostCommand({
       hostId: host.id, sandboxId: null,
       op: 'template.build_from_context',
@@ -986,7 +1089,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if ('deny' in scope) return scope.deny;
     const tplDirName = templateDirName(scope.orgId, body.name);
     const expectedRootfs = `/var/platinum/data/templates/${tplDirName}/rootfs.ext4`;
-    await db.insert(templates).values({
+    const admission = await admitBaseTemplateBuild(auth, {
       id: tplId,
       orgId: scope.orgId,
       name: body.name, version: '1.0.0',
@@ -1002,6 +1105,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       captureEnv: null,
       buildLogs: '',
     });
+    const admissionResponse = baseTemplateAdmissionResponse(admission);
+    if (admissionResponse) return admissionResponse;
     await enqueueHostCommand({
       hostId: host.id, sandboxId: null,
       op: 'template.build_from_git',
@@ -1071,7 +1176,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if ('deny' in scope) return scope.deny;
     const tplDirName = templateDirName(scope.orgId, body.name);
     const expectedRootfs = `/var/platinum/data/templates/${tplDirName}/rootfs.ext4`;
-    await db.insert(templates).values({
+    const admission = await admitBaseTemplateBuild(auth, {
       id: tplId,
       orgId: scope.orgId,
       name: body.name, version: '1.0.0',
@@ -1088,6 +1193,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       captureEnv: src.captureEnv,
       buildLogs: '',
     });
+    const admissionResponse = baseTemplateAdmissionResponse(admission);
+    if (admissionResponse) return admissionResponse;
     await enqueueHostCommand({
       hostId: host.id, sandboxId: null,
       op: 'template.patch',
