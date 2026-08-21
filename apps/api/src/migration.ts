@@ -509,7 +509,7 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // the duration), restore 'stopped' now so callers don't see a
   // permanently-stuck 'migrating' row.
   if (startedRunning && !opts.keepStopped) {
-    await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, sandboxId));
+    await db.update(sandboxes).set({ state: 'starting', lifecycleClaimedAt: sql`NOW()` }).where(eq(sandboxes.id, sandboxId));
     // FMEA G5 (security): the target VM gets a FRESH TAP, which defaults to
     // ALLOW-all egress. A sandbox with a locked-down policy must NOT silently
     // regain open egress across a host move. enqueueHostCommand splices the
@@ -542,7 +542,7 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     let recovered = false;
     if (startedRunning && !opts.keepStopped) {
       try {
-        await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, sandboxId));
+        await db.update(sandboxes).set({ state: 'starting', lifecycleClaimedAt: sql`NOW()` }).where(eq(sandboxes.id, sandboxId));
         await enqueueHostCommand({ hostId: src.id, sandboxId, op: 'sandbox.start', payload: { sandboxId } });
         recovered = await waitState(sandboxId, 'running', 30000);
       } catch { recovered = false; }

@@ -245,7 +245,22 @@ func assertStagedFileSize(path string) (int64, error) {
 // yields "Deleted inode N has zero dtime", "Entry 'x' in /d has deleted/unused
 // inode N", and bitmap differences ALONGSIDE those counters, and still exits 1.
 func fsckExt4(ext4Path string) (fsckOutcome, error) {
-	cmd := exec.Command("e2fsck", "-fy", ext4Path)
+	return fsckExt4Command(ext4Path, "e2fsck", "-fy", ext4Path)
+}
+
+// fsckExt4Idle gives recurring backup validation the lowest CPU and I/O
+// priority. Restore uses fsckExt4 directly because a user is waiting; a backup
+// is hourly maintenance and must yield to foreground VM work.
+func fsckExt4Idle(ext4Path string) (fsckOutcome, error) {
+	return fsckExt4Command(ext4Path, "nice", "-n", "19", "ionice", "-c", "3", "e2fsck", "-fy", ext4Path)
+}
+
+func fsckExt4Command(ext4Path, program string, args ...string) (fsckOutcome, error) {
+	cmd := exec.Command(program, args...)
+	// structuralFsckFindings deliberately matches e2fsck's stable English
+	// diagnostics; do not let an operator locale turn a structural repair into
+	// an unclassified/benign-looking line.
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
 	out, cerr := cmd.CombinedOutput()
 	if cmd.ProcessState == nil {
 		return fsckOutcome{}, fmt.Errorf("e2fsck failed to run on %s: %w", ext4Path, cerr)
@@ -266,14 +281,33 @@ func fsckExt4(ext4Path string) (fsckOutcome, error) {
 }
 
 // repairBackupRootfs makes the immutable artifact safe before it is packaged.
-// A reflink capture may legitimately need free-counter cleanup, but structural
-// findings are repaired on the clone and then proved clean before S3 sees it.
+// It holds one BACKGROUND disk slot while e2fsck walks the offline clone, so an
+// hourly integrity pass cannot run alongside an unbounded number of foreground
+// clones. The caller additionally holds backupPauseGate, serialising backups
+// with each other but never their tar/S3 work.
 func repairBackupRootfs(ext4Path string) (fsckOutcome, error) {
-	first, err := fsckExt4(ext4Path)
+	if !reflinkGate.acquireWithin(true, reflinkMaxWait) {
+		inUse, bgInUse, fgWaiting := reflinkGate.stats()
+		return fsckOutcome{}, fmt.Errorf("backup rootfs integrity check waited %s for one of the host's %d disk slots (%d in flight, %d background, %d foreground queued): %w",
+			reflinkMaxWait, reflinkGate.cap, inUse, bgInUse, fgWaiting, errReflinkBusy)
+	}
+	defer reflinkGate.release(true)
+	return repairBackupRootfsWith(ext4Path, fsckExt4Idle)
+}
+
+// repairBackupRootfsWith isolates the backup admission decision from the
+// subprocess runner. Tests exercise the actual sequence: structural damage is
+// rejected before packaging, while benign live-capture counter repair must be
+// followed by a clean second pass.
+func repairBackupRootfsWith(ext4Path string, run func(string) (fsckOutcome, error)) (fsckOutcome, error) {
+	first, err := run(ext4Path)
 	if err != nil || !first.Repaired {
 		return first, err
 	}
-	second, err := fsckExt4(ext4Path)
+	if len(first.Structural) > 0 {
+		return first, fmt.Errorf("refusing to upload %s: e2fsck corrected structural damage: %s", ext4Path, strings.Join(first.Structural, " ~ "))
+	}
+	second, err := run(ext4Path)
 	if err != nil {
 		return first, err
 	}
@@ -284,8 +318,8 @@ func repairBackupRootfs(ext4Path string) (fsckOutcome, error) {
 }
 
 func reportBackupFsckRepair(sandboxID string, findings []string) {
-	captureErr(fmt.Errorf("backup: reflink capture for %s needed structural ext4 repair before upload: %s", sandboxID, strings.Join(findings, " ~ ")),
-		"backup-fsck-repaired", map[string]string{"host": hostID, "sandbox": sandboxID})
+	captureErr(fmt.Errorf("backup: rejected reflink capture for %s after e2fsck found structural ext4 damage: %s", sandboxID, strings.Join(findings, " ~ ")),
+		"backup-fsck-rejected", map[string]string{"host": hostID, "sandbox": sandboxID})
 }
 
 // fsckOutcome is what the restore gate has to know about an e2fsck run. The exit

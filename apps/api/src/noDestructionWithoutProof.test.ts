@@ -49,21 +49,22 @@ describe('the stuck-starting predicate', () => {
   test('the START_OPS gate runs BEFORE the ping and before the failed-cmd reap', () => {
     // Mutant: move the gate below the destructive branches, where it can no
     // longer stop them. It has to be the FIRST thing the loop decides.
+    const selector = bodyOf(RECONCILER, 'export function shouldRevertStartWithoutCommand', 1000);
     const fn = bodyOf(RECONCILER, 'export async function reconcileStuckTransitions', 9000);
-    const gate = fn.indexOf('!START_OPS.has(row.cmd_op)');
+    const gate = selector.indexOf('!START_OPS.has(String(row.cmd_op))');
+    const revert = fn.indexOf('await revertStaleStartWithoutCommand(row)');
     const failedReap = fn.indexOf("row.cmd_status !== 'done'");
     const ping = fn.indexOf('pingInvm(');
     expect(gate, 'the driving cmd must be checked against START_OPS').toBeGreaterThan(-1);
-    expect(gate).toBeLessThan(failedReap);
-    expect(gate).toBeLessThan(ping);
+    expect(revert, 'the reconciler must run the no-start-command revert').toBeGreaterThan(-1);
+    expect(revert).toBeLessThan(failedReap);
+    expect(revert).toBeLessThan(ping);
   });
 
   test('the gate reverts to stopped — it does not mark failed-start or delete', () => {
     // Mutant: converge the no-start-command case to 'failed-start' instead. That
     // reads as a tidy-up and re-arms the 24 h TTL plus the host's stale reap.
-    const fn = bodyOf(RECONCILER, 'export async function reconcileStuckTransitions', 9000);
-    const gate = fn.indexOf('!START_OPS.has(row.cmd_op)');
-    const branch = fn.slice(gate, fn.indexOf('continue;', gate));
+    const branch = bodyOf(RECONCILER, 'export async function revertStaleStartWithoutCommand', 700);
     expect(branch).toContain("state='stopped'");
     expect(branch).not.toContain('failed-start');
     expect(branch).not.toContain('sandbox.delete');

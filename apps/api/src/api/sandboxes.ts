@@ -4224,7 +4224,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // row → 0 rows → 409. sbx.state (loaded) still drives the stopped-vs-archived
     // branch below; the winner owns the row from here.
     const claimed = await db.execute(sqlExpr`
-      UPDATE ${sandboxes} SET state = CASE WHEN state = 'archived' THEN 'unarchiving' ELSE 'starting' END
+      UPDATE ${sandboxes}
+         SET state = CASE WHEN state = 'archived' THEN 'unarchiving' ELSE 'starting' END,
+             lifecycle_claimed_at = NOW()
        WHERE id = ${id} AND deleted_at IS NULL
          AND (state IN ('stopped', 'archived')
               OR (state = 'failed-start' AND started_at IS NOT NULL))
@@ -4537,7 +4539,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         return c.json({ error: 'host saturated — cannot start sandbox right now', code: 'capacity', state: 'stopped' }, 503);
       }
     }
-    await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, id));
+    await db.update(sandboxes).set({ state: 'starting', lifecycleClaimedAt: sqlExpr`NOW()` }).where(eq(sandboxes.id, id));
     invalidateSbx(id);
     // Carry snap_refs (CAS chunk manifests) so the host can fetch the rootfs +
     // memory snapshot from S3 when the local stop-snap dir is missing (host
@@ -4668,7 +4670,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Atomically claim stopped|failed-start → starting so a concurrent /start or
     // /resize can't both reserve capacity + boot (same race the /start claim guards).
     const claimed = await db.execute(sqlExpr`
-      UPDATE ${sandboxes} SET state = 'starting'
+      UPDATE ${sandboxes} SET state = 'starting', lifecycle_claimed_at = NOW()
        WHERE id = ${id} AND state IN ('stopped','failed-start') AND deleted_at IS NULL RETURNING id`);
     if (!(claimed as any[]).length) return err(c, 409, 'operation_in_progress', 'sandbox is no longer stopped/failed-start (concurrent start/resize?)');
     // The claim moved stopped → starting, so the cached row is stale from here
@@ -4923,7 +4925,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const [tpl] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
     if (!tpl) return c.json({ error: 'template missing' }, 500);
 
-    await db.update(sandboxes).set({ state: 'resuming' }).where(eq(sandboxes.id, id));
+    await db.update(sandboxes).set({ state: 'resuming', lifecycleClaimedAt: sqlExpr`NOW()` }).where(eq(sandboxes.id, id));
     invalidateSbx(id);
     await enqueueHostCommand({
       hostId: sbx.hostId!,
@@ -4989,6 +4991,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       templateId: sbx.templateId,
       hostId: sbx.hostId,
       state: 'resuming',
+      lifecycleClaimedAt: sqlExpr`NOW()`,
       cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
       vsockCid: cid,
       // A clone INHERITS the parent's egress policy — see inheritedNetworkMetadata.
@@ -5096,7 +5099,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Re-roll the vsock cid on a concurrent same-host collision (else 23505 → 500).
     const newCid = await writeWithVsockCid(sbx.hostId!, (cid) => db.insert(sandboxes).values({
       id: newId, orgId: auth.orgId, createdBy: auth.userId ?? null, templateId: sbx.templateId, hostId: sbx.hostId,
-      state: 'resuming', cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, vsockCid: cid,
+      state: 'resuming', lifecycleClaimedAt: sqlExpr`NOW()`, cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, vsockCid: cid,
       // Lineage as a first-class column so the panel can render the tree
       // without having to grep through metadata blobs.
       forkedFromId: id,
@@ -5241,7 +5244,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Atomic claim — serialize concurrent resumes (same race as /start: each
     // would reserve capacity + enqueue a start). Loser 409s; winner owns the row.
     const resumeClaim = await db.execute(sqlExpr`
-      UPDATE ${sandboxes} SET state = CASE WHEN state = 'archived' THEN 'unarchiving' ELSE 'starting' END
+      UPDATE ${sandboxes}
+         SET state = CASE WHEN state = 'archived' THEN 'unarchiving' ELSE 'starting' END,
+             lifecycle_claimed_at = NOW()
        WHERE id = ${id} AND state IN ('stopped', 'archived') AND deleted_at IS NULL
        RETURNING id`);
     if (!(resumeClaim as any[]).length) return c.json({ error: 'resume already in progress', code: 'in_progress' }, 409);
@@ -5490,7 +5495,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             invalidateSbx(id);
             try {
               await migrateSandbox(id, { targetHostId: target, keepStopped: true });
-              await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, id));
+              await db.update(sandboxes).set({ state: 'starting', lifecycleClaimedAt: sqlExpr`NOW()` }).where(eq(sandboxes.id, id));
               invalidateSbx(id);
               // No egress payload spread here: `sandbox.start` is classified
               // fresh-TAP, so enqueueHostCommand replays the policy itself. The
@@ -5540,7 +5545,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         return c.json(SECRETS_UNSUPPORTED_BODY, 503);
       }
     }
-    await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, id));
+    await db.update(sandboxes).set({ state: 'starting', lifecycleClaimedAt: sqlExpr`NOW()` }).where(eq(sandboxes.id, id));
     invalidateSbx(id);
     // Carry snap_refs into the start command. Lets the host-agent
     // fetch the rootfs + memory snapshot from S3 if the local

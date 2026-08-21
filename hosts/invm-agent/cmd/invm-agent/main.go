@@ -670,7 +670,7 @@ func doPrepSnapshot(r req) resp {
 	// 1. Sync filesystem caches to disk. This is the crash-consistency point for
 	// the host's atomic reflink backup; reporting OK after a failed sync creates
 	// an archive that can need structural fsck repair only when a host is gone.
-	if err := exec.Command("sync").Run(); err != nil {
+	if err := exec.Command(binPath("sync")).Run(); err != nil {
 		return resp{OK: false, Error: fmt.Sprintf("prep_snapshot sync: %v", err)}
 	}
 	// 2. Drop page/dentry/inode caches (root-only proc file).

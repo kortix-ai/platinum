@@ -2829,6 +2829,15 @@ func handle(ctx context.Context, c hostCommand) {
 		backupPauseGate <- struct{}{}
 		t0 := time.Now()
 		cpOut, _, _, cpErr := runReflink("backup "+p.SandboxID, true, "cp", "--reflink=always", liveRootfs, stagingRootfs)
+		var fsck fsckOutcome
+		var ferr error
+		if cpErr == nil {
+			// Keep the backup-only serial gate through the full offline scan. The
+			// scan itself also takes a background disk slot, so a foreground spawn
+			// can still use the other host-wide slot rather than queuing behind an
+			// hourly maintenance task.
+			fsck, ferr = repairBackupRootfs(stagingRootfs)
+		}
 		<-backupPauseGate
 		if errors.Is(cpErr, errReflinkBusy) {
 			// A DIFFERENT DIAGNOSIS from the one below, and they used to read
@@ -2868,13 +2877,12 @@ func handle(ctx context.Context, c hostCommand) {
 			log.Printf("[host-agent] sandbox %s slow backup reflink: %dms (VM was NOT paused; "+
 				"disk contention, not downtime — the backup still completes)", p.SandboxID, cloneMs)
 		}
-		fsck, ferr := repairBackupRootfs(stagingRootfs)
+		if len(fsck.Structural) > 0 {
+			reportBackupFsckRepair(p.SandboxID, fsck.Structural)
+		}
 		if ferr != nil {
 			errMsg = fmt.Sprintf("backup rootfs integrity gate: %v", ferr)
 			break
-		}
-		if len(fsck.Structural) > 0 {
-			reportBackupFsckRepair(p.SandboxID, fsck.Structural)
 		}
 
 		// Tar+zstd the staged rootfs alongside a tiny meta.json so the

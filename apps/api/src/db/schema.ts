@@ -609,6 +609,12 @@ export const sandboxes = pgTable('sandboxes', {
   autoArchiveDays:   integer('auto_archive_days').default(0),   // stopped → archived
   autoDeleteDays:    integer('auto_delete_days').default(0),    // archived → deleted
   lastActivityAt:    timestamp('last_activity_at', { withTimezone: true }),
+  // The instant an existing sandbox was atomically claimed for a start-like
+  // lifecycle transition.  This is deliberately distinct from user activity
+  // and from started_at: guest traffic may refresh the former while a command
+  // is wedged, and the latter is a billing/actual-boot anchor.  The reconciler
+  // uses this bounded hand-off clock only before a host command exists.
+  lifecycleClaimedAt: timestamp('lifecycle_claimed_at', { withTimezone: true }),
   // Default language for /run-code (python | bash | node). Falls back to "python".
   language:          text('language'),
   // Per-sandbox env vars exported to /etc/environment in the guest at boot.

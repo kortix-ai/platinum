@@ -1460,7 +1460,8 @@ func maybeSudo(argv []string) []string {
 // and would put background stop work back in a position to hold every slot.
 var cloneGate = newHeavyGate(4, 3)
 
-// backupPauseGate serializes the PAUSE window of sandbox backups on this host.
+// backupPauseGate serializes the reflink-and-integrity window of sandbox backups
+// on this host.
 //
 // Sized from measurement, like cloneGate: one reflink of a 60 GiB rootfs costs
 // ~6s in isolation, but four concurrent backups produced 28-51s pauses on prod
@@ -1468,8 +1469,8 @@ var cloneGate = newHeavyGate(4, 3)
 // answering nothing. Serial, because backups are hourly background maintenance
 // whose queueing costs nobody anything.
 //
-// Covers pause→reflink→resume only. The tar+zstd+S3 upload that follows runs
-// for minutes with the VM running and must NOT hold this slot.
+// Covers reflink→offline fsck only. The tar+zstd+S3 upload that follows runs for
+// minutes with the VM running and must NOT hold this slot.
 var backupPauseGate = make(chan struct{}, 1)
 
 // ── the aggregate reflink bound ──────────────────────────────────────────────
