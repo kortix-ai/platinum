@@ -317,6 +317,29 @@ func repairBackupRootfsWith(ext4Path string, run func(string) (fsckOutcome, erro
 	return first, nil
 }
 
+// unfrozenCaptureRefusalPrefix marks an integrity-gate refusal of a capture
+// that was NOT quiesced (the guest agent predates fs_freeze, or the clone
+// outran the freeze window). The prefix is the wire contract three readers
+// share: the host's own page gate (isSelfHealingCaptureRefusal), the control
+// plane's host_event severity (api/hosts.ts), and the failed_commands alert
+// query (scripts/alert-cron.ts). Reworded, all three regress at once — so
+// don't.
+const unfrozenCaptureRefusalPrefix = "backup rootfs integrity gate (unfrozen capture, retrying): "
+
+// isSelfHealingCaptureRefusal reports whether this failed command is an
+// integrity-gate refusal of an UNFROZEN capture — a torn instant of a moving
+// filesystem whose next attempt re-rolls the dice. On 2026-08-21/22 every such
+// refusal (zero-dtime, unattached-inode, multiply-claimed shapes alike) was
+// followed by a clean upload within ~2 minutes, while each one paged. The
+// refusal itself stays: it is what keeps a possibly-torn image out of S3. What
+// changes is who hears about it — a retry, not an operator. If refusals stop
+// healing, the backup_stale alert pages within its window, so a box that can
+// never produce a clean capture still surfaces; and a FROZEN capture tripping
+// the gate never matches this prefix, so real damage still pages immediately.
+func isSelfHealingCaptureRefusal(op, errMsg string) bool {
+	return op == "sandbox.backup" && strings.HasPrefix(errMsg, unfrozenCaptureRefusalPrefix)
+}
+
 // fsckOutcome is what the restore gate has to know about an e2fsck run. The exit
 // code answers "was anything corrected"; only Structural answers "is this image
 // actually damaged", and those are not the same question on a filesystem that

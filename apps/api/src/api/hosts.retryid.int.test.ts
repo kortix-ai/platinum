@@ -156,6 +156,25 @@ dbTest('a benign failure (subject already gone) finalizes without burning retrie
   expect(row.finished_at).not.toBeNull();
 });
 
+dbTest('an unfrozen-capture refusal records benign severity but STILL retries', async () => {
+  // Severity-only benign: the torn capture's retry IS the heal, so unlike the
+  // subject-gone races it must keep its retry budget — and it must not page.
+  const cmdId = await makeHostCommand(pg as any, { hostId, templateId: null }, {
+    op: 'sandbox.backup', status: 'in_progress', maxAttempts: 3,
+  });
+  const res = await complete(hostId, {
+    commandId: cmdId, status: 'failed',
+    errorMessage: 'backup rootfs integrity gate (unfrozen capture, retrying): refusing to upload /x: e2fsck corrected structural damage: Multiply-claimed block(s) in inode 7',
+  });
+  expect((await res.json() as any).retry).toBe(true);
+  const [row] = (await cmdRows()) as any[];
+  expect(row.id).not.toBe(cmdId);       // retried under a fresh id
+  expect(row.status).toBe('pending');
+  const [ev] = await pg!`SELECT kind, severity FROM host_events WHERE host_id = ${hostId} ORDER BY ts DESC LIMIT 1`;
+  expect((ev as any).kind).toBe('cmd_failed_benign');
+  expect((ev as any).severity).toBe('warn');
+});
+
 dbTest('a stale duplicate complete for the ROTATED-AWAY id is a harmless no-op', async () => {
   const cmdId = await makeHostCommand(pg as any, { hostId, templateId: tplId }, {
     op: 'template.build_from_context', status: 'in_progress',

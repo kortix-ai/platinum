@@ -2993,7 +2993,21 @@ func handle(ctx context.Context, c hostCommand) {
 		// events per refusal, and on 2026-08-21 the pair fired every reconciler
 		// cycle for one unfreezable guest until Better Stack called it a spike.
 		if ferr != nil {
-			errMsg = fmt.Sprintf("backup rootfs integrity gate: %v", ferr)
+			// Name the capture's consistency in the refusal, because it decides
+			// who needs to hear about it. An UNFROZEN capture (old guest agent,
+			// or a freeze the clone outran) is a torn instant of a moving
+			// filesystem — FICLONE is atomic per block, not across the file —
+			// so tripping the gate is an expected roll of the dice that the
+			// next attempt re-rolls: every observed case on 2026-08-21/22
+			// uploaded clean on retry. That refusal is a quiet retry, not a
+			// page (see isSelfHealingCaptureRefusal). A FROZEN capture that
+			// trips the gate is the opposite: the filesystem was quiesced, so
+			// the corrections are real damage, and it must keep paging.
+			if !froze || freezeExpired {
+				errMsg = fmt.Sprintf("%s%v", unfrozenCaptureRefusalPrefix, ferr)
+			} else {
+				errMsg = fmt.Sprintf("backup rootfs integrity gate (FROZEN capture — this is real): %v", ferr)
+			}
 			break
 		}
 		cloneMs := time.Since(t0).Milliseconds()
@@ -4139,7 +4153,8 @@ func handle(ctx context.Context, c hostCommand) {
 		// and only for build ops. Everything else — s3 deadlines, disk-full, podman
 		// broken on this host — still pages, which is why this call site exists
 		// (the 2026-07-21 archive storm festered invisibly without it).
-		if !isTenantBuildInputFault(c.Op, errMsg, result) && !isDeferredNotFailed(c.Op, errMsg) {
+		if !isTenantBuildInputFault(c.Op, errMsg, result) && !isDeferredNotFailed(c.Op, errMsg) &&
+			!isSelfHealingCaptureRefusal(c.Op, errMsg) {
 			captureErr(fmt.Errorf("host-command %s failed: %s", c.Op, errMsg), "host-command",
 				map[string]string{"op": c.Op, "commandId": c.ID})
 		}

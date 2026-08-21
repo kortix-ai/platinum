@@ -10,7 +10,7 @@ import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { isKnownDatacenter, isPublicRegion } from '../regions';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure } from '../buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isSelfHealingCaptureRefusal } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames } from '../seedBaker';
 import { sha256Hex, b32 } from '../crypto';
@@ -2433,8 +2433,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // handed buildLogs, so it cannot see `while running runtime: exit status
       // 127` on its own.
       const buildLogs = (body.result as any)?.buildLogs as string | undefined;
+      // isSelfHealingCaptureRefusal is severity-only ON PURPOSE — it must not
+      // join the willRetry benignFailure above, because for a torn unfrozen
+      // capture the retry IS the heal.
       const benign = isBenignCommandFailure(origCmd.op, body.errorMessage)
         || isGuestIpConflict(body.errorMessage)
+        || isSelfHealingCaptureRefusal(origCmd.op, body.errorMessage)
         || (isBuildOp(origCmd.op) && isTenantBuildFault(body.errorMessage, buildLogs));
       recordHostEvent({
         hostId,

@@ -169,6 +169,25 @@ export function isGuestIpConflict(errorMessage?: string | null): boolean {
   return /refusing to double-allocate/.test(errorMessage ?? '');
 }
 
+/**
+ * The integrity gate refused an UNFROZEN backup capture — a torn instant of a
+ * moving filesystem (the guest agent predates fs_freeze, or the clone outran
+ * the freeze window), where the next attempt re-rolls the dice. Every observed
+ * refusal on 2026-08-21/22 was followed by a clean upload within ~2 minutes,
+ * while each one paged as an error.
+ *
+ * Benign for SEVERITY only, never for retry: unlike isBenignCommandFailure's
+ * subject-already-gone races, the retry here is the heal and must run. The
+ * host stamps the prefix (unfrozenCaptureRefusalPrefix, template_patch.go)
+ * only when it KNOWS the capture was unfrozen — a frozen capture tripping the
+ * gate keeps its own wording and stays a real error. If refusals stop healing,
+ * the staleBackups alert pages within its window, so coverage is not lost.
+ */
+export function isSelfHealingCaptureRefusal(op?: string | null, errorMessage?: string | null): boolean {
+  return op === 'sandbox.backup'
+    && (errorMessage ?? '').startsWith('backup rootfs integrity gate (unfrozen capture, retrying): ');
+}
+
 export const TENANT_RUN_STEP_FAILURE = /while running runtime: exit status/;
 
 /**
