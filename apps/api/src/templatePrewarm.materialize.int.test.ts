@@ -82,6 +82,8 @@ dbTest('concurrent exact materialization requests enqueue one command and no san
     requestTemplateMaterialization(TEMPLATE_ID, target, wait),
     requestTemplateMaterialization(TEMPLATE_ID, target, wait),
   ]);
+  await pg!`UPDATE hosts SET cpu_allocated = 1000000000 WHERE id = ${HOST_ID}`;
+  const saturatedRetry = await requestTemplateMaterialization(TEMPLATE_ID, target, wait);
   const commands = await pg!`
     SELECT id, host_id, sandbox_id, op, payload, status
       FROM host_commands
@@ -108,6 +110,12 @@ dbTest('concurrent exact materialization requests enqueue one command and no san
   expect(results.map((result) => result.status)).toEqual(['in_progress', 'in_progress']);
   expect(results.map((result) => result.queued).sort()).toEqual([0, 1]);
   expect(results.map((result) => result.commandId)).toEqual([commands[0].id, commands[0].id]);
+  expect(saturatedRetry).toEqual({
+    status: 'in_progress',
+    queued: 0,
+    hostId: HOST_ID,
+    commandId: commands[0].id,
+  });
   expect(waits).toEqual([{ commandId: commands[0].id, timeoutMs: 15_000, pollMs: 500 }]);
   expect(sandboxCount.count).toBe(0);
 });

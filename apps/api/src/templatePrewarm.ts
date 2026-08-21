@@ -66,10 +66,31 @@ type Row = {
 
 type ExactRow = Row & {
   has_rootfs: boolean;
-  materialize_command_id: string | null;
   host_inflight: boolean;
   s3_configured: boolean;
 };
+
+type ActiveMaterializationRow = {
+  command_id: string;
+  host_id: string;
+};
+
+async function activeTemplateMaterialization(
+  dbOrTx: typeof db | any,
+  templateId: string,
+): Promise<ActiveMaterializationRow | null> {
+  const rows = await dbOrTx.execute(sql`
+    SELECT ${hostCommands.id} AS command_id,
+           ${hostCommands.hostId} AS host_id
+      FROM ${hostCommands}
+     WHERE ${hostCommands.op} = 'template.materialize'
+       AND ${hostCommands.payload}->>'templateId' = ${templateId}
+       AND ${hostCommands.status} IN ('pending', 'running', 'in_progress')
+     ORDER BY ${hostCommands.createdAt} DESC
+     LIMIT 1
+  `) as ActiveMaterializationRow[];
+  return rows[0] ?? null;
+}
 
 export type TemplateMaterializationTarget = {
   cpu?: number;
@@ -107,6 +128,18 @@ export async function requestTemplateMaterialization(
 
   const decision = await db.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`template-materialize:${templateId}`}))`);
+
+    // Reuse the exact command even if its host became saturated after enqueue.
+    // Eligibility applies to a NEW command, not to already-running disk work.
+    const active = await activeTemplateMaterialization(tx, templateId);
+    if (active) {
+      return {
+        kind: 'wait',
+        hostId: active.host_id,
+        commandId: active.command_id,
+        queued: 0,
+      } as const;
+    }
 
     // Keep presence expansion linear in host count. A correlated expansion here
     // reintroduces the 72x query regression documented in prewarmTemplates().
@@ -165,15 +198,6 @@ export async function requestTemplateMaterialization(
                )
                OR ${recentTemplateMaterialization(templateId, sql`rh.metadata`)}
              ) AS has_rootfs,
-             (
-               SELECT c.id FROM ${hostCommands} c
-                WHERE c.host_id = rh.id
-                  AND c.op = 'template.materialize'
-                  AND c.payload->>'templateId' = target.id
-                  AND c.status IN ('pending', 'running', 'in_progress')
-                ORDER BY c.created_at DESC
-                LIMIT 1
-             ) AS materialize_command_id,
              EXISTS (
                SELECT 1 FROM ${hostCommands} c
                 WHERE c.host_id = rh.id
@@ -191,7 +215,7 @@ export async function requestTemplateMaterialization(
               AND c.error_message ILIKE '%unknown op%'
               AND c.created_at > NOW() - INTERVAL '2 hours'
          )
-       ORDER BY has_rootfs DESC, materialize_command_id NULLS LAST,
+       ORDER BY has_rootfs DESC,
                 (SELECT count(*) FROM ${hostCommands} depth
                   WHERE depth.host_id = rh.id
                     AND depth.status IN ('pending', 'in_progress')) ASC
@@ -201,16 +225,6 @@ export async function requestTemplateMaterialization(
     if (present) {
       return { kind: 'ready', hostId: present.host_id } as const;
     }
-    const active = rows.find((row) => row.materialize_command_id);
-    if (active?.materialize_command_id) {
-      return {
-        kind: 'wait',
-        hostId: active.host_id,
-        commandId: active.materialize_command_id,
-        queued: 0,
-      } as const;
-    }
-
     const candidate = rows.find((row) => !row.host_inflight && row.s3_configured);
     if (!candidate) return { kind: 'unavailable' } as const;
 
@@ -437,6 +451,7 @@ export async function prewarmTemplates(): Promise<void> {
         // recurring scan can observe the same missing rootfs before either one
         // inserts a command. The shared exact-template lock closes that race.
         await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`template-materialize:${r.template_id}`}))`);
+        if (await activeTemplateMaterialization(tx, r.template_id)) return null;
         const check = await tx.execute(sql`
           SELECT (
             h.state <> 'ready'

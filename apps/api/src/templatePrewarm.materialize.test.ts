@@ -12,6 +12,7 @@ const state = {
   waitResult: { status: 'done', errorMessage: null } as any,
   recurringRows: [] as any[],
   recheckRows: [{ skip: false }] as any[],
+  activeRows: [] as any[],
 };
 
 const dialect = new PgDialect();
@@ -31,6 +32,10 @@ const tx = {
     if (text.includes('AS skip')) {
       state.events.push('recheck');
       return state.recheckRows;
+    }
+    if (text.includes('command_id') && text.includes('template.materialize')) {
+      state.events.push('active');
+      return state.activeRows;
     }
     state.events.push('select');
     return state.rows;
@@ -82,7 +87,6 @@ const MISSING_ROW = {
   total_size_bytes: '21474836480',
   dir: 'org_owner__kortix-exact',
   has_rootfs: false,
-  materialize_command_id: null,
   host_inflight: false,
   s3_configured: true,
 };
@@ -109,6 +113,7 @@ beforeEach(() => {
   state.waitResult = { status: 'done', errorMessage: null };
   state.recurringRows = [];
   state.recheckRows = [{ skip: false }];
+  state.activeRows = [];
 });
 
 test('queues one exact materialization atomically and wakes only after commit', async () => {
@@ -138,7 +143,9 @@ test('queues one exact materialization atomically and wakes only after commit', 
     },
     tx,
   });
-  expect(state.events).toEqual(['tx-start', 'lock', 'select', 'enqueue', 'tx-commit', 'wake', 'wait']);
+  expect(state.events).toEqual([
+    'tx-start', 'lock', 'active', 'select', 'enqueue', 'tx-commit', 'wake', 'wait',
+  ]);
   expect(state.wakes).toEqual(['host_fast']);
   expect(state.queries[0]).toContain('pg_advisory_xact_lock');
 });
@@ -154,21 +161,18 @@ test('an existing rootfs is ready and enqueues no command', async () => {
 });
 
 test('an exact in-flight command makes repeated requests idempotent', async () => {
-  state.rows = [{
-    ...MISSING_ROW,
-    materialize_command_id: 'cmd_existing',
-    host_inflight: true,
-  }];
+  state.activeRows = [{ command_id: 'cmd_existing', host_id: 'host_now_saturated' }];
   state.waitCommandId = 'cmd_existing';
   state.waitResult = null;
 
   expect(await request()).toEqual({
     status: 'in_progress',
     queued: 0,
-    hostId: 'host_fast',
+    hostId: 'host_now_saturated',
     commandId: 'cmd_existing',
   });
   expect(state.commands).toHaveLength(0);
+  expect(state.events).toEqual(['tx-start', 'lock', 'active', 'tx-commit']);
 });
 
 test('a bounded wait timeout leaves a newly queued command in progress', async () => {
@@ -209,7 +213,7 @@ test('the exact selector keeps the linear presence CTE and S3-capable host gate'
   state.rows = [{ ...MISSING_ROW, has_rootfs: true }];
   await request();
 
-  const query = state.queries[1];
+  const query = state.queries.find((text) => text.includes('ready_hosts AS MATERIALIZED')) ?? '';
   expect(query).toContain('ready_hosts AS MATERIALIZED');
   expect(query).toContain('presence AS MATERIALIZED');
   expect(query).toContain('target AS MATERIALIZED');
@@ -230,7 +234,7 @@ test('recurring and on-demand materialization share one advisory lock', async ()
   expect(state.commands).toHaveLength(1);
   expect(state.commands[0].tx).toBe(tx);
   expect(state.events).toEqual([
-    'scan', 'tx-start', 'lock', 'recheck', 'enqueue', 'tx-commit', 'wake',
+    'scan', 'tx-start', 'lock', 'active', 'recheck', 'enqueue', 'tx-commit', 'wake',
   ]);
   expect(state.queries.filter((query) => query.includes('pg_advisory_xact_lock'))).toHaveLength(1);
 });
@@ -243,4 +247,15 @@ test('recurring prewarm recheck skips work won during the selector race', async 
 
   expect(state.commands).toHaveLength(0);
   expect(state.wakes).toHaveLength(0);
+});
+
+test('recurring prewarm reuses an exact command already running on another host', async () => {
+  state.recurringRows = [{ ...MISSING_ROW }];
+  state.activeRows = [{ command_id: 'cmd_other_host', host_id: 'host_other' }];
+
+  await prewarmTemplates();
+
+  expect(state.commands).toHaveLength(0);
+  expect(state.wakes).toHaveLength(0);
+  expect(state.events).toEqual(['scan', 'tx-start', 'lock', 'active', 'tx-commit']);
 });
