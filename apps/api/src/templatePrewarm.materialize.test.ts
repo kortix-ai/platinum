@@ -215,21 +215,31 @@ test('a busy or absent fleet reports unavailable instead of silently accepting n
   expect(state.commands).toHaveLength(0);
 });
 
-test('the exact selector keeps the linear presence CTE and S3-capable host gate', async () => {
+test('the exact selector trusts only a recent exact-generation marker and keeps host gates', async () => {
   state.rows = [{ ...MISSING_ROW, has_rootfs: true }];
   await request();
 
   const query = state.queries.find((text) => text.includes('ready_hosts AS MATERIALIZED')) ?? '';
   expect(query).toContain('ready_hosts AS MATERIALIZED');
-  expect(query).toContain('presence AS MATERIALIZED');
   expect(query).toContain('target AS MATERIALIZED');
-  expect((query.match(/jsonb_array_elements/g) ?? []).length).toBe(1);
   expect(query).toContain("metadata->>'s3Configured'");
   expect(query).toContain('cpu_total');
   expect(query).toContain('ram_total_mb');
   expect(query).toContain('disk_total_gb');
   expect(query).toContain("recentMaterialization");
+  expect(query).not.toContain('templatePresence');
+  expect(query).not.toContain('jsonb_array_elements');
   expect(query).not.toContain('finished_at > NOW()');
+});
+
+test('the recurring selector still uses rootfs directory presence', async () => {
+  await prewarmTemplates();
+
+  const query = state.queries.find((text) => text.includes('hot AS MATERIALIZED')) ?? '';
+  expect(query).toContain('presence AS MATERIALIZED');
+  expect(query).toContain("metadata->'templatePresence'->'templates'");
+  expect((query.match(/jsonb_array_elements/g) ?? []).length).toBe(1);
+  expect(query).toContain('p.host_id = rh.id AND p.dir = hot.dir');
 });
 
 test('recurring and on-demand materialization share one advisory lock', async () => {

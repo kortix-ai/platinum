@@ -181,6 +181,68 @@ dbTest('a pending command on a lost or stale host cannot wedge the template', as
   }
 });
 
+dbTest('same rootfs directory without a recent exact template marker queues materialization', async () => {
+  await pg!`
+    UPDATE hosts
+       SET metadata = metadata || ${pg!.json({
+         templatePresence: {
+           templates: [{
+             name: TEMPLATE_NAME,
+             hasRootfs: true,
+             sizeBytes: TOTAL_SIZE_BYTES,
+           }],
+         },
+       })}
+     WHERE id = ${HOST_ID}
+  `;
+
+  const result = await requestTemplateMaterialization(TEMPLATE_ID, {
+    cpu: TARGET_CPU,
+    ramMb: 512,
+    diskGb: 2,
+    datacenters: [REGION],
+  }, async () => null);
+  const commands = await pg!`
+    SELECT id, host_id, payload
+      FROM host_commands
+     WHERE op = 'template.materialize'
+       AND payload->>'templateId' = ${TEMPLATE_ID}
+  `;
+
+  expect(result.status).toBe('in_progress');
+  expect(result.queued).toBe(1);
+  expect(result.hostId).toBe(HOST_ID);
+  expect(commands).toHaveLength(1);
+  expect(commands[0].host_id).toBe(HOST_ID);
+  expect(commands[0].payload.templateId).toBe(TEMPLATE_ID);
+});
+
+dbTest('a recent exact template marker returns ready without duplicate work', async () => {
+  await pg!`
+    UPDATE hosts
+       SET metadata = metadata || ${pg!.json({
+         recentMaterializations: { [TEMPLATE_ID]: Date.now() },
+       })}
+     WHERE id = ${HOST_ID}
+  `;
+
+  const result = await requestTemplateMaterialization(TEMPLATE_ID, {
+    cpu: TARGET_CPU,
+    ramMb: 512,
+    diskGb: 2,
+    datacenters: [REGION],
+  }, async () => { throw new Error('exact ready work must not wait'); });
+  const commands = await pg!`
+    SELECT id
+      FROM host_commands
+     WHERE op = 'template.materialize'
+       AND payload->>'templateId' = ${TEMPLATE_ID}
+  `;
+
+  expect(result).toEqual({ status: 'ready', queued: 0, hostId: HOST_ID });
+  expect(commands).toHaveLength(0);
+});
+
 dbTest('concurrent exact materialization requests enqueue one command and no sandbox', async () => {
   const waits: Array<{ commandId: string; timeoutMs: number; pollMs: number | undefined }> = [];
   const wait = async (commandId: string, timeoutMs: number, pollMs?: number) => {

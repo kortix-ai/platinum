@@ -171,8 +171,10 @@ export async function requestTemplateMaterialization(
       } as const;
     }
 
-    // Keep presence expansion linear in host count. A correlated expansion here
-    // reintroduces the 72x query regression documented in prewarmTemplates().
+    // The on-demand endpoint targets one immutable template generation. A
+    // directory-presence marker is insufficient because multiple generations
+    // can share rootfs_path. Only the exact, recent completion marker proves
+    // that this generation passed host-side manifest verification.
     const rows = await tx.execute(sql`
       WITH ready_hosts AS MATERIALIZED (
         SELECT ${hosts.id} AS id, ${hosts.metadata} AS metadata
@@ -188,15 +190,6 @@ export async function requestTemplateMaterialization(
            AND ${datacenters
              ? sql`${hosts.region} = ANY(ARRAY[${sql.join(datacenters.map((dc) => sql`${dc}`), sql`, `)}]::text[])`
              : sql`true`}
-      ),
-      presence AS MATERIALIZED (
-        SELECT rh.id AS host_id, e.value->>'name' AS dir
-          FROM ready_hosts rh
-          CROSS JOIN LATERAL jsonb_array_elements(
-                 CASE WHEN jsonb_typeof(rh.metadata->'templatePresence'->'templates') = 'array'
-                      THEN rh.metadata->'templatePresence'->'templates'
-                      ELSE '[]'::jsonb END) e
-         WHERE COALESCE((e.value->>'hasRootfs')::boolean, false)
       ),
       target AS MATERIALIZED (
         SELECT t.id, t.rootfs_path, t.manifest_s3_key, t.manifest_s3_bucket,
@@ -221,13 +214,7 @@ export async function requestTemplateMaterialization(
       SELECT rh.id AS host_id, target.id AS template_id, target.rootfs_path,
              target.manifest_s3_key, target.manifest_s3_bucket,
              target.total_size_bytes, target.dir,
-             (
-               EXISTS (
-                 SELECT 1 FROM presence p
-                  WHERE p.host_id = rh.id AND p.dir = target.dir
-               )
-               OR ${recentTemplateMaterialization(templateId, sql`rh.metadata`)}
-             ) AS has_rootfs,
+             ${recentTemplateMaterialization(templateId, sql`rh.metadata`)} AS has_rootfs,
              EXISTS (
                SELECT 1 FROM ${hostCommands} c
                 WHERE c.host_id = rh.id
