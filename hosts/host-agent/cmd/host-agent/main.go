@@ -4154,7 +4154,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// broken on this host — still pages, which is why this call site exists
 		// (the 2026-07-21 archive storm festered invisibly without it).
 		if !isTenantBuildInputFault(c.Op, errMsg, result) && !isDeferredNotFailed(c.Op, errMsg) &&
-			!isSelfHealingCaptureRefusal(c.Op, errMsg) {
+			!isSelfHealingCaptureRefusal(c.Op, errMsg) && !isSubjectGoneFailure(c.Op, errMsg) {
 			captureErr(fmt.Errorf("host-command %s failed: %s", c.Op, errMsg), "host-command",
 				map[string]string{"op": c.Op, "commandId": c.ID})
 		}

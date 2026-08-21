@@ -43,6 +43,23 @@ func isDeferredNotFailed(op, errMsg string) bool {
 	return op == "sandbox.delete" && strings.Contains(errMsg, "deferred: another command is still executing")
 }
 
+// isSubjectGoneFailure mirrors the CP's isBenignCommandFailure backup arm: a
+// scheduled background copy whose sandbox was stopped or deleted between
+// enqueue and execution. The host answers "not running on this host", which is
+// the expected end of a sandbox's life, and the CP has filed exactly this as
+// cmd_failed_benign/warn since 2026-08-07 — but the PAGE is raised here, and
+// with no mirror the noisy side kept winning (2026-08-22 00:33: a customer
+// stopped their own box, the queued backup found it gone, an operator was
+// paged for it). Same disagreement-and-mirror shape as isTenantBuildInputFault
+// above. Narrow like the CP's rule: only the background-copy ops a user never
+// waits on; a failed exec or archive still pages.
+func isSubjectGoneFailure(op, errMsg string) bool {
+	if op != "sandbox.backup" && op != "sandbox.egress_policy" {
+		return false
+	}
+	return strings.Contains(errMsg, "not running on this host")
+}
+
 func isTenantBuildInputFault(op, errMsg string, result any) bool {
 	if !strings.HasPrefix(op, "template.build") {
 		return false
