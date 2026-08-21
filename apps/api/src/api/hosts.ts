@@ -34,7 +34,7 @@ import {
   type SecretRow as LeaseSecretRow,
 } from '../orgSecrets/lease';
 import { egressPayload } from './network';
-import { waitForWork, waitsDisabled } from '../commandWake';
+import { waitForWork, waitsDisabled, wakeHost } from '../commandWake';
 
 import { keyringConfigured, openSecret } from '../orgSecrets/crypto';
 import { regionalCacheConfigForHost } from '../cacheTopology';
@@ -2082,20 +2082,32 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const willRetry = body.status === 'failed' && !!origCmd
       && attemptsAfter < effMaxAttempts && !buildTerminal;
     if (willRetry) {
+      // The retry gets a FRESH id. The host-agent dedupes deliveries by command
+      // id and keeps each id for 30s AFTER completion (inflightCmds grace), and
+      // its receipt-ack covers swallowed duplicates too. A retry re-queued
+      // under the SAME id was therefore redelivered inside that grace window,
+      // silently dropped, and acked — leaving the row in_progress+acked with
+      // nobody executing it, until the 10-minute build-stall reaper failed the
+      // template (prod 2026-08-21, cmd_01M0J1TMN76478RMMCCQ1ZG6NH). A new id
+      // makes the retry a genuinely new delivery; a stale ack or duplicate
+      // complete for the old id then matches nothing, which is the safe no-op.
+      const retryId = `cmd_${ulid()}`;
       await db.update(hostCommands).set({
+        id: retryId,
         status: 'pending',
         pickedAt: null,
         ackedAt: null,   // fresh delivery cycle — the retry must be re-acked
         attempts: attemptsAfter,
         errorMessage: body.errorMessage,
       }).where(and(eq(hostCommands.id, body.commandId), eq(hostCommands.hostId, hostId)));
-      console.log(`[hosts] auto-retry cmd ${body.commandId} op=${origCmd!.op} attempt=${attemptsAfter}/${effMaxAttempts} reason=${body.errorMessage}`);
+      wakeHost(hostId);
+      console.log(`[hosts] auto-retry cmd ${body.commandId} → ${retryId} op=${origCmd!.op} attempt=${attemptsAfter}/${effMaxAttempts} reason=${body.errorMessage}`);
       if (isBuild) {
         const { recordHostEvent } = await import('../hostEvents');
         recordHostEvent({
           hostId, sandboxId: origCmd!.sandboxId, kind: 'build_retry', severity: 'warn',
           message: `${origCmd!.op}: transient build failure — retry ${attemptsAfter}/${effMaxAttempts}`,
-          context: { commandId: origCmd!.id, op: origCmd!.op, attempt: attemptsAfter, reason: (body.errorMessage ?? '').slice(0, 300) },
+          context: { commandId: retryId, retriedFrom: origCmd!.id, op: origCmd!.op, attempt: attemptsAfter, reason: (body.errorMessage ?? '').slice(0, 300) },
         });
       }
       return c.json({ ok: true, retry: true, attempts: attemptsAfter });

@@ -1,0 +1,155 @@
+// A build auto-retry must be re-queued under a FRESH command id.
+//
+// The host-agent dedupes deliveries by command id (inflightCmds) and keeps each
+// id for 30s AFTER completion, and its receipt-ack covers swallowed duplicates
+// too. A retry re-queued under the SAME id was therefore redelivered inside
+// that grace window, silently dropped, and acked — leaving the row stranded
+// with nobody executing it until the 10-minute build-stall reaper failed the
+// template. Observed on prod 2026-08-21 (cmd_01M0J1TMN76478RMMCCQ1ZG6NH):
+// "auto-retry attempt=1/3" was the last line the build ever logged; the host
+// never ran attempt 2, and the template died 20 minutes later as "stalled".
+//
+// Runs the real route against real Postgres so the asserted thing is the actual
+// UPDATE — the id rotation, and what stays put when the budget is exhausted or
+// the failure is terminal.
+
+import { expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { Hono } from 'hono';
+import type postgres from 'postgres';
+import { dbTest, intPg, DB_READY } from '../test/integration';
+import { makeOrg, makeTemplate, makeHost, makeHostCommand, cleanupOrg } from '../test/factories';
+import { hostsRoute } from './hosts';
+import { BUILD_MAX_ATTEMPTS } from '../buildRetry';
+
+let pg: ReturnType<typeof postgres> | null = null;
+let orgId = '';
+let hostId = '';
+let tplId = '';
+
+let currentAuth: any;
+const app = new Hono<{ Variables: { auth: any } }>();
+app.use('*', async (c, next) => { c.set('auth', currentAuth); await next(); });
+app.route('/', hostsRoute);
+
+const complete = (host: string, body: any) => {
+  currentAuth = { orgId: 'org_admin', apiKeyId: 'k', role: 'host', hostId: host, scopes: ['host:*'] };
+  return app.request(`/${host}/commands/complete`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+};
+
+const cmdRows = async () => pg!`
+  SELECT id, status, attempts, picked_at, acked_at, finished_at, op
+    FROM host_commands WHERE host_id = ${hostId} ORDER BY created_at`;
+
+beforeAll(async () => {
+  if (!DB_READY) return;
+  pg = intPg();
+  orgId = await makeOrg(pg as any);
+  hostId = await makeHost(pg as any, { state: 'ready' });
+});
+
+afterAll(async () => {
+  if (!pg) return;
+  await pg`DELETE FROM host_commands WHERE host_id = ${hostId}`;
+  await pg`DELETE FROM templates WHERE org_id = ${orgId}`;
+  await pg`DELETE FROM hosts WHERE id = ${hostId}`;
+  await cleanupOrg(pg as any, orgId);
+  await pg.end();
+});
+
+beforeEach(async () => {
+  if (!pg) return;
+  await pg`DELETE FROM host_commands WHERE host_id = ${hostId}`;
+  tplId = await makeTemplate(pg as any, { state: 'building' });
+  await pg`UPDATE templates SET org_id = ${orgId} WHERE id = ${tplId}`;
+});
+
+dbTest('transient build failure rotates the command id and re-queues unpicked', async () => {
+  const cmdId = await makeHostCommand(pg as any, { hostId, templateId: tplId }, {
+    op: 'template.build_from_context', status: 'in_progress',
+  });
+  // The host had picked and acked the original delivery — the exact state a
+  // same-id retry gets stuck in.
+  await pg!`UPDATE host_commands SET picked_at = now(), acked_at = now() WHERE id = ${cmdId}`;
+
+  const res = await complete(hostId, {
+    commandId: cmdId, status: 'failed', errorMessage: 'podman build: exit status 1',
+  });
+  expect(res.status).toBe(200);
+  expect(await res.json()).toMatchObject({ ok: true, retry: true, attempts: 1 });
+
+  const rows = await cmdRows();
+  expect(rows.length).toBe(1);
+  const retry = rows[0] as any;
+  // The rotation is the fix: a reused id is a delivery the host has already
+  // seen, swallows, and acks — a fresh id is a new delivery by construction.
+  expect(retry.id).not.toBe(cmdId);
+  expect(retry.id.startsWith('cmd_')).toBe(true);
+  expect(retry.op).toBe('template.build_from_context');
+  expect(retry.status).toBe('pending');
+  expect(retry.attempts).toBe(1);
+  expect(retry.picked_at).toBeNull();
+  expect(retry.acked_at).toBeNull();
+  expect(retry.finished_at).toBeNull();
+});
+
+dbTest('every retry in the budget gets its own id; exhaustion finalizes in place', async () => {
+  let currentId = await makeHostCommand(pg as any, { hostId, templateId: tplId }, {
+    op: 'template.build_from_context', status: 'in_progress',
+  });
+  const seen = new Set<string>([currentId]);
+
+  for (let attempt = 1; attempt < BUILD_MAX_ATTEMPTS; attempt++) {
+    const res = await complete(hostId, {
+      commandId: currentId, status: 'failed', errorMessage: 'podman build: exit status 1',
+    });
+    expect(await res.json()).toMatchObject({ retry: true, attempts: attempt });
+    const [row] = (await cmdRows()) as any[];
+    expect(seen.has(row.id)).toBe(false);
+    seen.add(row.id);
+    currentId = row.id;
+  }
+
+  // Budget spent: the final failure finalizes under the id it ran as.
+  const res = await complete(hostId, {
+    commandId: currentId, status: 'failed', errorMessage: 'podman build: exit status 1',
+  });
+  const body = (await res.json()) as any;
+  expect(body.retry).toBeUndefined();
+  const [row] = (await cmdRows()) as any[];
+  expect(row.id).toBe(currentId);
+  expect(row.status).toBe('failed');
+  expect(row.finished_at).not.toBeNull();
+});
+
+dbTest('terminal failure does not rotate — it finalizes under the original id', async () => {
+  const cmdId = await makeHostCommand(pg as any, { hostId, templateId: tplId }, {
+    op: 'template.build_from_context', status: 'in_progress',
+  });
+  const res = await complete(hostId, {
+    commandId: cmdId, status: 'failed', errorMessage: 'no space left on device',
+  });
+  const body = (await res.json()) as any;
+  expect(body.retry).toBeUndefined();
+  const [row] = (await cmdRows()) as any[];
+  expect(row.id).toBe(cmdId);
+  expect(row.status).toBe('failed');
+});
+
+dbTest('a stale duplicate complete for the ROTATED-AWAY id is a harmless no-op', async () => {
+  const cmdId = await makeHostCommand(pg as any, { hostId, templateId: tplId }, {
+    op: 'template.build_from_context', status: 'in_progress',
+  });
+  await complete(hostId, { commandId: cmdId, status: 'failed', errorMessage: 'podman build: exit status 1' });
+  const [retry] = (await cmdRows()) as any[];
+
+  // A duplicate completion for the old id (e.g. a second in-flight report from
+  // the host) must not touch the re-queued retry row.
+  const res = await complete(hostId, { commandId: cmdId, status: 'failed', errorMessage: 'podman build: exit status 1' });
+  expect(res.status).toBe(200);
+  const [after] = (await cmdRows()) as any[];
+  expect(after.id).toBe(retry.id);
+  expect(after.status).toBe('pending');
+  expect(after.attempts).toBe(retry.attempts);
+});
