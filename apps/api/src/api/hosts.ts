@@ -10,7 +10,7 @@ import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { isKnownDatacenter, isPublicRegion } from '../regions';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure } from '../buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTerminalBackupIntegrityFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames } from '../seedBaker';
 import { sha256Hex, b32 } from '../crypto';
@@ -2077,10 +2077,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const isBuild = isBuildOp(origCmd?.op);
     const buildTerminal = isBuild && body.status === 'failed'
       && isTerminalBuildFailure(body.errorMessage, (body.result as any)?.buildLogs);
+    const backupIntegrityTerminal = body.status === 'failed'
+      && isTerminalBackupIntegrityFailure(origCmd?.op, body.errorMessage);
     const effMaxAttempts = isBuild ? BUILD_MAX_ATTEMPTS : (origCmd?.maxAttempts ?? 1);
     const attemptsAfter = (origCmd?.attempts ?? 0) + 1;
     const willRetry = body.status === 'failed' && !!origCmd
-      && attemptsAfter < effMaxAttempts && !buildTerminal;
+      && attemptsAfter < effMaxAttempts && !buildTerminal && !backupIntegrityTerminal;
     if (willRetry) {
       // The retry gets a FRESH id. The host-agent dedupes deliveries by command
       // id and keeps each id for 30s AFTER completion (inflightCmds grace), and

@@ -288,6 +288,18 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   return /not running on this host|no api\.sock|sandbox .* not running/.test(msg);
 }
 
+// A structural e2fsck finding or a missing guest freeze means this live capture
+// is unsafe, not that transport was transient. Retrying it immediately just
+// burns the retry budget and hides the one actionable alert in a command storm.
+// Keep this exact to the host's durable prefixes: upload, S3, and ordinary fsck
+// operational failures still retry.
+export function isTerminalBackupIntegrityFailure(op?: string | null, errorMessage?: string | null): boolean {
+  if (op !== 'sandbox.backup') return false;
+  const msg = errorMessage ?? '';
+  return /^backup rootfs integrity gate: refusing to upload .*e2fsck corrected structural damage:/i.test(msg)
+    || /^backup consistency gate: fs_freeze unavailable:/i.test(msg);
+}
+
 // What a template's build_logs column must contain after a build COMPLETES.
 //
 // `templates` has no error_message column, so build_logs is the ONLY channel the

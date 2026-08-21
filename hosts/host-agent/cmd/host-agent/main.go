@@ -2916,7 +2916,8 @@ func handle(ctx context.Context, c hostCommand) {
 		t0 := time.Now()
 		var tFreeze time.Time
 		froze := false
-		cpOut, _, _, cpErr := runReflinkAdmitted("backup "+p.SandboxID, true, func() {
+		var freezeErr error
+		cpOut, _, _, cpErr := runReflinkAdmitted("backup "+p.SandboxID, true, func() error {
 			// Measured from BEFORE the request goes out: the guest's own deadline
 			// starts later than this, so held < freezeHoldMs proves the watchdog
 			// had not fired. The other direction would be a guess.
@@ -2924,22 +2925,13 @@ func handle(ctx context.Context, c hostCommand) {
 			if ferr := guestSendRaw(p.SandboxID, map[string]any{
 				"op": "fs_freeze", "freeze_timeout_ms": freezeHoldMs,
 			}, 5*time.Second); ferr != nil {
-				// Old guests answer "unknown op" and land here, which is the
-				// rollout path: the backup proceeds exactly as it did before.
-				//
-				// if/else rather than an early return, deliberately: this closure
-				// runs inside the backupPauseGate's held window, and
-				// TestGateIsReleasedOnEveryExit forbids any `return` in there —
-				// a guard that caught a real slot leak by mutation testing. It
-				// cannot tell a closure's return from the handler's, and the
-				// answer to that is to not write one, not to teach the guard
-				// about closures.
-				log.Printf("[backup] %s: fs_freeze FAILED (%v) — cloning without a freeze; this image "+
-					"is only as consistent as the moment it happens to be taken at, and may need an "+
-					"fsck repair on restore", p.SandboxID, ferr)
-			} else {
-				froze = true
+				freezeErr = fmt.Errorf("backup consistency gate: fs_freeze unavailable: %w", ferr)
+				log.Printf("[backup] %s: fs_freeze FAILED (%v) — refusing an unfrozen live capture; "+
+					"upgrade or restart this guest before its next backup", p.SandboxID, ferr)
+				return freezeErr
 			}
+			froze = true
+			return nil
 		}, "cp", "--reflink=always", liveRootfs, stagingRootfs)
 		freezeHeldMs := int64(0)
 		freezeExpired := false
@@ -2959,6 +2951,18 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 		var fsck fsckOutcome
 		var ferr error
+		if freezeErr != nil {
+			// Failed commands need these diagnostics too. Keeping them only on a
+			// successful upload made an old in-VM agent indistinguishable from a
+			// clean capture in the control plane, and forced journal archaeology.
+			result = map[string]any{
+				"ok":            false,
+				"noFlush":       noFlush,
+				"noFreeze":      true,
+				"freezeExpired": false,
+				"freezeHeldMs":  0,
+			}
+		}
 		if cpErr == nil {
 			// The clone is offline after cp returns. Keep the backup-only serial
 			// gate through its integrity pass; repairBackupRootfs also admits the
@@ -2966,6 +2970,10 @@ func handle(ctx context.Context, c hostCommand) {
 			fsck, ferr = repairBackupRootfs(stagingRootfs)
 		}
 		<-backupPauseGate
+		if freezeErr != nil {
+			errMsg = freezeErr.Error()
+			break
+		}
 		if errors.Is(cpErr, errReflinkBusy) {
 			// A DIFFERENT DIAGNOSIS from the one below, and they used to read
 			// identically. This host can reflink; it is saturated. The backup is
@@ -4130,7 +4138,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// and only for build ops. Everything else — s3 deadlines, disk-full, podman
 		// broken on this host — still pages, which is why this call site exists
 		// (the 2026-07-21 archive storm festered invisibly without it).
-		if !isTenantBuildInputFault(c.Op, errMsg, result) && !isDeferredNotFailed(c.Op, errMsg) {
+		if !isTenantBuildInputFault(c.Op, errMsg, result) && !isDeferredNotFailed(c.Op, errMsg) && !isBackupIntegrityFailureAlreadyReported(c.Op, errMsg) {
 			captureErr(fmt.Errorf("host-command %s failed: %s", c.Op, errMsg), "host-command",
 				map[string]string{"op": c.Op, "commandId": c.ID})
 		}

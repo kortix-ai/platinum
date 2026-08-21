@@ -79,6 +79,13 @@ const HOST_LOST_GRACE_MS = 10 * 60 * 1000;
 // first copy is a durability floor, so it is deliberately not the same number.
 export const FIRST_BACKUP_AFTER_MIN = 3;
 
+// A structural e2fsck rejection is evidence that a particular live capture was
+// unsafe to upload. Give the guest a bounded quiet period before trying again:
+// this prevents a 10-second reconciliation loop from producing dozens of
+// identical failed backups, while never permanently excluding the sandbox from
+// protection if the inconsistent live capture settles.
+export const BACKUP_INTEGRITY_RETRY_COOLDOWN_MIN = 5;
+
 // How many backups may be IN FLIGHT on one host before this cycle stops adding
 // more. Equal to the host-agent's archiveGate capacity (hosts/host-agent/cmd/
 // host-agent/buildio.go), which is the number the host can actually RUN at once
@@ -192,6 +199,17 @@ export async function claimDueBackups(): Promise<{ id: string; host_id: string }
        WHERE state = 'running'
          AND backup_interval_min > 0
          AND NOT EXISTS (SELECT 1 FROM live l WHERE l.sandbox_id = s.id)
+         AND NOT EXISTS (
+           SELECT 1 FROM ${hostCommands} f
+            WHERE f.sandbox_id = s.id
+              AND f.op = 'sandbox.backup'
+              AND f.status = 'failed'
+              AND f.finished_at > NOW() - make_interval(mins => ${BACKUP_INTEGRITY_RETRY_COOLDOWN_MIN})
+              AND (
+                f.error_message ILIKE 'backup rootfs integrity gate: refusing to upload% e2fsck corrected structural damage:%'
+                OR f.error_message ILIKE 'backup consistency gate: fs_freeze unavailable:%'
+              )
+         )
          AND host_id IS NOT NULL
          AND COALESCE((SELECT n FROM inflight i WHERE i.host_id = s.host_id), 0)
              < ${BACKUP_INFLIGHT_PER_HOST}

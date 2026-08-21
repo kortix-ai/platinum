@@ -6,7 +6,7 @@
 // customer-visible build-failure rate returns; these assertions catch that.
 
 import { test, expect, describe } from 'bun:test';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion, TERMINAL_BUILD_PATTERNS, isTenantBuildFault, TENANT_RUN_STEP_FAILURE , isBenignCommandFailure } from './buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTerminalBackupIntegrityFailure, buildLogsForCompletion, TERMINAL_BUILD_PATTERNS, isTenantBuildFault, TENANT_RUN_STEP_FAILURE , isBenignCommandFailure } from './buildRetry';
 
 test('build retry budget is >1 (never silently reverts to no-retry)', () => {
   expect(BUILD_MAX_ATTEMPTS).toBeGreaterThan(1);
@@ -17,6 +17,21 @@ test('isBuildOp matches only podman image builds', () => {
     expect(isBuildOp(op)).toBe(true);
   for (const op of ['template.patch', 'template.build_cancel', 'template.chunkify', 'sandbox.create', 'sandbox.exec', undefined, null, ''])
     expect(isBuildOp(op as any)).toBe(false);
+});
+
+describe('structural backup integrity failures', () => {
+  const STRUCTURAL = 'backup rootfs integrity gate: refusing to upload /var/platinum/data/backups/sbx_x.rootfs.ext4: '
+    + 'e2fsck corrected structural damage: Deleted inode 5202 has zero dtime.';
+
+	test('do not burn the retry budget on the same unsafe capture', () => {
+		expect(isTerminalBackupIntegrityFailure('sandbox.backup', STRUCTURAL)).toBe(true);
+		expect(isTerminalBackupIntegrityFailure('sandbox.backup', 'backup consistency gate: fs_freeze unavailable: guest err: unknown op: fs_freeze')).toBe(true);
+  });
+
+  test('is fail-closed for another op and real backup transport failures', () => {
+    expect(isTerminalBackupIntegrityFailure('sandbox.archive', STRUCTURAL)).toBe(false);
+    expect(isTerminalBackupIntegrityFailure('sandbox.backup', 'backup s3 upload: context deadline exceeded')).toBe(false);
+  });
 });
 
 // ── TRANSIENT (must RETRY) — the ~90% that succeed on a rerun ────────────────────────

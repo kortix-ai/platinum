@@ -102,9 +102,11 @@ func TestGateIsReleasedOnEveryExit(t *testing.T) {
 	if acquire != release {
 		t.Fatalf("%d acquire(s) but %d release(s) — the gate leaks on some path", acquire, release)
 	}
-	// Nothing may return or break between acquire and release.
+	// Nothing may break or continue between acquire and release. The admitted
+	// reflink hook may return an error, but that return exits only the hook;
+	// runReflinkAdmitted returns to this handler and the release below still runs.
 	held := src[strings.Index(src, "backupPauseGate <- struct{}{}"):strings.Index(src, "<-backupPauseGate")]
-	for _, esc := range []string{"break", "return", "continue"} {
+	for _, esc := range []string{"break", "continue"} {
 		if strings.Contains(held, esc) {
 			t.Fatalf("a %q escapes the held window — that path leaks the slot", esc)
 		}

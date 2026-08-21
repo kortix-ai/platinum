@@ -45,7 +45,7 @@ import { join } from 'node:path';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeHost, makeTemplate, makeSandbox, makeHostCommand, cleanupOrg } from './test/factories';
-import { claimDueBackups } from './reconciler';
+import { BACKUP_INTEGRITY_RETRY_COOLDOWN_MIN, claimDueBackups } from './reconciler';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let orgId = '';
@@ -259,6 +259,44 @@ describe('the healer is the claim itself — idempotent, and it skips live work'
     const pool    = await wedgedSbx(h4); await pg!`UPDATE sandboxes SET metadata = ${pg!.json({ pool: 'true' })} WHERE id = ${pool}`;
     const got = await claim();
     for (const id of [stopped, deleted, optOut, pool]) expect(got).not.toContain(id);
+  });
+});
+
+describe('structural backup-integrity failures are retried deliberately, not in a storm', () => {
+	const STRUCTURAL = 'backup rootfs integrity gate: refusing to upload /var/platinum/data/backups/sbx_x.rootfs.ext4: '
+		+ 'e2fsck corrected structural damage: Deleted inode 5202 has zero dtime.';
+	const NO_FREEZE = 'backup consistency gate: fs_freeze unavailable: guest err: unknown op: fs_freeze';
+
+  dbTest('a fresh structural rejection cools the sandbox down without using backup_state as a gate', async () => {
+    const h = await host();
+    const id = await wedgedSbx(h);
+    const cmd = await makeHostCommand(pg!, { hostId: h, sandboxId: id }, {
+      op: 'sandbox.backup', status: 'failed', finishedAt: new Date(),
+	});
+
+	    await pg!`UPDATE host_commands SET error_message = ${STRUCTURAL} WHERE id = ${cmd}`;
+	    expect(await claim()).not.toContain(id);
+	  });
+
+	dbTest('an old guest that cannot freeze is also cooled down instead of making unsafe clone attempts', async () => {
+		const h = await host();
+		const id = await wedgedSbx(h);
+		const cmd = await makeHostCommand(pg!, { hostId: h, sandboxId: id }, {
+			op: 'sandbox.backup', status: 'failed', finishedAt: new Date(),
+		});
+		await pg!`UPDATE host_commands SET error_message = ${NO_FREEZE} WHERE id = ${cmd}`;
+		expect(await claim()).not.toContain(id);
+	});
+
+  dbTest('the cooldown expires, so a corruption alert cannot wedge future backups', async () => {
+    const h = await host();
+    const id = await wedgedSbx(h);
+    const finished = new Date(Date.now() - (BACKUP_INTEGRITY_RETRY_COOLDOWN_MIN + 1) * 60_000);
+    const cmd = await makeHostCommand(pg!, { hostId: h, sandboxId: id }, {
+      op: 'sandbox.backup', status: 'failed', createdAt: finished, finishedAt: finished,
+    });
+    await pg!`UPDATE host_commands SET error_message = ${STRUCTURAL} WHERE id = ${cmd}`;
+    expect(await claim()).toContain(id);
   });
 });
 

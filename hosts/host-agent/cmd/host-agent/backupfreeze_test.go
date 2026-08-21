@@ -23,6 +23,7 @@ package main
 // for minutes and re-create the outage #596 deleted the VM pause to end.
 
 import (
+	"errors"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -36,13 +37,14 @@ func TestRunReflinkAdmittedFiresAfterTheGateAndBeforeTheCopy(t *testing.T) {
 	// `sh -c` so the command observably runs; the hook must already have fired
 	// by the time it does.
 	marker := t.TempDir() + "/ran"
-	_, _, _, err := runReflinkAdmitted("test-admit", true, func() {
+	_, _, _, err := runReflinkAdmitted("test-admit", true, func() error {
 		admitted.Store(true)
 		order = append(order, "admit")
 		if _, serr := os.Stat(marker); serr == nil {
 			t.Error("onAdmit fired AFTER the copy — the freeze would be taken too late to " +
 				"protect the image it exists for")
 		}
+		return nil
 	}, "sh", "-c", "touch "+marker)
 	if err != nil {
 		t.Fatalf("reflink probe: %v", err)
@@ -56,6 +58,19 @@ func TestRunReflinkAdmittedFiresAfterTheGateAndBeforeTheCopy(t *testing.T) {
 	}
 	if order[0] != "admit" {
 		t.Fatalf("hook ran out of order: %v", order)
+	}
+}
+
+func TestRunReflinkAdmittedDoesNotCopyWhenConsistencyHookFails(t *testing.T) {
+	marker := t.TempDir() + "/ran"
+	_, _, _, err := runReflinkAdmitted("test-reject", true, func() error {
+		return os.ErrPermission
+	}, "sh", "-c", "touch "+marker)
+	if !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("admission failure was lost: %v", err)
+	}
+	if _, serr := os.Stat(marker); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("copy ran after its consistency gate failed: %v", serr)
 	}
 }
 
@@ -142,5 +157,15 @@ func TestTheBackupRecordsWhetherItHeldTheFreeze(t *testing.T) {
 	if !strings.Contains(body, "freezeHoldMs") {
 		t.Fatal("the freeze has no bounded hold — a guest whose host dies mid-backup would never " +
 			"be told to thaw except by its own watchdog")
+	}
+}
+
+func TestBackupRefusesAnUnfrozenLiveCapture(t *testing.T) {
+	body := backupCase(t)
+	if !strings.Contains(body, "backup consistency gate: fs_freeze unavailable") {
+		t.Fatal("an old guest can still produce an unfrozen live backup")
+	}
+	if !strings.Contains(body, `"noFreeze":      true`) {
+		t.Fatal("a rejected unfrozen capture does not persist its diagnostic")
 	}
 }

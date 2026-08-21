@@ -1596,7 +1596,7 @@ func runReflink(what string, background bool, argv ...string) (out []byte, queue
 // the guest would be blocked from writing for all of it, having gained nothing:
 // the image is only at risk during the copy. Nothing else needs the hook, so it
 // stays nil for every other caller and the gate logic has one implementation.
-func runReflinkAdmitted(what string, background bool, onAdmit func(), argv ...string) (out []byte, queuedMs, workMs int64, err error) {
+func runReflinkAdmitted(what string, background bool, onAdmit func() error, argv ...string) (out []byte, queuedMs, workMs int64, err error) {
 	tq := time.Now()
 	if !reflinkGate.acquireWithin(background, reflinkMaxWait) {
 		inUse, bgInUse, fgWaiting := reflinkGate.stats()
@@ -1609,7 +1609,9 @@ func runReflinkAdmitted(what string, background bool, onAdmit func(), argv ...st
 	defer reflinkGate.release(background)
 	queuedMs = time.Since(tq).Milliseconds()
 	if onAdmit != nil {
-		onAdmit()
+		if err := onAdmit(); err != nil {
+			return nil, queuedMs, 0, err
+		}
 	}
 	t0 := time.Now()
 	out, err = exec.Command(argv[0], argv[1:]...).CombinedOutput()

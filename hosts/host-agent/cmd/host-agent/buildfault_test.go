@@ -166,6 +166,28 @@ func TestDeferralSuppressionIsScopedToDelete(t *testing.T) {
 	}
 }
 
+func TestStructuralBackupIntegrityFailureIsReportedOnce(t *testing.T) {
+	msg := "backup rootfs integrity gate: refusing to upload /var/platinum/data/backups/sbx_x.rootfs.ext4: " +
+		"e2fsck corrected structural damage: Deleted inode 5202 has zero dtime."
+	if !isBackupIntegrityFailureAlreadyReported("sandbox.backup", msg) {
+		t.Fatal("the targeted backup-fsck-rejected alert will be duplicated by host-command")
+	}
+}
+
+func TestOnlyTargetedStructuralBackupFailureSkipsGenericAlert(t *testing.T) {
+	structural := "backup rootfs integrity gate: refusing to upload /var/platinum/data/backups/sbx_x.rootfs.ext4: " +
+		"e2fsck corrected structural damage: inode bitmap differences"
+	for _, c := range []struct{ op, msg string }{
+		{"sandbox.archive", structural},
+		{"sandbox.backup", "backup rootfs integrity gate: e2fsck operational failure: exit status 8"},
+		{"sandbox.backup", "backup s3 upload: context deadline exceeded"},
+	} {
+		if isBackupIntegrityFailureAlreadyReported(c.op, c.msg) {
+			t.Fatalf("real or unrelated failure was suppressed: op=%s msg=%q", c.op, c.msg)
+		}
+	}
+}
+
 func TestSourceGuardBothSuppressionsAreWired(t *testing.T) {
 	raw, err := os.ReadFile("main.go")
 	if err != nil {
@@ -184,5 +206,8 @@ func TestSourceGuardBothSuppressionsAreWired(t *testing.T) {
 	}
 	if !strings.Contains(code.String(), "!isTenantBuildInputFault(c.Op, errMsg, result)") {
 		t.Fatal("the tenant-build suppression was lost")
+	}
+	if !strings.Contains(code.String(), "!isBackupIntegrityFailureAlreadyReported(c.Op, errMsg)") {
+		t.Fatal("a structural backup rejection will emit a duplicate host-command alert")
 	}
 }

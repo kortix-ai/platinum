@@ -43,6 +43,19 @@ func isDeferredNotFailed(op, errMsg string) bool {
 	return op == "sandbox.delete" && strings.Contains(errMsg, "deferred: another command is still executing")
 }
 
+// isBackupIntegrityFailureAlreadyReported keeps one structural e2fsck rejection
+// to one alert. The backup handler emits backup-fsck-rejected with the sandbox
+// id and individual findings before it returns this exact command error. The
+// generic host-command reporter runs afterwards and used to emit a second
+// identical error for the same command. Keep the match deliberately narrow:
+// backup transport, reflink, and other fsck failures still use the generic
+// alert path.
+func isBackupIntegrityFailureAlreadyReported(op, errMsg string) bool {
+	return op == "sandbox.backup" &&
+		strings.HasPrefix(errMsg, "backup rootfs integrity gate: refusing to upload ") &&
+		strings.Contains(errMsg, "e2fsck corrected structural damage:")
+}
+
 func isTenantBuildInputFault(op, errMsg string, result any) bool {
 	if !strings.HasPrefix(op, "template.build") {
 		return false
