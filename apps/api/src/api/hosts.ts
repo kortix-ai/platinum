@@ -2079,8 +2079,16 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       && isTerminalBuildFailure(body.errorMessage, (body.result as any)?.buildLogs);
     const effMaxAttempts = isBuild ? BUILD_MAX_ATTEMPTS : (origCmd?.maxAttempts ?? 1);
     const attemptsAfter = (origCmd?.attempts ?? 0) + 1;
+    // A benign failure means the command's subject is already gone (box
+    // stopped/deleted between enqueue and execution) — there is nothing a
+    // retry can do except send the host another no-op and log another failure.
+    // Now that retries actually execute (the 2026-08-21 id-rotation fix), a
+    // benign backup failure burned its whole budget in ~2s, tripling the
+    // cmd_failed noise the benign classifier exists to suppress.
+    const benignFailure = body.status === 'failed'
+      && isBenignCommandFailure(origCmd?.op, body.errorMessage);
     const willRetry = body.status === 'failed' && !!origCmd
-      && attemptsAfter < effMaxAttempts && !buildTerminal;
+      && attemptsAfter < effMaxAttempts && !buildTerminal && !benignFailure;
     if (willRetry) {
       // The retry gets a FRESH id. The host-agent dedupes deliveries by command
       // id and keeps each id for 30s AFTER completion (inflightCmds grace), and

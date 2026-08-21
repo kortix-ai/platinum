@@ -137,6 +137,25 @@ dbTest('terminal failure does not rotate — it finalizes under the original id'
   expect(row.status).toBe('failed');
 });
 
+dbTest('a benign failure (subject already gone) finalizes without burning retries', async () => {
+  // The box stopped between enqueue and execution; the host correctly answers
+  // "not running". Retrying sends the host another no-op — three of them in
+  // ~2s once retries actually execute (2026-08-21). Benign = done, first try.
+  const cmdId = await makeHostCommand(pg as any, { hostId, templateId: null }, {
+    op: 'sandbox.backup', status: 'in_progress', maxAttempts: 3,
+  });
+  const res = await complete(hostId, {
+    commandId: cmdId, status: 'failed',
+    errorMessage: 'sandbox sbx_x not running on this host',
+  });
+  const body = (await res.json()) as any;
+  expect(body.retry).toBeUndefined();
+  const [row] = (await cmdRows()) as any[];
+  expect(row.id).toBe(cmdId);
+  expect(row.status).toBe('failed');
+  expect(row.finished_at).not.toBeNull();
+});
+
 dbTest('a stale duplicate complete for the ROTATED-AWAY id is a harmless no-op', async () => {
   const cmdId = await makeHostCommand(pg as any, { hostId, templateId: tplId }, {
     op: 'template.build_from_context', status: 'in_progress',
