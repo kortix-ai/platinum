@@ -114,11 +114,86 @@ func TestStructuralDamageIsStillReported(t *testing.T) {
 		t.Fatal("the 2026-08-15 signature was classified as benign — the gate now swallows the incident " +
 			"it was built for")
 	}
+	// The zero-dtime and '-'-only bitmap lines are live-capture artefacts
+	// (2026-08-21) and no longer flag; the directory entry pointing at a dead
+	// inode is what no live capture explains, and it must carry the verdict.
 	joined := strings.Join(got, " | ")
-	for _, want := range []string{"Deleted inode 18", "deleted/unused inode", "bitmap differences"} {
-		if !strings.Contains(joined, want) {
-			t.Errorf("structural finding %q was not surfaced; operator gets an alert that names no damage: %q", want, joined)
-		}
+	if !strings.Contains(joined, "deleted/unused inode") {
+		t.Errorf("the dangling directory entry was not surfaced; operator gets an alert that names no damage: %q", joined)
+	}
+}
+
+// PROD 2026-08-21, sbx_01KYCGYMSX…: a guest whose invm-agent predates fs_freeze
+// (every capture unfrozen), backed up under constant write load. Six inodes
+// unlinked-while-open, caught after their orphan processing committed but before
+// the final wipe, plus the bitmap slack of exactly those inodes — byte-identical
+// across clones minutes apart. Refused as "structural damage", it looped
+// reconciler→3 retries→re-queue every ~15s until Better Stack declared a spike.
+// This is the verbatim finding set from that incident and it must stay benign.
+func TestUnfrozenCaptureOrphanWipeIsNotDamage(t *testing.T) {
+	out := `e2fsck 1.47.2 (1-Jan-2025)
+backup.ext4: recovering journal
+Pass 1: Checking inodes, blocks, and sizes
+Deleted inode 5202 has zero dtime.  Fix? yes
+Deleted inode 5205 has zero dtime.  Fix? yes
+Deleted inode 5206 has zero dtime.  Fix? yes
+Deleted inode 656652 has zero dtime.  Fix? yes
+Deleted inode 656683 has zero dtime.  Fix? yes
+Deleted inode 656691 has zero dtime.  Fix? yes
+Pass 5: Checking group summary information
+Block bitmap differences:  -128432 -(128435--163839) -(164481--195714) -2630759 -2630787 -2655889 -(4546560--4552703) -(4759552--4782932)
+Fix? yes
+
+Inode bitmap differences:  -5202 -(5205--5206) -656652 -656683 -656691
+Fix? yes
+
+Free blocks count wrong (124687, counted=123392).
+Fix? yes
+
+backup.ext4: ***** FILE SYSTEM WAS MODIFIED *****
+`
+	if got := structuralFsckFindings(out); len(got) != 0 {
+		t.Fatalf("the 2026-08-21 unfrozen-capture signature was classified as damage %q — this is the "+
+			"endless refuse/retry alert storm on a healthy guest", got)
+	}
+}
+
+// A '+' bitmap entry is a block IN USE that the bitmap lost — data at risk. The
+// freeing direction is a live-capture artefact; the claiming direction never is.
+func TestBitmapDifferenceClaimingABlockStaysStructural(t *testing.T) {
+	out := `e2fsck 1.47.2 (1-Jan-2025)
+Pass 5: Checking group summary information
+Block bitmap differences:  -128432 +(4560896--4562943)
+Fix? yes
+
+img: ***** FILE SYSTEM WAS MODIFIED *****
+`
+	if got := structuralFsckFindings(out); len(got) == 0 {
+		t.Fatal("a '+' bitmap difference was treated as benign — a lost in-use block would upload silently")
+	}
+}
+
+// The 2026-08-21 15:19 shape (sbx_01M0G0Z9…): an actively-appended file caught
+// mid-write leaves multiply-claimed blocks. e2fsck "fixes" it by cloning the
+// blocks into both files, so file CONTENT may be wrong — refuse, and let the
+// next cycle's fresh clone (taken at a different instant) pass instead.
+func TestMultiplyClaimedBlocksStayStructural(t *testing.T) {
+	out := `e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Running additional passes to resolve blocks claimed by more than one inode...
+Pass 1B: Rescanning for multiply-claimed blocks
+Multiply-claimed block(s) in inode 393402: 1384320--1384442
+Multiply-claimed block(s) in inode 393632: 1384320--1384442
+Pass 1C: Scanning directories for inodes with multiply-claimed blocks
+Pass 1D: Reconciling multiply-claimed blocks
+File /home/kortix/.local/state/kortix/opencode-audit-spool.json (inode #393632, mod time Fri Aug 21 15:18:03 2026)
+  has 123 multiply-claimed block(s), shared with 2 file(s):
+Clone multiply-claimed blocks? yes
+
+img: ***** FILE SYSTEM WAS MODIFIED *****
+`
+	if got := structuralFsckFindings(out); len(got) == 0 {
+		t.Fatal("multiply-claimed blocks were treated as benign — a backup with ambiguous file content would upload")
 	}
 }
 

@@ -317,11 +317,6 @@ func repairBackupRootfsWith(ext4Path string, run func(string) (fsckOutcome, erro
 	return first, nil
 }
 
-func reportBackupFsckRepair(sandboxID string, findings []string) {
-	captureErr(fmt.Errorf("backup: rejected reflink capture for %s after e2fsck found structural ext4 damage: %s", sandboxID, strings.Join(findings, " ~ ")),
-		"backup-fsck-rejected", map[string]string{"host": hostID, "sandbox": sandboxID})
-}
-
 // fsckOutcome is what the restore gate has to know about an e2fsck run. The exit
 // code answers "was anything corrected"; only Structural answers "is this image
 // actually damaged", and those are not the same question on a filesystem that
@@ -351,6 +346,20 @@ var benignFsckFix = regexp.MustCompile(`^(` +
 	// artefact of capturing a running filesystem, and it says nothing about the
 	// image's soundness.
 	`|(Clearing|Truncating) orphaned inode \d+` +
+	// The SAME unlink-while-open cleanup, as it appears when the capture caught
+	// the orphan mid-processing: the inode is already deleted (links 0) but its
+	// final wipe had not committed, so pass 1 finishes the job instead of the
+	// orphan-list replay. PROD 2026-08-21, sbx_01KYCGYMSX… (a guest whose invm-
+	// agent predates fs_freeze, so every capture is unfrozen): six such inodes,
+	// byte-identical across clones taken minutes apart, on a perfectly healthy
+	// box — refused every ~15s in an endless reconciler->retry alert storm. A
+	// SCRIBBLED inode (2026-08-15) still refuses: it also leaves a directory
+	// entry pointing at the dead inode, and that line stays structural.
+	`|Deleted inode \d+ has zero dtime\.` +
+	// The bitmap slack those freed inodes leave behind — but ONLY the freeing
+	// direction ('-' entries, anchored to the line end). A '+' entry means a
+	// block in use that the bitmap lost — data at risk — and stays structural.
+	`|(Block|Inode) bitmap differences:(\s+-(\d+|\(\d+--\d+\)))+$` +
 	`)`)
 
 // fsckNoiseLine matches e2fsck's own scaffolding — banners, pass headers, the
@@ -363,12 +372,15 @@ var fsckNoiseLine = regexp.MustCompile(`^(` +
 	`)`)
 
 // structuralFsckFindings returns the correction lines that a live capture does
-// not account for. Empty means every correction was summary-counter bookkeeping.
+// not account for. Empty means every correction was summary-counter bookkeeping
+// or unlink-while-open cleanup.
 //
 // The 2026-08-15 incident shows up here and must keep showing up here: a
-// scribbled inode table produces "Deleted inode N has zero dtime", "Entry 'f5'
-// in /dir1 has deleted/unused inode N" and "Inode bitmap differences", none of
-// which this allowlist matches.
+// scribbled inode table produces "Entry 'f5' in /dir1 has deleted/unused inode
+// N" — a directory entry pointing at a dead inode, which no live capture
+// explains — and that line is what keeps the case structural now that the
+// zero-dtime and '-'-only bitmap lines (which a live capture DOES explain,
+// prod 2026-08-21) are benign.
 func structuralFsckFindings(full string) []string {
 	var found []string
 	for _, line := range strings.Split(full, "\n") {

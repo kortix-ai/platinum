@@ -2957,13 +2957,12 @@ func handle(ctx context.Context, c hostCommand) {
 					"itself part-way through, so this image is NOT known-consistent", p.SandboxID, freezeHoldMs, freezeHeldMs)
 			}
 		}
-		var fsck fsckOutcome
 		var ferr error
 		if cpErr == nil {
 			// The clone is offline after cp returns. Keep the backup-only serial
 			// gate through its integrity pass; repairBackupRootfs also admits the
 			// scan as background work through the shared data-root gate.
-			fsck, ferr = repairBackupRootfs(stagingRootfs)
+			_, ferr = repairBackupRootfs(stagingRootfs)
 		}
 		<-backupPauseGate
 		if errors.Is(cpErr, errReflinkBusy) {
@@ -2980,9 +2979,10 @@ func handle(ctx context.Context, c hostCommand) {
 				"on a reflink-capable filesystem (XFS reflink=1)", liveRootfs, cpErr, strings.TrimSpace(string(cpOut)))
 			break
 		}
-		if len(fsck.Structural) > 0 {
-			reportBackupFsckRepair(p.SandboxID, fsck.Structural)
-		}
+		// A structural refusal reports ONCE, through the command failure below.
+		// This used to ALSO captureErr 'backup-fsck-rejected' here — two error
+		// events per refusal, and on 2026-08-21 the pair fired every reconciler
+		// cycle for one unfreezable guest until Better Stack called it a spike.
 		if ferr != nil {
 			errMsg = fmt.Sprintf("backup rootfs integrity gate: %v", ferr)
 			break
