@@ -4932,13 +4932,17 @@ func releaseDeadVM(sandboxID, who string, epoch uint64) {
 	if !stillTracked {
 		return
 	} // intentional stop/delete already cleaned up
+	// A cold-boot retry is still owned by its create handler. It will publish the
+	// authoritative final result after its remaining attempts, so this child
+	// exit is not yet a terminal failed-start alert.
+	retrying := isBootRetrying(sandboxID)
 	log.Printf("[host-agent] CH for %s died unexpectedly (%s) → publishing failed-start + releasing resources", sandboxID, who)
-	// Surface to Better Stack — NOT journal-only. An unexpected CH death is a failed
-	// VM launch; a SPIKE of them is an outage (2026-07-23: a systemd-rejected launch
-	// property killed EVERY launch and it stayed invisible because this only
-	// log.Printf'd). Individual deaths are rare in steady state, so the rate alerts.
-	captureErr(fmt.Errorf("cloud-hypervisor died unexpectedly for %s (%s) — failed-start", sandboxID, who),
-		"ch-died", map[string]string{"host": hostID, "sandbox": sandboxID})
+	if !retrying {
+		// Surface terminal failures to Better Stack — NOT journal-only. Individual
+		// deaths are rare in steady state, so the rate alerts.
+		captureErr(fmt.Errorf("cloud-hypervisor died unexpectedly for %s (%s) — failed-start", sandboxID, who),
+			"ch-died", map[string]string{"host": hostID, "sandbox": sandboxID})
+	}
 
 	// Mirror stopVM's cleanup so TAP, IP slot, and GPUs return to the pool
 	// even though this wasn't a deliberate stop.
@@ -4967,7 +4971,7 @@ func releaseDeadVM(sandboxID, who string, epoch uint64) {
 	// every attempt stalls). Publishing here would race that update and could
 	// flip a sandbox the retry just recovered to failed-start on the CP. Resource
 	// cleanup above already ran; only the state publish is suppressed.
-	if isBootRetrying(sandboxID) {
+	if retrying {
 		log.Printf("[host-agent] %s CH death during boot-retry — suppressing failed-start publish (handler will finalize)", sandboxID)
 		return
 	}

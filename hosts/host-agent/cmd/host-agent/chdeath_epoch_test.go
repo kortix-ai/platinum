@@ -97,7 +97,7 @@ func TestReleaseDeadVM_UntrackedIsANoOp(t *testing.T) {
 func TestReleaseDeadVM_RetryCheckPrecedesTerminalAlert(t *testing.T) {
 	src := readSource(t, "main.go")
 	fn := src[strings.Index(src, "func releaseDeadVM("):]
-	retry := strings.Index(fn, "if isBootRetrying(sandboxID)")
+	retry := strings.Index(fn, "retrying := isBootRetrying(sandboxID)")
 	alert := strings.Index(fn, "captureErr(fmt.Errorf(\"cloud-hypervisor died unexpectedly")
 	if retry < 0 || alert < 0 {
 		t.Fatalf("releaseDeadVM landmarks missing (retry=%d alert=%d)", retry, alert)
