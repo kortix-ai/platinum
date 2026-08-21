@@ -33,9 +33,63 @@ type Manager struct {
 	closed          bool
 	verifier        func(string, []byte) ([]byte, error)
 	retired         Metrics
+
+	// Producer-path deadness detector. On 2026-08-21 one prod host missed its
+	// private-network VLAN entirely: every producer fill failed instantly, the
+	// L2 cache silently served that host's chunks to nobody, and the only
+	// evidence was a counter in a per-upload log line nobody reads. A path
+	// that is 100% dead while a grant is active is an operator error (a
+	// missing route, a broken pin, a dead node), not background noise — it
+	// alerts ONCE per continuous breakage and re-arms on the first success.
+	// alertFn is captureErr in the host-agent; nil in tests and library use.
+	alertFn             func(error)
+	consecFillErrs      int64
+	producerPathAlerted bool
 }
 
+// producerDeadAfter is how many CONSECUTIVE failed producer fills declare the
+// path dead. One big memory manifest is ~2000 fills, so a fully-broken path
+// crosses this inside its first upload; a healthy path with a few-percent
+// error rate has a success long before 512 and keeps resetting.
+const producerDeadAfter = 512
+
 func NewManager(static *Client) *Manager { return &Manager{static: static} }
+
+// SetAlertFunc installs the callback the producer-deadness detector fires
+// through. Call once at wiring time, before the manager serves traffic.
+func (m *Manager) SetAlertFunc(fn func(error)) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.alertFn = fn
+	m.mu.Unlock()
+}
+
+// noteProducerOutcome feeds the deadness detector. Counting lives here — above
+// the per-endpoint circuits — because suppressed fills (circuit already open)
+// are exactly what a dead path produces after its first window, and they must
+// keep counting toward deadness rather than reset or stall it.
+func (m *Manager) noteProducerOutcome(err error) {
+	var fire func(error)
+	m.mu.Lock()
+	if err == nil {
+		m.consecFillErrs = 0
+		m.producerPathAlerted = false
+	} else {
+		m.consecFillErrs++
+		if m.consecFillErrs >= producerDeadAfter && !m.producerPathAlerted && m.alertFn != nil {
+			m.producerPathAlerted = true
+			fire = m.alertFn
+		}
+	}
+	m.mu.Unlock()
+	if fire != nil {
+		// Fixed text on purpose: the alert text is the Better Stack
+		// fingerprint, so counts and endpoints ride in tags, never here.
+		fire(errors.New("regional cache producer path dead: every fill is failing while a grant is active — this host's chunks are not reaching the L2 cache (check the private-network route to the cache node, then the SPKI pin)"))
+	}
+}
 
 // NewStaticManager creates the explicitly opted-in legacy mode. It can never
 // adopt a CP-issued signed topology, which prevents static fleet credentials
@@ -215,9 +269,13 @@ func (m *Manager) PutProducer(ctx context.Context, sha string, blob []byte) erro
 	c := m.selected()
 	m.mu.RUnlock()
 	if c == nil {
+		// No active grant: the CP turned L2 off for this host. Not a path
+		// failure, so it must not count toward deadness.
 		return ErrDisabled
 	}
-	return c.PutProducer(ctx, sha, blob)
+	err := c.PutProducer(ctx, sha, blob)
+	m.noteProducerOutcome(err)
+	return err
 }
 func (m *Manager) Snapshot() Metrics {
 	if m == nil {

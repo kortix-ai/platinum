@@ -677,6 +677,11 @@ func main() {
 		log.Fatalf("[host-agent] regional cache: invalid configuration: %v", err)
 	}
 	regionalCacheClient.SetVerifier(cas.DecodeVerifyEncodedChunk)
+	// The producer-deadness alarm (2026-08-21: a host missing its private-
+	// network VLAN failed 100% of fills for hours with zero alerts).
+	regionalCacheClient.SetAlertFunc(func(err error) {
+		captureErr(err, "l2-producer-dead", map[string]string{"host": hostID})
+	})
 	defer regionalCacheClient.Close()
 	// NOTE: assigns the package-level regionalCacheHTTPConfig (declared with
 	// var above) — deliberately `=`, not `:=`, so this can't silently
