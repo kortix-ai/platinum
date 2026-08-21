@@ -26,6 +26,18 @@ package main
 // touched). A wrongly pruned image just re-pulls/re-builds on the next request —
 // never data loss. Existing template rootfs.ext4 files and running VMs are never
 // touched here (that's sweepUnusedTemplateRootfs / the reconciler's job).
+//
+// "Unused" is NOT safe against a CONCURRENT build, though. A build's newest
+// intermediate layer is untagged and has no children yet — dangling by the
+// prune's definition — so a prune fired while a neighbour build is mid-step
+// deletes the layer out from under it and the build dies with a bare
+// `podman build: exit status 1` (prod 2026-08-21: three kortix builds ran
+// concurrently, the first to finish pruned 8 images, the slowest died 2s
+// later). So every prune first takes ALL buildGate slots, non-blocking: if any
+// build holds a slot the prune is skipped (the last build to finish, or the
+// hourly GC, prunes once the host is idle), and while a prune does run, a new
+// build queues behind it in acquireBuildSlot exactly like it would behind
+// another build.
 
 import (
 	"context"
@@ -140,7 +152,40 @@ func shouldEvictLayerCache(freePct int64) bool {
 	return freePct >= 0 && freePct < buildCacheEvictPct
 }
 
+// tryAcquireAllBuildSlots takes every buildGate slot without blocking, or takes
+// none. Holding all slots is what makes a prune mutually exclusive with builds:
+// no build can run without a slot, and acquireBuildSlot's normal queueing covers
+// the build that arrives while a prune holds them.
+func tryAcquireAllBuildSlots() bool {
+	for i := 0; i < cap(buildGate); i++ {
+		select {
+		case buildGate <- struct{}{}:
+		default:
+			// A build is in flight — hand back what we took and report busy.
+			for ; i > 0; i-- {
+				<-buildGate
+			}
+			return false
+		}
+	}
+	return true
+}
+
+func releaseAllBuildSlots() {
+	for i := 0; i < cap(buildGate); i++ {
+		<-buildGate
+	}
+}
+
 func podmanImagePrune(aggressive bool) {
+	if !tryAcquireAllBuildSlots() {
+		// A dangling-image prune would delete an in-flight build's newest
+		// intermediate layer (see the header comment). Skip; the last build to
+		// finish — or the hourly GC on an idle host — reclaims the debris.
+		log.Printf("[build-gc] image prune skipped — a build is in flight")
+		return
+	}
+	defer releaseAllBuildSlots()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
