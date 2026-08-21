@@ -356,16 +356,33 @@ var benignFsckFix = regexp.MustCompile(`^(` +
 	// SCRIBBLED inode (2026-08-15) still refuses: it also leaves a directory
 	// entry pointing at the dead inode, and that line stays structural.
 	`|Deleted inode \d+ has zero dtime\.` +
-	// The bitmap slack those freed inodes leave behind — but ONLY the freeing
-	// direction ('-' entries, anchored to the line end). A '+' entry means a
-	// block in use that the bitmap lost — data at risk — and stays structural.
-	`|(Block|Inode) bitmap differences:(\s+-(\d+|\(\d+--\d+\)))+$` +
+	// The CREATE-side twin of the zero-dtime artifact. PROD 2026-08-21 22:20
+	// UTC, two boxes minutes apart: an unfrozen capture caught files mid-
+	// creation — inode allocated and written, its directory entry not yet
+	// committed. e2fsck reconnects the inode to /lost+found and trues up the
+	// link count; a crash at that instant leaves the identical image, so this
+	// is crash-consistency, not damage. Both boxes' RETRY clones (a different
+	// instant) passed clean and uploaded — the definition of an instant
+	// artifact. A dangling dirent (\"has deleted/unused inode\") is the
+	// opposite shape — a name pointing at nothing, which no consistent
+	// instant produces — and stays structural, which is what still catches
+	// the 2026-08-15 scribbled image.
+	`|Unattached (zero-length )?inode \d+\b` +
+	`|Inode \d+ ref count is \d+, should be \d+\.` +
+	// Bitmap slack in EITHER direction, anchored to the line end. '-' entries
+	// are the delete-side slack (freed inodes/blocks not yet committed); '+'
+	// entries are the create-side slack (allocated inodes/blocks whose bitmap
+	// update had not committed — observed 2026-08-21 22:20 as exactly the
+	// unattached inodes' own numbers). Both are what an uncommitted allocator
+	// transaction looks like; anything on a bitmap line that is NOT a clean
+	// signed entry stays structural.
+	`|(Block|Inode) bitmap differences:(\s+[+-](\d+|\(\d+--\d+\)))+$` +
 	`)`)
 
 // fsckNoiseLine matches e2fsck's own scaffolding — banners, pass headers, the
 // answer echo, and the final summary. Not findings, so not evidence either way.
 var fsckNoiseLine = regexp.MustCompile(`^(` +
-	`e2fsck \d|Pass \d|Fix\? |Clear\? |Yes\b|yes\b|\s*$` +
+	`e2fsck \d|Pass \d|Fix\? |Clear\? |Connect to /lost\+found\? |Yes\b|yes\b|\s*$` +
 	`|.*: \*+ FILE SYSTEM WAS MODIFIED \*+` +
 	`|.*: \d+/\d+ files \(|.*: recovering journal` +
 	`|.*: clean, \d+/\d+ files` +

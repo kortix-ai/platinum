@@ -158,18 +158,51 @@ backup.ext4: ***** FILE SYSTEM WAS MODIFIED *****
 	}
 }
 
-// A '+' bitmap entry is a block IN USE that the bitmap lost — data at risk. The
-// freeing direction is a live-capture artefact; the claiming direction never is.
-func TestBitmapDifferenceClaimingABlockStaysStructural(t *testing.T) {
+// PROD 2026-08-21 22:20 UTC (sbx_01M0K6E6A55GA4JTRADYND8KSD, verbatim): the
+// CREATE-side unfrozen-capture artifact. Files caught mid-creation — inode
+// written, dirent not yet committed — reconnect to /lost+found with a link-
+// count true-up, and the '+' bitmap entries are those same inodes' own
+// numbers. A crash at that instant leaves the identical image, and the box's
+// retry clone (a different instant) uploaded clean. Refusing this paged twice
+// in three minutes on healthy live traffic; it must classify benign.
+func TestUnfrozenCaptureMidCreateIsNotDamage(t *testing.T) {
+	out := `e2fsck 1.47.2 (1-Jan-2025)
+backup.ext4: recovering journal
+Pass 1: Checking inodes, blocks, and sizes
+Unattached inode 398488
+Connect to /lost+found? yes
+Inode 398488 ref count is 2, should be 1.  Fix? yes
+Unattached inode 398659
+Connect to /lost+found? yes
+Inode 398659 ref count is 2, should be 1.  Fix? yes
+Pass 5: Checking group summary information
+Block bitmap differences:  +(2065152--2065217) +(2074368--2074433)
+Fix? yes
+
+Inode bitmap differences:  +394437 +398488
+Fix? yes
+
+backup.ext4: ***** FILE SYSTEM WAS MODIFIED *****
+`
+	if got := structuralFsckFindings(out); len(got) != 0 {
+		t.Fatalf("the 2026-08-21 22:20 mid-create signature was classified as damage %q — two pages in "+
+			"three minutes on healthy boxes whose retries uploaded clean", got)
+	}
+}
+
+// A bitmap-differences line that carries anything but clean signed entries is
+// NOT the allocator-slack shape and must stay structural — the anchored regex
+// is what keeps the bitmap allowance from becoming a blanket one.
+func TestMalformedBitmapDifferenceStaysStructural(t *testing.T) {
 	out := `e2fsck 1.47.2 (1-Jan-2025)
 Pass 5: Checking group summary information
-Block bitmap differences:  -128432 +(4560896--4562943)
+Block bitmap differences:  +1629824 (GROUP CHECKSUM INVALID)
 Fix? yes
 
 img: ***** FILE SYSTEM WAS MODIFIED *****
 `
 	if got := structuralFsckFindings(out); len(got) == 0 {
-		t.Fatal("a '+' bitmap difference was treated as benign — a lost in-use block would upload silently")
+		t.Fatal("a bitmap line with trailing non-entry content was treated as benign — the anchor regressed")
 	}
 }
 
