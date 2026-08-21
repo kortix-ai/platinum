@@ -220,18 +220,21 @@ describe('which hosts are eligible at all', () => {
 // behavioural test cannot see: drop MATERIALIZED and every assertion above still
 // passes while the 1512 loops come straight back.
 
-test('the presence array is expanded ONCE PER HOST, not per host-template pair', () => {
+test('only the recurring selector expands path presence, once per host', () => {
   const src = readFileSync(join(import.meta.dir, 'templatePrewarm.ts'), 'utf8')
     .split('\n').filter((l) => !l.trim().startsWith('--') && !l.trim().startsWith('//')).join('\n');
 
-  // Exactly one jsonb_array_elements, and it must sit in the presence CTE
-  // (driven by ready_hosts) rather than inside the main WHERE.
-  const expansions = (src.match(/jsonb_array_elements/g) ?? []).length;
-  expect(expansions, 'more than one array expansion means it is being re-evaluated per row')
-    .toBe(1);
+  const exactStart = src.indexOf('export async function requestTemplateMaterialization');
+  const recurringStart = src.indexOf('export async function prewarmTemplates');
+  const exact = src.slice(exactStart, recurringStart);
+  const recurring = src.slice(recurringStart);
 
-  const presenceIdx = src.indexOf('presence AS MATERIALIZED');
-  const expandIdx = src.indexOf('jsonb_array_elements');
+  expect((exact.match(/jsonb_array_elements/g) ?? []).length).toBe(0);
+  expect(exact).not.toContain('templatePresence');
+  expect(exact).toContain('recentTemplateMaterialization(templateId');
+  expect((recurring.match(/jsonb_array_elements/g) ?? []).length).toBe(1);
+  const presenceIdx = recurring.indexOf('presence AS MATERIALIZED');
+  const expandIdx = recurring.indexOf('jsonb_array_elements');
   expect(presenceIdx, 'the presence CTE is gone — the anti-join is correlated again').toBeGreaterThan(-1);
   expect(expandIdx, 'the array expansion escaped the presence CTE').toBeGreaterThan(presenceIdx);
 });

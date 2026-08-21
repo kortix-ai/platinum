@@ -2161,13 +2161,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           ? poolPref.snapshotName : null;
       const minSecretPolicyV = attachSet.length ? SECRETS_WIRE_VERSION : 0;
       const placement = pinnedHostId
-        ? await scheduleOnHost(pinnedHostId, {
+          ? await scheduleOnHost(pinnedHostId, {
             cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
             gpus: body.gpus, minSecretPolicyV,
           }, tx)
         : await schedule({
             cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
             gpus: body.gpus, region: effectiveRegion, preferTemplateDir,
+            preferTemplateId: tpl.id,
             preferSnapshotName, minSecretPolicyV,
           }, tx);
       if (!placement) { outcome = { kind: 'no_capacity', pinnedHostId }; return; }

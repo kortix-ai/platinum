@@ -30,6 +30,15 @@ import { hosts, templates, sandboxes, hostCommands } from './db/schema';
 import { enqueueHostCommand } from './hostCommandPolicy';
 import { regionScope } from './regionSql';
 import { wakeHost } from './commandWake';
+import { waitForCommand } from './api/_helpers';
+import {
+  cpuAllocRatio,
+  diskOverProvisionGate,
+  hostHealthGate,
+  incomingRootfsCeiling,
+  ramAllocRatio,
+  recentTemplateMaterialization,
+} from './scheduler';
 
 // A template counts as HOT if something spawned from it recently. Long enough to
 // cover a working day's generations, short enough that we don't warm the fleet
@@ -50,9 +59,263 @@ type Row = {
   template_id: string;
   rootfs_path: string;
   manifest_s3_key: string;
+  manifest_s3_bucket: string | null;
   total_size_bytes: string | number | null;
   dir: string;
 };
+
+type ExactRow = Row & {
+  has_rootfs: boolean;
+  host_inflight: boolean;
+  s3_configured: boolean;
+};
+
+type ActiveMaterializationRow = {
+  command_id: string;
+  host_id: string;
+};
+
+async function retireUndeliverableTemplateMaterializations(
+  dbOrTx: typeof db | any,
+  templateId: string,
+): Promise<void> {
+  // sandbox_id is NULL for this optimization, so the generic orphan-command
+  // sweep cannot recover a command whose host disappears before polling it.
+  // Materialization is host-local and CAS-idempotent. Retiring work on a host
+  // that no longer heartbeats lets the same immutable rootfs move elsewhere
+  // without risking two writers to one filesystem.
+  await dbOrTx.execute(sql`
+    UPDATE ${hostCommands} c
+       SET status = 'failed',
+           finished_at = NOW(),
+           error_message = COALESCE(c.error_message || ' ', '')
+             || '[reconcile: materialization host unavailable before completion]'
+     WHERE c.op = 'template.materialize'
+       AND c.payload->>'templateId' = ${templateId}
+       AND c.status IN ('pending', 'running', 'in_progress')
+       AND NOT EXISTS (
+         SELECT 1
+           FROM ${hosts} h
+          WHERE h.id = c.host_id
+            AND h.state NOT IN ('lost', 'gone')
+            AND h.last_heartbeat > NOW() - INTERVAL '60 seconds'
+       )
+  `);
+}
+
+async function activeTemplateMaterialization(
+  dbOrTx: typeof db | any,
+  templateId: string,
+): Promise<ActiveMaterializationRow | null> {
+  const rows = await dbOrTx.execute(sql`
+    SELECT ${hostCommands.id} AS command_id,
+           ${hostCommands.hostId} AS host_id
+      FROM ${hostCommands}
+     WHERE ${hostCommands.op} = 'template.materialize'
+       AND ${hostCommands.payload}->>'templateId' = ${templateId}
+       AND ${hostCommands.status} IN ('pending', 'running', 'in_progress')
+     ORDER BY ${hostCommands.createdAt} DESC
+     LIMIT 1
+  `) as ActiveMaterializationRow[];
+  return rows[0] ?? null;
+}
+
+export type TemplateMaterializationTarget = {
+  cpu?: number;
+  ramMb?: number;
+  diskGb?: number;
+  datacenters?: string[] | null;
+};
+
+export type TemplateMaterializationResult = {
+  status: 'in_progress' | 'ready' | 'unavailable' | 'failed';
+  queued: number;
+  hostId?: string;
+  commandId?: string;
+  error?: string;
+};
+
+// Queue one exact, immutable template generation before a user asks to boot it.
+// This creates no sandbox and starts no VM. The advisory lock makes repeated or
+// concurrent endpoint requests idempotent at the control plane. The host
+// operation is itself idempotent when the rootfs already exists.
+export async function requestTemplateMaterialization(
+  templateId: string,
+  target: TemplateMaterializationTarget = {},
+  wait: typeof waitForCommand = waitForCommand,
+): Promise<TemplateMaterializationResult> {
+  let wakeHostId: string | null = null;
+  const cpu = Math.max(1, target.cpu ?? 1);
+  const ramMb = Math.max(128, target.ramMb ?? 512);
+  const diskGb = Math.max(1, target.diskGb ?? 2);
+  // Match sandbox placement exactly. The scheduler intentionally charges its
+  // conservative fallback because create does not thread the template size.
+  // A prewarm target that create later rejects has no latency value.
+  const incomingBytes = incomingRootfsCeiling(diskGb);
+  const datacenters = target.datacenters?.length ? target.datacenters : null;
+
+  const decision = await db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`template-materialize:${templateId}`}))`);
+
+    await retireUndeliverableTemplateMaterializations(tx, templateId);
+
+    // Reuse the exact command even if its host became saturated after enqueue.
+    // Eligibility applies to a NEW command, not to already-running disk work.
+    const active = await activeTemplateMaterialization(tx, templateId);
+    if (active) {
+      return {
+        kind: 'wait',
+        hostId: active.host_id,
+        commandId: active.command_id,
+        queued: 0,
+      } as const;
+    }
+
+    // The on-demand endpoint targets one immutable template generation. A
+    // directory-presence marker is insufficient because multiple generations
+    // can share rootfs_path. Only the exact, recent completion marker proves
+    // that this generation passed host-side manifest verification.
+    const rows = await tx.execute(sql`
+      WITH ready_hosts AS MATERIALIZED (
+        SELECT ${hosts.id} AS id, ${hosts.metadata} AS metadata
+          FROM ${hosts}
+         WHERE ${hosts.state} = 'ready'
+           AND (${hosts.cpuTotal} * ${cpuAllocRatio()} - ${hosts.cpuAllocated}) >= ${cpu}
+           AND (${hosts.ramTotalMb} * ${ramAllocRatio()}::float8 - ${hosts.ramAllocatedMb}) >= ${ramMb}
+           AND (${hosts.diskTotalGb} - ${hosts.diskAllocatedGb}) >= ${diskGb}
+           AND extract(epoch from now() - ${hosts.lastHeartbeat}) < 30
+           AND ${hostHealthGate()}
+           AND ${diskOverProvisionGate(incomingBytes)}
+           AND ${regionScope(sql`${hosts.region}`)}
+           AND ${datacenters
+             ? sql`${hosts.region} = ANY(ARRAY[${sql.join(datacenters.map((dc) => sql`${dc}`), sql`, `)}]::text[])`
+             : sql`true`}
+      ),
+      target AS MATERIALIZED (
+        SELECT t.id, t.rootfs_path, t.manifest_s3_key, t.manifest_s3_bucket,
+               t.total_size_bytes,
+               (regexp_match(t.rootfs_path, '/templates/([^/]+)/'))[1] AS dir
+          FROM ${templates} t
+         WHERE t.id = ${templateId}
+           AND t.state = 'ready'
+           AND t.manifest_s3_key IS NOT NULL
+           AND t.rootfs_path IS NOT NULL
+           -- Derived templates share their parent's rootfs path. Accept that
+           -- path only while a ready canonical row still owns its keep-set dir.
+           AND EXISTS (
+             SELECT 1 FROM ${templates} keeper
+              WHERE keeper.rootfs_path = t.rootfs_path
+                AND keeper.state = 'ready'
+                AND (regexp_match(keeper.rootfs_path, '/templates/([^/]+)/'))[1]
+                    = CASE WHEN keeper.org_id IS NULL THEN keeper.name
+                           ELSE lower(keeper.org_id) || '__' || keeper.name END
+           )
+      )
+      SELECT rh.id AS host_id, target.id AS template_id, target.rootfs_path,
+             target.manifest_s3_key, target.manifest_s3_bucket,
+             target.total_size_bytes, target.dir,
+             ${recentTemplateMaterialization(templateId, sql`rh.metadata`)} AS has_rootfs,
+             EXISTS (
+               SELECT 1 FROM ${hostCommands} c
+                WHERE c.host_id = rh.id
+                  AND c.op = 'template.materialize'
+                  AND c.status IN ('pending', 'running', 'in_progress')
+             ) AS host_inflight,
+             COALESCE((rh.metadata->>'s3Configured')::boolean, false) AS s3_configured
+        FROM ready_hosts rh
+        CROSS JOIN target
+       WHERE target.dir IS NOT NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM ${hostCommands} c
+            WHERE c.host_id = rh.id
+              AND c.op = 'template.materialize'
+              AND c.error_message ILIKE '%unknown op%'
+              AND c.created_at > NOW() - INTERVAL '2 hours'
+         )
+       ORDER BY has_rootfs DESC,
+                (SELECT count(*) FROM ${hostCommands} depth
+                  WHERE depth.host_id = rh.id
+                    AND depth.status IN ('pending', 'in_progress')) ASC
+    `) as ExactRow[];
+
+    const present = rows.find((row) => row.has_rootfs);
+    if (present) {
+      return { kind: 'ready', hostId: present.host_id } as const;
+    }
+    const candidate = rows.find((row) => !row.host_inflight && row.s3_configured);
+    if (!candidate) return { kind: 'unavailable' } as const;
+
+    const commandId = await enqueueHostCommand({
+      hostId: candidate.host_id,
+      sandboxId: null,
+      op: 'template.materialize',
+      payload: {
+        templateId: candidate.template_id,
+        manifestS3Key: candidate.manifest_s3_key,
+        ...(candidate.manifest_s3_bucket
+          ? { manifestS3Bucket: candidate.manifest_s3_bucket }
+          : {}),
+        rootfsPath: candidate.rootfs_path,
+        totalSizeBytes: Number(candidate.total_size_bytes ?? 0) || undefined,
+      },
+    }, tx);
+    wakeHostId = candidate.host_id;
+    return {
+      kind: 'wait',
+      hostId: candidate.host_id,
+      commandId,
+      queued: 1,
+    } as const;
+  });
+
+  // Transactional command inserts are invisible until commit. Wake only after
+  // db.transaction() returns, or the long poll can consume an empty wakeup.
+  if (wakeHostId) wakeHost(wakeHostId);
+  if (decision.kind === 'ready') {
+    return { status: 'ready', queued: 0, hostId: decision.hostId };
+  }
+  if (decision.kind === 'unavailable') {
+    return { status: 'unavailable', queued: 0 };
+  }
+
+  // Only the request that inserted the command waits. Concurrent repeats reuse
+  // the row and return 202 immediately instead of multiplying the poll load.
+  if (decision.queued === 0) {
+    return {
+      status: 'in_progress',
+      queued: 0,
+      hostId: decision.hostId,
+      commandId: decision.commandId,
+    };
+  }
+
+  // Wait outside the advisory-lock transaction. The host performs disk-heavy
+  // work, so keeping a database connection pinned here can exhaust the pool.
+  const command = await wait(decision.commandId, 15_000, 500);
+  if (!command) {
+    return {
+      status: 'in_progress',
+      queued: decision.queued,
+      hostId: decision.hostId,
+      commandId: decision.commandId,
+    };
+  }
+  if (command.status === 'failed') {
+    return {
+      status: 'failed',
+      queued: decision.queued,
+      hostId: decision.hostId,
+      commandId: decision.commandId,
+      error: command.errorMessage ?? 'template materialization failed',
+    };
+  }
+  return {
+    status: 'ready',
+    queued: decision.queued,
+    hostId: decision.hostId,
+    commandId: decision.commandId,
+  };
+}
 
 export async function prewarmTemplates(): Promise<void> {
   // The host reports presence as metadata.templatePresence.templates[] with
@@ -117,7 +380,8 @@ export async function prewarmTemplates(): Promise<void> {
        WHERE COALESCE((e.value->>'hasRootfs')::boolean, false)
     ),
     hot AS MATERIALIZED (
-      SELECT t.id, t.rootfs_path, t.manifest_s3_key, t.total_size_bytes,
+      SELECT t.id, t.rootfs_path, t.manifest_s3_key, t.manifest_s3_bucket,
+             t.total_size_bytes,
              (regexp_match(t.rootfs_path, '/templates/([^/]+)/'))[1] AS dir
         FROM ${templates} t
        WHERE t.state = 'ready'
@@ -151,7 +415,8 @@ export async function prewarmTemplates(): Promise<void> {
          )
     )
     SELECT rh.id AS host_id, hot.id AS template_id, hot.rootfs_path,
-           hot.manifest_s3_key, hot.total_size_bytes, hot.dir
+           hot.manifest_s3_key, hot.manifest_s3_bucket,
+           hot.total_size_bytes, hot.dir
       FROM ready_hosts rh
       CROSS JOIN hot
      WHERE hot.dir IS NOT NULL
@@ -198,17 +463,52 @@ export async function prewarmTemplates(): Promise<void> {
 
   for (const r of perHost.values()) {
     try {
-      await enqueueHostCommand({
-        hostId: r.host_id,
-        sandboxId: null,
-        op: 'template.materialize',
-        payload: {
-          templateId: r.template_id,
-          manifestS3Key: r.manifest_s3_key,
-          rootfsPath: r.rootfs_path,
-          totalSizeBytes: Number(r.total_size_bytes ?? 0) || undefined,
-        },
+      const commandId = await db.transaction(async (tx) => {
+        // Coordinate with the on-demand endpoint. Its initial selector and this
+        // recurring scan can observe the same missing rootfs before either one
+        // inserts a command. The shared exact-template lock closes that race.
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`template-materialize:${r.template_id}`}))`);
+        await retireUndeliverableTemplateMaterializations(tx, r.template_id);
+        if (await activeTemplateMaterialization(tx, r.template_id)) return null;
+        const check = await tx.execute(sql`
+          SELECT (
+            h.state <> 'ready'
+            OR COALESCE(h.metadata->>'cordoned', '') = 'true'
+            OR extract(epoch from now() - h.last_heartbeat) >= 60
+            OR COALESCE(
+              h.metadata->'templatePresence'->'templates',
+              '[]'::jsonb
+            ) @> jsonb_build_array(jsonb_build_object(
+              'name', ${r.dir},
+              'hasRootfs', true
+            ))
+            OR ${recentTemplateMaterialization(r.template_id, sql`h.metadata`)}
+            OR EXISTS (
+              SELECT 1 FROM ${hostCommands} c
+               WHERE c.host_id = h.id
+                 AND c.op = 'template.materialize'
+                 AND c.status IN ('pending', 'running', 'in_progress')
+            )
+          ) AS skip
+          FROM ${hosts} h
+          WHERE h.id = ${r.host_id}
+        `) as Array<{ skip: boolean }>;
+        if (!check.length || check[0].skip) return null;
+
+        return enqueueHostCommand({
+          hostId: r.host_id,
+          sandboxId: null,
+          op: 'template.materialize',
+          payload: {
+            templateId: r.template_id,
+            manifestS3Key: r.manifest_s3_key,
+            ...(r.manifest_s3_bucket ? { manifestS3Bucket: r.manifest_s3_bucket } : {}),
+            rootfsPath: r.rootfs_path,
+            totalSizeBytes: Number(r.total_size_bytes ?? 0) || undefined,
+          },
+        }, tx);
       });
+      if (!commandId) continue;
       wakeHost(r.host_id);
       console.log(`[prewarm] ${r.template_id} → host ${r.host_id} (${r.dir}) — first create there won't pay assembly`);
     } catch (e: any) {

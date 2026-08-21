@@ -19,6 +19,7 @@ function makeApp() {
     .post('/:id/filesystem', (c) => c.text('fsx'))           // NOT files (prefix boundary)
     .get('/:id/logs/*', (c) => c.text('logs'))               // wildcard -> {path}
     .get('/num/:id{[0-9]+}', (c) => c.text('num'));          // regex-constrained param
+  const templates = new Hono().post('/:id/materialize', (c) => c.text('materialize'));
   const hosts = new Hono().post('/:id/heartbeat', (c) => c.text('hb'));
   return new Hono()
     .get('/health', (c) => c.text('ok'))
@@ -26,6 +27,7 @@ function makeApp() {
     .get('/docs/:slug{.+\\.md}', (c) => c.text('doc'))       // docs — excluded
     .use('/v1/*', (_c, next) => next())                      // middleware (ALL) — skipped
     .route('/v1/sandboxes', sandboxes)
+    .route('/v1/templates', templates)
     .route('/internal/hosts', hosts);
 }
 
@@ -37,6 +39,7 @@ test('liveOps: real methods only; :param -> {param}; wildcard; regex stripped; m
   expect(set.has('POST /v1/sandboxes/{id}/exec')).toBe(true);
   expect(set.has('GET /v1/sandboxes/{id}/logs/{path}')).toBe(true);   // wildcard
   expect(set.has('GET /v1/sandboxes/num/{id}')).toBe(true);           // regex stripped to {id}
+  expect(set.has('POST /v1/templates/{id}/materialize')).toBe(true);
   expect(set.has('POST /internal/hosts/{id}/heartbeat')).toBe(true);
   expect([...set].some((k) => k.startsWith('ALL'))).toBe(false);      // no middleware
   expect([...set].some((k) => k.includes('install.sh') || k.includes('/docs'))).toBe(false); // no static
@@ -85,6 +88,7 @@ test('routeCoverage lists every operation', () => {
   const cov = routeCoverage(makeApp());
   expect(cov.total).toBeGreaterThan(6);
   expect(cov.operations).toContain('POST /v1/sandboxes/{id}/exec');
+  expect(cov.operations).toContain('POST /v1/templates/{id}/materialize');
 });
 
 test('registry overlay: request bodies, typed responses, query params, components', () => {
@@ -109,9 +113,15 @@ test('registry overlay: request bodies, typed responses, query params, component
   expect(get.responses['200'].content['application/json'].schema.$ref).toBe('#/components/schemas/SandboxState');
   expect(get.parameters[0]).toMatchObject({ name: 'id', in: 'path' });
 
+  const materialize = s.paths['/v1/templates/{id}/materialize'].post;
+  expect(materialize.responses['200'].content['application/json'].schema.$ref).toBe('#/components/schemas/TemplateMaterialization');
+  expect(materialize.responses['404'].content['application/json'].schema.$ref).toBe('#/components/schemas/ApiError');
+  expect(materialize.responses['409'].content['application/json'].schema.$ref).toBe('#/components/schemas/ApiError');
+
   // components emitted
   expect(s.components.schemas.SandboxState).toBeTruthy();
   expect(s.components.schemas.ExecResult).toBeTruthy();
+  expect(s.components.schemas.ApiError.required).toEqual(['error', 'code']);
 
   // public route still typed but unsecured
   expect(s.paths['/health'].get.responses['200'].content['application/json'].schema.$ref).toBe('#/components/schemas/Health');

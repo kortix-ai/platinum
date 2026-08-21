@@ -2127,6 +2127,58 @@ type hostCommand struct {
 	Payload   json.RawMessage `json:"payload"`
 }
 
+type templateMaterializeFn func(
+	context.Context,
+	string,
+	string,
+	string,
+	string,
+	int64,
+) error
+
+func runTemplateMaterializeCommand(
+	ctx context.Context,
+	payload json.RawMessage,
+	materialize templateMaterializeFn,
+) (map[string]any, error) {
+	var p struct {
+		TemplateID       string `json:"templateId"`
+		ManifestS3Key    string `json:"manifestS3Key"`
+		ManifestS3Bucket string `json:"manifestS3Bucket"`
+		RootfsPath       string `json:"rootfsPath"`
+		TotalSizeBytes   int64  `json:"totalSizeBytes"`
+	}
+	if err := json.Unmarshal(payload, &p); err != nil {
+		return nil, fmt.Errorf("template.materialize: invalid payload: %w", err)
+	}
+	if p.ManifestS3Key == "" || p.RootfsPath == "" {
+		return nil, fmt.Errorf("template.materialize: manifestS3Key and rootfsPath are required")
+	}
+	if materialize == nil {
+		return nil, fmt.Errorf("template.materialize: CAS materializer not configured (PT_S3_* unset)")
+	}
+
+	tMat := time.Now()
+	// MaterializeFrom owns freshness. It checks the manifest ETag sidecar before
+	// accepting an existing file, and reassembles stale bytes. A bare os.Stat
+	// here would falsely report success for a reused path from an older build.
+	if err := heavyOpBackground(func() error {
+		return materialize(
+			ctx,
+			p.ManifestS3Bucket,
+			p.TemplateID,
+			p.ManifestS3Key,
+			p.RootfsPath,
+			p.TotalSizeBytes,
+		)
+	}); err != nil {
+		return nil, fmt.Errorf("template.materialize: %w", err)
+	}
+	ms := time.Since(tMat).Milliseconds()
+	log.Printf("[perf] prewarm materialize=%dms (template=%s) — first create here no longer pays it", ms, p.TemplateID)
+	return map[string]any{"templateId": p.TemplateID, "ms": ms}, nil
+}
+
 func handle(ctx context.Context, c hostCommand) {
 	t0 := time.Now()
 	sbxLabel := ""
@@ -2826,16 +2878,91 @@ func handle(ctx context.Context, c hostCommand) {
 		// reflink — gate wait excluded, so pure work — ran 200.8 / 161.9 / 128.2 /
 		// 128.0 / 115.8 / 97.3 s against a p50 of 37.5 s idle, every one of them
 		// inside a stretch where queued creates were completing at zero per second.
+		//
+		// THE OTHER HALF OF THE CONSISTENCY POINT (2026-08-20). prep_snapshot's
+		// `sync` above makes the filesystem consistent AT THAT INSTANT. The clone
+		// happens later — after the reply crosses vsock, after this gate, after
+		// the host-wide reflink gate — and the guest runs throughout, so the
+		// image captured is the filesystem at T+Δ, not at the synced point T.
+		//
+		// FICLONE's atomicity was read as covering that. It does not: atomicity
+		// is a property of the BLOCKS and only promises the image is not TORN.
+		// Whether ext4's metadata is self-consistent at the instant taken is a
+		// different question, and mid-update it is not — an inode can be live in
+		// the inode bitmap before the directory entry naming it is written. That
+		// is precisely what came back on restore that night:
+		//
+		//   Unattached inode 393742 ~ Connect to /lost+found? yes
+		//   Inode 393742 ref count is 2, should be 1
+		//   Block bitmap differences: -1697349 +(1697350--1697351)
+		//
+		// and why journal replay could not repair it. The backup that produced it
+		// recorded "noFlush": false — the flush ran and succeeded. Flushing was
+		// never the missing half; holding still was.
+		//
+		// So the guest is FROZEN across the copy (FIFREEZE quiesces the fs and
+		// blocks new writes until FITHAW), and the freeze is taken inside the
+		// admit hook — once both gates are held and immediately before cp — so it
+		// never spends its deadline queueing.
+		//
+		// STRICTLY BOUNDED, because the copy is not always quick: reflink is
+		// O(extents), and this host has recorded 345,753 ms on a fragmented
+		// rootfs. Freezing for that long would re-create the exact outage #596
+		// removed the VM pause to end. The guest therefore thaws itself after
+		// freezeHoldMs whatever happens to us, and a copy that outruns that
+		// deadline simply finishes unfrozen — no worse than every backup taken
+		// before this change, and recorded rather than silent.
 		backupPauseGate <- struct{}{}
 		t0 := time.Now()
-		cpOut, _, _, cpErr := runReflink("backup "+p.SandboxID, true, "cp", "--reflink=always", liveRootfs, stagingRootfs)
+		var tFreeze time.Time
+		froze := false
+		cpOut, _, _, cpErr := runReflinkAdmitted("backup "+p.SandboxID, true, func() {
+			// Measured from BEFORE the request goes out: the guest's own deadline
+			// starts later than this, so held < freezeHoldMs proves the watchdog
+			// had not fired. The other direction would be a guess.
+			tFreeze = time.Now()
+			if ferr := guestSendRaw(p.SandboxID, map[string]any{
+				"op": "fs_freeze", "freeze_timeout_ms": freezeHoldMs,
+			}, 5*time.Second); ferr != nil {
+				// Old guests answer "unknown op" and land here, which is the
+				// rollout path: the backup proceeds exactly as it did before.
+				//
+				// if/else rather than an early return, deliberately: this closure
+				// runs inside the backupPauseGate's held window, and
+				// TestGateIsReleasedOnEveryExit forbids any `return` in there —
+				// a guard that caught a real slot leak by mutation testing. It
+				// cannot tell a closure's return from the handler's, and the
+				// answer to that is to not write one, not to teach the guard
+				// about closures.
+				log.Printf("[backup] %s: fs_freeze FAILED (%v) — cloning without a freeze; this image "+
+					"is only as consistent as the moment it happens to be taken at, and may need an "+
+					"fsck repair on restore", p.SandboxID, ferr)
+			} else {
+				froze = true
+			}
+		}, "cp", "--reflink=always", liveRootfs, stagingRootfs)
+		freezeHeldMs := int64(0)
+		freezeExpired := false
+		if froze {
+			freezeHeldMs = time.Since(tFreeze).Milliseconds()
+			freezeExpired = freezeHeldMs >= freezeHoldMs
+			// Unconditional, and before the error checks below: a guest left
+			// frozen cannot write, and the watchdog is a backstop, not a plan.
+			if terr := guestSendRaw(p.SandboxID, map[string]any{"op": "fs_thaw"}, 5*time.Second); terr != nil {
+				log.Printf("[backup] %s: fs_thaw FAILED (%v) — the guest's own %dms watchdog is now the "+
+					"only thing that will unblock its writes", p.SandboxID, terr, freezeHoldMs)
+			}
+			if freezeExpired {
+				log.Printf("[backup] %s: the clone outran the %dms freeze (held %dms) — the guest thawed "+
+					"itself part-way through, so this image is NOT known-consistent", p.SandboxID, freezeHoldMs, freezeHeldMs)
+			}
+		}
 		var fsck fsckOutcome
 		var ferr error
 		if cpErr == nil {
-			// Keep the backup-only serial gate through the full offline scan. The
-			// scan itself also takes a background disk slot, so a foreground spawn
-			// can still use the other host-wide slot rather than queuing behind an
-			// hourly maintenance task.
+			// The clone is offline after cp returns. Keep the backup-only serial
+			// gate through its integrity pass; repairBackupRootfs also admits the
+			// scan as background work through the shared data-root gate.
 			fsck, ferr = repairBackupRootfs(stagingRootfs)
 		}
 		<-backupPauseGate
@@ -2851,6 +2978,13 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = fmt.Sprintf("backup reflink copy: reflink unavailable for %s (%v: %s) — refusing a "+
 				"full byte copy of a live rootfs, which would read a moving target; the data root must be "+
 				"on a reflink-capable filesystem (XFS reflink=1)", liveRootfs, cpErr, strings.TrimSpace(string(cpOut)))
+			break
+		}
+		if len(fsck.Structural) > 0 {
+			reportBackupFsckRepair(p.SandboxID, fsck.Structural)
+		}
+		if ferr != nil {
+			errMsg = fmt.Sprintf("backup rootfs integrity gate: %v", ferr)
 			break
 		}
 		cloneMs := time.Since(t0).Milliseconds()
@@ -2876,13 +3010,6 @@ func handle(ctx context.Context, c hostCommand) {
 		if cloneMs > 60000 {
 			log.Printf("[host-agent] sandbox %s slow backup reflink: %dms (VM was NOT paused; "+
 				"disk contention, not downtime — the backup still completes)", p.SandboxID, cloneMs)
-		}
-		if len(fsck.Structural) > 0 {
-			reportBackupFsckRepair(p.SandboxID, fsck.Structural)
-		}
-		if ferr != nil {
-			errMsg = fmt.Sprintf("backup rootfs integrity gate: %v", ferr)
-			break
 		}
 
 		// Tar+zstd the staged rootfs alongside a tiny meta.json so the
@@ -2925,7 +3052,7 @@ func handle(ctx context.Context, c hostCommand) {
 		_ = os.Remove(stagingRootfs)
 		_ = os.Remove(metaPath)
 		_ = os.Remove(bkPath)
-		backupResult := map[string]any{
+		result = map[string]any{
 			"ok":        true,
 			"s3Bucket":  s3Client.Bucket(),
 			"s3Key":     s3Key,
@@ -2939,10 +3066,18 @@ func handle(ctx context.Context, c hostCommand) {
 			// appears on failure is one an operator cannot query for absence,
 			// and "no row said false" would read as "every backup was clean".
 			"noFlush": noFlush,
+			// The freeze half of the same consistency point, on the same terms:
+			// always present so absence is queryable. noFreeze TRUE means the
+			// guest could not be frozen at all — an agent too old to know the
+			// verb, or an error — and the image is only as consistent as the
+			// instant it happened to be taken at. freezeExpired TRUE means the
+			// freeze was taken but the clone outran its deadline and the guest
+			// thawed itself part-way through, which is the same exposure. Either
+			// one flags an image that may need an fsck repair on restore.
+			"noFreeze":      !froze,
+			"freezeExpired": freezeExpired,
+			"freezeHeldMs":  freezeHeldMs,
 		}
-		backupResult["fsckRepaired"] = fsck.Repaired
-		backupResult["fsckStructural"] = fsck.Structural
-		result = backupResult
 
 	case "sandbox.restore_from_backup":
 		// Inverse of sandbox.backup. Filesystem-level restore: download the
@@ -3737,40 +3872,18 @@ func handle(ctx context.Context, c hostCommand) {
 		// Deliberately NOT the stateful/snapshot path — this is the plain
 		// chunked rootfs, the same assembly sandbox.create already performs.
 		//
-		// Idempotent: MaterializeFrom is a no-op when the file is present, so
-		// at-least-once redelivery costs nothing.
-		var p struct {
-			TemplateID       string `json:"templateId"`
-			ManifestS3Key    string `json:"manifestS3Key"`
-			ManifestS3Bucket string `json:"manifestS3Bucket"`
-			RootfsPath       string `json:"rootfsPath"`
-			TotalSizeBytes   int64  `json:"totalSizeBytes"`
+		// Idempotent: MaterializeFrom is a no-op only when the existing bytes
+		// match the current manifest. At-least-once delivery still costs one HEAD,
+		// while a stale reused path is repaired before we report success.
+		var materialize templateMaterializeFn
+		if casMat != nil {
+			materialize = casMat.MaterializeFrom
 		}
-		_ = json.Unmarshal(c.Payload, &p)
-		switch {
-		case p.ManifestS3Key == "" || p.RootfsPath == "":
-			errMsg = "template.materialize: manifestS3Key and rootfsPath are required"
-		case casMat == nil:
-			errMsg = "template.materialize: CAS materializer not configured (PT_S3_* unset)"
-		default:
-			if _, err := os.Stat(p.RootfsPath); err == nil {
-				result = map[string]any{"templateId": p.TemplateID, "alreadyPresent": true}
-				break
-			}
-			tMat := time.Now()
-			// heavyOp, exactly like the create path: a PREWARM must never win disk
-			// I/O against a guest that is actually booting. Starving a cold boot is
-			// what flipped sandboxes to failed-start during build storms, and a
-			// prewarm has no deadline worth defending.
-			if err := heavyOpBackground(func() error {
-				return casMat.MaterializeFrom(ctx, p.ManifestS3Bucket, p.TemplateID, p.ManifestS3Key, p.RootfsPath, p.TotalSizeBytes)
-			}); err != nil {
-				errMsg = fmt.Sprintf("template.materialize: %v", err)
-			} else {
-				ms := time.Since(tMat).Milliseconds()
-				log.Printf("[perf] prewarm materialize=%dms (template=%s) — first create here no longer pays it", ms, p.TemplateID)
-				result = map[string]any{"templateId": p.TemplateID, "ms": ms}
-			}
+		materialized, err := runTemplateMaterializeCommand(ctx, c.Payload, materialize)
+		if err != nil {
+			errMsg = err.Error()
+		} else {
+			result = materialized
 		}
 
 	case "template.evict":
@@ -4133,6 +4246,25 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	// path; the kill-and-rebuild flow leaves these around.
 	_ = os.Remove(apiSock)
 	_ = os.Remove(filepath.Join(jailDir, "vsock.sock"))
+	// Reset memory provenance. startVM is the cold-boot primitive: every caller
+	// — create, disk-only resume, restore_from_backup, the build rollback, the
+	// snapshot path, boottest — brings up a VM whose RAM is fully resident from
+	// the first instruction. The `resumed-ondemand` marker means the opposite
+	// ("this session's RAM is demand-paged out of a snapshot file"), and it is
+	// keyed on jailDir, which a cold boot REUSES.
+	//
+	// MEASURED on prod 2026-08-20, sbx_01M0G4HXCM32BX5R1GPYZDYC1H on ams-1: an
+	// ondemand resume at 21:41:16 wrote the marker; restore_from_backup cold-
+	// booted into the same jailDir at 21:43:09 and cleared nothing; the stop at
+	// 21:45:19 saw the stale marker, waited the full 2m45s prefault budget for
+	// a confirmation a cold-booted VM can never emit, and DISCARDED THE GUEST'S
+	// RAM. Every stop after a real ondemand resume that day drained in 0ms —
+	// the only one that hit the gate was the one behind a cold boot.
+	//
+	// The clear belongs HERE rather than in each caller because that is what
+	// failed: loadAndResume's disk-only branch remembered, restore_from_backup
+	// did not, and nothing made the next cold-boot path remember either.
+	_ = os.Remove(ondemandMarkerPath(jailDir))
 
 	// reflink-clone the template rootfs (XFS reflink=1 makes this O(1)).
 	// EXCEPTION: when rootfsPath already IS the per-sandbox overlay (in-place
@@ -4620,11 +4752,8 @@ func watchCHExit(sandboxID string, cmd *exec.Cmd, epoch uint64) {
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
-	if err := cmd.Wait(); err != nil {
-		releaseDeadVM(sandboxID, fmt.Sprintf("pid=%d, exit=%v", cmd.Process.Pid, err), epoch)
-		return
-	}
-	releaseDeadVM(sandboxID, fmt.Sprintf("pid=%d, exit=0", cmd.Process.Pid), epoch)
+	_ = cmd.Wait()
+	releaseDeadVM(sandboxID, fmt.Sprintf("pid=%d", cmd.Process.Pid), epoch)
 }
 
 // watchCHByPid watches a RE-ADOPTED CH — one recovered from disk after a
@@ -4702,6 +4831,22 @@ func verifyArchiveReadable(archPath string) error {
 // a Kortix sandbox was lost on 2026-07-27, on the archive path). Reporting a
 // backup complete without reading the tar structure back is a promise we have not
 // checked, and the check costs ~one decompress pass at idle priority.
+// freezeHoldMs bounds how long a backup may hold the guest's root filesystem
+// frozen. Writes block for that long in the worst case, so it is a customer-
+// visible cost and is chosen against measured clone times rather than picked.
+//
+// MEASURED on ams-1 2026-08-20: the four backups of the sandbox that produced
+// the damaged image cloned in 381 / 360 / 351 / 326 ms — two orders of magnitude
+// under this. The tail is what sets it: reflink is O(extents) and this fleet has
+// logged 345,753 ms on a fragmented rootfs, so no deadline can cover every copy
+// and one that tried would be the VM pause #596 deleted. 15 s covers the normal
+// case with ~40x headroom and bounds the pathological one at something a guest
+// survives; past it the copy finishes unfrozen and says so.
+//
+// Not an env knob: it is a property of how long a guest may be stopped from
+// writing, which is not a per-host decision.
+const freezeHoldMs = 15000
+
 func stageBackupTarball(bkDir, bkPath, rootfsName, metaName string) error {
 	out, err := exec.Command("nice", "-n", "19", "ionice", "-c", "3",
 		"tar", "-I", "zstd -T2", "-cf", bkPath,
@@ -4787,6 +4932,14 @@ func releaseDeadVM(sandboxID, who string, epoch uint64) {
 	if !stillTracked {
 		return
 	} // intentional stop/delete already cleaned up
+	log.Printf("[host-agent] CH for %s died unexpectedly (%s) → publishing failed-start + releasing resources", sandboxID, who)
+	// Surface to Better Stack — NOT journal-only. An unexpected CH death is a failed
+	// VM launch; a SPIKE of them is an outage (2026-07-23: a systemd-rejected launch
+	// property killed EVERY launch and it stayed invisible because this only
+	// log.Printf'd). Individual deaths are rare in steady state, so the rate alerts.
+	captureErr(fmt.Errorf("cloud-hypervisor died unexpectedly for %s (%s) — failed-start", sandboxID, who),
+		"ch-died", map[string]string{"host": hostID, "sandbox": sandboxID})
+
 	// Mirror stopVM's cleanup so TAP, IP slot, and GPUs return to the pool
 	// even though this wasn't a deliberate stop.
 	if v != nil {
@@ -4815,15 +4968,9 @@ func releaseDeadVM(sandboxID, who string, epoch uint64) {
 	// flip a sandbox the retry just recovered to failed-start on the CP. Resource
 	// cleanup above already ran; only the state publish is suppressed.
 	if isBootRetrying(sandboxID) {
-		log.Printf("[host-agent] CH for %s died unexpectedly (%s) during boot-retry — resources released; handler will finalize", sandboxID, who)
+		log.Printf("[host-agent] %s CH death during boot-retry — suppressing failed-start publish (handler will finalize)", sandboxID)
 		return
 	}
-	log.Printf("[host-agent] CH for %s died unexpectedly (%s) → publishing failed-start + releasing resources", sandboxID, who)
-	// Surface terminal CH deaths to Better Stack. A retrying attempt is deliberately
-	// excluded above: it has no terminal state yet, and the create handler owns the
-	// authoritative success/failure result after its remaining attempts.
-	captureErr(fmt.Errorf("cloud-hypervisor died unexpectedly for %s (%s) — failed-start", sandboxID, who),
-		"ch-died", map[string]string{"host": hostID, "sandbox": sandboxID})
 
 	// Best-effort capacity release via commands/complete. No commandId to
 	// attribute, so use a synthetic one. The CP releases capacity when

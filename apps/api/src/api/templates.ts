@@ -4,7 +4,11 @@ import { db } from '../db/client';
 import { templates, snapshots } from '../db/schema';
 import { ulid } from 'ulid';
 import { desc, eq, and, or, ne, isNull, sql as sqlExpr } from 'drizzle-orm';
-import { resolveRegionToDatacenters, publicRegionForDatacenter } from '../regions';
+import {
+  normalizeToPublicRegion,
+  resolveRegionToDatacenters,
+  publicRegionForDatacenter,
+} from '../regions';
 import type { AuthCtx } from '../auth';
 import { err } from '../apiError';
 import { orgLimits, orgTemplateSizeCapMb } from '../config';
@@ -14,6 +18,7 @@ import { isCrossOrgActor } from './_helpers';
 import { audit } from '../audit';
 import { createHash } from 'node:crypto';
 import { open } from 'node:fs/promises';
+import { requestTemplateMaterialization } from '../templatePrewarm';
 
 // Per-org limits for customer-built templates. Admins are unbounded.
 // MAX_PER_ORG counts only non-deleted, non-deprecated templates owned by the org.
@@ -1100,6 +1105,78 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       id: tplId, name: body.name, state: 'building', source: src.name,
       message: 'template-patch queued — poll GET /v1/templates for state=ready',
     }, 202);
+  })
+
+  // Materialize one exact, ready CAS template before its first sandbox boot.
+  // The host assembles only the immutable rootfs. This route starts no VM and
+  // consumes no running-sandbox quota.
+  .post('/:id/materialize', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const [tpl] = await db.select().from(templates).where(eq(templates.id, id)).limit(1);
+    // Materialization spends fleet disk and I/O. Only the owning org or an
+    // admin can request it. Hide foreign and global rows from tenant callers.
+    if (!tpl || !ownsTemplate(auth, tpl)) {
+      return c.json({ error: 'template not found', code: 'template_not_found' }, 404);
+    }
+    if (tpl.state !== 'ready') {
+      return c.json({
+        error: 'template must be ready before materialization',
+        code: 'template_not_ready',
+      }, 409);
+    }
+    if (!tpl.manifestS3Key || !tpl.rootfsPath) {
+      return c.json({
+        error: 'template has no portable CAS rootfs',
+        code: 'template_not_chunked',
+      }, 409);
+    }
+    const dir = tpl.rootfsPath.match(/\/templates\/([^/]+)\/rootfs\.ext4$/)?.[1];
+    if (!dir) {
+      return c.json({
+        error: 'template rootfs path is invalid',
+        code: 'template_rootfs_invalid',
+      }, 409);
+    }
+
+    const result = await requestTemplateMaterialization(id, {
+      cpu: tpl.defaultCpu,
+      ramMb: tpl.defaultRamMb,
+      diskGb: tpl.defaultDiskGb,
+      datacenters: resolveRegionToDatacenters(normalizeToPublicRegion(tpl.region)),
+    });
+    await audit(c, 'template.materialize_requested', {
+      resourceType: 'template',
+      resourceId: id,
+      metadata: {
+        status: result.status,
+        queued: result.queued,
+        host_id: result.hostId,
+        command_id: result.commandId,
+      },
+    });
+    const body = {
+      template_id: id,
+      status: result.status,
+      queued: result.queued,
+      ...(result.hostId ? { host_id: result.hostId } : {}),
+      ...(result.commandId ? { command_id: result.commandId } : {}),
+    };
+    if (result.status === 'failed') {
+      return c.json({
+        ...body,
+        error: result.error ?? 'template materialization failed',
+        code: 'materialize_failed',
+      }, 502);
+    }
+    if (result.status === 'unavailable') {
+      return c.json({
+        ...body,
+        error: 'no eligible host can materialize this template',
+        code: 'materialize_unavailable',
+      }, 503);
+    }
+    return c.json(body, result.status === 'ready' ? 200 : 202);
   })
 
   // GET /v1/templates/:id — full row INCLUDING build_logs. The list view

@@ -6,7 +6,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field, RootModel
+from pydantic import BaseModel, Field, RootModel, conint
 
 
 class ExposedPort(BaseModel):
@@ -140,6 +140,28 @@ class TemplateInfo(BaseModel):
     name: str
     version: str | None = None
     state: str
+
+
+class ApiError(BaseModel):
+    error: str
+    code: str
+
+
+class Status(Enum):
+    ready = 'ready'
+    in_progress = 'in_progress'
+    failed = 'failed'
+    unavailable = 'unavailable'
+
+
+class TemplateMaterialization(BaseModel):
+    template_id: str
+    status: Status
+    queued: conint(ge=0, le=1)
+    host_id: str | None = None
+    command_id: str | None = None
+    error: str | None = None
+    code: str | None = None
 
 
 class Role(Enum):

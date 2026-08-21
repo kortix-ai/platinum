@@ -143,6 +143,21 @@ export const hostHealthGate = () => sql`
     AND COALESCE((metadata->>'load1')::float, 0) <= cpu_total * 1.5
     AND COALESCE(metadata->>'cordoned', '') <> 'true'`;
 
+// A successful exact materialization is visible before the next heartbeat
+// publishes templatePresence. Keep this bridge on the host row so the create
+// hot path reads one already-loaded JSON value instead of scanning the command
+// ledger for every candidate host.
+export const recentTemplateMaterialization = (
+  templateId: string,
+  metadata = sql`${hosts.metadata}`,
+) => sql`(
+  CASE
+    WHEN jsonb_typeof(${metadata}->'recentMaterializations'->${templateId}) = 'number'
+    THEN (${metadata}->'recentMaterializations'->>${templateId})::bigint
+    ELSE 0
+  END > (extract(epoch from NOW()) * 1000 - 60000)::bigint
+)`;
+
 // Per-sandbox WORST-CASE rootfs footprint, in bytes. A sandbox's rootfs.ext4 is
 // thin-provisioned: the sandboxes.disk_gb the caller requests (Zod max 100, but
 // in practice ~2) is NOT the ext4 ceiling — the image is built to grow-to-fit up
@@ -312,6 +327,7 @@ async function tryAllocateOnAnyHost(
   gpus: number,
   datacenters: string[] | null,   // resolved DC codes to place on (region → DCs); null = anywhere
   preferTemplateDir: string | null,
+  preferTemplateId: string | null,
   excludeHostIds: string[] | null = null,
   family: string | null = null,
   preferSnapshotName: string | null = null,
@@ -414,15 +430,20 @@ async function tryAllocateOnAnyHost(
               ) THEN 1 ELSE 0 END
             ) DESC,`
           : sql``}
-        ${preferTemplateDir
+        ${preferTemplateDir || preferTemplateId
           ? sql`(
-              CASE WHEN EXISTS (
-                SELECT 1 FROM jsonb_array_elements(
-                         COALESCE(metadata->'templatePresence'->'templates', '[]'::jsonb)
-                       ) p
-                 WHERE p->>'name' = ${preferTemplateDir}
-                   AND (p->>'hasRootfs')::boolean = true
-              ) THEN 1 ELSE 0 END
+              CASE WHEN
+                ${preferTemplateDir ? sql`EXISTS (
+                  SELECT 1 FROM jsonb_array_elements(
+                           COALESCE(metadata->'templatePresence'->'templates', '[]'::jsonb)
+                         ) p
+                   WHERE p->>'name' = ${preferTemplateDir}
+                     AND COALESCE((p->>'hasRootfs')::boolean, false)
+                )` : sql`false`}
+                OR ${preferTemplateId
+                  ? recentTemplateMaterialization(preferTemplateId)
+                  : sql`false`}
+              THEN 1 ELSE 0 END
             ) DESC,`
           : sql``}
         -- Placement lottery, weighted by the resource that actually RUNS OUT.
@@ -534,6 +555,9 @@ export async function schedule(
     // materialized — see tryAllocateOnAnyHost. Omit for non-template
     // placements (warm-pool snapshot builders, manual scheduleOnHost).
     preferTemplateDir?: string | null;
+    // Exact immutable template id. A successful materialize command grants
+    // locality for 60 seconds while host heartbeat presence catches up.
+    preferTemplateId?: string | null;
     // Skip these hosts entirely. Used by the auto-failover retry loop so a
     // restore_from_backup that already failed on host A doesn't land on
     // host A again on the next attempt. Empty/omitted = no exclusion.
@@ -572,6 +596,7 @@ export async function schedule(
   // (capacity fallback across them); empty/unknown → null = anywhere.
   const datacenters = resolveRegionToDatacenters(req.region && req.region.length ? req.region : null);
   const preferTpl = req.preferTemplateDir && req.preferTemplateDir.length ? req.preferTemplateDir : null;
+  const preferTplId = req.preferTemplateId && req.preferTemplateId.length ? req.preferTemplateId : null;
   const exclude = req.excludeHostIds && req.excludeHostIds.length ? req.excludeHostIds : null;
   const family = req.family && req.family.length ? req.family : null;
   const preferSnap = req.preferSnapshotName && req.preferSnapshotName.length ? req.preferSnapshotName : null;
@@ -580,7 +605,7 @@ export async function schedule(
   const minSecretPolicyV = Math.max(0, req.minSecretPolicyV ?? 0);
 
   let row = await tryAllocateOnAnyHost(
-    dbOrTx, req, gpus, datacenters, preferTpl, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV,
+    dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV,
   );
   if (!row) {
     // Catch the burst case where capacity was just released but
@@ -591,7 +616,7 @@ export async function schedule(
     // it inside a tx would just lock the hosts table for ourselves.
     await reconcileHostCapacity(req.capacityReconcileExcludeSandboxId ?? null).catch(() => {});
     row = await tryAllocateOnAnyHost(
-      dbOrTx, req, gpus, datacenters, preferTpl, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV,
+      dbOrTx, req, gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured, requiredVsockCid, minSecretPolicyV,
     );
     if (!row) return null;
   }

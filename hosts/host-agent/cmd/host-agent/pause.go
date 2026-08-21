@@ -1250,9 +1250,8 @@ func loadAndResume(sandboxID string, egress *egresspolicy.Wire) (resumeIP string
 			return "", fmt.Errorf("guest not ready post-resume (disk-only boot)")
 		}
 		_ = os.Remove(src)
-		// Cold boot = fully-resident memory; clear any stale ondemand
-		// provenance so the NEXT stop takes a normal full snapshot.
-		_ = os.Remove(ondemandMarkerPath(jailDir))
+		// (Cold boot = fully-resident memory. startVM already reset the ondemand
+		// provenance for us — it owns that invariant for every cold-boot path.)
 		timing.begin("post_ready")
 		log.Printf("[host-agent] sandbox %s resumed DISK-ONLY (cold boot of kept rootfs, ip=%s)", sandboxID, ip)
 		return ip, nil
