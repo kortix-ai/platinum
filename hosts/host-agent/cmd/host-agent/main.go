@@ -2127,6 +2127,58 @@ type hostCommand struct {
 	Payload   json.RawMessage `json:"payload"`
 }
 
+type templateMaterializeFn func(
+	context.Context,
+	string,
+	string,
+	string,
+	string,
+	int64,
+) error
+
+func runTemplateMaterializeCommand(
+	ctx context.Context,
+	payload json.RawMessage,
+	materialize templateMaterializeFn,
+) (map[string]any, error) {
+	var p struct {
+		TemplateID       string `json:"templateId"`
+		ManifestS3Key    string `json:"manifestS3Key"`
+		ManifestS3Bucket string `json:"manifestS3Bucket"`
+		RootfsPath       string `json:"rootfsPath"`
+		TotalSizeBytes   int64  `json:"totalSizeBytes"`
+	}
+	if err := json.Unmarshal(payload, &p); err != nil {
+		return nil, fmt.Errorf("template.materialize: invalid payload: %w", err)
+	}
+	if p.ManifestS3Key == "" || p.RootfsPath == "" {
+		return nil, fmt.Errorf("template.materialize: manifestS3Key and rootfsPath are required")
+	}
+	if materialize == nil {
+		return nil, fmt.Errorf("template.materialize: CAS materializer not configured (PT_S3_* unset)")
+	}
+
+	tMat := time.Now()
+	// MaterializeFrom owns freshness. It checks the manifest ETag sidecar before
+	// accepting an existing file, and reassembles stale bytes. A bare os.Stat
+	// here would falsely report success for a reused path from an older build.
+	if err := heavyOpBackground(func() error {
+		return materialize(
+			ctx,
+			p.ManifestS3Bucket,
+			p.TemplateID,
+			p.ManifestS3Key,
+			p.RootfsPath,
+			p.TotalSizeBytes,
+		)
+	}); err != nil {
+		return nil, fmt.Errorf("template.materialize: %w", err)
+	}
+	ms := time.Since(tMat).Milliseconds()
+	log.Printf("[perf] prewarm materialize=%dms (template=%s) — first create here no longer pays it", ms, p.TemplateID)
+	return map[string]any{"templateId": p.TemplateID, "ms": ms}, nil
+}
+
 func handle(ctx context.Context, c hostCommand) {
 	t0 := time.Now()
 	sbxLabel := ""
@@ -3805,40 +3857,18 @@ func handle(ctx context.Context, c hostCommand) {
 		// Deliberately NOT the stateful/snapshot path — this is the plain
 		// chunked rootfs, the same assembly sandbox.create already performs.
 		//
-		// Idempotent: MaterializeFrom is a no-op when the file is present, so
-		// at-least-once redelivery costs nothing.
-		var p struct {
-			TemplateID       string `json:"templateId"`
-			ManifestS3Key    string `json:"manifestS3Key"`
-			ManifestS3Bucket string `json:"manifestS3Bucket"`
-			RootfsPath       string `json:"rootfsPath"`
-			TotalSizeBytes   int64  `json:"totalSizeBytes"`
+		// Idempotent: MaterializeFrom is a no-op only when the existing bytes
+		// match the current manifest. At-least-once delivery still costs one HEAD,
+		// while a stale reused path is repaired before we report success.
+		var materialize templateMaterializeFn
+		if casMat != nil {
+			materialize = casMat.MaterializeFrom
 		}
-		_ = json.Unmarshal(c.Payload, &p)
-		switch {
-		case p.ManifestS3Key == "" || p.RootfsPath == "":
-			errMsg = "template.materialize: manifestS3Key and rootfsPath are required"
-		case casMat == nil:
-			errMsg = "template.materialize: CAS materializer not configured (PT_S3_* unset)"
-		default:
-			if _, err := os.Stat(p.RootfsPath); err == nil {
-				result = map[string]any{"templateId": p.TemplateID, "alreadyPresent": true}
-				break
-			}
-			tMat := time.Now()
-			// heavyOp, exactly like the create path: a PREWARM must never win disk
-			// I/O against a guest that is actually booting. Starving a cold boot is
-			// what flipped sandboxes to failed-start during build storms, and a
-			// prewarm has no deadline worth defending.
-			if err := heavyOpBackground(func() error {
-				return casMat.MaterializeFrom(ctx, p.ManifestS3Bucket, p.TemplateID, p.ManifestS3Key, p.RootfsPath, p.TotalSizeBytes)
-			}); err != nil {
-				errMsg = fmt.Sprintf("template.materialize: %v", err)
-			} else {
-				ms := time.Since(tMat).Milliseconds()
-				log.Printf("[perf] prewarm materialize=%dms (template=%s) — first create here no longer pays it", ms, p.TemplateID)
-				result = map[string]any{"templateId": p.TemplateID, "ms": ms}
-			}
+		materialized, err := runTemplateMaterializeCommand(ctx, c.Payload, materialize)
+		if err != nil {
+			errMsg = err.Error()
+		} else {
+			result = materialized
 		}
 
 	case "template.evict":
