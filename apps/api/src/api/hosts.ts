@@ -2166,7 +2166,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                    LIMIT 31
                 ) recent
             ), '{}'::jsonb) || jsonb_build_object(
-              ${materializedTemplateId},
+              ${materializedTemplateId}::text,
               (extract(epoch from clock_timestamp()) * 1000)::bigint
             ),
             true

@@ -75,6 +75,34 @@ type ActiveMaterializationRow = {
   host_id: string;
 };
 
+async function retireUndeliverableTemplateMaterializations(
+  dbOrTx: typeof db | any,
+  templateId: string,
+): Promise<void> {
+  // sandbox_id is NULL for this optimization, so the generic orphan-command
+  // sweep cannot recover a command whose host disappears before polling it.
+  // Materialization is host-local and CAS-idempotent. Retiring work on a host
+  // that no longer heartbeats lets the same immutable rootfs move elsewhere
+  // without risking two writers to one filesystem.
+  await dbOrTx.execute(sql`
+    UPDATE ${hostCommands} c
+       SET status = 'failed',
+           finished_at = NOW(),
+           error_message = COALESCE(c.error_message || ' ', '')
+             || '[reconcile: materialization host unavailable before completion]'
+     WHERE c.op = 'template.materialize'
+       AND c.payload->>'templateId' = ${templateId}
+       AND c.status IN ('pending', 'running', 'in_progress')
+       AND NOT EXISTS (
+         SELECT 1
+           FROM ${hosts} h
+          WHERE h.id = c.host_id
+            AND h.state NOT IN ('lost', 'gone')
+            AND h.last_heartbeat > NOW() - INTERVAL '60 seconds'
+       )
+  `);
+}
+
 async function activeTemplateMaterialization(
   dbOrTx: typeof db | any,
   templateId: string,
@@ -128,6 +156,8 @@ export async function requestTemplateMaterialization(
 
   const decision = await db.transaction(async (tx) => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`template-materialize:${templateId}`}))`);
+
+    await retireUndeliverableTemplateMaterializations(tx, templateId);
 
     // Reuse the exact command even if its host became saturated after enqueue.
     // Eligibility applies to a NEW command, not to already-running disk work.
@@ -451,6 +481,7 @@ export async function prewarmTemplates(): Promise<void> {
         // recurring scan can observe the same missing rootfs before either one
         // inserts a command. The shared exact-template lock closes that race.
         await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`template-materialize:${r.template_id}`}))`);
+        await retireUndeliverableTemplateMaterializations(tx, r.template_id);
         if (await activeTemplateMaterialization(tx, r.template_id)) return null;
         const check = await tx.execute(sql`
           SELECT (

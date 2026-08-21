@@ -74,7 +74,7 @@ dbTest('successful materialization completion publishes exact host locality', as
 
   const response = await complete(commandId, 'done');
 
-  expect(response.status).toBe(200);
+  expect(response.status, await response.clone().text()).toBe(200);
   const value = await marker(templateId);
   expect(value).toBeGreaterThanOrEqual(before);
   expect(value).toBeLessThanOrEqual(Date.now());
@@ -96,7 +96,8 @@ dbTest('failed and duplicate completions cannot publish or refresh locality', as
     op: 'template.materialize',
     status: 'in_progress',
   });
-  expect((await complete(done, 'done')).status).toBe(200);
+  const doneResponse = await complete(done, 'done');
+  expect(doneResponse.status, await doneResponse.clone().text()).toBe(200);
   const otherTemplateId = `tpl_done_other_${process.pid}`;
   const other = await makeHostCommand(pg!, { hostId, templateId: otherTemplateId }, {
     op: 'template.materialize',

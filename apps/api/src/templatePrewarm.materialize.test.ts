@@ -29,6 +29,10 @@ const tx = {
       state.events.push('lock');
       return [];
     }
+    if (text.includes('materialization host unavailable before completion')) {
+      state.events.push('retire');
+      return [];
+    }
     if (text.includes('AS skip')) {
       state.events.push('recheck');
       return state.recheckRows;
@@ -144,7 +148,7 @@ test('queues one exact materialization atomically and wakes only after commit', 
     tx,
   });
   expect(state.events).toEqual([
-    'tx-start', 'lock', 'active', 'select', 'enqueue', 'tx-commit', 'wake', 'wait',
+    'tx-start', 'lock', 'retire', 'active', 'select', 'enqueue', 'tx-commit', 'wake', 'wait',
   ]);
   expect(state.wakes).toEqual(['host_fast']);
   expect(state.queries[0]).toContain('pg_advisory_xact_lock');
@@ -172,7 +176,9 @@ test('an exact in-flight command makes repeated requests idempotent', async () =
     commandId: 'cmd_existing',
   });
   expect(state.commands).toHaveLength(0);
-  expect(state.events).toEqual(['tx-start', 'lock', 'active', 'tx-commit']);
+  expect(state.events).toEqual(['tx-start', 'lock', 'retire', 'active', 'tx-commit']);
+  const activeQuery = state.queries.find((query) => query.includes('command_id')) ?? '';
+  expect(activeQuery).toContain("status\" IN ('pending', 'running', 'in_progress')");
 });
 
 test('a bounded wait timeout leaves a newly queued command in progress', async () => {
@@ -234,7 +240,7 @@ test('recurring and on-demand materialization share one advisory lock', async ()
   expect(state.commands).toHaveLength(1);
   expect(state.commands[0].tx).toBe(tx);
   expect(state.events).toEqual([
-    'scan', 'tx-start', 'lock', 'active', 'recheck', 'enqueue', 'tx-commit', 'wake',
+    'scan', 'tx-start', 'lock', 'retire', 'active', 'recheck', 'enqueue', 'tx-commit', 'wake',
   ]);
   expect(state.queries.filter((query) => query.includes('pg_advisory_xact_lock'))).toHaveLength(1);
 });
@@ -257,5 +263,5 @@ test('recurring prewarm reuses an exact command already running on another host'
 
   expect(state.commands).toHaveLength(0);
   expect(state.wakes).toHaveLength(0);
-  expect(state.events).toEqual(['scan', 'tx-start', 'lock', 'active', 'tx-commit']);
+  expect(state.events).toEqual(['scan', 'tx-start', 'lock', 'retire', 'active', 'tx-commit']);
 });

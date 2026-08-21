@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect } from 'bun:test';
+import { afterAll, beforeAll, beforeEach, expect } from 'bun:test';
 import type postgres from 'postgres';
 import { myDatacenters } from './regions';
 import { DB_READY, dbTest, intPg } from './test/integration';
@@ -6,6 +6,7 @@ import { requestTemplateMaterialization } from './templatePrewarm';
 
 const SUFFIX = `${process.pid}_${Date.now()}`;
 const HOST_ID = `host_materialize_race_${SUFFIX}`;
+const LOST_HOST_ID = `host_materialize_lost_${SUFFIX}`;
 const TEMPLATE_ID = `tpl_materialize_race_${SUFFIX}`;
 const TEMPLATE_NAME = `materialize-race-${SUFFIX}`;
 const REGION = myDatacenters()?.[0] ?? 'test-dc';
@@ -38,6 +39,15 @@ beforeAll(async () => {
     )
   `;
   await pg`
+    INSERT INTO hosts (
+      id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb,
+      cpu_allocated, ram_allocated_mb, disk_allocated_gb, last_heartbeat, metadata
+    ) VALUES (
+      ${LOST_HOST_ID}, ${REGION}, 'test-zone', '203.0.113.99', 'lost', 1000000, 16384, 1000,
+      0, 0, 0, now() - interval '10 minutes', ${pg.json({ s3Configured: true })}
+    )
+  `;
+  await pg`
     INSERT INTO templates (
       id, org_id, name, version, kernel_path, rootfs_path, default_cpu,
       default_ram_mb, default_disk_gb, state, manifest_s3_key,
@@ -50,6 +60,36 @@ beforeAll(async () => {
   `;
 });
 
+beforeEach(async () => {
+  if (!pg) return;
+  await pg`
+    DELETE FROM host_commands
+     WHERE op = 'template.materialize'
+       AND payload->>'templateId' = ${TEMPLATE_ID}
+  `;
+  await pg`
+    UPDATE hosts
+       SET state = 'ready', last_heartbeat = now(), cpu_allocated = 0,
+           metadata = ${pg.json({
+             s3Configured: true,
+             cpu_used_pct: 0,
+             mem_used_pct: 0,
+             load1: 0,
+             diskUsage: {
+               fsTotalBytes: 1024 * 1024 * 1024 * 1024,
+               fsAvailBytes: 1024 * 1024 * 1024 * 1024,
+             },
+             templatePresence: { templates: [] },
+           })}
+     WHERE id = ${HOST_ID}
+  `;
+  await pg`
+    UPDATE hosts
+       SET state = 'lost', last_heartbeat = now() - interval '10 minutes'
+     WHERE id = ${LOST_HOST_ID}
+  `;
+});
+
 afterAll(async () => {
   if (!pg) return;
   await pg`
@@ -59,8 +99,86 @@ afterAll(async () => {
   `;
   await pg`DELETE FROM sandboxes WHERE template_id = ${TEMPLATE_ID}`;
   await pg`DELETE FROM templates WHERE id = ${TEMPLATE_ID}`;
-  await pg`DELETE FROM hosts WHERE id = ${HOST_ID}`;
+  await pg`DELETE FROM hosts WHERE id IN (${HOST_ID}, ${LOST_HOST_ID})`;
   await pg.end();
+});
+
+dbTest('pending, running, and in_progress commands stay idempotent on a live host', async () => {
+  for (const status of ['pending', 'running', 'in_progress']) {
+    await pg!`
+      DELETE FROM host_commands
+       WHERE op = 'template.materialize'
+         AND payload->>'templateId' = ${TEMPLATE_ID}
+    `;
+    const commandId = `cmd_materialize_${status}_${SUFFIX}`;
+    await pg!`
+      INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status)
+      VALUES (
+        ${commandId}, ${HOST_ID}, NULL, 'template.materialize',
+        ${pg!.json({ templateId: TEMPLATE_ID })}, ${status}
+      )
+    `;
+
+    const result = await requestTemplateMaterialization(TEMPLATE_ID, {
+      cpu: TARGET_CPU,
+      ramMb: 512,
+      diskGb: 2,
+      datacenters: [REGION],
+    }, async () => { throw new Error('reused work must not wait'); });
+
+    expect(result).toEqual({
+      status: 'in_progress',
+      queued: 0,
+      hostId: HOST_ID,
+      commandId,
+    });
+  }
+});
+
+dbTest('a pending command on a lost or stale host cannot wedge the template', async () => {
+  for (const lostHost of [
+    { state: 'lost', heartbeat: new Date() },
+    { state: 'ready', heartbeat: new Date(Date.now() - 10 * 60_000) },
+  ]) {
+    await pg!`
+      DELETE FROM host_commands
+       WHERE op = 'template.materialize'
+         AND payload->>'templateId' = ${TEMPLATE_ID}
+    `;
+    await pg!`
+      UPDATE hosts
+         SET state = ${lostHost.state}, last_heartbeat = ${lostHost.heartbeat}
+       WHERE id = ${LOST_HOST_ID}
+    `;
+    const lostCommandId = `cmd_lost_${lostHost.state}_${SUFFIX}`;
+    await pg!`
+      INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status)
+      VALUES (
+        ${lostCommandId}, ${LOST_HOST_ID}, NULL, 'template.materialize',
+        ${pg!.json({ templateId: TEMPLATE_ID })}, 'pending'
+      )
+    `;
+
+    const result = await requestTemplateMaterialization(TEMPLATE_ID, {
+      cpu: TARGET_CPU,
+      ramMb: 512,
+      diskGb: 2,
+      datacenters: [REGION],
+    }, async () => null);
+    const [retired] = await pg!`
+      SELECT status, finished_at, error_message
+        FROM host_commands
+       WHERE id = ${lostCommandId}
+    `;
+
+    expect(result.status).toBe('in_progress');
+    expect(result.queued).toBe(1);
+    expect(result.hostId).toBe(HOST_ID);
+    expect(result.commandId).not.toBe(lostCommandId);
+    expect(retired.status).toBe('failed');
+    expect(retired.finished_at).not.toBeNull();
+    expect(retired.error_message).toContain('materialization host unavailable before completion');
+  }
 });
 
 dbTest('concurrent exact materialization requests enqueue one command and no sandbox', async () => {
