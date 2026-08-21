@@ -24,6 +24,10 @@ import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS } from '../invite
 import { getOrgSuspension } from '../orgSuspension';
 import { orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, cfgJson, cfgNumber, K, appsEnabled, volumesEnabled } from '../config';
 
+export const TEMPLATE_QUOTA_CAPABILITIES = Object.freeze({
+  atomicAdmission: true as const,
+});
+
 /**
  * Count an org's owners while holding a row lock on every owner row, inside the
  * caller's transaction.
@@ -502,7 +506,11 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         : null,
       sandboxes: { used: sandboxesUsed, cap: orgMaxSandboxes(auth.orgId) },
       inflight:  { used: inflightUsed,  cap: caps.inflight },
-      templates: { used: templatesUsed, cap: caps.templates },
+      templates: {
+        used: templatesUsed,
+        cap: caps.templates,
+        ...TEMPLATE_QUOTA_CAPABILITIES,
+      },
       perSandbox: { maxCpu: spec.maxCpu, maxRamMb: spec.maxRamMb, maxDiskGb: spec.maxDiskGb },
       pool: {
         cpu:    { used: used.cpu,    cap: pool.maxTotalCpu    > 0 ? pool.maxTotalCpu    : null },
