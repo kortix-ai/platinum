@@ -28,6 +28,12 @@ describe('benign command failures', () => {
     expect(isBenignCommandFailure('sandbox.backup', 'no api.sock for sandbox')).toBe(true);
   });
 
+  test('the delete guard working is benign', () => {
+    const deferred = 'sandbox.delete deferred: another command is still executing on '
+      + 'sbx_01M0JEQFS8AHN1ZDSQ9QBJ1PC3 — refusing to remove its on-disk state underneath a live operation';
+    expect(isBenignCommandFailure('sandbox.delete', deferred)).toBe(true);
+  });
+
   // ── everything below MUST still page ──────────────────────────────────────
 
   test('a real backup failure is NOT silenced', () => {
@@ -36,6 +42,12 @@ describe('benign command failures', () => {
     expect(isBenignCommandFailure('sandbox.backup',
       'tar: Cannot stat: No such file or directory')).toBe(false);
     expect(isBenignCommandFailure('sandbox.backup', 'no space left on device')).toBe(false);
+  });
+
+  test('only the delete guard wording is silenced', () => {
+    expect(isBenignCommandFailure('sandbox.delete', 'sandbox.delete: permission denied')).toBe(false);
+    expect(isBenignCommandFailure('sandbox.backup',
+      'sandbox.delete deferred: another command is still executing on sbx_x')).toBe(false);
   });
 
   test('other ops are NEVER silenced, even with the same wording', () => {

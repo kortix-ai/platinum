@@ -270,6 +270,13 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   // a user-facing path would still be a real error, and stays one.
   if (op === 'template.materialize' && /unknown op/.test(msg)) return true;
 
+  // A delete may deliberately defer while another command still owns this
+  // sandbox. The host must return it as failed so the existing retry/reaper
+  // cleanup path runs, but the guard prevented destructive work rather than
+  // reporting an infrastructure failure. Keep this wording and op scoped: a
+  // real delete failure (permission, I/O, teardown) must still page.
+  if (op === 'sandbox.delete' && /deferred: another command is still executing/.test(msg)) return true;
+
   // Only the background-copy ops: a user never waits on these.
   // EGRESS POLICY loses the same race as backup, for the same reason.
   //
