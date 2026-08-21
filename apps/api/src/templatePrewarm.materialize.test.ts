@@ -10,6 +10,8 @@ const state = {
   queries: [] as string[],
   waitCommandId: 'cmd_materialize',
   waitResult: { status: 'done', errorMessage: null } as any,
+  recurringRows: [] as any[],
+  recheckRows: [{ skip: false }] as any[],
 };
 
 const dialect = new PgDialect();
@@ -26,6 +28,10 @@ const tx = {
       state.events.push('lock');
       return [];
     }
+    if (text.includes('AS skip')) {
+      state.events.push('recheck');
+      return state.recheckRows;
+    }
     state.events.push('select');
     return state.rows;
   },
@@ -33,6 +39,11 @@ const tx = {
 
 mock.module('./db/client', () => ({
   db: {
+    execute: async (query: any) => {
+      state.queries.push(render(query));
+      state.events.push('scan');
+      return state.recurringRows;
+    },
     transaction: async (fn: (arg: any) => Promise<any>) => {
       state.events.push('tx-start');
       const result = await fn(tx);
@@ -60,7 +71,7 @@ mock.module('./commandWake', () => ({
 
 mock.module('./regionSql', () => ({ regionScope: () => sql`true` }));
 
-const { requestTemplateMaterialization } = await import('./templatePrewarm');
+const { prewarmTemplates, requestTemplateMaterialization } = await import('./templatePrewarm');
 
 const MISSING_ROW = {
   host_id: 'host_fast',
@@ -78,10 +89,12 @@ const MISSING_ROW = {
 
 const request = () => requestTemplateMaterialization(
   'tpl_exact',
-  async (commandId: string, timeoutMs: number) => {
+  {},
+  async (commandId: string, timeoutMs: number, pollMs?: number) => {
     state.events.push('wait');
     expect(commandId).toBe(state.waitCommandId);
     expect(timeoutMs).toBe(15_000);
+    expect(pollMs).toBe(500);
     return state.waitResult;
   },
 );
@@ -94,6 +107,8 @@ beforeEach(() => {
   state.queries.length = 0;
   state.waitCommandId = 'cmd_materialize';
   state.waitResult = { status: 'done', errorMessage: null };
+  state.recurringRows = [];
+  state.recheckRows = [{ skip: false }];
 });
 
 test('queues one exact materialization atomically and wakes only after commit', async () => {
@@ -200,4 +215,32 @@ test('the exact selector keeps the linear presence CTE and S3-capable host gate'
   expect(query).toContain('target AS MATERIALIZED');
   expect((query.match(/jsonb_array_elements/g) ?? []).length).toBe(1);
   expect(query).toContain("metadata->>'s3Configured'");
+  expect(query).toContain('cpu_total');
+  expect(query).toContain('ram_total_mb');
+  expect(query).toContain('disk_total_gb');
+  expect(query).toContain("recentMaterialization");
+  expect(query).not.toContain('finished_at > NOW()');
+});
+
+test('recurring and on-demand materialization share one advisory lock', async () => {
+  state.recurringRows = [{ ...MISSING_ROW }];
+
+  await prewarmTemplates();
+
+  expect(state.commands).toHaveLength(1);
+  expect(state.commands[0].tx).toBe(tx);
+  expect(state.events).toEqual([
+    'scan', 'tx-start', 'lock', 'recheck', 'enqueue', 'tx-commit', 'wake',
+  ]);
+  expect(state.queries.filter((query) => query.includes('pg_advisory_xact_lock'))).toHaveLength(1);
+});
+
+test('recurring prewarm recheck skips work won during the selector race', async () => {
+  state.recurringRows = [{ ...MISSING_ROW }];
+  state.recheckRows = [{ skip: true }];
+
+  await prewarmTemplates();
+
+  expect(state.commands).toHaveLength(0);
+  expect(state.wakes).toHaveLength(0);
 });

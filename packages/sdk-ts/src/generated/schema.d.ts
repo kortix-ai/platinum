@@ -617,6 +617,10 @@ export interface components {
             version?: string;
             state: string;
         };
+        ApiError: {
+            error: string;
+            code: string;
+        };
         TemplateMaterialization: {
             template_id: string;
             /** @enum {string} */
@@ -2237,6 +2241,24 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
             /** @description OK */
             502: {

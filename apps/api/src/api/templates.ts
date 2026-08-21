@@ -4,7 +4,11 @@ import { db } from '../db/client';
 import { templates, snapshots } from '../db/schema';
 import { ulid } from 'ulid';
 import { desc, eq, and, or, ne, isNull, sql as sqlExpr } from 'drizzle-orm';
-import { resolveRegionToDatacenters, publicRegionForDatacenter } from '../regions';
+import {
+  normalizeToPublicRegion,
+  resolveRegionToDatacenters,
+  publicRegionForDatacenter,
+} from '../regions';
 import type { AuthCtx } from '../auth';
 import { err } from '../apiError';
 import { orgLimits, orgTemplateSizeCapMb } from '../config';
@@ -1128,14 +1132,19 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }, 409);
     }
     const dir = tpl.rootfsPath.match(/\/templates\/([^/]+)\/rootfs\.ext4$/)?.[1];
-    if (!dir || dir !== templateDirName(tpl.orgId, tpl.name)) {
+    if (!dir) {
       return c.json({
-        error: 'template rootfs path does not match its storage scope',
+        error: 'template rootfs path is invalid',
         code: 'template_rootfs_invalid',
       }, 409);
     }
 
-    const result = await requestTemplateMaterialization(id);
+    const result = await requestTemplateMaterialization(id, {
+      cpu: tpl.defaultCpu,
+      ramMb: tpl.defaultRamMb,
+      diskGb: tpl.defaultDiskGb,
+      datacenters: resolveRegionToDatacenters(normalizeToPublicRegion(tpl.region)),
+    });
     await audit(c, 'template.materialize_requested', {
       resourceType: 'template',
       resourceId: id,

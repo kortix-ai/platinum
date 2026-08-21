@@ -12,11 +12,10 @@ test('recent successful exact materialization bridges locality until heartbeat c
   );
 
   expect(scheduler).toContain('preferTemplateId?: string | null');
-  expect(order).toContain("materialized.op = 'template.materialize'");
-  expect(order).toContain("materialized.status = 'done'");
-  expect(order).toContain("materialized.payload->>'templateId' = ${preferTemplateId}");
-  expect(order).toContain("materialized.created_at > NOW() - INTERVAL '35 minutes'");
-  expect(order).toContain("materialized.finished_at > NOW() - INTERVAL '60 seconds'");
+  expect(order).toContain('recentTemplateMaterialization(preferTemplateId)');
+  expect(scheduler).toContain("${metadata}->'recentMaterializations'->${templateId}");
+  expect(scheduler).toContain("${metadata}->'recentMaterializations'->>${templateId}");
+  expect(order).not.toContain('FROM ${hostCommands} materialized');
 });
 
 test('materialized rootfs locality stays below snapshots and above queue depth', () => {
@@ -25,7 +24,7 @@ test('materialized rootfs locality stays below snapshots and above queue depth',
     scheduler.indexOf('      LIMIT 1'),
   );
   const snapshot = order.indexOf("s->>'name' = ${preferSnapshotName}");
-  const materialized = order.indexOf("materialized.op = 'template.materialize'");
+  const materialized = order.indexOf('recentTemplateMaterialization(preferTemplateId)');
   const depth = order.indexOf('${hostInFlightDepth()} ASC,');
 
   expect(snapshot).toBeGreaterThan(-1);

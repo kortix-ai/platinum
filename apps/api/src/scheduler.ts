@@ -143,6 +143,21 @@ export const hostHealthGate = () => sql`
     AND COALESCE((metadata->>'load1')::float, 0) <= cpu_total * 1.5
     AND COALESCE(metadata->>'cordoned', '') <> 'true'`;
 
+// A successful exact materialization is visible before the next heartbeat
+// publishes templatePresence. Keep this bridge on the host row so the create
+// hot path reads one already-loaded JSON value instead of scanning the command
+// ledger for every candidate host.
+export const recentTemplateMaterialization = (
+  templateId: string,
+  metadata = sql`${hosts.metadata}`,
+) => sql`(
+  CASE
+    WHEN jsonb_typeof(${metadata}->'recentMaterializations'->${templateId}) = 'number'
+    THEN (${metadata}->'recentMaterializations'->>${templateId})::bigint
+    ELSE 0
+  END > (extract(epoch from NOW()) * 1000 - 60000)::bigint
+)`;
+
 // Per-sandbox WORST-CASE rootfs footprint, in bytes. A sandbox's rootfs.ext4 is
 // thin-provisioned: the sandboxes.disk_gb the caller requests (Zod max 100, but
 // in practice ~2) is NOT the ext4 ceiling — the image is built to grow-to-fit up
@@ -425,15 +440,9 @@ async function tryAllocateOnAnyHost(
                    WHERE p->>'name' = ${preferTemplateDir}
                      AND COALESCE((p->>'hasRootfs')::boolean, false)
                 )` : sql`false`}
-                OR ${preferTemplateId ? sql`EXISTS (
-                  SELECT 1 FROM ${hostCommands} materialized
-                   WHERE materialized.host_id = ${hosts}.id
-                     AND materialized.op = 'template.materialize'
-                     AND materialized.status = 'done'
-                     AND materialized.payload->>'templateId' = ${preferTemplateId}
-                     AND materialized.created_at > NOW() - INTERVAL '35 minutes'
-                     AND materialized.finished_at > NOW() - INTERVAL '60 seconds'
-                )` : sql`false`}
+                OR ${preferTemplateId
+                  ? recentTemplateMaterialization(preferTemplateId)
+                  : sql`false`}
               THEN 1 ELSE 0 END
             ) DESC,`
           : sql``}

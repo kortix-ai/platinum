@@ -167,6 +167,14 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['id', 'name', 'state'],
   },
+  ApiError: {
+    type: 'object',
+    properties: {
+      error: { type: 'string' },
+      code: { type: 'string' },
+    },
+    required: ['error', 'code'],
+  },
   TemplateMaterialization: {
     type: 'object',
     properties: {
@@ -729,6 +737,8 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/templates/{id}/materialize': {
     '200': ref('TemplateMaterialization'),
     '202': ref('TemplateMaterialization'),
+    '404': ref('ApiError'),
+    '409': ref('ApiError'),
     '502': ref('TemplateMaterialization'),
     '503': ref('TemplateMaterialization'),
   },

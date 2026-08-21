@@ -6,7 +6,7 @@ const state = {
   result: {
     status: 'ready', queued: 1, hostId: 'host_fast', commandId: 'cmd_materialize',
   } as any,
-  requests: [] as string[],
+  requests: [] as Array<{ templateId: string; target: any }>,
   audits: [] as Array<{ action: string; args: any }>,
 };
 
@@ -25,8 +25,8 @@ mock.module('../db/client', () => ({
 }));
 
 mock.module('../templatePrewarm', () => ({
-  requestTemplateMaterialization: async (templateId: string) => {
-    state.requests.push(templateId);
+  requestTemplateMaterialization: async (templateId: string, target: any) => {
+    state.requests.push({ templateId, target });
     return state.result;
   },
 }));
@@ -55,6 +55,11 @@ const READY_TEMPLATE = {
   rootfsPath: '/var/platinum/data/templates/org_owner__kortix-exact/rootfs.ext4',
   manifestS3Key: 'templates/tpl_exact/manifest.json',
   manifestS3Bucket: 'platinum-eu',
+  defaultCpu: 2,
+  defaultRamMb: 4096,
+  defaultDiskGb: 20,
+  totalSizeBytes: 21_474_836_480,
+  region: 'eu-west',
 };
 
 beforeEach(() => {
@@ -82,7 +87,15 @@ test('owner materializes one exact ready template without starting a sandbox', a
     host_id: 'host_fast',
     command_id: 'cmd_materialize',
   });
-  expect(state.requests).toEqual(['tpl_exact']);
+  expect(state.requests).toEqual([{
+    templateId: 'tpl_exact',
+    target: {
+      cpu: 2,
+      ramMb: 4096,
+      diskGb: 20,
+      datacenters: ['eu-west', 'fr-par', 'nl-ams'],
+    },
+  }]);
   expect(state.audits).toEqual([{
     action: 'template.materialize_requested',
     args: {
@@ -166,7 +179,7 @@ test('an admin can materialize a global template', async () => {
   };
 
   expect((await materialize()).status).toBe(200);
-  expect(state.requests).toEqual(['tpl_exact']);
+  expect(state.requests).toHaveLength(1);
 });
 
 test('missing and non-ready templates do not enqueue commands', async () => {
@@ -185,5 +198,38 @@ test('a ready template without CAS metadata is rejected', async () => {
   const response = await materialize();
   expect(response.status).toBe(409);
   expect(await response.json()).toMatchObject({ code: 'template_not_chunked' });
+  expect(state.requests).toHaveLength(0);
+});
+
+test('a derived template can materialize its canonical parent rootfs', async () => {
+  state.template = {
+    ...READY_TEMPLATE,
+    id: 'tpl_derived',
+    name: 'kortix-derived-alias',
+    rootfsPath: READY_TEMPLATE.rootfsPath,
+  };
+
+  const response = await materialize('tpl_derived');
+
+  expect(response.status).toBe(200);
+  expect(state.requests[0]).toMatchObject({ templateId: 'tpl_derived' });
+});
+
+test('a legacy datacenter pin prewarms every datacenter create can select', async () => {
+  state.template = { ...READY_TEMPLATE, region: 'fr-par' };
+
+  const response = await materialize();
+
+  expect(response.status).toBe(200);
+  expect(state.requests[0].target.datacenters).toEqual(['eu-west', 'fr-par', 'nl-ams']);
+});
+
+test('a malformed rootfs path is rejected before fleet work is queued', async () => {
+  state.template = { ...READY_TEMPLATE, rootfsPath: '/tmp/rootfs.ext4' };
+
+  const response = await materialize();
+
+  expect(response.status).toBe(409);
+  expect(await response.json()).toMatchObject({ code: 'template_rootfs_invalid' });
   expect(state.requests).toHaveLength(0);
 });

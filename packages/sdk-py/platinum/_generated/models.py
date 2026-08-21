@@ -142,6 +142,11 @@ class TemplateInfo(BaseModel):
     state: str
 
 
+class ApiError(BaseModel):
+    error: str
+    code: str
+
+
 class Status(Enum):
     ready = 'ready'
     in_progress = 'in_progress'

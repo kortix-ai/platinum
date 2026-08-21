@@ -2126,6 +2126,54 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       )).returning({ id: hostCommands.id });
       if (!finalized.length) { duplicateRace = true; return; }
 
+      // Bridge a successful exact materialization to placement immediately.
+      // templatePresence arrives on the next heartbeat. Keeping this short-lived
+      // marker on the host row avoids a host_commands scan in every sandbox
+      // placement while preserving exact template-generation identity.
+      const materializedTemplateId = origCmd?.op === 'template.materialize'
+        && body.status === 'done'
+        && typeof (origCmd.payload as any)?.templateId === 'string'
+        ? (origCmd.payload as any).templateId as string
+        : null;
+      if (materializedTemplateId) {
+        await tx.update(hosts).set({
+          metadata: sql`jsonb_set(
+            COALESCE(${hosts.metadata}, '{}'::jsonb),
+            '{recentMaterializations}',
+            COALESCE((
+              SELECT jsonb_object_agg(recent.key, recent.value)
+                FROM (
+                  SELECT entry.key, entry.value
+                    FROM jsonb_each(
+                      CASE
+                        WHEN jsonb_typeof(
+                          COALESCE(${hosts.metadata}, '{}'::jsonb)->'recentMaterializations'
+                        ) = 'object'
+                        THEN COALESCE(${hosts.metadata}, '{}'::jsonb)->'recentMaterializations'
+                        ELSE '{}'::jsonb
+                      END
+                    ) entry
+                   WHERE CASE
+                     WHEN jsonb_typeof(entry.value) = 'number'
+                     THEN (entry.value #>> '{}')::bigint
+                     ELSE 0
+                   END > (extract(epoch from clock_timestamp()) * 1000 - 60000)::bigint
+                   ORDER BY CASE
+                     WHEN jsonb_typeof(entry.value) = 'number'
+                     THEN (entry.value #>> '{}')::bigint
+                     ELSE 0
+                   END DESC
+                   LIMIT 31
+                ) recent
+            ), '{}'::jsonb) || jsonb_build_object(
+              ${materializedTemplateId},
+              (extract(epoch from clock_timestamp()) * 1000)::bigint
+            ),
+            true
+          )`,
+        }).where(eq(hosts.id, hostId));
+      }
+
       if (body.sandboxStateUpdate) {
         const u = body.sandboxStateUpdate;
         const upd: any = { state: u.state };

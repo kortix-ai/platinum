@@ -7,7 +7,8 @@ import { schedule } from './scheduler';
 let pg: ReturnType<typeof postgres> | null = null;
 const hostIds: string[] = [];
 const commandIds: string[] = [];
-const POLICY_V = 2_700_001;
+let policyV = 2_700_000;
+let currentPolicyV = policyV;
 const TEMPLATE_ID = 'tpl_materialize_locality_test';
 const TEMPLATE_DIR = 'org_test__kortix-exact';
 
@@ -22,24 +23,33 @@ afterAll(async () => {
   await pg.end();
 });
 
-async function host(name: string, hasRootfs = false): Promise<string> {
+async function host(
+  name: string,
+  opts: {
+    hasRootfs?: boolean;
+    recentMaterializations?: Record<string, number | string>;
+  } = {},
+): Promise<string> {
   const id = await makeHost(pg!, { id: `host_materialize_${name}_${process.pid}`, state: 'ready' });
   hostIds.push(id);
   await pg!`UPDATE hosts
                SET state = 'ready', proxy_reachable = true,
-                   cpu_total = 240, cpu_allocated = 0,
+                   cpu_total = 1000000, cpu_allocated = 0,
                    ram_total_mb = 386303, ram_allocated_mb = 0,
                    disk_total_gb = 6000, disk_allocated_gb = 0,
                    gpu_total = 0, gpu_allocated = 0,
-                   secret_policy_v = ${POLICY_V}, last_heartbeat = NOW(),
+                   secret_policy_v = ${currentPolicyV}, last_heartbeat = NOW(),
                    metadata = ${pg!.json({
                      cpu_used_pct: 5,
                      mem_used_pct: 5,
                      load1: 1,
                      diskUsage: { fsTotalBytes: 7_450_000_000_000, fsAvailBytes: 4_000_000_000_000 },
                      templatePresence: {
-                       templates: hasRootfs ? [{ name: TEMPLATE_DIR, hasRootfs: true }] : [],
+                       templates: opts.hasRootfs ? [{ name: TEMPLATE_DIR, hasRootfs: true }] : [],
                      },
+                     ...(opts.recentMaterializations
+                       ? { recentMaterializations: opts.recentMaterializations }
+                       : {}),
                    })}::jsonb
              WHERE id = ${id}`;
   return id;
@@ -72,21 +82,25 @@ async function resetCapacity(): Promise<void> {
 
 async function place(): Promise<string | undefined> {
   const result = await schedule({
-    cpu: 2,
+    // A unique large shape prevents unrelated ready fixtures from entering the
+    // candidate set even when they advertise a higher secret policy version.
+    cpu: 900_000,
     ramMb: 4096,
     diskGb: 20,
     gpus: 0,
     preferTemplateDir: TEMPLATE_DIR,
     preferTemplateId: TEMPLATE_ID,
-    minSecretPolicyV: POLICY_V,
+    minSecretPolicyV: currentPolicyV,
   });
   return result?.hostId;
 }
 
 dbTest('recent exact materialization outranks a shallower remote host', async () => {
-  const local = await host('local');
+  currentPolicyV = ++policyV;
+  const local = await host('local', {
+    recentMaterializations: { [TEMPLATE_ID]: Date.now() },
+  });
   await host('remote');
-  await command(local, TEMPLATE_ID, 'done', new Date());
   // Locality must outrank queue depth. Without the bridge this command makes
   // the local host lose to the depth-zero remote host.
   await command(local, null, 'pending', null, 'sandbox.backup');
@@ -95,37 +109,49 @@ dbTest('recent exact materialization outranks a shallower remote host', async ()
 });
 
 dbTest('only recent successful exact materialization grants locality', async () => {
-  const local = await host('cases_local');
+  currentPolicyV = ++policyV;
+  const local = await host('cases_local', {
+    recentMaterializations: { tpl_wrong: Date.now() },
+  });
   const remote = await host('cases_remote');
-  const materialize = await command(local, 'tpl_wrong', 'done', new Date());
   await command(local, null, 'pending', null, 'sandbox.backup');
 
-  expect(await place()).toBe(remote);
-  await resetCapacity();
-
-  await pg!`UPDATE host_commands
-               SET payload = ${pg!.json({ templateId: TEMPLATE_ID })},
-                   status = 'failed', finished_at = NOW()
-             WHERE id = ${materialize}`;
-  expect(await place()).toBe(remote);
-  await resetCapacity();
-
-  await pg!`UPDATE host_commands
-               SET status = 'pending', finished_at = NULL
-             WHERE id = ${materialize}`;
-  expect(await place()).toBe(remote);
-  await resetCapacity();
-
-  await pg!`UPDATE host_commands
-               SET status = 'done', created_at = NOW() - INTERVAL '2 minutes',
-                   finished_at = NOW() - INTERVAL '61 seconds'
-             WHERE id = ${materialize}`;
   expect(await place()).toBe(remote);
   await resetCapacity();
 
   await pg!`UPDATE hosts
                SET metadata = jsonb_set(
                  metadata,
+                 '{recentMaterializations}',
+                 ${pg!.json({ [TEMPLATE_ID]: Date.now() - 61_000 })}::jsonb
+               )
+             WHERE id = ${local}`;
+  expect(await place()).toBe(remote);
+  await resetCapacity();
+
+  await pg!`UPDATE hosts
+               SET metadata = jsonb_set(
+                 metadata,
+                 '{recentMaterializations}',
+                 ${pg!.json({ [TEMPLATE_ID]: 'not-a-number' })}::jsonb
+               )
+             WHERE id = ${local}`;
+  expect(await place()).toBe(remote);
+  await resetCapacity();
+
+  await pg!`UPDATE hosts
+               SET metadata = jsonb_set(
+                 metadata,
+                 '{recentMaterializations}',
+                 ${pg!.json({ [TEMPLATE_ID]: Date.now() })}::jsonb
+               )
+             WHERE id = ${local}`;
+  expect(await place()).toBe(local);
+  await resetCapacity();
+
+  await pg!`UPDATE hosts
+               SET metadata = jsonb_set(
+                 metadata - 'recentMaterializations',
                  '{templatePresence,templates}',
                  ${pg!.json([{ name: TEMPLATE_DIR, hasRootfs: true }])}::jsonb
                )
