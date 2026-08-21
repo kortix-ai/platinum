@@ -218,10 +218,22 @@ func (e *endpointState) acquireRead(now time.Time) bool {
 
 // availableForFill keeps disposable background writes from consuming the
 // single half-open recovery probe reserved for foreground resume reads.
+//
+// An EXPIRED read window admits fills. This used to require openUntil.IsZero(),
+// i.e. "a read has proven the node healthy since it last failed" — but only a
+// foreground read can zero it, and a producer-heavy host can go hours without
+// one. PROD 2026-08-21 (ams-3): the read circuit opened during a network
+// outage, the outage was fixed, and every fill stayed suppressed for the rest
+// of the agent's life because no restore ever came to run the probe — the
+// producer path could not heal itself by construction. Fills carry their own
+// circuit (fillOpenUntil/fillFailures), so if the node is still bad the first
+// post-window fill re-suppresses them within one failure window; what they must
+// never do is wait on read traffic that may never arrive. A genuinely open
+// window and an in-flight read probe still suppress, as before.
 func (e *endpointState) availableForFill(now time.Time) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.openUntil.IsZero() && !e.probing && !now.Before(e.fillOpenUntil)
+	return !now.Before(e.openUntil) && !e.probing && !now.Before(e.fillOpenUntil)
 }
 
 // client returns this endpoint's own pinned http.Client when it has one,
