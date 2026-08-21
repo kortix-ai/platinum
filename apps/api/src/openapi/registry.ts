@@ -167,6 +167,19 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['id', 'name', 'state'],
   },
+  TemplateMaterialization: {
+    type: 'object',
+    properties: {
+      template_id: { type: 'string' },
+      status: { type: 'string', enum: ['ready', 'in_progress', 'failed', 'unavailable'] },
+      queued: { type: 'integer', minimum: 0, maximum: 1 },
+      host_id: { type: 'string' },
+      command_id: { type: 'string' },
+      error: { type: 'string' },
+      code: { type: 'string' },
+    },
+    required: ['template_id', 'status', 'queued'],
+  },
   Identity: {
     type: 'object',
     properties: {
@@ -713,6 +726,12 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     },
   },
   'GET /v1/templates': { '200': { type: 'array', items: ref('TemplateInfo') } },
+  'POST /v1/templates/{id}/materialize': {
+    '200': ref('TemplateMaterialization'),
+    '202': ref('TemplateMaterialization'),
+    '502': ref('TemplateMaterialization'),
+    '503': ref('TemplateMaterialization'),
+  },
   'GET /v1/regions': { '200': { type: 'array', items: ref('Region') } },
   'GET /v1/me': { '200': ref('Identity') },
   'GET /health': { '200': ref('Health') },

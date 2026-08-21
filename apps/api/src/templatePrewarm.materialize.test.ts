@@ -1,0 +1,203 @@
+import { beforeEach, expect, mock, test } from 'bun:test';
+import { PgDialect } from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
+
+const state = {
+  rows: [] as any[],
+  events: [] as string[],
+  commands: [] as any[],
+  wakes: [] as string[],
+  queries: [] as string[],
+  waitCommandId: 'cmd_materialize',
+  waitResult: { status: 'done', errorMessage: null } as any,
+};
+
+const dialect = new PgDialect();
+const render = (query: any): string => {
+  try { return dialect.sqlToQuery(query).sql; }
+  catch { return ''; }
+};
+
+const tx = {
+  execute: async (query: any) => {
+    const text = render(query);
+    state.queries.push(text);
+    if (text.includes('pg_advisory_xact_lock')) {
+      state.events.push('lock');
+      return [];
+    }
+    state.events.push('select');
+    return state.rows;
+  },
+};
+
+mock.module('./db/client', () => ({
+  db: {
+    transaction: async (fn: (arg: any) => Promise<any>) => {
+      state.events.push('tx-start');
+      const result = await fn(tx);
+      state.events.push('tx-commit');
+      return result;
+    },
+  },
+  url: '',
+}));
+
+mock.module('./hostCommandPolicy', () => ({
+  enqueueHostCommand: async (args: any, commandTx?: any) => {
+    state.events.push('enqueue');
+    state.commands.push({ args, tx: commandTx });
+    return 'cmd_materialize';
+  },
+}));
+
+mock.module('./commandWake', () => ({
+  wakeHost: (hostId: string) => {
+    state.events.push('wake');
+    state.wakes.push(hostId);
+  },
+}));
+
+mock.module('./regionSql', () => ({ regionScope: () => sql`true` }));
+
+const { requestTemplateMaterialization } = await import('./templatePrewarm');
+
+const MISSING_ROW = {
+  host_id: 'host_fast',
+  template_id: 'tpl_exact',
+  rootfs_path: '/var/platinum/data/templates/org_owner__kortix-exact/rootfs.ext4',
+  manifest_s3_key: 'templates/tpl_exact/manifest.json',
+  manifest_s3_bucket: 'platinum-eu',
+  total_size_bytes: '21474836480',
+  dir: 'org_owner__kortix-exact',
+  has_rootfs: false,
+  materialize_command_id: null,
+  host_inflight: false,
+  s3_configured: true,
+};
+
+const request = () => requestTemplateMaterialization(
+  'tpl_exact',
+  async (commandId: string, timeoutMs: number) => {
+    state.events.push('wait');
+    expect(commandId).toBe(state.waitCommandId);
+    expect(timeoutMs).toBe(15_000);
+    return state.waitResult;
+  },
+);
+
+beforeEach(() => {
+  state.rows = [];
+  state.events.length = 0;
+  state.commands.length = 0;
+  state.wakes.length = 0;
+  state.queries.length = 0;
+  state.waitCommandId = 'cmd_materialize';
+  state.waitResult = { status: 'done', errorMessage: null };
+});
+
+test('queues one exact materialization atomically and wakes only after commit', async () => {
+  state.rows = [{ ...MISSING_ROW }];
+
+  const result = await request();
+
+  expect(result).toEqual({
+    status: 'ready',
+    queued: 1,
+    hostId: 'host_fast',
+    commandId: 'cmd_materialize',
+  });
+  expect(state.commands).toHaveLength(1);
+  expect(state.commands[0]).toEqual({
+    args: {
+      hostId: 'host_fast',
+      sandboxId: null,
+      op: 'template.materialize',
+      payload: {
+        templateId: 'tpl_exact',
+        manifestS3Key: 'templates/tpl_exact/manifest.json',
+        manifestS3Bucket: 'platinum-eu',
+        rootfsPath: MISSING_ROW.rootfs_path,
+        totalSizeBytes: 21474836480,
+      },
+    },
+    tx,
+  });
+  expect(state.events).toEqual(['tx-start', 'lock', 'select', 'enqueue', 'tx-commit', 'wake', 'wait']);
+  expect(state.wakes).toEqual(['host_fast']);
+  expect(state.queries[0]).toContain('pg_advisory_xact_lock');
+});
+
+test('an existing rootfs is ready and enqueues no command', async () => {
+  state.rows = [{ ...MISSING_ROW, has_rootfs: true }];
+
+  expect(await request()).toEqual({
+    status: 'ready', queued: 0, hostId: 'host_fast',
+  });
+  expect(state.commands).toHaveLength(0);
+  expect(state.wakes).toHaveLength(0);
+});
+
+test('an exact in-flight command makes repeated requests idempotent', async () => {
+  state.rows = [{
+    ...MISSING_ROW,
+    materialize_command_id: 'cmd_existing',
+    host_inflight: true,
+  }];
+  state.waitCommandId = 'cmd_existing';
+  state.waitResult = null;
+
+  expect(await request()).toEqual({
+    status: 'in_progress',
+    queued: 0,
+    hostId: 'host_fast',
+    commandId: 'cmd_existing',
+  });
+  expect(state.commands).toHaveLength(0);
+});
+
+test('a bounded wait timeout leaves a newly queued command in progress', async () => {
+  state.rows = [{ ...MISSING_ROW }];
+  state.waitResult = null;
+
+  expect(await request()).toEqual({
+    status: 'in_progress',
+    queued: 1,
+    hostId: 'host_fast',
+    commandId: 'cmd_materialize',
+  });
+});
+
+test('a terminal host failure is returned with its exact error', async () => {
+  state.rows = [{ ...MISSING_ROW }];
+  state.waitResult = { status: 'failed', errorMessage: 'S3 read denied' };
+
+  expect(await request()).toEqual({
+    status: 'failed',
+    queued: 1,
+    hostId: 'host_fast',
+    commandId: 'cmd_materialize',
+    error: 'S3 read denied',
+  });
+});
+
+test('a busy or absent fleet reports unavailable instead of silently accepting nothing', async () => {
+  state.rows = [{ ...MISSING_ROW, host_inflight: true }];
+  expect(await request()).toEqual({ status: 'unavailable', queued: 0 });
+
+  state.rows = [];
+  expect(await request()).toEqual({ status: 'unavailable', queued: 0 });
+  expect(state.commands).toHaveLength(0);
+});
+
+test('the exact selector keeps the linear presence CTE and S3-capable host gate', async () => {
+  state.rows = [{ ...MISSING_ROW, has_rootfs: true }];
+  await request();
+
+  const query = state.queries[1];
+  expect(query).toContain('ready_hosts AS MATERIALIZED');
+  expect(query).toContain('presence AS MATERIALIZED');
+  expect(query).toContain('target AS MATERIALIZED');
+  expect((query.match(/jsonb_array_elements/g) ?? []).length).toBe(1);
+  expect(query).toContain("metadata->>'s3Configured'");
+});

@@ -45,6 +45,21 @@ If you omit `entrypoint`, the image's own `CMD`/`ENTRYPOINT` runs at boot, super
 
 When the template is `ready`, create sandboxes with `"template": "py3-data"`. See [Sandboxes](sandboxes.md).
 
+## Prepare the first boot
+
+Use exact-template materialization after a build when first-boot latency matters.
+This assembles the immutable rootfs on one eligible host. It does not start a VM
+or consume running-sandbox quota.
+
+```curl
+curl -X POST "$PT_API_URL/v1/templates/tpl_01K…/materialize" \
+  -H "Authorization: Bearer $PT_TOKEN"
+```
+
+The route waits up to 15 seconds. It returns `200` when the rootfs is ready. It
+returns `202` when assembly continues in the background. Repeating the request
+reuses the same in-flight command.
+
 ## Build with code
 
 `Template` also defines an image as a chain of steps in code — `pipInstall`, `aptInstall`, `copy`, `workdir`, and more. The [declarative builder](declarative-builder.md) page owns the full step reference and examples, including inline builds at sandbox create.

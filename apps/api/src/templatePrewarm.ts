@@ -30,6 +30,7 @@ import { hosts, templates, sandboxes, hostCommands } from './db/schema';
 import { enqueueHostCommand } from './hostCommandPolicy';
 import { regionScope } from './regionSql';
 import { wakeHost } from './commandWake';
+import { waitForCommand } from './api/_helpers';
 
 // A template counts as HOT if something spawned from it recently. Long enough to
 // cover a working day's generations, short enough that we don't warm the fleet
@@ -50,9 +51,188 @@ type Row = {
   template_id: string;
   rootfs_path: string;
   manifest_s3_key: string;
+  manifest_s3_bucket: string | null;
   total_size_bytes: string | number | null;
   dir: string;
 };
+
+type ExactRow = Row & {
+  has_rootfs: boolean;
+  materialize_command_id: string | null;
+  host_inflight: boolean;
+  s3_configured: boolean;
+};
+
+export type TemplateMaterializationResult = {
+  status: 'in_progress' | 'ready' | 'unavailable' | 'failed';
+  queued: number;
+  hostId?: string;
+  commandId?: string;
+  error?: string;
+};
+
+// Queue one exact, immutable template generation before a user asks to boot it.
+// This creates no sandbox and starts no VM. The advisory lock makes repeated or
+// concurrent requests idempotent at the control plane. The host operation is
+// itself idempotent when the rootfs already exists.
+export async function requestTemplateMaterialization(
+  templateId: string,
+  wait: typeof waitForCommand = waitForCommand,
+): Promise<TemplateMaterializationResult> {
+  let wakeHostId: string | null = null;
+
+  const decision = await db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`template-materialize:${templateId}`}))`);
+
+    // Keep presence expansion linear in host count. A correlated expansion here
+    // reintroduces the 72x query regression documented in prewarmTemplates().
+    const rows = await tx.execute(sql`
+      WITH ready_hosts AS MATERIALIZED (
+        SELECT h.id, h.metadata
+          FROM ${hosts} h
+         WHERE h.state = 'ready'
+           AND COALESCE(h.metadata->>'cordoned', '') <> 'true'
+           AND extract(epoch from now() - h.last_heartbeat) < 30
+           AND ${regionScope(sql`h.region`)}
+      ),
+      presence AS MATERIALIZED (
+        SELECT rh.id AS host_id, e.value->>'name' AS dir
+          FROM ready_hosts rh
+          CROSS JOIN LATERAL jsonb_array_elements(
+                 CASE WHEN jsonb_typeof(rh.metadata->'templatePresence'->'templates') = 'array'
+                      THEN rh.metadata->'templatePresence'->'templates'
+                      ELSE '[]'::jsonb END) e
+         WHERE COALESCE((e.value->>'hasRootfs')::boolean, false)
+      ),
+      target AS MATERIALIZED (
+        SELECT t.id, t.rootfs_path, t.manifest_s3_key, t.manifest_s3_bucket,
+               t.total_size_bytes,
+               (regexp_match(t.rootfs_path, '/templates/([^/]+)/'))[1] AS dir
+          FROM ${templates} t
+         WHERE t.id = ${templateId}
+           AND t.state = 'ready'
+           AND t.manifest_s3_key IS NOT NULL
+           AND t.rootfs_path IS NOT NULL
+           AND (regexp_match(t.rootfs_path, '/templates/([^/]+)/'))[1]
+               = CASE WHEN t.org_id IS NULL THEN t.name
+                      ELSE lower(t.org_id) || '__' || t.name END
+      )
+      SELECT rh.id AS host_id, target.id AS template_id, target.rootfs_path,
+             target.manifest_s3_key, target.manifest_s3_bucket,
+             target.total_size_bytes, target.dir,
+             EXISTS (
+               SELECT 1 FROM presence p
+                WHERE p.host_id = rh.id AND p.dir = target.dir
+             ) AS has_rootfs,
+             (
+               SELECT c.id FROM ${hostCommands} c
+                WHERE c.host_id = rh.id
+                  AND c.op = 'template.materialize'
+                  AND c.payload->>'templateId' = target.id
+                  AND c.status IN ('pending', 'running', 'in_progress')
+                ORDER BY c.created_at DESC
+                LIMIT 1
+             ) AS materialize_command_id,
+             EXISTS (
+               SELECT 1 FROM ${hostCommands} c
+                WHERE c.host_id = rh.id
+                  AND c.op = 'template.materialize'
+                  AND c.status IN ('pending', 'running', 'in_progress')
+             ) AS host_inflight,
+             COALESCE((rh.metadata->>'s3Configured')::boolean, false) AS s3_configured
+        FROM ready_hosts rh
+        CROSS JOIN target
+       WHERE target.dir IS NOT NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM ${hostCommands} c
+            WHERE c.host_id = rh.id
+              AND c.op = 'template.materialize'
+              AND c.error_message ILIKE '%unknown op%'
+              AND c.created_at > NOW() - INTERVAL '2 hours'
+         )
+       ORDER BY has_rootfs DESC, materialize_command_id NULLS LAST,
+                (SELECT count(*) FROM ${hostCommands} depth
+                  WHERE depth.host_id = rh.id
+                    AND depth.status IN ('pending', 'in_progress')) ASC
+    `) as ExactRow[];
+
+    const present = rows.find((row) => row.has_rootfs);
+    if (present) {
+      return { kind: 'ready', hostId: present.host_id } as const;
+    }
+    const active = rows.find((row) => row.materialize_command_id);
+    if (active?.materialize_command_id) {
+      return {
+        kind: 'wait',
+        hostId: active.host_id,
+        commandId: active.materialize_command_id,
+        queued: 0,
+      } as const;
+    }
+
+    const candidate = rows.find((row) => !row.host_inflight && row.s3_configured);
+    if (!candidate) return { kind: 'unavailable' } as const;
+
+    const commandId = await enqueueHostCommand({
+      hostId: candidate.host_id,
+      sandboxId: null,
+      op: 'template.materialize',
+      payload: {
+        templateId: candidate.template_id,
+        manifestS3Key: candidate.manifest_s3_key,
+        ...(candidate.manifest_s3_bucket
+          ? { manifestS3Bucket: candidate.manifest_s3_bucket }
+          : {}),
+        rootfsPath: candidate.rootfs_path,
+        totalSizeBytes: Number(candidate.total_size_bytes ?? 0) || undefined,
+      },
+    }, tx);
+    wakeHostId = candidate.host_id;
+    return {
+      kind: 'wait',
+      hostId: candidate.host_id,
+      commandId,
+      queued: 1,
+    } as const;
+  });
+
+  // Transactional command inserts are invisible until commit. Wake only after
+  // db.transaction() returns, or the long poll can consume an empty wakeup.
+  if (wakeHostId) wakeHost(wakeHostId);
+  if (decision.kind === 'ready') {
+    return { status: 'ready', queued: 0, hostId: decision.hostId };
+  }
+  if (decision.kind === 'unavailable') {
+    return { status: 'unavailable', queued: 0 };
+  }
+
+  // Wait outside the advisory-lock transaction. The host performs disk-heavy
+  // work, so keeping a database connection pinned here can exhaust the pool.
+  const command = await wait(decision.commandId, 15_000);
+  if (!command) {
+    return {
+      status: 'in_progress',
+      queued: decision.queued,
+      hostId: decision.hostId,
+      commandId: decision.commandId,
+    };
+  }
+  if (command.status === 'failed') {
+    return {
+      status: 'failed',
+      queued: decision.queued,
+      hostId: decision.hostId,
+      commandId: decision.commandId,
+      error: command.errorMessage ?? 'template materialization failed',
+    };
+  }
+  return {
+    status: 'ready',
+    queued: decision.queued,
+    hostId: decision.hostId,
+    commandId: decision.commandId,
+  };
+}
 
 export async function prewarmTemplates(): Promise<void> {
   // The host reports presence as metadata.templatePresence.templates[] with
@@ -117,7 +297,8 @@ export async function prewarmTemplates(): Promise<void> {
        WHERE COALESCE((e.value->>'hasRootfs')::boolean, false)
     ),
     hot AS MATERIALIZED (
-      SELECT t.id, t.rootfs_path, t.manifest_s3_key, t.total_size_bytes,
+      SELECT t.id, t.rootfs_path, t.manifest_s3_key, t.manifest_s3_bucket,
+             t.total_size_bytes,
              (regexp_match(t.rootfs_path, '/templates/([^/]+)/'))[1] AS dir
         FROM ${templates} t
        WHERE t.state = 'ready'
@@ -151,7 +332,8 @@ export async function prewarmTemplates(): Promise<void> {
          )
     )
     SELECT rh.id AS host_id, hot.id AS template_id, hot.rootfs_path,
-           hot.manifest_s3_key, hot.total_size_bytes, hot.dir
+           hot.manifest_s3_key, hot.manifest_s3_bucket,
+           hot.total_size_bytes, hot.dir
       FROM ready_hosts rh
       CROSS JOIN hot
      WHERE hot.dir IS NOT NULL
@@ -205,6 +387,7 @@ export async function prewarmTemplates(): Promise<void> {
         payload: {
           templateId: r.template_id,
           manifestS3Key: r.manifest_s3_key,
+          ...(r.manifest_s3_bucket ? { manifestS3Bucket: r.manifest_s3_bucket } : {}),
           rootfsPath: r.rootfs_path,
           totalSizeBytes: Number(r.total_size_bytes ?? 0) || undefined,
         },

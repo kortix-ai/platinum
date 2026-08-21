@@ -220,20 +220,26 @@ describe('which hosts are eligible at all', () => {
 // behavioural test cannot see: drop MATERIALIZED and every assertion above still
 // passes while the 1512 loops come straight back.
 
-test('the presence array is expanded ONCE PER HOST, not per host-template pair', () => {
+test('each prewarm selector expands presence ONCE PER HOST, not per host-template pair', () => {
   const src = readFileSync(join(import.meta.dir, 'templatePrewarm.ts'), 'utf8')
     .split('\n').filter((l) => !l.trim().startsWith('--') && !l.trim().startsWith('//')).join('\n');
 
-  // Exactly one jsonb_array_elements, and it must sit in the presence CTE
-  // (driven by ready_hosts) rather than inside the main WHERE.
-  const expansions = (src.match(/jsonb_array_elements/g) ?? []).length;
-  expect(expansions, 'more than one array expansion means it is being re-evaluated per row')
-    .toBe(1);
-
-  const presenceIdx = src.indexOf('presence AS MATERIALIZED');
-  const expandIdx = src.indexOf('jsonb_array_elements');
-  expect(presenceIdx, 'the presence CTE is gone — the anti-join is correlated again').toBeGreaterThan(-1);
-  expect(expandIdx, 'the array expansion escaped the presence CTE').toBeGreaterThan(presenceIdx);
+  // Both the exact on-demand selector and the recurring hot-template selector
+  // expand once. A second expansion inside either query recreates the 72x path.
+  const exactStart = src.indexOf('export async function requestTemplateMaterialization');
+  const recurringStart = src.indexOf('export async function prewarmTemplates');
+  const selectors = [
+    src.slice(exactStart, recurringStart),
+    src.slice(recurringStart),
+  ];
+  for (const selector of selectors) {
+    const expansions = (selector.match(/jsonb_array_elements/g) ?? []).length;
+    expect(expansions, 'a selector expands presence more than once').toBe(1);
+    const presenceIdx = selector.indexOf('presence AS MATERIALIZED');
+    const expandIdx = selector.indexOf('jsonb_array_elements');
+    expect(presenceIdx, 'the presence CTE is gone — the anti-join is correlated again').toBeGreaterThan(-1);
+    expect(expandIdx, 'the array expansion escaped the presence CTE').toBeGreaterThan(presenceIdx);
+  }
 });
 
 test('MATERIALIZED is present on all three CTEs — it is the fix, not decoration', () => {
