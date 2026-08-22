@@ -13,8 +13,10 @@ import { eq, and, sql as sqlExpr, desc } from 'drizzle-orm';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { orgScope, waitForCommand } from './_helpers';
 import type { AuthCtx } from '../auth';
+import { openSharedVolumeStorage, SharedVolumePathError, validateRelativePath } from '../sharedVolumeStorage';
 
 const CreateBody = z.object({
+  name: z.string().trim().min(1).max(128),
   size_gb: z.number().int().min(1).max(500).default(1),
   mount_path: z.string().default('/mnt/data'),
   // Pin the volume to a specific host. Two ways: pass a sandbox_id (we look
@@ -56,7 +58,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     await db.insert(volumes).values({
       id, orgId: auth.orgId, hostId: host.id,
-      sizeGb: body.size_gb, mountPath: body.mount_path,
+      name: body.name, sizeGb: body.size_gb, mountPath: body.mount_path,
       state: 'pending',
     });
 
@@ -141,6 +143,143 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     )).limit(1);
     if (!v) return c.json({ error: 'not found' }, 404);
     return c.json(v);
+  })
+
+  // Direct Shared Volume file operations work while unmounted.  The only S3
+  // keys this router can construct are scoped below orgs/<org>/volumes/<id>/;
+  // callers never provide a bucket, prefix, or raw object key.
+  .put('/:id/files', async (c) => {
+    const shared = await sharedStorageFor(c);
+    if (shared instanceof Response) return shared;
+    const path = c.req.query('path') ?? '';
+    try {
+      validateRelativePath(path);
+      const contentType = c.req.header('content-type')?.split(';', 1)[0];
+      const written = await shared.store.put(path, new Response(c.req.raw.body, { headers: c.req.raw.headers }), contentType);
+      await audit(c.get('auth'), 'shared_volume.file_upload', shared.volume.id, c);
+      return c.json({ path, size_bytes: written }, 201);
+    } catch (error) {
+      return sharedFileError(c, error);
+    }
+  })
+
+  .get('/:id/files/download', async (c) => {
+    const shared = await sharedStorageFor(c);
+    if (shared instanceof Response) return shared;
+    const path = c.req.query('path') ?? '';
+    try {
+      const stat = await shared.store.stat(path);
+      if (!stat) return c.json({ error: 'file not found' }, 404);
+      // `stream()` leaves the bytes in the S3 client → response pipe; do not
+      // buffer a dataset/model in control-plane memory.
+      return new Response(shared.store.file(path).stream(), { headers: {
+        'content-type': stat.type || 'application/octet-stream',
+        'content-length': String(stat.size),
+      } });
+    } catch (error) {
+      return sharedFileError(c, error);
+    }
+  })
+
+  .get('/:id/files/stat', async (c) => {
+    const shared = await sharedStorageFor(c);
+    if (shared instanceof Response) return shared;
+    try {
+      const path = c.req.query('path') ?? '';
+      const stat = await shared.store.stat(path);
+      if (!stat) return c.json({ error: 'file not found' }, 404);
+      return c.json({ path, size_bytes: stat.size, etag: stat.etag, content_type: stat.type, last_modified: stat.lastModified.toISOString() });
+    } catch (error) {
+      return sharedFileError(c, error);
+    }
+  })
+
+  .get('/:id/files', async (c) => {
+    const shared = await sharedStorageFor(c);
+    if (shared instanceof Response) return shared;
+    try {
+      const requestedLimit = Number(c.req.query('limit') ?? 100);
+      if (!Number.isInteger(requestedLimit) || requestedLimit < 1 || requestedLimit > 1000) return c.json({ error: 'limit must be an integer between 1 and 1000' }, 400);
+      const page = await shared.store.list(c.req.query('path') ?? '', c.req.query('cursor'), requestedLimit);
+      return c.json({ path: c.req.query('path') ?? '', entries: page.entries, next_cursor: page.nextCursor ?? null });
+    } catch (error) {
+      return sharedFileError(c, error);
+    }
+  })
+
+  .post('/:id/files/mkdir', async (c) => {
+    const shared = await sharedStorageFor(c);
+    if (shared instanceof Response) return shared;
+    try {
+      const { path } = z.object({ path: z.string() }).parse(await c.req.json());
+      await shared.store.mkdir(path);
+      await audit(c.get('auth'), 'shared_volume.mkdir', shared.volume.id, c);
+      return c.json({ path, type: 'directory' }, 201);
+    } catch (error) {
+      return sharedFileError(c, error);
+    }
+  })
+
+  .delete('/:id/files', async (c) => {
+    const shared = await sharedStorageFor(c);
+    if (shared instanceof Response) return shared;
+    try {
+      const body = await c.req.json().catch(() => ({}));
+      const path = z.string().parse(body.path ?? c.req.query('path'));
+      const recursive = body.recursive === true || c.req.query('recursive') === 'true';
+      const removed = recursive ? await shared.store.removeDirectory(path) : (await shared.store.remove(path), 1);
+      await audit(c.get('auth'), recursive ? 'shared_volume.directory_delete' : 'shared_volume.file_delete', shared.volume.id, c);
+      return c.json({ path, deleted: removed, recursive });
+    } catch (error) {
+      return sharedFileError(c, error);
+    }
+  })
+
+  .post('/:id/files/copy', async (c) => {
+    const shared = await sharedStorageFor(c);
+    if (shared instanceof Response) return shared;
+    try {
+      const body = z.object({ source_path: z.string(), destination_path: z.string() }).parse(await c.req.json());
+      await shared.store.copy(body.source_path, body.destination_path);
+      await audit(c.get('auth'), 'shared_volume.file_copy', shared.volume.id, c);
+      // S3 CopyObject atomically creates the destination; it does not lock the source.
+      return c.json({ ...body, atomic: 'destination-create-only' }, 201);
+    } catch (error) {
+      return sharedFileError(c, error);
+    }
+  })
+
+  .post('/:id/files/move', async (c) => {
+    const shared = await sharedStorageFor(c);
+    if (shared instanceof Response) return shared;
+    try {
+      const body = z.object({ source_path: z.string(), destination_path: z.string() }).parse(await c.req.json());
+      await shared.store.move(body.source_path, body.destination_path);
+      await audit(c.get('auth'), 'shared_volume.file_move', shared.volume.id, c);
+      // Move is copy + delete and is explicitly non-atomic across paths.
+      return c.json({ ...body, atomic: false }, 200);
+    } catch (error) {
+      return sharedFileError(c, error);
+    }
+  })
+
+  .post('/:id/files/presign', async (c) => {
+    const shared = await sharedStorageFor(c);
+    if (shared instanceof Response) return shared;
+    try {
+      const body = z.object({
+        path: z.string(),
+        operation: z.enum(['upload', 'download']),
+        expires_in: z.number().int().min(60).max(3600).default(900),
+        content_type: z.string().max(255).optional(),
+      }).parse(await c.req.json());
+      const method = body.operation === 'upload' ? 'PUT' : 'GET';
+      const url = await shared.store.presign(body.path, method, body.expires_in, body.content_type);
+      await audit(c.get('auth'), `shared_volume.presign_${body.operation}`, shared.volume.id, c);
+      return c.json({ path: body.path, operation: body.operation, url, expires_in: body.expires_in });
+    } catch (error) {
+      return sharedFileError(c, error);
+    }
   })
 
   // Hot-attach a volume to a running sandbox. Both must live on the same
@@ -239,4 +378,27 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 // sync: volume lifecycle events keep the committed-before-response guarantee.
 async function audit(_auth: AuthCtx, action: string, resourceId: string, c: any) {
   await writeAudit(c, action, { resourceType: 'volume', resourceId, sync: true });
+}
+
+/** Resolve exactly one authorised shared volume, never an arbitrary S3 key. */
+async function sharedStorageFor(c: any): Promise<Response | { volume: typeof volumes.$inferSelect; store: NonNullable<ReturnType<typeof openSharedVolumeStorage>> }> {
+  const auth = c.get('auth') as AuthCtx;
+  const [volume] = await db.select().from(volumes).where(and(
+    eq(volumes.id, c.req.param('id')),
+    orgScope(auth, volumes),
+  )).limit(1);
+  if (!volume || volume.deletedAt) return c.json({ error: 'volume not found' }, 404);
+  if (volume.type !== 'shared') return c.json({ error: 'direct file APIs require a shared volume' }, 409);
+  const store = openSharedVolumeStorage(auth.orgId, volume.id);
+  if (!store) return c.json({ error: 'shared volume object storage is unavailable' }, 503);
+  return { volume, store };
+}
+
+function sharedFileError(c: any, error: unknown): Response {
+  if (error instanceof SharedVolumePathError || error instanceof z.ZodError) {
+    return c.json({ error: error.message }, 400);
+  }
+  // Do not reflect provider errors: they can contain endpoint details and must
+  // never reveal the dedicated storage credentials or bucket policy surface.
+  return c.json({ error: 'shared volume storage operation failed' }, 502);
 }

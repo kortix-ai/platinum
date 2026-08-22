@@ -1,0 +1,54 @@
+import { describe, expect, test } from 'bun:test';
+import {
+  SharedVolumePathError,
+  sharedVolumeDataPrefix,
+  sharedVolumeObjectKey,
+  sharedVolumeS3Cfg,
+  validateRelativePath,
+} from './sharedVolumeStorage';
+
+const cfg = {
+  bucket: 'shared-volumes', endpoint: 'http://127.0.0.1:9000', region: 'us-east-1',
+  access: 'a', secret: 'b', prefix: 'dev/shared',
+};
+
+describe('Shared Volume S3 namespace', () => {
+  test('uses the stable volume id rather than its editable name', () => {
+    expect(sharedVolumeDataPrefix(cfg, 'org_alice', 'vol_01ABC')).toBe('dev/shared/orgs/org_alice/volumes/vol_01ABC/data');
+    expect(sharedVolumeObjectKey(cfg, 'org_alice', 'vol_01ABC', 'users/alice/readme.md'))
+      .toBe('dev/shared/orgs/org_alice/volumes/vol_01ABC/data/users/alice/readme.md');
+  });
+
+  test('configuration is dedicated to PT_VOLUME_S3 and leaves CAS settings irrelevant', () => {
+    const fromEnv = sharedVolumeS3Cfg({
+      PT_S3_BUCKET: 'cas-must-not-be-read',
+      PT_S3_ENDPOINT: 'cas.example',
+      PT_VOLUME_S3_BUCKET: 'volume-bucket',
+      PT_VOLUME_S3_ENDPOINT: 'http://minio.local:9000',
+      PT_VOLUME_S3_ACCESS_KEY: 'a',
+      PT_VOLUME_S3_SECRET_KEY: 'b',
+      PT_VOLUME_S3_PREFIX: '/isolated/prefix/',
+    });
+    expect(fromEnv).toMatchObject({ bucket: 'volume-bucket', endpoint: 'http://minio.local:9000', prefix: 'isolated/prefix' });
+  });
+});
+
+describe('Shared Volume path confinement', () => {
+  for (const value of [
+    '', '/etc/passwd', '../escape', 'a/../escape', './escape', 'a//b', 'a/',
+    'a\\b', 'a%2fb', '%2e%2e/escape', 'a\0b', 'a/.platinum-dir', 'bad\uFFFDname',
+  ]) {
+    test(`rejects ${JSON.stringify(value)}`, () => {
+      expect(() => validateRelativePath(value)).toThrow(SharedVolumePathError);
+    });
+  }
+
+  test('allows root only when the operation explicitly permits it', () => {
+    expect(validateRelativePath('', { allowEmpty: true })).toBe('');
+  });
+
+  test('allows normalized Unicode without silently changing it', () => {
+    expect(validateRelativePath('datasets/東京/µ.txt')).toBe('datasets/東京/µ.txt');
+    expect(() => validateRelativePath('cafe\u0301.txt')).toThrow('non-normalized Unicode');
+  });
+});

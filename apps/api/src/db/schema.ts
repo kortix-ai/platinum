@@ -848,6 +848,12 @@ export const hostCommands = pgTable('host_commands', {
 export const volumes = pgTable('volumes', {
   id: text('id').primaryKey(),
   orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  // Immutable id addresses backing storage; this is the mutable, user-facing
+  // label.  The database enforces case-insensitive uniqueness among live rows.
+  name: text('name').notNull(),
+  // local keeps the pre-existing sparse ext4/virtio-blk behaviour.  shared is
+  // object-backed and deliberately has no host-local backing path.
+  type: text('type').notNull().default('local'), // local | shared
   // ON DELETE SET NULL: a soft-deleted volume still references its host
   // via FK; SET NULL keeps the audit row intact when the host is removed.
   // Live volumes block the host delete via the API handler's volume_count check.
@@ -865,7 +871,51 @@ export const volumes = pgTable('volumes', {
   mountPath: text('mount_path').default('/mnt/data'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   deletedAt: timestamp('deleted_at', { withTimezone: true }),
-});
+  // Shared deletion is asynchronous: retain an observable tombstone while the
+  // isolated object namespace is being reaped.  Local rows leave these null.
+  deletionStartedAt: timestamp('deletion_started_at', { withTimezone: true }),
+  deletionCompletedAt: timestamp('deletion_completed_at', { withTimezone: true }),
+  deletionError: text('deletion_error'),
+}, (t) => ({
+  // Soft-deleted names are reusable; live names are case-insensitive per org.
+  orgLiveNameCiUq: uniqueIndex('volumes_org_live_name_ci_uq')
+    .on(t.orgId, sql`lower(${t.name})`)
+    .where(sql`${t.deletedAt} is null`),
+  typeCk: check('volumes_type_ck', sql`${t.type} in ('local', 'shared')`),
+}));
+
+// Attachment history is independent from the old single-attach columns above.
+// Those columns remain the compatibility projection for local volumes while
+// shared volumes can be mounted concurrently on many sandbox/host pairs.
+export const volumeAttachments = pgTable('volume_attachments', {
+  id: text('id').primaryKey(),
+  volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),
+  sandboxId: text('sandbox_id').notNull().references(() => sandboxes.id, { onDelete: 'cascade' }),
+  hostId: text('host_id').references(() => hosts.id, { onDelete: 'set null' }),
+  mountPath: text('mount_path').notNull(),
+  subpath: text('subpath').notNull().default(''),
+  mode: text('mode').notNull().default('rw'), // rw | ro
+  state: text('state').notNull().default('pending'), // pending | attached | detaching | detached | failed
+  error: text('error'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  attachedAt: timestamp('attached_at', { withTimezone: true }),
+  detachedAt: timestamp('detached_at', { withTimezone: true }),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  // An attachment identity is idempotent while active; detached rows remain
+  // historical evidence and may be reattached later.
+  activeVolumeSandboxMountUq: uniqueIndex('volume_attachments_active_volume_sandbox_mount_uq')
+    .on(t.volumeId, t.sandboxId, t.mountPath)
+    .where(sql`${t.detachedAt} is null`),
+  // No two live volumes may claim the same guest mount path on one sandbox.
+  activeSandboxMountUq: uniqueIndex('volume_attachments_active_sandbox_mount_uq')
+    .on(t.sandboxId, t.mountPath)
+    .where(sql`${t.detachedAt} is null`),
+  volumeStateIdx: index('volume_attachments_volume_state_idx').on(t.volumeId, t.state),
+  sandboxStateIdx: index('volume_attachments_sandbox_state_idx').on(t.sandboxId, t.state),
+  modeCk: check('volume_attachments_mode_ck', sql`${t.mode} in ('rw', 'ro')`),
+  stateCk: check('volume_attachments_state_ck', sql`${t.state} in ('pending', 'attached', 'detaching', 'detached', 'failed')`),
+}));
 
 export const snapshots = pgTable('snapshots', {
   id: text('id').primaryKey(),
