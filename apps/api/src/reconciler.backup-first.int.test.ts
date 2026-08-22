@@ -364,6 +364,17 @@ dbTest('the due-predicate does not regress to the bare COALESCE form', () => {
   expect(body).toContain('DISTINCT ON (host_id)');
 });
 
+dbTest('the claim rechecks a tombstone after its candidate scan', () => {
+  const src = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8');
+  const claimFn = src.slice(src.indexOf('export async function claimDueBackups'));
+  const body = claimFn.slice(0, claimFn.indexOf('\n}\n') + 3);
+
+  // A DELETE may commit while this statement waits on the row lock after `due`
+  // was evaluated. The outer UPDATE must re-check live state, not blindly apply
+  // its stale candidate list and let the caller enqueue a backup for a tombstone.
+  expect(body).toMatch(/UPDATE \$\{sandboxes\} SET backup_state = 'pending'[\s\S]*AND state = 'running'[\s\S]*AND deleted_at IS NULL/);
+});
+
 // Structural, for the same reason: nothing FAILS when the in-flight cap is
 // dropped. Backups keep being enqueued, the host quietly queues them behind
 // archiveGate, and the only symptom is 9 'pending' rows on one machine and

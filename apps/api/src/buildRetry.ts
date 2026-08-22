@@ -307,6 +307,18 @@ export function isBenignCommandFailure(op?: string | null, errorMessage?: string
   return /not running on this host|no api\.sock|sandbox .* not running/.test(msg);
 }
 
+/**
+ * The host refused a delete because another command still owns that sandbox.
+ * This is expected safety behaviour, but it is intentionally NOT part of
+ * isBenignCommandFailure: callers use that predicate to suppress retries for a
+ * subject that has already gone away. A deferred delete still needs delivery
+ * after the earlier command drains; this function is observability-only.
+ */
+export function isDeferredDeleteFailure(op?: string | null, errorMessage?: string | null): boolean {
+  return op === 'sandbox.delete'
+    && /deferred: another command is still executing/i.test(errorMessage ?? '');
+}
+
 // What a template's build_logs column must contain after a build COMPLETES.
 //
 // `templates` has no error_message column, so build_logs is the ONLY channel the

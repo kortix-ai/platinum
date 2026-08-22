@@ -2430,6 +2430,16 @@ func handle(ctx context.Context, c hostCommand) {
 			VsockCid  uint32 `json:"vsockCid"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		// Refuse before *any* destructive side effect. stopVM tears down a live
+		// VM and can remove its jaildir, so checking only before the final
+		// RemoveAll still lets delete interrupt a concurrent backup/create.
+		// Leaving the tombstoned directory for a retry/reaper is recoverable;
+		// tearing it out from under active work is not.
+		if sandboxBusyElsewhere(p.SandboxID) {
+			errMsg = fmt.Sprintf("sandbox.delete deferred: another command is still executing on %s "+
+				"— refusing to remove its on-disk state underneath a live operation", p.SandboxID)
+			break
+		}
 		stopVM(p.SandboxID)
 		// stopVM → teardownVM(keepDisk=false) removes vms/<id> ONLY when the VM
 		// is still in the in-memory `vms` map. A STOPPED sandbox isn't in the map
@@ -2457,17 +2467,6 @@ func handle(ctx context.Context, c hostCommand) {
 		//             -> this line removes vms/<id>/ underneath the running clone
 		//   12:29:17  the live clone reads vms/<id>/snap/config.json -> gone
 		//
-		// Refuse while another command holds the sandbox. Redelivery is
-		// at-least-once so the CP simply retries, and if every attempt is
-		// exhausted the jaildir reaper collects it anyway (a row with deleted_at
-		// older than 30 min is in reapDisk). Leaving a directory behind for a
-		// few minutes is recoverable; deleting one out from under a live
-		// operation is not.
-		if sandboxBusyElsewhere(p.SandboxID) {
-			errMsg = fmt.Sprintf("sandbox.delete deferred: another command is still executing on %s "+
-				"— refusing to remove its on-disk state underneath a live operation", p.SandboxID)
-			break
-		}
 		if p.SandboxID != "" && !strings.ContainsAny(p.SandboxID, "/\\") {
 			removeSandboxLocalArtifacts(p.SandboxID)
 		}

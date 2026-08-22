@@ -55,9 +55,11 @@ function lifecycleWrites(): Array<{ line: number; end: number; text: string }> {
   return out;
 }
 
-/** An invalidate must follow within a few lines — same block, not "somewhere
- *  in the file". */
-function invalidatedWithin(end: number, span = 8): boolean {
+/** An invalidate must follow in the same route block — not "somewhere in the
+ *  file".  A lifecycle mutation may be inside a transaction, in which case
+ *  invalidation must deliberately wait until after commit rather than racing a
+ *  reader that could refill the cache from the pre-commit row. */
+function invalidatedWithin(end: number, span = 48): boolean {
   return LINES.slice(end + 1, end + 1 + span).some((l) => l.includes('invalidateSbx('));
 }
 
@@ -81,7 +83,7 @@ test('the delete route — the exact 2026-07-30 path — invalidates', () => {
   const i = LINES.findIndex((l) => /SET state = 'stopping', deleted_at = now\(\)/.test(l));
   expect(i).toBeGreaterThan(-1);
   const { end } = statementAt(i);
-  expect(invalidatedWithin(end, 12)).toBe(true);
+  expect(invalidatedWithin(end)).toBe(true);
 });
 
 test('invalidateSbx sweeps by id across org buckets, never a single guessed key', () => {

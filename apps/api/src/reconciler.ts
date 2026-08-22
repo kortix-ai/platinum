@@ -204,8 +204,14 @@ export async function claimDueBackups(): Promise<{ id: string; host_id: string }
               END)
        ORDER BY host_id, (last_backup_at IS NOT NULL), COALESCE(last_backup_at, created_at) ASC
     )
+    -- The due CTE is a statement snapshot. A user DELETE can commit after that scan
+    -- but before this UPDATE obtains the row lock; re-check the terminal fence
+    -- here so PostgreSQL's EvalPlanQual sees the committed tombstone rather
+    -- than publishing a backup command from the stale candidate list.
     UPDATE ${sandboxes} SET backup_state = 'pending'
      WHERE id IN (SELECT id FROM due)
+       AND state = 'running'
+       AND deleted_at IS NULL
     RETURNING id, host_id
   `);
   return rows as any[];
@@ -3860,11 +3866,11 @@ async function reconcileDriftedTombstones(): Promise<void> {
   // not race a legitimate in-flight DELETE (which stamps deleted_at + 'stopping'
   // and enqueues sandbox.delete): skip rows that still have a PENDING/IN_PROGRESS
   // host command, so the host's own completion gets first crack; we only converge
-  // once the in-flight DELETE has gone terminal. We key ONLY on a pending/
-  // in_progress sandbox.delete (the op a real DELETE enqueues); any OTHER
-  // in-flight op on a deleted row is moot (the box is gone) and must not block
-  // convergence — a stuck 'archiving' whose archive cmd never finalized would
-  // otherwise strand the tombstone forever.
+  // once all in-flight work on that sandbox has gone terminal. A live backup,
+  // create, or restore still owns its on-disk state; publishing a second delete
+  // while it runs only creates the same delete-vs-work race this pass is meant
+  // to converge. The command visibility reaper bounds a genuinely stuck row,
+  // so waiting is the safe direction.
   // DESTROY(reconciler-drifted-tombstone): UNSAFE, tracked. It authors no
   // tombstone, but it is the step that turns ANY tombstone — however wrongly
   // minted upstream — into an irreversible on-disk purge.
@@ -3875,8 +3881,8 @@ async function reconcileDriftedTombstones(): Promise<void> {
        AND s.state <> 'deleted'
        AND NOT EXISTS (
              SELECT 1 FROM ${hostCommands} hc
-              WHERE hc.sandbox_id = s.id AND hc.op = 'sandbox.delete'
-                AND hc.status IN ('pending', 'in_progress'))
+              WHERE hc.sandbox_id = s.id
+                AND hc.finished_at IS NULL)
        AND (s.host_id IS NULL OR EXISTS (
              SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
     RETURNING s.id, s.host_id

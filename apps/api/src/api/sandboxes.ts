@@ -5847,13 +5847,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }, 409);
     }
 
-    await enqueueHostCommand({
-      destroys: 'user-delete-sandbox',
-      hostId: sbx.hostId!,
-      sandboxId: id,
-      op: 'sandbox.delete',
-      payload: { sandboxId: id, vsockCid: sbx.vsockCid },
-    });
     // Set deleted_at NOW (not just state='stopping'). If the host-agent's
     // 'deleted' completion is lost, a stopping + deleted_at-null row would be
     // matched by reconcileStuckTransitions on its stale prior start/stop cmd,
@@ -5907,7 +5900,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           ));
         await bumpSecretsEpoch(tx, [id]);
       }
-      return await tx.execute(sqlExpr`
+      const previous = await tx.execute(sqlExpr`
         WITH prev AS (
           SELECT state, stopped_at FROM ${sandboxes} WHERE id = ${id}
         )
@@ -5918,7 +5911,24 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         RETURNING (SELECT state      FROM prev) AS prev_state,
                   (SELECT stopped_at FROM prev) AS prev_stopped_at
       `) as any[];
+      // The tombstone and destructive command are one admission decision.  The
+      // old order INSERTed sandbox.delete before deleted_at committed, leaving
+      // a window in which claimDueBackups could still see a running sandbox and
+      // queue sandbox.backup.  The host correctly refuses that delete while the
+      // backup is live, but the CP should never admit that collision.
+      await enqueueHostCommand({
+        destroys: 'user-delete-sandbox',
+        hostId: sbx.hostId!,
+        sandboxId: id,
+        op: 'sandbox.delete',
+        payload: { sandboxId: id, vsockCid: sbx.vsockCid },
+      }, tx);
+      return previous;
     });
+    // enqueueHostCommand intentionally does not wake from inside a transaction:
+    // a host must never be woken before it can see the committed tombstone and
+    // command.  Signal only after both are durable.
+    wakeHost(sbx.hostId!);
     invalidateSbx(id);   // the 2026-07-30 case — see invalidateSbx()
     await audit(auth, 'sandbox.delete', id, c);
     // Terminal flush: bills the outstanding interval and stamps the watermark

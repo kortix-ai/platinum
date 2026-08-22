@@ -141,14 +141,28 @@ func TestSourceGuardDeleteChecksBusyBeforeRemoving(t *testing.T) {
 		code.WriteByte('\n')
 	}
 	src := code.String()
-	guard := strings.Index(src, "sandboxBusyElsewhere(p.SandboxID)")
-	remove := strings.Index(src, "removeSandboxLocalArtifacts(p.SandboxID)")
+	// Scope the ordering assertion to sandbox.delete.  Other command handlers
+	// legitimately tear down their own failed VM earlier in handle().
+	deleteStart := strings.Index(src, `case "sandbox.delete":`)
+	if deleteStart < 0 {
+		t.Fatal("could not locate sandbox.delete handler")
+	}
+	deleteSrc := src[deleteStart:]
+	guard := strings.Index(deleteSrc, "sandboxBusyElsewhere(p.SandboxID)")
+	stop := strings.Index(deleteSrc, "stopVM(p.SandboxID)")
+	remove := strings.Index(deleteSrc, "removeSandboxLocalArtifacts(p.SandboxID)")
 	if guard < 0 {
 		t.Fatal("sandbox.delete no longer checks whether another command is in flight — " +
 			"it can remove vms/<id> underneath a live restore_clone again")
 	}
 	if remove < 0 {
 		t.Fatal("could not locate the artifact removal")
+	}
+	if stop < 0 {
+		t.Fatal("could not locate the VM teardown")
+	}
+	if guard > stop {
+		t.Fatal("the busy check happens AFTER VM teardown — delete can still destroy a live sandbox")
 	}
 	if guard > remove {
 		t.Fatal("the busy check happens AFTER the removal — the disk is already gone")

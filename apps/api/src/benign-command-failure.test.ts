@@ -16,7 +16,7 @@
 // down what it must NEVER silence.
 
 import { test, expect, describe } from 'bun:test';
-import { isBenignCommandFailure } from './buildRetry';
+import { isBenignCommandFailure, isDeferredDeleteFailure } from './buildRetry';
 
 describe('benign command failures', () => {
   test('the prod message is classified benign', () => {
@@ -26,6 +26,13 @@ describe('benign command failures', () => {
 
   test('the no-api.sock shape of the same race is benign', () => {
     expect(isBenignCommandFailure('sandbox.backup', 'no api.sock for sandbox')).toBe(true);
+  });
+
+  test('a delete deferral is severity-only, never the no-retry benign class', () => {
+    const deferred = 'sandbox.delete deferred: another command is still executing on sbx_x';
+    expect(isDeferredDeleteFailure('sandbox.delete', deferred)).toBe(true);
+    expect(isBenignCommandFailure('sandbox.delete', deferred)).toBe(false);
+    expect(isDeferredDeleteFailure('sandbox.backup', deferred)).toBe(false);
   });
 
   // ── everything below MUST still page ──────────────────────────────────────

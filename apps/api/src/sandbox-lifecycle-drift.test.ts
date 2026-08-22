@@ -96,10 +96,11 @@ test('#2 reconciler converges both drift signatures', () => {
   // is state<>'deleted', not a fixed live-state list.
   expect(/SET state = 'deleted'[\s\S]*deleted_at IS NOT NULL[\s\S]*state <> 'deleted'/.test(seg),
     "converges deleted_at + any non-'deleted' state → deleted").toBe(true);
-  // Must not race a legitimate in-flight DELETE: skip only when a pending/
-  // in_progress sandbox.delete exists (not any op).
-  expect(/NOT EXISTS[\s\S]*op = 'sandbox\.delete'[\s\S]*status IN \('pending', 'in_progress'\)/.test(seg),
-    'race-guard keys on a pending/in_progress sandbox.delete only').toBe(true);
+  // Any unfinished same-sandbox command still owns on-disk state. Publishing a
+  // second delete beside a live backup/create only recreates the destructive
+  // race; the command visibility timeout bounds a genuinely stuck command.
+  expect(/NOT EXISTS[\s\S]*hc\.sandbox_id = s\.id[\s\S]*hc\.finished_at IS NULL/.test(seg),
+    'race-guard waits for every unfinished same-sandbox command').toBe(true);
   expect(seg.includes("op: 'sandbox.delete'"), 're-enqueues host delete to purge on-disk homes').toBe(true);
   // archive_s3_key set + failed-start → archived.
   expect(/archive_s3_key IS NOT NULL[\s\S]*state = 'failed-start'[\s\S]*SET state = 'archived'/.test(seg)

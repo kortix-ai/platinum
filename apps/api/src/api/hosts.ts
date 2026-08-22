@@ -10,7 +10,7 @@ import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { isKnownDatacenter, isPublicRegion } from '../regions';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isSelfHealingCaptureRefusal } from '../buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, isSelfHealingCaptureRefusal } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { desiredSnapshotNames } from '../seedBaker';
 import { sha256Hex, b32 } from '../crypto';
@@ -1883,13 +1883,30 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // long-polling below only decides WHEN to run it, never what it returns.
     const claim = () => db.execute(sql`
       WITH picked AS (
-        SELECT id FROM ${hostCommands}
-         WHERE host_id = ${id} AND finished_at IS NULL AND (
-           status = 'pending'
-           OR (status = 'in_progress' AND acked_at IS NULL
-               AND picked_at < now() - interval '3 seconds')
+        SELECT hc.id FROM ${hostCommands} hc
+         WHERE hc.host_id = ${id} AND hc.finished_at IS NULL AND (
+           hc.status = 'pending'
+           OR (hc.status = 'in_progress' AND hc.acked_at IS NULL
+               AND hc.picked_at < now() - interval '3 seconds')
          )
-         ORDER BY created_at ASC
+         -- A delete is a terminal fence for one sandbox, not just another
+         -- host-wide queue item.  It must wait for earlier work on that
+         -- sandbox; conversely, work queued after it must wait for the delete.
+         -- Without this, a poll could hand a live backup and sandbox.delete to
+         -- two goroutines at once.  The host guard then has to refuse the
+         -- delete (correctly), but immediate retries only race the same backup.
+         AND (hc.sandbox_id IS NULL OR NOT EXISTS (
+           SELECT 1 FROM ${hostCommands} barrier
+            WHERE barrier.host_id = hc.host_id
+              AND barrier.sandbox_id = hc.sandbox_id
+              AND barrier.finished_at IS NULL
+              AND (barrier.created_at, barrier.id) < (hc.created_at, hc.id)
+              AND (
+                hc.op = 'sandbox.delete'
+                OR barrier.op = 'sandbox.delete'
+              )
+         ))
+         ORDER BY hc.created_at ASC
          LIMIT ${max}
          FOR UPDATE SKIP LOCKED
       )
@@ -2440,13 +2457,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         || isGuestIpConflict(body.errorMessage)
         || isSelfHealingCaptureRefusal(origCmd.op, body.errorMessage)
         || (isBuildOp(origCmd.op) && isTenantBuildFault(body.errorMessage, buildLogs));
+      const deferredDelete = isDeferredDeleteFailure(origCmd.op, body.errorMessage);
       recordHostEvent({
         hostId,
         sandboxId: origCmd.sandboxId,
-        kind: benign ? 'cmd_failed_benign' : 'cmd_failed',
-        severity: benign ? 'warn' : 'error',
+        kind: benign || deferredDelete ? 'cmd_failed_benign' : 'cmd_failed',
+        severity: benign || deferredDelete ? 'warn' : 'error',
         message: `${origCmd.op}: ${body.errorMessage ?? 'no error message'}`,
-        context: { commandId: origCmd.id, op: origCmd.op, attempts: attemptsAfter, errorMessage: body.errorMessage, benign },
+        context: { commandId: origCmd.id, op: origCmd.op, attempts: attemptsAfter, errorMessage: body.errorMessage, benign: benign || deferredDelete, deferredDelete },
       });
     }
     if (body.sandboxStateUpdate?.state === 'failed-start') {

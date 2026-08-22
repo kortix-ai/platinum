@@ -78,7 +78,9 @@ describe('streamed poll response', () => {
     // start dying at the header timeout under load, which reads as a network problem.
     const src = readFileSync(join(import.meta.dir, 'api/hosts.ts'), 'utf8');
     const i = src.indexOf("post('/:id/commands/poll'");
-    const handler = src.slice(i, i + 4000);
+    // Keep this bounded to the route, but leave room for admission-control
+    // predicates and their explanatory safety comments before the stream.
+    const handler = src.slice(i, i + 12_000);
     expect(handler).toContain("controller.enqueue(new TextEncoder().encode(' '))");
     expect(handler).toContain('ReadableStream');
   });
