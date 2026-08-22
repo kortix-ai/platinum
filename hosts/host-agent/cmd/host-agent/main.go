@@ -1039,7 +1039,20 @@ func main() {
 			// swept chunk just re-fetches on the next materialize/resume — never
 			// data loss. casGC is fail-closed (aborts if it can't enumerate the
 			// live set) + skips chunks <24h old; see gc.go.
-			if s3Client != nil && time.Since(lastCasGC) > 24*time.Hour {
+			//
+			// Every 6h, not daily. The chunk store's INFLOW is generational:
+			// each stop-snapshot uploads a mostly-unique memory manifest and
+			// orphans its predecessor's chunks minutes-to-hours later, at
+			// 60-100 GB/h on a busy day (2026-08-22: ams-1 added 1.6M chunks /
+			// ~1.5 TB in ONE day). With a DAILY sweep, dead-but-uncollected
+			// inventory is a full day of churn on top of the 24h fresh-skip —
+			// measured 2-4 TB standing dead against a 6.9 TB disk, marching
+			// the host into the 85% pressure valve on cache weight the GC
+			// would happily have freed. The sweep itself costs ~30-40s, so
+			// running it 4x/day trims the standing inventory by up to 18h of
+			// churn for negligible cost. The fresh-skip stays 24h — cadence
+			// decides how soon ELIGIBLE chunks are collected, not eligibility.
+			if s3Client != nil && time.Since(lastCasGC) > 6*time.Hour {
 				lastCasGC = time.Now()
 				if err := casGC(false); err != nil {
 					log.Printf("[cas-gc] periodic run failed (retries next cycle): %v", err)
