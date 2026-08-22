@@ -151,12 +151,17 @@ type vmEntry struct {
 	// hot-plugged once it's ready (false for warm-pool skipVirtiofs spawns). Read
 	// by the create/resize caller to decide whether to call attachShareHotplug.
 	wantShare bool
-	jailDir   string
-	apiSock   string
-	vsockCid  uint32
-	tapName   string
-	ip        string // 10.42.0.X
-	mac       string
+	// sharedVolumes is intentionally separate from virtiofsdCmd/the disabled
+	// generic pt-share. Each entry owns one host S3-FUSE mount and one
+	// guest-visible virtio-fs device, so a sandbox can carry several shared
+	// attachments alongside local virtio-blk volumes. Guarded by vmsMu.
+	sharedVolumes map[string]*sharedVolumeMount
+	jailDir       string
+	apiSock       string
+	vsockCid      uint32
+	tapName       string
+	ip            string // 10.42.0.X
+	mac           string
 	// cpu + ramMb track the resource spec so we can recreate the per-VM
 	// cgroup scope on stop/start cycles (loadAndResume). 0 when launched
 	// by older code paths that didn't carry the spec through.
@@ -848,6 +853,10 @@ func main() {
 	// 1.5. Recover in-memory vms map for any CH process still alive on disk.
 	// Lets stop/exec/file ops keep working across host-agent restarts.
 	recoverRunningVMs()
+	// Shared Volumes have their own S3-FUSE + per-attachment virtio-fs devices.
+	// Recreate them only after the VM map has been reconstructed; this leaves the
+	// intentionally-disabled generic pt-share untouched.
+	recoverSharedVolumes()
 	// 1.51. Re-apply the canonical egress policy to every VM we just recovered.
 	//
 	// nft rules are KERNEL state and survive an agent restart; proxyReg and the
@@ -3512,6 +3521,10 @@ func handle(ctx context.Context, c hostCommand) {
 			// A restored guest carries the trust store from the snapshot it was
 			// taken with; re-import so a rotated authority still verifies.
 			syncGuestCA(p.SandboxID)
+			// Attachments persist independently of a stopped sandbox. Recreate the
+			// dedicated S3-FUSE/virtio-fs path before reporting this start complete;
+			// metadata contains no credentials and each replay uses host config.
+			recoverSharedVolumesForSandbox(p.SandboxID)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		}
 
@@ -4114,6 +4127,55 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		if err := detachVolume(p.SandboxID, p.VolumeID, p.MountPath, p.DevicePath); err != nil {
+			errMsg = err.Error()
+		} else {
+			result = map[string]any{"detached": true}
+		}
+
+	case "volume.shared_attach":
+		// Credentials are deliberately absent.  Shared-volume S3 credentials are
+		// read only from the host's PT_VOLUME_S3_* configuration and written to a
+		// root-only short-lived FUSE config; no guest or command payload receives
+		// them.
+		if err := rejectSharedVolumePayloadCredentials(c.Payload); err != nil {
+			errMsg = err.Error()
+			break
+		}
+		var p struct {
+			AttachmentID   string `json:"attachmentId"`
+			VolumeID       string `json:"volumeId"`
+			OrganizationID string `json:"organizationId"`
+			SandboxID      string `json:"sandboxId"`
+			MountPath      string `json:"mountPath"`
+			Subpath        string `json:"subpath"`
+			Mode           string `json:"mode"`
+		}
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid shared-volume attach payload"
+			break
+		}
+		m, err := attachSharedVolume(p.AttachmentID, p.VolumeID, p.OrganizationID, p.SandboxID, p.MountPath, p.Subpath, p.Mode)
+		if err != nil {
+			errMsg = err.Error()
+		} else {
+			result = map[string]any{"attachment_id": m.AttachmentID, "mount_path": m.MountPath, "subpath": m.Subpath, "mode": m.Mode, "tag": m.Tag}
+		}
+
+	case "volume.shared_detach":
+		if err := rejectSharedVolumePayloadCredentials(c.Payload); err != nil {
+			errMsg = err.Error()
+			break
+		}
+		var p struct {
+			AttachmentID string `json:"attachmentId"`
+			SandboxID    string `json:"sandboxId"`
+			MountPath    string `json:"mountPath"`
+		}
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			errMsg = "invalid shared-volume detach payload"
+			break
+		}
+		if err := detachSharedVolume(p.AttachmentID, p.SandboxID, p.MountPath); err != nil {
 			errMsg = err.Error()
 		} else {
 			result = map[string]any{"detached": true}
@@ -4723,7 +4785,8 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		jailDir: jailDir, apiSock: apiSock,
 		vsockCid: vsockCid, tapName: tapName, ip: ip, mac: mac,
 		cpu: cpu, ramMb: ramMb, epoch: epoch,
-		wantShare: wantShare,
+		wantShare:     wantShare,
+		sharedVolumes: make(map[string]*sharedVolumeMount),
 	}
 	vmsMu.Unlock()
 	// Coalesced and non-blocking. For an ordinary sandbox secretSweep returns
@@ -5775,6 +5838,11 @@ func teardownVM(sandboxID string, keepDisk bool) {
 	}
 	survivors := killCHAndWait(v.cmd, v.jailDir)
 	killVirtiofsd(v.virtiofsdCmd)
+	// The guest/CH are already down at this point, so do not run a guest umount
+	// or re-enable the generic pt-share path.  Tear down each attachment's
+	// dedicated virtiofsd + host S3-FUSE mount before potentially removing its
+	// jail directory.
+	cleanupSharedVolumesForTeardown(v)
 	if len(survivors) > 0 {
 		// A hypervisor on this jail outlived SIGKILL, so the VM is still
 		// running. For a tracked child the Wait inside killCHAndWait is proof of
@@ -5853,6 +5921,10 @@ func removeSandboxLocalArtifacts(sandboxID string) {
 			log.Printf("[host-agent] sandbox.delete %s: remove %s/ failed: %v", sandboxID, dir, err)
 		}
 	}
+	// Shared-volume metadata is local plumbing, not volume data. The CP owns
+	// its S3 tombstone/reaper; deleting a sandbox must merely stop this host
+	// from trying to remount its former attachments after an agent restart.
+	removeSharedVolumeMetadataForSandbox(sandboxID)
 	for _, tarDir := range []string{"archive", "backups"} {
 		p := filepath.Join(dataRoot, tarDir, sandboxID+".tar.zst")
 		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
