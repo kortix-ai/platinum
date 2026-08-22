@@ -7,16 +7,18 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
-import { volumes, hosts, sandboxes } from '../db/schema';
+import { volumes, volumeAttachments, hosts, sandboxes } from '../db/schema';
 import { audit as writeAudit } from '../audit';
 import { eq, and, sql as sqlExpr, desc } from 'drizzle-orm';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { orgScope, waitForCommand } from './_helpers';
 import type { AuthCtx } from '../auth';
 import { openSharedVolumeStorage, SharedVolumePathError, validateRelativePath } from '../sharedVolumeStorage';
+import { sharedVolumesEnabled } from '../config';
 
 const CreateBody = z.object({
   name: z.string().trim().min(1).max(128),
+  type: z.enum(['local', 'shared']).default('local'),
   size_gb: z.number().int().min(1).max(500).default(1),
   mount_path: z.string().default('/mnt/data'),
   // Pin the volume to a specific host. Two ways: pass a sandbox_id (we look
@@ -33,6 +35,16 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const body = CreateBody.parse(await c.req.json());
     const id = `vol_${ulid()}`;
+
+    if (body.type === 'shared') {
+      if (!sharedVolumesEnabled(auth.orgId, auth.role === 'admin')) return c.json({ error: 'shared volumes are not enabled for this organization' }, 404);
+      // Validate the dedicated configuration before admitting an otherwise
+      // unusable object-backed resource. No host or CAS state is touched.
+      if (!openSharedVolumeStorage(auth.orgId, id)) return c.json({ error: 'shared volume object storage is unavailable' }, 503);
+      await db.insert(volumes).values({ id, orgId: auth.orgId, name: body.name, type: 'shared', sizeGb: body.size_gb, state: 'available', backingType: 'shared_s3', mountPath: null });
+      await audit(auth, 'shared_volume.create', id, c);
+      return c.json({ id, name: body.name, type: 'shared', size_gb: body.size_gb, state: 'available' }, 201);
+    }
 
     // Resolve target host: explicit host_id > sandbox_id's host > scheduler pick.
     // Either explicit id must belong to this org (admin bypasses).
@@ -58,7 +70,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     await db.insert(volumes).values({
       id, orgId: auth.orgId, hostId: host.id,
-      name: body.name, sizeGb: body.size_gb, mountPath: body.mount_path,
+      name: body.name, type: 'local', sizeGb: body.size_gb, mountPath: body.mount_path,
       state: 'pending',
     });
 
@@ -143,6 +155,16 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     )).limit(1);
     if (!v) return c.json({ error: 'not found' }, 404);
     return c.json(v);
+  })
+
+  .patch('/:id', async (c) => {
+    const auth = c.get('auth');
+    const { name } = z.object({ name: z.string().trim().min(1).max(128) }).parse(await c.req.json());
+    const [v] = await db.select().from(volumes).where(and(eq(volumes.id, c.req.param('id')), orgScope(auth, volumes), sqlExpr`deleted_at IS NULL`)).limit(1);
+    if (!v) return c.json({ error: 'volume not found' }, 404);
+    await db.update(volumes).set({ name }).where(eq(volumes.id, v.id));
+    await audit(auth, 'volume.rename', v.id, c);
+    return c.json({ id: v.id, name, type: v.type });
   })
 
   // Direct Shared Volume file operations work while unmounted.  The only S3
@@ -291,6 +313,8 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({
       sandbox_id: z.string().min(1),
       mount_path: z.string().min(1).max(255).default('/mnt/data'),
+      subpath: z.string().default(''),
+      mode: z.enum(['rw', 'ro']).default('rw'),
     }).parse(await c.req.json().catch(() => ({})));
 
     const [v] = await db.select().from(volumes).where(and(
@@ -298,6 +322,23 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       orgScope(auth, volumes),
     )).limit(1);
     if (!v || v.deletedAt) return c.json({ error: 'volume not found' }, 404);
+    if (v.type === 'shared') {
+      if (!sharedVolumesEnabled(auth.orgId, auth.role === 'admin')) return c.json({ error: 'shared volumes are not enabled for this organization' }, 404);
+      const sharedBody = body;
+      try { validateGuestMountPath(sharedBody.mount_path); if (sharedBody.subpath) validateRelativePath(sharedBody.subpath); } catch (e) { return sharedFileError(c, e); }
+      const [sharedSbx] = await db.select().from(sandboxes).where(and(eq(sandboxes.id, sharedBody.sandbox_id), orgScope(auth, sandboxes))).limit(1);
+      if (!sharedSbx || sharedSbx.deletedAt) return c.json({ error: 'sandbox not found' }, 404);
+      if (sharedSbx.state !== 'running' || !sharedSbx.hostId) return c.json({ error: 'sandbox not running', state: sharedSbx.state }, 409);
+      const attachmentId = `vatt_${ulid()}`;
+      try { await db.insert(volumeAttachments).values({ id: attachmentId, volumeId: v.id, sandboxId: sharedSbx.id, hostId: sharedSbx.hostId, mountPath: sharedBody.mount_path, subpath: sharedBody.subpath, mode: sharedBody.mode, state: 'pending' }); }
+      catch { return c.json({ error: 'mount path is already attached on this sandbox' }, 409); }
+      const cmdId = await enqueueHostCommand({ hostId: sharedSbx.hostId, sandboxId: sharedSbx.id, op: 'volume.shared_attach', payload: { attachmentId, volumeId: v.id, orgId: auth.orgId, sandboxId: sharedSbx.id, mountPath: sharedBody.mount_path, subpath: sharedBody.subpath, mode: sharedBody.mode } });
+      const cmd = await waitForCommand(cmdId, 30_000);
+      if (!cmd || cmd.status === 'failed') { await db.update(volumeAttachments).set({ state: 'failed', error: cmd?.errorMessage ?? 'attach timed out' }).where(eq(volumeAttachments.id, attachmentId)); return c.json({ error: 'shared attach failed' }, !cmd ? 504 : 500); }
+      await db.update(volumeAttachments).set({ state: 'attached', attachedAt: new Date(), updatedAt: new Date() }).where(eq(volumeAttachments.id, attachmentId));
+      await audit(auth, 'shared_volume.attach', v.id, c);
+      return c.json({ id: v.id, attachment_id: attachmentId, sandbox_id: sharedSbx.id, mount_path: sharedBody.mount_path, subpath: sharedBody.subpath, mode: sharedBody.mode });
+    }
     if (v.state !== 'available') return c.json({ error: 'volume not available', state: v.state, attached_to: v.attachedTo }, 409);
     if (!v.backingPath) return c.json({ error: 'volume has no backing file (was create successful?)' }, 409);
 
@@ -337,6 +378,17 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       orgScope(auth, volumes),
     )).limit(1);
     if (!v) return c.json({ error: 'volume not found' }, 404);
+    if (v.type === 'shared') {
+      const body = z.object({ sandbox_id: z.string().min(1), mount_path: z.string().min(2) }).parse(await c.req.json().catch(() => ({})));
+      const [a] = await db.select().from(volumeAttachments).where(and(eq(volumeAttachments.volumeId, v.id), eq(volumeAttachments.sandboxId, body.sandbox_id), eq(volumeAttachments.mountPath, body.mount_path), sqlExpr`${volumeAttachments.detachedAt} is null`)).limit(1);
+      if (!a || !a.hostId) return c.json({ error: 'shared attachment not found' }, 404);
+      await db.update(volumeAttachments).set({ state: 'detaching', updatedAt: new Date() }).where(eq(volumeAttachments.id, a.id));
+      const cmd = await waitForCommand(await enqueueHostCommand({ hostId: a.hostId, sandboxId: a.sandboxId, op: 'volume.shared_detach', payload: { attachmentId: a.id, sandboxId: a.sandboxId, mountPath: a.mountPath } }), 30_000);
+      if (!cmd || cmd.status === 'failed') return c.json({ error: 'shared detach failed' }, !cmd ? 504 : 500);
+      await db.update(volumeAttachments).set({ state: 'detached', detachedAt: new Date(), updatedAt: new Date() }).where(eq(volumeAttachments.id, a.id));
+      await audit(auth, 'shared_volume.detach', v.id, c);
+      return c.json({ id: v.id, attachment_id: a.id, state: 'detached' });
+    }
     if (!v.attachedTo) return c.json({ error: 'not attached', volume_id: v.id }, 409);
 
     const cmdId = await enqueueHostCommand({
@@ -388,10 +440,16 @@ async function sharedStorageFor(c: any): Promise<Response | { volume: typeof vol
     orgScope(auth, volumes),
   )).limit(1);
   if (!volume || volume.deletedAt) return c.json({ error: 'volume not found' }, 404);
+  if (!sharedVolumesEnabled(auth.orgId, auth.role === 'admin')) return c.json({ error: 'shared volumes are not enabled for this organization' }, 404);
   if (volume.type !== 'shared') return c.json({ error: 'direct file APIs require a shared volume' }, 409);
   const store = openSharedVolumeStorage(auth.orgId, volume.id);
   if (!store) return c.json({ error: 'shared volume object storage is unavailable' }, 503);
   return { volume, store };
+}
+
+function validateGuestMountPath(path: string): void {
+  if (!path.startsWith('/') || path === '/' || path.includes('//') || path.includes('\\') || path.includes('%') || path !== path.normalize('NFC')) throw new SharedVolumePathError('mount_path must be a normalized absolute guest path');
+  for (const systemPath of ['/bin', '/dev', '/etc', '/lib', '/lib64', '/proc', '/run', '/sbin', '/sys', '/usr', '/var']) if (path === systemPath || path.startsWith(`${systemPath}/`)) throw new SharedVolumePathError(`mount_path targets protected guest directory ${systemPath}`);
 }
 
 function sharedFileError(c: any, error: unknown): Response {
