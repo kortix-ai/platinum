@@ -465,6 +465,11 @@ export const REGISTRY: Record<string, CfgDef> = {
   // ABSENT from the OpenAPI spec + generated SDKs, and the dashboard tab hides.
   // Per-org override via limits.org_overrides[orgId].volumes. See volumesEnabled().
   'flags.volumes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Persistent volumes (/v1/volumes). OFF = the namespace 404s, is hidden from the OpenAPI spec/SDK, and the dashboard tab is hidden. Per-org override via limits.org_overrides[orgId].volumes.' },
+  // Shared Volumes are deliberately a second, private-beta gate beneath the
+  // volume master switch. A local volume remains available to every org that
+  // has `volumes_enabled`; object-backed multi-attach storage is never exposed
+  // merely because the legacy product is on.
+  'flags.shared_volumes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'PRIVATE BETA Shared Volumes. Requires flags.volumes_enabled and an explicit per-org limits.org_overrides[orgId].sharedVolumes=true grant.' },
   // Automatic tier upgrades (tierUpgrade.ts). OFF = the evaluator never runs — no
   // org is ever moved up a tier and no milestone credit is granted, and the
   // dashboard shows the current plan without any "unlock next tier" progression.
@@ -744,6 +749,7 @@ export const K = {
   APPS_ENABLED:     'flags.apps_enabled',
   PROMOTIONS:       'flags.promotions',
   VOLUMES_ENABLED:  'flags.volumes_enabled',
+  SHARED_VOLUMES_ENABLED: 'flags.shared_volumes_enabled',
   TIER_AUTO_UPGRADE: 'flags.tier_auto_upgrade',
   COMPAT_E2B_ENABLED:     'flags.compat_e2b_enabled',
   COMPAT_DAYTONA_ENABLED: 'flags.compat_daytona_enabled',
@@ -1124,6 +1130,18 @@ export function volumesEnabled(orgId: string, isAdmin: boolean): boolean {
     const map = cfgJson<Record<string, { volumes?: boolean }>>(K.ORG_OVERRIDES) || {};
     return map?.[orgId]?.volumes !== false;
   } catch { return true; }
+}
+
+/** Private-beta Shared Volumes gate. Unlike the legacy volume gate this is
+ * explicit opt-in per organization (admins are still subject to the master
+ * flag, but may dogfood without an override). */
+export function sharedVolumesEnabled(orgId: string, isAdmin: boolean): boolean {
+  if (!cfgBool(K.VOLUMES_ENABLED) || !cfgBool(K.SHARED_VOLUMES_ENABLED)) return false;
+  if (isAdmin) return true;
+  try {
+    const map = cfgJson<Record<string, { sharedVolumes?: boolean }>>(K.ORG_OVERRIDES) || {};
+    return map?.[orgId]?.sharedVolumes === true;
+  } catch { return false; }
 }
 
 // Per-org live-app quota. Explicit override number wins, else the tier's, else
