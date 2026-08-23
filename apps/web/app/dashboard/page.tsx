@@ -2010,6 +2010,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     templatesLoaded: tplsLoaded,
     regions,
     volumes: vols,
+    sharedVolumesEnabled: !!me?.features?.sharedVolumesEnabled,
     secrets,
     gpuEnabled,
   });
@@ -6760,15 +6761,18 @@ function DeliveriesModal({ api, webhook, onClose }) {
 }
 
 // ── volumes tab ────────────────────────────────────────────────────
-// CRUD + hot attach/detach. Volumes are host-local in v1 — the panel shows
-// which host each lives on so users understand why "attach" enumerates only
-// sandboxes on the same host.
+// Local volumes keep their existing host-local virtio-blk behaviour. Shared
+// volumes are a separately gated S3-backed product with attachment-level
+// paths/modes, so the UI never presents either as a lesser form of the other.
 function Volumes({ api, me, authedAt }) {
   const [rows, setRows] = useState(null);
   const [err, setErr] = useState('');
   const [createOpen, setCreateOpen] = useState(false);
-  const [attachFor, setAttachFor] = useState(null);   // volume row to attach
+  const [attachFor, setAttachFor] = useState(null);
+  const [detailsFor, setDetailsFor] = useState(null);
   const [sbxs, setSbxs] = useState([]);
+  const sharedEnabled = !!me?.features?.sharedVolumesEnabled;
+  const visibleRows = rows == null ? null : rows.filter(v => sharedEnabled || v.type !== 'shared');
   const refresh = useCallback(async () => {
     try { const r = await api.get('/v1/volumes'); setRows(r); setErr(''); }
     catch (e) { setErr(String(e?.message || e)); }
@@ -6785,19 +6789,40 @@ function Volumes({ api, me, authedAt }) {
     }).catch(() => {});
   }, [api]);
   useEffect(() => { loadSbxs(); }, [loadSbxs, authedAt]);
-  const detach = async (id) => {
+  const detach = async (volume) => {
+    const shared = volume.type === 'shared';
+    // A Shared Volume can have many mounts. Open its attachment list first so
+    // the user chooses exactly which sandbox/path to detach.
+    if (shared) { setDetailsFor(volume); return; }
     if (!await confirm({
       title: 'Detach volume?',
       body: 'Pending writes are flushed first. The volume keeps its data and can be re-attached.',
       confirmLabel: 'Detach',
     })) return;
-    try { await api.post(`/v1/volumes/${id}/detach`, {}); toast.success('detached'); await refresh(); }
+    try { await api.post(`/v1/volumes/${volume.id}/detach`, {}); toast.success('detached'); await refresh(); }
     catch { /* toasted */ }
   };
-  const del = async (id) => {
-    if (!await confirm({ title: 'Delete volume?', body: 'Backing file is freed on the host. This is not reversible.', confirmLabel: 'Delete', danger: true })) return;
-    try { await api.del(`/v1/volumes/${id}`); toast.success('deleted'); await refresh(); }
+  const del = async (volume) => {
+    const shared = volume.type === 'shared';
+    if (!await confirm({
+      title: `Delete ${shared ? 'Shared' : 'Local'} Volume?`,
+      body: shared
+        ? 'The volume is tombstoned and its object data is removed asynchronously. This is not reversible.'
+        : 'Backing file is freed on the host. This is not reversible.',
+      confirmWord: 'delete', confirmLabel: 'Delete', danger: true,
+    })) return;
+    try { const r = await api.del(`/v1/volumes/${volume.id}`); toast.success(r?.state === 'deleting' ? 'deletion queued' : 'deleted'); await refresh(); }
     catch { /* toasted */ }
+  };
+  const rename = async (volume) => {
+    await confirm({
+      title: 'Rename volume', subtitle: volume.id,
+      body: 'This only changes the display name. Storage stays under the immutable volume ID.',
+      input: { label: 'Name', defaultValue: volume.name || '', placeholder: 'project-data', maxLength: 128,
+        validate: (value) => !String(value || '').trim() ? 'name is required' : null },
+      confirmLabel: 'Save',
+      action: async (value) => { await api.patch(`/v1/volumes/${volume.id}`, { name: String(value).trim() }); toast.success('renamed'); await refresh(); },
+    });
   };
   return h(React.Fragment, null,
     h('div', { className: 'flex items-center gap-2 mb-4' },
@@ -6812,38 +6837,46 @@ function Volumes({ api, me, authedAt }) {
       h('table', { className: 'w-full data-table' },
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
           h('tr', null,
-            h('th', null, 'id'), h('th', null, 'state'), h('th', null, 'size'),
-            h('th', null, 'host'), h('th', null, 'attached to'), h('th', null, 'mount'),
+            h('th', null, 'name'), h('th', null, 'type'), h('th', null, 'state'), h('th', null, 'size / usage'),
+            h('th', null, 'attachments'), h('th', null, 'host / locality'),
             h('th', null, 'created'), h('th', { className: 'text-right' }, 'actions'),
           )),
         h('tbody', { className: 'divide-y divide-zinc-900' },
-          rows == null ? SkelRows([{ w: 180, cls: 'font-mono' }, { type: 'badge' }, { w: 60, num: true }, { w: 140 }, { w: 120 }, { w: 140 }, { w: 80 }, { type: 'btns', n: 3, cls: 'text-right' }], 6)
-          : rows.length === 0 ? h('tr', null, h('td', { colSpan: 8, className: 'py-10 text-center' },
+          visibleRows == null ? SkelRows([{ w: 180 }, { type: 'badge' }, { type: 'badge' }, { w: 80, num: true }, { w: 70, num: true }, { w: 140 }, { w: 80 }, { type: 'btns', n: 3, cls: 'text-right' }], 6)
+          : visibleRows.length === 0 ? h('tr', null, h('td', { colSpan: 8, className: 'py-10 text-center' },
               h(EmptyState, {
                 art: EaArt.db(), delay: -0.6,
                 title: 'No volumes yet.',
                 hint: 'create one to persist data',
               })))
-          : rows.map(v => h('tr', { key: v.id },
-              h('td', { className: 'text-zinc-300 text-[13px] font-mono' }, v.id),
-              h('td', null, h('span', { className: 'badge ' + (v.state === 'attached' ? 'border-emerald-700 text-emerald-400' : v.state === 'available' ? 'border-zinc-700 text-zinc-400' : 'border-amber-700 text-amber-400') }, v.state)),
-              h('td', { className: 'text-zinc-400 text-[13px] tabular-nums' }, (v.sizeGb ?? v.size_gb) + ' GiB'),
-              h('td', { className: 'text-zinc-500 text-[12px] font-mono' }, (v.hostId ?? v.host_id ?? '—').slice(0, 22)),
-              h('td', { className: 'text-zinc-500 text-[12px] font-mono' }, (v.attachedTo ?? v.attached_to) || '—'),
-              h('td', { className: 'text-zinc-500 text-[12px] font-mono' }, v.mountPath ?? v.mount_path ?? '—'),
+          : visibleRows.map(v => h('tr', { key: v.id },
+              h('td', { className: 'text-[13px] max-w-[240px]' },
+                h('div', { className: 'text-zinc-200 truncate', title: v.name || v.id }, v.name || v.id),
+                h('div', { className: 'text-zinc-600 font-mono text-[10px] truncate', title: v.id }, v.id)),
+              h('td', null, h('span', { className: 'badge ' + (v.type === 'shared' ? 'border-sky-800 text-sky-300' : 'border-zinc-700 text-zinc-300') }, v.type === 'shared' ? 'shared' : 'local')),
+              h('td', null, h('span', { className: 'badge ' + (v.state === 'attached' ? 'border-emerald-700 text-emerald-400' : v.state === 'available' ? 'border-zinc-700 text-zinc-400' : v.state === 'deleting' ? 'border-amber-700 text-amber-300' : 'border-amber-700 text-amber-400') }, v.state)),
+              h('td', { className: 'text-zinc-400 text-[12px] tabular-nums whitespace-nowrap' },
+                fmtBytes(v.sizeBytes ?? v.size_bytes) || ((v.sizeGb ?? v.size_gb) + ' GiB cap')),
+              h('td', { className: 'text-zinc-500 text-[12px] tabular-nums' },
+                v.type === 'shared' ? (v.activeAttachmentCount ?? v.active_attachment_count ?? '—') : ((v.attachedTo ?? v.attached_to) ? '1' : '0')),
+              h('td', { className: 'text-zinc-500 text-[12px] font-mono max-w-[180px]' },
+                v.type === 'shared' ? 'portable · S3' : ((v.hostId ?? v.host_id ?? '—').slice(0, 22))),
               h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap' }, fmtDate(v.createdAt ?? v.created_at)),
               h('td', { className: 'text-right whitespace-nowrap' },
-                v.state === 'available' && h('button', { onClick: () => setAttachFor(v), className: 'btn-ghost text-[11px] mr-1' }, 'attach'),
-                v.state === 'attached'  && h('button', { onClick: () => detach(v.id), className: 'btn-ghost text-[11px] mr-1' }, 'detach'),
-                v.state !== 'attached'  && h('button', { onClick: () => del(v.id),    className: 'btn-ghost text-[11px] text-red-400' }, 'delete'),
+                (v.type !== 'shared' ? v.state === 'available' : !['deleting', 'deleted'].includes(v.state)) && h('button', { onClick: () => setAttachFor(v), className: 'btn-ghost text-[11px] mr-1' }, 'attach'),
+                (v.type === 'shared' || v.state === 'attached') && h('button', { onClick: () => detach(v), className: 'btn-ghost text-[11px] mr-1' }, 'detach'),
+                v.type === 'shared' && h('button', { onClick: () => setDetailsFor(v), className: 'btn-ghost text-[11px] mr-1' }, 'details'),
+                h('button', { onClick: () => rename(v), className: 'btn-ghost text-[11px] mr-1' }, 'rename'),
+                !['attached', 'deleting', 'deleted'].includes(v.state) && h('button', { onClick: () => del(v), className: 'btn-ghost text-[11px] text-red-400' }, 'delete'),
               ),
             )),
         ),
       ),
     ),
     attachFor && h(VolumeAttachModal, { api, volume: attachFor, onClose: () => setAttachFor(null), onDone: () => { setAttachFor(null); refresh(); } }),
+    detailsFor && h(SharedVolumeDetails, { api, volume: detailsFor, onClose: () => setDetailsFor(null), onChanged: refresh }),
     createOpen && h(VolumeCreateModal, {
-      api, sbxs,
+      api, sbxs, sharedEnabled,
       onClose: () => setCreateOpen(false),
       onDone:  () => { setCreateOpen(false); refresh(); loadSbxs(); },
     }),
@@ -6854,35 +6887,57 @@ function Volumes({ api, me, authedAt }) {
 // The previous inline form created the volume on some random host and
 // then attach would dead-end if your sandboxes were elsewhere. This flow
 // asks for the sandbox upfront so the volume lands where it's needed.
-function VolumeCreateModal({ api, sbxs, onClose, onDone }) {
+function VolumeCreateModal({ api, sbxs, sharedEnabled, onClose, onDone }) {
   const [sbxId, setSbxId] = useState(sbxs[0]?.id ?? '');
   const [size, setSize] = useState(1);
+  const [name, setName] = useState('');
+  const [type, setType] = useState('local');
   const [mount, setMount] = useState('/mnt/data');
+  const [subpath, setSubpath] = useState('');
+  const [mode, setMode] = useState('rw');
   const [busy, setBusy] = useState(false);
   const submit = async () => {
+    if (!name.trim()) { toast.error('volume name is required'); return; }
     setBusy(true);
     try {
-      const body = { size_gb: Number(size), mount_path: mount };
-      if (sbxId) body.sandbox_id = sbxId;
+      const body = { name: name.trim(), type, size_gb: Number(size), ...(type === 'local' ? { mount_path: mount } : {}) };
+      if (sbxId && type === 'local') body.sandbox_id = sbxId;
       const r = await api.post('/v1/volumes', body);
-      if (r.state === 'attached') toast.success(`volume created · attached at ${mount}`);
-      else if (r.warning)         toast.success(`volume created (${r.warning})`);
-      else                        toast.success('volume created');
+      if (sbxId && type === 'shared') {
+        await api.post(`/v1/volumes/${r.id}/attach`, { sandbox_id: sbxId, mount_path: mount, subpath, mode });
+        toast.success(`Shared Volume created · attached at ${mount}`);
+      } else if (r.state === 'attached') toast.success(`Local Volume created · attached at ${mount}`);
+      else if (r.warning) toast.success(`volume created (${r.warning})`);
+      else toast.success(`${type === 'shared' ? 'Shared' : 'Local'} Volume created`);
       onDone();
     } catch { /* toasted */ } finally { setBusy(false); }
   };
   return h(Drawer, {
     title: 'New volume',
-    subtitle: 'Pick a sandbox to create, attach, and mount the volume in one step.',
+    subtitle: type === 'shared' ? 'Portable object storage for files and collaborative agents.' : 'Fast host-local storage for one sandbox at a time.',
     onClose: () => !busy && onClose(),
     footer: h(React.Fragment, null,
       h('button', { className: 'btn-ghost', onClick: onClose, disabled: busy }, 'Cancel'),
       h('button', { className: 'btn-primary', onClick: submit, disabled: busy },
-        busy ? (sbxId ? 'creating + attaching…' : 'creating…')
-             : (sbxId ? 'Create + attach'      : 'Create')),
+        busy ? (sbxId ? 'creating + attaching…' : 'creating…') : (sbxId ? 'Create + attach' : 'Create')),
     ),
   },
     h('div', { className: 'flex flex-col gap-4' },
+      h('label', { className: 'flex flex-col gap-1' },
+        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Name'),
+        h('input', { value: name, onChange: e => setName(e.target.value), className: 'input', placeholder: 'project-data', maxLength: 128, autoFocus: true }),
+        h('span', { className: 'text-[11px] text-zinc-600' }, 'Required. Unique within this organization.'),
+      ),
+      h('div', { className: 'grid grid-cols-1 sm:grid-cols-2 gap-2' },
+        h('button', { type: 'button', onClick: () => setType('local'), className: 'text-left border px-3 py-3 ' + (type === 'local' ? 'border-zinc-400 bg-zinc-900' : 'border-zinc-800 hover:border-zinc-700') },
+          h('div', { className: 'text-zinc-100 text-[13px]' }, 'Local Volume'),
+          h('div', { className: 'text-zinc-500 text-[11px] mt-1 leading-snug' }, 'Fast · host-pinned · one sandbox · suitable for databases')),
+        sharedEnabled && h('button', { type: 'button', onClick: () => setType('shared'), className: 'text-left border px-3 py-3 ' + (type === 'shared' ? 'border-sky-500 bg-sky-950/30' : 'border-zinc-800 hover:border-zinc-700') },
+          h('div', { className: 'text-sky-200 text-[13px]' }, 'Shared Volume'),
+          h('div', { className: 'text-zinc-500 text-[11px] mt-1 leading-snug' }, 'Portable · multi-sandbox · cross-host · slower · not for databases')),
+      ),
+      type === 'shared' && h('div', { className: 'frame border-sky-900/60 bg-sky-950/15 text-sky-200 text-[11px] px-3 py-2 leading-relaxed' },
+        'Concurrent writes to the same path use last-writer-wins. Do not use this for databases, SQLite, lockfiles, or transactional workloads.'),
       h('label', { className: 'flex flex-col gap-1' },
         h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Attach to sandbox'),
         h('select', { value: sbxId, onChange: e => setSbxId(e.target.value), className: 'input' },
@@ -6893,9 +6948,7 @@ function VolumeCreateModal({ api, sbxs, onClose, onDone }) {
                 `${s.id.slice(0, 22)} · ${s.region ?? '—'}`)),
         ),
         h('span', { className: 'text-[11px] text-zinc-600' },
-          sbxId
-            ? 'Attached and mounted immediately.'
-            : 'You can attach it later from the volumes table.'),
+          sbxId ? 'Attached and mounted immediately.' : 'You can attach it later from the volumes table.'),
       ),
       h('div', { className: 'grid grid-cols-2 gap-3' },
         h('label', { className: 'flex flex-col gap-1' },
@@ -6906,6 +6959,10 @@ function VolumeCreateModal({ api, sbxs, onClose, onDone }) {
           h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Mount path'),
           h('input', { value: mount, onChange: e => setMount(e.target.value), className: 'input', placeholder: '/mnt/data' }),
         ),
+      ),
+      type === 'shared' && h('div', { className: 'grid grid-cols-1 sm:grid-cols-[1fr_96px] gap-3' },
+        h('label', { className: 'flex flex-col gap-1' }, h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Subpath'), h('input', { value: subpath, onChange: e => setSubpath(e.target.value), className: 'input', placeholder: 'users/alice' })),
+        h('label', { className: 'flex flex-col gap-1' }, h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Mode'), h('select', { value: mode, onChange: e => setMode(e.target.value), className: 'input' }, h('option', { value: 'rw' }, 'Read/write'), h('option', { value: 'ro' }, 'Read-only'))),
       ),
     ),
   );
@@ -6918,6 +6975,8 @@ function VolumeAttachModal({ api, volume, onClose, onDone }) {
   const [sandboxes, setSandboxes] = useState(null);
   const [target, setTarget] = useState('');
   const [mount, setMount] = useState('/mnt/data');
+  const [subpath, setSubpath] = useState('');
+  const [mode, setMode] = useState('rw');
   const [busy, setBusy] = useState(false);
   const volHost = volume.hostId ?? volume.host_id;
   useEffect(() => {
@@ -6927,44 +6986,83 @@ function VolumeAttachModal({ api, volume, onClose, onDone }) {
       // (instead of staring at an empty list).
       const all = (r.rows || r).filter(s => s.state === 'running');
       setSandboxes(all);
-      const sameHost = all.find(s => (s.hostId ?? s.host_id) === volHost);
-      if (sameHost) setTarget(sameHost.id);
+      const defaultTarget = volume.type === 'shared' ? all[0] : all.find(s => (s.hostId ?? s.host_id) === volHost);
+      if (defaultTarget) setTarget(defaultTarget.id);
     }).catch(() => setSandboxes([]));
   }, [api, volume.id, volHost]);
   const submit = async () => {
     if (!target) return;
     setBusy(true);
-    try { await api.post(`/v1/volumes/${volume.id}/attach`, { sandbox_id: target, mount_path: mount });
+    try { await api.post(`/v1/volumes/${volume.id}/attach`, { sandbox_id: target, mount_path: mount, ...(volume.type === 'shared' ? { subpath, mode } : {}) });
           toast.success(`attached to ${target.slice(0, 22)} at ${mount}`); onDone();
     } catch { /* toasted */ } finally { setBusy(false); }
   };
   const sameHostCount = (sandboxes ?? []).filter(s => (s.hostId ?? s.host_id) === volHost).length;
-  return h(Drawer, { title: `Attach ${volume.id}`, onClose, width: '480px' },
+  const shared = volume.type === 'shared';
+  return h(Drawer, { title: `Attach ${volume.name || volume.id}`, onClose, width: '480px' },
     h('div', { className: 'text-[12px] text-zinc-500 mb-3 leading-relaxed' },
-      'Attaches and mounts in under a second. Volumes live on one host, so the sandbox must be on the same host.',
+      shared ? 'Shared Volumes may attach to any eligible host. The guest receives no S3 credentials.' : 'Local Volumes live on one host, so the sandbox must be on the same host.',
     ),
     sandboxes == null ? h('div', { className: 'text-zinc-500' }, 'loading sandboxes…')
     : h(React.Fragment, null,
-        h('div', { className: 'label' }, `sandbox (${sameHostCount} on the same host)`),
+        h('div', { className: 'label' }, shared ? 'sandbox' : `sandbox (${sameHostCount} on the same host)`),
         h('select', { value: target, onChange: e => setTarget(e.target.value), className: 'input mb-3' },
           sandboxes.length === 0
             ? h('option', { value: '', disabled: true }, 'no running sandboxes')
             : sandboxes.map(s => {
                 const sHost = s.hostId ?? s.host_id;
                 const sameHost = sHost === volHost;
-                const label = `${s.id.slice(0, 22)}${sameHost ? '' : ' — different host (' + (sHost ?? '?').slice(0, 10) + ')'}`;
-                return h('option', { key: s.id, value: s.id, disabled: !sameHost }, label);
+                const label = `${s.id.slice(0, 22)}${shared || sameHost ? '' : ' — different host (' + (sHost ?? '?').slice(0, 10) + ')'}`;
+                return h('option', { key: s.id, value: s.id, disabled: !shared && !sameHost }, label);
               }),
         ),
-        sameHostCount === 0 && sandboxes.length > 0 && h('div', { className: 'frame border-amber-900/60 bg-amber-950/20 text-amber-300 text-[12px] px-3 py-2 mb-3' },
+        !shared && sameHostCount === 0 && sandboxes.length > 0 && h('div', { className: 'frame border-amber-900/60 bg-amber-950/20 text-amber-300 text-[12px] px-3 py-2 mb-3' },
           'None of your running sandboxes share a host with this volume. Create a new volume and pick the sandbox there instead.'),
         h('div', { className: 'label' }, 'mount path'),
         h('input', { value: mount, onChange: e => setMount(e.target.value), className: 'input mb-4', placeholder: '/mnt/data' }),
+        shared && h('div', { className: 'grid grid-cols-[1fr_96px] gap-3 mb-4' },
+          h('label', { className: 'flex flex-col gap-1' }, h('span', { className: 'label' }, 'subpath'), h('input', { value: subpath, onChange: e => setSubpath(e.target.value), className: 'input', placeholder: 'users/alice' })),
+          h('label', { className: 'flex flex-col gap-1' }, h('span', { className: 'label' }, 'mode'), h('select', { value: mode, onChange: e => setMode(e.target.value), className: 'input' }, h('option', { value: 'rw' }, 'Read/write'), h('option', { value: 'ro' }, 'Read-only'))),
+        ),
         h('div', { className: 'flex justify-end gap-2' },
           h('button', { onClick: onClose, className: 'btn-ghost' }, 'cancel'),
-          h('button', { onClick: submit, disabled: busy || !target || sameHostCount === 0, className: 'btn-primary' }, busy ? 'attaching…' : 'attach'),
+          h('button', { onClick: submit, disabled: busy || !target || (!shared && sameHostCount === 0), className: 'btn-primary' }, busy ? 'attaching…' : 'attach'),
         ),
       ),
+  );
+}
+
+function SharedVolumeDetails({ api, volume, onClose, onChanged }) {
+  const [attachments, setAttachments] = useState(null);
+  const [err, setErr] = useState('');
+  const refresh = useCallback(async () => {
+    try {
+      const r = await api.get(`/v1/volumes/${volume.id}/attachments`, { quiet: true });
+      setAttachments(r?.attachments ?? r?.rows ?? r ?? []); setErr('');
+    } catch (e) { setAttachments([]); setErr(String(e?.message || e)); }
+  }, [api, volume.id]);
+  useEffect(() => { refresh(); }, [refresh]);
+  const detach = async (a) => {
+    if (!await confirm({ title: 'Detach shared volume?', body: `Unmount ${a.mountPath ?? a.mount_path} from ${a.sandboxId ?? a.sandbox_id}?`, confirmLabel: 'Detach' })) return;
+    try { await api.post(`/v1/volumes/${volume.id}/detach`, { sandbox_id: a.sandboxId ?? a.sandbox_id, mount_path: a.mountPath ?? a.mount_path }); toast.success('detached'); await refresh(); onChanged?.(); } catch { /* toasted */ }
+  };
+  return h(Drawer, { title: volume.name || volume.id, subtitle: 'Shared Volume attachments', onClose, width: '680px' },
+    h('div', { className: 'frame border-sky-900/60 bg-sky-950/15 px-3 py-2 text-[11px] text-sky-200 mb-4 leading-relaxed' },
+      'Writes are shared across active mounts. Concurrent writes to the same path are last-writer-wins.'),
+    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }, err),
+    attachments == null ? h('div', { className: 'text-zinc-500 text-[12px]' }, 'loading attachments…')
+      : attachments.length === 0 ? h('div', { className: 'text-zinc-500 text-[12px] py-5 text-center' }, 'no active attachments')
+      : h('div', { className: 'frame overflow-x-auto' }, h('table', { className: 'w-full data-table text-[12px]' },
+          h('thead', { className: 'text-zinc-500' }, h('tr', null, h('th', null, 'sandbox'), h('th', null, 'mount'), h('th', null, 'subpath'), h('th', null, 'mode'), h('th', null, 'state'), h('th', { className: 'text-right' }, ''))),
+          h('tbody', { className: 'divide-y divide-zinc-900' }, attachments.map(a => h('tr', { key: a.id },
+            h('td', { className: 'font-mono text-zinc-300' }, (a.sandboxId ?? a.sandbox_id ?? '—').slice(0, 22)),
+            h('td', { className: 'font-mono text-zinc-400' }, a.mountPath ?? a.mount_path),
+            h('td', { className: 'font-mono text-zinc-500' }, a.subpath || '—'),
+            h('td', null, h('span', { className: 'badge ' + ((a.mode || 'rw') === 'ro' ? 'border-amber-800 text-amber-300' : 'border-emerald-800 text-emerald-300') }, a.mode || 'rw')),
+            h('td', null, h('span', { className: 'badge border-zinc-700 text-zinc-400' }, a.state)),
+            h('td', { className: 'text-right' }, !a.detachedAt && !a.detached_at && h('button', { onClick: () => detach(a), className: 'btn-ghost text-[11px]' }, 'detach')),
+          ))),
+        )),
   );
 }
 
