@@ -151,7 +151,7 @@ describe('getMetrics', () => {
 });
 
 describe('createSandbox passthrough', () => {
-  it('forwards volume ids and the egress policy into the native create body', async () => {
+  it('forwards legacy volume ids, explicit attachments, and egress into native create', async () => {
     resolveIds = ['sbx_NEW'];
     responses = [{ status: 201, body: { id: 'sbx_NEW' } }, { status: 200, body: row() }];
     await svc.createSandbox(auth, {
@@ -159,12 +159,14 @@ describe('createSandbox passthrough', () => {
       network: { allow_out: ['api.example.com'], deny_out: ['0.0.0.0/0'] },
       allowInternetAccess: false,
       volumeIds: ['vol_1', 'vol_2'],
+      volumeAttachments: [{ volumeId: 'vol_shared', mountPath: '/mnt/project', subpath: 'alice', mode: 'ro' }],
     });
     expect(calls[0].method).toBe('POST');
     expect(calls[0].path).toBe('/');
     expect(calls[0].body).toMatchObject({
       template: 'pt-base',
       volume_ids: ['vol_1', 'vol_2'],
+      volumes: [{ volume_id: 'vol_shared', mount_path: '/mnt/project', subpath: 'alice', mode: 'ro' }],
       allow_internet_access: false,
       network: { allow_out: ['api.example.com'], deny_out: ['0.0.0.0/0'] },
     });

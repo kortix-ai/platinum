@@ -139,60 +139,33 @@ function toCreateEgress(body: any): { allow_out: string[] } | null {
   return { allow_out: allowOut };
 }
 
-/** Vendor volume attachments → the native `volume_ids` list. */
-// A volume mount carries three fields and only the id survives the mapping, so
-// the other two have to be checked rather than dropped.
-//
-// `subpath` is the isolation boundary: it says "mount ONLY this subtree". There
-// is no native equivalent — a volume is a whole sparse file, attached whole — so
-// honoring the id alone mounts everything the volume holds. On a volume shared
-// between tenants that is a data exposure, delivered as a 200.
-//
-// `mountPath` is where the guest expects to find it. Natively that is a property
-// of the VOLUME (volumes.mount_path, fixed when the volume is created), not of
-// this attachment, so a per-sandbox value can only be honored when it happens to
-// agree. When it disagrees the sandbox boots with the volume somewhere else and
-// the caller's writes land on ephemeral overlay that vanishes on stop.
-//
-// Both are refused rather than ignored. The client's VolumeMount type requires
-// mountPath, so the agreeing case has to keep working — hence the lookup instead
-// of a blanket rejection.
-async function assertVolumeMountsHonorable(auth: AuthCtx, volumes: unknown): Promise<void> {
+/** Validate Daytona's explicit mount descriptors before forwarding them to the
+ * native create path. Values are not narrowed or dropped: subpath is the
+ * isolation boundary and mode is the permission boundary. */
+async function assertVolumeMountsHonorable(_auth: AuthCtx, volumes: unknown): Promise<void> {
   if (!Array.isArray(volumes)) return;
   for (const v of volumes) {
-    if (!v || typeof v !== 'object') continue;
+    if (typeof v === 'string') continue; // legacy Local Volume shorthand
+    if (!v || typeof v !== 'object' || Array.isArray(v)) {
+      throw new CompatError(400, 'volume attachment must be a volume id or an object with volumeId and mountPath', 'validation_error');
+    }
     const e = v as Record<string, unknown>;
     const id = (e.volumeId ?? e.volume_id ?? e.id) as string | undefined;
-
-    // Three spellings: the TS client sends `subpath`, the generated Python DTO
-    // snake-cases it, and hand-written bodies use camelCase. Missing one would
-    // silently reopen the hole this check exists to close.
+    const mountPath = (e.mountPath ?? e.mount_path) as string | undefined;
+    if (typeof id !== 'string' || !id || typeof mountPath !== 'string' || !mountPath) {
+      throw new CompatError(400, 'volume attachment requires volumeId and mountPath', 'validation_error');
+    }
+    // Three accepted spellings remain exactly equivalent on the native wire.
     const subpath = (e.subpath ?? e.sub_path ?? e.subPath) as string | undefined;
-    if (typeof subpath === 'string' && subpath.length > 0) {
+    if (subpath !== undefined && typeof subpath !== 'string') {
       throw new CompatError(
-        501,
-        `volume ${id ?? '?'}: subpath mounts are not supported — a volume is attached whole, so ` +
-        `mounting only "${subpath}" cannot be enforced. Use a separate volume for the isolated data.`,
-        'not_implemented',
+        400, `volume ${id}: subpath must be a string`, 'validation_error',
       );
     }
-
-    const mountPath = (e.mountPath ?? e.mount_path) as string | undefined;
-    if (typeof mountPath !== 'string' || !mountPath.length || !id) continue;
-    // Queried against the volumes table, org-scoped. NOT through
-    // internalRequest: that dispatcher mounts only sandboxesRoute, so a
-    // `/v1/volumes/...` path never matches, always 404s, and a guard written on
-    // top of it passes every mismatch it was built to catch.
-    const actual = await svc.volumeMountPath(auth, id);
-    // Invisible volume (wrong org, deleted, nonexistent) — the create fails the
-    // attach with its own error, which is the better place to report it.
-    if (actual == null) continue;
-    if (actual !== mountPath) {
+    const mode = e.mode;
+    if (mode !== undefined && mode !== 'rw' && mode !== 'ro') {
       throw new CompatError(
-        501,
-        `volume ${id}: mountPath "${mountPath}" cannot be honored — this volume is mounted at ` +
-        `"${actual}", fixed when it was created. Create the volume with the mount path you need.`,
-        'not_implemented',
+        400, `volume ${id}: mode must be rw or ro`, 'validation_error',
       );
     }
   }
@@ -201,7 +174,7 @@ async function assertVolumeMountsHonorable(auth: AuthCtx, volumes: unknown): Pro
 function toCreateVolumeIds(volumes: unknown): string[] {
   if (!Array.isArray(volumes)) return [];
   return volumes
-    .map((v: any) => (typeof v === 'string' ? v : v?.volumeId ?? v?.volume_id ?? v?.id))
+    .filter((v): v is string => typeof v === 'string')
     .filter((id: unknown): id is string => typeof id === 'string' && id.length > 0);
 }
 

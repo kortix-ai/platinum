@@ -6,7 +6,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field, RootModel, conint
+from pydantic import BaseModel, ConfigDict, Field, RootModel, conint
 
 
 class ExposedPort(BaseModel):
@@ -187,6 +187,89 @@ class Health(BaseModel):
     ts: str
 
 
+class Mode(Enum):
+    """
+    Shared Volume access mode. Local Volumes are read/write.
+    """
+    rw = 'rw'
+    ro = 'ro'
+
+
+class VolumeAttachmentRequest(BaseModel):
+    """
+    A volume mount requested when a sandbox is created. `volume_ids` remains the legacy shorthand for Local Volumes; use this shape for per-attachment paths, Shared Volume subpaths, and read-only mounts.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    volume_id: str
+    mount_path: str = Field(..., description='Absolute guest path. System directories and conflicting mount paths are refused.')
+    subpath: str | None = Field(None, description='Relative Shared Volume subtree. Empty means the volume root.')
+    mode: Mode | None = Field(None, description='Shared Volume access mode. Local Volumes are read/write.')
+
+
+class Mode1(Enum):
+    rw = 'rw'
+    ro = 'ro'
+
+
+class State1(Enum):
+    pending = 'pending'
+    attached = 'attached'
+    detaching = 'detaching'
+    detached = 'detached'
+    failed = 'failed'
+
+
+class VolumeAttachment(BaseModel):
+    id: str
+    volume_id: str
+    sandbox_id: str
+    host_id: str | None = None
+    mount_path: str
+    subpath: str
+    mode: Mode1
+    state: State1
+    error: str | None = None
+    attached_at: str | None = None
+    detached_at: str | None = None
+    created_at: str
+    updated_at: str
+
+
+class Type1(Enum):
+    local = 'local'
+    shared = 'shared'
+
+
+class Volume(BaseModel):
+    id: str
+    name: str
+    type: Type1
+    size_gb: conint(ge=1, le=500)
+    state: str
+    host_id: str | None = None
+    mount_path: str | None = None
+    attachment_count: conint(ge=0) | None = None
+    attachments: list[VolumeAttachment] | None = None
+    created_at: str | None = None
+    deleted_at: str | None = None
+
+
+class Type2(Enum):
+    file = 'file'
+    directory = 'directory'
+
+
+class SharedVolumeFileEntry(BaseModel):
+    path: str
+    name: str
+    type: Type2
+    size_bytes: conint(ge=0) | None = None
+    etag: str | None = None
+    last_modified: str | None = None
+
+
 class OnEcho(Enum):
     block = 'block'
     redact = 'redact'
@@ -232,7 +315,7 @@ class OnEcho1(Enum):
     NoneType_None = None
 
 
-class State1(Enum):
+class State2(Enum):
     """
     armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.
     """
@@ -251,10 +334,10 @@ class AttachedSecret(BaseModel):
     header: str | None = Field(None, description='Header the derive actually placed it in — the outcome, not the request.')
     on_echo: OnEcho1 | None = None
     gen: int | None = None
-    state: State1 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
+    state: State2 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
 
 
-class State2(Enum):
+class State3(Enum):
     """
     Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.
     """
@@ -287,7 +370,7 @@ class SandboxSecrets(BaseModel):
     sandbox_id: str
     epoch: int = Field(..., description='Configuration version the control plane wants the host to carry.')
     leased_epoch: int = Field(..., description='What the host last leased. Behind `epoch` on a running sandbox means still arming.')
-    state: State2 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
+    state: State3 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
     policy_blocked: list[str] | None = Field(None, description='Compatibility field. Secret routing supports open, restricted, and custom network policies, so v2 normally returns an empty list.')
     implied_egress: ImpliedEgress = Field(..., description='The host-managed credential overlay. Nothing here is stored in the user-owned network policy.')
     secrets: list[AttachedSecret]

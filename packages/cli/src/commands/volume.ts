@@ -1,4 +1,5 @@
 import { defineCommand } from 'citty';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { GLOBAL_ARGS, handler, note } from '../util';
 import { render, paint, type Column } from '../output';
 
@@ -81,7 +82,77 @@ const rm = defineCommand({
   run: handler(async (ctx, args) => { await ctx.client.del(`/v1/volumes/${args.id}`); note(ctx, paint.green('✓') + ` deleted ${args.id}`); }),
 });
 
+const attachments = defineCommand({
+  meta: { name: 'attachments', description: 'List active and historical attachments for a volume.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
+  run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/volumes/${args.id}/attachments`), ctx.output)),
+});
+
+const filesList = defineCommand({
+  meta: { name: 'list', description: 'List a Shared Volume directory.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, path: { type: 'string' }, cursor: { type: 'string' }, limit: { type: 'string' } },
+  run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/volumes/${args.id}/files`, {
+    path: args.path, cursor: args.cursor, limit: args.limit ? Number(args.limit) : undefined,
+  }), ctx.output)),
+});
+const filesStat = defineCommand({
+  meta: { name: 'stat', description: 'Show a Shared Volume file or directory marker.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, path: { type: 'positional', required: true } },
+  run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/volumes/${args.id}/files/stat`, { path: args.path }), ctx.output)),
+});
+const filesMkdir = defineCommand({
+  meta: { name: 'mkdir', description: 'Create a Shared Volume directory marker.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, path: { type: 'positional', required: true } },
+  run: handler(async (ctx, args) => render(await ctx.client.post(`/v1/volumes/${args.id}/files/mkdir`, { path: args.path }), ctx.output)),
+});
+const filesRm = defineCommand({
+  meta: { name: 'rm', description: 'Delete a Shared Volume file or directory (irreversible).' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, path: { type: 'positional', required: true }, recursive: { type: 'boolean' } },
+  run: handler(async (ctx, args) => render(await ctx.client.request('DELETE', `/v1/volumes/${args.id}/files`, { body: { path: args.path, recursive: args.recursive === true } }), ctx.output)),
+});
+const filesCopy = defineCommand({
+  meta: { name: 'copy', description: 'Copy a Shared Volume file. Destination creation is atomic; source is not locked.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, source: { type: 'positional', required: true }, destination: { type: 'positional', required: true } },
+  run: handler(async (ctx, args) => render(await ctx.client.post(`/v1/volumes/${args.id}/files/copy`, { source_path: args.source, destination_path: args.destination }), ctx.output)),
+});
+const filesMove = defineCommand({
+  meta: { name: 'move', description: 'Move a Shared Volume file (copy + delete; non-atomic).' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, source: { type: 'positional', required: true }, destination: { type: 'positional', required: true } },
+  run: handler(async (ctx, args) => render(await ctx.client.post(`/v1/volumes/${args.id}/files/move`, { source_path: args.source, destination_path: args.destination }), ctx.output)),
+});
+const filesPresign = defineCommand({
+  meta: { name: 'presign', description: 'Create a short-lived, path-bound S3 transfer URL.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, path: { type: 'positional', required: true }, operation: { type: 'string', required: true, description: 'upload or download' }, 'expires-in': { type: 'string' }, 'content-type': { type: 'string' } },
+  run: handler(async (ctx, args) => render(await ctx.client.post(`/v1/volumes/${args.id}/files/presign`, {
+    path: args.path, operation: args.operation,
+    ...(args['expires-in'] ? { expires_in: Number(args['expires-in']) } : {}),
+    ...(args['content-type'] ? { content_type: args['content-type'] } : {}),
+  }), ctx.output)),
+});
+const filesUpload = defineCommand({
+  meta: { name: 'upload', description: 'Upload a local file to a Shared Volume. Use presign for very large files.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, source: { type: 'positional', required: true }, path: { type: 'string', required: true, description: 'Destination path inside the volume' } },
+  run: handler(async (ctx, args) => {
+    const bytes = new Uint8Array(readFileSync(args.source));
+    render(await ctx.client.put(`/v1/volumes/${args.id}/files`, bytes, { path: args.path }), ctx.output);
+  }),
+});
+const filesDownload = defineCommand({
+  meta: { name: 'download', description: 'Download a Shared Volume file to a local path.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, path: { type: 'positional', required: true }, destination: { type: 'positional', required: true } },
+  run: handler(async (ctx, args) => {
+    const bytes = await ctx.client.getBuffer(`/v1/volumes/${args.id}/files/download`, { path: args.path });
+    writeFileSync(args.destination, bytes);
+    note(ctx, paint.green('✓') + ` downloaded ${args.path} → ${args.destination}`);
+  }),
+});
+
+const files = defineCommand({
+  meta: { name: 'files', description: 'Manage files in an unmounted Shared Volume.' },
+  subCommands: { list: filesList, ls: filesList, stat: filesStat, mkdir: filesMkdir, rm: filesRm, delete: filesRm, copy: filesCopy, move: filesMove, presign: filesPresign, upload: filesUpload, download: filesDownload },
+});
+
 export const volumeCommand = defineCommand({
   meta: { name: 'volume', description: 'Manage persistent volumes.' },
-  subCommands: { list, ls: list, get, create, rename, attach, detach, rm, delete: rm },
+  subCommands: { list, ls: list, get, create, rename, attach, detach, attachments, files, rm, delete: rm },
 });

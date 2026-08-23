@@ -195,9 +195,10 @@ describe('daytona create mapping: volumes + network', () => {
     expect(dt.toNeutralCreate({ networkAllowList: '' }).network).toBeUndefined();
   });
 
-  it('maps volumes to native volume ids (mount paths belong to the volume row)', () => {
-    expect(dt.toNeutralCreate({ volumes: [{ volumeId: 'vol_1', mountPath: '/data' }, { volumeId: 'vol_2' }] }).volumeIds)
-      .toEqual(['vol_1', 'vol_2']);
+  it('preserves explicit attachment descriptors and keeps bare ids as legacy shorthand', () => {
+    const spec = dt.toNeutralCreate({ volumes: [{ volumeId: 'vol_1', mountPath: '/data', subpath: 'alice', mode: 'ro' }, 'vol_2'] });
+    expect(spec.volumeAttachments).toEqual([{ volumeId: 'vol_1', mountPath: '/data', subpath: 'alice', mode: 'ro' }]);
+    expect(spec.volumeIds).toEqual(['vol_2']);
     expect(dt.toNeutralCreate({ volumes: ['vol_3'] }).volumeIds).toEqual(['vol_3']);
     expect(dt.toNeutralCreate({ snapshot: 'pt-base' }).volumeIds).toBeUndefined();
     expect(dt.toNeutralCreate({ volumes: [] }).volumeIds).toBeUndefined();

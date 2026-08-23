@@ -108,10 +108,18 @@ export async function createSandbox(auth: AuthCtx, spec: NeutralCreateSpec): Pro
   if (spec.autoDeleteDays != null) body.auto_delete_days = spec.autoDeleteDays;
   if (spec.network !== undefined) body.network = spec.network;
   if (spec.allowInternetAccess !== undefined) body.allow_internet_access = spec.allowInternetAccess;
-  // Volume attachments. Native create takes `volume_ids: string[]` and mounts
-  // each volume at the mount_path recorded on the volume row, so a per-request
-  // mount path (which some vendor create shapes carry) has nowhere to go here.
+  // Preserve both the legacy Local Volume shorthand and explicit descriptors.
+  // Dropping a descriptor's subpath or mode would widen an attachment from an
+  // isolated/RO Shared Volume mount into a whole-volume RW mount.
   if (spec.volumeIds?.length) body.volume_ids = spec.volumeIds;
+  if (spec.volumeAttachments?.length) {
+    body.volumes = spec.volumeAttachments.map((a) => ({
+      volume_id: a.volumeId,
+      mount_path: a.mountPath,
+      ...(a.subpath !== undefined ? { subpath: a.subpath } : {}),
+      ...(a.mode !== undefined ? { mode: a.mode } : {}),
+    }));
+  }
   // Vendors' create() returns a ready-to-use sandbox, so default to waiting.
   body.wait = spec.wait ?? true;
 

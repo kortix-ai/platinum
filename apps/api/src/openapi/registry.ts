@@ -203,6 +203,48 @@ export const COMPONENTS: Record<string, JSON> = {
     properties: { status: { type: 'string' }, ts: { type: 'string' } },
     required: ['status', 'ts'],
   },
+  VolumeAttachmentRequest: {
+    type: 'object',
+    description: 'A volume mount requested when a sandbox is created. `volume_ids` remains the legacy shorthand for Local Volumes; use this shape for per-attachment paths, Shared Volume subpaths, and read-only mounts.',
+    properties: {
+      volume_id: { type: 'string' },
+      mount_path: { type: 'string', description: 'Absolute guest path. System directories and conflicting mount paths are refused.' },
+      subpath: { type: 'string', description: 'Relative Shared Volume subtree. Empty means the volume root.' },
+      mode: { type: 'string', enum: ['rw', 'ro'], description: 'Shared Volume access mode. Local Volumes are read/write.' },
+    },
+    required: ['volume_id', 'mount_path'],
+    additionalProperties: false,
+  },
+  VolumeAttachment: {
+    type: 'object',
+    properties: {
+      id: { type: 'string' }, volume_id: { type: 'string' }, sandbox_id: { type: 'string' },
+      host_id: { type: ['string', 'null'] }, mount_path: { type: 'string' }, subpath: { type: 'string' },
+      mode: { type: 'string', enum: ['rw', 'ro'] }, state: { type: 'string', enum: ['pending', 'attached', 'detaching', 'detached', 'failed'] },
+      error: { type: ['string', 'null'] }, attached_at: { type: ['string', 'null'] }, detached_at: { type: ['string', 'null'] },
+      created_at: { type: 'string' }, updated_at: { type: 'string' },
+    },
+    required: ['id', 'volume_id', 'sandbox_id', 'mount_path', 'subpath', 'mode', 'state', 'created_at', 'updated_at'],
+  },
+  Volume: {
+    type: 'object',
+    properties: {
+      id: { type: 'string' }, name: { type: 'string' }, type: { type: 'string', enum: ['local', 'shared'] },
+      size_gb: { type: 'integer', minimum: 1, maximum: 500 }, state: { type: 'string' },
+      host_id: { type: ['string', 'null'] }, mount_path: { type: ['string', 'null'] },
+      attachment_count: { type: 'integer', minimum: 0 }, attachments: { type: 'array', items: ref('VolumeAttachment') },
+      created_at: { type: 'string' }, deleted_at: { type: ['string', 'null'] },
+    },
+    required: ['id', 'name', 'type', 'size_gb', 'state'],
+  },
+  SharedVolumeFileEntry: {
+    type: 'object',
+    properties: {
+      path: { type: 'string' }, name: { type: 'string' }, type: { type: 'string', enum: ['file', 'directory'] },
+      size_bytes: { type: 'integer', minimum: 0 }, etag: { type: ['string', 'null'] }, last_modified: { type: ['string', 'null'] },
+    },
+    required: ['path', 'name', 'type'],
+  },
   // Org secrets. NOTE what is absent and must stay absent: there is no `value`
   // field on any response schema here, and no `placeholder` on Binding. The
   // value is never returned by any endpoint, to any caller, at any privilege —
@@ -338,7 +380,13 @@ const CreateRequest: JSON = {
     disk_gb: { type: 'integer', minimum: 1, maximum: 100 },
     gpus: { type: 'integer', minimum: 0, maximum: 8 },
     env: { type: 'object', additionalProperties: { type: 'string' } },
+    // Backward-compatible Local Volume shorthand. It deliberately carries no
+    // path/subpath/mode; callers needing those must use `volumes` below.
     volume_ids: { type: 'array', items: { type: 'string' } },
+    volumes: {
+      type: 'array', maxItems: 16, items: ref('VolumeAttachmentRequest'),
+      description: 'Explicit Local or Shared Volume attachments. May be mixed with `volume_ids`; all mount paths must be distinct.',
+    },
     ssh_keys: { type: 'array', items: { type: 'string' } },
     language: { type: 'string', enum: ['python', 'bash', 'node', 'sh'] },
     auto_stop_minutes: { type: 'integer', minimum: 0 },
@@ -374,6 +422,55 @@ const CreateRequest: JSON = {
 // ── request bodies (application/json), keyed "METHOD path" ──
 export const REQUEST_BODIES: Record<string, JSON> = {
   'POST /v1/sandboxes': CreateRequest,
+  'POST /v1/volumes': {
+    type: 'object',
+    properties: {
+      name: { type: 'string', minLength: 1, maxLength: 128 },
+      type: { type: 'string', enum: ['local', 'shared'], default: 'local' },
+      size_gb: { type: 'integer', minimum: 1, maximum: 500, default: 1 },
+      mount_path: { type: 'string', description: 'Local Volume default mount path. Shared Volume paths belong to individual attachments.' },
+      sandbox_id: { type: 'string', description: 'Local Volume only: pick this sandbox host and attach when it is running.' },
+      host_id: { type: 'string', description: 'Local Volume only: pin the backing disk to this host.' },
+    },
+    required: ['name'],
+    additionalProperties: false,
+  },
+  'PATCH /v1/volumes/{id}': {
+    type: 'object', properties: { name: { type: 'string', minLength: 1, maxLength: 128 } }, required: ['name'], additionalProperties: false,
+  },
+  'POST /v1/volumes/{id}/attach': {
+    type: 'object',
+    properties: {
+      sandbox_id: { type: 'string' }, mount_path: { type: 'string', default: '/mnt/data' },
+      subpath: { type: 'string', default: '' }, mode: { type: 'string', enum: ['rw', 'ro'], default: 'rw' },
+    },
+    required: ['sandbox_id'], additionalProperties: false,
+  },
+  'POST /v1/volumes/{id}/detach': {
+    type: 'object',
+    properties: { sandbox_id: { type: 'string' }, mount_path: { type: 'string' } },
+    additionalProperties: false,
+  },
+  'POST /v1/volumes/{id}/files/mkdir': {
+    type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false,
+  },
+  'DELETE /v1/volumes/{id}/files': {
+    type: 'object', properties: { path: { type: 'string' }, recursive: { type: 'boolean', default: false } }, required: ['path'], additionalProperties: false,
+  },
+  'POST /v1/volumes/{id}/files/copy': {
+    type: 'object', properties: { source_path: { type: 'string' }, destination_path: { type: 'string' } }, required: ['source_path', 'destination_path'], additionalProperties: false,
+  },
+  'POST /v1/volumes/{id}/files/move': {
+    type: 'object', properties: { source_path: { type: 'string' }, destination_path: { type: 'string' } }, required: ['source_path', 'destination_path'], additionalProperties: false,
+  },
+  'POST /v1/volumes/{id}/files/presign': {
+    type: 'object',
+    properties: {
+      path: { type: 'string' }, operation: { type: 'string', enum: ['upload', 'download'] },
+      expires_in: { type: 'integer', minimum: 60, maximum: 3600, default: 900 }, content_type: { type: 'string', maxLength: 255 },
+    },
+    required: ['path', 'operation'], additionalProperties: false,
+  },
   'POST /v1/sandboxes/{id}/exec': {
     type: 'object',
     properties: {
@@ -528,6 +625,37 @@ export const REQUEST_BODIES: Record<string, JSON> = {
 // ── responses: "METHOD path" -> { status -> schema } ──
 export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/sandboxes': { '201': ref('SandboxCreated') },
+  'POST /v1/volumes': { '201': ref('Volume'), '207': ref('Volume') },
+  'GET /v1/volumes': { '200': { type: 'array', items: ref('Volume') } },
+  'GET /v1/volumes/{id}': { '200': ref('Volume') },
+  'PATCH /v1/volumes/{id}': { '200': ref('Volume') },
+  'DELETE /v1/volumes/{id}': { '200': ref('Volume'), '202': ref('Volume') },
+  'GET /v1/volumes/{id}/attachments': { '200': { type: 'array', items: ref('VolumeAttachment') } },
+  'POST /v1/volumes/{id}/attach': { '200': ref('VolumeAttachment'), '202': ref('VolumeAttachment') },
+  'POST /v1/volumes/{id}/detach': { '200': ref('VolumeAttachment'), '202': ref('VolumeAttachment') },
+  'PUT /v1/volumes/{id}/files': {
+    '201': { type: 'object', properties: { path: { type: 'string' }, size_bytes: { type: 'integer', minimum: 0 } }, required: ['path', 'size_bytes'] },
+  },
+  'GET /v1/volumes/{id}/files/download': {
+    '200': { type: 'string', format: 'binary', description: 'File bytes. This response is streamed and must not be buffered for large files.' },
+  },
+  'GET /v1/volumes/{id}/files/stat': {
+    '200': { type: 'object', properties: { path: { type: 'string' }, size_bytes: { type: 'integer', minimum: 0 }, etag: { type: ['string', 'null'] }, content_type: { type: ['string', 'null'] }, last_modified: { type: 'string' } }, required: ['path', 'size_bytes', 'last_modified'] },
+  },
+  'GET /v1/volumes/{id}/files': {
+    '200': { type: 'object', properties: { path: { type: 'string' }, entries: { type: 'array', items: ref('SharedVolumeFileEntry') }, next_cursor: { type: ['string', 'null'] } }, required: ['path', 'entries', 'next_cursor'] },
+  },
+  'POST /v1/volumes/{id}/files/mkdir': {
+    '201': { type: 'object', properties: { path: { type: 'string' }, type: { type: 'string', enum: ['directory'] } }, required: ['path', 'type'] },
+  },
+  'DELETE /v1/volumes/{id}/files': {
+    '200': { type: 'object', properties: { path: { type: 'string' }, deleted: { type: 'integer', minimum: 0 }, recursive: { type: 'boolean' } }, required: ['path', 'deleted', 'recursive'] },
+  },
+  'POST /v1/volumes/{id}/files/copy': { '201': { type: 'object', additionalProperties: true } },
+  'POST /v1/volumes/{id}/files/move': { '200': { type: 'object', additionalProperties: true } },
+  'POST /v1/volumes/{id}/files/presign': {
+    '200': { type: 'object', properties: { path: { type: 'string' }, operation: { type: 'string', enum: ['upload', 'download'] }, url: { type: 'string', format: 'uri' }, expires_in: { type: 'integer' } }, required: ['path', 'operation', 'url', 'expires_in'] },
+  },
   'GET /v1/sandboxes/{id}': { '200': ref('SandboxState') },
   'GET /v1/sandboxes': {
     '200': {
@@ -758,6 +886,11 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
   'GET /v1/sandboxes': [
     q('paginated'), q('limit', 'integer'), q('offset', 'integer'), q('state'),
   ],
+  'GET /v1/volumes': [q('include_deleted')],
+  'PUT /v1/volumes/{id}/files': [q('path', 'string', true)],
+  'GET /v1/volumes/{id}/files/download': [q('path', 'string', true)],
+  'GET /v1/volumes/{id}/files/stat': [q('path', 'string', true)],
+  'GET /v1/volumes/{id}/files': [q('path'), q('cursor'), q('limit', 'integer')],
   'GET /v1/sandboxes/{id}/files': [q('path', 'string', true), q('offset', 'integer'), q('limit', 'integer')],
   'PUT /v1/sandboxes/{id}/files': [q('path', 'string', true), q('mode')],
   'DELETE /v1/sandboxes/{id}/files': [q('path', 'string', true), q('recurse')],

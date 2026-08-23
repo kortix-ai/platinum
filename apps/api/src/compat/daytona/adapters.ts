@@ -67,16 +67,37 @@ export function toNetworkPolicy(body: any): { allow_out?: string[]; deny_out: st
   return { allow_out: allowOut, deny_out: [ALL_TRAFFIC] };
 }
 
-// Vendor `volumes: [{ volumeId, mountPath }]` → native `volume_ids: string[]`.
-// The mount path is NOT part of the native create body: it belongs to the volume
-// row (volumes.mount_path, chosen when the volume is created/attached) and is
-// what the guest actually mounts at. A per-sandbox mountPath here therefore
-// cannot be honored, so it is dropped rather than acknowledged and ignored.
+// Daytona's object form is an explicit attachment, not a hint. Preserve
+// mountPath, subpath, and mode so an isolated/RO Shared Volume mount can never
+// degrade into a whole-volume RW mount. Bare strings remain the historical
+// Local Volume shorthand and are deliberately kept separate.
 function toVolumeIds(v: unknown): string[] {
   if (!Array.isArray(v)) return [];
   return v
-    .map((e) => (typeof e === 'string' ? e : e?.volumeId ?? e?.volume_id ?? e?.id))
+    .filter((e): e is string => typeof e === 'string')
     .filter((id): id is string => typeof id === 'string' && id.length > 0);
+}
+
+function toVolumeAttachments(v: unknown): DaytonaCreateSpec['volumeAttachments'] {
+  if (!Array.isArray(v)) return undefined;
+  const out: NonNullable<DaytonaCreateSpec['volumeAttachments']> = [];
+  for (const raw of v) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const e = raw as Record<string, unknown>;
+    const volumeId = e.volumeId ?? e.volume_id ?? e.id;
+    const mountPath = e.mountPath ?? e.mount_path;
+    const subpath = e.subpath ?? e.sub_path ?? e.subPath;
+    const mode = e.mode;
+    // Router validation explains malformed descriptors before we make an
+    // internal create call. Do not turn them into legacy ids here.
+    if (typeof volumeId !== 'string' || typeof mountPath !== 'string') continue;
+    out.push({
+      volumeId, mountPath,
+      ...(typeof subpath === 'string' ? { subpath } : {}),
+      ...(mode === 'rw' || mode === 'ro' ? { mode } : {}),
+    });
+  }
+  return out.length ? out : undefined;
 }
 
 // Daytona create params (CreateSandboxFromSnapshot|FromImage) → neutral spec.
@@ -106,6 +127,8 @@ export function toNeutralCreate(body: any): DaytonaCreateSpec {
   if (network) spec.network = network;
   const volumeIds = toVolumeIds(body?.volumes);
   if (volumeIds.length) spec.volumeIds = volumeIds;
+  const volumeAttachments = toVolumeAttachments(body?.volumes);
+  if (volumeAttachments?.length) spec.volumeAttachments = volumeAttachments;
   return spec;
 }
 

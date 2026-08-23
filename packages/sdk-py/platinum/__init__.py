@@ -215,7 +215,8 @@ class Platinum:
     def request(self, method: str, path: str, *,
                 json: Optional[dict[str, Any]] = None,
                 query: Optional[Dict[str, Any]] = None,
-                content: Optional[_Bytes] = None,
+                content: Optional[Any] = None,
+                headers: Optional[Dict[str, str]] = None,
                 raw: bool = False,
                 timeout: Optional[float] = None) -> Any:
         """Issue a raw request. Returns parsed JSON, or raw ``bytes`` when
@@ -228,6 +229,8 @@ class Platinum:
             kwargs["json"] = json
         if content is not None:
             kwargs["content"] = content
+        if headers is not None:
+            kwargs["headers"] = headers
         if query:
             params = {k: v for k, v in query.items() if v is not None and v != ""}
             if params:
@@ -282,6 +285,7 @@ class _Sandboxes:
                env: Optional[dict[str, Any]] = None,
                env_vars: Optional[dict[str, Any]] = None,
                volume_ids: Optional[List[str]] = None,
+               volumes: Optional[List[dict[str, Any]]] = None,
                ssh_keys: Optional[List[str]] = None,
                language: Optional[str] = None,
                parent_id: Optional[str] = None,
@@ -334,7 +338,7 @@ class _Sandboxes:
         for k, v in (
             ("type", type), ("region", region), ("name", name), ("cpu", cpu),
             ("ram_mb", ram_mb), ("disk_gb", disk_gb), ("gpus", gpus),
-            ("env", env), ("envVars", env_vars), ("volume_ids", volume_ids),
+            ("env", env), ("envVars", env_vars), ("volume_ids", volume_ids), ("volumes", volumes),
             ("ssh_keys", ssh_keys), ("language", language),
             ("parent_id", parent_id),
             ("auto_stop_minutes", auto_stop_minutes),
@@ -497,38 +501,124 @@ class _Webhooks:
 
 
 class _Volumes:
-    """Persistent volumes (feature-gated server-side — routes 404 when the
-    deployment has volumes disabled). Host-local, single-attach."""
+    """Named Local and Shared Volumes.
+
+    Local Volumes are host-pinned virtio-blk disks. Shared Volumes are
+    object-storage-backed, may attach to multiple sandboxes, and are not
+    database/POSIX-transaction storage. Shared operations need the server's
+    per-org private-beta flag in addition to the main volumes flag.
+    """
 
     def __init__(self, client: "Platinum"):
         self._c = client
 
-    def create(self, size_gb: Optional[int] = None, mount_path: Optional[str] = None,
-               sandbox_id: Optional[str] = None, host_id: Optional[str] = None) -> dict[str, Any]:
-        """POST /v1/volumes — allocate. Pass ``sandbox_id`` to pin to that
-        sandbox's host AND auto-attach when it's running."""
+    def create(self, name: str, *, type: str = "local", size_gb: Optional[int] = None,
+               mount_path: Optional[str] = None, sandbox_id: Optional[str] = None,
+               host_id: Optional[str] = None) -> dict[str, Any]:
+        """Create a named Local or Shared Volume.
+
+        ``mount_path``/host selection apply to Local Volumes. Attach Shared
+        Volumes with :meth:`attach` or pass explicit ``volumes`` descriptors
+        to ``sandboxes.create``.
+        """
         return cast("dict[str, Any]", self._c.request("POST", "/v1/volumes",
-                               json=_compact({"size_gb": size_gb, "mount_path": mount_path,
+                               json=_compact({"name": name, "type": type, "size_gb": size_gb, "mount_path": mount_path,
                                               "sandbox_id": sandbox_id, "host_id": host_id})))
 
-    def list(self, include_deleted: bool = False) -> list[dict[str, Any]]:
-        return cast("list[dict[str, Any]]", self._c.request("GET", "/v1/volumes",
+    def list(self, include_deleted: bool = False) -> List[dict[str, Any]]:
+        return cast("List[dict[str, Any]]", self._c.request("GET", "/v1/volumes",
                                query={"include_deleted": "true" if include_deleted else None}))
 
     def get(self, volume_id: str) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{volume_id}"))
 
+    def rename(self, volume_id: str, name: str) -> dict[str, Any]:
+        """Rename without moving the backing disk or Shared Volume objects."""
+        return cast("dict[str, Any]", self._c.request("PATCH", f"/v1/volumes/{volume_id}", json={"name": name}))
+
     def delete(self, volume_id: str) -> dict[str, Any]:
         return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/volumes/{volume_id}"))
 
-    def attach(self, volume_id: str, sandbox_id: str, mount_path: Optional[str] = None) -> dict[str, Any]:
-        """POST /v1/volumes/:id/attach — hot-attach to a RUNNING sandbox on
-        the same host (virtio-blk + guest mount, ~1s)."""
+    def attachments(self, volume_id: str) -> List[dict[str, Any]]:
+        """List all attachments (Shared Volumes can have many)."""
+        return cast("List[dict[str, Any]]", self._c.request("GET", f"/v1/volumes/{volume_id}/attachments"))
+
+    def attach(self, volume_id: str, sandbox_id: str, mount_path: Optional[str] = None,
+               subpath: Optional[str] = None, mode: Optional[str] = None) -> dict[str, Any]:
+        """Hot-attach. Shared Volumes accept a confined ``subpath`` and ``rw``/``ro`` mode."""
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/attach",
+                               json=_compact({"sandbox_id": sandbox_id, "mount_path": mount_path,
+                                              "subpath": subpath, "mode": mode})))
+
+    def detach(self, volume_id: str, sandbox_id: Optional[str] = None,
+               mount_path: Optional[str] = None) -> dict[str, Any]:
+        """Detach. Shared Volume calls select an attachment with sandbox + path."""
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/detach",
                                json=_compact({"sandbox_id": sandbox_id, "mount_path": mount_path})))
 
-    def detach(self, volume_id: str) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/detach", json={}))
+    def upload(self, volume_id: str, path: str, content: Any, *,
+               content_type: Optional[str] = None, timeout: float = _SHARE_TIMEOUT) -> dict[str, Any]:
+        """Upload bytes or a sync byte iterator without buffering it in this SDK."""
+        return cast("dict[str, Any]", self._c.request("PUT", f"/v1/volumes/{volume_id}/files",
+                               query={"path": path}, content=content,
+                               headers={"content-type": content_type} if content_type else None,
+                               timeout=timeout))
+
+    def download(self, volume_id: str, path: str, *, timeout: float = _SHARE_TIMEOUT) -> bytes:
+        """Download a file into memory. Use ``download_stream`` for large files."""
+        return cast(bytes, self._c.request("GET", f"/v1/volumes/{volume_id}/files/download",
+                                           query={"path": path}, raw=True, timeout=timeout))
+
+    def download_stream(self, volume_id: str, path: str, *, chunk_size: int = 64 * 1024,
+                        timeout: float = _SHARE_TIMEOUT) -> Iterator[bytes]:
+        """Yield a Shared Volume file without buffering it in control-plane or SDK memory."""
+        def iterator() -> Iterator[bytes]:
+            try:
+                with self._c._http.stream("GET", self._c.api_url + f"/v1/volumes/{volume_id}/files/download",
+                                          params={"path": path}, timeout=timeout) as response:
+                    if response.status_code >= 400:
+                        try: body: Any = response.json()
+                        except Exception: body = response.text
+                        raise _error_from_response("GET", f"/v1/volumes/{volume_id}/files/download", response.status_code, body)
+                    yield from response.iter_bytes(chunk_size=chunk_size)
+            except PlatinumError:
+                raise
+            except httpx.TimeoutException as e:
+                raise PlatinumTimeoutError(None, "Shared Volume download timed out client-side") from e
+            except httpx.HTTPError as e:
+                raise PlatinumConnectionError(None, f"Shared Volume download failed: {e}") from e
+        return iterator()
+
+    def stat(self, volume_id: str, path: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{volume_id}/files/stat", query={"path": path}))
+
+    def list_files(self, volume_id: str, *, path: Optional[str] = None,
+                   cursor: Optional[str] = None, limit: Optional[int] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("GET", f"/v1/volumes/{volume_id}/files",
+                               query={"path": path, "cursor": cursor, "limit": limit}))
+
+    def mkdir(self, volume_id: str, path: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/files/mkdir", json={"path": path}))
+
+    def delete_file(self, volume_id: str, path: str, *, recursive: bool = False) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/volumes/{volume_id}/files",
+                               json={"path": path, "recursive": recursive}))
+
+    def copy(self, volume_id: str, source_path: str, destination_path: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/files/copy",
+                               json={"source_path": source_path, "destination_path": destination_path}))
+
+    def move(self, volume_id: str, source_path: str, destination_path: str) -> dict[str, Any]:
+        """Move is object-store copy+delete and is not atomic across paths."""
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/files/move",
+                               json={"source_path": source_path, "destination_path": destination_path}))
+
+    def presign(self, volume_id: str, path: str, operation: str, *, expires_in: Optional[int] = None,
+                content_type: Optional[str] = None) -> dict[str, Any]:
+        """Return a short-lived path-bound S3 upload/download URL."""
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/files/presign",
+                               json=_compact({"path": path, "operation": operation, "expires_in": expires_in,
+                                              "content_type": content_type})))
 
 
 # ───────────────────────── org secrets ─────────────────────────

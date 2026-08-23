@@ -71,6 +71,40 @@ def test_share_removed_from_surface():
     assert not hasattr(AsyncSandbox(AsyncPlatinum(token="t", api_url="http://t"), "sbx_x"), "share")
 
 
+def test_shared_volumes_named_create_attachment_and_file_routes():
+    seen = []
+    def handler(req):
+        body = json.loads(req.content) if req.content else None
+        seen.append((req.method, req.url.path, dict(req.url.params), body))
+        if req.url.path.endswith("/download"):
+            return httpx.Response(200, content=b"dataset")
+        return httpx.Response(200, json={"id": "vol_1", "name": "project", "type": "shared", "size_gb": 20, "state": "available"})
+    dn = make_client(handler)
+    dn.volumes.create("project", type="shared", size_gb=20)
+    dn.sandboxes.create(template="pt-base", volumes=[{
+        "volume_id": "vol_1", "mount_path": "/mnt/project", "subpath": "alice", "mode": "ro",
+    }])
+    dn.volumes.attach("vol_1", "sbx_1", "/mnt/project", subpath="alice", mode="ro")
+    dn.volumes.mkdir("vol_1", "datasets")
+    assert dn.volumes.download("vol_1", "datasets/a") == b"dataset"
+    assert seen[0][3] == {"name": "project", "type": "shared", "size_gb": 20}
+    assert seen[1][3]["volumes"] == [{"volume_id": "vol_1", "mount_path": "/mnt/project", "subpath": "alice", "mode": "ro"}]
+    assert seen[2][3] == {"sandbox_id": "sbx_1", "mount_path": "/mnt/project", "subpath": "alice", "mode": "ro"}
+    assert seen[4][2]["path"] == "datasets/a"
+
+
+def test_async_shared_volumes_attachment_mapping():
+    seen = []
+    def handler(req):
+        seen.append(json.loads(req.content) if req.content else None)
+        return httpx.Response(200, json={"id": "sbx_1", "state": "running"})
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
+            await dn.sandboxes.create(template="pt-base", volumes=[{"volume_id": "vol_1", "mount_path": "/mnt/project", "subpath": "alice", "mode": "ro"}])
+    run(scenario())
+    assert seen[0]["volumes"] == [{"volume_id": "vol_1", "mount_path": "/mnt/project", "subpath": "alice", "mode": "ro"}]
+
+
 # ── error mapping ──────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("status,code,cls", [
