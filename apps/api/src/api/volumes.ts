@@ -152,6 +152,27 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(rows);
   })
 
+  // Shared Volumes have many concurrent attachment records. Expose the active
+  // set directly instead of projecting the legacy local `attached_to` column;
+  // callers need host, mount path, subpath, mode and errors to diagnose a
+  // mount without having to infer anything from sandbox state.
+  .get('/:id/attachments', async (c) => {
+    const auth = c.get('auth');
+    const [v] = await db.select().from(volumes).where(and(
+      eq(volumes.id, c.req.param('id')),
+      orgScope(auth, volumes),
+    )).limit(1);
+    if (!v || v.deletedAt) return c.json({ error: 'volume not found' }, 404);
+    if (v.type !== 'shared') return c.json({ error: 'attachments are only independent resources for Shared Volumes' }, 409);
+    if (!sharedVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'shared volumes are not enabled for this organization' }, 404);
+    const includeDetached = c.req.query('include_detached') === 'true';
+    const rows = await db.select().from(volumeAttachments).where(and(
+      eq(volumeAttachments.volumeId, v.id),
+      ...(includeDetached ? [] : [sqlExpr`${volumeAttachments.detachedAt} is null`]),
+    )).orderBy(desc(volumeAttachments.createdAt)).limit(200);
+    return c.json(rows);
+  })
+
   .get('/:id', async (c) => {
     const auth = c.get('auth');
     const [v] = await db.select().from(volumes).where(and(
@@ -536,7 +557,7 @@ async function sharedStorageFor(c: any): Promise<Response | { volume: typeof vol
   return { volume, store };
 }
 
-function validateGuestMountPath(path: string): void {
+export function validateGuestMountPath(path: string): void {
   if (!path.startsWith('/') || path === '/' || path.includes('//') || path.includes('\\') || path.includes('%') || path !== path.normalize('NFC')) throw new SharedVolumePathError('mount_path must be a normalized absolute guest path');
   for (const systemPath of ['/bin', '/dev', '/etc', '/lib', '/lib64', '/proc', '/run', '/sbin', '/sys', '/usr', '/var']) if (path === systemPath || path.startsWith(`${systemPath}/`)) throw new SharedVolumePathError(`mount_path targets protected guest directory ${systemPath}`);
 }

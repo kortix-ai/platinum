@@ -62,7 +62,7 @@ test('shared attach admission and delete tombstoning share a volume-row lock', (
 });
 
 test('legacy sandbox volume_ids rejects shared rows before building a virtio-blk payload', () => {
-  const createVolumes = sandboxesRoute.slice(sandboxesRoute.indexOf('if (body.volume_ids.length > 0) {', sandboxesRoute.indexOf('// Cold-boot path')));
+  const createVolumes = sandboxesRoute.slice(sandboxesRoute.indexOf('// Cold-boot path: resolve volumes'));
   expect(createVolumes).toContain("if (v.type !== 'local')");
   expect(createVolumes).toContain('shared_volume_legacy_attach_unsupported');
 });

@@ -4,7 +4,7 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client';
-import { hosts, hosts as hostsTable, hostCommands, sandboxes, auditEvents, apiKeys, orgSuspensions, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
+import { hosts, hosts as hostsTable, hostCommands, sandboxes, volumes, volumeAttachments, auditEvents, apiKeys, orgSuspensions, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
 import { eq, and, or, sql, ne, isNull, inArray, gt, lt } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
@@ -468,6 +468,73 @@ const CompleteBody = z.object({
     snapCaptureToken: z.string().min(1).max(80).optional(),
   }).optional(),
 });
+
+/**
+ * Dispatch create-time Shared Volume mounts only after the sandbox.create
+ * completion committed its `running` state.  `volume.shared_attach` performs
+ * a guest-vsock mount, so queuing it beside sandbox.create is a race: host
+ * command delivery is deliberately parallel and the attach may otherwise run
+ * before Cloud Hypervisor has a live guest.
+ *
+ * The attachment rows were admitted atomically with the sandbox row by
+ * sandboxesRoute.  This function is the durable handoff: it runs from the
+ * command-completion path (not an HTTP request worker), checks the committed
+ * sandbox/volume state again, and creates exactly one host command per pending
+ * attachment.  The command existence check is under an attachment-row lock so
+ * a completion retry cannot enqueue a duplicate mount.
+ */
+async function enqueueCreateTimeSharedAttachments(hostId: string, sandboxId: string): Promise<number> {
+  const queued = await db.transaction(async (tx) => {
+    const rows = await tx.execute(sql`
+      SELECT a.id, a.volume_id, a.sandbox_id, a.mount_path, a.subpath, a.mode,
+             v.org_id
+        FROM ${volumeAttachments} a
+        JOIN ${volumes} v ON v.id = a.volume_id
+        JOIN ${sandboxes} s ON s.id = a.sandbox_id
+       WHERE a.sandbox_id = ${sandboxId}
+         AND a.host_id = ${hostId}
+         AND a.state = 'pending'
+         AND a.detached_at IS NULL
+         AND v.type = 'shared'
+         AND v.deleted_at IS NULL
+         AND s.host_id = ${hostId}
+         AND s.state = 'running'
+         AND s.deleted_at IS NULL
+       FOR UPDATE OF a
+    `) as Array<{
+      id: string; volume_id: string; sandbox_id: string; mount_path: string;
+      subpath: string; mode: 'rw' | 'ro'; org_id: string;
+    }>;
+    let count = 0;
+    for (const row of rows) {
+      const existing = await tx.execute(sql`
+        SELECT id FROM ${hostCommands}
+         WHERE op = 'volume.shared_attach'
+           AND payload->>'attachmentId' = ${row.id}
+         LIMIT 1
+      `) as Array<{ id: string }>;
+      if (existing.length) continue;
+      await enqueueHostCommand({
+        hostId,
+        sandboxId,
+        op: 'volume.shared_attach',
+        payload: {
+          attachmentId: row.id,
+          volumeId: row.volume_id,
+          organizationId: row.org_id,
+          sandboxId: row.sandbox_id,
+          mountPath: row.mount_path,
+          subpath: row.subpath,
+          mode: row.mode,
+        },
+      }, tx);
+      count++;
+    }
+    return count;
+  });
+  if (queued) wakeHost(hostId);
+  return queued;
+}
 
 // Heartbeat template-warm candidates, cached per region for 60s. This query
 // (two correlated subqueries over sandboxes per ready template) was 52% of all
@@ -2382,9 +2449,23 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           if (sbx?.hostId) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0, tx);
           // On delete OR failed-start: detach any attached volumes.
           if (u.state === 'deleted' || u.state === 'failed-start') {
-            const { volumes } = await import('../db/schema');
             await tx.update(volumes).set({ attachedTo: null, state: 'available' })
               .where(eq(volumes.attachedTo, u.sandboxId));
+            // Create-time Shared attachments were admitted with the sandbox but
+            // cannot be mounted until the guest reaches running. A failed boot
+            // must release their active uniqueness leases too; otherwise a
+            // retry at the same mount path is permanently blocked by a pending
+            // row for a VM that never existed.
+            await tx.update(volumeAttachments).set({
+              state: 'failed',
+              error: 'sandbox failed before shared volume attachment completed',
+              detachedAt: new Date(),
+              updatedAt: new Date(),
+            }).where(and(
+              eq(volumeAttachments.sandboxId, u.sandboxId),
+              eq(volumeAttachments.state, 'pending'),
+              isNull(volumeAttachments.detachedAt),
+            ));
           }
         }
         // DESTROY(host-reports-deleted): UNSAFE, tracked. Any host-reported
@@ -2427,6 +2508,30 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     });
     if (duplicateRace) return c.json({ ok: true, duplicate: true });
+
+    // Create-time Shared Volume handoff is intentionally after the completion
+    // transaction: the host must be able to observe the committed running row
+    // before it receives a vsock-dependent attach command.  A failure here is
+    // terminal for the attachment (and releases its mount-path lease), never a
+    // silent pending row that the caller cannot retry.
+    if (origCmd?.op === 'sandbox.create' && body.status === 'done'
+        && body.sandboxStateUpdate?.state === 'running' && origCmd.sandboxId) {
+      try {
+        await enqueueCreateTimeSharedAttachments(hostId, origCmd.sandboxId);
+      } catch (error: any) {
+        console.error(`[hosts] could not enqueue create-time shared attachments for ${origCmd.sandboxId}: ${error?.message ?? error}`);
+        await db.update(volumeAttachments).set({
+          state: 'failed',
+          error: 'shared volume attach dispatch failed; retry the attachment',
+          detachedAt: new Date(),
+          updatedAt: new Date(),
+        }).where(and(
+          eq(volumeAttachments.sandboxId, origCmd.sandboxId),
+          eq(volumeAttachments.state, 'pending'),
+          isNull(volumeAttachments.detachedAt),
+        )).catch(() => {});
+      }
+    }
 
     // host_events: record failed commands + sandbox failures to the
     // unified host-event timeline so operators can see "what happened

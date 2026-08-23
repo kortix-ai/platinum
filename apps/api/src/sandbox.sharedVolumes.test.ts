@@ -1,0 +1,50 @@
+// Regression fences for create-time volume attachment admission and handoff.
+// The behavioural host/CP integration test runs against local Postgres + KVM;
+// these fast source-level tests protect the two ordering invariants that are
+// otherwise easy to regress during a route refactor.
+
+import { expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const src = (name: string) => readFileSync(join(import.meta.dir, name), 'utf8');
+const sandboxes = src('api/sandboxes.ts');
+const hosts = src('api/hosts.ts');
+const volumes = src('api/volumes.ts');
+
+test('native create accepts explicit volume attachments while legacy ids remain local-only', () => {
+  expect(sandboxes).toContain('volumes: z.array(z.object({');
+  expect(sandboxes).toContain('volume_id: z.string().min(1).max(128)');
+  expect(sandboxes).toContain("mode: z.enum(['rw', 'ro']).default('rw')");
+  expect(sandboxes).toContain('shared_volume_legacy_attach_unsupported');
+  expect(sandboxes).toContain('localVolumeIds.length > 0');
+});
+
+test('explicit attachments are admitted transactionally and Shared mounts wait for running', () => {
+  const admission = sandboxes.slice(
+    sandboxes.indexOf('// Cold-boot path: resolve volumes'),
+    sandboxes.indexOf('// Choose op: if a snapshot template exists'),
+  );
+  expect(admission).toContain(".for('update')");
+  expect(admission).toContain('tx.insert(volumeAttachments).values');
+  expect(admission).toContain("state: 'pending'");
+  expect(hosts).toContain('async function enqueueCreateTimeSharedAttachments');
+  expect(hosts).toContain("origCmd?.op === 'sandbox.create' && body.status === 'done'");
+  expect(hosts).toContain("body.sandboxStateUpdate?.state === 'running'");
+  expect(hosts).toContain("op: 'volume.shared_attach'");
+  expect(hosts).toContain('organizationId: row.org_id');
+});
+
+test('failed sandbox creation releases pending Shared attachment uniqueness leases', () => {
+  const rollback = hosts.slice(hosts.indexOf("if (u.state === 'deleted' || u.state === 'failed-start')"));
+  expect(rollback).toContain('tx.update(volumeAttachments).set({');
+  expect(rollback).toContain("state: 'failed'");
+  expect(rollback).toContain('detachedAt: new Date()');
+});
+
+test('shared attachment listing is available independently of legacy attached_to', () => {
+  const list = volumes.slice(volumes.indexOf(".get('/:id/attachments'"), volumes.indexOf(".get('/:id',"));
+  expect(list).toContain('volumeAttachments');
+  expect(list).toContain('include_detached');
+  expect(list).toContain('sharedVolumesEnabled(v.orgId');
+});

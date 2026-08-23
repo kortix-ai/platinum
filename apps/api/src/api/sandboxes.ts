@@ -13,7 +13,7 @@ import {
   type NetworkPolicy,
 } from './network';
 import { db } from '../db/client';
-import { sandboxes, templates, hosts, snapshots, volumes, sandboxIdempotencyKeys } from '../db/schema';
+import { sandboxes, templates, hosts, snapshots, volumes, volumeAttachments, sandboxIdempotencyKeys } from '../db/schema';
 import { canonicalJson, sha256hex, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { audit as writeAudit } from '../audit';
 import { desc, inArray, ne, or, getTableColumns } from 'drizzle-orm';
@@ -36,7 +36,7 @@ import {
   requiredSecretPolicyVForSandbox, writeWithVsockCid, isVsockCidCollision,
   hostCpuRefusePct, hostRamRefusePct,
 } from '../scheduler';
-import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K } from '../config';
+import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K, sharedVolumesEnabled } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter, apiOriginForRegion } from '../regions';
 import { scopedSandboxIds } from '../sandboxScope';
@@ -62,6 +62,8 @@ import { err } from '../apiError';
 import { proveBackupObject } from '../s3';
 import { eq, and, sql as sqlExpr } from 'drizzle-orm';
 import { orgScope, isCrossOrgActor, waitForCommand, UNARCHIVE_INLINE_WAIT_MS } from './_helpers';
+import { validateGuestMountPath } from './volumes';
+import { SharedVolumePathError, openSharedVolumeStorage, validateRelativePath } from '../sharedVolumeStorage';
 import {
   sandboxSecretsRoute, parseAttachSpecs, resolveAttachSet, sandboxSecretsState,
   denySecretsMutation, type AttachSpec, type ResolvedAttach,
@@ -328,6 +330,15 @@ const CreateBody = z.object({
   // sandbox can only ever build a subtree under something it already owns.
   parent_id: z.string().min(1).max(128).optional(),
   volume_ids: z.array(z.string()).default([]),
+  // Explicit per-sandbox attachment form. `volume_ids` remains the legacy
+  // local-disk shorthand; it deliberately cannot represent a Shared Volume's
+  // subpath or read-only boundary.
+  volumes: z.array(z.object({
+    volume_id: z.string().min(1).max(128),
+    mount_path: z.string().min(1).max(255),
+    subpath: z.string().default(''),
+    mode: z.enum(['rw', 'ro']).default('rw'),
+  })).max(32).default([]),
   ssh_keys: z.array(z.string()).default([]), // OpenSSH public keys, one per line
   // Auto-lifecycle — the sole description of a sandbox's lifecycle. 0 = disabled
   // (never make that transition). Omitted fields fall back to the defaults in the
@@ -1616,6 +1627,37 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (throttled) return throttled;
     const raw = CreateBody.parse(await c.req.json());
 
+    // Validate attachment syntax before reserving capacity or creating any
+    // rows.  The volume type is resolved under row locks below; these checks are
+    // type-independent and protect the guest mount namespace for both Local and
+    // Shared Volume attachments.
+    const legacyVolumeIds = new Set<string>();
+    for (const volumeId of raw.volume_ids) {
+      if (legacyVolumeIds.has(volumeId)) {
+        return c.json({ error: 'a volume may only be attached once per sandbox', code: 'duplicate_volume_attachment', volume_id: volumeId }, 400);
+      }
+      legacyVolumeIds.add(volumeId);
+    }
+    const explicitVolumeIds = new Set<string>();
+    const guestMountPaths = new Set<string>();
+    for (const attachment of raw.volumes) {
+      if (legacyVolumeIds.has(attachment.volume_id) || explicitVolumeIds.has(attachment.volume_id)) {
+        return c.json({ error: 'a volume may only be attached once per sandbox', code: 'duplicate_volume_attachment', volume_id: attachment.volume_id }, 400);
+      }
+      if (guestMountPaths.has(attachment.mount_path)) {
+        return c.json({ error: 'two volumes cannot use the same mount_path', code: 'volume_mount_path_collision', mount_path: attachment.mount_path }, 409);
+      }
+      try {
+        validateGuestMountPath(attachment.mount_path);
+        validateRelativePath(attachment.subpath, { allowEmpty: true });
+      } catch (error) {
+        const message = error instanceof SharedVolumePathError ? error.message : 'invalid volume attachment path';
+        return c.json({ error: message, code: 'invalid_volume_attachment_path' }, 400);
+      }
+      explicitVolumeIds.add(attachment.volume_id);
+      guestMountPaths.add(attachment.mount_path);
+    }
+
     // Network policy: normalized here so an invalid one is a 400 with a human
     // message BEFORE any capacity is reserved, a template is built, or a VM is
     // scheduled. Failing late would leave a running sandbox whose policy never
@@ -2002,7 +2044,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       | { kind: 'pool_exceeded';     resource: 'cpu' | 'ram_mb' | 'disk_gb'; used: number; adding: number; cap: number }
       | { kind: 'insufficient_credits' }
       | { kind: 'volume_bad';        volId: string; state: string }
+      | { kind: 'volume_not_found';  volId: string }
       | { kind: 'shared_volume_legacy_attach_unsupported'; volId: string }
+      | { kind: 'shared_volume_attachment_unsupported'; volId: string; detail: string }
+      | { kind: 'shared_volumes_disabled' }
+      | { kind: 'shared_volume_storage_unavailable'; volId: string }
       | { kind: 'volume_multihost' }
       | { kind: 'no_capacity'; pinnedHostId: string | null }
       | { kind: 'policy_unsupported'; hostId: string }
@@ -2104,27 +2150,66 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // the transaction on transient query errors; see the gate's comment.)
       }
 
-      // Cold-boot path: resolve volumes (host-pin), schedule, INSERT.
+      // Cold-boot path: resolve volumes (host-pin), schedule, INSERT.  Local
+      // volumes are passed to sandbox.create as virtio-blk disks. Shared
+      // attachments are persisted here, then dispatched only after the host
+      // reports this VM running (the shared mount needs a live vsock guest).
+      // Both admission decisions live in this transaction, so a validation,
+      // capacity, or enqueue failure leaves neither a claimed local volume nor
+      // a pending Shared attachment behind.
       let vols: { id: string; backingPath: string; mountPath: string }[] = [];
+      let sharedVolumePlans: { volumeId: string; organizationId: string; mountPath: string; subpath: string; mode: 'rw' | 'ro' }[] = [];
+      const localVolumeIds: string[] = [];
       let pinnedHostId: string | null = null;
-      if (body.volume_ids.length > 0) {
+      if (body.volume_ids.length > 0 || body.volumes.length > 0) {
+        const requestedVolumeIds = [...body.volume_ids, ...body.volumes.map((attachment) => attachment.volume_id)];
         const rows = await tx.select().from(volumes).where(
           and(
-            inArray(volumes.id, body.volume_ids),
-            orgScope(auth, volumes),
+            inArray(volumes.id, requestedVolumeIds),
           )
-        );
+        ).for('update');
+        const rowsById = new Map(rows.map((row) => [row.id, row]));
         const volHosts = new Set<string>();
-        for (const v of rows) {
+        const claimedMountPaths = new Set<string>();
+        const admitLocal = (v: typeof volumes.$inferSelect, mountPath: string, explicit: boolean, subpath = '', mode: 'rw' | 'ro' = 'rw'): boolean => {
+          if (v.orgId !== auth.orgId || v.deletedAt) { outcome = { kind: 'volume_not_found', volId: v.id }; return false; }
           // `volume_ids` is the original virtio-blk shorthand. Shared
           // volumes deliberately have no backingPath and may be attached to
           // many sandboxes, so treating one as a local disk both emits an
           // invalid host payload and corrupts its compatibility state.
-          // The explicit attachment shape will own Shared Volume creation.
-          if (v.type !== 'local') { outcome = { kind: 'shared_volume_legacy_attach_unsupported', volId: v.id }; return; }
-          if (v.state !== 'available') { outcome = { kind: 'volume_bad', volId: v.id, state: v.state }; return; }
+          if (v.type !== 'local') {
+            outcome = explicit
+              ? { kind: 'shared_volume_attachment_unsupported', volId: v.id, detail: 'internal type mismatch' }
+              : { kind: 'shared_volume_legacy_attach_unsupported', volId: v.id };
+            return false;
+          }
+          if (subpath || mode !== 'rw') { outcome = { kind: 'shared_volume_attachment_unsupported', volId: v.id, detail: 'Local Volumes do not support subpath or read-only create-time attachments' }; return false; }
+          if (!v.backingPath || v.state !== 'available') { outcome = { kind: 'volume_bad', volId: v.id, state: v.state }; return false; }
+          if (claimedMountPaths.has(mountPath)) { outcome = { kind: 'shared_volume_attachment_unsupported', volId: v.id, detail: `mount_path ${mountPath} is already claimed by another volume` }; return false; }
           if (v.hostId) volHosts.add(v.hostId);
-          vols.push({ id: v.id, backingPath: v.backingPath!, mountPath: v.mountPath ?? '/mnt/data' });
+          vols.push({ id: v.id, backingPath: v.backingPath, mountPath });
+          localVolumeIds.push(v.id);
+          claimedMountPaths.add(mountPath);
+          return true;
+        };
+        for (const volumeId of body.volume_ids) {
+          const v = rowsById.get(volumeId);
+          if (!v) { outcome = { kind: 'volume_not_found', volId: volumeId }; return; }
+          if (!admitLocal(v, v.mountPath ?? '/mnt/data', false)) return;
+        }
+        for (const attachment of body.volumes) {
+          const v = rowsById.get(attachment.volume_id);
+          if (!v || v.orgId !== auth.orgId || v.deletedAt) { outcome = { kind: 'volume_not_found', volId: attachment.volume_id }; return; }
+          if (v.type === 'local') {
+            if (!admitLocal(v, attachment.mount_path, true, attachment.subpath, attachment.mode)) return;
+            continue;
+          }
+          if (!sharedVolumesEnabled(auth.orgId, auth.role === 'admin')) { outcome = { kind: 'shared_volumes_disabled' }; return; }
+          if (v.state !== 'available') { outcome = { kind: 'volume_bad', volId: v.id, state: v.state }; return; }
+          if (!openSharedVolumeStorage(v.orgId, v.id)) { outcome = { kind: 'shared_volume_storage_unavailable', volId: v.id }; return; }
+          if (claimedMountPaths.has(attachment.mount_path)) { outcome = { kind: 'shared_volume_attachment_unsupported', volId: v.id, detail: `mount_path ${attachment.mount_path} is already claimed by another volume` }; return; }
+          sharedVolumePlans.push({ volumeId: v.id, organizationId: v.orgId, mountPath: attachment.mount_path, subpath: attachment.subpath, mode: attachment.mode });
+          claimedMountPaths.add(attachment.mount_path);
         }
         if (volHosts.size > 1) { outcome = { kind: 'volume_multihost' }; return; }
         pinnedHostId = volHosts.values().next().value ?? null;
@@ -2348,9 +2433,21 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         });
       }
 
-      if (body.volume_ids.length > 0) {
+      if (localVolumeIds.length > 0) {
         await tx.update(volumes).set({ attachedTo: sbxId, state: 'attached' })
-          .where(inArray(volumes.id, body.volume_ids));
+          .where(inArray(volumes.id, localVolumeIds));
+      }
+      if (sharedVolumePlans.length > 0) {
+        await tx.insert(volumeAttachments).values(sharedVolumePlans.map((attachment) => ({
+          id: `vatt_${ulid()}`,
+          volumeId: attachment.volumeId,
+          sandboxId: sbxId,
+          hostId: placement.hostId,
+          mountPath: attachment.mountPath,
+          subpath: attachment.subpath,
+          mode: attachment.mode,
+          state: 'pending',
+        })));
       }
 
       // Choose op: if a snapshot template exists for this exact config AND
@@ -2397,14 +2494,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // flag and vice-versa. Either way the checks below (cfg present, host
       // carries the snapshot, no volumes) + cold-boot fallback are identical.
       const restoreFlag = cfg?.stateful ? cfgBool(K.STATEFUL_TEMPLATES) : cfgBool(K.ONDEMAND_RESTORE);
-      const useRestore = restoreFlag && !!cfg && hostHasSnapshot && body.volume_ids.length === 0 && !body.skipWarmPool;
+      const useRestore = restoreFlag && !!cfg && hostHasSnapshot && localVolumeIds.length === 0 && sharedVolumePlans.length === 0 && !body.skipWarmPool;
       // Divergence canary: a poolable gen (kortix-default-*) that spawns COLD
       // because it has no resolved warm config is the exact silent failure that
       // gave 25s spawns (comp's gen ≠ the baker's warm gen, 2026-06-13). The
       // last_used_at bump below makes the baker converge on this gen within a
       // tick, so this should be a ONE-TIME line per new gen — if it repeats for
       // the same gen, something is wrong. Loud on purpose.
-      if (!useRestore && !body.skipWarmPool && body.volume_ids.length === 0 && isDynamicPoolTemplate(tpl.name)) {
+      if (!useRestore && !body.skipWarmPool && localVolumeIds.length === 0 && sharedVolumePlans.length === 0 && isDynamicPoolTemplate(tpl.name)) {
         // Rate-limited to once / 5 min per gen: a healthy new gen logs ONE line
         // (then converges warm); a STUCK gen logs every 5 min — which is itself
         // the alert ("this keeps printing → bake/bump is broken") without
@@ -2601,12 +2698,24 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (outcome.kind === 'volume_bad') {
       return c.json({ error: 'volume not available', volume_id: outcome.volId, state: outcome.state }, 409);
     }
+    if (outcome.kind === 'volume_not_found') {
+      return c.json({ error: 'volume not found', volume_id: outcome.volId }, 404);
+    }
     if (outcome.kind === 'shared_volume_legacy_attach_unsupported') {
       return c.json({
         error: 'shared volumes require explicit volume attachments; volume_ids supports local volumes only',
         code: 'shared_volume_legacy_attach_unsupported',
         volume_id: outcome.volId,
       }, 400);
+    }
+    if (outcome.kind === 'shared_volume_attachment_unsupported') {
+      return c.json({ error: outcome.detail, code: 'volume_attachment_unsupported', volume_id: outcome.volId }, 400);
+    }
+    if (outcome.kind === 'shared_volumes_disabled') {
+      return c.json({ error: 'shared volumes are not enabled for this organization', code: 'shared_volumes_disabled' }, 404);
+    }
+    if (outcome.kind === 'shared_volume_storage_unavailable') {
+      return c.json({ error: 'shared volume object storage is unavailable', code: 'shared_volume_storage_unavailable', volume_id: outcome.volId }, 503);
     }
     if (outcome.kind === 'volume_multihost') {
       return c.json({ error: 'volumes span multiple hosts; only one host_id supported per sandbox' }, 409);
