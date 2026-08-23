@@ -332,7 +332,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const attachmentId = `vatt_${ulid()}`;
       try { await db.insert(volumeAttachments).values({ id: attachmentId, volumeId: v.id, sandboxId: sharedSbx.id, hostId: sharedSbx.hostId, mountPath: sharedBody.mount_path, subpath: sharedBody.subpath, mode: sharedBody.mode, state: 'pending' }); }
       catch { return c.json({ error: 'mount path is already attached on this sandbox' }, 409); }
-      const cmdId = await enqueueHostCommand({ hostId: sharedSbx.hostId, sandboxId: sharedSbx.id, op: 'volume.shared_attach', payload: { attachmentId, volumeId: v.id, orgId: auth.orgId, sandboxId: sharedSbx.id, mountPath: sharedBody.mount_path, subpath: sharedBody.subpath, mode: sharedBody.mode } });
+      const cmdId = await enqueueHostCommand({ hostId: sharedSbx.hostId, sandboxId: sharedSbx.id, op: 'volume.shared_attach', payload: { attachmentId, volumeId: v.id, organizationId: auth.orgId, sandboxId: sharedSbx.id, mountPath: sharedBody.mount_path, subpath: sharedBody.subpath, mode: sharedBody.mode } });
       const cmd = await waitForCommand(cmdId, 30_000);
       if (!cmd || cmd.status === 'failed') { await db.update(volumeAttachments).set({ state: 'failed', error: cmd?.errorMessage ?? 'attach timed out' }).where(eq(volumeAttachments.id, attachmentId)); return c.json({ error: 'shared attach failed' }, !cmd ? 504 : 500); }
       await db.update(volumeAttachments).set({ state: 'attached', attachedAt: new Date(), updatedAt: new Date() }).where(eq(volumeAttachments.id, attachmentId));
