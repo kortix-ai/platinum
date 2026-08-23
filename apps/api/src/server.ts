@@ -894,6 +894,14 @@ ${[
   ['PT_S3_ACCESS_KEY', process.env.PT_S3_ACCESS_KEY],
   ['PT_S3_SECRET_KEY', process.env.PT_S3_SECRET_KEY],
   ['PT_S3_PREFIX',     process.env.PT_S3_PREFIX],
+  // Independent customer-volume plane. These credentials remain host-only:
+  // the generated config is mode 0600 and the guest never receives it.
+  ['PT_VOLUME_S3_ENDPOINT',   process.env.PT_VOLUME_S3_ENDPOINT],
+  ['PT_VOLUME_S3_REGION',     process.env.PT_VOLUME_S3_REGION],
+  ['PT_VOLUME_S3_BUCKET',     process.env.PT_VOLUME_S3_BUCKET],
+  ['PT_VOLUME_S3_ACCESS_KEY', process.env.PT_VOLUME_S3_ACCESS_KEY],
+  ['PT_VOLUME_S3_SECRET_KEY', process.env.PT_VOLUME_S3_SECRET_KEY],
+  ['PT_VOLUME_S3_PREFIX',     process.env.PT_VOLUME_S3_PREFIX],
 ].filter(([_, v]) => v).map(([k, v]) => `${k}=${v}`).join('\n')}
 ${vsockEnv}EOF
 chmod 0600 /etc/platinum/host.env

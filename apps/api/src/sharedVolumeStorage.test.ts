@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import {
   SharedVolumePathError,
+  SharedVolumeStorage,
   sharedVolumeDataPrefix,
   sharedVolumeObjectKey,
   sharedVolumeS3Cfg,
@@ -50,5 +51,24 @@ describe('Shared Volume path confinement', () => {
   test('allows normalized Unicode without silently changing it', () => {
     expect(validateRelativePath('datasets/東京/µ.txt')).toBe('datasets/東京/µ.txt');
     expect(() => validateRelativePath('cafe\u0301.txt')).toThrow('non-normalized Unicode');
+  });
+});
+
+describe('Shared Volume destructive reaping', () => {
+  test('rechecks the namespace and deletes only one bounded page', async () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    const root = 'dev/shared/orgs/org_alice/volumes/vol_01ABC/data/';
+    const removed: string[] = [];
+    // Exercise the reaper boundary without an S3 server. The list response is
+    // intentionally hostile: a non-conforming endpoint must never turn its
+    // foreign key into a delete merely because it was returned for our prefix.
+    (storage as any).listRecursive = async () => ({
+      keys: [`${root}safe.txt`, 'dev/shared/orgs/org_bob/volumes/vol_other/data/nope.txt'],
+      nextCursor: 'more',
+    });
+    (storage as any).client = { file: (key: string) => ({ delete: async () => { removed.push(key); } }) };
+
+    await expect(storage.removeDataPage(2)).resolves.toEqual({ deleted: 1, remaining: true });
+    expect(removed).toEqual([`${root}safe.txt`]);
   });
 });

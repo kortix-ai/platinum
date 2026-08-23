@@ -76,6 +76,8 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       enrollmentPlan: boolean;
       regionalCacheEnabled: boolean;
       lifecycleClaimedAt: boolean;
+      volumeNameLegacyDefault: boolean;
+      volumeNameNotNull: boolean;
     }[]>`
       select
         (select count(*)::int from drizzle.__drizzle_migrations) as "ledgerCount",
@@ -102,7 +104,18 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
                   and column_name = 'regional_cache_enabled') as "regionalCacheEnabled",
         exists(select 1 from information_schema.columns
                 where table_schema = 'public' and table_name = 'sandboxes'
-                  and column_name = 'lifecycle_claimed_at') as "lifecycleClaimedAt"`;
+                  and column_name = 'lifecycle_claimed_at') as "lifecycleClaimedAt",
+        exists(
+          select 1
+            from pg_attribute a
+            join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
+           where a.attrelid = 'volumes'::regclass
+             and a.attname = 'name'
+             and pg_get_expr(d.adbin, d.adrelid) like '%__legacy_volume_name__%'
+        ) as "volumeNameLegacyDefault",
+        (select attnotnull
+           from pg_attribute
+          where attrelid = 'volumes'::regclass and attname = 'name') as "volumeNameNotNull"`;
     expect(state).toEqual({
       ledgerCount: migrations.length,
       watermark: String(finalMigration.folderMillis),
@@ -114,7 +127,21 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       enrollmentPlan: true,
       regionalCacheEnabled: true,
       lifecycleClaimedAt: true,
+      volumeNameLegacyDefault: true,
+      volumeNameNotNull: true,
     });
+
+    // Simulate the old control plane during a rolling deploy or rollback: it
+    // inserts no name at all. The 0052 trigger must mint a deterministic label
+    // before 0053 makes the column non-null, otherwise every old create 500s.
+    await sql`INSERT INTO bauth_organization (id, name, slug)
+              VALUES ('org_legacy_volume_migration', 'legacy volume migration', 'legacy-volume-migration')`;
+    const [legacy] = await sql<{ name: string }[]>`
+      INSERT INTO volumes (id, org_id, size_gb, state)
+      VALUES ('vol_legacy_volume_migration', 'org_legacy_volume_migration', 1, 'available')
+      RETURNING name
+    `;
+    expect(legacy?.name).toBe('local-vol_legacy_volume_migration');
   } finally {
     await sql.end();
   }
@@ -125,7 +152,7 @@ test.skipIf(!DB_READY)('0049 installs fresh, upgrades 0048, and adopts the old d
   // migration landing on top must update this number — the point is to force
   // a conscious look at assertFinalSchema() below rather than let coverage
   // silently drift as more migrations stack up.
-  expect(finalMigration.folderMillis).toBe(1787270227301);
+  expect(finalMigration.folderMillis).toBe(1787385318001);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

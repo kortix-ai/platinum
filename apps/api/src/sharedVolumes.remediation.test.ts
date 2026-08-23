@@ -1,0 +1,74 @@
+// Regression guards for the Shared Volume blockers found before the feature
+// reached a host. These are source-level because the route imports the live CP
+// server; they pin the safety-critical transitions that are easy to regress.
+import { expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { OP_TAP_CLASS, policyFor } from './hostCommandPolicy';
+
+const src = (name: string) => readFileSync(join(import.meta.dir, name), 'utf8');
+const volumesRoute = src('api/volumes.ts');
+const sandboxesRoute = src('api/sandboxes.ts');
+const migration52 = readFileSync(join(import.meta.dir, '../drizzle/migrations/0052_shared_volumes.sql'), 'utf8');
+const migration53 = readFileSync(join(import.meta.dir, '../drizzle/migrations/0053_volume_name_not_null.sql'), 'utf8');
+const installer = src('server.ts');
+const reconciler = src('reconciler.ts');
+
+test('shared host commands have interactive policies and an explicit no-TAP class', () => {
+  for (const op of ['volume.shared_attach', 'volume.shared_detach']) {
+    expect(policyFor(op).visibilityTimeoutS).toBe(60);
+    expect(OP_TAP_CLASS[op]).toBe('no-tap');
+  }
+});
+
+test('the name migration preserves the old writer during the expand window', () => {
+  expect(migration52).toContain("CREATE TRIGGER volumes_legacy_name_default");
+  expect(migration52).toContain("ALTER COLUMN \"name\" SET DEFAULT '__legacy_volume_name__'");
+  expect(migration52).not.toContain('ALTER COLUMN "name" SET NOT NULL');
+  expect(migration53).toContain('ALTER COLUMN "name" SET NOT NULL');
+});
+
+test('only a definitive shared attach failure releases the mount-path uniqueness reservation', () => {
+  expect(volumesRoute).toMatch(/state:\s*'failed'[\s\S]*detachedAt:\s*new Date\(\)/);
+  expect(volumesRoute).toContain("state: 'pending' }, 202");
+  expect(volumesRoute).toContain('SHARED_ATTACHMENT_INLINE_WAIT_MS');
+  expect(reconciler).toContain('reconcileSharedVolumeAttachments');
+  expect(reconciler).toContain("c.status = 'failed'");
+  expect(reconciler).toContain("c.status = 'done'");
+});
+
+test('admin access retains the volume owner namespace on both CP-to-host and direct-file paths', () => {
+  expect(volumesRoute).toContain('organizationId: v.orgId');
+  expect(volumesRoute).toContain('openSharedVolumeStorage(volume.orgId, volume.id)');
+});
+
+test('shared delete tombstones only after checking attachment rows, never queues a null host', () => {
+  const start = volumesRoute.indexOf("if (v.type === 'shared')", volumesRoute.indexOf(".delete('/:id'"));
+  const sharedDelete = volumesRoute.slice(start, volumesRoute.indexOf('if (v.attachedTo)', start));
+  expect(sharedDelete).toContain('volumeAttachments');
+  expect(sharedDelete).toContain('deletion_started_at = NOW()');
+  expect(sharedDelete).toContain("state: 'deleting'");
+  expect(sharedDelete).not.toContain("op: 'volume.delete'");
+});
+
+test('shared attach admission and delete tombstoning share a volume-row lock', () => {
+  const attach = volumesRoute.slice(volumesRoute.indexOf("if (v.type === 'shared')", volumesRoute.indexOf(".post('/:id/attach'")), volumesRoute.indexOf("if (v.state !== 'available')"));
+  const deleteStart = volumesRoute.indexOf("if (v.type === 'shared')", volumesRoute.indexOf(".delete('/:id'"));
+  const remove = volumesRoute.slice(deleteStart, volumesRoute.indexOf('if (v.attachedTo)', deleteStart));
+  expect(attach).toContain('FOR UPDATE');
+  expect(remove).toContain('FOR UPDATE');
+  expect(attach).toContain("if (!locked[0] || locked[0].deleted_at)");
+  expect(remove).toContain('detached_at IS NULL');
+});
+
+test('legacy sandbox volume_ids rejects shared rows before building a virtio-blk payload', () => {
+  const createVolumes = sandboxesRoute.slice(sandboxesRoute.indexOf('if (body.volume_ids.length > 0) {', sandboxesRoute.indexOf('// Cold-boot path')));
+  expect(createVolumes).toContain("if (v.type !== 'local')");
+  expect(createVolumes).toContain('shared_volume_legacy_attach_unsupported');
+});
+
+test('the generated host env carries the dedicated credentials but gate checks both secrets', () => {
+  for (const key of ['PT_VOLUME_S3_ENDPOINT', 'PT_VOLUME_S3_REGION', 'PT_VOLUME_S3_BUCKET', 'PT_VOLUME_S3_ACCESS_KEY', 'PT_VOLUME_S3_SECRET_KEY', 'PT_VOLUME_S3_PREFIX']) {
+    expect(installer).toContain(key);
+  }
+});

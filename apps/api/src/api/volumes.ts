@@ -16,6 +16,11 @@ import type { AuthCtx } from '../auth';
 import { openSharedVolumeStorage, SharedVolumePathError, validateRelativePath } from '../sharedVolumeStorage';
 import { sharedVolumesEnabled } from '../config';
 
+// Keep this aligned with hostCommandPolicy's volume.shared_* visibility
+// budget. A shorter HTTP wait is not a failure: the command can still finish
+// and the attachment reconciler will then converge the persisted state.
+const SHARED_ATTACHMENT_INLINE_WAIT_MS = 60_000;
+
 const CreateBody = z.object({
   name: z.string().trim().min(1).max(128),
   type: z.enum(['local', 'shared']).default('local'),
@@ -330,11 +335,46 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (!sharedSbx || sharedSbx.deletedAt) return c.json({ error: 'sandbox not found' }, 404);
       if (sharedSbx.state !== 'running' || !sharedSbx.hostId) return c.json({ error: 'sandbox not running', state: sharedSbx.state }, 409);
       const attachmentId = `vatt_${ulid()}`;
-      try { await db.insert(volumeAttachments).values({ id: attachmentId, volumeId: v.id, sandboxId: sharedSbx.id, hostId: sharedSbx.hostId, mountPath: sharedBody.mount_path, subpath: sharedBody.subpath, mode: sharedBody.mode, state: 'pending' }); }
-      catch { return c.json({ error: 'mount path is already attached on this sandbox' }, 409); }
-      const cmdId = await enqueueHostCommand({ hostId: sharedSbx.hostId, sandboxId: sharedSbx.id, op: 'volume.shared_attach', payload: { attachmentId, volumeId: v.id, organizationId: auth.orgId, sandboxId: sharedSbx.id, mountPath: sharedBody.mount_path, subpath: sharedBody.subpath, mode: sharedBody.mode } });
-      const cmd = await waitForCommand(cmdId, 30_000);
-      if (!cmd || cmd.status === 'failed') { await db.update(volumeAttachments).set({ state: 'failed', error: cmd?.errorMessage ?? 'attach timed out' }).where(eq(volumeAttachments.id, attachmentId)); return c.json({ error: 'shared attach failed' }, !cmd ? 504 : 500); }
+      // Serialize admission with shared deletion. A stale pre-transaction read
+      // is not enough: without this row lock a DELETE could tombstone after we
+      // read `v`, then we would insert a live attachment and enqueue a mount
+      // for a deleted volume.
+      const admitted = await db.transaction(async (tx) => {
+        const locked = await tx.execute(sqlExpr`
+          SELECT id, deleted_at
+            FROM ${volumes}
+           WHERE id = ${v.id}
+           FOR UPDATE
+        `) as Array<{ id: string; deleted_at: Date | null }>;
+        if (!locked[0] || locked[0].deleted_at) return 'deleted' as const;
+        try {
+          await tx.insert(volumeAttachments).values({ id: attachmentId, volumeId: v.id, sandboxId: sharedSbx.id, hostId: sharedSbx.hostId, mountPath: sharedBody.mount_path, subpath: sharedBody.subpath, mode: sharedBody.mode, state: 'pending' });
+          return 'ok' as const;
+        } catch (error: any) {
+          // Only the active mount-path indexes are an expected 409. A lost DB
+          // connection or any other write fault must stay visible as a real
+          // failure, never be misreported as a duplicate attachment.
+          if (error?.code === '23505') return 'collision' as const;
+          throw error;
+        }
+      });
+      if (admitted === 'deleted') return c.json({ error: 'volume not found' }, 404);
+      if (admitted === 'collision') return c.json({ error: 'mount path is already attached on this sandbox' }, 409);
+      const cmdId = await enqueueHostCommand({ hostId: sharedSbx.hostId, sandboxId: sharedSbx.id, op: 'volume.shared_attach', payload: { attachmentId, volumeId: v.id, organizationId: v.orgId, sandboxId: sharedSbx.id, mountPath: sharedBody.mount_path, subpath: sharedBody.subpath, mode: sharedBody.mode } });
+      const cmd = await waitForCommand(cmdId, SHARED_ATTACHMENT_INLINE_WAIT_MS);
+      if (!cmd) {
+        // Unknown, not failed. The host can complete after this request closes;
+        // reconcileSharedVolumeAttachments will make the row terminal from the
+        // command's eventual result. Do NOT release the uniqueness lease here.
+        return c.json({ id: v.id, attachment_id: attachmentId, sandbox_id: sharedSbx.id, mount_path: sharedBody.mount_path, subpath: sharedBody.subpath, mode: sharedBody.mode, state: 'pending' }, 202);
+      }
+      if (cmd.status === 'failed') {
+        // A failed attachment must release both partial unique indexes. Without
+        // detached_at a timeout permanently reserved this mount path and every
+        // retry returned a misleading 409.
+        await db.update(volumeAttachments).set({ state: 'failed', error: cmd?.errorMessage ?? 'attach timed out', detachedAt: new Date(), updatedAt: new Date() }).where(eq(volumeAttachments.id, attachmentId));
+        return c.json({ error: 'shared attach failed' }, 500);
+      }
       await db.update(volumeAttachments).set({ state: 'attached', attachedAt: new Date(), updatedAt: new Date() }).where(eq(volumeAttachments.id, attachmentId));
       await audit(auth, 'shared_volume.attach', v.id, c);
       return c.json({ id: v.id, attachment_id: attachmentId, sandbox_id: sharedSbx.id, mount_path: sharedBody.mount_path, subpath: sharedBody.subpath, mode: sharedBody.mode });
@@ -383,8 +423,12 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const [a] = await db.select().from(volumeAttachments).where(and(eq(volumeAttachments.volumeId, v.id), eq(volumeAttachments.sandboxId, body.sandbox_id), eq(volumeAttachments.mountPath, body.mount_path), sqlExpr`${volumeAttachments.detachedAt} is null`)).limit(1);
       if (!a || !a.hostId) return c.json({ error: 'shared attachment not found' }, 404);
       await db.update(volumeAttachments).set({ state: 'detaching', updatedAt: new Date() }).where(eq(volumeAttachments.id, a.id));
-      const cmd = await waitForCommand(await enqueueHostCommand({ hostId: a.hostId, sandboxId: a.sandboxId, op: 'volume.shared_detach', payload: { attachmentId: a.id, sandboxId: a.sandboxId, mountPath: a.mountPath } }), 30_000);
-      if (!cmd || cmd.status === 'failed') return c.json({ error: 'shared detach failed' }, !cmd ? 504 : 500);
+      const cmd = await waitForCommand(await enqueueHostCommand({ hostId: a.hostId, sandboxId: a.sandboxId, op: 'volume.shared_detach', payload: { attachmentId: a.id, sandboxId: a.sandboxId, mountPath: a.mountPath } }), SHARED_ATTACHMENT_INLINE_WAIT_MS);
+      if (!cmd) return c.json({ id: v.id, attachment_id: a.id, state: 'detaching' }, 202);
+      if (cmd.status === 'failed') {
+        await db.update(volumeAttachments).set({ state: 'attached', error: cmd.errorMessage ?? 'detach failed', updatedAt: new Date() }).where(eq(volumeAttachments.id, a.id));
+        return c.json({ error: 'shared detach failed' }, 500);
+      }
       await db.update(volumeAttachments).set({ state: 'detached', detachedAt: new Date(), updatedAt: new Date() }).where(eq(volumeAttachments.id, a.id));
       await audit(auth, 'shared_volume.detach', v.id, c);
       return c.json({ id: v.id, attachment_id: a.id, state: 'detached' });
@@ -414,6 +458,49 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       orgScope(auth, volumes),
     )).limit(1);
     if (!v || v.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (v.type === 'shared') {
+      // Shared attachments are a separate, many-to-one table; the legacy
+      // attached_to projection is intentionally always null for them.
+      // No host command is involved: object deletion is asynchronous and is
+      // performed by the bounded control-plane reaper from this tombstone.
+      // The predicate closes the check→tombstone race with a concurrent attach.
+      // Take the same volume-row lock used by shared attach admission. The
+      // attachment check and tombstone must be one serial decision; otherwise
+      // an attach can slip in between them and mount a deleted volume.
+      const tombstoned = await db.transaction(async (tx) => {
+        const locked = await tx.execute(sqlExpr`
+          SELECT id, deleted_at
+            FROM ${volumes}
+           WHERE id = ${v.id}
+           FOR UPDATE
+        `) as Array<{ id: string; deleted_at: Date | null }>;
+        if (!locked[0] || locked[0].deleted_at) return 'deleted' as const;
+        const live = await tx.execute(sqlExpr`
+          SELECT count(*)::int AS count
+            FROM ${volumeAttachments}
+           WHERE volume_id = ${v.id}
+             AND detached_at IS NULL
+        `) as Array<{ count: number }>;
+        if (Number(live[0]?.count ?? 0) > 0) return 'attached' as const;
+        await tx.execute(sqlExpr`
+          UPDATE ${volumes}
+             SET deleted_at = NOW(),
+                 state = 'deleted',
+                 deletion_started_at = NOW(),
+                 deletion_completed_at = NULL,
+                 deletion_error = NULL
+           WHERE id = ${v.id}
+             AND deleted_at IS NULL
+        `);
+        return 'ok' as const;
+      });
+      if (tombstoned === 'deleted') return c.json({ error: 'not found' }, 404);
+      if (tombstoned === 'attached') {
+        return c.json({ error: 'shared volume still has active attachments' }, 409);
+      }
+      await audit(auth, 'shared_volume.delete_requested', id, c);
+      return c.json({ id, state: 'deleting' }, 202);
+    }
     if (v.attachedTo) return c.json({ error: 'volume attached to sandbox', sandbox_id: v.attachedTo }, 409);
     await enqueueHostCommand({
       hostId: v.hostId!, sandboxId: null,
@@ -442,7 +529,9 @@ async function sharedStorageFor(c: any): Promise<Response | { volume: typeof vol
   if (!volume || volume.deletedAt) return c.json({ error: 'volume not found' }, 404);
   if (!sharedVolumesEnabled(auth.orgId, auth.role === 'admin')) return c.json({ error: 'shared volumes are not enabled for this organization' }, 404);
   if (volume.type !== 'shared') return c.json({ error: 'direct file APIs require a shared volume' }, 409);
-  const store = openSharedVolumeStorage(auth.orgId, volume.id);
+  // An admin may operate on another org's row; storage identity must remain
+  // the row owner's namespace, never the administrator's org.
+  const store = openSharedVolumeStorage(volume.orgId, volume.id);
   if (!store) return c.json({ error: 'shared volume object storage is unavailable' }, 503);
   return { volume, store };
 }

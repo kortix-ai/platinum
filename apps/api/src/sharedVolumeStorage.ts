@@ -195,6 +195,22 @@ export class SharedVolumeStorage {
     return removed;
   }
 
+  /**
+   * Remove at most `limit` objects from this volume's data root.  The
+   * tombstone reaper intentionally starts every bounded pass at the root: a
+   * continuation token is not a durable deletion cursor after objects before
+   * it have been removed.  Repeating a prefix list is safe under S3's strong
+   * consistency and makes partial failure/retry idempotent.
+   */
+  async removeDataPage(limit = 100): Promise<{ deleted: number; remaining: boolean }> {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new Error('invalid deletion page size');
+    const prefix = `${this.root}/`;
+    const page = await this.listRecursive(prefix, undefined, limit);
+    const keys = page.keys.filter((key) => key.startsWith(prefix));
+    await deleteBounded(keys, (key) => this.client.file(key).delete());
+    return { deleted: keys.length, remaining: Boolean(page.nextCursor) };
+  }
+
   private bucketUrl(): string {
     return `${this.cfg.endpoint}/${encodeURIComponent(this.cfg.bucket)}`;
   }
@@ -219,17 +235,36 @@ export class SharedVolumeStorage {
     return { entries, nextCursor: xmlText(xml, 'NextContinuationToken') };
   }
 
-  private async listRecursive(prefix: string, cursor?: string): Promise<{ keys: string[]; nextCursor?: string }> {
+  private async listRecursive(prefix: string, cursor?: string, limit = 1000): Promise<{ keys: string[]; nextCursor?: string }> {
     const url = new URL(this.bucketUrl());
     url.searchParams.set('list-type', '2');
     url.searchParams.set('prefix', prefix);
-    url.searchParams.set('max-keys', '1000');
+    url.searchParams.set('max-keys', String(limit));
     if (cursor) url.searchParams.set('continuation-token', cursor);
     const response = await this.signer.fetch(url, { method: 'GET' });
     if (!response.ok) throw new Error(`object list failed (${response.status})`);
     const xml = await response.text();
-    return { keys: [...xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)].map((m) => xmlText(m[1], 'Key')).filter((v): v is string => !!v), nextCursor: xmlText(xml, 'NextContinuationToken') };
+    // Treat the remote prefix filter as defence in depth, not authorization.
+    // These keys feed a destructive operation, so never trust a malformed or
+    // non-AWS-compatible list response outside the namespace we constructed.
+    return {
+      keys: [...xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)]
+        .map((m) => xmlText(m[1], 'Key'))
+        .filter((v): v is string => !!v && v.startsWith(prefix)),
+      nextCursor: xmlText(xml, 'NextContinuationToken'),
+    };
   }
+}
+
+async function deleteBounded(keys: string[], remove: (key: string) => Promise<void>, concurrency = 16): Promise<void> {
+  let next = 0;
+  const workers = Array.from({ length: Math.min(concurrency, keys.length) }, async () => {
+    while (next < keys.length) {
+      const key = keys[next++]!;
+      await remove(key);
+    }
+  });
+  await Promise.all(workers);
 }
 
 export function openSharedVolumeStorage(orgId: string, volumeId: string): SharedVolumeStorage | null {

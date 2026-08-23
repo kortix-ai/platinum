@@ -2002,6 +2002,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       | { kind: 'pool_exceeded';     resource: 'cpu' | 'ram_mb' | 'disk_gb'; used: number; adding: number; cap: number }
       | { kind: 'insufficient_credits' }
       | { kind: 'volume_bad';        volId: string; state: string }
+      | { kind: 'shared_volume_legacy_attach_unsupported'; volId: string }
       | { kind: 'volume_multihost' }
       | { kind: 'no_capacity'; pinnedHostId: string | null }
       | { kind: 'policy_unsupported'; hostId: string }
@@ -2115,6 +2116,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         );
         const volHosts = new Set<string>();
         for (const v of rows) {
+          // `volume_ids` is the original virtio-blk shorthand. Shared
+          // volumes deliberately have no backingPath and may be attached to
+          // many sandboxes, so treating one as a local disk both emits an
+          // invalid host payload and corrupts its compatibility state.
+          // The explicit attachment shape will own Shared Volume creation.
+          if (v.type !== 'local') { outcome = { kind: 'shared_volume_legacy_attach_unsupported', volId: v.id }; return; }
           if (v.state !== 'available') { outcome = { kind: 'volume_bad', volId: v.id, state: v.state }; return; }
           if (v.hostId) volHosts.add(v.hostId);
           vols.push({ id: v.id, backingPath: v.backingPath!, mountPath: v.mountPath ?? '/mnt/data' });
@@ -2593,6 +2600,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     if (outcome.kind === 'volume_bad') {
       return c.json({ error: 'volume not available', volume_id: outcome.volId, state: outcome.state }, 409);
+    }
+    if (outcome.kind === 'shared_volume_legacy_attach_unsupported') {
+      return c.json({
+        error: 'shared volumes require explicit volume attachments; volume_ids supports local volumes only',
+        code: 'shared_volume_legacy_attach_unsupported',
+        volume_id: outcome.volId,
+      }, 400);
     }
     if (outcome.kind === 'volume_multihost') {
       return c.json({ error: 'volumes span multiple hosts; only one host_id supported per sandbox' }, 409);

@@ -40,6 +40,8 @@ const codeOnly = (s: string) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[
 const SECRET_ENV = [
   'PT_S3_ACCESS_KEY',
   'PT_S3_SECRET_KEY',
+  'PT_VOLUME_S3_ACCESS_KEY',
+  'PT_VOLUME_S3_SECRET_KEY',
   'PT_VSOCK_PROXY_TOKEN',
   'PT_MIGRATE_SSH_KEY_B64',
 ];

@@ -850,7 +850,10 @@ export const volumes = pgTable('volumes', {
   orgId: text('org_id').notNull().references(() => bauthOrganization.id),
   // Immutable id addresses backing storage; this is the mutable, user-facing
   // label.  The database enforces case-insensitive uniqueness among live rows.
-  name: text('name').notNull(),
+  // The DB-side legacy trigger turns this sentinel into local-<id> for an old
+  // control-plane binary during a rolling deploy/rollback. Current callers
+  // always provide a validated user-facing name.
+  name: text('name').notNull().default('__legacy_volume_name__'),
   // local keeps the pre-existing sparse ext4/virtio-blk behaviour.  shared is
   // object-backed and deliberately has no host-local backing path.
   type: text('type').notNull().default('local'), // local | shared

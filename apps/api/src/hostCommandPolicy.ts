@@ -79,6 +79,11 @@ const POLICIES: Record<string, OpPolicy> = {
   'volume.attach':                { visibilityTimeoutS: 60,  maxAttempts: 3 },
   'volume.detach':                { visibilityTimeoutS: 60,  maxAttempts: 3 },
   'volume.delete':                { visibilityTimeoutS: 60,  maxAttempts: 2 },
+  // Shared attach/detach hot-plug a running guest through the same command
+  // queue. Do not let them fall back to the 30-minute background default:
+  // the route waits synchronously and must converge with the queue reaper.
+  'volume.shared_attach':         { visibilityTimeoutS: 60,  maxAttempts: 1 },
+  'volume.shared_detach':         { visibilityTimeoutS: 60,  maxAttempts: 2 },
 
   // ── background / heavy ops (user is NOT waiting) ────────────────
   // Snapshot + restore: typical 8 GiB kortix clocks 30-90 s, but under
@@ -580,6 +585,8 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'volume.attach':                'no-tap',
   'volume.detach':                'no-tap',
   'volume.delete':                'no-tap',
+  'volume.shared_attach':         'no-tap',
+  'volume.shared_detach':         'no-tap',
 };
 
 /** True when `op` hands the sandbox a TAP with no nft chain on it. Unknown ops

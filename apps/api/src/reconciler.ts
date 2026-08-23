@@ -30,7 +30,7 @@
 // Reserved control-loop pool: the reconciler is the loop whose delay turns a
 // request flood into 'hosts lost'. It must never queue behind request traffic.
 import { dbControl as db } from './db/client';
-import { sandboxes, hostCommands, volumes, hosts, auditEvents, sandboxReplicas } from './db/schema';
+import { sandboxes, hostCommands, volumes, volumeAttachments, hosts, auditEvents, sandboxReplicas } from './db/schema';
 import { sql, eq, and, type SQL } from 'drizzle-orm';
 import { regionScope } from './regionSql';
 import { myDatacenters, normalizeToPublicRegion } from './regions';
@@ -51,10 +51,17 @@ import { finalizeInterval, isComputeState } from './billingFinalize';
 import type { GateFlags } from './billingGate';
 import { sweepTierUpgrades } from './tierUpgrade';
 import { RESTORABLE } from './destruction';
+import { openSharedVolumeStorage } from './sharedVolumeStorage';
 
 const CYCLE_MS = 10_000;   // 10s cycle. Capacity recompute needs to be fast under churn —
                             // 30s left a 503 window between bursts in the burst-e2e test.
 const ORPHAN_CMD_AGE_MS = 10 * 60 * 1000;
+// Object storage deletion is intentionally bounded. A control-plane reaper
+// must never turn one tenant's huge prefix into an unbounded request or hold
+// the 10-second fleet reconciliation loop hostage.
+export const SHARED_VOLUME_REAP_OBJECTS_PER_PAGE = 100;
+export const SHARED_VOLUME_REAP_VOLUMES_PER_PASS = 2;
+let sharedVolumeReapRunning = false;
 // Host-loss grace period: a host must be state='lost' (itself gated on >5 min
 // no heartbeat, set at the top of cycle()) for a FURTHER 10 min before we treat
 // whatever it was doing as unrecoverable and fail it over. Intentionally longer
@@ -479,6 +486,147 @@ export async function purgeSoftDeletedSandboxes(): Promise<{ purged: number; hel
   }
   if (s3Keys.length) void reapS3Keys(s3Keys);
   return { purged: (reapedSbxs as any[]).length, held: heldN };
+}
+
+/**
+ * Reap tombstoned Shared Volume data a bounded page at a time.
+ *
+ * The database tombstone is the source of truth: a CP crash or an S3 outage
+ * leaves the row observable and eligible for the next pass. `removeDataPage`
+ * always lists from the isolated prefix again, so partial deletes are safe to
+ * retry without persisting an invalidated S3 continuation token.
+ */
+export async function reapDeletedSharedVolumes(): Promise<void> {
+  if (sharedVolumeReapRunning) return;
+  sharedVolumeReapRunning = true;
+  try {
+    const candidates = await db.execute(sql`
+      SELECT v.id, v.org_id
+        FROM ${volumes} v
+       WHERE v.type = 'shared'
+         AND v.deleted_at IS NOT NULL
+         AND v.deletion_completed_at IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM ${volumeAttachments} a
+            WHERE a.volume_id = v.id
+              AND a.detached_at IS NULL
+         )
+       ORDER BY v.deletion_started_at NULLS FIRST, v.deleted_at
+       LIMIT ${SHARED_VOLUME_REAP_VOLUMES_PER_PASS}
+    `) as Array<{ id: string; org_id: string }>;
+
+    for (const volume of candidates) {
+      const store = openSharedVolumeStorage(volume.org_id, volume.id);
+      if (!store) {
+        await db.execute(sql`
+          UPDATE ${volumes}
+             SET deletion_error = 'shared volume object storage is unavailable'
+           WHERE id = ${volume.id}
+             AND deletion_completed_at IS NULL
+        `);
+        continue;
+      }
+      try {
+        const result = await store.removeDataPage(SHARED_VOLUME_REAP_OBJECTS_PER_PAGE);
+        if (result.remaining) {
+          // Progress is observable via a cleared error while the tombstone
+          // remains in state=deleted. A later cycle starts the next page.
+          await db.execute(sql`
+            UPDATE ${volumes}
+               SET deletion_error = NULL
+             WHERE id = ${volume.id}
+               AND deletion_completed_at IS NULL
+          `);
+        } else {
+          await db.execute(sql`
+            UPDATE ${volumes}
+               SET deletion_completed_at = NOW(), deletion_error = NULL
+             WHERE id = ${volume.id}
+               AND deletion_completed_at IS NULL
+          `);
+          console.log(`[reconciler] reaped shared volume ${volume.id}`);
+        }
+      } catch {
+        // Do not surface provider text: it can disclose endpoint/bucket
+        // topology. The stable message is enough for users/operators to see
+        // that deletion is pending and will be retried.
+        await db.execute(sql`
+          UPDATE ${volumes}
+             SET deletion_error = 'shared volume object deletion failed; retrying'
+           WHERE id = ${volume.id}
+             AND deletion_completed_at IS NULL
+        `);
+      }
+    }
+  } catch (error: any) {
+    console.warn(`[reconciler] shared-volume reaper failed: ${error?.message ?? 'unknown error'}`);
+  } finally {
+    sharedVolumeReapRunning = false;
+  }
+}
+
+/**
+ * Converge Shared Volume attachment rows from terminal host commands.
+ *
+ * The request path can return 202 after its bounded wait, but the command may
+ * complete immediately after. Matching the persisted attachment id carried in
+ * the host payload makes recovery independent of the original HTTP worker.
+ */
+export async function reconcileSharedVolumeAttachments(): Promise<void> {
+  const attached = await db.execute(sql`
+    UPDATE ${volumeAttachments} a
+       SET state = 'attached',
+           attached_at = COALESCE(a.attached_at, NOW()),
+           updated_at = NOW(),
+           error = NULL
+      FROM ${hostCommands} c
+     WHERE a.id = c.payload->>'attachmentId'
+       AND a.state = 'pending'
+       AND a.detached_at IS NULL
+       AND c.op = 'volume.shared_attach'
+       AND c.status = 'done'
+    RETURNING a.id
+  `);
+  const failedAttach = await db.execute(sql`
+    UPDATE ${volumeAttachments} a
+       SET state = 'failed',
+           error = COALESCE(c.error_message, 'shared attach failed'),
+           detached_at = NOW(),
+           updated_at = NOW()
+      FROM ${hostCommands} c
+     WHERE a.id = c.payload->>'attachmentId'
+       AND a.state = 'pending'
+       AND a.detached_at IS NULL
+       AND c.op = 'volume.shared_attach'
+       AND c.status = 'failed'
+    RETURNING a.id
+  `);
+  const detached = await db.execute(sql`
+    UPDATE ${volumeAttachments} a
+       SET state = 'detached', detached_at = NOW(), updated_at = NOW(), error = NULL
+      FROM ${hostCommands} c
+     WHERE a.id = c.payload->>'attachmentId'
+       AND a.state = 'detaching'
+       AND a.detached_at IS NULL
+       AND c.op = 'volume.shared_detach'
+       AND c.status = 'done'
+    RETURNING a.id
+  `);
+  const failedDetach = await db.execute(sql`
+    UPDATE ${volumeAttachments} a
+       SET state = 'attached',
+           error = COALESCE(c.error_message, 'shared detach failed'),
+           updated_at = NOW()
+      FROM ${hostCommands} c
+     WHERE a.id = c.payload->>'attachmentId'
+       AND a.state = 'detaching'
+       AND a.detached_at IS NULL
+       AND c.op = 'volume.shared_detach'
+       AND c.status = 'failed'
+    RETURNING a.id
+  `);
+  const total = (attached as any[]).length + (failedAttach as any[]).length + (detached as any[]).length + (failedDetach as any[]).length;
+  if (total) console.log(`[reconciler] reconciled ${total} shared volume attachment(s)`);
 }
 
 export function startReconciler(): void {
@@ -1595,6 +1743,19 @@ async function cycle(): Promise<void> {
   if ((orphanVols as any[]).length) {
     console.log(`[reconciler] swept ${(orphanVols as any[]).length} orphan pending volumes`);
   }
+
+  // Shared Volume deletion is explicitly asynchronous. The user-visible
+  // tombstone is committed by DELETE /v1/volumes/:id first; this bounded,
+  // idempotent pass eventually removes only that volume's isolated data
+  // namespace. It is deliberately detached from the control-loop await path:
+  // provider throttling must not delay host-loss/failover reconciliation.
+  void reapDeletedSharedVolumes();
+
+  // An attach/detach request intentionally stops waiting after the command's
+  // visibility budget. The host can still complete after that HTTP response,
+  // so command completion—not request timing—is the authority for attachment
+  // state. This also releases a retry lease only after a definitive failure.
+  await reconcileSharedVolumeAttachments();
 
   // 3.4) Detach volumes whose attached-to sandbox is dead (deleted /
   // failed-start). hosts.ts's complete handler should do this on the
