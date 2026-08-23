@@ -25,7 +25,10 @@ import (
 	"unicode/utf8"
 )
 
-const sharedVolumeMountTimeout = 15 * time.Second
+const (
+	sharedVolumeMountTimeout    = 15 * time.Second
+	sharedVolumeVFSCacheMaxSize = "10G"
+)
 
 type sharedVolumeConfig struct {
 	Endpoint  string
@@ -158,6 +161,14 @@ func sharedVolumeAttachmentDir(attachmentID string) string {
 	return filepath.Join(dataRoot, "shared-volumes", "attachments", attachmentID)
 }
 
+// sharedVolumeCacheDir deliberately lives under DATA_ROOT rather than rclone's
+// default (~/.cache/rclone, usually the host root filesystem). The cap is per
+// attachment: a noisy tenant cannot make one FUSE writer consume unbounded
+// host storage. Attachment requests cannot choose this resource limit.
+func sharedVolumeCacheDir(hostMount string) string {
+	return filepath.Join(filepath.Dir(hostMount), "cache")
+}
+
 func sharedVolumeMetaPath(attachmentID string) string {
 	return filepath.Join(sharedVolumeAttachmentDir(attachmentID), "attachment.json")
 }
@@ -266,6 +277,17 @@ func sharedVolumeProcessEnv() []string {
 	return env
 }
 
+func sharedVolumeFuseArgs(c sharedVolumeConfig, source, hostMount, configPath, cacheDir string, readOnly bool) []string {
+	args := []string{"--config", configPath, "mount", "platinum-volume:" + c.Bucket + "/" + source, hostMount,
+		"--cache-dir", cacheDir,
+		"--vfs-cache-mode", "writes", "--vfs-cache-max-size", sharedVolumeVFSCacheMaxSize,
+		"--vfs-write-back", "1s", "--dir-cache-time", "1s", "--poll-interval", "0", "--umask", "077"}
+	if readOnly {
+		args = append(args, "--read-only")
+	}
+	return args
+}
+
 func startSharedVolumeFuse(c sharedVolumeConfig, source, hostMount, configPath string, readOnly bool) (*exec.Cmd, error) {
 	backend := strings.TrimSpace(os.Getenv("PT_VOLUME_FUSE_BINARY"))
 	if backend == "" {
@@ -281,11 +303,11 @@ func startSharedVolumeFuse(c sharedVolumeConfig, source, hostMount, configPath s
 	if err := os.MkdirAll(hostMount, 0o700); err != nil {
 		return nil, fmt.Errorf("create shared-volume mount directory: %w", err)
 	}
-	args := []string{"--config", configPath, "mount", "platinum-volume:" + c.Bucket + "/" + source, hostMount,
-		"--dir-cache-time", "1s", "--poll-interval", "0", "--vfs-cache-mode", "writes", "--vfs-write-back", "1s", "--umask", "077"}
-	if readOnly {
-		args = append(args, "--read-only")
+	cacheDir := sharedVolumeCacheDir(hostMount)
+	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create shared-volume cache directory: %w", err)
 	}
+	args := sharedVolumeFuseArgs(c, source, hostMount, configPath, cacheDir, readOnly)
 	cmd := exec.Command(binary, args...)
 	cmd.Env = sharedVolumeProcessEnv()
 	cmd.Stdout = openLogShared(filepath.Dir(hostMount), "rclone.log")
@@ -327,6 +349,15 @@ func startSharedVolumeVirtiofsd(sandboxID string, cpu, ramMb int, hostMount, soc
 	}
 	killVirtiofsd(cmd)
 	return nil, fmt.Errorf("shared-volume virtiofsd socket never appeared")
+}
+
+// sharedVolumeFSDeviceID is supplied explicitly to Cloud Hypervisor on add-fs
+// and then used for remove-device. Without it CH auto-generates _fsN names;
+// removing the guest-visible tag would leave stale hotplug devices behind.
+func sharedVolumeFSDeviceID(m *sharedVolumeMount) string { return m.Tag }
+
+func sharedVolumeAddFSArg(m *sharedVolumeMount) string {
+	return fmt.Sprintf("id=%s,tag=%s,socket=%s,num_queues=1,queue_size=1024", sharedVolumeFSDeviceID(m), m.Tag, m.SocketPath)
 }
 
 func killSharedVolumeProcess(cmd *exec.Cmd) {
@@ -462,7 +493,7 @@ func attachSharedVolume(attachmentID, volumeID, orgID, sandboxID, mountPath, sub
 		unmountSharedVolumeHost(m)
 		return nil, err
 	}
-	if out, err := chRemoteCtx(apiSock, 15*time.Second, "add-fs", fmt.Sprintf("tag=%s,socket=%s,num_queues=1,queue_size=1024", m.Tag, socketPath)); err != nil {
+	if out, err := chRemoteCtx(apiSock, 15*time.Second, "add-fs", sharedVolumeAddFSArg(m)); err != nil {
 		killVirtiofsd(m.VirtiofsCmd)
 		unmountSharedVolumeHost(m)
 		return nil, fmt.Errorf("shared-volume add-fs: %w: %s", err, strings.TrimSpace(string(out)))
@@ -477,7 +508,7 @@ func attachSharedVolume(attachmentID, volumeID, orgID, sandboxID, mountPath, sub
 		mountOK = exitCodeOf(rm) == 0
 	}
 	if err != nil || !mountOK {
-		_ = chRemoveSharedFS(apiSock, m.Tag)
+		_ = chRemoveSharedFS(apiSock, m)
 		killVirtiofsd(m.VirtiofsCmd)
 		unmountSharedVolumeHost(m)
 		if err != nil {
@@ -506,8 +537,8 @@ func attachSharedVolume(attachmentID, volumeID, orgID, sandboxID, mountPath, sub
 	return m, nil
 }
 
-func chRemoveSharedFS(apiSock, tag string) error {
-	_, err := chRemoteCtx(apiSock, 15*time.Second, "remove-device", tag)
+func chRemoveSharedFS(apiSock string, m *sharedVolumeMount) error {
+	_, err := chRemoteCtx(apiSock, 15*time.Second, "remove-device", sharedVolumeFSDeviceID(m))
 	return err
 }
 
@@ -528,7 +559,7 @@ func detachSharedVolumeMount(m *sharedVolumeMount, guestLive bool) error {
 		}
 		vmsMu.Unlock()
 		if apiSock != "" {
-			if err := chRemoveSharedFS(apiSock, m.Tag); err != nil && first == nil {
+			if err := chRemoveSharedFS(apiSock, m); err != nil && first == nil {
 				first = fmt.Errorf("shared-volume remove-fs: %w", err)
 			}
 		}
@@ -623,8 +654,8 @@ func recoverSharedVolumesForSandbox(sandboxID string) {
 		// All operations are bounded and best-effort. A failure leaves a clear
 		// retryable log and the command reconciler can re-send the attachment.
 		_, _ = guestExec(meta.SandboxID, []string{"sh", "-c", "umount " + shellQuote(meta.MountPath)}, 10*time.Second)
-		_ = chRemoveSharedFS(apiSock, sharedVolumeTag(meta.AttachmentID))
-		stale := &sharedVolumeMount{HostMount: filepath.Join(root, entry.Name(), "mount"), ConfigPath: filepath.Join(root, entry.Name(), "rclone.conf"), SocketPath: filepath.Join(v.jailDir, "shared-volume-"+sharedVolumeTag(meta.AttachmentID)+".sock")}
+		stale := &sharedVolumeMount{AttachmentID: meta.AttachmentID, Tag: sharedVolumeTag(meta.AttachmentID), HostMount: filepath.Join(root, entry.Name(), "mount"), ConfigPath: filepath.Join(root, entry.Name(), "rclone.conf"), SocketPath: filepath.Join(v.jailDir, "shared-volume-"+sharedVolumeTag(meta.AttachmentID)+".sock")}
+		_ = chRemoveSharedFS(apiSock, stale)
 		unmountSharedVolumeHost(stale)
 		if _, err := attachSharedVolume(meta.AttachmentID, meta.VolumeID, meta.OrgID, meta.SandboxID, meta.MountPath, meta.Subpath, meta.Mode); err != nil {
 			log.Printf("[host-agent] shared-volume recovery: attachment %s will need retry: %v", meta.AttachmentID, err)

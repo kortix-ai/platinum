@@ -853,10 +853,6 @@ func main() {
 	// 1.5. Recover in-memory vms map for any CH process still alive on disk.
 	// Lets stop/exec/file ops keep working across host-agent restarts.
 	recoverRunningVMs()
-	// Shared Volumes have their own S3-FUSE + per-attachment virtio-fs devices.
-	// Recreate them only after the VM map has been reconstructed; this leaves the
-	// intentionally-disabled generic pt-share untouched.
-	recoverSharedVolumes()
 	// 1.51. Re-apply the canonical egress policy to every VM we just recovered.
 	//
 	// nft rules are KERNEL state and survive an agent restart; proxyReg and the
@@ -1142,6 +1138,15 @@ func main() {
 
 	// 4. Heartbeat loop
 	go func() { defer guard("heartbeat"); heartbeatLoop(ctx) }()
+
+	// Shared-volume recovery can involve a guest exec plus bounded FUSE and
+	// virtio-fs setup per attachment. Never place it on host startup's critical
+	// path: a wedged attachment must not suppress heartbeats or command pickup
+	// long enough for the control plane to declare a healthy host lost.
+	// recoverRunningVMs above has already populated vms[]; the recovery worker is
+	// deliberately best-effort and command delivery remains available while it
+	// catches up.
+	go func() { defer guard("sharedVolumeRecovery"); recoverSharedVolumes() }()
 
 	// Freeze in-flight template builds while any guest is in its cold-boot window
 	// so uncapped buildah I/O can't starve the boot's virtio-blk reads (the

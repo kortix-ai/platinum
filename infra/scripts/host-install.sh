@@ -62,7 +62,7 @@ need_root
 REPO_DIR="${PT_REPO:-/opt/platinum}"
 [ -d "$REPO_DIR/hosts/host-agent" ] || { echo "repo not at $REPO_DIR — rsync it first"; exit 1; }
 
-log "1/7 apt deps (go, virtiofsd, nft, qemu, podman, zstd, build deps)"
+log "1/7 apt deps (go, virtiofsd, fuse3, rclone, nft, qemu, podman, zstd, build deps)"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 KREL="$(uname -r)"
@@ -76,7 +76,7 @@ KREL="$(uname -r)"
 # the CH fork) fails "could not find netavark" and the build can't fetch crates.
 # List them explicitly so the CH build works on a truly fresh host.
 apt-get install -y -q --no-install-recommends \
-  golang-1.22 virtiofsd nftables qemu-utils podman netavark aardvark-dns zstd \
+  golang-1.22 virtiofsd fuse3 rclone nftables qemu-utils podman netavark aardvark-dns zstd \
   "linux-modules-$KREL" "linux-modules-extra-$KREL" \
   e2fsprogs xfsprogs xfsdump bridge-utils iproute2 jq \
   build-essential ca-certificates curl unzip 2>&1 | tail -3
@@ -276,6 +276,32 @@ PROVIDER_REGION=$PROVIDER_REGION
 PROVIDER_ID=$PROVIDER_ID
 PT_L2_ISOLATION=enforce
 HOSTENV
+
+# Shared Volumes use an independent object-store plane. Preserve the all-or-
+# nothing contract: a partially configured host must fail attachment explicitly
+# rather than mounting a namespace derived from a mixture of old/new values.
+# Values are written only to the root-owned EnvironmentFile and never echoed.
+VOLUME_S3_KEYS=(
+  PT_VOLUME_S3_ENDPOINT PT_VOLUME_S3_REGION PT_VOLUME_S3_BUCKET
+  PT_VOLUME_S3_PREFIX PT_VOLUME_S3_ACCESS_KEY PT_VOLUME_S3_SECRET_KEY
+)
+volume_s3_set=0
+for key in "${VOLUME_S3_KEYS[@]}"; do
+  [ -n "${!key:-}" ] && volume_s3_set=$((volume_s3_set + 1))
+done
+if [ "$volume_s3_set" -ne 0 ] && [ "$volume_s3_set" -ne "${#VOLUME_S3_KEYS[@]}" ]; then
+  echo "FATAL: PT_VOLUME_S3_* must be supplied as a complete six-value set" >&2
+  exit 1
+fi
+if [ "$volume_s3_set" -gt 0 ]; then
+  for key in "${VOLUME_S3_KEYS[@]}"; do
+    value="${!key}"
+    case "$value" in
+      *$'\n'*|*$'\r'*) echo "FATAL: $key contains an unsafe control character" >&2; exit 1 ;;
+    esac
+    printf '%s=%s\n' "$key" "$value" >> /etc/platinum/host.env
+  done
+fi
 # Private-network IP (optional). Reported on register; the CP prefers it for the
 # :18048 control-plane RPC (lower latency, no public egress, isolated). Empty = the
 # CP uses the public IP. For a private-net host, also point CONTROL_PLANE_URL at the

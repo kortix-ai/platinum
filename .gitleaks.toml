@@ -40,6 +40,10 @@ regexes = [
 ]
 
 [[allowlists]]
+description = "Shared-volume configuration key name, not a credential value"
+regexes = ['''^PT_VOLUME_S3_SECRET_KEY$''']
+
+[[allowlists]]
 description = "Multiline over-match: KEY= with an empty/<placeholder> value makes generic-api-key grab the NEXT env line (.env.example, docs/prod-bringup-runbook.md) as the 'secret'"
 regexes = [
   '''^AEC_S3_PREFIX=prod$''',
