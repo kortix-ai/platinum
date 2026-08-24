@@ -1421,7 +1421,10 @@ export class Sandbox {
 
   async pause():    Promise<void> { await this.client.request('POST', `/v1/sandboxes/${this.id}/pause`, {}); }
   async resume():   Promise<void> { await this.client.request('POST', `/v1/sandboxes/${this.id}/resume`, {}); }
-  async fork():     Promise<ForkResult> { return this.client.request('POST', `/v1/sandboxes/${this.id}/fork`, {}); }
+  /** Fork requires an explicit volume policy when the source has attachments. */
+  async fork(opts?: { volumePolicy?: 'omit' | 'reattach' | 'clone' }): Promise<ForkResult> {
+    return this.client.request('POST', `/v1/sandboxes/${this.id}/fork`, opts?.volumePolicy ? { volume_policy: opts.volumePolicy } : {});
+  }
   /** Take a DISK snapshot. Optional scrub flags wipe secrets before the disk
    *  image is taken (useful when the snapshot will be shared).
    *
@@ -1484,9 +1487,9 @@ export class Sandbox {
 
   /** POST /:id/clone — boot a NEW sandbox from one of this sandbox's
    *  snapshots (latest when snapshotId is omitted). The source keeps running. */
-  async clone(opts?: { snapshotId?: string }): Promise<CloneResult> {
+  async clone(opts?: { snapshotId?: string; volumePolicy?: 'omit' | 'reattach' | 'clone' }): Promise<CloneResult> {
     return this.client.request('POST', `/v1/sandboxes/${this.id}/clone`,
-      opts?.snapshotId ? { snapshot_id: opts.snapshotId } : {});
+      { ...(opts?.snapshotId ? { snapshot_id: opts.snapshotId } : {}), ...(opts?.volumePolicy ? { volume_policy: opts.volumePolicy } : {}) });
   }
 
   /** GET /:id/snapshots — snapshots taken of this sandbox (newest first). */

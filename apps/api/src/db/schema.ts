@@ -643,6 +643,14 @@ export const sandboxes = pgTable('sandboxes', {
   backupS3Key:        text('backup_s3_key'),
   backupS3Etag:       text('backup_s3_etag'),
   backupSizeBytes:    bigint('backup_size_bytes', { mode: 'number' }),
+  // The backup deliberately excludes attached volume bytes.  It does retain
+  // this immutable attachment manifest so restore-from-backup can replay the
+  // same Shared Volume mounts from control-plane authority.  Local Volume
+  // entries are retained for observability but restore refuses them unless a
+  // future freeze/detach implementation can prove their consistency.
+  backupVolumeAttachmentManifest: jsonb('backup_volume_attachment_manifest')
+    .$type<Array<{ volumeId: string; type: 'local' | 'shared'; mountPath: string; subpath: string; mode: 'rw' | 'ro' }>>()
+    .notNull().default([]),
   // Per-sandbox backup interval. 0 disables continuous backup; the column
   // exists so org admins can override globally for compliance / cost reasons.
   backupIntervalMin:  integer('backup_interval_min').default(60),
@@ -927,6 +935,12 @@ export const snapshots = pgTable('snapshots', {
   manifestSignature: text('manifest_signature').notNull(),
   sizeBytes: bigint('size_bytes', { mode: 'number' }).notNull(),
   uniqueBytes: bigint('unique_bytes', { mode: 'number' }).notNull(),
+  // Disk/memory snapshots never contain volume bytes.  The manifest is only
+  // attachment metadata, captured before the host snapshot command so a
+  // timeout-completion callback cannot lose it.
+  volumeAttachmentManifest: jsonb('volume_attachment_manifest')
+    .$type<Array<{ volumeId: string; type: 'local' | 'shared'; mountPath: string; subpath: string; mode: 'rw' | 'ro' }>>()
+    .notNull().default([]),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   sbxIdx: index('snapshots_sandbox_idx').on(t.sandboxId, t.createdAt),

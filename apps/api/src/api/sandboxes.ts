@@ -16,7 +16,7 @@ import { db } from '../db/client';
 import { sandboxes, templates, hosts, snapshots, volumes, volumeAttachments, sandboxIdempotencyKeys } from '../db/schema';
 import { canonicalJson, sha256hex, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { audit as writeAudit } from '../audit';
-import { desc, inArray, ne, or, getTableColumns } from 'drizzle-orm';
+import { desc, inArray, ne, or, getTableColumns, isNull } from 'drizzle-orm';
 import { mintHmacToken } from '../hmac';
 import { execInvm, statFile, listDir, deletePath, mkdir, readFile, readFileRange, writeFile, shareRequest, probeReadinessInvm } from '../invmAgent';
 import {
@@ -1099,6 +1099,134 @@ export function isRecoverableTombstone(sbx: any): boolean {
   return !!sbx?.deletedAt
     && !!sbx.backupS3Key && sbx.backupState === 'completed'
     && String(sbx.errorMessage ?? '').trim() !== '';
+}
+
+// Volume bytes are intentionally outside the sandbox snapshot/backup data
+// plane.  This compact, validated manifest is the only volume state that a
+// sandbox snapshot or backup carries.  Keep the stable volume id (never name)
+// because names are mutable while the backing namespace is not.
+type VolumeAttachmentManifestEntry = {
+  volumeId: string;
+  type: 'local' | 'shared';
+  mountPath: string;
+  subpath: string;
+  mode: 'rw' | 'ro';
+};
+type VolumePolicy = 'omit' | 'reattach' | 'clone';
+const VolumePolicyZ = z.enum(['omit', 'reattach', 'clone']).optional();
+
+function parseVolumeAttachmentManifest(value: unknown): VolumeAttachmentManifestEntry[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const out: VolumeAttachmentManifestEntry[] = [];
+  for (const raw of value) {
+    if (!raw || typeof raw !== 'object') continue;
+    const v = raw as Record<string, unknown>;
+    const volumeId = typeof v.volumeId === 'string' ? v.volumeId : '';
+    const type = v.type === 'local' || v.type === 'shared' ? v.type : null;
+    const mountPath = typeof v.mountPath === 'string' ? v.mountPath : '';
+    const subpath = typeof v.subpath === 'string' ? v.subpath : '';
+    const mode = v.mode === 'ro' || v.mode === 'rw' ? v.mode : null;
+    // Never trust a historical JSON blob as a host-command payload.  The
+    // normal admission path validates these fields again at the host boundary;
+    // this validation additionally makes a corrupt legacy manifest fail closed.
+    if (!volumeId || !type || !mountPath || !mode) continue;
+    try { validateGuestMountPath(mountPath); }
+    catch { continue; }
+    try { validateRelativePath(subpath, { allowEmpty: true }); }
+    catch { continue; }
+    const key = `${volumeId}\u0000${mountPath}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ volumeId, type, mountPath, subpath, mode });
+  }
+  return out.sort((a, b) => a.mountPath.localeCompare(b.mountPath) || a.volumeId.localeCompare(b.volumeId));
+}
+
+/**
+ * Current attachment truth, including a compatibility projection for Local
+ * Volumes attached by pre-0052 writers.  Shared rows are authoritative; the
+ * legacy projection is only added when no active attachment row represents it.
+ */
+async function currentVolumeAttachmentManifest(sandboxId: string): Promise<VolumeAttachmentManifestEntry[]> {
+  const rows = await db.select({
+    volumeId: volumes.id,
+    type: volumes.type,
+    mountPath: volumeAttachments.mountPath,
+    subpath: volumeAttachments.subpath,
+    mode: volumeAttachments.mode,
+  }).from(volumeAttachments)
+    .innerJoin(volumes, eq(volumeAttachments.volumeId, volumes.id))
+    .where(and(
+      eq(volumeAttachments.sandboxId, sandboxId),
+      isNull(volumeAttachments.detachedAt),
+      isNull(volumes.deletedAt),
+    ));
+  const out = parseVolumeAttachmentManifest(rows.map((r) => ({
+    volumeId: r.volumeId,
+    type: r.type,
+    mountPath: r.mountPath,
+    subpath: r.subpath,
+    mode: r.mode,
+  })));
+  const seen = new Set(out.map((a) => `${a.volumeId}\u0000${a.mountPath}`));
+  const legacy = await db.select({
+    volumeId: volumes.id,
+    type: volumes.type,
+    mountPath: volumes.mountPath,
+  }).from(volumes).where(and(
+    eq(volumes.attachedTo, sandboxId),
+    eq(volumes.type, 'local'),
+    isNull(volumes.deletedAt),
+  ));
+  for (const row of legacy) {
+    const entry = parseVolumeAttachmentManifest([{
+      volumeId: row.volumeId, type: row.type, mountPath: row.mountPath ?? '/mnt/data', subpath: '', mode: 'rw',
+    }])[0];
+    if (entry && !seen.has(`${entry.volumeId}\u0000${entry.mountPath}`)) out.push(entry);
+  }
+  return out.sort((a, b) => a.mountPath.localeCompare(b.mountPath) || a.volumeId.localeCompare(b.volumeId));
+}
+
+class VolumePolicyError extends Error {
+  constructor(readonly code: string, message: string) { super(message); }
+}
+
+/** Validate a requested reattach against the live volume rows before a child exists. */
+async function sharedReattachPlans(orgId: string, manifest: VolumeAttachmentManifestEntry[]) {
+  const shared = manifest.filter((entry) => entry.type === 'shared');
+  if (manifest.some((entry) => entry.type === 'local')) {
+    throw new VolumePolicyError(
+      'local_volume_reattach_unsupported',
+      'Local Volumes cannot be reattached by clone or fork; detach it and use volume_policy=omit',
+    );
+  }
+  if (!shared.length) return [] as VolumeAttachmentManifestEntry[];
+  const rows = await db.select().from(volumes).where(and(
+    inArray(volumes.id, [...new Set(shared.map((entry) => entry.volumeId))]),
+    eq(volumes.orgId, orgId),
+    eq(volumes.type, 'shared'),
+    isNull(volumes.deletedAt),
+  ));
+  if (rows.length !== new Set(shared.map((entry) => entry.volumeId)).size) {
+    throw new VolumePolicyError('volume_reattach_unavailable', 'one or more Shared Volumes in the snapshot are no longer available');
+  }
+  return shared;
+}
+
+function volumePolicyResponse(policy: VolumePolicy | undefined, manifest: VolumeAttachmentManifestEntry[]) {
+  if (!manifest.length) return null;
+  if (!policy) return { status: 400 as const, code: 'volume_policy_required', error: 'source sandbox has attached volumes; set volume_policy to omit, reattach, or clone explicitly' };
+  if (policy === 'clone') return { status: 409 as const, code: 'volume_clone_unsupported', error: 'independent volume cloning is not implemented with a proven consistency boundary; use omit or reattach explicitly' };
+  return null;
+}
+
+function manifestsConflict(current: VolumeAttachmentManifestEntry[], target: VolumeAttachmentManifestEntry[]) {
+  const targetByMount = new Map(target.map((entry) => [entry.mountPath, entry]));
+  return current.some((entry) => {
+    const desired = targetByMount.get(entry.mountPath);
+    return !desired || desired.volumeId !== entry.volumeId || desired.subpath !== entry.subpath || desired.mode !== entry.mode;
+  });
 }
 
 // Hot-path TTL cache for sandbox rows. /exec, /files, /run-code all need the row
@@ -4041,6 +4169,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox must be running to back up', state: sbx.state }, 409);
+    // This is metadata only.  The backup tar deliberately excludes Local and
+    // Shared Volume contents, so the later restore path can make its
+    // consistency boundary explicit rather than inventing a copy.
+    const backupVolumeAttachmentManifest = await currentVolumeAttachmentManifest(id);
     // Atomic claim — the previous "read-then-write" was a race: two clients
     // POSTing /backup at the same time could both see backupState=null on
     // their read, both write 'pending', and both queue a hostCommand. The
@@ -4077,7 +4209,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if ((claim as any[]).length === 0) return;
       cmdId = await enqueueHostCommand({
         hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.backup',
-        payload: { sandboxId: id },
+        payload: { sandboxId: id, volumeAttachmentManifest: backupVolumeAttachmentManifest },
       }, tx);
     });
     if (!cmdId) {
@@ -4122,6 +4254,25 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const bkKey = (sbx as any).backupS3Key as string | null;
     if (!bkKey) return c.json({ error: 'no backup on this sandbox', backup_state: (sbx as any).backupState }, 409);
+    const backupManifest = parseVolumeAttachmentManifest((sbx as any).backupVolumeAttachmentManifest);
+    if (backupManifest.some((entry) => entry.type === 'local')) {
+      return c.json({
+        error: 'this backup records a Local Volume attachment. Its bytes are not in the backup and safe reattachment after host recovery is unsupported',
+        code: 'local_volume_restore_unsupported',
+      }, 409);
+    }
+    const currentManifest = await currentVolumeAttachmentManifest(id);
+    if (manifestsConflict(currentManifest, backupManifest)) {
+      return c.json({
+        error: 'the sandbox attachment set changed after this backup; detach conflicting volumes before restore so the recorded Shared Volume paths can be replayed exactly',
+        code: 'volume_restore_attachment_conflict',
+      }, 409);
+    }
+    try { await sharedReattachPlans(sbx.orgId, backupManifest); }
+    catch (e: any) {
+      if (e instanceof VolumePolicyError) return c.json({ error: e.message, code: e.code }, 409);
+      throw e;
+    }
 
     // PROOF BEFORE RESURRECTION — and only on the un-delete path.
     //
@@ -4262,6 +4413,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ramMb:     sbx.ramMb,
         gpus:      sbx.gpus ?? 0,
         kernelPath: (tpl as any).kernelPath,
+        volumeAttachmentManifest: backupManifest,
       },
     });
     await audit(auth, 'sandbox.restore_from_backup', id, c);
@@ -4890,6 +5042,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
 
+    const volumeAttachmentManifest = await currentVolumeAttachmentManifest(id);
+    // The host-local ext4 disk is deliberately outside the sandbox rootfs
+    // snapshot.  Until the host agent implements a filesystem freeze/flush
+    // protocol, claiming a consistent Local Volume snapshot would be false.
+    if (volumeAttachmentManifest.some((entry) => entry.type === 'local')) {
+      return c.json({
+        error: 'snapshot with an attached Local Volume is unsupported until the volume is detached or a filesystem-freeze consistency mode is available',
+        code: 'local_volume_snapshot_unsupported',
+      }, 409);
+    }
+
     const snapId = `snap_${ulid()}`;
     const cmdId = await enqueueHostCommand({
       hostId: sbx.hostId!,
@@ -4897,6 +5060,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       op: 'sandbox.snapshot',
       payload: {
         sandboxId: id, snapshotId: snapId,
+        volumeAttachmentManifest,
         scrubEnv: body.scrub_env && body.scrub_env.length ? body.scrub_env : undefined,
         clearTmp: body.clear_tmp === true ? true : undefined,
         clearSshKeys: body.clear_ssh_keys === true ? true : undefined,
@@ -4932,6 +5096,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         manifestSignature: envelope ? JSON.stringify(envelope) : 'unsigned-v1',
         sizeBytes,
         uniqueBytes: r.sizeBytes ?? 0,
+        volumeAttachmentManifest,
       }).onConflictDoNothing();
       await audit(auth, 'sandbox.snapshot', id, c);
       return c.json({ id: snapId, sandbox_id: id, size_bytes: sizeBytes, took_ms: r.tookMs ?? 0, signed: !!envelope });
@@ -5032,6 +5197,25 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         snapshot_id: snapId,
       }, 409);
     }
+    const restoreManifest = parseVolumeAttachmentManifest((snapRow as any).volumeAttachmentManifest);
+    if (restoreManifest.some((entry) => entry.type === 'local')) {
+      return c.json({
+        error: 'this snapshot records a Local Volume attachment. Restoring it safely requires a Local Volume freeze/detach consistency mode that is not implemented',
+        code: 'local_volume_restore_unsupported', snapshot_id: snapId,
+      }, 409);
+    }
+    const currentManifest = await currentVolumeAttachmentManifest(id);
+    if (manifestsConflict(currentManifest, restoreManifest)) {
+      return c.json({
+        error: 'the sandbox attachment set changed after this snapshot; detach conflicting volumes before restoring so the recorded Shared Volume paths can be replayed exactly',
+        code: 'volume_restore_attachment_conflict', snapshot_id: snapId,
+      }, 409);
+    }
+    try { await sharedReattachPlans(sbx.orgId, restoreManifest); }
+    catch (e: any) {
+      if (e instanceof VolumePolicyError) return c.json({ error: e.message, code: e.code, snapshot_id: snapId }, 409);
+      throw e;
+    }
     {
       const sig = String((snapRow as any).manifestSignature ?? '');
       const { verify: sigVerify, isRequired } = await import('../snapshotSig');
@@ -5071,7 +5255,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       hostId: sbx.hostId!,
       sandboxId: id,
       op: 'sandbox.restore',
-      payload: { sandboxId: id, snapshotId: snapId, vsockCid: sbx.vsockCid, kernelPath: tpl.kernelPath, rootfsPath: tpl.rootfsPath },
+      payload: { sandboxId: id, snapshotId: snapId, vsockCid: sbx.vsockCid, kernelPath: tpl.kernelPath, rootfsPath: tpl.rootfsPath,
+                 volumeAttachmentManifest: restoreManifest },
     });
     await audit(auth, 'sandbox.restore', id, c);
     return c.json({ id, snapshot_id: snapId, state: 'resuming' });
@@ -5080,7 +5265,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/clone', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
-    const body = z.object({ snapshot_id: z.string().optional() }).parse(await c.req.json().catch(() => ({})));
+    const body = z.object({ snapshot_id: z.string().optional(), volume_policy: VolumePolicyZ }).parse(await c.req.json().catch(() => ({})));
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // Prepaid-credit gate — a clone is a brand-new billed VM.
@@ -5099,16 +5284,37 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (throttledClone) return throttledClone;
 
     let snapId = body.snapshot_id;
+    let snapshotRow: typeof snapshots.$inferSelect | undefined;
     if (!snapId) {
       const [latest] = await db.select().from(snapshots).where(eq(snapshots.sandboxId, id)).orderBy(desc(snapshots.createdAt)).limit(1);
       if (!latest) return c.json({ error: 'no snapshot to clone from' }, 404);
       snapId = latest.id;
+      snapshotRow = latest;
     } else {
       // A caller-supplied snapshot_id must belong to THIS sandbox (snapshots
       // have no orgId — ownership is via the parent sandbox). Reject foreign ids.
-      const [own] = await db.select({ id: snapshots.id }).from(snapshots)
+      const [own] = await db.select().from(snapshots)
         .where(and(eq(snapshots.id, snapId), eq(snapshots.sandboxId, id))).limit(1);
       if (!own) return c.json({ error: 'snapshot not found for this sandbox' }, 404);
+      snapshotRow = own;
+    }
+
+    // A clone's volume decision is about the snapshot it will boot, not an
+    // editable volume name or a best-effort live lookup.  Older snapshots have
+    // an empty manifest; fall back to active rows so they cannot silently dodge
+    // the explicit-policy gate during the rollout.
+    const activeManifest = await currentVolumeAttachmentManifest(id);
+    const snapshotManifest = parseVolumeAttachmentManifest(snapshotRow?.volumeAttachmentManifest);
+    const cloneManifest = snapshotManifest.length ? snapshotManifest : activeManifest;
+    const policyError = volumePolicyResponse(body.volume_policy, cloneManifest);
+    if (policyError) return c.json({ error: policyError.error, code: policyError.code }, policyError.status);
+    let sharedReattach: VolumeAttachmentManifestEntry[] = [];
+    if (body.volume_policy === 'reattach') {
+      try { sharedReattach = await sharedReattachPlans(sbx.orgId, cloneManifest); }
+      catch (e: any) {
+        if (e instanceof VolumePolicyError) return c.json({ error: e.message, code: e.code }, 409);
+        throw e;
+      }
     }
 
     // Schedule new sandbox with same shape on same host (later: any host)
@@ -5141,6 +5347,18 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // this row and carries it to the host.
       metadata: { clonedFrom: id, snapshotId: snapId, ...inheritedNetworkMetadata(sbx) },
     }));
+    if (sharedReattach.length) {
+      await db.insert(volumeAttachments).values(sharedReattach.map((attachment) => ({
+        id: `vatt_${ulid()}`,
+        volumeId: attachment.volumeId,
+        sandboxId: newId,
+        hostId: sbx.hostId,
+        mountPath: attachment.mountPath,
+        subpath: attachment.subpath,
+        mode: attachment.mode,
+        state: 'pending',
+      })));
+    }
 
     const [tpl2] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
     await enqueueHostCommand({
@@ -5160,7 +5378,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // insert is not transactional here (writeWithVsockCid retries it), so a
     // failure is logged rather than fatal — the reconciler adopts the orphan.
     await ensureWatermark(newId).catch((e: any) => console.warn(`[billing] clone watermark ${newId}: ${e?.message ?? e}`));
-    return c.json({ id: newId, cloned_from: id, snapshot_id: snapId, state: 'resuming' }, 201);
+    return c.json({
+      id: newId, cloned_from: id, snapshot_id: snapId, state: 'resuming',
+      ...(body.volume_policy === 'reattach' && sharedReattach.some((entry) => entry.mode === 'rw')
+        ? { warning: 'Shared Volume writes are shared with the source sandbox; concurrent writes to one path are last-writer-wins.' }
+        : {}),
+    }, 201);
   })
 
   // POST /:id/fork — one-shot snapshot+clone: snapshot the running sandbox, immediately
@@ -5170,6 +5393,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/fork', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
+    const body = z.object({ volume_policy: VolumePolicyZ }).parse(await c.req.json().catch(() => ({})));
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
@@ -5190,11 +5414,29 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const throttledFork = await spawnThrottled(c, auth);
     if (throttledFork) return throttledFork;
 
+    const sourceManifest = await currentVolumeAttachmentManifest(id);
+    if (sourceManifest.some((entry) => entry.type === 'local')) {
+      return c.json({
+        error: 'fork with an attached Local Volume is unsupported until the volume is detached or a filesystem-freeze consistency mode is available',
+        code: 'local_volume_snapshot_unsupported',
+      }, 409);
+    }
+    const policyError = volumePolicyResponse(body.volume_policy, sourceManifest);
+    if (policyError) return c.json({ error: policyError.error, code: policyError.code }, policyError.status);
+    let sharedReattach: VolumeAttachmentManifestEntry[] = [];
+    if (body.volume_policy === 'reattach') {
+      try { sharedReattach = await sharedReattachPlans(sbx.orgId, sourceManifest); }
+      catch (e: any) {
+        if (e instanceof VolumePolicyError) return c.json({ error: e.message, code: e.code }, 409);
+        throw e;
+      }
+    }
+
     // 1. snapshot
     const snapId = `snap_${ulid()}`;
     const snapCmdId = await enqueueHostCommand({
       hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.snapshot',
-      payload: { sandboxId: id, snapshotId: snapId },
+      payload: { sandboxId: id, snapshotId: snapId, volumeAttachmentManifest: sourceManifest },
     });
     // Same 180 s ceiling as /:id/snapshot — 8 GiB kortix dumps clock 70-90 s
     // in practice; the previous 60 s ceiling was timing out forks even when
@@ -5222,6 +5464,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       manifestSignature: fenv ? JSON.stringify(fenv) : 'unsigned-v1',
       sizeBytes: snapResult.sizeBytes ?? 0,
       uniqueBytes: snapResult.sizeBytes ?? 0,
+      volumeAttachmentManifest: sourceManifest,
     }).onConflictDoNothing();
 
     // 2. clone into a new sandbox (same shape, same host for now)
@@ -5251,6 +5494,18 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // locked-down parent must not be able to mint an open child).
       metadata: { forkedFrom: id, snapshotId: snapId, ...inheritedNetworkMetadata(sbx) },
     }));
+    if (sharedReattach.length) {
+      await db.insert(volumeAttachments).values(sharedReattach.map((attachment) => ({
+        id: `vatt_${ulid()}`,
+        volumeId: attachment.volumeId,
+        sandboxId: newId,
+        hostId: sbx.hostId,
+        mountPath: attachment.mountPath,
+        subpath: attachment.subpath,
+        mode: attachment.mode,
+        state: 'pending',
+      })));
+    }
     const [tpl3] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
     await enqueueHostCommand({
       hostId: sbx.hostId!, sandboxId: newId, op: 'sandbox.clone',
@@ -5261,7 +5516,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     fireForget('emitCreate', emitCreate(sbx.orgId, newId, auth.userId ?? null, sbx.cpu, sbx.ramMb, sbx.diskGb));
     await ensureWatermark(newId).catch((e: any) => console.warn(`[billing] fork watermark ${newId}: ${e?.message ?? e}`));
     return c.json({ id: newId, forked_from: id, snapshot_id: snapId, state: 'resuming',
-                    snapshot_size_bytes: snapResult.sizeBytes ?? 0, snapshot_took_ms: snapResult.tookMs ?? 0 }, 201);
+                    snapshot_size_bytes: snapResult.sizeBytes ?? 0, snapshot_took_ms: snapResult.tookMs ?? 0,
+                    ...(body.volume_policy === 'reattach' && sharedReattach.some((entry) => entry.mode === 'rw')
+                      ? { warning: 'Shared Volume writes are shared with the source sandbox; concurrent writes to one path are last-writer-wins.' }
+                      : {}) }, 201);
   })
 
   // POST /:id/run-code — code-interpreter convenience. Pipes source to `python3 -c`

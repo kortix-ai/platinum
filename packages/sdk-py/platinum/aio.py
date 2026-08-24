@@ -656,13 +656,13 @@ class AsyncSandbox:
         return cast("dict[str, Any]", await self._c.request("POST", f"/v1/sandboxes/{self.id}/resize",
                                      json=_compact({"cpu": cpu, "ram_mb": ram_mb, "disk_gb": disk_gb})))
 
-    async def fork(self) -> dict[str, Any]:
+    async def fork(self, volume_policy: Optional[str] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request(
-            "POST", f"/v1/sandboxes/{self.id}/fork", json={}))
+            "POST", f"/v1/sandboxes/{self.id}/fork", json=_compact({"volume_policy": volume_policy})))
 
-    async def clone(self, snapshot_id: Optional[str] = None) -> dict[str, Any]:
+    async def clone(self, snapshot_id: Optional[str] = None, volume_policy: Optional[str] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("POST", f"/v1/sandboxes/{self.id}/clone",
-                                     json={"snapshot_id": snapshot_id} if snapshot_id else {}))
+                                     json=_compact({"snapshot_id": snapshot_id, "volume_policy": volume_policy})))
 
     async def snapshot(self, name: Optional[str] = None, scrub_env: Optional[List[str]] = None,
                        clear_tmp: Optional[bool] = None, clear_ssh_keys: Optional[bool] = None) -> dict[str, Any]:

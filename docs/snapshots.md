@@ -80,6 +80,26 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/fork" -H "Authorization: Bearer $PT_
 
 The parent keeps running untouched. The fork cold-boots from disk. It does not carry memory or processes.
 
+### Volumes and snapshot policies
+
+Sandbox snapshots and backups never copy attached volume contents. They record
+only `{volume_id, type, mount_path, subpath, mode}` attachment metadata.
+
+- A same-sandbox restore replays recorded **Shared Volume** attachments from
+  control-plane state. If the current mount set conflicts, detach the changed
+  mount first; the restore fails explicitly rather than changing it silently.
+- A backup restore replays Shared Volume attachments on its newly scheduled
+  host. Read/write Shared mounts remain the same shared data: concurrent writes
+  to one path are last-writer-wins, not transactional.
+- Local Volumes are not included in snapshots or backups. Snapshot/fork with
+  an attached Local Volume is rejected until a freeze/detach consistency mode
+  exists; restoring an older manifest containing one also returns an explicit
+  unsupported-consistency error.
+- `clone` and `fork` require `volume_policy` whenever the source has volume
+  attachments: `omit` creates no child attachments; `reattach` reattaches only
+  Shared Volumes and warns for `rw`; `clone` returns an explicit unsupported
+  error until independent, consistent volume cloning is implemented.
+
 ## Back up and restore from backup
 
 `backup` copies a **running** sandbox's root filesystem off-host. It pauses the sandbox for the copy, then resumes it. The tar and upload run in the background.

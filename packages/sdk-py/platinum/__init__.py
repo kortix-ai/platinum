@@ -1054,8 +1054,8 @@ class Sandbox:
     def resume(self) -> None:
         self._c.request("POST", f"/v1/sandboxes/{self.id}/resume", json={})
 
-    def fork(self) -> dict[str, Any]:
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/fork", json={}))
+    def fork(self, volume_policy: Optional[str] = None) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/fork", json=_compact({"volume_policy": volume_policy})))
 
     def snapshot(self, name: Optional[str] = None, scrub_env: Optional[List[str]] = None,
                  clear_tmp: Optional[bool] = None, clear_ssh_keys: Optional[bool] = None) -> dict[str, Any]:
@@ -1128,11 +1128,11 @@ class Sandbox:
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/resize",
                                json=_compact({"cpu": cpu, "ram_mb": ram_mb, "disk_gb": disk_gb})))
 
-    def clone(self, snapshot_id: Optional[str] = None) -> dict[str, Any]:
+    def clone(self, snapshot_id: Optional[str] = None, volume_policy: Optional[str] = None) -> dict[str, Any]:
         """POST /:id/clone — boot a NEW sandbox from one of this sandbox's
         snapshots (latest when omitted). The source keeps running."""
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/clone",
-                               json={"snapshot_id": snapshot_id} if snapshot_id else {}))
+                               json=_compact({"snapshot_id": snapshot_id, "volume_policy": volume_policy})))
 
     def list_snapshots(self) -> list[dict[str, Any]]:
         """GET /:id/snapshots — snapshots taken of this sandbox (newest first)."""

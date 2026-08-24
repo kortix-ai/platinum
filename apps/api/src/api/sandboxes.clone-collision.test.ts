@@ -25,7 +25,7 @@ let selectQueue: any[][] = [];
 // surfaces as the very 500 this test exists to catch, from an unrelated cause.
 // Modelling `then` keeps the stub honest about which shape the real client has.
 const selectChain: any = {
-  from() { return this; }, where() { return this; },
+  from() { return this; }, innerJoin() { return this; }, where() { return this; },
   orderBy() { return this; }, offset() { return this; },
   limit() { return Promise.resolve(selectQueue.shift() ?? []); },
   then(onFulfilled: any, onRejected: any) {
@@ -85,10 +85,12 @@ app.route('/', sandboxesRoute);
 
 test('clone survives a vsock-cid collision: re-rolls and does NOT 500', async () => {
   sbxInsertAttempts = 0;
-  // loadSbx → [sbx]; snapshot ownership check → [{id}]; templates → [tpl]
+  // loadSbx → [sbx]; snapshot ownership check → [{id}]; active + legacy
+  // volume manifests → []; templates → [tpl]
   selectQueue = [
     [{ id: 'sbx_src', orgId: ORG, templateId: 'tpl_1', hostId: 'host_1', cpu: 1, ramMb: 512, diskGb: 2, state: 'running', deletedAt: null }],
     [{ id: 'snap_1' }],
+    [], [],
     [{ id: 'tpl_1', kernelPath: '/k', rootfsPath: '/r' }],
   ];
   const res = await app.request('/sbx_src/clone', {

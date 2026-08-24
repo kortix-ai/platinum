@@ -469,6 +469,108 @@ const CompleteBody = z.object({
   }).optional(),
 });
 
+type ReplayVolumeAttachment = {
+  volumeId: string;
+  type: 'local' | 'shared';
+  mountPath: string;
+  subpath: string;
+  mode: 'rw' | 'ro';
+};
+
+function replayVolumeAttachmentManifest(value: unknown): ReplayVolumeAttachment[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const out: ReplayVolumeAttachment[] = [];
+  for (const raw of value) {
+    if (!raw || typeof raw !== 'object') continue;
+    const row = raw as Record<string, unknown>;
+    if ((row.type !== 'shared' && row.type !== 'local') || typeof row.volumeId !== 'string' || typeof row.mountPath !== 'string'
+      || typeof row.subpath !== 'string' || (row.mode !== 'rw' && row.mode !== 'ro')) continue;
+    // A completion payload is host-adjacent input.  Keep this deliberately
+    // conservative; the host agent repeats its stronger mount/subpath checks.
+    if (!/^[A-Za-z0-9_-]+$/.test(row.volumeId) || !/^\/[^\0\n\r]{1,1023}$/.test(row.mountPath)
+      || row.mountPath.includes('//') || row.mountPath.includes('/../') || row.mountPath.endsWith('/..')
+      || row.subpath.startsWith('/') || row.subpath.includes('..') || row.subpath.includes('\\')) continue;
+    const key = `${row.volumeId}\u0000${row.mountPath}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ volumeId: row.volumeId, type: row.type, mountPath: row.mountPath, subpath: row.subpath, mode: row.mode });
+  }
+  return out;
+}
+
+function replaySharedAttachmentManifest(value: unknown): ReplayVolumeAttachment[] {
+  return replayVolumeAttachmentManifest(value).filter((entry) => entry.type === 'shared');
+}
+
+/**
+ * Recreate absent Shared Volume attachment rows after a same-sandbox restore.
+ * The CP owns this truth: no host-local recovery file decides a tenant mount.
+ * For restore-from-backup, an equal row from the old host is deliberately put
+ * back to pending on the replacement host so it receives a new host-side FUSE
+ * chain instead of looking deceptively attached forever.
+ */
+async function replaySharedAttachmentsFromManifest(
+  hostId: string,
+  sandboxId: string,
+  manifestValue: unknown,
+  forceRemount: boolean,
+): Promise<void> {
+  const desired = replaySharedAttachmentManifest(manifestValue);
+  if (!desired.length) return;
+  await db.transaction(async (tx) => {
+    const live = await tx.execute(sql`
+      SELECT a.id, a.volume_id, a.mount_path, a.subpath, a.mode, a.host_id
+        FROM ${volumeAttachments} a
+        JOIN ${volumes} v ON v.id = a.volume_id
+       WHERE a.sandbox_id = ${sandboxId}
+         AND a.detached_at IS NULL
+         AND v.deleted_at IS NULL
+       FOR UPDATE OF a
+    `) as Array<{ id: string; volume_id: string; mount_path: string; subpath: string; mode: 'rw' | 'ro'; host_id: string | null }>;
+    const byMount = new Map(live.map((row) => [row.mount_path, row]));
+    for (const entry of desired) {
+      const current = byMount.get(entry.mountPath);
+      if (current && (current.volume_id !== entry.volumeId || current.subpath !== entry.subpath || current.mode !== entry.mode)) {
+        throw new Error(`volume restore attachment conflict at ${entry.mountPath}`);
+      }
+      if (current) {
+        if (forceRemount || current.host_id !== hostId) {
+          await tx.update(volumeAttachments).set({
+            hostId,
+            state: 'pending',
+            error: null,
+            attachedAt: null,
+            updatedAt: new Date(),
+          }).where(eq(volumeAttachments.id, current.id));
+        }
+        continue;
+      }
+      // Verify the volume is still a live Shared Volume of this sandbox's org
+      // before creating an active mount-path lease from historical metadata.
+      const [volume] = await tx.select({ id: volumes.id }).from(volumes)
+        .innerJoin(sandboxes, eq(sandboxes.id, sandboxId))
+        .where(and(
+          eq(volumes.id, entry.volumeId),
+          eq(volumes.type, 'shared'),
+          eq(volumes.orgId, sandboxes.orgId),
+          isNull(volumes.deletedAt),
+        )).limit(1);
+      if (!volume) throw new Error(`Shared Volume ${entry.volumeId} is no longer available for restore`);
+      await tx.insert(volumeAttachments).values({
+        id: `vatt_${ulid()}`,
+        volumeId: entry.volumeId,
+        sandboxId,
+        hostId,
+        mountPath: entry.mountPath,
+        subpath: entry.subpath,
+        mode: entry.mode,
+        state: 'pending',
+      });
+    }
+  });
+}
+
 /**
  * Dispatch create-time Shared Volume mounts only after the sandbox.create
  * completion committed its `running` state.  `volume.shared_attach` performs
@@ -2544,17 +2646,26 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
     if (duplicateRace) return c.json({ ok: true, duplicate: true });
 
-    // Create-time Shared Volume handoff is intentionally after the completion
-    // transaction: the host must be able to observe the committed running row
-    // before it receives a vsock-dependent attach command.  A failure here is
-    // terminal for the attachment (and releases its mount-path lease), never a
-    // silent pending row that the caller cannot retry.
-    if (origCmd?.op === 'sandbox.create' && body.status === 'done'
+    // Shared Volume handoff is intentionally after the completion transaction:
+    // the host must observe a committed running row before it receives a
+    // vsock-dependent attach command.  Restore paths first materialize any
+    // missing metadata from their snapshot/backup manifest; clone/fork already
+    // admitted pending rows alongside the child sandbox row.
+    const replayVolumeOps = new Set(['sandbox.create', 'sandbox.clone', 'sandbox.restore', 'sandbox.restore_from_backup']);
+    if (origCmd && replayVolumeOps.has(origCmd.op) && body.status === 'done'
         && body.sandboxStateUpdate?.state === 'running' && origCmd.sandboxId) {
       try {
+        if (origCmd.op === 'sandbox.restore' || origCmd.op === 'sandbox.restore_from_backup') {
+          await replaySharedAttachmentsFromManifest(
+            hostId,
+            origCmd.sandboxId,
+            (origCmd.payload as any)?.volumeAttachmentManifest,
+            origCmd.op === 'sandbox.restore_from_backup',
+          );
+        }
         await enqueueCreateTimeSharedAttachments(hostId, origCmd.sandboxId);
       } catch (error: any) {
-        console.error(`[hosts] could not enqueue create-time shared attachments for ${origCmd.sandboxId}: ${error?.message ?? error}`);
+        console.error(`[hosts] could not replay shared attachments for ${origCmd.sandboxId}: ${error?.message ?? error}`);
         await db.update(volumeAttachments).set({
           state: 'failed',
           error: 'shared volume attach dispatch failed; retry the attachment',
@@ -2726,6 +2837,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           manifestSignature: envelope ? JSON.stringify(envelope) : 'unsigned-v1',
           sizeBytes,
           uniqueBytes: r.sizeBytes ?? 0,
+          volumeAttachmentManifest: replayVolumeAttachmentManifest(payload.volumeAttachmentManifest),
         }).onConflictDoNothing();
       }
     }
@@ -2740,6 +2852,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         if (r.s3Key)    upd.backupS3Key    = r.s3Key;
         if (r.s3ETag)   upd.backupS3Etag   = r.s3ETag;
         if (typeof r.sizeBytes === 'number') upd.backupSizeBytes = r.sizeBytes;
+        // Preserve metadata only.  Volume data remains in its own backing
+        // system and is never copied into sandbox backups.
+        upd.backupVolumeAttachmentManifest = replayVolumeAttachmentManifest((origCmd.payload as any)?.volumeAttachmentManifest);
       } else if (/not running on this host/i.test(String(body.errorMessage ?? ''))) {
         // The hourly backup racing auto-stop: interval fires the same minute the
         // sandbox stops (interval=60m, auto-stop=60m ⇒ deterministic collision).

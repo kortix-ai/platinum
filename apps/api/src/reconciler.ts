@@ -2594,9 +2594,26 @@ async function cycle(): Promise<void> {
     // at worst one duplicate backup command (the host serialises them on
     // archiveGate and both write the same S3 key), never a wedge.
     try {
+      // Backups exclude volume bytes, but the automatic path must retain the
+      // same attachment metadata as POST /backup.  Include the pre-0052 Local
+      // compatibility projection only when no attachment-history row exists.
+      const [attachmentManifest] = await db.execute(sql`
+        WITH attached AS (
+          SELECT a.volume_id AS "volumeId", v.type, a.mount_path AS "mountPath", a.subpath, a.mode
+            FROM ${volumeAttachments} a JOIN ${volumes} v ON v.id = a.volume_id
+           WHERE a.sandbox_id = ${row.id} AND a.detached_at IS NULL AND v.deleted_at IS NULL
+          UNION ALL
+          SELECT v.id, v.type, COALESCE(v.mount_path, '/mnt/data'), '', 'rw'
+            FROM ${volumes} v
+           WHERE v.attached_to = ${row.id} AND v.type = 'local' AND v.deleted_at IS NULL
+             AND NOT EXISTS (SELECT 1 FROM ${volumeAttachments} a WHERE a.volume_id=v.id AND a.sandbox_id=${row.id} AND a.detached_at IS NULL)
+        )
+        SELECT COALESCE(jsonb_agg(jsonb_build_object('volumeId', "volumeId", 'type', type, 'mountPath', "mountPath", 'subpath', subpath, 'mode', mode)), '[]'::jsonb) AS manifest
+          FROM attached
+      `) as Array<{ manifest: unknown }>;
       await enqueueHostCommand({
         hostId: row.host_id, sandboxId: row.id, op: 'sandbox.backup',
-        payload: { sandboxId: row.id },
+        payload: { sandboxId: row.id, volumeAttachmentManifest: attachmentManifest?.manifest ?? [] },
       });
       console.log(`[reconciler] backup queued: ${row.id} on ${row.host_id}`);
     } catch (e: any) {
