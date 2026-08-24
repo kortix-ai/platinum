@@ -49,8 +49,19 @@ function isDuplicateVolumeName(error: unknown): boolean {
   return code === '23505' && constraint === 'volumes_org_live_name_ci_uq';
 }
 
+export function resolveVolumeCreateName(id: string, type: 'local' | 'shared', name?: string): string {
+  if (name) return name;
+  if (type === 'shared') throw new Error('name_required');
+  // Stable, collision-free compatibility name for pre-named-volume clients.
+  // Rename changes only this row; backing keys and Local paths continue to use
+  // the immutable volume id.
+  return `local-${id}`;
+}
+
 const CreateBody = z.object({
-  name: VolumeName,
+  // Optional only for the legacy Local Volume writer. New callers should
+  // always provide a name; Shared Volume creation rejects omission.
+  name: VolumeName.optional(),
   type: z.enum(['local', 'shared']).default('local'),
   size_gb: z.number().int().min(1).max(500).default(1),
   mount_path: z.string().default('/mnt/data'),
@@ -68,6 +79,13 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const body = CreateBody.parse(await c.req.json());
     const id = `vol_${ulid()}`;
+    let name: string;
+    try { name = resolveVolumeCreateName(id, body.type, body.name); }
+    catch { return c.json({ error: 'name is required for Shared Volumes', code: 'name_required' }, 400); }
+    if (!body.name) {
+      c.header('Deprecation', 'true');
+      c.header('Warning', '299 - "Local Volume creation without name is deprecated; provide name explicitly"');
+    }
 
     if (body.type === 'shared') {
       if (!sharedVolumesEnabled(auth.orgId, auth.role === 'admin')) return c.json({ error: 'shared volumes are not enabled for this organization' }, 404);
@@ -75,13 +93,13 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // unusable object-backed resource. No host or CAS state is touched.
       if (!openSharedVolumeStorage(auth.orgId, id)) return c.json({ error: 'shared volume object storage is unavailable' }, 503);
       try {
-        await db.insert(volumes).values({ id, orgId: auth.orgId, name: body.name, type: 'shared', sizeGb: body.size_gb, state: 'available', backingType: 'shared_s3', mountPath: null });
+        await db.insert(volumes).values({ id, orgId: auth.orgId, name, type: 'shared', sizeGb: body.size_gb, state: 'available', backingType: 'shared_s3', mountPath: null });
       } catch (error) {
         if (isDuplicateVolumeName(error)) return c.json({ error: 'a volume with this name already exists', code: 'duplicate_name' }, 409);
         throw error;
       }
       await audit(auth, 'shared_volume.create', id, c);
-      return c.json({ id, name: body.name, type: 'shared', size_gb: body.size_gb, state: 'available' }, 201);
+      return c.json({ id, name, type: 'shared', size_gb: body.size_gb, state: 'available' }, 201);
     }
 
     try { validateGuestMountPath(body.mount_path); }
@@ -112,7 +130,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     try {
       await db.insert(volumes).values({
         id, orgId: auth.orgId, hostId: host.id,
-        name: body.name, type: 'local', sizeGb: body.size_gb, mountPath: body.mount_path,
+        name, type: 'local', sizeGb: body.size_gb, mountPath: body.mount_path,
         state: 'pending',
       });
     } catch (error) {
@@ -179,11 +197,11 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           });
         } catch (error: any) {
           const collision = error?.code === '23505';
-          const baseResp = { id, name: body.name, type: 'local' as const, size_gb: body.size_gb, mount_path: body.mount_path, host_id: host.id, state: 'available' as const };
+          const baseResp = { id, name, type: 'local' as const, size_gb: body.size_gb, mount_path: body.mount_path, host_id: host.id, state: 'available' as const };
           return c.json({ ...baseResp, auto_attach: { ok: false, error_code: collision ? 'MOUNT_PATH_COLLISION' : 'ATTACH_DISPATCH_FAILED', detail: collision ? 'mount path is already attached on this sandbox' : 'attach could not be queued; the volume remains available' } }, 207);
         }
         const aCmd = await waitForCommand(attachCmdId, 30_000);
-        const baseResp = { id, name: body.name, type: 'local' as const, size_gb: body.size_gb, mount_path: body.mount_path, host_id: host.id };
+        const baseResp = { id, name, type: 'local' as const, size_gb: body.size_gb, mount_path: body.mount_path, host_id: host.id };
         if (!aCmd) return c.json({ ...baseResp, attachment_id: attachmentId, state: 'attaching', auto_attach: { ok: false, error_code: 'ATTACH_PENDING', detail: 'attach is still completing asynchronously' } }, 202);
         if (aCmd.status === 'failed') {
           const closed = await db.transaction(async (tx) => {
@@ -214,13 +232,13 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Sandbox provided but not eligible (deleted, wrong host, not running).
       // Volume is still created; caller can use /attach when ready.
       return c.json({
-        id, name: body.name, type: 'local', size_gb: body.size_gb, state: 'available',
+        id, name, type: 'local', size_gb: body.size_gb, state: 'available',
         mount_path: body.mount_path, host_id: host.id,
         auto_attach: { ok: false, error_code: 'SANDBOX_NOT_ELIGIBLE',
           detail: sbx ? `sandbox state=${sbx.state} host=${sbx.hostId} (expected running on ${host.id})` : 'sandbox not found' },
       }, 207);
     }
-    return c.json({ id, name: body.name, type: 'local', size_gb: body.size_gb, state: 'available', mount_path: body.mount_path, host_id: host.id });
+    return c.json({ id, name, type: 'local', size_gb: body.size_gb, state: 'available', mount_path: body.mount_path, host_id: host.id });
   })
 
   .get('/', async (c) => {

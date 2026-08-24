@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { validateGuestMountPath, validateVolumeName } from './volumes';
+import { resolveVolumeCreateName, validateGuestMountPath, validateVolumeName } from './volumes';
 
 test('volume names accept normalized Unicode and trim outer whitespace', () => {
   expect(validateVolumeName('  project-data  ')).toBe('project-data');
@@ -14,6 +14,12 @@ test('volume names reject empty, oversized, malformed, non-normalized, and contr
     'bad\u0000name',
     'bad\ud800name',
   ]) expect(() => validateVolumeName(value)).toThrow();
+});
+
+test('legacy Local create gets a deterministic name while Shared requires one', () => {
+  expect(resolveVolumeCreateName('vol_01ABC', 'local')).toBe('local-vol_01ABC');
+  expect(resolveVolumeCreateName('vol_01ABC', 'local', 'project-data')).toBe('project-data');
+  expect(() => resolveVolumeCreateName('vol_01ABC', 'shared')).toThrow('name_required');
 });
 
 test('guest mount paths reject traversal, aliases, malformed Unicode and protected targets', () => {
