@@ -503,6 +503,8 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              AND detached_at IS NULL
         `) as Array<{ count: number }>;
         if (Number(live[0]?.count ?? 0) > 0) return 'attached' as const;
+        // DESTROY(shared-volume-delete-request): a volume row, not a sandbox;
+        // the owner requested deletion and the transaction proved it unattached.
         await tx.execute(sqlExpr`
           UPDATE ${volumes}
              SET deleted_at = NOW(),

@@ -137,6 +137,10 @@ export const DESTROY_SITES = {
     file: 'api/volumes.ts', sites: 1, safety: 'not-a-sandbox',
     why: 'DELETE /v1/volumes/:id soft-deletes a volume row.',
   },
+  'shared-volume-delete-request': {
+    file: 'api/volumes.ts', sites: 2, safety: 'not-a-sandbox',
+    why: 'DELETE /v1/volumes/:id atomically tombstones an unattached shared-volume row; the bounded object reaper removes its isolated S3 prefix later.',
+  },
   'app-delete': {
     file: 'api/apps.ts', sites: 2, safety: 'not-a-sandbox',
     why: 'DELETE of an app / a git connection; the backing sandbox is released, not tombstoned, here.',
