@@ -19,6 +19,10 @@ set -euo pipefail
 
 if [ "$#" -lt 1 ]; then echo "usage: $0 <cp-ssh-host> [<cp-ssh-host> ...]" >&2; exit 2; fi
 CP_HOSTS=("$@")
+case "${PT_ALLOW_SWEEP_INTERRUPT:-0}" in
+  0|1) ;;
+  *) echo "ERROR: PT_ALLOW_SWEEP_INTERRUPT must be 0 or 1" >&2; exit 2 ;;
+esac
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
@@ -401,7 +405,8 @@ done
 # The running version is not a guess: each colour serves it on its private health
 # port ({"status":"ok","version":"git:..."}), which is what cp-swap gates on. This
 # only stops the FILE from disagreeing with it.
-if ! bash /opt/platinum/infra/cp-swap.sh; then
+if ! PT_ALLOW_SWEEP_INTERRUPT="${PT_ALLOW_SWEEP_INTERRUPT:-0}" \
+    bash /opt/platinum/infra/cp-swap.sh; then
   # ASK THE PROCESS, don't trust the file. Restoring PREV_SOURCE_VERSION alone
   # only preserves whatever the file already said — and if a PREVIOUS deploy was
   # refused, what it already said is wrong. That is the state this was written

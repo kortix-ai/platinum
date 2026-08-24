@@ -50,7 +50,13 @@ on:
       - 'infra/env.sh'
       - 'infra/systemd/platinum-control-plane@.service'
       - '.github/workflows/deploy-cp.yml'
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      allow_sweep_interrupt:
+        description: 'Production only: knowingly interrupt an active CAS sweep so an urgent deploy can proceed'
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: deploy-cp-${{ github.ref_name }} # staging and prod never block each other
@@ -131,6 +137,11 @@ jobs:
         env:
           PT_ENV_PROFILE: ${{ steps.target.outputs.profile }}
           DOTENV_PRIVATE_KEY: ${{ secrets.DOTENV_PRIVATE_KEY }}
+          # The sweep interlock normally refuses a swap that would kill the
+          # non-resumable S3 pass. The only supported override is an explicit
+          # manual Production dispatch. Push deploys and every other lane remain
+          # protected even if a similarly named variable exists elsewhere.
+          PT_ALLOW_SWEEP_INTERRUPT: ${{ github.ref_name == 'prod' && github.event_name == 'workflow_dispatch' && inputs.allow_sweep_interrupt && '1' || '0' }}
         run: |
           [ -n "$DOTENV_PRIVATE_KEY" ] || {
             echo "::error::DOTENV_PRIVATE_KEY is missing from the selected GitHub Environment"; exit 1;
@@ -156,7 +167,11 @@ jobs:
           # produce byte-identical binaries. deploy-bundle then verifies the
           # built version matches the label it stamps.
           infra/build-host-binaries.sh
-          PT_NO_BUILD=1 infra/deploy-bundle.sh "${aliases[@]}"
+          if [ "$PT_ALLOW_SWEEP_INTERRUPT" = 1 ]; then
+            echo "::warning::This manual Production deploy will interrupt an active CAS sweep if one holds the lease"
+          fi
+          PT_NO_BUILD=1 PT_ALLOW_SWEEP_INTERRUPT="$PT_ALLOW_SWEEP_INTERRUPT" \
+            infra/deploy-bundle.sh "${aliases[@]}"
 
       - name: Verify the new version is live on every node
         # Reliable check: read each node's ACTIVE color private health port — the
