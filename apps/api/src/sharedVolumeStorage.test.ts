@@ -71,4 +71,25 @@ describe('Shared Volume destructive reaping', () => {
     await expect(storage.removeDataPage(2)).resolves.toEqual({ deleted: 1, remaining: true });
     expect(removed).toEqual([`${root}safe.txt`]);
   });
+
+  test('directory deletion stays prefix-confined and deletes each page concurrently', async () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    const prefix = 'dev/shared/orgs/org_alice/volumes/vol_01ABC/data/datasets/';
+    const removed: string[] = [];
+    (storage as any).listRecursive = async () => ({
+      keys: [`${prefix}a`, 'dev/shared/orgs/org_bob/volumes/vol_other/data/nope', `${prefix}b`],
+      nextCursor: undefined,
+    });
+    (storage as any).client = { file: (key: string) => ({ delete: async () => { removed.push(key); } }) };
+
+    await expect(storage.removeDirectory('datasets')).resolves.toBe(2);
+    expect(removed.sort()).toEqual([`${prefix}a`, `${prefix}b`]);
+  });
+
+  test('list hides the internal marker when listing inside an empty directory', () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    const prefix = 'dev/shared/orgs/org_alice/volumes/vol_01ABC/data/empty/';
+    const xml = `<ListBucketResult><Contents><Key>${prefix}.platinum-dir</Key><Size>0</Size></Contents></ListBucketResult>`;
+    expect((storage as any).parseList(xml, prefix)).toEqual({ entries: [], nextCursor: undefined });
+  });
 });

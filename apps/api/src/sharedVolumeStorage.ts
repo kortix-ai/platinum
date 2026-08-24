@@ -22,6 +22,13 @@ export class SharedVolumePathError extends Error {
   }
 }
 
+export class SharedVolumeNotFoundError extends Error {
+  constructor(message = 'shared volume object not found') {
+    super(message);
+    this.name = 'SharedVolumeNotFoundError';
+  }
+}
+
 /** Read only the dedicated shared-volume configuration plane. */
 export function sharedVolumeS3Cfg(env: Record<string, string | undefined> = process.env): SharedVolumeS3Cfg | null {
   const bucket = env.PT_VOLUME_S3_BUCKET?.trim();
@@ -138,7 +145,12 @@ export class SharedVolumeStorage {
     return file.stat();
   }
 
-  async remove(path: string): Promise<void> { await this.file(path).delete(); }
+  async remove(path: string): Promise<boolean> {
+    const file = this.file(path);
+    if (!await file.exists()) return false;
+    await file.delete();
+    return true;
+  }
 
   async mkdir(path: string): Promise<void> {
     const dir = validateRelativePath(path);
@@ -151,6 +163,7 @@ export class SharedVolumeStorage {
 
   /** Destination object creation is atomic; move is necessarily copy then delete. */
   async copy(sourcePath: string, destinationPath: string): Promise<void> {
+    if (!await this.file(sourcePath).exists()) throw new SharedVolumeNotFoundError('source object not found');
     const source = this.key(sourcePath);
     const destination = this.key(destinationPath);
     const url = this.objectUrl(destination);
@@ -186,10 +199,9 @@ export class SharedVolumeStorage {
     let removed = 0;
     do {
       const page = await this.listRecursive(prefix, cursor);
-      for (const key of page.keys) {
-        await this.client.file(key).delete();
-        removed++;
-      }
+      const keys = page.keys.filter((key) => key.startsWith(prefix));
+      await deleteBounded(keys, (key) => this.client.file(key).delete());
+      removed += keys.length;
       cursor = page.nextCursor;
     } while (cursor);
     return removed;
@@ -225,7 +237,7 @@ export class SharedVolumeStorage {
       const key = xmlText(raw[1], 'Key');
       if (!key || !key.startsWith(prefix)) continue;
       const path = key.slice(prefix.length);
-      if (!path || path.endsWith('/.platinum-dir')) continue;
+      if (!path || path === '.platinum-dir' || path.endsWith('/.platinum-dir')) continue;
       entries.push({ path, type: 'file', size: Number(xmlText(raw[1], 'Size') ?? 0), etag: xmlText(raw[1], 'ETag')?.replace(/^"|"$/g, ''), lastModified: xmlText(raw[1], 'LastModified') });
     }
     for (const raw of xml.matchAll(/<CommonPrefixes>([\s\S]*?)<\/CommonPrefixes>/g)) {

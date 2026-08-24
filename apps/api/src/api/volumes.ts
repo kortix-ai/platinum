@@ -13,7 +13,7 @@ import { eq, and, sql as sqlExpr, desc } from 'drizzle-orm';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { orgScope, waitForCommand } from './_helpers';
 import type { AuthCtx } from '../auth';
-import { openSharedVolumeStorage, SharedVolumePathError, validateRelativePath } from '../sharedVolumeStorage';
+import { openSharedVolumeStorage, SharedVolumeNotFoundError, SharedVolumePathError, validateRelativePath } from '../sharedVolumeStorage';
 import { sharedVolumesEnabled } from '../config';
 
 // Keep this aligned with hostCommandPolicy's volume.shared_* visibility
@@ -275,7 +275,8 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const body = await c.req.json().catch(() => ({}));
       const path = z.string().parse(body.path ?? c.req.query('path'));
       const recursive = body.recursive === true || c.req.query('recursive') === 'true';
-      const removed = recursive ? await shared.store.removeDirectory(path) : (await shared.store.remove(path), 1);
+      const removed = recursive ? await shared.store.removeDirectory(path) : (await shared.store.remove(path) ? 1 : 0);
+      if (removed === 0 && !recursive) return c.json({ error: 'file not found' }, 404);
       await audit(c.get('auth'), recursive ? 'shared_volume.directory_delete' : 'shared_volume.file_delete', shared.volume.id, c);
       return c.json({ path, deleted: removed, recursive });
     } catch (error) {
@@ -565,6 +566,9 @@ export function validateGuestMountPath(path: string): void {
 }
 
 function sharedFileError(c: any, error: unknown): Response {
+  if (error instanceof SharedVolumeNotFoundError) {
+    return c.json({ error: error.message }, 404);
+  }
   if (error instanceof SharedVolumePathError || error instanceof z.ZodError) {
     return c.json({ error: error.message }, 400);
   }
