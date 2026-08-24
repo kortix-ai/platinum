@@ -4151,9 +4151,56 @@ func handle(ctx context.Context, c hostCommand) {
 			BackingPath string `json:"backingPath"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		if p.BackingPath != "" {
-			_ = os.Remove(p.BackingPath)
-			log.Printf("[host-agent] volume %s deleted (%s)", p.VolumeID, p.BackingPath)
+		unlock := lockLocalVolumeOperation(p.VolumeID)
+		backing, pathErr := localVolumeDeletePath(p.VolumeID, p.BackingPath)
+		if pathErr != nil {
+			errMsg = pathErr.Error()
+		} else if backing != "" {
+			if removeErr := os.Remove(backing); removeErr != nil && !os.IsNotExist(removeErr) {
+				errMsg = removeErr.Error()
+			} else {
+				log.Printf("[host-agent] volume %s deleted (%s)", p.VolumeID, backing)
+			}
+		}
+		unlock()
+
+	case "volume.local_snapshot":
+		var p struct {
+			VolumeID    string `json:"volumeId"`
+			SnapshotID  string `json:"snapshotId"`
+			BackingPath string `json:"backingPath"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		size, err := createLocalVolumeSnapshot(p.VolumeID, p.SnapshotID, p.BackingPath)
+		if err != nil {
+			errMsg = err.Error()
+		} else {
+			result = map[string]any{"sizeBytes": size}
+		}
+
+	case "volume.local_restore":
+		var p struct {
+			VolumeID    string `json:"volumeId"`
+			SnapshotID  string `json:"snapshotId"`
+			BackingPath string `json:"backingPath"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		if err := restoreLocalVolumeSnapshot(p.VolumeID, p.SnapshotID, p.BackingPath); err != nil {
+			errMsg = err.Error()
+		} else {
+			result = map[string]any{"restored": true}
+		}
+
+	case "volume.local_snapshot_delete":
+		var p struct {
+			VolumeID   string `json:"volumeId"`
+			SnapshotID string `json:"snapshotId"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		if err := deleteLocalVolumeSnapshot(p.VolumeID, p.SnapshotID); err != nil {
+			errMsg = err.Error()
+		} else {
+			result = map[string]any{"deleted": true}
 		}
 
 	case "volume.attach":

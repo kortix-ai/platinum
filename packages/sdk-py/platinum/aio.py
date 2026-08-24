@@ -585,8 +585,10 @@ class _AsyncVolumes:
 
     async def presign(self, volume_id: str, path: str, operation: Literal["download"] = "download", *, expires_in: Optional[int] = None,
                       content_type: Optional[str] = None) -> dict[str, Any]:
+        if operation != "download":
+            raise ValueError("Shared Volume upload presigns are disabled; use upload()")
         return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{volume_id}/files/presign",
-                               json=_compact({"path": path, "operation": "download", "expires_in": expires_in,
+                               json=_compact({"path": path, "operation": operation, "expires_in": expires_in,
                                                     "content_type": content_type})))
 
 

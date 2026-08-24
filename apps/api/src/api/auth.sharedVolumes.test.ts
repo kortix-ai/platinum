@@ -12,3 +12,14 @@ test('/v1/auth/me exposes the independent Shared Volumes feature gate', () => {
   expect(features).toContain('volumesEnabled: volumesEnabled(auth.orgId');
   expect(features).toContain('sharedVolumesEnabled: sharedVolumesEnabled(auth.orgId');
 });
+
+test('admin requests cannot bypass the durable per-organization Shared Volume grant', () => {
+  const config = readFileSync(join(import.meta.dir, '../config.ts'), 'utf8');
+  const gate = config.slice(
+    config.indexOf('export function sharedVolumesEnabled'),
+    config.indexOf('export function sharedVolumeEnabledOrgIds'),
+  );
+  expect(gate).toContain('void isAdmin');
+  expect(gate).not.toContain('if (isAdmin) return true');
+  expect(gate).toContain('sharedVolumes === true');
+});

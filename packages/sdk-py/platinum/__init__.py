@@ -682,8 +682,10 @@ class _Volumes:
         Upload presigns are intentionally refused during private beta because
         they bypass snapshot write barriers and direct upload quota admission.
         """
+        if operation != "download":
+            raise ValueError('Shared Volume upload presigns are disabled; use upload()')
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/files/presign",
-                               json=_compact({"path": path, "operation": "download", "expires_in": expires_in,
+                               json=_compact({"path": path, "operation": operation, "expires_in": expires_in,
                                               "content_type": content_type})))
 
 

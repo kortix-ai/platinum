@@ -14,12 +14,22 @@ const migration52 = readFileSync(join(import.meta.dir, '../drizzle/migrations/00
 const migration53 = readFileSync(join(import.meta.dir, '../drizzle/migrations/0053_volume_name_not_null.sql'), 'utf8');
 const migration56 = readFileSync(join(import.meta.dir, '../drizzle/migrations/0056_volume_snapshot_operations.sql'), 'utf8');
 const migration57 = readFileSync(join(import.meta.dir, '../drizzle/migrations/0057_volume_name_default_cleanup.sql'), 'utf8');
+const migration58 = readFileSync(join(import.meta.dir, '../drizzle/migrations/0058_volume_snapshot_run_fencing.sql'), 'utf8');
+const migration59 = readFileSync(join(import.meta.dir, '../drizzle/migrations/0059_volume_attachment_command_fencing.sql'), 'utf8');
+const attachmentDispatch = src('sharedVolumeAttachmentDispatch.ts');
 const installer = src('server.ts');
 const reconciler = src('reconciler.ts');
 
 test('shared host commands have interactive policies and an explicit no-TAP class', () => {
   for (const op of ['volume.shared_attach', 'volume.shared_detach']) {
     expect(policyFor(op).visibilityTimeoutS).toBe(60);
+    expect(OP_TAP_CLASS[op]).toBe('no-tap');
+  }
+});
+
+test('offline Local Volume snapshot commands have bounded policies and no TAP', () => {
+  for (const op of ['volume.local_snapshot', 'volume.local_restore', 'volume.local_snapshot_delete']) {
+    expect(policyFor(op).visibilityTimeoutS).toBeGreaterThanOrEqual(120);
     expect(OP_TAP_CLASS[op]).toBe('no-tap');
   }
 });
@@ -40,6 +50,9 @@ test('only a definitive shared attach failure releases the mount-path uniqueness
   expect(reconciler).toContain('reconcileSharedVolumeAttachments');
   expect(reconciler).toContain("c.status = 'failed'");
   expect(reconciler).toContain("c.status = 'done'");
+  expect(migration59).toContain('operation_command_id');
+  expect(attachmentDispatch).toContain('operationCommandId: commandId');
+  expect(reconciler).toContain('a.operation_command_id = c.id');
 });
 
 test('admin access retains the volume owner namespace on both CP-to-host and direct-file paths', () => {
@@ -88,9 +101,30 @@ test('the generated host env carries the dedicated credentials but gate checks b
 test('snapshot generations carry durable operation identity and crash recovery', () => {
   expect(migration56).toContain('snapshot_operation_id');
   expect(migration56).toContain('snapshot_operation_error');
+  expect(migration58).toContain('snapshot_operation_run_id');
   expect(volumesRoute).toContain('withSharedSnapshotHeartbeat');
+  expect(volumesRoute).toContain('assertSharedSnapshotOwnership');
+  expect(volumesRoute).toContain('snapshotOperationRunId');
   expect(volumesRoute).toContain('retry this exact snapshot before writing');
   expect(reconciler).toContain('reconcileSharedVolumeSnapshotOperations');
   expect(reconciler).toContain("snapshot_operation === 'create'");
   expect(reconciler).toContain('snapshotOperationError');
+});
+
+test('beta-off Shared Volumes are hidden from reads but retain explicit cleanup by id', () => {
+  const list = volumesRoute.slice(volumesRoute.indexOf(".get('/',"), volumesRoute.indexOf(".get('/:id/attachments'"));
+  const detail = volumesRoute.slice(volumesRoute.indexOf(".get('/:id',"), volumesRoute.indexOf(".patch('/:id'"));
+  const remove = volumesRoute.slice(volumesRoute.indexOf(".delete('/:id'"));
+  expect(list).toContain("row.type !== 'shared' || sharedVolumesEnabled(row.orgId");
+  expect(detail).toContain("v.type === 'shared' && !sharedVolumesEnabled(v.orgId");
+  expect(remove).not.toContain("sharedVolumesEnabled(v.orgId");
+});
+
+test('failed Shared snapshot generations are run-fenced and cleanable', () => {
+  const remove = volumesRoute.slice(volumesRoute.indexOf(".delete('/:id/snapshots/:snapshotId'"), volumesRoute.indexOf('// Direct Shared Volume file operations'));
+  const admission = volumesRoute.slice(volumesRoute.indexOf('async function beginSharedSnapshot'), volumesRoute.indexOf('async function failSharedSnapshot'));
+  expect(remove).toContain("inArray(volumeSnapshots.state, ['ready', 'failed'])");
+  expect(remove).toContain('assertSharedSnapshotOwnership');
+  expect(admission).toContain("operation === 'delete'");
+  expect(admission).toContain("inArray(volumeSnapshots.state, ['ready', 'failed'])");
 });

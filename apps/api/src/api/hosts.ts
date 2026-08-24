@@ -545,6 +545,7 @@ async function replaySharedAttachmentsFromManifest(
             hostId,
             state: 'pending',
             error: null,
+            operationCommandId: null,
             attachedAt: null,
             updatedAt: new Date(),
           }).where(eq(volumeAttachments.id, current.id));
@@ -2292,6 +2293,18 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       )).returning({ id: hostCommands.id });
       if (!finalized.length) { duplicateRace = true; return; }
 
+      // Lifecycle routes take the sandbox lock before touching attachment
+      // rows. Preserve that global order here too: completion used to update
+      // create-time Local attachments first and then the sandbox, which could
+      // deadlock against restore/clone admission (sandbox -> attachments).
+      if (body.sandboxStateUpdate?.sandboxId) {
+        await tx.execute(sql`
+          SELECT id FROM ${sandboxes}
+           WHERE id = ${body.sandboxStateUpdate.sandboxId}
+           FOR UPDATE
+        `);
+      }
+
       // Bridge a successful exact materialization to placement immediately.
       // templatePresence arrives on the next heartbeat. Keeping this short-lived
       // marker on the host row avoids a host_commands scan in every sandbox
@@ -2582,8 +2595,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // CH later finishes booting and posts 'running' here → two live CH for
         // one row. Guard run-transitions on the row STILL being on the reporting
         // host; if it moved, the stale completion is dropped (0 rows updated).
-        const runGuarded = u.state === 'running' &&
-          (origCmd?.op === 'sandbox.start' || origCmd?.op === 'sandbox.resume');
+        // Every running transition is host-authoritative, not only start and
+        // resume. A late clone/restore/restore-from-backup completion from a
+        // previous placement must never resurrect that host onto a row that
+        // has already moved elsewhere.
+        const runGuarded = u.state === 'running';
         const stopGuarded = u.state === 'stopped' && origCmd?.op === 'sandbox.stop';
         // Deleted-clobber guard: once deleted_at is stamped the row is a tombstone
         // (DELETE sets deleted_at NOW, before the host's async completions land).

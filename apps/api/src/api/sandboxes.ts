@@ -1117,11 +1117,16 @@ type VolumePolicy = 'omit' | 'reattach' | 'clone';
 const VolumePolicyZ = z.enum(['omit', 'reattach', 'clone']).optional();
 
 function parseVolumeAttachmentManifest(value: unknown): VolumeAttachmentManifestEntry[] {
-  if (!Array.isArray(value)) return [];
-  const seen = new Set<string>();
+  if (value === null || value === undefined) return [];
+  if (!Array.isArray(value)) {
+    throw new VolumePolicyError('volume_attachment_manifest_corrupt', 'stored volume attachment manifest is not an array');
+  }
+  const seenMounts = new Set<string>();
   const out: VolumeAttachmentManifestEntry[] = [];
   for (const raw of value) {
-    if (!raw || typeof raw !== 'object') continue;
+    if (!raw || typeof raw !== 'object') {
+      throw new VolumePolicyError('volume_attachment_manifest_corrupt', 'stored volume attachment manifest contains a malformed entry');
+    }
     const v = raw as Record<string, unknown>;
     const volumeId = typeof v.volumeId === 'string' ? v.volumeId : '';
     const type = v.type === 'local' || v.type === 'shared' ? v.type : null;
@@ -1131,14 +1136,17 @@ function parseVolumeAttachmentManifest(value: unknown): VolumeAttachmentManifest
     // Never trust a historical JSON blob as a host-command payload.  The
     // normal admission path validates these fields again at the host boundary;
     // this validation additionally makes a corrupt legacy manifest fail closed.
-    if (!volumeId || !type || !mountPath || !mode) continue;
+    if (!volumeId || !type || !mountPath || !mode) {
+      throw new VolumePolicyError('volume_attachment_manifest_corrupt', 'stored volume attachment manifest is missing required fields');
+    }
     try { validateGuestMountPath(mountPath); }
-    catch { continue; }
+    catch { throw new VolumePolicyError('volume_attachment_manifest_corrupt', `stored volume attachment mount path is invalid: ${mountPath}`); }
     try { validateRelativePath(subpath, { allowEmpty: true }); }
-    catch { continue; }
-    const key = `${volumeId}\u0000${mountPath}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
+    catch { throw new VolumePolicyError('volume_attachment_manifest_corrupt', 'stored volume attachment subpath is invalid'); }
+    if (seenMounts.has(mountPath)) {
+      throw new VolumePolicyError('volume_attachment_manifest_corrupt', `stored volume attachment manifest collides at ${mountPath}`);
+    }
+    seenMounts.add(mountPath);
     out.push({ volumeId, type, mountPath, subpath, mode });
   }
   return out.sort((a, b) => a.mountPath.localeCompare(b.mountPath) || a.volumeId.localeCompare(b.volumeId));
@@ -1264,6 +1272,9 @@ async function sharedReattachPlans(orgId: string, manifest: VolumeAttachmentMani
   if (rows.length !== new Set(shared.map((entry) => entry.volumeId)).size) {
     throw new VolumePolicyError('volume_reattach_unavailable', 'one or more Shared Volumes in the snapshot are no longer available');
   }
+  if (rows.some((row) => row.snapshottingAt !== null)) {
+    throw new VolumePolicyError('volume_snapshot_busy', 'one or more Shared Volumes has a snapshot operation in progress; retry after it completes');
+  }
   return shared;
 }
 
@@ -1288,7 +1299,7 @@ async function lockedSharedReattachPlans(tx: any, orgId: string, manifest: Volum
     throw new VolumePolicyError('shared_volumes_disabled', 'Shared Volumes are not enabled for this organization');
   }
   const ids = [...new Set(shared.map((entry) => entry.volumeId))];
-  const rows = await tx.select({ id: volumes.id }).from(volumes).where(and(
+  const rows = await tx.select({ id: volumes.id, snapshottingAt: volumes.snapshottingAt }).from(volumes).where(and(
     inArray(volumes.id, ids),
     eq(volumes.orgId, orgId),
     eq(volumes.type, 'shared'),
@@ -1296,6 +1307,9 @@ async function lockedSharedReattachPlans(tx: any, orgId: string, manifest: Volum
   )).for('update');
   if (rows.length !== ids.length) {
     throw new VolumePolicyError('volume_reattach_unavailable', 'one or more Shared Volumes in the snapshot are no longer available');
+  }
+  if (rows.some((row: { snapshottingAt: Date | null }) => row.snapshottingAt !== null)) {
+    throw new VolumePolicyError('volume_snapshot_busy', 'one or more Shared Volumes has a snapshot operation in progress; retry after it completes');
   }
   return shared;
 }
@@ -1338,6 +1352,7 @@ async function preAdmitSharedRestoreAttachments(
         hostId,
         state: 'pending',
         error: null,
+        operationCommandId: null,
         attachedAt: null,
         updatedAt: new Date(),
       }).where(and(eq(volumeAttachments.id, current.id), isNull(volumeAttachments.detachedAt)));
@@ -2458,7 +2473,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           if (subpath || mode !== 'rw') { outcome = { kind: 'shared_volume_attachment_unsupported', volId: v.id, detail: 'Local Volumes do not support subpath or read-only create-time attachments' }; return false; }
           try { validateGuestMountPath(mountPath); }
           catch (error) { outcome = { kind: 'shared_volume_attachment_unsupported', volId: v.id, detail: error instanceof Error ? error.message : 'invalid mount path' }; return false; }
-          if (!v.backingPath || v.state !== 'available') { outcome = { kind: 'volume_bad', volId: v.id, state: v.state }; return false; }
+          if (!v.backingPath || v.state !== 'available' || v.snapshottingAt) { outcome = { kind: 'volume_bad', volId: v.id, state: v.snapshottingAt ? 'snapshotting' : v.state }; return false; }
           if (claimedMountPaths.has(mountPath)) { outcome = { kind: 'shared_volume_attachment_unsupported', volId: v.id, detail: `mount_path ${mountPath} is already claimed by another volume` }; return false; }
           if (v.hostId) volHosts.add(v.hostId);
           vols.push({ id: v.id, backingPath: v.backingPath, mountPath });
@@ -2480,6 +2495,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           }
           if (!sharedVolumesEnabled(auth.orgId, auth.role === 'admin')) { outcome = { kind: 'shared_volumes_disabled' }; return; }
           if (v.state !== 'available') { outcome = { kind: 'volume_bad', volId: v.id, state: v.state }; return; }
+          if (v.snapshottingAt && attachment.mode === 'rw') { outcome = { kind: 'volume_bad', volId: v.id, state: 'snapshotting' }; return; }
           if (!openSharedVolumeStorage(v.orgId, v.id)) { outcome = { kind: 'shared_volume_storage_unavailable', volId: v.id }; return; }
           if (claimedMountPaths.has(attachment.mount_path)) { outcome = { kind: 'shared_volume_attachment_unsupported', volId: v.id, detail: `mount_path ${attachment.mount_path} is already claimed by another volume` }; return; }
           sharedVolumePlans.push({ volumeId: v.id, organizationId: v.orgId, mountPath: attachment.mount_path, subpath: attachment.subpath, mode: attachment.mode });
@@ -4407,7 +4423,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const bkKey = (sbx as any).backupS3Key as string | null;
     if (!bkKey) return c.json({ error: 'no backup on this sandbox', backup_state: (sbx as any).backupState }, 409);
-    const backupManifest = parseVolumeAttachmentManifest((sbx as any).backupVolumeAttachmentManifest);
+    let backupManifest: VolumeAttachmentManifestEntry[];
+    try { backupManifest = parseVolumeAttachmentManifest((sbx as any).backupVolumeAttachmentManifest); }
+    catch (error) {
+      if (error instanceof VolumePolicyError) return c.json({ error: error.message, code: error.code }, 409);
+      throw error;
+    }
     if (backupManifest.some((entry) => entry.type === 'local')) {
       return c.json({
         error: 'this backup records a Local Volume attachment. Its bytes are not in the backup and safe reattachment after host recovery is unsupported',
@@ -5232,11 +5253,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           throw new VolumePolicyError('sandbox_not_running', 'sandbox is no longer running');
         }
         const volumeAttachmentManifest = await lockedVolumeAttachmentManifest(tx, id);
-        // A disk-only sandbox snapshot excludes Local bytes. Restoring its old
-        // rootfs while a Local disk kept advancing is not a proven consistency
-        // mode, so fail before publishing the capture command.
+        // The disk-only restore branch cold-boots through startVM without the
+        // captured Local device graph. Until that path explicitly replays the
+        // stable Local disks, accepting the snapshot would later make a CP-
+        // reported attachment disappear from the guest.
         if (volumeAttachmentManifest.some((entry) => entry.type === 'local')) {
-          throw new VolumePolicyError('local_volume_snapshot_unsupported', 'snapshot with an attached Local Volume is unsupported until the volume is detached or a filesystem-freeze consistency mode is available');
+          throw new VolumePolicyError('local_volume_snapshot_unsupported', 'sandbox snapshots with an attached Local Volume are unsupported; detach it or snapshot the Local Volume separately');
         }
         const cmdId = await enqueueHostCommand({
           hostId: locked.hostId,
@@ -5389,10 +5411,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         snapshot_id: snapId,
       }, 409);
     }
-    const restoreManifest = parseVolumeAttachmentManifest((snapRow as any).volumeAttachmentManifest);
+    let restoreManifest: VolumeAttachmentManifestEntry[];
+    try { restoreManifest = parseVolumeAttachmentManifest((snapRow as any).volumeAttachmentManifest); }
+    catch (error) {
+      if (error instanceof VolumePolicyError) return c.json({ error: error.message, code: error.code, snapshot_id: snapId }, 409);
+      throw error;
+    }
     if (restoreManifest.some((entry) => entry.type === 'local')) {
       return c.json({
-        error: 'this snapshot records a Local Volume attachment. Restoring it safely requires a Local Volume freeze/detach consistency mode that is not implemented',
+        error: 'this sandbox snapshot records a Local Volume attachment, but the restore path cannot safely replay that host-local device yet',
         code: 'local_volume_restore_unsupported', snapshot_id: snapId,
       }, 409);
     }
@@ -5403,7 +5430,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         code: 'volume_restore_attachment_conflict', snapshot_id: snapId,
       }, 409);
     }
-    try { await sharedReattachPlans(sbx.orgId, restoreManifest); }
+    const restoreSharedManifest = restoreManifest.filter((entry) => entry.type === 'shared');
+    try { await sharedReattachPlans(sbx.orgId, restoreSharedManifest); }
     catch (e: any) {
       if (e instanceof VolumePolicyError) return c.json({ error: e.message, code: e.code, snapshot_id: snapId }, 409);
       throw e;
@@ -5452,7 +5480,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         if (manifestsConflict(lockedManifest, restoreManifest)) {
           throw new VolumePolicyError('volume_restore_attachment_conflict', 'the sandbox attachment set changed while restore was being admitted');
         }
-        const supersededAttachmentIds = await preAdmitSharedRestoreAttachments(tx, locked.orgId, id, locked.hostId, restoreManifest);
+        const supersededAttachmentIds = await preAdmitSharedRestoreAttachments(tx, locked.orgId, id, locked.hostId, restoreSharedManifest);
         await tx.update(sandboxes).set({ state: 'resuming', lifecycleClaimedAt: sqlExpr`NOW()` }).where(eq(sandboxes.id, id));
         await enqueueHostCommand({
           hostId: locked.hostId,
@@ -5515,7 +5543,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // an empty manifest; fall back to active rows so they cannot silently dodge
     // the explicit-policy gate during the rollout.
     const activeManifest = await currentVolumeAttachmentManifest(id);
-    const snapshotManifest = parseVolumeAttachmentManifest(snapshotRow?.volumeAttachmentManifest);
+    let snapshotManifest: VolumeAttachmentManifestEntry[];
+    try { snapshotManifest = parseVolumeAttachmentManifest(snapshotRow?.volumeAttachmentManifest); }
+    catch (error) {
+      if (error instanceof VolumePolicyError) return c.json({ error: error.message, code: error.code, snapshot_id: snapId }, 409);
+      throw error;
+    }
     const cloneManifest = snapshotManifest.length ? snapshotManifest : activeManifest;
     const policyError = volumePolicyResponse(body.volume_policy, cloneManifest);
     if (policyError) return c.json({ error: policyError.error, code: policyError.code }, policyError.status);

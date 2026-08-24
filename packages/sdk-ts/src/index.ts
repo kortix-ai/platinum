@@ -1271,12 +1271,14 @@ export class Platinum {
       /** Object-store move is copy+delete; it is explicitly non-atomic. */
       move: async (id: string, sourcePath: string, destinationPath: string): Promise<Record<string, unknown>> =>
         this.request('POST', `/v1/volumes/${id}/files/move`, { source_path: sourcePath, destination_path: destinationPath }),
-      presign: async (id: string, spec: { path: string; operation?: 'download'; expiresIn?: number; contentType?: string }): Promise<{ path: string; operation: 'download'; url: string; expires_in: number }> =>
-        this.request('POST', `/v1/volumes/${id}/files/presign`, {
+      presign: async (id: string, spec: { path: string; operation?: 'download'; expiresIn?: number; contentType?: string }): Promise<{ path: string; operation: 'download'; url: string; expires_in: number }> => {
+        if (spec.operation && spec.operation !== 'download') throw new Error('Shared Volume upload presigns are disabled; use files.upload()');
+        return this.request('POST', `/v1/volumes/${id}/files/presign`, {
           path: spec.path, operation: 'download',
           ...(spec.expiresIn !== undefined ? { expires_in: spec.expiresIn } : {}),
           ...(spec.contentType !== undefined ? { content_type: spec.contentType } : {}),
-        }),
+        });
+      },
     },
   };
 

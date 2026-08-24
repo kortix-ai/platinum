@@ -1132,16 +1132,30 @@ export function volumesEnabled(orgId: string, isAdmin: boolean): boolean {
   } catch { return true; }
 }
 
-/** Private-beta Shared Volumes gate. Unlike the legacy volume gate this is
- * explicit opt-in per organization (admins are still subject to the master
- * flag, but may dogfood without an override). */
+/** Private-beta Shared Volumes gate. Unlike the legacy volume gate this is an
+ * explicit opt-in per organization. Admin is deliberately not a bypass: a
+ * request-scoped bypass could admit an attachment that the durable background
+ * dispatcher is forbidden to replay, stranding it in `pending`. */
 export function sharedVolumesEnabled(orgId: string, isAdmin: boolean): boolean {
   if (!cfgBool(K.VOLUMES_ENABLED) || !cfgBool(K.SHARED_VOLUMES_ENABLED)) return false;
-  if (isAdmin) return true;
+  void isAdmin;
   try {
     const map = cfgJson<Record<string, { sharedVolumes?: boolean }>>(K.ORG_OVERRIDES) || {};
     return map?.[orgId]?.sharedVolumes === true;
   } catch { return false; }
+}
+
+/** Organizations the background attachment dispatcher may serve. Admin
+ * bypasses are request-scoped and intentionally do not apply to autonomous
+ * replay: only explicit private-beta grants are eligible here. */
+export function sharedVolumeEnabledOrgIds(): string[] {
+  if (!cfgBool(K.VOLUMES_ENABLED) || !cfgBool(K.SHARED_VOLUMES_ENABLED)) return [];
+  try {
+    const map = cfgJson<Record<string, { sharedVolumes?: boolean }>>(K.ORG_OVERRIDES) || {};
+    return Object.entries(map)
+      .filter(([, override]) => override?.sharedVolumes === true)
+      .map(([orgId]) => orgId);
+  } catch { return []; }
 }
 
 // Per-org live-app quota. Explicit override number wins, else the tier's, else

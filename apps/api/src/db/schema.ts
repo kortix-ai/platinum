@@ -898,6 +898,7 @@ export const volumes = pgTable('volumes', {
   snapshottingAt: timestamp('snapshotting_at', { withTimezone: true }),
   snapshotOperation: text('snapshot_operation'),
   snapshotOperationId: text('snapshot_operation_id'),
+  snapshotOperationRunId: text('snapshot_operation_run_id'),
   // A restore error deliberately retains the barrier: live data may be a
   // partial multi-object generation until that exact restore is retried.
   snapshotOperationError: text('snapshot_operation_error'),
@@ -927,6 +928,7 @@ export const volumeAttachments = pgTable('volume_attachments', {
   mode: text('mode').notNull().default('rw'), // rw | ro
   state: text('state').notNull().default('pending'), // pending | attached | detaching | detached | failed
   error: text('error'),
+  operationCommandId: text('operation_command_id'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   attachedAt: timestamp('attached_at', { withTimezone: true }),
   detachedAt: timestamp('detached_at', { withTimezone: true }),
@@ -943,6 +945,7 @@ export const volumeAttachments = pgTable('volume_attachments', {
     .where(sql`${t.detachedAt} is null`),
   volumeStateIdx: index('volume_attachments_volume_state_idx').on(t.volumeId, t.state),
   sandboxStateIdx: index('volume_attachments_sandbox_state_idx').on(t.sandboxId, t.state),
+  operationCommandIdx: index('volume_attachments_operation_command_idx').on(t.operationCommandId).where(sql`${t.operationCommandId} is not null`),
   modeCk: check('volume_attachments_mode_ck', sql`${t.mode} in ('rw', 'ro')`),
   stateCk: check('volume_attachments_state_ck', sql`${t.state} in ('pending', 'attached', 'detaching', 'detached', 'failed')`),
 }));
@@ -1062,8 +1065,8 @@ export const billingCustomers = pgTable('billing_customers', {
 
 // Volume snapshots intentionally live independently from sandbox snapshots.
 // A `ready` Shared snapshot is an immutable S3 generation plus a manifest
-// written only after all source objects copied. Local snapshots remain
-// fail-closed until an offline host capture operation exists.
+// written only after all source objects copied. Local snapshots are offline
+// verified ext4 reflinks retained on their pinned host.
 export const volumeSnapshots = pgTable('volume_snapshots', {
   id: text('id').primaryKey(),
   volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),

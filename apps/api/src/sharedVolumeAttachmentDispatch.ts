@@ -8,10 +8,10 @@
 
 import { db } from './db/client';
 import { hostCommands, sandboxes, volumeAttachments, volumes } from './db/schema';
-import { and, inArray, isNull, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { enqueueHostCommand } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
-import { sharedVolumesEnabled } from './config';
+import { sharedVolumeEnabledOrgIds } from './config';
 
 export const SHARED_ATTACHMENT_DISPATCH_LIMIT = 64;
 
@@ -37,6 +37,8 @@ export async function dispatchPendingSharedVolumeAttachments(options: {
   limit?: number;
 } = {}): Promise<number> {
   const limit = Math.max(1, Math.min(options.limit ?? SHARED_ATTACHMENT_DISPATCH_LIMIT, SHARED_ATTACHMENT_DISPATCH_LIMIT));
+  const enabledOrgIds = sharedVolumeEnabledOrgIds();
+  if (!enabledOrgIds.length) return 0;
   const wake = new Set<string>();
   const queued = await db.transaction(async (tx) => {
     const rows = await tx.execute(sql`
@@ -56,6 +58,7 @@ export async function dispatchPendingSharedVolumeAttachments(options: {
          AND s.deleted_at IS NULL
          AND h.state = 'ready'
          AND h.last_heartbeat > NOW() - INTERVAL '60 seconds'
+         AND v.org_id IN (${sql.join(enabledOrgIds.map((orgId) => sql`${orgId}`), sql`, `)})
          AND (${options.hostId ?? null}::text IS NULL OR a.host_id = ${options.hostId ?? null})
          AND (${options.sandboxId ?? null}::text IS NULL OR a.sandbox_id = ${options.sandboxId ?? null})
        ORDER BY a.created_at ASC
@@ -64,9 +67,6 @@ export async function dispatchPendingSharedVolumeAttachments(options: {
     `) as PendingAttachment[];
     let count = 0;
     for (const row of rows) {
-      // Private beta gating applies to reconciled delivery too. Disabling the
-      // feature cannot leave a background worker mounting new shares.
-      if (!sharedVolumesEnabled(row.org_id, false)) continue;
       const existing = await tx.execute(sql`
         SELECT id FROM ${hostCommands}
          WHERE op = 'volume.shared_attach'
@@ -76,7 +76,7 @@ export async function dispatchPendingSharedVolumeAttachments(options: {
          LIMIT 1
       `) as Array<{ id: string }>;
       if (existing.length) continue;
-      await enqueueHostCommand({
+      const commandId = await enqueueHostCommand({
         hostId: row.host_id,
         sandboxId: row.sandbox_id,
         op: 'volume.shared_attach',
@@ -90,6 +90,8 @@ export async function dispatchPendingSharedVolumeAttachments(options: {
           mode: row.mode,
         },
       }, tx);
+      await tx.update(volumeAttachments).set({ operationCommandId: commandId, updatedAt: new Date() })
+        .where(and(eq(volumeAttachments.id, row.id), eq(volumeAttachments.state, 'pending'), isNull(volumeAttachments.detachedAt)));
       wake.add(row.host_id);
       count++;
     }
@@ -111,23 +113,30 @@ export async function moveSharedVolumeAttachmentsToHost(
   targetHostId: string,
 ): Promise<string[]> {
   const rows = await tx.execute(sql`
-    SELECT a.id
+    SELECT a.id, a.state, v.snapshotting_at
       FROM ${volumeAttachments} a
       JOIN ${volumes} v ON v.id = a.volume_id
      WHERE a.sandbox_id = ${sandboxId}
        AND a.detached_at IS NULL
-       AND a.state IN ('pending', 'attached')
        AND v.type = 'shared'
        AND v.deleted_at IS NULL
      FOR UPDATE OF a
-  `) as Array<{ id: string }>;
+  `) as Array<{ id: string; state: string; snapshotting_at: Date | null }>;
   if (!rows.length) return [];
+  if (rows.some((row) => row.snapshotting_at !== null)) {
+    throw new Error('cannot move sandbox while a Shared Volume snapshot operation is in progress');
+  }
+  const transitioning = rows.find((row) => row.state !== 'pending' && row.state !== 'attached');
+  if (transitioning) {
+    throw new Error(`cannot move sandbox while Shared Volume attachment ${transitioning.id} is ${transitioning.state}`);
+  }
   const ids = rows.map((row) => row.id);
   await tx.update(volumeAttachments).set({
     hostId: targetHostId,
     state: 'pending',
     attachedAt: null,
     error: null,
+    operationCommandId: null,
     updatedAt: new Date(),
   }).where(and(inArray(volumeAttachments.id, ids), isNull(volumeAttachments.detachedAt)));
   return ids;

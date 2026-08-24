@@ -182,3 +182,16 @@ test('Shared Volume direct files declare streamed binary media, not JSON', () =>
   expect(download.responses['200'].content['application/octet-stream'].schema).toMatchObject({ type: 'string', format: 'binary' });
   expect(download.responses['200'].content['application/json']).toBeUndefined();
 });
+
+test('named volumes expose an exact case-insensitive lookup and download-only presign contract', () => {
+  const volumes = new Hono()
+    .get('/by-name', (c) => c.text('get by name'))
+    .post('/:id/files/presign', (c) => c.text('presign'));
+  const spec = generateOpenApi(new Hono().route('/v1/volumes', volumes)) as any;
+  const byName = spec.paths['/v1/volumes/by-name'].get;
+  expect(byName.parameters).toContainEqual(expect.objectContaining({ name: 'name', in: 'query', required: true }));
+  expect(byName.responses['200'].content['application/json'].schema.$ref).toBe('#/components/schemas/Volume');
+  const presign = spec.paths['/v1/volumes/{id}/files/presign'].post;
+  expect(presign.requestBody.content['application/json'].schema.properties.operation.enum).toEqual(['download']);
+  expect(presign.responses['200'].content['application/json'].schema.properties.operation.enum).toEqual(['download']);
+});

@@ -78,6 +78,8 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       lifecycleClaimedAt: boolean;
       volumeNameHasDefault: boolean;
       volumeNameNotNull: boolean;
+      snapshotRunFencing: boolean;
+      attachmentCommandFencing: boolean;
     }[]>`
       select
         (select count(*)::int from drizzle.__drizzle_migrations) as "ledgerCount",
@@ -115,7 +117,13 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
         ) as "volumeNameHasDefault",
         (select attnotnull
            from pg_attribute
-          where attrelid = 'volumes'::regclass and attname = 'name') as "volumeNameNotNull"`;
+          where attrelid = 'volumes'::regclass and attname = 'name') as "volumeNameNotNull",
+        exists(select 1 from information_schema.columns
+                where table_schema = 'public' and table_name = 'volumes'
+                  and column_name = 'snapshot_operation_run_id') as "snapshotRunFencing",
+        exists(select 1 from information_schema.columns
+                where table_schema = 'public' and table_name = 'volume_attachments'
+                  and column_name = 'operation_command_id') as "attachmentCommandFencing"`;
     expect(state).toEqual({
       ledgerCount: migrations.length,
       watermark: String(finalMigration.folderMillis),
@@ -129,6 +137,8 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       lifecycleClaimedAt: true,
       volumeNameHasDefault: false,
       volumeNameNotNull: true,
+      snapshotRunFencing: true,
+      attachmentCommandFencing: true,
     });
 
     // Simulate the old control plane during a rolling deploy or rollback: it
@@ -154,12 +164,12 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
   }
 }
 
-test.skipIf(!DB_READY)('0049 installs fresh, upgrades 0048, and adopts the old draft schema', async () => {
+test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades the pre-regional-cache schema', async () => {
   // Tripwire: this pins to the CURRENT final migration on purpose. A new
   // migration landing on top must update this number — the point is to force
   // a conscious look at assertFinalSchema() below rather than let coverage
   // silently drift as more migrations stack up.
-  expect(finalMigration.folderMillis).toBe(1787547000000);
+  expect(finalMigration.folderMillis).toBe(1787552000000);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

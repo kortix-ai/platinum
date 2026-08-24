@@ -407,6 +407,20 @@
       "when": 1787547000000,
       "tag": "0057_volume_name_default_cleanup",
       "breakpoints": true
+    },
+    {
+      "idx": 58,
+      "version": "7",
+      "when": 1787550000000,
+      "tag": "0058_volume_snapshot_run_fencing",
+      "breakpoints": true
+    },
+    {
+      "idx": 59,
+      "version": "7",
+      "when": 1787552000000,
+      "tag": "0059_volume_attachment_command_fencing",
+      "breakpoints": true
     }
   ]
 }

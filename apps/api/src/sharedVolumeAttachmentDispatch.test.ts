@@ -15,10 +15,24 @@ test('pending Shared attachments have a bounded, host-live reconciler dispatcher
   expect(dispatcher).toContain("h.state = 'ready'");
   expect(dispatcher).toContain('h.last_heartbeat > NOW()');
   expect(dispatcher).toContain('FOR UPDATE OF a SKIP LOCKED');
-  expect(dispatcher).toContain('sharedVolumesEnabled(row.org_id, false)');
+  expect(dispatcher).toContain('const enabledOrgIds = sharedVolumeEnabledOrgIds()');
+  expect(dispatcher).toContain('AND v.org_id IN (');
   expect(dispatcher).toContain("AND host_id = ${row.host_id}");
   expect(dispatcher).toContain('wakeHost(hostId)');
   expect(reconciler).toContain('await dispatchPendingSharedVolumeAttachments()');
+});
+
+test('every automatic backup recovery path preserves Shared attachment generations', () => {
+  for (const fn of ['restorePhantomReaped', 'reconcileRestoringFailures', 'restoreLostStopSnap']) {
+    const start = reconciler.indexOf(`function ${fn}`);
+    expect(start).toBeGreaterThan(-1);
+    const next = reconciler.indexOf('\nexport async function ', start + 20);
+    const body = reconciler.slice(start, next === -1 ? undefined : next);
+    expect(body).toContain('backup_volume_attachment_manifest');
+    expect(body).toContain('moveSharedVolumeAttachmentsToHost(tx');
+    expect(body).toContain('volumeAttachmentsPreAdmitted: true');
+    expect(body).toContain('supersededAttachmentIds');
+  }
 });
 
 test('a source-host command cannot settle a target-owned attachment after relocation', () => {
@@ -36,8 +50,21 @@ test('a source-host command cannot settle a target-owned attachment after reloca
 
 test('host-loss restore atomically pre-admits stable Shared attachment ids', () => {
   const failover = reconciler.slice(reconciler.indexOf('const lostSbx'), reconciler.indexOf('} else {', reconciler.indexOf('const lostSbx')));
+  expect(failover).toContain('backup_volume_attachment_manifest');
+  expect(failover).toContain("entry.type === 'local'");
+  expect(failover).toContain('refusing automatic re-placement');
+  expect(failover).toContain('backup volume attachment manifest changed before host-loss restore admission');
   expect(failover).toContain('moveSharedVolumeAttachmentsToHost(tx, sbxId, sched.hostId)');
   expect(failover).toContain('sharedVolumeAttachmentManifest(tx, sbxId)');
+  expect(failover).toContain('current Shared Volume attachment set differs from the backup manifest');
   expect(failover).toContain('volumeAttachmentsPreAdmitted: true');
   expect(failover).toContain('supersededAttachmentIds');
+});
+
+test('automatic recovery treats missing historical attachment metadata as unknown', () => {
+  const parser = reconciler.slice(
+    reconciler.indexOf('function recoveryVolumeManifest'),
+    reconciler.indexOf('function recoveryManifestsEqual'),
+  );
+  expect(parser).toContain('if (!Array.isArray(value)) return null');
 });

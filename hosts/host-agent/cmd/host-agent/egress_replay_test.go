@@ -56,7 +56,11 @@ func TestEveryFreshTapHandlerAcceptsTheEgressPolicy(t *testing.T) {
 			t.Errorf("%s hands the guest a fresh TAP but its payload struct has no egress field — "+
 				"a sandbox with a locked-down policy comes back on this path with OPEN egress", op)
 		}
-		if !strings.Contains(body, "p.Egress)") {
+		// The egress argument need not be final: restore paths also pass the
+		// attachment generation that must be replayed before boot.  Match the
+		// parsed payload value itself so adding a later argument cannot make this
+		// fail-closed wiring fence report a false negative.
+		if !strings.Contains(body, "p.Egress") {
 			t.Errorf("%s parses the policy but never hands it to the TAP-creating call; "+
 				"the guest boots with no per-sandbox nft chain and the control plane still reports the policy", op)
 		}

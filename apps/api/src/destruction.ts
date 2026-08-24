@@ -141,6 +141,14 @@ export const DESTROY_SITES = {
     file: 'api/volumes.ts', sites: 2, safety: 'not-a-sandbox',
     why: 'DELETE /v1/volumes/:id atomically tombstones an unattached shared-volume row; the bounded object reaper removes its isolated S3 prefix later.',
   },
+  'shared-volume-snapshot-generation-delete': {
+    file: 'api/volumes.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'DELETE /v1/volumes/:id/snapshots/:snapshotId tombstones an immutable Shared Volume generation only after its run-fenced object deletion completes.',
+  },
+  'local-volume-snapshot-generation-delete': {
+    file: 'reconciler.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'The Local Volume snapshot command reconciler tombstones only the named offline snapshot generation after its exact host command succeeds.',
+  },
   'app-delete': {
     file: 'api/apps.ts', sites: 2, safety: 'not-a-sandbox',
     why: 'DELETE of an app / a git connection; the backing sandbox is released, not tombstoned, here.',

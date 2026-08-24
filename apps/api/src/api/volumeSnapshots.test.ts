@@ -6,15 +6,17 @@ import { expect, test } from 'bun:test';
 const source = await Bun.file(new URL('./volumes.ts', import.meta.url)).text();
 
 test('Shared Volume snapshots quiesce rw attachments and write their manifest last', () => {
-  expect(source).toContain("AND mode = 'rw'");
+  expect(source).toContain("AND (${operation !== 'create'} OR mode = 'rw')");
+  expect(source).toContain("operation === 'create' ? 'rw_attached' : 'attached'");
   expect(source).toContain("state: 'creating'");
   expect(source).toContain("state: 'ready'");
-  expect(source).toContain('createSnapshotGeneration(snapshotId)');
+  expect(source).toContain('store.createSnapshotGeneration(snapshotId, guard)');
 });
 
-test('Local Volume snapshots fail closed until the host has offline capture support', () => {
-  expect(source).toContain('local_snapshot_offline_capture_required');
-  expect(source).not.toContain("op: 'volume.snapshot'");
+test('Local Volume snapshots use bounded offline host capture', () => {
+  expect(source).toContain("'volume.local_snapshot'");
+  expect(source).toContain("'volume.local_restore'");
+  expect(source).toContain('local_snapshot_detach_required');
 });
 
 test('direct upload presigns stay disabled until their quota and snapshot barriers can be enforced', () => {
@@ -31,4 +33,12 @@ test('direct writes use expiring DB leases without holding a transaction across 
   expect(helper).toContain('db.delete(volumeWriteLeases)');
   expect(helper).toContain('if (active.length) throw new SharedVolumeWriteBusyError()');
   expect(helper.indexOf('if (active.length)')).toBeLessThan(helper.indexOf('tx.insert(volumeWriteLeases)'));
+});
+
+test('direct uploads stage before replacing the live object', () => {
+  expect(source).toContain('shared.store.putStaged(uploadId');
+  expect(source).toContain('if (actual !== contentLength)');
+  expect(source).toContain('shared.store.commitStaged(uploadId, path)');
+  expect(source).toContain('shared.store.discardStaged(uploadId)');
+  expect(source.indexOf('putStaged(uploadId')).toBeLessThan(source.indexOf('commitStaged(uploadId'));
 });

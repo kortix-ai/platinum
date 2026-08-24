@@ -20,12 +20,22 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"golang.org/x/text/unicode/norm"
 )
+
+var localVolumeOpLocks sync.Map
+
+func lockLocalVolumeOperation(volumeID string) func() {
+	value, _ := localVolumeOpLocks.LoadOrStore(volumeID, &sync.Mutex{})
+	mu := value.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
 
 // validateGuestMountPath is shared by local virtio-blk and object-backed
 // virtio-fs attachments. Host commands eventually interpolate this path into a
@@ -54,6 +64,8 @@ func validateGuestMountPath(p string) error {
 }
 
 func createVolume(volumeID string, sizeGb int) (string, error) {
+	unlock := lockLocalVolumeOperation(volumeID)
+	defer unlock()
 	dir := filepath.Join(dataRoot, "volumes")
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return "", err
@@ -97,6 +109,8 @@ func listGuestVdaLetters(sandboxID string) (map[string]bool, error) {
 // which /dev/vd? the new device gets, so we diff the listing before/after.
 // Returns the assigned guest device path (e.g. /dev/vdb).
 func attachVolume(sandboxID, volumeID, backingPath, mountPath string) (string, error) {
+	unlock := lockLocalVolumeOperation(volumeID)
+	defer unlock()
 	if err := validateGuestMountPath(mountPath); err != nil {
 		return "", err
 	}
@@ -239,6 +253,8 @@ func asString(v any) string {
 }
 
 func detachVolume(sandboxID, volumeID, mountPath, devicePath string) error {
+	unlock := lockLocalVolumeOperation(volumeID)
+	defer unlock()
 	if err := validateGuestMountPath(mountPath); err != nil {
 		return err
 	}

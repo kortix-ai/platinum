@@ -66,6 +66,7 @@ describe('Shared Volume path confinement', () => {
   for (const value of [
     '', '/etc/passwd', '../escape', 'a/../escape', './escape', 'a//b', 'a/',
     'a\\b', 'a%2fb', '%2e%2e/escape', 'a\0b', 'a/.platinum-dir', 'bad\uFFFDname',
+    'bad\uD800name', 'bad\uDC00name',
   ]) {
     test(`rejects ${JSON.stringify(value)}`, () => {
       expect(() => validateRelativePath(value)).toThrow(SharedVolumePathError);
@@ -128,11 +129,37 @@ describe('Shared Volume destructive reaping', () => {
     expect(removed.sort()).toEqual([`${prefix}a`, `${prefix}b`]);
   });
 
+  test('directory deletion restarts listing after each destructive page', async () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    const prefix = 'dev/shared/orgs/org_alice/volumes/vol_01ABC/data/datasets/';
+    const cursors: Array<string | undefined> = [];
+    let page = 0;
+    (storage as any).listRecursive = async (_prefix: string, cursor?: string) => {
+      cursors.push(cursor);
+      page += 1;
+      return { keys: [`${prefix}${page}`], nextCursor: page === 1 ? 'invalid-after-delete' : undefined };
+    };
+    (storage as any).client = { file: () => ({ delete: async () => {} }) };
+
+    await expect(storage.removeDirectory('datasets')).resolves.toBe(2);
+    expect(cursors).toEqual([undefined, undefined]);
+  });
+
   test('list hides the internal marker when listing inside an empty directory', () => {
     const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
     const prefix = 'dev/shared/orgs/org_alice/volumes/vol_01ABC/data/empty/';
     const xml = `<ListBucketResult><Contents><Key>${prefix}.platinum-dir</Key><Size>0</Size></Contents></ListBucketResult>`;
     expect((storage as any).parseList(xml, prefix)).toEqual({ entries: [], nextCursor: undefined });
+  });
+
+  test('stat resolves an empty-directory marker without exposing its object key', async () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    const markerKey = 'dev/shared/orgs/org_alice/volumes/vol_01ABC/data/empty/.platinum-dir';
+    (storage as any).client = { file: (key: string) => ({
+      exists: async () => key === markerKey,
+      stat: async () => ({ size: 0, type: 'application/x-platinum-directory', etag: 'marker', lastModified: new Date('2026-08-24T00:00:00Z') }),
+    }) };
+    await expect(storage.stat('empty')).resolves.toMatchObject({ size: 0, type: 'directory' });
   });
 });
 
@@ -147,6 +174,29 @@ describe('Shared Volume streaming upload accounting', () => {
 
     await expect(storage.put('hello.txt', new Response('shared-volume-e2e'))).resolves.toBe(17);
     expect(writes).toBe(1);
+  });
+
+  test('staged uploads use an isolated global namespace and stale cleanup stays confined', async () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    const prefix = 'dev/shared/uploads/';
+    const removed: string[] = [];
+    let page = 0;
+    (storage as any).listRecursive = async (_prefix: string, cursor?: string) => {
+      page += 1;
+      expect(_prefix).toBe(prefix);
+      expect(cursor).toBeUndefined();
+      return {
+        entries: page === 1 ? [
+          { key: `${prefix}vup_OLD/orgs/org_alice/volumes/vol_01ABC`, size: 5, lastModified: '2020-01-01T00:00:00Z' },
+          { key: 'dev/shared/orgs/org_alice/volumes/vol_01ABC/data/never-delete', size: 5, lastModified: '2020-01-01T00:00:00Z' },
+        ] : [],
+        keys: [],
+        nextCursor: page === 1 ? 'invalid-after-delete' : undefined,
+      };
+    };
+    (storage as any).client = { file: (key: string) => ({ delete: async () => { removed.push(key); } }) };
+    await storage.reapStaleUploads(new Date('2021-01-01T00:00:00Z'), 2, 100);
+    expect(removed).toEqual([`${prefix}vup_OLD/orgs/org_alice/volumes/vol_01ABC`]);
   });
 });
 
@@ -181,5 +231,29 @@ describe('Shared Volume immutable snapshot namespace', () => {
 
     await expect(storage.restoreSnapshotGeneration(snapshotId)).rejects.toThrow('incomplete or has changed');
     expect(deleted).toBe(false);
+  });
+
+  test('lost operation ownership stops restore before destructive replacement', async () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    const snapshotId = 'vsnap_01ABCDEF';
+    const sourcePrefix = `${storage.snapshotPrefix(snapshotId)}/data/`;
+    let removed = false;
+    (storage as any).client = { file: () => ({
+      exists: async () => true,
+      json: async () => ({
+        version: 2, snapshot_id: snapshotId, created_at: new Date().toISOString(),
+        source_prefix: 'ignored', object_count: 1, size_bytes: 4,
+        objects: [{ path: 'a.txt', size: 4, etag: 'one' }],
+      }),
+    }) };
+    (storage as any).listAllRecursive = async (prefix: string) => prefix === sourcePrefix
+      ? [{ key: `${sourcePrefix}a.txt`, size: 4, etag: 'one' }]
+      : [];
+    (storage as any).removeDataPageGuarded = async () => { removed = true; return { deleted: 0, remaining: false }; };
+
+    await expect(storage.restoreSnapshotGeneration(snapshotId, async () => {
+      throw new Error('snapshot operation ownership changed');
+    })).rejects.toThrow('ownership changed');
+    expect(removed).toBe(false);
   });
 });

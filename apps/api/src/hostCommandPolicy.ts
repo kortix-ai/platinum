@@ -79,6 +79,9 @@ const POLICIES: Record<string, OpPolicy> = {
   'volume.attach':                { visibilityTimeoutS: 60,  maxAttempts: 3 },
   'volume.detach':                { visibilityTimeoutS: 60,  maxAttempts: 3 },
   'volume.delete':                { visibilityTimeoutS: 60,  maxAttempts: 2 },
+  'volume.local_snapshot':        { visibilityTimeoutS: 1800, maxAttempts: 1 },
+  'volume.local_restore':         { visibilityTimeoutS: 1800, maxAttempts: 1 },
+  'volume.local_snapshot_delete': { visibilityTimeoutS: 120, maxAttempts: 2 },
   // Shared attach/detach hot-plug a running guest through the same command
   // queue. Do not let them fall back to the 30-minute background default:
   // the route waits synchronously and must converge with the queue reaper.
@@ -585,6 +588,9 @@ export const OP_TAP_CLASS: Record<string, TapClass> = {
   'volume.attach':                'no-tap',
   'volume.detach':                'no-tap',
   'volume.delete':                'no-tap',
+  'volume.local_snapshot':        'no-tap',
+  'volume.local_restore':         'no-tap',
+  'volume.local_snapshot_delete': 'no-tap',
   'volume.shared_attach':         'no-tap',
   'volume.shared_detach':         'no-tap',
 };

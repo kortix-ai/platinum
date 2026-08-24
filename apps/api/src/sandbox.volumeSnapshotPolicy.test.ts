@@ -4,12 +4,16 @@ const route = await Bun.file(new URL('./api/sandboxes.ts', import.meta.url)).tex
 const hosts = await Bun.file(new URL('./api/hosts.ts', import.meta.url)).text();
 const volumes = await Bun.file(new URL('./api/volumes.ts', import.meta.url)).text();
 const reconciler = await Bun.file(new URL('./reconciler.ts', import.meta.url)).text();
+const attachmentDispatch = await Bun.file(new URL('./sharedVolumeAttachmentDispatch.ts', import.meta.url)).text();
 
 test('snapshot and backup persist attachment metadata but never volume bytes', () => {
   expect(route).toContain('volumeAttachmentManifest');
   expect(route).toContain('backupVolumeAttachmentManifest');
   expect(hosts).toContain('backupVolumeAttachmentManifest');
-  expect(route).toContain('local_volume_snapshot_unsupported');
+  expect(volumes).toContain("'volume.local_snapshot'");
+  expect(volumes).toContain("'volume.local_restore'");
+  expect(volumes).toContain("'volume.local_snapshot_delete'");
+  expect(reconciler).toContain('reconcileLocalVolumeSnapshotOperations');
 });
 
 test('clone and fork force a policy and never silently clone mutable storage', () => {
@@ -44,11 +48,20 @@ test('clone, fork, and backup restore revalidate Shared Volumes at commit time',
   expect(backupRestore).toContain('releaseCapacity(sched.hostId');
 });
 
+test('Shared reattach admission is denied before placement when the private beta is disabled', () => {
+  const helper = route.slice(route.indexOf('async function sharedReattachPlans'), route.indexOf('function volumePolicyResponse'));
+  expect(helper).toContain('if (!sharedVolumesEnabled(orgId, false))');
+  expect(helper).toContain("new VolumePolicyError('shared_volumes_disabled'");
+  // The locked recheck means a grant revoked between preflight and the child
+  // transaction rolls back the sandbox row and pending attachment rows.
+  expect(helper.match(/if \(!sharedVolumesEnabled\(orgId, false\)\)/g)).toHaveLength(2);
+});
+
 test('Shared attachment recovery runs from control-plane command completion', () => {
   expect(hosts).toContain('replaySharedAttachmentsFromManifest');
   expect(hosts).toContain("'sandbox.restore_from_backup'");
   expect(hosts).toContain('enqueueCreateTimeSharedAttachments');
-  expect(hosts).toContain('AND finished_at IS NULL');
+  expect(attachmentDispatch).toContain('AND finished_at IS NULL');
   expect(hosts).toContain('volumeAttachmentsPreAdmitted !== true');
 });
 
@@ -60,4 +73,11 @@ test('capture admission serializes attachment metadata without holding a transac
   expect(volumes).toContain('attachment_capture_busy');
   expect(reconciler).toContain("state <> 'attached'");
   expect(reconciler).toContain('backupState: null');
+});
+
+test('historical attachment manifests fail closed instead of dropping malformed mounts', () => {
+  const parser = route.slice(route.indexOf('function parseVolumeAttachmentManifest'), route.indexOf('async function currentVolumeAttachmentManifest'));
+  expect(parser).toContain("throw new VolumePolicyError('volume_attachment_manifest_corrupt'");
+  expect(parser).toContain('seenMounts.has(mountPath)');
+  expect(parser).not.toContain('if (!raw || typeof raw !== \'object\') continue');
 });

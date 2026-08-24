@@ -87,6 +87,8 @@ export function validateRelativePath(input: string, opts: { allowEmpty?: boolean
   if (/%[0-9a-f]{2}/i.test(input)) throw new SharedVolumePathError('percent-encoded paths are not allowed');
   if (input.includes('\\') || input.startsWith('/') || input.includes('\0')) throw new SharedVolumePathError('path must be a relative slash-separated path');
   if (input.includes('\uFFFD') || input !== input.normalize('NFC')) throw new SharedVolumePathError('path contains malformed or non-normalized Unicode');
+  const roundTrip = new TextDecoder('utf-8', { fatal: true }).decode(new TextEncoder().encode(input));
+  if (roundTrip !== input) throw new SharedVolumePathError('path contains malformed Unicode');
   if (/[\u0000-\u001f\u007f]/.test(input)) throw new SharedVolumePathError('path contains a control character');
   if (input.endsWith('/') && !opts.allowTrailingSlash) throw new SharedVolumePathError('path must not end with a slash');
   const parts = input.split('/');
@@ -133,6 +135,8 @@ export type SharedVolumeSnapshotManifest = {
   size_bytes: number;
   objects: SharedVolumeSnapshotObject[];
 };
+type SnapshotGuard = () => Promise<void>;
+const noSnapshotGuard: SnapshotGuard = async () => {};
 
 /**
  * A tenant-scoped object namespace.  No method accepts a raw S3 key, so callers
@@ -167,6 +171,57 @@ export class SharedVolumeStorage {
     return `${this.snapshotPrefix(snapshotId)}/manifest.json`;
   }
 
+  private uploadKey(uploadId: string): string {
+    if (!/^vup_[A-Za-z0-9]+$/.test(uploadId)) throw new SharedVolumePathError('invalid upload identity');
+    // Staging is outside both live data and immutable generations. A crash can
+    // therefore be reaped globally without listing or mutating either product
+    // namespace, and a partial body can never replace the destination object.
+    return `${this.cfg.prefix}/uploads/${uploadId}/orgs/${this.orgId}/volumes/${this.volumeId}`;
+  }
+
+  /** Stage an upload outside the live data namespace. A truncated or oversized
+   * body can therefore never overwrite (or force deletion of) the old object. */
+  async putStaged(uploadId: string, body: Response, contentType?: string): Promise<number> {
+    const file = this.client.file(this.uploadKey(uploadId));
+    await file.write(body, contentType ? { type: contentType } : undefined);
+    return (await file.stat()).size;
+  }
+
+  async discardStaged(uploadId: string): Promise<void> {
+    const file = this.client.file(this.uploadKey(uploadId));
+    if (await file.exists()) await file.delete();
+  }
+
+  async commitStaged(uploadId: string, path: string): Promise<void> {
+    const source = this.uploadKey(uploadId);
+    await this.copyObjectKey(source, this.key(path));
+    await this.client.file(source).delete();
+  }
+
+  /** Bounded global orphan cleanup. Continuation tokens are used only while a
+   * page was read-only; after any deletion the scan restarts at the prefix root
+   * because provider cursors are not stable across destructive mutations. */
+  async reapStaleUploads(cutoff: Date, maxPages = 10, pageSize = 1000): Promise<number> {
+    const prefix = `${this.cfg.prefix}/uploads/`;
+    let cursor: string | undefined;
+    let removed = 0;
+    for (let pageNo = 0; pageNo < maxPages; pageNo += 1) {
+      const page = await this.listRecursive(prefix, cursor, pageSize);
+      const stale = page.entries.filter((entry) => entry.key.startsWith(prefix)
+        && entry.lastModified !== undefined
+        && new Date(entry.lastModified).getTime() < cutoff.getTime());
+      await deleteBounded(stale.map((entry) => entry.key), (key) => this.client.file(key).delete());
+      removed += stale.length;
+      if (stale.length) {
+        cursor = undefined;
+        continue;
+      }
+      cursor = page.nextCursor;
+      if (!cursor) break;
+    }
+    return removed;
+  }
+
   async put(path: string, body: Response, contentType?: string): Promise<number> {
     const file = this.file(path);
     // Bun's S3File.write(Response) streams correctly but currently returns 0
@@ -178,9 +233,17 @@ export class SharedVolumeStorage {
   }
 
   async stat(path: string): Promise<Bun.S3Stats | null> {
-    const file = this.file(path);
-    if (!await file.exists()) return null;
-    return file.stat();
+    const clean = validateRelativePath(path);
+    const file = this.file(clean);
+    if (await file.exists()) return file.stat();
+    // Empty directories are represented by a private marker object. Resolve
+    // that marker for stat(), while keeping the marker itself impossible to
+    // address through the public path validator and never returning it from
+    // list().
+    const marker = this.client.file(`${this.root}/${clean}/.platinum-dir`);
+    if (!await marker.exists()) return null;
+    const markerStat = await marker.stat();
+    return { ...markerStat, type: 'directory' } as Bun.S3Stats;
   }
 
   async remove(path: string): Promise<boolean> {
@@ -223,16 +286,18 @@ export class SharedVolumeStorage {
    * S3 has no prefix-level atomic operation, hence a creating generation is
    * never exposed as ready.
    */
-  async createSnapshotGeneration(snapshotId: string): Promise<{ manifestKey: string; usage: SharedVolumeUsage }> {
+  async createSnapshotGeneration(snapshotId: string, guard: SnapshotGuard = noSnapshotGuard): Promise<{ manifestKey: string; usage: SharedVolumeUsage }> {
     const sourcePrefix = `${this.root}/`;
     const destinationPrefix = `${this.snapshotPrefix(snapshotId)}/data/`;
     let cursor: string | undefined;
     let sizeBytes = 0;
     let objectCount = 0;
     do {
+      await guard();
       const page = await this.listRecursive(sourcePrefix, cursor, 1000);
       for (const entry of page.entries) {
         if (!entry.key.startsWith(sourcePrefix)) continue;
+        await guard();
         const relative = entry.key.slice(sourcePrefix.length);
         await this.copyObjectKey(entry.key, `${destinationPrefix}${relative}`);
         if (!entry.key.endsWith('/.platinum-dir')) {
@@ -269,13 +334,14 @@ export class SharedVolumeStorage {
       objects,
     };
     const manifestKey = this.snapshotManifestKey(snapshotId);
+    await guard();
     await this.client.file(manifestKey).write(JSON.stringify(manifest), { type: 'application/json' });
     return { manifestKey, usage: { sizeBytes, objectCount } };
   }
 
   /** Restore a ready immutable generation. This is quiesced but not a multi-
    * object atomic swap: callers keep the write barrier until this completes. */
-  async restoreSnapshotGeneration(snapshotId: string): Promise<SharedVolumeUsage> {
+  async restoreSnapshotGeneration(snapshotId: string, guard: SnapshotGuard = noSnapshotGuard): Promise<SharedVolumeUsage> {
     const manifestFile = this.client.file(this.snapshotManifestKey(snapshotId));
     if (!await manifestFile.exists()) throw new SharedVolumeNotFoundError('shared volume snapshot manifest not found');
     const manifest = await manifestFile.json() as SharedVolumeSnapshotManifest;
@@ -301,9 +367,14 @@ export class SharedVolumeStorage {
     // Validate every declared object before destructive replacement. The
     // bucket may not have Object Lock, so "immutable" here is enforced by this
     // application namespace and verification, not claimed as provider WORM.
-    while ((await this.removeDataPage(1000)).remaining) { /* bounded page loop */ }
+    while (true) {
+      await guard();
+      const page = await this.removeDataPageGuarded(1000, guard);
+      if (!page.remaining) break;
+    }
     const destinationPrefix = `${this.root}/`;
     for (const entry of generation) {
+      await guard();
       await this.copyObjectKey(entry.key, `${destinationPrefix}${entry.key.slice(sourcePrefix.length)}`);
     }
     const restored = await this.listAllRecursive(destinationPrefix);
@@ -316,15 +387,20 @@ export class SharedVolumeStorage {
     return { sizeBytes: manifest.size_bytes, objectCount: manifest.object_count };
   }
 
-  async removeSnapshotGeneration(snapshotId: string): Promise<void> {
+  async removeSnapshotGeneration(snapshotId: string, guard: SnapshotGuard = noSnapshotGuard): Promise<void> {
     const prefix = `${this.snapshotPrefix(snapshotId)}/`;
-    let cursor: string | undefined;
-    do {
-      const page = await this.listRecursive(prefix, cursor, 1000);
+    while (true) {
+      await guard();
+      // Deletion invalidates provider continuation cursors. Restart at the
+      // prefix root after every page so retries cannot skip shifted keys.
+      const page = await this.listRecursive(prefix, undefined, 1000);
       const keys = page.keys.filter((key) => key.startsWith(prefix));
-      await deleteBounded(keys, (key) => this.client.file(key).delete());
-      cursor = page.nextCursor;
-    } while (cursor);
+      await deleteBounded(keys, async (key) => {
+        await guard();
+        await this.deleteObjectKey(key);
+      });
+      if (!page.nextCursor) break;
+    }
   }
 
   /** Destination object creation is atomic; move is necessarily copy then delete. */
@@ -361,15 +437,14 @@ export class SharedVolumeStorage {
   async removeDirectory(path: string): Promise<number> {
     const clean = validateRelativePath(path);
     const prefix = `${this.root}/${clean}/`;
-    let cursor: string | undefined;
     let removed = 0;
-    do {
-      const page = await this.listRecursive(prefix, cursor);
+    while (true) {
+      const page = await this.listRecursive(prefix, undefined);
       const keys = page.keys.filter((key) => key.startsWith(prefix));
       await deleteBounded(keys, (key) => this.client.file(key).delete());
       removed += keys.length;
-      cursor = page.nextCursor;
-    } while (cursor);
+      if (!page.nextCursor) break;
+    }
     return removed;
   }
 
@@ -386,6 +461,17 @@ export class SharedVolumeStorage {
     const page = await this.listRecursive(prefix, undefined, limit);
     const keys = page.keys.filter((key) => key.startsWith(prefix));
     await deleteBounded(keys, (key) => this.client.file(key).delete());
+    return { deleted: keys.length, remaining: Boolean(page.nextCursor) };
+  }
+
+  private async removeDataPageGuarded(limit: number, guard: SnapshotGuard): Promise<{ deleted: number; remaining: boolean }> {
+    const prefix = `${this.root}/`;
+    const page = await this.listRecursive(prefix, undefined, limit);
+    const keys = page.keys.filter((key) => key.startsWith(prefix));
+    await deleteBounded(keys, async (key) => {
+      await guard();
+      await this.deleteObjectKey(key);
+    });
     return { deleted: keys.length, remaining: Boolean(page.nextCursor) };
   }
 
@@ -427,8 +513,13 @@ export class SharedVolumeStorage {
   private async copyObjectKey(source: string, destination: string): Promise<void> {
     const url = this.objectUrl(destination);
     const copySource = `/${this.cfg.bucket}/${encodeKey(source)}`;
-    const response = await this.signer.fetch(url, { method: 'PUT', headers: { 'x-amz-copy-source': copySource } });
+    const response = await this.signer.fetch(url, { method: 'PUT', headers: { 'x-amz-copy-source': copySource }, signal: AbortSignal.timeout(30_000) });
     if (!response.ok) throw new Error(`object copy failed (${response.status})`);
+  }
+
+  private async deleteObjectKey(key: string): Promise<void> {
+    const response = await this.signer.fetch(this.objectUrl(key), { method: 'DELETE', signal: AbortSignal.timeout(30_000) });
+    if (!response.ok && response.status !== 404) throw new Error(`object delete failed (${response.status})`);
   }
 
   private validSnapshotObjects(objects: SharedVolumeSnapshotObject[]): boolean {
@@ -445,8 +536,8 @@ export class SharedVolumeStorage {
     return true;
   }
 
-  private async listAllRecursive(prefix: string): Promise<Array<{ key: string; size: number; etag?: string }>> {
-    const out: Array<{ key: string; size: number; etag?: string }> = [];
+  private async listAllRecursive(prefix: string): Promise<Array<{ key: string; size: number; etag?: string; lastModified?: string }>> {
+    const out: Array<{ key: string; size: number; etag?: string; lastModified?: string }> = [];
     let cursor: string | undefined;
     do {
       const page = await this.listRecursive(prefix, cursor, 1000);
@@ -456,13 +547,13 @@ export class SharedVolumeStorage {
     return out;
   }
 
-  private async listRecursive(prefix: string, cursor?: string, limit = 1000): Promise<{ keys: string[]; entries: Array<{ key: string; size: number; etag?: string }>; nextCursor?: string }> {
+  private async listRecursive(prefix: string, cursor?: string, limit = 1000): Promise<{ keys: string[]; entries: Array<{ key: string; size: number; etag?: string; lastModified?: string }>; nextCursor?: string }> {
     const url = new URL(this.bucketUrl());
     url.searchParams.set('list-type', '2');
     url.searchParams.set('prefix', prefix);
     url.searchParams.set('max-keys', String(limit));
     if (cursor) url.searchParams.set('continuation-token', cursor);
-    const response = await this.signer.fetch(url, { method: 'GET' });
+    const response = await this.signer.fetch(url, { method: 'GET', signal: AbortSignal.timeout(30_000) });
     if (!response.ok) throw new Error(`object list failed (${response.status})`);
     const xml = await response.text();
     // Treat the remote prefix filter as defence in depth, not authorization.
@@ -473,8 +564,9 @@ export class SharedVolumeStorage {
           key: xmlText(m[1], 'Key'),
           size: Number(xmlText(m[1], 'Size') ?? 0),
           etag: xmlText(m[1], 'ETag')?.replace(/^"|"$/g, ''),
+          lastModified: xmlText(m[1], 'LastModified'),
         }))
-        .filter((v): v is { key: string; size: number; etag: string | undefined } => !!v.key && v.key.startsWith(prefix));
+        .filter((v): v is { key: string; size: number; etag: string | undefined; lastModified: string | undefined } => !!v.key && v.key.startsWith(prefix));
     return {
       entries,
       keys: entries.map((entry) => entry.key),
