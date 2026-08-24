@@ -11,6 +11,7 @@ const volumesRoute = src('api/volumes.ts');
 const sandboxesRoute = src('api/sandboxes.ts');
 const migration52 = readFileSync(join(import.meta.dir, '../drizzle/migrations/0052_shared_volumes.sql'), 'utf8');
 const migration53 = readFileSync(join(import.meta.dir, '../drizzle/migrations/0053_volume_name_not_null.sql'), 'utf8');
+const migration56 = readFileSync(join(import.meta.dir, '../drizzle/migrations/0056_volume_snapshot_operations.sql'), 'utf8');
 const installer = src('server.ts');
 const reconciler = src('reconciler.ts');
 
@@ -71,4 +72,14 @@ test('the generated host env carries the dedicated credentials but gate checks b
   for (const key of ['PT_VOLUME_S3_ENDPOINT', 'PT_VOLUME_S3_REGION', 'PT_VOLUME_S3_BUCKET', 'PT_VOLUME_S3_ACCESS_KEY', 'PT_VOLUME_S3_SECRET_KEY', 'PT_VOLUME_S3_PREFIX']) {
     expect(installer).toContain(key);
   }
+});
+
+test('snapshot generations carry durable operation identity and crash recovery', () => {
+  expect(migration56).toContain('snapshot_operation_id');
+  expect(migration56).toContain('snapshot_operation_error');
+  expect(volumesRoute).toContain('withSharedSnapshotHeartbeat');
+  expect(volumesRoute).toContain('retry this exact snapshot before writing');
+  expect(reconciler).toContain('reconcileSharedVolumeSnapshotOperations');
+  expect(reconciler).toContain("snapshot_operation === 'create'");
+  expect(reconciler).toContain('snapshotOperationError');
 });

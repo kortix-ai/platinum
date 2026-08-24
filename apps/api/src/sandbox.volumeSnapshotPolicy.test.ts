@@ -36,8 +36,9 @@ test('clone, fork, and backup restore revalidate Shared Volumes at commit time',
 
   const backupRestore = route.slice(route.indexOf(".post('/:id/restore-from-backup'"), route.indexOf('// ── migration (cross-host)'));
   expect(backupRestore).toContain('db.transaction(async (tx) =>');
-  expect(backupRestore).toContain('await preAdmitSharedRestoreAttachments(tx, locked.orgId, id, sched.hostId, lockedBackupManifest)');
+  expect(backupRestore).toContain('const supersededAttachmentIds = await preAdmitSharedRestoreAttachments(tx, locked.orgId, id, sched.hostId, lockedBackupManifest)');
   expect(backupRestore).toContain('volumeAttachmentsPreAdmitted: true');
+  expect(backupRestore).toContain('supersededAttachmentIds');
   expect(backupRestore).toContain("op: 'sandbox.restore_from_backup'");
   expect(backupRestore).toContain('}, tx);');
   expect(backupRestore).toContain('releaseCapacity(sched.hostId');
@@ -47,6 +48,7 @@ test('Shared attachment recovery runs from control-plane command completion', ()
   expect(hosts).toContain('replaySharedAttachmentsFromManifest');
   expect(hosts).toContain("'sandbox.restore_from_backup'");
   expect(hosts).toContain('enqueueCreateTimeSharedAttachments');
+  expect(hosts).toContain('AND finished_at IS NULL');
   expect(hosts).toContain('volumeAttachmentsPreAdmitted !== true');
 });
 

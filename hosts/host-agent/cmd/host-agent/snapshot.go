@@ -214,8 +214,11 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 //   - egress is the policy the control plane replayed into this command (the
 //     CLONE's own on the clone path), nil when it sent none. A parameter, not a
 //     lookup: see the note above applyEgressPolicyToTap.
-func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, sourceSandboxID, kernelPath, rootfsPath string, egress *egresspolicy.Wire) (string, error) {
+func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, sourceSandboxID, kernelPath, rootfsPath string, egress *egresspolicy.Wire, supersededAttachmentIDs []string) (string, error) {
 	stopVM(sandboxID) // safe even if not running
+	if err := cleanupSupersededSharedVolumeAttachments(sandboxID, supersededAttachmentIDs); err != nil {
+		return "", fmt.Errorf("retire superseded shared-volume attachments before restore: %w", err)
+	}
 
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	if err := os.MkdirAll(jailDir, 0755); err != nil {

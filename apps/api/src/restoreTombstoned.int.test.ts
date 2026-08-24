@@ -198,7 +198,7 @@ dbTest('THE 4.87 GB: a system-destroyed sandbox with a completed backup restores
   expect((cmd as any).payload.s3Key).toBe(`prod/backups/${id}.tar.zst`);
 });
 
-dbTest('restore pre-admits a fresh Shared attachment generation before the host runs', async () => {
+dbTest('restore pre-admits the stable Shared attachment identity before the host runs', async () => {
   const id = await seed('shared_manifest');
   const volumeId = `${VOLUME_PREFIX}shared_manifest`;
   const oldAttachmentId = `vatt_tombstone_${P}_old`;
@@ -225,18 +225,18 @@ dbTest('restore pre-admits a fresh Shared attachment generation before the host 
      WHERE volume_id = ${volumeId}
      ORDER BY created_at
   ` as any[];
-  expect(attachments).toHaveLength(2);
+  expect(attachments).toHaveLength(1);
   expect(attachments[0].id).toBe(oldAttachmentId);
-  expect(attachments[0].detached_at).not.toBeNull();
-  expect(attachments[1].host_id).toBe(HOST_LIVE);
-  expect(attachments[1].state).toBe('pending');
-  expect(attachments[1].detached_at).toBeNull();
+  expect(attachments[0].host_id).toBe(HOST_LIVE);
+  expect(attachments[0].state).toBe('pending');
+  expect(attachments[0].detached_at).toBeNull();
   const [cmd] = await pg!`
     SELECT payload
       FROM host_commands
      WHERE sandbox_id = ${id} AND op = 'sandbox.restore_from_backup'
   ` as any[];
   expect(cmd.payload.volumeAttachmentsPreAdmitted).toBe(true);
+  expect(cmd.payload.supersededAttachmentIds).toEqual([oldAttachmentId]);
 });
 
 dbTest('the recovered sandbox is BILLABLE again — its watermark is re-opened', async () => {

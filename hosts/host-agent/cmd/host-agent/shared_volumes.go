@@ -31,12 +31,22 @@ import (
 const (
 	sharedVolumeMountTimeout    = 15 * time.Second
 	sharedVolumeVFSCacheMaxSize = "10G"
+	// rclone treats vfs-cache-max-size as an eviction target, not a hard
+	// allocation ceiling. Each attachment therefore gets an ext4 loopback cache
+	// filesystem of exactly this size under DATA_ROOT; writes cannot consume past
+	// its boundary even when VFS eviction is delayed or unavailable.
+	sharedVolumeCacheQuotaBytes   int64 = 10 << 30
+	sharedVolumeCacheMinFreeBytes int64 = 20 << 30
 	// rclone's VFS write-back cache is deliberately enabled. A successful guest
 	// write is therefore not proof that the object reached S3. Teardown polls
 	// this attachment's rclone RC vfs/stats endpoint until its VFS upload queue
 	// is empty before it is allowed to terminate rclone.
 	sharedVolumeFlushTimeout   = 30 * time.Second
 	sharedVolumeRCPollInterval = 200 * time.Millisecond
+	// Supersession comes from restore admission. Bound the host work even if a
+	// malformed command carries an unreasonably large list; each valid record
+	// still uses its normal bounded rclone drain in parallel.
+	maxSupersededSharedVolumeAttachments = 64
 )
 
 type sharedVolumeConfig struct {
@@ -85,6 +95,12 @@ type sharedVolumeMount struct {
 	virtiofsStopOnce sync.Once
 	virtiofsProcMu   sync.Mutex
 
+	// Exactly one goroutine owns rclone's Wait. Cleanup retries signal the
+	// recorded child and wait on fuseDone; they never race a second Cmd.Wait.
+	fuseProcMu   sync.Mutex
+	fuseDone     chan struct{}
+	fuseWaitOnce sync.Once
+
 	// publish is closed while vmsMu is held, at the same time as this mount is
 	// placed in both live.sharedVolumes and sharedVolumeActive. The supervisor
 	// starts before add-fs, but waits for this edge before acting on an early
@@ -97,6 +113,7 @@ type sharedVolumeMount struct {
 	drained            bool // protected by cleanupMu; no process signal/Wait after true
 	degradeOnce        sync.Once
 	cleanupRequired    bool
+	cleanupPhase       string
 	deviceMayExist     bool
 	guestMountMayExist bool
 }
@@ -117,6 +134,7 @@ type sharedVolumeAttachmentMeta struct {
 	VirtiofsPID        int    `json:"virtiofs_pid,omitempty"`
 	VirtiofsStart      uint64 `json:"virtiofs_start_ticks,omitempty"`
 	RCAddr             string `json:"rclone_rc_addr,omitempty"`
+	CleanupPhase       string `json:"cleanup_phase,omitempty"`
 	CleanupRequired    bool   `json:"cleanup_required,omitempty"`
 	DeviceMayExist     bool   `json:"device_may_exist,omitempty"`
 	GuestMountMayExist bool   `json:"guest_mount_may_exist,omitempty"`
@@ -139,6 +157,18 @@ var sharedVolumeTeardownMu sync.RWMutex
 // and `ch-remote snapshot`, recreating the stale virtio-fs session we removed.
 var sharedVolumeSnapshotMu sync.RWMutex
 var sharedVolumeAttachmentLocks sync.Map // attachment ID -> *sync.Mutex
+var sharedVolumeMetadataLocks sync.Map   // attachment ID -> *sync.Mutex
+
+var sharedVolumeCacheQuotaMu sync.Mutex
+var sharedVolumeCacheReservations = map[string]bool{}
+var sharedVolumeCacheReservationsInitialized bool
+var sharedVolumeAvailableBytes = func(path string) (int64, error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(path, &st); err != nil {
+		return 0, err
+	}
+	return int64(st.Bavail) * int64(st.Bsize), nil
+}
 
 // sharedVolumeOwner binds an attachment's live host plumbing to the exact
 // sandbox boot epoch that installed the Cloud Hypervisor device. Attachment IDs
@@ -223,6 +253,11 @@ func sharedVolumeShutdownStarted() bool {
 
 func sharedVolumeAttachmentLock(attachmentID string) *sync.Mutex {
 	lock, _ := sharedVolumeAttachmentLocks.LoadOrStore(attachmentID, &sync.Mutex{})
+	return lock.(*sync.Mutex)
+}
+
+func sharedVolumeMetadataLock(attachmentID string) *sync.Mutex {
+	lock, _ := sharedVolumeMetadataLocks.LoadOrStore(attachmentID, &sync.Mutex{})
 	return lock.(*sync.Mutex)
 }
 
@@ -324,11 +359,165 @@ func sharedVolumeAttachmentDir(attachmentID string) string {
 }
 
 // sharedVolumeCacheDir deliberately lives under DATA_ROOT rather than rclone's
-// default (~/.cache/rclone, usually the host root filesystem). The cap is per
-// attachment: a noisy tenant cannot make one FUSE writer consume unbounded
-// host storage. Attachment requests cannot choose this resource limit.
+// default (~/.cache/rclone, usually the host root filesystem). It is mounted
+// on a per-attachment loopback filesystem, so attachment requests cannot choose
+// either the cache location or its hard storage ceiling.
 func sharedVolumeCacheDir(hostMount string) string {
 	return filepath.Join(filepath.Dir(hostMount), "cache")
+}
+
+func sharedVolumeCacheImage(hostMount string) string {
+	return filepath.Join(filepath.Dir(hostMount), "cache.ext4")
+}
+
+func initializeSharedVolumeCacheReservationsLocked() {
+	if sharedVolumeCacheReservationsInitialized {
+		return
+	}
+	sharedVolumeCacheReservationsInitialized = true
+	entries, err := os.ReadDir(filepath.Join(dataRoot, "shared-volumes", "attachments"))
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() && validateSharedID("attachment_id", entry.Name()) == nil {
+			// Metadata is created before the cache image/children. Counting every
+			// attachment directory is conservative across a host-agent restart.
+			sharedVolumeCacheReservations[entry.Name()] = true
+		}
+	}
+}
+
+// reserveSharedVolumeCacheBudget denies an attachment before it creates any
+// credentials/processes unless the host can reserve its full hard cache quota
+// and still retain a global free-space floor. This is intentionally stricter
+// than observing current rclone use: every existing attachment can grow to its
+// full loopback quota concurrently.
+func reserveSharedVolumeCacheBudget(attachmentID string) error {
+	sharedVolumeCacheQuotaMu.Lock()
+	defer sharedVolumeCacheQuotaMu.Unlock()
+	initializeSharedVolumeCacheReservationsLocked()
+	if sharedVolumeCacheReservations[attachmentID] {
+		return nil
+	}
+	available, err := sharedVolumeAvailableBytes(dataRoot)
+	if err != nil {
+		return fmt.Errorf("stat shared-volume cache filesystem: %w", err)
+	}
+	need := sharedVolumeCacheMinFreeBytes + sharedVolumeCacheQuotaBytes*int64(len(sharedVolumeCacheReservations)+1)
+	if available < need {
+		return fmt.Errorf("shared-volume cache admission denied: available=%d reserved_attachments=%d need_at_least=%d (quota=%d min_free=%d)", available, len(sharedVolumeCacheReservations), need, sharedVolumeCacheQuotaBytes, sharedVolumeCacheMinFreeBytes)
+	}
+	sharedVolumeCacheReservations[attachmentID] = true
+	return nil
+}
+
+func releaseSharedVolumeCacheBudget(attachmentID string) {
+	if attachmentID == "" {
+		return
+	}
+	sharedVolumeCacheQuotaMu.Lock()
+	delete(sharedVolumeCacheReservations, attachmentID)
+	sharedVolumeCacheQuotaMu.Unlock()
+}
+
+// prepareSharedVolumeCacheQuota mounts an attachment-local ext4 loopback image
+// at the rclone cache directory. The image is sparse but its filesystem size is
+// a real, enforceable cache ceiling. A host without loop/mount support fails
+// new attachment admission rather than pretending rclone's soft max is a
+// quota. Recovery is allowed to reuse a pre-quota cache only to drain it: that
+// cache may contain the only durable copy of a prior acknowledged write and is
+// never exposed to a newly attached guest.
+func prepareSharedVolumeCacheQuota(hostMount string, allowLegacyCache bool) error {
+	cacheDir := sharedVolumeCacheDir(hostMount)
+	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+		return fmt.Errorf("create shared-volume cache directory: %w", err)
+	}
+	image := sharedVolumeCacheImage(hostMount)
+	if fstype, err := mountFstype(cacheDir); err == nil && fstype != "" {
+		info, imageErr := os.Lstat(image)
+		if imageErr != nil || !info.Mode().IsRegular() || info.Size() != sharedVolumeCacheQuotaBytes {
+			return fmt.Errorf("shared-volume cache mount %s is not its expected quota image", cacheDir)
+		}
+		return nil
+	}
+	if info, err := os.Lstat(image); err == nil {
+		if !info.Mode().IsRegular() || info.Size() != sharedVolumeCacheQuotaBytes {
+			return fmt.Errorf("shared-volume cache image %s is not the expected %d-byte regular file", image, sharedVolumeCacheQuotaBytes)
+		}
+	} else if os.IsNotExist(err) {
+		entries, readErr := os.ReadDir(cacheDir)
+		if readErr != nil {
+			return fmt.Errorf("inspect shared-volume cache directory: %w", readErr)
+		}
+		for _, entry := range entries {
+			if entry.Name() == "lost+found" {
+				continue
+			}
+			if allowLegacyCache {
+				// Do not mount an empty new image over retained write-back data.
+				// This rclone has no guest/backend and exists only for RC draining.
+				return nil
+			}
+			return fmt.Errorf("shared-volume cache has retained pre-quota data; refusing a new guest attach over an unbounded cache")
+		}
+		file, err := os.OpenFile(image, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return fmt.Errorf("create shared-volume cache image: %w", err)
+		}
+		if err := file.Truncate(sharedVolumeCacheQuotaBytes); err != nil {
+			file.Close()
+			return fmt.Errorf("size shared-volume cache image: %w", err)
+		}
+		if err := file.Close(); err != nil {
+			return fmt.Errorf("close shared-volume cache image: %w", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		out, formatErr := exec.CommandContext(ctx, "mkfs.ext4", "-F", "-q", image).CombinedOutput()
+		cancel()
+		if formatErr != nil {
+			return fmt.Errorf("format shared-volume cache image: %w: %s", formatErr, strings.TrimSpace(string(out)))
+		}
+	} else {
+		return fmt.Errorf("inspect shared-volume cache image: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	out, mountErr := exec.CommandContext(ctx, "mount", "-o", "loop,nosuid,nodev,noexec", image, cacheDir).CombinedOutput()
+	timedOut := ctx.Err() == context.DeadlineExceeded
+	cancel()
+	if timedOut {
+		return fmt.Errorf("mount shared-volume cache quota timed out")
+	}
+	if mountErr != nil {
+		return fmt.Errorf("mount shared-volume cache quota: %w: %s", mountErr, strings.TrimSpace(string(out)))
+	}
+	if fstype, err := mountFstype(cacheDir); err != nil || fstype == "" {
+		return fmt.Errorf("shared-volume cache quota mount did not become visible")
+	}
+	return nil
+}
+
+func teardownSharedVolumeCacheQuota(hostMount string) error {
+	cacheDir := sharedVolumeCacheDir(hostMount)
+	if fstype, err := mountFstype(cacheDir); err == nil && fstype != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		out, unmountErr := exec.CommandContext(ctx, "umount", cacheDir).CombinedOutput()
+		timedOut := ctx.Err() == context.DeadlineExceeded
+		cancel()
+		if timedOut {
+			return fmt.Errorf("unmount shared-volume cache quota timed out")
+		}
+		if unmountErr != nil {
+			return fmt.Errorf("unmount shared-volume cache quota: %w: %s", unmountErr, strings.TrimSpace(string(out)))
+		}
+	}
+	if err := os.RemoveAll(cacheDir); err != nil {
+		return fmt.Errorf("remove shared-volume cache directory: %w", err)
+	}
+	if err := os.Remove(sharedVolumeCacheImage(hostMount)); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove shared-volume cache image: %w", err)
+	}
+	return nil
 }
 
 func sharedVolumeMetaPath(attachmentID string) string {
@@ -336,11 +525,21 @@ func sharedVolumeMetaPath(attachmentID string) string {
 }
 
 func writeSharedVolumeMeta(m *sharedVolumeMount) error {
+	if m == nil || m.AttachmentID == "" {
+		return fmt.Errorf("shared-volume metadata has no attachment identity")
+	}
+	// cleanupMu protects a single in-memory mount, but a reboot recovery record
+	// and a live supervisor can briefly represent the same attachment with
+	// different structs. Serialize the temp-file+rename transaction by ID so a
+	// cleanup_required/phase update cannot be clobbered by a stale PID update.
+	lock := sharedVolumeMetadataLock(m.AttachmentID)
+	lock.Lock()
+	defer lock.Unlock()
 	meta := sharedVolumeAttachmentMeta{
 		AttachmentID: m.AttachmentID, VolumeID: m.VolumeID, OrgID: m.OrgID,
 		SandboxID: m.SandboxID, MountPath: m.MountPath, Subpath: m.Subpath, Mode: m.Mode,
 		FusePID: m.FusePID, FuseStart: m.FuseStart, VirtiofsPID: m.VirtiofsPID, VirtiofsStart: m.VirtiofsStart,
-		RCAddr:          m.RCAddr,
+		RCAddr: m.RCAddr, CleanupPhase: m.cleanupPhase,
 		CleanupRequired: m.cleanupRequired, DeviceMayExist: m.deviceMayExist, GuestMountMayExist: m.guestMountMayExist,
 	}
 	b, err := json.Marshal(meta)
@@ -348,10 +547,31 @@ func writeSharedVolumeMeta(m *sharedVolumeMount) error {
 		return err
 	}
 	p := sharedVolumeMetaPath(m.AttachmentID)
-	if err := os.WriteFile(p+".new", b, 0o600); err != nil {
+	tmp := p + ".new"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
 		return err
 	}
-	return os.Rename(p+".new", p)
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		return err
+	}
+	dir, err := os.Open(filepath.Dir(p))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
 }
 
 func readSharedVolumeMeta(path string) (sharedVolumeAttachmentMeta, error) {
@@ -482,28 +702,31 @@ func reserveSharedVolumeRCAddr() (string, func(), error) {
 	return listener.Addr().String(), func() { _ = listener.Close() }, nil
 }
 
-func startSharedVolumeFuse(c sharedVolumeConfig, source, hostMount, configPath string, readOnly bool) (*exec.Cmd, string, error) {
+func startSharedVolumeFuse(m *sharedVolumeMount, c sharedVolumeConfig, source, hostMount, configPath string, readOnly, allowLegacyCache bool) error {
+	if m == nil {
+		return fmt.Errorf("shared-volume FUSE start has no attachment owner")
+	}
 	backend := strings.TrimSpace(os.Getenv("PT_VOLUME_FUSE_BINARY"))
 	if backend == "" {
 		backend = "rclone"
 	}
 	if filepath.Base(backend) != "rclone" {
-		return nil, "", fmt.Errorf("shared-volume FUSE backend %q is unsupported; install rclone or set PT_VOLUME_FUSE_BINARY=rclone", filepath.Base(backend))
+		return fmt.Errorf("shared-volume FUSE backend %q is unsupported; install rclone or set PT_VOLUME_FUSE_BINARY=rclone", filepath.Base(backend))
 	}
 	binary, err := exec.LookPath(backend)
 	if err != nil {
-		return nil, "", fmt.Errorf("shared-volume FUSE backend unavailable: rclone is not installed on this host")
+		return fmt.Errorf("shared-volume FUSE backend unavailable: rclone is not installed on this host")
 	}
 	if err := os.MkdirAll(hostMount, 0o700); err != nil {
-		return nil, "", fmt.Errorf("create shared-volume mount directory: %w", err)
+		return fmt.Errorf("create shared-volume mount directory: %w", err)
 	}
 	cacheDir := sharedVolumeCacheDir(hostMount)
-	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
-		return nil, "", fmt.Errorf("create shared-volume cache directory: %w", err)
+	if err := prepareSharedVolumeCacheQuota(hostMount, allowLegacyCache); err != nil {
+		return err
 	}
 	rcAddr, releaseRCAddr, err := reserveSharedVolumeRCAddr()
 	if err != nil {
-		return nil, "", err
+		return err
 	}
 	args := sharedVolumeFuseArgs(c, source, hostMount, configPath, cacheDir, rcAddr, readOnly)
 	cmd := exec.Command(binary, args...)
@@ -515,8 +738,17 @@ func startSharedVolumeFuse(c sharedVolumeConfig, source, hostMount, configPath s
 	// a local bind race into a failed attach instead of trusting an unknown port.
 	releaseRCAddr()
 	if err := cmd.Start(); err != nil {
-		return nil, "", fmt.Errorf("start shared-volume FUSE backend: %w", err)
+		return fmt.Errorf("start shared-volume FUSE backend: %w", err)
 	}
+	// Adopt the child and install its one-and-only Wait owner before probing
+	// mount readiness. A failed readiness probe may leave a SIGKILL-resistant
+	// child alive; retaining it on m lets rollback preserve cleanup debt instead
+	// of deleting its config/cache as though no process had ever been spawned.
+	m.fuseProcMu.Lock()
+	m.FuseCmd, m.RCAddr = cmd, rcAddr
+	m.FusePID, m.FuseStart = sharedVolumeCmdIdentity(cmd)
+	m.fuseProcMu.Unlock()
+	startSharedVolumeFuseWaiter(m)
 	deadline := time.Now().Add(sharedVolumeMountTimeout)
 	for time.Now().Before(deadline) {
 		if mounted, _ := mountFstype(hostMount); mounted != "" {
@@ -524,7 +756,7 @@ func startSharedVolumeFuse(c sharedVolumeConfig, source, hostMount, configPath s
 			_, rcErr := sharedVolumeRCStats(ctx, rcAddr)
 			cancel()
 			if rcErr == nil {
-				return cmd, rcAddr, nil
+				return nil
 			}
 		}
 		if cmd.ProcessState != nil && cmd.ProcessState.Exited() {
@@ -532,8 +764,10 @@ func startSharedVolumeFuse(c sharedVolumeConfig, source, hostMount, configPath s
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	killSharedVolumeProcess(cmd)
-	return nil, "", fmt.Errorf("shared-volume FUSE mount and RC endpoint did not become ready within %s", sharedVolumeMountTimeout)
+	if err := stopSharedVolumeFuse(m); err != nil {
+		return fmt.Errorf("shared-volume FUSE mount and RC endpoint did not become ready within %s; child retained for cleanup retry: %w", sharedVolumeMountTimeout, err)
+	}
+	return fmt.Errorf("shared-volume FUSE mount and RC endpoint did not become ready within %s", sharedVolumeMountTimeout)
 }
 
 func startSharedVolumeVirtiofsd(sandboxID string, cpu, ramMb int, hostMount, socketPath, logDir string) (*exec.Cmd, error) {
@@ -628,34 +862,68 @@ func signalRecordedSharedVolumeProcessGroup(pid int, start uint64, sig syscall.S
 	return true
 }
 
-// killSharedVolumeProcess is only used for an rclone Cmd owned by this agent.
-// It reaps that child but, unlike the historical helper, never lets an
-// uninterruptible process block lifecycle teardown forever.
-func killSharedVolumeProcess(cmd *exec.Cmd) error {
-	if cmd == nil || cmd.Process == nil {
+// startSharedVolumeFuseWaiter installs the sole Wait owner for a successful
+// rclone mount. It must run before any path can roll the attach back: an
+// unkillable rclone leaves this goroutine waiting, but a retry only waits on
+// fuseDone and can never call Cmd.Wait a second time.
+func startSharedVolumeFuseWaiter(m *sharedVolumeMount) {
+	if m == nil || m.FuseCmd == nil || m.FuseCmd.Process == nil {
+		return
+	}
+	m.fuseProcMu.Lock()
+	if m.fuseDone == nil {
+		m.fuseDone = make(chan struct{})
+	}
+	cmd := m.FuseCmd
+	done := m.fuseDone
+	m.fuseProcMu.Unlock()
+	m.fuseWaitOnce.Do(func() {
+		go func() {
+			_ = cmd.Wait() // sole Wait owner for this adopted rclone child
+			m.fuseProcMu.Lock()
+			if m.FuseCmd == cmd {
+				m.FuseCmd = nil
+				m.FusePID, m.FuseStart = 0, 0
+			}
+			m.fuseProcMu.Unlock()
+			close(done)
+		}()
+	})
+}
+
+func stopSharedVolumeFuse(m *sharedVolumeMount) error {
+	if m == nil {
 		return nil
 	}
-	pid, start := sharedVolumeCmdIdentity(cmd)
-	if !signalRecordedSharedVolumeProcessGroup(pid, start, syscall.SIGTERM) {
-		// No trustworthy /proc identity means never issue a raw group signal.
-		// Process.Signal addresses the Cmd's child only and is safe for the
-		// attach-time failure path where no other Wait owner exists.
+	m.fuseProcMu.Lock()
+	cmd := m.FuseCmd
+	pid, start := m.FusePID, m.FuseStart
+	done := m.fuseDone
+	m.fuseProcMu.Unlock()
+	if cmd == nil || done == nil {
+		if err := stopRecordedSharedVolumeProcess(pid, start); err != nil {
+			return err
+		}
+		m.fuseProcMu.Lock()
+		m.FusePID, m.FuseStart = 0, 0
+		m.fuseProcMu.Unlock()
+		return nil
+	}
+	if !signalRecordedSharedVolumeProcessGroup(pid, start, syscall.SIGTERM) && cmd.Process != nil {
 		_ = cmd.Process.Signal(syscall.SIGTERM)
 	}
-	done := make(chan struct{})
-	go func() { _ = cmd.Wait(); close(done) }()
 	select {
 	case <-done:
 		return nil
 	case <-time.After(2 * time.Second):
-		if !signalRecordedSharedVolumeProcessGroup(pid, start, syscall.SIGKILL) {
+		if !signalRecordedSharedVolumeProcessGroup(pid, start, syscall.SIGKILL) && cmd.Process != nil {
 			_ = cmd.Process.Signal(syscall.SIGKILL)
 		}
 		select {
 		case <-done:
 			return nil
 		case <-time.After(2 * time.Second):
-			return fmt.Errorf("shared-volume rclone pid=%d survived SIGKILL for 2s", cmd.Process.Pid)
+			return fmt.Errorf("shared-volume rclone pid=%d survived SIGKILL for 2s; sole waiter retained", cmd.Process.Pid)
 		}
 	}
 }
@@ -695,30 +963,37 @@ type sharedVolumeVFSStats struct {
 	} `json:"diskCache"`
 }
 
+func sharedVolumeRCCall(ctx context.Context, addr, endpoint string, out any) error {
+	if addr == "" {
+		return fmt.Errorf("rclone RC endpoint is unavailable")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+endpoint, strings.NewReader("{}"))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	response, err := (&http.Client{Timeout: 2 * time.Second}).Do(req)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return fmt.Errorf("rclone RC %s returned %s", endpoint, response.Status)
+	}
+	if err := json.NewDecoder(response.Body).Decode(out); err != nil {
+		return fmt.Errorf("decode rclone RC %s: %w", endpoint, err)
+	}
+	return nil
+}
+
 // sharedVolumeRCStats is deliberately a small, context-aware HTTP request.
 // rclone 1.60's VFS File.Sync is a no-op and Linux syncfs only reaches the FUSE
 // kernel boundary; neither says whether the VFS write-back queue reached S3.
 // vfs/stats is the rclone-side acknowledgement that matters here.
 func sharedVolumeRCStats(ctx context.Context, addr string) (sharedVolumeVFSStats, error) {
-	if addr == "" {
-		return sharedVolumeVFSStats{}, fmt.Errorf("rclone RC endpoint is unavailable")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+"/vfs/stats", strings.NewReader("{}"))
-	if err != nil {
-		return sharedVolumeVFSStats{}, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	response, err := (&http.Client{Timeout: 2 * time.Second}).Do(req)
-	if err != nil {
-		return sharedVolumeVFSStats{}, err
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return sharedVolumeVFSStats{}, fmt.Errorf("rclone RC vfs/stats returned %s", response.Status)
-	}
 	var stats sharedVolumeVFSStats
-	if err := json.NewDecoder(response.Body).Decode(&stats); err != nil {
-		return sharedVolumeVFSStats{}, fmt.Errorf("decode rclone RC vfs/stats: %w", err)
+	if err := sharedVolumeRCCall(ctx, addr, "/vfs/stats", &stats); err != nil {
+		return sharedVolumeVFSStats{}, err
 	}
 	if stats.DiskCache == nil {
 		return sharedVolumeVFSStats{}, fmt.Errorf("rclone RC vfs/stats omitted diskCache")
@@ -727,6 +1002,47 @@ func sharedVolumeRCStats(ctx context.Context, addr string) (sharedVolumeVFSStats
 }
 
 var sharedVolumeRCStatsFn = sharedVolumeRCStats
+
+// verifySharedVolumeRCIdentity proves that the loopback endpoint belongs to
+// this exact rclone PID and owns this exact mount/source. A stale port reused
+// by another local service must never be accepted as a durability barrier.
+func verifySharedVolumeRCIdentity(ctx context.Context, m *sharedVolumeMount) error {
+	if m == nil || m.FusePID <= 0 || m.FuseStart == 0 {
+		return fmt.Errorf("shared-volume rclone identity is incomplete")
+	}
+	var pidReply struct {
+		PID int `json:"pid"`
+	}
+	if err := sharedVolumeRCCall(ctx, m.RCAddr, "/core/pid", &pidReply); err != nil {
+		return fmt.Errorf("read rclone RC pid: %w", err)
+	}
+	if pidReply.PID != m.FusePID || !sharedVolumeRecordedProcessAlive(m.FusePID, m.FuseStart) {
+		return fmt.Errorf("rclone RC identity pid=%d does not match attachment pid=%d", pidReply.PID, m.FusePID)
+	}
+	var mounts struct {
+		MountPoints []struct {
+			Fs         string `json:"Fs"`
+			MountPoint string `json:"MountPoint"`
+		} `json:"mountPoints"`
+	}
+	if err := sharedVolumeRCCall(ctx, m.RCAddr, "/mount/listmounts", &mounts); err != nil {
+		return fmt.Errorf("read rclone RC mount identity: %w", err)
+	}
+	c, err := sharedVolumeConfigFromEnv()
+	if err != nil {
+		return err
+	}
+	if m.Source == "" {
+		m.Source = sharedVolumeSource(c, m.OrgID, m.VolumeID, m.Subpath)
+	}
+	wantFS := "platinum-volume:" + c.Bucket + "/" + m.Source
+	for _, mount := range mounts.MountPoints {
+		if mount.MountPoint == m.HostMount && mount.Fs == wantFS {
+			return nil
+		}
+	}
+	return fmt.Errorf("rclone RC mount identity does not contain %s from %s", m.HostMount, wantFS)
+}
 
 func sharedVolumeCacheHasEntries(m *sharedVolumeMount) (bool, error) {
 	if m == nil || m.HostMount == "" {
@@ -739,7 +1055,32 @@ func sharedVolumeCacheHasEntries(m *sharedVolumeMount) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("inspect rclone VFS cache: %w", err)
 	}
-	return len(entries) != 0, nil
+	for _, entry := range entries {
+		// Fresh ext4 cache images always contain lost+found. It is not a VFS
+		// write-back entry and must not turn an otherwise clean attach into a
+		// permanent recovery debt.
+		if entry.Name() != "lost+found" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// sharedVolumeCacheRetained is deliberately stricter than checking visible
+// directory entries. After a reboot a loopback image may be unmounted, so the
+// VFS cache is no longer visible through cache/, yet that image is still the
+// only possible home of acknowledged rclone write-back. Treat it as dirty until
+// a recovery rclone has verified and drained it.
+func sharedVolumeCacheRetained(m *sharedVolumeMount) (bool, error) {
+	if m == nil || m.HostMount == "" {
+		return false, fmt.Errorf("shared-volume mount identity is incomplete")
+	}
+	if _, err := os.Lstat(sharedVolumeCacheImage(m.HostMount)); err == nil {
+		return true, nil
+	} else if !os.IsNotExist(err) {
+		return false, fmt.Errorf("inspect shared-volume cache image: %w", err)
+	}
+	return sharedVolumeCacheHasEntries(m)
 }
 
 func waitForSharedVolumeRcloneDrain(ctx context.Context, attachmentID, addr string) error {
@@ -779,7 +1120,7 @@ func flushSharedVolumeHost(m *sharedVolumeMount) error {
 		return fmt.Errorf("shared-volume host flush has no mount identity")
 	}
 	if fstype, err := mountFstype(m.HostMount); err != nil || fstype == "" {
-		dirty, cacheErr := sharedVolumeCacheHasEntries(m)
+		dirty, cacheErr := sharedVolumeCacheRetained(m)
 		if cacheErr != nil || dirty {
 			if cacheErr != nil {
 				return fmt.Errorf("shared-volume attachment %s host mount is absent and cache state is unknown: %w", m.AttachmentID, cacheErr)
@@ -790,7 +1131,67 @@ func flushSharedVolumeHost(m *sharedVolumeMount) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), sharedVolumeFlushTimeout)
 	defer cancel()
+	if err := verifySharedVolumeRCIdentity(ctx, m); err != nil {
+		return fmt.Errorf("shared-volume attachment %s RC identity: %w", m.AttachmentID, err)
+	}
 	return waitForSharedVolumeRcloneDrain(ctx, m.AttachmentID, m.RCAddr)
+}
+
+// recoverMissingSharedVolumeFuseForDrain recreates only the host rclone mount
+// after an agent reboot left its cache behind. It deliberately uses the current
+// validated host configuration plus the stable metadata-derived source and the
+// same attachment cache; opening a fresh empty cache would make old write-back
+// data disappear from the only durability proof. No guest or virtiofsd device
+// is started here: this path exists solely to drain/retire stale host state.
+func recoverMissingSharedVolumeFuseForDrain(m *sharedVolumeMount) error {
+	if m == nil || m.HostMount == "" {
+		return fmt.Errorf("shared-volume recovery has no host mount identity")
+	}
+	if fstype, err := mountFstype(m.HostMount); err == nil && fstype != "" {
+		return nil
+	}
+	dirty, err := sharedVolumeCacheRetained(m)
+	if err != nil {
+		return fmt.Errorf("inspect retained shared-volume cache: %w", err)
+	}
+	if !dirty {
+		return nil
+	}
+	if sharedVolumeRecordedProcessAlive(m.FusePID, m.FuseStart) {
+		return fmt.Errorf("shared-volume attachment %s has a live inherited rclone but no mount; refusing a second writer", m.AttachmentID)
+	}
+	c, err := sharedVolumeConfigFromEnv()
+	if err != nil {
+		return err
+	}
+	m.Source = sharedVolumeSource(c, m.OrgID, m.VolumeID, m.Subpath)
+	if err := writeSharedVolumeRcloneConfig(m.ConfigPath, c); err != nil {
+		return fmt.Errorf("write recovery rclone config: %w", err)
+	}
+	m.cleanupPhase = "recovery-rclone-starting"
+	if err := writeSharedVolumeMeta(m); err != nil {
+		return fmt.Errorf("persist recovery rclone intent: %w", err)
+	}
+	if err := startSharedVolumeFuse(m, c, m.Source, m.HostMount, m.ConfigPath, m.Mode == "ro", true); err != nil {
+		return fmt.Errorf("start recovery rclone against retained cache: %w", err)
+	}
+	m.fuseProcMu.Lock()
+	m.FusePID, m.FuseStart = sharedVolumeCmdIdentity(m.FuseCmd)
+	m.fuseProcMu.Unlock()
+	if m.FusePID <= 0 || m.FuseStart == 0 {
+		return fmt.Errorf("recovery rclone process identity is unavailable")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	identityErr := verifySharedVolumeRCIdentity(ctx, m)
+	cancel()
+	if identityErr != nil {
+		return fmt.Errorf("verify recovery rclone RC identity: %w", identityErr)
+	}
+	m.cleanupPhase = "recovery-rclone-ready"
+	if err := writeSharedVolumeMeta(m); err != nil {
+		return fmt.Errorf("persist recovery rclone identity: %w", err)
+	}
+	return nil
 }
 
 // unmountSharedVolumeHostAfterFlush is deliberately private to the drain path
@@ -821,27 +1222,19 @@ func unmountSharedVolumeHostAfterFlush(m *sharedVolumeMount) error {
 			return fmt.Errorf("shared-volume host unmount: %w: %s", unmountErr, strings.TrimSpace(string(out)))
 		}
 	}
-	if m.FuseCmd != nil {
-		if err := killSharedVolumeProcess(m.FuseCmd); err != nil {
-			return err
-		}
-		// Wait above completed. Clear both the Cmd and its identity while the
-		// attachment lifecycle lock is held, so a second cleanup cannot Wait or
-		// signal a recycled PID/PGID.
-		m.FuseCmd = nil
-		m.FusePID, m.FuseStart = 0, 0
-	} else if err := stopRecordedSharedVolumeProcess(m.FusePID, m.FuseStart); err != nil {
+	if err := stopSharedVolumeFuse(m); err != nil {
 		return err
-	} else {
-		m.FusePID, m.FuseStart = 0, 0
 	}
+	if err := teardownSharedVolumeCacheQuota(m.HostMount); err != nil {
+		return err
+	}
+	releaseSharedVolumeCacheBudget(m.AttachmentID)
 	_ = os.Remove(m.ConfigPath)
 	_ = os.Remove(m.SocketPath)
 	_ = os.Remove(m.HostMount)
 	// The drain above proved there are no queued/in-progress/errored VFS writes.
 	// Only now may stale clean cache metadata be discarded; failed/unknown drains
 	// return before this point and retain it for a retry.
-	_ = os.RemoveAll(sharedVolumeCacheDir(m.HostMount))
 	return nil
 }
 
@@ -1030,14 +1423,18 @@ func stopSharedVolumeVirtiofsd(m *sharedVolumeMount) error {
 	pid, start := m.VirtiofsPID, m.VirtiofsStart
 	m.virtiofsProcMu.Unlock()
 	if cmd != nil && cmd.Process != nil {
-		_ = signalRecordedSharedVolumeProcessGroup(pid, start, syscall.SIGTERM)
+		if !signalRecordedSharedVolumeProcessGroup(pid, start, syscall.SIGTERM) {
+			_ = cmd.Process.Signal(syscall.SIGTERM)
+		}
 	}
 	select {
 	case <-m.virtiofsDone:
 		return nil
 	case <-time.After(500 * time.Millisecond):
 		if cmd != nil && cmd.Process != nil {
-			_ = signalRecordedSharedVolumeProcessGroup(pid, start, syscall.SIGKILL)
+			if !signalRecordedSharedVolumeProcessGroup(pid, start, syscall.SIGKILL) {
+				_ = cmd.Process.Signal(syscall.SIGKILL)
+			}
 		}
 		select {
 		case <-m.virtiofsDone:
@@ -1072,6 +1469,13 @@ func drainSharedVolumeWith(m *sharedVolumeMount, ops sharedVolumeDrainOps) error
 // upload queue drained first; only then can the vhost-user backend and FUSE
 // mount disappear.
 func drainSharedVolumeHost(m *sharedVolumeMount) error {
+	if err := recoverMissingSharedVolumeFuseForDrain(m); err != nil {
+		return err
+	}
+	m.cleanupPhase = "draining"
+	if err := writeSharedVolumeMeta(m); err != nil {
+		return fmt.Errorf("persist shared-volume drain phase: %w", err)
+	}
 	return drainSharedVolumeWith(m, sharedVolumeDrainOps{
 		flush: flushSharedVolumeHost, stop: stopSharedVolumeVirtiofsd, unmount: unmountSharedVolumeHostAfterFlush,
 	})
@@ -1085,6 +1489,25 @@ func reportSharedVolumeCleanupError(m *sharedVolumeMount, phase string, err erro
 	captureErr(err, "shared-volume-cleanup", map[string]string{"attachment": m.AttachmentID, "sandbox": m.SandboxID, "phase": phase})
 }
 
+// removeSharedVolumeAttachmentDir is reached only after the rclone RC drain
+// and cache-quota teardown have succeeded. Keeping a clean, metadata-less
+// attachment directory would both retain root-only logs forever and cause the
+// next process to conservatively reserve cache capacity for an attachment that
+// no longer exists.
+func removeSharedVolumeAttachmentDir(attachmentID string) error {
+	if err := validateSharedID("attachment_id", attachmentID); err != nil {
+		return err
+	}
+	lock := sharedVolumeMetadataLock(attachmentID)
+	lock.Lock()
+	defer lock.Unlock()
+	if err := os.RemoveAll(sharedVolumeAttachmentDir(attachmentID)); err != nil {
+		return fmt.Errorf("remove shared-volume attachment directory: %w", err)
+	}
+	releaseSharedVolumeCacheBudget(attachmentID)
+	return nil
+}
+
 // discardFailedSharedVolumeAttach has no guest-visible successful mount to
 // preserve, but still takes the same drain path. Keeping one rclone teardown
 // primitive makes it impossible for a future attach rollback to bypass the
@@ -1095,12 +1518,16 @@ func discardFailedSharedVolumeAttach(m *sharedVolumeMount) error {
 	}
 	if m.FuseCmd == nil && m.FusePID == 0 {
 		_ = stopSharedVolumeVirtiofsd(m)
+		if err := teardownSharedVolumeCacheQuota(m.HostMount); err != nil {
+			return fmt.Errorf("remove unmounted shared-volume cache quota: %w", err)
+		}
+		releaseSharedVolumeCacheBudget(m.AttachmentID)
 		_ = os.Remove(m.ConfigPath)
 		_ = os.Remove(m.SocketPath)
 		_ = os.Remove(m.HostMount)
 		clearActiveSharedVolume(m)
-		if err := os.Remove(sharedVolumeMetaPath(m.AttachmentID)); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("remove cleaned attach rollback metadata: %w", err)
+		if err := removeSharedVolumeAttachmentDir(m.AttachmentID); err != nil {
+			return fmt.Errorf("remove cleaned attach rollback state: %w", err)
 		}
 		return nil
 	}
@@ -1108,8 +1535,8 @@ func discardFailedSharedVolumeAttach(m *sharedVolumeMount) error {
 		return err
 	}
 	clearActiveSharedVolume(m)
-	if err := os.Remove(sharedVolumeMetaPath(m.AttachmentID)); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("remove cleaned attach rollback metadata: %w", err)
+	if err := removeSharedVolumeAttachmentDir(m.AttachmentID); err != nil {
+		return fmt.Errorf("remove cleaned attach rollback state: %w", err)
 	}
 	return nil
 }
@@ -1225,6 +1652,15 @@ func attachSharedVolume(attachmentID, volumeID, orgID, sandboxID, mountPath, sub
 	if occupied {
 		return nil, fmt.Errorf("mount_path %s is already mounted in the sandbox", mountPath)
 	}
+	if err := reserveSharedVolumeCacheBudget(attachmentID); err != nil {
+		return nil, err
+	}
+	cacheBudgetHeld := true
+	defer func() {
+		if cacheBudgetHeld {
+			releaseSharedVolumeCacheBudget(attachmentID)
+		}
+	}()
 
 	base := sharedVolumeAttachmentDir(attachmentID)
 	hostMount := filepath.Join(base, "mount")
@@ -1236,7 +1672,7 @@ func attachSharedVolume(attachmentID, volumeID, orgID, sandboxID, mountPath, sub
 	if err := writeSharedVolumeRcloneConfig(configPath, c); err != nil {
 		return nil, fmt.Errorf("write shared-volume credential config: %w", err)
 	}
-	m := &sharedVolumeMount{AttachmentID: attachmentID, VolumeID: volumeID, OrgID: orgID, SandboxID: sandboxID, MountPath: mountPath, Subpath: subpath, Mode: mode, Tag: sharedVolumeTag(attachmentID), Source: sharedVolumeSource(c, orgID, volumeID, subpath), HostMount: hostMount, ConfigPath: configPath, SocketPath: socketPath, Epoch: epoch, cleanupRequired: true}
+	m := &sharedVolumeMount{AttachmentID: attachmentID, VolumeID: volumeID, OrgID: orgID, SandboxID: sandboxID, MountPath: mountPath, Subpath: subpath, Mode: mode, Tag: sharedVolumeTag(attachmentID), Source: sharedVolumeSource(c, orgID, volumeID, subpath), HostMount: hostMount, ConfigPath: configPath, SocketPath: socketPath, Epoch: epoch, cleanupRequired: true, cleanupPhase: "assembling"}
 	// Persist the credential-free cleanup record and attachment owner BEFORE a
 	// child is spawned. Every later failure can now be retried by recovery; it
 	// cannot strand a root-only rclone config/process outside all ownership.
@@ -1245,8 +1681,7 @@ func attachSharedVolume(attachmentID, volumeID, orgID, sandboxID, mountPath, sub
 		return nil, fmt.Errorf("persist shared-volume assembling metadata: %w", err)
 	}
 	publishSharedVolume(m)
-	m.FuseCmd, m.RCAddr, err = startSharedVolumeFuse(c, m.Source, hostMount, configPath, mode == "ro")
-	if err != nil {
+	if err := startSharedVolumeFuse(m, c, m.Source, hostMount, configPath, mode == "ro", false); err != nil {
 		rollbackSharedVolumeAttach(m, "rclone start rollback")
 		return nil, err
 	}
@@ -1254,7 +1689,21 @@ func attachSharedVolume(attachmentID, volumeID, orgID, sandboxID, mountPath, sub
 		rollbackSharedVolumeAttach(m, "shutdown attach rollback")
 		return nil, fmt.Errorf("host-agent is shutting down; shared-volume attachment %s was not published", attachmentID)
 	}
+	m.fuseProcMu.Lock()
 	m.FusePID, m.FuseStart = sharedVolumeCmdIdentity(m.FuseCmd)
+	m.fuseProcMu.Unlock()
+	if m.FusePID <= 0 || m.FuseStart == 0 {
+		rollbackSharedVolumeAttach(m, "rclone identity unavailable rollback")
+		return nil, fmt.Errorf("shared-volume rclone process identity is unavailable; refusing publication")
+	}
+	identityCtx, identityCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	identityErr := verifySharedVolumeRCIdentity(identityCtx, m)
+	identityCancel()
+	if identityErr != nil {
+		rollbackSharedVolumeAttach(m, "rclone RC identity rollback")
+		return nil, fmt.Errorf("verify shared-volume rclone RC identity: %w", identityErr)
+	}
+	m.cleanupPhase = "rclone-ready"
 	if err := writeSharedVolumeMeta(m); err != nil {
 		rollbackSharedVolumeAttach(m, "rclone identity persistence rollback")
 		return nil, fmt.Errorf("persist shared-volume rclone identity: %w", err)
@@ -1265,17 +1714,24 @@ func attachSharedVolume(attachmentID, volumeID, orgID, sandboxID, mountPath, sub
 		return nil, err
 	}
 	m.VirtiofsPID, m.VirtiofsStart = sharedVolumeCmdIdentity(m.VirtiofsCmd)
+	// Install the sole Wait owner before rejecting an unavailable identity: the
+	// rollback can signal and await it without ever racing Cmd.Wait.
+	startSharedVolumeVirtiofsdSupervisor(m, cpu, ramMb)
+	if m.VirtiofsPID <= 0 || m.VirtiofsStart == 0 {
+		rollbackSharedVolumeAttach(m, "virtiofsd identity unavailable rollback")
+		return nil, fmt.Errorf("shared-volume virtiofsd process identity is unavailable; refusing publication")
+	}
+	m.cleanupPhase = "virtiofsd-ready"
 	if err := writeSharedVolumeMeta(m); err != nil {
 		rollbackSharedVolumeAttach(m, "virtiofsd identity persistence rollback")
 		return nil, fmt.Errorf("persist shared-volume virtiofsd identity: %w", err)
 	}
-	// Start the sole Wait owner before add-fs. It waits for atomic publication,
-	// so an early virtiofsd exit cannot fall into the old attach→publish→watcher
-	// hole where teardown raced an unowned child and left a zombie/EIO backend.
-	startSharedVolumeVirtiofsdSupervisor(m, cpu, ramMb)
+	// The supervisor waits for atomic publication, so an early exit cannot race
+	// an unowned child during add-fs/guest mount.
 	// add-fs can succeed while ch-remote times out. Persist its cleanup intent
 	// before issuing it so that ambiguous replies never orphan a hotplug device.
 	m.deviceMayExist = true
+	m.cleanupPhase = "device-add-pending"
 	if err := writeSharedVolumeMeta(m); err != nil {
 		rollbackSharedVolumeAttach(m, "add-fs intent persistence rollback")
 		return nil, fmt.Errorf("persist shared-volume add-fs intent: %w", err)
@@ -1288,6 +1744,7 @@ func attachSharedVolume(attachmentID, volumeID, orgID, sandboxID, mountPath, sub
 	// record before issuing it so a crash/timeout takes the guest+CH cleanup
 	// path rather than silently treating a writable mount as pre-guest state.
 	m.guestMountMayExist = true
+	m.cleanupPhase = "guest-mount-pending"
 	if err := writeSharedVolumeMeta(m); err != nil {
 		rollbackSharedVolumeAttach(m, "guest mount intent persistence rollback")
 		return nil, fmt.Errorf("persist shared-volume guest mount intent: %w", err)
@@ -1320,6 +1777,7 @@ func attachSharedVolume(attachmentID, volumeID, orgID, sandboxID, mountPath, sub
 		return nil, fmt.Errorf("sandbox restarted while shared volume was attaching")
 	}
 	m.cleanupRequired = false
+	m.cleanupPhase = "attached"
 	if err := writeSharedVolumeMeta(m); err != nil {
 		vmsMu.Unlock()
 		// The last durable record still says cleanup_required, so preserve it
@@ -1336,6 +1794,7 @@ func attachSharedVolume(attachmentID, volumeID, orgID, sandboxID, mountPath, sub
 	publishSharedVolume(m)
 	m.publishOnce.Do(func() { close(m.published) })
 	vmsMu.Unlock()
+	cacheBudgetHeld = false
 	log.Printf("[host-agent] shared-volume attachment %s mounted for sandbox %s at %s (%s)", attachmentID, sandboxID, mountPath, mode)
 	return m, nil
 }
@@ -1427,11 +1886,24 @@ func detachSharedVolumeMountLocked(m *sharedVolumeMount, guestLive bool) error {
 		if rm, ok := r.(map[string]any); ok && exitCodeOf(rm) != 0 {
 			return fmt.Errorf("guest shared-volume unmount failed (exit=%d): %s", exitCodeOf(rm), strings.TrimSpace(asString(rm["stderr"])))
 		}
+		// From this point the guest no longer has the mount, even if the
+		// following remove-device or rclone drain fails. Keep that fact in the
+		// in-memory lifecycle so pause rollback can re-add the still-running
+		// backend instead of unregistering it and silently losing the mount.
+		m.guestDetached = true
+		m.guestMountMayExist = false
+		m.cleanupPhase = "guest-unmounted"
+		if err := writeSharedVolumeMeta(m); err != nil {
+			return fmt.Errorf("persist shared-volume guest-unmounted state: %w", err)
+		}
 		if err := chRemoveSharedFS(apiSock, m); err != nil {
 			return fmt.Errorf("shared-volume remove-fs: %w", err)
 		}
-		m.guestDetached = true
 		m.deviceMayExist = false
+		m.cleanupPhase = "device-removed"
+		if err := writeSharedVolumeMeta(m); err != nil {
+			return fmt.Errorf("persist shared-volume device-removed state: %w", err)
+		}
 	}
 	if guestLive && m.deviceMayExist {
 		vmsMu.Lock()
@@ -1455,6 +1927,116 @@ func detachSharedVolumeMountLocked(m *sharedVolumeMount, guestLive bool) error {
 		return err
 	}
 	m.drained = true
+	m.cleanupPhase = "drained"
+	if err := writeSharedVolumeMeta(m); err != nil {
+		return fmt.Errorf("persist shared-volume drained phase: %w", err)
+	}
+	return nil
+}
+
+// restoreSharedVolumeAfterFailedPause repairs the only dangerous partial
+// quiesce shape: guest unmount/remove-device completed, but the host rclone
+// drain failed and therefore intentionally left the FUSE + virtiofsd backends
+// alive. Re-add the same live backend rather than terminating a dirty cache or
+// leaving the control plane believing an attached guest mount still exists.
+func restoreSharedVolumeAfterFailedPause(m *sharedVolumeMount) error {
+	if m == nil {
+		return nil
+	}
+	attachmentLock := sharedVolumeAttachmentLock(m.AttachmentID)
+	attachmentLock.Lock()
+	defer attachmentLock.Unlock()
+	m.cleanupMu.Lock()
+	defer m.cleanupMu.Unlock()
+	if !m.guestDetached {
+		return nil
+	}
+	fail := func(operation string, cause error) error {
+		m.cleanupPhase = "pause-rollback-failed"
+		if metaErr := writeSharedVolumeMeta(m); metaErr != nil {
+			return fmt.Errorf("shared-volume attachment %s pause rollback %s: %w; also failed to persist degraded state: %v", m.AttachmentID, operation, cause, metaErr)
+		}
+		return fmt.Errorf("shared-volume attachment %s pause rollback %s: %w; attachment remains guest-detached and degraded", m.AttachmentID, operation, cause)
+	}
+	if m.drained {
+		return fail("after complete drain", fmt.Errorf("fresh reattach is required"))
+	}
+	vmsMu.Lock()
+	v := vms[m.SandboxID]
+	apiSock := ""
+	if v != nil && v.epoch == m.Epoch && v.sharedVolumes[m.AttachmentID] == m {
+		apiSock = v.apiSock
+	}
+	vmsMu.Unlock()
+	if apiSock == "" {
+		return fail("lost VM ownership", fmt.Errorf("original sandbox epoch is not live"))
+	}
+	if fstype, err := mountFstype(m.HostMount); err != nil || fstype == "" {
+		return fail("live rclone check", fmt.Errorf("no rclone mount"))
+	}
+	identityCtx, identityCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	identityErr := verifySharedVolumeRCIdentity(identityCtx, m)
+	identityCancel()
+	if identityErr != nil {
+		return fail("rclone identity check", identityErr)
+	}
+	m.virtiofsProcMu.Lock()
+	vfsPID, vfsStart := m.VirtiofsPID, m.VirtiofsStart
+	m.virtiofsProcMu.Unlock()
+	if !sharedVolumeRecordedProcessAlive(vfsPID, vfsStart) {
+		return fail("live virtiofsd check", fmt.Errorf("no live virtiofsd backend"))
+	}
+	// The remove-device reply may have been lost. Establish an absent device
+	// before hot-adding the existing socket so an old tag cannot collide.
+	if m.deviceMayExist {
+		// If remove-device itself returned an ambiguous error, the old device may
+		// still be live. Prefer restoring the just-unmounted guest directly before
+		// touching that known-good backend; this avoids turning a transient CH API
+		// failure into an unnecessary CP-attached/guest-detached degraded state.
+		script := "mkdir -p -- " + shellQuote(m.MountPath) + " && mount -t virtiofs " + shellQuote(m.Tag) + " " + shellQuote(m.MountPath)
+		if m.Mode == "ro" {
+			script = "mkdir -p -- " + shellQuote(m.MountPath) + " && mount -t virtiofs -o ro " + shellQuote(m.Tag) + " " + shellQuote(m.MountPath)
+		}
+		if r, err := guestExec(m.SandboxID, []string{"sh", "-c", script}, 15*time.Second); err == nil {
+			if rm, ok := r.(map[string]any); ok && exitCodeOf(rm) == 0 {
+				m.guestDetached = false
+				m.cleanupPhase = "attached"
+				if err := writeSharedVolumeMeta(m); err != nil {
+					return fail("persist direct guest remount", err)
+				}
+				return nil
+			}
+		}
+		if err := chRemoveSharedFS(apiSock, m); err != nil {
+			return fail("remove stale device", err)
+		}
+		m.deviceMayExist = false
+	}
+	m.deviceMayExist = true
+	m.guestMountMayExist = true
+	m.cleanupPhase = "pause-rollback-device-add-pending"
+	if err := writeSharedVolumeMeta(m); err != nil {
+		return fail("persist device-add intent", err)
+	}
+	if out, err := chRemoteCtx(apiSock, 15*time.Second, "add-fs", sharedVolumeAddFSArg(m)); err != nil {
+		return fail("add-fs", fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out))))
+	}
+	script := "mkdir -p -- " + shellQuote(m.MountPath) + " && mount -t virtiofs " + shellQuote(m.Tag) + " " + shellQuote(m.MountPath)
+	if m.Mode == "ro" {
+		script = "mkdir -p -- " + shellQuote(m.MountPath) + " && mount -t virtiofs -o ro " + shellQuote(m.Tag) + " " + shellQuote(m.MountPath)
+	}
+	r, err := guestExec(m.SandboxID, []string{"sh", "-c", script}, 15*time.Second)
+	if err != nil {
+		return fail("guest mount", err)
+	}
+	if rm, ok := r.(map[string]any); ok && exitCodeOf(rm) != 0 {
+		return fail("guest mount", fmt.Errorf("exit=%d: %s", exitCodeOf(rm), strings.TrimSpace(asString(rm["stderr"]))))
+	}
+	m.guestDetached = false
+	m.cleanupPhase = "attached"
+	if err := writeSharedVolumeMeta(m); err != nil {
+		return fail("persist completion", err)
+	}
 	return nil
 }
 
@@ -1521,8 +2103,8 @@ func detachSharedVolume(attachmentID, sandboxID, mountPath string) error {
 			reportSharedVolumeCleanupError(stale, "explicit detach retry", err)
 			return err
 		}
-		if removeErr := os.Remove(sharedVolumeMetaPath(attachmentID)); removeErr != nil && !os.IsNotExist(removeErr) {
-			return fmt.Errorf("remove shared-volume attachment metadata: %w", removeErr)
+		if removeErr := removeSharedVolumeAttachmentDir(attachmentID); removeErr != nil {
+			return removeErr
 		}
 		return nil
 	} // idempotent command delivery
@@ -1545,8 +2127,8 @@ func detachSharedVolume(attachmentID, sandboxID, mountPath string) error {
 		return err
 	}
 	unregisterSharedVolume(m)
-	if removeErr := os.Remove(sharedVolumeMetaPath(attachmentID)); removeErr != nil && !os.IsNotExist(removeErr) {
-		return fmt.Errorf("remove shared-volume attachment metadata: %w", removeErr)
+	if removeErr := removeSharedVolumeAttachmentDir(attachmentID); removeErr != nil {
+		return removeErr
 	}
 	return nil
 }
@@ -1590,9 +2172,10 @@ func quiesceSharedVolumesForPause(sandboxID string, v *vmEntry) error {
 		}
 		err := detachSharedVolumeMount(m, true)
 		if err != nil {
-			if sharedVolumeGuestWasDetached(m) {
-				unregisterSharedVolume(m)
-			}
+			// Keep a partially-detached mount registered. Its live rclone and
+			// virtiofsd are the only safe rollback backend while a VFS drain has
+			// failed; unregistering here made recovery skip it and left a running
+			// sandbox with its control-plane attachment but no guest mount.
 			releaseSharedVolumePending(m.AttachmentID)
 			return fmt.Errorf("shared-volume attachment %s pause quiesce: %w", m.AttachmentID, err)
 		}
@@ -1602,12 +2185,43 @@ func quiesceSharedVolumesForPause(sandboxID string, v *vmEntry) error {
 	return nil
 }
 
-func reattachQuiescedSharedVolumes(sandboxID string, v *vmEntry, phase string) {
+func reattachQuiescedSharedVolumes(sandboxID string, v *vmEntry, phase string) error {
 	if v == nil {
-		return
+		return nil
 	}
 	log.Printf("[host-agent] sandbox %s: %s; reattaching quiesced shared volumes", sandboxID, phase)
-	recoverSharedVolumesForSandbox(sandboxID)
+	// A failed drain leaves its FUSE and virtiofsd intentionally alive. Restore
+	// those partial entries first; recoverSharedVolumesForSandbox handles the
+	// fully drained/unregistered entries with a fresh session afterwards.
+	vmsMu.Lock()
+	current := vms[sandboxID]
+	candidates := make([]*sharedVolumeMount, 0)
+	if current == v && current.epoch == v.epoch {
+		for _, m := range current.sharedVolumes {
+			candidates = append(candidates, m)
+		}
+	}
+	vmsMu.Unlock()
+	partial := make([]*sharedVolumeMount, 0, len(candidates))
+	for _, m := range candidates {
+		if sharedVolumeGuestWasDetached(m) {
+			partial = append(partial, m)
+		}
+	}
+	var rollbackErr error
+	for _, m := range partial {
+		if err := restoreSharedVolumeAfterFailedPause(m); err != nil {
+			reportSharedVolumeCleanupError(m, "pause rollback guest remount", err)
+			rollbackErr = fmt.Errorf("attachment %s remains degraded after pause rollback: %w", m.AttachmentID, err)
+		}
+	}
+	if err := recoverSharedVolumesForSandbox(sandboxID); err != nil {
+		if rollbackErr != nil {
+			return fmt.Errorf("%v; fresh reattach: %w", rollbackErr, err)
+		}
+		return err
+	}
+	return rollbackErr
 }
 
 // recoverSharedVolumes replays persisted attachment metadata after VM recovery.
@@ -1653,7 +2267,7 @@ func retrySharedVolumeCleanupDebt() {
 			continue
 		}
 		clearActiveSharedVolume(m)
-		if err := os.RemoveAll(filepath.Join(root, entry.Name())); err != nil {
+		if err := removeSharedVolumeAttachmentDir(meta.AttachmentID); err != nil {
 			log.Printf("[host-agent] shared-volume cleanup debt: remove %s: %v", meta.AttachmentID, err)
 		}
 		releaseSharedVolumePending(meta.AttachmentID)
@@ -1745,7 +2359,7 @@ func recoverSharedVolumesForSandbox(sandboxID string) error {
 				continue
 			}
 			clearActiveSharedVolume(debt)
-			if err := os.RemoveAll(filepath.Join(root, entry.Name())); err != nil {
+			if err := removeSharedVolumeAttachmentDir(meta.AttachmentID); err != nil {
 				log.Printf("[host-agent] shared-volume recovery: remove cleaned attach debt %s: %v", meta.AttachmentID, err)
 			}
 			releaseSharedVolumePending(meta.AttachmentID)
@@ -1782,7 +2396,8 @@ func sharedVolumeMountFromMeta(meta sharedVolumeAttachmentMeta, attachmentDir, j
 		SocketPath: filepath.Join(jailDir, "shared-volume-"+sharedVolumeTag(meta.AttachmentID)+".sock"), Epoch: epoch,
 		FusePID: meta.FusePID, FuseStart: meta.FuseStart, VirtiofsPID: meta.VirtiofsPID, VirtiofsStart: meta.VirtiofsStart,
 		RCAddr:          meta.RCAddr,
-		cleanupRequired: meta.CleanupRequired, deviceMayExist: meta.DeviceMayExist, guestMountMayExist: meta.GuestMountMayExist,
+		cleanupRequired: meta.CleanupRequired, cleanupPhase: meta.CleanupPhase,
+		deviceMayExist: meta.DeviceMayExist, guestMountMayExist: meta.GuestMountMayExist,
 	}
 }
 
@@ -1819,6 +2434,15 @@ func cleanupSharedVolumesForSandboxFromDisk(sandboxID, phase string) {
 			continue
 		}
 		clearActiveSharedVolume(m)
+		if strings.Contains(phase, "stale") {
+			// This path has the control-plane proof that the sandbox no longer
+			// belongs on this host. A clean drain without removing the attachment
+			// directory left root-only config/cache debt forever and made the
+			// periodic cleanup reaper mistake it for an intentional stopped mount.
+			if err := removeSharedVolumeAttachmentDir(meta.AttachmentID); err != nil {
+				reportSharedVolumeCleanupError(m, phase+" remove attachment directory", err)
+			}
+		}
 		releaseSharedVolumePending(meta.AttachmentID)
 	}
 }
@@ -1930,11 +2554,94 @@ func removeSharedVolumeMetadataForSandbox(sandboxID string) error {
 			continue
 		}
 		clearActiveSharedVolume(stale)
-		if err := os.RemoveAll(filepath.Join(root, entry.Name())); err != nil {
+		if err := removeSharedVolumeAttachmentDir(meta.AttachmentID); err != nil {
 			log.Printf("[host-agent] sandbox.delete %s: remove shared-volume attachment %s: %v", sandboxID, entry.Name(), err)
 			cleanupErr = fmt.Errorf("remove shared-volume attachment %s: %w", meta.AttachmentID, err)
 		}
 		releaseSharedVolumePending(meta.AttachmentID)
 	}
 	return cleanupErr
+}
+
+// cleanupSupersededSharedVolumeAttachments retires host-only attachment
+// records whose IDs were replaced by restore admission. A restored sandbox must
+// never replay an old attachment.json merely because its stale local record
+// survived stopVM's normal mount teardown. The caller must first prove that the
+// old VMM is gone; then each record drains before its config/cache directory is
+// removed. Any uncertainty is returned to the restore command, leaving durable
+// cleanup debt instead of deleting a potentially dirty cache.
+func cleanupSupersededSharedVolumeAttachments(sandboxID string, attachmentIDs []string) error {
+	if len(attachmentIDs) == 0 {
+		return nil
+	}
+	if len(attachmentIDs) > maxSupersededSharedVolumeAttachments {
+		return fmt.Errorf("restore supplied %d superseded shared-volume attachments (limit %d)", len(attachmentIDs), maxSupersededSharedVolumeAttachments)
+	}
+	vmsMu.Lock()
+	live := vms[sandboxID]
+	vmsMu.Unlock()
+	if live != nil || findCHPidForSock(filepath.Join(dataRoot, "vms", sandboxID, "api.sock")) > 0 {
+		return fmt.Errorf("cannot retire superseded shared-volume attachments while sandbox %s may still be running", sandboxID)
+	}
+
+	seen := make(map[string]struct{}, len(attachmentIDs))
+	var wg sync.WaitGroup
+	errCh := make(chan error, len(attachmentIDs))
+	for _, attachmentID := range attachmentIDs {
+		if err := validateSharedID("attachment_id", attachmentID); err != nil {
+			return err
+		}
+		if _, duplicate := seen[attachmentID]; duplicate {
+			continue
+		}
+		seen[attachmentID] = struct{}{}
+		attachmentID := attachmentID
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := cleanupSupersededSharedVolumeAttachment(sandboxID, attachmentID); err != nil {
+				errCh <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	var failures []string
+	for err := range errCh {
+		failures = append(failures, err.Error())
+	}
+	if len(failures) != 0 {
+		return fmt.Errorf("superseded shared-volume cleanup failed: %s", strings.Join(failures, "; "))
+	}
+	return nil
+}
+
+func cleanupSupersededSharedVolumeAttachment(sandboxID, attachmentID string) error {
+	if !claimSharedVolumePending(attachmentID) {
+		return fmt.Errorf("attachment %s is already changing", attachmentID)
+	}
+	defer releaseSharedVolumePending(attachmentID)
+	meta, err := readSharedVolumeMeta(sharedVolumeMetaPath(attachmentID))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read attachment %s metadata: %w", attachmentID, err)
+	}
+	if meta.SandboxID != sandboxID {
+		return fmt.Errorf("attachment %s belongs to sandbox %s, not restore sandbox %s", attachmentID, meta.SandboxID, sandboxID)
+	}
+	m := sharedVolumeMountFromMeta(meta, sharedVolumeAttachmentDir(attachmentID), filepath.Join(dataRoot, "vms", sandboxID), 0)
+	if owner, active := activeSharedVolume(attachmentID); active && owner.sandboxID == sandboxID {
+		m = owner.mount
+	}
+	if err := detachSharedVolumeMount(m, false); err != nil {
+		reportSharedVolumeCleanupError(m, "restore superseded attachment", err)
+		return fmt.Errorf("attachment %s: %w", attachmentID, err)
+	}
+	clearActiveSharedVolume(m)
+	if err := removeSharedVolumeAttachmentDir(attachmentID); err != nil {
+		return fmt.Errorf("attachment %s: %w", attachmentID, err)
+	}
+	return nil
 }

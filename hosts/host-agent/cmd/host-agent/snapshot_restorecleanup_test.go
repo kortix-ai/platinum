@@ -67,7 +67,7 @@ func TestRestoreVMNonCloneCleansUpOnError(t *testing.T) {
 	teardownTAP(tap)
 	releaseIP(ipOct)
 
-	_, err := restoreVM(sbx, snap, 3, false, "", "/nonexistent-kernel", "/nonexistent-rootfs", nil)
+	_, err := restoreVM(sbx, snap, 3, false, "", "/nonexistent-kernel", "/nonexistent-rootfs", nil, nil)
 	if err == nil {
 		teardownTAP(tap)
 		releaseIP(ipOct)

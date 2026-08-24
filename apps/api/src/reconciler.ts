@@ -30,7 +30,7 @@
 // Reserved control-loop pool: the reconciler is the loop whose delay turns a
 // request flood into 'hosts lost'. It must never queue behind request traffic.
 import { dbControl as db } from './db/client';
-import { sandboxes, hostCommands, volumes, volumeAttachments, hosts, auditEvents, sandboxReplicas } from './db/schema';
+import { sandboxes, hostCommands, volumes, volumeAttachments, volumeSnapshots, hosts, auditEvents, sandboxReplicas } from './db/schema';
 import { sql, eq, and, type SQL } from 'drizzle-orm';
 import { regionScope } from './regionSql';
 import { myDatacenters, normalizeToPublicRegion } from './regions';
@@ -689,6 +689,71 @@ export async function reconcileSharedVolumeAttachments(): Promise<void> {
   }
   const reconciledTotal = total + localTerminal.length;
   if (reconciledTotal) console.log(`[reconciler] reconciled ${reconciledTotal} volume attachment(s)`);
+}
+
+/**
+ * Make interrupted snapshot operations observable without guessing that a
+ * partial multi-object restore is safe. Create can fail closed and release the
+ * live-data barrier; restore/delete retain it for an exact idempotent retry.
+ */
+export async function reconcileSharedVolumeSnapshotOperations(): Promise<void> {
+  const stale = await db.execute(sql`
+    SELECT id, snapshot_operation, snapshot_operation_id
+      FROM ${volumes}
+     WHERE type = 'shared'
+       AND deleted_at IS NULL
+       AND snapshotting_at < NOW() - INTERVAL '5 minutes'
+       AND snapshot_operation IS NOT NULL
+       AND snapshot_operation_id IS NOT NULL
+       AND snapshot_operation_error IS NULL
+     ORDER BY snapshotting_at
+     LIMIT 100
+  `) as Array<{ id: string; snapshot_operation: 'create' | 'restore' | 'delete'; snapshot_operation_id: string }>;
+
+  for (const candidate of stale) {
+    await db.transaction(async (tx) => {
+      const rows = await tx.execute(sql`
+        SELECT snapshot_operation, snapshot_operation_id, snapshot_operation_error
+          FROM ${volumes}
+         WHERE id = ${candidate.id}
+           AND snapshotting_at < NOW() - INTERVAL '5 minutes'
+         FOR UPDATE
+      `) as Array<{
+        snapshot_operation: 'create' | 'restore' | 'delete' | null;
+        snapshot_operation_id: string | null;
+        snapshot_operation_error: string | null;
+      }>;
+      const row = rows[0];
+      if (!row || row.snapshot_operation_error !== null
+        || row.snapshot_operation !== candidate.snapshot_operation
+        || row.snapshot_operation_id !== candidate.snapshot_operation_id) return;
+
+      if (row.snapshot_operation === 'create') {
+        await tx.update(volumeSnapshots).set({
+          state: 'failed',
+          error: 'snapshot creation interrupted; create a new snapshot',
+        }).where(and(
+          eq(volumeSnapshots.id, row.snapshot_operation_id),
+          eq(volumeSnapshots.volumeId, candidate.id),
+          eq(volumeSnapshots.state, 'creating'),
+        ));
+        await tx.update(volumes).set({
+          snapshottingAt: null,
+          snapshotOperation: null,
+          snapshotOperationId: null,
+          snapshotOperationError: null,
+        }).where(eq(volumes.id, candidate.id));
+        return;
+      }
+
+      const operation = row.snapshot_operation === 'restore' ? 'restore' : 'deletion';
+      await tx.update(volumes).set({
+        snapshotOperationError: `${operation} interrupted; retry this exact snapshot before writing`,
+        snapshottingAt: new Date(),
+      }).where(eq(volumes.id, candidate.id));
+    });
+  }
+  if (stale.length) console.warn(`[reconciler] reconciled ${stale.length} interrupted shared-volume snapshot operation(s)`);
 }
 
 export function startReconciler(): void {
@@ -1818,6 +1883,11 @@ async function cycle(): Promise<void> {
   // so command completion—not request timing—is the authority for attachment
   // state. This also releases a retry lease only after a definitive failure.
   await reconcileSharedVolumeAttachments();
+
+  // A CP process can disappear after admitting a multi-object generation
+  // operation. Recover the admission state without ever declaring a partial
+  // restore consistent or writable.
+  await reconcileSharedVolumeSnapshotOperations();
 
   // 3.4) Detach volumes whose attached-to sandbox is dead (deleted /
   // failed-start). hosts.ts's complete handler should do this on the

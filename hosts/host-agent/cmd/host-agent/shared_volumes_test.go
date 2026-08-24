@@ -49,8 +49,8 @@ func TestSharedVolumeDrainLifecycleNeverSignalsWaitedChild(t *testing.T) {
 		}
 	}
 	unmount := funcBody(t, srcOf(t, "shared_volumes.go"), "func unmountSharedVolumeHostAfterFlush(")
-	if !strings.Contains(unmount, "m.FuseCmd = nil") || !strings.Contains(unmount, "m.FusePID, m.FuseStart = 0, 0") {
-		t.Fatal("rclone Cmd/identity must be cleared after its sole Wait")
+	if !strings.Contains(unmount, "stopSharedVolumeFuse(m)") {
+		t.Fatal("host unmount must route rclone shutdown through its sole waiter")
 	}
 	supervisor := funcBody(t, srcOf(t, "shared_volumes.go"), "func superviseSharedVolumeVirtiofsd(")
 	if !strings.Contains(supervisor, "m.VirtiofsCmd = nil") {
@@ -59,6 +59,49 @@ func TestSharedVolumeDrainLifecycleNeverSignalsWaitedChild(t *testing.T) {
 	signal := funcBody(t, srcOf(t, "shared_volumes.go"), "func signalRecordedSharedVolumeProcessGroup(")
 	if !strings.Contains(signal, "sharedVolumeRecordedProcessAlive") || !strings.Contains(signal, "syscall.Kill(-pid, sig)") {
 		t.Fatal("raw shared-volume PGID signals must verify PID start ticks first")
+	}
+}
+
+func TestSharedVolumeRcloneHasOneWaitOwnerFromProcessStart(t *testing.T) {
+	src := srcOf(t, "shared_volumes.go")
+	start := funcBody(t, src, "func startSharedVolumeFuse(")
+	adopt := strings.Index(start, "m.FuseCmd, m.RCAddr = cmd, rcAddr")
+	waiter := strings.Index(start, "startSharedVolumeFuseWaiter(m)")
+	probe := strings.Index(start, "deadline := time.Now().Add(sharedVolumeMountTimeout)")
+	if adopt < 0 || waiter < 0 || probe < 0 || adopt > waiter || waiter > probe {
+		t.Fatal("rclone must be attached to its mount record and sole waiter before readiness can fail")
+	}
+	if strings.Contains(start, "cmd.Wait()") {
+		t.Fatal("readiness retry must not create a second rclone Wait owner")
+	}
+	wait := funcBody(t, src, "func startSharedVolumeFuseWaiter(")
+	if strings.Count(wait, "cmd.Wait()") != 1 || !strings.Contains(wait, "close(done)") {
+		t.Fatal("adopted rclone must have exactly one done-channel Wait owner")
+	}
+	stop := funcBody(t, src, "func stopSharedVolumeFuse(")
+	if strings.Contains(stop, "cmd.Wait()") || !strings.Contains(stop, "case <-done:") {
+		t.Fatal("rclone cleanup retries must await fuseDone instead of calling Wait again")
+	}
+}
+
+func TestSharedVolumeRejectsUnverifiableChildrenBeforePublication(t *testing.T) {
+	attach := funcBody(t, srcOf(t, "shared_volumes.go"), "func attachSharedVolume(")
+	for _, want := range []string{
+		"m.FusePID <= 0 || m.FuseStart == 0",
+		"rclone process identity is unavailable; refusing publication",
+		"m.VirtiofsPID <= 0 || m.VirtiofsStart == 0",
+		"virtiofsd process identity is unavailable; refusing publication",
+		"rollbackSharedVolumeAttach",
+	} {
+		if !strings.Contains(attach, want) {
+			t.Fatalf("attach lost child-identity fail-closed invariant %q", want)
+		}
+	}
+	publication := strings.Index(attach, "live.sharedVolumes[attachmentID] = m")
+	virtioIdentity := strings.Index(attach, "virtiofsd process identity is unavailable; refusing publication")
+	rcloneIdentity := strings.Index(attach, "rclone process identity is unavailable; refusing publication")
+	if publication < 0 || virtioIdentity < 0 || rcloneIdentity < 0 || virtioIdentity > publication || rcloneIdentity > publication {
+		t.Fatal("an unverifiable rclone or virtiofsd child can reach shared-volume publication")
 	}
 }
 
@@ -136,8 +179,92 @@ func TestSharedVolumeMissingMountWithCacheFailsClosed(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(sharedVolumeCacheDir(m.HostMount), "unknown-writeback"), []byte("dirty"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if retained, err := sharedVolumeCacheRetained(m); err != nil || !retained {
+		t.Fatalf("visible cache was not retained: retained=%v err=%v", retained, err)
+	}
 	if err := flushSharedVolumeHost(m); err == nil || !strings.Contains(err.Error(), "cache") {
 		t.Fatalf("missing mount with local cache passed as clean: %v", err)
+	}
+}
+
+func TestSharedVolumeUnmountedCacheImageIsRecoveryDebt(t *testing.T) {
+	dir := t.TempDir()
+	m := &sharedVolumeMount{AttachmentID: "att_cache_image", HostMount: filepath.Join(dir, "mount")}
+	if err := os.WriteFile(sharedVolumeCacheImage(m.HostMount), []byte("retained-loopback-cache"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if retained, err := sharedVolumeCacheRetained(m); err != nil || !retained {
+		t.Fatalf("unmounted cache image was incorrectly treated as clean: retained=%v err=%v", retained, err)
+	}
+	recover := funcBody(t, srcOf(t, "shared_volumes.go"), "func recoverMissingSharedVolumeFuseForDrain(")
+	for _, want := range []string{"sharedVolumeCacheRetained(m)", "startSharedVolumeFuse(m,", "verifySharedVolumeRCIdentity", "recovery-rclone-ready"} {
+		if !strings.Contains(recover, want) {
+			t.Fatalf("retained cache recovery lost %q", want)
+		}
+	}
+}
+
+func TestSharedVolumeCacheAdmissionReservesHardQuotaAndFreeFloor(t *testing.T) {
+	prevAvailable := sharedVolumeAvailableBytes
+	sharedVolumeCacheQuotaMu.Lock()
+	prevReservations := sharedVolumeCacheReservations
+	prevInitialized := sharedVolumeCacheReservationsInitialized
+	sharedVolumeCacheReservations = map[string]bool{}
+	sharedVolumeCacheReservationsInitialized = true
+	sharedVolumeCacheQuotaMu.Unlock()
+	t.Cleanup(func() {
+		sharedVolumeCacheQuotaMu.Lock()
+		sharedVolumeCacheReservations = prevReservations
+		sharedVolumeCacheReservationsInitialized = prevInitialized
+		sharedVolumeCacheQuotaMu.Unlock()
+		sharedVolumeAvailableBytes = prevAvailable
+	})
+	sharedVolumeAvailableBytes = func(string) (int64, error) {
+		return sharedVolumeCacheMinFreeBytes + sharedVolumeCacheQuotaBytes, nil
+	}
+	if err := reserveSharedVolumeCacheBudget("att_quota_one"); err != nil {
+		t.Fatalf("first full quota reservation rejected: %v", err)
+	}
+	if err := reserveSharedVolumeCacheBudget("att_quota_two"); err == nil || !strings.Contains(err.Error(), "admission denied") {
+		t.Fatalf("second attachment was admitted without another full quota plus free floor: %v", err)
+	}
+	releaseSharedVolumeCacheBudget("att_quota_one")
+	if err := reserveSharedVolumeCacheBudget("att_quota_two"); err != nil {
+		t.Fatalf("released quota was not reusable: %v", err)
+	}
+}
+
+func TestSharedVolumeCacheQuotaIsLoopbackAndFailsClosed(t *testing.T) {
+	start := funcBody(t, srcOf(t, "shared_volumes.go"), "func startSharedVolumeFuse(")
+	if !strings.Contains(start, "prepareSharedVolumeCacheQuota(hostMount, allowLegacyCache)") {
+		t.Fatal("rclone was started without attaching the hard cache quota")
+	}
+	quota := funcBody(t, srcOf(t, "shared_volumes.go"), "func prepareSharedVolumeCacheQuota(")
+	for _, want := range []string{"mkfs.ext4", "loop,nosuid,nodev,noexec", "sharedVolumeCacheQuotaBytes", "mount shared-volume cache quota"} {
+		if !strings.Contains(quota, want) {
+			t.Fatalf("cache quota is not enforceable/fail-closed: missing %q", want)
+		}
+	}
+}
+
+func TestSharedVolumeLegacyCacheCanOnlyBeReopenedForDrain(t *testing.T) {
+	dir := t.TempDir()
+	hostMount := filepath.Join(dir, "mount")
+	if err := os.MkdirAll(sharedVolumeCacheDir(hostMount), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sharedVolumeCacheDir(hostMount), "prior-writeback"), []byte("dirty"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareSharedVolumeCacheQuota(hostMount, false); err == nil || !strings.Contains(err.Error(), "pre-quota") {
+		t.Fatalf("new guest attach accepted retained unbounded cache: %v", err)
+	}
+	if err := prepareSharedVolumeCacheQuota(hostMount, true); err != nil {
+		t.Fatalf("recovery drain refused the only retained legacy cache: %v", err)
+	}
+	recover := funcBody(t, srcOf(t, "shared_volumes.go"), "func recoverMissingSharedVolumeFuseForDrain(")
+	if !strings.Contains(recover, "m.Mode == \"ro\", true") {
+		t.Fatal("retained legacy cache recovery was not explicitly drain-only")
 	}
 }
 
@@ -352,6 +479,30 @@ func TestSharedVolumePauseQuiescesBeforeSnapshotAndReattachesOnFailure(t *testin
 	}
 }
 
+func TestSharedVolumePausePartialQuiesceRestoresOrPersistsDegradedState(t *testing.T) {
+	src := srcOf(t, "shared_volumes.go")
+	quiesce := funcBody(t, src, "func quiesceSharedVolumesForPause(")
+	detach := strings.Index(quiesce, "err := detachSharedVolumeMount(m, true)")
+	successUnregister := strings.Index(quiesce, "unregisterSharedVolume(m)")
+	if detach < 0 || successUnregister < 0 || detach > successUnregister {
+		t.Fatal("pause quiesce no longer distinguishes detach failure from full clean detach")
+	}
+	errBranch := quiesce[detach:successUnregister]
+	if strings.Contains(errBranch, "unregisterSharedVolume") || !strings.Contains(errBranch, "Keep a partially-detached mount registered") {
+		t.Fatal("partial pause detach unregisters its only live rollback backend")
+	}
+	restore := funcBody(t, src, "func restoreSharedVolumeAfterFailedPause(")
+	for _, want := range []string{"verifySharedVolumeRCIdentity", "add-fs", "mount -t virtiofs", "pause-rollback-failed", "remains guest-detached and degraded"} {
+		if !strings.Contains(restore, want) {
+			t.Fatalf("pause rollback lacks restore/degraded-state guarantee %q", want)
+		}
+	}
+	pause := funcBody(t, srcOf(t, "pause.go"), "func pauseAndSave(")
+	if !strings.Contains(pause, "rollback left attachment degraded") {
+		t.Fatal("stop failure would hide a guest-detached shared attachment")
+	}
+}
+
 func TestPatchSnapshotConfigDropsSharedVolumeDeviceInsteadOfRebindingIt(t *testing.T) {
 	cfg := []byte(`{"fs":[{"id":"pt-share","tag":"pt-share","socket":"/old/virtiofs.sock"},{"id":"ptsv-deadbeef","tag":"ptsv-deadbeef","socket":"/old/shared-volume-ptsv-deadbeef.sock"}],"memory":{"mergeable":true}}`)
 	patched, err := patchSnapshotConfig(cfg, "", "", "", "", "", "/new/virtiofs.sock")
@@ -417,9 +568,65 @@ func TestSharedVolumeDeletePreservesUndrainedMountState(t *testing.T) {
 	active := strings.Index(fn, "claimSharedVolumePending")
 	intent := strings.Index(fn, "markSharedVolumeCleanupRequired(stale)")
 	drain := strings.Index(fn, "detachSharedVolumeMount(stale, false)")
-	remove := strings.Index(fn, "os.RemoveAll")
+	remove := strings.Index(fn, "removeSharedVolumeAttachmentDir")
 	if active < 0 || intent < 0 || drain < 0 || remove < 0 || active > intent || intent > drain || drain > remove {
 		t.Fatal("delete must preserve active/undrained mount state until its durable drain succeeds")
+	}
+}
+
+func TestSharedVolumeStaleCleanupRetiresCleanAttachmentDirectory(t *testing.T) {
+	cleanup := funcBody(t, srcOf(t, "shared_volumes.go"), "func cleanupSharedVolumesForSandboxFromDisk(")
+	if !strings.Contains(cleanup, "strings.Contains(phase, \"stale\")") || !strings.Contains(cleanup, "removeSharedVolumeAttachmentDir(meta.AttachmentID)") {
+		t.Fatal("clean stale-host drain leaves credential/cache attachment state behind")
+	}
+}
+
+func TestSharedVolumeRestoreSupersessionDrainsBeforeReplacementBoot(t *testing.T) {
+	helper := funcBody(t, srcOf(t, "shared_volumes.go"), "func cleanupSupersededSharedVolumeAttachments(")
+	for _, want := range []string{"maxSupersededSharedVolumeAttachments", "findCHPidForSock", "cleanupSupersededSharedVolumeAttachment", "wg.Wait()"} {
+		if !strings.Contains(helper, want) {
+			t.Fatalf("restore supersession lost bounded safe cleanup step %q", want)
+		}
+	}
+	attachment := funcBody(t, srcOf(t, "shared_volumes.go"), "func cleanupSupersededSharedVolumeAttachment(")
+	drain := strings.Index(attachment, "detachSharedVolumeMount(m, false)")
+	remove := strings.Index(attachment, "removeSharedVolumeAttachmentDir(attachmentID)")
+	if drain < 0 || remove < 0 || drain > remove {
+		t.Fatal("superseded attachment removed config/cache before its durable drain")
+	}
+	restore := funcBody(t, srcOf(t, "snapshot.go"), "func restoreVM(")
+	stop := strings.Index(restore, "stopVM(sandboxID)")
+	retire := strings.Index(restore, "cleanupSupersededSharedVolumeAttachments")
+	boot := strings.Index(restore, "os.MkdirAll(jailDir")
+	if stop < 0 || retire < 0 || boot < 0 || stop > retire || retire > boot {
+		t.Fatal("restore can boot a new VMM before it retires superseded host mounts")
+	}
+	main := srcOf(t, "main.go")
+	start := strings.Index(main, `case "sandbox.restore":`)
+	end := strings.Index(main[start:], `case "sandbox.clone":`)
+	if start < 0 || end < 0 || !strings.Contains(main[start:start+end], "supersededAttachmentIds") || !strings.Contains(main[start:start+end], "p.SupersededAttachmentIDs") {
+		t.Fatal("restore payload does not carry superseded attachment IDs into host cleanup")
+	}
+}
+
+func TestSharedVolumeMetadataCommitIsAttachmentSerialized(t *testing.T) {
+	writer := funcBody(t, srcOf(t, "shared_volumes.go"), "func writeSharedVolumeMeta(")
+	for _, want := range []string{"sharedVolumeMetadataLock", "lock.Lock()", "f.Sync()", "os.Rename", "dir.Sync()"} {
+		if !strings.Contains(writer, want) {
+			t.Fatalf("metadata commit lost serialization/durability step %q", want)
+		}
+	}
+}
+
+func TestSharedVolumeTeardownWriterOnlyCoversRegistryRemoval(t *testing.T) {
+	main := srcOf(t, "main.go")
+	for _, decl := range []string{"func reapStaleVM(", "func releaseDeadVM(", "func teardownVM("} {
+		fn := funcBody(t, main, decl)
+		unlock := strings.Index(fn, "sharedVolumeTeardownMu.Unlock()")
+		cleanup := strings.Index(fn, "cleanupSharedVolumesForTeardown(")
+		if unlock < 0 || cleanup < 0 || unlock > cleanup {
+			t.Fatalf("%s holds shared-volume admission writer through slow teardown", decl)
+		}
 	}
 }
 

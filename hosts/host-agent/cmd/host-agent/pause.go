@@ -534,7 +534,7 @@ func guestWedged(sandboxID string) (bool, error) {
 	return false, nil
 }
 
-func pauseAndSave(sandboxID string, captureToken ...string) error {
+func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	token := ""
 	if len(captureToken) > 0 {
 		token = captureToken[0]
@@ -723,7 +723,9 @@ func pauseAndSave(sandboxID string, captureToken ...string) error {
 	snapshotVolumeFenceHeld := true
 	if err := quiesceSharedVolumesForPause(sandboxID, v); err != nil {
 		sharedVolumeSnapshotMu.Unlock()
-		reattachQuiescedSharedVolumes(sandboxID, v, "shared-volume pause quiesce failed")
+		if rollbackErr := reattachQuiescedSharedVolumes(sandboxID, v, "shared-volume pause quiesce failed"); rollbackErr != nil {
+			return fmt.Errorf("shared-volume pause quiesce failed: %w; rollback left attachment degraded: %v", err, rollbackErr)
+		}
 		return err
 	}
 	restoreQuiescedVolumes := true
@@ -732,7 +734,13 @@ func pauseAndSave(sandboxID string, captureToken ...string) error {
 			sharedVolumeSnapshotMu.Unlock()
 		}
 		if restoreQuiescedVolumes {
-			reattachQuiescedSharedVolumes(sandboxID, v, "pause/snapshot did not complete")
+			if rollbackErr := reattachQuiescedSharedVolumes(sandboxID, v, "pause/snapshot did not complete"); rollbackErr != nil {
+				if retErr == nil {
+					retErr = fmt.Errorf("shared-volume pause rollback left attachment degraded: %w", rollbackErr)
+				} else {
+					retErr = fmt.Errorf("%v; shared-volume pause rollback left attachment degraded: %w", retErr, rollbackErr)
+				}
+			}
 		}
 	}()
 

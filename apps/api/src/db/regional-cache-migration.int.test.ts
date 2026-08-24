@@ -152,7 +152,7 @@ test.skipIf(!DB_READY)('0049 installs fresh, upgrades 0048, and adopts the old d
   // migration landing on top must update this number — the point is to force
   // a conscious look at assertFinalSchema() below rather than let coverage
   // silently drift as more migrations stack up.
-  expect(finalMigration.folderMillis).toBe(1787385318001);
+  expect(finalMigration.folderMillis).toBe(1787545000000);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,

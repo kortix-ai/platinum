@@ -1881,13 +1881,16 @@ func reapStaleVM(sandboxID string) {
 	// teardownVM: a stale reaper must either see the new attachment in v or
 	// prevent it from starting before it removes the VM registry entry.
 	sharedVolumeTeardownMu.Lock()
-	defer sharedVolumeTeardownMu.Unlock()
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	if ok {
 		delete(vms, sandboxID)
 	}
 	vmsMu.Unlock()
+	// The global writer protects only attach publication versus registry removal.
+	// Never hold it across CH SIGKILL or a bounded rclone drain: unrelated
+	// sandbox attaches must keep making progress while this stale VM is dying.
+	sharedVolumeTeardownMu.Unlock()
 	if !ok {
 		// Held for re-adoption and the control plane says it is gone (the row
 		// was deleted while this agent was down). The CP is the authority on
@@ -2542,11 +2545,12 @@ func handle(ctx context.Context, c hostCommand) {
 
 	case "sandbox.restore":
 		var p struct {
-			SandboxID  string `json:"sandboxId"`
-			SnapshotID string `json:"snapshotId"`
-			VsockCid   uint32 `json:"vsockCid"`
-			KernelPath string `json:"kernelPath"`
-			RootfsPath string `json:"rootfsPath"`
+			SandboxID               string   `json:"sandboxId"`
+			SnapshotID              string   `json:"snapshotId"`
+			VsockCid                uint32   `json:"vsockCid"`
+			KernelPath              string   `json:"kernelPath"`
+			RootfsPath              string   `json:"rootfsPath"`
+			SupersededAttachmentIDs []string `json:"supersededAttachmentIds,omitempty"`
 			// restoreVM tears the old TAP down and builds a new one, taking the
 			// per-sandbox nft chain with it — same replay contract as
 			// sandbox.start. Without this an in-place restore returns a
@@ -2575,7 +2579,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// both far above the 104s worst measured clone. Adding them would SHORTEN
 		// their deadlines — the trap this file's resize_boot note already describes.
 		awaitSnapStaging(p.SandboxID)
-		ip, err := restoreVM(p.SandboxID, p.SnapshotID, p.VsockCid, false, "", p.KernelPath, p.RootfsPath, p.Egress)
+		ip, err := restoreVM(p.SandboxID, p.SnapshotID, p.VsockCid, false, "", p.KernelPath, p.RootfsPath, p.Egress, p.SupersededAttachmentIDs)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
@@ -2605,7 +2609,7 @@ func handle(ctx context.Context, c hostCommand) {
 			Egress *egresspolicy.Wire `json:"egress,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		ip, err := restoreVM(p.SandboxID, p.SnapshotID, p.VsockCid, true, p.SourceSandboxID, p.KernelPath, p.RootfsPath, p.Egress)
+		ip, err := restoreVM(p.SandboxID, p.SnapshotID, p.VsockCid, true, p.SourceSandboxID, p.KernelPath, p.RootfsPath, p.Egress, nil)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
@@ -5036,7 +5040,6 @@ func scrubDataLostMarker(err error) string {
 // Idempotent: only the first caller that finds the entry still tracked acts.
 func releaseDeadVM(sandboxID, who string, epoch uint64) {
 	sharedVolumeTeardownMu.Lock()
-	defer sharedVolumeTeardownMu.Unlock()
 	vmsMu.Lock()
 	v, stillTracked := vms[sandboxID]
 	// The vms map is keyed by sandbox id, which a stop→start reuses for a BRAND
@@ -5054,12 +5057,14 @@ func releaseDeadVM(sandboxID, who string, epoch uint64) {
 	// failed-start. Same guard the boot-watchdog and virtiofsd supervisor use.
 	if stillTracked && v != nil && v.epoch != epoch {
 		vmsMu.Unlock()
+		sharedVolumeTeardownMu.Unlock()
 		return
 	}
 	if stillTracked {
 		delete(vms, sandboxID)
 	}
 	vmsMu.Unlock()
+	sharedVolumeTeardownMu.Unlock()
 	if !stillTracked {
 		return
 	} // intentional stop/delete already cleaned up
@@ -5874,7 +5879,6 @@ func teardownVM(sandboxID string, keepDisk bool) {
 	// publication. Take the writer before removing vms[sandboxID], so teardown
 	// cannot miss a just-created rclone/virtiofsd pair in that small window.
 	sharedVolumeTeardownMu.Lock()
-	defer sharedVolumeTeardownMu.Unlock()
 	// Credentials go first, unconditionally and before the early return: a
 	// sandbox that is no longer in vms[] is a sandbox nothing on this host is
 	// entitled to hold a credential for, and the "not in the map" path is
@@ -5884,6 +5888,9 @@ func teardownVM(sandboxID string, keepDisk bool) {
 	v, ok := vms[sandboxID]
 	delete(vms, sandboxID)
 	vmsMu.Unlock()
+	// Publication is now impossible for this VM entry. Release the global gate
+	// before any potentially slow CH kill or rclone durability drain.
+	sharedVolumeTeardownMu.Unlock()
 	if !ok {
 		return
 	}

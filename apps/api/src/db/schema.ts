@@ -896,12 +896,22 @@ export const volumes = pgTable('volumes', {
   // A short-lived, DB-authoritative write barrier used while a Shared Volume
   // is copied to or restored from an immutable snapshot generation.
   snapshottingAt: timestamp('snapshotting_at', { withTimezone: true }),
+  snapshotOperation: text('snapshot_operation'),
+  snapshotOperationId: text('snapshot_operation_id'),
+  // A restore error deliberately retains the barrier: live data may be a
+  // partial multi-object generation until that exact restore is retried.
+  snapshotOperationError: text('snapshot_operation_error'),
 }, (t) => ({
   // Soft-deleted names are reusable; live names are case-insensitive per org.
   orgLiveNameCiUq: uniqueIndex('volumes_org_live_name_ci_uq')
     .on(t.orgId, sql`lower(${t.name})`)
     .where(sql`${t.deletedAt} is null`),
   typeCk: check('volumes_type_ck', sql`${t.type} in ('local', 'shared')`),
+  snapshotOperationCk: check('volumes_snapshot_operation_ck', sql`
+    (${t.snapshotOperation} is null and ${t.snapshotOperationId} is null and ${t.snapshotOperationError} is null)
+    or
+    (${t.snapshotOperation} in ('create', 'restore', 'delete') and ${t.snapshotOperationId} is not null and ${t.snapshottingAt} is not null)
+  `),
 }));
 
 // Attachment history is independent from the old single-attach columns above.

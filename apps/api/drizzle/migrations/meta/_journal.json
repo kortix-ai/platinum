@@ -393,6 +393,13 @@
       "when": 1787472000000,
       "tag": "0055_volume_snapshots_usage",
       "breakpoints": true
+    },
+    {
+      "idx": 56,
+      "version": "7",
+      "when": 1787545000000,
+      "tag": "0056_volume_snapshot_operations",
+      "breakpoints": true
     }
   ]
 }

@@ -537,29 +537,17 @@ async function replaySharedAttachmentsFromManifest(
       }
       if (current) {
         if (forceRemount || current.host_id !== hostId) {
-          // A host command is idempotent by attachment id and the dispatcher
-          // intentionally refuses to enqueue a second attach for an id that has
-          // any historical command. A restore is a NEW mount generation: close
-          // the old history row, then mint a fresh pending id so the rebuilt CH
-          // device graph is actually populated.
+          // Reuse the stable attachment id. A terminal historical command is
+          // not a mount-generation fence; the dispatcher below admits a new
+          // command after restore while still rejecting an unfinished one.
           await tx.update(volumeAttachments).set({
-            state: 'detached',
-            error: 'superseded by sandbox restore remount',
-            detachedAt: new Date(),
+            hostId,
+            state: 'pending',
+            error: null,
+            attachedAt: null,
             updatedAt: new Date(),
           }).where(eq(volumeAttachments.id, current.id));
-          const replayId = `vatt_${ulid()}`;
-          await tx.insert(volumeAttachments).values({
-            id: replayId,
-            volumeId: entry.volumeId,
-            sandboxId,
-            hostId,
-            mountPath: entry.mountPath,
-            subpath: entry.subpath,
-            mode: entry.mode,
-            state: 'pending',
-          });
-          replayIds.push(replayId);
+          replayIds.push(current.id);
         }
         continue;
       }
@@ -633,6 +621,7 @@ async function enqueueCreateTimeSharedAttachments(hostId: string, sandboxId: str
         SELECT id FROM ${hostCommands}
          WHERE op = 'volume.shared_attach'
            AND payload->>'attachmentId' = ${row.id}
+           AND finished_at IS NULL
          LIMIT 1
       `) as Array<{ id: string }>;
       if (existing.length) continue;

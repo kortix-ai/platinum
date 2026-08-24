@@ -1300,9 +1300,10 @@ async function preAdmitSharedRestoreAttachments(
   sandboxId: string,
   hostId: string,
   manifest: VolumeAttachmentManifestEntry[],
-): Promise<void> {
+): Promise<string[]> {
   const desired = await lockedSharedReattachPlans(tx, orgId, manifest);
-  if (!desired.length) return;
+  if (!desired.length) return [];
+  const supersededAttachmentIds: string[] = [];
   const live = await tx.execute(sqlExpr`
     SELECT id, volume_id, mount_path, subpath, mode
       FROM ${volumeAttachments}
@@ -1317,12 +1318,19 @@ async function preAdmitSharedRestoreAttachments(
       throw new VolumePolicyError('volume_restore_attachment_conflict', `volume attachment at ${entry.mountPath} changed while restore was being admitted`);
     }
     if (current) {
+      // Keep the stable attachment identity across a VM generation. The host
+      // drains this exact id before rebuilding Cloud Hypervisor, so no stale
+      // metadata directory can later resurrect a duplicate mount. A fresh
+      // host command is allowed once the previous command is terminal.
       await tx.update(volumeAttachments).set({
-        state: 'detached',
-        error: 'superseded by sandbox restore admission',
-        detachedAt: new Date(),
+        hostId,
+        state: 'pending',
+        error: null,
+        attachedAt: null,
         updatedAt: new Date(),
       }).where(and(eq(volumeAttachments.id, current.id), isNull(volumeAttachments.detachedAt)));
+      supersededAttachmentIds.push(current.id);
+      continue;
     }
     await tx.insert(volumeAttachments).values({
       id: `vatt_${ulid()}`,
@@ -1335,6 +1343,7 @@ async function preAdmitSharedRestoreAttachments(
       state: 'pending',
     });
   }
+  return supersededAttachmentIds;
 }
 
 function volumePolicyResponse(policy: VolumePolicy | undefined, manifest: VolumeAttachmentManifestEntry[]) {
@@ -4503,7 +4512,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         if (manifestsConflict(lockedCurrentManifest, lockedBackupManifest)) {
           throw new VolumePolicyError('volume_restore_attachment_conflict', 'the sandbox attachment set changed while restore was being admitted');
         }
-        await preAdmitSharedRestoreAttachments(tx, locked.orgId, id, sched.hostId, lockedBackupManifest);
+        const supersededAttachmentIds = await preAdmitSharedRestoreAttachments(tx, locked.orgId, id, sched.hostId, lockedBackupManifest);
 
         await tx.update(sandboxes).set({
           prevHostId: locked.hostId ?? null,
@@ -4537,6 +4546,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             kernelPath: (tpl as any).kernelPath,
             volumeAttachmentManifest: lockedBackupManifest,
             volumeAttachmentsPreAdmitted: true,
+            supersededAttachmentIds,
           },
         }, tx);
       }));
@@ -5418,14 +5428,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         if (manifestsConflict(lockedManifest, restoreManifest)) {
           throw new VolumePolicyError('volume_restore_attachment_conflict', 'the sandbox attachment set changed while restore was being admitted');
         }
-        await preAdmitSharedRestoreAttachments(tx, locked.orgId, id, locked.hostId, restoreManifest);
+        const supersededAttachmentIds = await preAdmitSharedRestoreAttachments(tx, locked.orgId, id, locked.hostId, restoreManifest);
         await tx.update(sandboxes).set({ state: 'resuming', lifecycleClaimedAt: sqlExpr`NOW()` }).where(eq(sandboxes.id, id));
         await enqueueHostCommand({
           hostId: locked.hostId,
           sandboxId: id,
           op: 'sandbox.restore',
           payload: { sandboxId: id, snapshotId: snapId, vsockCid: locked.vsockCid, kernelPath: tpl.kernelPath, rootfsPath: tpl.rootfsPath,
-                     volumeAttachmentManifest: restoreManifest, volumeAttachmentsPreAdmitted: true },
+                     volumeAttachmentManifest: restoreManifest, volumeAttachmentsPreAdmitted: true, supersededAttachmentIds },
         }, tx);
         return locked.hostId;
       });

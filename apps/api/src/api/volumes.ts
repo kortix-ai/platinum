@@ -348,7 +348,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     if (!sharedVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'shared volumes are not enabled for this organization' }, 404);
     const snapshotId = `vsnap_${ulid()}`;
-    const admitted = await beginSharedSnapshot(v.id, snapshotId);
+    const admitted = await beginSharedSnapshot(v.id, 'create', snapshotId, true);
     if (admitted !== 'ok') return snapshotAdmissionError(c, admitted);
     const store = openSharedVolumeStorage(v.orgId, v.id);
     if (!store) {
@@ -356,10 +356,13 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'shared volume object storage is unavailable' }, 503);
     }
     try {
-      const result = await store.createSnapshotGeneration(snapshotId);
+      const result = await withSharedSnapshotHeartbeat(v.id, 'create', snapshotId, () => store.createSnapshotGeneration(snapshotId));
       await db.transaction(async (tx) => {
         await tx.update(volumeSnapshots).set({ state: 'ready', manifestKey: result.manifestKey, objectCount: result.usage.objectCount, sizeBytes: result.usage.sizeBytes, completedAt: new Date() }).where(eq(volumeSnapshots.id, snapshotId));
-        await tx.update(volumes).set({ usageBytes: result.usage.sizeBytes, objectCount: result.usage.objectCount, usageUpdatedAt: new Date(), snapshottingAt: null }).where(eq(volumes.id, v.id));
+        await tx.update(volumes).set({
+          usageBytes: result.usage.sizeBytes, objectCount: result.usage.objectCount, usageUpdatedAt: new Date(),
+          snapshottingAt: null, snapshotOperation: null, snapshotOperationId: null, snapshotOperationError: null,
+        }).where(and(eq(volumes.id, v.id), eq(volumes.snapshotOperation, 'create'), eq(volumes.snapshotOperationId, snapshotId)));
       });
       await audit(auth, 'shared_volume.snapshot_create', v.id, c);
       return c.json({ id: snapshotId, volume_id: v.id, state: 'ready', manifest_key: result.manifestKey, object_count: result.usage.objectCount, size_bytes: result.usage.sizeBytes }, 201);
@@ -376,23 +379,26 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (v.type === 'local') return c.json({ error: 'local volume restore requires a detached offline host capture and is not available yet', code: 'local_snapshot_offline_capture_required' }, 409);
     if (!sharedVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'shared volumes are not enabled for this organization' }, 404);
     const snapshotId = c.req.param('snapshotId');
-    const admitted = await beginSharedSnapshot(v.id, undefined, snapshotId);
+    const admitted = await beginSharedSnapshot(v.id, 'restore', snapshotId);
     if (admitted !== 'ok') return snapshotAdmissionError(c, admitted);
     const store = openSharedVolumeStorage(v.orgId, v.id);
     if (!store) {
-      await clearSharedSnapshotBarrier(v.id);
+      await degradeSharedSnapshotOperation(v.id, 'restore', snapshotId, 'shared volume object storage is unavailable; retry this restore');
       return c.json({ error: 'shared volume object storage is unavailable' }, 503);
     }
     try {
-      const usage = await store.restoreSnapshotGeneration(snapshotId);
-      await db.update(volumes).set({ usageBytes: usage.sizeBytes, objectCount: usage.objectCount, usageUpdatedAt: new Date(), snapshottingAt: null }).where(eq(volumes.id, v.id));
+      const usage = await withSharedSnapshotHeartbeat(v.id, 'restore', snapshotId, () => store.restoreSnapshotGeneration(snapshotId));
+      await db.update(volumes).set({
+        usageBytes: usage.sizeBytes, objectCount: usage.objectCount, usageUpdatedAt: new Date(),
+        snapshottingAt: null, snapshotOperation: null, snapshotOperationId: null, snapshotOperationError: null,
+      }).where(and(eq(volumes.id, v.id), eq(volumes.snapshotOperation, 'restore'), eq(volumes.snapshotOperationId, snapshotId)));
       await audit(auth, 'shared_volume.snapshot_restore', v.id, c);
       return c.json({ id: snapshotId, volume_id: v.id, state: 'restored', object_count: usage.objectCount, size_bytes: usage.sizeBytes });
     } catch (error) {
-      // Do not claim a transactional restore on a multi-object object store.
-      // The barrier is released so operators can inspect/retry; callers get a
-      // hard failure rather than an invented success.
-      await clearSharedSnapshotBarrier(v.id);
+      // Do not clear this barrier: delete-then-copy can leave a partial live
+      // prefix. Only retrying this exact immutable generation makes the volume
+      // writable again; callers get a hard failure rather than invented state.
+      await degradeSharedSnapshotOperation(v.id, 'restore', snapshotId, 'restore interrupted after admission; retry this exact snapshot before writing');
       return sharedFileError(c, error);
     }
   })
@@ -407,21 +413,21 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!snapshot) return c.json({ error: 'volume snapshot not found' }, 404);
     // Reuse the volume-row barrier so restore cannot race a manifest delete.
     // This is intentionally conservative (it also refuses rw attachments).
-    const admitted = await beginSharedSnapshot(v.id, undefined, snapshotId);
+    const admitted = await beginSharedSnapshot(v.id, 'delete', snapshotId);
     if (admitted !== 'ok') return snapshotAdmissionError(c, admitted);
     const store = openSharedVolumeStorage(v.orgId, v.id);
     if (!store) {
-      await clearSharedSnapshotBarrier(v.id);
+      await degradeSharedSnapshotOperation(v.id, 'delete', snapshotId, 'shared volume object storage is unavailable; retry snapshot deletion');
       return c.json({ error: 'shared volume object storage is unavailable' }, 503);
     }
     try {
-      await store.removeSnapshotGeneration(snapshotId);
+      await withSharedSnapshotHeartbeat(v.id, 'delete', snapshotId, () => store.removeSnapshotGeneration(snapshotId));
       await db.update(volumeSnapshots).set({ state: 'deleted', deletedAt: new Date() }).where(eq(volumeSnapshots.id, snapshot.id));
-      await clearSharedSnapshotBarrier(v.id);
+      await clearSharedSnapshotBarrier(v.id, 'delete', snapshotId);
       await audit(auth, 'shared_volume.snapshot_delete', v.id, c);
       return c.json({ id: snapshotId, state: 'deleted' });
     } catch (error) {
-      await clearSharedSnapshotBarrier(v.id);
+      await degradeSharedSnapshotOperation(v.id, 'delete', snapshotId, 'snapshot deletion interrupted; retry this exact deletion');
       return sharedFileError(c, error);
     }
   })
@@ -1042,27 +1048,47 @@ async function audit(_auth: AuthCtx, action: string, resourceId: string, c: any)
 }
 
 type SnapshotAdmission = 'ok' | 'missing' | 'busy' | 'rw_attached' | 'write_active' | 'snapshot_missing';
+type SharedSnapshotOperation = 'create' | 'restore' | 'delete';
 
 /**
  * Set the DB-backed write barrier before an S3 generation operation. Every
  * Shared rw attach takes the same volume row lock, so a mount cannot start
  * writing after the attachment check but before the barrier becomes visible.
  */
-async function beginSharedSnapshot(volumeId: string, createSnapshotId?: string, restoreSnapshotId?: string): Promise<SnapshotAdmission> {
+async function beginSharedSnapshot(
+  volumeId: string,
+  operation: SharedSnapshotOperation,
+  snapshotId: string,
+  createRow = false,
+): Promise<SnapshotAdmission> {
   return db.transaction(async (tx) => {
     const rows = await tx.execute(sqlExpr`
-      SELECT id, org_id, type, deleted_at, snapshotting_at
+      SELECT id, org_id, type, deleted_at, snapshotting_at,
+             snapshot_operation, snapshot_operation_id, snapshot_operation_error
         FROM ${volumes}
        WHERE id = ${volumeId}
        FOR UPDATE
-    `) as Array<{ id: string; org_id: string; type: string; deleted_at: Date | null; snapshotting_at: Date | null }>;
+    `) as Array<{
+      id: string;
+      org_id: string;
+      type: string;
+      deleted_at: Date | null;
+      snapshotting_at: Date | null;
+      snapshot_operation: SharedSnapshotOperation | null;
+      snapshot_operation_id: string | null;
+      snapshot_operation_error: string | null;
+    }>;
     const volume = rows[0];
     if (!volume || volume.deleted_at || volume.type !== 'shared') return 'missing';
-    // Do not guess that an old barrier is stale: a large S3 copy may run for
-    // longer than any arbitrary timeout. Returning a conflict is safer than
-    // admitting a second writer and falsely calling either generation
-    // consistent. Operators can inspect the observable `creating` row.
-    if (volume.snapshotting_at) return 'busy';
+    if (volume.snapshotting_at) {
+      // A failed restore/delete may have already changed a subset of objects.
+      // Only the exact same immutable operation is allowed to resume it.
+      const retryable = volume.snapshot_operation === operation
+        && volume.snapshot_operation_id === snapshotId
+        && volume.snapshot_operation_error !== null
+        && operation !== 'create';
+      if (!retryable) return 'busy';
+    }
     await tx.delete(volumeWriteLeases).where(and(
       eq(volumeWriteLeases.volumeId, volumeId),
       sqlExpr`${volumeWriteLeases.expiresAt} <= NOW()`,
@@ -1083,18 +1109,23 @@ async function beginSharedSnapshot(volumeId: string, createSnapshotId?: string, 
          AND state IN ('pending', 'attached', 'detaching')
     `) as Array<{ count: number }>;
     if (Number(activeRw[0]?.count ?? 0) > 0) return 'rw_attached';
-    if (restoreSnapshotId) {
+    if (operation !== 'create') {
       const ready = await tx.select({ id: volumeSnapshots.id }).from(volumeSnapshots).where(and(
-        eq(volumeSnapshots.id, restoreSnapshotId),
+        eq(volumeSnapshots.id, snapshotId),
         eq(volumeSnapshots.volumeId, volumeId),
         eq(volumeSnapshots.state, 'ready'),
         sqlExpr`${volumeSnapshots.deletedAt} is null`,
       )).limit(1);
       if (!ready[0]) return 'snapshot_missing';
     }
-    await tx.update(volumes).set({ snapshottingAt: new Date() }).where(eq(volumes.id, volumeId));
-    if (createSnapshotId) await tx.insert(volumeSnapshots).values({
-      id: createSnapshotId,
+    await tx.update(volumes).set({
+      snapshottingAt: new Date(),
+      snapshotOperation: operation,
+      snapshotOperationId: snapshotId,
+      snapshotOperationError: null,
+    }).where(eq(volumes.id, volumeId));
+    if (createRow) await tx.insert(volumeSnapshots).values({
+      id: snapshotId,
       volumeId,
       orgId: volume.org_id,
       type: 'shared',
@@ -1107,12 +1138,67 @@ async function beginSharedSnapshot(volumeId: string, createSnapshotId?: string, 
 async function failSharedSnapshot(volumeId: string, snapshotId: string, error: string): Promise<void> {
   await db.transaction(async (tx) => {
     await tx.update(volumeSnapshots).set({ state: 'failed', error }).where(eq(volumeSnapshots.id, snapshotId));
-    await tx.update(volumes).set({ snapshottingAt: null }).where(eq(volumes.id, volumeId));
+    await tx.update(volumes).set({
+      snapshottingAt: null,
+      snapshotOperation: null,
+      snapshotOperationId: null,
+      snapshotOperationError: null,
+    }).where(and(
+      eq(volumes.id, volumeId),
+      eq(volumes.snapshotOperation, 'create'),
+      eq(volumes.snapshotOperationId, snapshotId),
+    ));
   });
 }
 
-async function clearSharedSnapshotBarrier(volumeId: string): Promise<void> {
-  await db.update(volumes).set({ snapshottingAt: null }).where(eq(volumes.id, volumeId));
+async function clearSharedSnapshotBarrier(volumeId: string, operation: SharedSnapshotOperation, snapshotId: string): Promise<void> {
+  await db.update(volumes).set({
+    snapshottingAt: null,
+    snapshotOperation: null,
+    snapshotOperationId: null,
+    snapshotOperationError: null,
+  }).where(and(
+    eq(volumes.id, volumeId),
+    eq(volumes.snapshotOperation, operation),
+    eq(volumes.snapshotOperationId, snapshotId),
+  ));
+}
+
+async function degradeSharedSnapshotOperation(
+  volumeId: string,
+  operation: SharedSnapshotOperation,
+  snapshotId: string,
+  error: string,
+): Promise<void> {
+  await db.update(volumes).set({
+    snapshottingAt: new Date(),
+    snapshotOperationError: error,
+  }).where(and(
+    eq(volumes.id, volumeId),
+    eq(volumes.snapshotOperation, operation),
+    eq(volumes.snapshotOperationId, snapshotId),
+  ));
+}
+
+async function withSharedSnapshotHeartbeat<T>(
+  volumeId: string,
+  operation: SharedSnapshotOperation,
+  snapshotId: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const heartbeat = setInterval(() => {
+    void db.update(volumes).set({ snapshottingAt: new Date() }).where(and(
+      eq(volumes.id, volumeId),
+      eq(volumes.snapshotOperation, operation),
+      eq(volumes.snapshotOperationId, snapshotId),
+    )).catch(() => undefined);
+  }, 30_000);
+  heartbeat.unref?.();
+  try {
+    return await fn();
+  } finally {
+    clearInterval(heartbeat);
+  }
 }
 
 function snapshotAdmissionError(c: any, admitted: Exclude<SnapshotAdmission, 'ok'>): Response {
