@@ -12,11 +12,40 @@ import (
 )
 
 const localVolumeCommandTimeout = 20 * time.Minute
+const localVolumeCommandOutputLimit = 1 << 20
+
+type boundedLocalVolumeOutput struct {
+	buf       []byte
+	truncated bool
+}
+
+func (w *boundedLocalVolumeOutput) Write(p []byte) (int, error) {
+	remaining := localVolumeCommandOutputLimit - len(w.buf)
+	if remaining > 0 {
+		keep := len(p)
+		if keep > remaining {
+			keep = remaining
+		}
+		w.buf = append(w.buf, p[:keep]...)
+	}
+	if len(p) > remaining {
+		w.truncated = true
+	}
+	return len(p), nil
+}
+
+func (w *boundedLocalVolumeOutput) Bytes() []byte {
+	if !w.truncated {
+		return w.buf
+	}
+	return append(w.buf, []byte("\n[output truncated by Platinum]\n")...)
+}
 
 func runBoundedLocalVolumeCommand(name string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), localVolumeCommandTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = sharedVolumeProcessEnv()
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {
@@ -25,7 +54,11 @@ func runBoundedLocalVolumeCommand(name string, args ...string) ([]byte, error) {
 		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
 	cmd.WaitDelay = 5 * time.Second
-	out, err := cmd.CombinedOutput()
+	output := &boundedLocalVolumeOutput{}
+	cmd.Stdout = output
+	cmd.Stderr = output
+	err := cmd.Run()
+	out := output.Bytes()
 	if ctx.Err() != nil {
 		return out, fmt.Errorf("%s exceeded %s: %w", name, localVolumeCommandTimeout, ctx.Err())
 	}

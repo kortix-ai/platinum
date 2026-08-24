@@ -21,6 +21,7 @@ import {
   publicSharedVolumeFileStat,
   publicVolume,
   publicVolumeAttachment,
+  sharedVolumeDownloadHeaders,
 } from './volumeApiModels';
 
 // Keep this aligned with hostCommandPolicy's volume.shared_* visibility
@@ -28,6 +29,7 @@ import {
 // and the attachment reconciler will then converge the persisted state.
 const SHARED_ATTACHMENT_INLINE_WAIT_MS = 60_000;
 const DIRECT_UPLOAD_QUOTA_BYTES_PER_GB = 1024 * 1024 * 1024;
+const DIRECT_UPLOAD_MAX_OBJECTS = 100_000;
 
 class SharedVolumeSnapshotBusyError extends Error {
   constructor(message = 'shared volume is snapshotting; retry after the operation completes') { super(message); }
@@ -539,6 +541,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const projected = usage.sizeBytes - (old?.size ?? 0) + contentLength;
         const cap = shared.volume.sizeGb * DIRECT_UPLOAD_QUOTA_BYTES_PER_GB;
         if (projected > cap) throw new SharedVolumeQuotaError(`direct upload exceeds configured ${shared.volume.sizeGb} GiB volume size`);
+        if (!old && usage.objectCount >= DIRECT_UPLOAD_MAX_OBJECTS) throw new SharedVolumeQuotaError(`direct upload exceeds the ${DIRECT_UPLOAD_MAX_OBJECTS} object private-beta limit`);
         const uploadId = `vup_${ulid()}`;
         try {
           const actual = await shared.store.putStaged(uploadId, new Response(c.req.raw.body, { headers: c.req.raw.headers }), contentType);
@@ -553,7 +556,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         }
       });
       const usage = await recordSharedUsage(shared.volume.id, shared.store);
-      await audit(c.get('auth'), 'shared_volume.file_upload', shared.volume.id, c);
+      await audit(c.get('auth'), 'shared_volume.file_upload', shared.volume.id, c, { path, size_bytes: written }, shared.volume.orgId);
       return c.json({ path, size_bytes: written, usage_bytes: usage.sizeBytes, object_count: usage.objectCount, quota_enforcement: 'direct_api_only' }, 201);
     } catch (error) {
       return sharedFileError(c, error);
@@ -569,10 +572,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (!stat) return c.json({ error: 'file not found' }, 404);
       // `stream()` leaves the bytes in the S3 client → response pipe; do not
       // buffer a dataset/model in control-plane memory.
-      return new Response(shared.store.file(path).stream(), { headers: {
-        'content-type': stat.type || 'application/octet-stream',
-        'content-length': String(stat.size),
-      } });
+      return new Response(shared.store.file(path).stream(), { headers: sharedVolumeDownloadHeaders(path, stat) });
     } catch (error) {
       return sharedFileError(c, error);
     }
@@ -613,9 +613,13 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (shared instanceof Response) return shared;
     try {
       const { path } = z.object({ path: z.string() }).parse(await c.req.json());
-      await withSharedWriteLease(shared.volume.id, () => shared.store.mkdir(path));
+      await withSharedWriteLease(shared.volume.id, async () => {
+        const [usage, existing] = await Promise.all([shared.store.usage(), shared.store.stat(path)]);
+        if (!existing && usage.objectCount >= DIRECT_UPLOAD_MAX_OBJECTS) throw new SharedVolumeQuotaError(`mkdir exceeds the ${DIRECT_UPLOAD_MAX_OBJECTS} object private-beta limit`);
+        await shared.store.mkdir(path);
+      });
       await recordSharedUsage(shared.volume.id, shared.store);
-      await audit(c.get('auth'), 'shared_volume.mkdir', shared.volume.id, c);
+      await audit(c.get('auth'), 'shared_volume.mkdir', shared.volume.id, c, { path }, shared.volume.orgId);
       return c.json({ path, type: 'directory' }, 201);
     } catch (error) {
       return sharedFileError(c, error);
@@ -632,7 +636,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const removed = await withSharedWriteLease(shared.volume.id, () => recursive ? shared.store.removeDirectory(path) : shared.store.remove(path).then((didRemove) => didRemove ? 1 : 0));
       if (removed === 0 && !recursive) return c.json({ error: 'file not found' }, 404);
       await recordSharedUsage(shared.volume.id, shared.store);
-      await audit(c.get('auth'), recursive ? 'shared_volume.directory_delete' : 'shared_volume.file_delete', shared.volume.id, c);
+      await audit(c.get('auth'), recursive ? 'shared_volume.directory_delete' : 'shared_volume.file_delete', shared.volume.id, c, { path, recursive, deleted: removed }, shared.volume.orgId);
       return c.json({ path, deleted: removed, recursive });
     } catch (error) {
       return sharedFileError(c, error);
@@ -655,10 +659,11 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         if (usage.sizeBytes - (destination?.size ?? 0) + source.size > cap) {
           throw new SharedVolumeQuotaError(`copy exceeds configured ${shared.volume.sizeGb} GiB volume size`);
         }
+        if (!destination && usage.objectCount >= DIRECT_UPLOAD_MAX_OBJECTS) throw new SharedVolumeQuotaError(`copy exceeds the ${DIRECT_UPLOAD_MAX_OBJECTS} object private-beta limit`);
         await shared.store.copy(body.source_path, body.destination_path);
       });
       await recordSharedUsage(shared.volume.id, shared.store);
-      await audit(c.get('auth'), 'shared_volume.file_copy', shared.volume.id, c);
+      await audit(c.get('auth'), 'shared_volume.file_copy', shared.volume.id, c, body, shared.volume.orgId);
       // S3 CopyObject atomically creates the destination; it does not lock the source.
       return c.json({ ...body, atomic: 'destination-create-only' }, 201);
     } catch (error) {
@@ -685,10 +690,11 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         if (usage.sizeBytes - (destination?.size ?? 0) + source.size > cap) {
           throw new SharedVolumeQuotaError(`move exceeds configured ${shared.volume.sizeGb} GiB volume size during its non-atomic copy phase`);
         }
+        if (!destination && usage.objectCount >= DIRECT_UPLOAD_MAX_OBJECTS) throw new SharedVolumeQuotaError(`move exceeds the ${DIRECT_UPLOAD_MAX_OBJECTS} object private-beta limit during its non-atomic copy phase`);
         await shared.store.move(body.source_path, body.destination_path);
       });
       await recordSharedUsage(shared.volume.id, shared.store);
-      await audit(c.get('auth'), 'shared_volume.file_move', shared.volume.id, c);
+      await audit(c.get('auth'), 'shared_volume.file_move', shared.volume.id, c, body, shared.volume.orgId);
       // Move is copy + delete and is explicitly non-atomic across paths.
       return c.json({ ...body, atomic: false }, 200);
     } catch (error) {
@@ -713,7 +719,11 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         return c.json({ error: 'presigned shared-volume uploads are disabled during private beta; use the streaming upload API', code: 'shared_presign_upload_disabled' }, 409);
       }
       const url = await shared.store.presign(body.path, 'GET', body.expires_in, body.content_type);
-      await audit(c.get('auth'), `shared_volume.presign_${body.operation}`, shared.volume.id, c);
+      await audit(c.get('auth'), `shared_volume.presign_${body.operation}`, shared.volume.id, c, {
+        path: body.path,
+        operation: body.operation,
+        expires_in: body.expires_in,
+      }, shared.volume.orgId);
       return c.json({ path: body.path, operation: body.operation, url, expires_in: body.expires_in });
     } catch (error) {
       return sharedFileError(c, error);
@@ -1165,8 +1175,8 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
 // Thin shim over the central helper so the five call-sites keep their shape.
 // sync: volume lifecycle events keep the committed-before-response guarantee.
-async function audit(_auth: AuthCtx, action: string, resourceId: string, c: any) {
-  await writeAudit(c, action, { resourceType: 'volume', resourceId, sync: true });
+async function audit(_auth: AuthCtx, action: string, resourceId: string, c: any, metadata?: Record<string, unknown>, orgId?: string) {
+  await writeAudit(c, action, { resourceType: 'volume', resourceId, metadata, orgId, sync: true });
 }
 
 type SnapshotAdmission = 'ok' | 'missing' | 'busy' | 'attached' | 'rw_attached' | 'write_active' | 'snapshot_missing';

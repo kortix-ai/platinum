@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test';
 import {
   publicSharedVolumeFileEntry,
   publicSharedVolumeFileStat,
+  sharedVolumeDownloadHeaders,
   publicVolume,
   publicVolumeAttachment,
 } from './volumeApiModels';
@@ -22,6 +23,14 @@ test('Volume API models use canonical snake_case and never expose backing paths'
   });
   expect(body).not.toHaveProperty('backingPath');
   expect(body).not.toHaveProperty('sizeGb');
+});
+
+test('Shared Volume downloads cannot execute tenant HTML on the authenticated API origin', () => {
+  const headers = sharedVolumeDownloadHeaders('reports/<script>.html', { size: 42, type: 'text/html' });
+  expect(headers.get('content-type')).toBe('text/html');
+  expect(headers.get('content-disposition')).toBe("attachment; filename*=UTF-8''%3Cscript%3E.html");
+  expect(headers.get('content-security-policy')).toBe("sandbox; default-src 'none'");
+  expect(headers.get('x-content-type-options')).toBe('nosniff');
 });
 
 test('attachment and direct file models match documented response fields', () => {

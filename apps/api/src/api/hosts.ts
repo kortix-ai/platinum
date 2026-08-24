@@ -2251,14 +2251,39 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // makes the retry a genuinely new delivery; a stale ack or duplicate
       // complete for the old id then matches nothing, which is the safe no-op.
       const retryId = `cmd_${ulid()}`;
-      await db.update(hostCommands).set({
-        id: retryId,
-        status: 'pending',
-        pickedAt: null,
-        ackedAt: null,   // fresh delivery cycle — the retry must be re-acked
-        attempts: attemptsAfter,
-        errorMessage: body.errorMessage,
-      }).where(and(eq(hostCommands.id, body.commandId), eq(hostCommands.hostId, hostId)));
+      const rotated = await db.transaction(async (tx) => {
+        const command = await tx.update(hostCommands).set({
+          id: retryId,
+          status: 'pending',
+          pickedAt: null,
+          ackedAt: null,   // fresh delivery cycle — the retry must be re-acked
+          attempts: attemptsAfter,
+          errorMessage: body.errorMessage,
+        }).where(and(
+          eq(hostCommands.id, body.commandId),
+          eq(hostCommands.hostId, hostId),
+          sql`${hostCommands.finishedAt} IS NULL`,
+        )).returning({ id: hostCommands.id });
+        if (!command.length) return false;
+
+        // A volume attachment/snapshot stores the command id as its operation
+        // generation fence. Rotating only host_commands strands the owner on
+        // the vanished id, so its reconciler can never observe the retry's
+        // terminal result. Move every exact owner pointer in this transaction:
+        // the old generation and new generation are never visible separately.
+        await tx.update(volumeAttachments).set({
+          operationCommandId: retryId,
+          updatedAt: new Date(),
+        }).where(eq(volumeAttachments.operationCommandId, body.commandId));
+        await tx.update(volumes).set({
+          snapshotOperationRunId: retryId,
+        }).where(eq(volumes.snapshotOperationRunId, body.commandId));
+        return true;
+      });
+      // A concurrent completion may have finalized or already rotated the old
+      // id after our initial read. Acknowledge that stale report without waking
+      // the host or moving an owner fence a second time.
+      if (!rotated) return c.json({ ok: true, duplicate: true });
       wakeHost(hostId);
       console.log(`[hosts] auto-retry cmd ${body.commandId} → ${retryId} op=${origCmd!.op} attempt=${attemptsAfter}/${effMaxAttempts} reason=${body.errorMessage}`);
       if (isBuild) {

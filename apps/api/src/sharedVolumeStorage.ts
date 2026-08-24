@@ -54,8 +54,9 @@ export function sharedVolumeS3Cfg(env: Record<string, string | undefined> = proc
   // Prefix is operator configuration, but constrain it too: an accidental
   // "../chunks" must not turn an independent bucket into a CAS namespace.
   const prefix = rawPrefix.replace(/^\/+|\/+$/g, '');
+  if (!prefix) return null;
   try {
-    if (prefix) validateRelativePath(prefix);
+    validateRelativePath(prefix);
   } catch {
     return null;
   }
@@ -271,7 +272,7 @@ export class SharedVolumeStorage {
     do {
       const page = await this.listRecursive(prefix, cursor, 1000);
       for (const entry of page.entries) {
-        if (!entry.key.startsWith(prefix) || entry.key.endsWith('/.platinum-dir')) continue;
+        if (!entry.key.startsWith(prefix)) continue;
         sizeBytes += entry.size;
         objectCount += 1;
       }

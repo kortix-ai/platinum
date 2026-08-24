@@ -1,10 +1,27 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+func TestBoundedLocalVolumeOutputCapsUntrustedCommandDiagnostics(t *testing.T) {
+	w := &boundedLocalVolumeOutput{}
+	payload := bytes.Repeat([]byte("x"), localVolumeCommandOutputLimit+4096)
+	n, err := w.Write(payload)
+	if err != nil || n != len(payload) {
+		t.Fatalf("Write() = %d, %v; want %d, nil", n, err, len(payload))
+	}
+	out := w.Bytes()
+	if len(out) > localVolumeCommandOutputLimit+64 {
+		t.Fatalf("bounded output grew to %d bytes", len(out))
+	}
+	if !bytes.Contains(out, []byte("output truncated by Platinum")) {
+		t.Fatal("truncation marker missing")
+	}
+}
 
 func TestLocalVolumeSnapshotPathsUseStableIDs(t *testing.T) {
 	old := dataRoot

@@ -89,3 +89,15 @@ export function publicSharedVolumeFileStat(path: string, stat: {
     last_modified: stat.lastModified.toISOString(),
   };
 }
+
+/** Tenant-controlled files are downloads, never trusted web documents. */
+export function sharedVolumeDownloadHeaders(path: string, stat: { size: number; type?: string }): Headers {
+  const name = path.split('/').pop() || 'download';
+  return new Headers({
+    'content-type': stat.type || 'application/octet-stream',
+    'content-length': String(stat.size),
+    'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(name)}`,
+    'content-security-policy': "sandbox; default-src 'none'",
+    'x-content-type-options': 'nosniff',
+  });
+}

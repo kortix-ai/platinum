@@ -46,6 +46,7 @@ describe('Shared Volume S3 namespace', () => {
     };
     expect(sharedVolumeS3Cfg(base)).toBeNull();
     expect(sharedVolumeS3Cfg({ ...base, PT_VOLUME_S3_PREFIX: 'local/volumes' })).toBeNull();
+    expect(sharedVolumeS3Cfg({ ...base, PT_VOLUME_S3_PREFIX: '///' })).toBeNull();
     expect(sharedVolumeS3Cfg({ ...base, PT_S3_PREFIX: '', PT_VOLUME_S3_PREFIX: 'shared-volumes' })).toBeNull();
     expect(sharedVolumeS3Cfg({ ...base, PT_VOLUME_S3_PREFIX: 'shared-volumes' }))
       .toMatchObject({ prefix: 'shared-volumes' });
