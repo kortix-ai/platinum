@@ -203,6 +203,11 @@ export type AuthCtx = {
   // it is absent for bootstrap tokens and for a host key whose name failed to
   // parse. Test `role === 'host'`, which is derived fail-CLOSED from scopes.
   hostId?: string;
+  // Provenance for hostId. Only 'binding' is a cryptographically authenticated
+  // machine identity: api_keys.host_id is stamped at registration and protected
+  // by its FK. 'legacy-name' keeps old host routes working for pre-migration
+  // rows, but must not be used to narrow a destructive/reclamation decision.
+  hostIdSource?: 'binding' | 'legacy-name';
   // Structural identity for a `cache:*` machine credential. Never inferred
   // from a display name; registration stamps api_keys.cache_node_id once.
   cacheNodeId?: string;
@@ -339,9 +344,11 @@ async function authenticateInner(token: string): Promise<AuthCtx | null> {
     // Fail-open on shape: an unparseable name leaves hostId undefined rather
     // than risking a false 403 — role 'host' (derived from scopes, above) is
     // the fail-CLOSED half of this pair.
-    const hostId = isHostKey
-      ? ((key.hostId || undefined) ?? (/^host:(.+)$/.exec(key.name ?? '')?.[1] || undefined))
+    const boundHostId = isHostKey ? (key.hostId || undefined) : undefined;
+    const legacyHostId = isHostKey && !boundHostId
+      ? (/^host:(.+)$/.exec(key.name ?? '')?.[1] || undefined)
       : undefined;
+    const hostId = boundHostId ?? legacyHostId;
     return {
       orgId: key.orgId,
       apiKeyId: key.id,
@@ -349,6 +356,7 @@ async function authenticateInner(token: string): Promise<AuthCtx | null> {
       role: isHostKey ? 'host' : isCacheKey ? 'cache' : 'org',
       orgRole,
       hostId,
+      hostIdSource: boundHostId ? 'binding' : legacyHostId ? 'legacy-name' : undefined,
       cacheNodeId: isCacheKey ? key.cacheNodeId! : undefined,
       // Host keys keep their literal ['host:*'] rather than `undefined`. The
       // scope gate (server.ts) and terminalScopeAllowed/compat dispatch both

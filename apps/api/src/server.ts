@@ -76,7 +76,7 @@ import { listRuntimes } from './runtimes';
 import { listRegions } from './regions';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
-import { startCasChunkGc, runCasChunkGc, liveManifestKeys } from './casGC';
+import { startCasChunkGc, runCasChunkGc, liveManifestKeys, localGcHostId } from './casGC';
 import { initObservability, captureException, flushSentry } from './observability';
 import { isReadOnlyDbError } from './dbErrors';
 import { handleMcpHttp } from './mcpHttp';
@@ -1992,7 +1992,9 @@ app.get('/metrics', async (c) => {
 //
 // Deliberately EXACTLY state='archived' — 'archiving' is mid-upload and stays
 // pinned. Absent/true pinLocal means pin, so an old host-agent that ignores
-// the field keeps the old conservative behaviour.
+// the field keeps the old conservative behaviour. The response still lists
+// every manifest for backward compatibility; pinLocal is false for snapshots
+// the authenticated requesting host neither owns nor holds as a current replica.
 app.post('/internal/gc/chunk-manifests', async (c) => {
   // liveManifestKeys() is already region-scoped to THIS control plane's
   // datacenters (casGC.ts), which is what a host in this region needs: its
@@ -2000,7 +2002,13 @@ app.post('/internal/gc/chunk-manifests', async (c) => {
   // another region's template key, resolved against its own regional bucket —
   // would abort that host's sweep every cycle and it would never reclaim disk
   // again. Inert in a single-region fleet.
-  return c.json({ manifests: await liveManifestKeys() });
+  // Host identity comes only from the authenticated key binding populated by
+  // authMiddleware. Never accept it from a header/body/query parameter. If the
+  // credential is an admin, bootstrap token, or legacy unbound host key,
+  // localGcHostId returns null and liveManifestKeys retains the previous
+  // conservative all-non-archived pin set.
+  const hostId = localGcHostId(c.get('auth') as AuthCtx | undefined);
+  return c.json({ manifests: await liveManifestKeys(hostId) });
 });
 // Manual trigger for the S3 CAS chunk sweep (the global counterpart to the
 // host-agent local cas-gc). dryRun=1 classifies orphans without deleting — run
