@@ -66,6 +66,30 @@ async function volume(type: 'local' | 'shared', sandboxId: string, hostId: strin
   return attachmentId;
 }
 
+const sandboxLifecycle = async (sandboxId: string) =>
+  (await pg!`
+    SELECT state, host_id, internal_ip, error_message, deleted_at, stopped_at, started_at
+      FROM sandboxes WHERE id = ${sandboxId}`)[0] as any;
+
+const hostCapacity = async (hostId: string) =>
+  (await pg!`
+    SELECT cpu_allocated, ram_allocated_mb, disk_allocated_gb, gpu_allocated
+      FROM hosts WHERE id = ${hostId}`)[0] as any;
+
+const billingState = async (sandboxId: string) =>
+  (await pg!`
+    SELECT billed_through, storage_billed_through, finalized_at, updated_at
+      FROM sandbox_billing_watermark WHERE sandbox_id = ${sandboxId}`)[0] as any;
+
+const attachmentState = async (attachmentIds: string[]) => pg!`
+  SELECT a.id, a.state, a.host_id, a.attached_at, a.detached_at,
+         a.operation_command_id, a.error,
+         v.state AS volume_state, v.host_id AS volume_host_id, v.attached_to
+    FROM volume_attachments a
+    JOIN volumes v ON v.id = a.volume_id
+   WHERE a.id = ANY(${pg!.array(attachmentIds)})
+   ORDER BY a.id`;
+
 beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg();
@@ -148,27 +172,86 @@ dbTest('successful graph rebuild rearms prior Shared rows but not a concurrent h
   expect(byId.get(concurrentId)?.attached_at).not.toBeNull();
 });
 
-dbTest('late source-host failed start cannot rearm target-owned Shared rows', async () => {
+dbTest('late source-host failed start finalizes only its command and cannot alter the relocated sandbox', async () => {
   const sandboxId = await sandbox(hostB);
+  await pg!`UPDATE sandboxes SET state = 'running', internal_ip = '10.42.7.9', error_message = NULL
+             WHERE id = ${sandboxId}`;
+  await pg!`UPDATE hosts SET cpu_allocated = 9, ram_allocated_mb = 8192,
+                             disk_allocated_gb = 100, gpu_allocated = 0
+             WHERE id = ${hostB}`;
   const before = new Date(Date.now() - 60_000);
   const sharedId = await volume('shared', sandboxId, hostB, '/mnt/target', before);
+  const localId = await volume('local', sandboxId, hostB, '/mnt/local-target', before);
   const commandId = await makeHostCommand(pg!, { hostId: hostA, sandboxId }, {
     op: 'sandbox.start', status: 'in_progress', createdAt: new Date(),
   });
 
-  const response = await complete(hostA, {
-    commandId,
-    status: 'failed',
-    errorMessage: 'late source completion',
-    sandboxStateUpdate: { sandboxId, state: 'failed-start', errorMessage: 'late source completion' },
+  const sandboxBefore = await sandboxLifecycle(sandboxId);
+  const capacityBefore = await hostCapacity(hostB);
+  const billingBefore = await billingState(sandboxId);
+  const attachmentsBefore = await attachmentState([sharedId, localId]);
+
+  try {
+    const response = await complete(hostA, {
+      commandId,
+      status: 'failed',
+      errorMessage: 'late source completion',
+      sandboxStateUpdate: { sandboxId, state: 'failed-start', errorMessage: 'late source completion' },
+    });
+    expect(response.status).toBe(200);
+
+    const [command] = await pg!`SELECT status, finished_at FROM host_commands WHERE id = ${commandId}`;
+    expect(command.status).toBe('failed');
+    expect(command.finished_at).not.toBeNull();
+    expect(await sandboxLifecycle(sandboxId)).toEqual(sandboxBefore);
+    expect(await hostCapacity(hostB)).toEqual(capacityBefore);
+    expect(await billingState(sandboxId)).toEqual(billingBefore);
+    expect(await attachmentState([sharedId, localId])).toEqual(attachmentsBefore);
+  } finally {
+    await pg!`UPDATE hosts SET cpu_allocated = 0, ram_allocated_mb = 0,
+                               disk_allocated_gb = 0, gpu_allocated = 0
+               WHERE id = ${hostB}`;
+  }
+});
+
+dbTest('late source-host delete finalizes only its command and cannot tombstone the relocated sandbox', async () => {
+  const sandboxId = await sandbox(hostB);
+  await pg!`UPDATE sandboxes SET state = 'running', internal_ip = '10.42.7.10', error_message = NULL
+             WHERE id = ${sandboxId}`;
+  await pg!`UPDATE hosts SET cpu_allocated = 7, ram_allocated_mb = 4096,
+                             disk_allocated_gb = 80, gpu_allocated = 0
+             WHERE id = ${hostB}`;
+  const before = new Date(Date.now() - 60_000);
+  const sharedId = await volume('shared', sandboxId, hostB, '/mnt/delete-target', before);
+  const localId = await volume('local', sandboxId, hostB, '/mnt/delete-local', before);
+  const commandId = await makeHostCommand(pg!, { hostId: hostA, sandboxId }, {
+    op: 'sandbox.delete', status: 'in_progress', createdAt: new Date(),
   });
-  expect(response.status).toBe(200);
-  const [row] = await pg!`
-    SELECT state, host_id, attached_at, operation_command_id, error
-      FROM volume_attachments WHERE id = ${sharedId}`;
-  expect(row.state).toBe('attached');
-  expect(row.host_id).toBe(hostB);
-  expect(row.attached_at).not.toBeNull();
-  expect(row.operation_command_id).not.toBeNull();
-  expect(row.error).toBeNull();
+
+  const sandboxBefore = await sandboxLifecycle(sandboxId);
+  const capacityBefore = await hostCapacity(hostB);
+  const billingBefore = await billingState(sandboxId);
+  const attachmentsBefore = await attachmentState([sharedId, localId]);
+
+  try {
+    const response = await complete(hostA, {
+      commandId,
+      status: 'done',
+      result: {},
+      sandboxStateUpdate: { sandboxId, state: 'deleted' },
+    });
+    expect(response.status).toBe(200);
+
+    const [command] = await pg!`SELECT status, finished_at FROM host_commands WHERE id = ${commandId}`;
+    expect(command.status).toBe('done');
+    expect(command.finished_at).not.toBeNull();
+    expect(await sandboxLifecycle(sandboxId)).toEqual(sandboxBefore);
+    expect(await hostCapacity(hostB)).toEqual(capacityBefore);
+    expect(await billingState(sandboxId)).toEqual(billingBefore);
+    expect(await attachmentState([sharedId, localId])).toEqual(attachmentsBefore);
+  } finally {
+    await pg!`UPDATE hosts SET cpu_allocated = 0, ram_allocated_mb = 0,
+                               disk_allocated_gb = 0, gpu_allocated = 0
+               WHERE id = ${hostB}`;
+  }
 });

@@ -19,6 +19,7 @@ let ORG = '', TPL = '';
 let seq = 0;
 const hostIds: string[] = [];
 const sbxIds: string[] = [];
+const volumeIds: string[] = [];
 
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => {
@@ -102,6 +103,24 @@ async function neighbour(hostId: string, state: 'running' | 'stopped', ip = '10.
   return id;
 }
 
+async function localVolume(sandboxId: string, hostId: string) {
+  const volumeId = `vol_start_local_${process.pid}_${Date.now().toString(36)}_${seq++}`;
+  const attachmentId = `vatt_start_local_${process.pid}_${Date.now().toString(36)}_${seq++}`;
+  volumeIds.push(volumeId);
+  await pg!`
+    INSERT INTO volumes
+      (id, org_id, name, type, size_gb, host_id, backing_path, state, attached_to, mount_path, created_at)
+    VALUES
+      (${volumeId}, ${ORG}, ${volumeId}, 'local', 1, ${hostId},
+       ${`/var/platinum/data/volumes/${volumeId}.ext4`}, 'attached', ${sandboxId}, '/mnt/local', now())`;
+  await pg!`
+    INSERT INTO volume_attachments
+      (id, volume_id, sandbox_id, host_id, mount_path, subpath, mode, state, attached_at, updated_at)
+    VALUES
+      (${attachmentId}, ${volumeId}, ${sandboxId}, ${hostId}, '/mnt/local', '', 'rw', 'attached', now(), now())`;
+  return { volumeId, attachmentId };
+}
+
 const arm = (hostId: string) => pg!`
   UPDATE hosts SET state = 'ready', proxy_reachable = true, last_heartbeat = now(),
                    metadata = metadata - 'cordoned'
@@ -149,6 +168,12 @@ afterAll(async () => {
   if (!pg) return;
   for (const id of sbxIds) {
     await pg`DELETE FROM host_commands WHERE sandbox_id = ${id}`;
+    await pg`DELETE FROM volume_attachments WHERE sandbox_id = ${id}`;
+  }
+  for (const id of volumeIds) {
+    await pg`DELETE FROM volumes WHERE id = ${id}`;
+  }
+  for (const id of sbxIds) {
     await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`;
     await pg`DELETE FROM sandboxes WHERE id = ${id}`;
   }
@@ -302,6 +327,37 @@ describe('/start stateful relocation', () => {
       expect((await start(id)).status).toBe(200);
       expect(await row(id)).toMatchObject({ host_id: tgt, state: 'starting' });
       expect(await ops(src)).not.toContain('sandbox.start');
+    } finally {
+      await finish();
+    }
+  });
+
+  dbTest('a dead source with a Local Volume refuses relocation before scheduling', async () => {
+    const fam = family();
+    const src = await host(fam, { alive: false });
+    const tgt = await host(fam);
+    const id = await stopped(src);
+    const { volumeId, attachmentId } = await localVolume(id, src);
+    const sourceBefore = await alloc(src);
+    const targetBefore = await alloc(tgt);
+    const [volumeBefore] = await pg!`
+      SELECT state, host_id, attached_to FROM volumes WHERE id = ${volumeId}`;
+    const [attachmentBefore] = await pg!`
+      SELECT state, host_id, detached_at FROM volume_attachments WHERE id = ${attachmentId}`;
+    const finish = fakeFetch(tgt, 'done');
+    try {
+      await arm(tgt);
+      const res = await start(id);
+      expect(res.status).toBe(409);
+      expect(await res.json()).toMatchObject({ code: 'local_volume_relocation_unsupported', state: 'stopped' });
+      expect(await row(id)).toMatchObject({ host_id: src, state: 'stopped' });
+      expect(await alloc(src)).toEqual(sourceBefore);
+      expect(await alloc(tgt)).toEqual(targetBefore);
+      expect((await pg!`SELECT state, host_id, attached_to FROM volumes WHERE id = ${volumeId}`)[0]).toEqual(volumeBefore);
+      expect((await pg!`SELECT state, host_id, detached_at FROM volume_attachments WHERE id = ${attachmentId}`)[0]).toEqual(attachmentBefore);
+      expect(await ops(src)).not.toContain('sandbox.start');
+      expect(await ops(tgt)).not.toContain('sandbox.fetch_snap');
+      expect(await ops(tgt)).not.toContain('sandbox.start');
     } finally {
       await finish();
     }

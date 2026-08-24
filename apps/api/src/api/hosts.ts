@@ -2279,6 +2279,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // a false-positive orphan.
     let webhookSbxRow: { orgId: string } | undefined;
     let duplicateRace = false;
+    let sandboxStateUpdatePlacementOwned = false;
     await db.transaction(async (tx) => {
       // Conditional finalize: WHERE finished_at IS NULL closes the race two
       // concurrent duplicate completes could win past the early check above —
@@ -2302,11 +2303,15 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // create-time Local attachments first and then the sandbox, which could
       // deadlock against restore/clone admission (sandbox -> attachments).
       if (body.sandboxStateUpdate?.sandboxId) {
-        await tx.execute(sql`
-          SELECT id FROM ${sandboxes}
-           WHERE id = ${body.sandboxStateUpdate.sandboxId}
-           FOR UPDATE
-        `);
+        const [lockedSandbox] = await tx.select({ hostId: sandboxes.hostId })
+          .from(sandboxes)
+          .where(eq(sandboxes.id, body.sandboxStateUpdate.sandboxId))
+          .limit(1)
+          .for('update');
+        // Finalize the old command, but never let its state payload cross a
+        // placement generation. A late completion from source host A must not
+        // mutate a sandbox now on B, release B's capacity, or alter B's mounts.
+        sandboxStateUpdatePlacementOwned = lockedSandbox?.hostId === hostId;
       }
 
       // Bridge a successful exact materialization to placement immediately.
@@ -2357,7 +2362,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         }).where(eq(hosts.id, hostId));
       }
 
-      if (body.sandboxStateUpdate) {
+      if (body.sandboxStateUpdate && sandboxStateUpdatePlacementOwned) {
         const u = body.sandboxStateUpdate;
         const upd: any = { state: u.state };
         if (u.internalIp) upd.internalIp = u.internalIp;
@@ -2649,6 +2654,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       'sandbox.resume', 'sandbox.resize_boot', 'sandbox.unarchive',
     ]);
     if (origCmd && replayVolumeOps.has(origCmd.op) && body.status === 'done'
+        && sandboxStateUpdatePlacementOwned
         && body.sandboxStateUpdate?.state === 'running' && origCmd.sandboxId) {
       try {
         if ((origCmd.op === 'sandbox.restore' || origCmd.op === 'sandbox.restore_from_backup')

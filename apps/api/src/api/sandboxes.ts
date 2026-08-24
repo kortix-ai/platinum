@@ -4880,6 +4880,20 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           + `re-placing to keep the resume STATEFUL (refsFresh=${refsFresh})`);
       }
       const mustRelocate = !origAlive || ipConflict;
+      if (mustRelocate) {
+        const activeAttachments = await currentVolumeAttachmentManifest(id);
+        if (activeAttachments.some((attachment) => attachment.type === 'local')) {
+          // Local Volume bytes are host-pinned. Refuse before schedule() books
+          // target capacity or fetches a snapshot that cannot include them.
+          await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
+          invalidateSbx(id);
+          return c.json({
+            error: 'sandbox has an attached Local Volume pinned to its current host and cannot be relocated',
+            code: 'local_volume_relocation_unsupported',
+            state: 'stopped',
+          }, 409);
+        }
+      }
       if (mustRelocate && (!refsFresh || !immutableRefs)) {
         await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
         invalidateSbx(id);
