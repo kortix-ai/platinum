@@ -93,3 +93,17 @@ describe('Shared Volume destructive reaping', () => {
     expect((storage as any).parseList(xml, prefix)).toEqual({ entries: [], nextCursor: undefined });
   });
 });
+
+describe('Shared Volume streaming upload accounting', () => {
+  test('reports authoritative object size when Bun returns zero for a streamed Response', async () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    let writes = 0;
+    (storage as any).client = { file: () => ({
+      write: async () => { writes += 1; return 0; },
+      stat: async () => ({ size: 17 }),
+    }) };
+
+    await expect(storage.put('hello.txt', new Response('shared-volume-e2e'))).resolves.toBe(17);
+    expect(writes).toBe(1);
+  });
+});

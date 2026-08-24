@@ -21,8 +21,36 @@ import { sharedVolumesEnabled } from '../config';
 // and the attachment reconciler will then converge the persisted state.
 const SHARED_ATTACHMENT_INLINE_WAIT_MS = 60_000;
 
+export function validateVolumeName(input: string): string {
+  const name = input.trim();
+  if (!name) throw new Error('volume name must not be empty');
+  if (name.length > 128) throw new Error('volume name exceeds 128 characters');
+  if (name !== name.normalize('NFC')) throw new Error('volume name must use normalized Unicode');
+  if (/\p{Cc}/u.test(name)) throw new Error('volume name contains a control character');
+  // Lone UTF-16 surrogates are replaced by the UTF-8 encoder. A round trip
+  // preserves every well-formed Unicode scalar (including emoji) exactly.
+  const roundTrip = new TextDecoder('utf-8', { fatal: true }).decode(new TextEncoder().encode(name));
+  if (roundTrip !== name) throw new Error('volume name contains malformed Unicode');
+  return name;
+}
+
+const VolumeName = z.string().transform((value, ctx) => {
+  try { return validateVolumeName(value); }
+  catch (error) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: String((error as Error).message) });
+    return z.NEVER;
+  }
+});
+
+function isDuplicateVolumeName(error: unknown): boolean {
+  const candidate = error as { code?: string; constraint?: string; cause?: { code?: string; constraint?: string } };
+  const code = candidate?.code ?? candidate?.cause?.code;
+  const constraint = candidate?.constraint ?? candidate?.cause?.constraint;
+  return code === '23505' && constraint === 'volumes_org_live_name_ci_uq';
+}
+
 const CreateBody = z.object({
-  name: z.string().trim().min(1).max(128),
+  name: VolumeName,
   type: z.enum(['local', 'shared']).default('local'),
   size_gb: z.number().int().min(1).max(500).default(1),
   mount_path: z.string().default('/mnt/data'),
@@ -46,7 +74,12 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Validate the dedicated configuration before admitting an otherwise
       // unusable object-backed resource. No host or CAS state is touched.
       if (!openSharedVolumeStorage(auth.orgId, id)) return c.json({ error: 'shared volume object storage is unavailable' }, 503);
-      await db.insert(volumes).values({ id, orgId: auth.orgId, name: body.name, type: 'shared', sizeGb: body.size_gb, state: 'available', backingType: 'shared_s3', mountPath: null });
+      try {
+        await db.insert(volumes).values({ id, orgId: auth.orgId, name: body.name, type: 'shared', sizeGb: body.size_gb, state: 'available', backingType: 'shared_s3', mountPath: null });
+      } catch (error) {
+        if (isDuplicateVolumeName(error)) return c.json({ error: 'a volume with this name already exists', code: 'duplicate_name' }, 409);
+        throw error;
+      }
       await audit(auth, 'shared_volume.create', id, c);
       return c.json({ id, name: body.name, type: 'shared', size_gb: body.size_gb, state: 'available' }, 201);
     }
@@ -73,11 +106,16 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     if (!host) return c.json({ error: 'no host' }, 503);
 
-    await db.insert(volumes).values({
-      id, orgId: auth.orgId, hostId: host.id,
-      name: body.name, type: 'local', sizeGb: body.size_gb, mountPath: body.mount_path,
-      state: 'pending',
-    });
+    try {
+      await db.insert(volumes).values({
+        id, orgId: auth.orgId, hostId: host.id,
+        name: body.name, type: 'local', sizeGb: body.size_gb, mountPath: body.mount_path,
+        state: 'pending',
+      });
+    } catch (error) {
+      if (isDuplicateVolumeName(error)) return c.json({ error: 'a volume with this name already exists', code: 'duplicate_name' }, 409);
+      throw error;
+    }
 
     // Enqueue allocation command. Per-op policy gives volume.create
     // a 60s visibility timeout and 3 max attempts (transient virtio races).
@@ -185,10 +223,15 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .patch('/:id', async (c) => {
     const auth = c.get('auth');
-    const { name } = z.object({ name: z.string().trim().min(1).max(128) }).parse(await c.req.json());
+    const { name } = z.object({ name: VolumeName }).parse(await c.req.json());
     const [v] = await db.select().from(volumes).where(and(eq(volumes.id, c.req.param('id')), orgScope(auth, volumes), sqlExpr`deleted_at IS NULL`)).limit(1);
     if (!v) return c.json({ error: 'volume not found' }, 404);
-    await db.update(volumes).set({ name }).where(eq(volumes.id, v.id));
+    try {
+      await db.update(volumes).set({ name }).where(eq(volumes.id, v.id));
+    } catch (error) {
+      if (isDuplicateVolumeName(error)) return c.json({ error: 'a volume with this name already exists', code: 'duplicate_name' }, 409);
+      throw error;
+    }
     await audit(auth, 'volume.rename', v.id, c);
     return c.json({ id: v.id, name, type: v.type });
   })

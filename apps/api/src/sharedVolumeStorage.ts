@@ -136,7 +136,13 @@ export class SharedVolumeStorage {
   file(path: string): Bun.S3File { return this.client.file(this.key(path)); }
 
   async put(path: string, body: Response, contentType?: string): Promise<number> {
-    return this.file(path).write(body, contentType ? { type: contentType } : undefined);
+    const file = this.file(path);
+    // Bun's S3File.write(Response) streams correctly but currently returns 0
+    // for a streamed Response even when bytes were persisted. S3 is strongly
+    // consistent for a completed PUT, so a HEAD is the authoritative size and
+    // keeps the control plane from buffering the request merely to count it.
+    await file.write(body, contentType ? { type: contentType } : undefined);
+    return (await file.stat()).size;
   }
 
   async stat(path: string): Promise<Bun.S3Stats | null> {
