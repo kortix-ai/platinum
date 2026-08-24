@@ -9,6 +9,7 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 workflow="$root/.github/workflows/deploy-cp.yml"
+promotion="$root/.github/workflows/promote-prod.yml"
 bundle="$root/infra/deploy-bundle.sh"
 
 bash -n "$bundle"
@@ -27,6 +28,12 @@ grep -q 'PT_ALLOW_SWEEP_INTERRUPT="${PT_ALLOW_SWEEP_INTERRUPT:-0}"' "$bundle" ||
 }
 grep -q 'PT_ALLOW_SWEEP_INTERRUPT must be 0 or 1' "$bundle" || {
   echo "FAIL: deploy-bundle no longer validates the override value"; exit 1;
+}
+grep -q '^      allow_sweep_interrupt:$' "$promotion" || {
+  echo "FAIL: canonical Production promotion cannot request the explicit override"; exit 1;
+}
+grep -q -- '-f allow_sweep_interrupt="${{ inputs.allow_sweep_interrupt }}"' "$promotion" || {
+  echo "FAIL: Production promotion does not forward its override to deploy-cp"; exit 1;
 }
 
 echo "deploy-bundle sweep override contract: clean"
