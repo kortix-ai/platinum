@@ -837,7 +837,7 @@ export async function enqueueHostCommand<O extends string>(
       && (PREFAULT_GATED_OPS.has(args.op) || STAGE_FENCED_OPS.has(args.op))) {
     visibilityTimeoutS = await sizeAwareVisibilityS(dbOrTx, args.sandboxId, args.op);
   }
-  await dbOrTx.insert(hostCommands).values({
+  const command = {
     id,
     hostId: args.hostId,
     sandboxId: args.sandboxId ?? null,
@@ -846,7 +846,50 @@ export async function enqueueHostCommand<O extends string>(
     status: 'pending',
     visibilityTimeoutS,
     maxAttempts:        args.maxAttempts        ?? policy.maxAttempts,
-  });
+  };
+
+  // cas.gc is a host-wide idempotent sweep. The partial unique index on
+  // (host_id) for pending/in_progress cas.gc rows is the authority here:
+  // concurrent CP processes can both get this far, and only one INSERT may
+  // win. Do not apply this to any other operation. Returning the existing id
+  // keeps callers' command/audit semantics intact while avoiding a duplicate
+  // queue row. A retry remains the same row and therefore remains visible to
+  // the normal retry/reconciliation machinery.
+  if (args.op === 'cas.gc') {
+    const inserted = await dbOrTx.insert(hostCommands)
+      .values(command)
+      .onConflictDoNothing()
+      .returning({ id: hostCommands.id });
+    if (inserted.length) {
+      if (!tx) wakeHost(args.hostId);
+      return inserted[0].id;
+    }
+    const existing = await dbOrTx.execute(sql`
+      SELECT id FROM host_commands
+       WHERE host_id = ${args.hostId}
+         AND op = 'cas.gc'
+         AND status IN ('pending', 'in_progress')
+       ORDER BY created_at ASC
+       LIMIT 1
+    `);
+    const existingId = (existing as Array<{ id: string }>)[0]?.id;
+    if (!existingId) {
+      // This is only possible if a conflicting row became terminal between
+      // INSERT and SELECT. Retry once; the unique index still arbitrates races.
+      const retried = await dbOrTx.insert(hostCommands)
+        .values({ ...command, id: `cmd_${ulid()}` })
+        .onConflictDoNothing()
+        .returning({ id: hostCommands.id });
+      if (retried.length) {
+        if (!tx) wakeHost(args.hostId);
+        return retried[0].id;
+      }
+      throw new Error(`cas.gc enqueue lost its unique-index winner for host ${args.hostId}`);
+    }
+    return existingId;
+  }
+
+  await dbOrTx.insert(hostCommands).values(command);
   // Wake any host long-polling for work — but ONLY when the row is already VISIBLE to
   // a reader. With no transaction the INSERT above autocommits, so a woken host will
   // find it. Inside a caller's transaction the row stays invisible until COMMIT, and a
