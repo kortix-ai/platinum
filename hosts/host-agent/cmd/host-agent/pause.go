@@ -1006,6 +1006,11 @@ func forceKillWedgedCHFromDisk(sandboxID string) error {
 			"(uninterruptible I/O wedge); guest IP %q and tap %q NOT released because the VM is still running",
 			sandboxID, survivors, chKillVerifyTimeout, ip, tap)
 	}
+	// This path has no vmEntry (the VMM was never re-adopted), but persisted
+	// Shared Volume metadata is sufficient to drain its host FUSE cache.  Run it
+	// only after CH death is proven: an unkillable VMM can still be the writer
+	// behind an acknowledged rclone cache entry.
+	cleanupSharedVolumesForSandboxFromDisk(sandboxID, "wedged CH cleanup")
 
 	// Reclaim the network resources the dead CH was holding.
 	if tap != "" {

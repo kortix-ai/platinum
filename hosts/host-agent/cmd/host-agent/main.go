@@ -813,6 +813,11 @@ func main() {
 	// ctx.Done, but this covers the paths where the loop never started (secrets
 	// disabled, an early fatal) and costs nothing when there is nothing armed.
 	defer zeroizeAllSecrets("graceful shutdown")
+	// Shared-volume rclone processes are direct children and this unit uses
+	// KillMode=process, so a normal agent roll otherwise leaves their VFS cache
+	// behind.  This defer drains them before main exits; it intentionally keeps
+	// rclone alive if the bounded syncfs barrier fails.
+	defer shutdownSharedVolumes()
 
 	// 1. Register (reuse persisted host id if any). If we have a persisted
 	// host api key from a prior register, prefer it over the env-provided
@@ -1894,17 +1899,34 @@ func reapStaleVM(sandboxID string) {
 			} else if p.ipOct != 0 {
 				releaseIP(p.ipOct)
 			}
+			return // forceKillWedgedCHFromDisk drains persisted shared mounts on confirmed death
 		}
+		// A stopped/deleted sandbox has no vmEntry.  Do not infer that from a
+		// missing map entry alone: if a CH still owns its api socket, make the
+		// verified wedge killer prove death first.  Once no VMM remains, the
+		// persisted attachment metadata is sufficient to converge abandoned
+		// rclone/virtiofsd plumbing left by an agent crash or stale command.
+		jailDir := filepath.Join(dataRoot, "vms", sandboxID)
+		if findCHPidForSock(filepath.Join(jailDir, "api.sock")) > 0 {
+			if err := forceKillWedgedCHFromDisk(sandboxID); err != nil {
+				log.Printf("[host-agent] reapStaleVM: %s live untracked CH not reclaimed: %v", sandboxID, err)
+			}
+			return
+		}
+		cleanupSharedVolumesForSandboxFromDisk(sandboxID, "stale disk cleanup")
 		return
 	}
-	// Kill the CH process associated with this api.sock
-	if out, err := exec.Command("pgrep", "-f", v.apiSock).Output(); err == nil {
-		for _, pid := range strings.Fields(string(out)) {
-			if p, err := strconv.Atoi(pid); err == nil {
-				syscall.Kill(p, syscall.SIGKILL)
-			}
-		}
+	// Use the verified jail-scoped killer rather than an unbounded pgrep loop.
+	// A stale control-plane row is still not authorization to terminate shared
+	// FUSE while an uninterruptible CH survives SIGKILL: it may be the last
+	// writer behind rclone's VFS cache.
+	if survivors := killCHAndWait(v.cmd, v.jailDir); len(survivors) > 0 {
+		holdGuestIPForSurvivingCH(sandboxID, v.ip, survivors, "stale reap")
+		log.Printf("[host-agent] reapStaleVM: %s CH pid(s) %v survived; shared-volume plumbing retained for retry", sandboxID, survivors)
+		return
 	}
+	killVirtiofsd(v.virtiofsdCmd)
+	cleanupSharedVolumesForTeardown(v)
 	// Full TAP teardown, not a bare `ip link del`: teardownTAP also drops the
 	// per-TAP egress jump+chain (in the right order — nft won't delete a
 	// referenced chain). A bare link-del leaked the chain, so a recycled IP
@@ -5039,6 +5061,7 @@ func releaseDeadVM(sandboxID, who string, epoch uint64) {
 	// even though this wasn't a deliberate stop.
 	if v != nil {
 		killVirtiofsd(v.virtiofsdCmd)
+		cleanupSharedVolumesForTeardown(v)
 		if v.tapName != "" {
 			teardownTAP(v.tapName)
 		}
@@ -5843,11 +5866,6 @@ func teardownVM(sandboxID string, keepDisk bool) {
 	}
 	survivors := killCHAndWait(v.cmd, v.jailDir)
 	killVirtiofsd(v.virtiofsdCmd)
-	// The guest/CH are already down at this point, so do not run a guest umount
-	// or re-enable the generic pt-share path.  Tear down each attachment's
-	// dedicated virtiofsd + host S3-FUSE mount before potentially removing its
-	// jail directory.
-	cleanupSharedVolumesForTeardown(v)
 	if len(survivors) > 0 {
 		// A hypervisor on this jail outlived SIGKILL, so the VM is still
 		// running. For a tracked child the Wait inside killCHAndWait is proof of
@@ -5862,6 +5880,12 @@ func teardownVM(sandboxID string, keepDisk bool) {
 		holdGuestIPForSurvivingCH(sandboxID, v.ip, survivors, "teardown")
 		return
 	}
+	// The guest/CH are confirmed down at this point, so do not run a guest
+	// umount or re-enable generic pt-share.  Only now is it safe to drain and
+	// terminate each attachment's dedicated virtiofsd + host S3-FUSE mount: a
+	// surviving VMM may still issue writes, and killing rclone first would turn
+	// those acknowledged writes into EIO.
+	cleanupSharedVolumesForTeardown(v)
 	if v.tapName != "" {
 		teardownTAP(v.tapName)
 	}

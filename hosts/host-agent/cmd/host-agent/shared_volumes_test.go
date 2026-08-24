@@ -1,11 +1,42 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestSharedVolumeDrainDoesNotTerminateBeforeFlush(t *testing.T) {
+	m := &sharedVolumeMount{AttachmentID: "att_drain"}
+	var calls []string
+	errFlush := errors.New("object store unavailable")
+	err := drainSharedVolumeWith(m, sharedVolumeDrainOps{
+		flush:   func(*sharedVolumeMount) error { calls = append(calls, "flush"); return errFlush },
+		stop:    func(*sharedVolumeMount) error { calls = append(calls, "stop"); return nil },
+		unmount: func(*sharedVolumeMount) error { calls = append(calls, "unmount"); return nil },
+	})
+	if !errors.Is(err, errFlush) {
+		t.Fatalf("drain error=%v want flush error", err)
+	}
+	if got, want := strings.Join(calls, ","), "flush"; got != want {
+		t.Fatalf("failed flush terminated plumbing: calls=%q want=%q", got, want)
+	}
+
+	calls = nil
+	err = drainSharedVolumeWith(m, sharedVolumeDrainOps{
+		flush:   func(*sharedVolumeMount) error { calls = append(calls, "flush"); return nil },
+		stop:    func(*sharedVolumeMount) error { calls = append(calls, "stop"); return nil },
+		unmount: func(*sharedVolumeMount) error { calls = append(calls, "unmount"); return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.Join(calls, ","), "flush,stop,unmount"; got != want {
+		t.Fatalf("durable drain order=%q want=%q", got, want)
+	}
+}
 
 func sharedVolumeArgValue(args []string, flag string) string {
 	for i := range args[:len(args)-1] {
@@ -125,6 +156,53 @@ func TestSharedVolumeCHDeviceIDIsExplicitAndStable(t *testing.T) {
 	}
 	if got := sharedVolumeFSDeviceID(m); got != m.Tag {
 		t.Fatalf("remove-device id=%q want %q", got, m.Tag)
+	}
+}
+
+func TestSharedVolumeVirtiofsSupervisorMatchesDurableShareContract(t *testing.T) {
+	fn := funcBody(t, srcOf(t, "shared_volumes.go"), "func superviseSharedVolumeVirtiofsd(")
+	for _, want := range []string{
+		"cmd.Wait()",                           // exactly one supervisor owns reaping after publish
+		"v.sharedVolumes[m.AttachmentID] == m", // attachment + epoch liveness fence
+		"v.epoch == m.Epoch",
+		"startSharedVolumeVirtiofsd(",
+		"m.SocketPath", // CH reconnects to the same socket path
+		"maxRespawns   = 5",
+	} {
+		if !strings.Contains(fn, want) {
+			t.Fatalf("shared virtiofsd supervisor lost durable-share invariant %q", want)
+		}
+	}
+	stop := funcBody(t, srcOf(t, "shared_volumes.go"), "func stopSharedVolumeVirtiofsd(")
+	if !strings.Contains(stop, "<-m.virtiofsDone") || strings.Contains(stop, "cmd.Wait()") {
+		t.Fatal("teardown must wait for the supervisor to reap virtiofsd, not race a second Wait")
+	}
+}
+
+func TestSharedVolumeDeathAndWedgePathsUseOneDrain(t *testing.T) {
+	main := srcOf(t, "main.go")
+	for _, decl := range []string{
+		"func releaseDeadVM(",
+		"func reapStaleVM(",
+		"func teardownVM(sandboxID string, keepDisk bool) {",
+	} {
+		if !strings.Contains(funcBody(t, main, decl), "cleanupSharedVolumesForTeardown(") {
+			t.Fatalf("%s bypasses shared-volume drain", decl)
+		}
+	}
+	pause := funcBody(t, srcOf(t, "pause.go"), "func forceKillWedgedCHFromDisk(")
+	if !strings.Contains(pause, "cleanupSharedVolumesForSandboxFromDisk(") {
+		t.Fatal("wedged recovered VMM cleanup bypasses persisted shared-volume drain")
+	}
+}
+
+func TestSharedVolumeDeletePreservesUndrainedMountState(t *testing.T) {
+	fn := funcBody(t, srcOf(t, "shared_volumes.go"), "func removeSharedVolumeMetadataForSandbox(")
+	active := strings.Index(fn, "sharedVolumeActive.Load")
+	drain := strings.Index(fn, "detachSharedVolumeMount(stale, false)")
+	remove := strings.Index(fn, "os.RemoveAll")
+	if active < 0 || drain < 0 || remove < 0 || active > remove || drain > remove {
+		t.Fatal("delete must preserve active/undrained mount state until its durable drain succeeds")
 	}
 }
 
