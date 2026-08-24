@@ -9,7 +9,7 @@ import { ulid } from 'ulid';
 import { db } from '../db/client';
 import { volumes, volumeAttachments, volumeSnapshots, volumeWriteLeases, hostCommands, hosts, sandboxes } from '../db/schema';
 import { audit as writeAudit } from '../audit';
-import { eq, and, sql as sqlExpr, desc, isNull } from 'drizzle-orm';
+import { eq, and, sql as sqlExpr, desc, isNull, getTableColumns } from 'drizzle-orm';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { orgScope, waitForCommand } from './_helpers';
 import type { AuthCtx } from '../auth';
@@ -255,7 +255,13 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const includeDeleted = c.req.query('include_deleted') === 'true';
     const scope = orgScope(auth, volumes);
     const where = includeDeleted ? scope : and(scope, sqlExpr`deleted_at IS NULL`)!;
-    const rows = await db.select().from(volumes).where(where).orderBy(desc(volumes.createdAt)).limit(200);
+    const rows = await db.select({
+      ...getTableColumns(volumes),
+      activeAttachmentCount: sqlExpr<number>`(
+        SELECT count(*)::int FROM ${volumeAttachments} a
+         WHERE a.volume_id = ${volumes.id} AND a.detached_at IS NULL
+      )`,
+    }).from(volumes).where(where).orderBy(desc(volumes.createdAt)).limit(200);
     return c.json(rows);
   })
 

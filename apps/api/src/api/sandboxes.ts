@@ -5412,55 +5412,64 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       newPlacement: true,
     });
     if (!ok) return c.json({ error: 'host saturated — cannot place clone', code: 'capacity' }, 503);
-    // Re-roll the vsock cid if a concurrent same-host placement grabbed it
-    // between allocVsockCid's probe and this insert (else a 23505 → 500).
-    const newCid = await writeWithVsockCid(sbx.hostId!, (cid) => db.insert(sandboxes).values({
-      id: newId,
-      orgId: auth.orgId,
-      createdBy: auth.userId ?? null,
-      templateId: sbx.templateId,
-      hostId: sbx.hostId,
-      state: 'resuming',
-      lifecycleClaimedAt: sqlExpr`NOW()`,
-      cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
-      vsockCid: cid,
-      // A clone INHERITS the parent's egress policy — see inheritedNetworkMetadata.
-      // Written to the child's own row (not just the clone command) so the child is
-      // honest to GET /:id/network and replays it on every later transition of its
-      // own. sandbox.clone is fresh-TAP, so enqueueHostCommand reads it back off
-      // this row and carries it to the host.
-      metadata: { clonedFrom: id, snapshotId: snapId, ...inheritedNetworkMetadata(sbx) },
-    }));
-    if (sharedReattach.length) {
-      await db.insert(volumeAttachments).values(sharedReattach.map((attachment) => ({
-        id: `vatt_${ulid()}`,
-        volumeId: attachment.volumeId,
-        sandboxId: newId,
-        hostId: sbx.hostId,
-        mountPath: attachment.mountPath,
-        subpath: attachment.subpath,
-        mode: attachment.mode,
-        state: 'pending',
-      })));
-    }
-
     const [tpl2] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
-    await enqueueHostCommand({
-      hostId: sbx.hostId!,
-      sandboxId: newId,
-      op: 'sandbox.clone',
-      payload: { sourceSandboxId: id, sandboxId: newId, snapshotId: snapId, vsockCid: newCid,
-                 kernelPath: tpl2?.kernelPath, rootfsPath: tpl2?.rootfsPath },
-    });
+    if (!tpl2) {
+      await releaseCapacity(sbx.hostId!, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
+      return c.json({ error: 'template missing' }, 500);
+    }
+    // Re-roll the vsock cid if a concurrent same-host placement grabbed it
+    // between allocation and write. The child row, desired Shared attachments,
+    // and host command are one transaction per attempt: no billed orphan child
+    // can escape if attachment admission or enqueue fails.
+    let newCid: number;
+    try {
+      newCid = await writeWithVsockCid(sbx.hostId!, (cid) => db.transaction(async (tx) => {
+        await tx.insert(sandboxes).values({
+          id: newId,
+          orgId: auth.orgId,
+          createdBy: auth.userId ?? null,
+          templateId: sbx.templateId,
+          hostId: sbx.hostId,
+          state: 'resuming',
+          lifecycleClaimedAt: sqlExpr`NOW()`,
+          cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
+          vsockCid: cid,
+          metadata: { clonedFrom: id, snapshotId: snapId, ...inheritedNetworkMetadata(sbx) },
+        });
+        if (sharedReattach.length) {
+          await tx.insert(volumeAttachments).values(sharedReattach.map((attachment) => ({
+            id: `vatt_${ulid()}`,
+            volumeId: attachment.volumeId,
+            sandboxId: newId,
+            hostId: sbx.hostId,
+            mountPath: attachment.mountPath,
+            subpath: attachment.subpath,
+            mode: attachment.mode,
+            state: 'pending',
+          })));
+        }
+        await enqueueHostCommand({
+          hostId: sbx.hostId!,
+          sandboxId: newId,
+          op: 'sandbox.clone',
+          payload: { sourceSandboxId: id, sandboxId: newId, snapshotId: snapId, vsockCid: cid,
+                     kernelPath: tpl2.kernelPath, rootfsPath: tpl2.rootfsPath },
+        }, tx);
+      }));
+    } catch (error: any) {
+      await releaseCapacity(sbx.hostId!, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
+      return c.json({ error: 'could not admit clone', detail: String(error?.message ?? error).slice(0, 200) }, 500);
+    }
+    wakeHost(sbx.hostId!);
     await audit(auth, 'sandbox.clone', newId, c);
     // Clone and fork used to write NO billing anchor: no sandbox.create row and
     // no watermark, so the sampler fell back to created_at for them and the
     // "emitCreate always writes a row" comment in billing.ts was false for two
     // production paths.
     fireForget('emitCreate', emitCreate(sbx.orgId, newId, auth.userId ?? null, sbx.cpu, sbx.ramMb, sbx.diskGb));
-    // Awaited, so the anchor exists before the caller can act on the clone. The
-    // insert is not transactional here (writeWithVsockCid retries it), so a
-    // failure is logged rather than fatal — the reconciler adopts the orphan.
+    // Awaited, so the billing anchor exists before the caller can act on the
+    // already-atomically-admitted clone. A billing failure remains non-fatal;
+    // the billing reconciler adopts the sandbox from its committed row.
     await ensureWatermark(newId).catch((e: any) => console.warn(`[billing] clone watermark ${newId}: ${e?.message ?? e}`));
     return c.json({
       id: newId, cloned_from: id, snapshot_id: snapId, state: 'resuming',
@@ -5582,39 +5591,45 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       newPlacement: true,
     });
     if (!ok) return c.json({ error: 'host saturated — cannot place fork', code: 'capacity', snapshot_id: snapId }, 503);
-    // Re-roll the vsock cid on a concurrent same-host collision (else 23505 → 500).
-    const newCid = await writeWithVsockCid(sbx.hostId!, (cid) => db.insert(sandboxes).values({
-      id: newId, orgId: auth.orgId, createdBy: auth.userId ?? null, templateId: sbx.templateId, hostId: sbx.hostId,
-      state: 'resuming', lifecycleClaimedAt: sqlExpr`NOW()`, cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, vsockCid: cid,
-      // Lineage as a first-class column so the panel can render the tree
-      // without having to grep through metadata blobs.
-      forkedFromId: id,
-      language: sbx.language ?? null,
-      envVars: (sbx as any).envVars ?? {},
-      lastActivityAt: new Date(),
-      // A fork INHERITS the parent's egress policy, same rule and same reasons as
-      // /clone above (the fork boots from the parent's memory image, so a
-      // locked-down parent must not be able to mint an open child).
-      metadata: { forkedFrom: id, snapshotId: snapId, ...inheritedNetworkMetadata(sbx) },
-    }));
-    if (sharedReattach.length) {
-      await db.insert(volumeAttachments).values(sharedReattach.map((attachment) => ({
-        id: `vatt_${ulid()}`,
-        volumeId: attachment.volumeId,
-        sandboxId: newId,
-        hostId: sbx.hostId,
-        mountPath: attachment.mountPath,
-        subpath: attachment.subpath,
-        mode: attachment.mode,
-        state: 'pending',
-      })));
-    }
     const [tpl3] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
-    await enqueueHostCommand({
-      hostId: sbx.hostId!, sandboxId: newId, op: 'sandbox.clone',
-      payload: { sourceSandboxId: id, sandboxId: newId, snapshotId: snapId, vsockCid: newCid,
-                 kernelPath: tpl3?.kernelPath, rootfsPath: tpl3?.rootfsPath },
-    });
+    if (!tpl3) {
+      await releaseCapacity(sbx.hostId!, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
+      return c.json({ error: 'template missing', snapshot_id: snapId }, 500);
+    }
+    try {
+      await writeWithVsockCid(sbx.hostId!, (cid) => db.transaction(async (tx) => {
+        await tx.insert(sandboxes).values({
+          id: newId, orgId: auth.orgId, createdBy: auth.userId ?? null, templateId: sbx.templateId, hostId: sbx.hostId,
+          state: 'resuming', lifecycleClaimedAt: sqlExpr`NOW()`, cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, vsockCid: cid,
+          forkedFromId: id,
+          language: sbx.language ?? null,
+          envVars: (sbx as any).envVars ?? {},
+          lastActivityAt: new Date(),
+          metadata: { forkedFrom: id, snapshotId: snapId, ...inheritedNetworkMetadata(sbx) },
+        });
+        if (sharedReattach.length) {
+          await tx.insert(volumeAttachments).values(sharedReattach.map((attachment) => ({
+            id: `vatt_${ulid()}`,
+            volumeId: attachment.volumeId,
+            sandboxId: newId,
+            hostId: sbx.hostId,
+            mountPath: attachment.mountPath,
+            subpath: attachment.subpath,
+            mode: attachment.mode,
+            state: 'pending',
+          })));
+        }
+        await enqueueHostCommand({
+          hostId: sbx.hostId!, sandboxId: newId, op: 'sandbox.clone',
+          payload: { sourceSandboxId: id, sandboxId: newId, snapshotId: snapId, vsockCid: cid,
+                     kernelPath: tpl3.kernelPath, rootfsPath: tpl3.rootfsPath },
+        }, tx);
+      }));
+    } catch (error: any) {
+      await releaseCapacity(sbx.hostId!, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
+      return c.json({ error: 'could not admit fork', detail: String(error?.message ?? error).slice(0, 200), snapshot_id: snapId }, 500);
+    }
+    wakeHost(sbx.hostId!);
     await audit(auth, 'sandbox.fork', newId, c);
     fireForget('emitCreate', emitCreate(sbx.orgId, newId, auth.userId ?? null, sbx.cpu, sbx.ramMb, sbx.diskGb));
     await ensureWatermark(newId).catch((e: any) => console.warn(`[billing] fork watermark ${newId}: ${e?.message ?? e}`));

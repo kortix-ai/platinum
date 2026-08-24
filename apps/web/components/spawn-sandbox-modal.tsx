@@ -47,6 +47,11 @@ interface Volume {
   mount_path?: string;
 }
 
+function defaultSharedMount(v: Volume): string {
+  const raw = (v.name || v.id).toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
+  return '/mnt/' + (raw || v.id);
+}
+
 // One org secret, as GET /v1/secrets returns it. `allow` is the exact hostnames
 // the proxy may spend it on and `headers` the header names it may be written
 // into — the egress line below is computed from those, so attaching a credential
@@ -257,10 +262,6 @@ export function SpawnSandboxModal({
     : (localVolumes.find(v => v.id === volIds[0])?.hostId ?? localVolumes.find(v => v.id === volIds[0])?.host_id ?? null);
   const toggleVol = (id: string) =>
     setVolIds(curr => curr.includes(id) ? curr.filter(x => x !== id) : [...curr, id]);
-  const defaultSharedMount = (v: Volume) => {
-    const raw = (v.name || v.id).toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
-    return '/mnt/' + (raw || v.id);
-  };
   const toggleSharedVolume = (v: Volume) => setSharedAttachments(curr => {
     const existing = curr.find(a => a.volumeId === v.id);
     return existing

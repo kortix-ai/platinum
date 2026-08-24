@@ -32,8 +32,7 @@ const selectChain: any = {
     return Promise.resolve(selectQueue.shift() ?? []).then(onFulfilled, onRejected);
   },
 };
-mock.module('../db/client', () => ({
-  db: {
+const dbStub: any = {
     select: () => selectChain,
     execute: async () => [],                      // allocVsockCid probe → cid looks free
     insert: () => ({
@@ -56,8 +55,10 @@ mock.module('../db/client', () => ({
       onConflictDoNothing: () => ({}),
     }),
     update: () => ({ set: () => ({ where: async () => undefined }) }),
-    transaction: async (cb: any) => cb({}),
-  },
+};
+dbStub.transaction = async (cb: any) => cb(dbStub);
+mock.module('../db/client', () => ({
+  db: dbStub,
   sql: {}, url: '',
 }));
 

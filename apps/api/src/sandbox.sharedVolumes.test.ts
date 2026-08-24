@@ -52,6 +52,8 @@ test('shared attachment listing is available independently of legacy attached_to
   expect(list).toContain('volumeAttachments');
   expect(list).toContain('include_detached');
   expect(list).toContain('sharedVolumesEnabled(v.orgId');
+  expect(volumes).toContain('activeAttachmentCount');
+  expect(volumes).toContain('a.detached_at IS NULL');
 });
 
 test('Local and Shared attachments reserve one cross-type mount namespace', () => {

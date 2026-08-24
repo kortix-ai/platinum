@@ -17,6 +17,9 @@ test('clone and fork force a policy and never silently clone mutable storage', (
   expect(route).toContain("volume_clone_unsupported");
   expect(route).toContain("local_volume_reattach_unsupported");
   expect(route).toContain("Shared Volume writes are shared");
+  expect(route).toContain('writeWithVsockCid(sbx.hostId!, (cid) => db.transaction(async (tx) => {');
+  expect(route).toContain("op: 'sandbox.clone'");
+  expect(route).toContain('}, tx);');
 });
 
 test('Shared attachment recovery runs from control-plane command completion', () => {

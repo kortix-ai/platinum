@@ -6856,7 +6856,9 @@ function Volumes({ api, me, authedAt }) {
               h('td', null, h('span', { className: 'badge ' + (v.type === 'shared' ? 'border-sky-800 text-sky-300' : 'border-zinc-700 text-zinc-300') }, v.type === 'shared' ? 'shared' : 'local')),
               h('td', null, h('span', { className: 'badge ' + (v.state === 'attached' ? 'border-emerald-700 text-emerald-400' : v.state === 'available' ? 'border-zinc-700 text-zinc-400' : v.state === 'deleting' ? 'border-amber-700 text-amber-300' : 'border-amber-700 text-amber-400') }, v.state)),
               h('td', { className: 'text-zinc-400 text-[12px] tabular-nums whitespace-nowrap' },
-                fmtBytes(v.sizeBytes ?? v.size_bytes) || ((v.sizeGb ?? v.size_gb) + ' GiB cap')),
+                v.type === 'shared'
+                  ? `${fmtBytes(v.usageBytes ?? v.usage_bytes ?? 0)} / ${v.sizeGb ?? v.size_gb} GiB`
+                  : `${v.sizeGb ?? v.size_gb} GiB`),
               h('td', { className: 'text-zinc-500 text-[12px] tabular-nums' },
                 v.type === 'shared' ? (v.activeAttachmentCount ?? v.active_attachment_count ?? '—') : ((v.attachedTo ?? v.attached_to) ? '1' : '0')),
               h('td', { className: 'text-zinc-500 text-[12px] font-mono max-w-[180px]' },
@@ -6867,7 +6869,9 @@ function Volumes({ api, me, authedAt }) {
                 (v.type === 'shared' || v.state === 'attached') && h('button', { onClick: () => detach(v), className: 'btn-ghost text-[11px] mr-1' }, 'detach'),
                 v.type === 'shared' && h('button', { onClick: () => setDetailsFor(v), className: 'btn-ghost text-[11px] mr-1' }, 'details'),
                 h('button', { onClick: () => rename(v), className: 'btn-ghost text-[11px] mr-1' }, 'rename'),
-                !['attached', 'deleting', 'deleted'].includes(v.state) && h('button', { onClick: () => del(v), className: 'btn-ghost text-[11px] text-red-400' }, 'delete'),
+                !['attached', 'deleting', 'deleted'].includes(v.state)
+                  && (v.type !== 'shared' || Number(v.activeAttachmentCount ?? v.active_attachment_count ?? 0) === 0)
+                  && h('button', { onClick: () => del(v), className: 'btn-ghost text-[11px] text-red-400' }, 'delete'),
               ),
             )),
         ),
@@ -6904,8 +6908,8 @@ function VolumeCreateModal({ api, sbxs, sharedEnabled, onClose, onDone }) {
       if (sbxId && type === 'local') body.sandbox_id = sbxId;
       const r = await api.post('/v1/volumes', body);
       if (sbxId && type === 'shared') {
-        await api.post(`/v1/volumes/${r.id}/attach`, { sandbox_id: sbxId, mount_path: mount, subpath, mode });
-        toast.success(`Shared Volume created · attached at ${mount}`);
+        const attached = await api.post(`/v1/volumes/${r.id}/attach`, { sandbox_id: sbxId, mount_path: mount, subpath, mode });
+        toast.success(attached?.state === 'pending' ? `Shared Volume created · attach queued for ${mount}` : `Shared Volume created · attached at ${mount}`);
       } else if (r.state === 'attached') toast.success(`Local Volume created · attached at ${mount}`);
       else if (r.warning) toast.success(`volume created (${r.warning})`);
       else toast.success(`${type === 'shared' ? 'Shared' : 'Local'} Volume created`);
@@ -6989,12 +6993,12 @@ function VolumeAttachModal({ api, volume, onClose, onDone }) {
       const defaultTarget = volume.type === 'shared' ? all[0] : all.find(s => (s.hostId ?? s.host_id) === volHost);
       if (defaultTarget) setTarget(defaultTarget.id);
     }).catch(() => setSandboxes([]));
-  }, [api, volume.id, volHost]);
+  }, [api, volume.id, volume.type, volHost]);
   const submit = async () => {
     if (!target) return;
     setBusy(true);
-    try { await api.post(`/v1/volumes/${volume.id}/attach`, { sandbox_id: target, mount_path: mount, ...(volume.type === 'shared' ? { subpath, mode } : {}) });
-          toast.success(`attached to ${target.slice(0, 22)} at ${mount}`); onDone();
+    try { const result = await api.post(`/v1/volumes/${volume.id}/attach`, { sandbox_id: target, mount_path: mount, ...(volume.type === 'shared' ? { subpath, mode } : {}) });
+          toast.success(result?.state === 'pending' ? `attach queued for ${target.slice(0, 22)} at ${mount}` : `attached to ${target.slice(0, 22)} at ${mount}`); onDone();
     } catch { /* toasted */ } finally { setBusy(false); }
   };
   const sameHostCount = (sandboxes ?? []).filter(s => (s.hostId ?? s.host_id) === volHost).length;

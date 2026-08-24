@@ -8,23 +8,31 @@ import { callTool, connectServer, routeMock } from './helpers.js';
 const pt = (fetch: typeof globalThis.fetch) => new Platinum({ token: 'x', apiUrl: 'http://mock', fetch });
 
 describe('Shared Volume tools', () => {
-  it('creates, attaches RO subpath, lists files, and mints a bounded presign through the SDK', async () => {
+  it('creates, attaches RO subpath, snapshots, lists files, and mints a bounded download through the SDK', async () => {
     const mock = routeMock([
       { method: 'POST', path: '/v1/volumes', respond: () => ({ json: { id: 'vol_1', name: 'project', type: 'shared', size_gb: 20, state: 'available' } }) },
       { method: 'POST', path: '/v1/volumes/vol_1/attach', respond: () => ({ json: { id: 'vatt_1', volume_id: 'vol_1', sandbox_id: 'sbx_1', mount_path: '/mnt/project', subpath: 'alice', mode: 'ro', state: 'attached' } }) },
+      { method: 'POST', path: '/v1/volumes/vol_1/snapshots', respond: () => ({ json: { id: 'vsnap_1', volume_id: 'vol_1', state: 'available' } }) },
+      { method: 'GET', path: '/v1/volumes/vol_1/snapshots', respond: () => ({ json: [{ id: 'vsnap_1', volume_id: 'vol_1', state: 'available' }] }) },
+      { method: 'POST', path: '/v1/volumes/vol_1/snapshots/vsnap_1/restore', respond: () => ({ json: { id: 'vsnap_1', volume_id: 'vol_1', state: 'available' } }) },
+      { method: 'DELETE', path: '/v1/volumes/vol_1/snapshots/vsnap_1', respond: () => ({ json: { id: 'vsnap_1', volume_id: 'vol_1', state: 'deleted' } }) },
       { method: 'GET', path: '/v1/volumes/vol_1/files', respond: () => ({ json: { path: 'alice', entries: [{ path: 'alice/readme.md', name: 'readme.md', type: 'file', size_bytes: 2 }], next_cursor: null } }) },
-      { method: 'POST', path: '/v1/volumes/vol_1/files/presign', respond: () => ({ json: { path: 'alice/model.bin', operation: 'upload', url: 'https://signed.example/upload', expires_in: 900 } }) },
+      { method: 'POST', path: '/v1/volumes/vol_1/files/presign', respond: () => ({ json: { path: 'alice/model.bin', operation: 'download', url: 'https://signed.example/download', expires_in: 900 } }) },
     ]);
     const { client, close } = await connectServer(pt(mock.fetch), { permissions: ALL_PERMISSIONS });
     expect((await callTool(client, 'volume_create', { name: 'project', type: 'shared', size_gb: 20 })).isError).toBeFalsy();
     expect((await callTool(client, 'volume_attach', { volume_id: 'vol_1', sandbox_id: 'sbx_1', mount_path: '/mnt/project', subpath: 'alice', mode: 'ro' })).isError).toBeFalsy();
+    expect((await callTool(client, 'volume_snapshot_create', { volume_id: 'vol_1' })).structuredContent!.snapshot.id).toBe('vsnap_1');
+    expect((await callTool(client, 'volume_snapshots_list', { volume_id: 'vol_1' })).structuredContent!.snapshots).toHaveLength(1);
+    expect((await callTool(client, 'volume_snapshot_restore', { volume_id: 'vol_1', snapshot_id: 'vsnap_1' })).isError).toBeFalsy();
+    expect((await callTool(client, 'volume_snapshot_delete', { volume_id: 'vol_1', snapshot_id: 'vsnap_1' })).isError).toBeFalsy();
     expect((await callTool(client, 'volume_files_list', { volume_id: 'vol_1', path: 'alice' })).structuredContent!.entries).toHaveLength(1);
-    const signed = await callTool(client, 'volume_file_presign', { volume_id: 'vol_1', path: 'alice/model.bin', operation: 'upload', expires_in: 900 });
-    expect(signed.structuredContent!.url).toBe('https://signed.example/upload');
+    const signed = await callTool(client, 'volume_file_presign', { volume_id: 'vol_1', path: 'alice/model.bin', operation: 'download', expires_in: 900 });
+    expect(signed.structuredContent!.url).toBe('https://signed.example/download');
 
     expect(mock.calls[0].body).toEqual({ name: 'project', type: 'shared', size_gb: 20 });
     expect(mock.calls[1].body).toEqual({ sandbox_id: 'sbx_1', mount_path: '/mnt/project', subpath: 'alice', mode: 'ro' });
-    expect(mock.calls[3].body).toEqual({ path: 'alice/model.bin', operation: 'upload', expires_in: 900 });
+    expect(mock.calls[7].body).toEqual({ path: 'alice/model.bin', operation: 'download', expires_in: 900 });
     await close();
   });
 
@@ -45,17 +53,15 @@ describe('Shared Volume tools', () => {
     await close();
   });
 
-  it('splits download and upload presigns across read and write permission grants', async () => {
+  it('registers download presigns only for read grants', async () => {
     const downloadMock = routeMock([{ method: 'POST', path: '/v1/volumes/vol_1/files/presign', respond: () => ({ json: { path: 'x', operation: 'download', url: 'https://signed.example/get', expires_in: 60 } }) }]);
     const read = await connectServer(pt(downloadMock.fetch), { permissions: ['read'] });
     expect((await callTool(read.client, 'volume_file_presign', { volume_id: 'vol_1', path: 'x', operation: 'download', expires_in: 60 })).isError).toBeFalsy();
     expect((await callTool(read.client, 'volume_file_presign', { volume_id: 'vol_1', path: 'x', operation: 'upload', expires_in: 60 })).isError).toBe(true);
     await read.close();
 
-    const uploadMock = routeMock([{ method: 'POST', path: '/v1/volumes/vol_1/files/presign', respond: () => ({ json: { path: 'x', operation: 'upload', url: 'https://signed.example/put', expires_in: 60 } }) }]);
-    const write = await connectServer(pt(uploadMock.fetch), { permissions: ['write'] });
-    expect((await callTool(write.client, 'volume_file_presign', { volume_id: 'vol_1', path: 'x', operation: 'upload', expires_in: 60 })).isError).toBeFalsy();
-    expect((await callTool(write.client, 'volume_file_presign', { volume_id: 'vol_1', path: 'x', operation: 'download', expires_in: 60 })).isError).toBe(true);
+    const write = await connectServer(pt(routeMock([]).fetch), { permissions: ['write'] });
+    expect((await write.client.listTools()).tools.map((tool) => tool.name)).not.toContain('volume_file_presign');
     await write.close();
   });
 });

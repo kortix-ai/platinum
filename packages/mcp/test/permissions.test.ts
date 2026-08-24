@@ -13,18 +13,20 @@ const pt = (f: typeof fetch) => new Platinum({ token: 'x', apiUrl: 'http://mock'
 // The complete tool set by group (current scope).
 const READ = ['fs_list', 'fs_read', 'fs_search', 'fs_stat', 'sandbox_list', 'template_list',
   'secret_list', 'secret_get', 'sandbox_secrets_list',
-  'volume_list', 'volume_get', 'volume_attachments', 'volume_files_list', 'volume_file_stat'];
+  'volume_list', 'volume_get', 'volume_attachments', 'volume_snapshots_list',
+  'volume_files_list', 'volume_file_stat'];
 const EXEC = ['run_command', 'run_code'];
 const WRITE = ['fs_write', 'fs_mkdir', 'fs_delete',
-  'volume_file_mkdir', 'volume_file_delete', 'volume_file_copy', 'volume_file_move'];
-// Presign is operation-sensitive: download requires read, upload requires
-// write. It is registered when either grant exists and the handler enforces
-// which operation that grant permits.
+  'volume_file_mkdir', 'volume_file_delete', 'volume_file_copy', 'volume_file_move',
+  'volume_snapshot_restore'];
+// Only download presigns are exposed: upload presigns would bypass the API's
+// write lease and quota admission, so the transfer tool is read-scoped.
 const TRANSFER = ['volume_file_presign'];
 const MANAGE = ['sandbox_create', 'sandbox_delete', 'sandbox_expose',
   'sandbox_unexpose', 'sandbox_revoke_exposure', 'sandbox_set_egress',
   'secret_bind', 'secret_unbind', 'secret_delete',
-  'volume_create', 'volume_attach', 'volume_detach'];
+  'volume_create', 'volume_attach', 'volume_detach',
+  'volume_snapshot_create', 'volume_snapshot_delete'];
 
 describe('T1 permission defaults', () => {
   it('T1.1 default (no opts) registers exactly read+exec+write — manage ABSENT', async () => {

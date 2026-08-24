@@ -1100,6 +1100,46 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     catch (e) { return errResult(e); }
   });
 
+  if (canVolumeRegister('read')) server.registerTool('volume_snapshots_list', {
+    title: 'List volume snapshots', description: 'List explicit immutable snapshots for a volume. Shared snapshots are S3 generations; unsupported Local capture fails explicitly on create.',
+    inputSchema: { volume_id: volumeIdSchema },
+    outputSchema: { snapshots: z.array(z.object({ id: z.string(), volume_id: z.string(), state: z.string() }).passthrough()) },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  }, async ({ volume_id }) => {
+    try { const snapshots = await client.volumes.snapshots.list(volume_id); return { content: [text(snapshots.length ? snapshots.map((s) => `${s.id}  ${s.state}`).join('\n') : 'No volume snapshots.')], structuredContent: { snapshots } }; }
+    catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('manage')) server.registerTool('volume_snapshot_create', {
+    title: 'Create volume snapshot', description: 'Create an explicit volume snapshot. Shared Volume writers must be quiesced; Local capture currently returns an explicit unsupported error.',
+    inputSchema: { volume_id: volumeIdSchema },
+    outputSchema: { snapshot: z.object({ id: z.string(), volume_id: z.string(), state: z.string() }).passthrough() },
+    annotations: { destructiveHint: false, openWorldHint: true },
+  }, async ({ volume_id }) => {
+    try { const snapshot = await client.volumes.snapshots.create(volume_id); return { content: [text(`created volume snapshot ${snapshot.id} (${snapshot.state})`)], structuredContent: { snapshot } }; }
+    catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('write')) server.registerTool('volume_snapshot_restore', {
+    title: 'Restore volume snapshot', description: 'Replace current Shared Volume data from an immutable generation. Multi-object restore is not atomic and requires writers to be detached.',
+    inputSchema: { volume_id: volumeIdSchema, snapshot_id: z.string().min(1).max(128) },
+    outputSchema: { result: z.object({ id: z.string(), volume_id: z.string(), state: z.string() }).passthrough() },
+    annotations: { destructiveHint: true, openWorldHint: true },
+  }, async ({ volume_id, snapshot_id }) => {
+    try { const result = await client.volumes.snapshots.restore(volume_id, snapshot_id); return { content: [text(`restored ${volume_id} from ${snapshot_id}`)], structuredContent: { result } }; }
+    catch (e) { return errResult(e); }
+  });
+
+  if (canVolumeRegister('manage')) server.registerTool('volume_snapshot_delete', {
+    title: 'Delete volume snapshot', description: 'Irreversibly delete one explicit volume snapshot generation.',
+    inputSchema: { volume_id: volumeIdSchema, snapshot_id: z.string().min(1).max(128) },
+    outputSchema: { result: z.object({ id: z.string(), state: z.string() }).passthrough() },
+    annotations: { destructiveHint: true, openWorldHint: true },
+  }, async ({ volume_id, snapshot_id }) => {
+    try { const result = await client.volumes.snapshots.delete(volume_id, snapshot_id); return { content: [text(`deleted volume snapshot ${snapshot_id}`)], structuredContent: { result } }; }
+    catch (e) { return errResult(e); }
+  });
+
   if (canVolumeRegister('manage')) server.registerTool('volume_create', {
     title: 'Create volume', description: 'Create a named Local Volume (fast, host-pinned, one writable sandbox) or Shared Volume (portable, multi-attach, not for databases).',
     inputSchema: { name: z.string().trim().min(1).max(128), type: z.enum(['local', 'shared']).default('local'), size_gb: z.number().int().min(1).max(500).default(1) },
@@ -1198,14 +1238,12 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     catch (e) { return errResult(e); }
   });
 
-  if (!confined && (enabled('read') || enabled('write'))) server.registerTool('volume_file_presign', {
-    title: 'Presign Shared Volume transfer', description: 'Mint a short-lived, path-bound upload or download URL for a Shared Volume file. Do not log or publish the returned URL.',
-    inputSchema: { volume_id: volumeIdSchema, path: z.string().min(1).max(1024), operation: z.enum(['upload', 'download']), expires_in: z.number().int().min(60).max(3600).default(900), content_type: z.string().max(255).optional() },
+  if (canVolumeRegister('read')) server.registerTool('volume_file_presign', {
+    title: 'Presign Shared Volume download', description: 'Mint a short-lived, path-bound download URL. Upload presigns are disabled because they bypass write leases and quota admission. Do not log or publish the returned URL.',
+    inputSchema: { volume_id: volumeIdSchema, path: z.string().min(1).max(1024), operation: z.literal('download').default('download'), expires_in: z.number().int().min(60).max(3600).default(900), content_type: z.string().max(255).optional() },
     outputSchema: { path: z.string(), operation: z.string(), url: z.string(), expires_in: z.number() }, annotations: { destructiveHint: false, openWorldHint: true },
   }, async ({ volume_id, path, operation, expires_in, content_type }) => {
     try {
-      if (operation === 'upload' && !enabled('write')) return errResult(new Error('upload presign requires write permission'));
-      if (operation === 'download' && !enabled('read')) return errResult(new Error('download presign requires read permission'));
       const result = await client.volumes.files.presign(volume_id, { path, operation, expiresIn: expires_in, contentType: content_type });
       return { content: [text(`${operation} URL for ${path}; expires in ${result.expires_in}s\n${result.url}`)], structuredContent: result };
     } catch (e) { return errResult(e); }
