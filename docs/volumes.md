@@ -82,7 +82,7 @@ Shared restore is quiesced but S3 has no multi-object atomic rename: an error is
 
 ## Shared Volume file API and quota boundary
 
-Use the direct file API while a Shared Volume is unmounted or mounted. Uploads stream through the control plane and require `Content-Length`; the API enforces the configured size against direct writes and reports `usage_bytes`/`object_count` after mutations. Because FUSE mount writes bypass the control plane, `size_gb` is not a hard organization quota or billing meter yet.
+Use the direct file API while a Shared Volume is unmounted or mounted. Uploads stream through the control plane and require `Content-Length`; the API enforces the configured size against direct writes and reports `usage_bytes`/`object_count` after mutations. Direct mutations are serialized per volume so concurrent uploads cannot each reserve the same remaining capacity; callers receive `409` and retry when another mutation is active. Because FUSE mount writes bypass the control plane, `size_gb` is not a hard organization quota or billing meter yet.
 
 ```ts
 await client.volumes.files.upload("vol_…", "datasets/train.jsonl", stream);

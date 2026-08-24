@@ -29,4 +29,6 @@ test('direct writes use expiring DB leases without holding a transaction across 
   const helper = source.slice(source.indexOf('async function withSharedWriteLease'), source.indexOf('async function recordSharedUsage'));
   expect(helper.indexOf('return await fn();')).toBeGreaterThan(helper.lastIndexOf('db.transaction'));
   expect(helper).toContain('db.delete(volumeWriteLeases)');
+  expect(helper).toContain('if (active.length) throw new SharedVolumeWriteBusyError()');
+  expect(helper.indexOf('if (active.length)')).toBeLessThan(helper.indexOf('tx.insert(volumeWriteLeases)'));
 });

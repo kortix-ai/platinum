@@ -22,10 +22,32 @@ test('clone and fork force a policy and never silently clone mutable storage', (
   expect(route).toContain('}, tx);');
 });
 
+test('clone, fork, and backup restore revalidate Shared Volumes at commit time', () => {
+  const helper = route.slice(route.indexOf('async function lockedSharedReattachPlans'), route.indexOf('function volumePolicyResponse'));
+  expect(helper).toContain("eq(volumes.orgId, orgId)");
+  expect(helper).toContain("eq(volumes.type, 'shared')");
+  expect(helper).toContain('isNull(volumes.deletedAt)');
+  expect(helper).toContain(".for('update')");
+
+  const cloneAndFork = route.slice(route.indexOf(".post('/:id/clone'"), route.indexOf(".post('/:id/run-code'"));
+  expect(cloneAndFork.match(/lockedSharedReattachPlans\(tx, sbx\.orgId/g)).toHaveLength(2);
+  expect(cloneAndFork).not.toContain('orgId: auth.orgId');
+  expect(cloneAndFork.match(/orgId: sbx\.orgId/g)).toHaveLength(2);
+
+  const backupRestore = route.slice(route.indexOf(".post('/:id/restore-from-backup'"), route.indexOf('// ── migration (cross-host)'));
+  expect(backupRestore).toContain('db.transaction(async (tx) =>');
+  expect(backupRestore).toContain('await preAdmitSharedRestoreAttachments(tx, locked.orgId, id, sched.hostId, lockedBackupManifest)');
+  expect(backupRestore).toContain('volumeAttachmentsPreAdmitted: true');
+  expect(backupRestore).toContain("op: 'sandbox.restore_from_backup'");
+  expect(backupRestore).toContain('}, tx);');
+  expect(backupRestore).toContain('releaseCapacity(sched.hostId');
+});
+
 test('Shared attachment recovery runs from control-plane command completion', () => {
   expect(hosts).toContain('replaySharedAttachmentsFromManifest');
   expect(hosts).toContain("'sandbox.restore_from_backup'");
   expect(hosts).toContain('enqueueCreateTimeSharedAttachments');
+  expect(hosts).toContain('volumeAttachmentsPreAdmitted !== true');
 });
 
 test('capture admission serializes attachment metadata without holding a transaction across host work', () => {

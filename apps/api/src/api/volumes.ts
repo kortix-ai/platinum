@@ -30,6 +30,10 @@ class SharedVolumeQuotaError extends Error {
   constructor(message: string) { super(message); }
 }
 
+class SharedVolumeWriteBusyError extends Error {
+  constructor() { super('another direct Shared Volume mutation is in progress; retry after it completes'); }
+}
+
 export function validateVolumeName(input: string): string {
   const name = input.trim();
   if (!name) throw new Error('volume name must not be empty');
@@ -564,7 +568,22 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (shared instanceof Response) return shared;
     try {
       const body = z.object({ source_path: z.string(), destination_path: z.string() }).parse(await c.req.json());
-      await withSharedWriteLease(shared.volume.id, () => shared.store.move(body.source_path, body.destination_path));
+      await withSharedWriteLease(shared.volume.id, async () => {
+        const [usage, source, destination] = await Promise.all([
+          shared.store.usage(),
+          shared.store.stat(body.source_path),
+          shared.store.stat(body.destination_path),
+        ]);
+        if (!source) throw new SharedVolumeNotFoundError('source object not found');
+        // Move is copy then delete. Admit the temporary duplicated object, not
+        // merely the final net usage, so a failed source delete cannot leave a
+        // volume beyond the direct-API quota.
+        const cap = shared.volume.sizeGb * DIRECT_UPLOAD_QUOTA_BYTES_PER_GB;
+        if (usage.sizeBytes - (destination?.size ?? 0) + source.size > cap) {
+          throw new SharedVolumeQuotaError(`move exceeds configured ${shared.volume.sizeGb} GiB volume size during its non-atomic copy phase`);
+        }
+        await shared.store.move(body.source_path, body.destination_path);
+      });
       await recordSharedUsage(shared.volume.id, shared.store);
       await audit(c.get('auth'), 'shared_volume.file_move', shared.volume.id, c);
       // Move is copy + delete and is explicitly non-atomic across paths.
@@ -1122,6 +1141,22 @@ async function withSharedWriteLease<T>(volumeId: string, fn: () => Promise<T>): 
     `) as Array<{ id: string; deleted_at: Date | null; snapshotting_at: Date | null }>;
     if (!rows[0] || rows[0].deleted_at) throw new SharedVolumeNotFoundError('volume not found');
     if (rows[0].snapshotting_at) throw new SharedVolumeSnapshotBusyError();
+    await tx.delete(volumeWriteLeases).where(and(
+      eq(volumeWriteLeases.volumeId, volumeId),
+      sqlExpr`${volumeWriteLeases.expiresAt} <= NOW()`,
+    ));
+    const active = await tx.execute(sqlExpr`
+      SELECT id
+        FROM ${volumeWriteLeases}
+       WHERE volume_id = ${volumeId}
+         AND expires_at > NOW()
+       LIMIT 1
+    `) as Array<{ id: string }>;
+    // Direct mutations are deliberately serialized for private beta. Quota
+    // admission reads exact S3 usage inside this lease; allowing two uploads
+    // to read the same starting usage lets both independently fit and jointly
+    // exceed size_gb. Mounted writes remain explicitly advisory/unmetered.
+    if (active.length) throw new SharedVolumeWriteBusyError();
     await tx.insert(volumeWriteLeases).values({
       id: leaseId,
       volumeId,
@@ -1197,7 +1232,7 @@ function sharedFileError(c: any, error: unknown): Response {
   if (error instanceof SharedVolumePathError || error instanceof z.ZodError) {
     return c.json({ error: error.message }, 400);
   }
-  if (error instanceof SharedVolumeSnapshotBusyError || error instanceof SharedVolumeQuotaError) {
+  if (error instanceof SharedVolumeSnapshotBusyError || error instanceof SharedVolumeQuotaError || error instanceof SharedVolumeWriteBusyError) {
     return c.json({ error: error.message }, 409);
   }
   // Do not reflect provider errors: they can contain endpoint details and must

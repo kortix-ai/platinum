@@ -1260,6 +1260,83 @@ async function sharedReattachPlans(orgId: string, manifest: VolumeAttachmentMani
   return shared;
 }
 
+/**
+ * Repeat reattach admission while holding the referenced volume rows. The
+ * preflight helper above gives a useful response before we reserve capacity;
+ * this lock is the commit-time arbiter that prevents Shared Volume deletion
+ * from racing a clone/fork child transaction.
+ */
+async function lockedSharedReattachPlans(tx: any, orgId: string, manifest: VolumeAttachmentManifestEntry[]) {
+  const shared = manifest.filter((entry) => entry.type === 'shared');
+  if (manifest.some((entry) => entry.type === 'local')) {
+    throw new VolumePolicyError(
+      'local_volume_reattach_unsupported',
+      'Local Volumes cannot be reattached by clone or fork; detach it and use volume_policy=omit',
+    );
+  }
+  if (!shared.length) return [] as VolumeAttachmentManifestEntry[];
+  const ids = [...new Set(shared.map((entry) => entry.volumeId))];
+  const rows = await tx.select({ id: volumes.id }).from(volumes).where(and(
+    inArray(volumes.id, ids),
+    eq(volumes.orgId, orgId),
+    eq(volumes.type, 'shared'),
+    isNull(volumes.deletedAt),
+  )).for('update');
+  if (rows.length !== ids.length) {
+    throw new VolumePolicyError('volume_reattach_unavailable', 'one or more Shared Volumes in the snapshot are no longer available');
+  }
+  return shared;
+}
+
+/**
+ * Materialize a fresh attachment generation before a restore command commits.
+ * This keeps each referenced volume and mount path leased throughout the long
+ * host restore, instead of recreating rows only after the sandbox reports
+ * running (when delete/hot-attach races are already possible).
+ */
+async function preAdmitSharedRestoreAttachments(
+  tx: any,
+  orgId: string,
+  sandboxId: string,
+  hostId: string,
+  manifest: VolumeAttachmentManifestEntry[],
+): Promise<void> {
+  const desired = await lockedSharedReattachPlans(tx, orgId, manifest);
+  if (!desired.length) return;
+  const live = await tx.execute(sqlExpr`
+    SELECT id, volume_id, mount_path, subpath, mode
+      FROM ${volumeAttachments}
+     WHERE sandbox_id = ${sandboxId}
+       AND detached_at IS NULL
+     FOR UPDATE
+  `) as Array<{ id: string; volume_id: string; mount_path: string; subpath: string; mode: 'rw' | 'ro' }>;
+  const byMount = new Map(live.map((row) => [row.mount_path, row]));
+  for (const entry of desired) {
+    const current = byMount.get(entry.mountPath);
+    if (current && (current.volume_id !== entry.volumeId || current.subpath !== entry.subpath || current.mode !== entry.mode)) {
+      throw new VolumePolicyError('volume_restore_attachment_conflict', `volume attachment at ${entry.mountPath} changed while restore was being admitted`);
+    }
+    if (current) {
+      await tx.update(volumeAttachments).set({
+        state: 'detached',
+        error: 'superseded by sandbox restore admission',
+        detachedAt: new Date(),
+        updatedAt: new Date(),
+      }).where(and(eq(volumeAttachments.id, current.id), isNull(volumeAttachments.detachedAt)));
+    }
+    await tx.insert(volumeAttachments).values({
+      id: `vatt_${ulid()}`,
+      volumeId: entry.volumeId,
+      sandboxId,
+      hostId,
+      mountPath: entry.mountPath,
+      subpath: entry.subpath,
+      mode: entry.mode,
+      state: 'pending',
+    });
+  }
+}
+
 function volumePolicyResponse(policy: VolumePolicy | undefined, manifest: VolumeAttachmentManifestEntry[]) {
   if (!manifest.length) return null;
   if (!policy) return { status: 400 as const, code: 'volume_policy_required', error: 'source sandbox has attached volumes; set volume_policy to omit, reattach, or clone explicitly' };
@@ -4390,7 +4467,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         : c.json({ error: 'no capacity' }, 503);
     }
     const [tpl] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
-    if (!tpl) return c.json({ error: 'template missing' }, 500);
+    if (!tpl) {
+      await releaseCapacity(sched.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
+      return c.json({ error: 'template missing' }, 500);
+    }
 
     // The OLD VM on the previous host keeps running until h2's next heartbeat
     // (≤5s) sees the row's host_id has changed and reaps via reapStaleVM.
@@ -4408,19 +4488,64 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // object missing, unverifiable, no capacity, template missing) returns with
     // the row still a tombstone — so a failed recovery leaves the sandbox
     // exactly as recoverable as it was, instead of half-resurrected.
-    let restoreCid: number;
     try {
-      restoreCid = await writeWithVsockCid(sched.hostId, (cid) => db.update(sandboxes).set({
-        prevHostId: sbx.hostId ?? null,
-        hostId: sched.hostId,
-        vsockCid: cid,
-        internalIp: null,
-        state: 'restoring',
-        errorMessage: null,
-        ...(undelete ? { deletedAt: null } : {}),
-      }).where(eq(sandboxes.id, id)));
+      await writeWithVsockCid(sched.hostId, (cid) => db.transaction(async (tx) => {
+        const [locked] = await tx.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1).for('update');
+        const lockedUndelete = isRecoverableTombstone(locked);
+        if (!locked || locked.orgId !== sbx.orgId || (locked.deletedAt && !lockedUndelete) || lockedUndelete !== undelete) {
+          throw new VolumePolicyError('restore_state_changed', 'sandbox restore eligibility changed while the request was being admitted; retry');
+        }
+        const lockedBackupManifest = parseVolumeAttachmentManifest((locked as any).backupVolumeAttachmentManifest);
+        if ((locked as any).backupS3Key !== bkKey || JSON.stringify(lockedBackupManifest) !== JSON.stringify(backupManifest)) {
+          throw new VolumePolicyError('restore_state_changed', 'the sandbox backup changed while restore was being admitted; retry');
+        }
+        const lockedCurrentManifest = await lockedVolumeAttachmentManifest(tx, id);
+        if (manifestsConflict(lockedCurrentManifest, lockedBackupManifest)) {
+          throw new VolumePolicyError('volume_restore_attachment_conflict', 'the sandbox attachment set changed while restore was being admitted');
+        }
+        await preAdmitSharedRestoreAttachments(tx, locked.orgId, id, sched.hostId, lockedBackupManifest);
+
+        await tx.update(sandboxes).set({
+          prevHostId: locked.hostId ?? null,
+          hostId: sched.hostId,
+          vsockCid: cid,
+          internalIp: null,
+          state: 'restoring',
+          errorMessage: null,
+          ...(undelete ? { deletedAt: null } : {}),
+        }).where(eq(sandboxes.id, id));
+
+        // Re-open billing in the same transaction as resurrection. There is
+        // never a committed live sandbox without a live billing watermark.
+        if (undelete) {
+          await tx.execute(sqlExpr`
+            UPDATE sandbox_billing_watermark
+               SET finalized_at = NULL, billed_through = now(),
+                   storage_billed_through = now(), updated_at = now()
+             WHERE sandbox_id = ${id} AND finalized_at IS NOT NULL
+          `);
+        }
+        await enqueueHostCommand({
+          hostId: sched.hostId, sandboxId: id, op: 'sandbox.restore_from_backup',
+          payload: {
+            sandboxId: id,
+            s3Key: bkKey,
+            vsockCid: cid,
+            cpu: locked.cpu,
+            ramMb: locked.ramMb,
+            gpus: locked.gpus ?? 0,
+            kernelPath: (tpl as any).kernelPath,
+            volumeAttachmentManifest: lockedBackupManifest,
+            volumeAttachmentsPreAdmitted: true,
+          },
+        }, tx);
+      }));
       invalidateSbx(id);   // the 2026-07-30 case — see invalidateSbx()
     } catch (e: any) {
+      await releaseCapacity(sched.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0).catch(() => {});
+      if (e instanceof VolumePolicyError) {
+        return c.json({ error: e.message, code: e.code }, 409);
+      }
       // Clearing deleted_at re-enters the partial unique index
       // sandboxes_org_name_uniq (org_id, name) WHERE deleted_at IS NULL — the
       // dead sandbox's name was FREED by its tombstone, so the org may have
@@ -4437,40 +4562,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       throw e;
     }
 
-    // RE-OPEN THE METER, or the recovered sandbox runs for free forever.
-    // The tombstone's terminal flush stamped sandbox_billing_watermark
-    // .finalized_at ("no further interval is ever billed for this sandbox"),
-    // and the sampler's candidate query joins `ON w.finalized_at IS NULL`
-    // (billing.ts). Clearing deleted_at alone puts the row back in the
-    // sandbox-side half of that join and leaves it out of the watermark half —
-    // a live, running, billable box that no cycle can ever pick up.
-    //
-    // Re-anchored to now() rather than left at the old billed_through: the
-    // sandbox did not exist across the gap, and the sampler would otherwise
-    // walk that dead interval forward MAX_SAMPLE_SECS at a time and charge the
-    // customer for the days their box was deleted.
-    if (undelete) {
-      await db.execute(sqlExpr`
-        UPDATE sandbox_billing_watermark
-           SET finalized_at = NULL, billed_through = now(),
-               storage_billed_through = now(), updated_at = now()
-         WHERE sandbox_id = ${id} AND finalized_at IS NOT NULL
-      `);
-    }
-
-    await enqueueHostCommand({
-      hostId: sched.hostId, sandboxId: id, op: 'sandbox.restore_from_backup',
-      payload: {
-        sandboxId: id,
-        s3Key:     bkKey,
-        vsockCid:  restoreCid,
-        cpu:       sbx.cpu,
-        ramMb:     sbx.ramMb,
-        gpus:      sbx.gpus ?? 0,
-        kernelPath: (tpl as any).kernelPath,
-        volumeAttachmentManifest: backupManifest,
-      },
-    });
+    wakeHost(sched.hostId);
     await audit(auth, 'sandbox.restore_from_backup', id, c);
     // A cleared tombstone gets its OWN audit row. The restore_from_backup row
     // above is written on every call and cannot answer "which of these brought
@@ -5326,13 +5418,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         if (manifestsConflict(lockedManifest, restoreManifest)) {
           throw new VolumePolicyError('volume_restore_attachment_conflict', 'the sandbox attachment set changed while restore was being admitted');
         }
+        await preAdmitSharedRestoreAttachments(tx, locked.orgId, id, locked.hostId, restoreManifest);
         await tx.update(sandboxes).set({ state: 'resuming', lifecycleClaimedAt: sqlExpr`NOW()` }).where(eq(sandboxes.id, id));
         await enqueueHostCommand({
           hostId: locked.hostId,
           sandboxId: id,
           op: 'sandbox.restore',
           payload: { sandboxId: id, snapshotId: snapId, vsockCid: locked.vsockCid, kernelPath: tpl.kernelPath, rootfsPath: tpl.rootfsPath,
-                     volumeAttachmentManifest: restoreManifest },
+                     volumeAttachmentManifest: restoreManifest, volumeAttachmentsPreAdmitted: true },
         }, tx);
         return locked.hostId;
       });
@@ -5424,9 +5517,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let newCid: number;
     try {
       newCid = await writeWithVsockCid(sbx.hostId!, (cid) => db.transaction(async (tx) => {
+        const admittedReattach = body.volume_policy === 'reattach'
+          ? await lockedSharedReattachPlans(tx, sbx.orgId, cloneManifest)
+          : [];
         await tx.insert(sandboxes).values({
           id: newId,
-          orgId: auth.orgId,
+          // Operators may act across orgs. The child always belongs to its
+          // source sandbox's org; caller identity must never create a phantom
+          // namespace for the source org's attachments.
+          orgId: sbx.orgId,
           createdBy: auth.userId ?? null,
           templateId: sbx.templateId,
           hostId: sbx.hostId,
@@ -5436,8 +5535,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           vsockCid: cid,
           metadata: { clonedFrom: id, snapshotId: snapId, ...inheritedNetworkMetadata(sbx) },
         });
-        if (sharedReattach.length) {
-          await tx.insert(volumeAttachments).values(sharedReattach.map((attachment) => ({
+        if (admittedReattach.length) {
+          await tx.insert(volumeAttachments).values(admittedReattach.map((attachment) => ({
             id: `vatt_${ulid()}`,
             volumeId: attachment.volumeId,
             sandboxId: newId,
@@ -5598,8 +5697,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     try {
       await writeWithVsockCid(sbx.hostId!, (cid) => db.transaction(async (tx) => {
+        const admittedReattach = body.volume_policy === 'reattach'
+          ? await lockedSharedReattachPlans(tx, sbx.orgId, sourceManifest)
+          : [];
         await tx.insert(sandboxes).values({
-          id: newId, orgId: auth.orgId, createdBy: auth.userId ?? null, templateId: sbx.templateId, hostId: sbx.hostId,
+          id: newId, orgId: sbx.orgId, createdBy: auth.userId ?? null, templateId: sbx.templateId, hostId: sbx.hostId,
           state: 'resuming', lifecycleClaimedAt: sqlExpr`NOW()`, cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, vsockCid: cid,
           forkedFromId: id,
           language: sbx.language ?? null,
@@ -5607,8 +5709,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           lastActivityAt: new Date(),
           metadata: { forkedFrom: id, snapshotId: snapId, ...inheritedNetworkMetadata(sbx) },
         });
-        if (sharedReattach.length) {
-          await tx.insert(volumeAttachments).values(sharedReattach.map((attachment) => ({
+        if (admittedReattach.length) {
+          await tx.insert(volumeAttachments).values(admittedReattach.map((attachment) => ({
             id: `vatt_${ulid()}`,
             volumeId: attachment.volumeId,
             sandboxId: newId,

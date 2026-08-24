@@ -67,6 +67,7 @@ const { sandboxesRoute } = await import('./api/sandboxes');
 let pg: ReturnType<typeof postgres> | null = null;
 const P = process.pid;
 const PREFIX = `sbx_tombstone_${P}_`;
+const VOLUME_PREFIX = `vol_tombstone_${P}_`;
 const HOST_DEAD = `host_tombstone_${P}_dead`;
 const HOST_LIVE = `host_tombstone_${P}_live`;
 let ORG_A = '', ORG_B = '', TPL = '';
@@ -154,6 +155,7 @@ afterAll(async () => {
   await pg`DELETE FROM sandbox_deletions WHERE sandbox_id LIKE ${PREFIX + '%'}`;
   await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id LIKE ${PREFIX + '%'}`;
   await pg`DELETE FROM sandboxes WHERE id LIKE ${PREFIX + '%'}`;
+  await pg`DELETE FROM volumes WHERE id LIKE ${VOLUME_PREFIX + '%'}`;
   await pg`DELETE FROM templates WHERE id = ${TPL}`;
   await pg`DELETE FROM hosts WHERE id IN (${HOST_DEAD}, ${HOST_LIVE})`;
   for (const o of [ORG_A, ORG_B]) if (o) await cleanupOrg(pg, o).catch((e) => console.warn('[cleanup]', e?.message));
@@ -168,6 +170,7 @@ beforeEach(async () => {
     await pg`DELETE FROM sandbox_deletions WHERE sandbox_id LIKE ${PREFIX + '%'}`;
     await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id LIKE ${PREFIX + '%'}`;
     await pg`DELETE FROM sandboxes WHERE id LIKE ${PREFIX + '%'}`;
+    await pg`DELETE FROM volumes WHERE id LIKE ${VOLUME_PREFIX + '%'}`;
   }
 });
 
@@ -193,6 +196,47 @@ dbTest('THE 4.87 GB: a system-destroyed sandbox with a completed backup restores
   const [cmd] = await pg!`SELECT payload FROM host_commands
                            WHERE sandbox_id = ${id} AND op = 'sandbox.restore_from_backup'`;
   expect((cmd as any).payload.s3Key).toBe(`prod/backups/${id}.tar.zst`);
+});
+
+dbTest('restore pre-admits a fresh Shared attachment generation before the host runs', async () => {
+  const id = await seed('shared_manifest');
+  const volumeId = `${VOLUME_PREFIX}shared_manifest`;
+  const oldAttachmentId = `vatt_tombstone_${P}_old`;
+  const manifest = [{ volumeId, type: 'shared', mountPath: '/mnt/project', subpath: 'alice', mode: 'rw' }];
+  await pg!`
+    INSERT INTO volumes (id, org_id, name, type, size_gb, backing_type, state)
+    VALUES (${volumeId}, ${ORG_A}, ${`restore-shared-${P}`}, 'shared', 10, 'shared_s3', 'available')
+  `;
+  await pg!`UPDATE sandboxes
+              SET backup_volume_attachment_manifest = ${pg!.json(manifest as any)}
+            WHERE id = ${id}`;
+  await pg!`
+    INSERT INTO volume_attachments
+      (id, volume_id, sandbox_id, host_id, mount_path, subpath, mode, state, attached_at)
+    VALUES
+      (${oldAttachmentId}, ${volumeId}, ${id}, ${HOST_DEAD}, '/mnt/project', 'alice', 'rw', 'attached', NOW())
+  `;
+
+  const res = await restore(id);
+  expect(res.status).toBe(200);
+  const attachments = await pg!`
+    SELECT id, host_id, state, detached_at
+      FROM volume_attachments
+     WHERE volume_id = ${volumeId}
+     ORDER BY created_at
+  ` as any[];
+  expect(attachments).toHaveLength(2);
+  expect(attachments[0].id).toBe(oldAttachmentId);
+  expect(attachments[0].detached_at).not.toBeNull();
+  expect(attachments[1].host_id).toBe(HOST_LIVE);
+  expect(attachments[1].state).toBe('pending');
+  expect(attachments[1].detached_at).toBeNull();
+  const [cmd] = await pg!`
+    SELECT payload
+      FROM host_commands
+     WHERE sandbox_id = ${id} AND op = 'sandbox.restore_from_backup'
+  ` as any[];
+  expect(cmd.payload.volumeAttachmentsPreAdmitted).toBe(true);
 });
 
 dbTest('the recovered sandbox is BILLABLE again — its watermark is re-opened', async () => {

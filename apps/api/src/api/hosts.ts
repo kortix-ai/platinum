@@ -2678,7 +2678,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (origCmd && replayVolumeOps.has(origCmd.op) && body.status === 'done'
         && body.sandboxStateUpdate?.state === 'running' && origCmd.sandboxId) {
       try {
-        if (origCmd.op === 'sandbox.restore' || origCmd.op === 'sandbox.restore_from_backup') {
+        if ((origCmd.op === 'sandbox.restore' || origCmd.op === 'sandbox.restore_from_backup')
+            && (origCmd.payload as any)?.volumeAttachmentsPreAdmitted !== true) {
+          // Rolling-upgrade compatibility for commands admitted by an older
+          // control plane. Current restore routes create fresh pending rows in
+          // the same transaction as the restore command, so replaying again
+          // here would supersede that generation after the sandbox is already
+          // visible as running.
           await replaySharedAttachmentsFromManifest(
             hostId,
             origCmd.sandboxId,
