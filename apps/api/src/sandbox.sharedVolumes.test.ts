@@ -29,7 +29,11 @@ test('explicit attachments are admitted transactionally and Shared mounts wait f
   expect(admission).toContain('tx.insert(volumeAttachments).values');
   expect(admission).toContain("state: 'pending'");
   expect(hosts).toContain('async function enqueueCreateTimeSharedAttachments');
-  expect(hosts).toContain("origCmd?.op === 'sandbox.create' && body.status === 'done'");
+  expect(hosts).toContain('const replayVolumeOps = new Set([');
+  expect(hosts).toContain("'sandbox.create', 'sandbox.clone', 'sandbox.restore', 'sandbox.restore_from_backup'");
+  expect(hosts).toContain("'sandbox.start', 'sandbox.resume', 'sandbox.resize_boot', 'sandbox.unarchive'");
+  expect(hosts).toContain("replayVolumeOps.has(origCmd.op) && body.status === 'done'");
+  expect(hosts).not.toContain("state: 'failed',\n          error: 'shared volume attach dispatch failed; retry the attachment'");
   expect(hosts).toContain("body.sandboxStateUpdate?.state === 'running'");
   expect(hosts).toContain("op: 'volume.shared_attach'");
   expect(hosts).toContain('organizationId: row.org_id');
@@ -56,4 +60,10 @@ test('Local and Shared attachments reserve one cross-type mount namespace', () =
   expect(volumes).toContain('await tx.insert(volumeAttachments).values({');
   expect(sandboxes).toContain('await tx.insert(volumeAttachments).values(vols.map');
   expect(sandboxes).toContain('validateGuestMountPath(mountPath)');
+});
+
+test('hot attachment admission rechecks the locked sandbox lifecycle state', () => {
+  expect(volumes).toContain('SELECT id, state, host_id, deleted_at');
+  expect(volumes).toContain("return { kind: 'sandbox' as const");
+  expect(volumes).toContain("sandboxRow.state !== 'running'");
 });

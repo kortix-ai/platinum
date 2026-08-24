@@ -447,6 +447,16 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // read `v`, then we would insert a live attachment and enqueue a mount
       // for a deleted volume.
       const admitted = await db.transaction(async (tx) => {
+        const lockedSandbox = await tx.execute(sqlExpr`
+          SELECT id, state, host_id, deleted_at
+            FROM ${sandboxes}
+           WHERE id = ${sharedSbx.id}
+           FOR UPDATE
+        `) as Array<{ id: string; state: string; host_id: string | null; deleted_at: Date | null }>;
+        const sandboxRow = lockedSandbox[0];
+        if (!sandboxRow || sandboxRow.deleted_at || sandboxRow.state !== 'running' || !sandboxRow.host_id) {
+          return { kind: 'sandbox' as const, state: sandboxRow?.state ?? 'missing' };
+        }
         const locked = await tx.execute(sqlExpr`
           SELECT id, deleted_at
             FROM ${volumes}
@@ -461,8 +471,8 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         )).limit(1);
         if (localCollision.length > 0) return { kind: 'collision' as const };
         try {
-          await tx.insert(volumeAttachments).values({ id: attachmentId, volumeId: v.id, sandboxId: sharedSbx.id, hostId: sharedHostId, mountPath: sharedBody.mount_path, subpath: sharedBody.subpath, mode: sharedBody.mode, state: 'pending' });
-          const commandId = await enqueueHostCommand({ hostId: sharedHostId, sandboxId: sharedSbx.id, op: 'volume.shared_attach', payload: { attachmentId, volumeId: v.id, organizationId: v.orgId, sandboxId: sharedSbx.id, mountPath: sharedBody.mount_path, subpath: sharedBody.subpath, mode: sharedBody.mode } }, tx);
+          await tx.insert(volumeAttachments).values({ id: attachmentId, volumeId: v.id, sandboxId: sharedSbx.id, hostId: sandboxRow.host_id, mountPath: sharedBody.mount_path, subpath: sharedBody.subpath, mode: sharedBody.mode, state: 'pending' });
+          const commandId = await enqueueHostCommand({ hostId: sandboxRow.host_id, sandboxId: sharedSbx.id, op: 'volume.shared_attach', payload: { attachmentId, volumeId: v.id, organizationId: v.orgId, sandboxId: sharedSbx.id, mountPath: sharedBody.mount_path, subpath: sharedBody.subpath, mode: sharedBody.mode } }, tx);
           return { kind: 'ok' as const, commandId };
         } catch (error: any) {
           // Only the active mount-path indexes are an expected 409. A lost DB
@@ -472,6 +482,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           throw error;
         }
       });
+      if (admitted.kind === 'sandbox') return c.json({ error: 'sandbox not running', state: admitted.state }, 409);
       if (admitted.kind === 'deleted') return c.json({ error: 'volume not found' }, 404);
       if (admitted.kind === 'collision') return c.json({ error: 'mount path is already attached on this sandbox' }, 409);
       const cmd = await waitForCommand(admitted.commandId, SHARED_ATTACHMENT_INLINE_WAIT_MS);
@@ -512,6 +523,15 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     const attachmentId = `vatt_${ulid()}`;
     const admitted = await db.transaction(async (tx) => {
+      const lockedSandbox = await tx.execute(sqlExpr`
+        SELECT id, state, host_id, deleted_at
+          FROM ${sandboxes}
+         WHERE id = ${sbx.id}
+         FOR UPDATE
+      `) as Array<{ id: string; state: string; host_id: string | null; deleted_at: Date | null }>;
+      const sandboxRow = lockedSandbox[0];
+      if (!sandboxRow || sandboxRow.deleted_at || sandboxRow.state !== 'running') return 'sandbox' as const;
+      if (sandboxRow.host_id !== v.hostId) return 'different_host' as const;
       const locked = await tx.execute(sqlExpr`
         SELECT id, state, deleted_at
           FROM ${volumes}
@@ -559,6 +579,8 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }, tx);
       return { kind: 'ok' as const, commandId };
     });
+    if (admitted === 'sandbox') return c.json({ error: 'sandbox not running' }, 409);
+    if (admitted === 'different_host') return c.json({ error: 'volume on different host' }, 409);
     if (admitted === 'deleted') return c.json({ error: 'volume not found' }, 404);
     if (admitted === 'unavailable') return c.json({ error: 'volume not available' }, 409);
     if (admitted === 'collision') return c.json({ error: 'mount path is already attached on this sandbox' }, 409);
@@ -603,14 +625,27 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (v.type === 'shared') {
       const body = z.object({ sandbox_id: z.string().min(1), mount_path: z.string().min(2) }).parse(await c.req.json().catch(() => ({})));
       const detachment = await db.transaction(async (tx) => {
+        const lockedSandbox = await tx.execute(sqlExpr`
+          SELECT id, state, host_id, deleted_at
+            FROM ${sandboxes}
+           WHERE id = ${body.sandbox_id}
+           FOR UPDATE
+        `) as Array<{ id: string; state: string; host_id: string | null; deleted_at: Date | null }>;
+        const sandboxRow = lockedSandbox[0];
+        if (!sandboxRow || sandboxRow.deleted_at || sandboxRow.state !== 'running' || !sandboxRow.host_id) {
+          return { kind: 'sandbox' as const, state: sandboxRow?.state ?? 'missing' };
+        }
         await tx.select({ id: volumes.id }).from(volumes).where(eq(volumes.id, v.id)).limit(1).for('update');
         const [a] = await tx.select().from(volumeAttachments).where(and(eq(volumeAttachments.volumeId, v.id), eq(volumeAttachments.sandboxId, body.sandbox_id), eq(volumeAttachments.mountPath, body.mount_path), isNull(volumeAttachments.detachedAt))).limit(1).for('update');
         if (!a || !a.hostId) return { kind: 'missing' as const };
+        if (a.hostId !== sandboxRow.host_id) return { kind: 'host_changed' as const };
         if (a.state !== 'attached') return { kind: 'busy' as const, attachmentId: a.id, state: a.state };
         await tx.update(volumeAttachments).set({ state: 'detaching', error: null, updatedAt: new Date() }).where(and(eq(volumeAttachments.id, a.id), eq(volumeAttachments.state, 'attached'), isNull(volumeAttachments.detachedAt)));
         const commandId = await enqueueHostCommand({ hostId: a.hostId, sandboxId: a.sandboxId, op: 'volume.shared_detach', payload: { attachmentId: a.id, sandboxId: a.sandboxId, mountPath: a.mountPath } }, tx);
         return { kind: 'ok' as const, attachment: a, commandId };
       });
+      if (detachment.kind === 'sandbox') return c.json({ error: 'sandbox not running', state: detachment.state }, 409);
+      if (detachment.kind === 'host_changed') return c.json({ error: 'sandbox host changed; attachment must be reconciled before detach' }, 409);
       if (detachment.kind === 'missing') return c.json({ error: 'shared attachment not found' }, 404);
       if (detachment.kind === 'busy') return c.json({ error: 'shared attachment is not attached', attachment_id: detachment.attachmentId, state: detachment.state }, 409);
       const a = detachment.attachment;

@@ -515,10 +515,11 @@ async function replaySharedAttachmentsFromManifest(
   sandboxId: string,
   manifestValue: unknown,
   forceRemount: boolean,
-): Promise<void> {
+): Promise<string[]> {
   const desired = replaySharedAttachmentManifest(manifestValue);
-  if (!desired.length) return;
-  await db.transaction(async (tx) => {
+  if (!desired.length) return [];
+  return db.transaction(async (tx) => {
+    const replayIds: string[] = [];
     const live = await tx.execute(sql`
       SELECT a.id, a.volume_id, a.mount_path, a.subpath, a.mode, a.host_id
         FROM ${volumeAttachments} a
@@ -536,13 +537,29 @@ async function replaySharedAttachmentsFromManifest(
       }
       if (current) {
         if (forceRemount || current.host_id !== hostId) {
+          // A host command is idempotent by attachment id and the dispatcher
+          // intentionally refuses to enqueue a second attach for an id that has
+          // any historical command. A restore is a NEW mount generation: close
+          // the old history row, then mint a fresh pending id so the rebuilt CH
+          // device graph is actually populated.
           await tx.update(volumeAttachments).set({
-            hostId,
-            state: 'pending',
-            error: null,
-            attachedAt: null,
+            state: 'detached',
+            error: 'superseded by sandbox restore remount',
+            detachedAt: new Date(),
             updatedAt: new Date(),
           }).where(eq(volumeAttachments.id, current.id));
+          const replayId = `vatt_${ulid()}`;
+          await tx.insert(volumeAttachments).values({
+            id: replayId,
+            volumeId: entry.volumeId,
+            sandboxId,
+            hostId,
+            mountPath: entry.mountPath,
+            subpath: entry.subpath,
+            mode: entry.mode,
+            state: 'pending',
+          });
+          replayIds.push(replayId);
         }
         continue;
       }
@@ -557,8 +574,9 @@ async function replaySharedAttachmentsFromManifest(
           isNull(volumes.deletedAt),
         )).limit(1);
       if (!volume) throw new Error(`Shared Volume ${entry.volumeId} is no longer available for restore`);
+      const replayId = `vatt_${ulid()}`;
       await tx.insert(volumeAttachments).values({
-        id: `vatt_${ulid()}`,
+        id: replayId,
         volumeId: entry.volumeId,
         sandboxId,
         hostId,
@@ -567,7 +585,9 @@ async function replaySharedAttachmentsFromManifest(
         mode: entry.mode,
         state: 'pending',
       });
+      replayIds.push(replayId);
     }
+    return replayIds;
   });
 }
 
@@ -2651,7 +2671,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // vsock-dependent attach command.  Restore paths first materialize any
     // missing metadata from their snapshot/backup manifest; clone/fork already
     // admitted pending rows alongside the child sandbox row.
-    const replayVolumeOps = new Set(['sandbox.create', 'sandbox.clone', 'sandbox.restore', 'sandbox.restore_from_backup']);
+    const replayVolumeOps = new Set([
+      'sandbox.create', 'sandbox.clone', 'sandbox.restore', 'sandbox.restore_from_backup',
+      'sandbox.start', 'sandbox.resume', 'sandbox.resize_boot', 'sandbox.unarchive',
+    ]);
     if (origCmd && replayVolumeOps.has(origCmd.op) && body.status === 'done'
         && body.sandboxStateUpdate?.state === 'running' && origCmd.sandboxId) {
       try {
@@ -2660,22 +2683,21 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             hostId,
             origCmd.sandboxId,
             (origCmd.payload as any)?.volumeAttachmentManifest,
-            origCmd.op === 'sandbox.restore_from_backup',
+            // Both restore implementations replace/rebuild the CH device
+            // graph. A row that still says attached on the same host is desired
+            // metadata, not proof that the new guest has a live virtio-fs
+            // device; force it back through the attach command.
+            true,
           );
         }
         await enqueueCreateTimeSharedAttachments(hostId, origCmd.sandboxId);
       } catch (error: any) {
         console.error(`[hosts] could not replay shared attachments for ${origCmd.sandboxId}: ${error?.message ?? error}`);
-        await db.update(volumeAttachments).set({
-          state: 'failed',
-          error: 'shared volume attach dispatch failed; retry the attachment',
-          detachedAt: new Date(),
-          updatedAt: new Date(),
-        }).where(and(
-          eq(volumeAttachments.sandboxId, origCmd.sandboxId),
-          eq(volumeAttachments.state, 'pending'),
-          isNull(volumeAttachments.detachedAt),
-        )).catch(() => {});
+        // Keep desired attachment rows pending and retryable. In particular,
+        // never terminalize every pending row on the sandbox here: that can
+        // include Local attachments and unrelated concurrent hot-attaches.
+        // The next successful lifecycle completion/reconciler pass retries
+        // Shared rows that still have no command for their attachment id.
       }
     }
 

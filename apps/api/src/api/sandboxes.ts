@@ -5043,9 +5043,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
 
     const volumeAttachmentManifest = await currentVolumeAttachmentManifest(id);
-    // The host-local ext4 disk is deliberately outside the sandbox rootfs
-    // snapshot.  Until the host agent implements a filesystem freeze/flush
-    // protocol, claiming a consistent Local Volume snapshot would be false.
+    // A CH memory snapshot retains the guest kernel's virtio-blk/ext4 state.
+    // The Local Volume bytes are outside the snapshot and can keep changing,
+    // so restoring that old kernel state onto newer disk bytes is unsafe until
+    // the host has a proven freeze/detach protocol.
     if (volumeAttachmentManifest.some((entry) => entry.type === 'local')) {
       return c.json({
         error: 'snapshot with an attached Local Volume is unsupported until the volume is detached or a filesystem-freeze consistency mode is available',
