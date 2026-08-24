@@ -1,7 +1,20 @@
 import { defineCommand } from 'citty';
-import { readFileSync, writeFileSync } from 'node:fs';
 import { GLOBAL_ARGS, handler, note } from '../util';
 import { render, paint, type Column } from '../output';
+
+type BunStreamingIO = {
+  file(path: string): Blob & { exists(): Promise<boolean> };
+  write(path: string, data: Response): Promise<number>;
+};
+
+function bunStreamingIO(): BunStreamingIO {
+  // The distributed CLI runs on Bun. Keeping the lookup dynamic preserves a
+  // useful error for an accidentally node-launched source checkout without
+  // forcing Bun's ambient types on the Node-compatible TypeScript build.
+  const runtime = (globalThis as typeof globalThis & { Bun?: BunStreamingIO }).Bun;
+  if (!runtime) throw new Error('pt volume files upload/download requires the Bun CLI runtime');
+  return runtime;
+}
 
 // Accept both legacy camelCase rows and the public snake_case projection while
 // older control planes roll forward.
@@ -158,16 +171,21 @@ const filesUpload = defineCommand({
   meta: { name: 'upload', description: 'Upload a local file to a Shared Volume. Direct uploads are size-admitted during private beta.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, source: { type: 'positional', required: true }, path: { type: 'string', required: true, description: 'Destination path inside the volume' } },
   run: handler(async (ctx, args) => {
-    const bytes = new Uint8Array(readFileSync(args.source));
-    render(await ctx.client.put(`/v1/volumes/${args.id}/files`, bytes, { path: args.path }), ctx.output);
+    const source = bunStreamingIO().file(args.source);
+    if (!await source.exists()) throw new Error(`source file does not exist: ${args.source}`);
+    // BunFile is a Blob: fetch streams it and derives Content-Length without
+    // materializing the whole file in the CLI process.
+    render(await ctx.client.put(`/v1/volumes/${args.id}/files`, source, { path: args.path }), ctx.output);
   }),
 });
 const filesDownload = defineCommand({
   meta: { name: 'download', description: 'Download a Shared Volume file to a local path.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, path: { type: 'positional', required: true }, destination: { type: 'positional', required: true } },
   run: handler(async (ctx, args) => {
-    const bytes = await ctx.client.getBuffer(`/v1/volumes/${args.id}/files/download`, { path: args.path });
-    writeFileSync(args.destination, bytes);
+    const response = await ctx.client.getResponse(`/v1/volumes/${args.id}/files/download`, { path: args.path });
+    // Bun consumes the Response body directly into the destination file; this
+    // stays bounded even for multi-gigabyte Shared Volume objects.
+    await bunStreamingIO().write(args.destination, response);
     note(ctx, paint.green('✓') + ` downloaded ${args.path} → ${args.destination}`);
   }),
 });

@@ -112,6 +112,53 @@ export interface VolumeSnapshot {
   completed_at?: string | null;
 }
 
+/**
+ * Options for a direct Shared Volume upload. The control plane deliberately
+ * requires a byte length so it can admit an upload against the volume quota
+ * before it starts consuming the request body. Byte-like values infer this
+ * automatically. A `ReadableStream` must provide it explicitly because web
+ * streams intentionally have no length metadata.
+ */
+export interface SharedVolumeUploadOptions {
+  contentType?: string;
+  /** Required for ReadableStream bodies; inferred for strings, bytes, blobs, and ArrayBuffers. */
+  contentLength?: number;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+function sharedVolumeContentLength(
+  body: Uint8Array | string | ArrayBuffer | Blob | ReadableStream<Uint8Array>,
+  supplied?: number,
+): number {
+  const inferred = typeof body === 'string'
+    ? new TextEncoder().encode(body).byteLength
+    : body instanceof Uint8Array
+      ? body.byteLength
+      : body instanceof ArrayBuffer
+        ? body.byteLength
+        : body instanceof Blob
+          ? body.size
+          : undefined;
+  const length = supplied ?? inferred;
+  if (length === undefined) {
+    throw new ValidationError(0, undefined,
+      'Shared Volume ReadableStream uploads require opts.contentLength; the server admits writes before streaming them.',
+      'content_length_required');
+  }
+  if (!Number.isSafeInteger(length) || length < 0) {
+    throw new ValidationError(0, undefined,
+      'Shared Volume upload contentLength must be a non-negative safe integer.',
+      'invalid_content_length');
+  }
+  if (inferred !== undefined && supplied !== undefined && supplied !== inferred) {
+    throw new ValidationError(0, undefined,
+      `Shared Volume upload contentLength (${supplied}) does not match the ${inferred}-byte body.`,
+      'content_length_mismatch');
+  }
+  return length;
+}
+
 export interface SharedVolumeFileEntry {
   path: string;
   name?: string;
@@ -832,7 +879,7 @@ export interface RegionInfo {
 // Typed error hierarchy lives in ./errors — PlatinumError remains the base
 // class of everything the SDK throws.
 import {
-  PlatinumError, PlatinumTimeoutError, PlatinumConnectionError,
+  PlatinumError, ValidationError, PlatinumTimeoutError, PlatinumConnectionError,
   errorFromResponse,
 } from './errors.js';
 export {
@@ -904,6 +951,16 @@ export class Platinum {
       payload = JSON.stringify(body);
     }
     const url = this.apiUrl + path + q;
+    // Node's fetch requires `duplex: 'half'` for a ReadableStream request body.
+    // Browsers ignore the extension; both still receive the explicit byte count
+    // the volume API requires before accepting a streamed upload.
+    const requestInit = (signal?: AbortSignal) => ({
+      method,
+      headers,
+      body: payload,
+      ...(opts?.rawBody instanceof ReadableStream ? { duplex: 'half' as const } : {}),
+      ...(signal ? { signal } : {}),
+    });
 
     // Raw-response WITH a caller-owned signal: the caller owns the deadline, and
     // its timer must span reading the body — which happens AFTER we hand the
@@ -914,7 +971,7 @@ export class Platinum {
     // timeout-vs-cancel from its own flag.
     if (opts?.rawResponse && opts.signal) {
       try {
-        const res = await this._fetch(url, { method, headers, body: payload, signal: opts.signal });
+        const res = await this._fetch(url, requestInit(opts.signal) as RequestInit);
         if (!res.ok) {
           const raw = await res.text();
           throw errorFromResponse(method, path, res.status, raw ? safeParse(raw) : null,
@@ -945,7 +1002,7 @@ export class Platinum {
     try {
       let res: Response;
       try {
-        res = await this._fetch(url, { method, headers, body: payload, signal: ctl.signal });
+        res = await this._fetch(url, requestInit(ctl.signal) as RequestInit);
       } catch (e: unknown) {
         // Transport never yields a Response: a caller abort, our own timer fired,
         // or the connection itself failed (DNS/refused/TLS). All become typed
@@ -1178,12 +1235,16 @@ export class Platinum {
     },
     files: {
       /** Stream bytes directly through the control plane; it does not buffer
-       * the file in SDK memory. For multi-GB transfers prefer `presign`. */
-      upload: async (id: string, path: string, body: Uint8Array | string | ArrayBuffer | Blob | ReadableStream<Uint8Array>, opts?: { contentType?: string; signal?: AbortSignal; timeoutMs?: number }): Promise<{ path: string; size_bytes: number }> =>
+       * the file in SDK memory. The byte length is inferred for byte-like
+       * bodies; pass `contentLength` for a ReadableStream. */
+      upload: async (id: string, path: string, body: Uint8Array | string | ArrayBuffer | Blob | ReadableStream<Uint8Array>, opts?: SharedVolumeUploadOptions): Promise<{ path: string; size_bytes: number }> =>
         this.request('PUT', `/v1/volumes/${id}/files`, undefined, {
           rawBody: body,
           query: { path },
-          headers: opts?.contentType ? { 'content-type': opts.contentType } : undefined,
+          headers: {
+            'content-length': String(sharedVolumeContentLength(body, opts?.contentLength)),
+            ...(opts?.contentType ? { 'content-type': opts.contentType } : {}),
+          },
           signal: opts?.signal,
           timeoutMs: opts?.timeoutMs ?? 300_000,
         }),

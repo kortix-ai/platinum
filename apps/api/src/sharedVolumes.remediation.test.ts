@@ -5,6 +5,7 @@ import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { OP_TAP_CLASS, policyFor } from './hostCommandPolicy';
+import { validateGuestMountPath } from './api/volumes';
 
 const src = (name: string) => readFileSync(join(import.meta.dir, name), 'utf8');
 const volumesRoute = src('api/volumes.ts');
@@ -60,6 +61,13 @@ test('shared attach admission and delete tombstoning share a volume-row lock', (
   expect(remove).toContain('FOR UPDATE');
   expect(attach).toContain("if (!locked[0] || locked[0].deleted_at)");
   expect(remove).toContain('detached_at IS NULL');
+  expect(remove).toContain('volumeWriteLeases');
+  expect(reconciler).toContain('volume_write_leases');
+});
+
+test('mount validation protects boot and root in both control and host planes', () => {
+  expect(() => validateGuestMountPath('/boot/kernel')).toThrow('protected guest directory');
+  expect(() => validateGuestMountPath('/root/.ssh')).toThrow('protected guest directory');
 });
 
 test('legacy sandbox volume_ids rejects shared rows before building a virtio-blk payload', () => {

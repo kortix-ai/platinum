@@ -61,8 +61,8 @@ export function sharedVolumeS3Cfg(env: Record<string, string | undefined> = proc
   // sweeper/lifecycle rules from ever seeing customer volume objects.
   const casBucket = env.PT_S3_BUCKET?.trim();
   const casPrefix = (env.PT_S3_PREFIX?.trim() ?? '').replace(/^\/+|\/+$/g, '');
-  if (casBucket === bucket && casPrefix && (
-    prefix === casPrefix || prefix.startsWith(`${casPrefix}/`) || casPrefix.startsWith(`${prefix}/`)
+  if (casBucket === bucket && (
+    !casPrefix || prefix === casPrefix || prefix.startsWith(`${casPrefix}/`) || casPrefix.startsWith(`${prefix}/`)
   )) return null;
   return { bucket, endpoint: endpoint.replace(/\/+$/, ''), region: env.PT_VOLUME_S3_REGION?.trim() || 'us-east-1', access, secret: accessSecret, prefix };
 }
@@ -120,13 +120,15 @@ function xmlText(xml: string, tag: string): string | undefined {
 export type SharedVolumeListEntry = { path: string; size: number; etag?: string; lastModified?: string; type: 'file' | 'directory' };
 export type SharedVolumeListPage = { entries: SharedVolumeListEntry[]; nextCursor?: string };
 export type SharedVolumeUsage = { sizeBytes: number; objectCount: number };
+export type SharedVolumeSnapshotObject = { path: string; size: number; etag?: string };
 export type SharedVolumeSnapshotManifest = {
-  version: 1;
+  version: 2;
   snapshot_id: string;
   created_at: string;
   source_prefix: string;
   object_count: number;
   size_bytes: number;
+  objects: SharedVolumeSnapshotObject[];
 };
 
 /**
@@ -237,13 +239,31 @@ export class SharedVolumeStorage {
       }
       cursor = page.nextCursor;
     } while (cursor);
+    // List the completed immutable generation rather than trusting the source
+    // list used to issue copies. This catches a provider accepting a copy that
+    // did not become readable before the ready manifest is published.
+    const copied = await this.listAllRecursive(destinationPrefix);
+    const expected = await this.listAllRecursive(sourcePrefix);
+    const expectedShape = expected.map((entry) => ({ path: entry.key.slice(sourcePrefix.length), size: entry.size }))
+      .sort((a, b) => a.path.localeCompare(b.path));
+    const copiedShape = copied.map((entry) => ({ path: entry.key.slice(destinationPrefix.length), size: entry.size }))
+      .sort((a, b) => a.path.localeCompare(b.path));
+    if (JSON.stringify(expectedShape) !== JSON.stringify(copiedShape)) {
+      throw new Error('snapshot generation verification failed');
+    }
+    const objects = copied.map((entry) => ({
+      path: entry.key.slice(destinationPrefix.length),
+      size: entry.size,
+      ...(entry.etag ? { etag: entry.etag } : {}),
+    })).sort((a, b) => a.path.localeCompare(b.path));
     const manifest: SharedVolumeSnapshotManifest = {
-      version: 1,
+      version: 2,
       snapshot_id: snapshotId,
       created_at: new Date().toISOString(),
       source_prefix: sourcePrefix,
       object_count: objectCount,
       size_bytes: sizeBytes,
+      objects,
     };
     const manifestKey = this.snapshotManifestKey(snapshotId);
     await this.client.file(manifestKey).write(JSON.stringify(manifest), { type: 'application/json' });
@@ -256,24 +276,41 @@ export class SharedVolumeStorage {
     const manifestFile = this.client.file(this.snapshotManifestKey(snapshotId));
     if (!await manifestFile.exists()) throw new SharedVolumeNotFoundError('shared volume snapshot manifest not found');
     const manifest = await manifestFile.json() as SharedVolumeSnapshotManifest;
-    if (manifest?.version !== 1 || manifest.snapshot_id !== snapshotId) throw new SharedVolumePathError('invalid shared volume snapshot manifest');
+    if (manifest?.version !== 2 || manifest.snapshot_id !== snapshotId || !Array.isArray(manifest.objects)) {
+      throw new SharedVolumePathError('invalid or unverifiable shared volume snapshot manifest');
+    }
 
-    // A completed snapshot is immutable; only after it exists do we replace
-    // the live prefix. A request error remains explicit rather than claiming a
-    // transactional restore S3 cannot provide.
-    while ((await this.removeDataPage(1000)).remaining) { /* bounded page loop */ }
     const sourcePrefix = `${this.snapshotPrefix(snapshotId)}/data/`;
+    const generation = await this.listAllRecursive(sourcePrefix);
+    const actual = generation.map((entry) => ({
+      path: entry.key.slice(sourcePrefix.length),
+      size: entry.size,
+      ...(entry.etag ? { etag: entry.etag } : {}),
+    })).sort((a, b) => a.path.localeCompare(b.path));
+    const declared = [...manifest.objects].sort((a, b) => a.path.localeCompare(b.path));
+    if (!this.validSnapshotObjects(declared)
+      || JSON.stringify(actual) !== JSON.stringify(declared)
+      || declared.filter((entry) => !entry.path.endsWith('/.platinum-dir')).length !== manifest.object_count
+      || declared.filter((entry) => !entry.path.endsWith('/.platinum-dir')).reduce((sum, entry) => sum + entry.size, 0) !== manifest.size_bytes) {
+      throw new Error('snapshot generation is incomplete or has changed');
+    }
+
+    // Validate every declared object before destructive replacement. The
+    // bucket may not have Object Lock, so "immutable" here is enforced by this
+    // application namespace and verification, not claimed as provider WORM.
+    while ((await this.removeDataPage(1000)).remaining) { /* bounded page loop */ }
     const destinationPrefix = `${this.root}/`;
-    let cursor: string | undefined;
-    do {
-      const page = await this.listRecursive(sourcePrefix, cursor, 1000);
-      for (const entry of page.entries) {
-        if (!entry.key.startsWith(sourcePrefix)) continue;
-        await this.copyObjectKey(entry.key, `${destinationPrefix}${entry.key.slice(sourcePrefix.length)}`);
-      }
-      cursor = page.nextCursor;
-    } while (cursor);
-    return this.usage();
+    for (const entry of generation) {
+      await this.copyObjectKey(entry.key, `${destinationPrefix}${entry.key.slice(sourcePrefix.length)}`);
+    }
+    const restored = await this.listAllRecursive(destinationPrefix);
+    const restoredShape = restored.map((entry) => ({ path: entry.key.slice(destinationPrefix.length), size: entry.size }))
+      .sort((a, b) => a.path.localeCompare(b.path));
+    const declaredShape = declared.map(({ path, size }) => ({ path, size }));
+    if (JSON.stringify(restoredShape) !== JSON.stringify(declaredShape)) {
+      throw new Error('restored shared volume failed verification');
+    }
+    return { sizeBytes: manifest.size_bytes, objectCount: manifest.object_count };
   }
 
   async removeSnapshotGeneration(snapshotId: string): Promise<void> {
@@ -391,7 +428,32 @@ export class SharedVolumeStorage {
     if (!response.ok) throw new Error(`object copy failed (${response.status})`);
   }
 
-  private async listRecursive(prefix: string, cursor?: string, limit = 1000): Promise<{ keys: string[]; entries: Array<{ key: string; size: number }>; nextCursor?: string }> {
+  private validSnapshotObjects(objects: SharedVolumeSnapshotObject[]): boolean {
+    const seen = new Set<string>();
+    for (const object of objects) {
+      if (!object || typeof object.path !== 'string' || !Number.isSafeInteger(object.size) || object.size < 0) return false;
+      if (object.etag !== undefined && (typeof object.etag !== 'string' || object.etag.length > 256)) return false;
+      if (seen.has(object.path)) return false;
+      seen.add(object.path);
+      const marker = object.path.endsWith('/.platinum-dir');
+      const path = marker ? object.path.slice(0, -'/.platinum-dir'.length) : object.path;
+      try { validateRelativePath(path); } catch { return false; }
+    }
+    return true;
+  }
+
+  private async listAllRecursive(prefix: string): Promise<Array<{ key: string; size: number; etag?: string }>> {
+    const out: Array<{ key: string; size: number; etag?: string }> = [];
+    let cursor: string | undefined;
+    do {
+      const page = await this.listRecursive(prefix, cursor, 1000);
+      out.push(...page.entries);
+      cursor = page.nextCursor;
+    } while (cursor);
+    return out;
+  }
+
+  private async listRecursive(prefix: string, cursor?: string, limit = 1000): Promise<{ keys: string[]; entries: Array<{ key: string; size: number; etag?: string }>; nextCursor?: string }> {
     const url = new URL(this.bucketUrl());
     url.searchParams.set('list-type', '2');
     url.searchParams.set('prefix', prefix);
@@ -404,8 +466,12 @@ export class SharedVolumeStorage {
     // These keys feed a destructive operation, so never trust a malformed or
     // non-AWS-compatible list response outside the namespace we constructed.
     const entries = [...xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)]
-        .map((m) => ({ key: xmlText(m[1], 'Key'), size: Number(xmlText(m[1], 'Size') ?? 0) }))
-        .filter((v): v is { key: string; size: number } => !!v.key && v.key.startsWith(prefix));
+        .map((m) => ({
+          key: xmlText(m[1], 'Key'),
+          size: Number(xmlText(m[1], 'Size') ?? 0),
+          etag: xmlText(m[1], 'ETag')?.replace(/^"|"$/g, ''),
+        }))
+        .filter((v): v is { key: string; size: number; etag: string | undefined } => !!v.key && v.key.startsWith(prefix));
     return {
       entries,
       keys: entries.map((entry) => entry.key),

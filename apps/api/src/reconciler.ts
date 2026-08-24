@@ -511,6 +511,11 @@ export async function reapDeletedSharedVolumes(): Promise<void> {
             WHERE a.volume_id = v.id
               AND a.detached_at IS NULL
          )
+         AND NOT EXISTS (
+           SELECT 1 FROM volume_write_leases w
+            WHERE w.volume_id = v.id
+              AND w.expires_at > NOW()
+         )
        ORDER BY v.deletion_started_at NULLS FIRST, v.deleted_at
        LIMIT ${SHARED_VOLUME_REAP_VOLUMES_PER_PASS}
     `) as Array<{ id: string; org_id: string }>;

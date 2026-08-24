@@ -10,7 +10,7 @@ func TestLocalVolumeGuestMountPathValidation(t *testing.T) {
 	}
 	for _, path := range []string{
 		"", "/", "mnt/data", "/mnt/", "/mnt//data", "/mnt/./data", "/mnt/../etc",
-		"/etc/hosts", "/proc/x", "/mnt/%2e%2e/etc", "/mnt\\data", "/mnt/data\n",
+		"/etc/hosts", "/proc/x", "/boot/kernel", "/root/.ssh", "/mnt/%2e%2e/etc", "/mnt\\data", "/mnt/data\n",
 		"/mnt/cafe\u0301", // non-NFC spelling
 	} {
 		if err := validateGuestMountPath(path); err == nil {

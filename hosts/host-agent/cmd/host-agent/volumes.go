@@ -45,7 +45,7 @@ func validateGuestMountPath(p string) error {
 			return fmt.Errorf("mount_path must not contain empty or traversal segments")
 		}
 	}
-	for _, blocked := range []string{"/bin", "/dev", "/etc", "/lib", "/lib64", "/proc", "/run", "/sbin", "/sys", "/usr", "/var"} {
+	for _, blocked := range []string{"/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/run", "/sbin", "/sys", "/usr", "/var"} {
 		if p == blocked || strings.HasPrefix(p, blocked+"/") {
 			return fmt.Errorf("mount_path targets protected guest directory %s", blocked)
 		}

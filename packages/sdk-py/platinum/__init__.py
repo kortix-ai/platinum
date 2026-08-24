@@ -52,6 +52,40 @@ _SHARE_TIMEOUT = 5 * 60.0
 _Bytes = Union[bytes, bytearray, str]
 
 
+def _shared_volume_upload_headers(content: Any, content_type: Optional[str],
+                                  content_length: Optional[int]) -> dict[str, str]:
+    """Return explicit admission headers without ever consuming a stream.
+
+    The Shared Volume API must know the byte count before it begins reading so
+    it can atomically reserve direct-upload quota. httpx uses chunked transfer
+    encoding for iterators, so callers must supply the length for those bodies.
+    """
+    inferred: Optional[int]
+    if isinstance(content, str):
+        inferred = len(content.encode("utf-8"))
+    elif isinstance(content, (bytes, bytearray, memoryview)):
+        inferred = memoryview(content).nbytes
+    else:
+        inferred = None
+    length = content_length if content_length is not None else inferred
+    if length is None:
+        raise ValueError(
+            "Shared Volume streamed uploads require content_length; the server "
+            "admits writes before it starts reading the iterator."
+        )
+    if isinstance(length, bool) or not isinstance(length, int) or length < 0:
+        raise ValueError("Shared Volume content_length must be a non-negative integer")
+    if inferred is not None and content_length is not None and content_length != inferred:
+        raise ValueError(
+            f"Shared Volume content_length ({content_length}) does not match "
+            f"the {inferred}-byte body"
+        )
+    headers = {"content-length": str(length)}
+    if content_type:
+        headers["content-type"] = content_type
+    return headers
+
+
 class PlatinumError(Exception):
     """Base class for everything the SDK raises.
 
@@ -575,11 +609,17 @@ class _Volumes:
         return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/volumes/{volume_id}/snapshots/{snapshot_id}"))
 
     def upload(self, volume_id: str, path: str, content: Any, *,
-               content_type: Optional[str] = None, timeout: float = _SHARE_TIMEOUT) -> dict[str, Any]:
-        """Upload bytes or a sync byte iterator without buffering it in this SDK."""
+               content_type: Optional[str] = None, content_length: Optional[int] = None,
+               timeout: float = _SHARE_TIMEOUT) -> dict[str, Any]:
+        """Upload bytes or a sync byte iterator without buffering it in this SDK.
+
+        Byte payloads infer their length. Pass ``content_length`` for an
+        iterator or file-like stream; it is sent before the stream is consumed
+        so the control plane can admit the write safely.
+        """
         return cast("dict[str, Any]", self._c.request("PUT", f"/v1/volumes/{volume_id}/files",
                                query={"path": path}, content=content,
-                               headers={"content-type": content_type} if content_type else None,
+                               headers=_shared_volume_upload_headers(content, content_type, content_length),
                                timeout=timeout))
 
     def download(self, volume_id: str, path: str, *, timeout: float = _SHARE_TIMEOUT) -> bytes:

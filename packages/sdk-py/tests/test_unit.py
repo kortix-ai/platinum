@@ -105,6 +105,48 @@ def test_async_shared_volumes_attachment_mapping():
     assert seen[0]["volumes"] == [{"volume_id": "vol_1", "mount_path": "/mnt/project", "subpath": "alice", "mode": "ro"}]
 
 
+def test_shared_volume_upload_lengths_are_admitted_without_buffering_iterators():
+    seen = []
+    def handler(req):
+        seen.append((dict(req.headers), req.content))
+        return httpx.Response(200, json={"path": "dataset.bin", "size_bytes": 3})
+
+    def chunks():
+        yield b"ab"
+        yield b"c"
+
+    dn = make_client(handler)
+    dn.volumes.upload("vol_1", "dataset.bin", b"abc")
+    assert seen[0][0]["content-length"] == "3"
+    assert seen[0][1] == b"abc"
+    dn.volumes.upload("vol_1", "stream.bin", chunks(), content_length=3)
+    assert seen[1][0]["content-length"] == "3"
+    assert seen[1][1] == b"abc"
+    with pytest.raises(ValueError, match="content_length"):
+        dn.volumes.upload("vol_1", "missing.bin", chunks())
+
+
+def test_async_shared_volume_upload_lengths_are_admitted_without_buffering_iterators():
+    seen = []
+    async def chunks():
+        yield b"ab"
+        yield b"c"
+
+    def handler(req):
+        seen.append((dict(req.headers), req.content))
+        return httpx.Response(200, json={"path": "dataset.bin", "size_bytes": 3})
+
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
+            await dn.volumes.upload("vol_1", "stream.bin", chunks(), content_length=3)
+            with pytest.raises(ValueError, match="content_length"):
+                await dn.volumes.upload("vol_1", "missing.bin", chunks())
+
+    run(scenario())
+    assert seen[0][0]["content-length"] == "3"
+    assert seen[0][1] == b"abc"
+
+
 def test_shared_volume_snapshot_routes_sync_and_async():
     seen = []
     def handler(req):

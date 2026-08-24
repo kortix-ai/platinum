@@ -983,6 +983,17 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         `) as Array<{ id: string; deleted_at: Date | null; snapshotting_at: Date | null }>;
         if (!locked[0] || locked[0].deleted_at) return 'deleted' as const;
         if (locked[0].snapshotting_at) return 'snapshotting' as const;
+        await tx.delete(volumeWriteLeases).where(and(
+          eq(volumeWriteLeases.volumeId, v.id),
+          sqlExpr`${volumeWriteLeases.expiresAt} <= NOW()`,
+        ));
+        const activeWrites = await tx.execute(sqlExpr`
+          SELECT id FROM ${volumeWriteLeases}
+           WHERE volume_id = ${v.id}
+             AND expires_at > NOW()
+           LIMIT 1
+        `) as Array<{ id: string }>;
+        if (activeWrites.length) return 'write_active' as const;
         const live = await tx.execute(sqlExpr`
           SELECT count(*)::int AS count
             FROM ${volumeAttachments}
@@ -1006,6 +1017,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       });
       if (tombstoned === 'deleted') return c.json({ error: 'not found' }, 404);
       if (tombstoned === 'snapshotting') return c.json({ error: 'shared volume snapshot or restore is in progress' }, 409);
+      if (tombstoned === 'write_active') return c.json({ error: 'shared volume has an active direct file mutation' }, 409);
       if (tombstoned === 'attached') {
         return c.json({ error: 'shared volume still has active attachments' }, 409);
       }
@@ -1293,7 +1305,7 @@ async function sharedStorageFor(c: any): Promise<Response | { volume: typeof vol
     orgScope(auth, volumes),
   )).limit(1);
   if (!volume || volume.deletedAt) return c.json({ error: 'volume not found' }, 404);
-  if (!sharedVolumesEnabled(auth.orgId, auth.role === 'admin')) return c.json({ error: 'shared volumes are not enabled for this organization' }, 404);
+  if (!sharedVolumesEnabled(volume.orgId, auth.role === 'admin')) return c.json({ error: 'shared volumes are not enabled for this organization' }, 404);
   if (volume.type !== 'shared') return c.json({ error: 'direct file APIs require a shared volume' }, 409);
   // An admin may operate on another org's row; storage identity must remain
   // the row owner's namespace, never the administrator's org.
@@ -1308,7 +1320,7 @@ export function validateGuestMountPath(path: string): void {
   if (roundTrip !== path) throw new SharedVolumePathError('mount_path contains malformed Unicode');
   const segments = path.slice(1).split('/');
   if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) throw new SharedVolumePathError('mount_path contains an empty, dot, or traversal segment');
-  for (const systemPath of ['/bin', '/dev', '/etc', '/lib', '/lib64', '/proc', '/run', '/sbin', '/sys', '/usr', '/var']) if (path === systemPath || path.startsWith(`${systemPath}/`)) throw new SharedVolumePathError(`mount_path targets protected guest directory ${systemPath}`);
+  for (const systemPath of ['/bin', '/boot', '/dev', '/etc', '/lib', '/lib64', '/proc', '/root', '/run', '/sbin', '/sys', '/usr', '/var']) if (path === systemPath || path.startsWith(`${systemPath}/`)) throw new SharedVolumePathError(`mount_path targets protected guest directory ${systemPath}`);
 }
 
 function sharedFileError(c: any, error: unknown): Response {

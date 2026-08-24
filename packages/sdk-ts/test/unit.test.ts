@@ -8,13 +8,13 @@ import {
   PlatinumTimeoutError, PlatinumConnectionError,
 } from '../src/index.js';
 
-type Call = { method: string; url: URL; body?: string };
+type Call = { method: string; url: URL; body?: unknown; headers?: Headers };
 
 /** fetch stub that records calls and answers from a route table. */
 function mockFetch(routes: (call: Call) => Response | Promise<Response>) {
   const calls: Call[] = [];
   const f = (async (url: any, init?: any) => {
-    const call: Call = { method: init?.method ?? 'GET', url: new URL(String(url)), body: init?.body };
+    const call: Call = { method: init?.method ?? 'GET', url: new URL(String(url)), body: init?.body, headers: new Headers(init?.headers) };
     calls.push(call);
     return routes(call);
   }) as typeof fetch;
@@ -97,6 +97,21 @@ describe('Shared Volumes', () => {
   test('streaming download preserves typed errors instead of returning a failed Response', async () => {
     const { dn } = client(() => json(404, { error: 'file not found', code: 'not_found' }));
     await expect(dn.volumes.files.download('vol_1', 'gone')).rejects.toBeInstanceOf(NotFoundError);
+  });
+
+  test('adds the known length without buffering byte-like uploads and rejects unbounded streams', async () => {
+    const { dn, calls } = client(() => json(200, { path: 'datasets/a.bin', size_bytes: 3 }));
+    const body = new Uint8Array([1, 2, 3]);
+    await dn.volumes.files.upload('vol_1', 'datasets/a.bin', body);
+    expect(calls[0].headers?.get('content-length')).toBe('3');
+    expect(calls[0].body).toBe(body);
+
+    const stream = new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(body); controller.close(); } });
+    await expect(dn.volumes.files.upload('vol_1', 'datasets/b.bin', stream))
+      .rejects.toMatchObject({ code: 'content_length_required' });
+    await dn.volumes.files.upload('vol_1', 'datasets/b.bin', stream, { contentLength: 3 });
+    expect(calls[1].headers?.get('content-length')).toBe('3');
+    expect(calls[1].body).toBe(stream);
   });
 
   test('serializes explicit volume snapshot create, restore, list, and delete', async () => {

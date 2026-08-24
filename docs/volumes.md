@@ -85,8 +85,27 @@ Shared restore is quiesced but S3 has no multi-object atomic rename: an error is
 Use the direct file API while a Shared Volume is unmounted or mounted. Uploads stream through the control plane and require `Content-Length`; the API enforces the configured size against direct writes and reports `usage_bytes`/`object_count` after mutations. Direct mutations are serialized per volume so concurrent uploads cannot each reserve the same remaining capacity; callers receive `409` and retry when another mutation is active. Because FUSE mount writes bypass the control plane, `size_gb` is not a hard organization quota or billing meter yet.
 
 ```ts
-await client.volumes.files.upload("vol_…", "datasets/train.jsonl", stream);
+// Byte-like bodies infer the length. A ReadableStream needs the known byte count
+// so the API can reserve quota before it starts reading the stream.
+await client.volumes.files.upload("vol_…", "datasets/train.jsonl", stream, {
+  contentLength: datasetBytes,
+  contentType: "application/jsonl",
+});
 const page = await client.volumes.files.list("vol_…", { path: "datasets" });
+```
+
+```python
+# Bytes infer their length. Iterators and async iterators stay streaming when
+# given the known length; the SDK never buffers them to discover it.
+client.volumes.upload("vol_…", "datasets/train.jsonl", chunks(),
+                      content_length=dataset_bytes,
+                      content_type="application/jsonl")
+```
+
+```bash
+# The CLI sends the local file as a stream; it does not read it all into memory.
+pt volume files upload vol_… ./train.jsonl --path datasets/train.jsonl
+pt volume files download vol_… datasets/train.jsonl ./train-copy.jsonl
 ```
 
 Presigned **downloads** are supported. Presigned uploads are intentionally disabled during the private beta: they would bypass snapshot barriers and direct upload admission. Use the streaming upload API for now.

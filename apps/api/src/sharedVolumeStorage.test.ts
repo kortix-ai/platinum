@@ -44,6 +44,7 @@ describe('Shared Volume S3 namespace', () => {
     };
     expect(sharedVolumeS3Cfg(base)).toBeNull();
     expect(sharedVolumeS3Cfg({ ...base, PT_VOLUME_S3_PREFIX: 'local/volumes' })).toBeNull();
+    expect(sharedVolumeS3Cfg({ ...base, PT_S3_PREFIX: '', PT_VOLUME_S3_PREFIX: 'shared-volumes' })).toBeNull();
     expect(sharedVolumeS3Cfg({ ...base, PT_VOLUME_S3_PREFIX: 'shared-volumes' }))
       .toMatchObject({ prefix: 'shared-volumes' });
   });
@@ -143,5 +144,30 @@ describe('Shared Volume immutable snapshot namespace', () => {
     expect(storage.snapshotPrefix('vsnap_01ABCDEF')).toBe('dev/shared/orgs/org_alice/volumes/vol_01ABC/snapshots/vsnap_01ABCDEF');
     expect(storage.snapshotManifestKey('vsnap_01ABCDEF')).toBe('dev/shared/orgs/org_alice/volumes/vol_01ABC/snapshots/vsnap_01ABCDEF/manifest.json');
     expect(() => storage.snapshotPrefix('../bad')).toThrow(SharedVolumePathError);
+  });
+
+  test('refuses an incomplete generation before deleting live data', async () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    const snapshotId = 'vsnap_01ABCDEF';
+    const sourcePrefix = `${storage.snapshotPrefix(snapshotId)}/data/`;
+    let deleted = false;
+    (storage as any).client = { file: (key: string) => ({
+      exists: async () => key.endsWith('/manifest.json'),
+      json: async () => ({
+        version: 2, snapshot_id: snapshotId, created_at: new Date().toISOString(),
+        source_prefix: 'ignored', object_count: 2, size_bytes: 9,
+        objects: [
+          { path: 'a.txt', size: 4, etag: 'one' },
+          { path: 'missing.txt', size: 5, etag: 'two' },
+        ],
+      }),
+    }) };
+    (storage as any).listAllRecursive = async (prefix: string) => prefix === sourcePrefix
+      ? [{ key: `${sourcePrefix}a.txt`, size: 4, etag: 'one' }]
+      : [];
+    (storage as any).removeDataPage = async () => { deleted = true; return { deleted: 0, remaining: false }; };
+
+    await expect(storage.restoreSnapshotGeneration(snapshotId)).rejects.toThrow('incomplete or has changed');
+    expect(deleted).toBe(false);
   });
 });

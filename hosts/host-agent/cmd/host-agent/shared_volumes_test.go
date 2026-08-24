@@ -337,7 +337,7 @@ func TestSharedVolumePathValidation(t *testing.T) {
 			t.Fatalf("mount path %q rejected: %v", p, err)
 		}
 	}
-	for _, p := range []string{"/", "mnt/data", "/mnt//data", "/proc/x", "/etc/hosts", "/var/lib/x", "/mnt/../etc", "/mnt/%2e%2e/etc"} {
+	for _, p := range []string{"/", "mnt/data", "/mnt//data", "/proc/x", "/etc/hosts", "/boot/kernel", "/root/.ssh", "/var/lib/x", "/mnt/../etc", "/mnt/%2e%2e/etc"} {
 		if err := validateSharedMountPath(p); err == nil {
 			t.Fatalf("unsafe mount path %q accepted", p)
 		}

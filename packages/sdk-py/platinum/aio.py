@@ -36,6 +36,7 @@ from . import (
     _error_from_response,
     _DEFAULT_TIMEOUT,
     _SHARE_TIMEOUT,
+    _shared_volume_upload_headers,
     # managed processes — one definition of the wire shapes (body builders, the
     # SSE reassembler, the record projection) AND of the stream loop's decision
     # table (_ProcStreamer), shared with the sync client so the two halves
@@ -519,11 +520,17 @@ class _AsyncVolumes:
         return cast("dict[str, Any]", await self._c.request("DELETE", f"/v1/volumes/{volume_id}/snapshots/{snapshot_id}"))
 
     async def upload(self, volume_id: str, path: str, content: Any, *,
-                     content_type: Optional[str] = None, timeout: float = _SHARE_TIMEOUT) -> dict[str, Any]:
-        """Upload bytes or an async byte stream without SDK buffering."""
+                     content_type: Optional[str] = None, content_length: Optional[int] = None,
+                     timeout: float = _SHARE_TIMEOUT) -> dict[str, Any]:
+        """Upload bytes or an async stream without SDK buffering.
+
+        Byte payloads infer their length. Async iterators must pass
+        ``content_length`` because HTTP chunking cannot satisfy the server's
+        pre-admission quota check.
+        """
         return cast("dict[str, Any]", await self._c.request("PUT", f"/v1/volumes/{volume_id}/files",
                                      query={"path": path}, content=content,
-                                     headers={"content-type": content_type} if content_type else None,
+                                     headers=_shared_volume_upload_headers(content, content_type, content_length),
                                      timeout=timeout))
 
     async def download(self, volume_id: str, path: str, *, timeout: float = _SHARE_TIMEOUT) -> bytes:
