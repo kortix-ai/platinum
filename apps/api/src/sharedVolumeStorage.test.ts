@@ -87,6 +87,20 @@ describe('Shared Volume destructive reaping', () => {
     expect(removed).toEqual([`${root}safe.txt`]);
   });
 
+  test('volume deletion includes snapshot generations but cannot cross into a sibling volume', async () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    const prefix = 'dev/shared/orgs/org_alice/volumes/vol_01ABC/';
+    const removed: string[] = [];
+    (storage as any).listRecursive = async () => ({
+      keys: [`${prefix}data/a`, `${prefix}snapshots/vsnap_01ABCDEF/manifest.json`, 'dev/shared/orgs/org_alice/volumes/vol_other/data/nope'],
+      nextCursor: undefined,
+    });
+    (storage as any).client = { file: (key: string) => ({ delete: async () => { removed.push(key); } }) };
+
+    await expect(storage.removeVolumePage(10)).resolves.toEqual({ deleted: 2, remaining: false });
+    expect(removed.sort()).toEqual([`${prefix}data/a`, `${prefix}snapshots/vsnap_01ABCDEF/manifest.json`]);
+  });
+
   test('directory deletion stays prefix-confined and deletes each page concurrently', async () => {
     const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
     const prefix = 'dev/shared/orgs/org_alice/volumes/vol_01ABC/data/datasets/';
@@ -120,5 +134,14 @@ describe('Shared Volume streaming upload accounting', () => {
 
     await expect(storage.put('hello.txt', new Response('shared-volume-e2e'))).resolves.toBe(17);
     expect(writes).toBe(1);
+  });
+});
+
+describe('Shared Volume immutable snapshot namespace', () => {
+  test('keeps generations beside data under the stable volume id, never under a mutable name', () => {
+    const storage = new SharedVolumeStorage(cfg, 'org_alice', 'vol_01ABC');
+    expect(storage.snapshotPrefix('vsnap_01ABCDEF')).toBe('dev/shared/orgs/org_alice/volumes/vol_01ABC/snapshots/vsnap_01ABCDEF');
+    expect(storage.snapshotManifestKey('vsnap_01ABCDEF')).toBe('dev/shared/orgs/org_alice/volumes/vol_01ABC/snapshots/vsnap_01ABCDEF/manifest.json');
+    expect(() => storage.snapshotPrefix('../bad')).toThrow(SharedVolumePathError);
   });
 });

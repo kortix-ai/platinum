@@ -556,6 +556,24 @@ class _Volumes:
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/detach",
                                json=_compact({"sandbox_id": sandbox_id, "mount_path": mount_path})))
 
+    def create_snapshot(self, volume_id: str) -> dict[str, Any]:
+        """Create an explicit volume snapshot.
+
+        Shared snapshots require no active read/write attachments. Local
+        snapshots fail with ConflictError until offline host capture exists.
+        """
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/snapshots", json={}))
+
+    def list_snapshots(self, volume_id: str) -> List[dict[str, Any]]:
+        return cast("List[dict[str, Any]]", self._c.request("GET", f"/v1/volumes/{volume_id}/snapshots"))
+
+    def restore_snapshot(self, volume_id: str, snapshot_id: str) -> dict[str, Any]:
+        """Restore a quiesced Shared snapshot. Multi-object restores are not POSIX-transactional."""
+        return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/snapshots/{snapshot_id}/restore", json={}))
+
+    def delete_snapshot(self, volume_id: str, snapshot_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", self._c.request("DELETE", f"/v1/volumes/{volume_id}/snapshots/{snapshot_id}"))
+
     def upload(self, volume_id: str, path: str, content: Any, *,
                content_type: Optional[str] = None, timeout: float = _SHARE_TIMEOUT) -> dict[str, Any]:
         """Upload bytes or a sync byte iterator without buffering it in this SDK."""
@@ -615,7 +633,11 @@ class _Volumes:
 
     def presign(self, volume_id: str, path: str, operation: str, *, expires_in: Optional[int] = None,
                 content_type: Optional[str] = None) -> dict[str, Any]:
-        """Return a short-lived path-bound S3 upload/download URL."""
+        """Return a short-lived path-bound Shared Volume download URL.
+
+        Upload presigns are intentionally refused during private beta because
+        they bypass snapshot write barriers and direct upload quota admission.
+        """
         return cast("dict[str, Any]", self._c.request("POST", f"/v1/volumes/{volume_id}/files/presign",
                                json=_compact({"path": path, "operation": operation, "expires_in": expires_in,
                                               "content_type": content_type})))

@@ -7,7 +7,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
-import { volumes, volumeAttachments, hosts, sandboxes } from '../db/schema';
+import { volumes, volumeAttachments, volumeSnapshots, volumeWriteLeases, hostCommands, hosts, sandboxes } from '../db/schema';
 import { audit as writeAudit } from '../audit';
 import { eq, and, sql as sqlExpr, desc, isNull } from 'drizzle-orm';
 import { enqueueHostCommand } from '../hostCommandPolicy';
@@ -20,6 +20,15 @@ import { sharedVolumesEnabled } from '../config';
 // budget. A shorter HTTP wait is not a failure: the command can still finish
 // and the attachment reconciler will then converge the persisted state.
 const SHARED_ATTACHMENT_INLINE_WAIT_MS = 60_000;
+const DIRECT_UPLOAD_QUOTA_BYTES_PER_GB = 1024 * 1024 * 1024;
+
+class SharedVolumeSnapshotBusyError extends Error {
+  constructor(message = 'shared volume is snapshotting; retry after the operation completes') { super(message); }
+}
+
+class SharedVolumeQuotaError extends Error {
+  constructor(message: string) { super(message); }
+}
 
 export function validateVolumeName(input: string): string {
   const name = input.trim();
@@ -295,6 +304,118 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ id: v.id, name, type: v.type });
   })
 
+  // Explicit volume snapshots are deliberately separate from sandbox
+  // snapshots. They never smuggle mutable volume contents into a sandbox
+  // checkpoint. Shared snapshots are quiesced S3 generations; Local snapshots
+  // fail closed until the host can prove an offline ext4 capture.
+  .get('/:id/snapshots', async (c) => {
+    const auth = c.get('auth');
+    const [v] = await db.select().from(volumes).where(and(
+      eq(volumes.id, c.req.param('id')),
+      orgScope(auth, volumes),
+    )).limit(1);
+    if (!v || v.deletedAt) return c.json({ error: 'volume not found' }, 404);
+    if (v.type === 'shared' && !sharedVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'shared volumes are not enabled for this organization' }, 404);
+    const rows = await db.select().from(volumeSnapshots).where(and(
+      eq(volumeSnapshots.volumeId, v.id),
+      sqlExpr`${volumeSnapshots.deletedAt} is null`,
+    )).orderBy(desc(volumeSnapshots.createdAt)).limit(200);
+    return c.json(rows);
+  })
+
+  .post('/:id/snapshots', async (c) => {
+    const auth = c.get('auth');
+    const [v] = await db.select().from(volumes).where(and(
+      eq(volumes.id, c.req.param('id')),
+      orgScope(auth, volumes),
+    )).limit(1);
+    if (!v || v.deletedAt) return c.json({ error: 'volume not found' }, 404);
+    if (v.type === 'local') {
+      // Do not enqueue a command the host-agent cannot execute and then
+      // pretend the sparse ext4 capture is usable. This stays explicit until
+      // the host supplies an offline/frozen capture primitive.
+      return c.json({ error: 'local volume snapshots require a detached offline host capture and are not available yet', code: 'local_snapshot_offline_capture_required' }, 409);
+    }
+    if (!sharedVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'shared volumes are not enabled for this organization' }, 404);
+    const snapshotId = `vsnap_${ulid()}`;
+    const admitted = await beginSharedSnapshot(v.id, snapshotId);
+    if (admitted !== 'ok') return snapshotAdmissionError(c, admitted);
+    const store = openSharedVolumeStorage(v.orgId, v.id);
+    if (!store) {
+      await failSharedSnapshot(v.id, snapshotId, 'shared volume object storage is unavailable');
+      return c.json({ error: 'shared volume object storage is unavailable' }, 503);
+    }
+    try {
+      const result = await store.createSnapshotGeneration(snapshotId);
+      await db.transaction(async (tx) => {
+        await tx.update(volumeSnapshots).set({ state: 'ready', manifestKey: result.manifestKey, objectCount: result.usage.objectCount, sizeBytes: result.usage.sizeBytes, completedAt: new Date() }).where(eq(volumeSnapshots.id, snapshotId));
+        await tx.update(volumes).set({ usageBytes: result.usage.sizeBytes, objectCount: result.usage.objectCount, usageUpdatedAt: new Date(), snapshottingAt: null }).where(eq(volumes.id, v.id));
+      });
+      await audit(auth, 'shared_volume.snapshot_create', v.id, c);
+      return c.json({ id: snapshotId, volume_id: v.id, state: 'ready', manifest_key: result.manifestKey, object_count: result.usage.objectCount, size_bytes: result.usage.sizeBytes }, 201);
+    } catch (error) {
+      await failSharedSnapshot(v.id, snapshotId, 'snapshot copy failed');
+      return sharedFileError(c, error);
+    }
+  })
+
+  .post('/:id/snapshots/:snapshotId/restore', async (c) => {
+    const auth = c.get('auth');
+    const [v] = await db.select().from(volumes).where(and(eq(volumes.id, c.req.param('id')), orgScope(auth, volumes))).limit(1);
+    if (!v || v.deletedAt) return c.json({ error: 'volume not found' }, 404);
+    if (v.type === 'local') return c.json({ error: 'local volume restore requires a detached offline host capture and is not available yet', code: 'local_snapshot_offline_capture_required' }, 409);
+    if (!sharedVolumesEnabled(v.orgId, auth.role === 'admin')) return c.json({ error: 'shared volumes are not enabled for this organization' }, 404);
+    const snapshotId = c.req.param('snapshotId');
+    const admitted = await beginSharedSnapshot(v.id, undefined, snapshotId);
+    if (admitted !== 'ok') return snapshotAdmissionError(c, admitted);
+    const store = openSharedVolumeStorage(v.orgId, v.id);
+    if (!store) {
+      await clearSharedSnapshotBarrier(v.id);
+      return c.json({ error: 'shared volume object storage is unavailable' }, 503);
+    }
+    try {
+      const usage = await store.restoreSnapshotGeneration(snapshotId);
+      await db.update(volumes).set({ usageBytes: usage.sizeBytes, objectCount: usage.objectCount, usageUpdatedAt: new Date(), snapshottingAt: null }).where(eq(volumes.id, v.id));
+      await audit(auth, 'shared_volume.snapshot_restore', v.id, c);
+      return c.json({ id: snapshotId, volume_id: v.id, state: 'restored', object_count: usage.objectCount, size_bytes: usage.sizeBytes });
+    } catch (error) {
+      // Do not claim a transactional restore on a multi-object object store.
+      // The barrier is released so operators can inspect/retry; callers get a
+      // hard failure rather than an invented success.
+      await clearSharedSnapshotBarrier(v.id);
+      return sharedFileError(c, error);
+    }
+  })
+
+  .delete('/:id/snapshots/:snapshotId', async (c) => {
+    const auth = c.get('auth');
+    const [v] = await db.select().from(volumes).where(and(eq(volumes.id, c.req.param('id')), orgScope(auth, volumes))).limit(1);
+    if (!v || v.deletedAt) return c.json({ error: 'volume not found' }, 404);
+    if (v.type !== 'shared') return c.json({ error: 'local volume snapshots require offline host capture and are not available yet' }, 409);
+    const snapshotId = c.req.param('snapshotId');
+    const [snapshot] = await db.select().from(volumeSnapshots).where(and(eq(volumeSnapshots.id, snapshotId), eq(volumeSnapshots.volumeId, v.id), eq(volumeSnapshots.state, 'ready'), sqlExpr`${volumeSnapshots.deletedAt} is null`)).limit(1);
+    if (!snapshot) return c.json({ error: 'volume snapshot not found' }, 404);
+    // Reuse the volume-row barrier so restore cannot race a manifest delete.
+    // This is intentionally conservative (it also refuses rw attachments).
+    const admitted = await beginSharedSnapshot(v.id, undefined, snapshotId);
+    if (admitted !== 'ok') return snapshotAdmissionError(c, admitted);
+    const store = openSharedVolumeStorage(v.orgId, v.id);
+    if (!store) {
+      await clearSharedSnapshotBarrier(v.id);
+      return c.json({ error: 'shared volume object storage is unavailable' }, 503);
+    }
+    try {
+      await store.removeSnapshotGeneration(snapshotId);
+      await db.update(volumeSnapshots).set({ state: 'deleted', deletedAt: new Date() }).where(eq(volumeSnapshots.id, snapshot.id));
+      await clearSharedSnapshotBarrier(v.id);
+      await audit(auth, 'shared_volume.snapshot_delete', v.id, c);
+      return c.json({ id: snapshotId, state: 'deleted' });
+    } catch (error) {
+      await clearSharedSnapshotBarrier(v.id);
+      return sharedFileError(c, error);
+    }
+  })
+
   // Direct Shared Volume file operations work while unmounted.  The only S3
   // keys this router can construct are scoped below orgs/<org>/volumes/<id>/;
   // callers never provide a bucket, prefix, or raw object key.
@@ -305,9 +426,26 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     try {
       validateRelativePath(path);
       const contentType = c.req.header('content-type')?.split(';', 1)[0];
-      const written = await shared.store.put(path, new Response(c.req.raw.body, { headers: c.req.raw.headers }), contentType);
+      const rawLength = c.req.header('content-length');
+      const contentLength = rawLength === undefined ? NaN : Number(rawLength);
+      if (!Number.isSafeInteger(contentLength) || contentLength < 0) return c.json({ error: 'direct shared uploads require a valid Content-Length for quota admission' }, 411);
+      const written = await withSharedWriteLease(shared.volume.id, async () => {
+        const [usage, old] = await Promise.all([shared.store.usage(), shared.store.stat(path)]);
+        const projected = usage.sizeBytes - (old?.size ?? 0) + contentLength;
+        const cap = shared.volume.sizeGb * DIRECT_UPLOAD_QUOTA_BYTES_PER_GB;
+        if (projected > cap) throw new SharedVolumeQuotaError(`direct upload exceeds configured ${shared.volume.sizeGb} GiB volume size`);
+        const actual = await shared.store.put(path, new Response(c.req.raw.body, { headers: c.req.raw.headers }), contentType);
+        if (actual > contentLength) {
+          // An HTTP peer must not bypass the admission reservation by lying
+          // about Content-Length. Remove only the just-written object.
+          await shared.store.remove(path);
+          throw new SharedVolumeQuotaError('direct upload exceeded its declared Content-Length');
+        }
+        return actual;
+      });
+      const usage = await recordSharedUsage(shared.volume.id, shared.store);
       await audit(c.get('auth'), 'shared_volume.file_upload', shared.volume.id, c);
-      return c.json({ path, size_bytes: written }, 201);
+      return c.json({ path, size_bytes: written, usage_bytes: usage.sizeBytes, object_count: usage.objectCount, quota_enforcement: 'direct_api_only' }, 201);
     } catch (error) {
       return sharedFileError(c, error);
     }
@@ -362,7 +500,8 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (shared instanceof Response) return shared;
     try {
       const { path } = z.object({ path: z.string() }).parse(await c.req.json());
-      await shared.store.mkdir(path);
+      await withSharedWriteLease(shared.volume.id, () => shared.store.mkdir(path));
+      await recordSharedUsage(shared.volume.id, shared.store);
       await audit(c.get('auth'), 'shared_volume.mkdir', shared.volume.id, c);
       return c.json({ path, type: 'directory' }, 201);
     } catch (error) {
@@ -377,8 +516,9 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const body = await c.req.json().catch(() => ({}));
       const path = z.string().parse(body.path ?? c.req.query('path'));
       const recursive = body.recursive === true || c.req.query('recursive') === 'true';
-      const removed = recursive ? await shared.store.removeDirectory(path) : (await shared.store.remove(path) ? 1 : 0);
+      const removed = await withSharedWriteLease(shared.volume.id, () => recursive ? shared.store.removeDirectory(path) : shared.store.remove(path).then((didRemove) => didRemove ? 1 : 0));
       if (removed === 0 && !recursive) return c.json({ error: 'file not found' }, 404);
+      await recordSharedUsage(shared.volume.id, shared.store);
       await audit(c.get('auth'), recursive ? 'shared_volume.directory_delete' : 'shared_volume.file_delete', shared.volume.id, c);
       return c.json({ path, deleted: removed, recursive });
     } catch (error) {
@@ -391,7 +531,20 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (shared instanceof Response) return shared;
     try {
       const body = z.object({ source_path: z.string(), destination_path: z.string() }).parse(await c.req.json());
-      await shared.store.copy(body.source_path, body.destination_path);
+      await withSharedWriteLease(shared.volume.id, async () => {
+        const [usage, source, destination] = await Promise.all([
+          shared.store.usage(),
+          shared.store.stat(body.source_path),
+          shared.store.stat(body.destination_path),
+        ]);
+        if (!source) throw new SharedVolumeNotFoundError('source object not found');
+        const cap = shared.volume.sizeGb * DIRECT_UPLOAD_QUOTA_BYTES_PER_GB;
+        if (usage.sizeBytes - (destination?.size ?? 0) + source.size > cap) {
+          throw new SharedVolumeQuotaError(`copy exceeds configured ${shared.volume.sizeGb} GiB volume size`);
+        }
+        await shared.store.copy(body.source_path, body.destination_path);
+      });
+      await recordSharedUsage(shared.volume.id, shared.store);
       await audit(c.get('auth'), 'shared_volume.file_copy', shared.volume.id, c);
       // S3 CopyObject atomically creates the destination; it does not lock the source.
       return c.json({ ...body, atomic: 'destination-create-only' }, 201);
@@ -405,7 +558,8 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (shared instanceof Response) return shared;
     try {
       const body = z.object({ source_path: z.string(), destination_path: z.string() }).parse(await c.req.json());
-      await shared.store.move(body.source_path, body.destination_path);
+      await withSharedWriteLease(shared.volume.id, () => shared.store.move(body.source_path, body.destination_path));
+      await recordSharedUsage(shared.volume.id, shared.store);
       await audit(c.get('auth'), 'shared_volume.file_move', shared.volume.id, c);
       // Move is copy + delete and is explicitly non-atomic across paths.
       return c.json({ ...body, atomic: false }, 200);
@@ -424,8 +578,13 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         expires_in: z.number().int().min(60).max(3600).default(900),
         content_type: z.string().max(255).optional(),
       }).parse(await c.req.json());
-      const method = body.operation === 'upload' ? 'PUT' : 'GET';
-      const url = await shared.store.presign(body.path, method, body.expires_in, body.content_type);
+      if (body.operation === 'upload') {
+        // A presigned PUT bypasses both the database write barrier and direct
+        // quota admission. Refuse it rather than advertising a hard limit we
+        // cannot enforce while the host-side FUSE mount is also writable.
+        return c.json({ error: 'presigned shared-volume uploads are disabled during private beta; use the streaming upload API', code: 'shared_presign_upload_disabled' }, 409);
+      }
+      const url = await shared.store.presign(body.path, 'GET', body.expires_in, body.content_type);
       await audit(c.get('auth'), `shared_volume.presign_${body.operation}`, shared.volume.id, c);
       return c.json({ path: body.path, operation: body.operation, url, expires_in: body.expires_in });
     } catch (error) {
@@ -475,13 +634,15 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         if (!sandboxRow || sandboxRow.deleted_at || sandboxRow.state !== 'running' || !sandboxRow.host_id) {
           return { kind: 'sandbox' as const, state: sandboxRow?.state ?? 'missing' };
         }
+        if (await sandboxVolumeCaptureInFlight(tx, sharedSbx.id)) return { kind: 'capture_busy' as const };
         const locked = await tx.execute(sqlExpr`
-          SELECT id, deleted_at
+          SELECT id, deleted_at, snapshotting_at
             FROM ${volumes}
            WHERE id = ${v.id}
            FOR UPDATE
-        `) as Array<{ id: string; deleted_at: Date | null }>;
+        `) as Array<{ id: string; deleted_at: Date | null; snapshotting_at: Date | null }>;
         if (!locked[0] || locked[0].deleted_at) return { kind: 'deleted' as const };
+        if (locked[0].snapshotting_at && sharedBody.mode === 'rw') return { kind: 'snapshotting' as const };
         const localCollision = await tx.select({ id: volumes.id }).from(volumes).where(and(
           eq(volumes.attachedTo, sharedSbx.id),
           eq(volumes.mountPath, sharedBody.mount_path),
@@ -501,7 +662,9 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         }
       });
       if (admitted.kind === 'sandbox') return c.json({ error: 'sandbox not running', state: admitted.state }, 409);
+      if (admitted.kind === 'capture_busy') return c.json({ error: 'sandbox snapshot or backup is capturing volume attachment metadata; retry shortly', code: 'attachment_capture_busy' }, 409);
       if (admitted.kind === 'deleted') return c.json({ error: 'volume not found' }, 404);
+      if (admitted.kind === 'snapshotting') return c.json({ error: 'shared volume is snapshotting; read/write attachments are temporarily blocked' }, 409);
       if (admitted.kind === 'collision') return c.json({ error: 'mount path is already attached on this sandbox' }, 409);
       const cmd = await waitForCommand(admitted.commandId, SHARED_ATTACHMENT_INLINE_WAIT_MS);
       if (!cmd) {
@@ -550,6 +713,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const sandboxRow = lockedSandbox[0];
       if (!sandboxRow || sandboxRow.deleted_at || sandboxRow.state !== 'running') return 'sandbox' as const;
       if (sandboxRow.host_id !== v.hostId) return 'different_host' as const;
+      if (await sandboxVolumeCaptureInFlight(tx, sbx.id)) return 'capture_busy' as const;
       const locked = await tx.execute(sqlExpr`
         SELECT id, state, deleted_at
           FROM ${volumes}
@@ -599,6 +763,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
     if (admitted === 'sandbox') return c.json({ error: 'sandbox not running' }, 409);
     if (admitted === 'different_host') return c.json({ error: 'volume on different host' }, 409);
+    if (admitted === 'capture_busy') return c.json({ error: 'sandbox snapshot or backup is capturing volume attachment metadata; retry shortly', code: 'attachment_capture_busy' }, 409);
     if (admitted === 'deleted') return c.json({ error: 'volume not found' }, 404);
     if (admitted === 'unavailable') return c.json({ error: 'volume not available' }, 409);
     if (admitted === 'collision') return c.json({ error: 'mount path is already attached on this sandbox' }, 409);
@@ -653,6 +818,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         if (!sandboxRow || sandboxRow.deleted_at || sandboxRow.state !== 'running' || !sandboxRow.host_id) {
           return { kind: 'sandbox' as const, state: sandboxRow?.state ?? 'missing' };
         }
+        if (await sandboxVolumeCaptureInFlight(tx, body.sandbox_id)) return { kind: 'capture_busy' as const };
         await tx.select({ id: volumes.id }).from(volumes).where(eq(volumes.id, v.id)).limit(1).for('update');
         const [a] = await tx.select().from(volumeAttachments).where(and(eq(volumeAttachments.volumeId, v.id), eq(volumeAttachments.sandboxId, body.sandbox_id), eq(volumeAttachments.mountPath, body.mount_path), isNull(volumeAttachments.detachedAt))).limit(1).for('update');
         if (!a || !a.hostId) return { kind: 'missing' as const };
@@ -663,6 +829,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         return { kind: 'ok' as const, attachment: a, commandId };
       });
       if (detachment.kind === 'sandbox') return c.json({ error: 'sandbox not running', state: detachment.state }, 409);
+      if (detachment.kind === 'capture_busy') return c.json({ error: 'sandbox snapshot or backup is capturing volume attachment metadata; retry shortly', code: 'attachment_capture_busy' }, 409);
       if (detachment.kind === 'host_changed') return c.json({ error: 'sandbox host changed; attachment must be reconciled before detach' }, 409);
       if (detachment.kind === 'missing') return c.json({ error: 'shared attachment not found' }, 404);
       if (detachment.kind === 'busy') return c.json({ error: 'shared attachment is not attached', attachment_id: detachment.attachmentId, state: detachment.state }, 409);
@@ -679,11 +846,23 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await audit(auth, 'shared_volume.detach', v.id, c);
       return c.json({ id: v.id, attachment_id: a.id, state: 'detached' });
     }
+    if (!v.attachedTo) return c.json({ error: 'volume is not attached', volume_id: v.id, state: v.state }, 409);
+    const expectedSandboxId = v.attachedTo;
     const localDetachment = await db.transaction(async (tx) => {
+      const lockedSandbox = await tx.execute(sqlExpr`
+        SELECT id, state, host_id, deleted_at
+          FROM ${sandboxes}
+         WHERE id = ${expectedSandboxId}
+         FOR UPDATE
+      `) as Array<{ id: string; state: string; host_id: string | null; deleted_at: Date | null }>;
+      const sandboxRow = lockedSandbox[0];
+      if (!sandboxRow || sandboxRow.deleted_at || sandboxRow.state !== 'running') return { kind: 'sandbox' as const, state: sandboxRow?.state ?? 'missing' };
+      if (await sandboxVolumeCaptureInFlight(tx, expectedSandboxId)) return { kind: 'capture_busy' as const };
       const [locked] = await tx.select().from(volumes).where(eq(volumes.id, v.id)).limit(1).for('update');
-      if (!locked || locked.deletedAt || !locked.attachedTo || locked.state !== 'attached' || !locked.hostId) {
+      if (!locked || locked.deletedAt || locked.attachedTo !== expectedSandboxId || locked.state !== 'attached' || !locked.hostId) {
         return { kind: 'unavailable' as const, state: locked?.state ?? 'missing' };
       }
+      if (sandboxRow.host_id !== locked.hostId) return { kind: 'host_changed' as const };
       let [attachment] = await tx.select().from(volumeAttachments).where(and(
         eq(volumeAttachments.volumeId, locked.id),
         eq(volumeAttachments.sandboxId, locked.attachedTo),
@@ -715,6 +894,9 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }, tx);
       return { kind: 'ok' as const, attachment, volume: locked, commandId };
     });
+    if (localDetachment.kind === 'sandbox') return c.json({ error: 'sandbox not running', state: localDetachment.state }, 409);
+    if (localDetachment.kind === 'capture_busy') return c.json({ error: 'sandbox snapshot or backup is capturing volume attachment metadata; retry shortly', code: 'attachment_capture_busy' }, 409);
+    if (localDetachment.kind === 'host_changed') return c.json({ error: 'sandbox host changed; Local Volume attachment must be reconciled before detach' }, 409);
     if (localDetachment.kind === 'unavailable') return c.json({ error: 'volume is not attached', volume_id: v.id, state: localDetachment.state }, 409);
     const localAttachment = localDetachment.attachment;
     const cmd = await waitForCommand(localDetachment.commandId, 30_000);
@@ -763,12 +945,13 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // an attach can slip in between them and mount a deleted volume.
       const tombstoned = await db.transaction(async (tx) => {
         const locked = await tx.execute(sqlExpr`
-          SELECT id, deleted_at
+          SELECT id, deleted_at, snapshotting_at
             FROM ${volumes}
            WHERE id = ${v.id}
            FOR UPDATE
-        `) as Array<{ id: string; deleted_at: Date | null }>;
+        `) as Array<{ id: string; deleted_at: Date | null; snapshotting_at: Date | null }>;
         if (!locked[0] || locked[0].deleted_at) return 'deleted' as const;
+        if (locked[0].snapshotting_at) return 'snapshotting' as const;
         const live = await tx.execute(sqlExpr`
           SELECT count(*)::int AS count
             FROM ${volumeAttachments}
@@ -791,6 +974,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         return 'ok' as const;
       });
       if (tombstoned === 'deleted') return c.json({ error: 'not found' }, 404);
+      if (tombstoned === 'snapshotting') return c.json({ error: 'shared volume snapshot or restore is in progress' }, 409);
       if (tombstoned === 'attached') {
         return c.json({ error: 'shared volume still has active attachments' }, 409);
       }
@@ -832,6 +1016,148 @@ async function audit(_auth: AuthCtx, action: string, resourceId: string, c: any)
   await writeAudit(c, action, { resourceType: 'volume', resourceId, sync: true });
 }
 
+type SnapshotAdmission = 'ok' | 'missing' | 'busy' | 'rw_attached' | 'write_active' | 'snapshot_missing';
+
+/**
+ * Set the DB-backed write barrier before an S3 generation operation. Every
+ * Shared rw attach takes the same volume row lock, so a mount cannot start
+ * writing after the attachment check but before the barrier becomes visible.
+ */
+async function beginSharedSnapshot(volumeId: string, createSnapshotId?: string, restoreSnapshotId?: string): Promise<SnapshotAdmission> {
+  return db.transaction(async (tx) => {
+    const rows = await tx.execute(sqlExpr`
+      SELECT id, org_id, type, deleted_at, snapshotting_at
+        FROM ${volumes}
+       WHERE id = ${volumeId}
+       FOR UPDATE
+    `) as Array<{ id: string; org_id: string; type: string; deleted_at: Date | null; snapshotting_at: Date | null }>;
+    const volume = rows[0];
+    if (!volume || volume.deleted_at || volume.type !== 'shared') return 'missing';
+    // Do not guess that an old barrier is stale: a large S3 copy may run for
+    // longer than any arbitrary timeout. Returning a conflict is safer than
+    // admitting a second writer and falsely calling either generation
+    // consistent. Operators can inspect the observable `creating` row.
+    if (volume.snapshotting_at) return 'busy';
+    await tx.delete(volumeWriteLeases).where(and(
+      eq(volumeWriteLeases.volumeId, volumeId),
+      sqlExpr`${volumeWriteLeases.expiresAt} <= NOW()`,
+    ));
+    const activeWrites = await tx.execute(sqlExpr`
+      SELECT count(*)::int AS count
+        FROM ${volumeWriteLeases}
+       WHERE volume_id = ${volumeId}
+         AND expires_at > NOW()
+    `) as Array<{ count: number }>;
+    if (Number(activeWrites[0]?.count ?? 0) > 0) return 'write_active';
+    const activeRw = await tx.execute(sqlExpr`
+      SELECT count(*)::int AS count
+        FROM ${volumeAttachments}
+       WHERE volume_id = ${volumeId}
+         AND detached_at IS NULL
+         AND mode = 'rw'
+         AND state IN ('pending', 'attached', 'detaching')
+    `) as Array<{ count: number }>;
+    if (Number(activeRw[0]?.count ?? 0) > 0) return 'rw_attached';
+    if (restoreSnapshotId) {
+      const ready = await tx.select({ id: volumeSnapshots.id }).from(volumeSnapshots).where(and(
+        eq(volumeSnapshots.id, restoreSnapshotId),
+        eq(volumeSnapshots.volumeId, volumeId),
+        eq(volumeSnapshots.state, 'ready'),
+        sqlExpr`${volumeSnapshots.deletedAt} is null`,
+      )).limit(1);
+      if (!ready[0]) return 'snapshot_missing';
+    }
+    await tx.update(volumes).set({ snapshottingAt: new Date() }).where(eq(volumes.id, volumeId));
+    if (createSnapshotId) await tx.insert(volumeSnapshots).values({
+      id: createSnapshotId,
+      volumeId,
+      orgId: volume.org_id,
+      type: 'shared',
+      state: 'creating',
+    });
+    return 'ok';
+  });
+}
+
+async function failSharedSnapshot(volumeId: string, snapshotId: string, error: string): Promise<void> {
+  await db.transaction(async (tx) => {
+    await tx.update(volumeSnapshots).set({ state: 'failed', error }).where(eq(volumeSnapshots.id, snapshotId));
+    await tx.update(volumes).set({ snapshottingAt: null }).where(eq(volumes.id, volumeId));
+  });
+}
+
+async function clearSharedSnapshotBarrier(volumeId: string): Promise<void> {
+  await db.update(volumes).set({ snapshottingAt: null }).where(eq(volumes.id, volumeId));
+}
+
+function snapshotAdmissionError(c: any, admitted: Exclude<SnapshotAdmission, 'ok'>): Response {
+  if (admitted === 'rw_attached') return c.json({ error: 'shared volume snapshot requires all read/write attachments to be detached', code: 'shared_snapshot_rw_attachment' }, 409);
+  if (admitted === 'write_active') return c.json({ error: 'shared volume has an active direct file mutation; retry the snapshot after it completes', code: 'shared_snapshot_write_active' }, 409);
+  if (admitted === 'busy') return c.json({ error: 'shared volume snapshot or restore is already in progress', code: 'shared_snapshot_busy' }, 409);
+  if (admitted === 'snapshot_missing') return c.json({ error: 'ready volume snapshot not found' }, 404);
+  return c.json({ error: 'volume not found' }, 404);
+}
+
+/**
+ * Admit a direct Shared write under the same volume-row lock as snapshot
+ * admission, then release the transaction before doing S3 I/O. The expiring
+ * lease is refreshed while the request is alive, so a CP crash eventually
+ * unwedges snapshot admission without consuming one DB connection per upload.
+ */
+async function withSharedWriteLease<T>(volumeId: string, fn: () => Promise<T>): Promise<T> {
+  const leaseId = `vwlease_${ulid()}`;
+  const leaseMs = 30 * 60_000;
+  const admitted = await db.transaction(async (tx) => {
+    const rows = await tx.execute(sqlExpr`
+      SELECT id, deleted_at, snapshotting_at
+        FROM ${volumes}
+       WHERE id = ${volumeId}
+       FOR UPDATE
+    `) as Array<{ id: string; deleted_at: Date | null; snapshotting_at: Date | null }>;
+    if (!rows[0] || rows[0].deleted_at) throw new SharedVolumeNotFoundError('volume not found');
+    if (rows[0].snapshotting_at) throw new SharedVolumeSnapshotBusyError();
+    await tx.insert(volumeWriteLeases).values({
+      id: leaseId,
+      volumeId,
+      expiresAt: new Date(Date.now() + leaseMs),
+    });
+    return true;
+  });
+  if (!admitted) throw new SharedVolumeSnapshotBusyError();
+  const refresh = setInterval(() => {
+    void db.update(volumeWriteLeases).set({ expiresAt: new Date(Date.now() + leaseMs) })
+      .where(eq(volumeWriteLeases.id, leaseId))
+      .catch((error) => console.error(`[shared-volumes] could not refresh write lease ${leaseId}: ${String(error)}`));
+  }, 5 * 60_000);
+  refresh.unref?.();
+  try {
+    return await fn();
+  } finally {
+    clearInterval(refresh);
+    await db.delete(volumeWriteLeases).where(eq(volumeWriteLeases.id, leaseId)).catch((error) => {
+      console.error(`[shared-volumes] could not release write lease ${leaseId}: ${String(error)}`);
+    });
+  }
+}
+
+async function recordSharedUsage(volumeId: string, store: NonNullable<ReturnType<typeof openSharedVolumeStorage>>): Promise<{ sizeBytes: number; objectCount: number }> {
+  const usage = await store.usage();
+  await db.update(volumes).set({ usageBytes: usage.sizeBytes, objectCount: usage.objectCount, usageUpdatedAt: new Date() }).where(eq(volumes.id, volumeId));
+  return usage;
+}
+
+async function sandboxVolumeCaptureInFlight(tx: any, sandboxId: string): Promise<boolean> {
+  const rows = await tx.execute(sqlExpr`
+    SELECT id
+      FROM ${hostCommands}
+     WHERE sandbox_id = ${sandboxId}
+       AND finished_at IS NULL
+       AND op IN ('sandbox.snapshot', 'sandbox.backup')
+     LIMIT 1
+  `) as Array<{ id: string }>;
+  return rows.length > 0;
+}
+
 /** Resolve exactly one authorised shared volume, never an arbitrary S3 key. */
 async function sharedStorageFor(c: any): Promise<Response | { volume: typeof volumes.$inferSelect; store: NonNullable<ReturnType<typeof openSharedVolumeStorage>> }> {
   const auth = c.get('auth') as AuthCtx;
@@ -864,6 +1190,9 @@ function sharedFileError(c: any, error: unknown): Response {
   }
   if (error instanceof SharedVolumePathError || error instanceof z.ZodError) {
     return c.json({ error: error.message }, 400);
+  }
+  if (error instanceof SharedVolumeSnapshotBusyError || error instanceof SharedVolumeQuotaError) {
+    return c.json({ error: error.message }, 409);
   }
   // Do not reflect provider errors: they can contain endpoint details and must
   // never reveal the dedicated storage credentials or bucket policy surface.

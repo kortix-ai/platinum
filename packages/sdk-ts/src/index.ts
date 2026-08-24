@@ -91,9 +91,25 @@ export interface Volume {
   mount_path?: string | null;
   attachment_count?: number;
   attachments?: VolumeAttachment[];
+  usage_bytes?: number;
+  object_count?: number;
+  usage_updated_at?: string | null;
   created_at?: string;
   deleted_at?: string | null;
   [key: string]: unknown;
+}
+
+export interface VolumeSnapshot {
+  id: string;
+  volume_id: string;
+  type?: VolumeType;
+  state: 'creating' | 'ready' | 'failed' | 'deleted' | 'restored' | string;
+  manifest_key?: string | null;
+  object_count?: number;
+  size_bytes?: number;
+  error?: string | null;
+  created_at?: string;
+  completed_at?: string | null;
 }
 
 export interface SharedVolumeFileEntry {
@@ -1147,6 +1163,19 @@ export class Platinum {
         ...(opts?.sandboxId !== undefined ? { sandbox_id: opts.sandboxId } : {}),
         ...(opts?.mountPath !== undefined ? { mount_path: opts.mountPath } : {}),
       }),
+    /** Explicit snapshots are separate from sandbox snapshots. Shared creates
+     * an immutable generation only when no rw attachment is live. Local
+     * returns a typed 409 until offline host capture exists. */
+    snapshots: {
+      create: async (id: string): Promise<VolumeSnapshot> =>
+        this.request('POST', `/v1/volumes/${id}/snapshots`, {}),
+      list: async (id: string): Promise<VolumeSnapshot[]> =>
+        this.request('GET', `/v1/volumes/${id}/snapshots`),
+      restore: async (id: string, snapshotId: string): Promise<VolumeSnapshot> =>
+        this.request('POST', `/v1/volumes/${id}/snapshots/${snapshotId}/restore`, {}),
+      delete: async (id: string, snapshotId: string): Promise<VolumeSnapshot> =>
+        this.request('DELETE', `/v1/volumes/${id}/snapshots/${snapshotId}`),
+    },
     files: {
       /** Stream bytes directly through the control plane; it does not buffer
        * the file in SDK memory. For multi-GB transfers prefer `presign`. */

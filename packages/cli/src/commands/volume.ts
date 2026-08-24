@@ -88,6 +88,31 @@ const attachments = defineCommand({
   run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/volumes/${args.id}/attachments`), ctx.output)),
 });
 
+const snapshotsList = defineCommand({
+  meta: { name: 'list', description: 'List explicit volume snapshots.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
+  run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/volumes/${args.id}/snapshots`), ctx.output)),
+});
+const snapshotsCreate = defineCommand({
+  meta: { name: 'create', description: 'Create a quiesced Shared Volume snapshot. Local capture is fail-closed until offline host support exists.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
+  run: handler(async (ctx, args) => render(await ctx.client.post(`/v1/volumes/${args.id}/snapshots`, {}), ctx.output)),
+});
+const snapshotsRestore = defineCommand({
+  meta: { name: 'restore', description: 'Restore a quiesced Shared Volume snapshot.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, snapshot: { type: 'positional', required: true } },
+  run: handler(async (ctx, args) => render(await ctx.client.post(`/v1/volumes/${args.id}/snapshots/${args.snapshot}/restore`, {}), ctx.output)),
+});
+const snapshotsDelete = defineCommand({
+  meta: { name: 'rm', description: 'Delete an explicit volume snapshot (irreversible).' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, snapshot: { type: 'positional', required: true } },
+  run: handler(async (ctx, args) => render(await ctx.client.del(`/v1/volumes/${args.id}/snapshots/${args.snapshot}`), ctx.output)),
+});
+const snapshots = defineCommand({
+  meta: { name: 'snapshots', description: 'Manage explicit volume snapshots.' },
+  subCommands: { list: snapshotsList, ls: snapshotsList, create: snapshotsCreate, restore: snapshotsRestore, rm: snapshotsDelete, delete: snapshotsDelete },
+});
+
 const filesList = defineCommand({
   meta: { name: 'list', description: 'List a Shared Volume directory.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, path: { type: 'string' }, cursor: { type: 'string' }, limit: { type: 'string' } },
@@ -130,7 +155,7 @@ const filesPresign = defineCommand({
   }), ctx.output)),
 });
 const filesUpload = defineCommand({
-  meta: { name: 'upload', description: 'Upload a local file to a Shared Volume. Use presign for very large files.' },
+  meta: { name: 'upload', description: 'Upload a local file to a Shared Volume. Direct uploads are size-admitted during private beta.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, source: { type: 'positional', required: true }, path: { type: 'string', required: true, description: 'Destination path inside the volume' } },
   run: handler(async (ctx, args) => {
     const bytes = new Uint8Array(readFileSync(args.source));
@@ -154,5 +179,5 @@ const files = defineCommand({
 
 export const volumeCommand = defineCommand({
   meta: { name: 'volume', description: 'Manage persistent volumes.' },
-  subCommands: { list, ls: list, get, create, rename, attach, detach, attachments, files, rm, delete: rm },
+  subCommands: { list, ls: list, get, create, rename, attach, detach, attachments, snapshots, files, rm, delete: rm },
 });

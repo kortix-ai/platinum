@@ -687,6 +687,21 @@
               "$ref": "#/components/schemas/VolumeAttachment"
             }
           },
+          "usage_bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Observed data-root bytes. Refreshed by direct file API mutations; mount-side writes make this a private-beta soft quota, not billing-grade metering."
+          },
+          "object_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "usage_updated_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "created_at": {
             "type": "string"
           },
@@ -702,6 +717,69 @@
           "name",
           "type",
           "size_gb",
+          "state"
+        ]
+      },
+      "VolumeSnapshot": {
+        "type": "object",
+        "description": "An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations. Local snapshot capture returns 409 until the host can prove a detached offline ext4 capture.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "volume_id": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "local",
+              "shared"
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "creating",
+              "ready",
+              "failed",
+              "deleted",
+              "restored"
+            ]
+          },
+          "manifest_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "object_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "size_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "completed_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "volume_id",
           "state"
         ]
       },
@@ -2051,6 +2129,49 @@
                     "path",
                     "size_bytes"
                   ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/volumes/{id}/snapshots/{snapshotId}": {
+      "delete": {
+        "operationId": "deleteV1VolumesIdSnapshotsSnapshotId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "snapshotId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VolumeSnapshot"
                 }
               }
             }
@@ -3503,6 +3624,77 @@
         }
       }
     },
+    "/v1/volumes/{id}/snapshots": {
+      "get": {
+        "operationId": "getV1VolumesIdSnapshots",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/VolumeSnapshot"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "post": {
+        "operationId": "postV1VolumesIdSnapshots",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VolumeSnapshot"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
     "/v1/sandboxes/{id}/exec": {
       "post": {
         "operationId": "postV1SandboxesIdExec",
@@ -4669,6 +4861,60 @@
                     "url",
                     "expires_in"
                   ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/volumes/{id}/snapshots/{snapshotId}/restore": {
+      "post": {
+        "operationId": "postV1VolumesIdSnapshotsSnapshotIdRestore",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "snapshotId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VolumeSnapshot"
                 }
               }
             }

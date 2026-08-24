@@ -119,6 +119,15 @@ function xmlText(xml: string, tag: string): string | undefined {
 
 export type SharedVolumeListEntry = { path: string; size: number; etag?: string; lastModified?: string; type: 'file' | 'directory' };
 export type SharedVolumeListPage = { entries: SharedVolumeListEntry[]; nextCursor?: string };
+export type SharedVolumeUsage = { sizeBytes: number; objectCount: number };
+export type SharedVolumeSnapshotManifest = {
+  version: 1;
+  snapshot_id: string;
+  created_at: string;
+  source_prefix: string;
+  object_count: number;
+  size_bytes: number;
+};
 
 /**
  * A tenant-scoped object namespace.  No method accepts a raw S3 key, so callers
@@ -143,6 +152,15 @@ export class SharedVolumeStorage {
 
   key(path: string): string { return sharedVolumeObjectKey(this.cfg, this.orgId, this.volumeId, path); }
   file(path: string): Bun.S3File { return this.client.file(this.key(path)); }
+
+  snapshotPrefix(snapshotId: string): string {
+    if (!/^vsnap_[A-Za-z0-9]+$/.test(snapshotId)) throw new SharedVolumePathError('invalid snapshot identity');
+    return `${this.root.replace(/\/data$/, '')}/snapshots/${snapshotId}`;
+  }
+
+  snapshotManifestKey(snapshotId: string): string {
+    return `${this.snapshotPrefix(snapshotId)}/manifest.json`;
+  }
 
   async put(path: string, body: Response, contentType?: string): Promise<number> {
     const file = this.file(path);
@@ -174,6 +192,99 @@ export class SharedVolumeStorage {
 
   async presign(path: string, method: 'GET' | 'PUT', expiresIn: number, contentType?: string): Promise<string> {
     return this.file(path).presign({ method, expiresIn, ...(contentType ? { type: contentType } : {}) });
+  }
+
+  /** Authoritative data-root accounting. Snapshot generations are excluded. */
+  async usage(): Promise<SharedVolumeUsage> {
+    let cursor: string | undefined;
+    let sizeBytes = 0;
+    let objectCount = 0;
+    const prefix = `${this.root}/`;
+    do {
+      const page = await this.listRecursive(prefix, cursor, 1000);
+      for (const entry of page.entries) {
+        if (!entry.key.startsWith(prefix) || entry.key.endsWith('/.platinum-dir')) continue;
+        sizeBytes += entry.size;
+        objectCount += 1;
+      }
+      cursor = page.nextCursor;
+    } while (cursor);
+    return { sizeBytes, objectCount };
+  }
+
+  /**
+   * Copy a quiesced data root into an immutable application generation. The
+   * manifest is written last; only a snapshot with that manifest is restorable.
+   * S3 has no prefix-level atomic operation, hence a creating generation is
+   * never exposed as ready.
+   */
+  async createSnapshotGeneration(snapshotId: string): Promise<{ manifestKey: string; usage: SharedVolumeUsage }> {
+    const sourcePrefix = `${this.root}/`;
+    const destinationPrefix = `${this.snapshotPrefix(snapshotId)}/data/`;
+    let cursor: string | undefined;
+    let sizeBytes = 0;
+    let objectCount = 0;
+    do {
+      const page = await this.listRecursive(sourcePrefix, cursor, 1000);
+      for (const entry of page.entries) {
+        if (!entry.key.startsWith(sourcePrefix)) continue;
+        const relative = entry.key.slice(sourcePrefix.length);
+        await this.copyObjectKey(entry.key, `${destinationPrefix}${relative}`);
+        if (!entry.key.endsWith('/.platinum-dir')) {
+          sizeBytes += entry.size;
+          objectCount += 1;
+        }
+      }
+      cursor = page.nextCursor;
+    } while (cursor);
+    const manifest: SharedVolumeSnapshotManifest = {
+      version: 1,
+      snapshot_id: snapshotId,
+      created_at: new Date().toISOString(),
+      source_prefix: sourcePrefix,
+      object_count: objectCount,
+      size_bytes: sizeBytes,
+    };
+    const manifestKey = this.snapshotManifestKey(snapshotId);
+    await this.client.file(manifestKey).write(JSON.stringify(manifest), { type: 'application/json' });
+    return { manifestKey, usage: { sizeBytes, objectCount } };
+  }
+
+  /** Restore a ready immutable generation. This is quiesced but not a multi-
+   * object atomic swap: callers keep the write barrier until this completes. */
+  async restoreSnapshotGeneration(snapshotId: string): Promise<SharedVolumeUsage> {
+    const manifestFile = this.client.file(this.snapshotManifestKey(snapshotId));
+    if (!await manifestFile.exists()) throw new SharedVolumeNotFoundError('shared volume snapshot manifest not found');
+    const manifest = await manifestFile.json() as SharedVolumeSnapshotManifest;
+    if (manifest?.version !== 1 || manifest.snapshot_id !== snapshotId) throw new SharedVolumePathError('invalid shared volume snapshot manifest');
+
+    // A completed snapshot is immutable; only after it exists do we replace
+    // the live prefix. A request error remains explicit rather than claiming a
+    // transactional restore S3 cannot provide.
+    while ((await this.removeDataPage(1000)).remaining) { /* bounded page loop */ }
+    const sourcePrefix = `${this.snapshotPrefix(snapshotId)}/data/`;
+    const destinationPrefix = `${this.root}/`;
+    let cursor: string | undefined;
+    do {
+      const page = await this.listRecursive(sourcePrefix, cursor, 1000);
+      for (const entry of page.entries) {
+        if (!entry.key.startsWith(sourcePrefix)) continue;
+        await this.copyObjectKey(entry.key, `${destinationPrefix}${entry.key.slice(sourcePrefix.length)}`);
+      }
+      cursor = page.nextCursor;
+    } while (cursor);
+    return this.usage();
+  }
+
+  async removeSnapshotGeneration(snapshotId: string): Promise<void> {
+    const prefix = `${this.snapshotPrefix(snapshotId)}/`;
+    let cursor: string | undefined;
+    do {
+      const page = await this.listRecursive(prefix, cursor, 1000);
+      const keys = page.keys.filter((key) => key.startsWith(prefix));
+      await deleteBounded(keys, (key) => this.client.file(key).delete());
+      cursor = page.nextCursor;
+    } while (cursor);
   }
 
   /** Destination object creation is atomic; move is necessarily copy then delete. */
@@ -238,6 +349,17 @@ export class SharedVolumeStorage {
     return { deleted: keys.length, remaining: Boolean(page.nextCursor) };
   }
 
+  /** Reap the complete per-volume namespace, including immutable snapshot
+   * generations. This is used only after the database tombstone commits. */
+  async removeVolumePage(limit = 100): Promise<{ deleted: number; remaining: boolean }> {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new Error('invalid deletion page size');
+    const prefix = `${this.root.replace(/\/data$/, '')}/`;
+    const page = await this.listRecursive(prefix, undefined, limit);
+    const keys = page.keys.filter((key) => key.startsWith(prefix));
+    await deleteBounded(keys, (key) => this.client.file(key).delete());
+    return { deleted: keys.length, remaining: Boolean(page.nextCursor) };
+  }
+
   private bucketUrl(): string {
     return `${this.cfg.endpoint}/${encodeURIComponent(this.cfg.bucket)}`;
   }
@@ -262,7 +384,14 @@ export class SharedVolumeStorage {
     return { entries, nextCursor: xmlText(xml, 'NextContinuationToken') };
   }
 
-  private async listRecursive(prefix: string, cursor?: string, limit = 1000): Promise<{ keys: string[]; nextCursor?: string }> {
+  private async copyObjectKey(source: string, destination: string): Promise<void> {
+    const url = this.objectUrl(destination);
+    const copySource = `/${this.cfg.bucket}/${encodeKey(source)}`;
+    const response = await this.signer.fetch(url, { method: 'PUT', headers: { 'x-amz-copy-source': copySource } });
+    if (!response.ok) throw new Error(`object copy failed (${response.status})`);
+  }
+
+  private async listRecursive(prefix: string, cursor?: string, limit = 1000): Promise<{ keys: string[]; entries: Array<{ key: string; size: number }>; nextCursor?: string }> {
     const url = new URL(this.bucketUrl());
     url.searchParams.set('list-type', '2');
     url.searchParams.set('prefix', prefix);
@@ -274,10 +403,12 @@ export class SharedVolumeStorage {
     // Treat the remote prefix filter as defence in depth, not authorization.
     // These keys feed a destructive operation, so never trust a malformed or
     // non-AWS-compatible list response outside the namespace we constructed.
+    const entries = [...xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)]
+        .map((m) => ({ key: xmlText(m[1], 'Key'), size: Number(xmlText(m[1], 'Size') ?? 0) }))
+        .filter((v): v is { key: string; size: number } => !!v.key && v.key.startsWith(prefix));
     return {
-      keys: [...xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)]
-        .map((m) => xmlText(m[1], 'Key'))
-        .filter((v): v is string => !!v && v.startsWith(prefix)),
+      entries,
+      keys: entries.map((entry) => entry.key),
       nextCursor: xmlText(xml, 'NextContinuationToken'),
     };
   }

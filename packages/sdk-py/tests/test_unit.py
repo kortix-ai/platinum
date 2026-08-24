@@ -105,6 +105,24 @@ def test_async_shared_volumes_attachment_mapping():
     assert seen[0]["volumes"] == [{"volume_id": "vol_1", "mount_path": "/mnt/project", "subpath": "alice", "mode": "ro"}]
 
 
+def test_shared_volume_snapshot_routes_sync_and_async():
+    seen = []
+    def handler(req):
+        seen.append((req.method, req.url.path))
+        return httpx.Response(200, json={"id": "vsnap_1", "volume_id": "vol_1", "state": "ready"})
+    dn = make_client(handler)
+    dn.volumes.create_snapshot("vol_1")
+    dn.volumes.list_snapshots("vol_1")
+    dn.volumes.restore_snapshot("vol_1", "vsnap_1")
+    dn.volumes.delete_snapshot("vol_1", "vsnap_1")
+    assert seen == [
+        ("POST", "/v1/volumes/vol_1/snapshots"),
+        ("GET", "/v1/volumes/vol_1/snapshots"),
+        ("POST", "/v1/volumes/vol_1/snapshots/vsnap_1/restore"),
+        ("DELETE", "/v1/volumes/vol_1/snapshots/vsnap_1"),
+    ]
+
+
 # ── error mapping ──────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("status,code,cls", [

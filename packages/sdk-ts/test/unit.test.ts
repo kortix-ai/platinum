@@ -98,6 +98,20 @@ describe('Shared Volumes', () => {
     const { dn } = client(() => json(404, { error: 'file not found', code: 'not_found' }));
     await expect(dn.volumes.files.download('vol_1', 'gone')).rejects.toBeInstanceOf(NotFoundError);
   });
+
+  test('serializes explicit volume snapshot create, restore, list, and delete', async () => {
+    const { dn, calls } = client(() => json(200, { id: 'vsnap_1', volume_id: 'vol_1', state: 'ready' }));
+    await dn.volumes.snapshots.create('vol_1');
+    await dn.volumes.snapshots.list('vol_1');
+    await dn.volumes.snapshots.restore('vol_1', 'vsnap_1');
+    await dn.volumes.snapshots.delete('vol_1', 'vsnap_1');
+    expect(calls.map((call) => [call.method, call.url.pathname])).toEqual([
+      ['POST', '/v1/volumes/vol_1/snapshots'],
+      ['GET', '/v1/volumes/vol_1/snapshots'],
+      ['POST', '/v1/volumes/vol_1/snapshots/vsnap_1/restore'],
+      ['DELETE', '/v1/volumes/vol_1/snapshots/vsnap_1'],
+    ]);
+  });
 });
 
 describe('error mapping', () => {

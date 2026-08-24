@@ -233,9 +233,22 @@ export const COMPONENTS: Record<string, JSON> = {
       size_gb: { type: 'integer', minimum: 1, maximum: 500 }, state: { type: 'string' },
       host_id: { type: ['string', 'null'] }, mount_path: { type: ['string', 'null'] },
       attachment_count: { type: 'integer', minimum: 0 }, attachments: { type: 'array', items: ref('VolumeAttachment') },
+      usage_bytes: { type: 'integer', minimum: 0, description: 'Observed data-root bytes. Refreshed by direct file API mutations; mount-side writes make this a private-beta soft quota, not billing-grade metering.' },
+      object_count: { type: 'integer', minimum: 0 }, usage_updated_at: { type: ['string', 'null'] },
       created_at: { type: 'string' }, deleted_at: { type: ['string', 'null'] },
     },
     required: ['id', 'name', 'type', 'size_gb', 'state'],
+  },
+  VolumeSnapshot: {
+    type: 'object',
+    description: 'An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations. Local snapshot capture returns 409 until the host can prove a detached offline ext4 capture.',
+    properties: {
+      id: { type: 'string' }, volume_id: { type: 'string' }, type: { type: 'string', enum: ['local', 'shared'] },
+      state: { type: 'string', enum: ['creating', 'ready', 'failed', 'deleted', 'restored'] },
+      manifest_key: { type: ['string', 'null'] }, object_count: { type: 'integer', minimum: 0 }, size_bytes: { type: 'integer', minimum: 0 },
+      error: { type: ['string', 'null'] }, created_at: { type: 'string' }, completed_at: { type: ['string', 'null'] },
+    },
+    required: ['id', 'volume_id', 'state'],
   },
   SharedVolumeFileEntry: {
     type: 'object',
@@ -451,6 +464,9 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     properties: { sandbox_id: { type: 'string' }, mount_path: { type: 'string' } },
     additionalProperties: false,
   },
+  'POST /v1/volumes/{id}/snapshots/{snapshotId}/restore': {
+    type: 'object', properties: {}, additionalProperties: false,
+  },
   'POST /v1/volumes/{id}/files/mkdir': {
     type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false,
   },
@@ -633,6 +649,10 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'GET /v1/volumes/{id}/attachments': { '200': { type: 'array', items: ref('VolumeAttachment') } },
   'POST /v1/volumes/{id}/attach': { '200': ref('VolumeAttachment'), '202': ref('VolumeAttachment') },
   'POST /v1/volumes/{id}/detach': { '200': ref('VolumeAttachment'), '202': ref('VolumeAttachment') },
+  'GET /v1/volumes/{id}/snapshots': { '200': { type: 'array', items: ref('VolumeSnapshot') } },
+  'POST /v1/volumes/{id}/snapshots': { '201': ref('VolumeSnapshot') },
+  'POST /v1/volumes/{id}/snapshots/{snapshotId}/restore': { '200': ref('VolumeSnapshot') },
+  'DELETE /v1/volumes/{id}/snapshots/{snapshotId}': { '200': ref('VolumeSnapshot') },
   'PUT /v1/volumes/{id}/files': {
     '201': { type: 'object', properties: { path: { type: 'string' }, size_bytes: { type: 'integer', minimum: 0 } }, required: ['path', 'size_bytes'] },
   },

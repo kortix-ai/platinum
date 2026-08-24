@@ -4,22 +4,31 @@ title: Volumes
 description: Persistent disks that outlive sandboxes. Create a volume once, attach it, and keep the data.
 ---
 
-A volume is a persistent disk that outlives any sandbox. A sandbox reads and writes an attached volume like a local directory. Use volumes for datasets, model weights, build caches, or application state that sandboxes reuse.
+A volume is persistent storage that outlives a sandbox. Platinum has two explicit products with intentionally different guarantees.
 
 Volumes are feature-gated per org. Manage them in the [dashboard](https://platinum.dev/dashboard#volumes) or through the API.
 
+## Choose a volume type
+
+| Type | Backing | Best for | Constraints |
+|---|---|---|---|
+| **Local Volume** | host-local sparse ext4 over virtio-blk | databases and latency-sensitive single-sandbox state | host-pinned; one writable sandbox at a time; host loss loses the volume |
+| **Shared Volume** | dedicated S3-compatible object namespace via host-side FUSE + virtio-fs | files, datasets, model weights, source, caches, and collaborative agents | portable and multi-attach, but not block storage or full POSIX/transactional semantics; never use for databases, SQLite, or lockfiles |
+
 ## Constraints
 
-- A volume attaches to one sandbox at a time.
-- A volume lives on one host. It attaches only to sandboxes on that host.
-- [Snapshots and backups](snapshots.md) do not capture volume data.
-- A volume is not replicated. If its host is lost, the volume is lost.
+- Local Volumes attach to one sandbox at a time and only on their pinned host.
+- Shared Volumes can attach to multiple sandboxes and hosts. Every attachment has its own mount path, optional confined `subpath`, and `rw` or `ro` mode.
+- Concurrent Shared writes to the same file are last-writer-wins at object granularity. Cross-file operations are not transactional; visibility and durability depend on the object-FUSE cache. Use a single writer per path.
+- Sandbox snapshots/backups retain attachment metadata, not volume contents. Use explicit volume snapshots for volume data.
 
 ## Create a volume
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `size_gb` | int 1–500 | `1` | Fixed after create |
+| `name` | string | — | Required, unique case-insensitively per organization. Rename does not move data. |
+| `type` | `local` \| `shared` | `local` | Choose behavior above. Shared is private beta per organization. |
+| `size_gb` | int 1–500 | `1` | Local allocation size. For Shared it is an observable private-beta soft limit: direct uploads are admitted against it, but mounted writes are not yet a billing-grade hard quota. |
 | `mount_path` | string | `/mnt/data` | Mount point inside the sandbox |
 | `sandbox_id` | string | — | Place the volume on that sandbox's host; auto-attach if the sandbox runs |
 
@@ -31,21 +40,21 @@ A new volume returns in state `available`. Pass a `sandbox_id` for a running san
 import { Platinum } from "@platinum-dev/sdk";
 const client = new Platinum({ url: process.env.PT_API_URL, token: process.env.PT_TOKEN });
 
-const vol = await client.volumes.create({ size_gb: 10, sandbox_id: "sbx_01K…" });
+const vol = await client.volumes.create({ name: "project-db", type: "local", size_gb: 10, sandbox_id: "sbx_01K…" });
 ```
 ```python
 from platinum import Platinum
 client = Platinum(token="pt_live_…", api_url="https://api.platinum.dev")
 
-vol = client.volumes.create(size_gb=10, sandbox_id="sbx_01K…")
+vol = client.volumes.create("project-db", type="local", size_gb=10, sandbox_id="sbx_01K…")
 ```
 ```bash
-pt volume create --size 10
+pt volume create --name project-data --type shared --size 10
 ```
 ```curl
 curl -sS -X POST "$PT_API_URL/v1/volumes" \
   -H "Authorization: Bearer $PT_TOKEN" \
-  -d '{"size_gb": 10, "mount_path": "/mnt/data", "sandbox_id": "sbx_01K…"}'
+  -d '{"name":"project-data","type":"shared","size_gb":10}'
 ```
 
 ## Attach at sandbox create
@@ -59,6 +68,28 @@ const sbx = await client.sandboxes.create(
   { waitForRunning: true },
 );
 ```
+
+## Explicit volume snapshots
+
+Volume snapshots are separate from sandbox snapshots. A Shared snapshot first rejects active `rw` attachments, blocks direct mutations, copies `data/` into an S3 generation, then writes its manifest last. Only `ready` manifests are restorable. This is consistent only because writers are quiesced; it is not an atomic snapshot of concurrent writes.
+
+```ts
+const snapshot = await client.volumes.snapshots.create("vol_…");
+await client.volumes.snapshots.restore("vol_…", snapshot.id);
+```
+
+Shared restore is quiesced but S3 has no multi-object atomic rename: an error is returned if the copy fails, never a fake success. Local Volume snapshots and restores currently return `409 local_snapshot_offline_capture_required` rather than pretending a live sparse ext4 file was captured safely; they require a detached, offline host capture primitive.
+
+## Shared Volume file API and quota boundary
+
+Use the direct file API while a Shared Volume is unmounted or mounted. Uploads stream through the control plane and require `Content-Length`; the API enforces the configured size against direct writes and reports `usage_bytes`/`object_count` after mutations. Because FUSE mount writes bypass the control plane, `size_gb` is not a hard organization quota or billing meter yet.
+
+```ts
+await client.volumes.files.upload("vol_…", "datasets/train.jsonl", stream);
+const page = await client.volumes.files.list("vol_…", { path: "datasets" });
+```
+
+Presigned **downloads** are supported. Presigned uploads are intentionally disabled during the private beta: they would bypass snapshot barriers and direct upload admission. Use the streaming upload API for now.
 ```python
 vol = client.volumes.create(size_gb=10)
 sbx = client.sandboxes.create(template="pt-base", volume_ids=[vol["id"]], wait_for_running=True)
@@ -137,7 +168,7 @@ curl -sS -X POST "$PT_API_URL/v1/volumes/vol_…/detach" \
 
 ## Delete
 
-Delete removes the data for good. The record stays for `include_deleted` listings, but the data is not recoverable. Delete fails while the volume is attached — detach first.
+Delete removes the data for good. The record stays for `include_deleted` listings, but the data is not recoverable. Delete fails while the volume is attached — detach first. Delete explicit snapshots before deleting a Shared Volume; snapshot generations are not part of sandbox backups.
 
 ```ts
 await client.volumes.delete("vol_…");

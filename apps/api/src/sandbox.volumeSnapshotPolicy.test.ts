@@ -2,6 +2,8 @@ import { test, expect } from 'bun:test';
 
 const route = await Bun.file(new URL('./api/sandboxes.ts', import.meta.url)).text();
 const hosts = await Bun.file(new URL('./api/hosts.ts', import.meta.url)).text();
+const volumes = await Bun.file(new URL('./api/volumes.ts', import.meta.url)).text();
+const reconciler = await Bun.file(new URL('./reconciler.ts', import.meta.url)).text();
 
 test('snapshot and backup persist attachment metadata but never volume bytes', () => {
   expect(route).toContain('volumeAttachmentManifest');
@@ -21,4 +23,14 @@ test('Shared attachment recovery runs from control-plane command completion', ()
   expect(hosts).toContain('replaySharedAttachmentsFromManifest');
   expect(hosts).toContain("'sandbox.restore_from_backup'");
   expect(hosts).toContain('enqueueCreateTimeSharedAttachments');
+});
+
+test('capture admission serializes attachment metadata without holding a transaction across host work', () => {
+  expect(route).toContain('async function lockedVolumeAttachmentManifest');
+  expect(route).toContain("op IN ('volume.attach', 'volume.detach', 'volume.shared_attach', 'volume.shared_detach')");
+  expect(route).toContain("throw new VolumePolicyError('attachment_busy'");
+  expect(volumes).toContain("op IN ('sandbox.snapshot', 'sandbox.backup')");
+  expect(volumes).toContain('attachment_capture_busy');
+  expect(reconciler).toContain("state <> 'attached'");
+  expect(reconciler).toContain('backupState: null');
 });

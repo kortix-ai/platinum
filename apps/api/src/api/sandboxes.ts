@@ -13,7 +13,7 @@ import {
   type NetworkPolicy,
 } from './network';
 import { db } from '../db/client';
-import { sandboxes, templates, hosts, snapshots, volumes, volumeAttachments, sandboxIdempotencyKeys } from '../db/schema';
+import { sandboxes, templates, hosts, snapshots, volumes, volumeAttachments, hostCommands, sandboxIdempotencyKeys } from '../db/schema';
 import { canonicalJson, sha256hex, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { audit as writeAudit } from '../audit';
 import { desc, inArray, ne, or, getTableColumns, isNull } from 'drizzle-orm';
@@ -1186,6 +1186,52 @@ async function currentVolumeAttachmentManifest(sandboxId: string): Promise<Volum
     if (entry && !seen.has(`${entry.volumeId}\u0000${entry.mountPath}`)) out.push(entry);
   }
   return out.sort((a, b) => a.mountPath.localeCompare(b.mountPath) || a.volumeId.localeCompare(b.volumeId));
+}
+
+/**
+ * Capture attachment metadata under the sandbox row lock used by attach and
+ * detach admission. The caller must enqueue its snapshot/backup command in the
+ * same transaction; the unfinished command then becomes the durable capture
+ * lease after this short transaction commits.
+ */
+async function lockedVolumeAttachmentManifest(tx: any, sandboxId: string): Promise<VolumeAttachmentManifestEntry[]> {
+  const rows = await tx.execute(sqlExpr`
+    SELECT a.volume_id, v.type, a.mount_path, a.subpath, a.mode, a.state
+      FROM ${volumeAttachments} a
+      JOIN ${volumes} v ON v.id = a.volume_id
+     WHERE a.sandbox_id = ${sandboxId}
+       AND a.detached_at IS NULL
+       AND v.deleted_at IS NULL
+     FOR UPDATE OF a
+  `) as Array<{ volume_id: string; type: 'local' | 'shared'; mount_path: string; subpath: string; mode: 'rw' | 'ro'; state: string }>;
+  const busy = rows.find((row) => row.state !== 'attached');
+  if (busy) throw new VolumePolicyError('attachment_busy', `volume attachment at ${busy.mount_path} is ${busy.state}; retry after it becomes attached or detached`);
+
+  const legacy = await tx.execute(sqlExpr`
+    SELECT id, type, mount_path, state
+      FROM ${volumes}
+     WHERE attached_to = ${sandboxId}
+       AND type = 'local'
+       AND deleted_at IS NULL
+     FOR UPDATE
+  `) as Array<{ id: string; type: 'local'; mount_path: string | null; state: string }>;
+  const busyLegacy = legacy.find((row) => row.state !== 'attached');
+  if (busyLegacy) throw new VolumePolicyError('attachment_busy', `Local Volume ${busyLegacy.id} is ${busyLegacy.state}; retry after its attachment transition completes`);
+
+  const manifest = parseVolumeAttachmentManifest([
+    ...rows.map((row) => ({ volumeId: row.volume_id, type: row.type, mountPath: row.mount_path, subpath: row.subpath, mode: row.mode })),
+    ...legacy.map((row) => ({ volumeId: row.id, type: row.type, mountPath: row.mount_path ?? '/mnt/data', subpath: '', mode: 'rw' as const })),
+  ]);
+  const activeCommands = await tx.execute(sqlExpr`
+    SELECT id
+      FROM ${hostCommands}
+     WHERE sandbox_id = ${sandboxId}
+       AND finished_at IS NULL
+       AND op IN ('volume.attach', 'volume.detach', 'volume.shared_attach', 'volume.shared_detach')
+     LIMIT 1
+  `) as Array<{ id: string }>;
+  if (activeCommands.length) throw new VolumePolicyError('attachment_busy', 'a volume attachment transition is still running; retry the capture after it completes');
+  return manifest;
 }
 
 class VolumePolicyError extends Error {
@@ -4169,10 +4215,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox must be running to back up', state: sbx.state }, 409);
-    // This is metadata only.  The backup tar deliberately excludes Local and
-    // Shared Volume contents, so the later restore path can make its
-    // consistency boundary explicit rather than inventing a copy.
-    const backupVolumeAttachmentManifest = await currentVolumeAttachmentManifest(id);
     // Atomic claim — the previous "read-then-write" was a race: two clients
     // POSTing /backup at the same time could both see backupState=null on
     // their read, both write 'pending', and both queue a hostCommand. The
@@ -4197,21 +4239,34 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // a few ms inside a leader singleton and costs at worst a duplicate backup
     // command, never a wedge — see the note there.)
     let cmdId: string | null = null;
-    await db.transaction(async (tx) => {
-      const claim = await tx.execute(sqlExpr`
-        UPDATE ${sandboxes}
-           SET backup_state = 'pending'
-         WHERE id = ${id}
-           AND state = 'running'
-           AND NOT EXISTS (SELECT 1 FROM (${LIVE_BACKUP_CMDS}) live WHERE live.sandbox_id = ${id})
-         RETURNING id
-      `);
-      if ((claim as any[]).length === 0) return;
-      cmdId = await enqueueHostCommand({
-        hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.backup',
-        payload: { sandboxId: id, volumeAttachmentManifest: backupVolumeAttachmentManifest },
-      }, tx);
-    });
+    try {
+      await db.transaction(async (tx) => {
+        const [locked] = await tx.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1).for('update');
+        if (!locked || locked.deletedAt || locked.state !== 'running' || !locked.hostId) {
+          throw new VolumePolicyError('sandbox_not_running', 'sandbox is no longer running');
+        }
+        // This is metadata only. The backup tar deliberately excludes Local
+        // and Shared bytes. Locking attachment state through command admission
+        // makes the recorded manifest an enqueue-time point-in-time contract.
+        const backupVolumeAttachmentManifest = await lockedVolumeAttachmentManifest(tx, id);
+        const claim = await tx.execute(sqlExpr`
+          UPDATE ${sandboxes}
+             SET backup_state = 'pending'
+           WHERE id = ${id}
+             AND state = 'running'
+             AND NOT EXISTS (SELECT 1 FROM (${LIVE_BACKUP_CMDS}) live WHERE live.sandbox_id = ${id})
+           RETURNING id
+        `);
+        if ((claim as any[]).length === 0) return;
+        cmdId = await enqueueHostCommand({
+          hostId: locked.hostId, sandboxId: id, op: 'sandbox.backup',
+          payload: { sandboxId: id, volumeAttachmentManifest: backupVolumeAttachmentManifest },
+        }, tx);
+      });
+    } catch (error) {
+      if (error instanceof VolumePolicyError) return c.json({ error: error.message, code: error.code }, 409);
+      throw error;
+    }
     if (!cmdId) {
       return c.json({ error: 'backup already in flight', backup_state: (sbx as any).backupState ?? 'pending' }, 409);
     }
@@ -5042,31 +5097,41 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
 
-    const volumeAttachmentManifest = await currentVolumeAttachmentManifest(id);
-    // A CH memory snapshot retains the guest kernel's virtio-blk/ext4 state.
-    // The Local Volume bytes are outside the snapshot and can keep changing,
-    // so restoring that old kernel state onto newer disk bytes is unsafe until
-    // the host has a proven freeze/detach protocol.
-    if (volumeAttachmentManifest.some((entry) => entry.type === 'local')) {
-      return c.json({
-        error: 'snapshot with an attached Local Volume is unsupported until the volume is detached or a filesystem-freeze consistency mode is available',
-        code: 'local_volume_snapshot_unsupported',
-      }, 409);
-    }
-
     const snapId = `snap_${ulid()}`;
-    const cmdId = await enqueueHostCommand({
-      hostId: sbx.hostId!,
-      sandboxId: id,
-      op: 'sandbox.snapshot',
-      payload: {
-        sandboxId: id, snapshotId: snapId,
-        volumeAttachmentManifest,
-        scrubEnv: body.scrub_env && body.scrub_env.length ? body.scrub_env : undefined,
-        clearTmp: body.clear_tmp === true ? true : undefined,
-        clearSshKeys: body.clear_ssh_keys === true ? true : undefined,
-      },
-    });
+    let capture: { cmdId: string; hostId: string; manifest: VolumeAttachmentManifestEntry[] };
+    try {
+      capture = await db.transaction(async (tx) => {
+        const [locked] = await tx.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1).for('update');
+        if (!locked || locked.deletedAt || locked.state !== 'running' || !locked.hostId) {
+          throw new VolumePolicyError('sandbox_not_running', 'sandbox is no longer running');
+        }
+        const volumeAttachmentManifest = await lockedVolumeAttachmentManifest(tx, id);
+        // A disk-only sandbox snapshot excludes Local bytes. Restoring its old
+        // rootfs while a Local disk kept advancing is not a proven consistency
+        // mode, so fail before publishing the capture command.
+        if (volumeAttachmentManifest.some((entry) => entry.type === 'local')) {
+          throw new VolumePolicyError('local_volume_snapshot_unsupported', 'snapshot with an attached Local Volume is unsupported until the volume is detached or a filesystem-freeze consistency mode is available');
+        }
+        const cmdId = await enqueueHostCommand({
+          hostId: locked.hostId,
+          sandboxId: id,
+          op: 'sandbox.snapshot',
+          payload: {
+            sandboxId: id, snapshotId: snapId,
+            volumeAttachmentManifest,
+            scrubEnv: body.scrub_env && body.scrub_env.length ? body.scrub_env : undefined,
+            clearTmp: body.clear_tmp === true ? true : undefined,
+            clearSshKeys: body.clear_ssh_keys === true ? true : undefined,
+          },
+        }, tx);
+        return { cmdId, hostId: locked.hostId, manifest: volumeAttachmentManifest };
+      });
+    } catch (error) {
+      if (error instanceof VolumePolicyError) return c.json({ error: error.message, code: error.code }, 409);
+      throw error;
+    }
+    wakeHost(capture.hostId);
+    const cmdId = capture.cmdId;
 
     // Synchronous-ish: poll for completion. Kortix 8 GiB snapshots clock
     // 80-90 s in practice (memory dump + reflink + manifest hash); we
@@ -5097,7 +5162,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         manifestSignature: envelope ? JSON.stringify(envelope) : 'unsigned-v1',
         sizeBytes,
         uniqueBytes: r.sizeBytes ?? 0,
-        volumeAttachmentManifest,
+        volumeAttachmentManifest: capture.manifest,
       }).onConflictDoNothing();
       await audit(auth, 'sandbox.snapshot', id, c);
       return c.json({ id: snapId, sandbox_id: id, size_bytes: sizeBytes, took_ms: r.tookMs ?? 0, signed: !!envelope });
@@ -5250,15 +5315,33 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const [tpl] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
     if (!tpl) return c.json({ error: 'template missing' }, 500);
 
-    await db.update(sandboxes).set({ state: 'resuming', lifecycleClaimedAt: sqlExpr`NOW()` }).where(eq(sandboxes.id, id));
+    let restoreHostId: string;
+    try {
+      restoreHostId = await db.transaction(async (tx) => {
+        const [locked] = await tx.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1).for('update');
+        if (!locked || locked.deletedAt || locked.state !== 'running' || !locked.hostId) {
+          throw new VolumePolicyError('sandbox_not_running', 'sandbox is no longer running');
+        }
+        const lockedManifest = await lockedVolumeAttachmentManifest(tx, id);
+        if (manifestsConflict(lockedManifest, restoreManifest)) {
+          throw new VolumePolicyError('volume_restore_attachment_conflict', 'the sandbox attachment set changed while restore was being admitted');
+        }
+        await tx.update(sandboxes).set({ state: 'resuming', lifecycleClaimedAt: sqlExpr`NOW()` }).where(eq(sandboxes.id, id));
+        await enqueueHostCommand({
+          hostId: locked.hostId,
+          sandboxId: id,
+          op: 'sandbox.restore',
+          payload: { sandboxId: id, snapshotId: snapId, vsockCid: locked.vsockCid, kernelPath: tpl.kernelPath, rootfsPath: tpl.rootfsPath,
+                     volumeAttachmentManifest: restoreManifest },
+        }, tx);
+        return locked.hostId;
+      });
+    } catch (error) {
+      if (error instanceof VolumePolicyError) return c.json({ error: error.message, code: error.code, snapshot_id: snapId }, 409);
+      throw error;
+    }
     invalidateSbx(id);
-    await enqueueHostCommand({
-      hostId: sbx.hostId!,
-      sandboxId: id,
-      op: 'sandbox.restore',
-      payload: { sandboxId: id, snapshotId: snapId, vsockCid: sbx.vsockCid, kernelPath: tpl.kernelPath, rootfsPath: tpl.rootfsPath,
-                 volumeAttachmentManifest: restoreManifest },
-    });
+    wakeHost(restoreHostId);
     await audit(auth, 'sandbox.restore', id, c);
     return c.json({ id, snapshot_id: snapId, state: 'resuming' });
   })
@@ -5435,10 +5518,29 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     // 1. snapshot
     const snapId = `snap_${ulid()}`;
-    const snapCmdId = await enqueueHostCommand({
-      hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.snapshot',
-      payload: { sandboxId: id, snapshotId: snapId, volumeAttachmentManifest: sourceManifest },
-    });
+    let forkCapture: { cmdId: string; hostId: string };
+    try {
+      forkCapture = await db.transaction(async (tx) => {
+        const [locked] = await tx.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1).for('update');
+        if (!locked || locked.deletedAt || locked.state !== 'running' || !locked.hostId) {
+          throw new VolumePolicyError('sandbox_not_running', 'sandbox is no longer running');
+        }
+        const lockedManifest = await lockedVolumeAttachmentManifest(tx, id);
+        if (JSON.stringify(lockedManifest) !== JSON.stringify(sourceManifest)) {
+          throw new VolumePolicyError('attachment_busy', 'the volume attachment set changed during fork admission; retry with a fresh volume policy');
+        }
+        const cmdId = await enqueueHostCommand({
+          hostId: locked.hostId, sandboxId: id, op: 'sandbox.snapshot',
+          payload: { sandboxId: id, snapshotId: snapId, volumeAttachmentManifest: lockedManifest },
+        }, tx);
+        return { cmdId, hostId: locked.hostId };
+      });
+    } catch (error) {
+      if (error instanceof VolumePolicyError) return c.json({ error: error.message, code: error.code }, 409);
+      throw error;
+    }
+    wakeHost(forkCapture.hostId);
+    const snapCmdId = forkCapture.cmdId;
     // Same 180 s ceiling as /:id/snapshot — 8 GiB kortix dumps clock 70-90 s
     // in practice; the previous 60 s ceiling was timing out forks even when
     // the snapshot eventually succeeded on the host.

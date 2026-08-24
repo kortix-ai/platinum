@@ -492,7 +492,7 @@ export async function purgeSoftDeletedSandboxes(): Promise<{ purged: number; hel
  * Reap tombstoned Shared Volume data a bounded page at a time.
  *
  * The database tombstone is the source of truth: a CP crash or an S3 outage
- * leaves the row observable and eligible for the next pass. `removeDataPage`
+ * leaves the row observable and eligible for the next pass. `removeVolumePage`
  * always lists from the isolated prefix again, so partial deletes are safe to
  * retry without persisting an invalidated S3 continuation token.
  */
@@ -527,7 +527,10 @@ export async function reapDeletedSharedVolumes(): Promise<void> {
         continue;
       }
       try {
-        const result = await store.removeDataPage(SHARED_VOLUME_REAP_OBJECTS_PER_PAGE);
+        // Snapshot generations live beneath the same stable volume namespace.
+        // Reap them with data; otherwise a deleted volume leaks immutable
+        // objects forever after the FK cascade removes its DB snapshots.
+        const result = await store.removeVolumePage(SHARED_VOLUME_REAP_OBJECTS_PER_PAGE);
         if (result.remaining) {
           // Progress is observable via a cleared error while the tombstone
           // remains in state=deleted. A later cycle starts the next page.
@@ -2594,28 +2597,61 @@ async function cycle(): Promise<void> {
     // at worst one duplicate backup command (the host serialises them on
     // archiveGate and both write the same S3 key), never a wedge.
     try {
-      // Backups exclude volume bytes, but the automatic path must retain the
-      // same attachment metadata as POST /backup.  Include the pre-0052 Local
-      // compatibility projection only when no attachment-history row exists.
-      const [attachmentManifest] = await db.execute(sql`
-        WITH attached AS (
-          SELECT a.volume_id AS "volumeId", v.type, a.mount_path AS "mountPath", a.subpath, a.mode
-            FROM ${volumeAttachments} a JOIN ${volumes} v ON v.id = a.volume_id
-           WHERE a.sandbox_id = ${row.id} AND a.detached_at IS NULL AND v.deleted_at IS NULL
-          UNION ALL
-          SELECT v.id, v.type, COALESCE(v.mount_path, '/mnt/data'), '', 'rw'
-            FROM ${volumes} v
-           WHERE v.attached_to = ${row.id} AND v.type = 'local' AND v.deleted_at IS NULL
-             AND NOT EXISTS (SELECT 1 FROM ${volumeAttachments} a WHERE a.volume_id=v.id AND a.sandbox_id=${row.id} AND a.detached_at IS NULL)
-        )
-        SELECT COALESCE(jsonb_agg(jsonb_build_object('volumeId', "volumeId", 'type', type, 'mountPath', "mountPath", 'subpath', subpath, 'mode', mode)), '[]'::jsonb) AS manifest
-          FROM attached
-      `) as Array<{ manifest: unknown }>;
-      await enqueueHostCommand({
-        hostId: row.host_id, sandboxId: row.id, op: 'sandbox.backup',
-        payload: { sandboxId: row.id, volumeAttachmentManifest: attachmentManifest?.manifest ?? [] },
+      const queued = await db.transaction(async (tx) => {
+        const lockedSandbox = await tx.execute(sql`
+          SELECT id, host_id, state, deleted_at
+            FROM ${sandboxes}
+           WHERE id = ${row.id}
+           FOR UPDATE
+        `) as Array<{ id: string; host_id: string | null; state: string; deleted_at: Date | null }>;
+        const locked = lockedSandbox[0];
+        if (!locked || locked.deleted_at || locked.state !== 'running' || !locked.host_id) return null;
+        const busy = await tx.execute(sql`
+          SELECT 1
+           WHERE EXISTS (
+             SELECT 1 FROM ${volumeAttachments}
+              WHERE sandbox_id = ${row.id} AND detached_at IS NULL AND state <> 'attached'
+           ) OR EXISTS (
+             SELECT 1 FROM ${volumes}
+              WHERE attached_to = ${row.id} AND type = 'local' AND deleted_at IS NULL AND state <> 'attached'
+           ) OR EXISTS (
+             SELECT 1 FROM ${hostCommands}
+              WHERE sandbox_id = ${row.id} AND finished_at IS NULL
+                AND op IN ('volume.attach', 'volume.detach', 'volume.shared_attach', 'volume.shared_detach')
+           )
+        `) as Array<{ '?column?': number }>;
+        if (busy.length) {
+          // Defer rather than mark a backup failed. The next reconciler cycle
+          // will reclaim it once the attachment transition reaches a terminal
+          // state, preserving a point-in-time attachment manifest.
+          await tx.update(sandboxes).set({ backupState: null }).where(eq(sandboxes.id, row.id));
+          return null;
+        }
+        // Backups exclude volume bytes, but retain the exact attached metadata.
+        const [attachmentManifest] = await tx.execute(sql`
+          WITH attached AS (
+            SELECT a.volume_id AS "volumeId", v.type, a.mount_path AS "mountPath", a.subpath, a.mode
+              FROM ${volumeAttachments} a JOIN ${volumes} v ON v.id = a.volume_id
+             WHERE a.sandbox_id = ${row.id} AND a.detached_at IS NULL AND a.state = 'attached' AND v.deleted_at IS NULL
+            UNION ALL
+            SELECT v.id, v.type, COALESCE(v.mount_path, '/mnt/data'), '', 'rw'
+              FROM ${volumes} v
+             WHERE v.attached_to = ${row.id} AND v.type = 'local' AND v.state = 'attached' AND v.deleted_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM ${volumeAttachments} a WHERE a.volume_id=v.id AND a.sandbox_id=${row.id} AND a.detached_at IS NULL)
+          )
+          SELECT COALESCE(jsonb_agg(jsonb_build_object('volumeId', "volumeId", 'type', type, 'mountPath', "mountPath", 'subpath', subpath, 'mode', mode)), '[]'::jsonb) AS manifest
+            FROM attached
+        `) as Array<{ manifest: unknown }>;
+        await enqueueHostCommand({
+          hostId: locked.host_id, sandboxId: row.id, op: 'sandbox.backup',
+          payload: { sandboxId: row.id, volumeAttachmentManifest: attachmentManifest?.manifest ?? [] },
+        }, tx);
+        return locked.host_id;
       });
-      console.log(`[reconciler] backup queued: ${row.id} on ${row.host_id}`);
+      if (queued) {
+        wakeHost(queued);
+        console.log(`[reconciler] backup queued: ${row.id} on ${queued}`);
+      }
     } catch (e: any) {
       console.warn(`[reconciler] backup enqueue failed for ${row.id} on ${row.host_id}: ${e?.message ?? e}`);
     }

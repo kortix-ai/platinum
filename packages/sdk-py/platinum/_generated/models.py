@@ -252,11 +252,38 @@ class Volume(BaseModel):
     mount_path: str | None = None
     attachment_count: conint(ge=0) | None = None
     attachments: list[VolumeAttachment] | None = None
+    usage_bytes: conint(ge=0) | None = Field(None, description='Observed data-root bytes. Refreshed by direct file API mutations; mount-side writes make this a private-beta soft quota, not billing-grade metering.')
+    object_count: conint(ge=0) | None = None
+    usage_updated_at: str | None = None
     created_at: str | None = None
     deleted_at: str | None = None
 
 
-class Type2(Enum):
+class State2(Enum):
+    creating = 'creating'
+    ready = 'ready'
+    failed = 'failed'
+    deleted = 'deleted'
+    restored = 'restored'
+
+
+class VolumeSnapshot(BaseModel):
+    """
+    An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations. Local snapshot capture returns 409 until the host can prove a detached offline ext4 capture.
+    """
+    id: str
+    volume_id: str
+    type: Type1 | None = None
+    state: State2
+    manifest_key: str | None = None
+    object_count: conint(ge=0) | None = None
+    size_bytes: conint(ge=0) | None = None
+    error: str | None = None
+    created_at: str | None = None
+    completed_at: str | None = None
+
+
+class Type3(Enum):
     file = 'file'
     directory = 'directory'
 
@@ -264,7 +291,7 @@ class Type2(Enum):
 class SharedVolumeFileEntry(BaseModel):
     path: str
     name: str
-    type: Type2
+    type: Type3
     size_bytes: conint(ge=0) | None = None
     etag: str | None = None
     last_modified: str | None = None
@@ -315,7 +342,7 @@ class OnEcho1(Enum):
     NoneType_None = None
 
 
-class State2(Enum):
+class State3(Enum):
     """
     armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.
     """
@@ -334,10 +361,10 @@ class AttachedSecret(BaseModel):
     header: str | None = Field(None, description='Header the derive actually placed it in — the outcome, not the request.')
     on_echo: OnEcho1 | None = None
     gen: int | None = None
-    state: State2 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
+    state: State3 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
 
 
-class State3(Enum):
+class State4(Enum):
     """
     Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.
     """
@@ -370,7 +397,7 @@ class SandboxSecrets(BaseModel):
     sandbox_id: str
     epoch: int = Field(..., description='Configuration version the control plane wants the host to carry.')
     leased_epoch: int = Field(..., description='What the host last leased. Behind `epoch` on a running sandbox means still arming.')
-    state: State3 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
+    state: State4 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
     policy_blocked: list[str] | None = Field(None, description='Compatibility field. Secret routing supports open, restricted, and custom network policies, so v2 normally returns an empty list.')
     implied_egress: ImpliedEgress = Field(..., description='The host-managed credential overlay. Nothing here is stored in the user-owned network policy.')
     secrets: list[AttachedSecret]

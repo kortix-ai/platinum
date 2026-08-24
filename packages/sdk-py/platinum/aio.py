@@ -506,6 +506,18 @@ class _AsyncVolumes:
         return cast("dict[str, Any]", await self._c.request(
             "POST", f"/v1/volumes/{volume_id}/detach", json=_compact({"sandbox_id": sandbox_id, "mount_path": mount_path})))
 
+    async def create_snapshot(self, volume_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{volume_id}/snapshots", json={}))
+
+    async def list_snapshots(self, volume_id: str) -> List[dict[str, Any]]:
+        return cast("List[dict[str, Any]]", await self._c.request("GET", f"/v1/volumes/{volume_id}/snapshots"))
+
+    async def restore_snapshot(self, volume_id: str, snapshot_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/volumes/{volume_id}/snapshots/{snapshot_id}/restore", json={}))
+
+    async def delete_snapshot(self, volume_id: str, snapshot_id: str) -> dict[str, Any]:
+        return cast("dict[str, Any]", await self._c.request("DELETE", f"/v1/volumes/{volume_id}/snapshots/{snapshot_id}"))
+
     async def upload(self, volume_id: str, path: str, content: Any, *,
                      content_type: Optional[str] = None, timeout: float = _SHARE_TIMEOUT) -> dict[str, Any]:
         """Upload bytes or an async byte stream without SDK buffering."""

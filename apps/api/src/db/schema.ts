@@ -887,6 +887,15 @@ export const volumes = pgTable('volumes', {
   deletionStartedAt: timestamp('deletion_started_at', { withTimezone: true }),
   deletionCompletedAt: timestamp('deletion_completed_at', { withTimezone: true }),
   deletionError: text('deletion_error'),
+  // Observable accounting is refreshed after every direct file API mutation.
+  // Mount-side writes bypass the control plane, so this is deliberately not a
+  // billing-grade hard quota until the host reports usage as well.
+  usageBytes: bigint('usage_bytes', { mode: 'number' }).notNull().default(0),
+  objectCount: integer('object_count').notNull().default(0),
+  usageUpdatedAt: timestamp('usage_updated_at', { withTimezone: true }),
+  // A short-lived, DB-authoritative write barrier used while a Shared Volume
+  // is copied to or restored from an immutable snapshot generation.
+  snapshottingAt: timestamp('snapshotting_at', { withTimezone: true }),
 }, (t) => ({
   // Soft-deleted names are reusable; live names are case-insensitive per org.
   orgLiveNameCiUq: uniqueIndex('volumes_org_live_name_ci_uq')
@@ -1041,6 +1050,29 @@ export const billingCustomers = pgTable('billing_customers', {
   createdAt:        timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
+// Volume snapshots intentionally live independently from sandbox snapshots.
+// A `ready` Shared snapshot is an immutable S3 generation plus a manifest
+// written only after all source objects copied. Local snapshots remain
+// fail-closed until an offline host capture operation exists.
+export const volumeSnapshots = pgTable('volume_snapshots', {
+  id: text('id').primaryKey(),
+  volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  type: text('type').notNull(), // local | shared
+  state: text('state').notNull().default('creating'), // creating | ready | failed | deleted
+  manifestKey: text('manifest_key'),
+  objectCount: integer('object_count').notNull().default(0),
+  sizeBytes: bigint('size_bytes', { mode: 'number' }).notNull().default(0),
+  error: text('error'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  completedAt: timestamp('completed_at', { withTimezone: true }),
+  deletedAt: timestamp('deleted_at', { withTimezone: true }),
+}, (t) => ({
+  volumeCreatedIdx: index('volume_snapshots_volume_created_idx').on(t.volumeId, t.createdAt.desc()),
+  stateCk: check('volume_snapshots_state_ck', sql`${t.state} in ('creating', 'ready', 'failed', 'deleted')`),
+  typeCk: check('volume_snapshots_type_ck', sql`${t.type} in ('local', 'shared')`),
+}));
+
 // The org's live credit balance (µ$). Absent row == zero balance.
 export const creditAccounts = pgTable('credit_accounts', {
   orgId:                    text('org_id').primaryKey().references(() => bauthOrganization.id),
@@ -1087,6 +1119,15 @@ export const creditAccounts = pgTable('credit_accounts', {
   negativeSince:            timestamp('negative_since', { withTimezone: true }),
   updatedAt:                timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
+
+export const volumeWriteLeases = pgTable('volume_write_leases', {
+  id: text('id').primaryKey(),
+  volumeId: text('volume_id').notNull().references(() => volumes.id, { onDelete: 'cascade' }),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  volumeExpiresIdx: index('volume_write_leases_volume_expires_idx').on(t.volumeId, t.expiresAt),
+}));
 
 // Per-user spend caps within an org (userSpendLimits.ts). Mirrors the per-org
 // limit columns on credit_accounts, keyed by (org_id, user_id). A row exists
