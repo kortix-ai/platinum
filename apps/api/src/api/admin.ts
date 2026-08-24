@@ -1172,28 +1172,119 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(camelizeAll(rows as any[]));
   })
 
-  // Top orgs by recent activity — most-active first. Useful for tracing
-  // a sudden capacity spike back to one tenant.
+  // Per-org activity + storage attribution. The byte columns are deliberately
+  // LOGICAL/source sizes: CAS chunks are shared across templates and hosts, so
+  // summing them must never be presented as physically reclaimable disk.
   .get('/top-orgs.json', async (c) => {
     const rows = await db.execute(sql`
-      SELECT s.org_id,
-             o.name  AS org_name,
-             o.slug  AS org_slug,
-             COUNT(*)            FILTER (WHERE s.deleted_at IS NULL AND s.state = 'running') ::int AS running,
-             COUNT(*)            FILTER (WHERE s.created_at > NOW() - INTERVAL '1 hour')      ::int AS created_1h,
-             COUNT(*)            FILTER (WHERE s.created_at > NOW() - INTERVAL '24 hours')    ::int AS created_24h,
-             COALESCE(SUM(CASE WHEN s.state = 'running' THEN s.ram_mb ELSE 0 END), 0)         ::bigint AS ram_mb_live
-        FROM sandboxes s
+      WITH sandbox_activity AS (
+        SELECT s.org_id,
+               COUNT(*) FILTER (WHERE s.deleted_at IS NULL AND s.state = 'running')      ::int AS running,
+               COUNT(*) FILTER (WHERE s.deleted_at IS NULL AND s.state = 'stopped')      ::int AS stopped,
+               COUNT(*) FILTER (WHERE s.deleted_at IS NULL AND s.state = 'archived')     ::int AS archived,
+               COUNT(*) FILTER (WHERE s.deleted_at IS NULL AND s.state = 'failed-start') ::int AS failed,
+               COUNT(*) FILTER (WHERE s.created_at > NOW() - INTERVAL '1 hour')           ::int AS created_1h,
+               COUNT(*) FILTER (WHERE s.created_at > NOW() - INTERVAL '24 hours')         ::int AS created_24h,
+               COALESCE(SUM(s.ram_mb) FILTER (
+                 WHERE s.deleted_at IS NULL AND s.state = 'running'), 0)::bigint AS ram_mb_live,
+               COALESCE(SUM(s.cpu) FILTER (
+                 WHERE s.deleted_at IS NULL AND s.state = 'running'), 0)::bigint AS cpu_live,
+               COALESCE(SUM(s.disk_gb) FILTER (
+                 WHERE s.deleted_at IS NULL), 0)::bigint AS logical_disk_gb,
+               COALESCE(SUM(
+                 COALESCE(s.snap_refs_rootfs_size, 0) +
+                 COALESCE(s.snap_refs_mem_size, 0)
+               ) FILTER (
+                 WHERE s.deleted_at IS NULL AND s.state != 'archived'
+               ), 0)::bigint AS snapshot_manifest_bytes
+          FROM sandboxes s
+         WHERE s.org_id != 'org_pool_warm_internal'
+         GROUP BY s.org_id
+      ), template_activity AS (
+        SELECT t.org_id,
+               COUNT(*) FILTER (WHERE t.state = 'ready')::int AS ready_templates,
+               COALESCE(SUM(t.total_size_bytes) FILTER (
+                 WHERE t.state = 'ready'), 0)::bigint AS ready_template_source_bytes,
+               COUNT(*) FILTER (
+                 WHERE t.state = 'ready'
+                   AND COALESCE(t.last_used_at, t.created_at) < NOW() - INTERVAL '7 days'
+               )::int AS inactive_ready_templates_7d,
+               COUNT(*) FILTER (
+                 WHERE t.state = 'ready'
+                   AND COALESCE(t.last_used_at, t.created_at) < NOW() - INTERVAL '30 days'
+               )::int AS inactive_ready_templates_30d,
+               COUNT(*) FILTER (
+                 WHERE t.state = 'ready' AND t.last_used_at IS NULL
+               )::int AS never_used_ready_templates,
+               COUNT(*) FILTER (
+                 WHERE t.state = 'ready'
+                   AND COALESCE(t.last_used_at, t.created_at) < NOW() - INTERVAL '7 days'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM sandboxes ref
+                      WHERE ref.template_id = t.id AND ref.deleted_at IS NULL
+                   )
+               )::int AS safe_inactive_ready_templates_7d,
+               COALESCE(SUM(t.total_size_bytes) FILTER (
+                 WHERE t.state = 'ready'
+                   AND COALESCE(t.last_used_at, t.created_at) < NOW() - INTERVAL '7 days'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM sandboxes ref
+                      WHERE ref.template_id = t.id AND ref.deleted_at IS NULL
+                   )
+               ), 0)::bigint AS safe_inactive_ready_template_source_bytes
+          FROM templates t
+         WHERE t.org_id IS NOT NULL
+           AND t.org_id != 'org_pool_warm_internal'
+         GROUP BY t.org_id
+      )
+      SELECT COALESCE(s.org_id, t.org_id) AS org_id,
+             o.name AS org_name,
+             o.slug AS org_slug,
+             COALESCE(s.running, 0)::int AS running,
+             COALESCE(s.stopped, 0)::int AS stopped,
+             COALESCE(s.archived, 0)::int AS archived,
+             COALESCE(s.failed, 0)::int AS failed,
+             COALESCE(s.created_1h, 0)::int AS created_1h,
+             COALESCE(s.created_24h, 0)::int AS created_24h,
+             COALESCE(s.ram_mb_live, 0)::bigint AS ram_mb_live,
+             COALESCE(s.cpu_live, 0)::bigint AS cpu_live,
+             COALESCE(s.logical_disk_gb, 0)::bigint AS logical_disk_gb,
+             COALESCE(s.snapshot_manifest_bytes, 0)::bigint AS snapshot_manifest_bytes,
+             COALESCE(t.ready_templates, 0)::int AS ready_templates,
+             COALESCE(t.ready_template_source_bytes, 0)::bigint AS ready_template_source_bytes,
+             COALESCE(t.inactive_ready_templates_7d, 0)::int AS inactive_ready_templates_7d,
+             COALESCE(t.inactive_ready_templates_30d, 0)::int AS inactive_ready_templates_30d,
+             COALESCE(t.never_used_ready_templates, 0)::int AS never_used_ready_templates,
+             COALESCE(t.safe_inactive_ready_templates_7d, 0)::int AS safe_inactive_ready_templates_7d,
+             COALESCE(t.safe_inactive_ready_template_source_bytes, 0)::bigint AS safe_inactive_ready_template_source_bytes
+        FROM sandbox_activity s
+        FULL OUTER JOIN template_activity t ON t.org_id = s.org_id
         -- LEFT so an org whose row was deleted still shows its activity (with a
         -- null name) instead of vanishing from the very view you'd use to chase
         -- a capacity spike.
-   LEFT JOIN bauth_organization o ON o.id = s.org_id
-       WHERE s.org_id != 'org_pool_warm_internal'
-       GROUP BY s.org_id, o.name, o.slug
-       ORDER BY running DESC, created_24h DESC
-       LIMIT 25
+   LEFT JOIN bauth_organization o ON o.id = COALESCE(s.org_id, t.org_id)
+       ORDER BY running DESC, created_24h DESC, ready_template_source_bytes DESC
+       LIMIT 100
     `);
-    return c.json(camelizeAll(rows as any[]));
+    return c.json(camelizeAll(rows as any[]).map((row) => {
+      // The shared snake_case converter intentionally only consumes letters,
+      // so `_1h`/`_7d` survive. Normalize this route's numbered metrics rather
+      // than changing every existing admin response as a side effect.
+      const normalized = {
+        ...row,
+        created1h: row.created_1h,
+        created24h: row.created_24h,
+        inactiveReadyTemplates7d: row.inactiveReadyTemplates_7d,
+        inactiveReadyTemplates30d: row.inactiveReadyTemplates_30d,
+        safeInactiveReadyTemplates7d: row.safeInactiveReadyTemplates_7d,
+      };
+      delete normalized.created_1h;
+      delete normalized.created_24h;
+      delete normalized.inactiveReadyTemplates_7d;
+      delete normalized.inactiveReadyTemplates_30d;
+      delete normalized.safeInactiveReadyTemplates_7d;
+      return normalized;
+    }));
   })
 
   // Cluster overview — one fetch returns everything the dashboard needs.

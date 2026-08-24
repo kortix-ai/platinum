@@ -1,0 +1,82 @@
+// Focused contract test for GET /internal/admin/top-orgs.json.
+// Verifies the attribution query keeps the safety/caveat-defining predicates and
+// that database snake_case metrics are exposed as the camelCase admin API shape.
+
+import { test, expect, mock, beforeEach } from 'bun:test';
+import { Hono } from 'hono';
+
+let renderedSql = '';
+let rows: any[] = [];
+
+mock.module('../db/client', () => ({
+  db: {
+    execute: async (query: any) => {
+      renderedSql = String(query);
+      return rows;
+    },
+    select: () => ({ from() { return this; }, where() { return this; }, limit() { return Promise.resolve([]); } }),
+    insert: () => ({ values: async () => undefined }),
+    update: () => ({ set: () => ({ where: async () => undefined }) }),
+  },
+  sql: {},
+  url: '',
+}));
+
+mock.module('../hostCommandPolicy', () => ({ enqueueHostCommand: async () => 'cmd_x' }));
+mock.module('../audit', () => ({
+  auditRaw: async () => undefined,
+  ctxActor: () => ({ actorUserId: null, actorType: 'admin_token', source: null, ip: '127.0.0.1', apiKeyId: null }),
+  audit: async () => undefined,
+}));
+mock.module('drizzle-orm', () => ({
+  sql: Object.assign((strings: TemplateStringsArray, ...values: any[]) => {
+    let out = strings[0] ?? '';
+    for (let i = 0; i < values.length; i++) out += String(values[i]) + (strings[i + 1] ?? '');
+    return out;
+  }, { raw: (s: string) => s }),
+  eq: () => ({}), and: () => ({}), isNull: () => ({}),
+}));
+
+const { adminRoute } = await import('./admin');
+const app = new Hono<{ Variables: { auth: any } }>();
+app.use('*', async (c, next) => {
+  c.set('auth', { userId: 'usr_admin', orgId: 'org_admin', role: 'admin', apiKeyId: null });
+  await next();
+});
+app.route('/', adminRoute);
+
+beforeEach(() => { renderedSql = ''; rows = []; });
+
+test('top-orgs attributes lifecycle, logical storage, and safe inactive templates', async () => {
+  rows = [{
+    org_id: 'org_1', org_name: 'Acme', org_slug: 'acme', running: 2, stopped: 3,
+    archived: 4, failed: 1, created_1h: 5, created_24h: 9, ram_mb_live: 4096,
+    cpu_live: 6, logical_disk_gb: 80, snapshot_manifest_bytes: 1234,
+    ready_templates: 7, ready_template_source_bytes: 8000,
+    inactive_ready_templates_7d: 4, inactive_ready_templates_30d: 2,
+    never_used_ready_templates: 1, safe_inactive_ready_templates_7d: 3,
+    safe_inactive_ready_template_source_bytes: 4000,
+  }];
+
+  const res = await app.request('/top-orgs.json');
+  expect(res.status).toBe(200);
+  const body = await res.json() as any[];
+  expect(body[0]).toMatchObject({
+    orgId: 'org_1', running: 2, stopped: 3, archived: 4, failed: 1,
+    created1h: 5, created24h: 9, ramMbLive: 4096, cpuLive: 6,
+    logicalDiskGb: 80, snapshotManifestBytes: 1234, readyTemplates: 7,
+    readyTemplateSourceBytes: 8000, inactiveReadyTemplates7d: 4,
+    inactiveReadyTemplates30d: 2, neverUsedReadyTemplates: 1,
+    safeInactiveReadyTemplates7d: 3, safeInactiveReadyTemplateSourceBytes: 4000,
+  });
+
+  expect(renderedSql).toContain("s.state = 'failed-start'");
+  expect(renderedSql).toContain("s.state != 'archived'");
+  expect(renderedSql).toContain('snap_refs_rootfs_size');
+  expect(renderedSql).toContain('snap_refs_mem_size');
+  expect(renderedSql).toContain("NOW() - INTERVAL '7 days'");
+  expect(renderedSql).toContain("NOW() - INTERVAL '30 days'");
+  expect(renderedSql).toContain('ref.template_id = t.id AND ref.deleted_at IS NULL');
+  expect(renderedSql.match(/org_pool_warm_internal/g)?.length).toBe(2);
+  expect(renderedSql).toContain('FULL OUTER JOIN template_activity');
+});

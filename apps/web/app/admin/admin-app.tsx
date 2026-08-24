@@ -2983,28 +2983,78 @@ const CapacityView = ({ token, overview }) => {
 // ── TOP ORGS — who's driving load right now ──────────────────────────────
 const TopOrgsView = ({ token }) => {
   const { data, err, loading } = useFetch('/internal/admin/top-orgs.json', token, 10000);
-  if (loading && !data) return html`<${SkelTable} heads=${['org', 'running', 'created·1h', 'created·24h', 'live RAM']} cols=${[{ w: 220 }, { w: 60, num: true }, { w: 70, num: true }, { w: 70, num: true }, { w: 100, num: true }]} n=${8} />`;
+  const [sortKey, setSortKey] = useState('running');
+  const [sortDir, setSortDir] = useState('desc');
+  if (loading && !data) return html`<${SkelTable} heads=${['org', 'lifecycle', 'created', 'live compute', 'sandbox storage', 'templates']} cols=${[{ w: 220 }, { w: 150 }, { w: 100 }, { w: 130 }, { w: 160 }, { w: 200 }]} n=${8} />`;
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
   if (!data?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">no orgs with activity yet</div>`;
+
+  const sortOptions = [
+    ['running', 'running'], ['stopped', 'stopped'], ['archived', 'archived'], ['failed', 'failed'],
+    ['created1h', 'created · 1h'], ['created24h', 'created · 24h'],
+    ['ramMbLive', 'live RAM'], ['cpuLive', 'live CPU'], ['logicalDiskGb', 'logical disk'],
+    ['snapshotManifestBytes', 'snapshot manifests'], ['readyTemplates', 'ready templates'],
+    ['readyTemplateSourceBytes', 'template source'], ['inactiveReadyTemplates7d', 'inactive · 7d'],
+    ['inactiveReadyTemplates30d', 'inactive · 30d'], ['neverUsedReadyTemplates', 'never used'],
+    ['safeInactiveReadyTemplates7d', 'safe inactive · 7d'],
+    ['safeInactiveReadyTemplateSourceBytes', 'safe inactive source'],
+  ];
+  const n = (o, k) => Number(o?.[k] ?? 0);
+  const rows = [...data].sort((a, b) => {
+    const d = n(a, sortKey) - n(b, sortKey);
+    return (sortDir === 'asc' ? d : -d) || String(a.orgName || a.orgSlug || a.orgId).localeCompare(String(b.orgName || b.orgSlug || b.orgId));
+  });
+  const totals = data.reduce((a, o) => ({
+    running: a.running + n(o, 'running'), ram: a.ram + n(o, 'ramMbLive'), cpu: a.cpu + n(o, 'cpuLive'),
+    disk: a.disk + n(o, 'logicalDiskGb'), templates: a.templates + n(o, 'readyTemplates'),
+    templateBytes: a.templateBytes + n(o, 'readyTemplateSourceBytes'), safe: a.safe + n(o, 'safeInactiveReadyTemplates7d'),
+    safeBytes: a.safeBytes + n(o, 'safeInactiveReadyTemplateSourceBytes'),
+  }), { running: 0, ram: 0, cpu: 0, disk: 0, templates: 0, templateBytes: 0, safe: 0, safeBytes: 0 });
   return html`
-    <div class="table-scroll">
-    <table class="w-full text-xs data-table">
-      <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
-        <th>org</th><th>running</th><th>created · 1h</th><th>created · 24h</th><th>live RAM</th>
-      </tr></thead>
-      <tbody class="divide-y divide-zinc-900">${data.map(o => html`
-        <tr key=${o.orgId}>
-          <td class="text-zinc-300">
-            <div class="truncate max-w-[260px]">${o.orgName || o.orgSlug || html`<span class="text-zinc-600">(no name)</span>`}</div>
-            <div class="font-mono text-[10px] text-zinc-600 truncate max-w-[260px]" title=${o.orgId}>${o.orgId}</div>
-          </td>
-          <td class="tabular-nums">${o.running}</td>
-          <td class="tabular-nums">${o.created_1h ?? o.created1h ?? 0}</td>
-          <td class="tabular-nums">${o.created_24h ?? o.created24h ?? 0}</td>
-          <td class="tabular-nums">${fmtBytesMB(Number(o.ramMbLive))}</td>
-        </tr>`)}
-      </tbody>
-    </table></div>`;
+    <div class="space-y-2">
+      <div class="grid grid-cols-2 lg:grid-cols-4 gap-2">
+        <${Stat} label="live compute" value=${`${totals.running} running`} sub=${`${totals.cpu} vCPU · ${fmtBytesMB(totals.ram)} RAM`} />
+        <${Stat} label="sandbox allocation" value=${`${totals.disk} GiB`} sub="logical disk · not physical usage" />
+        <${Stat} label="ready templates" value=${totals.templates} sub=${`${fmtBytes(totals.templateBytes)} source bytes`} />
+        <${Stat} label="safe inactive · 7d" value=${totals.safe} sub=${`${fmtBytes(totals.safeBytes)} source · zero live refs`} />
+      </div>
+      <div class="flex flex-wrap items-center justify-between gap-2 border border-amber-900/30 bg-amber-950/10 px-3 py-2 text-[10px] text-amber-300/80">
+        <span>Disk is logical allocation. Template bytes are source sizes. CAS chunks are deduplicated, so sums are not physical usage or guaranteed reclaim.</span>
+        <div class="flex items-center gap-1 shrink-0">
+          <span class="text-zinc-600">sort</span>
+          <select class="bg-zinc-950 border border-zinc-800 px-2 py-1 text-zinc-300" value=${sortKey} onChange=${e => setSortKey(e.target.value)}>
+            ${sortOptions.map(([key, label]) => html`<option key=${key} value=${key}>${label}</option>`)}
+          </select>
+          <button class="border border-zinc-800 px-2 py-1 text-zinc-400 hover:text-zinc-200" onClick=${() => setSortDir(d => d === 'desc' ? 'asc' : 'desc')} title="toggle sort direction">${sortDir === 'desc' ? '↓' : '↑'}</button>
+        </div>
+      </div>
+      <div class="table-scroll">
+      <table class="w-full text-[11px] data-table">
+        <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+          <th>org</th><th>lifecycle</th><th>created</th><th>live compute</th><th>sandbox storage</th><th>ready templates</th>
+        </tr></thead>
+        <tbody class="divide-y divide-zinc-900">${rows.map(o => html`
+          <tr key=${o.orgId}>
+            <td class="text-zinc-300">
+              <div class="truncate max-w-[240px]">${o.orgName || o.orgSlug || html`<span class="text-zinc-600">(no name)</span>`}</div>
+              <div class="font-mono text-[9px] text-zinc-600 truncate max-w-[240px]" title=${o.orgId}>${o.orgId}</div>
+            </td>
+            <td class="tabular-nums whitespace-nowrap">
+              <div><span class="text-emerald-400">${n(o, 'running')} run</span> · ${n(o, 'stopped')} stop</div>
+              <div class="text-zinc-600">${n(o, 'archived')} arch · <span class=${n(o, 'failed') ? 'text-red-400' : ''}>${n(o, 'failed')} fail</span></div>
+            </td>
+            <td class="tabular-nums whitespace-nowrap"><div>${n(o, 'created1h')} · 1h</div><div class="text-zinc-600">${n(o, 'created24h')} · 24h</div></td>
+            <td class="tabular-nums whitespace-nowrap"><div>${n(o, 'cpuLive')} vCPU</div><div class="text-zinc-600">${fmtBytesMB(n(o, 'ramMbLive'))} RAM</div></td>
+            <td class="tabular-nums whitespace-nowrap"><div>${n(o, 'logicalDiskGb')} GiB <span class="text-zinc-700">logical</span></div><div class="text-zinc-600">${fmtBytes(n(o, 'snapshotManifestBytes'))} snap manifests</div></td>
+            <td class="tabular-nums whitespace-nowrap">
+              <div>${n(o, 'readyTemplates')} · ${fmtBytes(n(o, 'readyTemplateSourceBytes'))} <span class="text-zinc-700">source</span></div>
+              <div class="text-zinc-600">inactive ${n(o, 'inactiveReadyTemplates7d')}/7d · ${n(o, 'inactiveReadyTemplates30d')}/30d · ${n(o, 'neverUsedReadyTemplates')} never</div>
+              <div class=${n(o, 'safeInactiveReadyTemplates7d') ? 'text-amber-400' : 'text-zinc-700'}>safe ${n(o, 'safeInactiveReadyTemplates7d')} · ${fmtBytes(n(o, 'safeInactiveReadyTemplateSourceBytes'))} source</div>
+            </td>
+          </tr>`)}
+        </tbody>
+      </table></div>
+    </div>`;
 };
 
 // ── ORGS — feature flags (currently just gpu_enabled) ───────────────────
